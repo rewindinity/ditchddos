@@ -5,6 +5,7 @@ mod tcp;
 
 use crate::RuntimeContext;
 use crate::config::ConfigEngine;
+use crate::optimization::ResponseCache;
 use crate::proxy::ReverseProxy;
 use crate::tls::{AcmeChallengeStore, AcmeManager, CertRegistry, TlsError, TlsPolicyMatrix};
 use std::net::SocketAddr;
@@ -56,7 +57,9 @@ pub struct L7ServerBuilder {
     cert_registry: Option<Arc<CertRegistry>>,
     acme_challenges: Option<Arc<AcmeChallengeStore>>,
     acme_manager: Option<Arc<AcmeManager>>,
-    handler: Arc<dyn RequestHandler>,
+    reverse_proxy: Option<ReverseProxy>,
+    response_cache: Option<ResponseCache>,
+    custom_handler: Option<Arc<dyn RequestHandler>>,
     handshake_timeout: Duration,
     http_bind_override: Option<SocketAddr>,
     https_bind_override: Option<SocketAddr>,
@@ -70,7 +73,9 @@ impl L7ServerBuilder {
             cert_registry: None,
             acme_challenges: None,
             acme_manager: None,
-            handler: Arc::new(DefaultL7Handler::new()),
+            reverse_proxy: None,
+            response_cache: None,
+            custom_handler: None,
             handshake_timeout: DEFAULT_TLS_HANDSHAKE_TIMEOUT,
             http_bind_override: None,
             https_bind_override: None,
@@ -80,6 +85,7 @@ impl L7ServerBuilder {
     pub fn from_runtime(runtime: &RuntimeContext) -> Result<Self, ServerError> {
         let cfg = runtime.config_engine.load();
         let registry = Arc::new(CertRegistry::from_config_and_layout(&cfg, &runtime.layout)?);
+        let cache = ResponseCache::new(cfg.global_cache_max_bytes);
         drop(cfg);
 
         let challenges = Arc::new(AcmeChallengeStore::new());
@@ -96,7 +102,8 @@ impl L7ServerBuilder {
         Ok(Self::new(runtime.config_engine.clone())
             .cert_registry(registry)
             .acme_challenges(challenges)
-            .acme_manager(acme_manager))
+            .acme_manager(acme_manager)
+            .response_cache(cache))
     }
 
     #[must_use]
@@ -124,19 +131,26 @@ impl L7ServerBuilder {
     }
 
     #[must_use]
-    pub fn reverse_proxy(self, proxy: ReverseProxy) -> Self {
-        self.handler(DefaultL7Handler::with_proxy(proxy))
+    pub fn reverse_proxy(mut self, proxy: ReverseProxy) -> Self {
+        self.reverse_proxy = Some(proxy);
+        self
+    }
+
+    #[must_use]
+    pub fn response_cache(mut self, cache: ResponseCache) -> Self {
+        self.response_cache = Some(cache);
+        self
     }
 
     #[must_use]
     pub fn handler<H: RequestHandler>(mut self, handler: H) -> Self {
-        self.handler = Arc::new(handler);
+        self.custom_handler = Some(Arc::new(handler));
         self
     }
 
     #[must_use]
     pub fn shared_handler(mut self, handler: Arc<dyn RequestHandler>) -> Self {
-        self.handler = handler;
+        self.custom_handler = Some(handler);
         self
     }
 
@@ -177,7 +191,22 @@ impl L7ServerBuilder {
             Some(addr) => addr,
             None => parse_bind_addr(&cfg.listeners.https_bind)?,
         };
+        let initial_cache_max_bytes = cfg.global_cache_max_bytes;
         drop(cfg);
+
+        let response_cache = self
+            .response_cache
+            .unwrap_or_else(|| ResponseCache::new(initial_cache_max_bytes));
+        let handler: Arc<dyn RequestHandler> = match self.custom_handler {
+            Some(custom) => custom,
+            None => {
+                let proxy = self.reverse_proxy.unwrap_or_default();
+                Arc::new(DefaultL7Handler::with_proxy_and_cache(
+                    proxy,
+                    response_cache.clone(),
+                ))
+            }
+        };
 
         let http_listener =
             TcpListener::bind(requested_http)
@@ -204,7 +233,7 @@ impl L7ServerBuilder {
             http_listener,
             self.config_engine.clone(),
             Arc::clone(&acme_challenges),
-            Arc::clone(&self.handler),
+            Arc::clone(&handler),
             quic_port,
             self.handshake_timeout,
             shutdown_rx.clone(),
@@ -214,7 +243,7 @@ impl L7ServerBuilder {
             https_listener,
             policy_matrix,
             Arc::clone(&acme_challenges),
-            Arc::clone(&self.handler),
+            Arc::clone(&handler),
             quic_port,
             self.handshake_timeout,
             shutdown_rx.clone(),
@@ -224,7 +253,7 @@ impl L7ServerBuilder {
             quic_endpoint,
             self.config_engine.clone(),
             Arc::clone(&acme_challenges),
-            self.handler,
+            handler,
             quic_port,
             self.handshake_timeout,
             shutdown_rx.clone(),
@@ -250,6 +279,7 @@ impl L7ServerBuilder {
             cert_registry,
             acme_challenges,
             acme_manager: self.acme_manager,
+            response_cache,
             shutdown_tx,
             http_task,
             https_task,
@@ -266,6 +296,7 @@ pub struct L7Server {
     cert_registry: Arc<CertRegistry>,
     acme_challenges: Arc<AcmeChallengeStore>,
     acme_manager: Option<Arc<AcmeManager>>,
+    response_cache: ResponseCache,
     shutdown_tx: watch::Sender<bool>,
     http_task: JoinHandle<()>,
     https_task: JoinHandle<()>,
@@ -311,6 +342,11 @@ impl L7Server {
     #[must_use]
     pub const fn acme_manager(&self) -> Option<&Arc<AcmeManager>> {
         self.acme_manager.as_ref()
+    }
+
+    #[must_use]
+    pub const fn response_cache(&self) -> &ResponseCache {
+        &self.response_cache
     }
 
     pub fn initiate_shutdown(&self) {

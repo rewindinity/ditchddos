@@ -1,9 +1,11 @@
 use crate::config::{
     ConfigEngine, DitchConfig, DomainMode, ProtocolConfig, matches_domain_pattern, normalize_domain,
 };
-use crate::proxy::ReverseProxy;
+use crate::optimization::{ResponseCache, execute_optimized_request};
 use crate::proxy::body_limit::{ContentLengthVerdict, inspect_content_length};
+use crate::proxy::{ReverseProxy, is_ws_upgrade_request};
 use crate::server::metadata::{ConnectionMetadata, RequestContext, TransportSecurity};
+use crate::static_host::StaticFileServer;
 use crate::tls::{ACME_CHALLENGE_PREFIX, AcmeChallengeStore};
 use bytes::Bytes;
 use http::header::{ALT_SVC, CACHE_CONTROL, CONTENT_TYPE, HOST, HeaderValue};
@@ -35,6 +37,12 @@ pub enum BodyError {
 
     #[error("upstream backend stream error: {0}")]
     Upstream(#[source] hyper::Error),
+
+    #[error("static file read error: {0}")]
+    StaticFileIo(#[source] std::io::Error),
+
+    #[error("gzip compression stream error: {0}")]
+    Compression(#[source] std::io::Error),
 }
 
 pub type ReqBody = BoxBody<Bytes, BodyError>;
@@ -90,6 +98,8 @@ where
 #[derive(Debug, Default, Clone)]
 pub struct DefaultL7Handler {
     proxy: ReverseProxy,
+    static_host: StaticFileServer,
+    cache: ResponseCache,
 }
 
 impl DefaultL7Handler {
@@ -99,13 +109,45 @@ impl DefaultL7Handler {
     }
 
     #[must_use]
-    pub const fn with_proxy(proxy: ReverseProxy) -> Self {
-        Self { proxy }
+    pub fn with_proxy(proxy: ReverseProxy) -> Self {
+        Self {
+            proxy,
+            static_host: StaticFileServer::new(),
+            cache: ResponseCache::default(),
+        }
+    }
+
+    #[must_use]
+    pub fn with_cache(cache: ResponseCache) -> Self {
+        Self {
+            proxy: ReverseProxy::new(),
+            static_host: StaticFileServer::new(),
+            cache,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_proxy_and_cache(proxy: ReverseProxy, cache: ResponseCache) -> Self {
+        Self {
+            proxy,
+            static_host: StaticFileServer::new(),
+            cache,
+        }
     }
 
     #[must_use]
     pub const fn proxy(&self) -> &ReverseProxy {
         &self.proxy
+    }
+
+    #[must_use]
+    pub const fn static_host(&self) -> &StaticFileServer {
+        &self.static_host
+    }
+
+    #[must_use]
+    pub const fn cache(&self) -> &ResponseCache {
+        &self.cache
     }
 }
 
@@ -116,16 +158,15 @@ impl RequestHandler for DefaultL7Handler {
         ctx: RequestContext,
     ) -> Pin<Box<dyn Future<Output = Response<RespBody>> + Send + 'a>> {
         Box::pin(async move {
-            match ctx.domain() {
-                Some(domain) => match &domain.mode {
-                    DomainMode::Proxy { .. } => self.proxy.forward(req, ctx).await,
-                    DomainMode::Static { .. } => plain_status_response(
-                        StatusCode::NOT_IMPLEMENTED,
-                        "Static hosting mode is not yet implemented\n",
-                    ),
-                },
-                None => plain_status_response(StatusCode::NOT_FOUND, "Domain not configured\n"),
+            let Some(domain) = ctx.domain() else {
+                return plain_status_response(StatusCode::NOT_FOUND, "Domain not configured\n");
+            };
+
+            if matches!(domain.mode, DomainMode::Proxy { .. }) && is_ws_upgrade_request(&req) {
+                return self.proxy.forward(req, ctx).await;
             }
+
+            execute_optimized_request(req, ctx, &self.proxy, &self.static_host, &self.cache).await
         })
     }
 }

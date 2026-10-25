@@ -180,11 +180,10 @@ impl ReverseProxy {
 
         let backend_url = match &domain_cfg.mode {
             DomainMode::Proxy { backend_url } => backend_url.as_str(),
-            DomainMode::Static { .. } => {
-                return plain_status_response(
-                    StatusCode::NOT_IMPLEMENTED,
-                    "Static hosting mode is not yet implemented\n",
-                );
+            DomainMode::Static { root_dir } => {
+                return crate::static_host::StaticFileServer::new()
+                    .serve(&req, domain_cfg, root_dir)
+                    .await;
             }
         };
 

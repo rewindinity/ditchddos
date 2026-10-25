@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1.0"
 arc-swap = "1.7"
+async-compression = { version = "0.4", features = ["tokio", "gzip"] }
 bytes = "1.10"
 clap = { version = "4.5", features = ["derive", "env"] }
 futures-util = "0.3"
@@ -24,6 +25,7 @@ http-body-util = "0.1"
 hyper = { version = "1.5", features = ["http1", "http2", "server", "client"] }
 hyper-util = { version = "0.1", features = ["tokio", "server", "server-auto", "service", "client", "client-legacy", "http1", "http2"] }
 instant-acme = { version = "0.8", default-features = false, features = ["ring", "hyper-rustls", "rcgen", "x509-parser", "time"] }
+moka = { version = "0.12", features = ["sync"] }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log", "bloom"] }
 quinn-proto = { version = "0.11", default-features = false, features = ["rustls-ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }

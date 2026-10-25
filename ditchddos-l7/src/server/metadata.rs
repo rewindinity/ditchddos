@@ -167,6 +167,16 @@ impl RequestContext {
     }
 
     #[must_use]
+    pub fn config_arc(&self) -> &Arc<DitchConfig> {
+        &self.config
+    }
+
+    #[must_use]
+    pub const fn domain_index(&self) -> Option<usize> {
+        self.domain_index
+    }
+
+    #[must_use]
     pub fn host(&self) -> &str {
         &self.host
     }
