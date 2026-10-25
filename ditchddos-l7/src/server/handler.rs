@@ -1,14 +1,16 @@
 use crate::config::{
-    ConfigEngine, DitchConfig, ProtocolConfig, matches_domain_pattern, normalize_domain,
+    ConfigEngine, DitchConfig, DomainMode, ProtocolConfig, matches_domain_pattern, normalize_domain,
 };
+use crate::proxy::ReverseProxy;
+use crate::proxy::body_limit::{ContentLengthVerdict, inspect_content_length};
 use crate::server::metadata::{ConnectionMetadata, RequestContext, TransportSecurity};
 use crate::tls::{ACME_CHALLENGE_PREFIX, AcmeChallengeStore};
 use bytes::Bytes;
 use http::header::{ALT_SVC, CACHE_CONTROL, CONTENT_TYPE, HOST, HeaderValue};
 use http::{Method, Request, Response, StatusCode, Version};
+use http_body::Body;
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Empty, Full};
-use std::convert::Infallible;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -21,19 +23,35 @@ pub enum BodyError {
 
     #[error("HTTP/3 stream body error: {0}")]
     H3(#[from] h3::error::StreamError),
+
+    #[error("request payload exceeded max_request_body_size limit")]
+    PayloadTooLarge,
+
+    #[error("client request body stream timed out")]
+    ClientReadTimeout,
+
+    #[error("upstream backend response stream timed out")]
+    UpstreamReadTimeout,
+
+    #[error("upstream backend stream error: {0}")]
+    Upstream(#[source] hyper::Error),
 }
 
 pub type ReqBody = BoxBody<Bytes, BodyError>;
-pub type RespBody = BoxBody<Bytes, Infallible>;
+pub type RespBody = BoxBody<Bytes, BodyError>;
 
 #[must_use]
 pub fn empty_response_body() -> RespBody {
-    Empty::<Bytes>::new().boxed()
+    Empty::<Bytes>::new()
+        .map_err(|never| match never {})
+        .boxed()
 }
 
 #[must_use]
 pub fn full_response_body(bytes: impl Into<Bytes>) -> RespBody {
-    Full::new(bytes.into()).boxed()
+    Full::new(bytes.into())
+        .map_err(|never| match never {})
+        .boxed()
 }
 
 pub trait RequestHandler: Send + Sync + 'static {
@@ -69,18 +87,43 @@ where
     }
 }
 
-#[derive(Debug, Default, Clone, Copy)]
-pub struct DefaultL7Handler;
+#[derive(Debug, Default, Clone)]
+pub struct DefaultL7Handler {
+    proxy: ReverseProxy,
+}
+
+impl DefaultL7Handler {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub const fn with_proxy(proxy: ReverseProxy) -> Self {
+        Self { proxy }
+    }
+
+    #[must_use]
+    pub const fn proxy(&self) -> &ReverseProxy {
+        &self.proxy
+    }
+}
 
 impl RequestHandler for DefaultL7Handler {
     fn handle<'a>(
         &'a self,
-        _req: Request<ReqBody>,
+        req: Request<ReqBody>,
         ctx: RequestContext,
     ) -> Pin<Box<dyn Future<Output = Response<RespBody>> + Send + 'a>> {
         Box::pin(async move {
             match ctx.domain() {
-                Some(_) => plain_status_response(StatusCode::OK, "DitchDDoS L7 OK\n"),
+                Some(domain) => match &domain.mode {
+                    DomainMode::Proxy { .. } => self.proxy.forward(req, ctx).await,
+                    DomainMode::Static { .. } => plain_status_response(
+                        StatusCode::NOT_IMPLEMENTED,
+                        "Static hosting mode is not yet implemented\n",
+                    ),
+                },
                 None => plain_status_response(StatusCode::NOT_FOUND, "Domain not configured\n"),
             }
         })
@@ -124,6 +167,39 @@ pub(crate) async fn dispatch_request(
         }
 
         let http3_enabled = domain_cfg.protocols.http3;
+
+        match inspect_content_length(
+            req.headers(),
+            req.body(),
+            domain_cfg.limits.max_request_body_size,
+        ) {
+            ContentLengthVerdict::Valid(_) => {}
+            ContentLengthVerdict::TooLarge { .. } => {
+                let mut rejected = crate::proxy::early_rejection_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "Payload Too Large\n",
+                    req.version(),
+                    !req.body().is_end_stream(),
+                );
+                if http3_enabled {
+                    attach_alt_svc_header(&mut rejected, quic_port);
+                }
+                return rejected;
+            }
+            ContentLengthVerdict::Invalid => {
+                let mut rejected = crate::proxy::early_rejection_response(
+                    StatusCode::BAD_REQUEST,
+                    "Invalid Content-Length header\n",
+                    req.version(),
+                    !req.body().is_end_stream(),
+                );
+                if http3_enabled {
+                    attach_alt_svc_header(&mut rejected, quic_port);
+                }
+                return rejected;
+            }
+        }
+
         let ctx = RequestContext::new(connection, config, host, Some(idx));
         let mut response = handler.handle(req, ctx).await;
 
@@ -383,6 +459,9 @@ mod tests {
         let local: std::net::SocketAddr = "0.0.0.0:443".parse().expect("addr");
         let conn = Arc::new(ConnectionMetadata::plaintext(peer, local));
 
+        let ok_handler = FnRequestHandler::new(|_req, _ctx| async {
+            plain_status_response(StatusCode::OK, "DitchDDoS L7 OK\n")
+        });
         let acme_store = AcmeChallengeStore::new();
         let req_h3 = Request::builder()
             .uri("/")
@@ -394,7 +473,7 @@ mod tests {
             Arc::clone(&conn),
             &engine,
             &acme_store,
-            &DefaultL7Handler,
+            &ok_handler,
             443,
         )
         .await;
@@ -410,7 +489,7 @@ mod tests {
             .body(Empty::<Bytes>::new().map_err(|e| match e {}).boxed())
             .expect("req");
         let resp_noh3 =
-            dispatch_request(req_noh3, conn, &engine, &acme_store, &DefaultL7Handler, 443).await;
+            dispatch_request(req_noh3, conn, &engine, &acme_store, &ok_handler, 443).await;
         assert_eq!(resp_noh3.status(), StatusCode::OK);
         assert!(resp_noh3.headers().get(ALT_SVC).is_none());
     }

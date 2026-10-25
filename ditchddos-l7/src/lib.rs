@@ -3,6 +3,7 @@
 pub mod cli;
 pub mod config;
 pub mod layout;
+pub mod proxy;
 pub mod server;
 pub mod tls;
 
@@ -12,6 +13,10 @@ use tracing::info;
 pub use cli::{CliArgs, OperatingMode};
 pub use config::{ConfigEngine, ConfigError, DitchConfig};
 pub use layout::{DirectoryLayout, LayoutError};
+pub use proxy::{
+    ActiveWsGuard, ActiveWsTracker, BackendOrigin, BackendPool, BackendScheme, ProxyError,
+    ReverseProxy, ReverseProxyBuilder, WebSocketFrameViolation, WsFrameInspector,
+};
 pub use server::{L7Server, L7ServerBuilder, ServerError};
 pub use tls::{AcmeChallengeStore, AcmeError, AcmeManager, CertRegistry, Ja4Fingerprint, TlsError};
 

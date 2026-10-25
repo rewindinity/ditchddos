@@ -249,6 +249,13 @@ async fn custom_pem_certificates_load_from_configured_paths_and_hot_swap_cleanly
 
     let server = L7Server::builder(config_engine.clone())
         .cert_registry(Arc::clone(&registry))
+        .handler(FnRequestHandler::new(
+            |_req: Request<ReqBody>, _ctx: RequestContext| async {
+                let mut ok = Response::new(full_response_body("ok"));
+                *ok.status_mut() = StatusCode::OK;
+                ok
+            },
+        ))
         .http_bind("127.0.0.1:0".parse().expect("addr"))
         .https_bind("127.0.0.1:0".parse().expect("addr"))
         .bind_and_spawn()

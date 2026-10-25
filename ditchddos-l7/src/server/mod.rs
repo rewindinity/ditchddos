@@ -5,6 +5,7 @@ mod tcp;
 
 use crate::RuntimeContext;
 use crate::config::ConfigEngine;
+use crate::proxy::ReverseProxy;
 use crate::tls::{AcmeChallengeStore, AcmeManager, CertRegistry, TlsError, TlsPolicyMatrix};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -69,7 +70,7 @@ impl L7ServerBuilder {
             cert_registry: None,
             acme_challenges: None,
             acme_manager: None,
-            handler: Arc::new(DefaultL7Handler),
+            handler: Arc::new(DefaultL7Handler::new()),
             handshake_timeout: DEFAULT_TLS_HANDSHAKE_TIMEOUT,
             http_bind_override: None,
             https_bind_override: None,
@@ -120,6 +121,11 @@ impl L7ServerBuilder {
         }
         self.acme_manager = Some(manager);
         self
+    }
+
+    #[must_use]
+    pub fn reverse_proxy(self, proxy: ReverseProxy) -> Self {
+        self.handler(DefaultL7Handler::with_proxy(proxy))
     }
 
     #[must_use]
@@ -200,6 +206,7 @@ impl L7ServerBuilder {
             Arc::clone(&acme_challenges),
             Arc::clone(&self.handler),
             quic_port,
+            self.handshake_timeout,
             shutdown_rx.clone(),
         ));
 

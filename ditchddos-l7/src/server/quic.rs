@@ -187,17 +187,24 @@ async fn handle_h3_request(
         .send_response(Response::from_parts(resp_parts, ()))
         .await?;
 
-    while let Some(Ok(frame)) = resp_body.frame().await {
-        match frame.into_data() {
-            Ok(data) => {
-                if !data.is_empty() {
-                    send_stream.send_data(data).await?;
+    while let Some(frame_res) = resp_body.frame().await {
+        match frame_res {
+            Ok(frame) => match frame.into_data() {
+                Ok(data) => {
+                    if !data.is_empty() {
+                        send_stream.send_data(data).await?;
+                    }
                 }
-            }
-            Err(other_frame) => {
-                if let Ok(trailers) = other_frame.into_trailers() {
-                    send_stream.send_trailers(trailers).await?;
+                Err(other_frame) => {
+                    if let Ok(trailers) = other_frame.into_trailers() {
+                        send_stream.send_trailers(trailers).await?;
+                    }
                 }
+            },
+            Err(err) => {
+                debug!(error = %err, "Resetting HTTP/3 stream after upstream response body error");
+                send_stream.stop_stream(h3::error::Code::H3_INTERNAL_ERROR);
+                return Ok(());
             }
         }
     }

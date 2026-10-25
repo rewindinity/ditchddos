@@ -9,7 +9,7 @@ use http::Request;
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use hyper::service::service_fn;
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as AutoConnBuilder;
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -26,6 +26,7 @@ pub(crate) async fn run_http_tcp_listener(
     acme_challenges: Arc<AcmeChallengeStore>,
     handler: Arc<dyn RequestHandler>,
     quic_port: u16,
+    header_read_timeout: Duration,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let local_fallback = listener.local_addr().ok();
@@ -76,7 +77,12 @@ pub(crate) async fn run_http_tcp_listener(
                         }
                     });
 
-                    let builder = AutoConnBuilder::new(TokioExecutor::new());
+                    let mut builder = AutoConnBuilder::new(TokioExecutor::new());
+                    builder
+                        .http1()
+                        .timer(TokioTimer::new())
+                        .header_read_timeout(header_read_timeout)
+                        .preserve_header_case(true);
                     let conn = builder.serve_connection_with_upgrades(TokioIo::new(stream), svc);
                     tokio::pin!(conn);
 
@@ -273,7 +279,11 @@ async fn serve_https_connection(
         }
         Some(NegotiatedAlpn::Http11) | None => {
             let mut builder = hyper::server::conn::http1::Builder::new();
-            builder.keep_alive(true).preserve_header_case(true);
+            builder
+                .timer(TokioTimer::new())
+                .header_read_timeout(handshake_timeout)
+                .keep_alive(true)
+                .preserve_header_case(true);
             let conn = builder
                 .serve_connection(TokioIo::new(tls_stream), svc)
                 .with_upgrades();
