@@ -1,0 +1,151 @@
+use clap::{ArgGroup, Parser};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+pub const DEFAULT_BASE_DIR: &str = "/etc/ditchddos";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OperatingMode {
+    All,
+    WafOnly,
+    PanelOnly,
+}
+
+impl OperatingMode {
+    #[must_use]
+    pub const fn runs_waf(self) -> bool {
+        matches!(self, Self::All | Self::WafOnly)
+    }
+
+    #[must_use]
+    pub const fn runs_panel(self) -> bool {
+        matches!(self, Self::All | Self::PanelOnly)
+    }
+}
+
+#[derive(Debug, Clone, Parser)]
+#[command(
+    name = "ditchddos",
+    version,
+    about = "DitchDDoS L7 WAF, Reverse Proxy, XDP Integration, and Control Plane",
+    group(
+        ArgGroup::new("mode")
+            .args(["all", "waf_only", "panel_only"])
+            .multiple(false)
+    )
+)]
+pub struct CliArgs {
+    /// Launches the L7 WAF/Proxy engine, XDP integration, and the Management Panel server (default).
+    #[arg(long = "all")]
+    pub all: bool,
+
+    /// Launches exclusively the L7 WAF/Proxy engine and XDP integration (worker node).
+    #[arg(long = "waf-only")]
+    pub waf_only: bool,
+
+    /// Launches exclusively the Management Panel and cluster API (disables XDP requirement).
+    #[arg(long = "panel-only")]
+    pub panel_only: bool,
+
+    /// Runs exclusively at the L7 layer without loading eBPF or requiring `/sys/fs/bpf`.
+    #[arg(long = "no-xdp")]
+    pub no_xdp: bool,
+
+    /// Base directory for DitchDDoS configuration, ipsets, certs, templates, and xdp objects.
+    #[arg(
+        long = "base-dir",
+        env = "DITCHDDOS_BASE_DIR",
+        default_value = DEFAULT_BASE_DIR
+    )]
+    pub base_dir: PathBuf,
+
+    /// Optional explicit path to `config.json` (defaults to `<base-dir>/config.json`).
+    #[arg(long = "config", env = "DITCHDDOS_CONFIG")]
+    pub config: Option<PathBuf>,
+}
+
+impl CliArgs {
+    #[must_use]
+    pub const fn operating_mode(&self) -> OperatingMode {
+        if self.waf_only {
+            OperatingMode::WafOnly
+        } else if self.panel_only {
+            OperatingMode::PanelOnly
+        } else {
+            OperatingMode::All
+        }
+    }
+
+    /// XDP is required in `All` and `WafOnly` modes unless `--no-xdp` is set; disabled in `PanelOnly`.
+    #[must_use]
+    pub const fn requires_xdp(&self) -> bool {
+        match self.operating_mode() {
+            OperatingMode::PanelOnly => false,
+            OperatingMode::All | OperatingMode::WafOnly => !self.no_xdp,
+        }
+    }
+
+    #[must_use]
+    pub fn base_dir(&self) -> &Path {
+        &self.base_dir
+    }
+
+    #[must_use]
+    pub fn config_path(&self) -> PathBuf {
+        self.config
+            .clone()
+            .unwrap_or_else(|| self.base_dir.join("config.json"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_flags_select_all_mode_with_xdp_required() {
+        let args = CliArgs::try_parse_from(["ditchddos"]).expect("valid default args");
+        assert_eq!(args.operating_mode(), OperatingMode::All);
+        assert!(args.requires_xdp());
+        assert!(args.operating_mode().runs_waf());
+        assert!(args.operating_mode().runs_panel());
+        assert_eq!(args.base_dir(), Path::new("/etc/ditchddos"));
+        assert_eq!(
+            args.config_path(),
+            PathBuf::from("/etc/ditchddos/config.json")
+        );
+    }
+
+    #[test]
+    fn waf_only_mode_requires_xdp_unless_no_xdp_is_set() {
+        let args = CliArgs::try_parse_from(["ditchddos", "--waf-only"]).expect("valid waf-only");
+        assert_eq!(args.operating_mode(), OperatingMode::WafOnly);
+        assert!(args.requires_xdp());
+        assert!(args.operating_mode().runs_waf());
+        assert!(!args.operating_mode().runs_panel());
+
+        let args_no_xdp =
+            CliArgs::try_parse_from(["ditchddos", "--waf-only", "--no-xdp"]).expect("valid flags");
+        assert_eq!(args_no_xdp.operating_mode(), OperatingMode::WafOnly);
+        assert!(!args_no_xdp.requires_xdp());
+    }
+
+    #[test]
+    fn panel_only_automatically_disables_xdp_requirement() {
+        let args =
+            CliArgs::try_parse_from(["ditchddos", "--panel-only"]).expect("valid panel-only");
+        assert_eq!(args.operating_mode(), OperatingMode::PanelOnly);
+        assert!(!args.requires_xdp());
+        assert!(!args.operating_mode().runs_waf());
+        assert!(args.operating_mode().runs_panel());
+    }
+
+    #[test]
+    fn mutually_exclusive_mode_flags_are_rejected() {
+        let err = CliArgs::try_parse_from(["ditchddos", "--all", "--waf-only"]);
+        assert!(err.is_err());
+
+        let err2 = CliArgs::try_parse_from(["ditchddos", "--waf-only", "--panel-only"]);
+        assert!(err2.is_err());
+    }
+}
