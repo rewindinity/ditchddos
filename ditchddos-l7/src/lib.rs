@@ -3,6 +3,8 @@
 pub mod cli;
 pub mod config;
 pub mod layout;
+pub mod server;
+pub mod tls;
 
 use thiserror::Error;
 use tracing::info;
@@ -10,6 +12,8 @@ use tracing::info;
 pub use cli::{CliArgs, OperatingMode};
 pub use config::{ConfigEngine, ConfigError, DitchConfig};
 pub use layout::{DirectoryLayout, LayoutError};
+pub use server::{L7Server, L7ServerBuilder, ServerError};
+pub use tls::{CertRegistry, Ja4Fingerprint, TlsError};
 
 #[derive(Debug, Error)]
 pub enum BootstrapError {

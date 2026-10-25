@@ -1,0 +1,363 @@
+use crate::config::{
+    ConfigEngine, DitchConfig, ProtocolConfig, matches_domain_pattern, normalize_domain,
+};
+use crate::server::metadata::{ConnectionMetadata, RequestContext, TransportSecurity};
+use bytes::Bytes;
+use http::header::{ALT_SVC, CONTENT_TYPE, HOST, HeaderValue};
+use http::{Request, Response, StatusCode, Version};
+use http_body_util::combinators::BoxBody;
+use http_body_util::{BodyExt, Empty, Full};
+use std::convert::Infallible;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum BodyError {
+    #[error("HTTP/1.1 or HTTP/2 stream body error: {0}")]
+    Hyper(#[from] hyper::Error),
+
+    #[error("HTTP/3 stream body error: {0}")]
+    H3(#[from] h3::error::StreamError),
+}
+
+pub type ReqBody = BoxBody<Bytes, BodyError>;
+pub type RespBody = BoxBody<Bytes, Infallible>;
+
+#[must_use]
+pub fn empty_response_body() -> RespBody {
+    Empty::<Bytes>::new().boxed()
+}
+
+#[must_use]
+pub fn full_response_body(bytes: impl Into<Bytes>) -> RespBody {
+    Full::new(bytes.into()).boxed()
+}
+
+pub trait RequestHandler: Send + Sync + 'static {
+    fn handle<'a>(
+        &'a self,
+        req: Request<ReqBody>,
+        ctx: RequestContext,
+    ) -> Pin<Box<dyn Future<Output = Response<RespBody>> + Send + 'a>>;
+}
+
+pub struct FnRequestHandler<F> {
+    func: F,
+}
+
+impl<F> FnRequestHandler<F> {
+    #[must_use]
+    pub const fn new(func: F) -> Self {
+        Self { func }
+    }
+}
+
+impl<F, Fut> RequestHandler for FnRequestHandler<F>
+where
+    F: Fn(Request<ReqBody>, RequestContext) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Response<RespBody>> + Send + 'static,
+{
+    fn handle<'a>(
+        &'a self,
+        req: Request<ReqBody>,
+        ctx: RequestContext,
+    ) -> Pin<Box<dyn Future<Output = Response<RespBody>> + Send + 'a>> {
+        Box::pin((self.func)(req, ctx))
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DefaultL7Handler;
+
+impl RequestHandler for DefaultL7Handler {
+    fn handle<'a>(
+        &'a self,
+        _req: Request<ReqBody>,
+        ctx: RequestContext,
+    ) -> Pin<Box<dyn Future<Output = Response<RespBody>> + Send + 'a>> {
+        Box::pin(async move {
+            match ctx.domain() {
+                Some(_) => plain_status_response(StatusCode::OK, "DitchDDoS L7 OK\n"),
+                None => plain_status_response(StatusCode::NOT_FOUND, "Domain not configured\n"),
+            }
+        })
+    }
+}
+
+pub(crate) async fn dispatch_request(
+    req: Request<ReqBody>,
+    connection: Arc<ConnectionMetadata>,
+    config_engine: &ConfigEngine,
+    handler: &dyn RequestHandler,
+    quic_port: u16,
+) -> Response<RespBody> {
+    let Some(raw_host) = extract_request_host(&req) else {
+        return plain_status_response(StatusCode::BAD_REQUEST, "Missing Host or :authority\n");
+    };
+
+    let host = normalize_domain(raw_host).into_owned();
+    if host.is_empty() {
+        return plain_status_response(StatusCode::BAD_REQUEST, "Empty Host header\n");
+    }
+
+    let config = config_engine.snapshot();
+    let domain_index = find_domain_index(&config, &host);
+
+    if let Some(idx) = domain_index {
+        let domain_cfg = &config.domains[idx];
+
+        if let Some(rejection_status) =
+            validate_transport_and_protocol_policy(&req, &connection, &config, idx, &host)
+        {
+            return plain_status_response(
+                rejection_status,
+                "Protocol or TLS policy rejected request\n",
+            );
+        }
+
+        let http3_enabled = domain_cfg.protocols.http3;
+        let ctx = RequestContext::new(connection, config, host, Some(idx));
+        let mut response = handler.handle(req, ctx).await;
+
+        if http3_enabled && !response.headers().contains_key(ALT_SVC) {
+            attach_alt_svc_header(&mut response, quic_port);
+        }
+
+        response
+    } else {
+        if let Some(sni) = connection.sni()
+            && normalize_domain(sni) != host
+        {
+            return plain_status_response(
+                StatusCode::MISDIRECTED_REQUEST,
+                "SNI and Host mismatch\n",
+            );
+        }
+
+        let ctx = RequestContext::new(connection, config, host, None);
+        handler.handle(req, ctx).await
+    }
+}
+
+/// Prevents HTTP/2 connection coalescing or domain fronting from bypassing per-domain TLS policy.
+fn validate_transport_and_protocol_policy(
+    req: &Request<ReqBody>,
+    connection: &ConnectionMetadata,
+    config: &DitchConfig,
+    domain_idx: usize,
+    host: &str,
+) -> Option<StatusCode> {
+    let domain_cfg = &config.domains[domain_idx];
+    let protocols = &domain_cfg.protocols;
+
+    match &connection.security {
+        TransportSecurity::Plaintext => {
+            if !http_version_allowed(req.version(), protocols) {
+                return Some(StatusCode::HTTP_VERSION_NOT_SUPPORTED);
+            }
+        }
+        TransportSecurity::Tls { version, sni, .. } => {
+            if !version.is_permitted_by(protocols) {
+                return Some(StatusCode::MISDIRECTED_REQUEST);
+            }
+            if let Some(sni_host) = sni.as_deref()
+                && !sni_matches_target_domain(sni_host, host, config, domain_idx)
+            {
+                return Some(StatusCode::MISDIRECTED_REQUEST);
+            }
+            if !http_version_allowed(req.version(), protocols) {
+                return Some(StatusCode::MISDIRECTED_REQUEST);
+            }
+        }
+        TransportSecurity::Quic { sni, .. } => {
+            if !protocols.http3 || !protocols.tls13 {
+                return Some(StatusCode::MISDIRECTED_REQUEST);
+            }
+            if let Some(sni_host) = sni.as_deref()
+                && !sni_matches_target_domain(sni_host, host, config, domain_idx)
+            {
+                return Some(StatusCode::MISDIRECTED_REQUEST);
+            }
+        }
+    }
+
+    None
+}
+
+fn sni_matches_target_domain(
+    sni_host: &str,
+    request_host: &str,
+    config: &DitchConfig,
+    target_domain_idx: usize,
+) -> bool {
+    let canonical_sni = normalize_domain(sni_host);
+    if canonical_sni == request_host {
+        return true;
+    }
+    find_domain_index(config, &canonical_sni) == Some(target_domain_idx)
+}
+
+const fn http_version_allowed(version: Version, protocols: &ProtocolConfig) -> bool {
+    match version {
+        Version::HTTP_09 | Version::HTTP_10 | Version::HTTP_11 => protocols.http1,
+        Version::HTTP_2 => protocols.http2,
+        Version::HTTP_3 => protocols.http3,
+        _ => false,
+    }
+}
+
+fn find_domain_index(config: &DitchConfig, canonical_host: &str) -> Option<usize> {
+    config
+        .domains
+        .iter()
+        .position(|d| normalize_domain(&d.domain) == canonical_host)
+        .or_else(|| {
+            config.domains.iter().position(|d| {
+                d.domain.trim().starts_with("*.")
+                    && matches_domain_pattern(&d.domain, canonical_host)
+            })
+        })
+}
+
+fn extract_request_host<B>(req: &Request<B>) -> Option<&str> {
+    if let Some(authority) = req.uri().authority() {
+        return Some(authority.host());
+    }
+
+    let raw_header = req.headers().get(HOST)?.to_str().ok()?.trim();
+    if raw_header.is_empty() {
+        return None;
+    }
+
+    strip_host_port(raw_header)
+}
+
+fn strip_host_port(raw: &str) -> Option<&str> {
+    if let Some(rest) = raw.strip_prefix('[') {
+        let end_bracket = rest.find(']')?;
+        return Some(&raw[..=end_bracket + 1]);
+    }
+
+    match raw.rsplit_once(':') {
+        Some((host_part, port_part))
+            if !host_part.contains(':') && port_part.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            Some(host_part)
+        }
+        _ => Some(raw),
+    }
+}
+
+fn attach_alt_svc_header(response: &mut Response<RespBody>, quic_port: u16) {
+    if quic_port == 443 {
+        response
+            .headers_mut()
+            .insert(ALT_SVC, HeaderValue::from_static("h3=\":443\"; ma=86400"));
+        return;
+    }
+
+    let formatted = format!("h3=\":{quic_port}\"; ma=86400");
+    if let Ok(val) = HeaderValue::from_str(&formatted) {
+        response.headers_mut().insert(ALT_SVC, val);
+    }
+}
+
+pub(crate) fn plain_status_response(
+    status: StatusCode,
+    message: &'static str,
+) -> Response<RespBody> {
+    let mut resp = Response::new(full_response_body(Bytes::from_static(message.as_bytes())));
+    *resp.status_mut() = status;
+    resp.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{
+        ChallengeConfig, DomainConfig, DomainLimits, DomainMode, DomainWafConfig, ErrorPageConfig,
+        OptimizationConfig, TlsCertConfig, UptimeMonitorConfig,
+    };
+    use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn attaches_exact_port_443_alt_svc_header_only_when_http3_enabled() {
+        let tmp = TempDir::new().expect("tempdir");
+        let engine = ConfigEngine::load_or_init_local(tmp.path().join("config.json")).expect("cfg");
+
+        let mut cfg = (**engine.load()).clone();
+        cfg.domains.push(DomainConfig {
+            domain: "h3.example.com".to_string(),
+            mode: DomainMode::Proxy {
+                backend_url: "http://127.0.0.1:9000".to_string(),
+            },
+            protocols: ProtocolConfig {
+                http1: true,
+                http2: true,
+                http3: true,
+                tls12: true,
+                tls13: true,
+            },
+            tls: TlsCertConfig::Acme,
+            limits: DomainLimits::default(),
+            optimization: OptimizationConfig::default(),
+            uptime_monitor: UptimeMonitorConfig::default(),
+            waf: DomainWafConfig::default(),
+            error_pages: ErrorPageConfig::DefaultTemplate,
+            challenge: ChallengeConfig::default(),
+        });
+        cfg.domains.push(DomainConfig {
+            domain: "noh3.example.com".to_string(),
+            mode: DomainMode::Proxy {
+                backend_url: "http://127.0.0.1:9000".to_string(),
+            },
+            protocols: ProtocolConfig {
+                http1: true,
+                http2: true,
+                http3: false,
+                tls12: true,
+                tls13: true,
+            },
+            tls: TlsCertConfig::Acme,
+            limits: DomainLimits::default(),
+            optimization: OptimizationConfig::default(),
+            uptime_monitor: UptimeMonitorConfig::default(),
+            waf: DomainWafConfig::default(),
+            error_pages: ErrorPageConfig::DefaultTemplate,
+            challenge: ChallengeConfig::default(),
+        });
+        engine.save_local(cfg).expect("save");
+
+        let peer: std::net::SocketAddr = "198.51.100.10:54321".parse().expect("addr");
+        let local: std::net::SocketAddr = "0.0.0.0:443".parse().expect("addr");
+        let conn = Arc::new(ConnectionMetadata::plaintext(peer, local));
+
+        let req_h3 = Request::builder()
+            .uri("/")
+            .header(HOST, "h3.example.com")
+            .body(Empty::<Bytes>::new().map_err(|e| match e {}).boxed())
+            .expect("req");
+        let resp_h3 =
+            dispatch_request(req_h3, Arc::clone(&conn), &engine, &DefaultL7Handler, 443).await;
+        assert_eq!(resp_h3.status(), StatusCode::OK);
+        assert_eq!(
+            resp_h3.headers().get(ALT_SVC).and_then(|v| v.to_str().ok()),
+            Some("h3=\":443\"; ma=86400")
+        );
+
+        let req_noh3 = Request::builder()
+            .uri("/")
+            .header(HOST, "noh3.example.com")
+            .body(Empty::<Bytes>::new().map_err(|e| match e {}).boxed())
+            .expect("req");
+        let resp_noh3 = dispatch_request(req_noh3, conn, &engine, &DefaultL7Handler, 443).await;
+        assert_eq!(resp_noh3.status(), StatusCode::OK);
+        assert!(resp_noh3.headers().get(ALT_SVC).is_none());
+    }
+}

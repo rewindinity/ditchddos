@@ -1,0 +1,935 @@
+use quinn_proto::ConnectionId;
+use quinn_proto::Side;
+use quinn_proto::TransportError;
+use quinn_proto::crypto::rustls::{HandshakeData as QuinnRustlsHandshakeData, QuicServerConfig};
+use quinn_proto::crypto::{
+    self, ExportKeyingMaterialError, HeaderKey, KeyPair, Keys, PacketKey, UnsupportedVersion,
+};
+use quinn_proto::transport_parameters::TransportParameters;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::any::Any;
+use std::borrow::Cow;
+use std::fmt::{self, Write as _};
+use std::io;
+use std::net::IpAddr;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use thiserror::Error;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+pub const MAX_CLIENT_HELLO_CAPTURE_BYTES: usize = 64 * 1024;
+
+const TLS_CONTENT_TYPE_HANDSHAKE: u8 = 0x16;
+const TLS_HANDSHAKE_CLIENT_HELLO: u8 = 0x01;
+
+const EXT_SERVER_NAME: u16 = 0x0000;
+const EXT_SIGNATURE_ALGORITHMS: u16 = 0x000d;
+const EXT_ALPN: u16 = 0x0010;
+const EXT_SUPPORTED_VERSIONS: u16 = 0x002b;
+
+pub const TLS_VERSION_1_2_WIRE: u16 = 0x0303;
+pub const TLS_VERSION_1_3_WIRE: u16 = 0x0304;
+
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum Ja4Error {
+    #[error("unexpected end of TLS buffer while reading {context}")]
+    UnexpectedEof { context: &'static str },
+
+    #[error("expected TLS Handshake record (0x16), got 0x{0:02x}")]
+    NotHandshakeRecord(u8),
+
+    #[error("expected TLS ClientHello message (0x01), got 0x{0:02x}")]
+    NotClientHello(u8),
+
+    #[error("malformed ClientHello field: {0}")]
+    MalformedField(&'static str),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Ja4Transport {
+    Tcp,
+    Quic,
+    Dtls,
+}
+
+impl Ja4Transport {
+    #[must_use]
+    pub const fn code(self) -> char {
+        match self {
+            Self::Tcp => 't',
+            Self::Quic => 'q',
+            Self::Dtls => 'd',
+        }
+    }
+}
+
+/// FoxIO JA4 TLS client fingerprint (`{a}_{b}_{c}`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Ja4Fingerprint(String);
+
+impl Ja4Fingerprint {
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn section_a(&self) -> &str {
+        self.0.split('_').next().unwrap_or(&self.0)
+    }
+
+    #[must_use]
+    pub fn section_b(&self) -> Option<&str> {
+        self.0.split('_').nth(1)
+    }
+
+    #[must_use]
+    pub fn section_c(&self) -> Option<&str> {
+        self.0.split('_').nth(2)
+    }
+}
+
+impl AsRef<str> for Ja4Fingerprint {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for Ja4Fingerprint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// RFC 8701 TLS GREASE placeholder check (`0x?a?a`).
+#[inline]
+#[must_use]
+pub const fn is_grease_u16(value: u16) -> bool {
+    (value & 0x0f0f) == 0x0a0a && (value >> 8) == (value & 0x00ff)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedClientHello {
+    pub legacy_version: u16,
+    pub supported_versions: Vec<u16>,
+    pub effective_version: u16,
+    pub sni: Option<String>,
+    pub cipher_suites: Vec<u16>,
+    pub extensions: Vec<u16>,
+    pub alpn_protocols: Vec<Vec<u8>>,
+    pub signature_algorithms: Vec<u16>,
+}
+
+impl ParsedClientHello {
+    #[must_use]
+    pub fn offers_tls12(&self) -> bool {
+        if self.supported_versions.is_empty() {
+            self.legacy_version == TLS_VERSION_1_2_WIRE
+        } else {
+            self.supported_versions.contains(&TLS_VERSION_1_2_WIRE)
+        }
+    }
+
+    #[must_use]
+    pub fn offers_tls13(&self) -> bool {
+        self.supported_versions.contains(&TLS_VERSION_1_3_WIRE)
+    }
+
+    #[must_use]
+    pub fn compute_ja4(&self, transport: Ja4Transport) -> Ja4Fingerprint {
+        let mut non_grease_ciphers: Vec<u16> = self
+            .cipher_suites
+            .iter()
+            .copied()
+            .filter(|&c| !is_grease_u16(c))
+            .collect();
+
+        let non_grease_extensions: Vec<u16> = self
+            .extensions
+            .iter()
+            .copied()
+            .filter(|&e| !is_grease_u16(e))
+            .collect();
+
+        let cipher_count = non_grease_ciphers.len().min(99);
+        let extension_count = non_grease_extensions.len().min(99);
+
+        let version_code = ja4_version_code(self.effective_version);
+        let sni_code = match self.sni.as_deref() {
+            Some(host) if !host.is_empty() && host.parse::<IpAddr>().is_err() => 'd',
+            _ => 'i',
+        };
+        let alpn_code = ja4_alpn_code(self.alpn_protocols.first().map(Vec::as_slice));
+
+        non_grease_ciphers.sort_unstable();
+        let ja4_b = if non_grease_ciphers.is_empty() {
+            "000000000000".to_string()
+        } else {
+            let ciphers_csv = join_u16_hex(&non_grease_ciphers);
+            truncated_sha256_12(ciphers_csv.as_bytes())
+        };
+
+        // JA4_c excludes SNI (0x0000) and ALPN (0x0010), sorts remaining extensions,
+        // and appends signature_algorithms in wire order.
+        let mut filtered_extensions: Vec<u16> = non_grease_extensions
+            .into_iter()
+            .filter(|&ext| ext != EXT_SERVER_NAME && ext != EXT_ALPN)
+            .collect();
+        filtered_extensions.sort_unstable();
+
+        let non_grease_sig_algs: Vec<u16> = self
+            .signature_algorithms
+            .iter()
+            .copied()
+            .filter(|&s| !is_grease_u16(s))
+            .collect();
+
+        let ja4_c = if filtered_extensions.is_empty() && non_grease_sig_algs.is_empty() {
+            "000000000000".to_string()
+        } else {
+            let mut raw_c = join_u16_hex(&filtered_extensions);
+            if !non_grease_sig_algs.is_empty() {
+                if !raw_c.is_empty() {
+                    raw_c.push('_');
+                }
+                raw_c.push_str(&join_u16_hex(&non_grease_sig_algs));
+            }
+            truncated_sha256_12(raw_c.as_bytes())
+        };
+
+        let fingerprint = format!(
+            "{}{version_code}{sni_code}{cipher_count:02}{extension_count:02}{}{}_{ja4_b}_{ja4_c}",
+            transport.code(),
+            alpn_code[0],
+            alpn_code[1],
+        );
+
+        Ja4Fingerprint(fingerprint)
+    }
+}
+
+pub fn parse_client_hello_records(record_bytes: &[u8]) -> Result<ParsedClientHello, Ja4Error> {
+    let mut cursor = ByteCursor::new(record_bytes);
+
+    let first_type = cursor.read_u8("TLS record content_type")?;
+    if first_type != TLS_CONTENT_TYPE_HANDSHAKE {
+        return Err(Ja4Error::NotHandshakeRecord(first_type));
+    }
+    let _legacy_record_ver = cursor.read_u16("TLS record version")?;
+    let first_len = usize::from(cursor.read_u16("TLS record length")?);
+    let first_fragment = cursor.read_slice(first_len, "TLS record payload")?;
+
+    if first_fragment.len() >= 4 {
+        let hs_len = read_u24_slice(&first_fragment[1..4]);
+        if let Some(total_hs_bytes) = hs_len.checked_add(4)
+            && first_fragment.len() >= total_hs_bytes
+        {
+            return parse_client_hello_handshake(&first_fragment[..total_hs_bytes]);
+        }
+    }
+
+    let mut assembled = Vec::with_capacity(first_fragment.len() + 512);
+    assembled.extend_from_slice(first_fragment);
+
+    loop {
+        if assembled.len() >= 4 {
+            let hs_len = read_u24_slice(&assembled[1..4]);
+            if let Some(total_hs_bytes) = hs_len.checked_add(4)
+                && assembled.len() >= total_hs_bytes
+            {
+                return parse_client_hello_handshake(&assembled[..total_hs_bytes]);
+            }
+        }
+
+        let rec_type = cursor.read_u8("continuation TLS record content_type")?;
+        if rec_type != TLS_CONTENT_TYPE_HANDSHAKE {
+            return Err(Ja4Error::NotHandshakeRecord(rec_type));
+        }
+        let _ver = cursor.read_u16("continuation TLS record version")?;
+        let rec_len = usize::from(cursor.read_u16("continuation TLS record length")?);
+        let fragment = cursor.read_slice(rec_len, "continuation TLS record payload")?;
+
+        if assembled.len().saturating_add(fragment.len()) > MAX_CLIENT_HELLO_CAPTURE_BYTES {
+            return Err(Ja4Error::MalformedField(
+                "ClientHello exceeds maximum capture size",
+            ));
+        }
+        assembled.extend_from_slice(fragment);
+    }
+}
+
+pub fn parse_client_hello_handshake(handshake_bytes: &[u8]) -> Result<ParsedClientHello, Ja4Error> {
+    let mut outer = ByteCursor::new(handshake_bytes);
+    let msg_type = outer.read_u8("handshake msg_type")?;
+    if msg_type != TLS_HANDSHAKE_CLIENT_HELLO {
+        return Err(Ja4Error::NotClientHello(msg_type));
+    }
+
+    let body_len = outer.read_u24("ClientHello length")?;
+    let body_bytes = outer.read_slice(body_len, "ClientHello body")?;
+    let mut body = ByteCursor::new(body_bytes);
+
+    let legacy_version = body.read_u16("ClientHello.legacy_version")?;
+    let _random = body.read_slice(32, "ClientHello.random")?;
+
+    let session_id_len = usize::from(body.read_u8("ClientHello.session_id length")?);
+    if session_id_len > 32 {
+        return Err(Ja4Error::MalformedField("session_id length > 32"));
+    }
+    let _session_id = body.read_slice(session_id_len, "ClientHello.session_id")?;
+
+    let cipher_bytes_len = usize::from(body.read_u16("ClientHello.cipher_suites length")?);
+    if cipher_bytes_len < 2 || !cipher_bytes_len.is_multiple_of(2) {
+        return Err(Ja4Error::MalformedField(
+            "invalid cipher_suites byte length",
+        ));
+    }
+    let mut cipher_cursor =
+        ByteCursor::new(body.read_slice(cipher_bytes_len, "ClientHello.cipher_suites")?);
+    let mut cipher_suites = Vec::with_capacity(cipher_bytes_len / 2);
+    while !cipher_cursor.is_empty() {
+        cipher_suites.push(cipher_cursor.read_u16("cipher_suite")?);
+    }
+
+    let compression_len = usize::from(body.read_u8("ClientHello.compression_methods length")?);
+    if compression_len == 0 {
+        return Err(Ja4Error::MalformedField("empty compression_methods"));
+    }
+    let _compression = body.read_slice(compression_len, "ClientHello.compression_methods")?;
+
+    let mut extensions = Vec::new();
+    let mut sni = None;
+    let mut supported_versions = Vec::new();
+    let mut alpn_protocols = Vec::new();
+    let mut signature_algorithms = Vec::new();
+
+    if !body.is_empty() {
+        let ext_total_len = usize::from(body.read_u16("ClientHello.extensions length")?);
+        let ext_block = body.read_slice(ext_total_len, "ClientHello.extensions")?;
+        let mut ext_cursor = ByteCursor::new(ext_block);
+
+        while !ext_cursor.is_empty() {
+            let ext_type = ext_cursor.read_u16("extension type")?;
+            let ext_len = usize::from(ext_cursor.read_u16("extension length")?);
+            let ext_data = ext_cursor.read_slice(ext_len, "extension payload")?;
+
+            extensions.push(ext_type);
+
+            match ext_type {
+                EXT_SERVER_NAME => {
+                    if let Some(host) = parse_sni_extension(ext_data) {
+                        sni = Some(host.into_owned());
+                    }
+                }
+                EXT_SUPPORTED_VERSIONS => {
+                    supported_versions = parse_supported_versions_extension(ext_data)?;
+                }
+                EXT_ALPN => {
+                    alpn_protocols = parse_alpn_extension(ext_data)?;
+                }
+                EXT_SIGNATURE_ALGORITHMS => {
+                    signature_algorithms = parse_signature_algorithms_extension(ext_data)?;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let effective_version = supported_versions
+        .iter()
+        .copied()
+        .max()
+        .unwrap_or(legacy_version);
+
+    Ok(ParsedClientHello {
+        legacy_version,
+        supported_versions,
+        effective_version,
+        sni,
+        cipher_suites,
+        extensions,
+        alpn_protocols,
+        signature_algorithms,
+    })
+}
+
+fn parse_sni_extension(data: &[u8]) -> Option<Cow<'_, str>> {
+    let mut cur = ByteCursor::new(data);
+    let list_len = usize::from(cur.read_u16("SNI list length").ok()?);
+    let mut list = ByteCursor::new(cur.read_slice(list_len, "SNI list").ok()?);
+
+    while !list.is_empty() {
+        let name_type = list.read_u8("SNI name_type").ok()?;
+        let name_len = usize::from(list.read_u16("SNI name_len").ok()?);
+        let raw_name = list.read_slice(name_len, "SNI host_name").ok()?;
+        if name_type == 0
+            && let Ok(host) = std::str::from_utf8(raw_name)
+        {
+            return Some(Cow::Borrowed(host));
+        }
+    }
+    None
+}
+
+fn parse_supported_versions_extension(data: &[u8]) -> Result<Vec<u16>, Ja4Error> {
+    let mut cur = ByteCursor::new(data);
+    let bytes_len = usize::from(cur.read_u8("supported_versions length")?);
+    if bytes_len == 0 || !bytes_len.is_multiple_of(2) {
+        return Err(Ja4Error::MalformedField(
+            "invalid supported_versions length",
+        ));
+    }
+    let mut list = ByteCursor::new(cur.read_slice(bytes_len, "supported_versions list")?);
+    let mut versions = Vec::with_capacity(bytes_len / 2);
+    while !list.is_empty() {
+        let ver = list.read_u16("supported_version")?;
+        if !is_grease_u16(ver) {
+            versions.push(ver);
+        }
+    }
+    Ok(versions)
+}
+
+fn parse_alpn_extension(data: &[u8]) -> Result<Vec<Vec<u8>>, Ja4Error> {
+    let mut cur = ByteCursor::new(data);
+    let list_len = usize::from(cur.read_u16("ALPN list length")?);
+    let mut list = ByteCursor::new(cur.read_slice(list_len, "ALPN list")?);
+    let mut protos = Vec::new();
+    while !list.is_empty() {
+        let proto_len = usize::from(list.read_u8("ALPN protocol length")?);
+        if proto_len == 0 {
+            return Err(Ja4Error::MalformedField("empty ALPN protocol entry"));
+        }
+        let proto = list.read_slice(proto_len, "ALPN protocol")?;
+        protos.push(proto.to_vec());
+    }
+    Ok(protos)
+}
+
+fn parse_signature_algorithms_extension(data: &[u8]) -> Result<Vec<u16>, Ja4Error> {
+    let mut cur = ByteCursor::new(data);
+    let list_len = usize::from(cur.read_u16("signature_algorithms length")?);
+    if list_len == 0 || !list_len.is_multiple_of(2) {
+        return Err(Ja4Error::MalformedField(
+            "invalid signature_algorithms length",
+        ));
+    }
+    let mut list = ByteCursor::new(cur.read_slice(list_len, "signature_algorithms list")?);
+    let mut schemes = Vec::with_capacity(list_len / 2);
+    while !list.is_empty() {
+        schemes.push(list.read_u16("signature_scheme")?);
+    }
+    Ok(schemes)
+}
+
+const fn ja4_version_code(version: u16) -> &'static str {
+    match version {
+        0x0304 => "13",
+        0x0303 => "12",
+        0x0302 => "11",
+        0x0301 => "10",
+        0x0300 => "s3",
+        0x0002 => "s2",
+        0xfefc => "d3",
+        0xfefd => "d2",
+        0xfeff => "d1",
+        _ => "00",
+    }
+}
+
+fn ja4_alpn_code(first_alpn: Option<&[u8]>) -> [char; 2] {
+    let Some(proto) = first_alpn.filter(|p| !p.is_empty()) else {
+        return ['0', '0'];
+    };
+
+    let first = proto[0];
+    let last = proto[proto.len() - 1];
+
+    if first.is_ascii_alphanumeric() && last.is_ascii_alphanumeric() {
+        [char::from(first), char::from(last)]
+    } else {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        [
+            char::from(HEX[usize::from(first >> 4)]),
+            char::from(HEX[usize::from(last & 0x0f)]),
+        ]
+    }
+}
+
+fn join_u16_hex(values: &[u16]) -> String {
+    if values.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(values.len() * 5 - 1);
+    for (idx, val) in values.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "{val:04x}");
+    }
+    out
+}
+
+fn truncated_sha256_12(input: &[u8]) -> String {
+    let digest = Sha256::digest(input);
+    let mut hex = String::with_capacity(12);
+    for byte in &digest[..6] {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+#[inline]
+const fn read_u24_slice(bytes: &[u8]) -> usize {
+    ((bytes[0] as usize) << 16) | ((bytes[1] as usize) << 8) | (bytes[2] as usize)
+}
+
+struct ByteCursor<'a> {
+    data: &'a [u8],
+    offset: usize,
+}
+
+impl<'a> ByteCursor<'a> {
+    const fn new(data: &'a [u8]) -> Self {
+        Self { data, offset: 0 }
+    }
+
+    const fn is_empty(&self) -> bool {
+        self.offset >= self.data.len()
+    }
+
+    fn read_slice(&mut self, len: usize, context: &'static str) -> Result<&'a [u8], Ja4Error> {
+        let end = self
+            .offset
+            .checked_add(len)
+            .ok_or(Ja4Error::UnexpectedEof { context })?;
+        if end > self.data.len() {
+            return Err(Ja4Error::UnexpectedEof { context });
+        }
+        let slice = &self.data[self.offset..end];
+        self.offset = end;
+        Ok(slice)
+    }
+
+    fn read_u8(&mut self, context: &'static str) -> Result<u8, Ja4Error> {
+        let slice = self.read_slice(1, context)?;
+        Ok(slice[0])
+    }
+
+    fn read_u16(&mut self, context: &'static str) -> Result<u16, Ja4Error> {
+        let slice = self.read_slice(2, context)?;
+        Ok(u16::from_be_bytes([slice[0], slice[1]]))
+    }
+
+    fn read_u24(&mut self, context: &'static str) -> Result<usize, Ja4Error> {
+        let slice = self.read_slice(3, context)?;
+        Ok(read_u24_slice(slice))
+    }
+}
+
+/// Captures raw `ClientHello` record bytes during [`tokio_rustls::LazyConfigAcceptor`],
+/// then acts as a pass-through stream once stopped.
+#[derive(Debug)]
+pub struct RecordingStream<IO> {
+    inner: IO,
+    recorded: Vec<u8>,
+    recording: bool,
+}
+
+impl<IO> RecordingStream<IO> {
+    #[must_use]
+    pub fn new(inner: IO) -> Self {
+        Self {
+            inner,
+            recorded: Vec::with_capacity(2048),
+            recording: true,
+        }
+    }
+
+    pub fn stop_recording_and_take(&mut self) -> Vec<u8> {
+        self.recording = false;
+        std::mem::take(&mut self.recorded)
+    }
+
+    #[must_use]
+    pub fn get_ref(&self) -> &IO {
+        &self.inner
+    }
+}
+
+impl<IO> AsyncRead for RecordingStream<IO>
+where
+    IO: AsyncRead + Unpin,
+{
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let poll = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if let Poll::Ready(Ok(())) = &poll
+            && self.recording
+        {
+            let newly_read = &buf.filled()[before..];
+            let available = MAX_CLIENT_HELLO_CAPTURE_BYTES.saturating_sub(self.recorded.len());
+            let to_copy = newly_read.len().min(available);
+            if to_copy > 0 {
+                self.recorded.extend_from_slice(&newly_read[..to_copy]);
+            }
+        }
+        poll
+    }
+}
+
+impl<IO> AsyncWrite for RecordingStream<IO>
+where
+    IO: AsyncWrite + Unpin,
+{
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct QuicHandshakeMetadata {
+    pub protocol: Option<Vec<u8>>,
+    pub server_name: Option<String>,
+    pub ja4: Option<Ja4Fingerprint>,
+    pub client_hello: Option<ParsedClientHello>,
+}
+
+/// Intercepts QUIC `CRYPTO` frames prior to handshake completion to extract [`Ja4Fingerprint`].
+pub struct Ja4QuicServerConfig {
+    inner: Arc<QuicServerConfig>,
+}
+
+impl Ja4QuicServerConfig {
+    #[must_use]
+    pub fn new(inner: Arc<QuicServerConfig>) -> Self {
+        Self { inner }
+    }
+}
+
+impl crypto::ServerConfig for Ja4QuicServerConfig {
+    fn initial_keys(
+        &self,
+        version: u32,
+        dst_cid: &ConnectionId,
+    ) -> Result<Keys, UnsupportedVersion> {
+        self.inner.initial_keys(version, dst_cid)
+    }
+
+    fn retry_tag(&self, version: u32, orig_dst_cid: &ConnectionId, packet: &[u8]) -> [u8; 16] {
+        self.inner.retry_tag(version, orig_dst_cid, packet)
+    }
+
+    fn start_session(
+        self: Arc<Self>,
+        version: u32,
+        params: &TransportParameters,
+    ) -> Box<dyn crypto::Session> {
+        let inner_session = Arc::clone(&self.inner).start_session(version, params);
+        Box::new(Ja4QuicSession {
+            inner: inner_session,
+            hs_buf: Vec::with_capacity(1536),
+            capturing: true,
+            parsed_hello: None,
+            ja4: None,
+        })
+    }
+}
+
+struct Ja4QuicSession {
+    inner: Box<dyn crypto::Session>,
+    hs_buf: Vec<u8>,
+    capturing: bool,
+    parsed_hello: Option<ParsedClientHello>,
+    ja4: Option<Ja4Fingerprint>,
+}
+
+impl crypto::Session for Ja4QuicSession {
+    fn initial_keys(&self, dst_cid: &ConnectionId, side: Side) -> Keys {
+        self.inner.initial_keys(dst_cid, side)
+    }
+
+    fn handshake_data(&self) -> Option<Box<dyn Any>> {
+        let raw = self.inner.handshake_data()?;
+        let (protocol, server_name) = match raw.downcast::<QuinnRustlsHandshakeData>() {
+            Ok(hs) => (hs.protocol, hs.server_name),
+            Err(_) => (None, None),
+        };
+        Some(Box::new(QuicHandshakeMetadata {
+            protocol,
+            server_name,
+            ja4: self.ja4.clone(),
+            client_hello: self.parsed_hello.clone(),
+        }))
+    }
+
+    fn peer_identity(&self) -> Option<Box<dyn Any>> {
+        self.inner.peer_identity()
+    }
+
+    fn early_crypto(&self) -> Option<(Box<dyn HeaderKey>, Box<dyn PacketKey>)> {
+        self.inner.early_crypto()
+    }
+
+    fn early_data_accepted(&self) -> Option<bool> {
+        self.inner.early_data_accepted()
+    }
+
+    fn is_handshaking(&self) -> bool {
+        self.inner.is_handshaking()
+    }
+
+    fn read_handshake(&mut self, buf: &[u8]) -> Result<bool, TransportError> {
+        if self.capturing && !buf.is_empty() {
+            let room = MAX_CLIENT_HELLO_CAPTURE_BYTES.saturating_sub(self.hs_buf.len());
+            let take = buf.len().min(room);
+            self.hs_buf.extend_from_slice(&buf[..take]);
+
+            if self.hs_buf.len() >= 4 {
+                let hs_len = read_u24_slice(&self.hs_buf[1..4]);
+                if let Some(total) = hs_len.checked_add(4)
+                    && self.hs_buf.len() >= total
+                {
+                    if let Ok(parsed) = parse_client_hello_handshake(&self.hs_buf[..total]) {
+                        self.ja4 = Some(parsed.compute_ja4(Ja4Transport::Quic));
+                        self.parsed_hello = Some(parsed);
+                    }
+                    self.capturing = false;
+                    self.hs_buf = Vec::new();
+                } else if self.hs_buf.len() >= MAX_CLIENT_HELLO_CAPTURE_BYTES {
+                    self.capturing = false;
+                    self.hs_buf = Vec::new();
+                }
+            }
+        }
+
+        self.inner.read_handshake(buf)
+    }
+
+    fn transport_parameters(&self) -> Result<Option<TransportParameters>, TransportError> {
+        self.inner.transport_parameters()
+    }
+
+    fn write_handshake(&mut self, buf: &mut Vec<u8>) -> Option<Keys> {
+        self.inner.write_handshake(buf)
+    }
+
+    fn next_1rtt_keys(&mut self) -> Option<KeyPair<Box<dyn PacketKey>>> {
+        self.inner.next_1rtt_keys()
+    }
+
+    fn is_valid_retry(&self, orig_dst_cid: &ConnectionId, header: &[u8], payload: &[u8]) -> bool {
+        self.inner.is_valid_retry(orig_dst_cid, header, payload)
+    }
+
+    fn export_keying_material(
+        &self,
+        output: &mut [u8],
+        label: &[u8],
+        context: &[u8],
+    ) -> Result<(), ExportKeyingMaterialError> {
+        self.inner.export_keying_material(output, label, context)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_canonical_foxio_client_hello_handshake() -> Vec<u8> {
+        // FoxIO reference vector: t13d1516h2_8daaf6152771_e5627efa2ab1
+        let mut body = Vec::new();
+        body.extend_from_slice(&0x0303u16.to_be_bytes());
+        body.extend_from_slice(&[0x42; 32]);
+        body.push(32);
+        body.extend_from_slice(&[0x11; 32]);
+
+        let ciphers: &[u16] = &[
+            0x2a2a, // GREASE
+            0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8, 0xc013, 0xc014,
+            0x009c, 0x009d, 0x002f, 0x0035,
+        ];
+        body.extend_from_slice(&((ciphers.len() * 2) as u16).to_be_bytes());
+        for &c in ciphers {
+            body.extend_from_slice(&c.to_be_bytes());
+        }
+
+        body.extend_from_slice(&[1, 0x00]);
+
+        let mut exts = Vec::new();
+        let push_ext = |buf: &mut Vec<u8>, ext_id: u16, payload: &[u8]| {
+            buf.extend_from_slice(&ext_id.to_be_bytes());
+            buf.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+            buf.extend_from_slice(payload);
+        };
+
+        push_ext(&mut exts, 0x1a1a, &[]);
+
+        let host = b"example.com";
+        let mut sni_payload = Vec::new();
+        sni_payload.extend_from_slice(&((host.len() + 3) as u16).to_be_bytes());
+        sni_payload.push(0x00);
+        sni_payload.extend_from_slice(&(host.len() as u16).to_be_bytes());
+        sni_payload.extend_from_slice(host);
+        push_ext(&mut exts, EXT_SERVER_NAME, &sni_payload);
+
+        push_ext(&mut exts, 0x0017, &[]);
+        push_ext(&mut exts, 0xff01, &[0x00]);
+        push_ext(&mut exts, 0x000a, &[0x00, 0x02, 0x00, 0x1d]);
+        push_ext(&mut exts, 0x000b, &[0x01, 0x00]);
+        push_ext(&mut exts, 0x0023, &[]);
+
+        let alpn_payload: &[u8] = &[
+            0x00, 0x0c, 0x02, b'h', b'2', 0x08, b'h', b't', b't', b'p', b'/', b'1', b'.', b'1',
+        ];
+        push_ext(&mut exts, EXT_ALPN, alpn_payload);
+        push_ext(&mut exts, 0x0005, &[0x01, 0x00, 0x00, 0x00, 0x00]);
+
+        let sig_algs: &[u16] = &[
+            0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601,
+        ];
+        let mut sig_payload = Vec::new();
+        sig_payload.extend_from_slice(&((sig_algs.len() * 2) as u16).to_be_bytes());
+        for &s in sig_algs {
+            sig_payload.extend_from_slice(&s.to_be_bytes());
+        }
+        push_ext(&mut exts, EXT_SIGNATURE_ALGORITHMS, &sig_payload);
+
+        push_ext(&mut exts, 0x0012, &[]);
+        push_ext(&mut exts, 0x0033, &[0x00, 0x00]);
+        push_ext(&mut exts, 0x002d, &[0x01, 0x01]);
+        push_ext(
+            &mut exts,
+            EXT_SUPPORTED_VERSIONS,
+            &[0x06, 0x3a, 0x3a, 0x03, 0x04, 0x03, 0x03],
+        );
+        push_ext(&mut exts, 0x001b, &[0x02, 0x00, 0x02]);
+        push_ext(&mut exts, 0x4469, &[]);
+        push_ext(&mut exts, 0x0015, &[0x00; 16]);
+        push_ext(&mut exts, 0xbaba, &[0x00]);
+
+        body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+        body.extend_from_slice(&exts);
+
+        let mut handshake = Vec::with_capacity(4 + body.len());
+        handshake.push(TLS_HANDSHAKE_CLIENT_HELLO);
+        let len = body.len();
+        handshake.push(((len >> 16) & 0xff) as u8);
+        handshake.push(((len >> 8) & 0xff) as u8);
+        handshake.push((len & 0xff) as u8);
+        handshake.extend_from_slice(&body);
+        handshake
+    }
+
+    fn wrap_in_tls_records(handshake: &[u8], chunk_size: usize) -> Vec<u8> {
+        let mut records = Vec::new();
+        for chunk in handshake.chunks(chunk_size) {
+            records.push(TLS_CONTENT_TYPE_HANDSHAKE);
+            records.extend_from_slice(&0x0301u16.to_be_bytes());
+            records.extend_from_slice(&(chunk.len() as u16).to_be_bytes());
+            records.extend_from_slice(chunk);
+        }
+        records
+    }
+
+    #[test]
+    fn computes_exact_foxio_canonical_ja4_vector_for_tcp_and_quic() {
+        let hs = build_canonical_foxio_client_hello_handshake();
+        let single_record = wrap_in_tls_records(&hs, 16_384);
+
+        let parsed = parse_client_hello_records(&single_record).expect("valid ClientHello");
+        assert_eq!(parsed.sni.as_deref(), Some("example.com"));
+        assert!(parsed.offers_tls13());
+        assert!(parsed.offers_tls12());
+        assert_eq!(parsed.effective_version, TLS_VERSION_1_3_WIRE);
+
+        let tcp_ja4 = parsed.compute_ja4(Ja4Transport::Tcp);
+        assert_eq!(tcp_ja4.as_str(), "t13d1516h2_8daaf6152771_e5627efa2ab1");
+        assert_eq!(tcp_ja4.section_a(), "t13d1516h2");
+        assert_eq!(tcp_ja4.section_b(), Some("8daaf6152771"));
+        assert_eq!(tcp_ja4.section_c(), Some("e5627efa2ab1"));
+
+        let quic_ja4 = parsed.compute_ja4(Ja4Transport::Quic);
+        assert_eq!(quic_ja4.as_str(), "q13d1516h2_8daaf6152771_e5627efa2ab1");
+    }
+
+    #[test]
+    fn reassembles_client_hello_split_across_multiple_tls_records() {
+        let hs = build_canonical_foxio_client_hello_handshake();
+        let multi_records = wrap_in_tls_records(&hs, 37);
+
+        let parsed = parse_client_hello_records(&multi_records).expect("reassembled ClientHello");
+        assert_eq!(
+            parsed.compute_ja4(Ja4Transport::Tcp).as_str(),
+            "t13d1516h2_8daaf6152771_e5627efa2ab1"
+        );
+    }
+
+    #[test]
+    fn handles_no_sni_no_extensions_tls12_client_hello() {
+        let mut body = Vec::new();
+        body.extend_from_slice(&0x0303u16.to_be_bytes());
+        body.extend_from_slice(&[0xaa; 32]);
+        body.push(0);
+        body.extend_from_slice(&2u16.to_be_bytes());
+        body.extend_from_slice(&0x002fu16.to_be_bytes());
+        body.extend_from_slice(&[1, 0x00]);
+
+        let mut hs = vec![TLS_HANDSHAKE_CLIENT_HELLO, 0, 0, body.len() as u8];
+        hs.extend_from_slice(&body);
+        let rec = wrap_in_tls_records(&hs, 1024);
+
+        let parsed = parse_client_hello_records(&rec).expect("minimal TLS 1.2 ClientHello");
+        assert!(parsed.sni.is_none());
+        assert!(parsed.offers_tls12());
+        assert!(!parsed.offers_tls13());
+
+        let ja4 = parsed.compute_ja4(Ja4Transport::Tcp);
+        assert_eq!(ja4.section_a(), "t12i010000");
+        assert_eq!(ja4.section_c(), Some("000000000000"));
+    }
+
+    #[test]
+    fn rejects_truncated_or_non_handshake_records_without_panicking() {
+        assert_eq!(
+            parse_client_hello_records(&[]),
+            Err(Ja4Error::UnexpectedEof {
+                context: "TLS record content_type"
+            })
+        );
+        assert_eq!(
+            parse_client_hello_records(&[0x17, 0x03, 0x03, 0x00, 0x01, 0x00]),
+            Err(Ja4Error::NotHandshakeRecord(0x17))
+        );
+    }
+}
