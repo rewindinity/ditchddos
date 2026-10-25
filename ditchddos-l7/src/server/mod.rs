@@ -5,7 +5,7 @@ mod tcp;
 
 use crate::RuntimeContext;
 use crate::config::ConfigEngine;
-use crate::tls::{CertRegistry, TlsError, TlsPolicyMatrix};
+use crate::tls::{AcmeChallengeStore, AcmeManager, CertRegistry, TlsError, TlsPolicyMatrix};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -53,6 +53,8 @@ pub enum ServerError {
 pub struct L7ServerBuilder {
     config_engine: ConfigEngine,
     cert_registry: Option<Arc<CertRegistry>>,
+    acme_challenges: Option<Arc<AcmeChallengeStore>>,
+    acme_manager: Option<Arc<AcmeManager>>,
     handler: Arc<dyn RequestHandler>,
     handshake_timeout: Duration,
     http_bind_override: Option<SocketAddr>,
@@ -65,6 +67,8 @@ impl L7ServerBuilder {
         Self {
             config_engine,
             cert_registry: None,
+            acme_challenges: None,
+            acme_manager: None,
             handler: Arc::new(DefaultL7Handler),
             handshake_timeout: DEFAULT_TLS_HANDSHAKE_TIMEOUT,
             http_bind_override: None,
@@ -74,13 +78,47 @@ impl L7ServerBuilder {
 
     pub fn from_runtime(runtime: &RuntimeContext) -> Result<Self, ServerError> {
         let cfg = runtime.config_engine.load();
-        let registry = CertRegistry::from_config_and_layout(&cfg, &runtime.layout)?;
-        Ok(Self::new(runtime.config_engine.clone()).cert_registry(Arc::new(registry)))
+        let registry = Arc::new(CertRegistry::from_config_and_layout(&cfg, &runtime.layout)?);
+        drop(cfg);
+
+        let challenges = Arc::new(AcmeChallengeStore::new());
+        let acme_manager = Arc::new(
+            AcmeManager::builder(
+                runtime.config_engine.clone(),
+                runtime.layout.clone(),
+                Arc::clone(&registry),
+                Arc::clone(&challenges),
+            )
+            .build(),
+        );
+
+        Ok(Self::new(runtime.config_engine.clone())
+            .cert_registry(registry)
+            .acme_challenges(challenges)
+            .acme_manager(acme_manager))
     }
 
     #[must_use]
     pub fn cert_registry(mut self, registry: Arc<CertRegistry>) -> Self {
         self.cert_registry = Some(registry);
+        self
+    }
+
+    #[must_use]
+    pub fn acme_challenges(mut self, store: Arc<AcmeChallengeStore>) -> Self {
+        self.acme_challenges = Some(store);
+        self
+    }
+
+    #[must_use]
+    pub fn acme_manager(mut self, manager: Arc<AcmeManager>) -> Self {
+        if self.cert_registry.is_none() {
+            self.cert_registry = Some(Arc::clone(manager.cert_registry()));
+        }
+        if self.acme_challenges.is_none() {
+            self.acme_challenges = Some(Arc::clone(manager.challenge_store()));
+        }
+        self.acme_manager = Some(manager);
         self
     }
 
@@ -118,6 +156,9 @@ impl L7ServerBuilder {
         let cert_registry = self
             .cert_registry
             .unwrap_or_else(|| Arc::new(CertRegistry::new()));
+        let acme_challenges = self
+            .acme_challenges
+            .unwrap_or_else(|| Arc::new(AcmeChallengeStore::new()));
         let policy_matrix =
             TlsPolicyMatrix::build(self.config_engine.clone(), Arc::clone(&cert_registry))?;
 
@@ -156,6 +197,7 @@ impl L7ServerBuilder {
         let http_task = tokio::spawn(tcp::run_http_tcp_listener(
             http_listener,
             self.config_engine.clone(),
+            Arc::clone(&acme_challenges),
             Arc::clone(&self.handler),
             quic_port,
             shutdown_rx.clone(),
@@ -164,6 +206,7 @@ impl L7ServerBuilder {
         let https_task = tokio::spawn(tcp::run_https_tcp_listener(
             https_listener,
             policy_matrix,
+            Arc::clone(&acme_challenges),
             Arc::clone(&self.handler),
             quic_port,
             self.handshake_timeout,
@@ -173,16 +216,23 @@ impl L7ServerBuilder {
         let h3_task = tokio::spawn(quic::run_h3_udp_listener(
             quic_endpoint,
             self.config_engine.clone(),
+            Arc::clone(&acme_challenges),
             self.handler,
             quic_port,
             self.handshake_timeout,
-            shutdown_rx,
+            shutdown_rx.clone(),
         ));
+
+        let acme_task = self
+            .acme_manager
+            .as_ref()
+            .map(|mgr| tokio::spawn(Arc::clone(mgr).run_renewal_worker(shutdown_rx)));
 
         info!(
             %http_addr,
             %https_tcp_addr,
             %https_udp_addr,
+            acme_worker_enabled = acme_task.is_some(),
             "DitchDDoS L7 HTTP/1.1, HTTP/2, and HTTP/3 listeners active"
         );
 
@@ -191,10 +241,13 @@ impl L7ServerBuilder {
             https_tcp_addr,
             https_udp_addr,
             cert_registry,
+            acme_challenges,
+            acme_manager: self.acme_manager,
             shutdown_tx,
             http_task,
             https_task,
             h3_task,
+            acme_task,
         })
     }
 }
@@ -204,10 +257,13 @@ pub struct L7Server {
     https_tcp_addr: SocketAddr,
     https_udp_addr: SocketAddr,
     cert_registry: Arc<CertRegistry>,
+    acme_challenges: Arc<AcmeChallengeStore>,
+    acme_manager: Option<Arc<AcmeManager>>,
     shutdown_tx: watch::Sender<bool>,
     http_task: JoinHandle<()>,
     https_task: JoinHandle<()>,
     h3_task: JoinHandle<()>,
+    acme_task: Option<JoinHandle<()>>,
 }
 
 impl L7Server {
@@ -240,6 +296,16 @@ impl L7Server {
         &self.cert_registry
     }
 
+    #[must_use]
+    pub const fn acme_challenges(&self) -> &Arc<AcmeChallengeStore> {
+        &self.acme_challenges
+    }
+
+    #[must_use]
+    pub const fn acme_manager(&self) -> Option<&Arc<AcmeManager>> {
+        self.acme_manager.as_ref()
+    }
+
     pub fn initiate_shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
     }
@@ -247,6 +313,9 @@ impl L7Server {
     pub async fn shutdown(self) {
         self.initiate_shutdown();
         let _ = tokio::join!(self.http_task, self.https_task, self.h3_task);
+        if let Some(acme_task) = self.acme_task {
+            let _ = acme_task.await;
+        }
     }
 }
 

@@ -2,8 +2,8 @@ use crate::config::ConfigEngine;
 use crate::server::handler::{BodyError, ReqBody, RequestHandler, dispatch_request};
 use crate::server::metadata::ConnectionMetadata;
 use crate::tls::{
-    Ja4Transport, NegotiatedAlpn, RecordingStream, TlsPolicyMatrix, TlsProtocolVersion,
-    parse_client_hello_records,
+    AcmeChallengeStore, Ja4Transport, NegotiatedAlpn, RecordingStream, TlsPolicyMatrix,
+    TlsProtocolVersion, parse_client_hello_records,
 };
 use http::Request;
 use http_body_util::BodyExt;
@@ -23,6 +23,7 @@ use tracing::{debug, trace, warn};
 pub(crate) async fn run_http_tcp_listener(
     listener: TcpListener,
     config_engine: ConfigEngine,
+    acme_challenges: Arc<AcmeChallengeStore>,
     handler: Arc<dyn RequestHandler>,
     quic_port: u16,
     mut shutdown_rx: watch::Receiver<bool>,
@@ -49,6 +50,7 @@ pub(crate) async fn run_http_tcp_listener(
                 let local_addr = stream.local_addr().ok().or(local_fallback).unwrap_or(peer_addr);
                 let conn_meta = Arc::new(ConnectionMetadata::plaintext(peer_addr, local_addr));
                 let cfg_engine = config_engine.clone();
+                let challenges = Arc::clone(&acme_challenges);
                 let req_handler = Arc::clone(&handler);
                 let mut conn_shutdown = shutdown_rx.clone();
 
@@ -56,11 +58,20 @@ pub(crate) async fn run_http_tcp_listener(
                     let svc = service_fn(move |req: Request<Incoming>| {
                         let meta = Arc::clone(&conn_meta);
                         let cfg = cfg_engine.clone();
+                        let acme = Arc::clone(&challenges);
                         let h = Arc::clone(&req_handler);
                         async move {
                             let mapped_req: Request<ReqBody> =
                                 req.map(|incoming| incoming.map_err(BodyError::Hyper).boxed());
-                            let resp = dispatch_request(mapped_req, meta, &cfg, h.as_ref(), quic_port).await;
+                            let resp = dispatch_request(
+                                mapped_req,
+                                meta,
+                                &cfg,
+                                acme.as_ref(),
+                                h.as_ref(),
+                                quic_port,
+                            )
+                            .await;
                             Ok::<_, Infallible>(resp)
                         }
                     });
@@ -89,6 +100,7 @@ pub(crate) async fn run_http_tcp_listener(
 pub(crate) async fn run_https_tcp_listener(
     listener: TcpListener,
     policy_matrix: TlsPolicyMatrix,
+    acme_challenges: Arc<AcmeChallengeStore>,
     handler: Arc<dyn RequestHandler>,
     quic_port: u16,
     handshake_timeout: Duration,
@@ -115,6 +127,7 @@ pub(crate) async fn run_https_tcp_listener(
                 let _ = stream.set_nodelay(true);
                 let local_addr = stream.local_addr().ok().or(local_fallback).unwrap_or(peer_addr);
                 let matrix = policy_matrix.clone();
+                let challenges = Arc::clone(&acme_challenges);
                 let req_handler = Arc::clone(&handler);
                 let mut conn_shutdown = shutdown_rx.clone();
 
@@ -124,6 +137,7 @@ pub(crate) async fn run_https_tcp_listener(
                         peer_addr,
                         local_addr,
                         matrix,
+                        challenges,
                         req_handler,
                         quic_port,
                         handshake_timeout,
@@ -142,6 +156,7 @@ async fn serve_https_connection(
     peer_addr: std::net::SocketAddr,
     local_addr: std::net::SocketAddr,
     policy_matrix: TlsPolicyMatrix,
+    acme_challenges: Arc<AcmeChallengeStore>,
     handler: Arc<dyn RequestHandler>,
     quic_port: u16,
     handshake_timeout: Duration,
@@ -226,11 +241,14 @@ async fn serve_https_connection(
     let svc = service_fn(move |req: Request<Incoming>| {
         let meta = Arc::clone(&conn_meta);
         let cfg = cfg_engine.clone();
+        let acme = Arc::clone(&acme_challenges);
         let h = Arc::clone(&handler);
         async move {
             let mapped_req: Request<ReqBody> =
                 req.map(|incoming| incoming.map_err(BodyError::Hyper).boxed());
-            let resp = dispatch_request(mapped_req, meta, &cfg, h.as_ref(), quic_port).await;
+            let resp =
+                dispatch_request(mapped_req, meta, &cfg, acme.as_ref(), h.as_ref(), quic_port)
+                    .await;
             Ok::<_, Infallible>(resp)
         }
     });

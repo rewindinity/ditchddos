@@ -2,7 +2,7 @@ use crate::config::ConfigEngine;
 use crate::server::handler::{BodyError, ReqBody, RequestHandler, dispatch_request};
 use crate::server::metadata::ConnectionMetadata;
 use crate::server::tcp::wait_for_shutdown;
-use crate::tls::{NegotiatedAlpn, QuicHandshakeMetadata};
+use crate::tls::{AcmeChallengeStore, NegotiatedAlpn, QuicHandshakeMetadata};
 use bytes::{Buf, Bytes};
 use h3::server::RequestStream;
 use http::header::{CONNECTION, HeaderName, TRANSFER_ENCODING, UPGRADE};
@@ -22,6 +22,7 @@ const PROXY_CONNECTION_HEADER: HeaderName = HeaderName::from_static("proxy-conne
 pub(crate) async fn run_h3_udp_listener(
     endpoint: quinn::Endpoint,
     config_engine: ConfigEngine,
+    acme_challenges: Arc<AcmeChallengeStore>,
     handler: Arc<dyn RequestHandler>,
     quic_port: u16,
     handshake_timeout: Duration,
@@ -45,6 +46,7 @@ pub(crate) async fn run_h3_udp_listener(
                 let peer_addr = incoming.remote_address();
                 let local_addr = local_fallback.unwrap_or(peer_addr);
                 let cfg_engine = config_engine.clone();
+                let challenges = Arc::clone(&acme_challenges);
                 let req_handler = Arc::clone(&handler);
                 let mut conn_shutdown = shutdown_rx.clone();
 
@@ -54,6 +56,7 @@ pub(crate) async fn run_h3_udp_listener(
                         peer_addr,
                         local_addr,
                         cfg_engine,
+                        challenges,
                         req_handler,
                         quic_port,
                         handshake_timeout,
@@ -72,6 +75,7 @@ async fn serve_quic_connection(
     peer_addr: std::net::SocketAddr,
     local_addr: std::net::SocketAddr,
     config_engine: ConfigEngine,
+    acme_challenges: Arc<AcmeChallengeStore>,
     handler: Arc<dyn RequestHandler>,
     quic_port: u16,
     handshake_timeout: Duration,
@@ -126,10 +130,13 @@ async fn serve_quic_connection(
                     Ok(Some(resolver)) => {
                         let meta = Arc::clone(&conn_meta);
                         let cfg = config_engine.clone();
+                        let acme = Arc::clone(&acme_challenges);
                         let h = Arc::clone(&handler);
 
                         tokio::spawn(async move {
-                            if let Err(err) = handle_h3_request(resolver, meta, cfg, h, quic_port).await {
+                            if let Err(err) =
+                                handle_h3_request(resolver, meta, cfg, acme, h, quic_port).await
+                            {
                                 trace!(%peer_addr, error = ?err, "HTTP/3 request stream ended with error");
                             }
                         });
@@ -149,6 +156,7 @@ async fn handle_h3_request(
     resolver: h3::server::RequestResolver<h3_quinn::Connection, Bytes>,
     conn_meta: Arc<ConnectionMetadata>,
     config_engine: ConfigEngine,
+    acme_challenges: Arc<AcmeChallengeStore>,
     handler: Arc<dyn RequestHandler>,
     quic_port: u16,
 ) -> Result<(), h3::error::StreamError> {
@@ -161,8 +169,15 @@ async fn handle_h3_request(
     let body: ReqBody = H3RecvBody::new(recv_stream).boxed();
     let req = Request::from_parts(parts, body);
 
-    let response =
-        dispatch_request(req, conn_meta, &config_engine, handler.as_ref(), quic_port).await;
+    let response = dispatch_request(
+        req,
+        conn_meta,
+        &config_engine,
+        acme_challenges.as_ref(),
+        handler.as_ref(),
+        quic_port,
+    )
+    .await;
 
     let (mut resp_parts, mut resp_body) = response.into_parts();
     resp_parts.version = Version::HTTP_3;

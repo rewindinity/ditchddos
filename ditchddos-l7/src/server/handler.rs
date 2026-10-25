@@ -2,9 +2,10 @@ use crate::config::{
     ConfigEngine, DitchConfig, ProtocolConfig, matches_domain_pattern, normalize_domain,
 };
 use crate::server::metadata::{ConnectionMetadata, RequestContext, TransportSecurity};
+use crate::tls::{ACME_CHALLENGE_PREFIX, AcmeChallengeStore};
 use bytes::Bytes;
-use http::header::{ALT_SVC, CONTENT_TYPE, HOST, HeaderValue};
-use http::{Request, Response, StatusCode, Version};
+use http::header::{ALT_SVC, CACHE_CONTROL, CONTENT_TYPE, HOST, HeaderValue};
+use http::{Method, Request, Response, StatusCode, Version};
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Empty, Full};
 use std::convert::Infallible;
@@ -90,6 +91,7 @@ pub(crate) async fn dispatch_request(
     req: Request<ReqBody>,
     connection: Arc<ConnectionMetadata>,
     config_engine: &ConfigEngine,
+    acme_challenges: &AcmeChallengeStore,
     handler: &dyn RequestHandler,
     quic_port: u16,
 ) -> Response<RespBody> {
@@ -100,6 +102,10 @@ pub(crate) async fn dispatch_request(
     let host = normalize_domain(raw_host).into_owned();
     if host.is_empty() {
         return plain_status_response(StatusCode::BAD_REQUEST, "Empty Host header\n");
+    }
+
+    if let Some(acme_response) = try_handle_acme_challenge(&req, acme_challenges) {
+        return acme_response;
     }
 
     let config = config_engine.snapshot();
@@ -139,6 +145,45 @@ pub(crate) async fn dispatch_request(
         let ctx = RequestContext::new(connection, config, host, None);
         handler.handle(req, ctx).await
     }
+}
+
+/// Intercepts `/.well-known/acme-challenge/{token}` from RAM before WAF, Captcha, or upstream routing.
+fn try_handle_acme_challenge(
+    req: &Request<ReqBody>,
+    acme_challenges: &AcmeChallengeStore,
+) -> Option<Response<RespBody>> {
+    let token = req.uri().path().strip_prefix(ACME_CHALLENGE_PREFIX)?;
+
+    if req.method() != Method::GET && req.method() != Method::HEAD {
+        return Some(plain_status_response(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "Method Not Allowed\n",
+        ));
+    }
+
+    let Some(key_auth) = acme_challenges.get(token) else {
+        let mut not_found = plain_status_response(StatusCode::NOT_FOUND, "ACME token not found\n");
+        not_found
+            .headers_mut()
+            .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return Some(not_found);
+    };
+
+    let body = if req.method() == Method::HEAD {
+        empty_response_body()
+    } else {
+        full_response_body(key_auth)
+    };
+
+    let mut resp = Response::new(body);
+    *resp.status_mut() = StatusCode::OK;
+    resp.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Some(resp)
 }
 
 /// Prevents HTTP/2 connection coalescing or domain fronting from bypassing per-domain TLS policy.
@@ -338,13 +383,21 @@ mod tests {
         let local: std::net::SocketAddr = "0.0.0.0:443".parse().expect("addr");
         let conn = Arc::new(ConnectionMetadata::plaintext(peer, local));
 
+        let acme_store = AcmeChallengeStore::new();
         let req_h3 = Request::builder()
             .uri("/")
             .header(HOST, "h3.example.com")
             .body(Empty::<Bytes>::new().map_err(|e| match e {}).boxed())
             .expect("req");
-        let resp_h3 =
-            dispatch_request(req_h3, Arc::clone(&conn), &engine, &DefaultL7Handler, 443).await;
+        let resp_h3 = dispatch_request(
+            req_h3,
+            Arc::clone(&conn),
+            &engine,
+            &acme_store,
+            &DefaultL7Handler,
+            443,
+        )
+        .await;
         assert_eq!(resp_h3.status(), StatusCode::OK);
         assert_eq!(
             resp_h3.headers().get(ALT_SVC).and_then(|v| v.to_str().ok()),
@@ -356,7 +409,8 @@ mod tests {
             .header(HOST, "noh3.example.com")
             .body(Empty::<Bytes>::new().map_err(|e| match e {}).boxed())
             .expect("req");
-        let resp_noh3 = dispatch_request(req_noh3, conn, &engine, &DefaultL7Handler, 443).await;
+        let resp_noh3 =
+            dispatch_request(req_noh3, conn, &engine, &acme_store, &DefaultL7Handler, 443).await;
         assert_eq!(resp_noh3.status(), StatusCode::OK);
         assert!(resp_noh3.headers().get(ALT_SVC).is_none());
     }

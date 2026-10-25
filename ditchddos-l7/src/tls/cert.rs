@@ -2,14 +2,17 @@ use crate::config::{DitchConfig, TlsCertConfig, normalize_domain};
 use crate::layout::DirectoryLayout;
 use crate::tls::ring_crypto_provider;
 use arc_swap::ArcSwap;
+use rustls::pki_types::CertificateDer;
 use rustls::sign::CertifiedKey;
 use std::collections::HashMap;
 use std::fs;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 #[derive(Debug, Error)]
 pub enum TlsError {
@@ -29,6 +32,9 @@ pub enum TlsError {
 
     #[error("certificate PEM `{path}` did not contain any X.509 certificates")]
     EmptyCertChain { path: PathBuf },
+
+    #[error("failed to parse leaf X.509 certificate for `{label}`: {reason}")]
+    ParseX509 { label: String, reason: String },
 
     #[error("failed to parse PEM private key `{path}`: {source}")]
     ParseKeyPem {
@@ -56,6 +62,9 @@ pub enum TlsError {
         source: rustls::Error,
     },
 
+    #[error("invalid DNS domain identifier `{domain}`")]
+    InvalidDomainName { domain: String },
+
     #[error("failed to build rustls ServerConfig: {0}")]
     BuildServerConfig(#[from] rustls::Error),
 
@@ -63,6 +72,120 @@ pub enum TlsError {
         "failed to build QUIC TLS ServerConfig: missing TLS_AES_128_GCM_SHA256 initial cipher suite"
     )]
     QuicInitialCipherSuite,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CertSource {
+    Custom,
+    Acme,
+}
+
+#[derive(Debug, Clone)]
+pub struct RegisteredCert {
+    certified_key: Arc<CertifiedKey>,
+    not_before_unix_secs: i64,
+    not_after_unix_secs: i64,
+    source: CertSource,
+}
+
+impl RegisteredCert {
+    pub fn from_certified_key(
+        certified_key: Arc<CertifiedKey>,
+        source: CertSource,
+        label: &str,
+    ) -> Result<Self, TlsError> {
+        let leaf = certified_key
+            .end_entity_cert()
+            .map_err(|_| TlsError::EmptyCertChain {
+                path: PathBuf::from(label),
+            })?;
+        let (not_before_unix_secs, not_after_unix_secs) =
+            parse_leaf_validity_unix_secs(leaf, label)?;
+
+        Ok(Self {
+            certified_key,
+            not_before_unix_secs,
+            not_after_unix_secs,
+            source,
+        })
+    }
+
+    #[must_use]
+    pub const fn certified_key(&self) -> &Arc<CertifiedKey> {
+        &self.certified_key
+    }
+
+    #[must_use]
+    pub const fn not_before_unix_secs(&self) -> i64 {
+        self.not_before_unix_secs
+    }
+
+    #[must_use]
+    pub const fn not_after_unix_secs(&self) -> i64 {
+        self.not_after_unix_secs
+    }
+
+    #[must_use]
+    pub const fn source(&self) -> CertSource {
+        self.source
+    }
+
+    #[must_use]
+    pub fn expires_within(&self, now: SystemTime, window: Duration) -> bool {
+        let now_secs = now
+            .duration_since(UNIX_EPOCH)
+            .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+            .unwrap_or(0);
+        let window_secs = i64::try_from(window.as_secs()).unwrap_or(i64::MAX);
+        self.not_after_unix_secs.saturating_sub(now_secs) <= window_secs
+    }
+
+    fn same_leaf_der(&self, other: &Self) -> bool {
+        match (
+            self.certified_key.end_entity_cert(),
+            other.certified_key.end_entity_cert(),
+        ) {
+            (Ok(a), Ok(b)) => a.as_ref() == b.as_ref() && self.source == other.source,
+            _ => false,
+        }
+    }
+}
+
+pub fn parse_leaf_validity_unix_secs(
+    cert_der: &CertificateDer<'_>,
+    label: &str,
+) -> Result<(i64, i64), TlsError> {
+    let (_, parsed) = x509_parser::parse_x509_certificate(cert_der.as_ref()).map_err(|err| {
+        TlsError::ParseX509 {
+            label: label.to_string(),
+            reason: err.to_string(),
+        }
+    })?;
+    let validity = parsed.validity();
+    Ok((
+        validity.not_before.timestamp(),
+        validity.not_after.timestamp(),
+    ))
+}
+
+pub fn load_registered_cert_from_pem_bytes(
+    cert_pem: &[u8],
+    key_pem: &[u8],
+    label: &str,
+    source: CertSource,
+) -> Result<RegisteredCert, TlsError> {
+    let certified_key = load_certified_key_from_pem_bytes(cert_pem, key_pem, label)?;
+    RegisteredCert::from_certified_key(certified_key, source, label)
+}
+
+pub fn load_registered_cert_from_pem_files(
+    cert_path: &Path,
+    key_path: &Path,
+    source: CertSource,
+) -> Result<RegisteredCert, TlsError> {
+    let certified_key = load_certified_key_from_pem_files(cert_path, key_path)?;
+    let label = cert_path.display().to_string();
+    RegisteredCert::from_certified_key(certified_key, source, &label)
 }
 
 pub fn load_certified_key_from_pem_bytes(
@@ -131,10 +254,45 @@ pub fn load_certified_key_from_pem_files(
     load_certified_key_from_pem_bytes(&cert_bytes, &key_bytes, &label)
 }
 
+#[must_use]
+pub fn is_valid_dns_domain_or_wildcard(domain: &str) -> bool {
+    let canonical = normalize_domain(domain);
+    let body = canonical.strip_prefix("*.").unwrap_or(&canonical);
+    if body.is_empty() || body.len() > 253 || !body.contains('.') {
+        return false;
+    }
+
+    body.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
+pub fn acme_cert_paths(domain: &str, acme_dir: &Path) -> Result<(PathBuf, PathBuf), TlsError> {
+    let canonical = normalize_domain(domain);
+    if !is_valid_dns_domain_or_wildcard(&canonical) {
+        return Err(TlsError::InvalidDomainName {
+            domain: domain.to_string(),
+        });
+    }
+
+    let sanitized = canonical.replace("*.", "_wildcard_.");
+    Ok((
+        acme_dir.join(format!("{sanitized}.pem")),
+        acme_dir.join(format!("{sanitized}.key")),
+    ))
+}
+
 /// Lock-free certificate store backed by [`ArcSwap`] for zero-contention TLS handshakes and ACME hot-swaps.
 #[derive(Debug, Clone)]
 pub struct CertRegistry {
-    entries: Arc<ArcSwap<HashMap<String, Arc<CertifiedKey>>>>,
+    entries: Arc<ArcSwap<HashMap<String, RegisteredCert>>>,
+    generation: Arc<AtomicU64>,
 }
 
 impl Default for CertRegistry {
@@ -148,6 +306,7 @@ impl CertRegistry {
     pub fn new() -> Self {
         Self {
             entries: Arc::new(ArcSwap::from_pointee(HashMap::new())),
+            generation: Arc::new(AtomicU64::new(1)),
         }
     }
 
@@ -165,6 +324,7 @@ impl CertRegistry {
         config: &DitchConfig,
         layout: &DirectoryLayout,
     ) -> Result<usize, TlsError> {
+        let current_snapshot = self.entries.load_full();
         let mut next_map = HashMap::with_capacity(config.domains.len());
 
         for domain_cfg in &config.domains {
@@ -182,26 +342,39 @@ impl CertRegistry {
                         resolve_cert_path(cert_path, layout.certs_custom_dir(), layout.base_dir());
                     let resolved_key =
                         resolve_cert_path(key_path, layout.certs_custom_dir(), layout.base_dir());
-                    let certified =
-                        load_certified_key_from_pem_files(&resolved_cert, &resolved_key)?;
+                    let registered = load_registered_cert_from_pem_files(
+                        &resolved_cert,
+                        &resolved_key,
+                        CertSource::Custom,
+                    )?;
                     info!(
                         domain = %domain_key,
                         cert = %resolved_cert.display(),
+                        not_after = registered.not_after_unix_secs(),
                         "Loaded custom TLS certificate into lock-free CertRegistry"
                     );
-                    next_map.insert(domain_key, certified);
+                    next_map.insert(domain_key, registered);
                 }
                 TlsCertConfig::Acme => {
                     if let Some((acme_cert, acme_key)) =
                         find_existing_acme_cert_pair(&domain_key, layout.certs_acme_dir())
                     {
-                        let certified = load_certified_key_from_pem_files(&acme_cert, &acme_key)?;
+                        let registered = load_registered_cert_from_pem_files(
+                            &acme_cert,
+                            &acme_key,
+                            CertSource::Acme,
+                        )?;
                         info!(
                             domain = %domain_key,
                             cert = %acme_cert.display(),
+                            not_after = registered.not_after_unix_secs(),
                             "Loaded provisioned ACME TLS certificate into lock-free CertRegistry"
                         );
-                        next_map.insert(domain_key, certified);
+                        next_map.insert(domain_key, registered);
+                    } else if let Some(existing) = current_snapshot.get(&domain_key)
+                        && existing.source() == CertSource::Acme
+                    {
+                        next_map.insert(domain_key, existing.clone());
                     } else {
                         debug!(
                             domain = %domain_key,
@@ -213,17 +386,113 @@ impl CertRegistry {
         }
 
         let count = next_map.len();
-        self.entries.store(Arc::new(next_map));
+        if !maps_have_identical_certs(&current_snapshot, &next_map) {
+            self.entries.store(Arc::new(next_map));
+            self.generation.fetch_add(1, Ordering::Release);
+        }
         Ok(count)
     }
 
+    pub fn reconcile_from_config_lenient(&self, config: &DitchConfig, layout: &DirectoryLayout) {
+        let current_snapshot = self.entries.load_full();
+        let mut next_map = HashMap::with_capacity(config.domains.len());
+
+        for domain_cfg in &config.domains {
+            let domain_key = normalize_domain(&domain_cfg.domain).into_owned();
+            if domain_key.is_empty() {
+                continue;
+            }
+
+            match &domain_cfg.tls {
+                TlsCertConfig::Custom {
+                    cert_path,
+                    key_path,
+                } => {
+                    let resolved_cert =
+                        resolve_cert_path(cert_path, layout.certs_custom_dir(), layout.base_dir());
+                    let resolved_key =
+                        resolve_cert_path(key_path, layout.certs_custom_dir(), layout.base_dir());
+                    match load_registered_cert_from_pem_files(
+                        &resolved_cert,
+                        &resolved_key,
+                        CertSource::Custom,
+                    ) {
+                        Ok(registered) => {
+                            next_map.insert(domain_key, registered);
+                        }
+                        Err(err) => {
+                            warn!(
+                                domain = %domain_key,
+                                cert = %resolved_cert.display(),
+                                error = %err,
+                                "Failed to reload custom TLS certificate; retaining active certificate if present"
+                            );
+                            if let Some(existing) = current_snapshot.get(&domain_key) {
+                                next_map.insert(domain_key, existing.clone());
+                            }
+                        }
+                    }
+                }
+                TlsCertConfig::Acme => {
+                    if let Some(existing) = current_snapshot.get(&domain_key)
+                        && existing.source() == CertSource::Acme
+                    {
+                        next_map.insert(domain_key, existing.clone());
+                    } else if let Some((acme_cert, acme_key)) =
+                        find_existing_acme_cert_pair(&domain_key, layout.certs_acme_dir())
+                    {
+                        match load_registered_cert_from_pem_files(
+                            &acme_cert,
+                            &acme_key,
+                            CertSource::Acme,
+                        ) {
+                            Ok(registered) => {
+                                next_map.insert(domain_key, registered);
+                            }
+                            Err(err) => {
+                                warn!(
+                                    domain = %domain_key,
+                                    cert = %acme_cert.display(),
+                                    error = %err,
+                                    "Failed to load on-disk ACME certificate; ACME worker will re-provision"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if !maps_have_identical_certs(&current_snapshot, &next_map) {
+            self.entries.store(Arc::new(next_map));
+            self.generation.fetch_add(1, Ordering::Release);
+        }
+    }
+
     pub fn upsert(&self, domain: &str, certified_key: Arc<CertifiedKey>) {
+        let label = normalize_domain(domain);
+        let registered = RegisteredCert::from_certified_key(
+            Arc::clone(&certified_key),
+            CertSource::Custom,
+            &label,
+        )
+        .unwrap_or(RegisteredCert {
+            certified_key,
+            not_before_unix_secs: 0,
+            not_after_unix_secs: i64::MAX,
+            source: CertSource::Custom,
+        });
+        self.upsert_registered(&label, registered);
+    }
+
+    pub fn upsert_registered(&self, domain: &str, cert: RegisteredCert) {
         let key = normalize_domain(domain).into_owned();
         self.entries.rcu(|current| {
             let mut next = (**current).clone();
-            next.insert(key.clone(), Arc::clone(&certified_key));
+            next.insert(key.clone(), cert.clone());
             next
         });
+        self.generation.fetch_add(1, Ordering::Release);
     }
 
     pub fn remove(&self, domain: &str) -> bool {
@@ -234,12 +503,30 @@ impl CertRegistry {
             removed = next.remove(key.as_ref()).is_some();
             next
         });
+        if removed {
+            self.generation.fetch_add(1, Ordering::Release);
+        }
         removed
+    }
+
+    #[must_use]
+    pub fn get_exact(&self, domain: &str) -> Option<RegisteredCert> {
+        let canonical = normalize_domain(domain);
+        if canonical.is_empty() {
+            return None;
+        }
+        self.entries.load().get(canonical.as_ref()).cloned()
     }
 
     /// Resolves exact domain certificates first, falling back to single-label `*.parent` wildcards.
     #[must_use]
     pub fn resolve(&self, sni_host: &str) -> Option<Arc<CertifiedKey>> {
+        self.resolve_registered(sni_host)
+            .map(|entry| Arc::clone(entry.certified_key()))
+    }
+
+    #[must_use]
+    pub fn resolve_registered(&self, sni_host: &str) -> Option<RegisteredCert> {
         let canonical = normalize_domain(sni_host);
         if canonical.is_empty() {
             return None;
@@ -247,7 +534,7 @@ impl CertRegistry {
 
         let guard = self.entries.load();
         if let Some(exact) = guard.get(canonical.as_ref()) {
-            return Some(Arc::clone(exact));
+            return Some(exact.clone());
         }
 
         if let Some((_, parent)) = canonical.split_once('.')
@@ -256,11 +543,16 @@ impl CertRegistry {
         {
             let wildcard = format!("*.{parent}");
             if let Some(wildcard_cert) = guard.get(&wildcard) {
-                return Some(Arc::clone(wildcard_cert));
+                return Some(wildcard_cert.clone());
             }
         }
 
         None
+    }
+
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
     }
 
     #[must_use]
@@ -272,6 +564,17 @@ impl CertRegistry {
     pub fn is_empty(&self) -> bool {
         self.entries.load().is_empty()
     }
+}
+
+fn maps_have_identical_certs(
+    left: &HashMap<String, RegisteredCert>,
+    right: &HashMap<String, RegisteredCert>,
+) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    left.iter()
+        .all(|(k, v)| right.get(k).is_some_and(|rv| v.same_leaf_der(rv)))
 }
 
 fn resolve_cert_path(configured: &Path, custom_dir: &Path, base_dir: &Path) -> PathBuf {
@@ -293,6 +596,10 @@ fn resolve_cert_path(configured: &Path, custom_dir: &Path, base_dir: &Path) -> P
 }
 
 fn find_existing_acme_cert_pair(domain: &str, acme_dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    if !is_valid_dns_domain_or_wildcard(domain) {
+        return None;
+    }
+
     let sanitized = domain.replace("*.", "_wildcard_.");
     for candidate_name in [domain, sanitized.as_str()] {
         let flat_cert = acme_dir.join(format!("{candidate_name}.pem"));
@@ -309,4 +616,62 @@ fn find_existing_acme_cert_pair(domain: &str, acme_dir: &Path) -> Option<(PathBu
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rcgen::{CertificateParams, KeyPair};
+    use time::{Duration as TimeDuration, OffsetDateTime};
+
+    fn make_cert_with_lifetime_days(domain: &str, days: i64) -> (String, String) {
+        let mut params = CertificateParams::new(vec![domain.to_string()]).expect("params");
+        let now = OffsetDateTime::now_utc();
+        params.not_before = now - TimeDuration::hours(1);
+        params.not_after = now + TimeDuration::days(days);
+        let key = KeyPair::generate().expect("keypair");
+        let cert = params.self_signed(&key).expect("self_signed");
+        (cert.pem(), key.serialize_pem())
+    }
+
+    #[test]
+    fn parses_x509_expiration_and_detects_30_day_renewal_window() {
+        let (pem_20d, key_20d) = make_cert_with_lifetime_days("expiring.example.com", 20);
+        let reg_20d = load_registered_cert_from_pem_bytes(
+            pem_20d.as_bytes(),
+            key_20d.as_bytes(),
+            "expiring.example.com",
+            CertSource::Acme,
+        )
+        .expect("parse 20d cert");
+
+        let (pem_60d, key_60d) = make_cert_with_lifetime_days("fresh.example.com", 60);
+        let reg_60d = load_registered_cert_from_pem_bytes(
+            pem_60d.as_bytes(),
+            key_60d.as_bytes(),
+            "fresh.example.com",
+            CertSource::Acme,
+        )
+        .expect("parse 60d cert");
+
+        let thirty_days = Duration::from_secs(30 * 24 * 60 * 60);
+        let now = SystemTime::now();
+        assert!(reg_20d.expires_within(now, thirty_days));
+        assert!(!reg_60d.expires_within(now, thirty_days));
+    }
+
+    #[test]
+    fn rejects_mismatched_keypair_and_traversal_domain_names() {
+        let (cert_a, _) = make_cert_with_lifetime_days("a.example.com", 30);
+        let (_, key_b) = make_cert_with_lifetime_days("b.example.com", 30);
+        let err = load_certified_key_from_pem_bytes(cert_a.as_bytes(), key_b.as_bytes(), "a")
+            .unwrap_err();
+        assert!(matches!(err, TlsError::KeyMismatch { .. }));
+
+        let dir = Path::new("/tmp/acme");
+        assert!(acme_cert_paths("../etc/passwd", dir).is_err());
+        assert!(acme_cert_paths("sub/example.com", dir).is_err());
+        assert!(acme_cert_paths("valid.example.com", dir).is_ok());
+        assert!(acme_cert_paths("*.example.com", dir).is_ok());
+    }
 }

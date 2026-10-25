@@ -2,13 +2,17 @@ use crate::config::{ConfigEngine, ProtocolConfig, normalize_domain};
 use crate::tls::cert::{CertRegistry, TlsError};
 use crate::tls::ja4::{Ja4QuicServerConfig, ParsedClientHello};
 use crate::tls::ring_crypto_provider;
+use arc_swap::ArcSwap;
 use quinn_proto::crypto::rustls::QuicServerConfig;
 use rustls::ProtocolVersion;
-use rustls::server::{ClientHello, ResolvesServerCert, ServerSessionMemoryCache};
+use rustls::server::{
+    ClientHello, ResolvesServerCert, ServerSessionMemoryCache, StoresServerSessions,
+};
 use rustls::sign::CertifiedKey;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tracing::debug;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -352,8 +356,9 @@ impl TlsPolicyMatrix {
 
         let build_row =
             |ver: EnabledTlsVersions| -> Result<[Arc<rustls::ServerConfig>; 3], TlsError> {
-                let session_cache: Arc<dyn rustls::server::StoresServerSessions> =
-                    ServerSessionMemoryCache::new(1024);
+                let session_cache: Arc<dyn StoresServerSessions> = Arc::new(
+                    GenerationSessionCache::new(Arc::clone(&cert_registry), 1024),
+                );
                 let resolver: Arc<dyn ResolvesServerCert> = Arc::new(DynamicSniResolver::new(
                     config_engine.clone(),
                     Arc::clone(&cert_registry),
@@ -406,6 +411,10 @@ impl TlsPolicyMatrix {
             .with_cert_resolver(quic_resolver);
         quic_rustls.alpn_protocols = vec![b"h3".to_vec()];
         quic_rustls.max_early_data_size = u32::MAX;
+        quic_rustls.session_storage = Arc::new(GenerationSessionCache::new(
+            Arc::clone(&cert_registry),
+            1024,
+        ));
 
         let quic_crypto = QuicServerConfig::try_from(Arc::new(quic_rustls))
             .map_err(|_| TlsError::QuicInitialCipherSuite)?;
@@ -492,5 +501,67 @@ impl TlsPolicyMatrix {
     #[must_use]
     pub fn config_engine(&self) -> &ConfigEngine {
         &self.config_engine
+    }
+}
+
+/// Rotates the in-memory TLS session resumption store whenever [`CertRegistry`] hot-swaps certificates.
+struct GenerationSessionCache {
+    cert_registry: Arc<CertRegistry>,
+    capacity: usize,
+    observed_generation: AtomicU64,
+    inner: ArcSwap<Arc<dyn StoresServerSessions>>,
+}
+
+impl fmt::Debug for GenerationSessionCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GenerationSessionCache")
+            .field("capacity", &self.capacity)
+            .finish_non_exhaustive()
+    }
+}
+
+impl GenerationSessionCache {
+    fn new(cert_registry: Arc<CertRegistry>, capacity: usize) -> Self {
+        let initial_gen = cert_registry.generation();
+        let initial: Arc<dyn StoresServerSessions> = ServerSessionMemoryCache::new(capacity);
+        Self {
+            cert_registry,
+            capacity,
+            observed_generation: AtomicU64::new(initial_gen),
+            inner: ArcSwap::from_pointee(initial),
+        }
+    }
+
+    fn current_cache(&self) -> Arc<dyn StoresServerSessions> {
+        let latest = self.cert_registry.generation();
+        let seen = self.observed_generation.load(Ordering::Acquire);
+        if latest != seen
+            && self
+                .observed_generation
+                .compare_exchange(seen, latest, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            let fresh: Arc<dyn StoresServerSessions> = ServerSessionMemoryCache::new(self.capacity);
+            self.inner.store(Arc::new(fresh));
+        }
+        Arc::clone(&self.inner.load())
+    }
+}
+
+impl StoresServerSessions for GenerationSessionCache {
+    fn put(&self, key: Vec<u8>, value: Vec<u8>) -> bool {
+        self.current_cache().put(key, value)
+    }
+
+    fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
+        self.current_cache().get(key)
+    }
+
+    fn take(&self, key: &[u8]) -> Option<Vec<u8>> {
+        self.current_cache().take(key)
+    }
+
+    fn can_cache(&self) -> bool {
+        true
     }
 }
