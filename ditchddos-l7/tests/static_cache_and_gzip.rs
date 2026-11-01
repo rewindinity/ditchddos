@@ -89,7 +89,7 @@ fn make_domain(domain: &str, mode: DomainMode, optimization: OptimizationConfig)
         optimization,
         uptime_monitor: UptimeMonitorConfig::default(),
         waf: DomainWafConfig::default(),
-        error_pages: ErrorPageConfig::DefaultTemplate,
+        error_pages: ErrorPageConfig::default(),
         challenge: ChallengeConfig::default(),
     }
 }

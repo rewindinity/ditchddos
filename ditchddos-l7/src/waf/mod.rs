@@ -6,6 +6,7 @@ mod rate_limit;
 mod verdict;
 
 use crate::config::DitchConfig;
+use crate::error_pages::{RayId, mark_rejected};
 use crate::ipset::{IpSetLookup, IpSetManager};
 use crate::proxy::early_rejection_response;
 use crate::server::handler::{ReqBody, RespBody, empty_response_body, plain_status_response};
@@ -170,7 +171,9 @@ impl WafEngine {
             path: RequestPath::parse(req.uri()),
         })?;
 
+        let ray_id = RayId::generate();
         debug!(
+            %ray_id,
             rule_id = %decision.rule_id,
             verdict = ?decision.verdict,
             %client_ip,
@@ -180,7 +183,7 @@ impl WafEngine {
 
         match decision.verdict {
             WafVerdict::Pass | WafVerdict::Bypass => None,
-            WafVerdict::Drop { status } => Some(rejection_response(status, req)),
+            WafVerdict::Drop { status } => Some(rejection_response(status, req, ray_id)),
             WafVerdict::FullDrop {
                 status,
                 ban_secs,
@@ -193,17 +196,21 @@ impl WafEngine {
                         preset,
                     });
                 }
-                Some(rejection_response(status, req))
+                Some(rejection_response(status, req, ray_id))
             }
             WafVerdict::Challenge => Some(challenge_response(req)),
         }
     }
 }
 
-fn rejection_response(status: StatusCode, req: &Request<ReqBody>) -> Response<RespBody> {
+fn rejection_response(
+    status: StatusCode,
+    req: &Request<ReqBody>,
+    ray_id: RayId,
+) -> Response<RespBody> {
     let reason = status.canonical_reason().unwrap_or("Request rejected");
     let resp = early_rejection_response(status, reason, req.version(), true);
-    without_body_for_head(resp, req)
+    without_body_for_head(mark_rejected(resp, ray_id), req)
 }
 
 /// Placeholder until the Stage 3 challenge pages exist.

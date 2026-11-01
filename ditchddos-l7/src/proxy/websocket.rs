@@ -1,4 +1,5 @@
 use crate::config::{DomainConfig, normalize_domain};
+use crate::error_pages::{RayId, mark_rejected};
 use crate::proxy::pool::{IoTimeoutBudget, ParsedBackendTarget, TimeoutIo, UpstreamPool};
 use crate::proxy::{
     ProxyError, apply_forwarding_headers, extract_client_host, headers_contain_token,
@@ -362,9 +363,12 @@ pub(crate) async fn handle_websocket_upgrade(
         client_ip,
         limits.max_ws_connections_per_ip,
     ) else {
-        return plain_status_response(
-            StatusCode::TOO_MANY_REQUESTS,
-            "Maximum WebSocket connections per IP exceeded\n",
+        return mark_rejected(
+            plain_status_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Maximum WebSocket connections per IP exceeded\n",
+            ),
+            RayId::generate(),
         );
     };
 

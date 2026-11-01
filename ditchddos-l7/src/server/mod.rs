@@ -5,6 +5,7 @@ mod tcp;
 
 use crate::RuntimeContext;
 use crate::config::ConfigEngine;
+use crate::error_pages::ErrorPages;
 use crate::ipset::IpSetManager;
 use crate::optimization::ResponseCache;
 use crate::proxy::ReverseProxy;
@@ -66,6 +67,7 @@ pub struct L7ServerBuilder {
     response_cache: Option<ResponseCache>,
     ip_sets: Option<IpSetManager>,
     waf_engine: Option<WafEngine>,
+    error_pages: Option<ErrorPages>,
     custom_handler: Option<Arc<dyn RequestHandler>>,
     handshake_timeout: Duration,
     http_bind_override: Option<SocketAddr>,
@@ -84,6 +86,7 @@ impl L7ServerBuilder {
             response_cache: None,
             ip_sets: None,
             waf_engine: None,
+            error_pages: None,
             custom_handler: None,
             handshake_timeout: DEFAULT_TLS_HANDSHAKE_TIMEOUT,
             http_bind_override: None,
@@ -115,7 +118,8 @@ impl L7ServerBuilder {
             .acme_manager(acme_manager)
             .response_cache(cache)
             .ip_sets(runtime.ip_sets.clone())
-            .waf_engine(WafEngine::standard(runtime.ip_sets.clone())))
+            .waf_engine(WafEngine::standard(runtime.ip_sets.clone()))
+            .error_pages(runtime.error_pages.clone()))
     }
 
     #[must_use]
@@ -163,6 +167,12 @@ impl L7ServerBuilder {
     #[must_use]
     pub fn waf_engine(mut self, waf_engine: WafEngine) -> Self {
         self.waf_engine = Some(waf_engine);
+        self
+    }
+
+    #[must_use]
+    pub fn error_pages(mut self, error_pages: ErrorPages) -> Self {
+        self.error_pages = Some(error_pages);
         self
     }
 
@@ -224,10 +234,14 @@ impl L7ServerBuilder {
         let handler: Arc<dyn RequestHandler> = match self.custom_handler {
             Some(custom) => custom,
             None => {
+                let error_pages = self.error_pages.unwrap_or_default();
+                error_pages.reload(self.config_engine.snapshot()).await;
+
                 let proxy = self.reverse_proxy.unwrap_or_default();
                 let default_handler =
                     DefaultL7Handler::with_proxy_and_cache(proxy, response_cache.clone())
-                        .with_waf(self.waf_engine.unwrap_or_default());
+                        .with_waf(self.waf_engine.unwrap_or_default())
+                        .with_error_pages(error_pages);
                 Arc::new(match self.ip_sets {
                     Some(ip_sets) => default_handler.with_ip_sets(ip_sets),
                     None => default_handler,

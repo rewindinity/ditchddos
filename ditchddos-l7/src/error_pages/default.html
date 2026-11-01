@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>{{status}} {{reason}} | DitchDDoS</title>
+    <style>
+        body { background: #0b0e14; color: #e2e8f0; font-family: system-ui, -apple-system, sans-serif; display: flex; align-items: center; justify-content: center; height: 100vh; margin: 0; }
+        .card { background: #131722; border: 1px solid #1e293b; border-radius: 12px; padding: 2.5rem; max-width: 480px; text-align: center; box-shadow: 0 10px 30px rgba(0,0,0,0.5); }
+        .code { font-size: 3.5rem; font-weight: 800; color: #ef4444; margin: 0; }
+        h1 { font-size: 1.25rem; margin: 0.5rem 0 1rem; }
+        p { color: #94a3b8; font-size: 0.95rem; line-height: 1.5; }
+        .meta { margin-top: 1.5rem; padding-top: 1rem; border-top: 1px solid #1e293b; font-family: monospace; font-size: 0.8rem; color: #64748b; }
+    </style>
+</head>
+<body>
+    <div class="card">
+        <div class="code">{{status}}</div>
+        <h1>{{status}} {{reason}}</h1>
+        <p>{{description}}</p>
+        <div class="meta">Ray ID: {{ray_id}}{{client_ip_meta}}</div>
+    </div>
+</body>
+</html>

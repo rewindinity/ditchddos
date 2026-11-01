@@ -1,3 +1,5 @@
+use crate::error_pages::seed_template;
+use http::StatusCode;
 use std::fs;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
@@ -143,33 +145,18 @@ impl DirectoryLayout {
         Ok(())
     }
 
+    /// Starting points for `custom_html`; `default_template` needs no files.
     fn ensure_default_error_templates(&self) -> Result<(), LayoutError> {
-        let defaults: [(&str, u16, &str, &str); 3] = [
-            (
-                "403.html",
-                403,
-                "403 Forbidden",
-                "Access to this resource has been denied by DitchDDoS WAF.",
-            ),
-            (
-                "429.html",
-                429,
-                "429 Too Many Requests",
-                "You have sent too many requests in a given amount of time.",
-            ),
-            (
-                "502.html",
-                502,
-                "502 Bad Gateway",
-                "The upstream origin server is currently unreachable.",
-            ),
-        ];
-
-        for (filename, code, title, message) in defaults {
-            let path = self.templates_errors_dir.join(filename);
+        for status in [
+            StatusCode::FORBIDDEN,
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::BAD_GATEWAY,
+        ] {
+            let path = self
+                .templates_errors_dir
+                .join(format!("{}.html", status.as_str()));
             if !path.exists() {
-                let html = render_default_error_template(code, title, message);
-                fs::write(&path, html)
+                fs::write(&path, seed_template(status))
                     .map_err(|source| LayoutError::WriteTemplate { path, source })?;
             }
         }
@@ -261,36 +248,6 @@ impl DirectoryLayout {
     }
 }
 
-fn render_default_error_template(code: u16, title: &str, description: &str) -> String {
-    format!(
-        r#"<!DOCTYPE html>
-<html lang="en">
-<head>
-    <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>{title} | DitchDDoS</title>
-    <style>
-        body {{ background: #0b0e14; color: #e2e8f0; font-family: system-ui, -apple-system, sans-serif; display: flex; align-items: center; justify-content: center; height: 100vh; margin: 0; }}
-        .card {{ background: #131722; border: 1px solid #1e293b; border-radius: 12px; padding: 2.5rem; max-width: 480px; text-align: center; box-shadow: 0 10px 30px rgba(0,0,0,0.5); }}
-        .code {{ font-size: 3.5rem; font-weight: 800; color: #ef4444; margin: 0; }}
-        h1 {{ font-size: 1.25rem; margin: 0.5rem 0 1rem; }}
-        p {{ color: #94a3b8; font-size: 0.95rem; line-height: 1.5; }}
-        .meta {{ margin-top: 1.5rem; padding-top: 1rem; border-top: 1px solid #1e293b; font-family: monospace; font-size: 0.8rem; color: #64748b; }}
-    </style>
-</head>
-<body>
-    <div class="card">
-        <div class="code">{code}</div>
-        <h1>{title}</h1>
-        <p>{description}</p>
-        <div class="meta">Ray ID: {{{{ray_id}}}} &bull; Client IP: {{{{client_ip}}}}</div>
-    </div>
-</body>
-</html>
-"#
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -319,6 +276,28 @@ mod tests {
         assert!(layout.templates_errors_dir().join("403.html").is_file());
         assert!(layout.templates_errors_dir().join("429.html").is_file());
         assert!(layout.templates_errors_dir().join("502.html").is_file());
+
+        let forbidden = fs::read_to_string(layout.templates_errors_dir().join("403.html"))
+            .expect("read template");
+        assert!(forbidden.contains("403 Forbidden"));
+        assert!(forbidden.contains("{{ray_id}}"));
+        assert!(forbidden.contains("{{client_ip}}"));
+    }
+
+    #[test]
+    fn existing_error_templates_are_left_alone() {
+        let tmp = TempDir::new().expect("tempdir");
+        let layout = DirectoryLayout::new(tmp.path());
+        layout.ensure_directories().expect("first run");
+        let edited = layout.templates_errors_dir().join("403.html");
+        fs::write(&edited, "operator page").expect("edit template");
+
+        layout.ensure_directories().expect("second run");
+
+        assert_eq!(
+            fs::read_to_string(&edited).expect("read template"),
+            "operator page"
+        );
     }
 
     #[test]

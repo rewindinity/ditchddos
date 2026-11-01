@@ -29,7 +29,7 @@ async fn main() -> Result<()> {
 
     if runtime.mode.runs_waf() {
         #[cfg(unix)]
-        spawn_ip_set_reload_on_sighup(&runtime);
+        spawn_reload_on_sighup(&runtime);
 
         let server = L7Server::from_runtime(&runtime)
             .context("failed to initialize TLS certificates and L7 listener builder")?
@@ -47,28 +47,33 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-/// Stopgap `.cidr` reload trigger until the Panel/API exists. The handler is installed before this
-/// returns because `SIGHUP` would otherwise terminate the process.
+/// Stopgap reload trigger for `.cidr` files and custom error pages until the Panel/API exists. The
+/// handler is installed before this returns because `SIGHUP` would otherwise terminate the process.
 #[cfg(unix)]
-fn spawn_ip_set_reload_on_sighup(runtime: &RuntimeContext) {
+fn spawn_reload_on_sighup(runtime: &RuntimeContext) {
     use tokio::signal::unix::{SignalKind, signal};
     use tracing::error;
 
     let mut sighup = match signal(SignalKind::hangup()) {
         Ok(sighup) => sighup,
         Err(err) => {
-            error!(%err, "Failed to install SIGHUP handler; IP sets cannot be reloaded by signal");
+            error!(%err, "Failed to install SIGHUP handler; reloading by signal is unavailable");
             return;
         }
     };
 
     let ip_sets = runtime.ip_sets.clone();
+    let error_pages = runtime.error_pages.clone();
+    let config_engine = runtime.config_engine.clone();
     tokio::spawn(async move {
         while sighup.recv().await.is_some() {
             match ip_sets.reload().await {
                 Ok(report) => info!(?report, "Reloaded IP sets on SIGHUP"),
                 Err(err) => error!(%err, "IP set reload failed; keeping the active sets"),
             }
+
+            let report = error_pages.reload(config_engine.snapshot()).await;
+            info!(?report, "Reloaded custom error pages on SIGHUP");
         }
     });
 }

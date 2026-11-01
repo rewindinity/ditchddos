@@ -2,6 +2,7 @@
 
 pub mod cli;
 pub mod config;
+pub mod error_pages;
 pub mod ipset;
 pub mod layout;
 pub mod optimization;
@@ -17,6 +18,7 @@ use tracing::info;
 
 pub use cli::{CliArgs, OperatingMode};
 pub use config::{ConfigEngine, ConfigError, DitchConfig};
+pub use error_pages::{ErrorPages, ErrorPagesReloadReport, RayId};
 pub use ipset::{
     IpSetCategory, IpSetError, IpSetInfo, IpSetLookup, IpSetManager, IpSetReloadReport,
     IpSetSnapshot,
@@ -58,6 +60,7 @@ pub struct RuntimeContext {
     pub layout: DirectoryLayout,
     pub config_engine: ConfigEngine,
     pub ip_sets: IpSetManager,
+    pub error_pages: ErrorPages,
 }
 
 impl RuntimeContext {
@@ -86,6 +89,7 @@ impl RuntimeContext {
         }
 
         let ip_sets = IpSetManager::load_from_layout(&layout).await?;
+        let error_pages = ErrorPages::new(layout.templates_errors_dir());
 
         info!(
             ?mode,
@@ -101,6 +105,7 @@ impl RuntimeContext {
             layout,
             config_engine,
             ip_sets,
+            error_pages,
         })
     }
 }

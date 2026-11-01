@@ -3,6 +3,7 @@ pub mod pool;
 pub mod websocket;
 
 use crate::config::{DomainLimits, DomainMode};
+use crate::error_pages::{RayId, mark_rejected};
 use crate::server::handler::{
     ReqBody, RequestHandler, RespBody, empty_response_body, plain_status_response,
 };
@@ -29,6 +30,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
+use tracing::debug;
 use websocket::{WsConnectionTracker, handle_websocket_upgrade, is_websocket_upgrade};
 
 pub use body_limit::{
@@ -317,11 +319,8 @@ impl ReverseProxy {
                 if was_reused && replay_bytes.is_some() =>
             {
                 drop(conn);
-                let Some(fresh_parts) = retry_parts else {
-                    return plain_status_response(StatusCode::BAD_GATEWAY, "Bad Gateway\n");
-                };
-                let Some(bytes) = replay_bytes else {
-                    return plain_status_response(StatusCode::BAD_GATEWAY, "Bad Gateway\n");
+                let (Some(fresh_parts), Some(bytes)) = (retry_parts, replay_bytes) else {
+                    return bad_gateway_response();
                 };
                 let mut fresh_conn = match self
                     .pool
@@ -692,8 +691,15 @@ fn abort_reason_response(reason: BodyAbortReason, req_version: Version) -> Respo
     }
 }
 
+fn bad_gateway_response() -> Response<RespBody> {
+    mark_rejected(
+        plain_status_response(StatusCode::BAD_GATEWAY, "Bad Gateway\n"),
+        RayId::generate(),
+    )
+}
+
 pub(crate) fn map_proxy_error_response(err: &ProxyError) -> Response<RespBody> {
-    match err {
+    let resp = match err {
         ProxyError::ConnectTimeout | ProxyError::ReadTimeout | ProxyError::WriteTimeout => {
             plain_status_response(StatusCode::GATEWAY_TIMEOUT, "Gateway Timeout\n")
         }
@@ -707,7 +713,11 @@ pub(crate) fn map_proxy_error_response(err: &ProxyError) -> Response<RespBody> {
         | ProxyError::UpstreamHttp(_) => {
             plain_status_response(StatusCode::BAD_GATEWAY, "Bad Gateway\n")
         }
-    }
+    };
+
+    let ray_id = RayId::generate();
+    debug!(%ray_id, %err, "Backend request failed");
+    mark_rejected(resp, ray_id)
 }
 
 const fn duration_from_ms(ms: u64) -> Option<Duration> {

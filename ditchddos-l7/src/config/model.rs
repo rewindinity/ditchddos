@@ -1,4 +1,5 @@
-use serde::{Deserialize, Serialize};
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -409,15 +410,44 @@ impl Default for RateLimitConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum ErrorPageConfig {
     EmptyBody,
-    #[default]
-    DefaultTemplate,
+    DefaultTemplate {
+        #[serde(default)]
+        show_client_ip: bool,
+    },
+    /// Relative template paths resolve against `templates/errors/`. Placeholders: `{{status}}`,
+    /// `{{reason}}`, `{{description}}`, `{{ray_id}}`, `{{client_ip}}`.
     CustomHtml {
+        #[serde(deserialize_with = "deserialize_status_keys")]
         templates: HashMap<u16, PathBuf>,
     },
+}
+
+impl Default for ErrorPageConfig {
+    fn default() -> Self {
+        Self::DefaultTemplate {
+            show_client_ip: false,
+        }
+    }
+}
+
+/// A tagged enum buffers its content, which loses `serde_json`'s parsing of numeric map keys.
+fn deserialize_status_keys<'de, D>(deserializer: D) -> Result<HashMap<u16, PathBuf>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    HashMap::<String, PathBuf>::deserialize(deserializer)?
+        .into_iter()
+        .map(|(status, path)| match status.parse() {
+            Ok(code) => Ok((code, path)),
+            Err(_) => Err(D::Error::custom(format!(
+                "invalid HTTP status `{status}` in error page templates"
+            ))),
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -550,5 +580,67 @@ mod tests {
         assert!(matches_domain_pattern("*.example.com", "API.EXAMPLE.COM."));
         assert!(!matches_domain_pattern("*.example.com", "example.com"));
         assert!(!matches_domain_pattern("*.example.com", "a.b.example.com"));
+    }
+
+    fn parse_error_pages(json: &str) -> Result<ErrorPageConfig, serde_json::Error> {
+        serde_json::from_str(json)
+    }
+
+    #[test]
+    fn every_error_page_mode_parses_from_json() {
+        assert_eq!(
+            parse_error_pages(r#"{ "mode": "empty_body" }"#).expect("empty_body"),
+            ErrorPageConfig::EmptyBody
+        );
+        assert_eq!(
+            parse_error_pages(r#"{ "mode": "default_template" }"#).expect("default_template"),
+            ErrorPageConfig::default()
+        );
+        assert_eq!(
+            parse_error_pages(r#"{ "mode": "default_template", "show_client_ip": true }"#)
+                .expect("default_template with the IP"),
+            ErrorPageConfig::DefaultTemplate {
+                show_client_ip: true
+            }
+        );
+        assert_eq!(
+            parse_error_pages(
+                r#"{ "mode": "custom_html", "templates": { "403": "a.html", "429": "/b.html" } }"#
+            )
+            .expect("custom_html"),
+            ErrorPageConfig::CustomHtml {
+                templates: HashMap::from([
+                    (403, PathBuf::from("a.html")),
+                    (429, PathBuf::from("/b.html")),
+                ])
+            }
+        );
+    }
+
+    #[test]
+    fn error_page_modes_survive_a_config_save_and_load() {
+        for error_pages in [
+            ErrorPageConfig::EmptyBody,
+            ErrorPageConfig::DefaultTemplate {
+                show_client_ip: true,
+            },
+            ErrorPageConfig::CustomHtml {
+                templates: HashMap::from([(502, PathBuf::from("502.html"))]),
+            },
+        ] {
+            let saved = serde_json::to_string(&error_pages).expect("serialize");
+
+            assert_eq!(parse_error_pages(&saved).expect(&saved), error_pages);
+        }
+    }
+
+    #[test]
+    fn error_pages_with_a_bad_status_or_mode_are_rejected() {
+        let bad_key = parse_error_pages(r#"{ "mode": "custom_html", "templates": { "x": "a" } }"#)
+            .expect_err("non-numeric status");
+        assert!(bad_key.to_string().contains("invalid HTTP status `x`"));
+
+        assert!(parse_error_pages(r#"{ "mode": "custom_html" }"#).is_err());
+        assert!(parse_error_pages(r#"{ "mode": "nope" }"#).is_err());
     }
 }

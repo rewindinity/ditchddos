@@ -1,7 +1,8 @@
 #![cfg(unix)]
 
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
@@ -119,4 +120,91 @@ fn sighup_reloads_ip_sets_and_failure_keeps_the_node_running() {
     node.wait_for_log("draining DitchDDoS L7 listeners");
     let status = node.child.wait().expect("wait for exit");
     assert!(status.success(), "unclean exit: {status}");
+}
+
+const BLOCKED_HOST: &str = "blocked.example.test";
+
+fn write_blocking_config(base_dir: &TempDir) {
+    let certified = rcgen::generate_simple_self_signed(vec![BLOCKED_HOST.to_string()])
+        .expect("self-signed cert");
+    let (cert_path, key_path) = (
+        base_dir.path().join("cert.pem"),
+        base_dir.path().join("key.pem"),
+    );
+    fs::write(&cert_path, certified.cert.pem()).expect("write cert");
+    fs::write(&key_path, certified.signing_key.serialize_pem()).expect("write key");
+
+    let config = serde_json::json!({
+        "listeners": { "http_bind": "127.0.0.1:0", "https_bind": "127.0.0.1:0" },
+        "domains": [{
+            "domain": BLOCKED_HOST,
+            "mode": { "type": "proxy", "backend_url": "http://127.0.0.1:9" },
+            "tls": { "mode": "custom", "cert_path": cert_path, "key_path": key_path },
+            "waf": { "ip_blacklist": ["127.0.0.0/8"] },
+            "error_pages": { "mode": "custom_html", "templates": { "403": "blocked.html" } },
+        }],
+    });
+    fs::write(
+        base_dir.path().join("config.json"),
+        serde_json::to_vec(&config).expect("serialize config"),
+    )
+    .expect("write config");
+}
+
+fn http_addr(listeners_line: &str) -> SocketAddr {
+    let (_, rest) = listeners_line
+        .split_once("http_addr=")
+        .expect("http_addr field");
+    rest.split_whitespace()
+        .next()
+        .expect("address")
+        .parse()
+        .expect("socket address")
+}
+
+fn fetch_rejection(addr: SocketAddr) -> String {
+    let mut stream = TcpStream::connect(addr).expect("connect");
+    stream
+        .set_read_timeout(Some(LOG_TIMEOUT))
+        .expect("read timeout");
+    write!(
+        stream,
+        "GET / HTTP/1.1\r\nHost: {BLOCKED_HOST}\r\nConnection: close\r\n\r\n"
+    )
+    .expect("write request");
+
+    let mut response = String::new();
+    stream.read_to_string(&mut response).expect("read response");
+    assert!(response.starts_with("HTTP/1.1 403 Forbidden"), "{response}");
+    response
+}
+
+#[test]
+fn sighup_reloads_custom_error_pages_configured_in_config_json() {
+    let base_dir = TempDir::new().expect("tempdir");
+    write_blocking_config(&base_dir);
+    let templates_dir = base_dir.path().join("templates/errors");
+    fs::create_dir_all(&templates_dir).expect("mkdir");
+    let page = templates_dir.join("blocked.html");
+    fs::write(&page, "version one, status {{status}}").expect("write page");
+
+    let mut node = RunningNode::spawn(&base_dir);
+    let addr = http_addr(&node.wait_for_log("listeners active"));
+
+    assert!(fetch_rejection(addr).ends_with("version one, status 403"));
+
+    fs::write(&page, "version two, status {{status}}").expect("write page");
+    assert!(fetch_rejection(addr).ends_with("version one, status 403"));
+
+    node.signal("HUP");
+    let reloaded = node.wait_for_log("Reloaded custom error pages on SIGHUP");
+    assert!(reloaded.contains("loaded: 1, failed: 0"), "{reloaded}");
+    assert!(fetch_rejection(addr).ends_with("version two, status 403"));
+
+    fs::remove_file(&page).expect("remove page");
+    node.signal("HUP");
+    let reloaded = node.wait_for_log("Reloaded custom error pages on SIGHUP");
+    assert!(reloaded.contains("loaded: 0, failed: 1"), "{reloaded}");
+    assert!(fetch_rejection(addr).contains("Ray ID: "));
+    assert!(node.is_running(), "a lost page must not stop the node");
 }

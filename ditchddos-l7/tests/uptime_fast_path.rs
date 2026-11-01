@@ -157,7 +157,7 @@ fn domain_config(name: &str, mode: DomainMode, verify_mode: MonitorVerifyMode) -
             cache_ttl_secs: 5,
         },
         waf: DomainWafConfig::default(),
-        error_pages: ErrorPageConfig::DefaultTemplate,
+        error_pages: ErrorPageConfig::default(),
         challenge: ChallengeConfig::default(),
     }
 }
