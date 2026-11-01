@@ -1,0 +1,250 @@
+use ip_network::IpNetwork;
+use std::net::IpAddr;
+
+const MAX_INVALID_TEXT_CHARS: usize = 64;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvalidCidrLine {
+    /// 1-based.
+    pub line: usize,
+    /// Truncated, unsanitized file content: print it with `{:?}` so it cannot forge log lines.
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParsedCidrList {
+    pub networks: Vec<IpNetwork>,
+    pub invalid_lines: usize,
+    pub first_invalid: Option<InvalidCidrLine>,
+}
+
+/// One IP address or CIDR subnet per line. `#` and `;` start a comment anywhere on a line, as in
+/// Spamhaus DROP (`1.10.16.0/20 ; SBL256894`).
+#[must_use]
+pub fn parse_cidr_list(content: &str) -> ParsedCidrList {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let mut parsed = ParsedCidrList::default();
+
+    for (index, line) in content.lines().enumerate() {
+        let entry = line
+            .find(['#', ';'])
+            .map_or(line, |comment_start| &line[..comment_start])
+            .trim();
+        if entry.is_empty() {
+            continue;
+        }
+
+        if let Some(network) = parse_cidr_entry(entry) {
+            parsed.networks.push(network);
+        } else {
+            parsed.invalid_lines += 1;
+            parsed.first_invalid.get_or_insert_with(|| InvalidCidrLine {
+                line: index + 1,
+                text: entry.chars().take(MAX_INVALID_TEXT_CHARS).collect(),
+            });
+        }
+    }
+
+    parsed
+}
+
+/// Host bits are truncated, matching `ipset`. IPv4-mapped entries become IPv4 because lookups
+/// canonicalize mapped client addresses, so an entry kept as IPv6 could never match.
+#[must_use]
+pub fn parse_cidr_entry(entry: &str) -> Option<IpNetwork> {
+    let (address, prefix) = match entry.split_once('/') {
+        Some((address, prefix)) => (address.parse().ok()?, Some(parse_prefix_len(prefix)?)),
+        None => (entry.parse().ok()?, None),
+    };
+
+    let (address, prefix) = match address {
+        IpAddr::V4(_) => (address, prefix.unwrap_or(32)),
+        IpAddr::V6(v6) => {
+            let prefix = prefix.unwrap_or(128);
+            match v6.to_ipv4_mapped() {
+                Some(v4) if prefix >= 96 => (IpAddr::V4(v4), prefix - 96),
+                _ => (address, prefix),
+            }
+        }
+    };
+
+    IpNetwork::new_truncate(address, prefix).ok()
+}
+
+/// `u8::from_str` alone would also accept a leading `+`.
+fn parse_prefix_len(raw: &str) -> Option<u8> {
+    if !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn network(raw: &str) -> IpNetwork {
+        let (address, prefix) = raw.split_once('/').expect("test network has a prefix");
+        IpNetwork::new(
+            address.parse::<IpAddr>().expect("test address"),
+            prefix.parse().expect("test prefix"),
+        )
+        .expect("test network has no host bits")
+    }
+
+    #[test]
+    fn bare_addresses_become_host_routes() {
+        assert_eq!(parse_cidr_entry("192.0.2.1"), Some(network("192.0.2.1/32")));
+        assert_eq!(
+            parse_cidr_entry("2001:db8::1"),
+            Some(network("2001:db8::1/128"))
+        );
+    }
+
+    #[test]
+    fn subnets_parse_for_both_families_including_boundary_prefixes() {
+        assert_eq!(parse_cidr_entry("10.0.0.0/8"), Some(network("10.0.0.0/8")));
+        assert_eq!(
+            parse_cidr_entry("2001:db8::/32"),
+            Some(network("2001:db8::/32"))
+        );
+        assert_eq!(parse_cidr_entry("0.0.0.0/0"), Some(network("0.0.0.0/0")));
+        assert_eq!(parse_cidr_entry("::/0"), Some(network("::/0")));
+        assert_eq!(parse_cidr_entry("1.2.3.4/32"), Some(network("1.2.3.4/32")));
+        assert_eq!(parse_cidr_entry("::1/128"), Some(network("::1/128")));
+    }
+
+    #[test]
+    fn host_bits_are_truncated_to_the_network() {
+        assert_eq!(
+            parse_cidr_entry("192.0.2.77/24"),
+            Some(network("192.0.2.0/24"))
+        );
+        assert_eq!(
+            parse_cidr_entry("2001:db8::dead:beef/64"),
+            Some(network("2001:db8::/64"))
+        );
+    }
+
+    #[test]
+    fn ipv4_mapped_entries_are_normalized_to_ipv4() {
+        assert_eq!(
+            parse_cidr_entry("::ffff:192.0.2.1"),
+            Some(network("192.0.2.1/32"))
+        );
+        assert_eq!(
+            parse_cidr_entry("::ffff:192.0.2.0/120"),
+            Some(network("192.0.2.0/24"))
+        );
+        assert_eq!(
+            parse_cidr_entry("::ffff:0:0/96"),
+            Some(network("0.0.0.0/0"))
+        );
+    }
+
+    #[test]
+    fn ipv6_prefix_shorter_than_the_mapped_range_stays_ipv6() {
+        assert_eq!(
+            parse_cidr_entry("::ffff:0:0/95"),
+            Some(network("::fffe:0:0/95"))
+        );
+    }
+
+    #[test]
+    fn malformed_entries_are_rejected() {
+        for entry in [
+            "",
+            "/",
+            "/24",
+            "1.2.3.4/",
+            "1.2.3.4/33",
+            "2001:db8::/129",
+            "1.2.3.4/-1",
+            "1.2.3.4/+24",
+            "1.2.3.4/ 24",
+            "1.2.3.4/999",
+            "1.2.3.4/24/8",
+            "1.2.3",
+            "1.2.3.4.5",
+            "256.1.1.1",
+            "010.0.0.1",
+            "1.2.3.4 5.6.7.8",
+            "1.2.3.4/255.255.255.0",
+            "fe80::1%eth0",
+            "gggg::1",
+            "example.com",
+            "<html>",
+        ] {
+            assert_eq!(parse_cidr_entry(entry), None, "accepted `{entry}`");
+        }
+    }
+
+    #[test]
+    fn comments_blank_lines_and_trailing_whitespace_are_ignored() {
+        let parsed = parse_cidr_list(
+            "# full line comment\n\
+             ; Spamhaus DROP header\n\
+             \n\
+             \t   \n\
+             1.10.16.0/20 ; SBL256894\n\
+             2.56.192.0/22;SBL459831\n\
+             192.0.2.1 # inline\n\
+             \t198.51.100.0/24   \n",
+        );
+
+        assert_eq!(
+            parsed.networks,
+            vec![
+                network("1.10.16.0/20"),
+                network("2.56.192.0/22"),
+                network("192.0.2.1/32"),
+                network("198.51.100.0/24"),
+            ]
+        );
+        assert_eq!(parsed.invalid_lines, 0);
+        assert_eq!(parsed.first_invalid, None);
+    }
+
+    #[test]
+    fn crlf_line_endings_and_utf8_bom_are_accepted() {
+        let parsed = parse_cidr_list("\u{feff}192.0.2.0/24\r\n# note\r\n2001:db8::/32\r\n");
+
+        assert_eq!(
+            parsed.networks,
+            vec![network("192.0.2.0/24"), network("2001:db8::/32")]
+        );
+        assert_eq!(parsed.invalid_lines, 0);
+    }
+
+    #[test]
+    fn malformed_lines_are_counted_without_losing_valid_ones() {
+        let parsed = parse_cidr_list("192.0.2.0/24\nnot-an-ip\n\n198.51.100.0/33\n203.0.113.1\n");
+
+        assert_eq!(
+            parsed.networks,
+            vec![network("192.0.2.0/24"), network("203.0.113.1/32")]
+        );
+        assert_eq!(parsed.invalid_lines, 2);
+        assert_eq!(
+            parsed.first_invalid,
+            Some(InvalidCidrLine {
+                line: 2,
+                text: "not-an-ip".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn reported_invalid_text_is_truncated_on_a_character_boundary() {
+        let parsed = parse_cidr_list(&"ż".repeat(100_000));
+
+        let first_invalid = parsed.first_invalid.expect("line is invalid");
+        assert_eq!(first_invalid.text, "ż".repeat(MAX_INVALID_TEXT_CHARS));
+    }
+
+    #[test]
+    fn empty_and_comment_only_input_yields_an_empty_list() {
+        assert_eq!(parse_cidr_list(""), ParsedCidrList::default());
+        assert_eq!(parse_cidr_list("# nothing\n\n"), ParsedCidrList::default());
+    }
+}
