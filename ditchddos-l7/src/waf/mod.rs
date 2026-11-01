@@ -1,0 +1,437 @@
+mod verdict;
+
+use crate::proxy::early_rejection_response;
+use crate::server::handler::{ReqBody, RespBody, empty_response_body, plain_status_response};
+use crate::server::metadata::RequestContext;
+use http::header::{CACHE_CONTROL, HeaderValue};
+use http::{Method, Request, Response, StatusCode};
+use std::fmt;
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::time::Duration;
+use tracing::debug;
+
+pub use verdict::{BanPreset, WafDecision, WafVerdict};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BanRequest {
+    pub ip: IpAddr,
+    pub duration: Duration,
+    pub preset: BanPreset,
+}
+
+/// Called on the request path, so implementations must not block.
+pub trait BanSink: Send + Sync + 'static {
+    fn ban(&self, request: BanRequest);
+}
+
+/// Used until the XDP integration exists and under `--no-xdp`, where `full-drop` is L7-only.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoopBanSink;
+
+impl BanSink for NoopBanSink {
+    fn ban(&self, _request: BanRequest) {}
+}
+
+pub struct WafRequest<'a> {
+    pub req: &'a Request<ReqBody>,
+    pub ctx: &'a RequestContext,
+    pub client_ip: IpAddr,
+}
+
+/// Synchronous because all rules are CPU-only checks, which spares a boxed future per rule per request.
+pub trait WafRule: Send + Sync + 'static {
+    fn evaluate(&self, request: &WafRequest<'_>) -> Option<WafDecision>;
+}
+
+impl<F> WafRule for F
+where
+    F: Fn(&WafRequest<'_>) -> Option<WafDecision> + Send + Sync + 'static,
+{
+    fn evaluate(&self, request: &WafRequest<'_>) -> Option<WafDecision> {
+        self(request)
+    }
+}
+
+#[derive(Clone)]
+pub struct WafEngine {
+    rules: Vec<Arc<dyn WafRule>>,
+    ban_sink: Arc<dyn BanSink>,
+}
+
+impl Default for WafEngine {
+    fn default() -> Self {
+        Self {
+            rules: Vec::new(),
+            ban_sink: Arc::new(NoopBanSink),
+        }
+    }
+}
+
+impl fmt::Debug for WafEngine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WafEngine")
+            .field("rules", &self.rules.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl WafEngine {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub fn with_rule(mut self, rule: impl WafRule) -> Self {
+        self.rules.push(Arc::new(rule));
+        self
+    }
+
+    #[must_use]
+    pub fn with_ban_sink(mut self, ban_sink: Arc<dyn BanSink>) -> Self {
+        self.ban_sink = ban_sink;
+        self
+    }
+
+    #[must_use]
+    pub fn evaluate(&self, request: &WafRequest<'_>) -> Option<WafDecision> {
+        self.rules
+            .iter()
+            .filter_map(|rule| rule.evaluate(request))
+            .find(|decision| decision.verdict.stops_pipeline())
+    }
+
+    pub(crate) fn enforce(
+        &self,
+        req: &Request<ReqBody>,
+        ctx: &RequestContext,
+    ) -> Option<Response<RespBody>> {
+        // XDP keeps separate v4 and v6 ban maps, so a mapped address would never match IPv4 packets.
+        let client_ip = ctx.connection().peer_addr.ip().to_canonical();
+        let decision = self.evaluate(&WafRequest {
+            req,
+            ctx,
+            client_ip,
+        })?;
+
+        debug!(
+            rule_id = %decision.rule_id,
+            verdict = ?decision.verdict,
+            %client_ip,
+            host = ctx.host(),
+            "WAF stopped request"
+        );
+
+        match decision.verdict {
+            WafVerdict::Pass | WafVerdict::Bypass => None,
+            WafVerdict::Drop { status } => Some(rejection_response(status, req)),
+            WafVerdict::FullDrop {
+                status,
+                ban_secs,
+                preset,
+            } => {
+                if ban_secs > 0 {
+                    self.ban_sink.ban(BanRequest {
+                        ip: client_ip,
+                        duration: Duration::from_secs(ban_secs),
+                        preset,
+                    });
+                }
+                Some(rejection_response(status, req))
+            }
+            WafVerdict::Challenge => Some(challenge_response(req)),
+        }
+    }
+}
+
+fn rejection_response(status: StatusCode, req: &Request<ReqBody>) -> Response<RespBody> {
+    let reason = status.canonical_reason().unwrap_or("Request rejected");
+    let resp = early_rejection_response(status, reason, req.version(), true);
+    without_body_for_head(resp, req)
+}
+
+/// Placeholder until the Stage 3 challenge pages exist.
+fn challenge_response(req: &Request<ReqBody>) -> Response<RespBody> {
+    let mut resp = plain_status_response(StatusCode::FORBIDDEN, "Challenge required\n");
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    without_body_for_head(resp, req)
+}
+
+/// Only hyper's HTTP/1 path drops a HEAD body. HTTP/3 sends it, and HTTP/2 clients reset the stream.
+fn without_body_for_head(
+    mut resp: Response<RespBody>,
+    req: &Request<ReqBody>,
+) -> Response<RespBody> {
+    if *req.method() == Method::HEAD {
+        *resp.body_mut() = empty_response_body();
+    }
+    resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{DitchConfig, WafAction};
+    use crate::server::metadata::ConnectionMetadata;
+    use http::Version;
+    use http::header::CONNECTION;
+    use http_body_util::BodyExt;
+    use std::net::SocketAddr;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct RecordingSink(Mutex<Vec<BanRequest>>);
+
+    impl BanSink for RecordingSink {
+        fn ban(&self, request: BanRequest) {
+            self.0.lock().expect("sink lock").push(request);
+        }
+    }
+
+    impl RecordingSink {
+        fn bans(&self) -> Vec<BanRequest> {
+            self.0.lock().expect("sink lock").clone()
+        }
+    }
+
+    fn get_request() -> Request<ReqBody> {
+        Request::new(empty_response_body())
+    }
+
+    fn context(peer: &str) -> RequestContext {
+        let peer: SocketAddr = peer.parse().expect("peer address");
+        let local: SocketAddr = "127.0.0.1:443".parse().expect("local address");
+        RequestContext::new(
+            Arc::new(ConnectionMetadata::plaintext(peer, local)),
+            Arc::new(DitchConfig::default()),
+            "example.com".to_string(),
+            None,
+        )
+    }
+
+    fn always(rule_id: &'static str, verdict: WafVerdict) -> impl WafRule {
+        move |_: &WafRequest<'_>| Some(WafDecision::new(rule_id, verdict))
+    }
+
+    fn counting(calls: &Arc<AtomicUsize>, verdict: Option<WafVerdict>) -> impl WafRule {
+        let calls = Arc::clone(calls);
+        move |_: &WafRequest<'_>| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            verdict.map(|verdict| WafDecision::new("counted", verdict))
+        }
+    }
+
+    fn decide(engine: &WafEngine) -> Option<WafDecision> {
+        let (req, ctx) = (get_request(), context("192.0.2.1:1000"));
+        engine.evaluate(&WafRequest {
+            req: &req,
+            ctx: &ctx,
+            client_ip: ctx.connection().peer_addr.ip(),
+        })
+    }
+
+    const DROP: WafVerdict = WafVerdict::Drop {
+        status: StatusCode::FORBIDDEN,
+    };
+
+    #[test]
+    fn empty_pipeline_lets_the_request_through() {
+        assert_eq!(decide(&WafEngine::new()), None);
+    }
+
+    #[test]
+    fn non_matching_rules_and_plain_pass_continue_to_the_next_rule() {
+        let last = Arc::new(AtomicUsize::new(0));
+        let engine = WafEngine::new()
+            .with_rule(|_: &WafRequest<'_>| None)
+            .with_rule(always("geoip-pl", WafVerdict::Pass))
+            .with_rule(counting(&last, None));
+
+        assert_eq!(decide(&engine), None);
+        assert_eq!(last.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn stopping_verdicts_end_the_pipeline_at_the_first_match() {
+        for verdict in [
+            WafVerdict::Bypass,
+            DROP,
+            WafVerdict::Challenge,
+            WafVerdict::from_action(WafAction::FullDrop, 60),
+        ] {
+            let later = Arc::new(AtomicUsize::new(0));
+            let engine = WafEngine::new()
+                .with_rule(always("first", WafVerdict::Pass))
+                .with_rule(always("deciding", verdict))
+                .with_rule(counting(&later, Some(DROP)));
+
+            let decision = decide(&engine).expect("a rule stopped the pipeline");
+
+            assert_eq!(decision, WafDecision::new("deciding", verdict));
+            assert_eq!(later.load(Ordering::SeqCst), 0, "{verdict:?}");
+        }
+    }
+
+    #[test]
+    fn rules_run_in_the_order_they_were_added() {
+        let engine = WafEngine::new()
+            .with_rule(always("first", DROP))
+            .with_rule(always("second", WafVerdict::Bypass));
+
+        assert_eq!(decide(&engine).expect("decision").rule_id, "first");
+    }
+
+    #[test]
+    fn dynamic_rule_ids_are_preserved() {
+        let engine = WafEngine::new()
+            .with_rule(|_: &WafRequest<'_>| Some(WafDecision::new(format!("path-{}", 7), DROP)));
+
+        assert_eq!(decide(&engine).expect("decision").rule_id, "path-7");
+    }
+
+    #[test]
+    fn rules_see_the_request_and_the_canonical_client_ip() {
+        let seen = Arc::new(Mutex::new(None));
+        let seen_by_rule = Arc::clone(&seen);
+        let engine = WafEngine::new().with_rule(move |request: &WafRequest<'_>| {
+            *seen_by_rule.lock().expect("lock") =
+                Some((request.client_ip, request.ctx.host().to_string()));
+            None
+        });
+        let (req, ctx) = (get_request(), context("[::ffff:192.0.2.9]:1000"));
+
+        assert!(engine.enforce(&req, &ctx).is_none());
+
+        let (ip, host) = seen.lock().expect("lock").clone().expect("rule ran");
+        assert_eq!(ip, "192.0.2.9".parse::<IpAddr>().expect("ip"));
+        assert_eq!(host, "example.com");
+    }
+
+    #[test]
+    fn bypass_and_empty_pipeline_forward_the_request() {
+        let (req, ctx) = (get_request(), context("192.0.2.1:1000"));
+
+        let bypass = WafEngine::new().with_rule(always("whitelist", WafVerdict::Bypass));
+
+        assert!(bypass.enforce(&req, &ctx).is_none());
+        assert!(WafEngine::new().enforce(&req, &ctx).is_none());
+    }
+
+    #[test]
+    fn full_drop_bans_the_canonical_ip_for_the_rule_duration() {
+        let sink = Arc::new(RecordingSink::default());
+        let engine = WafEngine::new()
+            .with_ban_sink(sink.clone())
+            .with_rule(always(
+                "scanner",
+                WafVerdict::from_action(WafAction::FullDrop, 3600),
+            ));
+        let (req, ctx) = (get_request(), context("[::ffff:192.0.2.9]:1000"));
+
+        let resp = engine.enforce(&req, &ctx).expect("rejected");
+
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            sink.bans(),
+            [BanRequest {
+                ip: "192.0.2.9".parse().expect("ip"),
+                duration: Duration::from_secs(3600),
+                preset: BanPreset::DitchDdos,
+            }]
+        );
+    }
+
+    #[test]
+    fn full_drop_keeps_a_custom_status_and_preset() {
+        let sink = Arc::new(RecordingSink::default());
+        let engine = WafEngine::new()
+            .with_ban_sink(sink.clone())
+            .with_rule(always(
+                "hard-limit",
+                WafVerdict::FullDrop {
+                    status: StatusCode::TOO_MANY_REQUESTS,
+                    ban_secs: 60,
+                    preset: BanPreset::RateLimit,
+                },
+            ));
+        let (req, ctx) = (get_request(), context("[2001:db8::1]:1000"));
+
+        let resp = engine.enforce(&req, &ctx).expect("rejected");
+
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(sink.bans()[0].preset, BanPreset::RateLimit);
+        assert_eq!(
+            sink.bans()[0].ip,
+            "2001:db8::1".parse::<IpAddr>().expect("ip")
+        );
+    }
+
+    #[test]
+    fn zero_ban_duration_rejects_without_banning() {
+        let sink = Arc::new(RecordingSink::default());
+        let engine = WafEngine::new()
+            .with_ban_sink(sink.clone())
+            .with_rule(always(
+                "no-ban",
+                WafVerdict::from_action(WafAction::FullDrop, 0),
+            ));
+        let (req, ctx) = (get_request(), context("192.0.2.1:1000"));
+
+        let resp = engine.enforce(&req, &ctx).expect("rejected");
+
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert!(sink.bans().is_empty());
+    }
+
+    #[test]
+    fn drop_and_challenge_never_ban() {
+        for verdict in [DROP, WafVerdict::Challenge] {
+            let sink = Arc::new(RecordingSink::default());
+            let engine = WafEngine::new()
+                .with_ban_sink(sink.clone())
+                .with_rule(always("rule", verdict));
+            let (req, ctx) = (get_request(), context("192.0.2.1:1000"));
+
+            assert!(engine.enforce(&req, &ctx).is_some());
+            assert!(sink.bans().is_empty(), "{verdict:?}");
+        }
+    }
+
+    #[test]
+    fn rejections_close_http1_connections_but_challenges_keep_them_open() {
+        let (mut req, ctx) = (get_request(), context("192.0.2.1:1000"));
+        *req.version_mut() = Version::HTTP_11;
+
+        let drop = WafEngine::new()
+            .with_rule(always("drop", DROP))
+            .enforce(&req, &ctx)
+            .expect("rejected");
+        let challenge = WafEngine::new()
+            .with_rule(always("challenge", WafVerdict::Challenge))
+            .enforce(&req, &ctx)
+            .expect("challenged");
+
+        assert_eq!(drop.headers()[CONNECTION], "close");
+        assert!(!challenge.headers().contains_key(CONNECTION));
+        assert_eq!(challenge.headers()[CACHE_CONTROL], "no-store");
+    }
+
+    #[tokio::test]
+    async fn head_requests_receive_no_body() {
+        for verdict in [DROP, WafVerdict::Challenge] {
+            let (mut req, ctx) = (get_request(), context("192.0.2.1:1000"));
+            *req.method_mut() = Method::HEAD;
+
+            let resp = WafEngine::new()
+                .with_rule(always("rule", verdict))
+                .enforce(&req, &ctx)
+                .expect("stopped");
+
+            let body = resp.into_body().collect().await.expect("body").to_bytes();
+            assert!(body.is_empty(), "{verdict:?}");
+        }
+    }
+}

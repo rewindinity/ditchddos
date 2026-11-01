@@ -9,6 +9,7 @@ use crate::server::metadata::{ConnectionMetadata, RequestContext, TransportSecur
 use crate::static_host::StaticFileServer;
 use crate::tls::{ACME_CHALLENGE_PREFIX, AcmeChallengeStore};
 use crate::uptime::UptimeFastPath;
+use crate::waf::WafEngine;
 use bytes::Bytes;
 use http::header::{ALT_SVC, CACHE_CONTROL, CONTENT_TYPE, HOST, HeaderValue};
 use http::{Method, Request, Response, StatusCode, Version};
@@ -103,6 +104,7 @@ pub struct DefaultL7Handler {
     static_host: StaticFileServer,
     cache: ResponseCache,
     uptime: UptimeFastPath,
+    waf: WafEngine,
 }
 
 impl DefaultL7Handler {
@@ -118,6 +120,7 @@ impl DefaultL7Handler {
             static_host: StaticFileServer::new(),
             cache: ResponseCache::default(),
             uptime: UptimeFastPath::default(),
+            waf: WafEngine::default(),
         }
     }
 
@@ -128,6 +131,7 @@ impl DefaultL7Handler {
             static_host: StaticFileServer::new(),
             cache,
             uptime: UptimeFastPath::default(),
+            waf: WafEngine::default(),
         }
     }
 
@@ -138,6 +142,7 @@ impl DefaultL7Handler {
             static_host: StaticFileServer::new(),
             cache,
             uptime: UptimeFastPath::default(),
+            waf: WafEngine::default(),
         }
     }
 
@@ -145,6 +150,12 @@ impl DefaultL7Handler {
     #[must_use]
     pub fn with_ip_sets(mut self, ip_sets: IpSetManager) -> Self {
         self.uptime = UptimeFastPath::new(ip_sets);
+        self
+    }
+
+    #[must_use]
+    pub fn with_waf(mut self, waf: WafEngine) -> Self {
+        self.waf = waf;
         self
     }
 
@@ -180,6 +191,11 @@ impl RequestHandler for DefaultL7Handler {
                 .respond_to_monitor(&req, &ctx, &self.proxy)
                 .await
             {
+                return response;
+            }
+
+            // Ahead of the cache as well as the backend, so a cached page cannot outrun a rule.
+            if let Some(response) = self.waf.enforce(&req, &ctx) {
                 return response;
             }
 

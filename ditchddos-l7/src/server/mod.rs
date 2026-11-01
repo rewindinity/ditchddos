@@ -9,6 +9,7 @@ use crate::ipset::IpSetManager;
 use crate::optimization::ResponseCache;
 use crate::proxy::ReverseProxy;
 use crate::tls::{AcmeChallengeStore, AcmeManager, CertRegistry, TlsError, TlsPolicyMatrix};
+use crate::waf::WafEngine;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -61,6 +62,7 @@ pub struct L7ServerBuilder {
     reverse_proxy: Option<ReverseProxy>,
     response_cache: Option<ResponseCache>,
     ip_sets: Option<IpSetManager>,
+    waf_engine: Option<WafEngine>,
     custom_handler: Option<Arc<dyn RequestHandler>>,
     handshake_timeout: Duration,
     http_bind_override: Option<SocketAddr>,
@@ -78,6 +80,7 @@ impl L7ServerBuilder {
             reverse_proxy: None,
             response_cache: None,
             ip_sets: None,
+            waf_engine: None,
             custom_handler: None,
             handshake_timeout: DEFAULT_TLS_HANDSHAKE_TIMEOUT,
             http_bind_override: None,
@@ -153,6 +156,12 @@ impl L7ServerBuilder {
     }
 
     #[must_use]
+    pub fn waf_engine(mut self, waf_engine: WafEngine) -> Self {
+        self.waf_engine = Some(waf_engine);
+        self
+    }
+
+    #[must_use]
     pub fn handler<H: RequestHandler>(mut self, handler: H) -> Self {
         self.custom_handler = Some(Arc::new(handler));
         self
@@ -212,7 +221,8 @@ impl L7ServerBuilder {
             None => {
                 let proxy = self.reverse_proxy.unwrap_or_default();
                 let default_handler =
-                    DefaultL7Handler::with_proxy_and_cache(proxy, response_cache.clone());
+                    DefaultL7Handler::with_proxy_and_cache(proxy, response_cache.clone())
+                        .with_waf(self.waf_engine.unwrap_or_default());
                 Arc::new(match self.ip_sets {
                     Some(ip_sets) => default_handler.with_ip_sets(ip_sets),
                     None => default_handler,
