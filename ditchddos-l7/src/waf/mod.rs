@@ -119,7 +119,10 @@ impl WafEngine {
         config
             .domains
             .iter()
-            .find_map(|domain| DomainPolicy::compile(domain).1.into_iter().next())
+            .find_map(|domain| {
+                let (_, errors) = DomainPolicy::compile(domain, &config.ja4_tool_fingerprints);
+                errors.into_iter().next()
+            })
             .map_or(Ok(()), Err)
     }
 

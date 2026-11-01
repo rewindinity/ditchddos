@@ -1,4 +1,4 @@
-use crate::config::WafAction;
+use crate::config::{RuleAction, WafAction};
 use http::StatusCode;
 use std::borrow::Cow;
 
@@ -43,6 +43,15 @@ impl WafVerdict {
             },
             WafAction::Challenge => Self::Challenge,
         }
+    }
+
+    #[must_use]
+    pub const fn from_rule(rule: RuleAction, default_ban_secs: u64) -> Self {
+        let ban_secs = match rule.ban_secs {
+            Some(ban_secs) => ban_secs,
+            None => default_ban_secs,
+        };
+        Self::from_action(rule.action, ban_secs)
     }
 
     #[must_use]
@@ -104,6 +113,37 @@ mod tests {
             WafVerdict::from_action(WafAction::Challenge, 60),
             WafVerdict::Challenge
         );
+    }
+
+    #[test]
+    fn a_rule_duration_overrides_the_domain_default() {
+        let ban = |rule| match WafVerdict::from_rule(rule, 60) {
+            WafVerdict::FullDrop { ban_secs, .. } => ban_secs,
+            other => panic!("not a full-drop: {other:?}"),
+        };
+        let rule = |ban_secs| RuleAction {
+            action: WafAction::FullDrop,
+            ban_secs,
+        };
+
+        assert_eq!(ban(WafAction::FullDrop.into()), 60);
+        assert_eq!(ban(rule(Some(86_400))), 86_400);
+        assert_eq!(ban(rule(Some(0))), 0, "an explicit 0 means no ban");
+    }
+
+    #[test]
+    fn a_duration_changes_nothing_on_other_actions() {
+        for action in [WafAction::Pass, WafAction::Drop, WafAction::Challenge] {
+            let rule = RuleAction {
+                action,
+                ban_secs: Some(5),
+            };
+
+            assert_eq!(
+                WafVerdict::from_rule(rule, 60),
+                WafVerdict::from_action(action, 60)
+            );
+        }
     }
 
     #[test]

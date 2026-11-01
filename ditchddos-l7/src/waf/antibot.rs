@@ -102,24 +102,38 @@ const BOT_PATTERNS: &[(BotCategory, &[&str])] = &[
     ),
 ];
 
-/// Exact fingerprints from the FoxIO JA4+ mapping table. Entries the table also attributes to real
-/// software, such as WinINET, are left out because they would block legitimate clients.
-const KNOWN_TOOL_FINGERPRINTS: &[&str] = &[
-    "t13d181000_85036bcba153_d41ae481755e",
-    "t13i181000_85036bcba153_d41ae481755e",
-    "t13d4312h1_c7886603b240_b26ce05bbdd6",
-    "t13d190900_9dc949149365_97f8aa674fd9",
-    "t13i190800_9dc949149365_97f8aa674fd9",
-    "t13d191000_9dc949149365_e7c285222651",
-    "t13d1412h2_e33ad33b3d25_6b314db333b6",
-    "t13d141000_cbb2034c60b8_e7c285222651",
-    "t12d160700_8cdfa2d4673b_18dd7303c4a5",
-    "t13d201100_2b729b4bf6f3_9e7b989ebec8",
-    "t12i190700_d83cc789557e_16bbda4055b2",
-    "t12i210700_76e208dd3e22_16bbda4055b2",
-    "t12d190800_d83cc789557e_16bbda4055b2",
-    "t12d210800_76e208dd3e22_16bbda4055b2",
+/// JA4 sections `{b}_{c}`, from the FoxIO JA4+ mapping table and from measuring default clients.
+/// Section `a` is not compared, because a tool changes it with one flag: `curl --http1.1` differs
+/// from `curl` only there. Section `b` alone is not enough either, as Go and WinINET share one.
+/// Entries the table also attributes to real software, such as WinINET, are left out because they
+/// would block legitimate clients.
+const KNOWN_TOOL_STACKS: &[&str] = &[
+    "85036bcba153_d41ae481755e",
+    "c7886603b240_b26ce05bbdd6",
+    "ab0a1bf427ad_ecd0401ec68b",
+    "ab0a1bf427ad_8537cf56674e",
+    "9dc949149365_97f8aa674fd9",
+    "9dc949149365_e7c285222651",
+    "e33ad33b3d25_6b314db333b6",
+    "cbb2034c60b8_e7c285222651",
+    "8cdfa2d4673b_18dd7303c4a5",
+    "f57a46bbacb6_f50d94e863eb",
+    "1d37bd780c83_8537cf56674e",
+    "a2460661a67a_eed5f1524d5c",
+    "723694b0fccc_74a6a6dea387",
+    "b262b3658495_8e6e362c5eac",
+    "2b729b4bf6f3_9e7b989ebec8",
+    "d83cc789557e_16bbda4055b2",
+    "76e208dd3e22_16bbda4055b2",
 ];
+
+/// Reduces a full JA4 or a bare `{b}_{c}` to `{b}_{c}`.
+fn tls_stack(fingerprint: &str) -> &str {
+    fingerprint
+        .rmatch_indices('_')
+        .nth(1)
+        .map_or(fingerprint, |(index, _)| &fingerprint[index + 1..])
+}
 
 pub(super) struct AntiBotPolicy {
     crawlers: WafVerdict,
@@ -128,12 +142,12 @@ pub(super) struct AntiBotPolicy {
     ai_scrapers: WafVerdict,
     cli_tools: WafVerdict,
     ja4_mismatch: WafVerdict,
-    tool_fingerprints: HashSet<String>,
+    tool_stacks: HashSet<String>,
 }
 
 impl AntiBotPolicy {
-    pub(super) fn compile(waf: &DomainWafConfig) -> Self {
-        let verdict = |action| WafVerdict::from_action(action, waf.full_drop_ban_secs);
+    pub(super) fn compile(waf: &DomainWafConfig, shared_fingerprints: &[String]) -> Self {
+        let verdict = |rule| WafVerdict::from_rule(rule, waf.full_drop_ban_secs);
         let bots = &waf.anti_bot;
         Self {
             crawlers: verdict(bots.crawlers_action),
@@ -142,10 +156,10 @@ impl AntiBotPolicy {
             ai_scrapers: verdict(bots.ai_scrapers_action),
             cli_tools: verdict(bots.cli_tools_action),
             ja4_mismatch: verdict(bots.ja4_mismatch_action),
-            tool_fingerprints: bots
-                .ja4_tool_fingerprints
+            tool_stacks: shared_fingerprints
                 .iter()
-                .map(|fingerprint| fingerprint.trim().to_ascii_lowercase())
+                .chain(&bots.ja4_tool_fingerprints)
+                .map(|fingerprint| tls_stack(fingerprint.trim()).to_ascii_lowercase())
                 .collect(),
         }
     }
@@ -161,8 +175,8 @@ impl AntiBotPolicy {
     }
 
     fn is_tool_fingerprint(&self, fingerprint: &str) -> bool {
-        KNOWN_TOOL_FINGERPRINTS.contains(&fingerprint)
-            || self.tool_fingerprints.contains(fingerprint)
+        let stack = tls_stack(fingerprint);
+        KNOWN_TOOL_STACKS.contains(&stack) || self.tool_stacks.contains(stack)
     }
 }
 
@@ -231,6 +245,7 @@ mod tests {
     use crate::server::handler::empty_response_body;
     use crate::server::metadata::{ConnectionMetadata, RequestContext};
     use crate::tls::{Ja4Fingerprint, TlsProtocolVersion};
+    use crate::waf::policy::PolicyCache;
     use crate::waf::{DomainPolicy, RequestPath};
     use http::{Request, StatusCode};
     use std::sync::{Arc, LazyLock};
@@ -248,11 +263,11 @@ mod tests {
         }))
         .expect("domain config");
         let bots = &mut domain.waf.anti_bot;
-        bots.crawlers_action = WafAction::Pass;
-        bots.scanners_action = WafAction::FullDrop;
-        bots.seo_action = WafAction::Drop;
-        bots.ai_scrapers_action = WafAction::Drop;
-        bots.cli_tools_action = WafAction::Challenge;
+        bots.crawlers_action = WafAction::Pass.into();
+        bots.scanners_action = WafAction::FullDrop.into();
+        bots.seo_action = WafAction::Drop.into();
+        bots.ai_scrapers_action = WafAction::Drop.into();
+        bots.cli_tools_action = WafAction::Challenge.into();
         DitchConfig {
             domains: vec![domain],
             ..DitchConfig::default()
@@ -268,8 +283,10 @@ mod tests {
         agent: Option<&str>,
         fingerprint: Option<&str>,
     ) -> Option<WafDecision> {
-        let (policy, errors) = DomainPolicy::compile(&config.domains[0]);
-        assert!(errors.is_empty());
+        let config = Arc::new(config);
+        let cache = PolicyCache::default();
+        let compiled = cache.for_config(&config);
+        let policy = compiled.domain(0).expect("configured domain");
 
         let mut builder = Request::builder().uri("/");
         if let Some(agent) = agent {
@@ -292,7 +309,7 @@ mod tests {
         };
         let ctx = RequestContext::new(
             Arc::new(connection),
-            Arc::new(config),
+            Arc::clone(&config),
             "example.com".to_string(),
             Some(0),
         );
@@ -302,7 +319,7 @@ mod tests {
             ctx: &ctx,
             client_ip: peer.ip(),
             ip_sets: None,
-            policy: Some(&policy),
+            policy: Some(policy),
             path: RequestPath::parse(req.uri()),
         })
     }
@@ -365,7 +382,7 @@ mod tests {
         assert_eq!(by_agent(googlebot), None);
 
         let mut config = distinct_verdicts_config();
-        config.domains[0].waf.anti_bot.crawlers_action = WafAction::Drop;
+        config.domains[0].waf.anti_bot.crawlers_action = WafAction::Drop.into();
         let decision = classify(config, Some(googlebot), None).expect("classified");
         assert_eq!(decision.rule_id, "bot:crawler");
     }
@@ -412,7 +429,7 @@ mod tests {
 
     #[test]
     fn non_utf8_agent_is_still_classified() {
-        let (policy, _) = DomainPolicy::compile(&distinct_verdicts_config().domains[0]);
+        let (policy, _) = DomainPolicy::compile(&distinct_verdicts_config().domains[0], &[]);
         let agent = b"curl/8.5 \xff\xfe";
 
         let matched: Vec<_> = FILTER.agents.matches(agent).iter().collect();
@@ -450,7 +467,7 @@ mod tests {
     #[test]
     fn mismatch_action_can_be_full_drop() {
         let mut config = distinct_verdicts_config();
-        config.domains[0].waf.anti_bot.ja4_mismatch_action = WafAction::FullDrop;
+        config.domains[0].waf.anti_bot.ja4_mismatch_action = WafAction::FullDrop.into();
 
         let decision = classify(
             config,
@@ -467,9 +484,15 @@ mod tests {
         for fingerprint in [
             "t13d1516h2_8daaf6152771_02713d6af862",
             "t13d1517h2_8daaf6152771_b0da82dd1658",
+            "t13d1517h2_8daaf6152771_b1ff8ab2d16f",
             "q13d0312h3_55b375c5d22e_06cda9e17597",
             "t13d1715h2_5b57614c22b0_7121afd63204",
             "t13d2014h2_a09f3c656075_14788d8d241b",
+            // Measured from Chromium and Firefox 159; browser hashes change between versions.
+            "t13d1517h2_8daaf6152771_dcad5a053991",
+            "t13d1516h2_8daaf6152771_d8a2da3f94cd",
+            "t13d1516h2_8daaf6152771_0c27189014cf",
+            "t13d1517h2_8daaf6152771_3cbfd9057e0d",
         ] {
             let result = classify(distinct_verdicts_config(), Some(CHROME), Some(fingerprint));
             assert_eq!(result, None, "{fingerprint}");
@@ -477,8 +500,71 @@ mod tests {
     }
 
     #[test]
-    fn fingerprints_shared_with_real_software_are_not_listed() {
-        assert!(!KNOWN_TOOL_FINGERPRINTS.contains(&"t12d190800_d83cc789557e_7af1ed941c26"));
+    fn default_clients_of_common_tools_claiming_to_be_a_browser_are_mismatches() {
+        for fingerprint in [
+            "t13d3013h2_1d37bd780c83_8537cf56674e",
+            "t12d2708h2_a2460661a67a_eed5f1524d5c",
+            "t13d291300_723694b0fccc_74a6a6dea387",
+            "t13d171200_ab0a1bf427ad_ecd0401ec68b",
+            "t13d1713h1_ab0a1bf427ad_8537cf56674e",
+            "t13d1312h2_f57a46bbacb6_f50d94e863eb",
+            "t13d521100_b262b3658495_8e6e362c5eac",
+        ] {
+            let decision = classify(distinct_verdicts_config(), Some(CHROME), Some(fingerprint))
+                .unwrap_or_else(|| panic!("not caught: {fingerprint}"));
+
+            assert_eq!(decision.rule_id, "ja4-mismatch", "{fingerprint}");
+        }
+    }
+
+    #[test]
+    fn changing_alpn_sni_or_transport_does_not_hide_a_listed_tool() {
+        for fingerprint in [
+            "t13d3013h1_1d37bd780c83_8537cf56674e",
+            "t13d301300_1d37bd780c83_8537cf56674e",
+            "t13i3012h2_1d37bd780c83_8537cf56674e",
+            "q13d3013h3_1d37bd780c83_8537cf56674e",
+            "t13d5212h1_b262b3658495_8e6e362c5eac",
+        ] {
+            assert!(
+                classify(distinct_verdicts_config(), Some(CHROME), Some(fingerprint)).is_some(),
+                "{fingerprint}"
+            );
+        }
+    }
+
+    #[test]
+    fn sharing_only_one_hash_with_a_listed_tool_is_not_a_match() {
+        for fingerprint in [
+            "t13d3013h2_1d37bd780c83_aaaaaaaaaaaa",
+            "t13d3013h2_aaaaaaaaaaaa_8537cf56674e",
+            "t12d190800_d83cc789557e_7af1ed941c26",
+        ] {
+            let result = classify(distinct_verdicts_config(), Some(CHROME), Some(fingerprint));
+            assert_eq!(result, None, "{fingerprint}");
+        }
+    }
+
+    #[test]
+    fn stacks_reduce_from_either_accepted_form() {
+        assert_eq!(
+            tls_stack("t13d1516h2_aaaaaaaaaaaa_bbbbbbbbbbbb"),
+            "aaaaaaaaaaaa_bbbbbbbbbbbb"
+        );
+        assert_eq!(
+            tls_stack("aaaaaaaaaaaa_bbbbbbbbbbbb"),
+            "aaaaaaaaaaaa_bbbbbbbbbbbb"
+        );
+        assert_eq!(tls_stack("no-separator"), "no-separator");
+    }
+
+    #[test]
+    fn built_in_stacks_stay_in_the_compared_form() {
+        for stack in KNOWN_TOOL_STACKS {
+            assert_eq!(tls_stack(stack), *stack);
+            assert_eq!(stack.len(), 25, "{stack}");
+            assert_eq!(*stack, stack.to_ascii_lowercase());
+        }
     }
 
     #[test]
@@ -513,9 +599,40 @@ mod tests {
     }
 
     #[test]
+    fn a_full_or_bare_entry_covers_every_alpn_variant() {
+        for entry in [
+            "t13d9999h2_aaaaaaaaaaaa_bbbbbbbbbbbb",
+            "aaaaaaaaaaaa_bbbbbbbbbbbb",
+        ] {
+            let mut config = distinct_verdicts_config();
+            config.domains[0].waf.anti_bot.ja4_tool_fingerprints = vec![entry.to_string()];
+
+            let decision = classify(
+                config,
+                Some(CHROME),
+                Some("t13d999900_aaaaaaaaaaaa_bbbbbbbbbbbb"),
+            )
+            .expect("mismatch");
+
+            assert_eq!(decision.rule_id, "ja4-mismatch", "{entry}");
+        }
+    }
+
+    #[test]
+    fn node_wide_fingerprints_apply_to_every_domain() {
+        let custom = "t13d9999h2_aaaaaaaaaaaa_bbbbbbbbbbbb";
+        let mut config = distinct_verdicts_config();
+        config.ja4_tool_fingerprints = vec![custom.to_string()];
+
+        let decision = classify(config, Some(CHROME), Some(custom)).expect("mismatch");
+
+        assert_eq!(decision.rule_id, "ja4-mismatch");
+    }
+
+    #[test]
     fn mismatch_action_pass_disables_the_check() {
         let mut config = distinct_verdicts_config();
-        config.domains[0].waf.anti_bot.ja4_mismatch_action = WafAction::Pass;
+        config.domains[0].waf.anti_bot.ja4_mismatch_action = WafAction::Pass.into();
 
         let result = classify(
             config,

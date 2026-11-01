@@ -8,7 +8,9 @@ use std::collections::HashMap;
 pub(super) struct NetworkPolicy {
     whitelist: IpList,
     blacklist: IpList,
-    malicious: WafVerdict,
+    malicious_default: WafVerdict,
+    /// Scanned rather than hashed, so that traffic from listed networks allocates no lowered name.
+    malicious_rules: Vec<(String, WafVerdict)>,
     geoip: HashMap<String, WafVerdict>,
     geoip_default: WafVerdict,
 }
@@ -16,7 +18,7 @@ pub(super) struct NetworkPolicy {
 impl NetworkPolicy {
     pub(super) fn compile(domain: &DomainConfig, errors: &mut Vec<WafConfigError>) -> Self {
         let waf = &domain.waf;
-        let ban_secs = waf.full_drop_ban_secs;
+        let verdict = |rule| WafVerdict::from_rule(rule, waf.full_drop_ban_secs);
 
         let mut compile_list = |entries: &[String], list: &'static str| {
             let mut compiled = IpList::new();
@@ -36,17 +38,29 @@ impl NetworkPolicy {
         Self {
             whitelist: compile_list(&waf.ip_whitelist, "whitelist"),
             blacklist: compile_list(&waf.ip_blacklist, "blacklist"),
-            malicious: WafVerdict::from_action(waf.malicious_ipset_action, ban_secs),
+            malicious_default: verdict(waf.malicious_ipset_action),
+            malicious_rules: waf
+                .malicious_rules
+                .iter()
+                .map(|(set, rule)| (strip_cidr_suffix(set.trim()).to_owned(), verdict(*rule)))
+                .collect(),
             geoip: waf
                 .geoip_rules
                 .iter()
-                .map(|(country, action)| {
+                .map(|(country, rule)| {
                     let country = strip_cidr_suffix(country.trim()).to_ascii_uppercase();
-                    (country, WafVerdict::from_action(*action, ban_secs))
+                    (country, verdict(*rule))
                 })
                 .collect(),
-            geoip_default: WafVerdict::from_action(waf.geoip_default_action, ban_secs),
+            geoip_default: verdict(waf.geoip_default_action),
         }
+    }
+
+    fn malicious_verdict(&self, set: &str) -> WafVerdict {
+        self.malicious_rules
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(set))
+            .map_or(self.malicious_default, |(_, verdict)| *verdict)
     }
 }
 
@@ -69,15 +83,16 @@ impl WafRule for NetworkFilter {
 
         let lookup = request.ip_sets.as_ref();
 
-        if policy.malicious.stops_pipeline()
-            && let Some(set) = lookup.and_then(|lookup| {
-                lookup
-                    .sets()
-                    .find(|set| set.category == IpSetCategory::Malicious)
-            })
-        {
-            let rule_id = format!("malicious:{}", set.name);
-            return Some(WafDecision::new(rule_id, policy.malicious));
+        // An address can be on several lists, and the strictest answer must not depend on their order.
+        let malicious = lookup
+            .iter()
+            .flat_map(|lookup| lookup.sets())
+            .filter(|set| set.category == IpSetCategory::Malicious)
+            .map(|set| (set, policy.malicious_verdict(&set.name)))
+            .filter(|(_, verdict)| verdict.stops_pipeline())
+            .max_by_key(|(_, verdict)| verdict.severity());
+        if let Some((set, verdict)) = malicious {
+            return Some(WafDecision::new(format!("malicious:{}", set.name), verdict));
         }
 
         let country = lookup.and_then(|lookup| lookup.country());

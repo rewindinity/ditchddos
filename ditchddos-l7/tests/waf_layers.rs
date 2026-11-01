@@ -3,8 +3,8 @@ use clap::Parser;
 use ditchddos_l7::config::{
     ChallengeConfig, ConfigEngine, CustomPathRule, DitchConfig, DomainConfig, DomainLimits,
     DomainMode, DomainWafConfig, ErrorPageConfig, MonitorVerifyMode, OptimizationConfig,
-    PathMatchType, PathRateLimitRule, ProtocolConfig, TlsCertConfig, UptimeMonitorConfig,
-    WafAction,
+    PathMatchType, PathRateLimitRule, ProtocolConfig, RuleAction, TlsCertConfig,
+    UptimeMonitorConfig, WafAction,
 };
 use ditchddos_l7::ipset::IpSetManager;
 use ditchddos_l7::layout::DirectoryLayout;
@@ -277,7 +277,7 @@ fn custom_rule(
         match_type,
         pattern: pattern.to_string(),
         allowed_sources: allowed_sources.iter().map(ToString::to_string).collect(),
-        action,
+        action: action.into(),
     }
 }
 
@@ -338,8 +338,8 @@ async fn malicious_network_is_full_dropped_for_the_domain_ban_duration() {
 async fn malicious_action_pass_still_reaches_the_geoip_rules() {
     let backend = Backend::spawn().await;
     let mut domain = domain(&backend);
-    domain.waf.malicious_ipset_action = WafAction::Pass;
-    domain.waf.geoip_default_action = WafAction::Drop;
+    domain.waf.malicious_ipset_action = WafAction::Pass.into();
+    domain.waf.geoip_default_action = WafAction::Drop.into();
     let edge = Edge::start(vec![domain]).await;
 
     edge.get(MALICIOUS_IP, "/").await.assert_rejected();
@@ -347,15 +347,171 @@ async fn malicious_action_pass_still_reaches_the_geoip_rules() {
     assert!(edge.sink.bans().is_empty());
 }
 
+fn timed(action: WafAction, ban_secs: u64) -> RuleAction {
+    RuleAction {
+        action,
+        ban_secs: Some(ban_secs),
+    }
+}
+
+#[tokio::test]
+async fn a_malicious_rule_overrides_the_domain_action_for_its_set() {
+    let backend = Backend::spawn().await;
+    let mut domain = domain(&backend);
+    domain.waf.malicious_rules =
+        HashMap::from([("SPAMHAUS.cidr".to_string(), timed(WafAction::Pass, 0))]);
+    let edge = Edge::start(vec![domain]).await;
+
+    edge.get(MALICIOUS_IP, "/").await.assert_allowed();
+
+    assert!(edge.sink.bans().is_empty());
+}
+
+#[tokio::test]
+async fn a_domain_can_limit_itself_to_the_malicious_sets_it_names() {
+    let backend = Backend::spawn().await;
+    let mut listed = domain(&backend);
+    listed.waf.malicious_ipset_action = WafAction::Pass.into();
+    listed.waf.malicious_rules = HashMap::from([("spamhaus".to_string(), WafAction::Drop.into())]);
+    let edge = Edge::start(vec![listed]).await;
+
+    edge.get(MALICIOUS_IP, "/").await.assert_rejected();
+
+    let mut other = domain(&backend);
+    other.waf.malicious_ipset_action = WafAction::Pass.into();
+    other.waf.malicious_rules = HashMap::from([("tor_exit".to_string(), WafAction::Drop.into())]);
+    let edge = Edge::start(vec![other]).await;
+
+    edge.get(MALICIOUS_IP, "/").await.assert_allowed();
+}
+
+#[tokio::test]
+async fn the_strictest_list_wins_for_an_address_on_several() {
+    let backend = Backend::spawn().await;
+    let mut domain = domain(&backend);
+    domain.waf.malicious_ipset_action = WafAction::Pass.into();
+    domain.waf.malicious_rules = HashMap::from([
+        ("a_first".to_string(), WafAction::Challenge.into()),
+        ("spamhaus".to_string(), timed(WafAction::FullDrop, 900)),
+        ("z_last".to_string(), WafAction::Drop.into()),
+    ]);
+    let edge = Edge::start(vec![domain]).await;
+    for list in ["a_first.cidr", "z_last.cidr"] {
+        let path = edge.layout.ipsets_malicious_dir().join(list);
+        fs::write(path, "127.0.3.0/24\n").expect("write .cidr file");
+    }
+    edge.ip_sets.reload().await.expect("reload IP sets");
+
+    edge.get(MALICIOUS_IP, "/").await.assert_rejected();
+
+    assert_eq!(edge.sink.bans()[0].duration, Duration::from_secs(900));
+}
+
+#[tokio::test]
+async fn each_kind_of_rule_can_set_its_own_ban_duration() {
+    let backend = Backend::spawn().await;
+    let mut domain = domain(&backend);
+    domain.waf.full_drop_ban_secs = 60;
+    domain.waf.geoip_rules = HashMap::from([("DK".to_string(), timed(WafAction::FullDrop, 111))]);
+    domain.waf.path_filter.builtin_action = timed(WafAction::FullDrop, 222);
+    domain.waf.path_filter.custom_rules = vec![CustomPathRule {
+        action: timed(WafAction::FullDrop, 333),
+        ..custom_rule(PathMatchType::Prefix, "/private/*", &[], WafAction::Pass)
+    }];
+    domain.waf.anti_bot.scanners_action = timed(WafAction::FullDrop, 444);
+    domain.waf.malicious_ipset_action = timed(WafAction::FullDrop, 555);
+    let edge = Edge::start(vec![domain]).await;
+
+    edge.get(DK_IP, "/").await.assert_rejected();
+    edge.get(OTHER_IP, "/.env").await.assert_rejected();
+    edge.get(OTHER_IP, "/private/x").await.assert_rejected();
+    edge.agent(OTHER_IP, "sqlmap/1.8").await.assert_rejected();
+    edge.get(MALICIOUS_IP, "/").await.assert_rejected();
+
+    let durations: Vec<u64> = edge
+        .sink
+        .bans()
+        .iter()
+        .map(|ban| ban.duration.as_secs())
+        .collect();
+    assert_eq!(durations, [111, 222, 333, 444, 555]);
+}
+
+#[tokio::test]
+async fn a_full_drop_without_its_own_duration_uses_the_domain_default() {
+    let backend = Backend::spawn().await;
+    let mut domain = domain(&backend);
+    domain.waf.full_drop_ban_secs = 77;
+    let edge = Edge::start(vec![domain]).await;
+
+    edge.get(OTHER_IP, "/.env").await.assert_rejected();
+
+    assert_eq!(edge.sink.bans()[0].duration, Duration::from_secs(77));
+}
+
+#[tokio::test]
+async fn path_variants_cannot_reach_a_protected_path() {
+    let backend = Backend::spawn().await;
+    let mut domain = domain(&backend);
+    domain.waf.path_filter.builtin_action = WafAction::Drop.into();
+    domain.waf.path_filter.custom_rules = vec![custom_rule(
+        PathMatchType::Prefix,
+        "/admin/*",
+        &[],
+        WafAction::Drop,
+    )];
+    let edge = Edge::start(vec![domain]).await;
+
+    for path in [
+        "/ADMIN",
+        "/Admin/users",
+        "/admin%00",
+        "/admin%00/users",
+        "/admin%20",
+        "/admin%09/users",
+        "/admin./x",
+        "/.env%00",
+        "/.env%00.txt",
+        "/.env%20",
+        "/.env%09",
+        "/.git%00/config",
+        "/wp-config.php%00.txt",
+        "/backup.sql%00",
+        "/.env~",
+        "/wp-config.php~",
+        "/.env::$DATA",
+        "/..%00/etc/passwd",
+        "/%25252561dmin",
+        "/%2525252eenv",
+        "/%c0%ae%c0%ae/etc/passwd",
+        "/..%c0%af/etc/passwd",
+    ] {
+        let reply = edge.get(OTHER_IP, path).await;
+        assert_eq!(reply.status, StatusCode::FORBIDDEN, "{path}");
+    }
+    assert_eq!(backend.hits(), 0);
+
+    for path in [
+        "/",
+        "/index.html",
+        "/my%20files/",
+        "/file..txt",
+        "/v1.2/api",
+    ] {
+        let reply = edge.get(OTHER_IP, path).await;
+        assert_eq!(reply.status, StatusCode::OK, "{path}");
+    }
+}
+
 #[tokio::test]
 async fn geoip_rules_apply_per_country_with_a_default_for_the_rest() {
     let backend = Backend::spawn().await;
     let mut domain = domain(&backend);
     domain.waf.geoip_rules = HashMap::from([
-        ("PL.cidr".to_string(), WafAction::Pass),
-        ("dk".to_string(), WafAction::Drop),
+        ("PL.cidr".to_string(), WafAction::Pass.into()),
+        ("dk".to_string(), WafAction::Drop.into()),
     ]);
-    domain.waf.geoip_default_action = WafAction::Challenge;
+    domain.waf.geoip_default_action = WafAction::Challenge.into();
     let edge = Edge::start(vec![domain]).await;
 
     edge.get(PL_IP, "/").await.assert_allowed();
@@ -369,7 +525,7 @@ async fn geoip_rules_apply_per_country_with_a_default_for_the_rest() {
 async fn geoip_pass_does_not_skip_later_layers() {
     let backend = Backend::spawn().await;
     let mut domain = domain(&backend);
-    domain.waf.geoip_rules = HashMap::from([("PL".to_string(), WafAction::Pass)]);
+    domain.waf.geoip_rules = HashMap::from([("PL".to_string(), WafAction::Pass.into())]);
     let edge = Edge::start(vec![domain]).await;
 
     edge.get(PL_IP, "/.env").await.assert_rejected();
@@ -401,8 +557,8 @@ async fn bot_categories_apply_their_configured_actions() {
 async fn each_bot_category_can_be_reconfigured() {
     let backend = Backend::spawn().await;
     let mut domain = domain(&backend);
-    domain.waf.anti_bot.cli_tools_action = WafAction::Pass;
-    domain.waf.anti_bot.scanners_action = WafAction::Challenge;
+    domain.waf.anti_bot.cli_tools_action = WafAction::Pass.into();
+    domain.waf.anti_bot.scanners_action = WafAction::Challenge.into();
     let edge = Edge::start(vec![domain]).await;
 
     edge.agent(OTHER_IP, "curl/8.5.0").await.assert_allowed();
@@ -860,7 +1016,7 @@ async fn verified_monitors_are_answered_before_any_layer() {
     let mut domain = domain(&backend);
     domain.uptime_monitor.enabled = true;
     domain.uptime_monitor.verify_mode = MonitorVerifyMode::IpOnly;
-    domain.waf.geoip_default_action = WafAction::Drop;
+    domain.waf.geoip_default_action = WafAction::Drop.into();
     let edge = Edge::start(vec![domain]).await;
 
     let poll = edge

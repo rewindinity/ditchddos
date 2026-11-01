@@ -54,11 +54,14 @@ pub struct DomainPolicy {
 
 impl DomainPolicy {
     /// Invalid entries are left out and reported, so one bad rule cannot disable the others.
-    pub(super) fn compile(domain: &DomainConfig) -> (Self, Vec<WafConfigError>) {
+    pub(super) fn compile(
+        domain: &DomainConfig,
+        shared_fingerprints: &[String],
+    ) -> (Self, Vec<WafConfigError>) {
         let mut errors = Vec::new();
         let policy = Self {
             network: NetworkPolicy::compile(domain, &mut errors),
-            anti_bot: AntiBotPolicy::compile(&domain.waf),
+            anti_bot: AntiBotPolicy::compile(&domain.waf, shared_fingerprints),
             path: PathPolicy::compile(domain, &mut errors),
             rate_limit: RateLimitPolicy::compile(domain, &mut errors),
         };
@@ -84,7 +87,8 @@ impl CompiledConfig {
         let domain = self.config.domains.get(index)?;
 
         Some(slot.get_or_init(|| {
-            let (policy, errors) = DomainPolicy::compile(domain);
+            let (policy, errors) =
+                DomainPolicy::compile(domain, &self.config.ja4_tool_fingerprints);
             for err in errors {
                 error!(%err, "Skipping invalid WAF rule");
             }

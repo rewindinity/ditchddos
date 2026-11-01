@@ -3,11 +3,15 @@ use super::{WafDecision, WafRequest, WafRule, WafVerdict};
 use crate::config::{DomainConfig, PathMatchType};
 use crate::ipset::parse_cidr_entry;
 use http::Uri;
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
 use std::borrow::Cow;
 
-/// Covers double and triple encoding, which is as deep as a chain of proxies realistically decodes.
+/// Bounded because a path of nested `%25` would otherwise cost quadratic time to decode. Anything
+/// encoded deeper is reported as [`RequestPath::over_encoded`], since no legitimate URL is.
 const MAX_DECODE_PASSES: usize = 3;
+
+/// The start of an NTFS alternate data stream, which reads the file named before it.
+const NTFS_STREAM: &str = "::$";
 
 const SENSITIVE_NAMES: &[&str] = &[
     ".env",
@@ -18,40 +22,40 @@ const SENSITIVE_NAMES: &[&str] = &[
     "backup.sql",
 ];
 
-/// The path as a backend would resolve it. Matching the raw path would let `/%61dmin`, `//admin`,
-/// and `/public/../admin` slip past a rule on `/admin`.
+/// The path as the most lenient backend would resolve it. Matching the raw path would let
+/// `/%61dmin`, `//admin`, `/public/../admin`, and `/admin%00` slip past a rule on `/admin`.
 pub struct RequestPath<'a> {
     pub normalized: Cow<'a, str>,
     pub traversal: bool,
+    pub over_encoded: bool,
 }
 
 impl<'a> RequestPath<'a> {
     #[must_use]
     pub fn parse(uri: &'a Uri) -> Self {
         let raw = uri.path();
-        let is_clean =
-            !raw.contains(['%', '\\', ';']) && !raw.contains("//") && !raw.contains("/.");
-        if is_clean || !raw.starts_with('/') {
+        if is_canonical(raw) || !raw.starts_with('/') {
             return Self {
                 normalized: Cow::Borrowed(raw),
                 traversal: uri.query().is_some_and(query_has_traversal),
+                over_encoded: false,
             };
         }
 
         let decoded = fully_decoded(raw.as_bytes());
+        let over_encoded = percent_decoded_once(&decoded).is_some();
         let decoded = String::from_utf8_lossy(&decoded).replace('\\', "/");
 
         let mut traversal = uri.query().is_some_and(query_has_traversal);
         let mut segments: Vec<&str> = Vec::new();
         for segment in decoded.split('/') {
-            let segment = segment.split(';').next().unwrap_or_default();
-            match segment {
+            match canonical_segment(segment) {
                 "" | "." => {}
                 ".." => {
                     traversal = true;
                     segments.pop();
                 }
-                _ => segments.push(segment),
+                segment => segments.push(segment),
             }
         }
 
@@ -67,7 +71,33 @@ impl<'a> RequestPath<'a> {
         Self {
             normalized: Cow::Owned(normalized),
             traversal,
+            over_encoded,
         }
+    }
+}
+
+fn is_canonical(raw: &str) -> bool {
+    !raw.contains(['%', '\\', ';'])
+        && !raw.contains("//")
+        && !raw.contains("/.")
+        && !raw.contains("./")
+        && !raw.contains(NTFS_STREAM)
+        && !raw.ends_with('.')
+}
+
+/// Removes what backends ignore: `;` parameters, everything after a NUL for C string handling, and
+/// the trailing dots and spaces that Windows drops from file names. All-dot names keep their dots,
+/// because `..` must still read as traversal.
+fn canonical_segment(segment: &str) -> &str {
+    let is_blank = |c: char| c.is_whitespace() || c.is_control();
+
+    let name = segment.split([';', '\0']).next().unwrap_or_default();
+    let name = name.split(NTFS_STREAM).next().unwrap_or_default();
+    let name = name.trim_end_matches(is_blank);
+
+    match name.trim_end_matches(|c| c == '.' || is_blank(c)) {
+        "" => name,
+        trimmed => trimmed,
     }
 }
 
@@ -82,7 +112,7 @@ fn fully_decoded(raw: &[u8]) -> Cow<'_, [u8]> {
     let mut decoded = Cow::Borrowed(raw);
     for _ in 0..MAX_DECODE_PASSES {
         match percent_decoded_once(&decoded) {
-            Some(next) => decoded = Cow::Owned(next),
+            Some(next) => decoded = Cow::Owned(collapse_overlong(&next)),
             None => break,
         }
     }
@@ -112,14 +142,44 @@ fn percent_decoded_once(raw: &[u8]) -> Option<Vec<u8>> {
     changed.then_some(decoded)
 }
 
-/// Also catches backups such as `.env.local` and `wp-config.php.bak`.
+/// Overlong UTF-8 forms of ASCII, such as `%c0%ae` for `.`, are invalid but some decoders accept
+/// them. The lead bytes used here start no valid sequence, so real text is left unchanged.
+fn collapse_overlong(bytes: &[u8]) -> Vec<u8> {
+    let continuation = |index: usize| {
+        bytes
+            .get(index)
+            .filter(|&&byte| byte & 0xc0 == 0x80)
+            .map(|&byte| byte & 0x3f)
+    };
+
+    let mut collapsed = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let (byte, width) = match (
+            bytes[index],
+            continuation(index + 1),
+            continuation(index + 2),
+        ) {
+            (lead @ (0xc0 | 0xc1), Some(low), _) => (((lead & 0x01) << 6) | low, 2),
+            (0xe0, Some(high @ 0..=1), Some(low)) => ((high << 6) | low, 3),
+            (byte, ..) => (byte, 1),
+        };
+        collapsed.push(byte);
+        index += width;
+    }
+    collapsed
+}
+
+/// Also catches backups such as `.env.local`, `wp-config.php.bak`, and the editor's `.env~`.
 fn is_sensitive_segment(segment: &str) -> bool {
     let segment = segment.as_bytes();
     SENSITIVE_NAMES.iter().any(|name| {
         let name = name.as_bytes();
         segment.len() >= name.len()
             && segment[..name.len()].eq_ignore_ascii_case(name)
-            && segment.get(name.len()).is_none_or(|&next| next == b'.')
+            && segment
+                .get(name.len())
+                .is_none_or(|&next| matches!(next, b'.' | b'~'))
     })
 }
 
@@ -134,16 +194,25 @@ impl PathMatcher {
         Ok(match match_type {
             PathMatchType::Exact => Self::Exact(pattern.to_owned()),
             PathMatchType::Prefix => Self::Prefix(pattern.trim_end_matches('*').to_owned()),
-            PathMatchType::Regex => Self::Regex(Regex::new(pattern)?),
+            PathMatchType::Regex => {
+                Self::Regex(RegexBuilder::new(pattern).case_insensitive(true).build()?)
+            }
         })
     }
 
+    /// Ignores case, because Express, ASP.NET, and Windows file systems serve `/ADMIN` as `/admin`.
     /// `/admin/*` must cover `/admin` too, or the page it protects stays reachable without the slash.
     pub(super) fn matches(&self, path: &str) -> bool {
         match self {
-            Self::Exact(exact) => path == exact || path.trim_end_matches('/') == exact,
+            Self::Exact(exact) => {
+                path.eq_ignore_ascii_case(exact)
+                    || path.trim_end_matches('/').eq_ignore_ascii_case(exact)
+            }
             Self::Prefix(prefix) => {
-                path.starts_with(prefix.as_str()) || path == prefix.trim_end_matches('/')
+                path.as_bytes()
+                    .get(..prefix.len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+                    || path.eq_ignore_ascii_case(prefix.trim_end_matches('/'))
             }
             Self::Regex(regex) => regex.is_match(path),
         }
@@ -176,7 +245,7 @@ impl PathPolicy {
     pub(super) fn compile(domain: &DomainConfig, errors: &mut Vec<WafConfigError>) -> Self {
         let waf = &domain.waf;
         let filter = &waf.path_filter;
-        let verdict = |action| WafVerdict::from_action(action, waf.full_drop_ban_secs);
+        let verdict = |rule| WafVerdict::from_rule(rule, waf.full_drop_ban_secs);
 
         let mut custom_rules = Vec::with_capacity(filter.custom_rules.len());
         for rule in &filter.custom_rules {
@@ -233,6 +302,9 @@ impl WafRule for PathFilter {
         if let Some(verdict) = policy.builtin {
             if path.traversal {
                 return Some(WafDecision::new("path:traversal", verdict));
+            }
+            if path.over_encoded {
+                return Some(WafDecision::new("path:over-encoded", verdict));
             }
             if path.normalized.split('/').any(is_sensitive_segment) {
                 return Some(WafDecision::new("path:sensitive-file", verdict));
@@ -356,6 +428,95 @@ mod tests {
     }
 
     #[test]
+    fn what_backends_ignore_at_the_end_of_a_name_is_removed() {
+        for raw in [
+            "/admin%00",
+            "/admin%00.txt",
+            "/admin%20",
+            "/admin%09",
+            "/admin%0a",
+            "/admin.",
+            "/admin..",
+            "/admin.%20.",
+            "/admin::$DATA",
+            "/admin::$INDEX_ALLOCATION",
+        ] {
+            assert_eq!(normalized(raw), "/admin", "{raw}");
+        }
+        assert_eq!(normalized("/admin%00/users"), "/admin/users");
+        assert_eq!(normalized("/admin./users"), "/admin/users");
+        assert_eq!(normalized("/admin%20/users"), "/admin/users");
+    }
+
+    #[test]
+    fn traversal_cannot_hide_behind_ignored_suffixes_or_overlong_utf8() {
+        for raw in [
+            "/..%00/etc/passwd",
+            "/..%20/etc/passwd",
+            "/%2e%2e%00/etc/passwd",
+            "/..::$DATA/etc",
+            "/%c0%ae%c0%ae/etc/passwd",
+            "/%C0%AE%C0%AE/etc/passwd",
+            "/%e0%80%ae%e0%80%ae/etc/passwd",
+            "/..%c0%afetc/passwd",
+            "/..%c1%9cwindows",
+            "/%25c0%25ae%25c0%25ae/etc/passwd",
+            "/download?file=%c0%ae%c0%ae%c0%afetc",
+        ] {
+            assert!(parse(raw).1, "{raw}");
+        }
+    }
+
+    #[test]
+    fn overlong_collapsing_leaves_valid_utf8_alone() {
+        for text in ["/żółć", "/日本語", "/हिन्दी", "/ไทย", "/🙂", "/\u{e000}"]
+        {
+            assert_eq!(collapse_overlong(text.as_bytes()), text.as_bytes());
+        }
+        assert_eq!(collapse_overlong(&[0xc0]), [0xc0]);
+        assert_eq!(collapse_overlong(&[0xc0, 0x41]), [0xc0, 0x41]);
+        assert_eq!(collapse_overlong(&[0xe0, 0x80]), [0xe0, 0x80]);
+        assert_eq!(collapse_overlong(&[0xc0, 0xae, 0xc1, 0x9c]), *b".\\");
+    }
+
+    #[test]
+    fn encoding_deeper_than_the_decode_limit_is_flagged() {
+        let over_encoded = |raw: &str| {
+            let uri: Uri = raw.parse().expect("uri");
+            RequestPath::parse(&uri).over_encoded
+        };
+
+        for raw in ["/%25252561dmin", "/%2525252eenv", "/%2525252525252e"] {
+            assert!(over_encoded(raw), "{raw}");
+        }
+        for raw in [
+            "/plain",
+            "/%61dmin",
+            "/%2561dmin",
+            "/%252561dmin",
+            "/100%25",
+            "/100%2525",
+            "/%zz",
+            "/my%20files/",
+            "/search?q=%25252561",
+        ] {
+            assert!(!over_encoded(raw), "{raw}");
+        }
+    }
+
+    #[test]
+    fn a_long_chain_of_nested_escapes_stays_cheap() {
+        let raw = format!("/%{}61", "25".repeat(32_000));
+        let uri: Uri = raw.parse().expect("uri");
+        let started = std::time::Instant::now();
+
+        let path = RequestPath::parse(&uri);
+
+        assert!(path.over_encoded);
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    #[test]
     fn asterisk_request_target_is_left_alone() {
         assert_eq!(normalized("*"), "*");
     }
@@ -375,6 +536,10 @@ mod tests {
             "wp-config.php.bak",
             "backup.sql",
             "backup.sql.gz",
+            ".env~",
+            ".git~",
+            "wp-config.php~",
+            "backup.sql~",
         ] {
             assert!(is_sensitive_segment(segment), "{segment}");
         }
@@ -395,6 +560,64 @@ mod tests {
         ] {
             assert!(!is_sensitive_segment(segment), "{segment}");
         }
+    }
+
+    #[test]
+    fn sensitive_files_are_found_behind_every_ignored_suffix() {
+        for raw in [
+            "/.env%00",
+            "/.env%00.txt",
+            "/.env%20",
+            "/.env%09",
+            "/.env.",
+            "/.env::$DATA",
+            "/.git%00/config",
+            "/.git./config",
+            "/wp-config.php%00.txt",
+            "/wp-config.php%20",
+            "/backup.sql%00",
+        ] {
+            assert!(
+                normalized(raw).split('/').any(is_sensitive_segment),
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn dots_inside_names_still_count_as_part_of_the_name() {
+        assert_eq!(normalized("/v1.2/./api"), "/v1.2/api");
+        assert_eq!(normalized("/.well-known/"), "/.well-known/");
+        assert_eq!(normalized("/a..b/./c"), "/a..b/c");
+        assert_eq!(normalized("/my%20files/x"), "/my files/x");
+    }
+
+    #[test]
+    fn path_rules_ignore_case_in_every_match_type() {
+        let exact = matcher(PathMatchType::Exact, "/login");
+        let prefix = matcher(PathMatchType::Prefix, "/admin/*");
+        let regex = matcher(PathMatchType::Regex, r"^/api/v\d+/admin");
+
+        assert!(exact.matches("/LOGIN") && exact.matches("/Login/"));
+        assert!(prefix.matches("/ADMIN") && prefix.matches("/Admin/users"));
+        assert!(regex.matches("/API/V2/ADMIN"));
+    }
+
+    #[test]
+    fn a_regex_can_opt_back_into_case_sensitive_matching() {
+        let regex = matcher(PathMatchType::Regex, "(?-i)^/Admin");
+
+        assert!(regex.matches("/Admin"));
+        assert!(!regex.matches("/admin"));
+    }
+
+    #[test]
+    fn case_insensitive_prefixes_survive_multibyte_paths() {
+        let prefix = matcher(PathMatchType::Prefix, "/adm/*");
+
+        assert!(!prefix.matches("/a🙂"));
+        assert!(!prefix.matches("/ż"));
+        assert!(!prefix.matches("/"));
     }
 
     #[test]
