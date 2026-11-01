@@ -35,8 +35,8 @@ pub use static_host::{StaticFileServer, StaticHostError, detect_mime_type};
 pub use tls::{AcmeChallengeStore, AcmeError, AcmeManager, CertRegistry, Ja4Fingerprint, TlsError};
 pub use uptime::{BackendHealth, HealthTracker, UptimeFastPath};
 pub use waf::{
-    BanPreset, BanRequest, BanSink, NoopBanSink, WafDecision, WafEngine, WafRequest, WafRule,
-    WafVerdict,
+    BanPreset, BanRequest, BanSink, NoopBanSink, WafConfigError, WafDecision, WafEngine,
+    WafRequest, WafRule, WafVerdict,
 };
 
 #[derive(Debug, Error)]

@@ -1,0 +1,529 @@
+use super::path::PathMatcher;
+use super::policy::WafConfigError;
+use super::{BanPreset, WafDecision, WafRequest, WafRule, WafVerdict};
+use crate::config::{DomainConfig, WafAction};
+use dashmap::DashMap;
+use http::StatusCode;
+use std::net::{IpAddr, Ipv6Addr};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
+
+/// One host usually controls a whole `/64`, so counting single addresses would let it rotate past
+/// the limit and fill the table.
+fn rate_bucket(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from(u128::from(v6) & (u128::MAX << 64))),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct RateKey {
+    scope: Arc<str>,
+    client: IpAddr,
+}
+
+/// Two buckets instead of a timestamp log, so a client costs the same memory at any request rate.
+/// The previous bucket counts in proportion to how much of it still overlaps the sliding window.
+#[derive(Debug, Clone, Copy)]
+struct WindowCounter {
+    bucket_start: Instant,
+    previous: u64,
+    current: u64,
+    expires_at: Instant,
+}
+
+impl WindowCounter {
+    fn new(now: Instant) -> Self {
+        Self {
+            bucket_start: now,
+            previous: 0,
+            current: 0,
+            expires_at: now,
+        }
+    }
+
+    fn record(&mut self, now: Instant, window: Duration) -> u64 {
+        let elapsed = now.saturating_duration_since(self.bucket_start);
+        if elapsed >= window * 2 {
+            self.previous = 0;
+            self.current = 0;
+            self.bucket_start = now;
+        } else if elapsed >= window {
+            self.previous = self.current;
+            self.current = 0;
+            self.bucket_start += window;
+        }
+
+        self.current = self.current.saturating_add(1);
+        self.expires_at = now + window * 2;
+
+        let in_bucket = now.saturating_duration_since(self.bucket_start);
+        let overlap = window.saturating_sub(in_bucket).as_millis();
+        let carried = u128::from(self.previous) * overlap / window.as_millis();
+        self.current
+            .saturating_add(u64::try_from(carried).unwrap_or(u64::MAX))
+    }
+}
+
+pub(super) struct RateThresholds {
+    scope: Arc<str>,
+    window: Duration,
+    soft_limit: u64,
+    soft_rule_id: String,
+    soft_verdict: WafVerdict,
+    hard_limit: u64,
+    hard_rule_id: String,
+    hard_verdict: WafVerdict,
+}
+
+struct ThresholdConfig {
+    window_secs: u64,
+    soft_limit: u64,
+    soft_action: WafAction,
+    hard_limit: u64,
+    hard_ban_secs: u64,
+}
+
+impl RateThresholds {
+    /// A limit of `0` is off rather than "block everything", and a `0` window has no rate to measure.
+    fn compile(scope: String, rule_id: &str, config: &ThresholdConfig) -> Option<Self> {
+        if config.window_secs == 0 || (config.soft_limit == 0 && config.hard_limit == 0) {
+            return None;
+        }
+
+        let status = StatusCode::TOO_MANY_REQUESTS;
+        let hard_verdict = WafVerdict::FullDrop {
+            status,
+            ban_secs: config.hard_ban_secs,
+            preset: BanPreset::RateLimit,
+        };
+        let soft_verdict = match config.soft_action {
+            WafAction::Pass => WafVerdict::Pass,
+            WafAction::Challenge => WafVerdict::Challenge,
+            WafAction::Drop => WafVerdict::Drop { status },
+            WafAction::FullDrop => hard_verdict,
+        };
+
+        Some(Self {
+            scope: scope.into(),
+            window: Duration::from_secs(config.window_secs),
+            soft_limit: config.soft_limit,
+            soft_rule_id: format!("{rule_id}:soft"),
+            soft_verdict,
+            hard_limit: config.hard_limit,
+            hard_rule_id: format!("{rule_id}:hard"),
+            hard_verdict,
+        })
+    }
+
+    fn decide(&self, requests: u64) -> Option<WafDecision> {
+        if self.hard_limit > 0 && requests > self.hard_limit {
+            return Some(WafDecision::new(
+                self.hard_rule_id.clone(),
+                self.hard_verdict,
+            ));
+        }
+        (self.soft_limit > 0 && requests > self.soft_limit && self.soft_verdict.stops_pipeline())
+            .then(|| WafDecision::new(self.soft_rule_id.clone(), self.soft_verdict))
+    }
+}
+
+struct PathRateRule {
+    matcher: PathMatcher,
+    limits: RateThresholds,
+}
+
+pub(super) struct RateLimitPolicy {
+    domain: Option<RateThresholds>,
+    path_rules: Vec<PathRateRule>,
+}
+
+impl RateLimitPolicy {
+    pub(super) fn compile(domain: &DomainConfig, errors: &mut Vec<WafConfigError>) -> Self {
+        let config = &domain.waf.rate_limit;
+        let name = &domain.domain;
+        if !config.enabled {
+            return Self {
+                domain: None,
+                path_rules: Vec::new(),
+            };
+        }
+
+        let mut path_rules = Vec::with_capacity(config.path_rules.len());
+        for rule in &config.path_rules {
+            let matcher = match PathMatcher::compile(&rule.match_type, &rule.pattern) {
+                Ok(matcher) => matcher,
+                Err(source) => {
+                    errors.push(WafConfigError::InvalidRegex {
+                        domain: name.clone(),
+                        rule_id: rule.id.clone(),
+                        source,
+                    });
+                    continue;
+                }
+            };
+
+            let limits = RateThresholds::compile(
+                format!("{name}#{}", rule.id),
+                &format!("rate-limit:{}", rule.id),
+                &ThresholdConfig {
+                    window_secs: rule.window_secs,
+                    soft_limit: rule.soft_limit_requests,
+                    soft_action: rule.soft_limit_action,
+                    hard_limit: rule.hard_limit_requests,
+                    hard_ban_secs: rule.hard_limit_ban_secs,
+                },
+            );
+            if let Some(limits) = limits {
+                path_rules.push(PathRateRule { matcher, limits });
+            }
+        }
+
+        Self {
+            domain: RateThresholds::compile(
+                name.clone(),
+                "rate-limit",
+                &ThresholdConfig {
+                    window_secs: config.window_secs,
+                    soft_limit: config.soft_limit_requests,
+                    soft_action: config.soft_limit_action,
+                    hard_limit: config.hard_limit_requests,
+                    hard_ban_secs: config.hard_limit_ban_secs,
+                },
+            ),
+            path_rules,
+        }
+    }
+}
+
+struct Limiter {
+    counters: DashMap<RateKey, WindowCounter>,
+    started: Instant,
+    last_sweep_ms: AtomicU64,
+}
+
+impl Limiter {
+    fn check(&self, limits: &RateThresholds, client: IpAddr, now: Instant) -> Option<WafDecision> {
+        let key = RateKey {
+            scope: Arc::clone(&limits.scope),
+            client,
+        };
+        let requests = self
+            .counters
+            .entry(key)
+            .or_insert_with(|| WindowCounter::new(now))
+            .record(now, limits.window);
+
+        limits.decide(requests)
+    }
+
+    fn sweep(&self, now: Instant) {
+        self.counters.retain(|_, counter| counter.expires_at > now);
+    }
+
+    /// Sweeps off the request path, because `retain` walks every shard of a possibly huge table.
+    fn sweep_if_due(self: &Arc<Self>, now: Instant) {
+        let elapsed_ms = now.saturating_duration_since(self.started).as_millis();
+        let elapsed_ms = u64::try_from(elapsed_ms).unwrap_or(u64::MAX);
+        let last = self.last_sweep_ms.load(Ordering::Relaxed);
+
+        if elapsed_ms.saturating_sub(last) < SWEEP_INTERVAL.as_millis() as u64 {
+            return;
+        }
+        let claimed = self
+            .last_sweep_ms
+            .compare_exchange(last, elapsed_ms, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok();
+        if claimed && let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let limiter = Arc::clone(self);
+            runtime.spawn_blocking(move || limiter.sweep(Instant::now()));
+        }
+    }
+}
+
+pub struct RateLimitFilter {
+    limiter: Arc<Limiter>,
+}
+
+impl RateLimitFilter {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            limiter: Arc::new(Limiter {
+                counters: DashMap::new(),
+                started: Instant::now(),
+                last_sweep_ms: AtomicU64::new(0),
+            }),
+        }
+    }
+}
+
+impl Default for RateLimitFilter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WafRule for RateLimitFilter {
+    fn evaluate(&self, request: &WafRequest<'_>) -> Option<WafDecision> {
+        let policy = &request.policy?.rate_limit;
+        let now = Instant::now();
+        let client = rate_bucket(request.client_ip);
+        self.limiter.sweep_if_due(now);
+
+        let domain = policy
+            .domain
+            .as_ref()
+            .and_then(|limits| self.limiter.check(limits, client, now));
+        let path = policy
+            .path_rules
+            .iter()
+            .find(|rule| rule.matcher.matches(&request.path.normalized))
+            .and_then(|rule| self.limiter.check(&rule.limits, client, now));
+
+        domain
+            .into_iter()
+            .chain(path)
+            .max_by_key(|decision| decision.verdict.severity())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WINDOW: Duration = Duration::from_secs(10);
+
+    fn limits(soft_limit: u64, soft_action: WafAction, hard_limit: u64) -> RateThresholds {
+        RateThresholds::compile(
+            "example.com".to_string(),
+            "rate-limit",
+            &ThresholdConfig {
+                window_secs: 10,
+                soft_limit,
+                soft_action,
+                hard_limit,
+                hard_ban_secs: 3600,
+            },
+        )
+        .expect("enabled limits")
+    }
+
+    fn limiter() -> Arc<Limiter> {
+        RateLimitFilter::new().limiter
+    }
+
+    fn client(raw: &str) -> IpAddr {
+        raw.parse().expect("ip")
+    }
+
+    fn burst(counter: &mut WindowCounter, requests: u64, at: Instant) -> u64 {
+        (0..requests).fold(0, |_, _| counter.record(at, WINDOW))
+    }
+
+    #[test]
+    fn counter_counts_within_one_bucket() {
+        let start = Instant::now();
+        let mut counter = WindowCounter::new(start);
+
+        assert_eq!(counter.record(start, WINDOW), 1);
+        assert_eq!(counter.record(start + Duration::from_secs(9), WINDOW), 2);
+    }
+
+    #[test]
+    fn previous_bucket_fades_as_the_window_slides() {
+        let start = Instant::now();
+        let mut counter = WindowCounter::new(start);
+        burst(&mut counter, 100, start);
+
+        let at = |secs| start + Duration::from_secs(secs);
+
+        assert_eq!(counter.record(at(10), WINDOW), 101);
+        assert_eq!(counter.record(at(12), WINDOW), 82);
+        assert_eq!(counter.record(at(15), WINDOW), 53);
+        assert_eq!(counter.record(at(19), WINDOW), 14);
+    }
+
+    #[test]
+    fn a_burst_straddling_a_bucket_boundary_is_not_forgiven() {
+        let start = Instant::now();
+        let mut counter = WindowCounter::new(start);
+        burst(&mut counter, 90, start + Duration::from_millis(9_900));
+
+        let estimate = burst(&mut counter, 90, start + Duration::from_millis(10_100));
+
+        assert!(
+            estimate >= 170,
+            "fixed windows would report only 90: {estimate}"
+        );
+    }
+
+    #[test]
+    fn counter_starts_over_after_two_idle_windows() {
+        let start = Instant::now();
+        let mut counter = WindowCounter::new(start);
+        burst(&mut counter, 100, start);
+
+        assert_eq!(counter.record(start + Duration::from_secs(20), WINDOW), 1);
+        assert_eq!(counter.record(start + Duration::from_secs(21), WINDOW), 2);
+    }
+
+    #[test]
+    fn nothing_triggers_at_or_below_the_limits() {
+        let limits = limits(100, WafAction::Drop, 300);
+
+        assert_eq!(limits.decide(1), None);
+        assert_eq!(limits.decide(100), None);
+    }
+
+    #[test]
+    fn soft_limit_triggers_on_the_first_excess_request() {
+        let drop = limits(100, WafAction::Drop, 300).decide(101).expect("soft");
+        assert_eq!(drop.rule_id, "rate-limit:soft");
+        assert_eq!(
+            drop.verdict,
+            WafVerdict::Drop {
+                status: StatusCode::TOO_MANY_REQUESTS
+            }
+        );
+
+        let challenge = limits(100, WafAction::Challenge, 300)
+            .decide(300)
+            .expect("soft");
+        assert_eq!(challenge.verdict, WafVerdict::Challenge);
+    }
+
+    #[test]
+    fn hard_limit_full_drops_under_the_ratelimit_preset() {
+        let decision = limits(100, WafAction::Challenge, 300)
+            .decide(301)
+            .expect("hard");
+
+        assert_eq!(decision.rule_id, "rate-limit:hard");
+        assert_eq!(
+            decision.verdict,
+            WafVerdict::FullDrop {
+                status: StatusCode::TOO_MANY_REQUESTS,
+                ban_secs: 3600,
+                preset: BanPreset::RateLimit
+            }
+        );
+    }
+
+    #[test]
+    fn soft_full_drop_uses_the_ratelimit_preset_too() {
+        let decision = limits(100, WafAction::FullDrop, 300)
+            .decide(101)
+            .expect("soft");
+
+        assert!(matches!(
+            decision.verdict,
+            WafVerdict::FullDrop {
+                preset: BanPreset::RateLimit,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn soft_pass_leaves_only_the_hard_limit() {
+        let limits = limits(100, WafAction::Pass, 300);
+
+        assert_eq!(limits.decide(200), None);
+        assert!(limits.decide(301).is_some());
+    }
+
+    #[test]
+    fn zero_limit_is_off_and_never_blocks_everyone() {
+        assert_eq!(limits(0, WafAction::Drop, 300).decide(200), None);
+        assert_eq!(limits(100, WafAction::Pass, 0).decide(1_000), None);
+    }
+
+    #[test]
+    fn zero_window_or_two_zero_limits_disable_the_rule() {
+        let config = |window_secs, soft_limit, hard_limit| ThresholdConfig {
+            window_secs,
+            soft_limit,
+            soft_action: WafAction::Drop,
+            hard_limit,
+            hard_ban_secs: 60,
+        };
+
+        assert!(RateThresholds::compile("s".into(), "r", &config(0, 10, 20)).is_none());
+        assert!(RateThresholds::compile("s".into(), "r", &config(10, 0, 0)).is_none());
+    }
+
+    #[test]
+    fn clients_and_scopes_are_counted_separately() {
+        let limiter = limiter();
+        let limits = limits(2, WafAction::Drop, 0);
+        let other_scope = RateThresholds {
+            scope: "other.example.com".into(),
+            ..self::limits(2, WafAction::Drop, 0)
+        };
+        let now = Instant::now();
+        let first = client("192.0.2.1");
+
+        for _ in 0..2 {
+            assert_eq!(limiter.check(&limits, first, now), None);
+        }
+
+        assert!(limiter.check(&limits, first, now).is_some());
+        assert_eq!(limiter.check(&limits, client("192.0.2.2"), now), None);
+        assert_eq!(limiter.check(&other_scope, first, now), None);
+    }
+
+    #[test]
+    fn ipv6_clients_share_a_bucket_per_64() {
+        assert_eq!(
+            rate_bucket(client("2001:db8:1:2:aaaa::1")),
+            rate_bucket(client("2001:db8:1:2:bbbb::2"))
+        );
+        assert_ne!(
+            rate_bucket(client("2001:db8:1:2::1")),
+            rate_bucket(client("2001:db8:1:3::1"))
+        );
+        assert_eq!(rate_bucket(client("192.0.2.1")), client("192.0.2.1"));
+    }
+
+    #[test]
+    fn idle_counters_are_evicted_and_active_ones_kept() {
+        let limiter = limiter();
+        let limits = limits(100, WafAction::Drop, 0);
+        let start = Instant::now();
+
+        limiter.check(&limits, client("192.0.2.1"), start);
+        limiter.check(
+            &limits,
+            client("192.0.2.2"),
+            start + Duration::from_secs(15),
+        );
+
+        limiter.sweep(start + WINDOW * 2);
+
+        assert_eq!(limiter.counters.len(), 1);
+
+        limiter.sweep(start + Duration::from_secs(36));
+
+        assert!(limiter.counters.is_empty());
+    }
+
+    #[test]
+    fn sweeps_are_claimed_at_most_once_per_interval() {
+        let limiter = limiter();
+        let start = limiter.started;
+
+        limiter.sweep_if_due(start + Duration::from_secs(1));
+        assert_eq!(limiter.last_sweep_ms.load(Ordering::Relaxed), 0);
+
+        limiter.sweep_if_due(start + SWEEP_INTERVAL);
+        assert_eq!(limiter.last_sweep_ms.load(Ordering::Relaxed), 30_000);
+
+        limiter.sweep_if_due(start + SWEEP_INTERVAL + Duration::from_secs(1));
+        assert_eq!(limiter.last_sweep_ms.load(Ordering::Relaxed), 30_000);
+    }
+}

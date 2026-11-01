@@ -16,6 +16,7 @@ pub use parser::{InvalidCidrLine, ParsedCidrList, parse_cidr_entry, parse_cidr_l
 pub use snapshot::{IpSetCategory, IpSetInfo, IpSetLookup, IpSetSnapshot};
 
 use snapshot::LoadedSet;
+pub(crate) use snapshot::strip_cidr_suffix;
 
 #[derive(Debug, Error)]
 pub enum IpSetError {

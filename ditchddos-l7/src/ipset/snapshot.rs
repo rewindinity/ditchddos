@@ -228,7 +228,7 @@ impl<'a> IpSetLookup<'a> {
     }
 }
 
-fn strip_cidr_suffix(name: &str) -> &str {
+pub(crate) fn strip_cidr_suffix(name: &str) -> &str {
     const SUFFIX: &str = ".cidr";
 
     name.len()

@@ -317,6 +317,8 @@ pub struct AntiBotConfig {
     pub ai_scrapers_action: WafAction,
     pub cli_tools_action: WafAction,
     pub ja4_mismatch_action: WafAction,
+    /// Added to the built-in list of tool and malware JA4 fingerprints.
+    pub ja4_tool_fingerprints: Vec<String>,
 }
 
 impl Default for AntiBotConfig {
@@ -328,6 +330,7 @@ impl Default for AntiBotConfig {
             ai_scrapers_action: WafAction::Drop,
             cli_tools_action: WafAction::Challenge,
             ja4_mismatch_action: WafAction::Drop,
+            ja4_tool_fingerprints: Vec::new(),
         }
     }
 }
@@ -377,6 +380,19 @@ pub struct RateLimitConfig {
     pub soft_limit_action: WafAction,
     pub hard_limit_requests: u64,
     pub hard_limit_ban_secs: u64,
+    pub path_rules: Vec<PathRateLimitRule>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PathRateLimitRule {
+    pub id: String,
+    pub match_type: PathMatchType,
+    pub pattern: String,
+    pub window_secs: u64,
+    pub soft_limit_requests: u64,
+    pub soft_limit_action: WafAction,
+    pub hard_limit_requests: u64,
+    pub hard_limit_ban_secs: u64,
 }
 
 impl Default for RateLimitConfig {
@@ -388,6 +404,7 @@ impl Default for RateLimitConfig {
             soft_limit_action: WafAction::Challenge,
             hard_limit_requests: 300,
             hard_limit_ban_secs: 3600,
+            path_rules: Vec::new(),
         }
     }
 }

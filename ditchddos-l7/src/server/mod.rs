@@ -9,7 +9,7 @@ use crate::ipset::IpSetManager;
 use crate::optimization::ResponseCache;
 use crate::proxy::ReverseProxy;
 use crate::tls::{AcmeChallengeStore, AcmeManager, CertRegistry, TlsError, TlsPolicyMatrix};
-use crate::waf::WafEngine;
+use crate::waf::{WafConfigError, WafEngine};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -52,6 +52,9 @@ pub enum ServerError {
 
     #[error(transparent)]
     Tls(#[from] TlsError),
+
+    #[error(transparent)]
+    Waf(#[from] WafConfigError),
 }
 
 pub struct L7ServerBuilder {
@@ -90,6 +93,7 @@ impl L7ServerBuilder {
 
     pub fn from_runtime(runtime: &RuntimeContext) -> Result<Self, ServerError> {
         let cfg = runtime.config_engine.load();
+        WafEngine::validate(&cfg)?;
         let registry = Arc::new(CertRegistry::from_config_and_layout(&cfg, &runtime.layout)?);
         let cache = ResponseCache::new(cfg.global_cache_max_bytes);
         drop(cfg);
@@ -110,7 +114,8 @@ impl L7ServerBuilder {
             .acme_challenges(challenges)
             .acme_manager(acme_manager)
             .response_cache(cache)
-            .ip_sets(runtime.ip_sets.clone()))
+            .ip_sets(runtime.ip_sets.clone())
+            .waf_engine(WafEngine::standard(runtime.ip_sets.clone())))
     }
 
     #[must_use]

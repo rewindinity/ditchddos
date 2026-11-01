@@ -49,6 +49,15 @@ impl WafVerdict {
     pub const fn stops_pipeline(self) -> bool {
         !matches!(self, Self::Pass)
     }
+
+    pub(super) const fn severity(self) -> u8 {
+        match self {
+            Self::Pass | Self::Bypass => 0,
+            Self::Challenge => 1,
+            Self::Drop { .. } => 2,
+            Self::FullDrop { .. } => 3,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

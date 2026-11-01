@@ -1,5 +1,12 @@
+mod antibot;
+mod network;
+mod path;
+mod policy;
+mod rate_limit;
 mod verdict;
 
+use crate::config::DitchConfig;
+use crate::ipset::{IpSetLookup, IpSetManager};
 use crate::proxy::early_rejection_response;
 use crate::server::handler::{ReqBody, RespBody, empty_response_body, plain_status_response};
 use crate::server::metadata::RequestContext;
@@ -11,7 +18,14 @@ use std::sync::Arc;
 use std::time::Duration;
 use tracing::debug;
 
+pub use antibot::AntiBotFilter;
+pub use network::NetworkFilter;
+pub use path::{PathFilter, RequestPath};
+pub use policy::{DomainPolicy, WafConfigError};
+pub use rate_limit::RateLimitFilter;
 pub use verdict::{BanPreset, WafDecision, WafVerdict};
+
+use policy::PolicyCache;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BanRequest {
@@ -37,6 +51,9 @@ pub struct WafRequest<'a> {
     pub req: &'a Request<ReqBody>,
     pub ctx: &'a RequestContext,
     pub client_ip: IpAddr,
+    pub ip_sets: Option<IpSetLookup<'a>>,
+    pub policy: Option<&'a DomainPolicy>,
+    pub path: RequestPath<'a>,
 }
 
 /// Synchronous because all rules are CPU-only checks, which spares a boxed future per rule per request.
@@ -57,6 +74,8 @@ where
 pub struct WafEngine {
     rules: Vec<Arc<dyn WafRule>>,
     ban_sink: Arc<dyn BanSink>,
+    ip_sets: Option<IpSetManager>,
+    policies: Arc<PolicyCache>,
 }
 
 impl Default for WafEngine {
@@ -64,6 +83,8 @@ impl Default for WafEngine {
         Self {
             rules: Vec::new(),
             ban_sink: Arc::new(NoopBanSink),
+            ip_sets: None,
+            policies: Arc::default(),
         }
     }
 }
@@ -83,6 +104,25 @@ impl WafEngine {
     }
 
     #[must_use]
+    pub fn standard(ip_sets: IpSetManager) -> Self {
+        Self::new()
+            .with_ip_sets(ip_sets)
+            .with_rule(NetworkFilter)
+            .with_rule(AntiBotFilter::new())
+            .with_rule(PathFilter)
+            .with_rule(RateLimitFilter::new())
+    }
+
+    /// Reports the first rule that [`Self::standard`] layers would have to skip.
+    pub fn validate(config: &DitchConfig) -> Result<(), WafConfigError> {
+        config
+            .domains
+            .iter()
+            .find_map(|domain| DomainPolicy::compile(domain).1.into_iter().next())
+            .map_or(Ok(()), Err)
+    }
+
+    #[must_use]
     pub fn with_rule(mut self, rule: impl WafRule) -> Self {
         self.rules.push(Arc::new(rule));
         self
@@ -91,6 +131,12 @@ impl WafEngine {
     #[must_use]
     pub fn with_ban_sink(mut self, ban_sink: Arc<dyn BanSink>) -> Self {
         self.ban_sink = ban_sink;
+        self
+    }
+
+    #[must_use]
+    pub fn with_ip_sets(mut self, ip_sets: IpSetManager) -> Self {
+        self.ip_sets = Some(ip_sets);
         self
     }
 
@@ -107,12 +153,21 @@ impl WafEngine {
         req: &Request<ReqBody>,
         ctx: &RequestContext,
     ) -> Option<Response<RespBody>> {
+        if self.rules.is_empty() {
+            return None;
+        }
+
         // XDP keeps separate v4 and v6 ban maps, so a mapped address would never match IPv4 packets.
         let client_ip = ctx.connection().peer_addr.ip().to_canonical();
+        let ip_sets = self.ip_sets.as_ref().map(IpSetManager::load);
+        let compiled = self.policies.for_config(ctx.config_arc());
         let decision = self.evaluate(&WafRequest {
             req,
             ctx,
             client_ip,
+            ip_sets: ip_sets.as_ref().map(|sets| sets.lookup(client_ip)),
+            policy: ctx.domain_index().and_then(|index| compiled.domain(index)),
+            path: RequestPath::parse(req.uri()),
         })?;
 
         debug!(
@@ -230,6 +285,9 @@ mod tests {
             req: &req,
             ctx: &ctx,
             client_ip: ctx.connection().peer_addr.ip(),
+            ip_sets: None,
+            policy: None,
+            path: RequestPath::parse(req.uri()),
         })
     }
 
