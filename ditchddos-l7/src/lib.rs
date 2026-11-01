@@ -17,7 +17,10 @@ pub mod waf;
 use thiserror::Error;
 use tracing::info;
 
-pub use challenge::{CLEARANCE_COOKIE, ClearanceKey, ClientBinding, VERIFY_POW_PATH};
+pub use challenge::{
+    CLEARANCE_COOKIE, ClearanceKey, ClientBinding, TurnstileClient, VERIFY_CAPTCHA_PATH,
+    VERIFY_POW_PATH,
+};
 pub use cli::{CliArgs, OperatingMode};
 pub use config::{ConfigEngine, ConfigError, DitchConfig};
 pub use error_pages::{ErrorPages, ErrorPagesReloadReport, RayId};

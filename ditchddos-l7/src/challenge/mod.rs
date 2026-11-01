@@ -1,5 +1,7 @@
+mod captcha;
 mod clearance;
 mod pow;
+mod web;
 
 use crate::config::ChallengeType;
 use crate::server::handler::{ReqBody, RespBody, empty_response_body, plain_status_response};
@@ -9,16 +11,24 @@ use http::uri::PathAndQuery;
 use http::{Request, Response, StatusCode, Uri};
 use std::net::SocketAddr;
 
+pub(crate) use captcha::verify_captcha;
+pub use captcha::{TurnstileClient, VERIFY_CAPTCHA_PATH};
 pub use clearance::{
     CLEARANCE_COOKIE, ClearanceCheck, ClearanceKey, ClientBinding, clearance_cookie, unix_now,
 };
 pub use pow::VERIFY_POW_PATH;
 pub(crate) use pow::verify_pow;
+pub(crate) use web::WithoutAltSvc;
+
+#[must_use]
+pub fn is_verify_path(path: &str) -> bool {
+    path == VERIFY_POW_PATH || path == VERIFY_CAPTCHA_PATH
+}
 
 const NO_STORE: HeaderValue = HeaderValue::from_static("no-store");
 
 /// Falls back to a plain refusal whenever a client cannot be given anything to solve: a weak server
-/// secret, a TLS client without a fingerprint, or a Captcha module that does not exist yet.
+/// secret, a TLS client without a fingerprint, or a Turnstile domain without keys.
 pub(crate) fn challenge_response(
     key: Option<&ClearanceKey>,
     req: &Request<ReqBody>,
@@ -28,9 +38,11 @@ pub(crate) fn challenge_response(
         if !ctx.connection().is_encrypted() {
             return https_redirect(req, ctx);
         }
-        match ctx.domain()?.challenge.active_type {
-            ChallengeType::JsPow => pow::challenge_page(key, req, ctx),
-            _ => None,
+        let challenge = &ctx.domain()?.challenge;
+        if challenge.active_type == ChallengeType::JsPow || challenge.pow_first_tier {
+            pow::challenge_page(key, req, ctx)
+        } else {
+            captcha::challenge_page(key, req.headers(), ctx, web::return_path(req))
         }
     })
     .unwrap_or_else(|| {
@@ -193,36 +205,61 @@ mod tests {
         assert_eq!(respond(&get("/"), &ctx).status(), StatusCode::FORBIDDEN);
     }
 
-    #[test]
-    fn only_js_pow_serves_the_page_for_now() {
+    fn tls_context(config: DitchConfig) -> RequestContext {
         let (peer, local) = peer();
-        for active_type in [
-            ChallengeType::TotalBasic,
-            ChallengeType::Math,
-            ChallengeType::Color,
-            ChallengeType::Balloons,
-            ChallengeType::Turnstile,
+        let connection = ConnectionMetadata::tls(
+            peer,
+            local,
+            TlsProtocolVersion::Tls13,
+            None,
+            None,
+            Some(Ja4Fingerprint::from("t13d0000h2_aa_bb".to_string())),
+        );
+        context(config, "a.example.com", connection)
+    }
+
+    fn body_mentions(resp: Response<RespBody>, needle: &str) -> bool {
+        use http_body_util::BodyExt;
+        let body = futures_util::FutureExt::now_or_never(resp.into_body().collect())
+            .expect("a complete body")
+            .expect("body")
+            .to_bytes();
+        String::from_utf8_lossy(&body).contains(needle)
+    }
+
+    #[test]
+    fn the_first_tier_serves_the_proof_of_work_before_any_captcha() {
+        let mut config = config("0.0.0.0:443");
+        config.domains[0].challenge.active_type = ChallengeType::Math;
+        config.domains[0].challenge.pow_first_tier = true;
+
+        let resp = respond(&get("/"), &tls_context(config));
+
+        assert!(body_mentions(resp, r#"name="challenge_salt""#));
+    }
+
+    #[test]
+    fn a_turnstile_domain_without_keys_is_refused() {
+        let mut config = config("0.0.0.0:443");
+        config.domains[0].challenge.active_type = ChallengeType::Turnstile;
+
+        let resp = respond(&get("/"), &tls_context(config));
+
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert!(body_mentions(resp, "Challenge required"));
+    }
+
+    #[test]
+    fn verify_paths_are_exact() {
+        assert!(is_verify_path(VERIFY_POW_PATH));
+        assert!(is_verify_path(VERIFY_CAPTCHA_PATH));
+        for path in [
+            "/",
+            "/_ditch/verify",
+            "/_ditch/verify/pow/",
+            "/_ditch/verify/captcha2",
         ] {
-            let connection = ConnectionMetadata::tls(
-                peer,
-                local,
-                TlsProtocolVersion::Tls13,
-                None,
-                None,
-                Some(Ja4Fingerprint::from("t13d0000h2_aa_bb".to_string())),
-            );
-            let mut config = config("0.0.0.0:443");
-            config.domains[0].challenge.active_type = active_type;
-            let ctx = context(config, "a.example.com", connection);
-
-            let resp = respond(&get("/"), &ctx);
-
-            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-            assert!(
-                !resp
-                    .headers()
-                    .contains_key(http::header::CONTENT_SECURITY_POLICY)
-            );
+            assert!(!is_verify_path(path), "{path}");
         }
     }
 }

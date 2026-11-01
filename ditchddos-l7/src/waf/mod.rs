@@ -5,7 +5,10 @@ mod policy;
 mod rate_limit;
 mod verdict;
 
-use crate::challenge::{ClearanceCheck, VERIFY_POW_PATH, challenge_response, unix_now, verify_pow};
+use crate::challenge::{
+    ClearanceCheck, TurnstileClient, challenge_response, is_verify_path, unix_now, verify_captcha,
+    verify_pow,
+};
 use crate::config::DitchConfig;
 use crate::error_pages::{RayId, mark_rejected};
 use crate::ipset::{IpSetLookup, IpSetManager};
@@ -191,6 +194,16 @@ impl WafEngine {
         verify_pow(compiled.clearance(), req, ctx).await
     }
 
+    pub(crate) async fn verify_captcha(
+        &self,
+        turnstile: &TurnstileClient,
+        req: Request<ReqBody>,
+        ctx: &RequestContext,
+    ) -> Response<RespBody> {
+        let compiled = self.policies.for_config(ctx.config_arc());
+        verify_captcha(compiled.clearance(), turnstile, req, ctx).await
+    }
+
     pub(crate) fn enforce(
         &self,
         req: &Request<ReqBody>,
@@ -211,7 +224,7 @@ impl WafEngine {
             ip_sets: ip_sets.as_ref().map(|sets| sets.lookup(client_ip)),
             policy: ctx.domain_index().and_then(|index| compiled.domain(index)),
             path: RequestPath::parse(req.uri()),
-            clearance: if req.uri().path() == VERIFY_POW_PATH {
+            clearance: if is_verify_path(req.uri().path()) {
                 // Clients under challenge must reach it. It ends in the handler and never at the
                 // backend, and every drop and rate limit still applies on the way.
                 ClearanceCheck::waived()

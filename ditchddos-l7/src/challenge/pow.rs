@@ -1,27 +1,20 @@
-use super::NO_STORE;
+use super::captcha;
 use super::clearance::{ClearanceKey, ClientBinding, decode_hex, parse_digits, push_hex, unix_now};
-use crate::config::ChallengeType;
-use crate::server::handler::{
-    ReqBody, RespBody, empty_response_body, full_response_body, plain_status_response,
+use super::web::{
+    PostForm, back_to_page, bad_form, escape_html, html_response, not_found, read_post_form,
+    return_path,
 };
+use crate::config::ChallengeType;
+use crate::server::handler::{ReqBody, RespBody};
 use crate::server::metadata::RequestContext;
-use crate::waf::without_body_for_head;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use bytes::Bytes;
-use http::header::{
-    ALLOW, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, HeaderValue, LOCATION, SET_COOKIE,
-};
-use http::uri::PathAndQuery;
-use http::{Method, Request, Response, StatusCode};
-use http_body_util::{BodyExt, Limited};
-use percent_encoding::percent_decode_str;
+use http::header::HeaderValue;
+use http::{Request, Response};
 use ring::rand::{SecureRandom, SystemRandom};
 use sha2::{Digest, Sha256};
-use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::sync::LazyLock;
-use std::time::Duration;
 
 pub const VERIFY_POW_PATH: &str = "/_ditch/verify/pow";
 
@@ -31,10 +24,6 @@ const RANDOM_BYTES: usize = 16;
 /// its own clearance. It has to outlast a high difficulty on a slow phone.
 const SALT_TTL_SECS: u64 = 300;
 const MAX_NONCE_DIGITS: usize = 20;
-const MAX_RETURN_PATH_BYTES: usize = 2048;
-/// Fits a return path in which every byte is percent-encoded.
-const MAX_FORM_BYTES: usize = 8192;
-const FORM_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 const PAGE_SOURCE: &str = include_str!("pow.html");
 const PAGE_SCRIPT: &str = include_str!("pow_page.js");
@@ -168,35 +157,6 @@ impl ClearanceKey {
     }
 }
 
-/// Browsers strip tabs and newlines and read `\` as `/`, so `/\evil.com` would leave the site.
-fn is_local_path(path: &str) -> bool {
-    path.len() <= MAX_RETURN_PATH_BYTES
-        && path.starts_with('/')
-        && !path.starts_with("//")
-        && path
-            .bytes()
-            .all(|byte| byte.is_ascii_graphic() && byte != b'\\')
-}
-
-fn escape_html(raw: &str) -> Cow<'_, str> {
-    if !raw.contains(['&', '<', '>', '"', '\'']) {
-        return Cow::Borrowed(raw);
-    }
-
-    let mut escaped = String::with_capacity(raw.len() + 16);
-    for ch in raw.chars() {
-        match ch {
-            '&' => escaped.push_str("&amp;"),
-            '<' => escaped.push_str("&lt;"),
-            '>' => escaped.push_str("&gt;"),
-            '"' => escaped.push_str("&quot;"),
-            '\'' => escaped.push_str("&#39;"),
-            _ => escaped.push(ch),
-        }
-    }
-    Cow::Owned(escaped)
-}
-
 pub(super) fn challenge_page(
     key: &ClearanceKey,
     req: &Request<ReqBody>,
@@ -206,13 +166,6 @@ pub(super) fn challenge_page(
     let binding = ClientBinding::capture(req.headers(), ctx)?;
     let salt = key.mint_salt(&binding, zeros, unix_now())?;
 
-    let return_to = req
-        .uri()
-        .path_and_query()
-        .map(PathAndQuery::as_str)
-        .filter(|path| is_local_path(path))
-        .unwrap_or("/");
-
     let page = &*PAGE;
     let html = [
         page.before_zeros.as_str(),
@@ -220,53 +173,12 @@ pub(super) fn challenge_page(
         &page.before_salt,
         &salt,
         &page.before_return_to,
-        &escape_html(return_to),
+        &escape_html(return_path(req)),
         &page.tail,
     ]
     .concat();
 
-    let mut resp = Response::new(full_response_body(html));
-    *resp.status_mut() = StatusCode::FORBIDDEN;
-    let headers = resp.headers_mut();
-    headers.insert(
-        CONTENT_TYPE,
-        HeaderValue::from_static("text/html; charset=utf-8"),
-    );
-    headers.insert(CACHE_CONTROL, NO_STORE);
-    headers.insert(
-        CONTENT_SECURITY_POLICY,
-        page.content_security_policy.clone(),
-    );
-    Some(resp)
-}
-
-async fn read_form(body: ReqBody) -> Option<Bytes> {
-    let collect = Limited::new(body, MAX_FORM_BYTES).collect();
-    let collected = tokio::time::timeout(FORM_READ_TIMEOUT, collect)
-        .await
-        .ok()?
-        .ok()?;
-    Some(collected.to_bytes())
-}
-
-fn form_field<'a>(form: &'a str, name: &str) -> Option<&'a str> {
-    form.split('&')
-        .find_map(|pair| pair.strip_prefix(name)?.strip_prefix('='))
-}
-
-fn back_to_page(location: &str, clearance: Option<HeaderValue>) -> Response<RespBody> {
-    let mut resp = Response::new(empty_response_body());
-    *resp.status_mut() = StatusCode::SEE_OTHER;
-    let headers = resp.headers_mut();
-    headers.insert(
-        LOCATION,
-        HeaderValue::from_str(location).unwrap_or(HeaderValue::from_static("/")),
-    );
-    headers.insert(CACHE_CONTROL, NO_STORE);
-    if let Some(clearance) = clearance {
-        headers.insert(SET_COOKIE, clearance);
-    }
-    resp
+    Some(html_response(html, page.content_security_policy.clone()))
 }
 
 pub(crate) async fn verify_pow(
@@ -274,52 +186,43 @@ pub(crate) async fn verify_pow(
     req: Request<ReqBody>,
     ctx: &RequestContext,
 ) -> Response<RespBody> {
-    let pow_domain = ctx
-        .domain()
-        .filter(|domain| domain.challenge.active_type == ChallengeType::JsPow);
-    let (Some(key), Some(domain)) = (key, pow_domain) else {
-        let not_found = plain_status_response(StatusCode::NOT_FOUND, "Not Found\n");
-        return without_body_for_head(not_found, &req);
-    };
-    if *req.method() != Method::POST {
-        let mut refused =
-            plain_status_response(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed\n");
-        refused
-            .headers_mut()
-            .insert(ALLOW, HeaderValue::from_static("POST"));
-        return without_body_for_head(refused, &req);
-    }
-
-    let (parts, body) = req.into_parts();
-    let bad_form = || plain_status_response(StatusCode::BAD_REQUEST, "Invalid form\n");
-
-    let Some(form) = read_form(body).await else {
-        return bad_form();
-    };
-    let Ok(form) = std::str::from_utf8(&form) else {
-        return bad_form();
-    };
-    let (Some(salt), Some(nonce)) = (
-        form_field(form, "challenge_salt"),
-        form_field(form, "nonce"),
-    ) else {
-        return bad_form();
+    let domain = ctx.domain().filter(|domain| {
+        domain.challenge.active_type == ChallengeType::JsPow || domain.challenge.pow_first_tier
+    });
+    let (key, domain) = match (key, domain) {
+        (Some(key), Some(domain)) => (key, domain),
+        _ => return not_found(&req),
     };
 
-    let return_to = form_field(form, "return_to")
-        .and_then(|value| percent_decode_str(value).decode_utf8().ok())
-        .filter(|path| is_local_path(path))
-        .unwrap_or(Cow::Borrowed("/"));
+    let PostForm {
+        headers,
+        form,
+        return_to,
+    } = match read_post_form(req).await {
+        Ok(post) => post,
+        Err(refused) => return *refused,
+    };
+    let (Some(salt), Some(nonce)) = (form.field("challenge_salt"), form.field("nonce")) else {
+        return bad_form();
+    };
 
     let now = unix_now();
     let required_zeros = domain.challenge.pow_difficulty_zeros;
-    let clearance = ClientBinding::capture(&parts.headers, ctx)
-        .filter(|binding| key.verify_proof(salt, nonce, binding, required_zeros, now))
-        .and_then(|_| key.issue(&parts.headers, ctx, now));
+    let proven = ClientBinding::capture(&headers, ctx)
+        .is_some_and(|binding| key.verify_proof(salt, nonce, &binding, required_zeros, now));
 
     // A failed proof goes back through the challenge instead of being rejected: its usual causes
     // are a salt that expired in a sleeping tab and a browser that moved to HTTP/3 while solving.
-    back_to_page(&return_to, clearance)
+    if !proven {
+        return back_to_page(&return_to, None);
+    }
+    if domain.challenge.active_type == ChallengeType::JsPow {
+        return back_to_page(&return_to, key.issue(&headers, ctx, now));
+    }
+
+    // Captcha tokens only ever exist on this response, so the first tier cannot be skipped.
+    captcha::challenge_page(key, &headers, ctx, &return_to)
+        .unwrap_or_else(|| back_to_page(&return_to, None))
 }
 
 #[cfg(test)]
@@ -327,10 +230,12 @@ mod tests {
     use super::super::clearance::SIGNING_CONTEXT as CLEARANCE_CONTEXT;
     use super::*;
     use crate::config::{DitchConfig, DomainConfig};
+    use crate::server::handler::empty_response_body;
     use crate::server::metadata::ConnectionMetadata;
     use crate::tls::{Ja4Fingerprint, TlsProtocolVersion};
-    use http_body_util::StreamBody;
-    use std::convert::Infallible;
+    use http::StatusCode;
+    use http::header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY};
+    use http_body_util::BodyExt;
     use std::net::SocketAddr;
     use std::sync::Arc;
 
@@ -526,81 +431,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn only_paths_on_this_site_are_followed() {
-        for path in ["/", "/a/b?x=1&y=2", "/%2F%2Fevil.com", "/.//evil.com"] {
-            assert!(is_local_path(path), "{path}");
-        }
-
-        let too_long = format!("/{}", "a".repeat(MAX_RETURN_PATH_BYTES));
-        for path in [
-            "",
-            "a",
-            "//evil.com",
-            "/\\evil.com",
-            "\\\\evil.com",
-            "https://evil.com",
-            "/\t/evil.com",
-            "/a b",
-            "/\r\nSet-Cookie: x=1",
-            "/caf\u{e9}",
-            &too_long,
-        ] {
-            assert!(!is_local_path(path), "{path:?}");
-        }
-    }
-
-    #[test]
-    fn html_is_escaped_only_when_needed() {
-        assert!(matches!(escape_html("/plain?a=1"), Cow::Borrowed(_)));
-        assert_eq!(
-            escape_html(r#"/?a=1&b="><script>'"#),
-            "/?a=1&amp;b=&quot;&gt;&lt;script&gt;&#39;"
-        );
-    }
-
-    #[test]
-    fn form_fields_match_exact_names_and_the_first_value_wins() {
-        let form = "xnonce=1&nonce=2&nonce=3&empty=&challenge_salt=a.b";
-
-        assert_eq!(form_field(form, "nonce"), Some("2"));
-        assert_eq!(form_field(form, "empty"), Some(""));
-        assert_eq!(form_field(form, "challenge_salt"), Some("a.b"));
-        assert_eq!(form_field(form, "salt"), None);
-    }
-
-    fn body(chunks: Vec<&'static [u8]>) -> ReqBody {
-        let frames = chunks
-            .into_iter()
-            .map(|chunk| Ok::<_, Infallible>(http_body::Frame::data(Bytes::from_static(chunk))));
-        StreamBody::new(futures_util::stream::iter(frames))
-            .map_err(|never| match never {})
-            .boxed()
-    }
-
-    #[tokio::test]
-    async fn forms_are_limited_in_size() {
-        let filler: &'static [u8] = vec![b'a'; MAX_FORM_BYTES].leak();
-
-        assert_eq!(
-            read_form(body(vec![b"a=1", b"&b=2"])).await.as_deref(),
-            Some(&b"a=1&b=2"[..])
-        );
-        assert!(read_form(body(vec![filler])).await.is_some());
-        assert!(read_form(body(vec![filler, b"a"])).await.is_none());
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_stalled_upload_is_abandoned() {
-        let stalled = StreamBody::new(futures_util::stream::pending::<
-            Result<http_body::Frame<Bytes>, Infallible>,
-        >())
-        .map_err(|never| match never {})
-        .boxed();
-
-        assert!(read_form(stalled).await.is_none());
-    }
-
     fn context(zeros: u8) -> RequestContext {
         let mut domain: DomainConfig = serde_json::from_value(serde_json::json!({
             "domain": "example.com",
@@ -690,20 +520,8 @@ mod tests {
         let (_, scheme_relative) = page_for("//evil.com/", 1).await;
         assert!(scheme_relative.contains(r#"name="return_to" value="/""#));
 
-        let long = format!("/{}", "a".repeat(MAX_RETURN_PATH_BYTES));
+        let long = format!("/{}", "a".repeat(4096));
         let (_, oversized) = page_for(&long, 1).await;
         assert!(oversized.contains(r#"name="return_to" value="/""#));
-    }
-
-    #[tokio::test]
-    async fn a_return_path_in_which_every_byte_is_encoded_still_fits_the_form() {
-        let encoded = "%41".repeat(MAX_RETURN_PATH_BYTES);
-        let salt = "1".repeat(160);
-        let form = format!(
-            "challenge_salt={salt}&nonce={}&return_to={encoded}",
-            "9".repeat(20)
-        );
-
-        assert!(form.len() <= MAX_FORM_BYTES, "{}", form.len());
     }
 }

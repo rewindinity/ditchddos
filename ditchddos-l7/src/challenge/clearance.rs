@@ -1,7 +1,7 @@
 use crate::config::DitchConfig;
 use crate::server::metadata::RequestContext;
 use http::header::{COOKIE, HeaderMap, HeaderValue, USER_AGENT};
-use ring::hmac;
+use ring::{aead, hkdf, hmac};
 use std::cell::OnceCell;
 use std::fmt::Write as _;
 use std::net::IpAddr;
@@ -13,12 +13,21 @@ pub const CLEARANCE_COOKIE: &str = "__ditch_clearance";
 /// Keeps a clearance signature from ever verifying as another token signed with the server key.
 pub(super) const SIGNING_CONTEXT: &[u8] = b"ditchddos-clearance-v1\0";
 const SIGNATURE_BYTES: usize = 32;
+const SEALING_KEY_INFO: &[u8] = b"ditchddos-captcha-sealing-v1";
 
 #[must_use]
 pub fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+#[must_use]
+pub(super) fn unix_now_ms() -> u64 {
+    let elapsed = SystemTime::now().duration_since(UNIX_EPOCH);
+    elapsed.map_or(0, |elapsed| {
+        u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,7 +55,7 @@ impl<'a> ClientBinding<'a> {
 
     /// Length prefixes stop bytes moving between adjacent fields from producing the same message,
     /// as a plain concatenation would allow.
-    fn signed_message(&self, context: &[u8], trailer: &[u8]) -> Vec<u8> {
+    pub(super) fn signed_message(&self, context: &[u8], trailer: &[u8]) -> Vec<u8> {
         let fields = [
             self.domain.as_bytes(),
             self.user_agent,
@@ -77,18 +86,24 @@ impl<'a> ClientBinding<'a> {
 
 /// Holds the expanded HMAC key, so that a request does not pay for two extra SHA-256 blocks.
 #[derive(Debug, Clone)]
-pub struct ClearanceKey(hmac::Key);
+pub struct ClearanceKey {
+    signing: hmac::Key,
+    sealing: aead::LessSafeKey,
+}
 
 impl ClearanceKey {
     /// `None` for a secret an attacker could know, which would let them forge any clearance.
     #[must_use]
     pub fn from_config(config: &DitchConfig) -> Option<Self> {
-        config.has_strong_server_secret().then(|| {
-            Self(hmac::Key::new(
-                hmac::HMAC_SHA256,
-                config.server_secret_key.as_bytes(),
-            ))
+        let secret = config.server_secret_key.as_bytes();
+        config.has_strong_server_secret().then(|| Self {
+            signing: hmac::Key::new(hmac::HMAC_SHA256, secret),
+            sealing: derive_sealing_key(secret),
         })
+    }
+
+    pub(super) const fn sealing_key(&self) -> &aead::LessSafeKey {
+        &self.sealing
     }
 
     pub(super) fn sign(
@@ -97,7 +112,7 @@ impl ClearanceKey {
         binding: &ClientBinding<'_>,
         trailer: &[u8],
     ) -> hmac::Tag {
-        hmac::sign(&self.0, &binding.signed_message(context, trailer))
+        hmac::sign(&self.signing, &binding.signed_message(context, trailer))
     }
 
     pub(super) fn signature_matches(
@@ -107,12 +122,8 @@ impl ClearanceKey {
         trailer: &[u8],
         signature: &[u8],
     ) -> bool {
-        hmac::verify(
-            &self.0,
-            &binding.signed_message(context, trailer),
-            signature,
-        )
-        .is_ok()
+        let message = binding.signed_message(context, trailer);
+        hmac::verify(&self.signing, &message, signature).is_ok()
     }
 
     #[must_use]
@@ -176,6 +187,16 @@ impl ClearanceKey {
         ))
         .ok()
     }
+}
+
+/// The HMAC key is never reused for encryption, so that neither use can weaken the other.
+fn derive_sealing_key(secret: &[u8]) -> aead::LessSafeKey {
+    let info = [SEALING_KEY_INFO];
+    let extracted = hkdf::Salt::new(hkdf::HKDF_SHA256, &[]).extract(secret);
+    let material = extracted
+        .expand(&info, &aead::CHACHA20_POLY1305)
+        .expect("the key length is valid for HKDF-SHA256");
+    aead::LessSafeKey::new(aead::UnboundKey::from(material))
 }
 
 /// Only the first match is considered, so that a request stuffed with fake cookies costs one HMAC.

@@ -1,11 +1,11 @@
 use bytes::{Buf, Bytes};
-use ditchddos_l7::VERIFY_POW_PATH;
 use ditchddos_l7::config::{ChallengeType, ConfigEngine, DitchConfig, DomainConfig, WafAction};
 use ditchddos_l7::ipset::IpSetManager;
 use ditchddos_l7::layout::DirectoryLayout;
 use ditchddos_l7::server::L7Server;
 use ditchddos_l7::tls::{CertRegistry, load_certified_key_from_pem_bytes, ring_crypto_provider};
 use ditchddos_l7::waf::{BanPreset, BanRequest, BanSink, WafEngine};
+use ditchddos_l7::{VERIFY_CAPTCHA_PATH, VERIFY_POW_PATH};
 use http::header::{
     ALLOW, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, HOST, HeaderMap, LOCATION,
     SET_COOKIE, USER_AGENT,
@@ -550,7 +550,7 @@ async fn the_verify_endpoint_takes_only_well_formed_posts() {
         assert_eq!(reply.body.is_empty(), method == Method::HEAD);
     }
 
-    let oversized = format!("nonce=1&challenge_salt={}", "a".repeat(8192));
+    let oversized = format!("nonce=1&challenge_salt={}", "a".repeat(16 * 1024));
     for form in [
         String::new(),
         "nonce=1".to_string(),
@@ -598,7 +598,7 @@ async fn a_domain_that_uses_another_challenge_cannot_be_cleared_by_pow() {
 
     let page = client.get(&edge, "/", None).await;
     assert_eq!(page.status, StatusCode::FORBIDDEN);
-    assert_eq!(page.body, "Challenge required\n");
+    assert!(page.text().contains(VERIFY_CAPTCHA_PATH));
 
     let pow_edge = Edge::protecting(&backend).await;
     let solved = Client::browser(&pow_edge)

@@ -533,6 +533,8 @@ pub enum ChallengeType {
 #[serde(default)]
 pub struct ChallengeConfig {
     pub active_type: ChallengeType,
+    /// Requires a JS proof-of-work before a Captcha page is served. Ignored for `js_pow`.
+    pub pow_first_tier: bool,
     pub clearance_cookie_ttl_secs: u64,
     pub pow_difficulty_zeros: u8,
     pub min_solve_time_ms: u64,
@@ -540,10 +542,23 @@ pub struct ChallengeConfig {
     pub turnstile_secret_key: Option<String>,
 }
 
+impl ChallengeConfig {
+    /// Returns the site key and the secret key, each of which is useless without the other.
+    #[must_use]
+    pub fn usable_turnstile_keys<'a>(&'a self) -> Option<(&'a str, &'a str)> {
+        let usable = |key: &'a Option<String>| key.as_deref().filter(|key| !key.trim().is_empty());
+        Some((
+            usable(&self.turnstile_site_key)?,
+            usable(&self.turnstile_secret_key)?,
+        ))
+    }
+}
+
 impl Default for ChallengeConfig {
     fn default() -> Self {
         Self {
             active_type: ChallengeType::JsPow,
+            pow_first_tier: false,
             clearance_cookie_ttl_secs: 1800,
             pow_difficulty_zeros: 4,
             min_solve_time_ms: 400,

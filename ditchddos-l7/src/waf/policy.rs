@@ -3,7 +3,7 @@ use super::network::NetworkPolicy;
 use super::path::PathPolicy;
 use super::rate_limit::RateLimitPolicy;
 use crate::challenge::ClearanceKey;
-use crate::config::{DitchConfig, DomainConfig};
+use crate::config::{ChallengeType, DitchConfig, DomainConfig};
 use arc_swap::ArcSwapOption;
 use ip_network::IpNetwork;
 use ip_network_table::IpNetworkTable;
@@ -28,6 +28,9 @@ pub enum WafConfigError {
         #[source]
         source: regex::Error,
     },
+
+    #[error("domain `{domain}`: the Turnstile challenge needs both a site key and a secret key")]
+    MissingTurnstileKeys { domain: String },
 }
 
 pub(super) struct IpList(IpNetworkTable<()>);
@@ -60,6 +63,15 @@ impl DomainPolicy {
         shared_fingerprints: &[String],
     ) -> (Self, Vec<WafConfigError>) {
         let mut errors = Vec::new();
+        let challenge = &domain.challenge;
+        if challenge.active_type == ChallengeType::Turnstile
+            && challenge.usable_turnstile_keys().is_none()
+        {
+            errors.push(WafConfigError::MissingTurnstileKeys {
+                domain: domain.domain.clone(),
+            });
+        }
+
         let policy = Self {
             network: NetworkPolicy::compile(domain, &mut errors),
             anti_bot: AntiBotPolicy::compile(&domain.waf, shared_fingerprints),
