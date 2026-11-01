@@ -9,6 +9,7 @@ pub mod proxy;
 pub mod server;
 pub mod static_host;
 pub mod tls;
+pub mod uptime;
 
 use thiserror::Error;
 use tracing::info;
@@ -31,6 +32,7 @@ pub use proxy::{
 pub use server::{L7Server, L7ServerBuilder, ServerError};
 pub use static_host::{StaticFileServer, StaticHostError, detect_mime_type};
 pub use tls::{AcmeChallengeStore, AcmeError, AcmeManager, CertRegistry, Ja4Fingerprint, TlsError};
+pub use uptime::{BackendHealth, HealthTracker, UptimeFastPath};
 
 #[derive(Debug, Error)]
 pub enum BootstrapError {

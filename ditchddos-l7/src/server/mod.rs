@@ -5,6 +5,7 @@ mod tcp;
 
 use crate::RuntimeContext;
 use crate::config::ConfigEngine;
+use crate::ipset::IpSetManager;
 use crate::optimization::ResponseCache;
 use crate::proxy::ReverseProxy;
 use crate::tls::{AcmeChallengeStore, AcmeManager, CertRegistry, TlsError, TlsPolicyMatrix};
@@ -59,6 +60,7 @@ pub struct L7ServerBuilder {
     acme_manager: Option<Arc<AcmeManager>>,
     reverse_proxy: Option<ReverseProxy>,
     response_cache: Option<ResponseCache>,
+    ip_sets: Option<IpSetManager>,
     custom_handler: Option<Arc<dyn RequestHandler>>,
     handshake_timeout: Duration,
     http_bind_override: Option<SocketAddr>,
@@ -75,6 +77,7 @@ impl L7ServerBuilder {
             acme_manager: None,
             reverse_proxy: None,
             response_cache: None,
+            ip_sets: None,
             custom_handler: None,
             handshake_timeout: DEFAULT_TLS_HANDSHAKE_TIMEOUT,
             http_bind_override: None,
@@ -103,7 +106,8 @@ impl L7ServerBuilder {
             .cert_registry(registry)
             .acme_challenges(challenges)
             .acme_manager(acme_manager)
-            .response_cache(cache))
+            .response_cache(cache)
+            .ip_sets(runtime.ip_sets.clone()))
     }
 
     #[must_use]
@@ -139,6 +143,12 @@ impl L7ServerBuilder {
     #[must_use]
     pub fn response_cache(mut self, cache: ResponseCache) -> Self {
         self.response_cache = Some(cache);
+        self
+    }
+
+    #[must_use]
+    pub fn ip_sets(mut self, ip_sets: IpSetManager) -> Self {
+        self.ip_sets = Some(ip_sets);
         self
     }
 
@@ -201,10 +211,12 @@ impl L7ServerBuilder {
             Some(custom) => custom,
             None => {
                 let proxy = self.reverse_proxy.unwrap_or_default();
-                Arc::new(DefaultL7Handler::with_proxy_and_cache(
-                    proxy,
-                    response_cache.clone(),
-                ))
+                let default_handler =
+                    DefaultL7Handler::with_proxy_and_cache(proxy, response_cache.clone());
+                Arc::new(match self.ip_sets {
+                    Some(ip_sets) => default_handler.with_ip_sets(ip_sets),
+                    None => default_handler,
+                })
             }
         };
 

@@ -1,12 +1,14 @@
 use crate::config::{
     ConfigEngine, DitchConfig, DomainMode, ProtocolConfig, matches_domain_pattern, normalize_domain,
 };
+use crate::ipset::IpSetManager;
 use crate::optimization::{ResponseCache, execute_optimized_request};
 use crate::proxy::body_limit::{ContentLengthVerdict, inspect_content_length};
 use crate::proxy::{ReverseProxy, is_ws_upgrade_request};
 use crate::server::metadata::{ConnectionMetadata, RequestContext, TransportSecurity};
 use crate::static_host::StaticFileServer;
 use crate::tls::{ACME_CHALLENGE_PREFIX, AcmeChallengeStore};
+use crate::uptime::UptimeFastPath;
 use bytes::Bytes;
 use http::header::{ALT_SVC, CACHE_CONTROL, CONTENT_TYPE, HOST, HeaderValue};
 use http::{Method, Request, Response, StatusCode, Version};
@@ -100,6 +102,7 @@ pub struct DefaultL7Handler {
     proxy: ReverseProxy,
     static_host: StaticFileServer,
     cache: ResponseCache,
+    uptime: UptimeFastPath,
 }
 
 impl DefaultL7Handler {
@@ -114,6 +117,7 @@ impl DefaultL7Handler {
             proxy,
             static_host: StaticFileServer::new(),
             cache: ResponseCache::default(),
+            uptime: UptimeFastPath::default(),
         }
     }
 
@@ -123,16 +127,25 @@ impl DefaultL7Handler {
             proxy: ReverseProxy::new(),
             static_host: StaticFileServer::new(),
             cache,
+            uptime: UptimeFastPath::default(),
         }
     }
 
     #[must_use]
-    pub const fn with_proxy_and_cache(proxy: ReverseProxy, cache: ResponseCache) -> Self {
+    pub fn with_proxy_and_cache(proxy: ReverseProxy, cache: ResponseCache) -> Self {
         Self {
             proxy,
             static_host: StaticFileServer::new(),
             cache,
+            uptime: UptimeFastPath::default(),
         }
+    }
+
+    /// Without IP sets, `ip_only` and `ip_and_ua` domains verify nobody.
+    #[must_use]
+    pub fn with_ip_sets(mut self, ip_sets: IpSetManager) -> Self {
+        self.uptime = UptimeFastPath::new(ip_sets);
+        self
     }
 
     #[must_use]
@@ -161,6 +174,14 @@ impl RequestHandler for DefaultL7Handler {
             let Some(domain) = ctx.domain() else {
                 return plain_status_response(StatusCode::NOT_FOUND, "Domain not configured\n");
             };
+
+            if let Some(response) = self
+                .uptime
+                .respond_to_monitor(&req, &ctx, &self.proxy)
+                .await
+            {
+                return response;
+            }
 
             if matches!(domain.mode, DomainMode::Proxy { .. }) && is_ws_upgrade_request(&req) {
                 return self.proxy.forward(req, ctx).await;
