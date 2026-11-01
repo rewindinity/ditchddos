@@ -27,6 +27,9 @@ const TLS_HANDSHAKE_CLIENT_HELLO: u8 = 0x01;
 const EXT_SERVER_NAME: u16 = 0x0000;
 const EXT_SIGNATURE_ALGORITHMS: u16 = 0x000d;
 const EXT_ALPN: u16 = 0x0010;
+const EXT_PADDING: u16 = 0x0015;
+const EXT_PRE_SHARED_KEY: u16 = 0x0029;
+const EXT_EARLY_DATA: u16 = 0x002a;
 const EXT_SUPPORTED_VERSIONS: u16 = 0x002b;
 
 pub const TLS_VERSION_1_2_WIRE: u16 = 0x0303;
@@ -67,39 +70,70 @@ impl Ja4Transport {
 
 /// FoxIO JA4 TLS client fingerprint (`{a}_{b}_{c}`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct Ja4Fingerprint(String);
+#[serde(from = "String", into = "String")]
+pub struct Ja4Fingerprint {
+    value: String,
+    client_stack: String,
+}
 
 impl Ja4Fingerprint {
     #[must_use]
     pub fn as_str(&self) -> &str {
-        &self.0
+        &self.value
     }
 
     #[must_use]
     pub fn section_a(&self) -> &str {
-        self.0.split('_').next().unwrap_or(&self.0)
+        self.value.split('_').next().unwrap_or(&self.value)
     }
 
     #[must_use]
     pub fn section_b(&self) -> Option<&str> {
-        self.0.split('_').nth(1)
+        self.value.split('_').nth(1)
     }
 
     #[must_use]
     pub fn section_c(&self) -> Option<&str> {
-        self.0.split('_').nth(2)
+        self.value.split('_').nth(2)
+    }
+
+    /// `{b}_{c}` with `c` hashed without the extensions that depend on session state. A resuming
+    /// browser adds `pre_shared_key`, which changes `a` and `c`, so only this value stays the same
+    /// across all of one client's connections on a transport.
+    #[must_use]
+    pub fn client_stack(&self) -> &str {
+        &self.client_stack
+    }
+}
+
+impl From<String> for Ja4Fingerprint {
+    fn from(value: String) -> Self {
+        let client_stack = value
+            .split_once('_')
+            .map_or(value.as_str(), |(_, stack)| stack)
+            .to_owned();
+        Self {
+            value,
+            client_stack,
+        }
+    }
+}
+
+impl From<Ja4Fingerprint> for String {
+    fn from(fingerprint: Ja4Fingerprint) -> Self {
+        fingerprint.value
     }
 }
 
 impl AsRef<str> for Ja4Fingerprint {
     fn as_ref(&self) -> &str {
-        &self.0
+        &self.value
     }
 }
 
 impl fmt::Display for Ja4Fingerprint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.value)
     }
 }
 
@@ -186,28 +220,37 @@ impl ParsedClientHello {
             .filter(|&s| !is_grease_u16(s))
             .collect();
 
-        let ja4_c = if filtered_extensions.is_empty() && non_grease_sig_algs.is_empty() {
-            "000000000000".to_string()
-        } else {
-            let mut raw_c = join_u16_hex(&filtered_extensions);
-            if !non_grease_sig_algs.is_empty() {
-                if !raw_c.is_empty() {
-                    raw_c.push('_');
-                }
-                raw_c.push_str(&join_u16_hex(&non_grease_sig_algs));
-            }
-            truncated_sha256_12(raw_c.as_bytes())
-        };
+        let ja4_c = hash_extensions(&filtered_extensions, &non_grease_sig_algs);
 
-        let fingerprint = format!(
-            "{}{version_code}{sni_code}{cipher_count:02}{extension_count:02}{}{}_{ja4_b}_{ja4_c}",
-            transport.code(),
-            alpn_code[0],
-            alpn_code[1],
-        );
+        filtered_extensions
+            .retain(|ext| !matches!(*ext, EXT_PADDING | EXT_PRE_SHARED_KEY | EXT_EARLY_DATA));
+        let stable_c = hash_extensions(&filtered_extensions, &non_grease_sig_algs);
 
-        Ja4Fingerprint(fingerprint)
+        Ja4Fingerprint {
+            value: format!(
+                "{}{version_code}{sni_code}{cipher_count:02}{extension_count:02}{}{}_{ja4_b}_{ja4_c}",
+                transport.code(),
+                alpn_code[0],
+                alpn_code[1],
+            ),
+            client_stack: format!("{ja4_b}_{stable_c}"),
+        }
     }
+}
+
+fn hash_extensions(extensions: &[u16], signature_algorithms: &[u16]) -> String {
+    if extensions.is_empty() && signature_algorithms.is_empty() {
+        return "000000000000".to_string();
+    }
+
+    let mut raw_c = join_u16_hex(extensions);
+    if !signature_algorithms.is_empty() {
+        if !raw_c.is_empty() {
+            raw_c.push('_');
+        }
+        raw_c.push_str(&join_u16_hex(signature_algorithms));
+    }
+    truncated_sha256_12(raw_c.as_bytes())
 }
 
 pub fn parse_client_hello_records(record_bytes: &[u8]) -> Result<ParsedClientHello, Ja4Error> {
@@ -860,6 +903,63 @@ mod tests {
             records.extend_from_slice(chunk);
         }
         records
+    }
+
+    fn canonical_hello() -> ParsedClientHello {
+        parse_client_hello_handshake(&build_canonical_foxio_client_hello_handshake())
+            .expect("canonical hello")
+    }
+
+    #[test]
+    fn the_client_stack_ignores_extensions_that_depend_on_session_state() {
+        let fresh = canonical_hello();
+
+        for extension in [EXT_PRE_SHARED_KEY, EXT_EARLY_DATA, EXT_PADDING] {
+            let mut resumed = fresh.clone();
+            resumed.extensions.push(extension);
+
+            let (before, after) = (
+                fresh.compute_ja4(Ja4Transport::Tcp),
+                resumed.compute_ja4(Ja4Transport::Tcp),
+            );
+
+            assert_ne!(before.as_str(), after.as_str());
+            assert_eq!(before.client_stack(), after.client_stack());
+        }
+    }
+
+    #[test]
+    fn the_client_stack_still_tells_clients_apart() {
+        let baseline = canonical_hello();
+
+        let mut other_extension = baseline.clone();
+        other_extension.extensions.push(0x0031);
+        let mut other_ciphers = baseline.clone();
+        other_ciphers.cipher_suites.pop();
+        let mut other_signatures = baseline.clone();
+        other_signatures.signature_algorithms.reverse();
+
+        let stack = |hello: &ParsedClientHello| {
+            hello
+                .compute_ja4(Ja4Transport::Tcp)
+                .client_stack()
+                .to_owned()
+        };
+        for other in [other_extension, other_ciphers, other_signatures] {
+            assert_ne!(stack(&baseline), stack(&other), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn a_fingerprint_keeps_its_wire_form_through_serde() {
+        let fingerprint = canonical_hello().compute_ja4(Ja4Transport::Tcp);
+
+        let saved = serde_json::to_string(&fingerprint).expect("serialize");
+        let loaded: Ja4Fingerprint = serde_json::from_str(&saved).expect("deserialize");
+
+        assert_eq!(saved, format!("\"{fingerprint}\""));
+        assert_eq!(loaded.as_str(), fingerprint.as_str());
+        assert_eq!(loaded.client_stack(), "8daaf6152771_e5627efa2ab1");
     }
 
     #[test]

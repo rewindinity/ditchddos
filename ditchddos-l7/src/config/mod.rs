@@ -2,12 +2,14 @@ pub mod model;
 pub mod postgres;
 
 use arc_swap::{ArcSwap, Guard};
+use ring::rand::{SecureRandom, SystemRandom};
+use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use thiserror::Error;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 pub use model::*;
 pub use postgres::{PostgresConfigError, PostgresConfigStore};
@@ -55,6 +57,22 @@ pub enum ConfigError {
 
     #[error("PostgreSQL configuration synchronization failed: {0}")]
     Postgres(#[from] PostgresConfigError),
+
+    #[error("the system random number generator failed while generating `server_secret_key`")]
+    GenerateSecret,
+}
+
+fn generate_server_secret() -> Result<String, ConfigError> {
+    let mut bytes = [0u8; MIN_SERVER_SECRET_BYTES];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| ConfigError::GenerateSecret)?;
+
+    let mut secret = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(secret, "{byte:02x}");
+    }
+    Ok(secret)
 }
 
 /// Lock-free configuration engine backed by [`ArcSwap`] and atomic file replacement.
@@ -87,6 +105,7 @@ impl ConfigEngine {
         };
 
         engine.sync_with_postgres_if_configured().await?;
+        engine.ensure_strong_server_secret().await?;
 
         Ok(engine)
     }
@@ -156,6 +175,24 @@ impl ConfigEngine {
         self.current.store(Arc::new(disk_config));
         self.sync_with_postgres_if_configured().await?;
         Ok(self.snapshot())
+    }
+
+    /// Runs after the PostgreSQL sync, so nodes sharing that table adopt one key instead of each
+    /// generating their own.
+    async fn ensure_strong_server_secret(&self) -> Result<(), ConfigError> {
+        let current = self.snapshot();
+        if current.has_strong_server_secret() {
+            return Ok(());
+        }
+
+        let mut updated = (*current).clone();
+        updated.server_secret_key = generate_server_secret()?;
+        self.save(updated).await?;
+        warn!(
+            "Replaced a weak `server_secret_key` with a generated one; nodes that do not share a \
+             configuration need the same key for clearance cookies to work across them"
+        );
+        Ok(())
     }
 
     /// Synchronizes local configuration with the `ditch_configs` table in PostgreSQL when `database_config_url` is set.
@@ -329,6 +366,69 @@ mod tests {
             .expect("reload from disk");
         assert_eq!(reloaded_engine.load().node_id, "edge-eu-central-1");
         assert_eq!(reloaded_engine.load().domains.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_new_config_gets_a_random_secret_that_survives_a_restart() {
+        let tmp = TempDir::new().expect("tempdir");
+        let cfg_path = tmp.path().join("config.json");
+
+        let first = ConfigEngine::load_or_init(&cfg_path).await.expect("init");
+        let other = ConfigEngine::load_or_init(tmp.path().join("other.json"))
+            .await
+            .expect("init other");
+        let restarted = ConfigEngine::load_or_init(&cfg_path).await.expect("reload");
+
+        assert!(first.load().has_strong_server_secret());
+        assert_eq!(first.load().server_secret_key.len(), 64);
+        assert_eq!(
+            first.load().server_secret_key,
+            restarted.load().server_secret_key
+        );
+        assert_ne!(
+            first.load().server_secret_key,
+            other.load().server_secret_key
+        );
+    }
+
+    #[tokio::test]
+    async fn weak_secrets_in_existing_configs_are_replaced_on_disk() {
+        for secret in [
+            DitchConfig::default().server_secret_key,
+            "short".to_string(),
+        ] {
+            let tmp = TempDir::new().expect("tempdir");
+            let cfg_path = tmp.path().join("config.json");
+            let config = DitchConfig {
+                node_id: "kept".to_string(),
+                server_secret_key: secret.clone(),
+                ..DitchConfig::default()
+            };
+            fs::write(&cfg_path, serde_json::to_vec(&config).expect("json")).expect("write");
+
+            let engine = ConfigEngine::load_or_init(&cfg_path).await.expect("load");
+
+            assert!(engine.load().has_strong_server_secret());
+            assert_eq!(engine.load().node_id, "kept");
+            let saved: DitchConfig =
+                serde_json::from_slice(&fs::read(&cfg_path).expect("read")).expect("json");
+            assert_eq!(saved.server_secret_key, engine.load().server_secret_key);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_strong_secret_is_left_alone() {
+        let tmp = TempDir::new().expect("tempdir");
+        let cfg_path = tmp.path().join("config.json");
+        let config = DitchConfig {
+            server_secret_key: "k".repeat(MIN_SERVER_SECRET_BYTES),
+            ..DitchConfig::default()
+        };
+        fs::write(&cfg_path, serde_json::to_vec(&config).expect("json")).expect("write");
+
+        let engine = ConfigEngine::load_or_init(&cfg_path).await.expect("load");
+
+        assert_eq!(engine.load().server_secret_key, config.server_secret_key);
     }
 
     #[test]

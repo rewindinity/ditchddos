@@ -5,6 +5,7 @@ mod policy;
 mod rate_limit;
 mod verdict;
 
+use crate::challenge::{ClearanceCheck, unix_now};
 use crate::config::DitchConfig;
 use crate::error_pages::{RayId, mark_rejected};
 use crate::ipset::{IpSetLookup, IpSetManager};
@@ -55,6 +56,21 @@ pub struct WafRequest<'a> {
     pub ip_sets: Option<IpSetLookup<'a>>,
     pub policy: Option<&'a DomainPolicy>,
     pub path: RequestPath<'a>,
+    pub clearance: ClearanceCheck<'a>,
+}
+
+impl WafRequest<'_> {
+    /// A clearance answers a challenge and nothing else, so it turns one into `Pass` and not
+    /// `Bypass`: the remaining rules still apply. A rule that checks several conditions must settle
+    /// each verdict before stopping, or a settled challenge would hide its later conditions.
+    #[must_use]
+    pub fn settle(&self, verdict: WafVerdict) -> WafVerdict {
+        if verdict == WafVerdict::Challenge && self.clearance.passes(self.req.headers(), self.ctx) {
+            WafVerdict::Pass
+        } else {
+            verdict
+        }
+    }
 }
 
 /// Synchronous because all rules are CPU-only checks, which spares a boxed future per rule per request.
@@ -149,7 +165,21 @@ impl WafEngine {
         self.rules
             .iter()
             .filter_map(|rule| rule.evaluate(request))
-            .find(|decision| decision.verdict.stops_pipeline())
+            .find(|decision| request.settle(decision.verdict).stops_pipeline())
+    }
+
+    /// Returns the `Set-Cookie` value for a client that solved a challenge, or `None` if it cannot
+    /// hold a clearance.
+    #[must_use]
+    pub fn issue_clearance(
+        &self,
+        req: &Request<ReqBody>,
+        ctx: &RequestContext,
+    ) -> Option<HeaderValue> {
+        self.policies
+            .for_config(ctx.config_arc())
+            .clearance()?
+            .issue(req.headers(), ctx, unix_now())
     }
 
     pub(crate) fn enforce(
@@ -172,6 +202,7 @@ impl WafEngine {
             ip_sets: ip_sets.as_ref().map(|sets| sets.lookup(client_ip)),
             policy: ctx.domain_index().and_then(|index| compiled.domain(index)),
             path: RequestPath::parse(req.uri()),
+            clearance: ClearanceCheck::new(compiled.clearance()),
         })?;
 
         let ray_id = RayId::generate();
@@ -298,6 +329,7 @@ mod tests {
             ip_sets: None,
             policy: None,
             path: RequestPath::parse(req.uri()),
+            clearance: ClearanceCheck::default(),
         })
     }
 

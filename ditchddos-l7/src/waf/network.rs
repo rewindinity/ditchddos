@@ -88,7 +88,7 @@ impl WafRule for NetworkFilter {
             .iter()
             .flat_map(|lookup| lookup.sets())
             .filter(|set| set.category == IpSetCategory::Malicious)
-            .map(|set| (set, policy.malicious_verdict(&set.name)))
+            .map(|set| (set, request.settle(policy.malicious_verdict(&set.name))))
             .filter(|(_, verdict)| verdict.stops_pipeline())
             .max_by_key(|(_, verdict)| verdict.severity());
         if let Some((set, verdict)) = malicious {
@@ -101,7 +101,7 @@ impl WafRule for NetworkFilter {
             .copied()
             .unwrap_or(policy.geoip_default);
 
-        verdict.stops_pipeline().then(|| {
+        request.settle(verdict).stops_pipeline().then(|| {
             let rule_id = format!("geoip:{}", country.unwrap_or("unknown"));
             WafDecision::new(rule_id, verdict)
         })

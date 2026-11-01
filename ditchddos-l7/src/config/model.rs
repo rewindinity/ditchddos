@@ -42,6 +42,10 @@ pub fn matches_domain_pattern(pattern: &str, host: &str) -> bool {
     false
 }
 
+/// Written to every generated config before this secret signed anything, so it is public knowledge.
+const PLACEHOLDER_SERVER_SECRET: &str = "change-me-in-production-ditchddos-secret-key";
+pub const MIN_SERVER_SECRET_BYTES: usize = 32;
+
 /// Root DitchDDoS configuration loaded from `config.json` or PostgreSQL.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -62,6 +66,12 @@ pub struct DitchConfig {
 }
 
 impl DitchConfig {
+    #[must_use]
+    pub fn has_strong_server_secret(&self) -> bool {
+        self.server_secret_key.len() >= MIN_SERVER_SECRET_BYTES
+            && self.server_secret_key != PLACEHOLDER_SERVER_SECRET
+    }
+
     /// Prefers exact domain matches over wildcard patterns.
     #[must_use]
     pub fn find_domain(&self, host: &str) -> Option<&DomainConfig> {
@@ -87,7 +97,7 @@ impl Default for DitchConfig {
         Self {
             database_config_url: None,
             node_id: "default".to_string(),
-            server_secret_key: "change-me-in-production-ditchddos-secret-key".to_string(),
+            server_secret_key: PLACEHOLDER_SERVER_SECRET.to_string(),
             listeners: ListenerConfig::default(),
             global_cache_max_bytes: 1024 * 1024 * 1024, // 1 GiB
             telemetry: TelemetryConfig::default(),

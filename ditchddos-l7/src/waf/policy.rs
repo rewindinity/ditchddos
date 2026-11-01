@@ -2,6 +2,7 @@ use super::antibot::AntiBotPolicy;
 use super::network::NetworkPolicy;
 use super::path::PathPolicy;
 use super::rate_limit::RateLimitPolicy;
+use crate::challenge::ClearanceKey;
 use crate::config::{DitchConfig, DomainConfig};
 use arc_swap::ArcSwapOption;
 use ip_network::IpNetwork;
@@ -72,14 +73,27 @@ impl DomainPolicy {
 pub(super) struct CompiledConfig {
     config: Arc<DitchConfig>,
     domains: Box<[OnceLock<DomainPolicy>]>,
+    clearance: Option<ClearanceKey>,
 }
 
 impl CompiledConfig {
     fn new(config: &Arc<DitchConfig>) -> Self {
+        let clearance = ClearanceKey::from_config(config);
+        if clearance.is_none() {
+            error!(
+                "`server_secret_key` is weak; clearance cookies are neither issued nor accepted"
+            );
+        }
+
         Self {
             config: Arc::clone(config),
             domains: config.domains.iter().map(|_| OnceLock::new()).collect(),
+            clearance,
         }
+    }
+
+    pub(super) const fn clearance(&self) -> Option<&ClearanceKey> {
+        self.clearance.as_ref()
     }
 
     pub(super) fn domain(&self, index: usize) -> Option<&DomainPolicy> {
