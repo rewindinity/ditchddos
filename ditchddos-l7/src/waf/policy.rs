@@ -1,0 +1,118 @@
+use super::antibot::AntiBotPolicy;
+use super::network::NetworkPolicy;
+use super::path::PathPolicy;
+use super::rate_limit::RateLimitPolicy;
+use crate::config::{DitchConfig, DomainConfig};
+use arc_swap::ArcSwapOption;
+use ip_network::IpNetwork;
+use ip_network_table::IpNetworkTable;
+use std::net::IpAddr;
+use std::sync::{Arc, OnceLock};
+use thiserror::Error;
+use tracing::error;
+
+#[derive(Debug, Error)]
+pub enum WafConfigError {
+    #[error("domain `{domain}`: invalid IP or CIDR `{entry}` in the {list}")]
+    InvalidCidr {
+        domain: String,
+        list: &'static str,
+        entry: String,
+    },
+
+    #[error("domain `{domain}`: invalid regex in rule `{rule_id}`: {source}")]
+    InvalidRegex {
+        domain: String,
+        rule_id: String,
+        #[source]
+        source: regex::Error,
+    },
+}
+
+pub(super) struct IpList(IpNetworkTable<()>);
+
+impl IpList {
+    pub(super) fn new() -> Self {
+        Self(IpNetworkTable::new())
+    }
+
+    pub(super) fn insert(&mut self, network: IpNetwork) {
+        self.0.insert(network, ());
+    }
+
+    pub(super) fn contains(&self, ip: IpAddr) -> bool {
+        self.0.longest_match(ip).is_some()
+    }
+}
+
+pub struct DomainPolicy {
+    pub(super) network: NetworkPolicy,
+    pub(super) anti_bot: AntiBotPolicy,
+    pub(super) path: PathPolicy,
+    pub(super) rate_limit: RateLimitPolicy,
+}
+
+impl DomainPolicy {
+    /// Invalid entries are left out and reported, so one bad rule cannot disable the others.
+    pub(super) fn compile(
+        domain: &DomainConfig,
+        shared_fingerprints: &[String],
+    ) -> (Self, Vec<WafConfigError>) {
+        let mut errors = Vec::new();
+        let policy = Self {
+            network: NetworkPolicy::compile(domain, &mut errors),
+            anti_bot: AntiBotPolicy::compile(&domain.waf, shared_fingerprints),
+            path: PathPolicy::compile(domain, &mut errors),
+            rate_limit: RateLimitPolicy::compile(domain, &mut errors),
+        };
+        (policy, errors)
+    }
+}
+
+pub(super) struct CompiledConfig {
+    config: Arc<DitchConfig>,
+    domains: Box<[OnceLock<DomainPolicy>]>,
+}
+
+impl CompiledConfig {
+    fn new(config: &Arc<DitchConfig>) -> Self {
+        Self {
+            config: Arc::clone(config),
+            domains: config.domains.iter().map(|_| OnceLock::new()).collect(),
+        }
+    }
+
+    pub(super) fn domain(&self, index: usize) -> Option<&DomainPolicy> {
+        let slot = self.domains.get(index)?;
+        let domain = self.config.domains.get(index)?;
+
+        Some(slot.get_or_init(|| {
+            let (policy, errors) =
+                DomainPolicy::compile(domain, &self.config.ja4_tool_fingerprints);
+            for err in errors {
+                error!(%err, "Skipping invalid WAF rule");
+            }
+            policy
+        }))
+    }
+}
+
+/// Domains compile on first use, so a config change never recompiles rules for idle domains.
+#[derive(Default)]
+pub(super) struct PolicyCache {
+    current: ArcSwapOption<CompiledConfig>,
+}
+
+impl PolicyCache {
+    pub(super) fn for_config(&self, config: &Arc<DitchConfig>) -> Arc<CompiledConfig> {
+        if let Some(compiled) = &*self.current.load()
+            && Arc::ptr_eq(&compiled.config, config)
+        {
+            return Arc::clone(compiled);
+        }
+
+        let compiled = Arc::new(CompiledConfig::new(config));
+        self.current.store(Some(Arc::clone(&compiled)));
+        compiled
+    }
+}

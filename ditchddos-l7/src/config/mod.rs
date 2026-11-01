@@ -313,7 +313,7 @@ mod tests {
             optimization: OptimizationConfig::default(),
             uptime_monitor: UptimeMonitorConfig::default(),
             waf: DomainWafConfig::default(),
-            error_pages: ErrorPageConfig::DefaultTemplate,
+            error_pages: ErrorPageConfig::default(),
             challenge: ChallengeConfig::default(),
         });
 

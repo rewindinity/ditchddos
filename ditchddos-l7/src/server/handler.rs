@@ -1,12 +1,17 @@
 use crate::config::{
-    ConfigEngine, DitchConfig, DomainMode, ProtocolConfig, matches_domain_pattern, normalize_domain,
+    ConfigEngine, DitchConfig, DomainMode, ErrorPageConfig, ProtocolConfig, matches_domain_pattern,
+    normalize_domain,
 };
+use crate::error_pages::{ErrorPages, PageRequest, is_rejection};
+use crate::ipset::IpSetManager;
 use crate::optimization::{ResponseCache, execute_optimized_request};
 use crate::proxy::body_limit::{ContentLengthVerdict, inspect_content_length};
 use crate::proxy::{ReverseProxy, is_ws_upgrade_request};
 use crate::server::metadata::{ConnectionMetadata, RequestContext, TransportSecurity};
 use crate::static_host::StaticFileServer;
 use crate::tls::{ACME_CHALLENGE_PREFIX, AcmeChallengeStore};
+use crate::uptime::UptimeFastPath;
+use crate::waf::WafEngine;
 use bytes::Bytes;
 use http::header::{ALT_SVC, CACHE_CONTROL, CONTENT_TYPE, HOST, HeaderValue};
 use http::{Method, Request, Response, StatusCode, Version};
@@ -100,6 +105,9 @@ pub struct DefaultL7Handler {
     proxy: ReverseProxy,
     static_host: StaticFileServer,
     cache: ResponseCache,
+    uptime: UptimeFastPath,
+    waf: WafEngine,
+    error_pages: ErrorPages,
 }
 
 impl DefaultL7Handler {
@@ -114,6 +122,9 @@ impl DefaultL7Handler {
             proxy,
             static_host: StaticFileServer::new(),
             cache: ResponseCache::default(),
+            uptime: UptimeFastPath::default(),
+            waf: WafEngine::default(),
+            error_pages: ErrorPages::default(),
         }
     }
 
@@ -123,16 +134,41 @@ impl DefaultL7Handler {
             proxy: ReverseProxy::new(),
             static_host: StaticFileServer::new(),
             cache,
+            uptime: UptimeFastPath::default(),
+            waf: WafEngine::default(),
+            error_pages: ErrorPages::default(),
         }
     }
 
     #[must_use]
-    pub const fn with_proxy_and_cache(proxy: ReverseProxy, cache: ResponseCache) -> Self {
+    pub fn with_proxy_and_cache(proxy: ReverseProxy, cache: ResponseCache) -> Self {
         Self {
             proxy,
             static_host: StaticFileServer::new(),
             cache,
+            uptime: UptimeFastPath::default(),
+            waf: WafEngine::default(),
+            error_pages: ErrorPages::default(),
         }
+    }
+
+    /// Without IP sets, `ip_only` and `ip_and_ua` domains verify nobody.
+    #[must_use]
+    pub fn with_ip_sets(mut self, ip_sets: IpSetManager) -> Self {
+        self.uptime = UptimeFastPath::new(ip_sets);
+        self
+    }
+
+    #[must_use]
+    pub fn with_waf(mut self, waf: WafEngine) -> Self {
+        self.waf = waf;
+        self
+    }
+
+    #[must_use]
+    pub fn with_error_pages(mut self, error_pages: ErrorPages) -> Self {
+        self.error_pages = error_pages;
+        self
     }
 
     #[must_use]
@@ -158,16 +194,39 @@ impl RequestHandler for DefaultL7Handler {
         ctx: RequestContext,
     ) -> Pin<Box<dyn Future<Output = Response<RespBody>> + Send + 'a>> {
         Box::pin(async move {
-            let Some(domain) = ctx.domain() else {
+            let Some(page_request) = PageRequest::capture(&req, &ctx) else {
                 return plain_status_response(StatusCode::NOT_FOUND, "Domain not configured\n");
             };
 
-            if matches!(domain.mode, DomainMode::Proxy { .. }) && is_ws_upgrade_request(&req) {
-                return self.proxy.forward(req, ctx).await;
-            }
-
-            execute_optimized_request(req, ctx, &self.proxy, &self.static_host, &self.cache).await
+            let response = self.route(req, ctx).await;
+            self.error_pages.apply(response, &page_request)
         })
+    }
+}
+
+impl DefaultL7Handler {
+    async fn route(&self, req: Request<ReqBody>, ctx: RequestContext) -> Response<RespBody> {
+        if let Some(response) = self
+            .uptime
+            .respond_to_monitor(&req, &ctx, &self.proxy)
+            .await
+        {
+            return response;
+        }
+
+        // Ahead of the cache as well as the backend, so a cached page cannot outrun a rule.
+        if let Some(response) = self.waf.enforce(&req, &ctx) {
+            return response;
+        }
+
+        let proxied = ctx
+            .domain()
+            .is_some_and(|domain| matches!(domain.mode, DomainMode::Proxy { .. }));
+        if proxied && is_ws_upgrade_request(&req) {
+            return self.proxy.forward(req, ctx).await;
+        }
+
+        execute_optimized_request(req, ctx, &self.proxy, &self.static_host, &self.cache).await
     }
 }
 
@@ -208,6 +267,7 @@ pub(crate) async fn dispatch_request(
         }
 
         let http3_enabled = domain_cfg.protocols.http3;
+        let bare_rejections = matches!(domain_cfg.error_pages, ErrorPageConfig::EmptyBody);
 
         match inspect_content_length(
             req.headers(),
@@ -244,7 +304,8 @@ pub(crate) async fn dispatch_request(
         let ctx = RequestContext::new(connection, config, host, Some(idx));
         let mut response = handler.handle(req, ctx).await;
 
-        if http3_enabled && !response.headers().contains_key(ALT_SVC) {
+        let bare_rejection = bare_rejections && is_rejection(&response);
+        if http3_enabled && !bare_rejection && !response.headers().contains_key(ALT_SVC) {
             attach_alt_svc_header(&mut response, quic_port);
         }
 
@@ -443,7 +504,7 @@ pub(crate) fn plain_status_response(
 mod tests {
     use super::*;
     use crate::config::{
-        ChallengeConfig, DomainConfig, DomainLimits, DomainMode, DomainWafConfig, ErrorPageConfig,
+        ChallengeConfig, DomainConfig, DomainLimits, DomainMode, DomainWafConfig,
         OptimizationConfig, TlsCertConfig, UptimeMonitorConfig,
     };
     use tempfile::TempDir;
@@ -471,7 +532,7 @@ mod tests {
             optimization: OptimizationConfig::default(),
             uptime_monitor: UptimeMonitorConfig::default(),
             waf: DomainWafConfig::default(),
-            error_pages: ErrorPageConfig::DefaultTemplate,
+            error_pages: ErrorPageConfig::default(),
             challenge: ChallengeConfig::default(),
         });
         cfg.domains.push(DomainConfig {
@@ -491,7 +552,7 @@ mod tests {
             optimization: OptimizationConfig::default(),
             uptime_monitor: UptimeMonitorConfig::default(),
             waf: DomainWafConfig::default(),
-            error_pages: ErrorPageConfig::DefaultTemplate,
+            error_pages: ErrorPageConfig::default(),
             challenge: ChallengeConfig::default(),
         });
         engine.save_local(cfg).expect("save");

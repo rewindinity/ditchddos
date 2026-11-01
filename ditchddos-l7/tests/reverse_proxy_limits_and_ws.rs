@@ -93,7 +93,7 @@ fn make_proxy_domain(domain: &str, backend_url: String, limits: DomainLimits) ->
         optimization: OptimizationConfig::default(),
         uptime_monitor: UptimeMonitorConfig::default(),
         waf: DomainWafConfig::default(),
-        error_pages: ErrorPageConfig::DefaultTemplate,
+        error_pages: ErrorPageConfig::default(),
         challenge: ChallengeConfig::default(),
     }
 }

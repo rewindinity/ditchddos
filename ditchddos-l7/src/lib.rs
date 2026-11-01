@@ -2,18 +2,27 @@
 
 pub mod cli;
 pub mod config;
+pub mod error_pages;
+pub mod ipset;
 pub mod layout;
 pub mod optimization;
 pub mod proxy;
 pub mod server;
 pub mod static_host;
 pub mod tls;
+pub mod uptime;
+pub mod waf;
 
 use thiserror::Error;
 use tracing::info;
 
 pub use cli::{CliArgs, OperatingMode};
 pub use config::{ConfigEngine, ConfigError, DitchConfig};
+pub use error_pages::{ErrorPages, ErrorPagesReloadReport, RayId};
+pub use ipset::{
+    IpSetCategory, IpSetError, IpSetInfo, IpSetLookup, IpSetManager, IpSetReloadReport,
+    IpSetSnapshot,
+};
 pub use layout::{DirectoryLayout, LayoutError};
 pub use optimization::{
     CacheKey, CacheVariant, CachedResponse, ResponseCache, X_CACHE, client_accepts_gzip,
@@ -26,6 +35,11 @@ pub use proxy::{
 pub use server::{L7Server, L7ServerBuilder, ServerError};
 pub use static_host::{StaticFileServer, StaticHostError, detect_mime_type};
 pub use tls::{AcmeChallengeStore, AcmeError, AcmeManager, CertRegistry, Ja4Fingerprint, TlsError};
+pub use uptime::{BackendHealth, HealthTracker, UptimeFastPath};
+pub use waf::{
+    BanPreset, BanRequest, BanSink, NoopBanSink, WafConfigError, WafDecision, WafEngine,
+    WafRequest, WafRule, WafVerdict,
+};
 
 #[derive(Debug, Error)]
 pub enum BootstrapError {
@@ -34,6 +48,9 @@ pub enum BootstrapError {
 
     #[error(transparent)]
     Config(#[from] ConfigError),
+
+    #[error(transparent)]
+    IpSet(#[from] IpSetError),
 }
 
 #[derive(Debug, Clone)]
@@ -42,6 +59,8 @@ pub struct RuntimeContext {
     pub xdp_active: bool,
     pub layout: DirectoryLayout,
     pub config_engine: ConfigEngine,
+    pub ip_sets: IpSetManager,
+    pub error_pages: ErrorPages,
 }
 
 impl RuntimeContext {
@@ -69,6 +88,9 @@ impl RuntimeContext {
             );
         }
 
+        let ip_sets = IpSetManager::load_from_layout(&layout).await?;
+        let error_pages = ErrorPages::new(layout.templates_errors_dir());
+
         info!(
             ?mode,
             xdp_active,
@@ -82,6 +104,8 @@ impl RuntimeContext {
             xdp_active,
             layout,
             config_engine,
+            ip_sets,
+            error_pages,
         })
     }
 }
@@ -136,6 +160,53 @@ mod tests {
         assert!(matches!(
             err,
             BootstrapError::Layout(LayoutError::MissingBpfPinDir { .. })
+        ));
+    }
+
+    fn no_xdp_args(tmp: &TempDir) -> CliArgs {
+        CliArgs::try_parse_from([
+            "ditchddos",
+            "--no-xdp",
+            "--base-dir",
+            tmp.path().to_str().expect("utf8 path"),
+        ])
+        .expect("parse args")
+    }
+
+    #[tokio::test]
+    async fn bootstrap_loads_ip_sets_from_the_base_dir() {
+        let tmp = TempDir::new().expect("tempdir");
+        let layout = DirectoryLayout::new(tmp.path());
+        layout.ensure_directories().expect("dirs");
+        std::fs::write(layout.ipsets_geoip_dir().join("PL.cidr"), "192.0.2.0/24\n")
+            .expect("write set");
+
+        let ctx = RuntimeContext::bootstrap(&no_xdp_args(&tmp))
+            .await
+            .expect("bootstrap succeeds");
+
+        let ip = "192.0.2.1".parse().expect("ip");
+        assert_eq!(ctx.ip_sets.load().lookup(ip).country(), Some("PL"));
+    }
+
+    #[tokio::test]
+    async fn bootstrap_fails_rather_than_running_without_a_broken_ip_set() {
+        let tmp = TempDir::new().expect("tempdir");
+        let layout = DirectoryLayout::new(tmp.path());
+        layout.ensure_directories().expect("dirs");
+        std::fs::write(
+            layout.ipsets_malicious_dir().join("spamhaus.cidr"),
+            "<html>503</html>\n",
+        )
+        .expect("write set");
+
+        let err = RuntimeContext::bootstrap(&no_xdp_args(&tmp))
+            .await
+            .unwrap_err();
+
+        assert!(matches!(
+            err,
+            BootstrapError::IpSet(IpSetError::NoValidEntries { .. })
         ));
     }
 }

@@ -1,4 +1,5 @@
-use serde::{Deserialize, Serialize};
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -55,6 +56,8 @@ pub struct DitchConfig {
     pub telemetry: TelemetryConfig,
     pub cluster: ClusterConfig,
     pub xdp: XdpConfig,
+    /// Added to the built-in JA4 list for every domain, so new tool versions need no release.
+    pub ja4_tool_fingerprints: Vec<String>,
     pub domains: Vec<DomainConfig>,
 }
 
@@ -90,6 +93,7 @@ impl Default for DitchConfig {
             telemetry: TelemetryConfig::default(),
             cluster: ClusterConfig::default(),
             xdp: XdpConfig::default(),
+            ja4_tool_fingerprints: Vec::new(),
             domains: Vec::new(),
         }
     }
@@ -278,15 +282,67 @@ pub enum WafAction {
     Challenge,
 }
 
+/// Written as `"full-drop"` or `{ "action": "full-drop", "ban_secs": 86400 }`. Without `ban_secs`,
+/// a `full-drop` bans for the domain's `full_drop_ban_secs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(from = "RuleActionRepr", into = "RuleActionRepr")]
+pub struct RuleAction {
+    pub action: WafAction,
+    pub ban_secs: Option<u64>,
+}
+
+impl From<WafAction> for RuleAction {
+    fn from(action: WafAction) -> Self {
+        Self {
+            action,
+            ban_secs: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum RuleActionRepr {
+    Plain(WafAction),
+    Detailed {
+        action: WafAction,
+        ban_secs: Option<u64>,
+    },
+}
+
+impl From<RuleActionRepr> for RuleAction {
+    fn from(repr: RuleActionRepr) -> Self {
+        match repr {
+            RuleActionRepr::Plain(action) => action.into(),
+            RuleActionRepr::Detailed { action, ban_secs } => Self { action, ban_secs },
+        }
+    }
+}
+
+impl From<RuleAction> for RuleActionRepr {
+    fn from(rule: RuleAction) -> Self {
+        match rule.ban_secs {
+            None => Self::Plain(rule.action),
+            Some(_) => Self::Detailed {
+                action: rule.action,
+                ban_secs: rule.ban_secs,
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DomainWafConfig {
     pub ip_whitelist: Vec<String>,
     pub ip_blacklist: Vec<String>,
-    pub malicious_ipset_action: WafAction,
+    /// Applies to every malicious set that `malicious_rules` does not name, so `pass` here limits a
+    /// domain to the sets it lists.
+    pub malicious_ipset_action: RuleAction,
+    pub malicious_rules: HashMap<String, RuleAction>,
     pub full_drop_ban_secs: u64,
-    pub geoip_rules: HashMap<String, WafAction>,
-    pub geoip_default_action: WafAction,
+    pub geoip_rules: HashMap<String, RuleAction>,
+    pub geoip_default_action: RuleAction,
     pub anti_bot: AntiBotConfig,
     pub path_filter: PathFilterConfig,
     pub rate_limit: RateLimitConfig,
@@ -297,10 +353,11 @@ impl Default for DomainWafConfig {
         Self {
             ip_whitelist: Vec::new(),
             ip_blacklist: Vec::new(),
-            malicious_ipset_action: WafAction::FullDrop,
+            malicious_ipset_action: WafAction::FullDrop.into(),
+            malicious_rules: HashMap::new(),
             full_drop_ban_secs: 3600,
             geoip_rules: HashMap::new(),
-            geoip_default_action: WafAction::Pass,
+            geoip_default_action: WafAction::Pass.into(),
             anti_bot: AntiBotConfig::default(),
             path_filter: PathFilterConfig::default(),
             rate_limit: RateLimitConfig::default(),
@@ -311,23 +368,27 @@ impl Default for DomainWafConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AntiBotConfig {
-    pub crawlers_action: WafAction,
-    pub scanners_action: WafAction,
-    pub seo_action: WafAction,
-    pub ai_scrapers_action: WafAction,
-    pub cli_tools_action: WafAction,
-    pub ja4_mismatch_action: WafAction,
+    pub crawlers_action: RuleAction,
+    pub scanners_action: RuleAction,
+    pub seo_action: RuleAction,
+    pub ai_scrapers_action: RuleAction,
+    pub cli_tools_action: RuleAction,
+    pub ja4_mismatch_action: RuleAction,
+    /// Added to the built-in list and to [`DitchConfig::ja4_tool_fingerprints`]. Takes a full JA4 or
+    /// just `{b}_{c}`; either way the ALPN and SNI flags of section `a` are not compared.
+    pub ja4_tool_fingerprints: Vec<String>,
 }
 
 impl Default for AntiBotConfig {
     fn default() -> Self {
         Self {
-            crawlers_action: WafAction::Pass,
-            scanners_action: WafAction::FullDrop,
-            seo_action: WafAction::Drop,
-            ai_scrapers_action: WafAction::Drop,
-            cli_tools_action: WafAction::Challenge,
-            ja4_mismatch_action: WafAction::Drop,
+            crawlers_action: WafAction::Pass.into(),
+            scanners_action: WafAction::FullDrop.into(),
+            seo_action: WafAction::Drop.into(),
+            ai_scrapers_action: WafAction::Drop.into(),
+            cli_tools_action: WafAction::Challenge.into(),
+            ja4_mismatch_action: WafAction::Drop.into(),
+            ja4_tool_fingerprints: Vec::new(),
         }
     }
 }
@@ -347,14 +408,14 @@ pub struct CustomPathRule {
     pub pattern: String,
     #[serde(default)]
     pub allowed_sources: Vec<String>,
-    pub action: WafAction,
+    pub action: RuleAction,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PathFilterConfig {
     pub builtin_security_filters: bool,
-    pub builtin_action: WafAction,
+    pub builtin_action: RuleAction,
     pub custom_rules: Vec<CustomPathRule>,
 }
 
@@ -362,7 +423,7 @@ impl Default for PathFilterConfig {
     fn default() -> Self {
         Self {
             builtin_security_filters: true,
-            builtin_action: WafAction::FullDrop,
+            builtin_action: WafAction::FullDrop.into(),
             custom_rules: Vec::new(),
         }
     }
@@ -372,6 +433,19 @@ impl Default for PathFilterConfig {
 #[serde(default)]
 pub struct RateLimitConfig {
     pub enabled: bool,
+    pub window_secs: u64,
+    pub soft_limit_requests: u64,
+    pub soft_limit_action: WafAction,
+    pub hard_limit_requests: u64,
+    pub hard_limit_ban_secs: u64,
+    pub path_rules: Vec<PathRateLimitRule>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PathRateLimitRule {
+    pub id: String,
+    pub match_type: PathMatchType,
+    pub pattern: String,
     pub window_secs: u64,
     pub soft_limit_requests: u64,
     pub soft_limit_action: WafAction,
@@ -388,19 +462,49 @@ impl Default for RateLimitConfig {
             soft_limit_action: WafAction::Challenge,
             hard_limit_requests: 300,
             hard_limit_ban_secs: 3600,
+            path_rules: Vec::new(),
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum ErrorPageConfig {
     EmptyBody,
-    #[default]
-    DefaultTemplate,
+    DefaultTemplate {
+        #[serde(default)]
+        show_client_ip: bool,
+    },
+    /// Relative template paths resolve against `templates/errors/`. Placeholders: `{{status}}`,
+    /// `{{reason}}`, `{{description}}`, `{{ray_id}}`, `{{client_ip}}`.
     CustomHtml {
+        #[serde(deserialize_with = "deserialize_status_keys")]
         templates: HashMap<u16, PathBuf>,
     },
+}
+
+impl Default for ErrorPageConfig {
+    fn default() -> Self {
+        Self::DefaultTemplate {
+            show_client_ip: false,
+        }
+    }
+}
+
+/// A tagged enum buffers its content, which loses `serde_json`'s parsing of numeric map keys.
+fn deserialize_status_keys<'de, D>(deserializer: D) -> Result<HashMap<u16, PathBuf>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    HashMap::<String, PathBuf>::deserialize(deserializer)?
+        .into_iter()
+        .map(|(status, path)| match status.parse() {
+            Ok(code) => Ok((code, path)),
+            Err(_) => Err(D::Error::custom(format!(
+                "invalid HTTP status `{status}` in error page templates"
+            ))),
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -533,5 +637,145 @@ mod tests {
         assert!(matches_domain_pattern("*.example.com", "API.EXAMPLE.COM."));
         assert!(!matches_domain_pattern("*.example.com", "example.com"));
         assert!(!matches_domain_pattern("*.example.com", "a.b.example.com"));
+    }
+
+    fn parse_rule(json: &str) -> Result<RuleAction, serde_json::Error> {
+        serde_json::from_str(json)
+    }
+
+    #[test]
+    fn rule_actions_parse_from_either_form() {
+        assert_eq!(
+            parse_rule(r#""full-drop""#).expect("plain"),
+            RuleAction::from(WafAction::FullDrop)
+        );
+        assert_eq!(
+            parse_rule(r#"{ "action": "full-drop", "ban_secs": 86400 }"#).expect("detailed"),
+            RuleAction {
+                action: WafAction::FullDrop,
+                ban_secs: Some(86_400)
+            }
+        );
+        assert_eq!(
+            parse_rule(r#"{ "action": "drop" }"#).expect("no duration"),
+            RuleAction::from(WafAction::Drop)
+        );
+    }
+
+    #[test]
+    fn rule_actions_reject_typos_instead_of_dropping_a_ban_duration() {
+        for json in [
+            r#""ful-drop""#,
+            r#"{ "action": "full-drop", "ban_sec": 60 }"#,
+            r#"{ "ban_secs": 60 }"#,
+            r#"{ "action": "full-drop", "ban_secs": -1 }"#,
+        ] {
+            assert!(parse_rule(json).is_err(), "{json}");
+        }
+    }
+
+    #[test]
+    fn rule_actions_keep_the_short_form_when_saved_without_a_duration() {
+        let plain = RuleAction::from(WafAction::Challenge);
+        let detailed = RuleAction {
+            action: WafAction::FullDrop,
+            ban_secs: Some(60),
+        };
+
+        assert_eq!(
+            serde_json::to_string(&plain).expect("plain"),
+            r#""challenge""#
+        );
+        let saved = serde_json::to_string(&detailed).expect("detailed");
+        assert_eq!(parse_rule(&saved).expect("round trip"), detailed);
+    }
+
+    #[test]
+    fn existing_waf_configs_still_parse_and_keep_their_meaning() {
+        let waf: DomainWafConfig = serde_json::from_str(
+            r#"{
+                "malicious_ipset_action": "drop",
+                "geoip_rules": { "PL": "pass", "DK": "full-drop" },
+                "geoip_default_action": "challenge",
+                "anti_bot": { "scanners_action": "drop" },
+                "path_filter": {
+                    "builtin_action": "drop",
+                    "custom_rules": [{
+                        "id": "a", "match_type": "prefix", "pattern": "/a/*", "action": "drop"
+                    }]
+                }
+            }"#,
+        )
+        .expect("config written before rule durations existed");
+
+        assert_eq!(waf.malicious_ipset_action, WafAction::Drop.into());
+        assert!(waf.malicious_rules.is_empty());
+        assert_eq!(waf.geoip_rules["DK"], WafAction::FullDrop.into());
+        assert_eq!(
+            waf.path_filter.custom_rules[0].action,
+            WafAction::Drop.into()
+        );
+    }
+
+    fn parse_error_pages(json: &str) -> Result<ErrorPageConfig, serde_json::Error> {
+        serde_json::from_str(json)
+    }
+
+    #[test]
+    fn every_error_page_mode_parses_from_json() {
+        assert_eq!(
+            parse_error_pages(r#"{ "mode": "empty_body" }"#).expect("empty_body"),
+            ErrorPageConfig::EmptyBody
+        );
+        assert_eq!(
+            parse_error_pages(r#"{ "mode": "default_template" }"#).expect("default_template"),
+            ErrorPageConfig::default()
+        );
+        assert_eq!(
+            parse_error_pages(r#"{ "mode": "default_template", "show_client_ip": true }"#)
+                .expect("default_template with the IP"),
+            ErrorPageConfig::DefaultTemplate {
+                show_client_ip: true
+            }
+        );
+        assert_eq!(
+            parse_error_pages(
+                r#"{ "mode": "custom_html", "templates": { "403": "a.html", "429": "/b.html" } }"#
+            )
+            .expect("custom_html"),
+            ErrorPageConfig::CustomHtml {
+                templates: HashMap::from([
+                    (403, PathBuf::from("a.html")),
+                    (429, PathBuf::from("/b.html")),
+                ])
+            }
+        );
+    }
+
+    #[test]
+    fn error_page_modes_survive_a_config_save_and_load() {
+        for error_pages in [
+            ErrorPageConfig::EmptyBody,
+            ErrorPageConfig::DefaultTemplate {
+                show_client_ip: true,
+            },
+            ErrorPageConfig::CustomHtml {
+                templates: HashMap::from([(502, PathBuf::from("502.html"))]),
+            },
+        ] {
+            let saved = serde_json::to_string(&error_pages).expect("serialize");
+
+            assert_eq!(parse_error_pages(&saved).expect(&saved), error_pages);
+        }
+    }
+
+    #[test]
+    fn error_pages_with_a_bad_status_or_mode_are_rejected() {
+        let bad_key = parse_error_pages(r#"{ "mode": "custom_html", "templates": { "x": "a" } }"#)
+            .expect_err("non-numeric status");
+        assert!(bad_key.to_string().contains("invalid HTTP status `x`"));
+
+        assert!(parse_error_pages(r#"{ "mode": "custom_html" }"#).is_err());
+        assert!(parse_error_pages(r#"{ "mode": "nope" }"#).is_err());
     }
 }

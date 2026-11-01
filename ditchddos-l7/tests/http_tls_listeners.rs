@@ -63,7 +63,7 @@ fn make_domain_config(domain: &str, protocols: ProtocolConfig, tls: TlsCertConfi
         optimization: OptimizationConfig::default(),
         uptime_monitor: UptimeMonitorConfig::default(),
         waf: DomainWafConfig::default(),
-        error_pages: ErrorPageConfig::DefaultTemplate,
+        error_pages: ErrorPageConfig::default(),
         challenge: ChallengeConfig::default(),
     }
 }

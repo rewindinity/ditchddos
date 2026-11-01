@@ -2,8 +2,11 @@ pub mod body_limit;
 pub mod pool;
 pub mod websocket;
 
-use crate::config::DomainMode;
-use crate::server::handler::{ReqBody, RequestHandler, RespBody, plain_status_response};
+use crate::config::{DomainLimits, DomainMode};
+use crate::error_pages::{RayId, mark_rejected};
+use crate::server::handler::{
+    ReqBody, RequestHandler, RespBody, empty_response_body, plain_status_response,
+};
 use crate::server::metadata::RequestContext;
 use body_limit::{
     BodyAbortReason, BodyAbortSignal, ContentLengthVerdict, inspect_content_length,
@@ -11,9 +14,9 @@ use body_limit::{
 };
 use http::header::{
     CONNECTION, CONTENT_LENGTH, HOST, HeaderMap, HeaderName, HeaderValue, PROXY_AUTHENTICATE,
-    PROXY_AUTHORIZATION, TE, TRAILER, TRANSFER_ENCODING, UPGRADE,
+    PROXY_AUTHORIZATION, TE, TRAILER, TRANSFER_ENCODING, UPGRADE, USER_AGENT,
 };
-use http::{Method, Request, Response, StatusCode, Version};
+use http::{Method, Request, Response, StatusCode, Uri, Version};
 use http_body::Body;
 use http_body_util::{BodyExt, Full};
 use pool::{
@@ -27,6 +30,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
+use tracing::debug;
 use websocket::{WsConnectionTracker, handle_websocket_upgrade, is_websocket_upgrade};
 
 pub use body_limit::{
@@ -47,6 +51,7 @@ pub const X_REAL_IP: HeaderName = HeaderName::from_static("x-real-ip");
 pub const X_FORWARDED_PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto");
 pub const X_FORWARDED_HOST: HeaderName = HeaderName::from_static("x-forwarded-host");
 
+const PROBE_USER_AGENT: &str = "DitchDDoS-Healthcheck";
 const KEEP_ALIVE_HEADER: HeaderName = HeaderName::from_static("keep-alive");
 const PROXY_CONNECTION_HEADER: HeaderName = HeaderName::from_static("proxy-connection");
 
@@ -144,6 +149,14 @@ impl ReverseProxyBuilder {
             ws_tracker: WsConnectionTracker::new(),
         }
     }
+}
+
+pub(crate) struct BackendProbe {
+    pub(crate) path: String,
+    pub(crate) host: String,
+    pub(crate) client_ip: IpAddr,
+    pub(crate) client_encrypted: bool,
+    pub(crate) limits: DomainLimits,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -306,11 +319,8 @@ impl ReverseProxy {
                 if was_reused && replay_bytes.is_some() =>
             {
                 drop(conn);
-                let Some(fresh_parts) = retry_parts else {
-                    return plain_status_response(StatusCode::BAD_GATEWAY, "Bad Gateway\n");
-                };
-                let Some(bytes) = replay_bytes else {
-                    return plain_status_response(StatusCode::BAD_GATEWAY, "Bad Gateway\n");
+                let (Some(fresh_parts), Some(bytes)) = (retry_parts, replay_bytes) else {
+                    return bad_gateway_response();
                 };
                 let mut fresh_conn = match self
                     .pool
@@ -360,6 +370,56 @@ impl ReverseProxy {
         let resp_body =
             wrap_upstream_response_body(incoming, active_conn, allow_keepalive, read_timeout);
         Response::from_parts(resp_parts, resp_body)
+    }
+
+    /// Always dials a new connection. A pooled socket the backend has already closed would report a
+    /// false outage, and a working one would hide that the backend stopped accepting connections.
+    pub(crate) async fn probe_backend(
+        &self,
+        backend_url: &str,
+        probe: &BackendProbe,
+    ) -> Result<StatusCode, ProxyError> {
+        let target = ParsedBackendTarget::parse(backend_url)?;
+        let path: Uri = format!("/{}", probe.path.trim_start_matches('/'))
+            .parse()
+            .map_err(|source| ProxyError::InvalidTargetUri { source })?;
+
+        let mut req = Request::new(empty_response_body());
+        *req.uri_mut() = target.build_origin_form_uri(&path)?;
+        let headers = req.headers_mut();
+        if let Ok(host) = HeaderValue::from_str(&probe.host) {
+            headers.insert(HOST, host);
+        }
+        headers.insert(USER_AGENT, HeaderValue::from_static(PROBE_USER_AGENT));
+        apply_forwarding_headers(
+            headers,
+            None,
+            probe.client_ip,
+            probe.client_encrypted,
+            &probe.host,
+        );
+
+        let limits = &probe.limits;
+        let mut conn = self
+            .pool
+            .connect_fresh_http1(&target.origin, duration_from_ms(limits.connect_timeout_ms))
+            .await?;
+
+        let sent = send_with_deadlines(
+            &mut conn,
+            req,
+            limits.read_timeout_ms,
+            limits.write_timeout_ms,
+            duration_from_ms(limits.read_timeout_ms),
+            None,
+        )
+        .await;
+
+        match sent {
+            Ok(resp) => Ok(resp.status()),
+            Err(SendOutcomeError::Proxy(err)) => Err(err),
+            Err(SendOutcomeError::BodyAborted(_)) => Err(ProxyError::WriteTimeout),
+        }
     }
 }
 
@@ -631,8 +691,15 @@ fn abort_reason_response(reason: BodyAbortReason, req_version: Version) -> Respo
     }
 }
 
+fn bad_gateway_response() -> Response<RespBody> {
+    mark_rejected(
+        plain_status_response(StatusCode::BAD_GATEWAY, "Bad Gateway\n"),
+        RayId::generate(),
+    )
+}
+
 pub(crate) fn map_proxy_error_response(err: &ProxyError) -> Response<RespBody> {
-    match err {
+    let resp = match err {
         ProxyError::ConnectTimeout | ProxyError::ReadTimeout | ProxyError::WriteTimeout => {
             plain_status_response(StatusCode::GATEWAY_TIMEOUT, "Gateway Timeout\n")
         }
@@ -646,7 +713,11 @@ pub(crate) fn map_proxy_error_response(err: &ProxyError) -> Response<RespBody> {
         | ProxyError::UpstreamHttp(_) => {
             plain_status_response(StatusCode::BAD_GATEWAY, "Bad Gateway\n")
         }
-    }
+    };
+
+    let ray_id = RayId::generate();
+    debug!(%ray_id, %err, "Backend request failed");
+    mark_rejected(resp, ray_id)
 }
 
 const fn duration_from_ms(ms: u64) -> Option<Duration> {
@@ -660,7 +731,6 @@ const fn duration_from_ms(ms: u64) -> Option<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::server::handler::empty_response_body;
 
     #[test]
     fn connection_nominated_xff_smuggling_is_neutralized() {
