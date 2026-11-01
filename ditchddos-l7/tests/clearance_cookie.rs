@@ -285,9 +285,21 @@ impl Reply {
         assert_eq!(self.body, PAGE);
     }
 
+    fn is_challenge_page(&self) -> bool {
+        let needle: &[u8] = b"name=\"challenge_salt\"";
+        self.body
+            .windows(needle.len())
+            .any(|window| window == needle)
+    }
+
     fn assert_challenged(&self) {
         assert_eq!(self.status, StatusCode::FORBIDDEN, "{self:?}");
-        assert_eq!(self.body, "Challenge required\n");
+        assert!(self.is_challenge_page(), "{self:?}");
+    }
+
+    fn assert_rejected(&self) {
+        assert_eq!(self.status, StatusCode::FORBIDDEN, "{self:?}");
+        assert!(!self.is_challenge_page(), "{self:?}");
     }
 
     fn cookie_pair(&self) -> String {
@@ -577,10 +589,11 @@ async fn nothing_is_issued_or_accepted_under_the_shipped_placeholder_secret() {
     let reply = client.get(&edge, SOLVE_PATH, None).await;
 
     assert!(reply.set_cookie.is_none());
-    client
+    let refused = client
         .get(&edge, "/", Some("__ditch_clearance=4102444800.00"))
-        .await
-        .assert_challenged();
+        .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN);
+    assert_eq!(refused.body, "Challenge required\n");
 }
 
 #[tokio::test]
@@ -604,7 +617,9 @@ async fn plain_http_requests_cannot_use_a_clearance() {
         .await
         .expect("send");
 
-    into_reply(resp).await.assert_challenged();
+    let reply = into_reply(resp).await;
+    assert_eq!(reply.status, StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(backend.hits(), 0);
 }
 
 #[tokio::test]
@@ -739,7 +754,9 @@ async fn a_clearance_is_bound_to_the_transport_it_was_earned_on() {
         h3_get(&edge, &browser_tls(&edge.root, b"h3"), "/", Some(&cookie)).await;
 
     assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(body, b"Challenge required\n");
+    assert_eq!(backend.hits(), 0);
+    let page = String::from_utf8(body).expect("utf8");
+    assert!(page.contains("name=\"challenge_salt\""), "{page}");
 }
 
 #[tokio::test]
@@ -821,10 +838,11 @@ async fn a_settled_malicious_challenge_does_not_hide_the_geoip_rules() {
     let cookie = client.solve(&edge).await;
 
     client.get(&edge, "/", None).await.assert_challenged();
-    let reply = client.get(&edge, "/", Some(&cookie)).await;
+    client
+        .get(&edge, "/", Some(&cookie))
+        .await
+        .assert_rejected();
 
-    assert_eq!(reply.status, StatusCode::FORBIDDEN);
-    assert_ne!(reply.body, "Challenge required\n");
     assert_eq!(backend.hits(), 0);
 }
 
@@ -850,10 +868,10 @@ async fn a_settled_bot_challenge_does_not_hide_the_ja4_mismatch_rule() {
     let (ja4, _) = fingerprints(&client.get(&edge, FINGERPRINT_PATH, None).await);
     edge.update_config(|config| config.ja4_tool_fingerprints.push(ja4));
 
-    let reply = client.get(&edge, "/", Some(&cookie)).await;
-
-    assert_eq!(reply.status, StatusCode::FORBIDDEN);
-    assert_ne!(reply.body, "Challenge required\n");
+    client
+        .get(&edge, "/", Some(&cookie))
+        .await
+        .assert_rejected();
 }
 
 #[tokio::test]
@@ -876,10 +894,10 @@ async fn a_settled_builtin_path_challenge_does_not_hide_the_custom_rules() {
         .get(&edge, "/admin/.env", None)
         .await
         .assert_challenged();
-    let reply = client.get(&edge, "/admin/.env", Some(&cookie)).await;
-
-    assert_eq!(reply.status, StatusCode::FORBIDDEN);
-    assert_ne!(reply.body, "Challenge required\n");
+    client
+        .get(&edge, "/admin/.env", Some(&cookie))
+        .await
+        .assert_rejected();
     client
         .get(&edge, "/.env", Some(&cookie))
         .await

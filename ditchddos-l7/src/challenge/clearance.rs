@@ -5,12 +5,13 @@ use ring::hmac;
 use std::cell::OnceCell;
 use std::fmt::Write as _;
 use std::net::IpAddr;
+use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const CLEARANCE_COOKIE: &str = "__ditch_clearance";
 
 /// Keeps a clearance signature from ever verifying as another token signed with the server key.
-const SIGNING_CONTEXT: &[u8] = b"ditchddos-clearance-v1\0";
+pub(super) const SIGNING_CONTEXT: &[u8] = b"ditchddos-clearance-v1\0";
 const SIGNATURE_BYTES: usize = 32;
 
 #[must_use]
@@ -45,16 +46,16 @@ impl<'a> ClientBinding<'a> {
 
     /// Length prefixes stop bytes moving between adjacent fields from producing the same message,
     /// as a plain concatenation would allow.
-    fn signed_message(&self, expires_at: u64) -> Vec<u8> {
+    fn signed_message(&self, context: &[u8], trailer: &[u8]) -> Vec<u8> {
         let fields = [
             self.domain.as_bytes(),
             self.user_agent,
             self.tls_stack.as_bytes(),
         ];
         let fields_len: usize = fields.iter().map(|field| field.len() + 8).sum();
-        let mut message = Vec::with_capacity(SIGNING_CONTEXT.len() + 17 + fields_len + 8);
+        let mut message = Vec::with_capacity(context.len() + 17 + fields_len + trailer.len());
 
-        message.extend_from_slice(SIGNING_CONTEXT);
+        message.extend_from_slice(context);
         match self.ip {
             IpAddr::V4(ip) => {
                 message.push(4);
@@ -69,7 +70,7 @@ impl<'a> ClientBinding<'a> {
             message.extend_from_slice(&(field.len() as u64).to_be_bytes());
             message.extend_from_slice(field);
         }
-        message.extend_from_slice(&expires_at.to_be_bytes());
+        message.extend_from_slice(trailer);
         message
     }
 }
@@ -90,15 +91,37 @@ impl ClearanceKey {
         })
     }
 
+    pub(super) fn sign(
+        &self,
+        context: &[u8],
+        binding: &ClientBinding<'_>,
+        trailer: &[u8],
+    ) -> hmac::Tag {
+        hmac::sign(&self.0, &binding.signed_message(context, trailer))
+    }
+
+    pub(super) fn signature_matches(
+        &self,
+        context: &[u8],
+        binding: &ClientBinding<'_>,
+        trailer: &[u8],
+        signature: &[u8],
+    ) -> bool {
+        hmac::verify(
+            &self.0,
+            &binding.signed_message(context, trailer),
+            signature,
+        )
+        .is_ok()
+    }
+
     #[must_use]
     pub fn mint(&self, binding: &ClientBinding<'_>, expires_at: u64) -> String {
-        let tag = hmac::sign(&self.0, &binding.signed_message(expires_at));
+        let tag = self.sign(SIGNING_CONTEXT, binding, &expires_at.to_be_bytes());
 
         let mut cookie = String::with_capacity(20 + 1 + SIGNATURE_BYTES * 2);
         let _ = write!(cookie, "{expires_at}.");
-        for byte in tag.as_ref() {
-            let _ = write!(cookie, "{byte:02x}");
-        }
+        push_hex(&mut cookie, tag.as_ref());
         cookie
     }
 
@@ -108,17 +131,22 @@ impl ClearanceKey {
         let Some((expires_at, signature)) = cookie.split_once('.') else {
             return false;
         };
-        let Some(expires_at) = parse_timestamp(expires_at) else {
+        let Some(expires_at) = parse_digits::<u64>(expires_at) else {
             return false;
         };
         if expires_at <= now {
             return false;
         }
-        let Some(signature) = decode_signature(signature) else {
+        let Some(signature) = decode_hex::<SIGNATURE_BYTES>(signature) else {
             return false;
         };
 
-        hmac::verify(&self.0, &binding.signed_message(expires_at), &signature).is_ok()
+        self.signature_matches(
+            SIGNING_CONTEXT,
+            binding,
+            &expires_at.to_be_bytes(),
+            &signature,
+        )
     }
 
     #[must_use]
@@ -166,8 +194,8 @@ pub fn clearance_cookie(headers: &HeaderMap) -> Option<&str> {
         })
 }
 
-/// `u64::from_str` also accepts a leading `+`.
-fn parse_timestamp(digits: &str) -> Option<u64> {
+/// The integer `FromStr` implementations also accept a leading `+`.
+pub(super) fn parse_digits<T: FromStr>(digits: &str) -> Option<T> {
     digits
         .bytes()
         .all(|byte| byte.is_ascii_digit())
@@ -175,17 +203,23 @@ fn parse_timestamp(digits: &str) -> Option<u64> {
         .flatten()
 }
 
-fn decode_signature(hex: &str) -> Option<[u8; SIGNATURE_BYTES]> {
+pub(super) fn push_hex(out: &mut String, bytes: &[u8]) {
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
+    }
+}
+
+pub(super) fn decode_hex<const N: usize>(hex: &str) -> Option<[u8; N]> {
     let hex = hex.as_bytes();
-    if hex.len() != SIGNATURE_BYTES * 2 {
+    if hex.len() != N * 2 {
         return None;
     }
 
-    let mut signature = [0; SIGNATURE_BYTES];
-    for (byte, [high, low]) in signature.iter_mut().zip(hex.as_chunks().0) {
+    let mut decoded = [0; N];
+    for (byte, [high, low]) in decoded.iter_mut().zip(hex.as_chunks().0) {
         *byte = (hex_value(*high)? << 4) | hex_value(*low)?;
     }
-    Some(signature)
+    Some(decoded)
 }
 
 const fn hex_value(digit: u8) -> Option<u8> {
@@ -210,6 +244,15 @@ impl<'a> ClearanceCheck<'a> {
         Self {
             key,
             cleared: OnceCell::new(),
+        }
+    }
+
+    /// For a request that needs no clearance to go where it is going.
+    #[must_use]
+    pub fn waived() -> Self {
+        Self {
+            key: None,
+            cleared: OnceCell::from(true),
         }
     }
 
@@ -379,7 +422,10 @@ mod tests {
             ..binding()
         };
 
-        assert_ne!(v4.signed_message(EXPIRES), v6.signed_message(EXPIRES));
+        assert_ne!(
+            v4.signed_message(SIGNING_CONTEXT, &[]),
+            v6.signed_message(SIGNING_CONTEXT, &[])
+        );
     }
 
     #[test]
@@ -607,5 +653,6 @@ mod tests {
             "first answer is kept"
         );
         assert!(!ClearanceCheck::default().passes(&headers, &ctx));
+        assert!(ClearanceCheck::waived().passes(&HeaderMap::new(), &ctx));
     }
 }

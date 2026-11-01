@@ -28,6 +28,7 @@ const EXT_SERVER_NAME: u16 = 0x0000;
 const EXT_SIGNATURE_ALGORITHMS: u16 = 0x000d;
 const EXT_ALPN: u16 = 0x0010;
 const EXT_PADDING: u16 = 0x0015;
+const EXT_SESSION_TICKET: u16 = 0x0023;
 const EXT_PRE_SHARED_KEY: u16 = 0x0029;
 const EXT_EARLY_DATA: u16 = 0x002a;
 const EXT_SUPPORTED_VERSIONS: u16 = 0x002b;
@@ -97,9 +98,9 @@ impl Ja4Fingerprint {
         self.value.split('_').nth(2)
     }
 
-    /// `{b}_{c}` with `c` hashed without the extensions that depend on session state. A resuming
-    /// browser adds `pre_shared_key`, which changes `a` and `c`, so only this value stays the same
-    /// across all of one client's connections on a transport.
+    /// `{b}_{c}` with `c` hashed without the extensions that depend on session state, so that it
+    /// stays the same across a client's connections on one transport. A resuming browser adds
+    /// `pre_shared_key`, and Firefox also drops `session_ticket`, which leaves the count unchanged.
     #[must_use]
     pub fn client_stack(&self) -> &str {
         &self.client_stack
@@ -222,8 +223,12 @@ impl ParsedClientHello {
 
         let ja4_c = hash_extensions(&filtered_extensions, &non_grease_sig_algs);
 
-        filtered_extensions
-            .retain(|ext| !matches!(*ext, EXT_PADDING | EXT_PRE_SHARED_KEY | EXT_EARLY_DATA));
+        filtered_extensions.retain(|ext| {
+            !matches!(
+                *ext,
+                EXT_PADDING | EXT_SESSION_TICKET | EXT_PRE_SHARED_KEY | EXT_EARLY_DATA
+            )
+        });
         let stable_c = hash_extensions(&filtered_extensions, &non_grease_sig_algs);
 
         Ja4Fingerprint {
@@ -914,7 +919,12 @@ mod tests {
     fn the_client_stack_ignores_extensions_that_depend_on_session_state() {
         let fresh = canonical_hello();
 
-        for extension in [EXT_PRE_SHARED_KEY, EXT_EARLY_DATA, EXT_PADDING] {
+        for extension in [
+            EXT_PRE_SHARED_KEY,
+            EXT_EARLY_DATA,
+            EXT_PADDING,
+            EXT_SESSION_TICKET,
+        ] {
             let mut resumed = fresh.clone();
             resumed.extensions.push(extension);
 
@@ -925,6 +935,45 @@ mod tests {
 
             assert_ne!(before.as_str(), after.as_str());
             assert_eq!(before.client_stack(), after.client_stack());
+        }
+    }
+
+    #[test]
+    fn browsers_keep_their_client_stack_when_they_resume() {
+        const CHROMIUM: &[u16] = &[
+            0x0000, 0x0005, 0x000a, 0x000b, 0x000d, 0x0010, 0x0012, 0x0017, 0x001b, 0x0023, 0x002b,
+            0x002d, 0x0033, 0x44cd, 0xca34, 0xfe0d, 0xff01,
+        ];
+        const FIREFOX: &[u16] = &[
+            0x0000, 0x0005, 0x000a, 0x000b, 0x000d, 0x0010, 0x0012, 0x0017, 0x001b, 0x001c, 0x0022,
+            0x0023, 0x002b, 0x002d, 0x0033, 0xfe0d, 0xff01,
+        ];
+        let hello_with = |extensions: Vec<u16>| ParsedClientHello {
+            extensions,
+            ..canonical_hello()
+        };
+
+        let chromium_resumed = [CHROMIUM, &[EXT_PRE_SHARED_KEY]].concat();
+        let firefox_resumed: Vec<u16> = FIREFOX
+            .iter()
+            .map(|&ext| {
+                if ext == EXT_SESSION_TICKET {
+                    EXT_PRE_SHARED_KEY
+                } else {
+                    ext
+                }
+            })
+            .collect();
+
+        for (fresh, resumed) in [
+            (CHROMIUM.to_vec(), chromium_resumed),
+            (FIREFOX.to_vec(), firefox_resumed),
+        ] {
+            let fresh = hello_with(fresh).compute_ja4(Ja4Transport::Tcp);
+            let resumed = hello_with(resumed).compute_ja4(Ja4Transport::Tcp);
+
+            assert_ne!(fresh.as_str(), resumed.as_str());
+            assert_eq!(fresh.client_stack(), resumed.client_stack());
         }
     }
 

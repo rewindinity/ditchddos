@@ -581,6 +581,7 @@ dependencies = [
  "ip_network",
  "ip_network_table",
  "moka",
+ "percent-encoding",
  "quinn",
  "quinn-proto",
  "rcgen",

@@ -1,3 +1,4 @@
+use crate::challenge::VERIFY_POW_PATH;
 use crate::config::{
     ConfigEngine, DitchConfig, DomainMode, ErrorPageConfig, ProtocolConfig, matches_domain_pattern,
     normalize_domain,
@@ -217,6 +218,10 @@ impl DefaultL7Handler {
         // Ahead of the cache as well as the backend, so a cached page cannot outrun a rule.
         if let Some(response) = self.waf.enforce(&req, &ctx) {
             return response;
+        }
+
+        if req.uri().path() == VERIFY_POW_PATH {
+            return self.waf.verify_pow(req, &ctx).await;
         }
 
         let proxied = ctx

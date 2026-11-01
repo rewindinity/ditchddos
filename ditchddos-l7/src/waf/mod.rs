@@ -5,14 +5,14 @@ mod policy;
 mod rate_limit;
 mod verdict;
 
-use crate::challenge::{ClearanceCheck, unix_now};
+use crate::challenge::{ClearanceCheck, VERIFY_POW_PATH, challenge_response, unix_now, verify_pow};
 use crate::config::DitchConfig;
 use crate::error_pages::{RayId, mark_rejected};
 use crate::ipset::{IpSetLookup, IpSetManager};
 use crate::proxy::early_rejection_response;
-use crate::server::handler::{ReqBody, RespBody, empty_response_body, plain_status_response};
+use crate::server::handler::{ReqBody, RespBody, empty_response_body};
 use crate::server::metadata::RequestContext;
-use http::header::{CACHE_CONTROL, HeaderValue};
+use http::header::HeaderValue;
 use http::{Method, Request, Response, StatusCode};
 use std::fmt;
 use std::net::IpAddr;
@@ -182,6 +182,15 @@ impl WafEngine {
             .issue(req.headers(), ctx, unix_now())
     }
 
+    pub(crate) async fn verify_pow(
+        &self,
+        req: Request<ReqBody>,
+        ctx: &RequestContext,
+    ) -> Response<RespBody> {
+        let compiled = self.policies.for_config(ctx.config_arc());
+        verify_pow(compiled.clearance(), req, ctx).await
+    }
+
     pub(crate) fn enforce(
         &self,
         req: &Request<ReqBody>,
@@ -202,7 +211,13 @@ impl WafEngine {
             ip_sets: ip_sets.as_ref().map(|sets| sets.lookup(client_ip)),
             policy: ctx.domain_index().and_then(|index| compiled.domain(index)),
             path: RequestPath::parse(req.uri()),
-            clearance: ClearanceCheck::new(compiled.clearance()),
+            clearance: if req.uri().path() == VERIFY_POW_PATH {
+                // Clients under challenge must reach it. It ends in the handler and never at the
+                // backend, and every drop and rate limit still applies on the way.
+                ClearanceCheck::waived()
+            } else {
+                ClearanceCheck::new(compiled.clearance())
+            },
         })?;
 
         let ray_id = RayId::generate();
@@ -232,7 +247,10 @@ impl WafEngine {
                 }
                 Some(rejection_response(status, req, ray_id))
             }
-            WafVerdict::Challenge => Some(challenge_response(req)),
+            WafVerdict::Challenge => Some(without_body_for_head(
+                challenge_response(compiled.clearance(), req, ctx),
+                req,
+            )),
         }
     }
 }
@@ -247,16 +265,8 @@ fn rejection_response(
     without_body_for_head(mark_rejected(resp, ray_id), req)
 }
 
-/// Placeholder until the Stage 3 challenge pages exist.
-fn challenge_response(req: &Request<ReqBody>) -> Response<RespBody> {
-    let mut resp = plain_status_response(StatusCode::FORBIDDEN, "Challenge required\n");
-    resp.headers_mut()
-        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    without_body_for_head(resp, req)
-}
-
 /// Only hyper's HTTP/1 path drops a HEAD body. HTTP/3 sends it, and HTTP/2 clients reset the stream.
-fn without_body_for_head(
+pub(crate) fn without_body_for_head(
     mut resp: Response<RespBody>,
     req: &Request<ReqBody>,
 ) -> Response<RespBody> {
@@ -272,7 +282,7 @@ mod tests {
     use crate::config::{DitchConfig, WafAction};
     use crate::server::metadata::ConnectionMetadata;
     use http::Version;
-    use http::header::CONNECTION;
+    use http::header::{CACHE_CONTROL, CONNECTION};
     use http_body_util::BodyExt;
     use std::net::SocketAddr;
     use std::sync::Mutex;
