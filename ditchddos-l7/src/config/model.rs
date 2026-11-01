@@ -1,6 +1,45 @@
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::PathBuf;
+
+#[must_use]
+pub fn normalize_domain(input: &str) -> Cow<'_, str> {
+    let trimmed = input.trim().trim_end_matches('.');
+    if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(trimmed.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(trimmed)
+    }
+}
+
+/// Matches exact domains or RFC 6125 single-label wildcards (`*.example.com`).
+#[must_use]
+pub fn matches_domain_pattern(pattern: &str, host: &str) -> bool {
+    let pat = normalize_domain(pattern);
+    let candidate = normalize_domain(host);
+
+    if pat.is_empty() || candidate.is_empty() {
+        return false;
+    }
+
+    if pat == candidate {
+        return true;
+    }
+
+    if let Some(suffix) = pat.strip_prefix("*.") {
+        if suffix.is_empty() || candidate.len() <= suffix.len() + 1 {
+            return false;
+        }
+        let split_idx = candidate.len() - suffix.len() - 1;
+        if candidate.as_bytes()[split_idx] == b'.' && &candidate[split_idx + 1..] == suffix {
+            let label = &candidate[..split_idx];
+            return !label.is_empty() && !label.contains('.');
+        }
+    }
+
+    false
+}
 
 /// Root DitchDDoS configuration loaded from `config.json` or PostgreSQL.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -17,6 +56,27 @@ pub struct DitchConfig {
     pub cluster: ClusterConfig,
     pub xdp: XdpConfig,
     pub domains: Vec<DomainConfig>,
+}
+
+impl DitchConfig {
+    /// Prefers exact domain matches over wildcard patterns.
+    #[must_use]
+    pub fn find_domain(&self, host: &str) -> Option<&DomainConfig> {
+        let canonical = normalize_domain(host);
+        if canonical.is_empty() {
+            return None;
+        }
+
+        self.domains
+            .iter()
+            .find(|d| normalize_domain(&d.domain) == canonical)
+            .or_else(|| {
+                self.domains.iter().find(|d| {
+                    d.domain.trim().starts_with("*.")
+                        && matches_domain_pattern(&d.domain, &canonical)
+                })
+            })
+    }
 }
 
 impl Default for DitchConfig {
@@ -447,5 +507,31 @@ impl Default for XdpConfig {
             xdp_geoblock_sets: Vec::new(),
             xdp_malicious_sets: Vec::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_domain_borrows_canonical_and_lowercases_uppercase() {
+        let borrowed = normalize_domain("example.com");
+        assert!(matches!(borrowed, Cow::Borrowed("example.com")));
+
+        let trailing_dot = normalize_domain("example.com.");
+        assert!(matches!(trailing_dot, Cow::Borrowed("example.com")));
+
+        let owned = normalize_domain("Sub.Example.COM.");
+        assert!(matches!(owned, Cow::Owned(_)));
+        assert_eq!(owned, "sub.example.com");
+    }
+
+    #[test]
+    fn wildcard_domain_matching_enforces_single_label_rfc6125() {
+        assert!(matches_domain_pattern("*.example.com", "api.example.com"));
+        assert!(matches_domain_pattern("*.example.com", "API.EXAMPLE.COM."));
+        assert!(!matches_domain_pattern("*.example.com", "example.com"));
+        assert!(!matches_domain_pattern("*.example.com", "a.b.example.com"));
     }
 }

@@ -3,6 +3,11 @@
 pub mod cli;
 pub mod config;
 pub mod layout;
+pub mod optimization;
+pub mod proxy;
+pub mod server;
+pub mod static_host;
+pub mod tls;
 
 use thiserror::Error;
 use tracing::info;
@@ -10,6 +15,17 @@ use tracing::info;
 pub use cli::{CliArgs, OperatingMode};
 pub use config::{ConfigEngine, ConfigError, DitchConfig};
 pub use layout::{DirectoryLayout, LayoutError};
+pub use optimization::{
+    CacheKey, CacheVariant, CachedResponse, ResponseCache, X_CACHE, client_accepts_gzip,
+    is_compressible_content_type,
+};
+pub use proxy::{
+    ActiveWsGuard, ActiveWsTracker, BackendOrigin, BackendPool, BackendScheme, ProxyError,
+    ReverseProxy, ReverseProxyBuilder, WebSocketFrameViolation, WsFrameInspector,
+};
+pub use server::{L7Server, L7ServerBuilder, ServerError};
+pub use static_host::{StaticFileServer, StaticHostError, detect_mime_type};
+pub use tls::{AcmeChallengeStore, AcmeError, AcmeManager, CertRegistry, Ja4Fingerprint, TlsError};
 
 #[derive(Debug, Error)]
 pub enum BootstrapError {

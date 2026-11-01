@@ -1,0 +1,416 @@
+pub mod handler;
+pub mod metadata;
+mod quic;
+mod tcp;
+
+use crate::RuntimeContext;
+use crate::config::ConfigEngine;
+use crate::optimization::ResponseCache;
+use crate::proxy::ReverseProxy;
+use crate::tls::{AcmeChallengeStore, AcmeManager, CertRegistry, TlsError, TlsPolicyMatrix};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+use thiserror::Error;
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use tracing::info;
+
+pub use handler::{
+    BodyError, DefaultL7Handler, FnRequestHandler, ReqBody, RequestHandler, RespBody,
+    empty_response_body, full_response_body,
+};
+pub use metadata::{ConnectionMetadata, RequestContext, TransportSecurity};
+
+pub const DEFAULT_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Error)]
+pub enum ServerError {
+    #[error("invalid socket bind address `{address}`: {source}")]
+    InvalidBindAddress {
+        address: String,
+        #[source]
+        source: std::net::AddrParseError,
+    },
+
+    #[error("failed to bind TCP listener on `{addr}`: {source}")]
+    BindTcp {
+        addr: SocketAddr,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("failed to bind UDP QUIC listener on `{addr}`: {source}")]
+    BindUdp {
+        addr: SocketAddr,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error(transparent)]
+    Tls(#[from] TlsError),
+}
+
+pub struct L7ServerBuilder {
+    config_engine: ConfigEngine,
+    cert_registry: Option<Arc<CertRegistry>>,
+    acme_challenges: Option<Arc<AcmeChallengeStore>>,
+    acme_manager: Option<Arc<AcmeManager>>,
+    reverse_proxy: Option<ReverseProxy>,
+    response_cache: Option<ResponseCache>,
+    custom_handler: Option<Arc<dyn RequestHandler>>,
+    handshake_timeout: Duration,
+    http_bind_override: Option<SocketAddr>,
+    https_bind_override: Option<SocketAddr>,
+}
+
+impl L7ServerBuilder {
+    #[must_use]
+    pub fn new(config_engine: ConfigEngine) -> Self {
+        Self {
+            config_engine,
+            cert_registry: None,
+            acme_challenges: None,
+            acme_manager: None,
+            reverse_proxy: None,
+            response_cache: None,
+            custom_handler: None,
+            handshake_timeout: DEFAULT_TLS_HANDSHAKE_TIMEOUT,
+            http_bind_override: None,
+            https_bind_override: None,
+        }
+    }
+
+    pub fn from_runtime(runtime: &RuntimeContext) -> Result<Self, ServerError> {
+        let cfg = runtime.config_engine.load();
+        let registry = Arc::new(CertRegistry::from_config_and_layout(&cfg, &runtime.layout)?);
+        let cache = ResponseCache::new(cfg.global_cache_max_bytes);
+        drop(cfg);
+
+        let challenges = Arc::new(AcmeChallengeStore::new());
+        let acme_manager = Arc::new(
+            AcmeManager::builder(
+                runtime.config_engine.clone(),
+                runtime.layout.clone(),
+                Arc::clone(&registry),
+                Arc::clone(&challenges),
+            )
+            .build(),
+        );
+
+        Ok(Self::new(runtime.config_engine.clone())
+            .cert_registry(registry)
+            .acme_challenges(challenges)
+            .acme_manager(acme_manager)
+            .response_cache(cache))
+    }
+
+    #[must_use]
+    pub fn cert_registry(mut self, registry: Arc<CertRegistry>) -> Self {
+        self.cert_registry = Some(registry);
+        self
+    }
+
+    #[must_use]
+    pub fn acme_challenges(mut self, store: Arc<AcmeChallengeStore>) -> Self {
+        self.acme_challenges = Some(store);
+        self
+    }
+
+    #[must_use]
+    pub fn acme_manager(mut self, manager: Arc<AcmeManager>) -> Self {
+        if self.cert_registry.is_none() {
+            self.cert_registry = Some(Arc::clone(manager.cert_registry()));
+        }
+        if self.acme_challenges.is_none() {
+            self.acme_challenges = Some(Arc::clone(manager.challenge_store()));
+        }
+        self.acme_manager = Some(manager);
+        self
+    }
+
+    #[must_use]
+    pub fn reverse_proxy(mut self, proxy: ReverseProxy) -> Self {
+        self.reverse_proxy = Some(proxy);
+        self
+    }
+
+    #[must_use]
+    pub fn response_cache(mut self, cache: ResponseCache) -> Self {
+        self.response_cache = Some(cache);
+        self
+    }
+
+    #[must_use]
+    pub fn handler<H: RequestHandler>(mut self, handler: H) -> Self {
+        self.custom_handler = Some(Arc::new(handler));
+        self
+    }
+
+    #[must_use]
+    pub fn shared_handler(mut self, handler: Arc<dyn RequestHandler>) -> Self {
+        self.custom_handler = Some(handler);
+        self
+    }
+
+    #[must_use]
+    pub const fn handshake_timeout(mut self, timeout: Duration) -> Self {
+        self.handshake_timeout = timeout;
+        self
+    }
+
+    #[must_use]
+    pub const fn http_bind(mut self, addr: SocketAddr) -> Self {
+        self.http_bind_override = Some(addr);
+        self
+    }
+
+    #[must_use]
+    pub const fn https_bind(mut self, addr: SocketAddr) -> Self {
+        self.https_bind_override = Some(addr);
+        self
+    }
+
+    pub async fn bind_and_spawn(self) -> Result<L7Server, ServerError> {
+        let cert_registry = self
+            .cert_registry
+            .unwrap_or_else(|| Arc::new(CertRegistry::new()));
+        let acme_challenges = self
+            .acme_challenges
+            .unwrap_or_else(|| Arc::new(AcmeChallengeStore::new()));
+        let policy_matrix =
+            TlsPolicyMatrix::build(self.config_engine.clone(), Arc::clone(&cert_registry))?;
+
+        let cfg = self.config_engine.load();
+        let requested_http = match self.http_bind_override {
+            Some(addr) => addr,
+            None => parse_bind_addr(&cfg.listeners.http_bind)?,
+        };
+        let requested_https = match self.https_bind_override {
+            Some(addr) => addr,
+            None => parse_bind_addr(&cfg.listeners.https_bind)?,
+        };
+        let initial_cache_max_bytes = cfg.global_cache_max_bytes;
+        drop(cfg);
+
+        let response_cache = self
+            .response_cache
+            .unwrap_or_else(|| ResponseCache::new(initial_cache_max_bytes));
+        let handler: Arc<dyn RequestHandler> = match self.custom_handler {
+            Some(custom) => custom,
+            None => {
+                let proxy = self.reverse_proxy.unwrap_or_default();
+                Arc::new(DefaultL7Handler::with_proxy_and_cache(
+                    proxy,
+                    response_cache.clone(),
+                ))
+            }
+        };
+
+        let http_listener =
+            TcpListener::bind(requested_http)
+                .await
+                .map_err(|source| ServerError::BindTcp {
+                    addr: requested_http,
+                    source,
+                })?;
+        let http_addr = http_listener
+            .local_addr()
+            .map_err(|source| ServerError::BindTcp {
+                addr: requested_http,
+                source,
+            })?;
+
+        let (https_listener, https_tcp_addr, quic_endpoint, https_udp_addr) =
+            bind_https_tcp_and_quic_udp(requested_https, policy_matrix.quic_server_config())
+                .await?;
+
+        let quic_port = https_udp_addr.port();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let http_task = tokio::spawn(tcp::run_http_tcp_listener(
+            http_listener,
+            self.config_engine.clone(),
+            Arc::clone(&acme_challenges),
+            Arc::clone(&handler),
+            quic_port,
+            self.handshake_timeout,
+            shutdown_rx.clone(),
+        ));
+
+        let https_task = tokio::spawn(tcp::run_https_tcp_listener(
+            https_listener,
+            policy_matrix,
+            Arc::clone(&acme_challenges),
+            Arc::clone(&handler),
+            quic_port,
+            self.handshake_timeout,
+            shutdown_rx.clone(),
+        ));
+
+        let h3_task = tokio::spawn(quic::run_h3_udp_listener(
+            quic_endpoint,
+            self.config_engine.clone(),
+            Arc::clone(&acme_challenges),
+            handler,
+            quic_port,
+            self.handshake_timeout,
+            shutdown_rx.clone(),
+        ));
+
+        let acme_task = self
+            .acme_manager
+            .as_ref()
+            .map(|mgr| tokio::spawn(Arc::clone(mgr).run_renewal_worker(shutdown_rx)));
+
+        info!(
+            %http_addr,
+            %https_tcp_addr,
+            %https_udp_addr,
+            acme_worker_enabled = acme_task.is_some(),
+            "DitchDDoS L7 HTTP/1.1, HTTP/2, and HTTP/3 listeners active"
+        );
+
+        Ok(L7Server {
+            http_addr,
+            https_tcp_addr,
+            https_udp_addr,
+            cert_registry,
+            acme_challenges,
+            acme_manager: self.acme_manager,
+            response_cache,
+            shutdown_tx,
+            http_task,
+            https_task,
+            h3_task,
+            acme_task,
+        })
+    }
+}
+
+pub struct L7Server {
+    http_addr: SocketAddr,
+    https_tcp_addr: SocketAddr,
+    https_udp_addr: SocketAddr,
+    cert_registry: Arc<CertRegistry>,
+    acme_challenges: Arc<AcmeChallengeStore>,
+    acme_manager: Option<Arc<AcmeManager>>,
+    response_cache: ResponseCache,
+    shutdown_tx: watch::Sender<bool>,
+    http_task: JoinHandle<()>,
+    https_task: JoinHandle<()>,
+    h3_task: JoinHandle<()>,
+    acme_task: Option<JoinHandle<()>>,
+}
+
+impl L7Server {
+    #[must_use]
+    pub fn builder(config_engine: ConfigEngine) -> L7ServerBuilder {
+        L7ServerBuilder::new(config_engine)
+    }
+
+    pub fn from_runtime(runtime: &RuntimeContext) -> Result<L7ServerBuilder, ServerError> {
+        L7ServerBuilder::from_runtime(runtime)
+    }
+
+    #[must_use]
+    pub const fn http_addr(&self) -> SocketAddr {
+        self.http_addr
+    }
+
+    #[must_use]
+    pub const fn https_tcp_addr(&self) -> SocketAddr {
+        self.https_tcp_addr
+    }
+
+    #[must_use]
+    pub const fn https_udp_addr(&self) -> SocketAddr {
+        self.https_udp_addr
+    }
+
+    #[must_use]
+    pub const fn cert_registry(&self) -> &Arc<CertRegistry> {
+        &self.cert_registry
+    }
+
+    #[must_use]
+    pub const fn acme_challenges(&self) -> &Arc<AcmeChallengeStore> {
+        &self.acme_challenges
+    }
+
+    #[must_use]
+    pub const fn acme_manager(&self) -> Option<&Arc<AcmeManager>> {
+        self.acme_manager.as_ref()
+    }
+
+    #[must_use]
+    pub const fn response_cache(&self) -> &ResponseCache {
+        &self.response_cache
+    }
+
+    pub fn initiate_shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+
+    pub async fn shutdown(self) {
+        self.initiate_shutdown();
+        let _ = tokio::join!(self.http_task, self.https_task, self.h3_task);
+        if let Some(acme_task) = self.acme_task {
+            let _ = acme_task.await;
+        }
+    }
+}
+
+fn parse_bind_addr(raw: &str) -> Result<SocketAddr, ServerError> {
+    raw.parse::<SocketAddr>()
+        .map_err(|source| ServerError::InvalidBindAddress {
+            address: raw.to_string(),
+            source,
+        })
+}
+
+/// Ensures TCP HTTPS and UDP QUIC share the same port even when `requested_https` uses port `0`.
+async fn bind_https_tcp_and_quic_udp(
+    requested_https: SocketAddr,
+    quic_cfg: quinn::ServerConfig,
+) -> Result<(TcpListener, SocketAddr, quinn::Endpoint, SocketAddr), ServerError> {
+    let mut attempts_remaining: usize = if requested_https.port() == 0 { 8 } else { 1 };
+
+    loop {
+        let tcp_listener =
+            TcpListener::bind(requested_https)
+                .await
+                .map_err(|source| ServerError::BindTcp {
+                    addr: requested_https,
+                    source,
+                })?;
+        let tcp_addr = tcp_listener
+            .local_addr()
+            .map_err(|source| ServerError::BindTcp {
+                addr: requested_https,
+                source,
+            })?;
+
+        match quinn::Endpoint::server(quic_cfg.clone(), tcp_addr) {
+            Ok(endpoint) => {
+                let udp_addr = endpoint
+                    .local_addr()
+                    .map_err(|source| ServerError::BindUdp {
+                        addr: tcp_addr,
+                        source,
+                    })?;
+                return Ok((tcp_listener, tcp_addr, endpoint, udp_addr));
+            }
+            Err(source) => {
+                attempts_remaining = attempts_remaining.saturating_sub(1);
+                if attempts_remaining == 0 {
+                    return Err(ServerError::BindUdp {
+                        addr: tcp_addr,
+                        source,
+                    });
+                }
+            }
+        }
+    }
+}
