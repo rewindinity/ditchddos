@@ -79,6 +79,29 @@ impl DitchConfig {
             .find_map(|url| url.as_deref().filter(|url| !url.trim().is_empty()))
     }
 
+    /// What this configuration becomes on the `local` node, which keeps everything that identifies
+    /// it or only makes sense on that machine. The `node_id` above all: nodes sharing one would
+    /// overwrite each other's telemetry rows and `ditch_configs` entry.
+    #[must_use]
+    pub fn for_node(self, local: &Self) -> Self {
+        Self {
+            database_config_url: local.database_config_url.clone(),
+            node_id: local.node_id.clone(),
+            cluster: local.cluster.clone(),
+            listeners: ListenerConfig {
+                http_bind: local.listeners.http_bind.clone(),
+                https_bind: local.listeners.https_bind.clone(),
+                panel_bind: local.listeners.panel_bind.clone(),
+                ..self.listeners
+            },
+            xdp: XdpConfig {
+                bpf_pin_dir: local.xdp.bpf_pin_dir.clone(),
+                ..self.xdp
+            },
+            ..self
+        }
+    }
+
     /// Prefers exact domain matches over wildcard patterns.
     #[must_use]
     pub fn find_domain(&self, host: &str) -> Option<&DomainConfig> {
@@ -621,11 +644,41 @@ impl Default for TelemetryConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub const MIN_CLUSTER_API_KEY_BYTES: usize = 32;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ClusterConfig {
     pub api_key: Option<String>,
+    /// URLs such as `https://10.0.0.2:9443`. Plain `http` reaches loopback addresses only.
     pub worker_nodes: Vec<String>,
+    /// Only `--waf-only` nodes listen here. Anything but a loopback address requires `tls`.
+    pub api_bind: String,
+    pub sync_interval_secs: u64,
+    pub tls: Option<ClusterTlsConfig>,
+}
+
+impl Default for ClusterConfig {
+    fn default() -> Self {
+        Self {
+            api_key: None,
+            worker_nodes: Vec::new(),
+            api_bind: "127.0.0.1:9443".to_string(),
+            sync_interval_secs: 60,
+            tls: None,
+        }
+    }
+}
+
+/// On a worker, the pair serves the API and `ca_path` turns on mTLS. On a panel, the pair is the
+/// client certificate and `ca_path` verifies workers, falling back to the system roots. Relative
+/// paths resolve against the base directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ClusterTlsConfig {
+    pub cert_path: Option<PathBuf>,
+    pub key_path: Option<PathBuf>,
+    pub ca_path: Option<PathBuf>,
 }
 
 /// L3/L4 XDP firewall presets and `.cidr` sets synchronized into eBPF maps.
@@ -762,6 +815,77 @@ mod tests {
             waf.path_filter.custom_rules[0].action,
             WafAction::Drop.into()
         );
+    }
+
+    #[test]
+    fn a_pushed_config_keeps_what_belongs_to_the_node() {
+        let local = DitchConfig {
+            database_config_url: Some("postgres://worker".to_string()),
+            node_id: "edge-1".to_string(),
+            listeners: ListenerConfig {
+                http_bind: "10.0.0.1:80".to_string(),
+                ..ListenerConfig::default()
+            },
+            cluster: ClusterConfig {
+                api_key: Some("worker-key".to_string()),
+                ..ClusterConfig::default()
+            },
+            xdp: XdpConfig {
+                bpf_pin_dir: PathBuf::from("/custom/bpf"),
+                ..XdpConfig::default()
+            },
+            ..DitchConfig::default()
+        };
+        let pushed = DitchConfig {
+            database_config_url: Some("postgres://panel".to_string()),
+            node_id: "panel".to_string(),
+            server_secret_key: "shared-secret".to_string(),
+            listeners: ListenerConfig {
+                http_bind: "0.0.0.0:80".to_string(),
+                acme_staging: true,
+                ..ListenerConfig::default()
+            },
+            cluster: ClusterConfig {
+                api_key: Some("panel-key".to_string()),
+                worker_nodes: vec!["https://10.0.0.1:9443".to_string()],
+                ..ClusterConfig::default()
+            },
+            xdp: XdpConfig {
+                preset_geoblock: true,
+                ..XdpConfig::default()
+            },
+            ..DitchConfig::default()
+        };
+
+        let merged = pushed.for_node(&local);
+
+        assert_eq!(merged.node_id, "edge-1");
+        assert_eq!(merged.database_config_url, local.database_config_url);
+        assert_eq!(merged.cluster, local.cluster);
+        assert_eq!(merged.listeners.http_bind, "10.0.0.1:80");
+        assert_eq!(merged.xdp.bpf_pin_dir, PathBuf::from("/custom/bpf"));
+
+        assert_eq!(merged.server_secret_key, "shared-secret");
+        assert!(merged.listeners.acme_staging);
+        assert!(merged.xdp.preset_geoblock);
+    }
+
+    #[test]
+    fn stripping_node_settings_leaves_no_credentials_of_the_panel() {
+        let panel = DitchConfig {
+            database_config_url: Some("postgres://user:password@db/ditch".to_string()),
+            cluster: ClusterConfig {
+                api_key: Some("panel-key".to_string()),
+                ..ClusterConfig::default()
+            },
+            ..DitchConfig::default()
+        };
+
+        let shared = panel.for_node(&DitchConfig::default());
+        let json = serde_json::to_string(&shared).expect("json");
+
+        assert!(!json.contains("password"));
+        assert!(!json.contains("panel-key"));
     }
 
     #[test]

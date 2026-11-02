@@ -1,13 +1,16 @@
 use crate::config::{RuleAction, WafAction};
 use http::StatusCode;
+use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 
 /// Discriminants are the `preset_id` values of `struct ban_entry` in the XDP program.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 #[repr(u8)]
 pub enum BanPreset {
     DitchDdos = 1,
     RateLimit = 2,
+    Manual = 3,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -183,5 +186,6 @@ mod tests {
     fn ban_presets_match_the_xdp_ban_entry_ids() {
         assert_eq!(BanPreset::DitchDdos as u8, 1);
         assert_eq!(BanPreset::RateLimit as u8, 2);
+        assert_eq!(BanPreset::Manual as u8, 3);
     }
 }

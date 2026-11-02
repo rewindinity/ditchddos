@@ -124,7 +124,10 @@ impl L7ServerBuilder {
             .acme_manager(acme_manager)
             .response_cache(cache)
             .ip_sets(runtime.ip_sets.clone())
-            .waf_engine(WafEngine::standard(runtime.ip_sets.clone()))
+            .waf_engine(
+                WafEngine::standard(runtime.ip_sets.clone())
+                    .with_ban_sink(Arc::new(runtime.bans.clone())),
+            )
             .error_pages(runtime.error_pages.clone())
             .telemetry(Telemetry::postgres()))
     }

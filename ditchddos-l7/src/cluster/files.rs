@@ -1,0 +1,463 @@
+use super::wire::{FileDigest, sha256_hex};
+use crate::error_pages::MAX_TEMPLATE_BYTES;
+use crate::ipset::parse_cidr_list;
+use crate::layout::DirectoryLayout;
+use serde::{Deserialize, Serialize};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use thiserror::Error;
+use tracing::warn;
+
+const MAX_CIDR_BYTES: usize = 64 * 1024 * 1024;
+const MAX_NAME_COMPONENT_BYTES: usize = 128;
+const MAX_TEMPLATE_DEPTH: usize = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FileKind {
+    Geoip,
+    Malicious,
+    Uptime,
+    Template,
+}
+
+impl FileKind {
+    pub const ALL: [Self; 4] = [Self::Geoip, Self::Malicious, Self::Uptime, Self::Template];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Geoip => "geoip",
+            Self::Malicious => "malicious",
+            Self::Uptime => "uptime",
+            Self::Template => "template",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.as_str() == raw)
+    }
+
+    #[must_use]
+    pub const fn max_bytes(self) -> usize {
+        match self {
+            Self::Geoip | Self::Malicious | Self::Uptime => MAX_CIDR_BYTES,
+            Self::Template => MAX_TEMPLATE_BYTES as usize,
+        }
+    }
+
+    fn dir(self, layout: &DirectoryLayout) -> &Path {
+        match self {
+            Self::Geoip => layout.ipsets_geoip_dir(),
+            Self::Malicious => layout.ipsets_malicious_dir(),
+            Self::Uptime => layout.ipsets_uptime_dir(),
+            Self::Template => layout.templates_errors_dir(),
+        }
+    }
+
+    /// Whitelists characters, so that a name can never hold a separator, a percent-encoded dot, or
+    /// anything else that would mean something different once joined to a directory.
+    #[must_use]
+    pub fn accepts_name(self, name: &str) -> bool {
+        let component_is_safe = |component: &str| {
+            !component.is_empty()
+                && component.len() <= MAX_NAME_COMPONENT_BYTES
+                && !component.starts_with('.')
+                && component
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        };
+        let has_suffix = |suffix: &str| {
+            Path::new(name)
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case(suffix))
+        };
+
+        let (depth, suffix_matches) = match self {
+            Self::Geoip | Self::Malicious | Self::Uptime => (1, has_suffix("cidr")),
+            Self::Template => (MAX_TEMPLATE_DEPTH, has_suffix("html") || has_suffix("htm")),
+        };
+        suffix_matches && name.split('/').count() <= depth && name.split('/').all(component_is_safe)
+    }
+
+    /// Stops a corrupted list before it replaces a good one, because the reload that follows would
+    /// fail for the whole node.
+    fn accepts_content(self, bytes: &[u8]) -> bool {
+        match self {
+            Self::Template => true,
+            Self::Geoip | Self::Malicious | Self::Uptime => {
+                let parsed = parse_cidr_list(&String::from_utf8_lossy(bytes));
+                parsed.first_invalid.is_none() || !parsed.networks.is_empty()
+            }
+        }
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum SyncedFileError {
+    #[error("`{name}` is not a valid {kind} file name")]
+    InvalidName { kind: &'static str, name: String },
+
+    #[error("`{name}` has no valid entries")]
+    InvalidContent { name: String },
+
+    #[error("`{name}` is {bytes} bytes, over the {limit} byte limit")]
+    TooLarge {
+        name: String,
+        bytes: usize,
+        limit: usize,
+    },
+
+    #[error("`{path}` passes through a symbolic link")]
+    SymlinkInPath { path: PathBuf },
+
+    #[error("failed to access `{path}`: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+}
+
+/// The files a panel distributes. All methods touch the disk, so they belong off the async runtime.
+#[derive(Debug, Clone)]
+pub struct SyncedFiles {
+    layout: DirectoryLayout,
+}
+
+impl SyncedFiles {
+    #[must_use]
+    pub const fn new(layout: DirectoryLayout) -> Self {
+        Self { layout }
+    }
+
+    /// Skips what cannot be synchronized, which leaves it alone on both sides.
+    pub fn manifest(&self) -> Result<Vec<FileDigest>, SyncedFileError> {
+        let mut manifest = Vec::new();
+        for kind in FileKind::ALL {
+            let dir = kind.dir(&self.layout);
+            let mut names = Vec::new();
+            collect_names(dir, "", kind, 0, &mut names)?;
+            names.sort();
+
+            for name in names {
+                let path = dir.join(&name);
+                match fs::read(&path) {
+                    Ok(bytes) => manifest.push(FileDigest {
+                        kind,
+                        sha256: sha256_hex(&bytes),
+                        name,
+                    }),
+                    Err(err) => warn!(path = %path.display(), %err, "Skipping unreadable file"),
+                }
+            }
+        }
+        Ok(manifest)
+    }
+
+    fn resolve(&self, kind: FileKind, name: &str) -> Result<PathBuf, SyncedFileError> {
+        if !kind.accepts_name(name) {
+            return Err(SyncedFileError::InvalidName {
+                kind: kind.as_str(),
+                name: name.to_owned(),
+            });
+        }
+
+        let dir = kind.dir(&self.layout);
+        let path = dir.join(name);
+        let mut parent = dir.to_path_buf();
+        for component in name
+            .split('/')
+            .rev()
+            .skip(1)
+            .collect::<Vec<_>>()
+            .iter()
+            .rev()
+        {
+            parent.push(component);
+            if parent.is_symlink() {
+                return Err(SyncedFileError::SymlinkInPath { path: parent });
+            }
+        }
+        Ok(path)
+    }
+
+    pub fn read(&self, kind: FileKind, name: &str) -> Result<Vec<u8>, SyncedFileError> {
+        let path = self.resolve(kind, name)?;
+        fs::read(&path).map_err(|source| SyncedFileError::Io { path, source })
+    }
+
+    pub fn write(&self, kind: FileKind, name: &str, bytes: &[u8]) -> Result<(), SyncedFileError> {
+        let path = self.resolve(kind, name)?;
+        if bytes.len() > kind.max_bytes() {
+            return Err(SyncedFileError::TooLarge {
+                name: name.to_owned(),
+                bytes: bytes.len(),
+                limit: kind.max_bytes(),
+            });
+        }
+        if !kind.accepts_content(bytes) {
+            return Err(SyncedFileError::InvalidContent {
+                name: name.to_owned(),
+            });
+        }
+
+        atomic_write(&path, bytes).map_err(|source| SyncedFileError::Io { path, source })
+    }
+
+    /// Returns whether the file existed.
+    pub fn remove(&self, kind: FileKind, name: &str) -> Result<bool, SyncedFileError> {
+        let path = self.resolve(kind, name)?;
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(source) => Err(SyncedFileError::Io { path, source }),
+        }
+    }
+}
+
+fn collect_names(
+    dir: &Path,
+    prefix: &str,
+    kind: FileKind,
+    depth: usize,
+    names: &mut Vec<String>,
+) -> Result<(), SyncedFileError> {
+    let read_error = |source| SyncedFileError::Io {
+        path: dir.to_path_buf(),
+        source,
+    };
+
+    for entry in fs::read_dir(dir).map_err(read_error)? {
+        let entry = entry.map_err(read_error)?;
+        let Some(file_name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let name = format!("{prefix}{file_name}");
+
+        if entry.file_type().map_err(read_error)?.is_dir() {
+            if kind == FileKind::Template && depth + 1 < MAX_TEMPLATE_DEPTH {
+                collect_names(
+                    &dir.join(&file_name),
+                    &format!("{name}/"),
+                    kind,
+                    depth + 1,
+                    names,
+                )?;
+            }
+        } else if kind.accepts_name(&name) {
+            names.push(name);
+        }
+    }
+    Ok(())
+}
+
+/// The temporary name is hidden, so that a reload never mistakes it for a list.
+fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    fs::create_dir_all(parent)?;
+
+    let file_name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+    let mut tmp_name = std::ffi::OsString::from(".");
+    tmp_name.push(file_name);
+    tmp_name.push(".tmp");
+    let tmp_path = parent.join(tmp_name);
+
+    let mut tmp = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&tmp_path)?;
+    tmp.write_all(bytes)?;
+    tmp.sync_all()?;
+    drop(tmp);
+
+    fs::rename(&tmp_path, path)?;
+    File::open(parent)?.sync_all()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn files() -> (TempDir, SyncedFiles) {
+        let tmp = TempDir::new().expect("tempdir");
+        let layout = DirectoryLayout::new(tmp.path());
+        layout.ensure_directories().expect("directories");
+        (tmp, SyncedFiles::new(layout))
+    }
+
+    #[test]
+    fn hostile_names_are_refused_for_every_kind() {
+        for kind in FileKind::ALL {
+            let suffix = if kind == FileKind::Template {
+                "html"
+            } else {
+                "cidr"
+            };
+            for name in [
+                format!("../evil.{suffix}"),
+                format!("..%2fevil.{suffix}"),
+                format!("%2e%2e/evil.{suffix}"),
+                format!("/etc/evil.{suffix}"),
+                format!("a\\..\\evil.{suffix}"),
+                format!(".hidden.{suffix}"),
+                format!("evil\0.{suffix}"),
+                format!("a b.{suffix}"),
+                format!("a//b.{suffix}"),
+                format!("{}.{suffix}", "x".repeat(MAX_NAME_COMPONENT_BYTES)),
+                "..".to_string(),
+                ".".to_string(),
+                String::new(),
+                "config.json".to_string(),
+            ] {
+                assert!(!kind.accepts_name(&name), "{kind:?} accepted {name:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn ordinary_names_are_accepted() {
+        assert!(FileKind::Geoip.accepts_name("PL.cidr"));
+        assert!(FileKind::Malicious.accepts_name("spamhaus_drop-v4.CIDR"));
+        assert!(FileKind::Template.accepts_name("403.html"));
+        assert!(FileKind::Template.accepts_name("example.com/403.htm"));
+    }
+
+    #[test]
+    fn only_templates_may_be_nested_and_only_so_deep() {
+        assert!(!FileKind::Geoip.accepts_name("nested/PL.cidr"));
+        assert!(FileKind::Template.accepts_name("a/b/c/d.html"));
+        assert!(!FileKind::Template.accepts_name("a/b/c/d/e.html"));
+    }
+
+    #[test]
+    fn writes_land_in_the_right_directory_and_leave_no_temporary_file() {
+        let (tmp, files) = files();
+
+        files
+            .write(FileKind::Malicious, "drop.cidr", b"192.0.2.0/24\n")
+            .expect("write");
+
+        let dir = tmp.path().join("ipsets/malicious");
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .expect("list")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        assert_eq!(entries, ["drop.cidr"]);
+        assert_eq!(
+            files.read(FileKind::Malicious, "drop.cidr").expect("read"),
+            b"192.0.2.0/24\n"
+        );
+    }
+
+    #[test]
+    fn garbage_never_replaces_a_good_list() {
+        let (_tmp, files) = files();
+        files
+            .write(FileKind::Geoip, "PL.cidr", b"192.0.2.0/24\n")
+            .expect("good list");
+
+        let err = files
+            .write(FileKind::Geoip, "PL.cidr", b"<html>503</html>\n")
+            .expect_err("garbage");
+
+        assert!(matches!(err, SyncedFileError::InvalidContent { .. }));
+        assert_eq!(
+            files.read(FileKind::Geoip, "PL.cidr").expect("read"),
+            b"192.0.2.0/24\n"
+        );
+    }
+
+    #[test]
+    fn lists_the_loader_tolerates_are_accepted() {
+        let (_tmp, files) = files();
+
+        files
+            .write(FileKind::Geoip, "EMPTY.cidr", b"# nothing yet\n")
+            .expect("comments only");
+        files
+            .write(FileKind::Geoip, "MIXED.cidr", b"192.0.2.0/24\nnot an ip\n")
+            .expect("partly valid");
+    }
+
+    #[test]
+    fn oversized_files_are_refused() {
+        let (_tmp, files) = files();
+        let template = vec![b'x'; FileKind::Template.max_bytes() + 1];
+
+        let err = files
+            .write(FileKind::Template, "big.html", &template)
+            .expect_err("too large");
+
+        assert!(matches!(err, SyncedFileError::TooLarge { .. }));
+    }
+
+    #[test]
+    fn the_manifest_hashes_each_file_and_skips_what_it_cannot_sync() {
+        let (tmp, files) = files();
+        files
+            .write(FileKind::Geoip, "PL.cidr", b"192.0.2.0/24\n")
+            .expect("write");
+        files
+            .write(FileKind::Template, "site/403.html", b"<p>no</p>")
+            .expect("nested write");
+        let geoip = tmp.path().join("ipsets/geoip");
+        fs::write(geoip.join("notes.txt"), "ignored").expect("write");
+        fs::write(geoip.join("with space.cidr"), "192.0.2.0/24\n").expect("write");
+        fs::write(geoip.join(".PL.cidr.tmp"), "192.0.2.0/24\n").expect("write");
+
+        let manifest = files.manifest().expect("manifest");
+
+        let names: Vec<_> = manifest.iter().map(|file| file.name.as_str()).collect();
+        assert!(names.contains(&"PL.cidr"));
+        assert!(names.contains(&"site/403.html"));
+        assert!(names.contains(&"403.html"), "seeded templates sync too");
+        assert!(!names.iter().any(|name| name.contains("notes")));
+        assert!(!names.iter().any(|name| name.contains("space")));
+        assert!(!names.iter().any(|name| name.contains("tmp")));
+        let pl = manifest
+            .iter()
+            .find(|file| file.name == "PL.cidr")
+            .expect("PL");
+        assert_eq!(pl.sha256, sha256_hex(b"192.0.2.0/24\n"));
+    }
+
+    #[test]
+    fn removing_reports_whether_anything_was_there() {
+        let (_tmp, files) = files();
+        files
+            .write(FileKind::Uptime, "monitors.cidr", b"192.0.2.0/24\n")
+            .expect("write");
+
+        assert!(
+            files
+                .remove(FileKind::Uptime, "monitors.cidr")
+                .expect("remove")
+        );
+        assert!(
+            !files
+                .remove(FileKind::Uptime, "monitors.cidr")
+                .expect("again")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_directory_cannot_redirect_a_write() {
+        let (tmp, files) = files();
+        let outside = TempDir::new().expect("outside");
+        std::os::unix::fs::symlink(outside.path(), tmp.path().join("templates/errors/out"))
+            .expect("symlink");
+
+        let err = files
+            .write(FileKind::Template, "out/403.html", b"<p>no</p>")
+            .expect_err("symlink");
+
+        assert!(matches!(err, SyncedFileError::SymlinkInPath { .. }));
+        assert_eq!(fs::read_dir(outside.path()).expect("list").count(), 0);
+    }
+}

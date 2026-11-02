@@ -44,7 +44,7 @@ pub trait BanSink: Send + Sync + 'static {
     fn ban(&self, request: BanRequest);
 }
 
-/// Used until the XDP integration exists and under `--no-xdp`, where `full-drop` is L7-only.
+/// Used where nothing tracks bans, so that `full-drop` only rejects the request.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NoopBanSink;
 

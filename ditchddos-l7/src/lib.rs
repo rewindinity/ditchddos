@@ -2,6 +2,7 @@
 
 pub mod challenge;
 pub mod cli;
+pub mod cluster;
 pub mod config;
 pub mod error_pages;
 pub mod ipset;
@@ -14,6 +15,7 @@ pub mod telemetry;
 pub mod tls;
 pub mod uptime;
 pub mod waf;
+pub mod xdp;
 
 use thiserror::Error;
 use tracing::info;
@@ -23,6 +25,10 @@ pub use challenge::{
     VERIFY_POW_PATH,
 };
 pub use cli::{CliArgs, OperatingMode};
+pub use cluster::{
+    ClusterError, ClusterManager, ClusterService, NodeReply, NodeStatus, WorkerApi,
+    WorkerApiContext,
+};
 pub use config::{ConfigEngine, ConfigError, DitchConfig};
 pub use error_pages::{ErrorPages, ErrorPagesReloadReport, RayId};
 pub use ipset::{
@@ -50,6 +56,7 @@ pub use waf::{
     BanPreset, BanRequest, BanSink, NoopBanSink, WafConfigError, WafDecision, WafEngine,
     WafRequest, WafRule, WafVerdict,
 };
+pub use xdp::{BanList, BanRecord, BanTable, XdpControl};
 
 #[derive(Debug, Error)]
 pub enum BootstrapError {
@@ -71,6 +78,7 @@ pub struct RuntimeContext {
     pub config_engine: ConfigEngine,
     pub ip_sets: IpSetManager,
     pub error_pages: ErrorPages,
+    pub bans: BanTable,
 }
 
 impl RuntimeContext {
@@ -116,6 +124,7 @@ impl RuntimeContext {
             config_engine,
             ip_sets,
             error_pages,
+            bans: BanTable::default(),
         })
     }
 }
