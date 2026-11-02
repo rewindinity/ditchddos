@@ -1,3 +1,4 @@
+use crate::challenge::{TurnstileClient, VERIFY_CAPTCHA_PATH, VERIFY_POW_PATH, WithoutAltSvc};
 use crate::config::{
     ConfigEngine, DitchConfig, DomainMode, ErrorPageConfig, ProtocolConfig, matches_domain_pattern,
     normalize_domain,
@@ -108,6 +109,7 @@ pub struct DefaultL7Handler {
     uptime: UptimeFastPath,
     waf: WafEngine,
     error_pages: ErrorPages,
+    turnstile: TurnstileClient,
 }
 
 impl DefaultL7Handler {
@@ -125,6 +127,7 @@ impl DefaultL7Handler {
             uptime: UptimeFastPath::default(),
             waf: WafEngine::default(),
             error_pages: ErrorPages::default(),
+            turnstile: TurnstileClient::default(),
         }
     }
 
@@ -137,6 +140,7 @@ impl DefaultL7Handler {
             uptime: UptimeFastPath::default(),
             waf: WafEngine::default(),
             error_pages: ErrorPages::default(),
+            turnstile: TurnstileClient::default(),
         }
     }
 
@@ -149,6 +153,7 @@ impl DefaultL7Handler {
             uptime: UptimeFastPath::default(),
             waf: WafEngine::default(),
             error_pages: ErrorPages::default(),
+            turnstile: TurnstileClient::default(),
         }
     }
 
@@ -168,6 +173,12 @@ impl DefaultL7Handler {
     #[must_use]
     pub fn with_error_pages(mut self, error_pages: ErrorPages) -> Self {
         self.error_pages = error_pages;
+        self
+    }
+
+    #[must_use]
+    pub fn with_turnstile(mut self, turnstile: TurnstileClient) -> Self {
+        self.turnstile = turnstile;
         self
     }
 
@@ -217,6 +228,14 @@ impl DefaultL7Handler {
         // Ahead of the cache as well as the backend, so a cached page cannot outrun a rule.
         if let Some(response) = self.waf.enforce(&req, &ctx) {
             return response;
+        }
+
+        match req.uri().path() {
+            VERIFY_POW_PATH => return self.waf.verify_pow(req, &ctx).await,
+            VERIFY_CAPTCHA_PATH => {
+                return self.waf.verify_captcha(&self.turnstile, req, &ctx).await;
+            }
+            _ => {}
         }
 
         let proxied = ctx
@@ -305,7 +324,10 @@ pub(crate) async fn dispatch_request(
         let mut response = handler.handle(req, ctx).await;
 
         let bare_rejection = bare_rejections && is_rejection(&response);
-        if http3_enabled && !bare_rejection && !response.headers().contains_key(ALT_SVC) {
+        let advertises_http3 = http3_enabled
+            && !bare_rejection
+            && response.extensions().get::<WithoutAltSvc>().is_none();
+        if advertises_http3 && !response.headers().contains_key(ALT_SVC) {
             attach_alt_svc_header(&mut response, quic_port);
         }
 

@@ -300,14 +300,20 @@ impl WafRule for PathFilter {
         let path = &request.path;
 
         if let Some(verdict) = policy.builtin {
-            if path.traversal {
-                return Some(WafDecision::new("path:traversal", verdict));
-            }
-            if path.over_encoded {
-                return Some(WafDecision::new("path:over-encoded", verdict));
-            }
-            if path.normalized.split('/').any(is_sensitive_segment) {
-                return Some(WafDecision::new("path:sensitive-file", verdict));
+            let rule_id = if path.traversal {
+                Some("path:traversal")
+            } else if path.over_encoded {
+                Some("path:over-encoded")
+            } else if path.normalized.split('/').any(is_sensitive_segment) {
+                Some("path:sensitive-file")
+            } else {
+                None
+            };
+
+            if let Some(rule_id) = rule_id
+                && request.settle(verdict).stops_pipeline()
+            {
+                return Some(WafDecision::new(rule_id, verdict));
             }
         }
 

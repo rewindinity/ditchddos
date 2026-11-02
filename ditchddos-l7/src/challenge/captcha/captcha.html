@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="robots" content="noindex">
+    <title>Security check | DitchDDoS</title>
+    <style>
+        body { background: #0b0e14; color: #e2e8f0; font-family: system-ui, -apple-system, sans-serif; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; }
+        .card { background: #131722; border: 1px solid #1e293b; border-radius: 12px; padding: 2.5rem; box-sizing: border-box; width: 100%; max-width: 560px; text-align: center; box-shadow: 0 10px 30px rgba(0,0,0,0.5); }
+        h1 { font-size: 1.25rem; margin: 0 0 1.5rem; }
+        p { color: #94a3b8; font-size: 0.95rem; line-height: 1.5; margin: 0 0 1rem; }
+        .row { display: flex; gap: 0.75rem; justify-content: center; }
+        input[type=text] { background: #0b0e14; color: inherit; border: 1px solid #1e293b; border-radius: 8px; font-size: 1.1rem; padding: 0.6rem; width: 6rem; text-align: center; }
+        button { background: #3b82f6; color: #fff; border: 0; border-radius: 8px; font-size: 1rem; padding: 0.6rem 1.2rem; cursor: pointer; }
+        {{style}}
+    </style>
+</head>
+<body>
+    <div class="card">
+        <h1>{{heading}}</h1>
+        <form id="captcha" method="post" action="{{verify_path}}">
+            {{token}}
+            <input type="hidden" name="return_to" value="{{return_to}}">
+            {{fields}}
+        </form>
+    </div>
+    {{script}}
+</body>
+</html>

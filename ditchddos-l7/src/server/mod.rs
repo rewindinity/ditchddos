@@ -4,6 +4,7 @@ mod quic;
 mod tcp;
 
 use crate::RuntimeContext;
+use crate::challenge::TurnstileClient;
 use crate::config::ConfigEngine;
 use crate::error_pages::ErrorPages;
 use crate::ipset::IpSetManager;
@@ -68,6 +69,7 @@ pub struct L7ServerBuilder {
     ip_sets: Option<IpSetManager>,
     waf_engine: Option<WafEngine>,
     error_pages: Option<ErrorPages>,
+    turnstile: Option<TurnstileClient>,
     custom_handler: Option<Arc<dyn RequestHandler>>,
     handshake_timeout: Duration,
     http_bind_override: Option<SocketAddr>,
@@ -87,6 +89,7 @@ impl L7ServerBuilder {
             ip_sets: None,
             waf_engine: None,
             error_pages: None,
+            turnstile: None,
             custom_handler: None,
             handshake_timeout: DEFAULT_TLS_HANDSHAKE_TIMEOUT,
             http_bind_override: None,
@@ -177,6 +180,12 @@ impl L7ServerBuilder {
     }
 
     #[must_use]
+    pub fn turnstile(mut self, turnstile: TurnstileClient) -> Self {
+        self.turnstile = Some(turnstile);
+        self
+    }
+
+    #[must_use]
     pub fn handler<H: RequestHandler>(mut self, handler: H) -> Self {
         self.custom_handler = Some(Arc::new(handler));
         self
@@ -241,7 +250,8 @@ impl L7ServerBuilder {
                 let default_handler =
                     DefaultL7Handler::with_proxy_and_cache(proxy, response_cache.clone())
                         .with_waf(self.waf_engine.unwrap_or_default())
-                        .with_error_pages(error_pages);
+                        .with_error_pages(error_pages)
+                        .with_turnstile(self.turnstile.unwrap_or_default());
                 Arc::new(match self.ip_sets {
                     Some(ip_sets) => default_handler.with_ip_sets(ip_sets),
                     None => default_handler,

@@ -222,6 +222,7 @@ impl WafRule for AntiBotFilter {
             .matches(agent)
             .iter()
             .map(|index| policy.category(self.categories[index]))
+            .map(|(verdict, rule_id)| (request.settle(verdict), rule_id))
             .max_by_key(|(verdict, _)| verdict.severity());
         if let Some((verdict, rule_id)) = strictest
             && verdict.stops_pipeline()
@@ -321,6 +322,7 @@ mod tests {
             ip_sets: None,
             policy: Some(policy),
             path: RequestPath::parse(req.uri()),
+            clearance: crate::challenge::ClearanceCheck::default(),
         })
     }
 

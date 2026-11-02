@@ -1088,9 +1088,8 @@ async fn production_startup_enables_the_standard_layers() {
     send_to(addr, OTHER_IP, HOST_NAME, "/", Some(CHROME))
         .await
         .assert_allowed();
-    send_to(addr, OTHER_IP, HOST_NAME, "/", Some("curl/8.5.0"))
-        .await
-        .assert_challenged();
+    let challenged = send_to(addr, OTHER_IP, HOST_NAME, "/", Some("curl/8.5.0")).await;
+    assert_eq!(challenged.status, StatusCode::TEMPORARY_REDIRECT);
     send_to(addr, OTHER_IP, HOST_NAME, "/.env", Some(CHROME))
         .await
         .assert_rejected();

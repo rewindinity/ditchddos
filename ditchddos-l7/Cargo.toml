@@ -14,10 +14,19 @@ path = "src/main.rs"
 name = "ipset_lookup"
 harness = false
 
+[[bench]]
+name = "clearance_verify"
+harness = false
+
+[[bench]]
+name = "pow_challenge"
+harness = false
+
 [dependencies]
 anyhow = "1.0"
 arc-swap = "1.7"
 async-compression = { version = "0.4", features = ["tokio", "gzip"] }
+base64 = "0.22"
 bytes = "1.10"
 clap = { version = "4.5", features = ["derive", "env"] }
 dashmap = "6"
@@ -33,9 +42,11 @@ instant-acme = { version = "0.8", default-features = false, features = ["ring", 
 ip_network = "0.4"
 ip_network_table = "0.2"
 moka = { version = "0.12", features = ["sync"] }
+percent-encoding = "2"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log", "bloom"] }
 quinn-proto = { version = "0.11", default-features = false, features = ["rustls-ring"] }
 regex = "1"
+ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
 rustls-native-certs = "0.8"
 rustls-pemfile = "2.2"
@@ -53,10 +64,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 x509-parser = { version = "0.18", default-features = false }
 
 [dev-dependencies]
-base64 = "0.22"
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring", "x509-parser"] }
-ring = "0.17"
 tempfile = "3.12"
 time = { version = "0.3", default-features = false, features = ["std"] }
 tokio = { version = "1.40", features = ["test-util"] }

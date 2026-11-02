@@ -42,6 +42,10 @@ pub fn matches_domain_pattern(pattern: &str, host: &str) -> bool {
     false
 }
 
+/// Written to every generated config before this secret signed anything, so it is public knowledge.
+const PLACEHOLDER_SERVER_SECRET: &str = "change-me-in-production-ditchddos-secret-key";
+pub const MIN_SERVER_SECRET_BYTES: usize = 32;
+
 /// Root DitchDDoS configuration loaded from `config.json` or PostgreSQL.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -62,6 +66,12 @@ pub struct DitchConfig {
 }
 
 impl DitchConfig {
+    #[must_use]
+    pub fn has_strong_server_secret(&self) -> bool {
+        self.server_secret_key.len() >= MIN_SERVER_SECRET_BYTES
+            && self.server_secret_key != PLACEHOLDER_SERVER_SECRET
+    }
+
     /// Prefers exact domain matches over wildcard patterns.
     #[must_use]
     pub fn find_domain(&self, host: &str) -> Option<&DomainConfig> {
@@ -87,7 +97,7 @@ impl Default for DitchConfig {
         Self {
             database_config_url: None,
             node_id: "default".to_string(),
-            server_secret_key: "change-me-in-production-ditchddos-secret-key".to_string(),
+            server_secret_key: PLACEHOLDER_SERVER_SECRET.to_string(),
             listeners: ListenerConfig::default(),
             global_cache_max_bytes: 1024 * 1024 * 1024, // 1 GiB
             telemetry: TelemetryConfig::default(),
@@ -523,6 +533,8 @@ pub enum ChallengeType {
 #[serde(default)]
 pub struct ChallengeConfig {
     pub active_type: ChallengeType,
+    /// Requires a JS proof-of-work before a Captcha page is served. Ignored for `js_pow`.
+    pub pow_first_tier: bool,
     pub clearance_cookie_ttl_secs: u64,
     pub pow_difficulty_zeros: u8,
     pub min_solve_time_ms: u64,
@@ -530,10 +542,23 @@ pub struct ChallengeConfig {
     pub turnstile_secret_key: Option<String>,
 }
 
+impl ChallengeConfig {
+    /// Returns the site key and the secret key, each of which is useless without the other.
+    #[must_use]
+    pub fn usable_turnstile_keys<'a>(&'a self) -> Option<(&'a str, &'a str)> {
+        let usable = |key: &'a Option<String>| key.as_deref().filter(|key| !key.trim().is_empty());
+        Some((
+            usable(&self.turnstile_site_key)?,
+            usable(&self.turnstile_secret_key)?,
+        ))
+    }
+}
+
 impl Default for ChallengeConfig {
     fn default() -> Self {
         Self {
             active_type: ChallengeType::JsPow,
+            pow_first_tier: false,
             clearance_cookie_ttl_secs: 1800,
             pow_difficulty_zeros: 4,
             min_solve_time_ms: 400,
