@@ -723,6 +723,11 @@ pub struct XdpConfig {
     pub preset_anti_amp: bool,
     pub preset_tls_anomaly: bool,
     pub preset_quic_anomaly: bool,
+    pub preset_synflood: bool,
+    pub preset_icmp: bool,
+    pub preset_fragment: bool,
+    pub preset_l4_anomaly: bool,
+    pub preset_byte_rate: bool,
     pub xdp_geoblock_sets: Vec<String>,
     pub xdp_malicious_sets: Vec<String>,
 }
@@ -738,6 +743,11 @@ impl Default for XdpConfig {
             preset_anti_amp: true,
             preset_tls_anomaly: true,
             preset_quic_anomaly: true,
+            preset_synflood: true,
+            preset_icmp: true,
+            preset_fragment: true,
+            preset_l4_anomaly: true,
+            preset_byte_rate: true,
             xdp_geoblock_sets: Vec::new(),
             xdp_malicious_sets: Vec::new(),
         }

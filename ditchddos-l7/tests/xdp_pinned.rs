@@ -4,8 +4,9 @@
 use ditchddos_l7::config::XdpConfig;
 use ditchddos_l7::xdp::CIDR_SET_MANAGED;
 use ditchddos_l7::xdp::{
-    CIDR_ACTION_DROP, CIDR_ACTION_PASS, PRESET_ANTI_AMP, PRESET_DITCHDDOS, PRESET_GEOBLOCK,
-    PRESET_MALICIOUS, PRESET_QUIC_ANOMALY, PRESET_RATELIMIT, PRESET_TLS_ANOMALY,
+    CIDR_ACTION_DROP, CIDR_ACTION_PASS, PRESET_ANTI_AMP, PRESET_BYTE_RATE, PRESET_DITCHDDOS,
+    PRESET_FRAGMENT, PRESET_GEOBLOCK, PRESET_ICMP, PRESET_L4_ANOMALY, PRESET_MALICIOUS,
+    PRESET_QUIC_ANOMALY, PRESET_RATELIMIT, PRESET_SYNFLOOD, PRESET_TLS_ANOMALY,
 };
 use ditchddos_l7::{
     BanPreset, BanRequest, BanSink, CidrRule, ConfigEngine, DirectoryLayout, IpSetManager,
@@ -180,6 +181,11 @@ fn preset_switches_land_in_the_array_cells() {
         PRESET_ANTI_AMP,
         PRESET_TLS_ANOMALY,
         PRESET_QUIC_ANOMALY,
+        PRESET_SYNFLOOD,
+        PRESET_ICMP,
+        PRESET_FRAGMENT,
+        PRESET_L4_ANOMALY,
+        PRESET_BYTE_RATE,
     ];
 
     let mut config = XdpConfig {
@@ -190,6 +196,11 @@ fn preset_switches_land_in_the_array_cells() {
         preset_anti_amp: true,
         preset_tls_anomaly: true,
         preset_quic_anomaly: true,
+        preset_synflood: true,
+        preset_icmp: true,
+        preset_fragment: true,
+        preset_l4_anomaly: true,
+        preset_byte_rate: true,
         ..XdpConfig::default()
     };
     maps.apply_presets(&config).expect("enable all");
@@ -205,6 +216,17 @@ fn preset_switches_land_in_the_array_cells() {
     }
 
     maps.apply_presets(&XdpConfig::default()).expect("restore");
+}
+
+#[test]
+#[ignore = "needs CAP_BPF and pinned maps"]
+fn the_drop_total_reads_every_cpu() {
+    let maps = maps();
+
+    let first = maps.dropped_packets().expect("read counters");
+    let list = maps.bans(LISTED);
+
+    assert!(list.dropped_total >= first);
 }
 
 #[test]

@@ -37,6 +37,39 @@ ditchddos-xdp detach                       # stops filtering, keeps the maps and
 list or ban that catches those sources cuts off the host's own infrastructure. Pass `-B` on a host
 that shares a private segment with untrusted neighbours.
 
+## Filters
+
+Packets are judged in this order: frame and IP header sanity, the CIDR tries, the ban lists, then the
+transport filters below. Stateless checks run before the per-source buckets, so a dropped packet costs
+no bucket insert. VLAN tags (two at most) and IPv6 extension headers are walked first, so neither hides
+a packet from the filters.
+
+| Preset         | Drops                                                                      |
+| -------------- | -------------------------------------------------------------------------- |
+| `anti_amp`     | UDP from a reflector port, unless it lands on an ephemeral port            |
+| `tls_anomaly`  | On 443/tcp, a ClientHello with an impossible record version or length      |
+| `quic_anomaly` | On 443/udp, an Initial under 1200 bytes or with an over-long connection ID |
+| `synflood`     | SYNs over `syn_pps`, and SYN-ACKs aimed at a port below the ephemeral range |
+| `icmp`         | Echo over `icmp_pps`, routing tricks, Path MTU messages below the minimum  |
+| `fragment`     | RFC 1858 tiny and overlapping fragments, and fragments over `frag_pps`     |
+| `l4_anomaly`   | Impossible TCP flags, malformed headers, abusive IPv6 extension chains     |
+| `byte_rate`    | Bytes over `rate_bytes` from one source                                    |
+
+Path MTU discovery and IPv6 neighbour discovery are never dropped for being what they are, because
+losing them looks like random hangs. Tune the limits live, and see them with `ditchddos-xdp status`:
+
+```sh
+ditchddos-xdp limit syn_pps 500 syn_burst 1000 v4_prefix 24
+ditchddos-xdp amp del 500                  # for a host running an IKE responder
+```
+
+Buckets key on `v4_prefix` and `v6_prefix`, /32 and /64 by default: per-address IPv6 limits are free to
+sidestep. `amp_ephemeral` starts at the kernel's `ip_local_port_range`, and must follow it if that sysctl
+changes. Set it to `0` to drop on the source port alone, which is right only on a host whose DNS and NTP
+servers are all whitelisted with `cidr add pass`. It also turns off the SYN-ACK check.
+
+## Reloading
+
 Running `attach` again swaps the program in place without a gap. The maps live in bpffs, so they are
 empty after a reboot. If a build changes a map definition, `attach` refuses the old pins: remove
 `/sys/fs/bpf/ditchddos`, attach again and restart the L7 backend, which holds descriptors to the old

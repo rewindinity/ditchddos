@@ -25,6 +25,11 @@ const PRESETS = [
   ["preset_anti_amp", "Anti-amplification", "UDP floods from DNS, NTP, SSDP and memcached reflectors."],
   ["preset_tls_anomaly", "TLS anomalies", "Malformed handshakes on port 443."],
   ["preset_quic_anomaly", "QUIC anomalies", "Undersized Initial packets on UDP port 443."],
+  ["preset_synflood", "SYN floods", "Per-source SYN limit, and SYN-ACKs nobody asked for."],
+  ["preset_icmp", "ICMP floods", "Metered pings and bogus messages. Path MTU discovery always passes."],
+  ["preset_fragment", "Fragment attacks", "Tiny and overlapping fragments, and a per-source limit."],
+  ["preset_l4_anomaly", "Protocol anomalies", "Impossible TCP flags and malformed headers."],
+  ["preset_byte_rate", "Bandwidth limit", "Bytes per second from one source."],
 ];
 
 const REASONS = {

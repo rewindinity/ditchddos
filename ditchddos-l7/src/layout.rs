@@ -13,6 +13,7 @@ pub const EXPECTED_BPF_MAPS: &[&str] = &[
     "xdp_cidr_v4",
     "xdp_cidr_v6",
     "xdp_presets_config",
+    "xdp_stats",
 ];
 
 #[derive(Debug, Error)]

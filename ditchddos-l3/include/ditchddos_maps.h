@@ -17,6 +17,11 @@
 #define PRESET_ANTI_AMP 12
 #define PRESET_TLS_ANOMALY 13
 #define PRESET_QUIC_ANOMALY 14
+#define PRESET_SYNFLOOD 15
+#define PRESET_ICMP 16
+#define PRESET_FRAGMENT 17
+#define PRESET_L4_ANOMALY 18
+#define PRESET_BYTE_RATE 19
 
 /* Spare cells let later presets ship without a map change, which would invalidate the pins. */
 #define PRESET_SLOTS 32
@@ -35,6 +40,9 @@
 #define BAN_MAX_ENTRIES (1 << 20)
 #define CIDR_V4_MAX_ENTRIES (1 << 23)
 #define CIDR_V6_MAX_ENTRIES (1 << 21)
+#define BUCKET_MAX_ENTRIES (1 << 17)
+#define FRAGMENT_BUCKET_MAX_ENTRIES (1 << 15)
+#define AMP_PORT_SLOTS 65536
 
 struct ban_entry {
 	__u64 expires_at_ns; /* bpf_ktime_get_ns() clock, 0 = permanent */
@@ -57,6 +65,34 @@ struct cidr_key_v4 {
 struct cidr_key_v6 {
 	__u32 prefixlen;
 	__u8 addr[16];
+};
+
+/* Spare fields let later tunables ship without a map change, like PRESET_SLOTS. */
+struct xdp_limits {
+	__u64 rate_bytes;
+	__u64 rate_burst;
+	__u64 syn_pps;
+	__u64 syn_burst;
+	__u64 icmp_pps;
+	__u64 icmp_burst;
+	__u64 icmp_errors;
+	__u64 frag_pps;
+	__u64 frag_burst;
+	__u64 amp_ephemeral;
+	__u64 v4_prefix;
+	__u64 v6_prefix;
+	__u64 v6_max_ext;
+	__u64 reserved[3];
+};
+
+/* IPv4 sources are stored as ::ffff:a.b.c.d, so that both families share one path. */
+struct bucket_key {
+	__u8 addr[16];
+};
+
+struct bucket {
+	__u64 tokens;
+	__u64 last_refill_ns;
 };
 
 _Static_assert(sizeof(struct ban_entry) == 24, "ban_entry ABI");

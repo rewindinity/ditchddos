@@ -1,4 +1,7 @@
-use super::sys::{self, BPF_MAP_TYPE_ARRAY, BPF_MAP_TYPE_LPM_TRIE, BPF_MAP_TYPE_LRU_HASH, Map};
+use super::sys::{
+    self, BPF_MAP_TYPE_ARRAY, BPF_MAP_TYPE_LPM_TRIE, BPF_MAP_TYPE_LRU_HASH,
+    BPF_MAP_TYPE_PERCPU_ARRAY, Map,
+};
 use super::{BanList, BanRecord, XdpControl};
 use crate::config::XdpConfig;
 use crate::waf::{BanPreset, BanRequest, BanSink};
@@ -19,11 +22,21 @@ pub const PRESET_MALICIOUS: u8 = 11;
 pub const PRESET_ANTI_AMP: u8 = 12;
 pub const PRESET_TLS_ANOMALY: u8 = 13;
 pub const PRESET_QUIC_ANOMALY: u8 = 14;
+pub const PRESET_SYNFLOOD: u8 = 15;
+pub const PRESET_ICMP: u8 = 16;
+pub const PRESET_FRAGMENT: u8 = 17;
+pub const PRESET_L4_ANOMALY: u8 = 18;
+pub const PRESET_BYTE_RATE: u8 = 19;
 pub const PRESET_SLOTS: u32 = 32;
 
 pub const CIDR_ACTION_PASS: u8 = 0;
 pub const CIDR_ACTION_DROP: u8 = 1;
 pub const CIDR_SET_MANAGED: u16 = 0x8000;
+
+pub const STAT_PASSED: u32 = 0;
+pub const STAT_WHITELISTED: u32 = 4;
+pub const STAT_MALFORMED: u32 = 5;
+pub const STAT_NON_IP: u32 = 6;
 
 const BAN_ENTRY_SIZE: usize = 24;
 const CIDR_RULE_SIZE: usize = 4;
@@ -156,7 +169,7 @@ const fn preset_from_id(id: u8) -> Option<BanPreset> {
     }
 }
 
-fn preset_cells(config: &XdpConfig) -> [(u8, bool); 7] {
+fn preset_cells(config: &XdpConfig) -> [(u8, bool); 12] {
     [
         (PRESET_DITCHDDOS, config.preset_ditchddos),
         (PRESET_RATELIMIT, config.preset_ratelimit),
@@ -165,6 +178,11 @@ fn preset_cells(config: &XdpConfig) -> [(u8, bool); 7] {
         (PRESET_ANTI_AMP, config.preset_anti_amp),
         (PRESET_TLS_ANOMALY, config.preset_tls_anomaly),
         (PRESET_QUIC_ANOMALY, config.preset_quic_anomaly),
+        (PRESET_SYNFLOOD, config.preset_synflood),
+        (PRESET_ICMP, config.preset_icmp),
+        (PRESET_FRAGMENT, config.preset_fragment),
+        (PRESET_L4_ANOMALY, config.preset_l4_anomaly),
+        (PRESET_BYTE_RATE, config.preset_byte_rate),
     ]
 }
 
@@ -240,6 +258,7 @@ pub struct XdpMaps {
     cidr_v4: Map,
     cidr_v6: Map,
     presets: Map,
+    stats: Map,
 }
 
 impl XdpMaps {
@@ -275,6 +294,16 @@ impl XdpMaps {
                     min_entries: PRESET_SLOTS,
                 },
             )?,
+            stats: open_checked(
+                pin_dir,
+                &Expected {
+                    name: "xdp_stats",
+                    map_type: BPF_MAP_TYPE_PERCPU_ARRAY,
+                    key_size: 4,
+                    value_size: 8,
+                    min_entries: PRESET_SLOTS,
+                },
+            )?,
         })
     }
 
@@ -307,6 +336,25 @@ impl XdpMaps {
         self.presets
             .lookup(&u32::from(id).to_ne_bytes(), &mut value)?;
         Ok(u32::from_ne_bytes(value) != 0)
+    }
+
+    /// Every packet the filter dropped since its maps were created, by any preset.
+    pub fn dropped_packets(&self) -> Result<u64, XdpError> {
+        let cpus = sys::possible_cpus()?;
+        let mut values = vec![0; cpus * size_of::<u64>()];
+        let mut total = 0u64;
+
+        for slot in 0..PRESET_SLOTS {
+            if matches!(slot, STAT_PASSED | STAT_WHITELISTED | STAT_NON_IP) {
+                continue;
+            }
+            self.stats.lookup(&slot.to_ne_bytes(), &mut values)?;
+            total = values
+                .chunks_exact(size_of::<u64>())
+                .filter_map(|cell| cell.try_into().ok().map(u64::from_ne_bytes))
+                .fold(total, u64::saturating_add);
+        }
+        Ok(total)
     }
 
     fn cidr_map(&self, is_v4: bool) -> &Map {
@@ -474,9 +522,15 @@ impl XdpControl for XdpMaps {
             }
         });
 
+        let dropped_total = self.dropped_packets().unwrap_or_else(|err| {
+            warn!(%err, "Failed to read the XDP drop counters");
+            0
+        });
+
         BanList {
             total,
             enforced: self.opened_maps_are_current() && !self.attached_interfaces().is_empty(),
+            dropped_total,
             bans,
         }
     }
@@ -558,6 +612,11 @@ mod tests {
             ("PRESET_ANTI_AMP", PRESET_ANTI_AMP),
             ("PRESET_TLS_ANOMALY", PRESET_TLS_ANOMALY),
             ("PRESET_QUIC_ANOMALY", PRESET_QUIC_ANOMALY),
+            ("PRESET_SYNFLOOD", PRESET_SYNFLOOD),
+            ("PRESET_ICMP", PRESET_ICMP),
+            ("PRESET_FRAGMENT", PRESET_FRAGMENT),
+            ("PRESET_L4_ANOMALY", PRESET_L4_ANOMALY),
+            ("PRESET_BYTE_RATE", PRESET_BYTE_RATE),
             ("CIDR_ACTION_PASS", CIDR_ACTION_PASS),
             ("CIDR_ACTION_DROP", CIDR_ACTION_DROP),
         ] {
@@ -565,6 +624,9 @@ mod tests {
         }
         assert_eq!(c_define("PRESET_SLOTS"), PRESET_SLOTS);
         assert_eq!(c_define("CIDR_SET_MANAGED"), u32::from(CIDR_SET_MANAGED));
+        assert_eq!(c_define("STAT_WHITELISTED"), STAT_WHITELISTED);
+        assert_eq!(c_define("STAT_MALFORMED"), STAT_MALFORMED);
+        assert_eq!(c_define("STAT_NON_IP"), STAT_NON_IP);
     }
 
     #[test]
@@ -601,6 +663,11 @@ mod tests {
             preset_anti_amp: false,
             preset_tls_anomaly: false,
             preset_quic_anomaly: false,
+            preset_synflood: false,
+            preset_icmp: false,
+            preset_fragment: false,
+            preset_l4_anomaly: false,
+            preset_byte_rate: false,
             ..XdpConfig::default()
         };
 

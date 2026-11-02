@@ -9,6 +9,7 @@
 #include <linux/if_link.h>
 #include <net/if.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -38,6 +39,46 @@ static const struct preset presets[] = {
 	{ "anti_amp", PRESET_ANTI_AMP, 1 },
 	{ "tls_anomaly", PRESET_TLS_ANOMALY, 1 },
 	{ "quic_anomaly", PRESET_QUIC_ANOMALY, 1 },
+	{ "synflood", PRESET_SYNFLOOD, 1 },
+	{ "icmp", PRESET_ICMP, 1 },
+	{ "fragment", PRESET_FRAGMENT, 1 },
+	{ "l4_anomaly", PRESET_L4_ANOMALY, 1 },
+	{ "byte_rate", PRESET_BYTE_RATE, 1 },
+};
+
+struct limit {
+	const char *name;
+	size_t offset;
+};
+
+#define LIMIT(field) { #field, offsetof(struct xdp_limits, field) }
+
+static const struct limit limits[] = {
+	LIMIT(rate_bytes),  LIMIT(rate_burst),  LIMIT(syn_pps),    LIMIT(syn_burst),
+	LIMIT(icmp_pps),    LIMIT(icmp_burst),  LIMIT(icmp_errors), LIMIT(frag_pps),
+	LIMIT(frag_burst),  LIMIT(amp_ephemeral), LIMIT(v4_prefix), LIMIT(v6_prefix),
+	LIMIT(v6_max_ext),
+};
+
+/* 1 Gbit/s per source. Bytes, not packets, or a bulk transfer from one client trips the limit. */
+static const struct xdp_limits default_limits = {
+	.rate_bytes = 125000000,
+	.rate_burst = 250000000,
+	.syn_pps = 200,
+	.syn_burst = 400,
+	.icmp_pps = 100,
+	.icmp_burst = 200,
+	.frag_pps = 100,
+	.frag_burst = 200,
+	.amp_ephemeral = 32768,
+	.v4_prefix = 32,
+	.v6_prefix = 64,
+};
+
+static const __u16 default_amp_ports[] = {
+	7,    11,   13,   17,   19,   53,   69,   111,   123,   137,   161,
+	177,  389,  500,  520,  623,  1434, 1900, 3283,  3702,  5093,  5351,
+	5353, 5683, 10001, 11211, 27015, 30718, 32414, 33848, 37810,
 };
 
 struct stat_name {
@@ -55,6 +96,14 @@ static const struct stat_name stat_names[] = {
 	{ "drop_manual", PRESET_MANUAL },
 	{ "drop_geoblock", PRESET_GEOBLOCK },
 	{ "drop_malicious", PRESET_MALICIOUS },
+	{ "drop_anti_amp", PRESET_ANTI_AMP },
+	{ "drop_tls_anomaly", PRESET_TLS_ANOMALY },
+	{ "drop_quic_anomaly", PRESET_QUIC_ANOMALY },
+	{ "drop_synflood", PRESET_SYNFLOOD },
+	{ "drop_icmp", PRESET_ICMP },
+	{ "drop_fragment", PRESET_FRAGMENT },
+	{ "drop_l4_anomaly", PRESET_L4_ANOMALY },
+	{ "drop_byte_rate", PRESET_BYTE_RATE },
 };
 
 struct network {
@@ -89,6 +138,8 @@ static void usage(void)
 	      "  attach [-o object] [-P preset,...|none] [-B] IFACE...\n"
 	      "  detach [IFACE...]\n"
 	      "  status\n"
+	      "  limit [NAME VALUE]...\n"
+	      "  amp add|del PORT\n"
 	      "  preset NAME on|off\n"
 	      "  ban IP [SECONDS] [ditchddos|ratelimit|manual]   (0 or no SECONDS = permanent)\n"
 	      "  unban IP\n"
@@ -283,6 +334,42 @@ static void seed_local_networks(void)
 	close(fd_v6);
 }
 
+/* A reply is recognised by landing on a port this host hands out, so ask which ones those are. */
+static __u64 ephemeral_port_floor(void)
+{
+	FILE *file = fopen("/proc/sys/net/ipv4/ip_local_port_range", "r");
+	unsigned long long low = 0;
+	int parsed = 0;
+
+	if (file) {
+		parsed = fscanf(file, "%llu", &low);
+		fclose(file);
+	}
+	return parsed == 1 && low ? low : default_limits.amp_ephemeral;
+}
+
+static void seed_filters(void)
+{
+	struct xdp_limits seeded = default_limits;
+	__u32 zero = 0;
+	int fd = open_map("xdp_limits");
+
+	seeded.amp_ephemeral = ephemeral_port_floor();
+	if (bpf_map_update_elem(fd, &zero, &seeded, BPF_ANY))
+		fail("writing limits: %s", strerror(errno));
+	close(fd);
+
+	fd = open_map("xdp_amp_ports");
+	for (size_t i = 0; i < ARRAY_SIZE(default_amp_ports); i++) {
+		__u32 port = default_amp_ports[i];
+		__u8 reflector = 1;
+
+		if (bpf_map_update_elem(fd, &port, &reflector, BPF_ANY))
+			fail("writing amp port %u: %s", port, strerror(errno));
+	}
+	close(fd);
+}
+
 static const char *attach_mode_name(int ifindex)
 {
 	LIBBPF_OPTS(bpf_xdp_query_opts, query);
@@ -374,7 +461,7 @@ static int cmd_attach(int argc, char **argv)
 
 	if (mkdir(pin_dir, 0700) && errno != EEXIST)
 		fail("creating %s: %s", pin_dir, strerror(errno));
-	pin_path(config_path, sizeof(config_path), "xdp_presets_config");
+	pin_path(config_path, sizeof(config_path), "xdp_limits");
 	fresh = access(config_path, F_OK) != 0;
 
 	LIBBPF_OPTS(bpf_object_open_opts, open_opts, .pin_root_path = pin_dir);
@@ -388,6 +475,8 @@ static int cmd_attach(int argc, char **argv)
 		     "which discards live bans and loaded CIDR sets",
 		     object_path, pin_dir);
 
+	if (fresh)
+		seed_filters();
 	if (fresh || preset_list)
 		seed_presets(preset_list);
 	if (trust_local)
@@ -493,6 +582,20 @@ static void print_presets(void)
 	close(fd);
 }
 
+static void print_limits(void)
+{
+	struct xdp_limits current;
+	__u32 zero = 0;
+	int fd = open_map("xdp_limits");
+
+	if (bpf_map_lookup_elem(fd, &zero, &current))
+		fail("reading limits: %s", strerror(errno));
+	close(fd);
+	for (size_t i = 0; i < ARRAY_SIZE(limits); i++)
+		printf("limit %-14s %llu\n", limits[i].name,
+		       (unsigned long long)*(__u64 *)((char *)&current + limits[i].offset));
+}
+
 static void print_stats(void)
 {
 	int fd = open_map("xdp_stats");
@@ -521,7 +624,71 @@ static int cmd_status(void)
 {
 	print_links();
 	print_presets();
+	print_limits();
 	print_stats();
+	return 0;
+}
+
+static int cmd_limit(int argc, char **argv)
+{
+	struct xdp_limits current;
+	__u32 zero = 0;
+	int fd;
+
+	if (argc == 1) {
+		print_limits();
+		return 0;
+	}
+	if (argc % 2 == 0)
+		usage();
+
+	fd = open_map("xdp_limits");
+	if (bpf_map_lookup_elem(fd, &zero, &current))
+		fail("reading limits: %s", strerror(errno));
+	for (int i = 1; i < argc; i += 2) {
+		const struct limit *limit = NULL;
+		char *end;
+		unsigned long long value;
+
+		for (size_t j = 0; j < ARRAY_SIZE(limits); j++)
+			if (!strcmp(limits[j].name, argv[i]))
+				limit = &limits[j];
+		if (!limit)
+			fail("unknown limit: %s", argv[i]);
+
+		errno = 0;
+		value = strtoull(argv[i + 1], &end, 10);
+		if (errno || end == argv[i + 1] || *end || *argv[i + 1] == '-')
+			fail("invalid value: %s", argv[i + 1]);
+		*(__u64 *)((char *)&current + limit->offset) = value;
+	}
+	if (bpf_map_update_elem(fd, &zero, &current, BPF_ANY))
+		fail("writing limits: %s", strerror(errno));
+	close(fd);
+	return 0;
+}
+
+static int cmd_amp(int argc, char **argv)
+{
+	char *end;
+	unsigned long port;
+	__u32 key;
+	__u8 reflector;
+	int fd;
+
+	if (argc != 3 || (strcmp(argv[1], "add") && strcmp(argv[1], "del")))
+		usage();
+	errno = 0;
+	port = strtoul(argv[2], &end, 10);
+	if (errno || end == argv[2] || *end || port > 65535)
+		fail("invalid port: %s", argv[2]);
+
+	key = (__u32)port;
+	reflector = !strcmp(argv[1], "add");
+	fd = open_map("xdp_amp_ports");
+	if (bpf_map_update_elem(fd, &key, &reflector, BPF_ANY))
+		fail("writing amp port: %s", strerror(errno));
+	close(fd);
 	return 0;
 }
 
@@ -813,6 +980,10 @@ int main(int argc, char **argv)
 		return cmd_detach(argc, argv);
 	if (!strcmp(command, "status"))
 		return cmd_status();
+	if (!strcmp(command, "limit"))
+		return cmd_limit(argc, argv);
+	if (!strcmp(command, "amp"))
+		return cmd_amp(argc, argv);
 	if (!strcmp(command, "preset"))
 		return cmd_preset(argc, argv);
 	if (!strcmp(command, "ban"))

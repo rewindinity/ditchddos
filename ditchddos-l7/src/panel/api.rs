@@ -92,6 +92,11 @@ struct XdpPresets {
     preset_anti_amp: bool,
     preset_tls_anomaly: bool,
     preset_quic_anomaly: bool,
+    preset_synflood: bool,
+    preset_icmp: bool,
+    preset_fragment: bool,
+    preset_l4_anomaly: bool,
+    preset_byte_rate: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -742,6 +747,11 @@ impl Panel {
                 preset_anti_amp: xdp.preset_anti_amp,
                 preset_tls_anomaly: xdp.preset_tls_anomaly,
                 preset_quic_anomaly: xdp.preset_quic_anomaly,
+                preset_synflood: xdp.preset_synflood,
+                preset_icmp: xdp.preset_icmp,
+                preset_fragment: xdp.preset_fragment,
+                preset_l4_anomaly: xdp.preset_l4_anomaly,
+                preset_byte_rate: xdp.preset_byte_rate,
             },
         })
     }
@@ -783,6 +793,11 @@ impl Panel {
             xdp.preset_anti_amp = update.preset_anti_amp;
             xdp.preset_tls_anomaly = update.preset_tls_anomaly;
             xdp.preset_quic_anomaly = update.preset_quic_anomaly;
+            xdp.preset_synflood = update.preset_synflood;
+            xdp.preset_icmp = update.preset_icmp;
+            xdp.preset_fragment = update.preset_fragment;
+            xdp.preset_l4_anomaly = update.preset_l4_anomaly;
+            xdp.preset_byte_rate = update.preset_byte_rate;
             Ok(())
         })
         .await?;
@@ -1038,10 +1053,7 @@ impl Panel {
 
         let bans = self.bans(uri).await;
         let lists = || bans.iter().filter_map(|node| node.list.as_ref());
-        let dropped_packets: u64 = lists()
-            .flat_map(|list| &list.bans)
-            .map(|ban| ban.dropped_packets)
-            .sum();
+        let dropped_packets: u64 = lists().map(|list| list.dropped_total).sum();
 
         let (mode, database_configured) = {
             let config = self.context.engine.load();

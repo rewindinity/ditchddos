@@ -14,8 +14,10 @@ use tokio::runtime::Handle;
 pub use manager::{SyncReport, XdpManager};
 pub use maps::{
     CIDR_ACTION_DROP, CIDR_ACTION_PASS, CIDR_SET_MANAGED, CidrRule, PRESET_ANTI_AMP,
-    PRESET_DITCHDDOS, PRESET_GEOBLOCK, PRESET_MALICIOUS, PRESET_MANUAL, PRESET_NONE,
-    PRESET_QUIC_ANOMALY, PRESET_RATELIMIT, PRESET_TLS_ANOMALY, XdpError, XdpMaps,
+    PRESET_BYTE_RATE, PRESET_DITCHDDOS, PRESET_FRAGMENT, PRESET_GEOBLOCK, PRESET_ICMP,
+    PRESET_L4_ANOMALY, PRESET_MALICIOUS, PRESET_MANUAL, PRESET_NONE, PRESET_QUIC_ANOMALY,
+    PRESET_RATELIMIT, PRESET_SLOTS, PRESET_SYNFLOOD, PRESET_TLS_ANOMALY, STAT_MALFORMED,
+    STAT_NON_IP, STAT_PASSED, STAT_WHITELISTED, XdpError, XdpMaps,
 };
 
 /// A flood from many addresses must not grow this without limit. The eBPF maps are LRU for the same
@@ -36,6 +38,9 @@ pub struct BanRecord {
 pub struct BanList {
     /// Bans beyond the requested limit are counted here but not listed.
     pub total: u64,
+    /// Every packet XDP dropped, including those of presets that keep no ban.
+    #[serde(default)]
+    pub dropped_total: u64,
     /// `false` when no packets are being dropped for these bans: they only exist in memory, or the
     /// XDP program is not attached to any interface.
     pub enforced: bool,
@@ -154,6 +159,7 @@ impl XdpControl for BanTable {
         BanList {
             total: self.inner.entries.len() as u64,
             enforced: false,
+            dropped_total: 0,
             bans,
         }
     }

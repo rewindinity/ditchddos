@@ -16,6 +16,7 @@ const BPF_MAP_LOOKUP_BATCH: libc::c_int = 24;
 const BPF_LINK_TYPE_XDP: u32 = 6;
 
 pub(super) const BPF_MAP_TYPE_ARRAY: u32 = 2;
+pub(super) const BPF_MAP_TYPE_PERCPU_ARRAY: u32 = 6;
 pub(super) const BPF_MAP_TYPE_LRU_HASH: u32 = 9;
 pub(super) const BPF_MAP_TYPE_LPM_TRIE: u32 = 11;
 
@@ -173,8 +174,16 @@ impl Map {
         }
     }
 
+    /// A per-CPU map fills one rounded value per possible CPU, which the caller sizes.
     pub(super) fn lookup(&self, key: &[u8], value: &mut [u8]) -> io::Result<bool> {
-        self.check(key, Some(value));
+        if self.info.map_type == BPF_MAP_TYPE_PERCPU_ARRAY {
+            self.check(key, None);
+            let cpus = possible_cpus()?;
+            let cell = (self.info.value_size as usize).next_multiple_of(8);
+            assert_eq!(value.len(), cpus * cell, "per-CPU value size");
+        } else {
+            self.check(key, Some(value));
+        }
         let mut attr = self.elem_attr(key, pointer(value.as_mut_ptr()));
         // SAFETY: `check` proved both buffers match the sizes the kernel uses for this map.
         match unsafe { bpf(BPF_MAP_LOOKUP_ELEM, &mut attr) } {
@@ -273,6 +282,23 @@ impl Map {
             started = true;
         }
     }
+}
+
+/// Per-CPU map values are sized by this and not by the online count, which can be lower.
+pub(super) fn possible_cpus() -> io::Result<usize> {
+    let ranges = std::fs::read_to_string("/sys/devices/system/cpu/possible")?;
+    let invalid = || io::Error::from(io::ErrorKind::InvalidData);
+
+    let mut cpus = 0;
+    for range in ranges.trim().split(',') {
+        let (first, last) = range.split_once('-').unwrap_or((range, range));
+        let first: usize = first.parse().map_err(|_| invalid())?;
+        let last: usize = last.parse().map_err(|_| invalid())?;
+        cpus = cpus
+            .max(last.checked_add(1).ok_or_else(invalid)?)
+            .max(first + 1);
+    }
+    Ok(cpus)
 }
 
 /// The clock behind `bpf_ktime_get_ns()`.

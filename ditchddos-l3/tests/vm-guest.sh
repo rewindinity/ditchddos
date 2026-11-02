@@ -49,7 +49,7 @@ request() {
 status_is() { [ "$(request "$2")" = "$1" ]; }
 times_out() { ! client curl -s -o /dev/null --max-time 2 -H 'Host: e2e.test' http://10.99.0.1:8080/; }
 api() { curl -s --max-time 2 -H "Authorization: Bearer $API_KEY" "$@"; }
-api_has() { api "$API/cluster/v1/xdp/bans" | grep -q "$1"; }
+api_has() { api "$API/cluster/v1/xdp/bans" | grep -Eq "$1"; }
 dropped_packets_recorded() { api "$API/cluster/v1/xdp/bans" | grep -Eq '"dropped_packets":[1-9]'; }
 
 push_preset_ditchddos() {
@@ -152,6 +152,18 @@ scenario_standalone() {
 	xdp cidr del 10.99.0.0/24
 	xdp preset geoblock off
 	check "drops are counted per preset" output_has 'drop_malicious *[1-9]' xdp status
+
+	check "the reply boundary comes from the kernel" output_has 'limit amp_ephemeral *32768' xdp status
+	xdp limit icmp_pps 1 icmp_burst 2
+	check "limits can be changed live" output_has 'limit icmp_pps *1$' xdp limit
+	sleep 3
+	client ping -c 8 -i 0.02 -W 1 -q 10.99.0.1 >/dev/null 2>&1
+	check "an echo flood is metered on real packets" output_has 'drop_icmp *[1-9]' xdp status
+	xdp limit icmp_pps 100 icmp_burst 200
+	check "ping works again under the default budget" reachable
+	check "a fragmented ping survives the fragment filter" \
+		client ping -c 1 -W 2 -q -s 4000 10.99.0.1
+	check "an IPv6 fragmented ping survives too" client ping -6 -c 1 -W 2 -q -s 4000 fd99::1
 }
 
 scenario_rust_maps() {
@@ -328,12 +340,31 @@ scenario_set_sync() {
 	stop_l7
 }
 
+scenario_presets_from_l7() {
+	start_l7
+	config_flag preset_icmp false
+	push_config
+	check "a pushed config switches a filter preset off" \
+		eventually output_has 'preset icmp *off' xdp status
+	config_flag preset_icmp true
+	push_config
+	check "and back on" eventually output_has 'preset icmp *on' xdp status
+
+	xdp limit icmp_pps 1 icmp_burst 1
+	sleep 2
+	client ping -c 6 -i 0.02 -W 1 -q 10.99.0.1 >/dev/null 2>&1
+	xdp limit icmp_pps 100 icmp_burst 200
+	check "drops without a ban reach the API total" api_has '"dropped_total":[1-9]'
+	stop_l7
+}
+
 setup_network
 scenario_datapath
 scenario_standalone
 scenario_rust_maps
 scenario_l7
 scenario_set_sync
+scenario_presets_from_l7
 
 echo "failures: $failures"
 [ "$failures" -eq 0 ]
