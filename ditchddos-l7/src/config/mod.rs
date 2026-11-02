@@ -9,6 +9,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use thiserror::Error;
+use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
 pub use model::*;
@@ -80,6 +81,7 @@ fn generate_server_secret() -> Result<String, ConfigError> {
 pub struct ConfigEngine {
     config_path: PathBuf,
     current: Arc<ArcSwap<DitchConfig>>,
+    changes: watch::Sender<()>,
 }
 
 impl ConfigEngine {
@@ -99,10 +101,7 @@ impl ConfigEngine {
             default_cfg
         };
 
-        let engine = Self {
-            config_path,
-            current: Arc::new(ArcSwap::from_pointee(initial_config)),
-        };
+        let engine = Self::new(config_path, initial_config);
 
         engine.sync_with_postgres_if_configured().await?;
         engine.ensure_strong_server_secret().await?;
@@ -121,10 +120,27 @@ impl ConfigEngine {
             default_cfg
         };
 
-        Ok(Self {
+        Ok(Self::new(config_path, initial_config))
+    }
+
+    fn new(config_path: PathBuf, initial_config: DitchConfig) -> Self {
+        Self {
             config_path,
             current: Arc::new(ArcSwap::from_pointee(initial_config)),
-        })
+            changes: watch::Sender::new(()),
+        }
+    }
+
+    fn publish(&self, config: Arc<DitchConfig>) {
+        self.current.store(config);
+        self.changes.send_replace(());
+    }
+
+    /// For background workers that keep state derived from the configuration. Request handling
+    /// reads the pointer instead.
+    #[must_use]
+    pub fn subscribe(&self) -> watch::Receiver<()> {
+        self.changes.subscribe()
     }
 
     /// Lock-free read of the active configuration pointer.
@@ -149,7 +165,7 @@ impl ConfigEngine {
     pub fn save_local(&self, new_config: DitchConfig) -> Result<Arc<DitchConfig>, ConfigError> {
         Self::atomic_write_to_disk(&self.config_path, &new_config)?;
         let shared = Arc::new(new_config);
-        self.current.store(Arc::clone(&shared));
+        self.publish(Arc::clone(&shared));
         info!(
             path = %self.config_path.display(),
             "Atomically saved configuration and swapped ArcSwap pointer"
@@ -172,7 +188,7 @@ impl ConfigEngine {
 
     pub async fn reload(&self) -> Result<Arc<DitchConfig>, ConfigError> {
         let disk_config = Self::read_from_disk(&self.config_path)?;
-        self.current.store(Arc::new(disk_config));
+        self.publish(Arc::new(disk_config));
         self.sync_with_postgres_if_configured().await?;
         Ok(self.snapshot())
     }
@@ -210,7 +226,7 @@ impl ConfigEngine {
         match store.fetch_config(&current_snapshot.node_id).await? {
             Some(remote_cfg) => {
                 Self::atomic_write_to_disk(&self.config_path, &remote_cfg)?;
-                self.current.store(Arc::new(remote_cfg));
+                self.publish(Arc::new(remote_cfg));
                 info!(
                     node_id = %current_snapshot.node_id,
                     "Synchronized local config.json and ArcSwap from PostgreSQL `ditch_configs`"
@@ -429,6 +445,29 @@ mod tests {
         let engine = ConfigEngine::load_or_init(&cfg_path).await.expect("load");
 
         assert_eq!(engine.load().server_secret_key, config.server_secret_key);
+    }
+
+    #[tokio::test]
+    async fn subscribers_hear_about_every_way_of_replacing_the_config() {
+        let tmp = TempDir::new().expect("tempdir");
+        let cfg_path = tmp.path().join("config.json");
+        let engine = ConfigEngine::load_or_init_local(&cfg_path).expect("init local");
+        let mut changes = engine.subscribe();
+
+        assert!(!changes.has_changed().expect("sender alive"));
+
+        engine
+            .save_local(DitchConfig::default())
+            .expect("save_local");
+        assert!(changes.has_changed().expect("sender alive"));
+        changes.mark_unchanged();
+
+        engine.save(DitchConfig::default()).await.expect("save");
+        assert!(changes.has_changed().expect("sender alive"));
+        changes.mark_unchanged();
+
+        engine.reload().await.expect("reload");
+        assert!(changes.has_changed().expect("sender alive"));
     }
 
     #[test]

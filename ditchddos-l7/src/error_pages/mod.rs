@@ -24,7 +24,7 @@ pub(crate) use template::seed_template;
 use template::{PageValues, Template, default_page};
 
 /// An oversized page would hand attackers amplification on the path meant to shed their traffic.
-const MAX_TEMPLATE_BYTES: u64 = 1024 * 1024;
+pub(crate) const MAX_TEMPLATE_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy)]
 struct Rejection(RayId);

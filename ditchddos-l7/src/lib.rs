@@ -2,17 +2,21 @@
 
 pub mod challenge;
 pub mod cli;
+pub mod cluster;
 pub mod config;
 pub mod error_pages;
 pub mod ipset;
 pub mod layout;
 pub mod optimization;
+pub mod panel;
 pub mod proxy;
 pub mod server;
 pub mod static_host;
+pub mod telemetry;
 pub mod tls;
 pub mod uptime;
 pub mod waf;
+pub mod xdp;
 
 use thiserror::Error;
 use tracing::info;
@@ -22,6 +26,10 @@ pub use challenge::{
     VERIFY_POW_PATH,
 };
 pub use cli::{CliArgs, OperatingMode};
+pub use cluster::{
+    ClusterError, ClusterManager, ClusterService, NodeRefresh, NodeReply, NodeStatus, WorkerApi,
+    WorkerApiContext,
+};
 pub use config::{ConfigEngine, ConfigError, DitchConfig};
 pub use error_pages::{ErrorPages, ErrorPagesReloadReport, RayId};
 pub use ipset::{
@@ -33,18 +41,24 @@ pub use optimization::{
     CacheKey, CacheVariant, CachedResponse, ResponseCache, X_CACHE, client_accepts_gzip,
     is_compressible_content_type,
 };
+pub use panel::{LocalNode, PanelContext, PanelError, PanelServer};
 pub use proxy::{
     ActiveWsGuard, ActiveWsTracker, BackendOrigin, BackendPool, BackendScheme, ProxyError,
     ReverseProxy, ReverseProxyBuilder, WebSocketFrameViolation, WsFrameInspector,
 };
 pub use server::{L7Server, L7ServerBuilder, ServerError};
 pub use static_host::{StaticFileServer, StaticHostError, detect_mime_type};
+pub use telemetry::{
+    Counters, LogRecord, OverallRow, PostgresTelemetryStore, RequestProbe, RetentionCutoffs,
+    StoreOpener, Telemetry, TelemetryService, TelemetryStore, TelemetryStoreError,
+};
 pub use tls::{AcmeChallengeStore, AcmeError, AcmeManager, CertRegistry, Ja4Fingerprint, TlsError};
 pub use uptime::{BackendHealth, HealthTracker, UptimeFastPath};
 pub use waf::{
     BanPreset, BanRequest, BanSink, NoopBanSink, WafConfigError, WafDecision, WafEngine,
     WafRequest, WafRule, WafVerdict,
 };
+pub use xdp::{BanList, BanRecord, BanTable, XdpControl};
 
 #[derive(Debug, Error)]
 pub enum BootstrapError {
@@ -66,6 +80,7 @@ pub struct RuntimeContext {
     pub config_engine: ConfigEngine,
     pub ip_sets: IpSetManager,
     pub error_pages: ErrorPages,
+    pub bans: BanTable,
 }
 
 impl RuntimeContext {
@@ -111,6 +126,7 @@ impl RuntimeContext {
             config_engine,
             ip_sets,
             error_pages,
+            bans: BanTable::default(),
         })
     }
 }

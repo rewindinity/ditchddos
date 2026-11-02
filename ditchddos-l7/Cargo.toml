@@ -22,6 +22,10 @@ harness = false
 name = "pow_challenge"
 harness = false
 
+[[bench]]
+name = "telemetry_record"
+harness = false
+
 [dependencies]
 anyhow = "1.0"
 arc-swap = "1.7"

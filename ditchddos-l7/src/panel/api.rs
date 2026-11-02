@@ -1,0 +1,1158 @@
+use super::auth::{MIN_PASSWORD_CHARS, SESSION_COOKIE, hash_password, verify_password};
+use super::stats::{LogFilter, MAX_LOG_ROWS, StatsError};
+use super::{INITIAL_PASSWORD_FILE, Panel, assets};
+use crate::cluster::files::atomic_write_private;
+use crate::cluster::{FileKind, NodeReply, NodeStatus, sha256_hex};
+use crate::config::{
+    DitchConfig, DomainConfig, DomainMode, TelemetryMode, TlsCertConfig, normalize_domain,
+};
+use crate::ipset::{IpSetCategory, parse_cidr_entry};
+use crate::proxy::pool::ParsedBackendTarget;
+use crate::server::admin::{ApiResponse, Refusal, json_response, read_body, reply};
+use crate::tls::{is_valid_dns_domain_or_wildcard, load_certified_key_from_pem_bytes};
+use crate::waf::{BanPreset, WafEngine};
+use crate::xdp::BanList;
+use bytes::Bytes;
+use http::header::{
+    CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, ETAG, HOST, HeaderValue, IF_NONE_MATCH, ORIGIN,
+    REFERRER_POLICY, SET_COOKIE, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
+};
+use http::{Method, Request, Response, StatusCode, Uri};
+use http_body_util::Full;
+use hyper::body::Incoming;
+use percent_encoding::percent_decode_str;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const MAX_JSON_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CERT_BYTES: usize = 256 * 1024;
+const REQUEST_HEADER: &str = "x-ditch-panel";
+const MAX_RETENTION_HOURS: u32 = 10 * 365 * 24;
+const DEFAULT_LOG_ROWS: i64 = 100;
+const DEFAULT_BAN_ROWS: usize = 1000;
+
+/// No inline scripts or styles at all: logs show strings chosen by attackers, so this is the second
+/// line of defence behind never building HTML from them.
+const CONTENT_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; \
+     font-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; \
+     form-action 'self'; frame-ancestors 'none'";
+
+#[derive(Debug, Deserialize)]
+struct Login {
+    password: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct PasswordChange {
+    current: String,
+    new: String,
+}
+
+#[derive(Debug, Serialize)]
+struct DomainView {
+    domain: DomainConfig,
+    revision: String,
+    turnstile_secret_set: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct DomainUpdate {
+    domain: DomainConfig,
+    revision: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CertificateUpload {
+    certificate_pem: String,
+    private_key_pem: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct TelemetrySettings {
+    mode: TelemetryMode,
+    overall_retention_hours: u32,
+    full_retention_hours: u32,
+    /// Write-only: it can hold a password, so reads report `database_configured` instead.
+    #[serde(default, skip_serializing)]
+    postgres_url: Option<String>,
+    #[serde(default)]
+    database_configured: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct XdpPresets {
+    preset_ditchddos: bool,
+    preset_ratelimit: bool,
+    preset_geoblock: bool,
+    preset_malicious: bool,
+    preset_anti_amp: bool,
+    preset_tls_anomaly: bool,
+    preset_quic_anomaly: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct IpSetView {
+    category: FileKind,
+    name: String,
+    file: String,
+    ipv4_prefixes: usize,
+    ipv6_prefixes: usize,
+    invalid_lines: usize,
+    xdp: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct XdpSync {
+    enabled: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct NodeBans {
+    node: String,
+    list: Option<BanList>,
+    error: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct NodeOutcome {
+    node: String,
+    error: Option<String>,
+}
+
+fn outcomes<T>(replies: Vec<NodeReply<T>>) -> Vec<NodeOutcome> {
+    replies
+        .into_iter()
+        .map(|reply| NodeOutcome {
+            node: reply.url,
+            error: reply.result.err(),
+        })
+        .collect()
+}
+
+fn query_param(uri: &Uri, name: &str) -> Option<String> {
+    uri.query()?.split('&').find_map(|pair| {
+        let (key, value) = pair.split_once('=')?;
+        (key == name).then(|| {
+            percent_decode_str(&value.replace('+', " "))
+                .decode_utf8_lossy()
+                .into_owned()
+        })
+    })
+}
+
+fn non_empty(value: Option<String>) -> Option<String> {
+    value
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+fn session_token(req: &Request<Incoming>) -> Option<&str> {
+    req.headers()
+        .get_all(COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(';'))
+        .find_map(|pair| {
+            let (name, value) = pair.trim().split_once('=')?;
+            (name == SESSION_COOKIE).then_some(value)
+        })
+}
+
+/// A cross-site page can neither set this header without a preflight that nothing here answers, nor
+/// fake `Origin`, so both together rule out request forgery even where `SameSite` does not apply.
+fn is_same_origin(req: &Request<Incoming>) -> bool {
+    if !req.headers().contains_key(REQUEST_HEADER) {
+        return false;
+    }
+    let Some(origin) = req.headers().get(ORIGIN) else {
+        return true;
+    };
+    let host = req.headers().get(HOST).and_then(|host| host.to_str().ok());
+    let origin_host = origin
+        .to_str()
+        .ok()
+        .and_then(|origin| origin.split_once("://"))
+        .map(|(_, host)| host);
+    origin_host.is_some() && origin_host == host
+}
+
+fn domain_revision(domain: &DomainConfig) -> Result<String, Refusal> {
+    let canonical = serde_json::to_value(domain).map_err(Refusal::internal)?;
+    let bytes = serde_json::to_vec(&canonical).map_err(Refusal::internal)?;
+    Ok(sha256_hex(&bytes))
+}
+
+fn domain_view(domain: &DomainConfig) -> Result<DomainView, Refusal> {
+    let mut redacted = domain.clone();
+    redacted.challenge.turnstile_secret_key = None;
+    Ok(DomainView {
+        revision: domain_revision(domain)?,
+        turnstile_secret_set: domain.challenge.turnstile_secret_key.is_some(),
+        domain: redacted,
+    })
+}
+
+fn find_domain_index(config: &DitchConfig, name: &str) -> Result<usize, Refusal> {
+    let wanted = normalize_domain(name);
+    config
+        .domains
+        .iter()
+        .position(|domain| normalize_domain(&domain.domain) == wanted)
+        .ok_or_else(|| Refusal::not_found(format!("no domain named {name}")))
+}
+
+fn check_domain(
+    domain: &DomainConfig,
+    config: &DitchConfig,
+    replacing: Option<usize>,
+) -> Result<(), Refusal> {
+    let name = normalize_domain(&domain.domain);
+    if !is_valid_dns_domain_or_wildcard(&name) {
+        return Err(Refusal::unprocessable(format!(
+            "`{}` is not a valid domain name",
+            domain.domain
+        )));
+    }
+    let taken =
+        config.domains.iter().enumerate().any(|(index, other)| {
+            Some(index) != replacing && normalize_domain(&other.domain) == name
+        });
+    if taken {
+        return Err(Refusal::new(
+            StatusCode::CONFLICT,
+            format!("{name} is already configured"),
+        ));
+    }
+
+    match &domain.mode {
+        DomainMode::Proxy { backend_url } => {
+            ParsedBackendTarget::parse(backend_url)
+                .map_err(|err| Refusal::unprocessable(format!("backend address: {err}")))?;
+        }
+        DomainMode::Static { root_dir } => {
+            if !root_dir.is_absolute() {
+                return Err(Refusal::unprocessable(
+                    "the files directory must be an absolute path",
+                ));
+            }
+        }
+    }
+
+    let protocols = &domain.protocols;
+    if !(protocols.http1 || protocols.http2 || protocols.http3) {
+        return Err(Refusal::unprocessable("enable at least one HTTP version"));
+    }
+    if !(protocols.tls12 || protocols.tls13) {
+        return Err(Refusal::unprocessable("enable at least one TLS version"));
+    }
+    if protocols.http3 && !protocols.tls13 {
+        return Err(Refusal::unprocessable("HTTP/3 requires TLS 1.3"));
+    }
+    Ok(())
+}
+
+fn segment(raw: &str) -> String {
+    percent_decode_str(raw).decode_utf8_lossy().into_owned()
+}
+
+fn certificate_file_stem(domain: &str) -> String {
+    normalize_domain(domain).replace("*.", "wildcard.")
+}
+
+fn category_kind(category: IpSetCategory) -> FileKind {
+    match category {
+        IpSetCategory::GeoIp => FileKind::Geoip,
+        IpSetCategory::Malicious => FileKind::Malicious,
+        IpSetCategory::Uptime => FileKind::Uptime,
+    }
+}
+
+fn parse_ipset_kind(raw: &str) -> Result<FileKind, Refusal> {
+    match FileKind::parse(raw) {
+        Some(kind) if kind != FileKind::Template => Ok(kind),
+        _ => Err(Refusal::not_found("unknown IP set category")),
+    }
+}
+
+fn xdp_list(config: &mut DitchConfig, kind: FileKind) -> Option<&mut Vec<String>> {
+    match kind {
+        FileKind::Geoip => Some(&mut config.xdp.xdp_geoblock_sets),
+        FileKind::Malicious => Some(&mut config.xdp.xdp_malicious_sets),
+        FileKind::Uptime | FileKind::Template => None,
+    }
+}
+
+/// Matches how the loader names sets, which is what the XDP lists hold.
+fn set_name(kind: FileKind, file: &str) -> String {
+    let stem = crate::ipset::strip_cidr_suffix(file);
+    if kind == FileKind::Geoip {
+        stem.to_ascii_uppercase()
+    } else {
+        stem.to_owned()
+    }
+}
+
+fn set_xdp(list: &mut Vec<String>, name: &str, enabled: bool) {
+    list.retain(|entry| entry != name);
+    if enabled {
+        list.push(name.to_owned());
+    }
+}
+
+async fn json_body<T: DeserializeOwned>(req: Request<Incoming>) -> Result<T, Refusal> {
+    let bytes = read_body(req.into_body(), MAX_JSON_BYTES).await?;
+    serde_json::from_slice(&bytes).map_err(Refusal::bad_request)
+}
+
+fn with_header(
+    mut response: ApiResponse,
+    name: http::HeaderName,
+    value: HeaderValue,
+) -> ApiResponse {
+    response.headers_mut().insert(name, value);
+    response
+}
+
+impl Panel {
+    pub(super) async fn handle(&self, req: Request<Incoming>, peer: SocketAddr) -> ApiResponse {
+        let path = req.uri().path().to_owned();
+        let mut response = match path.strip_prefix("/api/") {
+            Some(route) => self.api(req, peer, route).await,
+            None => Self::asset(&req, &path),
+        };
+
+        let headers = response.headers_mut();
+        headers.insert(
+            CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(CONTENT_POLICY),
+        );
+        headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+        headers.insert(X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+        headers.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+        response
+    }
+
+    fn asset(req: &Request<Incoming>, path: &str) -> ApiResponse {
+        if !matches!(*req.method(), Method::GET | Method::HEAD) {
+            return reply(Err::<(), _>(Refusal::new(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "method not allowed",
+            )));
+        }
+        let file = if path == "/" {
+            "index.html"
+        } else {
+            path.trim_start_matches('/')
+        };
+        let Some(asset) = assets::find(file) else {
+            return reply(Err::<(), _>(Refusal::not_found("not found")));
+        };
+
+        let etag = HeaderValue::from_str(&asset.etag).ok();
+        let unchanged = req
+            .headers()
+            .get(IF_NONE_MATCH)
+            .is_some_and(|presented| Some(presented) == etag.as_ref());
+        let mut response = if unchanged {
+            let mut response = Response::new(Full::new(Bytes::new()));
+            *response.status_mut() = StatusCode::NOT_MODIFIED;
+            response
+        } else {
+            let mut response = Response::new(Full::new(Bytes::from_static(asset.bytes)));
+            response
+                .headers_mut()
+                .insert(CONTENT_TYPE, HeaderValue::from_static(asset.content_type));
+            response
+        };
+
+        let headers = response.headers_mut();
+        headers.insert(
+            http::header::CACHE_CONTROL,
+            HeaderValue::from_static("no-cache"),
+        );
+        if let Some(etag) = etag {
+            headers.insert(ETAG, etag);
+        }
+        response
+    }
+
+    fn is_signed_in(&self, req: &Request<Incoming>) -> bool {
+        session_token(req).is_some_and(|token| self.sessions.is_valid(token))
+    }
+
+    async fn api(&self, req: Request<Incoming>, peer: SocketAddr, route: &str) -> ApiResponse {
+        let method = req.method().clone();
+        let mutating = !matches!(method, Method::GET | Method::HEAD);
+        if mutating && !is_same_origin(&req) {
+            return reply(Err::<(), _>(Refusal::new(
+                StatusCode::FORBIDDEN,
+                "cross-site request refused",
+            )));
+        }
+
+        let segments: Vec<String> = route.split('/').map(segment).collect();
+        let parts: Vec<&str> = segments.iter().map(String::as_str).collect();
+
+        let mut response = match (&method, parts.as_slice()) {
+            (&Method::POST, ["login"]) => self.login(req, peer).await,
+            (&Method::GET, ["session"]) => reply(Ok(self.session(&req))),
+            _ if !self.is_signed_in(&req) => reply(Err::<(), _>(Refusal::new(
+                StatusCode::UNAUTHORIZED,
+                "sign in first",
+            ))),
+            _ => self.signed_in_route(&method, &parts, req).await,
+        };
+        response.headers_mut().insert(
+            http::header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
+        );
+        response
+    }
+
+    async fn signed_in_route(
+        &self,
+        method: &Method,
+        parts: &[&str],
+        req: Request<Incoming>,
+    ) -> ApiResponse {
+        match (method, parts) {
+            (&Method::POST, ["logout"]) => self.logout(&req),
+            (&Method::POST, ["password"]) => reply(self.change_password(req).await),
+
+            (&Method::GET, ["overview"]) => reply(Ok(self.overview(req.uri()).await)),
+            (&Method::GET, ["logs"]) => reply(self.logs(req.uri()).await),
+
+            (&Method::GET, ["domains"]) => reply(self.domains()),
+            (&Method::POST, ["domains"]) => reply(self.create_domain(req).await),
+            (&Method::PUT, ["domains", name]) => reply(self.update_domain(name, req).await),
+            (&Method::DELETE, ["domains", name]) => reply(self.delete_domain(name).await),
+            (&Method::POST, ["domains", name, "purge"]) => reply(self.purge(name).await),
+            (&Method::PUT, ["domains", name, "certificate"]) => {
+                reply(self.upload_certificate(name, req).await)
+            }
+
+            (&Method::GET, ["settings"]) => reply(Ok(self.settings())),
+            (&Method::PUT, ["settings", "telemetry"]) => reply(self.update_telemetry(req).await),
+            (&Method::PUT, ["settings", "xdp"]) => reply(self.update_presets(req).await),
+
+            (&Method::GET, ["ipsets"]) => reply(Ok(self.ip_sets())),
+            (&Method::PUT, ["ipsets", category, file]) => {
+                reply(self.upload_ip_set(category, file, req).await)
+            }
+            (&Method::DELETE, ["ipsets", category, file]) => {
+                reply(self.delete_ip_set(category, file).await)
+            }
+            (&Method::PUT, ["ipsets", category, file, "xdp"]) => {
+                reply(self.set_ip_set_xdp(category, file, req).await)
+            }
+
+            (&Method::GET, ["templates", name @ ..]) => reply(self.read_template(name).await),
+            (&Method::PUT, ["templates", name @ ..]) => reply(self.write_template(name, req).await),
+
+            (&Method::GET, ["bans"]) => reply(Ok(self.bans(req.uri()).await)),
+            (&Method::DELETE, ["bans", ip]) => reply(self.unban(ip).await),
+            (&Method::DELETE, ["presets", preset]) => reply(self.flush_preset(preset).await),
+
+            _ => reply(Err::<(), _>(Refusal::not_found("unknown route"))),
+        }
+    }
+
+    fn session(&self, req: &Request<Incoming>) -> serde_json::Value {
+        let config = self.context.engine.load();
+        json!({
+            "signed_in": self.is_signed_in(req),
+            "node_id": config.node_id,
+            "mode": self.context.mode,
+        })
+    }
+
+    async fn verify(&self, password: String) -> Result<bool, Refusal> {
+        let Some(stored) = self.context.engine.load().panel.password_hash.clone() else {
+            return Ok(false);
+        };
+        let Ok(_permit) = self.hashing.try_acquire() else {
+            return Err(Refusal::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too many sign-in attempts at once; try again shortly",
+            ));
+        };
+        tokio::task::spawn_blocking(move || verify_password(&stored, &password))
+            .await
+            .map_err(Refusal::internal)
+    }
+
+    async fn login(&self, req: Request<Incoming>, peer: SocketAddr) -> ApiResponse {
+        let client = peer.ip().to_canonical();
+        let now = Instant::now();
+        if self.throttle.is_blocked(client, now) {
+            return reply(Err::<(), _>(Refusal::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too many failed attempts; wait a minute and try again",
+            )));
+        }
+
+        let login: Login = match json_body(req).await {
+            Ok(login) => login,
+            Err(refusal) => return reply(Err::<(), _>(refusal)),
+        };
+        match self.verify(login.password).await {
+            Ok(true) => {}
+            Ok(false) => {
+                self.throttle.record_failure(client, now);
+                return reply(Err::<(), _>(Refusal::new(
+                    StatusCode::UNAUTHORIZED,
+                    "wrong password",
+                )));
+            }
+            Err(refusal) => return reply(Err::<(), _>(refusal)),
+        }
+
+        self.throttle.clear(client);
+        let ttl = Duration::from_secs(self.context.engine.load().panel.session_ttl_secs.max(60));
+        let Some(token) = self.sessions.create(ttl) else {
+            return reply(Err::<(), _>(Refusal::internal("no randomness available")));
+        };
+
+        let secure = if self.secure_cookies { "; Secure" } else { "" };
+        let cookie = format!(
+            "{SESSION_COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}{secure}",
+            ttl.as_secs()
+        );
+        match HeaderValue::from_str(&cookie) {
+            Ok(cookie) => with_header(
+                json_response(StatusCode::OK, &json!({})),
+                SET_COOKIE,
+                cookie,
+            ),
+            Err(err) => reply(Err::<(), _>(Refusal::internal(err))),
+        }
+    }
+
+    fn logout(&self, req: &Request<Incoming>) -> ApiResponse {
+        if let Some(token) = session_token(req) {
+            self.sessions.end(token);
+        }
+        with_header(
+            json_response(StatusCode::OK, &json!({})),
+            SET_COOKIE,
+            HeaderValue::from_static("ditch_panel=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"),
+        )
+    }
+
+    async fn change_password(&self, req: Request<Incoming>) -> Result<serde_json::Value, Refusal> {
+        let change: PasswordChange = json_body(req).await?;
+        if change.new.chars().count() < MIN_PASSWORD_CHARS {
+            return Err(Refusal::unprocessable(format!(
+                "use at least {MIN_PASSWORD_CHARS} characters"
+            )));
+        }
+        if !self.verify(change.current).await? {
+            return Err(Refusal::new(
+                StatusCode::FORBIDDEN,
+                "the current password is wrong",
+            ));
+        }
+
+        let hash = tokio::task::spawn_blocking(move || hash_password(&change.new))
+            .await
+            .map_err(Refusal::internal)?
+            .ok_or_else(|| Refusal::internal("no randomness available"))?;
+        self.edit_config(move |config| {
+            config.panel.password_hash = Some(hash);
+            Ok(())
+        })
+        .await?;
+
+        // Anyone holding the old password may hold a session too.
+        self.sessions.end_all();
+        let _ = std::fs::remove_file(self.context.layout.base_dir().join(INITIAL_PASSWORD_FILE));
+        Ok(json!({}))
+    }
+
+    async fn edit_config(
+        &self,
+        change: impl FnOnce(&mut DitchConfig) -> Result<(), Refusal>,
+    ) -> Result<Arc<DitchConfig>, Refusal> {
+        let _serialized = self.config_edits.lock().await;
+
+        let mut next = (*self.context.engine.snapshot()).clone();
+        change(&mut next)?;
+        WafEngine::validate(&next).map_err(Refusal::unprocessable)?;
+
+        let applied = self
+            .context
+            .engine
+            .save(next)
+            .await
+            .map_err(Refusal::internal)?;
+        if let Some(local) = &self.context.local {
+            local.refresh.refresh(Arc::clone(&applied)).await;
+        }
+        Ok(applied)
+    }
+
+    fn domains(&self) -> Result<Vec<DomainView>, Refusal> {
+        self.context
+            .engine
+            .load()
+            .domains
+            .iter()
+            .map(domain_view)
+            .collect()
+    }
+
+    async fn create_domain(&self, req: Request<Incoming>) -> Result<DomainView, Refusal> {
+        let update: DomainUpdate = json_body(req).await?;
+        let mut domain = update.domain;
+        domain.domain = normalize_domain(&domain.domain).into_owned();
+        domain.challenge.turnstile_secret_key = domain
+            .challenge
+            .turnstile_secret_key
+            .filter(|key| !key.is_empty());
+
+        let created = domain.clone();
+        self.edit_config(move |config| {
+            check_domain(&domain, config, None)?;
+            config.domains.push(domain);
+            Ok(())
+        })
+        .await?;
+        domain_view(&created)
+    }
+
+    async fn update_domain(
+        &self,
+        name: &str,
+        req: Request<Incoming>,
+    ) -> Result<DomainView, Refusal> {
+        let update: DomainUpdate = json_body(req).await?;
+        let mut replacement = update.domain;
+        replacement.domain = normalize_domain(&replacement.domain).into_owned();
+
+        let mut stored = None;
+        let result = &mut stored;
+        self.edit_config(move |config| {
+            let index = find_domain_index(config, name)?;
+            let current = &config.domains[index];
+            if let Some(revision) = &update.revision
+                && *revision != domain_revision(current)?
+            {
+                return Err(Refusal::new(
+                    StatusCode::CONFLICT,
+                    "someone else changed this domain; reload it and try again",
+                ));
+            }
+
+            // The secret never leaves the server, so a form cannot send it back.
+            replacement.challenge.turnstile_secret_key =
+                match replacement.challenge.turnstile_secret_key.take() {
+                    None => current.challenge.turnstile_secret_key.clone(),
+                    Some(key) if key.is_empty() => None,
+                    some => some,
+                };
+
+            check_domain(&replacement, config, Some(index))?;
+            config.domains[index] = replacement.clone();
+            *result = Some(replacement);
+            Ok(())
+        })
+        .await?;
+
+        domain_view(&stored.ok_or_else(|| Refusal::internal("domain was not stored"))?)
+    }
+
+    async fn delete_domain(&self, name: &str) -> Result<serde_json::Value, Refusal> {
+        self.edit_config(|config| {
+            let index = find_domain_index(config, name)?;
+            config.domains.remove(index);
+            Ok(())
+        })
+        .await?;
+        Ok(json!({}))
+    }
+
+    async fn purge(&self, name: &str) -> Result<Vec<NodeOutcome>, Refusal> {
+        let config = self.context.engine.snapshot();
+        let domain = &config.domains[find_domain_index(&config, name)?].domain;
+
+        if let Some(local) = &self.context.local {
+            local.cache.invalidate_domain(domain);
+        }
+        Ok(outcomes(self.context.manager.purge_cache(domain).await))
+    }
+
+    async fn upload_certificate(
+        &self,
+        name: &str,
+        req: Request<Incoming>,
+    ) -> Result<DomainView, Refusal> {
+        let bytes = read_body(req.into_body(), MAX_CERT_BYTES).await?;
+        let upload: CertificateUpload =
+            serde_json::from_slice(&bytes).map_err(Refusal::bad_request)?;
+        load_certified_key_from_pem_bytes(
+            upload.certificate_pem.as_bytes(),
+            upload.private_key_pem.as_bytes(),
+            name,
+        )
+        .map_err(Refusal::unprocessable)?;
+
+        let config = self.context.engine.snapshot();
+        let index = find_domain_index(&config, name)?;
+        let stem = certificate_file_stem(&config.domains[index].domain);
+        let (cert_file, key_file) = (format!("{stem}.pem"), format!("{stem}.key"));
+        let dir = self.context.layout.certs_custom_dir();
+        atomic_write_private(&dir.join(&cert_file), upload.certificate_pem.as_bytes())
+            .map_err(Refusal::internal)?;
+        atomic_write_private(&dir.join(&key_file), upload.private_key_pem.as_bytes())
+            .map_err(Refusal::internal)?;
+
+        let applied = self
+            .edit_config(|config| {
+                let index = find_domain_index(config, name)?;
+                config.domains[index].tls = TlsCertConfig::Custom {
+                    cert_path: cert_file.into(),
+                    key_path: key_file.into(),
+                };
+                Ok(())
+            })
+            .await?;
+        domain_view(&applied.domains[find_domain_index(&applied, name)?])
+    }
+
+    fn settings(&self) -> serde_json::Value {
+        let config = self.context.engine.load();
+        let xdp = &config.xdp;
+        json!({
+            "telemetry": TelemetrySettings {
+                mode: config.telemetry.mode,
+                overall_retention_hours: config.telemetry.overall_retention_hours,
+                full_retention_hours: config.telemetry.full_retention_hours,
+                postgres_url: None,
+                database_configured: config.telemetry_postgres_url().is_some(),
+            },
+            "xdp": XdpPresets {
+                preset_ditchddos: xdp.preset_ditchddos,
+                preset_ratelimit: xdp.preset_ratelimit,
+                preset_geoblock: xdp.preset_geoblock,
+                preset_malicious: xdp.preset_malicious,
+                preset_anti_amp: xdp.preset_anti_amp,
+                preset_tls_anomaly: xdp.preset_tls_anomaly,
+                preset_quic_anomaly: xdp.preset_quic_anomaly,
+            },
+        })
+    }
+
+    async fn update_telemetry(&self, req: Request<Incoming>) -> Result<serde_json::Value, Refusal> {
+        let update: TelemetrySettings = json_body(req).await?;
+        if update.overall_retention_hours > MAX_RETENTION_HOURS
+            || update.full_retention_hours > MAX_RETENTION_HOURS
+        {
+            return Err(Refusal::unprocessable("keep retention under ten years"));
+        }
+
+        self.edit_config(move |config| {
+            config.telemetry.mode = update.mode;
+            config.telemetry.overall_retention_hours = update.overall_retention_hours;
+            config.telemetry.full_retention_hours = update.full_retention_hours;
+            if let Some(url) = non_empty(update.postgres_url) {
+                config.telemetry.postgres_url = Some(url);
+            }
+            if update.mode != TelemetryMode::Off && config.telemetry_postgres_url().is_none() {
+                return Err(Refusal::unprocessable(
+                    "add a database address before turning statistics on",
+                ));
+            }
+            Ok(())
+        })
+        .await?;
+        Ok(self.settings())
+    }
+
+    async fn update_presets(&self, req: Request<Incoming>) -> Result<serde_json::Value, Refusal> {
+        let update: XdpPresets = json_body(req).await?;
+        self.edit_config(move |config| {
+            let xdp = &mut config.xdp;
+            xdp.preset_ditchddos = update.preset_ditchddos;
+            xdp.preset_ratelimit = update.preset_ratelimit;
+            xdp.preset_geoblock = update.preset_geoblock;
+            xdp.preset_malicious = update.preset_malicious;
+            xdp.preset_anti_amp = update.preset_anti_amp;
+            xdp.preset_tls_anomaly = update.preset_tls_anomaly;
+            xdp.preset_quic_anomaly = update.preset_quic_anomaly;
+            Ok(())
+        })
+        .await?;
+        Ok(self.settings())
+    }
+
+    fn ip_sets(&self) -> Vec<IpSetView> {
+        let config = self.context.engine.load();
+        let snapshot = self.context.ip_sets.load();
+        snapshot
+            .sets()
+            .iter()
+            .map(|set| {
+                let category = category_kind(set.category);
+                let xdp = match category {
+                    FileKind::Geoip => Some(config.xdp.xdp_geoblock_sets.contains(&set.name)),
+                    FileKind::Malicious => Some(config.xdp.xdp_malicious_sets.contains(&set.name)),
+                    FileKind::Uptime | FileKind::Template => None,
+                };
+                IpSetView {
+                    category,
+                    name: set.name.clone(),
+                    file: set
+                        .path
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    ipv4_prefixes: set.ipv4_prefixes,
+                    ipv6_prefixes: set.ipv6_prefixes,
+                    invalid_lines: set.invalid_lines,
+                    xdp,
+                }
+            })
+            .collect()
+    }
+
+    async fn on_files<T: Send + 'static>(
+        &self,
+        task: impl FnOnce(crate::cluster::SyncedFiles) -> Result<T, crate::cluster::SyncedFileError>
+        + Send
+        + 'static,
+    ) -> Result<T, Refusal> {
+        let files = self.files.clone();
+        match tokio::task::spawn_blocking(move || task(files)).await {
+            Ok(outcome) => Ok(outcome?),
+            Err(err) => Err(Refusal::internal(err)),
+        }
+    }
+
+    async fn reload_ip_sets(&self) -> Result<(), Refusal> {
+        self.context
+            .ip_sets
+            .reload()
+            .await
+            .map_err(Refusal::unprocessable)?;
+        self.context.manager.request_sync();
+        Ok(())
+    }
+
+    async fn upload_ip_set(
+        &self,
+        category: &str,
+        file: &str,
+        req: Request<Incoming>,
+    ) -> Result<Vec<IpSetView>, Refusal> {
+        let kind = parse_ipset_kind(category)?;
+        if !kind.accepts_name(file) {
+            return Err(Refusal::unprocessable(
+                "use a name like PL.cidr: letters, digits, dots, dashes and underscores",
+            ));
+        }
+
+        // Names match without case, so `pl.cidr` beside `PL.cidr` would stop every later reload.
+        let existing = self.ip_sets().into_iter().find(|set| {
+            set.category == kind && set.file.eq_ignore_ascii_case(file) && set.file != file
+        });
+        if let Some(existing) = existing {
+            return Err(Refusal::new(
+                StatusCode::CONFLICT,
+                format!("{} already exists under that name", existing.file),
+            ));
+        }
+
+        let wants_xdp = query_param(req.uri(), "xdp").as_deref() == Some("true");
+        let bytes = read_body(req.into_body(), kind.max_bytes()).await?;
+        let name = file.to_owned();
+        self.on_files(move |files| files.write(kind, &name, &bytes))
+            .await?;
+        self.reload_ip_sets().await?;
+
+        if wants_xdp {
+            let set = set_name(kind, file);
+            self.edit_config(move |config| {
+                if let Some(list) = xdp_list(config, kind) {
+                    set_xdp(list, &set, true);
+                }
+                Ok(())
+            })
+            .await?;
+        }
+        Ok(self.ip_sets())
+    }
+
+    async fn delete_ip_set(&self, category: &str, file: &str) -> Result<Vec<IpSetView>, Refusal> {
+        let kind = parse_ipset_kind(category)?;
+        let name = file.to_owned();
+        let removed = self
+            .on_files(move |files| files.remove(kind, &name))
+            .await?;
+        if !removed {
+            return Err(Refusal::not_found(format!("no set named {file}")));
+        }
+        self.reload_ip_sets().await?;
+
+        let set = set_name(kind, file);
+        self.edit_config(move |config| {
+            if let Some(list) = xdp_list(config, kind) {
+                set_xdp(list, &set, false);
+            }
+            Ok(())
+        })
+        .await?;
+        Ok(self.ip_sets())
+    }
+
+    async fn set_ip_set_xdp(
+        &self,
+        category: &str,
+        file: &str,
+        req: Request<Incoming>,
+    ) -> Result<Vec<IpSetView>, Refusal> {
+        let kind = parse_ipset_kind(category)?;
+        let sync: XdpSync = json_body(req).await?;
+        let set = set_name(kind, file);
+        self.edit_config(move |config| {
+            let list = xdp_list(config, kind)
+                .ok_or_else(|| Refusal::unprocessable("this kind of set never goes to XDP"))?;
+            set_xdp(list, &set, sync.enabled);
+            Ok(())
+        })
+        .await?;
+        Ok(self.ip_sets())
+    }
+
+    async fn read_template(&self, name: &[&str]) -> Result<serde_json::Value, Refusal> {
+        let name = name.join("/");
+        let shown = name.clone();
+        let bytes = self
+            .on_files(move |files| files.read(FileKind::Template, &name))
+            .await
+            .map_err(|_| Refusal::not_found(format!("no template named {shown}")))?;
+        Ok(json!({ "html": String::from_utf8_lossy(&bytes) }))
+    }
+
+    async fn write_template(
+        &self,
+        name: &[&str],
+        req: Request<Incoming>,
+    ) -> Result<serde_json::Value, Refusal> {
+        let name = name.join("/");
+        let bytes = read_body(req.into_body(), FileKind::Template.max_bytes()).await?;
+        self.on_files(move |files| files.write(FileKind::Template, &name, &bytes))
+            .await?;
+
+        if let Some(local) = &self.context.local {
+            local
+                .refresh
+                .error_pages
+                .reload(self.context.engine.snapshot())
+                .await;
+        }
+        self.context.manager.request_sync();
+        Ok(json!({}))
+    }
+
+    async fn bans(&self, uri: &Uri) -> Vec<NodeBans> {
+        let limit = query_param(uri, "limit")
+            .and_then(|limit| limit.parse().ok())
+            .unwrap_or(DEFAULT_BAN_ROWS);
+
+        let mut nodes = Vec::new();
+        if let Some(local) = &self.context.local {
+            nodes.push(NodeBans {
+                node: self.context.engine.load().node_id.clone(),
+                list: Some(local.xdp.bans(limit)),
+                error: None,
+            });
+        }
+        for reply in self.context.manager.bans(limit).await {
+            let (list, error) = match reply.result {
+                Ok(list) => (Some(list), None),
+                Err(error) => (None, Some(error)),
+            };
+            nodes.push(NodeBans {
+                node: reply.url,
+                list,
+                error,
+            });
+        }
+        nodes
+    }
+
+    async fn unban(&self, ip: &str) -> Result<serde_json::Value, Refusal> {
+        let ip: IpAddr = ip
+            .parse()
+            .map_err(|_| Refusal::bad_request("that is not an IP address"))?;
+        let ip = ip.to_canonical();
+
+        let removed_here = self
+            .context
+            .local
+            .as_ref()
+            .is_some_and(|local| local.xdp.unban(ip));
+        let replies = self.context.manager.unban(ip).await;
+        let removed_there = replies
+            .iter()
+            .any(|reply| reply.result.as_ref().is_ok_and(|reply| reply.removed));
+
+        Ok(json!({
+            "removed": removed_here || removed_there,
+            "nodes": outcomes(replies),
+        }))
+    }
+
+    async fn flush_preset(&self, preset: &str) -> Result<serde_json::Value, Refusal> {
+        let preset: BanPreset = serde_json::from_value(preset.into())
+            .map_err(|_| Refusal::not_found("unknown preset"))?;
+
+        let mut removed = self
+            .context
+            .local
+            .as_ref()
+            .map_or(0, |local| local.xdp.flush_preset(preset));
+        let replies = self.context.manager.flush_preset(preset).await;
+        removed += replies
+            .iter()
+            .filter_map(|reply| reply.result.as_ref().ok())
+            .map(|reply| reply.removed)
+            .sum::<u64>();
+
+        Ok(json!({ "removed": removed, "nodes": outcomes(replies) }))
+    }
+
+    fn node_statuses(&self) -> Vec<NodeStatus> {
+        self.context.manager.statuses()
+    }
+
+    async fn overview(&self, uri: &Uri) -> serde_json::Value {
+        let hours = query_param(uri, "hours")
+            .and_then(|hours| hours.parse::<u32>().ok())
+            .unwrap_or(24)
+            .clamp(1, 24 * 90);
+
+        let bans = self.bans(uri).await;
+        let lists = || bans.iter().filter_map(|node| node.list.as_ref());
+        let dropped_packets: u64 = lists()
+            .flat_map(|list| &list.bans)
+            .map(|ban| ban.dropped_packets)
+            .sum();
+
+        let (mode, database_configured) = {
+            let config = self.context.engine.load();
+            (
+                config.telemetry.mode,
+                config.telemetry_postgres_url().is_some(),
+            )
+        };
+        let (summary, series, store) = match self.stats.overview(hours).await {
+            Ok((summary, series)) => (Some(summary), series, json!({ "state": "connected" })),
+            Err(StatsError::NoDatabase) => (None, Vec::new(), json!({ "state": "none" })),
+            Err(err) => (
+                None,
+                Vec::new(),
+                json!({ "state": "unreachable", "error": err.to_string() }),
+            ),
+        };
+
+        json!({
+            "hours": hours,
+            "bucket_secs": super::stats::BUCKET_SECS,
+            "telemetry": { "mode": mode, "database_configured": database_configured, "store": store },
+            "summary": summary,
+            "series": series,
+            "xdp": {
+                "enforced": lists().any(|list| list.enforced),
+                "active": self.context.local.as_ref().map(|local| local.xdp_active),
+                "banned": lists().map(|list| list.total).sum::<u64>(),
+                "dropped_packets": dropped_packets,
+            },
+            "nodes": self.node_statuses(),
+            "local_node": self.context.local.is_some().then(|| self.context.engine.load().node_id.clone()),
+        })
+    }
+
+    async fn logs(&self, uri: &Uri) -> Result<serde_json::Value, Refusal> {
+        let client = non_empty(query_param(uri, "ip"));
+        if let Some(client) = &client
+            && parse_cidr_entry(client).is_none()
+        {
+            return Err(Refusal::unprocessable(
+                "enter an IP address or a subnet such as 192.0.2.0/24",
+            ));
+        }
+        let action = non_empty(query_param(uri, "action"));
+
+        let filter = LogFilter {
+            domain: non_empty(query_param(uri, "domain")),
+            client,
+            path: non_empty(query_param(uri, "path")),
+            country: non_empty(query_param(uri, "country")).map(|code| code.to_ascii_uppercase()),
+            action,
+            rule: non_empty(query_param(uri, "rule")),
+            before_id: query_param(uri, "before").and_then(|id| id.parse().ok()),
+            limit: query_param(uri, "limit")
+                .and_then(|limit| limit.parse().ok())
+                .unwrap_or(DEFAULT_LOG_ROWS)
+                .clamp(1, MAX_LOG_ROWS),
+        };
+
+        match self.stats.logs(&filter).await {
+            Ok(rows) => Ok(json!({ "rows": rows })),
+            Err(StatsError::NoDatabase) => Err(Refusal::new(
+                StatusCode::CONFLICT,
+                "no statistics database is configured",
+            )),
+            Err(err) => Err(Refusal::new(StatusCode::BAD_GATEWAY, err.to_string())),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_names_follow_the_loader() {
+        assert_eq!(set_name(FileKind::Geoip, "pl.cidr"), "PL");
+        assert_eq!(set_name(FileKind::Malicious, "Spamhaus.CIDR"), "Spamhaus");
+    }
+
+    #[test]
+    fn xdp_lists_never_hold_a_set_twice() {
+        let mut list = vec!["PL".to_string()];
+
+        set_xdp(&mut list, "PL", true);
+        assert_eq!(list, ["PL"]);
+
+        set_xdp(&mut list, "PL", false);
+        assert!(list.is_empty());
+    }
+
+    #[test]
+    fn wildcards_get_a_file_name_that_is_safe() {
+        assert_eq!(
+            certificate_file_stem("*.Example.com"),
+            "wildcard.example.com"
+        );
+    }
+
+    #[test]
+    fn blank_filters_count_as_absent() {
+        assert_eq!(non_empty(Some("  ".to_string())), None);
+        assert_eq!(non_empty(Some(" a ".to_string())).as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn query_values_are_decoded() {
+        let uri: Uri = "/x?path=%2Fadmin+panel&other=1".parse().expect("uri");
+
+        assert_eq!(query_param(&uri, "path").as_deref(), Some("/admin panel"));
+        assert_eq!(query_param(&uri, "missing"), None);
+    }
+}

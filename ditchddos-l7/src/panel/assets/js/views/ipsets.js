@@ -1,0 +1,133 @@
+import { api } from "../api.js";
+import { clear, el } from "../dom.js";
+import { count } from "../format.js";
+import {
+  button,
+  confirmDialog,
+  empty,
+  field,
+  header,
+  notice,
+  section,
+  select,
+  table,
+  toast,
+  toggle,
+} from "../ui.js";
+
+const CATEGORIES = [
+  ["geoip", "Countries", "Named after the country code, such as PL.cidr."],
+  ["malicious", "Malicious networks", "Lists such as Spamhaus DROP or Tor exits."],
+  ["uptime", "Uptime monitors", "Addresses of the monitors you use."],
+];
+
+function uploadSection(refresh) {
+  const draft = { category: "geoip", file: null, xdp: false };
+  const picker = el("input", {
+    type: "file",
+    accept: ".cidr",
+    onchange: (event) => {
+      [draft.file] = event.target.files;
+    },
+  });
+  const xdpToggle = el("div", toggle(false, (value) => { draft.xdp = value; }, "Also block at L3 with XDP"));
+
+  return section(
+    "Upload a list",
+    "One IP or subnet per line. Lines starting with # or ; are ignored. Uploading a name that exists replaces it.",
+    el(
+      "div.field-grid",
+      field("File", picker),
+      field("Kind of list", select("geoip", CATEGORIES.map(([value, label]) => [value, label]), (value) => {
+        draft.category = value;
+        xdpToggle.hidden = value === "uptime";
+        if (value === "uptime") draft.xdp = false;
+      })),
+    ),
+    xdpToggle,
+    button("Upload list", async () => {
+      if (!draft.file) {
+        toast("Choose a .cidr file first.", "bad");
+        return;
+      }
+      const sets = await api.uploadIpSet(draft.category, draft.file.name, draft.file, draft.xdp);
+      toast(`Uploaded ${draft.file.name}`);
+      picker.value = "";
+      draft.file = null;
+      refresh(sets);
+    }, { kind: "primary", name: "bx-upload" }),
+  );
+}
+
+export async function render(root) {
+  const lists = el("div");
+
+  function draw(sets) {
+    clear(lists);
+    for (const [category, label, hint] of CATEGORIES) {
+      const inCategory = sets.filter((set) => set.category === category);
+      lists.append(
+        section(
+          label,
+          hint,
+          inCategory.length === 0
+            ? empty(`No ${label.toLowerCase()} loaded`)
+            : table(
+                [
+                  { title: "Set", cell: (set) => el("strong", set.name) },
+                  { title: "IPv4 subnets", cell: (set) => count(set.ipv4_prefixes) },
+                  { title: "IPv6 subnets", cell: (set) => count(set.ipv6_prefixes) },
+                  {
+                    title: "Skipped lines",
+                    cell: (set) => (set.invalid_lines > 0 ? count(set.invalid_lines) : "None"),
+                  },
+                  {
+                    title: "Block at L3",
+                    cell: (set) =>
+                      set.xdp === null
+                        ? "Not applicable"
+                        : toggle(set.xdp, async (enabled) => {
+                            try {
+                              draw(await api.setIpSetXdp(set.category, set.file, enabled));
+                              toast(enabled ? `${set.name} goes to XDP` : `${set.name} stays at L7`);
+                            } catch (err) {
+                              toast(err.message, "bad");
+                            }
+                          }, `Block ${set.name} at L3`, null, { hideLabel: true }),
+                  },
+                  {
+                    title: "",
+                    cell: (set) =>
+                      button("", async () => {
+                        const sure = await confirmDialog({
+                          title: `Delete ${set.name}?`,
+                          body: "Rules naming this set stop matching, on every node.",
+                          action: "Delete set",
+                        });
+                        if (!sure) return;
+                        draw(await api.deleteIpSet(set.category, set.file));
+                        toast(`Deleted ${set.name}`);
+                      }, { name: "bx-trash", title: `Delete ${set.name}`, kind: "quiet" }),
+                  },
+                ],
+                inCategory,
+                { rowKey: (set) => set.name },
+              ),
+        ),
+      );
+    }
+  }
+
+  root.append(
+    header("IP sets", "Subnet lists the WAF and XDP match clients against."),
+    uploadSection(draw),
+    lists,
+  );
+
+  try {
+    draw(await api.ipSets());
+  } catch (err) {
+    lists.replaceChildren(notice("bad", "IP sets could not be loaded", err.message));
+  }
+  return null;
+}

@@ -59,6 +59,7 @@ pub struct DitchConfig {
     pub global_cache_max_bytes: u64,
     pub telemetry: TelemetryConfig,
     pub cluster: ClusterConfig,
+    pub panel: PanelConfig,
     pub xdp: XdpConfig,
     /// Added to the built-in JA4 list for every domain, so new tool versions need no release.
     pub ja4_tool_fingerprints: Vec<String>,
@@ -70,6 +71,37 @@ impl DitchConfig {
     pub fn has_strong_server_secret(&self) -> bool {
         self.server_secret_key.len() >= MIN_SERVER_SECRET_BYTES
             && self.server_secret_key != PLACEHOLDER_SERVER_SECRET
+    }
+
+    #[must_use]
+    pub fn telemetry_postgres_url(&self) -> Option<&str> {
+        [&self.telemetry.postgres_url, &self.database_config_url]
+            .into_iter()
+            .find_map(|url| url.as_deref().filter(|url| !url.trim().is_empty()))
+    }
+
+    /// What this configuration becomes on the `local` node, which keeps everything that identifies
+    /// it or only makes sense on that machine. The `node_id` above all: nodes sharing one would
+    /// overwrite each other's telemetry rows and `ditch_configs` entry.
+    #[must_use]
+    pub fn for_node(self, local: &Self) -> Self {
+        Self {
+            database_config_url: local.database_config_url.clone(),
+            node_id: local.node_id.clone(),
+            cluster: local.cluster.clone(),
+            panel: local.panel.clone(),
+            listeners: ListenerConfig {
+                http_bind: local.listeners.http_bind.clone(),
+                https_bind: local.listeners.https_bind.clone(),
+                panel_bind: local.listeners.panel_bind.clone(),
+                ..self.listeners
+            },
+            xdp: XdpConfig {
+                bpf_pin_dir: local.xdp.bpf_pin_dir.clone(),
+                ..self.xdp
+            },
+            ..self
+        }
     }
 
     /// Prefers exact domain matches over wildcard patterns.
@@ -102,6 +134,7 @@ impl Default for DitchConfig {
             global_cache_max_bytes: 1024 * 1024 * 1024, // 1 GiB
             telemetry: TelemetryConfig::default(),
             cluster: ClusterConfig::default(),
+            panel: PanelConfig::default(),
             xdp: XdpConfig::default(),
             ja4_tool_fingerprints: Vec::new(),
             domains: Vec::new(),
@@ -290,6 +323,18 @@ pub enum WafAction {
     Drop,
     FullDrop,
     Challenge,
+}
+
+impl WafAction {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Drop => "drop",
+            Self::FullDrop => "full-drop",
+            Self::Challenge => "challenge",
+        }
+    }
 }
 
 /// Written as `"full-drop"` or `{ "action": "full-drop", "ban_secs": 86400 }`. Without `ban_secs`,
@@ -581,8 +626,11 @@ pub enum TelemetryMode {
 #[serde(default)]
 pub struct TelemetryConfig {
     pub mode: TelemetryMode,
+    /// Falls back to `database_config_url`.
     pub postgres_url: Option<String>,
+    /// `0` keeps rows forever.
     pub overall_retention_hours: u32,
+    /// `0` keeps rows forever.
     pub full_retention_hours: u32,
     pub channel_capacity: usize,
 }
@@ -599,11 +647,68 @@ impl Default for TelemetryConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+/// Anything but a loopback `listeners.panel_bind` requires `tls`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PanelConfig {
+    /// Generated on first start, when the password is written to `panel-initial-password`.
+    pub password_hash: Option<String>,
+    pub session_ttl_secs: u64,
+    pub tls: Option<PanelTlsConfig>,
+}
+
+impl Default for PanelConfig {
+    fn default() -> Self {
+        Self {
+            password_hash: None,
+            session_ttl_secs: 12 * 3600,
+            tls: None,
+        }
+    }
+}
+
+/// Relative paths resolve against the base directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PanelTlsConfig {
+    pub cert_path: PathBuf,
+    pub key_path: PathBuf,
+}
+
+pub const MIN_CLUSTER_API_KEY_BYTES: usize = 32;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ClusterConfig {
     pub api_key: Option<String>,
+    /// URLs such as `https://10.0.0.2:9443`. Plain `http` reaches loopback addresses only.
     pub worker_nodes: Vec<String>,
+    /// Only `--waf-only` nodes listen here. Anything but a loopback address requires `tls`.
+    pub api_bind: String,
+    pub sync_interval_secs: u64,
+    pub tls: Option<ClusterTlsConfig>,
+}
+
+impl Default for ClusterConfig {
+    fn default() -> Self {
+        Self {
+            api_key: None,
+            worker_nodes: Vec::new(),
+            api_bind: "127.0.0.1:9443".to_string(),
+            sync_interval_secs: 60,
+            tls: None,
+        }
+    }
+}
+
+/// On a worker, the pair serves the API and `ca_path` turns on mTLS. On a panel, the pair is the
+/// client certificate and `ca_path` verifies workers, falling back to the system roots. Relative
+/// paths resolve against the base directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ClusterTlsConfig {
+    pub cert_path: Option<PathBuf>,
+    pub key_path: Option<PathBuf>,
+    pub ca_path: Option<PathBuf>,
 }
 
 /// L3/L4 XDP firewall presets and `.cidr` sets synchronized into eBPF maps.
@@ -740,6 +845,129 @@ mod tests {
             waf.path_filter.custom_rules[0].action,
             WafAction::Drop.into()
         );
+    }
+
+    #[test]
+    fn a_pushed_config_keeps_what_belongs_to_the_node() {
+        let local = DitchConfig {
+            database_config_url: Some("postgres://worker".to_string()),
+            node_id: "edge-1".to_string(),
+            listeners: ListenerConfig {
+                http_bind: "10.0.0.1:80".to_string(),
+                ..ListenerConfig::default()
+            },
+            cluster: ClusterConfig {
+                api_key: Some("worker-key".to_string()),
+                ..ClusterConfig::default()
+            },
+            panel: PanelConfig {
+                password_hash: Some("worker-hash".to_string()),
+                ..PanelConfig::default()
+            },
+            xdp: XdpConfig {
+                bpf_pin_dir: PathBuf::from("/custom/bpf"),
+                ..XdpConfig::default()
+            },
+            ..DitchConfig::default()
+        };
+        let pushed = DitchConfig {
+            database_config_url: Some("postgres://panel".to_string()),
+            node_id: "panel".to_string(),
+            server_secret_key: "shared-secret".to_string(),
+            listeners: ListenerConfig {
+                http_bind: "0.0.0.0:80".to_string(),
+                acme_staging: true,
+                ..ListenerConfig::default()
+            },
+            cluster: ClusterConfig {
+                api_key: Some("panel-key".to_string()),
+                worker_nodes: vec!["https://10.0.0.1:9443".to_string()],
+                ..ClusterConfig::default()
+            },
+            panel: PanelConfig {
+                password_hash: Some("panel-hash".to_string()),
+                ..PanelConfig::default()
+            },
+            xdp: XdpConfig {
+                preset_geoblock: true,
+                ..XdpConfig::default()
+            },
+            ..DitchConfig::default()
+        };
+
+        let merged = pushed.for_node(&local);
+
+        assert_eq!(merged.node_id, "edge-1");
+        assert_eq!(merged.database_config_url, local.database_config_url);
+        assert_eq!(merged.cluster, local.cluster);
+        assert_eq!(merged.panel, local.panel);
+        assert_eq!(merged.listeners.http_bind, "10.0.0.1:80");
+        assert_eq!(merged.xdp.bpf_pin_dir, PathBuf::from("/custom/bpf"));
+
+        assert_eq!(merged.server_secret_key, "shared-secret");
+        assert!(merged.listeners.acme_staging);
+        assert!(merged.xdp.preset_geoblock);
+    }
+
+    #[test]
+    fn stripping_node_settings_leaves_no_credentials_of_the_panel() {
+        let panel = DitchConfig {
+            database_config_url: Some("postgres://user:password@db/ditch".to_string()),
+            cluster: ClusterConfig {
+                api_key: Some("panel-key".to_string()),
+                ..ClusterConfig::default()
+            },
+            panel: PanelConfig {
+                password_hash: Some("panel-hash".to_string()),
+                ..PanelConfig::default()
+            },
+            ..DitchConfig::default()
+        };
+
+        let shared = panel.for_node(&DitchConfig::default());
+        let json = serde_json::to_string(&shared).expect("json");
+
+        assert!(!json.contains("user:password"));
+        assert!(!json.contains("panel-key"));
+        assert!(!json.contains("panel-hash"));
+    }
+
+    #[test]
+    fn waf_action_names_match_their_config_spelling() {
+        for action in [
+            WafAction::Pass,
+            WafAction::Drop,
+            WafAction::FullDrop,
+            WafAction::Challenge,
+        ] {
+            assert_eq!(
+                serde_json::to_string(&action).expect("json"),
+                format!("\"{}\"", action.as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn telemetry_prefers_its_own_url_and_ignores_blank_ones() {
+        let config = |telemetry: Option<&str>, database: Option<&str>| DitchConfig {
+            database_config_url: database.map(str::to_string),
+            telemetry: TelemetryConfig {
+                postgres_url: telemetry.map(str::to_string),
+                ..TelemetryConfig::default()
+            },
+            ..DitchConfig::default()
+        };
+
+        let both = config(Some("postgres://stats"), Some("postgres://configs"));
+        assert_eq!(both.telemetry_postgres_url(), Some("postgres://stats"));
+
+        let shared = config(None, Some("postgres://configs"));
+        assert_eq!(shared.telemetry_postgres_url(), Some("postgres://configs"));
+
+        let blank = config(Some("  "), Some("postgres://configs"));
+        assert_eq!(blank.telemetry_postgres_url(), Some("postgres://configs"));
+
+        assert_eq!(config(None, Some(" ")).telemetry_postgres_url(), None);
     }
 
     fn parse_error_pages(json: &str) -> Result<ErrorPageConfig, serde_json::Error> {

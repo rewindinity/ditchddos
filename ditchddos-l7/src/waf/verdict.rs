@@ -1,13 +1,16 @@
 use crate::config::{RuleAction, WafAction};
 use http::StatusCode;
+use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 
 /// Discriminants are the `preset_id` values of `struct ban_entry` in the XDP program.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 #[repr(u8)]
 pub enum BanPreset {
     DitchDdos = 1,
     RateLimit = 2,
+    Manual = 3,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,6 +55,16 @@ impl WafVerdict {
             None => default_ban_secs,
         };
         Self::from_action(rule.action, ban_secs)
+    }
+
+    #[must_use]
+    pub const fn action(self) -> WafAction {
+        match self {
+            Self::Pass | Self::Bypass => WafAction::Pass,
+            Self::Drop { .. } => WafAction::Drop,
+            Self::FullDrop { .. } => WafAction::FullDrop,
+            Self::Challenge => WafAction::Challenge,
+        }
     }
 
     #[must_use]
@@ -147,6 +160,19 @@ mod tests {
     }
 
     #[test]
+    fn verdicts_report_the_action_taken() {
+        for action in [
+            WafAction::Pass,
+            WafAction::Drop,
+            WafAction::FullDrop,
+            WafAction::Challenge,
+        ] {
+            assert_eq!(WafVerdict::from_action(action, 60).action(), action);
+        }
+        assert_eq!(WafVerdict::Bypass.action(), WafAction::Pass);
+    }
+
+    #[test]
     fn only_a_plain_pass_lets_the_pipeline_continue() {
         assert!(!WafVerdict::Pass.stops_pipeline());
 
@@ -160,5 +186,6 @@ mod tests {
     fn ban_presets_match_the_xdp_ban_entry_ids() {
         assert_eq!(BanPreset::DitchDdos as u8, 1);
         assert_eq!(BanPreset::RateLimit as u8, 2);
+        assert_eq!(BanPreset::Manual as u8, 3);
     }
 }

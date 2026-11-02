@@ -1,0 +1,1652 @@
+use bytes::Bytes;
+use ditchddos_l7::cluster::{
+    ClusterError, ClusterManager, NodeState, NodeStatus, WorkerApi, WorkerApiContext,
+};
+use ditchddos_l7::config::{
+    ChallengeConfig, ClusterConfig, ClusterTlsConfig, ConfigEngine, DitchConfig, DomainConfig,
+    DomainLimits, DomainMode, DomainWafConfig, ErrorPageConfig, OptimizationConfig, PathMatchType,
+    ProtocolConfig, TlsCertConfig, UptimeMonitorConfig, WafAction,
+};
+use ditchddos_l7::error_pages::ErrorPages;
+use ditchddos_l7::ipset::IpSetManager;
+use ditchddos_l7::layout::DirectoryLayout;
+use ditchddos_l7::server::L7Server;
+use ditchddos_l7::tls::ring_crypto_provider;
+use ditchddos_l7::waf::{BanPreset, BanRequest, BanSink, WafEngine};
+use ditchddos_l7::xdp::{BanTable, XdpControl};
+use http::header::{AUTHORIZATION, CONTENT_LENGTH, HOST, USER_AGENT};
+use http::{Method, Request, StatusCode};
+use http_body_util::{BodyExt, Empty, Full};
+use hyper_util::rt::TokioIo;
+use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
+use rustls::pki_types::ServerName;
+use std::collections::HashMap;
+use std::fs;
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+use tempfile::TempDir;
+use tokio::net::{TcpListener, TcpStream};
+use tokio_rustls::TlsConnector;
+
+const API_KEY: &str = "cluster-test-api-key-0123456789abcdef";
+const SECRET: &str = "shared-server-secret-0123456789abcdef";
+const SITE: &str = "site.example.com";
+const BROWSER: &str = "Mozilla/5.0 (X11; Linux x86_64; rv:120.0) Gecko/20100101 Firefox/120.0";
+
+fn static_domain(name: &str, root: &Path) -> DomainConfig {
+    DomainConfig {
+        domain: name.to_string(),
+        mode: DomainMode::Static {
+            root_dir: root.to_path_buf(),
+        },
+        protocols: ProtocolConfig::default(),
+        tls: TlsCertConfig::Acme,
+        limits: DomainLimits::default(),
+        optimization: OptimizationConfig::default(),
+        uptime_monitor: UptimeMonitorConfig::default(),
+        waf: DomainWafConfig::default(),
+        error_pages: ErrorPageConfig::default(),
+        challenge: ChallengeConfig::default(),
+    }
+}
+
+fn layout_in(dir: &Path) -> DirectoryLayout {
+    let layout = DirectoryLayout::new(dir);
+    layout.ensure_directories().expect("directories");
+    layout
+}
+
+struct Worker {
+    tmp: TempDir,
+    layout: DirectoryLayout,
+    engine: ConfigEngine,
+    ip_sets: IpSetManager,
+    bans: BanTable,
+    server: L7Server,
+    api: WorkerApi,
+    url: String,
+}
+
+impl Worker {
+    async fn start(node_id: &str) -> Self {
+        Self::start_with(node_id, |_, _| {}, "http").await
+    }
+
+    async fn start_with(
+        node_id: &str,
+        adjust: impl FnOnce(&mut DitchConfig, &Path),
+        scheme: &str,
+    ) -> Self {
+        let tmp = TempDir::new().expect("tempdir");
+        let layout = layout_in(tmp.path());
+        let engine = ConfigEngine::load_or_init_local(layout.config_file()).expect("config");
+
+        let mut config = DitchConfig {
+            node_id: node_id.to_string(),
+            server_secret_key: format!("{node_id}-own-secret-0123456789abcdef0123"),
+            cluster: ClusterConfig {
+                api_key: Some(API_KEY.to_string()),
+                api_bind: "127.0.0.1:0".to_string(),
+                ..ClusterConfig::default()
+            },
+            ..DitchConfig::default()
+        };
+        adjust(&mut config, tmp.path());
+        engine.save_local(config).expect("save");
+
+        let ip_sets = IpSetManager::load_from_layout(&layout).await.expect("sets");
+        let bans = BanTable::default();
+        let error_pages = ErrorPages::new(layout.templates_errors_dir());
+        let server = L7Server::builder(engine.clone())
+            .ip_sets(ip_sets.clone())
+            .error_pages(error_pages.clone())
+            .waf_engine(WafEngine::standard(ip_sets.clone()).with_ban_sink(Arc::new(bans.clone())))
+            .http_bind("127.0.0.1:0".parse().expect("addr"))
+            .https_bind("127.0.0.1:0".parse().expect("addr"))
+            .bind_and_spawn()
+            .await
+            .expect("bind edge");
+
+        let api = WorkerApi::start(WorkerApiContext {
+            engine: engine.clone(),
+            layout: layout.clone(),
+            ip_sets: ip_sets.clone(),
+            error_pages,
+            certs: Arc::clone(server.cert_registry()),
+            acme: None,
+            cache: server.response_cache().clone(),
+            xdp: Arc::new(bans.clone()),
+            xdp_active: false,
+        })
+        .await
+        .expect("start API")
+        .expect("API enabled");
+
+        let url = format!("{scheme}://localhost:{}", api.local_addr().port());
+        Self {
+            tmp,
+            layout,
+            engine,
+            ip_sets,
+            bans,
+            server,
+            api,
+            url,
+        }
+    }
+
+    fn country_of(&self, ip: &str) -> Option<String> {
+        let snapshot = self.ip_sets.load();
+        snapshot
+            .lookup(ip.parse().expect("ip"))
+            .country()
+            .map(str::to_owned)
+    }
+
+    fn set_path(&self, name: &str) -> PathBuf {
+        self.layout.ipsets_geoip_dir().join(name)
+    }
+
+    async fn get(&self, host: &str, path: &str) -> (StatusCode, Bytes) {
+        let stream = TcpStream::connect(self.server.http_addr())
+            .await
+            .expect("connect");
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .expect("handshake");
+        tokio::spawn(connection);
+
+        let req = Request::builder()
+            .uri(path)
+            .header(HOST, host)
+            .header(USER_AGENT, BROWSER)
+            .body(Empty::<Bytes>::new())
+            .expect("request");
+        let (parts, body) = sender.send_request(req).await.expect("send").into_parts();
+        (parts.status, body.collect().await.expect("body").to_bytes())
+    }
+
+    async fn call(
+        &self,
+        method: Method,
+        path: &str,
+        key: Option<&str>,
+        body: Vec<u8>,
+    ) -> (StatusCode, Bytes) {
+        let stream = TcpStream::connect(self.api.local_addr())
+            .await
+            .expect("connect");
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .expect("handshake");
+        tokio::spawn(connection);
+
+        let mut req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(HOST, "worker")
+            .header(CONTENT_LENGTH, body.len());
+        if let Some(key) = key {
+            req = req.header(AUTHORIZATION, format!("Bearer {key}"));
+        }
+        let req = req.body(Full::new(Bytes::from(body))).expect("request");
+
+        let (parts, body) = sender.send_request(req).await.expect("send").into_parts();
+        (parts.status, body.collect().await.expect("body").to_bytes())
+    }
+
+    async fn state(&self) -> NodeState {
+        let (status, body) = self
+            .call(Method::GET, "/cluster/v1/state", Some(API_KEY), Vec::new())
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        serde_json::from_slice(&body).expect("state")
+    }
+}
+
+struct Panel {
+    tmp: TempDir,
+    layout: DirectoryLayout,
+    engine: ConfigEngine,
+    manager: ClusterManager,
+}
+
+impl Panel {
+    fn new(workers: &[&Worker]) -> Self {
+        let tmp = TempDir::new().expect("tempdir");
+        let layout = layout_in(tmp.path());
+        let www = tmp.path().join("www");
+        fs::create_dir_all(&www).expect("www");
+        fs::write(www.join("index.html"), "hello from the panel").expect("page");
+        fs::write(www.join("app.css"), "body { color: #123 }").expect("stylesheet");
+
+        let engine = ConfigEngine::load_or_init_local(layout.config_file()).expect("config");
+        engine
+            .save_local(DitchConfig {
+                node_id: "panel".to_string(),
+                database_config_url: None,
+                server_secret_key: SECRET.to_string(),
+                cluster: ClusterConfig {
+                    api_key: Some(API_KEY.to_string()),
+                    worker_nodes: workers.iter().map(|worker| worker.url.clone()).collect(),
+                    ..ClusterConfig::default()
+                },
+                domains: vec![static_domain(SITE, &www)],
+                ..DitchConfig::default()
+            })
+            .expect("save");
+
+        let manager = ClusterManager::new(engine.clone(), layout.clone());
+        Self {
+            tmp,
+            layout,
+            engine,
+            manager,
+        }
+    }
+
+    fn edit(&self, change: impl FnOnce(&mut DitchConfig)) {
+        let mut config = (**self.engine.load()).clone();
+        change(&mut config);
+        self.engine.save_local(config).expect("save");
+    }
+
+    fn write_set(&self, name: &str, content: &str) {
+        fs::write(self.layout.ipsets_geoip_dir().join(name), content).expect("write set");
+    }
+
+    async fn sync(&self) -> Vec<NodeStatus> {
+        self.manager.sync_now().await
+    }
+}
+
+fn status_of<'a>(statuses: &'a [NodeStatus], worker: &Worker) -> &'a NodeStatus {
+    statuses
+        .iter()
+        .find(|status| status.url == worker.url)
+        .expect("status")
+}
+
+async fn eventually(what: &str, check: impl AsyncFn() -> bool) {
+    for _ in 0..500 {
+        if check().await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("timed out waiting until {what}");
+}
+
+#[tokio::test]
+async fn a_pushed_domain_serves_traffic_on_the_worker() {
+    let worker = Worker::start("edge-1").await;
+    let panel = Panel::new(&[&worker]);
+    assert_eq!(
+        worker.get(SITE, "/index.html").await.0,
+        StatusCode::NOT_FOUND
+    );
+
+    let statuses = panel.sync().await;
+
+    let status = status_of(&statuses, &worker);
+    assert!(status.in_sync, "{status:?}");
+    assert_eq!(status.error, None);
+    assert_eq!(status.node_id.as_deref(), Some("edge-1"));
+    assert_eq!(status.xdp_active, Some(false));
+    let (code, body) = worker.get(SITE, "/index.html").await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(body, "hello from the panel");
+}
+
+#[tokio::test]
+async fn a_worker_keeps_its_identity_and_adopts_the_shared_secret() {
+    let worker = Worker::start("edge-1").await;
+    let before = worker.engine.snapshot();
+    let panel = Panel::new(&[&worker]);
+    panel.edit(|config| {
+        config.database_config_url = None;
+        config.node_id = "panel".to_string();
+    });
+
+    panel.sync().await;
+
+    let after = worker.engine.snapshot();
+    assert_eq!(after.node_id, "edge-1");
+    assert_eq!(after.cluster, before.cluster);
+    assert_eq!(after.listeners.http_bind, before.listeners.http_bind);
+    assert_eq!(after.server_secret_key, SECRET);
+
+    let on_disk: DitchConfig =
+        serde_json::from_slice(&fs::read(worker.layout.config_file()).expect("read"))
+            .expect("json");
+    assert_eq!(on_disk.node_id, "edge-1");
+    assert_eq!(on_disk.domains.len(), 1);
+}
+
+#[tokio::test]
+async fn nothing_is_applied_again_once_a_node_is_in_sync() {
+    let worker = Worker::start("edge-1").await;
+    let panel = Panel::new(&[&worker]);
+    panel.write_set("PL.cidr", "192.0.2.0/24\n");
+    panel.sync().await;
+
+    let config = worker.engine.snapshot();
+    let generation = worker.ip_sets.load().generation();
+    let modified = fs::metadata(worker.set_path("PL.cidr"))
+        .and_then(|metadata| metadata.modified())
+        .expect("mtime");
+
+    let statuses = panel.sync().await;
+
+    assert!(status_of(&statuses, &worker).in_sync);
+    assert!(Arc::ptr_eq(&config, &worker.engine.snapshot()));
+    assert_eq!(worker.ip_sets.load().generation(), generation);
+    assert_eq!(
+        fs::metadata(worker.set_path("PL.cidr"))
+            .and_then(|metadata| metadata.modified())
+            .expect("mtime"),
+        modified
+    );
+}
+
+#[tokio::test]
+async fn pushing_the_same_config_twice_keeps_the_compiled_policies() {
+    let worker = Worker::start("edge-1").await;
+    let panel = Panel::new(&[&worker]);
+    panel.sync().await;
+    let applied = worker.engine.snapshot();
+
+    let same = serde_json::to_vec(&ditchddos_l7::cluster::shared_config(
+        &panel.engine.snapshot(),
+    ))
+    .expect("json");
+    let (code, body) = worker
+        .call(Method::PUT, "/cluster/v1/config", Some(API_KEY), same)
+        .await;
+
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(&body[..], br#"{"changed":false}"#);
+    assert!(Arc::ptr_eq(&applied, &worker.engine.snapshot()));
+}
+
+#[tokio::test]
+async fn cidr_files_reach_the_live_waf_and_their_removal_does_too() {
+    let worker = Worker::start("edge-1").await;
+    let panel = Panel::new(&[&worker]);
+    panel.write_set("KEEP.cidr", "198.51.100.0/24\n");
+    panel.write_set("LO.cidr", "127.0.0.0/8\n");
+    panel.edit(|config| {
+        config.domains[0].waf.geoip_rules =
+            HashMap::from([("LO".to_string(), WafAction::Drop.into())]);
+        config.domains[0].waf.rate_limit.enabled = false;
+    });
+
+    assert!(status_of(&panel.sync().await, &worker).in_sync);
+    assert_eq!(worker.country_of("127.0.0.1").as_deref(), Some("LO"));
+    assert_eq!(
+        worker.get(SITE, "/index.html").await.0,
+        StatusCode::FORBIDDEN
+    );
+
+    fs::remove_file(panel.layout.ipsets_geoip_dir().join("LO.cidr")).expect("remove");
+    assert!(status_of(&panel.sync().await, &worker).in_sync);
+
+    assert_eq!(worker.country_of("127.0.0.1"), None);
+    assert!(!worker.set_path("LO.cidr").exists());
+    assert_eq!(worker.get(SITE, "/index.html").await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn templates_reach_the_error_pages_of_the_worker() {
+    let worker = Worker::start("edge-1").await;
+    let panel = Panel::new(&[&worker]);
+    let site_dir = panel.layout.templates_errors_dir().join("site");
+    fs::create_dir_all(&site_dir).expect("mkdir");
+    fs::write(site_dir.join("403.html"), "<p>panel page v1 {{status}}</p>").expect("template");
+    panel.edit(|config| {
+        config.domains[0].error_pages = ErrorPageConfig::CustomHtml {
+            templates: HashMap::from([(403, PathBuf::from("site/403.html"))]),
+        };
+    });
+
+    assert!(status_of(&panel.sync().await, &worker).in_sync);
+    let (code, body) = worker.get(SITE, "/.env").await;
+    assert_eq!(code, StatusCode::FORBIDDEN);
+    assert_eq!(body, "<p>panel page v1 403</p>");
+
+    fs::write(site_dir.join("403.html"), "<p>panel page v2</p>").expect("template");
+    assert!(status_of(&panel.sync().await, &worker).in_sync);
+
+    let (_, body) = worker.get(SITE, "/.env").await;
+    assert_eq!(body, "<p>panel page v2</p>");
+}
+
+#[tokio::test]
+async fn a_config_the_waf_cannot_compile_is_refused_and_changes_nothing() {
+    let worker = Worker::start("edge-1").await;
+    let panel = Panel::new(&[&worker]);
+    panel.sync().await;
+    let applied = worker.engine.snapshot();
+
+    panel.edit(|config| {
+        config.domains[0]
+            .waf
+            .path_filter
+            .custom_rules
+            .push(ditchddos_l7::config::CustomPathRule {
+                id: "broken".to_string(),
+                match_type: PathMatchType::Regex,
+                pattern: "(".to_string(),
+                allowed_sources: Vec::new(),
+                action: WafAction::Drop.into(),
+            });
+    });
+    let statuses = panel.sync().await;
+
+    let status = status_of(&statuses, &worker);
+    assert!(!status.in_sync);
+    assert!(
+        status
+            .error
+            .as_deref()
+            .is_some_and(|err| err.contains("422")),
+        "{status:?}"
+    );
+    assert!(Arc::ptr_eq(&applied, &worker.engine.snapshot()));
+    assert_eq!(worker.get(SITE, "/index.html").await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_config_with_a_weak_secret_or_bad_json_is_refused() {
+    let worker = Worker::start("edge-1").await;
+    let active = worker.engine.snapshot();
+
+    let weak = serde_json::to_vec(&DitchConfig::default()).expect("json");
+    let (code, _) = worker
+        .call(Method::PUT, "/cluster/v1/config", Some(API_KEY), weak)
+        .await;
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let (code, _) = worker
+        .call(
+            Method::PUT,
+            "/cluster/v1/config",
+            Some(API_KEY),
+            b"{ not json".to_vec(),
+        )
+        .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+
+    assert!(Arc::ptr_eq(&active, &worker.engine.snapshot()));
+}
+
+#[tokio::test]
+async fn a_corrupted_list_on_the_panel_cannot_replace_a_good_one() {
+    let worker = Worker::start("edge-1").await;
+    let panel = Panel::new(&[&worker]);
+    panel.write_set("PL.cidr", "192.0.2.0/24\n");
+    panel.sync().await;
+
+    panel.write_set("PL.cidr", "<html>503 from the download mirror</html>\n");
+    let statuses = panel.sync().await;
+
+    assert!(!status_of(&statuses, &worker).in_sync);
+    assert_eq!(worker.country_of("192.0.2.1").as_deref(), Some("PL"));
+    assert_eq!(
+        fs::read_to_string(worker.set_path("PL.cidr")).expect("read"),
+        "192.0.2.0/24\n"
+    );
+}
+
+#[tokio::test]
+async fn one_refused_file_does_not_hold_back_the_rest_of_the_sync() {
+    let worker = Worker::start("edge-1").await;
+    let panel = Panel::new(&[&worker]);
+    panel.write_set("BAD.cidr", "<html>503</html>\n");
+    panel.write_set("PL.cidr", "192.0.2.0/24\n");
+    panel.edit(|config| config.telemetry.overall_retention_hours = 77);
+
+    let statuses = panel.sync().await;
+
+    let status = status_of(&statuses, &worker);
+    assert!(!status.in_sync);
+    assert_eq!(status.last_success_unix_secs, None);
+    assert!(
+        status
+            .error
+            .as_deref()
+            .is_some_and(|err| err.contains("BAD.cidr")),
+        "{status:?}"
+    );
+    assert_eq!(worker.country_of("192.0.2.1").as_deref(), Some("PL"));
+    assert_eq!(worker.engine.load().telemetry.overall_retention_hours, 77);
+
+    fs::remove_file(panel.layout.ipsets_geoip_dir().join("BAD.cidr")).expect("remove");
+    let statuses = panel.sync().await;
+
+    let status = status_of(&statuses, &worker);
+    assert!(status.in_sync, "{status:?}");
+    assert!(status.last_success_unix_secs.is_some());
+}
+
+#[tokio::test]
+async fn hostile_file_names_never_leave_the_synced_directories() {
+    let worker = Worker::start("edge-1").await;
+
+    for path in [
+        "/cluster/v1/files/geoip/../../../config.json",
+        "/cluster/v1/files/geoip/..%2f..%2f..%2fconfig.cidr",
+        "/cluster/v1/files/geoip/%2e%2e/evil.cidr",
+        "/cluster/v1/files/template/../../evil.html",
+        "/cluster/v1/files/template/a/../../../evil.html",
+        "/cluster/v1/files/geoip/.hidden.cidr",
+        "/cluster/v1/files/geoip/evil.txt",
+    ] {
+        let (code, _) = worker
+            .call(Method::PUT, path, Some(API_KEY), b"192.0.2.0/24\n".to_vec())
+            .await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{path}");
+
+        let (code, _) = worker
+            .call(Method::DELETE, path, Some(API_KEY), Vec::new())
+            .await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{path}");
+    }
+
+    let (code, _) = worker
+        .call(
+            Method::PUT,
+            "/cluster/v1/files/certs/key.pem",
+            Some(API_KEY),
+            Vec::new(),
+        )
+        .await;
+    assert_eq!(code, StatusCode::NOT_FOUND);
+
+    assert!(worker.layout.config_file().is_file());
+    assert!(!worker.tmp.path().join("evil.cidr").exists());
+    assert!(!worker.tmp.path().join("ipsets/evil.cidr").exists());
+}
+
+#[tokio::test]
+async fn an_oversized_template_is_refused() {
+    let worker = Worker::start("edge-1").await;
+
+    let (code, _) = worker
+        .call(
+            Method::PUT,
+            "/cluster/v1/files/template/big.html",
+            Some(API_KEY),
+            vec![b'x'; 1024 * 1024 + 1],
+        )
+        .await;
+
+    assert_eq!(code, StatusCode::PAYLOAD_TOO_LARGE);
+    assert!(
+        !worker
+            .layout
+            .templates_errors_dir()
+            .join("big.html")
+            .exists()
+    );
+}
+
+#[tokio::test]
+async fn a_failed_reload_stays_visible_until_it_succeeds() {
+    let worker = Worker::start("edge-1").await;
+    let panel = Panel::new(&[&worker]);
+    panel.write_set("PL.cidr", "192.0.2.0/24\n");
+    panel.sync().await;
+
+    panel.write_set("pl.cidr", "198.51.100.0/24\n");
+    let statuses = panel.sync().await;
+    let status = status_of(&statuses, &worker);
+    assert!(!status.in_sync);
+    assert!(status.error.is_some());
+    assert!(worker.state().await.reload_pending);
+    assert_eq!(worker.country_of("192.0.2.1").as_deref(), Some("PL"));
+
+    fs::remove_file(panel.layout.ipsets_geoip_dir().join("pl.cidr")).expect("remove");
+    let statuses = panel.sync().await;
+
+    assert!(status_of(&statuses, &worker).in_sync);
+    assert!(!worker.state().await.reload_pending);
+}
+
+#[tokio::test]
+async fn an_interrupted_sync_is_finished_by_the_next_round() {
+    let worker = Worker::start("edge-1").await;
+    let (code, _) = worker
+        .call(
+            Method::PUT,
+            "/cluster/v1/files/geoip/PL.cidr",
+            Some(API_KEY),
+            b"192.0.2.0/24\n".to_vec(),
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK);
+    assert!(worker.state().await.reload_pending);
+    assert_eq!(worker.country_of("192.0.2.1"), None);
+
+    let panel = Panel::new(&[&worker]);
+    panel.write_set("PL.cidr", "192.0.2.0/24\n");
+    let statuses = panel.sync().await;
+
+    assert!(status_of(&statuses, &worker).in_sync);
+    assert_eq!(worker.country_of("192.0.2.1").as_deref(), Some("PL"));
+}
+
+#[tokio::test]
+async fn a_node_that_was_down_catches_up_and_does_not_hold_back_the_others() {
+    let healthy = Worker::start("edge-1").await;
+    let late = Worker::start("edge-2").await;
+    let late_url = late.url.clone();
+    let late_bind = late.api.local_addr();
+    let panel = Panel::new(&[&healthy, &late]);
+
+    let context = WorkerApiContext {
+        engine: late.engine.clone(),
+        layout: late.layout.clone(),
+        ip_sets: late.ip_sets.clone(),
+        error_pages: ErrorPages::new(late.layout.templates_errors_dir()),
+        certs: Arc::clone(late.server.cert_registry()),
+        acme: None,
+        cache: late.server.response_cache().clone(),
+        xdp: Arc::new(late.bans.clone()),
+        xdp_active: false,
+    };
+    let mut config = (**late.engine.load()).clone();
+    config.cluster.api_bind = late_bind.to_string();
+    late.engine.save_local(config).expect("save");
+    let Worker { api, .. } = late;
+    api.shutdown().await;
+
+    panel.write_set("PL.cidr", "192.0.2.0/24\n");
+    let statuses = panel.sync().await;
+
+    let down = statuses
+        .iter()
+        .find(|status| status.url == late_url)
+        .expect("down");
+    assert!(!down.in_sync);
+    assert!(down.error.is_some());
+    assert!(status_of(&statuses, &healthy).in_sync);
+
+    let revived = WorkerApi::start(context.clone())
+        .await
+        .expect("restart")
+        .expect("enabled");
+    let statuses = panel.sync().await;
+
+    let back = statuses
+        .iter()
+        .find(|status| status.url == late_url)
+        .expect("back");
+    assert!(back.in_sync, "{back:?}");
+    assert_eq!(back.error, None);
+    assert_eq!(context.engine.load().domains.len(), 1);
+    revived.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_blank_panel_cannot_wipe_a_working_node() {
+    let worker = Worker::start_with(
+        "edge-1",
+        |config, dir| config.domains = vec![static_domain(SITE, dir)],
+        "http",
+    )
+    .await;
+    fs::write(
+        worker.layout.ipsets_malicious_dir().join("spamhaus.cidr"),
+        "203.0.113.0/24\n",
+    )
+    .expect("write");
+    let panel = Panel::new(&[&worker]);
+    panel.edit(|config| config.domains.clear());
+
+    let statuses = panel.sync().await;
+
+    let status = status_of(&statuses, &worker);
+    assert!(!status.in_sync);
+    assert!(
+        status
+            .error
+            .as_deref()
+            .is_some_and(|err| err.contains("1 domains")),
+        "{status:?}"
+    );
+    assert_eq!(worker.engine.load().domains.len(), 1);
+    assert!(
+        worker
+            .layout
+            .ipsets_malicious_dir()
+            .join("spamhaus.cidr")
+            .exists()
+    );
+
+    panel.edit(|config| {
+        config.domains = vec![static_domain("other.example.com", Path::new("/srv"))];
+    });
+    let statuses = panel.sync().await;
+
+    let status = status_of(&statuses, &worker);
+    assert!(status.in_sync, "{status:?}");
+    assert!(
+        status
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("malicious")),
+        "{status:?}"
+    );
+    assert!(
+        worker
+            .layout
+            .ipsets_malicious_dir()
+            .join("spamhaus.cidr")
+            .exists()
+    );
+}
+
+#[tokio::test]
+async fn a_domain_whose_certificate_is_not_on_the_node_is_reported() {
+    let worker = Worker::start("edge-1").await;
+    let panel = Panel::new(&[&worker]);
+    panel.edit(|config| {
+        config.domains[0].tls = TlsCertConfig::Custom {
+            cert_path: PathBuf::from("site.pem"),
+            key_path: PathBuf::from("site.key"),
+        };
+    });
+
+    let statuses = panel.sync().await;
+
+    let status = status_of(&statuses, &worker);
+    assert!(status.in_sync);
+    assert!(
+        status.warnings.iter().any(|warning| warning.contains(SITE)),
+        "{status:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_certificate_arriving_with_a_pushed_domain_starts_serving_without_a_restart() {
+    let worker = Worker::start("edge-1").await;
+    let certified = rcgen::generate_simple_self_signed(vec![SITE.to_string()]).expect("cert");
+    let custom = worker.layout.certs_custom_dir();
+    fs::write(custom.join("site.pem"), certified.cert.pem()).expect("cert");
+    fs::write(
+        custom.join("site.key"),
+        certified.signing_key.serialize_pem(),
+    )
+    .expect("key");
+    let panel = Panel::new(&[&worker]);
+    panel.edit(|config| {
+        config.domains[0].tls = TlsCertConfig::Custom {
+            cert_path: PathBuf::from("site.pem"),
+            key_path: PathBuf::from("site.key"),
+        };
+    });
+
+    let statuses = panel.sync().await;
+
+    assert!(status_of(&statuses, &worker).warnings.is_empty());
+    assert!(worker.server.cert_registry().get_exact(SITE).is_some());
+}
+
+#[tokio::test]
+async fn removing_a_node_forgets_its_status() {
+    let worker = Worker::start("edge-1").await;
+    let panel = Panel::new(&[&worker]);
+    assert_eq!(panel.sync().await.len(), 1);
+
+    panel.edit(|config| config.cluster.worker_nodes.clear());
+    panel.sync().await;
+
+    assert!(panel.manager.statuses().is_empty());
+}
+
+#[tokio::test]
+async fn a_configuration_change_is_broadcast_on_its_own() {
+    let worker = Worker::start("edge-1").await;
+    let panel = Panel::new(&[&worker]);
+    let service = panel.manager.spawn();
+    eventually("the first round finished", async || {
+        worker.engine.load().domains.len() == 1
+    })
+    .await;
+
+    panel.edit(|config| config.telemetry.overall_retention_hours = 77);
+
+    eventually("the change arrived", async || {
+        worker.engine.load().telemetry.overall_retention_hours == 77
+    })
+    .await;
+    service.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_file_change_is_broadcast_when_requested() {
+    let worker = Worker::start("edge-1").await;
+    let panel = Panel::new(&[&worker]);
+    let service = panel.manager.spawn();
+    eventually("the first round finished", async || {
+        worker.engine.load().domains.len() == 1
+    })
+    .await;
+
+    panel.write_set("PL.cidr", "192.0.2.0/24\n");
+    panel.manager.request_sync();
+
+    eventually("the file arrived", async || {
+        worker.country_of("192.0.2.1").is_some()
+    })
+    .await;
+    service.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_periodic_round_catches_what_nobody_announced() {
+    let worker = Worker::start("edge-1").await;
+    let panel = Panel::new(&[&worker]);
+    panel.edit(|config| config.cluster.sync_interval_secs = 1);
+    let service = panel.manager.spawn();
+
+    panel.write_set("PL.cidr", "192.0.2.0/24\n");
+
+    eventually("the file arrived", async || {
+        worker.country_of("192.0.2.1").is_some()
+    })
+    .await;
+    service.shutdown().await;
+}
+
+#[tokio::test]
+async fn every_route_requires_the_exact_key() {
+    let worker = Worker::start("edge-1").await;
+    let routes = [
+        (Method::GET, "/cluster/v1/state"),
+        (Method::PUT, "/cluster/v1/config"),
+        (Method::POST, "/cluster/v1/reload"),
+        (Method::PUT, "/cluster/v1/files/geoip/PL.cidr"),
+        (Method::DELETE, "/cluster/v1/files/geoip/PL.cidr"),
+        (Method::GET, "/cluster/v1/xdp/bans"),
+        (Method::DELETE, "/cluster/v1/xdp/bans/192.0.2.1"),
+        (Method::DELETE, "/cluster/v1/xdp/presets/ratelimit"),
+        (Method::GET, "/anything/else"),
+    ];
+    let shorter = &API_KEY[..API_KEY.len() - 1];
+
+    for (method, path) in &routes {
+        for key in [None, Some("wrong"), Some(shorter), Some("")] {
+            let (code, _) = worker
+                .call(method.clone(), path, key, b"192.0.2.0/24\n".to_vec())
+                .await;
+            assert_eq!(code, StatusCode::UNAUTHORIZED, "{method} {path} {key:?}");
+        }
+    }
+
+    assert!(!worker.set_path("PL.cidr").exists());
+}
+
+#[tokio::test]
+async fn a_panel_with_the_wrong_key_is_told_so() {
+    let worker = Worker::start("edge-1").await;
+    let panel = Panel::new(&[&worker]);
+    panel.edit(|config| config.cluster.api_key = Some("x".repeat(40)));
+
+    let statuses = panel.sync().await;
+
+    let status = status_of(&statuses, &worker);
+    assert!(!status.in_sync);
+    assert!(
+        status
+            .error
+            .as_deref()
+            .is_some_and(|err| err.contains("API key")),
+        "{status:?}"
+    );
+    assert!(worker.engine.load().domains.is_empty());
+}
+
+#[tokio::test]
+async fn a_panel_without_a_key_reports_every_node() {
+    let worker = Worker::start("edge-1").await;
+    let panel = Panel::new(&[&worker]);
+    panel.edit(|config| config.cluster.api_key = None);
+
+    let statuses = panel.sync().await;
+
+    assert!(status_of(&statuses, &worker).error.is_some());
+}
+
+#[tokio::test]
+async fn unknown_routes_and_methods_are_not_found() {
+    let worker = Worker::start("edge-1").await;
+
+    for (method, path) in [
+        (Method::POST, "/cluster/v1/state"),
+        (Method::GET, "/cluster/v1/config"),
+        (Method::GET, "/cluster/v2/state"),
+        (Method::GET, "/cluster/v1/state/extra"),
+        (Method::GET, "/"),
+    ] {
+        let (code, _) = worker
+            .call(method.clone(), path, Some(API_KEY), Vec::new())
+            .await;
+        assert_eq!(code, StatusCode::NOT_FOUND, "{method} {path}");
+    }
+}
+
+fn start_context(
+    engine: ConfigEngine,
+    layout: DirectoryLayout,
+    ip_sets: IpSetManager,
+) -> WorkerApiContext {
+    WorkerApiContext {
+        engine,
+        layout: layout.clone(),
+        ip_sets,
+        error_pages: ErrorPages::new(layout.templates_errors_dir()),
+        certs: Arc::default(),
+        acme: None,
+        cache: ditchddos_l7::ResponseCache::new(1024 * 1024),
+        xdp: Arc::new(BanTable::default()),
+        xdp_active: false,
+    }
+}
+
+async fn start_api_with(
+    cluster: ClusterConfig,
+) -> (TempDir, Result<Option<WorkerApi>, ClusterError>) {
+    let tmp = TempDir::new().expect("tempdir");
+    let layout = layout_in(tmp.path());
+    let engine = ConfigEngine::load_or_init_local(layout.config_file()).expect("config");
+    engine
+        .save_local(DitchConfig {
+            cluster,
+            ..DitchConfig::default()
+        })
+        .expect("save");
+    let ip_sets = IpSetManager::load_from_layout(&layout).await.expect("sets");
+
+    let started = WorkerApi::start(start_context(engine, layout, ip_sets)).await;
+    (tmp, started)
+}
+
+#[tokio::test]
+async fn without_a_key_no_port_is_opened() {
+    let (_tmp, started) = start_api_with(ClusterConfig::default()).await;
+
+    assert!(started.expect("not an error").is_none());
+}
+
+#[tokio::test]
+async fn a_guessable_key_stops_the_api_from_starting() {
+    let (_tmp, started) = start_api_with(ClusterConfig {
+        api_key: Some("short".to_string()),
+        api_bind: "127.0.0.1:0".to_string(),
+        ..ClusterConfig::default()
+    })
+    .await;
+
+    assert!(matches!(started, Err(ClusterError::WeakApiKey)));
+}
+
+#[tokio::test]
+async fn plaintext_is_refused_beyond_loopback() {
+    for api_bind in ["0.0.0.0:0", "192.0.2.1:9443", "[::]:0"] {
+        let (_tmp, started) = start_api_with(ClusterConfig {
+            api_key: Some(API_KEY.to_string()),
+            api_bind: api_bind.to_string(),
+            ..ClusterConfig::default()
+        })
+        .await;
+
+        assert!(
+            matches!(started, Err(ClusterError::PlaintextBind { .. })),
+            "{api_bind}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_panel_refuses_to_send_secrets_in_plaintext() {
+    let worker = Worker::start("edge-1").await;
+    let panel = Panel::new(&[&worker]);
+    panel.edit(|config| {
+        config.cluster.worker_nodes = vec!["http://192.0.2.1:9443".to_string()];
+    });
+
+    let statuses = panel.sync().await;
+
+    assert!(
+        statuses[0]
+            .error
+            .as_deref()
+            .is_some_and(|err| err.contains("plaintext"))
+    );
+}
+
+#[tokio::test]
+async fn an_unusable_bind_address_or_tls_file_is_an_error() {
+    let (_tmp, started) = start_api_with(ClusterConfig {
+        api_key: Some(API_KEY.to_string()),
+        api_bind: "not an address".to_string(),
+        ..ClusterConfig::default()
+    })
+    .await;
+    assert!(matches!(
+        started,
+        Err(ClusterError::InvalidBindAddress { .. })
+    ));
+
+    let (_tmp, started) = start_api_with(ClusterConfig {
+        api_key: Some(API_KEY.to_string()),
+        api_bind: "127.0.0.1:0".to_string(),
+        tls: Some(ClusterTlsConfig {
+            cert_path: Some(PathBuf::from("missing.pem")),
+            key_path: Some(PathBuf::from("missing.key")),
+            ca_path: None,
+        }),
+        ..ClusterConfig::default()
+    })
+    .await;
+    assert!(matches!(started, Err(ClusterError::TlsFile { .. })));
+
+    let (_tmp, started) = start_api_with(ClusterConfig {
+        api_key: Some(API_KEY.to_string()),
+        api_bind: "127.0.0.1:0".to_string(),
+        tls: Some(ClusterTlsConfig::default()),
+        ..ClusterConfig::default()
+    })
+    .await;
+    assert!(matches!(started, Err(ClusterError::TlsConfig(_))));
+}
+
+struct Authority {
+    params: CertificateParams,
+    key: KeyPair,
+    pem: String,
+}
+
+impl Authority {
+    fn new(name: &str) -> Self {
+        let mut params = CertificateParams::new(Vec::new()).expect("params");
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        params.distinguished_name.push(DnType::CommonName, name);
+        let key = KeyPair::generate().expect("key");
+        let pem = params.clone().self_signed(&key).expect("ca").pem();
+        Self { params, key, pem }
+    }
+
+    fn issue(&self, dir: &Path, name: &str, sans: &[&str]) -> (PathBuf, PathBuf) {
+        let params = CertificateParams::new(
+            sans.iter()
+                .map(|san| (*san).to_string())
+                .collect::<Vec<_>>(),
+        )
+        .expect("params");
+        let key = KeyPair::generate().expect("key");
+        let issuer = Issuer::from_params(&self.params, &self.key);
+        let cert = params.signed_by(&key, &issuer).expect("sign");
+
+        let (cert_path, key_path) = (
+            dir.join(format!("{name}.pem")),
+            dir.join(format!("{name}.key")),
+        );
+        fs::write(&cert_path, cert.pem()).expect("cert");
+        fs::write(&key_path, key.serialize_pem()).expect("key");
+        (cert_path, key_path)
+    }
+
+    fn write_to(&self, dir: &Path, name: &str) -> PathBuf {
+        let path = dir.join(format!("{name}.pem"));
+        fs::write(&path, &self.pem).expect("ca");
+        path
+    }
+}
+
+async fn tls_worker(authority: &Authority, client_ca: Option<&Authority>) -> Worker {
+    Worker::start_with(
+        "edge-1",
+        |config, dir| {
+            let (cert, key) = authority.issue(dir, "worker", &["localhost"]);
+            config.cluster.tls = Some(ClusterTlsConfig {
+                cert_path: Some(cert),
+                key_path: Some(key),
+                ca_path: client_ca.map(|ca| ca.write_to(dir, "client-ca")),
+            });
+        },
+        "https",
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_panel_syncs_over_tls_when_it_trusts_the_worker() {
+    let authority = Authority::new("cluster ca");
+    let worker = tls_worker(&authority, None).await;
+    let panel = Panel::new(&[&worker]);
+    let ca_path = authority.write_to(panel.tmp.path(), "ca");
+    panel.edit(|config| {
+        config.cluster.tls = Some(ClusterTlsConfig {
+            ca_path: Some(ca_path),
+            ..ClusterTlsConfig::default()
+        });
+    });
+
+    let statuses = panel.sync().await;
+
+    let status = status_of(&statuses, &worker);
+    assert!(status.in_sync, "{status:?}");
+    assert_eq!(worker.engine.load().domains.len(), 1);
+}
+
+#[tokio::test]
+async fn relative_tls_paths_resolve_against_the_base_directory() {
+    let authority = Authority::new("cluster ca");
+    let worker = tls_worker(&authority, None).await;
+    let panel = Panel::new(&[&worker]);
+    authority.write_to(panel.tmp.path(), "ca");
+    panel.edit(|config| {
+        config.cluster.tls = Some(ClusterTlsConfig {
+            ca_path: Some(PathBuf::from("ca.pem")),
+            ..ClusterTlsConfig::default()
+        });
+    });
+
+    let statuses = panel.sync().await;
+
+    assert!(status_of(&statuses, &worker).in_sync);
+}
+
+#[tokio::test]
+async fn a_panel_refuses_a_worker_it_cannot_verify() {
+    let worker = tls_worker(&Authority::new("cluster ca"), None).await;
+    let panel = Panel::new(&[&worker]);
+    let other_ca = Authority::new("another ca").write_to(panel.tmp.path(), "ca");
+    panel.edit(|config| {
+        config.cluster.tls = Some(ClusterTlsConfig {
+            ca_path: Some(other_ca),
+            ..ClusterTlsConfig::default()
+        });
+    });
+
+    let statuses = panel.sync().await;
+
+    let status = status_of(&statuses, &worker);
+    assert!(!status.in_sync);
+    assert!(status.error.is_some());
+    assert!(worker.engine.load().domains.is_empty(), "nothing was sent");
+}
+
+#[tokio::test]
+async fn a_panel_refuses_a_certificate_for_another_name() {
+    let authority = Authority::new("cluster ca");
+    let worker = Worker::start_with(
+        "edge-1",
+        |config, dir| {
+            let (cert, key) = authority.issue(dir, "worker", &["other.example.com"]);
+            config.cluster.tls = Some(ClusterTlsConfig {
+                cert_path: Some(cert),
+                key_path: Some(key),
+                ca_path: None,
+            });
+        },
+        "https",
+    )
+    .await;
+    let panel = Panel::new(&[&worker]);
+    let ca_path = authority.write_to(panel.tmp.path(), "ca");
+    panel.edit(|config| {
+        config.cluster.tls = Some(ClusterTlsConfig {
+            ca_path: Some(ca_path),
+            ..ClusterTlsConfig::default()
+        });
+    });
+
+    let statuses = panel.sync().await;
+
+    assert!(status_of(&statuses, &worker).error.is_some());
+    assert!(worker.engine.load().domains.is_empty());
+}
+
+async fn mtls_panel(
+    worker: &Worker,
+    server_ca: &Authority,
+    client_cert_ca: Option<&Authority>,
+) -> Panel {
+    let panel = Panel::new(&[worker]);
+    let dir = panel.tmp.path();
+    let ca_path = server_ca.write_to(dir, "server-ca");
+    let identity = client_cert_ca.map(|ca| ca.issue(dir, "panel", &["panel.internal"]));
+    panel.edit(|config| {
+        config.cluster.tls = Some(ClusterTlsConfig {
+            ca_path: Some(ca_path),
+            cert_path: identity.as_ref().map(|pair| pair.0.clone()),
+            key_path: identity.as_ref().map(|pair| pair.1.clone()),
+        });
+    });
+    panel
+}
+
+#[tokio::test]
+async fn mtls_accepts_a_client_certificate_from_the_trusted_ca() {
+    let (server_ca, client_ca) = (Authority::new("servers"), Authority::new("clients"));
+    let worker = tls_worker(&server_ca, Some(&client_ca)).await;
+    let panel = mtls_panel(&worker, &server_ca, Some(&client_ca)).await;
+
+    let statuses = panel.sync().await;
+
+    assert!(status_of(&statuses, &worker).in_sync);
+}
+
+#[tokio::test]
+async fn mtls_refuses_a_valid_key_without_a_client_certificate() {
+    let (server_ca, client_ca) = (Authority::new("servers"), Authority::new("clients"));
+    let worker = tls_worker(&server_ca, Some(&client_ca)).await;
+    let panel = mtls_panel(&worker, &server_ca, None).await;
+
+    let statuses = panel.sync().await;
+
+    assert!(status_of(&statuses, &worker).error.is_some());
+    assert!(worker.engine.load().domains.is_empty());
+}
+
+#[tokio::test]
+async fn mtls_refuses_a_client_certificate_from_another_ca() {
+    let (server_ca, client_ca) = (Authority::new("servers"), Authority::new("clients"));
+    let worker = tls_worker(&server_ca, Some(&client_ca)).await;
+    let panel = mtls_panel(&worker, &server_ca, Some(&Authority::new("impostor"))).await;
+
+    let statuses = panel.sync().await;
+
+    assert!(status_of(&statuses, &worker).error.is_some());
+    assert!(worker.engine.load().domains.is_empty());
+}
+
+#[tokio::test]
+async fn half_a_client_identity_is_reported_and_not_ignored() {
+    let authority = Authority::new("cluster ca");
+    let worker = tls_worker(&authority, None).await;
+    let panel = Panel::new(&[&worker]);
+    panel.edit(|config| {
+        config.cluster.tls = Some(ClusterTlsConfig {
+            cert_path: Some(PathBuf::from("panel.pem")),
+            ..ClusterTlsConfig::default()
+        });
+    });
+
+    let statuses = panel.sync().await;
+
+    assert!(status_of(&statuses, &worker).error.is_some());
+}
+
+#[tokio::test]
+async fn plain_http_cannot_reach_a_tls_worker() {
+    let worker = tls_worker(&Authority::new("cluster ca"), None).await;
+
+    let stream = TcpStream::connect(worker.api.local_addr())
+        .await
+        .expect("connect");
+    let sent = hyper::client::conn::http1::handshake::<_, Empty<Bytes>>(TokioIo::new(stream)).await;
+    let (mut sender, connection) = sent.expect("handshake");
+    tokio::spawn(connection);
+
+    let req = Request::builder()
+        .uri("/cluster/v1/state")
+        .header(HOST, "worker")
+        .header(AUTHORIZATION, format!("Bearer {API_KEY}"))
+        .body(Empty::new())
+        .expect("request");
+
+    assert!(sender.send_request(req).await.is_err());
+}
+
+#[tokio::test]
+async fn tls_12_is_not_offered_on_the_cluster_channel() {
+    let authority = Authority::new("cluster ca");
+    let worker = tls_worker(&authority, None).await;
+
+    let mut roots = rustls::RootCertStore::empty();
+    let ca: rustls::pki_types::CertificateDer<'static> =
+        rustls_pemfile::certs(&mut authority.pem.as_bytes())
+            .next()
+            .expect("ca")
+            .expect("pem");
+    roots.add(ca).expect("root");
+    let client = rustls::ClientConfig::builder_with_provider(ring_crypto_provider())
+        .with_protocol_versions(&[&rustls::version::TLS12])
+        .expect("versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+
+    let stream = TcpStream::connect(worker.api.local_addr())
+        .await
+        .expect("connect");
+    let connected = TlsConnector::from(Arc::new(client))
+        .connect(ServerName::try_from("localhost").expect("sni"), stream)
+        .await;
+
+    assert!(connected.is_err());
+}
+
+fn banned(worker: &Worker, ip: &str, preset: BanPreset) {
+    worker.bans.ban(BanRequest {
+        ip: ip.parse().expect("ip"),
+        duration: Duration::from_secs(3600),
+        preset,
+    });
+}
+
+#[tokio::test]
+async fn a_full_drop_on_a_worker_shows_up_on_the_panel() {
+    let worker = Worker::start("edge-1").await;
+    let panel = Panel::new(&[&worker]);
+    panel.sync().await;
+
+    let (code, _) = worker.get(SITE, "/.env").await;
+    assert_eq!(code, StatusCode::FORBIDDEN);
+
+    let replies = panel.manager.bans(100).await;
+
+    assert_eq!(replies[0].url, worker.url);
+    let list = replies[0].result.as_ref().expect("bans");
+    assert_eq!(list.total, 1);
+    assert!(!list.enforced, "nothing drops packets before Stage 5");
+    assert_eq!(list.bans[0].ip, "127.0.0.1".parse::<IpAddr>().expect("ip"));
+    assert_eq!(list.bans[0].preset, BanPreset::DitchDdos);
+    assert!(list.bans[0].remaining_secs.is_some_and(|secs| secs > 0));
+}
+
+#[tokio::test]
+async fn unban_reaches_every_node_and_says_where_it_mattered() {
+    let (first, second) = (Worker::start("edge-1").await, Worker::start("edge-2").await);
+    banned(&first, "192.0.2.1", BanPreset::RateLimit);
+    let panel = Panel::new(&[&first, &second]);
+
+    let replies = panel.manager.unban("192.0.2.1".parse().expect("ip")).await;
+
+    let removed: HashMap<_, _> = replies
+        .iter()
+        .map(|reply| {
+            (
+                reply.url.clone(),
+                reply.result.as_ref().expect("reply").removed,
+            )
+        })
+        .collect();
+    assert!(removed[&first.url]);
+    assert!(!removed[&second.url]);
+    assert_eq!(
+        panel.manager.bans(10).await[0]
+            .result
+            .as_ref()
+            .expect("bans")
+            .total,
+        0
+    );
+}
+
+#[tokio::test]
+async fn unban_accepts_ipv6_and_mapped_addresses() {
+    let worker = Worker::start("edge-1").await;
+    banned(&worker, "2001:db8::1", BanPreset::Manual);
+    banned(&worker, "192.0.2.1", BanPreset::Manual);
+    let panel = Panel::new(&[&worker]);
+
+    let v6 = panel
+        .manager
+        .unban("2001:db8::1".parse().expect("ip"))
+        .await;
+    let mapped = panel
+        .manager
+        .unban("::ffff:192.0.2.1".parse().expect("ip"))
+        .await;
+
+    assert!(v6[0].result.as_ref().expect("reply").removed);
+    assert!(mapped[0].result.as_ref().expect("reply").removed);
+}
+
+#[tokio::test]
+async fn flushing_a_preset_touches_only_that_preset() {
+    let worker = Worker::start("edge-1").await;
+    banned(&worker, "192.0.2.1", BanPreset::RateLimit);
+    banned(&worker, "192.0.2.2", BanPreset::RateLimit);
+    banned(&worker, "192.0.2.3", BanPreset::DitchDdos);
+    let panel = Panel::new(&[&worker]);
+
+    let replies = panel.manager.flush_preset(BanPreset::RateLimit).await;
+
+    assert_eq!(replies[0].result.as_ref().expect("reply").removed, 2);
+    let list = panel.manager.bans(10).await.remove(0).result.expect("bans");
+    assert_eq!(list.total, 1);
+    assert_eq!(list.bans[0].preset, BanPreset::DitchDdos);
+}
+
+#[tokio::test]
+async fn a_node_that_is_down_fails_alone() {
+    let healthy = Worker::start("edge-1").await;
+    banned(&healthy, "192.0.2.1", BanPreset::RateLimit);
+    let panel = Panel::new(&[&healthy]);
+    let closed = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let dead = format!(
+        "http://127.0.0.1:{}",
+        closed.local_addr().expect("addr").port()
+    );
+    drop(closed);
+    panel.edit(|config| config.cluster.worker_nodes.push(dead.clone()));
+
+    let replies = panel.manager.flush_preset(BanPreset::RateLimit).await;
+
+    let outcome: HashMap<_, _> = replies
+        .into_iter()
+        .map(|reply| (reply.url, reply.result))
+        .collect();
+    assert_eq!(outcome[&healthy.url].as_ref().expect("reply").removed, 1);
+    assert!(outcome[&dead].is_err());
+}
+
+#[tokio::test]
+async fn a_cache_purge_reaches_every_node() {
+    let worker = Worker::start("edge-1").await;
+    let panel = Panel::new(&[&worker]);
+    panel.sync().await;
+    let (code, _) = worker.get(SITE, "/app.css").await;
+    assert_eq!(code, StatusCode::OK);
+    let cache = worker.server.response_cache();
+    cache.run_pending_tasks();
+    assert_eq!(cache.entry_count(), 1);
+
+    let replies = panel.manager.purge_cache(SITE).await;
+
+    assert!(replies[0].result.is_ok(), "{replies:?}");
+    cache.run_pending_tasks();
+    assert_eq!(cache.entry_count(), 0);
+}
+
+#[tokio::test]
+async fn bad_ban_requests_are_refused() {
+    let worker = Worker::start("edge-1").await;
+
+    let (code, _) = worker
+        .call(
+            Method::DELETE,
+            "/cluster/v1/xdp/bans/not-an-ip",
+            Some(API_KEY),
+            Vec::new(),
+        )
+        .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+
+    let (code, _) = worker
+        .call(
+            Method::DELETE,
+            "/cluster/v1/xdp/presets/nope",
+            Some(API_KEY),
+            Vec::new(),
+        )
+        .await;
+    assert_eq!(code, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn the_ban_listing_honours_its_limit_and_its_cap() {
+    let worker = Worker::start("edge-1").await;
+    for last in 1..=5 {
+        banned(&worker, &format!("192.0.2.{last}"), BanPreset::DitchDdos);
+    }
+    let panel = Panel::new(&[&worker]);
+
+    let list = panel.manager.bans(2).await.remove(0).result.expect("bans");
+    assert_eq!(list.total, 5);
+    assert_eq!(list.bans.len(), 2);
+
+    let (code, body) = worker
+        .call(
+            Method::GET,
+            "/cluster/v1/xdp/bans?limit=999999999",
+            Some(API_KEY),
+            Vec::new(),
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK);
+    let listed: serde_json::Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(listed["bans"].as_array().map(Vec::len), Some(5));
+}
+
+#[tokio::test]
+async fn stopping_the_api_closes_its_port() {
+    let worker = Worker::start("edge-1").await;
+    let addr: SocketAddr = worker.api.local_addr();
+    let Worker { api, .. } = worker;
+
+    api.shutdown().await;
+
+    assert!(TcpStream::connect(addr).await.is_err());
+}
+
+async fn panel_call(
+    addr: SocketAddr,
+    method: Method,
+    path: &str,
+    cookie: &str,
+    body: Vec<u8>,
+) -> (StatusCode, Option<String>, Bytes) {
+    let stream = TcpStream::connect(addr).await.expect("connect");
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .expect("handshake");
+    tokio::spawn(connection);
+
+    let req = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(HOST, "panel")
+        .header("x-ditch-panel", "1")
+        .header(http::header::COOKIE, cookie)
+        .body(Full::new(Bytes::from(body)))
+        .expect("request");
+    let (parts, body) = sender.send_request(req).await.expect("send").into_parts();
+    let cookie = parts
+        .headers
+        .get(http::header::SET_COOKIE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .map(str::to_string);
+    (
+        parts.status,
+        cookie,
+        body.collect().await.expect("body").to_bytes(),
+    )
+}
+
+#[tokio::test]
+async fn the_panel_drives_a_worker_it_does_not_run_on() {
+    let worker = Worker::start("edge-1").await;
+    banned(&worker, "192.0.2.1", BanPreset::RateLimit);
+    let panel = Panel::new(&[&worker]);
+    panel.edit(|config| config.listeners.panel_bind = "127.0.0.1:0".to_string());
+    let sync = panel.manager.spawn();
+
+    let ip_sets = IpSetManager::load_from_layout(&panel.layout)
+        .await
+        .expect("sets");
+    let server = ditchddos_l7::PanelServer::start(ditchddos_l7::PanelContext {
+        engine: panel.engine.clone(),
+        layout: panel.layout.clone(),
+        ip_sets,
+        manager: panel.manager.clone(),
+        mode: ditchddos_l7::OperatingMode::PanelOnly,
+        local: None,
+    })
+    .await
+    .expect("panel");
+    let addr = server.local_addr();
+
+    let password =
+        fs::read_to_string(panel.tmp.path().join("panel-initial-password")).expect("password");
+    let login = serde_json::json!({ "password": password.trim() })
+        .to_string()
+        .into_bytes();
+    let (status, cookie, _) = panel_call(addr, Method::POST, "/api/login", "", login).await;
+    assert_eq!(status, StatusCode::OK);
+    let cookie = cookie.expect("cookie");
+
+    let new_domain = serde_json::json!({ "domain": {
+        "domain": "added.example.com",
+        "mode": { "type": "proxy", "backend_url": "http://127.0.0.1:9" },
+    }});
+    let (status, _, _) = panel_call(
+        addr,
+        Method::POST,
+        "/api/domains",
+        &cookie,
+        new_domain.to_string().into_bytes(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    eventually("the new domain reached the worker", async || {
+        worker
+            .engine
+            .load()
+            .domains
+            .iter()
+            .any(|domain| domain.domain == "added.example.com")
+    })
+    .await;
+
+    let (_, _, overview) =
+        panel_call(addr, Method::GET, "/api/overview", &cookie, Vec::new()).await;
+    let overview: serde_json::Value = serde_json::from_slice(&overview).expect("json");
+    assert_eq!(overview["local_node"], serde_json::Value::Null);
+    assert_eq!(overview["xdp"]["banned"], 1);
+
+    let (status, _, _) = panel_call(
+        addr,
+        Method::DELETE,
+        "/api/bans/192.0.2.1",
+        &cookie,
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(worker.bans.bans(10).total, 0);
+
+    let (status, _, purged) = panel_call(
+        addr,
+        Method::POST,
+        &format!("/api/domains/{SITE}/purge"),
+        &cookie,
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let purged: serde_json::Value = serde_json::from_slice(&purged).expect("json");
+    assert_eq!(purged[0]["error"], serde_json::Value::Null);
+
+    server.shutdown().await;
+    sync.shutdown().await;
+}

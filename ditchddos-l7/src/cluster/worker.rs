@@ -1,0 +1,424 @@
+use super::ClusterError;
+use super::files::{FileKind, SyncedFileError, SyncedFiles};
+use super::tls::server_config;
+use super::wire::{API_PREFIX, ConfigReply, FlushReply, NodeState, UnbanReply, config_fingerprint};
+use crate::RuntimeContext;
+use crate::config::{ConfigEngine, DitchConfig, MIN_CLUSTER_API_KEY_BYTES, TlsCertConfig};
+use crate::config::{DomainConfig, normalize_domain};
+use crate::error_pages::ErrorPages;
+use crate::ipset::IpSetManager;
+use crate::layout::DirectoryLayout;
+use crate::optimization::ResponseCache;
+use crate::server::L7Server;
+use crate::server::admin::{
+    AdminLimits, ApiResponse, Refusal, read_body, reply, run_admin_listener,
+};
+use crate::tls::{AcmeManager, CertRegistry};
+use crate::waf::{BanPreset, WafEngine};
+use crate::xdp::{BanList, XdpControl};
+use http::header::AUTHORIZATION;
+use http::{Method, Request, StatusCode};
+use hyper::body::Incoming;
+use ring::hmac;
+use serde::Serialize;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::net::TcpListener;
+use tokio::sync::{Mutex, watch};
+use tokio::task::JoinHandle;
+use tokio_rustls::TlsAcceptor;
+use tracing::{info, warn};
+
+const MAX_CONNECTIONS: usize = 32;
+const MAX_CONFIG_BYTES: usize = 16 * 1024 * 1024;
+
+const DEFAULT_BAN_LIMIT: usize = 10_000;
+const MAX_BAN_LIMIT: usize = 100_000;
+
+#[derive(Clone)]
+pub struct WorkerApiContext {
+    pub engine: ConfigEngine,
+    pub layout: DirectoryLayout,
+    pub ip_sets: IpSetManager,
+    pub error_pages: ErrorPages,
+    pub certs: Arc<CertRegistry>,
+    pub acme: Option<Arc<AcmeManager>>,
+    pub cache: ResponseCache,
+    pub xdp: Arc<dyn XdpControl>,
+    pub xdp_active: bool,
+}
+
+/// Brings along what does not follow the configuration pointer, so that a new domain does not stay
+/// without a certificate until the next restart.
+#[derive(Clone)]
+pub struct NodeRefresh {
+    pub layout: DirectoryLayout,
+    pub certs: Arc<CertRegistry>,
+    pub acme: Option<Arc<AcmeManager>>,
+    pub error_pages: ErrorPages,
+}
+
+impl NodeRefresh {
+    pub async fn refresh(&self, applied: Arc<DitchConfig>) {
+        self.certs
+            .reconcile_from_config_lenient(&applied, &self.layout);
+        if let Some(acme) = &self.acme {
+            acme.trigger_reconcile();
+        }
+        self.error_pages.reload(applied).await;
+    }
+}
+
+impl WorkerApiContext {
+    #[must_use]
+    pub fn from_runtime(runtime: &RuntimeContext, server: &L7Server) -> Self {
+        Self {
+            engine: runtime.config_engine.clone(),
+            layout: runtime.layout.clone(),
+            ip_sets: runtime.ip_sets.clone(),
+            error_pages: runtime.error_pages.clone(),
+            certs: Arc::clone(server.cert_registry()),
+            acme: server.acme_manager().cloned(),
+            cache: server.response_cache().clone(),
+            xdp: Arc::new(runtime.bans.clone()),
+            xdp_active: runtime.xdp_active,
+        }
+    }
+
+    fn refresh(&self) -> NodeRefresh {
+        NodeRefresh {
+            layout: self.layout.clone(),
+            certs: Arc::clone(&self.certs),
+            acme: self.acme.clone(),
+            error_pages: self.error_pages.clone(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Done {}
+
+struct ApiState {
+    context: WorkerApiContext,
+    files: SyncedFiles,
+    /// A panel works through a batch of requests, and those must not interleave with a reload.
+    mutations: Mutex<()>,
+    reload_pending: AtomicBool,
+}
+
+pub struct WorkerApi {
+    addr: SocketAddr,
+    shutdown: watch::Sender<bool>,
+    task: JoinHandle<()>,
+}
+
+impl WorkerApi {
+    /// Without an API key there is nothing to authenticate against, so no port is opened: the node
+    /// then serves traffic and cannot be managed. Any other unusable setting is an error, as
+    /// silently running without the API would look like a network problem from the panel.
+    pub async fn start(context: WorkerApiContext) -> Result<Option<Self>, ClusterError> {
+        let config = context.engine.snapshot();
+        let cluster = &config.cluster;
+        let Some(api_key) = cluster.api_key.as_deref() else {
+            warn!("Cluster API disabled: `cluster.api_key` is not set");
+            return Ok(None);
+        };
+        if api_key.len() < MIN_CLUSTER_API_KEY_BYTES {
+            return Err(ClusterError::WeakApiKey);
+        }
+
+        let requested: SocketAddr =
+            cluster
+                .api_bind
+                .parse()
+                .map_err(|source| ClusterError::InvalidBindAddress {
+                    address: cluster.api_bind.clone(),
+                    source,
+                })?;
+        let acceptor = match &cluster.tls {
+            Some(tls) => Some(TlsAcceptor::from(Arc::new(server_config(
+                tls,
+                context.layout.base_dir(),
+            )?))),
+            // This channel carries `server_secret_key` and every Turnstile secret.
+            None if !requested.ip().is_loopback() => {
+                return Err(ClusterError::PlaintextBind { addr: requested });
+            }
+            None => None,
+        };
+
+        let listener = TcpListener::bind(requested)
+            .await
+            .map_err(|source| ClusterError::Bind {
+                addr: requested,
+                source,
+            })?;
+        let addr = listener.local_addr().map_err(|source| ClusterError::Bind {
+            addr: requested,
+            source,
+        })?;
+
+        let state = Arc::new(ApiState {
+            files: SyncedFiles::new(context.layout.clone()),
+            context,
+            mutations: Mutex::new(()),
+            reload_pending: AtomicBool::new(false),
+        });
+        let (shutdown, shutdown_rx) = watch::channel(false);
+        let limits = AdminLimits {
+            max_connections: MAX_CONNECTIONS,
+            keep_alive: false,
+        };
+        let task = tokio::spawn(run_admin_listener(
+            listener,
+            acceptor,
+            limits,
+            shutdown_rx,
+            move |req, _peer| {
+                let state = Arc::clone(&state);
+                async move { state.handle(req).await }
+            },
+        ));
+
+        info!(%addr, "Cluster API listening");
+        Ok(Some(Self {
+            addr,
+            shutdown,
+            task,
+        }))
+    }
+
+    #[must_use]
+    pub const fn local_addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub async fn shutdown(self) {
+        let _ = self.shutdown.send(true);
+        let _ = self.task.await;
+    }
+}
+
+/// The comparison goes through HMAC so that it takes the same time wherever the bytes differ.
+fn key_matches(expected: &str, presented: &[u8]) -> bool {
+    let key = hmac::Key::new(hmac::HMAC_SHA256, expected.as_bytes());
+    let tag = hmac::sign(&key, expected.as_bytes());
+    hmac::verify(&key, presented, tag.as_ref()).is_ok()
+}
+
+fn is_authorized(config: &DitchConfig, req: &Request<Incoming>) -> bool {
+    let Some(expected) = config.cluster.api_key.as_deref() else {
+        return false;
+    };
+    req.headers()
+        .get(AUTHORIZATION)
+        .and_then(|value| value.as_bytes().strip_prefix(b"Bearer "))
+        .is_some_and(|presented| key_matches(expected, presented))
+}
+
+fn file_target(kind: &str, name: &str) -> Result<(FileKind, String), Refusal> {
+    let Some(kind) = FileKind::parse(kind) else {
+        return Err(Refusal(
+            StatusCode::NOT_FOUND,
+            "unknown file kind".to_string(),
+        ));
+    };
+    if !kind.accepts_name(name) {
+        return Err(Refusal::bad_request("invalid file name"));
+    }
+    Ok((kind, name.to_owned()))
+}
+
+fn missing_certificates(config: &DitchConfig, certs: &CertRegistry) -> Vec<String> {
+    let lacks_certificate = |domain: &&DomainConfig| {
+        matches!(domain.tls, TlsCertConfig::Custom { .. })
+            && certs.get_exact(&normalize_domain(&domain.domain)).is_none()
+    };
+    config
+        .domains
+        .iter()
+        .filter(lacks_certificate)
+        .map(|domain| domain.domain.clone())
+        .collect()
+}
+
+impl ApiState {
+    async fn handle(&self, req: Request<Incoming>) -> ApiResponse {
+        // Ahead of everything else, so that an unauthenticated client cannot make this node read a
+        // body or touch the disk.
+        if !is_authorized(&self.context.engine.load(), &req) {
+            return reply(Err::<(), _>(Refusal::new(
+                StatusCode::UNAUTHORIZED,
+                "invalid API key",
+            )));
+        }
+
+        let path = req.uri().path().to_owned();
+        let route = path.strip_prefix(API_PREFIX).unwrap_or_default();
+        let method = req.method().clone();
+        let segments: Vec<&str> = route.trim_start_matches('/').splitn(3, '/').collect();
+
+        match (&method, segments.as_slice()) {
+            (&Method::GET, ["state"]) => reply(self.state().await),
+            (&Method::PUT, ["config"]) => reply(self.put_config(req.into_body()).await),
+            (&Method::POST, ["reload"]) => reply(self.reload().await),
+            (&Method::PUT, ["files", kind, name]) => {
+                reply(self.put_file(kind, name, req.into_body()).await)
+            }
+            (&Method::DELETE, ["files", kind, name]) => reply(self.delete_file(kind, name).await),
+            (&Method::GET, ["xdp", "bans"]) => reply(Ok(self.bans(req.uri().query()))),
+            (&Method::DELETE, ["cache", domain]) => reply(Ok(self.purge_cache(domain))),
+            (&Method::DELETE, ["xdp", "bans", ip]) => reply(self.unban(ip)),
+            (&Method::DELETE, ["xdp", "presets", preset]) => reply(self.flush_preset(preset)),
+            _ => reply(Err::<(), _>(Refusal::not_found("unknown route"))),
+        }
+    }
+
+    async fn on_files<T: Send + 'static>(
+        &self,
+        task: impl FnOnce(SyncedFiles) -> Result<T, SyncedFileError> + Send + 'static,
+    ) -> Result<T, Refusal> {
+        let files = self.files.clone();
+        match tokio::task::spawn_blocking(move || task(files)).await {
+            Ok(outcome) => Ok(outcome?),
+            Err(err) => Err(Refusal::internal(err)),
+        }
+    }
+
+    async fn state(&self) -> Result<NodeState, Refusal> {
+        let files = self.on_files(|files| files.manifest()).await?;
+        let config = self.context.engine.snapshot();
+
+        Ok(NodeState {
+            node_id: config.node_id.clone(),
+            config_sha256: config_fingerprint(&config).map_err(Refusal::internal)?,
+            domains: config.domains.len(),
+            files,
+            reload_pending: self.reload_pending.load(Ordering::SeqCst),
+            missing_certificates: missing_certificates(&config, &self.context.certs),
+            xdp_active: self.context.xdp_active,
+        })
+    }
+
+    async fn put_config(&self, body: Incoming) -> Result<ConfigReply, Refusal> {
+        let bytes = read_body(body, MAX_CONFIG_BYTES).await?;
+        let pushed: DitchConfig = serde_json::from_slice(&bytes).map_err(Refusal::bad_request)?;
+        if !pushed.has_strong_server_secret() {
+            return Err(Refusal::unprocessable(
+                "refusing a config with a weak `server_secret_key`",
+            ));
+        }
+
+        let _serialized = self.mutations.lock().await;
+        let current = self.context.engine.snapshot();
+        let merged = pushed.for_node(&current);
+        WafEngine::validate(&merged).map_err(Refusal::unprocessable)?;
+
+        // A swap recompiles every WAF policy, which the periodic sync must not cause for nothing.
+        let wanted = config_fingerprint(&merged).map_err(Refusal::internal)?;
+        if wanted == config_fingerprint(&current).map_err(Refusal::internal)? {
+            return Ok(ConfigReply { changed: false });
+        }
+
+        let applied = self
+            .context
+            .engine
+            .save(merged)
+            .await
+            .map_err(Refusal::internal)?;
+
+        self.context.refresh().refresh(applied).await;
+
+        info!("Applied configuration pushed by the panel");
+        Ok(ConfigReply { changed: true })
+    }
+
+    async fn put_file(&self, kind: &str, name: &str, body: Incoming) -> Result<Done, Refusal> {
+        let (kind, name) = file_target(kind, name)?;
+        let bytes = read_body(body, kind.max_bytes()).await?;
+
+        let _serialized = self.mutations.lock().await;
+        self.on_files(move |files| files.write(kind, &name, &bytes))
+            .await?;
+        self.reload_pending.store(true, Ordering::SeqCst);
+        Ok(Done {})
+    }
+
+    async fn delete_file(&self, kind: &str, name: &str) -> Result<Done, Refusal> {
+        let (kind, name) = file_target(kind, name)?;
+
+        let _serialized = self.mutations.lock().await;
+        self.on_files(move |files| files.remove(kind, &name))
+            .await?;
+        self.reload_pending.store(true, Ordering::SeqCst);
+        Ok(Done {})
+    }
+
+    /// A failed IP set reload keeps the active sets and stays pending, so that the panel keeps
+    /// seeing the failure instead of a node that merely looks up to date.
+    async fn reload(&self) -> Result<Done, Refusal> {
+        let _serialized = self.mutations.lock().await;
+        let report = self
+            .context
+            .ip_sets
+            .reload()
+            .await
+            .map_err(Refusal::unprocessable)?;
+        info!(?report, "Reloaded IP sets for the panel");
+
+        self.context
+            .error_pages
+            .reload(self.context.engine.snapshot())
+            .await;
+        self.reload_pending.store(false, Ordering::SeqCst);
+        Ok(Done {})
+    }
+
+    fn purge_cache(&self, domain: &str) -> Done {
+        self.context.cache.invalidate_domain(domain);
+        Done {}
+    }
+
+    fn bans(&self, query: Option<&str>) -> BanList {
+        let limit = query
+            .and_then(|query| query.strip_prefix("limit="))
+            .and_then(|limit| limit.parse::<usize>().ok())
+            .unwrap_or(DEFAULT_BAN_LIMIT)
+            .min(MAX_BAN_LIMIT);
+        self.context.xdp.bans(limit)
+    }
+
+    fn unban(&self, ip: &str) -> Result<UnbanReply, Refusal> {
+        let ip: IpAddr = ip
+            .parse()
+            .map_err(|_| Refusal::bad_request("invalid IP address"))?;
+        Ok(UnbanReply {
+            removed: self.context.xdp.unban(ip.to_canonical()),
+        })
+    }
+
+    fn flush_preset(&self, preset: &str) -> Result<FlushReply, Refusal> {
+        let preset: BanPreset = serde_json::from_value(preset.into())
+            .map_err(|_| Refusal::not_found("unknown preset"))?;
+        Ok(FlushReply {
+            removed: self.context.xdp.flush_preset(preset),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_exact_key_matches() {
+        let key = "k".repeat(MIN_CLUSTER_API_KEY_BYTES);
+
+        assert!(key_matches(&key, key.as_bytes()));
+        assert!(!key_matches(&key, b""));
+        assert!(!key_matches(&key, &key.as_bytes()[1..]));
+        assert!(!key_matches(&key, format!("{key}k").as_bytes()));
+        assert!(!key_matches(&key, "K".repeat(key.len()).as_bytes()));
+    }
+}

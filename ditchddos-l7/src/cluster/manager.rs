@@ -1,0 +1,549 @@
+use super::ClusterError;
+use super::client::{ClusterClient, NodeAddress};
+use super::files::{FileKind, SyncedFiles};
+use super::wire::{
+    FileDigest, FlushReply, NodeState, UnbanReply, config_fingerprint, shared_config,
+};
+use crate::config::{ConfigEngine, DitchConfig};
+use crate::layout::DirectoryLayout;
+use crate::waf::BanPreset;
+use crate::xdp::BanList;
+use bytes::Bytes;
+use futures_util::future::join_all;
+use serde::Serialize;
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::{Notify, oneshot};
+use tokio::task::JoinHandle;
+use tracing::{debug, info, warn};
+
+/// Saving a form often writes several times; this turns that into one broadcast.
+const CHANGE_DEBOUNCE: Duration = Duration::from_millis(200);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NodeStatus {
+    pub url: String,
+    pub node_id: Option<String>,
+    pub in_sync: bool,
+    pub xdp_active: Option<bool>,
+    pub last_attempt_unix_secs: u64,
+    /// When the node last ended a round fully in sync.
+    pub last_success_unix_secs: Option<u64>,
+    pub error: Option<String>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NodeReply<T> {
+    pub url: String,
+    pub result: Result<T, String>,
+}
+
+/// What one round pushes, so that all nodes get the same snapshot.
+struct RoundTarget {
+    manifest: Vec<FileDigest>,
+    config_json: Bytes,
+    fingerprint: String,
+    domains: usize,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct FilePlan {
+    upload: Vec<FileDigest>,
+    remove: Vec<FileDigest>,
+    kept_kinds: Vec<FileKind>,
+}
+
+impl FilePlan {
+    /// Deletes what the panel no longer has, except that a kind the panel holds nothing of is left
+    /// alone: that is what an unprovisioned panel looks like, and it must not strip every worker of
+    /// its malicious network lists.
+    pub(super) fn between(panel: &[FileDigest], node: &[FileDigest]) -> Self {
+        let known: HashMap<(FileKind, &str), &str> = node
+            .iter()
+            .map(|file| ((file.kind, file.name.as_str()), file.sha256.as_str()))
+            .collect();
+        let wanted: HashSet<(FileKind, &str)> = panel
+            .iter()
+            .map(|file| (file.kind, file.name.as_str()))
+            .collect();
+        let kinds_on_panel: HashSet<FileKind> = panel.iter().map(|file| file.kind).collect();
+
+        let upload = panel
+            .iter()
+            .filter(|file| {
+                known.get(&(file.kind, file.name.as_str())) != Some(&file.sha256.as_str())
+            })
+            .cloned()
+            .collect();
+
+        let surplus = node
+            .iter()
+            .filter(|file| !wanted.contains(&(file.kind, file.name.as_str())));
+        let (remove, kept): (Vec<_>, Vec<_>) = surplus
+            .cloned()
+            .partition(|file| kinds_on_panel.contains(&file.kind));
+
+        let mut kept_kinds: Vec<FileKind> = kept.iter().map(|file| file.kind).collect();
+        kept_kinds.dedup();
+
+        Self {
+            upload,
+            remove,
+            kept_kinds,
+        }
+    }
+
+    const fn is_applied(&self) -> bool {
+        self.upload.is_empty() && self.remove.is_empty()
+    }
+}
+
+struct Inner {
+    engine: ConfigEngine,
+    layout: DirectoryLayout,
+    files: SyncedFiles,
+    statuses: Mutex<HashMap<String, NodeStatus>>,
+    wake: Notify,
+}
+
+/// The panel's side of the cluster. Runs wherever the panel does, and treats what is on this node
+/// as the truth: each round compares every worker against it and sends only the difference, so a
+/// worker that was down simply catches up on the next one.
+#[derive(Clone)]
+pub struct ClusterManager {
+    inner: Arc<Inner>,
+}
+
+fn unix_secs(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+impl ClusterManager {
+    #[must_use]
+    pub fn new(engine: ConfigEngine, layout: DirectoryLayout) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                engine,
+                files: SyncedFiles::new(layout.clone()),
+                layout,
+                statuses: Mutex::default(),
+                wake: Notify::new(),
+            }),
+        }
+    }
+
+    /// For changes the configuration pointer does not show, such as an uploaded `.cidr` file.
+    pub fn request_sync(&self) {
+        self.inner.wake.notify_one();
+    }
+
+    #[must_use]
+    pub fn statuses(&self) -> Vec<NodeStatus> {
+        let statuses = self.inner.statuses.lock().expect("status lock");
+        let mut statuses: Vec<_> = statuses.values().cloned().collect();
+        statuses.sort_by(|left, right| left.url.cmp(&right.url));
+        statuses
+    }
+
+    #[must_use]
+    pub fn spawn(&self) -> ClusterService {
+        let (stop, stopped) = oneshot::channel();
+        let task = tokio::spawn(self.clone().run(stopped));
+        ClusterService { stop, task }
+    }
+
+    async fn run(self, mut stopped: oneshot::Receiver<()>) {
+        let mut changes = self.inner.engine.subscribe();
+
+        loop {
+            changes.mark_unchanged();
+            tokio::select! {
+                _ = &mut stopped => break,
+                _ = self.sync_now() => {}
+            }
+
+            let period = self.inner.engine.load().cluster.sync_interval_secs.max(1);
+            tokio::select! {
+                _ = &mut stopped => break,
+                changed = changes.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    tokio::time::sleep(CHANGE_DEBOUNCE).await;
+                }
+                () = self.inner.wake.notified() => {
+                    tokio::time::sleep(CHANGE_DEBOUNCE).await;
+                }
+                () = tokio::time::sleep(Duration::from_secs(period)) => {}
+            }
+        }
+    }
+
+    /// Runs one round against every configured worker and returns where they ended up.
+    pub async fn sync_now(&self) -> Vec<NodeStatus> {
+        let config = self.inner.engine.snapshot();
+        self.forget_removed_nodes(&config);
+        if config.cluster.worker_nodes.is_empty() {
+            return Vec::new();
+        }
+
+        let attempted = async {
+            let client = ClusterClient::from_config(&config, self.inner.layout.base_dir())?;
+            Ok::<_, ClusterError>((client, self.round_target(&config).await?))
+        }
+        .await;
+
+        match attempted {
+            Ok((client, target)) => {
+                let rounds = config
+                    .cluster
+                    .worker_nodes
+                    .iter()
+                    .map(|url| self.sync_and_record(&client, url, &target));
+                join_all(rounds).await;
+            }
+            Err(err) => {
+                warn!(%err, "Cluster sync could not start");
+                for url in &config.cluster.worker_nodes {
+                    self.record(url, Err(&err));
+                }
+            }
+        }
+        self.statuses()
+    }
+
+    fn forget_removed_nodes(&self, config: &DitchConfig) {
+        let configured: HashSet<&String> = config.cluster.worker_nodes.iter().collect();
+        self.inner
+            .statuses
+            .lock()
+            .expect("status lock")
+            .retain(|url, _| configured.contains(url));
+    }
+
+    async fn round_target(&self, config: &DitchConfig) -> Result<RoundTarget, ClusterError> {
+        let files = self.inner.files.clone();
+        let manifest = tokio::task::spawn_blocking(move || files.manifest())
+            .await
+            .map_err(|err| ClusterError::Protocol(err.to_string()))??;
+
+        Ok(RoundTarget {
+            manifest,
+            config_json: serde_json::to_vec(&shared_config(config))
+                .map_err(ClusterError::Serialize)?
+                .into(),
+            fingerprint: config_fingerprint(config).map_err(ClusterError::Serialize)?,
+            domains: config.domains.len(),
+        })
+    }
+
+    async fn sync_and_record(&self, client: &ClusterClient, url: &str, target: &RoundTarget) {
+        let outcome = match NodeAddress::parse(url) {
+            Ok(node) => self.sync_node(client, &node, target).await,
+            Err(err) => Err(err),
+        };
+        if let Err(err) = &outcome {
+            debug!(url, %err, "Cluster node did not sync");
+        }
+        self.record(url, outcome.as_ref());
+    }
+
+    fn record(&self, url: &str, outcome: Result<&Synced, &ClusterError>) {
+        let now = unix_secs(SystemTime::now());
+        let mut statuses = self.inner.statuses.lock().expect("status lock");
+        let previous = statuses.get(url);
+        let status = match outcome {
+            Ok(synced) => NodeStatus {
+                url: url.to_owned(),
+                node_id: Some(synced.state.node_id.clone()),
+                in_sync: synced.in_sync,
+                xdp_active: Some(synced.state.xdp_active),
+                last_attempt_unix_secs: now,
+                last_success_unix_secs: if synced.in_sync {
+                    Some(now)
+                } else {
+                    previous.and_then(|status| status.last_success_unix_secs)
+                },
+                error: (!synced.refused.is_empty()).then(|| synced.refused.join("; ")),
+                warnings: synced.warnings.clone(),
+            },
+            Err(err) => NodeStatus {
+                url: url.to_owned(),
+                node_id: previous.and_then(|status| status.node_id.clone()),
+                in_sync: false,
+                xdp_active: previous.and_then(|status| status.xdp_active),
+                last_attempt_unix_secs: now,
+                last_success_unix_secs: previous.and_then(|status| status.last_success_unix_secs),
+                error: Some(err.to_string()),
+                warnings: Vec::new(),
+            },
+        };
+
+        if previous.is_none_or(|previous| previous.error.is_none()) && status.error.is_some() {
+            warn!(url, error = ?status.error, "Cluster node is not syncing");
+        }
+        if previous.is_some_and(|previous| previous.error.is_some()) && status.error.is_none() {
+            info!(url, "Cluster node is syncing again");
+        }
+        statuses.insert(url.to_owned(), status);
+    }
+
+    /// Files go first, so that a configuration never refers to a set the node does not have yet. A
+    /// refusal only skips that item: one bad list must not hold back an urgent rule change. Failing
+    /// to reach the node ends the attempt, as everything after it would fail the same way.
+    async fn sync_node(
+        &self,
+        client: &ClusterClient,
+        node: &NodeAddress,
+        target: &RoundTarget,
+    ) -> Result<Synced, ClusterError> {
+        let before = client.state(node).await?;
+        let plan = FilePlan::between(&target.manifest, &before.files);
+        let mut refused = Refusals::default();
+
+        for file in &plan.upload {
+            let (files, kind, name) = (self.inner.files.clone(), file.kind, file.name.clone());
+            let bytes = tokio::task::spawn_blocking(move || files.read(kind, &name))
+                .await
+                .map_err(|err| ClusterError::Protocol(err.to_string()))??;
+            refused.note(&file.name, client.put_file(node, file, bytes).await)?;
+        }
+        for file in &plan.remove {
+            refused.note(&file.name, client.delete_file(node, file).await)?;
+        }
+        if !plan.is_applied() || before.reload_pending {
+            refused.note("reload", client.reload(node).await)?;
+        }
+
+        let config_differs = before.config_sha256 != target.fingerprint;
+        if config_differs {
+            // A panel that has not been set up yet would otherwise take every site offline.
+            if target.domains == 0 && before.domains > 0 {
+                refused.0.push(
+                    ClusterError::EmptyConfigRefused {
+                        domains: before.domains,
+                    }
+                    .to_string(),
+                );
+            } else {
+                let pushed = client.put_config(node, target.config_json.clone()).await;
+                refused.note("config", pushed.map(drop))?;
+            }
+        }
+
+        let state = if config_differs || !plan.is_applied() || before.reload_pending {
+            client.state(node).await?
+        } else {
+            before
+        };
+
+        let mut warnings: Vec<String> = plan
+            .kept_kinds
+            .iter()
+            .map(|kind| {
+                format!(
+                    "kept the node's {} files: the panel has none",
+                    kind.as_str()
+                )
+            })
+            .collect();
+        warnings.extend(
+            state
+                .missing_certificates
+                .iter()
+                .map(|domain| format!("no custom certificate on this node for {domain}")),
+        );
+
+        let in_sync = refused.0.is_empty()
+            && state.config_sha256 == target.fingerprint
+            && !state.reload_pending
+            && FilePlan::between(&target.manifest, &state.files).is_applied();
+        Ok(Synced {
+            state,
+            in_sync,
+            warnings,
+            refused: refused.0,
+        })
+    }
+
+    async fn on_every_node<T, F, Fut>(&self, operation: F) -> Vec<NodeReply<T>>
+    where
+        F: Fn(Arc<ClusterClient>, NodeAddress) -> Fut,
+        Fut: Future<Output = Result<T, ClusterError>>,
+    {
+        let config = self.inner.engine.snapshot();
+        let client =
+            ClusterClient::from_config(&config, self.inner.layout.base_dir()).map(Arc::new);
+
+        let calls = config.cluster.worker_nodes.iter().map(|url| {
+            let (client, operation) = (&client, &operation);
+            async move {
+                let result = match (client, NodeAddress::parse(url)) {
+                    (Ok(client), Ok(node)) => operation(Arc::clone(client), node)
+                        .await
+                        .map_err(|err| err.to_string()),
+                    (Err(err), _) => Err(err.to_string()),
+                    (_, Err(err)) => Err(err.to_string()),
+                };
+                NodeReply {
+                    url: url.clone(),
+                    result,
+                }
+            }
+        });
+        join_all(calls).await
+    }
+
+    pub async fn bans(&self, limit: usize) -> Vec<NodeReply<BanList>> {
+        self.on_every_node(move |client, node| async move { client.bans(&node, limit).await })
+            .await
+    }
+
+    /// A panel that shows one table has no reason to leave an address banned on the other nodes.
+    pub async fn unban(&self, ip: IpAddr) -> Vec<NodeReply<UnbanReply>> {
+        self.on_every_node(move |client, node| async move { client.unban(&node, ip).await })
+            .await
+    }
+
+    pub async fn purge_cache(&self, domain: &str) -> Vec<NodeReply<()>> {
+        let domain = Arc::new(domain.to_owned());
+        self.on_every_node(move |client, node| {
+            let domain = Arc::clone(&domain);
+            async move { client.purge_cache(&node, &domain).await }
+        })
+        .await
+    }
+
+    pub async fn flush_preset(&self, preset: BanPreset) -> Vec<NodeReply<FlushReply>> {
+        self.on_every_node(
+            move |client, node| async move { client.flush_preset(&node, preset).await },
+        )
+        .await
+    }
+}
+
+struct Synced {
+    state: NodeState,
+    in_sync: bool,
+    warnings: Vec<String>,
+    refused: Vec<String>,
+}
+
+#[derive(Default)]
+struct Refusals(Vec<String>);
+
+impl Refusals {
+    fn note(&mut self, item: &str, outcome: Result<(), ClusterError>) -> Result<(), ClusterError> {
+        match outcome {
+            Err(err @ ClusterError::Rejected { .. }) => {
+                self.0.push(format!("{item}: {err}"));
+                Ok(())
+            }
+            other => other,
+        }
+    }
+}
+
+/// Dropping it also stops the sync.
+#[derive(Debug)]
+pub struct ClusterService {
+    stop: oneshot::Sender<()>,
+    task: JoinHandle<()>,
+}
+
+impl ClusterService {
+    pub async fn shutdown(self) {
+        let _ = self.stop.send(());
+        let _ = self.task.await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn digest(kind: FileKind, name: &str, sha256: &str) -> FileDigest {
+        FileDigest {
+            kind,
+            name: name.to_string(),
+            sha256: sha256.to_string(),
+        }
+    }
+
+    #[test]
+    fn identical_nodes_need_nothing() {
+        let files = [digest(FileKind::Geoip, "PL.cidr", "a")];
+
+        let plan = FilePlan::between(&files, &files);
+
+        assert!(plan.is_applied());
+        assert!(plan.kept_kinds.is_empty());
+    }
+
+    #[test]
+    fn new_and_changed_files_are_uploaded_and_only_those() {
+        let panel = [
+            digest(FileKind::Geoip, "PL.cidr", "new"),
+            digest(FileKind::Geoip, "DE.cidr", "same"),
+            digest(FileKind::Geoip, "FR.cidr", "added"),
+        ];
+        let node = [
+            digest(FileKind::Geoip, "PL.cidr", "old"),
+            digest(FileKind::Geoip, "DE.cidr", "same"),
+        ];
+
+        let plan = FilePlan::between(&panel, &node);
+
+        let names: Vec<_> = plan.upload.iter().map(|file| file.name.as_str()).collect();
+        assert_eq!(names, ["PL.cidr", "FR.cidr"]);
+        assert!(plan.remove.is_empty());
+    }
+
+    #[test]
+    fn the_same_name_in_another_kind_is_a_different_file() {
+        let panel = [digest(FileKind::Geoip, "x.cidr", "a")];
+        let node = [
+            digest(FileKind::Malicious, "x.cidr", "a"),
+            digest(FileKind::Geoip, "keep.cidr", "b"),
+        ];
+
+        let plan = FilePlan::between(&panel, &node);
+
+        assert_eq!(plan.upload.len(), 1);
+        assert_eq!(plan.upload[0].kind, FileKind::Geoip);
+    }
+
+    #[test]
+    fn files_the_panel_removed_are_removed_from_nodes() {
+        let panel = [digest(FileKind::Geoip, "PL.cidr", "a")];
+        let node = [
+            digest(FileKind::Geoip, "PL.cidr", "a"),
+            digest(FileKind::Geoip, "CN.cidr", "b"),
+        ];
+
+        let plan = FilePlan::between(&panel, &node);
+
+        assert_eq!(plan.remove.len(), 1);
+        assert_eq!(plan.remove[0].name, "CN.cidr");
+    }
+
+    #[test]
+    fn a_panel_with_nothing_of_a_kind_strips_no_node_of_it() {
+        let panel = [digest(FileKind::Geoip, "PL.cidr", "a")];
+        let node = [
+            digest(FileKind::Geoip, "PL.cidr", "a"),
+            digest(FileKind::Malicious, "spamhaus.cidr", "b"),
+            digest(FileKind::Malicious, "tor.cidr", "c"),
+        ];
+
+        let plan = FilePlan::between(&panel, &node);
+
+        assert!(plan.is_applied());
+        assert_eq!(plan.kept_kinds, [FileKind::Malicious]);
+    }
+}

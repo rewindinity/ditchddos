@@ -1,0 +1,73 @@
+export class ApiError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+
+async function request(method, path, { json, body, headers } = {}) {
+  const options = { method, headers: { "X-Ditch-Panel": "1", ...headers } };
+  if (json !== undefined) {
+    options.headers["Content-Type"] = "application/json";
+    options.body = JSON.stringify(json);
+  } else if (body !== undefined) {
+    options.body = body;
+  }
+
+  let response;
+  try {
+    response = await fetch(`/api/${path}`, options);
+  } catch {
+    throw new ApiError(0, "The panel did not respond. Check that it is still running.");
+  }
+
+  const payload = await response.json().catch(() => null);
+  if (response.ok) return payload;
+
+  if (response.status === 401 && path !== "login") {
+    window.dispatchEvent(new CustomEvent("signed-out"));
+  }
+  throw new ApiError(response.status, payload?.error ?? `The panel answered ${response.status}.`);
+}
+
+const segment = encodeURIComponent;
+
+export const api = {
+  session: () => request("GET", "session"),
+  login: (password) => request("POST", "login", { json: { password } }),
+  logout: () => request("POST", "logout"),
+  changePassword: (current, next) =>
+    request("POST", "password", { json: { current, new: next } }),
+
+  overview: (hours) => request("GET", `overview?hours=${hours}`),
+  logs: (filters) => request("GET", `logs?${new URLSearchParams(filters)}`),
+
+  domains: () => request("GET", "domains"),
+  createDomain: (domain) => request("POST", "domains", { json: { domain } }),
+  updateDomain: (name, domain, revision) =>
+    request("PUT", `domains/${segment(name)}`, { json: { domain, revision } }),
+  deleteDomain: (name) => request("DELETE", `domains/${segment(name)}`),
+  purgeCache: (name) => request("POST", `domains/${segment(name)}/purge`),
+  uploadCertificate: (name, certificate_pem, private_key_pem) =>
+    request("PUT", `domains/${segment(name)}/certificate`, {
+      json: { certificate_pem, private_key_pem },
+    }),
+
+  settings: () => request("GET", "settings"),
+  updateTelemetry: (settings) => request("PUT", "settings/telemetry", { json: settings }),
+  updatePresets: (presets) => request("PUT", "settings/xdp", { json: presets }),
+
+  ipSets: () => request("GET", "ipsets"),
+  uploadIpSet: (category, file, content, xdp) =>
+    request("PUT", `ipsets/${category}/${segment(file)}?xdp=${xdp}`, { body: content }),
+  deleteIpSet: (category, file) => request("DELETE", `ipsets/${category}/${segment(file)}`),
+  setIpSetXdp: (category, file, enabled) =>
+    request("PUT", `ipsets/${category}/${segment(file)}/xdp`, { json: { enabled } }),
+
+  template: (name) => request("GET", `templates/${name}`),
+  saveTemplate: (name, html) => request("PUT", `templates/${name}`, { body: html }),
+
+  bans: () => request("GET", "bans"),
+  unban: (ip) => request("DELETE", `bans/${segment(ip)}`),
+  flushPreset: (preset) => request("DELETE", `presets/${preset}`),
+};
