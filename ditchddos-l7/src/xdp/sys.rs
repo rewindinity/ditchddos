@@ -8,6 +8,7 @@ use std::path::Path;
 const BPF_MAP_LOOKUP_ELEM: libc::c_int = 1;
 const BPF_MAP_UPDATE_ELEM: libc::c_int = 2;
 const BPF_MAP_DELETE_ELEM: libc::c_int = 3;
+const BPF_MAP_GET_NEXT_KEY: libc::c_int = 4;
 const BPF_OBJ_GET: libc::c_int = 7;
 const BPF_OBJ_GET_INFO_BY_FD: libc::c_int = 15;
 const BPF_MAP_LOOKUP_BATCH: libc::c_int = 24;
@@ -196,6 +197,27 @@ impl Map {
         let mut attr = self.elem_attr(key, 0);
         // SAFETY: `check` proved the key matches the size the kernel uses for this map.
         match unsafe { bpf(BPF_MAP_DELETE_ELEM, &mut attr) } {
+            Ok(_) => Ok(true),
+            Err(err) if err.raw_os_error() == Some(libc::ENOENT) => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// `false` past the last key. Keeps its place only while `key` stays in the map.
+    pub(super) fn next_key(&self, key: Option<&[u8]>, next: &mut [u8]) -> io::Result<bool> {
+        assert_eq!(next.len(), self.info.key_size as usize, "map key size");
+        if let Some(key) = key {
+            self.check(key, None);
+        }
+        let mut attr = ElemAttr {
+            map_fd: self.fd.as_raw_fd().cast_unsigned(),
+            pad: 0,
+            key: key.map_or(0, |key| pointer(key.as_ptr())),
+            value: pointer(next.as_mut_ptr()),
+            flags: 0,
+        };
+        // SAFETY: both buffers match the map's key size, and a null key asks for the first one.
+        match unsafe { bpf(BPF_MAP_GET_NEXT_KEY, &mut attr) } {
             Ok(_) => Ok(true),
             Err(err) if err.raw_os_error() == Some(libc::ENOENT) => Ok(false),
             Err(err) => Err(err),

@@ -9,8 +9,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use thiserror::Error;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 use tracing::{info, warn};
+
+use ip_network::IpNetwork;
 
 pub use parser::{InvalidCidrLine, ParsedCidrList, parse_cidr_entry, parse_cidr_list};
 pub use snapshot::{IpSetCategory, IpSetInfo, IpSetLookup, IpSetSnapshot};
@@ -75,6 +77,7 @@ struct Inner {
     current: ArcSwap<IpSetSnapshot>,
     /// Stops a slower, older reload from overwriting the result of a newer one.
     reload_lock: Mutex<()>,
+    changes: watch::Sender<()>,
 }
 
 #[derive(Debug, Clone)]
@@ -105,8 +108,16 @@ impl IpSetManager {
                 sources,
                 current: ArcSwap::from_pointee(snapshot),
                 reload_lock: Mutex::new(()),
+                changes: watch::Sender::new(()),
             }),
         })
+    }
+
+    /// For background workers that keep state derived from the sets. Request handling reads the
+    /// pointer instead.
+    #[must_use]
+    pub fn subscribe(&self) -> watch::Receiver<()> {
+        self.inner.changes.subscribe()
     }
 
     #[inline]
@@ -131,6 +142,7 @@ impl IpSetManager {
         let (snapshot, report) = build_off_runtime(sources, generation).await?;
 
         self.inner.current.store(Arc::new(snapshot));
+        self.inner.changes.send_replace(());
         Ok(report)
     }
 }
@@ -231,23 +243,32 @@ fn list_cidr_files(dir: &Path) -> Result<Vec<PathBuf>, IpSetError> {
     Ok(files)
 }
 
-fn load_set(category: IpSetCategory, path: PathBuf) -> Result<LoadedSet, IpSetError> {
-    let bytes = fs::read(&path).map_err(|source| IpSetError::ReadFile {
-        path: path.clone(),
+fn parse_file(path: &Path) -> Result<ParsedCidrList, IpSetError> {
+    let bytes = fs::read(path).map_err(|source| IpSetError::ReadFile {
+        path: path.to_path_buf(),
         source,
     })?;
     // Lossy, because list headers are often Latin-1. Damaged entries still fail to parse.
     let parsed = parse_cidr_list(&String::from_utf8_lossy(&bytes));
 
-    if let Some(first_invalid) = parsed.first_invalid {
-        if parsed.networks.is_empty() {
-            return Err(IpSetError::NoValidEntries {
-                path,
-                invalid_lines: parsed.invalid_lines,
-                first_invalid,
-            });
-        }
+    match parsed.first_invalid {
+        Some(first_invalid) if parsed.networks.is_empty() => Err(IpSetError::NoValidEntries {
+            path: path.to_path_buf(),
+            invalid_lines: parsed.invalid_lines,
+            first_invalid,
+        }),
+        _ => Ok(parsed),
+    }
+}
 
+pub(crate) fn read_networks(path: &Path) -> Result<Vec<IpNetwork>, IpSetError> {
+    Ok(parse_file(path)?.networks)
+}
+
+fn load_set(category: IpSetCategory, path: PathBuf) -> Result<LoadedSet, IpSetError> {
+    let parsed = parse_file(&path)?;
+
+    if let Some(first_invalid) = parsed.first_invalid {
         warn!(
             path = %path.display(),
             invalid_lines = parsed.invalid_lines,

@@ -79,7 +79,7 @@ scenario_datapath() {
 scenario_standalone() {
 	check "traffic flows before attaching" reachable
 	check "the verifier accepts the object in native mode" \
-		output_has 'v0: attached (native)' xdp attach -o "$OBJECT" v0
+		output_has 'v0: attached (native)' xdp attach -B -o "$OBJECT" v0
 	for map in xdp_banlist_v4 xdp_banlist_v6 xdp_cidr_v4 xdp_cidr_v6 xdp_presets_config xdp_stats; do
 		check "$map is pinned" test -e "$PINS/$map"
 	done
@@ -102,7 +102,7 @@ scenario_standalone() {
 	check "unban lifts a v6 ban" reachable_v6
 
 	check "a second attach swaps the program in place" \
-		output_has 'v0: reloaded (native)' xdp attach -o "$OBJECT" v0
+		output_has 'v0: reloaded (native)' xdp attach -B -o "$OBJECT" v0
 	check "bans survive a reload" unreachable
 	check "presets survive a reload" output_has 'preset ratelimit     on' xdp status
 
@@ -110,7 +110,7 @@ scenario_standalone() {
 	check "detaching stops filtering" reachable
 	check "maps stay pinned after detaching" output_has '10.99.0.2' xdp bans
 	check "status reports nothing is attached" output_has 'attached: none' xdp status
-	xdp attach -o "$OBJECT" v0 >/dev/null
+	xdp attach -B -o "$OBJECT" v0 >/dev/null
 	check "re-attaching enforces the kept bans" unreachable
 	xdp unban 10.99.0.2
 	check "unban lifts a v4 ban" reachable
@@ -123,15 +123,25 @@ scenario_standalone() {
 	xdp cidr del 10.99.0.2/32
 	xdp cidr del 10.99.0.0/24
 	check "removing the prefix restores traffic" reachable
+	check "set ids of the L7 sync are refused" output_has 'belong to the L7 sync' \
+		xdp cidr add geoblock 10.99.0.0/24 32768
+
+	xdp attach -o "$OBJECT" v0 >/dev/null
+	xdp ban 10.99.0.2
+	check "local address space is whitelisted by default" reachable
+	xdp cidr del 10.0.0.0/8
+	check "without the whitelist the ban applies" unreachable
+	xdp unban 10.99.0.2
+
 	check "a typo in a ban duration is refused" output_has 'invalid duration' xdp ban 10.99.0.9 6O
 	check "the refused ban was not stored" unbanned 10.99.0.9
 
 	ip link add s0 type veth peer name s1
-	check "a second interface attaches" output_has 's0: attached' xdp attach -o "$OBJECT" s0
+	check "a second interface attaches" output_has 's0: attached' xdp attach -B -o "$OBJECT" s0
 	ip link del s0
 	check "a vanished interface shows as stale" output_has 'stale: link_s0' xdp status
 	ip link add s0 type veth peer name s1
-	check "a dead link is replaced" output_has 's0: attached' xdp attach -o "$OBJECT" s0
+	check "a dead link is replaced" output_has 's0: attached' xdp attach -B -o "$OBJECT" s0
 	ip link del s0
 	xdp detach s0
 
@@ -209,17 +219,113 @@ JSON
 	kill -9 "$node"
 	wait "$node" 2>/dev/null
 
-	xdp attach -o "$OBJECT" v0 >/dev/null
+	xdp attach -B -o "$OBJECT" v0 >/dev/null
 	rm -rf "$PINS"
-	xdp attach -o "$OBJECT" v0 >/dev/null
+	xdp attach -B -o "$OBJECT" v0 >/dev/null
 	"$BIN/ditchddos" --waf-only --base-dir /tmp/l7 >/tmp/l7/log 2>&1 &
 	node=$!
 	check "L7 starts on recreated maps" eventually status_is 200 /
 	rm -rf "$PINS"
-	xdp attach -o "$OBJECT" v0 >/dev/null
+	xdp attach -B -o "$OBJECT" v0 >/dev/null
 	check "the API notices stale descriptors after pins are wiped" api_has '"enforced":false'
 	kill -9 "$node"
 	wait "$node" 2>/dev/null
+}
+
+config_list() { sed -z -i "s/\"$1\": *\[[^]]*\]/\"$1\": [$2]/" /tmp/l7/config.json; }
+config_flag() { sed -i "s/\"$1\": *[a-z]*/\"$1\": $2/" /tmp/l7/config.json; }
+push_config() {
+	api -X PUT -H 'Content-Type: application/json' --data-binary @/tmp/l7/config.json \
+		"$API/cluster/v1/config" >/dev/null
+}
+push_set() {
+	api -X PUT --data-binary "$3" "$API/cluster/v1/files/$1/$2" >/dev/null
+	api -X POST "$API/cluster/v1/reload" >/dev/null
+}
+start_l7() {
+	NO_COLOR=1 RUST_LOG=warn,ditchddos_l7=info "$BIN/ditchddos" --waf-only --base-dir /tmp/l7 \
+		>/tmp/l7/log 2>&1 &
+	node=$!
+	eventually api_answers
+}
+api_answers() { api "$API/cluster/v1/state" | grep -q node_id; }
+stop_l7() {
+	kill -9 "$node"
+	wait "$node" 2>/dev/null
+}
+
+scenario_set_sync() {
+	mkdir -p /tmp/l7/ipsets/geoip /tmp/l7/ipsets/malicious
+	echo 10.99.0.0/24 >/tmp/l7/ipsets/geoip/XX.cidr
+	config_list xdp_geoblock_sets '"XX"'
+	config_flag preset_geoblock true
+
+	check "the node reads a set before it starts" start_l7
+	check "a set selected in config.json blocks from startup" eventually unreachable
+	check "the sync reports what it loaded" output_has 'Synced the XDP sets' cat /tmp/l7/log
+
+	config_list xdp_geoblock_sets ''
+	push_config
+	check "deselecting a set lifts it in real time" eventually reachable
+	config_list xdp_geoblock_sets '"XX"'
+	push_config
+	check "selecting a set blocks in real time" eventually unreachable
+
+	push_set geoip YY.cidr 10.99.0.0/24
+	config_list xdp_geoblock_sets '"XX","YY"'
+	push_config
+	config_list xdp_geoblock_sets '"YY"'
+	push_config
+	sleep 0.5
+	check "a prefix shared by two sets survives losing one" unreachable
+	config_list xdp_geoblock_sets ''
+	push_config
+	check "it goes with the last set that held it" eventually reachable
+
+	push_set malicious bad.cidr 10.99.0.2/32
+	config_list xdp_geoblock_sets '"XX"'
+	config_list xdp_malicious_sets '"bad"'
+	push_config
+	eventually unreachable
+	config_flag preset_malicious false
+	push_config
+	sleep 0.5
+	check "a disabled preset does not hide an enabled one" unreachable
+	config_flag preset_malicious true
+	config_list xdp_malicious_sets ''
+	push_config
+
+	push_set geoip XX.cidr 192.0.2.0/24
+	check "an uploaded file replaces its prefixes in real time" eventually reachable
+
+	push_set malicious broad.cidr 0.0.0.0/0
+	config_list xdp_malicious_sets '"broad"'
+	push_config
+	sleep 0.5
+	check "a list cannot block the whole internet" reachable
+	check "and the node says so" output_has 'too_broad: 1' cat /tmp/l7/log
+	config_list xdp_malicious_sets ''
+	push_config
+
+	push_set geoip XX.cidr 10.99.0.0/24
+	eventually unreachable
+	xdp cidr add pass 10.99.0.2/32
+	check "an operator whitelist beats a synced set" reachable
+	config_list xdp_geoblock_sets ''
+	push_config
+	config_list xdp_geoblock_sets '"XX"'
+	push_config
+	sleep 0.5
+	check "the sync leaves operator entries alone" reachable
+	xdp cidr del 10.99.0.2/32
+	check "the set applies again without the whitelist" unreachable
+
+	stop_l7
+	check "synced sets stay enforced with L7 dead" unreachable
+	config_list xdp_geoblock_sets ''
+	start_l7
+	check "a restart removes what was deselected while it was down" eventually reachable
+	stop_l7
 }
 
 setup_network
@@ -227,6 +333,7 @@ scenario_datapath
 scenario_standalone
 scenario_rust_maps
 scenario_l7
+scenario_set_sync
 
 echo "failures: $failures"
 [ "$failures" -eq 0 ]

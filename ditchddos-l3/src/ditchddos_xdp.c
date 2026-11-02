@@ -63,6 +63,12 @@ struct network {
 	__u8 addr[16];
 };
 
+/* Only local infrastructure can use these sources, so a list or ban must never cut it off. */
+static const char *const local_networks[] = {
+	"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "127.0.0.0/8",
+	"169.254.0.0/16", "0.0.0.0/8", "::1/128", "fe80::/10", "fc00::/7",
+};
+
 static const char *pin_dir = DITCHDDOS_PIN_DIR;
 
 static void fail(const char *format, ...)
@@ -80,7 +86,7 @@ static void fail(const char *format, ...)
 static void usage(void)
 {
 	fputs("usage: ditchddos-xdp [-d pin_dir] COMMAND\n"
-	      "  attach [-o object] [-P preset,...|none] IFACE...\n"
+	      "  attach [-o object] [-P preset,...|none] [-B] IFACE...\n"
 	      "  detach [IFACE...]\n"
 	      "  status\n"
 	      "  preset NAME on|off\n"
@@ -90,7 +96,8 @@ static void usage(void)
 	      "  flush ditchddos|ratelimit|manual\n"
 	      "  cidr add pass|geoblock|malicious PREFIX [SET_ID]\n"
 	      "  cidr del PREFIX\n"
-	      "  cidr load pass|geoblock|malicious SET_ID FILE\n",
+	      "  cidr load pass|geoblock|malicious SET_ID FILE\n"
+	      "  -B: do not whitelist local address space, for untrusted private segments\n",
 	      stderr);
 	exit(2);
 }
@@ -242,6 +249,40 @@ static void seed_presets(const char *list)
 	close(fd);
 }
 
+static int cidr_update(int fd_v4, int fd_v6, const struct network *network,
+		       const struct cidr_rule *rule)
+{
+	if (network->family == AF_INET) {
+		struct cidr_key_v4 key = { .prefixlen = network->prefixlen };
+
+		memcpy(&key.addr, network->addr, sizeof(key.addr));
+		return rule ? bpf_map_update_elem(fd_v4, &key, rule, BPF_ANY) :
+			      bpf_map_delete_elem(fd_v4, &key);
+	} else {
+		struct cidr_key_v6 key = { .prefixlen = network->prefixlen };
+
+		memcpy(key.addr, network->addr, sizeof(key.addr));
+		return rule ? bpf_map_update_elem(fd_v6, &key, rule, BPF_ANY) :
+			      bpf_map_delete_elem(fd_v6, &key);
+	}
+}
+
+static void seed_local_networks(void)
+{
+	const struct cidr_rule rule = { .action = CIDR_ACTION_PASS };
+	int fd_v4 = open_map("xdp_cidr_v4"), fd_v6 = open_map("xdp_cidr_v6");
+
+	for (size_t i = 0; i < ARRAY_SIZE(local_networks); i++) {
+		struct network network;
+
+		if (parse_network(local_networks[i], &network) ||
+		    cidr_update(fd_v4, fd_v6, &network, &rule))
+			fail("whitelisting %s: %s", local_networks[i], strerror(errno));
+	}
+	close(fd_v4);
+	close(fd_v6);
+}
+
 static const char *attach_mode_name(int ifindex)
 {
 	LIBBPF_OPTS(bpf_xdp_query_opts, query);
@@ -315,14 +356,16 @@ static int cmd_attach(int argc, char **argv)
 	struct bpf_object *object;
 	struct bpf_program *program;
 	char config_path[PATH_MAX];
-	int opt, fresh, failed = 0;
+	int opt, fresh, failed = 0, trust_local = 1;
 
 	optind = 1;
-	while ((opt = getopt(argc, argv, "o:P:")) != -1) {
+	while ((opt = getopt(argc, argv, "o:P:B")) != -1) {
 		if (opt == 'o')
 			object_path = optarg;
 		else if (opt == 'P')
 			preset_list = optarg;
+		else if (opt == 'B')
+			trust_local = 0;
 		else
 			usage();
 	}
@@ -347,6 +390,8 @@ static int cmd_attach(int argc, char **argv)
 
 	if (fresh || preset_list)
 		seed_presets(preset_list);
+	if (trust_local)
+		seed_local_networks();
 
 	program = bpf_object__find_program_by_name(object, "xdp_filter");
 	if (!program)
@@ -655,27 +700,9 @@ static __u16 parse_set_id(const char *text)
 	char *end;
 	unsigned long id = strtoul(text, &end, 10);
 
-	if (end == text || *end || id > 0xffff)
-		fail("invalid set id: %s", text);
+	if (end == text || *end || id >= CIDR_SET_MANAGED)
+		fail("invalid set id: %s (ids from %d belong to the L7 sync)", text, CIDR_SET_MANAGED);
 	return (__u16)id;
-}
-
-static int cidr_update(int fd_v4, int fd_v6, const struct network *network,
-		       const struct cidr_rule *rule)
-{
-	if (network->family == AF_INET) {
-		struct cidr_key_v4 key = { .prefixlen = network->prefixlen };
-
-		memcpy(&key.addr, network->addr, sizeof(key.addr));
-		return rule ? bpf_map_update_elem(fd_v4, &key, rule, BPF_ANY) :
-			      bpf_map_delete_elem(fd_v4, &key);
-	} else {
-		struct cidr_key_v6 key = { .prefixlen = network->prefixlen };
-
-		memcpy(key.addr, network->addr, sizeof(key.addr));
-		return rule ? bpf_map_update_elem(fd_v6, &key, rule, BPF_ANY) :
-			      bpf_map_delete_elem(fd_v6, &key);
-	}
 }
 
 static char *trim_line(char *line)

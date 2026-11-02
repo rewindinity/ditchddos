@@ -2,16 +2,22 @@
 //! `ditchddos-l3/tests/vm-test.sh` runs them against a real kernel without root on the host.
 
 use ditchddos_l7::config::XdpConfig;
+use ditchddos_l7::xdp::CIDR_SET_MANAGED;
 use ditchddos_l7::xdp::{
     CIDR_ACTION_DROP, CIDR_ACTION_PASS, PRESET_ANTI_AMP, PRESET_DITCHDDOS, PRESET_GEOBLOCK,
     PRESET_MALICIOUS, PRESET_QUIC_ANOMALY, PRESET_RATELIMIT, PRESET_TLS_ANOMALY,
 };
-use ditchddos_l7::{BanPreset, BanRequest, BanSink, CidrRule, XdpControl, XdpError, XdpMaps};
+use ditchddos_l7::{
+    BanPreset, BanRequest, BanSink, CidrRule, ConfigEngine, DirectoryLayout, IpSetManager,
+    SyncReport, XdpControl, XdpError, XdpManager, XdpMaps,
+};
 use ip_network::IpNetwork;
 use std::fs;
 use std::net::IpAddr;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tempfile::TempDir;
 
 const LISTED: usize = 100;
 const LIVE: Duration = Duration::from_secs(3600);
@@ -223,4 +229,371 @@ fn a_map_of_the_wrong_shape_is_refused() {
 
     fs::remove_dir_all(&swapped).expect("remove swapped pins");
     assert!(matches!(err, XdpError::Incompatible { .. }), "{err}");
+}
+
+struct Node {
+    _base: TempDir,
+    layout: DirectoryLayout,
+    engine: ConfigEngine,
+    ip_sets: IpSetManager,
+    maps: Arc<XdpMaps>,
+    manager: XdpManager,
+}
+
+impl Node {
+    async fn start() -> Self {
+        let base = TempDir::new().expect("tempdir");
+        let layout = DirectoryLayout::new(base.path());
+        layout.ensure_directories().expect("dirs");
+        let engine = ConfigEngine::load_or_init_local(layout.config_file()).expect("config");
+        let ip_sets = IpSetManager::load_from_layout(&layout).await.expect("sets");
+        let maps = Arc::new(XdpMaps::open(&pin_dir()).expect("open pinned maps"));
+        let manager = XdpManager::new(Arc::clone(&maps), engine.clone(), ip_sets.clone());
+        let node = Self {
+            _base: base,
+            layout,
+            engine,
+            ip_sets,
+            maps,
+            manager,
+        };
+        node.configure(|xdp| {
+            xdp.preset_geoblock = true;
+            xdp.preset_malicious = true;
+        });
+        node.sync();
+        node
+    }
+
+    fn write_country(&self, name: &str, content: &str) {
+        let path = self.layout.ipsets_geoip_dir().join(format!("{name}.cidr"));
+        fs::write(path, content).expect("write set");
+    }
+
+    fn write_malicious(&self, name: &str, content: &str) {
+        let path = self
+            .layout
+            .ipsets_malicious_dir()
+            .join(format!("{name}.cidr"));
+        fs::write(path, content).expect("write set");
+    }
+
+    async fn reload(&self) {
+        self.ip_sets.reload().await.expect("reload");
+    }
+
+    fn configure(&self, edit: impl FnOnce(&mut XdpConfig)) {
+        let mut config = (**self.engine.load()).clone();
+        edit(&mut config.xdp);
+        self.engine.save_local(config).expect("save config");
+    }
+
+    fn sync(&self) -> SyncReport {
+        self.manager.sync().expect("sync").expect("something to do")
+    }
+
+    fn rule(&self, raw: &str) -> Option<CidrRule> {
+        self.maps
+            .cidr_entries()
+            .expect("walk")
+            .into_iter()
+            .find_map(|(entry, rule)| (entry == network(raw)).then_some(rule))
+    }
+
+    fn holds(&self, raw: &str) -> bool {
+        self.rule(raw).is_some()
+    }
+}
+
+fn select(list: &mut Vec<String>, names: &[&str]) {
+    *list = names.iter().map(ToString::to_string).collect();
+}
+
+#[tokio::test]
+#[ignore = "needs CAP_BPF and pinned maps"]
+async fn selecting_a_set_loads_it_and_deselecting_removes_it() {
+    let node = Node::start().await;
+    node.write_country("CN", "203.0.113.0/24\n2001:db8:aa::/48\n");
+    node.reload().await;
+
+    node.configure(|xdp| select(&mut xdp.xdp_geoblock_sets, &["CN"]));
+    let report = node.sync();
+
+    assert_eq!(report.written, 2);
+    let rule = node.rule("203.0.113.0/24").expect("v4 loaded");
+    assert_eq!(rule.action, CIDR_ACTION_DROP);
+    assert_eq!(rule.preset_id, PRESET_GEOBLOCK);
+    assert!(rule.set_id >= CIDR_SET_MANAGED);
+    assert!(node.holds("2001:db8:aa::/48"));
+
+    node.configure(|xdp| select(&mut xdp.xdp_geoblock_sets, &[]));
+    assert_eq!(node.sync().removed, 2);
+    assert!(!node.holds("203.0.113.0/24"));
+    assert!(!node.holds("2001:db8:aa::/48"));
+}
+
+#[tokio::test]
+#[ignore = "needs CAP_BPF and pinned maps"]
+async fn nothing_is_rewritten_when_nothing_changed() {
+    let node = Node::start().await;
+    node.write_country("CN", "203.0.113.0/24\n");
+    node.reload().await;
+    node.configure(|xdp| select(&mut xdp.xdp_geoblock_sets, &["CN"]));
+    node.sync();
+
+    assert_eq!(node.manager.sync().expect("sync"), None);
+
+    node.write_country("RU", "198.51.100.0/24\n");
+    node.reload().await;
+    let report = node.sync();
+    assert_eq!((report.written, report.removed), (0, 0));
+
+    node.configure(|xdp| select(&mut xdp.xdp_geoblock_sets, &[]));
+    node.sync();
+}
+
+#[tokio::test]
+#[ignore = "needs CAP_BPF and pinned maps"]
+async fn a_prefix_held_by_two_sets_survives_losing_one() {
+    let node = Node::start().await;
+    node.write_country("CN", "203.0.113.0/24\n");
+    node.write_country("RU", "203.0.113.0/24\n198.51.100.0/24\n");
+    node.write_malicious("spamhaus", "203.0.113.0/24\n");
+    node.reload().await;
+
+    node.configure(|xdp| {
+        select(&mut xdp.xdp_geoblock_sets, &["CN", "RU"]);
+        select(&mut xdp.xdp_malicious_sets, &["spamhaus"]);
+    });
+    node.sync();
+    let shared = node.rule("203.0.113.0/24").expect("loaded");
+    assert_eq!(shared.preset_id, PRESET_MALICIOUS);
+
+    node.configure(|xdp| select(&mut xdp.xdp_malicious_sets, &[]));
+    node.sync();
+    let shared = node.rule("203.0.113.0/24").expect("still in the countries");
+    assert_eq!(shared.preset_id, PRESET_GEOBLOCK);
+    let first_owner = shared.set_id;
+
+    node.configure(|xdp| select(&mut xdp.xdp_geoblock_sets, &["RU"]));
+    node.sync();
+    let shared = node.rule("203.0.113.0/24").expect("still in RU");
+    assert_ne!(shared.set_id, first_owner);
+
+    node.configure(|xdp| select(&mut xdp.xdp_geoblock_sets, &[]));
+    node.sync();
+    assert!(!node.holds("203.0.113.0/24"));
+}
+
+#[tokio::test]
+#[ignore = "needs CAP_BPF and pinned maps"]
+async fn a_disabled_preset_leaves_the_trie_so_it_cannot_hide_an_enabled_one() {
+    let node = Node::start().await;
+    node.write_country("CN", "203.0.113.0/24\n");
+    node.write_malicious("spamhaus", "203.0.113.128/25\n");
+    node.reload().await;
+    node.configure(|xdp| {
+        select(&mut xdp.xdp_geoblock_sets, &["CN"]);
+        select(&mut xdp.xdp_malicious_sets, &["spamhaus"]);
+    });
+    node.sync();
+    assert!(node.holds("203.0.113.128/25"));
+
+    node.configure(|xdp| xdp.preset_malicious = false);
+    node.sync();
+
+    assert!(!node.holds("203.0.113.128/25"));
+    assert!(node.holds("203.0.113.0/24"));
+    assert!(!node.maps.preset_enabled(PRESET_MALICIOUS).expect("cell"));
+    assert!(node.maps.preset_enabled(PRESET_GEOBLOCK).expect("cell"));
+
+    node.configure(|xdp| {
+        xdp.preset_malicious = true;
+        select(&mut xdp.xdp_geoblock_sets, &[]);
+        select(&mut xdp.xdp_malicious_sets, &[]);
+    });
+    node.sync();
+}
+
+#[tokio::test]
+#[ignore = "needs CAP_BPF and pinned maps"]
+async fn a_restart_removes_what_was_deselected_meanwhile() {
+    let node = Node::start().await;
+    node.write_country("CN", "203.0.113.0/24\n");
+    node.reload().await;
+    node.configure(|xdp| select(&mut xdp.xdp_geoblock_sets, &["CN"]));
+    node.sync();
+    assert!(node.holds("203.0.113.0/24"));
+    drop(node);
+
+    let restarted = Node::start().await;
+
+    assert!(!restarted.holds("203.0.113.0/24"));
+}
+
+#[tokio::test]
+#[ignore = "needs CAP_BPF and pinned maps"]
+async fn entries_the_sync_does_not_own_survive_it() {
+    let node = Node::start().await;
+    let trusted = network("203.0.113.0/24");
+    let operator = network("198.51.100.0/24");
+    node.maps
+        .insert_network(trusted, CidrRule::pass(0))
+        .expect("whitelist");
+    node.maps
+        .insert_network(operator, CidrRule::drop(PRESET_GEOBLOCK, 9))
+        .expect("operator entry");
+
+    node.write_country("CN", "203.0.113.0/24\n192.0.2.0/24\n");
+    node.reload().await;
+    node.configure(|xdp| select(&mut xdp.xdp_geoblock_sets, &["CN"]));
+    let report = node.sync();
+
+    assert_eq!(report.written, 1);
+    assert_eq!(report.kept_foreign, 1);
+    assert_eq!(node.rule("203.0.113.0/24"), Some(CidrRule::pass(0)));
+
+    node.configure(|xdp| select(&mut xdp.xdp_geoblock_sets, &[]));
+    node.sync();
+
+    assert_eq!(node.rule("203.0.113.0/24"), Some(CidrRule::pass(0)));
+    assert!(node.holds("198.51.100.0/24"));
+    node.maps.remove_network(trusted).expect("remove");
+    node.maps.remove_network(operator).expect("remove");
+}
+
+#[tokio::test]
+#[ignore = "needs CAP_BPF and pinned maps"]
+async fn an_edited_file_replaces_its_prefixes_on_reload() {
+    let node = Node::start().await;
+    node.write_country("CN", "203.0.113.0/24\n");
+    node.reload().await;
+    node.configure(|xdp| select(&mut xdp.xdp_geoblock_sets, &["CN"]));
+    node.sync();
+
+    node.write_country("CN", "198.51.100.0/24\n");
+    node.reload().await;
+    let report = node.sync();
+
+    assert_eq!((report.written, report.removed), (1, 1));
+    assert!(node.holds("198.51.100.0/24"));
+    assert!(!node.holds("203.0.113.0/24"));
+
+    node.configure(|xdp| select(&mut xdp.xdp_geoblock_sets, &[]));
+    node.sync();
+}
+
+#[tokio::test]
+#[ignore = "needs CAP_BPF and pinned maps"]
+async fn a_set_that_turns_unreadable_keeps_its_blocks() {
+    let node = Node::start().await;
+    node.write_country("CN", "203.0.113.0/24\n");
+    node.reload().await;
+    node.configure(|xdp| select(&mut xdp.xdp_geoblock_sets, &["CN"]));
+    node.sync();
+
+    let path = node.layout.ipsets_geoip_dir().join("CN.cidr");
+    fs::write(path, "<html>503</html>\n").expect("break set");
+    node.configure(|xdp| xdp.preset_anti_amp = !xdp.preset_anti_amp);
+    let report = node.sync();
+
+    assert_eq!(report.removed, 0);
+    assert!(node.holds("203.0.113.0/24"));
+
+    node.configure(|xdp| select(&mut xdp.xdp_geoblock_sets, &[]));
+    node.sync();
+}
+
+#[tokio::test]
+#[ignore = "needs CAP_BPF and pinned maps"]
+async fn a_list_cannot_block_the_whole_internet() {
+    let node = Node::start().await;
+    node.write_malicious("oops", "0.0.0.0/0\n::/0\n203.0.113.0/24\n");
+    node.reload().await;
+
+    node.configure(|xdp| select(&mut xdp.xdp_malicious_sets, &["oops"]));
+    let report = node.sync();
+
+    assert_eq!(report.too_broad, 2);
+    assert_eq!(report.written, 1);
+
+    node.configure(|xdp| select(&mut xdp.xdp_malicious_sets, &[]));
+    node.sync();
+}
+
+#[tokio::test]
+#[ignore = "needs CAP_BPF and pinned maps"]
+async fn a_running_manager_follows_config_and_file_changes() {
+    async fn until(node: &Node, raw: &str, present: bool) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while node.holds(raw) != present {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the trie follows the change");
+    }
+
+    let node = Node::start().await;
+    node.write_country("CN", "203.0.113.0/24\n");
+    node.reload().await;
+    let manager = XdpManager::new(
+        Arc::clone(&node.maps),
+        node.engine.clone(),
+        node.ip_sets.clone(),
+    );
+    manager.start().await.expect("start");
+
+    node.configure(|xdp| select(&mut xdp.xdp_geoblock_sets, &["CN"]));
+    until(&node, "203.0.113.0/24", true).await;
+
+    node.write_country("CN", "198.51.100.0/24\n");
+    node.reload().await;
+    until(&node, "198.51.100.0/24", true).await;
+    until(&node, "203.0.113.0/24", false).await;
+
+    node.configure(|xdp| select(&mut xdp.xdp_geoblock_sets, &[]));
+    until(&node, "198.51.100.0/24", false).await;
+}
+
+#[tokio::test]
+#[ignore = "needs CAP_BPF and pinned maps"]
+async fn sync_times_at_list_scale() {
+    let prefixes: u32 = std::env::var("XDP_SYNC_PREFIXES")
+        .ok()
+        .and_then(|raw| raw.parse().ok())
+        .unwrap_or(200_000);
+    let list: String = (0..prefixes)
+        .map(|index| format!("{}/32\n", std::net::Ipv4Addr::from(0x4000_0000 + index)))
+        .collect();
+
+    let node = Node::start().await;
+    node.write_malicious("feed", &list);
+    node.write_country("CN", "203.0.113.0/24\n");
+    node.reload().await;
+
+    let timed = |label: &str, started: Instant, report: SyncReport| {
+        println!("sync {label}: {:?} {report:?}", started.elapsed());
+    };
+
+    node.configure(|xdp| select(&mut xdp.xdp_malicious_sets, &["feed"]));
+    let started = Instant::now();
+    let loaded = node.sync();
+    timed("load", started, loaded);
+
+    node.configure(|xdp| select(&mut xdp.xdp_geoblock_sets, &["CN"]));
+    let started = Instant::now();
+    let selected = node.sync();
+    timed("select a country beside it", started, selected);
+    assert!(node.holds("203.0.113.0/24"));
+
+    node.configure(|xdp| select(&mut xdp.xdp_geoblock_sets, &[]));
+    let started = Instant::now();
+    let deselected = node.sync();
+    timed("deselect the country", started, deselected);
+
+    node.configure(|xdp| select(&mut xdp.xdp_malicious_sets, &[]));
+    let started = Instant::now();
+    let removed = node.sync();
+    timed("remove", started, removed);
 }

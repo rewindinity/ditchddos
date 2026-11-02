@@ -20,7 +20,7 @@ pub mod xdp;
 
 use std::sync::Arc;
 use thiserror::Error;
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 
 pub use challenge::{
     CLEARANCE_COOKIE, ClearanceKey, ClientBinding, TurnstileClient, VERIFY_CAPTCHA_PATH,
@@ -59,7 +59,10 @@ pub use waf::{
     BanPreset, BanRequest, BanSink, NoopBanSink, WafConfigError, WafDecision, WafEngine,
     WafRequest, WafRule, WafVerdict,
 };
-pub use xdp::{BanBackend, BanList, BanRecord, BanTable, CidrRule, XdpControl, XdpError, XdpMaps};
+pub use xdp::{
+    BanBackend, BanList, BanRecord, BanTable, CidrRule, SyncReport, XdpControl, XdpError,
+    XdpManager, XdpMaps,
+};
 
 #[derive(Debug, Error)]
 pub enum BootstrapError {
@@ -98,14 +101,11 @@ impl RuntimeContext {
 
         let config_engine = ConfigEngine::load_or_init(layout.config_file()).await?;
 
-        let bans = if xdp_active {
+        let maps = if xdp_active {
             let bpf_pin_dir = config_engine.load().xdp.bpf_pin_dir.clone();
             layout.verify_xdp_environment(&bpf_pin_dir)?;
 
             let maps = Arc::new(XdpMaps::open(&bpf_pin_dir)?);
-            maps.apply_presets(&config_engine.load().xdp)?;
-            spawn_preset_sync(config_engine.clone(), Arc::clone(&maps));
-
             let interfaces = maps.attached_interfaces();
             if interfaces.is_empty() {
                 warn!(
@@ -118,16 +118,26 @@ impl RuntimeContext {
                 ?interfaces,
                 "Opened the pinned eBPF maps"
             );
-            BanBackend::Xdp(maps)
+            Some(maps)
         } else {
             info!(
                 ?mode,
                 "Running without XDP requirement (--no-xdp or --panel-only)"
             );
-            BanBackend::Memory(BanTable::default())
+            None
         };
 
         let ip_sets = IpSetManager::load_from_layout(&layout).await?;
+
+        let bans = match maps {
+            Some(maps) => {
+                XdpManager::new(Arc::clone(&maps), config_engine.clone(), ip_sets.clone())
+                    .start()
+                    .await?;
+                BanBackend::Xdp(maps)
+            }
+            None => BanBackend::Memory(BanTable::default()),
+        };
         let error_pages = ErrorPages::new(layout.templates_errors_dir());
 
         info!(
@@ -148,17 +158,6 @@ impl RuntimeContext {
             bans,
         })
     }
-}
-
-fn spawn_preset_sync(engine: ConfigEngine, maps: Arc<XdpMaps>) {
-    let mut changes = engine.subscribe();
-    tokio::spawn(async move {
-        while changes.changed().await.is_ok() {
-            if let Err(err) = maps.apply_presets(&engine.load().xdp) {
-                error!(%err, "Failed to apply the XDP presets; the XDP program keeps the previous ones");
-            }
-        }
-    });
 }
 
 #[cfg(test)]

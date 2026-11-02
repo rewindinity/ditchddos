@@ -1,0 +1,421 @@
+use super::maps::{CidrRule, PRESET_GEOBLOCK, PRESET_MALICIOUS, XdpError, XdpMaps};
+use crate::config::{ConfigEngine, XdpConfig};
+use crate::ipset::{IpSetCategory, IpSetManager, IpSetSnapshot, read_networks, strip_cidr_suffix};
+use crate::xdp::CIDR_SET_MANAGED;
+use ip_network::IpNetwork;
+use std::cmp::Ordering;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+use tracing::{error, info, warn};
+
+/// Kernel drops have no per-domain scope, so a stray `0.0.0.0/0` would take the whole host offline.
+const MIN_PREFIX_V4: u8 = 8;
+const MIN_PREFIX_V6: u8 = 12;
+
+type Entry = (IpNetwork, CidrRule);
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SyncReport {
+    pub written: usize,
+    pub removed: usize,
+    /// Prefixes left to an entry the sync does not own, such as a whitelist.
+    pub kept_foreign: usize,
+    pub too_broad: usize,
+    /// The trie ran out of room.
+    pub not_loaded: usize,
+}
+
+/// Mirrors the sets `config.json` marks for XDP into the tries by comparing the live tries with what
+/// the configuration asks for, so nothing is remembered between runs: a restart removes what was
+/// deselected meanwhile, and a prefix held by two sets survives losing one of them. A disabled
+/// preset's prefixes stay out entirely, because one trie returns only the longest match, and a
+/// disabled entry would hide a shorter entry of an enabled preset.
+#[derive(Debug)]
+pub struct XdpManager {
+    maps: Arc<XdpMaps>,
+    engine: ConfigEngine,
+    ip_sets: IpSetManager,
+    synced: Mutex<Option<(XdpConfig, u64)>>,
+}
+
+impl XdpManager {
+    #[must_use]
+    pub fn new(maps: Arc<XdpMaps>, engine: ConfigEngine, ip_sets: IpSetManager) -> Self {
+        Self {
+            maps,
+            engine,
+            ip_sets,
+            synced: Mutex::new(None),
+        }
+    }
+
+    /// Returns after the first sync, so that a node filters before it serves.
+    pub async fn start(self) -> Result<(), XdpError> {
+        let manager = Arc::new(self);
+        let mut config_changes = manager.engine.subscribe();
+        let mut set_changes = manager.ip_sets.subscribe();
+
+        let first = Arc::clone(&manager);
+        tokio::task::spawn_blocking(move || first.sync_and_log())
+            .await
+            .map_err(std::io::Error::other)??;
+
+        tokio::spawn(async move {
+            loop {
+                let changed = tokio::select! {
+                    changed = config_changes.changed() => changed,
+                    changed = set_changes.changed() => changed,
+                };
+                if changed.is_err() {
+                    return;
+                }
+
+                let manager = Arc::clone(&manager);
+                let synced = tokio::task::spawn_blocking(move || manager.sync_and_log()).await;
+                match synced {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => error!(%err, "Failed to sync the XDP sets"),
+                    Err(err) => error!(%err, "The XDP sync task failed"),
+                }
+            }
+        });
+        Ok(())
+    }
+
+    fn sync_and_log(&self) -> Result<(), XdpError> {
+        let started = Instant::now();
+        if let Some(report) = self.sync()? {
+            info!(
+                ?report,
+                elapsed_ms = started.elapsed().as_millis(),
+                "Synced the XDP sets"
+            );
+            if report.not_loaded > 0 {
+                error!(
+                    not_loaded = report.not_loaded,
+                    "The XDP CIDR map is full, so part of the selected sets is not being blocked"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns `None` when neither the XDP settings nor the sets changed. Runs blocking syscalls.
+    pub fn sync(&self) -> Result<Option<SyncReport>, XdpError> {
+        let mut synced = self.synced.lock().expect("sync lock");
+        let config = self.engine.snapshot();
+        let sets = self.ip_sets.snapshot();
+        let wanted = (config.xdp.clone(), sets.generation());
+        if synced.as_ref() == Some(&wanted) {
+            return Ok(None);
+        }
+
+        // Off before the trie changes and on after it, so that a preset never acts on a partial
+        // set: turning one off takes effect at once, however long its prefixes take to remove.
+        self.maps.disable_presets(&config.xdp)?;
+        let report = self.reconcile(&config.xdp, &sets);
+        self.maps.apply_presets(&config.xdp)?;
+
+        let report = report?;
+        *synced = Some(wanted);
+        Ok(Some(report))
+    }
+
+    fn reconcile(&self, config: &XdpConfig, sets: &IpSetSnapshot) -> Result<SyncReport, XdpError> {
+        let mut actual = self.maps.cidr_entries()?;
+        actual.sort_unstable_by_key(|(network, _)| *network);
+
+        let mut lists = Vec::new();
+        for set in selected_sets(config, sets) {
+            match read_networks(&set.path) {
+                Ok(networks) => lists.push((set.rule, networks)),
+                // The same as a failed reload: a list that cannot be read must not lift its blocks.
+                Err(err) => {
+                    warn!(%err, set = set.name, "Keeping the loaded prefixes of an unreadable set");
+                    let kept = actual
+                        .iter()
+                        .filter(|(_, rule)| *rule == set.rule)
+                        .map(|(network, _)| *network);
+                    lists.push((set.rule, kept.collect()));
+                }
+            }
+        }
+
+        let (desired, too_broad) = merge_sets(lists);
+        let plan = plan_changes(&actual, &desired);
+        let mut report = SyncReport {
+            kept_foreign: plan.kept_foreign,
+            too_broad,
+            ..SyncReport::default()
+        };
+        self.apply(plan, &mut report)?;
+        Ok(report)
+    }
+
+    /// Writes come first, so that replacing a list never leaves a gap in it.
+    fn apply(&self, plan: Plan, report: &mut SyncReport) -> Result<(), XdpError> {
+        let mut pending = self.write_until_full(&plan.write, report)?;
+        for network in plan.remove {
+            report.removed += usize::from(self.maps.remove_network(network)?);
+        }
+        pending = self.write_until_full(pending, report)?;
+        report.not_loaded = pending.len();
+        Ok(())
+    }
+
+    fn write_until_full<'a>(
+        &self,
+        entries: &'a [Entry],
+        report: &mut SyncReport,
+    ) -> Result<&'a [Entry], XdpError> {
+        for (index, (network, rule)) in entries.iter().enumerate() {
+            match self.maps.insert_network(*network, *rule) {
+                Ok(()) => report.written += 1,
+                Err(XdpError::Map(err)) if err.raw_os_error() == Some(libc::ENOSPC) => {
+                    return Ok(&entries[index..]);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(&[])
+    }
+}
+
+struct SelectedSet {
+    name: String,
+    path: PathBuf,
+    rule: CidrRule,
+}
+
+/// Stable across restarts and across other sets coming and going, which spares rewriting a list when
+/// only its neighbours changed. A collision costs nothing but attribution.
+fn managed_set_id(preset: u8, name: &str) -> u16 {
+    let hash = name
+        .bytes()
+        .fold(0x811c_9dc5_u32 ^ u32::from(preset), |hash, byte| {
+            (hash ^ u32::from(byte.to_ascii_lowercase())).wrapping_mul(0x0100_0193)
+        });
+    CIDR_SET_MANAGED | ((hash ^ (hash >> 16)) & 0x7fff) as u16
+}
+
+/// Malicious sets sort first, so that they name a prefix they share with a country.
+fn selected_sets(config: &XdpConfig, sets: &IpSetSnapshot) -> Vec<SelectedSet> {
+    let mut selected = Vec::new();
+    for (enabled, names, category, preset) in [
+        (
+            config.preset_malicious,
+            &config.xdp_malicious_sets,
+            IpSetCategory::Malicious,
+            PRESET_MALICIOUS,
+        ),
+        (
+            config.preset_geoblock,
+            &config.xdp_geoblock_sets,
+            IpSetCategory::GeoIp,
+            PRESET_GEOBLOCK,
+        ),
+    ] {
+        if !enabled {
+            continue;
+        }
+
+        let first = selected.len();
+        for name in names {
+            let wanted = strip_cidr_suffix(name);
+            let set = sets
+                .sets()
+                .iter()
+                .find(|set| set.category == category && set.name.eq_ignore_ascii_case(wanted));
+            match set {
+                Some(set) => selected.push(SelectedSet {
+                    name: set.name.clone(),
+                    path: set.path.clone(),
+                    rule: CidrRule::drop(preset, managed_set_id(preset, &set.name)),
+                }),
+                None => warn!(set = name, "No IP set with this name is loaded for XDP"),
+            }
+        }
+        selected[first..].sort_by(|a, b| a.name.cmp(&b.name));
+    }
+    selected
+}
+
+fn is_too_broad(network: &IpNetwork) -> bool {
+    let minimum = if network.is_ipv4() {
+        MIN_PREFIX_V4
+    } else {
+        MIN_PREFIX_V6
+    };
+    network.netmask() < minimum
+}
+
+/// One entry per prefix, from the first list that holds it.
+fn merge_sets(lists: Vec<(CidrRule, Vec<IpNetwork>)>) -> (Vec<Entry>, usize) {
+    let mut merged: Vec<Entry> = lists
+        .into_iter()
+        .flat_map(|(rule, networks)| networks.into_iter().map(move |network| (network, rule)))
+        .collect();
+    merged.sort_by_key(|(network, _)| *network);
+    merged.dedup_by_key(|(network, _)| *network);
+
+    let total = merged.len();
+    merged.retain(|(network, _)| !is_too_broad(network));
+    let too_broad = total - merged.len();
+    (merged, too_broad)
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Plan {
+    write: Vec<Entry>,
+    remove: Vec<IpNetwork>,
+    kept_foreign: usize,
+}
+
+/// Both slices are sorted, with one entry per prefix.
+fn plan_changes(actual: &[Entry], desired: &[Entry]) -> Plan {
+    let mut plan = Plan::default();
+    let (mut actual, mut desired) = (actual.iter().peekable(), desired.iter().peekable());
+
+    loop {
+        let order = match (actual.peek(), desired.peek()) {
+            (Some(have), Some(want)) => have.0.cmp(&want.0),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => return plan,
+        };
+
+        match order {
+            Ordering::Less => {
+                if let Some((network, rule)) = actual.next()
+                    && rule.is_managed()
+                {
+                    plan.remove.push(*network);
+                }
+            }
+            Ordering::Greater => plan.write.extend(desired.next().copied()),
+            Ordering::Equal => {
+                if let (Some(have), Some(want)) = (actual.next(), desired.next()) {
+                    if !have.1.is_managed() {
+                        plan.kept_foreign += 1;
+                    } else if have.1 != want.1 {
+                        plan.write.push(*want);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GEO: CidrRule = CidrRule::drop(PRESET_GEOBLOCK, CIDR_SET_MANAGED | 1);
+    const OTHER_GEO: CidrRule = CidrRule::drop(PRESET_GEOBLOCK, CIDR_SET_MANAGED | 2);
+    const BAD: CidrRule = CidrRule::drop(PRESET_MALICIOUS, CIDR_SET_MANAGED | 3);
+    const OPERATOR_DROP: CidrRule = CidrRule::drop(PRESET_GEOBLOCK, 5);
+    const WHITELIST: CidrRule = CidrRule::pass(0);
+
+    fn network(raw: &str) -> IpNetwork {
+        raw.parse().expect("network")
+    }
+
+    fn sorted(entries: &[(&str, CidrRule)]) -> Vec<Entry> {
+        let mut entries: Vec<Entry> = entries
+            .iter()
+            .map(|(raw, rule)| (network(raw), *rule))
+            .collect();
+        entries.sort_unstable_by_key(|(network, _)| *network);
+        entries
+    }
+
+    #[test]
+    fn nothing_changes_when_the_trie_already_matches() {
+        let same = sorted(&[("192.0.2.0/24", GEO), ("2001:db8::/32", BAD)]);
+
+        assert_eq!(plan_changes(&same, &same), Plan::default());
+    }
+
+    #[test]
+    fn missing_prefixes_are_written_and_deselected_ones_removed() {
+        let actual = sorted(&[("192.0.2.0/24", GEO), ("198.51.100.0/24", GEO)]);
+        let desired = sorted(&[("192.0.2.0/24", GEO), ("203.0.113.0/24", BAD)]);
+
+        let plan = plan_changes(&actual, &desired);
+
+        assert_eq!(plan.write, sorted(&[("203.0.113.0/24", BAD)]));
+        assert_eq!(plan.remove, [network("198.51.100.0/24")]);
+    }
+
+    #[test]
+    fn a_prefix_moves_to_the_set_that_still_holds_it() {
+        let actual = sorted(&[("192.0.2.0/24", GEO)]);
+        let desired = sorted(&[("192.0.2.0/24", OTHER_GEO)]);
+
+        let plan = plan_changes(&actual, &desired);
+
+        assert_eq!(plan.write, desired);
+        assert!(plan.remove.is_empty());
+    }
+
+    #[test]
+    fn entries_the_sync_does_not_own_are_never_touched() {
+        let actual = sorted(&[
+            ("10.0.0.0/8", WHITELIST),
+            ("192.0.2.0/24", OPERATOR_DROP),
+            ("198.51.100.0/24", WHITELIST),
+        ]);
+        let desired = sorted(&[("10.0.0.0/8", BAD)]);
+
+        let plan = plan_changes(&actual, &desired);
+
+        assert!(plan.write.is_empty());
+        assert!(plan.remove.is_empty());
+        assert_eq!(plan.kept_foreign, 1);
+    }
+
+    #[test]
+    fn a_prefix_in_two_lists_goes_to_the_first() {
+        let shared = network("192.0.2.0/24");
+
+        let (merged, _) = merge_sets(vec![(BAD, vec![shared]), (GEO, vec![shared])]);
+
+        assert_eq!(merged, [(shared, BAD)]);
+    }
+
+    #[test]
+    fn prefixes_too_broad_for_a_kernel_drop_are_refused() {
+        let lists = vec![(
+            BAD,
+            ["0.0.0.0/0", "128.0.0.0/1", "10.0.0.0/7", "::/0", "2000::/3"]
+                .map(network)
+                .to_vec(),
+        )];
+
+        let (merged, too_broad) = merge_sets(lists);
+
+        assert!(merged.is_empty());
+        assert_eq!(too_broad, 5);
+    }
+
+    #[test]
+    fn the_broadest_real_allocations_are_accepted() {
+        let lists = vec![(BAD, ["1.0.0.0/8", "2a00::/12"].map(network).to_vec())];
+
+        let (merged, too_broad) = merge_sets(lists);
+
+        assert_eq!(merged.len(), 2);
+        assert_eq!(too_broad, 0);
+    }
+
+    #[test]
+    fn set_ids_are_managed_and_ignore_case() {
+        let id = managed_set_id(PRESET_GEOBLOCK, "CN");
+
+        assert!(id >= CIDR_SET_MANAGED);
+        assert_eq!(id, managed_set_id(PRESET_GEOBLOCK, "cn"));
+        assert_ne!(id, managed_set_id(PRESET_GEOBLOCK, "RU"));
+        assert_ne!(id, managed_set_id(PRESET_MALICIOUS, "CN"));
+    }
+}

@@ -1,3 +1,4 @@
+mod manager;
 mod maps;
 mod sys;
 
@@ -10,10 +11,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 
+pub use manager::{SyncReport, XdpManager};
 pub use maps::{
-    CIDR_ACTION_DROP, CIDR_ACTION_PASS, CidrRule, PRESET_ANTI_AMP, PRESET_DITCHDDOS,
-    PRESET_GEOBLOCK, PRESET_MALICIOUS, PRESET_MANUAL, PRESET_NONE, PRESET_QUIC_ANOMALY,
-    PRESET_RATELIMIT, PRESET_TLS_ANOMALY, XdpError, XdpMaps,
+    CIDR_ACTION_DROP, CIDR_ACTION_PASS, CIDR_SET_MANAGED, CidrRule, PRESET_ANTI_AMP,
+    PRESET_DITCHDDOS, PRESET_GEOBLOCK, PRESET_MALICIOUS, PRESET_MANUAL, PRESET_NONE,
+    PRESET_QUIC_ANOMALY, PRESET_RATELIMIT, PRESET_TLS_ANOMALY, XdpError, XdpMaps,
 };
 
 /// A flood from many addresses must not grow this without limit. The eBPF maps are LRU for the same

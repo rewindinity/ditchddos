@@ -33,6 +33,10 @@ ditchddos-xdp cidr del 203.0.113.0/24
 ditchddos-xdp detach                       # stops filtering, keeps the maps and their contents
 ```
 
+`attach` whitelists local address space (RFC1918, CGNAT, loopback, link-local, IPv6 ULA), because a
+list or ban that catches those sources cuts off the host's own infrastructure. Pass `-B` on a host
+that shares a private segment with untrusted neighbours.
+
 Running `attach` again swaps the program in place without a gap. The maps live in bpffs, so they are
 empty after a reboot. If a build changes a map definition, `attach` refuses the old pins: remove
 `/sys/fs/bpf/ditchddos`, attach again and restart the L7 backend, which holds descriptors to the old
@@ -50,6 +54,16 @@ drop counter in `xdp_stats`.
 | `xdp_cidr_v4`, `xdp_cidr_v6`       | LPM trie      | prefix, address | `struct cidr_rule` |
 | `xdp_presets_config`               | array         | preset id       | `0` or `1`         |
 | `xdp_stats`                        | per-CPU array | preset id       | packets            |
+
+## L7 set sync
+
+The L7 backend mirrors the sets `config.json` lists under `xdp_geoblock_sets` and
+`xdp_malicious_sets` into the CIDR maps, at startup and whenever the configuration or a `.cidr` file
+changes. It owns `set_id` values from `0x8000` and never touches other entries, so whatever is
+loaded here stays, and such an entry wins when both claim the same prefix. Sets of a disabled preset
+leave the map, and prefixes broader than `/8` or `/12` are refused. While L7 runs, its configuration
+decides the presets. Turning one off here while its sets are loaded only stops that preset: a longer
+prefix of it still hides a shorter prefix of another preset.
 
 ## Test
 

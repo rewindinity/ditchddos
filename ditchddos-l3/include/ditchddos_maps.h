@@ -29,6 +29,9 @@
 #define CIDR_ACTION_PASS 0
 #define CIDR_ACTION_DROP 1
 
+/* The L7 sync owns these set ids and leaves every other entry alone. */
+#define CIDR_SET_MANAGED 0x8000
+
 #define BAN_MAX_ENTRIES (1 << 20)
 #define CIDR_V4_MAX_ENTRIES (1 << 23)
 #define CIDR_V6_MAX_ENTRIES (1 << 21)

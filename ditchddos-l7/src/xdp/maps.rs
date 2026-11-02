@@ -23,6 +23,7 @@ pub const PRESET_SLOTS: u32 = 32;
 
 pub const CIDR_ACTION_PASS: u8 = 0;
 pub const CIDR_ACTION_DROP: u8 = 1;
+pub const CIDR_SET_MANAGED: u16 = 0x8000;
 
 const BAN_ENTRY_SIZE: usize = 24;
 const CIDR_RULE_SIZE: usize = 4;
@@ -127,6 +128,11 @@ impl CidrRule {
         }
     }
 
+    #[must_use]
+    pub const fn is_managed(self) -> bool {
+        self.set_id >= CIDR_SET_MANAGED
+    }
+
     fn to_bytes(self) -> [u8; CIDR_RULE_SIZE] {
         let set_id = self.set_id.to_ne_bytes();
         [self.action, self.preset_id, set_id[0], set_id[1]]
@@ -175,6 +181,16 @@ fn cidr_key(network: IpNetwork) -> (bool, [u8; CIDR_KEY_V6_SIZE], usize) {
             (false, key, CIDR_KEY_V6_SIZE)
         }
     }
+}
+
+fn network_from_key(key: &[u8]) -> Option<IpNetwork> {
+    let prefix = u32::from_ne_bytes(key.get(..4)?.try_into().ok()?);
+    let address = match key.len() {
+        CIDR_KEY_V4_SIZE => IpAddr::V4(Ipv4Addr::from(<[u8; 4]>::try_from(&key[4..]).ok()?)),
+        CIDR_KEY_V6_SIZE => IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(&key[4..]).ok()?)),
+        _ => return None,
+    };
+    IpNetwork::new(address, u8::try_from(prefix).ok()?).ok()
 }
 
 struct Expected {
@@ -262,12 +278,26 @@ impl XdpMaps {
         })
     }
 
+    fn write_preset(&self, id: u8, enabled: bool) -> Result<(), XdpError> {
+        self.presets.update(
+            &u32::from(id).to_ne_bytes(),
+            &u32::from(enabled).to_ne_bytes(),
+        )?;
+        Ok(())
+    }
+
     pub fn apply_presets(&self, config: &XdpConfig) -> Result<(), XdpError> {
         for (id, enabled) in preset_cells(config) {
-            self.presets.update(
-                &u32::from(id).to_ne_bytes(),
-                &u32::from(enabled).to_ne_bytes(),
-            )?;
+            self.write_preset(id, enabled)?;
+        }
+        Ok(())
+    }
+
+    pub fn disable_presets(&self, config: &XdpConfig) -> Result<(), XdpError> {
+        for (id, enabled) in preset_cells(config) {
+            if !enabled {
+                self.write_preset(id, false)?;
+            }
         }
         Ok(())
     }
@@ -290,6 +320,7 @@ impl XdpMaps {
         Ok(())
     }
 
+    /// The kernel answers with the longest match, so an enclosing prefix can stand in for `network`.
     pub fn network_rule(&self, network: IpNetwork) -> Result<Option<CidrRule>, XdpError> {
         let (is_v4, key, key_size) = cidr_key(network);
         let mut value = [0; CIDR_RULE_SIZE];
@@ -300,6 +331,36 @@ impl XdpMaps {
     pub fn remove_network(&self, network: IpNetwork) -> Result<bool, XdpError> {
         let (is_v4, key, key_size) = cidr_key(network);
         Ok(self.cidr_map(is_v4).delete(&key[..key_size])?)
+    }
+
+    fn walk_cidr(map: &Map, entries: &mut Vec<(IpNetwork, CidrRule)>) -> Result<(), XdpError> {
+        let mut key = vec![0; map.info().key_size as usize];
+        let mut next = key.clone();
+        let mut value = [0; CIDR_RULE_SIZE];
+        let mut started = false;
+
+        // A concurrent delete of the current key restarts the walk, which this bounds.
+        for _ in 0..=map.info().max_entries {
+            if !map.next_key(started.then_some(key.as_slice()), &mut next)? {
+                break;
+            }
+            key.copy_from_slice(&next);
+            started = true;
+            if map.lookup(&key, &mut value)?
+                && let Some(network) = network_from_key(&key)
+            {
+                entries.push((network, CidrRule::from_bytes(value)));
+            }
+        }
+        Ok(())
+    }
+
+    /// Both tries, including entries the sync does not own.
+    pub fn cidr_entries(&self) -> Result<Vec<(IpNetwork, CidrRule)>, XdpError> {
+        let mut entries = Vec::new();
+        Self::walk_cidr(&self.cidr_v4, &mut entries)?;
+        Self::walk_cidr(&self.cidr_v6, &mut entries)?;
+        Ok(entries)
     }
 
     fn read_ban(&self, ip: IpAddr) -> io::Result<Option<BanEntry>> {
@@ -471,7 +532,13 @@ mod tests {
             .filter_map(|line| line.strip_prefix("#define "))
             .filter_map(|define| define.split_once(char::is_whitespace))
             .find(|(candidate, _)| *candidate == name)
-            .and_then(|(_, value)| value.trim().parse().ok())
+            .and_then(|(_, value)| {
+                let value = value.trim();
+                match value.strip_prefix("0x") {
+                    Some(hex) => u32::from_str_radix(hex, 16).ok(),
+                    None => value.parse().ok(),
+                }
+            })
             .unwrap_or_else(|| panic!("{name} is not a numeric #define"))
     }
 
@@ -497,6 +564,7 @@ mod tests {
             assert_eq!(c_define(name), u32::from(value), "{name}");
         }
         assert_eq!(c_define("PRESET_SLOTS"), PRESET_SLOTS);
+        assert_eq!(c_define("CIDR_SET_MANAGED"), u32::from(CIDR_SET_MANAGED));
     }
 
     #[test]
@@ -593,6 +661,27 @@ mod tests {
         assert_eq!(key[..4], 32u32.to_ne_bytes());
         assert_eq!(key[4..8], [0x20, 0x01, 0x0d, 0xb8]);
         assert_eq!(key[8..], [0; 12]);
+    }
+
+    #[test]
+    fn a_key_decodes_back_into_its_network() {
+        for raw in [
+            "203.0.113.0/24",
+            "2001:db8::/32",
+            "0.0.0.0/0",
+            "192.0.2.1/32",
+        ] {
+            let (_, key, size) = cidr_key(network(raw));
+            assert_eq!(network_from_key(&key[..size]), Some(network(raw)), "{raw}");
+        }
+    }
+
+    #[test]
+    fn a_key_with_an_impossible_prefix_is_ignored() {
+        let (_, mut key, size) = cidr_key(network("203.0.113.0/24"));
+        key[..4].copy_from_slice(&33u32.to_ne_bytes());
+
+        assert_eq!(network_from_key(&key[..size]), None);
     }
 
     #[test]
