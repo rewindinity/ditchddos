@@ -1,5 +1,5 @@
 import { api } from "../api.js";
-import { clear, el } from "../dom.js";
+import { el } from "../dom.js";
 import { compact, count, duration } from "../format.js";
 import {
   button,
@@ -85,14 +85,17 @@ export async function render(root) {
     const enforced = nodes.some((node) => node.list?.enforced);
     const shown = rows.filter((row) => row.ip.includes(filter.trim()));
 
-    clear(state).append(
-      !enforced &&
-        notice(
-          "warn",
-          "XDP is not dropping packets yet",
-          "These bans are recorded, and every rule still rejects its requests at L7. Packets are only dropped once the eBPF maps are connected.",
-        ),
-      failed.map((node) => notice("bad", `${node.node} did not answer`, node.error)),
+    state.replaceChildren(
+      ...(enforced
+        ? []
+        : [
+            notice(
+              "warn",
+              "XDP is not dropping packets",
+              "These bans are recorded, and every rule still rejects its requests at L7. Packets are only dropped while the XDP program is attached to an interface.",
+            ),
+          ]),
+      ...failed.map((node) => notice("bad", `${node.node} did not answer`, node.error)),
     );
 
     totals.textContent = shown.length < total

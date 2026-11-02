@@ -1,3 +1,6 @@
+mod maps;
+mod sys;
+
 use crate::waf::{BanPreset, BanRequest, BanSink};
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
@@ -6,6 +9,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
+
+pub use maps::{
+    CIDR_ACTION_DROP, CIDR_ACTION_PASS, CidrRule, PRESET_ANTI_AMP, PRESET_DITCHDDOS,
+    PRESET_GEOBLOCK, PRESET_MALICIOUS, PRESET_MANUAL, PRESET_NONE, PRESET_QUIC_ANOMALY,
+    PRESET_RATELIMIT, PRESET_TLS_ANOMALY, XdpError, XdpMaps,
+};
 
 /// A flood from many addresses must not grow this without limit. The eBPF maps are LRU for the same
 /// reason.
@@ -25,7 +34,8 @@ pub struct BanRecord {
 pub struct BanList {
     /// Bans beyond the requested limit are counted here but not listed.
     pub total: u64,
-    /// `false` when these bans only exist in memory and no packets are being dropped for them.
+    /// `false` when no packets are being dropped for these bans: they only exist in memory, or the
+    /// XDP program is not attached to any interface.
     pub enforced: bool,
     pub bans: Vec<BanRecord>,
 }
@@ -51,7 +61,7 @@ struct Inner {
     last_sweep_ms: AtomicU64,
 }
 
-/// Records what the WAF asked to ban. Until the eBPF maps are connected nothing enforces these, so
+/// Records what the WAF asked to ban on a node running without XDP. Nothing enforces these, so
 /// [`BanList::enforced`] stays `false`.
 #[derive(Debug, Clone)]
 pub struct BanTable {
@@ -163,6 +173,45 @@ impl XdpControl for BanTable {
             !matches
         });
         removed
+    }
+}
+
+/// Where a node keeps its bans: the pinned eBPF maps, or memory under `--no-xdp`.
+#[derive(Debug, Clone)]
+pub enum BanBackend {
+    Memory(BanTable),
+    Xdp(Arc<XdpMaps>),
+}
+
+impl BanBackend {
+    fn control(&self) -> &dyn XdpControl {
+        match self {
+            Self::Memory(table) => table,
+            Self::Xdp(maps) => maps.as_ref(),
+        }
+    }
+}
+
+impl BanSink for BanBackend {
+    fn ban(&self, request: BanRequest) {
+        match self {
+            Self::Memory(table) => table.ban(request),
+            Self::Xdp(maps) => maps.ban(request),
+        }
+    }
+}
+
+impl XdpControl for BanBackend {
+    fn bans(&self, limit: usize) -> BanList {
+        self.control().bans(limit)
+    }
+
+    fn unban(&self, ip: IpAddr) -> bool {
+        self.control().unban(ip)
+    }
+
+    fn flush_preset(&self, preset: BanPreset) -> u64 {
+        self.control().flush_preset(preset)
     }
 }
 
