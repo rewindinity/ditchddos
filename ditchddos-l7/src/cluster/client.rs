@@ -1,9 +1,8 @@
 use super::ClusterError;
 use super::tls::client_config;
-use super::wire::{
-    API_PREFIX, ConfigReply, ErrorReply, FileDigest, FlushReply, NodeState, UnbanReply,
-};
+use super::wire::{API_PREFIX, ConfigReply, FileDigest, FlushReply, NodeState, UnbanReply};
 use crate::config::DitchConfig;
+use crate::server::admin::ErrorReply;
 use crate::waf::BanPreset;
 use crate::xdp::BanList;
 use bytes::Bytes;
@@ -244,6 +243,17 @@ impl ClusterClient {
         let path = format!("xdp/bans/{ip}");
         self.json(node, Method::DELETE, &path, Bytes::new(), QUERY_TIMEOUT)
             .await
+    }
+
+    pub(super) async fn purge_cache(
+        &self,
+        node: &NodeAddress,
+        domain: &str,
+    ) -> Result<(), ClusterError> {
+        let path = format!("cache/{domain}");
+        self.request(node, Method::DELETE, &path, Bytes::new(), QUERY_TIMEOUT)
+            .await
+            .map(drop)
     }
 
     pub(super) async fn flush_preset(

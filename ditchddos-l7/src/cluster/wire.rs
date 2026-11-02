@@ -43,12 +43,7 @@ pub struct FlushReply {
     pub removed: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ErrorReply {
-    pub error: String,
-}
-
-pub(super) fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     let hash = digest::digest(&digest::SHA256, bytes);
     let mut hex = String::with_capacity(64);
     for byte in hash.as_ref() {

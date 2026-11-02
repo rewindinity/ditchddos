@@ -410,6 +410,15 @@ impl ClusterManager {
             .await
     }
 
+    pub async fn purge_cache(&self, domain: &str) -> Vec<NodeReply<()>> {
+        let domain = Arc::new(domain.to_owned());
+        self.on_every_node(move |client, node| {
+            let domain = Arc::clone(&domain);
+            async move { client.purge_cache(&node, &domain).await }
+        })
+        .await
+    }
+
     pub async fn flush_preset(&self, preset: BanPreset) -> Vec<NodeReply<FlushReply>> {
         self.on_every_node(
             move |client, node| async move { client.flush_preset(&node, preset).await },

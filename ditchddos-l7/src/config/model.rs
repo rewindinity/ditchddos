@@ -59,6 +59,7 @@ pub struct DitchConfig {
     pub global_cache_max_bytes: u64,
     pub telemetry: TelemetryConfig,
     pub cluster: ClusterConfig,
+    pub panel: PanelConfig,
     pub xdp: XdpConfig,
     /// Added to the built-in JA4 list for every domain, so new tool versions need no release.
     pub ja4_tool_fingerprints: Vec<String>,
@@ -88,6 +89,7 @@ impl DitchConfig {
             database_config_url: local.database_config_url.clone(),
             node_id: local.node_id.clone(),
             cluster: local.cluster.clone(),
+            panel: local.panel.clone(),
             listeners: ListenerConfig {
                 http_bind: local.listeners.http_bind.clone(),
                 https_bind: local.listeners.https_bind.clone(),
@@ -132,6 +134,7 @@ impl Default for DitchConfig {
             global_cache_max_bytes: 1024 * 1024 * 1024, // 1 GiB
             telemetry: TelemetryConfig::default(),
             cluster: ClusterConfig::default(),
+            panel: PanelConfig::default(),
             xdp: XdpConfig::default(),
             ja4_tool_fingerprints: Vec::new(),
             domains: Vec::new(),
@@ -644,6 +647,33 @@ impl Default for TelemetryConfig {
     }
 }
 
+/// Anything but a loopback `listeners.panel_bind` requires `tls`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PanelConfig {
+    /// Generated on first start, when the password is written to `panel-initial-password`.
+    pub password_hash: Option<String>,
+    pub session_ttl_secs: u64,
+    pub tls: Option<PanelTlsConfig>,
+}
+
+impl Default for PanelConfig {
+    fn default() -> Self {
+        Self {
+            password_hash: None,
+            session_ttl_secs: 12 * 3600,
+            tls: None,
+        }
+    }
+}
+
+/// Relative paths resolve against the base directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PanelTlsConfig {
+    pub cert_path: PathBuf,
+    pub key_path: PathBuf,
+}
+
 pub const MIN_CLUSTER_API_KEY_BYTES: usize = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -830,6 +860,10 @@ mod tests {
                 api_key: Some("worker-key".to_string()),
                 ..ClusterConfig::default()
             },
+            panel: PanelConfig {
+                password_hash: Some("worker-hash".to_string()),
+                ..PanelConfig::default()
+            },
             xdp: XdpConfig {
                 bpf_pin_dir: PathBuf::from("/custom/bpf"),
                 ..XdpConfig::default()
@@ -850,6 +884,10 @@ mod tests {
                 worker_nodes: vec!["https://10.0.0.1:9443".to_string()],
                 ..ClusterConfig::default()
             },
+            panel: PanelConfig {
+                password_hash: Some("panel-hash".to_string()),
+                ..PanelConfig::default()
+            },
             xdp: XdpConfig {
                 preset_geoblock: true,
                 ..XdpConfig::default()
@@ -862,6 +900,7 @@ mod tests {
         assert_eq!(merged.node_id, "edge-1");
         assert_eq!(merged.database_config_url, local.database_config_url);
         assert_eq!(merged.cluster, local.cluster);
+        assert_eq!(merged.panel, local.panel);
         assert_eq!(merged.listeners.http_bind, "10.0.0.1:80");
         assert_eq!(merged.xdp.bpf_pin_dir, PathBuf::from("/custom/bpf"));
 
@@ -878,14 +917,19 @@ mod tests {
                 api_key: Some("panel-key".to_string()),
                 ..ClusterConfig::default()
             },
+            panel: PanelConfig {
+                password_hash: Some("panel-hash".to_string()),
+                ..PanelConfig::default()
+            },
             ..DitchConfig::default()
         };
 
         let shared = panel.for_node(&DitchConfig::default());
         let json = serde_json::to_string(&shared).expect("json");
 
-        assert!(!json.contains("password"));
+        assert!(!json.contains("user:password"));
         assert!(!json.contains("panel-key"));
+        assert!(!json.contains("panel-hash"));
     }
 
     #[test]

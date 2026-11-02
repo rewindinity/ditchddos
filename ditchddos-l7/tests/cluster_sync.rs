@@ -13,7 +13,7 @@ use ditchddos_l7::layout::DirectoryLayout;
 use ditchddos_l7::server::L7Server;
 use ditchddos_l7::tls::ring_crypto_provider;
 use ditchddos_l7::waf::{BanPreset, BanRequest, BanSink, WafEngine};
-use ditchddos_l7::xdp::BanTable;
+use ditchddos_l7::xdp::{BanTable, XdpControl};
 use http::header::{AUTHORIZATION, CONTENT_LENGTH, HOST, USER_AGENT};
 use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Empty, Full};
@@ -116,6 +116,7 @@ impl Worker {
             error_pages,
             certs: Arc::clone(server.cert_registry()),
             acme: None,
+            cache: server.response_cache().clone(),
             xdp: Arc::new(bans.clone()),
             xdp_active: false,
         })
@@ -219,6 +220,7 @@ impl Panel {
         let www = tmp.path().join("www");
         fs::create_dir_all(&www).expect("www");
         fs::write(www.join("index.html"), "hello from the panel").expect("page");
+        fs::write(www.join("app.css"), "body { color: #123 }").expect("stylesheet");
 
         let engine = ConfigEngine::load_or_init_local(layout.config_file()).expect("config");
         engine
@@ -651,6 +653,7 @@ async fn a_node_that_was_down_catches_up_and_does_not_hold_back_the_others() {
         error_pages: ErrorPages::new(late.layout.templates_errors_dir()),
         certs: Arc::clone(late.server.cert_registry()),
         acme: None,
+        cache: late.server.response_cache().clone(),
         xdp: Arc::new(late.bans.clone()),
         xdp_active: false,
     };
@@ -948,6 +951,7 @@ fn start_context(
         error_pages: ErrorPages::new(layout.templates_errors_dir()),
         certs: Arc::default(),
         acme: None,
+        cache: ditchddos_l7::ResponseCache::new(1024 * 1024),
         xdp: Arc::new(BanTable::default()),
         xdp_active: false,
     }
@@ -1446,6 +1450,24 @@ async fn a_node_that_is_down_fails_alone() {
 }
 
 #[tokio::test]
+async fn a_cache_purge_reaches_every_node() {
+    let worker = Worker::start("edge-1").await;
+    let panel = Panel::new(&[&worker]);
+    panel.sync().await;
+    let (code, _) = worker.get(SITE, "/app.css").await;
+    assert_eq!(code, StatusCode::OK);
+    let cache = worker.server.response_cache();
+    cache.run_pending_tasks();
+    assert_eq!(cache.entry_count(), 1);
+
+    let replies = panel.manager.purge_cache(SITE).await;
+
+    assert!(replies[0].result.is_ok(), "{replies:?}");
+    cache.run_pending_tasks();
+    assert_eq!(cache.entry_count(), 0);
+}
+
+#[tokio::test]
 async fn bad_ban_requests_are_refused() {
     let worker = Worker::start("edge-1").await;
 
@@ -1504,4 +1526,127 @@ async fn stopping_the_api_closes_its_port() {
     api.shutdown().await;
 
     assert!(TcpStream::connect(addr).await.is_err());
+}
+
+async fn panel_call(
+    addr: SocketAddr,
+    method: Method,
+    path: &str,
+    cookie: &str,
+    body: Vec<u8>,
+) -> (StatusCode, Option<String>, Bytes) {
+    let stream = TcpStream::connect(addr).await.expect("connect");
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .expect("handshake");
+    tokio::spawn(connection);
+
+    let req = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(HOST, "panel")
+        .header("x-ditch-panel", "1")
+        .header(http::header::COOKIE, cookie)
+        .body(Full::new(Bytes::from(body)))
+        .expect("request");
+    let (parts, body) = sender.send_request(req).await.expect("send").into_parts();
+    let cookie = parts
+        .headers
+        .get(http::header::SET_COOKIE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .map(str::to_string);
+    (
+        parts.status,
+        cookie,
+        body.collect().await.expect("body").to_bytes(),
+    )
+}
+
+#[tokio::test]
+async fn the_panel_drives_a_worker_it_does_not_run_on() {
+    let worker = Worker::start("edge-1").await;
+    banned(&worker, "192.0.2.1", BanPreset::RateLimit);
+    let panel = Panel::new(&[&worker]);
+    panel.edit(|config| config.listeners.panel_bind = "127.0.0.1:0".to_string());
+    let sync = panel.manager.spawn();
+
+    let ip_sets = IpSetManager::load_from_layout(&panel.layout)
+        .await
+        .expect("sets");
+    let server = ditchddos_l7::PanelServer::start(ditchddos_l7::PanelContext {
+        engine: panel.engine.clone(),
+        layout: panel.layout.clone(),
+        ip_sets,
+        manager: panel.manager.clone(),
+        mode: ditchddos_l7::OperatingMode::PanelOnly,
+        local: None,
+    })
+    .await
+    .expect("panel");
+    let addr = server.local_addr();
+
+    let password =
+        fs::read_to_string(panel.tmp.path().join("panel-initial-password")).expect("password");
+    let login = serde_json::json!({ "password": password.trim() })
+        .to_string()
+        .into_bytes();
+    let (status, cookie, _) = panel_call(addr, Method::POST, "/api/login", "", login).await;
+    assert_eq!(status, StatusCode::OK);
+    let cookie = cookie.expect("cookie");
+
+    let new_domain = serde_json::json!({ "domain": {
+        "domain": "added.example.com",
+        "mode": { "type": "proxy", "backend_url": "http://127.0.0.1:9" },
+    }});
+    let (status, _, _) = panel_call(
+        addr,
+        Method::POST,
+        "/api/domains",
+        &cookie,
+        new_domain.to_string().into_bytes(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    eventually("the new domain reached the worker", async || {
+        worker
+            .engine
+            .load()
+            .domains
+            .iter()
+            .any(|domain| domain.domain == "added.example.com")
+    })
+    .await;
+
+    let (_, _, overview) =
+        panel_call(addr, Method::GET, "/api/overview", &cookie, Vec::new()).await;
+    let overview: serde_json::Value = serde_json::from_slice(&overview).expect("json");
+    assert_eq!(overview["local_node"], serde_json::Value::Null);
+    assert_eq!(overview["xdp"]["banned"], 1);
+
+    let (status, _, _) = panel_call(
+        addr,
+        Method::DELETE,
+        "/api/bans/192.0.2.1",
+        &cookie,
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(worker.bans.bans(10).total, 0);
+
+    let (status, _, purged) = panel_call(
+        addr,
+        Method::POST,
+        &format!("/api/domains/{SITE}/purge"),
+        &cookie,
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let purged: serde_json::Value = serde_json::from_slice(&purged).expect("json");
+    assert_eq!(purged[0]["error"], serde_json::Value::Null);
+
+    server.shutdown().await;
+    sync.shutdown().await;
 }

@@ -254,8 +254,17 @@ fn collect_names(
     Ok(())
 }
 
-/// The temporary name is hidden, so that a reload never mistakes it for a list.
+/// Only the owner can read the result, which is what a private key or a password needs.
+pub(crate) fn atomic_write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_then_rename(path, bytes, true)
+}
+
 fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_then_rename(path, bytes, false)
+}
+
+/// The temporary name is hidden, so that a reload never mistakes it for a list.
+fn write_then_rename(path: &Path, bytes: &[u8], private: bool) -> io::Result<()> {
     let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     fs::create_dir_all(parent)?;
 
@@ -265,11 +274,17 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     tmp_name.push(".tmp");
     let tmp_path = parent.join(tmp_name);
 
-    let mut tmp = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&tmp_path)?;
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+
+    let mut tmp = options.open(&tmp_path)?;
     tmp.write_all(bytes)?;
     tmp.sync_all()?;
     drop(tmp);

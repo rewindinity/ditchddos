@@ -1,5 +1,5 @@
 mod client;
-mod files;
+pub(crate) mod files;
 mod manager;
 mod tls;
 mod wire;
@@ -11,11 +11,11 @@ use thiserror::Error;
 
 pub use files::{FileKind, SyncedFileError, SyncedFiles};
 pub use manager::{ClusterManager, ClusterService, NodeReply, NodeStatus};
+pub(crate) use wire::sha256_hex;
 pub use wire::{
-    ConfigReply, ErrorReply, FileDigest, FlushReply, NodeState, UnbanReply, config_fingerprint,
-    shared_config,
+    ConfigReply, FileDigest, FlushReply, NodeState, UnbanReply, config_fingerprint, shared_config,
 };
-pub use worker::{WorkerApi, WorkerApiContext};
+pub use worker::{NodeRefresh, WorkerApi, WorkerApiContext};
 
 #[derive(Debug, Error)]
 pub enum ClusterError {

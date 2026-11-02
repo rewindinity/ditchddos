@@ -14,7 +14,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// time out and roll back on every attempt, and the table would then grow without limit.
 const RETENTION_CHUNK_ROWS: i64 = 50_000;
 
-const SCHEMA: &str = r#"
+pub(crate) const SCHEMA: &str = r#"
     CREATE TABLE IF NOT EXISTS stats_overall (
         node_id TEXT NOT NULL,
         domain TEXT NOT NULL,

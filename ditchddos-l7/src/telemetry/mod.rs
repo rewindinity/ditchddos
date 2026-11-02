@@ -22,6 +22,7 @@ pub use event::RequestProbe;
 pub use store::{PostgresTelemetryStore, RetentionCutoffs, TelemetryStore, TelemetryStoreError};
 
 pub(crate) use event::ByteMeter;
+pub(crate) use store::SCHEMA;
 
 use event::TelemetryEvent;
 use worker::Pipeline;

@@ -8,6 +8,7 @@ pub mod error_pages;
 pub mod ipset;
 pub mod layout;
 pub mod optimization;
+pub mod panel;
 pub mod proxy;
 pub mod server;
 pub mod static_host;
@@ -26,7 +27,7 @@ pub use challenge::{
 };
 pub use cli::{CliArgs, OperatingMode};
 pub use cluster::{
-    ClusterError, ClusterManager, ClusterService, NodeReply, NodeStatus, WorkerApi,
+    ClusterError, ClusterManager, ClusterService, NodeRefresh, NodeReply, NodeStatus, WorkerApi,
     WorkerApiContext,
 };
 pub use config::{ConfigEngine, ConfigError, DitchConfig};
@@ -40,6 +41,7 @@ pub use optimization::{
     CacheKey, CacheVariant, CachedResponse, ResponseCache, X_CACHE, client_accepts_gzip,
     is_compressible_content_type,
 };
+pub use panel::{LocalNode, PanelContext, PanelError, PanelServer};
 pub use proxy::{
     ActiveWsGuard, ActiveWsTracker, BackendOrigin, BackendPool, BackendScheme, ProxyError,
     ReverseProxy, ReverseProxyBuilder, WebSocketFrameViolation, WsFrameInspector,

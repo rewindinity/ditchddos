@@ -1,0 +1,428 @@
+// Runs against a real server: `DITCHDDOS_TEST_POSTGRES_URL=postgres://... cargo test --test
+// panel_postgres -- --ignored`. Every test works in its own schema, which it then drops.
+
+use bytes::Bytes;
+use ditchddos_l7::cluster::ClusterManager;
+use ditchddos_l7::config::{ConfigEngine, DitchConfig, TelemetryConfig, TelemetryMode, WafAction};
+use ditchddos_l7::ipset::IpSetManager;
+use ditchddos_l7::layout::DirectoryLayout;
+use ditchddos_l7::telemetry::{
+    Counters, LogRecord, OverallRow, PostgresTelemetryStore, TelemetryStore,
+};
+use ditchddos_l7::{OperatingMode, PanelContext, PanelServer};
+use http::header::{COOKIE, HOST, SET_COOKIE};
+use http::{Method, Request, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper_util::rt::TokioIo;
+use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+use serde_json::{Value, json};
+use std::fs;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
+use tempfile::TempDir;
+use tokio::net::TcpStream;
+use tokio_postgres::{Client, NoTls};
+
+static NEXT_SCHEMA: AtomicU64 = AtomicU64::new(0);
+
+async fn connect(url: &str) -> Client {
+    let (client, connection) = tokio_postgres::connect(url, NoTls).await.expect("connect");
+    tokio::spawn(connection);
+    client
+}
+
+struct Rig {
+    _tmp: TempDir,
+    server: PanelServer,
+    addr: SocketAddr,
+    url: String,
+    schema: String,
+    admin: Client,
+    cookie: String,
+}
+
+async fn call(
+    addr: SocketAddr,
+    method: Method,
+    path: &str,
+    cookie: &str,
+    body: Vec<u8>,
+) -> (StatusCode, Option<String>, Bytes) {
+    let stream = TcpStream::connect(addr).await.expect("connect");
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .expect("handshake");
+    tokio::spawn(connection);
+
+    let req = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(HOST, "panel")
+        .header("x-ditch-panel", "1")
+        .header(COOKIE, cookie)
+        .body(Full::new(Bytes::from(body)))
+        .expect("request");
+    let (parts, body) = sender.send_request(req).await.expect("send").into_parts();
+    let cookie = parts
+        .headers
+        .get(SET_COOKIE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .map(str::to_string);
+    (
+        parts.status,
+        cookie,
+        body.collect().await.expect("body").to_bytes(),
+    )
+}
+
+impl Rig {
+    async fn start() -> Self {
+        let server_url =
+            std::env::var("DITCHDDOS_TEST_POSTGRES_URL").expect("set DITCHDDOS_TEST_POSTGRES_URL");
+        let schema = format!(
+            "panel_test_{}_{}",
+            std::process::id(),
+            NEXT_SCHEMA.fetch_add(1, Ordering::SeqCst)
+        );
+        let admin = connect(&server_url).await;
+        admin
+            .batch_execute(&format!("CREATE SCHEMA {schema}"))
+            .await
+            .expect("schema");
+        let url = format!("{server_url}?options=-csearch_path%3D{schema}");
+
+        let tmp = TempDir::new().expect("tempdir");
+        let layout = DirectoryLayout::new(tmp.path());
+        layout.ensure_directories().expect("directories");
+        let engine = ConfigEngine::load_or_init_local(layout.config_file()).expect("config");
+        let mut config = DitchConfig {
+            telemetry: TelemetryConfig {
+                mode: TelemetryMode::Full,
+                postgres_url: Some(url.clone()),
+                ..TelemetryConfig::default()
+            },
+            ..DitchConfig::default()
+        };
+        config.listeners.panel_bind = "127.0.0.1:0".to_string();
+        engine.save_local(config).expect("save");
+
+        let ip_sets = IpSetManager::load_from_layout(&layout).await.expect("sets");
+        let server = PanelServer::start(PanelContext {
+            manager: ClusterManager::new(engine.clone(), layout.clone()),
+            engine,
+            layout,
+            ip_sets,
+            mode: OperatingMode::PanelOnly,
+            local: None,
+        })
+        .await
+        .expect("panel");
+        let addr = server.local_addr();
+
+        let password =
+            fs::read_to_string(tmp.path().join("panel-initial-password")).expect("password");
+        let login = json!({ "password": password.trim() })
+            .to_string()
+            .into_bytes();
+        let (status, cookie, _) = call(addr, Method::POST, "/api/login", "", login).await;
+        assert_eq!(status, StatusCode::OK);
+
+        Self {
+            _tmp: tmp,
+            server,
+            addr,
+            url,
+            schema,
+            admin,
+            cookie: cookie.expect("session cookie"),
+        }
+    }
+
+    async fn get(&self, path: &str) -> (StatusCode, Value) {
+        let (status, _, body) = call(self.addr, Method::GET, path, &self.cookie, Vec::new()).await;
+        (status, serde_json::from_slice(&body).expect("json"))
+    }
+
+    async fn logs(&self, query: &str) -> Vec<Value> {
+        let (status, body) = self.get(&format!("/api/logs?{query}")).await;
+        assert_eq!(status, StatusCode::OK, "{query}: {body}");
+        body["rows"].as_array().expect("rows").clone()
+    }
+
+    async fn finish(self) {
+        self.server.shutdown().await;
+        self.admin
+            .batch_execute(&format!("DROP SCHEMA {} CASCADE", self.schema))
+            .await
+            .expect("drop schema");
+    }
+
+    fn store(&self) -> PostgresTelemetryStore {
+        PostgresTelemetryStore::open(&self.url, "edge-1").expect("store")
+    }
+}
+
+fn record(
+    ip: &str,
+    path: &str,
+    country: Option<&str>,
+    action: WafAction,
+    rule: Option<&str>,
+) -> LogRecord {
+    LogRecord {
+        timestamp: SystemTime::now(),
+        domain: "a.example.com".to_string(),
+        client_ip: ip.parse().expect("ip"),
+        country_code: country.map(str::to_string),
+        method: "GET".to_string(),
+        url_path: path.to_string(),
+        user_agent: Some("agent".to_string()),
+        ja4_hash: None,
+        action_taken: action,
+        matched_rule_id: rule.map(str::to_string),
+        status_code: 200,
+    }
+}
+
+fn encoded(raw: &str) -> String {
+    utf8_percent_encode(raw, NON_ALPHANUMERIC).to_string()
+}
+
+#[tokio::test]
+#[ignore = "needs DITCHDDOS_TEST_POSTGRES_URL"]
+async fn the_overview_reads_totals_and_rates_from_what_telemetry_stored() {
+    let rig = Rig::start().await;
+    let now = SystemTime::now();
+    let row = |domain: &str, age: u64, counters: Counters| OverallRow {
+        domain: domain.to_string(),
+        window_start: now - Duration::from_secs(age + 10),
+        window_end: now - Duration::from_secs(age),
+        counters,
+    };
+    let mut store = rig.store();
+    store
+        .save_overall(&[
+            row(
+                "a.example.com",
+                30,
+                Counters {
+                    total_requests: 100,
+                    pass_count: 70,
+                    drop_count: 10,
+                    fulldrop_count: 5,
+                    challenge_count: 15,
+                    bytes_transferred: 4096,
+                },
+            ),
+            row(
+                "b.example.com",
+                30,
+                Counters {
+                    total_requests: 10,
+                    pass_count: 10,
+                    ..Counters::default()
+                },
+            ),
+            row(
+                "a.example.com",
+                5 * 3600,
+                Counters {
+                    total_requests: 1000,
+                    pass_count: 1000,
+                    ..Counters::default()
+                },
+            ),
+        ])
+        .await
+        .expect("seed");
+
+    let (status, day) = rig.get("/api/overview?hours=24").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(day["telemetry"]["store"]["state"], "connected");
+    assert_eq!(day["summary"]["total"], 1110);
+    assert_eq!(day["summary"]["pass"], 1080);
+
+    let (_, hour) = rig.get("/api/overview?hours=1").await;
+    assert_eq!(hour["summary"]["total"], 110);
+    assert_eq!(hour["summary"]["drop"], 10);
+    assert_eq!(hour["summary"]["fulldrop"], 5);
+    assert_eq!(hour["summary"]["challenge"], 15);
+    assert_eq!(hour["summary"]["bytes"], 4096);
+
+    let series = hour["series"].as_array().expect("series");
+    let allowed: f64 = series
+        .iter()
+        .map(|point| point["allowed"].as_f64().expect("rate"))
+        .sum();
+    let blocked: f64 = series
+        .iter()
+        .map(|point| point["blocked"].as_f64().expect("rate"))
+        .sum();
+    assert!((allowed - 8.0).abs() < 1e-9, "{allowed}");
+    assert!((blocked - 3.0).abs() < 1e-9, "{blocked}");
+    rig.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "needs DITCHDDOS_TEST_POSTGRES_URL"]
+async fn a_database_that_never_received_telemetry_reads_as_empty() {
+    let rig = Rig::start().await;
+
+    let (status, overview) = rig.get("/api/overview").await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(overview["summary"]["total"], 0);
+    assert!(rig.logs("").await.is_empty());
+    rig.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "needs DITCHDDOS_TEST_POSTGRES_URL"]
+async fn each_log_filter_narrows_the_results() {
+    let rig = Rig::start().await;
+    rig.store()
+        .save_logs(&[
+            record(
+                "192.0.2.1",
+                "/index.html",
+                Some("PL"),
+                WafAction::Pass,
+                None,
+            ),
+            record(
+                "192.0.2.2",
+                "/Admin/users",
+                Some("DE"),
+                WafAction::Drop,
+                Some("ip-blacklist"),
+            ),
+            record(
+                "198.51.100.3",
+                "/admin",
+                None,
+                WafAction::FullDrop,
+                Some("bot:scanner"),
+            ),
+            record(
+                "2001:db8::9",
+                "/ipv6",
+                None,
+                WafAction::Challenge,
+                Some("geoip:CN"),
+            ),
+        ])
+        .await
+        .expect("seed");
+
+    for (query, expected) in [
+        ("", 4),
+        ("domain=a.example.com", 4),
+        ("domain=other.example.com", 0),
+        ("ip=192.0.2.1", 1),
+        ("ip=192.0.2.0%2F24", 2),
+        ("ip=2001%3Adb8%3A%3A%2F32", 1),
+        ("path=admin", 2),
+        ("path=ADMIN", 2),
+        ("country=pl", 1),
+        ("action=full-drop", 1),
+        ("action=pass", 1),
+        ("rule=bot%3Ascanner", 1),
+        ("path=admin&action=drop", 1),
+        ("path=admin&country=PL", 0),
+    ] {
+        assert_eq!(rig.logs(query).await.len(), expected, "{query}");
+    }
+    rig.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "needs DITCHDDOS_TEST_POSTGRES_URL"]
+async fn filters_cannot_change_the_query() {
+    let rig = Rig::start().await;
+    rig.store()
+        .save_logs(&[record(
+            "192.0.2.1",
+            "/index.html",
+            None,
+            WafAction::Pass,
+            None,
+        )])
+        .await
+        .expect("seed");
+
+    for attempt in [
+        "' OR '1'='1",
+        "'; DROP TABLE stats_full_logs; --",
+        "%",
+        "_",
+        "\\",
+    ] {
+        let value = encoded(attempt);
+        for key in ["domain", "path", "country", "action", "rule"] {
+            assert!(
+                rig.logs(&format!("{key}={value}")).await.is_empty(),
+                "{key}={attempt}"
+            );
+        }
+    }
+
+    assert_eq!(rig.logs("").await.len(), 1, "the table is still there");
+    rig.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "needs DITCHDDOS_TEST_POSTGRES_URL"]
+async fn logs_page_backwards_from_the_newest() {
+    let rig = Rig::start().await;
+    let rows: Vec<LogRecord> = (0..5)
+        .map(|index| {
+            record(
+                "192.0.2.1",
+                &format!("/{index}"),
+                None,
+                WafAction::Pass,
+                None,
+            )
+        })
+        .collect();
+    rig.store().save_logs(&rows).await.expect("seed");
+
+    let first = rig.logs("limit=2").await;
+    let paths: Vec<_> = first
+        .iter()
+        .map(|row| row["url_path"].as_str().expect("path"))
+        .collect();
+    assert_eq!(paths, ["/4", "/3"]);
+
+    let before = first[1]["id"].as_i64().expect("id");
+    let second = rig.logs(&format!("limit=2&before={before}")).await;
+    let paths: Vec<_> = second
+        .iter()
+        .map(|row| row["url_path"].as_str().expect("path"))
+        .collect();
+    assert_eq!(paths, ["/2", "/1"]);
+    rig.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "needs DITCHDDOS_TEST_POSTGRES_URL"]
+async fn a_huge_page_size_is_capped() {
+    let rig = Rig::start().await;
+    let rows: Vec<LogRecord> = (0..250)
+        .map(|index| {
+            record(
+                "192.0.2.1",
+                &format!("/{index}"),
+                None,
+                WafAction::Pass,
+                None,
+            )
+        })
+        .collect();
+    rig.store().save_logs(&rows).await.expect("seed");
+
+    assert_eq!(rig.logs("limit=100000").await.len(), 200);
+    rig.finish().await;
+}

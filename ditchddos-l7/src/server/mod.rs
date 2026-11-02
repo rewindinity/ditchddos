@@ -1,3 +1,4 @@
+pub(crate) mod admin;
 pub mod handler;
 pub mod metadata;
 mod quic;

@@ -1,0 +1,158 @@
+use ring::digest::{SHA256, digest};
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::sync::LazyLock;
+
+pub(super) struct Asset {
+    pub(super) bytes: &'static [u8],
+    pub(super) content_type: &'static str,
+    pub(super) etag: String,
+}
+
+macro_rules! assets {
+    ($($path:literal),+ $(,)?) => {
+        &[$(($path, include_bytes!(concat!("assets/", $path)) as &[u8])),+]
+    };
+}
+
+pub(super) const FILES: &[(&str, &[u8])] = assets![
+    "index.html",
+    "css/panel.css",
+    "js/api.js",
+    "js/charts.js",
+    "js/dom.js",
+    "js/format.js",
+    "js/main.js",
+    "js/ui.js",
+    "js/views/challenge.js",
+    "js/views/domains.js",
+    "js/views/firewall.js",
+    "js/views/ipsets.js",
+    "js/views/logs.js",
+    "js/views/overview.js",
+    "js/views/picker.js",
+    "js/views/waf.js",
+    "vendor/boxicons.min.css",
+    "vendor/boxicons.woff2",
+    "vendor/atkinson-next.woff2",
+    "vendor/atkinson-mono.woff2",
+];
+
+fn content_type(path: &str) -> &'static str {
+    match path.rsplit_once('.').map(|split| split.1) {
+        Some("html") => "text/html; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("js") => "text/javascript; charset=utf-8",
+        _ => "font/woff2",
+    }
+}
+
+static ASSETS: LazyLock<HashMap<&'static str, Asset>> = LazyLock::new(|| {
+    FILES
+        .iter()
+        .map(|(path, bytes)| {
+            let mut etag = String::from("\"");
+            for byte in &digest(&SHA256, bytes).as_ref()[..12] {
+                let _ = write!(etag, "{byte:02x}");
+            }
+            etag.push('"');
+            (
+                *path,
+                Asset {
+                    bytes,
+                    content_type: content_type(path),
+                    etag,
+                },
+            )
+        })
+        .collect()
+});
+
+pub(super) fn find(path: &str) -> Option<&'static Asset> {
+    ASSETS.get(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn imports_of(source: &str) -> Vec<&str> {
+        source
+            .lines()
+            .filter_map(|line| line.split_once(" from \"").or(line.split_once("import \"")))
+            .filter_map(|(_, rest)| rest.split('"').next())
+            .collect()
+    }
+
+    fn resolve(from: &str, target: &str) -> String {
+        let mut parts: Vec<&str> = from
+            .rsplit_once('/')
+            .map_or("", |split| split.0)
+            .split('/')
+            .collect();
+        for segment in target.split('/') {
+            match segment {
+                "." => {}
+                ".." => {
+                    parts.pop();
+                }
+                other => parts.push(other),
+            }
+        }
+        parts.join("/")
+    }
+
+    #[test]
+    fn every_module_import_resolves_to_an_embedded_file() {
+        let modules = FILES.iter().filter(|(path, _)| path.ends_with(".js"));
+
+        for (path, bytes) in modules {
+            let source = std::str::from_utf8(bytes).expect("utf8");
+            for target in imports_of(source) {
+                let resolved = resolve(path, target);
+                assert!(find(&resolved).is_some(), "{path} imports {target}");
+            }
+        }
+    }
+
+    #[test]
+    fn no_module_ever_builds_html_from_strings() {
+        for (path, bytes) in FILES.iter().filter(|(path, _)| path.ends_with(".js")) {
+            let source = std::str::from_utf8(bytes).expect("utf8");
+            for forbidden in [
+                "innerHTML",
+                "outerHTML",
+                "insertAdjacentHTML",
+                "document.write",
+            ] {
+                assert!(!source.contains(forbidden), "{path} uses {forbidden}");
+            }
+        }
+    }
+
+    #[test]
+    fn stylesheets_load_nothing_from_other_origins() {
+        for (path, bytes) in FILES.iter().filter(|(path, _)| path.ends_with(".css")) {
+            let source = std::str::from_utf8(bytes).expect("utf8");
+            assert!(!source.contains("http://"), "{path}");
+            assert!(!source.contains("https://"), "{path}");
+        }
+    }
+
+    #[test]
+    fn types_follow_the_extension() {
+        assert_eq!(content_type("index.html"), "text/html; charset=utf-8");
+        assert_eq!(content_type("js/main.js"), "text/javascript; charset=utf-8");
+        assert_eq!(content_type("css/panel.css"), "text/css; charset=utf-8");
+        assert_eq!(content_type("vendor/boxicons.woff2"), "font/woff2");
+    }
+
+    #[test]
+    fn identical_builds_get_identical_etags() {
+        let asset = find("index.html").expect("index");
+
+        assert_eq!(asset.etag.len(), 26);
+        assert!(find("index.htm").is_none());
+        assert!(find("../Cargo.toml").is_none());
+    }
+}

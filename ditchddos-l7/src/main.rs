@@ -1,8 +1,10 @@
 use anyhow::{Context, Result};
 use clap::Parser;
 use ditchddos_l7::{
-    CliArgs, ClusterManager, L7Server, OperatingMode, RuntimeContext, WorkerApi, WorkerApiContext,
+    CliArgs, ClusterManager, L7Server, LocalNode, NodeRefresh, OperatingMode, PanelContext,
+    PanelServer, RuntimeContext, WorkerApi, WorkerApiContext,
 };
+use std::sync::Arc;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
@@ -36,7 +38,7 @@ async fn main() -> Result<()> {
     let cluster_sync = manager.as_ref().map(ClusterManager::spawn);
 
     #[cfg(unix)]
-    spawn_reload_on_sighup(&runtime, manager);
+    spawn_reload_on_sighup(&runtime, manager.clone());
 
     if runtime.mode.runs_waf() {
         let server = L7Server::from_runtime(&runtime)
@@ -52,16 +54,43 @@ async fn main() -> Result<()> {
         } else {
             None
         };
+        let panel = match &manager {
+            Some(manager) => {
+                let local = LocalNode {
+                    xdp: Arc::new(runtime.bans.clone()),
+                    cache: server.response_cache().clone(),
+                    refresh: NodeRefresh {
+                        layout: runtime.layout.clone(),
+                        certs: Arc::clone(server.cert_registry()),
+                        acme: server.acme_manager().cloned(),
+                        error_pages: runtime.error_pages.clone(),
+                    },
+                    xdp_active: runtime.xdp_active,
+                };
+                Some(start_panel(&runtime, manager.clone(), Some(local)).await?)
+            }
+            None => None,
+        };
 
         wait_for_shutdown_signal().await;
         info!("Shutdown signal received; draining DitchDDoS L7 listeners");
+        if let Some(panel) = panel {
+            panel.shutdown().await;
+        }
         if let Some(worker_api) = worker_api {
             worker_api.shutdown().await;
         }
         server.shutdown().await;
     } else {
         info!("Running in --panel-only mode; L7 WAF/Proxy listeners disabled");
+        let panel = match &manager {
+            Some(manager) => Some(start_panel(&runtime, manager.clone(), None).await?),
+            None => None,
+        };
         wait_for_shutdown_signal().await;
+        if let Some(panel) = panel {
+            panel.shutdown().await;
+        }
     }
 
     if let Some(cluster_sync) = cluster_sync {
@@ -69,6 +98,23 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+async fn start_panel(
+    runtime: &RuntimeContext,
+    manager: ClusterManager,
+    local: Option<LocalNode>,
+) -> Result<PanelServer> {
+    PanelServer::start(PanelContext {
+        engine: runtime.config_engine.clone(),
+        layout: runtime.layout.clone(),
+        ip_sets: runtime.ip_sets.clone(),
+        manager,
+        mode: runtime.mode,
+        local,
+    })
+    .await
+    .context("failed to start the management panel")
 }
 
 /// Stopgap reload trigger for `.cidr` files and custom error pages until the Panel/API exists. The

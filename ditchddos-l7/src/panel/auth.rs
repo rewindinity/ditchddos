@@ -1,0 +1,319 @@
+use dashmap::DashMap;
+use ring::digest::{SHA256, digest};
+use ring::pbkdf2;
+use ring::rand::{SecureRandom, SystemRandom};
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::net::IpAddr;
+use std::num::NonZeroU32;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+/// OWASP's figure for PBKDF2-HMAC-SHA256.
+const PBKDF2_ITERATIONS: u32 = 600_000;
+const SALT_BYTES: usize = 16;
+const HASH_BYTES: usize = 32;
+
+pub(super) const MIN_PASSWORD_CHARS: usize = 12;
+pub(super) const SESSION_COOKIE: &str = "ditch_panel";
+
+/// Evicting the oldest keeps a stolen password from growing this without limit.
+const MAX_SESSIONS: usize = 64;
+const THROTTLE_WINDOW: Duration = Duration::from_secs(60);
+const MAX_FAILED_LOGINS: u32 = 5;
+const MAX_THROTTLED_ADDRESSES: usize = 4096;
+
+fn to_hex(bytes: &[u8]) -> String {
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+fn from_hex(hex: &str) -> Option<Vec<u8>> {
+    if !hex.len().is_multiple_of(2) || !hex.is_ascii() {
+        return None;
+    }
+    (0..hex.len())
+        .step_by(2)
+        .map(|index| u8::from_str_radix(&hex[index..index + 2], 16).ok())
+        .collect()
+}
+
+pub(super) fn random_hex(bytes: usize) -> Option<String> {
+    let mut buffer = vec![0u8; bytes];
+    SystemRandom::new().fill(&mut buffer).ok()?;
+    Some(to_hex(&buffer))
+}
+
+/// Takes around 100 ms on purpose, so it belongs off the async runtime.
+pub(super) fn hash_password(password: &str) -> Option<String> {
+    let iterations = NonZeroU32::new(PBKDF2_ITERATIONS)?;
+    let mut salt = [0u8; SALT_BYTES];
+    SystemRandom::new().fill(&mut salt).ok()?;
+
+    let mut hash = [0u8; HASH_BYTES];
+    pbkdf2::derive(
+        pbkdf2::PBKDF2_HMAC_SHA256,
+        iterations,
+        &salt,
+        password.as_bytes(),
+        &mut hash,
+    );
+    Some(format!(
+        "pbkdf2-sha256${iterations}${}${}",
+        to_hex(&salt),
+        to_hex(&hash)
+    ))
+}
+
+pub(super) fn verify_password(stored: &str, password: &str) -> bool {
+    let mut parts = stored.split('$');
+    let (Some("pbkdf2-sha256"), Some(iterations), Some(salt), Some(hash), None) = (
+        parts.next(),
+        parts.next().and_then(|raw| raw.parse().ok()),
+        parts.next().and_then(from_hex),
+        parts.next().and_then(from_hex),
+        parts.next(),
+    ) else {
+        return false;
+    };
+
+    pbkdf2::verify(
+        pbkdf2::PBKDF2_HMAC_SHA256,
+        iterations,
+        &salt,
+        password.as_bytes(),
+        &hash,
+    )
+    .is_ok()
+}
+
+/// Only digests are kept, so a memory dump holds no usable cookie. A restart signs everyone out,
+/// which is a fair price for logout taking effect at once.
+#[derive(Default)]
+pub(super) struct Sessions {
+    expiries: Mutex<HashMap<Vec<u8>, Instant>>,
+}
+
+fn token_digest(token: &str) -> Vec<u8> {
+    digest(&SHA256, token.as_bytes()).as_ref().to_vec()
+}
+
+impl Sessions {
+    pub(super) fn create(&self, ttl: Duration) -> Option<String> {
+        let token = random_hex(32)?;
+        let now = Instant::now();
+
+        let mut expiries = self.expiries.lock().expect("session lock");
+        expiries.retain(|_, expiry| *expiry > now);
+        if expiries.len() >= MAX_SESSIONS
+            && let Some(oldest) = expiries
+                .iter()
+                .min_by_key(|(_, expiry)| **expiry)
+                .map(|(key, _)| key.clone())
+        {
+            expiries.remove(&oldest);
+        }
+        expiries.insert(token_digest(&token), now + ttl);
+        Some(token)
+    }
+
+    pub(super) fn is_valid(&self, token: &str) -> bool {
+        let expiries = self.expiries.lock().expect("session lock");
+        expiries
+            .get(&token_digest(token))
+            .is_some_and(|expiry| *expiry > Instant::now())
+    }
+
+    pub(super) fn end(&self, token: &str) {
+        let mut expiries = self.expiries.lock().expect("session lock");
+        expiries.remove(&token_digest(token));
+    }
+
+    pub(super) fn end_all(&self) {
+        self.expiries.lock().expect("session lock").clear();
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Failures {
+    count: u32,
+    window_start: Instant,
+}
+
+#[derive(Default)]
+pub(super) struct LoginThrottle {
+    failures: DashMap<IpAddr, Failures>,
+}
+
+impl LoginThrottle {
+    pub(super) fn is_blocked(&self, client: IpAddr, now: Instant) -> bool {
+        self.failures.get(&client).is_some_and(|failures| {
+            now.duration_since(failures.window_start) < THROTTLE_WINDOW
+                && failures.count >= MAX_FAILED_LOGINS
+        })
+    }
+
+    pub(super) fn record_failure(&self, client: IpAddr, now: Instant) {
+        if self.failures.len() >= MAX_THROTTLED_ADDRESSES {
+            self.failures
+                .retain(|_, failures| now.duration_since(failures.window_start) < THROTTLE_WINDOW);
+        }
+        if self.failures.len() >= MAX_THROTTLED_ADDRESSES {
+            return;
+        }
+
+        let mut failures = self.failures.entry(client).or_insert(Failures {
+            count: 0,
+            window_start: now,
+        });
+        if now.duration_since(failures.window_start) >= THROTTLE_WINDOW {
+            *failures = Failures {
+                count: 0,
+                window_start: now,
+            };
+        }
+        failures.count += 1;
+    }
+
+    pub(super) fn clear(&self, client: IpAddr) {
+        self.failures.remove(&client);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TTL: Duration = Duration::from_secs(60);
+
+    #[test]
+    fn a_password_verifies_against_its_own_hash_only() {
+        let stored = hash_password("correct horse").expect("hash");
+
+        assert!(verify_password(&stored, "correct horse"));
+        assert!(!verify_password(&stored, "correct horsf"));
+        assert!(!verify_password(&stored, ""));
+    }
+
+    #[test]
+    fn hashes_are_salted() {
+        assert_ne!(
+            hash_password("same").expect("first"),
+            hash_password("same").expect("second")
+        );
+    }
+
+    #[test]
+    fn malformed_hashes_verify_nothing() {
+        for stored in [
+            "",
+            "plaintext",
+            "pbkdf2-sha256$1000$zz$zz",
+            "pbkdf2-sha256$0$00$00",
+            "pbkdf2-sha256$abc$00$00",
+            "md5$1000$00$00",
+            "pbkdf2-sha256$1000$00$00$extra",
+        ] {
+            assert!(!verify_password(stored, ""), "{stored:?}");
+        }
+    }
+
+    #[test]
+    fn sessions_last_until_they_are_ended() {
+        let sessions = Sessions::default();
+        let token = sessions.create(TTL).expect("token");
+
+        assert!(sessions.is_valid(&token));
+        assert!(!sessions.is_valid("forged"));
+
+        sessions.end(&token);
+        assert!(!sessions.is_valid(&token));
+    }
+
+    #[test]
+    fn expired_sessions_are_refused() {
+        let sessions = Sessions::default();
+        let token = sessions.create(Duration::ZERO).expect("token");
+
+        assert!(!sessions.is_valid(&token));
+    }
+
+    #[test]
+    fn ending_all_sessions_signs_everyone_out() {
+        let sessions = Sessions::default();
+        let (first, second) = (
+            sessions.create(TTL).expect("first"),
+            sessions.create(TTL).expect("second"),
+        );
+
+        sessions.end_all();
+
+        assert!(!sessions.is_valid(&first));
+        assert!(!sessions.is_valid(&second));
+    }
+
+    #[test]
+    fn the_session_table_stays_bounded() {
+        let sessions = Sessions::default();
+
+        for offset in 0..(MAX_SESSIONS as u64 * 2) {
+            sessions
+                .create(TTL + Duration::from_secs(offset))
+                .expect("token");
+        }
+
+        let held = sessions.expiries.lock().expect("lock").len();
+        assert_eq!(held, MAX_SESSIONS);
+    }
+
+    #[test]
+    fn repeated_failures_block_one_address_for_a_while() {
+        let throttle = LoginThrottle::default();
+        let (client, other) = (
+            "192.0.2.1".parse().expect("ip"),
+            "192.0.2.2".parse().expect("ip"),
+        );
+        let now = Instant::now();
+
+        for _ in 0..MAX_FAILED_LOGINS - 1 {
+            throttle.record_failure(client, now);
+        }
+        assert!(!throttle.is_blocked(client, now));
+
+        throttle.record_failure(client, now);
+        assert!(throttle.is_blocked(client, now));
+        assert!(!throttle.is_blocked(other, now));
+        assert!(!throttle.is_blocked(client, now + THROTTLE_WINDOW));
+    }
+
+    #[test]
+    fn a_successful_login_clears_the_count() {
+        let throttle = LoginThrottle::default();
+        let client = "192.0.2.1".parse().expect("ip");
+        let now = Instant::now();
+        for _ in 0..MAX_FAILED_LOGINS {
+            throttle.record_failure(client, now);
+        }
+
+        throttle.clear(client);
+
+        assert!(!throttle.is_blocked(client, now));
+    }
+
+    #[test]
+    fn a_new_window_starts_from_zero() {
+        let throttle = LoginThrottle::default();
+        let client = "192.0.2.1".parse().expect("ip");
+        let now = Instant::now();
+        for _ in 0..MAX_FAILED_LOGINS {
+            throttle.record_failure(client, now);
+        }
+
+        throttle.record_failure(client, now + THROTTLE_WINDOW);
+
+        assert!(!throttle.is_blocked(client, now + THROTTLE_WINDOW));
+    }
+}
