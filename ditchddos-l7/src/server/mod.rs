@@ -10,6 +10,7 @@ use crate::error_pages::ErrorPages;
 use crate::ipset::IpSetManager;
 use crate::optimization::ResponseCache;
 use crate::proxy::ReverseProxy;
+use crate::telemetry::{Telemetry, TelemetryService};
 use crate::tls::{AcmeChallengeStore, AcmeManager, CertRegistry, TlsError, TlsPolicyMatrix};
 use crate::waf::{WafConfigError, WafEngine};
 use std::net::SocketAddr;
@@ -70,6 +71,7 @@ pub struct L7ServerBuilder {
     waf_engine: Option<WafEngine>,
     error_pages: Option<ErrorPages>,
     turnstile: Option<TurnstileClient>,
+    telemetry: Option<Telemetry>,
     custom_handler: Option<Arc<dyn RequestHandler>>,
     handshake_timeout: Duration,
     http_bind_override: Option<SocketAddr>,
@@ -90,6 +92,7 @@ impl L7ServerBuilder {
             waf_engine: None,
             error_pages: None,
             turnstile: None,
+            telemetry: None,
             custom_handler: None,
             handshake_timeout: DEFAULT_TLS_HANDSHAKE_TIMEOUT,
             http_bind_override: None,
@@ -122,7 +125,8 @@ impl L7ServerBuilder {
             .response_cache(cache)
             .ip_sets(runtime.ip_sets.clone())
             .waf_engine(WafEngine::standard(runtime.ip_sets.clone()))
-            .error_pages(runtime.error_pages.clone()))
+            .error_pages(runtime.error_pages.clone())
+            .telemetry(Telemetry::postgres()))
     }
 
     #[must_use]
@@ -186,6 +190,12 @@ impl L7ServerBuilder {
     }
 
     #[must_use]
+    pub fn telemetry(mut self, telemetry: Telemetry) -> Self {
+        self.telemetry = Some(telemetry);
+        self
+    }
+
+    #[must_use]
     pub fn handler<H: RequestHandler>(mut self, handler: H) -> Self {
         self.custom_handler = Some(Arc::new(handler));
         self
@@ -240,8 +250,10 @@ impl L7ServerBuilder {
         let response_cache = self
             .response_cache
             .unwrap_or_else(|| ResponseCache::new(initial_cache_max_bytes));
-        let handler: Arc<dyn RequestHandler> = match self.custom_handler {
-            Some(custom) => custom,
+        let telemetry = self.telemetry.unwrap_or_default();
+        let (handler, telemetry): (Arc<dyn RequestHandler>, _) = match self.custom_handler {
+            // Only the default handler records anything.
+            Some(custom) => (custom, Telemetry::default()),
             None => {
                 let error_pages = self.error_pages.unwrap_or_default();
                 error_pages.reload(self.config_engine.snapshot()).await;
@@ -251,11 +263,13 @@ impl L7ServerBuilder {
                     DefaultL7Handler::with_proxy_and_cache(proxy, response_cache.clone())
                         .with_waf(self.waf_engine.unwrap_or_default())
                         .with_error_pages(error_pages)
-                        .with_turnstile(self.turnstile.unwrap_or_default());
-                Arc::new(match self.ip_sets {
+                        .with_turnstile(self.turnstile.unwrap_or_default())
+                        .with_telemetry(telemetry.clone());
+                let handler = Arc::new(match self.ip_sets.clone() {
                     Some(ip_sets) => default_handler.with_ip_sets(ip_sets),
                     None => default_handler,
-                })
+                });
+                (handler, telemetry)
             }
         };
 
@@ -276,6 +290,8 @@ impl L7ServerBuilder {
         let (https_listener, https_tcp_addr, quic_endpoint, https_udp_addr) =
             bind_https_tcp_and_quic_udp(requested_https, policy_matrix.quic_server_config())
                 .await?;
+
+        let telemetry_service = telemetry.start(self.config_engine.clone(), self.ip_sets);
 
         let quic_port = https_udp_addr.port();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -336,6 +352,7 @@ impl L7ServerBuilder {
             https_task,
             h3_task,
             acme_task,
+            telemetry_service,
         })
     }
 }
@@ -353,6 +370,7 @@ pub struct L7Server {
     https_task: JoinHandle<()>,
     h3_task: JoinHandle<()>,
     acme_task: Option<JoinHandle<()>>,
+    telemetry_service: Option<TelemetryService>,
 }
 
 impl L7Server {
@@ -409,6 +427,10 @@ impl L7Server {
         let _ = tokio::join!(self.http_task, self.https_task, self.h3_task);
         if let Some(acme_task) = self.acme_task {
             let _ = acme_task.await;
+        }
+        // Last, so that it also holds what the listeners recorded while draining.
+        if let Some(telemetry_service) = self.telemetry_service {
+            telemetry_service.shutdown().await;
         }
     }
 }

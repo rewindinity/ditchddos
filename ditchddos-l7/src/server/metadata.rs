@@ -137,7 +137,7 @@ pub struct RequestContext {
 
 impl RequestContext {
     #[must_use]
-    pub(crate) const fn new(
+    pub const fn new(
         connection: Arc<ConnectionMetadata>,
         config: Arc<DitchConfig>,
         host: String,

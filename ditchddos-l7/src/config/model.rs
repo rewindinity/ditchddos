@@ -72,6 +72,13 @@ impl DitchConfig {
             && self.server_secret_key != PLACEHOLDER_SERVER_SECRET
     }
 
+    #[must_use]
+    pub fn telemetry_postgres_url(&self) -> Option<&str> {
+        [&self.telemetry.postgres_url, &self.database_config_url]
+            .into_iter()
+            .find_map(|url| url.as_deref().filter(|url| !url.trim().is_empty()))
+    }
+
     /// Prefers exact domain matches over wildcard patterns.
     #[must_use]
     pub fn find_domain(&self, host: &str) -> Option<&DomainConfig> {
@@ -290,6 +297,18 @@ pub enum WafAction {
     Drop,
     FullDrop,
     Challenge,
+}
+
+impl WafAction {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Drop => "drop",
+            Self::FullDrop => "full-drop",
+            Self::Challenge => "challenge",
+        }
+    }
 }
 
 /// Written as `"full-drop"` or `{ "action": "full-drop", "ban_secs": 86400 }`. Without `ban_secs`,
@@ -581,8 +600,11 @@ pub enum TelemetryMode {
 #[serde(default)]
 pub struct TelemetryConfig {
     pub mode: TelemetryMode,
+    /// Falls back to `database_config_url`.
     pub postgres_url: Option<String>,
+    /// `0` keeps rows forever.
     pub overall_retention_hours: u32,
+    /// `0` keeps rows forever.
     pub full_retention_hours: u32,
     pub channel_capacity: usize,
 }
@@ -740,6 +762,44 @@ mod tests {
             waf.path_filter.custom_rules[0].action,
             WafAction::Drop.into()
         );
+    }
+
+    #[test]
+    fn waf_action_names_match_their_config_spelling() {
+        for action in [
+            WafAction::Pass,
+            WafAction::Drop,
+            WafAction::FullDrop,
+            WafAction::Challenge,
+        ] {
+            assert_eq!(
+                serde_json::to_string(&action).expect("json"),
+                format!("\"{}\"", action.as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn telemetry_prefers_its_own_url_and_ignores_blank_ones() {
+        let config = |telemetry: Option<&str>, database: Option<&str>| DitchConfig {
+            database_config_url: database.map(str::to_string),
+            telemetry: TelemetryConfig {
+                postgres_url: telemetry.map(str::to_string),
+                ..TelemetryConfig::default()
+            },
+            ..DitchConfig::default()
+        };
+
+        let both = config(Some("postgres://stats"), Some("postgres://configs"));
+        assert_eq!(both.telemetry_postgres_url(), Some("postgres://stats"));
+
+        let shared = config(None, Some("postgres://configs"));
+        assert_eq!(shared.telemetry_postgres_url(), Some("postgres://configs"));
+
+        let blank = config(Some("  "), Some("postgres://configs"));
+        assert_eq!(blank.telemetry_postgres_url(), Some("postgres://configs"));
+
+        assert_eq!(config(None, Some(" ")).telemetry_postgres_url(), None);
     }
 
     fn parse_error_pages(json: &str) -> Result<ErrorPageConfig, serde_json::Error> {

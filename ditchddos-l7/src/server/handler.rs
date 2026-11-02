@@ -10,9 +10,10 @@ use crate::proxy::body_limit::{ContentLengthVerdict, inspect_content_length};
 use crate::proxy::{ReverseProxy, is_ws_upgrade_request};
 use crate::server::metadata::{ConnectionMetadata, RequestContext, TransportSecurity};
 use crate::static_host::StaticFileServer;
+use crate::telemetry::Telemetry;
 use crate::tls::{ACME_CHALLENGE_PREFIX, AcmeChallengeStore};
 use crate::uptime::UptimeFastPath;
-use crate::waf::WafEngine;
+use crate::waf::{WafDecision, WafEngine, WafVerdict};
 use bytes::Bytes;
 use http::header::{ALT_SVC, CACHE_CONTROL, CONTENT_TYPE, HOST, HeaderValue};
 use http::{Method, Request, Response, StatusCode, Version};
@@ -23,6 +24,12 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use thiserror::Error;
+
+const UPTIME_RULE_ID: &str = "uptime-monitor";
+const CHALLENGE_VERIFY_RULE_ID: &str = "challenge-verify";
+const PROTOCOL_POLICY_RULE_ID: &str = "protocol-policy";
+const BODY_LIMIT_RULE_ID: &str = "body-size-limit";
+const INVALID_LENGTH_RULE_ID: &str = "invalid-content-length";
 
 #[derive(Debug, Error)]
 pub enum BodyError {
@@ -74,6 +81,17 @@ pub trait RequestHandler: Send + Sync + 'static {
         req: Request<ReqBody>,
         ctx: RequestContext,
     ) -> Pin<Box<dyn Future<Output = Response<RespBody>> + Send + 'a>>;
+
+    /// Sees a request that the dispatcher answered itself instead of calling [`Self::handle`].
+    fn refused_early(
+        &self,
+        _req: &Request<ReqBody>,
+        _ctx: &RequestContext,
+        _rule_id: &'static str,
+        response: Response<RespBody>,
+    ) -> Response<RespBody> {
+        response
+    }
 }
 
 pub struct FnRequestHandler<F> {
@@ -110,6 +128,7 @@ pub struct DefaultL7Handler {
     waf: WafEngine,
     error_pages: ErrorPages,
     turnstile: TurnstileClient,
+    telemetry: Telemetry,
 }
 
 impl DefaultL7Handler {
@@ -122,25 +141,16 @@ impl DefaultL7Handler {
     pub fn with_proxy(proxy: ReverseProxy) -> Self {
         Self {
             proxy,
-            static_host: StaticFileServer::new(),
             cache: ResponseCache::default(),
-            uptime: UptimeFastPath::default(),
-            waf: WafEngine::default(),
-            error_pages: ErrorPages::default(),
-            turnstile: TurnstileClient::default(),
+            ..Self::default()
         }
     }
 
     #[must_use]
     pub fn with_cache(cache: ResponseCache) -> Self {
         Self {
-            proxy: ReverseProxy::new(),
-            static_host: StaticFileServer::new(),
             cache,
-            uptime: UptimeFastPath::default(),
-            waf: WafEngine::default(),
-            error_pages: ErrorPages::default(),
-            turnstile: TurnstileClient::default(),
+            ..Self::default()
         }
     }
 
@@ -148,12 +158,8 @@ impl DefaultL7Handler {
     pub fn with_proxy_and_cache(proxy: ReverseProxy, cache: ResponseCache) -> Self {
         Self {
             proxy,
-            static_host: StaticFileServer::new(),
             cache,
-            uptime: UptimeFastPath::default(),
-            waf: WafEngine::default(),
-            error_pages: ErrorPages::default(),
-            turnstile: TurnstileClient::default(),
+            ..Self::default()
         }
     }
 
@@ -179,6 +185,12 @@ impl DefaultL7Handler {
     #[must_use]
     pub fn with_turnstile(mut self, turnstile: TurnstileClient) -> Self {
         self.turnstile = turnstile;
+        self
+    }
+
+    #[must_use]
+    pub fn with_telemetry(mut self, telemetry: Telemetry) -> Self {
+        self.telemetry = telemetry;
         self
     }
 
@@ -209,31 +221,69 @@ impl RequestHandler for DefaultL7Handler {
                 return plain_status_response(StatusCode::NOT_FOUND, "Domain not configured\n");
             };
 
-            let response = self.route(req, ctx).await;
-            self.error_pages.apply(response, &page_request)
+            let probe = self.telemetry.begin(&req, &ctx);
+            let req = match &probe {
+                Some(probe) => probe.meter_request(req),
+                None => req,
+            };
+
+            let (response, decision) = self.route(req, ctx).await;
+            let response = self.error_pages.apply(response, &page_request);
+
+            match probe {
+                Some(probe) => probe.finish(response, decision),
+                None => response,
+            }
         })
+    }
+
+    fn refused_early(
+        &self,
+        req: &Request<ReqBody>,
+        ctx: &RequestContext,
+        rule_id: &'static str,
+        response: Response<RespBody>,
+    ) -> Response<RespBody> {
+        let Some(probe) = self.telemetry.begin(req, ctx) else {
+            return response;
+        };
+        let status = response.status();
+        probe.finish(
+            response,
+            Some(WafDecision::new(rule_id, WafVerdict::Drop { status })),
+        )
     }
 }
 
 impl DefaultL7Handler {
-    async fn route(&self, req: Request<ReqBody>, ctx: RequestContext) -> Response<RespBody> {
+    /// Also returns what decided the request, for telemetry.
+    async fn route(
+        &self,
+        req: Request<ReqBody>,
+        ctx: RequestContext,
+    ) -> (Response<RespBody>, Option<WafDecision>) {
         if let Some(response) = self
             .uptime
             .respond_to_monitor(&req, &ctx, &self.proxy)
             .await
         {
-            return response;
+            let monitor = WafDecision::new(UPTIME_RULE_ID, WafVerdict::Bypass);
+            return (response, Some(monitor));
         }
 
         // Ahead of the cache as well as the backend, so a cached page cannot outrun a rule.
-        if let Some(response) = self.waf.enforce(&req, &ctx) {
-            return response;
+        let enforcement = self.waf.enforce(&req, &ctx);
+        if let Some(response) = enforcement.response {
+            return (response, enforcement.decision);
         }
 
+        // Answers to challenges never reach the backend, so they do not count as allowed traffic.
+        let verifying = WafDecision::new(CHALLENGE_VERIFY_RULE_ID, WafVerdict::Challenge);
         match req.uri().path() {
-            VERIFY_POW_PATH => return self.waf.verify_pow(req, &ctx).await,
+            VERIFY_POW_PATH => return (self.waf.verify_pow(req, &ctx).await, Some(verifying)),
             VERIFY_CAPTCHA_PATH => {
-                return self.waf.verify_captcha(&self.turnstile, req, &ctx).await;
+                let response = self.waf.verify_captcha(&self.turnstile, req, &ctx).await;
+                return (response, Some(verifying));
             }
             _ => {}
         }
@@ -241,11 +291,12 @@ impl DefaultL7Handler {
         let proxied = ctx
             .domain()
             .is_some_and(|domain| matches!(domain.mode, DomainMode::Proxy { .. }));
-        if proxied && is_ws_upgrade_request(&req) {
-            return self.proxy.forward(req, ctx).await;
-        }
-
-        execute_optimized_request(req, ctx, &self.proxy, &self.static_host, &self.cache).await
+        let response = if proxied && is_ws_upgrade_request(&req) {
+            self.proxy.forward(req, ctx).await
+        } else {
+            execute_optimized_request(req, ctx, &self.proxy, &self.static_host, &self.cache).await
+        };
+        (response, enforcement.decision)
     }
 }
 
@@ -274,15 +325,21 @@ pub(crate) async fn dispatch_request(
     let domain_index = find_domain_index(&config, &host);
 
     if let Some(idx) = domain_index {
-        let domain_cfg = &config.domains[idx];
+        let ctx = RequestContext::new(connection, config, host, Some(idx));
+        let domain_cfg = &ctx.config().domains[idx];
 
-        if let Some(rejection_status) =
-            validate_transport_and_protocol_policy(&req, &connection, &config, idx, &host)
-        {
-            return plain_status_response(
+        if let Some(rejection_status) = validate_transport_and_protocol_policy(
+            &req,
+            ctx.connection(),
+            ctx.config(),
+            idx,
+            ctx.host(),
+        ) {
+            let refused = plain_status_response(
                 rejection_status,
                 "Protocol or TLS policy rejected request\n",
             );
+            return handler.refused_early(&req, &ctx, PROTOCOL_POLICY_RULE_ID, refused);
         }
 
         let http3_enabled = domain_cfg.protocols.http3;
@@ -304,7 +361,7 @@ pub(crate) async fn dispatch_request(
                 if http3_enabled {
                     attach_alt_svc_header(&mut rejected, quic_port);
                 }
-                return rejected;
+                return handler.refused_early(&req, &ctx, BODY_LIMIT_RULE_ID, rejected);
             }
             ContentLengthVerdict::Invalid => {
                 let mut rejected = crate::proxy::early_rejection_response(
@@ -316,11 +373,10 @@ pub(crate) async fn dispatch_request(
                 if http3_enabled {
                     attach_alt_svc_header(&mut rejected, quic_port);
                 }
-                return rejected;
+                return handler.refused_early(&req, &ctx, INVALID_LENGTH_RULE_ID, rejected);
             }
         }
 
-        let ctx = RequestContext::new(connection, config, host, Some(idx));
         let mut response = handler.handle(req, ctx).await;
 
         let bare_rejection = bare_rejections && is_rejection(&response);

@@ -7,6 +7,7 @@ use crate::proxy::{
 };
 use crate::server::handler::{ReqBody, RespBody, empty_response_body, plain_status_response};
 use crate::server::metadata::RequestContext;
+use crate::telemetry::ByteMeter;
 use bytes::Bytes;
 use http::header::{CONNECTION, HOST, HeaderValue, UPGRADE};
 use http::{Method, Request, Response, StatusCode, Version};
@@ -373,6 +374,7 @@ pub(crate) async fn handle_websocket_upgrade(
     };
 
     let client_on_upgrade = hyper::upgrade::on(&mut req);
+    let meter = req.extensions_mut().remove::<ByteMeter>();
     let target_uri = match target.build_origin_form_uri(req.uri()) {
         Ok(uri) => uri,
         Err(err) => return map_proxy_error_response(&err),
@@ -496,6 +498,7 @@ pub(crate) async fn handle_websocket_upgrade(
             max_frame_size,
             max_frames_per_sec,
             write_timeout,
+            meter,
         )
         .await;
     });
@@ -537,6 +540,7 @@ async fn run_guarded_ws_tunnel(
     max_frame_size: usize,
     max_frames_per_sec: u32,
     write_timeout: Option<Duration>,
+    meter: Option<ByteMeter>,
 ) {
     let Ok(Ok(client_upgraded)) =
         tokio::time::timeout(UPGRADE_RESOLVE_TIMEOUT, client_upgrade).await
@@ -558,8 +562,9 @@ async fn run_guarded_ws_tunnel(
         max_frame_size,
         max_frames_per_sec,
         write_timeout,
+        meter.clone(),
     );
-    let b2c = pump_backend_to_client(&mut backend_rd, &mut client_wr, write_timeout);
+    let b2c = pump_backend_to_client(&mut backend_rd, &mut client_wr, write_timeout, meter);
     tokio::pin!(c2b);
     tokio::pin!(b2c);
 
@@ -583,6 +588,7 @@ async fn pump_client_to_backend<R, W>(
     max_frame_size: usize,
     max_frames_per_sec: u32,
     write_timeout: Option<Duration>,
+    mut meter: Option<ByteMeter>,
 ) -> io::Result<()>
 where
     R: AsyncRead + Unpin,
@@ -597,6 +603,9 @@ where
         if n == 0 {
             let _ = backend_wr.shutdown().await;
             return Ok(());
+        }
+        if let Some(meter) = &mut meter {
+            meter.add(n);
         }
 
         forward_buf.clear();
@@ -617,6 +626,7 @@ async fn pump_backend_to_client<R, W>(
     backend_rd: &mut R,
     client_wr: &mut W,
     write_timeout: Option<Duration>,
+    mut meter: Option<ByteMeter>,
 ) -> io::Result<()>
 where
     R: AsyncRead + Unpin,
@@ -629,6 +639,9 @@ where
         if n == 0 {
             let _ = client_wr.shutdown().await;
             return Ok(());
+        }
+        if let Some(meter) = &mut meter {
+            meter.add(n);
         }
 
         write_and_flush_bounded(client_wr, &read_buf[..n], write_timeout).await?;

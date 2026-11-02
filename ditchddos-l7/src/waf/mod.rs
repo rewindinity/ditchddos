@@ -76,6 +76,12 @@ impl WafRequest<'_> {
     }
 }
 
+/// `decision` also reports a whitelist `Bypass`, which forwards the request and so has no `response`.
+pub(crate) struct Enforcement {
+    pub decision: Option<WafDecision>,
+    pub response: Option<Response<RespBody>>,
+}
+
 /// Synchronous because all rules are CPU-only checks, which spares a boxed future per rule per request.
 pub trait WafRule: Send + Sync + 'static {
     fn evaluate(&self, request: &WafRequest<'_>) -> Option<WafDecision>;
@@ -204,13 +210,12 @@ impl WafEngine {
         verify_captcha(compiled.clearance(), turnstile, req, ctx).await
     }
 
-    pub(crate) fn enforce(
-        &self,
-        req: &Request<ReqBody>,
-        ctx: &RequestContext,
-    ) -> Option<Response<RespBody>> {
+    pub(crate) fn enforce(&self, req: &Request<ReqBody>, ctx: &RequestContext) -> Enforcement {
         if self.rules.is_empty() {
-            return None;
+            return Enforcement {
+                decision: None,
+                response: None,
+            };
         }
 
         // XDP keeps separate v4 and v6 ban maps, so a mapped address would never match IPv4 packets.
@@ -231,7 +236,13 @@ impl WafEngine {
             } else {
                 ClearanceCheck::new(compiled.clearance())
             },
-        })?;
+        });
+        let Some(decision) = decision else {
+            return Enforcement {
+                decision: None,
+                response: None,
+            };
+        };
 
         let ray_id = RayId::generate();
         debug!(
@@ -243,7 +254,7 @@ impl WafEngine {
             "WAF stopped request"
         );
 
-        match decision.verdict {
+        let response = match decision.verdict {
             WafVerdict::Pass | WafVerdict::Bypass => None,
             WafVerdict::Drop { status } => Some(rejection_response(status, req, ray_id)),
             WafVerdict::FullDrop {
@@ -264,6 +275,11 @@ impl WafEngine {
                 challenge_response(compiled.clearance(), req, ctx),
                 req,
             )),
+        };
+
+        Enforcement {
+            decision: Some(decision),
+            response,
         }
     }
 }
@@ -426,7 +442,7 @@ mod tests {
         });
         let (req, ctx) = (get_request(), context("[::ffff:192.0.2.9]:1000"));
 
-        assert!(engine.enforce(&req, &ctx).is_none());
+        assert!(engine.enforce(&req, &ctx).response.is_none());
 
         let (ip, host) = seen.lock().expect("lock").clone().expect("rule ran");
         assert_eq!(ip, "192.0.2.9".parse::<IpAddr>().expect("ip"));
@@ -439,8 +455,30 @@ mod tests {
 
         let bypass = WafEngine::new().with_rule(always("whitelist", WafVerdict::Bypass));
 
-        assert!(bypass.enforce(&req, &ctx).is_none());
-        assert!(WafEngine::new().enforce(&req, &ctx).is_none());
+        assert!(bypass.enforce(&req, &ctx).response.is_none());
+        assert!(WafEngine::new().enforce(&req, &ctx).response.is_none());
+    }
+
+    #[test]
+    fn enforcement_reports_the_deciding_rule_even_when_it_forwards_the_request() {
+        let (req, ctx) = (get_request(), context("192.0.2.1:1000"));
+
+        let bypass = WafEngine::new()
+            .with_rule(always("whitelist", WafVerdict::Bypass))
+            .enforce(&req, &ctx);
+        let dropped = WafEngine::new()
+            .with_rule(always("scanner", DROP))
+            .enforce(&req, &ctx);
+        let clean = WafEngine::new()
+            .with_rule(always("geoip", WafVerdict::Pass))
+            .enforce(&req, &ctx);
+
+        assert_eq!(bypass.decision.expect("bypass").rule_id, "whitelist");
+        assert!(bypass.response.is_none());
+        assert_eq!(dropped.decision.expect("drop").rule_id, "scanner");
+        assert!(dropped.response.is_some());
+        assert!(clean.decision.is_none());
+        assert!(clean.response.is_none());
     }
 
     #[test]
@@ -454,7 +492,7 @@ mod tests {
             ));
         let (req, ctx) = (get_request(), context("[::ffff:192.0.2.9]:1000"));
 
-        let resp = engine.enforce(&req, &ctx).expect("rejected");
+        let resp = engine.enforce(&req, &ctx).response.expect("rejected");
 
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
         assert_eq!(
@@ -482,7 +520,7 @@ mod tests {
             ));
         let (req, ctx) = (get_request(), context("[2001:db8::1]:1000"));
 
-        let resp = engine.enforce(&req, &ctx).expect("rejected");
+        let resp = engine.enforce(&req, &ctx).response.expect("rejected");
 
         assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(sink.bans()[0].preset, BanPreset::RateLimit);
@@ -503,7 +541,7 @@ mod tests {
             ));
         let (req, ctx) = (get_request(), context("192.0.2.1:1000"));
 
-        let resp = engine.enforce(&req, &ctx).expect("rejected");
+        let resp = engine.enforce(&req, &ctx).response.expect("rejected");
 
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
         assert!(sink.bans().is_empty());
@@ -518,7 +556,7 @@ mod tests {
                 .with_rule(always("rule", verdict));
             let (req, ctx) = (get_request(), context("192.0.2.1:1000"));
 
-            assert!(engine.enforce(&req, &ctx).is_some());
+            assert!(engine.enforce(&req, &ctx).response.is_some());
             assert!(sink.bans().is_empty(), "{verdict:?}");
         }
     }
@@ -531,10 +569,12 @@ mod tests {
         let drop = WafEngine::new()
             .with_rule(always("drop", DROP))
             .enforce(&req, &ctx)
+            .response
             .expect("rejected");
         let challenge = WafEngine::new()
             .with_rule(always("challenge", WafVerdict::Challenge))
             .enforce(&req, &ctx)
+            .response
             .expect("challenged");
 
         assert_eq!(drop.headers()[CONNECTION], "close");
@@ -551,6 +591,7 @@ mod tests {
             let resp = WafEngine::new()
                 .with_rule(always("rule", verdict))
                 .enforce(&req, &ctx)
+                .response
                 .expect("stopped");
 
             let body = resp.into_body().collect().await.expect("body").to_bytes();

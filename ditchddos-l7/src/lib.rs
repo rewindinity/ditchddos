@@ -10,6 +10,7 @@ pub mod optimization;
 pub mod proxy;
 pub mod server;
 pub mod static_host;
+pub mod telemetry;
 pub mod tls;
 pub mod uptime;
 pub mod waf;
@@ -39,6 +40,10 @@ pub use proxy::{
 };
 pub use server::{L7Server, L7ServerBuilder, ServerError};
 pub use static_host::{StaticFileServer, StaticHostError, detect_mime_type};
+pub use telemetry::{
+    Counters, LogRecord, OverallRow, PostgresTelemetryStore, RequestProbe, RetentionCutoffs,
+    StoreOpener, Telemetry, TelemetryService, TelemetryStore, TelemetryStoreError,
+};
 pub use tls::{AcmeChallengeStore, AcmeError, AcmeManager, CertRegistry, Ja4Fingerprint, TlsError};
 pub use uptime::{BackendHealth, HealthTracker, UptimeFastPath};
 pub use waf::{

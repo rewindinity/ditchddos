@@ -55,6 +55,16 @@ impl WafVerdict {
     }
 
     #[must_use]
+    pub const fn action(self) -> WafAction {
+        match self {
+            Self::Pass | Self::Bypass => WafAction::Pass,
+            Self::Drop { .. } => WafAction::Drop,
+            Self::FullDrop { .. } => WafAction::FullDrop,
+            Self::Challenge => WafAction::Challenge,
+        }
+    }
+
+    #[must_use]
     pub const fn stops_pipeline(self) -> bool {
         !matches!(self, Self::Pass)
     }
@@ -144,6 +154,19 @@ mod tests {
                 WafVerdict::from_action(action, 60)
             );
         }
+    }
+
+    #[test]
+    fn verdicts_report_the_action_taken() {
+        for action in [
+            WafAction::Pass,
+            WafAction::Drop,
+            WafAction::FullDrop,
+            WafAction::Challenge,
+        ] {
+            assert_eq!(WafVerdict::from_action(action, 60).action(), action);
+        }
+        assert_eq!(WafVerdict::Bypass.action(), WafAction::Pass);
     }
 
     #[test]
