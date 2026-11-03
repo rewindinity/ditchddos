@@ -6,11 +6,12 @@ use crate::cluster::{FileKind, NodeReply, NodeStatus, sha256_hex};
 use crate::config::{
     DitchConfig, DomainConfig, DomainMode, TelemetryMode, TlsCertConfig, normalize_domain,
 };
+use crate::config_check::validate_config;
 use crate::ipset::{IpSetCategory, parse_cidr_entry};
 use crate::proxy::validate_upstream;
 use crate::server::admin::{ApiResponse, Refusal, json_response, read_body, reply};
 use crate::tls::{is_valid_dns_domain_or_wildcard, load_certified_key_from_pem_bytes};
-use crate::waf::{BanPreset, WafEngine};
+use crate::waf::BanPreset;
 use crate::xdp::BanList;
 use bytes::Bytes;
 use http::header::{
@@ -586,7 +587,7 @@ impl Panel {
 
         let mut next = (*self.context.engine.snapshot()).clone();
         change(&mut next)?;
-        WafEngine::validate(&next).map_err(Refusal::unprocessable)?;
+        validate_config(&next).map_err(Refusal::unprocessable)?;
 
         let applied = self
             .context

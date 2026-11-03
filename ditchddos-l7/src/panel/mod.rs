@@ -183,6 +183,26 @@ impl PanelServer {
     }
 }
 
+/// What [`PanelServer::start`] would refuse, short of binding the port.
+pub(crate) fn check_panel_config(
+    config: &crate::config::DitchConfig,
+    base_dir: &Path,
+) -> Result<(), PanelError> {
+    let address = &config.listeners.panel_bind;
+    let requested: SocketAddr =
+        address
+            .parse()
+            .map_err(|source| PanelError::InvalidBindAddress {
+                address: address.clone(),
+                source,
+            })?;
+    match &config.panel.tls {
+        Some(tls) => tls_acceptor(tls, base_dir).map(|_| ()),
+        None if !requested.ip().is_loopback() => Err(PanelError::PlaintextBind { addr: requested }),
+        None => Ok(()),
+    }
+}
+
 fn tls_acceptor(tls: &PanelTlsConfig, base_dir: &Path) -> Result<TlsAcceptor, PanelError> {
     let key = load_certified_key_from_pem_files(
         &base_dir.join(&tls.cert_path),

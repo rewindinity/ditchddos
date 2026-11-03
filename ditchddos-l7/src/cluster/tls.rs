@@ -50,15 +50,6 @@ fn load_roots(path: &Path) -> Result<RootCertStore, ClusterError> {
     Ok(roots)
 }
 
-fn system_roots() -> RootCertStore {
-    let mut roots = RootCertStore::empty();
-    roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
-    if roots.is_empty() {
-        roots.add_parsable_certificates(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned());
-    }
-    roots
-}
-
 fn identity(
     tls: &ClusterTlsConfig,
     base_dir: &Path,
@@ -109,7 +100,7 @@ pub(super) fn client_config(
 ) -> Result<rustls::ClientConfig, ClusterError> {
     let roots = match tls.and_then(|tls| tls.ca_path.as_ref()) {
         Some(ca) => load_roots(&base_dir.join(ca))?,
-        None => system_roots(),
+        None => crate::tls::system_root_store(),
     };
     let identity = tls.map_or(Ok(None), |tls| identity(tls, base_dir))?;
 

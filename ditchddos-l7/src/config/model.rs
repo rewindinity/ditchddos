@@ -52,6 +52,8 @@ pub const MIN_SERVER_SECRET_BYTES: usize = 32;
 pub struct DitchConfig {
     /// Optional PostgreSQL URL (`ditch_configs` table) for centralized node configuration.
     pub database_config_url: Option<String>,
+    /// How often a node rereads its `ditch_configs` row when no change notification arrives.
+    pub config_poll_secs: u64,
     pub node_id: String,
     /// Server-wide HMAC secret key used to sign stateless clearance cookies and challenge tokens.
     pub server_secret_key: String,
@@ -128,6 +130,7 @@ impl Default for DitchConfig {
     fn default() -> Self {
         Self {
             database_config_url: None,
+            config_poll_secs: 60,
             node_id: "default".to_string(),
             server_secret_key: PLACEHOLDER_SERVER_SECRET.to_string(),
             listeners: ListenerConfig::default(),

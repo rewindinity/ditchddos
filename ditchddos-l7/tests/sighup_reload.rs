@@ -208,3 +208,128 @@ fn sighup_reloads_custom_error_pages_configured_in_config_json() {
     assert!(fetch_rejection(addr).contains("Ray ID: "));
     assert!(node.is_running(), "a lost page must not stop the node");
 }
+
+fn fetch_status(addr: SocketAddr) -> String {
+    let mut stream = TcpStream::connect(addr).expect("connect");
+    stream
+        .set_read_timeout(Some(LOG_TIMEOUT))
+        .expect("read timeout");
+    write!(
+        stream,
+        "GET / HTTP/1.1\r\nHost: {BLOCKED_HOST}\r\nConnection: close\r\n\r\n"
+    )
+    .expect("write request");
+    let mut response = String::new();
+    stream.read_to_string(&mut response).expect("read response");
+    response.lines().next().unwrap_or_default().to_string()
+}
+
+fn edit_config(base_dir: &TempDir, change: impl FnOnce(&mut serde_json::Value)) {
+    let path = base_dir.path().join("config.json");
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&fs::read(&path).expect("read config")).expect("parse config");
+    change(&mut config);
+    fs::write(&path, serde_json::to_vec(&config).expect("serialize")).expect("write config");
+}
+
+#[test]
+fn sighup_rereads_config_json_on_a_waf_node_and_keeps_it_when_the_file_is_bad() {
+    let base_dir = TempDir::new().expect("tempdir");
+    write_blocking_config(&base_dir);
+    let mut node = RunningNode::spawn(&base_dir);
+    let addr = http_addr(&node.wait_for_log("listeners active"));
+    assert_eq!(fetch_status(addr), "HTTP/1.1 403 Forbidden");
+
+    edit_config(&base_dir, |config| {
+        config["domains"][0]["waf"]["ip_blacklist"] = serde_json::json!([]);
+    });
+    node.signal("HUP");
+    node.wait_for_log("Reloaded the configuration on SIGHUP");
+    assert_eq!(fetch_status(addr), "HTTP/1.1 502 Bad Gateway");
+
+    edit_config(&base_dir, |config| {
+        config["domains"][0]["waf"]["ip_blacklist"] = serde_json::json!(["127.0.0.0/8"]);
+        config["domains"][0]["waf"]["path_filter"] = serde_json::json!({
+            "custom_rules": [{ "id": "broken", "match_type": "regex", "pattern": "(", "action": "drop" }]
+        });
+    });
+    node.signal("HUP");
+    let refused = node.wait_for_log("Configuration reload failed");
+    assert!(
+        refused.contains("config.json") && refused.contains("broken"),
+        "{refused}"
+    );
+    assert_eq!(
+        fetch_status(addr),
+        "HTTP/1.1 502 Bad Gateway",
+        "the old config stays active"
+    );
+
+    fs::write(base_dir.path().join("config.json"), "{ not json").expect("write");
+    node.signal("HUP");
+    node.wait_for_log("Configuration reload failed");
+    assert_eq!(fetch_status(addr), "HTTP/1.1 502 Bad Gateway");
+    assert!(node.is_running());
+}
+
+fn check_config(base_dir: &TempDir, extra: &[&str]) -> (bool, String, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_ditchddos"))
+        .arg("check-config")
+        .args(extra)
+        .arg("--base-dir")
+        .arg(base_dir.path())
+        .env_remove("RUST_LOG")
+        .output()
+        .expect("run check-config");
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn check_config_reports_the_first_error_and_writes_nothing() {
+    let base_dir = TempDir::new().expect("tempdir");
+
+    let (ok, _, stderr) = check_config(&base_dir, &[]);
+    assert!(!ok);
+    assert!(stderr.contains("config.json"), "{stderr}");
+    assert!(
+        !base_dir.path().join("config.json").exists(),
+        "a missing file is not created"
+    );
+
+    write_blocking_config(&base_dir);
+    let before = fs::read(base_dir.path().join("config.json")).expect("read");
+    let (ok, stdout, _) = check_config(&base_dir, &["--waf-only"]);
+    assert!(ok, "{stdout}");
+    assert!(stdout.contains("configuration is valid"), "{stdout}");
+    assert_eq!(
+        fs::read(base_dir.path().join("config.json")).expect("read"),
+        before
+    );
+
+    edit_config(&base_dir, |config| {
+        config["listeners"]["panel_bind"] = serde_json::json!("0.0.0.0:8998");
+    });
+    assert!(
+        check_config(&base_dir, &["--waf-only"]).0,
+        "a worker runs no panel"
+    );
+    let (ok, _, stderr) = check_config(&base_dir, &["--panel-only"]);
+    assert!(!ok);
+    assert!(stderr.contains("panel.tls"), "{stderr}");
+
+    edit_config(&base_dir, |config| {
+        config["listeners"]["panel_bind"] = serde_json::json!("127.0.0.1:8998");
+        config["domains"][0]["tls"]["cert_path"] = serde_json::json!("/no/such/cert.pem");
+    });
+    let (ok, _, stderr) = check_config(&base_dir, &["--waf-only"]);
+    assert!(!ok);
+    assert!(stderr.contains("/no/such/cert.pem"), "{stderr}");
+    assert!(
+        check_config(&base_dir, &["--panel-only"]).0,
+        "a panel loads no domain certificates"
+    );
+}

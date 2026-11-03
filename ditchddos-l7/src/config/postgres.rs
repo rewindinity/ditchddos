@@ -1,6 +1,6 @@
 use crate::config::model::DitchConfig;
+use crate::postgres_tls::{PostgresConnectError, PostgresUrl};
 use thiserror::Error;
-use tokio_postgres::NoTls;
 use tracing::{debug, info};
 
 #[derive(Debug, Error)]
@@ -8,9 +8,15 @@ pub enum PostgresConfigError {
     #[error("PostgreSQL connection or query error: {0}")]
     Database(#[from] tokio_postgres::Error),
 
+    #[error(transparent)]
+    Connect(#[from] PostgresConnectError),
+
     #[error("failed to serialize or deserialize DitchConfig JSON in `ditch_configs`: {0}")]
     Json(#[from] serde_json::Error),
 }
+
+/// The channel a trigger on `ditch_configs` notifies, with the changed row's `node_id`.
+pub const CONFIG_CHANNEL: &str = "ditch_config_changed";
 
 /// Synchronizes node configuration with the `ditch_configs` table in PostgreSQL.
 #[derive(Debug, Clone)]
@@ -31,13 +37,11 @@ impl PostgresConfigStore {
         &self.connection_url
     }
 
-    async fn connect(&self) -> Result<tokio_postgres::Client, PostgresConfigError> {
-        let (client, connection) = tokio_postgres::connect(&self.connection_url, NoTls).await?;
-        tokio::spawn(async move {
-            if let Err(err) = connection.await {
-                tracing::error!(error = %err, "PostgreSQL config connection task terminated");
-            }
-        });
+    pub(super) async fn connect(&self) -> Result<tokio_postgres::Client, PostgresConfigError> {
+        let client = PostgresUrl::parse(&self.connection_url)
+            .map_err(PostgresConnectError::from)?
+            .connect_spawned("config")
+            .await?;
 
         client
             .batch_execute(
@@ -47,6 +51,18 @@ impl PostgresConfigStore {
                     config_json JSONB NOT NULL,
                     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
                 );
+                CREATE OR REPLACE FUNCTION ditch_config_notify() RETURNS trigger AS $$
+                BEGIN
+                    PERFORM pg_notify('ditch_config_changed', NEW.node_id);
+                    RETURN NEW;
+                END;
+                $$ LANGUAGE plpgsql;
+                DO $$ BEGIN
+                    CREATE TRIGGER ditch_config_changed
+                        AFTER INSERT OR UPDATE ON ditch_configs
+                        FOR EACH ROW EXECUTE FUNCTION ditch_config_notify();
+                EXCEPTION WHEN duplicate_object THEN NULL;
+                END $$;
                 "#,
             )
             .await?;
@@ -96,7 +112,7 @@ impl PostgresConfigStore {
             .execute(
                 r#"
                 INSERT INTO ditch_configs (node_id, config_json, updated_at)
-                VALUES ($1, $2::JSONB, NOW())
+                VALUES ($1, $2::TEXT::JSONB, NOW())
                 ON CONFLICT (node_id) DO UPDATE
                 SET config_json = EXCLUDED.config_json,
                     updated_at = NOW()

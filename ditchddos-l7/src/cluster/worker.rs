@@ -5,6 +5,7 @@ use super::wire::{API_PREFIX, ConfigReply, FlushReply, NodeState, UnbanReply, co
 use crate::RuntimeContext;
 use crate::config::{ConfigEngine, DitchConfig, MIN_CLUSTER_API_KEY_BYTES, TlsCertConfig};
 use crate::config::{DomainConfig, normalize_domain};
+use crate::config_check::validate_config;
 use crate::error_pages::ErrorPages;
 use crate::ipset::IpSetManager;
 use crate::layout::DirectoryLayout;
@@ -14,7 +15,7 @@ use crate::server::admin::{
     AdminLimits, ApiResponse, Refusal, read_body, reply, run_admin_listener,
 };
 use crate::tls::{AcmeManager, CertRegistry};
-use crate::waf::{BanPreset, WafEngine};
+use crate::waf::BanPreset;
 use crate::xdp::{BanList, XdpControl};
 use http::header::AUTHORIZATION;
 use http::{Method, Request, StatusCode};
@@ -313,7 +314,7 @@ impl ApiState {
         let _serialized = self.mutations.lock().await;
         let current = self.context.engine.snapshot();
         let merged = pushed.for_node(&current);
-        WafEngine::validate(&merged).map_err(Refusal::unprocessable)?;
+        validate_config(&merged).map_err(Refusal::unprocessable)?;
 
         // A swap recompiles every WAF policy, which the periodic sync must not cause for nothing.
         let wanted = config_fingerprint(&merged).map_err(Refusal::internal)?;

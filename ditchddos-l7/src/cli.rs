@@ -1,4 +1,4 @@
-use clap::{ArgGroup, Parser};
+use clap::{ArgGroup, Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -36,32 +36,43 @@ impl OperatingMode {
 )]
 pub struct CliArgs {
     /// Launches the L7 WAF/Proxy engine, XDP integration, and the Management Panel server (default).
-    #[arg(long = "all")]
+    #[arg(long = "all", global = true, conflicts_with_all = ["waf_only", "panel_only"])]
     pub all: bool,
 
     /// Launches exclusively the L7 WAF/Proxy engine and XDP integration (worker node).
-    #[arg(long = "waf-only")]
+    #[arg(long = "waf-only", global = true, conflicts_with = "panel_only")]
     pub waf_only: bool,
 
     /// Launches exclusively the Management Panel and cluster API (disables XDP requirement).
-    #[arg(long = "panel-only")]
+    #[arg(long = "panel-only", global = true)]
     pub panel_only: bool,
 
     /// Runs exclusively at the L7 layer without loading eBPF or requiring `/sys/fs/bpf`.
-    #[arg(long = "no-xdp")]
+    #[arg(long = "no-xdp", global = true)]
     pub no_xdp: bool,
 
     /// Base directory for DitchDDoS configuration, ipsets, certs, templates, and xdp objects.
     #[arg(
         long = "base-dir",
         env = "DITCHDDOS_BASE_DIR",
-        default_value = DEFAULT_BASE_DIR
+        default_value = DEFAULT_BASE_DIR,
+        global = true
     )]
     pub base_dir: PathBuf,
 
     /// Optional explicit path to `config.json` (defaults to `<base-dir>/config.json`).
-    #[arg(long = "config", env = "DITCHDDOS_CONFIG")]
+    #[arg(long = "config", env = "DITCHDDOS_CONFIG", global = true)]
     pub config: Option<PathBuf>,
+
+    #[command(subcommand)]
+    pub command: Option<Command>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Subcommand)]
+pub enum Command {
+    /// Runs every check a node applies to its configuration, for the role chosen with `--all`,
+    /// `--waf-only` or `--panel-only`, and exits non-zero with the first error. Nothing is written.
+    CheckConfig,
 }
 
 impl CliArgs {
@@ -101,6 +112,41 @@ impl CliArgs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn check_config_takes_the_role_and_paths_before_or_after_it() {
+        for argv in [
+            [
+                "ditchddos",
+                "check-config",
+                "--waf-only",
+                "--config",
+                "/tmp/c.json",
+            ],
+            [
+                "ditchddos",
+                "--waf-only",
+                "--config",
+                "/tmp/c.json",
+                "check-config",
+            ],
+        ] {
+            let args = CliArgs::try_parse_from(argv).expect("valid args");
+            assert_eq!(args.command, Some(Command::CheckConfig));
+            assert_eq!(args.operating_mode(), OperatingMode::WafOnly);
+            assert_eq!(args.config_path(), PathBuf::from("/tmp/c.json"));
+        }
+        assert!(
+            CliArgs::try_parse_from(["ditchddos", "check-config", "--all", "--panel-only"])
+                .is_err()
+        );
+        assert_eq!(
+            CliArgs::try_parse_from(["ditchddos"])
+                .expect("args")
+                .command,
+            None
+        );
+    }
 
     #[test]
     fn default_flags_select_all_mode_with_xdp_required() {

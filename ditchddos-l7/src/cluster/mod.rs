@@ -78,3 +78,36 @@ pub enum ClusterError {
     #[error("refusing to replace {domains} domains on the node with a config that has none")]
     EmptyConfigRefused { domains: usize },
 }
+
+/// What a node would refuse at startup in its cluster role, short of binding the port.
+pub(crate) fn check_cluster_config(
+    config: &crate::config::DitchConfig,
+    base_dir: &std::path::Path,
+    mode: crate::cli::OperatingMode,
+) -> Result<(), ClusterError> {
+    use crate::cli::OperatingMode;
+    let cluster = &config.cluster;
+    if mode == OperatingMode::WafOnly {
+        let requested: SocketAddr =
+            cluster
+                .api_bind
+                .parse()
+                .map_err(|source| ClusterError::InvalidBindAddress {
+                    address: cluster.api_bind.clone(),
+                    source,
+                })?;
+        match &cluster.tls {
+            Some(tls) => {
+                tls::server_config(tls, base_dir)?;
+            }
+            None if !requested.ip().is_loopback() => {
+                return Err(ClusterError::PlaintextBind { addr: requested });
+            }
+            None => {}
+        }
+    }
+    if mode.runs_panel() && !cluster.worker_nodes.is_empty() {
+        client::ClusterClient::from_config(config, base_dir)?;
+    }
+    Ok(())
+}

@@ -4,11 +4,13 @@ pub mod challenge;
 pub mod cli;
 pub mod cluster;
 pub mod config;
+pub mod config_check;
 pub mod error_pages;
 pub mod ipset;
 pub mod layout;
 pub mod optimization;
 pub mod panel;
+pub mod postgres_tls;
 pub mod proxy;
 pub mod server;
 pub mod static_host;
@@ -26,7 +28,7 @@ pub use challenge::{
     CLEARANCE_COOKIE, ClearanceKey, ClientBinding, TurnstileClient, VERIFY_CAPTCHA_PATH,
     VERIFY_POW_PATH,
 };
-pub use cli::{CliArgs, OperatingMode};
+pub use cli::{CliArgs, Command, OperatingMode};
 pub use cluster::{
     ClusterError, ClusterManager, ClusterService, NodeRefresh, NodeReply, NodeStatus, WorkerApi,
     WorkerApiContext,

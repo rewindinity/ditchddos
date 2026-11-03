@@ -1,3 +1,4 @@
+mod db_watch;
 pub mod model;
 pub mod postgres;
 
@@ -12,6 +13,7 @@ use thiserror::Error;
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
+pub use db_watch::spawn_database_watch;
 pub use model::*;
 pub use postgres::{PostgresConfigError, PostgresConfigStore};
 
@@ -61,7 +63,15 @@ pub enum ConfigError {
 
     #[error("the system random number generator failed while generating `server_secret_key`")]
     GenerateSecret,
+
+    #[error("refusing the configuration from {origin}: {message}")]
+    Invalid {
+        origin: &'static str,
+        message: String,
+    },
 }
+
+pub type ConfigCheck = dyn Fn(&DitchConfig) -> Result<(), String> + Send + Sync;
 
 fn generate_server_secret() -> Result<String, ConfigError> {
     let mut bytes = [0u8; MIN_SERVER_SECRET_BYTES];
@@ -186,11 +196,83 @@ impl ConfigEngine {
         self.save_local(new_config)
     }
 
-    pub async fn reload(&self) -> Result<Arc<DitchConfig>, ConfigError> {
-        let disk_config = Self::read_from_disk(&self.config_path)?;
-        self.publish(Arc::new(disk_config));
-        self.sync_with_postgres_if_configured().await?;
-        Ok(self.snapshot())
+    /// Rereads `config.json`, and the node's `ditch_configs` row where one is configured, and keeps
+    /// the active configuration unless what was read passes `check`.
+    pub async fn reload(&self, check: &ConfigCheck) -> Result<Arc<DitchConfig>, ConfigError> {
+        let disk = Self::read_from_disk(&self.config_path)?;
+        check(&disk).map_err(|message| ConfigError::Invalid {
+            origin: "config.json",
+            message,
+        })?;
+
+        let next = match disk
+            .database_config_url
+            .as_deref()
+            .filter(|url| !url.trim().is_empty())
+        {
+            Some(url) => {
+                let store = PostgresConfigStore::new(url);
+                match store.fetch_config(&disk.node_id).await? {
+                    Some(remote) => {
+                        check(&remote).map_err(|message| ConfigError::Invalid {
+                            origin: "ditch_configs",
+                            message,
+                        })?;
+                        Self::atomic_write_to_disk(&self.config_path, &remote)?;
+                        remote
+                    }
+                    None => {
+                        store.save_config(&disk).await?;
+                        disk
+                    }
+                }
+            }
+            None => disk,
+        };
+
+        let shared = Arc::new(next);
+        self.publish(Arc::clone(&shared));
+        Ok(shared)
+    }
+
+    /// Applies this node's `ditch_configs` row if it differs from the active configuration and
+    /// passes `check`. Returns the applied configuration.
+    pub async fn refresh_from_database(
+        &self,
+        check: &ConfigCheck,
+    ) -> Result<Option<Arc<DitchConfig>>, ConfigError> {
+        let current = self.snapshot();
+        let Some(url) = current
+            .database_config_url
+            .as_deref()
+            .filter(|url| !url.trim().is_empty())
+        else {
+            return Ok(None);
+        };
+        let Some(remote) = PostgresConfigStore::new(url)
+            .fetch_config(&current.node_id)
+            .await?
+        else {
+            return Ok(None);
+        };
+        if remote == *current {
+            return Ok(None);
+        }
+        check(&remote).map_err(|message| ConfigError::Invalid {
+            origin: "ditch_configs",
+            message,
+        })?;
+
+        Self::atomic_write_to_disk(&self.config_path, &remote)?;
+        let shared = Arc::new(remote);
+        self.publish(Arc::clone(&shared));
+        info!(node_id = %shared.node_id, "Applied a changed `ditch_configs` row");
+        Ok(Some(shared))
+    }
+
+    /// Reads a configuration file without creating, rewriting or synchronizing anything.
+    pub fn read_file(path: &Path) -> Result<DitchConfig, ConfigError> {
+        Self::read_from_disk(path)
     }
 
     /// Runs after the PostgreSQL sync, so nodes sharing that table adopt one key instead of each
@@ -464,7 +546,7 @@ mod tests {
         assert!(changes.has_changed().expect("sender alive"));
         changes.mark_unchanged();
 
-        engine.reload().await.expect("reload");
+        engine.reload(&|_| Ok(())).await.expect("reload");
         assert!(changes.has_changed().expect("sender alive"));
     }
 

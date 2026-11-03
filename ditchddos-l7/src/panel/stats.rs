@@ -1,11 +1,11 @@
 use crate::config::ConfigEngine;
+use crate::postgres_tls::{PostgresConnectError, PostgresUrl};
 use crate::telemetry::SCHEMA;
 use serde::Serialize;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::sync::Mutex;
-use tokio_postgres::{Client, NoTls};
-use tracing::debug;
+use tokio_postgres::Client;
 
 const QUERY_TIMEOUT: Duration = Duration::from_secs(6);
 /// One flush interval, which is the resolution the data has.
@@ -23,6 +23,9 @@ pub(super) enum StatsError {
 
     #[error("telemetry database error: {0}")]
     Database(#[from] tokio_postgres::Error),
+
+    #[error(transparent)]
+    Connect(#[from] PostgresConnectError),
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize)]
@@ -116,12 +119,10 @@ impl Stats {
     }
 
     async fn connect(url: &str) -> Result<Client, StatsError> {
-        let (client, connection) = tokio_postgres::connect(url, NoTls).await?;
-        tokio::spawn(async move {
-            if let Err(err) = connection.await {
-                debug!(%err, "Panel statistics connection closed");
-            }
-        });
+        let client = PostgresUrl::parse(url)
+            .map_err(PostgresConnectError::from)?
+            .connect_spawned("panel statistics")
+            .await?;
 
         // A database that has never received telemetry should read as empty, not as broken.
         client.batch_execute(SCHEMA).await?;

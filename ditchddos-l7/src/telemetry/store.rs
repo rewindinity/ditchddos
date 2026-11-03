@@ -1,12 +1,12 @@
 use super::aggregate::{LogRecord, OverallRow};
+use crate::postgres_tls::{PostgresConnectError, PostgresUrl, PostgresUrlError};
 use futures_util::future::BoxFuture;
 use std::pin::pin;
 use std::time::{Duration, SystemTime};
 use thiserror::Error;
+use tokio_postgres::Client;
 use tokio_postgres::binary_copy::BinaryCopyInWriter;
 use tokio_postgres::types::Type;
-use tokio_postgres::{Client, NoTls};
-use tracing::debug;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -104,7 +104,10 @@ const DELETE_LOGS_CHUNK: &str = r#"
 #[derive(Debug, Error)]
 pub enum TelemetryStoreError {
     #[error("invalid telemetry PostgreSQL URL: {0}")]
-    InvalidUrl(#[source] tokio_postgres::Error),
+    InvalidUrl(#[source] PostgresUrlError),
+
+    #[error(transparent)]
+    Connect(#[from] PostgresConnectError),
 
     #[error("telemetry PostgreSQL error: {0}")]
     Database(#[from] tokio_postgres::Error),
@@ -144,21 +147,21 @@ fn to_i64(value: u64) -> i64 {
 }
 
 pub struct PostgresTelemetryStore {
-    config: tokio_postgres::Config,
+    url: PostgresUrl,
     node_id: String,
     client: Option<Client>,
 }
 
 impl PostgresTelemetryStore {
     pub fn open(url: &str, node_id: &str) -> Result<Self, TelemetryStoreError> {
-        let mut config: tokio_postgres::Config =
-            url.parse().map_err(TelemetryStoreError::InvalidUrl)?;
+        let mut url = PostgresUrl::parse(url).map_err(TelemetryStoreError::InvalidUrl)?;
+        let config = url.config_mut();
         if config.get_connect_timeout().is_none() {
             config.connect_timeout(CONNECT_TIMEOUT);
         }
 
         Ok(Self {
-            config,
+            url,
             node_id: node_id.to_owned(),
             client: None,
         })
@@ -174,12 +177,7 @@ impl PostgresTelemetryStore {
     }
 
     async fn connect(&self) -> Result<Client, TelemetryStoreError> {
-        let (client, connection) = self.config.connect(NoTls).await?;
-        tokio::spawn(async move {
-            if let Err(err) = connection.await {
-                debug!(%err, "Telemetry PostgreSQL connection closed");
-            }
-        });
+        let client = self.url.connect_spawned("telemetry").await?;
 
         client.batch_execute(SCHEMA).await?;
         Ok(client)

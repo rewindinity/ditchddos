@@ -1,22 +1,63 @@
 use anyhow::{Context, Result};
 use clap::Parser;
+use ditchddos_l7::config::{ConfigCheck, ConfigEngine, spawn_database_watch};
+use ditchddos_l7::config_check::{check_config, validate_config};
+use ditchddos_l7::layout::DirectoryLayout;
 use ditchddos_l7::{
-    CliArgs, ClusterManager, L7Server, LocalNode, NodeRefresh, OperatingMode, PanelContext,
-    PanelServer, RuntimeContext, WorkerApi, WorkerApiContext,
+    CliArgs, ClusterManager, Command, L7Server, LocalNode, NodeRefresh, OperatingMode,
+    PanelContext, PanelServer, RuntimeContext, WorkerApi, WorkerApiContext,
 };
-use std::sync::Arc;
+use std::process::ExitCode;
+use std::sync::{Arc, OnceLock};
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
-#[tokio::main]
-async fn main() -> Result<()> {
+/// Set once the L7 listeners exist; reloads before that have nothing of theirs to refresh.
+type LateRefresh = Arc<OnceLock<NodeRefresh>>;
+
+fn main() -> Result<ExitCode> {
+    let args = CliArgs::parse();
+    let default_filter = if args.command.is_some() {
+        "warn"
+    } else {
+        "info"
+    };
     tracing_subscriber::fmt()
         .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_filter)),
         )
         .init();
 
-    let args = CliArgs::parse();
+    match args.command {
+        Some(Command::CheckConfig) => Ok(run_check_config(&args)),
+        None => {
+            tokio::runtime::Runtime::new()
+                .context("failed to start the async runtime")?
+                .block_on(run(args))?;
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+fn run_check_config(args: &CliArgs) -> ExitCode {
+    let path = args.config_path();
+    let layout = DirectoryLayout::with_config_path(args.base_dir(), &path);
+    let checked = ConfigEngine::read_file(&path)
+        .map_err(|err| err.to_string())
+        .and_then(|config| check_config(&config, &layout, args.operating_mode()));
+    match checked {
+        Ok(()) => {
+            println!("{}: configuration is valid", path.display());
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{}: {err}", path.display());
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(args: CliArgs) -> Result<()> {
     ditchddos_l7::server::raise_nofile_limit();
     let runtime = RuntimeContext::bootstrap(&args)
         .await
@@ -38,8 +79,10 @@ async fn main() -> Result<()> {
         .then(|| ClusterManager::new(runtime.config_engine.clone(), runtime.layout.clone()));
     let cluster_sync = manager.as_ref().map(ClusterManager::spawn);
 
+    let late_refresh: LateRefresh = Arc::default();
     #[cfg(unix)]
-    spawn_reload_on_sighup(&runtime, manager.clone());
+    spawn_reload_on_sighup(&runtime, manager.clone(), Arc::clone(&late_refresh));
+    spawn_database_follower(&runtime, manager.clone(), Arc::clone(&late_refresh));
 
     if runtime.mode.runs_waf() {
         let server = L7Server::from_runtime(&runtime)
@@ -47,6 +90,13 @@ async fn main() -> Result<()> {
             .bind_and_spawn()
             .await
             .context("failed to bind DitchDDoS L7 HTTP/HTTPS/HTTP3 listeners")?;
+
+        let _ = late_refresh.set(NodeRefresh {
+            layout: runtime.layout.clone(),
+            certs: Arc::clone(server.cert_registry()),
+            acme: server.acme_manager().cloned(),
+            error_pages: runtime.error_pages.clone(),
+        });
 
         let worker_api = if runtime.mode == OperatingMode::WafOnly {
             WorkerApi::start(WorkerApiContext::from_runtime(&runtime, &server))
@@ -118,12 +168,15 @@ async fn start_panel(
     .context("failed to start the management panel")
 }
 
-/// Stopgap reload trigger for `.cidr` files and custom error pages until the Panel/API exists. The
-/// handler is installed before this returns because `SIGHUP` would otherwise terminate the process.
-/// A panel also broadcasts what changed. Only `--panel-only` rereads `config.json`, because it serves
-/// no traffic that a bad edit could break, and workers validate what they receive.
+/// Rereads `config.json` in every mode, besides the `.cidr` files and error pages. The handler is
+/// installed before this returns, because `SIGHUP` would otherwise terminate the process. A file
+/// that fails the checks this node runs at startup leaves the active configuration in place.
 #[cfg(unix)]
-fn spawn_reload_on_sighup(runtime: &RuntimeContext, manager: Option<ClusterManager>) {
+fn spawn_reload_on_sighup(
+    runtime: &RuntimeContext,
+    manager: Option<ClusterManager>,
+    late_refresh: LateRefresh,
+) {
     use tokio::signal::unix::{SignalKind, signal};
     use tracing::error;
 
@@ -138,11 +191,20 @@ fn spawn_reload_on_sighup(runtime: &RuntimeContext, manager: Option<ClusterManag
     let ip_sets = runtime.ip_sets.clone();
     let error_pages = runtime.error_pages.clone();
     let config_engine = runtime.config_engine.clone();
-    let rereads_config = runtime.mode == OperatingMode::PanelOnly;
+    let (layout, mode) = (runtime.layout.clone(), runtime.mode);
+    let check: Arc<ConfigCheck> = Arc::new(move |config| check_config(config, &layout, mode));
     tokio::spawn(async move {
         while sighup.recv().await.is_some() {
-            if rereads_config && let Err(err) = config_engine.reload().await {
-                error!(%err, "Configuration reload failed; keeping the active configuration");
+            match config_engine.reload(check.as_ref()).await {
+                Ok(applied) => {
+                    info!("Reloaded the configuration on SIGHUP");
+                    if let Some(refresh) = late_refresh.get() {
+                        refresh.refresh(applied).await;
+                    }
+                }
+                Err(err) => {
+                    error!(%err, "Configuration reload failed; keeping the active configuration");
+                }
             }
 
             match ip_sets.reload().await {
@@ -153,6 +215,27 @@ fn spawn_reload_on_sighup(runtime: &RuntimeContext, manager: Option<ClusterManag
             let report = error_pages.reload(config_engine.snapshot()).await;
             info!(?report, "Reloaded custom error pages on SIGHUP");
 
+            if let Some(manager) = &manager {
+                manager.request_sync();
+            }
+        }
+    });
+}
+
+/// A changed `ditch_configs` row passes the same checks as a cluster push.
+fn spawn_database_follower(
+    runtime: &RuntimeContext,
+    manager: Option<ClusterManager>,
+    late_refresh: LateRefresh,
+) {
+    let check: Arc<ConfigCheck> = Arc::new(validate_config);
+    spawn_database_watch(runtime.config_engine.clone(), check, move |applied| {
+        let late_refresh = Arc::clone(&late_refresh);
+        let manager = manager.clone();
+        async move {
+            if let Some(refresh) = late_refresh.get() {
+                refresh.refresh(applied).await;
+            }
             if let Some(manager) = &manager {
                 manager.request_sync();
             }

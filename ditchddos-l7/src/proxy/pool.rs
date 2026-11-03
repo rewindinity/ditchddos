@@ -1,6 +1,6 @@
 use crate::proxy::ProxyError;
 use crate::server::handler::{BodyError, ReqBody, RespBody};
-use crate::tls::ring_crypto_provider;
+use crate::tls::{AcceptAnyServerCert, ring_crypto_provider, system_root_store};
 use bytes::Bytes;
 use http::Uri;
 use http_body::{Body, Frame, SizeHint};
@@ -680,74 +680,15 @@ fn build_upstream_tls_config(tls: &UpstreamTls) -> Result<Arc<rustls::ClientConf
     } else {
         builder
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(AcceptAnyCertificate))
+            .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert))
             .with_no_client_auth()
     };
     cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(Arc::new(cfg))
 }
 
-/// `verify_tls: false`: the operator vouches for the network path to the backend.
-#[derive(Debug)]
-struct AcceptAnyCertificate;
-
-impl rustls::client::danger::ServerCertVerifier for AcceptAnyCertificate {
-    fn verify_server_cert(
-        &self,
-        _end_entity: &rustls::pki_types::CertificateDer<'_>,
-        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: rustls::pki_types::UnixTime,
-    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &ring_crypto_provider().signature_verification_algorithms,
-        )
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &ring_crypto_provider().signature_verification_algorithms,
-        )
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        ring_crypto_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
-}
-
 fn build_default_upstream_tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
-    let mut roots = RootCertStore::empty();
-    let native = rustls_native_certs::load_native_certs();
-    for cert in native.certs {
-        let _ = roots.add(cert);
-    }
-    if roots.is_empty() {
-        roots.add_parsable_certificates(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned());
-    }
-
+    let roots = system_root_store();
     let mut cfg = rustls::ClientConfig::builder_with_provider(ring_crypto_provider())
         .with_safe_default_protocol_versions()
         .map_err(|e| e.to_string())?
