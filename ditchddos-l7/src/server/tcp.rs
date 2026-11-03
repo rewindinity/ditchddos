@@ -1,17 +1,21 @@
-use crate::config::ConfigEngine;
-use crate::server::handler::{BodyError, ReqBody, RequestHandler, dispatch_request};
+use crate::config::{ConfigEngine, Http2Limits, ListenerConfig};
+use crate::server::connection::{Activity, ConnIo, track};
+use crate::server::handler::{BodyError, ReqBody, RequestHandler, RespBody, dispatch_request};
+use crate::server::limits::{ConnectionLimiter, ConnectionSlot};
 use crate::server::metadata::ConnectionMetadata;
 use crate::tls::{
     AcmeChallengeStore, Ja4Transport, NegotiatedAlpn, RecordingStream, TlsPolicyMatrix,
     TlsProtocolVersion, parse_client_hello_records,
 };
-use http::Request;
+use http::header::{CONNECTION, HeaderValue};
+use http::{Request, Response, StatusCode, Version};
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as AutoConnBuilder;
 use std::convert::Infallible;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
@@ -20,13 +24,105 @@ use tokio::time::Instant;
 use tokio_rustls::LazyConfigAcceptor;
 use tracing::{debug, trace, warn};
 
+/// How long a connection closed for idling or a stalled head may take to send a GOAWAY.
+const GRACEFUL_CLOSE: Duration = Duration::from_secs(1);
+
+#[derive(Clone)]
+pub(crate) struct Listening {
+    pub(crate) config_engine: ConfigEngine,
+    pub(crate) acme_challenges: Arc<AcmeChallengeStore>,
+    pub(crate) handler: Arc<dyn RequestHandler>,
+    pub(crate) limiter: Arc<ConnectionLimiter>,
+    pub(crate) quic_port: u16,
+}
+
+pub(crate) async fn serve_request(
+    shared: Listening,
+    meta: Arc<ConnectionMetadata>,
+    activity: Arc<Activity>,
+    max_requests: u64,
+    req: Request<Incoming>,
+) -> Result<Response<RespBody>, Infallible> {
+    let (number, in_flight) = activity.begin_request();
+    let http1 = req.version() <= Version::HTTP_11;
+    let req: Request<ReqBody> = req.map(|incoming| incoming.map_err(BodyError::Hyper).boxed());
+    let mut resp = dispatch_request(
+        req,
+        meta,
+        &shared.config_engine,
+        shared.acme_challenges.as_ref(),
+        shared.handler.as_ref(),
+        shared.quic_port,
+    )
+    .await;
+
+    if http1
+        && max_requests > 0
+        && number >= max_requests
+        && resp.status() != StatusCode::SWITCHING_PROTOCOLS
+    {
+        resp.headers_mut()
+            .insert(CONNECTION, HeaderValue::from_static("close"));
+    }
+    Ok(track(resp, in_flight))
+}
+
+macro_rules! limit_http2 {
+    ($builder:expr, $limits:expr, $streams:expr) => {
+        $builder
+            .timer(TokioTimer::new())
+            .max_concurrent_streams($streams)
+            .max_pending_accept_reset_streams($limits.max_pending_accept_reset_streams)
+            .max_local_error_reset_streams($limits.max_local_error_reset_streams)
+            .max_header_list_size($limits.max_header_list_size)
+    };
+}
+
+/// Header and idle deadlines come from [`Activity`], so hyper's own header timer, which also runs
+/// while a connection idles, stays off.
+macro_rules! drive {
+    ($conn:expr, $activity:expr, $limits:expr, $shutdown:expr, $peer:expr) => {{
+        let conn = $conn;
+        tokio::pin!(conn);
+        tokio::select! {
+            res = conn.as_mut() => {
+                if let Err(err) = res {
+                    trace!(peer = %$peer, error = %err, "Connection closed with error");
+                }
+            }
+            () = $activity.expired($limits.http1, $limits.http2) => {
+                trace!(peer = %$peer, "Closing a connection that idled or stalled in a request head");
+                conn.as_mut().graceful_shutdown();
+                let _ = tokio::time::timeout(GRACEFUL_CLOSE, conn).await;
+            }
+            () = wait_for_shutdown($shutdown) => {
+                conn.as_mut().graceful_shutdown();
+                let _ = conn.await;
+            }
+        }
+    }};
+}
+
+/// Refused sockets are reset rather than closed, so that a flood leaves no `TIME_WAIT` behind.
+fn admit(
+    shared: &Listening,
+    stream: &TcpStream,
+    peer_addr: SocketAddr,
+    limits: &ListenerConfig,
+) -> Option<ConnectionSlot> {
+    match shared.limiter.admit_tcp(peer_addr.ip(), limits) {
+        Ok(slot) => Some(slot),
+        Err(refusal) => {
+            trace!(%peer_addr, ?refusal, "Refusing a TCP connection over the connection limits");
+            let _ = stream.set_zero_linger();
+            None
+        }
+    }
+}
+
 pub(crate) async fn run_http_tcp_listener(
     listener: TcpListener,
-    config_engine: ConfigEngine,
-    acme_challenges: Arc<AcmeChallengeStore>,
-    handler: Arc<dyn RequestHandler>,
-    quic_port: u16,
-    header_read_timeout: Duration,
+    shared: Listening,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let local_fallback = listener.local_addr().ok();
@@ -46,57 +142,40 @@ pub(crate) async fn run_http_tcp_listener(
                         continue;
                     }
                 };
+                let limits = shared.config_engine.load().listeners.clone();
+                let Some(slot) = admit(&shared, &stream, peer_addr, &limits) else {
+                    continue;
+                };
 
                 let _ = stream.set_nodelay(true);
                 let local_addr = stream.local_addr().ok().or(local_fallback).unwrap_or(peer_addr);
                 let conn_meta = Arc::new(ConnectionMetadata::plaintext(peer_addr, local_addr));
-                let cfg_engine = config_engine.clone();
-                let challenges = Arc::clone(&acme_challenges);
-                let req_handler = Arc::clone(&handler);
+                let shared = shared.clone();
                 let mut conn_shutdown = shutdown_rx.clone();
 
                 tokio::spawn(async move {
-                    let svc = service_fn(move |req: Request<Incoming>| {
-                        let meta = Arc::clone(&conn_meta);
-                        let cfg = cfg_engine.clone();
-                        let acme = Arc::clone(&challenges);
-                        let h = Arc::clone(&req_handler);
-                        async move {
-                            let mapped_req: Request<ReqBody> =
-                                req.map(|incoming| incoming.map_err(BodyError::Hyper).boxed());
-                            let resp = dispatch_request(
-                                mapped_req,
-                                meta,
-                                &cfg,
-                                acme.as_ref(),
-                                h.as_ref(),
-                                quic_port,
-                            )
-                            .await;
-                            Ok::<_, Infallible>(resp)
-                        }
+                    let activity = Activity::new(false);
+                    let io = ConnIo::new(stream, peer_addr, Arc::clone(&activity), true, &limits.http2, slot);
+                    let max_requests = limits.http1.max_requests_per_connection;
+                    let svc_activity = Arc::clone(&activity);
+                    let svc = service_fn(move |req| {
+                        serve_request(shared.clone(), Arc::clone(&conn_meta), Arc::clone(&svc_activity), max_requests, req)
                     });
 
                     let mut builder = AutoConnBuilder::new(TokioExecutor::new());
                     builder
                         .http1()
                         .timer(TokioTimer::new())
-                        .header_read_timeout(header_read_timeout)
+                        .header_read_timeout(None)
                         .preserve_header_case(true);
-                    let conn = builder.serve_connection_with_upgrades(TokioIo::new(stream), svc);
-                    tokio::pin!(conn);
-
-                    tokio::select! {
-                        res = conn.as_mut() => {
-                            if let Err(err) = res {
-                                trace!(%peer_addr, error = %err, "Plaintext HTTP connection closed with error");
-                            }
-                        }
-                        _ = wait_for_shutdown(&mut conn_shutdown) => {
-                            conn.as_mut().graceful_shutdown();
-                            let _ = conn.await;
-                        }
-                    }
+                    limit_http2!(builder.http2(), limits.http2, limits.http2.max_concurrent_streams);
+                    drive!(
+                        builder.serve_connection_with_upgrades(TokioIo::new(io), svc),
+                        activity,
+                        limits,
+                        &mut conn_shutdown,
+                        peer_addr
+                    );
                 });
             }
         }
@@ -106,9 +185,7 @@ pub(crate) async fn run_http_tcp_listener(
 pub(crate) async fn run_https_tcp_listener(
     listener: TcpListener,
     policy_matrix: TlsPolicyMatrix,
-    acme_challenges: Arc<AcmeChallengeStore>,
-    handler: Arc<dyn RequestHandler>,
-    quic_port: u16,
+    shared: Listening,
     handshake_timeout: Duration,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
@@ -129,23 +206,25 @@ pub(crate) async fn run_https_tcp_listener(
                         continue;
                     }
                 };
+                let limits = shared.config_engine.load().listeners.clone();
+                let Some(slot) = admit(&shared, &stream, peer_addr, &limits) else {
+                    continue;
+                };
 
                 let _ = stream.set_nodelay(true);
                 let local_addr = stream.local_addr().ok().or(local_fallback).unwrap_or(peer_addr);
                 let matrix = policy_matrix.clone();
-                let challenges = Arc::clone(&acme_challenges);
-                let req_handler = Arc::clone(&handler);
+                let shared = shared.clone();
                 let mut conn_shutdown = shutdown_rx.clone();
 
                 tokio::spawn(async move {
                     serve_https_connection(
                         stream,
+                        slot,
                         peer_addr,
                         local_addr,
                         matrix,
-                        challenges,
-                        req_handler,
-                        quic_port,
+                        shared,
                         handshake_timeout,
                         &mut conn_shutdown,
                     )
@@ -156,15 +235,21 @@ pub(crate) async fn run_https_tcp_listener(
     }
 }
 
+fn stream_limit(limits: &Http2Limits, config: &crate::config::DitchConfig, domain: &str) -> u32 {
+    config
+        .find_domain(domain)
+        .and_then(|domain| domain.limits.max_concurrent_streams)
+        .unwrap_or(limits.max_concurrent_streams)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn serve_https_connection(
     stream: TcpStream,
-    peer_addr: std::net::SocketAddr,
-    local_addr: std::net::SocketAddr,
+    slot: ConnectionSlot,
+    peer_addr: SocketAddr,
+    local_addr: SocketAddr,
     policy_matrix: TlsPolicyMatrix,
-    acme_challenges: Arc<AcmeChallengeStore>,
-    handler: Arc<dyn RequestHandler>,
-    quic_port: u16,
+    shared: Listening,
     handshake_timeout: Duration,
     conn_shutdown: &mut watch::Receiver<bool>,
 ) {
@@ -196,10 +281,10 @@ async fn serve_https_connection(
         .map(str::to_owned)
         .or_else(|| parsed_hello.as_ref().and_then(|h| h.sni.clone()));
 
-    let selected_cfg = match policy_matrix
+    let (selected_cfg, domain) = match policy_matrix
         .select_tcp_server_config(sni.as_deref(), parsed_hello.as_ref())
     {
-        Ok((cfg, _domain)) => cfg,
+        Ok(selected) => selected,
         Err(rejection) => {
             debug!(%peer_addr, ?rejection, "Rejecting TLS ClientHello due to per-domain policy");
             let _ = tokio::time::timeout_at(
@@ -243,67 +328,64 @@ async fn serve_https_connection(
         ja4,
     ));
 
-    let cfg_engine = policy_matrix.config_engine().clone();
-    let svc = service_fn(move |req: Request<Incoming>| {
-        let meta = Arc::clone(&conn_meta);
-        let cfg = cfg_engine.clone();
-        let acme = Arc::clone(&acme_challenges);
-        let h = Arc::clone(&handler);
-        async move {
-            let mapped_req: Request<ReqBody> =
-                req.map(|incoming| incoming.map_err(BodyError::Hyper).boxed());
-            let resp =
-                dispatch_request(mapped_req, meta, &cfg, acme.as_ref(), h.as_ref(), quic_port)
-                    .await;
-            Ok::<_, Infallible>(resp)
-        }
-    });
-
-    match alpn {
-        Some(NegotiatedAlpn::Http2) => {
-            let builder = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
-            let conn = builder.serve_connection(TokioIo::new(tls_stream), svc);
-            tokio::pin!(conn);
-
-            tokio::select! {
-                res = conn.as_mut() => {
-                    if let Err(err) = res {
-                        trace!(%peer_addr, error = %err, "HTTPS H2 connection closed with error");
-                    }
-                }
-                _ = wait_for_shutdown(conn_shutdown) => {
-                    conn.as_mut().graceful_shutdown();
-                    let _ = conn.await;
-                }
-            }
-        }
-        Some(NegotiatedAlpn::Http11) | None => {
-            let mut builder = hyper::server::conn::http1::Builder::new();
-            builder
-                .timer(TokioTimer::new())
-                .header_read_timeout(handshake_timeout)
-                .keep_alive(true)
-                .preserve_header_case(true);
-            let conn = builder
-                .serve_connection(TokioIo::new(tls_stream), svc)
-                .with_upgrades();
-            tokio::pin!(conn);
-
-            tokio::select! {
-                res = conn.as_mut() => {
-                    if let Err(err) = res {
-                        trace!(%peer_addr, error = %err, "HTTPS H1 connection closed with error");
-                    }
-                }
-                _ = wait_for_shutdown(conn_shutdown) => {
-                    conn.as_mut().graceful_shutdown();
-                    let _ = conn.await;
-                }
-            }
-        }
+    let config = shared.config_engine.snapshot();
+    let limits = config.listeners.clone();
+    let http2 = match alpn {
+        Some(NegotiatedAlpn::Http2) => true,
+        Some(NegotiatedAlpn::Http11) | None => false,
         Some(NegotiatedAlpn::Http3 | NegotiatedAlpn::Other(_)) => {
             debug!(%peer_addr, "Closing TCP TLS connection with unsupported negotiated ALPN");
+            return;
         }
+    };
+    let activity = Activity::new(http2);
+    let io = TokioIo::new(ConnIo::new(
+        tls_stream,
+        peer_addr,
+        Arc::clone(&activity),
+        http2,
+        &limits.http2,
+        slot,
+    ));
+    let max_requests = limits.http1.max_requests_per_connection;
+    let svc_activity = Arc::clone(&activity);
+    let svc = service_fn(move |req| {
+        serve_request(
+            shared.clone(),
+            Arc::clone(&conn_meta),
+            Arc::clone(&svc_activity),
+            max_requests,
+            req,
+        )
+    });
+
+    if http2 {
+        let streams = stream_limit(&limits.http2, &config, &domain);
+        drop(config);
+        let mut builder = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
+        limit_http2!(builder, limits.http2, streams);
+        drive!(
+            builder.serve_connection(io, svc),
+            activity,
+            limits,
+            conn_shutdown,
+            peer_addr
+        );
+    } else {
+        drop(config);
+        let mut builder = hyper::server::conn::http1::Builder::new();
+        builder
+            .timer(TokioTimer::new())
+            .header_read_timeout(None)
+            .keep_alive(true)
+            .preserve_header_case(true);
+        drive!(
+            builder.serve_connection(io, svc).with_upgrades(),
+            activity,
+            limits,
+            conn_shutdown,
+            peer_addr
+        );
     }
 }
 

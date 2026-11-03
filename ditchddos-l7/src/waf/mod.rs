@@ -28,6 +28,7 @@ pub use network::NetworkFilter;
 pub use path::{PathFilter, RequestPath};
 pub use policy::{DomainPolicy, WafConfigError};
 pub use rate_limit::RateLimitFilter;
+pub(crate) use rate_limit::rate_bucket;
 pub use verdict::{BanPreset, WafDecision, WafVerdict};
 
 use policy::PolicyCache;

@@ -1,5 +1,7 @@
 pub(crate) mod admin;
+mod connection;
 pub mod handler;
+mod limits;
 pub mod metadata;
 mod quic;
 mod tcp;
@@ -13,7 +15,7 @@ use crate::optimization::ResponseCache;
 use crate::proxy::ReverseProxy;
 use crate::telemetry::{Telemetry, TelemetryService};
 use crate::tls::{AcmeChallengeStore, AcmeManager, CertRegistry, TlsError, TlsPolicyMatrix};
-use crate::waf::{WafConfigError, WafEngine};
+use crate::waf::{BanSink, NoopBanSink, WafConfigError, WafEngine};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,6 +29,7 @@ pub use handler::{
     BodyError, DefaultL7Handler, FnRequestHandler, ReqBody, RequestHandler, RespBody,
     empty_response_body, full_response_body,
 };
+pub use limits::raise_nofile_limit;
 pub use metadata::{ConnectionMetadata, RequestContext, TransportSecurity};
 
 pub const DEFAULT_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -74,6 +77,7 @@ pub struct L7ServerBuilder {
     turnstile: Option<TurnstileClient>,
     telemetry: Option<Telemetry>,
     custom_handler: Option<Arc<dyn RequestHandler>>,
+    ban_sink: Option<Arc<dyn BanSink>>,
     handshake_timeout: Duration,
     http_bind_override: Option<SocketAddr>,
     https_bind_override: Option<SocketAddr>,
@@ -95,6 +99,7 @@ impl L7ServerBuilder {
             turnstile: None,
             telemetry: None,
             custom_handler: None,
+            ban_sink: None,
             handshake_timeout: DEFAULT_TLS_HANDSHAKE_TIMEOUT,
             http_bind_override: None,
             https_bind_override: None,
@@ -120,6 +125,7 @@ impl L7ServerBuilder {
         );
 
         Ok(Self::new(runtime.config_engine.clone())
+            .ban_sink(Arc::new(runtime.bans.clone()))
             .cert_registry(registry)
             .acme_challenges(challenges)
             .acme_manager(acme_manager)
@@ -212,6 +218,13 @@ impl L7ServerBuilder {
         self
     }
 
+    /// Receives the bans for connection floods (`listeners.connection_flood_ban`).
+    #[must_use]
+    pub fn ban_sink(mut self, ban_sink: Arc<dyn BanSink>) -> Self {
+        self.ban_sink = Some(ban_sink);
+        self
+    }
+
     #[must_use]
     pub const fn handshake_timeout(mut self, timeout: Duration) -> Self {
         self.handshake_timeout = timeout;
@@ -292,41 +305,44 @@ impl L7ServerBuilder {
                 source,
             })?;
 
+        let quic_base = policy_matrix.quic_server_config();
         let (https_listener, https_tcp_addr, quic_endpoint, https_udp_addr) =
-            bind_https_tcp_and_quic_udp(requested_https, policy_matrix.quic_server_config())
-                .await?;
+            bind_https_tcp_and_quic_udp(
+                requested_https,
+                quic::server_config(quic_base.clone(), &self.config_engine.load()),
+            )
+            .await?;
 
         let telemetry_service = telemetry.start(self.config_engine.clone(), self.ip_sets);
 
         let quic_port = https_udp_addr.port();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
+        let shared = tcp::Listening {
+            config_engine: self.config_engine.clone(),
+            acme_challenges: Arc::clone(&acme_challenges),
+            handler,
+            limiter: Arc::new(limits::ConnectionLimiter::new(
+                self.ban_sink.unwrap_or_else(|| Arc::new(NoopBanSink)),
+            )),
+            quic_port,
+        };
         let http_task = tokio::spawn(tcp::run_http_tcp_listener(
             http_listener,
-            self.config_engine.clone(),
-            Arc::clone(&acme_challenges),
-            Arc::clone(&handler),
-            quic_port,
-            self.handshake_timeout,
+            shared.clone(),
             shutdown_rx.clone(),
         ));
-
         let https_task = tokio::spawn(tcp::run_https_tcp_listener(
             https_listener,
             policy_matrix,
-            Arc::clone(&acme_challenges),
-            Arc::clone(&handler),
-            quic_port,
+            shared.clone(),
             self.handshake_timeout,
             shutdown_rx.clone(),
         ));
-
         let h3_task = tokio::spawn(quic::run_h3_udp_listener(
             quic_endpoint,
-            self.config_engine.clone(),
-            Arc::clone(&acme_challenges),
-            handler,
-            quic_port,
+            quic_base,
+            shared,
             self.handshake_timeout,
             shutdown_rx.clone(),
         ));

@@ -150,6 +150,14 @@ pub struct ListenerConfig {
     pub panel_bind: String,
     pub acme_contact_email: Option<String>,
     pub acme_staging: bool,
+    /// Open TCP connections across both TCP listeners. `None` derives it from `RLIMIT_NOFILE`.
+    pub max_connections: Option<usize>,
+    /// Counted across HTTP/1.1, HTTP/2 and QUIC, per address or IPv6 `/64`. `0` is unlimited.
+    pub max_connections_per_ip: usize,
+    pub connection_flood_ban: ConnectionFloodBan,
+    pub http1: Http1Limits,
+    pub http2: Http2Limits,
+    pub quic: QuicLimits,
 }
 
 impl Default for ListenerConfig {
@@ -160,6 +168,109 @@ impl Default for ListenerConfig {
             panel_bind: "127.0.0.1:8080".to_string(),
             acme_contact_email: None,
             acme_staging: false,
+            max_connections: None,
+            max_connections_per_ip: 256,
+            connection_flood_ban: ConnectionFloodBan::default(),
+            http1: Http1Limits::default(),
+            http2: Http2Limits::default(),
+            quic: QuicLimits::default(),
+        }
+    }
+}
+
+/// Bans an address under the `ratelimit` preset once the connections refused to it within
+/// [`CONNECTION_FLOOD_WINDOW_SECS`] reach `factor` times `max_connections_per_ip`. `0` is off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConnectionFloodBan {
+    pub factor: u32,
+    pub ban_secs: u64,
+}
+
+pub const CONNECTION_FLOOD_WINDOW_SECS: u64 = 10;
+
+impl Default for ConnectionFloodBan {
+    fn default() -> Self {
+        Self {
+            factor: 0,
+            ban_secs: 600,
+        }
+    }
+}
+
+/// `0` turns a timeout or count off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Http1Limits {
+    /// From the first byte of a request head, and for the first request from the end of the TLS
+    /// handshake.
+    pub header_read_timeout_secs: u64,
+    /// With no request in flight and no new request started.
+    pub keep_alive_timeout_secs: u64,
+    pub max_requests_per_connection: u64,
+}
+
+impl Default for Http1Limits {
+    fn default() -> Self {
+        Self {
+            header_read_timeout_secs: 10,
+            keep_alive_timeout_secs: 30,
+            max_requests_per_connection: 1000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Http2Limits {
+    pub max_concurrent_streams: u32,
+    /// Streams the client reset before they were accepted (rapid reset).
+    pub max_pending_accept_reset_streams: usize,
+    /// Streams the server had to reset because of client errors (MadeYouReset).
+    pub max_local_error_reset_streams: usize,
+    pub max_header_list_size: u32,
+    /// With no stream open. `0` is off.
+    pub idle_timeout_secs: u64,
+    /// Non-ACK frames per second; one over closes the connection. `0` is unlimited.
+    pub max_settings_per_sec: u32,
+    pub max_pings_per_sec: u32,
+    pub max_resets_per_sec: u32,
+}
+
+impl Default for Http2Limits {
+    fn default() -> Self {
+        Self {
+            max_concurrent_streams: 128,
+            max_pending_accept_reset_streams: 20,
+            max_local_error_reset_streams: 256,
+            max_header_list_size: 16 * 1024,
+            idle_timeout_secs: 60,
+            max_settings_per_sec: 10,
+            max_pings_per_sec: 10,
+            max_resets_per_sec: 100,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QuicLimits {
+    pub max_concurrent_bidi_streams: u32,
+    /// HTTP/3 needs three for the control and QPACK streams, so less is raised to three.
+    pub max_concurrent_uni_streams: u32,
+    pub idle_timeout_secs: u64,
+    /// Handshakes in progress above which unvalidated clients must answer a `Retry` first. `0` is
+    /// off.
+    pub retry_above_handshakes: usize,
+}
+
+impl Default for QuicLimits {
+    fn default() -> Self {
+        Self {
+            max_concurrent_bidi_streams: 128,
+            max_concurrent_uni_streams: 3,
+            idle_timeout_secs: 30,
+            retry_above_handshakes: 256,
         }
     }
 }
@@ -236,6 +347,9 @@ pub struct DomainLimits {
     pub max_ws_connections_per_ip: u32,
     pub max_ws_frames_per_sec: u32,
     pub max_ws_frame_size: usize,
+    /// Overrides `listeners.http2.max_concurrent_streams` and
+    /// `listeners.quic.max_concurrent_bidi_streams` for connections whose SNI names this domain.
+    pub max_concurrent_streams: Option<u32>,
 }
 
 impl Default for DomainLimits {
@@ -248,6 +362,7 @@ impl Default for DomainLimits {
             max_ws_connections_per_ip: 15,
             max_ws_frames_per_sec: 60,
             max_ws_frame_size: 64 * 1024,
+            max_concurrent_streams: None,
         }
     }
 }

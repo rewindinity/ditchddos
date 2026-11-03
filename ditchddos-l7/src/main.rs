@@ -17,6 +17,7 @@ async fn main() -> Result<()> {
         .init();
 
     let args = CliArgs::parse();
+    ditchddos_l7::server::raise_nofile_limit();
     let runtime = RuntimeContext::bootstrap(&args)
         .await
         .context("failed to bootstrap DitchDDoS runtime")?;

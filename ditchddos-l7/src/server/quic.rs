@@ -1,14 +1,16 @@
-use crate::config::ConfigEngine;
-use crate::server::handler::{BodyError, ReqBody, RequestHandler, dispatch_request};
+use crate::config::{DitchConfig, QuicLimits};
+use crate::server::handler::{BodyError, ReqBody, dispatch_request};
+use crate::server::limits::HandshakeGuard;
 use crate::server::metadata::ConnectionMetadata;
-use crate::server::tcp::wait_for_shutdown;
-use crate::tls::{AcmeChallengeStore, NegotiatedAlpn, QuicHandshakeMetadata};
+use crate::server::tcp::{Listening, wait_for_shutdown};
+use crate::tls::{NegotiatedAlpn, QuicHandshakeMetadata};
 use bytes::{Buf, Bytes};
 use h3::server::RequestStream;
 use http::header::{CONNECTION, HeaderName, TRANSFER_ENCODING, UPGRADE};
 use http::{Request, Response, Version};
 use http_body::{Body, Frame};
 use http_body_util::BodyExt;
+use quinn::VarInt;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -19,16 +21,67 @@ use tracing::{debug, trace};
 const KEEP_ALIVE_HEADER: HeaderName = HeaderName::from_static("keep-alive");
 const PROXY_CONNECTION_HEADER: HeaderName = HeaderName::from_static("proxy-connection");
 
+const MIN_UNI_STREAMS: u32 = 3;
+const H3_EXCESSIVE_LOAD: u32 = 0x107;
+
+/// `MAX_STREAMS` can only grow, so the handshake offers the lowest count any domain allows and
+/// [`serve_quic_connection`] raises it once SNI names the domain.
+fn initial_bidi_streams(config: &DitchConfig) -> u32 {
+    config
+        .domains
+        .iter()
+        .filter_map(|domain| domain.limits.max_concurrent_streams)
+        .fold(config.listeners.quic.max_concurrent_bidi_streams, u32::min)
+}
+
+fn bidi_streams_for(config: &DitchConfig, sni: Option<&str>) -> u32 {
+    sni.and_then(|sni| config.find_domain(sni))
+        .and_then(|domain| domain.limits.max_concurrent_streams)
+        .unwrap_or(config.listeners.quic.max_concurrent_bidi_streams)
+}
+
+fn transport_config(limits: &QuicLimits, bidi_streams: u32) -> Arc<quinn::TransportConfig> {
+    let mut transport = quinn::TransportConfig::default();
+    transport
+        .max_concurrent_bidi_streams(VarInt::from_u32(bidi_streams))
+        .max_concurrent_uni_streams(VarInt::from_u32(
+            limits.max_concurrent_uni_streams.max(MIN_UNI_STREAMS),
+        ))
+        .max_idle_timeout(
+            (limits.idle_timeout_secs > 0)
+                .then(|| {
+                    Duration::from_secs(limits.idle_timeout_secs)
+                        .try_into()
+                        .ok()
+                })
+                .flatten(),
+        );
+    Arc::new(transport)
+}
+
+#[must_use]
+pub(crate) fn server_config(
+    mut base: quinn::ServerConfig,
+    config: &DitchConfig,
+) -> quinn::ServerConfig {
+    base.transport_config(transport_config(
+        &config.listeners.quic,
+        initial_bidi_streams(config),
+    ));
+    base
+}
+
 pub(crate) async fn run_h3_udp_listener(
     endpoint: quinn::Endpoint,
-    config_engine: ConfigEngine,
-    acme_challenges: Arc<AcmeChallengeStore>,
-    handler: Arc<dyn RequestHandler>,
-    quic_port: u16,
+    base_config: quinn::ServerConfig,
+    shared: Listening,
     handshake_timeout: Duration,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let local_fallback = endpoint.local_addr().ok();
+    let mut config_changes = shared.config_engine.subscribe();
+    let transport = |config: &DitchConfig| (config.listeners.quic, initial_bidi_streams(config));
+    let mut applied = transport(&shared.config_engine.load());
 
     loop {
         tokio::select! {
@@ -38,27 +91,44 @@ pub(crate) async fn run_h3_udp_listener(
                 endpoint.close(0u32.into(), b"server shutting down");
                 break;
             }
+            Ok(()) = config_changes.changed() => {
+                let config = shared.config_engine.snapshot();
+                let wanted = transport(&config);
+                if wanted != applied {
+                    endpoint.set_server_config(Some(server_config(base_config.clone(), &config)));
+                    applied = wanted;
+                }
+            }
             maybe_incoming = endpoint.accept() => {
                 let Some(incoming) = maybe_incoming else {
                     break;
                 };
 
                 let peer_addr = incoming.remote_address();
+                let limits = shared.config_engine.load().listeners.clone();
+                if !shared.limiter.has_room(peer_addr.ip(), &limits) {
+                    trace!(%peer_addr, "Refusing a QUIC connection over the per-IP limit");
+                    incoming.refuse();
+                    continue;
+                }
+                let threshold = limits.quic.retry_above_handshakes;
+                if threshold > 0 && shared.limiter.handshakes() >= threshold && incoming.may_retry() {
+                    let _ = incoming.retry();
+                    continue;
+                }
+
+                let handshake = shared.limiter.begin_handshake();
                 let local_addr = local_fallback.unwrap_or(peer_addr);
-                let cfg_engine = config_engine.clone();
-                let challenges = Arc::clone(&acme_challenges);
-                let req_handler = Arc::clone(&handler);
+                let shared = shared.clone();
                 let mut conn_shutdown = shutdown_rx.clone();
 
                 tokio::spawn(async move {
                     serve_quic_connection(
                         incoming,
+                        handshake,
                         peer_addr,
                         local_addr,
-                        cfg_engine,
-                        challenges,
-                        req_handler,
-                        quic_port,
+                        shared,
                         handshake_timeout,
                         &mut conn_shutdown,
                     )
@@ -69,15 +139,12 @@ pub(crate) async fn run_h3_udp_listener(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn serve_quic_connection(
     incoming: quinn::Incoming,
+    handshake: HandshakeGuard,
     peer_addr: std::net::SocketAddr,
     local_addr: std::net::SocketAddr,
-    config_engine: ConfigEngine,
-    acme_challenges: Arc<AcmeChallengeStore>,
-    handler: Arc<dyn RequestHandler>,
-    quic_port: u16,
+    shared: Listening,
     handshake_timeout: Duration,
     conn_shutdown: &mut watch::Receiver<bool>,
 ) {
@@ -89,6 +156,17 @@ async fn serve_quic_connection(
         }
         Err(_) => {
             debug!(%peer_addr, "QUIC TLS 1.3 handshake timed out");
+            return;
+        }
+    };
+    drop(handshake);
+
+    let config = shared.config_engine.snapshot();
+    let _slot = match shared.limiter.admit_quic(peer_addr.ip(), &config.listeners) {
+        Ok(slot) => slot,
+        Err(refusal) => {
+            trace!(%peer_addr, ?refusal, "Closing a QUIC connection over the per-IP limit");
+            quic_conn.close(VarInt::from_u32(H3_EXCESSIVE_LOAD), b"too many connections");
             return;
         }
     };
@@ -104,6 +182,12 @@ async fn serve_quic_connection(
         ),
         None => (None, Some(NegotiatedAlpn::Http3), None),
     };
+
+    let streams = bidi_streams_for(&config, sni.as_deref());
+    if streams > initial_bidi_streams(&config) {
+        quic_conn.set_max_concurrent_bi_streams(VarInt::from_u32(streams));
+    }
+    drop(config);
 
     let conn_meta = Arc::new(ConnectionMetadata::quic(
         peer_addr, local_addr, sni, alpn, ja4,
@@ -129,14 +213,10 @@ async fn serve_quic_connection(
                 match accepted {
                     Ok(Some(resolver)) => {
                         let meta = Arc::clone(&conn_meta);
-                        let cfg = config_engine.clone();
-                        let acme = Arc::clone(&acme_challenges);
-                        let h = Arc::clone(&handler);
+                        let shared = shared.clone();
 
                         tokio::spawn(async move {
-                            if let Err(err) =
-                                handle_h3_request(resolver, meta, cfg, acme, h, quic_port).await
-                            {
+                            if let Err(err) = handle_h3_request(resolver, meta, shared).await {
                                 trace!(%peer_addr, error = ?err, "HTTP/3 request stream ended with error");
                             }
                         });
@@ -155,10 +235,7 @@ async fn serve_quic_connection(
 async fn handle_h3_request(
     resolver: h3::server::RequestResolver<h3_quinn::Connection, Bytes>,
     conn_meta: Arc<ConnectionMetadata>,
-    config_engine: ConfigEngine,
-    acme_challenges: Arc<AcmeChallengeStore>,
-    handler: Arc<dyn RequestHandler>,
-    quic_port: u16,
+    shared: Listening,
 ) -> Result<(), h3::error::StreamError> {
     let (req_head, stream) = resolver.resolve_request().await?;
     let (mut send_stream, recv_stream) = stream.split();
@@ -172,10 +249,10 @@ async fn handle_h3_request(
     let response = dispatch_request(
         req,
         conn_meta,
-        &config_engine,
-        acme_challenges.as_ref(),
-        handler.as_ref(),
-        quic_port,
+        &shared.config_engine,
+        shared.acme_challenges.as_ref(),
+        shared.handler.as_ref(),
+        shared.quic_port,
     )
     .await;
 

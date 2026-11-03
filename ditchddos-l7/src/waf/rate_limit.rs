@@ -13,7 +13,7 @@ const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 
 /// One host usually controls a whole `/64`, so counting single addresses would let it rotate past
 /// the limit and fill the table.
-fn rate_bucket(ip: IpAddr) -> IpAddr {
+pub(crate) fn rate_bucket(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V4(_) => ip,
         IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from(u128::from(v6) & (u128::MAX << 64))),
