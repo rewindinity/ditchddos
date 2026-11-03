@@ -1,5 +1,5 @@
-use super::maps::{CidrRule, PRESET_GEOBLOCK, PRESET_MALICIOUS, XdpError, XdpMaps};
-use crate::config::{ConfigEngine, XdpConfig};
+use super::maps::{CidrRule, PRESET_GEOBLOCK, PRESET_MALICIOUS, PRESET_NONE, XdpError, XdpMaps};
+use crate::config::{ConfigEngine, DitchConfig, MonitorVerifyMode, XdpConfig};
 use crate::ipset::{IpSetCategory, IpSetManager, IpSetSnapshot, read_networks, strip_cidr_suffix};
 use crate::xdp::CIDR_SET_MANAGED;
 use ip_network::IpNetwork;
@@ -31,12 +31,15 @@ pub struct SyncReport {
 /// deselected meanwhile, and a prefix held by two sets survives losing one of them. A disabled
 /// preset's prefixes stay out entirely, because one trie returns only the longest match, and a
 /// disabled entry would hide a shorter entry of an enabled preset.
+///
+/// Uptime monitor sets go in as `pass` entries while a domain verifies monitors by address, so that
+/// geoblocking cannot drop a monitor before the L7 fast path answers it.
 #[derive(Debug)]
 pub struct XdpManager {
     maps: Arc<XdpMaps>,
     engine: ConfigEngine,
     ip_sets: IpSetManager,
-    synced: Mutex<Option<(XdpConfig, u64)>>,
+    synced: Mutex<Option<(XdpConfig, bool, u64)>>,
 }
 
 impl XdpManager {
@@ -106,7 +109,8 @@ impl XdpManager {
         let mut synced = self.synced.lock().expect("sync lock");
         let config = self.engine.snapshot();
         let sets = self.ip_sets.snapshot();
-        let wanted = (config.xdp.clone(), sets.generation());
+        let monitors = monitors_pass_by_address(&config);
+        let wanted = (config.xdp.clone(), monitors, sets.generation());
         if synced.as_ref() == Some(&wanted) {
             return Ok(None);
         }
@@ -114,7 +118,7 @@ impl XdpManager {
         // Off before the trie changes and on after it, so that a preset never acts on a partial
         // set: turning one off takes effect at once, however long its prefixes take to remove.
         self.maps.disable_presets(&config.xdp)?;
-        let report = self.reconcile(&config.xdp, &sets);
+        let report = self.reconcile(&config.xdp, monitors, &sets);
         self.maps.apply_presets(&config.xdp)?;
 
         let report = report?;
@@ -122,12 +126,17 @@ impl XdpManager {
         Ok(Some(report))
     }
 
-    fn reconcile(&self, config: &XdpConfig, sets: &IpSetSnapshot) -> Result<SyncReport, XdpError> {
+    fn reconcile(
+        &self,
+        config: &XdpConfig,
+        monitors: bool,
+        sets: &IpSetSnapshot,
+    ) -> Result<SyncReport, XdpError> {
         let mut actual = self.maps.cidr_entries()?;
         actual.sort_unstable_by_key(|(network, _)| *network);
 
         let mut lists = Vec::new();
-        for set in selected_sets(config, sets) {
+        for set in selected_sets(config, monitors, sets) {
             match read_networks(&set.path) {
                 Ok(networks) => lists.push((set.rule, networks)),
                 // The same as a failed reload: a list that cannot be read must not lift its blocks.
@@ -199,9 +208,33 @@ fn managed_set_id(preset: u8, name: &str) -> u16 {
     CIDR_SET_MANAGED | ((hash ^ (hash >> 16)) & 0x7fff) as u16
 }
 
-/// Malicious sets sort first, so that they name a prefix they share with a country.
-fn selected_sets(config: &XdpConfig, sets: &IpSetSnapshot) -> Vec<SelectedSet> {
-    let mut selected = Vec::new();
+/// `ua_only` trusts any address, so its monitors get no address whitelisted at L3.
+fn monitors_pass_by_address(config: &DitchConfig) -> bool {
+    config.domains.iter().any(|domain| {
+        let monitor = &domain.uptime_monitor;
+        monitor.enabled
+            && matches!(
+                monitor.verify_mode,
+                MonitorVerifyMode::IpOnly | MonitorVerifyMode::IpAndUa
+            )
+    })
+}
+
+/// Monitors sort first, so that a prefix they share with a blocklist stays reachable, and malicious
+/// sets come next, so that they name a prefix they share with a country.
+fn selected_sets(config: &XdpConfig, monitors: bool, sets: &IpSetSnapshot) -> Vec<SelectedSet> {
+    let mut selected: Vec<SelectedSet> = sets
+        .sets()
+        .iter()
+        .filter(|set| monitors && set.category == IpSetCategory::Uptime)
+        .map(|set| SelectedSet {
+            name: set.name.clone(),
+            path: set.path.clone(),
+            rule: CidrRule::pass(managed_set_id(PRESET_NONE, &set.name)),
+        })
+        .collect();
+    selected.sort_by(|a, b| a.name.cmp(&b.name));
+
     for (enabled, names, category, preset) in [
         (
             config.preset_malicious,
@@ -310,6 +343,7 @@ fn plan_changes(actual: &[Entry], desired: &[Entry]) -> Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::xdp::CIDR_ACTION_PASS;
 
     const GEO: CidrRule = CidrRule::drop(PRESET_GEOBLOCK, CIDR_SET_MANAGED | 1);
     const OTHER_GEO: CidrRule = CidrRule::drop(PRESET_GEOBLOCK, CIDR_SET_MANAGED | 2);
@@ -407,6 +441,80 @@ mod tests {
 
         assert_eq!(merged.len(), 2);
         assert_eq!(too_broad, 0);
+    }
+
+    #[test]
+    fn monitors_pass_at_l3_only_where_their_address_is_what_is_verified() {
+        let config = |enabled, verify_mode| {
+            let mut domain: crate::config::DomainConfig =
+                serde_json::from_value(serde_json::json!({
+                    "domain": "example.com",
+                    "mode": { "type": "proxy", "backend_url": "http://127.0.0.1:1" }
+                }))
+                .expect("domain config");
+            domain.uptime_monitor.enabled = enabled;
+            domain.uptime_monitor.verify_mode = verify_mode;
+            DitchConfig {
+                domains: vec![domain],
+                ..DitchConfig::default()
+            }
+        };
+
+        assert!(monitors_pass_by_address(&config(
+            true,
+            MonitorVerifyMode::IpOnly
+        )));
+        assert!(monitors_pass_by_address(&config(
+            true,
+            MonitorVerifyMode::IpAndUa
+        )));
+        assert!(!monitors_pass_by_address(&config(
+            true,
+            MonitorVerifyMode::UaOnly
+        )));
+        assert!(!monitors_pass_by_address(&config(
+            false,
+            MonitorVerifyMode::IpOnly
+        )));
+        assert!(!monitors_pass_by_address(&DitchConfig::default()));
+    }
+
+    #[tokio::test]
+    async fn monitor_sets_are_selected_as_pass_entries_ahead_of_blocklists() {
+        let base = tempfile::TempDir::new().expect("tempdir");
+        let layout = crate::layout::DirectoryLayout::new(base.path());
+        layout.ensure_directories().expect("dirs");
+        let write = |dir: &std::path::Path, name: &str| {
+            std::fs::write(dir.join(name), "192.0.2.0/24\n").expect("write set");
+        };
+        write(layout.ipsets_uptime_dir(), "monitors.cidr");
+        write(layout.ipsets_geoip_dir(), "XX.cidr");
+        let sets = IpSetManager::load_from_layout(&layout)
+            .await
+            .expect("sets")
+            .snapshot();
+        let xdp = XdpConfig {
+            preset_geoblock: true,
+            xdp_geoblock_sets: vec!["XX".to_string()],
+            ..XdpConfig::default()
+        };
+
+        let selected = selected_sets(&xdp, true, &sets);
+        let rules: Vec<_> = selected.iter().map(|set| set.rule).collect();
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0].action, CIDR_ACTION_PASS);
+        assert!(rules[0].is_managed());
+        assert_eq!(rules[1].preset_id, PRESET_GEOBLOCK);
+
+        let lists = selected
+            .iter()
+            .map(|set| (set.rule, vec![network("192.0.2.0/24")]))
+            .collect();
+        assert_eq!(merge_sets(lists).0, [(network("192.0.2.0/24"), rules[0])]);
+
+        let without_monitors = selected_sets(&xdp, false, &sets);
+        assert_eq!(without_monitors.len(), 1);
+        assert_eq!(without_monitors[0].rule.preset_id, PRESET_GEOBLOCK);
     }
 
     #[test]

@@ -701,7 +701,8 @@ async fn the_verify_endpoint_counts_towards_the_rate_limit() {
     let sink = Arc::new(RecordingSink::default());
     let mut protected = domain(HOST_NAME, &backend);
     protected.waf.rate_limit.soft_limit_requests = 0;
-    protected.waf.rate_limit.hard_limit_requests = 2;
+    // The challenge page is a challenged request, which counts as well.
+    protected.waf.rate_limit.hard_limit_requests = 3;
     protected.waf.rate_limit.window_secs = 60;
     let edge = Edge::start(
         vec![protected],

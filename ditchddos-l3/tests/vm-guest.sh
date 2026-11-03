@@ -183,6 +183,7 @@ scenario_l7() {
     "domain": "e2e.test",
     "mode": { "type": "static", "root_dir": "/tmp/l7/site" },
     "optimization": { "cache_enabled": false },
+    "uptime_monitor": { "enabled": true, "verify_mode": "ua_only" },
     "waf": { "anti_bot": { "cli_tools_action": "pass" } }
   }]
 }
@@ -228,6 +229,14 @@ JSON
 	check "L7 restarts while detached" eventually status_is 200 /
 	check "L7 warns when nothing is attached" output_has 'not attached to any interface' cat /tmp/l7/log
 	check "the API admits nothing is enforced" api_has '"enforced":false'
+	check "full-drop bans while detached" status_is 403 /.env
+	check "L7 rejects the banned client itself" status_is 403 /
+	xdp attach -B -o "$OBJECT" v0 >/dev/null
+	check "attaching hands the ban back to L3" eventually times_out
+	xdp detach
+	check "detaching hands it to L7 again" eventually status_is 403 /
+	api -X DELETE "$API/cluster/v1/xdp/bans/10.99.0.2" >/dev/null
+	check "unbanning lets the client back in at L7" status_is 200 /
 	kill -9 "$node"
 	wait "$node" 2>/dev/null
 
@@ -246,6 +255,7 @@ JSON
 
 config_list() { sed -z -i "s/\"$1\": *\[[^]]*\]/\"$1\": [$2]/" /tmp/l7/config.json; }
 config_flag() { sed -i "s/\"$1\": *[a-z]*/\"$1\": $2/" /tmp/l7/config.json; }
+config_monitors() { sed -i "s/\"verify_mode\": *\"[a-z_]*\"/\"verify_mode\": \"$1\"/" /tmp/l7/config.json; }
 push_config() {
 	api -X PUT -H 'Content-Type: application/json' --data-binary @/tmp/l7/config.json \
 		"$API/cluster/v1/config" >/dev/null
@@ -331,6 +341,14 @@ scenario_set_sync() {
 	check "the sync leaves operator entries alone" reachable
 	xdp cidr del 10.99.0.2/32
 	check "the set applies again without the whitelist" unreachable
+
+	push_set uptime monitors.cidr 10.99.0.2/32
+	config_monitors ip_only
+	push_config
+	check "a monitor verified by address passes geoblocking at L3" eventually reachable
+	config_monitors ua_only
+	push_config
+	check "a monitor verified by its agent alone gets no L3 whitelist" eventually unreachable
 
 	stop_l7
 	check "synced sets stay enforced with L7 dead" unreachable

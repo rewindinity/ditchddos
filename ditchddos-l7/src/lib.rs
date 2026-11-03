@@ -56,7 +56,7 @@ pub use telemetry::{
 pub use tls::{AcmeChallengeStore, AcmeError, AcmeManager, CertRegistry, Ja4Fingerprint, TlsError};
 pub use uptime::{BackendHealth, HealthTracker, UptimeFastPath};
 pub use waf::{
-    BanPreset, BanRequest, BanSink, NoopBanSink, WafConfigError, WafDecision, WafEngine,
+    BanLookup, BanPreset, BanRequest, BanSink, NoopBanSink, WafConfigError, WafDecision, WafEngine,
     WafRequest, WafRule, WafVerdict,
 };
 pub use xdp::{

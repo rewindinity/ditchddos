@@ -11,7 +11,7 @@ use ditchddos_l7::layout::DirectoryLayout;
 use ditchddos_l7::server::{L7Server, ServerError};
 use ditchddos_l7::tls::{CertRegistry, load_certified_key_from_pem_bytes, ring_crypto_provider};
 use ditchddos_l7::waf::{BanPreset, BanRequest, BanSink, WafConfigError, WafEngine, WafRequest};
-use ditchddos_l7::{CliArgs, RuntimeContext};
+use ditchddos_l7::{CliArgs, RuntimeContext, XdpControl};
 use http::header::{HOST, USER_AGENT};
 use http::{HeaderMap, Request, Response, StatusCode, Version};
 use http_body_util::{BodyExt, Empty, Full};
@@ -606,76 +606,190 @@ async fn send_over_tls(
     sender.send_request(req).await.expect("send").status()
 }
 
+struct TlsEdge {
+    _tmp: TempDir,
+    engine: ConfigEngine,
+    server: L7Server,
+    root: CertificateDer<'static>,
+    observed: Arc<Mutex<Option<String>>>,
+}
+
+impl TlsEdge {
+    async fn start(backend: &Backend) -> Self {
+        let (tmp, layout) = prepare_layout();
+        let certified = rcgen::generate_simple_self_signed(vec![HOST_NAME.to_string()])
+            .expect("self-signed cert");
+        let key = load_certified_key_from_pem_bytes(
+            certified.cert.pem().as_bytes(),
+            certified.signing_key.serialize_pem().as_bytes(),
+            HOST_NAME,
+        )
+        .expect("load key");
+        let registry = Arc::new(CertRegistry::new());
+        registry.upsert(HOST_NAME, key);
+
+        let engine = ConfigEngine::load_or_init_local(layout.config_file()).expect("config");
+        engine
+            .save_local(config_with(vec![domain(backend)]))
+            .expect("save config");
+        let ip_sets = IpSetManager::load_from_layout(&layout)
+            .await
+            .expect("load IP sets");
+
+        let observed = Arc::new(Mutex::new(None));
+        let observed_by_rule = Arc::clone(&observed);
+        let waf = WafEngine::standard(ip_sets).with_rule(move |request: &WafRequest<'_>| {
+            let fingerprint = request.ctx.connection().ja4().map(ToString::to_string);
+            *observed_by_rule.lock().expect("lock") = fingerprint;
+            None
+        });
+        let server = L7Server::builder(engine.clone())
+            .cert_registry(registry)
+            .waf_engine(waf)
+            .http_bind("127.0.0.1:0".parse().expect("addr"))
+            .https_bind("127.0.0.1:0".parse().expect("addr"))
+            .bind_and_spawn()
+            .await
+            .expect("bind edge");
+
+        Self {
+            _tmp: tmp,
+            engine,
+            server,
+            root: certified.cert.der().clone(),
+            observed,
+        }
+    }
+
+    /// Only requests that pass every standard layer reach the observing rule.
+    fn last_fingerprint(&self) -> String {
+        self.observed
+            .lock()
+            .expect("lock")
+            .take()
+            .expect("the handshake produced a JA4")
+    }
+
+    fn list_tool(&self, fingerprint: String) {
+        let mut config = (**self.engine.load()).clone();
+        config.domains[0].waf.anti_bot.ja4_tool_fingerprints = vec![fingerprint];
+        self.engine.save_local(config).expect("save config");
+    }
+}
+
 #[tokio::test]
 async fn browser_claim_over_a_tool_tls_stack_is_rejected() {
     let backend = Backend::spawn().await;
-    let (tmp, layout) = prepare_layout();
-    let certified =
-        rcgen::generate_simple_self_signed(vec![HOST_NAME.to_string()]).expect("self-signed cert");
-    let key = load_certified_key_from_pem_bytes(
-        certified.cert.pem().as_bytes(),
-        certified.signing_key.serialize_pem().as_bytes(),
-        HOST_NAME,
-    )
-    .expect("load key");
-    let registry = Arc::new(CertRegistry::new());
-    registry.upsert(HOST_NAME, key);
-    let root = certified.cert.der().clone();
-
-    let engine = ConfigEngine::load_or_init_local(layout.config_file()).expect("config");
-    engine
-        .save_local(config_with(vec![domain(&backend)]))
-        .expect("save config");
-    let ip_sets = IpSetManager::load_from_layout(&layout)
-        .await
-        .expect("load IP sets");
-
-    let observed = Arc::new(Mutex::new(None));
-    let observed_by_rule = Arc::clone(&observed);
-    let waf = WafEngine::standard(ip_sets).with_rule(move |request: &WafRequest<'_>| {
-        let fingerprint = request.ctx.connection().ja4().map(ToString::to_string);
-        *observed_by_rule.lock().expect("lock") = fingerprint;
-        None
-    });
-    let server = L7Server::builder(engine.clone())
-        .cert_registry(registry)
-        .waf_engine(waf)
-        .http_bind("127.0.0.1:0".parse().expect("addr"))
-        .https_bind("127.0.0.1:0".parse().expect("addr"))
-        .bind_and_spawn()
-        .await
-        .expect("bind edge");
-    let tls_addr = server.https_tcp_addr();
+    let edge = TlsEdge::start(&backend).await;
+    let tls_addr = edge.server.https_tcp_addr();
+    let root = &edge.root;
 
     assert_eq!(
-        send_over_tls(tls_addr, &root, CHROME).await,
+        send_over_tls(tls_addr, root, CHROME).await,
         StatusCode::OK,
         "this client's fingerprint is not listed yet"
     );
-    let fingerprint = observed
-        .lock()
-        .expect("lock")
-        .clone()
-        .expect("the handshake produced a JA4");
-
-    let mut config = (**engine.load()).clone();
-    config.domains[0].waf.anti_bot.ja4_tool_fingerprints = vec![fingerprint];
-    engine.save_local(config).expect("save config");
+    edge.list_tool(edge.last_fingerprint());
 
     assert_eq!(
-        send_over_tls(tls_addr, &root, CHROME).await,
+        send_over_tls(tls_addr, root, CHROME).await,
         StatusCode::FORBIDDEN
     );
     assert_eq!(
-        send_over_tls(tls_addr, &root, "InternalService/2.0").await,
+        send_over_tls(tls_addr, root, "InternalService/2.0").await,
         StatusCode::OK,
         "an honest agent contradicts nothing"
     );
-    send_to(server.http_addr(), OTHER_IP, HOST_NAME, "/", Some(CHROME))
-        .await
-        .assert_allowed();
+    send_to(
+        edge.server.http_addr(),
+        OTHER_IP,
+        HOST_NAME,
+        "/",
+        Some(CHROME),
+    )
+    .await
+    .assert_allowed();
+}
 
-    drop(tmp);
+/// TLS 1.2 support makes rustls send `session_ticket` on a full handshake and swap it for
+/// `pre_shared_key` when it resumes TLS 1.3, as Firefox does.
+fn resuming_tls_config(root: &CertificateDer<'static>) -> Arc<rustls::ClientConfig> {
+    let mut roots = RootCertStore::empty();
+    roots.add(root.clone()).expect("add root");
+    let mut config = rustls::ClientConfig::builder_with_provider(ring_crypto_provider())
+        .with_safe_default_protocol_versions()
+        .expect("versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Arc::new(config)
+}
+
+async fn send_with_session(
+    tls: &Arc<rustls::ClientConfig>,
+    addr: SocketAddr,
+    agent: &str,
+) -> StatusCode {
+    let tcp = TcpStream::connect(addr).await.expect("connect");
+    let stream = TlsConnector::from(Arc::clone(tls))
+        .connect(ServerName::try_from(HOST_NAME).expect("sni"), tcp)
+        .await
+        .expect("tls");
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .expect("http1 handshake");
+    tokio::spawn(connection);
+
+    let req = Request::builder()
+        .uri("/")
+        .header(HOST, HOST_NAME)
+        .header(USER_AGENT, agent)
+        .body(Empty::<Bytes>::new())
+        .expect("request");
+    let resp = sender.send_request(req).await.expect("send");
+    let status = resp.status();
+    resp.into_body().collect().await.expect("body");
+    status
+}
+
+/// A listed tool once got a fresh 403 and then a 200 by resuming its TLS session, because
+/// resumption changes the JA4 `c` section.
+#[tokio::test]
+async fn a_listed_tool_stays_rejected_when_it_resumes_its_session() {
+    let backend = Backend::spawn().await;
+    let edge = TlsEdge::start(&backend).await;
+    let tls_addr = edge.server.https_tcp_addr();
+    let tool = resuming_tls_config(&edge.root);
+    let honest = "InternalService/2.0";
+
+    assert_eq!(
+        send_with_session(&tool, tls_addr, CHROME).await,
+        StatusCode::OK
+    );
+    let full = edge.last_fingerprint();
+    assert_eq!(
+        send_with_session(&tool, tls_addr, honest).await,
+        StatusCode::OK
+    );
+    let resumed = edge.last_fingerprint();
+    assert_ne!(full, resumed, "the second handshake must resume");
+
+    edge.list_tool(full);
+
+    assert_eq!(
+        send_with_session(&tool, tls_addr, CHROME).await,
+        StatusCode::FORBIDDEN,
+        "resumed"
+    );
+    assert_eq!(
+        send_with_session(&resuming_tls_config(&edge.root), tls_addr, CHROME).await,
+        StatusCode::FORBIDDEN,
+        "fresh"
+    );
+    assert_eq!(
+        send_with_session(&tool, tls_addr, honest).await,
+        StatusCode::OK
+    );
 }
 
 #[tokio::test]
@@ -840,7 +954,7 @@ async fn soft_then_hard_rate_limits_escalate() {
 }
 
 #[tokio::test]
-async fn requests_rejected_by_a_path_rule_do_not_use_up_the_rate_budget() {
+async fn requests_rejected_by_a_path_rule_still_use_up_the_rate_budget() {
     let backend = Backend::spawn().await;
     let mut domain = domain(&backend);
     domain.waf.path_filter.custom_rules = vec![custom_rule(
@@ -849,14 +963,64 @@ async fn requests_rejected_by_a_path_rule_do_not_use_up_the_rate_budget() {
         &[],
         WafAction::Drop,
     )];
-    limited(&mut domain, 2, WafAction::Drop, 0, 0);
+    limited(&mut domain, 2, WafAction::Drop, 4, 30);
     let edge = Edge::start(vec![domain]).await;
 
-    for _ in 0..5 {
+    for _ in 0..4 {
         edge.get(OTHER_IP, "/private").await.assert_rejected();
     }
+    assert!(
+        edge.sink.bans().is_empty(),
+        "a drop is not relaxed or escalated"
+    );
 
-    edge.get(OTHER_IP, "/").await.assert_allowed();
+    edge.get(OTHER_IP, "/private").await.assert_limited();
+    assert_eq!(
+        edge.sink.bans().len(),
+        1,
+        "the hard limit escalates to a ban"
+    );
+    assert_eq!(edge.sink.bans()[0].preset, BanPreset::RateLimit);
+    assert_eq!(backend.hits(), 0);
+}
+
+#[tokio::test]
+async fn a_challenged_flood_reaches_the_hard_limit_and_its_ban() {
+    let backend = Backend::spawn().await;
+    let mut domain = domain(&backend);
+    domain.waf.geoip_default_action = WafAction::Challenge.into();
+    limited(&mut domain, 2, WafAction::Drop, 3, 60);
+    let edge = Edge::start(vec![domain]).await;
+
+    edge.get(OTHER_IP, "/").await.assert_challenged();
+    edge.get(OTHER_IP, "/").await.assert_challenged();
+    edge.get(OTHER_IP, "/").await.assert_limited();
+    assert!(edge.sink.bans().is_empty());
+
+    edge.get(OTHER_IP, "/").await.assert_limited();
+
+    assert_eq!(
+        edge.sink.bans(),
+        [BanRequest {
+            ip: OTHER_IP.parse().expect("ip"),
+            duration: Duration::from_secs(60),
+            preset: BanPreset::RateLimit,
+        }]
+    );
+    assert_eq!(backend.hits(), 0);
+}
+
+#[tokio::test]
+async fn a_challenge_is_not_relaxed_by_a_soft_limit_of_pass() {
+    let backend = Backend::spawn().await;
+    let mut domain = domain(&backend);
+    domain.waf.anti_bot.cli_tools_action = WafAction::Challenge.into();
+    limited(&mut domain, 1, WafAction::Pass, 0, 0);
+    let edge = Edge::start(vec![domain]).await;
+
+    for _ in 0..3 {
+        edge.agent(OTHER_IP, "curl/8.5.0").await.assert_challenged();
+    }
 }
 
 #[tokio::test]
@@ -1096,6 +1260,55 @@ async fn production_startup_enables_the_standard_layers() {
     send_to(addr, MALICIOUS_IP, HOST_NAME, "/", Some(CHROME))
         .await
         .assert_rejected();
+}
+
+#[tokio::test]
+async fn without_xdp_a_banned_client_is_rejected_at_l7_until_unbanned() {
+    let backend = Backend::spawn().await;
+    let (tmp, layout) = prepare_layout();
+    save_runtime_config(&layout, domain(&backend));
+    let runtime = bootstrap(&tmp).await;
+    let server = L7Server::from_runtime(&runtime)
+        .expect("server builder")
+        .http_bind("127.0.0.1:0".parse().expect("addr"))
+        .https_bind("127.0.0.1:0".parse().expect("addr"))
+        .bind_and_spawn()
+        .await
+        .expect("bind edge");
+    let get = |path: &'static str, source_ip: &'static str| {
+        send_to(server.http_addr(), source_ip, HOST_NAME, path, Some(CHROME))
+    };
+
+    get("/", OTHER_IP).await.assert_allowed();
+    get("/.env", OTHER_IP).await.assert_rejected();
+
+    let banned = get("/", OTHER_IP).await;
+    banned.assert_rejected();
+    assert!(
+        String::from_utf8_lossy(&banned.body).contains("Ray ID"),
+        "the domain's error page: {banned:?}"
+    );
+    get("/", PL_IP).await.assert_allowed();
+    assert_eq!(backend.hits(), 2);
+
+    let mut config = (**runtime.config_engine.load()).clone();
+    config.xdp.preset_ditchddos = false;
+    runtime
+        .config_engine
+        .save_local(config)
+        .expect("save config");
+    get("/", OTHER_IP).await.assert_allowed();
+
+    let mut config = (**runtime.config_engine.load()).clone();
+    config.xdp.preset_ditchddos = true;
+    runtime
+        .config_engine
+        .save_local(config)
+        .expect("save config");
+    get("/", OTHER_IP).await.assert_rejected();
+
+    assert!(runtime.bans.unban(OTHER_IP.parse().expect("ip")));
+    get("/", OTHER_IP).await.assert_allowed();
 }
 
 #[tokio::test]

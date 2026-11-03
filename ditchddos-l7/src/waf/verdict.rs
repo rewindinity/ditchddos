@@ -1,4 +1,4 @@
-use crate::config::{RuleAction, WafAction};
+use crate::config::{RuleAction, WafAction, XdpConfig};
 use http::StatusCode;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -11,6 +11,27 @@ pub enum BanPreset {
     DitchDdos = 1,
     RateLimit = 2,
     Manual = 3,
+}
+
+impl BanPreset {
+    /// Mirrors the XDP program, which drops manual bans whatever the preset switches say.
+    #[must_use]
+    pub const fn drops_under(self, xdp: &XdpConfig) -> bool {
+        match self {
+            Self::DitchDdos => xdp.preset_ditchddos,
+            Self::RateLimit => xdp.preset_ratelimit,
+            Self::Manual => true,
+        }
+    }
+
+    #[must_use]
+    pub const fn ban_rule_id(self) -> &'static str {
+        match self {
+            Self::DitchDdos => "ban:ditchddos",
+            Self::RateLimit => "ban:ratelimit",
+            Self::Manual => "ban:manual",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

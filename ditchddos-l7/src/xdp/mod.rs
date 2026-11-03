@@ -2,7 +2,7 @@ mod manager;
 mod maps;
 mod sys;
 
-use crate::waf::{BanPreset, BanRequest, BanSink};
+use crate::waf::{BanLookup, BanPreset, BanRequest, BanSink};
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
@@ -41,8 +41,8 @@ pub struct BanList {
     /// Every packet XDP dropped, including those of presets that keep no ban.
     #[serde(default)]
     pub dropped_total: u64,
-    /// `false` when no packets are being dropped for these bans: they only exist in memory, or the
-    /// XDP program is not attached to any interface.
+    /// `false` when no packets are being dropped for these bans, because they only exist in memory
+    /// or the XDP program is not attached to any interface. L7 then rejects their requests itself.
     pub enforced: bool,
     pub bans: Vec<BanRecord>,
 }
@@ -68,7 +68,7 @@ struct Inner {
     last_sweep_ms: AtomicU64,
 }
 
-/// Records what the WAF asked to ban on a node running without XDP. Nothing enforces these, so
+/// Records what the WAF asked to ban on a node running without XDP. Only L7 enforces these, so
 /// [`BanList::enforced`] stays `false`.
 #[derive(Debug, Clone)]
 pub struct BanTable {
@@ -96,6 +96,11 @@ impl BanTable {
 
     fn sweep(&self, now: Instant) {
         self.inner.entries.retain(|_, ban| ban.expires_at > now);
+    }
+
+    fn live_ban(&self, ip: IpAddr) -> Option<BanPreset> {
+        let ban = self.inner.entries.get(&ip)?;
+        (ban.expires_at > Instant::now()).then_some(ban.preset)
     }
 
     /// Runs off the request path, because a sweep walks the whole table.
@@ -209,6 +214,15 @@ impl BanSink for BanBackend {
     }
 }
 
+impl BanLookup for BanBackend {
+    fn unenforced_ban(&self, ip: IpAddr) -> Option<BanPreset> {
+        match self {
+            Self::Memory(table) => table.live_ban(ip.to_canonical()),
+            Self::Xdp(maps) => maps.unenforced_ban(ip),
+        }
+    }
+}
+
 impl XdpControl for BanBackend {
     fn bans(&self, limit: usize) -> BanList {
         self.control().bans(limit)
@@ -252,6 +266,25 @@ mod tests {
         assert_eq!(list.bans[0].preset, BanPreset::RateLimit);
         assert!(list.bans[0].remaining_secs.is_some_and(|secs| secs > 3590));
         assert_eq!(list.bans[0].dropped_packets, 0);
+    }
+
+    #[test]
+    fn without_xdp_every_live_ban_is_left_to_l7() {
+        let table = BanTable::default();
+        ban(&table, "192.0.2.1", 3600, BanPreset::RateLimit);
+        ban(&table, "192.0.2.2", 0, BanPreset::DitchDdos);
+        let backend = BanBackend::Memory(table);
+
+        assert_eq!(
+            backend.unenforced_ban(ip("192.0.2.1")),
+            Some(BanPreset::RateLimit)
+        );
+        assert_eq!(
+            backend.unenforced_ban(ip("::ffff:192.0.2.1")),
+            Some(BanPreset::RateLimit)
+        );
+        assert_eq!(backend.unenforced_ban(ip("192.0.2.2")), None, "expired");
+        assert_eq!(backend.unenforced_ban(ip("192.0.2.3")), None);
     }
 
     #[test]

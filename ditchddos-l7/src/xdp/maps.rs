@@ -10,8 +10,15 @@ use std::fs;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 use thiserror::Error;
+use tokio::runtime::Handle;
 use tracing::warn;
+
+/// How long L7 may take to notice that the XDP program was detached and start rejecting bans itself.
+const ENFORCEMENT_RECHECK: Duration = Duration::from_secs(1);
 
 pub const PRESET_NONE: u8 = 0;
 pub const PRESET_DITCHDDOS: u8 = BanPreset::DitchDdos as u8;
@@ -259,6 +266,9 @@ pub struct XdpMaps {
     cidr_v6: Map,
     presets: Map,
     stats: Map,
+    opened_at: Instant,
+    enforcing: AtomicBool,
+    enforcement_checked_ms: AtomicU64,
 }
 
 impl XdpMaps {
@@ -278,7 +288,7 @@ impl XdpMaps {
             min_entries: 1,
         };
 
-        Ok(Self {
+        let maps = Self {
             pin_dir: pin_dir.to_path_buf(),
             banlist_v4: open_checked(pin_dir, &banlist("xdp_banlist_v4", 4))?,
             banlist_v6: open_checked(pin_dir, &banlist("xdp_banlist_v6", 16))?,
@@ -304,7 +314,12 @@ impl XdpMaps {
                     min_entries: PRESET_SLOTS,
                 },
             )?,
-        })
+            opened_at: Instant::now(),
+            enforcing: AtomicBool::new(false),
+            enforcement_checked_ms: AtomicU64::new(0),
+        };
+        maps.check_enforcement();
+        Ok(maps)
     }
 
     fn write_preset(&self, id: u8, enabled: bool) -> Result<(), XdpError> {
@@ -490,6 +505,43 @@ impl XdpMaps {
             .collect()
     }
 
+    fn check_enforcement(&self) -> bool {
+        let enforcing = self.opened_maps_are_current() && !self.attached_interfaces().is_empty();
+        self.enforcing.store(enforcing, Ordering::Relaxed);
+        enforcing
+    }
+
+    /// The check opens pins and walks the pin directory, so it is refreshed off the request path and
+    /// the answer may be one interval old.
+    fn is_enforcing(self: &Arc<Self>) -> bool {
+        let interval = u64::try_from(ENFORCEMENT_RECHECK.as_millis()).unwrap_or(u64::MAX);
+        let now_ms = u64::try_from(self.opened_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let last = self.enforcement_checked_ms.load(Ordering::Relaxed);
+        if now_ms.saturating_sub(last) >= interval
+            && self
+                .enforcement_checked_ms
+                .compare_exchange(last, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            && let Ok(runtime) = Handle::try_current()
+        {
+            let maps = Arc::clone(self);
+            runtime.spawn_blocking(move || maps.check_enforcement());
+        }
+        self.enforcing.load(Ordering::Relaxed)
+    }
+
+    #[must_use]
+    pub fn unenforced_ban(self: &Arc<Self>, ip: IpAddr) -> Option<BanPreset> {
+        if self.is_enforcing() {
+            return None;
+        }
+        let entry = self.read_ban(ip.to_canonical()).ok().flatten()?;
+        if !entry.is_live(sys::monotonic_ns()) {
+            return None;
+        }
+        preset_from_id(entry.preset_id)
+    }
+
     /// Wiping the pins recreates the maps, and the descriptors held here would then feed maps the
     /// running program no longer reads.
     fn opened_maps_are_current(&self) -> bool {
@@ -529,7 +581,7 @@ impl XdpControl for XdpMaps {
 
         BanList {
             total,
-            enforced: self.opened_maps_are_current() && !self.attached_interfaces().is_empty(),
+            enforced: self.check_enforcement(),
             dropped_total,
             bans,
         }

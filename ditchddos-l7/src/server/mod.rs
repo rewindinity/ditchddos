@@ -127,7 +127,8 @@ impl L7ServerBuilder {
             .ip_sets(runtime.ip_sets.clone())
             .waf_engine(
                 WafEngine::standard(runtime.ip_sets.clone())
-                    .with_ban_sink(Arc::new(runtime.bans.clone())),
+                    .with_ban_sink(Arc::new(runtime.bans.clone()))
+                    .with_ban_lookup(Arc::new(runtime.bans.clone())),
             )
             .error_pages(runtime.error_pages.clone())
             .telemetry(Telemetry::postgres()))

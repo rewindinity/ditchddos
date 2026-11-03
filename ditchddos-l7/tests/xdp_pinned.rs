@@ -1,7 +1,7 @@
 //! Needs `CAP_BPF` and maps pinned by `ditchddos-xdp attach`, so these are `#[ignore]`d.
 //! `ditchddos-l3/tests/vm-test.sh` runs them against a real kernel without root on the host.
 
-use ditchddos_l7::config::XdpConfig;
+use ditchddos_l7::config::{DomainConfig, MonitorVerifyMode, XdpConfig};
 use ditchddos_l7::xdp::CIDR_SET_MANAGED;
 use ditchddos_l7::xdp::{
     CIDR_ACTION_DROP, CIDR_ACTION_PASS, PRESET_ANTI_AMP, PRESET_BYTE_RATE, PRESET_DITCHDDOS,
@@ -304,6 +304,17 @@ impl Node {
         self.ip_sets.reload().await.expect("reload");
     }
 
+    fn write_monitors(&self, content: &str) {
+        let path = self.layout.ipsets_uptime_dir().join("monitors.cidr");
+        fs::write(path, content).expect("write set");
+    }
+
+    fn verify_monitors(&self, verify_mode: Option<MonitorVerifyMode>) {
+        let mut config = (**self.engine.load()).clone();
+        config.domains = verify_mode.into_iter().map(monitored_domain).collect();
+        self.engine.save_local(config).expect("save config");
+    }
+
     fn configure(&self, edit: impl FnOnce(&mut XdpConfig)) {
         let mut config = (**self.engine.load()).clone();
         edit(&mut config.xdp);
@@ -325,6 +336,17 @@ impl Node {
     fn holds(&self, raw: &str) -> bool {
         self.rule(raw).is_some()
     }
+}
+
+fn monitored_domain(verify_mode: MonitorVerifyMode) -> DomainConfig {
+    let mut domain: DomainConfig = serde_json::from_value(serde_json::json!({
+        "domain": "example.com",
+        "mode": { "type": "proxy", "backend_url": "http://127.0.0.1:1" }
+    }))
+    .expect("domain config");
+    domain.uptime_monitor.enabled = true;
+    domain.uptime_monitor.verify_mode = verify_mode;
+    domain
 }
 
 fn select(list: &mut Vec<String>, names: &[&str]) {
@@ -435,6 +457,49 @@ async fn a_disabled_preset_leaves_the_trie_so_it_cannot_hide_an_enabled_one() {
         select(&mut xdp.xdp_malicious_sets, &[]);
     });
     node.sync();
+}
+
+#[tokio::test]
+#[ignore = "needs CAP_BPF and pinned maps"]
+async fn monitors_pass_at_l3_while_a_domain_verifies_them_by_address() {
+    let node = Node::start().await;
+    node.write_country("CN", "203.0.113.0/24\n");
+    node.write_monitors("203.0.113.7\n198.51.100.0/24\n");
+    node.reload().await;
+    node.configure(|xdp| select(&mut xdp.xdp_geoblock_sets, &["CN"]));
+    node.sync();
+    assert!(!node.holds("203.0.113.7/32"));
+
+    node.verify_monitors(Some(MonitorVerifyMode::IpAndUa));
+    assert_eq!(node.sync().written, 2);
+
+    let monitor = node.rule("203.0.113.7/32").expect("monitor loaded");
+    assert_eq!(monitor.action, CIDR_ACTION_PASS);
+    assert!(monitor.is_managed());
+    assert!(node.holds("203.0.113.0/24"), "the country around it stays");
+
+    node.verify_monitors(Some(MonitorVerifyMode::UaOnly));
+    assert_eq!(node.sync().removed, 2);
+    assert!(!node.holds("203.0.113.7/32"));
+
+    node.verify_monitors(None);
+    node.configure(|xdp| select(&mut xdp.xdp_geoblock_sets, &[]));
+    node.sync();
+}
+
+#[test]
+#[ignore = "needs CAP_BPF and pinned maps"]
+fn l7_is_told_of_a_ban_only_while_xdp_does_not_drop_it() {
+    let maps = Arc::new(maps());
+    ban(&maps, "192.0.2.30", LIVE, BanPreset::RateLimit);
+    ban(&maps, "192.0.2.31", Duration::ZERO, BanPreset::DitchDdos);
+    let enforced = maps.bans(LISTED).enforced;
+
+    let expected = (!enforced).then_some(BanPreset::RateLimit);
+    assert_eq!(maps.unenforced_ban(ip("192.0.2.30")), expected);
+    assert_eq!(maps.unenforced_ban(ip("::ffff:192.0.2.30")), expected);
+    assert_eq!(maps.unenforced_ban(ip("192.0.2.31")), None, "expired");
+    assert_eq!(maps.unenforced_ban(ip("192.0.2.32")), None);
 }
 
 #[tokio::test]

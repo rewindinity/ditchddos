@@ -262,6 +262,10 @@ impl DefaultL7Handler {
         req: Request<ReqBody>,
         ctx: RequestContext,
     ) -> (Response<RespBody>, Option<WafDecision>) {
+        if let Some((response, ban)) = self.waf.enforce_ban(&req, &ctx) {
+            return (response, Some(ban));
+        }
+
         if let Some(response) = self
             .uptime
             .respond_to_monitor(&req, &ctx, &self.proxy)

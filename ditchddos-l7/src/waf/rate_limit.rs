@@ -290,6 +290,10 @@ impl WafRule for RateLimitFilter {
             .chain(path)
             .max_by_key(|decision| decision.verdict.severity())
     }
+
+    fn counts_stopped_requests(&self) -> bool {
+        true
+    }
 }
 
 #[cfg(test)]

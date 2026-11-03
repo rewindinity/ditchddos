@@ -97,7 +97,7 @@ export async function render(root) {
             notice(
               "warn",
               "XDP is not dropping packets",
-              "These bans are recorded, and every rule still rejects its requests at L7. Packets are only dropped while the XDP program is attached to an interface.",
+              "Banned addresses are rejected with 403 at L7 instead, after their connections are accepted. Packets are only dropped while the XDP program is attached to an interface.",
             ),
           ]),
       ...failed.map((node) => notice("bad", `${node.node} did not answer`, node.error)),

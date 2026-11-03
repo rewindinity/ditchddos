@@ -44,6 +44,13 @@ pub trait BanSink: Send + Sync + 'static {
     fn ban(&self, request: BanRequest);
 }
 
+/// Bans that L7 must enforce itself, because no XDP program drops their packets. Called on the
+/// request path, so implementations must not block.
+pub trait BanLookup: Send + Sync + 'static {
+    /// `None` also when the address is banned but an attached XDP program already drops it.
+    fn unenforced_ban(&self, ip: IpAddr) -> Option<BanPreset>;
+}
+
 /// Used where nothing tracks bans, so that `full-drop` only rejects the request.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NoopBanSink;
@@ -85,6 +92,13 @@ pub(crate) struct Enforcement {
 /// Synchronous because all rules are CPU-only checks, which spares a boxed future per rule per request.
 pub trait WafRule: Send + Sync + 'static {
     fn evaluate(&self, request: &WafRequest<'_>) -> Option<WafDecision>;
+
+    /// Also runs after an earlier rule stopped the request, unless that was a whitelist `Bypass`, and
+    /// can then only make the decision stricter. A flood that keeps being challenged must still
+    /// reach a rate limit and its ban.
+    fn counts_stopped_requests(&self) -> bool {
+        false
+    }
 }
 
 impl<F> WafRule for F
@@ -100,6 +114,7 @@ where
 pub struct WafEngine {
     rules: Vec<Arc<dyn WafRule>>,
     ban_sink: Arc<dyn BanSink>,
+    ban_lookup: Option<Arc<dyn BanLookup>>,
     ip_sets: Option<IpSetManager>,
     policies: Arc<PolicyCache>,
 }
@@ -109,6 +124,7 @@ impl Default for WafEngine {
         Self {
             rules: Vec::new(),
             ban_sink: Arc::new(NoopBanSink),
+            ban_lookup: None,
             ip_sets: None,
             policies: Arc::default(),
         }
@@ -164,6 +180,12 @@ impl WafEngine {
     }
 
     #[must_use]
+    pub fn with_ban_lookup(mut self, ban_lookup: Arc<dyn BanLookup>) -> Self {
+        self.ban_lookup = Some(ban_lookup);
+        self
+    }
+
+    #[must_use]
     pub fn with_ip_sets(mut self, ip_sets: IpSetManager) -> Self {
         self.ip_sets = Some(ip_sets);
         self
@@ -171,10 +193,25 @@ impl WafEngine {
 
     #[must_use]
     pub fn evaluate(&self, request: &WafRequest<'_>) -> Option<WafDecision> {
-        self.rules
-            .iter()
+        let mut rules = self.rules.iter();
+        let decision = rules
+            .by_ref()
             .filter_map(|rule| rule.evaluate(request))
-            .find(|decision| request.settle(decision.verdict).stops_pipeline())
+            .find(|decision| request.settle(decision.verdict).stops_pipeline())?;
+        if decision.verdict == WafVerdict::Bypass {
+            return Some(decision);
+        }
+
+        Some(
+            rules
+                .filter(|rule| rule.counts_stopped_requests())
+                .filter_map(|rule| rule.evaluate(request))
+                .fold(decision, |current, later| {
+                    let stricter =
+                        request.settle(later.verdict).severity() > current.verdict.severity();
+                    if stricter { later } else { current }
+                }),
+        )
     }
 
     /// Returns the `Set-Cookie` value for a client that solved a challenge, or `None` if it cannot
@@ -208,6 +245,26 @@ impl WafEngine {
     ) -> Response<RespBody> {
         let compiled = self.policies.for_config(ctx.config_arc());
         verify_captcha(compiled.clearance(), turnstile, req, ctx).await
+    }
+
+    pub(crate) fn enforce_ban(
+        &self,
+        req: &Request<ReqBody>,
+        ctx: &RequestContext,
+    ) -> Option<(Response<RespBody>, WafDecision)> {
+        let client_ip = ctx.connection().peer_addr.ip().to_canonical();
+        let preset = self.ban_lookup.as_ref()?.unenforced_ban(client_ip)?;
+        if !preset.drops_under(&ctx.config().xdp) {
+            return None;
+        }
+
+        let ray_id = RayId::generate();
+        debug!(%ray_id, %client_ip, ?preset, host = ctx.host(), "Rejected a banned client at L7");
+        let status = StatusCode::FORBIDDEN;
+        Some((
+            rejection_response(status, req, ray_id),
+            WafDecision::new(preset.ban_rule_id(), WafVerdict::Drop { status }),
+        ))
     }
 
     pub(crate) fn enforce(&self, req: &Request<ReqBody>, ctx: &RequestContext) -> Enforcement {
@@ -412,6 +469,146 @@ mod tests {
             assert_eq!(decision, WafDecision::new("deciding", verdict));
             assert_eq!(later.load(Ordering::SeqCst), 0, "{verdict:?}");
         }
+    }
+
+    struct CountsEverything {
+        calls: Arc<AtomicUsize>,
+        verdict: Option<WafVerdict>,
+    }
+
+    impl WafRule for CountsEverything {
+        fn evaluate(&self, _request: &WafRequest<'_>) -> Option<WafDecision> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.verdict
+                .map(|verdict| WafDecision::new("rate-limit", verdict))
+        }
+
+        fn counts_stopped_requests(&self) -> bool {
+            true
+        }
+    }
+
+    fn counts_everything(
+        calls: &Arc<AtomicUsize>,
+        verdict: Option<WafVerdict>,
+    ) -> CountsEverything {
+        CountsEverything {
+            calls: Arc::clone(calls),
+            verdict,
+        }
+    }
+
+    #[test]
+    fn a_counting_rule_sees_requests_an_earlier_rule_stopped() {
+        for verdict in [
+            DROP,
+            WafVerdict::Challenge,
+            WafVerdict::from_action(WafAction::FullDrop, 60),
+        ] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let engine = WafEngine::new()
+                .with_rule(always("geoip", verdict))
+                .with_rule(counts_everything(&calls, None));
+
+            assert_eq!(decide(&engine), Some(WafDecision::new("geoip", verdict)));
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "{verdict:?}");
+        }
+    }
+
+    #[test]
+    fn a_whitelist_bypass_is_not_counted() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let engine = WafEngine::new()
+            .with_rule(always("whitelist", WafVerdict::Bypass))
+            .with_rule(counts_everything(&calls, Some(DROP)));
+
+        assert_eq!(decide(&engine).expect("decision").rule_id, "whitelist");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_counting_rule_escalates_but_never_relaxes() {
+        let full_drop = WafVerdict::from_action(WafAction::FullDrop, 60);
+        for (earlier, later, expected) in [
+            (WafVerdict::Challenge, full_drop, "rate-limit"),
+            (WafVerdict::Challenge, DROP, "rate-limit"),
+            (DROP, full_drop, "rate-limit"),
+            (WafVerdict::Challenge, WafVerdict::Challenge, "geoip"),
+            (DROP, WafVerdict::Challenge, "geoip"),
+            (full_drop, DROP, "geoip"),
+            (DROP, WafVerdict::Bypass, "geoip"),
+        ] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let engine = WafEngine::new()
+                .with_rule(always("geoip", earlier))
+                .with_rule(counts_everything(&calls, Some(later)));
+
+            let decision = decide(&engine).expect("decision");
+
+            assert_eq!(decision.rule_id, expected, "{earlier:?} then {later:?}");
+        }
+    }
+
+    struct Banned(Option<BanPreset>);
+
+    impl BanLookup for Banned {
+        fn unenforced_ban(&self, _ip: IpAddr) -> Option<BanPreset> {
+            self.0
+        }
+    }
+
+    fn ban_check(engine: &WafEngine, config: DitchConfig) -> Option<(StatusCode, WafDecision)> {
+        let peer: SocketAddr = "192.0.2.1:1000".parse().expect("peer address");
+        let local: SocketAddr = "127.0.0.1:443".parse().expect("local address");
+        let ctx = RequestContext::new(
+            Arc::new(ConnectionMetadata::plaintext(peer, local)),
+            Arc::new(config),
+            "example.com".to_string(),
+            None,
+        );
+        engine
+            .enforce_ban(&get_request(), &ctx)
+            .map(|(resp, decision)| (resp.status(), decision))
+    }
+
+    #[test]
+    fn a_ban_xdp_does_not_drop_is_rejected_at_l7() {
+        let engine = WafEngine::new().with_ban_lookup(Arc::new(Banned(Some(BanPreset::RateLimit))));
+
+        let (status, decision) = ban_check(&engine, DitchConfig::default()).expect("rejected");
+
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(decision.rule_id, "ban:ratelimit");
+        assert_eq!(decision.verdict, DROP);
+    }
+
+    #[test]
+    fn the_l7_ban_check_follows_the_xdp_preset_switches() {
+        let mut config = DitchConfig::default();
+        config.xdp.preset_ditchddos = false;
+        config.xdp.preset_ratelimit = false;
+
+        for (preset, rejected) in [
+            (BanPreset::DitchDdos, false),
+            (BanPreset::RateLimit, false),
+            (BanPreset::Manual, true),
+        ] {
+            let engine = WafEngine::new().with_ban_lookup(Arc::new(Banned(Some(preset))));
+
+            assert_eq!(
+                ban_check(&engine, config.clone()).is_some(),
+                rejected,
+                "{preset:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_ban_or_no_lookup_lets_the_request_on() {
+        let unbanned = WafEngine::new().with_ban_lookup(Arc::new(Banned(None)));
+
+        assert!(ban_check(&unbanned, DitchConfig::default()).is_none());
+        assert!(ban_check(&WafEngine::new(), DitchConfig::default()).is_none());
     }
 
     #[test]

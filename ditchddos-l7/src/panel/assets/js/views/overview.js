@@ -52,7 +52,7 @@ function storeStatus(telemetry) {
 
 function xdpStatus(xdp) {
   if (xdp.enforced) return statusDot("good", "Dropping packets");
-  if (xdp.active) return statusDot("warn", "No interface attached, bans not enforced");
+  if (xdp.active) return statusDot("warn", "No interface attached, bans enforced at L7 only");
   return statusDot("idle", "Not attached");
 }
 

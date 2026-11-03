@@ -1,5 +1,6 @@
 use super::{WafDecision, WafRequest, WafRule, WafVerdict};
 use crate::config::DomainWafConfig;
+use crate::tls::Ja4Fingerprint;
 use http::header::USER_AGENT;
 use regex::bytes::{Regex, RegexSet, RegexSetBuilder};
 use std::collections::HashSet;
@@ -156,9 +157,11 @@ impl AntiBotPolicy {
             ai_scrapers: verdict(bots.ai_scrapers_action),
             cli_tools: verdict(bots.cli_tools_action),
             ja4_mismatch: verdict(bots.ja4_mismatch_action),
-            tool_stacks: shared_fingerprints
+            tool_stacks: KNOWN_TOOL_STACKS
                 .iter()
-                .chain(&bots.ja4_tool_fingerprints)
+                .copied()
+                .chain(shared_fingerprints.iter().map(String::as_str))
+                .chain(bots.ja4_tool_fingerprints.iter().map(String::as_str))
                 .map(|fingerprint| tls_stack(fingerprint.trim()).to_ascii_lowercase())
                 .collect(),
         }
@@ -174,9 +177,10 @@ impl AntiBotPolicy {
         }
     }
 
-    fn is_tool_fingerprint(&self, fingerprint: &str) -> bool {
-        let stack = tls_stack(fingerprint);
-        KNOWN_TOOL_STACKS.contains(&stack) || self.tool_stacks.contains(stack)
+    fn is_tool_fingerprint(&self, fingerprint: &Ja4Fingerprint) -> bool {
+        fingerprint
+            .listed_stacks()
+            .any(|stack| self.tool_stacks.contains(stack))
     }
 }
 
@@ -233,7 +237,7 @@ impl WafRule for AntiBotFilter {
         // A client without a fingerprint (plain HTTP) has nothing to contradict its User-Agent.
         let fingerprint = request.ctx.connection().ja4()?;
         (policy.ja4_mismatch.stops_pipeline()
-            && policy.is_tool_fingerprint(fingerprint.as_str())
+            && policy.is_tool_fingerprint(fingerprint)
             && self.browser_claim.is_match(agent))
         .then(|| WafDecision::new("ja4-mismatch", policy.ja4_mismatch))
     }
@@ -245,7 +249,8 @@ mod tests {
     use crate::config::{DitchConfig, DomainConfig, WafAction};
     use crate::server::handler::empty_response_body;
     use crate::server::metadata::{ConnectionMetadata, RequestContext};
-    use crate::tls::{Ja4Fingerprint, TlsProtocolVersion};
+    use crate::tls::ja4::{TLS_VERSION_1_2_WIRE, TLS_VERSION_1_3_WIRE};
+    use crate::tls::{Ja4Transport, ParsedClientHello, TlsProtocolVersion};
     use crate::waf::policy::PolicyCache;
     use crate::waf::{DomainPolicy, RequestPath};
     use http::{Request, StatusCode};
@@ -284,6 +289,14 @@ mod tests {
         agent: Option<&str>,
         fingerprint: Option<&str>,
     ) -> Option<WafDecision> {
+        classify_handshake(config, agent, fingerprint.and_then(ja4))
+    }
+
+    fn classify_handshake(
+        config: DitchConfig,
+        agent: Option<&str>,
+        fingerprint: Option<Ja4Fingerprint>,
+    ) -> Option<WafDecision> {
         let config = Arc::new(config);
         let cache = PolicyCache::default();
         let compiled = cache.for_config(&config);
@@ -304,7 +317,7 @@ mod tests {
                 TlsProtocolVersion::Tls13,
                 None,
                 None,
-                ja4(fingerprint),
+                Some(fingerprint),
             ),
             None => ConnectionMetadata::plaintext(peer, local),
         };
@@ -566,6 +579,39 @@ mod tests {
             assert_eq!(tls_stack(stack), *stack);
             assert_eq!(stack.len(), 25, "{stack}");
             assert_eq!(*stack, stack.to_ascii_lowercase());
+        }
+    }
+
+    #[test]
+    fn a_tool_resuming_its_session_is_still_a_mismatch() {
+        let hello = |extensions: &[u16]| ParsedClientHello {
+            legacy_version: TLS_VERSION_1_2_WIRE,
+            supported_versions: vec![TLS_VERSION_1_3_WIRE, TLS_VERSION_1_2_WIRE],
+            effective_version: TLS_VERSION_1_3_WIRE,
+            sni: Some("example.com".to_string()),
+            cipher_suites: vec![0x1301, 0x1302, 0x1303, 0xc02f],
+            extensions: extensions.to_vec(),
+            alpn_protocols: vec![b"http/1.1".to_vec()],
+            signature_algorithms: vec![0x0403, 0x0804],
+        };
+        let fresh = hello(&[
+            0x0000, 0x000a, 0x000d, 0x0010, 0x0023, 0x002b, 0x002d, 0x0033,
+        ]);
+        let resumed = hello(&[
+            0x0000, 0x000a, 0x000d, 0x0010, 0x0023, 0x002b, 0x002d, 0x0033, 0x0029,
+        ]);
+        let tool = fresh.compute_ja4(Ja4Transport::Tcp);
+        let resumed = resumed.compute_ja4(Ja4Transport::Tcp);
+        assert_ne!(tool.section_c(), resumed.section_c());
+
+        let mut config = distinct_verdicts_config();
+        config.domains[0].waf.anti_bot.ja4_tool_fingerprints = vec![tool.to_string()];
+
+        for handshake in [tool, resumed] {
+            let decision =
+                classify_handshake(config.clone(), Some(CHROME), Some(handshake.clone()))
+                    .unwrap_or_else(|| panic!("not caught: {handshake}"));
+            assert_eq!(decision.rule_id, "ja4-mismatch", "{handshake}");
         }
     }
 
