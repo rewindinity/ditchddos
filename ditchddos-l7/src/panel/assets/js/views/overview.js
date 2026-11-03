@@ -52,7 +52,7 @@ function storeStatus(telemetry) {
 
 function xdpStatus(xdp) {
   if (xdp.enforced) return statusDot("good", "Dropping packets");
-  if (xdp.active) return statusDot("warn", "Attached, bans recorded only");
+  if (xdp.active) return statusDot("warn", "No interface attached, bans not enforced");
   return statusDot("idle", "Not attached");
 }
 
@@ -100,6 +100,7 @@ export function render(root) {
   function drawTraffic() {
     const data = latest;
     if (!data) return;
+    drawPackets(data);
     const summary = data.summary;
     if (!summary) {
       flow.replaceChildren();
@@ -142,7 +143,9 @@ export function render(root) {
       drawLines(l7, { times, series, unit: "requests per second" });
       l7Table.replaceChildren(seriesTable(times, series, "req/s"));
     }
+  }
 
+  function drawPackets(data) {
     if (data.xdp.enforced && packetSamples.length > 1) {
       const rates = packetSamples.slice(1).map((sample, index) => {
         const previous = packetSamples[index];
@@ -160,7 +163,7 @@ export function render(root) {
       l3.replaceChildren(
         empty(
           "Nothing is dropping packets at L3",
-          `${count(data.xdp.banned)} bans are recorded, but the XDP maps are not connected yet.`,
+          `${count(data.xdp.banned)} bans are recorded, but no XDP program is attached to an interface.`,
         ),
       );
     }
@@ -183,7 +186,7 @@ export function render(root) {
               { title: "State", cell: (row) => row.state },
               {
                 title: "XDP",
-                cell: (row) => (row.xdp === null || row.xdp === undefined ? "Unknown" : row.xdp ? "Attached" : "Not attached"),
+                cell: (row) => (row.xdp === null || row.xdp === undefined ? "Unknown" : row.xdp ? "Enabled" : "Disabled"),
               },
               { title: "Last in sync", cell: (row) => row.seen },
               { title: "Details", cell: (row) => row.detail },

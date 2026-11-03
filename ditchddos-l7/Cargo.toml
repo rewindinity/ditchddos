@@ -45,6 +45,7 @@ hyper-util = { version = "0.1", features = ["tokio", "server", "server-auto", "s
 instant-acme = { version = "0.8", default-features = false, features = ["ring", "hyper-rustls", "rcgen", "x509-parser", "time"] }
 ip_network = "0.4"
 ip_network_table = "0.2"
+libc = "0.2"
 moka = { version = "0.12", features = ["sync"] }
 percent-encoding = "2"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log", "bloom"] }

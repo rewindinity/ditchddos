@@ -1,5 +1,5 @@
 import { api } from "../api.js";
-import { clear, el } from "../dom.js";
+import { el } from "../dom.js";
 import { compact, count, duration } from "../format.js";
 import {
   button,
@@ -25,6 +25,11 @@ const PRESETS = [
   ["preset_anti_amp", "Anti-amplification", "UDP floods from DNS, NTP, SSDP and memcached reflectors."],
   ["preset_tls_anomaly", "TLS anomalies", "Malformed handshakes on port 443."],
   ["preset_quic_anomaly", "QUIC anomalies", "Undersized Initial packets on UDP port 443."],
+  ["preset_synflood", "SYN floods", "Per-source SYN limit, and SYN-ACKs nobody asked for."],
+  ["preset_icmp", "ICMP floods", "Metered pings and bogus messages. Path MTU discovery always passes."],
+  ["preset_fragment", "Fragment attacks", "Tiny and overlapping fragments, and a per-source limit."],
+  ["preset_l4_anomaly", "Protocol anomalies", "Impossible TCP flags and malformed headers."],
+  ["preset_byte_rate", "Bandwidth limit", "Bytes per second from one source."],
 ];
 
 const REASONS = {
@@ -85,14 +90,17 @@ export async function render(root) {
     const enforced = nodes.some((node) => node.list?.enforced);
     const shown = rows.filter((row) => row.ip.includes(filter.trim()));
 
-    clear(state).append(
-      !enforced &&
-        notice(
-          "warn",
-          "XDP is not dropping packets yet",
-          "These bans are recorded, and every rule still rejects its requests at L7. Packets are only dropped once the eBPF maps are connected.",
-        ),
-      failed.map((node) => notice("bad", `${node.node} did not answer`, node.error)),
+    state.replaceChildren(
+      ...(enforced
+        ? []
+        : [
+            notice(
+              "warn",
+              "XDP is not dropping packets",
+              "These bans are recorded, and every rule still rejects its requests at L7. Packets are only dropped while the XDP program is attached to an interface.",
+            ),
+          ]),
+      ...failed.map((node) => notice("bad", `${node.node} did not answer`, node.error)),
     );
 
     totals.textContent = shown.length < total

@@ -1355,7 +1355,7 @@ async fn a_full_drop_on_a_worker_shows_up_on_the_panel() {
     assert_eq!(replies[0].url, worker.url);
     let list = replies[0].result.as_ref().expect("bans");
     assert_eq!(list.total, 1);
-    assert!(!list.enforced, "nothing drops packets before Stage 5");
+    assert!(!list.enforced, "bans kept in memory drop no packets");
     assert_eq!(list.bans[0].ip, "127.0.0.1".parse::<IpAddr>().expect("ip"));
     assert_eq!(list.bans[0].preset, BanPreset::DitchDdos);
     assert!(list.bans[0].remaining_secs.is_some_and(|secs| secs > 0));

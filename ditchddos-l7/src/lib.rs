@@ -18,8 +18,9 @@ pub mod uptime;
 pub mod waf;
 pub mod xdp;
 
+use std::sync::Arc;
 use thiserror::Error;
-use tracing::info;
+use tracing::{info, warn};
 
 pub use challenge::{
     CLEARANCE_COOKIE, ClearanceKey, ClientBinding, TurnstileClient, VERIFY_CAPTCHA_PATH,
@@ -58,7 +59,10 @@ pub use waf::{
     BanPreset, BanRequest, BanSink, NoopBanSink, WafConfigError, WafDecision, WafEngine,
     WafRequest, WafRule, WafVerdict,
 };
-pub use xdp::{BanList, BanRecord, BanTable, XdpControl};
+pub use xdp::{
+    BanBackend, BanList, BanRecord, BanTable, CidrRule, SyncReport, XdpControl, XdpError,
+    XdpManager, XdpMaps,
+};
 
 #[derive(Debug, Error)]
 pub enum BootstrapError {
@@ -70,6 +74,9 @@ pub enum BootstrapError {
 
     #[error(transparent)]
     IpSet(#[from] IpSetError),
+
+    #[error(transparent)]
+    Xdp(#[from] XdpError),
 }
 
 #[derive(Debug, Clone)]
@@ -80,7 +87,7 @@ pub struct RuntimeContext {
     pub config_engine: ConfigEngine,
     pub ip_sets: IpSetManager,
     pub error_pages: ErrorPages,
-    pub bans: BanTable,
+    pub bans: BanBackend,
 }
 
 impl RuntimeContext {
@@ -94,21 +101,43 @@ impl RuntimeContext {
 
         let config_engine = ConfigEngine::load_or_init(layout.config_file()).await?;
 
-        if xdp_active {
+        let maps = if xdp_active {
             let bpf_pin_dir = config_engine.load().xdp.bpf_pin_dir.clone();
             layout.verify_xdp_environment(&bpf_pin_dir)?;
+
+            let maps = Arc::new(XdpMaps::open(&bpf_pin_dir)?);
+            let interfaces = maps.attached_interfaces();
+            if interfaces.is_empty() {
+                warn!(
+                    bpf_pin_dir = %bpf_pin_dir.display(),
+                    "The eBPF maps are pinned but the XDP program is not attached to any interface, so packets are not being filtered"
+                );
+            }
             info!(
                 bpf_pin_dir = %bpf_pin_dir.display(),
-                "Verified active XDP environment and pinned eBPF maps"
+                ?interfaces,
+                "Opened the pinned eBPF maps"
             );
+            Some(maps)
         } else {
             info!(
                 ?mode,
                 "Running without XDP requirement (--no-xdp or --panel-only)"
             );
-        }
+            None
+        };
 
         let ip_sets = IpSetManager::load_from_layout(&layout).await?;
+
+        let bans = match maps {
+            Some(maps) => {
+                XdpManager::new(Arc::clone(&maps), config_engine.clone(), ip_sets.clone())
+                    .start()
+                    .await?;
+                BanBackend::Xdp(maps)
+            }
+            None => BanBackend::Memory(BanTable::default()),
+        };
         let error_pages = ErrorPages::new(layout.templates_errors_dir());
 
         info!(
@@ -126,7 +155,7 @@ impl RuntimeContext {
             config_engine,
             ip_sets,
             error_pages,
-            bans: BanTable::default(),
+            bans,
         })
     }
 }
