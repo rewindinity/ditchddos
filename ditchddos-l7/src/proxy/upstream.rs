@@ -1,0 +1,616 @@
+use super::pool::{ParsedBackendTarget, UpstreamPool, UpstreamTls};
+use super::{BackendProbe, ProxyError, probe_target};
+use crate::config::{Balancing, DomainLimits, ProxyConfig};
+use crate::uptime::{BackendHealth, HealthTracker};
+use crate::waf::rate_bucket;
+use dashmap::DashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+use tracing::{debug, warn};
+
+/// A probe result older than this many intervals says nothing about the backend any more, which
+/// matters because probes run only while the domain has traffic.
+const STALE_PROBE_INTERVALS: u64 = 3;
+
+pub(crate) struct Member {
+    pub(crate) target: ParsedBackendTarget,
+    url: String,
+    weight: u32,
+    backup: bool,
+    active: AtomicUsize,
+    fails: AtomicU32,
+    down_until_ms: AtomicU64,
+    probe_failing: AtomicBool,
+    probed_at_ms: AtomicU64,
+}
+
+pub(crate) struct Group {
+    config: ProxyConfig,
+    members: Vec<Member>,
+    next: AtomicUsize,
+    epoch: Instant,
+}
+
+pub fn validate_upstream(config: &ProxyConfig) -> Result<(), String> {
+    if config.members().next().is_none() {
+        return Err("no backend: set `backend_url` or `backends`".to_string());
+    }
+    for (url, weight, _) in config.members() {
+        ParsedBackendTarget::parse(url).map_err(|err| format!("backend `{url}`: {err}"))?;
+        if weight == 0 {
+            return Err(format!("backend `{url}`: weight must be at least 1"));
+        }
+    }
+    if let Some(sni) = &config.sni
+        && rustls::pki_types::ServerName::try_from(sni.as_str()).is_err()
+    {
+        return Err(format!("`sni` `{sni}` is not a valid server name"));
+    }
+    Ok(())
+}
+
+impl Group {
+    fn build(config: &ProxyConfig) -> Result<Self, ProxyError> {
+        let tls = UpstreamTls {
+            verify: config.verify_tls,
+            ca_path: config.ca_path.clone(),
+            sni: config.sni.clone(),
+        };
+        let members = config
+            .members()
+            .map(|(url, weight, backup)| {
+                Ok(Member {
+                    target: ParsedBackendTarget::parse(url)?.with_tls(tls.clone()),
+                    url: url.to_string(),
+                    weight: weight.max(1),
+                    backup,
+                    active: AtomicUsize::new(0),
+                    fails: AtomicU32::new(0),
+                    down_until_ms: AtomicU64::new(0),
+                    probe_failing: AtomicBool::new(false),
+                    probed_at_ms: AtomicU64::new(0),
+                })
+            })
+            .collect::<Result<Vec<_>, ProxyError>>()?;
+        Ok(Self {
+            config: config.clone(),
+            members,
+            next: AtomicUsize::new(0),
+            epoch: Instant::now(),
+        })
+    }
+
+    pub(crate) fn member(&self, index: usize) -> &Member {
+        &self.members[index]
+    }
+
+    pub(crate) fn members(&self) -> impl Iterator<Item = &Member> {
+        self.members.iter()
+    }
+
+    /// Never zero, which [`Member::down_until_ms`] uses for "up".
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX) + 1
+    }
+
+    fn is_up(&self, member: &Member, now: u64) -> bool {
+        if member.down_until_ms.load(Ordering::Acquire) > now {
+            return false;
+        }
+        let stale_after = self
+            .config
+            .health_interval_secs
+            .saturating_mul(1000 * STALE_PROBE_INTERVALS);
+        let probed_at = member.probed_at_ms.load(Ordering::Acquire);
+        !(member.probe_failing.load(Ordering::Acquire)
+            && now.saturating_sub(probed_at) <= stale_after)
+    }
+
+    #[cfg(test)]
+    fn any_up(&self) -> bool {
+        let now = self.now_ms();
+        self.members.iter().any(|member| self.is_up(member, now))
+    }
+
+    /// Backups serve only while no primary is up. With every backend down, the primaries are tried
+    /// anyway, since refusing outright would turn a brief outage into a longer one.
+    pub(crate) fn pick(&self, client: IpAddr, exclude: Option<usize>) -> Option<usize> {
+        let now = self.now_ms();
+        let eligible = |backup: bool, healthy: bool| -> Vec<usize> {
+            self.members
+                .iter()
+                .enumerate()
+                .filter(|&(index, member)| {
+                    Some(index) != exclude
+                        && member.backup == backup
+                        && (!healthy || self.is_up(member, now))
+                })
+                .map(|(index, _)| index)
+                .collect()
+        };
+        let candidates = [
+            eligible(false, true),
+            eligible(true, true),
+            eligible(false, false),
+            eligible(true, false),
+        ]
+        .into_iter()
+        .find(|candidates| !candidates.is_empty())?;
+
+        let turn = self.next.fetch_add(1, Ordering::Relaxed);
+        Some(match self.config.balancing {
+            Balancing::RoundRobin => self.weighted_turn(&candidates, turn),
+            Balancing::LeastConnections => self.least_connections(&candidates, turn),
+            Balancing::IpHash => self.rendezvous(&candidates, client),
+        })
+    }
+
+    fn weighted_turn(&self, candidates: &[usize], turn: usize) -> usize {
+        let total: usize = candidates
+            .iter()
+            .map(|&index| self.members[index].weight as usize)
+            .sum();
+        let mut slot = turn % total.max(1);
+        for &index in candidates {
+            let weight = self.members[index].weight as usize;
+            if slot < weight {
+                return index;
+            }
+            slot -= weight;
+        }
+        candidates[0]
+    }
+
+    /// Fewest requests in flight per unit of weight. Ties rotate, so an idle group still spreads.
+    fn least_connections(&self, candidates: &[usize], turn: usize) -> usize {
+        let start = turn % candidates.len();
+        candidates[start..]
+            .iter()
+            .chain(&candidates[..start])
+            .copied()
+            .min_by(|&a, &b| {
+                let (a, b) = (&self.members[a], &self.members[b]);
+                let load_a = a.active.load(Ordering::Relaxed) as u128 * u128::from(b.weight);
+                let load_b = b.active.load(Ordering::Relaxed) as u128 * u128::from(a.weight);
+                load_a.cmp(&load_b)
+            })
+            .unwrap_or(candidates[0])
+    }
+
+    /// Weighted rendezvous hashing: losing a backend moves only the clients that were on it.
+    fn rendezvous(&self, candidates: &[usize], client: IpAddr) -> usize {
+        let client = rate_bucket(client.to_canonical());
+        candidates
+            .iter()
+            .copied()
+            .min_by(|&a, &b| {
+                let score = |index: usize| {
+                    let member = &self.members[index];
+                    let mut hasher = DefaultHasher::new();
+                    (client, &member.url).hash(&mut hasher);
+                    let unit = ((hasher.finish() >> 11) as f64 + 1.0) / (1u64 << 53) as f64;
+                    -unit.ln() / f64::from(member.weight)
+                };
+                score(a).total_cmp(&score(b))
+            })
+            .unwrap_or(candidates[0])
+    }
+
+    pub(crate) fn report(&self, index: usize, ok: bool) {
+        let member = &self.members[index];
+        if ok {
+            member.fails.store(0, Ordering::Release);
+            member.down_until_ms.store(0, Ordering::Release);
+            return;
+        }
+        let max_fails = self.config.max_fails;
+        if max_fails == 0 {
+            return;
+        }
+        if member.fails.fetch_add(1, Ordering::AcqRel) + 1 >= max_fails {
+            member.fails.store(0, Ordering::Release);
+            let cooldown = self.config.fail_cooldown_secs.saturating_mul(1000);
+            member
+                .down_until_ms
+                .store(self.now_ms().saturating_add(cooldown), Ordering::Release);
+            warn!(
+                backend = member.url,
+                cooldown_secs = self.config.fail_cooldown_secs,
+                "Taking a failing backend out"
+            );
+        }
+    }
+
+    pub(crate) fn begin(self: &Arc<Self>, index: usize) -> ActiveRequest {
+        self.members[index].active.fetch_add(1, Ordering::AcqRel);
+        ActiveRequest {
+            group: Arc::clone(self),
+            index,
+        }
+    }
+}
+
+/// Counts toward least-connections balancing until the response or WebSocket tunnel ends.
+pub(crate) struct ActiveRequest {
+    group: Arc<Group>,
+    index: usize,
+}
+
+impl Drop for ActiveRequest {
+    fn drop(&mut self) {
+        self.group.members[self.index]
+            .active
+            .fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Groups are rebuilt, with fresh health, whenever their domain's proxy settings change.
+#[derive(Default)]
+pub(crate) struct Upstreams {
+    groups: DashMap<String, Arc<Group>>,
+    health: HealthTracker,
+}
+
+impl Upstreams {
+    pub(crate) fn group(
+        &self,
+        domain: &str,
+        config: &ProxyConfig,
+    ) -> Result<Arc<Group>, ProxyError> {
+        if let Some(group) = self.groups.get(domain)
+            && group.config == *config
+        {
+            return Ok(Arc::clone(&group));
+        }
+        let group = Arc::new(Group::build(config)?);
+        self.groups.insert(domain.to_string(), Arc::clone(&group));
+        Ok(group)
+    }
+
+    /// Probes run only while requests arrive, at most once per interval and backend, so a removed
+    /// domain stops being probed. Shared backends are probed once through the singleflight tracker.
+    pub(crate) fn check_health(
+        &self,
+        group: &Arc<Group>,
+        pool: &UpstreamPool,
+        host: &str,
+        limits: &DomainLimits,
+    ) {
+        let Some(path) = &group.config.health_path else {
+            return;
+        };
+        let interval = Duration::from_secs(group.config.health_interval_secs.max(1));
+        let interval_ms = u64::try_from(interval.as_millis()).unwrap_or(u64::MAX);
+        let now = group.now_ms();
+        for (index, member) in group.members.iter().enumerate() {
+            let last = member.probed_at_ms.load(Ordering::Acquire);
+            if last != 0 && now.saturating_sub(last) < interval_ms {
+                continue;
+            }
+            if member
+                .probed_at_ms
+                .compare_exchange(last, now, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                continue;
+            }
+
+            let probe = BackendProbe {
+                path: path.clone(),
+                host: host.to_string(),
+                client: None,
+                client_encrypted: false,
+                limits: limits.clone(),
+            };
+            let target = member.target.clone();
+            let pool = pool.clone();
+            let key = format!("{}#{path}", member.url);
+            let tracker = self.health.clone();
+            let group = Arc::clone(group);
+            tokio::spawn(async move {
+                let health = tracker
+                    .status(&key, interval / 2, move || async move {
+                        match probe_target(&pool, &target, &probe).await {
+                            Ok(status) if status.is_success() || status.is_redirection() => {
+                                BackendHealth::Healthy
+                            }
+                            Ok(status) => {
+                                debug!(%status, "Backend health check failed");
+                                BackendHealth::Unhealthy
+                            }
+                            Err(err) => {
+                                debug!(%err, "Backend health check failed");
+                                BackendHealth::Unhealthy
+                            }
+                        }
+                    })
+                    .await;
+                let member = &group.members[index];
+                member
+                    .probe_failing
+                    .store(health == BackendHealth::Unhealthy, Ordering::Release);
+                member.probed_at_ms.store(group.now_ms(), Ordering::Release);
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::BackendConfig;
+
+    fn config(balancing: Balancing, backends: &[(&str, u32, bool)]) -> ProxyConfig {
+        ProxyConfig {
+            backends: backends
+                .iter()
+                .map(|&(url, weight, backup)| BackendConfig {
+                    url: url.to_string(),
+                    weight,
+                    backup,
+                })
+                .collect(),
+            balancing,
+            ..ProxyConfig::default()
+        }
+    }
+
+    fn group(balancing: Balancing, backends: &[(&str, u32, bool)]) -> Arc<Group> {
+        Arc::new(Group::build(&config(balancing, backends)).expect("group"))
+    }
+
+    fn ip(raw: &str) -> IpAddr {
+        raw.parse().expect("ip")
+    }
+
+    fn counts(group: &Group, picks: usize, client: &str) -> Vec<usize> {
+        let mut counts = vec![0; group.members.len()];
+        for _ in 0..picks {
+            counts[group.pick(ip(client), None).expect("pick")] += 1;
+        }
+        counts
+    }
+
+    #[test]
+    fn round_robin_follows_the_weights() {
+        let group = group(
+            Balancing::RoundRobin,
+            &[("http://a", 3, false), ("http://b", 1, false)],
+        );
+
+        assert_eq!(counts(&group, 400, "192.0.2.1"), [300, 100]);
+    }
+
+    #[test]
+    fn backups_serve_only_while_every_primary_is_down() {
+        let group = group(
+            Balancing::RoundRobin,
+            &[
+                ("http://a", 1, false),
+                ("http://b", 1, false),
+                ("http://spare", 1, true),
+            ],
+        );
+        assert_eq!(counts(&group, 10, "192.0.2.1")[2], 0);
+
+        for index in [0, 1] {
+            for _ in 0..3 {
+                group.report(index, false);
+            }
+        }
+
+        assert_eq!(counts(&group, 10, "192.0.2.1"), [0, 0, 10]);
+        assert!(group.any_up());
+    }
+
+    #[test]
+    fn consecutive_failures_take_a_backend_out_and_a_success_resets_them() {
+        let group = group(
+            Balancing::RoundRobin,
+            &[("http://a", 1, false), ("http://b", 1, false)],
+        );
+
+        group.report(0, false);
+        group.report(0, false);
+        group.report(0, true);
+        group.report(0, false);
+        group.report(0, false);
+        assert_eq!(
+            counts(&group, 10, "192.0.2.1"),
+            [5, 5],
+            "never three in a row"
+        );
+
+        group.report(0, false);
+        assert_eq!(counts(&group, 10, "192.0.2.1"), [0, 10]);
+    }
+
+    #[test]
+    fn with_every_backend_down_the_primaries_are_tried_anyway() {
+        let group = group(
+            Balancing::RoundRobin,
+            &[("http://a", 1, false), ("http://spare", 1, true)],
+        );
+        for index in [0, 1] {
+            for _ in 0..3 {
+                group.report(index, false);
+            }
+        }
+
+        assert!(!group.any_up());
+        assert_eq!(group.pick(ip("192.0.2.1"), None), Some(0));
+        assert_eq!(
+            group.pick(ip("192.0.2.1"), Some(0)),
+            Some(1),
+            "failover reaches the backup"
+        );
+    }
+
+    #[test]
+    fn a_zero_max_fails_never_takes_a_backend_out() {
+        let mut config = config(
+            Balancing::RoundRobin,
+            &[("http://a", 1, false), ("http://b", 1, false)],
+        );
+        config.max_fails = 0;
+        let group = Group::build(&config).expect("group");
+
+        for _ in 0..10 {
+            group.report(0, false);
+        }
+
+        assert_eq!(counts(&group, 10, "192.0.2.1"), [5, 5]);
+    }
+
+    #[test]
+    fn least_connections_prefers_the_least_loaded_per_weight() {
+        let group = group(
+            Balancing::LeastConnections,
+            &[("http://a", 1, false), ("http://b", 2, false)],
+        );
+
+        let held: Vec<_> = (0..6)
+            .map(|_| {
+                let index = group.pick(ip("192.0.2.1"), None).expect("pick");
+                group.begin(index)
+            })
+            .collect();
+
+        assert_eq!(group.members[0].active.load(Ordering::Relaxed), 2);
+        assert_eq!(group.members[1].active.load(Ordering::Relaxed), 4);
+        drop(held);
+        assert_eq!(group.members[1].active.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn ip_hash_keeps_a_client_and_moves_only_the_clients_of_a_lost_backend() {
+        let group = group(
+            Balancing::IpHash,
+            &[
+                ("http://a", 1, false),
+                ("http://b", 1, false),
+                ("http://c", 1, false),
+            ],
+        );
+        let clients: Vec<String> = (1..=200)
+            .map(|n| format!("198.51.100.{}", n % 250))
+            .collect();
+        let before: Vec<usize> = clients
+            .iter()
+            .map(|client| group.pick(ip(client), None).expect("pick"))
+            .collect();
+        assert!(
+            clients
+                .iter()
+                .zip(&before)
+                .all(|(client, &index)| group.pick(ip(client), None) == Some(index))
+        );
+        assert!(
+            (0..3).all(|index| before.contains(&index)),
+            "spreads over every backend"
+        );
+
+        for _ in 0..3 {
+            group.report(1, false);
+        }
+
+        for (client, &index) in clients.iter().zip(&before) {
+            let now = group.pick(ip(client), None).expect("pick");
+            if index == 1 {
+                assert_ne!(now, 1);
+            } else {
+                assert_eq!(now, index, "{client} moved without cause");
+            }
+        }
+    }
+
+    #[test]
+    fn ip_hash_groups_an_ipv6_64() {
+        let group = group(
+            Balancing::IpHash,
+            &[
+                ("http://a", 1, false),
+                ("http://b", 1, false),
+                ("http://c", 1, false),
+            ],
+        );
+
+        for client in ["2001:db8:1:2::1", "2001:db8:1:2:ffff::9"] {
+            assert_eq!(
+                group.pick(ip(client), None),
+                group.pick(ip("2001:db8:1:2::7"), None)
+            );
+        }
+    }
+
+    #[test]
+    fn upstream_settings_are_validated() {
+        let ok = config(Balancing::RoundRobin, &[("https://a.internal", 1, false)]);
+        assert!(validate_upstream(&ok).is_ok());
+        assert!(
+            validate_upstream(&ProxyConfig::default()).is_err(),
+            "no backend"
+        );
+
+        for broken in [
+            config(Balancing::RoundRobin, &[("ftp://a", 1, false)]),
+            config(Balancing::RoundRobin, &[("http://a", 0, false)]),
+            ProxyConfig {
+                sni: Some("not a name".to_string()),
+                ..ok.clone()
+            },
+        ] {
+            assert!(validate_upstream(&broken).is_err(), "{broken:?}");
+        }
+    }
+
+    #[test]
+    fn the_single_backend_url_joins_the_group_first() {
+        let config = ProxyConfig {
+            backend_url: "http://first".to_string(),
+            ..config(Balancing::RoundRobin, &[("http://second", 2, true)])
+        };
+
+        let members: Vec<_> = config.members().collect();
+
+        assert_eq!(
+            members,
+            [("http://first", 1, false), ("http://second", 2, true)]
+        );
+    }
+
+    #[test]
+    fn group_settings_reach_the_tls_options_of_https_backends_only() {
+        let mut config = config(
+            Balancing::RoundRobin,
+            &[("https://a", 1, false), ("http://b", 1, false)],
+        );
+        config.verify_tls = false;
+        config.sni = Some("backend.internal".to_string());
+        let group = Group::build(&config).expect("group");
+
+        assert!(!group.members[0].target.origin.tls.verify);
+        assert_eq!(
+            group.members[0].target.origin.tls.sni.as_deref(),
+            Some("backend.internal")
+        );
+        assert_eq!(group.members[1].target.origin.tls, UpstreamTls::default());
+    }
+
+    #[test]
+    fn a_changed_config_rebuilds_the_group() {
+        let upstreams = Upstreams::default();
+        let first = config(Balancing::RoundRobin, &[("http://a", 1, false)]);
+        let second = config(Balancing::RoundRobin, &[("http://b", 1, false)]);
+
+        let a = upstreams.group("example.com", &first).expect("a");
+        let again = upstreams.group("example.com", &first).expect("again");
+        let b = upstreams.group("example.com", &second).expect("b");
+
+        assert!(Arc::ptr_eq(&a, &again));
+        assert_eq!(b.members[0].url, "http://b");
+    }
+}

@@ -140,9 +140,7 @@ fn domain(name: &str, backend: &Backend) -> DomainConfig {
         "mode": { "type": "proxy", "backend_url": "http://127.0.0.1:1" }
     }))
     .expect("domain config");
-    domain.mode = DomainMode::Proxy {
-        backend_url: format!("http://{}", backend.addr),
-    };
+    domain.mode = DomainMode::proxy(format!("http://{}", backend.addr));
     domain
 }
 

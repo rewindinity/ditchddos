@@ -69,6 +69,7 @@ pub(super) struct LogRow {
     action_taken: String,
     matched_rule_id: Option<String>,
     status_code: i16,
+    proxy_ip: Option<String>,
 }
 
 fn unix_secs(time: SystemTime) -> u64 {
@@ -222,7 +223,8 @@ impl Stats {
         ];
         let query = client.query(
             r#"SELECT id, "timestamp", node_id, domain, host(client_ip), country_code, method,
-                      url_path, user_agent, ja4_hash, action_taken, matched_rule_id, status_code
+                      url_path, user_agent, ja4_hash, action_taken, matched_rule_id, status_code,
+                      host(proxy_ip)
                FROM stats_full_logs
                WHERE ($1::TEXT IS NULL OR domain = $1)
                  AND ($2::TEXT IS NULL OR client_ip <<= $2::TEXT::INET)
@@ -257,6 +259,7 @@ impl Stats {
                 action_taken: row.get(10),
                 matched_rule_id: row.get(11),
                 status_code: row.get(12),
+                proxy_ip: row.get(13),
             })
             .collect())
     }

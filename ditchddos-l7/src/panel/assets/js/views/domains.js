@@ -24,7 +24,9 @@ import {
 const MIB = 1024 * 1024;
 
 function target(domain) {
-  return domain.mode.type === "proxy" ? domain.mode.backend_url : domain.mode.root_dir;
+  if (domain.mode.type !== "proxy") return domain.mode.root_dir;
+  const backends = (domain.mode.backend_url ? 1 : 0) + (domain.mode.backends?.length ?? 0);
+  return backends > 1 ? `${backends} backends` : domain.mode.backend_url || domain.mode.backends?.[0]?.url || "";
 }
 
 function protocolsLabel(protocols) {

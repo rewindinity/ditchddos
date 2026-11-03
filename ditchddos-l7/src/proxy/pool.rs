@@ -14,6 +14,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -44,11 +45,30 @@ impl UpstreamScheme {
     }
 }
 
+/// Part of the pool key, so connections made under different verification never mix.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct UpstreamTls {
+    pub verify: bool,
+    pub ca_path: Option<PathBuf>,
+    pub sni: Option<String>,
+}
+
+impl Default for UpstreamTls {
+    fn default() -> Self {
+        Self {
+            verify: true,
+            ca_path: None,
+            sni: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct UpstreamOrigin {
     pub scheme: UpstreamScheme,
     pub host: String,
     pub port: u16,
+    pub tls: UpstreamTls,
 }
 
 #[derive(Debug, Clone)]
@@ -111,9 +131,22 @@ impl ParsedBackendTarget {
         let base_path = uri.path().trim_end_matches('/').to_string();
 
         Ok(Self {
-            origin: UpstreamOrigin { scheme, host, port },
+            origin: UpstreamOrigin {
+                scheme,
+                host,
+                port,
+                tls: UpstreamTls::default(),
+            },
             base_path,
         })
+    }
+
+    #[must_use]
+    pub(crate) fn with_tls(mut self, tls: UpstreamTls) -> Self {
+        if self.origin.scheme == UpstreamScheme::Https {
+            self.origin.tls = tls;
+        }
+        self
     }
 
     pub(crate) fn build_origin_form_uri(&self, incoming_uri: &Uri) -> Result<Uri, ProxyError> {
@@ -395,6 +428,7 @@ pub struct UpstreamPool {
     idle_timeout: Duration,
     custom_tls_config: Option<Arc<rustls::ClientConfig>>,
     default_tls_config: Arc<OnceLock<Result<Arc<rustls::ClientConfig>, String>>>,
+    tls_configs: Arc<Mutex<HashMap<UpstreamTls, Arc<rustls::ClientConfig>>>>,
     connections_created: Arc<AtomicU64>,
 }
 
@@ -426,6 +460,7 @@ impl UpstreamPool {
             idle_timeout,
             custom_tls_config: None,
             default_tls_config: Arc::new(OnceLock::new()),
+            tls_configs: Arc::default(),
             connections_created: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -518,7 +553,7 @@ impl UpstreamPool {
     ) -> Result<UpstreamStream, ProxyError> {
         let tls_cfg = match origin.scheme {
             UpstreamScheme::Http => None,
-            UpstreamScheme::Https => Some(self.resolve_tls_config()?),
+            UpstreamScheme::Https => Some(self.resolve_tls_config(&origin.tls)?),
         };
 
         let dial_fut = async {
@@ -530,11 +565,9 @@ impl UpstreamPool {
             match tls_cfg {
                 None => Ok(UpstreamStream::Plain(tcp)),
                 Some(cfg) => {
-                    let sni = ServerName::try_from(origin.host.clone()).map_err(|_| {
-                        ProxyError::InvalidTlsServerName {
-                            host: origin.host.clone(),
-                        }
-                    })?;
+                    let name = origin.tls.sni.as_ref().unwrap_or(&origin.host);
+                    let sni = ServerName::try_from(name.clone())
+                        .map_err(|_| ProxyError::InvalidTlsServerName { host: name.clone() })?;
                     let connector = TlsConnector::from(cfg);
                     let tls_stream = connector
                         .connect(sni, tcp)
@@ -553,7 +586,26 @@ impl UpstreamPool {
         }
     }
 
-    fn resolve_tls_config(&self) -> Result<Arc<rustls::ClientConfig>, ProxyError> {
+    fn resolve_tls_config(
+        &self,
+        tls: &UpstreamTls,
+    ) -> Result<Arc<rustls::ClientConfig>, ProxyError> {
+        if tls.verify && tls.ca_path.is_none() {
+            return self.default_or_custom_tls_config();
+        }
+        let mut configs = self
+            .tls_configs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(config) = configs.get(tls) {
+            return Ok(Arc::clone(config));
+        }
+        let config = build_upstream_tls_config(tls).map_err(ProxyError::UpstreamTlsConfig)?;
+        configs.insert(tls.clone(), Arc::clone(&config));
+        Ok(config)
+    }
+
+    fn default_or_custom_tls_config(&self) -> Result<Arc<rustls::ClientConfig>, ProxyError> {
         if let Some(custom) = &self.custom_tls_config {
             return Ok(Arc::clone(custom));
         }
@@ -603,6 +655,86 @@ impl UpstreamPool {
 
         guard.remove(origin);
         None
+    }
+}
+
+/// A CA file is read once per process; changing it takes a restart.
+fn build_upstream_tls_config(tls: &UpstreamTls) -> Result<Arc<rustls::ClientConfig>, String> {
+    let builder = rustls::ClientConfig::builder_with_provider(ring_crypto_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?;
+    let mut cfg = if tls.verify {
+        let mut roots = RootCertStore::empty();
+        if let Some(path) = &tls.ca_path {
+            let pem = std::fs::read(path).map_err(|err| format!("{}: {err}", path.display()))?;
+            for cert in rustls_pemfile::certs(&mut pem.as_slice()) {
+                roots
+                    .add(cert.map_err(|err| format!("{}: {err}", path.display()))?)
+                    .map_err(|err| format!("{}: {err}", path.display()))?;
+            }
+            if roots.is_empty() {
+                return Err(format!("{}: no certificates", path.display()));
+            }
+        }
+        builder.with_root_certificates(roots).with_no_client_auth()
+    } else {
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AcceptAnyCertificate))
+            .with_no_client_auth()
+    };
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(Arc::new(cfg))
+}
+
+/// `verify_tls: false`: the operator vouches for the network path to the backend.
+#[derive(Debug)]
+struct AcceptAnyCertificate;
+
+impl rustls::client::danger::ServerCertVerifier for AcceptAnyCertificate {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &ring_crypto_provider().signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &ring_crypto_provider().signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        ring_crypto_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
     }
 }
 

@@ -7,7 +7,7 @@ use crate::config::{
     DitchConfig, DomainConfig, DomainMode, TelemetryMode, TlsCertConfig, normalize_domain,
 };
 use crate::ipset::{IpSetCategory, parse_cidr_entry};
-use crate::proxy::pool::ParsedBackendTarget;
+use crate::proxy::validate_upstream;
 use crate::server::admin::{ApiResponse, Refusal, json_response, read_body, reply};
 use crate::tls::{is_valid_dns_domain_or_wildcard, load_certified_key_from_pem_bytes};
 use crate::waf::{BanPreset, WafEngine};
@@ -234,9 +234,8 @@ fn check_domain(
     }
 
     match &domain.mode {
-        DomainMode::Proxy { backend_url } => {
-            ParsedBackendTarget::parse(backend_url)
-                .map_err(|err| Refusal::unprocessable(format!("backend address: {err}")))?;
+        DomainMode::Proxy(proxy) => {
+            validate_upstream(proxy).map_err(Refusal::unprocessable)?;
         }
         DomainMode::Static { root_dir } => {
             if !root_dir.is_absolute() {
@@ -273,6 +272,7 @@ fn category_kind(category: IpSetCategory) -> FileKind {
         IpSetCategory::GeoIp => FileKind::Geoip,
         IpSetCategory::Malicious => FileKind::Malicious,
         IpSetCategory::Uptime => FileKind::Uptime,
+        IpSetCategory::Proxies => FileKind::Proxies,
     }
 }
 
@@ -287,7 +287,7 @@ fn xdp_list(config: &mut DitchConfig, kind: FileKind) -> Option<&mut Vec<String>
     match kind {
         FileKind::Geoip => Some(&mut config.xdp.xdp_geoblock_sets),
         FileKind::Malicious => Some(&mut config.xdp.xdp_malicious_sets),
-        FileKind::Uptime | FileKind::Template => None,
+        FileKind::Uptime | FileKind::Proxies | FileKind::Template => None,
     }
 }
 
@@ -753,6 +753,7 @@ impl Panel {
                 preset_l4_anomaly: xdp.preset_l4_anomaly,
                 preset_byte_rate: xdp.preset_byte_rate,
             },
+            "trusted_proxies": !config.listeners.trusted_proxies.is_empty(),
         })
     }
 
@@ -815,7 +816,7 @@ impl Panel {
                 let xdp = match category {
                     FileKind::Geoip => Some(config.xdp.xdp_geoblock_sets.contains(&set.name)),
                     FileKind::Malicious => Some(config.xdp.xdp_malicious_sets.contains(&set.name)),
-                    FileKind::Uptime | FileKind::Template => None,
+                    FileKind::Uptime | FileKind::Proxies | FileKind::Template => None,
                 };
                 IpSetView {
                     category,

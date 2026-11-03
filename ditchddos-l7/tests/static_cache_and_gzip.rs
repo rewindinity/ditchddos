@@ -461,9 +461,7 @@ async fn moka_ram_cache_enforces_extensions_ttl_cache_control_override_and_memor
 
     cfg.domains.push(make_domain(
         "respect.example.com",
-        DomainMode::Proxy {
-            backend_url: format!("http://{upstream_addr}"),
-        },
+        DomainMode::proxy(format!("http://{upstream_addr}")),
         OptimizationConfig {
             cache_enabled: true,
             cache_ttl_secs: 60,
@@ -474,9 +472,7 @@ async fn moka_ram_cache_enforces_extensions_ttl_cache_control_override_and_memor
 
     cfg.domains.push(make_domain(
         "override.example.com",
-        DomainMode::Proxy {
-            backend_url: format!("http://{upstream_addr}"),
-        },
+        DomainMode::proxy(format!("http://{upstream_addr}")),
         OptimizationConfig {
             cache_enabled: true,
             cache_ttl_secs: 120,
@@ -830,9 +826,7 @@ async fn streaming_gzip_compresses_text_above_1kb_across_h1_h2_and_h3_without_do
     let mut cfg = DitchConfig::default();
     cfg.domains.push(make_domain(
         "gzip.example.com",
-        DomainMode::Proxy {
-            backend_url: format!("http://{upstream_addr}"),
-        },
+        DomainMode::proxy(format!("http://{upstream_addr}")),
         OptimizationConfig::default(),
     ));
     config_engine.save_local(cfg).expect("save");

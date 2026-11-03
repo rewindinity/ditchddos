@@ -9,10 +9,10 @@ use crate::challenge::{
     ClearanceCheck, TurnstileClient, challenge_response, is_verify_path, unix_now, verify_captcha,
     verify_pow,
 };
-use crate::config::DitchConfig;
+use crate::config::{DitchConfig, DomainMode};
 use crate::error_pages::{RayId, mark_rejected};
 use crate::ipset::{IpSetLookup, IpSetManager};
-use crate::proxy::early_rejection_response;
+use crate::proxy::{early_rejection_response, validate_upstream};
 use crate::server::handler::{ReqBody, RespBody, empty_response_body};
 use crate::server::metadata::RequestContext;
 use http::header::HeaderValue;
@@ -45,11 +45,13 @@ pub trait BanSink: Send + Sync + 'static {
     fn ban(&self, request: BanRequest);
 }
 
-/// Bans that L7 must enforce itself, because no XDP program drops their packets. Called on the
-/// request path, so implementations must not block.
+/// Bans that L7 must enforce itself where no XDP program drops their packets. Called on the request
+/// path, so implementations must not block.
 pub trait BanLookup: Send + Sync + 'static {
-    /// `None` also when the address is banned but an attached XDP program already drops it.
-    fn unenforced_ban(&self, ip: IpAddr) -> Option<BanPreset>;
+    fn live_ban(&self, ip: IpAddr) -> Option<BanPreset>;
+
+    /// An attached XDP program already drops banned addresses that connect directly.
+    fn enforced_at_l3(&self) -> bool;
 }
 
 /// Used where nothing tracks bans, so that `full-drop` only rejects the request.
@@ -162,6 +164,14 @@ impl WafEngine {
             .domains
             .iter()
             .find_map(|domain| {
+                if let DomainMode::Proxy(proxy) = &domain.mode
+                    && let Err(message) = validate_upstream(proxy)
+                {
+                    return Some(WafConfigError::Upstream {
+                        domain: domain.domain.clone(),
+                        message,
+                    });
+                }
                 let (_, errors) = DomainPolicy::compile(domain, &config.ja4_tool_fingerprints);
                 errors.into_iter().next()
             })
@@ -253,8 +263,14 @@ impl WafEngine {
         req: &Request<ReqBody>,
         ctx: &RequestContext,
     ) -> Option<(Response<RespBody>, WafDecision)> {
-        let client_ip = ctx.connection().peer_addr.ip().to_canonical();
-        let preset = self.ban_lookup.as_ref()?.unenforced_ban(client_ip)?;
+        let lookup = self.ban_lookup.as_ref()?;
+        let client = ctx.client();
+        // XDP sees only the proxy, so a client behind one is never dropped at L3.
+        if client.proxy.is_none() && lookup.enforced_at_l3() {
+            return None;
+        }
+        let client_ip = client.ip;
+        let preset = lookup.live_ban(client_ip)?;
         if !preset.drops_under(&ctx.config().xdp) {
             return None;
         }
@@ -276,8 +292,7 @@ impl WafEngine {
             };
         }
 
-        // XDP keeps separate v4 and v6 ban maps, so a mapped address would never match IPv4 packets.
-        let client_ip = ctx.connection().peer_addr.ip().to_canonical();
+        let client_ip = ctx.client_ip();
         let ip_sets = self.ip_sets.as_ref().map(IpSetManager::load);
         let compiled = self.policies.for_config(ctx.config_arc());
         let decision = self.evaluate(&WafRequest {
@@ -320,7 +335,8 @@ impl WafEngine {
                 ban_secs,
                 preset,
             } => {
-                if ban_secs > 0 {
+                // Banning a trusted proxy would cut off every client behind it.
+                if ban_secs > 0 && !ctx.client().is_trusted_proxy {
                     self.ban_sink.ban(BanRequest {
                         ip: client_ip,
                         duration: Duration::from_secs(ban_secs),
@@ -553,8 +569,12 @@ mod tests {
     struct Banned(Option<BanPreset>);
 
     impl BanLookup for Banned {
-        fn unenforced_ban(&self, _ip: IpAddr) -> Option<BanPreset> {
+        fn live_ban(&self, _ip: IpAddr) -> Option<BanPreset> {
             self.0
+        }
+
+        fn enforced_at_l3(&self) -> bool {
+            false
         }
     }
 

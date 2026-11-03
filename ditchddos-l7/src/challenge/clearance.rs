@@ -46,7 +46,7 @@ impl<'a> ClientBinding<'a> {
     pub fn capture(headers: &'a HeaderMap, ctx: &'a RequestContext) -> Option<Self> {
         let connection = ctx.connection();
         Some(Self {
-            ip: connection.peer_addr.ip().to_canonical(),
+            ip: ctx.client_ip(),
             domain: ctx.host(),
             user_agent: headers.get(USER_AGENT).map_or(&[], HeaderValue::as_bytes),
             tls_stack: connection.ja4()?.client_stack(),

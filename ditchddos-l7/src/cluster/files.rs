@@ -19,11 +19,18 @@ pub enum FileKind {
     Geoip,
     Malicious,
     Uptime,
+    Proxies,
     Template,
 }
 
 impl FileKind {
-    pub const ALL: [Self; 4] = [Self::Geoip, Self::Malicious, Self::Uptime, Self::Template];
+    pub const ALL: [Self; 5] = [
+        Self::Geoip,
+        Self::Malicious,
+        Self::Uptime,
+        Self::Proxies,
+        Self::Template,
+    ];
 
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -31,6 +38,7 @@ impl FileKind {
             Self::Geoip => "geoip",
             Self::Malicious => "malicious",
             Self::Uptime => "uptime",
+            Self::Proxies => "proxies",
             Self::Template => "template",
         }
     }
@@ -43,7 +51,7 @@ impl FileKind {
     #[must_use]
     pub const fn max_bytes(self) -> usize {
         match self {
-            Self::Geoip | Self::Malicious | Self::Uptime => MAX_CIDR_BYTES,
+            Self::Geoip | Self::Malicious | Self::Uptime | Self::Proxies => MAX_CIDR_BYTES,
             Self::Template => MAX_TEMPLATE_BYTES as usize,
         }
     }
@@ -53,6 +61,7 @@ impl FileKind {
             Self::Geoip => layout.ipsets_geoip_dir(),
             Self::Malicious => layout.ipsets_malicious_dir(),
             Self::Uptime => layout.ipsets_uptime_dir(),
+            Self::Proxies => layout.ipsets_proxies_dir(),
             Self::Template => layout.templates_errors_dir(),
         }
     }
@@ -76,7 +85,7 @@ impl FileKind {
         };
 
         let (depth, suffix_matches) = match self {
-            Self::Geoip | Self::Malicious | Self::Uptime => (1, has_suffix("cidr")),
+            Self::Geoip | Self::Malicious | Self::Uptime | Self::Proxies => (1, has_suffix("cidr")),
             Self::Template => (MAX_TEMPLATE_DEPTH, has_suffix("html") || has_suffix("htm")),
         };
         suffix_matches && name.split('/').count() <= depth && name.split('/').all(component_is_safe)
@@ -87,7 +96,7 @@ impl FileKind {
     fn accepts_content(self, bytes: &[u8]) -> bool {
         match self {
             Self::Template => true,
-            Self::Geoip | Self::Malicious | Self::Uptime => {
+            Self::Geoip | Self::Malicious | Self::Uptime | Self::Proxies => {
                 let parsed = parse_cidr_list(&String::from_utf8_lossy(bytes));
                 parsed.first_invalid.is_none() || !parsed.networks.is_empty()
             }

@@ -158,6 +158,11 @@ pub struct ListenerConfig {
     pub http1: Http1Limits,
     pub http2: Http2Limits,
     pub quic: QuicLimits,
+    /// CIDRs, or names of sets in `ipsets/proxies/`. Only a peer in here may name the client, and
+    /// such peers are exempt from `max_connections_per_ip`.
+    pub trusted_proxies: Vec<String>,
+    pub client_ip_header: ClientIpHeader,
+    pub proxy_protocol: ProxyProtocolConfig,
 }
 
 impl Default for ListenerConfig {
@@ -174,6 +179,63 @@ impl Default for ListenerConfig {
             http1: Http1Limits::default(),
             http2: Http2Limits::default(),
             quic: QuicLimits::default(),
+            trusted_proxies: Vec::new(),
+            client_ip_header: ClientIpHeader::default(),
+            proxy_protocol: ProxyProtocolConfig::default(),
+        }
+    }
+}
+
+/// The one header a trusted proxy writes. Honouring both would let a client forge the one its proxy
+/// passes through untouched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum ClientIpHeader {
+    #[default]
+    XForwardedFor,
+    Forwarded,
+    None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ProxyProtocolMode {
+    #[default]
+    Off,
+    V1,
+    V2,
+    Any,
+}
+
+/// Accepted only from `trusted_proxies`, which must then always send it. A single mode applies to
+/// both TCP listeners.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(from = "ProxyProtocolSetting")]
+pub struct ProxyProtocolConfig {
+    pub http: ProxyProtocolMode,
+    pub https: ProxyProtocolMode,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ProxyProtocolSetting {
+    Both(ProxyProtocolMode),
+    PerListener {
+        #[serde(default)]
+        http: ProxyProtocolMode,
+        #[serde(default)]
+        https: ProxyProtocolMode,
+    },
+}
+
+impl From<ProxyProtocolSetting> for ProxyProtocolConfig {
+    fn from(setting: ProxyProtocolSetting) -> Self {
+        match setting {
+            ProxyProtocolSetting::Both(mode) => Self {
+                http: mode,
+                https: mode,
+            },
+            ProxyProtocolSetting::PerListener { http, https } => Self { http, https },
         }
     }
 }
@@ -300,8 +362,96 @@ pub struct DomainConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DomainMode {
-    Proxy { backend_url: String },
+    Proxy(ProxyConfig),
     Static { root_dir: PathBuf },
+}
+
+impl DomainMode {
+    #[must_use]
+    pub fn proxy(backend_url: impl Into<String>) -> Self {
+        Self::Proxy(ProxyConfig {
+            backend_url: backend_url.into(),
+            ..ProxyConfig::default()
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Balancing {
+    /// Weighted.
+    #[default]
+    RoundRobin,
+    LeastConnections,
+    /// The same client, or IPv6 `/64`, keeps its backend while that backend is up.
+    IpHash,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackendConfig {
+    pub url: String,
+    #[serde(default = "default_backend_weight")]
+    pub weight: u32,
+    /// Used only while every primary backend is down.
+    #[serde(default)]
+    pub backup: bool,
+}
+
+const fn default_backend_weight() -> u32 {
+    1
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProxyConfig {
+    /// A single primary backend of weight 1, which `backends` may join.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub backend_url: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub backends: Vec<BackendConfig>,
+    pub balancing: Balancing,
+    /// Consecutive connect errors, timeouts or `5xx` that take a backend out for
+    /// `fail_cooldown_secs`. `0` turns passive checks off.
+    pub max_fails: u32,
+    pub fail_cooldown_secs: u64,
+    /// A periodic `GET` that takes a backend out while it fails. Off without a path.
+    pub health_path: Option<String>,
+    pub health_interval_secs: u64,
+    pub verify_tls: bool,
+    /// PEM roots that replace the system store for HTTPS backends.
+    pub ca_path: Option<PathBuf>,
+    /// Server name sent to HTTPS backends instead of their host.
+    pub sni: Option<String>,
+}
+
+impl Default for ProxyConfig {
+    fn default() -> Self {
+        Self {
+            backend_url: String::new(),
+            backends: Vec::new(),
+            balancing: Balancing::default(),
+            max_fails: 3,
+            fail_cooldown_secs: 10,
+            health_path: None,
+            health_interval_secs: 10,
+            verify_tls: true,
+            ca_path: None,
+            sni: None,
+        }
+    }
+}
+
+impl ProxyConfig {
+    /// `(url, weight, backup)` of every backend, `backend_url` first.
+    pub fn members(&self) -> impl Iterator<Item = (&str, u32, bool)> {
+        let single =
+            (!self.backend_url.trim().is_empty()).then_some((self.backend_url.as_str(), 1, false));
+        single.into_iter().chain(
+            self.backends
+                .iter()
+                .map(|backend| (backend.url.as_str(), backend.weight, backend.backup)),
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

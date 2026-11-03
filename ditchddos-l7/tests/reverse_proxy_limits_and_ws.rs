@@ -86,7 +86,7 @@ fn build_rustls_client_config(
 fn make_proxy_domain(domain: &str, backend_url: String, limits: DomainLimits) -> DomainConfig {
     DomainConfig {
         domain: domain.to_string(),
-        mode: DomainMode::Proxy { backend_url },
+        mode: DomainMode::proxy(backend_url),
         protocols: ProtocolConfig::default(),
         tls: TlsCertConfig::Acme,
         limits,
@@ -280,7 +280,8 @@ async fn keepalive_pool_and_forwarding_headers_across_h1_h2_h3_and_https_upstrea
         .await
         .expect("bind L7Server");
 
-    // 1. Plaintext HTTP/1.1: verify X-Forwarded-* headers, spoofed X-Real-IP overwrite, and base path joining.
+    // 1. Plaintext HTTP/1.1: verify X-Forwarded-* headers, spoofed X-Forwarded-For and X-Real-IP
+    //    overwrite (no trusted proxies are configured), and base path joining.
     {
         let tcp = TcpStream::connect(server.http_addr())
             .await
@@ -311,10 +312,7 @@ async fn keepalive_pool_and_forwarding_headers_across_h1_h2_h3_and_https_upstrea
         let echo1: UpstreamEcho = serde_json::from_slice(&body1).expect("json1");
         assert_eq!(echo1.method, "POST");
         assert_eq!(echo1.uri, "/base/items?limit=10");
-        assert_eq!(
-            echo1.x_forwarded_for.as_deref(),
-            Some("203.0.113.5, 127.0.0.1")
-        );
+        assert_eq!(echo1.x_forwarded_for.as_deref(), Some("127.0.0.1"));
         assert_eq!(echo1.x_real_ip.as_deref(), Some("127.0.0.1"));
         assert_eq!(echo1.x_forwarded_proto.as_deref(), Some("http"));
         assert_eq!(

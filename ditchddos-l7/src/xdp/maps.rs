@@ -513,7 +513,7 @@ impl XdpMaps {
 
     /// The check opens pins and walks the pin directory, so it is refreshed off the request path and
     /// the answer may be one interval old.
-    fn is_enforcing(self: &Arc<Self>) -> bool {
+    pub fn is_enforcing(self: &Arc<Self>) -> bool {
         let interval = u64::try_from(ENFORCEMENT_RECHECK.as_millis()).unwrap_or(u64::MAX);
         let now_ms = u64::try_from(self.opened_at.elapsed().as_millis()).unwrap_or(u64::MAX);
         let last = self.enforcement_checked_ms.load(Ordering::Relaxed);
@@ -531,10 +531,7 @@ impl XdpMaps {
     }
 
     #[must_use]
-    pub fn unenforced_ban(self: &Arc<Self>, ip: IpAddr) -> Option<BanPreset> {
-        if self.is_enforcing() {
-            return None;
-        }
+    pub fn live_ban(&self, ip: IpAddr) -> Option<BanPreset> {
         let entry = self.read_ban(ip.to_canonical()).ok().flatten()?;
         if !entry.is_live(sys::monotonic_ns()) {
             return None;

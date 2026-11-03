@@ -240,7 +240,7 @@ async fn is_solved(
             balloons::is_solved(hits, seed, count, elapsed_ms)
         }),
         Answer::Widget => {
-            let client_ip = ctx.connection().peer_addr.ip().to_canonical();
+            let client_ip = ctx.client_ip();
             match (
                 challenge.usable_turnstile_keys(),
                 form.decoded_field("cf-turnstile-response"),

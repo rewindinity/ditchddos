@@ -128,6 +128,7 @@ fn log(timestamp: SystemTime, client_ip: &str) -> LogRecord {
         timestamp,
         domain: HOST_NAME.to_string(),
         client_ip: client_ip.parse().expect("ip"),
+        proxy_ip: None,
         country_code: Some("PL".to_string()),
         method: "GET".to_string(),
         url_path: "/index.html".to_string(),
@@ -255,6 +256,7 @@ async fn logs_are_copied_with_every_column_type() {
         url_path: "/\u{17c}\u{f3}\u{142}\u{107}'; DROP TABLE stats_full_logs; --".to_string(),
         user_agent: Some("agent \u{fffd} \"quoted\"\ttabbed".to_string()),
         status_code: 499,
+        proxy_ip: Some("10.0.0.2".parse().expect("ip")),
         ..log(timestamp, "192.0.2.1")
     };
     store
@@ -266,7 +268,7 @@ async fn logs_are_copied_with_every_column_type() {
         .client
         .query(
             "SELECT \"timestamp\", node_id, domain, client_ip, country_code, method, url_path, \
-             user_agent, ja4_hash, action_taken, matched_rule_id, status_code \
+             user_agent, ja4_hash, action_taken, matched_rule_id, status_code, proxy_ip \
              FROM stats_full_logs ORDER BY id",
             &[],
         )
@@ -311,6 +313,8 @@ async fn logs_are_copied_with_every_column_type() {
         hostile.user_agent.as_deref()
     );
     assert_eq!(rows[2].get::<_, i16>(11), 499);
+    assert_eq!(rows[0].get::<_, Option<IpAddr>>(12), None);
+    assert_eq!(rows[2].get::<_, Option<IpAddr>>(12), hostile.proxy_ip);
     database.drop_schema().await;
 }
 
@@ -577,9 +581,7 @@ fn proxied(backend: SocketAddr) -> DomainConfig {
     waf.rate_limit.enabled = false;
     DomainConfig {
         domain: HOST_NAME.to_string(),
-        mode: DomainMode::Proxy {
-            backend_url: format!("http://{backend}"),
-        },
+        mode: DomainMode::proxy(format!("http://{backend}")),
         protocols: ProtocolConfig::default(),
         tls: TlsCertConfig::Acme,
         limits: DomainLimits::default(),

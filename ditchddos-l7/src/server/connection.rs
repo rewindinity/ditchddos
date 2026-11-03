@@ -1,10 +1,7 @@
-use super::handler::RespBody;
+use super::handler::{RespBody, guard_body};
 use super::limits::ConnectionSlot;
 use crate::config::{Http1Limits, Http2Limits};
-use bytes::Bytes;
 use http::Response;
-use http_body::{Body, Frame, SizeHint};
-use http_body_util::BodyExt;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -120,7 +117,6 @@ impl Activity {
     }
 }
 
-/// Lives until the response body is dropped, which hyper does once it has sent the last byte.
 pub(crate) struct InFlight(Arc<Activity>);
 
 impl Drop for InFlight {
@@ -135,39 +131,8 @@ impl Drop for InFlight {
     }
 }
 
-struct TrackedBody {
-    body: RespBody,
-    _in_flight: InFlight,
-}
-
-impl Body for TrackedBody {
-    type Data = Bytes;
-    type Error = super::handler::BodyError;
-
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        Pin::new(&mut self.body).poll_frame(cx)
-    }
-
-    fn is_end_stream(&self) -> bool {
-        self.body.is_end_stream()
-    }
-
-    fn size_hint(&self) -> SizeHint {
-        self.body.size_hint()
-    }
-}
-
 pub(crate) fn track(response: Response<RespBody>, in_flight: InFlight) -> Response<RespBody> {
-    response.map(|body| {
-        TrackedBody {
-            body,
-            _in_flight: in_flight,
-        }
-        .boxed()
-    })
+    response.map(|body| guard_body(body, in_flight))
 }
 
 enum Scan {
@@ -371,7 +336,11 @@ mod tests {
 
     fn slot() -> ConnectionSlot {
         Arc::new(ConnectionLimiter::default())
-            .admit_tcp("192.0.2.1".parse().expect("ip"), &ListenerConfig::default())
+            .admit_tcp(
+                "192.0.2.1".parse().expect("ip"),
+                &ListenerConfig::default(),
+                false,
+            )
             .expect("slot")
     }
 

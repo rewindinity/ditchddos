@@ -216,9 +216,7 @@ async fn spawn_echo_ws_backend() -> SocketAddr {
 fn domain(name: &str, backend: SocketAddr) -> DomainConfig {
     DomainConfig {
         domain: name.to_string(),
-        mode: DomainMode::Proxy {
-            backend_url: format!("http://{backend}"),
-        },
+        mode: DomainMode::proxy(format!("http://{backend}")),
         protocols: ProtocolConfig::default(),
         tls: TlsCertConfig::Acme,
         limits: DomainLimits::default(),

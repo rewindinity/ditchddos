@@ -46,6 +46,7 @@ pub(crate) const SCHEMA: &str = r#"
         status_code SMALLINT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS stats_full_logs_timestamp_idx ON stats_full_logs ("timestamp");
+    ALTER TABLE stats_full_logs ADD COLUMN IF NOT EXISTS proxy_ip INET;
 "#;
 
 const UPSERT_OVERALL: &str = r"
@@ -67,12 +68,12 @@ const UPSERT_OVERALL: &str = r"
 const COPY_LOGS: &str = r#"
     COPY stats_full_logs (
         "timestamp", node_id, domain, client_ip, country_code, method, url_path, user_agent,
-        ja4_hash, action_taken, matched_rule_id, status_code
+        ja4_hash, action_taken, matched_rule_id, status_code, proxy_ip
     )
     FROM STDIN BINARY
 "#;
 
-const LOG_COLUMNS: [Type; 12] = [
+const LOG_COLUMNS: [Type; 13] = [
     Type::TIMESTAMPTZ,
     Type::TEXT,
     Type::TEXT,
@@ -85,6 +86,7 @@ const LOG_COLUMNS: [Type; 12] = [
     Type::TEXT,
     Type::TEXT,
     Type::INT2,
+    Type::INET,
 ];
 
 const DELETE_OVERALL_CHUNK: &str = r"
@@ -235,6 +237,7 @@ impl PostgresTelemetryStore {
                     &row.action_taken.as_str(),
                     &row.matched_rule_id,
                     &i16::try_from(row.status_code).unwrap_or(i16::MAX),
+                    &row.proxy_ip,
                 ])
                 .await?;
         }

@@ -31,6 +31,9 @@ pub enum WafConfigError {
 
     #[error("domain `{domain}`: the Turnstile challenge needs both a site key and a secret key")]
     MissingTurnstileKeys { domain: String },
+
+    #[error("domain `{domain}`: upstream: {message}")]
+    Upstream { domain: String, message: String },
 }
 
 pub(super) struct IpList(IpNetworkTable<()>);

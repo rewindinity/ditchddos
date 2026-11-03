@@ -10,6 +10,7 @@ pub enum IpSetCategory {
     GeoIp,
     Malicious,
     Uptime,
+    Proxies,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,6 +48,7 @@ impl Membership {
             IpSetCategory::GeoIp => {}
             IpSetCategory::Malicious => self.malicious = true,
             IpSetCategory::Uptime => self.uptime_monitor = true,
+            IpSetCategory::Proxies => {}
         }
     }
 }

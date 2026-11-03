@@ -1,6 +1,7 @@
 use crate::config::{DomainConfig, normalize_domain};
 use crate::error_pages::{RayId, mark_rejected};
 use crate::proxy::pool::{IoTimeoutBudget, ParsedBackendTarget, TimeoutIo, UpstreamPool};
+use crate::proxy::upstream::ActiveRequest;
 use crate::proxy::{
     ProxyError, apply_forwarding_headers, extract_client_host, headers_contain_token,
     map_proxy_error_response, strip_hop_by_hop_headers_preserving_upgrade,
@@ -348,6 +349,7 @@ pub(crate) async fn handle_websocket_upgrade(
     target: &ParsedBackendTarget,
     pool: &UpstreamPool,
     ws_tracker: &WsConnectionTracker,
+    active: ActiveRequest,
 ) -> Response<RespBody> {
     if req.version() != Version::HTTP_11 {
         return plain_status_response(
@@ -357,7 +359,7 @@ pub(crate) async fn handle_websocket_upgrade(
     }
 
     let limits = &domain_cfg.limits;
-    let client_ip = ctx.connection().peer_addr.ip();
+    let client_ip = ctx.client_ip();
 
     let Some(ws_guard) = ws_tracker.try_acquire(
         &domain_cfg.domain,
@@ -424,7 +426,6 @@ pub(crate) async fn handle_websocket_upgrade(
     parts.uri = target_uri;
     parts.version = Version::HTTP_11;
 
-    let prior_xff = crate::proxy::collect_untrusted_free_xff(&parts.headers);
     strip_hop_by_hop_headers_preserving_upgrade(&mut parts.headers);
     parts
         .headers
@@ -439,8 +440,7 @@ pub(crate) async fn handle_websocket_upgrade(
     }
     apply_forwarding_headers(
         &mut parts.headers,
-        prior_xff.as_deref(),
-        client_ip,
+        ctx.client(),
         ctx.connection().is_encrypted(),
         &client_host,
     );
@@ -491,6 +491,7 @@ pub(crate) async fn handle_websocket_upgrade(
     let max_frames_per_sec = limits.max_ws_frames_per_sec;
 
     tokio::spawn(async move {
+        let _active = active;
         run_guarded_ws_tunnel(
             client_on_upgrade,
             backend_on_upgrade,

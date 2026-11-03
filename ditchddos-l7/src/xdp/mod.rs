@@ -215,10 +215,17 @@ impl BanSink for BanBackend {
 }
 
 impl BanLookup for BanBackend {
-    fn unenforced_ban(&self, ip: IpAddr) -> Option<BanPreset> {
+    fn live_ban(&self, ip: IpAddr) -> Option<BanPreset> {
         match self {
             Self::Memory(table) => table.live_ban(ip.to_canonical()),
-            Self::Xdp(maps) => maps.unenforced_ban(ip),
+            Self::Xdp(maps) => maps.live_ban(ip),
+        }
+    }
+
+    fn enforced_at_l3(&self) -> bool {
+        match self {
+            Self::Memory(_) => false,
+            Self::Xdp(maps) => maps.is_enforcing(),
         }
     }
 }
@@ -275,16 +282,17 @@ mod tests {
         ban(&table, "192.0.2.2", 0, BanPreset::DitchDdos);
         let backend = BanBackend::Memory(table);
 
+        assert!(!backend.enforced_at_l3());
         assert_eq!(
-            backend.unenforced_ban(ip("192.0.2.1")),
+            backend.live_ban(ip("192.0.2.1")),
             Some(BanPreset::RateLimit)
         );
         assert_eq!(
-            backend.unenforced_ban(ip("::ffff:192.0.2.1")),
+            backend.live_ban(ip("::ffff:192.0.2.1")),
             Some(BanPreset::RateLimit)
         );
-        assert_eq!(backend.unenforced_ban(ip("192.0.2.2")), None, "expired");
-        assert_eq!(backend.unenforced_ban(ip("192.0.2.3")), None);
+        assert_eq!(backend.live_ban(ip("192.0.2.2")), None, "expired");
+        assert_eq!(backend.live_ban(ip("192.0.2.3")), None);
     }
 
     #[test]

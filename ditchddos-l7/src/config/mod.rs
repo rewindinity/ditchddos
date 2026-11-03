@@ -357,9 +357,7 @@ mod tests {
         updated.node_id = "edge-eu-central-1".to_string();
         updated.domains.push(DomainConfig {
             domain: "example.com".to_string(),
-            mode: DomainMode::Proxy {
-                backend_url: "http://127.0.0.1:8000".to_string(),
-            },
+            mode: DomainMode::proxy("http://127.0.0.1:8000".to_string()),
             protocols: ProtocolConfig::default(),
             tls: TlsCertConfig::Acme,
             limits: DomainLimits::default(),

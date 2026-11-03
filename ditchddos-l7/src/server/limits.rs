@@ -48,17 +48,24 @@ impl ConnectionLimiter {
         }
     }
 
+    /// A trusted proxy carries many clients, so it is counted only toward the total.
     pub(crate) fn admit_tcp(
         self: &Arc<Self>,
         ip: IpAddr,
         limits: &ListenerConfig,
+        trusted_proxy: bool,
     ) -> Result<ConnectionSlot, Refusal> {
         let max = limits.max_connections.unwrap_or(self.derived_max);
         if self.tcp_open.fetch_add(1, Ordering::AcqRel) >= max {
             self.tcp_open.fetch_sub(1, Ordering::AcqRel);
             return Err(Refusal::Total);
         }
-        match self.take_ip(ip, limits) {
+        let taken = if trusted_proxy {
+            Ok(None)
+        } else {
+            self.take_ip(ip, limits)
+        };
+        match taken {
             Ok(bucket) => Ok(ConnectionSlot {
                 limiter: Arc::clone(self),
                 bucket,
@@ -87,8 +94,14 @@ impl ConnectionLimiter {
         self: &Arc<Self>,
         ip: IpAddr,
         limits: &ListenerConfig,
+        trusted_proxy: bool,
     ) -> Result<ConnectionSlot, Refusal> {
-        self.take_ip(ip, limits).map(|bucket| ConnectionSlot {
+        let taken = if trusted_proxy {
+            Ok(None)
+        } else {
+            self.take_ip(ip, limits)
+        };
+        taken.map(|bucket| ConnectionSlot {
             limiter: Arc::clone(self),
             bucket,
             tcp: false,
@@ -158,6 +171,20 @@ pub(crate) struct ConnectionSlot {
     limiter: Arc<ConnectionLimiter>,
     bucket: Option<IpAddr>,
     tcp: bool,
+}
+
+impl ConnectionSlot {
+    /// Counts the connection toward the client a PROXY protocol header named.
+    pub(crate) fn claim_client(
+        &mut self,
+        ip: IpAddr,
+        limits: &ListenerConfig,
+    ) -> Result<(), Refusal> {
+        if self.bucket.is_none() {
+            self.bucket = self.limiter.take_ip(ip, limits)?;
+        }
+        Ok(())
+    }
 }
 
 impl Drop for ConnectionSlot {
@@ -252,15 +279,19 @@ mod tests {
         let limiter = Arc::new(ConnectionLimiter::default());
         let limits = limits(2, 0);
 
-        let first = limiter.admit_tcp(ip("192.0.2.1"), &limits).expect("first");
-        let _second = limiter.admit_tcp(ip("192.0.2.2"), &limits).expect("second");
+        let first = limiter
+            .admit_tcp(ip("192.0.2.1"), &limits, false)
+            .expect("first");
+        let _second = limiter
+            .admit_tcp(ip("192.0.2.2"), &limits, false)
+            .expect("second");
         assert_eq!(
-            limiter.admit_tcp(ip("192.0.2.3"), &limits).err(),
+            limiter.admit_tcp(ip("192.0.2.3"), &limits, false).err(),
             Some(Refusal::Total)
         );
 
         drop(first);
-        assert!(limiter.admit_tcp(ip("192.0.2.3"), &limits).is_ok());
+        assert!(limiter.admit_tcp(ip("192.0.2.3"), &limits, false).is_ok());
     }
 
     #[test]
@@ -268,16 +299,22 @@ mod tests {
         let limiter = Arc::new(ConnectionLimiter::default());
         let limits = limits(100, 2);
 
-        let tcp = limiter.admit_tcp(ip("2001:db8::1"), &limits).expect("tcp");
+        let tcp = limiter
+            .admit_tcp(ip("2001:db8::1"), &limits, false)
+            .expect("tcp");
         let _quic = limiter
-            .admit_quic(ip("2001:db8::2"), &limits)
+            .admit_quic(ip("2001:db8::2"), &limits, false)
             .expect("quic");
         assert!(!limiter.has_room(ip("2001:db8::3"), &limits));
         assert_eq!(
-            limiter.admit_tcp(ip("2001:db8::4"), &limits).err(),
+            limiter.admit_tcp(ip("2001:db8::4"), &limits, false).err(),
             Some(Refusal::PerIp)
         );
-        assert!(limiter.admit_tcp(ip("2001:db8:0:1::1"), &limits).is_ok());
+        assert!(
+            limiter
+                .admit_tcp(ip("2001:db8:0:1::1"), &limits, false)
+                .is_ok()
+        );
 
         drop(tcp);
         assert!(limiter.has_room(ip("2001:db8::3"), &limits));
@@ -290,10 +327,10 @@ mod tests {
         let limits = limits(100, 1);
 
         let _held = limiter
-            .admit_tcp(ip("::ffff:192.0.2.1"), &limits)
+            .admit_tcp(ip("::ffff:192.0.2.1"), &limits, false)
             .expect("held");
 
-        assert!(limiter.admit_tcp(ip("192.0.2.1"), &limits).is_err());
+        assert!(limiter.admit_tcp(ip("192.0.2.1"), &limits, false).is_err());
         assert_eq!(limiter.active(ip("192.0.2.1")), 1);
     }
 
@@ -303,7 +340,11 @@ mod tests {
         let limits = limits(100, 4);
 
         let slots: Vec<_> = (0..3)
-            .map(|_| limiter.admit_tcp(ip("192.0.2.1"), &limits).expect("slot"))
+            .map(|_| {
+                limiter
+                    .admit_tcp(ip("192.0.2.1"), &limits, false)
+                    .expect("slot")
+            })
             .collect();
         assert_eq!(limiter.active(ip("192.0.2.1")), 3);
         drop(slots);
@@ -321,14 +362,18 @@ mod tests {
             ban_secs: 90,
         };
         let _held: Vec<_> = (0..2)
-            .map(|_| limiter.admit_tcp(ip("192.0.2.9"), &limits).expect("slot"))
+            .map(|_| {
+                limiter
+                    .admit_tcp(ip("192.0.2.9"), &limits, false)
+                    .expect("slot")
+            })
             .collect();
 
         for _ in 0..5 {
-            assert!(limiter.admit_tcp(ip("192.0.2.9"), &limits).is_err());
+            assert!(limiter.admit_tcp(ip("192.0.2.9"), &limits, false).is_err());
         }
         assert!(sink.0.lock().expect("lock").is_empty());
-        assert!(limiter.admit_tcp(ip("192.0.2.9"), &limits).is_err());
+        assert!(limiter.admit_tcp(ip("192.0.2.9"), &limits, false).is_err());
 
         assert_eq!(
             *sink.0.lock().expect("lock"),
@@ -346,13 +391,41 @@ mod tests {
         let limiter = Arc::new(ConnectionLimiter::new(sink.clone()));
         let mut limits = limits(100, 1);
         limits.connection_flood_ban.factor = 1;
-        let _held = limiter.admit_quic(ip("192.0.2.9"), &limits).expect("slot");
+        let _held = limiter
+            .admit_quic(ip("192.0.2.9"), &limits, false)
+            .expect("slot");
 
         for _ in 0..10 {
             assert!(!limiter.has_room(ip("192.0.2.9"), &limits));
         }
 
         assert!(sink.0.lock().expect("lock").is_empty());
+    }
+
+    #[test]
+    fn a_trusted_proxy_counts_only_toward_the_total_and_its_clients_per_ip() {
+        let limiter = Arc::new(ConnectionLimiter::default());
+        let limits = limits(100, 1);
+
+        let mut first = limiter
+            .admit_tcp(ip("10.0.0.2"), &limits, true)
+            .expect("first");
+        let mut second = limiter
+            .admit_tcp(ip("10.0.0.2"), &limits, true)
+            .expect("second");
+        assert_eq!(limiter.tcp_open.load(Ordering::Acquire), 2);
+
+        first
+            .claim_client(ip("203.0.113.9"), &limits)
+            .expect("client");
+        assert_eq!(
+            second.claim_client(ip("203.0.113.9"), &limits),
+            Err(Refusal::PerIp)
+        );
+        assert!(second.claim_client(ip("203.0.113.10"), &limits).is_ok());
+        drop(first);
+
+        assert_eq!(limiter.active(ip("203.0.113.9")), 0);
     }
 
     #[test]

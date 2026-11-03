@@ -54,7 +54,7 @@ impl PageRequest {
         Some(Self {
             config: Arc::clone(ctx.config_arc()),
             domain_index: ctx.domain_index()?,
-            client_ip: ctx.connection().peer_addr.ip().to_canonical(),
+            client_ip: ctx.client_ip(),
             version: req.version(),
             is_head: req.method() == Method::HEAD,
         })

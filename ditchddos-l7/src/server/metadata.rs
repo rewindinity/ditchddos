@@ -1,6 +1,6 @@
 use crate::config::{DitchConfig, DomainConfig};
 use crate::tls::{Ja4Fingerprint, NegotiatedAlpn, TlsProtocolVersion};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,6 +25,8 @@ pub struct ConnectionMetadata {
     pub peer_addr: SocketAddr,
     pub local_addr: SocketAddr,
     pub security: TransportSecurity,
+    /// Named by a trusted proxy's PROXY protocol header.
+    pub proxied_client: Option<SocketAddr>,
 }
 
 impl ConnectionMetadata {
@@ -34,6 +36,7 @@ impl ConnectionMetadata {
             peer_addr,
             local_addr,
             security: TransportSecurity::Plaintext,
+            proxied_client: None,
         }
     }
 
@@ -55,6 +58,7 @@ impl ConnectionMetadata {
                 alpn,
                 ja4,
             },
+            proxied_client: None,
         }
     }
 
@@ -70,7 +74,23 @@ impl ConnectionMetadata {
             peer_addr,
             local_addr,
             security: TransportSecurity::Quic { sni, alpn, ja4 },
+            proxied_client: None,
         }
+    }
+
+    #[must_use]
+    pub const fn with_proxied_client(mut self, client: Option<SocketAddr>) -> Self {
+        self.proxied_client = client;
+        self
+    }
+
+    /// The PROXY protocol client if there is one, otherwise the TCP peer.
+    #[must_use]
+    pub fn client_ip(&self) -> IpAddr {
+        self.proxied_client
+            .unwrap_or(self.peer_addr)
+            .ip()
+            .to_canonical()
     }
 
     #[must_use]
@@ -126,6 +146,36 @@ impl ConnectionMetadata {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientAddress {
+    pub ip: IpAddr,
+    /// The TCP peer, when trusted proxies named someone else.
+    pub proxy: Option<IpAddr>,
+    /// Every hop was a trusted proxy, so `ip` is one of them and must never be banned.
+    pub is_trusted_proxy: bool,
+    /// From the client to the TCP peer, left to right, when trusted proxies stand between them.
+    /// Empty means just `ip`.
+    pub hops: Vec<IpAddr>,
+}
+
+impl ClientAddress {
+    #[must_use]
+    pub fn direct(connection: &ConnectionMetadata) -> Self {
+        let ip = connection.client_ip();
+        let peer = connection.peer_addr.ip().to_canonical();
+        Self {
+            ip,
+            proxy: (ip != peer).then_some(peer),
+            is_trusted_proxy: false,
+            hops: if ip == peer {
+                Vec::new()
+            } else {
+                vec![ip, peer]
+            },
+        }
+    }
+}
+
 /// Holds an `Arc<DitchConfig>` snapshot + index so handlers borrow [`DomainConfig`] without cloning.
 #[derive(Debug, Clone)]
 pub struct RequestContext {
@@ -133,22 +183,42 @@ pub struct RequestContext {
     config: Arc<DitchConfig>,
     host: String,
     domain_index: Option<usize>,
+    client: ClientAddress,
 }
 
 impl RequestContext {
     #[must_use]
-    pub const fn new(
+    pub fn new(
         connection: Arc<ConnectionMetadata>,
         config: Arc<DitchConfig>,
         host: String,
         domain_index: Option<usize>,
     ) -> Self {
+        let client = ClientAddress::direct(&connection);
         Self {
             connection,
             config,
             host,
             domain_index,
+            client,
         }
+    }
+
+    #[must_use]
+    pub fn with_client(mut self, client: ClientAddress) -> Self {
+        self.client = client;
+        self
+    }
+
+    /// What the WAF, rate limits, bans, telemetry and clearance cookies see.
+    #[must_use]
+    pub const fn client(&self) -> &ClientAddress {
+        &self.client
+    }
+
+    #[must_use]
+    pub const fn client_ip(&self) -> IpAddr {
+        self.client.ip
     }
 
     #[must_use]

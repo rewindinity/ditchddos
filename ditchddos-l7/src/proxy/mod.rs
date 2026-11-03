@@ -1,20 +1,21 @@
 pub mod body_limit;
 pub mod pool;
+mod upstream;
 pub mod websocket;
 
-use crate::config::{DomainLimits, DomainMode};
+use crate::config::{DomainLimits, DomainMode, ProxyConfig};
 use crate::error_pages::{RayId, mark_rejected};
 use crate::server::handler::{
-    ReqBody, RequestHandler, RespBody, empty_response_body, plain_status_response,
+    ReqBody, RequestHandler, RespBody, empty_response_body, guard_body, plain_status_response,
 };
-use crate::server::metadata::RequestContext;
+use crate::server::metadata::{ClientAddress, RequestContext};
 use body_limit::{
     BodyAbortReason, BodyAbortSignal, ContentLengthVerdict, inspect_content_length,
     prepare_request_body,
 };
 use http::header::{
-    CONNECTION, CONTENT_LENGTH, HOST, HeaderMap, HeaderName, HeaderValue, PROXY_AUTHENTICATE,
-    PROXY_AUTHORIZATION, TE, TRAILER, TRANSFER_ENCODING, UPGRADE, USER_AGENT,
+    CONNECTION, CONTENT_LENGTH, FORWARDED, HOST, HeaderMap, HeaderName, HeaderValue,
+    PROXY_AUTHENTICATE, PROXY_AUTHORIZATION, TE, TRAILER, TRANSFER_ENCODING, UPGRADE, USER_AGENT,
 };
 use http::{Method, Request, Response, StatusCode, Uri, Version};
 use http_body::Body;
@@ -25,7 +26,6 @@ use pool::{
 };
 use std::borrow::Cow;
 use std::future::Future;
-use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -39,7 +39,10 @@ pub use body_limit::{
 };
 pub use pool::{
     UpstreamOrigin as BackendOrigin, UpstreamPool as BackendPool, UpstreamScheme as BackendScheme,
+    UpstreamTls as BackendTls,
 };
+use upstream::Upstreams;
+pub use upstream::validate_upstream;
 pub use websocket::{
     ClientWsFrameInspector as WsFrameInspector, WsConnectionGuard as ActiveWsGuard,
     WsConnectionTracker as ActiveWsTracker, WsFrameViolation as WebSocketFrameViolation,
@@ -147,6 +150,7 @@ impl ReverseProxyBuilder {
         ReverseProxy {
             pool,
             ws_tracker: WsConnectionTracker::new(),
+            upstreams: Arc::default(),
         }
     }
 }
@@ -154,15 +158,25 @@ impl ReverseProxyBuilder {
 pub(crate) struct BackendProbe {
     pub(crate) path: String,
     pub(crate) host: String,
-    pub(crate) client_ip: IpAddr,
+    /// Without a client, as for active health checks, no forwarding headers are sent.
+    pub(crate) client: Option<ClientAddress>,
     pub(crate) client_encrypted: bool,
     pub(crate) limits: DomainLimits,
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Default, Clone)]
 pub struct ReverseProxy {
     pool: UpstreamPool,
     ws_tracker: WsConnectionTracker,
+    upstreams: Arc<Upstreams>,
+}
+
+impl std::fmt::Debug for ReverseProxy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReverseProxy")
+            .field("pool", &self.pool)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ReverseProxy {
@@ -191,8 +205,8 @@ impl ReverseProxy {
             return plain_status_response(StatusCode::NOT_FOUND, "Domain not configured\n");
         };
 
-        let backend_url = match &domain_cfg.mode {
-            DomainMode::Proxy { backend_url } => backend_url.as_str(),
+        let proxy_cfg = match &domain_cfg.mode {
+            DomainMode::Proxy(proxy_cfg) => proxy_cfg,
             DomainMode::Static { root_dir } => {
                 return crate::static_host::StaticFileServer::new()
                     .serve(&req, domain_cfg, root_dir)
@@ -200,9 +214,15 @@ impl ReverseProxy {
             }
         };
 
-        let target = match ParsedBackendTarget::parse(backend_url) {
-            Ok(parsed) => parsed,
+        let group = match self.upstreams.group(&domain_cfg.domain, proxy_cfg) {
+            Ok(group) => group,
             Err(err) => return map_proxy_error_response(&err),
+        };
+        self.upstreams
+            .check_health(&group, &self.pool, ctx.host(), &domain_cfg.limits);
+        let client_ip = ctx.client_ip();
+        let Some(first) = group.pick(client_ip, None) else {
+            return bad_gateway_response();
         };
 
         if is_websocket_upgrade(&req) {
@@ -210,9 +230,10 @@ impl ReverseProxy {
                 req,
                 &ctx,
                 domain_cfg,
-                &target,
+                &group.member(first).target,
                 &self.pool,
                 &self.ws_tracker,
+                group.begin(first),
             )
             .await;
         }
@@ -242,17 +263,13 @@ impl ReverseProxy {
                 }
             };
 
-        let target_uri = match target.build_origin_form_uri(req.uri()) {
-            Ok(uri) => uri,
-            Err(err) => return map_proxy_error_response(&err),
-        };
-
         let connect_timeout = duration_from_ms(limits.connect_timeout_ms);
         let read_timeout = duration_from_ms(limits.read_timeout_ms);
         let write_timeout = duration_from_ms(limits.write_timeout_ms);
 
         let client_host = extract_client_host(&req, ctx.host()).into_owned();
         let (mut parts, raw_body) = req.into_parts();
+        let client_uri = parts.uri.clone();
 
         let prepared = match prepare_request_body(
             raw_body,
@@ -268,10 +285,7 @@ impl ReverseProxy {
 
         let (upstream_body, exact_len, abort_signal, replay_bytes) = prepared.into_parts();
 
-        parts.uri = target_uri;
         parts.version = Version::HTTP_11;
-
-        let prior_xff = collect_untrusted_free_xff(&parts.headers);
         strip_hop_by_hop_headers(&mut parts.headers);
         if !parts.headers.contains_key(HOST)
             && let Ok(hv) = HeaderValue::from_str(&client_host)
@@ -281,22 +295,45 @@ impl ReverseProxy {
         configure_upstream_framing_headers(&mut parts.headers, &parts.method, exact_len);
         apply_forwarding_headers(
             &mut parts.headers,
-            prior_xff.as_deref(),
-            ctx.connection().peer_addr.ip(),
+            ctx.client(),
             ctx.connection().is_encrypted(),
             &client_host,
         );
 
-        let retry_parts = replay_bytes.as_ref().map(|_| parts.clone());
-
-        let (mut conn, was_reused) = match self
-            .pool
-            .checkout_or_connect(&target.origin, connect_timeout)
-            .await
-        {
-            Ok(pair) => pair,
-            Err(err) => return map_proxy_error_response(&err),
+        // Nothing has reached a backend that failed to connect, so an idempotent request moves on.
+        let may_fail_over = matches!(parts.method, Method::GET | Method::HEAD | Method::OPTIONS);
+        let mut member = first;
+        let mut failed_over = false;
+        let (mut conn, was_reused) = loop {
+            let target = &group.member(member).target;
+            parts.uri = match target.build_origin_form_uri(&client_uri) {
+                Ok(uri) => uri,
+                Err(err) => return map_proxy_error_response(&err),
+            };
+            match self
+                .pool
+                .checkout_or_connect(&target.origin, connect_timeout)
+                .await
+            {
+                Ok(pair) => break pair,
+                Err(err) => {
+                    group.report(member, false);
+                    if may_fail_over
+                        && !failed_over
+                        && let Some(next) = group.pick(client_ip, Some(member))
+                    {
+                        debug!(%err, "Failing over to another backend");
+                        failed_over = true;
+                        member = next;
+                        continue;
+                    }
+                    return map_proxy_error_response(&err);
+                }
+            }
         };
+        let active = group.begin(member);
+        let target = &group.member(member).target;
+        let retry_parts = replay_bytes.as_ref().map(|_| parts.clone());
 
         let upstream_req = Request::from_parts(parts, upstream_body);
         let first_attempt = send_with_deadlines(
@@ -309,12 +346,7 @@ impl ReverseProxy {
         )
         .await;
 
-        let (upstream_resp, active_conn) = match first_attempt {
-            Ok(resp) => (resp, conn),
-            Err(SendOutcomeError::BodyAborted(reason)) => {
-                drop(conn);
-                return abort_reason_response(reason, req_version);
-            }
+        let sent = match first_attempt {
             Err(SendOutcomeError::Proxy(ProxyError::UpstreamHttp(_)))
                 if was_reused && replay_bytes.is_some() =>
             {
@@ -322,38 +354,42 @@ impl ReverseProxy {
                 let (Some(fresh_parts), Some(bytes)) = (retry_parts, replay_bytes) else {
                     return bad_gateway_response();
                 };
-                let mut fresh_conn = match self
+                match self
                     .pool
                     .connect_fresh_http1(&target.origin, connect_timeout)
                     .await
                 {
-                    Ok(c) => c,
-                    Err(err) => return map_proxy_error_response(&err),
-                };
-                let retry_body = Full::new(bytes).map_err(|never| match never {}).boxed();
-                let retry_req = Request::from_parts(fresh_parts, retry_body);
-                match send_with_deadlines(
-                    &mut fresh_conn,
-                    retry_req,
-                    limits.read_timeout_ms,
-                    limits.write_timeout_ms,
-                    read_timeout,
-                    None,
-                )
-                .await
-                {
-                    Ok(resp) => (resp, fresh_conn),
-                    Err(SendOutcomeError::BodyAborted(reason)) => {
-                        return abort_reason_response(reason, req_version);
+                    Ok(mut fresh_conn) => {
+                        let retry_body = Full::new(bytes).map_err(|never| match never {}).boxed();
+                        let retry_req = Request::from_parts(fresh_parts, retry_body);
+                        send_with_deadlines(
+                            &mut fresh_conn,
+                            retry_req,
+                            limits.read_timeout_ms,
+                            limits.write_timeout_ms,
+                            read_timeout,
+                            None,
+                        )
+                        .await
+                        .map(|resp| (resp, fresh_conn))
                     }
-                    Err(SendOutcomeError::Proxy(err)) => return map_proxy_error_response(&err),
+                    Err(err) => Err(SendOutcomeError::Proxy(err)),
                 }
             }
+            other => other.map(|resp| (resp, conn)),
+        };
+
+        let (upstream_resp, active_conn) = match sent {
+            Ok(pair) => pair,
+            Err(SendOutcomeError::BodyAborted(reason)) => {
+                return abort_reason_response(reason, req_version);
+            }
             Err(SendOutcomeError::Proxy(err)) => {
-                drop(conn);
+                group.report(member, false);
                 return map_proxy_error_response(&err);
             }
         };
+        group.report(member, !upstream_resp.status().is_server_error());
 
         if let Some(sig) = &abort_signal
             && let Some(reason) = sig.reason()
@@ -369,57 +405,71 @@ impl ReverseProxy {
 
         let resp_body =
             wrap_upstream_response_body(incoming, active_conn, allow_keepalive, read_timeout);
-        Response::from_parts(resp_parts, resp_body)
+        Response::from_parts(resp_parts, guard_body(resp_body, active))
     }
 
     /// Always dials a new connection. A pooled socket the backend has already closed would report a
     /// false outage, and a working one would hide that the backend stopped accepting connections.
     pub(crate) async fn probe_backend(
         &self,
-        backend_url: &str,
+        target: &ParsedBackendTarget,
         probe: &BackendProbe,
     ) -> Result<StatusCode, ProxyError> {
-        let target = ParsedBackendTarget::parse(backend_url)?;
-        let path: Uri = format!("/{}", probe.path.trim_start_matches('/'))
-            .parse()
-            .map_err(|source| ProxyError::InvalidTargetUri { source })?;
+        probe_target(&self.pool, target, probe).await
+    }
 
-        let mut req = Request::new(empty_response_body());
-        *req.uri_mut() = target.build_origin_form_uri(&path)?;
-        let headers = req.headers_mut();
-        if let Ok(host) = HeaderValue::from_str(&probe.host) {
-            headers.insert(HOST, host);
-        }
-        headers.insert(USER_AGENT, HeaderValue::from_static(PROBE_USER_AGENT));
-        apply_forwarding_headers(
-            headers,
-            None,
-            probe.client_ip,
-            probe.client_encrypted,
-            &probe.host,
-        );
+    pub(crate) fn targets(
+        &self,
+        domain: &str,
+        config: &ProxyConfig,
+    ) -> Result<Vec<ParsedBackendTarget>, ProxyError> {
+        let group = self.upstreams.group(domain, config)?;
+        Ok(group
+            .members()
+            .map(|member| member.target.clone())
+            .collect())
+    }
+}
 
-        let limits = &probe.limits;
-        let mut conn = self
-            .pool
-            .connect_fresh_http1(&target.origin, duration_from_ms(limits.connect_timeout_ms))
-            .await?;
+pub(crate) async fn probe_target(
+    pool: &UpstreamPool,
+    target: &ParsedBackendTarget,
+    probe: &BackendProbe,
+) -> Result<StatusCode, ProxyError> {
+    let path: Uri = format!("/{}", probe.path.trim_start_matches('/'))
+        .parse()
+        .map_err(|source| ProxyError::InvalidTargetUri { source })?;
 
-        let sent = send_with_deadlines(
-            &mut conn,
-            req,
-            limits.read_timeout_ms,
-            limits.write_timeout_ms,
-            duration_from_ms(limits.read_timeout_ms),
-            None,
-        )
-        .await;
+    let mut req = Request::new(empty_response_body());
+    *req.uri_mut() = target.build_origin_form_uri(&path)?;
+    let headers = req.headers_mut();
+    if let Ok(host) = HeaderValue::from_str(&probe.host) {
+        headers.insert(HOST, host);
+    }
+    headers.insert(USER_AGENT, HeaderValue::from_static(PROBE_USER_AGENT));
+    if let Some(client) = &probe.client {
+        apply_forwarding_headers(headers, client, probe.client_encrypted, &probe.host);
+    }
 
-        match sent {
-            Ok(resp) => Ok(resp.status()),
-            Err(SendOutcomeError::Proxy(err)) => Err(err),
-            Err(SendOutcomeError::BodyAborted(_)) => Err(ProxyError::WriteTimeout),
-        }
+    let limits = &probe.limits;
+    let mut conn = pool
+        .connect_fresh_http1(&target.origin, duration_from_ms(limits.connect_timeout_ms))
+        .await?;
+
+    let sent = send_with_deadlines(
+        &mut conn,
+        req,
+        limits.read_timeout_ms,
+        limits.write_timeout_ms,
+        duration_from_ms(limits.read_timeout_ms),
+        None,
+    )
+    .await;
+
+    match sent {
+        Ok(resp) => Ok(resp.status()),
+        Err(SendOutcomeError::Proxy(err)) => Err(err),
+        Err(SendOutcomeError::BodyAborted(_)) => Err(ProxyError::WriteTimeout),
     }
 }
 
@@ -520,49 +570,32 @@ fn configure_upstream_framing_headers(
     }
 }
 
-/// Ignores incoming `X-Forwarded-For` if the client listed it in `Connection` (RFC 9110 §7.6.1 smuggling defense).
-pub(crate) fn collect_untrusted_free_xff(headers: &HeaderMap) -> Option<String> {
-    if headers_contain_token(headers, &CONNECTION, "x-forwarded-for") {
-        return None;
-    }
-
-    let mut joined = String::new();
-    for val in headers.get_all(&X_FORWARDED_FOR) {
-        if let Ok(s) = val.to_str() {
-            let trimmed = s.trim();
-            if !trimmed.is_empty() {
-                if !joined.is_empty() {
-                    joined.push_str(", ");
-                }
-                joined.push_str(trimmed);
-            }
-        }
-    }
-
-    if joined.is_empty() {
-        None
-    } else {
-        Some(joined)
-    }
-}
-
+/// `X-Forwarded-For` carries only the hops `trusted_proxies` vouched for, ending with the peer, so
+/// whatever a client wrote further left never reaches the backend. A client's own `Forwarded` is
+/// dropped for the same reason.
 pub(crate) fn apply_forwarding_headers(
     headers: &mut HeaderMap,
-    prior_xff: Option<&str>,
-    client_ip: IpAddr,
+    client: &ClientAddress,
     is_encrypted: bool,
     client_host: &str,
 ) {
-    let ip_str = client_ip.to_string();
-    let xff_value = match prior_xff {
-        Some(existing) if !existing.is_empty() => format!("{existing}, {ip_str}"),
-        _ => ip_str.clone(),
+    let real_ip = client.ip.to_string();
+    let forwarded_for = if client.hops.is_empty() {
+        real_ip.clone()
+    } else {
+        client
+            .hops
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
     };
 
-    if let Ok(hv) = HeaderValue::from_str(&xff_value) {
+    headers.remove(FORWARDED);
+    if let Ok(hv) = HeaderValue::from_str(&forwarded_for) {
         headers.insert(X_FORWARDED_FOR, hv);
     }
-    if let Ok(hv) = HeaderValue::from_str(&ip_str) {
+    if let Ok(hv) = HeaderValue::from_str(&real_ip) {
         headers.insert(X_REAL_IP, hv);
     }
     headers.insert(
@@ -731,9 +764,10 @@ const fn duration_from_ms(ms: u64) -> Option<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::metadata::ConnectionMetadata;
 
     #[test]
-    fn connection_nominated_xff_smuggling_is_neutralized() {
+    fn hop_by_hop_headers_go_and_forwarding_headers_name_the_client() {
         let mut headers = HeaderMap::new();
         headers.insert(HOST, HeaderValue::from_static("victim.example.com"));
         headers.insert(
@@ -741,10 +775,8 @@ mod tests {
             HeaderValue::from_static("keep-alive, x-forwarded-for, x-secret-hop"),
         );
         headers.insert(X_FORWARDED_FOR, HeaderValue::from_static("10.0.0.1"));
+        headers.insert(FORWARDED, HeaderValue::from_static("for=10.0.0.1"));
         headers.insert("x-secret-hop", HeaderValue::from_static("strip-me"));
-
-        let prior_xff = collect_untrusted_free_xff(&headers);
-        assert!(prior_xff.is_none());
 
         strip_hop_by_hop_headers(&mut headers);
         assert!(headers.get("x-secret-hop").is_none());
@@ -753,14 +785,17 @@ mod tests {
             Some("victim.example.com")
         );
 
-        let peer_ip: IpAddr = "198.51.100.77".parse().expect("ip");
+        let peer = ConnectionMetadata::plaintext(
+            "198.51.100.77:1000".parse().expect("peer"),
+            "127.0.0.1:443".parse().expect("local"),
+        );
         apply_forwarding_headers(
             &mut headers,
-            prior_xff.as_deref(),
-            peer_ip,
+            &ClientAddress::direct(&peer),
             true,
             "victim.example.com",
         );
+        assert!(headers.get(FORWARDED).is_none());
 
         assert_eq!(
             headers.get(&X_FORWARDED_FOR).and_then(|v| v.to_str().ok()),

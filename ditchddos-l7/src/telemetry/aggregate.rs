@@ -50,6 +50,8 @@ pub struct LogRecord {
     pub timestamp: SystemTime,
     pub domain: String,
     pub client_ip: IpAddr,
+    /// The trusted proxy the request came through.
+    pub proxy_ip: Option<IpAddr>,
     pub country_code: Option<String>,
     pub method: String,
     pub url_path: String,
@@ -144,7 +146,7 @@ impl Aggregator {
             return;
         }
 
-        let client_ip = detail.connection.peer_addr.ip().to_canonical();
+        let client_ip = detail.client_ip;
         let country_code = self.ip_sets.as_ref().and_then(|sets| {
             let snapshot = sets.load();
             snapshot.lookup(client_ip).country().map(str::to_owned)
@@ -154,6 +156,7 @@ impl Aggregator {
             timestamp: detail.timestamp,
             domain: event.domain.name().to_owned(),
             client_ip,
+            proxy_ip: detail.proxy_ip,
             country_code,
             method: detail.method,
             url_path: detail.url_path,
@@ -218,6 +221,8 @@ mod tests {
             status: 403,
             detail: Some(Box::new(RequestDetail {
                 timestamp: SystemTime::UNIX_EPOCH,
+                client_ip: connection.client_ip(),
+                proxy_ip: None,
                 connection: Arc::new(connection),
                 method: "GET".to_string(),
                 url_path: "/x".to_string(),
@@ -363,6 +368,7 @@ mod tests {
                 timestamp: SystemTime::UNIX_EPOCH,
                 domain: "a.example".to_string(),
                 client_ip: "192.0.2.9".parse().expect("ip"),
+                proxy_ip: None,
                 country_code: None,
                 method: "GET".to_string(),
                 url_path: "/x".to_string(),

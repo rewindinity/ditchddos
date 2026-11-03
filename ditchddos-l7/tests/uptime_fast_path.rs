@@ -163,11 +163,7 @@ fn domain_config(name: &str, mode: DomainMode, verify_mode: MonitorVerifyMode) -
 }
 
 fn proxied_url(url: String, verify_mode: MonitorVerifyMode) -> DomainConfig {
-    domain_config(
-        HOST_NAME,
-        DomainMode::Proxy { backend_url: url },
-        verify_mode,
-    )
+    domain_config(HOST_NAME, DomainMode::proxy(url), verify_mode)
 }
 
 fn proxied(backend: &Backend, verify_mode: MonitorVerifyMode) -> DomainConfig {
@@ -608,9 +604,7 @@ async fn subdomains_of_a_wildcard_share_one_health_state() {
     let backend = Backend::healthy().await;
     let domain = domain_config(
         "*.example.com",
-        DomainMode::Proxy {
-            backend_url: backend.url(),
-        },
+        DomainMode::proxy(backend.url()),
         MonitorVerifyMode::UaOnly,
     );
     let edge = start_edge(vec![domain]).await;

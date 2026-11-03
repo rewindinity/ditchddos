@@ -98,9 +98,7 @@ fn domain_config(name: &str, mode: DomainMode) -> DomainConfig {
 fn proxied(backend: &Backend) -> DomainConfig {
     domain_config(
         HOST_NAME,
-        DomainMode::Proxy {
-            backend_url: format!("http://{}", backend.addr),
-        },
+        DomainMode::proxy(format!("http://{}", backend.addr)),
     )
 }
 

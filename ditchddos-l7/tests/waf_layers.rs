@@ -85,9 +85,7 @@ impl Backend {
 fn domain_named(name: &str, backend: &Backend) -> DomainConfig {
     DomainConfig {
         domain: name.to_string(),
-        mode: DomainMode::Proxy {
-            backend_url: format!("http://{}", backend.addr),
-        },
+        mode: DomainMode::proxy(format!("http://{}", backend.addr)),
         protocols: ProtocolConfig::default(),
         tls: TlsCertConfig::Acme,
         limits: DomainLimits::default(),

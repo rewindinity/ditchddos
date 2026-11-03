@@ -175,6 +175,7 @@ fn record(
         timestamp: SystemTime::now(),
         domain: "a.example.com".to_string(),
         client_ip: ip.parse().expect("ip"),
+        proxy_ip: None,
         country_code: country.map(str::to_string),
         method: "GET".to_string(),
         url_path: path.to_string(),

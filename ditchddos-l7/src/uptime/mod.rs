@@ -70,7 +70,7 @@ impl UptimeFastPath {
             return None;
         }
 
-        let client_ip = ctx.connection().peer_addr.ip();
+        let client_ip = ctx.client_ip();
         if !self.is_verified(settings.verify_mode, client_ip, req.headers()) {
             return None;
         }
@@ -122,16 +122,17 @@ fn probe_domain(
     ctx: &RequestContext,
     proxy: ReverseProxy,
 ) -> impl Future<Output = BackendHealth> + Send + 'static {
+    let name = domain.domain.clone();
     let mode = domain.mode.clone();
     let probe = BackendProbe {
         path: domain.uptime_monitor.healthcheck_path.clone(),
         host: extract_client_host(req, ctx.host()).into_owned(),
-        client_ip: ctx.connection().peer_addr.ip(),
+        client: Some(ctx.client().clone()),
         client_encrypted: ctx.connection().is_encrypted(),
         limits: domain.limits.clone(),
     };
 
-    async move { bounded_probe(is_domain_healthy(mode, &probe, &proxy)).await }
+    async move { bounded_probe(is_domain_healthy(&name, mode, &probe, &proxy)).await }
 }
 
 async fn bounded_probe(check: impl Future<Output = bool>) -> BackendHealth {
@@ -142,15 +143,35 @@ async fn bounded_probe(check: impl Future<Output = bool>) -> BackendHealth {
 }
 
 /// 4xx counts as unhealthy, matching what the monitor would report if it polled the backend itself.
-async fn is_domain_healthy(mode: DomainMode, probe: &BackendProbe, proxy: &ReverseProxy) -> bool {
+/// A group is healthy while any one backend answers, as it can still serve.
+async fn is_domain_healthy(
+    name: &str,
+    mode: DomainMode,
+    probe: &BackendProbe,
+    proxy: &ReverseProxy,
+) -> bool {
     match mode {
-        DomainMode::Proxy { backend_url } => match proxy.probe_backend(&backend_url, probe).await {
-            Ok(status) => status.is_success() || status.is_redirection(),
-            Err(err) => {
-                debug!(%backend_url, %err, "Uptime healthcheck failed");
-                false
+        DomainMode::Proxy(config) => {
+            let targets = match proxy.targets(name, &config) {
+                Ok(targets) => targets,
+                Err(err) => {
+                    debug!(%err, "Uptime healthcheck has no usable backend");
+                    return false;
+                }
+            };
+            for target in targets {
+                match proxy.probe_backend(&target, probe).await {
+                    Ok(status) if status.is_success() || status.is_redirection() => return true,
+                    Ok(status) => {
+                        debug!(origin = %target.origin.host, %status, "Uptime healthcheck failed")
+                    }
+                    Err(err) => {
+                        debug!(origin = %target.origin.host, %err, "Uptime healthcheck failed")
+                    }
+                }
             }
-        },
+            false
+        }
         DomainMode::Static { root_dir } => tokio::fs::metadata(root_dir)
             .await
             .is_ok_and(|meta| meta.is_dir()),

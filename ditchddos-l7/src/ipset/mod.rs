@@ -69,7 +69,7 @@ pub struct IpSetReloadReport {
     pub elapsed: Duration,
 }
 
-type IpSetSources = [(IpSetCategory, PathBuf); 3];
+type IpSetSources = [(IpSetCategory, PathBuf); 4];
 
 #[derive(Debug)]
 struct Inner {
@@ -99,6 +99,10 @@ impl IpSetManager {
             (
                 IpSetCategory::Uptime,
                 layout.ipsets_uptime_dir().to_path_buf(),
+            ),
+            (
+                IpSetCategory::Proxies,
+                layout.ipsets_proxies_dir().to_path_buf(),
             ),
         ];
 
@@ -281,7 +285,9 @@ fn load_set(category: IpSetCategory, path: PathBuf) -> Result<LoadedSet, IpSetEr
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
     let name = match category {
         IpSetCategory::GeoIp => stem.to_ascii_uppercase(),
-        IpSetCategory::Malicious | IpSetCategory::Uptime => stem.into_owned(),
+        IpSetCategory::Malicious | IpSetCategory::Uptime | IpSetCategory::Proxies => {
+            stem.into_owned()
+        }
     };
 
     Ok(LoadedSet {

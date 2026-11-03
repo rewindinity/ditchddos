@@ -87,7 +87,11 @@ export async function render(root) {
         [
           { title: "Time", cell: (row) => dateTime(row.timestamp) },
           { title: "Domain", cell: (row) => row.domain },
-          { title: "Client", mono: true, cell: (row) => row.client_ip },
+          {
+            title: "Client",
+            mono: true,
+            cell: (row) => (row.proxy_ip ? el("span", row.client_ip, el("span.hint", ` via ${row.proxy_ip}`)) : row.client_ip),
+          },
           { title: "Country", cell: (row) => row.country_code ?? "" },
           {
             title: "Request",

@@ -489,17 +489,20 @@ async fn monitors_pass_at_l3_while_a_domain_verifies_them_by_address() {
 
 #[test]
 #[ignore = "needs CAP_BPF and pinned maps"]
-fn l7_is_told_of_a_ban_only_while_xdp_does_not_drop_it() {
+fn l7_reads_live_bans_and_whether_xdp_drops_them() {
     let maps = Arc::new(maps());
     ban(&maps, "192.0.2.30", LIVE, BanPreset::RateLimit);
     ban(&maps, "192.0.2.31", Duration::ZERO, BanPreset::DitchDdos);
     let enforced = maps.bans(LISTED).enforced;
 
-    let expected = (!enforced).then_some(BanPreset::RateLimit);
-    assert_eq!(maps.unenforced_ban(ip("192.0.2.30")), expected);
-    assert_eq!(maps.unenforced_ban(ip("::ffff:192.0.2.30")), expected);
-    assert_eq!(maps.unenforced_ban(ip("192.0.2.31")), None, "expired");
-    assert_eq!(maps.unenforced_ban(ip("192.0.2.32")), None);
+    assert_eq!(maps.is_enforcing(), enforced);
+    assert_eq!(maps.live_ban(ip("192.0.2.30")), Some(BanPreset::RateLimit));
+    assert_eq!(
+        maps.live_ban(ip("::ffff:192.0.2.30")),
+        Some(BanPreset::RateLimit)
+    );
+    assert_eq!(maps.live_ban(ip("192.0.2.31")), None, "expired");
+    assert_eq!(maps.live_ban(ip("192.0.2.32")), None);
 }
 
 #[tokio::test]

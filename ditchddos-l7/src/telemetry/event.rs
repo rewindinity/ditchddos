@@ -10,6 +10,7 @@ use http::{Request, Response};
 use http_body::{Body, Frame, SizeHint};
 use http_body_util::BodyExt;
 use std::borrow::Cow;
+use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -48,6 +49,8 @@ impl DomainRef {
 pub(crate) struct RequestDetail {
     pub(super) timestamp: SystemTime,
     pub(super) connection: Arc<ConnectionMetadata>,
+    pub(super) client_ip: IpAddr,
+    pub(super) proxy_ip: Option<IpAddr>,
     pub(super) method: String,
     pub(super) url_path: String,
     pub(super) user_agent: Option<String>,
@@ -104,6 +107,8 @@ impl RequestProbe {
                 Box::new(RequestDetail {
                     timestamp: SystemTime::now(),
                     connection: Arc::clone(ctx.connection_arc()),
+                    client_ip: ctx.client_ip(),
+                    proxy_ip: ctx.client().proxy,
                     method: bounded(req.method().as_str(), MAX_METHOD_BYTES),
                     url_path: bounded(req.uri().path(), MAX_URL_PATH_BYTES),
                     user_agent: req

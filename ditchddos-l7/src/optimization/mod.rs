@@ -95,7 +95,7 @@ pub(crate) async fn execute_optimized_request(
     };
 
     let mut resp = match &domain_cfg.mode {
-        DomainMode::Proxy { .. } => proxy.forward(req, ctx).await,
+        DomainMode::Proxy(_) => proxy.forward(req, ctx).await,
         DomainMode::Static { root_dir } => static_host.serve(&req, domain_cfg, root_dir).await,
     };
 

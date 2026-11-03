@@ -1,8 +1,10 @@
 pub(crate) mod admin;
 mod connection;
+mod forwarded;
 pub mod handler;
 mod limits;
 pub mod metadata;
+mod proxy_protocol;
 mod quic;
 mod tcp;
 
@@ -30,7 +32,7 @@ pub use handler::{
     empty_response_body, full_response_body,
 };
 pub use limits::raise_nofile_limit;
-pub use metadata::{ConnectionMetadata, RequestContext, TransportSecurity};
+pub use metadata::{ClientAddress, ConnectionMetadata, RequestContext, TransportSecurity};
 
 pub const DEFAULT_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -263,6 +265,12 @@ impl L7ServerBuilder {
             None => parse_bind_addr(&cfg.listeners.https_bind)?,
         };
         let initial_cache_max_bytes = cfg.global_cache_max_bytes;
+        if !cfg.listeners.trusted_proxies.is_empty() {
+            info!(
+                trusted_proxies = ?cfg.listeners.trusted_proxies,
+                "Clients named by trusted proxies are banned at L7, because XDP only sees the proxy"
+            );
+        }
         drop(cfg);
 
         let response_cache = self
@@ -313,7 +321,7 @@ impl L7ServerBuilder {
             )
             .await?;
 
-        let telemetry_service = telemetry.start(self.config_engine.clone(), self.ip_sets);
+        let telemetry_service = telemetry.start(self.config_engine.clone(), self.ip_sets.clone());
 
         let quic_port = https_udp_addr.port();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -325,7 +333,9 @@ impl L7ServerBuilder {
             limiter: Arc::new(limits::ConnectionLimiter::new(
                 self.ban_sink.unwrap_or_else(|| Arc::new(NoopBanSink)),
             )),
+            resolver: Arc::new(forwarded::ClientResolver::new(self.ip_sets.clone())),
             quic_port,
+            handshake_timeout: self.handshake_timeout,
         };
         let http_task = tokio::spawn(tcp::run_http_tcp_listener(
             http_listener,
@@ -336,14 +346,12 @@ impl L7ServerBuilder {
             https_listener,
             policy_matrix,
             shared.clone(),
-            self.handshake_timeout,
             shutdown_rx.clone(),
         ));
         let h3_task = tokio::spawn(quic::run_h3_udp_listener(
             quic_endpoint,
             quic_base,
             shared,
-            self.handshake_timeout,
             shutdown_rx.clone(),
         ));
 

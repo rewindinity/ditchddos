@@ -75,7 +75,6 @@ pub(crate) async fn run_h3_udp_listener(
     endpoint: quinn::Endpoint,
     base_config: quinn::ServerConfig,
     shared: Listening,
-    handshake_timeout: Duration,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let local_fallback = endpoint.local_addr().ok();
@@ -105,8 +104,10 @@ pub(crate) async fn run_h3_udp_listener(
                 };
 
                 let peer_addr = incoming.remote_address();
-                let limits = shared.config_engine.load().listeners.clone();
-                if !shared.limiter.has_room(peer_addr.ip(), &limits) {
+                let config = shared.config_engine.snapshot();
+                let limits = &config.listeners;
+                let trusted = shared.resolver.is_trusted(&config, peer_addr.ip());
+                if !trusted && !shared.limiter.has_room(peer_addr.ip(), limits) {
                     trace!(%peer_addr, "Refusing a QUIC connection over the per-IP limit");
                     incoming.refuse();
                     continue;
@@ -117,6 +118,7 @@ pub(crate) async fn run_h3_udp_listener(
                     continue;
                 }
 
+                drop(config);
                 let handshake = shared.limiter.begin_handshake();
                 let local_addr = local_fallback.unwrap_or(peer_addr);
                 let shared = shared.clone();
@@ -129,7 +131,6 @@ pub(crate) async fn run_h3_udp_listener(
                         peer_addr,
                         local_addr,
                         shared,
-                        handshake_timeout,
                         &mut conn_shutdown,
                     )
                     .await;
@@ -145,10 +146,9 @@ async fn serve_quic_connection(
     peer_addr: std::net::SocketAddr,
     local_addr: std::net::SocketAddr,
     shared: Listening,
-    handshake_timeout: Duration,
     conn_shutdown: &mut watch::Receiver<bool>,
 ) {
-    let quic_conn = match tokio::time::timeout(handshake_timeout, incoming).await {
+    let quic_conn = match tokio::time::timeout(shared.handshake_timeout, incoming).await {
         Ok(Ok(conn)) => conn,
         Ok(Err(err)) => {
             debug!(%peer_addr, error = %err, "QUIC TLS 1.3 handshake failed or rejected");
@@ -162,7 +162,11 @@ async fn serve_quic_connection(
     drop(handshake);
 
     let config = shared.config_engine.snapshot();
-    let _slot = match shared.limiter.admit_quic(peer_addr.ip(), &config.listeners) {
+    let _slot = match shared.limiter.admit_quic(
+        peer_addr.ip(),
+        &config.listeners,
+        shared.resolver.is_trusted(&config, peer_addr.ip()),
+    ) {
         Ok(slot) => slot,
         Err(refusal) => {
             trace!(%peer_addr, ?refusal, "Closing a QUIC connection over the per-IP limit");
@@ -253,6 +257,7 @@ async fn handle_h3_request(
         shared.acme_challenges.as_ref(),
         shared.handler.as_ref(),
         shared.quic_port,
+        &shared.resolver,
     )
     .await;
 

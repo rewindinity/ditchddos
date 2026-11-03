@@ -8,6 +8,7 @@ use crate::ipset::IpSetManager;
 use crate::optimization::{ResponseCache, execute_optimized_request};
 use crate::proxy::body_limit::{ContentLengthVerdict, inspect_content_length};
 use crate::proxy::{ReverseProxy, is_ws_upgrade_request};
+use crate::server::forwarded::ClientResolver;
 use crate::server::metadata::{ConnectionMetadata, RequestContext, TransportSecurity};
 use crate::static_host::StaticFileServer;
 use crate::telemetry::Telemetry;
@@ -66,6 +67,40 @@ pub fn empty_response_body() -> RespBody {
     Empty::<Bytes>::new()
         .map_err(|never| match never {})
         .boxed()
+}
+
+struct GuardedBody<G> {
+    body: RespBody,
+    _guard: G,
+}
+
+impl<G: Unpin> Body for GuardedBody<G> {
+    type Data = Bytes;
+    type Error = BodyError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Bytes>, BodyError>>> {
+        Pin::new(&mut self.body).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.body.size_hint()
+    }
+}
+
+/// Keeps `guard` alive until the body is dropped, which hyper does once it has sent the last byte.
+pub(crate) fn guard_body<G: Send + Sync + Unpin + 'static>(body: RespBody, guard: G) -> RespBody {
+    GuardedBody {
+        body,
+        _guard: guard,
+    }
+    .boxed()
 }
 
 #[must_use]
@@ -294,7 +329,7 @@ impl DefaultL7Handler {
 
         let proxied = ctx
             .domain()
-            .is_some_and(|domain| matches!(domain.mode, DomainMode::Proxy { .. }));
+            .is_some_and(|domain| matches!(domain.mode, DomainMode::Proxy(_)));
         let response = if proxied && is_ws_upgrade_request(&req) {
             self.proxy.forward(req, ctx).await
         } else {
@@ -311,6 +346,7 @@ pub(crate) async fn dispatch_request(
     acme_challenges: &AcmeChallengeStore,
     handler: &dyn RequestHandler,
     quic_port: u16,
+    resolver: &ClientResolver,
 ) -> Response<RespBody> {
     let Some(raw_host) = extract_request_host(&req) else {
         return plain_status_response(StatusCode::BAD_REQUEST, "Missing Host or :authority\n");
@@ -327,9 +363,10 @@ pub(crate) async fn dispatch_request(
 
     let config = config_engine.snapshot();
     let domain_index = find_domain_index(&config, &host);
+    let client = resolver.resolve(&connection, req.headers(), &config);
 
     if let Some(idx) = domain_index {
-        let ctx = RequestContext::new(connection, config, host, Some(idx));
+        let ctx = RequestContext::new(connection, config, host, Some(idx)).with_client(client);
         let domain_cfg = &ctx.config().domains[idx];
 
         if let Some(rejection_status) = validate_transport_and_protocol_policy(
@@ -402,7 +439,7 @@ pub(crate) async fn dispatch_request(
             );
         }
 
-        let ctx = RequestContext::new(connection, config, host, None);
+        let ctx = RequestContext::new(connection, config, host, None).with_client(client);
         handler.handle(req, ctx).await
     }
 }
@@ -599,9 +636,7 @@ mod tests {
         let mut cfg = (**engine.load()).clone();
         cfg.domains.push(DomainConfig {
             domain: "h3.example.com".to_string(),
-            mode: DomainMode::Proxy {
-                backend_url: "http://127.0.0.1:9000".to_string(),
-            },
+            mode: DomainMode::proxy("http://127.0.0.1:9000".to_string()),
             protocols: ProtocolConfig {
                 http1: true,
                 http2: true,
@@ -619,9 +654,7 @@ mod tests {
         });
         cfg.domains.push(DomainConfig {
             domain: "noh3.example.com".to_string(),
-            mode: DomainMode::Proxy {
-                backend_url: "http://127.0.0.1:9000".to_string(),
-            },
+            mode: DomainMode::proxy("http://127.0.0.1:9000".to_string()),
             protocols: ProtocolConfig {
                 http1: true,
                 http2: true,
@@ -659,6 +692,7 @@ mod tests {
             &acme_store,
             &ok_handler,
             443,
+            &ClientResolver::default(),
         )
         .await;
         assert_eq!(resp_h3.status(), StatusCode::OK);
@@ -672,8 +706,16 @@ mod tests {
             .header(HOST, "noh3.example.com")
             .body(Empty::<Bytes>::new().map_err(|e| match e {}).boxed())
             .expect("req");
-        let resp_noh3 =
-            dispatch_request(req_noh3, conn, &engine, &acme_store, &ok_handler, 443).await;
+        let resp_noh3 = dispatch_request(
+            req_noh3,
+            conn,
+            &engine,
+            &acme_store,
+            &ok_handler,
+            443,
+            &ClientResolver::default(),
+        )
+        .await;
         assert_eq!(resp_noh3.status(), StatusCode::OK);
         assert!(resp_noh3.headers().get(ALT_SVC).is_none());
     }

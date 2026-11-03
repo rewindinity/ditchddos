@@ -326,6 +326,8 @@ mod tests {
                 Box::new(RequestDetail {
                     timestamp: SystemTime::now(),
                     connection: Arc::new(ConnectionMetadata::plaintext(peer, local)),
+                    client_ip: peer.ip(),
+                    proxy_ip: None,
                     method: "GET".to_string(),
                     url_path: "/".to_string(),
                     user_agent: None,

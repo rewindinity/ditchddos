@@ -19,6 +19,7 @@ const CATEGORIES = [
   ["geoip", "Countries", "Named after the country code, such as PL.cidr."],
   ["malicious", "Malicious networks", "Lists such as Spamhaus DROP or Tor exits."],
   ["uptime", "Uptime monitors", "Addresses of the monitors you use."],
+  ["proxies", "Trusted proxies", "Load balancers and CDNs that listeners.trusted_proxies may name."],
 ];
 
 function uploadSection(refresh) {
@@ -40,8 +41,9 @@ function uploadSection(refresh) {
       field("File", picker),
       field("Kind of list", select("geoip", CATEGORIES.map(([value, label]) => [value, label]), (value) => {
         draft.category = value;
-        xdpToggle.hidden = value === "uptime";
-        if (value === "uptime") draft.xdp = false;
+        const noXdp = value === "uptime" || value === "proxies";
+        xdpToggle.hidden = noXdp;
+        if (noXdp) draft.xdp = false;
       })),
     ),
     xdpToggle,

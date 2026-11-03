@@ -152,6 +152,15 @@ export async function render(root) {
 
   try {
     const settings = await api.settings();
+    if (settings.trusted_proxies) {
+      root.append(
+        notice(
+          "info",
+          "Clients behind trusted proxies are banned at L7",
+          "XDP sees only the proxy's address, so bans of clients that come through a trusted proxy are enforced with 403 at L7, on every request, whether or not XDP is attached.",
+        ),
+      );
+    }
     root.append(presetsSection(settings.xdp));
   } catch (err) {
     root.append(notice("bad", "Presets could not be loaded", err.message));

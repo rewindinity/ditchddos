@@ -1,8 +1,10 @@
-use crate::config::{ConfigEngine, Http2Limits, ListenerConfig};
+use crate::config::{ConfigEngine, DitchConfig, Http2Limits, ListenerConfig, ProxyProtocolMode};
 use crate::server::connection::{Activity, ConnIo, track};
+use crate::server::forwarded::ClientResolver;
 use crate::server::handler::{BodyError, ReqBody, RequestHandler, RespBody, dispatch_request};
 use crate::server::limits::{ConnectionLimiter, ConnectionSlot};
 use crate::server::metadata::ConnectionMetadata;
+use crate::server::proxy_protocol::{Rewind, read_header};
 use crate::tls::{
     AcmeChallengeStore, Ja4Transport, NegotiatedAlpn, RecordingStream, TlsPolicyMatrix,
     TlsProtocolVersion, parse_client_hello_records,
@@ -33,7 +35,9 @@ pub(crate) struct Listening {
     pub(crate) acme_challenges: Arc<AcmeChallengeStore>,
     pub(crate) handler: Arc<dyn RequestHandler>,
     pub(crate) limiter: Arc<ConnectionLimiter>,
+    pub(crate) resolver: Arc<ClientResolver>,
     pub(crate) quic_port: u16,
+    pub(crate) handshake_timeout: Duration,
 }
 
 pub(crate) async fn serve_request(
@@ -53,6 +57,7 @@ pub(crate) async fn serve_request(
         shared.acme_challenges.as_ref(),
         shared.handler.as_ref(),
         shared.quic_port,
+        &shared.resolver,
     )
     .await;
 
@@ -103,18 +108,62 @@ macro_rules! drive {
     }};
 }
 
+/// A connection admitted under the limits, with the client a PROXY header may name still to read.
+struct Admitted {
+    slot: ConnectionSlot,
+    expects_proxy_header: Option<ProxyProtocolMode>,
+}
+
 /// Refused sockets are reset rather than closed, so that a flood leaves no `TIME_WAIT` behind.
 fn admit(
     shared: &Listening,
     stream: &TcpStream,
     peer_addr: SocketAddr,
-    limits: &ListenerConfig,
-) -> Option<ConnectionSlot> {
-    match shared.limiter.admit_tcp(peer_addr.ip(), limits) {
-        Ok(slot) => Some(slot),
+    config: &Arc<DitchConfig>,
+    proxy_protocol: ProxyProtocolMode,
+) -> Option<Admitted> {
+    let trusted = shared.resolver.is_trusted(config, peer_addr.ip());
+    match shared
+        .limiter
+        .admit_tcp(peer_addr.ip(), &config.listeners, trusted)
+    {
+        Ok(slot) => Some(Admitted {
+            slot,
+            expects_proxy_header: (trusted && proxy_protocol != ProxyProtocolMode::Off)
+                .then_some(proxy_protocol),
+        }),
         Err(refusal) => {
             trace!(%peer_addr, ?refusal, "Refusing a TCP connection over the connection limits");
             let _ = stream.set_zero_linger();
+            None
+        }
+    }
+}
+
+/// Reads the PROXY header a trusted proxy must send before anything else. It comes before TLS, so
+/// JA4 is still computed from the client's own ClientHello.
+async fn accept_proxy_header(
+    mut stream: TcpStream,
+    admitted: &mut Admitted,
+    peer_addr: SocketAddr,
+    limits: &ListenerConfig,
+    deadline: Instant,
+) -> Option<(Rewind<TcpStream>, Option<SocketAddr>)> {
+    let Some(mode) = admitted.expects_proxy_header else {
+        return Some((Rewind::new(stream, Vec::new()), None));
+    };
+    match read_header(&mut stream, mode, deadline).await {
+        Ok((client, rest)) => {
+            if let Some(client) = client
+                && let Err(refusal) = admitted.slot.claim_client(client.ip(), limits)
+            {
+                trace!(%peer_addr, %client, ?refusal, "Refusing a proxied client over the per-IP limit");
+                return None;
+            }
+            Some((Rewind::new(stream, rest), client))
+        }
+        Err(err) => {
+            debug!(%peer_addr, %err, "Closing a connection from a trusted proxy without a valid PROXY header");
             None
         }
     }
@@ -142,18 +191,30 @@ pub(crate) async fn run_http_tcp_listener(
                         continue;
                     }
                 };
-                let limits = shared.config_engine.load().listeners.clone();
-                let Some(slot) = admit(&shared, &stream, peer_addr, &limits) else {
+                let config = shared.config_engine.snapshot();
+                let mode = config.listeners.proxy_protocol.http;
+                let Some(mut admitted) = admit(&shared, &stream, peer_addr, &config, mode) else {
                     continue;
                 };
+                let limits = config.listeners.clone();
+                drop(config);
 
                 let _ = stream.set_nodelay(true);
                 let local_addr = stream.local_addr().ok().or(local_fallback).unwrap_or(peer_addr);
-                let conn_meta = Arc::new(ConnectionMetadata::plaintext(peer_addr, local_addr));
                 let shared = shared.clone();
                 let mut conn_shutdown = shutdown_rx.clone();
 
                 tokio::spawn(async move {
+                    let deadline = Instant::now() + shared.handshake_timeout;
+                    let Some((stream, client)) =
+                        accept_proxy_header(stream, &mut admitted, peer_addr, &limits, deadline).await
+                    else {
+                        return;
+                    };
+                    let slot = admitted.slot;
+                    let conn_meta = Arc::new(
+                        ConnectionMetadata::plaintext(peer_addr, local_addr).with_proxied_client(client),
+                    );
                     let activity = Activity::new(false);
                     let io = ConnIo::new(stream, peer_addr, Arc::clone(&activity), true, &limits.http2, slot);
                     let max_requests = limits.http1.max_requests_per_connection;
@@ -186,7 +247,6 @@ pub(crate) async fn run_https_tcp_listener(
     listener: TcpListener,
     policy_matrix: TlsPolicyMatrix,
     shared: Listening,
-    handshake_timeout: Duration,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let local_fallback = listener.local_addr().ok();
@@ -206,10 +266,12 @@ pub(crate) async fn run_https_tcp_listener(
                         continue;
                     }
                 };
-                let limits = shared.config_engine.load().listeners.clone();
-                let Some(slot) = admit(&shared, &stream, peer_addr, &limits) else {
+                let config = shared.config_engine.snapshot();
+                let mode = config.listeners.proxy_protocol.https;
+                let Some(admitted) = admit(&shared, &stream, peer_addr, &config, mode) else {
                     continue;
                 };
+                drop(config);
 
                 let _ = stream.set_nodelay(true);
                 let local_addr = stream.local_addr().ok().or(local_fallback).unwrap_or(peer_addr);
@@ -220,12 +282,11 @@ pub(crate) async fn run_https_tcp_listener(
                 tokio::spawn(async move {
                     serve_https_connection(
                         stream,
-                        slot,
+                        admitted,
                         peer_addr,
                         local_addr,
                         matrix,
                         shared,
-                        handshake_timeout,
                         &mut conn_shutdown,
                     )
                     .await;
@@ -242,18 +303,23 @@ fn stream_limit(limits: &Http2Limits, config: &crate::config::DitchConfig, domai
         .unwrap_or(limits.max_concurrent_streams)
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn serve_https_connection(
     stream: TcpStream,
-    slot: ConnectionSlot,
+    mut admitted: Admitted,
     peer_addr: SocketAddr,
     local_addr: SocketAddr,
     policy_matrix: TlsPolicyMatrix,
     shared: Listening,
-    handshake_timeout: Duration,
     conn_shutdown: &mut watch::Receiver<bool>,
 ) {
-    let deadline = Instant::now() + handshake_timeout;
+    let deadline = Instant::now() + shared.handshake_timeout;
+    let limits = shared.config_engine.load().listeners.clone();
+    let Some((stream, client)) =
+        accept_proxy_header(stream, &mut admitted, peer_addr, &limits, deadline).await
+    else {
+        return;
+    };
+    let slot = admitted.slot;
     let recording_io = RecordingStream::new(stream);
     let lazy_acceptor = LazyConfigAcceptor::new(rustls::server::Acceptor::default(), recording_io);
 
@@ -319,14 +385,10 @@ async fn serve_https_connection(
     };
 
     let alpn = tls_session.alpn_protocol().map(NegotiatedAlpn::from_bytes);
-    let conn_meta = Arc::new(ConnectionMetadata::tls(
-        peer_addr,
-        local_addr,
-        tls_version,
-        sni,
-        alpn.clone(),
-        ja4,
-    ));
+    let conn_meta = Arc::new(
+        ConnectionMetadata::tls(peer_addr, local_addr, tls_version, sni, alpn.clone(), ja4)
+            .with_proxied_client(client),
+    );
 
     let config = shared.config_engine.snapshot();
     let limits = config.listeners.clone();

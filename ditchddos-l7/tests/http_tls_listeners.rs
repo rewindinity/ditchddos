@@ -54,9 +54,7 @@ fn generate_test_cert(san_names: &[&str]) -> (String, String, CertificateDer<'st
 fn make_domain_config(domain: &str, protocols: ProtocolConfig, tls: TlsCertConfig) -> DomainConfig {
     DomainConfig {
         domain: domain.to_string(),
-        mode: DomainMode::Proxy {
-            backend_url: "http://127.0.0.1:9999".to_string(),
-        },
+        mode: DomainMode::proxy("http://127.0.0.1:9999".to_string()),
         protocols,
         tls,
         limits: DomainLimits::default(),
