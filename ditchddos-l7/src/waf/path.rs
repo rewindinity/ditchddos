@@ -183,14 +183,14 @@ fn is_sensitive_segment(segment: &str) -> bool {
     })
 }
 
-pub(super) enum PathMatcher {
+pub(crate) enum PathMatcher {
     Exact(String),
     Prefix(String),
     Regex(Regex),
 }
 
 impl PathMatcher {
-    pub(super) fn compile(match_type: &PathMatchType, pattern: &str) -> Result<Self, regex::Error> {
+    pub(crate) fn compile(match_type: &PathMatchType, pattern: &str) -> Result<Self, regex::Error> {
         Ok(match match_type {
             PathMatchType::Exact => Self::Exact(pattern.to_owned()),
             PathMatchType::Prefix => Self::Prefix(pattern.trim_end_matches('*').to_owned()),
@@ -202,7 +202,7 @@ impl PathMatcher {
 
     /// Ignores case, because Express, ASP.NET, and Windows file systems serve `/ADMIN` as `/admin`.
     /// `/admin/*` must cover `/admin` too, or the page it protects stays reachable without the slash.
-    pub(super) fn matches(&self, path: &str) -> bool {
+    pub(crate) fn matches(&self, path: &str) -> bool {
         match self {
             Self::Exact(exact) => {
                 path.eq_ignore_ascii_case(exact)

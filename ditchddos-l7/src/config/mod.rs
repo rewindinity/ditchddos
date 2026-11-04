@@ -1,4 +1,5 @@
 mod db_watch;
+pub mod edge;
 pub mod model;
 pub mod postgres;
 
@@ -14,6 +15,7 @@ use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
 pub use db_watch::spawn_database_watch;
+pub use edge::*;
 pub use model::*;
 pub use postgres::{PostgresConfigError, PostgresConfigStore};
 
@@ -448,6 +450,8 @@ mod tests {
             waf: DomainWafConfig::default(),
             error_pages: ErrorPageConfig::default(),
             challenge: ChallengeConfig::default(),
+            cors: CorsConfig::default(),
+            headers: HeadersConfig::default(),
         });
 
         engine.save(updated).await.expect("atomic save succeeds");

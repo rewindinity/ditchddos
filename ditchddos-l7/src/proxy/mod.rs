@@ -302,6 +302,7 @@ impl ReverseProxy {
             ctx.connection().is_encrypted(),
             &client_host,
         );
+        crate::edge::rewrite_request(&mut parts);
 
         // Nothing has reached a backend that failed to connect, so an idempotent request moves on.
         let may_fail_over = matches!(parts.method, Method::GET | Method::HEAD | Method::OPTIONS);

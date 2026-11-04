@@ -1,9 +1,9 @@
 use base64::prelude::{BASE64_STANDARD, Engine};
 use bytes::{Buf, Bytes};
 use ditchddos_l7::config::{
-    ChallengeConfig, ConfigEngine, DitchConfig, DomainConfig, DomainLimits, DomainMode,
-    DomainWafConfig, ErrorPageConfig, OptimizationConfig, ProtocolConfig, TlsCertConfig,
-    UptimeMonitorConfig,
+    ChallengeConfig, ConfigEngine, CorsConfig, DitchConfig, DomainConfig, DomainLimits, DomainMode,
+    DomainWafConfig, ErrorPageConfig, HeadersConfig, OptimizationConfig, ProtocolConfig,
+    TlsCertConfig, UptimeMonitorConfig,
 };
 use ditchddos_l7::layout::DirectoryLayout;
 use ditchddos_l7::proxy::{
@@ -95,6 +95,8 @@ fn make_proxy_domain(domain: &str, backend_url: String, limits: DomainLimits) ->
         waf: DomainWafConfig::default(),
         error_pages: ErrorPageConfig::default(),
         challenge: ChallengeConfig::default(),
+        cors: CorsConfig::default(),
+        headers: HeadersConfig::default(),
     }
 }
 

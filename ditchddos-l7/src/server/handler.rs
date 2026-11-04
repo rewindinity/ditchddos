@@ -3,6 +3,7 @@ use crate::config::{
     ConfigEngine, DitchConfig, DomainMode, ErrorPageConfig, ProtocolConfig, matches_domain_pattern,
     normalize_domain,
 };
+use crate::edge::{Answer, Edge, EdgeRequest, Source};
 use crate::error_pages::{ErrorPages, PageRequest, is_rejection};
 use crate::ipset::IpSetManager;
 use crate::metrics::metrics;
@@ -166,6 +167,7 @@ pub struct DefaultL7Handler {
     error_pages: ErrorPages,
     turnstile: TurnstileClient,
     telemetry: Telemetry,
+    edge: Edge,
 }
 
 impl DefaultL7Handler {
@@ -203,6 +205,7 @@ impl DefaultL7Handler {
     /// Without IP sets, `ip_only` and `ip_and_ua` domains verify nobody.
     #[must_use]
     pub fn with_ip_sets(mut self, ip_sets: IpSetManager) -> Self {
+        self.edge = self.edge.with_ip_sets(ip_sets.clone());
         self.uptime = UptimeFastPath::new(ip_sets);
         self
     }
@@ -265,8 +268,13 @@ impl RequestHandler for DefaultL7Handler {
                 None => req,
             };
 
-            let (response, decision) = self.route(req, ctx).await;
+            let edge = self.edge.begin(&req, &ctx);
+            let (response, decision, source) = self.route(req, ctx, edge.as_ref()).await;
             let response = self.error_pages.apply(response, &page_request);
+            let response = match &edge {
+                Some(edge) => edge.finish(response, source),
+                None => response,
+            };
             record_request(
                 page_request.domain_name(),
                 decision.as_ref(),
@@ -293,6 +301,10 @@ impl RequestHandler for DefaultL7Handler {
                 status: response.status(),
             },
         );
+        let response = match self.edge.begin(req, ctx) {
+            Some(edge) => edge.finish(response, Source::Error),
+            None => response,
+        };
         if let Some(domain) = ctx.domain() {
             record_request(&domain.domain, Some(&decision), None);
         }
@@ -313,14 +325,15 @@ fn record_request(domain: &str, decision: Option<&WafDecision>, elapsed: Option<
 }
 
 impl DefaultL7Handler {
-    /// Also returns what decided the request, for telemetry.
+    /// Also returns what decided the request, for telemetry, and where the response came from.
     async fn route(
         &self,
-        req: Request<ReqBody>,
+        mut req: Request<ReqBody>,
         ctx: RequestContext,
-    ) -> (Response<RespBody>, Option<WafDecision>) {
+        edge: Option<&Arc<EdgeRequest>>,
+    ) -> (Response<RespBody>, Option<WafDecision>, Source) {
         if let Some((response, ban)) = self.waf.enforce_ban(&req, &ctx) {
-            return (response, Some(ban));
+            return (response, Some(ban), Source::Error);
         }
 
         if let Some(response) = self
@@ -329,24 +342,47 @@ impl DefaultL7Handler {
             .await
         {
             let monitor = WafDecision::new(UPTIME_RULE_ID, WafVerdict::Bypass);
-            return (response, Some(monitor));
+            return (response, Some(monitor), Source::Untouched);
         }
 
         // Ahead of the cache as well as the backend, so a cached page cannot outrun a rule.
         let enforcement = self.waf.enforce(&req, &ctx);
         if let Some(response) = enforcement.response {
-            return (response, enforcement.decision);
+            let challenged = enforcement
+                .decision
+                .as_ref()
+                .is_some_and(|decision| matches!(decision.verdict, WafVerdict::Challenge(_)));
+            if !challenged {
+                return (response, enforcement.decision, Source::Error);
+            }
+            // A preflight cannot solve a challenge, and the request it clears will meet one.
+            if let Some(edge) = edge.filter(|edge| edge.is_preflight())
+                && let Some(answer) = edge.answer(&req)
+            {
+                return edge_answer(answer, enforcement.decision);
+            }
+            return (response, enforcement.decision, Source::Challenge);
         }
 
         // Answers to challenges never reach the backend, so they do not count as allowed traffic.
         let verifying = WafDecision::new(CHALLENGE_VERIFY_RULE_ID, WafVerdict::Challenge(None));
         match req.uri().path() {
-            VERIFY_POW_PATH => return (self.waf.verify_pow(req, &ctx).await, Some(verifying)),
+            VERIFY_POW_PATH => {
+                let response = self.waf.verify_pow(req, &ctx).await;
+                return (response, Some(verifying), Source::Challenge);
+            }
             VERIFY_CAPTCHA_PATH => {
                 let response = self.waf.verify_captcha(&self.turnstile, req, &ctx).await;
-                return (response, Some(verifying));
+                return (response, Some(verifying), Source::Challenge);
             }
             _ => {}
+        }
+
+        if let Some(edge) = edge {
+            if let Some(answer) = edge.answer(&req) {
+                return edge_answer(answer, enforcement.decision);
+            }
+            edge.attach(&mut req);
         }
 
         let proxied = ctx
@@ -360,7 +396,22 @@ impl DefaultL7Handler {
         if let Some(refresh) = enforcement.refresh {
             response.headers_mut().append(SET_COOKIE, refresh);
         }
-        (response, enforcement.decision)
+        let source = if is_rejection(&response) {
+            Source::Error
+        } else {
+            Source::Content
+        };
+        (response, enforcement.decision, source)
+    }
+}
+
+fn edge_answer(
+    answer: Answer,
+    decision: Option<WafDecision>,
+) -> (Response<RespBody>, Option<WafDecision>, Source) {
+    match answer {
+        Answer::Preflight(response) => (response, decision, Source::Untouched),
+        Answer::Refused(response, refusal) => (response, Some(refusal), Source::Error),
     }
 }
 
@@ -648,8 +699,8 @@ pub(crate) fn plain_status_response(
 mod tests {
     use super::*;
     use crate::config::{
-        ChallengeConfig, DomainConfig, DomainLimits, DomainMode, DomainWafConfig,
-        OptimizationConfig, TlsCertConfig, UptimeMonitorConfig,
+        ChallengeConfig, CorsConfig, DomainConfig, DomainLimits, DomainMode, DomainWafConfig,
+        HeadersConfig, OptimizationConfig, TlsCertConfig, UptimeMonitorConfig,
     };
     use tempfile::TempDir;
 
@@ -676,6 +727,8 @@ mod tests {
             waf: DomainWafConfig::default(),
             error_pages: ErrorPageConfig::default(),
             challenge: ChallengeConfig::default(),
+            cors: CorsConfig::default(),
+            headers: HeadersConfig::default(),
         });
         cfg.domains.push(DomainConfig {
             domain: "noh3.example.com".to_string(),
@@ -694,6 +747,8 @@ mod tests {
             waf: DomainWafConfig::default(),
             error_pages: ErrorPageConfig::default(),
             challenge: ChallengeConfig::default(),
+            cors: CorsConfig::default(),
+            headers: HeadersConfig::default(),
         });
         engine.save_local(cfg).expect("save");
 

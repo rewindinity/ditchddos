@@ -444,6 +444,7 @@ pub(crate) async fn handle_websocket_upgrade(
         ctx.connection().is_encrypted(),
         &client_host,
     );
+    crate::edge::rewrite_request(&mut parts);
 
     let upstream_req = Request::from_parts(parts, Empty::<Bytes>::new());
     let send_res = match read_timeout {

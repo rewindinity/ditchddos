@@ -1,9 +1,9 @@
 use bytes::{Buf, Bytes};
 use clap::Parser;
 use ditchddos_l7::config::{
-    ChallengeConfig, ConfigEngine, DitchConfig, DomainConfig, DomainLimits, DomainMode,
-    DomainWafConfig, ErrorPageConfig, MonitorVerifyMode, OptimizationConfig, ProtocolConfig,
-    TlsCertConfig, UptimeMonitorConfig,
+    ChallengeConfig, ConfigEngine, CorsConfig, DitchConfig, DomainConfig, DomainLimits, DomainMode,
+    DomainWafConfig, ErrorPageConfig, HeadersConfig, MonitorVerifyMode, OptimizationConfig,
+    ProtocolConfig, TlsCertConfig, UptimeMonitorConfig,
 };
 use ditchddos_l7::ipset::IpSetManager;
 use ditchddos_l7::layout::DirectoryLayout;
@@ -159,6 +159,8 @@ fn domain_config(name: &str, mode: DomainMode, verify_mode: MonitorVerifyMode) -
         waf: DomainWafConfig::default(),
         error_pages: ErrorPageConfig::default(),
         challenge: ChallengeConfig::default(),
+        cors: CorsConfig::default(),
+        headers: HeadersConfig::default(),
     }
 }
 

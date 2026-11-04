@@ -1,8 +1,8 @@
 use bytes::{Buf, Bytes};
 use ditchddos_l7::config::{
-    ChallengeConfig, ConfigEngine, DitchConfig, DomainConfig, DomainLimits, DomainMode,
-    DomainWafConfig, ErrorPageConfig, MonitorVerifyMode, OptimizationConfig, ProtocolConfig,
-    TelemetryConfig, TelemetryMode, TlsCertConfig, UptimeMonitorConfig, WafAction,
+    ChallengeConfig, ConfigEngine, CorsConfig, DitchConfig, DomainConfig, DomainLimits, DomainMode,
+    DomainWafConfig, ErrorPageConfig, HeadersConfig, MonitorVerifyMode, OptimizationConfig,
+    ProtocolConfig, TelemetryConfig, TelemetryMode, TlsCertConfig, UptimeMonitorConfig, WafAction,
 };
 use ditchddos_l7::ipset::IpSetManager;
 use ditchddos_l7::layout::DirectoryLayout;
@@ -228,6 +228,8 @@ fn domain(name: &str, backend: SocketAddr) -> DomainConfig {
         },
         error_pages: ErrorPageConfig::EmptyBody,
         challenge: ChallengeConfig::default(),
+        cors: CorsConfig::default(),
+        headers: HeadersConfig::default(),
     }
 }
 

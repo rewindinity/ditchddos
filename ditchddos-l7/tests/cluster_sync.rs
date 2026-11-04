@@ -4,9 +4,10 @@ use ditchddos_l7::cluster::{
     ClusterError, ClusterManager, NodeState, NodeStatus, WorkerApi, WorkerApiContext,
 };
 use ditchddos_l7::config::{
-    ChallengeConfig, ClusterConfig, ClusterTlsConfig, ConfigEngine, DitchConfig, DomainConfig,
-    DomainLimits, DomainMode, DomainWafConfig, ErrorPageConfig, OptimizationConfig, PathMatchType,
-    ProtocolConfig, TlsCertConfig, UptimeMonitorConfig, WafAction,
+    ChallengeConfig, ClusterConfig, ClusterTlsConfig, ConfigEngine, CorsConfig, DitchConfig,
+    DomainConfig, DomainLimits, DomainMode, DomainWafConfig, ErrorPageConfig, HeadersConfig,
+    OptimizationConfig, PathMatchType, ProtocolConfig, TlsCertConfig, UptimeMonitorConfig,
+    WafAction,
 };
 use ditchddos_l7::error_pages::ErrorPages;
 use ditchddos_l7::ipset::IpSetManager;
@@ -50,6 +51,8 @@ fn static_domain(name: &str, root: &Path) -> DomainConfig {
         waf: DomainWafConfig::default(),
         error_pages: ErrorPageConfig::default(),
         challenge: ChallengeConfig::default(),
+        cors: CorsConfig::default(),
+        headers: HeadersConfig::default(),
     }
 }
 

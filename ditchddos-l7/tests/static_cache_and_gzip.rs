@@ -1,9 +1,9 @@
 use async_compression::tokio::write::GzipDecoder;
 use bytes::{Buf, Bytes};
 use ditchddos_l7::config::{
-    ChallengeConfig, ConfigEngine, DitchConfig, DomainConfig, DomainLimits, DomainMode,
-    DomainWafConfig, ErrorPageConfig, OptimizationConfig, ProtocolConfig, TlsCertConfig,
-    UptimeMonitorConfig,
+    ChallengeConfig, ConfigEngine, CorsConfig, DitchConfig, DomainConfig, DomainLimits, DomainMode,
+    DomainWafConfig, ErrorPageConfig, HeadersConfig, OptimizationConfig, ProtocolConfig,
+    TlsCertConfig, UptimeMonitorConfig,
 };
 use ditchddos_l7::layout::DirectoryLayout;
 use ditchddos_l7::optimization::X_CACHE;
@@ -91,6 +91,8 @@ fn make_domain(domain: &str, mode: DomainMode, optimization: OptimizationConfig)
         waf: DomainWafConfig::default(),
         error_pages: ErrorPageConfig::default(),
         challenge: ChallengeConfig::default(),
+        cors: CorsConfig::default(),
+        headers: HeadersConfig::default(),
     }
 }
 

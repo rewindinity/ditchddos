@@ -153,6 +153,7 @@ struct DomainMetrics {
     backend_errors: [AtomicU64; BackendErrorKind::ALL.len()],
     cache_hits: AtomicU64,
     cache_misses: AtomicU64,
+    header_rules_skipped: AtomicU64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -223,6 +224,14 @@ impl Metrics {
                 &metrics.cache_misses
             };
             counter.fetch_add(1, Ordering::Relaxed);
+        });
+    }
+
+    pub fn header_rules_skipped(&self, domain: &str, rules: u64) {
+        self.with_domain(domain, |metrics| {
+            metrics
+                .header_rules_skipped
+                .fetch_add(rules, Ordering::Relaxed);
         });
     }
 
@@ -348,6 +357,22 @@ impl Metrics {
                     "ditchddos_cache_requests_total",
                     &[("domain", domain), ("result", result)],
                     count.load(Ordering::Relaxed),
+                );
+            }
+        }
+
+        out.header(
+            "ditchddos_header_rules_skipped_total",
+            "counter",
+            "Header rules left out because a variable made their value invalid.",
+        );
+        for (domain, metrics) in shown() {
+            let count = metrics.header_rules_skipped.load(Ordering::Relaxed);
+            if count > 0 {
+                out.sample(
+                    "ditchddos_header_rules_skipped_total",
+                    &[("domain", domain)],
+                    count,
                 );
             }
         }

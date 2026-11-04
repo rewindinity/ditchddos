@@ -3,9 +3,9 @@
 
 use bytes::Bytes;
 use ditchddos_l7::config::{
-    ChallengeConfig, ConfigEngine, DitchConfig, DomainConfig, DomainLimits, DomainMode,
-    DomainWafConfig, ErrorPageConfig, OptimizationConfig, ProtocolConfig, TelemetryConfig,
-    TelemetryMode, TlsCertConfig, UptimeMonitorConfig, WafAction,
+    ChallengeConfig, ConfigEngine, CorsConfig, DitchConfig, DomainConfig, DomainLimits, DomainMode,
+    DomainWafConfig, ErrorPageConfig, HeadersConfig, OptimizationConfig, ProtocolConfig,
+    TelemetryConfig, TelemetryMode, TlsCertConfig, UptimeMonitorConfig, WafAction,
 };
 use ditchddos_l7::layout::DirectoryLayout;
 use ditchddos_l7::server::L7Server;
@@ -590,6 +590,8 @@ fn proxied(backend: SocketAddr) -> DomainConfig {
         waf,
         error_pages: ErrorPageConfig::EmptyBody,
         challenge: ChallengeConfig::default(),
+        cors: CorsConfig::default(),
+        headers: HeadersConfig::default(),
     }
 }
 

@@ -1,6 +1,7 @@
 use crate::cli::OperatingMode;
 use crate::cluster::check_cluster_config;
 use crate::config::DitchConfig;
+use crate::edge::Edge;
 use crate::layout::DirectoryLayout;
 use crate::metrics::{MetricsError, check_metrics_config, has_usable_token};
 use crate::panel::check_panel_config;
@@ -14,6 +15,7 @@ use std::net::SocketAddr;
 /// configuration may name certificates that only other nodes hold.
 pub fn validate_config(config: &DitchConfig) -> Result<(), String> {
     WafEngine::validate(config).map_err(|err| err.to_string())?;
+    Edge::validate(config).map_err(|err| err.to_string())?;
 
     let listeners = &config.listeners;
     for (name, address) in [

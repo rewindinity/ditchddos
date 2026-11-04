@@ -40,6 +40,12 @@ pub(crate) fn is_rejection(resp: &Response<RespBody>) -> bool {
     resp.extensions().get::<Rejection>().is_some()
 }
 
+pub(crate) fn rejection_ray_id(resp: &Response<RespBody>) -> Option<RayId> {
+    resp.extensions()
+        .get::<Rejection>()
+        .map(|rejection| rejection.0)
+}
+
 /// What rendering needs after the proxy has consumed the request and its context.
 pub(crate) struct PageRequest {
     config: Arc<DitchConfig>,

@@ -26,6 +26,7 @@ use tracing::debug;
 
 pub use antibot::AntiBotFilter;
 pub use network::NetworkFilter;
+pub(crate) use path::PathMatcher;
 pub use path::{PathFilter, RequestPath};
 pub use policy::{DomainPolicy, WafConfigError};
 pub use rate_limit::RateLimitFilter;
@@ -397,7 +398,7 @@ impl WafEngine {
     }
 }
 
-fn rejection_response(
+pub(crate) fn rejection_response(
     status: StatusCode,
     req: &Request<ReqBody>,
     ray_id: RayId,

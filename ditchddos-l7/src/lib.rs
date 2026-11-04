@@ -6,6 +6,7 @@ pub mod cli;
 pub mod cluster;
 pub mod config;
 pub mod config_check;
+pub mod edge;
 pub mod error_pages;
 pub mod ipset;
 pub mod layout;

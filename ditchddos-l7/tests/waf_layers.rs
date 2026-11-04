@@ -1,10 +1,10 @@
 use bytes::Bytes;
 use clap::Parser;
 use ditchddos_l7::config::{
-    ChallengeConfig, ConfigEngine, CustomPathRule, DitchConfig, DomainConfig, DomainLimits,
-    DomainMode, DomainWafConfig, ErrorPageConfig, MonitorVerifyMode, OptimizationConfig,
-    PathMatchType, PathRateLimitRule, ProtocolConfig, RuleAction, TlsCertConfig,
-    UptimeMonitorConfig, WafAction,
+    ChallengeConfig, ConfigEngine, CorsConfig, CustomPathRule, DitchConfig, DomainConfig,
+    DomainLimits, DomainMode, DomainWafConfig, ErrorPageConfig, HeadersConfig, MonitorVerifyMode,
+    OptimizationConfig, PathMatchType, PathRateLimitRule, ProtocolConfig, RuleAction,
+    TlsCertConfig, UptimeMonitorConfig, WafAction,
 };
 use ditchddos_l7::ipset::IpSetManager;
 use ditchddos_l7::layout::DirectoryLayout;
@@ -94,6 +94,8 @@ fn domain_named(name: &str, backend: &Backend) -> DomainConfig {
         waf: DomainWafConfig::default(),
         error_pages: ErrorPageConfig::default(),
         challenge: ChallengeConfig::default(),
+        cors: CorsConfig::default(),
+        headers: HeadersConfig::default(),
     }
 }
 

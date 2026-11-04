@@ -1,3 +1,4 @@
+use super::edge::{CorsConfig, HeadersConfig};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::borrow::Cow;
@@ -366,6 +367,10 @@ pub struct DomainConfig {
     pub error_pages: ErrorPageConfig,
     #[serde(default)]
     pub challenge: ChallengeConfig,
+    #[serde(default)]
+    pub cors: CorsConfig,
+    #[serde(default)]
+    pub headers: HeadersConfig,
 }
 
 impl DomainConfig {
