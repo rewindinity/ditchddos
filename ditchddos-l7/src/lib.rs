@@ -101,6 +101,8 @@ pub struct RuntimeContext {
     pub error_pages: ErrorPages,
     pub bans: BanBackend,
     pub manual_bans: bans::ManualBans,
+    /// The panel's ACME certificate, kept apart from those of protected domains.
+    pub panel_certs: Arc<tls::CertRegistry>,
 }
 
 impl RuntimeContext {
@@ -177,6 +179,7 @@ impl RuntimeContext {
             error_pages,
             bans,
             manual_bans,
+            panel_certs: Arc::default(),
         })
     }
 

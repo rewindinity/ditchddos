@@ -1660,3 +1660,103 @@ async fn a_window_under_three_days_makes_the_worker_check_hourly() {
     );
     rig.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_panel_only_node_orders_the_panel_certificate_through_a_temporary_responder() {
+    let tmp = TempDir::new().expect("tempdir");
+    let layout = DirectoryLayout::new(tmp.path());
+    layout.ensure_directories().expect("dirs");
+    let ca = LocalAcmeCaServer::spawn(HashMap::new(), 90).await;
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|listener| listener.local_addr())
+        .expect("free port")
+        .port();
+    ca.set_target_http_port(port);
+
+    let engine = ConfigEngine::load_or_init_local(layout.config_file()).expect("config");
+    let mut cfg = DitchConfig::default();
+    cfg.domains.push(make_domain_config(
+        "site.example.com",
+        TlsCertConfig::default(),
+    ));
+    cfg.panel.tls = Some(ditchddos_l7::config::PanelTlsConfig::Acme {
+        domain: "panel.example.com".to_string(),
+    });
+    cfg.listeners.panel_bind = "127.0.0.1:0".to_string();
+    engine.save_local(cfg).expect("save");
+
+    let protected = Arc::new(CertRegistry::new());
+    let panel_registry = Arc::new(CertRegistry::new());
+    let manager = Arc::new(
+        AcmeManager::builder(
+            engine.clone(),
+            layout.clone(),
+            Arc::clone(&protected),
+            Arc::new(AcmeChallengeStore::new()),
+        )
+        .directory_url(ca.directory_url())
+        .allow_plain_http_client()
+        .retry_policy(
+            RetryPolicy::new()
+                .initial_delay(Duration::from_millis(10))
+                .timeout(Duration::from_secs(5)),
+        )
+        .panel_certificates(Arc::clone(&panel_registry))
+        .panel_only()
+        .standalone_http01(SocketAddr::from(([127, 0, 0, 1], port)))
+        .build(),
+    );
+
+    let report = manager.reconcile_once().await;
+
+    assert_eq!(report.provisioned_or_renewed, 1, "{report:?}");
+    assert!(panel_registry.get_exact("panel.example.com").is_some());
+    assert!(
+        protected.is_empty(),
+        "a panel-only node orders no site certificates"
+    );
+    assert_eq!(ca.order_count("site.example.com"), 0);
+    let statuses: Vec<String> = manager
+        .renewal_statuses()
+        .into_iter()
+        .map(|status| status.domain)
+        .collect();
+    assert_eq!(statuses, ["panel.example.com"]);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        std::net::TcpListener::bind(("127.0.0.1", port)).is_ok(),
+        "the responder lets go of port 80 once the order is done"
+    );
+
+    let ip_sets = ditchddos_l7::ipset::IpSetManager::load_from_layout(&layout)
+        .await
+        .expect("sets");
+    let panel = ditchddos_l7::PanelServer::start(ditchddos_l7::PanelContext {
+        manager: ditchddos_l7::ClusterManager::new(engine.clone(), layout.clone()),
+        engine: engine.clone(),
+        layout: layout.clone(),
+        ip_sets,
+        mode: ditchddos_l7::OperatingMode::PanelOnly,
+        local: None,
+        manual_bans: ditchddos_l7::bans::ManualBans::in_memory(),
+        certificates: ditchddos_l7::panel::PanelCertificates {
+            registry: Arc::clone(&panel_registry),
+            acme: Some(Arc::clone(&manager)),
+        },
+    })
+    .await
+    .expect("panel");
+    let stream = TcpStream::connect(panel.local_addr())
+        .await
+        .expect("connect");
+    TlsConnector::from(build_tls_client_config(&[ca.root_cert_der()]))
+        .connect(
+            ServerName::try_from("panel.example.com").expect("name"),
+            stream,
+        )
+        .await
+        .expect("the panel serves the certificate the CA issued");
+
+    panel.shutdown().await;
+    ca.shutdown().await;
+}

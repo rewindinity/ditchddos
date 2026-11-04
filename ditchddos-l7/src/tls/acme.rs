@@ -74,6 +74,13 @@ pub enum AcmeError {
 
     #[error(transparent)]
     Tls(#[from] TlsError),
+
+    #[error("cannot answer HTTP-01 challenges on `{addr}`: {source}")]
+    Responder {
+        addr: std::net::SocketAddr,
+        #[source]
+        source: std::io::Error,
+    },
 }
 
 /// RFC 8555 §8.3 requires base64url characters (`[A-Za-z0-9_-]`) for HTTP-01 tokens.
@@ -214,6 +221,9 @@ pub struct AcmeManagerBuilder {
     retry_policy: RetryPolicy,
     directory_url_override: Option<String>,
     transport: AcmeHttpTransport,
+    panel_registry: Option<Arc<CertRegistry>>,
+    panel_only: bool,
+    standalone_http01: Option<std::net::SocketAddr>,
 }
 
 impl AcmeManagerBuilder {
@@ -233,7 +243,31 @@ impl AcmeManagerBuilder {
             retry_policy: RetryPolicy::new(),
             directory_url_override: None,
             transport: AcmeHttpTransport::PlatformTls,
+            panel_registry: None,
+            panel_only: false,
+            standalone_http01: None,
         }
+    }
+
+    /// Also orders the certificate of an `acme` `panel.tls`, kept apart from the L7 certificates.
+    #[must_use]
+    pub fn panel_certificates(mut self, registry: Arc<CertRegistry>) -> Self {
+        self.panel_registry = Some(registry);
+        self
+    }
+
+    /// Orders the panel's certificate alone, for `--panel-only`.
+    #[must_use]
+    pub const fn panel_only(mut self) -> Self {
+        self.panel_only = true;
+        self
+    }
+
+    /// Where nothing else answers port 80: a responder is bound there only while an order runs.
+    #[must_use]
+    pub const fn standalone_http01(mut self, addr: std::net::SocketAddr) -> Self {
+        self.standalone_http01 = Some(addr);
+        self
     }
 
     #[must_use]
@@ -286,6 +320,9 @@ impl AcmeManagerBuilder {
             retry_policy: self.retry_policy,
             directory_url_override: self.directory_url_override,
             transport: self.transport,
+            panel_registry: self.panel_registry,
+            panel_only: self.panel_only,
+            standalone_http01: self.standalone_http01,
             accounts: Mutex::new(HashMap::new()),
             renewals: std::sync::Mutex::default(),
             reconcile_lock: Mutex::new(()),
@@ -303,6 +340,9 @@ pub struct AcmeManager {
     retry_policy: RetryPolicy,
     directory_url_override: Option<String>,
     transport: AcmeHttpTransport,
+    panel_registry: Option<Arc<CertRegistry>>,
+    panel_only: bool,
+    standalone_http01: Option<std::net::SocketAddr>,
     accounts: Mutex<HashMap<String, Account>>,
     /// Never held across an `await`.
     renewals: std::sync::Mutex<HashMap<String, DomainRenewal>>,
@@ -352,18 +392,17 @@ impl AcmeManager {
     pub async fn reconcile_once(&self) -> AcmeReconcileReport {
         let _guard = self.reconcile_lock.lock().await;
         let cfg = self.config_engine.snapshot();
-        self.cert_registry
-            .reconcile_from_config_lenient(&cfg, &self.layout);
+        if !self.panel_only {
+            self.cert_registry
+                .reconcile_from_config_lenient(&cfg, &self.layout);
+        }
+        self.load_panel_certificate(&cfg);
 
         let mut report = AcmeReconcileReport::default();
         let mut sleep = self.base_interval();
         let mut tracked = HashSet::new();
 
-        for domain_cfg in &cfg.domains {
-            let Some(policy) = cfg.acme.policy_for(&domain_cfg.tls) else {
-                continue;
-            };
-            let domain = normalize_domain(&domain_cfg.domain).into_owned();
+        for (domain, policy) in self.targets(&cfg) {
             if domain.is_empty() {
                 continue;
             }
@@ -451,8 +490,71 @@ impl AcmeManager {
         result
     }
 
+    /// The panel's domain follows the global `acme` settings.
+    fn targets(&self, cfg: &DitchConfig) -> Vec<(String, RenewalPolicy)> {
+        let domains = cfg
+            .domains
+            .iter()
+            .filter(|_| !self.panel_only)
+            .filter_map(|domain| {
+                let policy = cfg.acme.policy_for(&domain.tls)?;
+                Some((normalize_domain(&domain.domain).into_owned(), policy))
+            });
+        let panel = self.panel_domain(cfg).map(|domain| {
+            (
+                domain,
+                RenewalPolicy {
+                    auto_renew: cfg.acme.auto_renew,
+                    renew_before_days: cfg.acme.renew_before_days,
+                },
+            )
+        });
+        domains.chain(panel).collect()
+    }
+
+    fn panel_domain(&self, cfg: &DitchConfig) -> Option<String> {
+        self.panel_registry.as_ref()?;
+        match &cfg.panel.tls {
+            Some(crate::config::PanelTlsConfig::Acme { domain }) => {
+                Some(normalize_domain(domain).into_owned())
+            }
+            _ => None,
+        }
+    }
+
+    fn registry_for(&self, domain: &str) -> &Arc<CertRegistry> {
+        match &self.panel_registry {
+            Some(panel)
+                if self.panel_domain(&self.config_engine.load()).as_deref() == Some(domain) =>
+            {
+                panel
+            }
+            _ => &self.cert_registry,
+        }
+    }
+
+    /// Picks up a certificate an earlier run left on disk, before the schedule is read.
+    fn load_panel_certificate(&self, cfg: &DitchConfig) {
+        let (Some(registry), Some(domain)) = (&self.panel_registry, self.panel_domain(cfg)) else {
+            return;
+        };
+        if registry.get_exact(&domain).is_some() {
+            return;
+        }
+        let Ok((cert, key)) = acme_cert_paths(&domain, self.layout.certs_acme_dir()) else {
+            return;
+        };
+        if !(cert.is_file() && key.is_file()) {
+            return;
+        }
+        match crate::tls::load_registered_cert_from_pem_files(&cert, &key, CertSource::Acme) {
+            Ok(loaded) => registry.upsert_registered(&domain, loaded),
+            Err(err) => warn!(%domain, %err, "Failed to load the panel's ACME certificate"),
+        }
+    }
+
     fn held_certificate(&self, domain: &str) -> Option<RegisteredCert> {
-        self.cert_registry
+        self.registry_for(domain)
             .get_exact(domain)
             .filter(|cert| cert.source() == CertSource::Acme)
     }
@@ -582,11 +684,11 @@ impl AcmeManager {
         let _guard = self.reconcile_lock.lock().await;
         let cfg = self.config_engine.snapshot();
         let domain = normalize_domain(raw_domain).into_owned();
-        let policy = cfg
-            .domains
-            .iter()
-            .find(|candidate| normalize_domain(&candidate.domain) == domain)
-            .and_then(|candidate| cfg.acme.policy_for(&candidate.tls))
+        let policy = self
+            .targets(&cfg)
+            .into_iter()
+            .find(|(candidate, _)| *candidate == domain)
+            .map(|(_, policy)| policy)
             .ok_or_else(|| AcmeError::NotAcmeDomain {
                 domain: domain.clone(),
             })?;
@@ -596,16 +698,13 @@ impl AcmeManager {
         Ok(self.status(&domain, policy))
     }
 
-    /// Every domain in ACME mode, including those not yet checked.
+    /// Every domain in ACME mode, the panel's included, even those not yet checked.
     #[must_use]
     pub fn renewal_statuses(&self) -> Vec<RenewalStatus> {
         let cfg = self.config_engine.snapshot();
-        cfg.domains
-            .iter()
-            .filter_map(|domain| {
-                let policy = cfg.acme.policy_for(&domain.tls)?;
-                Some(self.status(&normalize_domain(&domain.domain), policy))
-            })
+        self.targets(&cfg)
+            .into_iter()
+            .map(|(domain, policy)| self.status(&domain, policy))
             .collect()
     }
 
@@ -684,6 +783,14 @@ impl AcmeManager {
             .get_or_register_account(&directory_url, cfg.listeners.acme_contact_email.as_deref())
             .await?;
 
+        let _responder = match self.standalone_http01 {
+            Some(addr) => Some(
+                super::responder::Responder::bind(addr, Arc::clone(&self.challenge_store))
+                    .await
+                    .map_err(|source| AcmeError::Responder { addr, source })?,
+            ),
+            None => None,
+        };
         let identifiers = [Identifier::Dns(domain.to_string())];
         let mut order = match replaces {
             Some(replaced) => {
@@ -760,7 +867,7 @@ impl AcmeManager {
         atomic_write_file(&cert_path, cert_chain_pem.as_bytes(), false).await?;
         atomic_write_file(&key_path, private_key_pem.as_bytes(), true).await?;
 
-        self.cert_registry
+        self.registry_for(domain)
             .upsert_registered(domain, registered.clone());
         info!(
             domain = %domain,

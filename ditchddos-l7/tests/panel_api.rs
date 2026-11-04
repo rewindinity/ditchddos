@@ -1,7 +1,9 @@
 use bytes::Bytes;
 use ditchddos_l7::bans::ManualBans;
 use ditchddos_l7::cluster::ClusterManager;
-use ditchddos_l7::config::{ClusterConfig, ConfigEngine, DitchConfig, PanelConfig, PanelTlsConfig};
+use ditchddos_l7::config::{
+    CertPairConfig, ClusterConfig, ConfigEngine, DitchConfig, PanelConfig, PanelTlsConfig,
+};
 use ditchddos_l7::error_pages::ErrorPages;
 use ditchddos_l7::ipset::IpSetManager;
 use ditchddos_l7::layout::DirectoryLayout;
@@ -104,6 +106,7 @@ async fn start(adjust: impl FnOnce(&mut DitchConfig)) -> Harness {
             watch: ditchddos_l7::notify::NodeWatch::default(),
         }),
         manual_bans: manual.clone(),
+        certificates: Default::default(),
     })
     .await
     .expect("start panel");
@@ -183,7 +186,7 @@ impl Harness {
     }
 
     async fn login(&self) -> Call {
-        let body = json!({ "password": self.password })
+        let body = json!({ "username": "admin", "password": self.password })
             .to_string()
             .into_bytes();
         let reply = self
@@ -359,7 +362,7 @@ async fn every_api_route_needs_a_session() {
 #[tokio::test]
 async fn the_session_cookie_is_locked_down() {
     let harness = start(|_| {}).await;
-    let body = json!({ "password": harness.password })
+    let body = json!({ "username": "admin", "password": harness.password })
         .to_string()
         .into_bytes();
 
@@ -376,7 +379,7 @@ async fn the_session_cookie_is_locked_down() {
 #[tokio::test]
 async fn a_wrong_password_is_refused_and_repeating_it_is_throttled() {
     let harness = start(|_| {}).await;
-    let wrong = json!({ "password": "wrong" });
+    let wrong = json!({ "username": "admin", "password": "wrong" });
 
     for _ in 0..5 {
         let reply = harness
@@ -385,7 +388,7 @@ async fn a_wrong_password_is_refused_and_repeating_it_is_throttled() {
         assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
     }
 
-    let body = json!({ "password": harness.password });
+    let body = json!({ "username": "admin", "password": harness.password });
     let blocked = harness
         .post_json(Method::POST, "/api/login", &body, &Call::default())
         .await;
@@ -433,7 +436,7 @@ async fn changing_the_password_signs_everyone_out_and_removes_the_generated_one(
         .post_json(
             Method::POST,
             "/api/login",
-            &json!({ "password": harness.password }),
+            &json!({ "username": "admin", "password": harness.password }),
             &Call::default(),
         )
         .await;
@@ -443,7 +446,7 @@ async fn changing_the_password_signs_everyone_out_and_removes_the_generated_one(
         .post_json(
             Method::POST,
             "/api/login",
-            &json!({ "password": "a brand new passphrase" }),
+            &json!({ "username": "admin", "password": "a brand new passphrase" }),
             &Call::default(),
         )
         .await;
@@ -541,7 +544,7 @@ async fn login_itself_cannot_be_forged_cross_site() {
         no_request_header: true,
         ..Call::default()
     };
-    let body = json!({ "password": harness.password });
+    let body = json!({ "username": "admin", "password": harness.password });
 
     let reply = harness
         .post_json(Method::POST, "/api/login", &body, &call)
@@ -1489,20 +1492,9 @@ async fn start_with_bind(panel: PanelConfig, bind: &str) -> Result<PanelServer, 
         mode: OperatingMode::PanelOnly,
         local: None,
         manual_bans: ManualBans::in_memory(),
+        certificates: Default::default(),
     })
     .await
-}
-
-#[tokio::test]
-async fn plaintext_is_refused_beyond_loopback() {
-    for bind in ["0.0.0.0:0", "[::]:0", "192.0.2.1:8443"] {
-        let started = start_with_bind(PanelConfig::default(), bind).await;
-
-        assert!(
-            matches!(started, Err(PanelError::PlaintextBind { .. })),
-            "{bind}"
-        );
-    }
 }
 
 #[tokio::test]
@@ -1513,10 +1505,10 @@ async fn unusable_panel_settings_stop_it_from_starting() {
     ));
 
     let panel = PanelConfig {
-        tls: Some(PanelTlsConfig {
+        tls: Some(PanelTlsConfig::Custom(CertPairConfig {
             cert_path: "missing.pem".into(),
             key_path: "missing.key".into(),
-        }),
+        })),
         ..PanelConfig::default()
     };
     assert!(matches!(
@@ -1536,10 +1528,10 @@ async fn a_panel_with_a_certificate_starts() {
 
     let server = start_with_bind(
         PanelConfig {
-            tls: Some(PanelTlsConfig {
+            tls: Some(PanelTlsConfig::Custom(CertPairConfig {
                 cert_path: cert,
                 key_path: key,
-            }),
+            })),
             ..PanelConfig::default()
         },
         "127.0.0.1:0",

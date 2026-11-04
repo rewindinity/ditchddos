@@ -448,6 +448,7 @@ impl Panel {
                 mode: OperatingMode::PanelOnly,
                 local: None,
                 manual_bans: ManualBans::in_memory(),
+                certificates: Default::default(),
             },
             discord,
         )
@@ -467,7 +468,7 @@ impl Panel {
             .send(
                 Method::POST,
                 "/api/login",
-                json!({ "password": password }).to_string(),
+                json!({ "username": "admin", "password": password }).to_string(),
             )
             .await;
         assert_eq!(status, StatusCode::OK);

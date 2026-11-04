@@ -1701,6 +1701,7 @@ async fn the_panel_drives_a_worker_it_does_not_run_on() {
         mode: ditchddos_l7::OperatingMode::PanelOnly,
         local: None,
         manual_bans: ManualBans::load(panel.layout.bans_file()).expect("manual bans"),
+        certificates: Default::default(),
     })
     .await
     .expect("panel");
@@ -1708,7 +1709,7 @@ async fn the_panel_drives_a_worker_it_does_not_run_on() {
 
     let password =
         fs::read_to_string(panel.tmp.path().join("panel-initial-password")).expect("password");
-    let login = serde_json::json!({ "password": password.trim() })
+    let login = serde_json::json!({ "username": "admin", "password": password.trim() })
         .to_string()
         .into_bytes();
     let (status, cookie, _) = panel_call(addr, Method::POST, "/api/login", "", login).await;

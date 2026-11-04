@@ -188,7 +188,7 @@ impl Default for ListenerConfig {
         Self {
             http_bind: "0.0.0.0:80".to_string(),
             https_bind: "0.0.0.0:443".to_string(),
-            panel_bind: "127.0.0.1:8080".to_string(),
+            panel_bind: "0.0.0.0:8998".to_string(),
             acme_contact_email: None,
             acme_staging: false,
             max_connections: None,
@@ -1186,44 +1186,148 @@ impl Default for TelemetryConfig {
     }
 }
 
-/// Anything but a loopback `listeners.panel_bind` requires `tls`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub const DEFAULT_ADMIN_USERNAME: &str = "admin";
+
+/// Without `tls`, a loopback `listeners.panel_bind` is served in plaintext and any other gets a
+/// self-signed certificate.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PanelConfig {
+    pub admin_username: String,
     /// Generated on first start, when the password is written to `panel-initial-password`.
     pub password_hash: Option<String>,
+    /// Base32, as authenticator apps take it. Set means every sign-in needs a code.
+    pub totp_secret: Option<String>,
+    /// SHA-256 digests of the unused recovery codes.
+    pub totp_recovery_codes: Vec<String>,
     pub session_ttl_secs: u64,
+    /// The name or IP address the panel is reached at, which the self-signed certificate names.
+    pub host: Option<String>,
     pub tls: Option<PanelTlsConfig>,
 }
 
 impl Default for PanelConfig {
     fn default() -> Self {
         Self {
+            admin_username: DEFAULT_ADMIN_USERNAME.to_string(),
             password_hash: None,
+            totp_secret: None,
+            totp_recovery_codes: Vec::new(),
             session_ttl_secs: 12 * 3600,
+            host: None,
             tls: None,
         }
     }
 }
 
+impl std::fmt::Debug for PanelConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let set = |secret: bool| if secret { "<set>" } else { "<unset>" };
+        f.debug_struct("PanelConfig")
+            .field("admin_username", &self.admin_username)
+            .field("password_hash", &set(self.password_hash.is_some()))
+            .field("totp_secret", &set(self.totp_secret.is_some()))
+            .field("totp_recovery_codes", &self.totp_recovery_codes.len())
+            .field("session_ttl_secs", &self.session_ttl_secs)
+            .field("host", &self.host)
+            .field("tls", &self.tls)
+            .finish()
+    }
+}
+
 /// Relative paths resolve against the base directory.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PanelTlsConfig {
+pub struct CertPairConfig {
     pub cert_path: PathBuf,
     pub key_path: PathBuf,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+enum TaggedPanelTls {
+    SelfSigned,
+    Acme {
+        domain: String,
+    },
+    Custom {
+        cert_path: PathBuf,
+        key_path: PathBuf,
+    },
+}
+
+/// A bare `{ "cert_path", "key_path" }`, the form before modes existed, reads as `custom`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PanelTlsConfig {
+    /// ECDSA P-256 for `panel.host`, kept under `state/` and replaced 30 days before it expires.
+    SelfSigned,
+    /// Ordered through the node's ACME manager and answered on `listeners.http_bind`.
+    Acme {
+        domain: String,
+    },
+    Custom(CertPairConfig),
+}
+
+impl Serialize for PanelTlsConfig {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::SelfSigned => TaggedPanelTls::SelfSigned,
+            Self::Acme { domain } => TaggedPanelTls::Acme {
+                domain: domain.clone(),
+            },
+            Self::Custom(pair) => TaggedPanelTls::Custom {
+                cert_path: pair.cert_path.clone(),
+                key_path: pair.key_path.clone(),
+            },
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for PanelTlsConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let value = serde_json::Value::deserialize(deserializer)?;
+        match value.get("mode") {
+            None => {
+                return CertPairConfig::deserialize(value)
+                    .map(Self::Custom)
+                    .map_err(D::Error::custom);
+            }
+            // Serde lets a unit variant through with any other fields.
+            Some(mode)
+                if mode == "self_signed" && value.as_object().is_some_and(|o| o.len() > 1) =>
+            {
+                return Err(D::Error::custom("`self_signed` takes no other fields"));
+            }
+            Some(_) => {}
+        }
+        Ok(
+            match TaggedPanelTls::deserialize(value).map_err(D::Error::custom)? {
+                TaggedPanelTls::SelfSigned => Self::SelfSigned,
+                TaggedPanelTls::Acme { domain } => Self::Acme { domain },
+                TaggedPanelTls::Custom {
+                    cert_path,
+                    key_path,
+                } => Self::Custom(CertPairConfig {
+                    cert_path,
+                    key_path,
+                }),
+            },
+        )
+    }
+}
+
 pub const MIN_METRICS_TOKEN_BYTES: usize = 16;
 
-/// Prometheus endpoint at `/metrics`. Anything but a loopback `bind` requires `tls`, which takes
-/// the same form as `panel.tls`. Read at startup, except for the token.
+/// Prometheus endpoint at `/metrics`. Anything but a loopback `bind` requires `tls`. Read at
+/// startup, except for the token.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MetricsConfig {
     pub enabled: bool,
     pub bind: String,
     pub bearer_token: Option<String>,
-    pub tls: Option<PanelTlsConfig>,
+    pub tls: Option<CertPairConfig>,
 }
 
 impl Default for MetricsConfig {
@@ -1525,6 +1629,62 @@ mod tests {
             waf.path_filter.custom_rules[0].action,
             WafAction::Drop.into()
         );
+    }
+
+    #[test]
+    fn panel_tls_takes_three_modes_and_the_form_before_them() {
+        let parse = |json: serde_json::Value| serde_json::from_value::<PanelTlsConfig>(json);
+        let pair = CertPairConfig {
+            cert_path: "panel.pem".into(),
+            key_path: "panel.key".into(),
+        };
+
+        assert_eq!(
+            parse(serde_json::json!({ "mode": "self_signed" })).expect("self-signed"),
+            PanelTlsConfig::SelfSigned
+        );
+        assert_eq!(
+            parse(serde_json::json!({ "mode": "acme", "domain": "panel.example.com" }))
+                .expect("acme"),
+            PanelTlsConfig::Acme {
+                domain: "panel.example.com".into()
+            }
+        );
+        let custom = PanelTlsConfig::Custom(pair.clone());
+        assert_eq!(
+            parse(serde_json::json!({ "mode": "custom", "cert_path": "panel.pem", "key_path": "panel.key" }))
+                .expect("custom"),
+            custom
+        );
+        assert_eq!(
+            parse(serde_json::json!({ "cert_path": "panel.pem", "key_path": "panel.key" }))
+                .expect("legacy"),
+            custom
+        );
+        assert_eq!(
+            serde_json::to_value(&custom).expect("serialize"),
+            serde_json::json!({ "mode": "custom", "cert_path": "panel.pem", "key_path": "panel.key" })
+        );
+        for broken in [
+            serde_json::json!({ "mode": "selfsigned" }),
+            serde_json::json!({ "mode": "acme" }),
+            serde_json::json!({ "mode": "self_signed", "domain": "x" }),
+        ] {
+            assert!(parse(broken.clone()).is_err(), "{broken}");
+        }
+    }
+
+    #[test]
+    fn panel_secrets_stay_out_of_debug_output() {
+        let panel = PanelConfig {
+            password_hash: Some("pbkdf2-sha256$1$aa$bb".into()),
+            totp_secret: Some("JBSWY3DPEHPK3PXP".into()),
+            ..PanelConfig::default()
+        };
+        let shown = format!("{panel:?}");
+        assert!(!shown.contains("pbkdf2"), "{shown}");
+        assert!(!shown.contains("JBSWY3DP"), "{shown}");
+        assert_eq!(DitchConfig::default().listeners.panel_bind, "0.0.0.0:8998");
     }
 
     #[test]

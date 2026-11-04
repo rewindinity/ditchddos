@@ -1,7 +1,8 @@
 export class ApiError extends Error {
-  constructor(status, message) {
+  constructor(status, message, payload) {
     super(message);
     this.status = status;
+    this.payload = payload;
   }
 }
 
@@ -27,17 +28,29 @@ async function request(method, path, { json, body, headers } = {}) {
   if (response.status === 401 && path !== "login") {
     window.dispatchEvent(new CustomEvent("signed-out"));
   }
-  throw new ApiError(response.status, payload?.error ?? `The panel answered ${response.status}.`);
+  throw new ApiError(
+    response.status,
+    payload?.error ?? `The panel answered ${response.status}.`,
+    payload,
+  );
 }
 
 const segment = encodeURIComponent;
 
 export const api = {
   session: () => request("GET", "session"),
-  login: (password) => request("POST", "login", { json: { password } }),
+  login: (username, password, code) =>
+    request("POST", "login", { json: { username, password, code: code || undefined } }),
   logout: () => request("POST", "logout"),
   changePassword: (current, next) =>
     request("POST", "password", { json: { current, new: next } }),
+  account: () => request("GET", "account"),
+  changeUsername: (username, password) =>
+    request("PUT", "account/username", { json: { username, password } }),
+  totpSetup: (password) => request("POST", "account/totp/setup", { json: { password } }),
+  totpEnable: (code) => request("POST", "account/totp/enable", { json: { code } }),
+  totpDisable: (password, code) =>
+    request("POST", "account/totp/disable", { json: { password, code } }),
 
   overview: (hours) => request("GET", `overview?hours=${hours}`),
   logs: (filters) => request("GET", `logs?${new URLSearchParams(filters)}`),

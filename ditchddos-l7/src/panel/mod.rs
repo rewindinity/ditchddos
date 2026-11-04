@@ -1,15 +1,19 @@
+mod account;
 mod api;
 mod assets;
 mod auth;
 mod bans;
 mod notifications;
+pub mod recovery;
 mod stats;
+mod tls;
+mod totp;
 
 use crate::bans::ManualBans;
 use crate::cli::OperatingMode;
 use crate::cluster::files::atomic_write_private;
 use crate::cluster::{ClusterManager, NodeRefresh, SyncedFiles};
-use crate::config::{ConfigEngine, ConfigError, PanelTlsConfig};
+use crate::config::{CertPairConfig, ConfigEngine, ConfigError, DitchConfig, PanelTlsConfig};
 use crate::ipset::IpSetManager;
 use crate::layout::DirectoryLayout;
 use crate::notify::{Discord, NodeWatch, Notifier, NotifierService};
@@ -30,6 +34,9 @@ use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 use tracing::{info, warn};
 
+pub(crate) use account::validate_panel_secrets;
+pub use tls::{PanelCertResolver, PanelCertificates, binds_overlap, effective_tls, fingerprint};
+
 const MAX_CONNECTIONS: usize = 256;
 const INITIAL_PASSWORD_FILE: &str = "panel-initial-password";
 /// A hash takes a core for about 100 ms, and this port has no WAF in front of it.
@@ -44,8 +51,12 @@ pub enum PanelError {
         source: std::net::AddrParseError,
     },
 
-    #[error("refusing a plaintext panel on non-loopback `{addr}`: set `panel.tls`")]
-    PlaintextBind { addr: SocketAddr },
+    #[error("`listeners.panel_bind` `{panel}` clashes with `{name}` `{other}`")]
+    ListenerClash {
+        panel: SocketAddr,
+        name: &'static str,
+        other: String,
+    },
 
     #[error("failed to bind the panel on `{addr}`: {source}")]
     Bind {
@@ -92,6 +103,7 @@ pub struct PanelContext {
     pub mode: OperatingMode,
     pub local: Option<LocalNode>,
     pub manual_bans: ManualBans,
+    pub certificates: PanelCertificates,
 }
 
 pub(crate) struct Panel {
@@ -105,6 +117,7 @@ pub(crate) struct Panel {
     stats: Stats,
     secure_cookies: bool,
     notifier: Notifier,
+    totp: account::TotpState,
 }
 
 pub struct PanelServer {
@@ -112,6 +125,7 @@ pub struct PanelServer {
     shutdown: watch::Sender<bool>,
     task: JoinHandle<()>,
     notifier: NotifierService,
+    tls: Option<tls::TlsRefresh>,
 }
 
 impl PanelServer {
@@ -125,22 +139,16 @@ impl PanelServer {
         discord: Discord,
     ) -> Result<Self, PanelError> {
         let config = context.engine.snapshot();
-        let address = &config.listeners.panel_bind;
-        let requested: SocketAddr =
-            address
-                .parse()
-                .map_err(|source| PanelError::InvalidBindAddress {
-                    address: address.clone(),
-                    source,
-                })?;
-
-        let acceptor = match &config.panel.tls {
-            Some(tls) => Some(
-                single_cert_acceptor(tls, context.layout.base_dir()).map_err(PanelError::Tls)?,
-            ),
-            None if !requested.ip().is_loopback() => {
-                return Err(PanelError::PlaintextBind { addr: requested });
-            }
+        let requested = panel_bind(&config, context.mode)?;
+        let panel_tls = tls::PanelTls::start(
+            &config,
+            &context.layout,
+            requested,
+            context.certificates.clone(),
+        )
+        .map_err(PanelError::Tls)?;
+        let acceptor = match &panel_tls {
+            Some(panel_tls) => Some(panel_tls.acceptor().map_err(PanelError::Tls)?),
             None => None,
         };
 
@@ -173,6 +181,7 @@ impl PanelServer {
         );
         let notifier_service = notifier.spawn();
 
+        let context_engine = context.engine.clone();
         let panel = Arc::new(Panel {
             files: SyncedFiles::new(context.layout.clone()),
             stats: Stats::new(context.engine.clone()),
@@ -183,6 +192,7 @@ impl PanelServer {
             config_edits: Mutex::new(()),
             secure_cookies: acceptor.is_some(),
             notifier,
+            totp: account::TotpState::default(),
         });
 
         let (shutdown, shutdown_rx) = watch::channel(false);
@@ -201,12 +211,13 @@ impl PanelServer {
             },
         ));
 
-        info!(%addr, "Management panel listening");
+        info!(%addr, tls = acceptor_label(panel_tls.is_some()), "Management panel listening");
         Ok(Self {
             addr,
             shutdown,
             task,
             notifier: notifier_service,
+            tls: panel_tls.map(|panel_tls| panel_tls.spawn(context_engine)),
         })
     }
 
@@ -219,33 +230,64 @@ impl PanelServer {
         let _ = self.shutdown.send(true);
         let _ = self.task.await;
         self.notifier.shutdown().await;
+        if let Some(tls) = self.tls {
+            tls.shutdown().await;
+        }
     }
 }
 
-/// What [`PanelServer::start`] would refuse, short of binding the port.
-pub(crate) fn check_panel_config(
-    config: &crate::config::DitchConfig,
-    base_dir: &Path,
-) -> Result<(), PanelError> {
+const fn acceptor_label(tls: bool) -> &'static str {
+    if tls { "https" } else { "plaintext" }
+}
+
+/// The panel's address, refused where it would share a port with a listener of the same node.
+fn panel_bind(config: &DitchConfig, mode: OperatingMode) -> Result<SocketAddr, PanelError> {
     let address = &config.listeners.panel_bind;
-    let requested: SocketAddr =
-        address
-            .parse()
-            .map_err(|source| PanelError::InvalidBindAddress {
-                address: address.clone(),
-                source,
-            })?;
+    let panel: SocketAddr = address
+        .parse()
+        .map_err(|source| PanelError::InvalidBindAddress {
+            address: address.clone(),
+            source,
+        })?;
+    let listeners = &config.listeners;
+    let l7 = [
+        ("listeners.http_bind", &listeners.http_bind),
+        ("listeners.https_bind", &listeners.https_bind),
+    ];
+    let cluster = [("cluster.api_bind", &config.cluster.api_bind)];
+    let others = l7.iter().filter(|_| mode.runs_waf()).chain(cluster.iter());
+    for (name, other) in others {
+        if let Ok(other_addr) = other.parse::<SocketAddr>()
+            && binds_overlap(panel, other_addr)
+        {
+            return Err(PanelError::ListenerClash {
+                panel,
+                name,
+                other: (*other).clone(),
+            });
+        }
+    }
+    Ok(panel)
+}
+
+/// What [`PanelServer::start`] would refuse, short of binding the port or writing a certificate.
+pub(crate) fn check_panel_config(
+    config: &DitchConfig,
+    base_dir: &Path,
+    mode: OperatingMode,
+) -> Result<(), PanelError> {
+    panel_bind(config, mode)?;
     match &config.panel.tls {
-        Some(tls) => single_cert_acceptor(tls, base_dir)
-            .map(|_| ())
-            .map_err(PanelError::Tls),
-        None if !requested.ip().is_loopback() => Err(PanelError::PlaintextBind { addr: requested }),
-        None => Ok(()),
+        Some(PanelTlsConfig::Custom(pair)) => {
+            tls::custom_pair_loads(base_dir, &pair.cert_path, &pair.key_path)
+                .map_err(PanelError::Tls)
+        }
+        _ => Ok(()),
     }
 }
 
 pub(crate) fn single_cert_acceptor(
-    tls: &PanelTlsConfig,
+    tls: &CertPairConfig,
     base_dir: &Path,
 ) -> Result<TlsAcceptor, String> {
     let key = load_certified_key_from_pem_files(
@@ -276,7 +318,7 @@ pub(crate) fn single_cert_acceptor(
 }
 
 /// Writes the password to an owner-only file rather than the log, which tends to be shipped
-/// elsewhere. Deleting `panel.password_hash` and restarting is how to recover a lost one.
+/// elsewhere. `ditchddos admin reset-password` recovers a lost one.
 async fn ensure_password(context: &PanelContext) -> Result<(), PanelError> {
     let config = context.engine.snapshot();
     if config.panel.password_hash.is_some() {
@@ -305,6 +347,10 @@ async fn ensure_password(context: &PanelContext) -> Result<(), PanelError> {
     updated.panel.password_hash = Some(hash);
     context.engine.save(updated).await?;
 
-    warn!(path = %path.display(), "Generated the panel password; read it from this file");
+    warn!(
+        path = %path.display(),
+        username = %config.panel.admin_username,
+        "Generated the panel password; read it from this file"
+    );
     Ok(())
 }

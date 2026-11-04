@@ -48,8 +48,10 @@ ip_network_table = "0.2"
 libc = "0.2"
 moka = { version = "0.12", features = ["sync"] }
 percent-encoding = "2"
+qrcodegen = "1.8"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log", "bloom"] }
 quinn-proto = { version = "0.11", default-features = false, features = ["rustls-ring"] }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring", "x509-parser"] }
 regex = "1"
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
@@ -71,6 +73,5 @@ x509-parser = { version = "0.18", default-features = false }
 
 [dev-dependencies]
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
-rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring", "x509-parser"] }
 tempfile = "3.12"
 tokio = { version = "1.40", features = ["test-util"] }

@@ -120,15 +120,19 @@ impl L7ServerBuilder {
         drop(cfg);
 
         let challenges = Arc::new(AcmeChallengeStore::new());
-        let acme_manager = Arc::new(
-            AcmeManager::builder(
-                runtime.config_engine.clone(),
-                runtime.layout.clone(),
-                Arc::clone(&registry),
-                Arc::clone(&challenges),
-            )
-            .build(),
+        let acme_builder = AcmeManager::builder(
+            runtime.config_engine.clone(),
+            runtime.layout.clone(),
+            Arc::clone(&registry),
+            Arc::clone(&challenges),
         );
+        let acme_manager = Arc::new(if runtime.mode.runs_panel() {
+            acme_builder
+                .panel_certificates(Arc::clone(&runtime.panel_certs))
+                .build()
+        } else {
+            acme_builder.build()
+        });
 
         Ok(Self::new(runtime.config_engine.clone())
             .ban_sink(Arc::new(runtime.bans.clone()))

@@ -1,9 +1,11 @@
 use anyhow::{Context, Result};
 use clap::Parser;
-use ditchddos_l7::cli::CertCommand;
+use ditchddos_l7::cli::{AdminCommand, CertCommand};
 use ditchddos_l7::config::{ConfigCheck, ConfigEngine, LogFormat, spawn_database_watch};
 use ditchddos_l7::config_check::{check_config, validate_config};
 use ditchddos_l7::layout::DirectoryLayout;
+use ditchddos_l7::panel::PanelCertificates;
+use ditchddos_l7::tls::{AcmeChallengeStore, AcmeManager};
 use ditchddos_l7::{
     BanBackend, CertRegistry, CliArgs, ClusterManager, Command, L7Server, LocalNode, MetricsError,
     MetricsServer, MetricsSources, NodeRefresh, OperatingMode, PanelContext, PanelServer,
@@ -27,6 +29,7 @@ fn main() -> Result<ExitCode> {
         Some(Command::Cert {
             action: CertCommand::Renew { domain },
         }) => Ok(run_cert_renew(&args, domain)),
+        Some(Command::Admin { action }) => Ok(run_admin(&args, action)),
         None => {
             tokio::runtime::Runtime::new()
                 .context("failed to start the async runtime")?
@@ -78,6 +81,138 @@ fn run_check_config(args: &CliArgs) -> ExitCode {
         Err(err) => {
             eprintln!("{}: {err}", path.display());
             ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_admin(args: &CliArgs, action: &AdminCommand) -> ExitCode {
+    use ditchddos_l7::panel::recovery;
+
+    let path = args.config_path();
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let outcome = match action {
+        AdminCommand::ResetPassword {
+            password_file,
+            generate,
+        } => {
+            let password = match (password_file, generate) {
+                (_, true) => recovery::generate_password().ok_or_else(|| "no randomness".into()),
+                (Some(file), false) => std::fs::read_to_string(file)
+                    .map_err(|err| format!("{}: {err}", file.display()))
+                    .map(|text| text.lines().next().unwrap_or_default().to_string()),
+                (None, false) => prompt_new_password(),
+            };
+            password.and_then(|password| {
+                let username = runtime.block_on(recovery::reset_password(&path, &password))?;
+                if *generate {
+                    println!("New password for `{username}`: {password}");
+                } else {
+                    println!("Password changed for `{username}`.");
+                }
+                Ok(())
+            })
+        }
+        AdminCommand::DisableTotp => {
+            runtime
+                .block_on(recovery::disable_totp(&path))
+                .map(|was_on| {
+                    if was_on {
+                        println!("Two-factor sign-in is off and the recovery codes are gone.");
+                    } else {
+                        println!("Two-factor sign-in was already off.");
+                    }
+                })
+        }
+    };
+    match outcome {
+        Ok(()) => {
+            println!(
+                "A running node applies it on reload (SIGHUP), or at once where its \
+                 configuration comes from PostgreSQL."
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{}: {err}", path.display());
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Asks twice on a terminal, with echo off; reads one line otherwise.
+fn prompt_new_password() -> Result<String, String> {
+    use std::io::{BufRead, IsTerminal, Write};
+    let stdin = std::io::stdin();
+    if !stdin.is_terminal() {
+        let mut line = String::new();
+        stdin
+            .lock()
+            .read_line(&mut line)
+            .map_err(|err| err.to_string())?;
+        return Ok(line.trim_end_matches(['\r', '\n']).to_string());
+    }
+    let ask = |prompt: &str| -> Result<String, String> {
+        eprint!("{prompt}");
+        let _ = std::io::stderr().flush();
+        let _echo = EchoOff::new();
+        let mut line = String::new();
+        stdin
+            .lock()
+            .read_line(&mut line)
+            .map_err(|err| err.to_string())?;
+        eprintln!();
+        Ok(line.trim_end_matches(['\r', '\n']).to_string())
+    };
+    let first = ask("New panel password: ")?;
+    if ask("Repeat it: ")? != first {
+        return Err("the passwords differ".to_string());
+    }
+    Ok(first)
+}
+
+struct EchoOff {
+    #[cfg(unix)]
+    saved: Option<libc::termios>,
+}
+
+impl EchoOff {
+    fn new() -> Self {
+        #[cfg(unix)]
+        {
+            // SAFETY: `termios` is plain data that `tcgetattr` fills in for the stdin descriptor.
+            unsafe {
+                let mut saved: libc::termios = std::mem::zeroed();
+                if libc::tcgetattr(libc::STDIN_FILENO, &raw mut saved) != 0 {
+                    return Self { saved: None };
+                }
+                let mut quiet = saved;
+                quiet.c_lflag &= !libc::ECHO;
+                libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &raw const quiet);
+                Self { saved: Some(saved) }
+            }
+        }
+        #[cfg(not(unix))]
+        Self {}
+    }
+}
+
+impl Drop for EchoOff {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(saved) = &self.saved {
+            // SAFETY: restores the settings read in `new` on the same descriptor.
+            unsafe {
+                libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, saved);
+            }
         }
     }
 }
@@ -234,7 +369,11 @@ async fn run(args: CliArgs) -> Result<()> {
                         bans: Some(runtime.bans.clone()),
                     },
                 };
-                Some(start_panel(&runtime, manager.clone(), Some(local)).await?)
+                let certificates = PanelCertificates {
+                    registry: Arc::clone(&runtime.panel_certs),
+                    acme: server.acme_manager().cloned(),
+                };
+                Some(start_panel(&runtime, manager.clone(), Some(local), certificates).await?)
             }
             None => None,
         };
@@ -259,13 +398,39 @@ async fn run(args: CliArgs) -> Result<()> {
     } else {
         info!("Running in --panel-only mode; L7 WAF/Proxy listeners disabled");
         let metrics = start_metrics(&runtime, None, None, manager.clone()).await?;
+        let (acme, acme_stop, acme_task) = panel_only_acme(&runtime);
+        #[cfg(unix)]
+        let control = match ditchddos_l7::control::ControlServer::start(
+            runtime.layout.control_socket(),
+            Arc::clone(&acme),
+        )
+        .await
+        {
+            Ok(control) => Some(control),
+            Err(err) => {
+                error!(%err, "Running without the control socket; `ditchddos cert renew` cannot reach this node");
+                None
+            }
+        };
+        let certificates = PanelCertificates {
+            registry: Arc::clone(&runtime.panel_certs),
+            acme: Some(acme),
+        };
         let panel = match &manager {
-            Some(manager) => Some(start_panel(&runtime, manager.clone(), None).await?),
+            Some(manager) => {
+                Some(start_panel(&runtime, manager.clone(), None, certificates).await?)
+            }
             None => None,
         };
         wait_for_shutdown_signal().await;
         if let Some(panel) = panel {
             panel.shutdown().await;
+        }
+        let _ = acme_stop.send(true);
+        let _ = acme_task.await;
+        #[cfg(unix)]
+        if let Some(control) = control {
+            control.shutdown().await;
         }
         if let Some(metrics) = metrics {
             metrics.shutdown().await;
@@ -302,10 +467,40 @@ async fn start_metrics(
     }
 }
 
+/// Orders only the panel's certificate. Nothing listens on port 80 in this mode, so the manager
+/// binds `listeners.http_bind` for the length of each order.
+fn panel_only_acme(
+    runtime: &RuntimeContext,
+) -> (
+    Arc<AcmeManager>,
+    tokio::sync::watch::Sender<bool>,
+    tokio::task::JoinHandle<()>,
+) {
+    let mut builder = AcmeManager::builder(
+        runtime.config_engine.clone(),
+        runtime.layout.clone(),
+        Arc::default(),
+        Arc::new(AcmeChallengeStore::new()),
+    )
+    .panel_certificates(Arc::clone(&runtime.panel_certs))
+    .panel_only();
+    match runtime.config_engine.load().listeners.http_bind.parse() {
+        Ok(addr) => builder = builder.standalone_http01(addr),
+        Err(err) => {
+            error!(%err, "`listeners.http_bind` is invalid; ACME orders for the panel will fail")
+        }
+    }
+    let acme = Arc::new(builder.build());
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(Arc::clone(&acme).run_renewal_worker(stopped));
+    (acme, stop, task)
+}
+
 async fn start_panel(
     runtime: &RuntimeContext,
     manager: ClusterManager,
     local: Option<LocalNode>,
+    certificates: PanelCertificates,
 ) -> Result<PanelServer> {
     PanelServer::start(PanelContext {
         engine: runtime.config_engine.clone(),
@@ -315,6 +510,7 @@ async fn start_panel(
         mode: runtime.mode,
         local,
         manual_bans: runtime.manual_bans.clone(),
+        certificates,
     })
     .await
     .context("failed to start the management panel")

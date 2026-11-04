@@ -3,6 +3,7 @@ pub mod cert;
 pub mod ja4;
 pub mod policy;
 mod renewal;
+mod responder;
 
 use rustls::crypto::CryptoProvider;
 use std::sync::{Arc, LazyLock};

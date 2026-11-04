@@ -78,6 +78,27 @@ pub enum Command {
         #[command(subcommand)]
         action: CertCommand,
     },
+    /// Recovers the panel's admin account by editing `config.json` directly.
+    Admin {
+        #[command(subcommand)]
+        action: AdminCommand,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum AdminCommand {
+    /// Sets a new panel password, asked for twice on a terminal or read as one line from stdin,
+    /// and signs out every session once the node reloads its configuration.
+    ResetPassword {
+        /// Reads the password from the first line of this file.
+        #[arg(long, conflicts_with = "generate")]
+        password_file: Option<PathBuf>,
+        /// Generates a password and prints it once.
+        #[arg(long)]
+        generate: bool,
+    },
+    /// Turns two-factor sign-in off and discards the recovery codes.
+    DisableTotp,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
@@ -157,6 +178,39 @@ mod tests {
                 .expect("args")
                 .command,
             None
+        );
+    }
+
+    #[test]
+    fn admin_recovery_commands_parse() {
+        let args = CliArgs::try_parse_from(["ditchddos", "admin", "reset-password", "--generate"])
+            .expect("reset");
+        assert_eq!(
+            args.command,
+            Some(Command::Admin {
+                action: AdminCommand::ResetPassword {
+                    password_file: None,
+                    generate: true,
+                }
+            })
+        );
+        assert!(
+            CliArgs::try_parse_from([
+                "ditchddos",
+                "admin",
+                "reset-password",
+                "--generate",
+                "--password-file",
+                "p"
+            ])
+            .is_err()
+        );
+        let args = CliArgs::try_parse_from(["ditchddos", "admin", "disable-totp"]).expect("totp");
+        assert_eq!(
+            args.command,
+            Some(Command::Admin {
+                action: AdminCommand::DisableTotp
+            })
         );
     }
 

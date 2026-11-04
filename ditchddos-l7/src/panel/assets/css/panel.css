@@ -1117,3 +1117,43 @@ input[type="file"]::file-selector-button {
     display: none;
   }
 }
+
+.totp-qr {
+  display: block;
+  width: 12rem;
+  height: 12rem;
+  margin: 0 auto 0.75rem;
+  border-radius: var(--radius);
+}
+
+.totp-secret,
+.recovery-codes {
+  font-family: var(--mono);
+}
+
+.totp-secret {
+  text-align: center;
+  word-spacing: 0.4em;
+  user-select: all;
+}
+
+.recovery-codes {
+  columns: 2;
+  margin: 0.5rem 0 1rem;
+  padding-left: 1.5rem;
+}
+
+.account-facts {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 0.35rem 1rem;
+  margin: 0 0 1rem;
+}
+
+.account-facts dt {
+  color: var(--silt);
+}
+
+.account-facts dd {
+  margin: 0;
+}

@@ -1,4 +1,6 @@
-use super::auth::{MIN_PASSWORD_CHARS, SESSION_COOKIE, hash_password, verify_password};
+use super::auth::{
+    MIN_PASSWORD_CHARS, SESSION_COOKIE, credential, hash_password, same_text, verify_password,
+};
 use super::stats::{LogFilter, MAX_LOG_ROWS, StatsError};
 use super::{INITIAL_PASSWORD_FILE, Panel, assets};
 use crate::cluster::files::atomic_write_private;
@@ -46,7 +48,11 @@ const CONTENT_POLICY: &str = "default-src 'none'; script-src 'self'; style-src '
 
 #[derive(Debug, Deserialize)]
 struct Login {
+    #[serde(default)]
+    username: String,
     password: String,
+    #[serde(default)]
+    code: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -410,7 +416,8 @@ impl Panel {
     }
 
     fn is_signed_in(&self, req: &Request<Incoming>) -> bool {
-        session_token(req).is_some_and(|token| self.sessions.is_valid(token))
+        let bound = credential(&self.context.engine.load().panel);
+        session_token(req).is_some_and(|token| self.sessions.is_valid(token, &bound))
     }
 
     async fn api(&self, req: Request<Incoming>, peer: SocketAddr, route: &str) -> ApiResponse {
@@ -452,6 +459,23 @@ impl Panel {
         match (method, parts) {
             (&Method::POST, ["logout"]) => self.logout(&req),
             (&Method::POST, ["password"]) => reply(self.change_password(req).await),
+            (&Method::GET, ["account"]) => reply(Ok(self.account())),
+            (&Method::PUT, ["account", "username"]) => match json_body(req).await {
+                Ok(change) => reply(self.change_username(change).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::POST, ["account", "totp", "setup"]) => match json_body(req).await {
+                Ok(request) => reply(self.begin_totp(request).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::POST, ["account", "totp", "enable"]) => match json_body(req).await {
+                Ok(request) => reply(self.enable_totp(request).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::POST, ["account", "totp", "disable"]) => match json_body(req).await {
+                Ok(request) => reply(self.disable_totp(request).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
 
             (&Method::GET, ["overview"]) => reply(Ok(self.overview(req.uri()).await)),
             (&Method::GET, ["logs"]) => reply(self.logs(req.uri()).await),
@@ -532,14 +556,16 @@ impl Panel {
 
     fn session(&self, req: &Request<Incoming>) -> serde_json::Value {
         let config = self.context.engine.load();
+        let signed_in = self.is_signed_in(req);
         json!({
-            "signed_in": self.is_signed_in(req),
+            "signed_in": signed_in,
             "node_id": config.node_id,
             "mode": self.context.mode,
+            "username": signed_in.then(|| config.panel.admin_username.clone()),
         })
     }
 
-    async fn verify(&self, password: String) -> Result<bool, Refusal> {
+    pub(super) async fn verify(&self, password: String) -> Result<bool, Refusal> {
         let Some(stored) = self.context.engine.load().panel.password_hash.clone() else {
             return Ok(false);
         };
@@ -568,21 +594,50 @@ impl Panel {
             Ok(login) => login,
             Err(refusal) => return reply(Err::<(), _>(refusal)),
         };
+        // The password is checked whatever the username, so the time taken does not tell them apart.
+        let username_matches = same_text(
+            login.username.trim(),
+            &self.context.engine.load().panel.admin_username,
+        );
         match self.verify(login.password).await {
-            Ok(true) => {}
-            Ok(false) => {
+            Ok(true) if username_matches => {}
+            Ok(_) => {
                 self.throttle.record_failure(client, now);
                 return reply(Err::<(), _>(Refusal::new(
                     StatusCode::UNAUTHORIZED,
-                    "wrong password",
+                    "wrong username or password",
                 )));
             }
             Err(refusal) => return reply(Err::<(), _>(refusal)),
         }
 
+        if self.context.engine.load().panel.totp_secret.is_some() {
+            let Some(code) = login.code.filter(|code| !code.trim().is_empty()) else {
+                return json_response(
+                    StatusCode::UNAUTHORIZED,
+                    &json!({
+                        "error": "enter the code from your authenticator app",
+                        "totp_required": true,
+                    }),
+                );
+            };
+            match self.second_factor(&code).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.throttle.record_failure(client, now);
+                    return json_response(
+                        StatusCode::UNAUTHORIZED,
+                        &json!({ "error": "wrong code", "totp_required": true }),
+                    );
+                }
+                Err(refusal) => return reply(Err::<(), _>(refusal)),
+            }
+        }
+
         self.throttle.clear(client);
-        let ttl = Duration::from_secs(self.context.engine.load().panel.session_ttl_secs.max(60));
-        let Some(token) = self.sessions.create(ttl) else {
+        let config = self.context.engine.load();
+        let ttl = Duration::from_secs(config.panel.session_ttl_secs.max(60));
+        let Some(token) = self.sessions.create(ttl, &credential(&config.panel)) else {
             return reply(Err::<(), _>(Refusal::internal("no randomness available")));
         };
 

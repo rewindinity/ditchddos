@@ -91,10 +91,32 @@ pub(super) fn verify_password(stored: &str, password: &str) -> bool {
 }
 
 /// Only digests are kept, so a memory dump holds no usable cookie. A restart signs everyone out,
-/// which is a fair price for logout taking effect at once.
+/// which is a fair price for logout taking effect at once. Each session is bound to the
+/// credentials it signed in with, so a new username or password, even one set from the console,
+/// ends every session.
 #[derive(Default)]
 pub(super) struct Sessions {
-    expiries: Mutex<HashMap<Vec<u8>, Instant>>,
+    expiries: Mutex<HashMap<Vec<u8>, Session>>,
+}
+
+/// Expiry, and the credential digest it signed in with.
+type Session = (Instant, Vec<u8>);
+
+pub(super) fn credential(panel: &crate::config::PanelConfig) -> Vec<u8> {
+    let mut bound = panel.admin_username.as_bytes().to_vec();
+    bound.push(0);
+    bound.extend_from_slice(
+        panel
+            .password_hash
+            .as_deref()
+            .unwrap_or_default()
+            .as_bytes(),
+    );
+    digest(&SHA256, &bound).as_ref().to_vec()
+}
+
+pub(super) fn same_text(presented: &str, expected: &str) -> bool {
+    crate::cluster::key_matches(expected, presented.as_bytes())
 }
 
 fn token_digest(token: &str) -> Vec<u8> {
@@ -102,29 +124,29 @@ fn token_digest(token: &str) -> Vec<u8> {
 }
 
 impl Sessions {
-    pub(super) fn create(&self, ttl: Duration) -> Option<String> {
+    pub(super) fn create(&self, ttl: Duration, credential: &[u8]) -> Option<String> {
         let token = random_hex(32)?;
         let now = Instant::now();
 
         let mut expiries = self.expiries.lock().expect("session lock");
-        expiries.retain(|_, expiry| *expiry > now);
+        expiries.retain(|_, (expiry, _)| *expiry > now);
         if expiries.len() >= MAX_SESSIONS
             && let Some(oldest) = expiries
                 .iter()
-                .min_by_key(|(_, expiry)| **expiry)
+                .min_by_key(|(_, (expiry, _))| *expiry)
                 .map(|(key, _)| key.clone())
         {
             expiries.remove(&oldest);
         }
-        expiries.insert(token_digest(&token), now + ttl);
+        expiries.insert(token_digest(&token), (now + ttl, credential.to_vec()));
         Some(token)
     }
 
-    pub(super) fn is_valid(&self, token: &str) -> bool {
+    pub(super) fn is_valid(&self, token: &str, credential: &[u8]) -> bool {
         let expiries = self.expiries.lock().expect("session lock");
         expiries
             .get(&token_digest(token))
-            .is_some_and(|expiry| *expiry > Instant::now())
+            .is_some_and(|(expiry, bound)| *expiry > Instant::now() && bound == credential)
     }
 
     pub(super) fn end(&self, token: &str) {
@@ -224,35 +246,58 @@ mod tests {
     #[test]
     fn sessions_last_until_they_are_ended() {
         let sessions = Sessions::default();
-        let token = sessions.create(TTL).expect("token");
+        let token = sessions.create(TTL, b"c").expect("token");
 
-        assert!(sessions.is_valid(&token));
-        assert!(!sessions.is_valid("forged"));
+        assert!(sessions.is_valid(&token, b"c"));
+        assert!(!sessions.is_valid("forged", b"c"));
 
         sessions.end(&token);
-        assert!(!sessions.is_valid(&token));
+        assert!(!sessions.is_valid(&token, b"c"));
+    }
+
+    #[test]
+    fn new_credentials_end_the_sessions_of_the_old_ones() {
+        let sessions = Sessions::default();
+        let mut panel = crate::config::PanelConfig {
+            password_hash: Some("old".to_string()),
+            ..crate::config::PanelConfig::default()
+        };
+        let token = sessions.create(TTL, &credential(&panel)).expect("token");
+        assert!(sessions.is_valid(&token, &credential(&panel)));
+
+        panel.totp_secret = Some("JBSWY3DPEHPK3PXP".to_string());
+        assert!(sessions.is_valid(&token, &credential(&panel)));
+        panel.password_hash = Some("reset from the console".to_string());
+        assert!(!sessions.is_valid(&token, &credential(&panel)));
+    }
+
+    #[test]
+    fn text_comparison_needs_an_exact_match() {
+        assert!(same_text("admin", "admin"));
+        assert!(!same_text("admin", "Admin"));
+        assert!(!same_text("admin", "admin "));
     }
 
     #[test]
     fn expired_sessions_are_refused() {
         let sessions = Sessions::default();
-        let token = sessions.create(Duration::ZERO).expect("token");
+        let token = sessions.create(Duration::ZERO, b"c").expect("token");
 
-        assert!(!sessions.is_valid(&token));
+        assert!(!sessions.is_valid(&token, b"c"));
     }
 
     #[test]
     fn ending_all_sessions_signs_everyone_out() {
         let sessions = Sessions::default();
         let (first, second) = (
-            sessions.create(TTL).expect("first"),
-            sessions.create(TTL).expect("second"),
+            sessions.create(TTL, b"c").expect("first"),
+            sessions.create(TTL, b"c").expect("second"),
         );
 
         sessions.end_all();
 
-        assert!(!sessions.is_valid(&first));
-        assert!(!sessions.is_valid(&second));
+        assert!(!sessions.is_valid(&first, b"c"));
+        assert!(!sessions.is_valid(&second, b"c"));
     }
 
     #[test]
@@ -261,7 +306,7 @@ mod tests {
 
         for offset in 0..(MAX_SESSIONS as u64 * 2) {
             sessions
-                .create(TTL + Duration::from_secs(offset))
+                .create(TTL + Duration::from_secs(offset), b"c")
                 .expect("token");
         }
 

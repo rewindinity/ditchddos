@@ -317,9 +317,24 @@ fn check_config_reports_the_first_error_and_writes_nothing() {
         check_config(&base_dir, &["--waf-only"]).0,
         "a worker runs no panel"
     );
+    assert!(
+        check_config(&base_dir, &["--panel-only"]).0,
+        "a public panel without TLS gets a self-signed certificate"
+    );
+    edit_config(&base_dir, |config| {
+        config["panel"]["tls"] = serde_json::json!({
+            "mode": "custom", "cert_path": "/no/such/panel.pem", "key_path": "/no/such/panel.key"
+        });
+    });
     let (ok, _, stderr) = check_config(&base_dir, &["--panel-only"]);
     assert!(!ok);
-    assert!(stderr.contains("panel.tls"), "{stderr}");
+    assert!(stderr.contains("/no/such/panel.pem"), "{stderr}");
+    edit_config(&base_dir, |config| {
+        config["panel"]
+            .as_object_mut()
+            .expect("panel")
+            .remove("tls");
+    });
 
     edit_config(&base_dir, |config| {
         config["listeners"]["panel_bind"] = serde_json::json!("127.0.0.1:8998");

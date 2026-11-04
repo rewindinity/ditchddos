@@ -1,14 +1,16 @@
 use crate::cli::OperatingMode;
 use crate::cluster::check_cluster_config;
-use crate::config::{DitchConfig, MAX_RENEW_BEFORE_DAYS, TlsCertConfig};
+use crate::config::{
+    DitchConfig, MAX_RENEW_BEFORE_DAYS, PanelTlsConfig, TlsCertConfig, normalize_domain,
+};
 use crate::edge::Edge;
 use crate::layout::DirectoryLayout;
 use crate::metrics::{MetricsError, check_metrics_config, has_usable_token};
-use crate::panel::check_panel_config;
+use crate::panel::{check_panel_config, validate_panel_secrets};
 use crate::postgres_tls::PostgresUrl;
-use crate::tls::CertRegistry;
+use crate::tls::{CertRegistry, is_valid_dns_domain_or_wildcard};
 use crate::waf::WafEngine;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 /// What every node checks before taking a configuration from anywhere: the panel, a cluster push,
 /// a `ditch_configs` row, or `config.json` itself. It reads no files, because a pushed
@@ -18,6 +20,7 @@ pub fn validate_config(config: &DitchConfig) -> Result<(), String> {
     Edge::validate(config).map_err(|err| err.to_string())?;
     check_renewal_windows(config)?;
     crate::config::validate_notifications(&config.notifications)?;
+    check_panel(config)?;
 
     let listeners = &config.listeners;
     for (name, address) in [
@@ -49,6 +52,73 @@ pub fn validate_config(config: &DitchConfig) -> Result<(), String> {
     ] {
         if let Some(url) = url.filter(|url| !url.trim().is_empty()) {
             PostgresUrl::parse(url).map_err(|err| format!("{name}: {err}"))?;
+        }
+    }
+    Ok(())
+}
+
+const MAX_USERNAME_CHARS: usize = 64;
+
+fn check_panel(config: &DitchConfig) -> Result<(), String> {
+    let panel = &config.panel;
+    let username = &panel.admin_username;
+    if username.is_empty()
+        || username.chars().count() > MAX_USERNAME_CHARS
+        || username
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err(format!(
+            "panel.admin_username must be 1 to {MAX_USERNAME_CHARS} characters without spaces"
+        ));
+    }
+    validate_panel_secrets(panel)?;
+
+    let host = panel
+        .host
+        .as_deref()
+        .map(str::trim)
+        .filter(|host| !host.is_empty());
+    let host_ip = host.and_then(|host| host.parse::<IpAddr>().ok());
+    if let Some(host) = host
+        && host_ip.is_none()
+        && (!is_valid_dns_domain_or_wildcard(host) || host.starts_with("*."))
+    {
+        return Err(format!(
+            "panel.host `{host}` is neither a domain name nor an IP address"
+        ));
+    }
+    if let Some(PanelTlsConfig::Acme { domain }) = &panel.tls {
+        let domain = normalize_domain(domain);
+        if domain.parse::<IpAddr>().is_ok()
+            || domain.starts_with("*.")
+            || !is_valid_dns_domain_or_wildcard(&domain)
+        {
+            return Err(format!(
+                "panel.tls.domain `{domain}` must be a domain name; an IP-addressed panel takes                  `self_signed` or `custom`"
+            ));
+        }
+        if host_ip.is_some() {
+            return Err(
+                "panel.host is an IP address, which takes `self_signed` or `custom` panel TLS"
+                    .to_string(),
+            );
+        }
+        if let Some(host) = host
+            && normalize_domain(host) != domain
+        {
+            return Err(format!(
+                "panel.host `{host}` differs from panel.tls.domain `{domain}`"
+            ));
+        }
+        if config
+            .domains
+            .iter()
+            .any(|protected| normalize_domain(&protected.domain) == domain)
+        {
+            return Err(format!(
+                "panel.tls.domain `{domain}` is also a protected domain; give the panel a name of                  its own"
+            ));
         }
     }
     Ok(())
@@ -91,7 +161,7 @@ pub fn check_config(
         CertRegistry::from_config_and_layout(config, layout).map_err(|err| err.to_string())?;
     }
     if mode.runs_panel() {
-        check_panel_config(config, layout.base_dir()).map_err(|err| err.to_string())?;
+        check_panel_config(config, layout.base_dir(), mode).map_err(|err| err.to_string())?;
     }
     check_cluster_config(config, layout.base_dir(), mode).map_err(|err| err.to_string())?;
     check_metrics_config(config, layout.base_dir()).map_err(|err| err.to_string())?;
@@ -116,7 +186,7 @@ pub fn check_config(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{DomainConfig, PanelTlsConfig, PathMatchType};
+    use crate::config::{CertPairConfig, DomainConfig, PathMatchType};
     use tempfile::TempDir;
 
     fn layout() -> (TempDir, DirectoryLayout) {
@@ -156,6 +226,63 @@ mod tests {
         ] {
             assert_eq!(check_config(&config, &layout, mode), Ok(()), "{mode:?}");
         }
+    }
+
+    #[test]
+    fn panel_settings_are_checked() {
+        fn acme(domain: &str) -> Option<PanelTlsConfig> {
+            Some(PanelTlsConfig::Acme {
+                domain: domain.to_string(),
+            })
+        }
+        type Case = (fn(&mut DitchConfig), &'static str);
+        let cases: [Case; 7] = [
+            (
+                |config| config.panel.admin_username = "two words".into(),
+                "admin_username",
+            ),
+            (
+                |config| config.panel.totp_secret = Some("short".into()),
+                "totp_secret",
+            ),
+            (
+                |config| config.panel.host = Some("not a host!".into()),
+                "panel.host",
+            ),
+            (
+                |config| config.panel.tls = acme("192.0.2.1"),
+                "IP-addressed",
+            ),
+            (
+                |config| {
+                    config.panel.host = Some("192.0.2.1".into());
+                    config.panel.tls = acme("panel.example.com");
+                },
+                "IP address",
+            ),
+            (
+                |config| {
+                    config.panel.host = Some("other.example.com".into());
+                    config.panel.tls = acme("panel.example.com");
+                },
+                "differs",
+            ),
+            (
+                |config| config.panel.tls = acme("example.com"),
+                "protected domain",
+            ),
+        ];
+        for (change, needle) in cases {
+            let mut config = with_domain(|_| {});
+            change(&mut config);
+            let err = validate_config(&config).expect_err(needle);
+            assert!(err.contains(needle), "{needle}: {err}");
+        }
+
+        let mut config = with_domain(|_| {});
+        config.panel.host = Some("Panel.Example.com".into());
+        config.panel.tls = acme("panel.example.com");
+        assert_eq!(validate_config(&config), Ok(()));
     }
 
     #[test]
@@ -253,10 +380,12 @@ mod tests {
         let mut public_panel = with_domain(|_| {});
         public_panel.listeners.panel_bind = "0.0.0.0:8998".to_string();
         let mut missing_panel_cert = public_panel.clone();
-        missing_panel_cert.panel.tls = Some(PanelTlsConfig {
+        missing_panel_cert.panel.tls = Some(PanelTlsConfig::Custom(CertPairConfig {
             cert_path: "panel.pem".into(),
             key_path: "panel.key".into(),
-        });
+        }));
+        let mut clashing_panel = with_domain(|_| {});
+        clashing_panel.listeners.panel_bind = "127.0.0.1:443".to_string();
         let mut public_worker = with_domain(|_| {});
         public_worker.cluster.api_bind = "0.0.0.0:9443".to_string();
         let mut public_metrics = with_domain(|_| {});
@@ -267,7 +396,7 @@ mod tests {
 
         for (config, mode, needle) in [
             (&missing_cert, OperatingMode::WafOnly, "nope.pem"),
-            (&public_panel, OperatingMode::PanelOnly, "panel.tls"),
+            (&clashing_panel, OperatingMode::All, "listeners.https_bind"),
             (&missing_panel_cert, OperatingMode::All, "panel"),
             (&public_worker, OperatingMode::WafOnly, "cluster.tls"),
             (&public_metrics, OperatingMode::WafOnly, "metrics.tls"),
@@ -290,8 +419,14 @@ mod tests {
         std::fs::remove_file(layout.bans_file()).expect("remove");
 
         assert_eq!(
-            check_config(&public_panel, &layout, OperatingMode::WafOnly),
-            Ok(())
+            check_config(&public_panel, &layout, OperatingMode::PanelOnly),
+            Ok(()),
+            "a public panel without TLS gets a self-signed certificate"
+        );
+        assert_eq!(
+            check_config(&clashing_panel, &layout, OperatingMode::PanelOnly),
+            Ok(()),
+            "no L7 listener runs beside a panel-only node"
         );
         assert_eq!(
             check_config(&public_worker, &layout, OperatingMode::All),

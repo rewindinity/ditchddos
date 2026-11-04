@@ -117,6 +117,7 @@ impl Rig {
             mode: OperatingMode::PanelOnly,
             local: None,
             manual_bans: ditchddos_l7::bans::ManualBans::in_memory(),
+            certificates: Default::default(),
         })
         .await
         .expect("panel");
@@ -124,7 +125,7 @@ impl Rig {
 
         let password =
             fs::read_to_string(tmp.path().join("panel-initial-password")).expect("password");
-        let login = json!({ "password": password.trim() })
+        let login = json!({ "username": "admin", "password": password.trim() })
             .to_string()
             .into_bytes();
         let (status, cookie, _) = call(addr, Method::POST, "/api/login", "", login).await;
