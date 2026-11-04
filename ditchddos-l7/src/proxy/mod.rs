@@ -5,6 +5,7 @@ pub mod websocket;
 
 use crate::config::{DomainLimits, DomainMode, ProxyConfig};
 use crate::error_pages::{RayId, mark_rejected};
+use crate::metrics::{BackendErrorKind, metrics};
 use crate::server::handler::{
     ReqBody, RequestHandler, RespBody, empty_response_body, guard_body, plain_status_response,
 };
@@ -28,7 +29,7 @@ use std::borrow::Cow;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 use tracing::debug;
 use websocket::{WsConnectionTracker, handle_websocket_upgrade, is_websocket_upgrade};
@@ -214,14 +215,16 @@ impl ReverseProxy {
             }
         };
 
-        let group = match self.upstreams.group(&domain_cfg.domain, proxy_cfg) {
+        let domain = domain_cfg.domain.as_str();
+        let group = match self.upstreams.group(domain, proxy_cfg) {
             Ok(group) => group,
-            Err(err) => return map_proxy_error_response(&err),
+            Err(err) => return backend_failed(domain, &err),
         };
         self.upstreams
             .check_health(&group, &self.pool, ctx.host(), &domain_cfg.limits);
         let client_ip = ctx.client_ip();
         let Some(first) = group.pick(client_ip, None) else {
+            metrics().backend_error(domain, BackendErrorKind::Unavailable);
             return bad_gateway_response();
         };
 
@@ -302,13 +305,14 @@ impl ReverseProxy {
 
         // Nothing has reached a backend that failed to connect, so an idempotent request moves on.
         let may_fail_over = matches!(parts.method, Method::GET | Method::HEAD | Method::OPTIONS);
+        let started = Instant::now();
         let mut member = first;
         let mut failed_over = false;
         let (mut conn, was_reused) = loop {
             let target = &group.member(member).target;
             parts.uri = match target.build_origin_form_uri(&client_uri) {
                 Ok(uri) => uri,
-                Err(err) => return map_proxy_error_response(&err),
+                Err(err) => return backend_failed(domain, &err),
             };
             match self
                 .pool
@@ -318,6 +322,7 @@ impl ReverseProxy {
                 Ok(pair) => break pair,
                 Err(err) => {
                     group.report(member, false);
+                    metrics().backend_error(domain, BackendErrorKind::of(&err));
                     if may_fail_over
                         && !failed_over
                         && let Some(next) = group.pick(client_ip, Some(member))
@@ -386,10 +391,15 @@ impl ReverseProxy {
             }
             Err(SendOutcomeError::Proxy(err)) => {
                 group.report(member, false);
-                return map_proxy_error_response(&err);
+                return backend_failed(domain, &err);
             }
         };
-        group.report(member, !upstream_resp.status().is_server_error());
+        metrics().observe_backend(domain, started.elapsed());
+        let healthy = !upstream_resp.status().is_server_error();
+        if !healthy {
+            metrics().backend_error(domain, BackendErrorKind::ServerError);
+        }
+        group.report(member, healthy);
 
         if let Some(sig) = &abort_signal
             && let Some(reason) = sig.reason()
@@ -729,6 +739,11 @@ fn bad_gateway_response() -> Response<RespBody> {
         plain_status_response(StatusCode::BAD_GATEWAY, "Bad Gateway\n"),
         RayId::generate(),
     )
+}
+
+fn backend_failed(domain: &str, err: &ProxyError) -> Response<RespBody> {
+    metrics().backend_error(domain, BackendErrorKind::of(err));
+    map_proxy_error_response(err)
 }
 
 pub(crate) fn map_proxy_error_response(err: &ProxyError) -> Response<RespBody> {

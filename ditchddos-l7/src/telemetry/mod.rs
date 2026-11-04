@@ -100,10 +100,14 @@ impl Telemetry {
 
     fn send(&self, event: TelemetryEvent) {
         let sender = self.shared.sender.load();
-        if let Some(sender) = sender.as_ref()
-            && sender.try_send(event).is_err()
-        {
+        let Some(sender) = sender.as_ref() else {
+            return;
+        };
+        if let Err(err) = sender.try_send(event) {
             add_lost(&self.shared.lost, 1);
+            if matches!(err, mpsc::error::TrySendError::Full(_)) {
+                crate::metrics::metrics().telemetry_dropped();
+            }
         }
     }
 

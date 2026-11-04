@@ -60,6 +60,13 @@ impl PageRequest {
         })
     }
 
+    pub(crate) fn domain_name(&self) -> &str {
+        self.config
+            .domains
+            .get(self.domain_index)
+            .map_or("", |domain| domain.domain.as_str())
+    }
+
     const fn is_http1(&self) -> bool {
         matches!(self.version, Version::HTTP_10 | Version::HTTP_11)
     }

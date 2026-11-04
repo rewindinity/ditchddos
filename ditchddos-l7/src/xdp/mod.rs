@@ -94,6 +94,17 @@ impl BanTable {
         }
     }
 
+    fn live_bans_by_preset(&self) -> [(BanPreset, u64); 3] {
+        let now = Instant::now();
+        let mut counts = BanPreset::ALL.map(|preset| (preset, 0));
+        for ban in self.inner.entries.iter().filter(|ban| ban.expires_at > now) {
+            if let Some((_, count)) = counts.iter_mut().find(|(p, _)| *p == ban.preset) {
+                *count += 1;
+            }
+        }
+        counts
+    }
+
     fn sweep(&self, now: Instant) {
         self.inner.entries.retain(|_, ban| ban.expires_at > now);
     }
@@ -201,6 +212,16 @@ impl BanBackend {
         match self {
             Self::Memory(table) => table,
             Self::Xdp(maps) => maps.as_ref(),
+        }
+    }
+}
+
+impl BanBackend {
+    #[must_use]
+    pub fn live_bans_by_preset(&self) -> [(BanPreset, u64); 3] {
+        match self {
+            Self::Memory(table) => table.live_bans_by_preset(),
+            Self::Xdp(maps) => maps.live_bans_by_preset(),
         }
     }
 }

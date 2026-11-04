@@ -2,6 +2,7 @@ pub mod cache;
 pub mod gzip;
 
 use crate::config::{DomainMode, normalize_domain};
+use crate::metrics::metrics;
 use crate::proxy::{ReverseProxy, strip_hop_by_hop_headers};
 use crate::server::handler::{
     ReqBody, RespBody, empty_response_body, full_response_body, plain_status_response,
@@ -85,7 +86,11 @@ pub(crate) async fn execute_optimized_request(
         )
         .await
     {
+        metrics().cache_lookup(&domain_cfg.domain, true);
         return hit_resp;
+    }
+    if cache_eligible {
+        metrics().cache_lookup(&domain_cfg.domain, false);
     }
 
     let req_headers_for_cache = if cache_eligible && method == Method::GET {

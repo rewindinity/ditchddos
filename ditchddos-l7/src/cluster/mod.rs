@@ -15,6 +15,7 @@ pub(crate) use wire::sha256_hex;
 pub use wire::{
     ConfigReply, FileDigest, FlushReply, NodeState, UnbanReply, config_fingerprint, shared_config,
 };
+pub(crate) use worker::key_matches;
 pub use worker::{NodeRefresh, WorkerApi, WorkerApiContext};
 
 #[derive(Debug, Error)]

@@ -62,6 +62,8 @@ pub struct DitchConfig {
     pub telemetry: TelemetryConfig,
     pub cluster: ClusterConfig,
     pub panel: PanelConfig,
+    pub metrics: MetricsConfig,
+    pub logging: LoggingConfig,
     pub xdp: XdpConfig,
     /// Added to the built-in JA4 list for every domain, so new tool versions need no release.
     pub ja4_tool_fingerprints: Vec<String>,
@@ -92,6 +94,8 @@ impl DitchConfig {
             node_id: local.node_id.clone(),
             cluster: local.cluster.clone(),
             panel: local.panel.clone(),
+            metrics: local.metrics.clone(),
+            logging: local.logging,
             listeners: ListenerConfig {
                 http_bind: local.listeners.http_bind.clone(),
                 https_bind: local.listeners.https_bind.clone(),
@@ -138,6 +142,8 @@ impl Default for DitchConfig {
             telemetry: TelemetryConfig::default(),
             cluster: ClusterConfig::default(),
             panel: PanelConfig::default(),
+            metrics: MetricsConfig::default(),
+            logging: LoggingConfig::default(),
             xdp: XdpConfig::default(),
             ja4_tool_fingerprints: Vec::new(),
             domains: Vec::new(),
@@ -942,6 +948,45 @@ pub struct PanelTlsConfig {
     pub key_path: PathBuf,
 }
 
+pub const MIN_METRICS_TOKEN_BYTES: usize = 16;
+
+/// Prometheus endpoint at `/metrics`. Anything but a loopback `bind` requires `tls`, which takes
+/// the same form as `panel.tls`. Read at startup, except for the token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MetricsConfig {
+    pub enabled: bool,
+    pub bind: String,
+    pub bearer_token: Option<String>,
+    pub tls: Option<PanelTlsConfig>,
+}
+
+impl Default for MetricsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            bind: "127.0.0.1:9100".to_string(),
+            bearer_token: None,
+            tls: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum LogFormat {
+    #[default]
+    Text,
+    Json,
+}
+
+/// Read at startup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct LoggingConfig {
+    pub format: LogFormat,
+}
+
 pub const MIN_CLUSTER_API_KEY_BYTES: usize = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1142,6 +1187,13 @@ mod tests {
                 password_hash: Some("worker-hash".to_string()),
                 ..PanelConfig::default()
             },
+            metrics: MetricsConfig {
+                bind: "127.0.0.1:9200".to_string(),
+                ..MetricsConfig::default()
+            },
+            logging: LoggingConfig {
+                format: LogFormat::Json,
+            },
             xdp: XdpConfig {
                 bpf_pin_dir: PathBuf::from("/custom/bpf"),
                 ..XdpConfig::default()
@@ -1179,6 +1231,8 @@ mod tests {
         assert_eq!(merged.database_config_url, local.database_config_url);
         assert_eq!(merged.cluster, local.cluster);
         assert_eq!(merged.panel, local.panel);
+        assert_eq!(merged.metrics, local.metrics);
+        assert_eq!(merged.logging, local.logging);
         assert_eq!(merged.listeners.http_bind, "10.0.0.1:80");
         assert_eq!(merged.xdp.bpf_pin_dir, PathBuf::from("/custom/bpf"));
 
@@ -1199,6 +1253,10 @@ mod tests {
                 password_hash: Some("panel-hash".to_string()),
                 ..PanelConfig::default()
             },
+            metrics: MetricsConfig {
+                bearer_token: Some("panel-metrics-token".to_string()),
+                ..MetricsConfig::default()
+            },
             ..DitchConfig::default()
         };
 
@@ -1208,6 +1266,7 @@ mod tests {
         assert!(!json.contains("user:password"));
         assert!(!json.contains("panel-key"));
         assert!(!json.contains("panel-hash"));
+        assert!(!json.contains("panel-metrics-token"));
     }
 
     #[test]
@@ -1223,6 +1282,22 @@ mod tests {
                 format!("\"{}\"", action.as_str())
             );
         }
+    }
+
+    #[test]
+    fn metrics_and_logging_default_to_loopback_and_text() {
+        let config: DitchConfig = serde_json::from_str("{}").expect("empty config");
+
+        assert!(config.metrics.enabled);
+        assert_eq!(config.metrics.bind, "127.0.0.1:9100");
+        assert_eq!(config.logging.format, LogFormat::Text);
+
+        let json: DitchConfig =
+            serde_json::from_str(r#"{ "logging": { "format": "json" } }"#).expect("json logs");
+        assert_eq!(json.logging.format, LogFormat::Json);
+        assert!(
+            serde_json::from_str::<DitchConfig>(r#"{ "logging": { "format": "xml" } }"#).is_err()
+        );
     }
 
     #[test]

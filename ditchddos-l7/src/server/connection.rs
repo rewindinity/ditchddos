@@ -1,6 +1,7 @@
 use super::handler::{RespBody, guard_body};
 use super::limits::ConnectionSlot;
 use crate::config::{Http1Limits, Http2Limits};
+use crate::metrics::{OpenConnection, Protocol, metrics};
 use http::Response;
 use std::io;
 use std::net::SocketAddr;
@@ -191,6 +192,7 @@ pub(crate) struct ConnIo<IO> {
     activity: Arc<Activity>,
     scan: Scan,
     budget: FrameBudget,
+    open: OpenConnection,
     _slot: ConnectionSlot,
 }
 
@@ -205,9 +207,15 @@ impl<IO> ConnIo<IO> {
         limits: &Http2Limits,
         slot: ConnectionSlot,
     ) -> Self {
+        let protocol = if activity.http2.load(Ordering::Acquire) {
+            Protocol::Http2
+        } else {
+            Protocol::Http1
+        };
         Self {
             inner,
             peer,
+            open: metrics().open_connection(protocol),
             activity,
             scan: if may_be_http2 {
                 Scan::Preface(0)
@@ -234,6 +242,7 @@ impl<IO> ConnIo<IO> {
                     if *matched == H2_PREFACE.len() {
                         self.scan = Scan::Header([0; FRAME_HEADER_LEN], 0);
                         self.activity.set_http2();
+                        self.open.switch_to(Protocol::Http2);
                     }
                 }
                 Scan::Header(header, have) => {

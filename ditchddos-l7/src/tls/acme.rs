@@ -449,6 +449,18 @@ impl AcmeManager {
         domain: &str,
         cfg: &DitchConfig,
     ) -> Result<RegisteredCert, AcmeError> {
+        let ordered = self.order_certificate(domain, cfg).await;
+        if cfg.find_domain(domain).is_some() {
+            crate::metrics::metrics().acme_attempt(domain, ordered.is_ok());
+        }
+        ordered
+    }
+
+    async fn order_certificate(
+        &self,
+        domain: &str,
+        cfg: &DitchConfig,
+    ) -> Result<RegisteredCert, AcmeError> {
         if domain.starts_with("*.") {
             return Err(AcmeError::WildcardUnsupportedForHttp01 {
                 domain: domain.to_string(),

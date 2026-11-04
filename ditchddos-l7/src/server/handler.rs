@@ -5,6 +5,7 @@ use crate::config::{
 };
 use crate::error_pages::{ErrorPages, PageRequest, is_rejection};
 use crate::ipset::IpSetManager;
+use crate::metrics::metrics;
 use crate::optimization::{ResponseCache, execute_optimized_request};
 use crate::proxy::body_limit::{ContentLengthVerdict, inspect_content_length};
 use crate::proxy::{ReverseProxy, is_ws_upgrade_request};
@@ -24,6 +25,7 @@ use http_body_util::{BodyExt, Empty, Full};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 
 const UPTIME_RULE_ID: &str = "uptime-monitor";
@@ -256,6 +258,7 @@ impl RequestHandler for DefaultL7Handler {
                 return plain_status_response(StatusCode::NOT_FOUND, "Domain not configured\n");
             };
 
+            let started = Instant::now();
             let probe = self.telemetry.begin(&req, &ctx);
             let req = match &probe {
                 Some(probe) => probe.meter_request(req),
@@ -264,6 +267,11 @@ impl RequestHandler for DefaultL7Handler {
 
             let (response, decision) = self.route(req, ctx).await;
             let response = self.error_pages.apply(response, &page_request);
+            record_request(
+                page_request.domain_name(),
+                decision.as_ref(),
+                Some(started.elapsed()),
+            );
 
             match probe {
                 Some(probe) => probe.finish(response, decision),
@@ -279,15 +287,29 @@ impl RequestHandler for DefaultL7Handler {
         rule_id: &'static str,
         response: Response<RespBody>,
     ) -> Response<RespBody> {
-        let Some(probe) = self.telemetry.begin(req, ctx) else {
-            return response;
-        };
-        let status = response.status();
-        probe.finish(
-            response,
-            Some(WafDecision::new(rule_id, WafVerdict::Drop { status })),
-        )
+        let decision = WafDecision::new(
+            rule_id,
+            WafVerdict::Drop {
+                status: response.status(),
+            },
+        );
+        if let Some(domain) = ctx.domain() {
+            record_request(&domain.domain, Some(&decision), None);
+        }
+        match self.telemetry.begin(req, ctx) {
+            Some(probe) => probe.finish(response, Some(decision)),
+            None => response,
+        }
     }
+}
+
+/// Refusals answered before routing leave the latency histogram out, as they never waited on
+/// anything.
+fn record_request(domain: &str, decision: Option<&WafDecision>, elapsed: Option<Duration>) {
+    let (action, rule) = decision.map_or((crate::config::WafAction::Pass, None), |decision| {
+        (decision.verdict.action(), Some(decision.rule_id.as_ref()))
+    });
+    metrics().record_request(domain, action, rule, elapsed);
 }
 
 impl DefaultL7Handler {

@@ -1,0 +1,508 @@
+use super::{Exposition, metrics};
+use crate::cluster::{ClusterManager, key_matches};
+use crate::config::{ConfigEngine, DitchConfig, MIN_METRICS_TOKEN_BYTES, normalize_domain};
+use crate::panel::single_cert_acceptor;
+use crate::server::admin::{AdminLimits, ApiResponse, run_admin_listener};
+use crate::tls::{CertRegistry, CertSource};
+use crate::waf::BanLookup;
+use crate::xdp::{
+    BanBackend, PRESET_ANTI_AMP, PRESET_BYTE_RATE, PRESET_DITCHDDOS, PRESET_FRAGMENT,
+    PRESET_GEOBLOCK, PRESET_ICMP, PRESET_L4_ANOMALY, PRESET_MALICIOUS, PRESET_MANUAL,
+    PRESET_QUIC_ANOMALY, PRESET_RATELIMIT, PRESET_SYNFLOOD, PRESET_TLS_ANOMALY, STAT_MALFORMED,
+    STAT_NON_IP, STAT_PASSED, STAT_WHITELISTED,
+};
+use bytes::Bytes;
+use http::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue, WWW_AUTHENTICATE};
+use http::{Method, Request, Response, StatusCode};
+use http_body_util::Full;
+use hyper::body::Incoming;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use thiserror::Error;
+use tokio::net::TcpListener;
+use tokio::sync::{Mutex, watch};
+use tokio::task::JoinHandle;
+use tokio_rustls::TlsAcceptor;
+use tracing::{info, warn};
+
+const MAX_CONNECTIONS: usize = 16;
+const METRICS_PATH: &str = "/metrics";
+const TEXT_FORMAT: &str = "text/plain; version=0.0.4; charset=utf-8";
+
+/// Names match `ditchddos-xdp status`.
+const XDP_PASSED_SLOTS: [(u32, &str); 3] = [
+    (STAT_PASSED, "passed"),
+    (STAT_WHITELISTED, "whitelisted"),
+    (STAT_NON_IP, "non_ip"),
+];
+const XDP_DROP_SLOTS: [(u8, &str); 14] = [
+    (STAT_MALFORMED as u8, "malformed"),
+    (PRESET_DITCHDDOS, "ditchddos"),
+    (PRESET_RATELIMIT, "ratelimit"),
+    (PRESET_MANUAL, "manual"),
+    (PRESET_GEOBLOCK, "geoblock"),
+    (PRESET_MALICIOUS, "malicious"),
+    (PRESET_ANTI_AMP, "anti_amp"),
+    (PRESET_TLS_ANOMALY, "tls_anomaly"),
+    (PRESET_QUIC_ANOMALY, "quic_anomaly"),
+    (PRESET_SYNFLOOD, "synflood"),
+    (PRESET_ICMP, "icmp"),
+    (PRESET_FRAGMENT, "fragment"),
+    (PRESET_L4_ANOMALY, "l4_anomaly"),
+    (PRESET_BYTE_RATE, "byte_rate"),
+];
+
+#[derive(Debug, Error)]
+pub enum MetricsError {
+    #[error("invalid `metrics.bind` address `{address}`: {source}")]
+    InvalidBindAddress {
+        address: String,
+        #[source]
+        source: std::net::AddrParseError,
+    },
+
+    #[error("refusing plaintext metrics on non-loopback `{addr}`: set `metrics.tls`")]
+    PlaintextBind { addr: SocketAddr },
+
+    #[error("`metrics.bearer_token` must be at least {MIN_METRICS_TOKEN_BYTES} bytes")]
+    WeakToken,
+
+    #[error("failed to bind the metrics endpoint on `{addr}`: {source}")]
+    Bind {
+        addr: SocketAddr,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("metrics TLS is unusable: {0}")]
+    Tls(String),
+}
+
+/// Each is shown when present: a `--panel-only` node has no certificates or bans of its own, and
+/// only a panel has workers.
+#[derive(Clone)]
+pub struct MetricsSources {
+    pub engine: ConfigEngine,
+    pub base_dir: PathBuf,
+    pub bans: Option<BanBackend>,
+    pub certs: Option<Arc<CertRegistry>>,
+    pub cluster: Option<ClusterManager>,
+}
+
+pub struct MetricsServer {
+    addr: SocketAddr,
+    shutdown: watch::Sender<bool>,
+    task: JoinHandle<()>,
+}
+
+impl MetricsServer {
+    /// `None` while `metrics.enabled` is off.
+    pub async fn start(sources: MetricsSources) -> Result<Option<Self>, MetricsError> {
+        let config = sources.engine.snapshot();
+        if !config.metrics.enabled {
+            return Ok(None);
+        }
+        let (requested, acceptor) = listener_settings(&config, &sources.base_dir)?;
+
+        let listener = TcpListener::bind(requested)
+            .await
+            .map_err(|source| MetricsError::Bind {
+                addr: requested,
+                source,
+            })?;
+        let addr = listener.local_addr().map_err(|source| MetricsError::Bind {
+            addr: requested,
+            source,
+        })?;
+
+        let scraper = Arc::new(Scraper {
+            sources,
+            scraping: Mutex::new(()),
+        });
+        let (shutdown, shutdown_rx) = watch::channel(false);
+        let limits = AdminLimits {
+            max_connections: MAX_CONNECTIONS,
+            keep_alive: true,
+        };
+        let task = tokio::spawn(run_admin_listener(
+            listener,
+            acceptor,
+            limits,
+            shutdown_rx,
+            move |req, _peer| {
+                let scraper = Arc::clone(&scraper);
+                async move { scraper.handle(req).await }
+            },
+        ));
+
+        info!(%addr, "Metrics endpoint listening");
+        Ok(Some(Self {
+            addr,
+            shutdown,
+            task,
+        }))
+    }
+
+    #[must_use]
+    pub const fn local_addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub async fn shutdown(self) {
+        let _ = self.shutdown.send(true);
+        let _ = self.task.await;
+    }
+}
+
+fn listener_settings(
+    config: &DitchConfig,
+    base_dir: &Path,
+) -> Result<(SocketAddr, Option<TlsAcceptor>), MetricsError> {
+    let settings = &config.metrics;
+    let requested: SocketAddr =
+        settings
+            .bind
+            .parse()
+            .map_err(|source| MetricsError::InvalidBindAddress {
+                address: settings.bind.clone(),
+                source,
+            })?;
+    if !has_usable_token(config) {
+        return Err(MetricsError::WeakToken);
+    }
+    let acceptor = match &settings.tls {
+        Some(tls) => Some(single_cert_acceptor(tls, base_dir).map_err(MetricsError::Tls)?),
+        None if !requested.ip().is_loopback() => {
+            return Err(MetricsError::PlaintextBind { addr: requested });
+        }
+        None => None,
+    };
+    Ok((requested, acceptor))
+}
+
+pub(crate) fn has_usable_token(config: &DitchConfig) -> bool {
+    config
+        .metrics
+        .bearer_token
+        .as_ref()
+        .is_none_or(|token| token.len() >= MIN_METRICS_TOKEN_BYTES)
+}
+
+/// What [`MetricsServer::start`] would refuse, short of binding the port.
+pub(crate) fn check_metrics_config(
+    config: &DitchConfig,
+    base_dir: &Path,
+) -> Result<(), MetricsError> {
+    if !config.metrics.enabled {
+        return Ok(());
+    }
+    listener_settings(config, base_dir).map(|_| ())
+}
+
+struct Scraper {
+    sources: MetricsSources,
+    /// Walking the ban maps costs a syscall per entry, so scrapes take turns.
+    scraping: Mutex<()>,
+}
+
+impl Scraper {
+    async fn handle(&self, req: Request<Incoming>) -> ApiResponse {
+        if req.uri().path() != METRICS_PATH {
+            return text(StatusCode::NOT_FOUND, "Not Found\n");
+        }
+        if req.method() != Method::GET {
+            return text(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed\n");
+        }
+
+        let config = self.sources.engine.snapshot();
+        if let Some(expected) = config.metrics.bearer_token.as_deref() {
+            let presented = req
+                .headers()
+                .get(AUTHORIZATION)
+                .and_then(|value| value.as_bytes().strip_prefix(b"Bearer "));
+            if !presented.is_some_and(|presented| key_matches(expected, presented)) {
+                let mut refused = text(StatusCode::UNAUTHORIZED, "Unauthorized\n");
+                refused
+                    .headers_mut()
+                    .insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+                return refused;
+            }
+        }
+
+        let _turn = self.scraping.lock().await;
+        let sources = self.sources.clone();
+        match tokio::task::spawn_blocking(move || render(&sources, &config)).await {
+            Ok(body) => {
+                let mut response = Response::new(Full::new(Bytes::from(body)));
+                response
+                    .headers_mut()
+                    .insert(CONTENT_TYPE, HeaderValue::from_static(TEXT_FORMAT));
+                response
+            }
+            Err(err) => {
+                warn!(%err, "Rendering the metrics failed");
+                text(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error\n")
+            }
+        }
+    }
+}
+
+fn text(status: StatusCode, body: &'static str) -> ApiResponse {
+    let mut response = Response::new(Full::new(Bytes::from_static(body.as_bytes())));
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    response
+}
+
+pub(crate) fn render(sources: &MetricsSources, config: &DitchConfig) -> String {
+    let mut out = Exposition::default();
+    let domains: Vec<&str> = config
+        .domains
+        .iter()
+        .map(|domain| domain.domain.as_str())
+        .collect();
+    metrics().render(&mut out, &domains);
+
+    if let Some(certs) = &sources.certs {
+        render_certificates(&mut out, config, certs);
+    }
+    if let Some(bans) = &sources.bans {
+        render_bans(&mut out, bans);
+    }
+    if let Some(cluster) = &sources.cluster {
+        render_cluster(&mut out, config, cluster);
+    }
+    out.finish()
+}
+
+fn render_certificates(out: &mut Exposition, config: &DitchConfig, certs: &CertRegistry) {
+    let keyed: Vec<(&str, String)> = config
+        .domains
+        .iter()
+        .map(|domain| {
+            let key = normalize_domain(&domain.domain).into_owned();
+            (domain.domain.as_str(), key)
+        })
+        .collect();
+
+    out.header(
+        "ditchddos_certificate_expiry_timestamp_seconds",
+        "gauge",
+        "When the certificate held for the domain expires.",
+    );
+    for (domain, key) in &keyed {
+        let Some(cert) = certs.get_exact(key) else {
+            continue;
+        };
+        if cert.not_after_unix_secs() == i64::MAX {
+            continue;
+        }
+        let source = match cert.source() {
+            CertSource::Acme => "acme",
+            CertSource::Custom => "custom",
+        };
+        out.sample(
+            "ditchddos_certificate_expiry_timestamp_seconds",
+            &[("domain", domain), ("source", source)],
+            cert.not_after_unix_secs(),
+        );
+    }
+
+    let pairs: Vec<(&str, &str)> = keyed
+        .iter()
+        .map(|(domain, key)| (*domain, key.as_str()))
+        .collect();
+    metrics().render_acme(out, &pairs);
+}
+
+fn render_bans(out: &mut Exposition, bans: &BanBackend) {
+    out.header(
+        "ditchddos_bans_active",
+        "gauge",
+        "Live bans by the preset that issued them.",
+    );
+    for (preset, count) in bans.live_bans_by_preset() {
+        out.sample(
+            "ditchddos_bans_active",
+            &[("preset", preset.as_str())],
+            count,
+        );
+    }
+
+    out.header(
+        "ditchddos_xdp_enforced",
+        "gauge",
+        "1 while an attached XDP program drops banned addresses, 0 while L7 rejects them itself.",
+    );
+    out.sample(
+        "ditchddos_xdp_enforced",
+        &[],
+        u8::from(bans.enforced_at_l3()),
+    );
+
+    let BanBackend::Xdp(maps) = bans else {
+        return;
+    };
+    let counters = match maps.stat_counters() {
+        Ok(counters) => counters,
+        Err(err) => {
+            warn!(%err, "Failed to read the XDP counters for the metrics");
+            return;
+        }
+    };
+    out.header(
+        "ditchddos_xdp_packets_total",
+        "counter",
+        "Packets XDP let through, since its maps were created.",
+    );
+    for (slot, verdict) in XDP_PASSED_SLOTS {
+        out.sample(
+            "ditchddos_xdp_packets_total",
+            &[("verdict", verdict)],
+            counters[slot as usize],
+        );
+    }
+    out.header(
+        "ditchddos_xdp_dropped_packets_total",
+        "counter",
+        "Packets XDP dropped by preset, since its maps were created.",
+    );
+    for (slot, preset) in XDP_DROP_SLOTS {
+        out.sample(
+            "ditchddos_xdp_dropped_packets_total",
+            &[("preset", preset)],
+            counters[usize::from(slot)],
+        );
+    }
+}
+
+fn render_cluster(out: &mut Exposition, config: &DitchConfig, cluster: &ClusterManager) {
+    let statuses: Vec<_> = cluster
+        .statuses()
+        .into_iter()
+        .filter(|status| config.cluster.worker_nodes.contains(&status.url))
+        .collect();
+
+    out.header(
+        "ditchddos_cluster_node_in_sync",
+        "gauge",
+        "1 if the worker ended the last sync round in sync.",
+    );
+    for status in &statuses {
+        out.sample(
+            "ditchddos_cluster_node_in_sync",
+            &[("node", &status.url)],
+            u8::from(status.in_sync),
+        );
+    }
+    out.header(
+        "ditchddos_cluster_node_last_success_timestamp_seconds",
+        "gauge",
+        "When the worker last ended a sync round fully in sync.",
+    );
+    for status in &statuses {
+        if let Some(at) = status.last_success_unix_secs {
+            out.sample(
+                "ditchddos_cluster_node_last_success_timestamp_seconds",
+                &[("node", &status.url)],
+                at,
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::waf::{BanPreset, BanRequest, BanSink};
+    use crate::xdp::{BanTable, PRESET_SLOTS};
+    use std::time::Duration;
+    use tempfile::TempDir;
+
+    #[test]
+    fn xdp_slot_names_cover_every_counted_slot_once() {
+        let mut slots: Vec<u32> = XDP_PASSED_SLOTS
+            .iter()
+            .map(|(slot, _)| *slot)
+            .chain(XDP_DROP_SLOTS.iter().map(|(slot, _)| u32::from(*slot)))
+            .collect();
+        slots.sort_unstable();
+        slots.dedup();
+
+        assert_eq!(slots.len(), XDP_PASSED_SLOTS.len() + XDP_DROP_SLOTS.len());
+        assert!(slots.iter().all(|slot| *slot < PRESET_SLOTS));
+    }
+
+    #[tokio::test]
+    async fn bans_are_shown_by_preset_and_as_not_enforced_without_xdp() {
+        let tmp = TempDir::new().expect("tempdir");
+        let engine =
+            ConfigEngine::load_or_init_local(tmp.path().join("config.json")).expect("config");
+        let table = BanTable::default();
+        for last in 1..=2 {
+            table.ban(BanRequest {
+                ip: format!("192.0.2.{last}").parse().expect("ip"),
+                duration: Duration::from_secs(60),
+                preset: BanPreset::RateLimit,
+            });
+        }
+        let sources = MetricsSources {
+            engine: engine.clone(),
+            base_dir: tmp.path().to_path_buf(),
+            bans: Some(BanBackend::Memory(table)),
+            certs: None,
+            cluster: None,
+        };
+
+        let text = render(&sources, &engine.snapshot());
+
+        assert!(text.contains("ditchddos_bans_active{preset=\"ratelimit\"} 2\n"));
+        assert!(text.contains("ditchddos_bans_active{preset=\"manual\"} 0\n"));
+        assert!(text.contains("ditchddos_xdp_enforced 0\n"));
+        assert!(!text.contains("ditchddos_xdp_dropped_packets_total{"));
+        assert!(!text.contains("ditchddos_certificate_expiry_timestamp_seconds"));
+    }
+
+    fn config(change: impl FnOnce(&mut DitchConfig)) -> DitchConfig {
+        let mut config = DitchConfig::default();
+        change(&mut config);
+        config
+    }
+
+    #[test]
+    fn public_metrics_need_tls_and_a_token_needs_length() {
+        let tmp = TempDir::new().expect("tempdir");
+        let base = tmp.path();
+
+        assert!(check_metrics_config(&DitchConfig::default(), base).is_ok());
+        assert!(matches!(
+            check_metrics_config(&config(|c| c.metrics.bind = "0.0.0.0:9100".into()), base),
+            Err(MetricsError::PlaintextBind { .. })
+        ));
+        assert!(
+            check_metrics_config(
+                &config(|c| {
+                    c.metrics.bind = "0.0.0.0:9100".into();
+                    c.metrics.enabled = false;
+                }),
+                base
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            check_metrics_config(
+                &config(|c| c.metrics.bearer_token = Some("short".into())),
+                base
+            ),
+            Err(MetricsError::WeakToken)
+        ));
+        assert!(matches!(
+            check_metrics_config(&config(|c| c.metrics.bind = "localhost:9100".into()), base),
+            Err(MetricsError::InvalidBindAddress { .. })
+        ));
+    }
+}

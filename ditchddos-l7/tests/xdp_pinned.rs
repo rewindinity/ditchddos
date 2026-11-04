@@ -6,7 +6,8 @@ use ditchddos_l7::xdp::CIDR_SET_MANAGED;
 use ditchddos_l7::xdp::{
     CIDR_ACTION_DROP, CIDR_ACTION_PASS, PRESET_ANTI_AMP, PRESET_BYTE_RATE, PRESET_DITCHDDOS,
     PRESET_FRAGMENT, PRESET_GEOBLOCK, PRESET_ICMP, PRESET_L4_ANOMALY, PRESET_MALICIOUS,
-    PRESET_QUIC_ANOMALY, PRESET_RATELIMIT, PRESET_SYNFLOOD, PRESET_TLS_ANOMALY,
+    PRESET_QUIC_ANOMALY, PRESET_RATELIMIT, PRESET_SYNFLOOD, PRESET_TLS_ANOMALY, STAT_NON_IP,
+    STAT_PASSED, STAT_WHITELISTED,
 };
 use ditchddos_l7::{
     BanPreset, BanRequest, BanSink, CidrRule, ConfigEngine, DirectoryLayout, IpSetManager,
@@ -224,9 +225,42 @@ fn the_drop_total_reads_every_cpu() {
     let maps = maps();
 
     let first = maps.dropped_packets().expect("read counters");
+    let slots = maps.stat_counters().expect("read every slot");
     let list = maps.bans(LISTED);
 
-    assert!(list.dropped_total >= first);
+    let dropped: u64 = slots
+        .iter()
+        .enumerate()
+        .filter(|(slot, _)| ![STAT_PASSED, STAT_WHITELISTED, STAT_NON_IP].contains(&(*slot as u32)))
+        .map(|(_, count)| count)
+        .sum();
+    assert!(dropped >= first);
+    assert!(list.dropped_total >= dropped);
+}
+
+#[test]
+#[ignore = "needs CAP_BPF and pinned maps"]
+fn live_bans_are_counted_by_preset() {
+    let maps = maps();
+    let manual = |maps: &XdpMaps| {
+        maps.live_bans_by_preset()
+            .into_iter()
+            .find(|(preset, _)| *preset == BanPreset::Manual)
+            .map(|(_, count)| count)
+            .expect("manual preset")
+    };
+    let before = manual(&maps);
+
+    ban(&maps, "198.51.100.71", LIVE, BanPreset::Manual);
+    ban(&maps, "2001:db8::71", LIVE, BanPreset::Manual);
+    ban(&maps, "198.51.100.72", Duration::ZERO, BanPreset::Manual);
+    let counted = manual(&maps);
+    for raw in ["198.51.100.71", "2001:db8::71", "198.51.100.72"] {
+        maps.unban(ip(raw));
+    }
+
+    assert_eq!(counted, before + 2, "expired bans are not live");
+    assert_eq!(manual(&maps), before);
 }
 
 #[test]

@@ -1,4 +1,5 @@
 use crate::config::{DitchConfig, QuicLimits};
+use crate::metrics::{Protocol, metrics};
 use crate::server::handler::{BodyError, ReqBody, dispatch_request};
 use crate::server::limits::HandshakeGuard;
 use crate::server::metadata::ConnectionMetadata;
@@ -174,6 +175,8 @@ async fn serve_quic_connection(
             return;
         }
     };
+
+    let _open = metrics().open_connection(Protocol::Http3);
 
     let (sni, alpn, ja4) = match quic_conn
         .handshake_data()

@@ -1,15 +1,16 @@
 use anyhow::{Context, Result};
 use clap::Parser;
-use ditchddos_l7::config::{ConfigCheck, ConfigEngine, spawn_database_watch};
+use ditchddos_l7::config::{ConfigCheck, ConfigEngine, LogFormat, spawn_database_watch};
 use ditchddos_l7::config_check::{check_config, validate_config};
 use ditchddos_l7::layout::DirectoryLayout;
 use ditchddos_l7::{
-    CliArgs, ClusterManager, Command, L7Server, LocalNode, NodeRefresh, OperatingMode,
-    PanelContext, PanelServer, RuntimeContext, WorkerApi, WorkerApiContext,
+    BanBackend, CertRegistry, CliArgs, ClusterManager, Command, L7Server, LocalNode, MetricsError,
+    MetricsServer, MetricsSources, NodeRefresh, OperatingMode, PanelContext, PanelServer,
+    RuntimeContext, WorkerApi, WorkerApiContext,
 };
 use std::process::ExitCode;
 use std::sync::{Arc, OnceLock};
-use tracing::info;
+use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
 /// Set once the L7 listeners exist; reloads before that have nothing of theirs to refresh.
@@ -17,16 +18,7 @@ type LateRefresh = Arc<OnceLock<NodeRefresh>>;
 
 fn main() -> Result<ExitCode> {
     let args = CliArgs::parse();
-    let default_filter = if args.command.is_some() {
-        "warn"
-    } else {
-        "info"
-    };
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_filter)),
-        )
-        .init();
+    init_logging(&args);
 
     match args.command {
         Some(Command::CheckConfig) => Ok(run_check_config(&args)),
@@ -36,6 +28,34 @@ fn main() -> Result<ExitCode> {
                 .block_on(run(args))?;
             Ok(ExitCode::SUCCESS)
         }
+    }
+}
+
+/// The format comes from the file as it stands before startup, which may still sync it from
+/// PostgreSQL or create it. Commands print for a person, so they always log text.
+fn init_logging(args: &CliArgs) {
+    let default_filter = if args.command.is_some() {
+        "warn"
+    } else {
+        "info"
+    };
+    let filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_filter));
+    let format = match args.command {
+        Some(_) => LogFormat::Text,
+        None => ConfigEngine::read_file(&args.config_path())
+            .map(|config| config.logging.format)
+            .unwrap_or_default(),
+    };
+
+    let subscriber = tracing_subscriber::fmt().with_env_filter(filter);
+    match format {
+        LogFormat::Text => subscriber.init(),
+        LogFormat::Json => subscriber
+            .json()
+            .flatten_event(true)
+            .with_current_span(false)
+            .init(),
     }
 }
 
@@ -105,6 +125,13 @@ async fn run(args: CliArgs) -> Result<()> {
         } else {
             None
         };
+        let metrics = start_metrics(
+            &runtime,
+            Some(runtime.bans.clone()),
+            Some(Arc::clone(server.cert_registry())),
+            manager.clone(),
+        )
+        .await?;
         let panel = match &manager {
             Some(manager) => {
                 let local = LocalNode {
@@ -132,8 +159,12 @@ async fn run(args: CliArgs) -> Result<()> {
             worker_api.shutdown().await;
         }
         server.shutdown().await;
+        if let Some(metrics) = metrics {
+            metrics.shutdown().await;
+        }
     } else {
         info!("Running in --panel-only mode; L7 WAF/Proxy listeners disabled");
+        let metrics = start_metrics(&runtime, None, None, manager.clone()).await?;
         let panel = match &manager {
             Some(manager) => Some(start_panel(&runtime, manager.clone(), None).await?),
             None => None,
@@ -142,6 +173,9 @@ async fn run(args: CliArgs) -> Result<()> {
         if let Some(panel) = panel {
             panel.shutdown().await;
         }
+        if let Some(metrics) = metrics {
+            metrics.shutdown().await;
+        }
     }
 
     if let Some(cluster_sync) = cluster_sync {
@@ -149,6 +183,29 @@ async fn run(args: CliArgs) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// A node keeps filtering without its metrics, so a port already taken is logged, not fatal.
+async fn start_metrics(
+    runtime: &RuntimeContext,
+    bans: Option<BanBackend>,
+    certs: Option<Arc<CertRegistry>>,
+    cluster: Option<ClusterManager>,
+) -> Result<Option<MetricsServer>> {
+    let sources = MetricsSources {
+        engine: runtime.config_engine.clone(),
+        base_dir: runtime.layout.base_dir().to_path_buf(),
+        bans,
+        certs,
+        cluster,
+    };
+    match MetricsServer::start(sources).await {
+        Err(err @ MetricsError::Bind { .. }) => {
+            error!(%err, "Running without the metrics endpoint");
+            Ok(None)
+        }
+        started => started.context("failed to start the metrics endpoint"),
+    }
 }
 
 async fn start_panel(

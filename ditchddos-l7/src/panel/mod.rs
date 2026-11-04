@@ -117,7 +117,9 @@ impl PanelServer {
                 })?;
 
         let acceptor = match &config.panel.tls {
-            Some(tls) => Some(tls_acceptor(tls, context.layout.base_dir())?),
+            Some(tls) => Some(
+                single_cert_acceptor(tls, context.layout.base_dir()).map_err(PanelError::Tls)?,
+            ),
             None if !requested.ip().is_loopback() => {
                 return Err(PanelError::PlaintextBind { addr: requested });
             }
@@ -197,18 +199,23 @@ pub(crate) fn check_panel_config(
                 source,
             })?;
     match &config.panel.tls {
-        Some(tls) => tls_acceptor(tls, base_dir).map(|_| ()),
+        Some(tls) => single_cert_acceptor(tls, base_dir)
+            .map(|_| ())
+            .map_err(PanelError::Tls),
         None if !requested.ip().is_loopback() => Err(PanelError::PlaintextBind { addr: requested }),
         None => Ok(()),
     }
 }
 
-fn tls_acceptor(tls: &PanelTlsConfig, base_dir: &Path) -> Result<TlsAcceptor, PanelError> {
+pub(crate) fn single_cert_acceptor(
+    tls: &PanelTlsConfig,
+    base_dir: &Path,
+) -> Result<TlsAcceptor, String> {
     let key = load_certified_key_from_pem_files(
         &base_dir.join(&tls.cert_path),
         &base_dir.join(&tls.key_path),
     )
-    .map_err(|err| PanelError::Tls(err.to_string()))?;
+    .map_err(|err| err.to_string())?;
 
     #[derive(Debug)]
     struct OneCertificate(Arc<rustls::sign::CertifiedKey>);
@@ -224,7 +231,7 @@ fn tls_acceptor(tls: &PanelTlsConfig, base_dir: &Path) -> Result<TlsAcceptor, Pa
     let mut config =
         rustls::ServerConfig::builder_with_provider(crate::tls::ring_crypto_provider())
             .with_safe_default_protocol_versions()
-            .map_err(|err| PanelError::Tls(err.to_string()))?
+            .map_err(|err| err.to_string())?
             .with_no_client_auth()
             .with_cert_resolver(Arc::new(OneCertificate(key)));
     config.alpn_protocols = vec![b"http/1.1".to_vec()];

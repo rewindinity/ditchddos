@@ -2,6 +2,7 @@ use crate::cli::OperatingMode;
 use crate::cluster::check_cluster_config;
 use crate::config::DitchConfig;
 use crate::layout::DirectoryLayout;
+use crate::metrics::{MetricsError, check_metrics_config, has_usable_token};
 use crate::panel::check_panel_config;
 use crate::postgres_tls::PostgresUrl;
 use crate::tls::CertRegistry;
@@ -24,6 +25,15 @@ pub fn validate_config(config: &DitchConfig) -> Result<(), String> {
         address
             .parse::<SocketAddr>()
             .map_err(|err| format!("{name} `{address}`: {err}"))?;
+    }
+    if config.metrics.enabled {
+        let address = &config.metrics.bind;
+        address
+            .parse::<SocketAddr>()
+            .map_err(|err| format!("metrics.bind `{address}`: {err}"))?;
+    }
+    if !has_usable_token(config) {
+        return Err(MetricsError::WeakToken.to_string());
     }
 
     for (name, url) in [
@@ -56,6 +66,7 @@ pub fn check_config(
         check_panel_config(config, layout.base_dir()).map_err(|err| err.to_string())?;
     }
     check_cluster_config(config, layout.base_dir(), mode).map_err(|err| err.to_string())?;
+    check_metrics_config(config, layout.base_dir()).map_err(|err| err.to_string())?;
 
     for (name, url) in [
         ("database_config_url", config.database_config_url.as_deref()),
@@ -152,6 +163,22 @@ mod tests {
                 },
                 "database_config_url",
             ),
+            (
+                {
+                    let mut config = with_domain(|_| {});
+                    config.metrics.bind = "9100".to_string();
+                    config
+                },
+                "metrics.bind",
+            ),
+            (
+                {
+                    let mut config = with_domain(|_| {});
+                    config.metrics.bearer_token = Some("guess".to_string());
+                    config
+                },
+                "metrics.bearer_token",
+            ),
         ];
 
         for (config, needle) in cases {
@@ -178,6 +205,8 @@ mod tests {
         });
         let mut public_worker = with_domain(|_| {});
         public_worker.cluster.api_bind = "0.0.0.0:9443".to_string();
+        let mut public_metrics = with_domain(|_| {});
+        public_metrics.metrics.bind = "0.0.0.0:9100".to_string();
         let mut missing_root = with_domain(|_| {});
         missing_root.telemetry.postgres_url =
             Some("host=db.example.com sslrootcert=/no/such/ca.pem".to_string());
@@ -187,6 +216,8 @@ mod tests {
             (&public_panel, OperatingMode::PanelOnly, "panel.tls"),
             (&missing_panel_cert, OperatingMode::All, "panel"),
             (&public_worker, OperatingMode::WafOnly, "cluster.tls"),
+            (&public_metrics, OperatingMode::WafOnly, "metrics.tls"),
+            (&public_metrics, OperatingMode::PanelOnly, "metrics.tls"),
             (&missing_root, OperatingMode::All, "sslrootcert"),
         ] {
             assert_eq!(

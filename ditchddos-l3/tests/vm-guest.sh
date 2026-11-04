@@ -51,6 +51,7 @@ times_out() { ! client curl -s -o /dev/null --max-time 2 -H 'Host: e2e.test' htt
 api() { curl -s --max-time 2 -H "Authorization: Bearer $API_KEY" "$@"; }
 api_has() { api "$API/cluster/v1/xdp/bans" | grep -Eq "$1"; }
 dropped_packets_recorded() { api "$API/cluster/v1/xdp/bans" | grep -Eq '"dropped_packets":[1-9]'; }
+metrics_has() { curl -s --max-time 2 http://127.0.0.1:9100/metrics | grep -Eq "$1"; }
 
 push_preset_ditchddos() {
 	sed -i "s/\"preset_ditchddos\": *[a-z]*/\"preset_ditchddos\": $1/" /tmp/l7/config.json
@@ -201,6 +202,12 @@ JSON
 	check "the API reports real enforcement" api_has '"enforced":true'
 	check "the API lists the preset" api_has '"preset":"ditchddos"'
 	check "the API fills in dropped packets" eventually dropped_packets_recorded
+	check "metrics report XDP enforcement" metrics_has '^ditchddos_xdp_enforced 1$'
+	check "metrics count the ban by preset" metrics_has '^ditchddos_bans_active\{preset="ditchddos"\} 1$'
+	check "metrics break XDP drops down by preset" \
+		metrics_has '^ditchddos_xdp_dropped_packets_total\{preset="ditchddos"\} [1-9]'
+	check "metrics count the full-drop rule" \
+		metrics_has '^ditchddos_requests_total\{domain="e2e.test",action="full-drop",rule="[^"]+"\} 1$'
 
 	push_preset_ditchddos false
 	check "a pushed config disables the preset in real time" eventually status_is 200 /
@@ -229,6 +236,7 @@ JSON
 	check "L7 restarts while detached" eventually status_is 200 /
 	check "L7 warns when nothing is attached" output_has 'not attached to any interface' cat /tmp/l7/log
 	check "the API admits nothing is enforced" api_has '"enforced":false'
+	check "metrics admit nothing is enforced" metrics_has '^ditchddos_xdp_enforced 0$'
 	check "full-drop bans while detached" status_is 403 /.env
 	check "L7 rejects the banned client itself" status_is 403 /
 	xdp attach -B -o "$OBJECT" v0 >/dev/null

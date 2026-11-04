@@ -1,0 +1,570 @@
+mod exposition;
+mod server;
+
+pub use server::{MetricsError, MetricsServer, MetricsSources};
+
+pub(crate) use exposition::Exposition;
+pub(crate) use server::{check_metrics_config, has_usable_token};
+
+use crate::config::WafAction;
+use crate::proxy::ProxyError;
+use dashmap::DashMap;
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+static METRICS: LazyLock<Metrics> = LazyLock::new(Metrics::default);
+
+/// Every label value is a domain or rule ID from the configuration, or a fixed name. Nothing a
+/// client sends becomes a label, so a flood cannot grow the series.
+#[must_use]
+pub fn metrics() -> &'static Metrics {
+    &METRICS
+}
+
+const LATENCY_BUCKETS_SECS: [f64; 12] = [
+    0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
+];
+const NO_RULE: &str = "none";
+
+#[derive(Default)]
+pub(crate) struct Histogram {
+    /// Not cumulative; the last cell holds what exceeds every bucket.
+    counts: [AtomicU64; LATENCY_BUCKETS_SECS.len() + 1],
+    sum_micros: AtomicU64,
+}
+
+impl Histogram {
+    fn observe(&self, elapsed: Duration) {
+        let secs = elapsed.as_secs_f64();
+        let cell = LATENCY_BUCKETS_SECS
+            .iter()
+            .position(|bound| secs <= *bound)
+            .unwrap_or(LATENCY_BUCKETS_SECS.len());
+        self.counts[cell].fetch_add(1, Ordering::Relaxed);
+        let micros = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+        self.sum_micros.fetch_add(micros, Ordering::Relaxed);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.counts
+            .iter()
+            .all(|count| count.load(Ordering::Relaxed) == 0)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Protocol {
+    Http1,
+    Http2,
+    Http3,
+}
+
+impl Protocol {
+    const ALL: [Self; 3] = [Self::Http1, Self::Http2, Self::Http3];
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Http1 => "http1",
+            Self::Http2 => "http2",
+            Self::Http3 => "http3",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackendErrorKind {
+    ConnectTimeout,
+    Connect,
+    WriteTimeout,
+    ReadTimeout,
+    Protocol,
+    Config,
+    /// Every backend of the group was down.
+    Unavailable,
+    ServerError,
+}
+
+impl BackendErrorKind {
+    const ALL: [Self; 8] = [
+        Self::ConnectTimeout,
+        Self::Connect,
+        Self::WriteTimeout,
+        Self::ReadTimeout,
+        Self::Protocol,
+        Self::Config,
+        Self::Unavailable,
+        Self::ServerError,
+    ];
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::ConnectTimeout => "connect_timeout",
+            Self::Connect => "connect",
+            Self::WriteTimeout => "write_timeout",
+            Self::ReadTimeout => "read_timeout",
+            Self::Protocol => "protocol",
+            Self::Config => "config",
+            Self::Unavailable => "unavailable",
+            Self::ServerError => "server_error",
+        }
+    }
+
+    #[must_use]
+    pub const fn of(err: &ProxyError) -> Self {
+        match err {
+            ProxyError::ConnectTimeout => Self::ConnectTimeout,
+            ProxyError::ConnectIo(_) => Self::Connect,
+            ProxyError::WriteTimeout => Self::WriteTimeout,
+            ProxyError::ReadTimeout => Self::ReadTimeout,
+            ProxyError::UpstreamHttp(_) => Self::Protocol,
+            ProxyError::InvalidBackendUrl { .. }
+            | ProxyError::UnsupportedBackendScheme { .. }
+            | ProxyError::MissingBackendAuthority { .. }
+            | ProxyError::InvalidTargetUri { .. }
+            | ProxyError::InvalidTlsServerName { .. }
+            | ProxyError::UpstreamTlsConfig(_) => Self::Config,
+        }
+    }
+}
+
+const ACTIONS: [WafAction; 4] = [
+    WafAction::Pass,
+    WafAction::Drop,
+    WafAction::FullDrop,
+    WafAction::Challenge,
+];
+
+const fn action_cell(action: WafAction) -> usize {
+    match action {
+        WafAction::Pass => 0,
+        WafAction::Drop => 1,
+        WafAction::FullDrop => 2,
+        WafAction::Challenge => 3,
+    }
+}
+
+#[derive(Default)]
+struct DomainMetrics {
+    /// By action, then rule ID.
+    requests: [DashMap<String, AtomicU64>; ACTIONS.len()],
+    request_duration: Histogram,
+    backend_duration: Histogram,
+    backend_errors: [AtomicU64; BackendErrorKind::ALL.len()],
+    cache_hits: AtomicU64,
+    cache_misses: AtomicU64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct AcmeAttempt {
+    succeeded: bool,
+    at_unix_secs: u64,
+}
+
+#[derive(Default)]
+pub struct Metrics {
+    /// Keyed by the configured name, never the `Host` header, so a wildcard domain stays one series.
+    domains: DashMap<String, DomainMetrics>,
+    connections: [AtomicI64; Protocol::ALL.len()],
+    telemetry_dropped: AtomicU64,
+    acme: DashMap<String, AcmeAttempt>,
+}
+
+impl Metrics {
+    fn with_domain(&self, domain: &str, record: impl FnOnce(&DomainMetrics)) {
+        if let Some(metrics) = self.domains.get(domain) {
+            return record(&metrics);
+        }
+        record(&self.domains.entry(domain.to_owned()).or_default());
+    }
+
+    pub fn record_request(
+        &self,
+        domain: &str,
+        action: WafAction,
+        rule: Option<&str>,
+        elapsed: Option<Duration>,
+    ) {
+        self.with_domain(domain, |metrics| {
+            let by_rule = &metrics.requests[action_cell(action)];
+            let rule = rule.unwrap_or(NO_RULE);
+            match by_rule.get(rule) {
+                Some(count) => count.fetch_add(1, Ordering::Relaxed),
+                None => by_rule
+                    .entry(rule.to_owned())
+                    .or_default()
+                    .fetch_add(1, Ordering::Relaxed),
+            };
+            if let Some(elapsed) = elapsed {
+                metrics.request_duration.observe(elapsed);
+            }
+        });
+    }
+
+    pub fn observe_backend(&self, domain: &str, elapsed: Duration) {
+        self.with_domain(domain, |metrics| metrics.backend_duration.observe(elapsed));
+    }
+
+    pub fn backend_error(&self, domain: &str, kind: BackendErrorKind) {
+        let cell = BackendErrorKind::ALL
+            .iter()
+            .position(|known| *known == kind)
+            .unwrap_or_default();
+        self.with_domain(domain, |metrics| {
+            metrics.backend_errors[cell].fetch_add(1, Ordering::Relaxed);
+        });
+    }
+
+    pub fn cache_lookup(&self, domain: &str, hit: bool) {
+        self.with_domain(domain, |metrics| {
+            let counter = if hit {
+                &metrics.cache_hits
+            } else {
+                &metrics.cache_misses
+            };
+            counter.fetch_add(1, Ordering::Relaxed);
+        });
+    }
+
+    pub fn telemetry_dropped(&self) {
+        self.telemetry_dropped.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn acme_attempt(&self, domain: &str, succeeded: bool) {
+        let at_unix_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs());
+        self.acme.insert(
+            domain.to_owned(),
+            AcmeAttempt {
+                succeeded,
+                at_unix_secs,
+            },
+        );
+    }
+
+    #[must_use]
+    pub fn open_connection(&'static self, protocol: Protocol) -> OpenConnection {
+        self.connection_gauge(protocol)
+            .fetch_add(1, Ordering::Relaxed);
+        OpenConnection {
+            metrics: self,
+            protocol,
+        }
+    }
+
+    fn connection_gauge(&self, protocol: Protocol) -> &AtomicI64 {
+        &self.connections[Protocol::ALL
+            .iter()
+            .position(|known| *known == protocol)
+            .unwrap_or_default()]
+    }
+
+    /// Series of domains no longer configured are kept but not shown.
+    pub(crate) fn render(&self, out: &mut Exposition, domains: &[&str]) {
+        let shown = || {
+            domains
+                .iter()
+                .filter_map(|domain| self.domains.get(*domain).map(|metrics| (*domain, metrics)))
+        };
+
+        out.header(
+            "ditchddos_requests_total",
+            "counter",
+            "Requests by domain, WAF action and the rule that decided them.",
+        );
+        for (domain, metrics) in shown() {
+            for (action, by_rule) in ACTIONS.iter().zip(&metrics.requests) {
+                let mut rules: Vec<_> = by_rule
+                    .iter()
+                    .map(|entry| (entry.key().clone(), entry.value().load(Ordering::Relaxed)))
+                    .collect();
+                rules.sort_unstable();
+                for (rule, count) in rules {
+                    out.sample(
+                        "ditchddos_requests_total",
+                        &[
+                            ("domain", domain),
+                            ("action", action.as_str()),
+                            ("rule", &rule),
+                        ],
+                        count,
+                    );
+                }
+            }
+        }
+
+        for (name, help, pick) in [
+            (
+                "ditchddos_request_duration_seconds",
+                "Time from a request's arrival until its response head was ready.",
+                (|metrics: &DomainMetrics| &metrics.request_duration)
+                    as fn(&DomainMetrics) -> &Histogram,
+            ),
+            (
+                "ditchddos_backend_duration_seconds",
+                "Time from picking a backend until its response head arrived.",
+                |metrics: &DomainMetrics| &metrics.backend_duration,
+            ),
+        ] {
+            out.header(name, "histogram", help);
+            for (domain, metrics) in shown() {
+                let histogram = pick(&metrics);
+                if !histogram.is_empty() {
+                    out.histogram(name, &[("domain", domain)], histogram);
+                }
+            }
+        }
+
+        out.header(
+            "ditchddos_backend_errors_total",
+            "counter",
+            "Failed backend attempts by kind, including those a failover recovered from.",
+        );
+        for (domain, metrics) in shown() {
+            for (kind, count) in BackendErrorKind::ALL.iter().zip(&metrics.backend_errors) {
+                let count = count.load(Ordering::Relaxed);
+                if count > 0 {
+                    out.sample(
+                        "ditchddos_backend_errors_total",
+                        &[("domain", domain), ("kind", kind.as_str())],
+                        count,
+                    );
+                }
+            }
+        }
+
+        out.header(
+            "ditchddos_cache_requests_total",
+            "counter",
+            "Cacheable requests by whether the response cache answered them.",
+        );
+        for (domain, metrics) in shown() {
+            for (result, count) in [
+                ("hit", &metrics.cache_hits),
+                ("miss", &metrics.cache_misses),
+            ] {
+                out.sample(
+                    "ditchddos_cache_requests_total",
+                    &[("domain", domain), ("result", result)],
+                    count.load(Ordering::Relaxed),
+                );
+            }
+        }
+
+        out.header(
+            "ditchddos_active_connections",
+            "gauge",
+            "Open client connections by protocol.",
+        );
+        for protocol in Protocol::ALL {
+            out.sample(
+                "ditchddos_active_connections",
+                &[("protocol", protocol.as_str())],
+                self.connection_gauge(protocol).load(Ordering::Relaxed),
+            );
+        }
+
+        out.header(
+            "ditchddos_telemetry_events_dropped_total",
+            "counter",
+            "Telemetry events dropped because the channel to the writer was full.",
+        );
+        out.sample(
+            "ditchddos_telemetry_events_dropped_total",
+            &[],
+            self.telemetry_dropped.load(Ordering::Relaxed),
+        );
+    }
+
+    pub(crate) fn render_acme(&self, out: &mut Exposition, domains: &[(&str, &str)]) {
+        let attempts: Vec<_> = domains
+            .iter()
+            .filter_map(|(label, key)| self.acme.get(*key).map(|attempt| (*label, *attempt)))
+            .collect();
+
+        out.header(
+            "ditchddos_acme_last_renewal_success",
+            "gauge",
+            "1 if the last ACME order for the domain succeeded, 0 if it failed.",
+        );
+        for (domain, attempt) in &attempts {
+            out.sample(
+                "ditchddos_acme_last_renewal_success",
+                &[("domain", domain)],
+                u8::from(attempt.succeeded),
+            );
+        }
+        out.header(
+            "ditchddos_acme_last_renewal_timestamp_seconds",
+            "gauge",
+            "When the last ACME order for the domain ended.",
+        );
+        for (domain, attempt) in &attempts {
+            out.sample(
+                "ditchddos_acme_last_renewal_timestamp_seconds",
+                &[("domain", domain)],
+                attempt.at_unix_secs,
+            );
+        }
+    }
+}
+
+/// Counts one open connection until dropped.
+pub struct OpenConnection {
+    metrics: &'static Metrics,
+    protocol: Protocol,
+}
+
+impl OpenConnection {
+    pub fn switch_to(&mut self, protocol: Protocol) {
+        if protocol != self.protocol {
+            self.metrics
+                .connection_gauge(protocol)
+                .fetch_add(1, Ordering::Relaxed);
+            self.metrics
+                .connection_gauge(self.protocol)
+                .fetch_sub(1, Ordering::Relaxed);
+            self.protocol = protocol;
+        }
+    }
+}
+
+impl Drop for OpenConnection {
+    fn drop(&mut self) {
+        self.metrics
+            .connection_gauge(self.protocol)
+            .fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn leaked() -> &'static Metrics {
+        Box::leak(Box::default())
+    }
+
+    fn rendered(metrics: &Metrics, domains: &[&str]) -> String {
+        let mut out = Exposition::default();
+        metrics.render(&mut out, domains);
+        out.finish()
+    }
+
+    #[test]
+    fn requests_are_counted_by_domain_action_and_rule() {
+        let metrics = leaked();
+        for _ in 0..3 {
+            metrics.record_request("a.example", WafAction::Pass, None, None);
+        }
+        metrics.record_request(
+            "a.example",
+            WafAction::Drop,
+            Some("path:admin"),
+            Some(Duration::from_millis(3)),
+        );
+
+        let text = rendered(metrics, &["a.example"]);
+
+        assert!(text.contains(
+            "ditchddos_requests_total{domain=\"a.example\",action=\"pass\",rule=\"none\"} 3\n"
+        ));
+        assert!(text.contains(
+            "ditchddos_requests_total{domain=\"a.example\",action=\"drop\",rule=\"path:admin\"} 1\n"
+        ));
+        assert!(text.contains(
+            "ditchddos_request_duration_seconds_bucket{domain=\"a.example\",le=\"0.001\"} 0\n"
+        ));
+        assert!(text.contains(
+            "ditchddos_request_duration_seconds_bucket{domain=\"a.example\",le=\"0.005\"} 1\n"
+        ));
+        assert!(text.contains(
+            "ditchddos_request_duration_seconds_bucket{domain=\"a.example\",le=\"+Inf\"} 1\n"
+        ));
+        assert!(
+            text.contains("ditchddos_request_duration_seconds_count{domain=\"a.example\"} 1\n")
+        );
+        assert!(
+            text.contains("ditchddos_request_duration_seconds_sum{domain=\"a.example\"} 0.003\n")
+        );
+    }
+
+    #[test]
+    fn domains_that_left_the_configuration_are_not_shown() {
+        let metrics = leaked();
+        metrics.record_request("gone.example", WafAction::Pass, None, None);
+        metrics.cache_lookup("kept.example", true);
+
+        let text = rendered(metrics, &["kept.example"]);
+
+        assert!(!text.contains("gone.example"));
+        assert!(text.contains(
+            "ditchddos_cache_requests_total{domain=\"kept.example\",result=\"hit\"} 1\n"
+        ));
+    }
+
+    #[test]
+    fn slow_requests_land_in_the_overflow_bucket_only() {
+        let metrics = leaked();
+        metrics.observe_backend("a.example", Duration::from_secs(60));
+
+        let text = rendered(metrics, &["a.example"]);
+
+        assert!(text.contains(
+            "ditchddos_backend_duration_seconds_bucket{domain=\"a.example\",le=\"10\"} 0\n"
+        ));
+        assert!(text.contains(
+            "ditchddos_backend_duration_seconds_bucket{domain=\"a.example\",le=\"+Inf\"} 1\n"
+        ));
+    }
+
+    #[test]
+    fn backend_errors_show_only_the_kinds_that_happened() {
+        let metrics = leaked();
+        metrics.backend_error("a.example", BackendErrorKind::of(&ProxyError::ReadTimeout));
+        metrics.backend_error("a.example", BackendErrorKind::Unavailable);
+        metrics.backend_error("a.example", BackendErrorKind::Unavailable);
+
+        let text = rendered(metrics, &["a.example"]);
+
+        assert!(text.contains(
+            "ditchddos_backend_errors_total{domain=\"a.example\",kind=\"read_timeout\"} 1\n"
+        ));
+        assert!(text.contains(
+            "ditchddos_backend_errors_total{domain=\"a.example\",kind=\"unavailable\"} 2\n"
+        ));
+        assert!(!text.contains("kind=\"connect\""));
+    }
+
+    #[test]
+    fn a_connection_moves_between_protocols_and_leaves_when_dropped() {
+        let metrics = leaked();
+        let gauge = |protocol| metrics.connection_gauge(protocol).load(Ordering::Relaxed);
+
+        let mut first = metrics.open_connection(Protocol::Http1);
+        let second = metrics.open_connection(Protocol::Http3);
+        assert_eq!((gauge(Protocol::Http1), gauge(Protocol::Http3)), (1, 1));
+
+        first.switch_to(Protocol::Http2);
+        assert_eq!((gauge(Protocol::Http1), gauge(Protocol::Http2)), (0, 1));
+
+        drop(first);
+        drop(second);
+        assert!(Protocol::ALL.iter().all(|protocol| gauge(*protocol) == 0));
+    }
+
+    #[test]
+    fn acme_results_are_labelled_with_the_configured_name() {
+        let metrics = leaked();
+        metrics.acme_attempt("a.example", false);
+        metrics.acme_attempt("b.example", true);
+
+        let mut out = Exposition::default();
+        metrics.render_acme(&mut out, &[("A.example", "a.example")]);
+        let text = out.finish();
+
+        assert!(text.contains("ditchddos_acme_last_renewal_success{domain=\"A.example\"} 0\n"));
+        assert!(!text.contains("b.example"));
+    }
+}

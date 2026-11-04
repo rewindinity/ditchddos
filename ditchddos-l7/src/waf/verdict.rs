@@ -14,6 +14,17 @@ pub enum BanPreset {
 }
 
 impl BanPreset {
+    pub const ALL: [Self; 3] = [Self::DitchDdos, Self::RateLimit, Self::Manual];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DitchDdos => "ditchddos",
+            Self::RateLimit => "ratelimit",
+            Self::Manual => "manual",
+        }
+    }
+
     /// Mirrors the XDP program, which drops manual bans whatever the preset switches say.
     #[must_use]
     pub const fn drops_under(self, xdp: &XdpConfig) -> bool {
@@ -122,6 +133,16 @@ impl WafDecision {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preset_names_match_their_serialized_form() {
+        for preset in BanPreset::ALL {
+            assert_eq!(
+                serde_json::to_string(&preset).expect("json"),
+                format!("\"{}\"", preset.as_str())
+            );
+        }
+    }
 
     #[test]
     fn configured_actions_map_to_verdicts() {

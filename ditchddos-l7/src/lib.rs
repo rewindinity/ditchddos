@@ -8,6 +8,7 @@ pub mod config_check;
 pub mod error_pages;
 pub mod ipset;
 pub mod layout;
+pub mod metrics;
 pub mod optimization;
 pub mod panel;
 pub mod postgres_tls;
@@ -40,6 +41,7 @@ pub use ipset::{
     IpSetSnapshot,
 };
 pub use layout::{DirectoryLayout, LayoutError};
+pub use metrics::{MetricsError, MetricsServer, MetricsSources};
 pub use optimization::{
     CacheKey, CacheVariant, CachedResponse, ResponseCache, X_CACHE, client_accepts_gzip,
     is_compressible_content_type,

@@ -202,7 +202,7 @@ impl WorkerApi {
 }
 
 /// The comparison goes through HMAC so that it takes the same time wherever the bytes differ.
-fn key_matches(expected: &str, presented: &[u8]) -> bool {
+pub(crate) fn key_matches(expected: &str, presented: &[u8]) -> bool {
     let key = hmac::Key::new(hmac::HMAC_SHA256, expected.as_bytes());
     let tag = hmac::sign(&key, expected.as_bytes());
     hmac::verify(&key, presented, tag.as_ref()).is_ok()
