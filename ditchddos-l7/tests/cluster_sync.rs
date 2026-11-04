@@ -13,7 +13,7 @@ use ditchddos_l7::error_pages::ErrorPages;
 use ditchddos_l7::ipset::IpSetManager;
 use ditchddos_l7::layout::DirectoryLayout;
 use ditchddos_l7::server::L7Server;
-use ditchddos_l7::tls::ring_crypto_provider;
+use ditchddos_l7::tls::{AcmeChallengeStore, AcmeManager, ring_crypto_provider};
 use ditchddos_l7::waf::{BanPreset, BanRequest, BanSink, WafEngine};
 use ditchddos_l7::xdp::{BanTable, XdpControl};
 use http::header::{AUTHORIZATION, CONTENT_LENGTH, HOST, USER_AGENT};
@@ -44,7 +44,7 @@ fn static_domain(name: &str, root: &Path) -> DomainConfig {
             root_dir: root.to_path_buf(),
         },
         protocols: ProtocolConfig::default(),
-        tls: TlsCertConfig::Acme,
+        tls: TlsCertConfig::default(),
         limits: DomainLimits::default(),
         optimization: OptimizationConfig::default(),
         uptime_monitor: UptimeMonitorConfig::default(),
@@ -119,13 +119,27 @@ impl Worker {
             .await
             .expect("bind edge");
 
+        // No CA listens there, so every order fails at once.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .expect("free port");
+        let acme = AcmeManager::builder(
+            engine.clone(),
+            layout.clone(),
+            Arc::clone(server.cert_registry()),
+            Arc::new(AcmeChallengeStore::new()),
+        )
+        .directory_url(format!("http://{closed}/directory"))
+        .allow_plain_http_client()
+        .build();
+
         let api = WorkerApi::start(WorkerApiContext {
             engine: engine.clone(),
             layout: layout.clone(),
             ip_sets: ip_sets.clone(),
             error_pages,
             certs: Arc::clone(server.cert_registry()),
-            acme: None,
+            acme: Some(Arc::new(acme)),
             cache: server.response_cache().clone(),
             xdp: Arc::new(bans.clone()),
             xdp_active: false,
@@ -1752,4 +1766,28 @@ async fn the_panel_drives_a_worker_it_does_not_run_on() {
 
     server.shutdown().await;
     sync.shutdown().await;
+}
+
+#[tokio::test]
+async fn certificate_state_and_renewals_reach_every_node() {
+    let worker = Worker::start("edge-1").await;
+    let panel = Panel::new(&[&worker]);
+    panel.sync().await;
+
+    let listed = panel.manager.certificates().await;
+    let statuses = listed[0].result.as_ref().expect("certificates");
+    assert_eq!(statuses.len(), 1);
+    assert_eq!(statuses[0].domain, SITE);
+    assert_eq!(statuses[0].consecutive_failures, 0);
+
+    let renewed = panel.manager.renew_certificate(SITE).await;
+    assert!(renewed[0].result.is_err(), "no CA answers: {renewed:?}");
+    let listed = panel.manager.certificates().await;
+    let failed = &listed[0].result.as_ref().expect("certificates")[0];
+    assert_eq!(failed.consecutive_failures, 1);
+    assert!(failed.last_error.is_some());
+
+    let unknown = panel.manager.renew_certificate("other.example.com").await;
+    let error = unknown[0].result.as_ref().expect_err("unknown domain");
+    assert!(error.contains("not a configured domain"), "{error}");
 }

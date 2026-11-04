@@ -6,6 +6,7 @@ use super::wire::{
 };
 use crate::config::{ConfigEngine, DitchConfig};
 use crate::layout::DirectoryLayout;
+use crate::tls::RenewalStatus;
 use crate::waf::BanPreset;
 use crate::xdp::BanList;
 use bytes::Bytes;
@@ -415,6 +416,21 @@ impl ClusterManager {
         self.on_every_node(move |client, node| {
             let domain = Arc::clone(&domain);
             async move { client.purge_cache(&node, &domain).await }
+        })
+        .await
+    }
+
+    pub async fn certificates(&self) -> Vec<NodeReply<Vec<RenewalStatus>>> {
+        self.on_every_node(|client, node| async move { client.certificates(&node).await })
+            .await
+    }
+
+    /// Every node orders its own certificate, as each answers its own HTTP-01 challenges.
+    pub async fn renew_certificate(&self, domain: &str) -> Vec<NodeReply<RenewalStatus>> {
+        let domain = Arc::new(domain.to_owned());
+        self.on_every_node(move |client, node| {
+            let domain = Arc::clone(&domain);
+            async move { client.renew_certificate(&node, &domain).await }
         })
         .await
     }

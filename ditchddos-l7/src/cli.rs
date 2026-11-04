@@ -68,11 +68,23 @@ pub struct CliArgs {
     pub command: Option<Command>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Subcommand)]
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum Command {
     /// Runs every check a node applies to its configuration, for the role chosen with `--all`,
     /// `--waf-only` or `--panel-only`, and exits non-zero with the first error. Nothing is written.
     CheckConfig,
+    /// Asks the node running from the same base directory about its certificates.
+    Cert {
+        #[command(subcommand)]
+        action: CertCommand,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum CertCommand {
+    /// Orders a new ACME certificate for the domain now, whatever its schedule or auto-renew
+    /// setting say, and waits for the result.
+    Renew { domain: String },
 }
 
 impl CliArgs {

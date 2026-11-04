@@ -15,7 +15,7 @@ use crate::server::L7Server;
 use crate::server::admin::{
     AdminLimits, ApiResponse, Refusal, read_body, reply, run_admin_listener,
 };
-use crate::tls::{AcmeManager, CertRegistry};
+use crate::tls::{AcmeError, AcmeManager, CertRegistry, RenewalStatus};
 use crate::waf::BanPreset;
 use crate::xdp::{BanList, XdpControl};
 use http::header::AUTHORIZATION;
@@ -275,6 +275,10 @@ impl ApiState {
             (&Method::DELETE, ["cache", domain]) => reply(Ok(self.purge_cache(domain))),
             (&Method::DELETE, ["xdp", "bans", ip]) => reply(self.unban(ip)),
             (&Method::DELETE, ["xdp", "presets", preset]) => reply(self.flush_preset(preset)),
+            (&Method::GET, ["certificates"]) => reply(self.certificates()),
+            (&Method::POST, ["certificates", domain, "renew"]) => {
+                reply(self.renew_certificate(domain).await)
+            }
             _ => reply(Err::<(), _>(Refusal::not_found("unknown route"))),
         }
     }
@@ -406,6 +410,27 @@ impl ApiState {
         Ok(UnbanReply {
             removed: self.context.xdp.unban(ip.to_canonical()),
         })
+    }
+
+    fn acme(&self) -> Result<&AcmeManager, Refusal> {
+        self.context
+            .acme
+            .as_deref()
+            .ok_or_else(|| Refusal::new(StatusCode::CONFLICT, "this node orders no certificates"))
+    }
+
+    fn certificates(&self) -> Result<Vec<RenewalStatus>, Refusal> {
+        Ok(self.acme()?.renewal_statuses())
+    }
+
+    async fn renew_certificate(&self, domain: &str) -> Result<RenewalStatus, Refusal> {
+        self.acme()?
+            .renew_now(domain)
+            .await
+            .map_err(|err| match err {
+                AcmeError::NotAcmeDomain { .. } => Refusal::unprocessable(err),
+                err => Refusal::new(StatusCode::BAD_GATEWAY, err.to_string()),
+            })
     }
 
     fn flush_preset(&self, preset: &str) -> Result<FlushReply, Refusal> {

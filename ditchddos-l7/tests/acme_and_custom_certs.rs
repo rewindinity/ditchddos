@@ -5,13 +5,15 @@ use ditchddos_l7::config::{
     DomainWafConfig, ErrorPageConfig, HeadersConfig, OptimizationConfig, ProtocolConfig,
     TlsCertConfig, UptimeMonitorConfig,
 };
+use ditchddos_l7::control::{ControlError, ControlServer};
 use ditchddos_l7::layout::DirectoryLayout;
 use ditchddos_l7::server::{
     FnRequestHandler, L7Server, ReqBody, RequestContext, RespBody, empty_response_body,
     full_response_body,
 };
 use ditchddos_l7::tls::{
-    ACME_CHALLENGE_PREFIX, AcmeChallengeStore, AcmeManager, CertRegistry, ring_crypto_provider,
+    ACME_CHALLENGE_PREFIX, AcmeChallengeStore, AcmeError, AcmeManager, CertRegistry,
+    DEFAULT_ACME_CHECK_INTERVAL, RenewalStatus, ring_crypto_provider,
 };
 use http::header::{CACHE_CONTROL, CONTENT_TYPE, HOST, LOCATION};
 use http::{Method, Request, Response, StatusCode};
@@ -32,6 +34,7 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::fs;
 use std::net::SocketAddr;
+use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -128,8 +131,10 @@ async fn internal_acme_challenge_router_serves_from_ram_and_bypasses_waf_handler
 
     let config_engine = ConfigEngine::load_or_init_local(layout.config_file()).expect("config");
     let mut cfg = DitchConfig::default();
-    cfg.domains
-        .push(make_domain_config("waf.example.com", TlsCertConfig::Acme));
+    cfg.domains.push(make_domain_config(
+        "waf.example.com",
+        TlsCertConfig::default(),
+    ));
     config_engine.save_local(cfg).expect("save config");
 
     let handler_invocations = Arc::new(AtomicUsize::new(0));
@@ -389,6 +394,15 @@ struct IdentifierJson {
 #[derive(Deserialize)]
 struct NewOrderBody {
     identifiers: Vec<IdentifierJson>,
+    #[serde(default)]
+    replaces: Option<String>,
+}
+
+/// Days from now, for a domain's renewal information.
+#[derive(Clone, Copy)]
+struct AriWindow {
+    start_days: i64,
+    end_days: i64,
 }
 
 #[derive(Deserialize)]
@@ -414,6 +428,11 @@ struct MockCaState {
     domain_order_counts: HashMap<String, usize>,
     domain_lifetime_days: HashMap<String, Vec<i64>>,
     default_lifetime_days: i64,
+    offers_ari: bool,
+    ari_windows: HashMap<String, AriWindow>,
+    issued_ids: HashMap<String, String>,
+    replaces: Vec<(String, Option<String>)>,
+    rate_limited: HashMap<String, String>,
 }
 
 struct LocalAcmeCaServer {
@@ -456,6 +475,11 @@ impl LocalAcmeCaServer {
             domain_order_counts: HashMap::new(),
             domain_lifetime_days: domain_lifetimes,
             default_lifetime_days: default_days,
+            offers_ari: false,
+            ari_windows: HashMap::new(),
+            issued_ids: HashMap::new(),
+            replaces: Vec::new(),
+            rate_limited: HashMap::new(),
         }));
 
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
@@ -543,6 +567,33 @@ impl LocalAcmeCaServer {
         self.state.lock().expect("lock").account_contacts.clone()
     }
 
+    fn offer_ari(&self, domain: &str, window: AriWindow) {
+        let mut state = self.state.lock().expect("lock");
+        state.offers_ari = true;
+        state.ari_windows.insert(domain.to_string(), window);
+    }
+
+    fn rate_limit(&self, domain: &str, detail: &str) {
+        self.state
+            .lock()
+            .expect("lock")
+            .rate_limited
+            .insert(domain.to_string(), detail.to_string());
+    }
+
+    fn replaces(&self) -> Vec<(String, Option<String>)> {
+        self.state.lock().expect("lock").replaces.clone()
+    }
+
+    fn issued_id(&self, domain: &str) -> Option<String> {
+        let state = self.state.lock().expect("lock");
+        state
+            .issued_ids
+            .iter()
+            .find(|(_, issued_for)| issued_for.as_str() == domain)
+            .map(|(id, _)| id.clone())
+    }
+
     fn order_count(&self, domain: &str) -> usize {
         self.state
             .lock()
@@ -584,6 +635,18 @@ fn json_acme_response(
     resp
 }
 
+fn rfc3339(at: OffsetDateTime) -> String {
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        at.year(),
+        u8::from(at.month()),
+        at.day(),
+        at.hour(),
+        at.minute(),
+        at.second()
+    )
+}
+
 fn decode_jws(body_bytes: &[u8]) -> (JwsProtectedHeader, Vec<u8>) {
     let env: JwsEnvelope = serde_json::from_slice(body_bytes).expect("parse JWS envelope");
     let protected_bytes = BASE64_URL_SAFE_NO_PAD
@@ -621,17 +684,49 @@ async fn handle_mock_acme_request(
     let nonce = nonces.fetch_add(1, Ordering::Relaxed);
 
     if method == Method::GET && path == "/directory" {
-        return json_acme_response(
+        let mut directory = serde_json::json!({
+            "newNonce": format!("{base_url}/new-nonce"),
+            "newAccount": format!("{base_url}/new-acct"),
+            "newOrder": format!("{base_url}/new-order"),
+            "revokeCert": format!("{base_url}/revoke-cert"),
+        });
+        if state.lock().expect("lock").offers_ari {
+            directory["renewalInfo"] = format!("{base_url}/renewal-info").into();
+        }
+        return json_acme_response(StatusCode::OK, nonce, None, directory);
+    }
+
+    if method == Method::GET
+        && let Some(cert_id) = path.strip_prefix("/renewal-info/")
+    {
+        let window = {
+            let guard = state.lock().expect("lock");
+            guard
+                .issued_ids
+                .get(cert_id)
+                .and_then(|domain| guard.ari_windows.get(domain).copied())
+        };
+        let Some(window) = window else {
+            return json_acme_response(
+                StatusCode::NOT_FOUND,
+                nonce,
+                None,
+                serde_json::json!({ "type": "urn:ietf:params:acme:error:malformed" }),
+            );
+        };
+        let now = OffsetDateTime::now_utc();
+        let mut resp = json_acme_response(
             StatusCode::OK,
             nonce,
             None,
-            serde_json::json!({
-                "newNonce": format!("{base_url}/new-nonce"),
-                "newAccount": format!("{base_url}/new-acct"),
-                "newOrder": format!("{base_url}/new-order"),
-                "revokeCert": format!("{base_url}/revoke-cert"),
-            }),
+            serde_json::json!({ "suggestedWindow": {
+                "start": rfc3339(now + TimeDuration::days(window.start_days)),
+                "end": rfc3339(now + TimeDuration::days(window.end_days)),
+            }}),
         );
+        resp.headers_mut()
+            .insert("Retry-After", http::HeaderValue::from_static("21600"));
+        return resp;
     }
 
     if method == Method::HEAD && path == "/new-nonce" {
@@ -676,12 +771,32 @@ async fn handle_mock_acme_request(
         assert_eq!(order_req.identifiers[0].r#type, "dns");
         let domain = order_req.identifiers[0].value.clone();
 
+        let limited = {
+            let mut guard = state.lock().expect("lock");
+            guard
+                .replaces
+                .push((domain.clone(), order_req.replaces.clone()));
+            *guard.domain_order_counts.entry(domain.clone()).or_insert(0) += 1;
+            guard.rate_limited.get(&domain).cloned()
+        };
+        if let Some(detail) = limited {
+            return json_acme_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                nonce,
+                None,
+                serde_json::json!({
+                    "type": "urn:ietf:params:acme:error:rateLimited",
+                    "detail": detail,
+                    "status": 429,
+                }),
+            );
+        }
+
         let (order_id, order_url, authz_url) = {
             let mut guard = state.lock().expect("lock");
             let id = guard.next_id;
             guard.next_id += 1;
             let token = format!("tok_{id}_acmeVerificationToken");
-            *guard.domain_order_counts.entry(domain.clone()).or_insert(0) += 1;
             guard.orders.insert(
                 id,
                 MockOrderRecord {
@@ -701,17 +816,16 @@ async fn handle_mock_acme_request(
             )
         };
 
-        return json_acme_response(
-            StatusCode::CREATED,
-            nonce,
-            Some(&order_url),
-            serde_json::json!({
-                "status": "pending",
-                "identifiers": [{ "type": "dns", "value": domain }],
-                "authorizations": [authz_url],
-                "finalize": format!("{base_url}/finalize/{order_id}"),
-            }),
-        );
+        let mut order = serde_json::json!({
+            "status": "pending",
+            "identifiers": [{ "type": "dns", "value": domain }],
+            "authorizations": [authz_url],
+            "finalize": format!("{base_url}/finalize/{order_id}"),
+        });
+        if let Some(replaces) = order_req.replaces {
+            order["replaces"] = replaces.into();
+        }
+        return json_acme_response(StatusCode::CREATED, nonce, Some(&order_url), order);
     }
 
     if let Some(id_str) = path.strip_prefix("/authz/") {
@@ -828,14 +942,20 @@ async fn handle_mock_acme_request(
             (domain, days)
         };
 
+        // Every certificate lives 90 days, so one with less left was issued that much earlier.
         let now = OffsetDateTime::now_utc();
-        csr_params.params.not_before = now - TimeDuration::hours(1);
+        csr_params.params.not_before = now + TimeDuration::days(lifetime_days - 90);
         csr_params.params.not_after = now + TimeDuration::days(lifetime_days);
+        csr_params.params.use_authority_key_identifier_extension = true;
         let issued_leaf = csr_params.signed_by(issuer).expect("sign CSR with CA");
         let fullchain_pem = format!("{}{}", issued_leaf.pem(), ca_cert_pem);
+        let issued_id = instant_acme::CertificateIdentifier::try_from(issued_leaf.der())
+            .expect("certificate identifier")
+            .to_string();
 
         {
             let mut guard = state.lock().expect("lock");
+            guard.issued_ids.insert(issued_id, domain.clone());
             let rec = guard.orders.get_mut(&order_id).expect("order");
             rec.cert_pem = Some(fullchain_pem);
             rec.order_status = "valid";
@@ -922,11 +1042,14 @@ async fn automated_acme_provisions_renews_before_30_days_and_hot_swaps_without_d
     let config_engine = ConfigEngine::load_or_init_local(layout.config_file()).expect("config");
     let mut cfg = DitchConfig::default();
     cfg.listeners.acme_contact_email = Some("ssl-admin@example.com".to_string());
-    cfg.domains
-        .push(make_domain_config("auto.example.com", TlsCertConfig::Acme));
+    cfg.acme.renew_before_days = 30;
+    cfg.domains.push(make_domain_config(
+        "auto.example.com",
+        TlsCertConfig::default(),
+    ));
     cfg.domains.push(make_domain_config(
         "longlived.example.com",
-        TlsCertConfig::Acme,
+        TlsCertConfig::default(),
     ));
     config_engine.save_local(cfg).expect("save config");
 
@@ -950,7 +1073,6 @@ async fn automated_acme_provisions_renews_before_30_days_and_hot_swaps_without_d
         .retry_policy(fast_retry)
         // Hold scheduled cron to 1h initially so we inspect the 20-day cert and open a live TLS stream first.
         .check_interval(Duration::from_secs(3600))
-        .renew_before(Duration::from_secs(30 * 24 * 60 * 60))
         .build(),
     );
 
@@ -1112,7 +1234,7 @@ async fn automated_acme_provisions_renews_before_30_days_and_hot_swaps_without_d
     let mut cfg_with_third = (**config_engine.load()).clone();
     cfg_with_third.domains.push(make_domain_config(
         "restarted.example.com",
-        TlsCertConfig::Acme,
+        TlsCertConfig::default(),
     ));
     config_engine
         .save_local(cfg_with_third)
@@ -1140,4 +1262,401 @@ async fn automated_acme_provisions_renews_before_30_days_and_hot_swaps_without_d
 
     server.shutdown().await;
     ca.shutdown().await;
+}
+
+struct Rig {
+    _tmp: TempDir,
+    layout: DirectoryLayout,
+    engine: ConfigEngine,
+    registry: Arc<CertRegistry>,
+    ca: LocalAcmeCaServer,
+    manager: Arc<AcmeManager>,
+    server: L7Server,
+}
+
+/// Serves HTTP-01 answers without a background worker, so each test drives the checks itself.
+async fn rig(
+    domains: &[(&str, TlsCertConfig)],
+    lifetimes: &[(&str, Vec<i64>)],
+    before_issuing: impl FnOnce(&LocalAcmeCaServer),
+) -> Rig {
+    let tmp = TempDir::new().expect("tempdir");
+    let layout = DirectoryLayout::new(tmp.path());
+    layout.ensure_directories().expect("dirs");
+    let ca = LocalAcmeCaServer::spawn(
+        lifetimes
+            .iter()
+            .map(|(domain, days)| ((*domain).to_string(), days.clone()))
+            .collect(),
+        90,
+    )
+    .await;
+    before_issuing(&ca);
+
+    let engine = ConfigEngine::load_or_init_local(layout.config_file()).expect("config");
+    let mut cfg = DitchConfig::default();
+    for (domain, tls) in domains {
+        cfg.domains.push(make_domain_config(domain, tls.clone()));
+    }
+    engine.save_local(cfg).expect("save");
+
+    let registry = Arc::new(CertRegistry::new());
+    let challenges = Arc::new(AcmeChallengeStore::new());
+    let manager = Arc::new(
+        AcmeManager::builder(
+            engine.clone(),
+            layout.clone(),
+            Arc::clone(&registry),
+            Arc::clone(&challenges),
+        )
+        .directory_url(ca.directory_url())
+        .allow_plain_http_client()
+        .retry_policy(
+            RetryPolicy::new()
+                .initial_delay(Duration::from_millis(10))
+                .timeout(Duration::from_secs(5)),
+        )
+        .build(),
+    );
+    let server = L7Server::builder(engine.clone())
+        .acme_challenges(challenges)
+        .handler(FnRequestHandler::new(
+            |_req: Request<ReqBody>, _ctx| async { Response::new(full_response_body("ok")) },
+        ))
+        .http_bind("127.0.0.1:0".parse().expect("addr"))
+        .https_bind("127.0.0.1:0".parse().expect("addr"))
+        .bind_and_spawn()
+        .await
+        .expect("bind server");
+    ca.set_target_http_port(server.http_addr().port());
+
+    Rig {
+        _tmp: tmp,
+        layout,
+        engine,
+        registry,
+        ca,
+        manager,
+        server,
+    }
+}
+
+impl Rig {
+    fn status(&self, domain: &str) -> RenewalStatus {
+        self.manager
+            .renewal_statuses()
+            .into_iter()
+            .find(|status| status.domain == domain)
+            .expect("status")
+    }
+
+    fn days_left(&self, domain: &str) -> i64 {
+        let cert = self.registry.get_exact(domain).expect("certificate");
+        (cert.not_after_unix_secs() - now_secs() + 43_200) / 86_400
+    }
+
+    async fn shutdown(self) {
+        self.server.shutdown().await;
+        self.ca.shutdown().await;
+    }
+}
+
+fn now_secs() -> i64 {
+    OffsetDateTime::now_utc().unix_timestamp()
+}
+
+fn acme_tls(auto_renew: Option<bool>, renew_before_days: Option<u32>) -> TlsCertConfig {
+    TlsCertConfig::Acme {
+        auto_renew,
+        renew_before_days,
+    }
+}
+
+fn assert_near(actual: Option<u64>, expected: i64, label: &str) {
+    let actual = i64::try_from(actual.expect(label)).expect("time");
+    assert!(
+        (actual - expected).abs() < 120,
+        "{label}: {actual} vs {expected}"
+    );
+}
+
+#[tokio::test]
+async fn without_auto_renew_a_certificate_is_issued_once_and_renewed_only_on_request() {
+    let rig = rig(
+        &[
+            ("manual.example.com", acme_tls(Some(false), None)),
+            ("auto.example.com", TlsCertConfig::default()),
+        ],
+        &[
+            ("manual.example.com", vec![5, 90]),
+            ("auto.example.com", vec![5, 90]),
+        ],
+        |_| {},
+    )
+    .await;
+
+    let issued = rig.manager.reconcile_once().await;
+    assert_eq!(issued.provisioned_or_renewed, 2);
+    assert_eq!(rig.days_left("manual.example.com"), 5);
+
+    let checked = rig.manager.reconcile_once().await;
+    assert_eq!(
+        checked.provisioned_or_renewed, 1,
+        "only the auto domain is due"
+    );
+    assert_eq!(checked.next_check, DEFAULT_ACME_CHECK_INTERVAL);
+    assert_eq!(rig.ca.order_count("manual.example.com"), 1);
+    assert_eq!(rig.ca.order_count("auto.example.com"), 2);
+
+    let manual = rig.status("manual.example.com");
+    assert!(!manual.auto_renew);
+    assert_eq!(manual.renew_before_days, 7);
+    assert_eq!(manual.next_attempt, None);
+    let auto = rig.status("auto.example.com");
+    assert_near(
+        auto.next_attempt,
+        auto.expires_at.expect("expiry") - 7 * 86_400,
+        "the next renewal is 7 days before expiry",
+    );
+
+    let renewed = rig
+        .manager
+        .renew_now("Manual.Example.com")
+        .await
+        .expect("renewed on request");
+    assert_eq!(renewed.domain, "manual.example.com");
+    assert_eq!(renewed.next_attempt, None);
+    assert!(renewed.last_attempt.is_some());
+    assert_eq!(rig.days_left("manual.example.com"), 90);
+    assert_eq!(rig.ca.order_count("manual.example.com"), 2);
+
+    let unknown = rig.manager.renew_now("nope.example.com").await;
+    assert!(
+        matches!(unknown, Err(AcmeError::NotAcmeDomain { .. })),
+        "{unknown:?}"
+    );
+    rig.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_cas_suggested_window_wins_and_the_new_order_names_the_old_certificate() {
+    let rig = rig(
+        &[
+            ("early.example.com", TlsCertConfig::default()),
+            ("late.example.com", TlsCertConfig::default()),
+        ],
+        &[
+            ("early.example.com", vec![85, 90]),
+            ("late.example.com", vec![3, 90]),
+        ],
+        |ca| {
+            ca.offer_ari(
+                "early.example.com",
+                AriWindow {
+                    start_days: -2,
+                    end_days: -1,
+                },
+            );
+            ca.offer_ari(
+                "late.example.com",
+                AriWindow {
+                    start_days: 30,
+                    end_days: 31,
+                },
+            );
+        },
+    )
+    .await;
+
+    let issued = rig.manager.reconcile_once().await;
+    assert_eq!(issued.provisioned_or_renewed, 2);
+    let first_early = rig.ca.issued_id("early.example.com").expect("early id");
+
+    let checked = rig.manager.reconcile_once().await;
+    assert_eq!(checked.provisioned_or_renewed, 1);
+    assert_eq!(
+        rig.ca.order_count("early.example.com"),
+        2,
+        "ARI asked for it"
+    );
+    assert_eq!(
+        rig.ca.order_count("late.example.com"),
+        1,
+        "ARI outweighs the fixed window"
+    );
+    assert_eq!(rig.days_left("early.example.com"), 90);
+    let early_orders: Vec<Option<String>> = rig
+        .ca
+        .replaces()
+        .into_iter()
+        .filter(|(domain, _)| domain == "early.example.com")
+        .map(|(_, replaces)| replaces)
+        .collect();
+    assert_eq!(early_orders, [None, Some(first_early)]);
+
+    let late = rig.status("late.example.com");
+    let window = late.suggested_window.expect("suggested window");
+    assert_near(Some(window.start), now_secs() + 30 * 86_400, "window start");
+    let next = i64::try_from(late.next_attempt.expect("next")).expect("time");
+    assert!(next >= now_secs() + 30 * 86_400 - 120 && next <= now_secs() + 31 * 86_400);
+    rig.shutdown().await;
+}
+
+fn le_time(at: OffsetDateTime) -> String {
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC",
+        at.year(),
+        u8::from(at.month()),
+        at.day(),
+        at.hour(),
+        at.minute(),
+        at.second()
+    )
+}
+
+#[tokio::test]
+async fn failures_back_off_from_an_hour_and_a_rate_limit_holds_retries() {
+    let until = OffsetDateTime::now_utc() + TimeDuration::hours(5);
+    let rig = rig(
+        &[
+            ("limited.example.com", TlsCertConfig::default()),
+            ("*.wild.example.com", TlsCertConfig::default()),
+        ],
+        &[],
+        |ca| {
+            ca.rate_limit(
+                "limited.example.com",
+                &format!(
+                    "too many certificates (5) already issued for this exact set of identifiers \
+                     in the last 168h0m0s, retry after {}: see https://letsencrypt.org/docs/rate-limits/",
+                    le_time(until)
+                ),
+            );
+        },
+    )
+    .await;
+
+    let first = rig.manager.reconcile_once().await;
+    assert_eq!((first.failed, first.skipped_wildcard), (1, 1));
+    let limited = rig.status("limited.example.com");
+    assert_eq!(limited.consecutive_failures, 1);
+    assert!(
+        limited
+            .last_error
+            .as_deref()
+            .is_some_and(|error| error.contains("rateLimited")),
+        "{limited:?}"
+    );
+    assert_near(
+        limited.next_attempt,
+        until.unix_timestamp(),
+        "held until the limit ends",
+    );
+
+    let second = rig.manager.reconcile_once().await;
+    assert_eq!(second.failed, 0);
+    let wakes_at = now_secs() + i64::try_from(second.next_check.as_secs()).expect("secs");
+    assert!(
+        (wakes_at - until.unix_timestamp()).abs() < 120,
+        "the worker wakes when the hold ends: {second:?}"
+    );
+    assert_eq!(
+        rig.ca.order_count("limited.example.com"),
+        1,
+        "no order while held"
+    );
+
+    for (failures, hours) in [(1, 1), (2, 2), (3, 4)] {
+        assert!(rig.manager.renew_now("*.wild.example.com").await.is_err());
+        let wild = rig.status("*.wild.example.com");
+        assert_eq!(wild.consecutive_failures, failures);
+        assert_near(
+            wild.next_attempt,
+            now_secs() + hours * 3600,
+            "the retry doubles from an hour",
+        );
+    }
+    rig.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_cli_renews_through_the_control_socket_of_the_running_node() {
+    let rig = rig(
+        &[("cli.example.com", acme_tls(Some(false), Some(14)))],
+        &[("cli.example.com", vec![10, 90])],
+        |_| {},
+    )
+    .await;
+    rig.manager.reconcile_once().await;
+    assert_eq!(rig.days_left("cli.example.com"), 10);
+
+    let socket = rig.layout.control_socket();
+    let control = ControlServer::start(&socket, Arc::clone(&rig.manager))
+        .await
+        .expect("control socket");
+    let mode = fs::metadata(&socket).expect("socket").permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    assert!(matches!(
+        ControlServer::start(&socket, Arc::clone(&rig.manager)).await,
+        Err(ControlError::InUse { .. })
+    ));
+
+    let cli = |domain: &'static str| {
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_ditchddos"))
+            .arg("--base-dir")
+            .arg(rig.layout.base_dir())
+            .args(["cert", "renew", domain])
+            .output()
+    };
+    let renewed = cli("cli.example.com").await.expect("run cli");
+    let stdout = String::from_utf8_lossy(&renewed.stdout);
+    assert!(renewed.status.success(), "{renewed:?}");
+    assert!(
+        stdout.contains("cli.example.com: new certificate expiring in 90 days; auto-renew is off"),
+        "{stdout}"
+    );
+    assert_eq!(rig.ca.order_count("cli.example.com"), 2);
+
+    let refused = cli("other.example.com").await.expect("run cli");
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("not a configured domain"),
+        "{refused:?}"
+    );
+
+    control.shutdown().await;
+    assert!(!socket.exists());
+    let unreachable = cli("cli.example.com").await.expect("run cli");
+    assert!(!unreachable.status.success());
+    assert!(String::from_utf8_lossy(&unreachable.stderr).contains("is it running"));
+    rig.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_window_under_three_days_makes_the_worker_check_hourly() {
+    let rig = rig(
+        &[
+            ("short.example.com", acme_tls(None, Some(2))),
+            ("short-manual.example.com", acme_tls(Some(false), Some(2))),
+        ],
+        &[],
+        |_| {},
+    )
+    .await;
+    rig.manager.reconcile_once().await;
+    let checked = rig.manager.reconcile_once().await;
+    assert_eq!(checked.valid_unchanged, 2);
+    assert_eq!(checked.next_check, Duration::from_secs(3600));
+
+    let mut config = (**rig.engine.load()).clone();
+    config
+        .domains
+        .retain(|domain| domain.domain == "short-manual.example.com");
+    rig.engine.save_local(config).expect("save");
+    let manual_only = rig.manager.reconcile_once().await;
+    assert_eq!(
+        manual_only.next_check, DEFAULT_ACME_CHECK_INTERVAL,
+        "nothing renews by itself there"
+    );
+    rig.shutdown().await;
 }

@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use clap::Parser;
+use ditchddos_l7::cli::CertCommand;
 use ditchddos_l7::config::{ConfigCheck, ConfigEngine, LogFormat, spawn_database_watch};
 use ditchddos_l7::config_check::{check_config, validate_config};
 use ditchddos_l7::layout::DirectoryLayout;
@@ -10,6 +11,7 @@ use ditchddos_l7::{
 };
 use std::process::ExitCode;
 use std::sync::{Arc, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
@@ -20,8 +22,11 @@ fn main() -> Result<ExitCode> {
     let args = CliArgs::parse();
     init_logging(&args);
 
-    match args.command {
+    match &args.command {
         Some(Command::CheckConfig) => Ok(run_check_config(&args)),
+        Some(Command::Cert {
+            action: CertCommand::Renew { domain },
+        }) => Ok(run_cert_renew(&args, domain)),
         None => {
             tokio::runtime::Runtime::new()
                 .context("failed to start the async runtime")?
@@ -77,6 +82,63 @@ fn run_check_config(args: &CliArgs) -> ExitCode {
     }
 }
 
+#[cfg(unix)]
+fn run_cert_renew(args: &CliArgs, domain: &str) -> ExitCode {
+    use ditchddos_l7::control::{ControlReply, ControlRequest, send};
+
+    let layout = DirectoryLayout::with_config_path(args.base_dir(), args.config_path());
+    let request = ControlRequest::RenewCertificate {
+        domain: domain.to_owned(),
+    };
+    let sent = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| err.to_string())
+        .and_then(|runtime| {
+            runtime
+                .block_on(send(&layout.control_socket(), &request))
+                .map_err(|err| err.to_string())
+        });
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    let days_from_now = |at: u64| (at.saturating_sub(now) + 43_200) / 86_400;
+
+    match sent {
+        Ok(ControlReply::Renewed { status }) => {
+            let expires = status.expires_at.map_or_else(
+                || "with no expiry read".to_string(),
+                |at| {
+                    format!(
+                        "expiring in {} days",
+                        days_from_now(u64::try_from(at).unwrap_or(0))
+                    )
+                },
+            );
+            let next = status.next_attempt.map_or_else(
+                || "auto-renew is off".to_string(),
+                |at| format!("next renewal in {} days", days_from_now(at)),
+            );
+            println!("{}: new certificate {expires}; {next}", status.domain);
+            ExitCode::SUCCESS
+        }
+        Ok(ControlReply::Failed { error }) => {
+            eprintln!("{domain}: renewal failed: {error}");
+            ExitCode::FAILURE
+        }
+        Err(err) => {
+            eprintln!("{domain}: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn run_cert_renew(_args: &CliArgs, domain: &str) -> ExitCode {
+    eprintln!("{domain}: the control socket needs a Unix system");
+    ExitCode::FAILURE
+}
+
 async fn run(args: CliArgs) -> Result<()> {
     ditchddos_l7::server::raise_nofile_limit();
     let runtime = RuntimeContext::bootstrap(&args)
@@ -125,6 +187,24 @@ async fn run(args: CliArgs) -> Result<()> {
         } else {
             None
         };
+        #[cfg(unix)]
+        let control = match server.acme_manager() {
+            Some(acme) => {
+                match ditchddos_l7::control::ControlServer::start(
+                    runtime.layout.control_socket(),
+                    Arc::clone(acme),
+                )
+                .await
+                {
+                    Ok(control) => Some(control),
+                    Err(err) => {
+                        error!(%err, "Running without the control socket; `ditchddos cert renew` cannot reach this node");
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
         let metrics = start_metrics(
             &runtime,
             Some(runtime.bans.clone()),
@@ -161,6 +241,10 @@ async fn run(args: CliArgs) -> Result<()> {
         }
         if let Some(worker_api) = worker_api {
             worker_api.shutdown().await;
+        }
+        #[cfg(unix)]
+        if let Some(control) = control {
+            control.shutdown().await;
         }
         server.shutdown().await;
         runtime.save_ban_snapshot().await;

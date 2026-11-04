@@ -355,7 +355,7 @@ impl CertRegistry {
                     );
                     next_map.insert(domain_key, registered);
                 }
-                TlsCertConfig::Acme => {
+                TlsCertConfig::Acme { .. } => {
                     if let Some((acme_cert, acme_key)) =
                         find_existing_acme_cert_pair(&domain_key, layout.certs_acme_dir())
                     {
@@ -433,7 +433,7 @@ impl CertRegistry {
                         }
                     }
                 }
-                TlsCertConfig::Acme => {
+                TlsCertConfig::Acme { .. } => {
                     if let Some(existing) = current_snapshot.get(&domain_key)
                         && existing.source() == CertSource::Acme
                     {

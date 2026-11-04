@@ -429,7 +429,7 @@ async fn per_domain_tls_policy_sni_selection_domain_fronting_and_hot_reload() {
             tls12: false,
             tls13: true,
         },
-        TlsCertConfig::Acme,
+        TlsCertConfig::default(),
     ));
 
     cfg.domains.push(make_domain_config(
@@ -441,7 +441,7 @@ async fn per_domain_tls_policy_sni_selection_domain_fronting_and_hot_reload() {
             tls12: true,
             tls13: false,
         },
-        TlsCertConfig::Acme,
+        TlsCertConfig::default(),
     ));
 
     cfg.domains.push(make_domain_config(
@@ -453,7 +453,7 @@ async fn per_domain_tls_policy_sni_selection_domain_fronting_and_hot_reload() {
             tls12: true,
             tls13: true,
         },
-        TlsCertConfig::Acme,
+        TlsCertConfig::default(),
     ));
 
     config_engine.save_local(cfg).expect("save config");
@@ -623,7 +623,7 @@ async fn per_domain_tls_policy_sni_selection_domain_fronting_and_hot_reload() {
         updated_cfg.domains.push(make_domain_config(
             "hot.example.com",
             ProtocolConfig::default(),
-            TlsCertConfig::Acme,
+            TlsCertConfig::default(),
         ));
         config_engine.save_local(updated_cfg).expect("hot save");
 

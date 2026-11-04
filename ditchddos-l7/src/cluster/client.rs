@@ -3,6 +3,7 @@ use super::tls::client_config;
 use super::wire::{API_PREFIX, ConfigReply, FileDigest, FlushReply, NodeState, UnbanReply};
 use crate::config::DitchConfig;
 use crate::server::admin::ErrorReply;
+use crate::tls::RenewalStatus;
 use crate::waf::BanPreset;
 use crate::xdp::BanList;
 use bytes::Bytes;
@@ -24,6 +25,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Kept short because a sync round waits for its slowest node.
 const QUERY_TIMEOUT: Duration = Duration::from_secs(15);
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(120);
+/// An ACME order waits for the CA to validate the domain.
+const RENEW_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const MAX_REPLY_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -267,6 +270,30 @@ impl ClusterClient {
             .unwrap_or_default();
         let path = format!("xdp/presets/{name}");
         self.json(node, Method::DELETE, &path, Bytes::new(), QUERY_TIMEOUT)
+            .await
+    }
+
+    pub(super) async fn certificates(
+        &self,
+        node: &NodeAddress,
+    ) -> Result<Vec<RenewalStatus>, ClusterError> {
+        self.json(
+            node,
+            Method::GET,
+            "certificates",
+            Bytes::new(),
+            QUERY_TIMEOUT,
+        )
+        .await
+    }
+
+    pub(super) async fn renew_certificate(
+        &self,
+        node: &NodeAddress,
+        domain: &str,
+    ) -> Result<RenewalStatus, ClusterError> {
+        let path = format!("certificates/{domain}/renew");
+        self.json(node, Method::POST, &path, Bytes::new(), RENEW_TIMEOUT)
             .await
     }
 }

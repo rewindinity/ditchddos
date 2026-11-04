@@ -225,6 +225,12 @@ impl DirectoryLayout {
         self.state_dir.join(BANS_FILE)
     }
 
+    /// The `0700` state directory is what keeps it to the account running DitchDDoS.
+    #[must_use]
+    pub fn control_socket(&self) -> PathBuf {
+        self.state_dir.join("control.sock")
+    }
+
     #[must_use]
     pub fn ban_snapshot_file(&self) -> PathBuf {
         self.state_dir.join("ban-snapshot.json")

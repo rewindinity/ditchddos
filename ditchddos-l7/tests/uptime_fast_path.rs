@@ -147,7 +147,7 @@ fn domain_config(name: &str, mode: DomainMode, verify_mode: MonitorVerifyMode) -
         domain: name.to_string(),
         mode,
         protocols: ProtocolConfig::default(),
-        tls: TlsCertConfig::Acme,
+        tls: TlsCertConfig::default(),
         limits: DomainLimits::default(),
         optimization: OptimizationConfig::default(),
         uptime_monitor: UptimeMonitorConfig {

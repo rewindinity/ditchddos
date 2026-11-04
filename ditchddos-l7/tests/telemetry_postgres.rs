@@ -583,7 +583,7 @@ fn proxied(backend: SocketAddr) -> DomainConfig {
         domain: HOST_NAME.to_string(),
         mode: DomainMode::proxy(format!("http://{backend}")),
         protocols: ProtocolConfig::default(),
-        tls: TlsCertConfig::Acme,
+        tls: TlsCertConfig::default(),
         limits: DomainLimits::default(),
         optimization: OptimizationConfig::default(),
         uptime_monitor: UptimeMonitorConfig::default(),

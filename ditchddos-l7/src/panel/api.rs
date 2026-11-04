@@ -10,7 +10,9 @@ use crate::config_check::validate_config;
 use crate::ipset::{IpSetCategory, parse_cidr_entry};
 use crate::proxy::validate_upstream;
 use crate::server::admin::{ApiResponse, Refusal, json_response, read_body, reply};
-use crate::tls::{is_valid_dns_domain_or_wildcard, load_certified_key_from_pem_bytes};
+use crate::tls::{
+    RenewalStatus, is_valid_dns_domain_or_wildcard, load_certified_key_from_pem_bytes,
+};
 use crate::waf::BanPreset;
 use crate::xdp::BanList;
 use bytes::Bytes;
@@ -124,9 +126,30 @@ struct NodeBans {
 }
 
 #[derive(Debug, Serialize)]
+struct NodeCertificates {
+    node: String,
+    certificates: Option<Vec<RenewalStatus>>,
+    error: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct NodeRenewal {
+    node: String,
+    status: Option<RenewalStatus>,
+    error: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
 struct NodeOutcome {
     node: String,
     error: Option<String>,
+}
+
+fn split<T>(result: Result<T, String>) -> (Option<T>, Option<String>) {
+    match result {
+        Ok(value) => (Some(value), None),
+        Err(error) => (None, Some(error)),
+    }
 }
 
 fn outcomes<T>(replies: Vec<NodeReply<T>>) -> Vec<NodeOutcome> {
@@ -441,6 +464,10 @@ impl Panel {
             (&Method::PUT, ["domains", name, "certificate"]) => {
                 reply(self.upload_certificate(name, req).await)
             }
+            (&Method::POST, ["domains", name, "certificate", "renew"]) => {
+                reply(self.renew_certificate(name).await)
+            }
+            (&Method::GET, ["certificates"]) => reply(Ok(self.certificates().await)),
 
             (&Method::GET, ["settings"]) => reply(Ok(self.settings())),
             (&Method::PUT, ["settings", "telemetry"]) => reply(self.update_telemetry(req).await),
@@ -706,6 +733,70 @@ impl Panel {
             local.cache.invalidate_domain(domain);
         }
         Ok(outcomes(self.context.manager.purge_cache(domain).await))
+    }
+
+    fn local_acme(&self) -> Option<&Arc<crate::tls::AcmeManager>> {
+        self.context.local.as_ref()?.refresh.acme.as_ref()
+    }
+
+    /// This node first, where it orders certificates, then every worker.
+    async fn certificates(&self) -> Vec<NodeCertificates> {
+        let local = self.local_acme().map(|acme| NodeCertificates {
+            node: self.context.engine.load().node_id.clone(),
+            certificates: Some(acme.renewal_statuses()),
+            error: None,
+        });
+        let workers = self.context.manager.certificates().await;
+        local
+            .into_iter()
+            .chain(workers.into_iter().map(|reply| {
+                let (certificates, error) = split(reply.result);
+                NodeCertificates {
+                    node: reply.url,
+                    certificates,
+                    error,
+                }
+            }))
+            .collect()
+    }
+
+    async fn renew_certificate(&self, name: &str) -> Result<Vec<NodeRenewal>, Refusal> {
+        let config = self.context.engine.snapshot();
+        let configured = &config.domains[find_domain_index(&config, name)?];
+        if config.acme.policy_for(&configured.tls).is_none() {
+            return Err(Refusal::unprocessable(format!(
+                "{} uses a custom certificate",
+                configured.domain
+            )));
+        }
+        let domain = normalize_domain(&configured.domain).into_owned();
+
+        let local = async {
+            match self.local_acme() {
+                Some(acme) => Some(acme.renew_now(&domain).await),
+                None => None,
+            }
+        };
+        let (local, workers) = tokio::join!(local, self.context.manager.renew_certificate(&domain));
+        let local = local.map(|renewed| {
+            let (status, error) = split(renewed.map_err(|err| err.to_string()));
+            NodeRenewal {
+                node: config.node_id.clone(),
+                status,
+                error,
+            }
+        });
+        Ok(local
+            .into_iter()
+            .chain(workers.into_iter().map(|reply| {
+                let (status, error) = split(reply.result);
+                NodeRenewal {
+                    node: reply.url,
+                    status,
+                    error,
+                }
+            }))
+            .collect())
     }
 
     async fn upload_certificate(

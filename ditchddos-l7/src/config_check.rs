@@ -1,6 +1,6 @@
 use crate::cli::OperatingMode;
 use crate::cluster::check_cluster_config;
-use crate::config::DitchConfig;
+use crate::config::{DitchConfig, MAX_RENEW_BEFORE_DAYS, TlsCertConfig};
 use crate::edge::Edge;
 use crate::layout::DirectoryLayout;
 use crate::metrics::{MetricsError, check_metrics_config, has_usable_token};
@@ -16,6 +16,7 @@ use std::net::SocketAddr;
 pub fn validate_config(config: &DitchConfig) -> Result<(), String> {
     WafEngine::validate(config).map_err(|err| err.to_string())?;
     Edge::validate(config).map_err(|err| err.to_string())?;
+    check_renewal_windows(config)?;
 
     let listeners = &config.listeners;
     for (name, address) in [
@@ -50,6 +51,30 @@ pub fn validate_config(config: &DitchConfig) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn check_renewal_windows(config: &DitchConfig) -> Result<(), String> {
+    let domains = config.domains.iter().filter_map(|domain| match domain.tls {
+        TlsCertConfig::Acme {
+            renew_before_days: Some(days),
+            ..
+        } => Some((
+            format!("domain `{}`: tls.renew_before_days", domain.domain),
+            days,
+        )),
+        _ => None,
+    });
+    std::iter::once((
+        "acme.renew_before_days".to_string(),
+        config.acme.renew_before_days,
+    ))
+    .chain(domains)
+    .find(|(_, days)| !(1..=MAX_RENEW_BEFORE_DAYS).contains(days))
+    .map_or(Ok(()), |(name, days)| {
+        Err(format!(
+            "{name} must be between 1 and {MAX_RENEW_BEFORE_DAYS}, not {days}"
+        ))
+    })
 }
 
 /// [`validate_config`] plus what this node would load or refuse at startup in `mode`: TLS files,
@@ -90,7 +115,7 @@ pub fn check_config(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{DomainConfig, PanelTlsConfig, PathMatchType, TlsCertConfig};
+    use crate::config::{DomainConfig, PanelTlsConfig, PathMatchType};
     use tempfile::TempDir;
 
     fn layout() -> (TempDir, DirectoryLayout) {
@@ -181,6 +206,23 @@ mod tests {
                     config
                 },
                 "metrics.bind",
+            ),
+            (
+                {
+                    let mut config = with_domain(|_| {});
+                    config.acme.renew_before_days = 0;
+                    config
+                },
+                "acme.renew_before_days",
+            ),
+            (
+                with_domain(|domain| {
+                    domain.tls = TlsCertConfig::Acme {
+                        auto_renew: None,
+                        renew_before_days: Some(400),
+                    };
+                }),
+                "tls.renew_before_days must be between 1 and 365, not 400",
             ),
             (
                 {

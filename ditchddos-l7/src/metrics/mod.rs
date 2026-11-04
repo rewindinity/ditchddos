@@ -169,6 +169,13 @@ pub struct Metrics {
     connections: [AtomicI64; Protocol::ALL.len()],
     telemetry_dropped: AtomicU64,
     acme: DashMap<String, AcmeAttempt>,
+    acme_schedule: DashMap<String, AcmeSchedule>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct AcmeSchedule {
+    next_attempt_unix_secs: Option<u64>,
+    failures: u32,
 }
 
 impl Metrics {
@@ -248,6 +255,16 @@ impl Metrics {
             AcmeAttempt {
                 succeeded,
                 at_unix_secs,
+            },
+        );
+    }
+
+    pub fn acme_schedule(&self, domain: &str, next_attempt_unix_secs: Option<u64>, failures: u32) {
+        self.acme_schedule.insert(
+            domain.to_owned(),
+            AcmeSchedule {
+                next_attempt_unix_secs,
+                failures,
             },
         );
     }
@@ -432,6 +449,41 @@ impl Metrics {
                 attempt.at_unix_secs,
             );
         }
+
+        let schedules: Vec<_> = domains
+            .iter()
+            .filter_map(|(label, key)| {
+                self.acme_schedule
+                    .get(*key)
+                    .map(|schedule| (*label, *schedule))
+            })
+            .collect();
+        out.header(
+            "ditchddos_acme_next_renewal_timestamp_seconds",
+            "gauge",
+            "When the next ACME order for the domain is due. Absent while auto-renew is off.",
+        );
+        for (domain, schedule) in &schedules {
+            if let Some(next) = schedule.next_attempt_unix_secs {
+                out.sample(
+                    "ditchddos_acme_next_renewal_timestamp_seconds",
+                    &[("domain", domain)],
+                    next,
+                );
+            }
+        }
+        out.header(
+            "ditchddos_acme_renewal_failures",
+            "gauge",
+            "ACME orders for the domain that failed in a row.",
+        );
+        for (domain, schedule) in &schedules {
+            out.sample(
+                "ditchddos_acme_renewal_failures",
+                &[("domain", domain)],
+                schedule.failures,
+            );
+        }
     }
 }
 
@@ -591,5 +643,29 @@ mod tests {
 
         assert!(text.contains("ditchddos_acme_last_renewal_success{domain=\"A.example\"} 0\n"));
         assert!(!text.contains("b.example"));
+    }
+
+    #[test]
+    fn the_renewal_schedule_shows_the_next_attempt_and_failures_in_a_row() {
+        let metrics = leaked();
+        metrics.acme_schedule("a.example", Some(1_800_000_000), 2);
+        metrics.acme_schedule("manual.example", None, 0);
+
+        let mut out = Exposition::default();
+        metrics.render_acme(
+            &mut out,
+            &[
+                ("A.example", "a.example"),
+                ("manual.example", "manual.example"),
+            ],
+        );
+        let text = out.finish();
+
+        assert!(text.contains(
+            "ditchddos_acme_next_renewal_timestamp_seconds{domain=\"A.example\"} 1800000000\n"
+        ));
+        assert!(!text.contains("ditchddos_acme_next_renewal_timestamp_seconds{domain=\"manual"));
+        assert!(text.contains("ditchddos_acme_renewal_failures{domain=\"A.example\"} 2\n"));
+        assert!(text.contains("ditchddos_acme_renewal_failures{domain=\"manual.example\"} 0\n"));
     }
 }

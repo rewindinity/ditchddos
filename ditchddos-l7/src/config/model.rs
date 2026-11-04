@@ -66,6 +66,7 @@ pub struct DitchConfig {
     pub metrics: MetricsConfig,
     pub logging: LoggingConfig,
     pub xdp: XdpConfig,
+    pub acme: AcmeConfig,
     /// Added to the built-in JA4 list for every domain, so new tool versions need no release.
     pub ja4_tool_fingerprints: Vec<String>,
     pub domains: Vec<DomainConfig>,
@@ -146,6 +147,7 @@ impl Default for DitchConfig {
             metrics: MetricsConfig::default(),
             logging: LoggingConfig::default(),
             xdp: XdpConfig::default(),
+            acme: AcmeConfig::default(),
             ja4_tool_fingerprints: Vec::new(),
             domains: Vec::new(),
         }
@@ -503,15 +505,75 @@ impl Default for ProtocolConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum TlsCertConfig {
-    #[default]
-    Acme,
+    /// Fields left out follow the global `acme` settings.
+    Acme {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auto_renew: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        renew_before_days: Option<u32>,
+    },
     Custom {
         cert_path: PathBuf,
         key_path: PathBuf,
     },
+}
+
+impl Default for TlsCertConfig {
+    fn default() -> Self {
+        Self::Acme {
+            auto_renew: None,
+            renew_before_days: None,
+        }
+    }
+}
+
+pub const MAX_RENEW_BEFORE_DAYS: u32 = 365;
+
+/// Let's Encrypt account and renewal settings shared by every domain in `acme` TLS mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AcmeConfig {
+    /// Off, a certificate is issued once and renewed only on request. A missing one is still
+    /// issued.
+    pub auto_renew: bool,
+    /// A window the CA suggests through ARI takes precedence.
+    pub renew_before_days: u32,
+}
+
+impl Default for AcmeConfig {
+    fn default() -> Self {
+        Self {
+            auto_renew: true,
+            renew_before_days: 7,
+        }
+    }
+}
+
+/// What the renewal worker follows for one domain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RenewalPolicy {
+    pub auto_renew: bool,
+    pub renew_before_days: u32,
+}
+
+impl AcmeConfig {
+    /// `None` for a domain that does not take its certificate from ACME.
+    #[must_use]
+    pub fn policy_for(&self, tls: &TlsCertConfig) -> Option<RenewalPolicy> {
+        match tls {
+            TlsCertConfig::Acme {
+                auto_renew,
+                renew_before_days,
+            } => Some(RenewalPolicy {
+                auto_renew: auto_renew.unwrap_or(self.auto_renew),
+                renew_before_days: renew_before_days.unwrap_or(self.renew_before_days),
+            }),
+            TlsCertConfig::Custom { .. } => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1571,6 +1633,49 @@ mod tests {
                 format!("\"{}\"", action.as_str())
             );
         }
+    }
+
+    #[test]
+    fn a_domain_overrides_the_global_renewal_settings_field_by_field() {
+        let acme = AcmeConfig {
+            auto_renew: false,
+            renew_before_days: 10,
+        };
+        let parse = |json: serde_json::Value| -> TlsCertConfig {
+            serde_json::from_value(json).expect("tls")
+        };
+
+        let legacy = parse(serde_json::json!({ "mode": "acme" }));
+        assert_eq!(legacy, TlsCertConfig::default());
+        assert_eq!(
+            serde_json::to_value(&legacy).expect("json"),
+            serde_json::json!({ "mode": "acme" })
+        );
+        assert_eq!(
+            acme.policy_for(&legacy),
+            Some(RenewalPolicy {
+                auto_renew: false,
+                renew_before_days: 10
+            })
+        );
+
+        let own = parse(serde_json::json!({ "mode": "acme", "auto_renew": true }));
+        assert_eq!(
+            acme.policy_for(&own),
+            Some(RenewalPolicy {
+                auto_renew: true,
+                renew_before_days: 10
+            })
+        );
+        let custom = parse(serde_json::json!({
+            "mode": "custom", "cert_path": "a.pem", "key_path": "a.key"
+        }));
+        assert_eq!(acme.policy_for(&custom), None);
+
+        let config: DitchConfig = serde_json::from_str("{}").expect("empty");
+        assert_eq!(config.acme, AcmeConfig::default());
+        assert!(config.acme.auto_renew);
+        assert_eq!(config.acme.renew_before_days, 7);
     }
 
     #[test]

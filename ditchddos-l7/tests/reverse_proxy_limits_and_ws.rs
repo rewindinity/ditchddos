@@ -88,7 +88,7 @@ fn make_proxy_domain(domain: &str, backend_url: String, limits: DomainLimits) ->
         domain: domain.to_string(),
         mode: DomainMode::proxy(backend_url),
         protocols: ProtocolConfig::default(),
-        tls: TlsCertConfig::Acme,
+        tls: TlsCertConfig::default(),
         limits,
         optimization: OptimizationConfig::default(),
         uptime_monitor: UptimeMonitorConfig::default(),

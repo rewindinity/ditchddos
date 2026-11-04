@@ -1,4 +1,9 @@
-use crate::config::{ConfigEngine, DitchConfig, TlsCertConfig, normalize_domain};
+use super::renewal::{
+    ALREADY_REPLACED, AriSchedule, DomainRenewal, RenewalStatus, SHORT_WINDOW,
+    SHORT_WINDOW_CHECK_INTERVAL, SuggestedWindow, ari_refresh_delay, fixed_due, pick_in_window,
+    problem_type, rate_limit_wait, renewal_window, retry_delay, unix_secs,
+};
+use crate::config::{ConfigEngine, DitchConfig, RenewalPolicy, normalize_domain};
 use crate::layout::DirectoryLayout;
 use crate::tls::cert::{
     CertRegistry, CertSource, RegisteredCert, TlsError, acme_cert_paths,
@@ -11,12 +16,14 @@ use hyper_util::client::legacy::Client as HyperClient;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
 use instant_acme::{
-    Account, AccountBuilder, AccountCredentials, AuthorizationStatus, BodyWrapper, ChallengeType,
-    HttpClient, Identifier, LetsEncrypt, NewAccount, NewOrder, OrderStatus, RetryPolicy,
+    Account, AccountBuilder, AccountCredentials, AuthorizationStatus, BodyWrapper,
+    CertificateIdentifier, ChallengeType, HttpClient, Identifier, LetsEncrypt, NewAccount,
+    NewOrder, OrderStatus, RetryPolicy,
 };
+use ring::rand::{SecureRandom, SystemRandom};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -24,15 +31,16 @@ use std::time::{Duration, SystemTime};
 use thiserror::Error;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{Mutex, Notify, watch};
-use tokio::time::MissedTickBehavior;
 use tracing::{debug, info, warn};
 
 pub const ACME_CHALLENGE_PREFIX: &str = "/.well-known/acme-challenge/";
 pub const DEFAULT_ACME_CHECK_INTERVAL: Duration = Duration::from_secs(12 * 60 * 60);
-pub const DEFAULT_ACME_RENEW_BEFORE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 #[derive(Debug, Error)]
 pub enum AcmeError {
+    #[error("`{domain}` is not a configured domain in ACME certificate mode")]
+    NotAcmeDomain { domain: String },
+
     #[error("invalid DNS domain identifier `{domain}` for ACME order")]
     InvalidDomain { domain: String },
 
@@ -168,6 +176,8 @@ pub struct AcmeReconcileReport {
     pub valid_unchanged: usize,
     pub skipped_wildcard: usize,
     pub failed: usize,
+    /// How long the worker sleeps before checking again.
+    pub next_check: Duration,
 }
 
 #[derive(Clone)]
@@ -201,7 +211,6 @@ pub struct AcmeManagerBuilder {
     cert_registry: Arc<CertRegistry>,
     challenge_store: Arc<AcmeChallengeStore>,
     check_interval: Duration,
-    renew_before: Duration,
     retry_policy: RetryPolicy,
     directory_url_override: Option<String>,
     transport: AcmeHttpTransport,
@@ -221,7 +230,6 @@ impl AcmeManagerBuilder {
             cert_registry,
             challenge_store,
             check_interval: DEFAULT_ACME_CHECK_INTERVAL,
-            renew_before: DEFAULT_ACME_RENEW_BEFORE,
             retry_policy: RetryPolicy::new(),
             directory_url_override: None,
             transport: AcmeHttpTransport::PlatformTls,
@@ -231,12 +239,6 @@ impl AcmeManagerBuilder {
     #[must_use]
     pub const fn check_interval(mut self, interval: Duration) -> Self {
         self.check_interval = interval;
-        self
-    }
-
-    #[must_use]
-    pub const fn renew_before(mut self, window: Duration) -> Self {
-        self.renew_before = window;
         self
     }
 
@@ -281,11 +283,11 @@ impl AcmeManagerBuilder {
             cert_registry: self.cert_registry,
             challenge_store: self.challenge_store,
             check_interval: self.check_interval,
-            renew_before: self.renew_before,
             retry_policy: self.retry_policy,
             directory_url_override: self.directory_url_override,
             transport: self.transport,
             accounts: Mutex::new(HashMap::new()),
+            renewals: std::sync::Mutex::default(),
             reconcile_lock: Mutex::new(()),
             reconcile_notify: Arc::new(Notify::new()),
         }
@@ -298,11 +300,12 @@ pub struct AcmeManager {
     cert_registry: Arc<CertRegistry>,
     challenge_store: Arc<AcmeChallengeStore>,
     check_interval: Duration,
-    renew_before: Duration,
     retry_policy: RetryPolicy,
     directory_url_override: Option<String>,
     transport: AcmeHttpTransport,
     accounts: Mutex<HashMap<String, Account>>,
+    /// Never held across an `await`.
+    renewals: std::sync::Mutex<HashMap<String, DomainRenewal>>,
     reconcile_lock: Mutex<()>,
     reconcile_notify: Arc<Notify>,
 }
@@ -311,7 +314,6 @@ impl fmt::Debug for AcmeManager {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AcmeManager")
             .field("check_interval", &self.check_interval)
-            .field("renew_before", &self.renew_before)
             .field("directory_url_override", &self.directory_url_override)
             .finish_non_exhaustive()
     }
@@ -343,11 +345,6 @@ impl AcmeManager {
         self.check_interval
     }
 
-    #[must_use]
-    pub const fn renew_before(&self) -> Duration {
-        self.renew_before
-    }
-
     pub fn trigger_reconcile(&self) {
         self.reconcile_notify.notify_one();
     }
@@ -358,88 +355,296 @@ impl AcmeManager {
         self.cert_registry
             .reconcile_from_config_lenient(&cfg, &self.layout);
 
-        let now = SystemTime::now();
         let mut report = AcmeReconcileReport::default();
+        let mut sleep = self.base_interval();
+        let mut tracked = HashSet::new();
 
         for domain_cfg in &cfg.domains {
-            if !matches!(domain_cfg.tls, TlsCertConfig::Acme) {
+            let Some(policy) = cfg.acme.policy_for(&domain_cfg.tls) else {
+                continue;
+            };
+            let domain = normalize_domain(&domain_cfg.domain).into_owned();
+            if domain.is_empty() {
                 continue;
             }
-
-            let domain_key = normalize_domain(&domain_cfg.domain).into_owned();
-            if domain_key.is_empty() {
-                continue;
-            }
-
-            if domain_key.starts_with("*.") {
+            if domain.starts_with("*.") {
                 warn!(
-                    domain = %domain_key,
+                    domain = %domain,
                     "Skipping automatic HTTP-01 ACME order for wildcard domain; upload a custom certificate instead"
                 );
                 report.skipped_wildcard += 1;
                 continue;
             }
+            tracked.insert(domain.clone());
 
-            let needs_order = match self.cert_registry.get_exact(&domain_key) {
-                None => true,
-                Some(entry) if entry.source() != CertSource::Acme => true,
-                Some(entry) => entry.expires_within(now, self.renew_before),
+            let now = SystemTime::now();
+            let held = self.held_certificate(&domain);
+            let due = match &held {
+                None => Some(now),
+                Some(_) if !policy.auto_renew => None,
+                Some(cert) => Some(self.due_time(&domain, cert, policy, &cfg, now).await),
             };
-
-            if !needs_order {
-                report.valid_unchanged += 1;
-                continue;
+            let due = due.map(|due| {
+                self.update(&domain, |state| {
+                    let due = state.retry_at.map_or(due, |retry_at| due.max(retry_at));
+                    state.next_attempt = Some(due);
+                    due
+                })
+            });
+            if due.is_none() {
+                self.update(&domain, |state| state.next_attempt = None);
+            }
+            if policy.auto_renew
+                && held
+                    .as_ref()
+                    .is_some_and(|cert| renewal_window(cert, policy) < SHORT_WINDOW)
+            {
+                sleep = sleep.min(SHORT_WINDOW_CHECK_INTERVAL);
             }
 
-            match self.provision_domain_inner(&domain_key, &cfg).await {
-                Ok(_) => {
-                    report.provisioned_or_renewed += 1;
+            match due {
+                Some(due) if due <= now => {
+                    match self.attempt(&domain, &cfg, held.as_ref(), policy).await {
+                        Ok(_) => report.provisioned_or_renewed += 1,
+                        Err(_) => report.failed += 1,
+                    }
                 }
-                Err(err) => {
-                    warn!(
-                        domain = %domain_key,
-                        error = %err,
-                        "ACME certificate provisioning or renewal failed"
-                    );
-                    report.failed += 1;
-                }
+                _ => report.valid_unchanged += 1,
+            }
+
+            let next = self.update(&domain, |state| state.next_attempt);
+            if let Some(until) = next.and_then(|next| next.duration_since(SystemTime::now()).ok()) {
+                sleep = sleep.min(until);
             }
         }
 
+        self.lock_renewals()
+            .retain(|domain, _| tracked.contains(domain));
+        let floor = Duration::from_secs(1).min(self.base_interval());
+        report.next_check = sleep.max(floor);
         report
     }
 
-    pub async fn provision_domain(&self, raw_domain: &str) -> Result<RegisteredCert, AcmeError> {
-        let _guard = self.reconcile_lock.lock().await;
-        let cfg = self.config_engine.snapshot();
-        let domain = normalize_domain(raw_domain).into_owned();
-        self.provision_domain_inner(&domain, &cfg).await
-    }
-
-    pub async fn run_renewal_worker(self: Arc<Self>, mut shutdown_rx: watch::Receiver<bool>) {
-        let period = if self.check_interval.is_zero() {
+    fn base_interval(&self) -> Duration {
+        if self.check_interval.is_zero() {
             Duration::from_millis(50)
         } else {
             self.check_interval
-        };
-        let mut ticker = tokio::time::interval(period);
-        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        }
+    }
 
+    fn lock_renewals(&self) -> std::sync::MutexGuard<'_, HashMap<String, DomainRenewal>> {
+        self.renewals
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn update<T>(&self, domain: &str, change: impl FnOnce(&mut DomainRenewal) -> T) -> T {
+        let mut renewals = self.lock_renewals();
+        let state = renewals.entry(domain.to_owned()).or_default();
+        let result = change(state);
+        crate::metrics::metrics().acme_schedule(
+            domain,
+            state.next_attempt.map(unix_secs),
+            state.failures,
+        );
+        result
+    }
+
+    fn held_certificate(&self, domain: &str) -> Option<RegisteredCert> {
+        self.cert_registry
+            .get_exact(domain)
+            .filter(|cert| cert.source() == CertSource::Acme)
+    }
+
+    /// The CA's suggested window where it offers one, otherwise `renew_before_days`.
+    async fn due_time(
+        &self,
+        domain: &str,
+        cert: &RegisteredCert,
+        policy: RenewalPolicy,
+        cfg: &DitchConfig,
+        now: SystemTime,
+    ) -> SystemTime {
+        match self.suggested_renewal(domain, cert, cfg, now).await {
+            Some(renew_at) => renew_at,
+            None => fixed_due(cert, policy),
+        }
+    }
+
+    async fn suggested_renewal(
+        &self,
+        domain: &str,
+        cert: &RegisteredCert,
+        cfg: &DitchConfig,
+        now: SystemTime,
+    ) -> Option<SystemTime> {
+        let id = certificate_id(cert)?;
+        let cert_id = id.to_string();
+        let cached = self.update(domain, |state| {
+            state.ari.clone().filter(|ari| ari.cert_id == cert_id)
+        });
+        if let Some(ari) = cached.as_ref().filter(|ari| ari.refresh_at > now) {
+            return Some(ari.renew_at);
+        }
+
+        let directory_url = self.effective_directory_url(cfg);
+        let account = match self
+            .get_or_register_account(&directory_url, cfg.listeners.acme_contact_email.as_deref())
+            .await
+        {
+            Ok(account) => account,
+            Err(err) => {
+                debug!(%domain, %err, "Cannot ask for renewal information");
+                return cached.map(|ari| ari.renew_at);
+            }
+        };
+        let (info, retry_after) = match account.renewal_info(&id).await {
+            Ok(fetched) => fetched,
+            Err(instant_acme::Error::Unsupported(_)) => return None,
+            Err(err) => {
+                debug!(%domain, %err, "Renewal information unavailable; keeping the last window");
+                return cached.map(|ari| ari.renew_at);
+            }
+        };
+
+        let start = SystemTime::from(info.suggested_window.start);
+        let end = SystemTime::from(info.suggested_window.end);
+        // A new point only for a new window, or a renewal would move with every refresh.
+        let renew_at = match &cached {
+            Some(ari) if ari.start == start && ari.end == end => ari.renew_at,
+            _ => pick_in_window(start, end, now, random_u64()),
+        };
+        self.update(domain, |state| {
+            state.ari = Some(AriSchedule {
+                cert_id,
+                start,
+                end,
+                renew_at,
+                refresh_at: now + ari_refresh_delay(retry_after),
+            });
+        });
+        if let Some(explanation) = &info.explanation_url {
+            info!(%domain, %explanation, "The CA suggests a renewal window");
+        }
+        Some(renew_at)
+    }
+
+    async fn attempt(
+        &self,
+        domain: &str,
+        cfg: &DitchConfig,
+        held: Option<&RegisteredCert>,
+        policy: RenewalPolicy,
+    ) -> Result<RegisteredCert, AcmeError> {
+        // RFC 9773 §5 names the replaced certificate, which only a CA offering ARI accepts.
+        let replaces = held.and_then(certificate_id).filter(|id| {
+            let cert_id = id.to_string();
+            self.update(domain, |state| {
+                state.ari.as_ref().is_some_and(|ari| ari.cert_id == cert_id)
+            })
+        });
+
+        let started = SystemTime::now();
+        let ordered = self.provision_domain_inner(domain, cfg, replaces).await;
+        let ended = SystemTime::now();
+        self.update(domain, |state| {
+            state.last_attempt = Some(started);
+            match &ordered {
+                Ok(cert) => {
+                    state.failures = 0;
+                    state.last_error = None;
+                    state.retry_at = None;
+                    state.ari = None;
+                    state.next_attempt = policy.auto_renew.then(|| fixed_due(cert, policy));
+                }
+                Err(err) => {
+                    state.failures = state.failures.saturating_add(1);
+                    state.last_error = Some(err.to_string());
+                    let retry_at = ended + retry_delay(state.failures, rate_limit_wait(err, ended));
+                    state.retry_at = Some(retry_at);
+                    state.next_attempt = (held.is_none() || policy.auto_renew).then_some(retry_at);
+                }
+            }
+        });
+        if let Err(err) = &ordered {
+            warn!(
+                domain = %domain,
+                error = %err,
+                "ACME certificate provisioning or renewal failed"
+            );
+        }
+        ordered
+    }
+
+    /// Orders a certificate now, whatever the schedule, the backoff or `auto_renew` say.
+    pub async fn renew_now(&self, raw_domain: &str) -> Result<RenewalStatus, AcmeError> {
+        let _guard = self.reconcile_lock.lock().await;
+        let cfg = self.config_engine.snapshot();
+        let domain = normalize_domain(raw_domain).into_owned();
+        let policy = cfg
+            .domains
+            .iter()
+            .find(|candidate| normalize_domain(&candidate.domain) == domain)
+            .and_then(|candidate| cfg.acme.policy_for(&candidate.tls))
+            .ok_or_else(|| AcmeError::NotAcmeDomain {
+                domain: domain.clone(),
+            })?;
+
+        let held = self.held_certificate(&domain);
+        self.attempt(&domain, &cfg, held.as_ref(), policy).await?;
+        Ok(self.status(&domain, policy))
+    }
+
+    /// Every domain in ACME mode, including those not yet checked.
+    #[must_use]
+    pub fn renewal_statuses(&self) -> Vec<RenewalStatus> {
+        let cfg = self.config_engine.snapshot();
+        cfg.domains
+            .iter()
+            .filter_map(|domain| {
+                let policy = cfg.acme.policy_for(&domain.tls)?;
+                Some(self.status(&normalize_domain(&domain.domain), policy))
+            })
+            .collect()
+    }
+
+    fn status(&self, domain: &str, policy: RenewalPolicy) -> RenewalStatus {
+        let expires_at = self
+            .held_certificate(domain)
+            .map(|cert| cert.not_after_unix_secs());
+        let renewals = self.lock_renewals();
+        let state = renewals.get(domain);
+        RenewalStatus {
+            domain: domain.to_owned(),
+            auto_renew: policy.auto_renew,
+            renew_before_days: policy.renew_before_days,
+            expires_at,
+            last_attempt: state.and_then(|state| state.last_attempt).map(unix_secs),
+            last_error: state.and_then(|state| state.last_error.clone()),
+            next_attempt: state.and_then(|state| state.next_attempt).map(unix_secs),
+            consecutive_failures: state.map_or(0, |state| state.failures),
+            suggested_window: state.and_then(|state| state.ari.as_ref()).map(|ari| {
+                SuggestedWindow {
+                    start: unix_secs(ari.start),
+                    end: unix_secs(ari.end),
+                }
+            }),
+        }
+    }
+
+    pub async fn run_renewal_worker(self: Arc<Self>, mut shutdown_rx: watch::Receiver<bool>) {
         loop {
+            let report = self.reconcile_once().await;
+            debug!(?report, "Completed an ACME certificate check");
             tokio::select! {
                 biased;
-                _ = wait_for_shutdown_signal(&mut shutdown_rx) => {
+                () = wait_for_shutdown_signal(&mut shutdown_rx) => {
                     debug!("Shutting down ACME renewal background worker");
                     break;
                 }
-                _ = ticker.tick() => {
-                    let report = self.reconcile_once().await;
-                    debug!(?report, "Completed scheduled ACME & TLS certificate check");
-                }
-                _ = self.reconcile_notify.notified() => {
-                    let report = self.reconcile_once().await;
-                    debug!(?report, "Completed on-demand ACME & TLS certificate check");
-                }
+                () = tokio::time::sleep(report.next_check) => {}
+                () = self.reconcile_notify.notified() => {}
             }
         }
     }
@@ -448,8 +653,9 @@ impl AcmeManager {
         &self,
         domain: &str,
         cfg: &DitchConfig,
+        replaces: Option<CertificateIdentifier<'static>>,
     ) -> Result<RegisteredCert, AcmeError> {
-        let ordered = self.order_certificate(domain, cfg).await;
+        let ordered = self.order_certificate(domain, cfg, replaces).await;
         if cfg.find_domain(domain).is_some() {
             crate::metrics::metrics().acme_attempt(domain, ordered.is_ok());
         }
@@ -460,6 +666,7 @@ impl AcmeManager {
         &self,
         domain: &str,
         cfg: &DitchConfig,
+        replaces: Option<CertificateIdentifier<'static>>,
     ) -> Result<RegisteredCert, AcmeError> {
         if domain.starts_with("*.") {
             return Err(AcmeError::WildcardUnsupportedForHttp01 {
@@ -478,7 +685,20 @@ impl AcmeManager {
             .await?;
 
         let identifiers = [Identifier::Dns(domain.to_string())];
-        let mut order = account.new_order(&NewOrder::new(&identifiers)).await?;
+        let mut order = match replaces {
+            Some(replaced) => {
+                match account
+                    .new_order(&NewOrder::new(&identifiers).replaces(replaced))
+                    .await
+                {
+                    Err(err) if problem_type(&err) == Some(ALREADY_REPLACED) => {
+                        account.new_order(&NewOrder::new(&identifiers)).await?
+                    }
+                    ordered => ordered?,
+                }
+            }
+            None => account.new_order(&NewOrder::new(&identifiers)).await?,
+        };
 
         let mut challenge_guards = Vec::new();
         {
@@ -647,6 +867,21 @@ impl AcmeManager {
         }
         acme_dir.join(format!("account_{hex_id}.json"))
     }
+}
+
+fn certificate_id(cert: &RegisteredCert) -> Option<CertificateIdentifier<'static>> {
+    let leaf = cert.certified_key().end_entity_cert().ok()?;
+    CertificateIdentifier::try_from(leaf)
+        .ok()
+        .map(CertificateIdentifier::into_owned)
+}
+
+fn random_u64() -> u64 {
+    let mut bytes = [0u8; 8];
+    if SystemRandom::new().fill(&mut bytes).is_err() {
+        return unix_secs(SystemTime::now());
+    }
+    u64::from_le_bytes(bytes)
 }
 
 fn format_mailto_contact(raw_email: Option<&str>) -> Option<Cow<'_, str>> {

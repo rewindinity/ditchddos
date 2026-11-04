@@ -443,7 +443,7 @@ mod tests {
             domain: "example.com".to_string(),
             mode: DomainMode::proxy("http://127.0.0.1:8000".to_string()),
             protocols: ProtocolConfig::default(),
-            tls: TlsCertConfig::Acme,
+            tls: TlsCertConfig::default(),
             limits: DomainLimits::default(),
             optimization: OptimizationConfig::default(),
             uptime_monitor: UptimeMonitorConfig::default(),

@@ -5,7 +5,7 @@ use ditchddos_l7::config::{ClusterConfig, ConfigEngine, DitchConfig, PanelConfig
 use ditchddos_l7::error_pages::ErrorPages;
 use ditchddos_l7::ipset::IpSetManager;
 use ditchddos_l7::layout::DirectoryLayout;
-use ditchddos_l7::tls::CertRegistry;
+use ditchddos_l7::tls::{AcmeChallengeStore, AcmeManager, CertRegistry};
 use ditchddos_l7::waf::{BanPreset, BanRequest, BanSink};
 use ditchddos_l7::xdp::BanTable;
 use ditchddos_l7::{
@@ -69,6 +69,20 @@ async fn start(adjust: impl FnOnce(&mut DitchConfig)) -> Harness {
     let cache = ResponseCache::new(1024 * 1024);
     let manager = ClusterManager::new(engine.clone(), layout.clone());
     let manual = ManualBans::load(layout.bans_file()).expect("manual bans");
+    let certs = Arc::new(CertRegistry::new());
+    // Ordering fails at once against a port nothing listens on.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|listener| listener.local_addr())
+        .expect("free port");
+    let acme = AcmeManager::builder(
+        engine.clone(),
+        layout.clone(),
+        Arc::clone(&certs),
+        Arc::new(AcmeChallengeStore::new()),
+    )
+    .directory_url(format!("http://{closed}/directory"))
+    .allow_plain_http_client()
+    .build();
 
     let server = PanelServer::start(PanelContext {
         engine: engine.clone(),
@@ -82,8 +96,8 @@ async fn start(adjust: impl FnOnce(&mut DitchConfig)) -> Harness {
             cache: cache.clone(),
             refresh: NodeRefresh {
                 layout: layout.clone(),
-                certs: Arc::new(CertRegistry::new()),
-                acme: None,
+                certs,
+                acme: Some(Arc::new(acme)),
                 error_pages: ErrorPages::new(layout.templates_errors_dir()),
             },
             xdp_active: false,
@@ -1543,4 +1557,85 @@ async fn stopping_the_panel_closes_its_port() {
     harness.shutdown().await;
 
     assert!(TcpStream::connect(addr).await.is_err());
+}
+
+#[tokio::test]
+async fn certificates_report_their_renewal_state_and_renew_on_request() {
+    let harness = start(|_| {}).await;
+    let call = harness.login().await;
+    with_domain(&harness, &call, "a.example.com").await;
+
+    let listed = harness.get("/api/certificates", &call).await;
+    assert_eq!(listed.status, StatusCode::OK, "{:?}", listed.body);
+    let nodes = listed.json();
+    assert_eq!(nodes[0]["node"], "edge-1");
+    let fresh = &nodes[0]["certificates"][0];
+    assert_eq!(fresh["domain"], "a.example.com");
+    assert_eq!(fresh["auto_renew"], true);
+    assert_eq!(fresh["renew_before_days"], 7);
+    assert_eq!(fresh["expires_at"], Value::Null);
+    assert_eq!(fresh["consecutive_failures"], 0);
+
+    let renew = "/api/domains/A.example.com/certificate/renew";
+    let renewed = harness
+        .post_json(Method::POST, renew, &json!({}), &call)
+        .await;
+    assert_eq!(renewed.status, StatusCode::OK, "{:?}", renewed.body);
+    let outcome = &renewed.json()[0];
+    assert_eq!(outcome["node"], "edge-1");
+    assert_eq!(outcome["status"], Value::Null);
+    assert!(
+        outcome["error"]
+            .as_str()
+            .is_some_and(|error| !error.is_empty())
+    );
+
+    let failed = harness.get("/api/certificates", &call).await.json();
+    let failed = &failed[0]["certificates"][0];
+    assert_eq!(failed["consecutive_failures"], 1);
+    assert!(failed["last_error"].is_string());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs();
+    let next = failed["next_attempt"].as_u64().expect("next attempt");
+    assert!(
+        next.abs_diff(now + 3600) < 120,
+        "retried in an hour: {next}"
+    );
+
+    let certified =
+        rcgen::generate_simple_self_signed(vec!["a.example.com".to_string()]).expect("cert");
+    let uploaded = harness
+        .post_json(
+            Method::PUT,
+            "/api/domains/a.example.com/certificate",
+            &json!({
+                "certificate_pem": certified.cert.pem(),
+                "private_key_pem": certified.signing_key.serialize_pem(),
+            }),
+            &call,
+        )
+        .await;
+    assert_eq!(uploaded.status, StatusCode::OK);
+    let custom = harness
+        .post_json(Method::POST, renew, &json!({}), &call)
+        .await;
+    assert_eq!(custom.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        custom.error().contains("custom certificate"),
+        "{}",
+        custom.error()
+    );
+
+    let unknown = harness
+        .post_json(
+            Method::POST,
+            "/api/domains/b.example.com/certificate/renew",
+            &json!({}),
+            &call,
+        )
+        .await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND);
+    harness.shutdown().await;
 }

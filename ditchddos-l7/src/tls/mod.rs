@@ -2,14 +2,14 @@ pub mod acme;
 pub mod cert;
 pub mod ja4;
 pub mod policy;
+mod renewal;
 
 use rustls::crypto::CryptoProvider;
 use std::sync::{Arc, LazyLock};
 
 pub use acme::{
     ACME_CHALLENGE_PREFIX, AcmeChallengeStore, AcmeError, AcmeManager, AcmeManagerBuilder,
-    AcmeReconcileReport, ChallengeTokenGuard, DEFAULT_ACME_CHECK_INTERVAL,
-    DEFAULT_ACME_RENEW_BEFORE, is_valid_acme_token,
+    AcmeReconcileReport, ChallengeTokenGuard, DEFAULT_ACME_CHECK_INTERVAL, is_valid_acme_token,
 };
 pub use cert::{
     CertRegistry, CertSource, RegisteredCert, TlsError, acme_cert_paths,
@@ -26,6 +26,7 @@ pub use policy::{
     AlpnPolicy, DynamicSniResolver, NegotiatedAlpn, ResolverScope, TlsPolicyMatrix,
     TlsPolicyRejection, TlsProtocolVersion, TlsVersionPolicy,
 };
+pub use renewal::{RenewalStatus, SuggestedWindow};
 
 static RING_PROVIDER: LazyLock<Arc<CryptoProvider>> = LazyLock::new(|| {
     let _ = rustls::crypto::ring::default_provider().install_default();
