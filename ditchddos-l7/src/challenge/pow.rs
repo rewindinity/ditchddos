@@ -66,10 +66,16 @@ static PAGE: LazyLock<Page> = LazyLock::new(|| {
     }
 });
 
-fn salt_trailer(expires_at: u64, zeros: u8, random: &[u8; RANDOM_BYTES]) -> Vec<u8> {
-    let mut trailer = Vec::with_capacity(8 + 1 + RANDOM_BYTES);
+fn salt_trailer(
+    expires_at: u64,
+    zeros: u8,
+    target: ChallengeType,
+    random: &[u8; RANDOM_BYTES],
+) -> Vec<u8> {
+    let mut trailer = Vec::with_capacity(8 + 2 + RANDOM_BYTES);
     trailer.extend_from_slice(&expires_at.to_be_bytes());
     trailer.push(zeros);
+    trailer.push(target.id());
     trailer.extend_from_slice(random);
     trailer
 }
@@ -84,9 +90,16 @@ fn leading_hex_zeros(digest: &[u8]) -> usize {
 }
 
 impl ClearanceKey {
-    /// Returns `{expires_at}.{zeros}.{random}.{signature}`, and `None` if the system RNG fails.
+    /// Returns `{expires_at}.{zeros}.{target}.{random}.{signature}`, and `None` if the system RNG
+    /// fails. `target` is what the proof leads to: a clearance for `js_pow`, or that Captcha.
     #[must_use]
-    pub fn mint_salt(&self, binding: &ClientBinding<'_>, zeros: u8, now: u64) -> Option<String> {
+    pub fn mint_salt(
+        &self,
+        binding: &ClientBinding<'_>,
+        zeros: u8,
+        target: ChallengeType,
+        now: u64,
+    ) -> Option<String> {
         let mut random = [0; RANDOM_BYTES];
         SystemRandom::new().fill(&mut random).ok()?;
 
@@ -94,19 +107,20 @@ impl ClearanceKey {
         let tag = self.sign(
             SIGNING_CONTEXT,
             binding,
-            &salt_trailer(expires_at, zeros, &random),
+            &salt_trailer(expires_at, zeros, target, &random),
         );
 
-        let mut salt = String::with_capacity(20 + 1 + 3 + 1 + RANDOM_BYTES * 2 + 1 + 64);
-        let _ = write!(salt, "{expires_at}.{zeros}.");
+        let mut salt = String::with_capacity(20 + 1 + 3 + 1 + 1 + 1 + RANDOM_BYTES * 2 + 1 + 64);
+        let _ = write!(salt, "{expires_at}.{zeros}.{}.", target.id());
         push_hex(&mut salt, &random);
         salt.push('.');
         push_hex(&mut salt, tag.as_ref());
         Some(salt)
     }
 
-    /// `required_zeros` is the domain's current difficulty, so raising it during an attack also
-    /// retires the easier salts that are still in circulation.
+    /// Returns the salt's target once the proof holds. `required_zeros` is the domain's current
+    /// difficulty, so raising it during an attack also retires the easier salts that are still in
+    /// circulation.
     #[must_use]
     pub fn verify_proof(
         &self,
@@ -115,31 +129,29 @@ impl ClearanceKey {
         binding: &ClientBinding<'_>,
         required_zeros: u8,
         now: u64,
-    ) -> bool {
+    ) -> Option<ChallengeType> {
         if nonce.len() > MAX_NONCE_DIGITS || parse_digits::<u128>(nonce).is_none() {
-            return false;
+            return None;
         }
 
         let mut fields = salt.split('.');
-        let (Some(expires_at), Some(zeros), Some(random), Some(signature), None) = (
+        let (Some(expires_at), Some(zeros), Some(target), Some(random), Some(signature), None) = (
+            fields.next(),
             fields.next(),
             fields.next(),
             fields.next(),
             fields.next(),
             fields.next(),
         ) else {
-            return false;
+            return None;
         };
-        let (Some(expires_at), Some(zeros), Some(random), Some(signature)) = (
-            parse_digits::<u64>(expires_at),
-            parse_digits::<u8>(zeros),
-            decode_hex::<RANDOM_BYTES>(random),
-            decode_hex::<32>(signature),
-        ) else {
-            return false;
-        };
+        let expires_at = parse_digits::<u64>(expires_at)?;
+        let zeros = parse_digits::<u8>(zeros)?;
+        let target = ChallengeType::from_id(parse_digits(target)?)?;
+        let random = decode_hex::<RANDOM_BYTES>(random)?;
+        let signature = decode_hex::<32>(signature)?;
         if expires_at <= now || zeros < required_zeros {
-            return false;
+            return None;
         }
 
         let digest = Sha256::new()
@@ -147,13 +159,14 @@ impl ClearanceKey {
             .chain_update(nonce)
             .finalize();
 
-        leading_hex_zeros(&digest) >= usize::from(zeros)
+        let proven = leading_hex_zeros(&digest) >= usize::from(zeros)
             && self.signature_matches(
                 SIGNING_CONTEXT,
                 binding,
-                &salt_trailer(expires_at, zeros, &random),
+                &salt_trailer(expires_at, zeros, target, &random),
                 &signature,
-            )
+            );
+        proven.then_some(target)
     }
 }
 
@@ -161,10 +174,11 @@ pub(super) fn challenge_page(
     key: &ClearanceKey,
     req: &Request<ReqBody>,
     ctx: &RequestContext,
+    target: ChallengeType,
 ) -> Option<Response<RespBody>> {
     let zeros = ctx.domain()?.challenge.pow_difficulty_zeros;
     let binding = ClientBinding::capture(req.headers(), ctx)?;
-    let salt = key.mint_salt(&binding, zeros, unix_now())?;
+    let salt = key.mint_salt(&binding, zeros, target, unix_now())?;
 
     let page = &*PAGE;
     let html = [
@@ -187,7 +201,7 @@ pub(crate) async fn verify_pow(
     ctx: &RequestContext,
 ) -> Response<RespBody> {
     let domain = ctx.domain().filter(|domain| {
-        domain.challenge.active_type == ChallengeType::JsPow || domain.challenge.pow_first_tier
+        domain.offers_challenge(ChallengeType::JsPow) || domain.challenge.pow_first_tier
     });
     let (key, domain) = match (key, domain) {
         (Some(key), Some(domain)) => (key, domain),
@@ -208,20 +222,21 @@ pub(crate) async fn verify_pow(
 
     let now = unix_now();
     let required_zeros = domain.challenge.pow_difficulty_zeros;
-    let proven = ClientBinding::capture(&headers, ctx)
-        .is_some_and(|binding| key.verify_proof(salt, nonce, &binding, required_zeros, now));
+    let target = ClientBinding::capture(&headers, ctx)
+        .and_then(|binding| key.verify_proof(salt, nonce, &binding, required_zeros, now))
+        .filter(|target| domain.offers_challenge(*target));
 
     // A failed proof goes back through the challenge instead of being rejected: its usual causes
     // are a salt that expired in a sleeping tab and a browser that moved to HTTP/3 while solving.
-    if !proven {
+    let Some(target) = target else {
         return back_to_page(&return_to, None);
-    }
-    if domain.challenge.active_type == ChallengeType::JsPow {
-        return back_to_page(&return_to, key.issue(&headers, ctx, now));
+    };
+    if target == ChallengeType::JsPow {
+        return back_to_page(&return_to, key.issue(&headers, ctx, target, now));
     }
 
     // Captcha tokens only ever exist on this response, so the first tier cannot be skipped.
-    captcha::challenge_page(key, &headers, ctx, &return_to)
+    captcha::challenge_page(key, &headers, ctx, &return_to, target)
         .unwrap_or_else(|| back_to_page(&return_to, None))
 }
 
@@ -277,8 +292,18 @@ mod tests {
             .expect("a nonce exists")
     }
 
+    const TARGET: ChallengeType = ChallengeType::JsPow;
+
     fn salt() -> String {
-        key().mint_salt(&binding(), ZEROS, NOW).expect("salt")
+        key()
+            .mint_salt(&binding(), ZEROS, TARGET, NOW)
+            .expect("salt")
+    }
+
+    fn proves(salt: &str, nonce: &str, binding: &ClientBinding<'_>, zeros: u8, now: u64) -> bool {
+        key()
+            .verify_proof(salt, nonce, binding, zeros, now)
+            .is_some()
     }
 
     #[test]
@@ -288,9 +313,23 @@ mod tests {
         let fields: Vec<&str> = first.split('.').collect();
         assert_eq!(fields[0], (NOW + SALT_TTL_SECS).to_string());
         assert_eq!(fields[1], ZEROS.to_string());
-        assert_eq!(fields[2].len(), RANDOM_BYTES * 2);
-        assert_eq!(fields[3].len(), 64);
+        assert_eq!(fields[2], TARGET.id().to_string());
+        assert_eq!(fields[3].len(), RANDOM_BYTES * 2);
+        assert_eq!(fields[4].len(), 64);
         assert_ne!(first, salt());
+    }
+
+    #[test]
+    fn a_proof_returns_the_target_its_salt_was_minted_for() {
+        let salt = key()
+            .mint_salt(&binding(), ZEROS, ChallengeType::Balloons, NOW)
+            .expect("salt");
+        let nonce = solve(&salt, usize::from(ZEROS));
+
+        assert_eq!(
+            key().verify_proof(&salt, &nonce, &binding(), ZEROS, NOW),
+            Some(ChallengeType::Balloons)
+        );
     }
 
     #[test]
@@ -312,8 +351,8 @@ mod tests {
             .find(|nonce| zeros_of(&salt, nonce) == usize::from(ZEROS) - 1)
             .expect("a nonce one digit short");
 
-        assert!(key().verify_proof(&salt, &solved, &binding(), ZEROS, NOW));
-        assert!(!key().verify_proof(&salt, &unsolved, &binding(), ZEROS, NOW));
+        assert!(proves(&salt, &solved, &binding(), ZEROS, NOW));
+        assert!(!proves(&salt, &unsolved, &binding(), ZEROS, NOW));
     }
 
     #[test]
@@ -322,8 +361,8 @@ mod tests {
         let nonce = solve(&salt, usize::from(ZEROS));
         let expires_at = NOW + SALT_TTL_SECS;
 
-        assert!(key().verify_proof(&salt, &nonce, &binding(), ZEROS, expires_at - 1));
-        assert!(!key().verify_proof(&salt, &nonce, &binding(), ZEROS, expires_at));
+        assert!(proves(&salt, &nonce, &binding(), ZEROS, expires_at - 1));
+        assert!(!proves(&salt, &nonce, &binding(), ZEROS, expires_at));
     }
 
     #[test]
@@ -331,8 +370,8 @@ mod tests {
         let salt = salt();
         let nonce = solve(&salt, usize::from(ZEROS));
 
-        assert!(!key().verify_proof(&salt, &nonce, &binding(), ZEROS + 1, NOW));
-        assert!(key().verify_proof(&salt, &nonce, &binding(), ZEROS - 1, NOW));
+        assert!(!proves(&salt, &nonce, &binding(), ZEROS + 1, NOW));
+        assert!(proves(&salt, &nonce, &binding(), ZEROS - 1, NOW));
     }
 
     #[test]
@@ -358,7 +397,7 @@ mod tests {
                 ..binding()
             },
         ] {
-            assert!(!key().verify_proof(&salt, &nonce, &other, ZEROS, NOW));
+            assert!(!proves(&salt, &nonce, &other, ZEROS, NOW));
         }
     }
 
@@ -366,24 +405,27 @@ mod tests {
     fn editing_any_salt_field_breaks_it_even_with_a_valid_proof_of_the_edit() {
         let salt = salt();
         let fields: Vec<&str> = salt.split('.').collect();
-        let flipped_random = format!("0{}", &fields[2][1..]);
-        let flipped_random = if flipped_random == fields[2] {
-            format!("1{}", &fields[2][1..])
+        let flipped_random = format!("0{}", &fields[3][1..]);
+        let flipped_random = if flipped_random == fields[3] {
+            format!("1{}", &fields[3][1..])
         } else {
             flipped_random
         };
+        let turnstile = ChallengeType::Turnstile.id();
+        let (zeros, target, random, signature) = (fields[1], fields[2], fields[3], fields[4]);
 
         for edited in [
-            format!("{}.{}.{}.{}", NOW + 86_400, fields[1], fields[2], fields[3]),
-            format!("{}.0.{}.{}", fields[0], fields[2], fields[3]),
-            format!("{}.{}.{flipped_random}.{}", fields[0], fields[1], fields[3]),
+            format!("{}.{zeros}.{target}.{random}.{signature}", NOW + 86_400),
+            format!("{}.0.{target}.{random}.{signature}", fields[0]),
+            format!("{}.{zeros}.{turnstile}.{random}.{signature}", fields[0]),
+            format!(
+                "{}.{zeros}.{target}.{flipped_random}.{signature}",
+                fields[0]
+            ),
         ] {
             let nonce = solve(&edited, usize::from(ZEROS));
 
-            assert!(
-                !key().verify_proof(&edited, &nonce, &binding(), 0, NOW),
-                "{edited}"
-            );
+            assert!(!proves(&edited, &nonce, &binding(), 0, NOW), "{edited}");
         }
     }
 
@@ -393,15 +435,15 @@ mod tests {
         let tag = key().sign(
             CLEARANCE_CONTEXT,
             &binding(),
-            &salt_trailer(expires_at, 0, &random),
+            &salt_trailer(expires_at, 0, TARGET, &random),
         );
 
-        let mut forged = format!("{expires_at}.0.");
+        let mut forged = format!("{expires_at}.0.0.");
         push_hex(&mut forged, &random);
         forged.push('.');
         push_hex(&mut forged, tag.as_ref());
 
-        assert!(!key().verify_proof(&forged, "0", &binding(), 0, NOW));
+        assert!(!proves(&forged, "0", &binding(), 0, NOW));
     }
 
     #[test]
@@ -412,22 +454,20 @@ mod tests {
 
         for broken in [
             String::new(),
-            fields[..3].join("."),
+            fields[..4].join("."),
             format!("{salt}.extra"),
             format!("+{salt}"),
             salt.to_ascii_uppercase(),
-            format!("{}.300.{}.{}", fields[0], fields[2], fields[3]),
+            format!(
+                "{}.300.{}.{}.{}",
+                fields[0], fields[2], fields[3], fields[4]
+            ),
+            format!("{}.{}.9.{}.{}", fields[0], fields[1], fields[3], fields[4]),
         ] {
-            assert!(
-                !key().verify_proof(&broken, &nonce, &binding(), 0, NOW),
-                "{broken:?}"
-            );
+            assert!(!proves(&broken, &nonce, &binding(), 0, NOW), "{broken:?}");
         }
         for broken in ["", "+1", "-1", "1.5", "abc", "0x10", &"1".repeat(21)] {
-            assert!(
-                !key().verify_proof(&salt, broken, &binding(), 0, NOW),
-                "{broken:?}"
-            );
+            assert!(!proves(&salt, broken, &binding(), 0, NOW), "{broken:?}");
         }
     }
 
@@ -468,7 +508,7 @@ mod tests {
             .uri(uri)
             .body(empty_response_body())
             .expect("request");
-        let resp = challenge_page(&key(), &req, &context(zeros)).expect("page");
+        let resp = challenge_page(&key(), &req, &context(zeros), TARGET).expect("page");
         let (parts, body) = resp.into_parts();
         let html = body.collect().await.expect("body").to_bytes();
         (

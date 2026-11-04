@@ -2,6 +2,7 @@ import { api } from "../api.js";
 import { clear, el } from "../dom.js";
 import {
   actionControl,
+  actionOf,
   button,
   editor,
   empty,
@@ -247,7 +248,10 @@ function rateSection(waf, touch) {
       "div.field-grid",
       field("Window (seconds)", numberInput(limit.window_secs, set("window_secs"), { min: 1 })),
       field("Soft limit (requests)", numberInput(limit.soft_limit_requests, set("soft_limit_requests"))),
-      field("Over the soft limit", select(limit.soft_limit_action, SOFT_ACTIONS, set("soft_limit_action"))),
+      field("Over the soft limit", select(actionOf(limit.soft_limit_action).action, SOFT_ACTIONS, (value) => {
+        const named = actionOf(limit.soft_limit_action).challenge;
+        set("soft_limit_action")(value === "challenge" && named ? { action: value, challenge: named } : value);
+      })),
       field("Hard limit (requests)", numberInput(limit.hard_limit_requests, set("hard_limit_requests"))),
       field("Ban length (seconds)", numberInput(limit.hard_limit_ban_secs, set("hard_limit_ban_secs"))),
     ),

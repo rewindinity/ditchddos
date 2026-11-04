@@ -9,7 +9,7 @@ use crate::challenge::{
     ClearanceCheck, TurnstileClient, challenge_response, is_verify_path, unix_now, verify_captcha,
     verify_pow,
 };
-use crate::config::{DitchConfig, DomainMode};
+use crate::config::{ChallengeType, DitchConfig, DomainMode};
 use crate::error_pages::{RayId, mark_rejected};
 use crate::ipset::{IpSetLookup, IpSetManager};
 use crate::proxy::{early_rejection_response, validate_upstream};
@@ -78,7 +78,17 @@ impl WafRequest<'_> {
     /// each verdict before stopping, or a settled challenge would hide its later conditions.
     #[must_use]
     pub fn settle(&self, verdict: WafVerdict) -> WafVerdict {
-        if verdict == WafVerdict::Challenge && self.clearance.passes(self.req.headers(), self.ctx) {
+        let WafVerdict::Challenge(demand) = verdict else {
+            return verdict;
+        };
+        let is_tool = |ja4: &crate::tls::Ja4Fingerprint| {
+            self.policy
+                .is_some_and(|policy| policy.anti_bot.is_tool_fingerprint(ja4))
+        };
+        if self
+            .clearance
+            .passes(self.req.headers(), self.ctx, demand, &is_tool)
+        {
             WafVerdict::Pass
         } else {
             verdict
@@ -90,6 +100,8 @@ impl WafRequest<'_> {
 pub(crate) struct Enforcement {
     pub decision: Option<WafDecision>,
     pub response: Option<Response<RespBody>>,
+    /// A `Set-Cookie` that extends the client's clearance to the transport it just moved to.
+    pub refresh: Option<HeaderValue>,
 }
 
 /// Synchronous because all rules are CPU-only checks, which spares a boxed future per rule per request.
@@ -225,18 +237,19 @@ impl WafEngine {
         )
     }
 
-    /// Returns the `Set-Cookie` value for a client that solved a challenge, or `None` if it cannot
-    /// hold a clearance.
+    /// Returns the `Set-Cookie` value for a client that solved `tier`, or `None` if it cannot hold
+    /// a clearance.
     #[must_use]
     pub fn issue_clearance(
         &self,
         req: &Request<ReqBody>,
         ctx: &RequestContext,
+        tier: ChallengeType,
     ) -> Option<HeaderValue> {
         self.policies
             .for_config(ctx.config_arc())
             .clearance()?
-            .issue(req.headers(), ctx, unix_now())
+            .issue(req.headers(), ctx, tier, unix_now())
     }
 
     pub(crate) async fn verify_pow(
@@ -289,13 +302,14 @@ impl WafEngine {
             return Enforcement {
                 decision: None,
                 response: None,
+                refresh: None,
             };
         }
 
         let client_ip = ctx.client_ip();
         let ip_sets = self.ip_sets.as_ref().map(IpSetManager::load);
         let compiled = self.policies.for_config(ctx.config_arc());
-        let decision = self.evaluate(&WafRequest {
+        let request = WafRequest {
             req,
             ctx,
             client_ip,
@@ -309,11 +323,14 @@ impl WafEngine {
             } else {
                 ClearanceCheck::new(compiled.clearance())
             },
-        });
+        };
+        let decision = self.evaluate(&request);
+        let refresh = request.clearance.refresh();
         let Some(decision) = decision else {
             return Enforcement {
                 decision: None,
                 response: None,
+                refresh,
             };
         };
 
@@ -345,8 +362,8 @@ impl WafEngine {
                 }
                 Some(rejection_response(status, req, ray_id))
             }
-            WafVerdict::Challenge => Some(without_body_for_head(
-                challenge_response(compiled.clearance(), req, ctx),
+            WafVerdict::Challenge(demand) => Some(without_body_for_head(
+                challenge_response(compiled.clearance(), req, ctx, demand),
                 req,
             )),
         };
@@ -354,6 +371,7 @@ impl WafEngine {
         Enforcement {
             decision: Some(decision),
             response,
+            refresh,
         }
     }
 }
@@ -472,7 +490,7 @@ mod tests {
         for verdict in [
             WafVerdict::Bypass,
             DROP,
-            WafVerdict::Challenge,
+            WafVerdict::Challenge(None),
             WafVerdict::from_action(WafAction::FullDrop, 60),
         ] {
             let later = Arc::new(AtomicUsize::new(0));
@@ -519,7 +537,7 @@ mod tests {
     fn a_counting_rule_sees_requests_an_earlier_rule_stopped() {
         for verdict in [
             DROP,
-            WafVerdict::Challenge,
+            WafVerdict::Challenge(None),
             WafVerdict::from_action(WafAction::FullDrop, 60),
         ] {
             let calls = Arc::new(AtomicUsize::new(0));
@@ -547,11 +565,15 @@ mod tests {
     fn a_counting_rule_escalates_but_never_relaxes() {
         let full_drop = WafVerdict::from_action(WafAction::FullDrop, 60);
         for (earlier, later, expected) in [
-            (WafVerdict::Challenge, full_drop, "rate-limit"),
-            (WafVerdict::Challenge, DROP, "rate-limit"),
+            (WafVerdict::Challenge(None), full_drop, "rate-limit"),
+            (WafVerdict::Challenge(None), DROP, "rate-limit"),
             (DROP, full_drop, "rate-limit"),
-            (WafVerdict::Challenge, WafVerdict::Challenge, "geoip"),
-            (DROP, WafVerdict::Challenge, "geoip"),
+            (
+                WafVerdict::Challenge(None),
+                WafVerdict::Challenge(None),
+                "geoip",
+            ),
+            (DROP, WafVerdict::Challenge(None), "geoip"),
             (full_drop, DROP, "geoip"),
             (DROP, WafVerdict::Bypass, "geoip"),
         ] {
@@ -767,7 +789,7 @@ mod tests {
 
     #[test]
     fn drop_and_challenge_never_ban() {
-        for verdict in [DROP, WafVerdict::Challenge] {
+        for verdict in [DROP, WafVerdict::Challenge(None)] {
             let sink = Arc::new(RecordingSink::default());
             let engine = WafEngine::new()
                 .with_ban_sink(sink.clone())
@@ -790,7 +812,7 @@ mod tests {
             .response
             .expect("rejected");
         let challenge = WafEngine::new()
-            .with_rule(always("challenge", WafVerdict::Challenge))
+            .with_rule(always("challenge", WafVerdict::Challenge(None)))
             .enforce(&req, &ctx)
             .response
             .expect("challenged");
@@ -802,7 +824,7 @@ mod tests {
 
     #[tokio::test]
     async fn head_requests_receive_no_body() {
-        for verdict in [DROP, WafVerdict::Challenge] {
+        for verdict in [DROP, WafVerdict::Challenge(None)] {
             let (mut req, ctx) = (get_request(), context("192.0.2.1:1000"));
             *req.method_mut() = Method::HEAD;
 

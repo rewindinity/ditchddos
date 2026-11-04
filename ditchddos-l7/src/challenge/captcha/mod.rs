@@ -9,7 +9,7 @@ use super::clearance::{ClearanceKey, ClientBinding, unix_now, unix_now_ms};
 use super::web::{
     Form, PostForm, back_to_page, bad_form, escape_html, html_response, not_found, read_post_form,
 };
-use crate::config::{ChallengeConfig, ChallengeType};
+use crate::config::{ChallengeType, DomainConfig};
 use crate::server::handler::{ReqBody, RespBody};
 use crate::server::metadata::RequestContext;
 use base64::Engine;
@@ -140,12 +140,13 @@ pub(super) fn challenge_page(
     headers: &HeaderMap,
     ctx: &RequestContext,
     return_to: &str,
+    kind: ChallengeType,
 ) -> Option<Response<RespBody>> {
     let challenge = &ctx.domain()?.challenge;
     let binding = ClientBinding::capture(headers, ctx)?;
     let mut rng = Entropy::new()?;
 
-    let puzzle = match challenge.active_type {
+    let puzzle = match kind {
         ChallengeType::TotalBasic => basic::puzzle(),
         ChallengeType::Math => math::puzzle(&mut rng),
         ChallengeType::Color => color::puzzle(&mut rng),
@@ -199,35 +200,34 @@ pub(super) fn challenge_page(
 }
 
 struct Submission<'a> {
-    challenge: &'a ChallengeConfig,
+    domain: &'a DomainConfig,
     form: &'a Form,
     token: &'a str,
 }
 
-async fn is_solved(
+async fn solved(
     submission: &Submission<'_>,
     key: &ClearanceKey,
     turnstile: &TurnstileClient,
     headers: &HeaderMap,
     ctx: &RequestContext,
-) -> bool {
+) -> Option<ChallengeType> {
     let Submission {
-        challenge,
+        domain,
         form,
         token,
     } = submission;
+    let challenge = &domain.challenge;
 
-    let opened = ClientBinding::capture(headers, ctx).and_then(|binding| key.open(token, &binding));
-    let Some(session) = opened else {
-        return false;
-    };
+    let session =
+        ClientBinding::capture(headers, ctx).and_then(|binding| key.open(token, &binding))?;
 
     let now_ms = unix_now_ms();
-    if !session.accepts_submission(challenge, now_ms) {
-        return false;
+    if !session.accepts_submission(domain, now_ms) {
+        return None;
     }
 
-    match session.answer {
+    let correct = match session.answer {
         Answer::Click => true,
         Answer::Number(expected) => form
             .decoded_field("answer")
@@ -251,7 +251,8 @@ async fn is_solved(
                 _ => false,
             }
         }
-    }
+    };
+    correct.then(|| session.answer.kind())
 }
 
 pub(crate) async fn verify_captcha(
@@ -260,10 +261,12 @@ pub(crate) async fn verify_captcha(
     req: Request<ReqBody>,
     ctx: &RequestContext,
 ) -> Response<RespBody> {
-    let domain = ctx
-        .domain()
-        .filter(|domain| domain.challenge.active_type != ChallengeType::JsPow);
-    let (key, domain) = match (key, domain) {
+    let offers_captcha = |domain: &&DomainConfig| {
+        ChallengeType::ALL
+            .into_iter()
+            .any(|kind| kind != ChallengeType::JsPow && domain.offers_challenge(kind))
+    };
+    let (key, domain) = match (key, ctx.domain().filter(offers_captcha)) {
         (Some(key), Some(domain)) => (key, domain),
         _ => return not_found(&req),
     };
@@ -281,22 +284,20 @@ pub(crate) async fn verify_captcha(
     };
 
     let submission = Submission {
-        challenge: &domain.challenge,
+        domain,
         form: &form,
         token,
     };
-    let solved = is_solved(&submission, key, turnstile, &headers, ctx).await;
-
-    let clearance = solved
-        .then(|| key.issue(&headers, ctx, unix_now()))
-        .flatten();
+    let clearance = solved(&submission, key, turnstile, &headers, ctx)
+        .await
+        .and_then(|tier| key.issue(&headers, ctx, tier, unix_now()));
     back_to_page(&return_to, clearance)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{DitchConfig, DomainConfig};
+    use crate::config::{ChallengeConfig, DitchConfig};
     use crate::server::metadata::ConnectionMetadata;
     use crate::tls::{Ja4Fingerprint, TlsProtocolVersion};
     use http::StatusCode;
@@ -355,7 +356,8 @@ mod tests {
         let ctx = context(challenge(active_type));
         let key = ClearanceKey::from_config(ctx.config()).expect("strong secret");
 
-        let resp = challenge_page(&key, &HeaderMap::new(), &ctx, return_to).expect("page");
+        let resp =
+            challenge_page(&key, &HeaderMap::new(), &ctx, return_to, active_type).expect("page");
 
         let (parts, body) = resp.into_parts();
         let html = body.collect().await.expect("body").to_bytes();
@@ -445,7 +447,8 @@ mod tests {
             });
             let key = ClearanceKey::from_config(ctx.config()).expect("strong secret");
 
-            assert!(challenge_page(&key, &HeaderMap::new(), &ctx, "/").is_none());
+            let page = challenge_page(&key, &HeaderMap::new(), &ctx, "/", ChallengeType::Turnstile);
+            assert!(page.is_none());
         }
     }
 
@@ -454,7 +457,8 @@ mod tests {
         let ctx = context(challenge(ChallengeType::JsPow));
         let key = ClearanceKey::from_config(ctx.config()).expect("strong secret");
 
-        assert!(challenge_page(&key, &HeaderMap::new(), &ctx, "/").is_none());
+        let page = challenge_page(&key, &HeaderMap::new(), &ctx, "/", ChallengeType::JsPow);
+        assert!(page.is_none());
     }
 
     #[test]

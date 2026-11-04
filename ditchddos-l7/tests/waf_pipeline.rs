@@ -296,7 +296,7 @@ async fn challenge_halts_forwarding_without_banning() {
     let sink = Arc::new(RecordingSink::default());
     let waf = WafEngine::new()
         .with_ban_sink(sink.clone())
-        .with_rule(when_attacker(WafVerdict::Challenge));
+        .with_rule(when_attacker(WafVerdict::Challenge(None)));
     let edge = start_edge(vec![proxied(&backend)], waf).await;
 
     let reply = send(&edge, ATTACKER_IP, get("/")).await;

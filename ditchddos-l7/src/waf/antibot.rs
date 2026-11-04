@@ -177,7 +177,7 @@ impl AntiBotPolicy {
         }
     }
 
-    fn is_tool_fingerprint(&self, fingerprint: &Ja4Fingerprint) -> bool {
+    pub(super) fn is_tool_fingerprint(&self, fingerprint: &Ja4Fingerprint) -> bool {
         fingerprint
             .listed_stacks()
             .any(|stack| self.tool_stacks.contains(stack))

@@ -92,6 +92,12 @@ export async function render(root, [name]) {
         "Clearance",
         "How long a solved challenge lets a visitor through.",
         field("Cookie lifetime (seconds)", numberInput(challenge.clearance_cookie_ttl_secs, set("clearance_cookie_ttl_secs"))),
+        toggle(
+          challenge.clearance_strict_transport,
+          set("clearance_strict_transport"),
+          "Solve again after moving to HTTP/3",
+          "Off keeps a solved challenge when a browser switches between HTTP/2 and HTTP/3 from the same address.",
+        ),
       ),
     );
   }

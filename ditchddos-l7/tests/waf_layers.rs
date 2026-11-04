@@ -286,7 +286,7 @@ async fn whitelist_skips_every_later_layer() {
     domain.waf.ip_whitelist = vec!["127.0.3.0/24".to_string()];
     domain.waf.ip_blacklist = vec![MALICIOUS_IP.to_string()];
     domain.waf.rate_limit.soft_limit_requests = 1;
-    domain.waf.rate_limit.soft_limit_action = WafAction::Drop;
+    domain.waf.rate_limit.soft_limit_action = WafAction::Drop.into();
     let edge = Edge::start(vec![domain]).await;
 
     for _ in 0..3 {
@@ -349,6 +349,7 @@ fn timed(action: WafAction, ban_secs: u64) -> RuleAction {
     RuleAction {
         action,
         ban_secs: Some(ban_secs),
+        challenge: None,
     }
 }
 
@@ -918,7 +919,7 @@ async fn misspelled_custom_rule_source_fails_closed() {
 fn limited(domain: &mut DomainConfig, soft: u64, action: WafAction, hard: u64, ban_secs: u64) {
     let limit = &mut domain.waf.rate_limit;
     limit.soft_limit_requests = soft;
-    limit.soft_limit_action = action;
+    limit.soft_limit_action = action.into();
     limit.hard_limit_requests = hard;
     limit.hard_limit_ban_secs = ban_secs;
 }
@@ -1079,7 +1080,7 @@ async fn path_rules_are_limited_separately_from_the_domain() {
         pattern: "/login".to_string(),
         window_secs: 10,
         soft_limit_requests: 2,
-        soft_limit_action: WafAction::Drop,
+        soft_limit_action: WafAction::Drop.into(),
         hard_limit_requests: 3,
         hard_limit_ban_secs: 45,
     }];
@@ -1111,7 +1112,7 @@ async fn disabling_rate_limiting_also_disables_path_limits() {
         pattern: "/".to_string(),
         window_secs: 10,
         soft_limit_requests: 1,
-        soft_limit_action: WafAction::Drop,
+        soft_limit_action: WafAction::Drop.into(),
         hard_limit_requests: 0,
         hard_limit_ban_secs: 0,
     }];

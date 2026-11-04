@@ -365,7 +365,7 @@ impl Trigger {
 
         let rate_limit = &mut domain.waf.rate_limit;
         rate_limit.window_secs = 60;
-        rate_limit.soft_limit_action = WafAction::Drop;
+        rate_limit.soft_limit_action = WafAction::Drop.into();
         rate_limit.soft_limit_requests = 1;
         rate_limit.hard_limit_requests = 2;
 
@@ -777,7 +777,7 @@ async fn challenges_and_unrelated_static_errors_stay_plain() {
             format!("http://{}", backend.addr),
             ErrorPageConfig::EmptyBody,
         )],
-        reject_all(WafVerdict::Challenge),
+        reject_all(WafVerdict::Challenge(None)),
     )
     .await;
 

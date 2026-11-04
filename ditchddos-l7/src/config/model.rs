@@ -368,6 +368,19 @@ pub struct DomainConfig {
     pub challenge: ChallengeConfig,
 }
 
+impl DomainConfig {
+    /// Answers to a type the domain no longer demands are refused, so switching types retires the
+    /// tokens still in circulation.
+    #[must_use]
+    pub fn offers_challenge(&self, kind: ChallengeType) -> bool {
+        self.challenge.active_type == kind
+            || self
+                .waf
+                .rule_actions()
+                .any(|rule| rule.action == WafAction::Challenge && rule.challenge == Some(kind))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DomainMode {
@@ -611,13 +624,16 @@ impl WafAction {
     }
 }
 
-/// Written as `"full-drop"` or `{ "action": "full-drop", "ban_secs": 86400 }`. Without `ban_secs`,
-/// a `full-drop` bans for the domain's `full_drop_ban_secs`.
+/// Written as `"full-drop"`, `{ "action": "full-drop", "ban_secs": 86400 }` or
+/// `{ "action": "challenge", "challenge": "turnstile" }`. Without `ban_secs`, a `full-drop` bans for
+/// the domain's `full_drop_ban_secs`; without `challenge`, a `challenge` serves the domain's
+/// `active_type`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(from = "RuleActionRepr", into = "RuleActionRepr")]
+#[serde(try_from = "RuleActionRepr", into = "RuleActionRepr")]
 pub struct RuleAction {
     pub action: WafAction,
     pub ban_secs: Option<u64>,
+    pub challenge: Option<ChallengeType>,
 }
 
 impl From<WafAction> for RuleAction {
@@ -625,6 +641,18 @@ impl From<WafAction> for RuleAction {
         Self {
             action,
             ban_secs: None,
+            challenge: None,
+        }
+    }
+}
+
+impl RuleAction {
+    #[must_use]
+    pub const fn challenge(challenge: ChallengeType) -> Self {
+        Self {
+            action: WafAction::Challenge,
+            ban_secs: None,
+            challenge: Some(challenge),
         }
     }
 }
@@ -635,27 +663,50 @@ enum RuleActionRepr {
     Plain(WafAction),
     Detailed {
         action: WafAction,
+        #[serde(skip_serializing_if = "Option::is_none")]
         ban_secs: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        challenge: Option<ChallengeType>,
     },
 }
 
-impl From<RuleActionRepr> for RuleAction {
-    fn from(repr: RuleActionRepr) -> Self {
+impl TryFrom<RuleActionRepr> for RuleAction {
+    type Error = String;
+
+    fn try_from(repr: RuleActionRepr) -> Result<Self, String> {
         match repr {
-            RuleActionRepr::Plain(action) => action.into(),
-            RuleActionRepr::Detailed { action, ban_secs } => Self { action, ban_secs },
+            RuleActionRepr::Plain(action) => Ok(action.into()),
+            RuleActionRepr::Detailed {
+                action,
+                challenge: Some(_),
+                ..
+            } if action != WafAction::Challenge => Err(format!(
+                "`challenge` names a challenge type, which only the `challenge` action serves, \
+                 not `{}`",
+                action.as_str()
+            )),
+            RuleActionRepr::Detailed {
+                action,
+                ban_secs,
+                challenge,
+            } => Ok(Self {
+                action,
+                ban_secs,
+                challenge,
+            }),
         }
     }
 }
 
 impl From<RuleAction> for RuleActionRepr {
     fn from(rule: RuleAction) -> Self {
-        match rule.ban_secs {
-            None => Self::Plain(rule.action),
-            Some(_) => Self::Detailed {
-                action: rule.action,
-                ban_secs: rule.ban_secs,
-            },
+        if rule.ban_secs.is_none() && rule.challenge.is_none() {
+            return Self::Plain(rule.action);
+        }
+        Self::Detailed {
+            action: rule.action,
+            ban_secs: rule.ban_secs,
+            challenge: rule.challenge,
         }
     }
 }
@@ -675,6 +726,35 @@ pub struct DomainWafConfig {
     pub anti_bot: AntiBotConfig,
     pub path_filter: PathFilterConfig,
     pub rate_limit: RateLimitConfig,
+}
+
+impl DomainWafConfig {
+    pub fn rule_actions(&self) -> impl Iterator<Item = &RuleAction> {
+        let bots = &self.anti_bot;
+        let rate = &self.rate_limit;
+        [
+            &self.malicious_ipset_action,
+            &self.geoip_default_action,
+            &bots.crawlers_action,
+            &bots.scanners_action,
+            &bots.seo_action,
+            &bots.ai_scrapers_action,
+            &bots.cli_tools_action,
+            &bots.ja4_mismatch_action,
+            &self.path_filter.builtin_action,
+            &rate.soft_limit_action,
+        ]
+        .into_iter()
+        .chain(self.malicious_rules.values())
+        .chain(self.geoip_rules.values())
+        .chain(
+            self.path_filter
+                .custom_rules
+                .iter()
+                .map(|rule| &rule.action),
+        )
+        .chain(rate.path_rules.iter().map(|rule| &rule.soft_limit_action))
+    }
 }
 
 impl Default for DomainWafConfig {
@@ -764,7 +844,7 @@ pub struct RateLimitConfig {
     pub enabled: bool,
     pub window_secs: u64,
     pub soft_limit_requests: u64,
-    pub soft_limit_action: WafAction,
+    pub soft_limit_action: RuleAction,
     pub hard_limit_requests: u64,
     pub hard_limit_ban_secs: u64,
     pub path_rules: Vec<PathRateLimitRule>,
@@ -777,7 +857,7 @@ pub struct PathRateLimitRule {
     pub pattern: String,
     pub window_secs: u64,
     pub soft_limit_requests: u64,
-    pub soft_limit_action: WafAction,
+    pub soft_limit_action: RuleAction,
     pub hard_limit_requests: u64,
     pub hard_limit_ban_secs: u64,
 }
@@ -788,7 +868,7 @@ impl Default for RateLimitConfig {
             enabled: true,
             window_secs: 10,
             soft_limit_requests: 100,
-            soft_limit_action: WafAction::Challenge,
+            soft_limit_action: WafAction::Challenge.into(),
             hard_limit_requests: 300,
             hard_limit_ban_secs: 3600,
             path_rules: Vec::new(),
@@ -848,12 +928,117 @@ pub enum ChallengeType {
     Turnstile,
 }
 
+impl ChallengeType {
+    pub const ALL: [Self; 6] = [
+        Self::JsPow,
+        Self::TotalBasic,
+        Self::Math,
+        Self::Color,
+        Self::Balloons,
+        Self::Turnstile,
+    ];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::JsPow => "js_pow",
+            Self::TotalBasic => "total_basic",
+            Self::Math => "math",
+            Self::Color => "color",
+            Self::Balloons => "balloons",
+            Self::Turnstile => "turnstile",
+        }
+    }
+
+    /// Stable across releases, because cookies and salts carry it.
+    #[must_use]
+    pub const fn id(self) -> u8 {
+        match self {
+            Self::JsPow => 0,
+            Self::TotalBasic => 1,
+            Self::Math => 2,
+            Self::Color => 3,
+            Self::Balloons => 4,
+            Self::Turnstile => 5,
+        }
+    }
+
+    #[must_use]
+    pub fn from_id(id: u8) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.id() == id)
+    }
+}
+
+/// Challenge levels from the easiest up, each naming every type it holds. Types on one level clear
+/// each other.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "Vec<Vec<ChallengeType>>", into = "Vec<Vec<ChallengeType>>")]
+pub struct ChallengeTiers(Vec<Vec<ChallengeType>>);
+
+impl ChallengeTiers {
+    #[must_use]
+    pub fn rank(&self, kind: ChallengeType) -> usize {
+        self.0
+            .iter()
+            .position(|level| level.contains(&kind))
+            .unwrap_or_default()
+    }
+}
+
+impl Default for ChallengeTiers {
+    fn default() -> Self {
+        use ChallengeType::{Balloons, Color, JsPow, Math, TotalBasic, Turnstile};
+        Self(vec![
+            vec![JsPow],
+            vec![TotalBasic],
+            vec![Math, Color],
+            vec![Balloons, Turnstile],
+        ])
+    }
+}
+
+/// A type left out would have no rank, so a cookie for it could neither be compared nor trusted.
+impl TryFrom<Vec<Vec<ChallengeType>>> for ChallengeTiers {
+    type Error = String;
+
+    fn try_from(levels: Vec<Vec<ChallengeType>>) -> Result<Self, String> {
+        if levels.iter().any(Vec::is_empty) {
+            return Err("a challenge tier must name at least one type".to_string());
+        }
+        for kind in ChallengeType::ALL {
+            let listed = levels
+                .iter()
+                .flatten()
+                .filter(|listed| **listed == kind)
+                .count();
+            if listed != 1 {
+                return Err(format!(
+                    "challenge tiers must name `{}` exactly once, not {listed} times",
+                    kind.as_str()
+                ));
+            }
+        }
+        Ok(Self(levels))
+    }
+}
+
+impl From<ChallengeTiers> for Vec<Vec<ChallengeType>> {
+    fn from(tiers: ChallengeTiers) -> Self {
+        tiers.0
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ChallengeConfig {
+    /// Served by every `challenge` action that names no type.
     pub active_type: ChallengeType,
     /// Requires a JS proof-of-work before a Captcha page is served. Ignored for `js_pow`.
     pub pow_first_tier: bool,
+    pub tiers: ChallengeTiers,
+    /// Refuses a clearance on the transport it was not earned on, as before HTTP/3 upgrades were
+    /// allowed to keep one.
+    pub clearance_strict_transport: bool,
     pub clearance_cookie_ttl_secs: u64,
     pub pow_difficulty_zeros: u8,
     pub min_solve_time_ms: u64,
@@ -862,6 +1047,11 @@ pub struct ChallengeConfig {
 }
 
 impl ChallengeConfig {
+    #[must_use]
+    pub fn satisfies(&self, solved: ChallengeType, demanded: ChallengeType) -> bool {
+        self.tiers.rank(solved) >= self.tiers.rank(demanded)
+    }
+
     /// Returns the site key and the secret key, each of which is useless without the other.
     #[must_use]
     pub fn usable_turnstile_keys<'a>(&'a self) -> Option<(&'a str, &'a str)> {
@@ -878,6 +1068,8 @@ impl Default for ChallengeConfig {
         Self {
             active_type: ChallengeType::JsPow,
             pow_first_tier: false,
+            tiers: ChallengeTiers::default(),
+            clearance_strict_transport: false,
             clearance_cookie_ttl_secs: 1800,
             pow_difficulty_zeros: 4,
             min_solve_time_ms: 400,
@@ -1106,7 +1298,8 @@ mod tests {
             parse_rule(r#"{ "action": "full-drop", "ban_secs": 86400 }"#).expect("detailed"),
             RuleAction {
                 action: WafAction::FullDrop,
-                ban_secs: Some(86_400)
+                ban_secs: Some(86_400),
+                challenge: None,
             }
         );
         assert_eq!(
@@ -1128,11 +1321,98 @@ mod tests {
     }
 
     #[test]
+    fn a_challenge_action_may_name_its_type_and_no_other_action_may() {
+        assert_eq!(
+            parse_rule(r#"{ "action": "challenge", "challenge": "turnstile" }"#).expect("named"),
+            RuleAction::challenge(ChallengeType::Turnstile)
+        );
+        let err = parse_rule(r#"{ "action": "drop", "challenge": "math" }"#).expect_err("drop");
+        assert!(
+            err.to_string().contains("only the `challenge` action"),
+            "{err}"
+        );
+        assert!(parse_rule(r#"{ "action": "challenge", "challenge": "sudoku" }"#).is_err());
+
+        let named = RuleAction::challenge(ChallengeType::Balloons);
+        let saved = serde_json::to_string(&named).expect("serialize");
+        assert_eq!(saved, r#"{"action":"challenge","challenge":"balloons"}"#);
+        assert_eq!(parse_rule(&saved).expect("round trip"), named);
+    }
+
+    #[test]
+    fn tiers_rank_types_and_must_name_each_exactly_once() {
+        let challenge = ChallengeConfig::default();
+        assert!(challenge.satisfies(ChallengeType::Color, ChallengeType::Math));
+        assert!(challenge.satisfies(ChallengeType::Turnstile, ChallengeType::JsPow));
+        assert!(!challenge.satisfies(ChallengeType::Math, ChallengeType::Balloons));
+        assert!(!challenge.satisfies(ChallengeType::JsPow, ChallengeType::TotalBasic));
+
+        let reordered: ChallengeConfig = serde_json::from_str(
+            r#"{ "tiers": [["total_basic", "js_pow"], ["turnstile"], ["math", "color", "balloons"]] }"#,
+        )
+        .expect("reordered");
+        assert!(reordered.satisfies(ChallengeType::Balloons, ChallengeType::Turnstile));
+        assert!(reordered.satisfies(ChallengeType::JsPow, ChallengeType::TotalBasic));
+        assert!(!reordered.satisfies(ChallengeType::Turnstile, ChallengeType::Math));
+
+        for broken in [
+            r#"{ "tiers": [["js_pow"], ["total_basic"], ["math", "color"], ["balloons"]] }"#,
+            r#"{ "tiers": [["js_pow", "js_pow"], ["total_basic", "math", "color", "balloons", "turnstile"]] }"#,
+            r#"{ "tiers": [[], ["js_pow", "total_basic", "math", "color", "balloons", "turnstile"]] }"#,
+        ] {
+            assert!(
+                serde_json::from_str::<ChallengeConfig>(broken).is_err(),
+                "{broken}"
+            );
+        }
+    }
+
+    #[test]
+    fn challenge_type_ids_are_stable_and_round_trip() {
+        let ids: Vec<u8> = ChallengeType::ALL.iter().map(|kind| kind.id()).collect();
+        assert_eq!(ids, [0, 1, 2, 3, 4, 5]);
+        for kind in ChallengeType::ALL {
+            assert_eq!(ChallengeType::from_id(kind.id()), Some(kind));
+            assert_eq!(
+                serde_json::to_string(&kind).expect("json"),
+                format!("\"{}\"", kind.as_str())
+            );
+        }
+        assert_eq!(ChallengeType::from_id(6), None);
+    }
+
+    #[test]
+    fn a_domain_offers_its_active_type_and_every_type_a_rule_names() {
+        let mut domain: DomainConfig = serde_json::from_value(serde_json::json!({
+            "domain": "example.com",
+            "mode": { "type": "proxy", "backend_url": "http://127.0.0.1:1" },
+            "challenge": { "active_type": "math" },
+            "waf": {
+                "geoip_rules": { "DE": { "action": "challenge", "challenge": "turnstile" } },
+                "rate_limit": { "soft_limit_action": { "action": "challenge", "challenge": "balloons" } },
+            },
+        }))
+        .expect("domain");
+
+        for offered in [
+            ChallengeType::Math,
+            ChallengeType::Turnstile,
+            ChallengeType::Balloons,
+        ] {
+            assert!(domain.offers_challenge(offered), "{offered:?}");
+        }
+        assert!(!domain.offers_challenge(ChallengeType::JsPow));
+        domain.waf.geoip_rules.clear();
+        assert!(!domain.offers_challenge(ChallengeType::Turnstile));
+    }
+
+    #[test]
     fn rule_actions_keep_the_short_form_when_saved_without_a_duration() {
         let plain = RuleAction::from(WafAction::Challenge);
         let detailed = RuleAction {
             action: WafAction::FullDrop,
             ban_secs: Some(60),
+            challenge: None,
         };
 
         assert_eq!(

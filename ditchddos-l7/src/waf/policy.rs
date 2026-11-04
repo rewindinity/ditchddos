@@ -66,9 +66,8 @@ impl DomainPolicy {
         shared_fingerprints: &[String],
     ) -> (Self, Vec<WafConfigError>) {
         let mut errors = Vec::new();
-        let challenge = &domain.challenge;
-        if challenge.active_type == ChallengeType::Turnstile
-            && challenge.usable_turnstile_keys().is_none()
+        if domain.offers_challenge(ChallengeType::Turnstile)
+            && domain.challenge.usable_turnstile_keys().is_none()
         {
             errors.push(WafConfigError::MissingTurnstileKeys {
                 domain: domain.domain.clone(),

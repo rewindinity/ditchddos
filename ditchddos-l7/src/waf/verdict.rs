@@ -1,4 +1,4 @@
-use crate::config::{RuleAction, WafAction, XdpConfig};
+use crate::config::{ChallengeType, RuleAction, WafAction, XdpConfig};
 use http::StatusCode;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -60,7 +60,8 @@ pub enum WafVerdict {
         ban_secs: u64,
         preset: BanPreset,
     },
-    Challenge,
+    /// The type demanded, or `None` for the domain's `active_type`.
+    Challenge(Option<ChallengeType>),
 }
 
 impl WafVerdict {
@@ -76,7 +77,7 @@ impl WafVerdict {
                 ban_secs,
                 preset: BanPreset::DitchDdos,
             },
-            WafAction::Challenge => Self::Challenge,
+            WafAction::Challenge => Self::Challenge(None),
         }
     }
 
@@ -86,7 +87,10 @@ impl WafVerdict {
             Some(ban_secs) => ban_secs,
             None => default_ban_secs,
         };
-        Self::from_action(rule.action, ban_secs)
+        match rule.action {
+            WafAction::Challenge => Self::Challenge(rule.challenge),
+            action => Self::from_action(action, ban_secs),
+        }
     }
 
     #[must_use]
@@ -95,7 +99,7 @@ impl WafVerdict {
             Self::Pass | Self::Bypass => WafAction::Pass,
             Self::Drop { .. } => WafAction::Drop,
             Self::FullDrop { .. } => WafAction::FullDrop,
-            Self::Challenge => WafAction::Challenge,
+            Self::Challenge(_) => WafAction::Challenge,
         }
     }
 
@@ -107,7 +111,7 @@ impl WafVerdict {
     pub(super) const fn severity(self) -> u8 {
         match self {
             Self::Pass | Self::Bypass => 0,
-            Self::Challenge => 1,
+            Self::Challenge(_) => 1,
             Self::Drop { .. } => 2,
             Self::FullDrop { .. } => 3,
         }
@@ -133,6 +137,20 @@ impl WafDecision {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_challenge_rule_carries_the_type_it_names() {
+        let named = RuleAction::challenge(ChallengeType::Turnstile);
+
+        assert_eq!(
+            WafVerdict::from_rule(named, 60),
+            WafVerdict::Challenge(Some(ChallengeType::Turnstile))
+        );
+        assert_eq!(
+            WafVerdict::from_rule(WafAction::Challenge.into(), 60),
+            WafVerdict::Challenge(None)
+        );
+    }
 
     #[test]
     fn preset_names_match_their_serialized_form() {
@@ -166,7 +184,7 @@ mod tests {
         );
         assert_eq!(
             WafVerdict::from_action(WafAction::Challenge, 60),
-            WafVerdict::Challenge
+            WafVerdict::Challenge(None)
         );
     }
 
@@ -179,6 +197,7 @@ mod tests {
         let rule = |ban_secs| RuleAction {
             action: WafAction::FullDrop,
             ban_secs,
+            challenge: None,
         };
 
         assert_eq!(ban(WafAction::FullDrop.into()), 60);
@@ -192,6 +211,7 @@ mod tests {
             let rule = RuleAction {
                 action,
                 ban_secs: Some(5),
+                challenge: None,
             };
 
             assert_eq!(

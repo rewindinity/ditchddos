@@ -1,7 +1,7 @@
 use super::path::PathMatcher;
 use super::policy::WafConfigError;
 use super::{BanPreset, WafDecision, WafRequest, WafRule, WafVerdict};
-use crate::config::{DomainConfig, WafAction};
+use crate::config::{DomainConfig, RuleAction, WafAction};
 use dashmap::DashMap;
 use http::StatusCode;
 use std::net::{IpAddr, Ipv6Addr};
@@ -83,7 +83,7 @@ pub(super) struct RateThresholds {
 struct ThresholdConfig {
     window_secs: u64,
     soft_limit: u64,
-    soft_action: WafAction,
+    soft_action: RuleAction,
     hard_limit: u64,
     hard_ban_secs: u64,
 }
@@ -101,11 +101,15 @@ impl RateThresholds {
             ban_secs: config.hard_ban_secs,
             preset: BanPreset::RateLimit,
         };
-        let soft_verdict = match config.soft_action {
+        let soft_verdict = match config.soft_action.action {
             WafAction::Pass => WafVerdict::Pass,
-            WafAction::Challenge => WafVerdict::Challenge,
+            WafAction::Challenge => WafVerdict::Challenge(config.soft_action.challenge),
             WafAction::Drop => WafVerdict::Drop { status },
-            WafAction::FullDrop => hard_verdict,
+            WafAction::FullDrop => WafVerdict::FullDrop {
+                status,
+                ban_secs: config.soft_action.ban_secs.unwrap_or(config.hard_ban_secs),
+                preset: BanPreset::RateLimit,
+            },
         };
 
         Some(Self {
@@ -309,7 +313,7 @@ mod tests {
             &ThresholdConfig {
                 window_secs: 10,
                 soft_limit,
-                soft_action,
+                soft_action: soft_action.into(),
                 hard_limit,
                 hard_ban_secs: 3600,
             },
@@ -398,7 +402,7 @@ mod tests {
         let challenge = limits(100, WafAction::Challenge, 300)
             .decide(300)
             .expect("soft");
-        assert_eq!(challenge.verdict, WafVerdict::Challenge);
+        assert_eq!(challenge.verdict, WafVerdict::Challenge(None));
     }
 
     #[test]
@@ -452,7 +456,7 @@ mod tests {
         let config = |window_secs, soft_limit, hard_limit| ThresholdConfig {
             window_secs,
             soft_limit,
-            soft_action: WafAction::Drop,
+            soft_action: WafAction::Drop.into(),
             hard_limit,
             hard_ban_secs: 60,
         };

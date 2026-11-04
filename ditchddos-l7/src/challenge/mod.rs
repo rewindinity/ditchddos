@@ -14,7 +14,8 @@ use std::net::SocketAddr;
 pub(crate) use captcha::verify_captcha;
 pub use captcha::{TurnstileClient, VERIFY_CAPTCHA_PATH};
 pub use clearance::{
-    CLEARANCE_COOKIE, ClearanceCheck, ClearanceKey, ClientBinding, clearance_cookie, unix_now,
+    CLEARANCE_COOKIE, Clearance, ClearanceCheck, ClearanceKey, Cleared, ClientBinding, Transport,
+    Verified, clearance_cookie, unix_now,
 };
 pub use pow::VERIFY_POW_PATH;
 pub(crate) use pow::verify_pow;
@@ -27,22 +28,25 @@ pub fn is_verify_path(path: &str) -> bool {
 
 const NO_STORE: HeaderValue = HeaderValue::from_static("no-store");
 
-/// Falls back to a plain refusal whenever a client cannot be given anything to solve: a weak server
-/// secret, a TLS client without a fingerprint, or a Turnstile domain without keys.
+/// Serves `demand`, or the domain's `active_type` without one. Falls back to a plain refusal
+/// whenever a client cannot be given anything to solve: a weak server secret, a TLS client without
+/// a fingerprint, or Turnstile without keys.
 pub(crate) fn challenge_response(
     key: Option<&ClearanceKey>,
     req: &Request<ReqBody>,
     ctx: &RequestContext,
+    demand: Option<ChallengeType>,
 ) -> Response<RespBody> {
     key.and_then(|key| {
         if !ctx.connection().is_encrypted() {
             return https_redirect(req, ctx);
         }
         let challenge = &ctx.domain()?.challenge;
-        if challenge.active_type == ChallengeType::JsPow || challenge.pow_first_tier {
-            pow::challenge_page(key, req, ctx)
+        let kind = demand.unwrap_or(challenge.active_type);
+        if kind == ChallengeType::JsPow || challenge.pow_first_tier {
+            pow::challenge_page(key, req, ctx, kind)
         } else {
-            captcha::challenge_page(key, req.headers(), ctx, web::return_path(req))
+            captcha::challenge_page(key, req.headers(), ctx, web::return_path(req), kind)
         }
     })
     .unwrap_or_else(|| {
@@ -139,7 +143,7 @@ mod tests {
 
     fn respond(req: &Request<ReqBody>, ctx: &RequestContext) -> Response<RespBody> {
         let key = ClearanceKey::from_config(ctx.config());
-        challenge_response(key.as_ref(), req, ctx)
+        challenge_response(key.as_ref(), req, ctx, None)
     }
 
     #[test]

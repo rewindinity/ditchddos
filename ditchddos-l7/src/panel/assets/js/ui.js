@@ -330,10 +330,17 @@ export function actionControl(rule, onChange, label, { defaultBanSecs } = {}) {
     emit();
   }, { "aria-label": label });
 
+  // A challenge type named in config.json survives edits made here.
   function emit() {
     const banSecs = seconds.value === "" ? null : Number(seconds.value);
     const banning = choice.value === "full-drop" && banSecs !== null;
-    onChange(banning ? { action: choice.value, ban_secs: banSecs } : choice.value);
+    if (banning) {
+      onChange({ action: choice.value, ban_secs: banSecs });
+    } else if (choice.value === "challenge" && current.challenge) {
+      onChange({ action: choice.value, challenge: current.challenge });
+    } else {
+      onChange(choice.value);
+    }
   }
 
   return el("div.action-control", choice, seconds);

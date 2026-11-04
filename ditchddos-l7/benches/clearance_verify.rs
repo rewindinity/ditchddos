@@ -1,11 +1,14 @@
 use criterion::{Criterion, criterion_group, criterion_main};
-use ditchddos_l7::challenge::{ClearanceKey, ClientBinding, clearance_cookie};
-use ditchddos_l7::config::DitchConfig;
+use ditchddos_l7::challenge::{
+    Clearance, ClearanceKey, ClientBinding, Transport, clearance_cookie,
+};
+use ditchddos_l7::config::{ChallengeType, DitchConfig};
 use http::header::{COOKIE, HeaderMap, HeaderValue};
 use std::hint::black_box;
 
 const NOW: u64 = 1_800_000_000;
 const EXPIRES: u64 = NOW + 1800;
+const STACK: &str = "8daaf6152771_02713d6af862";
 const USER_AGENT: &[u8] = b"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
     (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36";
 
@@ -23,7 +26,14 @@ fn cookie_header(clearance: &str) -> HeaderMap {
 }
 
 fn verify(key: &ClearanceKey, headers: &HeaderMap, binding: &ClientBinding<'_>) -> bool {
-    clearance_cookie(headers).is_some_and(|cookie| key.verify(cookie, binding, NOW))
+    clearance_cookie(headers).is_some_and(|cookie| {
+        key.verify(cookie, binding, Transport::Tcp, false, NOW)
+            .is_some()
+    })
+}
+
+fn earned(expires_at: u64) -> Clearance<'static> {
+    Clearance::earned(Transport::Tcp, STACK, ChallengeType::JsPow, expires_at)
 }
 
 fn clearance(c: &mut Criterion) {
@@ -36,12 +46,12 @@ fn clearance(c: &mut Criterion) {
         ip: "2001:db8::1".parse().expect("ip"),
         domain: "www.example.com",
         user_agent: USER_AGENT,
-        tls_stack: "8daaf6152771_02713d6af862",
+        tls_stack: STACK,
     };
 
-    let valid = key.mint(&binding, EXPIRES);
-    let forged = format!("{EXPIRES}.{}", "0".repeat(64));
-    let expired = key.mint(&binding, NOW);
+    let valid = key.mint(&binding, &earned(EXPIRES));
+    let forged = format!("{EXPIRES}.0.{STACK}.-.{}", "0".repeat(64));
+    let expired = key.mint(&binding, &earned(NOW));
 
     let mut run = |name, cookie: &str, expected| {
         let headers = cookie_header(cookie);

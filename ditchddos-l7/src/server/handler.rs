@@ -17,7 +17,7 @@ use crate::tls::{ACME_CHALLENGE_PREFIX, AcmeChallengeStore};
 use crate::uptime::UptimeFastPath;
 use crate::waf::{WafDecision, WafEngine, WafVerdict};
 use bytes::Bytes;
-use http::header::{ALT_SVC, CACHE_CONTROL, CONTENT_TYPE, HOST, HeaderValue};
+use http::header::{ALT_SVC, CACHE_CONTROL, CONTENT_TYPE, HOST, HeaderValue, SET_COOKIE};
 use http::{Method, Request, Response, StatusCode, Version};
 use http_body::Body;
 use http_body_util::combinators::BoxBody;
@@ -339,7 +339,7 @@ impl DefaultL7Handler {
         }
 
         // Answers to challenges never reach the backend, so they do not count as allowed traffic.
-        let verifying = WafDecision::new(CHALLENGE_VERIFY_RULE_ID, WafVerdict::Challenge);
+        let verifying = WafDecision::new(CHALLENGE_VERIFY_RULE_ID, WafVerdict::Challenge(None));
         match req.uri().path() {
             VERIFY_POW_PATH => return (self.waf.verify_pow(req, &ctx).await, Some(verifying)),
             VERIFY_CAPTCHA_PATH => {
@@ -352,11 +352,14 @@ impl DefaultL7Handler {
         let proxied = ctx
             .domain()
             .is_some_and(|domain| matches!(domain.mode, DomainMode::Proxy(_)));
-        let response = if proxied && is_ws_upgrade_request(&req) {
+        let mut response = if proxied && is_ws_upgrade_request(&req) {
             self.proxy.forward(req, ctx).await
         } else {
             execute_optimized_request(req, ctx, &self.proxy, &self.static_host, &self.cache).await
         };
+        if let Some(refresh) = enforcement.refresh {
+            response.headers_mut().append(SET_COOKIE, refresh);
+        }
         (response, enforcement.decision)
     }
 }

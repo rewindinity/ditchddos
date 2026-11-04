@@ -164,6 +164,14 @@ mod tests {
                 "database_config_url",
             ),
             (
+                with_domain(|domain| {
+                    domain.waf.geoip_default_action = crate::config::RuleAction::challenge(
+                        crate::config::ChallengeType::Turnstile,
+                    );
+                }),
+                "Turnstile",
+            ),
+            (
                 {
                     let mut config = with_domain(|_| {});
                     config.metrics.bind = "9100".to_string();

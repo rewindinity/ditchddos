@@ -738,7 +738,7 @@ async fn a_client_held_at_the_soft_rate_limit_can_solve_its_way_through() {
     let mut protected = domain(HOST_NAME, &backend);
     protected.waf.geoip_default_action = WafAction::Pass.into();
     protected.waf.rate_limit.soft_limit_requests = 1;
-    protected.waf.rate_limit.soft_limit_action = WafAction::Challenge;
+    protected.waf.rate_limit.soft_limit_action = WafAction::Challenge.into();
     protected.waf.rate_limit.hard_limit_requests = 50;
     protected.waf.rate_limit.window_secs = 60;
     let edge = Edge::start(vec![protected], Options::default()).await;

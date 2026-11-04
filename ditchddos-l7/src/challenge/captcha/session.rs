@@ -1,5 +1,5 @@
 use super::super::clearance::{ClearanceKey, ClientBinding};
-use crate::config::{ChallengeConfig, ChallengeType};
+use crate::config::{ChallengeType, DomainConfig};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ring::aead::{Aad, MAX_TAG_LEN, NONCE_LEN, Nonce};
@@ -76,10 +76,10 @@ pub(super) struct Session {
 }
 
 impl Session {
-    pub(super) fn accepts_submission(&self, challenge: &ChallengeConfig, now_ms: u64) -> bool {
-        self.answer.kind() == challenge.active_type
+    pub(super) fn accepts_submission(&self, domain: &DomainConfig, now_ms: u64) -> bool {
+        domain.offers_challenge(self.answer.kind())
             && now_ms < self.expires_at_ms
-            && now_ms.saturating_sub(self.issued_at_ms) >= challenge.min_solve_time_ms
+            && now_ms.saturating_sub(self.issued_at_ms) >= domain.challenge.min_solve_time_ms
     }
 
     fn encode(&self) -> Vec<u8> {
@@ -298,12 +298,15 @@ mod tests {
         }
     }
 
-    fn challenge(active_type: ChallengeType) -> ChallengeConfig {
-        ChallengeConfig {
-            active_type,
-            min_solve_time_ms: 400,
-            ..ChallengeConfig::default()
-        }
+    fn challenge(active_type: ChallengeType) -> DomainConfig {
+        let mut domain: DomainConfig = serde_json::from_value(serde_json::json!({
+            "domain": "example.com",
+            "mode": { "type": "proxy", "backend_url": "http://127.0.0.1:1" }
+        }))
+        .expect("domain config");
+        domain.challenge.active_type = active_type;
+        domain.challenge.min_solve_time_ms = 400;
+        domain
     }
 
     #[test]
@@ -339,5 +342,21 @@ mod tests {
             assert!(!basic.accepts_submission(&challenge(active_type), NOW_MS + 500));
         }
         assert!(basic.accepts_submission(&challenge(ChallengeType::TotalBasic), NOW_MS + 500));
+    }
+
+    #[test]
+    fn a_type_that_only_a_rule_demands_is_answerable_too() {
+        let mut domain = challenge(ChallengeType::JsPow);
+        domain.waf.path_filter.custom_rules = vec![crate::config::CustomPathRule {
+            id: "login".to_string(),
+            match_type: crate::config::PathMatchType::Exact,
+            pattern: "/login".to_string(),
+            allowed_sources: Vec::new(),
+            action: crate::config::RuleAction::challenge(ChallengeType::Balloons),
+        }];
+        let balloons = session(Answer::Balloons { seed: 1, count: 3 });
+
+        assert!(balloons.accepts_submission(&domain, NOW_MS + 500));
+        assert!(!session(Answer::Click).accepts_submission(&domain, NOW_MS + 500));
     }
 }
