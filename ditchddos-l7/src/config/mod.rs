@@ -77,7 +77,7 @@ pub enum ConfigError {
 
 pub type ConfigCheck = dyn Fn(&DitchConfig) -> Result<(), String> + Send + Sync;
 
-fn generate_server_secret() -> Result<String, ConfigError> {
+pub(crate) fn generate_server_secret() -> Result<String, ConfigError> {
     let mut bytes = [0u8; MIN_SERVER_SECRET_BYTES];
     SystemRandom::new()
         .fill(&mut bytes)
@@ -279,6 +279,11 @@ impl ConfigEngine {
         Self::read_from_disk(path)
     }
 
+    /// Atomic and owner-only, as every write of the engine is.
+    pub fn write_file(path: &Path, config: &DitchConfig) -> Result<(), ConfigError> {
+        Self::atomic_write_to_disk(path, config)
+    }
+
     /// Runs after the PostgreSQL sync, so nodes sharing that table adopt one key instead of each
     /// generating their own.
     async fn ensure_strong_server_secret(&self) -> Result<(), ConfigError> {
@@ -358,15 +363,28 @@ impl ConfigEngine {
         let serialized = serde_json::to_vec_pretty(config)?;
 
         {
-            let mut tmp_file = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&tmp_path)
-                .map_err(|source| ConfigError::WriteTempFile {
-                    tmp_path: tmp_path.clone(),
-                    source,
-                })?;
+            let mut options = OpenOptions::new();
+            options.write(true).create(true).truncate(true);
+            // It holds password hashes, API keys and webhook URLs.
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            let mut tmp_file =
+                options
+                    .open(&tmp_path)
+                    .map_err(|source| ConfigError::WriteTempFile {
+                        tmp_path: tmp_path.clone(),
+                        source,
+                    })?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                tmp_file
+                    .set_permissions(fs::Permissions::from_mode(0o600))
+                    .map_err(|source| ConfigError::WriteTempFile {
+                        tmp_path: tmp_path.clone(),
+                        source,
+                    })?;
+            }
 
             tmp_file
                 .write_all(&serialized)

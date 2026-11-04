@@ -19,6 +19,7 @@ pub mod panel;
 pub mod postgres_tls;
 pub mod proxy;
 pub mod server;
+pub mod setup;
 pub mod static_host;
 pub mod telemetry;
 pub mod tls;

@@ -3,10 +3,10 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::LazyLock;
 
-pub(super) struct Asset {
-    pub(super) bytes: &'static [u8],
-    pub(super) content_type: &'static str,
-    pub(super) etag: String,
+pub(crate) struct Asset {
+    pub(crate) bytes: &'static [u8],
+    pub(crate) content_type: &'static str,
+    pub(crate) etag: String,
 }
 
 macro_rules! assets {
@@ -68,7 +68,7 @@ static ASSETS: LazyLock<HashMap<&'static str, Asset>> = LazyLock::new(|| {
         .collect()
 });
 
-pub(super) fn find(path: &str) -> Option<&'static Asset> {
+pub(crate) fn find(path: &str) -> Option<&'static Asset> {
     ASSETS.get(path)
 }
 

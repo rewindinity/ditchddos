@@ -1,13 +1,13 @@
 mod account;
 mod api;
-mod assets;
-mod auth;
+pub(crate) mod assets;
+pub(crate) mod auth;
 mod bans;
 mod notifications;
 pub mod recovery;
 mod stats;
-mod tls;
-mod totp;
+pub(crate) mod tls;
+pub(crate) mod totp;
 
 use crate::bans::ManualBans;
 use crate::cli::OperatingMode;
@@ -35,10 +35,11 @@ use tokio_rustls::TlsAcceptor;
 use tracing::{info, warn};
 
 pub(crate) use account::validate_panel_secrets;
+pub(crate) use api::CONTENT_POLICY;
 pub use tls::{PanelCertResolver, PanelCertificates, binds_overlap, effective_tls, fingerprint};
 
 const MAX_CONNECTIONS: usize = 256;
-const INITIAL_PASSWORD_FILE: &str = "panel-initial-password";
+pub(crate) const INITIAL_PASSWORD_FILE: &str = "panel-initial-password";
 /// A hash takes a core for about 100 ms, and this port has no WAF in front of it.
 const MAX_CONCURRENT_HASHES: usize = 2;
 

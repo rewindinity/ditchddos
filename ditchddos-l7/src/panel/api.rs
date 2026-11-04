@@ -42,7 +42,7 @@ const DEFAULT_BAN_ROWS: usize = 1000;
 
 /// No inline scripts or styles at all: logs show strings chosen by attackers, so this is the second
 /// line of defence behind never building HTML from them.
-const CONTENT_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; \
+pub(crate) const CONTENT_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; \
      font-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; \
      form-action 'self'; frame-ancestors 'none'";
 

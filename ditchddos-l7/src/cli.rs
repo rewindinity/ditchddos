@@ -64,6 +64,11 @@ pub struct CliArgs {
     #[arg(long = "config", env = "DITCHDDOS_CONFIG", global = true)]
     pub config: Option<PathBuf>,
 
+    /// Where the browser setup listens when the first start finds no configuration and no
+    /// terminal.
+    #[arg(long = "setup-bind", default_value = "0.0.0.0:8998", global = true)]
+    pub setup_bind: std::net::SocketAddr,
+
     #[command(subcommand)]
     pub command: Option<Command>,
 }
@@ -78,11 +83,100 @@ pub enum Command {
         #[command(subcommand)]
         action: CertCommand,
     },
+    /// Walks through the setup in the console, or with `--non-interactive` takes it from flags,
+    /// then writes `config.json` and exits. An existing configuration is edited, keeping secrets
+    /// that are not replaced.
+    Setup(Box<SetupArgs>),
     /// Recovers the panel's admin account by editing `config.json` directly.
     Admin {
         #[command(subcommand)]
         action: AdminCommand,
     },
+}
+
+fn role_mode(raw: &str) -> Result<crate::config::RoleMode, String> {
+    serde_json::from_value(serde_json::Value::String(raw.to_string()))
+        .map_err(|_| "all, waf-only or panel-only".to_string())
+}
+
+fn panel_tls(raw: &str) -> Result<crate::setup::PanelTlsChoice, String> {
+    match raw {
+        "acme" | "letsencrypt" => Ok(crate::setup::PanelTlsChoice::Acme),
+        "self-signed" => Ok(crate::setup::PanelTlsChoice::SelfSigned),
+        "custom" => Ok(crate::setup::PanelTlsChoice::Custom),
+        _ => Err("acme, self-signed or custom".to_string()),
+    }
+}
+
+fn telemetry_mode(raw: &str) -> Result<crate::config::TelemetryMode, String> {
+    serde_json::from_value(serde_json::Value::String(raw.to_string()))
+        .map_err(|_| "off, overall or full".to_string())
+}
+
+/// Secrets come from files, so that they stay out of the process list and shell history.
+#[derive(Debug, Clone, PartialEq, Eq, Default, clap::Args)]
+pub struct SetupArgs {
+    /// Takes every answer from these flags; what they leave out keeps its current value.
+    #[arg(long)]
+    pub non_interactive: bool,
+    #[arg(long, value_parser = role_mode)]
+    pub role: Option<crate::config::RoleMode>,
+    /// The panel's domain name or IP address.
+    #[arg(long)]
+    pub panel_host: Option<String>,
+    #[arg(long)]
+    pub panel_bind: Option<String>,
+    /// `acme`, `self-signed` or `custom`.
+    #[arg(long, value_parser = panel_tls)]
+    pub panel_tls: Option<crate::setup::PanelTlsChoice>,
+    #[arg(long)]
+    pub panel_cert: Option<PathBuf>,
+    #[arg(long)]
+    pub panel_key: Option<PathBuf>,
+    #[arg(long)]
+    pub acme_email: Option<String>,
+    #[arg(long)]
+    pub acme_staging: bool,
+    #[arg(long)]
+    pub admin_user: Option<String>,
+    #[arg(long, conflicts_with = "generate_admin_password")]
+    pub admin_password_file: Option<PathBuf>,
+    /// Prints the generated password once.
+    #[arg(long)]
+    pub generate_admin_password: bool,
+    #[arg(long)]
+    pub auto_renew: Option<bool>,
+    #[arg(long)]
+    pub renew_before_days: Option<u32>,
+    /// `off`, `overall` or `full`.
+    #[arg(long, value_parser = telemetry_mode)]
+    pub statistics: Option<crate::config::TelemetryMode>,
+    #[arg(long)]
+    pub postgres_url_file: Option<PathBuf>,
+    #[arg(long)]
+    pub retention_hours: Option<u32>,
+    /// A worker's cluster API URL; repeat for several.
+    #[arg(long)]
+    pub worker: Vec<String>,
+    #[arg(long)]
+    pub cluster_api_key_file: Option<PathBuf>,
+    #[arg(long)]
+    pub cluster_api_bind: Option<String>,
+    #[arg(long)]
+    pub generate_cluster_ca: bool,
+    #[arg(long)]
+    pub discord_webhook_file: Option<PathBuf>,
+    /// A first protected domain, with `--backend` or `--static-root`.
+    #[arg(long)]
+    pub domain: Option<String>,
+    #[arg(long, conflicts_with = "static_root")]
+    pub backend: Option<String>,
+    #[arg(long)]
+    pub static_root: Option<PathBuf>,
+    #[arg(long, requires = "domain_key")]
+    pub domain_cert: Option<PathBuf>,
+    #[arg(long, requires = "domain_cert")]
+    pub domain_key: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
@@ -108,7 +202,48 @@ pub enum CertCommand {
     Renew { domain: String },
 }
 
+impl From<crate::config::RoleMode> for OperatingMode {
+    fn from(mode: crate::config::RoleMode) -> Self {
+        use crate::config::RoleMode;
+        match mode {
+            RoleMode::All => Self::All,
+            RoleMode::WafOnly => Self::WafOnly,
+            RoleMode::PanelOnly => Self::PanelOnly,
+        }
+    }
+}
+
+impl From<OperatingMode> for crate::config::RoleMode {
+    fn from(mode: OperatingMode) -> Self {
+        match mode {
+            OperatingMode::All => Self::All,
+            OperatingMode::WafOnly => Self::WafOnly,
+            OperatingMode::PanelOnly => Self::PanelOnly,
+        }
+    }
+}
+
 impl CliArgs {
+    #[must_use]
+    pub const fn names_a_mode(&self) -> bool {
+        self.all || self.waf_only || self.panel_only
+    }
+
+    /// Takes the configured role where the command line names none; a flag always wins.
+    pub fn adopt_role(&mut self, role: Option<crate::config::RoleConfig>) {
+        let Some(role) = role else {
+            return;
+        };
+        if !self.names_a_mode() {
+            match OperatingMode::from(role.mode) {
+                OperatingMode::All => self.all = true,
+                OperatingMode::WafOnly => self.waf_only = true,
+                OperatingMode::PanelOnly => self.panel_only = true,
+            }
+            self.no_xdp |= !role.xdp;
+        }
+    }
+
     #[must_use]
     pub const fn operating_mode(&self) -> OperatingMode {
         if self.waf_only {

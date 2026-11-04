@@ -1157,3 +1157,78 @@ input[type="file"]::file-selector-button {
 .account-facts dd {
   margin: 0;
 }
+
+.setup {
+  display: grid;
+  grid-template-columns: minmax(180px, 240px) minmax(0, 680px);
+  gap: 32px 48px;
+  justify-content: center;
+  padding: 48px 24px;
+}
+
+.setup-steps {
+  display: grid;
+  gap: 4px;
+  align-content: start;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  counter-reset: step;
+}
+
+.setup-steps li {
+  padding: 6px 10px;
+  border-radius: var(--radius);
+  color: var(--silt);
+  counter-increment: step;
+}
+
+.setup-steps li::before {
+  content: counter(step) ". ";
+}
+
+.setup-steps li[aria-current="step"] {
+  background: var(--bank);
+  color: var(--foam);
+  font-weight: 600;
+}
+
+.setup-card {
+  display: grid;
+  gap: 20px;
+  align-content: start;
+}
+
+.setup-nav {
+  display: flex;
+  gap: 12px;
+  justify-content: space-between;
+}
+
+.setup-facts {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 6px 20px;
+  margin: 0;
+}
+
+.setup-facts dt {
+  color: var(--silt);
+}
+
+.setup-facts dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.setup-secret {
+  font-family: var(--mono);
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
+@media (max-width: 760px) {
+  .setup {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

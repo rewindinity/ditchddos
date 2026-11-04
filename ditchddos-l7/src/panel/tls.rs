@@ -278,6 +278,10 @@ impl PanelTls {
         Ok(key)
     }
 
+    pub(crate) fn fingerprint(&self) -> Option<String> {
+        fingerprint(&*self.resolver.served()?)
+    }
+
     /// Logs the fingerprint whenever the served certificate changes, so that it can be compared
     /// with the one the browser shows.
     fn announce(&self) {

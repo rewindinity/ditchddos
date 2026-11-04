@@ -51,6 +51,11 @@ pub const MIN_SERVER_SECRET_BYTES: usize = 32;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DitchConfig {
+    /// `false` runs the first-run setup at the next start. Files written before setup existed
+    /// leave it out and count as set up.
+    pub setup_completed: bool,
+    /// What the node runs when no `--all`, `--waf-only` or `--panel-only` is given.
+    pub role: Option<RoleConfig>,
     /// Optional PostgreSQL URL (`ditch_configs` table) for centralized node configuration.
     pub database_config_url: Option<String>,
     /// How often a node rereads its `ditch_configs` row when no change notification arrives.
@@ -93,6 +98,8 @@ impl DitchConfig {
     #[must_use]
     pub fn for_node(self, local: &Self) -> Self {
         Self {
+            setup_completed: local.setup_completed,
+            role: local.role,
             database_config_url: local.database_config_url.clone(),
             node_id: local.node_id.clone(),
             cluster: local.cluster.clone(),
@@ -140,6 +147,8 @@ impl DitchConfig {
 impl Default for DitchConfig {
     fn default() -> Self {
         Self {
+            setup_completed: true,
+            role: None,
             database_config_url: None,
             config_poll_secs: 60,
             node_id: "default".to_string(),
@@ -158,6 +167,27 @@ impl Default for DitchConfig {
             domains: Vec::new(),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RoleMode {
+    All,
+    WafOnly,
+    PanelOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoleConfig {
+    pub mode: RoleMode,
+    /// `false` acts as `--no-xdp`.
+    #[serde(default = "enabled")]
+    pub xdp: bool,
+}
+
+const fn enabled() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

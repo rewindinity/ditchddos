@@ -14,7 +14,7 @@ const PBKDF2_ITERATIONS: u32 = 600_000;
 const SALT_BYTES: usize = 16;
 const HASH_BYTES: usize = 32;
 
-pub(super) const MIN_PASSWORD_CHARS: usize = 12;
+pub(crate) const MIN_PASSWORD_CHARS: usize = 12;
 pub(super) const SESSION_COOKIE: &str = "ditch_panel";
 
 /// Evicting the oldest keeps a stolen password from growing this without limit.
@@ -41,14 +41,14 @@ fn from_hex(hex: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-pub(super) fn random_hex(bytes: usize) -> Option<String> {
+pub(crate) fn random_hex(bytes: usize) -> Option<String> {
     let mut buffer = vec![0u8; bytes];
     SystemRandom::new().fill(&mut buffer).ok()?;
     Some(to_hex(&buffer))
 }
 
 /// Takes around 100 ms on purpose, so it belongs off the async runtime.
-pub(super) fn hash_password(password: &str) -> Option<String> {
+pub(crate) fn hash_password(password: &str) -> Option<String> {
     let iterations = NonZeroU32::new(PBKDF2_ITERATIONS)?;
     let mut salt = [0u8; SALT_BYTES];
     SystemRandom::new().fill(&mut salt).ok()?;
@@ -68,7 +68,7 @@ pub(super) fn hash_password(password: &str) -> Option<String> {
     ))
 }
 
-pub(super) fn verify_password(stored: &str, password: &str) -> bool {
+pub(crate) fn verify_password(stored: &str, password: &str) -> bool {
     let mut parts = stored.split('$');
     let (Some("pbkdf2-sha256"), Some(iterations), Some(salt), Some(hash), None) = (
         parts.next(),
@@ -166,19 +166,19 @@ struct Failures {
 }
 
 #[derive(Default)]
-pub(super) struct LoginThrottle {
+pub(crate) struct LoginThrottle {
     failures: DashMap<IpAddr, Failures>,
 }
 
 impl LoginThrottle {
-    pub(super) fn is_blocked(&self, client: IpAddr, now: Instant) -> bool {
+    pub(crate) fn is_blocked(&self, client: IpAddr, now: Instant) -> bool {
         self.failures.get(&client).is_some_and(|failures| {
             now.duration_since(failures.window_start) < THROTTLE_WINDOW
                 && failures.count >= MAX_FAILED_LOGINS
         })
     }
 
-    pub(super) fn record_failure(&self, client: IpAddr, now: Instant) {
+    pub(crate) fn record_failure(&self, client: IpAddr, now: Instant) {
         if self.failures.len() >= MAX_THROTTLED_ADDRESSES {
             self.failures
                 .retain(|_, failures| now.duration_since(failures.window_start) < THROTTLE_WINDOW);
@@ -200,7 +200,7 @@ impl LoginThrottle {
         failures.count += 1;
     }
 
-    pub(super) fn clear(&self, client: IpAddr) {
+    pub(crate) fn clear(&self, client: IpAddr) {
         self.failures.remove(&client);
     }
 }

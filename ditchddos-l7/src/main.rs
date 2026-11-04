@@ -30,6 +30,18 @@ fn main() -> Result<ExitCode> {
             action: CertCommand::Renew { domain },
         }) => Ok(run_cert_renew(&args, domain)),
         Some(Command::Admin { action }) => Ok(run_admin(&args, action)),
+        Some(Command::Setup(setup)) => {
+            let outcome = tokio::runtime::Runtime::new()
+                .context("failed to start the async runtime")?
+                .block_on(ditchddos_l7::setup::command(&args, setup));
+            Ok(match outcome {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("setup: {err}");
+                    ExitCode::FAILURE
+                }
+            })
+        }
         None => {
             tokio::runtime::Runtime::new()
                 .context("failed to start the async runtime")?
@@ -72,7 +84,11 @@ fn run_check_config(args: &CliArgs) -> ExitCode {
     let layout = DirectoryLayout::with_config_path(args.base_dir(), &path);
     let checked = ConfigEngine::read_file(&path)
         .map_err(|err| err.to_string())
-        .and_then(|config| check_config(&config, &layout, args.operating_mode()));
+        .and_then(|config| {
+            let mut args = args.clone();
+            args.adopt_role(config.role);
+            check_config(&config, &layout, args.operating_mode())
+        });
     match checked {
         Ok(()) => {
             println!("{}: configuration is valid", path.display());
@@ -163,7 +179,7 @@ fn prompt_new_password() -> Result<String, String> {
     let ask = |prompt: &str| -> Result<String, String> {
         eprint!("{prompt}");
         let _ = std::io::stderr().flush();
-        let _echo = EchoOff::new();
+        let _echo = ditchddos_l7::setup::console::EchoOff::new();
         let mut line = String::new();
         stdin
             .lock()
@@ -177,44 +193,6 @@ fn prompt_new_password() -> Result<String, String> {
         return Err("the passwords differ".to_string());
     }
     Ok(first)
-}
-
-struct EchoOff {
-    #[cfg(unix)]
-    saved: Option<libc::termios>,
-}
-
-impl EchoOff {
-    fn new() -> Self {
-        #[cfg(unix)]
-        {
-            // SAFETY: `termios` is plain data that `tcgetattr` fills in for the stdin descriptor.
-            unsafe {
-                let mut saved: libc::termios = std::mem::zeroed();
-                if libc::tcgetattr(libc::STDIN_FILENO, &raw mut saved) != 0 {
-                    return Self { saved: None };
-                }
-                let mut quiet = saved;
-                quiet.c_lflag &= !libc::ECHO;
-                libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &raw const quiet);
-                Self { saved: Some(saved) }
-            }
-        }
-        #[cfg(not(unix))]
-        Self {}
-    }
-}
-
-impl Drop for EchoOff {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        if let Some(saved) = &self.saved {
-            // SAFETY: restores the settings read in `new` on the same descriptor.
-            unsafe {
-                libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, saved);
-            }
-        }
-    }
 }
 
 #[cfg(unix)]
@@ -274,8 +252,20 @@ fn run_cert_renew(_args: &CliArgs, domain: &str) -> ExitCode {
     ExitCode::FAILURE
 }
 
-async fn run(args: CliArgs) -> Result<()> {
+async fn run(mut args: CliArgs) -> Result<()> {
     ditchddos_l7::server::raise_nofile_limit();
+    let config_path = args.config_path();
+    // Nothing binds or touches XDP before the setup has finished.
+    if ditchddos_l7::setup::needs_setup(&config_path).map_err(anyhow::Error::msg)? {
+        ditchddos_l7::setup::first_run(&args, args.setup_bind)
+            .await
+            .map_err(anyhow::Error::msg)
+            .context("the first-run setup did not finish")?;
+        info!("Setup finished; starting");
+    }
+    if let Ok(config) = ConfigEngine::read_file(&config_path) {
+        args.adopt_role(config.role);
+    }
     let runtime = RuntimeContext::bootstrap(&args)
         .await
         .context("failed to bootstrap DitchDDoS runtime")?;
