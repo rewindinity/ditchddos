@@ -7,6 +7,7 @@ use crate::edge::{Answer, Edge, EdgeRequest, Source};
 use crate::error_pages::{ErrorPages, PageRequest, is_rejection};
 use crate::ipset::IpSetManager;
 use crate::metrics::metrics;
+use crate::notify::AttackDetector;
 use crate::optimization::{ResponseCache, execute_optimized_request};
 use crate::proxy::body_limit::{ContentLengthVerdict, inspect_content_length};
 use crate::proxy::{ReverseProxy, is_ws_upgrade_request};
@@ -168,6 +169,7 @@ pub struct DefaultL7Handler {
     turnstile: TurnstileClient,
     telemetry: Telemetry,
     edge: Edge,
+    detector: AttackDetector,
 }
 
 impl DefaultL7Handler {
@@ -235,6 +237,12 @@ impl DefaultL7Handler {
     }
 
     #[must_use]
+    pub fn with_detector(mut self, detector: AttackDetector) -> Self {
+        self.detector = detector;
+        self
+    }
+
+    #[must_use]
     pub const fn proxy(&self) -> &ReverseProxy {
         &self.proxy
     }
@@ -262,6 +270,7 @@ impl RequestHandler for DefaultL7Handler {
             };
 
             let started = Instant::now();
+            let observation = self.detector.begin(&req, &ctx);
             let probe = self.telemetry.begin(&req, &ctx);
             let req = match &probe {
                 Some(probe) => probe.meter_request(req),
@@ -280,6 +289,9 @@ impl RequestHandler for DefaultL7Handler {
                 decision.as_ref(),
                 Some(started.elapsed()),
             );
+            if let Some(observation) = observation {
+                self.detector.finish(observation, decision.as_ref());
+            }
 
             match probe {
                 Some(probe) => probe.finish(response, decision),
@@ -307,6 +319,9 @@ impl RequestHandler for DefaultL7Handler {
         };
         if let Some(domain) = ctx.domain() {
             record_request(&domain.domain, Some(&decision), None);
+        }
+        if let Some(observation) = self.detector.begin(req, ctx) {
+            self.detector.finish(observation, Some(&decision));
         }
         match self.telemetry.begin(req, ctx) {
             Some(probe) => probe.finish(response, Some(decision)),

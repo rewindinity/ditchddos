@@ -1,6 +1,7 @@
 mod db_watch;
 pub mod edge;
 pub mod model;
+pub mod notify;
 pub mod postgres;
 
 use arc_swap::{ArcSwap, Guard};
@@ -17,6 +18,7 @@ use tracing::{debug, info, warn};
 pub use db_watch::spawn_database_watch;
 pub use edge::*;
 pub use model::*;
+pub use notify::*;
 pub use postgres::{PostgresConfigError, PostgresConfigStore};
 
 #[derive(Debug, Error)]

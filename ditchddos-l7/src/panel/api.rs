@@ -504,6 +504,25 @@ impl Panel {
             (&Method::DELETE, ["bans", target @ ..]) if matches!(target.len(), 1 | 2) => {
                 reply(self.remove_ban(&target.join("/")).await)
             }
+            (&Method::GET, ["notifications"]) => reply(Ok(self.notifications())),
+            (&Method::PUT, ["notifications"]) => match json_body(req).await {
+                Ok(update) => reply(self.update_notifications(update).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::POST, ["notifications", "test"]) => {
+                let request = match read_body(req.into_body(), MAX_JSON_BYTES).await {
+                    Ok(bytes) if bytes.is_empty() => {
+                        Ok(super::notifications::TestRequest::default())
+                    }
+                    Ok(bytes) => serde_json::from_slice(&bytes).map_err(Refusal::bad_request),
+                    Err(refused) => Err(refused),
+                };
+                match request {
+                    Ok(request) => reply(self.test_notifications(request).await),
+                    Err(refused) => reply(Err::<(), _>(refused)),
+                }
+            }
+
             (&Method::DELETE, ["presets", "manual"]) => reply(self.flush_manual().await),
             (&Method::DELETE, ["presets", preset]) => reply(self.flush_preset(preset).await),
 
@@ -623,7 +642,7 @@ impl Panel {
         Ok(json!({}))
     }
 
-    async fn edit_config(
+    pub(super) async fn edit_config(
         &self,
         change: impl FnOnce(&mut DitchConfig) -> Result<(), Refusal>,
     ) -> Result<Arc<DitchConfig>, Refusal> {

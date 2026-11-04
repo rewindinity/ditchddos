@@ -13,6 +13,7 @@ pub mod error_pages;
 pub mod ipset;
 pub mod layout;
 pub mod metrics;
+pub mod notify;
 pub mod optimization;
 pub mod panel;
 pub mod postgres_tls;

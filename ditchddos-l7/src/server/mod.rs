@@ -13,11 +13,13 @@ use crate::challenge::TurnstileClient;
 use crate::config::ConfigEngine;
 use crate::error_pages::ErrorPages;
 use crate::ipset::IpSetManager;
+use crate::notify::{AttackDetector, DetectorService};
 use crate::optimization::ResponseCache;
 use crate::proxy::ReverseProxy;
 use crate::telemetry::{Telemetry, TelemetryService};
 use crate::tls::{AcmeChallengeStore, AcmeManager, CertRegistry, TlsError, TlsPolicyMatrix};
 use crate::waf::{BanSink, NoopBanSink, WafConfigError, WafEngine};
+use crate::xdp::BanBackend;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -80,6 +82,7 @@ pub struct L7ServerBuilder {
     telemetry: Option<Telemetry>,
     custom_handler: Option<Arc<dyn RequestHandler>>,
     ban_sink: Option<Arc<dyn BanSink>>,
+    detection_bans: Option<BanBackend>,
     handshake_timeout: Duration,
     http_bind_override: Option<SocketAddr>,
     https_bind_override: Option<SocketAddr>,
@@ -102,6 +105,7 @@ impl L7ServerBuilder {
             telemetry: None,
             custom_handler: None,
             ban_sink: None,
+            detection_bans: None,
             handshake_timeout: DEFAULT_TLS_HANDSHAKE_TIMEOUT,
             http_bind_override: None,
             https_bind_override: None,
@@ -128,6 +132,7 @@ impl L7ServerBuilder {
 
         Ok(Self::new(runtime.config_engine.clone())
             .ban_sink(Arc::new(runtime.bans.clone()))
+            .detection_bans(runtime.bans.clone())
             .cert_registry(registry)
             .acme_challenges(challenges)
             .acme_manager(acme_manager)
@@ -228,6 +233,13 @@ impl L7ServerBuilder {
         self
     }
 
+    /// Attack detection reads the XDP drop counters from here.
+    #[must_use]
+    pub fn detection_bans(mut self, bans: BanBackend) -> Self {
+        self.detection_bans = Some(bans);
+        self
+    }
+
     #[must_use]
     pub const fn handshake_timeout(mut self, timeout: Duration) -> Self {
         self.handshake_timeout = timeout;
@@ -278,6 +290,7 @@ impl L7ServerBuilder {
             .response_cache
             .unwrap_or_else(|| ResponseCache::new(initial_cache_max_bytes));
         let telemetry = self.telemetry.unwrap_or_default();
+        let detector = AttackDetector::new(self.ip_sets.clone());
         let (handler, telemetry): (Arc<dyn RequestHandler>, _) = match self.custom_handler {
             // Only the default handler records anything.
             Some(custom) => (custom, Telemetry::default()),
@@ -291,7 +304,8 @@ impl L7ServerBuilder {
                         .with_waf(self.waf_engine.unwrap_or_default())
                         .with_error_pages(error_pages)
                         .with_turnstile(self.turnstile.unwrap_or_default())
-                        .with_telemetry(telemetry.clone());
+                        .with_telemetry(telemetry.clone())
+                        .with_detector(detector.clone());
                 let handler = Arc::new(match self.ip_sets.clone() {
                     Some(ip_sets) => default_handler.with_ip_sets(ip_sets),
                     None => default_handler,
@@ -323,6 +337,7 @@ impl L7ServerBuilder {
             .await?;
 
         let telemetry_service = telemetry.start(self.config_engine.clone(), self.ip_sets.clone());
+        let detector_service = detector.spawn(self.config_engine.clone(), self.detection_bans);
 
         let quic_port = https_udp_addr.port();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -382,7 +397,10 @@ impl L7ServerBuilder {
             https_task,
             h3_task,
             acme_task,
+            telemetry,
             telemetry_service,
+            detector,
+            detector_service,
         })
     }
 }
@@ -400,7 +418,10 @@ pub struct L7Server {
     https_task: JoinHandle<()>,
     h3_task: JoinHandle<()>,
     acme_task: Option<JoinHandle<()>>,
+    telemetry: Telemetry,
     telemetry_service: Option<TelemetryService>,
+    detector: AttackDetector,
+    detector_service: DetectorService,
 }
 
 impl L7Server {
@@ -448,6 +469,16 @@ impl L7Server {
         &self.response_cache
     }
 
+    #[must_use]
+    pub const fn detector(&self) -> &AttackDetector {
+        &self.detector
+    }
+
+    #[must_use]
+    pub const fn telemetry(&self) -> &Telemetry {
+        &self.telemetry
+    }
+
     pub fn initiate_shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
     }
@@ -458,6 +489,7 @@ impl L7Server {
         if let Some(acme_task) = self.acme_task {
             let _ = acme_task.await;
         }
+        self.detector_service.shutdown().await;
         // Last, so that it also holds what the listeners recorded while draining.
         if let Some(telemetry_service) = self.telemetry_service {
             telemetry_service.shutdown().await;

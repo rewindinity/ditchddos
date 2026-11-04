@@ -4,7 +4,7 @@ mod server;
 pub use server::{MetricsError, MetricsServer, MetricsSources};
 
 pub(crate) use exposition::Exposition;
-pub(crate) use server::{check_metrics_config, has_usable_token};
+pub(crate) use server::{XDP_DROP_SLOTS, check_metrics_config, has_usable_token};
 
 use crate::config::WafAction;
 use crate::proxy::ProxyError;

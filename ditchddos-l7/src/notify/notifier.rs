@@ -1,0 +1,1275 @@
+use super::detect::{Incident, IncidentKind, Rates, TOP_LISTED, TopLists, Totals, layer_of};
+use super::discord::{
+    COLOR_ALERT, COLOR_INFO, COLOR_RESOLVED, COLOR_WARNING, Discord, MAX_FIELD_CHARS, Message,
+    MessageSlot, escape_markdown,
+};
+use super::topk::{Hitter, merge};
+use super::{NodeReport, NodeWatch, unix_now};
+use crate::cluster::{ClusterManager, NodeStatus};
+use crate::config::{ConfigEngine, DiscordWebhookConfig, DitchConfig, NotificationEvent};
+use crate::tls::{AcmeManager, CertRegistry};
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::fmt::Write as _;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+
+const COLLECT_EVERY: Duration = Duration::from_secs(5);
+const HISTORY_KEPT: usize = 50;
+/// Polls in a row before a node counts as down, or a node's XDP or telemetry as failing.
+const UNREACHABLE_POLLS: u32 = 3;
+const FAILING_POLLS: u32 = 2;
+const EXPIRY_WARNING_SECS: i64 = 3 * 86_400;
+const EXPIRY_REPEAT_SECS: u64 = 86_400;
+/// A node incident that no report has repeated for this long counts as ended.
+const MIN_STALE_SECS: u64 = 60;
+const MAX_KEY_CHARS: usize = 96;
+
+/// One attack as the whole cluster saw it: the incidents of every node with the same kind and
+/// domain that overlapped in time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ClusterIncident {
+    pub id: u64,
+    pub kind: IncidentKind,
+    pub domain: Option<String>,
+    pub nodes: Vec<String>,
+    pub layer: String,
+    pub started_at: u64,
+    pub ended_at: Option<u64>,
+    pub threshold: u64,
+    pub current: Rates,
+    pub peak: Rates,
+    pub totals: Totals,
+    pub top: TopLists,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TestDelivery {
+    pub webhook: String,
+    pub error: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct LocalSource {
+    pub watch: NodeWatch,
+    pub acme: Option<Arc<AcmeManager>>,
+    pub certs: Option<Arc<CertRegistry>>,
+    pub xdp_active: bool,
+}
+
+struct Member {
+    incident: Incident,
+    seen_at: u64,
+}
+
+struct Tracked {
+    view: ClusterIncident,
+    members: HashMap<(String, String), Member>,
+    messages: Vec<(String, MessageSlot)>,
+    last_update: u64,
+}
+
+#[derive(Default)]
+struct NodeHealth {
+    unreachable_polls: u32,
+    last_error: String,
+    down: bool,
+    out_of_sync_since: Option<u64>,
+    out_of_sync: bool,
+    xdp_polls: u32,
+    xdp_alerted: bool,
+    telemetry_polls: u32,
+    telemetry_alerted: bool,
+}
+
+#[derive(Default)]
+struct Book {
+    sequence: u64,
+    open: Vec<Tracked>,
+    history: VecDeque<ClusterIncident>,
+    nodes: HashMap<String, NodeHealth>,
+    renewal_failures: HashMap<(String, String), u64>,
+    expiry_warnings: HashMap<(String, String), u64>,
+}
+
+struct Outgoing {
+    event: NotificationEvent,
+    domain: Option<String>,
+    message: Message,
+}
+
+struct Inner {
+    engine: ConfigEngine,
+    manager: ClusterManager,
+    local: Option<LocalSource>,
+    discord: Discord,
+    book: Mutex<Book>,
+}
+
+/// Runs in the panel process only, so webhook URLs never leave the panel node.
+#[derive(Clone)]
+pub struct Notifier {
+    inner: Arc<Inner>,
+}
+
+/// Dropping it also stops the notifier.
+#[derive(Debug)]
+pub struct NotifierService {
+    stop: oneshot::Sender<()>,
+    task: JoinHandle<()>,
+}
+
+impl NotifierService {
+    pub async fn shutdown(self) {
+        let _ = self.stop.send(());
+        let _ = self.task.await;
+    }
+}
+
+impl Notifier {
+    #[must_use]
+    pub fn new(
+        engine: ConfigEngine,
+        manager: ClusterManager,
+        local: Option<LocalSource>,
+        discord: Discord,
+    ) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                engine,
+                manager,
+                local,
+                discord,
+                book: Mutex::default(),
+            }),
+        }
+    }
+
+    #[must_use]
+    pub fn spawn(&self) -> NotifierService {
+        let (stop, mut stopped) = oneshot::channel();
+        let notifier = self.clone();
+        let task = tokio::spawn(async move {
+            let mut clock = tokio::time::interval(COLLECT_EVERY);
+            clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = &mut stopped => break,
+                    _ = clock.tick() => {}
+                }
+                tokio::select! {
+                    _ = &mut stopped => break,
+                    () = notifier.poll() => {}
+                }
+            }
+        });
+        NotifierService { stop, task }
+    }
+
+    /// Open incidents first, then those that ended, newest first.
+    #[must_use]
+    pub fn incidents(&self) -> Vec<ClusterIncident> {
+        let Ok(book) = self.inner.book.lock() else {
+            return Vec::new();
+        };
+        book.open
+            .iter()
+            .map(|tracked| tracked.view.clone())
+            .chain(book.history.iter().rev().cloned())
+            .collect()
+    }
+
+    pub async fn send_test(&self, name: Option<&str>) -> Vec<TestDelivery> {
+        let config = self.inner.engine.snapshot();
+        let message = Message {
+            title: "DitchDDoS test message".to_string(),
+            description: format!(
+                "Notifications from the panel on **{}** reach this channel.",
+                escape_markdown(&config.node_id, 100)
+            ),
+            color: COLOR_INFO,
+            ..Message::default()
+        };
+        let sends = config
+            .notifications
+            .discord
+            .iter()
+            .filter(|hook| name.is_none_or(|name| hook.name == name))
+            .map(|hook| {
+                let message = &message;
+                async move {
+                    TestDelivery {
+                        webhook: hook.name.clone(),
+                        error: self.inner.discord.send_and_wait(hook, message).await.err(),
+                    }
+                }
+            });
+        futures_util::future::join_all(sends).await
+    }
+
+    pub async fn poll(&self) {
+        let config = self.inner.engine.snapshot();
+        let now = unix_now();
+        let mut reports: Vec<(String, Result<NodeReport, String>)> = Vec::new();
+        if let Some(local) = &self.inner.local {
+            reports.push((
+                config.node_id.clone(),
+                Ok(local.watch.report(
+                    &config,
+                    local.acme.as_deref(),
+                    local.certs.as_deref(),
+                    local.xdp_active,
+                )),
+            ));
+        }
+        for reply in self.inner.manager.reports().await {
+            reports.push((reply.url, reply.result));
+        }
+        let statuses = self.inner.manager.statuses();
+        self.observe(&config, &reports, &statuses, now);
+    }
+
+    fn observe(
+        &self,
+        config: &DitchConfig,
+        reports: &[(String, Result<NodeReport, String>)],
+        statuses: &[NodeStatus],
+        now: u64,
+    ) {
+        let webhooks = &config.notifications.discord;
+        self.inner.discord.retain(webhooks);
+        let Ok(mut book) = self.inner.book.lock() else {
+            return;
+        };
+        let mut outgoing = book.track_incidents(config, reports, now, &self.inner.discord);
+        outgoing.extend(book.node_alerts(config, reports, statuses, now));
+        outgoing.extend(book.certificate_alerts(reports, now));
+        drop(book);
+
+        for out in outgoing {
+            for hook in webhooks
+                .iter()
+                .filter(|hook| hook.wants(out.event, out.domain.as_deref()))
+            {
+                self.inner.discord.post(hook, &out.message);
+            }
+        }
+    }
+}
+
+fn thousands(value: u64) -> String {
+    let digits = value.to_string();
+    let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            grouped.push('\u{202F}');
+        }
+        grouped.push(digit);
+    }
+    grouped
+}
+
+fn duration(secs: u64) -> String {
+    match secs {
+        0..60 => format!("{secs} s"),
+        60..3600 => format!("{} min {} s", secs / 60, secs % 60),
+        _ => format!("{} h {} min", secs / 3600, secs % 3600 / 60),
+    }
+}
+
+fn hitters(list: &[Hitter]) -> String {
+    let mut lines = String::new();
+    for hitter in list.iter().take(TOP_LISTED) {
+        let _ = writeln!(
+            lines,
+            "{} — {}",
+            escape_markdown(&hitter.key, MAX_KEY_CHARS),
+            thousands(hitter.count)
+        );
+    }
+    lines.chars().take(MAX_FIELD_CHARS).collect()
+}
+
+fn nodes_line(nodes: &[String]) -> String {
+    nodes
+        .iter()
+        .map(|node| escape_markdown(node, 80))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+impl ClusterIncident {
+    fn event(&self) -> NotificationEvent {
+        match self.kind {
+            IncidentKind::L7 => NotificationEvent::AttackL7,
+            IncidentKind::L3 => NotificationEvent::AttackL3,
+        }
+    }
+
+    fn subject(&self) -> String {
+        match (&self.kind, &self.domain) {
+            (IncidentKind::L7, Some(domain)) => {
+                format!("Attack on {}", escape_markdown(domain, 200))
+            }
+            _ => "L3 flood dropped by XDP".to_string(),
+        }
+    }
+
+    fn with_rates(&self, message: Message, rates: &Rates, prefix: &str) -> Message {
+        match self.kind {
+            IncidentKind::L7 => message
+                .field(&format!("{prefix}requests/s"), thousands(rates.rps), true)
+                .field(
+                    &format!("{prefix}blocked/s"),
+                    thousands(rates.blocked_rps),
+                    true,
+                )
+                .field(
+                    &format!("{prefix}challenged/s"),
+                    thousands(rates.challenged_rps),
+                    true,
+                )
+                .field(
+                    &format!("{prefix}bans/min"),
+                    thousands(rates.bans_per_min),
+                    true,
+                ),
+            IncidentKind::L3 => message.field(
+                &format!("{prefix}packets dropped/s"),
+                thousands(rates.pps),
+                true,
+            ),
+        }
+    }
+
+    fn start_message(&self) -> Message {
+        let message = Message {
+            title: self.subject(),
+            description: format!(
+                "Started <t:{}:R>, caught by **{}**.",
+                self.started_at,
+                escape_markdown(&self.layer, 100)
+            ),
+            color: COLOR_ALERT,
+            mention: true,
+            ..Message::default()
+        }
+        .field("Nodes", nodes_line(&self.nodes), false);
+        self.with_rates(message, &self.current, "").field(
+            "Threshold",
+            thousands(self.threshold),
+            true,
+        )
+    }
+
+    fn update_message(&self, now: u64) -> Message {
+        let message = Message {
+            title: format!("{} (ongoing)", self.subject()),
+            description: format!(
+                "Started <t:{}:R>, caught by **{}**. Updated <t:{now}:R>.",
+                self.started_at,
+                escape_markdown(&self.layer, 100)
+            ),
+            color: COLOR_ALERT,
+            ..Message::default()
+        }
+        .field("Nodes", nodes_line(&self.nodes), false);
+        let message = self.with_rates(message, &self.current, "");
+        self.with_rates(message, &self.peak, "Peak ")
+    }
+
+    fn ended_message(&self) -> Message {
+        let ended = self.ended_at.unwrap_or(self.started_at);
+        let message = Message {
+            title: format!("{} (ended)", self.subject()),
+            description: format!(
+                "Lasted {}, from <t:{}:f> to <t:{ended}:t>. See the summary below.",
+                duration(ended.saturating_sub(self.started_at)),
+                self.started_at
+            ),
+            color: COLOR_RESOLVED,
+            ..Message::default()
+        };
+        self.with_rates(message, &self.peak, "Peak ")
+    }
+
+    fn summary_message(&self) -> Message {
+        let ended = self.ended_at.unwrap_or(self.started_at);
+        let message = Message {
+            title: format!("Summary: {}", self.subject()),
+            description: format!(
+                "Lasted {} from <t:{}:f>, caught by **{}**.",
+                duration(ended.saturating_sub(self.started_at)),
+                self.started_at,
+                escape_markdown(&self.layer, 100)
+            ),
+            color: COLOR_RESOLVED,
+            ..Message::default()
+        }
+        .field("Nodes", nodes_line(&self.nodes), false);
+        let message = match self.kind {
+            IncidentKind::L7 => message
+                .field("Peak requests/s", thousands(self.peak.rps), true)
+                .field("Requests", thousands(self.totals.requests), true)
+                .field("Blocked", thousands(self.totals.blocked), true)
+                .field("Challenged", thousands(self.totals.challenged), true)
+                .field("Bans issued", thousands(self.totals.bans), true),
+            IncidentKind::L3 => message
+                .field("Peak packets dropped/s", thousands(self.peak.pps), true)
+                .field(
+                    "Packets dropped",
+                    thousands(self.totals.dropped_packets),
+                    true,
+                ),
+        };
+        message
+            .field("Top client IPs", hitters(&self.top.ips), true)
+            .field("Top countries", hitters(&self.top.countries), true)
+            .field("Top rules", hitters(&self.top.rules), true)
+            .field("Top JA4 stacks", hitters(&self.top.ja4), false)
+            .field("Top paths", hitters(&self.top.paths), false)
+            .field("Top XDP presets", hitters(&self.top.presets), true)
+    }
+}
+
+impl Tracked {
+    fn refresh(&mut self, now: u64, stale_after: u64) -> bool {
+        let active: Vec<&Member> = self
+            .members
+            .values()
+            .filter(|member| {
+                member.incident.ended_at.is_none()
+                    && now.saturating_sub(member.seen_at) <= stale_after
+            })
+            .collect();
+        let view = &mut self.view;
+        view.current = active.iter().fold(Rates::default(), |sum, member| {
+            sum.sum(member.incident.current)
+        });
+        view.peak = self
+            .members
+            .values()
+            .fold(view.peak.max(view.current), |peak, member| {
+                peak.max(member.incident.peak)
+            });
+        view.totals = self
+            .members
+            .values()
+            .fold(Totals::default(), |sum, member| {
+                sum.sum(member.incident.totals)
+            });
+        view.threshold = self
+            .members
+            .values()
+            .map(|member| member.incident.threshold)
+            .max()
+            .unwrap_or_default();
+        view.started_at = self
+            .members
+            .values()
+            .map(|member| member.incident.started_at)
+            .min()
+            .unwrap_or(view.started_at);
+        let nodes: BTreeSet<&str> = self.members.keys().map(|(node, _)| node.as_str()).collect();
+        view.nodes = nodes.into_iter().map(str::to_owned).collect();
+
+        let pick = |list: fn(&TopLists) -> &Vec<Hitter>| {
+            let lists: Vec<&[Hitter]> = self
+                .members
+                .values()
+                .map(|member| list(&member.incident.top).as_slice())
+                .collect();
+            merge(&lists, TOP_LISTED)
+        };
+        view.top = TopLists {
+            ips: pick(|top| &top.ips),
+            countries: pick(|top| &top.countries),
+            rules: pick(|top| &top.rules),
+            ja4: pick(|top| &top.ja4),
+            paths: pick(|top| &top.paths),
+            presets: pick(|top| &top.presets),
+        };
+        view.layer = match (view.kind, view.top.rules.first(), view.top.presets.first()) {
+            (IncidentKind::L3, _, Some(preset)) => format!("XDP: {}", preset.key),
+            (IncidentKind::L7, Some(rule), _)
+                if (view.totals.blocked + view.totals.challenged).saturating_mul(10)
+                    >= view.totals.requests =>
+            {
+                layer_of(&rule.key).to_string()
+            }
+            _ => self
+                .members
+                .values()
+                .max_by_key(|member| member.incident.totals.requests)
+                .map_or_else(String::new, |member| member.incident.layer.clone()),
+        };
+
+        if !active.is_empty() {
+            return false;
+        }
+        view.current = Rates::default();
+        view.ended_at = Some(
+            self.members
+                .values()
+                .map(|member| member.incident.ended_at.unwrap_or(member.seen_at))
+                .max()
+                .unwrap_or(now),
+        );
+        true
+    }
+}
+
+impl Book {
+    fn track_incidents(
+        &mut self,
+        config: &DitchConfig,
+        reports: &[(String, Result<NodeReport, String>)],
+        now: u64,
+        discord: &Discord,
+    ) -> Vec<Outgoing> {
+        let detection = &config.notifications.attack_detection;
+        let stale_after = u64::from(detection.end_after_secs).max(MIN_STALE_SECS);
+        let mut started = Vec::new();
+
+        for (node, report) in reports {
+            let Ok(report) = report else {
+                continue;
+            };
+            for incident in &report.incidents {
+                let key = (node.clone(), incident.id.clone());
+                if let Some(tracked) = self
+                    .open
+                    .iter_mut()
+                    .find(|tracked| tracked.members.contains_key(&key))
+                {
+                    tracked.members.insert(
+                        key,
+                        Member {
+                            incident: incident.clone(),
+                            seen_at: now,
+                        },
+                    );
+                    continue;
+                }
+                // One that began and ended unseen happened while this panel was down.
+                if incident.ended_at.is_some() {
+                    continue;
+                }
+                let member = Member {
+                    incident: incident.clone(),
+                    seen_at: now,
+                };
+                if let Some(tracked) = self.open.iter_mut().find(|tracked| {
+                    tracked.view.kind == incident.kind && tracked.view.domain == incident.domain
+                }) {
+                    tracked.members.insert(key, member);
+                    continue;
+                }
+                self.sequence += 1;
+                started.push(self.open.len());
+                self.open.push(Tracked {
+                    view: ClusterIncident {
+                        id: self.sequence,
+                        kind: incident.kind,
+                        domain: incident.domain.clone(),
+                        nodes: Vec::new(),
+                        layer: incident.layer.clone(),
+                        started_at: incident.started_at,
+                        ended_at: None,
+                        threshold: incident.threshold,
+                        current: Rates::default(),
+                        peak: Rates::default(),
+                        totals: Totals::default(),
+                        top: TopLists::default(),
+                    },
+                    members: HashMap::from([(key, member)]),
+                    messages: Vec::new(),
+                    last_update: now,
+                });
+            }
+        }
+
+        let webhooks = &config.notifications.discord;
+        let find = |name: &str| webhooks.iter().find(|hook| hook.name == name);
+        let mut outgoing = Vec::new();
+        let mut index = 0;
+        while index < self.open.len() {
+            let tracked = &mut self.open[index];
+            let ended = tracked.refresh(now, stale_after);
+            if started.contains(&index) {
+                let message = tracked.view.start_message();
+                let event = tracked.view.event();
+                for hook in webhooks
+                    .iter()
+                    .filter(|hook| hook.wants(event, tracked.view.domain.as_deref()))
+                {
+                    if let Some(slot) = discord.post(hook, &message) {
+                        tracked.messages.push((hook.name.clone(), slot));
+                    }
+                }
+            } else if ended {
+                let edit = tracked.view.ended_message();
+                edit_all(discord, &tracked.messages, &find, &edit);
+            } else if now.saturating_sub(tracked.last_update)
+                >= u64::from(detection.update_every_secs)
+            {
+                tracked.last_update = now;
+                let edit = tracked.view.update_message(now);
+                edit_all(discord, &tracked.messages, &find, &edit);
+            }
+
+            if ended {
+                let tracked = self.open.remove(index);
+                started.retain(|other| *other != index);
+                for other in &mut started {
+                    if *other > index {
+                        *other -= 1;
+                    }
+                }
+                outgoing.push(Outgoing {
+                    event: tracked.view.event(),
+                    domain: tracked.view.domain.clone(),
+                    message: tracked.view.summary_message(),
+                });
+                self.history.push_back(tracked.view);
+                while self.history.len() > HISTORY_KEPT {
+                    self.history.pop_front();
+                }
+            } else {
+                index += 1;
+            }
+        }
+        outgoing
+    }
+
+    fn node_alerts(
+        &mut self,
+        config: &DitchConfig,
+        reports: &[(String, Result<NodeReport, String>)],
+        statuses: &[NodeStatus],
+        now: u64,
+    ) -> Vec<Outgoing> {
+        let mut outgoing = Vec::new();
+        let alert = |event, title: String, description: String, color, mention| Outgoing {
+            event,
+            domain: None,
+            message: Message {
+                title,
+                description,
+                color,
+                mention,
+                ..Message::default()
+            },
+        };
+
+        self.nodes
+            .retain(|node, _| reports.iter().any(|(reported, _)| reported == node));
+        for (node, report) in reports {
+            let health = self.nodes.entry(node.clone()).or_default();
+            let name = escape_markdown(node, 200);
+            match report {
+                Err(error) => {
+                    health.unreachable_polls += 1;
+                    health.last_error.clone_from(error);
+                    if health.unreachable_polls >= UNREACHABLE_POLLS && !health.down {
+                        health.down = true;
+                        outgoing.push(alert(
+                            NotificationEvent::NodeDown,
+                            format!("Node unreachable: {name}"),
+                            format!(
+                                "The panel has not reached this node for {} polls: {}",
+                                health.unreachable_polls,
+                                escape_markdown(error, 500)
+                            ),
+                            COLOR_ALERT,
+                            true,
+                        ));
+                    }
+                    continue;
+                }
+                Ok(report) => {
+                    health.unreachable_polls = 0;
+                    if std::mem::take(&mut health.down) {
+                        outgoing.push(alert(
+                            NotificationEvent::NodeDown,
+                            format!("Node reachable again: {name}"),
+                            "The panel reaches this node again.".to_string(),
+                            COLOR_RESOLVED,
+                            false,
+                        ));
+                    }
+
+                    let unenforced = report.xdp_enforced == Some(false);
+                    health.xdp_polls = if unenforced { health.xdp_polls + 1 } else { 0 };
+                    if health.xdp_polls >= FAILING_POLLS && !health.xdp_alerted {
+                        health.xdp_alerted = true;
+                        outgoing.push(alert(
+                            NotificationEvent::XdpNotEnforced,
+                            format!("XDP is not filtering on {name}"),
+                            "No XDP program is attached, or it no longer reads the pinned maps. \
+                             L7 rejects banned clients itself until it is attached again."
+                                .to_string(),
+                            COLOR_ALERT,
+                            true,
+                        ));
+                    } else if report.xdp_enforced == Some(true)
+                        && std::mem::take(&mut health.xdp_alerted)
+                    {
+                        outgoing.push(alert(
+                            NotificationEvent::XdpNotEnforced,
+                            format!("XDP filters again on {name}"),
+                            "The XDP program drops banned addresses again.".to_string(),
+                            COLOR_RESOLVED,
+                            false,
+                        ));
+                    }
+
+                    health.telemetry_polls = if report.telemetry_failing {
+                        health.telemetry_polls + 1
+                    } else {
+                        0
+                    };
+                    if health.telemetry_polls >= FAILING_POLLS && !health.telemetry_alerted {
+                        health.telemetry_alerted = true;
+                        outgoing.push(alert(
+                            NotificationEvent::TelemetryDown,
+                            format!("Telemetry database unreachable from {name}"),
+                            "Statistics are not being written; traffic is unaffected.".to_string(),
+                            COLOR_WARNING,
+                            true,
+                        ));
+                    } else if !report.telemetry_failing
+                        && std::mem::take(&mut health.telemetry_alerted)
+                    {
+                        outgoing.push(alert(
+                            NotificationEvent::TelemetryDown,
+                            format!("Telemetry database reachable again from {name}"),
+                            "Statistics are being written again.".to_string(),
+                            COLOR_RESOLVED,
+                            false,
+                        ));
+                    }
+                }
+            }
+        }
+
+        let grace = config.cluster.sync_interval_secs.max(1).saturating_mul(3) + 30;
+        for status in statuses {
+            let Some(health) = self.nodes.get_mut(&status.url) else {
+                continue;
+            };
+            let name = escape_markdown(&status.url, 200);
+            if status.in_sync {
+                health.out_of_sync_since = None;
+                if std::mem::take(&mut health.out_of_sync) {
+                    outgoing.push(alert(
+                        NotificationEvent::NodeDown,
+                        format!("Node in sync again: {name}"),
+                        "The node runs the panel's configuration again.".to_string(),
+                        COLOR_RESOLVED,
+                        false,
+                    ));
+                }
+                continue;
+            }
+            let since = *health
+                .out_of_sync_since
+                .get_or_insert(status.last_success_unix_secs.unwrap_or(now));
+            if !health.out_of_sync && !health.down && now.saturating_sub(since) >= grace {
+                health.out_of_sync = true;
+                let reason = status
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| status.warnings.join("; "));
+                outgoing.push(alert(
+                    NotificationEvent::NodeDown,
+                    format!("Node out of sync: {name}"),
+                    format!(
+                        "The node has not taken the panel's configuration for {}: {}",
+                        duration(now.saturating_sub(since)),
+                        escape_markdown(&reason, 500)
+                    ),
+                    COLOR_WARNING,
+                    true,
+                ));
+            }
+        }
+        outgoing
+    }
+
+    fn certificate_alerts(
+        &mut self,
+        reports: &[(String, Result<NodeReport, String>)],
+        now: u64,
+    ) -> Vec<Outgoing> {
+        let mut failed: BTreeMap<String, (Vec<String>, String)> = BTreeMap::new();
+        let mut expiring: BTreeMap<String, (Vec<String>, i64)> = BTreeMap::new();
+        let now_signed = i64::try_from(now).unwrap_or(i64::MAX);
+
+        for (node, report) in reports {
+            let Ok(report) = report else {
+                continue;
+            };
+            for status in &report.certificates {
+                let key = (node.clone(), status.domain.clone());
+                if let (Some(error), Some(attempt)) = (&status.last_error, status.last_attempt)
+                    && self.renewal_failures.get(&key) != Some(&attempt)
+                {
+                    self.renewal_failures.insert(key.clone(), attempt);
+                    let entry = failed
+                        .entry(status.domain.clone())
+                        .or_insert_with(|| (Vec::new(), error.clone()));
+                    entry.0.push(node.clone());
+                }
+                if status.last_error.is_none() {
+                    self.renewal_failures.remove(&key);
+                }
+            }
+
+            let held = report
+                .certificates
+                .iter()
+                .map(|status| (&status.domain, status.expires_at))
+                .chain(
+                    report
+                        .custom_certificates
+                        .iter()
+                        .map(|custom| (&custom.domain, Some(custom.expires_at))),
+                );
+            for (domain, expires_at) in held {
+                let key = (node.clone(), domain.clone());
+                let Some(expires_at) =
+                    expires_at.filter(|at| at - now_signed < EXPIRY_WARNING_SECS)
+                else {
+                    self.expiry_warnings.remove(&key);
+                    continue;
+                };
+                let due = self
+                    .expiry_warnings
+                    .get(&key)
+                    .is_none_or(|at| now.saturating_sub(*at) >= EXPIRY_REPEAT_SECS);
+                if due {
+                    self.expiry_warnings.insert(key, now);
+                    let entry = expiring
+                        .entry(domain.clone())
+                        .or_insert_with(|| (Vec::new(), expires_at));
+                    entry.0.push(node.clone());
+                    entry.1 = entry.1.min(expires_at);
+                }
+            }
+        }
+
+        let mut outgoing = Vec::new();
+        for (domain, (nodes, error)) in failed {
+            outgoing.push(Outgoing {
+                event: NotificationEvent::CertRenewalFailed,
+                domain: Some(domain.clone()),
+                message: Message {
+                    title: format!(
+                        "Certificate renewal failed for {}",
+                        escape_markdown(&domain, 200)
+                    ),
+                    description: escape_markdown(&error, 1000),
+                    color: COLOR_WARNING,
+                    mention: true,
+                    ..Message::default()
+                }
+                .field("Nodes", nodes_line(&nodes), false),
+            });
+        }
+        for (domain, (nodes, expires_at)) in expiring {
+            let title = if expires_at <= now_signed {
+                format!("Certificate expired for {}", escape_markdown(&domain, 200))
+            } else {
+                format!(
+                    "Certificate expires soon for {}",
+                    escape_markdown(&domain, 200)
+                )
+            };
+            outgoing.push(Outgoing {
+                event: NotificationEvent::CertExpiring,
+                domain: Some(domain),
+                message: Message {
+                    title,
+                    description: format!("Expires <t:{expires_at}:R>."),
+                    color: COLOR_ALERT,
+                    mention: true,
+                    ..Message::default()
+                }
+                .field("Nodes", nodes_line(&nodes), false),
+            });
+        }
+        outgoing
+    }
+}
+
+fn edit_all<'a>(
+    discord: &Discord,
+    messages: &[(String, MessageSlot)],
+    find: &impl Fn(&str) -> Option<&'a DiscordWebhookConfig>,
+    message: &Message,
+) {
+    for (name, slot) in messages {
+        if let Some(hook) = find(name) {
+            discord.edit(hook, slot, message);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::NotificationsConfig;
+    use crate::layout::DirectoryLayout;
+    use crate::tls::RenewalStatus;
+    use tempfile::TempDir;
+
+    fn notifier(tmp: &TempDir) -> Notifier {
+        let layout = DirectoryLayout::new(tmp.path());
+        layout.ensure_directories().expect("dirs");
+        let engine = ConfigEngine::load_or_init_local(layout.config_file()).expect("config");
+        Notifier::new(
+            engine.clone(),
+            ClusterManager::new(engine, layout),
+            None,
+            Discord::default(),
+        )
+    }
+
+    fn incident(id: &str, domain: &str, rps: u64, ended_at: Option<u64>) -> Incident {
+        Incident {
+            id: id.to_string(),
+            kind: IncidentKind::L7,
+            domain: Some(domain.to_string()),
+            layer: "rate limiting".to_string(),
+            started_at: 1000,
+            ended_at,
+            updated_at: 1000,
+            threshold: 200,
+            current: Rates {
+                rps,
+                blocked_rps: rps / 2,
+                ..Rates::default()
+            },
+            peak: Rates {
+                rps,
+                ..Rates::default()
+            },
+            totals: Totals {
+                requests: rps * 10,
+                blocked: rps * 5,
+                ..Totals::default()
+            },
+            top: TopLists {
+                ips: vec![Hitter {
+                    key: format!("203.0.113.{}", rps % 200),
+                    count: rps,
+                }],
+                rules: vec![Hitter {
+                    key: "rate-limit:hard".to_string(),
+                    count: rps,
+                }],
+                ..TopLists::default()
+            },
+        }
+    }
+
+    fn report(node: &str, incidents: Vec<Incident>) -> (String, Result<NodeReport, String>) {
+        (
+            node.to_string(),
+            Ok(NodeReport {
+                node_id: node.to_string(),
+                incidents,
+                xdp_active: false,
+                xdp_enforced: None,
+                telemetry_failing: false,
+                certificates: Vec::new(),
+                custom_certificates: Vec::new(),
+            }),
+        )
+    }
+
+    fn config() -> DitchConfig {
+        DitchConfig {
+            notifications: NotificationsConfig::default(),
+            ..DitchConfig::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn an_attack_seen_by_two_nodes_is_one_incident() {
+        let tmp = TempDir::new().expect("tempdir");
+        let notifier = notifier(&tmp);
+        let config = config();
+
+        notifier.observe(
+            &config,
+            &[
+                report("edge-1", vec![incident("1", "a.example", 300, None)]),
+                report("edge-2", vec![incident("7", "a.example", 500, None)]),
+            ],
+            &[],
+            1010,
+        );
+
+        let incidents = notifier.incidents();
+        assert_eq!(incidents.len(), 1);
+        let merged = &incidents[0];
+        assert_eq!(merged.nodes, ["edge-1", "edge-2"]);
+        assert_eq!(merged.current.rps, 800);
+        assert_eq!(merged.peak.rps, 800);
+        assert_eq!(merged.totals.requests, 8000);
+        assert_eq!(merged.layer, "rate limiting");
+        assert_eq!(merged.top.rules[0].count, 800);
+
+        notifier.observe(
+            &config,
+            &[
+                report("edge-1", vec![incident("1", "a.example", 300, Some(1100))]),
+                report("edge-2", vec![incident("7", "a.example", 500, None)]),
+            ],
+            &[],
+            1105,
+        );
+        assert_eq!(notifier.incidents()[0].ended_at, None);
+
+        notifier.observe(
+            &config,
+            &[
+                report("edge-1", vec![incident("1", "a.example", 300, Some(1100))]),
+                report("edge-2", vec![incident("7", "a.example", 500, Some(1120))]),
+            ],
+            &[],
+            1125,
+        );
+        let ended = notifier.incidents();
+        assert_eq!(ended.len(), 1);
+        assert_eq!(ended[0].ended_at, Some(1120));
+        assert_eq!(ended[0].current, Rates::default());
+    }
+
+    #[tokio::test]
+    async fn a_node_that_stops_reporting_cannot_hold_an_incident_open() {
+        let tmp = TempDir::new().expect("tempdir");
+        let notifier = notifier(&tmp);
+        let mut config = config();
+        config.notifications.attack_detection.end_after_secs = 30;
+
+        notifier.observe(
+            &config,
+            &[report(
+                "edge-1",
+                vec![incident("1", "a.example", 300, None)],
+            )],
+            &[],
+            1000,
+        );
+        let unreachable = [("edge-1".to_string(), Err("timed out".to_string()))];
+        notifier.observe(&config, &unreachable, &[], 1050);
+        assert_eq!(notifier.incidents()[0].ended_at, None);
+        notifier.observe(&config, &unreachable, &[], 1061);
+
+        assert_eq!(notifier.incidents()[0].ended_at, Some(1000));
+    }
+
+    #[tokio::test]
+    async fn incidents_that_ended_before_the_panel_saw_them_are_not_announced() {
+        let tmp = TempDir::new().expect("tempdir");
+        let notifier = notifier(&tmp);
+
+        notifier.observe(
+            &config(),
+            &[report(
+                "edge-1",
+                vec![incident("1", "a.example", 300, Some(990))],
+            )],
+            &[],
+            1000,
+        );
+
+        assert!(notifier.incidents().is_empty());
+    }
+
+    #[tokio::test]
+    async fn node_alerts_fire_once_per_outage_and_once_on_recovery() {
+        let tmp = TempDir::new().expect("tempdir");
+        let notifier = notifier(&tmp);
+        let config = config();
+        let mut book = Book::default();
+        let down = [("https://edge".to_string(), Err("refused".to_string()))];
+
+        let fired: Vec<usize> = (0..5)
+            .map(|poll| book.node_alerts(&config, &down, &[], 1000 + poll).len())
+            .collect();
+        assert_eq!(fired, [0, 0, 1, 0, 0]);
+
+        let up = [report("https://edge", Vec::new())];
+        assert_eq!(book.node_alerts(&config, &up, &[], 1010).len(), 1);
+        assert!(book.node_alerts(&config, &up, &[], 1015).is_empty());
+        drop(notifier);
+    }
+
+    #[test]
+    fn xdp_and_telemetry_alerts_need_two_failing_polls() {
+        let mut book = Book::default();
+        let config = config();
+        let mut failing = report("edge-1", Vec::new());
+        if let Ok(report) = &mut failing.1 {
+            report.xdp_active = true;
+            report.xdp_enforced = Some(false);
+            report.telemetry_failing = true;
+        }
+
+        assert!(
+            book.node_alerts(&config, &[failing.clone()], &[], 1)
+                .is_empty()
+        );
+        let fired = book.node_alerts(&config, &[failing.clone()], &[], 2);
+        let events: Vec<_> = fired.iter().map(|out| out.event).collect();
+        assert_eq!(
+            events,
+            [
+                NotificationEvent::XdpNotEnforced,
+                NotificationEvent::TelemetryDown
+            ]
+        );
+        assert!(book.node_alerts(&config, &[failing], &[], 3).is_empty());
+    }
+
+    #[test]
+    fn a_long_out_of_sync_worker_is_reported() {
+        let mut book = Book::default();
+        let config = config();
+        let reports = [report("https://edge", Vec::new())];
+        let status = NodeStatus {
+            url: "https://edge".to_string(),
+            node_id: Some("edge".to_string()),
+            in_sync: false,
+            xdp_active: Some(false),
+            last_attempt_unix_secs: 1000,
+            last_success_unix_secs: Some(1000),
+            error: Some("config: refused".to_string()),
+            warnings: Vec::new(),
+        };
+
+        assert!(
+            book.node_alerts(&config, &reports, std::slice::from_ref(&status), 1100)
+                .is_empty()
+        );
+        let fired = book.node_alerts(&config, &reports, std::slice::from_ref(&status), 1300);
+        assert_eq!(fired.len(), 1);
+        assert!(fired[0].message.title.contains("out of sync"));
+
+        let synced = NodeStatus {
+            in_sync: true,
+            ..status
+        };
+        assert_eq!(
+            book.node_alerts(&config, &reports, &[synced], 1305).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn certificate_alerts_group_nodes_and_do_not_repeat() {
+        let mut book = Book::default();
+        let status = |expires_at, error: Option<&str>| RenewalStatus {
+            domain: "a.example".to_string(),
+            auto_renew: true,
+            renew_before_days: 7,
+            expires_at: Some(expires_at),
+            last_attempt: Some(900),
+            last_error: error.map(str::to_owned),
+            next_attempt: None,
+            consecutive_failures: 1,
+            suggested_window: None,
+        };
+        let with = |node: &str, cert| {
+            let mut entry = report(node, Vec::new());
+            if let Ok(report) = &mut entry.1 {
+                report.certificates = vec![cert];
+            }
+            entry
+        };
+        let reports = [
+            with("edge-1", status(1000 + 86_400, Some("rateLimited"))),
+            with("edge-2", status(1000 + 86_400, Some("rateLimited"))),
+        ];
+
+        let fired = book.certificate_alerts(&reports, 1000);
+        let events: Vec<_> = fired.iter().map(|out| out.event).collect();
+        assert_eq!(
+            events,
+            [
+                NotificationEvent::CertRenewalFailed,
+                NotificationEvent::CertExpiring
+            ]
+        );
+        assert_eq!(fired[0].message.fields[0].1, "edge\\-1, edge\\-2");
+        assert!(book.certificate_alerts(&reports, 1060).is_empty());
+
+        let healthy = [with("edge-1", status(1000 + 60 * 86_400, None))];
+        assert!(book.certificate_alerts(&healthy, 1100).is_empty());
+
+        let mut custom = report("edge-1", Vec::new());
+        if let Ok(report) = &mut custom.1 {
+            report.custom_certificates = vec![super::super::CertificateExpiry {
+                domain: "own.example".to_string(),
+                expires_at: 900,
+            }];
+        }
+        let fired = book.certificate_alerts(&[custom], 1100);
+        assert_eq!(fired.len(), 1);
+        assert!(
+            fired[0]
+                .message
+                .title
+                .starts_with("Certificate expired for own")
+        );
+    }
+
+    #[test]
+    fn summaries_list_the_heavy_hitters_escaped() {
+        let mut view = ClusterIncident {
+            id: 1,
+            kind: IncidentKind::L7,
+            domain: Some("a.example".to_string()),
+            nodes: vec!["edge-1".to_string()],
+            layer: "path rules".to_string(),
+            started_at: 1000,
+            ended_at: Some(1754),
+            threshold: 200,
+            current: Rates::default(),
+            peak: Rates {
+                rps: 12_345,
+                ..Rates::default()
+            },
+            totals: Totals::default(),
+            top: TopLists::default(),
+        };
+        view.top.paths = vec![Hitter {
+            key: "/@everyone/**x**".to_string(),
+            count: 1_234_567,
+        }];
+
+        let summary = view.summary_message();
+        let paths = summary
+            .fields
+            .iter()
+            .find(|(name, _, _)| name == "Top paths")
+            .expect("paths");
+        assert_eq!(
+            paths.1,
+            "/\\@everyone/\\*\\*x\\*\\* — 1\u{202F}234\u{202F}567\n"
+        );
+        assert!(summary.description.contains("12 min 34 s"));
+        assert!(
+            summary
+                .fields
+                .iter()
+                .any(|(name, value, _)| name == "Peak requests/s" && value == "12\u{202F}345")
+        );
+    }
+}

@@ -144,6 +144,7 @@ impl Worker {
             xdp: Arc::new(bans.clone()),
             xdp_active: false,
             manual_bans: manual.clone(),
+            watch: ditchddos_l7::notify::NodeWatch::default(),
         })
         .await
         .expect("start API")
@@ -771,6 +772,7 @@ async fn a_node_that_was_down_catches_up_and_does_not_hold_back_the_others() {
         xdp: Arc::new(late.bans.clone()),
         xdp_active: false,
         manual_bans: late.manual.clone(),
+        watch: ditchddos_l7::notify::NodeWatch::default(),
     };
     let mut config = (**late.engine.load()).clone();
     config.cluster.api_bind = late_bind.to_string();
@@ -1070,6 +1072,7 @@ fn start_context(
         xdp: Arc::new(BanTable::default()),
         xdp_active: false,
         manual_bans: ManualBans::load(layout.bans_file()).expect("manual bans"),
+        watch: ditchddos_l7::notify::NodeWatch::default(),
     }
 }
 

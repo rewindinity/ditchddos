@@ -7,7 +7,7 @@ use crate::ipset::IpSetManager;
 use std::future::Future;
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, SystemTime};
 use tokio::runtime;
@@ -31,6 +31,7 @@ pub(super) struct Pipeline {
     pub(super) events: mpsc::Receiver<TelemetryEvent>,
     pub(super) store: Box<dyn TelemetryStore>,
     pub(super) lost: Arc<AtomicU64>,
+    pub(super) failing: Arc<AtomicBool>,
     pub(super) engine: ConfigEngine,
     pub(super) ip_sets: Option<IpSetManager>,
     pub(super) max_buffered_logs: usize,
@@ -70,6 +71,7 @@ impl Pipeline {
             events,
             store,
             lost,
+            failing,
             engine,
             ip_sets,
             max_buffered_logs,
@@ -84,7 +86,13 @@ impl Pipeline {
                 Aggregator::new(ip_sets, max_buffered_logs),
                 &lost
             ),
-            write(jobs_rx, store, &lost, engine),
+            write(
+                jobs_rx,
+                store,
+                &lost,
+                StoreHealth::reporting_to(failing),
+                engine
+            ),
         );
     }
 }
@@ -174,22 +182,31 @@ fn retention_cutoffs(config: &DitchConfig, now: SystemTime) -> RetentionCutoffs 
 }
 
 /// Logs a store outage once, not on every flush while it lasts.
-#[derive(Default)]
 struct StoreHealth {
     failing: bool,
+    shared: Arc<AtomicBool>,
 }
 
 impl StoreHealth {
+    fn reporting_to(shared: Arc<AtomicBool>) -> Self {
+        Self {
+            failing: false,
+            shared,
+        }
+    }
+
     fn note<T>(&mut self, outcome: Result<T, TelemetryStoreError>) -> Option<T> {
         match outcome {
             Ok(value) => {
                 if std::mem::take(&mut self.failing) {
+                    self.shared.store(false, Ordering::Relaxed);
                     info!("Telemetry store recovered");
                 }
                 Some(value)
             }
             Err(err) => {
                 if !std::mem::replace(&mut self.failing, true) {
+                    self.shared.store(true, Ordering::Relaxed);
                     warn!(%err, "Telemetry store failed; requests are unaffected");
                 }
                 None
@@ -214,9 +231,9 @@ async fn write(
     mut jobs: mpsc::Receiver<WriteJob>,
     mut store: Box<dyn TelemetryStore>,
     lost: &AtomicU64,
+    mut health: StoreHealth,
     engine: ConfigEngine,
 ) {
-    let mut health = StoreHealth::default();
     let mut unsaved = UnsavedOverall::default();
     let mut retention_tick = time::interval(RETENTION_INTERVAL);
     retention_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -294,6 +311,7 @@ mod tests {
                 events: receiver,
                 store: Box::new(store.clone()),
                 lost: Arc::clone(&lost),
+                failing: Arc::default(),
                 engine: engine.clone(),
                 ip_sets: None,
                 max_buffered_logs: max_logs,
@@ -667,6 +685,7 @@ mod tests {
             events: receiver,
             store: Box::new(FakeStore::default()),
             lost: Arc::default(),
+            failing: Arc::default(),
             engine,
             ip_sets: None,
             max_buffered_logs: 1,

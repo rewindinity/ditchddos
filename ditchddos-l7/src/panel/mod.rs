@@ -2,6 +2,7 @@ mod api;
 mod assets;
 mod auth;
 mod bans;
+mod notifications;
 mod stats;
 
 use crate::bans::ManualBans;
@@ -11,6 +12,7 @@ use crate::cluster::{ClusterManager, NodeRefresh, SyncedFiles};
 use crate::config::{ConfigEngine, ConfigError, PanelTlsConfig};
 use crate::ipset::IpSetManager;
 use crate::layout::DirectoryLayout;
+use crate::notify::{Discord, NodeWatch, Notifier, NotifierService};
 use crate::optimization::ResponseCache;
 use crate::server::admin::{AdminLimits, run_admin_listener};
 use crate::tls::load_certified_key_from_pem_files;
@@ -78,6 +80,7 @@ pub struct LocalNode {
     pub cache: ResponseCache,
     pub refresh: NodeRefresh,
     pub xdp_active: bool,
+    pub watch: NodeWatch,
 }
 
 #[derive(Clone)]
@@ -101,16 +104,26 @@ pub(crate) struct Panel {
     config_edits: Mutex<()>,
     stats: Stats,
     secure_cookies: bool,
+    notifier: Notifier,
 }
 
 pub struct PanelServer {
     addr: SocketAddr,
     shutdown: watch::Sender<bool>,
     task: JoinHandle<()>,
+    notifier: NotifierService,
 }
 
 impl PanelServer {
     pub async fn start(context: PanelContext) -> Result<Self, PanelError> {
+        Self::start_with_discord(context, Discord::default()).await
+    }
+
+    /// Notifications go out through `discord`, which tests point at a local server.
+    pub async fn start_with_discord(
+        context: PanelContext,
+        discord: Discord,
+    ) -> Result<Self, PanelError> {
         let config = context.engine.snapshot();
         let address = &config.listeners.panel_bind;
         let requested: SocketAddr =
@@ -144,6 +157,22 @@ impl PanelServer {
 
         ensure_password(&context).await?;
 
+        let notifier = Notifier::new(
+            context.engine.clone(),
+            context.manager.clone(),
+            context
+                .local
+                .as_ref()
+                .map(|local| crate::notify::LocalSource {
+                    watch: local.watch.clone(),
+                    acme: local.refresh.acme.clone(),
+                    certs: Some(Arc::clone(&local.refresh.certs)),
+                    xdp_active: local.xdp_active,
+                }),
+            discord,
+        );
+        let notifier_service = notifier.spawn();
+
         let panel = Arc::new(Panel {
             files: SyncedFiles::new(context.layout.clone()),
             stats: Stats::new(context.engine.clone()),
@@ -153,6 +182,7 @@ impl PanelServer {
             hashing: Semaphore::new(MAX_CONCURRENT_HASHES),
             config_edits: Mutex::new(()),
             secure_cookies: acceptor.is_some(),
+            notifier,
         });
 
         let (shutdown, shutdown_rx) = watch::channel(false);
@@ -176,6 +206,7 @@ impl PanelServer {
             addr,
             shutdown,
             task,
+            notifier: notifier_service,
         })
     }
 
@@ -187,6 +218,7 @@ impl PanelServer {
     pub async fn shutdown(self) {
         let _ = self.shutdown.send(true);
         let _ = self.task.await;
+        self.notifier.shutdown().await;
     }
 }
 

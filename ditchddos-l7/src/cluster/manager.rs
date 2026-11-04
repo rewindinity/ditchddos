@@ -425,6 +425,11 @@ impl ClusterManager {
             .await
     }
 
+    pub async fn reports(&self) -> Vec<NodeReply<crate::notify::NodeReport>> {
+        self.on_every_node(|client, node| async move { client.report(&node).await })
+            .await
+    }
+
     /// Every node orders its own certificate, as each answers its own HTTP-01 challenges.
     pub async fn renew_certificate(&self, domain: &str) -> Vec<NodeReply<RenewalStatus>> {
         let domain = Arc::new(domain.to_owned());

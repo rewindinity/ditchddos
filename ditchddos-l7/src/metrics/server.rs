@@ -36,7 +36,7 @@ const XDP_PASSED_SLOTS: [(u32, &str); 3] = [
     (STAT_WHITELISTED, "whitelisted"),
     (STAT_NON_IP, "non_ip"),
 ];
-const XDP_DROP_SLOTS: [(u8, &str); 15] = [
+pub(crate) const XDP_DROP_SLOTS: [(u8, &str); 15] = [
     (STAT_MALFORMED as u8, "malformed"),
     (PRESET_DITCHDDOS, "ditchddos"),
     (PRESET_RATELIMIT, "ratelimit"),

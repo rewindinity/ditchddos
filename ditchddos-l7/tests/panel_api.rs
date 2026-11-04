@@ -101,6 +101,7 @@ async fn start(adjust: impl FnOnce(&mut DitchConfig)) -> Harness {
                 error_pages: ErrorPages::new(layout.templates_errors_dir()),
             },
             xdp_active: false,
+            watch: ditchddos_l7::notify::NodeWatch::default(),
         }),
         manual_bans: manual.clone(),
     })

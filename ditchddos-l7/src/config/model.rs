@@ -67,6 +67,7 @@ pub struct DitchConfig {
     pub logging: LoggingConfig,
     pub xdp: XdpConfig,
     pub acme: AcmeConfig,
+    pub notifications: super::NotificationsConfig,
     /// Added to the built-in JA4 list for every domain, so new tool versions need no release.
     pub ja4_tool_fingerprints: Vec<String>,
     pub domains: Vec<DomainConfig>,
@@ -108,6 +109,10 @@ impl DitchConfig {
                 bpf_pin_dir: local.xdp.bpf_pin_dir.clone(),
                 ..self.xdp
             },
+            notifications: super::NotificationsConfig {
+                discord: local.notifications.discord.clone(),
+                ..self.notifications
+            },
             ..self
         }
     }
@@ -148,6 +153,7 @@ impl Default for DitchConfig {
             logging: LoggingConfig::default(),
             xdp: XdpConfig::default(),
             acme: AcmeConfig::default(),
+            notifications: super::NotificationsConfig::default(),
             ja4_tool_fingerprints: Vec::new(),
             domains: Vec::new(),
         }

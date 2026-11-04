@@ -10,6 +10,7 @@ use crate::config_check::validate_config;
 use crate::error_pages::ErrorPages;
 use crate::ipset::IpSetManager;
 use crate::layout::DirectoryLayout;
+use crate::notify::{NodeReport, NodeWatch};
 use crate::optimization::ResponseCache;
 use crate::server::L7Server;
 use crate::server::admin::{
@@ -50,6 +51,7 @@ pub struct WorkerApiContext {
     pub xdp: Arc<dyn XdpControl>,
     pub xdp_active: bool,
     pub manual_bans: ManualBans,
+    pub watch: NodeWatch,
 }
 
 /// Brings along what does not follow the configuration pointer, so that a new domain does not stay
@@ -76,6 +78,11 @@ impl NodeRefresh {
 impl WorkerApiContext {
     #[must_use]
     pub fn from_runtime(runtime: &RuntimeContext, server: &L7Server) -> Self {
+        let watch = NodeWatch {
+            detector: server.detector().clone(),
+            telemetry: server.telemetry().clone(),
+            bans: Some(runtime.bans.clone()),
+        };
         Self {
             engine: runtime.config_engine.clone(),
             layout: runtime.layout.clone(),
@@ -87,6 +94,7 @@ impl WorkerApiContext {
             xdp: Arc::new(runtime.bans.clone()),
             xdp_active: runtime.xdp_active,
             manual_bans: runtime.manual_bans.clone(),
+            watch,
         }
     }
 
@@ -276,6 +284,7 @@ impl ApiState {
             (&Method::DELETE, ["xdp", "bans", ip]) => reply(self.unban(ip)),
             (&Method::DELETE, ["xdp", "presets", preset]) => reply(self.flush_preset(preset)),
             (&Method::GET, ["certificates"]) => reply(self.certificates()),
+            (&Method::GET, ["report"]) => reply(Ok::<_, Refusal>(self.report())),
             (&Method::POST, ["certificates", domain, "renew"]) => {
                 reply(self.renew_certificate(domain).await)
             }
@@ -417,6 +426,16 @@ impl ApiState {
             .acme
             .as_deref()
             .ok_or_else(|| Refusal::new(StatusCode::CONFLICT, "this node orders no certificates"))
+    }
+
+    fn report(&self) -> NodeReport {
+        let config = self.context.engine.load();
+        self.context.watch.report(
+            &config,
+            self.context.acme.as_deref(),
+            Some(&self.context.certs),
+            self.context.xdp_active,
+        )
     }
 
     fn certificates(&self) -> Result<Vec<RenewalStatus>, Refusal> {

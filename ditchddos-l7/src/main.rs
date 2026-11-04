@@ -228,6 +228,11 @@ async fn run(args: CliArgs) -> Result<()> {
                         error_pages: runtime.error_pages.clone(),
                     },
                     xdp_active: runtime.xdp_active,
+                    watch: ditchddos_l7::notify::NodeWatch {
+                        detector: server.detector().clone(),
+                        telemetry: server.telemetry().clone(),
+                        bans: Some(runtime.bans.clone()),
+                    },
                 };
                 Some(start_panel(&runtime, manager.clone(), Some(local)).await?)
             }

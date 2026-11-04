@@ -17,6 +17,7 @@ pub fn validate_config(config: &DitchConfig) -> Result<(), String> {
     WafEngine::validate(config).map_err(|err| err.to_string())?;
     Edge::validate(config).map_err(|err| err.to_string())?;
     check_renewal_windows(config)?;
+    crate::config::validate_notifications(&config.notifications)?;
 
     let listeners = &config.listeners;
     for (name, address) in [

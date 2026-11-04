@@ -11,7 +11,7 @@ use arc_swap::ArcSwapOption;
 use http::Request;
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -40,6 +40,8 @@ struct Shared {
     /// Empty whenever no pipeline runs, which is the only state `off` ever sees.
     sender: ArcSwapOption<mpsc::Sender<TelemetryEvent>>,
     lost: Arc<AtomicU64>,
+    /// The store could not be opened, or its last write failed.
+    failing: Arc<AtomicBool>,
     opener: Option<StoreOpener>,
 }
 
@@ -84,6 +86,11 @@ impl Telemetry {
     #[must_use]
     pub fn is_running(&self) -> bool {
         self.shared.sender.load().is_some()
+    }
+
+    #[must_use]
+    pub fn is_failing(&self) -> bool {
+        self.shared.failing.load(Ordering::Relaxed)
     }
 
     /// Events dropped so far to a full channel or buffer, or to a failed write.
@@ -191,16 +198,19 @@ impl Telemetry {
         let store = match opener(&settings.postgres_url, &settings.node_id) {
             Ok(store) => store,
             Err(err) => {
+                self.shared.failing.store(true, Ordering::Relaxed);
                 error!(%err, "Telemetry stays off: the store could not be opened");
                 return None;
             }
         };
+        self.shared.failing.store(false, Ordering::Relaxed);
 
         let (sender, events) = mpsc::channel(settings.channel_capacity);
         let done = worker::spawn_thread(Pipeline {
             events,
             store,
             lost: Arc::clone(&self.shared.lost),
+            failing: Arc::clone(&self.shared.failing),
             engine: engine.clone(),
             ip_sets,
             max_buffered_logs: settings.channel_capacity,
@@ -221,6 +231,7 @@ impl Telemetry {
     /// Dropping the sender closes the channel, which makes the pipeline flush and exit.
     async fn halt(&self, pipeline: RunningPipeline) {
         self.shared.sender.store(None);
+        self.shared.failing.store(false, Ordering::Relaxed);
         if tokio::time::timeout(PIPELINE_STOP_TIMEOUT, pipeline.done)
             .await
             .is_err()
@@ -241,6 +252,9 @@ async fn supervise(
 
     loop {
         let wanted = PipelineSettings::wanted_by(&engine.load());
+        if wanted.is_none() {
+            telemetry.shared.failing.store(false, Ordering::Relaxed);
+        }
         if running.as_ref().map(|pipeline| &pipeline.settings) != wanted.as_ref() {
             if let Some(pipeline) = running.take() {
                 telemetry.halt(pipeline).await;

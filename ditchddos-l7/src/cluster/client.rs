@@ -27,6 +27,8 @@ const QUERY_TIMEOUT: Duration = Duration::from_secs(15);
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 /// An ACME order waits for the CA to validate the domain.
 const RENEW_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+/// Below the notifier's poll interval, so one slow node does not hold back the next round.
+const REPORT_TIMEOUT: Duration = Duration::from_secs(4);
 const MAX_REPLY_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -285,6 +287,14 @@ impl ClusterClient {
             QUERY_TIMEOUT,
         )
         .await
+    }
+
+    pub(super) async fn report(
+        &self,
+        node: &NodeAddress,
+    ) -> Result<crate::notify::NodeReport, ClusterError> {
+        self.json(node, Method::GET, "report", Bytes::new(), REPORT_TIMEOUT)
+            .await
     }
 
     pub(super) async fn renew_certificate(
