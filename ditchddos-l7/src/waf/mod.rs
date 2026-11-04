@@ -5,6 +5,7 @@ mod policy;
 mod rate_limit;
 mod verdict;
 
+use crate::bans::ManualBans;
 use crate::challenge::{
     ClearanceCheck, TurnstileClient, challenge_response, is_verify_path, unix_now, verify_captcha,
     verify_pow,
@@ -130,6 +131,7 @@ pub struct WafEngine {
     rules: Vec<Arc<dyn WafRule>>,
     ban_sink: Arc<dyn BanSink>,
     ban_lookup: Option<Arc<dyn BanLookup>>,
+    manual_bans: Option<ManualBans>,
     ip_sets: Option<IpSetManager>,
     policies: Arc<PolicyCache>,
 }
@@ -140,6 +142,7 @@ impl Default for WafEngine {
             rules: Vec::new(),
             ban_sink: Arc::new(NoopBanSink),
             ban_lookup: None,
+            manual_bans: None,
             ip_sets: None,
             policies: Arc::default(),
         }
@@ -205,6 +208,13 @@ impl WafEngine {
     #[must_use]
     pub fn with_ban_lookup(mut self, ban_lookup: Arc<dyn BanLookup>) -> Self {
         self.ban_lookup = Some(ban_lookup);
+        self
+    }
+
+    /// Its subnets reach the kernel only as trie entries, which [`BanLookup`] does not read.
+    #[must_use]
+    pub fn with_manual_bans(mut self, manual_bans: ManualBans) -> Self {
+        self.manual_bans = Some(manual_bans);
         self
     }
 
@@ -276,17 +286,28 @@ impl WafEngine {
         req: &Request<ReqBody>,
         ctx: &RequestContext,
     ) -> Option<(Response<RespBody>, WafDecision)> {
-        let lookup = self.ban_lookup.as_ref()?;
         let client = ctx.client();
         // XDP sees only the proxy, so a client behind one is never dropped at L3.
-        if client.proxy.is_none() && lookup.enforced_at_l3() {
+        let at_l3 = self
+            .ban_lookup
+            .as_ref()
+            .is_some_and(|lookup| lookup.enforced_at_l3());
+        if client.proxy.is_none() && at_l3 {
             return None;
         }
         let client_ip = client.ip;
-        let preset = lookup.live_ban(client_ip)?;
-        if !preset.drops_under(&ctx.config().xdp) {
-            return None;
-        }
+        let config = ctx.config();
+        let preset = self
+            .ban_lookup
+            .as_ref()
+            .and_then(|lookup| lookup.live_ban(client_ip))
+            .filter(|preset| preset.drops_under(&config.xdp))
+            .or_else(|| {
+                self.manual_bans
+                    .as_ref()
+                    .filter(|manual| manual.blocks(client_ip, &config.node_id, unix_now()))
+                    .map(|_| BanPreset::Manual)
+            })?;
 
         let ray_id = RayId::generate();
         debug!(%ray_id, %client_ip, ?preset, host = ctx.host(), "Rejected a banned client at L7");
@@ -644,6 +665,68 @@ mod tests {
                 "{preset:?}"
             );
         }
+    }
+
+    struct EnforcedAtL3;
+
+    impl BanLookup for EnforcedAtL3 {
+        fn live_ban(&self, _ip: IpAddr) -> Option<BanPreset> {
+            None
+        }
+
+        fn enforced_at_l3(&self) -> bool {
+            true
+        }
+    }
+
+    fn manually_banned(target: &str, scope: crate::bans::BanScope) -> ManualBans {
+        let manual = ManualBans::in_memory();
+        manual
+            .edit(|bans| {
+                bans.push(crate::bans::ManualBan {
+                    target: target.parse().expect("target"),
+                    expires_at: None,
+                    note: String::new(),
+                    scope,
+                    created_at: 0,
+                });
+                Ok::<_, String>(())
+            })
+            .expect("edit");
+        manual
+    }
+
+    #[test]
+    fn a_manual_subnet_is_rejected_at_l7_unless_xdp_drops_it() {
+        use crate::bans::BanScope;
+        let config = DitchConfig {
+            node_id: "edge-1".to_string(),
+            ..DitchConfig::default()
+        };
+        let without_xdp = WafEngine::new()
+            .with_ban_lookup(Arc::new(Banned(None)))
+            .with_manual_bans(manually_banned("192.0.2.0/24", BanScope::All));
+
+        let (status, decision) = ban_check(&without_xdp, config.clone()).expect("rejected");
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(decision.rule_id, "ban:manual");
+
+        let elsewhere = WafEngine::new().with_manual_bans(manually_banned(
+            "192.0.2.0/24",
+            BanScope::Nodes(vec!["edge-2".to_string()]),
+        ));
+        assert!(
+            ban_check(&elsewhere, config.clone()).is_none(),
+            "out of scope"
+        );
+
+        let at_l3 = WafEngine::new()
+            .with_ban_lookup(Arc::new(EnforcedAtL3))
+            .with_manual_bans(manually_banned("192.0.2.0/24", BanScope::All));
+        assert!(
+            ban_check(&at_l3, config).is_none(),
+            "XDP drops it before L7"
+        );
     }
 
     #[test]

@@ -1001,6 +1001,28 @@ static void test_a_cidr_block_ignores_the_banlist_counter(void)
 	CHECK(!bpf_map_lookup_elem(ban4, &addr, &ban) && ban.dropped_packets == 0);
 }
 
+static void test_manual_blocks_drop_and_count_in_their_own_cell(void)
+{
+	__u64 before = stat_total(PRESET_MANUAL_BLOCK);
+	__u32 stored = v4("192.0.2.30");
+	struct ban_entry ban = { .preset_id = PRESET_MANUAL, .flags = BAN_FLAG_STORED };
+
+	put_cidr4("198.51.100.0", 24, CIDR_ACTION_DROP, PRESET_MANUAL_BLOCK);
+	put_cidr6("2001:db8:20::", 48, CIDR_ACTION_DROP, PRESET_MANUAL_BLOCK);
+	CHECK(packet_v4(v4("198.51.100.7")) == XDP_DROP_RESULT);
+	CHECK(packet_v6(v6("2001:db8:20::7")) == XDP_DROP_RESULT);
+	CHECK(packet_v4(v4("198.51.101.7")) == XDP_PASS_RESULT);
+	CHECK(stat_total(PRESET_MANUAL_BLOCK) == before + 2);
+	del_cidr4("198.51.100.0", 24);
+	CHECK(packet_v4(v4("198.51.100.7")) == XDP_PASS_RESULT);
+
+	if (bpf_map_update_elem(ban4, &stored, &ban, BPF_ANY))
+		abort();
+	CHECK(packet_v4(stored) == XDP_DROP_RESULT);
+	CHECK(!bpf_map_lookup_elem(ban4, &stored, &ban) && ban.flags == BAN_FLAG_STORED &&
+	      ban.dropped_packets == 1);
+}
+
 int main(int argc, char **argv)
 {
 	struct bpf_object *object;
@@ -1031,7 +1053,7 @@ int main(int argc, char **argv)
 	amp_ports = map_fd(object, "xdp_amp_ports");
 	limits_map = map_fd(object, "xdp_limits");
 
-	for (__u32 id = PRESET_DITCHDDOS; id <= PRESET_BYTE_RATE; id++)
+	for (__u32 id = PRESET_DITCHDDOS; id <= PRESET_MANUAL_BLOCK; id++)
 		set_preset(id, 1);
 	reset_limits();
 
@@ -1048,6 +1070,7 @@ int main(int argc, char **argv)
 	test_a_longer_whitelist_prefix_beats_a_block();
 	test_the_whitelist_is_checked_before_the_banlist();
 	test_a_cidr_block_ignores_the_banlist_counter();
+	test_manual_blocks_drop_and_count_in_their_own_cell();
 	test_a_real_hello_passes();
 	test_a_post_quantum_hello_spanning_segments_passes();
 	test_a_hello_with_impossible_fields_drops();

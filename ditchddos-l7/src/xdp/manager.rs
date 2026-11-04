@@ -1,17 +1,23 @@
-use super::maps::{CidrRule, PRESET_GEOBLOCK, PRESET_MALICIOUS, PRESET_NONE, XdpError, XdpMaps};
+use super::maps::{
+    CidrRule, PRESET_GEOBLOCK, PRESET_MALICIOUS, PRESET_MANUAL_BLOCK, PRESET_NONE, XdpError,
+    XdpMaps,
+};
+use crate::bans::{BanTarget, ManualBans, is_too_broad};
+use crate::challenge::unix_now;
 use crate::config::{ConfigEngine, DitchConfig, MonitorVerifyMode, XdpConfig};
 use crate::ipset::{IpSetCategory, IpSetManager, IpSetSnapshot, read_networks, strip_cidr_suffix};
 use crate::xdp::CIDR_SET_MANAGED;
 use ip_network::IpNetwork;
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tracing::{error, info, warn};
 
-/// Kernel drops have no per-domain scope, so a stray `0.0.0.0/0` would take the whole host offline.
-const MIN_PREFIX_V4: u8 = 8;
-const MIN_PREFIX_V6: u8 = 12;
+/// Expires manual subnets, which the trie keeps forever, and puts back manual bans the LRU map
+/// evicted or a CLI `unban` lifted.
+const MANUAL_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 
 type Entry = (IpNetwork, CidrRule);
 
@@ -34,22 +40,37 @@ pub struct SyncReport {
 ///
 /// Uptime monitor sets go in as `pass` entries while a domain verifies monitors by address, so that
 /// geoblocking cannot drop a monitor before the L7 fast path answers it.
+///
+/// Manual bans this node enforces go in too: subnets as managed trie entries, addresses as flagged
+/// ban map entries, of which only those the list no longer holds are removed.
 #[derive(Debug)]
 pub struct XdpManager {
     maps: Arc<XdpMaps>,
     engine: ConfigEngine,
     ip_sets: IpSetManager,
-    synced: Mutex<Option<(XdpConfig, bool, u64)>>,
+    manual: ManualBans,
+    synced: Mutex<Option<Wanted>>,
+    /// The list generation whose removals were last applied to the ban map.
+    stored_generation: Mutex<Option<u64>>,
 }
+
+type Wanted = (XdpConfig, bool, u64, Vec<IpNetwork>);
 
 impl XdpManager {
     #[must_use]
-    pub fn new(maps: Arc<XdpMaps>, engine: ConfigEngine, ip_sets: IpSetManager) -> Self {
+    pub fn new(
+        maps: Arc<XdpMaps>,
+        engine: ConfigEngine,
+        ip_sets: IpSetManager,
+        manual: ManualBans,
+    ) -> Self {
         Self {
             maps,
             engine,
             ip_sets,
+            manual,
             synced: Mutex::new(None),
+            stored_generation: Mutex::new(None),
         }
     }
 
@@ -58,6 +79,7 @@ impl XdpManager {
         let manager = Arc::new(self);
         let mut config_changes = manager.engine.subscribe();
         let mut set_changes = manager.ip_sets.subscribe();
+        let mut manual_changes = manager.manual.subscribe();
 
         let first = Arc::clone(&manager);
         tokio::task::spawn_blocking(move || first.sync_and_log())
@@ -65,10 +87,15 @@ impl XdpManager {
             .map_err(std::io::Error::other)??;
 
         tokio::spawn(async move {
+            let mut ticks = tokio::time::interval(MANUAL_CHECK_INTERVAL);
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticks.tick().await;
             loop {
                 let changed = tokio::select! {
                     changed = config_changes.changed() => changed,
                     changed = set_changes.changed() => changed,
+                    changed = manual_changes.changed() => changed,
+                    _ = ticks.tick() => Ok(()),
                 };
                 if changed.is_err() {
                     return;
@@ -88,6 +115,10 @@ impl XdpManager {
 
     fn sync_and_log(&self) -> Result<(), XdpError> {
         let started = Instant::now();
+        let stored = self.sync_stored_bans()?;
+        if stored.written > 0 || stored.removed > 0 {
+            info!(?stored, "Synced the manual bans of this node");
+        }
         if let Some(report) = self.sync()? {
             info!(
                 ?report,
@@ -104,13 +135,24 @@ impl XdpManager {
         Ok(())
     }
 
-    /// Returns `None` when neither the XDP settings nor the sets changed. Runs blocking syscalls.
+    /// Returns `None` when neither the XDP settings, the sets nor the live manual subnets changed.
+    /// Runs blocking syscalls.
     pub fn sync(&self) -> Result<Option<SyncReport>, XdpError> {
         let mut synced = self.synced.lock().expect("sync lock");
         let config = self.engine.snapshot();
         let sets = self.ip_sets.snapshot();
         let monitors = monitors_pass_by_address(&config);
-        let wanted = (config.xdp.clone(), monitors, sets.generation());
+        let mut subnets: Vec<IpNetwork> = self
+            .manual
+            .active(&config.node_id, unix_now())
+            .into_iter()
+            .filter_map(|ban| match ban.target {
+                BanTarget::Network(network) => Some(network),
+                BanTarget::Address(_) => None,
+            })
+            .collect();
+        subnets.sort_unstable();
+        let wanted = (config.xdp.clone(), monitors, sets.generation(), subnets);
         if synced.as_ref() == Some(&wanted) {
             return Ok(None);
         }
@@ -118,7 +160,7 @@ impl XdpManager {
         // Off before the trie changes and on after it, so that a preset never acts on a partial
         // set: turning one off takes effect at once, however long its prefixes take to remove.
         self.maps.disable_presets(&config.xdp)?;
-        let report = self.reconcile(&config.xdp, monitors, &sets);
+        let report = self.reconcile(&config.xdp, monitors, &sets, &wanted.3);
         self.maps.apply_presets(&config.xdp)?;
 
         let report = report?;
@@ -126,16 +168,50 @@ impl XdpManager {
         Ok(Some(report))
     }
 
+    /// Writes every manual address ban this node enforces, and removes the flagged ones the list
+    /// dropped. The removal walks the whole map, so it runs only when the list changed.
+    pub fn sync_stored_bans(&self) -> Result<SyncReport, XdpError> {
+        let mut applied = self.stored_generation.lock().expect("stored lock");
+        let generation = self.manual.generation();
+        let config = self.engine.snapshot();
+        let now = unix_now();
+        let mut report = SyncReport::default();
+
+        let mut wanted = HashSet::new();
+        for ban in self.manual.active(&config.node_id, now) {
+            if let BanTarget::Address(ip) = ban.target {
+                wanted.insert(ip);
+                report.written += usize::from(self.maps.put_stored_ban(ip, ban.expires_at, now)?);
+            }
+        }
+
+        if *applied != Some(generation) {
+            for ip in self.maps.stored_ban_addresses() {
+                if !wanted.contains(&ip) {
+                    report.removed += usize::from(self.maps.remove_ban(ip)?);
+                }
+            }
+            *applied = Some(generation);
+        }
+        Ok(report)
+    }
+
     fn reconcile(
         &self,
         config: &XdpConfig,
         monitors: bool,
         sets: &IpSetSnapshot,
+        manual_subnets: &[IpNetwork],
     ) -> Result<SyncReport, XdpError> {
         let mut actual = self.maps.cidr_entries()?;
         actual.sort_unstable_by_key(|(network, _)| *network);
 
-        let mut lists = Vec::new();
+        // First, so that an operator's block wins a prefix it shares with any list.
+        let manual_rule = CidrRule::drop(
+            PRESET_MANUAL_BLOCK,
+            managed_set_id(PRESET_MANUAL_BLOCK, "manual"),
+        );
+        let mut lists = vec![(manual_rule, manual_subnets.to_vec())];
         for set in selected_sets(config, monitors, sets) {
             match read_networks(&set.path) {
                 Ok(networks) => lists.push((set.rule, networks)),
@@ -272,15 +348,6 @@ fn selected_sets(config: &XdpConfig, monitors: bool, sets: &IpSetSnapshot) -> Ve
         selected[first..].sort_by(|a, b| a.name.cmp(&b.name));
     }
     selected
-}
-
-fn is_too_broad(network: &IpNetwork) -> bool {
-    let minimum = if network.is_ipv4() {
-        MIN_PREFIX_V4
-    } else {
-        MIN_PREFIX_V6
-    };
-    network.netmask() < minimum
 }
 
 /// One entry per prefix, from the first list that holds it.

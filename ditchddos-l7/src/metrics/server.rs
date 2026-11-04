@@ -8,8 +8,8 @@ use crate::waf::BanLookup;
 use crate::xdp::{
     BanBackend, PRESET_ANTI_AMP, PRESET_BYTE_RATE, PRESET_DITCHDDOS, PRESET_FRAGMENT,
     PRESET_GEOBLOCK, PRESET_ICMP, PRESET_L4_ANOMALY, PRESET_MALICIOUS, PRESET_MANUAL,
-    PRESET_QUIC_ANOMALY, PRESET_RATELIMIT, PRESET_SYNFLOOD, PRESET_TLS_ANOMALY, STAT_MALFORMED,
-    STAT_NON_IP, STAT_PASSED, STAT_WHITELISTED,
+    PRESET_MANUAL_BLOCK, PRESET_QUIC_ANOMALY, PRESET_RATELIMIT, PRESET_SYNFLOOD,
+    PRESET_TLS_ANOMALY, STAT_MALFORMED, STAT_NON_IP, STAT_PASSED, STAT_WHITELISTED,
 };
 use bytes::Bytes;
 use http::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue, WWW_AUTHENTICATE};
@@ -36,7 +36,7 @@ const XDP_PASSED_SLOTS: [(u32, &str); 3] = [
     (STAT_WHITELISTED, "whitelisted"),
     (STAT_NON_IP, "non_ip"),
 ];
-const XDP_DROP_SLOTS: [(u8, &str); 14] = [
+const XDP_DROP_SLOTS: [(u8, &str); 15] = [
     (STAT_MALFORMED as u8, "malformed"),
     (PRESET_DITCHDDOS, "ditchddos"),
     (PRESET_RATELIMIT, "ratelimit"),
@@ -51,6 +51,7 @@ const XDP_DROP_SLOTS: [(u8, &str); 14] = [
     (PRESET_FRAGMENT, "fragment"),
     (PRESET_L4_ANOMALY, "l4_anomaly"),
     (PRESET_BYTE_RATE, "byte_rate"),
+    (PRESET_MANUAL_BLOCK, "manual_block"),
 ];
 
 #[derive(Debug, Error)]

@@ -43,6 +43,8 @@ pub enum LayoutError {
     MissingBpfMap { map_path: PathBuf },
 }
 
+pub const BANS_FILE: &str = "bans.json";
+
 /// Manages the `/etc/ditchddos` disk directory hierarchy for config, ipsets, certs, templates, and XDP objects.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirectoryLayout {
@@ -60,6 +62,7 @@ pub struct DirectoryLayout {
     templates_errors_dir: PathBuf,
     xdp_dir: PathBuf,
     xdp_kern_obj: PathBuf,
+    state_dir: PathBuf,
 }
 
 impl DirectoryLayout {
@@ -90,6 +93,7 @@ impl DirectoryLayout {
 
         let xdp_dir = base_dir.join("xdp");
         let xdp_kern_obj = xdp_dir.join("ditchddos_kern.o");
+        let state_dir = base_dir.join("state");
 
         Self {
             base_dir,
@@ -106,6 +110,7 @@ impl DirectoryLayout {
             templates_errors_dir,
             xdp_dir,
             xdp_kern_obj,
+            state_dir,
         }
     }
 
@@ -124,6 +129,7 @@ impl DirectoryLayout {
             &self.templates_dir,
             &self.templates_errors_dir,
             &self.xdp_dir,
+            &self.state_dir,
         ];
 
         for dir in dirs {
@@ -134,6 +140,18 @@ impl DirectoryLayout {
                     source,
                 })?;
             }
+        }
+
+        // Ban notes and snapshots name addresses and say why, which is nobody else's business.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&self.state_dir, fs::Permissions::from_mode(0o700)).map_err(
+                |source| LayoutError::CreateDir {
+                    path: self.state_dir.clone(),
+                    source,
+                },
+            )?;
         }
 
         if let Some(parent) = self.config_file.parent()
@@ -195,6 +213,21 @@ impl DirectoryLayout {
     #[must_use]
     pub fn config_file(&self) -> &Path {
         &self.config_file
+    }
+
+    #[must_use]
+    pub fn state_dir(&self) -> &Path {
+        &self.state_dir
+    }
+
+    #[must_use]
+    pub fn bans_file(&self) -> PathBuf {
+        self.state_dir.join(BANS_FILE)
+    }
+
+    #[must_use]
+    pub fn ban_snapshot_file(&self) -> PathBuf {
+        self.state_dir.join("ban-snapshot.json")
     }
 
     #[must_use]

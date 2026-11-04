@@ -1,4 +1,5 @@
 use bytes::Bytes;
+use ditchddos_l7::bans::ManualBans;
 use ditchddos_l7::cluster::ClusterManager;
 use ditchddos_l7::config::{ClusterConfig, ConfigEngine, DitchConfig, PanelConfig, PanelTlsConfig};
 use ditchddos_l7::error_pages::ErrorPages;
@@ -33,6 +34,7 @@ struct Harness {
     engine: ConfigEngine,
     ip_sets: IpSetManager,
     bans: BanTable,
+    manual: ManualBans,
     cache: ResponseCache,
     server: Option<PanelServer>,
     addr: SocketAddr,
@@ -66,6 +68,7 @@ async fn start(adjust: impl FnOnce(&mut DitchConfig)) -> Harness {
     let bans = BanTable::default();
     let cache = ResponseCache::new(1024 * 1024);
     let manager = ClusterManager::new(engine.clone(), layout.clone());
+    let manual = ManualBans::load(layout.bans_file()).expect("manual bans");
 
     let server = PanelServer::start(PanelContext {
         engine: engine.clone(),
@@ -75,6 +78,7 @@ async fn start(adjust: impl FnOnce(&mut DitchConfig)) -> Harness {
         mode: OperatingMode::All,
         local: Some(LocalNode {
             xdp: Arc::new(bans.clone()),
+            maps: None,
             cache: cache.clone(),
             refresh: NodeRefresh {
                 layout: layout.clone(),
@@ -84,6 +88,7 @@ async fn start(adjust: impl FnOnce(&mut DitchConfig)) -> Harness {
             },
             xdp_active: false,
         }),
+        manual_bans: manual.clone(),
     })
     .await
     .expect("start panel");
@@ -96,6 +101,7 @@ async fn start(adjust: impl FnOnce(&mut DitchConfig)) -> Harness {
         engine,
         ip_sets,
         bans,
+        manual,
         cache,
         server: Some(server),
         addr,
@@ -315,8 +321,12 @@ async fn every_api_route_needs_a_session() {
         (Method::GET, "/api/templates/403.html"),
         (Method::PUT, "/api/templates/403.html"),
         (Method::GET, "/api/bans"),
+        (Method::GET, "/api/bans/manual"),
+        (Method::POST, "/api/bans"),
+        (Method::PATCH, "/api/bans/192.0.2.1"),
         (Method::DELETE, "/api/bans/192.0.2.1"),
         (Method::DELETE, "/api/presets/ratelimit"),
+        (Method::DELETE, "/api/presets/manual"),
         (Method::POST, "/api/password"),
         (Method::POST, "/api/logout"),
     ] {
@@ -1110,6 +1120,200 @@ async fn bans_can_be_listed_lifted_and_flushed() {
     assert_eq!(bad_preset.status, StatusCode::NOT_FOUND);
 }
 
+async fn add_ban(harness: &Harness, call: &Call, ban: Value) -> Reply {
+    harness
+        .post_json(Method::POST, "/api/bans", &ban, call)
+        .await
+}
+
+#[tokio::test]
+async fn manual_bans_are_added_listed_changed_and_removed() {
+    let harness = start(|_| {}).await;
+    let call = harness.login().await;
+
+    let added = add_ban(
+        &harness,
+        &call,
+        json!({ "target": "198.51.100.9/24", "duration_secs": 3600, "note": "abuse report 42",
+                "scope": ["edge-1"] }),
+    )
+    .await;
+    assert_eq!(added.status, StatusCode::OK, "{:?}", added.body);
+    let added = added.json();
+    assert_eq!(added["target"], "198.51.100.0/24");
+    assert_eq!(added["note"], "abuse report 42");
+    assert_eq!(added["scope"], json!(["edge-1"]));
+    assert!(
+        added["remaining_secs"]
+            .as_u64()
+            .is_some_and(|left| left > 3590)
+    );
+
+    let file = harness.layout.bans_file();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&file).expect("bans.json").permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    assert!(
+        fs::read_to_string(&file)
+            .expect("read")
+            .contains("abuse report 42")
+    );
+    assert_eq!(harness.manual.snapshot().len(), 1);
+
+    let again = add_ban(&harness, &call, json!({ "target": "198.51.100.0/24" })).await;
+    assert_eq!(again.status, StatusCode::CONFLICT);
+
+    let encoded = harness
+        .post_json(
+            Method::PATCH,
+            "/api/bans/198.51.100.0%2F24",
+            &json!({ "duration_secs": 0 }),
+            &call,
+        )
+        .await;
+    assert_eq!(encoded.status, StatusCode::OK, "{:?}", encoded.body);
+    assert_eq!(encoded.json()["expires_at"], Value::Null);
+    let split = harness
+        .post_json(
+            Method::PATCH,
+            "/api/bans/198.51.100.0/24",
+            &json!({ "note": "kept" }),
+            &call,
+        )
+        .await;
+    assert_eq!(split.json()["note"], "kept");
+    assert_eq!(
+        split.json()["expires_at"],
+        Value::Null,
+        "the note alone keeps the expiry"
+    );
+
+    let address = add_ban(&harness, &call, json!({ "target": "192.0.2.50" })).await;
+    assert_eq!(address.status, StatusCode::OK);
+    let listed = harness.get("/api/bans/manual", &call).await.json();
+    assert_eq!(listed["bans"].as_array().map(Vec::len), Some(2));
+
+    let removed = harness
+        .send(
+            Method::DELETE,
+            "/api/bans/198.51.100.0/24",
+            Vec::new(),
+            &call,
+        )
+        .await;
+    assert_eq!(removed.json(), json!({ "removed": true, "listed": true }));
+    let gone = harness
+        .send(
+            Method::DELETE,
+            "/api/bans/198.51.100.0/24",
+            Vec::new(),
+            &call,
+        )
+        .await;
+    assert_eq!(gone.status, StatusCode::NOT_FOUND);
+    let lifted = harness
+        .send(Method::DELETE, "/api/bans/192.0.2.50", Vec::new(), &call)
+        .await
+        .json();
+    assert_eq!(
+        (lifted["removed"].clone(), lifted["listed"].clone()),
+        (json!(true), json!(true))
+    );
+    assert!(harness.manual.snapshot().is_empty());
+}
+
+#[tokio::test]
+async fn protected_addresses_need_force_and_broad_subnets_are_never_blocked() {
+    let harness = start(|config| {
+        config.listeners.trusted_proxies = vec!["203.0.113.0/24".to_string()];
+    })
+    .await;
+    let call = harness.login().await;
+
+    for (target, reason) in [
+        ("127.0.0.1", "loopback"),
+        ("203.0.113.9", "trusted proxy"),
+        ("203.0.0.0/16", "trusted proxy"),
+    ] {
+        let refused = add_ban(&harness, &call, json!({ "target": target })).await;
+        assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY, "{target}");
+        assert!(
+            refused.error().contains(reason),
+            "{target}: {}",
+            refused.error()
+        );
+        assert!(refused.error().contains("force"), "{target}");
+    }
+    let forced = add_ban(
+        &harness,
+        &call,
+        json!({ "target": "203.0.113.9", "force": true }),
+    )
+    .await;
+    assert_eq!(forced.status, StatusCode::OK, "{:?}", forced.body);
+
+    for broad in ["10.0.0.0/7", "2001::/11"] {
+        let refused = add_ban(&harness, &call, json!({ "target": broad, "force": true })).await;
+        assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY, "{broad}");
+        assert!(refused.error().contains("too broad"), "{broad}");
+    }
+
+    for (body, status) in [
+        (
+            json!({ "target": "192.0.2.1", "note": "x".repeat(513) }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            json!({ "target": "192.0.2.1", "forse": true }),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({ "target": "192.0.2.1", "scope": "some" }),
+            StatusCode::BAD_REQUEST,
+        ),
+        (json!({ "target": "192.0.2.1/33" }), StatusCode::BAD_REQUEST),
+    ] {
+        assert_eq!(
+            add_ban(&harness, &call, body.clone()).await.status,
+            status,
+            "{body}"
+        );
+    }
+    assert_eq!(harness.manual.snapshot().len(), 1);
+}
+
+#[tokio::test]
+async fn flushing_manual_bans_empties_the_list_and_lifts_cli_bans() {
+    let harness = start(|_| {}).await;
+    let call = harness.login().await;
+    for target in ["192.0.2.60", "198.51.100.0/24"] {
+        assert_eq!(
+            add_ban(&harness, &call, json!({ "target": target }))
+                .await
+                .status,
+            StatusCode::OK
+        );
+    }
+    banned(&harness, "192.0.2.61", BanPreset::Manual);
+    banned(&harness, "192.0.2.62", BanPreset::RateLimit);
+
+    let flushed = harness
+        .send(Method::DELETE, "/api/presets/manual", Vec::new(), &call)
+        .await
+        .json();
+
+    assert_eq!(flushed["listed"], 2);
+    assert_eq!(flushed["removed"], 1);
+    assert!(harness.manual.snapshot().is_empty());
+    assert_eq!(
+        harness.get("/api/bans", &call).await.json()[0]["list"]["total"],
+        1
+    );
+}
+
 #[tokio::test]
 async fn statistics_settings_apply_and_need_a_database_to_turn_on() {
     let harness = start(|_| {}).await;
@@ -1269,6 +1473,7 @@ async fn start_with_bind(panel: PanelConfig, bind: &str) -> Result<PanelServer, 
         ip_sets,
         mode: OperatingMode::PanelOnly,
         local: None,
+        manual_bans: ManualBans::in_memory(),
     })
     .await
 }

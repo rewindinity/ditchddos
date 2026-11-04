@@ -136,6 +136,10 @@ async fn run(args: CliArgs) -> Result<()> {
             Some(manager) => {
                 let local = LocalNode {
                     xdp: Arc::new(runtime.bans.clone()),
+                    maps: match &runtime.bans {
+                        BanBackend::Xdp(maps) => Some(Arc::clone(maps)),
+                        BanBackend::Memory(_) => None,
+                    },
                     cache: server.response_cache().clone(),
                     refresh: NodeRefresh {
                         layout: runtime.layout.clone(),
@@ -159,6 +163,7 @@ async fn run(args: CliArgs) -> Result<()> {
             worker_api.shutdown().await;
         }
         server.shutdown().await;
+        runtime.save_ban_snapshot().await;
         if let Some(metrics) = metrics {
             metrics.shutdown().await;
         }
@@ -220,6 +225,7 @@ async fn start_panel(
         manager,
         mode: runtime.mode,
         local,
+        manual_bans: runtime.manual_bans.clone(),
     })
     .await
     .context("failed to start the management panel")
@@ -246,6 +252,7 @@ fn spawn_reload_on_sighup(
     };
 
     let ip_sets = runtime.ip_sets.clone();
+    let manual_bans = runtime.manual_bans.clone();
     let error_pages = runtime.error_pages.clone();
     let config_engine = runtime.config_engine.clone();
     let (layout, mode) = (runtime.layout.clone(), runtime.mode);
@@ -267,6 +274,13 @@ fn spawn_reload_on_sighup(
             match ip_sets.reload().await {
                 Ok(report) => info!(?report, "Reloaded IP sets on SIGHUP"),
                 Err(err) => error!(%err, "IP set reload failed; keeping the active sets"),
+            }
+
+            let manual = manual_bans.clone();
+            match tokio::task::spawn_blocking(move || manual.reload()).await {
+                Ok(Ok(())) => info!("Reloaded the manual bans on SIGHUP"),
+                Ok(Err(err)) => error!(%err, "Manual ban reload failed; keeping the active list"),
+                Err(err) => error!(%err, "The manual ban reload task failed"),
             }
 
             let report = error_pages.reload(config_engine.snapshot()).await;

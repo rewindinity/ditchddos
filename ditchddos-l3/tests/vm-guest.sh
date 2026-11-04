@@ -41,6 +41,15 @@ eventually() {
 	return 1
 }
 
+# For what waits on L7's periodic check, which runs every 30 seconds.
+eventually_slow() {
+	for _ in $(seq 1 400); do
+		"$@" && return 0
+		sleep 0.1
+	done
+	return 1
+}
+
 request() {
 	client curl -s -o /dev/null -w '%{http_code}' --max-time 2 \
 		-H 'Host: e2e.test' "http://10.99.0.1:8080$1"
@@ -150,6 +159,10 @@ scenario_standalone() {
 	check "a .cidr file loads" output_has 'loaded 1 prefixes .*1 invalid' \
 		xdp cidr load malicious 2 /tmp/set.cidr
 	check "a loaded file blocks" unreachable
+	xdp cidr del 10.99.0.0/24
+	xdp cidr add manual 10.99.0.0/24
+	check "a manual block drops without any preset switched on" unreachable
+	check "it counts in its own cell" output_has 'drop_manual_block *[1-9]' xdp status
 	xdp cidr del 10.99.0.0/24
 	xdp preset geoblock off
 	check "drops are counted per preset" output_has 'drop_malicious *[1-9]' xdp status
@@ -384,6 +397,43 @@ scenario_presets_from_l7() {
 	stop_l7
 }
 
+push_bans() {
+	api -X PUT --data-binary "{\"bans\":[$1]}" "$API/cluster/v1/files/bans/bans.json" >/dev/null
+	api -X POST "$API/cluster/v1/reload" >/dev/null
+}
+manual_ban() {
+	printf '{"target":"%s","expires_at":%s,"note":"vm","scope":%s,"created_at":1}' "$1" "$2" "$3"
+}
+
+scenario_manual_bans() {
+	start_l7
+	push_bans "$(manual_ban 10.99.0.0/24 null '"all"')"
+	check "a pushed manual block drops real packets" eventually unreachable
+	push_bans "$(manual_ban 10.99.0.0/24 null '["elsewhere"]')"
+	check "a block scoped to another node is lifted here" eventually reachable
+
+	push_bans "$(manual_ban 10.99.0.2 null '"all"')"
+	check "a pushed manual ban drops real packets" eventually unreachable
+	check "it is listed as a manual ban" output_has '10.99.0.2 .*manual .*permanent' xdp bans
+	stop_l7
+	check "manual bans stay enforced with L7 dead" unreachable
+
+	rm -rf "$PINS"
+	xdp attach -B -o "$OBJECT" v0 >/dev/null
+	check "wiped maps forget the ban, as after a reboot" reachable
+	start_l7
+	check "the node puts its listed ban back on start" eventually unreachable
+
+	push_bans "$(manual_ban 10.99.0.0/24 $(($(printf '%(%s)T') + 3)) '"all"')"
+	check "an expiring block drops at first" eventually unreachable
+	check "the sweeper takes it out of the trie once it expires" eventually_slow reachable
+	push_bans "$(manual_ban 10.99.0.2 null '"all"')"
+	eventually unreachable
+	push_bans ''
+	check "an emptied list lifts the ban" eventually reachable
+	stop_l7
+}
+
 setup_network
 scenario_datapath
 scenario_standalone
@@ -391,6 +441,7 @@ scenario_rust_maps
 scenario_l7
 scenario_set_sync
 scenario_presets_from_l7
+scenario_manual_bans
 
 echo "failures: $failures"
 [ "$failures" -eq 0 ]

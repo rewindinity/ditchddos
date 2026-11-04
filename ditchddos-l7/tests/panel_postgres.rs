@@ -116,6 +116,7 @@ impl Rig {
             ip_sets,
             mode: OperatingMode::PanelOnly,
             local: None,
+            manual_bans: ditchddos_l7::bans::ManualBans::in_memory(),
         })
         .await
         .expect("panel");

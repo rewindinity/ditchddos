@@ -28,6 +28,7 @@ ditchddos-xdp flush ratelimit
 ditchddos-xdp preset geoblock on
 ditchddos-xdp cidr load geoblock 1 /etc/ditchddos/ipsets/geoip/CN.cidr
 ditchddos-xdp cidr add pass 203.0.113.0/24
+ditchddos-xdp cidr add manual 198.51.100.0/24   # blocks a subnet whatever the presets say
 ditchddos-xdp cidr del 203.0.113.0/24
 
 ditchddos-xdp detach                       # stops filtering, keeps the maps and their contents
@@ -97,6 +98,12 @@ loaded here stays, and such an entry wins when both claim the same prefix. Sets 
 leave the map, and prefixes broader than `/8` or `/12` are refused. While L7 runs, its configuration
 decides the presets. Turning one off here while its sets are loaded only stops that preset: a longer
 prefix of it still hides a shorter prefix of another preset.
+
+Manual bans made in the panel live in L7's `state/bans.json`, which the panel pushes to every node.
+Their subnets are managed entries of preset `manual_block` (20), whose cell has no switch and stays
+on. Their addresses go to the ban maps with preset `manual` and `BAN_FLAG_STORED`, and L7 removes
+only flagged entries, so a ban made here with `ditchddos-xdp ban` is never lifted by the sync. While
+an address is banned by hand, a WAF or rate-limit ban does not replace it.
 
 ## Test
 

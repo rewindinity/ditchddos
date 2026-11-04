@@ -34,7 +34,10 @@ pub const PRESET_ICMP: u8 = 16;
 pub const PRESET_FRAGMENT: u8 = 17;
 pub const PRESET_L4_ANOMALY: u8 = 18;
 pub const PRESET_BYTE_RATE: u8 = 19;
+pub const PRESET_MANUAL_BLOCK: u8 = 20;
 pub const PRESET_SLOTS: u32 = 32;
+
+pub const BAN_FLAG_STORED: u8 = 0x1;
 
 pub const CIDR_ACTION_PASS: u8 = 0;
 pub const CIDR_ACTION_DROP: u8 = 1;
@@ -46,6 +49,8 @@ pub const STAT_MALFORMED: u32 = 5;
 pub const STAT_NON_IP: u32 = 6;
 
 const BAN_ENTRY_SIZE: usize = 24;
+/// Wall and kernel clocks drift apart, and rewriting a ban for that alone would reset its counter.
+const STORED_EXPIRY_SLACK_NS: u64 = 5_000_000_000;
 const CIDR_RULE_SIZE: usize = 4;
 const CIDR_KEY_V4_SIZE: usize = 8;
 const CIDR_KEY_V6_SIZE: usize = 20;
@@ -80,6 +85,7 @@ pub struct BanEntry {
     pub expires_at_ns: u64,
     pub dropped_packets: u64,
     pub preset_id: u8,
+    pub flags: u8,
 }
 
 impl BanEntry {
@@ -88,6 +94,7 @@ impl BanEntry {
         bytes[..8].copy_from_slice(&self.expires_at_ns.to_ne_bytes());
         bytes[8..16].copy_from_slice(&self.dropped_packets.to_ne_bytes());
         bytes[16] = self.preset_id;
+        bytes[17] = self.flags;
         bytes
     }
 
@@ -96,6 +103,7 @@ impl BanEntry {
             expires_at_ns: u64::from_ne_bytes(bytes.get(..8)?.try_into().ok()?),
             dropped_packets: u64::from_ne_bytes(bytes.get(8..16)?.try_into().ok()?),
             preset_id: *bytes.get(16)?,
+            flags: *bytes.get(17)?,
         })
     }
 
@@ -176,8 +184,9 @@ const fn preset_from_id(id: u8) -> Option<BanPreset> {
     }
 }
 
-fn preset_cells(config: &XdpConfig) -> [(u8, bool); 12] {
+fn preset_cells(config: &XdpConfig) -> [(u8, bool); 13] {
     [
+        (PRESET_MANUAL_BLOCK, true),
         (PRESET_DITCHDDOS, config.preset_ditchddos),
         (PRESET_RATELIMIT, config.preset_ratelimit),
         (PRESET_GEOBLOCK, config.preset_geoblock),
@@ -460,23 +469,81 @@ impl XdpMaps {
         }
     }
 
+    /// A rule never replaces a live manual ban, which would shorten what an operator decided.
     fn store_ban(&self, request: BanRequest) -> io::Result<()> {
         let ip = request.ip.to_canonical();
         let now = sys::monotonic_ns();
         let duration = u64::try_from(request.duration.as_nanos()).unwrap_or(u64::MAX);
-        let dropped_packets = self
-            .read_ban(ip)?
-            .map_or(0, |existing| existing.dropped_packets);
+        let existing = self.read_ban(ip)?;
+        if existing.is_some_and(|ban| ban.preset_id == PRESET_MANUAL && ban.is_live(now)) {
+            return Ok(());
+        }
 
         self.write_ban(
             ip,
             BanEntry {
                 // Zero would turn this into a permanent ban.
                 expires_at_ns: now.saturating_add(duration).max(1),
-                dropped_packets,
+                dropped_packets: existing.map_or(0, |ban| ban.dropped_packets),
                 preset_id: request.preset as u8,
+                flags: 0,
             },
         )
+    }
+
+    /// Writes a ban of L7's manual list, converting its wall-clock expiry to the kernel's clock.
+    /// Returns `false` when an equal ban was already there, which keeps its drop counter.
+    pub fn put_stored_ban(
+        &self,
+        ip: IpAddr,
+        expires_at_unix: Option<u64>,
+        now_unix: u64,
+    ) -> Result<bool, XdpError> {
+        let ip = ip.to_canonical();
+        let now = sys::monotonic_ns();
+        let expires_at_ns = expires_at_unix.map_or(0, |expires_at| {
+            let left = expires_at
+                .saturating_sub(now_unix)
+                .saturating_mul(1_000_000_000);
+            now.saturating_add(left).max(1)
+        });
+        let existing = self.read_ban(ip)?;
+        let unchanged = existing.is_some_and(|ban| {
+            ban.flags & BAN_FLAG_STORED != 0
+                && ban.preset_id == PRESET_MANUAL
+                && (ban.expires_at_ns == 0) == (expires_at_ns == 0)
+                && ban.expires_at_ns.abs_diff(expires_at_ns) < STORED_EXPIRY_SLACK_NS
+        });
+        if unchanged {
+            return Ok(false);
+        }
+
+        self.write_ban(
+            ip,
+            BanEntry {
+                expires_at_ns,
+                dropped_packets: existing.map_or(0, |ban| ban.dropped_packets),
+                preset_id: PRESET_MANUAL,
+                flags: BAN_FLAG_STORED,
+            },
+        )?;
+        Ok(true)
+    }
+
+    /// Every address whose ban was written by [`Self::put_stored_ban`].
+    #[must_use]
+    pub fn stored_ban_addresses(&self) -> Vec<IpAddr> {
+        let mut stored = Vec::new();
+        self.for_each_ban(|ip, entry| {
+            if entry.flags & BAN_FLAG_STORED != 0 {
+                stored.push(ip);
+            }
+        });
+        stored
+    }
+
+    pub fn remove_ban(&self, ip: IpAddr) -> Result<bool, XdpError> {
+        Ok(self.delete_ban(ip.to_canonical())?)
     }
 
     fn for_each_ban(&self, mut visit: impl FnMut(IpAddr, BanEntry)) {
@@ -692,6 +759,8 @@ mod tests {
             ("PRESET_FRAGMENT", PRESET_FRAGMENT),
             ("PRESET_L4_ANOMALY", PRESET_L4_ANOMALY),
             ("PRESET_BYTE_RATE", PRESET_BYTE_RATE),
+            ("PRESET_MANUAL_BLOCK", PRESET_MANUAL_BLOCK),
+            ("BAN_FLAG_STORED", BAN_FLAG_STORED),
             ("CIDR_ACTION_PASS", CIDR_ACTION_PASS),
             ("CIDR_ACTION_DROP", CIDR_ACTION_DROP),
         ] {
@@ -752,7 +821,11 @@ mod tests {
             .map(|(id, _)| *id)
             .collect();
 
-        assert_eq!(enabled, [PRESET_GEOBLOCK]);
+        assert_eq!(
+            enabled,
+            [PRESET_MANUAL_BLOCK, PRESET_GEOBLOCK],
+            "manual blocks have no switch"
+        );
     }
 
     #[test]
@@ -761,6 +834,7 @@ mod tests {
             expires_at_ns: 0x0102_0304_0506_0708,
             dropped_packets: 0x1112_1314_1516_1718,
             preset_id: PRESET_RATELIMIT,
+            flags: BAN_FLAG_STORED,
         };
 
         let bytes = entry.to_bytes();
@@ -768,7 +842,8 @@ mod tests {
         assert_eq!(bytes[..8], entry.expires_at_ns.to_ne_bytes());
         assert_eq!(bytes[8..16], entry.dropped_packets.to_ne_bytes());
         assert_eq!(bytes[16], PRESET_RATELIMIT);
-        assert_eq!(bytes[17..], [0; 7]);
+        assert_eq!(bytes[17], BAN_FLAG_STORED);
+        assert_eq!(bytes[18..], [0; 6]);
         assert_eq!(BanEntry::from_bytes(&bytes), Some(entry));
     }
 
@@ -832,6 +907,7 @@ mod tests {
             expires_at_ns: 0,
             dropped_packets: 0,
             preset_id: PRESET_MANUAL,
+            flags: 0,
         };
 
         assert!(permanent.is_live(u64::MAX));
@@ -844,6 +920,7 @@ mod tests {
             expires_at_ns: 5_000_000_000,
             dropped_packets: 0,
             preset_id: PRESET_DITCHDDOS,
+            flags: 0,
         };
 
         assert!(entry.is_live(4_999_999_999));

@@ -1,5 +1,6 @@
 //! DitchDDoS L7 WAF, Reverse Proxy, XDP Integration, and Control Plane.
 
+pub mod bans;
 pub mod challenge;
 pub mod cli;
 pub mod cluster;
@@ -81,6 +82,9 @@ pub enum BootstrapError {
 
     #[error(transparent)]
     Xdp(#[from] XdpError),
+
+    #[error(transparent)]
+    ManualBans(#[from] bans::ManualBanError),
 }
 
 #[derive(Debug, Clone)]
@@ -92,6 +96,7 @@ pub struct RuntimeContext {
     pub ip_sets: IpSetManager,
     pub error_pages: ErrorPages,
     pub bans: BanBackend,
+    pub manual_bans: bans::ManualBans,
 }
 
 impl RuntimeContext {
@@ -132,16 +137,23 @@ impl RuntimeContext {
         };
 
         let ip_sets = IpSetManager::load_from_layout(&layout).await?;
+        let manual_bans = bans::ManualBans::load(layout.bans_file())?;
 
         let bans = match maps {
             Some(maps) => {
-                XdpManager::new(Arc::clone(&maps), config_engine.clone(), ip_sets.clone())
-                    .start()
-                    .await?;
+                XdpManager::new(
+                    Arc::clone(&maps),
+                    config_engine.clone(),
+                    ip_sets.clone(),
+                    manual_bans.clone(),
+                )
+                .start()
+                .await?;
                 BanBackend::Xdp(maps)
             }
             None => BanBackend::Memory(BanTable::default()),
         };
+        restore_ban_snapshot(&layout, &bans).await;
         let error_pages = ErrorPages::new(layout.templates_errors_dir());
 
         info!(
@@ -160,7 +172,41 @@ impl RuntimeContext {
             ip_sets,
             error_pages,
             bans,
+            manual_bans,
         })
+    }
+
+    /// Keeps the long WAF and rate-limit bans for the next start, if
+    /// `xdp.persist_bans_longer_than_secs` asks for it.
+    pub async fn save_ban_snapshot(&self) {
+        let longer_than = self.config_engine.load().xdp.persist_bans_longer_than_secs;
+        if longer_than == 0 || !self.mode.runs_waf() {
+            return;
+        }
+        let (path, bans) = (self.layout.ban_snapshot_file(), self.bans.clone());
+        let saved = tokio::task::spawn_blocking(move || {
+            bans::snapshot::save(&path, &bans, longer_than, challenge::unix_now())
+        })
+        .await;
+        match saved {
+            Ok(Ok(count)) => info!(count, "Saved the long bans for the next start"),
+            Ok(Err(err)) => warn!(%err, "Failed to save the long bans"),
+            Err(err) => warn!(%err, "The ban snapshot task failed"),
+        }
+    }
+}
+
+async fn restore_ban_snapshot(layout: &DirectoryLayout, bans: &BanBackend) {
+    let (path, bans) = (layout.ban_snapshot_file(), bans.clone());
+    let restored = tokio::task::spawn_blocking(move || {
+        bans::snapshot::restore(&path, &bans, &bans, challenge::unix_now())
+    })
+    .await;
+    match restored {
+        Ok(Ok(0)) => {}
+        Ok(Ok(count)) => info!(count, "Restored the bans saved at the last shutdown"),
+        Ok(Err(err)) => warn!(%err, "Failed to restore the bans saved at the last shutdown"),
+        Err(err) => warn!(%err, "The ban restore task failed"),
     }
 }
 

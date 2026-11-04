@@ -22,6 +22,8 @@
 #define PRESET_FRAGMENT 17
 #define PRESET_L4_ANOMALY 18
 #define PRESET_BYTE_RATE 19
+/* Subnets blocked by hand. Like manual bans they have no toggle, so their cell is always on. */
+#define PRESET_MANUAL_BLOCK 20
 
 /* Spare cells let later presets ship without a map change, which would invalidate the pins. */
 #define PRESET_SLOTS 32
@@ -44,11 +46,15 @@
 #define FRAGMENT_BUCKET_MAX_ENTRIES (1 << 15)
 #define AMP_PORT_SLOTS 65536
 
+/* ban_entry.flags: written from L7's list of manual bans, which may remove only these. */
+#define BAN_FLAG_STORED 0x1
+
 struct ban_entry {
 	__u64 expires_at_ns; /* bpf_ktime_get_ns() clock, 0 = permanent */
 	__u64 dropped_packets;
 	__u8 preset_id;
-	__u8 reserved[7];
+	__u8 flags;
+	__u8 reserved[6];
 };
 
 struct cidr_rule {

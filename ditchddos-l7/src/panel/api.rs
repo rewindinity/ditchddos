@@ -279,7 +279,7 @@ fn category_kind(category: IpSetCategory) -> FileKind {
 
 fn parse_ipset_kind(raw: &str) -> Result<FileKind, Refusal> {
     match FileKind::parse(raw) {
-        Some(kind) if kind != FileKind::Template => Ok(kind),
+        Some(kind) if !matches!(kind, FileKind::Template | FileKind::Bans) => Ok(kind),
         _ => Err(Refusal::not_found("unknown IP set category")),
     }
 }
@@ -288,7 +288,7 @@ fn xdp_list(config: &mut DitchConfig, kind: FileKind) -> Option<&mut Vec<String>
     match kind {
         FileKind::Geoip => Some(&mut config.xdp.xdp_geoblock_sets),
         FileKind::Malicious => Some(&mut config.xdp.xdp_malicious_sets),
-        FileKind::Uptime | FileKind::Proxies | FileKind::Template => None,
+        FileKind::Uptime | FileKind::Proxies | FileKind::Template | FileKind::Bans => None,
     }
 }
 
@@ -410,7 +410,7 @@ impl Panel {
                 StatusCode::UNAUTHORIZED,
                 "sign in first",
             ))),
-            _ => self.signed_in_route(&method, &parts, req).await,
+            _ => self.signed_in_route(&method, &parts, req, peer).await,
         };
         response.headers_mut().insert(
             http::header::CACHE_CONTROL,
@@ -424,6 +424,7 @@ impl Panel {
         method: &Method,
         parts: &[&str],
         req: Request<Incoming>,
+        peer: SocketAddr,
     ) -> ApiResponse {
         match (method, parts) {
             (&Method::POST, ["logout"]) => self.logout(&req),
@@ -460,7 +461,23 @@ impl Panel {
             (&Method::PUT, ["templates", name @ ..]) => reply(self.write_template(name, req).await),
 
             (&Method::GET, ["bans"]) => reply(Ok(self.bans(req.uri()).await)),
-            (&Method::DELETE, ["bans", ip]) => reply(self.unban(ip).await),
+            (&Method::GET, ["bans", "manual"]) => reply(Ok(self.manual_bans())),
+            (&Method::POST, ["bans"]) => match json_body(req).await {
+                Ok(ban) => reply(self.add_ban(ban, peer.ip().to_canonical()).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            // A subnet's slash may arrive encoded or as a separator.
+            (&Method::PATCH, ["bans", target @ ..]) if matches!(target.len(), 1 | 2) => {
+                let target = target.join("/");
+                match json_body(req).await {
+                    Ok(change) => reply(self.change_ban(&target, change).await),
+                    Err(refused) => reply(Err::<(), _>(refused)),
+                }
+            }
+            (&Method::DELETE, ["bans", target @ ..]) if matches!(target.len(), 1 | 2) => {
+                reply(self.remove_ban(&target.join("/")).await)
+            }
+            (&Method::DELETE, ["presets", "manual"]) => reply(self.flush_manual().await),
             (&Method::DELETE, ["presets", preset]) => reply(self.flush_preset(preset).await),
 
             _ => reply(Err::<(), _>(Refusal::not_found("unknown route"))),
@@ -817,7 +834,9 @@ impl Panel {
                 let xdp = match category {
                     FileKind::Geoip => Some(config.xdp.xdp_geoblock_sets.contains(&set.name)),
                     FileKind::Malicious => Some(config.xdp.xdp_malicious_sets.contains(&set.name)),
-                    FileKind::Uptime | FileKind::Proxies | FileKind::Template => None,
+                    FileKind::Uptime | FileKind::Proxies | FileKind::Template | FileKind::Bans => {
+                        None
+                    }
                 };
                 IpSetView {
                     category,
@@ -1002,10 +1021,7 @@ impl Panel {
         nodes
     }
 
-    async fn unban(&self, ip: &str) -> Result<serde_json::Value, Refusal> {
-        let ip: IpAddr = ip
-            .parse()
-            .map_err(|_| Refusal::bad_request("that is not an IP address"))?;
+    pub(super) async fn unban(&self, ip: IpAddr) -> serde_json::Value {
         let ip = ip.to_canonical();
 
         let removed_here = self
@@ -1018,16 +1034,19 @@ impl Panel {
             .iter()
             .any(|reply| reply.result.as_ref().is_ok_and(|reply| reply.removed));
 
-        Ok(json!({
+        json!({
             "removed": removed_here || removed_there,
             "nodes": outcomes(replies),
-        }))
+        })
     }
 
     async fn flush_preset(&self, preset: &str) -> Result<serde_json::Value, Refusal> {
         let preset: BanPreset = serde_json::from_value(preset.into())
             .map_err(|_| Refusal::not_found("unknown preset"))?;
+        Ok(self.flush(preset).await)
+    }
 
+    pub(super) async fn flush(&self, preset: BanPreset) -> serde_json::Value {
         let mut removed = self
             .context
             .local
@@ -1040,7 +1059,7 @@ impl Panel {
             .map(|reply| reply.removed)
             .sum::<u64>();
 
-        Ok(json!({ "removed": removed, "nodes": outcomes(replies) }))
+        json!({ "removed": removed, "nodes": outcomes(replies) })
     }
 
     fn node_statuses(&self) -> Vec<NodeStatus> {

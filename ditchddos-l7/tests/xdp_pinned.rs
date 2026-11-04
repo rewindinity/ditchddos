@@ -1,13 +1,15 @@
 //! Needs `CAP_BPF` and maps pinned by `ditchddos-xdp attach`, so these are `#[ignore]`d.
 //! `ditchddos-l3/tests/vm-test.sh` runs them against a real kernel without root on the host.
 
+use ditchddos_l7::bans::{BanScope, ManualBan, ManualBans};
+use ditchddos_l7::challenge::unix_now;
 use ditchddos_l7::config::{DomainConfig, MonitorVerifyMode, XdpConfig};
 use ditchddos_l7::xdp::CIDR_SET_MANAGED;
 use ditchddos_l7::xdp::{
     CIDR_ACTION_DROP, CIDR_ACTION_PASS, PRESET_ANTI_AMP, PRESET_BYTE_RATE, PRESET_DITCHDDOS,
     PRESET_FRAGMENT, PRESET_GEOBLOCK, PRESET_ICMP, PRESET_L4_ANOMALY, PRESET_MALICIOUS,
-    PRESET_QUIC_ANOMALY, PRESET_RATELIMIT, PRESET_SYNFLOOD, PRESET_TLS_ANOMALY, STAT_NON_IP,
-    STAT_PASSED, STAT_WHITELISTED,
+    PRESET_MANUAL_BLOCK, PRESET_QUIC_ANOMALY, PRESET_RATELIMIT, PRESET_SYNFLOOD,
+    PRESET_TLS_ANOMALY, STAT_NON_IP, STAT_PASSED, STAT_WHITELISTED,
 };
 use ditchddos_l7::{
     BanPreset, BanRequest, BanSink, CidrRule, ConfigEngine, DirectoryLayout, IpSetManager,
@@ -293,6 +295,7 @@ struct Node {
     engine: ConfigEngine,
     ip_sets: IpSetManager,
     maps: Arc<XdpMaps>,
+    manual: ManualBans,
     manager: XdpManager,
 }
 
@@ -304,13 +307,20 @@ impl Node {
         let engine = ConfigEngine::load_or_init_local(layout.config_file()).expect("config");
         let ip_sets = IpSetManager::load_from_layout(&layout).await.expect("sets");
         let maps = Arc::new(XdpMaps::open(&pin_dir()).expect("open pinned maps"));
-        let manager = XdpManager::new(Arc::clone(&maps), engine.clone(), ip_sets.clone());
+        let manual = ManualBans::load(layout.bans_file()).expect("manual bans");
+        let manager = XdpManager::new(
+            Arc::clone(&maps),
+            engine.clone(),
+            ip_sets.clone(),
+            manual.clone(),
+        );
         let node = Self {
             _base: base,
             layout,
             engine,
             ip_sets,
             maps,
+            manual,
             manager,
         };
         node.configure(|xdp| {
@@ -370,6 +380,118 @@ impl Node {
     fn holds(&self, raw: &str) -> bool {
         self.rule(raw).is_some()
     }
+
+    fn set_manual(&self, bans: Vec<ManualBan>) {
+        self.manual
+            .edit(|list| {
+                *list = bans;
+                Ok::<_, String>(())
+            })
+            .expect("edit manual bans");
+    }
+}
+
+fn manual(raw: &str, expires_at: Option<u64>, scope: BanScope) -> ManualBan {
+    ManualBan {
+        target: raw.parse().expect("target"),
+        expires_at,
+        note: "test".to_string(),
+        scope,
+        created_at: unix_now(),
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs CAP_BPF and pinned maps"]
+async fn manual_subnets_enter_the_trie_and_leave_when_they_expire_or_go() {
+    let node = Node::start().await;
+    let now = unix_now();
+    node.set_manual(vec![
+        manual("198.51.100.0/24", None, BanScope::All),
+        manual("2001:db8:77::/48", Some(now + 2), BanScope::All),
+        manual(
+            "203.0.113.0/25",
+            None,
+            BanScope::Nodes(vec!["elsewhere".into()]),
+        ),
+    ]);
+
+    node.sync();
+    let rule = node.rule("198.51.100.0/24").expect("the block is loaded");
+    assert_eq!(
+        (rule.action, rule.preset_id),
+        (CIDR_ACTION_DROP, PRESET_MANUAL_BLOCK)
+    );
+    assert!(rule.is_managed());
+    assert!(node.holds("2001:db8:77::/48"));
+    assert!(!node.holds("203.0.113.0/25"), "another node's block");
+    assert!(node.maps.preset_enabled(PRESET_MANUAL_BLOCK).expect("cell"));
+
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    node.sync();
+    assert!(!node.holds("2001:db8:77::/48"), "expired");
+
+    node.set_manual(Vec::new());
+    node.sync();
+    assert!(!node.holds("198.51.100.0/24"));
+}
+
+#[test]
+#[ignore = "needs CAP_BPF and pinned maps"]
+fn manual_addresses_are_flagged_and_only_flagged_ones_are_lifted() {
+    let runtime = tokio::runtime::Runtime::new().expect("runtime");
+    let node = runtime.block_on(Node::start());
+    let (listed, typed) = (ip("192.0.2.81"), ip("192.0.2.82"));
+    ban(&node.maps, "192.0.2.82", LIVE, BanPreset::Manual);
+    node.set_manual(vec![manual(
+        "192.0.2.81",
+        Some(unix_now() + 3600),
+        BanScope::All,
+    )]);
+
+    let first = node.manager.sync_stored_bans().expect("sync");
+    assert_eq!(first.written, 1);
+    assert_eq!(node.maps.live_ban(listed), Some(BanPreset::Manual));
+    assert!(node.maps.stored_ban_addresses().contains(&listed));
+    assert!(
+        !node.maps.stored_ban_addresses().contains(&typed),
+        "the CLI ban is not flagged"
+    );
+    assert_eq!(
+        node.manager.sync_stored_bans().expect("again").written,
+        0,
+        "nothing to rewrite"
+    );
+
+    ban(
+        &node.maps,
+        "192.0.2.81",
+        Duration::from_secs(5),
+        BanPreset::DitchDdos,
+    );
+    assert_eq!(
+        node.maps.live_ban(listed),
+        Some(BanPreset::Manual),
+        "a rule cannot shorten it"
+    );
+
+    node.maps.unban(listed);
+    assert_eq!(
+        node.manager.sync_stored_bans().expect("restore").written,
+        1,
+        "put back"
+    );
+
+    node.set_manual(Vec::new());
+    let lifted = node.manager.sync_stored_bans().expect("lift");
+    assert_eq!(lifted.removed, 1);
+    assert_eq!(node.maps.live_ban(listed), None);
+    assert_eq!(
+        node.maps.live_ban(typed),
+        Some(BanPreset::Manual),
+        "the CLI ban stays"
+    );
+    node.maps.unban(typed);
 }
 
 fn monitored_domain(verify_mode: MonitorVerifyMode) -> DomainConfig {
@@ -665,6 +787,7 @@ async fn a_running_manager_follows_config_and_file_changes() {
         Arc::clone(&node.maps),
         node.engine.clone(),
         node.ip_sets.clone(),
+        node.manual.clone(),
     );
     manager.start().await.expect("start");
 

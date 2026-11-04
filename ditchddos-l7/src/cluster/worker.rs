@@ -3,6 +3,7 @@ use super::files::{FileKind, SyncedFileError, SyncedFiles};
 use super::tls::server_config;
 use super::wire::{API_PREFIX, ConfigReply, FlushReply, NodeState, UnbanReply, config_fingerprint};
 use crate::RuntimeContext;
+use crate::bans::ManualBans;
 use crate::config::{ConfigEngine, DitchConfig, MIN_CLUSTER_API_KEY_BYTES, TlsCertConfig};
 use crate::config::{DomainConfig, normalize_domain};
 use crate::config_check::validate_config;
@@ -48,6 +49,7 @@ pub struct WorkerApiContext {
     pub cache: ResponseCache,
     pub xdp: Arc<dyn XdpControl>,
     pub xdp_active: bool,
+    pub manual_bans: ManualBans,
 }
 
 /// Brings along what does not follow the configuration pointer, so that a new domain does not stay
@@ -84,6 +86,7 @@ impl WorkerApiContext {
             cache: server.response_cache().clone(),
             xdp: Arc::new(runtime.bans.clone()),
             xdp_active: runtime.xdp_active,
+            manual_bans: runtime.manual_bans.clone(),
         }
     }
 
@@ -367,6 +370,12 @@ impl ApiState {
             .await
             .map_err(Refusal::unprocessable)?;
         info!(?report, "Reloaded IP sets for the panel");
+
+        let manual_bans = self.context.manual_bans.clone();
+        tokio::task::spawn_blocking(move || manual_bans.reload())
+            .await
+            .map_err(Refusal::internal)?
+            .map_err(Refusal::unprocessable)?;
 
         self.context
             .error_pages

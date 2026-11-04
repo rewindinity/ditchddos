@@ -1,8 +1,10 @@
 mod api;
 mod assets;
 mod auth;
+mod bans;
 mod stats;
 
+use crate::bans::ManualBans;
 use crate::cli::OperatingMode;
 use crate::cluster::files::atomic_write_private;
 use crate::cluster::{ClusterManager, NodeRefresh, SyncedFiles};
@@ -12,7 +14,7 @@ use crate::layout::DirectoryLayout;
 use crate::optimization::ResponseCache;
 use crate::server::admin::{AdminLimits, run_admin_listener};
 use crate::tls::load_certified_key_from_pem_files;
-use crate::xdp::XdpControl;
+use crate::xdp::{XdpControl, XdpMaps};
 use auth::{LoginThrottle, Sessions, hash_password, random_hex};
 use rustls::server::ResolvesServerCert;
 use stats::Stats;
@@ -71,6 +73,8 @@ pub enum PanelError {
 #[derive(Clone)]
 pub struct LocalNode {
     pub xdp: Arc<dyn XdpControl>,
+    /// Shows what `ditchddos-xdp attach` whitelisted, which a ban must not cover by accident.
+    pub maps: Option<Arc<XdpMaps>>,
     pub cache: ResponseCache,
     pub refresh: NodeRefresh,
     pub xdp_active: bool,
@@ -84,6 +88,7 @@ pub struct PanelContext {
     pub manager: ClusterManager,
     pub mode: OperatingMode,
     pub local: Option<LocalNode>,
+    pub manual_bans: ManualBans,
 }
 
 pub(crate) struct Panel {

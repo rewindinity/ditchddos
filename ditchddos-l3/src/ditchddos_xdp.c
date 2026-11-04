@@ -104,6 +104,7 @@ static const struct stat_name stat_names[] = {
 	{ "drop_fragment", PRESET_FRAGMENT },
 	{ "drop_l4_anomaly", PRESET_L4_ANOMALY },
 	{ "drop_byte_rate", PRESET_BYTE_RATE },
+	{ "drop_manual_block", PRESET_MANUAL_BLOCK },
 };
 
 struct network {
@@ -145,9 +146,9 @@ static void usage(void)
 	      "  unban IP\n"
 	      "  bans\n"
 	      "  flush ditchddos|ratelimit|manual\n"
-	      "  cidr add pass|geoblock|malicious PREFIX [SET_ID]\n"
+	      "  cidr add pass|geoblock|malicious|manual PREFIX [SET_ID]\n"
 	      "  cidr del PREFIX\n"
-	      "  cidr load pass|geoblock|malicious SET_ID FILE\n"
+	      "  cidr load pass|geoblock|malicious|manual SET_ID FILE\n"
 	      "  -B: do not whitelist local address space, for untrusted private segments\n",
 	      stderr);
 	exit(2);
@@ -267,6 +268,14 @@ static void format_address(int family, const void *addr, char *text, size_t size
 		snprintf(text, size, "?");
 }
 
+static void seed_manual_block(int fd)
+{
+	__u32 id = PRESET_MANUAL_BLOCK, on = 1;
+
+	if (bpf_map_update_elem(fd, &id, &on, BPF_ANY))
+		fail("enabling manual blocks: %s", strerror(errno));
+}
+
 static void seed_presets(const char *list)
 {
 	__u32 enabled[PRESET_SLOTS] = { 0 };
@@ -297,6 +306,7 @@ static void seed_presets(const char *list)
 		if (bpf_map_update_elem(fd, &id, &enabled[id], BPF_ANY))
 			fail("writing preset %s: %s", presets[i].name, strerror(errno));
 	}
+	seed_manual_block(fd);
 	close(fd);
 }
 
@@ -477,8 +487,15 @@ static int cmd_attach(int argc, char **argv)
 
 	if (fresh)
 		seed_filters();
-	if (fresh || preset_list)
+	if (fresh || preset_list) {
 		seed_presets(preset_list);
+	} else {
+		int fd = open_map("xdp_presets_config");
+
+		/* Pins made before manual blocks existed have this cell off. */
+		seed_manual_block(fd);
+		close(fd);
+	}
 	if (trust_local)
 		seed_local_networks();
 
@@ -857,6 +874,8 @@ static struct cidr_rule cidr_rule_for(const char *kind, __u16 set_id)
 		rule.preset_id = PRESET_GEOBLOCK;
 	else if (!strcmp(kind, "malicious"))
 		rule.preset_id = PRESET_MALICIOUS;
+	else if (!strcmp(kind, "manual"))
+		rule.preset_id = PRESET_MANUAL_BLOCK;
 	else
 		fail("unknown CIDR kind: %s", kind);
 	return rule;

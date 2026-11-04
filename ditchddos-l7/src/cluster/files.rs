@@ -1,7 +1,8 @@
 use super::wire::{FileDigest, sha256_hex};
+use crate::bans::parse_ban_list;
 use crate::error_pages::MAX_TEMPLATE_BYTES;
 use crate::ipset::parse_cidr_list;
-use crate::layout::DirectoryLayout;
+use crate::layout::{BANS_FILE, DirectoryLayout};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -10,6 +11,7 @@ use thiserror::Error;
 use tracing::warn;
 
 const MAX_CIDR_BYTES: usize = 64 * 1024 * 1024;
+const MAX_BANS_BYTES: usize = 64 * 1024 * 1024;
 const MAX_NAME_COMPONENT_BYTES: usize = 128;
 const MAX_TEMPLATE_DEPTH: usize = 4;
 
@@ -21,15 +23,18 @@ pub enum FileKind {
     Uptime,
     Proxies,
     Template,
+    /// `state/bans.json`, the manual bans.
+    Bans,
 }
 
 impl FileKind {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Geoip,
         Self::Malicious,
         Self::Uptime,
         Self::Proxies,
         Self::Template,
+        Self::Bans,
     ];
 
     #[must_use]
@@ -40,6 +45,7 @@ impl FileKind {
             Self::Uptime => "uptime",
             Self::Proxies => "proxies",
             Self::Template => "template",
+            Self::Bans => "bans",
         }
     }
 
@@ -53,6 +59,7 @@ impl FileKind {
         match self {
             Self::Geoip | Self::Malicious | Self::Uptime | Self::Proxies => MAX_CIDR_BYTES,
             Self::Template => MAX_TEMPLATE_BYTES as usize,
+            Self::Bans => MAX_BANS_BYTES,
         }
     }
 
@@ -63,6 +70,7 @@ impl FileKind {
             Self::Uptime => layout.ipsets_uptime_dir(),
             Self::Proxies => layout.ipsets_proxies_dir(),
             Self::Template => layout.templates_errors_dir(),
+            Self::Bans => layout.state_dir(),
         }
     }
 
@@ -87,6 +95,7 @@ impl FileKind {
         let (depth, suffix_matches) = match self {
             Self::Geoip | Self::Malicious | Self::Uptime | Self::Proxies => (1, has_suffix("cidr")),
             Self::Template => (MAX_TEMPLATE_DEPTH, has_suffix("html") || has_suffix("htm")),
+            Self::Bans => return name == BANS_FILE,
         };
         suffix_matches && name.split('/').count() <= depth && name.split('/').all(component_is_safe)
     }
@@ -96,6 +105,7 @@ impl FileKind {
     fn accepts_content(self, bytes: &[u8]) -> bool {
         match self {
             Self::Template => true,
+            Self::Bans => parse_ban_list(bytes).is_ok(),
             Self::Geoip | Self::Malicious | Self::Uptime | Self::Proxies => {
                 let parsed = parse_cidr_list(&String::from_utf8_lossy(bytes));
                 parsed.first_invalid.is_none() || !parsed.networks.is_empty()
@@ -213,7 +223,12 @@ impl SyncedFiles {
             });
         }
 
-        atomic_write(&path, bytes).map_err(|source| SyncedFileError::Io { path, source })
+        let written = if kind == FileKind::Bans {
+            atomic_write_private(&path, bytes)
+        } else {
+            atomic_write(&path, bytes)
+        };
+        written.map_err(|source| SyncedFileError::Io { path, source })
     }
 
     /// Returns whether the file existed.

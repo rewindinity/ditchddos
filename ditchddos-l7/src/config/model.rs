@@ -1235,6 +1235,9 @@ pub struct XdpConfig {
     pub preset_byte_rate: bool,
     pub xdp_geoblock_sets: Vec<String>,
     pub xdp_malicious_sets: Vec<String>,
+    /// WAF and rate-limit bans with more left than this are saved on shutdown and restored on
+    /// start. `0` is off.
+    pub persist_bans_longer_than_secs: u64,
 }
 
 impl Default for XdpConfig {
@@ -1255,6 +1258,7 @@ impl Default for XdpConfig {
             preset_byte_rate: true,
             xdp_geoblock_sets: Vec::new(),
             xdp_malicious_sets: Vec::new(),
+            persist_bans_longer_than_secs: 0,
         }
     }
 }

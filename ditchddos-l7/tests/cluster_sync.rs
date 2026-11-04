@@ -1,4 +1,5 @@
 use bytes::Bytes;
+use ditchddos_l7::bans::{BanScope, ManualBan, ManualBans};
 use ditchddos_l7::cluster::{
     ClusterError, ClusterManager, NodeState, NodeStatus, WorkerApi, WorkerApiContext,
 };
@@ -64,6 +65,7 @@ struct Worker {
     engine: ConfigEngine,
     ip_sets: IpSetManager,
     bans: BanTable,
+    manual: ManualBans,
     server: L7Server,
     api: WorkerApi,
     url: String,
@@ -98,11 +100,16 @@ impl Worker {
 
         let ip_sets = IpSetManager::load_from_layout(&layout).await.expect("sets");
         let bans = BanTable::default();
+        let manual = ManualBans::load(layout.bans_file()).expect("manual bans");
         let error_pages = ErrorPages::new(layout.templates_errors_dir());
         let server = L7Server::builder(engine.clone())
             .ip_sets(ip_sets.clone())
             .error_pages(error_pages.clone())
-            .waf_engine(WafEngine::standard(ip_sets.clone()).with_ban_sink(Arc::new(bans.clone())))
+            .waf_engine(
+                WafEngine::standard(ip_sets.clone())
+                    .with_ban_sink(Arc::new(bans.clone()))
+                    .with_manual_bans(manual.clone()),
+            )
             .http_bind("127.0.0.1:0".parse().expect("addr"))
             .https_bind("127.0.0.1:0".parse().expect("addr"))
             .bind_and_spawn()
@@ -119,6 +126,7 @@ impl Worker {
             cache: server.response_cache().clone(),
             xdp: Arc::new(bans.clone()),
             xdp_active: false,
+            manual_bans: manual.clone(),
         })
         .await
         .expect("start API")
@@ -131,6 +139,7 @@ impl Worker {
             engine,
             ip_sets,
             bans,
+            manual,
             server,
             api,
             url,
@@ -277,6 +286,94 @@ async fn eventually(what: &str, check: impl AsyncFn() -> bool) {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     panic!("timed out waiting until {what}");
+}
+
+fn ban_by_hand(list: &ManualBans, target: &str, scope: BanScope) {
+    list.edit(|bans| {
+        bans.push(ManualBan {
+            target: target.parse().expect("target"),
+            expires_at: None,
+            note: "pushed".to_string(),
+            scope,
+            created_at: 1,
+        });
+        Ok::<_, String>(())
+    })
+    .expect("edit");
+}
+
+#[tokio::test]
+async fn manual_bans_reach_the_workers_they_name_and_leave_with_the_list() {
+    let named = Worker::start("edge-1").await;
+    let other = Worker::start("edge-2").await;
+    let panel = Panel::new(&[&named, &other]);
+    panel.sync().await;
+    assert_eq!(named.get(SITE, "/index.html").await.0, StatusCode::OK);
+
+    let list = ManualBans::load(panel.layout.bans_file()).expect("panel list");
+    ban_by_hand(
+        &list,
+        "127.0.0.0/24",
+        BanScope::Nodes(vec!["edge-1".to_string()]),
+    );
+    let statuses = panel.sync().await;
+
+    assert!(statuses.iter().all(|status| status.in_sync), "{statuses:?}");
+    assert_eq!(named.manual.snapshot().len(), 1);
+    assert_eq!(
+        other.manual.snapshot().len(),
+        1,
+        "every node holds the whole list"
+    );
+    assert_eq!(
+        named.get(SITE, "/index.html").await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(other.get(SITE, "/index.html").await.0, StatusCode::OK);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(named.layout.bans_file())
+            .expect("pushed")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    list.edit(|bans| {
+        bans.clear();
+        Ok::<_, String>(())
+    })
+    .expect("clear");
+    panel.sync().await;
+    assert!(named.manual.snapshot().is_empty());
+    assert_eq!(named.get(SITE, "/index.html").await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_worker_refuses_a_broken_ban_list() {
+    let worker = Worker::start("edge-1").await;
+
+    let (status, _) = worker
+        .call(
+            Method::PUT,
+            "/cluster/v1/files/bans/bans.json",
+            Some(API_KEY),
+            br#"{ "bans": [{ "target": "10.0.0.0/4", "expires_at": null, "created_at": 1 }] }"#
+                .to_vec(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (status, _) = worker
+        .call(
+            Method::PUT,
+            "/cluster/v1/files/bans/other.json",
+            Some(API_KEY),
+            b"{}".to_vec(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(!worker.layout.bans_file().exists());
 }
 
 #[tokio::test]
@@ -656,6 +753,7 @@ async fn a_node_that_was_down_catches_up_and_does_not_hold_back_the_others() {
         cache: late.server.response_cache().clone(),
         xdp: Arc::new(late.bans.clone()),
         xdp_active: false,
+        manual_bans: late.manual.clone(),
     };
     let mut config = (**late.engine.load()).clone();
     config.cluster.api_bind = late_bind.to_string();
@@ -954,6 +1052,7 @@ fn start_context(
         cache: ditchddos_l7::ResponseCache::new(1024 * 1024),
         xdp: Arc::new(BanTable::default()),
         xdp_active: false,
+        manual_bans: ManualBans::load(layout.bans_file()).expect("manual bans"),
     }
 }
 
@@ -1581,6 +1680,7 @@ async fn the_panel_drives_a_worker_it_does_not_run_on() {
         manager: panel.manager.clone(),
         mode: ditchddos_l7::OperatingMode::PanelOnly,
         local: None,
+        manual_bans: ManualBans::load(panel.layout.bans_file()).expect("manual bans"),
     })
     .await
     .expect("panel");

@@ -51,7 +51,7 @@ pub fn validate_config(config: &DitchConfig) -> Result<(), String> {
 }
 
 /// [`validate_config`] plus what this node would load or refuse at startup in `mode`: TLS files,
-/// `sslrootcert` files, and plaintext listeners on public addresses.
+/// `sslrootcert` files, `state/bans.json`, and plaintext listeners on public addresses.
 pub fn check_config(
     config: &DitchConfig,
     layout: &DirectoryLayout,
@@ -67,6 +67,7 @@ pub fn check_config(
     }
     check_cluster_config(config, layout.base_dir(), mode).map_err(|err| err.to_string())?;
     check_metrics_config(config, layout.base_dir()).map_err(|err| err.to_string())?;
+    crate::bans::ManualBans::load(layout.bans_file()).map_err(|err| err.to_string())?;
 
     for (name, url) in [
         ("database_config_url", config.database_config_url.as_deref()),
@@ -236,6 +237,12 @@ mod tests {
             let err = check_config(config, &layout, mode).expect_err(needle);
             assert!(err.contains(needle), "{err}");
         }
+
+        std::fs::write(layout.bans_file(), "{ not json").expect("corrupt bans");
+        let err = check_config(&with_domain(|_| {}), &layout, OperatingMode::WafOnly)
+            .expect_err("a broken ban list");
+        assert!(err.contains("bans.json"), "{err}");
+        std::fs::remove_file(layout.bans_file()).expect("remove");
 
         assert_eq!(
             check_config(&public_panel, &layout, OperatingMode::WafOnly),
