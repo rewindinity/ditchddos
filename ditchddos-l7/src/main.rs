@@ -357,6 +357,7 @@ async fn run(mut args: CliArgs) -> Result<()> {
                         detector: server.detector().clone(),
                         telemetry: server.telemetry().clone(),
                         bans: Some(runtime.bans.clone()),
+                        upstreams: server.upstream_health().clone(),
                     },
                 };
                 let certificates = PanelCertificates {

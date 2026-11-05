@@ -93,4 +93,25 @@ export const api = {
   updateNodeLimits: (node, limits) =>
     request("PUT", "xdp/node-limits", { json: { node, limits } }),
   drops: (hours) => request("GET", `xdp/drops?hours=${hours}`),
+
+  upstreams: () => request("GET", "upstreams"),
+  edgeCheck: (domain, preview) => request("POST", "edge/check", { json: { domain, preview } }),
+  updateJa4: (fingerprints) => request("PUT", "settings/ja4", { json: { fingerprints } }),
+
+  nodeSettings: () => request("GET", "settings/node"),
+  updateNodeSection: (section, body) => request("PUT", `settings/${section}`, { json: body }),
+  rotateApiKey: () => request("POST", "settings/cluster/rotate-key"),
+  tls: () => request("GET", "tls"),
+  updateTlsPolicy: (name, policy) => request("PUT", `domains/${segment(name)}/tls`, { json: policy }),
+  renewCertificate: (name) => request("POST", `domains/${segment(name)}/certificate/renew`),
+  notifications: () => request("GET", "notifications"),
+  updateNotifications: (update) => request("PUT", "notifications", { json: update }),
+  testNotifications: (name) => request("POST", "notifications/test", { json: name ? { name } : {} }),
+  sessions: () => request("GET", "account/sessions"),
+  endSession: (id) => request("DELETE", `account/sessions/${segment(id)}`),
+  endAllSessions: () => request("POST", "account/sessions/end-all"),
+  activity: (before) => request("GET", `activity?limit=100${before ? `&before=${before}` : ""}`),
+  previewImport: (body, keepNode) =>
+    request("POST", `backup/preview?keep_node=${keepNode}`, { body }),
+  applyImport: (body, keepNode) => request("POST", `backup/apply?keep_node=${keepNode}`, { body }),
 };

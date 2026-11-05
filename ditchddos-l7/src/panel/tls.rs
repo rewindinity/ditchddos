@@ -36,7 +36,7 @@ pub struct PanelCertResolver {
 }
 
 impl PanelCertResolver {
-    fn served(&self) -> Option<Arc<CertifiedKey>> {
+    pub(crate) fn served(&self) -> Option<Arc<CertifiedKey>> {
         if let Some(source) = self.acme.load_full()
             && let Some(issued) = source.0.get_exact(&source.1)
         {
@@ -217,6 +217,10 @@ impl PanelTls {
         panel.apply(config, &tls)?;
         panel.announce();
         Ok(Some(panel))
+    }
+
+    pub(crate) fn resolver(&self) -> Arc<PanelCertResolver> {
+        Arc::clone(&self.resolver)
     }
 
     pub(crate) fn acceptor(&self) -> Result<TlsAcceptor, String> {

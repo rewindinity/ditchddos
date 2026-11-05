@@ -2,8 +2,8 @@ use super::ClusterError;
 use super::client::{ClusterClient, NodeAddress};
 use super::files::{FileKind, SyncedFiles};
 use super::wire::{
-    FileDigest, FlushReply, NodeState, UnbanReply, XdpDrops, XdpNodeStatus, config_fingerprint,
-    shared_config,
+    ApiKeyChange, FileDigest, FlushReply, NodeState, UnbanReply, XdpDrops, XdpNodeStatus,
+    config_fingerprint, shared_config,
 };
 use crate::config::{ConfigEngine, DitchConfig, XdpLimitsOverride};
 use crate::layout::DirectoryLayout;
@@ -85,7 +85,9 @@ impl FilePlan {
         let surplus = node
             .iter()
             .filter(|file| !wanted.contains(&(file.kind, file.name.as_str())));
+        // A worker may hold certificates of its own, which the panel never sends and must not remove.
         let (remove, kept): (Vec<_>, Vec<_>) = surplus
+            .filter(|file| file.kind != FileKind::Certificate)
             .cloned()
             .partition(|file| kinds_on_panel.contains(&file.kind));
 
@@ -234,6 +236,17 @@ impl ClusterManager {
             .await
             .map_err(|err| ClusterError::Protocol(err.to_string()))??;
 
+        let synced: HashSet<String> = config
+            .domains
+            .iter()
+            .filter_map(|domain| domain.tls.synced_files())
+            .flatten()
+            .collect();
+        let manifest = manifest
+            .into_iter()
+            .filter(|file| file.kind != FileKind::Certificate || synced.contains(&file.name))
+            .collect();
+
         Ok(RoundTarget {
             manifest,
             config_json: serde_json::to_vec(&shared_config(config))
@@ -304,8 +317,15 @@ impl ClusterManager {
         node: &NodeAddress,
         target: &RoundTarget,
     ) -> Result<Synced, ClusterError> {
+        // Private keys never cross a plaintext connection.
+        let manifest: Vec<FileDigest> = target
+            .manifest
+            .iter()
+            .filter(|file| node.is_tls() || file.kind != FileKind::Certificate)
+            .cloned()
+            .collect();
         let before = client.state(node).await?;
-        let plan = FilePlan::between(&target.manifest, &before.files);
+        let plan = FilePlan::between(&manifest, &before.files);
         let mut refused = Refusals::default();
 
         for file in &plan.upload {
@@ -364,7 +384,7 @@ impl ClusterManager {
         let in_sync = refused.0.is_empty()
             && state.config_sha256 == target.fingerprint
             && !state.reload_pending
-            && FilePlan::between(&target.manifest, &state.files).is_applied();
+            && FilePlan::between(&manifest, &state.files).is_applied();
         Ok(Synced {
             state,
             in_sync,
@@ -447,6 +467,54 @@ impl ClusterManager {
     pub async fn xdp_statuses(&self) -> Vec<NodeReply<XdpNodeStatus>> {
         self.on_every_node(|client, node| async move { client.xdp_status(&node).await })
             .await
+    }
+
+    pub async fn upstreams(&self) -> Vec<NodeReply<Vec<crate::proxy::DomainUpstreams>>> {
+        self.on_every_node(|client, node| async move { client.upstreams(&node).await })
+            .await
+    }
+
+    /// Workers first, then this node: if any refuses, those that took the new key get the old one
+    /// back, authenticated with the new one. Returns the outcome per worker and whether this node
+    /// switched.
+    pub async fn rotate_api_key(&self, new_key: &str) -> (Vec<NodeReply<()>>, bool) {
+        let config = self.inner.engine.snapshot();
+        let Some(old_key) = config.cluster.api_key.clone() else {
+            return (Vec::new(), false);
+        };
+        let pushed = {
+            let change = Arc::new(ApiKeyChange {
+                api_key: new_key.to_owned(),
+            });
+            self.on_every_node(move |client, node| {
+                let change = Arc::clone(&change);
+                async move { client.put_api_key(&node, &change).await }
+            })
+            .await
+        };
+        if pushed.iter().all(|reply| reply.result.is_ok()) {
+            let mut next = (*config).clone();
+            next.cluster.api_key = Some(new_key.to_owned());
+            let switched = self.inner.engine.save(next).await.is_ok();
+            return (pushed, switched);
+        }
+
+        let mut with_new_key = (*config).clone();
+        with_new_key.cluster.api_key = Some(new_key.to_owned());
+        let back = ApiKeyChange { api_key: old_key };
+        if let Ok(client) = ClusterClient::from_config(&with_new_key, self.inner.layout.base_dir())
+        {
+            for reply in pushed.iter().filter(|reply| reply.result.is_ok()) {
+                let restored = match NodeAddress::parse(&reply.url) {
+                    Ok(node) => client.put_api_key(&node, &back).await,
+                    Err(err) => Err(err),
+                };
+                if let Err(err) = restored {
+                    warn!(url = reply.url, %err, "A worker kept the new API key after an aborted rotation");
+                }
+            }
+        }
+        (pushed, false)
     }
 
     pub async fn xdp_drops(&self) -> Vec<NodeReply<XdpDrops>> {

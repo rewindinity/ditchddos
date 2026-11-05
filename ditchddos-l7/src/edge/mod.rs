@@ -1,5 +1,8 @@
 mod cors;
 mod headers;
+mod preview;
+
+pub use preview::{PreflightOutcome, PreflightPreview, check_domain, preview_preflight};
 
 use crate::config::{CorsMode, DitchConfig, DomainConfig};
 use crate::error_pages::rejection_ray_id;

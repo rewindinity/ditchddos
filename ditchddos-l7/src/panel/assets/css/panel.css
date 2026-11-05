@@ -126,9 +126,13 @@ main:focus {
 .rail-links {
   display: grid;
   gap: 2px;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-color: var(--line) transparent;
 }
 
-.rail-links a {
+.rail-links a,
+.rail-account {
   display: flex;
   gap: 10px;
   align-items: center;
@@ -138,18 +142,21 @@ main:focus {
   text-decoration: none;
 }
 
-.rail-links a:hover {
+.rail-links a:hover,
+.rail-account:hover {
   color: var(--foam);
   background: var(--raised);
 }
 
-.rail-links a[aria-current="page"] {
+.rail-links a[aria-current="page"],
+.rail-account[aria-current="page"] {
   color: var(--foam);
   background: var(--raised);
   box-shadow: inset 3px 0 0 var(--brass);
 }
 
-.rail-links .bx {
+.rail-links .bx,
+.rail-account .bx {
   font-size: 1.25rem;
 }
 
@@ -385,6 +392,113 @@ input[type="file"]::file-selector-button {
   flex-wrap: wrap;
   gap: 6px;
   justify-content: flex-end;
+}
+
+.subhead {
+  margin: 4px 0 0;
+  font-size: 1rem;
+}
+
+.ja4-list {
+  display: grid;
+  gap: 6px;
+}
+
+.ja4-stacks,
+.inline-errors {
+  display: grid;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.ja4-stacks li {
+  color: var(--silt);
+  overflow-wrap: anywhere;
+}
+
+.inline-errors li {
+  margin-top: 4px;
+  color: var(--bad);
+  font-size: 0.875rem;
+}
+
+.inline-errors:empty {
+  display: none;
+}
+
+.rule-when {
+  display: grid;
+  gap: 6px;
+}
+
+.preview {
+  display: grid;
+  gap: 10px;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+}
+
+.preview-headers,
+.activity-diff {
+  display: grid;
+  gap: 4px;
+  margin: 8px 0 0;
+}
+
+.preview-headers div,
+.activity-diff div {
+  display: grid;
+  grid-template-columns: minmax(180px, max-content) minmax(0, 1fr);
+  gap: 12px;
+}
+
+.preview-headers dd,
+.activity-diff dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.diff-before {
+  color: var(--silt);
+  text-decoration: line-through;
+}
+
+.webhooks {
+  display: grid;
+  gap: 16px;
+}
+
+.webhook {
+  display: grid;
+  gap: 12px;
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+}
+
+.backend-health {
+  display: grid;
+  gap: 2px;
+}
+
+.session-agent {
+  display: inline-block;
+  max-width: 34ch;
+  color: var(--silt);
+  font-size: 0.875rem;
+  overflow-wrap: anywhere;
+}
+
+.incident-summary {
+  display: grid;
+  gap: 2px;
+}
+
+.activity-kind[data-kind="sign_in_failed"] {
+  color: var(--bad);
 }
 
 .row-actions .button,

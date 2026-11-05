@@ -236,6 +236,7 @@ impl Edge {
                 detector: server.detector().clone(),
                 telemetry: server.telemetry().clone(),
                 bans: None,
+                upstreams: server.upstream_health().clone(),
             },
         })
         .await

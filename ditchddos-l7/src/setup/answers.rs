@@ -621,6 +621,7 @@ fn apply_domain(config: &mut DitchConfig, answers: &DomainAnswers) -> Result<(),
             (Some(cert_path), Some(key_path)) => TlsCertConfig::Custom {
                 cert_path: cert_path.clone(),
                 key_path: key_path.clone(),
+                sync_to_workers: false,
             },
             _ => return Err(format!("`{name}` needs both certificate files")),
         },

@@ -1,11 +1,17 @@
 mod account;
+mod activity;
 mod api;
 pub(crate) mod assets;
 pub(crate) mod auth;
+mod backup;
 mod bans;
+mod certificates;
 mod drops;
+mod editors;
 mod notifications;
 pub mod recovery;
+mod secrets;
+mod settings;
 mod stats;
 pub(crate) mod tls;
 pub(crate) mod totp;
@@ -122,6 +128,11 @@ pub(crate) struct Panel {
     notifier: Notifier,
     totp: account::TotpState,
     drops: drops::DropHistory,
+    activity: activity::Activity,
+    /// What restart-only settings were when this process started.
+    boot: Arc<DitchConfig>,
+    /// `None` for a plaintext panel.
+    panel_cert: Option<Arc<tls::PanelCertResolver>>,
 }
 
 pub struct PanelServer {
@@ -197,6 +208,7 @@ impl PanelServer {
             context.manager.clone(),
             shutdown_rx.clone(),
         );
+        let activity = activity::Activity::new(context_engine.clone(), context.layout.state_dir());
         let panel = Arc::new(Panel {
             files: SyncedFiles::new(context.layout.clone()),
             stats: Stats::new(context.engine.clone()),
@@ -209,6 +221,9 @@ impl PanelServer {
             notifier,
             totp: account::TotpState::default(),
             drops,
+            activity,
+            boot: Arc::clone(&config),
+            panel_cert: panel_tls.as_ref().map(|panel_tls| panel_tls.resolver()),
         });
 
         let limits = AdminLimits {

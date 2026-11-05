@@ -53,6 +53,7 @@ pub struct NodeWatch {
     pub detector: AttackDetector,
     pub telemetry: Telemetry,
     pub bans: Option<BanBackend>,
+    pub upstreams: crate::proxy::UpstreamHealth,
 }
 
 impl NodeWatch {

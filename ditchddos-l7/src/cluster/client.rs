@@ -1,7 +1,8 @@
 use super::ClusterError;
 use super::tls::client_config;
 use super::wire::{
-    API_PREFIX, ConfigReply, FileDigest, FlushReply, NodeState, UnbanReply, XdpDrops, XdpNodeStatus,
+    API_PREFIX, ApiKeyChange, ConfigReply, FileDigest, FlushReply, NodeState, UnbanReply, XdpDrops,
+    XdpNodeStatus,
 };
 use crate::config::DitchConfig;
 use crate::server::admin::ErrorReply;
@@ -39,6 +40,12 @@ pub(super) struct NodeAddress {
     host: String,
     port: u16,
     tls: bool,
+}
+
+impl NodeAddress {
+    pub(super) const fn is_tls(&self) -> bool {
+        self.tls
+    }
 }
 
 fn is_loopback_host(host: &str) -> bool {
@@ -310,6 +317,25 @@ impl ClusterClient {
     pub(super) async fn xdp_drops(&self, node: &NodeAddress) -> Result<XdpDrops, ClusterError> {
         self.json(node, Method::GET, "xdp/drops", Bytes::new(), REPORT_TIMEOUT)
             .await
+    }
+
+    pub(super) async fn upstreams(
+        &self,
+        node: &NodeAddress,
+    ) -> Result<Vec<crate::proxy::DomainUpstreams>, ClusterError> {
+        self.json(node, Method::GET, "upstreams", Bytes::new(), REPORT_TIMEOUT)
+            .await
+    }
+
+    pub(super) async fn put_api_key(
+        &self,
+        node: &NodeAddress,
+        change: &ApiKeyChange,
+    ) -> Result<(), ClusterError> {
+        let body = serde_json::to_vec(change).map_err(ClusterError::Serialize)?;
+        self.request(node, Method::PUT, "api-key", body.into(), QUERY_TIMEOUT)
+            .await
+            .map(drop)
     }
 
     pub(super) async fn put_node_limits(

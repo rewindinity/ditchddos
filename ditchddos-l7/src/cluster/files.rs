@@ -12,6 +12,7 @@ use tracing::warn;
 
 const MAX_CIDR_BYTES: usize = 64 * 1024 * 1024;
 const MAX_BANS_BYTES: usize = 64 * 1024 * 1024;
+const MAX_CERT_BYTES: usize = 256 * 1024;
 const MAX_NAME_COMPONENT_BYTES: usize = 128;
 const MAX_TEMPLATE_DEPTH: usize = 4;
 
@@ -25,16 +26,19 @@ pub enum FileKind {
     Template,
     /// `state/bans.json`, the manual bans.
     Bans,
+    /// Custom certificates and keys in `certs/custom/`, for domains with `sync_to_workers`.
+    Certificate,
 }
 
 impl FileKind {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Geoip,
         Self::Malicious,
         Self::Uptime,
         Self::Proxies,
         Self::Template,
         Self::Bans,
+        Self::Certificate,
     ];
 
     #[must_use]
@@ -46,6 +50,7 @@ impl FileKind {
             Self::Proxies => "proxies",
             Self::Template => "template",
             Self::Bans => "bans",
+            Self::Certificate => "certificate",
         }
     }
 
@@ -60,6 +65,7 @@ impl FileKind {
             Self::Geoip | Self::Malicious | Self::Uptime | Self::Proxies => MAX_CIDR_BYTES,
             Self::Template => MAX_TEMPLATE_BYTES as usize,
             Self::Bans => MAX_BANS_BYTES,
+            Self::Certificate => MAX_CERT_BYTES,
         }
     }
 
@@ -71,6 +77,7 @@ impl FileKind {
             Self::Proxies => layout.ipsets_proxies_dir(),
             Self::Template => layout.templates_errors_dir(),
             Self::Bans => layout.state_dir(),
+            Self::Certificate => layout.certs_custom_dir(),
         }
     }
 
@@ -96,6 +103,10 @@ impl FileKind {
             Self::Geoip | Self::Malicious | Self::Uptime | Self::Proxies => (1, has_suffix("cidr")),
             Self::Template => (MAX_TEMPLATE_DEPTH, has_suffix("html") || has_suffix("htm")),
             Self::Bans => return name == BANS_FILE,
+            Self::Certificate => (
+                1,
+                has_suffix("pem") || has_suffix("key") || has_suffix("crt"),
+            ),
         };
         suffix_matches && name.split('/').count() <= depth && name.split('/').all(component_is_safe)
     }
@@ -106,6 +117,7 @@ impl FileKind {
         match self {
             Self::Template => true,
             Self::Bans => parse_ban_list(bytes).is_ok(),
+            Self::Certificate => bytes.windows(11).any(|window| window == b"-----BEGIN "),
             Self::Geoip | Self::Malicious | Self::Uptime | Self::Proxies => {
                 let parsed = parse_cidr_list(&String::from_utf8_lossy(bytes));
                 parsed.first_invalid.is_none() || !parsed.networks.is_empty()
@@ -223,7 +235,7 @@ impl SyncedFiles {
             });
         }
 
-        let written = if kind == FileKind::Bans {
+        let written = if matches!(kind, FileKind::Bans | FileKind::Certificate) {
             atomic_write_private(&path, bytes)
         } else {
             atomic_write(&path, bytes)

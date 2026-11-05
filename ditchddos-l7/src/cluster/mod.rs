@@ -81,6 +81,13 @@ pub enum ClusterError {
     EmptyConfigRefused { domains: usize },
 }
 
+/// Whether the panel could reach a worker at this URL.
+pub(crate) fn check_node_url(url: &str) -> Result<(), String> {
+    client::NodeAddress::parse(url)
+        .map(drop)
+        .map_err(|err| err.to_string())
+}
+
 /// What a node would refuse at startup in its cluster role, short of binding the port.
 pub(crate) fn check_cluster_config(
     config: &crate::config::DitchConfig,

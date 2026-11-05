@@ -15,7 +15,7 @@ use crate::error_pages::ErrorPages;
 use crate::ipset::IpSetManager;
 use crate::notify::{AttackDetector, DetectorService};
 use crate::optimization::ResponseCache;
-use crate::proxy::ReverseProxy;
+use crate::proxy::{ReverseProxy, UpstreamHealth};
 use crate::telemetry::{Telemetry, TelemetryService};
 use crate::tls::{AcmeChallengeStore, AcmeManager, CertRegistry, TlsError, TlsPolicyMatrix};
 use crate::waf::{BanSink, NoopBanSink, WafConfigError, WafEngine};
@@ -295,6 +295,7 @@ impl L7ServerBuilder {
             .unwrap_or_else(|| ResponseCache::new(initial_cache_max_bytes));
         let telemetry = self.telemetry.unwrap_or_default();
         let detector = AttackDetector::new(self.ip_sets.clone());
+        let mut upstreams = UpstreamHealth::default();
         let (handler, telemetry): (Arc<dyn RequestHandler>, _) = match self.custom_handler {
             // Only the default handler records anything.
             Some(custom) => (custom, Telemetry::default()),
@@ -303,6 +304,7 @@ impl L7ServerBuilder {
                 error_pages.reload(self.config_engine.snapshot()).await;
 
                 let proxy = self.reverse_proxy.unwrap_or_default();
+                upstreams = proxy.upstream_health();
                 let default_handler =
                     DefaultL7Handler::with_proxy_and_cache(proxy, response_cache.clone())
                         .with_waf(self.waf_engine.unwrap_or_default())
@@ -405,6 +407,7 @@ impl L7ServerBuilder {
             telemetry_service,
             detector,
             detector_service,
+            upstreams,
         })
     }
 }
@@ -426,6 +429,7 @@ pub struct L7Server {
     telemetry_service: Option<TelemetryService>,
     detector: AttackDetector,
     detector_service: DetectorService,
+    upstreams: UpstreamHealth,
 }
 
 impl L7Server {
@@ -471,6 +475,11 @@ impl L7Server {
     #[must_use]
     pub const fn response_cache(&self) -> &ResponseCache {
         &self.response_cache
+    }
+
+    #[must_use]
+    pub const fn upstream_health(&self) -> &UpstreamHealth {
+        &self.upstreams
     }
 
     #[must_use]

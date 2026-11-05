@@ -43,7 +43,7 @@ pub use pool::{
     UpstreamTls as BackendTls,
 };
 use upstream::Upstreams;
-pub use upstream::validate_upstream;
+pub use upstream::{BackendState, DomainUpstreams, UpstreamHealth, validate_upstream};
 pub use websocket::{
     ClientWsFrameInspector as WsFrameInspector, WsConnectionGuard as ActiveWsGuard,
     WsConnectionTracker as ActiveWsTracker, WsFrameViolation as WebSocketFrameViolation,
@@ -170,6 +170,13 @@ pub struct ReverseProxy {
     pool: UpstreamPool,
     ws_tracker: WsConnectionTracker,
     upstreams: Arc<Upstreams>,
+}
+
+impl ReverseProxy {
+    #[must_use]
+    pub fn upstream_health(&self) -> UpstreamHealth {
+        UpstreamHealth(Arc::clone(&self.upstreams))
+    }
 }
 
 impl std::fmt::Debug for ReverseProxy {

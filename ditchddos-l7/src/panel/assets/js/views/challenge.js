@@ -1,6 +1,7 @@
 import { api } from "../api.js";
 import { clear, el } from "../dom.js";
 import {
+  CHALLENGE_TYPES,
   editor,
   empty,
   field,
@@ -15,14 +16,7 @@ import {
 } from "../ui.js";
 import { addDomainLink, domainPicker } from "./picker.js";
 
-const TYPES = [
-  ["js_pow", "Invisible proof of work"],
-  ["total_basic", "I'm not a robot"],
-  ["math", "Math problem"],
-  ["color", "Pick a color"],
-  ["balloons", "Pop the balloons"],
-  ["turnstile", "Cloudflare Turnstile"],
-];
+const TYPES = CHALLENGE_TYPES;
 
 export async function render(root, [name]) {
   let domains;

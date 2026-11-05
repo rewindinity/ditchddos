@@ -389,6 +389,7 @@ mod tests {
             domain.tls = TlsCertConfig::Custom {
                 cert_path: "nope.pem".into(),
                 key_path: "nope.key".into(),
+                sync_to_workers: false,
             };
         });
         let mut public_panel = with_domain(|_| {});

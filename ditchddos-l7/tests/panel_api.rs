@@ -186,7 +186,11 @@ impl Harness {
     }
 
     async fn login(&self) -> Call {
-        let body = json!({ "username": "admin", "password": self.password })
+        self.login_with(&self.password.clone()).await
+    }
+
+    async fn login_with(&self, password: &str) -> Call {
+        let body = json!({ "username": "admin", "password": password })
             .to_string()
             .into_bytes();
         let reply = self
@@ -1862,4 +1866,539 @@ async fn certificates_report_their_renewal_state_and_renew_on_request() {
         .await;
     assert_eq!(unknown.status, StatusCode::NOT_FOUND);
     harness.shutdown().await;
+}
+
+async fn activity_has(harness: &Harness, call: &Call, wanted: impl Fn(&Value) -> bool) -> Value {
+    for _ in 0..200 {
+        let entries = harness.get("/api/activity", call).await.json()["entries"].clone();
+        if let Some(entry) = entries
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|entry| wanted(entry))
+        {
+            return entry.clone();
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let entries = harness.get("/api/activity", call).await;
+    panic!(
+        "no matching activity entry in {}: {}",
+        entries.status,
+        String::from_utf8_lossy(&entries.body)
+    );
+}
+
+#[tokio::test]
+async fn new_routes_need_a_session_too() {
+    let harness = start(|_| {}).await;
+    for (method, path) in [
+        (Method::GET, "/api/upstreams"),
+        (Method::POST, "/api/edge/check"),
+        (Method::PUT, "/api/settings/ja4"),
+        (Method::GET, "/api/settings/node"),
+        (Method::PUT, "/api/settings/listeners"),
+        (Method::PUT, "/api/settings/cluster"),
+        (Method::POST, "/api/settings/cluster/rotate-key"),
+        (Method::GET, "/api/tls"),
+        (Method::PUT, "/api/domains/a.example/tls"),
+        (Method::GET, "/api/account/sessions"),
+        (Method::POST, "/api/account/sessions/end-all"),
+        (Method::GET, "/api/activity"),
+        (Method::GET, "/api/backup/config"),
+        (Method::GET, "/api/backup/archive"),
+        (Method::POST, "/api/backup/preview"),
+        (Method::POST, "/api/backup/apply"),
+    ] {
+        let reply = harness
+            .send(method.clone(), path, Vec::new(), &Call::default())
+            .await;
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{method} {path}");
+    }
+}
+
+#[tokio::test]
+async fn the_edge_check_reports_every_error_and_previews_a_preflight() {
+    let harness = start(|_| {}).await;
+    let call = harness.login().await;
+    let mut domain = new_domain("api.example.com")["domain"].clone();
+    domain["cors"] = json!({ "mode": "edge", "allowed_origins": ["https://app.example.com"] });
+    domain["headers"] = json!({ "response": [
+        { "op": "set", "name": "X-A", "value": "{nope}" },
+        { "op": "set", "name": "X-B", "value": "{ray_id}" },
+    ]});
+
+    let report = harness
+        .post_json(
+            Method::POST,
+            "/api/edge/check",
+            &json!({ "domain": domain, "preview": { "origin": "https://app.example.com", "method": "PUT" } }),
+            &call,
+        )
+        .await
+        .json();
+
+    assert_eq!(report["errors"].as_array().map(Vec::len), Some(1));
+    assert!(
+        report["errors"][0]
+            .as_str()
+            .expect("error")
+            .starts_with("headers.response[0]")
+    );
+    assert_eq!(report["preview"]["outcome"], "allowed");
+    assert_eq!(report["preview"]["status"], 204);
+}
+
+#[tokio::test]
+async fn ja4_lists_are_checked_and_the_shared_one_saved() {
+    let harness = start(|_| {}).await;
+    let call = harness.login().await;
+
+    let bad = harness
+        .post_json(
+            Method::PUT,
+            "/api/settings/ja4",
+            &json!({ "fingerprints": ["curl"] }),
+            &call,
+        )
+        .await;
+    assert_eq!(bad.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let good = harness
+        .post_json(
+            Method::PUT,
+            "/api/settings/ja4",
+            &json!({ "fingerprints": [" T13D1516H2_8DAAF6152771_E5627EFA2AB1 "] }),
+            &call,
+        )
+        .await;
+    assert_eq!(good.status, StatusCode::OK, "{:?}", good.body);
+    assert_eq!(
+        harness.engine.load().ja4_tool_fingerprints,
+        ["t13d1516h2_8daaf6152771_e5627efa2ab1"]
+    );
+
+    let created = with_domain(&harness, &call, "a.example").await;
+    let mut domain = created["domain"].clone();
+    domain["waf"]["anti_bot"]["ja4_tool_fingerprints"] = json!(["not a fingerprint"]);
+    let refused = harness
+        .post_json(
+            Method::PUT,
+            "/api/domains/a.example",
+            &json!({ "domain": domain, "revision": created["revision"] }),
+            &call,
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
+async fn node_settings_save_section_by_section_and_say_what_needs_a_restart() {
+    let harness = start(|_| {}).await;
+    let call = harness.login().await;
+    with_domain(&harness, &call, "a.example").await;
+    let settings = harness.get("/api/settings/node", &call).await.json();
+    assert_eq!(settings["node_id"], "edge-1");
+    assert_eq!(settings["restart_required"], json!([]));
+    assert_eq!(settings["cluster"]["api_key_set"], false);
+
+    let cache = harness
+        .post_json(
+            Method::PUT,
+            "/api/settings/cache",
+            &json!({ "global_cache_max_bytes": 1_048_576, "gzip_min_bytes": 2048 }),
+            &call,
+        )
+        .await;
+    assert_eq!(cache.status, StatusCode::OK, "{:?}", cache.body);
+    let config = harness.engine.load();
+    assert_eq!(config.global_cache_max_bytes, 1_048_576);
+    assert_eq!(config.domains[0].optimization.gzip_min_bytes, 2048);
+
+    let email = harness
+        .post_json(
+            Method::PUT,
+            "/api/settings/acme",
+            &json!({ "contact_email": "nope", "staging": true, "auto_renew": false, "renew_before_days": 10 }),
+            &call,
+        )
+        .await;
+    assert_eq!(email.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let acme = harness
+        .post_json(
+            Method::PUT,
+            "/api/settings/acme",
+            &json!({ "contact_email": "ops@example.com", "staging": true, "auto_renew": false, "renew_before_days": 10 }),
+            &call,
+        )
+        .await;
+    assert_eq!(acme.status, StatusCode::OK);
+    assert!(harness.engine.load().listeners.acme_staging);
+    assert!(!harness.engine.load().acme.auto_renew);
+
+    let mut listeners = settings["listeners"].clone();
+    listeners["https_bind"] = json!("127.0.0.1:0");
+    listeners["panel_bind"] = json!("127.0.0.1:1");
+    listeners["max_connections_per_ip"] = json!(7);
+    let saved = harness
+        .post_json(Method::PUT, "/api/settings/listeners", &listeners, &call)
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{:?}", saved.body);
+    let saved = saved.json();
+    assert_eq!(saved["listeners"]["max_connections_per_ip"], 7);
+    assert_eq!(
+        saved["listeners"]["panel_bind"], "127.0.0.1:0",
+        "the panel section owns it"
+    );
+    assert_eq!(saved["restart_required"], json!(["listeners.https_bind"]));
+
+    let short_session = harness
+        .post_json(
+            Method::PUT,
+            "/api/settings/panel",
+            &json!({ "panel_bind": "127.0.0.1:0", "host": null, "tls": null, "session_ttl_secs": 10 }),
+            &call,
+        )
+        .await;
+    assert_eq!(short_session.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let bad_worker = harness
+        .post_json(
+            Method::PUT,
+            "/api/settings/cluster",
+            &json!({ "worker_nodes": ["ftp://10.0.0.2"], "api_bind": "127.0.0.1:9443", "sync_interval_secs": 30, "tls": null }),
+            &call,
+        )
+        .await;
+    assert_eq!(bad_worker.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let token = harness
+        .post_json(
+            Method::PUT,
+            "/api/settings/observability",
+            &json!({ "metrics_enabled": false, "metrics_bind": "127.0.0.1:9100", "metrics_tls": null, "metrics_bearer_token": "short", "logging": { "format": "json" } }),
+            &call,
+        )
+        .await;
+    assert_eq!(token.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let generated = harness
+        .send(
+            Method::POST,
+            "/api/settings/cluster/rotate-key",
+            Vec::new(),
+            &call,
+        )
+        .await
+        .json();
+    assert_eq!(generated["switched"], true);
+    assert_eq!(
+        harness
+            .engine
+            .load()
+            .cluster
+            .api_key
+            .as_ref()
+            .map(String::len),
+        Some(64)
+    );
+    let shown = harness.get("/api/settings/node", &call).await;
+    assert!(
+        !String::from_utf8_lossy(&shown.body).contains(
+            harness
+                .engine
+                .load()
+                .cluster
+                .api_key
+                .as_deref()
+                .expect("key")
+        )
+    );
+}
+
+#[tokio::test]
+async fn certificate_policies_are_set_per_domain() {
+    let harness = start(|_| {}).await;
+    let call = harness.login().await;
+    with_domain(&harness, &call, "a.example").await;
+
+    let overview = harness.get("/api/tls", &call).await.json();
+    assert_eq!(overview["domains"][0]["source"], "acme");
+    assert_eq!(overview["panel"]["mode"], "plaintext");
+
+    let off = harness
+        .post_json(
+            Method::PUT,
+            "/api/domains/a.example/tls",
+            &json!({ "auto_renew": false }),
+            &call,
+        )
+        .await;
+    assert_eq!(off.status, StatusCode::OK, "{:?}", off.body);
+    assert_eq!(off.json()["domains"][0]["auto_renew"], false);
+    let sync = harness
+        .post_json(
+            Method::PUT,
+            "/api/domains/a.example/tls",
+            &json!({ "sync_to_workers": true }),
+            &call,
+        )
+        .await;
+    assert_eq!(sync.status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
+async fn sessions_are_listed_and_can_be_ended_one_by_one_or_all_at_once() {
+    let harness = start(|_| {}).await;
+    let first = harness.login().await;
+    let second = harness.login().await;
+
+    let listed = harness.get("/api/account/sessions", &first).await.json();
+    let sessions = listed["sessions"].as_array().expect("sessions").clone();
+    assert_eq!(sessions.len(), 2);
+    assert_eq!(
+        sessions
+            .iter()
+            .filter(|session| session["current"] == true)
+            .count(),
+        1
+    );
+    assert_eq!(sessions[0]["address"], "127.0.0.1");
+    let other = sessions
+        .iter()
+        .find(|session| session["current"] == false)
+        .expect("other");
+
+    let ended = harness
+        .send(
+            Method::DELETE,
+            &format!(
+                "/api/account/sessions/{}",
+                other["id"].as_str().expect("id")
+            ),
+            Vec::new(),
+            &first,
+        )
+        .await;
+    assert_eq!(ended.status, StatusCode::OK);
+    assert_eq!(
+        harness.get("/api/session", &second).await.json()["signed_in"],
+        false
+    );
+
+    harness
+        .send(
+            Method::POST,
+            "/api/account/sessions/end-all",
+            Vec::new(),
+            &first,
+        )
+        .await;
+    assert_eq!(
+        harness.get("/api/account/sessions", &first).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn the_activity_log_records_who_changed_what_without_secrets() {
+    let harness = start(|_| {}).await;
+    let wrong = harness
+        .post_json(
+            Method::POST,
+            "/api/login",
+            &json!({ "username": "admin", "password": "wrong" }),
+            &Call::default(),
+        )
+        .await;
+    assert_eq!(wrong.status, StatusCode::UNAUTHORIZED);
+    let call = harness.login().await;
+    with_domain(&harness, &call, "a.example").await;
+    add_ban(
+        &harness,
+        &call,
+        json!({ "target": "198.51.100.4", "note": "seen" }),
+    )
+    .await;
+    harness
+        .post_json(
+            Method::POST,
+            "/api/password",
+            &json!({ "current": harness.password, "new": "an even longer password" }),
+            &call,
+        )
+        .await;
+
+    let failed = activity_has(
+        &harness,
+        &Call {
+            ..harness.login_with("an even longer password").await
+        },
+        |entry| entry["kind"] == "sign_in_failed",
+    )
+    .await;
+    assert_eq!(failed["actor"], "127.0.0.1");
+    let call = harness.login_with("an even longer password").await;
+    let domain = activity_has(&harness, &call, |entry| {
+        entry["kind"] == "config"
+            && entry["summary"]
+                .as_str()
+                .is_some_and(|summary| summary.contains("domains[a.example]"))
+    })
+    .await;
+    assert_eq!(domain["actor"], "127.0.0.1");
+    let ban = activity_has(&harness, &call, |entry| entry["kind"] == "ban").await;
+    assert_eq!(ban["summary"], "Banned 198.51.100.4");
+    let password = activity_has(&harness, &call, |entry| {
+        entry["changes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|change| change["path"] == "panel.password_hash")
+    })
+    .await;
+    let hash = harness
+        .engine
+        .load()
+        .panel
+        .password_hash
+        .clone()
+        .expect("hash");
+    assert!(!password.to_string().contains(&hash));
+    assert!(!password.to_string().contains("pbkdf2"));
+}
+
+#[tokio::test]
+async fn a_backup_exports_without_secrets_and_imports_with_a_preview() {
+    let harness = start(|config| {
+        config.cluster.api_key = Some("k".repeat(40));
+    })
+    .await;
+    let call = harness.login().await;
+    with_domain(&harness, &call, "a.example").await;
+    fs::write(
+        harness.layout.ipsets_geoip_dir().join("PL.cidr"),
+        "192.0.2.0/24\n",
+    )
+    .expect("set");
+
+    let export = harness.get("/api/backup/config", &call).await;
+    assert_eq!(export.status, StatusCode::OK);
+    assert!(
+        export.headers[http::header::CONTENT_DISPOSITION]
+            .to_str()
+            .expect("header")
+            .contains("ditchddos-config.json")
+    );
+    let text = String::from_utf8_lossy(&export.body).into_owned();
+    assert!(!text.contains(&"k".repeat(40)));
+    assert!(
+        !text.contains(
+            harness
+                .engine
+                .load()
+                .panel
+                .password_hash
+                .as_deref()
+                .expect("hash")
+        )
+    );
+    assert!(text.contains("<redacted>"));
+
+    let mut changed: Value = serde_json::from_str(&text).expect("json");
+    changed["domains"][0]["mode"]["backend_url"] = json!("http://10.0.0.9:8080");
+    let body = changed.to_string().into_bytes();
+    let preview = harness
+        .send(
+            Method::POST,
+            "/api/backup/preview?keep_node=true",
+            body.clone(),
+            &call,
+        )
+        .await;
+    assert_eq!(preview.status, StatusCode::OK, "{:?}", preview.body);
+    let preview = preview.json();
+    assert_eq!(
+        preview["changes"][0]["path"],
+        "domains[a.example].mode.backend_url"
+    );
+    assert_eq!(preview["redacted_secrets_kept"], true);
+    assert_eq!(
+        harness.engine.load().domains[0].mode,
+        ditchddos_l7::config::DomainMode::proxy("http://127.0.0.1:8080"),
+        "nothing applied yet"
+    );
+
+    let applied = harness
+        .send(
+            Method::POST,
+            "/api/backup/apply?keep_node=true",
+            body,
+            &call,
+        )
+        .await;
+    assert_eq!(applied.status, StatusCode::OK, "{:?}", applied.body);
+    let config = harness.engine.load();
+    assert_eq!(
+        config.domains[0].mode,
+        ditchddos_l7::config::DomainMode::proxy("http://10.0.0.9:8080")
+    );
+    assert_eq!(
+        config.cluster.api_key.as_deref(),
+        Some("k".repeat(40).as_str()),
+        "secrets kept"
+    );
+
+    let archive = harness.get("/api/backup/archive", &call).await;
+    assert_eq!(&archive.body[..2], &[0x1f, 0x8b]);
+    fs::remove_file(harness.layout.ipsets_geoip_dir().join("PL.cidr")).expect("remove");
+    let from_archive = harness
+        .send(
+            Method::POST,
+            "/api/backup/preview",
+            archive.body.to_vec(),
+            &call,
+        )
+        .await
+        .json();
+    let files = from_archive["files"].as_array().expect("files");
+    assert!(files.contains(&json!({ "kind": "geoip", "name": "PL.cidr", "status": "new" })));
+    assert!(
+        files
+            .iter()
+            .filter(|file| file["kind"] == "template")
+            .all(|file| file["status"] == "same")
+    );
+    let restored = harness
+        .send(
+            Method::POST,
+            "/api/backup/apply",
+            archive.body.to_vec(),
+            &call,
+        )
+        .await;
+    assert_eq!(restored.status, StatusCode::OK, "{:?}", restored.body);
+    assert!(harness.layout.ipsets_geoip_dir().join("PL.cidr").exists());
+
+    let broken = harness
+        .send(
+            Method::POST,
+            "/api/backup/preview",
+            b"{\"domains\": 3}".to_vec(),
+            &call,
+        )
+        .await;
+    assert_eq!(broken.status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
+async fn upstream_health_lists_this_node() {
+    let harness = start(|_| {}).await;
+    let call = harness.login().await;
+
+    let nodes = harness.get("/api/upstreams", &call).await.json();
+
+    assert_eq!(
+        nodes,
+        json!([{ "node": "edge-1", "domains": [], "error": null }])
+    );
 }

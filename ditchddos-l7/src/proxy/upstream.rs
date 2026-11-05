@@ -4,6 +4,7 @@ use crate::config::{Balancing, DomainLimits, ProxyConfig};
 use crate::uptime::{BackendHealth, HealthTracker};
 use crate::waf::rate_bucket;
 use dashmap::DashMap;
+use serde::{Deserialize, Serialize};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -244,6 +245,86 @@ impl Drop for ActiveRequest {
         self.group.members[self.index]
             .active
             .fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackendState {
+    pub url: String,
+    pub weight: u32,
+    pub backup: bool,
+    pub up: bool,
+    pub active_requests: usize,
+    /// Passive checks took it out for this much longer.
+    pub cooling_down_secs: Option<u64>,
+    /// `None` until a health probe ran, or when its result is too old to count.
+    pub probe_healthy: Option<bool>,
+    pub probed_secs_ago: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DomainUpstreams {
+    pub domain: String,
+    pub backends: Vec<BackendState>,
+}
+
+impl Group {
+    fn snapshot(&self, domain: &str) -> DomainUpstreams {
+        let now = self.now_ms();
+        let stale_after = self
+            .config
+            .health_interval_secs
+            .saturating_mul(1000 * STALE_PROBE_INTERVALS);
+        let backends = self
+            .members
+            .iter()
+            .map(|member| {
+                let down_until = member.down_until_ms.load(Ordering::Acquire);
+                let probed_at = member.probed_at_ms.load(Ordering::Acquire);
+                let fresh = probed_at != 0 && now.saturating_sub(probed_at) <= stale_after;
+                BackendState {
+                    url: member.url.clone(),
+                    weight: member.weight,
+                    backup: member.backup,
+                    up: self.is_up(member, now),
+                    active_requests: member.active.load(Ordering::Acquire),
+                    cooling_down_secs: (down_until > now)
+                        .then(|| (down_until - now).div_ceil(1000)),
+                    probe_healthy: (self.config.health_path.is_some() && fresh)
+                        .then(|| !member.probe_failing.load(Ordering::Acquire)),
+                    probed_secs_ago: (probed_at != 0).then(|| now.saturating_sub(probed_at) / 1000),
+                }
+            })
+            .collect();
+        DomainUpstreams {
+            domain: domain.to_owned(),
+            backends,
+        }
+    }
+}
+
+/// What the proxy knows about its backends. A domain shows up once it has had traffic, because
+/// groups are built on first use.
+#[derive(Clone, Default)]
+pub struct UpstreamHealth(pub(crate) Arc<Upstreams>);
+
+impl std::fmt::Debug for UpstreamHealth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpstreamHealth").finish_non_exhaustive()
+    }
+}
+
+impl UpstreamHealth {
+    #[must_use]
+    pub fn snapshot(&self) -> Vec<DomainUpstreams> {
+        let mut domains: Vec<DomainUpstreams> = self
+            .0
+            .groups
+            .iter()
+            .map(|entry| entry.value().snapshot(entry.key()))
+            .collect();
+        domains.sort_by(|a, b| a.domain.cmp(&b.domain));
+        domains
     }
 }
 

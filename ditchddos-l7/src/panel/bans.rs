@@ -1,4 +1,5 @@
 use super::Panel;
+use super::activity::{ActivityKind, Change};
 use crate::bans::{
     BanScope, BanTarget, EditError, MAX_NOTE_CHARS, ManualBan, ProtectedNetworks, is_too_broad,
     local_addresses,
@@ -67,6 +68,26 @@ fn check_note(note: &str) -> Result<(), Refusal> {
         )));
     }
     Ok(())
+}
+
+fn ban_details(ban: &ManualBan) -> Vec<Change> {
+    let field = |path: &str, after: String| Change {
+        path: path.to_owned(),
+        before: None,
+        after: Some(after),
+    };
+    vec![
+        field(
+            "expires_at",
+            ban.expires_at
+                .map_or_else(|| "permanent".to_owned(), |at| at.to_string()),
+        ),
+        field(
+            "scope",
+            serde_json::to_string(&ban.scope).unwrap_or_default(),
+        ),
+        field("note", ban.note.clone()),
+    ]
 }
 
 fn parse_target(raw: &str) -> Result<BanTarget, Refusal> {
@@ -196,6 +217,11 @@ impl Panel {
             })
             .await?;
         self.context.manager.request_sync();
+        self.activity.record(
+            ActivityKind::Ban,
+            format!("Banned {}", view.ban.target),
+            ban_details(&view.ban),
+        );
         Ok(view)
     }
 
@@ -229,6 +255,11 @@ impl Panel {
             })
             .await?;
         self.context.manager.request_sync();
+        self.activity.record(
+            ActivityKind::Ban,
+            format!("Changed the ban of {}", view.ban.target),
+            ban_details(&view.ban),
+        );
         Ok(view)
     }
 
@@ -245,6 +276,11 @@ impl Panel {
             .await?;
         if listed {
             self.context.manager.sync_now().await;
+            self.activity.record(
+                ActivityKind::Unban,
+                format!("Lifted the manual ban of {target}"),
+                Vec::new(),
+            );
         }
 
         match target {
@@ -267,6 +303,11 @@ impl Panel {
             .edit_bans(|bans, _| Ok(std::mem::take(bans).len()))
             .await?;
         self.context.manager.sync_now().await;
+        self.activity.record(
+            ActivityKind::Flush,
+            format!("Emptied the list of {listed} manual bans"),
+            Vec::new(),
+        );
         let mut flushed = self.flush(BanPreset::Manual).await;
         flushed["listed"] = json!(listed);
         Ok(flushed)

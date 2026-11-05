@@ -1,0 +1,211 @@
+use crate::config::{DitchConfig, normalize_domain};
+use serde_json::Value;
+
+pub(super) const REDACTED: &str = "<redacted>";
+
+const SECRET_PATHS: [&[&str]; 8] = [
+    &["server_secret_key"],
+    &["database_config_url"],
+    &["telemetry", "postgres_url"],
+    &["panel", "password_hash"],
+    &["panel", "totp_secret"],
+    &["panel", "totp_recovery_codes"],
+    &["cluster", "api_key"],
+    &["metrics", "bearer_token"],
+];
+
+fn redact_at(value: &mut Value, path: &[&str], marker: &dyn Fn(&Value) -> String) {
+    let Some((last, parents)) = path.split_last() else {
+        return;
+    };
+    let mut cursor = value;
+    for key in parents {
+        match cursor.get_mut(*key) {
+            Some(next) => cursor = next,
+            None => return,
+        }
+    }
+    if let Some(secret) = cursor.get_mut(*last) {
+        let empty = secret.is_null()
+            || secret.as_str().is_some_and(str::is_empty)
+            || secret.as_array().is_some_and(Vec::is_empty);
+        if !empty {
+            let marker = Value::String(marker(secret));
+            *secret = if secret.is_array() {
+                Value::Array(vec![marker])
+            } else {
+                marker
+            };
+        }
+    }
+}
+
+/// Replaces every credential in a serialized configuration, leaving absent ones absent so that a
+/// redacted export still says which were set.
+pub(super) fn redact(value: &mut Value) {
+    redact_with(value, &|_| REDACTED.to_owned());
+}
+
+/// For diffs: two values of one secret differ in their marker, which says nothing about either.
+pub(super) fn redact_for_diff(value: &mut Value) {
+    redact_with(value, &|secret| {
+        let digest = crate::cluster::sha256_hex(secret.to_string().as_bytes());
+        format!("{REDACTED}{}", &digest[..12])
+    });
+}
+
+fn redact_with(value: &mut Value, marker: &dyn Fn(&Value) -> String) {
+    for path in SECRET_PATHS {
+        redact_at(value, path, marker);
+    }
+    for hook in value
+        .pointer_mut("/notifications/discord")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        redact_at(hook, &["webhook_url"], marker);
+    }
+    for domain in value
+        .get_mut("domains")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        redact_at(domain, &["challenge", "turnstile_secret_key"], marker);
+    }
+}
+
+fn is_redacted(value: Option<&str>) -> bool {
+    value == Some(REDACTED)
+}
+
+/// Puts back what a redacted export left out, from the configuration in force. A secret with no
+/// counterpart here is dropped, since `<redacted>` is no usable value.
+pub(super) fn restore(imported: &mut DitchConfig, current: &DitchConfig) {
+    let keep = |slot: &mut Option<String>, from: &Option<String>| {
+        if is_redacted(slot.as_deref()) {
+            slot.clone_from(from);
+        }
+    };
+    if imported.server_secret_key == REDACTED {
+        imported
+            .server_secret_key
+            .clone_from(&current.server_secret_key);
+    }
+    keep(
+        &mut imported.database_config_url,
+        &current.database_config_url,
+    );
+    keep(
+        &mut imported.telemetry.postgres_url,
+        &current.telemetry.postgres_url,
+    );
+    keep(
+        &mut imported.panel.password_hash,
+        &current.panel.password_hash,
+    );
+    keep(&mut imported.panel.totp_secret, &current.panel.totp_secret);
+    keep(&mut imported.cluster.api_key, &current.cluster.api_key);
+    keep(
+        &mut imported.metrics.bearer_token,
+        &current.metrics.bearer_token,
+    );
+    if imported.panel.totp_recovery_codes == [REDACTED] {
+        imported
+            .panel
+            .totp_recovery_codes
+            .clone_from(&current.panel.totp_recovery_codes);
+    }
+
+    for hook in &mut imported.notifications.discord {
+        if hook.webhook_url == REDACTED {
+            hook.webhook_url = current
+                .notifications
+                .discord
+                .iter()
+                .find(|old| old.name == hook.name)
+                .map(|old| old.webhook_url.clone())
+                .unwrap_or_default();
+        }
+    }
+    for domain in &mut imported.domains {
+        let secret = &mut domain.challenge.turnstile_secret_key;
+        if is_redacted(secret.as_deref()) {
+            let name = normalize_domain(&domain.domain);
+            *secret = current
+                .domains
+                .iter()
+                .find(|old| normalize_domain(&old.domain) == name)
+                .and_then(|old| old.challenge.turnstile_secret_key.clone());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::DiscordWebhookConfig;
+
+    fn with_secrets() -> DitchConfig {
+        let mut config = DitchConfig {
+            server_secret_key: "s".repeat(40),
+            database_config_url: Some("postgres://u:p@db/x".to_string()),
+            ..DitchConfig::default()
+        };
+        config.panel.password_hash = Some("pbkdf2-secret-digest".to_string());
+        config.panel.totp_recovery_codes = vec!["code".to_string()];
+        config.cluster.api_key = Some("k".repeat(40));
+        config.notifications.discord = vec![DiscordWebhookConfig {
+            name: "ops".to_string(),
+            webhook_url: "https://discord.com/api/webhooks/1/secret".to_string(),
+            events: Vec::new(),
+            domains: Vec::new(),
+            mention_role_id: None,
+        }];
+        config.domains = vec![
+            serde_json::from_value(serde_json::json!({
+                "domain": "a.example",
+                "mode": { "type": "proxy", "backend_url": "http://127.0.0.1:1" },
+                "challenge": { "turnstile_secret_key": "turnstile-secret" },
+            }))
+            .expect("domain"),
+        ];
+        config
+    }
+
+    #[test]
+    fn no_credential_survives_redaction_and_unset_ones_stay_unset() {
+        let config = with_secrets();
+        let mut value = serde_json::to_value(&config).expect("json");
+
+        redact(&mut value);
+        let text = value.to_string();
+
+        for secret in [
+            "postgres://u:p@db/x",
+            "pbkdf2-secret-digest",
+            "\"code\"",
+            "kkkkkkkk",
+            "webhooks/1/secret",
+            "turnstile-secret",
+            "ssssssss",
+        ] {
+            assert!(!text.contains(secret), "{secret} leaked");
+        }
+        assert_eq!(value["panel"]["totp_secret"], Value::Null);
+        assert_eq!(value["metrics"]["bearer_token"], Value::Null);
+    }
+
+    #[test]
+    fn a_redacted_export_restores_into_the_same_secrets() {
+        let config = with_secrets();
+        let mut value = serde_json::to_value(&config).expect("json");
+        redact(&mut value);
+        let mut imported: DitchConfig = serde_json::from_value(value).expect("parse");
+
+        restore(&mut imported, &config);
+
+        assert_eq!(imported, config);
+    }
+}

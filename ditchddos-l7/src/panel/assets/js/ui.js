@@ -312,8 +312,25 @@ const ACTIONS = [
 export const actionName = (value) =>
   ACTIONS.find(([action]) => action === value)?.[1] ?? value;
 
-// Edits a rule action, plus its ban length when the action bans.
-export function actionControl(rule, onChange, label, { defaultBanSecs } = {}) {
+export const CHALLENGE_TYPES = [
+  ["js_pow", "Invisible proof of work"],
+  ["total_basic", "I'm not a robot"],
+  ["math", "Math problem"],
+  ["color", "Pick a color"],
+  ["balloons", "Pop the balloons"],
+  ["turnstile", "Cloudflare Turnstile"],
+];
+
+// A rule's challenge type, where "" means the domain's own.
+export function challengeSelect(value, onChange, label) {
+  return select(value ?? "", [["", "Domain's challenge"], ...CHALLENGE_TYPES], onChange, {
+    "aria-label": `${label}: challenge type`,
+    title: "The challenge this rule serves. A cookie for an easier one does not pass it.",
+  });
+}
+
+// Edits a rule action, plus its ban length when it bans or its challenge type when it challenges.
+export function actionControl(rule, onChange, label, { defaultBanSecs, actions = ACTIONS } = {}) {
   const current = actionOf(rule);
   const seconds = el("input.input.input-number", {
     type: "number",
@@ -325,25 +342,36 @@ export function actionControl(rule, onChange, label, { defaultBanSecs } = {}) {
     hidden: current.action !== "full-drop",
     oninput: emit,
   });
-  const choice = select(current.action, ACTIONS, () => {
+  let challenge = current.challenge ?? "";
+  const kind = challengeSelect(challenge, (value) => {
+    challenge = value;
+    emit();
+  }, label);
+  kind.hidden = current.action !== "challenge";
+  const choice = select(current.action, actions, () => {
     seconds.hidden = choice.value !== "full-drop";
+    kind.hidden = choice.value !== "challenge";
     emit();
   }, { "aria-label": label });
 
-  // A challenge type named in config.json survives edits made here.
   function emit() {
     const banSecs = seconds.value === "" ? null : Number(seconds.value);
-    const banning = choice.value === "full-drop" && banSecs !== null;
-    if (banning) {
+    if (choice.value === "full-drop" && banSecs !== null) {
       onChange({ action: choice.value, ban_secs: banSecs });
-    } else if (choice.value === "challenge" && current.challenge) {
-      onChange({ action: choice.value, challenge: current.challenge });
+    } else if (choice.value === "challenge" && challenge) {
+      onChange({ action: choice.value, challenge });
     } else {
       onChange(choice.value);
     }
   }
 
-  return el("div.action-control", choice, seconds);
+  return el("div.action-control", choice, seconds, kind);
+}
+
+// One stable place for the TLS stack of a JA4 entry: its last two sections.
+export function ja4Stack(entry) {
+  const parts = entry.trim().split("_");
+  return parts.length >= 2 ? parts.slice(-2).join("_") : entry;
 }
 
 export function statusDot(kind, label) {

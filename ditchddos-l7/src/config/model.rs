@@ -555,7 +555,48 @@ pub enum TlsCertConfig {
     Custom {
         cert_path: PathBuf,
         key_path: PathBuf,
+        /// Sends both files to workers, over TLS cluster connections only, since the key is
+        /// private. Only files directly in `certs/custom/` can be sent.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        sync_to_workers: bool,
     },
+}
+
+impl TlsCertConfig {
+    /// The file names a panel sends to workers for this domain.
+    #[must_use]
+    pub fn synced_files(&self) -> Option<[String; 2]> {
+        match self {
+            Self::Custom {
+                sync_to_workers: true,
+                ..
+            } => self.custom_files(),
+            _ => None,
+        }
+    }
+
+    /// The certificate and key names, where both are files directly in `certs/custom/`.
+    #[must_use]
+    pub fn custom_files(&self) -> Option<[String; 2]> {
+        let Self::Custom {
+            cert_path,
+            key_path,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let plain = |path: &PathBuf| {
+            let mut components = path.components();
+            match (components.next(), components.next()) {
+                (Some(std::path::Component::Normal(name)), None) => {
+                    name.to_str().map(str::to_owned)
+                }
+                _ => None,
+            }
+        };
+        Some([plain(cert_path)?, plain(key_path)?])
+    }
 }
 
 impl Default for TlsCertConfig {

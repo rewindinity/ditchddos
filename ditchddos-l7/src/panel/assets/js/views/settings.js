@@ -1,0 +1,359 @@
+import { api } from "../api.js";
+import { el } from "../dom.js";
+import { ago, bytes } from "../format.js";
+import {
+  button,
+  confirmDialog,
+  empty,
+  field,
+  header,
+  input,
+  linesInput,
+  notice,
+  numberInput,
+  section,
+  segmented,
+  select,
+  statusDot,
+  table,
+  toast,
+  toggle,
+} from "../ui.js";
+
+const MIB = 1024 * 1024;
+const PROXY_PROTOCOL = [["off", "Off"], ["v1", "v1"], ["v2", "v2"], ["any", "v1 or v2"]];
+const CLIENT_IP_HEADERS = [["x-forwarded-for", "X-Forwarded-For"], ["forwarded", "Forwarded"], ["none", "None"]];
+const RESTART_NAMES = {
+  "listeners.http_bind": "the HTTP listener address",
+  "listeners.https_bind": "the HTTPS listener address",
+  "listeners.panel_bind": "the panel address",
+  "panel.tls": "switching the panel between plaintext and TLS",
+  "cluster.api_bind": "the cluster API address",
+  "cluster.tls": "cluster TLS",
+  metrics: "the metrics listener",
+  logging: "the log format",
+};
+
+const optionalText = (value) => (value.trim() === "" ? null : value.trim());
+
+function saveButton(label, action) {
+  return button(label, action, { kind: "primary", name: "bx-save" });
+}
+
+function nodeState(status) {
+  if (!status) return statusDot("idle", "Not synced yet");
+  if (status.error) return statusDot("bad", "Not syncing");
+  return status.in_sync ? statusDot("good", "In sync") : statusDot("warn", "Out of sync");
+}
+
+function clusterSection(settings, reload) {
+  const cluster = settings.cluster;
+  const draft = {
+    worker_nodes: [...cluster.worker_nodes],
+    api_bind: cluster.api_bind,
+    sync_interval_secs: cluster.sync_interval_secs,
+    tls: cluster.tls ? { ...cluster.tls } : { cert_path: null, key_path: null, ca_path: null },
+  };
+  const workers = el("div");
+  let adding = "";
+  const drawWorkers = () => {
+    const statuses = new Map(cluster.statuses.map((status) => [status.url, status]));
+    workers.replaceChildren(
+      draft.worker_nodes.length === 0
+        ? empty("No workers", "This node serves alone. Add the cluster API address of each worker.")
+        : table(
+            [
+              { title: "Worker", mono: true, cell: (url) => url },
+              { title: "Node", cell: (url) => statuses.get(url)?.node_id ?? "" },
+              { title: "State", cell: (url) => nodeState(statuses.get(url)) },
+              { title: "Last in sync", cell: (url) => ago(statuses.get(url)?.last_success_unix_secs) },
+              { title: "Details", cell: (url) => statuses.get(url)?.error ?? "" },
+              {
+                title: "",
+                cell: (url) => button("", async () => {
+                  draft.worker_nodes = draft.worker_nodes.filter((other) => other !== url);
+                  drawWorkers();
+                }, { name: "bx-x", title: `Remove ${url}`, kind: "quiet" }),
+              },
+            ],
+            draft.worker_nodes,
+            { rowKey: (url) => url },
+          ),
+    );
+  };
+  drawWorkers();
+  const newWorker = input("", (value) => { adding = value; }, {
+    class: "input mono",
+    placeholder: "https://10.0.0.2:9443",
+    "aria-label": "Worker address",
+  });
+  const tlsPath = (key, label) =>
+    field(label, input(draft.tls[key] ?? "", (value) => { draft.tls[key] = optionalText(value); }, { class: "input mono" }));
+
+  const rotate = async () => {
+    const sure = await confirmDialog({
+      title: "Rotate the cluster API key?",
+      body: "A new key goes to every worker first. If any worker refuses it, the others get the old key back and nothing changes.",
+      action: "Rotate key",
+      danger: false,
+    });
+    if (!sure) return;
+    const result = await api.rotateApiKey();
+    const failed = result.nodes.filter((node) => node.error);
+    if (result.switched) toast("Every node now uses the new API key");
+    else toast(`The key was not rotated: ${failed.map((node) => `${node.node} (${node.error})`).join(", ")}`, "bad");
+    await reload();
+  };
+
+  return section(
+    "Node and cluster",
+    `This node is ${settings.node_id}, running ${String(settings.mode).toLowerCase().replace("_", "-")}. The panel pushes the configuration to every worker.`,
+    workers,
+    el(
+      "div.table-tools",
+      newWorker,
+      button("Add worker", async () => {
+        const url = adding.trim();
+        if (!url) return;
+        if (!draft.worker_nodes.includes(url)) draft.worker_nodes.push(url);
+        newWorker.value = "";
+        adding = "";
+        drawWorkers();
+      }, { name: "bx-plus" }),
+    ),
+    el(
+      "div.field-grid",
+      field("Cluster API address", input(draft.api_bind, (value) => { draft.api_bind = value; }, { class: "input mono" }), "Where a worker listens for its panel."),
+      field("Sync every (seconds)", numberInput(draft.sync_interval_secs, (value) => { draft.sync_interval_secs = value; }, { min: 1 })),
+    ),
+    el("h3.subhead", "Mutual TLS"),
+    el("div.field-grid", tlsPath("cert_path", "Certificate"), tlsPath("key_path", "Private key"), tlsPath("ca_path", "CA that signs the other side")),
+    saveButton("Save cluster settings", async () => {
+      const tls = Object.values(draft.tls).some(Boolean) ? draft.tls : null;
+      await api.updateNodeSection("cluster", { ...draft, tls });
+      toast("Cluster settings saved");
+      await reload();
+    }),
+    el("h3.subhead", "API key"),
+    el("p.hint", cluster.api_key_set ? "A key is set. It never leaves the nodes." : "No key is set, so workers cannot be managed."),
+    button(cluster.api_key_set ? "Rotate the API key" : "Generate an API key", rotate, { name: "bx-key" }),
+  );
+}
+
+function listenersSection(settings, reload) {
+  const draft = structuredClone(settings.listeners);
+  const number = (object, key, label, hint, props) =>
+    field(label, numberInput(object[key], (value) => { object[key] = value; }, props), hint);
+  return section(
+    "Listeners",
+    "Addresses and limits of the HTTP, HTTPS and HTTP/3 listeners.",
+    el(
+      "div.field-grid",
+      field("HTTP address", input(draft.http_bind, (value) => { draft.http_bind = value; }, { class: "input mono" })),
+      field("HTTPS and HTTP/3 address", input(draft.https_bind, (value) => { draft.https_bind = value; }, { class: "input mono" })),
+    ),
+    el("h3.subhead", "Connections"),
+    el(
+      "div.field-grid",
+      field("Open connections in all", input(draft.max_connections ?? "", (value) => {
+        draft.max_connections = value.trim() === "" ? null : Number(value);
+      }, { type: "number", min: 1, placeholder: "From the open file limit" })),
+      number(draft, "max_connections_per_ip", "Per address or IPv6 /64", "0 is unlimited. Trusted proxies are exempt."),
+      number(draft.connection_flood_ban, "factor", "Ban after refusals of", "Times the per-address limit within 10 seconds. 0 is off."),
+      number(draft.connection_flood_ban, "ban_secs", "Flood ban length (seconds)"),
+    ),
+    el("h3.subhead", "HTTP/1.1"),
+    el(
+      "div.field-grid",
+      number(draft.http1, "header_read_timeout_secs", "Request head timeout (s)"),
+      number(draft.http1, "keep_alive_timeout_secs", "Keep-alive timeout (s)"),
+      number(draft.http1, "max_requests_per_connection", "Requests per connection"),
+    ),
+    el("h3.subhead", "HTTP/2"),
+    el(
+      "div.field-grid",
+      number(draft.http2, "max_concurrent_streams", "Concurrent streams"),
+      number(draft.http2, "idle_timeout_secs", "Idle timeout (s)"),
+      number(draft.http2, "max_pending_accept_reset_streams", "Rapid resets allowed"),
+      number(draft.http2, "max_resets_per_sec", "Resets per second"),
+      number(draft.http2, "max_settings_per_sec", "SETTINGS per second"),
+      number(draft.http2, "max_pings_per_sec", "PINGs per second"),
+    ),
+    el("h3.subhead", "HTTP/3"),
+    el(
+      "div.field-grid",
+      number(draft.quic, "max_concurrent_bidi_streams", "Concurrent streams"),
+      number(draft.quic, "idle_timeout_secs", "Idle timeout (s)"),
+      number(draft.quic, "retry_above_handshakes", "Retry above handshakes", "Unvalidated clients must answer a Retry beyond this. 0 is off."),
+    ),
+    el("h3.subhead", "Behind a proxy or load balancer"),
+    field("Trusted proxies", linesInput(draft.trusted_proxies, (values) => { draft.trusted_proxies = values; }, { class: "input mono", rows: 3 }), "Subnets, or names of sets under IP sets, Trusted proxies. Only these may name the client."),
+    el(
+      "div.field-grid",
+      field("Client address header", select(draft.client_ip_header, CLIENT_IP_HEADERS, (value) => { draft.client_ip_header = value; })),
+      field("PROXY protocol on HTTP", select(draft.proxy_protocol.http, PROXY_PROTOCOL, (value) => { draft.proxy_protocol.http = value; })),
+      field("PROXY protocol on HTTPS", select(draft.proxy_protocol.https, PROXY_PROTOCOL, (value) => { draft.proxy_protocol.https = value; })),
+    ),
+    saveButton("Save listener settings", async () => {
+      await api.updateNodeSection("listeners", draft);
+      toast("Listener settings saved");
+      await reload();
+    }),
+  );
+}
+
+function panelSection(settings, reload) {
+  const draft = structuredClone(settings.panel);
+  const mode = draft.tls?.mode ?? "auto";
+  const tls = { mode, domain: draft.tls?.domain ?? "", cert_path: draft.tls?.cert_path ?? "", key_path: draft.tls?.key_path ?? "" };
+  const extra = el("div.field-grid");
+  const drawExtra = () => {
+    extra.replaceChildren(
+      ...(tls.mode === "acme"
+        ? [field("Panel domain", input(tls.domain, (value) => { tls.domain = value.trim(); }, { placeholder: "panel.example.com" }), "Not one of the protected domains.")]
+        : tls.mode === "custom"
+          ? [
+              field("Certificate", input(tls.cert_path, (value) => { tls.cert_path = value.trim(); }, { class: "input mono" })),
+              field("Private key", input(tls.key_path, (value) => { tls.key_path = value.trim(); }, { class: "input mono" })),
+            ]
+          : []),
+    );
+  };
+  drawExtra();
+  return section(
+    "Panel",
+    "Where this panel listens and how it is encrypted.",
+    el(
+      "div.field-grid",
+      field("Panel address", input(draft.panel_bind, (value) => { draft.panel_bind = value; }, { class: "input mono" })),
+      field("Reached at", input(draft.host ?? "", (value) => { draft.host = value; }, { placeholder: "panel.example.com or 203.0.113.7" }), "Named by the self-signed certificate."),
+      field("Sessions last (seconds)", numberInput(draft.session_ttl_secs, (value) => { draft.session_ttl_secs = value; }, { min: 60 })),
+    ),
+    field("TLS", segmented(mode, [["auto", "Automatic"], ["self_signed", "Self-signed"], ["acme", "Let's Encrypt"], ["custom", "Custom"]], (value) => {
+      tls.mode = value;
+      drawExtra();
+    }, "Panel TLS"), "Automatic is plaintext on loopback and self-signed anywhere else."),
+    extra,
+    saveButton("Save panel settings", async () => {
+      const chosen = {
+        auto: null,
+        self_signed: { mode: "self_signed" },
+        acme: { mode: "acme", domain: tls.domain },
+        custom: { mode: "custom", cert_path: tls.cert_path, key_path: tls.key_path },
+      }[tls.mode];
+      await api.updateNodeSection("panel", { ...draft, host: draft.host || null, tls: chosen });
+      toast("Panel settings saved");
+      await reload();
+    }),
+  );
+}
+
+function acmeSection(settings, reload) {
+  const draft = { ...settings.acme };
+  return section(
+    "Let's Encrypt",
+    "Shared by every domain that takes its certificate from ACME. A domain can override renewal under Certificates.",
+    el(
+      "div.field-grid",
+      field("Contact email", input(draft.contact_email ?? "", (value) => { draft.contact_email = optionalText(value); }, { type: "email" })),
+      field("Renew this many days before expiry", numberInput(draft.renew_before_days, (value) => { draft.renew_before_days = value; }, { min: 1, max: 365 }), "Capped at half a certificate's lifetime. A window the CA suggests comes first."),
+    ),
+    toggle(draft.auto_renew, (value) => { draft.auto_renew = value; }, "Renew automatically"),
+    toggle(draft.staging, (value) => { draft.staging = value; }, "Use the staging CA", "For testing. Browsers do not trust its certificates."),
+    saveButton("Save ACME settings", async () => {
+      await api.updateNodeSection("acme", draft);
+      toast("ACME settings saved");
+      await reload();
+    }),
+  );
+}
+
+function cacheSection(settings, reload) {
+  const { cache } = settings;
+  const thresholds = [...new Set(cache.domains.map((domain) => domain.gzip_min_bytes))];
+  const draft = { global_cache_max_bytes: cache.global_cache_max_bytes, gzip_min_bytes: null };
+  return section(
+    "Cache and compression",
+    "The memory cache is shared by every domain on a node.",
+    el(
+      "div.field-grid",
+      field("Cache size (MiB)", numberInput(Math.round(cache.global_cache_max_bytes / MIB), (value) => { draft.global_cache_max_bytes = value * MIB; })),
+      field("Compress responses over (bytes), for every domain", input(thresholds.length === 1 ? String(thresholds[0]) : "", (value) => {
+        draft.gzip_min_bytes = value.trim() === "" ? null : Number(value);
+      }, {
+        type: "number",
+        min: 0,
+        placeholder: thresholds.length > 1 ? "Differs by domain; leave empty to keep" : "",
+      }), thresholds.length > 1 ? `Now ${thresholds.map((value) => bytes(value)).join(", ")}.` : "Each domain can still change its own under Domains."),
+    ),
+    saveButton("Save cache settings", async () => {
+      await api.updateNodeSection("cache", draft);
+      toast("Cache settings saved");
+      await reload();
+    }),
+  );
+}
+
+function observabilitySection(settings, reload) {
+  const draft = { ...settings.observability, metrics_tls: settings.observability.metrics_tls ? { ...settings.observability.metrics_tls } : null };
+  delete draft.metrics_token_set;
+  const tls = { cert_path: draft.metrics_tls?.cert_path ?? "", key_path: draft.metrics_tls?.key_path ?? "" };
+  return section(
+    "Metrics and logs",
+    "Prometheus metrics and the format of this node's log.",
+    toggle(draft.metrics_enabled, (value) => { draft.metrics_enabled = value; }, "Serve Prometheus metrics"),
+    el(
+      "div.field-grid",
+      field("Metrics address", input(draft.metrics_bind, (value) => { draft.metrics_bind = value; }, { class: "input mono" }), "Outside loopback it needs TLS."),
+      field("Bearer token", input("", (value) => { draft.metrics_bearer_token = value; }, {
+        type: "password",
+        autocomplete: "off",
+        placeholder: settings.observability.metrics_token_set ? "Saved. Leave empty to keep it." : "At least 16 characters",
+      })),
+      field("TLS certificate", input(tls.cert_path, (value) => { tls.cert_path = value.trim(); }, { class: "input mono" })),
+      field("TLS key", input(tls.key_path, (value) => { tls.key_path = value.trim(); }, { class: "input mono" })),
+      field("Log format", select(draft.logging.format, [["text", "Text"], ["json", "JSON"]], (value) => { draft.logging = { format: value }; })),
+    ),
+    settings.observability.metrics_token_set &&
+      button("Remove the bearer token", async () => {
+        await api.updateNodeSection("observability", { ...draft, metrics_bearer_token: "" });
+        toast("Bearer token removed");
+        await reload();
+      }, { kind: "quiet" }),
+    saveButton("Save metrics and logs", async () => {
+      const body = { ...draft, metrics_tls: tls.cert_path && tls.key_path ? tls : null };
+      if (!body.metrics_bearer_token) delete body.metrics_bearer_token;
+      await api.updateNodeSection("observability", body);
+      toast("Metrics and log settings saved");
+      await reload();
+    }),
+  );
+}
+
+export async function render(root) {
+  const body = el("div");
+  async function reload() {
+    let settings;
+    try {
+      settings = await api.nodeSettings();
+    } catch (err) {
+      body.replaceChildren(notice("bad", "Settings could not be loaded", err.message));
+      return;
+    }
+    const restart = settings.restart_required.map((name) => RESTART_NAMES[name] ?? name);
+    body.replaceChildren(
+      restart.length > 0
+        ? notice("warn", "Restart this node to apply every saved change", `Read only at start: ${restart.join(", ")}.`)
+        : "",
+      clusterSection(settings, reload),
+      listenersSection(settings, reload),
+      panelSection(settings, reload),
+      acmeSection(settings, reload),
+      cacheSection(settings, reload),
+      observabilitySection(settings, reload),
+    );
+  }
+  root.append(header("Settings", "Each section saves on its own. Node settings stay on this node; the rest reaches every worker."), body);
+  await reload();
+  return null;
+}

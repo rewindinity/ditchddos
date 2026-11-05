@@ -337,6 +337,7 @@ impl CertRegistry {
                 TlsCertConfig::Custom {
                     cert_path,
                     key_path,
+                    ..
                 } => {
                     let resolved_cert =
                         resolve_cert_path(cert_path, layout.certs_custom_dir(), layout.base_dir());
@@ -407,6 +408,7 @@ impl CertRegistry {
                 TlsCertConfig::Custom {
                     cert_path,
                     key_path,
+                    ..
                 } => {
                     let resolved_cert =
                         resolve_cert_path(cert_path, layout.certs_custom_dir(), layout.base_dir());

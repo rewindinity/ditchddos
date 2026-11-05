@@ -99,8 +99,37 @@ pub(super) struct Sessions {
     expiries: Mutex<HashMap<Vec<u8>, Session>>,
 }
 
-/// Expiry, and the credential digest it signed in with.
-type Session = (Instant, Vec<u8>);
+const MAX_USER_AGENT_CHARS: usize = 200;
+
+struct Session {
+    expiry: Instant,
+    /// The credential digest it signed in with.
+    credential: Vec<u8>,
+    created_at: u64,
+    last_seen: u64,
+    address: Option<IpAddr>,
+    user_agent: String,
+}
+
+/// A session as the Account view lists it. `id` is a prefix of the token's digest, which names it
+/// without giving anyone the token.
+#[derive(Debug, Clone, serde::Serialize)]
+pub(super) struct SessionView {
+    pub(super) id: String,
+    pub(super) created_at: u64,
+    pub(super) last_seen: u64,
+    pub(super) expires_in_secs: u64,
+    pub(super) address: Option<IpAddr>,
+    pub(super) user_agent: String,
+    pub(super) current: bool,
+}
+
+fn session_id(digest: &[u8]) -> String {
+    digest[..8].iter().fold(String::new(), |mut id, byte| {
+        let _ = write!(id, "{byte:02x}");
+        id
+    })
+}
 
 pub(super) fn credential(panel: &crate::config::PanelConfig) -> Vec<u8> {
     let mut bound = panel.admin_username.as_bytes().to_vec();
@@ -124,29 +153,86 @@ fn token_digest(token: &str) -> Vec<u8> {
 }
 
 impl Sessions {
+    #[cfg(test)]
     pub(super) fn create(&self, ttl: Duration, credential: &[u8]) -> Option<String> {
+        self.create_for(ttl, credential, None, "")
+    }
+
+    pub(super) fn create_for(
+        &self,
+        ttl: Duration,
+        credential: &[u8],
+        address: Option<IpAddr>,
+        user_agent: &str,
+    ) -> Option<String> {
         let token = random_hex(32)?;
         let now = Instant::now();
+        let wall = crate::challenge::unix_now();
 
         let mut expiries = self.expiries.lock().expect("session lock");
-        expiries.retain(|_, (expiry, _)| *expiry > now);
+        expiries.retain(|_, session| session.expiry > now);
         if expiries.len() >= MAX_SESSIONS
             && let Some(oldest) = expiries
                 .iter()
-                .min_by_key(|(_, (expiry, _))| *expiry)
+                .min_by_key(|(_, session)| session.expiry)
                 .map(|(key, _)| key.clone())
         {
             expiries.remove(&oldest);
         }
-        expiries.insert(token_digest(&token), (now + ttl, credential.to_vec()));
+        expiries.insert(
+            token_digest(&token),
+            Session {
+                expiry: now + ttl,
+                credential: credential.to_vec(),
+                created_at: wall,
+                last_seen: wall,
+                address,
+                user_agent: user_agent.chars().take(MAX_USER_AGENT_CHARS).collect(),
+            },
+        );
         Some(token)
     }
 
     pub(super) fn is_valid(&self, token: &str, credential: &[u8]) -> bool {
+        let mut expiries = self.expiries.lock().expect("session lock");
+        match expiries.get_mut(&token_digest(token)) {
+            Some(session)
+                if session.expiry > Instant::now() && session.credential == credential =>
+            {
+                session.last_seen = crate::challenge::unix_now();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Only sessions that the current credential still accepts.
+    pub(super) fn list(&self, current: Option<&str>, credential: &[u8]) -> Vec<SessionView> {
+        let now = Instant::now();
+        let current = current.map(token_digest);
         let expiries = self.expiries.lock().expect("session lock");
-        expiries
-            .get(&token_digest(token))
-            .is_some_and(|(expiry, bound)| *expiry > Instant::now() && bound == credential)
+        let mut sessions: Vec<SessionView> = expiries
+            .iter()
+            .filter(|(_, session)| session.expiry > now && session.credential == credential)
+            .map(|(digest, session)| SessionView {
+                id: session_id(digest),
+                created_at: session.created_at,
+                last_seen: session.last_seen,
+                expires_in_secs: session.expiry.duration_since(now).as_secs(),
+                address: session.address,
+                user_agent: session.user_agent.clone(),
+                current: current.as_deref() == Some(digest.as_slice()),
+            })
+            .collect();
+        sessions.sort_by_key(|session| std::cmp::Reverse(session.last_seen));
+        sessions
+    }
+
+    pub(super) fn end_by_id(&self, id: &str) -> bool {
+        let mut expiries = self.expiries.lock().expect("session lock");
+        let before = expiries.len();
+        expiries.retain(|digest, _| session_id(digest) != id);
+        expiries.len() != before
     }
 
     pub(super) fn end(&self, token: &str) {

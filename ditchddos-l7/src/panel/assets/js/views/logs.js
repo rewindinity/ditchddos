@@ -8,7 +8,9 @@ import {
   empty,
   failure,
   field,
+  formDialog,
   header,
+  ja4Stack,
   input,
   notice,
   numberInput,
@@ -61,11 +63,54 @@ function settingsSection(telemetry) {
   );
 }
 
+function addJa4(row) {
+  const choice = { scope: "domain" };
+  formDialog({
+    title: "Treat this TLS fingerprint as a tool",
+    intro: "A client sending it while claiming to be a browser then counts as a JA4 mismatch.",
+    fields: [
+      el("p.mono", row.ja4_hash),
+      el("p.hint", `The part compared is ${ja4Stack(row.ja4_hash)}.`),
+      field("Add it for", select("domain", [["domain", `${row.domain} only`], ["all", "Every domain"]], (value) => {
+        choice.scope = value;
+      })),
+    ],
+    submit: "Add fingerprint",
+    onSubmit: async () => {
+      const stack = ja4Stack(row.ja4_hash);
+      const known = (list) => list.some((entry) => ja4Stack(entry) === stack);
+      if (choice.scope === "all") {
+        const settings = await api.settings();
+        if (!known(settings.ja4_tool_fingerprints)) {
+          await api.updateJa4([...settings.ja4_tool_fingerprints, row.ja4_hash]);
+        }
+      } else {
+        const view = (await api.domains()).find(({ domain }) => domain.domain === row.domain);
+        if (!view) throw new Error(`${row.domain} is no longer configured.`);
+        const list = view.domain.waf.anti_bot.ja4_tool_fingerprints;
+        if (!known(list)) {
+          list.push(row.ja4_hash);
+          await api.updateDomain(row.domain, view.domain, view.revision);
+        }
+      }
+      toast("Fingerprint added");
+    },
+  });
+}
+
 function detailRow(row) {
   return el(
     "dl.log-detail",
     el("div", el("dt", "User-Agent"), el("dd", row.user_agent ?? "None sent")),
-    el("div", el("dt", "JA4"), el("dd.mono", row.ja4_hash ?? "Not over TLS")),
+    el(
+      "div",
+      el("dt", "JA4"),
+      el(
+        "dd",
+        el("span.mono", row.ja4_hash ?? "Not over TLS"),
+        row.ja4_hash && button("Add as a tool fingerprint", async () => addJa4(row), { kind: "quiet", name: "bx-fingerprint" }),
+      ),
+    ),
     el("div", el("dt", "Node"), el("dd", row.node_id)),
   );
 }

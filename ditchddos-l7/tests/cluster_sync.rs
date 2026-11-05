@@ -144,7 +144,10 @@ impl Worker {
             xdp: Arc::new(bans.clone()),
             xdp_active: false,
             manual_bans: manual.clone(),
-            watch: ditchddos_l7::notify::NodeWatch::default(),
+            watch: ditchddos_l7::notify::NodeWatch {
+                upstreams: server.upstream_health().clone(),
+                ..Default::default()
+            },
         })
         .await
         .expect("start API")
@@ -939,6 +942,7 @@ async fn a_domain_whose_certificate_is_not_on_the_node_is_reported() {
         config.domains[0].tls = TlsCertConfig::Custom {
             cert_path: PathBuf::from("site.pem"),
             key_path: PathBuf::from("site.key"),
+            sync_to_workers: false,
         };
     });
 
@@ -968,6 +972,7 @@ async fn a_certificate_arriving_with_a_pushed_domain_starts_serving_without_a_re
         config.domains[0].tls = TlsCertConfig::Custom {
             cert_path: PathBuf::from("site.pem"),
             key_path: PathBuf::from("site.key"),
+            sync_to_workers: false,
         };
     });
 
@@ -1057,6 +1062,8 @@ async fn every_route_requires_the_exact_key() {
         (Method::DELETE, "/cluster/v1/xdp/bans/192.0.2.1"),
         (Method::DELETE, "/cluster/v1/xdp/presets/ratelimit"),
         (Method::GET, "/cluster/v1/xdp/status"),
+        (Method::GET, "/cluster/v1/upstreams"),
+        (Method::PUT, "/cluster/v1/api-key"),
         (Method::GET, "/cluster/v1/xdp/drops"),
         (Method::PUT, "/cluster/v1/xdp/limits"),
         (Method::GET, "/anything/else"),
@@ -1862,4 +1869,171 @@ async fn certificate_state_and_renewals_reach_every_node() {
     let unknown = panel.manager.renew_certificate("other.example.com").await;
     let error = unknown[0].result.as_ref().expect_err("unknown domain");
     assert!(error.contains("not a configured domain"), "{error}");
+}
+
+fn write_site_certificate(dir: &Path) {
+    let certified = rcgen::generate_simple_self_signed(vec![SITE.to_string()]).expect("cert");
+    fs::write(dir.join("site.pem"), certified.cert.pem()).expect("cert");
+    fs::write(dir.join("site.key"), certified.signing_key.serialize_pem()).expect("key");
+}
+
+fn serve_custom(panel: &Panel, sync_to_workers: bool) {
+    write_site_certificate(panel.layout.certs_custom_dir());
+    panel.edit(|config| {
+        config.domains[0].tls = TlsCertConfig::Custom {
+            cert_path: PathBuf::from("site.pem"),
+            key_path: PathBuf::from("site.key"),
+            sync_to_workers,
+        };
+    });
+}
+
+#[tokio::test]
+async fn a_custom_certificate_reaches_a_tls_worker_only_when_asked() {
+    let authority = Authority::new("cluster ca");
+    let worker = tls_worker(&authority, None).await;
+    let panel = Panel::new(&[&worker]);
+    let ca_path = authority.write_to(panel.tmp.path(), "ca");
+    panel.edit(|config| {
+        config.cluster.tls = Some(ClusterTlsConfig {
+            ca_path: Some(ca_path),
+            ..ClusterTlsConfig::default()
+        });
+    });
+    let custom = worker.layout.certs_custom_dir();
+
+    serve_custom(&panel, false);
+    panel.sync().await;
+    assert!(!custom.join("site.key").exists(), "not opted in");
+
+    serve_custom(&panel, true);
+    let statuses = panel.sync().await;
+
+    let status = status_of(&statuses, &worker);
+    assert!(status.in_sync, "{status:?}");
+    assert!(status.warnings.is_empty(), "{status:?}");
+    assert!(worker.server.cert_registry().get_exact(SITE).is_some());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(custom.join("site.key"))
+            .expect("key")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+}
+
+#[tokio::test]
+async fn a_private_key_never_crosses_a_plaintext_connection() {
+    let worker = Worker::start("edge-1").await;
+    let panel = Panel::new(&[&worker]);
+    serve_custom(&panel, true);
+
+    let statuses = panel.sync().await;
+
+    assert!(!worker.layout.certs_custom_dir().join("site.key").exists());
+    let status = status_of(&statuses, &worker);
+    assert!(
+        status.in_sync,
+        "the certificate is the only thing held back"
+    );
+    assert!(status.warnings.iter().any(|warning| warning.contains(SITE)));
+}
+
+#[tokio::test]
+async fn a_workers_own_certificates_are_left_alone() {
+    let authority = Authority::new("cluster ca");
+    let worker = tls_worker(&authority, None).await;
+    fs::write(
+        worker.layout.certs_custom_dir().join("own.pem"),
+        "-----BEGIN CERTIFICATE-----\n",
+    )
+    .expect("own");
+    let panel = Panel::new(&[&worker]);
+    let ca_path = authority.write_to(panel.tmp.path(), "ca");
+    panel.edit(|config| {
+        config.cluster.tls = Some(ClusterTlsConfig {
+            ca_path: Some(ca_path),
+            ..ClusterTlsConfig::default()
+        });
+    });
+    serve_custom(&panel, true);
+
+    let statuses = panel.sync().await;
+
+    assert!(status_of(&statuses, &worker).in_sync);
+    assert!(worker.layout.certs_custom_dir().join("own.pem").exists());
+}
+
+const NEW_KEY: &str = "rotated-cluster-api-key-0123456789abcdef";
+
+#[tokio::test]
+async fn rotating_the_api_key_switches_every_node() {
+    let worker = Worker::start("edge-1").await;
+    let panel = Panel::new(&[&worker]);
+
+    let (replies, switched) = panel.manager.rotate_api_key(NEW_KEY).await;
+
+    assert!(switched, "{replies:?}");
+    assert_eq!(
+        worker.engine.load().cluster.api_key.as_deref(),
+        Some(NEW_KEY)
+    );
+    assert_eq!(
+        panel.engine.load().cluster.api_key.as_deref(),
+        Some(NEW_KEY)
+    );
+    let (old, _) = worker
+        .call(Method::GET, "/cluster/v1/state", Some(API_KEY), Vec::new())
+        .await;
+    assert_eq!(old, StatusCode::UNAUTHORIZED);
+    assert!(status_of(&panel.sync().await, &worker).in_sync);
+}
+
+#[tokio::test]
+async fn a_refused_rotation_puts_the_old_key_back() {
+    let worker = Worker::start("edge-1").await;
+    let unreachable = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|listener| listener.local_addr())
+        .expect("free port");
+    let panel = Panel::new(&[&worker]);
+    panel.edit(|config| {
+        config
+            .cluster
+            .worker_nodes
+            .push(format!("http://localhost:{}", unreachable.port()));
+    });
+
+    let (replies, switched) = panel.manager.rotate_api_key(NEW_KEY).await;
+
+    assert!(!switched);
+    assert!(replies.iter().any(|reply| reply.result.is_err()));
+    assert_eq!(
+        worker.engine.load().cluster.api_key.as_deref(),
+        Some(API_KEY)
+    );
+    assert_eq!(
+        panel.engine.load().cluster.api_key.as_deref(),
+        Some(API_KEY)
+    );
+}
+
+#[tokio::test]
+async fn upstream_health_is_reported_once_a_domain_has_traffic() {
+    let worker = Worker::start("edge-1").await;
+    let panel = Panel::new(&[&worker]);
+    panel.edit(|config| {
+        config.domains[0].mode = DomainMode::proxy("http://127.0.0.1:9");
+    });
+    panel.sync().await;
+    let before = panel.manager.upstreams().await;
+    assert_eq!(before[0].result.as_ref().map(Vec::len), Ok(0));
+
+    let _ = worker.get(SITE, "/").await;
+
+    let after = panel.manager.upstreams().await;
+    let domains = after[0].result.as_ref().expect("reply");
+    assert_eq!(domains[0].domain, SITE);
+    assert_eq!(domains[0].backends[0].url, "http://127.0.0.1:9");
 }

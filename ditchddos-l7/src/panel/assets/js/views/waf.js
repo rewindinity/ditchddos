@@ -2,13 +2,13 @@ import { api } from "../api.js";
 import { clear, el } from "../dom.js";
 import {
   actionControl,
-  actionOf,
   button,
   editor,
   empty,
   field,
   header,
   input,
+  ja4Stack,
   linesInput,
   notice,
   numberInput,
@@ -234,6 +234,72 @@ function pathsSection(waf, touch) {
   );
 }
 
+function softAction(rule, onChange, label) {
+  return actionControl(rule, onChange, label, { actions: SOFT_ACTIONS });
+}
+
+function pathRateRules(limit, touch) {
+  const holder = el("div");
+  const draw = () => {
+    const rules = limit.path_rules;
+    const number = (rule, key, label) =>
+      numberInput(rule[key], (value) => { rule[key] = value; touch(); }, { "aria-label": label, min: key === "window_secs" ? 1 : 0 });
+    holder.replaceChildren(
+      rules.length === 0
+        ? el("p.hint", "No path has its own limit. Paths without one share the limits above.")
+        : table(
+            [
+              {
+                title: "Path",
+                cell: (rule) => el(
+                  "div.action-control",
+                  select(rule.match_type, MATCH_TYPES, (value) => { rule.match_type = value; touch(); }, { "aria-label": "Match type" }),
+                  input(rule.pattern, (value) => { rule.pattern = value; touch(); }, {
+                    class: "input mono",
+                    "aria-label": "Path pattern",
+                    placeholder: "/login",
+                  }),
+                ),
+              },
+              { title: "Window (s)", cell: (rule) => number(rule, "window_secs", "Window in seconds") },
+              { title: "Soft", cell: (rule) => number(rule, "soft_limit_requests", "Soft limit in requests") },
+              {
+                title: "Then",
+                cell: (rule) => softAction(rule.soft_limit_action, (value) => { rule.soft_limit_action = value; touch(); }, `Over the soft limit of ${rule.pattern || "this path"}`),
+              },
+              { title: "Hard", cell: (rule) => number(rule, "hard_limit_requests", "Hard limit in requests") },
+              { title: "Ban (s)", cell: (rule) => number(rule, "hard_limit_ban_secs", "Ban length in seconds") },
+              {
+                title: "",
+                cell: (rule) => button("", async () => {
+                  limit.path_rules = rules.filter((other) => other !== rule);
+                  draw();
+                  touch();
+                }, { name: "bx-x", title: "Remove this limit", kind: "quiet" }),
+              },
+            ],
+            rules,
+          ),
+      button("Add path limit", async () => {
+        limit.path_rules.push({
+          id: newRuleId(limit.path_rules, "rate"),
+          match_type: "prefix",
+          pattern: "",
+          window_secs: limit.window_secs,
+          soft_limit_requests: Math.max(1, Math.floor(limit.soft_limit_requests / 10)),
+          soft_limit_action: "challenge",
+          hard_limit_requests: Math.max(1, Math.floor(limit.hard_limit_requests / 10)),
+          hard_limit_ban_secs: limit.hard_limit_ban_secs,
+        });
+        draw();
+        touch();
+      }, { name: "bx-plus" }),
+    );
+  };
+  draw();
+  return holder;
+}
+
 function rateSection(waf, touch) {
   const limit = waf.rate_limit;
   const set = (key) => (value) => {
@@ -242,19 +308,55 @@ function rateSection(waf, touch) {
   };
   return section(
     "Rate limit",
-    "Counted per client IP. Going over the hard limit bans the address at L3.",
+    "Counted per client IP. Going over the hard limit bans the address at L3. A path with its own limit is counted apart, and the first match wins.",
     toggle(limit.enabled, set("enabled"), "Limit requests per client"),
     el(
       "div.field-grid",
       field("Window (seconds)", numberInput(limit.window_secs, set("window_secs"), { min: 1 })),
       field("Soft limit (requests)", numberInput(limit.soft_limit_requests, set("soft_limit_requests"))),
-      field("Over the soft limit", select(actionOf(limit.soft_limit_action).action, SOFT_ACTIONS, (value) => {
-        const named = actionOf(limit.soft_limit_action).challenge;
-        set("soft_limit_action")(value === "challenge" && named ? { action: value, challenge: named } : value);
-      })),
+      field("Over the soft limit", softAction(limit.soft_limit_action, set("soft_limit_action"), "Over the soft limit")),
       field("Hard limit (requests)", numberInput(limit.hard_limit_requests, set("hard_limit_requests"))),
       field("Ban length (seconds)", numberInput(limit.hard_limit_ban_secs, set("hard_limit_ban_secs"))),
     ),
+    el("h3.subhead", "Per path"),
+    pathRateRules(limit, touch),
+  );
+}
+
+// Lists JA4 entries with the TLS stack that is actually compared.
+function ja4List(entries, onChange, { rows = 4, label }) {
+  const stacks = el("ul.ja4-stacks");
+  const drawStacks = (values) => {
+    stacks.replaceChildren(
+      ...values.map((entry) => el("li", el("span.mono", ja4Stack(entry)), entry !== ja4Stack(entry) && el("span.hint", ` from ${entry}`))),
+    );
+  };
+  drawStacks(entries);
+  return el(
+    "div.ja4-list",
+    field(label, linesInput(entries, (values) => {
+      drawStacks(values);
+      onChange(values);
+    }, { class: "input mono", rows, spellcheck: "false" }), "A full JA4 or just its b_c part, one per line. Only the TLS stack (b_c) is compared."),
+    stacks,
+  );
+}
+
+function ja4Section(waf, touch, shared) {
+  const draft = { fingerprints: [...shared.ja4_tool_fingerprints] };
+  return section(
+    "JA4 tool fingerprints",
+    "A client claiming to be a browser while its TLS handshake matches one of these is a JA4 mismatch. Built-in tools are always included.",
+    ja4List(waf.anti_bot.ja4_tool_fingerprints, (values) => {
+      waf.anti_bot.ja4_tool_fingerprints = values;
+      touch();
+    }, { label: "For this domain" }),
+    ja4List(draft.fingerprints, (values) => { draft.fingerprints = values; }, { label: "For every domain" }),
+    button("Save the list for every domain", async () => {
+      const saved = await api.updateJa4(draft.fingerprints);
+      shared.ja4_tool_fingerprints = saved.ja4_tool_fingerprints;
+      toast("Saved the JA4 list for every domain");
+    }, { name: "bx-save" }),
   );
 }
 
@@ -333,8 +435,9 @@ function errorPagesSection(view, touch, pendingTemplates) {
 export async function render(root, [name]) {
   let domains;
   let sets;
+  let shared;
   try {
-    [domains, sets] = await Promise.all([api.domains(), api.ipSets()]);
+    [domains, sets, shared] = await Promise.all([api.domains(), api.ipSets(), api.settings()]);
   } catch (err) {
     root.append(notice("bad", "Rules could not be loaded", err.message));
     return null;
@@ -367,6 +470,7 @@ export async function render(root, [name]) {
       geoSection(waf, sets, form.touch),
       maliciousSection(waf, sets, form.touch),
       botsSection(waf, form.touch),
+      ja4Section(waf, form.touch, shared),
       pathsSection(waf, form.touch),
       rateSection(waf, form.touch),
       errorPagesSection(view, form.touch, pendingTemplates),

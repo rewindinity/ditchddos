@@ -2,8 +2,8 @@ use super::ClusterError;
 use super::files::{FileKind, SyncedFileError, SyncedFiles};
 use super::tls::server_config;
 use super::wire::{
-    API_PREFIX, ConfigReply, FlushReply, NodeState, UnbanReply, XdpDrops, XdpNodeStatus,
-    config_fingerprint,
+    API_PREFIX, ApiKeyChange, ConfigReply, FlushReply, NodeState, UnbanReply, XdpDrops,
+    XdpNodeStatus, config_fingerprint,
 };
 use crate::RuntimeContext;
 use crate::bans::ManualBans;
@@ -87,6 +87,7 @@ impl WorkerApiContext {
             detector: server.detector().clone(),
             telemetry: server.telemetry().clone(),
             bans: Some(runtime.bans.clone()),
+            upstreams: server.upstream_health().clone(),
         };
         Self {
             engine: runtime.config_engine.clone(),
@@ -287,6 +288,10 @@ impl ApiState {
             (&Method::GET, ["xdp", "bans"]) => reply(Ok(self.bans(req.uri().query()))),
             (&Method::GET, ["xdp", "status"]) => reply(self.xdp_status().await),
             (&Method::GET, ["xdp", "drops"]) => reply(self.xdp_drops().await),
+            (&Method::GET, ["upstreams"]) => {
+                reply(Ok::<_, Refusal>(self.context.watch.upstreams.snapshot()))
+            }
+            (&Method::PUT, ["api-key"]) => reply(self.put_api_key(req.into_body()).await),
             (&Method::PUT, ["xdp", "limits"]) => reply(self.put_node_limits(req.into_body()).await),
             (&Method::DELETE, ["cache", domain]) => reply(Ok(self.purge_cache(domain))),
             (&Method::DELETE, ["xdp", "bans", ip]) => reply(self.unban(ip)),
@@ -398,10 +403,11 @@ impl ApiState {
             .map_err(Refusal::internal)?
             .map_err(Refusal::unprocessable)?;
 
+        let config = self.context.engine.snapshot();
         self.context
-            .error_pages
-            .reload(self.context.engine.snapshot())
-            .await;
+            .certs
+            .reconcile_from_config_lenient(&config, &self.context.layout);
+        self.context.error_pages.reload(config).await;
         self.reload_pending.store(false, Ordering::SeqCst);
         Ok(Done {})
     }
@@ -418,6 +424,28 @@ impl ApiState {
             .unwrap_or(DEFAULT_BAN_LIMIT)
             .min(MAX_BAN_LIMIT);
         self.context.xdp.bans(limit)
+    }
+
+    /// Takes effect with the reply, so the panel's next call must already carry the new key.
+    async fn put_api_key(&self, body: Incoming) -> Result<Done, Refusal> {
+        let bytes = read_body(body, 4096).await?;
+        let change: ApiKeyChange = serde_json::from_slice(&bytes).map_err(Refusal::bad_request)?;
+        if change.api_key.len() < MIN_CLUSTER_API_KEY_BYTES {
+            return Err(Refusal::unprocessable(format!(
+                "an API key needs at least {MIN_CLUSTER_API_KEY_BYTES} bytes"
+            )));
+        }
+
+        let _serialized = self.mutations.lock().await;
+        let mut next = (*self.context.engine.snapshot()).clone();
+        next.cluster.api_key = Some(change.api_key);
+        self.context
+            .engine
+            .save(next)
+            .await
+            .map_err(Refusal::internal)?;
+        info!("Switched to the cluster API key the panel sent");
+        Ok(Done {})
     }
 
     async fn xdp_status(&self) -> Result<XdpNodeStatus, Refusal> {

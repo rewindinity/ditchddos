@@ -1,6 +1,5 @@
 import { api } from "../api.js";
 import { clear, el, icon } from "../dom.js";
-import { bytes } from "../format.js";
 import {
   button,
   confirmDialog,
@@ -16,6 +15,7 @@ import {
   section,
   segmented,
   select,
+  statusDot,
   table,
   toast,
   toggle,
@@ -102,16 +102,144 @@ async function renderList(root) {
   );
 }
 
-function modeSection(domain, touch) {
+const BALANCING = [
+  ["round_robin", "Weighted round robin"],
+  ["least_connections", "Fewest active requests"],
+  ["ip_hash", "Same backend per client"],
+];
+const HEALTH_REFRESH_MS = 10_000;
+
+function backendHealth(state) {
+  if (!state) return statusDot("idle", "No traffic yet");
+  if (state.cooling_down_secs) return statusDot("bad", `Out for ${state.cooling_down_secs}s after errors`);
+  if (state.probe_healthy === false) return statusDot("bad", "Health check failing");
+  if (!state.up) return statusDot("bad", "Down");
+  const busy = state.active_requests > 0 ? `, ${state.active_requests} in flight` : "";
+  return statusDot("good", `Up${busy}`);
+}
+
+// The single backend_url becomes the first entry of the list once the list is edited.
+function upstreamEditor(domain, touch, health) {
+  const proxy = domain.mode;
+  proxy.backends ??= [];
+  const cells = [];
   const holder = el("div");
+  const listed = () =>
+    proxy.backend_url
+      ? [{ url: proxy.backend_url, weight: 1, backup: false }, ...proxy.backends]
+      : proxy.backends;
+  const asList = () => {
+    if (proxy.backend_url) {
+      proxy.backends = listed();
+      proxy.backend_url = "";
+    }
+    return proxy.backends;
+  };
+
+  const drawHealth = () => {
+    for (const { url, cell } of cells) {
+      cell.replaceChildren(
+        ...health.nodes.map((node) => {
+          const state = node.domains
+            ?.find((entry) => entry.domain === domain.domain)
+            ?.backends.find((backend) => backend.url === url);
+          const dot = node.error ? statusDot("warn", "Unknown") : backendHealth(state);
+          return health.nodes.length > 1 ? el("div", el("span.hint", `${node.node}: `), dot) : dot;
+        }),
+      );
+    }
+  };
+
+  const draw = () => {
+    cells.length = 0;
+    const rows = listed().map((backend, index) => ({ ...backend, index }));
+    holder.replaceChildren(
+      rows.length === 0
+        ? el("p.hint", "Add at least one backend.")
+        : table(
+            [
+              {
+                title: "Backend",
+                cell: (row) => input(row.url, (value) => { asList()[row.index].url = value.trim(); touch(); }, {
+                  class: "input mono",
+                  placeholder: "http://10.0.0.5:8080",
+                  "aria-label": "Backend address",
+                }),
+              },
+              {
+                title: "Weight",
+                cell: (row) => numberInput(row.weight, (value) => { asList()[row.index].weight = Math.max(1, value); touch(); }, { min: 1, "aria-label": "Weight" }),
+              },
+              {
+                title: "Backup",
+                cell: (row) => toggle(row.backup, (value) => { asList()[row.index].backup = value; touch(); }, "Backup", "Used only while every primary is down", { hideLabel: true }),
+              },
+              {
+                title: "Health",
+                cell: (row) => {
+                  const cell = el("div.backend-health");
+                  cells.push({ url: row.url, cell });
+                  return cell;
+                },
+              },
+              {
+                title: "",
+                cell: (row) => button("", async () => {
+                  asList().splice(row.index, 1);
+                  draw();
+                  touch();
+                }, { name: "bx-x", title: "Remove this backend", kind: "quiet" }),
+              },
+            ],
+            rows,
+          ),
+      button("Add backend", async () => {
+        asList().push({ url: "", weight: 1, backup: false });
+        draw();
+        touch();
+      }, { name: "bx-plus" }),
+    );
+    drawHealth();
+  };
+  draw();
+
+  const set = (key) => (value) => {
+    proxy[key] = value;
+    touch();
+  };
+  return {
+    drawHealth,
+    node: el(
+      "div.limit-fields",
+      holder,
+      el(
+        "div.field-grid",
+        field("Balancing", select(proxy.balancing ?? "round_robin", BALANCING, set("balancing"))),
+        field("Errors before taking one out", numberInput(proxy.max_fails ?? 3, set("max_fails")), "Connect errors, timeouts or 5xx in a row. 0 turns passive checks off."),
+        field("Kept out for (seconds)", numberInput(proxy.fail_cooldown_secs ?? 10, set("fail_cooldown_secs"))),
+        field("Health check path", input(proxy.health_path ?? "", (value) => set("health_path")(value.trim() || null), { class: "input mono", placeholder: "Off" }), "A GET every interval while the domain has traffic."),
+        field("Health check every (seconds)", numberInput(proxy.health_interval_secs ?? 10, set("health_interval_secs"), { min: 1 })),
+      ),
+      el("h3.subhead", "HTTPS backends"),
+      toggle(proxy.verify_tls ?? true, set("verify_tls"), "Verify backend certificates"),
+      el(
+        "div.field-grid",
+        field("CA file", input(proxy.ca_path ?? "", (value) => set("ca_path")(value.trim() || null), { class: "input mono", placeholder: "System roots" })),
+        field("Server name (SNI)", input(proxy.sni ?? "", (value) => set("sni")(value.trim() || null), { placeholder: "The backend's host" })),
+      ),
+    ),
+  };
+}
+
+function modeSection(domain, touch, health) {
+  const holder = el("div");
+  let upstream = null;
   const draw = () => {
     const proxy = domain.mode.type === "proxy";
+    upstream = proxy ? upstreamEditor(domain, touch, health) : null;
     holder.replaceChildren(
       proxy
-        ? field("Backend address", input(domain.mode.backend_url, (value) => {
-            domain.mode.backend_url = value;
-            touch();
-          }, { placeholder: "http://10.0.0.5:8080" }))
+        ? upstream.node
         : field("Files directory", input(domain.mode.root_dir, (value) => {
             domain.mode.root_dir = value;
             touch();
@@ -119,13 +247,14 @@ function modeSection(domain, touch) {
     );
   };
   draw();
+  health.redraw = () => upstream?.drawHealth();
 
   return section(
     "Where traffic goes",
     null,
     segmented(domain.mode.type, [["proxy", "Reverse proxy"], ["static", "Static hosting"]], (value) => {
       domain.mode = value === "proxy"
-        ? { type: "proxy", backend_url: "" }
+        ? { type: "proxy", backend_url: "", backends: [] }
         : { type: "static", root_dir: "" };
       draw();
       touch();
@@ -256,7 +385,7 @@ function optimizationSection(domain, touch) {
   };
   return section(
     "Speed",
-    `Gzip applies to text over ${bytes(optimization.gzip_min_bytes)}.`,
+    "Gzip applies to text responses only.",
     toggle(optimization.gzip_enabled, set("gzip_enabled"), "Compress responses with gzip"),
     toggle(optimization.cache_enabled, set("cache_enabled"), "Cache static files in memory"),
     toggle(
@@ -266,6 +395,7 @@ function optimizationSection(domain, touch) {
     ),
     el(
       "div.field-grid",
+      field("Compress responses over (bytes)", numberInput(optimization.gzip_min_bytes, set("gzip_min_bytes"))),
       field("Cache lifetime (seconds)", numberInput(optimization.cache_ttl_secs, set("cache_ttl_secs"))),
       field("Cached file types", linesInput(optimization.cached_extensions, set("cached_extensions"), { rows: 3 }), "One per line, such as .css"),
     ),
@@ -313,6 +443,17 @@ async function renderEditor(root, name) {
   }
 
   const body = el("div");
+  const health = { nodes: [], redraw: () => {} };
+  let healthTimer = null;
+  const loadHealth = async () => {
+    try {
+      health.nodes = await api.upstreams();
+      health.redraw();
+    } catch {
+      health.nodes = [];
+    }
+    healthTimer = setTimeout(loadHealth, HEALTH_REFRESH_MS);
+  };
   const form = editor(async () => {
     view = await api.updateDomain(name, view.domain, view.revision);
     toast("Changes saved");
@@ -334,7 +475,7 @@ async function renderEditor(root, name) {
         null,
         field("Domain", input(domain.domain, (value) => { domain.domain = value; touch(); })),
       ),
-      modeSection(domain, touch),
+      modeSection(domain, touch, health),
       protocolsSection(domain, touch),
       certificateSection(view, touch, (updated) => {
         view = updated;
@@ -378,11 +519,16 @@ async function renderEditor(root, name) {
       null,
       el("a.button.button-plain", { href: `#/waf/${encodeURIComponent(name)}` }, icon("bx-shield-quarter"), "WAF rules"),
       el("a.button.button-plain", { href: `#/challenge/${encodeURIComponent(name)}` }, icon("bx-key"), "Captcha & PoW"),
+      el("a.button.button-plain", { href: `#/edge/${encodeURIComponent(name)}` }, icon("bx-transfer-alt"), "CORS & headers"),
     ),
     body,
     form.bar,
   );
-  return () => form.clean();
+  loadHealth();
+  return () => {
+    clearTimeout(healthTimer);
+    form.clean();
+  };
 }
 
 export async function render(root, [name]) {

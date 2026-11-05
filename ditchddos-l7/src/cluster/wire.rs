@@ -66,6 +66,11 @@ impl XdpNodeStatus {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiKeyChange {
+    pub api_key: String,
+}
+
 /// Cumulative, so that a sample the panel misses loses no drops.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct XdpDrops {

@@ -243,6 +243,7 @@ async fn custom_pem_certificates_load_from_configured_paths_and_hot_swap_cleanly
         TlsCertConfig::Custom {
             cert_path: "custom.pem".into(),
             key_path: "custom.key".into(),
+            sync_to_workers: false,
         },
     ));
     config_engine.save_local(cfg).expect("save config");

@@ -138,6 +138,7 @@ async fn end_to_end_http1_http2_http3_alt_svc_and_ja4_fingerprinting() {
         TlsCertConfig::Custom {
             cert_path: cert_file,
             key_path: key_file,
+            sync_to_workers: false,
         },
     ));
     config_engine.save_local(cfg).expect("save config");

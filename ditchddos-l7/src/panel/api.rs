@@ -1,3 +1,4 @@
+use super::activity::{ACTOR, ActivityKind};
 use super::auth::{
     MIN_PASSWORD_CHARS, SESSION_COOKIE, credential, hash_password, same_text, verify_password,
 };
@@ -240,7 +241,7 @@ fn domain_view(domain: &DomainConfig) -> Result<DomainView, Refusal> {
     })
 }
 
-fn find_domain_index(config: &DitchConfig, name: &str) -> Result<usize, Refusal> {
+pub(super) fn find_domain_index(config: &DitchConfig, name: &str) -> Result<usize, Refusal> {
     let wanted = normalize_domain(name);
     config
         .domains
@@ -285,6 +286,11 @@ fn check_domain(
         }
     }
 
+    super::editors::check_ja4_entries(
+        &domain.waf.anti_bot.ja4_tool_fingerprints,
+        "waf.anti_bot.ja4_tool_fingerprints",
+    )?;
+
     let protocols = &domain.protocols;
     if !(protocols.http1 || protocols.http2 || protocols.http3) {
         return Err(Refusal::unprocessable("enable at least one HTTP version"));
@@ -317,7 +323,14 @@ fn category_kind(category: IpSetCategory) -> FileKind {
 
 fn parse_ipset_kind(raw: &str) -> Result<FileKind, Refusal> {
     match FileKind::parse(raw) {
-        Some(kind) if !matches!(kind, FileKind::Template | FileKind::Bans) => Ok(kind),
+        Some(kind)
+            if !matches!(
+                kind,
+                FileKind::Template | FileKind::Bans | FileKind::Certificate
+            ) =>
+        {
+            Ok(kind)
+        }
         _ => Err(Refusal::not_found("unknown IP set category")),
     }
 }
@@ -326,7 +339,11 @@ fn xdp_list(config: &mut DitchConfig, kind: FileKind) -> Option<&mut Vec<String>
     match kind {
         FileKind::Geoip => Some(&mut config.xdp.xdp_geoblock_sets),
         FileKind::Malicious => Some(&mut config.xdp.xdp_malicious_sets),
-        FileKind::Uptime | FileKind::Proxies | FileKind::Template | FileKind::Bans => None,
+        FileKind::Uptime
+        | FileKind::Proxies
+        | FileKind::Template
+        | FileKind::Bans
+        | FileKind::Certificate => None,
     }
 }
 
@@ -350,6 +367,28 @@ fn set_xdp(list: &mut Vec<String>, name: &str, enabled: bool) {
 async fn json_body<T: DeserializeOwned>(req: Request<Incoming>) -> Result<T, Refusal> {
     let bytes = read_body(req.into_body(), MAX_JSON_BYTES).await?;
     serde_json::from_slice(&bytes).map_err(Refusal::bad_request)
+}
+
+const NODE_SECTIONS: [&str; 6] = [
+    "listeners",
+    "panel",
+    "acme",
+    "cache",
+    "observability",
+    "cluster",
+];
+
+fn download(bytes: Vec<u8>, content_type: &'static str, file: &str) -> ApiResponse {
+    let mut response = Response::new(Full::new(Bytes::from(bytes)));
+    response
+        .headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+    if let Ok(value) = HeaderValue::from_str(&format!("attachment; filename=\"{file}\"")) {
+        response
+            .headers_mut()
+            .insert(http::header::CONTENT_DISPOSITION, value);
+    }
+    response
 }
 
 fn with_header(
@@ -442,15 +481,19 @@ impl Panel {
         let segments: Vec<String> = route.split('/').map(segment).collect();
         let parts: Vec<&str> = segments.iter().map(String::as_str).collect();
 
-        let mut response = match (&method, parts.as_slice()) {
-            (&Method::POST, ["login"]) => self.login(req, peer).await,
-            (&Method::GET, ["session"]) => reply(Ok(self.session(&req))),
-            _ if !self.is_signed_in(&req) => reply(Err::<(), _>(Refusal::new(
-                StatusCode::UNAUTHORIZED,
-                "sign in first",
-            ))),
-            _ => self.signed_in_route(&method, &parts, req, peer).await,
+        let actor = Some(peer.ip().to_canonical());
+        let handled = async {
+            match (&method, parts.as_slice()) {
+                (&Method::POST, ["login"]) => self.login(req, peer).await,
+                (&Method::GET, ["session"]) => reply(Ok(self.session(&req))),
+                _ if !self.is_signed_in(&req) => reply(Err::<(), _>(Refusal::new(
+                    StatusCode::UNAUTHORIZED,
+                    "sign in first",
+                ))),
+                _ => self.signed_in_route(&method, &parts, req, peer).await,
+            }
         };
+        let mut response = ACTOR.scope(actor, handled).await;
         response.headers_mut().insert(
             http::header::CACHE_CONTROL,
             HeaderValue::from_static("no-store"),
@@ -505,6 +548,65 @@ impl Panel {
             (&Method::GET, ["settings"]) => reply(Ok(self.settings())),
             (&Method::PUT, ["settings", "telemetry"]) => reply(self.update_telemetry(req).await),
             (&Method::PUT, ["settings", "xdp"]) => reply(self.update_presets(req).await),
+
+            (&Method::GET, ["upstreams"]) => reply(Ok::<_, Refusal>(self.upstreams().await)),
+            (&Method::POST, ["edge", "check"]) => match json_body(req).await {
+                Ok(check) => reply(Self::check_edge(check)),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::PUT, ["settings", "ja4"]) => match json_body(req).await {
+                Ok(update) => reply(self.update_ja4(update).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+
+            (&Method::GET, ["settings", "node"]) => reply(Ok::<_, Refusal>(self.node_settings())),
+            (&Method::PUT, ["settings", section]) if NODE_SECTIONS.contains(section) => {
+                self.update_node_section(section, req).await
+            }
+            (&Method::POST, ["settings", "cluster", "rotate-key"]) => {
+                reply(self.rotate_api_key().await)
+            }
+            (&Method::GET, ["tls"]) => reply(Ok::<_, Refusal>(self.certificate_overview().await)),
+            (&Method::PUT, ["domains", name, "tls"]) => match json_body(req).await {
+                Ok(update) => reply(self.update_tls_policy(name, update).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::GET, ["account", "sessions"]) => {
+                let current = session_token(&req).map(str::to_owned);
+                reply(Ok::<_, Refusal>(self.account_sessions(current.as_deref())))
+            }
+            (&Method::DELETE, ["account", "sessions", id]) => reply(self.end_session(id)),
+            (&Method::POST, ["account", "sessions", "end-all"]) => {
+                reply(Ok::<_, Refusal>(self.end_all_sessions()))
+            }
+            (&Method::GET, ["activity"]) => reply(self.activity_page(req.uri()).await),
+            (&Method::GET, ["backup", "config"]) => {
+                let redacted = query_param(req.uri(), "redact").as_deref() != Some("false");
+                match self.export_config(redacted) {
+                    Ok(bytes) => download(bytes, "application/json", "ditchddos-config.json"),
+                    Err(refused) => reply(Err::<(), _>(refused)),
+                }
+            }
+            (&Method::GET, ["backup", "archive"]) => {
+                let flag = |name| query_param(req.uri(), name).as_deref() != Some("false");
+                let (redacted, sets, templates) = (flag("redact"), flag("sets"), flag("templates"));
+                match self.export_archive(redacted, sets, templates).await {
+                    Ok(bytes) => download(bytes, "application/gzip", "ditchddos-backup.tar.gz"),
+                    Err(refused) => reply(Err::<(), _>(refused)),
+                }
+            }
+            (&Method::POST, ["backup", action @ ("preview" | "apply")]) => {
+                let keep_node = query_param(req.uri(), "keep_node").as_deref() != Some("false");
+                let body = match read_body(req.into_body(), super::backup::MAX_IMPORT_BYTES).await {
+                    Ok(body) => body,
+                    Err(refused) => return reply(Err::<(), _>(refused)),
+                };
+                if *action == "preview" {
+                    reply(self.preview_import(&body, keep_node).await)
+                } else {
+                    reply(self.apply_import(&body, keep_node).await)
+                }
+            }
 
             (&Method::GET, ["xdp"]) => reply(self.xdp().await),
             (&Method::PUT, ["xdp", "limits"]) => match json_body(req).await {
@@ -574,6 +676,62 @@ impl Panel {
         }
     }
 
+    async fn update_node_section(&self, section: &str, req: Request<Incoming>) -> ApiResponse {
+        macro_rules! apply {
+            ($method:ident) => {
+                match json_body(req).await {
+                    Ok(body) => reply(self.$method(body).await),
+                    Err(refused) => reply(Err::<(), _>(refused)),
+                }
+            };
+        }
+        match section {
+            "listeners" => apply!(update_listeners),
+            "panel" => apply!(update_panel_settings),
+            "acme" => apply!(update_acme),
+            "cache" => apply!(update_cache),
+            "observability" => apply!(update_observability),
+            _ => apply!(update_cluster),
+        }
+    }
+
+    fn account_sessions(&self, current: Option<&str>) -> serde_json::Value {
+        let bound = credential(&self.context.engine.load().panel);
+        json!({ "sessions": self.sessions.list(current, &bound) })
+    }
+
+    fn end_session(&self, id: &str) -> Result<serde_json::Value, Refusal> {
+        if !self.sessions.end_by_id(id) {
+            return Err(Refusal::not_found("no such session"));
+        }
+        self.activity
+            .record(ActivityKind::Sessions, "Signed out one session", Vec::new());
+        Ok(json!({}))
+    }
+
+    fn end_all_sessions(&self) -> serde_json::Value {
+        self.sessions.end_all();
+        self.activity.record(
+            ActivityKind::Sessions,
+            "Signed out every session",
+            Vec::new(),
+        );
+        json!({})
+    }
+
+    async fn activity_page(&self, uri: &Uri) -> Result<serde_json::Value, Refusal> {
+        let before = query_param(uri, "before").and_then(|id| id.parse().ok());
+        let limit = query_param(uri, "limit")
+            .and_then(|limit| limit.parse().ok())
+            .unwrap_or(100);
+        let entries = self
+            .activity
+            .list(before, limit)
+            .await
+            .map_err(|err| Refusal::new(StatusCode::BAD_GATEWAY, err))?;
+        Ok(json!({ "entries": entries }))
+    }
+
     fn session(&self, req: &Request<Incoming>) -> serde_json::Value {
         let config = self.context.engine.load();
         let signed_in = self.is_signed_in(req);
@@ -610,6 +768,12 @@ impl Panel {
             )));
         }
 
+        let user_agent = req
+            .headers()
+            .get(http::header::USER_AGENT)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
         let login: Login = match json_body(req).await {
             Ok(login) => login,
             Err(refusal) => return reply(Err::<(), _>(refusal)),
@@ -623,6 +787,11 @@ impl Panel {
             Ok(true) if username_matches => {}
             Ok(_) => {
                 self.throttle.record_failure(client, now);
+                self.activity.record(
+                    ActivityKind::SignInFailed,
+                    "Wrong username or password",
+                    Vec::new(),
+                );
                 return reply(Err::<(), _>(Refusal::new(
                     StatusCode::UNAUTHORIZED,
                     "wrong username or password",
@@ -645,6 +814,11 @@ impl Panel {
                 Ok(true) => {}
                 Ok(false) => {
                     self.throttle.record_failure(client, now);
+                    self.activity.record(
+                        ActivityKind::SignInFailed,
+                        "Wrong second-factor code",
+                        Vec::new(),
+                    );
                     return json_response(
                         StatusCode::UNAUTHORIZED,
                         &json!({ "error": "wrong code", "totp_required": true }),
@@ -656,8 +830,16 @@ impl Panel {
 
         self.throttle.clear(client);
         let config = self.context.engine.load();
+        self.activity.record(
+            ActivityKind::SignIn,
+            format!("Signed in as {}", config.panel.admin_username),
+            Vec::new(),
+        );
         let ttl = Duration::from_secs(config.panel.session_ttl_secs.max(60));
-        let Some(token) = self.sessions.create(ttl, &credential(&config.panel)) else {
+        let Some(token) =
+            self.sessions
+                .create_for(ttl, &credential(&config.panel), Some(client), &user_agent)
+        else {
             return reply(Err::<(), _>(Refusal::internal("no randomness available")));
         };
 
@@ -680,6 +862,8 @@ impl Panel {
         if let Some(token) = session_token(req) {
             self.sessions.end(token);
         }
+        self.activity
+            .record(ActivityKind::SignOut, "Signed out", Vec::new());
         with_header(
             json_response(StatusCode::OK, &json!({})),
             SET_COOKIE,
@@ -721,11 +905,22 @@ impl Panel {
         &self,
         change: impl FnOnce(&mut DitchConfig) -> Result<(), Refusal>,
     ) -> Result<Arc<DitchConfig>, Refusal> {
+        self.edit_config_noted(None, change).await
+    }
+
+    /// `note` replaces the summary the activity log would derive from the diff.
+    pub(super) async fn edit_config_noted(
+        &self,
+        note: Option<String>,
+        change: impl FnOnce(&mut DitchConfig) -> Result<(), Refusal>,
+    ) -> Result<Arc<DitchConfig>, Refusal> {
         let _serialized = self.config_edits.lock().await;
 
-        let mut next = (*self.context.engine.snapshot()).clone();
+        let before = self.context.engine.snapshot();
+        let mut next = (*before).clone();
         change(&mut next)?;
         validate_config(&next).map_err(Refusal::unprocessable)?;
+        self.activity.record_config(&before, &next, note);
 
         let applied = self
             .context
@@ -921,9 +1116,17 @@ impl Panel {
         let applied = self
             .edit_config(|config| {
                 let index = find_domain_index(config, name)?;
+                let sync_to_workers = matches!(
+                    config.domains[index].tls,
+                    TlsCertConfig::Custom {
+                        sync_to_workers: true,
+                        ..
+                    }
+                );
                 config.domains[index].tls = TlsCertConfig::Custom {
                     cert_path: cert_file.into(),
                     key_path: key_file.into(),
+                    sync_to_workers,
                 };
                 Ok(())
             })
@@ -931,7 +1134,7 @@ impl Panel {
         domain_view(&applied.domains[find_domain_index(&applied, name)?])
     }
 
-    fn settings(&self) -> serde_json::Value {
+    pub(super) fn settings(&self) -> serde_json::Value {
         let config = self.context.engine.load();
         let xdp = &config.xdp;
         json!({
@@ -957,6 +1160,7 @@ impl Panel {
                 preset_byte_rate: xdp.preset_byte_rate,
             },
             "trusted_proxies": !config.listeners.trusted_proxies.is_empty(),
+            "ja4_tool_fingerprints": config.ja4_tool_fingerprints,
         })
     }
 
@@ -1025,9 +1229,11 @@ impl Panel {
                         Some(config.xdp.xdp_malicious_sets.contains(&set.name)),
                         Some(config.xdp.preset_malicious),
                     ),
-                    FileKind::Uptime | FileKind::Proxies | FileKind::Template | FileKind::Bans => {
-                        (None, None)
-                    }
+                    FileKind::Uptime
+                    | FileKind::Proxies
+                    | FileKind::Template
+                    | FileKind::Bans
+                    | FileKind::Certificate => (None, None),
                 };
                 IpSetView {
                     category,
@@ -1047,7 +1253,7 @@ impl Panel {
             .collect()
     }
 
-    async fn on_files<T: Send + 'static>(
+    pub(super) async fn on_files<T: Send + 'static>(
         &self,
         task: impl FnOnce(crate::cluster::SyncedFiles) -> Result<T, crate::cluster::SyncedFileError>
         + Send
@@ -1226,6 +1432,8 @@ impl Panel {
             .iter()
             .any(|reply| reply.result.as_ref().is_ok_and(|reply| reply.removed));
 
+        self.activity
+            .record(ActivityKind::Unban, format!("Unbanned {ip}"), Vec::new());
         json!({
             "removed": removed_here || removed_there,
             "nodes": outcomes(replies),
@@ -1251,6 +1459,11 @@ impl Panel {
             .map(|reply| reply.removed)
             .sum::<u64>();
 
+        self.activity.record(
+            ActivityKind::Flush,
+            format!("Flushed {removed} {} bans", preset.as_str()),
+            Vec::new(),
+        );
         json!({ "removed": removed, "nodes": outcomes(replies) })
     }
 
