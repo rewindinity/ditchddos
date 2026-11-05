@@ -11,7 +11,22 @@ Needs clang, libbpf and kernel 5.9 or newer.
 
 ```sh
 make
-sudo make install
+sudo make install                          # PREFIX=/usr/local by default
+sudo systemctl enable --now ditchddos-xdp@eth0
+```
+
+`make install` puts `ditchddos-xdp` in `$(PREFIX)/bin`, the BPF object in `$(PREFIX)/lib/ditchddos/`
+and `ditchddos-xdp@.service` in `/etc/systemd/system`. The object path is compiled into the tool, so a
+different `PREFIX` needs it at build time too. The object stays out of `/etc/ditchddos`, which the L7
+service account can write, because root loads it into the kernel.
+
+The unit is a template: enable one instance per interface. Each instance starts before the network is
+configured, follows its interface (`BindsTo=` the device), and is required by `ditchddos.service`, so
+the L7 backend starts after it. Without an instance, L7 depends on nothing here.
+
+```sh
+systemctl reload ditchddos-xdp@eth0        # attaches again: swaps the program in place, no gap
+systemctl stop ditchddos-xdp@eth0          # detaches eth0, and stops ditchddos.service with it
 ```
 
 ## Use
@@ -37,6 +52,14 @@ ditchddos-xdp detach                       # stops filtering, keeps the maps and
 `attach` whitelists local address space (RFC1918, CGNAT, loopback, link-local, IPv6 ULA), because a
 list or ban that catches those sources cuts off the host's own infrastructure. Pass `-B` on a host
 that shares a private segment with untrusted neighbours.
+
+## Access for the L7 service
+
+Pins are created `0600` for root, and opening one needs read and write permission on it. When a
+`ditchddos` group exists (the L7 `make install` creates it), `attach` gives that group the pin
+directory (`0750`) and every pin (`0660`), and adds search permission for others to the bpffs root,
+which systemd mounts `0700`. `-g GROUP` names another group. Created the group after attaching? Attach
+again, or `systemctl reload ditchddos-xdp@IFACE`.
 
 ## Filters
 
@@ -71,8 +94,9 @@ servers are all whitelisted with `cidr add pass`. It also turns off the SYN-ACK 
 
 ## Reloading
 
-Running `attach` again swaps the program in place without a gap. The maps live in bpffs, so they are
-empty after a reboot. If a build changes a map definition, `attach` refuses the old pins: remove
+Running `attach` again swaps the program in place without a gap; under systemd that is
+`systemctl reload`, while `restart` detaches first. The maps live in bpffs, so they are empty after a
+reboot. If a build changes a map definition, `attach` refuses the old pins: remove
 `/sys/fs/bpf/ditchddos`, attach again and restart the L7 backend, which holds descriptors to the old
 maps and reports `enforced: false` until then.
 

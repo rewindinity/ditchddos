@@ -5,6 +5,7 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
+#include <grp.h>
 #include <limits.h>
 #include <linux/if_link.h>
 #include <net/if.h>
@@ -15,12 +16,17 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
 #include <time.h>
 #include <unistd.h>
 
 #include "ditchddos_maps.h"
 
-#define DEFAULT_OBJECT "/etc/ditchddos/xdp/ditchddos_kern.o"
+#ifndef DEFAULT_OBJECT
+#define DEFAULT_OBJECT "/usr/local/lib/ditchddos/ditchddos_kern.o"
+#endif
+#define SERVICE_GROUP "ditchddos"
+#define BPF_FS_MAGIC 0xcafe4a11
 #define NSEC_PER_SEC 1000000000ULL
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 
@@ -136,7 +142,7 @@ static void fail(const char *format, ...)
 static void usage(void)
 {
 	fputs("usage: ditchddos-xdp [-d pin_dir] COMMAND\n"
-	      "  attach [-o object] [-P preset,...|none] [-B] IFACE...\n"
+	      "  attach [-o object] [-P preset,...|none] [-B] [-g group] IFACE...\n"
 	      "  detach [IFACE...]\n"
 	      "  status\n"
 	      "  limit [NAME VALUE]...\n"
@@ -149,7 +155,8 @@ static void usage(void)
 	      "  cidr add pass|geoblock|malicious|manual PREFIX [SET_ID]\n"
 	      "  cidr del PREFIX\n"
 	      "  cidr load pass|geoblock|malicious|manual SET_ID FILE\n"
-	      "  -B: do not whitelist local address space, for untrusted private segments\n",
+	      "  -B: do not whitelist local address space, for untrusted private segments\n"
+	      "  -g: group that may open the pins (default: " SERVICE_GROUP " if it exists)\n",
 	      stderr);
 	exit(2);
 }
@@ -447,27 +454,84 @@ static int attach_interface(struct bpf_program *program, const char *ifname)
 	return 0;
 }
 
+static void grant_entry(const char *path, gid_t gid, mode_t mode)
+{
+	if (chown(path, (uid_t)-1, gid) || chmod(path, mode))
+		fail("granting group access to %s: %s", path, strerror(errno));
+}
+
+/*
+ * Pins are created 0600 for their creator, and BPF_OBJ_GET checks read and write permission on the
+ * pin itself, so the group needs both on every pin and search permission on the way there.
+ */
+static void grant_group_access(gid_t gid)
+{
+	char parent[PATH_MAX], path[PATH_MAX], *slash;
+	struct dirent *entry;
+	struct statfs fs;
+	struct stat st;
+	DIR *dir;
+
+	grant_entry(pin_dir, gid, 0750);
+	dir = opendir(pin_dir);
+	if (!dir)
+		fail("opening %s: %s", pin_dir, strerror(errno));
+	while ((entry = readdir(dir))) {
+		if (entry->d_name[0] == '.')
+			continue;
+		pin_path(path, sizeof(path), entry->d_name);
+		grant_entry(path, gid, 0660);
+	}
+	closedir(dir);
+
+	if ((size_t)snprintf(parent, sizeof(parent), "%s", pin_dir) >= sizeof(parent))
+		fail("pin path too long: %s", pin_dir);
+	for (slash = parent + strlen(parent) - 1; slash > parent && *slash == '/'; slash--)
+		*slash = '\0';
+	slash = strrchr(parent, '/');
+	if (!slash || slash == parent)
+		return;
+	*slash = '\0';
+	/* systemd mounts bpffs 0700, which hides every pin from other accounts. */
+	if (statfs(parent, &fs) || fs.f_type != BPF_FS_MAGIC || stat(parent, &st) ||
+	    (st.st_mode & S_IXOTH))
+		return;
+	if (chmod(parent, (st.st_mode & 07777) | S_IXOTH))
+		fail("allowing search of %s: %s", parent, strerror(errno));
+}
+
 static int cmd_attach(int argc, char **argv)
 {
-	const char *object_path = DEFAULT_OBJECT, *preset_list = NULL;
+	const char *object_path = DEFAULT_OBJECT, *preset_list = NULL, *group_name = NULL;
 	struct bpf_object *object;
 	struct bpf_program *program;
+	struct group *group;
 	char config_path[PATH_MAX];
-	int opt, fresh, failed = 0, trust_local = 1;
+	int opt, fresh, failed = 0, trust_local = 1, grant = 0;
+	gid_t gid = 0;
 
 	optind = 1;
-	while ((opt = getopt(argc, argv, "o:P:B")) != -1) {
+	while ((opt = getopt(argc, argv, "o:P:Bg:")) != -1) {
 		if (opt == 'o')
 			object_path = optarg;
 		else if (opt == 'P')
 			preset_list = optarg;
 		else if (opt == 'B')
 			trust_local = 0;
+		else if (opt == 'g')
+			group_name = optarg;
 		else
 			usage();
 	}
 	if (optind >= argc)
 		usage();
+	group = getgrnam(group_name ? group_name : SERVICE_GROUP);
+	if (!group && group_name)
+		fail("unknown group %s", group_name);
+	if (group) {
+		gid = group->gr_gid;
+		grant = 1;
+	}
 
 	if (mkdir(pin_dir, 0700) && errno != EEXIST)
 		fail("creating %s: %s", pin_dir, strerror(errno));
@@ -508,6 +572,8 @@ static int cmd_attach(int argc, char **argv)
 			failed = 1;
 
 	bpf_object__close(object);
+	if (grant)
+		grant_group_access(gid);
 	return failed;
 }
 

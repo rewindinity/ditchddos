@@ -1,0 +1,13 @@
+{
+  "role": { "mode": "waf-only", "xdp": true },
+  "node_id": "worker-1",
+  "cluster": {
+    "api_key": "REPLACE-with-the-output-of-openssl-rand-hex-32",
+    "api_bind": "0.0.0.0:9443",
+    "tls": {
+      "cert_path": "certs/cluster/worker-10.0.0.11.pem",
+      "key_path": "certs/cluster/worker-10.0.0.11.key",
+      "ca_path": "certs/cluster/ca.pem"
+    }
+  }
+}

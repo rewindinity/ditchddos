@@ -94,7 +94,7 @@ const LINK_PIN_PREFIX: &str = "link_";
 #[derive(Debug, Error)]
 pub enum XdpError {
     #[error(
-        "failed to open pinned eBPF map `{path}`: {source} (this needs CAP_BPF and access to the pin directory)"
+        "failed to open pinned eBPF map `{path}`: {source} (this needs CAP_BPF and read-write access to the pin, which `ditchddos-xdp attach` grants to the `ditchddos` group)"
     )]
     Open {
         path: PathBuf,

@@ -51,7 +51,7 @@ pub struct CliArgs {
     #[arg(long = "no-xdp", global = true)]
     pub no_xdp: bool,
 
-    /// Base directory for DitchDDoS configuration, ipsets, certs, templates, and xdp objects.
+    /// Base directory for DitchDDoS configuration, ipsets, certs, templates and state.
     #[arg(
         long = "base-dir",
         env = "DITCHDDOS_BASE_DIR",

@@ -23,6 +23,13 @@ type LateRefresh = Arc<OnceLock<NodeRefresh>>;
 fn main() -> Result<ExitCode> {
     let args = CliArgs::parse();
     init_logging(&args);
+    if matches!(
+        args.command,
+        Some(Command::Setup(_) | Command::Admin { .. })
+    ) && !act_as_base_owner(&args)
+    {
+        return Ok(ExitCode::FAILURE);
+    }
 
     match &args.command {
         Some(Command::CheckConfig) => Ok(run_check_config(&args)),
@@ -51,6 +58,27 @@ fn main() -> Result<ExitCode> {
     }
 }
 
+fn act_as_base_owner(args: &CliArgs) -> bool {
+    match ditchddos_l7::layout::act_as_base_owner(args.base_dir()) {
+        Ok(None) => true,
+        Ok(Some(account)) => {
+            eprintln!(
+                "Writing as {account}, the owner of {}, so that the service can read what this \
+                 writes.",
+                args.base_dir().display()
+            );
+            true
+        }
+        Err(err) => {
+            eprintln!(
+                "cannot switch to the owner of {}: {err}",
+                args.base_dir().display()
+            );
+            false
+        }
+    }
+}
+
 /// The format comes from the file as it stands before startup, which may still sync it from
 /// PostgreSQL or create it. Commands print for a person, so they always log text.
 fn init_logging(args: &CliArgs) {
@@ -68,7 +96,10 @@ fn init_logging(args: &CliArgs) {
             .unwrap_or_default(),
     };
 
-    let subscriber = tracing_subscriber::fmt().with_env_filter(filter);
+    // Under systemd stdout is the journal, which shows escape codes literally.
+    let subscriber = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()));
     match format {
         LogFormat::Text => subscriber.init(),
         LogFormat::Json => subscriber
@@ -122,7 +153,7 @@ fn run_admin(args: &CliArgs, action: &AdminCommand) -> ExitCode {
         } => {
             let password = match (password_file, generate) {
                 (_, true) => recovery::generate_password().ok_or_else(|| "no randomness".into()),
-                (Some(file), false) => std::fs::read_to_string(file)
+                (Some(file), false) => ditchddos_l7::layout::read_as_invoker(file)
                     .map_err(|err| format!("{}: {err}", file.display()))
                     .map(|text| text.lines().next().unwrap_or_default().to_string()),
                 (None, false) => prompt_new_password(),

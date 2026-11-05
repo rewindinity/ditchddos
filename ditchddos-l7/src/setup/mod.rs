@@ -54,6 +54,27 @@ fn print_outcome(applied: &Applied, out: &mut impl FnMut(&str)) {
     for note in &applied.notes {
         out(note);
     }
+    if let Some(hint) = xdp_hint(&applied.config) {
+        out(&hint);
+    }
+}
+
+/// Repeated after the summary, because the role step that first said it has scrolled away.
+fn xdp_hint(config: &DitchConfig) -> Option<String> {
+    let role = config.role?;
+    if !role.xdp || !crate::cli::OperatingMode::from(role.mode).runs_waf() {
+        return None;
+    }
+    let found = detect::detect(&config.xdp.bpf_pin_dir);
+    if !found.xdp_interfaces.is_empty() {
+        return None;
+    }
+    let command = found
+        .attach_command
+        .unwrap_or_else(|| detect::attach_command(&config.xdp.bpf_pin_dir, "<interface>"));
+    Some(format!(
+        "The XDP filter is not attached anywhere yet. Attach it to the uplink as root: {command}"
+    ))
 }
 
 /// Runs before anything is bound: in the console when there is one, otherwise in the browser.
@@ -128,7 +149,7 @@ pub async fn command(args: &CliArgs, setup: &SetupArgs) -> Result<(), String> {
 }
 
 fn read_secret_file(path: &Path) -> Result<String, String> {
-    std::fs::read_to_string(path)
+    crate::layout::read_as_invoker(path)
         .map(|text| text.lines().next().unwrap_or_default().trim().to_string())
         .map_err(|err| format!("{}: {err}", path.display()))
 }

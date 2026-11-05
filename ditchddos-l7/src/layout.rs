@@ -43,11 +43,86 @@ pub enum LayoutError {
         "active XDP is required (pass `--no-xdp` to run L7-only), but pinned eBPF map `{map_path}` was not found"
     )]
     MissingBpfMap { map_path: PathBuf },
+
+    #[error(
+        "active XDP is required, but this account may not open `{path}`; `ditchddos-xdp attach` grants access to the `ditchddos` group, so attach again once that group exists, or pass `--no-xdp` to run L7-only"
+    )]
+    BpfPinDenied { path: PathBuf },
 }
 
 pub const BANS_FILE: &str = "bans.json";
 
-/// Manages the `/etc/ditchddos` disk directory hierarchy for config, ipsets, certs, templates, and XDP objects.
+#[cfg(unix)]
+static BASE_OWNER: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+
+/// Switches a root-run command to the account that owns the base directory, so that what it
+/// writes stays readable by the service running as that account. Returns the name of that account.
+/// Changing ownership afterwards instead would follow symlinks that account can plant. Only the
+/// effective ids change, so that [`read_as_invoker`] can still read files only root may read.
+#[cfg(unix)]
+pub fn act_as_base_owner(base_dir: &Path) -> std::io::Result<Option<String>> {
+    use std::os::unix::fs::MetadataExt;
+
+    // SAFETY: `geteuid` has no preconditions.
+    if unsafe { libc::geteuid() } != 0 {
+        return Ok(None);
+    }
+    let Ok(meta) = fs::metadata(base_dir) else {
+        return Ok(None);
+    };
+    if meta.uid() == 0 {
+        return Ok(None);
+    }
+    // SAFETY: the process is still single-threaded, so the static entry is not overwritten while
+    // the name is copied out of it.
+    let name = unsafe {
+        let entry = libc::getpwuid(meta.uid());
+        (!entry.is_null()).then(|| {
+            std::ffi::CStr::from_ptr((*entry).pw_name)
+                .to_string_lossy()
+                .into_owned()
+        })
+    }
+    .unwrap_or_else(|| format!("uid {}", meta.uid()));
+    // SAFETY: plain system calls on integers; groups go first, while still root.
+    let switched = unsafe {
+        libc::setgroups(0, std::ptr::null()) == 0
+            && libc::setegid(meta.gid()) == 0
+            && libc::seteuid(meta.uid()) == 0
+    };
+    if !switched {
+        return Err(std::io::Error::last_os_error());
+    }
+    let _ = BASE_OWNER.set(meta.uid());
+    Ok(Some(name))
+}
+
+#[cfg(not(unix))]
+pub fn act_as_base_owner(_base_dir: &Path) -> std::io::Result<Option<String>> {
+    Ok(None)
+}
+
+/// Reads a file named on the command line with the rights of whoever ran the command, such as a
+/// password file only root may read, even after [`act_as_base_owner`].
+pub fn read_as_invoker(path: &Path) -> std::io::Result<String> {
+    #[cfg(unix)]
+    if let Some(&owner) = BASE_OWNER.get() {
+        // SAFETY: the saved set-user-ID is still root, so both calls only move the effective ID.
+        if unsafe { libc::seteuid(0) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let read = fs::read_to_string(path);
+        // SAFETY: as above.
+        if unsafe { libc::seteuid(owner) } != 0 {
+            // Carrying on as root would write files the service cannot read.
+            std::process::abort();
+        }
+        return read;
+    }
+    fs::read_to_string(path)
+}
+
+/// Manages the `/etc/ditchddos` disk directory hierarchy for config, ipsets, certs, and templates.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirectoryLayout {
     base_dir: PathBuf,
@@ -62,8 +137,6 @@ pub struct DirectoryLayout {
     certs_custom_dir: PathBuf,
     templates_dir: PathBuf,
     templates_errors_dir: PathBuf,
-    xdp_dir: PathBuf,
-    xdp_kern_obj: PathBuf,
     state_dir: PathBuf,
 }
 
@@ -93,8 +166,6 @@ impl DirectoryLayout {
         let templates_dir = base_dir.join("templates");
         let templates_errors_dir = templates_dir.join("errors");
 
-        let xdp_dir = base_dir.join("xdp");
-        let xdp_kern_obj = xdp_dir.join("ditchddos_kern.o");
         let state_dir = base_dir.join("state");
 
         Self {
@@ -110,8 +181,6 @@ impl DirectoryLayout {
             certs_custom_dir,
             templates_dir,
             templates_errors_dir,
-            xdp_dir,
-            xdp_kern_obj,
             state_dir,
         }
     }
@@ -130,7 +199,6 @@ impl DirectoryLayout {
             &self.certs_custom_dir,
             &self.templates_dir,
             &self.templates_errors_dir,
-            &self.xdp_dir,
             &self.state_dir,
         ];
 
@@ -191,16 +259,27 @@ impl DirectoryLayout {
 
     /// Verifies that all expected eBPF maps are pinned under `pin_dir`.
     pub fn verify_xdp_environment(&self, pin_dir: &Path) -> Result<(), LayoutError> {
-        if !pin_dir.is_dir() {
-            return Err(LayoutError::MissingBpfPinDir {
-                pin_dir: pin_dir.to_path_buf(),
-            });
+        let denied = |path: &Path| LayoutError::BpfPinDenied {
+            path: path.to_path_buf(),
+        };
+        match fs::metadata(pin_dir) {
+            Ok(meta) if meta.is_dir() => {}
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                return Err(denied(pin_dir));
+            }
+            _ => {
+                return Err(LayoutError::MissingBpfPinDir {
+                    pin_dir: pin_dir.to_path_buf(),
+                });
+            }
         }
 
         for map_name in EXPECTED_BPF_MAPS {
             let map_path = pin_dir.join(map_name);
-            if !map_path.exists() {
-                return Err(LayoutError::MissingBpfMap { map_path });
+            match map_path.try_exists() {
+                Ok(true) => {}
+                Ok(false) => return Err(LayoutError::MissingBpfMap { map_path }),
+                Err(_) => return Err(denied(&map_path)),
             }
         }
 
@@ -288,16 +367,6 @@ impl DirectoryLayout {
     pub fn templates_errors_dir(&self) -> &Path {
         &self.templates_errors_dir
     }
-
-    #[must_use]
-    pub fn xdp_dir(&self) -> &Path {
-        &self.xdp_dir
-    }
-
-    #[must_use]
-    pub fn xdp_kern_obj(&self) -> &Path {
-        &self.xdp_kern_obj
-    }
 }
 
 #[cfg(test)]
@@ -319,11 +388,6 @@ mod tests {
         assert!(layout.certs_acme_dir().is_dir());
         assert!(layout.certs_custom_dir().is_dir());
         assert!(layout.templates_errors_dir().is_dir());
-        assert!(layout.xdp_dir().is_dir());
-        assert_eq!(
-            layout.xdp_kern_obj(),
-            tmp.path().join("xdp").join("ditchddos_kern.o")
-        );
 
         assert!(layout.templates_errors_dir().join("403.html").is_file());
         assert!(layout.templates_errors_dir().join("429.html").is_file());

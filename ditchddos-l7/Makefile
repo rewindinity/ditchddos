@@ -1,0 +1,53 @@
+CARGO       ?= cargo
+PREFIX      ?= /usr/local
+BINDIR      ?= $(PREFIX)/bin
+CONFDIR     ?= /etc/ditchddos
+UNITDIR     ?= /etc/systemd/system
+SYSUSERSDIR ?= /etc/sysusers.d
+SERVICE     := ditchddos
+BIN         := target/release/ditchddos
+BUILD       := target/install
+SUBST       := sed -e 's|@BINDIR@|$(BINDIR)|g' -e 's|@CONFDIR@|$(CONFDIR)|g'
+
+all:
+	$(CARGO) build --release --locked --bin ditchddos
+
+# Built only when missing, so that `make && sudo make install` does not compile as root.
+$(BIN):
+	$(CARGO) build --release --locked --bin ditchddos
+
+$(BUILD)/%: systemd/% FORCE | $(BUILD)
+	$(SUBST) $< >$@
+
+$(BUILD):
+	mkdir -p $(BUILD)
+
+install: $(BIN) $(BUILD)/ditchddos.service $(BUILD)/sysusers.conf
+	install -D -m 755 $(BIN) $(DESTDIR)$(BINDIR)/ditchddos
+	install -D -m 644 $(BUILD)/ditchddos.service $(DESTDIR)$(UNITDIR)/ditchddos.service
+	install -D -m 644 $(BUILD)/sysusers.conf $(DESTDIR)$(SYSUSERSDIR)/ditchddos.conf
+	install -d -m 750 $(DESTDIR)$(CONFDIR)
+	@if [ -z "$(DESTDIR)" ]; then \
+		if command -v systemd-sysusers >/dev/null; then \
+			systemd-sysusers $(SYSUSERSDIR)/ditchddos.conf; \
+		elif ! getent passwd $(SERVICE) >/dev/null; then \
+			useradd --system --user-group --home-dir $(CONFDIR) --no-create-home \
+				--shell /usr/sbin/nologin $(SERVICE); \
+		fi; \
+		chown -R $(SERVICE):$(SERVICE) $(CONFDIR); \
+		if command -v systemctl >/dev/null; then systemctl daemon-reload; fi; \
+		echo "Installed. Next:"; \
+		echo "  systemctl enable --now ditchddos-xdp@<interface>   (skip without XDP)"; \
+		echo "  systemctl enable --now ditchddos"; \
+		echo "  journalctl -u ditchddos   (shows the setup URL on a first start)"; \
+	fi
+
+uninstall:
+	rm -f $(DESTDIR)$(BINDIR)/ditchddos $(DESTDIR)$(UNITDIR)/ditchddos.service \
+		$(DESTDIR)$(SYSUSERSDIR)/ditchddos.conf
+	@echo "$(CONFDIR) and the $(SERVICE) account were kept."
+
+clean:
+	$(CARGO) clean
+
+.PHONY: all install uninstall clean FORCE

@@ -1,0 +1,32 @@
+{
+  "role": { "mode": "all", "xdp": false },
+  "node_id": "app-1",
+  "listeners": {
+    "panel_bind": "10.0.1.5:8998",
+    "acme_contact_email": "ops@example.com",
+    "trusted_proxies": ["10.0.0.0/24"],
+    "proxy_protocol": "v2",
+    "client_ip_header": "none"
+  },
+  "panel": {
+    "admin_username": "admin",
+    "host": "10.0.1.5",
+    "tls": { "mode": "self_signed" }
+  },
+  "domains": [
+    {
+      "domain": "shop.example.com",
+      "mode": {
+        "type": "proxy",
+        "backends": [
+          { "url": "http://10.0.2.10:8080" },
+          { "url": "http://10.0.2.11:8080" },
+          { "url": "http://10.0.2.12:8080", "backup": true }
+        ],
+        "balancing": "least_connections",
+        "health_path": "/healthz"
+      },
+      "tls": { "mode": "acme" }
+    }
+  ]
+}

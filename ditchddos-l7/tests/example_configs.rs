@@ -1,0 +1,103 @@
+use ditchddos_l7::OperatingMode;
+use ditchddos_l7::config::ConfigEngine;
+use ditchddos_l7::config_check::check_config;
+use ditchddos_l7::layout::DirectoryLayout;
+use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+use std::fs;
+use std::path::{Path, PathBuf};
+use tempfile::TempDir;
+
+fn example(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("examples/configs")
+        .join(name)
+}
+
+fn write_pair(base: &Path, stem: &str, names: &[&str], issuer: Option<&Issuer<'_, &KeyPair>>) {
+    let params = CertificateParams::new(
+        names
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect::<Vec<_>>(),
+    )
+    .expect("params");
+    let key = KeyPair::generate().expect("key");
+    let cert = match issuer {
+        Some(issuer) => params.signed_by(&key, issuer),
+        None => params.self_signed(&key),
+    }
+    .expect("certificate");
+    fs::create_dir_all(base.join(stem).parent().expect("parent")).expect("directory");
+    fs::write(base.join(format!("{stem}.pem")), cert.pem()).expect("certificate file");
+    fs::write(base.join(format!("{stem}.key")), key.serialize_pem()).expect("key file");
+}
+
+/// The files the examples name, as the setup or an operator would put them in place.
+fn base_dir_with_certificates() -> TempDir {
+    let tmp = TempDir::new().expect("tempdir");
+    let base = tmp.path();
+    let mut ca_params = CertificateParams::new(Vec::new()).expect("params");
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca_key = KeyPair::generate().expect("key");
+    let ca = ca_params.clone().self_signed(&ca_key).expect("ca");
+    fs::create_dir_all(base.join("certs/cluster")).expect("directory");
+    fs::write(base.join("certs/cluster/ca.pem"), ca.pem()).expect("ca file");
+    let issuer = Issuer::from_params(&ca_params, &ca_key);
+    write_pair(
+        base,
+        "certs/cluster/panel-client",
+        &["ditchddos-panel"],
+        Some(&issuer),
+    );
+    write_pair(
+        base,
+        "certs/cluster/worker-10.0.0.11",
+        &["10.0.0.11"],
+        Some(&issuer),
+    );
+    write_pair(
+        base,
+        "certs/custom/static.example.com",
+        &["static.example.com"],
+        None,
+    );
+    tmp
+}
+
+#[test]
+fn every_example_configuration_passes_the_checks_of_its_role() {
+    for (name, mode) in [
+        ("single-node.json", OperatingMode::All),
+        ("panel.json", OperatingMode::PanelOnly),
+        ("worker.json", OperatingMode::WafOnly),
+        ("behind-load-balancer.json", OperatingMode::All),
+    ] {
+        let config = ConfigEngine::read_file(&example(name)).expect(name);
+        let role = config.role.expect("every example names its role");
+        assert_eq!(OperatingMode::from(role.mode), mode, "{name}");
+
+        let tmp = base_dir_with_certificates();
+        let layout = DirectoryLayout::new(tmp.path());
+        layout.ensure_directories().expect("layout");
+        check_config(&config, &layout, mode).unwrap_or_else(|err| panic!("{name}: {err}"));
+    }
+}
+
+#[test]
+fn the_cluster_examples_fit_together() {
+    let panel = ConfigEngine::read_file(&example("panel.json")).expect("panel");
+    let worker = ConfigEngine::read_file(&example("worker.json")).expect("worker");
+
+    assert_eq!(panel.cluster.api_key, worker.cluster.api_key);
+    assert!(
+        panel
+            .cluster
+            .worker_nodes
+            .contains(&"https://10.0.0.11:9443".to_string())
+    );
+    assert!(worker.cluster.api_bind.ends_with(":9443"));
+    assert!(
+        worker.domains.is_empty(),
+        "workers get domains from the panel"
+    );
+}

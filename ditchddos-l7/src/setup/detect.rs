@@ -33,13 +33,9 @@ pub fn detect(pin_dir: &Path) -> Detected {
     let uplink = std::fs::read_to_string("/proc/net/route")
         .ok()
         .and_then(|routes| default_route_interface(&routes));
-    let attach_command = uplink.as_ref().map(|uplink| {
-        if pin_dir == Path::new(DEFAULT_BPF_PIN_DIR) {
-            format!("ditchddos-xdp attach {uplink}")
-        } else {
-            format!("ditchddos-xdp -d {} attach {uplink}", pin_dir.display())
-        }
-    });
+    let attach_command = uplink
+        .as_ref()
+        .map(|uplink| attach_command(pin_dir, uplink));
     let mut addresses: Vec<IpAddr> = crate::bans::local_addresses()
         .into_iter()
         .filter(|ip| !ip.is_loopback())
@@ -56,6 +52,15 @@ pub fn detect(pin_dir: &Path) -> Detected {
         xdp_interfaces,
         uplink,
         attach_command,
+    }
+}
+
+/// The packaged unit only knows the default pin directory.
+pub fn attach_command(pin_dir: &Path, interface: &str) -> String {
+    if pin_dir == Path::new(DEFAULT_BPF_PIN_DIR) {
+        format!("systemctl enable --now ditchddos-xdp@{interface}")
+    } else {
+        format!("ditchddos-xdp -d {} attach {interface}", pin_dir.display())
     }
 }
 
@@ -158,6 +163,18 @@ mod tests {
                       ens3\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0\n";
         assert_eq!(default_route_interface(routes).as_deref(), Some("ens3"));
         assert_eq!(default_route_interface("Iface\tDestination\n"), None);
+    }
+
+    #[test]
+    fn the_attach_command_names_the_templated_unit() {
+        assert_eq!(
+            attach_command(Path::new(DEFAULT_BPF_PIN_DIR), "ens3"),
+            "systemctl enable --now ditchddos-xdp@ens3"
+        );
+        assert_eq!(
+            attach_command(Path::new("/sys/fs/bpf/other"), "ens3"),
+            "ditchddos-xdp -d /sys/fs/bpf/other attach ens3"
+        );
     }
 
     #[tokio::test]

@@ -1,0 +1,21 @@
+[Unit]
+Description=DitchDDoS XDP filter (L3/L4) on %i
+BindsTo=sys-subsystem-net-devices-%i.device
+After=sys-subsystem-net-devices-%i.device local-fs.target
+# Filtering starts before the network is configured, and before the L7 backend opens the maps.
+Wants=network-pre.target
+Before=network-pre.target ditchddos.service shutdown.target
+Conflicts=shutdown.target
+DefaultDependencies=no
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=@BINDIR@/ditchddos-xdp attach %i
+# Attaching again swaps the program in place; a restart would detach first and leave a gap.
+ExecReload=@BINDIR@/ditchddos-xdp attach %i
+ExecStop=@BINDIR@/ditchddos-xdp detach %i
+
+[Install]
+WantedBy=multi-user.target
+RequiredBy=ditchddos.service
