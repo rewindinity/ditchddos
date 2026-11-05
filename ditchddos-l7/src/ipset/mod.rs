@@ -1,3 +1,4 @@
+pub mod algebra;
 mod parser;
 mod snapshot;
 
@@ -14,7 +15,11 @@ use tracing::{info, warn};
 
 use ip_network::IpNetwork;
 
-pub use parser::{InvalidCidrLine, ParsedCidrList, parse_cidr_entry, parse_cidr_list};
+pub use algebra::{RangeSet, range_to_networks};
+pub(crate) use parser::{CidrLine, classify_cidr_line};
+pub use parser::{
+    InvalidCidrLine, ParsedCidrList, parse_cidr_entry, parse_cidr_list, parse_range_entry,
+};
 pub use snapshot::{IpSetCategory, IpSetInfo, IpSetLookup, IpSetSnapshot};
 
 use snapshot::LoadedSet;

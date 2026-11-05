@@ -120,6 +120,8 @@ struct IpSetView {
     xdp: Option<bool>,
     /// Whether the preset that blocks this kind of set at L3 is on.
     preset_enabled: Option<bool>,
+    /// The feed that writes this file, which refuses uploads and deletes while it does.
+    feed: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -171,7 +173,7 @@ fn outcomes<T>(replies: Vec<NodeReply<T>>) -> Vec<NodeOutcome> {
         .collect()
 }
 
-fn query_param(uri: &Uri, name: &str) -> Option<String> {
+pub(super) fn query_param(uri: &Uri, name: &str) -> Option<String> {
     uri.query()?.split('&').find_map(|pair| {
         let (key, value) = pair.split_once('=')?;
         (key == name).then(|| {
@@ -618,6 +620,15 @@ impl Panel {
                 Err(refused) => reply(Err::<(), _>(refused)),
             },
             (&Method::GET, ["xdp", "drops"]) => reply(Ok(self.drop_series(hours_param(req.uri())))),
+
+            (&Method::GET, ["feeds"]) => reply(Ok::<_, Refusal>(self.feeds_view().await)),
+            (&Method::POST, ["feeds", name, "update"]) => reply(self.update_feed(name).await),
+            (&Method::POST, ["feeds", name, "apply-held"]) => {
+                reply(self.apply_held_feed(name).await)
+            }
+            (&Method::GET, ["feeds", name, "history"]) => {
+                reply(self.feed_history(name, req.uri()).await)
+            }
 
             (&Method::GET, ["ipsets"]) => reply(Ok(self.ip_sets())),
             (&Method::PUT, ["ipsets", category, file]) => {
@@ -1235,14 +1246,16 @@ impl Panel {
                     | FileKind::Bans
                     | FileKind::Certificate => (None, None),
                 };
+                let file = set
+                    .path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
                 IpSetView {
                     category,
                     name: set.name.clone(),
-                    file: set
-                        .path
-                        .file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_default(),
+                    feed: crate::feeds::owner_of(&config.feeds, category, &file),
+                    file,
                     ipv4_prefixes: set.ipv4_prefixes,
                     ipv6_prefixes: set.ipv6_prefixes,
                     invalid_lines: set.invalid_lines,
@@ -1283,6 +1296,7 @@ impl Panel {
         req: Request<Incoming>,
     ) -> Result<Vec<IpSetView>, Refusal> {
         let kind = parse_ipset_kind(category)?;
+        self.refuse_feed_file(kind, file)?;
         if !kind.accepts_name(file) {
             return Err(Refusal::unprocessable(
                 "use a name like PL.cidr: letters, digits, dots, dashes and underscores",
@@ -1320,8 +1334,19 @@ impl Panel {
         Ok(self.ip_sets())
     }
 
+    fn refuse_feed_file(&self, kind: FileKind, file: &str) -> Result<(), Refusal> {
+        match crate::feeds::owner_of(&self.context.engine.load().feeds, kind, file) {
+            Some(feed) => Err(Refusal::new(
+                StatusCode::CONFLICT,
+                format!("{file} is written by the feed {feed}; remove the feed first"),
+            )),
+            None => Ok(()),
+        }
+    }
+
     async fn delete_ip_set(&self, category: &str, file: &str) -> Result<Vec<IpSetView>, Refusal> {
         let kind = parse_ipset_kind(category)?;
+        self.refuse_feed_file(kind, file)?;
         let name = file.to_owned();
         let removed = self
             .on_files(move |files| files.remove(kind, &name))

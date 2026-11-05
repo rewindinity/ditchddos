@@ -51,6 +51,7 @@ pub(super) enum ActivityKind {
     Sessions,
     Import,
     ApiKey,
+    Feed,
 }
 
 impl ActivityKind {
@@ -66,6 +67,7 @@ impl ActivityKind {
             Self::Sessions => "sessions",
             Self::Import => "import",
             Self::ApiKey => "api_key",
+            Self::Feed => "feed",
         }
     }
 }

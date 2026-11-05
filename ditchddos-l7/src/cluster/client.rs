@@ -10,7 +10,7 @@ use crate::tls::RenewalStatus;
 use crate::waf::BanPreset;
 use crate::xdp::BanList;
 use bytes::Bytes;
-use http::header::{AUTHORIZATION, CONTENT_LENGTH, HOST, HeaderValue};
+use http::header::{AUTHORIZATION, CONTENT_ENCODING, CONTENT_LENGTH, HOST, HeaderValue};
 use http::{Method, Request, StatusCode, Uri};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper_util::rt::TokioIo;
@@ -30,6 +30,8 @@ const QUERY_TIMEOUT: Duration = Duration::from_secs(15);
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 /// An ACME order waits for the CA to validate the domain.
 const RENEW_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+/// A feed may take five minutes to download, and the node waits for its guards.
+const FEED_TIMEOUT: Duration = Duration::from_secs(6 * 60);
 /// Below the notifier's poll interval, so one slow node does not hold back the next round.
 const REPORT_TIMEOUT: Duration = Duration::from_secs(4);
 const MAX_REPLY_BYTES: usize = 64 * 1024 * 1024;
@@ -137,6 +139,18 @@ impl ClusterClient {
         body: Bytes,
         time_limit: Duration,
     ) -> Result<Bytes, ClusterError> {
+        self.request_encoded(node, method, path, (body, false), time_limit)
+            .await
+    }
+
+    async fn request_encoded(
+        &self,
+        node: &NodeAddress,
+        method: Method,
+        path: &str,
+        body: (Bytes, bool),
+        time_limit: Duration,
+    ) -> Result<Bytes, ClusterError> {
         tokio::time::timeout(time_limit, self.exchange(node, method, path, body))
             .await
             .map_err(|_| ClusterError::Timeout)?
@@ -147,7 +161,7 @@ impl ClusterClient {
         node: &NodeAddress,
         method: Method,
         path: &str,
-        body: Bytes,
+        (body, gzipped): (Bytes, bool),
     ) -> Result<Bytes, ClusterError> {
         let connect = TcpStream::connect((node.host.as_str(), node.port));
         let stream = tokio::time::timeout(CONNECT_TIMEOUT, connect)
@@ -158,12 +172,16 @@ impl ClusterClient {
 
         let host = HeaderValue::from_str(&node.host)
             .map_err(|err| ClusterError::Protocol(err.to_string()))?;
-        let req = Request::builder()
+        let mut req = Request::builder()
             .method(method)
             .uri(format!("{API_PREFIX}/{path}"))
             .header(HOST, host)
             .header(AUTHORIZATION, self.authorization.clone())
-            .header(CONTENT_LENGTH, body.len())
+            .header(CONTENT_LENGTH, body.len());
+        if gzipped {
+            req = req.header(CONTENT_ENCODING, "gzip");
+        }
+        let req = req
             .body(Full::new(body))
             .map_err(|err| ClusterError::Protocol(err.to_string()))?;
 
@@ -208,7 +226,15 @@ impl ClusterClient {
         bytes: Vec<u8>,
     ) -> Result<(), ClusterError> {
         let path = format!("files/{}/{}", file.kind.as_str(), file.name);
-        self.request(node, Method::PUT, &path, bytes.into(), UPLOAD_TIMEOUT)
+        let body = if bytes.len() > super::files::GZIP_ABOVE_BYTES {
+            let packed = super::files::gzip(bytes)
+                .await
+                .map_err(|err| ClusterError::Protocol(err.to_string()))?;
+            (Bytes::from(packed), true)
+        } else {
+            (Bytes::from(bytes), false)
+        };
+        self.request_encoded(node, Method::PUT, &path, body, UPLOAD_TIMEOUT)
             .await
             .map(drop)
     }
@@ -344,6 +370,44 @@ impl ClusterClient {
         limits: Bytes,
     ) -> Result<XdpNodeStatus, ClusterError> {
         self.json(node, Method::PUT, "xdp/limits", limits, QUERY_TIMEOUT)
+            .await
+    }
+
+    pub(super) async fn feeds(
+        &self,
+        node: &NodeAddress,
+    ) -> Result<crate::feeds::FeedsReport, ClusterError> {
+        self.json(node, Method::GET, "feeds", Bytes::new(), QUERY_TIMEOUT)
+            .await
+    }
+
+    pub(super) async fn update_feed(
+        &self,
+        node: &NodeAddress,
+        name: &str,
+    ) -> Result<Vec<crate::feeds::RunSummary>, ClusterError> {
+        let path = format!("feeds/{name}/update");
+        self.json(node, Method::POST, &path, Bytes::new(), FEED_TIMEOUT)
+            .await
+    }
+
+    pub(super) async fn apply_held_feed(
+        &self,
+        node: &NodeAddress,
+        name: &str,
+    ) -> Result<crate::feeds::RunRecord, ClusterError> {
+        let path = format!("feeds/{name}/apply-held");
+        self.json(node, Method::POST, &path, Bytes::new(), UPLOAD_TIMEOUT)
+            .await
+    }
+
+    pub(super) async fn feed_history(
+        &self,
+        node: &NodeAddress,
+        name: &str,
+    ) -> Result<Vec<crate::feeds::RunRecord>, ClusterError> {
+        let path = format!("feeds/{name}/history");
+        self.json(node, Method::GET, &path, Bytes::new(), QUERY_TIMEOUT)
             .await
     }
 

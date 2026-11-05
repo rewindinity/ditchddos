@@ -11,6 +11,10 @@ use thiserror::Error;
 use tracing::warn;
 
 const MAX_CIDR_BYTES: usize = 64 * 1024 * 1024;
+/// A bad-network feed such as bitwire's runs to tens of megabytes even once aggregated.
+const MAX_MALICIOUS_BYTES: usize = 256 * 1024 * 1024;
+/// Smaller bodies go as they are.
+pub(crate) const GZIP_ABOVE_BYTES: usize = 64 * 1024;
 const MAX_BANS_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CERT_BYTES: usize = 256 * 1024;
 const MAX_NAME_COMPONENT_BYTES: usize = 128;
@@ -62,14 +66,15 @@ impl FileKind {
     #[must_use]
     pub const fn max_bytes(self) -> usize {
         match self {
-            Self::Geoip | Self::Malicious | Self::Uptime | Self::Proxies => MAX_CIDR_BYTES,
+            Self::Malicious => MAX_MALICIOUS_BYTES,
+            Self::Geoip | Self::Uptime | Self::Proxies => MAX_CIDR_BYTES,
             Self::Template => MAX_TEMPLATE_BYTES as usize,
             Self::Bans => MAX_BANS_BYTES,
             Self::Certificate => MAX_CERT_BYTES,
         }
     }
 
-    fn dir(self, layout: &DirectoryLayout) -> &Path {
+    pub(crate) fn dir(self, layout: &DirectoryLayout) -> &Path {
         match self {
             Self::Geoip => layout.ipsets_geoip_dir(),
             Self::Malicious => layout.ipsets_malicious_dir(),
@@ -288,6 +293,40 @@ fn collect_names(
         }
     }
     Ok(())
+}
+
+/// Off the async runtime, which a 50 MB list would otherwise hold for a while.
+pub(crate) async fn gzip(bytes: Vec<u8>) -> io::Result<Vec<u8>> {
+    use tokio::io::AsyncWriteExt;
+    let handle = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        handle.block_on(async move {
+            let mut encoder = async_compression::tokio::write::GzipEncoder::new(Vec::new());
+            encoder.write_all(&bytes).await?;
+            encoder.shutdown().await?;
+            Ok(encoder.into_inner())
+        })
+    })
+    .await
+    .map_err(io::Error::other)?
+}
+
+/// `None` when the decoded body would exceed `limit`.
+pub(crate) async fn gunzip(bytes: bytes::Bytes, limit: usize) -> io::Result<Option<Vec<u8>>> {
+    use tokio::io::AsyncReadExt;
+    let handle = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        handle.block_on(async move {
+            let mut out = Vec::new();
+            async_compression::tokio::bufread::GzipDecoder::new(&bytes[..])
+                .take(limit as u64 + 1)
+                .read_to_end(&mut out)
+                .await?;
+            Ok((out.len() <= limit).then_some(out))
+        })
+    })
+    .await
+    .map_err(io::Error::other)?
 }
 
 /// Only the owner can read the result, which is what a private key or a password needs.

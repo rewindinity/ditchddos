@@ -71,6 +71,11 @@ export const api = {
   updatePresets: (presets) => request("PUT", "settings/xdp", { json: presets }),
 
   ipSets: () => request("GET", "ipsets"),
+  feeds: () => request("GET", "feeds"),
+  updateFeed: (name) => request("POST", `feeds/${segment(name)}/update`),
+  applyHeldFeed: (name) => request("POST", `feeds/${segment(name)}/apply-held`),
+  feedHistory: (name, node) =>
+    request("GET", `feeds/${segment(name)}/history${node ? `?node=${encodeURIComponent(node)}` : ""}`),
   uploadIpSet: (category, file, content, xdp) =>
     request("PUT", `ipsets/${category}/${segment(file)}?xdp=${xdp}`, { body: content }),
   deleteIpSet: (category, file) => request("DELETE", `ipsets/${category}/${segment(file)}`),

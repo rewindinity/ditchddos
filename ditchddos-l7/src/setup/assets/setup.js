@@ -311,11 +311,35 @@ function drawNotifications() {
   ];
 }
 
+const MONITOR_LISTS = [
+  ["hetrixtools", "HetrixTools"],
+  ["uptimerobot", "UptimeRobot"],
+  ["betterstack", "Better Stack"],
+];
+
 function drawDomain() {
-  const domain = answers.domain ?? { domain: "", backend_url: "", static_root: null, certificate: "acme" };
+  const domain = answers.domain ?? {
+    domain: "", backend_url: "", static_root: null, certificate: "acme", uptime_monitor: false, monitor_feeds: [],
+  };
+  domain.monitor_feeds ??= [];
   const commit = () => {
     answers.domain = domain.domain ? { ...domain, backend_url: domain.backend_url || null } : null;
   };
+  const lists = el("div.setup-card");
+  const drawLists = () => {
+    clear(lists);
+    if (!domain.uptime_monitor) return;
+    lists.append(el("p.hint", "Monitors are recognized by address. These lists keep the addresses current:"));
+    for (const [name, label] of MONITOR_LISTS) {
+      lists.append(toggle(domain.monitor_feeds.includes(name), (on) => {
+        domain.monitor_feeds = on
+          ? [...domain.monitor_feeds.filter((other) => other !== name), name]
+          : domain.monitor_feeds.filter((other) => other !== name);
+        commit();
+      }, `Fetch the ${label} list`, "Refreshed every 12 hours; a list that shrinks by half waits for review."));
+    }
+  };
+  drawLists();
   return [
     field("Domain name", input(domain.domain, (value) => { domain.domain = value.trim(); commit(); }, {
       placeholder: "shop.example.com",
@@ -329,6 +353,12 @@ function drawDomain() {
     }, { placeholder: "http://127.0.0.1:8080" })),
     field("Certificate", segmented(domain.certificate, [["acme", "Let's Encrypt"]], () => {}, "Certificate"),
       "Custom certificates can be uploaded in the panel."),
+    toggle(domain.uptime_monitor, (value) => {
+      domain.uptime_monitor = value;
+      commit();
+      drawLists();
+    }, "Answer uptime monitors directly", "Their checks get a short answer and never reach the backend."),
+    lists,
   ];
 }
 
@@ -344,6 +374,10 @@ function summaryRows() {
   rows.push(["Statistics", answers.statistics.mode]);
   if (runsPanel()) rows.push(["Workers", String(answers.cluster.worker_nodes.length)]);
   if (answers.domain) rows.push(["First domain", answers.domain.domain]);
+  if (answers.domain?.uptime_monitor) {
+    const lists = answers.domain.monitor_feeds ?? [];
+    rows.push(["Uptime monitors", lists.length ? `answered directly; lists from ${lists.join(", ")}` : "answered directly"]);
+  }
   return rows;
 }
 

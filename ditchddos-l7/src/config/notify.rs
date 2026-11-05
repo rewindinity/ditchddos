@@ -27,10 +27,14 @@ pub enum NotificationEvent {
     NodeDown,
     XdpNotEnforced,
     TelemetryDown,
+    /// Three failed runs in a row, or no success for three intervals.
+    FeedUpdateFailed,
+    /// The shrink guard kept the previous list.
+    FeedHeld,
 }
 
 impl NotificationEvent {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
         Self::AttackL7,
         Self::AttackL3,
         Self::CertRenewalFailed,
@@ -38,6 +42,8 @@ impl NotificationEvent {
         Self::NodeDown,
         Self::XdpNotEnforced,
         Self::TelemetryDown,
+        Self::FeedUpdateFailed,
+        Self::FeedHeld,
     ];
 
     /// Events of a domain honour a webhook's `domains` filter; the rest concern a whole node.
@@ -160,6 +166,11 @@ impl Ratio {
     #[must_use]
     pub const fn from_milli(milli: u32) -> Self {
         Self { milli }
+    }
+
+    #[must_use]
+    pub const fn milli(self) -> u32 {
+        self.milli
     }
 
     #[must_use]

@@ -1,3 +1,4 @@
+use crate::feeds::{Feeds, RunSummary};
 use crate::tls::{AcmeManager, RenewalStatus};
 use serde::{Deserialize, Serialize};
 use std::io;
@@ -13,21 +14,37 @@ use tracing::{debug, info};
 
 const MAX_REQUEST_BYTES: u64 = 4096;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
-/// An ACME order waits for the CA to validate the domain.
-pub const REPLY_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+/// An ACME order waits for the CA to validate the domain, and a feed may take five minutes to
+/// download before its guards run.
+pub const REPLY_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 /// One JSON line each way, then the connection closes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 pub enum ControlRequest {
-    RenewCertificate { domain: String },
+    RenewCertificate {
+        domain: String,
+    },
+    /// Every feed when `name` is left out.
+    UpdateFeeds {
+        #[serde(default)]
+        name: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum ControlReply {
     Renewed { status: RenewalStatus },
+    FeedsUpdated { runs: Vec<RunSummary> },
     Failed { error: String },
+}
+
+/// What the socket can reach on this node.
+#[derive(Clone, Default)]
+pub struct ControlTargets {
+    pub acme: Option<Arc<AcmeManager>>,
+    pub feeds: Option<Feeds>,
 }
 
 #[derive(Debug, Error)]
@@ -56,7 +73,8 @@ pub enum ControlError {
     Reply(#[source] serde_json::Error),
 }
 
-/// Lets `ditchddos cert renew` reach the node that serves the HTTP-01 answers.
+/// Lets `ditchddos cert renew` reach the node that serves the HTTP-01 answers, and
+/// `ditchddos feeds update` the node that fetches the feeds.
 #[derive(Debug)]
 pub struct ControlServer {
     path: PathBuf,
@@ -67,6 +85,20 @@ impl ControlServer {
     pub async fn start(
         path: impl Into<PathBuf>,
         acme: Arc<AcmeManager>,
+    ) -> Result<Self, ControlError> {
+        Self::start_with(
+            path,
+            ControlTargets {
+                acme: Some(acme),
+                feeds: None,
+            },
+        )
+        .await
+    }
+
+    pub async fn start_with(
+        path: impl Into<PathBuf>,
+        targets: ControlTargets,
     ) -> Result<Self, ControlError> {
         let path = path.into();
         let io_error = |source| ControlError::Io {
@@ -89,9 +121,9 @@ impl ControlServer {
         info!(path = %path.display(), "Control socket listening");
         let task = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
-                let acme = Arc::clone(&acme);
+                let targets = targets.clone();
                 tokio::spawn(async move {
-                    if let Err(err) = serve(stream, &acme).await {
+                    if let Err(err) = serve(stream, &targets).await {
                         debug!(%err, "Control connection ended early");
                     }
                 });
@@ -107,7 +139,7 @@ impl ControlServer {
     }
 }
 
-async fn serve(stream: UnixStream, acme: &AcmeManager) -> io::Result<()> {
+async fn serve(stream: UnixStream, targets: &ControlTargets) -> io::Result<()> {
     let (read, mut write) = stream.into_split();
     let mut line = String::new();
     let mut reader = BufReader::new(read.take(MAX_REQUEST_BYTES));
@@ -116,15 +148,32 @@ async fn serve(stream: UnixStream, acme: &AcmeManager) -> io::Result<()> {
         .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
 
     let reply = match serde_json::from_str::<ControlRequest>(&line) {
-        Ok(ControlRequest::RenewCertificate { domain }) => {
-            info!(%domain, "Certificate renewal requested on the control socket");
-            match acme.renew_now(&domain).await {
-                Ok(status) => ControlReply::Renewed { status },
-                Err(err) => ControlReply::Failed {
-                    error: err.to_string(),
-                },
+        Ok(ControlRequest::RenewCertificate { domain }) => match &targets.acme {
+            Some(acme) => {
+                info!(%domain, "Certificate renewal requested on the control socket");
+                match acme.renew_now(&domain).await {
+                    Ok(status) => ControlReply::Renewed { status },
+                    Err(err) => ControlReply::Failed {
+                        error: err.to_string(),
+                    },
+                }
             }
-        }
+            None => ControlReply::Failed {
+                error: "this node orders no ACME certificates".to_string(),
+            },
+        },
+        Ok(ControlRequest::UpdateFeeds { name }) => match &targets.feeds {
+            Some(feeds) => {
+                info!(feed = ?name, "Feed update requested on the control socket");
+                match feeds.update_now(name.as_deref()).await {
+                    Ok(runs) => ControlReply::FeedsUpdated { runs },
+                    Err(error) => ControlReply::Failed { error },
+                }
+            }
+            None => ControlReply::Failed {
+                error: "this node runs no feeds".to_string(),
+            },
+        },
         Err(err) => ControlReply::Failed {
             error: format!("unreadable request: {err}"),
         },

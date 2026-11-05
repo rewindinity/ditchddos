@@ -107,6 +107,13 @@ async fn start(adjust: impl FnOnce(&mut DitchConfig)) -> Harness {
         }),
         manual_bans: manual.clone(),
         certificates: Default::default(),
+        feeds: Some(ditchddos_l7::feeds::Feeds::new(
+            engine.clone(),
+            layout.clone(),
+            ip_sets.clone(),
+            OperatingMode::All,
+            None,
+        )),
     })
     .await
     .expect("start panel");
@@ -340,6 +347,10 @@ async fn every_api_route_needs_a_session() {
         (Method::PUT, "/api/ipsets/geoip/PL.cidr"),
         (Method::DELETE, "/api/ipsets/geoip/PL.cidr"),
         (Method::PUT, "/api/ipsets/geoip/PL.cidr/xdp"),
+        (Method::GET, "/api/feeds"),
+        (Method::POST, "/api/feeds/monitors/update"),
+        (Method::POST, "/api/feeds/monitors/apply-held"),
+        (Method::GET, "/api/feeds/monitors/history"),
         (Method::GET, "/api/templates/403.html"),
         (Method::PUT, "/api/templates/403.html"),
         (Method::GET, "/api/bans"),
@@ -1728,6 +1739,7 @@ async fn start_with_bind(panel: PanelConfig, bind: &str) -> Result<PanelServer, 
         local: None,
         manual_bans: ManualBans::in_memory(),
         certificates: Default::default(),
+        feeds: None,
     })
     .await
 }
@@ -2401,4 +2413,124 @@ async fn upstream_health_lists_this_node() {
         nodes,
         json!([{ "node": "edge-1", "domains": [], "error": null }])
     );
+}
+
+/// Serves the same plain list to every request, for feeds to fetch.
+async fn list_server(body: &'static str) -> String {
+    use hyper::service::service_fn;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let service = service_fn(|_req| async move {
+                    Ok::<_, std::convert::Infallible>(http::Response::new(Full::new(Bytes::from(
+                        body,
+                    ))))
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+    format!("http://{addr}/monitors.txt")
+}
+
+#[tokio::test]
+async fn feeds_are_listed_updated_on_request_and_own_their_files() {
+    let url = list_server("45.8.8.1\n45.8.8.2\n").await;
+    let harness = start(move |config| {
+        config.feeds = serde_json::from_value(json!({ "sources": [{
+            "name": "monitors", "category": "uptime", "url": url, "allow_insecure": true,
+        }] }))
+        .expect("feeds");
+    })
+    .await;
+    let call = harness.login().await;
+
+    let view = harness.get("/api/feeds", &call).await;
+    assert_eq!(view.status, StatusCode::OK, "{:?}", view.body);
+    let view = view.json();
+    assert_eq!(view["fetch_on"], "panel");
+    let presets: Vec<&str> = view["presets"]
+        .as_array()
+        .expect("presets")
+        .iter()
+        .filter_map(|preset| preset["name"].as_str())
+        .collect();
+    assert_eq!(presets, ["hetrixtools", "uptimerobot", "betterstack"]);
+    assert_eq!(view["nodes"][0]["node"], "edge-1");
+    assert_eq!(
+        view["nodes"][0]["report"]["feeds"][0]["file"],
+        "uptime/monitors.cidr"
+    );
+
+    let updated = harness
+        .send(
+            Method::POST,
+            "/api/feeds/monitors/update",
+            Vec::new(),
+            &call,
+        )
+        .await;
+    assert_eq!(updated.status, StatusCode::OK, "{:?}", updated.body);
+    assert_eq!(
+        updated.json()[0]["result"][0]["record"]["outcome"],
+        "updated"
+    );
+    assert!(
+        harness
+            .ip_sets
+            .load()
+            .lookup("45.8.8.2".parse().expect("ip"))
+            .is_uptime_monitor()
+    );
+    activity_has(&harness, &call, |entry| {
+        entry["kind"] == "feed" && entry["summary"] == "Updated feed monitors now"
+    })
+    .await;
+
+    let history = harness
+        .get("/api/feeds/monitors/history", &call)
+        .await
+        .json();
+    assert_eq!(history[0]["outcome"], "updated");
+    let sets = harness.get("/api/ipsets", &call).await.json();
+    assert_eq!(sets[0]["feed"], "monitors");
+
+    for method in [Method::PUT, Method::DELETE] {
+        let refused = harness
+            .send(
+                method.clone(),
+                "/api/ipsets/uptime/Monitors.cidr",
+                b"45.8.8.9\n".to_vec(),
+                &call,
+            )
+            .await;
+        assert_eq!(refused.status, StatusCode::CONFLICT, "{method}");
+        assert!(
+            refused.error().contains("feed monitors"),
+            "{}",
+            refused.error()
+        );
+    }
+
+    let held = harness
+        .send(
+            Method::POST,
+            "/api/feeds/monitors/apply-held",
+            Vec::new(),
+            &call,
+        )
+        .await;
+    assert_eq!(held.status, StatusCode::CONFLICT);
+    assert!(held.error().contains("no held result"), "{}", held.error());
+    let unknown = harness
+        .send(Method::POST, "/api/feeds/nope/update", Vec::new(), &call)
+        .await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND);
+    harness.shutdown().await;
 }

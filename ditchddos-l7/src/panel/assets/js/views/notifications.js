@@ -26,6 +26,8 @@ const EVENTS = [
   ["node_down", "A worker stopped syncing"],
   ["xdp_not_enforced", "XDP stopped dropping packets"],
   ["telemetry_down", "The statistics database is unreachable"],
+  ["feed_update_failed", "An IP set feed stopped updating"],
+  ["feed_held", "A feed update shrank the list and waits for review"],
 ];
 const MODES = [["baseline", "Above normal traffic"], ["fixed", "Above fixed thresholds"]];
 

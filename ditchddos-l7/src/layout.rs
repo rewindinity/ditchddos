@@ -313,6 +313,17 @@ impl DirectoryLayout {
     }
 
     #[must_use]
+    pub fn feeds_state_file(&self) -> PathBuf {
+        self.state_dir.join("feeds.json")
+    }
+
+    /// Results the shrink guard held back, one `<name>.held.cidr` each.
+    #[must_use]
+    pub fn feeds_held_dir(&self) -> PathBuf {
+        self.state_dir.join("feeds")
+    }
+
+    #[must_use]
     pub fn ban_snapshot_file(&self) -> PathBuf {
         self.state_dir.join("ban-snapshot.json")
     }

@@ -14,6 +14,7 @@ const KINDS = {
   sessions: "Sessions",
   import: "Import",
   api_key: "API key",
+  feed: "Feed",
 };
 
 function changes(entry) {

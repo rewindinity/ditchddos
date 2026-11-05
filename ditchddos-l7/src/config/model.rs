@@ -73,6 +73,7 @@ pub struct DitchConfig {
     pub xdp: XdpConfig,
     pub acme: AcmeConfig,
     pub notifications: super::NotificationsConfig,
+    pub feeds: super::FeedsConfig,
     /// Added to the built-in JA4 list for every domain, so new tool versions need no release.
     pub ja4_tool_fingerprints: Vec<String>,
     pub domains: Vec<DomainConfig>,
@@ -164,6 +165,7 @@ impl Default for DitchConfig {
             xdp: XdpConfig::default(),
             acme: AcmeConfig::default(),
             notifications: super::NotificationsConfig::default(),
+            feeds: super::FeedsConfig::default(),
             ja4_tool_fingerprints: Vec::new(),
             domains: Vec::new(),
         }

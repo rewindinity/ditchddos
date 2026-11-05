@@ -629,6 +629,24 @@ impl<C: Console> Wizard<'_, C> {
         } else {
             (None, None)
         };
+        let uptime_monitor = self.yes(
+            "Answer uptime monitors directly, so their checks never reach the backend",
+            false,
+        )?;
+        let mut monitor_feeds = Vec::new();
+        if uptime_monitor {
+            self.console.say(
+                "  Monitors are recognized by address. These lists keep the addresses current:",
+            );
+            for preset in crate::feeds::PRESETS
+                .iter()
+                .filter(|preset| preset.category == crate::config::FeedCategory::Uptime)
+            {
+                if self.yes(&format!("  Fetch {} ({})", preset.name, preset.url), false)? {
+                    monitor_feeds.push(preset.name.to_string());
+                }
+            }
+        }
         let is_dir = target.starts_with('/');
         answers.domain = Some(DomainAnswers {
             domain,
@@ -637,6 +655,8 @@ impl<C: Console> Wizard<'_, C> {
             certificate,
             cert_path,
             key_path,
+            uptime_monitor,
+            monitor_feeds,
         });
         Ok(())
     }
@@ -849,6 +869,10 @@ pub(crate) mod tests {
             "shop.example.com",
             "",
             "",
+            "y",
+            "y",
+            "",
+            "y",
             "",
         ]);
 
@@ -872,6 +896,14 @@ pub(crate) mod tests {
         assert_eq!(config.panel.admin_username, "ops");
         assert_eq!(config.cluster.worker_nodes, ["http://127.0.0.1:9443"]);
         assert_eq!(config.domains[0].domain, "shop.example.com");
+        assert!(config.domains[0].uptime_monitor.enabled);
+        let feeds: Vec<&str> = config
+            .feeds
+            .sources
+            .iter()
+            .map(|source| source.name.as_str())
+            .collect();
+        assert_eq!(feeds, ["hetrixtools", "betterstack"]);
         assert!(console.output.contains("Use at least 12 characters."));
         assert!(
             console

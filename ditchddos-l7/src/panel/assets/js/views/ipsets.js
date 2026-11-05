@@ -83,7 +83,12 @@ export async function render(root) {
             ? empty(`No ${label.toLowerCase()} loaded`)
             : table(
                 [
-                  { title: "Set", cell: (set) => el("strong", set.name) },
+                  {
+                    title: "Set",
+                    cell: (set) => (set.feed
+                      ? [el("strong", set.name), el("span.hint", ` from feed ${set.feed}`)]
+                      : el("strong", set.name)),
+                  },
                   { title: "IPv4 subnets", cell: (set) => count(set.ipv4_prefixes) },
                   { title: "IPv6 subnets", cell: (set) => count(set.ipv6_prefixes) },
                   {
@@ -111,7 +116,7 @@ export async function render(root) {
                   },
                   {
                     title: "",
-                    cell: (set) =>
+                    cell: (set) => set.feed ? "" :
                       button("", async () => {
                         const sure = await confirmDialog({
                           title: `Delete ${set.name}?`,

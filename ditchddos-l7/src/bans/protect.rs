@@ -75,6 +75,10 @@ impl ProtectedNetworks {
         }
     }
 
+    pub fn networks(&self) -> impl Iterator<Item = IpNetwork> + '_ {
+        self.0.iter().map(|(network, _)| *network)
+    }
+
     #[must_use]
     pub fn conflict(&self, target: BanTarget) -> Option<String> {
         self.0

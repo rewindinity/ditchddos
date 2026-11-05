@@ -205,6 +205,17 @@ impl Worker {
         key: Option<&str>,
         body: Vec<u8>,
     ) -> (StatusCode, Bytes) {
+        self.call_encoded(method, path, key, body, None).await
+    }
+
+    async fn call_encoded(
+        &self,
+        method: Method,
+        path: &str,
+        key: Option<&str>,
+        body: Vec<u8>,
+        encoding: Option<&str>,
+    ) -> (StatusCode, Bytes) {
         let stream = TcpStream::connect(self.api.local_addr())
             .await
             .expect("connect");
@@ -220,6 +231,9 @@ impl Worker {
             .header(CONTENT_LENGTH, body.len());
         if let Some(key) = key {
             req = req.header(AUTHORIZATION, format!("Bearer {key}"));
+        }
+        if let Some(encoding) = encoding {
+            req = req.header(http::header::CONTENT_ENCODING, encoding);
         }
         let req = req.body(Full::new(Bytes::from(body))).expect("request");
 
@@ -1777,6 +1791,7 @@ async fn the_panel_drives_a_worker_it_does_not_run_on() {
         local: None,
         manual_bans: ManualBans::load(panel.layout.bans_file()).expect("manual bans"),
         certificates: Default::default(),
+        feeds: None,
     })
     .await
     .expect("panel");
@@ -2036,4 +2051,133 @@ async fn upstream_health_is_reported_once_a_domain_has_traffic() {
     let domains = after[0].result.as_ref().expect("reply");
     assert_eq!(domains[0].domain, SITE);
     assert_eq!(domains[0].backends[0].url, "http://127.0.0.1:9");
+}
+
+#[tokio::test]
+async fn a_fifty_megabyte_set_reaches_the_worker_compressed() {
+    use std::fmt::Write as _;
+    let worker = Worker::start("edge-1").await;
+    let panel = Panel::new(&[&worker]);
+    let mut list = String::with_capacity(52 * 1024 * 1024);
+    let mut entry = 0u32;
+    while list.len() < 50 * 1024 * 1024 {
+        let _ = writeln!(
+            list,
+            "45.{}.{}.{}/32 # {:0>80}",
+            entry >> 16,
+            (entry >> 8) & 255,
+            entry & 255,
+            entry
+        );
+        entry += 1;
+    }
+    fs::write(
+        panel.layout.ipsets_malicious_dir().join("bitwire.cidr"),
+        &list,
+    )
+    .expect("write set");
+
+    let status = panel.sync().await;
+    assert!(status_of(&status, &worker).in_sync, "{status:?}");
+    let synced = worker.layout.ipsets_malicious_dir().join("bitwire.cidr");
+    assert_eq!(
+        fs::metadata(&synced).expect("synced").len(),
+        list.len() as u64
+    );
+    assert_eq!(fs::read(&synced).expect("read"), list.as_bytes());
+    let last = format!(
+        "45.{}.{}.{}",
+        (entry - 1) >> 16,
+        ((entry - 1) >> 8) & 255,
+        (entry - 1) & 255
+    );
+    assert!(
+        worker
+            .ip_sets
+            .load()
+            .lookup(last.parse().expect("ip"))
+            .is_malicious()
+    );
+}
+
+#[tokio::test]
+async fn files_each_node_fetches_for_itself_are_neither_sent_nor_removed() {
+    let worker = Worker::start("edge-1").await;
+    let panel = Panel::new(&[&worker]);
+    let feeds = serde_json::json!({ "fetch_on": "each_node", "sources": [{
+        "name": "monitors", "preset": "hetrixtools",
+    }] });
+    panel.edit(|config| {
+        config.feeds = serde_json::from_value(feeds.clone()).expect("feeds");
+    });
+    let uptime = |layout: &DirectoryLayout| layout.ipsets_uptime_dir().to_path_buf();
+    fs::write(uptime(&panel.layout).join("monitors.cidr"), "45.9.9.1\n").expect("panel copy");
+    fs::write(uptime(&panel.layout).join("shared.cidr"), "45.9.9.3\n").expect("shared");
+    fs::write(uptime(&worker.layout).join("monitors.cidr"), "45.9.9.2\n").expect("worker copy");
+
+    for _ in 0..2 {
+        let status = panel.sync().await;
+        assert!(status_of(&status, &worker).in_sync, "{status:?}");
+        assert_eq!(
+            fs::read_to_string(uptime(&worker.layout).join("monitors.cidr")).expect("kept"),
+            "45.9.9.2\n"
+        );
+    }
+    assert!(uptime(&worker.layout).join("shared.cidr").is_file());
+
+    panel.edit(|config| config.feeds.fetch_on = ditchddos_l7::config::FetchOn::Panel);
+    assert!(status_of(&panel.sync().await, &worker).in_sync);
+    assert_eq!(
+        fs::read_to_string(uptime(&worker.layout).join("monitors.cidr")).expect("sent"),
+        "45.9.9.1\n"
+    );
+}
+
+#[tokio::test]
+async fn a_gzipped_upload_is_decoded_and_one_that_inflates_past_the_limit_is_refused() {
+    use tokio::io::AsyncWriteExt;
+    async fn gzip(raw: &[u8]) -> Vec<u8> {
+        let mut encoder = async_compression::tokio::write::GzipEncoder::new(Vec::new());
+        encoder.write_all(raw).await.expect("write");
+        encoder.shutdown().await.expect("finish");
+        encoder.into_inner()
+    }
+    let worker = Worker::start("edge-1").await;
+    let path = "/cluster/v1/files/uptime/monitors.cidr";
+    let (code, body) = worker
+        .call_encoded(
+            Method::PUT,
+            path,
+            Some(API_KEY),
+            gzip(b"45.10.0.1\n").await,
+            Some("gzip"),
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK, "{body:?}");
+    let written = worker.layout.ipsets_uptime_dir().join("monitors.cidr");
+    assert_eq!(fs::read(&written).expect("written"), b"45.10.0.1\n");
+
+    let mut bomb = b"45.10.0.2\n".to_vec();
+    bomb.resize(64 * 1024 * 1024 + 1, b'#');
+    let (code, _) = worker
+        .call_encoded(
+            Method::PUT,
+            path,
+            Some(API_KEY),
+            gzip(&bomb).await,
+            Some("gzip"),
+        )
+        .await;
+    assert_eq!(code, StatusCode::PAYLOAD_TOO_LARGE);
+    let (code, _) = worker
+        .call_encoded(
+            Method::PUT,
+            path,
+            Some(API_KEY),
+            b"not gzip".to_vec(),
+            Some("gzip"),
+        )
+        .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    assert_eq!(fs::read(&written).expect("kept"), b"45.10.0.1\n");
 }

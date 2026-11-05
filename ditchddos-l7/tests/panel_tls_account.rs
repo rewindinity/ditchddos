@@ -124,6 +124,7 @@ async fn start(change: impl FnOnce(&mut DitchConfig)) -> Result<Node, PanelError
         local: None,
         manual_bans: ManualBans::in_memory(),
         certificates: Default::default(),
+        feeds: None,
     })
     .await?;
     Ok(Node {
@@ -207,6 +208,7 @@ async fn a_replaced_custom_certificate_is_served_without_a_restart() {
         local: None,
         manual_bans: ManualBans::in_memory(),
         certificates: Default::default(),
+        feeds: None,
     })
     .await
     .expect("start");

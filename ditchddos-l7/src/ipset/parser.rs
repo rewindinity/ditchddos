@@ -1,3 +1,4 @@
+use super::algebra::range_to_networks;
 use ip_network::IpNetwork;
 use std::net::IpAddr;
 
@@ -18,34 +19,70 @@ pub struct ParsedCidrList {
     pub first_invalid: Option<InvalidCidrLine>,
 }
 
-/// One IP address or CIDR subnet per line. `#` and `;` start a comment anywhere on a line, as in
-/// Spamhaus DROP (`1.10.16.0/20 ; SBL256894`).
+/// One IP address, CIDR subnet or dashed range (`a.b.c.d-e.f.g.h`) per line. `#` and `;` start a
+/// comment anywhere on a line, as in Spamhaus DROP (`1.10.16.0/20 ; SBL256894`).
 #[must_use]
 pub fn parse_cidr_list(content: &str) -> ParsedCidrList {
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     let mut parsed = ParsedCidrList::default();
 
     for (index, line) in content.lines().enumerate() {
-        let entry = line
-            .find(['#', ';'])
-            .map_or(line, |comment_start| &line[..comment_start])
-            .trim();
-        if entry.is_empty() {
-            continue;
-        }
-
-        if let Some(network) = parse_cidr_entry(entry) {
-            parsed.networks.push(network);
-        } else {
-            parsed.invalid_lines += 1;
-            parsed.first_invalid.get_or_insert_with(|| InvalidCidrLine {
-                line: index + 1,
-                text: entry.chars().take(MAX_INVALID_TEXT_CHARS).collect(),
-            });
+        match classify_cidr_line(line) {
+            CidrLine::Blank => {}
+            CidrLine::Network(network) => parsed.networks.push(network),
+            CidrLine::Range(start, end) => parsed
+                .networks
+                .extend(range_to_networks(start, end).unwrap_or_default()),
+            CidrLine::Invalid(entry) => {
+                parsed.invalid_lines += 1;
+                parsed.first_invalid.get_or_insert_with(|| InvalidCidrLine {
+                    line: index + 1,
+                    text: entry.chars().take(MAX_INVALID_TEXT_CHARS).collect(),
+                });
+            }
         }
     }
 
     parsed
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CidrLine<'a> {
+    Blank,
+    Network(IpNetwork),
+    Range(IpAddr, IpAddr),
+    Invalid(&'a str),
+}
+
+pub(crate) fn classify_cidr_line(line: &str) -> CidrLine<'_> {
+    let entry = line
+        .find(['#', ';'])
+        .map_or(line, |comment_start| &line[..comment_start])
+        .trim();
+    if entry.is_empty() {
+        return CidrLine::Blank;
+    }
+    if let Some(network) = parse_cidr_entry(entry) {
+        return CidrLine::Network(network);
+    }
+    match parse_range_entry(entry) {
+        Some((start, end)) => CidrLine::Range(start, end),
+        None => CidrLine::Invalid(entry),
+    }
+}
+
+/// Both ends in one family and in order. IPv4-mapped ends become IPv4, as single entries do.
+#[must_use]
+pub fn parse_range_entry(entry: &str) -> Option<(IpAddr, IpAddr)> {
+    let (start, end) = entry.split_once('-')?;
+    let start = start.trim().parse::<IpAddr>().ok()?.to_canonical();
+    let end = end.trim().parse::<IpAddr>().ok()?.to_canonical();
+    let ordered = match (start, end) {
+        (IpAddr::V4(a), IpAddr::V4(b)) => a <= b,
+        (IpAddr::V6(a), IpAddr::V6(b)) => a <= b,
+        _ => false,
+    };
+    ordered.then_some((start, end))
 }
 
 /// Host bits are truncated, matching `ipset`. IPv4-mapped entries become IPv4 because lookups
@@ -240,6 +277,43 @@ mod tests {
 
         let first_invalid = parsed.first_invalid.expect("line is invalid");
         assert_eq!(first_invalid.text, "ż".repeat(MAX_INVALID_TEXT_CHARS));
+    }
+
+    #[test]
+    fn dashed_ranges_become_their_minimal_cidr_cover() {
+        let parsed = parse_cidr_list(
+            "198.51.100.0-198.51.100.255\n\
+             203.0.113.4 - 203.0.113.11 # spaced\n\
+             2001:db8::-2001:db8::1\n\
+             ::ffff:192.0.2.0-::ffff:192.0.2.1\n",
+        );
+
+        assert_eq!(
+            parsed.networks,
+            vec![
+                network("198.51.100.0/24"),
+                network("203.0.113.4/30"),
+                network("203.0.113.8/30"),
+                network("2001:db8::/127"),
+                network("192.0.2.0/31"),
+            ]
+        );
+        assert_eq!(parsed.invalid_lines, 0);
+    }
+
+    #[test]
+    fn reversed_mixed_and_partial_ranges_are_invalid() {
+        for entry in [
+            "10.0.0.2-10.0.0.1",
+            "10.0.0.1-::1",
+            "10.0.0.1-",
+            "-10.0.0.1",
+            "10.0.0.0/24-10.0.1.0/24",
+            "10.0.0.1-10.0.0.2-10.0.0.3",
+        ] {
+            assert_eq!(parse_range_entry(entry), None, "accepted `{entry}`");
+            assert_eq!(parse_cidr_list(entry).invalid_lines, 1, "{entry}");
+        }
     }
 
     #[test]

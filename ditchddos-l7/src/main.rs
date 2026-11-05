@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use clap::Parser;
-use ditchddos_l7::cli::{AdminCommand, CertCommand};
+use ditchddos_l7::cli::{AdminCommand, CertCommand, FeedsCommand};
 use ditchddos_l7::config::{ConfigCheck, ConfigEngine, LogFormat, spawn_database_watch};
 use ditchddos_l7::config_check::{check_config, validate_config};
 use ditchddos_l7::layout::DirectoryLayout;
@@ -36,6 +36,9 @@ fn main() -> Result<ExitCode> {
         Some(Command::Cert {
             action: CertCommand::Renew { domain },
         }) => Ok(run_cert_renew(&args, domain)),
+        Some(Command::Feeds {
+            action: FeedsCommand::Update { name },
+        }) => Ok(run_feeds_update(&args, name.as_deref())),
         Some(Command::Admin { action }) => Ok(run_admin(&args, action)),
         Some(Command::Setup(setup)) => {
             let outcome = tokio::runtime::Runtime::new()
@@ -270,11 +273,89 @@ fn run_cert_renew(args: &CliArgs, domain: &str) -> ExitCode {
             eprintln!("{domain}: renewal failed: {error}");
             ExitCode::FAILURE
         }
+        Ok(ControlReply::FeedsUpdated { .. }) => {
+            eprintln!("{domain}: the node answered a different request");
+            ExitCode::FAILURE
+        }
         Err(err) => {
             eprintln!("{domain}: {err}");
             ExitCode::FAILURE
         }
     }
+}
+
+#[cfg(unix)]
+fn run_feeds_update(args: &CliArgs, name: Option<&str>) -> ExitCode {
+    use ditchddos_l7::control::{ControlReply, ControlRequest, send};
+    use ditchddos_l7::feeds::Outcome;
+
+    let layout = DirectoryLayout::with_config_path(args.base_dir(), args.config_path());
+    let request = ControlRequest::UpdateFeeds {
+        name: name.map(str::to_owned),
+    };
+    let sent = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| err.to_string())
+        .and_then(|runtime| {
+            runtime
+                .block_on(send(&layout.control_socket(), &request))
+                .map_err(|err| err.to_string())
+        });
+    let runs = match sent {
+        Ok(ControlReply::FeedsUpdated { runs }) => runs,
+        Ok(ControlReply::Failed { error }) => {
+            eprintln!("feeds: {error}");
+            return ExitCode::FAILURE;
+        }
+        Ok(ControlReply::Renewed { .. }) => {
+            eprintln!("feeds: the node answered a different request");
+            return ExitCode::FAILURE;
+        }
+        Err(err) => {
+            eprintln!("feeds: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if runs.is_empty() {
+        println!("No feeds are configured.");
+    }
+    let mut failed = false;
+    for run in runs {
+        match (run.record, run.error) {
+            (Some(record), error) => {
+                let outcome = match record.outcome {
+                    Outcome::Updated => "updated",
+                    Outcome::Unchanged => "unchanged",
+                    Outcome::NotModified => "not modified",
+                    Outcome::Held => "held for review",
+                    Outcome::Rejected => "rejected",
+                    Outcome::Failed => "failed",
+                };
+                failed |= matches!(record.outcome, Outcome::Rejected | Outcome::Failed);
+                let note = error.map(|error| format!("; {error}")).unwrap_or_default();
+                println!(
+                    "{}: {outcome}, {} entries (was {}){note}",
+                    run.feed, record.entries_after, record.entries_before
+                );
+            }
+            (None, error) => {
+                failed = true;
+                eprintln!("{}: {}", run.feed, error.unwrap_or_default());
+            }
+        }
+    }
+    if failed {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+#[cfg(not(unix))]
+fn run_feeds_update(_args: &CliArgs, _name: Option<&str>) -> ExitCode {
+    eprintln!("feeds: the control socket needs a Unix system");
+    ExitCode::FAILURE
 }
 
 #[cfg(not(unix))]
@@ -316,6 +397,10 @@ async fn run(mut args: CliArgs) -> Result<()> {
         .runs_panel()
         .then(|| ClusterManager::new(runtime.config_engine.clone(), runtime.layout.clone()));
     let cluster_sync = manager.as_ref().map(ClusterManager::spawn);
+    if let Some(manager) = &manager {
+        runtime.feeds.attach_cluster(manager.clone());
+    }
+    let feeds = runtime.feeds.spawn();
 
     let late_refresh: LateRefresh = Arc::default();
     #[cfg(unix)]
@@ -344,23 +429,7 @@ async fn run(mut args: CliArgs) -> Result<()> {
             None
         };
         #[cfg(unix)]
-        let control = match server.acme_manager() {
-            Some(acme) => {
-                match ditchddos_l7::control::ControlServer::start(
-                    runtime.layout.control_socket(),
-                    Arc::clone(acme),
-                )
-                .await
-                {
-                    Ok(control) => Some(control),
-                    Err(err) => {
-                        error!(%err, "Running without the control socket; `ditchddos cert renew` cannot reach this node");
-                        None
-                    }
-                }
-            }
-            None => None,
-        };
+        let control = start_control(&runtime, server.acme_manager().cloned()).await;
         let metrics = start_metrics(
             &runtime,
             Some(runtime.bans.clone()),
@@ -389,6 +458,7 @@ async fn run(mut args: CliArgs) -> Result<()> {
                         telemetry: server.telemetry().clone(),
                         bans: Some(runtime.bans.clone()),
                         upstreams: server.upstream_health().clone(),
+                        feeds: Some(runtime.feeds.clone()),
                     },
                 };
                 let certificates = PanelCertificates {
@@ -422,18 +492,7 @@ async fn run(mut args: CliArgs) -> Result<()> {
         let metrics = start_metrics(&runtime, None, None, manager.clone()).await?;
         let (acme, acme_stop, acme_task) = panel_only_acme(&runtime);
         #[cfg(unix)]
-        let control = match ditchddos_l7::control::ControlServer::start(
-            runtime.layout.control_socket(),
-            Arc::clone(&acme),
-        )
-        .await
-        {
-            Ok(control) => Some(control),
-            Err(err) => {
-                error!(%err, "Running without the control socket; `ditchddos cert renew` cannot reach this node");
-                None
-            }
-        };
+        let control = start_control(&runtime, Some(Arc::clone(&acme))).await;
         let certificates = PanelCertificates {
             registry: Arc::clone(&runtime.panel_certs),
             acme: Some(acme),
@@ -459,11 +518,32 @@ async fn run(mut args: CliArgs) -> Result<()> {
         }
     }
 
+    feeds.shutdown().await;
     if let Some(cluster_sync) = cluster_sync {
         cluster_sync.shutdown().await;
     }
 
     Ok(())
+}
+
+#[cfg(unix)]
+async fn start_control(
+    runtime: &RuntimeContext,
+    acme: Option<Arc<AcmeManager>>,
+) -> Option<ditchddos_l7::control::ControlServer> {
+    let targets = ditchddos_l7::control::ControlTargets {
+        acme,
+        feeds: Some(runtime.feeds.clone()),
+    };
+    match ditchddos_l7::control::ControlServer::start_with(runtime.layout.control_socket(), targets)
+        .await
+    {
+        Ok(control) => Some(control),
+        Err(err) => {
+            error!(%err, "Running without the control socket; `ditchddos cert renew` and `ditchddos feeds update` cannot reach this node");
+            None
+        }
+    }
 }
 
 /// A node keeps filtering without its metrics, so a port already taken is logged, not fatal.
@@ -533,6 +613,7 @@ async fn start_panel(
         local,
         manual_bans: runtime.manual_bans.clone(),
         certificates,
+        feeds: Some(runtime.feeds.clone()),
     })
     .await
     .context("failed to start the management panel")

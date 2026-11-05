@@ -92,6 +92,13 @@ struct Book {
     nodes: HashMap<String, NodeHealth>,
     renewal_failures: HashMap<(String, String), u64>,
     expiry_warnings: HashMap<(String, String), u64>,
+    feeds: HashMap<(String, String), FeedSeen>,
+}
+
+#[derive(Default)]
+struct FeedSeen {
+    failing: bool,
+    held_at: Option<u64>,
 }
 
 struct Outgoing {
@@ -246,6 +253,7 @@ impl Notifier {
         let mut outgoing = book.track_incidents(config, reports, now, &self.inner.discord);
         outgoing.extend(book.node_alerts(config, reports, statuses, now));
         outgoing.extend(book.certificate_alerts(reports, now));
+        outgoing.extend(book.feed_alerts(reports));
         drop(book);
 
         for out in outgoing {
@@ -799,6 +807,94 @@ impl Book {
         outgoing
     }
 
+    /// Edges only: a feed that keeps failing, or keeps the same result held, is announced once.
+    fn feed_alerts(&mut self, reports: &[(String, Result<NodeReport, String>)]) -> Vec<Outgoing> {
+        let mut outgoing = Vec::new();
+        let alert = |event, title: String, description: String, color, mention| Outgoing {
+            event,
+            domain: None,
+            message: Message {
+                title,
+                description,
+                color,
+                mention,
+                ..Message::default()
+            },
+        };
+        let mut listed = std::collections::HashSet::new();
+        for (node, report) in reports {
+            let Ok(report) = report else {
+                continue;
+            };
+            let place = escape_markdown(node, 200);
+            for feed in &report.feeds {
+                listed.insert((node.clone(), feed.name.clone()));
+                let seen = self
+                    .feeds
+                    .entry((node.clone(), feed.name.clone()))
+                    .or_default();
+                let name = escape_markdown(&feed.name, 100);
+                if feed.failing && !seen.failing {
+                    let why = if feed.consecutive_failures >= 3 {
+                        format!("failed {} times in a row", feed.consecutive_failures)
+                    } else {
+                        "has not updated for three of its intervals".to_string()
+                    };
+                    let mut message = alert(
+                        NotificationEvent::FeedUpdateFailed,
+                        format!("Feed not updating: {name}"),
+                        format!("**{name}** on {place} {why}. The last good list stays in use."),
+                        COLOR_ALERT,
+                        true,
+                    );
+                    if let Some(error) = &feed.last_error {
+                        message.message =
+                            message
+                                .message
+                                .field("Last error", escape_markdown(error, 500), false);
+                    }
+                    outgoing.push(message);
+                } else if !feed.failing && seen.failing {
+                    outgoing.push(alert(
+                        NotificationEvent::FeedUpdateFailed,
+                        format!("Feed updating again: {name}"),
+                        format!("**{name}** on {place} updated successfully."),
+                        COLOR_RESOLVED,
+                        false,
+                    ));
+                }
+                seen.failing = feed.failing;
+
+                let held_at = feed.held.as_ref().map(|held| held.at);
+                if let Some(held) = &feed.held
+                    && held_at != seen.held_at
+                {
+                    outgoing.push(alert(
+                        NotificationEvent::FeedHeld,
+                        format!("Feed update held: {name}"),
+                        format!(
+                            "A download of **{name}** on {place} lists {} entries against {} \
+                             before, so the previous list stays. Review it, then use Apply \
+                             anyway in the panel if the source really shrank.",
+                            thousands(held.entries),
+                            thousands(held.previous_entries)
+                        ),
+                        COLOR_WARNING,
+                        false,
+                    ));
+                }
+                seen.held_at = held_at;
+            }
+        }
+        self.feeds.retain(|(node, name), _| {
+            listed.contains(&(node.clone(), name.clone()))
+                || !reports
+                    .iter()
+                    .any(|(reported, report)| reported == node && report.is_ok())
+        });
+        outgoing
+    }
+
     fn certificate_alerts(
         &mut self,
         reports: &[(String, Result<NodeReport, String>)],
@@ -987,6 +1083,7 @@ mod tests {
                 telemetry_failing: false,
                 certificates: Vec::new(),
                 custom_certificates: Vec::new(),
+                feeds: Vec::new(),
             }),
         )
     }
@@ -1170,6 +1267,58 @@ mod tests {
             book.node_alerts(&config, &reports, &[synced], 1305).len(),
             1
         );
+    }
+
+    #[test]
+    fn feed_alerts_fire_on_edges_only() {
+        use crate::feeds::{FeedHealth, HeldResult};
+        let mut book = Book::default();
+        let with = |failing: bool, held: Option<u64>| {
+            let mut entry = report("panel", Vec::new());
+            if let Ok(report) = &mut entry.1 {
+                report.feeds = vec![FeedHealth {
+                    name: "hetrixtools".into(),
+                    failing,
+                    consecutive_failures: if failing { 3 } else { 0 },
+                    last_error: failing.then(|| "the server answered 503".into()),
+                    last_success: None,
+                    held: held.map(|at| HeldResult {
+                        at,
+                        entries: 20,
+                        previous_entries: 103,
+                        ..HeldResult::default()
+                    }),
+                }];
+            }
+            entry
+        };
+        let events = |out: Vec<Outgoing>| -> Vec<(NotificationEvent, String)> {
+            out.into_iter()
+                .map(|out| (out.event, out.message.title))
+                .collect()
+        };
+
+        assert!(book.feed_alerts(&[with(false, None)]).is_empty());
+        let failed = events(book.feed_alerts(&[with(true, None)]));
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].0, NotificationEvent::FeedUpdateFailed);
+        assert!(failed[0].1.contains("not updating"));
+        assert!(book.feed_alerts(&[with(true, None)]).is_empty());
+        let unreachable = ("panel".to_string(), Err("down".to_string()));
+        assert!(book.feed_alerts(&[unreachable]).is_empty());
+        let back = events(book.feed_alerts(&[with(false, None)]));
+        assert!(back[0].1.contains("again"));
+
+        let held = events(book.feed_alerts(&[with(false, Some(100))]));
+        assert_eq!(
+            held,
+            [(
+                NotificationEvent::FeedHeld,
+                "Feed update held: hetrixtools".to_string()
+            )]
+        );
+        assert!(book.feed_alerts(&[with(false, Some(100))]).is_empty());
+        assert_eq!(book.feed_alerts(&[with(false, Some(200))]).len(), 1);
     }
 
     #[test]

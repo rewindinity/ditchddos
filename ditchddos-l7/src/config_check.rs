@@ -22,6 +22,7 @@ pub fn validate_config(config: &DitchConfig) -> Result<(), String> {
     check_renewal_windows(config)?;
     check_xdp_limits(config)?;
     crate::config::validate_notifications(&config.notifications)?;
+    crate::feeds::validate_feeds(&config.feeds)?;
     check_panel(config)?;
 
     let listeners = &config.listeners;

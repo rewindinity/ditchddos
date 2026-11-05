@@ -83,6 +83,11 @@ pub enum Command {
         #[command(subcommand)]
         action: CertCommand,
     },
+    /// Asks the node running from the same base directory to update its IP set feeds now.
+    Feeds {
+        #[command(subcommand)]
+        action: FeedsCommand,
+    },
     /// Walks through the setup in the console, or with `--non-interactive` takes it from flags,
     /// then writes `config.json` and exits. An existing configuration is edited, keeping secrets
     /// that are not replaced.
@@ -177,6 +182,10 @@ pub struct SetupArgs {
     pub domain_cert: Option<PathBuf>,
     #[arg(long, requires = "domain_cert")]
     pub domain_key: Option<PathBuf>,
+    /// Answers the domain's uptime monitors directly, with their addresses from these lists:
+    /// `hetrixtools`, `uptimerobot`, `betterstack`, comma-separated or repeated.
+    #[arg(long, value_delimiter = ',', requires = "domain")]
+    pub monitor_feeds: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
@@ -193,6 +202,13 @@ pub enum AdminCommand {
     },
     /// Turns two-factor sign-in off and discards the recovery codes.
     DisableTotp,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum FeedsCommand {
+    /// Downloads one feed, or every feed without a name, through its guards, and waits for the
+    /// result.
+    Update { name: Option<String> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
@@ -346,6 +362,50 @@ mod tests {
             Some(Command::Admin {
                 action: AdminCommand::DisableTotp
             })
+        );
+    }
+
+    #[test]
+    fn feeds_update_takes_an_optional_name() {
+        for (argv, name) in [
+            (vec!["ditchddos", "feeds", "update"], None),
+            (
+                vec!["ditchddos", "feeds", "update", "bitwire"],
+                Some("bitwire"),
+            ),
+        ] {
+            let args = CliArgs::try_parse_from(argv).expect("valid args");
+            assert_eq!(
+                args.command,
+                Some(Command::Feeds {
+                    action: FeedsCommand::Update {
+                        name: name.map(str::to_owned)
+                    }
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn monitor_feeds_need_a_domain_and_split_on_commas() {
+        let args = CliArgs::try_parse_from([
+            "ditchddos",
+            "setup",
+            "--domain",
+            "shop.example.com",
+            "--backend",
+            "http://127.0.0.1:8080",
+            "--monitor-feeds",
+            "hetrixtools,uptimerobot",
+        ])
+        .expect("valid args");
+        let Some(Command::Setup(setup)) = args.command else {
+            panic!("not a setup");
+        };
+        assert_eq!(setup.monitor_feeds, ["hetrixtools", "uptimerobot"]);
+        assert!(
+            CliArgs::try_parse_from(["ditchddos", "setup", "--monitor-feeds", "hetrixtools"])
+                .is_err()
         );
     }
 

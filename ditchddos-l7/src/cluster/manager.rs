@@ -47,6 +47,9 @@ pub struct NodeReply<T> {
 /// What one round pushes, so that all nodes get the same snapshot.
 struct RoundTarget {
     manifest: Vec<FileDigest>,
+    /// Feed files each node writes for itself: never sent, and never removed from a worker that
+    /// has not yet learned that it fetches them.
+    own_feeds: HashSet<(FileKind, String)>,
     config_json: Bytes,
     fingerprint: String,
     domains: usize,
@@ -242,13 +245,16 @@ impl ClusterManager {
             .filter_map(|domain| domain.tls.synced_files())
             .flatten()
             .collect();
+        let own_feeds = crate::feeds::sync_exclusions(config);
         let manifest = manifest
             .into_iter()
             .filter(|file| file.kind != FileKind::Certificate || synced.contains(&file.name))
+            .filter(|file| !own_feeds.contains(&(file.kind, file.name.clone())))
             .collect();
 
         Ok(RoundTarget {
             manifest,
+            own_feeds,
             config_json: serde_json::to_vec(&shared_config(config))
                 .map_err(ClusterError::Serialize)?
                 .into(),
@@ -325,7 +331,13 @@ impl ClusterManager {
             .cloned()
             .collect();
         let before = client.state(node).await?;
-        let plan = FilePlan::between(&manifest, &before.files);
+        let plan_for = |files: &[FileDigest]| {
+            let mut plan = FilePlan::between(&manifest, files);
+            plan.remove
+                .retain(|file| !target.own_feeds.contains(&(file.kind, file.name.clone())));
+            plan
+        };
+        let plan = plan_for(&before.files);
         let mut refused = Refusals::default();
 
         for file in &plan.upload {
@@ -384,7 +396,7 @@ impl ClusterManager {
         let in_sync = refused.0.is_empty()
             && state.config_sha256 == target.fingerprint
             && !state.reload_pending
-            && FilePlan::between(&manifest, &state.files).is_applied();
+            && plan_for(&state.files).is_applied();
         Ok(Synced {
             state,
             in_sync,
@@ -539,6 +551,51 @@ impl ClusterManager {
             let node = NodeAddress::parse(url).map_err(|err| err.to_string())?;
             client
                 .put_node_limits(&node, body.into())
+                .await
+                .map_err(|err| err.to_string())
+        };
+        Some(result.await)
+    }
+
+    pub async fn feeds(&self) -> Vec<NodeReply<crate::feeds::FeedsReport>> {
+        self.on_every_node(|client, node| async move { client.feeds(&node).await })
+            .await
+    }
+
+    pub async fn update_feed(&self, name: &str) -> Vec<NodeReply<Vec<crate::feeds::RunSummary>>> {
+        let name = Arc::new(name.to_owned());
+        self.on_every_node(move |client, node| {
+            let name = Arc::clone(&name);
+            async move { client.update_feed(&node, &name).await }
+        })
+        .await
+    }
+
+    pub async fn apply_held_feed(&self, name: &str) -> Vec<NodeReply<crate::feeds::RunRecord>> {
+        let name = Arc::new(name.to_owned());
+        self.on_every_node(move |client, node| {
+            let name = Arc::clone(&name);
+            async move { client.apply_held_feed(&node, &name).await }
+        })
+        .await
+    }
+
+    /// `None` when `url` is not one of the configured workers.
+    pub async fn feed_history(
+        &self,
+        url: &str,
+        name: &str,
+    ) -> Option<Result<Vec<crate::feeds::RunRecord>, String>> {
+        let config = self.inner.engine.snapshot();
+        if !config.cluster.worker_nodes.iter().any(|node| node == url) {
+            return None;
+        }
+        let result = async {
+            let client = ClusterClient::from_config(&config, self.inner.layout.base_dir())
+                .map_err(|err| err.to_string())?;
+            let node = NodeAddress::parse(url).map_err(|err| err.to_string())?;
+            client
+                .feed_history(&node, name)
                 .await
                 .map_err(|err| err.to_string())
         };

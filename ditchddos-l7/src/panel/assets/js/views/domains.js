@@ -1,5 +1,6 @@
 import { api } from "../api.js";
 import { clear, el, icon } from "../dom.js";
+import { ago, count } from "../format.js";
 import {
   button,
   confirmDialog,
@@ -408,11 +409,65 @@ function optimizationSection(domain, touch) {
   );
 }
 
+// Which lists name the monitors, and for feeds how fresh they are, so that a stale feed explains
+// a monitor that suddenly reaches the backend.
+function monitorSources(monitor) {
+  const box = el("div.monitor-sources");
+  const draw = async () => {
+    if (!monitor.enabled || monitor.verify_mode === "ua_only") {
+      clear(box).append(el("p.hint", monitor.enabled
+        ? "Monitors are recognized by User-Agent alone, so no address list is used."
+        : ""));
+      return;
+    }
+    let sets;
+    let feeds;
+    try {
+      [sets, feeds] = await Promise.all([api.ipSets(), api.feeds().catch(() => null)]);
+    } catch {
+      clear(box);
+      return;
+    }
+    const states = new Map();
+    for (const node of feeds?.nodes ?? []) {
+      for (const feed of node.report?.feeds ?? []) {
+        if (node.local || !states.has(feed.name)) states.set(feed.name, feed);
+      }
+    }
+    const monitors = sets.filter((set) => set.category === "uptime");
+    if (monitors.length === 0) {
+      clear(box).append(notice("warn", "No monitor addresses",
+        "Add an uptime monitor feed or upload a list under IP sets, or no monitor is recognized."));
+      return;
+    }
+    const freshness = (set) => {
+      if (!set.feed) return "";
+      const state = states.get(set.feed)?.state;
+      if (state?.held) return "an update is held for review";
+      if (state?.last_error) return `failing: ${state.last_error}`;
+      return state?.last_success ? `checked ${ago(state.last_success)}` : "not fetched yet";
+    };
+    clear(box).append(
+      el("p.hint", "Monitor addresses come from:"),
+      table([
+        { title: "File", mono: true, cell: (set) => set.file },
+        { title: "Source", cell: (set) => (set.feed ? `feed ${set.feed}` : "uploaded") },
+        { title: "Prefixes", cell: (set) => count(set.ipv4_prefixes + set.ipv6_prefixes) },
+        { title: "State", cell: freshness },
+      ], monitors, { rowKey: (set) => set.file }),
+    );
+  };
+  draw();
+  return { box, draw };
+}
+
 function uptimeSection(domain, touch) {
   const monitor = domain.uptime_monitor;
+  const sources = monitorSources(monitor);
   const set = (key) => (value) => {
     monitor[key] = value;
     touch();
+    sources.draw();
   };
   return section(
     "Uptime monitors",
@@ -428,6 +483,7 @@ function uptimeSection(domain, touch) {
       field("Health check path", input(monitor.healthcheck_path, set("healthcheck_path"))),
       field("Reuse a result for (seconds)", numberInput(monitor.cache_ttl_secs, set("cache_ttl_secs"))),
     ),
+    sources.box,
   );
 }
 

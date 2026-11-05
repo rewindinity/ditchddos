@@ -24,7 +24,7 @@ use crate::server::admin::{
 use crate::tls::{AcmeError, AcmeManager, CertRegistry, RenewalStatus};
 use crate::waf::BanPreset;
 use crate::xdp::{BanList, XdpControl, named_drops};
-use http::header::AUTHORIZATION;
+use http::header::{AUTHORIZATION, CONTENT_ENCODING};
 use http::{Method, Request, StatusCode};
 use hyper::body::Incoming;
 use ring::hmac;
@@ -88,6 +88,7 @@ impl WorkerApiContext {
             telemetry: server.telemetry().clone(),
             bans: Some(runtime.bans.clone()),
             upstreams: server.upstream_health().clone(),
+            feeds: Some(runtime.feeds.clone()),
         };
         Self {
             engine: runtime.config_engine.clone(),
@@ -281,9 +282,7 @@ impl ApiState {
             (&Method::GET, ["state"]) => reply(self.state().await),
             (&Method::PUT, ["config"]) => reply(self.put_config(req.into_body()).await),
             (&Method::POST, ["reload"]) => reply(self.reload().await),
-            (&Method::PUT, ["files", kind, name]) => {
-                reply(self.put_file(kind, name, req.into_body()).await)
-            }
+            (&Method::PUT, ["files", kind, name]) => reply(self.put_file(kind, name, req).await),
             (&Method::DELETE, ["files", kind, name]) => reply(self.delete_file(kind, name).await),
             (&Method::GET, ["xdp", "bans"]) => reply(Ok(self.bans(req.uri().query()))),
             (&Method::GET, ["xdp", "status"]) => reply(self.xdp_status().await),
@@ -298,6 +297,12 @@ impl ApiState {
             (&Method::DELETE, ["xdp", "presets", preset]) => reply(self.flush_preset(preset)),
             (&Method::GET, ["certificates"]) => reply(self.certificates()),
             (&Method::GET, ["report"]) => reply(Ok::<_, Refusal>(self.report())),
+            (&Method::GET, ["feeds"]) => reply(self.feeds().map(crate::feeds::Feeds::report)),
+            (&Method::POST, ["feeds", name, "update"]) => reply(self.update_feed(name).await),
+            (&Method::POST, ["feeds", name, "apply-held"]) => {
+                reply(self.apply_held_feed(name).await)
+            }
+            (&Method::GET, ["feeds", name, "history"]) => reply(self.feed_history(name)),
             (&Method::POST, ["certificates", domain, "renew"]) => {
                 reply(self.renew_certificate(domain).await)
             }
@@ -319,6 +324,11 @@ impl ApiState {
     async fn state(&self) -> Result<NodeState, Refusal> {
         let files = self.on_files(|files| files.manifest()).await?;
         let config = self.context.engine.snapshot();
+        let own_feeds = crate::feeds::sync_exclusions(&config);
+        let files = files
+            .into_iter()
+            .filter(|file| !own_feeds.contains(&(file.kind, file.name.clone())))
+            .collect();
 
         Ok(NodeState {
             node_id: config.node_id.clone(),
@@ -364,9 +374,31 @@ impl ApiState {
         Ok(ConfigReply { changed: true })
     }
 
-    async fn put_file(&self, kind: &str, name: &str, body: Incoming) -> Result<Done, Refusal> {
+    async fn put_file(
+        &self,
+        kind: &str,
+        name: &str,
+        req: Request<Incoming>,
+    ) -> Result<Done, Refusal> {
         let (kind, name) = file_target(kind, name)?;
-        let bytes = read_body(body, kind.max_bytes()).await?;
+        let gzipped = req
+            .headers()
+            .get(CONTENT_ENCODING)
+            .is_some_and(|encoding| encoding.as_bytes().eq_ignore_ascii_case(b"gzip"));
+        let bytes = read_body(req.into_body(), kind.max_bytes()).await?;
+        let bytes = if gzipped {
+            super::files::gunzip(bytes, kind.max_bytes())
+                .await
+                .map_err(Refusal::bad_request)?
+                .ok_or_else(|| {
+                    Refusal::new(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        format!("body exceeds {} bytes", kind.max_bytes()),
+                    )
+                })?
+        } else {
+            bytes.to_vec()
+        };
 
         let _serialized = self.mutations.lock().await;
         self.on_files(move |files| files.write(kind, &name, &bytes))
@@ -501,6 +533,34 @@ impl ApiState {
             .acme
             .as_deref()
             .ok_or_else(|| Refusal::new(StatusCode::CONFLICT, "this node orders no certificates"))
+    }
+
+    fn feeds(&self) -> Result<&crate::feeds::Feeds, Refusal> {
+        self.context
+            .watch
+            .feeds
+            .as_ref()
+            .ok_or_else(|| Refusal::new(StatusCode::CONFLICT, "this node runs no feeds"))
+    }
+
+    async fn update_feed(&self, name: &str) -> Result<Vec<crate::feeds::RunSummary>, Refusal> {
+        self.feeds()?
+            .update_now(Some(name))
+            .await
+            .map_err(|err| Refusal::new(StatusCode::CONFLICT, err))
+    }
+
+    async fn apply_held_feed(&self, name: &str) -> Result<crate::feeds::RunRecord, Refusal> {
+        self.feeds()?
+            .apply_held(name)
+            .await
+            .map_err(|err| Refusal::new(StatusCode::CONFLICT, err))
+    }
+
+    fn feed_history(&self, name: &str) -> Result<Vec<crate::feeds::RunRecord>, Refusal> {
+        self.feeds()?
+            .history(name)
+            .ok_or_else(|| Refusal::not_found(format!("no history for `{name}`")))
     }
 
     fn report(&self) -> NodeReport {

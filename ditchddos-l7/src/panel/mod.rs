@@ -8,6 +8,7 @@ mod bans;
 mod certificates;
 mod drops;
 mod editors;
+mod feeds;
 mod notifications;
 pub mod recovery;
 mod secrets;
@@ -113,6 +114,8 @@ pub struct PanelContext {
     pub local: Option<LocalNode>,
     pub manual_bans: ManualBans,
     pub certificates: PanelCertificates,
+    /// `None` shows no feeds of this node.
+    pub feeds: Option<crate::feeds::Feeds>,
 }
 
 pub(crate) struct Panel {

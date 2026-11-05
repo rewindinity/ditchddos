@@ -238,6 +238,8 @@ fn unattended(answers: &mut SetupAnswers, flags: &SetupArgs, args: &CliArgs) -> 
             },
             cert_path: flags.domain_cert.clone(),
             key_path: flags.domain_key.clone(),
+            uptime_monitor: !flags.monitor_feeds.is_empty(),
+            monitor_feeds: flags.monitor_feeds.clone(),
         });
     }
     Ok(())

@@ -40,6 +40,8 @@ pub struct NodeReport {
     /// ACME certificates are in `certificates`.
     #[serde(default)]
     pub custom_certificates: Vec<CertificateExpiry>,
+    #[serde(default)]
+    pub feeds: Vec<crate::feeds::FeedHealth>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,6 +56,7 @@ pub struct NodeWatch {
     pub telemetry: Telemetry,
     pub bans: Option<BanBackend>,
     pub upstreams: crate::proxy::UpstreamHealth,
+    pub feeds: Option<crate::feeds::Feeds>,
 }
 
 impl NodeWatch {
@@ -88,6 +91,11 @@ impl NodeWatch {
             },
             telemetry_failing: self.telemetry.is_failing(),
             certificates: acme.map(AcmeManager::renewal_statuses).unwrap_or_default(),
+            feeds: self
+                .feeds
+                .as_ref()
+                .map(crate::feeds::Feeds::health)
+                .unwrap_or_default(),
         }
     }
 }

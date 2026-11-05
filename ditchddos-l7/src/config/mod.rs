@@ -1,5 +1,6 @@
 mod db_watch;
 pub mod edge;
+pub mod feeds;
 pub mod model;
 pub mod notify;
 pub mod postgres;
@@ -18,6 +19,7 @@ use tracing::{debug, info, warn};
 
 pub use db_watch::spawn_database_watch;
 pub use edge::*;
+pub use feeds::*;
 pub use model::*;
 pub use notify::*;
 pub use postgres::{PostgresConfigError, PostgresConfigStore};

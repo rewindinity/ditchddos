@@ -237,6 +237,7 @@ impl Edge {
                 telemetry: server.telemetry().clone(),
                 bans: None,
                 upstreams: server.upstream_health().clone(),
+                feeds: None,
             },
         })
         .await
@@ -450,6 +451,7 @@ impl Panel {
                 local: None,
                 manual_bans: ManualBans::in_memory(),
                 certificates: Default::default(),
+                feeds: None,
             },
             discord,
         )

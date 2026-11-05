@@ -171,6 +171,15 @@ pub struct Metrics {
     telemetry_dropped: AtomicU64,
     acme: DashMap<String, AcmeAttempt>,
     acme_schedule: DashMap<String, AcmeSchedule>,
+    feeds: DashMap<String, FeedSample>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct FeedSample {
+    last_success_unix_secs: Option<u64>,
+    prefixes_v4: u64,
+    prefixes_v6: u64,
+    failures: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -258,6 +267,68 @@ impl Metrics {
                 at_unix_secs,
             },
         );
+    }
+
+    /// `failed` adds one to the feed's failure counter.
+    pub fn record_feed(
+        &self,
+        feed: &str,
+        last_success_unix_secs: Option<u64>,
+        prefixes: (u64, u64),
+        failed: bool,
+    ) {
+        let mut sample = self.feeds.entry(feed.to_owned()).or_default();
+        sample.last_success_unix_secs = last_success_unix_secs;
+        (sample.prefixes_v4, sample.prefixes_v6) = prefixes;
+        sample.failures += u64::from(failed);
+    }
+
+    /// Only feeds in `names`, which come from the configuration.
+    pub(crate) fn render_feeds(&self, out: &mut Exposition, names: &[&str]) {
+        let samples: Vec<(&str, FeedSample)> = names
+            .iter()
+            .filter_map(|name| self.feeds.get(*name).map(|sample| (*name, *sample)))
+            .collect();
+        out.header(
+            "ditchddos_feed_last_success_timestamp_seconds",
+            "gauge",
+            "When the feed last fetched a usable list, unchanged or not.",
+        );
+        for (feed, sample) in &samples {
+            if let Some(at) = sample.last_success_unix_secs {
+                out.sample(
+                    "ditchddos_feed_last_success_timestamp_seconds",
+                    &[("feed", feed)],
+                    at,
+                );
+            }
+        }
+        out.header(
+            "ditchddos_feed_entries",
+            "gauge",
+            "Prefixes in the feed's set after aggregation, by address family.",
+        );
+        for (feed, sample) in &samples {
+            for (family, value) in [("ipv4", sample.prefixes_v4), ("ipv6", sample.prefixes_v6)] {
+                out.sample(
+                    "ditchddos_feed_entries",
+                    &[("feed", feed), ("family", family)],
+                    value,
+                );
+            }
+        }
+        out.header(
+            "ditchddos_feed_failures_total",
+            "counter",
+            "Feed runs that failed or were rejected by a guard.",
+        );
+        for (feed, sample) in &samples {
+            out.sample(
+                "ditchddos_feed_failures_total",
+                &[("feed", feed)],
+                sample.failures,
+            );
+        }
     }
 
     pub fn acme_schedule(&self, domain: &str, next_attempt_unix_secs: Option<u64>, failures: u32) {
@@ -528,6 +599,28 @@ mod tests {
         let mut out = Exposition::default();
         metrics.render(&mut out, domains);
         out.finish()
+    }
+
+    #[test]
+    fn feeds_render_only_when_configured() {
+        let metrics = leaked();
+        metrics.record_feed("hetrixtools", Some(1_800_000_000), (102, 0), false);
+        metrics.record_feed("hetrixtools", Some(1_800_000_000), (102, 0), true);
+        metrics.record_feed("gone", None, (5, 5), true);
+
+        let mut out = Exposition::default();
+        metrics.render_feeds(&mut out, &["hetrixtools", "never-ran"]);
+        let text = out.finish();
+
+        for line in [
+            "ditchddos_feed_last_success_timestamp_seconds{feed=\"hetrixtools\"} 1800000000\n",
+            "ditchddos_feed_entries{feed=\"hetrixtools\",family=\"ipv4\"} 102\n",
+            "ditchddos_feed_entries{feed=\"hetrixtools\",family=\"ipv6\"} 0\n",
+            "ditchddos_feed_failures_total{feed=\"hetrixtools\"} 1\n",
+        ] {
+            assert!(text.contains(line), "{line} missing from {text}");
+        }
+        assert!(!text.contains("gone") && !text.contains("never-ran"));
     }
 
     #[test]

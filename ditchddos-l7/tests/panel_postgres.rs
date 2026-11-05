@@ -118,6 +118,7 @@ impl Rig {
             local: None,
             manual_bans: ditchddos_l7::bans::ManualBans::in_memory(),
             certificates: Default::default(),
+            feeds: None,
         })
         .await
         .expect("panel");

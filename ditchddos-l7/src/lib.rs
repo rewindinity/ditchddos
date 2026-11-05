@@ -10,6 +10,7 @@ pub mod config_check;
 pub mod control;
 pub mod edge;
 pub mod error_pages;
+pub mod feeds;
 pub mod ipset;
 pub mod layout;
 pub mod metrics;
@@ -106,6 +107,7 @@ pub struct RuntimeContext {
     pub panel_certs: Arc<tls::CertRegistry>,
     /// Written to XDP before the QUIC listener issues its first connection ID.
     pub quic_cids: xdp::quic::QuicCidKeys,
+    pub feeds: feeds::Feeds,
 }
 
 impl RuntimeContext {
@@ -149,6 +151,13 @@ impl RuntimeContext {
         let manual_bans = bans::ManualBans::load(layout.bans_file())?;
 
         let quic_cids = xdp::quic::QuicCidKeys::new(maps.clone());
+        let feeds = feeds::Feeds::new(
+            config_engine.clone(),
+            layout.clone(),
+            ip_sets.clone(),
+            mode,
+            maps.clone(),
+        );
         let bans = match maps {
             Some(maps) => {
                 XdpManager::new(
@@ -187,6 +196,7 @@ impl RuntimeContext {
             manual_bans,
             panel_certs: Arc::default(),
             quic_cids,
+            feeds,
         })
     }
 

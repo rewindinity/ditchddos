@@ -180,6 +180,10 @@ pub struct DomainAnswers {
     pub certificate: DomainCertificate,
     pub cert_path: Option<PathBuf>,
     pub key_path: Option<PathBuf>,
+    /// Answers verified uptime monitors directly instead of passing their checks to the backend.
+    pub uptime_monitor: bool,
+    /// Uptime presets whose published lists name the monitors, added as feeds.
+    pub monitor_feeds: Vec<String>,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -633,10 +637,37 @@ fn apply_domain(config: &mut DitchConfig, answers: &DomainAnswers) -> Result<(),
     .map_err(|err| err.to_string())?;
     domain.mode = mode;
     domain.tls = tls;
+    domain.uptime_monitor.enabled = answers.uptime_monitor;
+    if answers.uptime_monitor {
+        add_monitor_feeds(config, &answers.monitor_feeds)?;
+    }
     config
         .domains
         .retain(|existing| normalize_domain(&existing.domain) != name);
     config.domains.push(domain);
+    Ok(())
+}
+
+/// The setup only offers lists of monitor addresses; a preset already configured stays as it is.
+fn add_monitor_feeds(config: &mut DitchConfig, presets: &[String]) -> Result<(), String> {
+    for wanted in presets {
+        let preset = crate::feeds::preset(wanted)
+            .filter(|preset| preset.category == crate::config::FeedCategory::Uptime)
+            .ok_or_else(|| format!("`{wanted}` is not a list of uptime monitors"))?;
+        let present = config.feeds.sources.iter().any(|source| {
+            source.name.eq_ignore_ascii_case(preset.name)
+                || source.preset.as_deref() == Some(preset.name)
+        });
+        if !present {
+            config
+                .feeds
+                .sources
+                .push(crate::config::FeedSourceConfig::from_preset(
+                    preset.name,
+                    preset.name,
+                ));
+        }
+    }
     Ok(())
 }
 
@@ -811,6 +842,53 @@ mod tests {
                 .expect_err(needle);
             assert!(err.contains(needle), "{needle}: {err}");
         }
+    }
+
+    #[test]
+    fn monitor_feeds_come_with_uptime_optimization_only() {
+        let (_tmp, layout) = layout();
+        let mut answers = panel_answers();
+        answers.domain = Some(DomainAnswers {
+            domain: "shop.example.com".into(),
+            backend_url: Some("http://127.0.0.1:8080".into()),
+            uptime_monitor: true,
+            monitor_feeds: vec!["hetrixtools".into(), "uptimerobot".into()],
+            ..DomainAnswers::default()
+        });
+        let mut existing = DitchConfig::default();
+        existing
+            .feeds
+            .sources
+            .push(crate::config::FeedSourceConfig::from_preset(
+                "hetrixtools",
+                "hetrixtools",
+            ));
+        let applied = answers.apply(&existing, &layout).expect("apply");
+        let names: Vec<&str> = applied
+            .config
+            .feeds
+            .sources
+            .iter()
+            .map(|source| source.name.as_str())
+            .collect();
+        assert_eq!(names, ["hetrixtools", "uptimerobot"]);
+        assert!(applied.config.domains[0].uptime_monitor.enabled);
+
+        let mut off = answers.clone();
+        if let Some(domain) = &mut off.domain {
+            domain.uptime_monitor = false;
+        }
+        let applied = off.apply(&DitchConfig::default(), &layout).expect("apply");
+        assert!(applied.config.feeds.sources.is_empty());
+        assert!(!applied.config.domains[0].uptime_monitor.enabled);
+
+        if let Some(domain) = &mut answers.domain {
+            domain.monitor_feeds = vec!["bitwire_inbound".into()];
+        }
+        let err = answers
+            .apply(&DitchConfig::default(), &layout)
+            .expect_err("not a monitor list");
+        assert!(err.contains("uptime monitors"), "{err}");
     }
 
     #[test]
