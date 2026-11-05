@@ -11,17 +11,25 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
 #include "ditchddos_maps.h"
+#include "ditchddos_siphash.h"
 
 #define TEST_PIN_DIR "/sys/fs/bpf/ditchddos_test"
 #define XDP_DROP_RESULT 1
 #define XDP_PASS_RESULT 2
+#define XDP_TX_RESULT 3
+#define TC_OK_RESULT 0
+#define TC_SHOT_RESULT 2
 
 static int program, ban4, ban6, cidr4, cidr6, config, stats, amp_ports;
+static int tc_ingress, tc_egress, synproxy_map, synproxy_keys, synproxy_ports, synproxy_stats;
+static int syn_validated, synack_budget, quic_map, quic_keys;
 static int failures, checks;
 
 #define CHECK(condition)                                                                   \
@@ -1023,6 +1031,861 @@ static void test_manual_blocks_drop_and_count_in_their_own_cell(void)
 	      ban.dropped_packets == 1);
 }
 
+#define SYN_PORT 8443
+#define TEST_K0 0x0706050403020100ULL
+#define TEST_K1 0x0f0e0d0c0b0a0908ULL
+
+static struct xdp_synproxy_config synproxy;
+
+static void push_synproxy(void)
+{
+	__u32 zero = 0;
+
+	if (bpf_map_update_elem(synproxy_map, &zero, &synproxy, BPF_ANY))
+		abort();
+}
+
+static void clear_budget(void)
+{
+	struct synack_budget empty = { 0 };
+	__u32 zero = 0;
+
+	if (bpf_map_update_elem(synack_budget, &zero, &empty, BPF_ANY))
+		abort();
+}
+
+static void reset_synproxy(void)
+{
+	struct siphash_key key = { TEST_K0, TEST_K1 };
+	__u32 slot = 0, port = SYN_PORT;
+	__u8 listed = 1;
+
+	memset(&synproxy, 0, sizeof(synproxy));
+	synproxy.mode = SYNPROXY_ON;
+	synproxy.active = 1;
+	synproxy.handshake_ready = 1;
+	synproxy.validated_ttl_secs = 3600;
+	synproxy.rcv_wscale = 9;
+	push_synproxy();
+	clear_budget();
+	if (bpf_map_update_elem(synproxy_keys, &slot, &key, BPF_ANY) ||
+	    bpf_map_update_elem(synproxy_ports, &port, &listed, BPF_ANY))
+		abort();
+}
+
+static __u64 synproxy_total(__u32 slot)
+{
+	int cpus = libbpf_num_possible_cpus();
+	__u64 values[cpus], total = 0;
+
+	if (bpf_map_lookup_elem(synproxy_stats, &slot, values))
+		abort();
+	for (int cpu = 0; cpu < cpus; cpu++)
+		total += values[cpu];
+	return total;
+}
+
+struct syn_spec {
+	int v6;
+	int vlan;
+	int timestamps;
+	int sack;
+	int wscale; /* -1 = no option */
+	__u16 mss; /* 0 = no option */
+	int ecn;
+	__u32 source;
+	struct in6_addr source6;
+	__u16 sport;
+	__u32 isn;
+	__u32 tsval;
+	__u32 ack; /* for an ACK: the cookie answered, 0 sends a SYN */
+	__u32 tsecr;
+	__u8 flags; /* overrides SYN or ACK */
+};
+
+static const __u8 client_mac[ETH_ALEN] = { 2, 0, 0, 0, 0, 1 };
+static const __u8 server_mac[ETH_ALEN] = { 2, 0, 0, 0, 0, 2 };
+
+static __u32 put_options(__u8 *o, const struct syn_spec *spec)
+{
+	__u32 n = 0;
+
+	if (spec->mss) {
+		o[n++] = 2;
+		o[n++] = 4;
+		o[n++] = spec->mss >> 8;
+		o[n++] = spec->mss & 0xff;
+	}
+	if (spec->sack) {
+		o[n++] = 4;
+		o[n++] = 2;
+	}
+	if (spec->timestamps) {
+		o[n++] = 8;
+		o[n++] = 10;
+		for (int shift = 24; shift >= 0; shift -= 8)
+			o[n++] = (__u8)(spec->tsval >> shift);
+		for (int shift = 24; shift >= 0; shift -= 8)
+			o[n++] = (__u8)(spec->tsecr >> shift);
+	}
+	if (spec->wscale >= 0) {
+		o[n++] = 1;
+		o[n++] = 3;
+		o[n++] = 3;
+		o[n++] = (__u8)spec->wscale;
+	}
+	while (n % 4)
+		o[n++] = 0;
+	return n;
+}
+
+/* A SYN or ACK from the client to SYN_PORT, padded the way a NIC pads a short frame. */
+static void build_segment(struct frame *f, const struct syn_spec *spec)
+{
+	struct ethhdr eth;
+	__u8 tcp[60] = { 0 };
+	struct tcphdr *th = (struct tcphdr *)tcp;
+	__u32 options = put_options(tcp + sizeof(*th), spec);
+	__u32 tcp_size = sizeof(*th) + options;
+
+	memcpy(eth.h_dest, server_mac, ETH_ALEN);
+	memcpy(eth.h_source, client_mac, ETH_ALEN);
+	eth.h_proto = htons(spec->vlan ? ETH_P_8021Q : spec->v6 ? ETH_P_IPV6 : ETH_P_IP);
+	memset(f->bytes, 0, sizeof(f->bytes));
+	f->size = 0;
+	frame_put(f, &eth, sizeof(eth));
+	if (spec->vlan) {
+		__be16 tag[2] = { htons(42), htons(spec->v6 ? ETH_P_IPV6 : ETH_P_IP) };
+
+		frame_put(f, tag, sizeof(tag));
+	}
+
+	th->source = htons(spec->sport);
+	th->dest = htons(SYN_PORT);
+	th->seq = htonl(spec->ack ? spec->isn + 1 : spec->isn);
+	th->ack_seq = htonl(spec->ack);
+	th->doff = (__u16)(tcp_size / 4);
+	th->window = htons(64240);
+	tcp[13] = spec->flags ? spec->flags : spec->ack ? TCP_ACK : TCP_SYN;
+	if (spec->ecn && !spec->ack)
+		tcp[13] |= 0xc0;
+
+	if (spec->v6)
+		frame_v6(f, spec->source6, 6, NULL, 0, tcp, tcp_size);
+	else
+		frame_v4(f, spec->source, 6, tcp, tcp_size, 0x4000);
+	if (f->size < 60)
+		f->size = 60;
+}
+
+static int run_out(const struct frame *in, struct frame *out)
+{
+	LIBBPF_OPTS(bpf_test_run_opts, opts, .data_in = in->bytes, .data_size_in = in->size,
+		    .data_out = out->bytes, .data_size_out = sizeof(out->bytes), .repeat = 1);
+
+	memset(out->bytes, 0, sizeof(out->bytes));
+	if (bpf_prog_test_run_opts(program, &opts)) {
+		perror("bpf_prog_test_run_opts");
+		exit(1);
+	}
+	out->size = opts.data_size_out;
+	return (int)opts.retval;
+}
+
+static int run_tc(int fd, const struct frame *in)
+{
+	LIBBPF_OPTS(bpf_test_run_opts, opts, .data_in = in->bytes, .data_size_in = in->size,
+		    .repeat = 1);
+
+	if (bpf_prog_test_run_opts(fd, &opts)) {
+		perror("bpf_prog_test_run_opts tc");
+		exit(1);
+	}
+	return (int)opts.retval;
+}
+
+static __u32 sum_bytes(const __u8 *data, __u32 size)
+{
+	__u32 sum = 0;
+
+	for (__u32 i = 0; i + 1 < size; i += 2) {
+		__u16 word;
+
+		memcpy(&word, data + i, 2);
+		sum += word;
+	}
+	return sum;
+}
+
+static __u16 fold(__u32 sum)
+{
+	while (sum >> 16)
+		sum = (sum & 0xffff) + (sum >> 16);
+	return (__u16)sum;
+}
+
+static void map_address(__u8 *out, const struct syn_spec *spec, int dest)
+{
+	memset(out, 0, 16);
+	if (spec->v6) {
+		struct in6_addr server = v6("2001:db8:ffff::1");
+
+		memcpy(out, dest ? &server : &spec->source6, 16);
+	} else {
+		__u32 address = dest ? v4("198.51.100.1") : spec->source;
+
+		out[10] = out[11] = 0xff;
+		memcpy(out + 12, &address, 4);
+	}
+}
+
+static __u32 mss_bucket(__u16 mss, int v6)
+{
+	if (!v6)
+		return mss >= 1460 ? 3 : mss >= 1440 ? 2 : mss >= 1300 ? 1 : 0;
+	return mss >= 8940 ? 3 : mss >= 1440 ? 2 : mss >= 1420 ? 1 : 0;
+}
+
+static __u32 expected_cookie(const struct syn_spec *spec, __u64 counter, __u32 slot)
+{
+	__u64 m[SYN_COOKIE_WORDS];
+	__u8 saddr[16], daddr[16];
+	__u16 sport = htons(spec->sport), dport = htons(SYN_PORT);
+	__u32 low = mss_bucket(spec->mss ? spec->mss : spec->v6 ? 1220 : 536, spec->v6) |
+		    (__u32)((counter & 1) << 2) | (slot << 3);
+
+	map_address(saddr, spec, 0);
+	map_address(daddr, spec, 1);
+	memcpy(&m[0], saddr, 16);
+	memcpy(&m[2], daddr, 16);
+	m[4] = ((__u64)sport << 48) | ((__u64)dport << 32) | spec->isn;
+	m[5] = (counter << 8) | low;
+	return ((__u32)syn_cookie_hash(TEST_K0, TEST_K1, m) & ~0xfu) | low;
+}
+
+static __u32 be32_at(const __u8 *at)
+{
+	return ((__u32)at[0] << 24) | ((__u32)at[1] << 16) | ((__u32)at[2] << 8) | at[3];
+}
+
+struct synack {
+	int ok;
+	__u32 seq, ack;
+	__u16 mss, window;
+	int has_ts, has_ws, has_sack, ece;
+	__u32 tsval, tsecr;
+	__u8 wscale;
+	__u8 doff;
+};
+
+/* Checks everything a client checks before it answers, and returns the fields that vary. */
+static struct synack check_synack(const struct frame *out, const struct syn_spec *spec)
+{
+	struct synack result = { 0 };
+	__u32 l3 = sizeof(struct ethhdr) + (spec->vlan ? 4 : 0), l4, tcp_size, sum;
+	const struct ethhdr *eth = (const void *)out->bytes;
+	const struct tcphdr *th;
+	const __u8 *o;
+
+	CHECK(!memcmp(eth->h_dest, client_mac, ETH_ALEN) &&
+	      !memcmp(eth->h_source, server_mac, ETH_ALEN));
+	if (spec->vlan)
+		CHECK(out->bytes[14] == 0 && out->bytes[15] == 42);
+	if (spec->v6) {
+		const struct ipv6hdr *ip = (const void *)(out->bytes + l3);
+		struct in6_addr server = v6("2001:db8:ffff::1");
+
+		l4 = l3 + sizeof(*ip);
+		tcp_size = ntohs(ip->payload_len);
+		CHECK(ip->version == 6 && ip->nexthdr == 6 && ip->hop_limit == 64);
+		CHECK(!memcmp(&ip->saddr, &server, 16) && !memcmp(&ip->daddr, &spec->source6, 16));
+		sum = sum_bytes((const __u8 *)&ip->saddr, 32) + htons(6) + htons((__u16)tcp_size);
+	} else {
+		const struct iphdr *ip = (const void *)(out->bytes + l3);
+
+		l4 = l3 + sizeof(*ip);
+		tcp_size = ntohs(ip->tot_len) - sizeof(*ip);
+		CHECK(ip->version == 4 && ip->ihl == 5 && ip->protocol == 6 && ip->ttl == 64);
+		CHECK(ip->saddr == v4("198.51.100.1") && ip->daddr == spec->source);
+		CHECK(fold(sum_bytes((const __u8 *)ip, sizeof(*ip))) == 0xffff);
+		sum = sum_bytes((const __u8 *)&ip->saddr, 8) + htons(6) + htons((__u16)tcp_size);
+	}
+	CHECK(out->size == l4 + tcp_size);
+	th = (const void *)(out->bytes + l4);
+	CHECK(fold(sum + sum_bytes((const __u8 *)th, tcp_size)) == 0xffff);
+	CHECK(ntohs(th->source) == SYN_PORT && ntohs(th->dest) == spec->sport);
+	CHECK(th->syn && th->ack && !th->rst && !th->fin && !th->psh);
+	CHECK(tcp_size == (__u32)th->doff * 4);
+
+	result.seq = ntohl(th->seq);
+	result.ack = ntohl(th->ack_seq);
+	result.window = ntohs(th->window);
+	result.ece = th->ece;
+	result.doff = th->doff;
+	o = (const __u8 *)(th + 1);
+	for (__u32 i = 0; i + sizeof(*th) < tcp_size;) {
+		if (o[i] == 1) {
+			i++;
+			continue;
+		}
+		if (o[i] == 2)
+			result.mss = (__u16)((o[i + 2] << 8) | o[i + 3]);
+		else if (o[i] == 3) {
+			result.has_ws = 1;
+			result.wscale = o[i + 2];
+		} else if (o[i] == 4)
+			result.has_sack = 1;
+		else if (o[i] == 8) {
+			result.has_ts = 1;
+			result.tsval = be32_at(o + i + 2);
+			result.tsecr = be32_at(o + i + 6);
+		}
+		if (o[i] == 0 || o[i + 1] < 2)
+			break;
+		i += o[i + 1];
+	}
+	result.ok = 1;
+	return result;
+}
+
+static int cookie_matches(const struct syn_spec *spec, __u32 cookie)
+{
+	__u64 counter = monotonic_ns() / SYN_COOKIE_PERIOD_NS;
+
+	return cookie == expected_cookie(spec, counter, 0) ||
+	       cookie == expected_cookie(spec, counter - 1, 0);
+}
+
+static __u16 loopback_mss(int v6)
+{
+	FILE *file = fopen("/sys/class/net/lo/mtu", "r");
+	unsigned int mtu = 65536;
+
+	if (file) {
+		if (fscanf(file, "%u", &mtu) != 1)
+			mtu = 65536;
+		fclose(file);
+	}
+	mtu -= v6 ? 60 : 40;
+	return (__u16)(mtu > 65535 ? 65535 : mtu);
+}
+
+static struct syn_spec linux_syn(__u32 source)
+{
+	struct syn_spec spec = { .timestamps = 1, .sack = 1, .wscale = 7, .mss = 1460,
+				 .source = source, .sport = 40001, .isn = 0x11223344,
+				 .tsval = 0xa0b0c0d0 };
+
+	return spec;
+}
+
+static void test_a_syn_becomes_its_syn_ack(void)
+{
+	struct syn_spec spec = linux_syn(v4("192.0.2.80"));
+	struct frame in, out;
+	struct synack reply;
+	__u64 sent = synproxy_total(SYNPROXY_STAT_SYNACK_SENT);
+
+	reset_synproxy();
+	build_segment(&in, &spec);
+	CHECK(run_out(&in, &out) == XDP_TX_RESULT);
+	reply = check_synack(&out, &spec);
+	CHECK(reply.ok && reply.ack == spec.isn + 1 && cookie_matches(&spec, reply.seq));
+	CHECK((reply.seq & 3) == 3 && ((reply.seq >> 3) & 1) == 0); /* MSS 1460, key slot 0 */
+	CHECK(reply.mss == loopback_mss(0) && reply.window == 65535 / reply.mss * reply.mss);
+	CHECK(reply.doff == 10 && reply.has_ts && reply.has_sack && reply.has_ws &&
+	      reply.wscale == 9);
+	CHECK(reply.tsecr == spec.tsval);
+	CHECK((reply.tsval & 0x3f) == (7 | 0x10)); /* the client's wscale and SACK, no ECN */
+	CHECK(!reply.ece);
+	CHECK(synproxy_total(SYNPROXY_STAT_SYNACK_SENT) == sent + 1);
+}
+
+static void test_options_without_timestamps_are_lost(void)
+{
+	struct syn_spec spec = { .sack = 1, .wscale = 8, .mss = 1300, .source = v4("192.0.2.81"),
+				 .sport = 40002, .isn = 7 };
+	struct frame in, out;
+	struct synack reply;
+
+	reset_synproxy();
+	build_segment(&in, &spec);
+	CHECK(run_out(&in, &out) == XDP_TX_RESULT);
+	reply = check_synack(&out, &spec);
+	CHECK(reply.ok && reply.doff == 6 && !reply.has_ts && !reply.has_ws && !reply.has_sack);
+	CHECK((reply.seq & 3) == 1 && cookie_matches(&spec, reply.seq));
+
+	spec.mss = 0;
+	spec.sport = 40003;
+	build_segment(&in, &spec);
+	CHECK(run_out(&in, &out) == XDP_TX_RESULT);
+	reply = check_synack(&out, &spec);
+	CHECK((reply.seq & 3) == 0 && cookie_matches(&spec, reply.seq)); /* 536 without MSS */
+}
+
+static void test_timestamps_carry_ecn_and_the_missing_wscale(void)
+{
+	struct syn_spec spec = linux_syn(v4("192.0.2.82"));
+	struct frame in, out;
+	struct synack reply;
+
+	reset_synproxy();
+	spec.wscale = -1;
+	spec.sack = 0;
+	spec.ecn = 1;
+	build_segment(&in, &spec);
+	CHECK(run_out(&in, &out) == XDP_TX_RESULT);
+	reply = check_synack(&out, &spec);
+	CHECK(reply.ok && reply.has_ts && !reply.has_ws && !reply.has_sack && reply.ece);
+	CHECK((reply.tsval & 0x3f) == (0xf | 0x20));
+
+	synproxy.features = SYNPROXY_NO_TIMESTAMPS;
+	push_synproxy();
+	spec.sport++;
+	build_segment(&in, &spec);
+	CHECK(run_out(&in, &out) == XDP_TX_RESULT);
+	reply = check_synack(&out, &spec);
+	CHECK(reply.ok && !reply.has_ts && !reply.ece);
+}
+
+static void test_ipv6_and_vlan_syns_are_answered(void)
+{
+	struct syn_spec spec = linux_syn(0);
+	struct frame in, out;
+	struct synack reply;
+
+	reset_synproxy();
+	spec.v6 = 1;
+	spec.source6 = v6("2001:db8:80::5");
+	spec.mss = 1440;
+	build_segment(&in, &spec);
+	CHECK(run_out(&in, &out) == XDP_TX_RESULT);
+	reply = check_synack(&out, &spec);
+	CHECK(reply.ok && reply.mss == loopback_mss(1) && (reply.seq & 3) == 2 &&
+	      cookie_matches(&spec, reply.seq));
+
+	spec.vlan = 1;
+	spec.sport++;
+	build_segment(&in, &spec);
+	CHECK(run_out(&in, &out) == XDP_TX_RESULT);
+	reply = check_synack(&out, &spec);
+	CHECK(reply.ok && cookie_matches(&spec, reply.seq));
+
+	spec.v6 = 0;
+	spec.source = v4("192.0.2.83");
+	spec.mss = 1460;
+	build_segment(&in, &spec);
+	CHECK(run_out(&in, &out) == XDP_TX_RESULT);
+	reply = check_synack(&out, &spec);
+	CHECK(reply.ok && cookie_matches(&spec, reply.seq));
+}
+
+static void test_the_proxy_leaves_what_it_does_not_own(void)
+{
+	struct syn_spec spec = linux_syn(v4("192.0.2.84"));
+	struct frame in, out;
+	__u32 slot = 0;
+	struct siphash_key none = { 0 };
+
+	reset_synproxy();
+	synproxy.active = 0;
+	push_synproxy();
+	build_segment(&in, &spec);
+	CHECK(run_out(&in, &out) == XDP_PASS_RESULT);
+
+	synproxy.active = 1;
+	synproxy.handshake_ready = 0; /* budget_only */
+	push_synproxy();
+	CHECK(run_out(&in, &out) == XDP_PASS_RESULT);
+
+	reset_synproxy();
+	CHECK(tcp_v4(spec.source, SERVICE_PORT, TCP_SYN, NULL, 0) == XDP_PASS_RESULT);
+	spec.flags = TCP_ACK;
+	build_segment(&in, &spec);
+	CHECK(run_out(&in, &out) == XDP_PASS_RESULT);
+
+	if (bpf_map_update_elem(synproxy_keys, &slot, &none, BPF_ANY))
+		abort();
+	spec.flags = 0;
+	build_segment(&in, &spec);
+	CHECK(run_out(&in, &out) == XDP_PASS_RESULT);
+	reset_synproxy();
+}
+
+static void test_validated_sources_reach_the_kernel(void)
+{
+	struct syn_spec spec = linux_syn(v4("192.0.2.85"));
+	struct bucket_key key = { 0 };
+	__u64 expires = monotonic_ns() + 60 * 1000000000ULL;
+	__u64 passed = synproxy_total(SYNPROXY_STAT_VALIDATED_PASS);
+	struct frame in, out;
+
+	reset_synproxy();
+	limits.v4_prefix = 24;
+	push_limits();
+	key.addr[10] = key.addr[11] = 0xff;
+	key.addr[12] = 192;
+	key.addr[14] = 2;
+	if (bpf_map_update_elem(syn_validated, &key, &expires, BPF_ANY))
+		abort();
+	build_segment(&in, &spec);
+	CHECK(run_out(&in, &out) == XDP_PASS_RESULT);
+	CHECK(synproxy_total(SYNPROXY_STAT_VALIDATED_PASS) == passed + 1);
+
+	expires = 1;
+	if (bpf_map_update_elem(syn_validated, &key, &expires, BPF_ANY))
+		abort();
+	CHECK(run_out(&in, &out) == XDP_TX_RESULT);
+	reset_limits();
+}
+
+static void test_the_budget_caps_replies_to_unproven_sources(void)
+{
+	struct syn_spec spec = linux_syn(v4("192.0.2.86"));
+	__u64 dropped = stat_total(PRESET_SYNPROXY);
+	__u64 budget = synproxy_total(SYNPROXY_STAT_BUDGET_DROP);
+	struct frame in, out;
+	int sent = 0;
+
+	reset_synproxy();
+	synproxy.synack_max_pps = 1;
+	synproxy.synack_burst = 3;
+	push_synproxy();
+	for (int i = 0; i < 6; i++) {
+		spec.sport = (__u16)(41000 + i);
+		build_segment(&in, &spec);
+		sent += run_out(&in, &out) == XDP_TX_RESULT;
+	}
+	CHECK(sent == 3);
+	CHECK(stat_total(PRESET_SYNPROXY) == dropped + 3);
+	CHECK(synproxy_total(SYNPROXY_STAT_BUDGET_DROP) == budget + 3);
+
+	/* Lowering the burst takes effect at once, not after the tokens already saved. */
+	synproxy.synack_max_pps = 1000;
+	synproxy.synack_burst = 1000000;
+	push_synproxy();
+	usleep(2000);
+	spec.sport = 41010;
+	build_segment(&in, &spec);
+	CHECK(run_out(&in, &out) == XDP_TX_RESULT);
+	usleep(1100000);
+	synproxy.synack_max_pps = 1;
+	synproxy.synack_burst = 1;
+	push_synproxy();
+	sent = 0;
+	for (int i = 0; i < 5; i++) {
+		spec.sport = (__u16)(41020 + i);
+		build_segment(&in, &spec);
+		sent += run_out(&in, &out) == XDP_TX_RESULT;
+	}
+	CHECK(sent <= 2);
+	reset_synproxy();
+}
+
+static int listener(int family)
+{
+	struct sockaddr_storage address = { 0 };
+	socklen_t size;
+	int fd = socket(family, SOCK_STREAM, 0), on = 1;
+
+	if (family == AF_INET) {
+		struct sockaddr_in *in = (struct sockaddr_in *)&address;
+
+		in->sin_family = AF_INET;
+		in->sin_port = htons(SYN_PORT);
+		in->sin_addr.s_addr = htonl(INADDR_ANY);
+		size = sizeof(*in);
+	} else {
+		struct sockaddr_in6 *in = (struct sockaddr_in6 *)&address;
+
+		in->sin6_family = AF_INET6;
+		in->sin6_port = htons(SYN_PORT);
+		in->sin6_addr = in6addr_any;
+		size = sizeof(*in);
+		setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &on, sizeof(on));
+	}
+	setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+	if (fd < 0 || bind(fd, (struct sockaddr *)&address, size) || listen(fd, 16)) {
+		perror("listener");
+		exit(1);
+	}
+	return fd;
+}
+
+/*
+ * BPF_PROG_TEST_RUN is not at TC ingress, so the kfunc refuses even a valid cookie, which then
+ * passes. What this proves is which ACKs reach the kfunc and which are dropped first.
+ */
+static void test_only_valid_cookies_complete_a_handshake(void)
+{
+	struct syn_spec spec = linux_syn(v4("192.0.2.87"));
+	__u64 counter = monotonic_ns() / SYN_COOKIE_PERIOD_NS;
+	__u64 good = synproxy_total(SYNPROXY_STAT_COOKIE_OK) +
+		     synproxy_total(SYNPROXY_STAT_ASSIGN_FAILED);
+	__u64 bad = synproxy_total(SYNPROXY_STAT_COOKIE_BAD);
+	int v4_listener = listener(AF_INET), v6_listener = listener(AF_INET6);
+	struct frame in, out;
+	struct synack reply;
+
+	reset_synproxy();
+	build_segment(&in, &spec);
+	CHECK(run_out(&in, &out) == XDP_TX_RESULT);
+	reply = check_synack(&out, &spec);
+	spec.ack = reply.seq + 1;
+	spec.tsecr = reply.tsval;
+	build_segment(&in, &spec);
+	CHECK(run_tc(tc_ingress, &in) == TC_OK_RESULT);
+	CHECK(synproxy_total(SYNPROXY_STAT_COOKIE_OK) +
+		      synproxy_total(SYNPROXY_STAT_ASSIGN_FAILED) ==
+	      good + 1);
+
+	spec.ack = (reply.seq ^ 0x100) + 1;
+	build_segment(&in, &spec);
+	CHECK(run_tc(tc_ingress, &in) == TC_SHOT_RESULT);
+
+	spec.ack = expected_cookie(&spec, counter - 1, 0) + 1; /* the previous step still counts */
+	build_segment(&in, &spec);
+	CHECK(run_tc(tc_ingress, &in) == TC_OK_RESULT);
+	spec.ack = expected_cookie(&spec, counter - 2, 0) + 1; /* older ones have expired */
+	build_segment(&in, &spec);
+	CHECK(run_tc(tc_ingress, &in) == TC_SHOT_RESULT);
+	spec.ack = expected_cookie(&spec, counter, 1) + 1; /* slot 1 holds no key */
+	build_segment(&in, &spec);
+	CHECK(run_tc(tc_ingress, &in) == TC_SHOT_RESULT);
+	CHECK(synproxy_total(SYNPROXY_STAT_COOKIE_BAD) == bad + 3);
+
+	spec.v6 = 1;
+	spec.source6 = v6("2001:db8:87::1");
+	spec.ack = expected_cookie(&spec, counter, 0) + 1;
+	build_segment(&in, &spec);
+	CHECK(run_tc(tc_ingress, &in) == TC_OK_RESULT);
+	spec.ack ^= 0x40;
+	build_segment(&in, &spec);
+	CHECK(run_tc(tc_ingress, &in) == TC_SHOT_RESULT);
+
+	/* Without the proxy and past the grace period, no ACK is looked at. */
+	synproxy.active = 0;
+	synproxy.ack_until_ns = 0;
+	push_synproxy();
+	CHECK(run_tc(tc_ingress, &in) == TC_OK_RESULT);
+	synproxy.ack_until_ns = monotonic_ns() + 60 * 1000000000ULL;
+	push_synproxy();
+	CHECK(run_tc(tc_ingress, &in) == TC_SHOT_RESULT);
+	reset_synproxy();
+
+	spec.flags = TCP_ACK | TCP_RST;
+	build_segment(&in, &spec);
+	CHECK(run_tc(tc_ingress, &in) == TC_OK_RESULT);
+	close(v4_listener);
+	close(v6_listener);
+
+	spec.flags = 0;
+	build_segment(&in, &spec);
+	CHECK(run_tc(tc_ingress, &in) == TC_OK_RESULT); /* nothing listens: not ours to judge */
+}
+
+/* A SYN-ACK of the kernel, from SYN_PORT back to the client. */
+static void build_kernel_synack(struct frame *f, __u32 client)
+{
+	__u8 tcp[sizeof(struct tcphdr)] = { 0 };
+	struct tcphdr *th = (struct tcphdr *)tcp;
+	struct iphdr ip = { .version = 4, .ihl = 5, .ttl = 64, .protocol = 6 };
+
+	th->source = htons(SYN_PORT);
+	th->dest = htons(40000);
+	th->doff = 5;
+	tcp[13] = TCP_SYN | TCP_ACK;
+	frame_ether(f, ETH_P_IP);
+	ip.tot_len = htons(sizeof(ip) + sizeof(tcp));
+	ip.saddr = v4("198.51.100.1");
+	ip.daddr = client;
+	frame_put(f, &ip, sizeof(ip));
+	frame_put(f, tcp, sizeof(tcp));
+}
+
+static void test_the_egress_budget_meters_the_kernels_syn_acks(void)
+{
+	struct frame f;
+	struct bucket_key key = { 0 };
+	__u64 expires = monotonic_ns() + 60 * 1000000000ULL;
+	__u64 drops = synproxy_total(SYNPROXY_STAT_EGRESS_DROP);
+	__u32 client = v4("192.0.2.88");
+
+	reset_synproxy();
+	synproxy.active = 0;
+	synproxy.synack_max_pps = 1;
+	synproxy.synack_burst = 2;
+	push_synproxy();
+	build_kernel_synack(&f, client);
+	CHECK(run_tc(tc_egress, &f) == TC_OK_RESULT);
+	CHECK(run_tc(tc_egress, &f) == TC_OK_RESULT);
+	CHECK(run_tc(tc_egress, &f) == TC_SHOT_RESULT);
+	CHECK(synproxy_total(SYNPROXY_STAT_EGRESS_DROP) == drops + 1);
+
+	key.addr[10] = key.addr[11] = 0xff;
+	memcpy(&key.addr[12], &client, 4);
+	if (bpf_map_update_elem(syn_validated, &key, &expires, BPF_ANY))
+		abort();
+	CHECK(run_tc(tc_egress, &f) == TC_OK_RESULT);
+
+	synproxy.synack_max_pps = 0;
+	push_synproxy();
+	build_kernel_synack(&f, v4("192.0.2.89"));
+	for (int i = 0; i < 5; i++)
+		CHECK(run_tc(tc_egress, &f) == TC_OK_RESULT);
+	reset_synproxy();
+}
+
+/* The vector both implementations are held to: see quic_cid_matches_the_datapath in quic.rs. */
+static const __u8 quic_vector_cid[QUIC_CID_LEN] = { 0x81, 0x22, 0x33, 0x44, 0x76, 0xa9, 0xe9, 0x1f };
+
+static void set_quic(int enabled, __u64 initial_pps, __u64 unknown_pps)
+{
+	struct xdp_quic_config quic = { .enabled = (__u32)enabled, .ports = { 443, 8443 },
+					.initial_pps = initial_pps, .initial_burst = initial_pps,
+					.unknown_version_pps = unknown_pps,
+					.unknown_version_burst = unknown_pps };
+	__u32 zero = 0;
+
+	if (bpf_map_update_elem(quic_map, &zero, &quic, BPF_ANY))
+		abort();
+}
+
+static void set_quic_keys(int keyed)
+{
+	struct siphash_key none = { 0 }, key = { TEST_K0, TEST_K1 };
+	__u32 zero = 0, one = 1;
+
+	if (bpf_map_update_elem(quic_keys, &zero, &none, BPF_ANY) ||
+	    bpf_map_update_elem(quic_keys, &one, keyed ? &key : &none, BPF_ANY))
+		abort();
+}
+
+static void test_quic_tags_match_the_shared_vector(void)
+{
+	CHECK(quic_cid_tag(TEST_K0, TEST_K1, quic_vector_cid) == 0x1fe9a976);
+}
+
+static __u32 quic_short(__u8 *out, const __u8 *cid, __u32 size)
+{
+	memset(out, 0, size);
+	out[0] = 0x40;
+	memcpy(out + 1, cid, QUIC_CID_LEN);
+	return size;
+}
+
+static __u32 quic_long(__u8 *out, __u8 first, __u32 version, __u8 dcid_length, const __u8 *dcid,
+		       __u32 size)
+{
+	quic_long_header(out, first, version, dcid_length, size);
+	if (dcid)
+		memcpy(out + 6, dcid, dcid_length);
+	return size;
+}
+
+static void test_short_headers_need_a_connection_id_we_issued(void)
+{
+	__u32 src = v4("192.0.2.90");
+	__u8 q[1200], forged[QUIC_CID_LEN];
+
+	set_quic(1, 0, 0);
+	set_quic_keys(1);
+	quic_short(q, quic_vector_cid, 64);
+	CHECK(udp_v4(src, CLIENT_PORT, 443, q, 64) == XDP_PASS_RESULT);
+	CHECK(udp_v4(src, CLIENT_PORT, 8443, q, 64) == XDP_PASS_RESULT);
+	q[0] = 0x00; /* RFC 9287: the fixed bit may be cleared */
+	CHECK(udp_v4(src, CLIENT_PORT, 443, q, 64) == XDP_PASS_RESULT);
+
+	memcpy(forged, quic_vector_cid, sizeof(forged));
+	forged[7] ^= 1;
+	quic_short(q, forged, 64);
+	CHECK(udp_v4(src, CLIENT_PORT, 443, q, 64) == XDP_DROP_RESULT);
+	CHECK(udp_v4(src, CLIENT_PORT, 9443, q, 64) == XDP_PASS_RESULT); /* not a QUIC port */
+	memcpy(forged, quic_vector_cid, sizeof(forged));
+	forged[0] &= 0x7f; /* names slot 0, which holds no key */
+	quic_short(q, forged, 64);
+	CHECK(udp_v4(src, CLIENT_PORT, 443, q, 64) == XDP_DROP_RESULT);
+	CHECK(udp_v4(src, CLIENT_PORT, 443, q, 0) == XDP_DROP_RESULT);
+	CHECK(udp_v4(src, CLIENT_PORT, 443, q, 5) == XDP_DROP_RESULT);
+
+	set_quic_keys(0); /* before L7 has issued a key, nothing is checked */
+	CHECK(udp_v4(src, CLIENT_PORT, 443, q, 64) == XDP_PASS_RESULT);
+	CHECK(udp_v4(src, CLIENT_PORT, 443, q, 0) == XDP_PASS_RESULT);
+	set_quic(0, 0, 0);
+}
+
+static void test_long_headers_are_checked_by_type(void)
+{
+	__u32 src = v4("192.0.2.91");
+	__u8 q[1200], random_dcid[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+
+	set_quic(1, 0, 0);
+	set_quic_keys(1);
+	quic_long(q, 0xc0, 1, 8, random_dcid, sizeof(q));
+	CHECK(udp_v4(src, CLIENT_PORT, 443, q, 1200) == XDP_PASS_RESULT); /* client's Initial */
+	CHECK(udp_v4(src, CLIENT_PORT, 443, q, 1199) == XDP_DROP_RESULT);
+	quic_long(q, 0xc0, 1, 4, random_dcid, sizeof(q));
+	CHECK(udp_v4(src, CLIENT_PORT, 443, q, 1200) == XDP_DROP_RESULT); /* short, not ours */
+	quic_long(q, 0xc0, 1, 21, NULL, sizeof(q));
+	CHECK(udp_v4(src, CLIENT_PORT, 443, q, 1200) == XDP_DROP_RESULT);
+
+	quic_long(q, 0xe0, 1, 8, quic_vector_cid, sizeof(q));
+	CHECK(udp_v4(src, CLIENT_PORT, 443, q, 64) == XDP_PASS_RESULT); /* v1 Handshake */
+	quic_long(q, 0xf0, 0x6b3343cf, 8, quic_vector_cid, sizeof(q));
+	CHECK(udp_v4(src, CLIENT_PORT, 443, q, 64) == XDP_PASS_RESULT); /* v2 Handshake */
+	quic_long(q, 0xe0, 1, 8, random_dcid, sizeof(q));
+	CHECK(udp_v4(src, CLIENT_PORT, 443, q, 64) == XDP_DROP_RESULT);
+	quic_long(q, 0xe0, 1, 4, quic_vector_cid, sizeof(q));
+	CHECK(udp_v4(src, CLIENT_PORT, 443, q, 64) == XDP_DROP_RESULT);
+
+	quic_long(q, 0xd0, 1, 8, random_dcid, sizeof(q));
+	CHECK(udp_v4(src, CLIENT_PORT, 443, q, 300) == XDP_PASS_RESULT); /* v1 0-RTT */
+	quic_long(q, 0xf0, 1, 8, random_dcid, sizeof(q));
+	CHECK(udp_v4(src, CLIENT_PORT, 443, q, 300) == XDP_DROP_RESULT); /* v1 Retry */
+	quic_long(q, 0xc0, 0x6b3343cf, 8, random_dcid, sizeof(q));
+	CHECK(udp_v4(src, CLIENT_PORT, 443, q, 300) == XDP_DROP_RESULT); /* v2 Retry */
+	quic_long(q, 0xd0, 0x6b3343cf, 8, random_dcid, sizeof(q));
+	CHECK(udp_v4(src, CLIENT_PORT, 443, q, 1200) == XDP_PASS_RESULT); /* v2 Initial */
+
+	quic_long(q, 0xc0, 0, 8, random_dcid, sizeof(q));
+	CHECK(udp_v4(src, CLIENT_PORT, 443, q, 1200) == XDP_DROP_RESULT); /* Version Negotiation */
+	quic_long(q, 0xc0, 0xfaceb002, 8, random_dcid, sizeof(q));
+	CHECK(udp_v4(src, CLIENT_PORT, 443, q, 1200) == XDP_DROP_RESULT); /* unknown, rate 0 */
+
+	set_quic_keys(0);
+	quic_long(q, 0xc0, 1, 4, random_dcid, sizeof(q));
+	CHECK(udp_v4(src, CLIENT_PORT, 443, q, 1200) == XDP_PASS_RESULT); /* 5.3: after a Retry */
+	quic_long(q, 0xe0, 1, 8, random_dcid, sizeof(q));
+	CHECK(udp_v4(src, CLIENT_PORT, 443, q, 64) == XDP_PASS_RESULT);
+	set_quic(0, 0, 0);
+}
+
+static void test_initials_and_unknown_versions_are_metered_per_source(void)
+{
+	__u32 src = v4("192.0.2.92"), other = v4("192.0.2.93");
+	__u8 q[1200], random_dcid[8] = { 9, 9, 9, 9, 9, 9, 9, 9 };
+	int passed = 0;
+
+	set_quic(1, 2, 1);
+	set_quic_keys(1);
+	quic_long(q, 0xc0, 1, 8, random_dcid, sizeof(q));
+	for (int i = 0; i < 4; i++)
+		passed += udp_v4(src, CLIENT_PORT, 443, q, 1200) == XDP_PASS_RESULT;
+	CHECK(passed == 2);
+	quic_long(q, 0xd0, 1, 8, random_dcid, sizeof(q));
+	CHECK(udp_v4(src, CLIENT_PORT, 443, q, 300) == XDP_DROP_RESULT); /* 0-RTT shares it */
+	quic_long(q, 0xc0, 1, 8, quic_vector_cid, sizeof(q));
+	CHECK(udp_v4(src, CLIENT_PORT, 443, q, 1200) == XDP_PASS_RESULT); /* our DCID is free */
+	quic_long(q, 0xc0, 1, 8, random_dcid, sizeof(q));
+	CHECK(udp_v4(other, CLIENT_PORT, 443, q, 1200) == XDP_PASS_RESULT);
+
+	quic_long(q, 0xc0, 0xfaceb002, 8, random_dcid, sizeof(q));
+	CHECK(udp_v4(other, CLIENT_PORT, 443, q, 1200) == XDP_PASS_RESULT);
+	CHECK(udp_v4(other, CLIENT_PORT, 443, q, 1200) == XDP_DROP_RESULT);
+	set_quic(0, 0, 0);
+	set_quic_keys(0);
+}
+
 int main(int argc, char **argv)
 {
 	struct bpf_object *object;
@@ -1052,6 +1915,16 @@ int main(int argc, char **argv)
 	stats = map_fd(object, "xdp_stats");
 	amp_ports = map_fd(object, "xdp_amp_ports");
 	limits_map = map_fd(object, "xdp_limits");
+	tc_ingress = bpf_program__fd(bpf_object__find_program_by_name(object, "tc_synproxy_ingress"));
+	tc_egress = bpf_program__fd(bpf_object__find_program_by_name(object, "tc_synproxy_egress"));
+	synproxy_map = map_fd(object, "xdp_synproxy_config");
+	synproxy_keys = map_fd(object, "xdp_synproxy_keys");
+	synproxy_ports = map_fd(object, "xdp_synproxy_ports");
+	synproxy_stats = map_fd(object, "xdp_synproxy_stats");
+	syn_validated = map_fd(object, "xdp_syn_validated");
+	synack_budget = map_fd(object, "xdp_synack_budget");
+	quic_map = map_fd(object, "xdp_quic_config");
+	quic_keys = map_fd(object, "xdp_quic_keys");
 
 	for (__u32 id = PRESET_DITCHDDOS; id <= PRESET_MANUAL_BLOCK; id++)
 		set_preset(id, 1);
@@ -1093,6 +1966,19 @@ int main(int argc, char **argv)
 	test_extension_headers_cannot_hide_the_transport_header();
 	test_abusive_extension_chains_drop();
 	test_vlan_tags_cannot_bypass_the_filter();
+	test_a_syn_becomes_its_syn_ack();
+	test_options_without_timestamps_are_lost();
+	test_timestamps_carry_ecn_and_the_missing_wscale();
+	test_ipv6_and_vlan_syns_are_answered();
+	test_the_proxy_leaves_what_it_does_not_own();
+	test_validated_sources_reach_the_kernel();
+	test_the_budget_caps_replies_to_unproven_sources();
+	test_only_valid_cookies_complete_a_handshake();
+	test_the_egress_budget_meters_the_kernels_syn_acks();
+	test_quic_tags_match_the_shared_vector();
+	test_short_headers_need_a_connection_id_we_issued();
+	test_long_headers_are_checked_by_type();
+	test_initials_and_unknown_versions_are_metered_per_source();
 
 	struct bpf_prog_info info;
 	__u32 info_size = sizeof(info);

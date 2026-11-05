@@ -20,6 +20,7 @@ use crate::telemetry::{Telemetry, TelemetryService};
 use crate::tls::{AcmeChallengeStore, AcmeManager, CertRegistry, TlsError, TlsPolicyMatrix};
 use crate::waf::{BanSink, NoopBanSink, WafConfigError, WafEngine};
 use crate::xdp::BanBackend;
+use crate::xdp::quic::QuicCidKeys;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -86,6 +87,7 @@ pub struct L7ServerBuilder {
     handshake_timeout: Duration,
     http_bind_override: Option<SocketAddr>,
     https_bind_override: Option<SocketAddr>,
+    quic_cids: Option<QuicCidKeys>,
 }
 
 impl L7ServerBuilder {
@@ -109,6 +111,7 @@ impl L7ServerBuilder {
             handshake_timeout: DEFAULT_TLS_HANDSHAKE_TIMEOUT,
             http_bind_override: None,
             https_bind_override: None,
+            quic_cids: None,
         }
     }
 
@@ -149,7 +152,14 @@ impl L7ServerBuilder {
                     .with_manual_bans(runtime.manual_bans.clone()),
             )
             .error_pages(runtime.error_pages.clone())
-            .telemetry(Telemetry::postgres()))
+            .telemetry(Telemetry::postgres())
+            .quic_cids(runtime.quic_cids.clone()))
+    }
+
+    #[must_use]
+    pub fn quic_cids(mut self, keys: QuicCidKeys) -> Self {
+        self.quic_cids = Some(keys);
+        self
     }
 
     #[must_use]
@@ -335,12 +345,15 @@ impl L7ServerBuilder {
             })?;
 
         let quic_base = policy_matrix.quic_server_config();
+        let quic_cids = self.quic_cids.unwrap_or_else(|| QuicCidKeys::new(None));
         let (https_listener, https_tcp_addr, quic_endpoint, https_udp_addr) =
             bind_https_tcp_and_quic_udp(
                 requested_https,
                 quic::server_config(quic_base.clone(), &self.config_engine.load()),
+                &quic_cids,
             )
             .await?;
+        let quic_rotation = quic_cids.spawn_rotation();
 
         let telemetry_service = telemetry.start(self.config_engine.clone(), self.ip_sets.clone());
         let detector_service = detector.spawn(self.config_engine.clone(), self.detection_bans);
@@ -403,6 +416,8 @@ impl L7ServerBuilder {
             https_task,
             h3_task,
             acme_task,
+            quic_cids,
+            quic_rotation,
             telemetry,
             telemetry_service,
             detector,
@@ -425,6 +440,8 @@ pub struct L7Server {
     https_task: JoinHandle<()>,
     h3_task: JoinHandle<()>,
     acme_task: Option<JoinHandle<()>>,
+    quic_cids: QuicCidKeys,
+    quic_rotation: JoinHandle<()>,
     telemetry: Telemetry,
     telemetry_service: Option<TelemetryService>,
     detector: AttackDetector,
@@ -499,6 +516,8 @@ impl L7Server {
     pub async fn shutdown(self) {
         self.initiate_shutdown();
         let _ = tokio::join!(self.http_task, self.https_task, self.h3_task);
+        self.quic_rotation.abort();
+        self.quic_cids.release();
         if let Some(acme_task) = self.acme_task {
             let _ = acme_task.await;
         }
@@ -519,9 +538,28 @@ fn parse_bind_addr(raw: &str) -> Result<SocketAddr, ServerError> {
 }
 
 /// Ensures TCP HTTPS and UDP QUIC share the same port even when `requested_https` uses port `0`.
+/// The endpoint issues connection IDs that XDP can check without state, see [`QuicCidKeys`].
+fn quic_endpoint(
+    quic_cfg: quinn::ServerConfig,
+    addr: SocketAddr,
+    keys: &QuicCidKeys,
+) -> std::io::Result<quinn::Endpoint> {
+    let mut endpoint_config = quinn::EndpointConfig::default();
+    let keys = keys.clone();
+    endpoint_config.cid_generator(move || keys.generator());
+    let socket = std::net::UdpSocket::bind(addr)?;
+    quinn::Endpoint::new(
+        endpoint_config,
+        Some(quic_cfg),
+        socket,
+        Arc::new(quinn::TokioRuntime),
+    )
+}
+
 async fn bind_https_tcp_and_quic_udp(
     requested_https: SocketAddr,
     quic_cfg: quinn::ServerConfig,
+    quic_cids: &QuicCidKeys,
 ) -> Result<(TcpListener, SocketAddr, quinn::Endpoint, SocketAddr), ServerError> {
     let mut attempts_remaining: usize = if requested_https.port() == 0 { 8 } else { 1 };
 
@@ -540,7 +578,7 @@ async fn bind_https_tcp_and_quic_udp(
                 source,
             })?;
 
-        match quinn::Endpoint::server(quic_cfg.clone(), tcp_addr) {
+        match quic_endpoint(quic_cfg.clone(), tcp_addr, quic_cids) {
             Ok(endpoint) => {
                 let udp_addr = endpoint
                     .local_addr()

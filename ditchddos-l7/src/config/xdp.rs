@@ -173,6 +173,122 @@ pub fn validate_limits(limits: &XdpLimitsConfig, name: &str) -> Result<(), Strin
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SynProxyMode {
+    Off,
+    On,
+    #[default]
+    Auto,
+}
+
+/// What L7 writes to `xdp_synproxy_config`. Defaults mirror `ditchddos-xdp attach`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SynProxyConfig {
+    pub mode: SynProxyMode,
+    /// SYNs per second to protected ports that switch `auto` on once sustained.
+    pub auto_above_pps: u64,
+    pub auto_after_secs: u64,
+    /// Seconds below half of `auto_above_pps`, without listen-queue pressure, before `auto` turns
+    /// the proxy off again.
+    pub auto_off_after_secs: u64,
+    /// SYN-ACKs per second to sources that never completed a handshake. `0` is unlimited.
+    pub synack_max_pps: u64,
+    pub synack_burst: u64,
+    pub validated_ttl_secs: u64,
+}
+
+impl Default for SynProxyConfig {
+    fn default() -> Self {
+        Self {
+            mode: SynProxyMode::Auto,
+            auto_above_pps: 5_000,
+            auto_after_secs: 3,
+            auto_off_after_secs: 60,
+            synack_max_pps: 100_000,
+            synack_burst: 200_000,
+            validated_ttl_secs: 3_600,
+        }
+    }
+}
+
+/// What L7 writes to `xdp_quic_config`. The ports are those of its own QUIC listener.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct XdpQuicConfig {
+    pub enabled: bool,
+    /// Initial and 0-RTT packets per second and source whose DCID the client chose. `0` is off.
+    pub initial_pps: u64,
+    pub initial_burst: u64,
+    /// Other versions pass at this rate so that Version Negotiation keeps working. `0` drops them.
+    pub unknown_version_pps: u64,
+    pub unknown_version_burst: u64,
+}
+
+impl Default for XdpQuicConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            initial_pps: 100,
+            initial_burst: 200,
+            unknown_version_pps: 10,
+            unknown_version_burst: 20,
+        }
+    }
+}
+
+/// A cookie is valid for at most two 64-second steps, and a validated source skips cookies for
+/// this long, so a shorter TTL only adds handshakes that lose their options.
+const MIN_VALIDATED_TTL_SECS: u64 = 60;
+
+pub fn validate_synproxy(config: &SynProxyConfig) -> Result<(), String> {
+    if config.synack_max_pps > 0 && config.synack_burst < config.synack_max_pps {
+        return Err(format!(
+            "xdp.synproxy.synack_burst must be at least xdp.synproxy.synack_max_pps ({})",
+            config.synack_max_pps
+        ));
+    }
+    if config.auto_above_pps == 0 {
+        return Err("xdp.synproxy.auto_above_pps must be at least 1".to_string());
+    }
+    if config.auto_after_secs == 0 || config.auto_off_after_secs == 0 {
+        return Err(
+            "xdp.synproxy.auto_after_secs and auto_off_after_secs must be at least 1".to_string(),
+        );
+    }
+    if config.validated_ttl_secs < MIN_VALIDATED_TTL_SECS {
+        return Err(format!(
+            "xdp.synproxy.validated_ttl_secs must be at least {MIN_VALIDATED_TTL_SECS}"
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_quic(config: &XdpQuicConfig) -> Result<(), String> {
+    for (rate, burst, rate_name, burst_name) in [
+        (
+            config.initial_pps,
+            config.initial_burst,
+            "initial_pps",
+            "initial_burst",
+        ),
+        (
+            config.unknown_version_pps,
+            config.unknown_version_burst,
+            "unknown_version_pps",
+            "unknown_version_burst",
+        ),
+    ] {
+        if rate > 0 && burst < rate {
+            return Err(format!(
+                "xdp.quic.{burst_name} must be at least xdp.quic.{rate_name} ({rate})"
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -249,6 +365,83 @@ mod tests {
             .join(",");
         let compact: String = source.split_whitespace().collect();
         assert!(compact.contains(&ports), "amp ports");
+    }
+
+    #[test]
+    fn synproxy_and_quic_defaults_are_valid_and_mirror_the_cli() {
+        let synproxy = SynProxyConfig::default();
+        let quic = XdpQuicConfig::default();
+        validate_synproxy(&synproxy).expect("synproxy");
+        validate_quic(&quic).expect("quic");
+
+        let source = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../ditchddos-l3/src/ditchddos_xdp.c"
+        ));
+        for (field, value) in [
+            ("validated_ttl_secs", synproxy.validated_ttl_secs),
+            ("synack_max_pps", synproxy.synack_max_pps),
+            ("synack_burst", synproxy.synack_burst),
+            ("initial_pps", quic.initial_pps),
+            ("initial_burst", quic.initial_burst),
+            ("unknown_version_pps", quic.unknown_version_pps),
+            ("unknown_version_burst", quic.unknown_version_burst),
+        ] {
+            assert!(
+                source.contains(&format!(".{field} = {value},")),
+                "{field} = {value}"
+            );
+        }
+        assert!(source.contains(".mode = SYNPROXY_AUTO,"));
+    }
+
+    #[test]
+    fn synproxy_settings_are_bounded() {
+        for config in [
+            SynProxyConfig {
+                synack_max_pps: 10,
+                synack_burst: 5,
+                ..SynProxyConfig::default()
+            },
+            SynProxyConfig {
+                auto_above_pps: 0,
+                ..SynProxyConfig::default()
+            },
+            SynProxyConfig {
+                auto_off_after_secs: 0,
+                ..SynProxyConfig::default()
+            },
+            SynProxyConfig {
+                validated_ttl_secs: 10,
+                ..SynProxyConfig::default()
+            },
+        ] {
+            assert!(validate_synproxy(&config).is_err(), "{config:?}");
+        }
+        let unlimited = SynProxyConfig {
+            synack_max_pps: 0,
+            synack_burst: 0,
+            ..SynProxyConfig::default()
+        };
+        validate_synproxy(&unlimited).expect("0 is unlimited");
+        assert!(
+            validate_quic(&XdpQuicConfig {
+                initial_pps: 10,
+                initial_burst: 1,
+                ..XdpQuicConfig::default()
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn a_configuration_without_the_sections_gets_the_defaults() {
+        let synproxy: SynProxyConfig = serde_json::from_str(r#"{ "mode": "on" }"#).expect("json");
+
+        assert_eq!(synproxy.mode, SynProxyMode::On);
+        assert_eq!(synproxy.synack_max_pps, 100_000);
+        assert!(serde_json::from_str::<SynProxyConfig>(r#"{ "mode": "sometimes" }"#).is_err());
+        assert!(serde_json::from_str::<XdpQuicConfig>(r#"{ "initial": 1 }"#).is_err());
     }
 
     #[test]

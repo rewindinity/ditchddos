@@ -70,6 +70,8 @@ push_preset_ditchddos() {
 
 setup_network() {
 	insmod "$BIN/veth.ko"
+	insmod "$BIN/sch_ingress.ko"
+	insmod "$BIN/cls_bpf.ko"
 	ip netns add client
 	ip link add v0 type veth peer name v1
 	ip link set v1 netns client
@@ -91,7 +93,8 @@ scenario_standalone() {
 	check "the verifier accepts the object in native mode" \
 		output_has 'v0: attached (native)' xdp attach -B -o "$OBJECT" v0
 	for map in xdp_banlist_v4 xdp_banlist_v6 xdp_cidr_v4 xdp_cidr_v6 xdp_presets_config xdp_stats \
-		xdp_limits xdp_amp_ports; do
+		xdp_limits xdp_amp_ports xdp_synproxy_config xdp_synproxy_keys xdp_synproxy_ports \
+		xdp_synproxy_stats xdp_syn_validated xdp_quic_config xdp_quic_keys; do
 		check "$map is pinned" test -e "$PINS/$map"
 	done
 	check "first attach seeds the default presets" output_has 'preset malicious     on' xdp status
@@ -118,7 +121,8 @@ scenario_standalone() {
 	check "presets survive a reload" output_has 'preset ratelimit     on' xdp status
 
 	xdp detach
-	check "detaching stops filtering" reachable
+	# veth leaves XDP mode under the first packet after a detach.
+	check "detaching stops filtering" eventually reachable
 	check "maps stay pinned after detaching" output_has '10.99.0.2' xdp bans
 	check "status reports nothing is attached" output_has 'attached: none' xdp status
 	xdp attach -B -o "$OBJECT" v0 >/dev/null
@@ -179,6 +183,111 @@ scenario_standalone() {
 	check "a fragmented ping survives the fragment filter" \
 		client ping -c 1 -W 2 -q -s 4000 10.99.0.1
 	check "an IPv6 fragmented ping survives too" client ping -6 -c 1 -W 2 -q -s 4000 fd99::1
+}
+
+synproxy_stat() { xdp synproxy status | sed -n "s/^synproxy $1 \{1,\}//p"; }
+stat_at_least() { [ "$(synproxy_stat "$1")" -ge "$2" ] 2>/dev/null; }
+stat_at_most() { [ "$(synproxy_stat "$1")" -le "$2" ] 2>/dev/null; }
+drop_count() { xdp status | sed -n "s/^packets drop_$1 \{1,\}//p"; }
+peer_answers() { [ "$(client curl -s --max-time 3 "$@")" = ok ]; }
+peer_negotiated() { grep -q "conn $1 ts=$2 sack=$2 wscale=$2" /tmp/peer.log; }
+
+# veth hands an XDP_TX frame only to a peer that runs XDP itself, so the client side gets a pass
+# program. A physical NIC needs nothing of the kind.
+peer_xdp() {
+	if [ "$1" = on ]; then
+		client ip link set dev v1 xdpdrv obj "$BIN/xdp_pass.o" sec xdp
+	else
+		client ip link set dev v1 xdpdrv off
+	fi
+}
+
+scenario_synproxy() {
+	# The standalone scenario's attach without -B whitelisted ULA, which would pass fd99::2 by.
+	xdp cidr del fc00::/7
+	peer_xdp on
+	client ip addr add 10.99.0.3/24 dev v1
+	"$BIN/synproxy_peer" serve 9080 >/tmp/peer.log 2>&1 &
+	local peer=$!
+	xdp attach -B -o "$OBJECT" v0 >/tmp/attach.log 2>&1
+	check "attach puts the TC programs on tcx" output_has 'v0: tc tcx' cat /tmp/attach.log
+	check "this kernel completes cookie handshakes" output_has 'synproxy: cookies' cat /tmp/attach.log
+	check "a fresh node starts in auto and idle" output_has 'synproxy mode auto, idle, cookies' \
+		xdp synproxy status
+	check "80 and 443 are protected by default" output_has 'synproxy ports 80 443$' \
+		xdp synproxy status
+	check "QUIC validation starts on, without keys" output_has 'quic keys none' xdp status
+	xdp synproxy port add 9080
+	xdp synproxy on >/dev/null
+
+	check "an IPv4 handshake completes through a cookie" peer_answers http://10.99.0.1:9080/
+	check "TC checked the cookie" stat_at_least cookie_ok 1
+	check "timestamps, SACK and window scaling survive the cookie" peer_negotiated ::ffff:10.99.0.2 1
+	check "the validated source then goes to the kernel" peer_answers http://10.99.0.1:9080/
+	check "XDP passed it without a cookie" stat_at_least validated_pass 1
+	check "an IPv6 handshake completes through a cookie" peer_answers 'http://[fd99::1]:9080/'
+	check "the validated sources are listed" stat_at_least validated 2
+	client sysctl -qw net.ipv4.tcp_timestamps=0
+	check "a client without timestamps completes too" \
+		peer_answers --interface 10.99.0.3 http://10.99.0.1:9080/
+	client sysctl -qw net.ipv4.tcp_timestamps=1
+	check "without timestamps the options are lost" peer_negotiated ::ffff:10.99.0.3 0
+	check "no cookie handshake failed in the kernel" stat_at_most assign_failed 0
+
+	local bad
+	bad=$(synproxy_stat cookie_bad)
+	client "$BIN/synproxy_peer" ack random 10.99.0.1 9080 50
+	check "forged ACKs are dropped" eventually stat_at_least cookie_bad $((bad + 50))
+	check "and counted as SYN proxy drops" output_has 'drop_synproxy *[1-9]' xdp status
+
+	local sent dropped
+	xdp synproxy budget 100 100
+	sleep 1
+	sent=$(synproxy_stat synack_sent)
+	dropped=$(synproxy_stat budget_drop)
+	client "$BIN/synproxy_peer" syn random 10.99.0.1 9080 2000
+	sleep 0.3
+	check "the budget caps replies to a spoofed flood" stat_at_most synack_sent $((sent + 110))
+	check "the rest of the flood is dropped" stat_at_least budget_drop $((dropped + 1890))
+	check "a real client still connects during the budget" \
+		peer_answers http://10.99.0.1:9080/
+
+	xdp synproxy off >/dev/null
+	ip route add default via 10.99.0.2
+	xdp synproxy budget 5 5
+	sleep 1
+	dropped=$(synproxy_stat egress_drop)
+	client "$BIN/synproxy_peer" syn random 10.99.0.1 9080 200
+	sleep 0.5
+	check "with the proxy off the kernel's own SYN-ACKs are metered" \
+		stat_at_least egress_drop $((dropped + 190))
+	ip route del default
+	xdp synproxy budget 100000 200000
+
+	xdp attach -B -L -o "$OBJECT" v0 >/tmp/attach.log 2>&1
+	check "clsact stands in where tcx is not used" output_has 'v0: tc clsact' cat /tmp/attach.log
+	xdp synproxy on >/dev/null
+	check "a handshake completes through clsact" \
+		peer_answers --interface 10.99.0.3 http://10.99.0.1:9080/
+	xdp attach -B -o "$OBJECT" v0 >/tmp/attach.log 2>&1
+	check "attaching again moves back to tcx" output_has 'tc: v0 tcx' xdp status
+	check "and leaves no clsact filter behind" [ -z "$(tc filter show dev v0 ingress)" ]
+	xdp detach
+	check "detaching removes the TC programs" [ -z "$(ls "$PINS" | grep '^tc_')" ]
+	xdp attach -B -o "$OBJECT" v0 >/dev/null
+
+	xdp synproxy off >/dev/null
+	xdp synproxy auto >/dev/null
+	xdp synproxy port del 9080
+	kill "$peer"
+	wait "$peer" 2>/dev/null
+	client ip addr del 10.99.0.3/24 dev v1
+	peer_xdp off
+}
+
+scenario_quic_rust() {
+	check "QUIC IDs survive key rotation and rebinding through XDP" \
+		env DITCHDDOS_TEST_PIN_DIR="$PINS" "$BIN/quic_xdp" --ignored --nocapture
 }
 
 scenario_rust_maps() {
@@ -474,14 +583,115 @@ scenario_manual_bans() {
 	stop_l7
 }
 
+https() { client curl -sk --max-time 5 --resolve e2e.test:8443:10.99.0.1 "$@"; }
+https_status() { [ "$(https -o /dev/null -w '%{http_code} %{http_version}' "${@:2}" https://e2e.test:8443/)" = "$1" ]; }
+quic_dropped_more_than() { [ "$(drop_count quic_anomaly)" -gt "$1" ]; }
+quic_dropped_exactly() { [ "$(drop_count quic_anomaly)" -eq "$1" ]; }
+udp_to_l7() { client bash -c "printf '$1' >/dev/udp/10.99.0.1/8443"; }
+parallel_http3() {
+	local pids=() ok=0
+	for i in $(seq 1 6); do
+		https --http3-only -o /dev/null -w '%{http_code}\n' https://e2e.test:8443/ >"/tmp/h3.$i" &
+		pids+=($!)
+	done
+	wait "${pids[@]}"
+	for i in $(seq 1 6); do grep -q 200 "/tmp/h3.$i" && ok=$((ok + 1)); done
+	[ "$ok" -eq 6 ]
+}
+
+scenario_l7_synproxy_and_quic() {
+	local failed_before=$failures
+	peer_xdp on
+	client ip addr add 10.99.0.4/24 dev v1
+	# A base of its own: the sets earlier scenarios left in /tmp/l7 would ban this client.
+	mkdir -p /tmp/l7q/tls /tmp/l7q/site
+	echo hello >/tmp/l7q/site/index.html
+	cp "$BIN/e2e.crt" "$BIN/e2e.key" /tmp/l7q/tls/
+	cat >/tmp/l7q/config.json <<JSON
+{
+  "listeners": {
+    "http_bind": "0.0.0.0:8080", "https_bind": "0.0.0.0:8443",
+    "quic": { "retry_above_handshakes": 1 }
+  },
+  "cluster": { "api_key": "$API_KEY" },
+  "xdp": { "synproxy": { "mode": "on" } },
+  "domains": [{
+    "domain": "e2e.test",
+    "mode": { "type": "static", "root_dir": "/tmp/l7q/site" },
+    "tls": { "mode": "custom", "cert_path": "/tmp/l7q/tls/e2e.crt", "key_path": "/tmp/l7q/tls/e2e.key" },
+    "optimization": { "cache_enabled": false },
+    "waf": { "anti_bot": { "cli_tools_action": "pass" } }
+  }]
+}
+JSON
+	NO_COLOR=1 RUST_LOG=warn,ditchddos_l7=info "$BIN/ditchddos" --waf-only --base-dir /tmp/l7q \
+		>/tmp/l7q/log 2>&1 &
+	node=$!
+	eventually api_answers
+	check "L7 serves HTTPS" eventually https_status '200 1.1' --http1.1
+	check "L7 switches the SYN proxy on" eventually output_has 'synproxy mode on, active, cookies' \
+		xdp synproxy status
+	check "it protects the listeners L7 opened" eventually output_has 'synproxy ports 8080 8443$' \
+		xdp synproxy status
+	check "QUIC is validated on the HTTPS port" output_has 'quic on, ports 8443' xdp status
+	check "with a key from L7" output_has 'quic keys set' xdp status
+
+	local ok
+	ok=$(synproxy_stat cookie_ok)
+	check "HTTPS completes through a cookie" https_status '200 1.1' --http1.1 --interface 10.99.0.4
+	check "TC completed that handshake" stat_at_least cookie_ok $((ok + 1))
+	check "HTTP/2 completes on the validated source" https_status '200 2' --http2 --interface 10.99.0.4
+	check "HTTP/3 completes with checked connection IDs" https_status '200 3' --http3-only
+
+	local drops
+	drops=$(drop_count quic_anomaly)
+	udp_to_l7 '\x40\x01\x02\x03\x04\x05\x06\x07\x08garbage-short-header'
+	check "a short header with a foreign connection ID is dropped" \
+		eventually quic_dropped_more_than "$drops"
+	drops=$(drop_count quic_anomaly)
+	udp_to_l7 '\xc0\x00\x00\x00\x00\x08\x01\x02\x03\x04\x05\x06\x07\x08'
+	check "a Version Negotiation packet sent to the server is dropped" \
+		eventually quic_dropped_more_than "$drops"
+	check "HTTP/3 still works after the garbage" https_status '200 3' --http3-only
+
+	drops=$(drop_count quic_anomaly)
+	check "parallel handshakes past the Retry threshold all complete" parallel_http3
+	check "no real QUIC packet was dropped" quic_dropped_exactly "$drops"
+
+	check "the API reports the SYN proxy" \
+		output_has '"synproxy":{"mode":"on","active":true,"kernel_support":true' \
+		api "$API/cluster/v1/xdp/status"
+	check "the API reports QUIC validation with a key" output_has '"keyed":true' \
+		api "$API/cluster/v1/xdp/status"
+	check "metrics report the active proxy" metrics_has '^ditchddos_xdp_synproxy_active 1$'
+	check "metrics count completed cookies" \
+		metrics_has '^ditchddos_xdp_synproxy_events_total\{event="cookie_ok"\} [1-9]'
+	check "metrics report the QUIC key" metrics_has '^ditchddos_xdp_quic_keyed 1$'
+
+	kill -TERM "$node"
+	wait "$node" 2>/dev/null
+	check "a stopped L7 leaves no QUIC key behind" output_has 'quic keys none' xdp status
+	if [ "$failures" -ne "$failed_before" ]; then
+		grep -E ' (WARN|ERROR) |^Error|Caused' /tmp/l7q/log | tail -8
+		xdp status | grep -E 'whitelisted|drop_[a-z_]+ +[1-9]'
+		xdp bans | head -5
+		https -v --http1.1 -o /dev/null https://e2e.test:8443/ 2>&1 | grep -E '^[*<] ' | tail -6
+	fi
+	client ip addr del 10.99.0.4/24 dev v1
+	peer_xdp off
+}
+
 setup_network
 scenario_datapath
 scenario_standalone
 scenario_rust_maps
+scenario_synproxy
+scenario_quic_rust
 scenario_l7
 scenario_set_sync
 scenario_presets_from_l7
 scenario_manual_bans
+scenario_l7_synproxy_and_quic
 
 echo "failures: $failures"
 [ "$failures" -eq 0 ]

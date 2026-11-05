@@ -24,6 +24,8 @@
 #define PRESET_BYTE_RATE 19
 /* Subnets blocked by hand. Like manual bans they have no toggle, so their cell is always on. */
 #define PRESET_MANUAL_BLOCK 20
+/* Budget drops and bad cookies of the SYN proxy. Its mode decides, so this cell is no toggle. */
+#define PRESET_SYNPROXY 22
 
 /* Spare cells let later presets ship without a map change, which would invalidate the pins. */
 #define PRESET_SLOTS 32
@@ -45,6 +47,10 @@
 #define BUCKET_MAX_ENTRIES (1 << 17)
 #define FRAGMENT_BUCKET_MAX_ENTRIES (1 << 15)
 #define AMP_PORT_SLOTS 65536
+#define PORT_SLOTS 65536
+#define SYN_VALIDATED_MAX_ENTRIES (1 << 18)
+#define QUIC_BUCKET_MAX_ENTRIES (1 << 17)
+#define QUIC_VN_BUCKET_MAX_ENTRIES (1 << 15)
 
 /* ban_entry.flags: written from L7's list of manual bans, which may remove only these. */
 #define BAN_FLAG_STORED 0x1
@@ -103,10 +109,77 @@ struct bucket {
 	__u64 last_refill_ns;
 };
 
+#define SYNPROXY_OFF 0
+#define SYNPROXY_ON 1
+#define SYNPROXY_AUTO 2
+
+#define SYNPROXY_NO_WSCALE 0x1
+#define SYNPROXY_NO_SACK 0x2
+#define SYNPROXY_NO_TIMESTAMPS 0x4
+
+/* Cells of xdp_synproxy_stats. */
+#define SYNPROXY_STAT_SYN 0 /* SYNs to protected ports, which auto mode watches */
+#define SYNPROXY_STAT_SYNACK_SENT 1
+#define SYNPROXY_STAT_BUDGET_DROP 2
+#define SYNPROXY_STAT_EGRESS_DROP 3 /* SYN-ACKs of the kernel over the budget */
+#define SYNPROXY_STAT_COOKIE_OK 4
+#define SYNPROXY_STAT_COOKIE_BAD 5
+#define SYNPROXY_STAT_VALIDATED_PASS 6
+#define SYNPROXY_STAT_ASSIGN_FAILED 7
+#define SYNPROXY_STAT_SLOTS 16
+
+/* Two cookie periods plus slack: TC keeps completing handshakes this long after turning off. */
+#define SYNPROXY_ACK_GRACE_NS (130ULL * 1000000000ULL)
+#define SYN_COOKIE_PERIOD_NS (64ULL * 1000000000ULL)
+
+#define QUIC_PORTS 8
+#define QUIC_CID_LEN 8
+#define QUIC_CID_SLOT_BIT 0x80
+
+struct siphash_key {
+	__u64 k0;
+	__u64 k1;
+};
+
+struct xdp_synproxy_config {
+	__u32 mode;
+	__u32 active; /* what XDP obeys; L7 flips it in auto mode */
+	__u32 key_slot; /* slot of xdp_synproxy_keys that new cookies use */
+	__u32 handshake_ready; /* the kfunc exists and TC ingress is attached */
+	__u64 ack_until_ns;
+	__u64 validated_ttl_secs;
+	__u64 synack_max_pps; /* 0 = unlimited */
+	__u64 synack_burst;
+	__u32 rcv_wscale;
+	__u32 features; /* SYNPROXY_NO_*: what the sysctls make the kernel refuse in a request */
+	__u64 reserved[9];
+};
+
+/* Tokens are signed: CPUs racing past the last token overdraw it by at most one each. */
+struct synack_budget {
+	__s64 tokens;
+	__u64 last_refill_ns;
+};
+
+struct xdp_quic_config {
+	__u32 enabled;
+	__u32 reserved0;
+	__u16 ports[QUIC_PORTS]; /* all zero = 443 */
+	__u64 initial_pps;
+	__u64 initial_burst;
+	__u64 unknown_version_pps; /* 0 drops versions other than 1 and 2 */
+	__u64 unknown_version_burst;
+	__u64 reserved[9];
+};
+
 _Static_assert(sizeof(struct ban_entry) == 24, "ban_entry ABI");
 _Static_assert(sizeof(struct cidr_rule) == 4, "cidr_rule ABI");
 _Static_assert(sizeof(struct cidr_key_v4) == 8, "cidr_key_v4 ABI");
 _Static_assert(sizeof(struct cidr_key_v6) == 20, "cidr_key_v6 ABI");
 _Static_assert(sizeof(struct xdp_limits) == 128, "xdp_limits ABI");
+_Static_assert(sizeof(struct siphash_key) == 16, "siphash_key ABI");
+_Static_assert(sizeof(struct xdp_synproxy_config) == 128, "xdp_synproxy_config ABI");
+_Static_assert(sizeof(struct synack_budget) == 16, "synack_budget ABI");
+_Static_assert(sizeof(struct xdp_quic_config) == 128, "xdp_quic_config ABI");
 
 #endif

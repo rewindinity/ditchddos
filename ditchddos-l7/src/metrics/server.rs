@@ -350,6 +350,76 @@ fn render_bans(out: &mut Exposition, bans: &BanBackend) {
             counters[usize::from(slot)],
         );
     }
+    render_synproxy(out, maps);
+}
+
+const SYNPROXY_EVENTS: [(usize, &str); 8] = [
+    (crate::xdp::maps_stat::SYN, "syn"),
+    (crate::xdp::maps_stat::SYNACK_SENT, "synack_sent"),
+    (crate::xdp::maps_stat::BUDGET_DROP, "budget_drop"),
+    (crate::xdp::maps_stat::EGRESS_DROP, "egress_drop"),
+    (crate::xdp::maps_stat::COOKIE_OK, "cookie_ok"),
+    (crate::xdp::maps_stat::COOKIE_BAD, "cookie_bad"),
+    (crate::xdp::maps_stat::VALIDATED_PASS, "validated_pass"),
+    (crate::xdp::maps_stat::ASSIGN_FAILED, "assign_failed"),
+];
+
+fn render_synproxy(out: &mut Exposition, maps: &crate::xdp::XdpMaps) {
+    if !maps.has_proxy_maps() {
+        return;
+    }
+    let read = || -> Result<_, crate::xdp::XdpError> {
+        Ok((
+            maps.synproxy()?,
+            maps.synproxy_counters()?,
+            maps.validated_sources()?,
+            maps.quic_keys()?,
+        ))
+    };
+    let (cell, counters, validated, keys) = match read() {
+        Ok(read) => read,
+        Err(err) => {
+            warn!(%err, "Failed to read the SYN proxy maps for the metrics");
+            return;
+        }
+    };
+    for (name, help, value) in [
+        (
+            "ditchddos_xdp_synproxy_active",
+            "1 while XDP answers SYNs to protected ports with cookies.",
+            u64::from(cell.active),
+        ),
+        (
+            "ditchddos_xdp_synproxy_kernel_support",
+            "1 when attach found bpf_sk_assign_tcp_reqsk and TC ingress, 0 in budget_only.",
+            u64::from(cell.handshake_ready),
+        ),
+        (
+            "ditchddos_xdp_synproxy_validated_sources",
+            "Sources that completed a cookie handshake and skip cookies until they expire.",
+            validated,
+        ),
+        (
+            "ditchddos_xdp_quic_keyed",
+            "1 while XDP checks QUIC connection IDs against a key from this node.",
+            u64::from(keys.iter().any(|key| *key != (0, 0))),
+        ),
+    ] {
+        out.header(name, "gauge", help);
+        out.sample(name, &[], value);
+    }
+    out.header(
+        "ditchddos_xdp_synproxy_events_total",
+        "counter",
+        "SYN proxy events by kind, since its maps were created.",
+    );
+    for (slot, event) in SYNPROXY_EVENTS {
+        out.sample(
+            "ditchddos_xdp_synproxy_events_total",
+            &[("event", event)],
+            counters[slot],
+        );
+    }
 }
 
 fn render_cluster(out: &mut Exposition, config: &DitchConfig, cluster: &ClusterManager) {

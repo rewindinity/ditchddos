@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <bpf/bpf.h>
+#include <bpf/btf.h>
 #include <bpf/libbpf.h>
 #include <ctype.h>
 #include <dirent.h>
@@ -15,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/random.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <time.h>
@@ -29,6 +31,11 @@
 #define BPF_FS_MAGIC 0xcafe4a11
 #define NSEC_PER_SEC 1000000000ULL
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define TC_INGRESS_PREFIX "tc_in_"
+#define TC_EGRESS_PREFIX "tc_eg_"
+#define TC_HANDLE 0xd17c
+#define TC_PRIORITY 1
+#define REQSK_KFUNC "bpf_sk_assign_tcp_reqsk"
 
 struct preset {
 	const char *name;
@@ -111,7 +118,41 @@ static const struct stat_name stat_names[] = {
 	{ "drop_l4_anomaly", PRESET_L4_ANOMALY },
 	{ "drop_byte_rate", PRESET_BYTE_RATE },
 	{ "drop_manual_block", PRESET_MANUAL_BLOCK },
+	{ "drop_synproxy", PRESET_SYNPROXY },
 };
+
+static const struct stat_name synproxy_stat_names[] = {
+	{ "syn", SYNPROXY_STAT_SYN },
+	{ "synack_sent", SYNPROXY_STAT_SYNACK_SENT },
+	{ "budget_drop", SYNPROXY_STAT_BUDGET_DROP },
+	{ "egress_drop", SYNPROXY_STAT_EGRESS_DROP },
+	{ "cookie_ok", SYNPROXY_STAT_COOKIE_OK },
+	{ "cookie_bad", SYNPROXY_STAT_COOKIE_BAD },
+	{ "validated_pass", SYNPROXY_STAT_VALIDATED_PASS },
+	{ "assign_failed", SYNPROXY_STAT_ASSIGN_FAILED },
+};
+
+/* Defaults mirror SynProxyConfig::default() and XdpQuicConfig::default() in ditchddos-l7. */
+static const struct xdp_synproxy_config default_synproxy = {
+	.mode = SYNPROXY_AUTO,
+	.validated_ttl_secs = 3600,
+	.synack_max_pps = 100000,
+	.synack_burst = 200000,
+	.rcv_wscale = 7,
+};
+
+static const __u16 default_synproxy_ports[] = { 80, 443 };
+
+static const struct xdp_quic_config default_quic = {
+	.enabled = 1,
+	.ports = { 443 },
+	.initial_pps = 100,
+	.initial_burst = 200,
+	.unknown_version_pps = 10,
+	.unknown_version_burst = 20,
+};
+
+static const char *const synproxy_modes[] = { "off", "on", "auto" };
 
 struct network {
 	int family;
@@ -142,7 +183,7 @@ static void fail(const char *format, ...)
 static void usage(void)
 {
 	fputs("usage: ditchddos-xdp [-d pin_dir] COMMAND\n"
-	      "  attach [-o object] [-P preset,...|none] [-B] [-g group] IFACE...\n"
+	      "  attach [-o object] [-P preset,...|none] [-B] [-L] [-g group] IFACE...\n"
 	      "  detach [IFACE...]\n"
 	      "  status\n"
 	      "  limit [NAME VALUE]...\n"
@@ -155,7 +196,15 @@ static void usage(void)
 	      "  cidr add pass|geoblock|malicious|manual PREFIX [SET_ID]\n"
 	      "  cidr del PREFIX\n"
 	      "  cidr load pass|geoblock|malicious|manual SET_ID FILE\n"
+	      "  synproxy on|off|auto|status\n"
+	      "  synproxy budget PPS [BURST]   (0 = unlimited)\n"
+	      "  synproxy port add|del PORT\n"
+	      "  quic on|off|status\n"
+	      "  quic ports PORT...\n"
+	      "  quic initial PPS [BURST]\n"
+	      "  quic unknown PPS [BURST]      (0 drops versions other than 1 and 2)\n"
 	      "  -B: do not whitelist local address space, for untrusted private segments\n"
+	      "  -L: attach the TC programs through clsact even where tcx exists\n"
 	      "  -g: group that may open the pins (default: " SERVICE_GROUP " if it exists)\n",
 	      stderr);
 	exit(2);
@@ -387,6 +436,160 @@ static void seed_filters(void)
 	close(fd);
 }
 
+static int try_open_map(const char *name)
+{
+	char path[PATH_MAX];
+
+	pin_path(path, sizeof(path), name);
+	return bpf_obj_get(path);
+}
+
+static int pin_exists(const char *name)
+{
+	char path[PATH_MAX];
+
+	pin_path(path, sizeof(path), name);
+	return !access(path, F_OK);
+}
+
+static unsigned long long proc_value(const char *path, int field, unsigned long long fallback)
+{
+	FILE *file = fopen(path, "r");
+	unsigned long long value = fallback;
+
+	if (!file)
+		return fallback;
+	for (int i = 0; i <= field; i++)
+		if (fscanf(file, "%llu", &value) != 1) {
+			value = fallback;
+			break;
+		}
+	fclose(file);
+	return value;
+}
+
+/* The kernel's choice in tcp_select_initial_window, which a cookie cannot ask it for later. */
+static __u32 synproxy_rcv_wscale(void)
+{
+	unsigned long long space = proc_value("/proc/sys/net/ipv4/tcp_rmem", 2, 6291456);
+	unsigned long long rmem_max = proc_value("/proc/sys/net/core/rmem_max", 0, 212992);
+	int log = 0;
+
+	if (rmem_max > space)
+		space = rmem_max;
+	while (space >> (log + 1))
+		log++;
+	return log <= 15 ? 0 : log - 15 > 14 ? 14 : (__u32)(log - 15);
+}
+
+/* bpf_sk_assign_tcp_reqsk refuses a request with an option these sysctls disabled. */
+static __u32 synproxy_features(void)
+{
+	__u32 features = 0;
+
+	if (!proc_value("/proc/sys/net/ipv4/tcp_window_scaling", 0, 1))
+		features |= SYNPROXY_NO_WSCALE;
+	if (!proc_value("/proc/sys/net/ipv4/tcp_sack", 0, 1))
+		features |= SYNPROXY_NO_SACK;
+	if (!proc_value("/proc/sys/net/ipv4/tcp_timestamps", 0, 1))
+		features |= SYNPROXY_NO_TIMESTAMPS;
+	return features;
+}
+
+/* The kernel takes a request socket from BPF only while tcp_syncookies is not 0. */
+static int kernel_completes_cookies(void)
+{
+	struct btf *btf = btf__load_vmlinux_btf();
+	int found;
+
+	if (!btf)
+		return 0;
+	found = btf__find_by_name_kind(btf, REQSK_KFUNC, BTF_KIND_FUNC) >= 0;
+	btf__free(btf);
+	return found && proc_value("/proc/sys/net/ipv4/tcp_syncookies", 0, 1) != 0;
+}
+
+static void read_synproxy(int fd, struct xdp_synproxy_config *config)
+{
+	__u32 zero = 0;
+
+	if (bpf_map_lookup_elem(fd, &zero, config))
+		fail("reading the SYN proxy configuration: %s", strerror(errno));
+}
+
+static void write_synproxy(int fd, const struct xdp_synproxy_config *config)
+{
+	__u32 zero = 0;
+
+	if (bpf_map_update_elem(fd, &zero, config, BPF_ANY))
+		fail("writing the SYN proxy configuration: %s", strerror(errno));
+}
+
+static void set_port(int fd, unsigned long port, __u8 listed)
+{
+	__u32 key = (__u32)port;
+
+	if (bpf_map_update_elem(fd, &key, &listed, BPF_ANY))
+		fail("writing port %lu: %s", port, strerror(errno));
+}
+
+static void seed_synproxy(void)
+{
+	int fd = open_map("xdp_synproxy_config");
+
+	write_synproxy(fd, &default_synproxy);
+	close(fd);
+	fd = open_map("xdp_synproxy_ports");
+	for (size_t i = 0; i < ARRAY_SIZE(default_synproxy_ports); i++)
+		set_port(fd, default_synproxy_ports[i], 1);
+	close(fd);
+}
+
+/* L7 rotates these when it runs. A standalone node needs one key for cookies at all. */
+static void seed_synproxy_key(void)
+{
+	struct xdp_synproxy_config config;
+	struct siphash_key key = { 0 };
+	int fd = open_map("xdp_synproxy_config"), keys = open_map("xdp_synproxy_keys");
+	__u32 slot;
+
+	read_synproxy(fd, &config);
+	slot = config.key_slot & 1;
+	if (bpf_map_lookup_elem(keys, &slot, &key))
+		fail("reading the SYN cookie keys: %s", strerror(errno));
+	if (!key.k0 && !key.k1) {
+		if (getrandom(&key, sizeof(key), 0) != sizeof(key))
+			fail("generating a SYN cookie key: %s", strerror(errno));
+		if (bpf_map_update_elem(keys, &slot, &key, BPF_ANY))
+			fail("writing the SYN cookie key: %s", strerror(errno));
+	}
+	close(keys);
+	close(fd);
+}
+
+static void refresh_synproxy_kernel(int handshake_ready)
+{
+	struct xdp_synproxy_config config;
+	int fd = open_map("xdp_synproxy_config");
+
+	read_synproxy(fd, &config);
+	config.rcv_wscale = synproxy_rcv_wscale();
+	config.features = synproxy_features();
+	config.handshake_ready = (__u32)handshake_ready;
+	write_synproxy(fd, &config);
+	close(fd);
+}
+
+static void seed_quic(void)
+{
+	__u32 zero = 0;
+	int fd = open_map("xdp_quic_config");
+
+	if (bpf_map_update_elem(fd, &zero, &default_quic, BPF_ANY))
+		fail("writing the QUIC configuration: %s", strerror(errno));
+	close(fd);
+}
+
 static const char *attach_mode_name(int ifindex)
 {
 	LIBBPF_OPTS(bpf_xdp_query_opts, query);
@@ -454,6 +657,141 @@ static int attach_interface(struct bpf_program *program, const char *ifname)
 	return 0;
 }
 
+static void tc_pin_name(char *name, size_t size, const char *prefix, const char *ifname)
+{
+	snprintf(name, size, "%s%s", prefix, ifname);
+}
+
+static int attach_tcx(struct bpf_program *program, int ifindex, const char *ifname,
+		      const char *prefix)
+{
+	char name[IF_NAMESIZE + 16], path[PATH_MAX];
+	struct bpf_link *link = NULL;
+	int err;
+
+	tc_pin_name(name, sizeof(name), prefix, ifname);
+	pin_path(path, sizeof(path), name);
+	if (!access(path, F_OK))
+		link = bpf_link__open(path);
+	if (link) {
+		err = bpf_link__update_program(link, program);
+		bpf_link__destroy(link);
+		if (!err)
+			return 0;
+		if (err != -ENOLINK)
+			return err;
+		unlink(path);
+	}
+
+	link = bpf_program__attach_tcx(program, ifindex, NULL);
+	if (!link)
+		return -errno;
+	err = bpf_link__pin(link, path);
+	bpf_link__destroy(link);
+	return err;
+}
+
+static int quiet_print(enum libbpf_print_level level __attribute__((unused)),
+		       const char *format __attribute__((unused)),
+		       va_list args __attribute__((unused)))
+{
+	return 0;
+}
+
+static int attach_clsact(struct bpf_program *program, int ifindex, enum bpf_tc_attach_point point)
+{
+	LIBBPF_OPTS(bpf_tc_hook, hook, .ifindex = ifindex, .attach_point = point);
+	LIBBPF_OPTS(bpf_tc_opts, opts, .handle = TC_HANDLE, .priority = TC_PRIORITY,
+		    .prog_fd = bpf_program__fd(program), .flags = BPF_TC_F_REPLACE);
+	libbpf_print_fn_t previous = libbpf_set_print(quiet_print);
+	int err = bpf_tc_hook_create(&hook);
+
+	libbpf_set_print(previous);
+	if (err && err != -EEXIST)
+		return err;
+	return bpf_tc_attach(&hook, &opts);
+}
+
+/* Probing for our filter on a device without clsact is expected to fail, so libbpf stays quiet. */
+static void detach_clsact(int ifindex)
+{
+	enum bpf_tc_attach_point points[] = { BPF_TC_INGRESS, BPF_TC_EGRESS };
+	libbpf_print_fn_t previous = libbpf_set_print(quiet_print);
+
+	for (size_t i = 0; i < ARRAY_SIZE(points); i++) {
+		LIBBPF_OPTS(bpf_tc_hook, hook, .ifindex = ifindex, .attach_point = points[i]);
+		LIBBPF_OPTS(bpf_tc_opts, opts, .handle = TC_HANDLE, .priority = TC_PRIORITY);
+
+		bpf_tc_detach(&hook, &opts);
+	}
+	libbpf_set_print(previous);
+}
+
+static int clsact_attached(int ifindex)
+{
+	LIBBPF_OPTS(bpf_tc_hook, hook, .ifindex = ifindex, .attach_point = BPF_TC_INGRESS);
+	LIBBPF_OPTS(bpf_tc_opts, opts, .handle = TC_HANDLE, .priority = TC_PRIORITY);
+	libbpf_print_fn_t previous = libbpf_set_print(quiet_print);
+	int found = !bpf_tc_query(&hook, &opts);
+
+	libbpf_set_print(previous);
+	return found;
+}
+
+/*
+ * Ingress completes cookie handshakes and egress meters the kernel's own SYN-ACKs. tcx links swap
+ * in place like the XDP link; kernels before 6.6 fall back to a clsact filter.
+ */
+static const char *attach_tc(struct bpf_program *ingress, struct bpf_program *egress,
+			     const char *ifname, int legacy)
+{
+	char name[IF_NAMESIZE + 16], path[PATH_MAX];
+	int ifindex = (int)if_nametoindex(ifname), err;
+
+	if (!ifindex)
+		return NULL;
+	if (!legacy) {
+		err = attach_tcx(ingress, ifindex, ifname, TC_INGRESS_PREFIX);
+		if (!err)
+			err = attach_tcx(egress, ifindex, ifname, TC_EGRESS_PREFIX);
+		if (!err) {
+			detach_clsact(ifindex);
+			return "tcx";
+		}
+		fprintf(stderr, "ditchddos-xdp: tcx on %s: %s, trying clsact\n", ifname,
+			strerror(-err));
+	}
+
+	tc_pin_name(name, sizeof(name), TC_INGRESS_PREFIX, ifname);
+	pin_path(path, sizeof(path), name);
+	unlink(path);
+	tc_pin_name(name, sizeof(name), TC_EGRESS_PREFIX, ifname);
+	pin_path(path, sizeof(path), name);
+	unlink(path);
+	err = attach_clsact(ingress, ifindex, BPF_TC_INGRESS);
+	if (!err)
+		err = attach_clsact(egress, ifindex, BPF_TC_EGRESS);
+	if (!err)
+		return "clsact";
+	fprintf(stderr, "ditchddos-xdp: TC programs on %s: %s\n", ifname, strerror(-err));
+	return NULL;
+}
+
+static void detach_tc(const char *ifname)
+{
+	char name[IF_NAMESIZE + 16], path[PATH_MAX];
+	int ifindex = (int)if_nametoindex(ifname);
+
+	tc_pin_name(name, sizeof(name), TC_INGRESS_PREFIX, ifname);
+	pin_path(path, sizeof(path), name);
+	unlink(path);
+	tc_pin_name(name, sizeof(name), TC_EGRESS_PREFIX, ifname);
+	pin_path(path, sizeof(path), name);
+	unlink(path);
+	if (ifindex)
+		detach_clsact(ifindex);
+}
+
 static void grant_entry(const char *path, gid_t gid, mode_t mode)
 {
 	if (chown(path, (uid_t)-1, gid) || chmod(path, mode))
@@ -504,20 +842,23 @@ static int cmd_attach(int argc, char **argv)
 {
 	const char *object_path = DEFAULT_OBJECT, *preset_list = NULL, *group_name = NULL;
 	struct bpf_object *object;
-	struct bpf_program *program;
+	struct bpf_program *program, *ingress, *egress;
 	struct group *group;
 	char config_path[PATH_MAX];
-	int opt, fresh, failed = 0, trust_local = 1, grant = 0;
+	int opt, fresh, fresh_synproxy, fresh_quic, failed = 0, trust_local = 1, grant = 0;
+	int legacy_tc = 0, tc_ready = 1;
 	gid_t gid = 0;
 
 	optind = 1;
-	while ((opt = getopt(argc, argv, "o:P:Bg:")) != -1) {
+	while ((opt = getopt(argc, argv, "o:P:BLg:")) != -1) {
 		if (opt == 'o')
 			object_path = optarg;
 		else if (opt == 'P')
 			preset_list = optarg;
 		else if (opt == 'B')
 			trust_local = 0;
+		else if (opt == 'L')
+			legacy_tc = 1;
 		else if (opt == 'g')
 			group_name = optarg;
 		else
@@ -537,11 +878,22 @@ static int cmd_attach(int argc, char **argv)
 		fail("creating %s: %s", pin_dir, strerror(errno));
 	pin_path(config_path, sizeof(config_path), "xdp_limits");
 	fresh = access(config_path, F_OK) != 0;
+	/* Pins from before 7.1 lack these maps, which the load below creates empty. */
+	fresh_synproxy = !pin_exists("xdp_synproxy_config");
+	fresh_quic = !pin_exists("xdp_quic_config");
 
 	LIBBPF_OPTS(bpf_object_open_opts, open_opts, .pin_root_path = pin_dir);
 	object = bpf_object__open_file(object_path, &open_opts);
 	if (!object)
 		fail("opening %s: %s", object_path, strerror(errno));
+	ingress = bpf_object__find_program_by_name(object, "tc_synproxy_ingress");
+	egress = bpf_object__find_program_by_name(object, "tc_synproxy_egress");
+	if (!ingress || !egress)
+		fail("the TC programs are missing from %s", object_path);
+	if (!legacy_tc) {
+		bpf_program__set_expected_attach_type(ingress, BPF_TCX_INGRESS);
+		bpf_program__set_expected_attach_type(egress, BPF_TCX_EGRESS);
+	}
 
 	if (bpf_object__load(object))
 		fail("loading %s failed: see the libbpf output above. If it reports an incompatible "
@@ -562,14 +914,33 @@ static int cmd_attach(int argc, char **argv)
 	}
 	if (trust_local)
 		seed_local_networks();
+	if (fresh_synproxy)
+		seed_synproxy();
+	if (fresh_quic)
+		seed_quic();
+	seed_synproxy_key();
 
 	program = bpf_object__find_program_by_name(object, "xdp_filter");
 	if (!program)
 		fail("program xdp_filter not found in %s", object_path);
 
-	for (int i = optind; i < argc; i++)
-		if (attach_interface(program, argv[i]))
+	for (int i = optind; i < argc; i++) {
+		const char *tc;
+
+		if (attach_interface(program, argv[i])) {
 			failed = 1;
+			continue;
+		}
+		tc = attach_tc(ingress, egress, argv[i], legacy_tc);
+		if (tc)
+			printf("%s: tc %s\n", argv[i], tc);
+		else
+			tc_ready = 0;
+	}
+	tc_ready = tc_ready && !failed && kernel_completes_cookies();
+	refresh_synproxy_kernel(tc_ready);
+	printf("synproxy: %s\n", tc_ready ? "cookies" :
+	       "budget_only (needs " REQSK_KFUNC ", tcp_syncookies and the TC programs)");
 
 	bpf_object__close(object);
 	if (grant)
@@ -589,6 +960,7 @@ static int cmd_detach(int argc, char **argv)
 
 	if (argc > 1) {
 		for (int i = 1; i < argc; i++) {
+			detach_tc(argv[i]);
 			snprintf(name, sizeof(name), DITCHDDOS_LINK_PREFIX "%s", argv[i]);
 			pin_path(path, sizeof(path), name);
 			if (unlink(path)) {
@@ -602,19 +974,37 @@ static int cmd_detach(int argc, char **argv)
 
 	DIR *dir = opendir(pin_dir);
 	struct dirent *entry;
+	char (*names)[NAME_MAX + 1] = NULL;
+	size_t count = 0;
 
 	if (!dir)
 		fail("opening %s: %s", pin_dir, strerror(errno));
+	/* Unlinking while reading the directory can skip entries, so the names are collected first. */
 	while ((entry = readdir(dir))) {
-		if (!is_link_pin(entry))
+		const char *pin = entry->d_name;
+
+		if (strncmp(pin, TC_INGRESS_PREFIX, strlen(TC_INGRESS_PREFIX)) &&
+		    strncmp(pin, TC_EGRESS_PREFIX, strlen(TC_EGRESS_PREFIX)) && !is_link_pin(entry))
 			continue;
-		pin_path(path, sizeof(path), entry->d_name);
-		if (unlink(path)) {
+		names = realloc(names, (count + 1) * sizeof(*names));
+		if (!names)
+			fail("out of memory");
+		snprintf(names[count++], sizeof(names[0]), "%s", pin);
+	}
+	closedir(dir);
+
+	for (size_t i = 0; i < count; i++) {
+		const char *pin = names[i];
+
+		if (!strncmp(pin, DITCHDDOS_LINK_PREFIX, strlen(DITCHDDOS_LINK_PREFIX)))
+			detach_tc(pin + strlen(DITCHDDOS_LINK_PREFIX));
+		pin_path(path, sizeof(path), pin);
+		if (unlink(path) && errno != ENOENT) {
 			fprintf(stderr, "ditchddos-xdp: removing %s: %s\n", path, strerror(errno));
 			failed = 1;
 		}
 	}
-	closedir(dir);
+	free(names);
 	return failed;
 }
 
@@ -639,7 +1029,14 @@ static void print_links(void)
 		memset(&info, 0, sizeof(info));
 		if (fd >= 0 && !bpf_link_get_info_by_fd(fd, &info, &size) && info.xdp.ifindex &&
 		    if_indextoname(info.xdp.ifindex, ifname)) {
+			char tc_name[IF_NAMESIZE + 16];
+
 			printf("attached: %s (%s)\n", ifname, attach_mode_name((int)info.xdp.ifindex));
+			tc_pin_name(tc_name, sizeof(tc_name), TC_INGRESS_PREFIX, ifname);
+			printf("tc: %s %s\n", ifname,
+			       pin_exists(tc_name)                     ? "tcx" :
+			       clsact_attached((int)info.xdp.ifindex) ? "clsact" :
+									"none");
 			attached = 1;
 		} else {
 			printf("stale: %s\n", entry->d_name);
@@ -703,12 +1100,242 @@ static void print_stats(void)
 	close(fd);
 }
 
+static __u64 percpu_total(int fd, __u32 slot, __u64 *values, int cpus)
+{
+	__u64 total = 0;
+
+	if (!bpf_map_lookup_elem(fd, &slot, values))
+		for (int cpu = 0; cpu < cpus; cpu++)
+			total += values[cpu];
+	return total;
+}
+
+static void print_ports(int fd, const char *label)
+{
+	printf("%s", label);
+	for (__u32 port = 1; port < PORT_SLOTS; port++) {
+		__u8 listed = 0;
+
+		if (!bpf_map_lookup_elem(fd, &port, &listed) && listed)
+			printf(" %u", port);
+	}
+	putchar('\n');
+}
+
+static unsigned long count_validated(int fd)
+{
+	struct bucket_key key, next;
+	__u64 now = monotonic_ns(), expires;
+	unsigned long live = 0;
+	void *cursor = NULL;
+
+	while (!bpf_map_get_next_key(fd, cursor, &next)) {
+		key = next;
+		cursor = &key;
+		if (!bpf_map_lookup_elem(fd, &key, &expires) && expires > now)
+			live++;
+	}
+	return live;
+}
+
+static void print_synproxy(void)
+{
+	struct xdp_synproxy_config config;
+	int fd = try_open_map("xdp_synproxy_config"), cpus = libbpf_num_possible_cpus();
+	__u64 *values;
+
+	if (fd < 0) {
+		puts("synproxy: not in the loaded object");
+		return;
+	}
+	read_synproxy(fd, &config);
+	close(fd);
+	printf("synproxy mode %s, %s, %s\n",
+	       config.mode < ARRAY_SIZE(synproxy_modes) ? synproxy_modes[config.mode] : "unknown",
+	       config.active ? "active" : "idle", config.handshake_ready ? "cookies" : "budget_only");
+	printf("synproxy budget %llu pps, burst %llu\n", (unsigned long long)config.synack_max_pps,
+	       (unsigned long long)config.synack_burst);
+	printf("synproxy validated_ttl %llus\n", (unsigned long long)config.validated_ttl_secs);
+	fd = open_map("xdp_synproxy_ports");
+	print_ports(fd, "synproxy ports");
+	close(fd);
+	fd = open_map("xdp_syn_validated");
+	printf("synproxy validated %lu\n", count_validated(fd));
+	close(fd);
+
+	if (cpus <= 0)
+		fail("cannot count CPUs");
+	values = calloc((size_t)cpus, sizeof(*values));
+	if (!values)
+		fail("out of memory");
+	fd = open_map("xdp_synproxy_stats");
+	for (size_t i = 0; i < ARRAY_SIZE(synproxy_stat_names); i++)
+		printf("synproxy %-15s %llu\n", synproxy_stat_names[i].name,
+		       (unsigned long long)percpu_total(fd, synproxy_stat_names[i].slot, values, cpus));
+	close(fd);
+	free(values);
+}
+
+static void read_quic(int fd, struct xdp_quic_config *config)
+{
+	__u32 zero = 0;
+
+	if (bpf_map_lookup_elem(fd, &zero, config))
+		fail("reading the QUIC configuration: %s", strerror(errno));
+}
+
+static void print_quic(void)
+{
+	struct xdp_quic_config config;
+	struct siphash_key keys[2] = { 0 };
+	int fd = try_open_map("xdp_quic_config");
+
+	if (fd < 0) {
+		puts("quic: not in the loaded object");
+		return;
+	}
+	read_quic(fd, &config);
+	close(fd);
+	fd = open_map("xdp_quic_keys");
+	for (__u32 slot = 0; slot < 2; slot++)
+		bpf_map_lookup_elem(fd, &slot, &keys[slot]);
+	close(fd);
+
+	printf("quic %s, ports", config.enabled ? "on" : "off");
+	for (int i = 0; i < QUIC_PORTS; i++)
+		if (config.ports[i])
+			printf(" %u", config.ports[i]);
+	printf("\nquic initial %llu pps, burst %llu\n", (unsigned long long)config.initial_pps,
+	       (unsigned long long)config.initial_burst);
+	printf("quic unknown_version %llu pps, burst %llu\n",
+	       (unsigned long long)config.unknown_version_pps,
+	       (unsigned long long)config.unknown_version_burst);
+	printf("quic keys %s\n", keys[0].k0 || keys[0].k1 || keys[1].k0 || keys[1].k1 ?
+					  "set, tags checked" :
+					  "none, tags not checked");
+}
+
 static int cmd_status(void)
 {
 	print_links();
 	print_presets();
 	print_limits();
 	print_stats();
+	print_synproxy();
+	print_quic();
+	return 0;
+}
+
+static unsigned long long parse_count(const char *text)
+{
+	char *end;
+	unsigned long long value;
+
+	errno = 0;
+	value = strtoull(text, &end, 10);
+	if (errno || end == text || *end || *text == '-')
+		fail("invalid value: %s", text);
+	return value;
+}
+
+static unsigned long parse_port(const char *text)
+{
+	unsigned long long port = parse_count(text);
+
+	if (!port || port > 65535)
+		fail("invalid port: %s", text);
+	return (unsigned long)port;
+}
+
+/* A zero burst under a non-zero rate passes one packet and drops every later one. */
+static void parse_rate(int argc, char **argv, __u64 *rate, __u64 *burst)
+{
+	*rate = parse_count(argv[0]);
+	*burst = argc > 1 ? parse_count(argv[1]) : *rate * 2;
+	if (*rate && *burst < *rate)
+		fail("the burst must be at least the rate");
+}
+
+static int cmd_synproxy(int argc, char **argv)
+{
+	struct xdp_synproxy_config config;
+	int fd;
+
+	if (argc < 2)
+		usage();
+	if (!strcmp(argv[1], "status") && argc == 2) {
+		print_synproxy();
+		return 0;
+	}
+	if (!strcmp(argv[1], "port")) {
+		if (argc != 4 || (strcmp(argv[2], "add") && strcmp(argv[2], "del")))
+			usage();
+		fd = open_map("xdp_synproxy_ports");
+		set_port(fd, parse_port(argv[3]), !strcmp(argv[2], "add"));
+		close(fd);
+		return 0;
+	}
+
+	fd = open_map("xdp_synproxy_config");
+	read_synproxy(fd, &config);
+	if (!strcmp(argv[1], "budget") && (argc == 3 || argc == 4)) {
+		parse_rate(argc - 2, argv + 2, &config.synack_max_pps, &config.synack_burst);
+	} else if (argc != 2) {
+		usage();
+	} else if (!strcmp(argv[1], "on")) {
+		config.mode = SYNPROXY_ON;
+		config.active = 1;
+	} else if (!strcmp(argv[1], "off")) {
+		config.mode = SYNPROXY_OFF;
+		if (config.active)
+			config.ack_until_ns = monotonic_ns() + SYNPROXY_ACK_GRACE_NS;
+		config.active = 0;
+	} else if (!strcmp(argv[1], "auto")) {
+		config.mode = SYNPROXY_AUTO;
+	} else {
+		usage();
+	}
+	write_synproxy(fd, &config);
+	close(fd);
+	if (config.mode == SYNPROXY_AUTO)
+		puts("auto: ditchddos switches the proxy on and off; without it the state stays as is");
+	if (config.active && !config.handshake_ready)
+		puts("budget_only: this kernel or attach cannot complete cookie handshakes");
+	return 0;
+}
+
+static int cmd_quic(int argc, char **argv)
+{
+	struct xdp_quic_config config;
+	int fd;
+
+	if (argc < 2)
+		usage();
+	if (!strcmp(argv[1], "status") && argc == 2) {
+		print_quic();
+		return 0;
+	}
+	fd = open_map("xdp_quic_config");
+	read_quic(fd, &config);
+	if (!strcmp(argv[1], "on") && argc == 2) {
+		config.enabled = 1;
+	} else if (!strcmp(argv[1], "off") && argc == 2) {
+		config.enabled = 0;
+	} else if (!strcmp(argv[1], "ports") && argc >= 3 && argc - 2 <= QUIC_PORTS) {
+		memset(config.ports, 0, sizeof(config.ports));
+		for (int i = 2; i < argc; i++)
+			config.ports[i - 2] = (__u16)parse_port(argv[i]);
+	} else if (!strcmp(argv[1], "initial") && (argc == 3 || argc == 4)) {
+		parse_rate(argc - 2, argv + 2, &config.initial_pps, &config.initial_burst);
+	} else if (!strcmp(argv[1], "unknown") && (argc == 3 || argc == 4)) {
+		parse_rate(argc - 2, argv + 2, &config.unknown_version_pps,
+			   &config.unknown_version_burst);
+	} else {
+		usage();
+	}
+	if (bpf_map_update_elem(fd, &(__u32){ 0 }, &config, BPF_ANY))
+		fail("writing the QUIC configuration: %s", strerror(errno));
+	close(fd);
 	return 0;
 }
 
@@ -1081,6 +1708,10 @@ int main(int argc, char **argv)
 		return cmd_flush(argc, argv);
 	if (!strcmp(command, "cidr"))
 		return cmd_cidr(argc, argv);
+	if (!strcmp(command, "synproxy"))
+		return cmd_synproxy(argc, argv);
+	if (!strcmp(command, "quic"))
+		return cmd_quic(argc, argv);
 	usage();
 	return 2;
 }

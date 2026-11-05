@@ -1,5 +1,7 @@
 mod manager;
 mod maps;
+pub mod quic;
+mod synproxy;
 mod sys;
 
 use crate::waf::{BanLookup, BanPreset, BanRequest, BanSink};
@@ -17,9 +19,20 @@ pub use maps::{
     DROP_SLOTS, PASSED_SLOTS, PRESET_ANTI_AMP, PRESET_BYTE_RATE, PRESET_DITCHDDOS, PRESET_FRAGMENT,
     PRESET_GEOBLOCK, PRESET_ICMP, PRESET_L4_ANOMALY, PRESET_MALICIOUS, PRESET_MANUAL,
     PRESET_MANUAL_BLOCK, PRESET_NONE, PRESET_QUIC_ANOMALY, PRESET_RATELIMIT, PRESET_SLOTS,
-    PRESET_SYNFLOOD, PRESET_TLS_ANOMALY, STAT_MALFORMED, STAT_NON_IP, STAT_PASSED,
-    STAT_WHITELISTED, XdpError, XdpMaps,
+    PRESET_SYNFLOOD, PRESET_SYNPROXY, PRESET_TLS_ANOMALY, PROXY_MAPS, QuicCell, STAT_MALFORMED,
+    STAT_NON_IP, STAT_PASSED, STAT_WHITELISTED, SynProxyCell, XdpError, XdpMaps,
 };
+pub use synproxy::{AutoSwitch, SynProxyController, listener_ports};
+
+/// Cells of `xdp_synproxy_stats`.
+pub mod maps_stat {
+    pub use super::maps::{
+        SYNPROXY_STAT_ASSIGN_FAILED as ASSIGN_FAILED, SYNPROXY_STAT_BUDGET_DROP as BUDGET_DROP,
+        SYNPROXY_STAT_COOKIE_BAD as COOKIE_BAD, SYNPROXY_STAT_COOKIE_OK as COOKIE_OK,
+        SYNPROXY_STAT_EGRESS_DROP as EGRESS_DROP, SYNPROXY_STAT_SYN as SYN,
+        SYNPROXY_STAT_SYNACK_SENT as SYNACK_SENT, SYNPROXY_STAT_VALIDATED_PASS as VALIDATED_PASS,
+    };
+}
 
 /// A flood from many addresses must not grow this without limit. The eBPF maps are LRU for the same
 /// reason.
@@ -155,6 +168,43 @@ pub struct SyncStatus {
     pub removed: usize,
 }
 
+/// The SYN proxy on one node. Counters are since the maps were created.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SynProxyStatus {
+    pub mode: crate::config::SynProxyMode,
+    /// Whether XDP answers SYNs to protected ports with cookies right now.
+    pub active: bool,
+    /// `false` is `budget_only`: the kernel lacks `bpf_sk_assign_tcp_reqsk` (before 6.9),
+    /// `tcp_syncookies` is 0, or the TC programs are not attached. Only the budget applies then.
+    pub kernel_support: bool,
+    pub ports: Vec<u16>,
+    pub synack_max_pps: u64,
+    pub synack_burst: u64,
+    pub validated_sources: u64,
+    pub syns: u64,
+    pub synacks_sent: u64,
+    pub budget_drops: u64,
+    /// SYN-ACKs of the kernel itself dropped at TC egress.
+    pub egress_drops: u64,
+    pub cookies_ok: u64,
+    pub cookies_bad: u64,
+    pub validated_passes: u64,
+    pub assign_failures: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuicXdpStatus {
+    pub enabled: bool,
+    pub ports: Vec<u16>,
+    pub initial_pps: u64,
+    pub initial_burst: u64,
+    pub unknown_version_pps: u64,
+    pub unknown_version_burst: u64,
+    /// `false` until L7 writes a key, and XDP checks no connection IDs meanwhile.
+    pub keyed: bool,
+    pub key_age_secs: Option<u64>,
+}
+
 /// One node's L3 state for the panel. Counters are since the maps were created.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct XdpStatus {
@@ -168,6 +218,13 @@ pub struct XdpStatus {
     pub amp_ports: Option<Vec<u16>>,
     pub sync: Option<SyncStatus>,
     pub error: Option<String>,
+    #[serde(default)]
+    pub synproxy: Option<SynProxyStatus>,
+    #[serde(default)]
+    pub quic: Option<QuicXdpStatus>,
+    /// Maps of the SYN proxy and QUIC validation that an older `ditchddos-l3` object lacks.
+    #[serde(default)]
+    pub missing_maps: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

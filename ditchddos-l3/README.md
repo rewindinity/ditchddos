@@ -7,7 +7,8 @@ drives the presets from `config.json`.
 
 ## Build
 
-Needs clang, libbpf and kernel 5.9 or newer.
+Needs clang, libbpf 1.3 or newer and kernel 5.12 or newer. The SYN proxy completes handshakes only from 6.9, and
+attaches its TC programs through tcx from 6.6 (clsact before that).
 
 ```sh
 make
@@ -72,7 +73,7 @@ a packet from the filters.
 | -------------- | -------------------------------------------------------------------------- |
 | `anti_amp`     | UDP from a reflector port, unless it lands on an ephemeral port            |
 | `tls_anomaly`  | On 443/tcp, a ClientHello with an impossible record version or length      |
-| `quic_anomaly` | On 443/udp, an Initial under 1200 bytes or with an over-long connection ID |
+| `quic_anomaly` | On the QUIC ports, packets whose connection ID this server never issued (below) |
 | `synflood`     | SYNs over `syn_pps`, and SYN-ACKs aimed at a port below the ephemeral range |
 | `icmp`         | Echo over `icmp_pps`, routing tricks, Path MTU messages below the minimum  |
 | `fragment`     | RFC 1858 tiny and overlapping fragments, and fragments over `frag_pps`     |
@@ -91,6 +92,58 @@ Buckets key on `v4_prefix` and `v6_prefix`, /32 and /64 by default: per-address 
 sidestep. `amp_ephemeral` starts at the kernel's `ip_local_port_range`, and must follow it if that sysctl
 changes. Set it to `0` to drop on the source port alone, which is right only on a host whose DNS and NTP
 servers are all whitelisted with `cidr add pass`. It also turns off the SYN-ACK check.
+
+## SYN proxy
+
+A spoofed SYN flood passes every per-source limit, and the kernel's own SYN cookies answer each SYN,
+so the replies fill the uplink. On the ports listed in `xdp_synproxy_ports` (80 and 443 by default,
+L7's listeners while it runs), the proxy answers SYNs in XDP with its own cookie and lets the
+handshake complete in the TC ingress program through `bpf_sk_assign_tcp_reqsk`, after which
+`accept()` works as usual. A source that completed a handshake is validated for an hour and reaches
+the kernel directly from then on. Bans and the `syn_pps` bucket still run first.
+
+```sh
+ditchddos-xdp synproxy status
+ditchddos-xdp synproxy on                  # or off, or auto (L7 switches it on under a flood)
+ditchddos-xdp synproxy budget 50000 100000 # SYN-ACKs per second to unvalidated sources, 0 = unlimited
+ditchddos-xdp synproxy port add 8443
+```
+
+- **Options.** A client that sends timestamps gets window scaling, SACK and ECN back, encoded in the
+  low bits of our timestamp as the kernel does. Without timestamps (Windows by default) that one
+  connection runs without them, which is why validated sources skip cookies.
+- **Budget.** One token bucket for the host caps the SYN-ACKs sent to unvalidated sources. TC egress
+  applies it to the kernel's own SYN-ACKs too, so it holds with the proxy off and in `budget_only`.
+- **`budget_only`.** Without the kfunc, with `tcp_syncookies` at 0 or without the TC programs,
+  `attach` says so and XDP leaves SYNs to the kernel: only the budget applies.
+- **Mode.** While L7 runs, `xdp.synproxy` in `config.json` decides: `auto` turns the proxy on after
+  `auto_after_secs` above `auto_above_pps` SYNs per second, or at once when `ListenOverflows` or
+  `TCPReqQFullDrop` grows, and off after `auto_off_after_secs` below half the threshold. Without L7,
+  `auto` keeps whatever state it found.
+
+SYNs with IPv4 options or IPv6 extension headers go to the kernel, under the budget. `attach -L`
+uses clsact even where tcx exists.
+
+## QUIC validation
+
+L7 issues 8-byte connection IDs that carry a tag: SipHash-2-4 of their first four bytes, under one
+of the two keys in `xdp_quic_keys`. A short-header or Handshake packet must name such an ID. An
+Initial may also carry a DCID the client chose, which must be 8 bytes or more, and Initials and 0-RTT
+packets with such DCIDs are metered per source (`initial_pps`). Versions other than 1 and 2 pass at
+`unknown_version_pps`, Version Negotiation and Retry packets never reach a server and are dropped.
+
+```sh
+ditchddos-xdp quic status
+ditchddos-xdp quic ports 443 8443
+ditchddos-xdp quic initial 100 200
+```
+
+With both key slots empty nothing is checked, so this filter drops no valid QUIC before L7 starts or
+when `ditchddos-l3` runs alone. L7 writes a fresh key before its listener opens, rotates it daily
+(quinn retires every ID within an hour) and empties both slots when it stops.
+
+A stateless reset sent to the server looks like a short header with a random ID and is dropped.
+Clients rarely send one, and the connection then times out instead of closing at once.
 
 ## Reloading
 
@@ -114,6 +167,18 @@ drop counter in `xdp_stats`.
 | `xdp_stats`                        | per-CPU array | preset id       | packets             |
 | `xdp_limits`                       | array         | `0`             | `struct xdp_limits` |
 | `xdp_amp_ports`                    | array         | UDP port        | `1` for a reflector |
+| `xdp_synproxy_config`              | array         | `0`             | `struct xdp_synproxy_config` |
+| `xdp_synproxy_keys`                | array         | slot `0`, `1`   | `struct siphash_key` |
+| `xdp_synproxy_ports`               | array         | TCP port        | `1` when protected  |
+| `xdp_synproxy_stats`               | per-CPU array | event           | count               |
+| `xdp_syn_validated`                | LRU hash      | masked source   | expiry (ns)         |
+| `xdp_synack_budget`                | array         | `0`             | `struct synack_budget` |
+| `xdp_quic_config`                  | array         | `0`             | `struct xdp_quic_config` |
+| `xdp_quic_keys`                    | array         | slot `0`, `1`   | `struct siphash_key` |
+
+The TC programs are pinned as `tc_in_IFACE` and `tc_eg_IFACE` next to `link_IFACE`. Pins from
+before the SYN proxy lack its maps: `attach` creates and seeds them, and L7 reports them missing
+until then.
 
 ## L7 set sync
 

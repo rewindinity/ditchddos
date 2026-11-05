@@ -22,7 +22,8 @@ pub use model::*;
 pub use notify::*;
 pub use postgres::{PostgresConfigError, PostgresConfigStore};
 pub use xdp::{
-    DEFAULT_AMP_PORTS, XdpLimitsConfig, XdpLimitsOverride, effective_limits, validate_limits,
+    DEFAULT_AMP_PORTS, SynProxyConfig, SynProxyMode, XdpLimitsConfig, XdpLimitsOverride,
+    XdpQuicConfig, effective_limits, validate_limits, validate_quic, validate_synproxy,
 };
 
 #[derive(Debug, Error)]

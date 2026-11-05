@@ -15,6 +15,7 @@ const DROP_NAMES = {
   fragment: "Fragment attacks",
   l4_anomaly: "Protocol anomalies",
   byte_rate: "Bandwidth limit",
+  synproxy: "SYN proxy: budget and bad cookies",
 };
 
 export const dropName = (slot) => DROP_NAMES[slot] ?? slot;

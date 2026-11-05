@@ -104,6 +104,8 @@ pub struct RuntimeContext {
     pub manual_bans: bans::ManualBans,
     /// The panel's ACME certificate, kept apart from those of protected domains.
     pub panel_certs: Arc<tls::CertRegistry>,
+    /// Written to XDP before the QUIC listener issues its first connection ID.
+    pub quic_cids: xdp::quic::QuicCidKeys,
 }
 
 impl RuntimeContext {
@@ -146,6 +148,7 @@ impl RuntimeContext {
         let ip_sets = IpSetManager::load_from_layout(&layout).await?;
         let manual_bans = bans::ManualBans::load(layout.bans_file())?;
 
+        let quic_cids = xdp::quic::QuicCidKeys::new(maps.clone());
         let bans = match maps {
             Some(maps) => {
                 XdpManager::new(
@@ -156,6 +159,8 @@ impl RuntimeContext {
                 )
                 .start()
                 .await?;
+                xdp::SynProxyController::new(Arc::clone(&maps), config_engine.clone(), mode)
+                    .start();
                 BanBackend::Xdp(maps)
             }
             None => BanBackend::Memory(BanTable::default()),
@@ -181,6 +186,7 @@ impl RuntimeContext {
             bans,
             manual_bans,
             panel_certs: Arc::default(),
+            quic_cids,
         })
     }
 

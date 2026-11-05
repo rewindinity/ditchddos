@@ -3,8 +3,11 @@
 
 use ditchddos_l7::bans::{BanScope, ManualBan, ManualBans};
 use ditchddos_l7::challenge::unix_now;
-use ditchddos_l7::config::{DomainConfig, MonitorVerifyMode, XdpConfig, XdpLimitsConfig};
+use ditchddos_l7::config::{
+    DomainConfig, MonitorVerifyMode, SynProxyMode, XdpConfig, XdpLimitsConfig,
+};
 use ditchddos_l7::xdp::CIDR_SET_MANAGED;
+use ditchddos_l7::xdp::quic::QuicCidKeys;
 use ditchddos_l7::xdp::{BanCreator, SetKind};
 use ditchddos_l7::xdp::{
     CIDR_ACTION_DROP, CIDR_ACTION_PASS, PRESET_ANTI_AMP, PRESET_BYTE_RATE, PRESET_DITCHDDOS,
@@ -12,9 +15,10 @@ use ditchddos_l7::xdp::{
     PRESET_MANUAL_BLOCK, PRESET_QUIC_ANOMALY, PRESET_RATELIMIT, PRESET_SYNFLOOD,
     PRESET_TLS_ANOMALY, STAT_NON_IP, STAT_PASSED, STAT_WHITELISTED,
 };
+use ditchddos_l7::xdp::{QuicCell, SynProxyController};
 use ditchddos_l7::{
     BanPreset, BanRequest, BanSink, CidrRule, ConfigEngine, DirectoryLayout, IpSetManager,
-    SyncReport, XdpControl, XdpError, XdpManager, XdpMaps,
+    OperatingMode, SyncReport, XdpControl, XdpError, XdpManager, XdpMaps,
 };
 use ip_network::IpNetwork;
 use std::fs;
@@ -317,7 +321,7 @@ fn the_status_reads_counters_limits_ports_and_interfaces() {
     assert!(status.loaded);
     assert_eq!(status.error, None);
     assert_eq!(status.passed.len(), 3);
-    assert_eq!(status.dropped.len(), 15);
+    assert_eq!(status.dropped.len(), 16);
     assert_eq!(status.limits, Some(maps.limits().expect("limits")));
     assert_eq!(status.amp_ports, Some(maps.amp_ports().expect("ports")));
     assert!(
@@ -1018,4 +1022,145 @@ async fn sync_times_at_list_scale() {
     let started = Instant::now();
     let removed = node.sync();
     timed("remove", started, removed);
+}
+
+#[test]
+#[ignore = "needs CAP_BPF and pinned maps"]
+fn the_synproxy_cell_round_trips_and_switching_off_opens_the_grace_period() {
+    let maps = maps();
+    assert!(maps.has_proxy_maps(), "{:?}", maps.missing_proxy_maps());
+    let before = maps.synproxy().expect("read");
+    assert_eq!(before.validated_ttl_secs, 3600, "seeded by attach");
+    assert!(before.rcv_wscale <= 14);
+
+    assert!(
+        maps.update_synproxy(|cell| {
+            cell.active = true;
+            cell.synack_max_pps = 1234;
+            cell.synack_burst = 2468;
+        })
+        .expect("on")
+    );
+    assert!(
+        !maps
+            .update_synproxy(|cell| cell.active = true)
+            .expect("again"),
+        "no change"
+    );
+    let on = maps.synproxy().expect("read");
+    assert!(on.active && on.synack_max_pps == 1234 && on.synack_burst == 2468);
+    assert_eq!(on.handshake_ready, before.handshake_ready, "left to attach");
+
+    maps.update_synproxy(|cell| cell.active = false)
+        .expect("off");
+    let off = maps.synproxy().expect("read");
+    assert!(!off.active && off.ack_until_ns > before.ack_until_ns);
+
+    maps.update_synproxy(|cell| *cell = before)
+        .expect("restore");
+}
+
+#[test]
+#[ignore = "needs CAP_BPF and pinned maps"]
+fn synproxy_ports_and_keys_are_written_as_asked() {
+    let maps = maps();
+    let ports = maps.synproxy_ports().expect("ports");
+    let key = maps.synproxy_key(1).expect("key");
+
+    assert_eq!(maps.write_synproxy_ports(&[443, 8443]).expect("write"), {
+        let wanted = [443u16, 8443];
+        wanted.iter().filter(|port| !ports.contains(port)).count()
+            + ports.iter().filter(|port| !wanted.contains(port)).count()
+    });
+    assert_eq!(maps.synproxy_ports().expect("read"), [443, 8443]);
+    maps.write_synproxy_key(1, (7, 9)).expect("key");
+    assert_eq!(maps.synproxy_key(1).expect("read"), (7, 9));
+
+    maps.write_synproxy_key(1, key).expect("restore");
+    maps.write_synproxy_ports(&ports).expect("restore");
+    assert!(maps.validated_sources().is_ok());
+    assert!(maps.synproxy_counters().is_ok());
+}
+
+#[test]
+#[ignore = "needs CAP_BPF and pinned maps"]
+fn quic_cells_and_keys_round_trip() {
+    let maps = Arc::new(maps());
+    let before = maps.quic().expect("read");
+    assert!(before.enabled && before.ports[0] == 443, "seeded by attach");
+
+    let cell = QuicCell {
+        ports: [8443, 0, 0, 0, 0, 0, 0, 0],
+        initial_pps: 5,
+        ..before
+    };
+    assert!(maps.write_quic(&cell).expect("write"));
+    assert!(!maps.write_quic(&cell).expect("again"));
+    assert_eq!(maps.quic().expect("read"), cell);
+    maps.write_quic(&before).expect("restore");
+
+    let keys = QuicCidKeys::new(Some(Arc::clone(&maps)));
+    let [slot0, slot1] = maps.quic_keys().expect("keys");
+    assert!(slot0 != (0, 0) && slot1 == (0, 0));
+    keys.rotate();
+    let [after0, after1] = maps.quic_keys().expect("keys");
+    assert!(after0 == slot0 && after1 != (0, 0));
+    let status = maps.status();
+    let quic = status.quic.expect("quic status");
+    assert!(quic.keyed && quic.key_age_secs.is_some());
+
+    keys.release();
+    assert_eq!(maps.quic_keys().expect("keys"), [(0, 0), (0, 0)]);
+    assert!(!maps.status().quic.expect("quic").keyed);
+    assert!(maps.status().missing_maps.is_empty());
+}
+
+#[tokio::test]
+#[ignore = "needs CAP_BPF and pinned maps"]
+async fn the_controller_follows_the_mode_and_protects_the_listeners() {
+    let base = TempDir::new().expect("tempdir");
+    let layout = DirectoryLayout::new(base.path());
+    layout.ensure_directories().expect("dirs");
+    let engine = ConfigEngine::load_or_init_local(layout.config_file()).expect("config");
+    let mut config = (*engine.snapshot()).clone();
+    config.listeners.http_bind = "0.0.0.0:18080".to_string();
+    config.listeners.https_bind = "0.0.0.0:18443".to_string();
+    config.listeners.panel_bind = "127.0.0.1:8998".to_string();
+    config.xdp.synproxy.mode = SynProxyMode::On;
+    config.xdp.synproxy.synack_max_pps = 777;
+    config.xdp.synproxy.synack_burst = 777;
+    engine.save_local(config.clone()).expect("save");
+
+    let maps = Arc::new(maps());
+    let before = maps.synproxy().expect("read");
+    let ports = maps.synproxy_ports().expect("ports");
+    let quic = maps.quic().expect("quic");
+    let task = SynProxyController::new(Arc::clone(&maps), engine.clone(), OperatingMode::All)
+        .start()
+        .expect("controller");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !maps.synproxy().expect("read").active && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let on = maps.synproxy().expect("read");
+    assert!(on.active && on.synack_max_pps == 777);
+    assert_ne!(on.key_slot, before.key_slot, "a fresh key on start");
+    assert_ne!(maps.synproxy_key(on.key_slot).expect("key"), (0, 0));
+    assert_eq!(maps.synproxy_ports().expect("ports"), [18080, 18443]);
+    assert_eq!(maps.quic().expect("quic").ports[0], 18443);
+
+    config.xdp.synproxy.mode = SynProxyMode::Off;
+    engine.save_local(config).expect("save");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while maps.synproxy().expect("read").active && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(!maps.synproxy().expect("read").active);
+
+    task.abort();
+    maps.update_synproxy(|cell| *cell = before)
+        .expect("restore");
+    maps.write_synproxy_ports(&ports).expect("restore");
+    maps.write_quic(&quic).expect("restore");
 }

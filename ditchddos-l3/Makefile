@@ -15,7 +15,7 @@ all: $(BUILD)/ditchddos_kern.o $(BUILD)/ditchddos-xdp
 $(BUILD):
 	mkdir -p $(BUILD)
 
-$(BUILD)/ditchddos_kern.o: src/ditchddos_kern.bpf.c $(HEADER) | $(BUILD)
+$(BUILD)/ditchddos_kern.o: src/ditchddos_kern.bpf.c $(HEADER) include/ditchddos_siphash.h | $(BUILD)
 	$(CLANG) $(BPF_CFLAGS) -c $< -o $@
 
 # The object path is compiled in, so a different PREFIX needs a rebuild.
@@ -25,8 +25,14 @@ $(BUILD)/object-path: FORCE | $(BUILD)
 $(BUILD)/ditchddos-xdp: src/ditchddos_xdp.c $(HEADER) $(BUILD)/object-path | $(BUILD)
 	$(CC) $(CFLAGS) -Iinclude -DDEFAULT_OBJECT='"$(LIBDIR)/ditchddos_kern.o"' $< -o $@ -lbpf
 
-$(BUILD)/datapath_test: tests/datapath_test.c $(HEADER) | $(BUILD)
+$(BUILD)/datapath_test: tests/datapath_test.c $(HEADER) include/ditchddos_siphash.h | $(BUILD)
 	$(CC) $(CFLAGS) -Iinclude $< -o $@ -lbpf
+
+$(BUILD)/synproxy_peer: tests/synproxy_peer.c | $(BUILD)
+	$(CC) $(CFLAGS) $< -o $@
+
+$(BUILD)/xdp_pass.o: tests/xdp_pass.bpf.c | $(BUILD)
+	$(CLANG) $(BPF_CFLAGS) -c $< -o $@
 
 $(BUILD)/ditchddos-xdp@.service: systemd/ditchddos-xdp@.service FORCE | $(BUILD)
 	sed 's|@BINDIR@|$(BINDIR)|g' $< >$@

@@ -1494,6 +1494,8 @@ pub struct XdpConfig {
     /// This node's departures from `limits`. A node setting, never pushed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub node_limits: Option<super::XdpLimitsOverride>,
+    pub synproxy: super::SynProxyConfig,
+    pub quic: super::XdpQuicConfig,
 }
 
 impl XdpConfig {
@@ -1524,6 +1526,8 @@ impl Default for XdpConfig {
             persist_bans_longer_than_secs: 0,
             limits: None,
             node_limits: None,
+            synproxy: super::SynProxyConfig::default(),
+            quic: super::XdpQuicConfig::default(),
         }
     }
 }

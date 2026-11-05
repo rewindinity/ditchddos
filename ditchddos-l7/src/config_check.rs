@@ -2,7 +2,7 @@ use crate::cli::OperatingMode;
 use crate::cluster::check_cluster_config;
 use crate::config::{
     DitchConfig, MAX_RENEW_BEFORE_DAYS, PanelTlsConfig, TlsCertConfig, normalize_domain,
-    validate_limits,
+    validate_limits, validate_quic, validate_synproxy,
 };
 use crate::edge::Edge;
 use crate::layout::DirectoryLayout;
@@ -68,7 +68,8 @@ fn check_xdp_limits(config: &DitchConfig) -> Result<(), String> {
     {
         validate_limits(&limits, "xdp.node_limits")?;
     }
-    Ok(())
+    validate_synproxy(&config.xdp.synproxy)?;
+    validate_quic(&config.xdp.quic)
 }
 
 const MAX_USERNAME_CHARS: usize = 64;
