@@ -90,7 +90,8 @@ scenario_standalone() {
 	check "traffic flows before attaching" reachable
 	check "the verifier accepts the object in native mode" \
 		output_has 'v0: attached (native)' xdp attach -B -o "$OBJECT" v0
-	for map in xdp_banlist_v4 xdp_banlist_v6 xdp_cidr_v4 xdp_cidr_v6 xdp_presets_config xdp_stats; do
+	for map in xdp_banlist_v4 xdp_banlist_v6 xdp_cidr_v4 xdp_cidr_v6 xdp_presets_config xdp_stats \
+		xdp_limits xdp_amp_ports; do
 		check "$map is pinned" test -e "$PINS/$map"
 	done
 	check "first attach seeds the default presets" output_has 'preset malicious     on' xdp status
@@ -214,6 +215,7 @@ JSON
 	check "the API lists the ban" api_has '"ip":"10.99.0.2"'
 	check "the API reports real enforcement" api_has '"enforced":true'
 	check "the API lists the preset" api_has '"preset":"ditchddos"'
+	check "the API names the rule that banned" api_has '"creator":\{"kind":"rule","rule":"[^"]+"\}'
 	check "the API fills in dropped packets" eventually dropped_packets_recorded
 	check "metrics report XDP enforcement" metrics_has '^ditchddos_xdp_enforced 1$'
 	check "metrics count the ban by preset" metrics_has '^ditchddos_bans_active\{preset="ditchddos"\} 1$'
@@ -394,8 +396,46 @@ scenario_presets_from_l7() {
 	client ping -c 6 -i 0.02 -W 1 -q 10.99.0.1 >/dev/null 2>&1
 	xdp limit icmp_pps 100 icmp_burst 200
 	check "drops without a ban reach the API total" api_has '"dropped_total":[1-9]'
+
+	xdp ban 10.99.0.9 600
+	check "a CLI ban is listed as made with the CLI" api_has '"ip":"10.99.0.9"[^}]*"kind":"cli"'
+	xdp unban 10.99.0.9 >/dev/null
+
+	check "without xdp.limits the CLI tuning stays" output_has 'limit syn_pps *200$' xdp limit
+	sed 's/"xdp": {/"xdp": { "limits": { "syn_pps": 333, "syn_burst": 666, "amp_ports": [53, 123] },/' \
+		/tmp/l7/config.json >/tmp/l7/limits.json
+	api -X PUT -H 'Content-Type: application/json' --data-binary @/tmp/l7/limits.json \
+		"$API/cluster/v1/config" >/dev/null
+	check "pushed limits reach the map" eventually output_has 'limit syn_pps *333$' xdp limit
+	check "the API reports them as managed" \
+		eventually xdp_status_has '"limits_managed":true'
+	check "the API reports the configured reflector ports" xdp_status_has '"amp_ports":\[53,123\]'
+	check "the API names the attached interface" xdp_status_has '"interfaces":\["v0"\]'
+	check "the API reports what each set loaded" xdp_status_has '"sets":\[\{"name":"manual"'
+	xdp limit syn_pps 5
+	check "the periodic check undoes a CLI change to a managed limit" \
+		eventually_slow output_has 'limit syn_pps *333$' xdp limit
+	api -X PUT --data-binary '{"syn_burst": 999}' "$API/cluster/v1/xdp/limits" >/dev/null
+	check "a node override reaches the map" eventually output_has 'limit syn_burst *999$' xdp limit
+	check "the override is kept on the node" output_has '"syn_burst": 999' cat /tmp/l7/config.json
+	api -X PUT --data-binary @/tmp/l7/limits.json -H 'Content-Type: application/json' \
+		"$API/cluster/v1/config" >/dev/null
+	check "a later push keeps the override" xdp_status_has '"node_limits":\{"syn_burst":999\}'
+	api -X PUT --data-binary 'null' "$API/cluster/v1/xdp/limits" >/dev/null
+	push_config
+	check "dropping xdp.limits leaves the map as it was" \
+		eventually output_has 'limit syn_burst *666$' xdp limit
+	sleep 1
+	check "and the map is no longer rewritten" output_has 'limit syn_pps *333$' xdp limit
+	xdp limit syn_pps 200 syn_burst 400
+	for port in 7 11 13 17 19 69 111 137 161 177 389 500 520 623 1434 1900 3283 3702 5093 \
+		5351 5353 5683 10001 11211 27015 30718 32414 33848 37810; do
+		xdp amp add "$port"
+	done
 	stop_l7
 }
+
+xdp_status_has() { api "$API/cluster/v1/xdp/status" | grep -Eq "$1"; }
 
 push_bans() {
 	api -X PUT --data-binary "{\"bans\":[$1]}" "$API/cluster/v1/files/bans/bans.json" >/dev/null

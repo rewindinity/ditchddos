@@ -83,4 +83,14 @@ export const api = {
   bans: () => request("GET", "bans"),
   unban: (ip) => request("DELETE", `bans/${segment(ip)}`),
   flushPreset: (preset) => request("DELETE", `presets/${preset}`),
+  manualBans: () => request("GET", "bans/manual"),
+  addBan: (ban) => request("POST", "bans", { json: ban }),
+  changeBan: (target, change) => request("PATCH", `bans/${segment(target)}`, { json: change }),
+  removeBan: (target) => request("DELETE", `bans/${segment(target)}`),
+
+  xdp: () => request("GET", "xdp"),
+  updateLimits: (limits) => request("PUT", "xdp/limits", { json: { limits } }),
+  updateNodeLimits: (node, limits) =>
+    request("PUT", "xdp/node-limits", { json: { node, limits } }),
+  drops: (hours) => request("GET", `xdp/drops?hours=${hours}`),
 };

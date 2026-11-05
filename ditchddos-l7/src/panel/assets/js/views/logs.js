@@ -1,4 +1,5 @@
 import { api } from "../api.js";
+import { addBanDialog } from "../bans.js";
 import { clear, el } from "../dom.js";
 import { dateTime } from "../format.js";
 import {
@@ -108,10 +109,24 @@ export async function render(root) {
               el("span.log-result", { "data-action": row.action_taken }, `${actionName(row.action_taken)}, ${row.status_code}`),
           },
           { title: "Rule", mono: true, cell: (row) => row.matched_rule_id ?? "" },
+          {
+            title: "",
+            cell: (row) =>
+              button("", () => banClient(row.client_ip), {
+                kind: "quiet",
+                name: "bx-block",
+                title: `Ban ${row.client_ip}`,
+              }),
+          },
         ],
         rows,
       ),
     );
+  }
+
+  async function banClient(ip) {
+    const { nodes } = await api.manualBans();
+    addBanDialog({ target: ip, nodes });
   }
 
   async function search({ older = false } = {}) {

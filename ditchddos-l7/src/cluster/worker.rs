@@ -1,10 +1,15 @@
 use super::ClusterError;
 use super::files::{FileKind, SyncedFileError, SyncedFiles};
 use super::tls::server_config;
-use super::wire::{API_PREFIX, ConfigReply, FlushReply, NodeState, UnbanReply, config_fingerprint};
+use super::wire::{
+    API_PREFIX, ConfigReply, FlushReply, NodeState, UnbanReply, XdpDrops, XdpNodeStatus,
+    config_fingerprint,
+};
 use crate::RuntimeContext;
 use crate::bans::ManualBans;
-use crate::config::{ConfigEngine, DitchConfig, MIN_CLUSTER_API_KEY_BYTES, TlsCertConfig};
+use crate::config::{
+    ConfigEngine, DitchConfig, MIN_CLUSTER_API_KEY_BYTES, TlsCertConfig, XdpLimitsOverride,
+};
 use crate::config::{DomainConfig, normalize_domain};
 use crate::config_check::validate_config;
 use crate::error_pages::ErrorPages;
@@ -18,7 +23,7 @@ use crate::server::admin::{
 };
 use crate::tls::{AcmeError, AcmeManager, CertRegistry, RenewalStatus};
 use crate::waf::BanPreset;
-use crate::xdp::{BanList, XdpControl};
+use crate::xdp::{BanList, XdpControl, named_drops};
 use http::header::AUTHORIZATION;
 use http::{Method, Request, StatusCode};
 use hyper::body::Incoming;
@@ -280,6 +285,9 @@ impl ApiState {
             }
             (&Method::DELETE, ["files", kind, name]) => reply(self.delete_file(kind, name).await),
             (&Method::GET, ["xdp", "bans"]) => reply(Ok(self.bans(req.uri().query()))),
+            (&Method::GET, ["xdp", "status"]) => reply(self.xdp_status().await),
+            (&Method::GET, ["xdp", "drops"]) => reply(self.xdp_drops().await),
+            (&Method::PUT, ["xdp", "limits"]) => reply(self.put_node_limits(req.into_body()).await),
             (&Method::DELETE, ["cache", domain]) => reply(Ok(self.purge_cache(domain))),
             (&Method::DELETE, ["xdp", "bans", ip]) => reply(self.unban(ip)),
             (&Method::DELETE, ["xdp", "presets", preset]) => reply(self.flush_preset(preset)),
@@ -410,6 +418,45 @@ impl ApiState {
             .unwrap_or(DEFAULT_BAN_LIMIT)
             .min(MAX_BAN_LIMIT);
         self.context.xdp.bans(limit)
+    }
+
+    async fn xdp_status(&self) -> Result<XdpNodeStatus, Refusal> {
+        let xdp = Arc::clone(&self.context.xdp);
+        let status = tokio::task::spawn_blocking(move || xdp.status())
+            .await
+            .map_err(Refusal::internal)?;
+        Ok(XdpNodeStatus::new(&self.context.engine.load(), status))
+    }
+
+    async fn xdp_drops(&self) -> Result<XdpDrops, Refusal> {
+        let xdp = Arc::clone(&self.context.xdp);
+        let dropped = tokio::task::spawn_blocking(move || xdp.drops())
+            .await
+            .map_err(Refusal::internal)?;
+        Ok(XdpDrops {
+            dropped: dropped.as_deref().map(named_drops),
+        })
+    }
+
+    /// A node setting, so the config push that follows keeps it.
+    async fn put_node_limits(&self, body: Incoming) -> Result<XdpNodeStatus, Refusal> {
+        let bytes = read_body(body, MAX_CONFIG_BYTES).await?;
+        let limits: Option<XdpLimitsOverride> =
+            serde_json::from_slice(&bytes).map_err(Refusal::bad_request)?;
+
+        let _serialized = self.mutations.lock().await;
+        let mut next = (*self.context.engine.snapshot()).clone();
+        next.xdp.node_limits = limits.filter(|limits| !limits.is_empty());
+        validate_config(&next).map_err(Refusal::unprocessable)?;
+        self.context
+            .engine
+            .save(next)
+            .await
+            .map_err(Refusal::internal)?;
+        drop(_serialized);
+
+        info!("Applied the XDP limits the panel set for this node");
+        self.xdp_status().await
     }
 
     fn unban(&self, ip: &str) -> Result<UnbanReply, Refusal> {

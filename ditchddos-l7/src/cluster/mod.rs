@@ -13,7 +13,8 @@ pub use files::{FileKind, SyncedFileError, SyncedFiles};
 pub use manager::{ClusterManager, ClusterService, NodeReply, NodeStatus};
 pub(crate) use wire::sha256_hex;
 pub use wire::{
-    ConfigReply, FileDigest, FlushReply, NodeState, UnbanReply, config_fingerprint, shared_config,
+    ConfigReply, FileDigest, FlushReply, NodeState, UnbanReply, XdpDrops, XdpNodeStatus,
+    config_fingerprint, shared_config,
 };
 pub(crate) use worker::key_matches;
 pub use worker::{NodeRefresh, WorkerApi, WorkerApiContext};

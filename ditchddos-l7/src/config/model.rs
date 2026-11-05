@@ -114,6 +114,7 @@ impl DitchConfig {
             },
             xdp: XdpConfig {
                 bpf_pin_dir: local.xdp.bpf_pin_dir.clone(),
+                node_limits: local.xdp.node_limits.clone(),
                 ..self.xdp
             },
             notifications: super::NotificationsConfig {
@@ -1445,6 +1446,20 @@ pub struct XdpConfig {
     /// WAF and rate-limit bans with more left than this are saved on shutdown and restored on
     /// start. `0` is off.
     pub persist_bans_longer_than_secs: u64,
+    /// Written to `xdp_limits` and `xdp_amp_ports` on every node. Without it and without
+    /// `node_limits`, those maps keep what `ditchddos-xdp` put there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limits: Option<super::XdpLimitsConfig>,
+    /// This node's departures from `limits`. A node setting, never pushed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node_limits: Option<super::XdpLimitsOverride>,
+}
+
+impl XdpConfig {
+    #[must_use]
+    pub fn effective_limits(&self) -> Option<super::XdpLimitsConfig> {
+        super::effective_limits(self.limits.as_ref(), self.node_limits.as_ref())
+    }
 }
 
 impl Default for XdpConfig {
@@ -1466,6 +1481,8 @@ impl Default for XdpConfig {
             xdp_geoblock_sets: Vec::new(),
             xdp_malicious_sets: Vec::new(),
             persist_bans_longer_than_secs: 0,
+            limits: None,
+            node_limits: None,
         }
     }
 }

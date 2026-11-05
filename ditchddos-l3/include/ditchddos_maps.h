@@ -48,6 +48,8 @@
 
 /* ban_entry.flags: written from L7's list of manual bans, which may remove only these. */
 #define BAN_FLAG_STORED 0x1
+/* Written by an L7 rule, which tells such a ban apart from one made with `ditchddos-xdp ban`. */
+#define BAN_FLAG_L7 0x2
 
 struct ban_entry {
 	__u64 expires_at_ns; /* bpf_ktime_get_ns() clock, 0 = permanent */
@@ -105,5 +107,6 @@ _Static_assert(sizeof(struct ban_entry) == 24, "ban_entry ABI");
 _Static_assert(sizeof(struct cidr_rule) == 4, "cidr_rule ABI");
 _Static_assert(sizeof(struct cidr_key_v4) == 8, "cidr_key_v4 ABI");
 _Static_assert(sizeof(struct cidr_key_v6) == 20, "cidr_key_v6 ABI");
+_Static_assert(sizeof(struct xdp_limits) == 128, "xdp_limits ABI");
 
 #endif

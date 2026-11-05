@@ -2,16 +2,20 @@ use super::sys::{
     self, BPF_MAP_TYPE_ARRAY, BPF_MAP_TYPE_LPM_TRIE, BPF_MAP_TYPE_LRU_HASH,
     BPF_MAP_TYPE_PERCPU_ARRAY, Map,
 };
-use super::{BanList, BanRecord, XdpControl};
+use super::{
+    BanCreator, BanList, BanRecord, PresetCount, SyncStatus, XdpControl, XdpLimitValues, XdpStatus,
+};
 use crate::config::XdpConfig;
 use crate::waf::{BanPreset, BanRequest, BanSink};
+use dashmap::DashMap;
 use ip_network::IpNetwork;
+use std::collections::BTreeSet;
 use std::fs;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::runtime::Handle;
@@ -38,6 +42,7 @@ pub const PRESET_MANUAL_BLOCK: u8 = 20;
 pub const PRESET_SLOTS: u32 = 32;
 
 pub const BAN_FLAG_STORED: u8 = 0x1;
+pub const BAN_FLAG_L7: u8 = 0x2;
 
 pub const CIDR_ACTION_PASS: u8 = 0;
 pub const CIDR_ACTION_DROP: u8 = 1;
@@ -48,7 +53,37 @@ pub const STAT_WHITELISTED: u32 = 4;
 pub const STAT_MALFORMED: u32 = 5;
 pub const STAT_NON_IP: u32 = 6;
 
+/// Names match `ditchddos-xdp status`.
+pub const PASSED_SLOTS: [(u32, &str); 3] = [
+    (STAT_PASSED, "passed"),
+    (STAT_WHITELISTED, "whitelisted"),
+    (STAT_NON_IP, "non_ip"),
+];
+pub const DROP_SLOTS: [(u8, &str); 15] = [
+    (STAT_MALFORMED as u8, "malformed"),
+    (PRESET_DITCHDDOS, "ditchddos"),
+    (PRESET_RATELIMIT, "ratelimit"),
+    (PRESET_MANUAL, "manual"),
+    (PRESET_GEOBLOCK, "geoblock"),
+    (PRESET_MALICIOUS, "malicious"),
+    (PRESET_ANTI_AMP, "anti_amp"),
+    (PRESET_TLS_ANOMALY, "tls_anomaly"),
+    (PRESET_QUIC_ANOMALY, "quic_anomaly"),
+    (PRESET_SYNFLOOD, "synflood"),
+    (PRESET_ICMP, "icmp"),
+    (PRESET_FRAGMENT, "fragment"),
+    (PRESET_L4_ANOMALY, "l4_anomaly"),
+    (PRESET_BYTE_RATE, "byte_rate"),
+    (PRESET_MANUAL_BLOCK, "manual_block"),
+];
+
 const BAN_ENTRY_SIZE: usize = 24;
+const XDP_LIMITS_SIZE: usize = 128;
+const LIMIT_FIELDS: usize = 13;
+const AMP_PORT_SLOTS: u32 = 65_536;
+/// Bounds what a flood of distinct addresses can make L7 remember about who banned them.
+const MAX_BAN_ORIGINS: usize = 1 << 16;
+const ORIGIN_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 /// Wall and kernel clocks drift apart, and rewriting a ban for that alone would reset its counter.
 const STORED_EXPIRY_SLACK_NS: u64 = 5_000_000_000;
 const CIDR_RULE_SIZE: usize = 4;
@@ -120,12 +155,112 @@ impl BanEntry {
         }
     }
 
-    fn record(&self, ip: IpAddr, preset: BanPreset, now_ns: u64) -> BanRecord {
+    fn record(&self, ip: IpAddr, preset: BanPreset, now_ns: u64, creator: BanCreator) -> BanRecord {
         BanRecord {
             ip,
             preset,
             remaining_secs: self.remaining_secs(now_ns),
             dropped_packets: self.dropped_packets,
+            creator: Some(creator),
+        }
+    }
+}
+
+impl XdpLimitValues {
+    const fn fields(&self) -> [u64; LIMIT_FIELDS] {
+        [
+            self.rate_bytes,
+            self.rate_burst,
+            self.syn_pps,
+            self.syn_burst,
+            self.icmp_pps,
+            self.icmp_burst,
+            self.icmp_errors,
+            self.frag_pps,
+            self.frag_burst,
+            self.amp_ephemeral,
+            self.v4_prefix,
+            self.v6_prefix,
+            self.v6_max_ext,
+        ]
+    }
+
+    const fn from_fields(fields: [u64; LIMIT_FIELDS]) -> Self {
+        Self {
+            rate_bytes: fields[0],
+            rate_burst: fields[1],
+            syn_pps: fields[2],
+            syn_burst: fields[3],
+            icmp_pps: fields[4],
+            icmp_burst: fields[5],
+            icmp_errors: fields[6],
+            frag_pps: fields[7],
+            frag_burst: fields[8],
+            amp_ephemeral: fields[9],
+            v4_prefix: fields[10],
+            v6_prefix: fields[11],
+            v6_max_ext: fields[12],
+        }
+    }
+
+    /// Leaves the spare fields after the known ones as they were.
+    fn write_into(&self, bytes: &mut [u8; XDP_LIMITS_SIZE]) {
+        for (cell, value) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(self.fields()) {
+            *cell = value.to_ne_bytes();
+        }
+    }
+
+    fn from_bytes(bytes: &[u8; XDP_LIMITS_SIZE]) -> Self {
+        let mut fields = [0; LIMIT_FIELDS];
+        for (field, cell) in fields.iter_mut().zip(bytes.as_chunks::<8>().0) {
+            *field = u64::from_ne_bytes(*cell);
+        }
+        Self::from_fields(fields)
+    }
+}
+
+/// Which rule wrote a ban, kept while that same ban lives. Matching the expiry tells it apart from a
+/// later ban of the address by someone else.
+#[derive(Debug, Default)]
+struct BanOrigins {
+    entries: DashMap<IpAddr, (Arc<str>, u64)>,
+    last_sweep_ns: AtomicU64,
+}
+
+impl BanOrigins {
+    fn record(&self, ip: IpAddr, rule: &str, expires_at_ns: u64, now_ns: u64) {
+        if self.entries.len() >= MAX_BAN_ORIGINS && !self.entries.contains_key(&ip) {
+            let interval = u64::try_from(ORIGIN_SWEEP_INTERVAL.as_nanos()).unwrap_or(u64::MAX);
+            let last = self.last_sweep_ns.load(Ordering::Relaxed);
+            if now_ns.saturating_sub(last) < interval
+                || self
+                    .last_sweep_ns
+                    .compare_exchange(last, now_ns, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_err()
+            {
+                return;
+            }
+            self.entries
+                .retain(|_, (_, expires)| *expires == 0 || *expires > now_ns);
+            if self.entries.len() >= MAX_BAN_ORIGINS {
+                return;
+            }
+        }
+        self.entries.insert(ip, (Arc::from(rule), expires_at_ns));
+    }
+
+    fn creator(&self, ip: IpAddr, entry: &BanEntry) -> BanCreator {
+        if entry.flags & BAN_FLAG_STORED != 0 {
+            return BanCreator::Panel;
+        }
+        if entry.flags & BAN_FLAG_L7 == 0 {
+            return BanCreator::Cli;
+        }
+        match self.entries.get(&ip) {
+            Some(origin) if origin.1 == entry.expires_at_ns => BanCreator::Rule {
+                rule: origin.0.to_string(),
+            },
+            _ => BanCreator::L7,
         }
     }
 }
@@ -275,9 +410,14 @@ pub struct XdpMaps {
     cidr_v6: Map,
     presets: Map,
     stats: Map,
+    limits: Map,
+    amp_ports: Map,
     opened_at: Instant,
     enforcing: AtomicBool,
     enforcement_checked_ms: AtomicU64,
+    origins: BanOrigins,
+    /// Written by [`super::XdpManager`] after every sync.
+    sync_status: Mutex<Option<SyncStatus>>,
 }
 
 impl XdpMaps {
@@ -323,9 +463,31 @@ impl XdpMaps {
                     min_entries: PRESET_SLOTS,
                 },
             )?,
+            limits: open_checked(
+                pin_dir,
+                &Expected {
+                    name: "xdp_limits",
+                    map_type: BPF_MAP_TYPE_ARRAY,
+                    key_size: 4,
+                    value_size: XDP_LIMITS_SIZE,
+                    min_entries: 1,
+                },
+            )?,
+            amp_ports: open_checked(
+                pin_dir,
+                &Expected {
+                    name: "xdp_amp_ports",
+                    map_type: BPF_MAP_TYPE_ARRAY,
+                    key_size: 4,
+                    value_size: 1,
+                    min_entries: AMP_PORT_SLOTS,
+                },
+            )?,
             opened_at: Instant::now(),
             enforcing: AtomicBool::new(false),
             enforcement_checked_ms: AtomicU64::new(0),
+            origins: BanOrigins::default(),
+            sync_status: Mutex::new(None),
         };
         maps.check_enforcement();
         Ok(maps)
@@ -390,6 +552,68 @@ impl XdpMaps {
                 .fold(0, u64::saturating_add);
         }
         Ok(totals)
+    }
+
+    fn read_limit_bytes(&self) -> Result<[u8; XDP_LIMITS_SIZE], XdpError> {
+        let mut bytes = [0; XDP_LIMITS_SIZE];
+        self.limits.lookup(&0u32.to_ne_bytes(), &mut bytes)?;
+        Ok(bytes)
+    }
+
+    pub fn limits(&self) -> Result<XdpLimitValues, XdpError> {
+        Ok(XdpLimitValues::from_bytes(&self.read_limit_bytes()?))
+    }
+
+    /// Returns `false` when the map already held these values.
+    pub fn write_limits(&self, values: &XdpLimitValues) -> Result<bool, XdpError> {
+        let current = self.read_limit_bytes()?;
+        let mut wanted = current;
+        values.write_into(&mut wanted);
+        if wanted == current {
+            return Ok(false);
+        }
+        self.limits.update(&0u32.to_ne_bytes(), &wanted)?;
+        Ok(true)
+    }
+
+    pub fn amp_ports(&self) -> Result<Vec<u16>, XdpError> {
+        let mut ports = Vec::new();
+        self.amp_ports.for_each(|key, value| {
+            if value.first().is_some_and(|reflector| *reflector != 0)
+                && let Ok(key) = <[u8; 4]>::try_from(key)
+                && let Ok(port) = u16::try_from(u32::from_ne_bytes(key))
+            {
+                ports.push(port);
+            }
+        })?;
+        ports.sort_unstable();
+        Ok(ports)
+    }
+
+    /// Changes only the ports that differ, and returns how many did.
+    pub fn write_amp_ports(&self, ports: &[u16]) -> Result<usize, XdpError> {
+        let wanted: BTreeSet<u16> = ports.iter().copied().collect();
+        let current: BTreeSet<u16> = self.amp_ports()?.into_iter().collect();
+        let mut changed = 0;
+        for (port, reflector) in wanted
+            .difference(&current)
+            .map(|port| (*port, 1u8))
+            .chain(current.difference(&wanted).map(|port| (*port, 0u8)))
+        {
+            self.amp_ports
+                .update(&u32::from(port).to_ne_bytes(), &[reflector])?;
+            changed += 1;
+        }
+        Ok(changed)
+    }
+
+    pub fn record_sync(&self, status: SyncStatus) {
+        *self.sync_status.lock().expect("sync status lock") = Some(status);
+    }
+
+    #[must_use]
+    pub fn sync_status(&self) -> Option<SyncStatus> {
+        self.sync_status.lock().expect("sync status lock").clone()
     }
 
     fn cidr_map(&self, is_v4: bool) -> &Map {
@@ -470,25 +694,27 @@ impl XdpMaps {
     }
 
     /// A rule never replaces a live manual ban, which would shorten what an operator decided.
-    fn store_ban(&self, request: BanRequest) -> io::Result<()> {
+    /// Returns the expiry written, if any.
+    fn store_ban(&self, request: BanRequest, now: u64) -> io::Result<Option<u64>> {
         let ip = request.ip.to_canonical();
-        let now = sys::monotonic_ns();
         let duration = u64::try_from(request.duration.as_nanos()).unwrap_or(u64::MAX);
         let existing = self.read_ban(ip)?;
         if existing.is_some_and(|ban| ban.preset_id == PRESET_MANUAL && ban.is_live(now)) {
-            return Ok(());
+            return Ok(None);
         }
 
+        // Zero would turn this into a permanent ban.
+        let expires_at_ns = now.saturating_add(duration).max(1);
         self.write_ban(
             ip,
             BanEntry {
-                // Zero would turn this into a permanent ban.
-                expires_at_ns: now.saturating_add(duration).max(1),
+                expires_at_ns,
                 dropped_packets: existing.map_or(0, |ban| ban.dropped_packets),
                 preset_id: request.preset as u8,
-                flags: 0,
+                flags: BAN_FLAG_L7,
             },
-        )
+        )?;
+        Ok(Some(expires_at_ns))
     }
 
     /// Writes a ban of L7's manual list, converting its wall-clock expiry to the kernel's clock.
@@ -642,8 +868,20 @@ impl XdpMaps {
 
 impl BanSink for XdpMaps {
     fn ban(&self, request: BanRequest) {
-        if let Err(err) = self.store_ban(request) {
+        if let Err(err) = self.store_ban(request, sys::monotonic_ns()) {
             warn!(%err, ip = %request.ip, "Failed to write an XDP ban");
+        }
+    }
+
+    fn ban_for_rule(&self, request: BanRequest, rule: &str) {
+        let now = sys::monotonic_ns();
+        match self.store_ban(request, now) {
+            Ok(Some(expires_at_ns)) => {
+                self.origins
+                    .record(request.ip.to_canonical(), rule, expires_at_ns, now);
+            }
+            Ok(None) => {}
+            Err(err) => warn!(%err, ip = %request.ip, "Failed to write an XDP ban"),
         }
     }
 }
@@ -659,7 +897,8 @@ impl XdpControl for XdpMaps {
             {
                 total += 1;
                 if bans.len() < limit {
-                    bans.push(entry.record(ip, preset, now));
+                    let creator = self.origins.creator(ip, &entry);
+                    bans.push(entry.record(ip, preset, now, creator));
                 }
             }
         });
@@ -674,6 +913,54 @@ impl XdpControl for XdpMaps {
             enforced: self.check_enforcement(),
             dropped_total,
             bans,
+        }
+    }
+
+    fn status(&self) -> XdpStatus {
+        let mut status = XdpStatus {
+            loaded: true,
+            enforced: self.check_enforcement(),
+            interfaces: self
+                .attached_interfaces()
+                .into_iter()
+                .map(sys::interface_name)
+                .collect(),
+            sync: self.sync_status(),
+            ..XdpStatus::default()
+        };
+        let read = || -> Result<_, XdpError> {
+            Ok((self.stat_counters()?, self.limits()?, self.amp_ports()?))
+        };
+        match read() {
+            Ok((counters, limits, amp_ports)) => {
+                status.passed = PASSED_SLOTS
+                    .iter()
+                    .map(|(slot, name)| PresetCount::new(name, counters[*slot as usize]))
+                    .collect();
+                status.dropped = DROP_SLOTS
+                    .iter()
+                    .map(|(slot, name)| PresetCount::new(name, counters[usize::from(*slot)]))
+                    .collect();
+                status.limits = Some(limits);
+                status.amp_ports = Some(amp_ports);
+            }
+            Err(err) => status.error = Some(err.to_string()),
+        }
+        status
+    }
+
+    fn drops(&self) -> Option<Vec<u64>> {
+        match self.stat_counters() {
+            Ok(counters) => Some(
+                DROP_SLOTS
+                    .iter()
+                    .map(|(slot, _)| counters[usize::from(*slot)])
+                    .collect(),
+            ),
+            Err(err) => {
+                warn!(%err, "Failed to read the XDP drop counters");
+                None
+            }
         }
     }
 
@@ -761,6 +1048,7 @@ mod tests {
             ("PRESET_BYTE_RATE", PRESET_BYTE_RATE),
             ("PRESET_MANUAL_BLOCK", PRESET_MANUAL_BLOCK),
             ("BAN_FLAG_STORED", BAN_FLAG_STORED),
+            ("BAN_FLAG_L7", BAN_FLAG_L7),
             ("CIDR_ACTION_PASS", CIDR_ACTION_PASS),
             ("CIDR_ACTION_DROP", CIDR_ACTION_DROP),
         ] {
@@ -771,6 +1059,7 @@ mod tests {
         assert_eq!(c_define("STAT_WHITELISTED"), STAT_WHITELISTED);
         assert_eq!(c_define("STAT_MALFORMED"), STAT_MALFORMED);
         assert_eq!(c_define("STAT_NON_IP"), STAT_NON_IP);
+        assert_eq!(c_define("AMP_PORT_SLOTS"), AMP_PORT_SLOTS);
     }
 
     #[test]
@@ -780,10 +1069,102 @@ mod tests {
             ("cidr_rule", CIDR_RULE_SIZE),
             ("cidr_key_v4", CIDR_KEY_V4_SIZE),
             ("cidr_key_v6", CIDR_KEY_V6_SIZE),
+            ("xdp_limits", XDP_LIMITS_SIZE),
         ] {
             let assertion = format!("sizeof(struct {name}) == {size},");
             assert!(HEADER.contains(&assertion), "{assertion}");
         }
+    }
+
+    #[test]
+    fn limit_fields_follow_the_c_struct_in_order() {
+        let body = HEADER
+            .split("struct xdp_limits {")
+            .nth(1)
+            .and_then(|rest| rest.split("};").next())
+            .expect("struct xdp_limits");
+        let fields: Vec<&str> = body
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("__u64 "))
+            .map(|field| field.trim_end_matches(';'))
+            .filter(|field| !field.starts_with("reserved"))
+            .collect();
+        let json = serde_json::to_value(XdpLimitValues::default()).expect("json");
+        let names: Vec<&str> = json
+            .as_object()
+            .expect("object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+
+        assert_eq!(fields.len(), LIMIT_FIELDS);
+        let mut sorted_fields = fields.clone();
+        sorted_fields.sort_unstable();
+        assert_eq!(names, sorted_fields, "serde_json sorts the keys");
+
+        let probe = XdpLimitValues::from_fields(std::array::from_fn(|index| index as u64));
+        let probe = serde_json::to_value(probe).expect("json");
+        for (index, field) in fields.iter().enumerate() {
+            assert_eq!(probe[field], index as u64, "{field} is field {index}");
+        }
+    }
+
+    #[test]
+    fn writing_limits_keeps_the_spare_fields() {
+        let mut bytes = [0xAB; XDP_LIMITS_SIZE];
+        let values = XdpLimitValues {
+            syn_pps: 500,
+            v6_max_ext: 3,
+            ..XdpLimitValues::default()
+        };
+
+        values.write_into(&mut bytes);
+
+        assert_eq!(XdpLimitValues::from_bytes(&bytes), values);
+        assert_eq!(
+            bytes[LIMIT_FIELDS * 8..],
+            [0xAB; XDP_LIMITS_SIZE - LIMIT_FIELDS * 8]
+        );
+    }
+
+    #[test]
+    fn the_flags_and_the_remembered_rule_name_who_banned() {
+        let origins = BanOrigins::default();
+        let ip: IpAddr = "192.0.2.1".parse().expect("ip");
+        let entry = |flags, expires_at_ns| BanEntry {
+            expires_at_ns,
+            dropped_packets: 0,
+            preset_id: PRESET_DITCHDDOS,
+            flags,
+        };
+        origins.record(ip, "path-7", 500, 100);
+
+        assert_eq!(
+            origins.creator(ip, &entry(BAN_FLAG_STORED, 0)),
+            BanCreator::Panel
+        );
+        assert_eq!(origins.creator(ip, &entry(0, 500)), BanCreator::Cli);
+        assert_eq!(
+            origins.creator(ip, &entry(BAN_FLAG_L7, 500)),
+            BanCreator::Rule {
+                rule: "path-7".to_string()
+            }
+        );
+        assert_eq!(
+            origins.creator(ip, &entry(BAN_FLAG_L7, 900)),
+            BanCreator::L7,
+            "a later ban of the address"
+        );
+    }
+
+    #[test]
+    fn remembered_rules_stay_bounded() {
+        let origins = BanOrigins::default();
+        for index in 0..MAX_BAN_ORIGINS as u32 + 10 {
+            origins.record(IpAddr::V4(Ipv4Addr::from(index)), "r", 0, 1);
+        }
+
+        assert_eq!(origins.entries.len(), MAX_BAN_ORIGINS);
     }
 
     #[test]

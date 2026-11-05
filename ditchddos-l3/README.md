@@ -82,12 +82,14 @@ Everything lives in `/sys/fs/bpf/ditchddos`, and `include/ditchddos_maps.h` defi
 that `ditchddos-l7/src/xdp/maps.rs` mirrors. A preset id is its cell in `xdp_presets_config` and its
 drop counter in `xdp_stats`.
 
-| Map                                | Type          | Key             | Value              |
-| ---------------------------------- | ------------- | --------------- | ------------------ |
-| `xdp_banlist_v4`, `xdp_banlist_v6` | LRU hash      | source address  | `struct ban_entry` |
-| `xdp_cidr_v4`, `xdp_cidr_v6`       | LPM trie      | prefix, address | `struct cidr_rule` |
-| `xdp_presets_config`               | array         | preset id       | `0` or `1`         |
-| `xdp_stats`                        | per-CPU array | preset id       | packets            |
+| Map                                | Type          | Key             | Value               |
+| ---------------------------------- | ------------- | --------------- | ------------------- |
+| `xdp_banlist_v4`, `xdp_banlist_v6` | LRU hash      | source address  | `struct ban_entry`  |
+| `xdp_cidr_v4`, `xdp_cidr_v6`       | LPM trie      | prefix, address | `struct cidr_rule`  |
+| `xdp_presets_config`               | array         | preset id       | `0` or `1`          |
+| `xdp_stats`                        | per-CPU array | preset id       | packets             |
+| `xdp_limits`                       | array         | `0`             | `struct xdp_limits` |
+| `xdp_amp_ports`                    | array         | UDP port        | `1` for a reflector |
 
 ## L7 set sync
 
@@ -98,6 +100,13 @@ loaded here stays, and such an entry wins when both claim the same prefix. Sets 
 leave the map, and prefixes broader than `/8` or `/12` are refused. While L7 runs, its configuration
 decides the presets. Turning one off here while its sets are loaded only stops that preset: a longer
 prefix of it still hides a shorter prefix of another preset.
+
+When `config.json` has `xdp.limits` (or the node has `xdp.node_limits`, a per-node override the
+panel sets and never pushes), L7 writes `xdp_limits` and `xdp_amp_ports` from it, and puts back
+within 30 seconds whatever `ditchddos-xdp limit` or `amp` changed. Without either section L7 leaves
+both maps alone, so tuning them here keeps working.
+
+Bans L7 writes carry `BAN_FLAG_L7`, which tells them apart from bans made with `ditchddos-xdp ban`.
 
 Manual bans made in the panel live in L7's `state/bans.json`, which the panel pushes to every node.
 Their subnets are managed entries of preset `manual_block` (20), whose cell has no switch and stays

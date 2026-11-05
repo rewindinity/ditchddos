@@ -3,6 +3,7 @@ pub mod edge;
 pub mod model;
 pub mod notify;
 pub mod postgres;
+pub mod xdp;
 
 use arc_swap::{ArcSwap, Guard};
 use ring::rand::{SecureRandom, SystemRandom};
@@ -20,6 +21,9 @@ pub use edge::*;
 pub use model::*;
 pub use notify::*;
 pub use postgres::{PostgresConfigError, PostgresConfigStore};
+pub use xdp::{
+    DEFAULT_AMP_PORTS, XdpLimitsConfig, XdpLimitsOverride, effective_limits, validate_limits,
+};
 
 #[derive(Debug, Error)]
 pub enum ConfigError {

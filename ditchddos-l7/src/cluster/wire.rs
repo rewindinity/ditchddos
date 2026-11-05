@@ -1,5 +1,6 @@
 use super::files::FileKind;
-use crate::config::DitchConfig;
+use crate::config::{DitchConfig, XdpLimitsOverride};
+use crate::xdp::{PresetCount, XdpStatus};
 use ring::digest;
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
@@ -41,6 +42,34 @@ pub struct UnbanReply {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FlushReply {
     pub removed: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct XdpNodeStatus {
+    pub node_id: String,
+    #[serde(flatten)]
+    pub status: XdpStatus,
+    /// `false` while `ditchddos-xdp limit` and `amp` decide the limits of this node.
+    pub limits_managed: bool,
+    pub node_limits: Option<XdpLimitsOverride>,
+}
+
+impl XdpNodeStatus {
+    #[must_use]
+    pub fn new(config: &DitchConfig, status: XdpStatus) -> Self {
+        Self {
+            node_id: config.node_id.clone(),
+            status,
+            limits_managed: config.xdp.effective_limits().is_some(),
+            node_limits: config.xdp.node_limits.clone(),
+        }
+    }
+}
+
+/// Cumulative, so that a sample the panel misses loses no drops.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct XdpDrops {
+    pub dropped: Option<Vec<PresetCount>>,
 }
 
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {

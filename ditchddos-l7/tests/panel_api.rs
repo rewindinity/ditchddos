@@ -345,6 +345,10 @@ async fn every_api_route_needs_a_session() {
         (Method::DELETE, "/api/bans/192.0.2.1"),
         (Method::DELETE, "/api/presets/ratelimit"),
         (Method::DELETE, "/api/presets/manual"),
+        (Method::GET, "/api/xdp"),
+        (Method::PUT, "/api/xdp/limits"),
+        (Method::PUT, "/api/xdp/node-limits"),
+        (Method::GET, "/api/xdp/drops"),
         (Method::POST, "/api/password"),
         (Method::POST, "/api/logout"),
     ] {
@@ -1384,6 +1388,233 @@ async fn statistics_settings_apply_and_need_a_database_to_turn_on() {
         harness.engine.load().telemetry.postgres_url.as_deref(),
         Some("postgres://u:p@127.0.0.1/x")
     );
+}
+
+#[tokio::test]
+async fn bans_name_who_made_them_and_manual_ones_keep_their_author() {
+    let harness = start(|_| {}).await;
+    let call = harness.login().await;
+    harness.bans.ban_for_rule(
+        BanRequest {
+            ip: "192.0.2.7".parse().expect("ip"),
+            duration: Duration::from_secs(600),
+            preset: BanPreset::DitchDdos,
+        },
+        "path-3",
+    );
+    banned(&harness, "192.0.2.8", BanPreset::RateLimit);
+
+    let listed = harness.get("/api/bans", &call).await.json();
+    let creator = |ip: &str| {
+        listed[0]["list"]["bans"]
+            .as_array()
+            .expect("bans")
+            .iter()
+            .find(|ban| ban["ip"] == ip)
+            .map(|ban| ban["creator"].clone())
+            .expect("listed")
+    };
+    assert_eq!(
+        creator("192.0.2.7"),
+        json!({ "kind": "rule", "rule": "path-3" })
+    );
+    assert_eq!(creator("192.0.2.8"), json!({ "kind": "l7" }));
+
+    let added = add_ban(&harness, &call, json!({ "target": "198.51.100.4" })).await;
+    assert_eq!(added.json()["created_by"], "admin");
+    let manual = harness.get("/api/bans/manual", &call).await.json();
+    assert_eq!(manual["nodes"], json!(["edge-1"]));
+    assert_eq!(manual["bans"][0]["created_by"], "admin");
+}
+
+#[tokio::test]
+async fn a_manual_ban_can_move_to_other_nodes() {
+    let harness = start(|_| {}).await;
+    let call = harness.login().await;
+    add_ban(
+        &harness,
+        &call,
+        json!({ "target": "198.51.100.4", "duration_secs": 60 }),
+    )
+    .await;
+
+    let moved = harness
+        .post_json(
+            Method::PATCH,
+            "/api/bans/198.51.100.4",
+            &json!({ "scope": ["edge-2"] }),
+            &call,
+        )
+        .await;
+
+    assert_eq!(moved.status, StatusCode::OK, "{:?}", moved.body);
+    assert_eq!(moved.json()["scope"], json!(["edge-2"]));
+    assert!(
+        moved.json()["remaining_secs"]
+            .as_u64()
+            .is_some_and(|left| left <= 60),
+        "the expiry stays"
+    );
+    let empty = harness
+        .post_json(
+            Method::PATCH,
+            "/api/bans/198.51.100.4",
+            &json!({ "scope": [] }),
+            &call,
+        )
+        .await;
+    assert_eq!(empty.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn xdp_limits_are_validated_saved_and_handed_back() {
+    let harness = start(|_| {}).await;
+    let call = harness.login().await;
+
+    let status = harness.get("/api/xdp", &call).await.json();
+    assert_eq!(status["limits"], Value::Null);
+    assert_eq!(status["defaults"]["syn_pps"], 200);
+    assert_eq!(status["nodes"][0]["node"], "edge-1");
+    assert_eq!(status["nodes"][0]["status"]["loaded"], false);
+    assert_eq!(status["nodes"][0]["status"]["limits_managed"], false);
+
+    let mut limits = status["defaults"].clone();
+    limits["syn_pps"] = json!(500);
+    limits["syn_burst"] = json!(100);
+    let refused = harness
+        .post_json(
+            Method::PUT,
+            "/api/xdp/limits",
+            &json!({ "limits": limits }),
+            &call,
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(refused.error().contains("syn_burst"), "{}", refused.error());
+    assert_eq!(harness.engine.load().xdp.limits, None);
+
+    limits["syn_burst"] = json!(1000);
+    limits["amp_ports"] = json!([53, 123]);
+    let saved = harness
+        .post_json(
+            Method::PUT,
+            "/api/xdp/limits",
+            &json!({ "limits": limits }),
+            &call,
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{:?}", saved.body);
+    assert_eq!(saved.json()["limits"]["syn_pps"], 500);
+    assert_eq!(saved.json()["nodes"][0]["status"]["limits_managed"], true);
+    let stored: Value =
+        serde_json::from_str(&fs::read_to_string(harness.layout.config_file()).expect("config"))
+            .expect("json");
+    assert_eq!(stored["xdp"]["limits"]["amp_ports"], json!([53, 123]));
+
+    let typo = harness
+        .post_json(
+            Method::PUT,
+            "/api/xdp/limits",
+            &json!({ "limits": { "syn_ppps": 1 } }),
+            &call,
+        )
+        .await;
+    assert_eq!(typo.status, StatusCode::BAD_REQUEST);
+
+    let handed_back = harness
+        .post_json(
+            Method::PUT,
+            "/api/xdp/limits",
+            &json!({ "limits": null }),
+            &call,
+        )
+        .await;
+    assert_eq!(handed_back.status, StatusCode::OK);
+    assert_eq!(harness.engine.load().xdp.limits, None);
+}
+
+#[tokio::test]
+async fn a_node_override_stays_on_the_node_and_out_of_what_is_pushed() {
+    let harness = start(|config| {
+        config.xdp.limits = Some(ditchddos_l7::config::XdpLimitsConfig::default());
+    })
+    .await;
+    let call = harness.login().await;
+
+    let saved = harness
+        .post_json(
+            Method::PUT,
+            "/api/xdp/node-limits",
+            &json!({ "node": "edge-1", "limits": { "v4_prefix": 24 } }),
+            &call,
+        )
+        .await;
+
+    assert_eq!(saved.status, StatusCode::OK, "{:?}", saved.body);
+    assert_eq!(
+        saved.json()["nodes"][0]["status"]["node_limits"],
+        json!({ "v4_prefix": 24 })
+    );
+    let config = harness.engine.load();
+    assert_eq!(config.xdp.effective_limits().expect("limits").v4_prefix, 24);
+    let pushed = ditchddos_l7::cluster::shared_config(&config);
+    assert_eq!(pushed.xdp.node_limits, None);
+    assert!(pushed.xdp.limits.is_some());
+
+    let cleared = harness
+        .post_json(
+            Method::PUT,
+            "/api/xdp/node-limits",
+            &json!({ "node": "edge-1", "limits": {} }),
+            &call,
+        )
+        .await;
+    assert_eq!(cleared.status, StatusCode::OK);
+    assert_eq!(harness.engine.load().xdp.node_limits, None, "empty is none");
+
+    let unknown = harness
+        .post_json(
+            Method::PUT,
+            "/api/xdp/node-limits",
+            &json!({ "node": "https://nowhere:9443", "limits": null }),
+            &call,
+        )
+        .await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn drop_history_starts_empty_with_its_bucket_size() {
+    let harness = start(|_| {}).await;
+    let call = harness.login().await;
+
+    let hour = harness.get("/api/xdp/drops?hours=1", &call).await.json();
+    let week = harness.get("/api/xdp/drops?hours=168", &call).await.json();
+
+    assert_eq!(hour["bucket_secs"], 10);
+    assert_eq!(week["bucket_secs"], 300);
+    assert_eq!(hour["packets"], 0);
+    let overview = harness.get("/api/overview?hours=1", &call).await.json();
+    assert_eq!(overview["xdp"]["drops"]["bucket_secs"], 10);
+}
+
+#[tokio::test]
+async fn ip_sets_say_whether_their_preset_is_on() {
+    let harness = start(|config| config.xdp.preset_geoblock = false).await;
+    let call = harness.login().await;
+    harness
+        .send(
+            Method::PUT,
+            "/api/ipsets/geoip/PL.cidr?xdp=true",
+            b"192.0.2.0/24\n".to_vec(),
+            &call,
+        )
+        .await;
+
+    let sets = harness.get("/api/ipsets", &call).await.json();
+
+    assert_eq!(sets[0]["xdp"], true);
+    assert_eq!(sets[0]["preset_enabled"], false);
 }
 
 #[tokio::test]

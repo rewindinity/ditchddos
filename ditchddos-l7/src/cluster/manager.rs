@@ -2,9 +2,10 @@ use super::ClusterError;
 use super::client::{ClusterClient, NodeAddress};
 use super::files::{FileKind, SyncedFiles};
 use super::wire::{
-    FileDigest, FlushReply, NodeState, UnbanReply, config_fingerprint, shared_config,
+    FileDigest, FlushReply, NodeState, UnbanReply, XdpDrops, XdpNodeStatus, config_fingerprint,
+    shared_config,
 };
-use crate::config::{ConfigEngine, DitchConfig};
+use crate::config::{ConfigEngine, DitchConfig, XdpLimitsOverride};
 use crate::layout::DirectoryLayout;
 use crate::tls::RenewalStatus;
 use crate::waf::BanPreset;
@@ -378,6 +379,9 @@ impl ClusterManager {
         Fut: Future<Output = Result<T, ClusterError>>,
     {
         let config = self.inner.engine.snapshot();
+        if config.cluster.worker_nodes.is_empty() {
+            return Vec::new();
+        }
         let client =
             ClusterClient::from_config(&config, self.inner.layout.base_dir()).map(Arc::new);
 
@@ -438,6 +442,39 @@ impl ClusterManager {
             async move { client.renew_certificate(&node, &domain).await }
         })
         .await
+    }
+
+    pub async fn xdp_statuses(&self) -> Vec<NodeReply<XdpNodeStatus>> {
+        self.on_every_node(|client, node| async move { client.xdp_status(&node).await })
+            .await
+    }
+
+    pub async fn xdp_drops(&self) -> Vec<NodeReply<XdpDrops>> {
+        self.on_every_node(|client, node| async move { client.xdp_drops(&node).await })
+            .await
+    }
+
+    /// `None` when `url` is not one of the configured workers.
+    pub async fn set_node_limits(
+        &self,
+        url: &str,
+        limits: Option<&XdpLimitsOverride>,
+    ) -> Option<Result<XdpNodeStatus, String>> {
+        let config = self.inner.engine.snapshot();
+        if !config.cluster.worker_nodes.iter().any(|node| node == url) {
+            return None;
+        }
+        let result = async {
+            let body = serde_json::to_vec(&limits).map_err(|err| err.to_string())?;
+            let client = ClusterClient::from_config(&config, self.inner.layout.base_dir())
+                .map_err(|err| err.to_string())?;
+            let node = NodeAddress::parse(url).map_err(|err| err.to_string())?;
+            client
+                .put_node_limits(&node, body.into())
+                .await
+                .map_err(|err| err.to_string())
+        };
+        Some(result.await)
     }
 
     pub async fn flush_preset(&self, preset: BanPreset) -> Vec<NodeReply<FlushReply>> {

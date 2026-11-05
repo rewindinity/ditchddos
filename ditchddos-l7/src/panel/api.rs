@@ -117,6 +117,8 @@ struct IpSetView {
     ipv6_prefixes: usize,
     invalid_lines: usize,
     xdp: Option<bool>,
+    /// Whether the preset that blocks this kind of set at L3 is on.
+    preset_enabled: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -177,6 +179,13 @@ fn query_param(uri: &Uri, name: &str) -> Option<String> {
                 .into_owned()
         })
     })
+}
+
+fn hours_param(uri: &Uri) -> u32 {
+    query_param(uri, "hours")
+        .and_then(|hours| hours.parse::<u32>().ok())
+        .unwrap_or(24)
+        .clamp(1, 24 * 90)
 }
 
 fn non_empty(value: Option<String>) -> Option<String> {
@@ -496,6 +505,17 @@ impl Panel {
             (&Method::GET, ["settings"]) => reply(Ok(self.settings())),
             (&Method::PUT, ["settings", "telemetry"]) => reply(self.update_telemetry(req).await),
             (&Method::PUT, ["settings", "xdp"]) => reply(self.update_presets(req).await),
+
+            (&Method::GET, ["xdp"]) => reply(self.xdp().await),
+            (&Method::PUT, ["xdp", "limits"]) => match json_body(req).await {
+                Ok(update) => reply(self.update_limits(update).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::PUT, ["xdp", "node-limits"]) => match json_body(req).await {
+                Ok(update) => reply(self.update_node_limits(update).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::GET, ["xdp", "drops"]) => reply(Ok(self.drop_series(hours_param(req.uri())))),
 
             (&Method::GET, ["ipsets"]) => reply(Ok(self.ip_sets())),
             (&Method::PUT, ["ipsets", category, file]) => {
@@ -996,11 +1016,17 @@ impl Panel {
             .iter()
             .map(|set| {
                 let category = category_kind(set.category);
-                let xdp = match category {
-                    FileKind::Geoip => Some(config.xdp.xdp_geoblock_sets.contains(&set.name)),
-                    FileKind::Malicious => Some(config.xdp.xdp_malicious_sets.contains(&set.name)),
+                let (xdp, preset_enabled) = match category {
+                    FileKind::Geoip => (
+                        Some(config.xdp.xdp_geoblock_sets.contains(&set.name)),
+                        Some(config.xdp.preset_geoblock),
+                    ),
+                    FileKind::Malicious => (
+                        Some(config.xdp.xdp_malicious_sets.contains(&set.name)),
+                        Some(config.xdp.preset_malicious),
+                    ),
                     FileKind::Uptime | FileKind::Proxies | FileKind::Template | FileKind::Bans => {
-                        None
+                        (None, None)
                     }
                 };
                 IpSetView {
@@ -1015,6 +1041,7 @@ impl Panel {
                     ipv6_prefixes: set.ipv6_prefixes,
                     invalid_lines: set.invalid_lines,
                     xdp,
+                    preset_enabled,
                 }
             })
             .collect()
@@ -1232,10 +1259,7 @@ impl Panel {
     }
 
     async fn overview(&self, uri: &Uri) -> serde_json::Value {
-        let hours = query_param(uri, "hours")
-            .and_then(|hours| hours.parse::<u32>().ok())
-            .unwrap_or(24)
-            .clamp(1, 24 * 90);
+        let hours = hours_param(uri);
 
         let bans = self.bans(uri).await;
         let lists = || bans.iter().filter_map(|node| node.list.as_ref());
@@ -1269,6 +1293,7 @@ impl Panel {
                 "active": self.context.local.as_ref().map(|local| local.xdp_active),
                 "banned": lists().map(|list| list.total).sum::<u64>(),
                 "dropped_packets": dropped_packets,
+                "drops": self.drop_series(hours),
             },
             "nodes": self.node_statuses(),
             "local_node": self.context.local.is_some().then(|| self.context.engine.load().node_id.clone()),

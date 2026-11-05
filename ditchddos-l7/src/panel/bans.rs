@@ -34,6 +34,8 @@ pub(super) struct BanChange {
     duration_secs: Option<u64>,
     #[serde(default)]
     note: Option<String>,
+    #[serde(default)]
+    scope: Option<BanScope>,
 }
 
 #[derive(Serialize)]
@@ -100,6 +102,28 @@ impl Panel {
         Ok(edited?)
     }
 
+    /// The node IDs a scope can name: this node when it filters, then every worker seen so far.
+    fn scope_nodes(&self) -> Vec<String> {
+        let local = self
+            .context
+            .local
+            .is_some()
+            .then(|| self.context.engine.load().node_id.clone());
+        let mut nodes: Vec<String> = Vec::new();
+        for node in local.into_iter().chain(
+            self.context
+                .manager
+                .statuses()
+                .into_iter()
+                .filter_map(|status| status.node_id),
+        ) {
+            if !nodes.contains(&node) {
+                nodes.push(node);
+            }
+        }
+        nodes
+    }
+
     pub(super) fn manual_bans(&self) -> serde_json::Value {
         let now = unix_now();
         let bans: Vec<BanView> = self
@@ -110,7 +134,7 @@ impl Panel {
             .filter(|ban| ban.is_live(now))
             .map(|ban| BanView::of(ban.clone(), now))
             .collect();
-        json!({ "now": now, "bans": bans })
+        json!({ "now": now, "bans": bans, "nodes": self.scope_nodes() })
     }
 
     pub(super) async fn add_ban(&self, ban: NewBan, operator: IpAddr) -> Result<BanView, Refusal> {
@@ -150,6 +174,7 @@ impl Panel {
             }
         }
 
+        let creator = self.context.engine.load().panel.admin_username.clone();
         let view = self
             .edit_bans(move |bans, now| {
                 if bans.iter().any(|existing| existing.target == target) {
@@ -164,6 +189,7 @@ impl Panel {
                     note: ban.note,
                     scope: ban.scope,
                     created_at: now,
+                    created_by: Some(creator),
                 };
                 bans.push(added.clone());
                 Ok(BanView::of(added, now))
@@ -195,6 +221,9 @@ impl Panel {
                 }
                 if let Some(note) = change.note {
                     ban.note = note;
+                }
+                if let Some(scope) = change.scope {
+                    ban.scope = scope;
                 }
                 Ok(BanView::of(ban.clone(), now))
             })

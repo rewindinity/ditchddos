@@ -3,8 +3,9 @@
 
 use ditchddos_l7::bans::{BanScope, ManualBan, ManualBans};
 use ditchddos_l7::challenge::unix_now;
-use ditchddos_l7::config::{DomainConfig, MonitorVerifyMode, XdpConfig};
+use ditchddos_l7::config::{DomainConfig, MonitorVerifyMode, XdpConfig, XdpLimitsConfig};
 use ditchddos_l7::xdp::CIDR_SET_MANAGED;
+use ditchddos_l7::xdp::{BanCreator, SetKind};
 use ditchddos_l7::xdp::{
     CIDR_ACTION_DROP, CIDR_ACTION_PASS, PRESET_ANTI_AMP, PRESET_BYTE_RATE, PRESET_DITCHDDOS,
     PRESET_FRAGMENT, PRESET_GEOBLOCK, PRESET_ICMP, PRESET_L4_ANOMALY, PRESET_MALICIOUS,
@@ -267,6 +268,103 @@ fn live_bans_are_counted_by_preset() {
 
 #[test]
 #[ignore = "needs CAP_BPF and pinned maps"]
+fn limits_round_trip_through_the_kernel() {
+    let maps = maps();
+    let before = maps.limits().expect("read limits");
+    assert_eq!(before.v4_prefix, 32, "seeded by attach");
+
+    let mut changed = before;
+    changed.syn_pps = before.syn_pps + 7;
+    changed.v6_max_ext = 3;
+    assert!(maps.write_limits(&changed).expect("write"));
+    assert!(
+        !maps.write_limits(&changed).expect("write again"),
+        "no change"
+    );
+    let read = maps.limits().expect("read back");
+
+    maps.write_limits(&before).expect("restore");
+    assert_eq!(read, changed);
+}
+
+#[test]
+#[ignore = "needs CAP_BPF and pinned maps"]
+fn reflector_ports_are_read_in_batches_and_written_as_a_difference() {
+    let maps = maps();
+    let before = maps.amp_ports().expect("read ports");
+    assert!(
+        before.contains(&53) && before.contains(&37810),
+        "{before:?}"
+    );
+
+    let changed = maps.write_amp_ports(&[53, 65535]).expect("write");
+    let read = maps.amp_ports().expect("read back");
+    let restored = maps.write_amp_ports(&before).expect("restore");
+
+    assert_eq!(read, [53, 65535]);
+    assert_eq!(changed, before.len() - 1 + 1);
+    assert_eq!(restored, changed);
+    assert_eq!(maps.amp_ports().expect("read"), before);
+}
+
+#[test]
+#[ignore = "needs CAP_BPF and pinned maps"]
+fn the_status_reads_counters_limits_ports_and_interfaces() {
+    let maps = maps();
+
+    let status = maps.status();
+
+    assert!(status.loaded);
+    assert_eq!(status.error, None);
+    assert_eq!(status.passed.len(), 3);
+    assert_eq!(status.dropped.len(), 15);
+    assert_eq!(status.limits, Some(maps.limits().expect("limits")));
+    assert_eq!(status.amp_ports, Some(maps.amp_ports().expect("ports")));
+    assert!(
+        status.interfaces.iter().any(|name| name == "v0"),
+        "{status:?}"
+    );
+    assert_eq!(
+        maps.drops().map(|drops| drops.len()),
+        Some(status.dropped.len())
+    );
+}
+
+#[test]
+#[ignore = "needs CAP_BPF and pinned maps"]
+fn a_rule_ban_names_its_rule_and_other_bans_name_their_writer() {
+    let maps = maps();
+    maps.ban_for_rule(
+        BanRequest {
+            ip: ip("192.0.2.40"),
+            duration: LIVE,
+            preset: BanPreset::DitchDdos,
+        },
+        "geoip:XX",
+    );
+    ban(&maps, "192.0.2.41", LIVE, BanPreset::RateLimit);
+
+    let list = maps.bans(LISTED);
+    let creator = |raw: &str| {
+        list.bans
+            .iter()
+            .find(|ban| ban.ip == ip(raw))
+            .and_then(|ban| ban.creator.clone())
+    };
+
+    assert_eq!(
+        creator("192.0.2.40"),
+        Some(BanCreator::Rule {
+            rule: "geoip:XX".to_string()
+        })
+    );
+    assert_eq!(creator("192.0.2.41"), Some(BanCreator::L7));
+    maps.flush_preset(BanPreset::DitchDdos);
+    maps.flush_preset(BanPreset::RateLimit);
+}
+
+#[test]
+#[ignore = "needs CAP_BPF and pinned maps"]
 fn a_map_of_the_wrong_shape_is_refused() {
     let source = pin_dir();
     let swapped = source.with_file_name(format!(
@@ -398,6 +496,7 @@ fn manual(raw: &str, expires_at: Option<u64>, scope: BanScope) -> ManualBan {
         note: "test".to_string(),
         scope,
         created_at: unix_now(),
+        created_by: None,
     }
 }
 
@@ -530,6 +629,82 @@ async fn selecting_a_set_loads_it_and_deselecting_removes_it() {
     assert_eq!(node.sync().removed, 2);
     assert!(!node.holds("203.0.113.0/24"));
     assert!(!node.holds("2001:db8:aa::/48"));
+}
+
+#[tokio::test]
+#[ignore = "needs CAP_BPF and pinned maps"]
+async fn configured_limits_reach_the_map_and_win_over_a_later_cli_change() {
+    let node = Node::start().await;
+    let untouched = node.maps.limits().expect("limits");
+    node.manager.sync_limits().expect("sync limits");
+    assert_eq!(
+        node.maps.limits().expect("limits"),
+        untouched,
+        "nothing configured"
+    );
+
+    node.configure(|xdp| {
+        xdp.limits = Some(XdpLimitsConfig {
+            syn_pps: 321,
+            syn_burst: 642,
+            amp_ephemeral: Some(40_000),
+            amp_ports: vec![53, 123],
+            ..XdpLimitsConfig::default()
+        });
+    });
+    node.manager.sync_limits().expect("sync limits");
+    let written = node.maps.limits().expect("limits");
+    assert_eq!((written.syn_pps, written.amp_ephemeral), (321, 40_000));
+    assert_eq!(node.maps.amp_ports().expect("ports"), [53, 123]);
+
+    let mut tampered = written;
+    tampered.syn_pps = 1;
+    node.maps.write_limits(&tampered).expect("tamper");
+    node.manager.sync_limits().expect("sync limits");
+    assert_eq!(node.maps.limits().expect("limits").syn_pps, 321);
+
+    node.configure(|xdp| xdp.limits = Some(XdpLimitsConfig::default()));
+    node.manager.sync_limits().expect("restore defaults");
+    node.configure(|xdp| xdp.limits = None);
+    node.maps.write_limits(&untouched).expect("restore");
+}
+
+#[tokio::test]
+#[ignore = "needs CAP_BPF and pinned maps"]
+async fn the_last_sync_is_reported_set_by_set() {
+    let node = Node::start().await;
+    node.write_country("CN", "203.0.113.0/24\n0.0.0.0/1\n");
+    node.write_malicious("drop", "203.0.113.0/24\n");
+    node.reload().await;
+    node.configure(|xdp| {
+        select(&mut xdp.xdp_geoblock_sets, &["CN", "XX"]);
+        select(&mut xdp.xdp_malicious_sets, &["drop"]);
+    });
+    node.sync();
+
+    let status = node.maps.sync_status().expect("recorded");
+    let set = |name: &str| {
+        status
+            .sets
+            .iter()
+            .find(|set| set.name == name)
+            .cloned()
+            .expect("reported")
+    };
+
+    assert_eq!(set("manual").kind, SetKind::Manual);
+    let country = set("CN");
+    assert_eq!((country.prefixes, country.loaded), (2, 0));
+    assert_eq!((country.too_broad, country.shadowed), (1, 1));
+    let malicious = set("drop");
+    assert_eq!((malicious.loaded, malicious.written), (1, 1));
+    assert!(set("XX").missing);
+
+    node.configure(|xdp| {
+        select(&mut xdp.xdp_geoblock_sets, &[]);
+        select(&mut xdp.xdp_malicious_sets, &[]);
+    });
+    node.sync();
 }
 
 #[tokio::test]

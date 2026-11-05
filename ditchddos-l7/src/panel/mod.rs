@@ -3,11 +3,13 @@ mod api;
 pub(crate) mod assets;
 pub(crate) mod auth;
 mod bans;
+mod drops;
 mod notifications;
 pub mod recovery;
 mod stats;
 pub(crate) mod tls;
 pub(crate) mod totp;
+mod xdp;
 
 use crate::bans::ManualBans;
 use crate::cli::OperatingMode;
@@ -119,12 +121,14 @@ pub(crate) struct Panel {
     secure_cookies: bool,
     notifier: Notifier,
     totp: account::TotpState,
+    drops: drops::DropHistory,
 }
 
 pub struct PanelServer {
     addr: SocketAddr,
     shutdown: watch::Sender<bool>,
     task: JoinHandle<()>,
+    sampler: JoinHandle<()>,
     notifier: NotifierService,
     tls: Option<tls::TlsRefresh>,
 }
@@ -183,6 +187,16 @@ impl PanelServer {
         let notifier_service = notifier.spawn();
 
         let context_engine = context.engine.clone();
+        let drops = drops::DropHistory::default();
+        let (shutdown, shutdown_rx) = watch::channel(false);
+        let sampler = drops.spawn(
+            context
+                .local
+                .as_ref()
+                .map(|local| (config.node_id.clone(), Arc::clone(&local.xdp))),
+            context.manager.clone(),
+            shutdown_rx.clone(),
+        );
         let panel = Arc::new(Panel {
             files: SyncedFiles::new(context.layout.clone()),
             stats: Stats::new(context.engine.clone()),
@@ -194,9 +208,9 @@ impl PanelServer {
             secure_cookies: acceptor.is_some(),
             notifier,
             totp: account::TotpState::default(),
+            drops,
         });
 
-        let (shutdown, shutdown_rx) = watch::channel(false);
         let limits = AdminLimits {
             max_connections: MAX_CONNECTIONS,
             keep_alive: true,
@@ -217,6 +231,7 @@ impl PanelServer {
             addr,
             shutdown,
             task,
+            sampler,
             notifier: notifier_service,
             tls: panel_tls.map(|panel_tls| panel_tls.spawn(context_engine)),
         })
@@ -230,6 +245,7 @@ impl PanelServer {
     pub async fn shutdown(self) {
         let _ = self.shutdown.send(true);
         let _ = self.task.await;
+        let _ = self.sampler.await;
         self.notifier.shutdown().await;
         if let Some(tls) = self.tls {
             tls.shutdown().await;

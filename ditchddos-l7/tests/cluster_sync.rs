@@ -314,6 +314,7 @@ fn ban_by_hand(list: &ManualBans, target: &str, scope: BanScope) {
             note: "pushed".to_string(),
             scope,
             created_at: 1,
+            created_by: None,
         });
         Ok::<_, String>(())
     })
@@ -438,6 +439,70 @@ async fn a_worker_keeps_its_identity_and_adopts_the_shared_secret() {
             .expect("json");
     assert_eq!(on_disk.node_id, "edge-1");
     assert_eq!(on_disk.domains.len(), 1);
+}
+
+#[tokio::test]
+async fn a_worker_keeps_the_limits_the_panel_set_for_it_through_later_pushes() {
+    let worker = Worker::start("edge-1").await;
+    let panel = Panel::new(&[&worker]);
+    panel.edit(|config| {
+        config.xdp.limits = Some(ditchddos_l7::config::XdpLimitsConfig {
+            syn_pps: 300,
+            syn_burst: 600,
+            ..Default::default()
+        });
+    });
+    panel.sync().await;
+
+    let override_ = ditchddos_l7::config::XdpLimitsOverride {
+        syn_burst: Some(900),
+        ..Default::default()
+    };
+    let status = panel
+        .manager
+        .set_node_limits(&worker.url, Some(&override_))
+        .await
+        .expect("a configured worker")
+        .expect("accepted");
+    assert_eq!(status.node_id, "edge-1");
+    assert!(status.limits_managed);
+    assert_eq!(status.node_limits.as_ref(), Some(&override_));
+    assert!(!status.status.loaded, "no XDP in this test");
+
+    panel.edit(|config| config.xdp.preset_icmp = false);
+    let statuses = panel.sync().await;
+    assert!(status_of(&statuses, &worker).in_sync, "{statuses:?}");
+
+    let applied = worker.engine.snapshot();
+    assert!(!applied.xdp.preset_icmp);
+    let limits = applied.xdp.effective_limits().expect("limits");
+    assert_eq!((limits.syn_pps, limits.syn_burst), (300, 900));
+
+    let refused = panel
+        .manager
+        .set_node_limits(
+            &worker.url,
+            Some(&ditchddos_l7::config::XdpLimitsOverride {
+                syn_burst: Some(1),
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect("a configured worker");
+    assert!(refused.is_err_and(|err| err.contains("syn_burst")));
+    assert_eq!(
+        panel
+            .manager
+            .set_node_limits("http://elsewhere:1", None)
+            .await,
+        None
+    );
+
+    let drops = panel.manager.xdp_drops().await;
+    assert_eq!(
+        drops[0].result.as_ref().map(|d| d.dropped.is_none()),
+        Ok(true)
+    );
 }
 
 #[tokio::test]
@@ -991,6 +1056,9 @@ async fn every_route_requires_the_exact_key() {
         (Method::GET, "/cluster/v1/xdp/bans"),
         (Method::DELETE, "/cluster/v1/xdp/bans/192.0.2.1"),
         (Method::DELETE, "/cluster/v1/xdp/presets/ratelimit"),
+        (Method::GET, "/cluster/v1/xdp/status"),
+        (Method::GET, "/cluster/v1/xdp/drops"),
+        (Method::PUT, "/cluster/v1/xdp/limits"),
         (Method::GET, "/anything/else"),
     ];
     let shorter = &API_KEY[..API_KEY.len() - 1];

@@ -45,6 +45,11 @@ pub struct BanRequest {
 /// Called on the request path, so implementations must not block.
 pub trait BanSink: Send + Sync + 'static {
     fn ban(&self, request: BanRequest);
+
+    /// Lets the panel name the rule behind a ban, where the sink can remember it.
+    fn ban_for_rule(&self, request: BanRequest, _rule: &str) {
+        self.ban(request);
+    }
 }
 
 /// Bans that L7 must enforce itself where no XDP program drops their packets. Called on the request
@@ -376,11 +381,14 @@ impl WafEngine {
             } => {
                 // Banning a trusted proxy would cut off every client behind it.
                 if ban_secs > 0 && !ctx.client().is_trusted_proxy {
-                    self.ban_sink.ban(BanRequest {
-                        ip: client_ip,
-                        duration: Duration::from_secs(ban_secs),
-                        preset,
-                    });
+                    self.ban_sink.ban_for_rule(
+                        BanRequest {
+                            ip: client_ip,
+                            duration: Duration::from_secs(ban_secs),
+                            preset,
+                        },
+                        &decision.rule_id,
+                    );
                 }
                 Some(rejection_response(status, req, ray_id))
             }
@@ -690,6 +698,7 @@ mod tests {
                     note: String::new(),
                     scope,
                     created_at: 0,
+                    created_by: None,
                 });
                 Ok::<_, String>(())
             })

@@ -13,12 +13,12 @@ use tokio::runtime::Handle;
 
 pub use manager::{SyncReport, XdpManager};
 pub use maps::{
-    BAN_FLAG_STORED, CIDR_ACTION_DROP, CIDR_ACTION_PASS, CIDR_SET_MANAGED, CidrRule,
-    PRESET_ANTI_AMP, PRESET_BYTE_RATE, PRESET_DITCHDDOS, PRESET_FRAGMENT, PRESET_GEOBLOCK,
-    PRESET_ICMP, PRESET_L4_ANOMALY, PRESET_MALICIOUS, PRESET_MANUAL, PRESET_MANUAL_BLOCK,
-    PRESET_NONE, PRESET_QUIC_ANOMALY, PRESET_RATELIMIT, PRESET_SLOTS, PRESET_SYNFLOOD,
-    PRESET_TLS_ANOMALY, STAT_MALFORMED, STAT_NON_IP, STAT_PASSED, STAT_WHITELISTED, XdpError,
-    XdpMaps,
+    BAN_FLAG_L7, BAN_FLAG_STORED, CIDR_ACTION_DROP, CIDR_ACTION_PASS, CIDR_SET_MANAGED, CidrRule,
+    DROP_SLOTS, PASSED_SLOTS, PRESET_ANTI_AMP, PRESET_BYTE_RATE, PRESET_DITCHDDOS, PRESET_FRAGMENT,
+    PRESET_GEOBLOCK, PRESET_ICMP, PRESET_L4_ANOMALY, PRESET_MALICIOUS, PRESET_MANUAL,
+    PRESET_MANUAL_BLOCK, PRESET_NONE, PRESET_QUIC_ANOMALY, PRESET_RATELIMIT, PRESET_SLOTS,
+    PRESET_SYNFLOOD, PRESET_TLS_ANOMALY, STAT_MALFORMED, STAT_NON_IP, STAT_PASSED,
+    STAT_WHITELISTED, XdpError, XdpMaps,
 };
 
 /// A flood from many addresses must not grow this without limit. The eBPF maps are LRU for the same
@@ -26,13 +26,148 @@ pub use maps::{
 const MAX_RECORDED_BANS: usize = 1 << 20;
 const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Who wrote a ban: the panel's manual list, `ditchddos-xdp ban`, or an L7 rule. The rule is known
+/// only to the process that banned, so a ban that outlived it shows as `L7`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BanCreator {
+    Panel,
+    Cli,
+    L7,
+    Rule { rule: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BanRecord {
     pub ip: IpAddr,
     pub preset: BanPreset,
     /// `None` means permanent, as `expires_at_ns == 0` does in the eBPF map.
     pub remaining_secs: Option<u64>,
     pub dropped_packets: u64,
+    /// `None` from a node older than this field.
+    #[serde(default)]
+    pub creator: Option<BanCreator>,
+}
+
+/// `struct xdp_limits` without its spare fields, in the same order.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct XdpLimitValues {
+    pub rate_bytes: u64,
+    pub rate_burst: u64,
+    pub syn_pps: u64,
+    pub syn_burst: u64,
+    pub icmp_pps: u64,
+    pub icmp_burst: u64,
+    pub icmp_errors: u64,
+    pub frag_pps: u64,
+    pub frag_burst: u64,
+    pub amp_ephemeral: u64,
+    pub v4_prefix: u64,
+    pub v6_prefix: u64,
+    pub v6_max_ext: u64,
+}
+
+impl XdpLimitValues {
+    /// `ephemeral_floor` stands in for a configuration that follows `ip_local_port_range`.
+    #[must_use]
+    pub fn from_config(limits: &crate::config::XdpLimitsConfig, ephemeral_floor: u64) -> Self {
+        Self {
+            rate_bytes: limits.rate_bytes,
+            rate_burst: limits.rate_burst,
+            syn_pps: limits.syn_pps,
+            syn_burst: limits.syn_burst,
+            icmp_pps: limits.icmp_pps,
+            icmp_burst: limits.icmp_burst,
+            icmp_errors: u64::from(limits.icmp_errors),
+            frag_pps: limits.frag_pps,
+            frag_burst: limits.frag_burst,
+            amp_ephemeral: limits.amp_ephemeral.unwrap_or(ephemeral_floor),
+            v4_prefix: limits.v4_prefix,
+            v6_prefix: limits.v6_prefix,
+            v6_max_ext: limits.v6_max_ext,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresetCount {
+    pub preset: String,
+    pub packets: u64,
+}
+
+impl PresetCount {
+    #[must_use]
+    pub fn new(preset: &str, packets: u64) -> Self {
+        Self {
+            preset: preset.to_owned(),
+            packets,
+        }
+    }
+}
+
+/// Pairs counters read by [`XdpControl::drops`] with their preset names.
+#[must_use]
+pub fn named_drops(counts: &[u64]) -> Vec<PresetCount> {
+    DROP_SLOTS
+        .iter()
+        .zip(counts)
+        .map(|((_, name), packets)| PresetCount::new(name, *packets))
+        .collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SetKind {
+    Manual,
+    Uptime,
+    Malicious,
+    Geoip,
+}
+
+/// What the last sync did with one set on one node. Counts are prefixes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetSync {
+    pub name: String,
+    pub kind: SetKind,
+    /// `false` keeps every prefix of the set out of the trie.
+    pub preset_enabled: bool,
+    /// Listed in `config.json` but no set of that name is loaded.
+    pub missing: bool,
+    pub prefixes: usize,
+    pub loaded: usize,
+    pub written: usize,
+    /// Held by a set that sorts earlier, which then names the prefix.
+    pub shadowed: usize,
+    pub too_broad: usize,
+    /// Left to an entry the sync does not own, such as a whitelist.
+    pub kept_foreign: usize,
+    /// The trie ran out of room.
+    pub not_loaded: usize,
+    /// The file could not be read, so its loaded prefixes were kept.
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncStatus {
+    pub at: u64,
+    pub sets: Vec<SetSync>,
+    /// Prefixes of deselected sets taken out.
+    pub removed: usize,
+}
+
+/// One node's L3 state for the panel. Counters are since the maps were created.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct XdpStatus {
+    /// `false` under `--no-xdp`, where every other field is empty.
+    pub loaded: bool,
+    pub enforced: bool,
+    pub interfaces: Vec<String>,
+    pub passed: Vec<PresetCount>,
+    pub dropped: Vec<PresetCount>,
+    pub limits: Option<XdpLimitValues>,
+    pub amp_ports: Option<Vec<u16>>,
+    pub sync: Option<SyncStatus>,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,12 +188,16 @@ pub trait XdpControl: Send + Sync + 'static {
     fn bans(&self, limit: usize) -> BanList;
     fn unban(&self, ip: IpAddr) -> bool;
     fn flush_preset(&self, preset: BanPreset) -> u64;
+    fn status(&self) -> XdpStatus;
+    /// Drops by [`DROP_SLOTS`], or `None` without XDP.
+    fn drops(&self) -> Option<Vec<u64>>;
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Ban {
     expires_at: Instant,
     preset: BanPreset,
+    rule: Option<Arc<str>>,
 }
 
 #[derive(Debug)]
@@ -136,8 +275,8 @@ impl BanTable {
     }
 }
 
-impl BanSink for BanTable {
-    fn ban(&self, request: BanRequest) {
+impl BanTable {
+    fn record(&self, request: BanRequest, rule: Option<&str>) {
         let now = Instant::now();
         let entries = &self.inner.entries;
         if entries.len() >= self.inner.capacity && !entries.contains_key(&request.ip) {
@@ -150,8 +289,19 @@ impl BanSink for BanTable {
             Ban {
                 expires_at: now + request.duration,
                 preset: request.preset,
+                rule: rule.map(Arc::from),
             },
         );
+    }
+}
+
+impl BanSink for BanTable {
+    fn ban(&self, request: BanRequest) {
+        self.record(request, None);
+    }
+
+    fn ban_for_rule(&self, request: BanRequest, rule: &str) {
+        self.record(request, Some(rule));
     }
 }
 
@@ -170,6 +320,11 @@ impl XdpControl for BanTable {
                 preset: entry.preset,
                 remaining_secs: Some(entry.expires_at.duration_since(now).as_secs()),
                 dropped_packets: 0,
+                creator: Some(entry.rule.as_ref().map_or(BanCreator::L7, |rule| {
+                    BanCreator::Rule {
+                        rule: rule.to_string(),
+                    }
+                })),
             })
             .collect();
 
@@ -187,6 +342,14 @@ impl XdpControl for BanTable {
             .entries
             .remove(&ip)
             .is_some_and(|(_, ban)| ban.expires_at > now)
+    }
+
+    fn status(&self) -> XdpStatus {
+        XdpStatus::default()
+    }
+
+    fn drops(&self) -> Option<Vec<u64>> {
+        None
     }
 
     fn flush_preset(&self, preset: BanPreset) -> u64 {
@@ -234,6 +397,13 @@ impl BanSink for BanBackend {
             Self::Xdp(maps) => maps.ban(request),
         }
     }
+
+    fn ban_for_rule(&self, request: BanRequest, rule: &str) {
+        match self {
+            Self::Memory(table) => table.ban_for_rule(request, rule),
+            Self::Xdp(maps) => maps.ban_for_rule(request, rule),
+        }
+    }
 }
 
 impl BanLookup for BanBackend {
@@ -263,6 +433,14 @@ impl XdpControl for BanBackend {
 
     fn flush_preset(&self, preset: BanPreset) -> u64 {
         self.control().flush_preset(preset)
+    }
+
+    fn status(&self) -> XdpStatus {
+        self.control().status()
+    }
+
+    fn drops(&self) -> Option<Vec<u64>> {
+        self.control().drops()
     }
 }
 
@@ -315,6 +493,46 @@ mod tests {
         );
         assert_eq!(backend.live_ban(ip("192.0.2.2")), None, "expired");
         assert_eq!(backend.live_ban(ip("192.0.2.3")), None);
+    }
+
+    #[test]
+    fn a_ban_names_the_rule_that_made_it() {
+        let table = BanTable::default();
+        table.ban_for_rule(
+            BanRequest {
+                ip: ip("192.0.2.1"),
+                duration: Duration::from_secs(60),
+                preset: BanPreset::DitchDdos,
+            },
+            "geoip:XX",
+        );
+        ban(&table, "192.0.2.2", 60, BanPreset::DitchDdos);
+
+        let list = table.bans(10);
+        let creator = |raw: &str| {
+            list.bans
+                .iter()
+                .find(|ban| ban.ip == ip(raw))
+                .and_then(|ban| ban.creator.clone())
+        };
+
+        assert_eq!(
+            creator("192.0.2.1"),
+            Some(BanCreator::Rule {
+                rule: "geoip:XX".to_string()
+            })
+        );
+        assert_eq!(creator("192.0.2.2"), Some(BanCreator::L7));
+    }
+
+    #[test]
+    fn a_record_from_an_older_node_has_no_creator() {
+        let record: BanRecord = serde_json::from_str(
+            r#"{ "ip": "192.0.2.1", "preset": "manual", "remaining_secs": null, "dropped_packets": 0 }"#,
+        )
+        .expect("record");
+
+        assert_eq!(record.creator, None);
     }
 
     #[test]
@@ -409,6 +627,7 @@ mod tests {
             Ban {
                 expires_at: Instant::now(),
                 preset: BanPreset::DitchDdos,
+                rule: None,
             },
         );
 

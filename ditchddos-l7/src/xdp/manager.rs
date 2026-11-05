@@ -2,6 +2,7 @@ use super::maps::{
     CidrRule, PRESET_GEOBLOCK, PRESET_MALICIOUS, PRESET_MANUAL_BLOCK, PRESET_NONE, XdpError,
     XdpMaps,
 };
+use super::{SetKind, SetSync, SyncStatus, XdpLimitValues};
 use crate::bans::{BanTarget, ManualBans, is_too_broad};
 use crate::challenge::unix_now;
 use crate::config::{ConfigEngine, DitchConfig, MonitorVerifyMode, XdpConfig};
@@ -15,11 +16,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tracing::{error, info, warn};
 
-/// Expires manual subnets, which the trie keeps forever, and puts back manual bans the LRU map
-/// evicted or a CLI `unban` lifted.
+/// Expires manual subnets, which the trie keeps forever, puts back manual bans the LRU map evicted
+/// or a CLI `unban` lifted, and limits a CLI `limit` changed under a configuration that sets them.
 const MANUAL_CHECK_INTERVAL: Duration = Duration::from_secs(30);
+const EPHEMERAL_RANGE: &str = "/proc/sys/net/ipv4/ip_local_port_range";
+const DEFAULT_EPHEMERAL_FLOOR: u64 = 32_768;
 
 type Entry = (IpNetwork, CidrRule);
+/// An entry and the index of the list it came from.
+type Sourced = (IpNetwork, CidrRule, usize);
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SyncReport {
@@ -115,6 +120,9 @@ impl XdpManager {
 
     fn sync_and_log(&self) -> Result<(), XdpError> {
         let started = Instant::now();
+        if let Err(err) = self.sync_limits() {
+            error!(%err, "Failed to write the XDP limits");
+        }
         let stored = self.sync_stored_bans()?;
         if stored.written > 0 || stored.removed > 0 {
             info!(?stored, "Synced the manual bans of this node");
@@ -168,6 +176,25 @@ impl XdpManager {
         Ok(Some(report))
     }
 
+    /// Rewrites only what differs, so a CLI change is undone at the next check only where the
+    /// configuration decides that field.
+    pub fn sync_limits(&self) -> Result<(), XdpError> {
+        let Some(limits) = self.engine.load().xdp.effective_limits() else {
+            return Ok(());
+        };
+        let values = XdpLimitValues::from_config(&limits, ephemeral_port_floor());
+        let rewritten = self.maps.write_limits(&values)?;
+        let ports = self.maps.write_amp_ports(&limits.amp_ports)?;
+        if rewritten || ports > 0 {
+            info!(
+                limits = rewritten,
+                amp_ports = ports,
+                "Wrote the XDP limits from the configuration"
+            );
+        }
+        Ok(())
+    }
+
     /// Writes every manual address ban this node enforces, and removes the flagged ones the list
     /// dropped. The removal walks the whole map, so it runs only when the list changed.
     pub fn sync_stored_bans(&self) -> Result<SyncReport, XdpError> {
@@ -212,12 +239,16 @@ impl XdpManager {
             managed_set_id(PRESET_MANUAL_BLOCK, "manual"),
         );
         let mut lists = vec![(manual_rule, manual_subnets.to_vec())];
-        for set in selected_sets(config, monitors, sets) {
+        let mut reports = vec![SetSync::new("manual", SetKind::Manual, true)];
+        let (selected, idle) = selected_sets(config, monitors, sets);
+        for set in selected {
+            let mut report = SetSync::new(&set.name, set.kind, true);
             match read_networks(&set.path) {
                 Ok(networks) => lists.push((set.rule, networks)),
                 // The same as a failed reload: a list that cannot be read must not lift its blocks.
                 Err(err) => {
                     warn!(%err, set = set.name, "Keeping the loaded prefixes of an unreadable set");
+                    report.error = Some(err.to_string());
                     let kept = actual
                         .iter()
                         .filter(|(_, rule)| *rule == set.rule)
@@ -225,38 +256,76 @@ impl XdpManager {
                     lists.push((set.rule, kept.collect()));
                 }
             }
+            reports.push(report);
+        }
+        for (report, (_, networks)) in reports.iter_mut().zip(&lists) {
+            report.prefixes = networks.len();
         }
 
-        let (desired, too_broad) = merge_sets(lists);
-        let plan = plan_changes(&actual, &desired);
+        let merged = merge_sets(lists);
+        for (report, (too_broad, shadowed)) in reports
+            .iter_mut()
+            .zip(merged.too_broad.iter().zip(&merged.shadowed))
+        {
+            report.too_broad = *too_broad;
+            report.shadowed = *shadowed;
+        }
+        let plan = plan_changes(&actual, &merged.desired);
+        for (_, _, list) in &merged.desired {
+            reports[*list].loaded += 1;
+        }
+        for list in &plan.kept_foreign {
+            reports[*list].kept_foreign += 1;
+            reports[*list].loaded -= 1;
+        }
         let mut report = SyncReport {
-            kept_foreign: plan.kept_foreign,
-            too_broad,
+            kept_foreign: plan.kept_foreign.len(),
+            too_broad: merged.too_broad.iter().sum(),
             ..SyncReport::default()
         };
-        self.apply(plan, &mut report)?;
+        self.apply(plan, &mut report, &mut reports)?;
+
+        reports.extend(idle);
+        self.maps.record_sync(SyncStatus {
+            at: unix_now(),
+            sets: reports,
+            removed: report.removed,
+        });
         Ok(report)
     }
 
     /// Writes come first, so that replacing a list never leaves a gap in it.
-    fn apply(&self, plan: Plan, report: &mut SyncReport) -> Result<(), XdpError> {
-        let mut pending = self.write_until_full(&plan.write, report)?;
+    fn apply(
+        &self,
+        plan: Plan,
+        report: &mut SyncReport,
+        sets: &mut [SetSync],
+    ) -> Result<(), XdpError> {
+        let mut pending = self.write_until_full(&plan.write, report, sets)?;
         for network in plan.remove {
             report.removed += usize::from(self.maps.remove_network(network)?);
         }
-        pending = self.write_until_full(pending, report)?;
+        pending = self.write_until_full(pending, report, sets)?;
         report.not_loaded = pending.len();
+        for (_, _, list) in pending {
+            sets[*list].not_loaded += 1;
+            sets[*list].loaded -= 1;
+        }
         Ok(())
     }
 
     fn write_until_full<'a>(
         &self,
-        entries: &'a [Entry],
+        entries: &'a [Sourced],
         report: &mut SyncReport,
-    ) -> Result<&'a [Entry], XdpError> {
-        for (index, (network, rule)) in entries.iter().enumerate() {
+        sets: &mut [SetSync],
+    ) -> Result<&'a [Sourced], XdpError> {
+        for (index, (network, rule, list)) in entries.iter().enumerate() {
             match self.maps.insert_network(*network, *rule) {
-                Ok(()) => report.written += 1,
+                Ok(()) => {
+                    report.written += 1;
+                    sets[*list].written += 1;
+                }
                 Err(XdpError::Map(err)) if err.raw_os_error() == Some(libc::ENOSPC) => {
                     return Ok(&entries[index..]);
                 }
@@ -267,10 +336,39 @@ impl XdpManager {
     }
 }
 
+impl SetSync {
+    fn new(name: &str, kind: SetKind, preset_enabled: bool) -> Self {
+        Self {
+            name: name.to_owned(),
+            kind,
+            preset_enabled,
+            missing: false,
+            prefixes: 0,
+            loaded: 0,
+            written: 0,
+            shadowed: 0,
+            too_broad: 0,
+            kept_foreign: 0,
+            not_loaded: 0,
+            error: None,
+        }
+    }
+}
+
+/// The floor of the range this host picks ephemeral ports from, as `ditchddos-xdp attach` reads it.
+fn ephemeral_port_floor() -> u64 {
+    std::fs::read_to_string(EPHEMERAL_RANGE)
+        .ok()
+        .and_then(|range| range.split_whitespace().next()?.parse().ok())
+        .filter(|floor| *floor > 0)
+        .unwrap_or(DEFAULT_EPHEMERAL_FLOOR)
+}
+
 struct SelectedSet {
     name: String,
     path: PathBuf,
     rule: CidrRule,
+    kind: SetKind,
 }
 
 /// Stable across restarts and across other sets coming and going, which spares rewriting a list when
@@ -297,8 +395,13 @@ fn monitors_pass_by_address(config: &DitchConfig) -> bool {
 }
 
 /// Monitors sort first, so that a prefix they share with a blocklist stays reachable, and malicious
-/// sets come next, so that they name a prefix they share with a country.
-fn selected_sets(config: &XdpConfig, monitors: bool, sets: &IpSetSnapshot) -> Vec<SelectedSet> {
+/// sets come next, so that they name a prefix they share with a country. Also returns, for the
+/// report, the listed sets that are missing or whose preset is off.
+fn selected_sets(
+    config: &XdpConfig,
+    monitors: bool,
+    sets: &IpSetSnapshot,
+) -> (Vec<SelectedSet>, Vec<SetSync>) {
     let mut selected: Vec<SelectedSet> = sets
         .sets()
         .iter()
@@ -307,28 +410,28 @@ fn selected_sets(config: &XdpConfig, monitors: bool, sets: &IpSetSnapshot) -> Ve
             name: set.name.clone(),
             path: set.path.clone(),
             rule: CidrRule::pass(managed_set_id(PRESET_NONE, &set.name)),
+            kind: SetKind::Uptime,
         })
         .collect();
     selected.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut idle = Vec::new();
 
-    for (enabled, names, category, preset) in [
+    for (enabled, names, category, preset, kind) in [
         (
             config.preset_malicious,
             &config.xdp_malicious_sets,
             IpSetCategory::Malicious,
             PRESET_MALICIOUS,
+            SetKind::Malicious,
         ),
         (
             config.preset_geoblock,
             &config.xdp_geoblock_sets,
             IpSetCategory::GeoIp,
             PRESET_GEOBLOCK,
+            SetKind::Geoip,
         ),
     ] {
-        if !enabled {
-            continue;
-        }
-
         let first = selected.len();
         for name in names {
             let wanted = strip_cidr_suffix(name);
@@ -337,43 +440,79 @@ fn selected_sets(config: &XdpConfig, monitors: bool, sets: &IpSetSnapshot) -> Ve
                 .iter()
                 .find(|set| set.category == category && set.name.eq_ignore_ascii_case(wanted));
             match set {
-                Some(set) => selected.push(SelectedSet {
+                Some(set) if enabled => selected.push(SelectedSet {
                     name: set.name.clone(),
                     path: set.path.clone(),
                     rule: CidrRule::drop(preset, managed_set_id(preset, &set.name)),
+                    kind,
                 }),
-                None => warn!(set = name, "No IP set with this name is loaded for XDP"),
+                Some(set) => idle.push(SetSync::new(&set.name, kind, false)),
+                None => {
+                    if enabled {
+                        warn!(set = name, "No IP set with this name is loaded for XDP");
+                    }
+                    let mut missing = SetSync::new(wanted, kind, enabled);
+                    missing.missing = true;
+                    idle.push(missing);
+                }
             }
         }
         selected[first..].sort_by(|a, b| a.name.cmp(&b.name));
     }
-    selected
+    (selected, idle)
 }
 
-/// One entry per prefix, from the first list that holds it.
-fn merge_sets(lists: Vec<(CidrRule, Vec<IpNetwork>)>) -> (Vec<Entry>, usize) {
-    let mut merged: Vec<Entry> = lists
-        .into_iter()
-        .flat_map(|(rule, networks)| networks.into_iter().map(move |network| (network, rule)))
-        .collect();
-    merged.sort_by_key(|(network, _)| *network);
-    merged.dedup_by_key(|(network, _)| *network);
+#[derive(Debug, Default)]
+struct Merged {
+    desired: Vec<Sourced>,
+    too_broad: Vec<usize>,
+    shadowed: Vec<usize>,
+}
 
-    let total = merged.len();
-    merged.retain(|(network, _)| !is_too_broad(network));
-    let too_broad = total - merged.len();
-    (merged, too_broad)
+/// One entry per prefix, from the first list that holds it. Counts are per list.
+fn merge_sets(lists: Vec<(CidrRule, Vec<IpNetwork>)>) -> Merged {
+    let mut merged = Merged {
+        too_broad: vec![0; lists.len()],
+        shadowed: vec![0; lists.len()],
+        ..Merged::default()
+    };
+    let mut all: Vec<Sourced> = lists
+        .into_iter()
+        .enumerate()
+        .flat_map(|(list, (rule, networks))| {
+            networks
+                .into_iter()
+                .map(move |network| (network, rule, list))
+        })
+        .collect();
+    all.sort_by_key(|(network, _, list)| (*network, *list));
+
+    let mut previous = None;
+    for entry @ (network, _, list) in all {
+        if previous == Some(network) {
+            merged.shadowed[list] += 1;
+            continue;
+        }
+        previous = Some(network);
+        if is_too_broad(&network) {
+            merged.too_broad[list] += 1;
+        } else {
+            merged.desired.push(entry);
+        }
+    }
+    merged
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Plan {
-    write: Vec<Entry>,
+    write: Vec<Sourced>,
     remove: Vec<IpNetwork>,
-    kept_foreign: usize,
+    /// The lists of the desired entries left to a foreign one.
+    kept_foreign: Vec<usize>,
 }
 
 /// Both slices are sorted, with one entry per prefix.
-fn plan_changes(actual: &[Entry], desired: &[Entry]) -> Plan {
+fn plan_changes(actual: &[Entry], desired: &[Sourced]) -> Plan {
     let mut plan = Plan::default();
     let (mut actual, mut desired) = (actual.iter().peekable(), desired.iter().peekable());
 
@@ -397,7 +536,7 @@ fn plan_changes(actual: &[Entry], desired: &[Entry]) -> Plan {
             Ordering::Equal => {
                 if let (Some(have), Some(want)) = (actual.next(), desired.next()) {
                     if !have.1.is_managed() {
-                        plan.kept_foreign += 1;
+                        plan.kept_foreign.push(want.2);
                     } else if have.1 != want.1 {
                         plan.write.push(*want);
                     }
@@ -431,28 +570,38 @@ mod tests {
         entries
     }
 
+    fn from_list(entries: &[(&str, CidrRule)], list: usize) -> Vec<Sourced> {
+        sorted(entries)
+            .into_iter()
+            .map(|(network, rule)| (network, rule, list))
+            .collect()
+    }
+
     #[test]
     fn nothing_changes_when_the_trie_already_matches() {
-        let same = sorted(&[("192.0.2.0/24", GEO), ("2001:db8::/32", BAD)]);
+        let same = [("192.0.2.0/24", GEO), ("2001:db8::/32", BAD)];
 
-        assert_eq!(plan_changes(&same, &same), Plan::default());
+        assert_eq!(
+            plan_changes(&sorted(&same), &from_list(&same, 0)),
+            Plan::default()
+        );
     }
 
     #[test]
     fn missing_prefixes_are_written_and_deselected_ones_removed() {
         let actual = sorted(&[("192.0.2.0/24", GEO), ("198.51.100.0/24", GEO)]);
-        let desired = sorted(&[("192.0.2.0/24", GEO), ("203.0.113.0/24", BAD)]);
+        let desired = from_list(&[("192.0.2.0/24", GEO), ("203.0.113.0/24", BAD)], 0);
 
         let plan = plan_changes(&actual, &desired);
 
-        assert_eq!(plan.write, sorted(&[("203.0.113.0/24", BAD)]));
+        assert_eq!(plan.write, from_list(&[("203.0.113.0/24", BAD)], 0));
         assert_eq!(plan.remove, [network("198.51.100.0/24")]);
     }
 
     #[test]
     fn a_prefix_moves_to_the_set_that_still_holds_it() {
         let actual = sorted(&[("192.0.2.0/24", GEO)]);
-        let desired = sorted(&[("192.0.2.0/24", OTHER_GEO)]);
+        let desired = from_list(&[("192.0.2.0/24", OTHER_GEO)], 1);
 
         let plan = plan_changes(&actual, &desired);
 
@@ -467,22 +616,48 @@ mod tests {
             ("192.0.2.0/24", OPERATOR_DROP),
             ("198.51.100.0/24", WHITELIST),
         ]);
-        let desired = sorted(&[("10.0.0.0/8", BAD)]);
+        let desired = from_list(&[("10.0.0.0/8", BAD)], 2);
 
         let plan = plan_changes(&actual, &desired);
 
         assert!(plan.write.is_empty());
         assert!(plan.remove.is_empty());
-        assert_eq!(plan.kept_foreign, 1);
+        assert_eq!(
+            plan.kept_foreign,
+            [2],
+            "counted against the list that wanted it"
+        );
     }
 
     #[test]
     fn a_prefix_in_two_lists_goes_to_the_first() {
         let shared = network("192.0.2.0/24");
 
-        let (merged, _) = merge_sets(vec![(BAD, vec![shared]), (GEO, vec![shared])]);
+        let merged = merge_sets(vec![(BAD, vec![shared]), (GEO, vec![shared])]);
 
-        assert_eq!(merged, [(shared, BAD)]);
+        assert_eq!(merged.desired, [(shared, BAD, 0)]);
+        assert_eq!(merged.shadowed, [0, 1], "the later list lost it");
+    }
+
+    #[test]
+    fn a_list_earlier_in_order_wins_however_the_networks_sort() {
+        let lists = vec![
+            (BAD, vec![network("203.0.113.0/24")]),
+            (
+                GEO,
+                vec![network("192.0.2.0/24"), network("203.0.113.0/24")],
+            ),
+        ];
+
+        let merged = merge_sets(lists);
+
+        assert_eq!(
+            merged.desired,
+            [
+                (network("192.0.2.0/24"), GEO, 1),
+                (network("203.0.113.0/24"), BAD, 0)
+            ]
+        );
     }
 
     #[test]
@@ -494,20 +669,20 @@ mod tests {
                 .to_vec(),
         )];
 
-        let (merged, too_broad) = merge_sets(lists);
+        let merged = merge_sets(lists);
 
-        assert!(merged.is_empty());
-        assert_eq!(too_broad, 5);
+        assert!(merged.desired.is_empty());
+        assert_eq!(merged.too_broad, [5]);
     }
 
     #[test]
     fn the_broadest_real_allocations_are_accepted() {
         let lists = vec![(BAD, ["1.0.0.0/8", "2a00::/12"].map(network).to_vec())];
 
-        let (merged, too_broad) = merge_sets(lists);
+        let merged = merge_sets(lists);
 
-        assert_eq!(merged.len(), 2);
-        assert_eq!(too_broad, 0);
+        assert_eq!(merged.desired.len(), 2);
+        assert_eq!(merged.too_broad, [0]);
     }
 
     #[test]
@@ -566,7 +741,8 @@ mod tests {
             ..XdpConfig::default()
         };
 
-        let selected = selected_sets(&xdp, true, &sets);
+        let (selected, idle) = selected_sets(&xdp, true, &sets);
+        assert!(idle.is_empty());
         let rules: Vec<_> = selected.iter().map(|set| set.rule).collect();
         assert_eq!(rules.len(), 2);
         assert_eq!(rules[0].action, CIDR_ACTION_PASS);
@@ -577,11 +753,47 @@ mod tests {
             .iter()
             .map(|set| (set.rule, vec![network("192.0.2.0/24")]))
             .collect();
-        assert_eq!(merge_sets(lists).0, [(network("192.0.2.0/24"), rules[0])]);
+        assert_eq!(
+            merge_sets(lists).desired,
+            [(network("192.0.2.0/24"), rules[0], 0)]
+        );
 
-        let without_monitors = selected_sets(&xdp, false, &sets);
+        let (without_monitors, _) = selected_sets(&xdp, false, &sets);
         assert_eq!(without_monitors.len(), 1);
         assert_eq!(without_monitors[0].rule.preset_id, PRESET_GEOBLOCK);
+    }
+
+    #[tokio::test]
+    async fn listed_sets_that_cannot_load_are_reported_and_stay_out() {
+        let base = tempfile::TempDir::new().expect("tempdir");
+        let layout = crate::layout::DirectoryLayout::new(base.path());
+        layout.ensure_directories().expect("dirs");
+        std::fs::write(layout.ipsets_geoip_dir().join("XX.cidr"), "192.0.2.0/24\n")
+            .expect("write set");
+        std::fs::write(
+            layout.ipsets_malicious_dir().join("bad.cidr"),
+            "198.51.100.0/24\n",
+        )
+        .expect("write set");
+        let sets = IpSetManager::load_from_layout(&layout)
+            .await
+            .expect("sets")
+            .snapshot();
+        let xdp = XdpConfig {
+            preset_geoblock: false,
+            xdp_geoblock_sets: vec!["XX".to_string()],
+            xdp_malicious_sets: vec!["bad".to_string(), "gone".to_string()],
+            ..XdpConfig::default()
+        };
+
+        let (selected, idle) = selected_sets(&xdp, false, &sets);
+
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].name, "bad");
+        let off = idle.iter().find(|set| set.name == "XX").expect("XX");
+        assert!(!off.preset_enabled && !off.missing);
+        let gone = idle.iter().find(|set| set.name == "gone").expect("gone");
+        assert!(gone.preset_enabled && gone.missing);
     }
 
     #[test]

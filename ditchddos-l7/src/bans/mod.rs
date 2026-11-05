@@ -183,6 +183,9 @@ pub struct ManualBan {
     #[serde(default)]
     pub scope: BanScope,
     pub created_at: u64,
+    /// The panel user who added it. Older files leave it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<String>,
 }
 
 impl ManualBan {
@@ -480,6 +483,7 @@ mod tests {
             note: String::new(),
             scope,
             created_at: NOW - 10,
+            created_by: None,
         }
     }
 

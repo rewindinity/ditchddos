@@ -5,12 +5,7 @@ use crate::panel::single_cert_acceptor;
 use crate::server::admin::{AdminLimits, ApiResponse, run_admin_listener};
 use crate::tls::{CertRegistry, CertSource};
 use crate::waf::BanLookup;
-use crate::xdp::{
-    BanBackend, PRESET_ANTI_AMP, PRESET_BYTE_RATE, PRESET_DITCHDDOS, PRESET_FRAGMENT,
-    PRESET_GEOBLOCK, PRESET_ICMP, PRESET_L4_ANOMALY, PRESET_MALICIOUS, PRESET_MANUAL,
-    PRESET_MANUAL_BLOCK, PRESET_QUIC_ANOMALY, PRESET_RATELIMIT, PRESET_SYNFLOOD,
-    PRESET_TLS_ANOMALY, STAT_MALFORMED, STAT_NON_IP, STAT_PASSED, STAT_WHITELISTED,
-};
+use crate::xdp::{BanBackend, DROP_SLOTS as XDP_DROP_SLOTS, PASSED_SLOTS as XDP_PASSED_SLOTS};
 use bytes::Bytes;
 use http::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue, WWW_AUTHENTICATE};
 use http::{Method, Request, Response, StatusCode};
@@ -29,30 +24,6 @@ use tracing::{info, warn};
 const MAX_CONNECTIONS: usize = 16;
 const METRICS_PATH: &str = "/metrics";
 const TEXT_FORMAT: &str = "text/plain; version=0.0.4; charset=utf-8";
-
-/// Names match `ditchddos-xdp status`.
-const XDP_PASSED_SLOTS: [(u32, &str); 3] = [
-    (STAT_PASSED, "passed"),
-    (STAT_WHITELISTED, "whitelisted"),
-    (STAT_NON_IP, "non_ip"),
-];
-pub(crate) const XDP_DROP_SLOTS: [(u8, &str); 15] = [
-    (STAT_MALFORMED as u8, "malformed"),
-    (PRESET_DITCHDDOS, "ditchddos"),
-    (PRESET_RATELIMIT, "ratelimit"),
-    (PRESET_MANUAL, "manual"),
-    (PRESET_GEOBLOCK, "geoblock"),
-    (PRESET_MALICIOUS, "malicious"),
-    (PRESET_ANTI_AMP, "anti_amp"),
-    (PRESET_TLS_ANOMALY, "tls_anomaly"),
-    (PRESET_QUIC_ANOMALY, "quic_anomaly"),
-    (PRESET_SYNFLOOD, "synflood"),
-    (PRESET_ICMP, "icmp"),
-    (PRESET_FRAGMENT, "fragment"),
-    (PRESET_L4_ANOMALY, "l4_anomaly"),
-    (PRESET_BYTE_RATE, "byte_rate"),
-    (PRESET_MANUAL_BLOCK, "manual_block"),
-];
 
 #[derive(Debug, Error)]
 pub enum MetricsError {

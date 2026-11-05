@@ -1,6 +1,7 @@
 import { api } from "../api.js";
 import { clear, el } from "../dom.js";
 import { count } from "../format.js";
+import { PRESET_SWITCHES } from "../presets.js";
 import {
   button,
   confirmDialog,
@@ -53,7 +54,13 @@ function uploadSection(refresh) {
         return;
       }
       const sets = await api.uploadIpSet(draft.category, draft.file.name, draft.file, draft.xdp);
-      toast(`Uploaded ${draft.file.name}`);
+      const uploaded = sets.find((set) => set.category === draft.category && set.file === draft.file.name);
+      if (draft.xdp && uploaded?.preset_enabled === false) {
+        const preset = PRESET_SWITCHES[draft.category][1];
+        toast(`Uploaded ${draft.file.name}. It goes to XDP once ${preset} is on under L3/L4 firewall`, "warn");
+      } else {
+        toast(`Uploaded ${draft.file.name}`);
+      }
       picker.value = "";
       draft.file = null;
       refresh(sets);
@@ -91,7 +98,12 @@ export async function render(root) {
                         : toggle(set.xdp, async (enabled) => {
                             try {
                               draw(await api.setIpSetXdp(set.category, set.file, enabled));
-                              toast(enabled ? `${set.name} goes to XDP` : `${set.name} stays at L7`);
+                              const preset = PRESET_SWITCHES[set.category]?.[1];
+                              if (enabled && set.preset_enabled === false) {
+                                toast(`${set.name} goes to XDP once ${preset} is on under L3/L4 firewall`, "warn");
+                              } else {
+                                toast(enabled ? `${set.name} goes to XDP` : `${set.name} stays at L7`);
+                              }
                             } catch (err) {
                               toast(err.message, "bad");
                             }

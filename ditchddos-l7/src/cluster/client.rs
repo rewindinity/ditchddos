@@ -1,6 +1,8 @@
 use super::ClusterError;
 use super::tls::client_config;
-use super::wire::{API_PREFIX, ConfigReply, FileDigest, FlushReply, NodeState, UnbanReply};
+use super::wire::{
+    API_PREFIX, ConfigReply, FileDigest, FlushReply, NodeState, UnbanReply, XdpDrops, XdpNodeStatus,
+};
 use crate::config::DitchConfig;
 use crate::server::admin::ErrorReply;
 use crate::tls::RenewalStatus;
@@ -294,6 +296,28 @@ impl ClusterClient {
         node: &NodeAddress,
     ) -> Result<crate::notify::NodeReport, ClusterError> {
         self.json(node, Method::GET, "report", Bytes::new(), REPORT_TIMEOUT)
+            .await
+    }
+
+    pub(super) async fn xdp_status(
+        &self,
+        node: &NodeAddress,
+    ) -> Result<XdpNodeStatus, ClusterError> {
+        self.json(node, Method::GET, "xdp/status", Bytes::new(), QUERY_TIMEOUT)
+            .await
+    }
+
+    pub(super) async fn xdp_drops(&self, node: &NodeAddress) -> Result<XdpDrops, ClusterError> {
+        self.json(node, Method::GET, "xdp/drops", Bytes::new(), REPORT_TIMEOUT)
+            .await
+    }
+
+    pub(super) async fn put_node_limits(
+        &self,
+        node: &NodeAddress,
+        limits: Bytes,
+    ) -> Result<XdpNodeStatus, ClusterError> {
+        self.json(node, Method::PUT, "xdp/limits", limits, QUERY_TIMEOUT)
             .await
     }
 

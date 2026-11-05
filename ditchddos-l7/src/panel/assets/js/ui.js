@@ -7,11 +7,11 @@ export function toast(message, kind = "good") {
   toastRegion ??= document.body.appendChild(
     el("div.toasts", { role: "status", "aria-live": "polite" }),
   );
-  const names = { good: "bx-check", bad: "bx-error" };
+  const names = { good: "bx-check", warn: "bx-error", bad: "bx-error" };
   const note = el(`div.toast.toast-${kind}`, icon(names[kind]), el("span", message));
   toastRegion.append(note);
   while (toastRegion.childElementCount > MAX_TOASTS) toastRegion.firstElementChild.remove();
-  setTimeout(() => note.remove(), kind === "bad" ? 8000 : 3500);
+  setTimeout(() => note.remove(), kind === "good" ? 3500 : 8000);
 }
 
 export function failure(err) {

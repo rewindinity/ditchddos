@@ -2,6 +2,7 @@ use crate::cli::OperatingMode;
 use crate::cluster::check_cluster_config;
 use crate::config::{
     DitchConfig, MAX_RENEW_BEFORE_DAYS, PanelTlsConfig, TlsCertConfig, normalize_domain,
+    validate_limits,
 };
 use crate::edge::Edge;
 use crate::layout::DirectoryLayout;
@@ -19,6 +20,7 @@ pub fn validate_config(config: &DitchConfig) -> Result<(), String> {
     WafEngine::validate(config).map_err(|err| err.to_string())?;
     Edge::validate(config).map_err(|err| err.to_string())?;
     check_renewal_windows(config)?;
+    check_xdp_limits(config)?;
     crate::config::validate_notifications(&config.notifications)?;
     check_panel(config)?;
 
@@ -53,6 +55,18 @@ pub fn validate_config(config: &DitchConfig) -> Result<(), String> {
         if let Some(url) = url.filter(|url| !url.trim().is_empty()) {
             PostgresUrl::parse(url).map_err(|err| format!("{name}: {err}"))?;
         }
+    }
+    Ok(())
+}
+
+fn check_xdp_limits(config: &DitchConfig) -> Result<(), String> {
+    if let Some(limits) = &config.xdp.limits {
+        validate_limits(limits, "xdp.limits")?;
+    }
+    if config.xdp.node_limits.is_some()
+        && let Some(limits) = config.xdp.effective_limits()
+    {
+        validate_limits(&limits, "xdp.node_limits")?;
     }
     Ok(())
 }

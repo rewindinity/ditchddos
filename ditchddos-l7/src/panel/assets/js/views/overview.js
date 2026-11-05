@@ -61,7 +61,6 @@ export function render(root) {
   let timer = null;
   let latest = null;
   let stale = false;
-  const packetSamples = [];
 
   const statsNote = el("div");
   const lead = el("p.flow-lead");
@@ -71,6 +70,7 @@ export function render(root) {
   const l7Legend = el("div");
   const l7Table = el("div");
   const l3 = el("div.chart");
+  const l3Table = el("div");
   const services = el("dl.services");
   const nodes = el("div");
 
@@ -88,7 +88,7 @@ export function render(root) {
     el(
       "div.charts",
       el("section", el("h2", "Requests per second"), l7Legend, l7, l7Table),
-      el("section", el("h2", "Packets dropped per second at L3"), l3),
+      el("section", el("h2", "Packets dropped per second at L3"), l3, l3Table),
     ),
     el(
       "div.overview-status",
@@ -127,8 +127,8 @@ export function render(root) {
         ],
         summary.total,
       );
-      const packets = data.xdp.enforced
-        ? `, plus ${count(data.xdp.dropped_packets)} packets dropped by XDP`
+      const packets = data.xdp.drops.packets > 0
+        ? `, plus ${count(data.xdp.drops.packets)} packets dropped by XDP`
         : "";
       flowFoot.textContent = `${bytes(summary.bytes)} transferred${packets}.`;
     }
@@ -146,20 +146,16 @@ export function render(root) {
   }
 
   function drawPackets(data) {
-    if (data.xdp.enforced && packetSamples.length > 1) {
-      const rates = packetSamples.slice(1).map((sample, index) => {
-        const previous = packetSamples[index];
-        const elapsed = Math.max(sample.t - previous.t, 1);
-        return Math.max(0, (sample.total - previous.total) / elapsed);
-      });
-      drawLines(l3, {
-        times: packetSamples.slice(1).map((sample) => sample.t),
-        series: [{ name: "Dropped packets", color: ACTION_COLORS.fulldrop, values: rates }],
-        unit: "packets per second",
-      });
+    const drops = data.xdp.drops;
+    if (drops.times.length > 1 && (data.xdp.enforced || drops.packets > 0)) {
+      const series = [{ name: "Dropped packets", color: ACTION_COLORS.fulldrop, values: drops.total }];
+      drawLines(l3, { times: drops.times, series, unit: "packets per second" });
+      l3Table.replaceChildren(seriesTable(drops.times, series, "packets/s"));
     } else if (data.xdp.enforced) {
-      l3.replaceChildren(empty("Collecting", "Rates appear after the next two samples."));
+      l3.replaceChildren(empty("Collecting", "The panel samples every node every 10 seconds; rates appear after two samples."));
+      l3Table.replaceChildren();
     } else {
+      l3Table.replaceChildren();
       l3.replaceChildren(
         empty(
           "Nothing is dropping packets at L3",
@@ -222,8 +218,6 @@ export function render(root) {
     try {
       latest = await api.overview(hours);
       if (stale) return;
-      packetSamples.push({ t: Date.now() / 1000, total: latest.xdp.dropped_packets });
-      if (packetSamples.length > 90) packetSamples.shift();
       drawStatsNote(latest.telemetry);
       drawTraffic();
       drawStatus(latest);

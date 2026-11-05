@@ -140,11 +140,14 @@ impl ConnectionLimiter {
             entry.refused = 0;
             drop(entry);
             warn!(%ip, refused = threshold, "Banning an address for a connection flood");
-            self.bans.ban(BanRequest {
-                ip,
-                duration: Duration::from_secs(flood.ban_secs),
-                preset: BanPreset::RateLimit,
-            });
+            self.bans.ban_for_rule(
+                BanRequest {
+                    ip,
+                    duration: Duration::from_secs(flood.ban_secs),
+                    preset: BanPreset::RateLimit,
+                },
+                "connection-flood",
+            );
         }
         Err(Refusal::PerIp)
     }

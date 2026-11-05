@@ -353,8 +353,44 @@ input[type="file"]::file-selector-button {
   justify-items: stretch;
 }
 
-.section-body > .button {
+.section-body > .button,
+.section-body > .segmented {
   justify-self: start;
+}
+
+.limit-body,
+.limit-fields {
+  display: grid;
+  gap: 20px;
+  min-width: 0;
+}
+
+.limit-group {
+  display: grid;
+  gap: 10px;
+}
+
+.limit-group h3,
+.limit-body > h3 {
+  margin: 0;
+  font-size: 1rem;
+}
+
+.limit-group > .hint {
+  margin-top: -6px;
+}
+
+.row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  justify-content: flex-end;
+}
+
+.row-actions .button,
+.nowrap,
+.table td.mono {
+  white-space: nowrap;
 }
 
 .toggle {
@@ -498,6 +534,7 @@ input[type="file"]::file-selector-button {
 .table-frame {
   position: relative;
   overflow-x: auto;
+  scrollbar-color: var(--line) transparent;
 }
 
 .table {
@@ -672,6 +709,10 @@ input[type="file"]::file-selector-button {
 
 .toast-bad .bx {
   color: var(--bad);
+}
+
+.toast-warn .bx {
+  color: var(--warn);
 }
 
 @keyframes toast-in {
