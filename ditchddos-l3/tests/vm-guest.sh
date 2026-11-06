@@ -681,6 +681,46 @@ JSON
 	peer_xdp off
 }
 
+scenario_xdp_only_feed() {
+	xdp attach -B -o "$OBJECT" v0 >/dev/null
+	mkdir -p /tmp/l7x/site /tmp/l7x/ipsets/malicious
+	echo hello >/tmp/l7x/site/index.html
+	echo 10.99.0.2/32 >/tmp/l7x/ipsets/malicious/wide.cidr
+	cat >/tmp/l7x/config.json <<JSON
+{
+  "listeners": { "http_bind": "0.0.0.0:8080", "https_bind": "127.0.0.1:8443" },
+  "cluster": { "api_key": "$API_KEY" },
+  "xdp": { "preset_malicious": true, "xdp_malicious_sets": ["wide"] },
+  "feeds": { "sources": [{
+    "name": "wide", "category": "malicious", "url": "https://127.0.0.1:1/wide.txt",
+    "schedule": "manual", "layers": ["xdp"]
+  }] },
+  "domains": [{
+    "domain": "e2e.test",
+    "mode": { "type": "static", "root_dir": "/tmp/l7x/site" },
+    "optimization": { "cache_enabled": false },
+    "waf": { "malicious_ipset_action": "drop", "anti_bot": { "cli_tools_action": "pass" } }
+  }]
+}
+JSON
+	NO_COLOR=1 RUST_LOG=warn,ditchddos_l7=info "$BIN/ditchddos" --waf-only --base-dir /tmp/l7x \
+		>/tmp/l7x/log 2>&1 &
+	node=$!
+	eventually api_answers
+	check "XDP drops a client an XDP-only feed lists" eventually unreachable
+	check "L7 then leaves that set to XDP" \
+		eventually output_has 'left=\["wide"\] loaded_again=\[\]' cat /tmp/l7x/log
+	xdp detach
+	check "L7 loads it again once XDP stops enforcing" \
+		eventually output_has 'loaded_again=\["wide"\]' cat /tmp/l7x/log
+	check "and blocks the listed client itself" eventually status_is 403 /
+	xdp attach -B -o "$OBJECT" v0 >/dev/null
+	check "attaching hands the set back to XDP" eventually unreachable
+	check "and L7 leaves it again" \
+		eventually eval '[ "$(grep -c "left=\[\"wide\"\] loaded_again=\[\]" /tmp/l7x/log)" -ge 2 ]'
+	stop_l7
+}
+
 setup_network
 scenario_datapath
 scenario_standalone
@@ -692,6 +732,7 @@ scenario_set_sync
 scenario_presets_from_l7
 scenario_manual_bans
 scenario_l7_synproxy_and_quic
+scenario_xdp_only_feed
 
 echo "failures: $failures"
 [ "$failures" -eq 0 ]

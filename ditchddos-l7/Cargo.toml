@@ -34,6 +34,7 @@ base64 = "0.22"
 bytes = "1.10"
 clap = { version = "4.5", features = ["derive", "env"] }
 dashmap = "6"
+flate2 = "1.1"
 futures-util = "0.3"
 h3 = "0.0.8"
 h3-quinn = "0.0.10"

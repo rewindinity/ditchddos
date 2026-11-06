@@ -411,6 +411,33 @@ impl ClusterClient {
             .await
     }
 
+    pub(super) async fn countries(
+        &self,
+        node: &NodeAddress,
+    ) -> Result<crate::feeds::CountriesReport, ClusterError> {
+        self.json(node, Method::GET, "countries", Bytes::new(), QUERY_TIMEOUT)
+            .await
+    }
+
+    pub(super) async fn update_countries(
+        &self,
+        node: &NodeAddress,
+        codes: Bytes,
+    ) -> Result<crate::feeds::CountriesReport, ClusterError> {
+        self.json(node, Method::POST, "countries/update", codes, QUERY_TIMEOUT)
+            .await
+    }
+
+    pub(super) async fn apply_held_country(
+        &self,
+        node: &NodeAddress,
+        iso: &str,
+    ) -> Result<crate::feeds::RunRecord, ClusterError> {
+        let path = format!("countries/{iso}/apply-held");
+        self.json(node, Method::POST, &path, Bytes::new(), UPLOAD_TIMEOUT)
+            .await
+    }
+
     pub(super) async fn renew_certificate(
         &self,
         node: &NodeAddress,

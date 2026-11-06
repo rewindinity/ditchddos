@@ -74,6 +74,20 @@ fn redact_with(value: &mut Value, marker: &dyn Fn(&Value) -> String) {
     {
         redact_at(domain, &["challenge", "turnstile_secret_key"], marker);
     }
+    for source in value
+        .pointer_mut("/feeds/sources")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        let database = matches!(
+            source.get("format").and_then(Value::as_str),
+            Some("csv" | "archive")
+        );
+        if database {
+            redact_at(source, &["url"], marker);
+        }
+    }
 }
 
 fn is_redacted(value: Option<&str>) -> bool {
@@ -129,6 +143,16 @@ pub(super) fn restore(imported: &mut DitchConfig, current: &DitchConfig) {
                 .unwrap_or_default();
         }
     }
+    for source in &mut imported.feeds.sources {
+        if is_redacted(source.url.as_deref()) {
+            source.url = current
+                .feeds
+                .sources
+                .iter()
+                .find(|old| old.name == source.name)
+                .and_then(|old| old.url.clone());
+        }
+    }
     for domain in &mut imported.domains {
         let secret = &mut domain.challenge.turnstile_secret_key;
         if is_redacted(secret.as_deref()) {
@@ -163,6 +187,13 @@ mod tests {
             domains: Vec::new(),
             mention_role_id: None,
         }];
+        config.feeds.sources = vec![
+            serde_json::from_value(serde_json::json!({
+                "name": "dbip", "category": "geoip", "format": "csv",
+                "url": "https://download.example/db.csv.gz?license_key=vendor-key",
+            }))
+            .expect("feed"),
+        ];
         config.domains = vec![
             serde_json::from_value(serde_json::json!({
                 "domain": "a.example",
@@ -190,6 +221,7 @@ mod tests {
             "webhooks/1/secret",
             "turnstile-secret",
             "ssssssss",
+            "vendor-key",
         ] {
             assert!(!text.contains(secret), "{secret} leaked");
         }

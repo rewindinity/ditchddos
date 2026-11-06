@@ -1,5 +1,6 @@
 mod manager;
 mod maps;
+mod offload;
 pub mod quic;
 mod synproxy;
 mod sys;
@@ -22,6 +23,7 @@ pub use maps::{
     PRESET_SYNFLOOD, PRESET_SYNPROXY, PRESET_TLS_ANOMALY, PROXY_MAPS, QuicCell, STAT_MALFORMED,
     STAT_NON_IP, STAT_PASSED, STAT_WHITELISTED, SynProxyCell, XdpError, XdpMaps,
 };
+pub use offload::{spawn_offload, xdp_only_sets};
 pub use synproxy::{AutoSwitch, SynProxyController, listener_ports};
 
 /// Cells of `xdp_synproxy_stats`.

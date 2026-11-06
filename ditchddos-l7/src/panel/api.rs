@@ -30,6 +30,7 @@ use percent_encoding::percent_decode_str;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -122,6 +123,20 @@ struct IpSetView {
     preset_enabled: Option<bool>,
     /// The feed that writes this file, which refuses uploads and deletes while it does.
     feed: Option<String>,
+    /// `false` while L7 leaves the set to XDP.
+    in_l7: bool,
+    /// What the last change of a feed-written set did.
+    feed_state: Option<FeedFigures>,
+}
+
+#[derive(Debug, Serialize)]
+struct FeedFigures {
+    entries: u64,
+    removed: crate::feeds::Removed,
+    last_change: Option<u64>,
+    last_change_entries: i64,
+    last_success: Option<u64>,
+    xdp_only: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -630,6 +645,33 @@ impl Panel {
                 reply(self.feed_history(name, req.uri()).await)
             }
 
+            (&Method::GET, ["countries"]) => reply(Ok::<_, Refusal>(self.countries_view().await)),
+            (&Method::POST, ["countries", "update"]) => {
+                let body = match read_body(req.into_body(), MAX_JSON_BYTES).await {
+                    Ok(body) => body,
+                    Err(refused) => return reply(Err::<(), _>(refused)),
+                };
+                let update = if body.is_empty() {
+                    Ok(super::feeds::CountriesUpdate::default())
+                } else {
+                    serde_json::from_slice(&body).map_err(Refusal::bad_request)
+                };
+                match update {
+                    Ok(update) => reply(self.update_countries(update).await),
+                    Err(refused) => reply(Err::<(), _>(refused)),
+                }
+            }
+            (&Method::POST, ["countries", "import"]) => {
+                let uri = req.uri().clone();
+                match read_body(req.into_body(), super::backup::MAX_IMPORT_BYTES).await {
+                    Ok(body) => reply(self.import_countries(&uri, body.to_vec()).await),
+                    Err(refused) => reply(Err::<(), _>(refused)),
+                }
+            }
+            (&Method::POST, ["countries", iso, "apply-held"]) => {
+                reply(self.apply_held_country(iso).await)
+            }
+            (&Method::GET, ["countries", iso, "history"]) => reply(self.country_history(iso)),
             (&Method::GET, ["ipsets"]) => reply(Ok(self.ip_sets())),
             (&Method::PUT, ["ipsets", category, file]) => {
                 reply(self.upload_ip_set(category, file, req).await)
@@ -1226,6 +1268,18 @@ impl Panel {
     fn ip_sets(&self) -> Vec<IpSetView> {
         let config = self.context.engine.load();
         let snapshot = self.context.ip_sets.load();
+        let mut figures = HashMap::new();
+        if let Some(feeds) = &self.context.feeds {
+            for feed in feeds.report().feeds {
+                figures.insert(feed.file.to_ascii_lowercase(), (feed.state, feed.xdp_only));
+            }
+            for country in feeds.countries_report().countries {
+                figures.insert(
+                    format!("geoip/{}.cidr", country.iso.to_ascii_lowercase()),
+                    (country.state, false),
+                );
+            }
+        }
         snapshot
             .sets()
             .iter()
@@ -1251,16 +1305,42 @@ impl Panel {
                     .file_name()
                     .map(|name| name.to_string_lossy().into_owned())
                     .unwrap_or_default();
+                let feed = crate::feeds::owner_of(&config.feeds, category, &file);
+                let feed_state = feed
+                    .as_ref()
+                    .and(figures.get(&format!("{}/{file}", category.as_str()).to_ascii_lowercase()))
+                    .filter(|(state, _)| state.digest.is_some() || state.last_change.is_some())
+                    .map(|(state, xdp_only)| FeedFigures {
+                        entries: state.entries,
+                        removed: state.removed,
+                        last_change: state.last_change,
+                        last_change_entries: state.last_change_entries,
+                        last_success: state.last_success,
+                        xdp_only: *xdp_only,
+                    });
+                let (ipv4_prefixes, ipv6_prefixes) = match (&feed_state, set.in_l7) {
+                    (Some(_), false) => figures
+                        .get(&format!("{}/{file}", category.as_str()).to_ascii_lowercase())
+                        .map_or((0, 0), |(state, _)| {
+                            (
+                                usize::try_from(state.prefixes_v4).unwrap_or(usize::MAX),
+                                usize::try_from(state.prefixes_v6).unwrap_or(usize::MAX),
+                            )
+                        }),
+                    _ => (set.ipv4_prefixes, set.ipv6_prefixes),
+                };
                 IpSetView {
                     category,
                     name: set.name.clone(),
-                    feed: crate::feeds::owner_of(&config.feeds, category, &file),
+                    feed,
                     file,
-                    ipv4_prefixes: set.ipv4_prefixes,
-                    ipv6_prefixes: set.ipv6_prefixes,
+                    ipv4_prefixes,
+                    ipv6_prefixes,
                     invalid_lines: set.invalid_lines,
                     xdp,
                     preset_enabled,
+                    in_l7: set.in_l7,
+                    feed_state,
                 }
             })
             .collect()
@@ -1296,6 +1376,16 @@ impl Panel {
         req: Request<Incoming>,
     ) -> Result<Vec<IpSetView>, Refusal> {
         let kind = parse_ipset_kind(category)?;
+        let renamed;
+        let file = match file.rsplit_once('.') {
+            Some((stem, extension))
+                if kind == FileKind::Geoip && extension.eq_ignore_ascii_case("txt") =>
+            {
+                renamed = format!("{stem}.cidr");
+                renamed.as_str()
+            }
+            _ => file,
+        };
         self.refuse_feed_file(kind, file)?;
         if !kind.accepts_name(file) {
             return Err(Refusal::unprocessable(
@@ -1336,6 +1426,12 @@ impl Panel {
 
     fn refuse_feed_file(&self, kind: FileKind, file: &str) -> Result<(), Refusal> {
         match crate::feeds::owner_of(&self.context.engine.load().feeds, kind, file) {
+            Some(job) if job == crate::feeds::COUNTRIES_JOB => Err(Refusal::new(
+                StatusCode::CONFLICT,
+                format!(
+                    "{file} is filled from RIPEstat; set its provider to upload under feeds.countries first"
+                ),
+            )),
             Some(feed) => Err(Refusal::new(
                 StatusCode::CONFLICT,
                 format!("{file} is written by the feed {feed}; remove the feed first"),

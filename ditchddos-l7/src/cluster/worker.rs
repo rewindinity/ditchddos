@@ -303,6 +303,15 @@ impl ApiState {
                 reply(self.apply_held_feed(name).await)
             }
             (&Method::GET, ["feeds", name, "history"]) => reply(self.feed_history(name)),
+            (&Method::GET, ["countries"]) => {
+                reply(self.feeds().map(crate::feeds::Feeds::countries_report))
+            }
+            (&Method::POST, ["countries", "update"]) => {
+                reply(self.update_countries(req.into_body()).await)
+            }
+            (&Method::POST, ["countries", iso, "apply-held"]) => {
+                reply(self.apply_held_country(iso).await)
+            }
             (&Method::POST, ["certificates", domain, "renew"]) => {
                 reply(self.renew_certificate(domain).await)
             }
@@ -553,6 +562,30 @@ impl ApiState {
     async fn apply_held_feed(&self, name: &str) -> Result<crate::feeds::RunRecord, Refusal> {
         self.feeds()?
             .apply_held(name)
+            .await
+            .map_err(|err| Refusal::new(StatusCode::CONFLICT, err))
+    }
+
+    async fn update_countries(
+        &self,
+        body: Incoming,
+    ) -> Result<crate::feeds::CountriesReport, Refusal> {
+        let bytes = read_body(body, 64 * 1024).await?;
+        let codes: Vec<String> = if bytes.is_empty() {
+            Vec::new()
+        } else {
+            serde_json::from_slice(&bytes).map_err(Refusal::bad_request)?
+        };
+        let feeds = self.feeds()?;
+        feeds
+            .start_countries((!codes.is_empty()).then_some(codes))
+            .map_err(|err| Refusal::new(StatusCode::CONFLICT, err))?;
+        Ok(feeds.countries_report())
+    }
+
+    async fn apply_held_country(&self, iso: &str) -> Result<crate::feeds::RunRecord, Refusal> {
+        self.feeds()?
+            .apply_held_country(iso)
             .await
             .map_err(|err| Refusal::new(StatusCode::CONFLICT, err))
     }

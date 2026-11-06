@@ -8,6 +8,10 @@ pub const HISTORY_KEPT: usize = 20;
 #[serde(default)]
 pub struct FeedStates {
     pub sources: BTreeMap<String, SourceState>,
+    /// Per ISO code, whoever fills the set.
+    pub countries: BTreeMap<String, SourceState>,
+    /// The RIPEstat job as a whole: its schedule, retries and run history.
+    pub countries_job: SourceState,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,6 +32,10 @@ pub struct SourceState {
     pub last_attempt: Option<u64>,
     pub last_success: Option<u64>,
     pub last_change: Option<u64>,
+    /// How many entries the last change added, or took away when negative.
+    pub last_change_entries: i64,
+    /// What the guards took out of the list in force.
+    pub removed: Removed,
     pub last_error: Option<String>,
     pub consecutive_failures: u32,
     pub retry_step: u8,
@@ -58,6 +66,7 @@ pub struct HeldResult {
     pub digest: String,
     pub etag: Option<String>,
     pub last_modified: Option<String>,
+    pub removed: Removed,
     pub reason: String,
 }
 
@@ -68,6 +77,7 @@ pub enum Trigger {
     Retry,
     Manual,
     ApplyHeld,
+    Upload,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

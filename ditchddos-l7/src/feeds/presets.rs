@@ -1,6 +1,9 @@
 use super::schedule::{MIN_INTERVAL_SECS, Schedule};
 use crate::cluster::FileKind;
-use crate::config::{FeedCategory, FeedFormat, FeedSchedule, FeedSourceConfig, FeedsConfig};
+use crate::config::{
+    CsvLayout, CsvOptions, FeedCategory, FeedFormat, FeedLayer, FeedSchedule, FeedSourceConfig,
+    FeedsConfig,
+};
 use std::collections::HashSet;
 
 const DEFAULT_MAX_BYTES: u64 = 16 * 1024 * 1024;
@@ -24,7 +27,7 @@ pub struct Preset {
 
 /// Monitor lists matter most for the shrink guard: a truncated one would let a geoblock or a bad
 /// network list drop the monitors, and the site would look down to the people watching it.
-pub const PRESETS: [Preset; 3] = [
+pub const PRESETS: [Preset; 4] = [
     // 103 lines of `wkN-M.hetrixtools.com <IPv4>` on 2026-11-05, with ETag and Last-Modified.
     Preset {
         name: "hetrixtools",
@@ -60,6 +63,18 @@ pub const PRESETS: [Preset; 3] = [
         max_shrink_milli: 500,
         max_bytes: 1024 * 1024,
     },
+    // 67.1 MB, 4,666,927 lines, 2,956 of them IPv6, with an ETag, on 2026-11-06. Already
+    // aggregated: the guards leave about as many prefixes as it lists.
+    Preset {
+        name: "bitwire_inbound",
+        url: "https://raw.githubusercontent.com/bitwire-it/ipblocklist/refs/heads/main/inbound.txt",
+        category: FeedCategory::Malicious,
+        format: FeedFormat::Plain,
+        every: "6h",
+        min_entries: 100_000,
+        max_shrink_milli: 500,
+        max_bytes: 128 * 1024 * 1024,
+    },
 ];
 
 #[must_use]
@@ -84,9 +99,26 @@ pub struct ResolvedSource {
     pub min_prefix_v6: u8,
     pub min_entries: u64,
     pub max_shrink_milli: u32,
+    pub xdp_only: bool,
+    pub csv: CsvOptions,
 }
 
 impl ResolvedSource {
+    /// A vendor download URL carries its licence key, so it is never shown, logged or written.
+    #[must_use]
+    pub const fn secret_url(&self) -> bool {
+        self.format.is_country_database()
+    }
+
+    #[must_use]
+    pub fn shown_url(&self) -> String {
+        if self.secret_url() {
+            redacted_url(&self.url)
+        } else {
+            self.url.clone()
+        }
+    }
+
     #[must_use]
     pub fn file_name(&self) -> String {
         format!("{}.cidr", self.name)
@@ -196,6 +228,40 @@ pub fn resolve(source: &FeedSourceConfig) -> Result<ResolvedSource, String> {
         return Err(context("`max_shrink_ratio` is at most 1".to_string()));
     }
 
+    if let Some(layers) = &source.layers {
+        if !layers.contains(&FeedLayer::Xdp) {
+            return Err(context(
+                "`layers` must include \"xdp\"; leave it out to load the list everywhere"
+                    .to_string(),
+            ));
+        }
+        if !category.drops() && !layers.contains(&FeedLayer::L7) {
+            return Err(context(
+                "only malicious and geoip lists can be XDP-only".to_string(),
+            ));
+        }
+    }
+    if format.is_country_database() && category != FeedCategory::Geoip {
+        return Err(context(format!(
+            "the {} format fills country sets, so its category is geoip",
+            if format == FeedFormat::Csv {
+                "csv"
+            } else {
+                "archive"
+            }
+        )));
+    }
+    if format.is_country_database() && source.xdp_only() {
+        return Err(context("a country database cannot be XDP-only".to_string()));
+    }
+    let csv = source.csv.unwrap_or_default();
+    if source.csv.is_some() && format != FeedFormat::Csv {
+        return Err(context("`csv` applies to the csv format only".to_string()));
+    }
+    if format == FeedFormat::Csv {
+        check_csv(&csv).map_err(context)?;
+    }
+
     Ok(ResolvedSource {
         name: name.clone(),
         preset: preset.map(|preset| preset.name),
@@ -214,7 +280,40 @@ pub fn resolve(source: &FeedSourceConfig) -> Result<ResolvedSource, String> {
             .unwrap_or(1)
             .max(1),
         max_shrink_milli,
+        xdp_only: source.xdp_only(),
+        csv,
     })
+}
+
+pub fn check_csv(csv: &CsvOptions) -> Result<(), String> {
+    let columns = [csv.network, csv.start, csv.end, csv.country];
+    if csv.layout != CsvLayout::Custom {
+        return match columns.iter().any(Option::is_some) || csv.header {
+            true => Err("columns and `header` apply to the custom layout only".to_string()),
+            false => Ok(()),
+        };
+    }
+    if columns.iter().flatten().any(|column| *column == 0) {
+        return Err("CSV columns count from 1".to_string());
+    }
+    match (csv.network, csv.start, csv.end, csv.country) {
+        (_, _, _, None) => Err("a custom CSV layout needs a `country` column".to_string()),
+        (Some(_), None, None, Some(_)) | (None, Some(_), Some(_), Some(_)) => Ok(()),
+        _ => Err("a custom CSV layout names `network`, or `start` and `end`".to_string()),
+    }
+}
+
+/// Scheme and host only.
+#[must_use]
+pub fn redacted_url(url: &str) -> String {
+    match super::fetch::FeedUrl::parse(url) {
+        Ok(parsed) => format!(
+            "{}://{}/…",
+            if parsed.https { "https" } else { "http" },
+            parsed.host
+        ),
+        Err(_) => "<redacted>".to_string(),
+    }
 }
 
 /// Every source resolves, and no two write the same file.
@@ -225,6 +324,12 @@ pub fn validate_feeds(config: &FeedsConfig) -> Result<(), String> {
     let mut names = HashSet::new();
     for source in &config.sources {
         resolve(source)?;
+        if source.name.eq_ignore_ascii_case(super::countries::JOB) {
+            return Err(format!(
+                "feeds.sources: `{}` names the country job; choose another name",
+                source.name
+            ));
+        }
         if !names.insert(source.name.to_ascii_lowercase()) {
             return Err(format!(
                 "feeds.sources names `{}` twice; names ignore case",
@@ -232,7 +337,7 @@ pub fn validate_feeds(config: &FeedsConfig) -> Result<(), String> {
             ));
         }
     }
-    Ok(())
+    super::countries::resolve_countries(config).map(drop)
 }
 
 /// The sources that resolve, in configuration order. A configuration that passed

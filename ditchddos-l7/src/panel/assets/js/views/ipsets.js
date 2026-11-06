@@ -1,6 +1,6 @@
 import { api } from "../api.js";
 import { clear, el } from "../dom.js";
-import { count } from "../format.js";
+import { ago, count } from "../format.js";
 import { PRESET_SWITCHES } from "../presets.js";
 import {
   button,
@@ -23,11 +23,37 @@ const CATEGORIES = [
   ["proxies", "Trusted proxies", "Load balancers and CDNs that listeners.trusted_proxies may name."],
 ];
 
+function feedDetails(set) {
+  const figures = set.feed_state;
+  if (!figures) return null;
+  const { bogons, protected: kept, too_broad: broad } = figures.removed;
+  const parts = [`${count(figures.entries)} entries`];
+  parts.push(bogons + kept + broad === 0
+    ? "guards removed nothing"
+    : `guards removed ${count(bogons)} non-global, ${count(kept)} protected, ${count(broad)} too broad`);
+  if (figures.last_change) {
+    const delta = figures.last_change_entries;
+    parts.push(`${delta >= 0 ? "+" : "−"}${count(Math.abs(delta))} ${ago(figures.last_change)}`);
+  }
+  return el("div.hint", parts.join(" · "));
+}
+
+function setName(set) {
+  if (!set.feed) return el("strong", set.name);
+  return el(
+    "div",
+    el("strong", set.name),
+    el("span.hint", set.feed === "countries" ? " from RIPEstat" : ` from feed ${set.feed}`),
+    !set.in_l7 && el("span.hint", " · XDP only while XDP enforces it"),
+    feedDetails(set),
+  );
+}
+
 function uploadSection(refresh) {
   const draft = { category: "geoip", file: null, xdp: false };
   const picker = el("input", {
     type: "file",
-    accept: ".cidr",
+    accept: ".cidr,.txt",
     onchange: (event) => {
       [draft.file] = event.target.files;
     },
@@ -36,7 +62,7 @@ function uploadSection(refresh) {
 
   return section(
     "Upload a list",
-    "One IP or subnet per line. Lines starting with # or ; are ignored. Uploading a name that exists replaces it.",
+    "One IP, subnet or range (a.b.c.d-e.f.g.h) per line. Lines starting with # or ; are ignored. Uploading a name that exists replaces it.",
     el(
       "div.field-grid",
       field("File", picker),
@@ -50,7 +76,7 @@ function uploadSection(refresh) {
     xdpToggle,
     button("Upload list", async () => {
       if (!draft.file) {
-        toast("Choose a .cidr file first.", "bad");
+        toast("Choose a .cidr or .txt file first.", "bad");
         return;
       }
       const sets = await api.uploadIpSet(draft.category, draft.file.name, draft.file, draft.xdp);
@@ -83,12 +109,7 @@ export async function render(root) {
             ? empty(`No ${label.toLowerCase()} loaded`)
             : table(
                 [
-                  {
-                    title: "Set",
-                    cell: (set) => (set.feed
-                      ? [el("strong", set.name), el("span.hint", ` from feed ${set.feed}`)]
-                      : el("strong", set.name)),
-                  },
+                  { title: "Set", cell: setName },
                   { title: "IPv4 subnets", cell: (set) => count(set.ipv4_prefixes) },
                   { title: "IPv6 subnets", cell: (set) => count(set.ipv6_prefixes) },
                   {

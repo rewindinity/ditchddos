@@ -22,6 +22,8 @@ pub struct IpSetInfo {
     pub ipv4_prefixes: usize,
     pub ipv6_prefixes: usize,
     pub invalid_lines: usize,
+    /// `false` for a set left to XDP: it is listed, but never matches at L7.
+    pub in_l7: bool,
 }
 
 #[derive(Debug)]
@@ -256,6 +258,7 @@ mod tests {
                 ipv4_prefixes: 0,
                 ipv6_prefixes: 0,
                 invalid_lines: 0,
+                in_l7: true,
             },
             networks: entries
                 .iter()
@@ -598,6 +601,7 @@ mod tests {
                         ipv4_prefixes: 0,
                         ipv6_prefixes: 0,
                         invalid_lines: 0,
+                        in_l7: true,
                     },
                     networks: networks.clone(),
                 })

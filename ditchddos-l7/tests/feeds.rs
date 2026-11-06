@@ -2,7 +2,7 @@ use bytes::Bytes;
 use ditchddos_l7::OperatingMode;
 use ditchddos_l7::config::{ConfigEngine, DitchConfig, FeedsConfig};
 use ditchddos_l7::config_check::validate_config;
-use ditchddos_l7::feeds::{Feeds, Fetcher, Outcome, RunRecord};
+use ditchddos_l7::feeds::{Feeds, Fetcher, ImportRequest, Outcome, Pacing, RunRecord, Trigger};
 use ditchddos_l7::ipset::IpSetManager;
 use ditchddos_l7::layout::DirectoryLayout;
 use ditchddos_l7::tls::ring_crypto_provider;
@@ -122,9 +122,18 @@ impl ListServer {
             .expect("seen")
             .iter()
             .rev()
-            .find(|(seen, _)| seen == path)
+            .find(|(seen, _)| seen == path || seen.starts_with(&format!("{path}?")))
             .map(|(_, headers)| headers.clone())
             .expect("requested")
+    }
+
+    fn requests(&self, full: &str) -> usize {
+        self.seen
+            .lock()
+            .expect("seen")
+            .iter()
+            .filter(|(seen, _)| seen == full)
+            .count()
     }
 }
 
@@ -134,10 +143,18 @@ fn answer(
     req: &Request<Incoming>,
 ) -> Response<Full<Bytes>> {
     let path = req.uri().path().to_owned();
+    let full = req
+        .uri()
+        .path_and_query()
+        .map_or_else(|| path.clone(), |full| full.as_str().to_owned());
     seen.lock()
         .expect("seen")
-        .push((path.clone(), req.headers().clone()));
-    let Some(route) = routes.lock().expect("routes").get(&path).cloned() else {
+        .push((full.clone(), req.headers().clone()));
+    let route = {
+        let routes = routes.lock().expect("routes");
+        routes.get(&full).or_else(|| routes.get(&path)).cloned()
+    };
+    let Some(route) = route else {
         return Response::builder()
             .status(StatusCode::NOT_FOUND)
             .body(Full::default())
@@ -208,6 +225,20 @@ impl Node {
         fetcher: Option<Fetcher>,
         seed: impl FnOnce(&DirectoryLayout),
     ) -> Self {
+        Self::start_full(feeds, mode, fetcher, seed, None).await
+    }
+
+    async fn start_ripe(feeds: Value, ripe: &ListServer) -> Self {
+        Self::start_full(feeds, OperatingMode::All, None, |_| {}, Some(ripe.url(""))).await
+    }
+
+    async fn start_full(
+        feeds: Value,
+        mode: OperatingMode,
+        fetcher: Option<Fetcher>,
+        seed: impl FnOnce(&DirectoryLayout),
+        ripe: Option<String>,
+    ) -> Self {
         let tmp = TempDir::new().expect("tempdir");
         let layout = DirectoryLayout::new(tmp.path());
         layout.ensure_directories().expect("directories");
@@ -231,6 +262,10 @@ impl Node {
             fetcher,
             Duration::ZERO,
         );
+        let feeds = match ripe {
+            Some(base) => feeds.with_ripe(&base, FAST_RIPE),
+            None => feeds,
+        };
         Self {
             _tmp: tmp,
             layout,
@@ -262,7 +297,21 @@ impl Node {
         let found = snapshot.lookup(ip);
         (found.is_uptime_monitor(), found.is_malicious())
     }
+
+    fn country(&self, raw: &str) -> Option<String> {
+        let ip: IpAddr = raw.parse().expect("ip");
+        self.ip_sets.load().lookup(ip).country().map(str::to_owned)
+    }
+
+    fn has_country_file(&self, iso: &str) -> bool {
+        self.file("geoip", iso).is_file()
+    }
 }
+
+const FAST_RIPE: Pacing = Pacing {
+    gap: Duration::from_millis(40),
+    backoff: [Duration::from_millis(5); 3],
+};
 
 fn source(name: &str, category: &str, url: String, extra: Value) -> Value {
     let mut source = json!({
@@ -837,4 +886,615 @@ async fn the_control_socket_runs_every_feed_and_reports_each() {
     .expect("reply");
     assert!(matches!(renew, ControlReply::Failed { .. }));
     control.shutdown().await;
+}
+
+fn ripe_path(iso: &str) -> String {
+    format!("/data/country-resource-list/data.json?resource={iso}&sourceapp=ditchddos")
+}
+
+fn ripe_answer(ipv4: &[&str], ipv6: &[&str]) -> Route {
+    Route::list(
+        &json!({
+            "status": "ok",
+            "messages": [],
+            "data": { "query_time": "2026-11-04T00:00:00", "resources": { "asn": [], "ipv4": ipv4, "ipv6": ipv6 } },
+        })
+        .to_string(),
+        None,
+    )
+}
+
+#[tokio::test]
+async fn country_sets_come_from_ripestat_one_country_at_a_time() {
+    let ripe = ListServer::start(None).await;
+    ripe.serve(
+        &ripe_path("PL"),
+        ripe_answer(
+            &["45.10.0.0/16", "46.174.211.0-46.174.215.255", "10.0.0.0/8"],
+            &["2a01:110::/32"],
+        ),
+    );
+    ripe.serve(&ripe_path("DE"), ripe_answer(&["45.20.0.0/16"], &[]));
+    ripe.serve(
+        &ripe_path("CN"),
+        Route::list(
+            r#"{"status":"error","messages":[["error","boom"]],"data":{}}"#,
+            None,
+        ),
+    );
+    let node = Node::start_ripe(
+        json!({ "countries": {
+            "codes": ["pl", "DE", "CN", "LI", "PL"],
+            "overrides": { "LI": "upload" },
+            "schedule": "manual",
+        } }),
+        &ripe,
+    )
+    .await;
+
+    let started = std::time::Instant::now();
+    let run = node
+        .feeds
+        .update_countries(None, Trigger::Manual)
+        .await
+        .expect("job");
+    assert_eq!(run.outcome, Outcome::Failed, "one country failed");
+    let error = run.error.expect("reason");
+    assert!(
+        error.contains("CN: RIPEstat answered status `error`: error: boom"),
+        "{error}"
+    );
+    assert_eq!(ripe.requests(&ripe_path("CN")), 4, "three retries");
+    assert_eq!(
+        ripe.requests(&ripe_path("LI")),
+        0,
+        "uploaded countries are left alone"
+    );
+    assert!(
+        started.elapsed() >= FAST_RIPE.gap * 5,
+        "requests are paced: {:?}",
+        started.elapsed()
+    );
+    let request = ripe.last_request("/data/country-resource-list/data.json");
+    assert_eq!(request["accept"], "application/json");
+    assert_eq!(
+        request["user-agent"],
+        concat!("ditchddos/", env!("CARGO_PKG_VERSION"))
+    );
+
+    let poland = node.read("geoip", "PL");
+    assert!(
+        poland.contains("country set `PL` from RIPEstat"),
+        "{poland}"
+    );
+    assert!(
+        poland.contains("resource=PL&sourceapp=ditchddos"),
+        "{poland}"
+    );
+    assert!(
+        poland.contains("46.174.211.0/24\n46.174.212.0/22\n"),
+        "dashed ranges become prefixes: {poland}"
+    );
+    assert!(!poland.contains("10.0.0.0/8"), "bogons go");
+    assert_eq!(node.country("46.174.212.9").as_deref(), Some("PL"));
+    assert_eq!(node.country("2a01:110::1").as_deref(), Some("PL"));
+    assert_eq!(node.country("45.20.1.1").as_deref(), Some("DE"));
+    assert!(!node.has_country_file("CN"));
+
+    let report = node.feeds.countries_report();
+    let view = |iso: &str| {
+        report
+            .countries
+            .iter()
+            .find(|country| country.iso == iso)
+            .cloned()
+            .expect("listed")
+    };
+    assert_eq!(view("PL").provider.as_deref(), Some("ripe"));
+    assert_eq!(view("PL").state.entries, 4);
+    assert_eq!(view("PL").state.removed.bogons, 1);
+    assert_eq!(view("LI").provider.as_deref(), Some("upload"));
+    assert!(view("CN").state.last_error.is_some());
+    let progress = report.progress.expect("progress");
+    assert_eq!((progress.done, progress.total), (3, 3));
+    assert!(progress.finished_at.is_some());
+    assert_eq!(
+        node.feeds.history("countries").expect("job history").len(),
+        1
+    );
+
+    let config = node.engine.snapshot();
+    assert_eq!(
+        ditchddos_l7::feeds::owner_of(
+            &config.feeds,
+            ditchddos_l7::cluster::FileKind::Geoip,
+            "pl.cidr"
+        )
+        .as_deref(),
+        Some("countries")
+    );
+    assert_eq!(
+        ditchddos_l7::feeds::owner_of(
+            &config.feeds,
+            ditchddos_l7::cluster::FileKind::Geoip,
+            "LI.cidr"
+        ),
+        None
+    );
+    let err = node
+        .feeds
+        .update_countries(Some(vec!["li".into()]), Trigger::Manual)
+        .await
+        .expect_err("not from RIPEstat");
+    assert!(err.contains("LI is filled by upload"), "{err}");
+
+    ripe.serve(&ripe_path("CN"), ripe_answer(&["45.30.0.0/16"], &[]));
+    let generation = node.ip_sets.load().generation();
+    let retry = node
+        .feeds
+        .update_countries(None, Trigger::Retry)
+        .await
+        .expect("retry");
+    assert_eq!(retry.outcome, Outcome::Updated);
+    assert_eq!(
+        ripe.requests(&ripe_path("PL")),
+        1,
+        "a retry asks only for what failed"
+    );
+    assert_eq!(node.country("45.30.0.1").as_deref(), Some("CN"));
+    assert_eq!(node.ip_sets.load().generation(), generation + 1);
+
+    let generation = node.ip_sets.load().generation();
+    let again = node
+        .feeds
+        .update_countries(None, Trigger::Manual)
+        .await
+        .expect("again");
+    assert_eq!(again.outcome, Outcome::Unchanged);
+    assert_eq!(
+        node.read("geoip", "PL"),
+        poland,
+        "an unchanged country is not rewritten"
+    );
+    assert_eq!(node.ip_sets.load().generation(), generation, "nor reloaded");
+
+    ripe.serve(&ripe_path("DE"), ripe_answer(&[], &[]));
+    ripe.serve(&ripe_path("PL"), ripe_answer(&["45.10.0.0/16"], &[]));
+    let shrunk = node
+        .feeds
+        .update_countries(None, Trigger::Manual)
+        .await
+        .expect("shrunk");
+    assert_eq!(shrunk.outcome, Outcome::Failed);
+    assert!(
+        shrunk
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("DE: 0 usable entries"))
+    );
+    assert_eq!(
+        node.country("45.20.1.1").as_deref(),
+        Some("DE"),
+        "an empty answer keeps the set"
+    );
+    assert_eq!(
+        node.country("46.174.212.9").as_deref(),
+        Some("PL"),
+        "a shrink is held"
+    );
+    let health = node.feeds.health();
+    let job = health
+        .iter()
+        .find(|feed| feed.name == "countries")
+        .expect("job health");
+    assert!(job.held.is_some());
+    let applied = node.feeds.apply_held_country("pl").await.expect("apply");
+    assert_eq!(applied.outcome, Outcome::Updated);
+    assert_eq!(node.country("46.174.212.9"), None);
+    assert_eq!(node.country("45.10.0.1").as_deref(), Some("PL"));
+
+    let each_node: DitchConfig = DitchConfig {
+        feeds: serde_json::from_value(json!({
+            "fetch_on": "each_node",
+            "countries": { "codes": ["PL", "LI"], "overrides": { "LI": "upload" } },
+        }))
+        .expect("feeds"),
+        ..DitchConfig::default()
+    };
+    let excluded = ditchddos_l7::feeds::sync_exclusions(&each_node);
+    assert!(excluded.contains(&(ditchddos_l7::cluster::FileKind::Geoip, "PL.cidr".into())));
+    assert!(!excluded.contains(&(ditchddos_l7::cluster::FileKind::Geoip, "LI.cidr".into())));
+}
+
+#[tokio::test]
+async fn the_control_socket_name_countries_runs_the_ripestat_job() {
+    let ripe = ListServer::start(None).await;
+    ripe.serve(&ripe_path("DE"), ripe_answer(&["45.20.0.0/16"], &[]));
+    let node = Node::start_ripe(
+        json!({ "countries": { "codes": ["DE"], "schedule": { "every": "24h" } } }),
+        &ripe,
+    )
+    .await;
+    let runs = node.feeds.update_now(Some("countries")).await.expect("job");
+    assert_eq!(runs[0].feed, "countries");
+    assert_eq!(
+        runs[0].record.as_ref().map(|r| r.outcome),
+        Some(Outcome::Updated)
+    );
+    let all = node.feeds.update_now(None).await.expect("all");
+    assert_eq!(all.len(), 1, "every feed includes the job");
+    let job = node.feeds.countries_report().job;
+    assert!(job.next_run.is_some(), "the job is scheduled after a run");
+
+    let refused = validate_config(&DitchConfig {
+        feeds: serde_json::from_value(json!({ "sources": [
+            { "name": "Countries", "url": "https://lists.example/x", "category": "uptime" },
+        ] }))
+        .expect("feeds"),
+        ..DitchConfig::default()
+    });
+    assert!(refused.expect_err("reserved").contains("country job"));
+}
+
+/// A ustar archive, as `tar czf` writes one.
+fn tar_gz(files: &[(&str, &str)]) -> Vec<u8> {
+    use std::io::Write;
+    let mut archive = Vec::new();
+    for (name, body) in files {
+        let mut header = [0u8; 512];
+        header[..name.len()].copy_from_slice(name.as_bytes());
+        header[100..107].copy_from_slice(b"0000644");
+        header[108..115].copy_from_slice(b"0000000");
+        header[116..123].copy_from_slice(b"0000000");
+        header[124..135].copy_from_slice(format!("{:011o}", body.len()).as_bytes());
+        header[136..147].copy_from_slice(b"00000000000");
+        header[156] = b'0';
+        header[257..263].copy_from_slice(b"ustar\0");
+        header[263..265].copy_from_slice(b"00");
+        header[148..156].copy_from_slice(b"        ");
+        let sum: u32 = header.iter().map(|byte| u32::from(*byte)).sum();
+        header[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        archive.extend_from_slice(&header);
+        archive.extend_from_slice(body.as_bytes());
+        archive.resize(archive.len().next_multiple_of(512), 0);
+    }
+    archive.extend_from_slice(&[0; 1024]);
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder.write_all(&archive).expect("gzip");
+    encoder.finish().expect("gzip")
+}
+
+fn gzip_bytes(raw: &str) -> Vec<u8> {
+    use std::io::Write;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder.write_all(raw.as_bytes()).expect("gzip");
+    encoder.finish().expect("gzip")
+}
+
+const DBIP: &str = "0.0.0.0,0.255.255.255,ZZ\n\
+                    45.10.0.0,45.10.255.255,PL\n\
+                    46.174.211.0,46.174.215.255,PL\n\
+                    45.20.0.0,45.20.255.255,DE\n\
+                    45.30.0.0,45.30.255.255,CN\n\
+                    45.40.0.0,45.40.255.255,FR\n\
+                    2a01:110::,2a01:110:ffff:ffff:ffff:ffff:ffff:ffff,PL\n";
+
+#[tokio::test]
+async fn a_country_database_feed_fills_only_its_countries_and_keeps_its_url_secret() {
+    let server = ListServer::start(None).await;
+    server.serve(
+        "/db.csv.gz",
+        Route {
+            status: 200,
+            headers: vec![("etag", "\"db-1\"".into())],
+            body: gzip_bytes(DBIP),
+        },
+    );
+    let url = format!("{}?license_key=vendor-secret", server.url("/db.csv.gz"));
+    let node = Node::start(json!({
+        "sources": [{
+            "name": "dbip", "category": "geoip", "format": "csv", "url": url,
+            "allow_insecure": true, "csv": { "layout": "dbip_country_lite" },
+        }],
+        "countries": {
+            "provider": "upload",
+            "codes": ["PL", "DE", "FR"],
+            "overrides": { "PL": "dbip", "DE": "dbip" },
+        },
+    }))
+    .await;
+
+    let run = node.update("dbip").await;
+    assert_eq!(run.outcome, Outcome::Updated, "{:?}", run.error);
+    assert_eq!(
+        run.entries_after, 5,
+        "a range counts once per prefix it covers"
+    );
+    assert_eq!(node.country("46.174.212.1").as_deref(), Some("PL"));
+    assert_eq!(node.country("2a01:110::5").as_deref(), Some("PL"));
+    assert_eq!(node.country("45.20.0.1").as_deref(), Some("DE"));
+    assert!(
+        !node.has_country_file("FR"),
+        "FR is uploaded by the operator"
+    );
+    assert!(!node.has_country_file("CN"), "CN is assigned to nobody");
+    let poland = node.read("geoip", "PL");
+    assert!(poland.contains("from feed `dbip`"), "{poland}");
+    assert!(!poland.contains("vendor-secret"), "{poland}");
+
+    let report = node.feeds.report();
+    let view = &report.feeds[0];
+    assert_eq!(view.file, "geoip/DE.cidr, geoip/PL.cidr");
+    let shown = serde_json::to_string(&report).expect("json");
+    assert!(!shown.contains("vendor-secret"), "{shown}");
+    let countries = serde_json::to_string(&node.feeds.countries_report()).expect("json");
+    assert!(!countries.contains("vendor-secret"), "{countries}");
+
+    assert_eq!(node.update("dbip").await.outcome, Outcome::NotModified);
+
+    let archive = ListServer::start(None).await;
+    archive.serve(
+        "/countries.tar.gz",
+        Route {
+            status: 200,
+            headers: Vec::new(),
+            body: tar_gz(&[
+                ("db/PL.cidr", "45.50.0.0/16\n"),
+                ("db/de.txt", "45.60.0.0/16\n"),
+                ("db/README", "not a list"),
+            ]),
+        },
+    );
+    let tarred = Node::start(json!({
+        "sources": [{
+            "name": "own", "category": "geoip", "format": "archive",
+            "url": archive.url("/countries.tar.gz"), "allow_insecure": true,
+        }],
+        "countries": { "provider": "own", "codes": ["PL", "DE", "CZ"] },
+    }))
+    .await;
+    let run = tarred.update("own").await;
+    assert_eq!(
+        run.outcome,
+        Outcome::Failed,
+        "CZ is missing from the archive"
+    );
+    assert!(run.error.expect("reason").contains("CZ: 0 usable entries"));
+    assert_eq!(tarred.country("45.60.0.1").as_deref(), Some("DE"));
+    assert_eq!(tarred.country("45.50.0.1").as_deref(), Some("PL"));
+}
+
+#[tokio::test]
+async fn an_imported_database_writes_what_no_feed_fills() {
+    let ripe = ListServer::start(None).await;
+    let node = Node::start_ripe(
+        json!({ "countries": {
+            "codes": ["PL", "DE"], "overrides": { "DE": "upload" }, "schedule": "manual",
+        } }),
+        &ripe,
+    )
+    .await;
+    let request = |dry_run, only: Option<Vec<String>>, format| ImportRequest {
+        format,
+        csv: Default::default(),
+        only,
+        dry_run,
+    };
+    let csv = ditchddos_l7::config::FeedFormat::Csv;
+    let preview = node
+        .feeds
+        .import_countries(DBIP.as_bytes().to_vec(), request(true, None, csv))
+        .await
+        .expect("preview");
+    assert_eq!(preview.database.rows, 7);
+    assert_eq!(preview.database.unknown_country, 1);
+    assert_eq!(preview.database.sample.len(), 5);
+    assert_eq!(preview.skipped.len(), 1);
+    assert_eq!(preview.skipped[0].written_by, "countries");
+    let previewed: Vec<&str> = preview.countries.iter().map(|c| c.iso.as_str()).collect();
+    assert_eq!(previewed, ["CN", "DE", "FR"]);
+    assert!(!node.has_country_file("DE"), "a preview writes nothing");
+
+    let imported = node
+        .feeds
+        .import_countries(gzip_bytes(DBIP), request(false, None, csv))
+        .await
+        .expect("import");
+    assert!(
+        imported
+            .countries
+            .iter()
+            .all(|c| c.outcome == Outcome::Updated)
+    );
+    assert_eq!(node.country("45.20.0.1").as_deref(), Some("DE"));
+    assert_eq!(node.country("45.40.0.1").as_deref(), Some("FR"));
+    assert!(!node.has_country_file("PL"), "RIPEstat fills PL");
+
+    let archive = tar_gz(&[("CZ.cidr", "45.70.0.0/16\n"), ("FR.cidr", "45.80.0.0/16\n")]);
+    let only = node
+        .feeds
+        .import_countries(
+            archive,
+            request(
+                false,
+                Some(vec!["cz".into()]),
+                ditchddos_l7::config::FeedFormat::Archive,
+            ),
+        )
+        .await
+        .expect("archive");
+    assert_eq!(only.countries.len(), 1);
+    assert_eq!(node.country("45.70.0.1").as_deref(), Some("CZ"));
+    assert_eq!(
+        node.country("45.40.0.1").as_deref(),
+        Some("FR"),
+        "only CZ was asked for"
+    );
+    let report = node.feeds.countries_report();
+    let cz = report
+        .countries
+        .iter()
+        .find(|c| c.iso == "CZ")
+        .expect("listed");
+    assert_eq!(cz.provider, None);
+    assert_eq!(cz.state.url.as_deref(), Some("upload"));
+}
+
+#[tokio::test]
+async fn an_xdp_only_set_stays_listed_but_leaves_the_l7_table() {
+    let server = ListServer::start(None).await;
+    server.serve("/bad", Route::list("45.9.9.0/24\n", None));
+    let node = Node::start(json!({ "sources": [source(
+        "bad",
+        "malicious",
+        server.url("/bad"),
+        json!({ "layers": ["xdp"] }),
+    )] }))
+    .await;
+    assert_eq!(node.update("bad").await.outcome, Outcome::Updated);
+    assert_eq!(node.lookup("45.9.9.1"), (false, true));
+    assert!(node.feeds.report().feeds[0].xdp_only);
+
+    let key = (
+        ditchddos_l7::ipset::IpSetCategory::Malicious,
+        "bad".to_string(),
+    );
+    let changed = node
+        .ip_sets
+        .set_xdp_only([key].into_iter().collect())
+        .await
+        .expect("reload");
+    assert!(changed);
+    assert_eq!(node.lookup("45.9.9.1"), (false, false));
+    let snapshot = node.ip_sets.load();
+    let set = snapshot
+        .sets()
+        .iter()
+        .find(|set| set.name == "bad")
+        .expect("listed");
+    assert!(!set.in_l7);
+
+    node.ip_sets
+        .set_xdp_only(Default::default())
+        .await
+        .expect("reload");
+    assert_eq!(node.lookup("45.9.9.1"), (false, true));
+
+    for (layers, needle) in [
+        (json!(["l7"]), "must include"),
+        (json!(["xdp"]), "only malicious"),
+    ] {
+        let config = DitchConfig {
+            feeds: serde_json::from_value(json!({ "sources": [
+                { "name": "m", "url": "https://lists.example/m", "category": "uptime", "layers": layers },
+            ] }))
+            .expect("feeds"),
+            ..DitchConfig::default()
+        };
+        let err = validate_config(&config).expect_err(needle);
+        assert!(err.contains(needle), "{err}");
+    }
+}
+
+fn rss_kib(field: &str) -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .expect("status")
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix(field)?
+                .trim()
+                .strip_suffix("kB")?
+                .trim()
+                .parse()
+                .ok()
+        })
+        .unwrap_or(0)
+}
+
+/// `DITCHDDOS_TEST_BITWIRE=<inbound.txt> cargo test --release --test feeds bitwire -- --ignored
+/// --nocapture --exact`: the real list through the whole feed path, with timings and memory.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the downloaded bitwire list"]
+async fn bitwire_scale() {
+    let Some(path) = std::env::var_os("DITCHDDOS_TEST_BITWIRE") else {
+        return;
+    };
+    let list = std::fs::read(path).expect("list");
+    let server = ListServer::start(None).await;
+    server.serve(
+        "/inbound.txt",
+        Route {
+            status: 200,
+            headers: vec![("etag", "\"bitwire\"".into())],
+            body: list,
+        },
+    );
+    let node = Node::start(json!({ "sources": [{
+        "name": "bitwire", "preset": "bitwire_inbound", "url": server.url("/inbound.txt"),
+        "allow_insecure": true, "layers": ["xdp"],
+    }] }))
+    .await;
+    let baseline = rss_kib("VmRSS:");
+
+    let first = node.update("bitwire").await;
+    assert_eq!(first.outcome, Outcome::Updated, "{:?}", first.error);
+    let after_first = rss_kib("VmRSS:");
+    let peak = rss_kib("VmHWM:");
+    let state = node.feeds.report().feeds[0].state.clone();
+    println!(
+        "first update: {} ms, {} bytes, {} entries, {} IPv4 + {} IPv6 prefixes, removed {:?}",
+        first.duration_ms,
+        first.bytes,
+        first.entries_after,
+        state.prefixes_v4,
+        state.prefixes_v6,
+        first.removed
+    );
+    println!(
+        "RSS: {baseline} KiB before, {after_first} KiB with the set in the L7 table, peak {peak} KiB"
+    );
+
+    let unchanged = node.update("bitwire").await;
+    println!(
+        "304 update: {} ms, outcome {:?}",
+        unchanged.duration_ms, unchanged.outcome
+    );
+    let without_etag = Route {
+        headers: Vec::new(),
+        ..server.routes.lock().expect("routes")["/inbound.txt"].clone()
+    };
+    server.serve("/inbound.txt", without_etag);
+    let generation = node.ip_sets.load().generation();
+    let full = node.update("bitwire").await;
+    assert_eq!(full.outcome, Outcome::Unchanged);
+    assert_eq!(
+        node.ip_sets.load().generation(),
+        generation,
+        "nothing reloads"
+    );
+    println!(
+        "full download of an unchanged list: {} ms",
+        full.duration_ms
+    );
+
+    let started = std::time::Instant::now();
+    node.ip_sets.reload().await.expect("reload");
+    println!(
+        "an L7 reload with the set: {} ms",
+        started.elapsed().as_millis()
+    );
+    let key = (
+        ditchddos_l7::ipset::IpSetCategory::Malicious,
+        "bitwire".to_string(),
+    );
+    let started = std::time::Instant::now();
+    node.ip_sets
+        .set_xdp_only([key].into_iter().collect())
+        .await
+        .expect("skip");
+    println!(
+        "an L7 reload leaving it to XDP: {} ms, RSS {} KiB",
+        started.elapsed().as_millis(),
+        rss_kib("VmRSS:")
+    );
 }

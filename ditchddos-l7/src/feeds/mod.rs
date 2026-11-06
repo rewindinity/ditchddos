@@ -1,13 +1,31 @@
+mod archive;
+mod countries;
 mod cron;
+mod database;
 mod fetch;
 mod guards;
+mod iso;
 mod presets;
+mod ripe;
 mod schedule;
 mod state;
 
+#[cfg(test)]
+pub(crate) use archive::field_text;
+pub use archive::tar_entries;
+pub use countries::{
+    CountriesProgress, CountriesReport, CountryResult, CountryView, ImportReport, ImportRequest,
+    JOB as COUNTRIES_JOB, MIN_RIPE_INTERVAL_SECS, Provider, ResolvedCountries, SkippedCountry,
+    resolve_countries, resolved_countries,
+};
+pub use database::{DatabaseSummary, split_csv};
+pub use iso::{all_codes, country_code};
+pub use ripe::{Pacing, RIPESTAT, RipeClient};
+
 pub use fetch::{FeedUrl, Fetched, Fetcher, Validators};
 pub use presets::{
-    PRESETS, Preset, ResolvedSource, preset, resolve, resolved_sources, validate_feeds,
+    PRESETS, Preset, ResolvedSource, preset, redacted_url, resolve, resolved_sources,
+    validate_feeds,
 };
 pub use schedule::{MIN_INTERVAL_SECS, Schedule, jitter, parse_interval};
 pub use state::{
@@ -63,8 +81,15 @@ pub const fn file_kind(category: FeedCategory) -> FileKind {
 /// The feed that writes this set file, if any. Names compare without case, as set names do.
 #[must_use]
 pub fn owner_of(config: &FeedsConfig, kind: FileKind, file: &str) -> Option<String> {
+    if kind == FileKind::Geoip
+        && let Some(iso) = country_code(crate::ipset::strip_cidr_suffix(file))
+        && let Some(writer) = resolved_countries(config).and_then(|resolved| resolved.writer(&iso))
+    {
+        return Some(writer);
+    }
     resolved_sources(config)
         .into_iter()
+        .filter(|source| !source.format.is_country_database())
         .find(|source| source.file_kind() == kind && source.file_name().eq_ignore_ascii_case(file))
         .map(|source| source.name)
 }
@@ -75,10 +100,21 @@ pub fn sync_exclusions(config: &DitchConfig) -> HashSet<(FileKind, String)> {
     if config.feeds.fetch_on != FetchOn::EachNode {
         return HashSet::new();
     }
-    resolved_sources(&config.feeds)
+    let mut files: HashSet<(FileKind, String)> = resolved_sources(&config.feeds)
         .into_iter()
+        .filter(|source| !source.format.is_country_database())
         .map(|source| (source.file_kind(), source.file_name()))
-        .collect()
+        .collect();
+    if let Some(resolved) = resolved_countries(&config.feeds) {
+        files.extend(
+            resolved
+                .codes
+                .iter()
+                .filter(|(_, provider)| **provider != Provider::Upload)
+                .map(|(iso, _)| (FileKind::Geoip, format!("{iso}.cidr"))),
+        );
+    }
+    files
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,9 +125,11 @@ pub struct FeedView {
     pub url: String,
     pub format: FeedFormat,
     pub schedule: FeedSchedule,
-    /// `<category>/<name>.cidr`.
+    /// `<category>/<name>.cidr`, or every country set a country database fills.
     pub file: String,
     pub running: bool,
+    /// Kept out of the L7 table while XDP enforces it.
+    pub xdp_only: bool,
     /// Without the run history, which `history` returns.
     pub state: SourceState,
 }
@@ -138,6 +176,10 @@ struct Inner {
     wake: Notify,
     started_at: u64,
     boot_delay: Duration,
+    ripe: RipeClient,
+    countries_lock: tokio::sync::Mutex<()>,
+    progress: Mutex<Option<CountriesProgress>>,
+    planned_countries: Mutex<Option<ResolvedCountries>>,
 }
 
 /// Downloads the configured lists into `ipsets/<category>/<name>.cidr` on schedule. Every update is
@@ -169,6 +211,29 @@ impl FeedsService {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum StateKey {
+    Source(String),
+    Country(String),
+    CountriesJob,
+}
+
+/// One file a list is committed to, and the state that records it.
+struct Target {
+    key: StateKey,
+    path: PathBuf,
+    held_path: PathBuf,
+    /// `<category>/<file>`.
+    file: String,
+    url: String,
+    min_entries: u64,
+    max_shrink_milli: u32,
+}
+
+fn signed_delta(after: u64, before: u64) -> i64 {
+    i64::try_from(after).unwrap_or(i64::MAX) - i64::try_from(before).unwrap_or(i64::MAX)
+}
+
 struct Attempt {
     outcome: Outcome,
     bytes: u64,
@@ -179,6 +244,22 @@ struct Attempt {
 }
 
 impl Attempt {
+    /// Before `commit` decides the outcome.
+    const fn pending() -> Self {
+        Self {
+            outcome: Outcome::Unchanged,
+            bytes: 0,
+            entries_after: 0,
+            removed: Removed {
+                too_broad: 0,
+                bogons: 0,
+                protected: 0,
+            },
+            invalid_lines: 0,
+            error: None,
+        }
+    }
+
     fn failed(error: impl Into<String>) -> Self {
         Self {
             outcome: Outcome::Failed,
@@ -225,6 +306,7 @@ impl Feeds {
         boot_delay: Duration,
     ) -> Self {
         let states = state::load(&layout.feeds_state_file());
+        let ripe = RipeClient::new(fetcher.clone(), RIPESTAT, Pacing::default());
         Self {
             inner: Arc::new(Inner {
                 engine,
@@ -241,8 +323,20 @@ impl Feeds {
                 wake: Notify::new(),
                 started_at: unix_now(),
                 boot_delay,
+                ripe,
+                countries_lock: tokio::sync::Mutex::new(()),
+                progress: Mutex::new(None),
+                planned_countries: Mutex::new(None),
             }),
         }
+    }
+
+    /// Tests answer for RIPEstat themselves, and wait less between requests.
+    #[must_use]
+    pub fn with_ripe(mut self, base: &str, pacing: Pacing) -> Self {
+        let inner = Arc::get_mut(&mut self.inner).expect("before the first clone");
+        inner.ripe = RipeClient::new(inner.fetcher.clone(), base, pacing);
+        self
     }
 
     /// A panel sends every changed feed file to its workers at once.
@@ -308,6 +402,28 @@ impl Feeds {
                 }
                 feeds.inner.wake.notify_one();
             });
+        }
+        match resolved_countries(&config.feeds).filter(|resolved| !resolved.ripe_codes().is_empty())
+        {
+            None => *self.inner.planned_countries.lock().expect("plan lock") = None,
+            Some(resolved) => match self.plan_countries(config, &resolved, now) {
+                Some(next) if next > now => soonest = soonest.min(next),
+                Some(_) if !self.countries_running() => {
+                    let trigger = if self.state_of(&StateKey::CountriesJob).retry_step > 0 {
+                        Trigger::Retry
+                    } else {
+                        Trigger::Schedule
+                    };
+                    let feeds = self.clone();
+                    tokio::spawn(async move {
+                        if let Err(err) = feeds.update_countries(None, trigger).await {
+                            warn!(%err, "The country job did not start");
+                        }
+                        feeds.inner.wake.notify_one();
+                    });
+                }
+                Some(_) | None => {}
+            },
         }
         Duration::from_secs(soonest.saturating_sub(now).clamp(1, IDLE_RECHECK.as_secs()))
     }
@@ -375,19 +491,30 @@ impl Feeds {
     }
 
     fn state(&self, name: &str) -> SourceState {
-        self.inner
-            .states
-            .lock()
-            .expect("state lock")
-            .sources
-            .get(name)
-            .cloned()
-            .unwrap_or_default()
+        self.state_of(&StateKey::Source(name.to_owned()))
     }
 
     fn update(&self, name: &str, change: impl FnOnce(&mut SourceState)) {
+        self.update_key(&StateKey::Source(name.to_owned()), change);
+    }
+
+    fn update_key(&self, key: &StateKey, change: impl FnOnce(&mut SourceState)) {
         let mut states = self.inner.states.lock().expect("state lock");
-        change(states.sources.entry(name.to_owned()).or_default());
+        change(match key {
+            StateKey::Source(name) => states.sources.entry(name.clone()).or_default(),
+            StateKey::Country(iso) => states.countries.entry(iso.clone()).or_default(),
+            StateKey::CountriesJob => &mut states.countries_job,
+        });
+    }
+
+    fn state_of(&self, key: &StateKey) -> SourceState {
+        let states = self.inner.states.lock().expect("state lock");
+        match key {
+            StateKey::Source(name) => states.sources.get(name).cloned(),
+            StateKey::Country(iso) => states.countries.get(iso).cloned(),
+            StateKey::CountriesJob => Some(states.countries_job.clone()),
+        }
+        .unwrap_or_default()
     }
 
     async fn save(&self) {
@@ -421,10 +548,14 @@ impl Feeds {
     }
 
     /// "Update now". `None` runs every configured feed at once.
+    /// `countries` names the RIPEstat job.
     pub async fn update_now(&self, name: Option<&str>) -> Result<Vec<RunSummary>, String> {
         self.require_fetching()?;
         let config = self.inner.engine.snapshot();
-        let names: Vec<String> = match name {
+        let ripe = resolved_countries(&config.feeds)
+            .is_some_and(|resolved| !resolved.ripe_codes().is_empty());
+        let mut names: Vec<String> = match name {
+            Some(COUNTRIES_JOB) if ripe => vec![COUNTRIES_JOB.to_owned()],
             Some(name) => {
                 self.source(name)?;
                 vec![name.to_owned()]
@@ -436,8 +567,16 @@ impl Feeds {
                 .map(|source| source.name.clone())
                 .collect(),
         };
+        if name.is_none() && ripe {
+            names.push(COUNTRIES_JOB.to_owned());
+        }
         let runs = names.iter().map(|name| async move {
-            match self.run(name, Trigger::Manual).await {
+            let run = if name == COUNTRIES_JOB {
+                self.update_countries(None, Trigger::Manual).await
+            } else {
+                self.run(name, Trigger::Manual).await
+            };
+            match run {
                 Ok(record) => RunSummary {
                     feed: name.clone(),
                     error: record.error.clone(),
@@ -465,7 +604,7 @@ impl Feeds {
         let before = self.state(name);
         self.update(name, |state| state.last_attempt = Some(started_at));
 
-        let attempt = self.attempt(&config, &source, &before).await;
+        let attempt = self.attempt(&config, &source, &before, trigger).await;
         let record = RunRecord {
             started_at,
             duration_ms: u64::try_from(clock.elapsed().as_millis()).unwrap_or(u64::MAX),
@@ -496,16 +635,35 @@ impl Feeds {
     }
 
     fn finish(&self, config: &DitchConfig, source: &ResolvedSource, record: &RunRecord) {
+        self.finish_key(
+            config,
+            &StateKey::Source(source.name.clone()),
+            &source.name,
+            &source.schedule,
+            record,
+        );
+    }
+
+    /// Plans the next run: the regular one after a success, a backoff retry after a failure.
+    fn finish_key(
+        &self,
+        config: &DitchConfig,
+        key: &StateKey,
+        name: &str,
+        schedule: &Schedule,
+        record: &RunRecord,
+    ) {
         let now = unix_now();
-        let jitter = jitter_for(config, source, now);
-        let regular = source
-            .schedule
+        let jitter = schedule
+            .interval(now as i64)
+            .map_or(0, |interval| jitter(&config.node_id, name, interval));
+        let regular = schedule
             .next_after(now as i64)
             .and_then(|next| u64::try_from(next).ok())
             .map(|next| next + jitter);
         let failed = !record.outcome.succeeded() && record.outcome != Outcome::Held;
         let mut summary = (None, (0, 0));
-        self.update(&source.name, |state| {
+        self.update_key(key, |state| {
             if failed {
                 state.consecutive_failures += 1;
                 state.last_error.clone_from(&record.error);
@@ -531,7 +689,7 @@ impl Feeds {
             state.push_history(record.clone());
             summary = (state.last_success, (state.prefixes_v4, state.prefixes_v6));
         });
-        crate::metrics::metrics().record_feed(&source.name, summary.0, summary.1, failed);
+        crate::metrics::metrics().record_feed(name, summary.0, summary.1, failed);
     }
 
     fn held_path(&self, name: &str) -> PathBuf {
@@ -581,7 +739,11 @@ impl Feeds {
         config: &Arc<DitchConfig>,
         source: &ResolvedSource,
         before: &SourceState,
+        trigger: Trigger,
     ) -> Attempt {
+        if source.format.is_country_database() {
+            return self.attempt_database(config, source, before, trigger).await;
+        }
         let path = self.output_path(source);
         if let Err(err) = check_collision(&path) {
             return Attempt::failed(err);
@@ -640,8 +802,7 @@ impl Feeds {
                 return Attempt {
                     outcome: Outcome::NotModified,
                     entries_after: before.entries,
-                    error: None,
-                    ..Attempt::failed(String::new())
+                    ..Attempt::pending()
                 };
             }
             Ok(Fetched::Body { validators, bytes }) => (validators, bytes),
@@ -666,21 +827,76 @@ impl Feeds {
             error: None,
         };
 
-        if guarded.entries < source.min_entries {
+        let target = Target {
+            key: StateKey::Source(source.name.clone()),
+            path,
+            held_path: self.held_path(&source.name),
+            file: format!("{}/{}", source.category.as_str(), source.file_name()),
+            url: source.url.clone(),
+            min_entries: source.min_entries,
+            max_shrink_milli: source.max_shrink_milli,
+        };
+        let header = Header::new(
+            format!("feed `{}`", source.name),
+            &source.shown_url(),
+            &validators,
+            unix_now(),
+            &guarded,
+        );
+        let changed = self
+            .commit(
+                &target,
+                before,
+                guarded,
+                header,
+                &validators,
+                protected_digest,
+                first_invalid,
+                &mut attempt,
+            )
+            .await;
+        if changed && let Err(err) = self.publish().await {
+            attempt.outcome = Outcome::Failed;
+            attempt.error = Some(err);
+        }
+        attempt
+    }
+
+    /// Decides what one guarded list does to its file: refused when too small, held when it
+    /// shrank too far, left alone when unchanged, otherwise written. Returns whether the file
+    /// changed; the caller reloads.
+    #[allow(clippy::too_many_arguments)]
+    async fn commit(
+        &self,
+        target: &Target,
+        before: &SourceState,
+        guarded: guards::Guarded,
+        header: Header,
+        validators: &Validators,
+        protected_digest: Option<String>,
+        first_invalid: Option<String>,
+        attempt: &mut Attempt,
+    ) -> bool {
+        attempt.entries_after = guarded.entries;
+        attempt.removed = guarded.removed;
+        if guarded.entries < target.min_entries {
             attempt.outcome = Outcome::Rejected;
             let mut error = format!(
                 "{} usable entries, fewer than min_entries {}",
-                guarded.entries, source.min_entries
+                guarded.entries, target.min_entries
             );
             if let Some(sample) = first_invalid {
                 error.push_str(&format!(
-                    "; {invalid_lines} lines did not parse, the first being {sample:?}"
+                    "; {} lines did not parse, the first being {sample:?}",
+                    attempt.invalid_lines
                 ));
             }
             attempt.error = Some(error);
-            return attempt;
+            return false;
         }
 
+        let path = &target.path;
+        let file_exists = path.is_file();
         let previous = if before.digest.is_some() && file_exists {
             before.entries
         } else if file_exists {
@@ -697,30 +913,29 @@ impl Feeds {
         };
         let shrank = previous > 0
             && u128::from(guarded.entries) * 1000
-                < u128::from(previous) * u128::from(source.max_shrink_milli);
-        let name = source.name.clone();
-        let file = format!("{}/{}", source.category.as_str(), source.file_name());
+                < u128::from(previous) * u128::from(target.max_shrink_milli);
         let now = unix_now();
 
         if shrank {
             let reason = format!(
                 "{} entries, under {}‰ of the {previous} before",
-                guarded.entries, source.max_shrink_milli
+                guarded.entries, target.max_shrink_milli
             );
             let same_as_held = before
                 .held
                 .as_ref()
                 .is_some_and(|held| held.digest == guarded.digest);
             if !same_as_held {
-                let held_path = self.held_path(&name);
-                let header = Header::new(source, &validators, now, &guarded);
+                let held_path = target.held_path.clone();
                 let mut set = guarded.set;
                 let written = tokio::task::spawn_blocking(move || {
                     write_list(&held_path, &header, &mut set, true)
                 })
                 .await;
                 if let Some(err) = join_error(written) {
-                    return Attempt::failed(format!("could not keep the held result: {err}"));
+                    attempt.outcome = Outcome::Failed;
+                    attempt.error = Some(format!("could not keep the held result: {err}"));
+                    return false;
                 }
             }
             let held = HeldResult {
@@ -736,54 +951,56 @@ impl Feeds {
                 digest: guarded.digest.clone(),
                 etag: validators.etag.clone(),
                 last_modified: validators.last_modified.clone(),
+                removed: guarded.removed,
                 reason: reason.clone(),
             };
-            self.update(&name, |state| {
+            self.update_key(&target.key, |state| {
                 state.held = Some(held);
-                state.url = Some(source.url.clone());
-                state.file = Some(file);
+                state.url = Some(target.url.clone());
+                state.file = Some(target.file.clone());
                 state.protected_digest = protected_digest;
             });
             attempt.outcome = Outcome::Held;
             attempt.error = Some(reason);
-            return attempt;
+            return false;
         }
 
         if before.digest.as_deref() == Some(guarded.digest.as_str()) && file_exists {
             attempt.outcome = Outcome::Unchanged;
         } else {
-            let header = Header::new(source, &validators, now, &guarded);
             let mut set = guarded.set;
-            let target = path.clone();
-            let written =
-                tokio::task::spawn_blocking(move || write_list(&target, &header, &mut set, false))
-                    .await;
+            let destination = path.clone();
+            let written = tokio::task::spawn_blocking(move || {
+                write_list(&destination, &header, &mut set, false)
+            })
+            .await;
             if let Some(err) = join_error(written) {
-                return Attempt::failed(format!("could not write {}: {err}", path.display()));
+                attempt.outcome = Outcome::Failed;
+                attempt.error = Some(format!("could not write {}: {err}", path.display()));
+                return false;
             }
+            attempt.outcome = Outcome::Updated;
         }
         let changed = attempt.outcome == Outcome::Updated;
-        self.update(&name, |state| {
-            state.file = Some(file);
-            state.url = Some(source.url.clone());
-            state.etag = validators.etag;
-            state.last_modified = validators.last_modified;
+        self.update_key(&target.key, |state| {
+            state.file = Some(target.file.clone());
+            state.url = Some(target.url.clone());
+            state.etag.clone_from(&validators.etag);
+            state.last_modified.clone_from(&validators.last_modified);
             state.digest = Some(guarded.digest);
             state.protected_digest = protected_digest;
+            if changed {
+                state.last_change = Some(now);
+                state.last_change_entries = signed_delta(guarded.entries, previous);
+            }
             state.entries = guarded.entries;
             state.prefixes_v4 = guarded.prefixes_v4;
             state.prefixes_v6 = guarded.prefixes_v6;
+            state.removed = guarded.removed;
             state.held = None;
-            if changed {
-                state.last_change = Some(now);
-            }
         });
-        let _ = fs::remove_file(self.held_path(&name));
-        if changed && let Err(err) = self.publish().await {
-            attempt.outcome = Outcome::Failed;
-            attempt.error = Some(err);
-        }
-        attempt
+        let _ = fs::remove_file(&target.held_path);
+        changed
     }
 
     /// Reloads at once instead of at the next 30 s tick, which also syncs XDP, and sends the file
@@ -812,22 +1029,8 @@ impl Feeds {
         let started_at = unix_now();
         let clock = Instant::now();
         let (from, to) = (self.held_path(name), self.output_path(&source));
-        check_collision(&to)?;
-        let copied = tokio::task::spawn_blocking(move || copy_into_place(&from, &to)).await;
-        if let Some(err) = join_error(copied) {
-            return Err(format!("could not apply the held result: {err}"));
-        }
-        self.update(name, |state| {
-            state.digest = Some(held.digest.clone());
-            state.etag = held.etag.clone();
-            state.last_modified = held.last_modified.clone();
-            state.entries = held.entries;
-            state.prefixes_v4 = held.prefixes_v4;
-            state.prefixes_v6 = held.prefixes_v6;
-            state.last_change = Some(started_at);
-            state.held = None;
-        });
-        let _ = fs::remove_file(self.held_path(name));
+        self.place_held(&StateKey::Source(name.to_owned()), &held, from, to)
+            .await?;
         let published = self.publish().await;
         let record = RunRecord {
             started_at,
@@ -841,7 +1044,7 @@ impl Feeds {
             bytes: 0,
             entries_before: before.entries,
             entries_after: held.entries,
-            removed: Removed::default(),
+            removed: held.removed,
             invalid_lines: 0,
             error: published.err(),
         };
@@ -849,6 +1052,36 @@ impl Feeds {
         self.save().await;
         info!(feed = %name, entries = held.entries, "Applied a held feed update");
         Ok(record)
+    }
+
+    async fn place_held(
+        &self,
+        key: &StateKey,
+        held: &HeldResult,
+        from: PathBuf,
+        to: PathBuf,
+    ) -> Result<(), String> {
+        check_collision(&to)?;
+        let held_file = from.clone();
+        let copied = tokio::task::spawn_blocking(move || copy_into_place(&from, &to)).await;
+        if let Some(err) = join_error(copied) {
+            return Err(format!("could not apply the held result: {err}"));
+        }
+        let now = unix_now();
+        self.update_key(key, |state| {
+            state.last_change_entries = signed_delta(held.entries, state.entries);
+            state.digest = Some(held.digest.clone());
+            state.etag.clone_from(&held.etag);
+            state.last_modified.clone_from(&held.last_modified);
+            state.entries = held.entries;
+            state.prefixes_v4 = held.prefixes_v4;
+            state.prefixes_v6 = held.prefixes_v6;
+            state.removed = held.removed;
+            state.last_change = Some(now);
+            state.held = None;
+        });
+        let _ = fs::remove_file(held_file);
+        Ok(())
     }
 
     #[must_use]
@@ -864,12 +1097,20 @@ impl Feeds {
                     .cloned()
                     .unwrap_or_default();
                 state.history.clear();
+                let file = match &state.file {
+                    Some(files) if source.format.is_country_database() => files.clone(),
+                    _ => format!("{}/{}", source.category.as_str(), source.file_name()),
+                };
+                if source.secret_url() {
+                    state.url = state.url.as_deref().map(redacted_url);
+                }
                 FeedView {
                     running: self.is_running(&source.name),
-                    file: format!("{}/{}", source.category.as_str(), source.file_name()),
+                    xdp_only: source.xdp_only,
+                    file,
                     preset: source.preset.map(str::to_owned),
                     category: source.category,
-                    url: source.url,
+                    url: source.shown_url(),
                     format: source.format,
                     schedule: source.schedule_config,
                     name: source.name,
@@ -886,6 +1127,9 @@ impl Feeds {
 
     #[must_use]
     pub fn history(&self, name: &str) -> Option<Vec<RunRecord>> {
+        if name == COUNTRIES_JOB {
+            return self.country_history(name);
+        }
         let states = self.inner.states.lock().expect("state lock");
         states
             .sources
@@ -902,7 +1146,21 @@ impl Feeds {
         }
         let now = unix_now();
         let states = self.inner.states.lock().expect("state lock");
-        resolved_sources(&config.feeds)
+        let health = |name: String, schedule: &Schedule, state: SourceState| {
+            let since = state.last_success.unwrap_or(self.inner.started_at);
+            let overdue = schedule.interval(now as i64).is_some_and(|interval| {
+                now.saturating_sub(since) > interval.saturating_mul(u64::from(FAILING_AFTER))
+            });
+            FeedHealth {
+                failing: state.consecutive_failures >= FAILING_AFTER || overdue,
+                consecutive_failures: state.consecutive_failures,
+                last_error: state.last_error,
+                last_success: state.last_success,
+                held: state.held,
+                name,
+            }
+        };
+        let mut feeds: Vec<FeedHealth> = resolved_sources(&config.feeds)
             .into_iter()
             .map(|source| {
                 let state = states
@@ -910,24 +1168,24 @@ impl Feeds {
                     .get(&source.name)
                     .cloned()
                     .unwrap_or_default();
-                let since = state.last_success.unwrap_or(self.inner.started_at);
-                let overdue = source
-                    .schedule
-                    .interval(now as i64)
-                    .is_some_and(|interval| {
-                        now.saturating_sub(since)
-                            > interval.saturating_mul(u64::from(FAILING_AFTER))
-                    });
-                FeedHealth {
-                    failing: state.consecutive_failures >= FAILING_AFTER || overdue,
-                    consecutive_failures: state.consecutive_failures,
-                    last_error: state.last_error,
-                    last_success: state.last_success,
-                    held: state.held,
-                    name: source.name,
-                }
+                health(source.name, &source.schedule, state)
             })
-            .collect()
+            .collect();
+        if let Some(resolved) = resolved_countries(&config.feeds)
+            && !resolved.ripe_codes().is_empty()
+        {
+            let mut job = health(
+                COUNTRIES_JOB.to_string(),
+                &resolved.schedule,
+                states.countries_job.clone(),
+            );
+            job.held = resolved
+                .ripe_codes()
+                .iter()
+                .find_map(|iso| states.countries.get(iso)?.held.clone());
+            feeds.push(job);
+        }
+        feeds
     }
 }
 
@@ -986,17 +1244,15 @@ struct Header {
 
 impl Header {
     fn new(
-        source: &ResolvedSource,
+        what: String,
+        url: &str,
         validators: &Validators,
         fetched_at: u64,
         guarded: &guards::Guarded,
     ) -> Self {
         let mut lines = vec![
-            format!(
-                "DitchDDoS feed `{}`; the next update replaces this file.",
-                source.name
-            ),
-            format!("source: {}", source.url),
+            format!("DitchDDoS {what}; the next update replaces this file."),
+            format!("source: {url}"),
             format!("fetched_at: {}", rfc3339(fetched_at)),
         ];
         if let Some(etag) = &validators.etag {

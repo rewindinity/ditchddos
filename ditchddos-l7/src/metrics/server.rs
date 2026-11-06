@@ -238,12 +238,15 @@ pub(crate) fn render(sources: &MetricsSources, config: &DitchConfig) -> String {
         .map(|domain| domain.domain.as_str())
         .collect();
     metrics().render(&mut out, &domains);
-    let feeds: Vec<&str> = config
+    let mut feeds: Vec<&str> = config
         .feeds
         .sources
         .iter()
         .map(|source| source.name.as_str())
         .collect();
+    if config.feeds.countries.is_some() {
+        feeds.push(crate::feeds::COUNTRIES_JOB);
+    }
     metrics().render_feeds(&mut out, &feeds);
 
     if let Some(certs) = &sources.certs {

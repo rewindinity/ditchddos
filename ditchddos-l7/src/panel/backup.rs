@@ -4,6 +4,9 @@ use super::secrets::{redact, restore};
 use crate::cluster::{FileKind, SyncedFiles};
 use crate::config::DitchConfig;
 use crate::config_check::validate_config;
+#[cfg(test)]
+use crate::feeds::field_text;
+use crate::feeds::tar_entries;
 use crate::server::admin::Refusal;
 use async_compression::tokio::bufread::GzipDecoder;
 use async_compression::tokio::write::GzipEncoder;
@@ -63,48 +66,6 @@ fn tar_append(archive: &mut Vec<u8>, name: &str, bytes: &[u8]) -> bool {
     archive.extend_from_slice(bytes);
     archive.resize(archive.len().next_multiple_of(BLOCK), 0);
     true
-}
-
-fn field_text(field: &[u8]) -> &str {
-    let end = field
-        .iter()
-        .position(|byte| *byte == 0)
-        .unwrap_or(field.len());
-    std::str::from_utf8(&field[..end]).unwrap_or("").trim()
-}
-
-/// Regular files only; anything else in the archive is skipped.
-fn tar_entries(archive: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
-    let mut entries = Vec::new();
-    let mut offset = 0;
-    while offset + BLOCK <= archive.len() {
-        let header = &archive[offset..offset + BLOCK];
-        if header.iter().all(|byte| *byte == 0) {
-            break;
-        }
-        let size = usize::from_str_radix(field_text(&header[124..136]), 8)
-            .map_err(|_| "the archive has a damaged header".to_string())?;
-        let name = field_text(&header[..100]);
-        let prefix = field_text(&header[345..500]);
-        let name = if prefix.is_empty() {
-            name.to_owned()
-        } else {
-            format!("{prefix}/{name}")
-        };
-        let start = offset + BLOCK;
-        let end = start
-            .checked_add(size)
-            .filter(|end| *end <= archive.len())
-            .ok_or_else(|| "the archive is cut short".to_string())?;
-        if matches!(header[156], b'0' | 0) {
-            entries.push((
-                name.trim_start_matches("./").to_owned(),
-                archive[start..end].to_vec(),
-            ));
-        }
-        offset = start + size.next_multiple_of(BLOCK);
-    }
-    Ok(entries)
 }
 
 fn redacted_json(config: &DitchConfig, redacted: bool) -> Result<Vec<u8>, Refusal> {

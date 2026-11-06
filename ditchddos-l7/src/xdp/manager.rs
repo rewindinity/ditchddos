@@ -6,7 +6,9 @@ use super::{SetKind, SetSync, SyncStatus, XdpLimitValues};
 use crate::bans::{BanTarget, ManualBans, is_too_broad};
 use crate::challenge::unix_now;
 use crate::config::{ConfigEngine, DitchConfig, MonitorVerifyMode, XdpConfig};
-use crate::ipset::{IpSetCategory, IpSetManager, IpSetSnapshot, read_networks, strip_cidr_suffix};
+use crate::ipset::{
+    IpSetCategory, IpSetManager, IpSetSnapshot, read_networks_with, strip_cidr_suffix,
+};
 use crate::xdp::CIDR_SET_MANAGED;
 use ip_network::IpNetwork;
 use std::cmp::Ordering;
@@ -23,8 +25,9 @@ const EPHEMERAL_RANGE: &str = "/proc/sys/net/ipv4/ip_local_port_range";
 const DEFAULT_EPHEMERAL_FLOOR: u64 = 32_768;
 
 type Entry = (IpNetwork, CidrRule);
-/// An entry and the index of the list it came from.
-type Sourced = (IpNetwork, CidrRule, usize);
+/// An entry and the index of the list it came from. Kept small: a bad-network list puts millions
+/// of these in memory at once.
+type Sourced = (IpNetwork, CidrRule, u32);
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SyncReport {
@@ -230,39 +233,52 @@ impl XdpManager {
         sets: &IpSetSnapshot,
         manual_subnets: &[IpNetwork],
     ) -> Result<SyncReport, XdpError> {
-        let mut actual = self.maps.cidr_entries()?;
-        actual.sort_unstable_by_key(|(network, _)| *network);
-
         // First, so that an operator's block wins a prefix it shares with any list.
         let manual_rule = CidrRule::drop(
             PRESET_MANUAL_BLOCK,
             managed_set_id(PRESET_MANUAL_BLOCK, "manual"),
         );
-        let mut lists = vec![(manual_rule, manual_subnets.to_vec())];
         let mut reports = vec![SetSync::new("manual", SetKind::Manual, true)];
+        reports[0].prefixes = manual_subnets.len();
         let (selected, idle) = selected_sets(config, monitors, sets);
+        // Streamed straight into one buffer, and the live trie walked only after, so a
+        // bad-network list is never held twice.
+        let mut all: Vec<Sourced> = manual_subnets
+            .iter()
+            .map(|network| (*network, manual_rule, 0))
+            .collect();
+        let mut unreadable = Vec::new();
         for set in selected {
+            let list = u32::try_from(reports.len()).unwrap_or(u32::MAX);
             let mut report = SetSync::new(&set.name, set.kind, true);
-            match read_networks(&set.path) {
-                Ok(networks) => lists.push((set.rule, networks)),
+            let start = all.len();
+            match read_networks_with(&set.path, |network| all.push((network, set.rule, list))) {
+                Ok(count) => report.prefixes = count,
                 // The same as a failed reload: a list that cannot be read must not lift its blocks.
                 Err(err) => {
                     warn!(%err, set = set.name, "Keeping the loaded prefixes of an unreadable set");
+                    all.truncate(start);
                     report.error = Some(err.to_string());
-                    let kept = actual
-                        .iter()
-                        .filter(|(_, rule)| *rule == set.rule)
-                        .map(|(network, _)| *network);
-                    lists.push((set.rule, kept.collect()));
+                    unreadable.push((set.rule, list));
                 }
             }
             reports.push(report);
         }
-        for (report, (_, networks)) in reports.iter_mut().zip(&lists) {
-            report.prefixes = networks.len();
+
+        let mut actual = self.maps.cidr_entries()?;
+        actual.sort_unstable_by_key(|(network, _)| *network);
+        for (rule, list) in unreadable {
+            let start = all.len();
+            all.extend(
+                actual
+                    .iter()
+                    .filter(|(_, held)| *held == rule)
+                    .map(|(network, _)| (*network, rule, list)),
+            );
+            reports[list as usize].prefixes = all.len() - start;
         }
 
-        let merged = merge_sets(lists);
+        let merged = merge_sorted(all, reports.len());
         for (report, (too_broad, shadowed)) in reports
             .iter_mut()
             .zip(merged.too_broad.iter().zip(&merged.shadowed))
@@ -271,19 +287,20 @@ impl XdpManager {
             report.shadowed = *shadowed;
         }
         let plan = plan_changes(&actual, &merged.desired);
+        drop(actual);
         for (_, _, list) in &merged.desired {
-            reports[*list].loaded += 1;
+            reports[*list as usize].loaded += 1;
         }
         for list in &plan.kept_foreign {
-            reports[*list].kept_foreign += 1;
-            reports[*list].loaded -= 1;
+            reports[*list as usize].kept_foreign += 1;
+            reports[*list as usize].loaded -= 1;
         }
         let mut report = SyncReport {
             kept_foreign: plan.kept_foreign.len(),
             too_broad: merged.too_broad.iter().sum(),
             ..SyncReport::default()
         };
-        self.apply(plan, &mut report, &mut reports)?;
+        self.apply(&merged.desired, plan, &mut report, &mut reports)?;
 
         reports.extend(idle);
         self.maps.record_sync(SyncStatus {
@@ -297,37 +314,41 @@ impl XdpManager {
     /// Writes come first, so that replacing a list never leaves a gap in it.
     fn apply(
         &self,
+        desired: &[Sourced],
         plan: Plan,
         report: &mut SyncReport,
         sets: &mut [SetSync],
     ) -> Result<(), XdpError> {
-        let mut pending = self.write_until_full(&plan.write, report, sets)?;
+        let mut pending = self.write_until_full(desired, &plan.write, report, sets)?;
         for network in plan.remove {
             report.removed += usize::from(self.maps.remove_network(network)?);
         }
-        pending = self.write_until_full(pending, report, sets)?;
+        pending = self.write_until_full(desired, pending, report, sets)?;
         report.not_loaded = pending.len();
-        for (_, _, list) in pending {
-            sets[*list].not_loaded += 1;
-            sets[*list].loaded -= 1;
+        for index in pending {
+            let list = desired[*index as usize].2 as usize;
+            sets[list].not_loaded += 1;
+            sets[list].loaded -= 1;
         }
         Ok(())
     }
 
     fn write_until_full<'a>(
         &self,
-        entries: &'a [Sourced],
+        desired: &[Sourced],
+        writes: &'a [u32],
         report: &mut SyncReport,
         sets: &mut [SetSync],
-    ) -> Result<&'a [Sourced], XdpError> {
-        for (index, (network, rule, list)) in entries.iter().enumerate() {
-            match self.maps.insert_network(*network, *rule) {
+    ) -> Result<&'a [u32], XdpError> {
+        for (at, index) in writes.iter().enumerate() {
+            let (network, rule, list) = desired[*index as usize];
+            match self.maps.insert_network(network, rule) {
                 Ok(()) => {
                     report.written += 1;
-                    sets[*list].written += 1;
+                    sets[list as usize].written += 1;
                 }
                 Err(XdpError::Map(err)) if err.raw_os_error() == Some(libc::ENOSPC) => {
-                    return Ok(&entries[index..]);
+                    return Ok(&writes[at..]);
                 }
                 Err(err) => return Err(err),
             }
@@ -469,56 +490,68 @@ struct Merged {
     shadowed: Vec<usize>,
 }
 
-/// One entry per prefix, from the first list that holds it. Counts are per list.
+#[cfg(test)]
 fn merge_sets(lists: Vec<(CidrRule, Vec<IpNetwork>)>) -> Merged {
-    let mut merged = Merged {
-        too_broad: vec![0; lists.len()],
-        shadowed: vec![0; lists.len()],
-        ..Merged::default()
-    };
-    let mut all: Vec<Sourced> = lists
-        .into_iter()
-        .enumerate()
-        .flat_map(|(list, (rule, networks))| {
-            networks
-                .into_iter()
-                .map(move |network| (network, rule, list))
-        })
-        .collect();
-    all.sort_by_key(|(network, _, list)| (*network, *list));
+    let count = lists.len();
+    let mut all = Vec::new();
+    for (list, (rule, networks)) in lists.into_iter().enumerate() {
+        let list = u32::try_from(list).unwrap_or(u32::MAX);
+        all.extend(networks.into_iter().map(|network| (network, rule, list)));
+    }
+    merge_sorted(all, count)
+}
+
+/// One entry per prefix, from the first list that holds it. Counts are per list. Filtered in
+/// place, since a second copy of a bad-network list would double what a sync holds in memory.
+fn merge_sorted(mut all: Vec<Sourced>, lists: usize) -> Merged {
+    let mut too_broad = vec![0; lists];
+    let mut shadowed = vec![0; lists];
+    all.sort_unstable_by_key(|(network, _, list)| (*network, *list));
 
     let mut previous = None;
-    for entry @ (network, _, list) in all {
-        if previous == Some(network) {
-            merged.shadowed[list] += 1;
-            continue;
+    all.retain(|(network, _, list)| {
+        let list = *list as usize;
+        if previous == Some(*network) {
+            shadowed[list] += 1;
+            return false;
         }
-        previous = Some(network);
-        if is_too_broad(&network) {
-            merged.too_broad[list] += 1;
-        } else {
-            merged.desired.push(entry);
+        previous = Some(*network);
+        if is_too_broad(network) {
+            too_broad[list] += 1;
+            return false;
         }
+        true
+    });
+    all.shrink_to_fit();
+    Merged {
+        desired: all,
+        too_broad,
+        shadowed,
     }
-    merged
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Plan {
-    write: Vec<Sourced>,
+    /// Indices into the desired entries.
+    write: Vec<u32>,
     remove: Vec<IpNetwork>,
     /// The lists of the desired entries left to a foreign one.
-    kept_foreign: Vec<usize>,
+    kept_foreign: Vec<u32>,
 }
 
 /// Both slices are sorted, with one entry per prefix.
 fn plan_changes(actual: &[Entry], desired: &[Sourced]) -> Plan {
     let mut plan = Plan::default();
-    let (mut actual, mut desired) = (actual.iter().peekable(), desired.iter().peekable());
+    let mut actual = actual.iter().peekable();
+    let mut desired = desired
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| (u32::try_from(index).unwrap_or(u32::MAX), entry))
+        .peekable();
 
     loop {
         let order = match (actual.peek(), desired.peek()) {
-            (Some(have), Some(want)) => have.0.cmp(&want.0),
+            (Some(have), Some((_, want))) => have.0.cmp(&want.0),
             (Some(_), None) => Ordering::Less,
             (None, Some(_)) => Ordering::Greater,
             (None, None) => return plan,
@@ -532,13 +565,13 @@ fn plan_changes(actual: &[Entry], desired: &[Sourced]) -> Plan {
                     plan.remove.push(*network);
                 }
             }
-            Ordering::Greater => plan.write.extend(desired.next().copied()),
+            Ordering::Greater => plan.write.extend(desired.next().map(|(index, _)| index)),
             Ordering::Equal => {
-                if let (Some(have), Some(want)) = (actual.next(), desired.next()) {
+                if let (Some(have), Some((index, want))) = (actual.next(), desired.next()) {
                     if !have.1.is_managed() {
                         plan.kept_foreign.push(want.2);
                     } else if have.1 != want.1 {
-                        plan.write.push(*want);
+                        plan.write.push(index);
                     }
                 }
             }
@@ -570,7 +603,7 @@ mod tests {
         entries
     }
 
-    fn from_list(entries: &[(&str, CidrRule)], list: usize) -> Vec<Sourced> {
+    fn from_list(entries: &[(&str, CidrRule)], list: u32) -> Vec<Sourced> {
         sorted(entries)
             .into_iter()
             .map(|(network, rule)| (network, rule, list))
@@ -594,7 +627,7 @@ mod tests {
 
         let plan = plan_changes(&actual, &desired);
 
-        assert_eq!(plan.write, from_list(&[("203.0.113.0/24", BAD)], 0));
+        assert_eq!(plan.write, [1], "203.0.113.0/24");
         assert_eq!(plan.remove, [network("198.51.100.0/24")]);
     }
 
@@ -605,7 +638,7 @@ mod tests {
 
         let plan = plan_changes(&actual, &desired);
 
-        assert_eq!(plan.write, desired);
+        assert_eq!(plan.write, [0]);
         assert!(plan.remove.is_empty());
     }
 

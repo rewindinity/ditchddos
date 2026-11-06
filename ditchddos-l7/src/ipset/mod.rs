@@ -4,7 +4,7 @@ mod snapshot;
 
 use crate::layout::DirectoryLayout;
 use arc_swap::{ArcSwap, Guard};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -75,10 +75,13 @@ pub struct IpSetReloadReport {
 }
 
 type IpSetSources = [(IpSetCategory, PathBuf); 4];
+/// Category and lower-cased name.
+pub type SetKey = (IpSetCategory, String);
 
 #[derive(Debug)]
 struct Inner {
     sources: IpSetSources,
+    xdp_only: ArcSwap<BTreeSet<SetKey>>,
     current: ArcSwap<IpSetSnapshot>,
     /// Stops a slower, older reload from overwriting the result of a newer one.
     reload_lock: Mutex<()>,
@@ -111,10 +114,11 @@ impl IpSetManager {
             ),
         ];
 
-        let (snapshot, _) = build_off_runtime(sources.clone(), 1).await?;
+        let (snapshot, _) = build_off_runtime(sources.clone(), BTreeSet::new(), 1).await?;
         Ok(Self {
             inner: Arc::new(Inner {
                 sources,
+                xdp_only: ArcSwap::default(),
                 current: ArcSwap::from_pointee(snapshot),
                 reload_lock: Mutex::new(()),
                 changes: watch::Sender::new(()),
@@ -148,30 +152,54 @@ impl IpSetManager {
 
         let generation = self.load().generation() + 1;
         let sources = self.inner.sources.clone();
-        let (snapshot, report) = build_off_runtime(sources, generation).await?;
+        let xdp_only = BTreeSet::clone(&self.inner.xdp_only.load());
+        let (snapshot, report) = build_off_runtime(sources, xdp_only, generation).await?;
 
         self.inner.current.store(Arc::new(snapshot));
         self.inner.changes.send_replace(());
         Ok(report)
     }
+
+    /// Leaves these sets out of the L7 table from now on, and reloads if that changes anything.
+    /// A failed reload keeps the previous choice, so the next call tries again.
+    pub async fn set_xdp_only(&self, sets: BTreeSet<SetKey>) -> Result<bool, IpSetError> {
+        if **self.inner.xdp_only.load() == sets {
+            return Ok(false);
+        }
+        let previous = self.inner.xdp_only.swap(Arc::new(sets));
+        match self.reload().await {
+            Ok(_) => Ok(true),
+            Err(err) => {
+                self.inner.xdp_only.store(previous);
+                Err(err)
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn xdp_only(&self) -> Arc<BTreeSet<SetKey>> {
+        self.inner.xdp_only.load_full()
+    }
 }
 
 async fn build_off_runtime(
     sources: IpSetSources,
+    xdp_only: BTreeSet<SetKey>,
     generation: u64,
 ) -> Result<(IpSetSnapshot, IpSetReloadReport), IpSetError> {
-    tokio::task::spawn_blocking(move || build_snapshot(&sources, generation)).await?
+    tokio::task::spawn_blocking(move || build_snapshot(&sources, &xdp_only, generation)).await?
 }
 
 fn build_snapshot(
     sources: &IpSetSources,
+    xdp_only: &BTreeSet<SetKey>,
     generation: u64,
 ) -> Result<(IpSetSnapshot, IpSetReloadReport), IpSetError> {
     let started = Instant::now();
 
     let mut loaded = Vec::new();
     for (category, dir) in sources {
-        load_category(*category, dir, &mut loaded)?;
+        load_category(*category, dir, xdp_only, &mut loaded)?;
     }
 
     let snapshot = IpSetSnapshot::build(generation, loaded);
@@ -201,12 +229,29 @@ fn build_snapshot(
 fn load_category(
     category: IpSetCategory,
     dir: &Path,
+    xdp_only: &BTreeSet<SetKey>,
     loaded: &mut Vec<LoadedSet>,
 ) -> Result<(), IpSetError> {
     let mut seen: HashMap<String, PathBuf> = HashMap::new();
 
     for path in list_cidr_files(dir)? {
-        let set = load_set(category, path)?;
+        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+        let set = if xdp_only.contains(&(category, stem.to_ascii_lowercase())) {
+            LoadedSet {
+                info: IpSetInfo {
+                    category,
+                    name: set_name(category, &stem),
+                    path,
+                    ipv4_prefixes: 0,
+                    ipv6_prefixes: 0,
+                    invalid_lines: 0,
+                    in_l7: false,
+                },
+                networks: Vec::new(),
+            }
+        } else {
+            load_set(category, path)?
+        };
 
         // Names are matched case-insensitively, so `pl.cidr` and `PL.cidr` would be ambiguous.
         let key = set.info.name.to_ascii_lowercase();
@@ -274,6 +319,63 @@ pub(crate) fn read_networks(path: &Path) -> Result<Vec<IpNetwork>, IpSetError> {
     Ok(parse_file(path)?.networks)
 }
 
+/// Line by line, for lists too large to hold twice. Returns how many prefixes it passed on; a
+/// file with no valid entry fails as a reload would, after `each` saw nothing.
+pub(crate) fn read_networks_with(
+    path: &Path,
+    mut each: impl FnMut(IpNetwork),
+) -> Result<usize, IpSetError> {
+    use std::io::BufRead;
+    let read_error = |source| IpSetError::ReadFile {
+        path: path.to_path_buf(),
+        source,
+    };
+    let mut reader =
+        std::io::BufReader::with_capacity(256 * 1024, fs::File::open(path).map_err(read_error)?);
+    let (mut count, mut invalid_lines, mut first_invalid) = (0, 0, None);
+    let mut line = Vec::new();
+    for number in 1.. {
+        line.clear();
+        if reader.read_until(b'\n', &mut line).map_err(read_error)? == 0 {
+            break;
+        }
+        let text = String::from_utf8_lossy(&line);
+        let text = if number == 1 {
+            text.trim_start_matches('\u{feff}')
+        } else {
+            &text
+        };
+        match classify_cidr_line(text) {
+            CidrLine::Blank => {}
+            CidrLine::Network(network) => {
+                count += 1;
+                each(network);
+            }
+            CidrLine::Range(start, end) => {
+                for network in range_to_networks(start, end).unwrap_or_default() {
+                    count += 1;
+                    each(network);
+                }
+            }
+            CidrLine::Invalid(entry) => {
+                invalid_lines += 1;
+                first_invalid.get_or_insert_with(|| InvalidCidrLine {
+                    line: number,
+                    text: entry.chars().take(64).collect(),
+                });
+            }
+        }
+    }
+    match first_invalid {
+        Some(first_invalid) if count == 0 => Err(IpSetError::NoValidEntries {
+            path: path.to_path_buf(),
+            invalid_lines,
+            first_invalid,
+        }),
+        _ => Ok(count),
+    }
+}
+
 fn load_set(category: IpSetCategory, path: PathBuf) -> Result<LoadedSet, IpSetError> {
     let parsed = parse_file(&path)?;
 
@@ -288,22 +390,59 @@ fn load_set(category: IpSetCategory, path: PathBuf) -> Result<LoadedSet, IpSetEr
     }
 
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-    let name = match category {
-        IpSetCategory::GeoIp => stem.to_ascii_uppercase(),
-        IpSetCategory::Malicious | IpSetCategory::Uptime | IpSetCategory::Proxies => {
-            stem.into_owned()
-        }
-    };
-
     Ok(LoadedSet {
         info: IpSetInfo {
             category,
-            name,
+            name: set_name(category, &stem),
             path,
             ipv4_prefixes: 0,
             ipv6_prefixes: 0,
             invalid_lines: parsed.invalid_lines,
+            in_l7: true,
         },
         networks: parsed.networks,
     })
+}
+
+fn set_name(category: IpSetCategory, stem: &str) -> String {
+    match category {
+        IpSetCategory::GeoIp => stem.to_ascii_uppercase(),
+        IpSetCategory::Malicious | IpSetCategory::Uptime | IpSetCategory::Proxies => {
+            stem.to_owned()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streaming_a_list_reads_what_a_reload_reads() {
+        let dir = tempfile::TempDir::new().expect("dir");
+        let path = dir.path().join("x.cidr");
+        fs::write(
+            &path,
+            "\u{feff}45.1.1.1\r\n# c\n45.2.0.0/16 ; note\n46.1.1.1-46.1.1.2\nnope\n2a01::/32",
+        )
+        .expect("write");
+        let mut streamed = Vec::new();
+        let count = read_networks_with(&path, |network| streamed.push(network)).expect("read");
+        assert_eq!(streamed, read_networks(&path).expect("whole"));
+        assert_eq!(count, 5);
+
+        fs::write(&path, "<html>\n</html>\n").expect("garbage");
+        let mut seen = 0;
+        let err = read_networks_with(&path, |_| seen += 1).expect_err("garbage");
+        assert!(matches!(
+            err,
+            IpSetError::NoValidEntries {
+                invalid_lines: 2,
+                ..
+            }
+        ));
+        assert_eq!(seen, 0);
+        fs::write(&path, "").expect("empty");
+        assert_eq!(read_networks_with(&path, |_| {}).expect("empty"), 0);
+    }
 }

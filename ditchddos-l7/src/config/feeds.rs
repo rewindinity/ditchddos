@@ -1,6 +1,7 @@
 use super::Ratio;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
+use std::collections::BTreeMap;
 
 /// Shared, so every node knows which files a feed owns, and which of them stay out of the file
 /// sync when each node fetches for itself.
@@ -9,6 +10,48 @@ use serde_json::{Map, Value};
 pub struct FeedsConfig {
     pub fetch_on: FetchOn,
     pub sources: Vec<FeedSourceConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub countries: Option<CountriesConfig>,
+}
+
+/// Which country sets `ipsets/geoip/<ISO>.cidr` are managed, and who fills each: `ripe` (the
+/// RIPEstat job), `upload` (the operator), or the name of a `csv` or `archive` feed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CountriesConfig {
+    #[serde(default = "default_country_provider")]
+    pub provider: String,
+    #[serde(default)]
+    pub codes: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub overrides: BTreeMap<String, String>,
+    /// For the RIPEstat job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<FeedSchedule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_entries: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_shrink_ratio: Option<Ratio>,
+}
+
+pub const PROVIDER_RIPE: &str = "ripe";
+pub const PROVIDER_UPLOAD: &str = "upload";
+
+fn default_country_provider() -> String {
+    PROVIDER_RIPE.to_string()
+}
+
+impl Default for CountriesConfig {
+    fn default() -> Self {
+        Self {
+            provider: default_country_provider(),
+            codes: Vec::new(),
+            overrides: BTreeMap::new(),
+            schedule: None,
+            min_entries: None,
+            max_shrink_ratio: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -54,6 +97,53 @@ pub enum FeedFormat {
     Plain,
     /// The first whitespace-separated field of each line that is an address or prefix.
     Columns,
+    /// A country database: one CSV holding every country, plain, gzipped or zipped.
+    Csv,
+    /// A `.tar.gz` or `.zip` of `<ISO>.cidr` or `<ISO>.txt` files.
+    Archive,
+}
+
+impl FeedFormat {
+    /// Fills several country sets at once instead of one file named after the source.
+    #[must_use]
+    pub const fn is_country_database(self) -> bool {
+        matches!(self, Self::Csv | Self::Archive)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FeedLayer {
+    L7,
+    Xdp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CsvLayout {
+    /// `start,end,country`, no header.
+    #[default]
+    DbipCountryLite,
+    /// The Blocks files joined with the Locations file on `geoname_id`, from the vendor's zip.
+    MaxmindGeolite2,
+    Custom,
+}
+
+/// Columns count from 1. A custom layout names `network`, or `start` and `end`, plus `country`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CsvOptions {
+    pub layout: CsvLayout,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub country: Option<u8>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub header: bool,
 }
 
 /// Every field but `name` may come from `preset`; a field given here wins.
@@ -83,6 +173,11 @@ pub struct FeedSourceConfig {
     pub min_entries: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_shrink_ratio: Option<Ratio>,
+    /// `["xdp"]` keeps a large drop list out of the L7 table while XDP enforces it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layers: Option<Vec<FeedLayer>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub csv: Option<CsvOptions>,
 }
 
 impl FeedSourceConfig {
@@ -101,7 +196,16 @@ impl FeedSourceConfig {
             min_prefix_v6: None,
             min_entries: None,
             max_shrink_ratio: None,
+            layers: None,
+            csv: None,
         }
+    }
+
+    #[must_use]
+    pub fn xdp_only(&self) -> bool {
+        self.layers
+            .as_ref()
+            .is_some_and(|layers| !layers.contains(&FeedLayer::L7))
     }
 }
 

@@ -57,10 +57,15 @@ pub struct ListParser {
 impl ListParser {
     #[must_use]
     pub fn new(source: &ResolvedSource) -> Self {
+        Self::with_format(source.format, source.min_prefix_v4, source.min_prefix_v6)
+    }
+
+    #[must_use]
+    pub fn with_format(format: FeedFormat, min_v4: u8, min_v6: u8) -> Self {
         Self {
-            format: source.format,
-            min_v4: source.min_prefix_v4,
-            min_v6: source.min_prefix_v6,
+            format,
+            min_v4,
+            min_v6,
             set: RangeSet::new(),
             too_broad: 0,
             invalid_lines: 0,
@@ -68,20 +73,27 @@ impl ListParser {
         }
     }
 
+    /// Of a list that is not one line per entry.
+    pub fn entry(&mut self, raw: &str) {
+        match classify_cidr_line(raw) {
+            CidrLine::Blank => {}
+            CidrLine::Network(network) => self.add(network),
+            CidrLine::Range(start, end) => self.add_range(start, end),
+            CidrLine::Invalid(entry) => self.invalid(entry),
+        }
+    }
+
+    pub fn add_range(&mut self, start: std::net::IpAddr, end: std::net::IpAddr) {
+        for network in range_to_networks(start, end).unwrap_or_default() {
+            self.add(network);
+        }
+    }
+
     pub fn line(&mut self, raw: &[u8]) {
         let text = String::from_utf8_lossy(raw);
         let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
         match self.format {
-            FeedFormat::Plain => match classify_cidr_line(text) {
-                CidrLine::Blank => {}
-                CidrLine::Network(network) => self.add(network),
-                CidrLine::Range(start, end) => {
-                    for network in range_to_networks(start, end).unwrap_or_default() {
-                        self.add(network);
-                    }
-                }
-                CidrLine::Invalid(entry) => self.invalid(entry),
-            },
+            FeedFormat::Plain | FeedFormat::Csv | FeedFormat::Archive => self.entry(text),
             FeedFormat::Columns => {
                 let data = text.split('#').next().unwrap_or_default().trim();
                 if data.is_empty() {
@@ -95,7 +107,7 @@ impl ListParser {
         }
     }
 
-    fn add(&mut self, network: IpNetwork) {
+    pub fn add(&mut self, network: IpNetwork) {
         let floor = if network.is_ipv4() {
             self.min_v4
         } else {
@@ -108,7 +120,7 @@ impl ListParser {
         }
     }
 
-    fn invalid(&mut self, entry: &str) {
+    pub fn invalid(&mut self, entry: &str) {
         self.invalid_lines += 1;
         self.first_invalid
             .get_or_insert_with(|| entry.chars().take(MAX_SAMPLE_CHARS).collect());

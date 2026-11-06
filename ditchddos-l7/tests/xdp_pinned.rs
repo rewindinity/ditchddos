@@ -1164,3 +1164,129 @@ async fn the_controller_follows_the_mode_and_protects_the_listeners() {
     maps.write_synproxy_ports(&ports).expect("restore");
     maps.write_quic(&quic).expect("restore");
 }
+
+/// Kernel memory of the LPM tries, from the descriptors this process holds.
+fn trie_memlock() -> u64 {
+    let mut total = 0;
+    for entry in fs::read_dir("/proc/self/fdinfo").expect("fdinfo").flatten() {
+        let Ok(info) = fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        let field = |name: &str| {
+            info.lines()
+                .find_map(|line| line.strip_prefix(name))
+                .map(str::trim)
+        };
+        if field("map_type:") == Some("11") {
+            total += field("memlock:")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+        }
+    }
+    total
+}
+
+fn slab_kib() -> u64 {
+    fs::read_to_string("/proc/meminfo")
+        .expect("meminfo")
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("Slab:")?
+                .trim()
+                .strip_suffix("kB")?
+                .trim()
+                .parse()
+                .ok()
+        })
+        .unwrap_or(0)
+}
+
+fn peak_rss_kib() -> u64 {
+    fs::read_to_string("/proc/self/status")
+        .expect("status")
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("VmHWM:")?
+                .trim()
+                .strip_suffix("kB")?
+                .trim()
+                .parse()
+                .ok()
+        })
+        .unwrap_or(0)
+}
+
+/// `DITCHDDOS_TEST_BITWIRE=<inbound.txt>`: the real bad-network list through the XDP sync, with
+/// timings, trie memory and the writes an unchanged or slightly changed list costs.
+#[tokio::test]
+#[ignore = "needs CAP_BPF, pinned maps and the downloaded bitwire list"]
+async fn a_bitwire_sized_list_syncs_within_budget() {
+    let Some(path) = std::env::var_os("DITCHDDOS_TEST_BITWIRE") else {
+        return;
+    };
+    let list = fs::read_to_string(path).expect("list");
+    let node = Node::start().await;
+    let memlock_before = trie_memlock();
+    let slab_before = slab_kib();
+    node.write_malicious("bitwire", &list);
+    let started = Instant::now();
+    node.reload().await;
+    println!("bitwire: L7 load {} ms", started.elapsed().as_millis());
+
+    node.configure(|xdp| select(&mut xdp.xdp_malicious_sets, &["bitwire"]));
+    let started = Instant::now();
+    let first = node.sync();
+    println!(
+        "bitwire: first full sync {} ms, {first:?}, trie memlock {} MiB more, kernel slab {} MiB more, peak RSS {} MiB",
+        started.elapsed().as_millis(),
+        (trie_memlock() - memlock_before) >> 20,
+        slab_kib().saturating_sub(slab_before) >> 10,
+        peak_rss_kib() >> 10
+    );
+    assert_eq!(first.not_loaded, 0, "the trie holds the whole list");
+
+    node.reload().await;
+    let started = Instant::now();
+    let unchanged = node.sync();
+    println!(
+        "bitwire: walk of an unchanged list {} ms, {unchanged:?}",
+        started.elapsed().as_millis()
+    );
+    assert_eq!(
+        (unchanged.written, unchanged.removed),
+        (0, 0),
+        "zero map writes"
+    );
+
+    let mut changed: Vec<String> = list
+        .lines()
+        .enumerate()
+        .filter(|(index, _)| index % 100 != 0)
+        .map(|(_, line)| line.to_string())
+        .collect();
+    let added = changed.len() / 99;
+    changed.extend(
+        (0..added).map(|n| format!("100.{}.{}.{}", 64 + n / 65_536 % 64, n / 256 % 256, n % 256)),
+    );
+    node.write_malicious("bitwire", &(changed.join("\n") + "\n"));
+    node.reload().await;
+    let started = Instant::now();
+    let update = node.sync();
+    println!(
+        "bitwire: a 1% update {} ms, {update:?}",
+        started.elapsed().as_millis()
+    );
+    assert!(update.written >= added && update.removed > 0);
+
+    node.configure(|xdp| select(&mut xdp.xdp_malicious_sets, &[]));
+    let started = Instant::now();
+    let removed = node.sync();
+    println!(
+        "bitwire: deselecting {} ms, {removed:?}",
+        started.elapsed().as_millis()
+    );
+    assert_eq!(
+        removed.removed,
+        first.written - update.removed + update.written
+    );
+}

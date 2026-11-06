@@ -571,6 +571,33 @@ impl ClusterManager {
         .await
     }
 
+    pub async fn countries(&self) -> Vec<NodeReply<crate::feeds::CountriesReport>> {
+        self.on_every_node(|client, node| async move { client.countries(&node).await })
+            .await
+    }
+
+    /// Starts the job on every worker and returns at once.
+    pub async fn update_countries(
+        &self,
+        codes: &[String],
+    ) -> Vec<NodeReply<crate::feeds::CountriesReport>> {
+        let body = Bytes::from(serde_json::to_vec(&codes).unwrap_or_default());
+        self.on_every_node(move |client, node| {
+            let body = body.clone();
+            async move { client.update_countries(&node, body).await }
+        })
+        .await
+    }
+
+    pub async fn apply_held_country(&self, iso: &str) -> Vec<NodeReply<crate::feeds::RunRecord>> {
+        let iso = Arc::new(iso.to_owned());
+        self.on_every_node(move |client, node| {
+            let iso = Arc::clone(&iso);
+            async move { client.apply_held_country(&node, &iso).await }
+        })
+        .await
+    }
+
     pub async fn apply_held_feed(&self, name: &str) -> Vec<NodeReply<crate::feeds::RunRecord>> {
         let name = Arc::new(name.to_owned());
         self.on_every_node(move |client, node| {

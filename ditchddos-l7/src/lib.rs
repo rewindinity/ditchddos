@@ -170,6 +170,7 @@ impl RuntimeContext {
                 .await?;
                 xdp::SynProxyController::new(Arc::clone(&maps), config_engine.clone(), mode)
                     .start();
+                xdp::spawn_offload(Arc::clone(&maps), config_engine.clone(), ip_sets.clone());
                 BanBackend::Xdp(maps)
             }
             None => BanBackend::Memory(BanTable::default()),

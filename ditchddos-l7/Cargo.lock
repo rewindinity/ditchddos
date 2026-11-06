@@ -569,6 +569,7 @@ dependencies = [
  "clap",
  "criterion",
  "dashmap",
+ "flate2",
  "futures-util",
  "h3",
  "h3-quinn",

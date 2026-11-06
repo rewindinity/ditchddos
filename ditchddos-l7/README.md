@@ -147,6 +147,7 @@ has a default, so a file needs only what differs; the panel edits all of it. A n
 | `metrics`          | `enabled` (on), `bind` (`127.0.0.1:9100`), `bearer_token`, `tls`.                                                          |
 | `logging`          | `format`: `text` or `json`.                                                                                                |
 | `notifications`    | Discord webhooks (kept on the panel node) and the attack detection thresholds every WAF node uses.                         |
+| `feeds`            | Lists that update themselves into `ipsets/`, and the country sets, below.                                                  |
 | `ja4_tool_fingerprints` | JA4 fingerprints of tools, added to the built-in list for every domain.                                               |
 | `global_cache_max_bytes` | Memory for the response cache across domains (1 GiB).                                                                |
 | `domains`          | One entry per protected domain or `*.wildcard`, below.                                                                     |
@@ -182,6 +183,41 @@ Each entry of `domains`:
 A WAF action is `pass`, `drop`, `challenge` or `full-drop` (which bans the client, at L3 when XDP
 enforces), or an object such as `{ "action": "full-drop", "ban_secs": 86400 }` or
 `{ "action": "challenge", "challenge": "turnstile" }`.
+
+### Feeds
+
+`feeds.sources` downloads lists on a schedule (`"manual"`, `{ "every": "12h" }` or
+`{ "cron": "15 */6 * * *" }`) into `ipsets/<category>/<name>.cidr`, through guards that drop prefixes
+broader than `/8` or `/16`, non-global addresses and protected ones from drop lists, refuse a result
+under `min_entries` and hold one that shrank under `max_shrink_ratio` until "Apply anyway". Presets:
+`hetrixtools`, `uptimerobot`, `betterstack` (uptime monitors) and `bitwire_inbound` (bad networks,
+every 6 h, up to 128 MiB). `"layers": ["xdp"]` on a malicious or GeoIP source keeps the list out of
+L7's table while XDP enforces it whole; L7 loads it again within a second when XDP stops, and keeps
+it on nodes with `trusted_proxies`, since XDP sees only the proxy there.
+
+`feeds.countries` fills `ipsets/geoip/<ISO>.cidr`:
+
+```json
+"countries": {
+  "provider": "ripe",
+  "codes": ["CN", "RU", "PL", "DE"],
+  "overrides": { "PL": "upload", "DE": "dbip" },
+  "schedule": { "every": "24h" }
+}
+```
+
+- `ripe` asks RIPEstat's `country-resource-list` one country at a time, 300 ms apart, at most every
+  6 hours. It lists what the RIRs **registered** to a country, not where addresses are used: complete
+  and free of upkeep, but it includes unannounced space and space used abroad.
+- `upload` leaves the country to you: the IP sets upload (`<ISO>.cidr` or `<ISO>.txt`, ranges
+  allowed) or `POST /api/countries/import` with a `.tar.gz` or `.zip` of country files, or a CSV with
+  every country (`layout` `dbip_country_lite`, `maxmind_geolite2` from the vendor's zip, or `custom`
+  columns). Countries RIPEstat or a feed fills are skipped.
+- A feed name: a source with `"format": "csv"` or `"archive"` and `"category": "geoip"` fills the
+  countries assigned to it from a vendor download. Its URL is treated as a secret.
+
+`ditchddos feeds update countries` runs the RIPEstat job now; `ditchddos feeds update` runs every
+feed and the job.
 
 ### The base directory
 
@@ -274,3 +310,25 @@ Target CPU and softirq are shares of all four vCPUs; L7 CPU is a share of one.
 The virtual link is one QEMU thread per direction and tops out at about 270,000 packets a second,
 which caps every packet flood above. Run it with
 `tests/deploy/load-test.sh` (about five minutes; `SECONDS_PER_PHASE` changes the length of a phase).
+
+### The bitwire list
+
+Measured on 2026-11-06, same host, release build, the XDP figures in a KVM guest with 2 vCPUs and
+6 GiB. The list was 67.1 MB with 4,666,927 lines (2,956 IPv6), already aggregated: after the guards
+it holds 4,663,946 IPv4 and 2,956 IPv6 prefixes, 26 non-global entries having been removed.
+
+| Step | Time | Memory |
+| --- | --- | --- |
+| Parse and guard a download | 0.3 s | |
+| First update, from download to reloaded sets | 1.5 s | |
+| Update answered `304`, or a download with nothing changed | 6 ms, no reload | |
+| First XDP sync | 4.7 s, 4,666,927 writes | kernel slab +569 MiB |
+| Any later sync: walking the live trie | 8.4 s, zero writes when unchanged | |
+| A 1% change | 9.1 s, 46,669 writes and 46,670 deletes | |
+| L7 with `"layers": ["xdp"]`, XDP enforcing | | RSS +12 MB, peak +241 MB |
+| L7 keeping the list in its own table | | RSS +104 MB, peak +327 MB |
+
+The peaks come from the sync, which holds the list and the walked trie side by side. The trie walk
+needs two system calls per prefix and runs whenever any set reloads, so it bounds how quickly
+changes to other sets reach XDP while this list is selected. The map's own `memlock` figure
+(142 MiB) undercounts the trie, whose nodes come from the slab.

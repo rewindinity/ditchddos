@@ -192,9 +192,29 @@ impl Fetcher {
         max_bytes: u64,
         sink: &mut (dyn FnMut(&[u8]) + Send),
     ) -> Result<Fetched, String> {
+        self.fetch_accepting(
+            "text/plain, */*",
+            url,
+            allow_insecure,
+            validators,
+            max_bytes,
+            sink,
+        )
+        .await
+    }
+
+    pub async fn fetch_accepting(
+        &self,
+        accept: &'static str,
+        url: &FeedUrl,
+        allow_insecure: bool,
+        validators: &Validators,
+        max_bytes: u64,
+        sink: &mut (dyn FnMut(&[u8]) + Send),
+    ) -> Result<Fetched, String> {
         tokio::time::timeout(
             TOTAL_TIMEOUT,
-            self.follow(url, allow_insecure, validators, max_bytes, sink),
+            self.follow(accept, url, allow_insecure, validators, max_bytes, sink),
         )
         .await
         .map_err(|_| format!("no complete answer within {} s", TOTAL_TIMEOUT.as_secs()))?
@@ -202,6 +222,7 @@ impl Fetcher {
 
     async fn follow(
         &self,
+        accept: &'static str,
         url: &FeedUrl,
         allow_insecure: bool,
         validators: &Validators,
@@ -213,7 +234,7 @@ impl Fetcher {
             return Err("only HTTPS is fetched unless `allow_insecure` is true".to_string());
         }
         for redirects in 0..=MAX_REDIRECTS {
-            let response = self.request(&url, validators).await?;
+            let response = self.request(&url, validators, accept).await?;
             let status = response.status();
             if status.is_redirection() && status != StatusCode::NOT_MODIFIED {
                 let location = response
@@ -244,6 +265,7 @@ impl Fetcher {
         &self,
         url: &FeedUrl,
         validators: &Validators,
+        accept: &'static str,
     ) -> Result<http::Response<Incoming>, String> {
         let stream = tokio::time::timeout(CONNECT_TIMEOUT, self.connect(url))
             .await
@@ -266,7 +288,7 @@ impl Fetcher {
             .uri(&url.path)
             .header(HOST, url.authority())
             .header(USER_AGENT, CLIENT_NAME)
-            .header(ACCEPT, "text/plain, */*")
+            .header(ACCEPT, accept)
             .header(ACCEPT_ENCODING, "gzip")
             .header(CONNECTION, "close");
         if let Some(etag) = &validators.etag {

@@ -351,6 +351,11 @@ async fn every_api_route_needs_a_session() {
         (Method::POST, "/api/feeds/monitors/update"),
         (Method::POST, "/api/feeds/monitors/apply-held"),
         (Method::GET, "/api/feeds/monitors/history"),
+        (Method::GET, "/api/countries"),
+        (Method::POST, "/api/countries/update"),
+        (Method::POST, "/api/countries/import"),
+        (Method::POST, "/api/countries/PL/apply-held"),
+        (Method::GET, "/api/countries/PL/history"),
         (Method::GET, "/api/templates/403.html"),
         (Method::PUT, "/api/templates/403.html"),
         (Method::GET, "/api/bans"),
@@ -2461,7 +2466,15 @@ async fn feeds_are_listed_updated_on_request_and_own_their_files() {
         .iter()
         .filter_map(|preset| preset["name"].as_str())
         .collect();
-    assert_eq!(presets, ["hetrixtools", "uptimerobot", "betterstack"]);
+    assert_eq!(
+        presets,
+        [
+            "hetrixtools",
+            "uptimerobot",
+            "betterstack",
+            "bitwire_inbound"
+        ]
+    );
     assert_eq!(view["nodes"][0]["node"], "edge-1");
     assert_eq!(
         view["nodes"][0]["report"]["feeds"][0]["file"],
@@ -2532,5 +2545,135 @@ async fn feeds_are_listed_updated_on_request_and_own_their_files() {
         .send(Method::POST, "/api/feeds/nope/update", Vec::new(), &call)
         .await;
     assert_eq!(unknown.status, StatusCode::NOT_FOUND);
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn countries_are_listed_imported_and_guarded_by_who_fills_them() {
+    let harness = start(|config| {
+        config.feeds = serde_json::from_value(json!({ "countries": {
+            "provider": "upload", "codes": ["PL", "DE"], "overrides": { "DE": "ripe" },
+            "schedule": "manual",
+        } }))
+        .expect("feeds");
+        config.xdp.xdp_geoblock_sets = vec!["DE".into()];
+    })
+    .await;
+    let call = harness.login().await;
+
+    let renamed = harness
+        .send(
+            Method::PUT,
+            "/api/ipsets/geoip/pl.txt",
+            b"45.10.0.0-45.10.1.255\n".to_vec(),
+            &call,
+        )
+        .await;
+    assert_eq!(renamed.status, StatusCode::OK, "{:?}", renamed.body);
+    let sets = renamed.json();
+    assert_eq!(sets[0]["file"], "pl.cidr");
+    assert_eq!(sets[0]["ipv4_prefixes"], 1, "a range becomes its prefix");
+    assert_eq!(sets[0]["in_l7"], true);
+
+    let refused = harness
+        .send(
+            Method::PUT,
+            "/api/ipsets/geoip/DE.cidr",
+            b"45.1.1.1\n".to_vec(),
+            &call,
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::CONFLICT);
+    assert!(refused.error().contains("RIPEstat"), "{}", refused.error());
+
+    let csv =
+        "45.20.0.0,45.20.255.255,DE\n45.40.0.0,45.40.255.255,FR\n45.50.0.0,45.50.255.255,ZZ\n";
+    let preview = harness
+        .send(
+            Method::POST,
+            "/api/countries/import?format=csv&layout=dbip_country_lite&dry_run=true",
+            csv.as_bytes().to_vec(),
+            &call,
+        )
+        .await;
+    assert_eq!(preview.status, StatusCode::OK, "{:?}", preview.body);
+    let preview = preview.json();
+    assert_eq!(preview["dry_run"], true);
+    assert_eq!(preview["database"]["unknown_country"], 1);
+    assert_eq!(preview["skipped"][0]["iso"], "DE");
+    assert_eq!(preview["countries"][0]["iso"], "FR");
+
+    let imported = harness
+        .send(
+            Method::POST,
+            "/api/countries/import?format=csv",
+            csv.as_bytes().to_vec(),
+            &call,
+        )
+        .await;
+    assert_eq!(imported.status, StatusCode::OK, "{:?}", imported.body);
+    let country = harness
+        .ip_sets
+        .load()
+        .lookup("45.40.0.1".parse().expect("ip"))
+        .country()
+        .map(str::to_owned);
+    assert_eq!(country.as_deref(), Some("FR"));
+    activity_has(&harness, &call, |entry| {
+        entry["kind"] == "import" && entry["summary"] == "Imported country sets: FR"
+    })
+    .await;
+
+    let view = harness.get("/api/countries", &call).await;
+    assert_eq!(view.status, StatusCode::OK, "{:?}", view.body);
+    let view = view.json();
+    assert_eq!(view["used"]["DE"]["xdp"], true);
+    let report = &view["nodes"][0]["report"];
+    assert_eq!(report["configured"], true);
+    let listed: Vec<(&str, Value)> = report["countries"]
+        .as_array()
+        .expect("countries")
+        .iter()
+        .map(|country| {
+            (
+                country["iso"].as_str().unwrap_or(""),
+                country["provider"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            ("DE", json!("ripe")),
+            ("FR", Value::Null),
+            ("PL", json!("upload")),
+        ]
+    );
+
+    let not_ripe = harness
+        .post_json(
+            Method::POST,
+            "/api/countries/update",
+            &json!({ "codes": ["PL"] }),
+            &call,
+        )
+        .await;
+    assert_eq!(not_ripe.status, StatusCode::CONFLICT);
+    assert!(
+        not_ripe.error().contains("PL is filled by upload"),
+        "{}",
+        not_ripe.error()
+    );
+    let bad = harness
+        .send(
+            Method::POST,
+            "/api/countries/import?format=zip",
+            Vec::new(),
+            &call,
+        )
+        .await;
+    assert_eq!(bad.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let history = harness.get("/api/countries/FR/history", &call).await;
+    assert_eq!(history.json()[0]["trigger"], "upload");
     harness.shutdown().await;
 }
