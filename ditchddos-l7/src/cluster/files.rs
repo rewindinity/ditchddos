@@ -27,6 +27,8 @@ pub enum FileKind {
     Malicious,
     Uptime,
     Proxies,
+    /// `AS<n>.cidr` and `group-<name>.cidr`.
+    Asn,
     Template,
     /// `state/bans.json`, the manual bans.
     Bans,
@@ -35,11 +37,12 @@ pub enum FileKind {
 }
 
 impl FileKind {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Geoip,
         Self::Malicious,
         Self::Uptime,
         Self::Proxies,
+        Self::Asn,
         Self::Template,
         Self::Bans,
         Self::Certificate,
@@ -52,6 +55,7 @@ impl FileKind {
             Self::Malicious => "malicious",
             Self::Uptime => "uptime",
             Self::Proxies => "proxies",
+            Self::Asn => "asn",
             Self::Template => "template",
             Self::Bans => "bans",
             Self::Certificate => "certificate",
@@ -67,7 +71,7 @@ impl FileKind {
     pub const fn max_bytes(self) -> usize {
         match self {
             Self::Malicious => MAX_MALICIOUS_BYTES,
-            Self::Geoip | Self::Uptime | Self::Proxies => MAX_CIDR_BYTES,
+            Self::Geoip | Self::Uptime | Self::Proxies | Self::Asn => MAX_CIDR_BYTES,
             Self::Template => MAX_TEMPLATE_BYTES as usize,
             Self::Bans => MAX_BANS_BYTES,
             Self::Certificate => MAX_CERT_BYTES,
@@ -80,6 +84,7 @@ impl FileKind {
             Self::Malicious => layout.ipsets_malicious_dir(),
             Self::Uptime => layout.ipsets_uptime_dir(),
             Self::Proxies => layout.ipsets_proxies_dir(),
+            Self::Asn => layout.ipsets_asn_dir(),
             Self::Template => layout.templates_errors_dir(),
             Self::Bans => layout.state_dir(),
             Self::Certificate => layout.certs_custom_dir(),
@@ -105,7 +110,9 @@ impl FileKind {
         };
 
         let (depth, suffix_matches) = match self {
-            Self::Geoip | Self::Malicious | Self::Uptime | Self::Proxies => (1, has_suffix("cidr")),
+            Self::Geoip | Self::Malicious | Self::Uptime | Self::Proxies | Self::Asn => {
+                (1, has_suffix("cidr"))
+            }
             Self::Template => (MAX_TEMPLATE_DEPTH, has_suffix("html") || has_suffix("htm")),
             Self::Bans => return name == BANS_FILE,
             Self::Certificate => (
@@ -123,7 +130,7 @@ impl FileKind {
             Self::Template => true,
             Self::Bans => parse_ban_list(bytes).is_ok(),
             Self::Certificate => bytes.windows(11).any(|window| window == b"-----BEGIN "),
-            Self::Geoip | Self::Malicious | Self::Uptime | Self::Proxies => {
+            Self::Geoip | Self::Malicious | Self::Uptime | Self::Proxies | Self::Asn => {
                 let parsed = parse_cidr_list(&String::from_utf8_lossy(bytes));
                 parsed.first_invalid.is_none() || !parsed.networks.is_empty()
             }

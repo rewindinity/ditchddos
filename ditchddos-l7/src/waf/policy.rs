@@ -34,6 +34,9 @@ pub enum WafConfigError {
 
     #[error("domain `{domain}`: upstream: {message}")]
     Upstream { domain: String, message: String },
+
+    #[error("domain `{domain}`: asn_rules key `{key}` is neither `AS<n>` nor `group:<name>`")]
+    InvalidAsnRule { domain: String, key: String },
 }
 
 pub(super) struct IpList(IpNetworkTable<()>);
@@ -63,8 +66,9 @@ impl DomainPolicy {
     /// Invalid entries are left out and reported, so one bad rule cannot disable the others.
     pub(super) fn compile(
         domain: &DomainConfig,
-        shared_fingerprints: &[String],
+        config: &DitchConfig,
     ) -> (Self, Vec<WafConfigError>) {
+        let shared_fingerprints = &config.ja4_tool_fingerprints;
         let mut errors = Vec::new();
         if domain.offers_challenge(ChallengeType::Turnstile)
             && domain.challenge.usable_turnstile_keys().is_none()
@@ -75,7 +79,7 @@ impl DomainPolicy {
         }
 
         let policy = Self {
-            network: NetworkPolicy::compile(domain, &mut errors),
+            network: NetworkPolicy::compile(domain, &config.feeds, &mut errors),
             anti_bot: AntiBotPolicy::compile(&domain.waf, shared_fingerprints),
             path: PathPolicy::compile(domain, &mut errors),
             rate_limit: RateLimitPolicy::compile(domain, &mut errors),
@@ -115,8 +119,7 @@ impl CompiledConfig {
         let domain = self.config.domains.get(index)?;
 
         Some(slot.get_or_init(|| {
-            let (policy, errors) =
-                DomainPolicy::compile(domain, &self.config.ja4_tool_fingerprints);
+            let (policy, errors) = DomainPolicy::compile(domain, &self.config);
             for err in errors {
                 error!(%err, "Skipping invalid WAF rule");
             }

@@ -24,6 +24,8 @@
 #define PRESET_BYTE_RATE 19
 /* Subnets blocked by hand. Like manual bans they have no toggle, so their cell is always on. */
 #define PRESET_MANUAL_BLOCK 20
+/* Networks of chosen autonomous systems, loaded by L7 from ipsets/asn. */
+#define PRESET_ASN 21
 /* Budget drops and bad cookies of the SYN proxy. Its mode decides, so this cell is no toggle. */
 #define PRESET_SYNPROXY 22
 

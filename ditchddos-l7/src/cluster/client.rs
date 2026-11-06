@@ -438,6 +438,33 @@ impl ClusterClient {
             .await
     }
 
+    pub(super) async fn asns(
+        &self,
+        node: &NodeAddress,
+    ) -> Result<crate::feeds::AsnsReport, ClusterError> {
+        self.json(node, Method::GET, "asns", Bytes::new(), QUERY_TIMEOUT)
+            .await
+    }
+
+    pub(super) async fn update_asns(
+        &self,
+        node: &NodeAddress,
+        numbers: Bytes,
+    ) -> Result<crate::feeds::AsnsReport, ClusterError> {
+        self.json(node, Method::POST, "asns/update", numbers, QUERY_TIMEOUT)
+            .await
+    }
+
+    pub(super) async fn apply_held_asn(
+        &self,
+        node: &NodeAddress,
+        name: &str,
+    ) -> Result<crate::feeds::RunRecord, ClusterError> {
+        let path = format!("asns/{name}/apply-held");
+        self.json(node, Method::POST, &path, Bytes::new(), UPLOAD_TIMEOUT)
+            .await
+    }
+
     pub(super) async fn renew_certificate(
         &self,
         node: &NodeAddress,

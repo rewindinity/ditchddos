@@ -1,4 +1,5 @@
 mod archive;
+mod asn;
 mod countries;
 mod cron;
 mod database;
@@ -13,6 +14,10 @@ mod state;
 #[cfg(test)]
 pub(crate) use archive::field_text;
 pub use archive::tar_entries;
+pub use asn::{
+    AsnResult, AsnView, AsnsProgress, AsnsReport, JOB as ASNS_JOB, LookupAsn, MAX_ASNS,
+    NetworkLookup, ResolvedAsns, resolve_asns, resolved_asns,
+};
 pub use countries::{
     CountriesProgress, CountriesReport, CountryResult, CountryView, ImportReport, ImportRequest,
     JOB as COUNTRIES_JOB, MIN_RIPE_INTERVAL_SECS, Provider, ResolvedCountries, SkippedCountry,
@@ -20,7 +25,7 @@ pub use countries::{
 };
 pub use database::{DatabaseSummary, split_csv};
 pub use iso::{all_codes, country_code};
-pub use ripe::{Pacing, RIPESTAT, RipeClient};
+pub use ripe::{AnnouncedPrefixes, NetworkInfo, Pacing, RIPESTAT, RipeClient};
 
 pub use fetch::{FeedUrl, Fetched, Fetcher, Validators};
 pub use presets::{
@@ -38,7 +43,7 @@ use crate::cluster::{ClusterManager, FileKind};
 use crate::config::{
     ConfigEngine, DitchConfig, FeedCategory, FeedFormat, FeedSchedule, FeedsConfig, FetchOn,
 };
-use crate::ipset::{IpSetCategory, IpSetManager, RangeSet, read_networks};
+use crate::ipset::{IpSetCategory, IpSetManager, RangeSet, asn_set_name, read_networks};
 use crate::layout::DirectoryLayout;
 use crate::xdp::XdpMaps;
 use serde::{Deserialize, Serialize};
@@ -87,6 +92,11 @@ pub fn owner_of(config: &FeedsConfig, kind: FileKind, file: &str) -> Option<Stri
     {
         return Some(writer);
     }
+    if kind == FileKind::Asn {
+        return resolved_asns(config)
+            .filter(|resolved| resolved.writes(file))
+            .map(|_| ASNS_JOB.to_string());
+    }
     resolved_sources(config)
         .into_iter()
         .filter(|source| !source.format.is_country_database())
@@ -112,6 +122,14 @@ pub fn sync_exclusions(config: &DitchConfig) -> HashSet<(FileKind, String)> {
                 .iter()
                 .filter(|(_, provider)| **provider != Provider::Upload)
                 .map(|(iso, _)| (FileKind::Geoip, format!("{iso}.cidr"))),
+        );
+    }
+    if let Some(resolved) = resolved_asns(&config.feeds) {
+        files.extend(
+            resolved
+                .set_names()
+                .into_iter()
+                .map(|name| (FileKind::Asn, format!("{name}.cidr"))),
         );
     }
     files
@@ -180,6 +198,10 @@ struct Inner {
     countries_lock: tokio::sync::Mutex<()>,
     progress: Mutex<Option<CountriesProgress>>,
     planned_countries: Mutex<Option<ResolvedCountries>>,
+    asns_lock: tokio::sync::Mutex<()>,
+    asn_progress: Mutex<Option<AsnsProgress>>,
+    planned_asns: Mutex<Option<ResolvedAsns>>,
+    lookups: Mutex<HashMap<std::net::IpAddr, NetworkLookup>>,
 }
 
 /// Downloads the configured lists into `ipsets/<category>/<name>.cidr` on schedule. Every update is
@@ -216,6 +238,8 @@ enum StateKey {
     Source(String),
     Country(String),
     CountriesJob,
+    Asn(String),
+    AsnsJob,
 }
 
 /// One file a list is committed to, and the state that records it.
@@ -327,6 +351,10 @@ impl Feeds {
                 countries_lock: tokio::sync::Mutex::new(()),
                 progress: Mutex::new(None),
                 planned_countries: Mutex::new(None),
+                asns_lock: tokio::sync::Mutex::new(()),
+                asn_progress: Mutex::new(None),
+                planned_asns: Mutex::new(None),
+                lookups: Mutex::default(),
             }),
         }
     }
@@ -425,6 +453,27 @@ impl Feeds {
                 Some(_) | None => {}
             },
         }
+        match resolved_asns(&config.feeds) {
+            None => *self.inner.planned_asns.lock().expect("plan lock") = None,
+            Some(resolved) => match self.plan_asns(config, &resolved, now) {
+                Some(next) if next > now => soonest = soonest.min(next),
+                Some(_) if !self.asns_running() => {
+                    let trigger = if self.state_of(&StateKey::AsnsJob).retry_step > 0 {
+                        Trigger::Retry
+                    } else {
+                        Trigger::Schedule
+                    };
+                    let feeds = self.clone();
+                    tokio::spawn(async move {
+                        if let Err(err) = feeds.update_asns(None, trigger).await {
+                            warn!(%err, "The ASN job did not start");
+                        }
+                        feeds.inner.wake.notify_one();
+                    });
+                }
+                Some(_) | None => {}
+            },
+        }
         Duration::from_secs(soonest.saturating_sub(now).clamp(1, IDLE_RECHECK.as_secs()))
     }
 
@@ -504,6 +553,8 @@ impl Feeds {
             StateKey::Source(name) => states.sources.entry(name.clone()).or_default(),
             StateKey::Country(iso) => states.countries.entry(iso.clone()).or_default(),
             StateKey::CountriesJob => &mut states.countries_job,
+            StateKey::Asn(name) => states.asns.entry(name.clone()).or_default(),
+            StateKey::AsnsJob => &mut states.asns_job,
         });
     }
 
@@ -513,6 +564,8 @@ impl Feeds {
             StateKey::Source(name) => states.sources.get(name).cloned(),
             StateKey::Country(iso) => states.countries.get(iso).cloned(),
             StateKey::CountriesJob => Some(states.countries_job.clone()),
+            StateKey::Asn(name) => states.asns.get(name).cloned(),
+            StateKey::AsnsJob => Some(states.asns_job.clone()),
         }
         .unwrap_or_default()
     }
@@ -548,14 +601,16 @@ impl Feeds {
     }
 
     /// "Update now". `None` runs every configured feed at once.
-    /// `countries` names the RIPEstat job.
+    /// `countries` and `asns` name the RIPEstat jobs.
     pub async fn update_now(&self, name: Option<&str>) -> Result<Vec<RunSummary>, String> {
         self.require_fetching()?;
         let config = self.inner.engine.snapshot();
         let ripe = resolved_countries(&config.feeds)
             .is_some_and(|resolved| !resolved.ripe_codes().is_empty());
+        let asns = resolved_asns(&config.feeds).is_some();
         let mut names: Vec<String> = match name {
             Some(COUNTRIES_JOB) if ripe => vec![COUNTRIES_JOB.to_owned()],
+            Some(ASNS_JOB) if asns => vec![ASNS_JOB.to_owned()],
             Some(name) => {
                 self.source(name)?;
                 vec![name.to_owned()]
@@ -570,9 +625,14 @@ impl Feeds {
         if name.is_none() && ripe {
             names.push(COUNTRIES_JOB.to_owned());
         }
+        if name.is_none() && asns {
+            names.push(ASNS_JOB.to_owned());
+        }
         let runs = names.iter().map(|name| async move {
             let run = if name == COUNTRIES_JOB {
                 self.update_countries(None, Trigger::Manual).await
+            } else if name == ASNS_JOB {
+                self.update_asns(None, Trigger::Manual).await
             } else {
                 self.run(name, Trigger::Manual).await
             };
@@ -707,6 +767,12 @@ impl Feeds {
     }
 
     async fn protected(&self, config: &Arc<DitchConfig>) -> RangeSet {
+        self.protected_for(config, true).await
+    }
+
+    /// ASN sets loaded as L3 `pass` count as protected for every other list, never for the ASN
+    /// sets themselves, which would otherwise empty themselves.
+    async fn protected_for(&self, config: &Arc<DitchConfig>, asn_pass: bool) -> RangeSet {
         let config = Arc::clone(config);
         let maps = self.inner.maps.clone();
         let sets = self.inner.ip_sets.snapshot();
@@ -717,14 +783,23 @@ impl Feeds {
             for network in gathered.networks() {
                 protected.add_network(network);
             }
-            for set in sets
-                .sets()
+            let pass: Vec<String> = config
+                .xdp
+                .xdp_asn_pass_sets
                 .iter()
-                .filter(|set| set.category == IpSetCategory::Uptime)
-            {
+                .filter_map(|raw| asn_set_name(raw))
+                .collect();
+            for set in sets.sets().iter().filter(|set| {
+                set.category == IpSetCategory::Uptime
+                    || (asn_pass
+                        && set.category == IpSetCategory::Asn
+                        && pass.iter().any(|name| name.eq_ignore_ascii_case(&set.name)))
+            }) {
                 match read_networks(&set.path) {
                     Ok(networks) => networks.into_iter().for_each(|n| protected.add_network(n)),
-                    Err(err) => warn!(%err, "An uptime set could not be read for the feed guards"),
+                    Err(err) => {
+                        warn!(%err, "A protected set could not be read for the feed guards")
+                    }
                 }
             }
             protected.normalize();
@@ -1130,6 +1205,9 @@ impl Feeds {
         if name == COUNTRIES_JOB {
             return self.country_history(name);
         }
+        if name == ASNS_JOB {
+            return self.asn_history(name);
+        }
         let states = self.inner.states.lock().expect("state lock");
         states
             .sources
@@ -1183,6 +1261,18 @@ impl Feeds {
                 .ripe_codes()
                 .iter()
                 .find_map(|iso| states.countries.get(iso)?.held.clone());
+            feeds.push(job);
+        }
+        if let Some(resolved) = resolved_asns(&config.feeds) {
+            let mut job = health(
+                ASNS_JOB.to_string(),
+                &resolved.schedule,
+                states.asns_job.clone(),
+            );
+            job.held = resolved
+                .set_names()
+                .iter()
+                .find_map(|name| states.asns.get(name)?.held.clone());
             feeds.push(job);
         }
         feeds

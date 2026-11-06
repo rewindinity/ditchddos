@@ -12,6 +12,40 @@ pub struct FeedsConfig {
     pub sources: Vec<FeedSourceConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub countries: Option<CountriesConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asns: Option<AsnsConfig>,
+}
+
+/// ASN sets `ipsets/asn/AS<n>.cidr` from RIPEstat, one per AS named in `numbers` or in a group, and
+/// `ipsets/asn/group-<name>.cidr` as the union of each group.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AsnsConfig {
+    #[serde(default = "default_country_provider")]
+    pub provider: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub numbers: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub groups: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<FeedSchedule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_entries: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_shrink_ratio: Option<Ratio>,
+}
+
+impl Default for AsnsConfig {
+    fn default() -> Self {
+        Self {
+            provider: default_country_provider(),
+            numbers: Vec::new(),
+            groups: BTreeMap::new(),
+            schedule: None,
+            min_entries: None,
+            max_shrink_ratio: None,
+        }
+    }
 }
 
 /// Which country sets `ipsets/geoip/<ISO>.cidr` are managed, and who fills each: `ripe` (the

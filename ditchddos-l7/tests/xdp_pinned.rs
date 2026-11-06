@@ -321,7 +321,7 @@ fn the_status_reads_counters_limits_ports_and_interfaces() {
     assert!(status.loaded);
     assert_eq!(status.error, None);
     assert_eq!(status.passed.len(), 3);
-    assert_eq!(status.dropped.len(), 16);
+    assert_eq!(status.dropped.len(), ditchddos_l7::xdp::DROP_SLOTS.len());
     assert_eq!(status.limits, Some(maps.limits().expect("limits")));
     assert_eq!(status.amp_ports, Some(maps.amp_ports().expect("ports")));
     assert!(

@@ -107,13 +107,22 @@ async fn start(adjust: impl FnOnce(&mut DitchConfig)) -> Harness {
         }),
         manual_bans: manual.clone(),
         certificates: Default::default(),
-        feeds: Some(ditchddos_l7::feeds::Feeds::new(
-            engine.clone(),
-            layout.clone(),
-            ip_sets.clone(),
-            OperatingMode::All,
-            None,
-        )),
+        feeds: Some(
+            ditchddos_l7::feeds::Feeds::new(
+                engine.clone(),
+                layout.clone(),
+                ip_sets.clone(),
+                OperatingMode::All,
+                None,
+            )
+            .with_ripe(
+                &format!("http://{closed}"),
+                ditchddos_l7::feeds::Pacing {
+                    gap: Duration::from_millis(1),
+                    backoff: [Duration::from_millis(1); 3],
+                },
+            ),
+        ),
     })
     .await
     .expect("start panel");
@@ -356,6 +365,12 @@ async fn every_api_route_needs_a_session() {
         (Method::POST, "/api/countries/import"),
         (Method::POST, "/api/countries/PL/apply-held"),
         (Method::GET, "/api/countries/PL/history"),
+        (Method::GET, "/api/asns"),
+        (Method::POST, "/api/asns"),
+        (Method::POST, "/api/asns/update"),
+        (Method::GET, "/api/asns/lookup?ip=192.0.2.1"),
+        (Method::POST, "/api/asns/AS1/apply-held"),
+        (Method::GET, "/api/asns/AS1/history"),
         (Method::GET, "/api/templates/403.html"),
         (Method::PUT, "/api/templates/403.html"),
         (Method::GET, "/api/bans"),
@@ -1040,6 +1055,168 @@ async fn sets_can_be_marked_for_xdp_and_that_follows_them_out() {
         )
         .await;
     assert!(harness.engine.load().xdp.xdp_geoblock_sets.is_empty());
+}
+
+#[tokio::test]
+async fn asn_sets_go_to_xdp_as_drops_or_passes_and_the_job_owns_its_files() {
+    let harness = start(|config| {
+        config.feeds = serde_json::from_value(json!({ "asns": {
+            "numbers": ["AS64511"], "schedule": "manual",
+        } }))
+        .expect("feeds");
+        config.domains = Vec::new();
+    })
+    .await;
+    let call = harness.login().await;
+
+    let uploaded = harness
+        .send(
+            Method::PUT,
+            "/api/ipsets/asn/as64500.cidr?xdp=true",
+            b"45.60.0.0/16\n".to_vec(),
+            &call,
+        )
+        .await;
+    assert_eq!(uploaded.status, StatusCode::OK, "{:?}", uploaded.body);
+    let set = &uploaded.json()[0];
+    assert_eq!(
+        (set["category"].as_str(), set["name"].as_str()),
+        (Some("asn"), Some("AS64500"))
+    );
+    assert_eq!(
+        (set["xdp"].as_bool(), set["xdp_pass"].as_bool()),
+        (Some(true), Some(false))
+    );
+    assert_eq!(harness.engine.load().xdp.xdp_asn_sets, ["AS64500"]);
+
+    let pass = harness
+        .post_json(
+            Method::PUT,
+            "/api/ipsets/asn/as64500.cidr/xdp",
+            &json!({ "enabled": true, "pass": true }),
+            &call,
+        )
+        .await;
+    assert_eq!(pass.json()[0]["xdp_pass"], true);
+    assert_eq!(harness.engine.load().xdp.xdp_asn_pass_sets, ["AS64500"]);
+    let refused = harness
+        .post_json(
+            Method::PUT,
+            "/api/ipsets/malicious/x.cidr/xdp",
+            &json!({ "enabled": true, "pass": true }),
+            &call,
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let view = harness.get("/api/asns", &call).await.json();
+    assert_eq!(view["used"]["AS64500"]["xdp"], true);
+    assert_eq!(view["used"]["AS64500"]["xdp_pass"], true);
+    let listed = view["nodes"][0]["report"]["asns"]
+        .as_array()
+        .expect("asns")
+        .iter()
+        .map(|asn| {
+            (
+                asn["name"].as_str().unwrap_or_default().to_owned(),
+                asn["configured"].as_bool(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        listed,
+        [
+            ("AS64500".to_owned(), Some(false)),
+            ("AS64511".to_owned(), Some(true))
+        ]
+    );
+
+    harness
+        .send(
+            Method::DELETE,
+            "/api/ipsets/asn/as64500.cidr",
+            Vec::new(),
+            &call,
+        )
+        .await;
+    let xdp = harness.engine.load().xdp.clone();
+    assert!(xdp.xdp_asn_sets.is_empty() && xdp.xdp_asn_pass_sets.is_empty());
+
+    let owned = harness
+        .send(
+            Method::PUT,
+            "/api/ipsets/asn/AS64511.cidr",
+            b"45.61.0.0/16\n".to_vec(),
+            &call,
+        )
+        .await;
+    assert_eq!(owned.status, StatusCode::CONFLICT);
+    assert!(owned.error().contains("feeds.asns"), "{}", owned.error());
+
+    let added = harness
+        .post_json(
+            Method::POST,
+            "/api/asns",
+            &json!({ "number": "64512", "group": "group:Pay" }),
+            &call,
+        )
+        .await;
+    assert_eq!(added.status, StatusCode::OK, "{:?}", added.body);
+    harness
+        .post_json(
+            Method::POST,
+            "/api/asns",
+            &json!({ "number": "as64511" }),
+            &call,
+        )
+        .await;
+    let asns = harness.engine.load().feeds.asns.clone().expect("asns");
+    assert_eq!(asns.numbers, ["AS64511"], "added once");
+    assert_eq!(asns.groups["pay"], ["AS64512"]);
+    let bad = harness
+        .post_json(
+            Method::POST,
+            "/api/asns",
+            &json!({ "number": "AS0" }),
+            &call,
+        )
+        .await;
+    assert_eq!(bad.status, StatusCode::UNPROCESSABLE_ENTITY);
+    activity_has(&harness, &call, |entry| {
+        entry["summary"] == "Added AS64512 to the ASN group pay"
+    })
+    .await;
+
+    let unreadable = harness
+        .send(Method::GET, "/api/asns/lookup?ip=nope", Vec::new(), &call)
+        .await;
+    assert_eq!(unreadable.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let unreachable = harness
+        .send(
+            Method::GET,
+            "/api/asns/lookup?ip=45.60.1.1",
+            Vec::new(),
+            &call,
+        )
+        .await;
+    assert_eq!(unreachable.status, StatusCode::BAD_GATEWAY);
+
+    let mut domain = new_domain("asn.example");
+    domain["domain"]["waf"] =
+        json!({ "asn_rules": { "group:pay": "drop", "AS64511": "challenge" } });
+    let created = harness
+        .post_json(Method::POST, "/api/domains", &domain, &call)
+        .await;
+    assert_eq!(created.status, StatusCode::OK, "{:?}", created.body);
+    let used = harness.get("/api/asns", &call).await.json()["used"].clone();
+    assert_eq!(used["group-pay"]["rules"], true);
+    assert_eq!(used["AS64511"]["rules"], true);
+    domain["domain"]["domain"] = json!("asn2.example");
+    domain["domain"]["waf"] = json!({ "asn_rules": { "Amazon": "drop" } });
+    let refused = harness
+        .post_json(Method::POST, "/api/domains", &domain, &call)
+        .await;
+    assert_ne!(refused.status, StatusCode::OK);
 }
 
 #[tokio::test]

@@ -79,8 +79,11 @@ export const api = {
   uploadIpSet: (category, file, content, xdp) =>
     request("PUT", `ipsets/${category}/${segment(file)}?xdp=${xdp}`, { body: content }),
   deleteIpSet: (category, file) => request("DELETE", `ipsets/${category}/${segment(file)}`),
-  setIpSetXdp: (category, file, enabled) =>
-    request("PUT", `ipsets/${category}/${segment(file)}/xdp`, { json: { enabled } }),
+  setIpSetXdp: (category, file, enabled, pass = false) =>
+    request("PUT", `ipsets/${category}/${segment(file)}/xdp`, { json: { enabled, pass } }),
+  asns: () => request("GET", "asns"),
+  addAsn: (number, group) => request("POST", "asns", { json: { number, group } }),
+  lookupAsn: (ip) => request("GET", `asns/lookup?ip=${encodeURIComponent(ip)}`),
 
   template: (name) => request("GET", `templates/${name}`),
   saveTemplate: (name, html) => request("PUT", `templates/${name}`, { body: html }),

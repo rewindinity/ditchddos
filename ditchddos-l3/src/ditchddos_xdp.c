@@ -57,6 +57,7 @@ static const struct preset presets[] = {
 	{ "fragment", PRESET_FRAGMENT, 1 },
 	{ "l4_anomaly", PRESET_L4_ANOMALY, 1 },
 	{ "byte_rate", PRESET_BYTE_RATE, 1 },
+	{ "asn", PRESET_ASN, 1 },
 };
 
 struct limit {
@@ -118,6 +119,7 @@ static const struct stat_name stat_names[] = {
 	{ "drop_l4_anomaly", PRESET_L4_ANOMALY },
 	{ "drop_byte_rate", PRESET_BYTE_RATE },
 	{ "drop_manual_block", PRESET_MANUAL_BLOCK },
+	{ "drop_asn", PRESET_ASN },
 	{ "drop_synproxy", PRESET_SYNPROXY },
 };
 
@@ -193,9 +195,9 @@ static void usage(void)
 	      "  unban IP\n"
 	      "  bans\n"
 	      "  flush ditchddos|ratelimit|manual\n"
-	      "  cidr add pass|geoblock|malicious|manual PREFIX [SET_ID]\n"
+	      "  cidr add pass|geoblock|malicious|asn|manual PREFIX [SET_ID]\n"
 	      "  cidr del PREFIX\n"
-	      "  cidr load pass|geoblock|malicious|manual SET_ID FILE\n"
+	      "  cidr load pass|geoblock|malicious|asn|manual SET_ID FILE\n"
 	      "  synproxy on|off|auto|status\n"
 	      "  synproxy budget PPS [BURST]   (0 = unlimited)\n"
 	      "  synproxy port add|del PORT\n"
@@ -1567,6 +1569,8 @@ static struct cidr_rule cidr_rule_for(const char *kind, __u16 set_id)
 		rule.preset_id = PRESET_GEOBLOCK;
 	else if (!strcmp(kind, "malicious"))
 		rule.preset_id = PRESET_MALICIOUS;
+	else if (!strcmp(kind, "asn"))
+		rule.preset_id = PRESET_ASN;
 	else if (!strcmp(kind, "manual"))
 		rule.preset_id = PRESET_MANUAL_BLOCK;
 	else

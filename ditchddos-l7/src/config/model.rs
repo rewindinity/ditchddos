@@ -870,6 +870,9 @@ pub struct DomainWafConfig {
     pub full_drop_ban_secs: u64,
     pub geoip_rules: HashMap<String, RuleAction>,
     pub geoip_default_action: RuleAction,
+    /// Keyed by `AS<n>` or `group:<name>`. Checked after the malicious sets and before GeoIP.
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    pub asn_rules: HashMap<String, RuleAction>,
     pub anti_bot: AntiBotConfig,
     pub path_filter: PathFilterConfig,
     pub rate_limit: RateLimitConfig,
@@ -894,6 +897,7 @@ impl DomainWafConfig {
         .into_iter()
         .chain(self.malicious_rules.values())
         .chain(self.geoip_rules.values())
+        .chain(self.asn_rules.values())
         .chain(
             self.path_filter
                 .custom_rules
@@ -914,6 +918,7 @@ impl Default for DomainWafConfig {
             full_drop_ban_secs: 3600,
             geoip_rules: HashMap::new(),
             geoip_default_action: WafAction::Pass.into(),
+            asn_rules: HashMap::new(),
             anti_bot: AntiBotConfig::default(),
             path_filter: PathFilterConfig::default(),
             rate_limit: RateLimitConfig::default(),
@@ -1486,6 +1491,11 @@ pub struct XdpConfig {
     pub preset_byte_rate: bool,
     pub xdp_geoblock_sets: Vec<String>,
     pub xdp_malicious_sets: Vec<String>,
+    pub preset_asn: bool,
+    /// ASN sets dropped under the `asn` preset, named `AS<n>` or `group:<name>`.
+    pub xdp_asn_sets: Vec<String>,
+    /// ASN sets whitelisted at L3, such as a payment provider that a geoblock would drop.
+    pub xdp_asn_pass_sets: Vec<String>,
     /// WAF and rate-limit bans with more left than this are saved on shutdown and restored on
     /// start. `0` is off.
     pub persist_bans_longer_than_secs: u64,
@@ -1525,6 +1535,9 @@ impl Default for XdpConfig {
             preset_byte_rate: true,
             xdp_geoblock_sets: Vec::new(),
             xdp_malicious_sets: Vec::new(),
+            preset_asn: true,
+            xdp_asn_sets: Vec::new(),
+            xdp_asn_pass_sets: Vec::new(),
             persist_bans_longer_than_secs: 0,
             limits: None,
             node_limits: None,

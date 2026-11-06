@@ -180,6 +180,7 @@ fn record(
         client_ip: ip.parse().expect("ip"),
         proxy_ip: None,
         country_code: country.map(str::to_string),
+        asn: country.map(|_| "AS3333".to_string()),
         method: "GET".to_string(),
         url_path: path.to_string(),
         user_agent: Some("agent".to_string()),
@@ -335,9 +336,15 @@ async fn each_log_filter_narrows_the_results() {
         ("rule=bot%3Ascanner", 1),
         ("path=admin&action=drop", 1),
         ("path=admin&country=PL", 0),
+        ("asn=AS3333", 2),
+        ("asn=3333", 2),
+        ("asn=as64500", 0),
+        ("asn=AS3333&country=DE", 1),
     ] {
         assert_eq!(rig.logs(query).await.len(), expected, "{query}");
     }
+    let named = rig.logs("country=DE").await;
+    assert_eq!(named[0]["asn"], "AS3333");
     rig.finish().await;
 }
 

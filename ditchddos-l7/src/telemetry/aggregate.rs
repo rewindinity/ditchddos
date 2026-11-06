@@ -53,6 +53,8 @@ pub struct LogRecord {
     /// The trusted proxy the request came through.
     pub proxy_ip: Option<IpAddr>,
     pub country_code: Option<String>,
+    /// `AS<n>` of the most specific ASN set holding the client.
+    pub asn: Option<String>,
     pub method: String,
     pub url_path: String,
     pub user_agent: Option<String>,
@@ -147,9 +149,13 @@ impl Aggregator {
         }
 
         let client_ip = detail.client_ip;
-        let country_code = self.ip_sets.as_ref().and_then(|sets| {
+        let (country_code, asn) = self.ip_sets.as_ref().map_or((None, None), |sets| {
             let snapshot = sets.load();
-            snapshot.lookup(client_ip).country().map(str::to_owned)
+            let lookup = snapshot.lookup(client_ip);
+            (
+                lookup.country().map(str::to_owned),
+                lookup.asn().map(str::to_owned),
+            )
         });
 
         self.logs.push(LogRecord {
@@ -158,6 +164,7 @@ impl Aggregator {
             client_ip,
             proxy_ip: detail.proxy_ip,
             country_code,
+            asn,
             method: detail.method,
             url_path: detail.url_path,
             user_agent: detail.user_agent,
@@ -370,6 +377,7 @@ mod tests {
                 client_ip: "192.0.2.9".parse().expect("ip"),
                 proxy_ip: None,
                 country_code: None,
+                asn: None,
                 method: "GET".to_string(),
                 url_path: "/x".to_string(),
                 user_agent: Some("agent".to_string()),

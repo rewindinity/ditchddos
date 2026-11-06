@@ -134,6 +134,14 @@ fn prepare_layout() -> (TempDir, DirectoryLayout) {
         "127.0.3.0/24\n",
     );
     write(layout.ipsets_uptime_dir(), "monitors.cidr", "127.0.5.1\n");
+    write(layout.ipsets_asn_dir(), "AS64500.cidr", "127.0.6.0/23\n");
+    write(layout.ipsets_asn_dir(), "AS64501.cidr", "127.0.7.0/24\n");
+    write(
+        layout.ipsets_asn_dir(),
+        "group-hosting.cidr",
+        "127.0.6.0/23\n",
+    );
+    write(layout.ipsets_asn_dir(), "AS64502.cidr", "127.0.1.0/25\n");
     (tmp, layout)
 }
 
@@ -532,6 +540,117 @@ async fn geoip_pass_does_not_skip_later_layers() {
     edge.get(PL_IP, "/.env").await.assert_rejected();
 
     assert_eq!(edge.sink.bans().len(), 1);
+}
+
+const AS64500_IP: &str = "127.0.6.5";
+const AS64501_IP: &str = "127.0.7.5";
+const PL_AS64502_IP: &str = "127.0.1.5";
+
+async fn asn_edge(domain: DomainConfig, hosting: &[&str]) -> Edge {
+    let edge = Edge::start(vec![domain.clone()]).await;
+    let mut config = config_with(vec![domain]);
+    config.feeds = serde_json::from_value(serde_json::json!({
+        "asns": { "groups": { "hosting": hosting }, "schedule": "manual" },
+    }))
+    .expect("feeds");
+    edge.engine.save_local(config).expect("save config");
+    edge
+}
+
+#[tokio::test]
+async fn an_as_rule_wins_over_its_group_and_the_longest_prefix_picks_the_as() {
+    let backend = Backend::spawn().await;
+    let mut domain = domain(&backend);
+    domain.waf.asn_rules = HashMap::from([
+        ("group:hosting".to_string(), timed(WafAction::FullDrop, 222)),
+        ("AS64501".to_string(), WafAction::Pass.into()),
+    ]);
+    let edge = asn_edge(domain, &["AS64500", "AS64501"]).await;
+
+    edge.get(AS64501_IP, "/").await.assert_allowed();
+    edge.get(OTHER_IP, "/").await.assert_allowed();
+    edge.get(AS64500_IP, "/").await.assert_rejected();
+    let bans = edge.sink.bans();
+    assert_eq!(bans.len(), 1);
+    assert_eq!(bans[0].duration, Duration::from_secs(222));
+}
+
+#[tokio::test]
+async fn a_group_rule_follows_the_as_that_announces_the_longest_prefix() {
+    let backend = Backend::spawn().await;
+    let mut domain = domain(&backend);
+    domain.waf.asn_rules = HashMap::from([("group:Hosting".to_string(), WafAction::Drop.into())]);
+    let edge = asn_edge(domain.clone(), &["AS64500"]).await;
+
+    edge.get(AS64500_IP, "/").await.assert_rejected();
+    edge.get(AS64501_IP, "/").await.assert_allowed();
+
+    let both = asn_edge(domain, &["AS64500", "AS64501"]).await;
+    both.get(AS64501_IP, "/").await.assert_rejected();
+}
+
+#[tokio::test]
+async fn asn_rules_come_after_malicious_sets_and_before_countries() {
+    let backend = Backend::spawn().await;
+    let mut domain = domain(&backend);
+    domain.waf.asn_rules = HashMap::from([("as64502".to_string(), WafAction::Challenge.into())]);
+    domain.waf.geoip_rules = HashMap::from([("PL".to_string(), WafAction::Drop.into())]);
+    let edge = Edge::start(vec![domain]).await;
+
+    edge.get(PL_AS64502_IP, "/").await.assert_challenged();
+    edge.get("127.0.1.200", "/").await.assert_rejected();
+}
+
+#[tokio::test]
+async fn path_rules_can_allow_an_as_or_a_group() {
+    let backend = Backend::spawn().await;
+    let mut domain = domain(&backend);
+    domain.waf.path_filter.custom_rules = vec![
+        custom_rule(
+            PathMatchType::Prefix,
+            "/admin",
+            &["AS64501"],
+            WafAction::Drop,
+        ),
+        custom_rule(
+            PathMatchType::Prefix,
+            "/staff",
+            &["group:hosting"],
+            WafAction::Drop,
+        ),
+    ];
+    let edge = Edge::start(vec![domain]).await;
+
+    edge.get(AS64501_IP, "/admin").await.assert_allowed();
+    edge.get(AS64500_IP, "/admin").await.assert_rejected();
+    edge.get(AS64500_IP, "/staff").await.assert_allowed();
+    edge.get(OTHER_IP, "/staff").await.assert_rejected();
+}
+
+#[test]
+fn an_asn_rule_must_name_an_as_or_a_group() {
+    let backend_free = DomainConfig {
+        domain: HOST_NAME.to_string(),
+        mode: DomainMode::proxy("http://127.0.0.1:1".to_string()),
+        protocols: ProtocolConfig::default(),
+        tls: TlsCertConfig::default(),
+        limits: DomainLimits::default(),
+        optimization: OptimizationConfig::default(),
+        uptime_monitor: UptimeMonitorConfig::default(),
+        waf: DomainWafConfig {
+            asn_rules: HashMap::from([("amazon".to_string(), WafAction::Drop.into())]),
+            ..DomainWafConfig::default()
+        },
+        error_pages: ErrorPageConfig::default(),
+        challenge: ChallengeConfig::default(),
+        cors: CorsConfig::default(),
+        headers: HeadersConfig::default(),
+    };
+    let err = WafEngine::validate(&config_with(vec![backend_free])).expect_err("refused");
+    assert!(
+        matches!(err, WafConfigError::InvalidAsnRule { ref key, .. } if key == "amazon"),
+        "{err}"
+    );
 }
 
 #[tokio::test]

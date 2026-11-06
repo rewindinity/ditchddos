@@ -2,9 +2,10 @@ use super::Panel;
 use super::activity::ActivityKind;
 use crate::config::{CsvLayout, CsvOptions, FeedCategory, FeedFormat, FetchOn};
 use crate::feeds::{
-    CountriesReport, FeedsReport, ImportReport, ImportRequest, PRESETS, RunRecord, RunSummary,
-    country_code, resolved_sources,
+    AsnsReport, CountriesReport, FeedsReport, ImportReport, ImportRequest, NetworkLookup, PRESETS,
+    RunRecord, RunSummary, country_code, resolved_sources,
 };
+use crate::ipset::{asn_group_name, asn_number, asn_set_name};
 use crate::server::admin::Refusal;
 use http::{StatusCode, Uri};
 use serde::{Deserialize, Serialize};
@@ -406,6 +407,254 @@ impl Panel {
             );
         }
         Ok(report)
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct NodeAsns {
+    node: String,
+    local: bool,
+    report: Option<AsnsReport>,
+    error: Option<String>,
+}
+
+#[derive(Debug, Default, Serialize)]
+struct AsnUse {
+    /// Named by a domain's `asn_rules`.
+    rules: bool,
+    xdp: bool,
+    xdp_pass: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct AsnsView {
+    nodes: Vec<NodeAsns>,
+    /// By set name, `AS<n>` or `group-<name>`.
+    used: BTreeMap<String, AsnUse>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct AsnsUpdate {
+    #[serde(default)]
+    numbers: Vec<String>,
+}
+
+/// "Add this AS": to `feeds.asns.numbers`, or to a group, which is created when missing.
+#[derive(Debug, Deserialize)]
+pub(super) struct AsnAdd {
+    number: String,
+    #[serde(default)]
+    group: Option<String>,
+}
+
+impl Panel {
+    pub(super) async fn asns_view(&self) -> AsnsView {
+        let config = self.context.engine.snapshot();
+        let mut nodes = Vec::new();
+        if let Some(feeds) = &self.context.feeds {
+            nodes.push(NodeAsns {
+                node: config.node_id.clone(),
+                local: true,
+                report: Some(feeds.asns_report()),
+                error: None,
+            });
+        }
+        if self.fans_out() {
+            for reply in self.context.manager.asns().await {
+                let (report, error) = match reply.result {
+                    Ok(report) => (Some(report), None),
+                    Err(error) => (None, Some(error)),
+                };
+                nodes.push(NodeAsns {
+                    node: reply.url,
+                    local: false,
+                    report,
+                    error,
+                });
+            }
+        }
+        let mut used: BTreeMap<String, AsnUse> = BTreeMap::new();
+        for name in config
+            .domains
+            .iter()
+            .flat_map(|domain| domain.waf.asn_rules.keys())
+            .filter_map(|key| asn_set_name(key))
+        {
+            used.entry(name).or_default().rules = true;
+        }
+        for name in config
+            .xdp
+            .xdp_asn_sets
+            .iter()
+            .filter_map(|raw| asn_set_name(raw))
+        {
+            used.entry(name).or_default().xdp = true;
+        }
+        for name in config
+            .xdp
+            .xdp_asn_pass_sets
+            .iter()
+            .filter_map(|raw| asn_set_name(raw))
+        {
+            used.entry(name).or_default().xdp_pass = true;
+        }
+        AsnsView { nodes, used }
+    }
+
+    /// Starts the RIPEstat ASN job and returns at once; the view shows its progress.
+    pub(super) async fn update_asns(&self, update: AsnsUpdate) -> Result<AsnsView, Refusal> {
+        let numbers = (!update.numbers.is_empty()).then_some(update.numbers.clone());
+        let mut started = false;
+        let mut reasons = Vec::new();
+        if let Some(feeds) = self
+            .context
+            .feeds
+            .as_ref()
+            .filter(|feeds| feeds.fetches_here())
+        {
+            match feeds.start_asns(numbers) {
+                Ok(()) => started = true,
+                Err(error) => reasons.push(error),
+            }
+        }
+        if self.fans_out() {
+            for reply in self.context.manager.update_asns(&update.numbers).await {
+                match reply.result {
+                    Ok(_) => started = true,
+                    Err(error) => reasons.push(format!("{}: {error}", reply.url)),
+                }
+            }
+        }
+        if !started {
+            return Err(Refusal::new(
+                StatusCode::CONFLICT,
+                if reasons.is_empty() {
+                    "no node here fetches feeds".to_string()
+                } else {
+                    reasons.join("; ")
+                },
+            ));
+        }
+        self.activity.record(
+            ActivityKind::Feed,
+            if update.numbers.is_empty() {
+                "Updated every ASN set now".to_string()
+            } else {
+                format!("Updated ASN sets {} now", update.numbers.join(", "))
+            },
+            Vec::new(),
+        );
+        Ok(self.asns_view().await)
+    }
+
+    pub(super) async fn apply_held_asn(
+        &self,
+        name: &str,
+    ) -> Result<Vec<NodeRuns<RunRecord>>, Refusal> {
+        let node_id = self.context.engine.load().node_id.clone();
+        let mut nodes = Vec::new();
+        if let Some(feeds) = self
+            .context
+            .feeds
+            .as_ref()
+            .filter(|feeds| feeds.fetches_here())
+        {
+            nodes.push(split_reply(node_id, feeds.apply_held_asn(name).await));
+        }
+        if self.fans_out() {
+            for reply in self.context.manager.apply_held_asn(name).await {
+                nodes.push(split_reply(reply.url, reply.result));
+            }
+        }
+        if !nodes.iter().any(|node| node.result.is_some()) {
+            let reasons: Vec<String> = nodes.into_iter().filter_map(|node| node.error).collect();
+            return Err(Refusal::new(StatusCode::CONFLICT, reasons.join("; ")));
+        }
+        self.activity.record(
+            ActivityKind::Feed,
+            format!(
+                "Applied the held update of ASN set {} anyway",
+                asn_set_name(name).unwrap_or_else(|| name.to_owned())
+            ),
+            Vec::new(),
+        );
+        Ok(nodes)
+    }
+
+    pub(super) fn asn_history(&self, name: &str) -> Result<Vec<RunRecord>, Refusal> {
+        self.context
+            .feeds
+            .as_ref()
+            .and_then(|feeds| feeds.asn_history(name))
+            .ok_or_else(|| Refusal::not_found(format!("no history for {name}")))
+    }
+
+    pub(super) async fn asn_lookup(&self, uri: &Uri) -> Result<NetworkLookup, Refusal> {
+        let feeds = self
+            .context
+            .feeds
+            .as_ref()
+            .ok_or_else(|| Refusal::new(StatusCode::CONFLICT, "this node keeps no ASN sets"))?;
+        let ip: std::net::IpAddr = super::api::query_param(uri, "ip")
+            .and_then(|raw| raw.trim().parse().ok())
+            .ok_or_else(|| Refusal::unprocessable("ip is one IPv4 or IPv6 address"))?;
+        feeds
+            .lookup_network(ip)
+            .await
+            .map_err(|err| Refusal::new(StatusCode::BAD_GATEWAY, err))
+    }
+
+    pub(super) async fn add_asn(&self, add: AsnAdd) -> Result<AsnsView, Refusal> {
+        let number = asn_number(&add.number)
+            .ok_or_else(|| Refusal::unprocessable(format!("`{}` is no AS number", add.number)))?;
+        let group = add
+            .group
+            .as_deref()
+            .map(str::trim)
+            .filter(|group| !group.is_empty())
+            .map(|raw| {
+                asn_group_name(raw.strip_prefix("group:").unwrap_or(raw))
+                    .ok_or_else(|| Refusal::unprocessable(format!("`{raw}` is no group name")))
+            })
+            .transpose()?;
+        let name = format!("AS{number}");
+        let note = match &group {
+            Some(group) => format!("Added {name} to the ASN group {group}"),
+            None => format!("Added {name} to the ASN sets"),
+        };
+        let wanted = group.clone();
+        self.edit_config_noted(Some(note), move |config| {
+            let asns = config.feeds.asns.get_or_insert_with(Default::default);
+            let has = |list: &[String]| list.iter().any(|raw| asn_number(raw) == Some(number));
+            match wanted {
+                Some(group) => {
+                    let key = asns
+                        .groups
+                        .keys()
+                        .find(|key| key.eq_ignore_ascii_case(&group))
+                        .cloned()
+                        .unwrap_or(group);
+                    let members = asns.groups.entry(key).or_default();
+                    if !has(members) {
+                        members.push(name.clone());
+                    }
+                }
+                None if !has(&asns.numbers) => asns.numbers.push(name.clone()),
+                None => {}
+            }
+            Ok(())
+        })
+        .await?;
+        if let Some(feeds) = self
+            .context
+            .feeds
+            .as_ref()
+            .filter(|feeds| feeds.fetches_here())
+            && let Err(err) = feeds.start_asns(Some(vec![format!("AS{number}")]))
+        {
+            tracing::warn!(%err, "The new AS was saved but not fetched yet");
+        }
+        Ok(self.asns_view().await)
     }
 }
 

@@ -444,7 +444,8 @@ mod tests {
 
     #[test]
     fn non_utf8_agent_is_still_classified() {
-        let (policy, _) = DomainPolicy::compile(&distinct_verdicts_config().domains[0], &[]);
+        let config = distinct_verdicts_config();
+        let (policy, _) = DomainPolicy::compile(&config.domains[0], &config);
         let agent = b"curl/8.5 \xff\xfe";
 
         let matched: Vec<_> = FILTER.agents.matches(agent).iter().collect();

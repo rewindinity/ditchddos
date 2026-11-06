@@ -33,6 +33,7 @@ const PRESETS = [
   ["preset_ratelimit", "Bans from rate limits", "Addresses over a hard limit."],
   ["preset_geoblock", "Geoblocking", "Country sets marked for L3 under IP sets."],
   ["preset_malicious", "Malicious networks", "Lists marked for L3 under IP sets."],
+  ["preset_asn", "Networks by AS", "ASN sets marked to block at L3 under IP sets."],
   ["preset_anti_amp", "Anti-amplification", "UDP floods from DNS, NTP, SSDP and memcached reflectors."],
   ["preset_tls_anomaly", "TLS anomalies", "Malformed handshakes on port 443."],
   ["preset_quic_anomaly", "QUIC anomalies", "Undersized Initial packets on UDP port 443."],
@@ -54,6 +55,8 @@ const SET_KINDS = {
   uptime: "Uptime monitors",
   malicious: "Malicious networks",
   geoip: "Country",
+  asn: "Networks by AS",
+  asn_pass: "Let through by AS",
 };
 
 function presetsSection(settings) {

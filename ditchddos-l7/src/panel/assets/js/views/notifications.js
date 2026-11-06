@@ -198,6 +198,7 @@ function incidentsSection(incidents) {
                   : el("div", `${count(incident.totals.requests)} requests, ${count(incident.totals.blocked)} blocked, ${count(incident.totals.bans)} bans`),
                 top(incident.top.ips, "Addresses"),
                 top(incident.top.countries, "Countries"),
+                top(incident.top.asns, "Networks"),
                 top(incident.top.rules, "Rules"),
                 top(incident.top.presets, "Presets"),
               ),

@@ -51,6 +51,7 @@ pub(super) struct LogFilter {
     pub(super) client: Option<String>,
     pub(super) path: Option<String>,
     pub(super) country: Option<String>,
+    pub(super) asn: Option<String>,
     pub(super) action: Option<String>,
     pub(super) rule: Option<String>,
     pub(super) before_id: Option<i64>,
@@ -65,6 +66,7 @@ pub(super) struct LogRow {
     domain: String,
     client_ip: String,
     country_code: Option<String>,
+    asn: Option<String>,
     method: String,
     url_path: String,
     user_agent: Option<String>,
@@ -212,7 +214,7 @@ impl Stats {
 
     pub(super) async fn logs(&self, filter: &LogFilter) -> Result<Vec<LogRow>, StatsError> {
         let client = self.take_client().await?;
-        let params: [&(dyn tokio_postgres::types::ToSql + Sync); 8] = [
+        let params: [&(dyn tokio_postgres::types::ToSql + Sync); 9] = [
             &filter.domain,
             &filter.client,
             &filter.path,
@@ -221,11 +223,12 @@ impl Stats {
             &filter.rule,
             &filter.before_id,
             &filter.limit,
+            &filter.asn,
         ];
         let query = client.query(
             r#"SELECT id, "timestamp", node_id, domain, host(client_ip), country_code, method,
                       url_path, user_agent, ja4_hash, action_taken, matched_rule_id, status_code,
-                      host(proxy_ip)
+                      host(proxy_ip), asn
                FROM stats_full_logs
                WHERE ($1::TEXT IS NULL OR domain = $1)
                  AND ($2::TEXT IS NULL OR client_ip <<= $2::TEXT::INET)
@@ -234,6 +237,7 @@ impl Stats {
                  AND ($5::TEXT IS NULL OR action_taken = $5)
                  AND ($6::TEXT IS NULL OR matched_rule_id = $6)
                  AND ($7::BIGINT IS NULL OR id < $7)
+                 AND ($9::TEXT IS NULL OR asn = $9)
                ORDER BY id DESC
                LIMIT $8"#,
             &params,
@@ -261,6 +265,7 @@ impl Stats {
                 matched_rule_id: row.get(11),
                 status_code: row.get(12),
                 proxy_ip: row.get(13),
+                asn: row.get(14),
             })
             .collect())
     }

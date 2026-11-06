@@ -193,7 +193,7 @@ impl WafEngine {
                         message,
                     });
                 }
-                let (_, errors) = DomainPolicy::compile(domain, &config.ja4_tool_fingerprints);
+                let (_, errors) = DomainPolicy::compile(domain, config);
                 errors.into_iter().next()
             })
             .map_or(Ok(()), Err)

@@ -12,6 +12,11 @@ pub struct FeedStates {
     pub countries: BTreeMap<String, SourceState>,
     /// The RIPEstat job as a whole: its schedule, retries and run history.
     pub countries_job: SourceState,
+    /// Per ASN set, `AS<n>` or `group-<name>`.
+    pub asns: BTreeMap<String, SourceState>,
+    pub asns_job: SourceState,
+    /// RIPEstat's holder name per `AS<n>`, for display.
+    pub asn_holders: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

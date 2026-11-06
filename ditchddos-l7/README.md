@@ -174,7 +174,7 @@ Each entry of `domains`:
 | `protocols`    | `http1`, `http2`, `http3`, `tls12`, `tls13`, all on.                                                                       |
 | `limits`       | Request body (2 MiB), backend timeouts, WebSocket limits, streams per connection.                                          |
 | `optimization` | Cache (on, 1 h, by extension) and gzip (on, from 1 KiB).                                                                   |
-| `waf`          | IP lists, malicious and GeoIP set rules, anti-bot and JA4 actions, path filter, rate limits (100 requests in 10 s, then a challenge; 300, then a one-hour ban) and per-path rate limits. |
+| `waf`          | IP lists, malicious, ASN and GeoIP set rules, anti-bot and JA4 actions, path filter, rate limits (100 requests in 10 s, then a challenge; 300, then a one-hour ban) and per-path rate limits. |
 | `challenge`    | `active_type` (`js_pow`, `total_basic`, `math`, `color`, `balloons`, `turnstile`), tiers, clearance lifetime (30 min), proof-of-work difficulty. |
 | `uptime_monitor` | Lets uptime monitors through without challenges, verified by IP, user agent or both.                                     |
 | `error_pages`  | `empty_body`, `default_template` or `custom_html` with templates in `templates/errors/`.                                  |
@@ -216,15 +216,39 @@ it on nodes with `trusted_proxies`, since XDP sees only the proxy there.
 - A feed name: a source with `"format": "csv"` or `"archive"` and `"category": "geoip"` fills the
   countries assigned to it from a vendor download. Its URL is treated as a secret.
 
-`ditchddos feeds update countries` runs the RIPEstat job now; `ditchddos feeds update` runs every
-feed and the job.
+`feeds.asns` fills `ipsets/asn/AS<n>.cidr` with what each AS announces in BGP (RIPEstat
+`announced-prefixes`, through the same pacing and guards as the countries), and
+`ipsets/asn/group-<name>.cidr` with the union of each group. Every AS a group names gets its own set
+too, so the longest prefix can say which AS an address belongs to:
+
+```json
+"asns": {
+  "numbers": ["AS13335"],
+  "groups": { "hosting": ["AS16509", "AS14061", "AS24940"] },
+  "schedule": { "every": "24h" }
+}
+```
+
+A domain's `waf.asn_rules` (`{ "AS16509": "challenge", "group:hosting": "drop" }`) runs after the
+malicious sets and before GeoIP. When an address is in several ASN sets, the AS announcing the
+longest prefix decides: its own rule first, else the rules of the groups it belongs to. Path rules
+can name `AS<n>` or `group:<name>` in `allowed_sources`. In XDP, `xdp.xdp_asn_sets` drops under the
+`asn` preset (`preset_asn`), and `xdp.xdp_asn_pass_sets` whitelists, which also subtracts those
+networks from every other drop list a feed writes. Request logs and incidents name the AS. On a log
+row, "Which AS is this address?" asks RIPEstat `network-info` from the panel, cached for a day, and
+offers to add the AS. The routes are `GET /api/asns`, `POST /api/asns` (`{ "number", "group" }`),
+`POST /api/asns/update`, `GET /api/asns/lookup?ip=`, `POST /api/asns/{AS<n>|group-<name>}/apply-held`
+and `GET /api/asns/{name}/history`.
+
+`ditchddos feeds update countries` and `ditchddos feeds update asns` run the RIPEstat jobs now;
+`ditchddos feeds update` runs every feed and both jobs.
 
 ### The base directory
 
 ```
 /etc/ditchddos/
 ├── config.json
-├── ipsets/{geoip,malicious,uptime,proxies}/*.cidr
+├── ipsets/{geoip,malicious,uptime,proxies,asn}/*.cidr
 ├── certs/acme/       issued certificates and the ACME account
 ├── certs/custom/     certificates you provide
 ├── certs/cluster/    the cluster CA and certificates made by the setup

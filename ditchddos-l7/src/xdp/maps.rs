@@ -40,6 +40,7 @@ pub const PRESET_FRAGMENT: u8 = 17;
 pub const PRESET_L4_ANOMALY: u8 = 18;
 pub const PRESET_BYTE_RATE: u8 = 19;
 pub const PRESET_MANUAL_BLOCK: u8 = 20;
+pub const PRESET_ASN: u8 = 21;
 pub const PRESET_SYNPROXY: u8 = 22;
 pub const PRESET_SLOTS: u32 = 32;
 
@@ -61,7 +62,7 @@ pub const PASSED_SLOTS: [(u32, &str); 3] = [
     (STAT_WHITELISTED, "whitelisted"),
     (STAT_NON_IP, "non_ip"),
 ];
-pub const DROP_SLOTS: [(u8, &str); 16] = [
+pub const DROP_SLOTS: [(u8, &str); 17] = [
     (STAT_MALFORMED as u8, "malformed"),
     (PRESET_DITCHDDOS, "ditchddos"),
     (PRESET_RATELIMIT, "ratelimit"),
@@ -77,6 +78,7 @@ pub const DROP_SLOTS: [(u8, &str); 16] = [
     (PRESET_L4_ANOMALY, "l4_anomaly"),
     (PRESET_BYTE_RATE, "byte_rate"),
     (PRESET_MANUAL_BLOCK, "manual_block"),
+    (PRESET_ASN, "asn"),
     (PRESET_SYNPROXY, "synproxy"),
 ];
 
@@ -530,7 +532,7 @@ const fn preset_from_id(id: u8) -> Option<BanPreset> {
     }
 }
 
-fn preset_cells(config: &XdpConfig) -> [(u8, bool); 13] {
+fn preset_cells(config: &XdpConfig) -> [(u8, bool); 14] {
     [
         (PRESET_MANUAL_BLOCK, true),
         (PRESET_DITCHDDOS, config.preset_ditchddos),
@@ -545,6 +547,7 @@ fn preset_cells(config: &XdpConfig) -> [(u8, bool); 13] {
         (PRESET_FRAGMENT, config.preset_fragment),
         (PRESET_L4_ANOMALY, config.preset_l4_anomaly),
         (PRESET_BYTE_RATE, config.preset_byte_rate),
+        (PRESET_ASN, config.preset_asn),
     ]
 }
 
@@ -1521,6 +1524,8 @@ mod tests {
             ("PRESET_L4_ANOMALY", PRESET_L4_ANOMALY),
             ("PRESET_BYTE_RATE", PRESET_BYTE_RATE),
             ("PRESET_MANUAL_BLOCK", PRESET_MANUAL_BLOCK),
+            ("PRESET_ASN", PRESET_ASN),
+            ("PRESET_SYNPROXY", PRESET_SYNPROXY),
             ("BAN_FLAG_STORED", BAN_FLAG_STORED),
             ("BAN_FLAG_L7", BAN_FLAG_L7),
             ("CIDR_ACTION_PASS", CIDR_ACTION_PASS),
@@ -1667,6 +1672,7 @@ mod tests {
             preset_fragment: false,
             preset_l4_anomaly: false,
             preset_byte_rate: false,
+            preset_asn: false,
             ..XdpConfig::default()
         };
 

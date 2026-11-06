@@ -94,6 +94,7 @@ impl Totals {
 pub struct TopLists {
     pub ips: Vec<Hitter>,
     pub countries: Vec<Hitter>,
+    pub asns: Vec<Hitter>,
     pub rules: Vec<Hitter>,
     pub ja4: Vec<Hitter>,
     pub paths: Vec<Hitter>,
@@ -121,6 +122,7 @@ pub struct Incident {
 struct Hitters {
     ips: TopK,
     countries: TopK,
+    asns: TopK,
     rules: TopK,
     ja4: TopK,
     paths: TopK,
@@ -131,6 +133,7 @@ impl Default for Hitters {
         Self {
             ips: TopK::new(TOP_CAPACITY),
             countries: TopK::new(TOP_CAPACITY),
+            asns: TopK::new(TOP_CAPACITY),
             rules: TopK::new(TOP_CAPACITY),
             ja4: TopK::new(TOP_CAPACITY),
             paths: TopK::new(TOP_CAPACITY),
@@ -143,6 +146,7 @@ impl Hitters {
         for top in [
             &mut self.ips,
             &mut self.countries,
+            &mut self.asns,
             &mut self.rules,
             &mut self.ja4,
             &mut self.paths,
@@ -155,6 +159,7 @@ impl Hitters {
         TopLists {
             ips: self.ips.top(TOP_LISTED),
             countries: self.countries.top(TOP_LISTED),
+            asns: self.asns.top(TOP_LISTED),
             rules: self.rules.top(TOP_LISTED),
             ja4: self.ja4.top(TOP_LISTED),
             paths: self.paths.top(TOP_LISTED),
@@ -444,11 +449,14 @@ impl AttackDetector {
         let Some(sample) = observation.sample.take() else {
             return;
         };
-        let country = self
-            .inner
-            .ip_sets
-            .as_ref()
-            .and_then(|sets| sets.load().lookup(sample.ip).country().map(str::to_owned));
+        let (country, asn) = self.inner.ip_sets.as_ref().map_or((None, None), |sets| {
+            let snapshot = sets.load();
+            let lookup = snapshot.lookup(sample.ip);
+            (
+                lookup.country().map(str::to_owned),
+                lookup.asn().map(str::to_owned),
+            )
+        });
         let rule = decision
             .filter(|_| action != WafAction::Pass)
             .map(|decision| decision.rule_id.as_ref());
@@ -459,6 +467,9 @@ impl AttackDetector {
         hitters.ips.add(&sample.ip.to_string(), weight);
         if let Some(country) = country {
             hitters.countries.add(&country, weight);
+        }
+        if let Some(asn) = asn {
+            hitters.asns.add(&asn, weight);
         }
         if let Some(rule) = rule {
             hitters.rules.add(rule, weight);

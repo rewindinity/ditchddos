@@ -112,11 +112,56 @@ function detailRow(row) {
       ),
     ),
     el("div", el("dt", "Node"), el("dd", row.node_id)),
+    el("div", el("dt", "Network"), el("dd", asnLookup(row))),
   );
 }
 
+// Asked on demand from the panel only; nothing on the request path queries RIPEstat.
+function asnLookup(row) {
+  const out = el("div.asn-lookup", row.asn ? el("span.mono", `${row.asn} `) : "");
+  out.append(button("Which AS is this address?", async () => {
+    try {
+      const found = await api.lookupAsn(row.client_ip);
+      out.replaceChildren(found.asns.length === 0
+        ? el("span.hint", `RIPEstat knows no AS announcing ${row.client_ip}.`)
+        : el(
+            "ul.asn-list",
+            found.asns.map((asn) => el(
+              "li",
+              el("span.mono", asn.name),
+              asn.holder ? ` ${asn.holder}` : "",
+              found.prefix ? el("span.hint", ` · ${found.prefix}`) : "",
+              asn.configured
+                ? el("span.hint", " · already an ASN set")
+                : button("Add this AS", () => addAsn(asn), { kind: "quiet", name: "bx-plus" }),
+            )),
+          ));
+    } catch (err) {
+      toast(err.message, "bad");
+    }
+  }, { kind: "quiet", name: "bx-network-chart" }));
+  return out;
+}
+
+function addAsn(asn) {
+  const choice = { group: "" };
+  formDialog({
+    title: `Add ${asn.name}`,
+    intro: "Its announced prefixes are fetched from RIPEstat into an ASN set, which WAF rules and XDP can then use.",
+    fields: [
+      asn.holder ? el("p", asn.holder) : null,
+      field("Also put it in the group", input("", (value) => { choice.group = value.trim(); }, { placeholder: "None, or a name such as hosting" })),
+    ],
+    submit: "Add AS",
+    onSubmit: async () => {
+      await api.addAsn(asn.name, choice.group || null);
+      toast(`${asn.name} added; its set is being fetched`);
+    },
+  });
+}
+
 export async function render(root) {
-  const filters = { domain: "", ip: "", path: "", country: "", action: "", rule: "" };
+  const filters = { domain: "", ip: "", path: "", country: "", asn: "", action: "", rule: "" };
   const results = el("div");
   const message = el("div");
   const more = el("div");
@@ -139,6 +184,7 @@ export async function render(root) {
             cell: (row) => (row.proxy_ip ? el("span", row.client_ip, el("span.hint", ` via ${row.proxy_ip}`)) : row.client_ip),
           },
           { title: "Country", cell: (row) => row.country_code ?? "" },
+          { title: "AS", mono: true, cell: (row) => row.asn ?? "" },
           {
             title: "Request",
             cell: (row) =>
@@ -229,6 +275,7 @@ export async function render(root) {
         field("IP or subnet", input("", set("ip"), { class: "input mono" })),
         field("Path contains", input("", set("path"), { class: "input mono" })),
         field("Country", input("", set("country"), { maxlength: 8 })),
+        field("AS", input("", set("asn"), { class: "input mono", maxlength: 12, placeholder: "AS16509" })),
         field("Action", select("", ACTIONS, set("action"))),
         field("Rule", input("", set("rule"), { class: "input mono" })),
         el("button.button.button-primary", { type: "submit" }, "Search"),

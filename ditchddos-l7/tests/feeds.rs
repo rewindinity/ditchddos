@@ -1133,7 +1133,364 @@ async fn the_control_socket_name_countries_runs_the_ripestat_job() {
         .expect("feeds"),
         ..DitchConfig::default()
     });
-    assert!(refused.expect_err("reserved").contains("country job"));
+    assert!(refused.expect_err("reserved").contains("RIPEstat job"));
+}
+
+fn announced_path(asn: u32) -> String {
+    format!("/data/announced-prefixes/data.json?resource=AS{asn}&sourceapp=ditchddos")
+}
+
+fn overview_path(asn: u32) -> String {
+    format!("/data/as-overview/data.json?resource=AS{asn}&sourceapp=ditchddos")
+}
+
+fn ripe_data(data: &Value) -> Route {
+    Route::list(
+        &json!({ "status": "ok", "messages": [["info", "low visibility excluded"]], "data": data })
+            .to_string(),
+        None,
+    )
+}
+
+fn announced(prefixes: &[&str]) -> Route {
+    let prefixes: Vec<Value> = prefixes
+        .iter()
+        .map(|prefix| json!({ "prefix": prefix, "timelines": [{ "starttime": "2026-10-23T08:00:00" }] }))
+        .collect();
+    ripe_data(&json!({ "prefixes": prefixes, "resource": "1" }))
+}
+
+fn holder(name: &str) -> Route {
+    ripe_data(&json!({ "type": "as", "holder": name, "announced": true }))
+}
+
+#[tokio::test]
+async fn asn_sets_and_groups_come_from_ripestat_announcements() {
+    let ripe = ListServer::start(None).await;
+    ripe.serve(
+        &announced_path(64500),
+        announced(&[
+            "45.60.0.0/16",
+            "45.60.0.0/16",
+            "45.70.0.0/16",
+            "45.80.0.0/16",
+            "10.0.0.0/8",
+            "2a0a:1000::/32",
+        ]),
+    );
+    ripe.serve(&overview_path(64500), holder("EXAMPLE-NET Example Hosting"));
+    ripe.serve(&announced_path(64501), announced(&["46.70.0.0/16"]));
+    ripe.serve(&overview_path(64501), holder(""));
+    ripe.serve(&announced_path(64502), announced(&["46.70.8.0/24"]));
+    ripe.serve(
+        &announced_path(64503),
+        Route::list(
+            r#"{"status":"error","messages":[["error","boom"]],"data":{}}"#,
+            None,
+        ),
+    );
+    let node = Node::start_ripe(
+        json!({ "asns": {
+            "numbers": ["AS64500", "64500"],
+            "groups": { "Hosting": ["AS64501", "AS64502", "AS64503"] },
+            "schedule": "manual",
+        } }),
+        &ripe,
+    )
+    .await;
+
+    let run = node
+        .feeds
+        .update_asns(None, Trigger::Manual)
+        .await
+        .expect("job");
+    assert_eq!(run.outcome, Outcome::Failed, "one AS failed");
+    let error = run.error.expect("reason");
+    assert!(
+        error.contains("AS64503: RIPEstat answered status `error`"),
+        "{error}"
+    );
+    assert_eq!(ripe.requests(&announced_path(64503)), 4, "three retries");
+    assert_eq!(
+        ripe.requests(&announced_path(64500)),
+        1,
+        "duplicates collapse"
+    );
+
+    let own = node.read("asn", "AS64500");
+    assert!(
+        own.contains("ASN set `AS64500` from RIPEstat announced-prefixes"),
+        "{own}"
+    );
+    assert!(
+        own.contains("resource=AS64500&sourceapp=ditchddos"),
+        "{own}"
+    );
+    assert!(
+        own.contains("45.60.0.0/16\n") && own.contains("2a0a:1000::/32\n"),
+        "{own}"
+    );
+    assert!(!own.contains("10.0.0.0/8"), "bogons go");
+    let group = node.read("asn", "group-hosting");
+    assert!(group.contains("ASN group `hosting`"), "{group}");
+    assert!(group.contains("46.70.0.0/16\n"), "{group}");
+    assert!(
+        !group.contains("46.70.8.0/24"),
+        "the union is aggregated: {group}"
+    );
+    assert!(!node.file("asn", "AS64503").exists());
+
+    let asn = |raw: &str| {
+        let ip: IpAddr = raw.parse().expect("ip");
+        node.ip_sets.load().lookup(ip).asn().map(str::to_owned)
+    };
+    assert_eq!(asn("45.60.1.1").as_deref(), Some("AS64500"));
+    assert_eq!(asn("46.70.1.1").as_deref(), Some("AS64501"));
+    assert_eq!(
+        asn("46.70.8.9").as_deref(),
+        Some("AS64502"),
+        "the more-specific announcement names the AS"
+    );
+
+    let report = node.feeds.asns_report();
+    let view = |name: &str| {
+        report
+            .asns
+            .iter()
+            .find(|view| view.name == name)
+            .cloned()
+            .expect("listed")
+    };
+    assert_eq!(
+        view("AS64500").holder.as_deref(),
+        Some("EXAMPLE-NET Example Hosting")
+    );
+    assert_eq!(view("AS64500").state.removed.bogons, 1);
+    assert_eq!(view("AS64501").holder, None, "an empty holder is no name");
+    assert_eq!(view("AS64502").groups, ["hosting"]);
+    assert_eq!(
+        view("group-hosting").members,
+        ["AS64501", "AS64502", "AS64503"]
+    );
+    let group_error = view("group-hosting").state.last_error.unwrap_or_default();
+    assert!(
+        group_error.contains("no set yet for AS64503"),
+        "{group_error}"
+    );
+    assert!(view("AS64503").state.last_error.is_some());
+    let progress = report.progress.expect("progress");
+    assert_eq!((progress.done, progress.total), (5, 5));
+
+    let config = node.engine.snapshot();
+    for file in ["AS64500.cidr", "as64501.cidr", "group-hosting.cidr"] {
+        assert_eq!(
+            ditchddos_l7::feeds::owner_of(
+                &config.feeds,
+                ditchddos_l7::cluster::FileKind::Asn,
+                file
+            )
+            .as_deref(),
+            Some("asns"),
+            "{file}"
+        );
+    }
+    assert_eq!(
+        ditchddos_l7::feeds::owner_of(
+            &config.feeds,
+            ditchddos_l7::cluster::FileKind::Asn,
+            "AS1.cidr"
+        ),
+        None
+    );
+
+    ripe.serve(&announced_path(64503), announced(&["47.80.0.0/16"]));
+    let again = node
+        .feeds
+        .update_asns(None, Trigger::Manual)
+        .await
+        .expect("again");
+    assert_eq!(again.outcome, Outcome::Updated, "{:?}", again.error);
+    assert_eq!(
+        ripe.requests(&overview_path(64500)),
+        1,
+        "a holder is asked for once"
+    );
+    let report = node.feeds.asns_report();
+    let state = |name: &str| {
+        report
+            .asns
+            .iter()
+            .find(|view| view.name == name)
+            .map(|view| view.state.clone())
+            .expect("listed")
+    };
+    assert_eq!(
+        state("AS64500").history.len(),
+        0,
+        "the report leaves history out"
+    );
+    assert_eq!(
+        node.feeds.asn_history("AS64500").expect("history")[0].outcome,
+        Outcome::Unchanged
+    );
+    assert!(node.read("asn", "group-hosting").contains("47.80.0.0/16"));
+
+    ripe.serve(&announced_path(64500), announced(&["45.60.0.0/24"]));
+    let only = node
+        .feeds
+        .update_asns(Some(vec!["as64500".into()]), Trigger::Manual)
+        .await
+        .expect("only one");
+    assert_eq!(only.outcome, Outcome::Held, "{:?}", only.error);
+    assert_eq!(
+        asn("45.60.200.1").as_deref(),
+        Some("AS64500"),
+        "held, not applied"
+    );
+    let applied = node.feeds.apply_held_asn("AS64500").await.expect("apply");
+    assert_eq!(applied.outcome, Outcome::Updated);
+    assert_eq!(asn("45.60.200.1"), None);
+    assert!(
+        node.feeds
+            .update_asns(Some(vec!["AS1".into()]), Trigger::Manual)
+            .await
+            .expect_err("unknown")
+            .contains("not in feeds.asns")
+    );
+
+    let runs = node.feeds.update_now(Some("asns")).await.expect("by name");
+    assert_eq!(runs[0].feed, "asns");
+    assert!(node.feeds.history("asns").expect("job history").len() >= 3);
+}
+
+#[tokio::test]
+async fn asn_pass_sets_are_protected_from_other_drop_lists() {
+    let ripe = ListServer::start(None).await;
+    ripe.serve(&announced_path(64510), announced(&["46.1.0.0/16"]));
+    ripe.serve(&overview_path(64510), holder("PAY"));
+    let server = ListServer::start(None).await;
+    server.serve("/bad", Route::list("46.1.2.0/24\n45.9.9.0/24\n", None));
+    let node = Node::start_ripe(
+        json!({
+            "sources": [source("bad", "malicious", server.url("/bad"), json!({}))],
+            "asns": { "numbers": ["AS64510"], "schedule": "manual" },
+        }),
+        &ripe,
+    )
+    .await;
+    node.feeds
+        .update_asns(None, Trigger::Manual)
+        .await
+        .expect("job");
+    assert_eq!(node.update("bad").await.outcome, Outcome::Updated);
+    assert!(node.read("malicious", "bad").contains("46.1.2.0/24"));
+
+    let mut config = (*node.engine.snapshot()).clone();
+    config.xdp.xdp_asn_pass_sets = vec!["as64510".into()];
+    validate_config(&config).expect("valid");
+    node.engine.save_local(config).expect("save");
+    assert_eq!(node.update("bad").await.outcome, Outcome::Updated);
+    let bad = node.read("malicious", "bad");
+    assert!(!bad.contains("46.1.2.0/24"), "{bad}");
+    assert!(bad.contains("45.9.9.0/24"), "{bad}");
+
+    let again = node
+        .feeds
+        .update_asns(None, Trigger::Manual)
+        .await
+        .expect("job");
+    assert!(
+        again.outcome.succeeded(),
+        "a pass set never subtracts itself: {:?}",
+        again.error
+    );
+    assert!(node.read("asn", "AS64510").contains("46.1.0.0/16"));
+}
+
+#[tokio::test]
+async fn which_as_an_address_is_asked_once_a_day() {
+    let ripe = ListServer::start(None).await;
+    let path = "/data/network-info/data.json?resource=45.60.1.1&sourceapp=ditchddos";
+    ripe.serve(
+        path,
+        ripe_data(&json!({ "asns": ["64500", "64999"], "prefix": "45.60.0.0/16" })),
+    );
+    ripe.serve(&overview_path(64500), holder("EXAMPLE"));
+    ripe.serve(&overview_path(64999), holder("OTHER"));
+    let node = Node::start_ripe(
+        json!({ "asns": { "numbers": ["AS64500"], "schedule": "manual" } }),
+        &ripe,
+    )
+    .await;
+    let ip: IpAddr = "::ffff:45.60.1.1".parse().expect("ip");
+    let lookup = node.feeds.lookup_network(ip).await.expect("lookup");
+    assert_eq!(lookup.ip.to_string(), "45.60.1.1");
+    assert_eq!(lookup.prefix.as_deref(), Some("45.60.0.0/16"));
+    let found: Vec<(&str, Option<&str>, bool)> = lookup
+        .asns
+        .iter()
+        .map(|asn| (asn.name.as_str(), asn.holder.as_deref(), asn.configured))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("AS64500", Some("EXAMPLE"), true),
+            ("AS64999", Some("OTHER"), false)
+        ]
+    );
+    let mut config = (*node.engine.snapshot()).clone();
+    if let Some(asns) = &mut config.feeds.asns {
+        asns.numbers.push("AS64999".into());
+    }
+    node.engine.save_local(config).expect("save");
+    let cached = node.feeds.lookup_network(ip).await.expect("cached");
+    assert_eq!(ripe.requests(path), 1);
+    assert!(
+        cached.asns.iter().all(|asn| asn.configured),
+        "whether an AS is configured is current, not cached"
+    );
+}
+
+#[test]
+fn asn_configurations_are_checked_and_their_files_kept_out_of_each_node_sync() {
+    let each_node = DitchConfig {
+        feeds: serde_json::from_value(json!({
+            "fetch_on": "each_node",
+            "asns": { "numbers": ["AS1"], "groups": { "g": ["AS2"] } },
+        }))
+        .expect("feeds"),
+        ..DitchConfig::default()
+    };
+    validate_config(&each_node).expect("valid");
+    let excluded = ditchddos_l7::feeds::sync_exclusions(&each_node);
+    for file in ["AS1.cidr", "AS2.cidr", "group-g.cidr"] {
+        assert!(
+            excluded.contains(&(ditchddos_l7::cluster::FileKind::Asn, file.into())),
+            "{file}"
+        );
+    }
+    for (feeds, needle) in [
+        (json!({ "asns": { "numbers": ["ASX"] } }), "no AS number"),
+        (
+            json!({ "asns": { "groups": { "a b": ["AS1"] } } }),
+            "no group name",
+        ),
+        (
+            json!({ "asns": { "numbers": ["AS1"], "schedule": { "every": "1h" } } }),
+            "6 hours",
+        ),
+        (
+            json!({ "sources": [{ "name": "ASNS", "url": "https://l.example/x", "category": "uptime" }] }),
+            "RIPEstat job",
+        ),
+    ] {
+        let config = DitchConfig {
+            feeds: serde_json::from_value(feeds).expect("feeds"),
+            ..DitchConfig::default()
+        };
+        let err = validate_config(&config).expect_err(needle);
+        assert!(err.contains(needle), "{needle}: {err}");
+    }
 }
 
 /// A ustar archive, as `tar czf` writes one.

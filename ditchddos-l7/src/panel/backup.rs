@@ -17,11 +17,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 pub(super) const MAX_IMPORT_BYTES: usize = 128 * 1024 * 1024;
 const BLOCK: usize = 512;
 const CONFIG_ENTRY: &str = "config.json";
-const ARCHIVE_KINDS: [(FileKind, &str); 5] = [
+const ARCHIVE_KINDS: [(FileKind, &str); 6] = [
     (FileKind::Geoip, "ipsets/geoip"),
     (FileKind::Malicious, "ipsets/malicious"),
     (FileKind::Uptime, "ipsets/uptime"),
     (FileKind::Proxies, "ipsets/proxies"),
+    (FileKind::Asn, "ipsets/asn"),
     (FileKind::Template, "templates/errors"),
 ];
 

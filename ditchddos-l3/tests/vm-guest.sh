@@ -169,6 +169,14 @@ scenario_standalone() {
 	check "a manual block drops without any preset switched on" unreachable
 	check "it counts in its own cell" output_has 'drop_manual_block *[1-9]' xdp status
 	xdp cidr del 10.99.0.0/24
+	check "the ASN preset starts on" output_has 'preset asn  *on' xdp status
+	xdp cidr add asn 10.99.0.0/24
+	check "an ASN prefix drops" unreachable
+	check "ASN drops count in their own cell" output_has 'drop_asn *[1-9]' xdp status
+	xdp preset asn off
+	check "switching the ASN preset off lets it through" reachable
+	xdp preset asn on
+	xdp cidr del 10.99.0.0/24
 	xdp preset geoblock off
 	check "drops are counted per preset" output_has 'drop_malicious *[1-9]' xdp status
 
@@ -481,6 +489,25 @@ scenario_set_sync() {
 	config_monitors ua_only
 	push_config
 	check "a monitor verified by its agent alone gets no L3 whitelist" eventually unreachable
+
+	config_list xdp_geoblock_sets ''
+	push_config
+	eventually reachable
+	push_set asn AS64500.cidr 10.99.0.0/24
+	config_list xdp_asn_sets '"as64500"'
+	push_config
+	check "an ASN set selected in config.json blocks at L3" eventually unreachable
+	push_set asn group-pay.cidr 10.99.0.2/32
+	config_list xdp_asn_pass_sets '"group:pay"'
+	push_config
+	check "an ASN pass set keeps its network reachable" eventually reachable
+	config_list xdp_asn_pass_sets ''
+	push_config
+	check "losing the pass set blocks again" eventually unreachable
+	config_list xdp_asn_sets ''
+	config_list xdp_geoblock_sets '"XX"'
+	push_config
+	eventually unreachable
 
 	stop_l7
 	check "synced sets stay enforced with L7 dead" unreachable

@@ -15,6 +15,7 @@ const DROP_NAMES = {
   fragment: "Fragment attacks",
   l4_anomaly: "Protocol anomalies",
   byte_rate: "Bandwidth limit",
+  asn: "Networks by AS",
   synproxy: "SYN proxy: budget and bad cookies",
 };
 
@@ -23,4 +24,5 @@ export const dropName = (slot) => DROP_NAMES[slot] ?? slot;
 export const PRESET_SWITCHES = {
   geoip: ["preset_geoblock", "Geoblocking"],
   malicious: ["preset_malicious", "Malicious networks"],
+  asn: ["preset_asn", "Networks by AS"],
 };

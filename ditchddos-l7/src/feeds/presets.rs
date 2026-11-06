@@ -324,9 +324,11 @@ pub fn validate_feeds(config: &FeedsConfig) -> Result<(), String> {
     let mut names = HashSet::new();
     for source in &config.sources {
         resolve(source)?;
-        if source.name.eq_ignore_ascii_case(super::countries::JOB) {
+        if source.name.eq_ignore_ascii_case(super::countries::JOB)
+            || source.name.eq_ignore_ascii_case(super::asn::JOB)
+        {
             return Err(format!(
-                "feeds.sources: `{}` names the country job; choose another name",
+                "feeds.sources: `{}` names a RIPEstat job; choose another name",
                 source.name
             ));
         }
@@ -337,7 +339,8 @@ pub fn validate_feeds(config: &FeedsConfig) -> Result<(), String> {
             ));
         }
     }
-    super::countries::resolve_countries(config).map(drop)
+    super::countries::resolve_countries(config)?;
+    super::asn::resolve_asns(config).map(drop)
 }
 
 /// The sources that resolve, in configuration order. A configuration that passed

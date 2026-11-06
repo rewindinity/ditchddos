@@ -130,6 +130,7 @@ fn log(timestamp: SystemTime, client_ip: &str) -> LogRecord {
         client_ip: client_ip.parse().expect("ip"),
         proxy_ip: None,
         country_code: Some("PL".to_string()),
+        asn: Some("AS3333".to_string()),
         method: "GET".to_string(),
         url_path: "/index.html".to_string(),
         user_agent: Some(BROWSER.to_string()),
@@ -245,6 +246,7 @@ async fn logs_are_copied_with_every_column_type() {
 
     let sparse = LogRecord {
         country_code: None,
+        asn: None,
         user_agent: None,
         ja4_hash: None,
         matched_rule_id: None,
@@ -268,7 +270,7 @@ async fn logs_are_copied_with_every_column_type() {
         .client
         .query(
             "SELECT \"timestamp\", node_id, domain, client_ip, country_code, method, url_path, \
-             user_agent, ja4_hash, action_taken, matched_rule_id, status_code, proxy_ip \
+             user_agent, ja4_hash, action_taken, matched_rule_id, status_code, proxy_ip, asn \
              FROM stats_full_logs ORDER BY id",
             &[],
         )
@@ -315,6 +317,43 @@ async fn logs_are_copied_with_every_column_type() {
     assert_eq!(rows[2].get::<_, i16>(11), 499);
     assert_eq!(rows[0].get::<_, Option<IpAddr>>(12), None);
     assert_eq!(rows[2].get::<_, Option<IpAddr>>(12), hostile.proxy_ip);
+    assert_eq!(rows[0].get::<_, Option<&str>>(13), Some("AS3333"));
+    assert_eq!(rows[1].get::<_, Option<&str>>(13), None);
+    database.drop_schema().await;
+}
+
+#[tokio::test]
+#[ignore = "needs DITCHDDOS_TEST_POSTGRES_URL"]
+async fn a_log_table_from_before_the_asn_column_gains_it() {
+    let database = Database::new().await;
+    database
+        .client
+        .batch_execute(
+            "CREATE TABLE stats_full_logs (
+                id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+                \"timestamp\" TIMESTAMPTZ NOT NULL, node_id TEXT NOT NULL, domain TEXT NOT NULL,
+                client_ip INET NOT NULL, country_code TEXT, method TEXT NOT NULL,
+                url_path TEXT NOT NULL, user_agent TEXT, ja4_hash TEXT,
+                action_taken TEXT NOT NULL, matched_rule_id TEXT, status_code SMALLINT NOT NULL
+            );
+            INSERT INTO stats_full_logs (\"timestamp\", node_id, domain, client_ip, method,
+                url_path, action_taken, status_code)
+            VALUES (to_timestamp(100), 'n', 'd', '192.0.2.1', 'GET', '/', 'pass', 200);",
+        )
+        .await
+        .expect("old table");
+    let mut store = database.store("edge-1");
+    store
+        .save_logs(&[log(at(200), "192.0.2.2")])
+        .await
+        .expect("copy into the old table");
+    let rows = database
+        .client
+        .query("SELECT asn FROM stats_full_logs ORDER BY id", &[])
+        .await
+        .expect("rows");
+    let asns: Vec<Option<&str>> = rows.iter().map(|row| row.get(0)).collect();
+    assert_eq!(asns, [None, Some("AS3333")]);
     database.drop_schema().await;
 }
 

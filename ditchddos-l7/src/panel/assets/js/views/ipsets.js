@@ -21,6 +21,7 @@ const CATEGORIES = [
   ["malicious", "Malicious networks", "Lists such as Spamhaus DROP or Tor exits."],
   ["uptime", "Uptime monitors", "Addresses of the monitors you use."],
   ["proxies", "Trusted proxies", "Load balancers and CDNs that listeners.trusted_proxies may name."],
+  ["asn", "Networks by AS", "AS16509.cidr for one AS, group-hosting.cidr for a group. WAF rules name them AS16509 or group:hosting."],
 ];
 
 function feedDetails(set) {
@@ -43,7 +44,7 @@ function setName(set) {
   return el(
     "div",
     el("strong", set.name),
-    el("span.hint", set.feed === "countries" ? " from RIPEstat" : ` from feed ${set.feed}`),
+    el("span.hint", set.feed === "countries" || set.feed === "asns" ? " from RIPEstat" : ` from feed ${set.feed}`),
     !set.in_l7 && el("span.hint", " · XDP only while XDP enforces it"),
     feedDetails(set),
   );
@@ -135,6 +136,17 @@ export async function render(root) {
                             }
                           }, `Block ${set.name} at L3`, null, { hideLabel: true }),
                   },
+                  ...(category === "asn" ? [{
+                    title: "Let through at L3",
+                    cell: (set) => toggle(Boolean(set.xdp_pass), async (enabled) => {
+                      try {
+                        draw(await api.setIpSetXdp(set.category, set.file, enabled, true));
+                        toast(enabled ? `${set.name} passes XDP, even through a geoblock` : `${set.name} no longer passes XDP`);
+                      } catch (err) {
+                        toast(err.message, "bad");
+                      }
+                    }, `Let ${set.name} through at L3`, null, { hideLabel: true }),
+                  }] : []),
                   {
                     title: "",
                     cell: (set) => set.feed ? "" :

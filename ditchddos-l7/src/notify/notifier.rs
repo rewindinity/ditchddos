@@ -435,6 +435,7 @@ impl ClusterIncident {
         message
             .field("Top client IPs", hitters(&self.top.ips), true)
             .field("Top countries", hitters(&self.top.countries), true)
+            .field("Top networks (AS)", hitters(&self.top.asns), true)
             .field("Top rules", hitters(&self.top.rules), true)
             .field("Top JA4 stacks", hitters(&self.top.ja4), false)
             .field("Top paths", hitters(&self.top.paths), false)
@@ -494,6 +495,7 @@ impl Tracked {
         view.top = TopLists {
             ips: pick(|top| &top.ips),
             countries: pick(|top| &top.countries),
+            asns: pick(|top| &top.asns),
             rules: pick(|top| &top.rules),
             ja4: pick(|top| &top.ja4),
             paths: pick(|top| &top.paths),

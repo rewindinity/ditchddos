@@ -1,13 +1,13 @@
 use super::maps::{
-    CidrRule, PRESET_GEOBLOCK, PRESET_MALICIOUS, PRESET_MANUAL_BLOCK, PRESET_NONE, XdpError,
-    XdpMaps,
+    CidrRule, PRESET_ASN, PRESET_GEOBLOCK, PRESET_MALICIOUS, PRESET_MANUAL_BLOCK, PRESET_NONE,
+    XdpError, XdpMaps,
 };
 use super::{SetKind, SetSync, SyncStatus, XdpLimitValues};
 use crate::bans::{BanTarget, ManualBans, is_too_broad};
 use crate::challenge::unix_now;
 use crate::config::{ConfigEngine, DitchConfig, MonitorVerifyMode, XdpConfig};
 use crate::ipset::{
-    IpSetCategory, IpSetManager, IpSetSnapshot, read_networks_with, strip_cidr_suffix,
+    IpSetCategory, IpSetManager, IpSetSnapshot, asn_set_name, read_networks_with, strip_cidr_suffix,
 };
 use crate::xdp::CIDR_SET_MANAGED;
 use ip_network::IpNetwork;
@@ -415,9 +415,10 @@ fn monitors_pass_by_address(config: &DitchConfig) -> bool {
     })
 }
 
-/// Monitors sort first, so that a prefix they share with a blocklist stays reachable, and malicious
-/// sets come next, so that they name a prefix they share with a country. Also returns, for the
-/// report, the listed sets that are missing or whose preset is off.
+/// Monitors and ASN `pass` sets sort first, so that a prefix they share with a blocklist stays
+/// reachable. Malicious sets come next, then ASN sets, so that each names a prefix it shares with a
+/// broader kind of list. Also returns, for the report, the listed sets that are missing or whose
+/// preset is off.
 fn selected_sets(
     config: &XdpConfig,
     monitors: bool,
@@ -439,11 +440,25 @@ fn selected_sets(
 
     for (enabled, names, category, preset, kind) in [
         (
+            true,
+            &config.xdp_asn_pass_sets,
+            IpSetCategory::Asn,
+            PRESET_NONE,
+            SetKind::AsnPass,
+        ),
+        (
             config.preset_malicious,
             &config.xdp_malicious_sets,
             IpSetCategory::Malicious,
             PRESET_MALICIOUS,
             SetKind::Malicious,
+        ),
+        (
+            config.preset_asn,
+            &config.xdp_asn_sets,
+            IpSetCategory::Asn,
+            PRESET_ASN,
+            SetKind::Asn,
         ),
         (
             config.preset_geoblock,
@@ -455,24 +470,31 @@ fn selected_sets(
     ] {
         let first = selected.len();
         for name in names {
-            let wanted = strip_cidr_suffix(name);
+            let wanted = match category {
+                IpSetCategory::Asn => asn_set_name(name).unwrap_or_else(|| name.clone()),
+                _ => strip_cidr_suffix(name).to_owned(),
+            };
             let set = sets
                 .sets()
                 .iter()
-                .find(|set| set.category == category && set.name.eq_ignore_ascii_case(wanted));
+                .find(|set| set.category == category && set.name.eq_ignore_ascii_case(&wanted));
+            let rule = |set_name: &str| match kind {
+                SetKind::AsnPass => CidrRule::pass(managed_set_id(PRESET_ASN, set_name)),
+                _ => CidrRule::drop(preset, managed_set_id(preset, set_name)),
+            };
             match set {
                 Some(set) if enabled => selected.push(SelectedSet {
                     name: set.name.clone(),
                     path: set.path.clone(),
-                    rule: CidrRule::drop(preset, managed_set_id(preset, &set.name)),
+                    rule: rule(&set.name),
                     kind,
                 }),
                 Some(set) => idle.push(SetSync::new(&set.name, kind, false)),
                 None => {
                     if enabled {
-                        warn!(set = name, "No IP set with this name is loaded for XDP");
+                        warn!(set = %name, "No IP set with this name is loaded for XDP");
                     }
-                    let mut missing = SetSync::new(wanted, kind, enabled);
+                    let mut missing = SetSync::new(&wanted, kind, enabled);
                     missing.missing = true;
                     idle.push(missing);
                 }
@@ -794,6 +816,80 @@ mod tests {
         let (without_monitors, _) = selected_sets(&xdp, false, &sets);
         assert_eq!(without_monitors.len(), 1);
         assert_eq!(without_monitors[0].rule.preset_id, PRESET_GEOBLOCK);
+    }
+
+    #[tokio::test]
+    async fn asn_pass_sets_go_first_and_asn_drops_sit_between_malicious_and_countries() {
+        let base = tempfile::TempDir::new().expect("tempdir");
+        let layout = crate::layout::DirectoryLayout::new(base.path());
+        layout.ensure_directories().expect("dirs");
+        let write = |dir: &std::path::Path, name: &str| {
+            std::fs::write(dir.join(name), "192.0.2.0/24\n").expect("write set");
+        };
+        write(layout.ipsets_geoip_dir(), "XX.cidr");
+        write(layout.ipsets_malicious_dir(), "bad.cidr");
+        write(layout.ipsets_asn_dir(), "AS64500.cidr");
+        write(layout.ipsets_asn_dir(), "group-pay.cidr");
+        let sets = IpSetManager::load_from_layout(&layout)
+            .await
+            .expect("sets")
+            .snapshot();
+        let xdp = XdpConfig {
+            preset_geoblock: true,
+            xdp_geoblock_sets: vec!["XX".to_string()],
+            xdp_malicious_sets: vec!["bad".to_string()],
+            xdp_asn_sets: vec!["as64500".to_string(), "AS64501".to_string()],
+            xdp_asn_pass_sets: vec!["group:pay".to_string()],
+            ..XdpConfig::default()
+        };
+
+        let (selected, idle) = selected_sets(&xdp, false, &sets);
+        let order: Vec<(&str, SetKind)> = selected
+            .iter()
+            .map(|set| (set.name.as_str(), set.kind))
+            .collect();
+        assert_eq!(
+            order,
+            [
+                ("group-pay", SetKind::AsnPass),
+                ("bad", SetKind::Malicious),
+                ("AS64500", SetKind::Asn),
+                ("XX", SetKind::Geoip),
+            ]
+        );
+        assert_eq!(selected[0].rule.action, CIDR_ACTION_PASS);
+        assert!(selected[0].rule.is_managed());
+        assert_eq!(selected[2].rule.preset_id, PRESET_ASN);
+        let missing = idle
+            .iter()
+            .find(|set| set.name == "AS64501")
+            .expect("missing");
+        assert!(missing.missing && missing.kind == SetKind::Asn);
+
+        let lists = selected
+            .iter()
+            .map(|set| (set.rule, vec![network("192.0.2.0/24")]))
+            .collect();
+        assert_eq!(
+            merge_sets(lists).desired[0].1,
+            selected[0].rule,
+            "a pass entry keeps the prefix every list names"
+        );
+
+        let off = XdpConfig {
+            preset_asn: false,
+            ..xdp
+        };
+        let (selected, idle) = selected_sets(&off, false, &sets);
+        assert!(selected.iter().all(|set| set.kind != SetKind::Asn));
+        assert!(
+            selected.iter().any(|set| set.kind == SetKind::AsnPass),
+            "pass entries have no preset"
+        );
+        assert!(
+            idle.iter()
+                .any(|set| set.name == "AS64500" && !set.preset_enabled)
+        );
     }
 
     #[tokio::test]

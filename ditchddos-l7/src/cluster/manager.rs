@@ -598,6 +598,33 @@ impl ClusterManager {
         .await
     }
 
+    pub async fn asns(&self) -> Vec<NodeReply<crate::feeds::AsnsReport>> {
+        self.on_every_node(|client, node| async move { client.asns(&node).await })
+            .await
+    }
+
+    /// Starts the job on every worker and returns at once.
+    pub async fn update_asns(
+        &self,
+        numbers: &[String],
+    ) -> Vec<NodeReply<crate::feeds::AsnsReport>> {
+        let body = Bytes::from(serde_json::to_vec(&numbers).unwrap_or_default());
+        self.on_every_node(move |client, node| {
+            let body = body.clone();
+            async move { client.update_asns(&node, body).await }
+        })
+        .await
+    }
+
+    pub async fn apply_held_asn(&self, name: &str) -> Vec<NodeReply<crate::feeds::RunRecord>> {
+        let name = Arc::new(name.to_owned());
+        self.on_every_node(move |client, node| {
+            let name = Arc::clone(&name);
+            async move { client.apply_held_asn(&node, &name).await }
+        })
+        .await
+    }
+
     pub async fn apply_held_feed(&self, name: &str) -> Vec<NodeReply<crate::feeds::RunRecord>> {
         let name = Arc::new(name.to_owned());
         self.on_every_node(move |client, node| {

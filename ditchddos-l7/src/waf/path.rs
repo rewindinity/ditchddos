@@ -266,9 +266,15 @@ impl PathPolicy {
             let mut allowed_ips = IpList::new();
             let mut allowed_sets = Vec::new();
             for source in &rule.allowed_sources {
-                match parse_cidr_entry(source.trim()) {
+                let source = source.trim();
+                match parse_cidr_entry(source) {
                     Some(network) => allowed_ips.insert(network),
-                    None => allowed_sets.push(source.trim().to_owned()),
+                    None if source.starts_with("group:") || source.starts_with("AS") => {
+                        allowed_sets.push(
+                            crate::ipset::asn_set_name(source).unwrap_or_else(|| source.to_owned()),
+                        );
+                    }
+                    None => allowed_sets.push(source.to_owned()),
                 }
             }
 

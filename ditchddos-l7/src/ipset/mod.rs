@@ -74,7 +74,7 @@ pub struct IpSetReloadReport {
     pub elapsed: Duration,
 }
 
-type IpSetSources = [(IpSetCategory, PathBuf); 4];
+type IpSetSources = [(IpSetCategory, PathBuf); 5];
 /// Category and lower-cased name.
 pub type SetKey = (IpSetCategory, String);
 
@@ -112,6 +112,7 @@ impl IpSetManager {
                 IpSetCategory::Proxies,
                 layout.ipsets_proxies_dir().to_path_buf(),
             ),
+            (IpSetCategory::Asn, layout.ipsets_asn_dir().to_path_buf()),
         ];
 
         let (snapshot, _) = build_off_runtime(sources.clone(), BTreeSet::new(), 1).await?;
@@ -404,18 +405,86 @@ fn load_set(category: IpSetCategory, path: PathBuf) -> Result<LoadedSet, IpSetEr
     })
 }
 
-fn set_name(category: IpSetCategory, stem: &str) -> String {
+pub(crate) fn set_name(category: IpSetCategory, stem: &str) -> String {
     match category {
         IpSetCategory::GeoIp => stem.to_ascii_uppercase(),
+        IpSetCategory::Asn => asn_set_name(stem).unwrap_or_else(|| stem.to_owned()),
         IpSetCategory::Malicious | IpSetCategory::Uptime | IpSetCategory::Proxies => {
             stem.to_owned()
         }
     }
 }
 
+const MAX_GROUP_NAME_BYTES: usize = 64;
+
+/// `16509`, `as16509` or `AS16509.cidr`. Zero and 4294967295 are reserved, so never announced.
+#[must_use]
+pub fn asn_number(raw: &str) -> Option<u32> {
+    let raw = strip_cidr_suffix(raw.trim());
+    let digits = match raw.get(..2) {
+        Some(prefix) if prefix.eq_ignore_ascii_case("as") => &raw[2..],
+        _ => raw,
+    };
+    if digits.is_empty() || digits.len() > 10 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits
+        .parse::<u32>()
+        .ok()
+        .filter(|n| *n != 0 && *n != u32::MAX)
+}
+
+/// A group name as configured: letters, digits, dashes and underscores, kept in lower case.
+#[must_use]
+pub fn asn_group_name(raw: &str) -> Option<String> {
+    let valid = !raw.is_empty()
+        && raw.len() <= MAX_GROUP_NAME_BYTES
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+    valid.then(|| raw.to_ascii_lowercase())
+}
+
+/// The set name an ASN rule, list entry or file names: `AS<n>` for an AS, `group-<name>` for a
+/// group written `group:<name>` or `group-<name>`.
+#[must_use]
+pub fn asn_set_name(raw: &str) -> Option<String> {
+    let raw = strip_cidr_suffix(raw.trim());
+    if let Some(prefix) = raw.get(..6)
+        && (prefix.eq_ignore_ascii_case("group:") || prefix.eq_ignore_ascii_case("group-"))
+    {
+        return asn_group_name(&raw[6..]).map(|group| format!("group-{group}"));
+    }
+    asn_number(raw).map(|number| format!("AS{number}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn asn_names_read_numbers_and_groups_in_any_spelling() {
+        for (raw, want) in [
+            ("16509", Some("AS16509")),
+            ("as16509", Some("AS16509")),
+            (" AS16509.cidr ", Some("AS16509")),
+            ("AS4294967294", Some("AS4294967294")),
+            ("group:Hosting", Some("group-hosting")),
+            ("GROUP-cdn_1", Some("group-cdn_1")),
+            ("AS0", None),
+            ("AS4294967295", None),
+            ("AS+1", None),
+            ("AS", None),
+            ("ASIA", None),
+            ("group:", None),
+            ("group:a.b", None),
+            ("group:a/b", None),
+        ] {
+            assert_eq!(asn_set_name(raw).as_deref(), want, "{raw:?}");
+        }
+        assert_eq!(set_name(IpSetCategory::Asn, "as13335"), "AS13335");
+        assert_eq!(set_name(IpSetCategory::Asn, "office"), "office");
+    }
 
     #[test]
     fn streaming_a_list_reads_what_a_reload_reads() {

@@ -1,5 +1,6 @@
 use super::fetch::{FeedUrl, Fetched, Fetcher, Validators};
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::time::Duration;
 use tokio::sync::Mutex;
@@ -34,6 +35,19 @@ pub struct CountryResources {
     pub bytes: u64,
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct AnnouncedPrefixes {
+    pub prefixes: Vec<String>,
+    pub bytes: u64,
+}
+
+/// What `network-info` knows of one address: the covering announced prefix and its origin ASes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
+pub struct NetworkInfo {
+    pub prefix: Option<String>,
+    pub asns: Vec<u32>,
+}
+
 #[derive(Deserialize)]
 struct Answer {
     status: String,
@@ -44,7 +58,7 @@ struct Answer {
 }
 
 #[derive(Deserialize)]
-struct Data {
+struct CountryData {
     resources: Resources,
 }
 
@@ -54,6 +68,31 @@ struct Resources {
     ipv4: Vec<String>,
     #[serde(default)]
     ipv6: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct PrefixesData {
+    #[serde(default)]
+    prefixes: Vec<Announced>,
+}
+
+#[derive(Deserialize)]
+struct Announced {
+    prefix: String,
+}
+
+#[derive(Deserialize)]
+struct OverviewData {
+    #[serde(default)]
+    holder: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct NetworkData {
+    #[serde(default)]
+    prefix: Option<String>,
+    #[serde(default)]
+    asns: Vec<Value>,
 }
 
 #[derive(Debug)]
@@ -75,21 +114,76 @@ impl RipeClient {
         }
     }
 
-    #[must_use]
-    pub fn country_url(&self, iso: &str) -> String {
+    fn url(&self, call: &str, resource: &str) -> String {
         format!(
-            "{}/data/country-resource-list/data.json?resource={iso}&sourceapp={SOURCE_APP}",
+            "{}/data/{call}/data.json?resource={resource}&sourceapp={SOURCE_APP}",
             self.base
         )
     }
 
+    #[must_use]
+    pub fn country_url(&self, iso: &str) -> String {
+        self.url("country-resource-list", iso)
+    }
+
+    #[must_use]
+    pub fn announced_url(&self, asn: u32) -> String {
+        self.url("announced-prefixes", &format!("AS{asn}"))
+    }
+
     /// Retries after 2, 4 and 8 s before giving up on this country.
     pub async fn country(&self, iso: &str) -> Result<CountryResources, String> {
-        let url = FeedUrl::parse(&self.country_url(iso))?;
+        let (data, bytes): (CountryData, u64) = self.call(&self.country_url(iso)).await?;
+        Ok(CountryResources {
+            ipv4: data.resources.ipv4,
+            ipv6: data.resources.ipv6,
+            bytes,
+        })
+    }
+
+    /// What the AS announces in BGP as RIS sees it, across all five RIRs.
+    pub async fn announced_prefixes(&self, asn: u32) -> Result<AnnouncedPrefixes, String> {
+        let (data, bytes): (PrefixesData, u64) = self.call(&self.announced_url(asn)).await?;
+        Ok(AnnouncedPrefixes {
+            prefixes: data.prefixes.into_iter().map(|p| p.prefix).collect(),
+            bytes,
+        })
+    }
+
+    /// The registered holder, for display. Empty for an unassigned number.
+    pub async fn holder(&self, asn: u32) -> Result<Option<String>, String> {
+        let url = self.url("as-overview", &format!("AS{asn}"));
+        let (data, _): (OverviewData, u64) = self.call(&url).await?;
+        Ok(data
+            .holder
+            .map(|holder| holder.trim().chars().take(256).collect::<String>())
+            .filter(|holder| !holder.is_empty()))
+    }
+
+    pub async fn network_info(&self, ip: std::net::IpAddr) -> Result<NetworkInfo, String> {
+        let (data, _): (NetworkData, u64) = self
+            .call(&self.url("network-info", &ip.to_string()))
+            .await?;
+        Ok(NetworkInfo {
+            prefix: data.prefix.filter(|prefix| !prefix.is_empty()),
+            asns: data
+                .asns
+                .iter()
+                .filter_map(|asn| match asn {
+                    Value::String(text) => crate::ipset::asn_number(text),
+                    Value::Number(number) => number.as_u64().and_then(|n| u32::try_from(n).ok()),
+                    _ => None,
+                })
+                .collect(),
+        })
+    }
+
+    async fn call<T: DeserializeOwned>(&self, url: &str) -> Result<(T, u64), String> {
+        let url = FeedUrl::parse(url)?;
         let mut attempt = 0;
         loop {
             match self.once(&url).await {
-                Ok(resources) => return Ok(resources),
+                Ok(answer) => return Ok(answer),
                 Err(err) if attempt >= self.pacing.backoff.len() => return Err(err),
                 Err(_) => {
                     tokio::time::sleep(self.pacing.backoff[attempt]).await;
@@ -99,7 +193,7 @@ impl RipeClient {
         }
     }
 
-    async fn once(&self, url: &FeedUrl) -> Result<CountryResources, String> {
+    async fn once<T: DeserializeOwned>(&self, url: &FeedUrl) -> Result<(T, u64), String> {
         let mut last = self.last.lock().await;
         if let Some(previous) = *last {
             tokio::time::sleep_until(previous + self.pacing.gap).await;
@@ -131,17 +225,12 @@ impl RipeClient {
                 messages(&answer.messages)
             ));
         }
-        let data: Data = answer
+        let data = answer
             .data
             .map(serde_json::from_value)
             .ok_or_else(|| "RIPEstat sent no data".to_string())?
             .map_err(|err| format!("RIPEstat sent unreadable data: {err}"))?;
-        let resources = data.resources;
-        Ok(CountryResources {
-            ipv4: resources.ipv4,
-            ipv6: resources.ipv6,
-            bytes,
-        })
+        Ok((data, bytes))
     }
 }
 
@@ -195,6 +284,10 @@ mod tests {
         assert_eq!(
             client.country_url("PL"),
             "https://stat.ripe.net/data/country-resource-list/data.json?resource=PL&sourceapp=ditchddos"
+        );
+        assert_eq!(
+            client.announced_url(16509),
+            "https://stat.ripe.net/data/announced-prefixes/data.json?resource=AS16509&sourceapp=ditchddos"
         );
     }
 }

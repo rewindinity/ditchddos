@@ -132,6 +132,7 @@ pub struct DirectoryLayout {
     ipsets_malicious_dir: PathBuf,
     ipsets_uptime_dir: PathBuf,
     ipsets_proxies_dir: PathBuf,
+    ipsets_asn_dir: PathBuf,
     certs_dir: PathBuf,
     certs_acme_dir: PathBuf,
     certs_custom_dir: PathBuf,
@@ -158,6 +159,7 @@ impl DirectoryLayout {
         let ipsets_malicious_dir = ipsets_dir.join("malicious");
         let ipsets_uptime_dir = ipsets_dir.join("uptime");
         let ipsets_proxies_dir = ipsets_dir.join("proxies");
+        let ipsets_asn_dir = ipsets_dir.join("asn");
 
         let certs_dir = base_dir.join("certs");
         let certs_acme_dir = certs_dir.join("acme");
@@ -176,6 +178,7 @@ impl DirectoryLayout {
             ipsets_malicious_dir,
             ipsets_uptime_dir,
             ipsets_proxies_dir,
+            ipsets_asn_dir,
             certs_dir,
             certs_acme_dir,
             certs_custom_dir,
@@ -194,6 +197,7 @@ impl DirectoryLayout {
             &self.ipsets_malicious_dir,
             &self.ipsets_uptime_dir,
             &self.ipsets_proxies_dir,
+            &self.ipsets_asn_dir,
             &self.certs_dir,
             &self.certs_acme_dir,
             &self.certs_custom_dir,
@@ -352,6 +356,11 @@ impl DirectoryLayout {
     #[must_use]
     pub fn ipsets_proxies_dir(&self) -> &Path {
         &self.ipsets_proxies_dir
+    }
+
+    #[must_use]
+    pub fn ipsets_asn_dir(&self) -> &Path {
+        &self.ipsets_asn_dir
     }
 
     #[must_use]

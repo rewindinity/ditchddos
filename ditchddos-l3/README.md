@@ -44,6 +44,7 @@ ditchddos-xdp flush ratelimit
 ditchddos-xdp preset geoblock on
 ditchddos-xdp cidr load geoblock 1 /etc/ditchddos/ipsets/geoip/CN.cidr
 ditchddos-xdp cidr add pass 203.0.113.0/24
+ditchddos-xdp cidr load asn 3 /etc/ditchddos/ipsets/asn/AS64500.cidr
 ditchddos-xdp cidr add manual 198.51.100.0/24   # blocks a subnet whatever the presets say
 ditchddos-xdp cidr del 203.0.113.0/24
 
@@ -182,9 +183,11 @@ until then.
 
 ## L7 set sync
 
-The L7 backend mirrors the sets `config.json` lists under `xdp_geoblock_sets` and
-`xdp_malicious_sets` into the CIDR maps, at startup and whenever the configuration or a `.cidr` file
-changes. It owns `set_id` values from `0x8000` and never touches other entries, so whatever is
+The L7 backend mirrors the sets `config.json` lists under `xdp_geoblock_sets`,
+`xdp_malicious_sets` and `xdp_asn_sets` (preset `asn`, 21) into the CIDR maps, at startup and
+whenever the configuration or a `.cidr` file changes. `xdp_asn_pass_sets` loads ASN sets as `pass`
+entries, ahead of every drop list, to keep a network such as a payment provider reachable through a
+geoblock. It owns `set_id` values from `0x8000` and never touches other entries, so whatever is
 loaded here stays, and such an entry wins when both claim the same prefix. Sets of a disabled preset
 leave the map, and prefixes broader than `/8` or `/12` are refused. While L7 runs, its configuration
 decides the presets. Turning one off here while its sets are loaded only stops that preset: a longer

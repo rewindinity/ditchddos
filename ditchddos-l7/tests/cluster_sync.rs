@@ -596,6 +596,42 @@ async fn cidr_files_reach_the_live_waf_and_their_removal_does_too() {
 }
 
 #[tokio::test]
+async fn asn_sets_reach_the_worker_and_its_asn_rules() {
+    let worker = Worker::start("edge-1").await;
+    let panel = Panel::new(&[&worker]);
+    fs::write(
+        panel.layout.ipsets_asn_dir().join("AS64500.cidr"),
+        "127.0.0.0/8\n",
+    )
+    .expect("write set");
+    panel.edit(|config| {
+        config.domains[0].waf.asn_rules =
+            HashMap::from([("as64500".to_string(), WafAction::Drop.into())]);
+        config.domains[0].waf.rate_limit.enabled = false;
+    });
+
+    assert!(status_of(&panel.sync().await, &worker).in_sync);
+    let asn = worker
+        .ip_sets
+        .load()
+        .lookup("127.0.0.1".parse().expect("ip"))
+        .asn()
+        .map(str::to_owned);
+    assert_eq!(asn.as_deref(), Some("AS64500"));
+    assert!(
+        worker
+            .layout
+            .ipsets_asn_dir()
+            .join("AS64500.cidr")
+            .is_file()
+    );
+    assert_eq!(
+        worker.get(SITE, "/index.html").await.0,
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
 async fn templates_reach_the_error_pages_of_the_worker() {
     let worker = Worker::start("edge-1").await;
     let panel = Panel::new(&[&worker]);

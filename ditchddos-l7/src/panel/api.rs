@@ -108,6 +108,12 @@ struct XdpPresets {
     preset_fragment: bool,
     preset_l4_anomaly: bool,
     preset_byte_rate: bool,
+    #[serde(default = "default_true")]
+    preset_asn: bool,
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Serialize)]
@@ -119,6 +125,9 @@ struct IpSetView {
     ipv6_prefixes: usize,
     invalid_lines: usize,
     xdp: Option<bool>,
+    /// An ASN set loaded as L3 `pass`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    xdp_pass: Option<bool>,
     /// Whether the preset that blocks this kind of set at L3 is on.
     preset_enabled: Option<bool>,
     /// The feed that writes this file, which refuses uploads and deletes while it does.
@@ -142,6 +151,9 @@ struct FeedFigures {
 #[derive(Debug, Deserialize)]
 struct XdpSync {
     enabled: bool,
+    /// For an ASN set: the L3 `pass` list instead of the `asn` drop preset.
+    #[serde(default)]
+    pass: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -335,6 +347,7 @@ fn category_kind(category: IpSetCategory) -> FileKind {
         IpSetCategory::Malicious => FileKind::Malicious,
         IpSetCategory::Uptime => FileKind::Uptime,
         IpSetCategory::Proxies => FileKind::Proxies,
+        IpSetCategory::Asn => FileKind::Asn,
     }
 }
 
@@ -356,6 +369,7 @@ fn xdp_list(config: &mut DitchConfig, kind: FileKind) -> Option<&mut Vec<String>
     match kind {
         FileKind::Geoip => Some(&mut config.xdp.xdp_geoblock_sets),
         FileKind::Malicious => Some(&mut config.xdp.xdp_malicious_sets),
+        FileKind::Asn => Some(&mut config.xdp.xdp_asn_sets),
         FileKind::Uptime
         | FileKind::Proxies
         | FileKind::Template
@@ -367,15 +381,24 @@ fn xdp_list(config: &mut DitchConfig, kind: FileKind) -> Option<&mut Vec<String>
 /// Matches how the loader names sets, which is what the XDP lists hold.
 fn set_name(kind: FileKind, file: &str) -> String {
     let stem = crate::ipset::strip_cidr_suffix(file);
-    if kind == FileKind::Geoip {
-        stem.to_ascii_uppercase()
-    } else {
-        stem.to_owned()
+    match kind {
+        FileKind::Geoip => stem.to_ascii_uppercase(),
+        FileKind::Asn => crate::ipset::asn_set_name(stem).unwrap_or_else(|| stem.to_owned()),
+        _ => stem.to_owned(),
     }
 }
 
+/// ASN lists may spell a group `group:<name>`, so they compare by set name.
+fn listed(list: &[String], name: &str) -> bool {
+    list.iter().any(|entry| {
+        entry == name
+            || crate::ipset::asn_set_name(entry)
+                .is_some_and(|entry| entry.eq_ignore_ascii_case(name))
+    })
+}
+
 fn set_xdp(list: &mut Vec<String>, name: &str, enabled: bool) {
-    list.retain(|entry| entry != name);
+    list.retain(|entry| !listed(std::slice::from_ref(entry), name));
     if enabled {
         list.push(name.to_owned());
     }
@@ -672,6 +695,30 @@ impl Panel {
                 reply(self.apply_held_country(iso).await)
             }
             (&Method::GET, ["countries", iso, "history"]) => reply(self.country_history(iso)),
+
+            (&Method::GET, ["asns"]) => reply(Ok::<_, Refusal>(self.asns_view().await)),
+            (&Method::POST, ["asns"]) => match json_body(req).await {
+                Ok(add) => reply(self.add_asn(add).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::POST, ["asns", "update"]) => {
+                let body = match read_body(req.into_body(), MAX_JSON_BYTES).await {
+                    Ok(body) => body,
+                    Err(refused) => return reply(Err::<(), _>(refused)),
+                };
+                let update = if body.is_empty() {
+                    Ok(super::feeds::AsnsUpdate::default())
+                } else {
+                    serde_json::from_slice(&body).map_err(Refusal::bad_request)
+                };
+                match update {
+                    Ok(update) => reply(self.update_asns(update).await),
+                    Err(refused) => reply(Err::<(), _>(refused)),
+                }
+            }
+            (&Method::GET, ["asns", "lookup"]) => reply(self.asn_lookup(req.uri()).await),
+            (&Method::POST, ["asns", name, "apply-held"]) => reply(self.apply_held_asn(name).await),
+            (&Method::GET, ["asns", name, "history"]) => reply(self.asn_history(name)),
             (&Method::GET, ["ipsets"]) => reply(Ok(self.ip_sets())),
             (&Method::PUT, ["ipsets", category, file]) => {
                 reply(self.upload_ip_set(category, file, req).await)
@@ -1211,6 +1258,7 @@ impl Panel {
                 preset_fragment: xdp.preset_fragment,
                 preset_l4_anomaly: xdp.preset_l4_anomaly,
                 preset_byte_rate: xdp.preset_byte_rate,
+                preset_asn: xdp.preset_asn,
             },
             "trusted_proxies": !config.listeners.trusted_proxies.is_empty(),
             "ja4_tool_fingerprints": config.ja4_tool_fingerprints,
@@ -1259,6 +1307,7 @@ impl Panel {
             xdp.preset_fragment = update.preset_fragment;
             xdp.preset_l4_anomaly = update.preset_l4_anomaly;
             xdp.preset_byte_rate = update.preset_byte_rate;
+            xdp.preset_asn = update.preset_asn;
             Ok(())
         })
         .await?;
@@ -1285,6 +1334,7 @@ impl Panel {
             .iter()
             .map(|set| {
                 let category = category_kind(set.category);
+                let mut xdp_pass = None;
                 let (xdp, preset_enabled) = match category {
                     FileKind::Geoip => (
                         Some(config.xdp.xdp_geoblock_sets.contains(&set.name)),
@@ -1294,6 +1344,13 @@ impl Panel {
                         Some(config.xdp.xdp_malicious_sets.contains(&set.name)),
                         Some(config.xdp.preset_malicious),
                     ),
+                    FileKind::Asn => {
+                        xdp_pass = Some(listed(&config.xdp.xdp_asn_pass_sets, &set.name));
+                        (
+                            Some(listed(&config.xdp.xdp_asn_sets, &set.name)),
+                            Some(config.xdp.preset_asn),
+                        )
+                    }
                     FileKind::Uptime
                     | FileKind::Proxies
                     | FileKind::Template
@@ -1338,6 +1395,7 @@ impl Panel {
                     ipv6_prefixes,
                     invalid_lines: set.invalid_lines,
                     xdp,
+                    xdp_pass,
                     preset_enabled,
                     in_l7: set.in_l7,
                     feed_state,
@@ -1432,6 +1490,10 @@ impl Panel {
                     "{file} is filled from RIPEstat; set its provider to upload under feeds.countries first"
                 ),
             )),
+            Some(job) if job == crate::feeds::ASNS_JOB => Err(Refusal::new(
+                StatusCode::CONFLICT,
+                format!("{file} is filled from RIPEstat; remove it from feeds.asns first"),
+            )),
             Some(feed) => Err(Refusal::new(
                 StatusCode::CONFLICT,
                 format!("{file} is written by the feed {feed}; remove the feed first"),
@@ -1457,6 +1519,9 @@ impl Panel {
             if let Some(list) = xdp_list(config, kind) {
                 set_xdp(list, &set, false);
             }
+            if kind == FileKind::Asn {
+                set_xdp(&mut config.xdp.xdp_asn_pass_sets, &set, false);
+            }
             Ok(())
         })
         .await?;
@@ -1473,8 +1538,16 @@ impl Panel {
         let sync: XdpSync = json_body(req).await?;
         let set = set_name(kind, file);
         self.edit_config(move |config| {
-            let list = xdp_list(config, kind)
-                .ok_or_else(|| Refusal::unprocessable("this kind of set never goes to XDP"))?;
+            let list = match (kind, sync.pass) {
+                (FileKind::Asn, true) => Some(&mut config.xdp.xdp_asn_pass_sets),
+                (_, true) => {
+                    return Err(Refusal::unprocessable(
+                        "only ASN sets are loaded as L3 pass entries",
+                    ));
+                }
+                (_, false) => xdp_list(config, kind),
+            }
+            .ok_or_else(|| Refusal::unprocessable("this kind of set never goes to XDP"))?;
             set_xdp(list, &set, sync.enabled);
             Ok(())
         })
@@ -1650,6 +1723,9 @@ impl Panel {
             client,
             path: non_empty(query_param(uri, "path")),
             country: non_empty(query_param(uri, "country")).map(|code| code.to_ascii_uppercase()),
+            asn: non_empty(query_param(uri, "asn")).map(|raw| {
+                crate::ipset::asn_number(&raw).map_or(raw, |number| format!("AS{number}"))
+            }),
             action,
             rule: non_empty(query_param(uri, "rule")),
             before_id: query_param(uri, "before").and_then(|id| id.parse().ok()),
