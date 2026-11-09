@@ -343,7 +343,7 @@ impl DefaultL7Handler {
     /// Also returns what decided the request, for telemetry, and where the response came from.
     async fn route(
         &self,
-        mut req: Request<ReqBody>,
+        req: Request<ReqBody>,
         ctx: RequestContext,
         edge: Option<&Arc<EdgeRequest>>,
     ) -> (Response<RespBody>, Option<WafDecision>, Source) {
@@ -393,6 +393,18 @@ impl DefaultL7Handler {
             _ => {}
         }
 
+        let mut req = match self
+            .waf
+            .inspect_form_body(req, &ctx, enforcement.decision.as_ref())
+            .await
+        {
+            Ok(req) => req,
+            Err(refused) => {
+                let (response, decision) = *refused;
+                return (response, Some(decision), Source::Error);
+            }
+        };
+
         if let Some(edge) = edge {
             if let Some(answer) = edge.answer(&req) {
                 return edge_answer(answer, enforcement.decision);
@@ -438,6 +450,7 @@ pub(crate) async fn dispatch_request(
     handler: &dyn RequestHandler,
     quic_port: u16,
     resolver: &ClientResolver,
+    under_attack: &crate::under_attack::UnderAttack,
 ) -> Response<RespBody> {
     let Some(raw_host) = extract_request_host(&req) else {
         return plain_status_response(StatusCode::BAD_REQUEST, "Missing Host or :authority\n");
@@ -452,7 +465,7 @@ pub(crate) async fn dispatch_request(
         return acme_response;
     }
 
-    let config = config_engine.snapshot();
+    let config = under_attack.derive(&config_engine.snapshot());
     let domain_index = find_domain_index(&config, &host);
     let client = resolver.resolve(&connection, req.headers(), &config);
 
@@ -788,6 +801,7 @@ mod tests {
             &ok_handler,
             443,
             &ClientResolver::default(),
+            &crate::under_attack::UnderAttack::default(),
         )
         .await;
         assert_eq!(resp_h3.status(), StatusCode::OK);
@@ -809,6 +823,7 @@ mod tests {
             &ok_handler,
             443,
             &ClientResolver::default(),
+            &crate::under_attack::UnderAttack::default(),
         )
         .await;
         assert_eq!(resp_noh3.status(), StatusCode::OK);

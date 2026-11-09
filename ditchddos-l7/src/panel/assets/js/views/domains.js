@@ -1,6 +1,6 @@
 import { api } from "../api.js";
 import { clear, el, icon } from "../dom.js";
-import { ago, count } from "../format.js";
+import { ago, bytes, count, duration, percent } from "../format.js";
 import {
   button,
   confirmDialog,
@@ -378,34 +378,481 @@ function websocketSection(domain, touch) {
   );
 }
 
-function optimizationSection(domain, touch) {
+const CACHE_MATCH_TYPES = [
+  ["", "Any path"],
+  ["exact", "Exact path"],
+  ["prefix", "Path prefix"],
+  ["contains", "Path contains"],
+  ["regex", "Path regex"],
+];
+
+function formatQueryKey(q) {
+  if (!q || q === "include") return "include";
+  if (q === "ignore") return "ignore";
+  if (q.only) return `only:${q.only.join(",")}`;
+  if (q.except) return `except:${q.except.join(",")}`;
+  return "include";
+}
+
+function parseQueryKey(mode, paramsStr) {
+  const list = paramsStr.split(",").map((s) => s.trim()).filter(Boolean);
+  if (mode === "ignore") return "ignore";
+  if (mode === "only") return { only: list };
+  if (mode === "except") return { except: list };
+  return "include";
+}
+
+function formatStatusTtl(map) {
+  if (!map) return "";
+  return Object.entries(map).map(([k, v]) => `${k}=${v}`).join("\n");
+}
+
+function parseStatusTtl(lines) {
+  const out = {};
+  for (const line of lines) {
+    const [k, v] = line.split("=").map((s) => s.trim());
+    if (k && v !== undefined && !Number.isNaN(Number(v))) {
+      out[k] = Math.max(0, Math.round(Number(v)));
+    }
+  }
+  return out;
+}
+
+function formatHeaderConds(headers) {
+  if (!headers) return "";
+  return headers.map((h) => (h.equals != null ? `${h.name}=${h.equals}` : h.name)).join("\n");
+}
+
+function parseHeaderConds(lines) {
+  return lines.map((line) => {
+    const eq = line.indexOf("=");
+    if (eq === -1) return { name: line.trim() };
+    return { name: line.slice(0, eq).trim(), equals: line.slice(eq + 1).trim() };
+  }).filter((h) => h.name);
+}
+
+function editCacheRuleDialog(existing, onSave) {
+  const rule = existing
+    ? structuredClone(existing)
+    : {
+        id: "",
+        when: { extensions: [], methods: [], hosts: [], headers: [], cookies: [] },
+        action: "cache",
+        edge_ttl: { mode: "respect_origin", default_secs: 3600 },
+        browser_ttl: { mode: "respect" },
+        status_ttl: {},
+        key: { query: "include", headers: [], cookies: [] },
+        bypass_on_cookies: [],
+        strip_set_cookie: false,
+        ignore_vary: false,
+      };
+  rule.when ??= {};
+  rule.key ??= { query: "include", headers: [], cookies: [] };
+  const qRaw = formatQueryKey(rule.key.query);
+  let qMode = qRaw.startsWith("only:") ? "only" : qRaw.startsWith("except:") ? "except" : qRaw;
+  let qParams = qRaw.includes(":") ? qRaw.slice(qRaw.indexOf(":") + 1) : "";
+  let edgeMode = rule.edge_ttl?.mode ?? "respect_origin";
+  let edgeSecs = edgeMode === "override" ? (rule.edge_ttl?.secs ?? 3600) : (rule.edge_ttl?.default_secs ?? 3600);
+  let browserMode = rule.browser_ttl?.mode ?? "respect";
+  let browserSecs = rule.browser_ttl?.secs ?? 3600;
+  let statusLines = formatStatusTtl(rule.status_ttl).split("\n").filter(Boolean);
+  let headerCondLines = formatHeaderConds(rule.when.headers).split("\n").filter(Boolean);
+
+  formDialog({
+    title: existing ? `Edit cache rule ${existing.id}` : "Add cache rule",
+    fields: [
+      field("Rule ID", input(rule.id, (v) => { rule.id = v.trim(); }, { required: true, class: "input mono", placeholder: "static-assets" })),
+      field("Action", select(rule.action, [["cache", "Cache"], ["bypass", "Bypass cache"]], (v) => { rule.action = v; })),
+      field("Path match", select(rule.when.match_type ?? "", CACHE_MATCH_TYPES, (v) => {
+        rule.when.match_type = v || null;
+      })),
+      field("Path pattern", input(rule.when.pattern ?? "", (v) => {
+        rule.when.pattern = v.trim() || null;
+      }, { class: "input mono", placeholder: "/assets/" })),
+      field("File extensions", input((rule.when.extensions ?? []).join(", "), (v) => {
+        rule.when.extensions = v.split(",").map((s) => s.trim()).filter(Boolean);
+      }, { class: "input mono", placeholder: ".css, .js, .woff2" })),
+      field("HTTP methods", input((rule.when.methods ?? []).join(", "), (v) => {
+        rule.when.methods = v.split(",").map((s) => s.trim().toUpperCase()).filter(Boolean);
+      }, { class: "input mono", placeholder: "GET, HEAD" })),
+      field("Query condition", select(rule.when.query ?? "", [
+        ["", "Any"],
+        ["present", "Query string present"],
+        ["absent", "Query string absent"],
+      ], (v) => { rule.when.query = v || null; })),
+      field("Required headers (name or name=value per line)", linesInput(headerCondLines, (v) => { headerCondLines = v; }, { rows: 2 })),
+      field("Required cookies (comma-separated)", input((rule.when.cookies ?? []).join(", "), (v) => {
+        rule.when.cookies = v.split(",").map((s) => s.trim()).filter(Boolean);
+      }, { class: "input mono" })),
+      field("Edge TTL mode", select(edgeMode, [
+        ["respect_origin", "Respect origin Cache-Control (with fallback)"],
+        ["override", "Override origin TTL"],
+      ], (v) => { edgeMode = v; })),
+      field("Edge TTL (seconds)", numberInput(edgeSecs, (v) => { edgeSecs = Math.max(0, v); })),
+      field("Browser TTL mode", select(browserMode, [
+        ["respect", "Keep origin Cache-Control"],
+        ["override", "Rewrite client Cache-Control max-age"],
+      ], (v) => { browserMode = v; })),
+      field("Browser TTL (seconds, when overriding)", numberInput(browserSecs, (v) => { browserSecs = Math.max(0, v); })),
+      field("Per-status TTLs (code=secs or 5xx=secs per line)", linesInput(statusLines, (v) => { statusLines = v; }, { rows: 2 })),
+      field("Cache key query string", select(qMode, [
+        ["include", "Include all parameters (sorted)"],
+        ["ignore", "Ignore query string"],
+        ["only", "Include only listed parameters"],
+        ["except", "Include all except listed parameters"],
+      ], (v) => { qMode = v; })),
+      field("Query parameters for only/except (comma-separated)", input(qParams, (v) => { qParams = v; }, { class: "input mono", placeholder: "page, sort" })),
+      field("Cache key headers (comma-separated)", input((rule.key.headers ?? []).join(", "), (v) => {
+        rule.key.headers = v.split(",").map((s) => s.trim()).filter(Boolean);
+      }, { class: "input mono", placeholder: "accept-language" })),
+      field("Cache key cookies (comma-separated)", input((rule.key.cookies ?? []).join(", "), (v) => {
+        rule.key.cookies = v.split(",").map((s) => s.trim()).filter(Boolean);
+      }, { class: "input mono" })),
+      field("Bypass cache on cookies (comma-separated, * suffix for prefix)", input((rule.bypass_on_cookies ?? []).join(", "), (v) => {
+        rule.bypass_on_cookies = v.split(",").map((s) => s.trim()).filter(Boolean);
+      }, { class: "input mono", placeholder: "session*, wp_logged_in_*" })),
+      toggle(Boolean(rule.strip_set_cookie), (v) => { rule.strip_set_cookie = v; }, "Strip Set-Cookie from cached responses"),
+      toggle(Boolean(rule.ignore_vary), (v) => { rule.ignore_vary = v; }, "Ignore Vary headers outside the cache key"),
+    ],
+    submit: existing ? "Save rule" : "Add rule",
+    onSubmit: async () => {
+      if (!rule.id) throw new Error("Give the rule an ID.");
+      rule.edge_ttl = edgeMode === "override"
+        ? { mode: "override", secs: edgeSecs }
+        : { mode: "respect_origin", default_secs: edgeSecs };
+      rule.browser_ttl = browserMode === "override"
+        ? { mode: "override", secs: browserSecs }
+        : { mode: "respect" };
+      rule.status_ttl = parseStatusTtl(statusLines);
+      rule.when.headers = parseHeaderConds(headerCondLines);
+      rule.key.query = parseQueryKey(qMode, qParams);
+      onSave(rule);
+    },
+  });
+}
+
+function purgeCacheDialog(domainName) {
+  const draft = { mode: "all", lines: [] };
+  formDialog({
+    title: `Purge cache for ${domainName}`,
+    fields: [
+      field("Purge scope", select("all", [
+        ["all", "Everything for this domain"],
+        ["urls", "Exact URLs or paths (one per line)"],
+        ["prefixes", "Path prefixes (one per line)"],
+        ["tags", "Cache-Tag values (one per line)"],
+      ], (v) => { draft.mode = v; })),
+      field("Targets (when not purging everything)", linesInput([], (v) => { draft.lines = v; }, { rows: 4 }), "Leave empty when purging everything."),
+    ],
+    submit: "Purge",
+    onSubmit: async () => {
+      const target = {};
+      if (draft.mode === "urls") target.urls = draft.lines;
+      else if (draft.mode === "prefixes") target.prefixes = draft.lines;
+      else if (draft.mode === "tags") target.tags = draft.lines;
+      const nodes = await api.purgeCache(domainName, target);
+      const failed = nodes.filter((node) => node.error);
+      if (failed.length > 0) toast(`Not purged on ${failed.map((node) => node.node).join(", ")}`, "bad");
+      else toast("Cache purged");
+    },
+  });
+}
+
+function cacheRuleTester(domainName) {
+  const draft = { url: "/", method: "GET", cookie: "" };
+  const resultBox = el("div.hint");
+  return el(
+    "div",
+    el("h3.subhead", "Which rule matches this URL?"),
+    el(
+      "div.field-grid",
+      field("Path or URL", input(draft.url, (v) => { draft.url = v.trim() || "/"; }, { class: "input mono", placeholder: "/assets/app.js?v=1" })),
+      field("Method", select(draft.method, [["GET", "GET"], ["HEAD", "HEAD"], ["POST", "POST"]], (v) => { draft.method = v; })),
+      field("Cookies (optional, name=value; ...)", input(draft.cookie, (v) => { draft.cookie = v; }, { class: "input mono", placeholder: "session=abc" })),
+    ),
+    button("Test URL", async () => {
+      try {
+        const cookies = {};
+        for (const part of draft.cookie.split(";")) {
+          const [k, v] = part.split("=").map((s) => s.trim());
+          if (k && v !== undefined) cookies[k] = v;
+        }
+        const res = await api.testCacheRule(domainName, { url: draft.url, method: draft.method, cookies });
+        if (!res.matched_rule) {
+          resultBox.textContent = "No cache rule matched (request bypasses cache).";
+        } else {
+          const parts = [`Rule: ${res.matched_rule}`, `Action: ${res.action}`];
+          if (res.bypassed_by_cookie) parts.push("bypassed by cookie");
+          if (res.cache_key) parts.push(`Key: ${res.cache_key}`);
+          resultBox.textContent = parts.join(" · ");
+        }
+      } catch (err) {
+        toast(err.message, "bad");
+      }
+    }, { name: "bx-search" }),
+    resultBox,
+  );
+}
+
+function optimizationSection(view, touch) {
+  const { domain } = view;
   const { optimization } = domain;
+  optimization.cache ??= {
+    rules: null,
+    serve_stale: { while_revalidate_secs: 0, if_error_secs: 0 },
+    collapse_misses: true,
+    max_object_bytes: 64 * MIB,
+    collapse_max_bytes: 8 * MIB,
+    collapse_wait_ms: 5000,
+  };
+  optimization.cache.serve_stale ??= { while_revalidate_secs: 0, if_error_secs: 0 };
   const set = (key) => (value) => {
     optimization[key] = value;
     touch();
   };
+
+  const statsRows = view.cache_stats ?? [];
+  const totalHits = statsRows.reduce((s, r) => s + r.hits, 0);
+  const totalMisses = statsRows.reduce((s, r) => s + r.misses, 0);
+  const statsBox = statsRows.length === 0
+    ? el("p.hint", "No cache hits or misses recorded for this domain yet.")
+    : el(
+        "div",
+        el("p.hint", `Domain hit ratio: ${percent(totalHits, totalHits + totalMisses)} (${count(totalHits)} hits, ${count(totalMisses)} misses)`),
+        table(
+          [
+            { title: "Rule", mono: true, cell: (r) => r.rule },
+            { title: "Hit ratio", cell: (r) => percent(r.hits, r.hits + r.misses) },
+            { title: "Hits", cell: (r) => count(r.hits) },
+            { title: "Misses", cell: (r) => count(r.misses) },
+            { title: "Stale served", cell: (r) => count(r.stale) },
+            { title: "Collapsed", cell: (r) => count(r.collapsed) },
+            { title: "Bytes served", cell: (r) => bytes(r.bytes_served) },
+          ],
+          statsRows,
+          { rowKey: (r) => r.rule },
+        ),
+      );
+
+  const rulesHolder = el("div");
+  const drawRules = () => {
+    const rules = optimization.cache.rules ?? [];
+    rulesHolder.replaceChildren(
+      rules.length === 0
+        ? el("p.hint", "No explicit cache rules configured; using the legacy extension list above.")
+        : table(
+            [
+              { title: "#", cell: (_, i) => String(i + 1) },
+              { title: "ID", mono: true, cell: (r) => r.id },
+              { title: "Action", cell: (r) => (r.action === "cache" ? "Cache" : "Bypass") },
+              {
+                title: "When",
+                mono: true,
+                cell: (r) => {
+                  const parts = [];
+                  if (r.when?.match_type && r.when?.pattern) parts.push(`${r.when.match_type}:${r.when.pattern}`);
+                  if (r.when?.extensions?.length) parts.push(`ext:${r.when.extensions.join(",")}`);
+                  if (r.when?.query) parts.push(`query:${r.when.query}`);
+                  return parts.join(" ") || "*";
+                },
+              },
+              {
+                title: "Edge TTL",
+                cell: (r) => r.action === "bypass"
+                  ? "—"
+                  : r.edge_ttl?.mode === "override"
+                    ? `override ${duration(r.edge_ttl.secs)}`
+                    : `origin (default ${duration(r.edge_ttl?.default_secs ?? 0)})`,
+              },
+              {
+                title: "",
+                cell: (r, idx) =>
+                  el(
+                    "div.row-actions",
+                    button("Up", () => {
+                      if (idx === 0) return;
+                      const list = optimization.cache.rules;
+                      [list[idx - 1], list[idx]] = [list[idx], list[idx - 1]];
+                      drawRules();
+                      touch();
+                    }, { kind: "quiet", disabled: idx === 0 }),
+                    button("Down", () => {
+                      const list = optimization.cache.rules;
+                      if (idx >= list.length - 1) return;
+                      [list[idx + 1], list[idx]] = [list[idx], list[idx + 1]];
+                      drawRules();
+                      touch();
+                    }, { kind: "quiet", disabled: idx >= rules.length - 1 }),
+                    button("Edit", () => editCacheRuleDialog(r, (updated) => {
+                      optimization.cache.rules[idx] = updated;
+                      drawRules();
+                      touch();
+                    }), { name: "bx-edit", kind: "quiet" }),
+                    button("Delete", () => {
+                      optimization.cache.rules.splice(idx, 1);
+                      if (optimization.cache.rules.length === 0) optimization.cache.rules = null;
+                      drawRules();
+                      touch();
+                    }, { name: "bx-trash", kind: "quiet" }),
+                  ),
+              },
+            ],
+            rules,
+            { rowKey: (r) => r.id },
+          ),
+      button("Add cache rule", () => {
+        editCacheRuleDialog(null, (added) => {
+          optimization.cache.rules ??= [];
+          optimization.cache.rules.push(added);
+          drawRules();
+          touch();
+        });
+      }, { name: "bx-plus" }),
+    );
+  };
+  drawRules();
+
   return section(
-    "Speed",
-    "Gzip applies to text responses only.",
-    toggle(optimization.gzip_enabled, set("gzip_enabled"), "Compress responses with gzip"),
-    toggle(optimization.cache_enabled, set("cache_enabled"), "Cache static files in memory"),
+    "Speed & Cache Rules",
+    "Rules are evaluated top-to-bottom and the first match decides. Without explicit rules, the cached file types list acts as one rule.",
+    toggle(optimization.gzip_enabled, set("gzip_enabled"), "Compress text responses with gzip"),
+    toggle(optimization.cache_enabled, set("cache_enabled"), "Enable response cache"),
     toggle(
       optimization.override_cache_control,
       set("override_cache_control"),
-      "Ignore the backend's Cache-Control",
+      "Ignore the backend's Cache-Control (legacy rule)",
     ),
     el(
       "div.field-grid",
       field("Compress responses over (bytes)", numberInput(optimization.gzip_min_bytes, set("gzip_min_bytes"))),
-      field("Cache lifetime (seconds)", numberInput(optimization.cache_ttl_secs, set("cache_ttl_secs"))),
-      field("Cached file types", linesInput(optimization.cached_extensions, set("cached_extensions"), { rows: 3 }), "One per line, such as .css"),
+      field("Legacy cache lifetime (seconds)", numberInput(optimization.cache_ttl_secs, set("cache_ttl_secs"))),
+      field("Legacy cached file types", linesInput(optimization.cached_extensions, set("cached_extensions"), { rows: 3 }), "One per line, such as .css"),
+      field("Stale-while-revalidate (seconds)", numberInput(optimization.cache.serve_stale.while_revalidate_secs, (v) => {
+        optimization.cache.serve_stale.while_revalidate_secs = Math.max(0, v);
+        touch();
+      })),
+      field("Stale-if-error (seconds)", numberInput(optimization.cache.serve_stale.if_error_secs, (v) => {
+        optimization.cache.serve_stale.if_error_secs = Math.max(0, v);
+        touch();
+      })),
+      field("Max cached object (MiB)", numberInput(Math.round((optimization.cache.max_object_bytes ?? 64 * MIB) / MIB), (v) => {
+        const bytesVal = Math.max(1, v) * MIB;
+        optimization.cache.max_object_bytes = bytesVal;
+        if ((optimization.cache.collapse_max_bytes ?? 0) > bytesVal) {
+          optimization.cache.collapse_max_bytes = bytesVal;
+        }
+        touch();
+      })),
     ),
-    button("Purge cache", async () => {
-      const nodes = await api.purgeCache(domain.domain);
-      const failed = nodes.filter((node) => node.error);
-      if (failed.length > 0) toast(`Not purged on ${failed.map((node) => node.node).join(", ")}`, "bad");
-      else toast("Cache purged");
-    }, { name: "bx-refresh" }),
+    toggle(optimization.cache.collapse_misses ?? true, (v) => {
+      optimization.cache.collapse_misses = v;
+      touch();
+    }, "Collapse concurrent cache misses to one origin request"),
+    el("h3.subhead", "Ordered cache rules"),
+    rulesHolder,
+    el("h3.subhead", "Cache performance"),
+    statsBox,
+    cacheRuleTester(domain.domain),
+    el(
+      "div.row-actions",
+      button("Purge cache…", () => purgeCacheDialog(domain.domain), { name: "bx-refresh" }),
+    ),
+  );
+}
+
+function underAttackDomainSection(domain, touch) {
+  domain.waf ??= {};
+  domain.waf.under_attack ??= {};
+  const ua = domain.waf.under_attack;
+  const statusBox = el("div");
+
+  const refreshStatus = async () => {
+    try {
+      const view = await api.underAttack();
+      const entry = (view.domains ?? []).find((d) => d.domain === domain.domain);
+      const active = entry?.active;
+      clear(statusBox).append(
+        el(
+          "div.table-tools",
+          statusDot(
+            active ? "warn" : "good",
+            active
+              ? `Under Attack (${active.source}${active.until ? `, until ${ago(active.until)}` : ""})`
+              : "Normal operation",
+          ),
+          el(
+            "div.row-actions",
+            button("15 min", async () => {
+              await api.switchDomainUnderAttack(domain.domain, { mode: "on", duration_secs: 900 });
+              window.dispatchEvent(new CustomEvent("under-attack-changed"));
+              await refreshStatus();
+            }, { kind: "quiet" }),
+            button("1 h", async () => {
+              await api.switchDomainUnderAttack(domain.domain, { mode: "on", duration_secs: 3600 });
+              window.dispatchEvent(new CustomEvent("under-attack-changed"));
+              await refreshStatus();
+            }, { kind: "quiet" }),
+            button("6 h", async () => {
+              await api.switchDomainUnderAttack(domain.domain, { mode: "on", duration_secs: 21600 });
+              window.dispatchEvent(new CustomEvent("under-attack-changed"));
+              await refreshStatus();
+            }, { kind: "quiet" }),
+            button("Until turned off", async () => {
+              await api.switchDomainUnderAttack(domain.domain, { mode: "on" });
+              window.dispatchEvent(new CustomEvent("under-attack-changed"));
+              await refreshStatus();
+            }, { kind: "quiet" }),
+            button("Automatic", async () => {
+              await api.switchDomainUnderAttack(domain.domain, { mode: "auto" });
+              window.dispatchEvent(new CustomEvent("under-attack-changed"));
+              await refreshStatus();
+            }, { kind: "quiet" }),
+            button("Turn off", async () => {
+              await api.switchDomainUnderAttack(domain.domain, { mode: "off" });
+              window.dispatchEvent(new CustomEvent("under-attack-changed"));
+              await refreshStatus();
+            }, { kind: "quiet" }),
+          ),
+        ),
+      );
+    } catch {
+      clear(statusBox);
+    }
+  };
+  refreshStatus();
+
+  return section(
+    "Under Attack mode",
+    "Switch Under Attack mode for this domain or override how it tightens defenses here.",
+    statusBox,
+    el(
+      "div.field-grid",
+      field("Automatic activation", select(ua.auto === undefined || ua.auto === null ? "" : String(ua.auto), [
+        ["", "Inherit cluster setting"],
+        ["true", "On"],
+        ["false", "Off"],
+      ], (v) => {
+        ua.auto = v === "" ? null : v === "true";
+        touch();
+      })),
+      field("Challenge when Under Attack", select(ua.challenge ?? "", [
+        ["", "Inherit cluster setting"],
+        ["js_pow", "JS Proof-of-Work"],
+        ["total_basic", "Click to verify"],
+        ["math", "Math Captcha"],
+        ["color", "Color Captcha"],
+        ["balloons", "Balloons Captcha"],
+        ["turnstile", "Cloudflare Turnstile"],
+      ], (v) => {
+        ua.challenge = v || null;
+        touch();
+      })),
+      field("Cache anonymous HTML (seconds, blank inherits)", input(ua.cache_anonymous_html_secs ?? "", (v) => {
+        const t = v.trim();
+        ua.cache_anonymous_html_secs = t === "" ? null : Math.max(0, Math.round(Number(t) || 0));
+        touch();
+      }, { class: "input mono", placeholder: "Inherit" })),
+    ),
   );
 }
 
@@ -540,7 +987,8 @@ async function renderEditor(root, name) {
       }),
       limitsSection(domain, touch),
       websocketSection(domain, touch),
-      optimizationSection(domain, touch),
+      underAttackDomainSection(domain, touch),
+      optimizationSection(view, touch),
       uptimeSection(domain, touch),
       section(
         "Delete domain",

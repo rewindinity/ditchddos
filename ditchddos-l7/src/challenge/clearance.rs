@@ -229,6 +229,7 @@ pub struct Cleared {
     pub tier: ChallengeType,
     /// The cookie bound to both transports, for a client that just crossed to the other one.
     pub refresh: Option<HeaderValue>,
+    pub expires_at: u64,
 }
 
 /// Holds the expanded HMAC key, so that a request does not pay for two extra SHA-256 blocks.
@@ -364,6 +365,7 @@ impl ClearanceKey {
         Some(Cleared {
             tier: clearance.tier,
             refresh,
+            expires_at: clearance.expires_at,
         })
     }
 
@@ -510,6 +512,32 @@ impl<'a> ClearanceCheck<'a> {
         cleared.as_ref().is_some_and(|cleared| {
             challenge.satisfies(cleared.tier, demand.unwrap_or(challenge.active_type))
         })
+    }
+
+    /// Like [`Self::passes`], and also refuses a clearance issued before `issued_after`. The
+    /// cookie holds only its expiry, so its issue time is taken as the expiry minus `ttl`, the TTL
+    /// that clearances get now. A shorter TTL than when it was issued makes an older cookie look
+    /// newer, by at most the difference.
+    #[must_use]
+    pub fn passes_since(
+        &self,
+        headers: &HeaderMap,
+        ctx: &RequestContext,
+        demand: Option<ChallengeType>,
+        is_tool: &dyn Fn(&Ja4Fingerprint) -> bool,
+        issued_after: Option<u64>,
+        ttl: u64,
+    ) -> bool {
+        if !self.passes(headers, ctx, demand, is_tool) {
+            return false;
+        }
+        let Some(issued_after) = issued_after.filter(|_| !self.waived) else {
+            return true;
+        };
+        self.cleared
+            .get()
+            .and_then(Option::as_ref)
+            .is_some_and(|cleared| cleared.expires_at.saturating_sub(ttl) >= issued_after)
     }
 
     /// Set once a cookie was accepted on a transport it was not earned on.
@@ -961,6 +989,38 @@ mod tests {
     }
 
     #[test]
+    fn a_fresh_clearance_is_one_issued_since_the_given_time() {
+        let ctx = context(Setup::default());
+        let set_cookie = key()
+            .issue(&agent("ua"), &ctx, TIER, unix_now())
+            .expect("issued");
+        let headers = presenting(&set_cookie, "ua");
+        let issued = unix_now();
+        let check = |issued_after| {
+            ClearanceCheck::new(Some(&key())).passes_since(
+                &headers,
+                &ctx,
+                Some(TIER),
+                &|_| false,
+                issued_after,
+                900,
+            )
+        };
+
+        assert!(check(None));
+        assert!(check(Some(issued.saturating_sub(5))));
+        assert!(!check(Some(issued + 5)));
+        assert!(ClearanceCheck::waived().passes_since(
+            &headers,
+            &ctx,
+            Some(TIER),
+            &|_| false,
+            Some(u64::MAX),
+            900
+        ));
+    }
+
+    #[test]
     fn an_issued_cookie_verifies_on_the_next_request_with_its_tier() {
         let ctx = context(Setup::default());
         let set_cookie = key().issue(&agent("ua"), &ctx, TIER, NOW).expect("issued");
@@ -970,7 +1030,8 @@ mod tests {
             cleared(&headers, &ctx, NOW + 899),
             Some(Cleared {
                 tier: TIER,
-                refresh: None
+                refresh: None,
+                expires_at: NOW + 900,
             })
         );
         assert_eq!(cleared(&headers, &ctx, NOW + 900), None);

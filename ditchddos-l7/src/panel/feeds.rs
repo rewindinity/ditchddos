@@ -1,6 +1,9 @@
 use super::Panel;
 use super::activity::ActivityKind;
-use crate::config::{CsvLayout, CsvOptions, FeedCategory, FeedFormat, FetchOn};
+use crate::config::{
+    AsnsConfig, CountriesConfig, CsvLayout, CsvOptions, FeedCategory, FeedFormat, FeedSourceConfig,
+    FetchOn,
+};
 use crate::feeds::{
     AsnsReport, CountriesReport, FeedsReport, ImportReport, ImportRequest, NetworkLookup, PRESETS,
     RunRecord, RunSummary, country_code, resolved_sources,
@@ -32,8 +35,17 @@ struct NodeFeeds {
 #[derive(Debug, Serialize)]
 pub(super) struct FeedsView {
     fetch_on: FetchOn,
+    sources: Vec<FeedSourceConfig>,
     presets: Vec<PresetView>,
     nodes: Vec<NodeFeeds>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct FeedsSave {
+    #[serde(default)]
+    fetch_on: Option<FetchOn>,
+    sources: Vec<FeedSourceConfig>,
 }
 
 #[derive(Debug, Serialize)]
@@ -88,6 +100,7 @@ impl Panel {
         }
         FeedsView {
             fetch_on: config.feeds.fetch_on,
+            sources: config.feeds.sources.clone(),
             presets: PRESETS
                 .iter()
                 .map(|preset| PresetView {
@@ -101,6 +114,18 @@ impl Panel {
                 .collect(),
             nodes,
         }
+    }
+
+    pub(super) async fn save_feeds(&self, save: FeedsSave) -> Result<FeedsView, Refusal> {
+        self.edit_config(move |config| {
+            if let Some(fetch_on) = save.fetch_on {
+                config.feeds.fetch_on = fetch_on;
+            }
+            config.feeds.sources = save.sources;
+            Ok(())
+        })
+        .await?;
+        Ok(self.feeds_view().await)
     }
 
     pub(super) async fn update_feed(
@@ -226,6 +251,7 @@ struct CountryUse {
 
 #[derive(Debug, Serialize)]
 pub(super) struct CountriesView {
+    settings: Option<CountriesConfig>,
     nodes: Vec<NodeCountries>,
     used: BTreeMap<String, CountryUse>,
 }
@@ -281,7 +307,23 @@ impl Panel {
         {
             used.entry(iso).or_default().xdp = true;
         }
-        CountriesView { nodes, used }
+        CountriesView {
+            settings: config.feeds.countries.clone(),
+            nodes,
+            used,
+        }
+    }
+
+    pub(super) async fn save_countries(
+        &self,
+        settings: Option<CountriesConfig>,
+    ) -> Result<CountriesView, Refusal> {
+        self.edit_config(move |config| {
+            config.feeds.countries = settings;
+            Ok(())
+        })
+        .await?;
+        Ok(self.countries_view().await)
     }
 
     /// Starts the RIPEstat job and returns at once; the view shows its progress per country.
@@ -428,6 +470,7 @@ struct AsnUse {
 
 #[derive(Debug, Serialize)]
 pub(super) struct AsnsView {
+    settings: Option<AsnsConfig>,
     nodes: Vec<NodeAsns>,
     /// By set name, `AS<n>` or `group-<name>`.
     used: BTreeMap<String, AsnUse>,
@@ -498,7 +541,23 @@ impl Panel {
         {
             used.entry(name).or_default().xdp_pass = true;
         }
-        AsnsView { nodes, used }
+        AsnsView {
+            settings: config.feeds.asns.clone(),
+            nodes,
+            used,
+        }
+    }
+
+    pub(super) async fn save_asns(
+        &self,
+        settings: Option<AsnsConfig>,
+    ) -> Result<AsnsView, Refusal> {
+        self.edit_config(move |config| {
+            config.feeds.asns = settings;
+            Ok(())
+        })
+        .await?;
+        Ok(self.asns_view().await)
     }
 
     /// Starts the RIPEstat ASN job and returns at once; the view shows its progress.

@@ -26,6 +26,10 @@ harness = false
 name = "telemetry_record"
 harness = false
 
+[[bench]]
+name = "lfi_filter"
+harness = false
+
 [dependencies]
 anyhow = "1.0"
 arc-swap = "1.7"

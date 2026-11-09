@@ -2,6 +2,7 @@ use super::NO_STORE;
 use crate::server::handler::{
     ReqBody, RespBody, empty_response_body, full_response_body, plain_status_response,
 };
+use crate::server::metadata::RequestContext;
 use crate::waf::without_body_for_head;
 use bytes::Bytes;
 use http::header::{
@@ -255,5 +256,17 @@ mod tests {
         );
 
         assert!(form.len() <= MAX_FORM_BYTES, "{}", form.len());
+    }
+}
+
+/// The line a challenge page shows while the domain is under attack.
+pub(super) fn notice(ctx: &RequestContext) -> &'static str {
+    let under_attack = ctx
+        .domain()
+        .is_some_and(|domain| domain.waf.active_under_attack.is_some());
+    if under_attack {
+        r#"<p class="notice">This site is under heightened protection right now.</p>"#
+    } else {
+        ""
     }
 }

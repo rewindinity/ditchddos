@@ -1,7 +1,7 @@
 pub mod cache;
 pub mod gzip;
 
-use crate::config::{DomainMode, normalize_domain};
+use crate::config::{CacheAction, CacheRule, DomainConfig, DomainMode, normalize_domain};
 use crate::metrics::metrics;
 use crate::proxy::{ReverseProxy, strip_hop_by_hop_headers};
 use crate::server::handler::{
@@ -10,13 +10,21 @@ use crate::server::handler::{
 use crate::server::metadata::RequestContext;
 use crate::static_host::StaticFileServer;
 use bytes::{Bytes, BytesMut};
-use cache::evaluate_cache_policy;
+use cache::{
+    ByteRangeSpec, CollapseOutcome, CollapseRole, RevalidationGuard, client_conditional_matches,
+    compute_store_ttl, evaluate_rule_policy, extract_and_strip_cache_tags, match_cache_rule,
+    parse_byte_range, should_bypass_on_cookies, strip_unkeyed_poison_headers,
+};
 use gzip::{
     ReplayResponseBody, apply_gzip_response_headers, compress_bytes_gzip,
     ensure_vary_accept_encoding, has_no_transform_directive, has_non_identity_encoding,
     is_gzip_encoded, maybe_gzip_response_stream, parse_single_content_length,
 };
-use http::header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE, HeaderValue, SET_COOKIE};
+use http::header::{
+    ACCEPT_RANGES, AGE, AUTHORIZATION, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH,
+    CONTENT_RANGE, CONTENT_TYPE, ETAG, HeaderMap, HeaderValue, IF_MODIFIED_SINCE, IF_NONE_MATCH,
+    LAST_MODIFIED, RANGE, SET_COOKIE, VARY,
+};
 use http::{Method, Request, Response, StatusCode};
 use http_body::{Body, Frame};
 use http_body_util::BodyExt;
@@ -25,13 +33,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub use cache::{
-    CacheKey, CacheVariant, CachedResponse, DEFAULT_GLOBAL_CACHE_MAX_BYTES, ResponseCache, X_CACHE,
-    path_matches_extensions,
+    CACHE_TAG, CacheKey, CacheTestRequest, CacheTestResult, CacheVariant, CachedResponse,
+    DEFAULT_GLOBAL_CACHE_MAX_BYTES, PurgeRequest, ResponseCache, X_CACHE,
+    evaluate_request_for_test, path_matches_extensions,
 };
 pub use gzip::{client_accepts_gzip, is_compressible_content_type};
 
 pub(crate) async fn execute_optimized_request(
-    req: Request<ReqBody>,
+    mut req: Request<ReqBody>,
     ctx: RequestContext,
     proxy: &ReverseProxy,
     static_host: &StaticFileServer,
@@ -49,75 +58,289 @@ pub(crate) async fn execute_optimized_request(
     let opt = &domain_cfg.optimization;
     let global_max_bytes = config_snapshot.global_cache_max_bytes;
     let client_wants_gzip = opt.gzip_enabled && client_accepts_gzip(req.headers());
+    let is_range = req.headers().contains_key(RANGE);
 
-    let uri_path = req.uri().path();
-    let ext_matches = path_matches_extensions(uri_path, &opt.cached_extensions)
-        || (matches!(domain_cfg.mode, DomainMode::Static { .. })
-            && uri_path.ends_with('/')
-            && path_matches_extensions("index.html", &opt.cached_extensions));
+    let uri_path = req.uri().path().to_string();
+    let raw_query = req.uri().query().map(str::to_owned);
+    let host = ctx.host().to_string();
 
-    let cache_eligible = opt.cache_enabled
-        && global_max_bytes > 0
-        && matches!(method, Method::GET | Method::HEAD)
-        && ext_matches;
-
-    let cache_lookup_meta = if cache_eligible {
-        let domain = normalize_domain(&domain_cfg.domain).into_owned();
-        let host = ctx.host().to_string();
-        let uri = req
-            .uri()
-            .path_and_query()
-            .map_or_else(|| uri_path.to_string(), |pq| pq.as_str().to_string());
-        Some((domain, host, uri))
+    let matched_rule = if global_max_bytes > 0 {
+        match_cache_rule(
+            domain_cfg,
+            &method,
+            &uri_path,
+            raw_query.as_deref(),
+            &host,
+            req.headers(),
+        )
     } else {
         None
     };
 
-    if let Some((ref domain, ref host, ref uri)) = cache_lookup_meta
-        && let Some(hit_resp) = try_serve_from_cache(
-            cache,
-            domain,
-            host,
-            uri,
+    let Some(rule) = matched_rule else {
+        let mut resp = forward_to_origin(req, ctx, domain_cfg, proxy, static_host).await;
+        extract_and_strip_cache_tags(resp.headers_mut());
+        return maybe_gzip_response_stream(
+            resp,
             &method,
             client_wants_gzip,
+            opt.gzip_enabled,
+            opt.gzip_min_bytes,
+        )
+        .await;
+    };
+
+    if rule.action == CacheAction::Bypass
+        || should_bypass_on_cookies(req.headers(), &rule.bypass_on_cookies)
+    {
+        let mut resp = forward_to_origin(req, ctx, domain_cfg, proxy, static_host).await;
+        extract_and_strip_cache_tags(resp.headers_mut());
+        resp.headers_mut()
+            .insert(X_CACHE, HeaderValue::from_static("BYPASS"));
+        return maybe_gzip_response_stream(
+            resp,
+            &method,
+            client_wants_gzip,
+            opt.gzip_enabled,
+            opt.gzip_min_bytes,
+        )
+        .await;
+    }
+
+    let domain = normalize_domain(&domain_cfg.domain).into_owned();
+    let id_key = CacheKey::build(
+        &domain,
+        &host,
+        &uri_path,
+        raw_query.as_deref(),
+        req.headers(),
+        &rule.key,
+        CacheVariant::Identity,
+    );
+    let gzip_key = id_key.with_variant(CacheVariant::Gzip);
+    let req_has_auth = req.headers().contains_key(AUTHORIZATION);
+
+    let mut expired_entry: Option<Arc<CachedResponse>> = None;
+    if !req_has_auth {
+        let now = Instant::now();
+        match lookup_cached_entry(
+            cache,
+            &id_key,
+            &gzip_key,
+            client_wants_gzip,
+            is_range,
             opt.gzip_min_bytes,
             global_max_bytes,
+            now,
         )
         .await
-    {
-        metrics().cache_lookup(&domain_cfg.domain, true);
-        return hit_resp;
-    }
-    if cache_eligible {
-        metrics().cache_lookup(&domain_cfg.domain, false);
+        {
+            LookupOutcome::Fresh(hit) => {
+                let resp = build_cached_response(&hit, &method, req.headers(), "HIT", now);
+                let served_bytes = response_body_len(&resp, &method, &hit);
+                metrics().record_cache(&domain_cfg.domain, &rule.id, true, false, served_bytes);
+                return resp;
+            }
+            LookupOutcome::Expired(stale) => {
+                if stale.within_stale_window(now, opt.cache.serve_stale.while_revalidate_secs) {
+                    let status = if let Some(guard) = cache.try_begin_revalidation(&id_key) {
+                        spawn_background_refresh(BackgroundRefresh {
+                            req_uri: req.uri().clone(),
+                            req_headers: req.headers().clone(),
+                            ctx: ctx.clone(),
+                            proxy: proxy.clone(),
+                            static_host: *static_host,
+                            cache: cache.clone(),
+                            id_key: id_key.clone(),
+                            gzip_key: gzip_key.clone(),
+                            rule: rule.clone(),
+                            stale: Arc::clone(&stale),
+                            global_max_bytes,
+                            guard,
+                        });
+                        "STALE"
+                    } else {
+                        "UPDATING"
+                    };
+                    let resp = build_cached_response(&stale, &method, req.headers(), status, now);
+                    let served_bytes = response_body_len(&resp, &method, &stale);
+                    metrics().record_cache(&domain_cfg.domain, &rule.id, true, true, served_bytes);
+                    return resp;
+                }
+                expired_entry = Some(stale);
+            }
+            LookupOutcome::Miss => {}
+        }
     }
 
-    let req_headers_for_cache = if cache_eligible && method == Method::GET {
-        Some(req.headers().clone())
+    let mut collapse_leader = None;
+    if opt.cache.collapse_misses
+        && !req_has_auth
+        && expired_entry.is_none()
+        && matches!(method, Method::GET | Method::HEAD)
+    {
+        match cache.begin_collapse(id_key.clone()) {
+            CollapseRole::Leader(leader) => {
+                collapse_leader = Some(leader);
+            }
+            CollapseRole::Follower(mut rx) => {
+                metrics().record_cache_collapsed(&domain_cfg.domain, &rule.id);
+                let wait = Duration::from_millis(opt.cache.collapse_wait_ms);
+                let outcome = tokio::time::timeout(wait, async move {
+                    loop {
+                        let current = rx.borrow_and_update().clone();
+                        if !matches!(current, CollapseOutcome::Pending) {
+                            return Some(current);
+                        }
+                        if rx.changed().await.is_err() {
+                            return None;
+                        }
+                    }
+                })
+                .await
+                .ok()
+                .flatten();
+
+                match outcome {
+                    Some(CollapseOutcome::Ready { identity, gzip }) => {
+                        let now = Instant::now();
+                        let chosen = if client_wants_gzip && !is_range {
+                            gzip.unwrap_or(identity)
+                        } else {
+                            identity
+                        };
+                        let resp =
+                            build_cached_response(&chosen, &method, req.headers(), "HIT", now);
+                        let served_bytes = response_body_len(&resp, &method, &chosen);
+                        metrics().record_cache(
+                            &domain_cfg.domain,
+                            &rule.id,
+                            true,
+                            false,
+                            served_bytes,
+                        );
+                        return resp;
+                    }
+                    Some(CollapseOutcome::Stale(stale)) => {
+                        let now = Instant::now();
+                        let resp =
+                            build_cached_response(&stale, &method, req.headers(), "STALE", now);
+                        let served_bytes = response_body_len(&resp, &method, &stale);
+                        metrics().record_cache(
+                            &domain_cfg.domain,
+                            &rule.id,
+                            true,
+                            true,
+                            served_bytes,
+                        );
+                        return resp;
+                    }
+                    Some(CollapseOutcome::Release | CollapseOutcome::Pending) | None => {}
+                }
+            }
+        }
+    }
+
+    strip_unkeyed_poison_headers(req.headers_mut(), &rule.key.headers);
+    let client_req_headers = req.headers().clone();
+    let added_conditional = if let Some(ref expired) = expired_entry
+        && method == Method::GET
+        && !client_req_headers.contains_key(IF_NONE_MATCH)
+        && !client_req_headers.contains_key(IF_MODIFIED_SINCE)
+        && expired.has_validator()
+    {
+        if let Some(etag) = expired.headers.get(ETAG) {
+            req.headers_mut().insert(IF_NONE_MATCH, etag.clone());
+        }
+        if let Some(lm) = expired.headers.get(LAST_MODIFIED) {
+            req.headers_mut().insert(IF_MODIFIED_SINCE, lm.clone());
+        }
+        true
     } else {
-        None
+        false
     };
 
-    let mut resp = match &domain_cfg.mode {
-        DomainMode::Proxy(_) => proxy.forward(req, ctx).await,
-        DomainMode::Static { root_dir } => static_host.serve(&req, domain_cfg, root_dir).await,
-    };
+    let mut resp = forward_to_origin(req, ctx, domain_cfg, proxy, static_host).await;
+    let resp_tags = extract_and_strip_cache_tags(resp.headers_mut());
 
-    if let (Some((domain, host, uri)), Some(req_headers)) =
-        (cache_lookup_meta, req_headers_for_cache)
-        && resp.status() == StatusCode::OK
-        && let Some(policy) = evaluate_cache_policy(&req_headers, resp.headers(), opt)
+    if added_conditional
+        && resp.status() == StatusCode::NOT_MODIFIED
+        && let Some(ref expired) = expired_entry
     {
-        let max_entry_bytes = cache.max_single_entry_bytes(global_max_bytes);
-        let declared_exceeds =
-            parse_single_content_length(resp.headers()).is_some_and(|len| len > max_entry_bytes);
+        let now = Instant::now();
+        let refreshed = refresh_cached_entry(
+            expired,
+            resp.headers(),
+            &resp_tags,
+            &client_req_headers,
+            &rule,
+            domain_cfg,
+            now,
+        );
+        let target_key = if is_gzip_encoded(&refreshed.headers) {
+            gzip_key.clone()
+        } else {
+            id_key.clone()
+        };
+        cache.insert(target_key, Arc::clone(&refreshed), global_max_bytes);
+        if let Some(leader) = collapse_leader.take() {
+            leader.complete(Arc::clone(&refreshed), None);
+        }
+        let out =
+            build_cached_response(&refreshed, &method, &client_req_headers, "REVALIDATED", now);
+        let served_bytes = response_body_len(&out, &method, &refreshed);
+        metrics().record_cache(&domain_cfg.domain, &rule.id, true, false, served_bytes);
+        return out;
+    }
 
-        if !declared_exceeds {
+    if resp.status().is_server_error()
+        && let Some(ref expired) = expired_entry
+        && expired.within_stale_window(Instant::now(), opt.cache.serve_stale.if_error_secs)
+    {
+        let now = Instant::now();
+        if let Some(leader) = collapse_leader.take() {
+            leader.complete_stale(Arc::clone(expired));
+        }
+        let out = build_cached_response(expired, &method, &client_req_headers, "STALE", now);
+        let served_bytes = response_body_len(&out, &method, expired);
+        metrics().record_cache(&domain_cfg.domain, &rule.id, true, true, served_bytes);
+        return out;
+    }
+
+    let miss_label = if expired_entry.is_some() {
+        "EXPIRED"
+    } else {
+        "MISS"
+    };
+
+    if method == Method::GET
+        && !req_has_auth
+        && let Some(policy) =
+            evaluate_rule_policy(&client_req_headers, resp.status(), resp.headers(), &rule)
+    {
+        let max_entry_bytes = cache
+            .max_single_entry_bytes(global_max_bytes)
+            .min(opt.cache.max_object_bytes);
+        let declared_len = parse_single_content_length(resp.headers());
+        if declared_len.is_some_and(|len| len > opt.cache.collapse_max_bytes)
+            && let Some(leader) = collapse_leader.take()
+        {
+            leader.release();
+        }
+
+        if !declared_len.is_some_and(|len| len > max_entry_bytes) {
             let (mut parts, body) = resp.into_parts();
             match collect_body_bounded(body, max_entry_bytes).await {
                 BoundedCollect::Complete(raw_bytes) => {
+                    if raw_bytes.len() as u64 > opt.cache.collapse_max_bytes
+                        && let Some(leader) = collapse_leader.take()
+                    {
+                        leader.release();
+                    }
                     strip_hop_by_hop_headers(&mut parts.headers);
+                    if policy.strip_set_cookie {
+                        parts.headers.remove(SET_COOKIE);
+                    }
                     if let Some(override_cc) = policy.override_header {
                         parts.headers.insert(CACHE_CONTROL, override_cc);
                     }
@@ -131,8 +354,32 @@ pub(crate) async fn execute_optimized_request(
                         ensure_vary_accept_encoding(&mut parts.headers);
                     }
 
+                    let mut id_headers = parts.headers.clone();
+                    id_headers.insert(CONTENT_LENGTH, HeaderValue::from(raw_bytes.len()));
+
+                    let now = Instant::now();
+                    let store_ttl = compute_store_ttl(
+                        policy.ttl,
+                        &parts.headers,
+                        opt.cache.serve_stale,
+                        opt.cache.rules.is_some(),
+                    );
+                    let id_entry = Arc::new(CachedResponse {
+                        status: parts.status,
+                        headers: id_headers,
+                        body: raw_bytes.clone(),
+                        raw_body: None,
+                        ttl: policy.ttl,
+                        store_ttl,
+                        created_at: now,
+                        tags: resp_tags.clone(),
+                        rule_id: rule.id.clone(),
+                    });
+
+                    let mut gzip_entry_opt = None;
                     let final_bytes = if can_compress
                         && client_wants_gzip
+                        && !is_range
                         && raw_bytes.len() > opt.gzip_min_bytes
                     {
                         match compress_bytes_gzip(&raw_bytes).await {
@@ -141,12 +388,26 @@ pub(crate) async fn execute_optimized_request(
                                     &mut parts.headers,
                                     Some(compressed.len()),
                                 );
+                                let gz = Arc::new(CachedResponse {
+                                    status: parts.status,
+                                    headers: parts.headers.clone(),
+                                    body: compressed.clone(),
+                                    raw_body: Some(raw_bytes.clone()),
+                                    ttl: policy.ttl,
+                                    store_ttl,
+                                    created_at: now,
+                                    tags: resp_tags,
+                                    rule_id: rule.id.clone(),
+                                });
+                                cache.insert(gzip_key, Arc::clone(&gz), global_max_bytes);
+                                gzip_entry_opt = Some(gz);
                                 compressed
                             }
                             Err(_) => {
                                 parts
                                     .headers
                                     .insert(CONTENT_LENGTH, HeaderValue::from(raw_bytes.len()));
+                                cache.insert(id_key, Arc::clone(&id_entry), global_max_bytes);
                                 raw_bytes
                             }
                         }
@@ -154,63 +415,110 @@ pub(crate) async fn execute_optimized_request(
                         parts
                             .headers
                             .insert(CONTENT_LENGTH, HeaderValue::from(raw_bytes.len()));
+                        let variant = if !has_non_identity_encoding(&parts.headers) {
+                            Some(CacheVariant::Identity)
+                        } else if is_gzip_encoded(&parts.headers) {
+                            Some(CacheVariant::Gzip)
+                        } else {
+                            None
+                        };
+                        match variant {
+                            Some(CacheVariant::Identity) => {
+                                cache.insert(id_key, Arc::clone(&id_entry), global_max_bytes);
+                            }
+                            Some(CacheVariant::Gzip) => {
+                                cache.insert(gzip_key, Arc::clone(&id_entry), global_max_bytes);
+                            }
+                            None => {}
+                        }
                         raw_bytes
                     };
 
-                    let variant = if !has_non_identity_encoding(&parts.headers) {
-                        Some(CacheVariant::Identity)
-                    } else if is_gzip_encoded(&parts.headers) {
-                        Some(CacheVariant::Gzip)
-                    } else {
-                        None
-                    };
+                    if let Some(leader) = collapse_leader.take() {
+                        leader.complete(Arc::clone(&id_entry), gzip_entry_opt);
+                    }
+                    metrics().record_cache(&domain_cfg.domain, &rule.id, false, false, 0);
 
-                    if let Some(variant) = variant {
-                        let key = CacheKey {
-                            domain,
-                            host,
-                            uri,
-                            variant,
-                        };
-                        let entry = Arc::new(CachedResponse {
-                            status: parts.status,
-                            headers: parts.headers.clone(),
-                            body: final_bytes.clone(),
-                            ttl: policy.ttl,
-                            created_at: Instant::now(),
-                        });
-                        cache.insert(key, entry, global_max_bytes);
+                    if is_range
+                        && parts.status == StatusCode::OK
+                        && !is_gzip_encoded(&parts.headers)
+                    {
+                        return build_cached_response(
+                            &id_entry,
+                            &method,
+                            &client_req_headers,
+                            miss_label,
+                            now,
+                        );
                     }
 
                     parts
                         .headers
-                        .insert(X_CACHE, HeaderValue::from_static("MISS"));
+                        .insert(X_CACHE, HeaderValue::from_static(miss_label));
                     return Response::from_parts(parts, full_response_body(final_bytes));
                 }
                 BoundedCollect::Overflow(replayed) => {
+                    if let Some(leader) = collapse_leader.take() {
+                        leader.release();
+                    }
                     resp = Response::from_parts(parts, replayed);
                 }
                 BoundedCollect::Failed(err_body) => {
+                    if let Some(ref expired) = expired_entry
+                        && expired.within_stale_window(
+                            Instant::now(),
+                            opt.cache.serve_stale.if_error_secs,
+                        )
+                    {
+                        let now = Instant::now();
+                        if let Some(leader) = collapse_leader.take() {
+                            leader.complete_stale(Arc::clone(expired));
+                        }
+                        let out = build_cached_response(
+                            expired,
+                            &method,
+                            &client_req_headers,
+                            "STALE",
+                            now,
+                        );
+                        let served_bytes = response_body_len(&out, &method, expired);
+                        metrics().record_cache(
+                            &domain_cfg.domain,
+                            &rule.id,
+                            true,
+                            true,
+                            served_bytes,
+                        );
+                        return out;
+                    }
+                    if let Some(leader) = collapse_leader.take() {
+                        leader.release();
+                    }
+                    metrics().record_cache(&domain_cfg.domain, &rule.id, false, false, 0);
                     return Response::from_parts(parts, err_body);
                 }
             }
         }
     }
 
-    if cache_eligible {
-        if method == Method::HEAD
-            && resp.status() == StatusCode::OK
-            && opt.override_cache_control
-            && opt.cache_ttl_secs > 0
-            && !resp.headers().contains_key(SET_COOKIE)
-            && let Ok(cc) =
-                HeaderValue::from_str(&format!("public, max-age={}", opt.cache_ttl_secs))
-        {
-            resp.headers_mut().insert(CACHE_CONTROL, cc);
-        }
-        resp.headers_mut()
-            .insert(X_CACHE, HeaderValue::from_static("MISS"));
+    if let Some(leader) = collapse_leader.take() {
+        leader.release();
     }
+    metrics().record_cache(&domain_cfg.domain, &rule.id, false, false, 0);
+
+    if method == Method::HEAD
+        && let Some(policy) =
+            evaluate_rule_policy(&client_req_headers, resp.status(), resp.headers(), &rule)
+    {
+        if policy.strip_set_cookie {
+            resp.headers_mut().remove(SET_COOKIE);
+        }
+        if let Some(override_cc) = policy.override_header {
+            resp.headers_mut().insert(CACHE_CONTROL, override_cc);
+        }
+    }
+    resp.headers_mut()
+        .insert(X_CACHE, HeaderValue::from_static(miss_label));
 
     maybe_gzip_response_stream(
         resp,
@@ -222,77 +530,212 @@ pub(crate) async fn execute_optimized_request(
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn try_serve_from_cache(
-    cache: &ResponseCache,
-    domain: &str,
-    host: &str,
-    uri: &str,
-    method: &Method,
-    client_wants_gzip: bool,
-    gzip_min_bytes: usize,
-    global_max_bytes: u64,
-) -> Option<Response<RespBody>> {
-    if client_wants_gzip {
-        let gzip_key = CacheKey {
-            domain: domain.to_string(),
-            host: host.to_string(),
-            uri: uri.to_string(),
-            variant: CacheVariant::Gzip,
-        };
-        if let Some(hit) = cache.get(&gzip_key, global_max_bytes) {
-            return Some(build_cached_response(&hit, method));
-        }
-
-        let id_key = CacheKey {
-            domain: domain.to_string(),
-            host: host.to_string(),
-            uri: uri.to_string(),
-            variant: CacheVariant::Identity,
-        };
-        if let Some(hit) = cache.get(&id_key, global_max_bytes) {
-            let needs_gzip = !has_non_identity_encoding(&hit.headers)
-                && !has_no_transform_directive(&hit.headers)
-                && !hit.headers.contains_key(CONTENT_RANGE)
-                && is_compressible_content_type(&hit.headers)
-                && hit.body.len() > gzip_min_bytes;
-
-            if !needs_gzip {
-                return Some(build_cached_response(&hit, method));
-            }
-
-            let rem_ttl = hit.ttl.saturating_sub(hit.created_at.elapsed());
-            if rem_ttl > Duration::ZERO
-                && let Ok(compressed) = compress_bytes_gzip(&hit.body).await
-            {
-                let mut gzip_headers = hit.headers.clone();
-                apply_gzip_response_headers(&mut gzip_headers, Some(compressed.len()));
-                let derived = Arc::new(CachedResponse {
-                    status: hit.status,
-                    headers: gzip_headers,
-                    body: compressed,
-                    ttl: rem_ttl,
-                    created_at: Instant::now(),
-                });
-                cache.insert(gzip_key, Arc::clone(&derived), global_max_bytes);
-                return Some(build_cached_response(&derived, method));
-            }
-        }
-        return None;
+async fn forward_to_origin(
+    req: Request<ReqBody>,
+    ctx: RequestContext,
+    domain_cfg: &DomainConfig,
+    proxy: &ReverseProxy,
+    static_host: &StaticFileServer,
+) -> Response<RespBody> {
+    match &domain_cfg.mode {
+        DomainMode::Proxy(_) => proxy.forward(req, ctx).await,
+        DomainMode::Static { root_dir } => static_host.serve(&req, domain_cfg, root_dir).await,
     }
-
-    let id_key = CacheKey {
-        domain: domain.to_string(),
-        host: host.to_string(),
-        uri: uri.to_string(),
-        variant: CacheVariant::Identity,
-    };
-    cache
-        .get(&id_key, global_max_bytes)
-        .map(|hit| build_cached_response(&hit, method))
 }
 
-fn build_cached_response(hit: &CachedResponse, method: &Method) -> Response<RespBody> {
+enum LookupOutcome {
+    Fresh(Arc<CachedResponse>),
+    Expired(Arc<CachedResponse>),
+    Miss,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn lookup_cached_entry(
+    cache: &ResponseCache,
+    id_key: &CacheKey,
+    gzip_key: &CacheKey,
+    client_wants_gzip: bool,
+    is_range: bool,
+    gzip_min_bytes: usize,
+    global_max_bytes: u64,
+    now: Instant,
+) -> LookupOutcome {
+    let mut expired_candidate: Option<Arc<CachedResponse>> = None;
+
+    if client_wants_gzip && !is_range {
+        if let Some(hit) = cache.get(gzip_key, global_max_bytes) {
+            if hit.is_fresh(now) {
+                return LookupOutcome::Fresh(hit);
+            }
+            expired_candidate = Some(hit);
+        }
+
+        if let Some(hit) = cache.get(id_key, global_max_bytes) {
+            if hit.is_fresh(now) {
+                let needs_gzip = !has_non_identity_encoding(&hit.headers)
+                    && !has_no_transform_directive(&hit.headers)
+                    && !hit.headers.contains_key(CONTENT_RANGE)
+                    && is_compressible_content_type(&hit.headers)
+                    && hit.body.len() > gzip_min_bytes;
+
+                if !needs_gzip {
+                    return LookupOutcome::Fresh(hit);
+                }
+
+                let rem_ttl = hit
+                    .ttl
+                    .saturating_sub(now.saturating_duration_since(hit.created_at));
+                if rem_ttl > Duration::ZERO
+                    && let Ok(compressed) = compress_bytes_gzip(&hit.body).await
+                {
+                    let mut gzip_headers = hit.headers.clone();
+                    apply_gzip_response_headers(&mut gzip_headers, Some(compressed.len()));
+                    let rem_store = hit
+                        .store_ttl
+                        .saturating_sub(now.saturating_duration_since(hit.created_at));
+                    let derived = Arc::new(CachedResponse {
+                        status: hit.status,
+                        headers: gzip_headers,
+                        body: compressed,
+                        raw_body: Some(hit.body.clone()),
+                        ttl: rem_ttl,
+                        store_ttl: rem_store.max(rem_ttl),
+                        created_at: now,
+                        tags: hit.tags.clone(),
+                        rule_id: hit.rule_id.clone(),
+                    });
+                    cache.insert(gzip_key.clone(), Arc::clone(&derived), global_max_bytes);
+                    return LookupOutcome::Fresh(derived);
+                }
+                return LookupOutcome::Fresh(hit);
+            }
+            if expired_candidate.is_none() {
+                expired_candidate = Some(hit);
+            }
+        }
+
+        return match expired_candidate {
+            Some(stale) => LookupOutcome::Expired(stale),
+            None => LookupOutcome::Miss,
+        };
+    }
+
+    if let Some(hit) = cache.get(id_key, global_max_bytes) {
+        if hit.is_fresh(now) {
+            return LookupOutcome::Fresh(hit);
+        }
+        expired_candidate = Some(hit);
+    }
+
+    if let Some(gz_hit) = cache.get(gzip_key, global_max_bytes) {
+        if is_range && gz_hit.is_fresh(now) && gz_hit.raw_body.is_some() {
+            return LookupOutcome::Fresh(identity_view(&gz_hit));
+        }
+        if !gz_hit.is_fresh(now) && expired_candidate.is_none() && gz_hit.raw_body.is_some() {
+            expired_candidate = Some(identity_view(&gz_hit));
+        }
+    }
+
+    match expired_candidate {
+        Some(stale) => LookupOutcome::Expired(stale),
+        None => LookupOutcome::Miss,
+    }
+}
+
+fn identity_view(gz_hit: &CachedResponse) -> Arc<CachedResponse> {
+    let raw = gz_hit
+        .raw_body
+        .clone()
+        .unwrap_or_else(|| gz_hit.body.clone());
+    let mut headers = gz_hit.headers.clone();
+    headers.remove(CONTENT_ENCODING);
+    headers.insert(CONTENT_LENGTH, HeaderValue::from(raw.len()));
+    Arc::new(CachedResponse {
+        status: gz_hit.status,
+        headers,
+        body: raw,
+        raw_body: None,
+        ttl: gz_hit.ttl,
+        store_ttl: gz_hit.store_ttl,
+        created_at: gz_hit.created_at,
+        tags: gz_hit.tags.clone(),
+        rule_id: gz_hit.rule_id.clone(),
+    })
+}
+
+fn build_cached_response(
+    hit: &CachedResponse,
+    method: &Method,
+    req_headers: &HeaderMap,
+    x_cache: &'static str,
+    now: Instant,
+) -> Response<RespBody> {
+    let age = hit.age_secs(now);
+
+    if matches!(*method, Method::GET | Method::HEAD)
+        && hit.status == StatusCode::OK
+        && client_conditional_matches(req_headers, &hit.headers)
+    {
+        let mut resp = Response::new(empty_response_body());
+        *resp.status_mut() = StatusCode::NOT_MODIFIED;
+        for name in [
+            ETAG,
+            LAST_MODIFIED,
+            CACHE_CONTROL,
+            http::header::EXPIRES,
+            VARY,
+        ] {
+            for val in hit.headers.get_all(&name) {
+                resp.headers_mut().append(&name, val.clone());
+            }
+        }
+        resp.headers_mut().insert(AGE, HeaderValue::from(age));
+        resp.headers_mut()
+            .insert(X_CACHE, HeaderValue::from_static(x_cache));
+        return resp;
+    }
+
+    if *method == Method::GET && hit.status == StatusCode::OK {
+        let raw_bytes = hit.raw_body.as_ref().unwrap_or(&hit.body);
+        match parse_byte_range(req_headers, &hit.headers, raw_bytes.len()) {
+            ByteRangeSpec::NotPresent => {}
+            ByteRangeSpec::Satisfiable { start, end } => {
+                let slice = raw_bytes.slice(start..=end);
+                let slice_len = slice.len();
+                let mut resp = Response::new(full_response_body(slice));
+                *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
+                *resp.headers_mut() = hit.headers.clone();
+                resp.headers_mut().remove(CONTENT_ENCODING);
+                resp.headers_mut()
+                    .insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+                if let Ok(cr) =
+                    HeaderValue::from_str(&format!("bytes {start}-{end}/{}", raw_bytes.len()))
+                {
+                    resp.headers_mut().insert(CONTENT_RANGE, cr);
+                }
+                resp.headers_mut()
+                    .insert(CONTENT_LENGTH, HeaderValue::from(slice_len));
+                resp.headers_mut().insert(AGE, HeaderValue::from(age));
+                resp.headers_mut()
+                    .insert(X_CACHE, HeaderValue::from_static(x_cache));
+                return resp;
+            }
+            ByteRangeSpec::Unsatisfiable => {
+                let mut resp = Response::new(empty_response_body());
+                *resp.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
+                if let Ok(cr) = HeaderValue::from_str(&format!("bytes */{}", raw_bytes.len())) {
+                    resp.headers_mut().insert(CONTENT_RANGE, cr);
+                }
+                resp.headers_mut()
+                    .insert(CONTENT_LENGTH, HeaderValue::from(0usize));
+                resp.headers_mut().insert(AGE, HeaderValue::from(age));
+                resp.headers_mut()
+                    .insert(X_CACHE, HeaderValue::from_static(x_cache));
+                return resp;
+            }
+        }
+    }
+
     let body = if *method == Method::HEAD || hit.body.is_empty() {
         empty_response_body()
     } else {
@@ -302,9 +745,189 @@ fn build_cached_response(hit: &CachedResponse, method: &Method) -> Response<Resp
     let mut resp = Response::new(body);
     *resp.status_mut() = hit.status;
     *resp.headers_mut() = hit.headers.clone();
+    if hit.status == StatusCode::OK && !is_gzip_encoded(&hit.headers) {
+        resp.headers_mut()
+            .insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    }
+    resp.headers_mut().insert(AGE, HeaderValue::from(age));
     resp.headers_mut()
-        .insert(X_CACHE, HeaderValue::from_static("HIT"));
+        .insert(X_CACHE, HeaderValue::from_static(x_cache));
     resp
+}
+
+fn response_body_len(resp: &Response<RespBody>, method: &Method, hit: &CachedResponse) -> u64 {
+    if *method == Method::HEAD
+        || resp.status() == StatusCode::NOT_MODIFIED
+        || resp.status() == StatusCode::RANGE_NOT_SATISFIABLE
+    {
+        return 0;
+    }
+    parse_single_content_length(resp.headers()).unwrap_or(hit.body.len() as u64)
+}
+
+fn refresh_cached_entry(
+    expired: &CachedResponse,
+    new_headers: &HeaderMap,
+    new_tags: &[String],
+    req_headers: &HeaderMap,
+    rule: &CacheRule,
+    domain_cfg: &DomainConfig,
+    now: Instant,
+) -> Arc<CachedResponse> {
+    let mut merged_headers = expired.headers.clone();
+    for name in [
+        CACHE_CONTROL,
+        http::header::EXPIRES,
+        ETAG,
+        LAST_MODIFIED,
+        VARY,
+        CONTENT_TYPE,
+    ] {
+        if new_headers.contains_key(&name) {
+            merged_headers.remove(&name);
+            for val in new_headers.get_all(&name) {
+                merged_headers.append(&name, val.clone());
+            }
+        }
+    }
+    let policy = evaluate_rule_policy(req_headers, expired.status, &merged_headers, rule);
+    let ttl = policy.as_ref().map_or(expired.ttl, |p| p.ttl);
+    if let Some(override_cc) = policy.and_then(|p| p.override_header) {
+        merged_headers.insert(CACHE_CONTROL, override_cc);
+    }
+    let opt = &domain_cfg.optimization;
+    let store_ttl = compute_store_ttl(
+        ttl,
+        &merged_headers,
+        opt.cache.serve_stale,
+        opt.cache.rules.is_some(),
+    );
+    let tags = if new_tags.is_empty() {
+        expired.tags.clone()
+    } else {
+        new_tags.to_vec()
+    };
+    Arc::new(CachedResponse {
+        status: expired.status,
+        headers: merged_headers,
+        body: expired.body.clone(),
+        raw_body: expired.raw_body.clone(),
+        ttl,
+        store_ttl,
+        created_at: now,
+        tags,
+        rule_id: expired.rule_id.clone(),
+    })
+}
+
+struct BackgroundRefresh {
+    req_uri: http::Uri,
+    req_headers: HeaderMap,
+    ctx: RequestContext,
+    proxy: ReverseProxy,
+    static_host: StaticFileServer,
+    cache: ResponseCache,
+    id_key: CacheKey,
+    gzip_key: CacheKey,
+    rule: CacheRule,
+    stale: Arc<CachedResponse>,
+    global_max_bytes: u64,
+    guard: RevalidationGuard,
+}
+
+fn spawn_background_refresh(task: BackgroundRefresh) {
+    tokio::spawn(async move {
+        let _guard = task.guard;
+        let Some(domain_idx) = task.ctx.domain_index() else {
+            return;
+        };
+        let config_snapshot = Arc::clone(task.ctx.config_arc());
+        let Some(domain_cfg) = config_snapshot.domains.get(domain_idx) else {
+            return;
+        };
+
+        let mut bg_req = Request::new(empty_response_body());
+        *bg_req.method_mut() = Method::GET;
+        *bg_req.uri_mut() = task.req_uri;
+        *bg_req.headers_mut() = task.req_headers.clone();
+        strip_unkeyed_poison_headers(bg_req.headers_mut(), &task.rule.key.headers);
+        bg_req.headers_mut().remove(RANGE);
+        bg_req.headers_mut().remove(http::header::ACCEPT_ENCODING);
+        if let Some(etag) = task.stale.headers.get(ETAG) {
+            bg_req.headers_mut().insert(IF_NONE_MATCH, etag.clone());
+        }
+        if let Some(lm) = task.stale.headers.get(LAST_MODIFIED) {
+            bg_req.headers_mut().insert(IF_MODIFIED_SINCE, lm.clone());
+        }
+
+        let mut resp =
+            forward_to_origin(bg_req, task.ctx, domain_cfg, &task.proxy, &task.static_host).await;
+        let tags = extract_and_strip_cache_tags(resp.headers_mut());
+        let now = Instant::now();
+
+        if resp.status() == StatusCode::NOT_MODIFIED {
+            let refreshed = refresh_cached_entry(
+                &task.stale,
+                resp.headers(),
+                &tags,
+                &task.req_headers,
+                &task.rule,
+                domain_cfg,
+                now,
+            );
+            let target_key = if is_gzip_encoded(&refreshed.headers) {
+                task.gzip_key
+            } else {
+                task.id_key
+            };
+            task.cache
+                .insert(target_key, refreshed, task.global_max_bytes);
+            return;
+        }
+
+        if let Some(policy) =
+            evaluate_rule_policy(&task.req_headers, resp.status(), resp.headers(), &task.rule)
+        {
+            let opt = &domain_cfg.optimization;
+            let max_entry_bytes = task
+                .cache
+                .max_single_entry_bytes(task.global_max_bytes)
+                .min(opt.cache.max_object_bytes);
+            let (mut parts, body) = resp.into_parts();
+            if let BoundedCollect::Complete(raw_bytes) =
+                collect_body_bounded(body, max_entry_bytes).await
+            {
+                strip_hop_by_hop_headers(&mut parts.headers);
+                if policy.strip_set_cookie {
+                    parts.headers.remove(SET_COOKIE);
+                }
+                if let Some(override_cc) = policy.override_header {
+                    parts.headers.insert(CACHE_CONTROL, override_cc);
+                }
+                parts
+                    .headers
+                    .insert(CONTENT_LENGTH, HeaderValue::from(raw_bytes.len()));
+                let store_ttl = compute_store_ttl(
+                    policy.ttl,
+                    &parts.headers,
+                    opt.cache.serve_stale,
+                    opt.cache.rules.is_some(),
+                );
+                let entry = Arc::new(CachedResponse {
+                    status: parts.status,
+                    headers: parts.headers,
+                    body: raw_bytes,
+                    raw_body: None,
+                    ttl: policy.ttl,
+                    store_ttl,
+                    created_at: now,
+                    tags,
+                    rule_id: task.rule.id,
+                });
+                task.cache.insert(task.id_key, entry, task.global_max_bytes);
+            }
+        }
+    });
 }
 
 enum BoundedCollect {

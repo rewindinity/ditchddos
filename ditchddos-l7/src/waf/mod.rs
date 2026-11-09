@@ -1,8 +1,12 @@
 mod antibot;
+mod body;
+mod decode;
+pub mod lfi;
 mod network;
 mod path;
 mod policy;
 mod rate_limit;
+mod under_attack;
 mod verdict;
 
 use crate::bans::ManualBans;
@@ -16,7 +20,7 @@ use crate::ipset::{IpSetLookup, IpSetManager};
 use crate::proxy::{early_rejection_response, validate_upstream};
 use crate::server::handler::{ReqBody, RespBody, empty_response_body};
 use crate::server::metadata::RequestContext;
-use http::header::HeaderValue;
+use http::header::{CONTENT_TYPE, HeaderValue};
 use http::{Method, Request, Response, StatusCode};
 use std::fmt;
 use std::net::IpAddr;
@@ -27,13 +31,14 @@ use tracing::debug;
 pub use antibot::AntiBotFilter;
 pub use network::NetworkFilter;
 pub(crate) use path::PathMatcher;
-pub use path::{PathFilter, RequestPath};
+pub use path::{PathFilter, RequestPath, builtin_rule, inspect_request_line};
 pub use policy::{DomainPolicy, WafConfigError};
 pub use rate_limit::RateLimitFilter;
 pub(crate) use rate_limit::rate_bucket;
+pub use under_attack::{UNDER_ATTACK_API_RULE_ID, UNDER_ATTACK_RULE_ID};
 pub use verdict::{BanPreset, WafDecision, WafVerdict};
 
-use policy::PolicyCache;
+use policy::{CompiledConfig, PolicyCache};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BanRequest {
@@ -351,7 +356,11 @@ impl WafEngine {
                 ClearanceCheck::new(compiled.clearance())
             },
         };
-        let decision = self.evaluate(&request);
+        let decision = self.evaluate(&request).or_else(|| {
+            request
+                .policy
+                .and_then(|policy| policy.under_attack.evaluate(&request))
+        });
         let refresh = request.clearance.refresh();
         let Some(decision) = decision else {
             return Enforcement {
@@ -361,6 +370,22 @@ impl WafEngine {
             };
         };
 
+        let response = self.respond(&decision, req, ctx, &compiled);
+        Enforcement {
+            decision: Some(decision),
+            response,
+            refresh,
+        }
+    }
+
+    fn respond(
+        &self,
+        decision: &WafDecision,
+        req: &Request<ReqBody>,
+        ctx: &RequestContext,
+        compiled: &CompiledConfig,
+    ) -> Option<Response<RespBody>> {
+        let client_ip = ctx.client_ip();
         let ray_id = RayId::generate();
         debug!(
             %ray_id,
@@ -371,7 +396,7 @@ impl WafEngine {
             "WAF stopped request"
         );
 
-        let response = match decision.verdict {
+        match decision.verdict {
             WafVerdict::Pass | WafVerdict::Bypass => None,
             WafVerdict::Drop { status } => Some(rejection_response(status, req, ray_id)),
             WafVerdict::FullDrop {
@@ -396,12 +421,83 @@ impl WafEngine {
                 challenge_response(compiled.clearance(), req, ctx, demand),
                 req,
             )),
-        };
+        }
+    }
 
-        Enforcement {
-            decision: Some(decision),
-            response,
-            refresh,
+    /// Holds back up to `path_filter.lfi.inspect_form_body_bytes` of a form body, scans its fields,
+    /// and hands the request on with the body intact. A body that stalls past the read timeout is
+    /// scanned as far as it arrived. `earlier` is what [`Self::enforce`] decided, as a whitelist
+    /// `Bypass` covers the body too.
+    pub(crate) async fn inspect_form_body(
+        &self,
+        req: Request<ReqBody>,
+        ctx: &RequestContext,
+        earlier: Option<&WafDecision>,
+    ) -> Result<Request<ReqBody>, Box<(Response<RespBody>, WafDecision)>> {
+        if self.rules.is_empty()
+            || earlier.is_some_and(|decision| decision.verdict == WafVerdict::Bypass)
+        {
+            return Ok(req);
+        }
+        let compiled = self.policies.for_config(ctx.config_arc());
+        let Some(policy) = ctx.domain_index().and_then(|index| compiled.domain(index)) else {
+            return Ok(req);
+        };
+        let Some(lfi) = policy.path.lfi().filter(|lfi| lfi.body_bytes > 0) else {
+            return Ok(req);
+        };
+        let Some(form) = FormKind::of(&req) else {
+            return Ok(req);
+        };
+        if http_body::Body::is_end_stream(req.body()) {
+            return Ok(req);
+        }
+
+        let read_timeout = ctx.domain().map_or(Duration::from_secs(30), |domain| {
+            Duration::from_millis(domain.limits.read_timeout_ms)
+        });
+        let (parts, body) = req.into_parts();
+        let (prefix, body) = body::buffer_prefix(body, lfi.body_bytes, read_timeout).await;
+        let req = Request::from_parts(parts, body);
+
+        let rule = match &form {
+            FormKind::UrlEncoded => lfi::scan_query(&prefix, &lfi.targets),
+            FormKind::Multipart(boundary) => lfi::scan_multipart(&prefix, boundary, &lfi.targets),
+        };
+        let Some(rule) = rule else {
+            return Ok(req);
+        };
+        let clearance = ClearanceCheck::new(compiled.clearance());
+        let is_tool = |ja4: &crate::tls::Ja4Fingerprint| policy.anti_bot.is_tool_fingerprint(ja4);
+        if let WafVerdict::Challenge(demand) = lfi.verdict
+            && clearance.passes(req.headers(), ctx, demand, &is_tool)
+        {
+            return Ok(req);
+        }
+        let decision = WafDecision::new(rule.rule_id(), lfi.verdict);
+        match self.respond(&decision, &req, ctx, &compiled) {
+            Some(response) => Err(Box::new((response, decision))),
+            None => Ok(req),
+        }
+    }
+}
+
+enum FormKind {
+    UrlEncoded,
+    Multipart(String),
+}
+
+impl FormKind {
+    fn of(req: &Request<ReqBody>) -> Option<Self> {
+        let content_type = req.headers().get(CONTENT_TYPE)?.to_str().ok()?;
+        let essence = content_type.split(';').next()?.trim();
+        if essence.eq_ignore_ascii_case("application/x-www-form-urlencoded") {
+            Some(Self::UrlEncoded)
+        } else if essence.eq_ignore_ascii_case("multipart/form-data") {
+            lfi::multipart_boundary(content_type)
+                .map(|boundary| Self::Multipart(boundary.to_owned()))
+        } else {
+            None
         }
     }
 }

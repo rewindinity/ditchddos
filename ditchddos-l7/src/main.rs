@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use clap::Parser;
-use ditchddos_l7::cli::{AdminCommand, CertCommand, FeedsCommand};
+use ditchddos_l7::cli::{AdminCommand, CertCommand, FeedsCommand, UnderAttackAction};
 use ditchddos_l7::config::{ConfigCheck, ConfigEngine, LogFormat, spawn_database_watch};
 use ditchddos_l7::config_check::{check_config, validate_config};
 use ditchddos_l7::layout::DirectoryLayout;
@@ -39,6 +39,16 @@ fn main() -> Result<ExitCode> {
         Some(Command::Feeds {
             action: FeedsCommand::Update { name },
         }) => Ok(run_feeds_update(&args, name.as_deref())),
+        Some(Command::UnderAttack {
+            action,
+            domain,
+            for_secs,
+        }) => Ok(run_under_attack(
+            &args,
+            *action,
+            domain.as_deref(),
+            *for_secs,
+        )),
         Some(Command::Admin { action }) => Ok(run_admin(&args, action)),
         Some(Command::Setup(setup)) => {
             let outcome = tokio::runtime::Runtime::new()
@@ -273,7 +283,7 @@ fn run_cert_renew(args: &CliArgs, domain: &str) -> ExitCode {
             eprintln!("{domain}: renewal failed: {error}");
             ExitCode::FAILURE
         }
-        Ok(ControlReply::FeedsUpdated { .. }) => {
+        Ok(ControlReply::FeedsUpdated { .. } | ControlReply::UnderAttack { .. }) => {
             eprintln!("{domain}: the node answered a different request");
             ExitCode::FAILURE
         }
@@ -282,6 +292,85 @@ fn run_cert_renew(args: &CliArgs, domain: &str) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+#[cfg(unix)]
+fn run_under_attack(
+    args: &CliArgs,
+    action: UnderAttackAction,
+    domain: Option<&str>,
+    for_secs: Option<u64>,
+) -> ExitCode {
+    use ditchddos_l7::control::{ControlReply, ControlRequest, send};
+    use ditchddos_l7::under_attack::{Source, Switch};
+
+    let switch = match action {
+        UnderAttackAction::On => Some(Switch::On),
+        UnderAttackAction::Off => Some(Switch::Off),
+        UnderAttackAction::Auto => Some(Switch::Auto),
+        UnderAttackAction::Status => None,
+    };
+    let layout = DirectoryLayout::with_config_path(args.base_dir(), args.config_path());
+    let request = ControlRequest::UnderAttack {
+        domain: domain.map(str::to_owned),
+        switch,
+        for_secs,
+    };
+    let sent = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| err.to_string())
+        .and_then(|runtime| {
+            runtime
+                .block_on(send(&layout.control_socket(), &request))
+                .map_err(|err| err.to_string())
+        });
+    let domains = match sent {
+        Ok(ControlReply::UnderAttack { domains }) => domains,
+        Ok(ControlReply::Failed { error }) => {
+            eprintln!("under-attack: {error}");
+            return ExitCode::FAILURE;
+        }
+        Ok(_) => {
+            eprintln!("under-attack: the node answered a different request");
+            return ExitCode::FAILURE;
+        }
+        Err(err) => {
+            eprintln!("under-attack: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    for status in domains {
+        let line = match (&status.active, status.auto_suppressed) {
+            (Some(active), _) => {
+                let source = match active.source {
+                    Source::Manual => "manual",
+                    Source::Auto => "auto",
+                };
+                let until = active.until.map_or_else(
+                    || "until turned off".to_string(),
+                    |until| format!("for {} more min", until.saturating_sub(now).div_ceil(60)),
+                );
+                let trigger = active
+                    .incident
+                    .as_ref()
+                    .map_or_else(String::new, |incident| format!(", incident {incident}"));
+                format!("on ({source}{trigger}), {until}")
+            }
+            (None, Some(Some(until))) => format!(
+                "off, automatic activation held back for {} more min",
+                until.saturating_sub(now).div_ceil(60)
+            ),
+            (None, Some(None)) => "off until changed".to_string(),
+            (None, None) if status.auto => "off, automatic".to_string(),
+            (None, None) => "off".to_string(),
+        };
+        println!("{}: {line}", status.domain);
+    }
+    ExitCode::SUCCESS
 }
 
 #[cfg(unix)]
@@ -308,7 +397,7 @@ fn run_feeds_update(args: &CliArgs, name: Option<&str>) -> ExitCode {
             eprintln!("feeds: {error}");
             return ExitCode::FAILURE;
         }
-        Ok(ControlReply::Renewed { .. }) => {
+        Ok(ControlReply::Renewed { .. } | ControlReply::UnderAttack { .. }) => {
             eprintln!("feeds: the node answered a different request");
             return ExitCode::FAILURE;
         }
@@ -350,6 +439,17 @@ fn run_feeds_update(args: &CliArgs, name: Option<&str>) -> ExitCode {
     } else {
         ExitCode::SUCCESS
     }
+}
+
+#[cfg(not(unix))]
+fn run_under_attack(
+    _args: &CliArgs,
+    _action: UnderAttackAction,
+    _domain: Option<&str>,
+    _for_secs: Option<u64>,
+) -> ExitCode {
+    eprintln!("under-attack: the control socket needs a Unix system");
+    ExitCode::FAILURE
 }
 
 #[cfg(not(unix))]
@@ -429,7 +529,8 @@ async fn run(mut args: CliArgs) -> Result<()> {
             None
         };
         #[cfg(unix)]
-        let control = start_control(&runtime, server.acme_manager().cloned()).await;
+        let control =
+            start_control(&runtime, server.acme_manager().cloned(), manager.clone()).await;
         let metrics = start_metrics(
             &runtime,
             Some(runtime.bans.clone()),
@@ -459,6 +560,7 @@ async fn run(mut args: CliArgs) -> Result<()> {
                         bans: Some(runtime.bans.clone()),
                         upstreams: server.upstream_health().clone(),
                         feeds: Some(runtime.feeds.clone()),
+                        under_attack: runtime.under_attack.clone(),
                     },
                 };
                 let certificates = PanelCertificates {
@@ -492,7 +594,7 @@ async fn run(mut args: CliArgs) -> Result<()> {
         let metrics = start_metrics(&runtime, None, None, manager.clone()).await?;
         let (acme, acme_stop, acme_task) = panel_only_acme(&runtime);
         #[cfg(unix)]
-        let control = start_control(&runtime, Some(Arc::clone(&acme))).await;
+        let control = start_control(&runtime, Some(Arc::clone(&acme)), manager.clone()).await;
         let certificates = PanelCertificates {
             registry: Arc::clone(&runtime.panel_certs),
             acme: Some(acme),
@@ -530,10 +632,16 @@ async fn run(mut args: CliArgs) -> Result<()> {
 async fn start_control(
     runtime: &RuntimeContext,
     acme: Option<Arc<AcmeManager>>,
+    manager: Option<ClusterManager>,
 ) -> Option<ditchddos_l7::control::ControlServer> {
     let targets = ditchddos_l7::control::ControlTargets {
         acme,
         feeds: Some(runtime.feeds.clone()),
+        under_attack: Some(ditchddos_l7::control::ControlUnderAttack {
+            state: runtime.under_attack.clone(),
+            engine: runtime.config_engine.clone(),
+            manager,
+        }),
     };
     match ditchddos_l7::control::ControlServer::start_with(runtime.layout.control_socket(), targets)
         .await
@@ -559,6 +667,7 @@ async fn start_metrics(
         bans,
         certs,
         cluster,
+        under_attack: Some(runtime.under_attack.clone()),
     };
     match MetricsServer::start(sources).await {
         Err(err @ MetricsError::Bind { .. }) => {
@@ -614,6 +723,7 @@ async fn start_panel(
         manual_bans: runtime.manual_bans.clone(),
         certificates,
         feeds: Some(runtime.feeds.clone()),
+        under_attack: runtime.under_attack.clone(),
     })
     .await
     .context("failed to start the management panel")

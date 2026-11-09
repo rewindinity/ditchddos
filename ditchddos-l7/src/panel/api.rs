@@ -68,6 +68,8 @@ struct DomainView {
     domain: DomainConfig,
     revision: String,
     turnstile_secret_set: bool,
+    cache_stats: Vec<crate::metrics::CacheRuleStats>,
+    lfi_counts: serde_json::Value,
 }
 
 #[derive(Debug, Deserialize)]
@@ -263,10 +265,20 @@ fn domain_revision(domain: &DomainConfig) -> Result<String, Refusal> {
 fn domain_view(domain: &DomainConfig) -> Result<DomainView, Refusal> {
     let mut redacted = domain.clone();
     redacted.challenge.turnstile_secret_key = None;
+    let m = crate::metrics::metrics();
+    let cache_stats = m.cache_rule_stats(&domain.domain);
+    let lfi_counts = json!({
+        "lfi-traversal": m.rule_hits(&domain.domain, "lfi-traversal"),
+        "lfi-target": m.rule_hits(&domain.domain, "lfi-target"),
+        "lfi-wrapper": m.rule_hits(&domain.domain, "lfi-wrapper"),
+        "lfi-nul": m.rule_hits(&domain.domain, "lfi-nul"),
+    });
     Ok(DomainView {
         revision: domain_revision(domain)?,
         turnstile_secret_set: domain.challenge.turnstile_secret_key.is_some(),
         domain: redacted,
+        cache_stats,
+        lfi_counts,
     })
 }
 
@@ -319,6 +331,8 @@ fn check_domain(
         &domain.waf.anti_bot.ja4_tool_fingerprints,
         "waf.anti_bot.ja4_tool_fingerprints",
     )?;
+    crate::config::cache::validate_cache(&domain.optimization, &domain.domain)
+        .map_err(Refusal::unprocessable)?;
 
     let protocols = &domain.protocols;
     if !(protocols.http1 || protocols.http2 || protocols.http3) {
@@ -356,7 +370,7 @@ fn parse_ipset_kind(raw: &str) -> Result<FileKind, Refusal> {
         Some(kind)
             if !matches!(
                 kind,
-                FileKind::Template | FileKind::Bans | FileKind::Certificate
+                FileKind::Template | FileKind::Bans | FileKind::UnderAttack | FileKind::Certificate
             ) =>
         {
             Ok(kind)
@@ -374,6 +388,7 @@ fn xdp_list(config: &mut DitchConfig, kind: FileKind) -> Option<&mut Vec<String>
         | FileKind::Proxies
         | FileKind::Template
         | FileKind::Bans
+        | FileKind::UnderAttack
         | FileKind::Certificate => None,
     }
 }
@@ -576,7 +591,26 @@ impl Panel {
             (&Method::POST, ["domains"]) => reply(self.create_domain(req).await),
             (&Method::PUT, ["domains", name]) => reply(self.update_domain(name, req).await),
             (&Method::DELETE, ["domains", name]) => reply(self.delete_domain(name).await),
-            (&Method::POST, ["domains", name, "purge"]) => reply(self.purge(name).await),
+            (&Method::POST, ["domains", name, "purge"]) => {
+                reply(self.purge(name, req.into_body()).await)
+            }
+            (&Method::POST, ["domains", name, "cache", "test"]) => match json_body(req).await {
+                Ok(test_req) => reply(self.test_cache_rule(name, &test_req)),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::POST, ["domains", name, "under-attack"]) => match json_body(req).await {
+                Ok(switch) => reply(self.switch_under_attack(Some(name), switch).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::GET, ["under-attack"]) => reply(Ok::<_, Refusal>(self.under_attack_view())),
+            (&Method::POST, ["under-attack"]) => match json_body(req).await {
+                Ok(switch) => reply(self.switch_under_attack(None, switch).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::PUT, ["under-attack", "settings"]) => match json_body(req).await {
+                Ok(settings) => reply(self.save_under_attack_settings(settings).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
             (&Method::PUT, ["domains", name, "certificate"]) => {
                 reply(self.upload_certificate(name, req).await)
             }
@@ -657,9 +691,21 @@ impl Panel {
                 Ok(update) => reply(self.update_node_limits(update).await),
                 Err(refused) => reply(Err::<(), _>(refused)),
             },
+            (&Method::PUT, ["xdp", "synproxy"]) => match json_body(req).await {
+                Ok(synproxy) => reply(self.update_synproxy(synproxy).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::PUT, ["xdp", "quic"]) => match json_body(req).await {
+                Ok(quic) => reply(self.update_quic(quic).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
             (&Method::GET, ["xdp", "drops"]) => reply(Ok(self.drop_series(hours_param(req.uri())))),
 
             (&Method::GET, ["feeds"]) => reply(Ok::<_, Refusal>(self.feeds_view().await)),
+            (&Method::PUT, ["feeds"]) => match json_body(req).await {
+                Ok(save) => reply(self.save_feeds(save).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
             (&Method::POST, ["feeds", name, "update"]) => reply(self.update_feed(name).await),
             (&Method::POST, ["feeds", name, "apply-held"]) => {
                 reply(self.apply_held_feed(name).await)
@@ -669,6 +715,10 @@ impl Panel {
             }
 
             (&Method::GET, ["countries"]) => reply(Ok::<_, Refusal>(self.countries_view().await)),
+            (&Method::PUT, ["countries"]) => match json_body(req).await {
+                Ok(settings) => reply(self.save_countries(settings).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
             (&Method::POST, ["countries", "update"]) => {
                 let body = match read_body(req.into_body(), MAX_JSON_BYTES).await {
                     Ok(body) => body,
@@ -697,6 +747,10 @@ impl Panel {
             (&Method::GET, ["countries", iso, "history"]) => reply(self.country_history(iso)),
 
             (&Method::GET, ["asns"]) => reply(Ok::<_, Refusal>(self.asns_view().await)),
+            (&Method::PUT, ["asns"]) => match json_body(req).await {
+                Ok(settings) => reply(self.save_asns(settings).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
             (&Method::POST, ["asns"]) => match json_body(req).await {
                 Ok(add) => reply(self.add_asn(add).await),
                 Err(refused) => reply(Err::<(), _>(refused)),
@@ -1114,14 +1168,38 @@ impl Panel {
         Ok(json!({}))
     }
 
-    async fn purge(&self, name: &str) -> Result<Vec<NodeOutcome>, Refusal> {
+    async fn purge(&self, name: &str, body: Incoming) -> Result<Vec<NodeOutcome>, Refusal> {
+        let bytes = read_body(body, MAX_JSON_BYTES).await?;
+        let target: crate::optimization::PurgeRequest = if bytes.is_empty() {
+            crate::optimization::PurgeRequest::default()
+        } else {
+            serde_json::from_slice(&bytes).map_err(Refusal::bad_request)?
+        };
+
         let config = self.context.engine.snapshot();
         let domain = &config.domains[find_domain_index(&config, name)?].domain;
 
         if let Some(local) = &self.context.local {
-            local.cache.invalidate_domain(domain);
+            local.cache.purge(domain, &target);
         }
-        Ok(outcomes(self.context.manager.purge_cache(domain).await))
+        Ok(outcomes(
+            self.context
+                .manager
+                .purge_cache_matching(domain, &target)
+                .await,
+        ))
+    }
+
+    fn test_cache_rule(
+        &self,
+        name: &str,
+        test_req: &crate::optimization::CacheTestRequest,
+    ) -> Result<crate::optimization::CacheTestResult, Refusal> {
+        let config = self.context.engine.snapshot();
+        let domain = &config.domains[find_domain_index(&config, name)?];
+        Ok(crate::optimization::evaluate_request_for_test(
+            domain, test_req,
+        ))
     }
 
     fn local_acme(&self) -> Option<&Arc<crate::tls::AcmeManager>> {
@@ -1355,6 +1433,7 @@ impl Panel {
                     | FileKind::Proxies
                     | FileKind::Template
                     | FileKind::Bans
+                    | FileKind::UnderAttack
                     | FileKind::Certificate => (None, None),
                 };
                 let file = set

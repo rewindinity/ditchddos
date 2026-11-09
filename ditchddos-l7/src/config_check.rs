@@ -23,6 +23,10 @@ pub fn validate_config(config: &DitchConfig) -> Result<(), String> {
     check_xdp_limits(config)?;
     crate::config::validate_notifications(&config.notifications)?;
     crate::feeds::validate_feeds(&config.feeds)?;
+    crate::config::validate_under_attack(&config.under_attack, "under_attack")?;
+    for domain in &config.domains {
+        crate::config::validate_cache(&domain.optimization, &domain.domain)?;
+    }
     check_panel(config)?;
 
     let listeners = &config.listeners;
@@ -68,6 +72,10 @@ fn check_xdp_limits(config: &DitchConfig) -> Result<(), String> {
         && let Some(limits) = config.xdp.effective_limits()
     {
         validate_limits(&limits, "xdp.node_limits")?;
+    }
+    if let Some(tighter) = &config.xdp.under_attack.limits {
+        let base = config.xdp.effective_limits().unwrap_or_default();
+        validate_limits(&tighter.apply(&base), "xdp.under_attack.limits")?;
     }
     validate_synproxy(&config.xdp.synproxy)?;
     validate_quic(&config.xdp.quic)

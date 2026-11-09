@@ -31,6 +31,7 @@ const WORKER_SCRIPT: &str = include_str!("pow_worker.js");
 
 /// Pre-split because rendering is a cost an attacker can trigger at will.
 struct Page {
+    before_notice: String,
     before_zeros: String,
     before_salt: String,
     before_return_to: String,
@@ -44,7 +45,8 @@ static PAGE: LazyLock<Page> = LazyLock::new(|| {
         .replace("{{worker_script}}", WORKER_SCRIPT)
         .replace("{{page_script}}", PAGE_SCRIPT);
 
-    let (before_zeros, rest) = source.split_once("{{zeros}}").expect("zeros slot");
+    let (before_notice, rest) = source.split_once("{{notice}}").expect("notice slot");
+    let (before_zeros, rest) = rest.split_once("{{zeros}}").expect("zeros slot");
     let (before_salt, rest) = rest.split_once("{{salt}}").expect("salt slot");
     let (before_return_to, tail) = rest.split_once("{{return_to}}").expect("return_to slot");
 
@@ -58,6 +60,7 @@ static PAGE: LazyLock<Page> = LazyLock::new(|| {
     );
 
     Page {
+        before_notice: before_notice.to_owned(),
         before_zeros: before_zeros.to_owned(),
         before_salt: before_salt.to_owned(),
         before_return_to: before_return_to.to_owned(),
@@ -182,7 +185,9 @@ pub(super) fn challenge_page(
 
     let page = &*PAGE;
     let html = [
-        page.before_zeros.as_str(),
+        page.before_notice.as_str(),
+        super::web::notice(ctx),
+        &page.before_zeros,
         &zeros.to_string(),
         &page.before_salt,
         &salt,

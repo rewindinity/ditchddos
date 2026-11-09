@@ -18,6 +18,7 @@ use crate::optimization::ResponseCache;
 use crate::proxy::{ReverseProxy, UpstreamHealth};
 use crate::telemetry::{Telemetry, TelemetryService};
 use crate::tls::{AcmeChallengeStore, AcmeManager, CertRegistry, TlsError, TlsPolicyMatrix};
+use crate::under_attack::UnderAttack;
 use crate::waf::{BanSink, NoopBanSink, WafConfigError, WafEngine};
 use crate::xdp::BanBackend;
 use crate::xdp::quic::QuicCidKeys;
@@ -88,6 +89,7 @@ pub struct L7ServerBuilder {
     http_bind_override: Option<SocketAddr>,
     https_bind_override: Option<SocketAddr>,
     quic_cids: Option<QuicCidKeys>,
+    under_attack: Option<UnderAttack>,
 }
 
 impl L7ServerBuilder {
@@ -112,6 +114,7 @@ impl L7ServerBuilder {
             http_bind_override: None,
             https_bind_override: None,
             quic_cids: None,
+            under_attack: None,
         }
     }
 
@@ -153,7 +156,14 @@ impl L7ServerBuilder {
             )
             .error_pages(runtime.error_pages.clone())
             .telemetry(Telemetry::postgres())
-            .quic_cids(runtime.quic_cids.clone()))
+            .quic_cids(runtime.quic_cids.clone())
+            .under_attack(runtime.under_attack.clone()))
+    }
+
+    #[must_use]
+    pub fn under_attack(mut self, under_attack: UnderAttack) -> Self {
+        self.under_attack = Some(under_attack);
+        self
     }
 
     #[must_use]
@@ -356,7 +366,12 @@ impl L7ServerBuilder {
         let quic_rotation = quic_cids.spawn_rotation();
 
         let telemetry_service = telemetry.start(self.config_engine.clone(), self.ip_sets.clone());
-        let detector_service = detector.spawn(self.config_engine.clone(), self.detection_bans);
+        let under_attack = self.under_attack.unwrap_or_default();
+        let detector_service = detector.spawn(
+            self.config_engine.clone(),
+            self.detection_bans,
+            under_attack.clone(),
+        );
 
         let quic_port = https_udp_addr.port();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -371,6 +386,7 @@ impl L7ServerBuilder {
             resolver: Arc::new(forwarded::ClientResolver::new(self.ip_sets.clone())),
             quic_port,
             handshake_timeout: self.handshake_timeout,
+            under_attack: under_attack.clone(),
         };
         let http_task = tokio::spawn(tcp::run_http_tcp_listener(
             http_listener,
@@ -423,6 +439,7 @@ impl L7ServerBuilder {
             detector,
             detector_service,
             upstreams,
+            under_attack,
         })
     }
 }
@@ -446,6 +463,7 @@ pub struct L7Server {
     telemetry_service: Option<TelemetryService>,
     detector: AttackDetector,
     detector_service: DetectorService,
+    under_attack: UnderAttack,
     upstreams: UpstreamHealth,
 }
 
@@ -502,6 +520,11 @@ impl L7Server {
     #[must_use]
     pub const fn detector(&self) -> &AttackDetector {
         &self.detector
+    }
+
+    #[must_use]
+    pub const fn under_attack(&self) -> &UnderAttack {
+        &self.under_attack
     }
 
     #[must_use]

@@ -146,6 +146,25 @@ const fn action_cell(action: WafAction) -> usize {
 }
 
 #[derive(Default)]
+struct RuleCacheMetrics {
+    hits: AtomicU64,
+    misses: AtomicU64,
+    stale: AtomicU64,
+    collapsed: AtomicU64,
+    bytes_served: AtomicU64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CacheRuleStats {
+    pub rule: String,
+    pub hits: u64,
+    pub misses: u64,
+    pub stale: u64,
+    pub collapsed: u64,
+    pub bytes_served: u64,
+}
+
+#[derive(Default)]
 struct DomainMetrics {
     /// By action, then rule ID.
     requests: [DashMap<String, AtomicU64>; ACTIONS.len()],
@@ -154,6 +173,7 @@ struct DomainMetrics {
     backend_errors: [AtomicU64; BackendErrorKind::ALL.len()],
     cache_hits: AtomicU64,
     cache_misses: AtomicU64,
+    cache_rules: DashMap<String, RuleCacheMetrics>,
     header_rules_skipped: AtomicU64,
 }
 
@@ -242,6 +262,91 @@ impl Metrics {
             };
             counter.fetch_add(1, Ordering::Relaxed);
         });
+    }
+
+    pub fn record_cache(
+        &self,
+        domain: &str,
+        rule: &str,
+        hit: bool,
+        stale: bool,
+        bytes_served: u64,
+    ) {
+        self.with_domain(domain, |metrics| {
+            if hit {
+                metrics.cache_hits.fetch_add(1, Ordering::Relaxed);
+            } else {
+                metrics.cache_misses.fetch_add(1, Ordering::Relaxed);
+            }
+            let apply = |entry: &RuleCacheMetrics| {
+                if hit {
+                    entry.hits.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    entry.misses.fetch_add(1, Ordering::Relaxed);
+                }
+                if stale {
+                    entry.stale.fetch_add(1, Ordering::Relaxed);
+                }
+                if bytes_served > 0 {
+                    entry
+                        .bytes_served
+                        .fetch_add(bytes_served, Ordering::Relaxed);
+                }
+            };
+            if let Some(entry) = metrics.cache_rules.get(rule) {
+                apply(&entry);
+            } else {
+                apply(&metrics.cache_rules.entry(rule.to_owned()).or_default());
+            }
+        });
+    }
+
+    pub fn record_cache_collapsed(&self, domain: &str, rule: &str) {
+        self.with_domain(domain, |metrics| {
+            if let Some(entry) = metrics.cache_rules.get(rule) {
+                entry.collapsed.fetch_add(1, Ordering::Relaxed);
+            } else {
+                metrics
+                    .cache_rules
+                    .entry(rule.to_owned())
+                    .or_default()
+                    .collapsed
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        });
+    }
+
+    #[must_use]
+    pub fn cache_rule_stats(&self, domain: &str) -> Vec<CacheRuleStats> {
+        let Some(metrics) = self.domains.get(domain) else {
+            return Vec::new();
+        };
+        let mut out: Vec<CacheRuleStats> = metrics
+            .cache_rules
+            .iter()
+            .map(|entry| CacheRuleStats {
+                rule: entry.key().clone(),
+                hits: entry.value().hits.load(Ordering::Relaxed),
+                misses: entry.value().misses.load(Ordering::Relaxed),
+                stale: entry.value().stale.load(Ordering::Relaxed),
+                collapsed: entry.value().collapsed.load(Ordering::Relaxed),
+                bytes_served: entry.value().bytes_served.load(Ordering::Relaxed),
+            })
+            .collect();
+        out.sort_by(|a, b| a.rule.cmp(&b.rule));
+        out
+    }
+
+    #[must_use]
+    pub fn rule_hits(&self, domain: &str, rule: &str) -> u64 {
+        let Some(metrics) = self.domains.get(domain) else {
+            return 0;
+        };
+        metrics
+            .requests
+            .iter()
+            .filter_map(|by_rule| by_rule.get(rule).map(|c| c.load(Ordering::Relaxed)))
+            .sum()
     }
 
     pub fn header_rules_skipped(&self, domain: &str, rules: u64) {
@@ -447,6 +552,48 @@ impl Metrics {
                     &[("domain", domain), ("result", result)],
                     count.load(Ordering::Relaxed),
                 );
+            }
+        }
+
+        for (name, help, pick) in [
+            (
+                "ditchddos_cache_hits_total",
+                "Cache hits by domain and cache rule.",
+                (|m: &RuleCacheMetrics| m.hits.load(Ordering::Relaxed))
+                    as fn(&RuleCacheMetrics) -> u64,
+            ),
+            (
+                "ditchddos_cache_misses_total",
+                "Cache misses by domain and cache rule.",
+                |m: &RuleCacheMetrics| m.misses.load(Ordering::Relaxed),
+            ),
+            (
+                "ditchddos_cache_stale_total",
+                "Stale cache responses served during revalidation or backend failure.",
+                |m: &RuleCacheMetrics| m.stale.load(Ordering::Relaxed),
+            ),
+            (
+                "ditchddos_cache_collapsed_waiters_total",
+                "Concurrent cache misses that waited on an in-flight origin request.",
+                |m: &RuleCacheMetrics| m.collapsed.load(Ordering::Relaxed),
+            ),
+            (
+                "ditchddos_cache_bytes_served_total",
+                "Response body bytes served from the cache by domain and rule.",
+                |m: &RuleCacheMetrics| m.bytes_served.load(Ordering::Relaxed),
+            ),
+        ] {
+            out.header(name, "counter", help);
+            for (domain, metrics) in shown() {
+                let mut rules: Vec<_> = metrics
+                    .cache_rules
+                    .iter()
+                    .map(|entry| (entry.key().clone(), pick(entry.value())))
+                    .collect();
+                rules.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+                for (rule, count) in rules {
+                    out.sample(name, &[("domain", domain), ("rule", &rule)], count);
+                }
             }
         }
 

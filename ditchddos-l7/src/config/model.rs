@@ -74,6 +74,7 @@ pub struct DitchConfig {
     pub acme: AcmeConfig,
     pub notifications: super::NotificationsConfig,
     pub feeds: super::FeedsConfig,
+    pub under_attack: super::UnderAttackConfig,
     /// Added to the built-in JA4 list for every domain, so new tool versions need no release.
     pub ja4_tool_fingerprints: Vec<String>,
     pub domains: Vec<DomainConfig>,
@@ -166,6 +167,7 @@ impl Default for DitchConfig {
             acme: AcmeConfig::default(),
             notifications: super::NotificationsConfig::default(),
             feeds: super::FeedsConfig::default(),
+            under_attack: super::UnderAttackConfig::default(),
             ja4_tool_fingerprints: Vec::new(),
             domains: Vec::new(),
         }
@@ -420,6 +422,11 @@ impl DomainConfig {
     #[must_use]
     pub fn offers_challenge(&self, kind: ChallengeType) -> bool {
         self.challenge.active_type == kind
+            || self
+                .waf
+                .active_under_attack
+                .as_ref()
+                .is_some_and(|active| active.challenge == kind)
             || self
                 .waf
                 .rule_actions()
@@ -695,6 +702,7 @@ pub struct OptimizationConfig {
     pub cached_extensions: Vec<String>,
     pub gzip_enabled: bool,
     pub gzip_min_bytes: usize,
+    pub cache: super::CacheConfig,
 }
 
 impl Default for OptimizationConfig {
@@ -715,6 +723,7 @@ impl Default for OptimizationConfig {
             ],
             gzip_enabled: true,
             gzip_min_bytes: 1024,
+            cache: super::CacheConfig::default(),
         }
     }
 }
@@ -876,6 +885,20 @@ pub struct DomainWafConfig {
     pub anti_bot: AntiBotConfig,
     pub path_filter: PathFilterConfig,
     pub rate_limit: RateLimitConfig,
+    #[serde(skip_serializing_if = "super::UnderAttackOverride::is_empty")]
+    pub under_attack: super::UnderAttackOverride,
+    /// Set only in the configuration the request path sees while the mode is on for the domain.
+    /// Never read from or written to a file.
+    #[serde(skip)]
+    pub active_under_attack: Option<ActiveUnderAttack>,
+}
+
+/// When the mode turned on for a domain, what turned it on, and what it demands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveUnderAttack {
+    pub since: u64,
+    pub manual: bool,
+    pub challenge: ChallengeType,
 }
 
 impl DomainWafConfig {
@@ -892,6 +915,7 @@ impl DomainWafConfig {
             &bots.cli_tools_action,
             &bots.ja4_mismatch_action,
             &self.path_filter.builtin_action,
+            &self.path_filter.lfi.action,
             &rate.soft_limit_action,
         ]
         .into_iter()
@@ -922,6 +946,8 @@ impl Default for DomainWafConfig {
             anti_bot: AntiBotConfig::default(),
             path_filter: PathFilterConfig::default(),
             rate_limit: RateLimitConfig::default(),
+            under_attack: super::UnderAttackOverride::default(),
+            active_under_attack: None,
         }
     }
 }
@@ -978,6 +1004,7 @@ pub struct PathFilterConfig {
     pub builtin_security_filters: bool,
     pub builtin_action: RuleAction,
     pub custom_rules: Vec<CustomPathRule>,
+    pub lfi: LfiConfig,
 }
 
 impl Default for PathFilterConfig {
@@ -986,6 +1013,36 @@ impl Default for PathFilterConfig {
             builtin_security_filters: true,
             builtin_action: WafAction::FullDrop.into(),
             custom_rules: Vec::new(),
+            lfi: LfiConfig::default(),
+        }
+    }
+}
+
+/// The largest form body prefix the LFI filter may hold back from the backend.
+pub const MAX_LFI_BODY_BYTES: u64 = 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LfiConfig {
+    pub enabled: bool,
+    pub action: RuleAction,
+    pub inspect_query: bool,
+    /// Buffers at most this much of a form body before it is forwarded. `0` leaves bodies alone.
+    pub inspect_form_body_bytes: u64,
+    pub inspect_cookies: bool,
+    /// Normalized like corpus lines, so `C:\app\secrets.ini` and `/srv/app/.env.prod` both work.
+    pub extra_targets: Vec<String>,
+}
+
+impl Default for LfiConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            action: WafAction::FullDrop.into(),
+            inspect_query: true,
+            inspect_form_body_bytes: 0,
+            inspect_cookies: false,
+            extra_targets: Vec::new(),
         }
     }
 }
@@ -1508,6 +1565,7 @@ pub struct XdpConfig {
     pub node_limits: Option<super::XdpLimitsOverride>,
     pub synproxy: super::SynProxyConfig,
     pub quic: super::XdpQuicConfig,
+    pub under_attack: super::XdpUnderAttackConfig,
 }
 
 impl XdpConfig {
@@ -1543,6 +1601,7 @@ impl Default for XdpConfig {
             node_limits: None,
             synproxy: super::SynProxyConfig::default(),
             quic: super::XdpQuicConfig::default(),
+            under_attack: super::XdpUnderAttackConfig::default(),
         }
     }
 }

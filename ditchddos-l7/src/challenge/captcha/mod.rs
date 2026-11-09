@@ -104,6 +104,7 @@ fn script_policy(script: Option<&str>, remote_origin: Option<&str>) -> HeaderVal
 struct PageParts {
     before_style: String,
     before_heading: String,
+    before_notice: String,
     before_token: String,
     before_return_to: String,
     before_fields: String,
@@ -120,6 +121,7 @@ static PAGE: LazyLock<PageParts> = LazyLock::new(|| {
 
     let (before_style, rest) = split(&source, "{{style}}");
     let (before_heading, rest) = split(&rest, "{{heading}}");
+    let (before_notice, rest) = split(&rest, "{{notice}}");
     let (before_token, rest) = split(&rest, "{{token}}");
     let (before_return_to, rest) = split(&rest, "{{return_to}}");
     let (before_fields, rest) = split(&rest, "{{fields}}");
@@ -127,6 +129,7 @@ static PAGE: LazyLock<PageParts> = LazyLock::new(|| {
     PageParts {
         before_style,
         before_heading,
+        before_notice,
         before_token,
         before_return_to,
         before_fields,
@@ -184,6 +187,8 @@ pub(super) fn challenge_page(
         &style,
         &page.before_heading,
         &heading,
+        &page.before_notice,
+        super::web::notice(ctx),
         &page.before_token,
         &token_field,
         &page.before_return_to,

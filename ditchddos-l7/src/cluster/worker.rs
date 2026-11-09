@@ -89,6 +89,7 @@ impl WorkerApiContext {
             bans: Some(runtime.bans.clone()),
             upstreams: server.upstream_health().clone(),
             feeds: Some(runtime.feeds.clone()),
+            under_attack: runtime.under_attack.clone(),
         };
         Self {
             engine: runtime.config_engine.clone(),
@@ -292,7 +293,9 @@ impl ApiState {
             }
             (&Method::PUT, ["api-key"]) => reply(self.put_api_key(req.into_body()).await),
             (&Method::PUT, ["xdp", "limits"]) => reply(self.put_node_limits(req.into_body()).await),
-            (&Method::DELETE, ["cache", domain]) => reply(Ok(self.purge_cache(domain))),
+            (&Method::DELETE | &Method::POST, ["cache", domain]) => {
+                reply(self.purge_cache(domain, req.into_body()).await)
+            }
             (&Method::DELETE, ["xdp", "bans", ip]) => reply(self.unban(ip)),
             (&Method::DELETE, ["xdp", "presets", preset]) => reply(self.flush_preset(preset)),
             (&Method::GET, ["certificates"]) => reply(self.certificates()),
@@ -448,6 +451,16 @@ impl ApiState {
             .map_err(Refusal::unprocessable)?;
 
         let config = self.context.engine.snapshot();
+        let under_attack = self.context.watch.under_attack.clone();
+        let applied = Arc::clone(&config);
+        tokio::task::spawn_blocking(move || {
+            under_attack.reload_shared()?;
+            under_attack.refresh(&applied, crate::challenge::unix_now());
+            Ok::<_, crate::under_attack::UnderAttackError>(())
+        })
+        .await
+        .map_err(Refusal::internal)?
+        .map_err(Refusal::unprocessable)?;
         self.context
             .certs
             .reconcile_from_config_lenient(&config, &self.context.layout);
@@ -456,9 +469,16 @@ impl ApiState {
         Ok(Done {})
     }
 
-    fn purge_cache(&self, domain: &str) -> Done {
-        self.context.cache.invalidate_domain(domain);
-        Done {}
+    async fn purge_cache(&self, domain: &str, body: Incoming) -> Result<Done, Refusal> {
+        let bytes = read_body(body, 64 * 1024).await?;
+        if bytes.is_empty() {
+            self.context.cache.invalidate_domain(domain);
+        } else {
+            let target: crate::optimization::PurgeRequest =
+                serde_json::from_slice(&bytes).map_err(Refusal::bad_request)?;
+            self.context.cache.purge(domain, &target);
+        }
+        Ok(Done {})
     }
 
     fn bans(&self, query: Option<&str>) -> BanList {

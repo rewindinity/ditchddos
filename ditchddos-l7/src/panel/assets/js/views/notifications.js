@@ -28,6 +28,8 @@ const EVENTS = [
   ["telemetry_down", "The statistics database is unreachable"],
   ["feed_update_failed", "An IP set feed stopped updating"],
   ["feed_held", "A feed update shrank the list and waits for review"],
+  ["under_attack_on", "Under Attack mode turned on"],
+  ["under_attack_off", "Under Attack mode turned off"],
 ];
 const MODES = [["baseline", "Above normal traffic"], ["fixed", "Above fixed thresholds"]];
 

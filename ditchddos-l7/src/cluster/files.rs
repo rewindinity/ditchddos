@@ -2,7 +2,7 @@ use super::wire::{FileDigest, sha256_hex};
 use crate::bans::parse_ban_list;
 use crate::error_pages::MAX_TEMPLATE_BYTES;
 use crate::ipset::parse_cidr_list;
-use crate::layout::{BANS_FILE, DirectoryLayout};
+use crate::layout::{BANS_FILE, DirectoryLayout, UNDER_ATTACK_FILE};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -16,6 +16,7 @@ const MAX_MALICIOUS_BYTES: usize = 256 * 1024 * 1024;
 /// Smaller bodies go as they are.
 pub(crate) const GZIP_ABOVE_BYTES: usize = 64 * 1024;
 const MAX_BANS_BYTES: usize = 64 * 1024 * 1024;
+const MAX_UNDER_ATTACK_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CERT_BYTES: usize = 256 * 1024;
 const MAX_NAME_COMPONENT_BYTES: usize = 128;
 const MAX_TEMPLATE_DEPTH: usize = 4;
@@ -32,12 +33,14 @@ pub enum FileKind {
     Template,
     /// `state/bans.json`, the manual bans.
     Bans,
+    /// `state/under_attack.json`, the panel's Under Attack switches.
+    UnderAttack,
     /// Custom certificates and keys in `certs/custom/`, for domains with `sync_to_workers`.
     Certificate,
 }
 
 impl FileKind {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Geoip,
         Self::Malicious,
         Self::Uptime,
@@ -45,6 +48,7 @@ impl FileKind {
         Self::Asn,
         Self::Template,
         Self::Bans,
+        Self::UnderAttack,
         Self::Certificate,
     ];
 
@@ -58,6 +62,7 @@ impl FileKind {
             Self::Asn => "asn",
             Self::Template => "template",
             Self::Bans => "bans",
+            Self::UnderAttack => "under_attack",
             Self::Certificate => "certificate",
         }
     }
@@ -74,6 +79,7 @@ impl FileKind {
             Self::Geoip | Self::Uptime | Self::Proxies | Self::Asn => MAX_CIDR_BYTES,
             Self::Template => MAX_TEMPLATE_BYTES as usize,
             Self::Bans => MAX_BANS_BYTES,
+            Self::UnderAttack => MAX_UNDER_ATTACK_BYTES,
             Self::Certificate => MAX_CERT_BYTES,
         }
     }
@@ -86,7 +92,7 @@ impl FileKind {
             Self::Proxies => layout.ipsets_proxies_dir(),
             Self::Asn => layout.ipsets_asn_dir(),
             Self::Template => layout.templates_errors_dir(),
-            Self::Bans => layout.state_dir(),
+            Self::Bans | Self::UnderAttack => layout.state_dir(),
             Self::Certificate => layout.certs_custom_dir(),
         }
     }
@@ -115,6 +121,7 @@ impl FileKind {
             }
             Self::Template => (MAX_TEMPLATE_DEPTH, has_suffix("html") || has_suffix("htm")),
             Self::Bans => return name == BANS_FILE,
+            Self::UnderAttack => return name == UNDER_ATTACK_FILE,
             Self::Certificate => (
                 1,
                 has_suffix("pem") || has_suffix("key") || has_suffix("crt"),
@@ -129,6 +136,7 @@ impl FileKind {
         match self {
             Self::Template => true,
             Self::Bans => parse_ban_list(bytes).is_ok(),
+            Self::UnderAttack => crate::under_attack::parse_entries(bytes).is_ok(),
             Self::Certificate => bytes.windows(11).any(|window| window == b"-----BEGIN "),
             Self::Geoip | Self::Malicious | Self::Uptime | Self::Proxies | Self::Asn => {
                 let parsed = parse_cidr_list(&String::from_utf8_lossy(bytes));
@@ -247,7 +255,10 @@ impl SyncedFiles {
             });
         }
 
-        let written = if matches!(kind, FileKind::Bans | FileKind::Certificate) {
+        let written = if matches!(
+            kind,
+            FileKind::Bans | FileKind::UnderAttack | FileKind::Certificate
+        ) {
             atomic_write_private(&path, bytes)
         } else {
             atomic_write(&path, bytes)

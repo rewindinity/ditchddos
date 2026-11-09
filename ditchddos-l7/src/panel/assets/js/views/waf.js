@@ -1,5 +1,6 @@
 import { api } from "../api.js";
 import { clear, el } from "../dom.js";
+import { count } from "../format.js";
 import {
   actionControl,
   button,
@@ -120,6 +121,22 @@ function maliciousSection(waf, sets, touch) {
   );
 }
 
+function asnSection(waf, sets, touch) {
+  waf.asn_rules ??= {};
+  const asns = sets
+    .filter((set) => set.category === "asn")
+    .map((set) => (set.name.startsWith("group-") ? `group:${set.name.slice(6)}` : set.name));
+  return section(
+    "Networks by AS",
+    "Decided from the ASN sets and groups under IP Sets & Feeds.",
+    ruleMap(waf.asn_rules, asns, touch, {
+      addLabel: "Add an AS or group",
+      rowLabel: "Action for",
+      banDefault: waf.full_drop_ban_secs,
+    }),
+  );
+}
+
 function botsSection(waf, touch) {
   const bot = waf.anti_bot;
   const rows = [
@@ -231,6 +248,39 @@ function pathsSection(waf, touch) {
       touch();
     }, "Action for dangerous paths", { defaultBanSecs: waf.full_drop_ban_secs })),
     holder,
+  );
+}
+
+function lfiSection(view, touch) {
+  const { waf } = view.domain;
+  const lfi = waf.path_filter.lfi;
+  const counts = view.lfi_counts ?? {};
+  const set = (key) => (value) => {
+    lfi[key] = value;
+    touch();
+  };
+  const counterSummary = el(
+    "p.hint",
+    `Matches since start: ${count(counts["lfi-traversal"] ?? 0)} traversal · ${count(counts["lfi-target"] ?? 0)} target file · ${count(counts["lfi-wrapper"] ?? 0)} stream wrapper · ${count(counts["lfi-nul"] ?? 0)} NUL byte`,
+  );
+  return section(
+    "File inclusion (LFI)",
+    "Looks for paths to system files, traversal, stream wrappers such as php:// and NUL bytes in the path and in parameters, through every encoding a backend might decode.",
+    counterSummary,
+    toggle(lfi.enabled, set("enabled"), "Block file inclusion attempts"),
+    field("When one is found", actionControl(lfi.action, set("action"), "Action for file inclusion attempts", { defaultBanSecs: waf.full_drop_ban_secs })),
+    toggle(lfi.inspect_query, set("inspect_query"), "Inspect query parameters"),
+    toggle(lfi.inspect_cookies, set("inspect_cookies"), "Inspect cookies", "Off by default: some sites keep paths in cookies."),
+    field(
+      "Inspect form bodies up to (bytes)",
+      numberInput(lfi.inspect_form_body_bytes, set("inspect_form_body_bytes"), { max: 1048576, step: 1024 }),
+      "0 leaves bodies alone. Above 0, that much of each form body is held back and checked before it reaches the backend.",
+    ),
+    field(
+      "Extra files to protect",
+      linesInput(lfi.extra_targets, set("extra_targets"), { placeholder: "/srv/app/config/secrets.yml", class: "input mono" }),
+      "One path per line, absolute or relative to a root. They join the built-in list of system files.",
+    ),
   );
 }
 
@@ -468,10 +518,12 @@ export async function render(root, [name]) {
     clear(body).append(
       listsSection(waf, form.touch),
       geoSection(waf, sets, form.touch),
+      asnSection(waf, sets, form.touch),
       maliciousSection(waf, sets, form.touch),
       botsSection(waf, form.touch),
       ja4Section(waf, form.touch, shared),
       pathsSection(waf, form.touch),
+      lfiSection(view, form.touch),
       rateSection(waf, form.touch),
       errorPagesSection(view, form.touch, pendingTemplates),
     );

@@ -60,6 +60,7 @@ pub struct MetricsSources {
     pub bans: Option<BanBackend>,
     pub certs: Option<Arc<CertRegistry>>,
     pub cluster: Option<ClusterManager>,
+    pub under_attack: Option<crate::under_attack::UnderAttack>,
 }
 
 pub struct MetricsServer {
@@ -258,7 +259,37 @@ pub(crate) fn render(sources: &MetricsSources, config: &DitchConfig) -> String {
     if let Some(cluster) = &sources.cluster {
         render_cluster(&mut out, config, cluster);
     }
+    if let Some(under_attack) = &sources.under_attack {
+        render_under_attack(&mut out, config, under_attack);
+    }
     out.finish()
+}
+
+/// One series per configured domain and source, so the label set stays bounded.
+fn render_under_attack(
+    out: &mut Exposition,
+    config: &DitchConfig,
+    under_attack: &crate::under_attack::UnderAttack,
+) {
+    use crate::under_attack::Source;
+    let active = under_attack.active();
+    out.header(
+        "ditchddos_under_attack",
+        "gauge",
+        "1 while Under Attack mode is on for the domain, by what turned it on.",
+    );
+    for domain in &config.domains {
+        let current = active
+            .get(&domain.domain)
+            .map(|activation| activation.source);
+        for source in [Source::Manual, Source::Auto] {
+            out.sample(
+                "ditchddos_under_attack",
+                &[("domain", &domain.domain), ("source", source.as_str())],
+                i64::from(current == Some(source)),
+            );
+        }
+    }
 }
 
 fn render_certificates(out: &mut Exposition, config: &DitchConfig, certs: &CertRegistry) {
@@ -508,6 +539,7 @@ mod tests {
             bans: Some(BanBackend::Memory(table)),
             certs: None,
             cluster: None,
+            under_attack: None,
         };
 
         let text = render(&sources, &engine.snapshot());

@@ -9,6 +9,7 @@ use crate::config::{ConfigEngine, DitchConfig, MonitorVerifyMode, XdpConfig};
 use crate::ipset::{
     IpSetCategory, IpSetManager, IpSetSnapshot, asn_set_name, read_networks_with, strip_cidr_suffix,
 };
+use crate::under_attack::UnderAttack;
 use crate::xdp::CIDR_SET_MANAGED;
 use ip_network::IpNetwork;
 use std::cmp::Ordering;
@@ -57,6 +58,7 @@ pub struct XdpManager {
     engine: ConfigEngine,
     ip_sets: IpSetManager,
     manual: ManualBans,
+    under_attack: UnderAttack,
     synced: Mutex<Option<Wanted>>,
     /// The list generation whose removals were last applied to the ban map.
     stored_generation: Mutex<Option<u64>>,
@@ -77,9 +79,17 @@ impl XdpManager {
             engine,
             ip_sets,
             manual,
+            under_attack: UnderAttack::in_memory(),
             synced: Mutex::new(None),
             stored_generation: Mutex::new(None),
         }
+    }
+
+    /// While any domain on the node is under attack, `xdp.under_attack.limits` tightens the limits.
+    #[must_use]
+    pub fn with_under_attack(mut self, under_attack: UnderAttack) -> Self {
+        self.under_attack = under_attack;
+        self
     }
 
     /// Returns after the first sync, so that a node filters before it serves.
@@ -88,6 +98,7 @@ impl XdpManager {
         let mut config_changes = manager.engine.subscribe();
         let mut set_changes = manager.ip_sets.subscribe();
         let mut manual_changes = manager.manual.subscribe();
+        let mut attack_changes = manager.under_attack.subscribe();
 
         let first = Arc::clone(&manager);
         tokio::task::spawn_blocking(move || first.sync_and_log())
@@ -103,6 +114,7 @@ impl XdpManager {
                     changed = config_changes.changed() => changed,
                     changed = set_changes.changed() => changed,
                     changed = manual_changes.changed() => changed,
+                    changed = attack_changes.changed() => changed,
                     _ = ticks.tick() => Ok(()),
                 };
                 if changed.is_err() {
@@ -182,7 +194,14 @@ impl XdpManager {
     /// Rewrites only what differs, so a CLI change is undone at the next check only where the
     /// configuration decides that field.
     pub fn sync_limits(&self) -> Result<(), XdpError> {
-        let Some(limits) = self.engine.load().xdp.effective_limits() else {
+        let config = self.engine.load();
+        let mut limits = config.xdp.effective_limits();
+        if self.under_attack.node_active()
+            && let Some(tighter) = &config.xdp.under_attack.limits
+        {
+            limits = Some(tighter.apply(&limits.unwrap_or_default()));
+        }
+        let Some(limits) = limits else {
             return Ok(());
         };
         let values = XdpLimitValues::from_config(&limits, ephemeral_port_floor());

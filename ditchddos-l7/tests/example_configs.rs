@@ -71,6 +71,8 @@ fn every_example_configuration_passes_the_checks_of_its_role() {
         ("panel.json", OperatingMode::PanelOnly),
         ("worker.json", OperatingMode::WafOnly),
         ("behind-load-balancer.json", OperatingMode::All),
+        ("feeds.json", OperatingMode::All),
+        ("cache-rules.json", OperatingMode::All),
     ] {
         let config = ConfigEngine::read_file(&example(name)).expect(name);
         let role = config.role.expect("every example names its role");
@@ -100,4 +102,29 @@ fn the_cluster_examples_fit_together() {
         worker.domains.is_empty(),
         "workers get domains from the panel"
     );
+}
+
+#[test]
+fn legacy_cache_translation_round_trips_existing_example_configurations() {
+    for name in [
+        "single-node.json",
+        "panel.json",
+        "behind-load-balancer.json",
+    ] {
+        let config = ConfigEngine::read_file(&example(name)).expect(name);
+        let serialized = serde_json::to_string_pretty(&config).expect("serialize");
+        let reparsed: ditchddos_l7::config::DitchConfig =
+            serde_json::from_str(&serialized).expect("reparse");
+        assert_eq!(config, reparsed, "{name} round-trip");
+        for domain in &config.domains {
+            assert!(domain.optimization.cache.rules.is_none());
+            let rules = domain.optimization.cache_rules();
+            assert_eq!(rules.len(), 1);
+            assert_eq!(rules[0].id, ditchddos_l7::config::LEGACY_RULE_ID);
+            assert_eq!(
+                rules[0].when.extensions,
+                domain.optimization.cached_extensions
+            );
+        }
+    }
 }

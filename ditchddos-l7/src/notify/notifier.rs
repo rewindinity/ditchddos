@@ -8,6 +8,7 @@ use super::{NodeReport, NodeWatch, unix_now};
 use crate::cluster::{ClusterManager, NodeStatus};
 use crate::config::{ConfigEngine, DiscordWebhookConfig, DitchConfig, NotificationEvent};
 use crate::tls::{AcmeManager, CertRegistry};
+use crate::under_attack::{OpenIncident, Scope, Source, UnderAttack};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt::Write as _;
@@ -93,6 +94,25 @@ struct Book {
     renewal_failures: HashMap<(String, String), u64>,
     expiry_warnings: HashMap<(String, String), u64>,
     feeds: HashMap<(String, String), FeedSeen>,
+    under_attack: BTreeMap<String, AttackSeen>,
+    under_attack_history: VecDeque<UnderAttackEvent>,
+}
+
+/// One switch of a domain as the whole cluster saw it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UnderAttackEvent {
+    pub domain: String,
+    pub on: bool,
+    pub at: u64,
+    pub source: Source,
+    pub incident: Option<String>,
+    pub nodes: Vec<String>,
+}
+
+struct AttackSeen {
+    nodes: BTreeSet<String>,
+    source: Source,
+    incident: Option<String>,
 }
 
 #[derive(Default)]
@@ -113,6 +133,7 @@ struct Inner {
     local: Option<LocalSource>,
     discord: Discord,
     book: Mutex<Book>,
+    under_attack: Mutex<Option<UnderAttack>>,
 }
 
 /// Runs in the panel process only, so webhook URLs never leave the panel node.
@@ -150,8 +171,16 @@ impl Notifier {
                 local,
                 discord,
                 book: Mutex::default(),
+                under_attack: Mutex::new(None),
             }),
         }
+    }
+
+    /// The panel's Under Attack switches, which `cluster_wide` domains follow on every node.
+    #[must_use]
+    pub fn with_under_attack(self, under_attack: UnderAttack) -> Self {
+        *self.inner.under_attack.lock().expect("under attack lock") = Some(under_attack);
+        self
     }
 
     #[must_use]
@@ -186,6 +215,15 @@ impl Notifier {
             .map(|tracked| tracked.view.clone())
             .chain(book.history.iter().rev().cloned())
             .collect()
+    }
+
+    /// Newest first.
+    #[must_use]
+    pub fn under_attack_history(&self) -> Vec<UnderAttackEvent> {
+        let Ok(book) = self.inner.book.lock() else {
+            return Vec::new();
+        };
+        book.under_attack_history.iter().rev().cloned().collect()
     }
 
     pub async fn send_test(&self, name: Option<&str>) -> Vec<TestDelivery> {
@@ -236,6 +274,48 @@ impl Notifier {
         }
         let statuses = self.inner.manager.statuses();
         self.observe(&config, &reports, &statuses, now);
+        self.follow_cluster_incidents(config, now).await;
+    }
+
+    async fn follow_cluster_incidents(&self, config: Arc<DitchConfig>, now: u64) {
+        let Some(under_attack) = self
+            .inner
+            .under_attack
+            .lock()
+            .expect("under attack lock")
+            .clone()
+        else {
+            return;
+        };
+        let open: Vec<OpenIncident> = self
+            .incidents()
+            .into_iter()
+            .filter(|incident| incident.ended_at.is_none())
+            .map(|incident| OpenIncident {
+                domain: match incident.kind {
+                    IncidentKind::L7 => incident.domain,
+                    IncidentKind::L3 => None,
+                },
+                id: format!("cluster-{}", incident.id),
+            })
+            .collect();
+        let changed = tokio::task::spawn_blocking(move || {
+            let before = under_attack.entries(Scope::Shared);
+            let observed = under_attack.observe(Scope::Shared, &config, &open, now, |settings| {
+                settings.cluster_wide
+            });
+            under_attack.refresh(&config, now);
+            observed.map(|()| under_attack.entries(Scope::Shared) != before)
+        })
+        .await;
+        match changed {
+            Ok(Ok(true)) => self.inner.manager.request_sync(),
+            Ok(Ok(false)) => {}
+            Ok(Err(err)) => {
+                tracing::warn!(%err, "Cannot save cluster-wide Under Attack activations")
+            }
+            Err(err) => tracing::warn!(%err, "The cluster-wide Under Attack task failed"),
+        }
     }
 
     fn observe(
@@ -254,6 +334,7 @@ impl Notifier {
         outgoing.extend(book.node_alerts(config, reports, statuses, now));
         outgoing.extend(book.certificate_alerts(reports, now));
         outgoing.extend(book.feed_alerts(reports));
+        outgoing.extend(book.under_attack_alerts(reports, now));
         drop(book);
 
         for out in outgoing {
@@ -897,6 +978,114 @@ impl Book {
         outgoing
     }
 
+    /// Once per domain for the whole cluster: on when the first node reports it, off when the last
+    /// one stops. A node that did not answer keeps its last word.
+    fn under_attack_alerts(
+        &mut self,
+        reports: &[(String, Result<NodeReport, String>)],
+        now: u64,
+    ) -> Vec<Outgoing> {
+        let answered: BTreeSet<&String> = reports
+            .iter()
+            .filter(|(_, report)| report.is_ok())
+            .map(|(node, _)| node)
+            .collect();
+        let mut now_active: BTreeMap<String, AttackSeen> = BTreeMap::new();
+        for (domain, seen) in &self.under_attack {
+            for node in seen.nodes.iter().filter(|node| !answered.contains(node)) {
+                now_active
+                    .entry(domain.clone())
+                    .or_insert_with(|| AttackSeen {
+                        nodes: BTreeSet::new(),
+                        source: seen.source,
+                        incident: seen.incident.clone(),
+                    })
+                    .nodes
+                    .insert(node.clone());
+            }
+        }
+        for (node, report) in reports {
+            let Ok(report) = report else {
+                continue;
+            };
+            for active in &report.under_attack {
+                now_active
+                    .entry(active.domain.clone())
+                    .or_insert_with(|| AttackSeen {
+                        nodes: BTreeSet::new(),
+                        source: active.source,
+                        incident: active.incident.clone(),
+                    })
+                    .nodes
+                    .insert(node.clone());
+            }
+        }
+
+        let mut outgoing = Vec::new();
+        let message = |event, domain: &str, title: String, description: String, color| Outgoing {
+            event,
+            domain: Some(domain.to_owned()),
+            message: Message {
+                title,
+                description,
+                color,
+                ..Message::default()
+            },
+        };
+        let mut record = |domain: &str, on, seen: &AttackSeen| {
+            if self.under_attack_history.len() >= HISTORY_KEPT {
+                self.under_attack_history.pop_front();
+            }
+            self.under_attack_history.push_back(UnderAttackEvent {
+                domain: domain.to_owned(),
+                on,
+                at: now,
+                source: seen.source,
+                incident: seen.incident.clone(),
+                nodes: seen.nodes.iter().cloned().collect(),
+            });
+        };
+        for (domain, seen) in &now_active {
+            if self.under_attack.contains_key(domain) {
+                continue;
+            }
+            record(domain, true, seen);
+            let name = escape_markdown(domain, 200);
+            let trigger = match (seen.source, &seen.incident) {
+                (Source::Manual, _) => "switched on by hand".to_string(),
+                (Source::Auto, Some(incident)) => {
+                    format!("switched on by incident {}", escape_markdown(incident, 80))
+                }
+                (Source::Auto, None) => "switched on automatically".to_string(),
+            };
+            outgoing.push(message(
+                NotificationEvent::UnderAttackOn,
+                domain,
+                format!("Under Attack mode on: {name}"),
+                format!(
+                    "**{name}** challenges every visitor without a clearance, {trigger}, on {}.",
+                    nodes_line(&seen.nodes.iter().cloned().collect::<Vec<_>>())
+                ),
+                COLOR_WARNING,
+            ));
+        }
+        for (domain, seen) in &self.under_attack {
+            if !now_active.contains_key(domain) {
+                record(domain, false, seen);
+                let name = escape_markdown(domain, 200);
+                outgoing.push(message(
+                    NotificationEvent::UnderAttackOff,
+                    domain,
+                    format!("Under Attack mode off: {name}"),
+                    format!("**{name}** is back to its usual protection on every node."),
+                    COLOR_RESOLVED,
+                ));
+            }
+        }
+        self.under_attack = now_active;
+        outgoing
+    }
+
     fn certificate_alerts(
         &mut self,
         reports: &[(String, Result<NodeReport, String>)],
@@ -1086,6 +1275,7 @@ mod tests {
                 certificates: Vec::new(),
                 custom_certificates: Vec::new(),
                 feeds: Vec::new(),
+                under_attack: Vec::new(),
             }),
         )
     }
@@ -1208,6 +1398,68 @@ mod tests {
         assert_eq!(book.node_alerts(&config, &up, &[], 1010).len(), 1);
         assert!(book.node_alerts(&config, &up, &[], 1015).is_empty());
         drop(notifier);
+    }
+
+    #[test]
+    fn under_attack_is_announced_once_for_the_cluster() {
+        use crate::notify::UnderAttackReport;
+        let mut book = Book::default();
+        let attacked = |node: &str, domains: &[&str]| {
+            let mut reported = report(node, Vec::new());
+            if let Ok(report) = &mut reported.1 {
+                report.under_attack = domains
+                    .iter()
+                    .map(|domain| UnderAttackReport {
+                        domain: (*domain).to_string(),
+                        source: Source::Auto,
+                        since: 1,
+                        incident: Some("1-1".to_string()),
+                    })
+                    .collect();
+            }
+            reported
+        };
+        let events = |outgoing: Vec<Outgoing>| -> Vec<(NotificationEvent, Option<String>)> {
+            outgoing
+                .into_iter()
+                .map(|out| (out.event, out.domain))
+                .collect()
+        };
+        let on = (
+            NotificationEvent::UnderAttackOn,
+            Some("shop.example".to_string()),
+        );
+        let off = (
+            NotificationEvent::UnderAttackOff,
+            Some("shop.example".to_string()),
+        );
+
+        let both = [
+            attacked("a", &["shop.example"]),
+            attacked("b", &["shop.example"]),
+        ];
+        assert_eq!(events(book.under_attack_alerts(&both, 10)), [on]);
+        assert!(book.under_attack_alerts(&both, 15).is_empty());
+
+        let one = [attacked("a", &[]), attacked("b", &["shop.example"])];
+        assert!(book.under_attack_alerts(&one, 20).is_empty());
+        let silent = [
+            attacked("a", &[]),
+            ("b".to_string(), Err("down".to_string())),
+        ];
+        assert!(
+            book.under_attack_alerts(&silent, 25).is_empty(),
+            "an unreachable node keeps its last word"
+        );
+        let none = [attacked("a", &[]), attacked("b", &[])];
+        assert_eq!(events(book.under_attack_alerts(&none, 30)), [off]);
+
+        let history: Vec<(bool, u64)> = book
+            .under_attack_history
+            .iter()
+            .map(|event| (event.on, event.at))
+            .collect();
+        assert_eq!(history, [(true, 10), (false, 30)]);
     }
 
     #[test]

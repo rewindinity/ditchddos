@@ -24,6 +24,7 @@ pub mod setup;
 pub mod static_host;
 pub mod telemetry;
 pub mod tls;
+pub mod under_attack;
 pub mod uptime;
 pub mod waf;
 pub mod xdp;
@@ -50,7 +51,8 @@ pub use ipset::{
 pub use layout::{DirectoryLayout, LayoutError};
 pub use metrics::{MetricsError, MetricsServer, MetricsSources};
 pub use optimization::{
-    CacheKey, CacheVariant, CachedResponse, ResponseCache, X_CACHE, client_accepts_gzip,
+    CACHE_TAG, CacheKey, CacheTestRequest, CacheTestResult, CacheVariant, CachedResponse,
+    PurgeRequest, ResponseCache, X_CACHE, client_accepts_gzip, evaluate_request_for_test,
     is_compressible_content_type,
 };
 pub use panel::{LocalNode, PanelContext, PanelError, PanelServer};
@@ -91,6 +93,9 @@ pub enum BootstrapError {
 
     #[error(transparent)]
     ManualBans(#[from] bans::ManualBanError),
+
+    #[error(transparent)]
+    UnderAttack(#[from] under_attack::UnderAttackError),
 }
 
 #[derive(Debug, Clone)]
@@ -103,6 +108,7 @@ pub struct RuntimeContext {
     pub error_pages: ErrorPages,
     pub bans: BanBackend,
     pub manual_bans: bans::ManualBans,
+    pub under_attack: under_attack::UnderAttack,
     /// The panel's ACME certificate, kept apart from those of protected domains.
     pub panel_certs: Arc<tls::CertRegistry>,
     /// Written to XDP before the QUIC listener issues its first connection ID.
@@ -149,6 +155,11 @@ impl RuntimeContext {
 
         let ip_sets = IpSetManager::load_from_layout(&layout).await?;
         let manual_bans = bans::ManualBans::load(layout.bans_file())?;
+        let under_attack = under_attack::UnderAttack::load(
+            layout.under_attack_file(),
+            layout.under_attack_local_file(),
+        )?;
+        under_attack.refresh(&config_engine.snapshot(), challenge::unix_now());
 
         let quic_cids = xdp::quic::QuicCidKeys::new(maps.clone());
         let feeds = feeds::Feeds::new(
@@ -166,9 +177,11 @@ impl RuntimeContext {
                     ip_sets.clone(),
                     manual_bans.clone(),
                 )
+                .with_under_attack(under_attack.clone())
                 .start()
                 .await?;
                 xdp::SynProxyController::new(Arc::clone(&maps), config_engine.clone(), mode)
+                    .with_under_attack(under_attack.clone())
                     .start();
                 xdp::spawn_offload(Arc::clone(&maps), config_engine.clone(), ip_sets.clone());
                 BanBackend::Xdp(maps)
@@ -195,6 +208,7 @@ impl RuntimeContext {
             error_pages,
             bans,
             manual_bans,
+            under_attack,
             panel_certs: Arc::default(),
             quic_cids,
             feeds,

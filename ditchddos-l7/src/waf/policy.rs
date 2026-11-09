@@ -37,6 +37,18 @@ pub enum WafConfigError {
 
     #[error("domain `{domain}`: asn_rules key `{key}` is neither `AS<n>` nor `group:<name>`")]
     InvalidAsnRule { domain: String, key: String },
+
+    #[error("domain `{domain}`: {message}")]
+    UnderAttack { domain: String, message: String },
+
+    #[error(
+        "domain `{domain}`: path_filter.lfi.inspect_form_body_bytes is {bytes}, above the {max} byte maximum"
+    )]
+    LfiBodyTooLarge {
+        domain: String,
+        bytes: u64,
+        max: u64,
+    },
 }
 
 pub(super) struct IpList(IpNetworkTable<()>);
@@ -60,6 +72,7 @@ pub struct DomainPolicy {
     pub(super) anti_bot: AntiBotPolicy,
     pub(super) path: PathPolicy,
     pub(super) rate_limit: RateLimitPolicy,
+    pub(super) under_attack: super::under_attack::UnderAttackGate,
 }
 
 impl DomainPolicy {
@@ -83,6 +96,11 @@ impl DomainPolicy {
             anti_bot: AntiBotPolicy::compile(&domain.waf, shared_fingerprints),
             path: PathPolicy::compile(domain, &mut errors),
             rate_limit: RateLimitPolicy::compile(domain, &mut errors),
+            under_attack: super::under_attack::UnderAttackGate::compile(
+                domain,
+                config,
+                &mut errors,
+            ),
         };
         (policy, errors)
     }

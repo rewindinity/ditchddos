@@ -51,6 +51,8 @@ pub enum LayoutError {
 }
 
 pub const BANS_FILE: &str = "bans.json";
+pub const UNDER_ATTACK_FILE: &str = "under_attack.json";
+pub const UNDER_ATTACK_LOCAL_FILE: &str = "under_attack-local.json";
 
 #[cfg(unix)]
 static BASE_OWNER: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
@@ -308,6 +310,16 @@ impl DirectoryLayout {
     #[must_use]
     pub fn bans_file(&self) -> PathBuf {
         self.state_dir.join(BANS_FILE)
+    }
+
+    #[must_use]
+    pub fn under_attack_file(&self) -> PathBuf {
+        self.state_dir.join(UNDER_ATTACK_FILE)
+    }
+
+    #[must_use]
+    pub fn under_attack_local_file(&self) -> PathBuf {
+        self.state_dir.join(UNDER_ATTACK_LOCAL_FILE)
     }
 
     /// The `0700` state directory is what keeps it to the account running DitchDDoS.

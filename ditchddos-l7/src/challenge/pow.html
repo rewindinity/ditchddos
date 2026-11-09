@@ -12,6 +12,7 @@
         @keyframes spin { to { transform: rotate(360deg); } }
         h1 { font-size: 1.25rem; margin: 0 0 1rem; }
         p { color: #94a3b8; font-size: 0.95rem; line-height: 1.5; margin: 0; }
+        p.notice { color: #fbbf24; margin-top: 1rem; }
     </style>
 </head>
 <body>
@@ -19,6 +20,7 @@
         <div class="spinner"></div>
         <h1>Checking your browser</h1>
         <p>This only takes a moment and needs no action from you.</p>
+        {{notice}}
         <noscript><p>Please enable JavaScript to continue.</p></noscript>
     </div>
     <form id="pow" method="post" action="{{verify_path}}" data-zeros="{{zeros}}">

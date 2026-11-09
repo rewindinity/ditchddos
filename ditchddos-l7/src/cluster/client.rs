@@ -289,9 +289,15 @@ impl ClusterClient {
         &self,
         node: &NodeAddress,
         domain: &str,
+        target: &crate::optimization::PurgeRequest,
     ) -> Result<(), ClusterError> {
         let path = format!("cache/{domain}");
-        self.request(node, Method::DELETE, &path, Bytes::new(), QUERY_TIMEOUT)
+        let body = if target.is_empty() {
+            Bytes::new()
+        } else {
+            Bytes::from(serde_json::to_vec(target).unwrap_or_default())
+        };
+        self.request(node, Method::DELETE, &path, body, QUERY_TIMEOUT)
             .await
             .map(drop)
     }

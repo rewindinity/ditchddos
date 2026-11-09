@@ -1,9 +1,11 @@
+pub mod cache;
 mod db_watch;
 pub mod edge;
 pub mod feeds;
 pub mod model;
 pub mod notify;
 pub mod postgres;
+pub mod under_attack;
 pub mod xdp;
 
 use arc_swap::{ArcSwap, Guard};
@@ -17,12 +19,14 @@ use thiserror::Error;
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
+pub use cache::*;
 pub use db_watch::spawn_database_watch;
 pub use edge::*;
 pub use feeds::*;
 pub use model::*;
 pub use notify::*;
 pub use postgres::{PostgresConfigError, PostgresConfigStore};
+pub use under_attack::*;
 pub use xdp::{
     DEFAULT_AMP_PORTS, SynProxyConfig, SynProxyMode, XdpLimitsConfig, XdpLimitsOverride,
     XdpQuicConfig, effective_limits, validate_limits, validate_quic, validate_synproxy,

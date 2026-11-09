@@ -9,11 +9,14 @@ import {
   confirmDialog,
   empty,
   failure,
+  field,
   header,
   input,
   notice,
+  numberInput,
   section,
   segmented,
+  select,
   statusDot,
   table,
   toast,
@@ -146,6 +149,189 @@ function setsTable(xdp) {
   );
 }
 
+function synProxySection() {
+  const body = el("div");
+  const nodesBox = el("div");
+  let current = null;
+
+  function drawNodes(xdp) {
+    const rows = (xdp?.nodes ?? []).filter((n) => n.status?.synproxy || n.status?.missing_maps?.length);
+    if (rows.length === 0) {
+      nodesBox.replaceChildren(empty("No SYN proxy telemetry yet", "Attach ditchddos-xdp to an interface to see SYN proxy status."));
+      return;
+    }
+    nodesBox.replaceChildren(
+      table(
+        [
+          { title: "Node", cell: (n) => el("strong", n.node) },
+          {
+            title: "Active state",
+            cell: (n) => {
+              const sp = n.status?.synproxy;
+              if (!sp) return statusDot("warn", `Missing maps: ${(n.status?.missing_maps ?? []).join(", ")}`);
+              return sp.active
+                ? statusDot("good", `Active (${sp.mode})`)
+                : statusDot("idle", `Standby (${sp.mode})`);
+            },
+          },
+          {
+            title: "Kernel support",
+            cell: (n) => {
+              const sp = n.status?.synproxy;
+              if (!sp) return "Unknown";
+              return sp.kernel_support
+                ? statusDot("good", "Full SYN proxy (6.9+ & TC attached)")
+                : statusDot("warn", "Budget-only fallback");
+            },
+          },
+          { title: "Validated sources", cell: (n) => count(n.status?.synproxy?.validated_sources ?? 0) },
+          { title: "SYN-ACKs sent", cell: (n) => compact(n.status?.synproxy?.synacks_sent ?? 0) },
+          { title: "Budget drops", cell: (n) => compact(n.status?.synproxy?.budget_drops ?? 0) },
+          { title: "Protected ports", mono: true, cell: (n) => (n.status?.synproxy?.ports ?? []).join(", ") || "None" },
+        ],
+        rows,
+        { rowKey: (n) => n.node },
+      ),
+    );
+  }
+
+  function drawForm(xdp) {
+    const draft = structuredClone(xdp?.synproxy ?? {
+      mode: "auto",
+      auto_above_pps: 5000,
+      auto_after_secs: 3,
+      auto_off_after_secs: 60,
+      synack_max_pps: 100000,
+      synack_burst: 200000,
+      validated_ttl_secs: 3600,
+    });
+    const set = (key) => (val) => { draft[key] = val; };
+    body.replaceChildren(
+      el(
+        "div.field-grid",
+        field("Mode", select(draft.mode ?? "auto", [
+          ["off", "Off"],
+          ["auto", "Automatic (activates on SYN flood or Under Attack)"],
+          ["on", "Always on"],
+        ], set("mode"))),
+        field("Auto activate above (SYNs/s)", numberInput(draft.auto_above_pps, set("auto_above_pps"))),
+        field("Sustained for (seconds)", numberInput(draft.auto_after_secs, set("auto_after_secs"), { min: 1 })),
+        field("Turn off after calm (seconds)", numberInput(draft.auto_off_after_secs, set("auto_off_after_secs"), { min: 1 })),
+        field("SYN-ACK budget (per second)", numberInput(draft.synack_max_pps, set("synack_max_pps"))),
+        field("SYN-ACK burst", numberInput(draft.synack_burst, set("synack_burst"))),
+        field("Validated source TTL (seconds)", numberInput(draft.validated_ttl_secs, set("validated_ttl_secs"), { min: 60 })),
+      ),
+      button("Save SYN proxy settings", async () => {
+        const saved = await api.updateSynProxy(draft);
+        toast("Saved SYN proxy settings");
+        update(saved, true);
+      }, { kind: "primary", name: "bx-save" }),
+      el("h3.subhead", "Nodes"),
+      nodesBox,
+    );
+  }
+
+  function update(xdp, forceRedraw = false) {
+    const first = current === null;
+    current = xdp;
+    if (first || forceRedraw) drawForm(xdp);
+    drawNodes(xdp);
+  }
+
+  return {
+    node: section(
+      "SYN proxy",
+      "Answers SYNs with syncookies in XDP, completes handshakes at TC ingress via bpf_sk_assign_tcp_reqsk, lets validated sources bypass cookies, and caps outbound SYN-ACKs.",
+      body,
+    ),
+    update,
+  };
+}
+
+function quicSection() {
+  const body = el("div");
+  const nodesBox = el("div");
+  let current = null;
+
+  function drawNodes(xdp) {
+    const rows = (xdp?.nodes ?? []).filter((n) => n.status?.quic);
+    if (rows.length === 0) {
+      nodesBox.replaceChildren(empty("No QUIC XDP telemetry yet"));
+      return;
+    }
+    nodesBox.replaceChildren(
+      table(
+        [
+          { title: "Node", cell: (n) => el("strong", n.node) },
+          {
+            title: "State",
+            cell: (n) => {
+              const q = n.status.quic;
+              if (!q.enabled) return statusDot("idle", "Disabled");
+              return q.keyed ? statusDot("good", "Validating CIDs") : statusDot("warn", "Waiting for CID key");
+            },
+          },
+          { title: "Ports", mono: true, cell: (n) => (n.status.quic.ports ?? []).join(", ") || "None" },
+          { title: "Initial rate", cell: (n) => `${count(n.status.quic.initial_pps)}/s (burst ${count(n.status.quic.initial_burst)})` },
+          { title: "Unknown-version rate", cell: (n) => `${count(n.status.quic.unknown_version_pps)}/s (burst ${count(n.status.quic.unknown_version_burst)})` },
+          {
+            title: "Key age",
+            cell: (n) => (n.status.quic.key_age_secs !== null && n.status.quic.key_age_secs !== undefined
+              ? duration(n.status.quic.key_age_secs)
+              : "Not keyed"),
+          },
+        ],
+        rows,
+        { rowKey: (n) => n.node },
+      ),
+    );
+  }
+
+  function drawForm(xdp) {
+    const draft = structuredClone(xdp?.quic ?? {
+      enabled: true,
+      initial_pps: 100,
+      initial_burst: 200,
+      unknown_version_pps: 10,
+      unknown_version_burst: 20,
+    });
+    const set = (key) => (val) => { draft[key] = val; };
+    body.replaceChildren(
+      toggle(Boolean(draft.enabled), set("enabled"), "Validate QUIC packets in XDP"),
+      el(
+        "div.field-grid",
+        field("Initial rate per source (packets/s)", numberInput(draft.initial_pps, set("initial_pps"))),
+        field("Initial burst", numberInput(draft.initial_burst, set("initial_burst"))),
+        field("Unknown-version rate (packets/s)", numberInput(draft.unknown_version_pps, set("unknown_version_pps"))),
+        field("Unknown-version burst", numberInput(draft.unknown_version_burst, set("unknown_version_burst"))),
+      ),
+      button("Save QUIC validation settings", async () => {
+        const saved = await api.updateQuicXdp(draft);
+        toast("Saved QUIC validation settings");
+        update(saved, true);
+      }, { kind: "primary", name: "bx-save" }),
+      el("h3.subhead", "Nodes"),
+      nodesBox,
+    );
+  }
+
+  function update(xdp, forceRedraw = false) {
+    const first = current === null;
+    current = xdp;
+    if (first || forceRedraw) drawForm(xdp);
+    drawNodes(xdp);
+  }
+
+  return {
+    node: section(
+      "QUIC validation",
+      "Checks short-header and Handshake connection IDs against the rotating SipHash-2-4 key in XDP, drops UDP garbage on QUIC ports, and meters Initial packets per source.",
+      body,
+    ),
+    update,
+  };
+}
+
 export async function render(root) {
   let filter = "";
   let nodes = [];
@@ -163,6 +349,8 @@ export async function render(root) {
   const dropsBreakdown = el("div");
   const sets = el("div");
   const limits = limitsSection();
+  const synProxy = synProxySection();
+  const quic = quicSection();
 
   const manualByTarget = () => new Map(manual.bans.map((ban) => [ban.target, ban]));
 
@@ -349,6 +537,8 @@ export async function render(root) {
       xdp = await api.xdp();
       if (stale) return;
       limits.update(xdp);
+      synProxy.update(xdp);
+      quic.update(xdp);
       sets.replaceChildren(setsTable(xdp));
     } catch (err) {
       if (!stale) limits.fail(err);
@@ -406,6 +596,8 @@ export async function render(root) {
 
   root.append(
     limits.node,
+    synProxy.node,
+    quic.node,
     section("Sets at L3", "What the last sync loaded on each node, and why any prefixes stayed out.", sets),
     section(
       "Manual bans",

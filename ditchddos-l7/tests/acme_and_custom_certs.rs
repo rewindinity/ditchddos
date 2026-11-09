@@ -1745,6 +1745,7 @@ async fn a_panel_only_node_orders_the_panel_certificate_through_a_temporary_resp
             acme: Some(Arc::clone(&manager)),
         },
         feeds: None,
+        under_attack: Default::default(),
     })
     .await
     .expect("panel");

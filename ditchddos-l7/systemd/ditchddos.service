@@ -19,6 +19,7 @@ AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_BPF
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_BPF
 NoNewPrivileges=yes
 ProtectSystem=strict
+CacheDirectory=ditchddos
 ReadWritePaths=@CONFDIR@ -/sys/fs/bpf/ditchddos
 ProtectHome=read-only
 PrivateTmp=yes

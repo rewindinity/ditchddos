@@ -31,10 +31,12 @@ pub enum NotificationEvent {
     FeedUpdateFailed,
     /// The shrink guard kept the previous list.
     FeedHeld,
+    UnderAttackOn,
+    UnderAttackOff,
 }
 
 impl NotificationEvent {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 11] = [
         Self::AttackL7,
         Self::AttackL3,
         Self::CertRenewalFailed,
@@ -44,6 +46,8 @@ impl NotificationEvent {
         Self::TelemetryDown,
         Self::FeedUpdateFailed,
         Self::FeedHeld,
+        Self::UnderAttackOn,
+        Self::UnderAttackOff,
     ];
 
     /// Events of a domain honour a webhook's `domains` filter; the rest concern a whole node.
@@ -51,7 +55,11 @@ impl NotificationEvent {
     pub const fn is_per_domain(self) -> bool {
         matches!(
             self,
-            Self::AttackL7 | Self::CertRenewalFailed | Self::CertExpiring
+            Self::AttackL7
+                | Self::CertRenewalFailed
+                | Self::CertExpiring
+                | Self::UnderAttackOn
+                | Self::UnderAttackOff
         )
     }
 }

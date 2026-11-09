@@ -1,5 +1,8 @@
+use crate::cluster::ClusterManager;
+use crate::config::ConfigEngine;
 use crate::feeds::{Feeds, RunSummary};
 use crate::tls::{AcmeManager, RenewalStatus};
+use crate::under_attack::{ALL_DOMAINS, DomainStatus, Scope, Switch, UnderAttack};
 use serde::{Deserialize, Serialize};
 use std::io;
 use std::os::unix::fs::PermissionsExt;
@@ -30,6 +33,15 @@ pub enum ControlRequest {
         #[serde(default)]
         name: Option<String>,
     },
+    /// Reports the mode without `switch`; changes it for `domain`, or every domain without one.
+    UnderAttack {
+        #[serde(default)]
+        domain: Option<String>,
+        #[serde(default)]
+        switch: Option<Switch>,
+        #[serde(default)]
+        for_secs: Option<u64>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,6 +49,7 @@ pub enum ControlRequest {
 pub enum ControlReply {
     Renewed { status: RenewalStatus },
     FeedsUpdated { runs: Vec<RunSummary> },
+    UnderAttack { domains: Vec<DomainStatus> },
     Failed { error: String },
 }
 
@@ -45,6 +58,16 @@ pub enum ControlReply {
 pub struct ControlTargets {
     pub acme: Option<Arc<AcmeManager>>,
     pub feeds: Option<Feeds>,
+    pub under_attack: Option<ControlUnderAttack>,
+}
+
+/// A node that runs the panel changes the switches it pushes to every worker; a worker changes only
+/// its own.
+#[derive(Clone)]
+pub struct ControlUnderAttack {
+    pub state: UnderAttack,
+    pub engine: ConfigEngine,
+    pub manager: Option<ClusterManager>,
 }
 
 #[derive(Debug, Error)]
@@ -91,6 +114,7 @@ impl ControlServer {
             ControlTargets {
                 acme: Some(acme),
                 feeds: None,
+                under_attack: None,
             },
         )
         .await
@@ -174,6 +198,16 @@ async fn serve(stream: UnixStream, targets: &ControlTargets) -> io::Result<()> {
                 error: "this node runs no feeds".to_string(),
             },
         },
+        Ok(ControlRequest::UnderAttack {
+            domain,
+            switch,
+            for_secs,
+        }) => match &targets.under_attack {
+            Some(control) => under_attack(control, domain, switch, for_secs).await,
+            None => ControlReply::Failed {
+                error: "this node serves no domains".to_string(),
+            },
+        },
         Err(err) => ControlReply::Failed {
             error: format!("unreadable request: {err}"),
         },
@@ -182,6 +216,62 @@ async fn serve(stream: UnixStream, targets: &ControlTargets) -> io::Result<()> {
     bytes.push(b'\n');
     write.write_all(&bytes).await?;
     write.shutdown().await
+}
+
+async fn under_attack(
+    control: &ControlUnderAttack,
+    domain: Option<String>,
+    switch: Option<Switch>,
+    for_secs: Option<u64>,
+) -> ControlReply {
+    let config = control.engine.snapshot();
+    let failed = |error: String| ControlReply::Failed { error };
+    let target = match &domain {
+        Some(name) => match config
+            .domains
+            .iter()
+            .find(|configured| configured.domain.eq_ignore_ascii_case(name))
+        {
+            Some(configured) => configured.domain.clone(),
+            None => return failed(format!("`{name}` is not a configured domain")),
+        },
+        None => ALL_DOMAINS.to_string(),
+    };
+    let scope = if control.manager.is_some() {
+        Scope::Shared
+    } else {
+        Scope::Local
+    };
+    let state = control.state.clone();
+    let changed = tokio::task::spawn_blocking(move || {
+        let now = crate::challenge::unix_now();
+        if let Some(switch) = switch {
+            info!(domain = %target, ?switch, ?for_secs, "Under Attack switched on the control socket");
+            let for_secs = for_secs.filter(|_| switch != Switch::Auto);
+            state.set_manual(scope, &target, switch, for_secs, Some("cli".to_string()), now)?;
+        }
+        state.refresh(&config, now);
+        Ok::<_, crate::under_attack::UnderAttackError>(
+            state
+                .status(&config, now)
+                .into_iter()
+                .filter(|status| domain.is_none() || status.domain == target)
+                .collect(),
+        )
+    })
+    .await;
+    match changed {
+        Ok(Ok(domains)) => {
+            if switch.is_some()
+                && let Some(manager) = &control.manager
+            {
+                manager.request_sync();
+            }
+            ControlReply::UnderAttack { domains }
+        }
+        Ok(Err(err)) => failed(err.to_string()),
+        Err(err) => failed(err.to_string()),
+    }
 }
 
 pub async fn send(path: &Path, request: &ControlRequest) -> Result<ControlReply, ControlError> {

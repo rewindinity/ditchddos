@@ -60,7 +60,16 @@ export const api = {
   updateDomain: (name, domain, revision) =>
     request("PUT", `domains/${segment(name)}`, { json: { domain, revision } }),
   deleteDomain: (name) => request("DELETE", `domains/${segment(name)}`),
-  purgeCache: (name) => request("POST", `domains/${segment(name)}/purge`),
+  purgeCache: (name, target) =>
+    request("POST", `domains/${segment(name)}/purge`, target ? { json: target } : {}),
+  testCacheRule: (name, test) =>
+    request("POST", `domains/${segment(name)}/cache/test`, { json: test }),
+  underAttack: () => request("GET", "under-attack"),
+  switchUnderAttack: (switchReq) => request("POST", "under-attack", { json: switchReq }),
+  switchDomainUnderAttack: (name, switchReq) =>
+    request("POST", `domains/${segment(name)}/under-attack`, { json: switchReq }),
+  saveUnderAttackSettings: (settings) =>
+    request("PUT", "under-attack/settings", { json: settings }),
   uploadCertificate: (name, certificate_pem, private_key_pem) =>
     request("PUT", `domains/${segment(name)}/certificate`, {
       json: { certificate_pem, private_key_pem },
@@ -72,17 +81,31 @@ export const api = {
 
   ipSets: () => request("GET", "ipsets"),
   feeds: () => request("GET", "feeds"),
+  saveFeeds: (body) => request("PUT", "feeds", { json: body }),
   updateFeed: (name) => request("POST", `feeds/${segment(name)}/update`),
   applyHeldFeed: (name) => request("POST", `feeds/${segment(name)}/apply-held`),
   feedHistory: (name, node) =>
     request("GET", `feeds/${segment(name)}/history${node ? `?node=${encodeURIComponent(node)}` : ""}`),
+  countries: () => request("GET", "countries"),
+  saveCountries: (settings) => request("PUT", "countries", { json: settings }),
+  updateCountries: (codes) =>
+    request("POST", "countries/update", codes?.length ? { json: { codes } } : {}),
+  importCountries: (query, content) =>
+    request("POST", `countries/import?${new URLSearchParams(query)}`, { body: content }),
+  applyHeldCountry: (iso) => request("POST", `countries/${segment(iso)}/apply-held`),
+  countryHistory: (iso) => request("GET", `countries/${segment(iso)}/history`),
   uploadIpSet: (category, file, content, xdp) =>
     request("PUT", `ipsets/${category}/${segment(file)}?xdp=${xdp}`, { body: content }),
   deleteIpSet: (category, file) => request("DELETE", `ipsets/${category}/${segment(file)}`),
   setIpSetXdp: (category, file, enabled, pass = false) =>
     request("PUT", `ipsets/${category}/${segment(file)}/xdp`, { json: { enabled, pass } }),
   asns: () => request("GET", "asns"),
+  saveAsns: (settings) => request("PUT", "asns", { json: settings }),
   addAsn: (number, group) => request("POST", "asns", { json: { number, group } }),
+  updateAsns: (numbers) =>
+    request("POST", "asns/update", numbers?.length ? { json: { numbers } } : {}),
+  applyHeldAsn: (name) => request("POST", `asns/${segment(name)}/apply-held`),
+  asnHistory: (name) => request("GET", `asns/${segment(name)}/history`),
   lookupAsn: (ip) => request("GET", `asns/lookup?ip=${encodeURIComponent(ip)}`),
 
   template: (name) => request("GET", `templates/${name}`),
@@ -100,6 +123,8 @@ export const api = {
   updateLimits: (limits) => request("PUT", "xdp/limits", { json: { limits } }),
   updateNodeLimits: (node, limits) =>
     request("PUT", "xdp/node-limits", { json: { node, limits } }),
+  updateSynProxy: (synproxy) => request("PUT", "xdp/synproxy", { json: synproxy }),
+  updateQuicXdp: (quic) => request("PUT", "xdp/quic", { json: quic }),
   drops: (hours) => request("GET", `xdp/drops?hours=${hours}`),
 
   upstreams: () => request("GET", "upstreams"),

@@ -76,8 +76,34 @@ impl Panel {
         Ok(json!({
             "limits": config.xdp.limits,
             "defaults": XdpLimitsConfig::default(),
+            "synproxy": config.xdp.synproxy,
+            "quic": config.xdp.quic,
             "nodes": nodes,
         }))
+    }
+
+    pub(super) async fn update_synproxy(
+        &self,
+        synproxy: crate::config::SynProxyConfig,
+    ) -> Result<serde_json::Value, Refusal> {
+        self.edit_config(move |config| {
+            config.xdp.synproxy = synproxy;
+            Ok(())
+        })
+        .await?;
+        self.xdp().await
+    }
+
+    pub(super) async fn update_quic(
+        &self,
+        quic: crate::config::XdpQuicConfig,
+    ) -> Result<serde_json::Value, Refusal> {
+        self.edit_config(move |config| {
+            config.xdp.quic = quic;
+            Ok(())
+        })
+        .await?;
+        self.xdp().await
     }
 
     pub(super) async fn update_limits(

@@ -88,6 +88,16 @@ pub enum Command {
         #[command(subcommand)]
         action: FeedsCommand,
     },
+    /// Asks the node running from the same base directory to switch Under Attack mode, or reports
+    /// it. Without a domain, `on`, `off` and `auto` switch every domain at once.
+    UnderAttack {
+        #[arg(value_enum)]
+        action: UnderAttackAction,
+        domain: Option<String>,
+        /// How long `on` or `off` lasts, such as `15m`, `1h` or `6h`; without it, until changed.
+        #[arg(long = "for", value_parser = parse_duration)]
+        for_secs: Option<u64>,
+    },
     /// Walks through the setup in the console, or with `--non-interactive` takes it from flags,
     /// then writes `config.json` and exits. An existing configuration is edited, keeping secrets
     /// that are not replaced.
@@ -186,6 +196,36 @@ pub struct SetupArgs {
     /// `hetrixtools`, `uptimerobot`, `betterstack`, comma-separated or repeated.
     #[arg(long, value_delimiter = ',', requires = "domain")]
     pub monitor_feeds: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum UnderAttackAction {
+    On,
+    Off,
+    Auto,
+    Status,
+}
+
+/// Seconds, or a number followed by `s`, `m`, `h` or `d`.
+fn parse_duration(raw: &str) -> Result<u64, String> {
+    let raw = raw.trim();
+    let (digits, unit) = match raw.char_indices().find(|(_, c)| !c.is_ascii_digit()) {
+        Some((at, _)) => raw.split_at(at),
+        None => (raw, "s"),
+    };
+    let multiplier = match unit {
+        "s" => 1,
+        "m" | "min" => 60,
+        "h" => 3600,
+        "d" => 86_400,
+        _ => return Err("a duration such as 90s, 15m, 1h or 2d".to_string()),
+    };
+    digits
+        .parse::<u64>()
+        .ok()
+        .filter(|value| *value > 0)
+        .and_then(|value| value.checked_mul(multiplier))
+        .ok_or_else(|| "a duration such as 90s, 15m, 1h or 2d".to_string())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]

@@ -5,12 +5,15 @@ mod topk;
 
 pub use detect::{AttackDetector, Incident, IncidentKind, Observation, Rates, TopLists, Totals};
 pub use discord::{Discord, Message, MessageSlot, escape_markdown};
-pub use notifier::{ClusterIncident, LocalSource, Notifier, NotifierService, TestDelivery};
+pub use notifier::{
+    ClusterIncident, LocalSource, Notifier, NotifierService, TestDelivery, UnderAttackEvent,
+};
 pub use topk::Hitter;
 
 use crate::config::{ConfigEngine, DitchConfig, TlsCertConfig, normalize_domain};
 use crate::telemetry::Telemetry;
 use crate::tls::{AcmeManager, CertRegistry, RenewalStatus};
+use crate::under_attack::{OpenIncident, Scope, Source, UnderAttack};
 use crate::waf::BanLookup;
 use crate::xdp::BanBackend;
 use serde::{Deserialize, Serialize};
@@ -42,6 +45,18 @@ pub struct NodeReport {
     pub custom_certificates: Vec<CertificateExpiry>,
     #[serde(default)]
     pub feeds: Vec<crate::feeds::FeedHealth>,
+    /// Domains under attack on this node now.
+    #[serde(default)]
+    pub under_attack: Vec<UnderAttackReport>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnderAttackReport {
+    pub domain: String,
+    pub source: Source,
+    pub since: u64,
+    #[serde(default)]
+    pub incident: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,6 +72,7 @@ pub struct NodeWatch {
     pub bans: Option<BanBackend>,
     pub upstreams: crate::proxy::UpstreamHealth,
     pub feeds: Option<crate::feeds::Feeds>,
+    pub under_attack: UnderAttack,
 }
 
 impl NodeWatch {
@@ -96,6 +112,21 @@ impl NodeWatch {
                 .as_ref()
                 .map(crate::feeds::Feeds::health)
                 .unwrap_or_default(),
+            under_attack: {
+                let mut active: Vec<UnderAttackReport> = self
+                    .under_attack
+                    .active()
+                    .iter()
+                    .map(|(domain, activation)| UnderAttackReport {
+                        domain: domain.clone(),
+                        source: activation.source,
+                        since: activation.since,
+                        incident: activation.incident.clone(),
+                    })
+                    .collect();
+                active.sort_by(|a, b| a.domain.cmp(&b.domain));
+                active
+            },
         }
     }
 }
@@ -116,13 +147,20 @@ impl DetectorService {
 
 impl AttackDetector {
     #[must_use]
-    pub fn spawn(&self, engine: ConfigEngine, bans: Option<BanBackend>) -> DetectorService {
+    /// Also opens and closes automatic Under Attack activations from the incidents it holds.
+    pub fn spawn(
+        &self,
+        engine: ConfigEngine,
+        bans: Option<BanBackend>,
+        under_attack: UnderAttack,
+    ) -> DetectorService {
         let (stop, mut stopped) = oneshot::channel();
         let detector = self.clone();
         let task = tokio::spawn(async move {
             let mut clock = tokio::time::interval(TICK);
             clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut warned = false;
+            let mut warned_under_attack = false;
             loop {
                 tokio::select! {
                     _ = &mut stopped => break,
@@ -140,7 +178,34 @@ impl AttackDetector {
                     },
                     _ => None,
                 };
-                detector.tick(&engine.load(), unix_now(), xdp.as_ref().map(|c| &c[..]));
+                let config = engine.snapshot();
+                let now = unix_now();
+                detector.tick(&config, now, xdp.as_ref().map(|c| &c[..]));
+                let open: Vec<OpenIncident> = detector
+                    .incidents(now)
+                    .into_iter()
+                    .filter(|incident| incident.ended_at.is_none())
+                    .map(|incident| OpenIncident {
+                        domain: match incident.kind {
+                            IncidentKind::L7 => incident.domain,
+                            IncidentKind::L3 => None,
+                        },
+                        id: incident.id,
+                    })
+                    .collect();
+                let under_attack = under_attack.clone();
+                let observed = tokio::task::spawn_blocking(move || {
+                    let observed =
+                        under_attack.observe(Scope::Local, &config, &open, now, |_| true);
+                    under_attack.refresh(&config, now);
+                    observed
+                })
+                .await;
+                if let Ok(Err(err)) = observed
+                    && !std::mem::replace(&mut warned_under_attack, true)
+                {
+                    warn!(%err, "Cannot save automatic Under Attack activations");
+                }
             }
         });
         DetectorService { stop, task }

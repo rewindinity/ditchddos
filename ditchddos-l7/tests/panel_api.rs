@@ -123,6 +123,11 @@ async fn start(adjust: impl FnOnce(&mut DitchConfig)) -> Harness {
                 },
             ),
         ),
+        under_attack: ditchddos_l7::under_attack::UnderAttack::load(
+            layout.under_attack_file(),
+            layout.under_attack_local_file(),
+        )
+        .expect("under attack state"),
     })
     .await
     .expect("start panel");
@@ -1922,6 +1927,7 @@ async fn start_with_bind(panel: PanelConfig, bind: &str) -> Result<PanelServer, 
         manual_bans: ManualBans::in_memory(),
         certificates: Default::default(),
         feeds: None,
+        under_attack: Default::default(),
     })
     .await
 }
@@ -2103,6 +2109,9 @@ async fn new_routes_need_a_session_too() {
         (Method::GET, "/api/backup/archive"),
         (Method::POST, "/api/backup/preview"),
         (Method::POST, "/api/backup/apply"),
+        (Method::GET, "/api/under-attack"),
+        (Method::POST, "/api/under-attack"),
+        (Method::POST, "/api/domains/a.example/under-attack"),
     ] {
         let reply = harness
             .send(method.clone(), path, Vec::new(), &Call::default())
@@ -2852,5 +2861,89 @@ async fn countries_are_listed_imported_and_guarded_by_who_fills_them() {
     assert_eq!(bad.status, StatusCode::UNPROCESSABLE_ENTITY);
     let history = harness.get("/api/countries/FR/history", &call).await;
     assert_eq!(history.json()[0]["trigger"], "upload");
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn under_attack_switches_per_domain_and_for_every_domain() {
+    let harness = start(|_| {}).await;
+    let call = harness.login().await;
+    with_domain(&harness, &call, "shop.example").await;
+    with_domain(&harness, &call, "blog.example").await;
+    let switch = |path: &'static str, body: Value| {
+        let harness = &harness;
+        let call = &call;
+        async move { harness.post_json(Method::POST, path, &body, call).await }
+    };
+
+    let reply = switch(
+        "/api/domains/shop.example/under-attack",
+        json!({ "mode": "on", "for_secs": 3600 }),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+    let view = reply.json();
+    let shop = &view["domains"][0];
+    assert_eq!(shop["domain"], "shop.example");
+    assert_eq!(shop["active"]["source"], "manual");
+    let until = shop["active"]["until"].as_u64().expect("until");
+    assert!(until >= view["now"].as_u64().expect("now") + 3599);
+    assert!(view["domains"][1]["active"].is_null());
+    let saved = fs::read_to_string(harness.layout.under_attack_file()).expect("state file");
+    assert!(saved.contains("shop.example"), "{saved}");
+
+    for (path, body, status) in [
+        (
+            "/api/domains/nowhere.example/under-attack",
+            json!({ "mode": "on" }),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "/api/domains/shop.example/under-attack",
+            json!({ "mode": "on", "for_secs": 0 }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            "/api/domains/shop.example/under-attack",
+            json!({ "mode": "sideways" }),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        assert_eq!(switch(path, body).await.status, status, "{path}");
+    }
+
+    let everywhere = switch("/api/under-attack", json!({ "mode": "on" }))
+        .await
+        .json();
+    assert!(
+        everywhere["domains"][1]["active"]["all_domains"]
+            .as_bool()
+            .expect("flag")
+    );
+    assert_eq!(everywhere["global"]["mode"], "on");
+
+    let off = switch(
+        "/api/domains/blog.example/under-attack",
+        json!({ "mode": "off", "for_secs": 600 }),
+    )
+    .await
+    .json();
+    assert!(
+        off["domains"][1]["active"].is_null(),
+        "a domain's own setting wins"
+    );
+    assert!(off["domains"][1]["auto_suppressed"].as_u64().is_some());
+
+    let cleared = switch("/api/under-attack", json!({ "mode": "auto" }))
+        .await
+        .json();
+    assert!(cleared["global"].is_null());
+    assert_eq!(cleared["domains"][0]["active"]["source"], "manual");
+
+    activity_has(&harness, &call, |entry| {
+        entry["kind"] == "under_attack"
+            && entry["summary"] == "Under Attack mode for shop.example: on for 1 h"
+    })
+    .await;
     harness.shutdown().await;
 }

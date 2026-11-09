@@ -261,6 +261,7 @@ async fn handle_h3_request(
         shared.handler.as_ref(),
         shared.quic_port,
         &shared.resolver,
+        &shared.under_attack,
     )
     .await;
 

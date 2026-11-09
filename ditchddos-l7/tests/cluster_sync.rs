@@ -105,9 +105,15 @@ impl Worker {
         let bans = BanTable::default();
         let manual = ManualBans::load(layout.bans_file()).expect("manual bans");
         let error_pages = ErrorPages::new(layout.templates_errors_dir());
+        let under_attack = ditchddos_l7::under_attack::UnderAttack::load(
+            layout.under_attack_file(),
+            layout.under_attack_local_file(),
+        )
+        .expect("under attack state");
         let server = L7Server::builder(engine.clone())
             .ip_sets(ip_sets.clone())
             .error_pages(error_pages.clone())
+            .under_attack(under_attack.clone())
             .waf_engine(
                 WafEngine::standard(ip_sets.clone())
                     .with_ban_sink(Arc::new(bans.clone()))
@@ -146,6 +152,7 @@ impl Worker {
             manual_bans: manual.clone(),
             watch: ditchddos_l7::notify::NodeWatch {
                 upstreams: server.upstream_health().clone(),
+                under_attack,
                 ..Default::default()
             },
         })
@@ -384,6 +391,58 @@ async fn manual_bans_reach_the_workers_they_name_and_leave_with_the_list() {
     panel.sync().await;
     assert!(named.manual.snapshot().is_empty());
     assert_eq!(named.get(SITE, "/index.html").await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn under_attack_switches_reach_every_worker_and_leave_again() {
+    use ditchddos_l7::under_attack::{Scope, Switch, UnderAttack};
+    let worker = Worker::start("edge-1").await;
+    let panel = Panel::new(&[&worker]);
+    panel.sync().await;
+    assert_eq!(worker.get(SITE, "/index.html").await.0, StatusCode::OK);
+
+    let switches = UnderAttack::load(
+        panel.layout.under_attack_file(),
+        panel.layout.under_attack_local_file(),
+    )
+    .expect("panel state");
+    let now = ditchddos_l7::challenge::unix_now();
+    switches
+        .set_manual(Scope::Shared, SITE, Switch::On, None, None, now)
+        .expect("on");
+    let statuses = panel.sync().await;
+    assert!(statuses.iter().all(|status| status.in_sync), "{statuses:?}");
+    assert_ne!(
+        worker.get(SITE, "/index.html").await.0,
+        StatusCode::OK,
+        "challenged, which plain HTTP turns into a redirect"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(worker.layout.under_attack_file())
+            .expect("pushed")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    switches
+        .set_manual(Scope::Shared, SITE, Switch::Auto, None, None, now)
+        .expect("auto");
+    panel.sync().await;
+    assert_eq!(worker.get(SITE, "/index.html").await.0, StatusCode::OK);
+
+    let (status, _) = worker
+        .call(
+            Method::PUT,
+            "/cluster/v1/files/under_attack/under_attack.json",
+            Some(API_KEY),
+            br#"{ "entries": [{ "domain": "*", "mode": "on", "source": "auto", "since": 1 }] }"#
+                .to_vec(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
 }
 
 #[tokio::test]
@@ -1828,6 +1887,7 @@ async fn the_panel_drives_a_worker_it_does_not_run_on() {
         manual_bans: ManualBans::load(panel.layout.bans_file()).expect("manual bans"),
         certificates: Default::default(),
         feeds: None,
+        under_attack: Default::default(),
     })
     .await
     .expect("panel");

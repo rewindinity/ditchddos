@@ -38,6 +38,7 @@ pub(crate) struct Listening {
     pub(crate) resolver: Arc<ClientResolver>,
     pub(crate) quic_port: u16,
     pub(crate) handshake_timeout: Duration,
+    pub(crate) under_attack: crate::under_attack::UnderAttack,
 }
 
 pub(crate) async fn serve_request(
@@ -58,6 +59,7 @@ pub(crate) async fn serve_request(
         shared.handler.as_ref(),
         shared.quic_port,
         &shared.resolver,
+        &shared.under_attack,
     )
     .await;
 

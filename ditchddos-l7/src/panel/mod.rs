@@ -16,6 +16,7 @@ mod settings;
 mod stats;
 pub(crate) mod tls;
 pub(crate) mod totp;
+mod under_attack;
 mod xdp;
 
 use crate::bans::ManualBans;
@@ -116,6 +117,8 @@ pub struct PanelContext {
     pub certificates: PanelCertificates,
     /// `None` shows no feeds of this node.
     pub feeds: Option<crate::feeds::Feeds>,
+    /// The one the local node and the control socket use too, so that a switch applies at once.
+    pub under_attack: crate::under_attack::UnderAttack,
 }
 
 pub(crate) struct Panel {
@@ -136,6 +139,7 @@ pub(crate) struct Panel {
     boot: Arc<DitchConfig>,
     /// `None` for a plaintext panel.
     panel_cert: Option<Arc<tls::PanelCertResolver>>,
+    under_attack: crate::under_attack::UnderAttack,
 }
 
 pub struct PanelServer {
@@ -184,6 +188,7 @@ impl PanelServer {
 
         ensure_password(&context).await?;
 
+        let under_attack = context.under_attack.clone();
         let notifier = Notifier::new(
             context.engine.clone(),
             context.manager.clone(),
@@ -197,7 +202,8 @@ impl PanelServer {
                     xdp_active: local.xdp_active,
                 }),
             discord,
-        );
+        )
+        .with_under_attack(under_attack.clone());
         let notifier_service = notifier.spawn();
 
         let context_engine = context.engine.clone();
@@ -227,6 +233,7 @@ impl PanelServer {
             activity,
             boot: Arc::clone(&config),
             panel_cert: panel_tls.as_ref().map(|panel_tls| panel_tls.resolver()),
+            under_attack,
         });
 
         let limits = AdminLimits {

@@ -238,6 +238,7 @@ impl Edge {
                 bans: None,
                 upstreams: server.upstream_health().clone(),
                 feeds: None,
+                under_attack: server.under_attack().clone(),
             },
         })
         .await
@@ -452,6 +453,7 @@ impl Panel {
                 manual_bans: ManualBans::in_memory(),
                 certificates: Default::default(),
                 feeds: None,
+                under_attack: Default::default(),
             },
             discord,
         )

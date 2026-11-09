@@ -22,7 +22,7 @@ const VIEWS = [
   ["waf", "WAF rules", "bx-shield-quarter", waf],
   ["challenge", "Captcha & PoW", "bx-key", challenge],
   ["edge", "CORS & headers", "bx-transfer-alt", edge],
-  ["ipsets", "IP sets", "bx-network-chart", ipsets],
+  ["ipsets", "IP Sets & Feeds", "bx-network-chart", ipsets],
   ["firewall", "L3/L4 firewall", "bx-block", firewall],
   ["certificates", "Certificates", "bx-lock-alt", certificates],
   ["notifications", "Notifications", "bx-bell", notifications],
@@ -115,6 +115,12 @@ function shell(session) {
     el("a", { href: `#/${name}`, "data-view": name }, icon(iconName), el("span", label)),
   );
   const accountLink = el("a.rail-account", { href: "#/account", "data-view": "account" }, icon("bx-user"), el("span", "Account"));
+  const uaBadge = el(
+    "a.status.status-bad",
+    { href: "#/overview", hidden: true, title: "Under Attack mode is active" },
+    icon("bx-error"),
+    el("span", "Under Attack"),
+  );
   const content = el("main.content", { id: "content", tabindex: "-1" });
 
   clear(app).append(
@@ -124,6 +130,7 @@ function shell(session) {
         "nav.rail",
         { "aria-label": "Sections" },
         el("a.brand", { href: "#/overview" }, "DitchDDoS"),
+        uaBadge,
         el("div.rail-links", links),
         el(
           "div.rail-foot",
@@ -138,8 +145,21 @@ function shell(session) {
       content,
     ),
   );
-  return { content, links: [...links, accountLink] };
+  return { content, links: [...links, accountLink], uaBadge };
 }
+
+async function refreshUnderAttackBadge(frame) {
+  if (!frame?.uaBadge) return;
+  try {
+    const ua = await api.underAttack();
+    const active = ua.global || (ua.domains ?? []).some((d) => d.active);
+    frame.uaBadge.hidden = !active;
+  } catch {
+    frame.uaBadge.hidden = true;
+  }
+}
+
+window.addEventListener("under-attack-changed", () => refreshUnderAttackBadge(frame));
 
 async function route(frame) {
   const { name, params } = parseHash();
@@ -154,6 +174,7 @@ async function route(frame) {
 
   clear(frame.content);
   document.title = `${view[1]} - DitchDDoS`;
+  refreshUnderAttackBadge(frame);
   leaveView = (await view[3].render(frame.content, params)) ?? null;
   frame.content.focus({ preventScroll: true });
   window.scrollTo(0, 0);

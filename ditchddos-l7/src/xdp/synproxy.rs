@@ -3,7 +3,8 @@ use super::maps::{
     QuicCell, SYNPROXY_AUTO, SYNPROXY_OFF, SYNPROXY_ON, SYNPROXY_STAT_SYN, XdpError,
 };
 use crate::cli::OperatingMode;
-use crate::config::{ConfigEngine, DitchConfig, SynProxyConfig, SynProxyMode};
+use crate::config::{ConfigEngine, DitchConfig, SynProxyConfig, SynProxyMode, UnderAttackSynProxy};
+use crate::under_attack::UnderAttack;
 use ring::rand::{SecureRandom, SystemRandom};
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
@@ -132,6 +133,7 @@ pub struct SynProxyController {
     maps: Arc<XdpMaps>,
     engine: ConfigEngine,
     mode: OperatingMode,
+    under_attack: UnderAttack,
 }
 
 struct Observed {
@@ -145,8 +147,20 @@ struct Observed {
 
 impl SynProxyController {
     #[must_use]
-    pub const fn new(maps: Arc<XdpMaps>, engine: ConfigEngine, mode: OperatingMode) -> Self {
-        Self { maps, engine, mode }
+    pub fn new(maps: Arc<XdpMaps>, engine: ConfigEngine, mode: OperatingMode) -> Self {
+        Self {
+            maps,
+            engine,
+            mode,
+            under_attack: UnderAttack::in_memory(),
+        }
+    }
+
+    /// While any domain on the node is under attack, `xdp.under_attack.synproxy` forces it on.
+    #[must_use]
+    pub fn with_under_attack(mut self, under_attack: UnderAttack) -> Self {
+        self.under_attack = under_attack;
+        self
     }
 
     pub fn start(self) -> Option<tokio::task::JoinHandle<()>> {
@@ -219,18 +233,25 @@ impl SynProxyController {
         );
         observed.last_pressure = pressure_total;
 
-        let active = match synproxy.mode {
+        let forced = config.xdp.under_attack.synproxy == UnderAttackSynProxy::On
+            && self.under_attack.node_active();
+        let mode = if forced {
+            SynProxyMode::On
+        } else {
+            synproxy.mode
+        };
+        let active = match mode {
             SynProxyMode::Off => false,
             SynProxyMode::On => true,
             SynProxyMode::Auto => observed.switch.step(rate, pressure, synproxy),
         };
-        if synproxy.mode != SynProxyMode::Auto {
+        if mode != SynProxyMode::Auto {
             observed.switch = AutoSwitch::new(active);
         }
 
         let before = self.maps.synproxy()?;
         self.maps.update_synproxy(|cell| {
-            cell.mode = mode_cell(synproxy.mode);
+            cell.mode = mode_cell(mode);
             cell.active = active;
             cell.validated_ttl_secs = synproxy.validated_ttl_secs;
             cell.synack_max_pps = synproxy.synack_max_pps;
@@ -239,7 +260,8 @@ impl SynProxyController {
         if before.active != active {
             info!(
                 active,
-                mode = ?synproxy.mode,
+                ?mode,
+                under_attack = forced,
                 syns_per_sec = rate,
                 listen_pressure = pressure,
                 kernel_support = before.handshake_ready,

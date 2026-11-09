@@ -52,6 +52,7 @@ pub(super) enum ActivityKind {
     Import,
     ApiKey,
     Feed,
+    UnderAttack,
 }
 
 impl ActivityKind {
@@ -68,6 +69,7 @@ impl ActivityKind {
             Self::Import => "import",
             Self::ApiKey => "api_key",
             Self::Feed => "feed",
+            Self::UnderAttack => "under_attack",
         }
     }
 }

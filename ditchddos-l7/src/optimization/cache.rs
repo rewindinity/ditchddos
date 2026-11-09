@@ -1,19 +1,31 @@
-use crate::config::{OptimizationConfig, normalize_domain};
+use crate::config::{
+    BrowserTtl, CacheAction, CacheCondition, CacheKeyConfig, CacheRule, DomainConfig, DomainMode,
+    EdgeTtl, PathMatchType, Presence, QueryKey, ServeStale, UNDER_ATTACK_HTML_RULE_ID,
+    normalize_domain, parse_status_key,
+};
 use arc_swap::ArcSwap;
 use bytes::Bytes;
-use http::StatusCode;
+use dashmap::{DashMap, DashSet};
 use http::header::{
-    AUTHORIZATION, CACHE_CONTROL, HeaderMap, HeaderName, HeaderValue, PRAGMA, SET_COOKIE,
+    AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, COOKIE, ETAG, EXPIRES, HeaderMap, HeaderName,
+    HeaderValue, LAST_MODIFIED, PRAGMA, SET_COOKIE, VARY,
 };
+use http::{Method, StatusCode};
 use moka::Expiry;
 use moka::sync::Cache;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::watch;
 
 pub const X_CACHE: HeaderName = HeaderName::from_static("x-cache");
+pub const CACHE_TAG: HeaderName = HeaderName::from_static("cache-tag");
 
 pub const DEFAULT_GLOBAL_CACHE_MAX_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_SINGLE_CACHE_ENTRY_CAP: u64 = 64 * 1024 * 1024;
+const VALIDATOR_RETENTION_SECS: u64 = 3600;
+const EXPIRED_RETENTION_SECS: u64 = 300;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CacheVariant {
@@ -27,6 +39,77 @@ pub struct CacheKey {
     pub host: String,
     pub uri: String,
     pub variant: CacheVariant,
+    pub extra: Vec<(String, String)>,
+}
+
+impl CacheKey {
+    #[must_use]
+    pub fn build(
+        domain: &str,
+        host: &str,
+        path: &str,
+        raw_query: Option<&str>,
+        headers: &HeaderMap,
+        key_cfg: &CacheKeyConfig,
+        variant: CacheVariant,
+    ) -> Self {
+        let query = normalize_query(raw_query, &key_cfg.query);
+        let uri = if query.is_empty() {
+            path.to_string()
+        } else {
+            format!("{path}?{query}")
+        };
+        let mut extra = Vec::new();
+        for header_name in &key_cfg.headers {
+            let lower = header_name.to_ascii_lowercase();
+            let val = headers
+                .get_all(header_name.as_str())
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .map(str::trim)
+                .collect::<Vec<_>>()
+                .join(",");
+            extra.push((format!("h:{lower}"), val));
+        }
+        if !key_cfg.cookies.is_empty() {
+            let cookies = parse_request_cookies(headers);
+            for cookie_name in &key_cfg.cookies {
+                let val = cookies
+                    .iter()
+                    .find(|(k, _)| k == cookie_name)
+                    .map_or("", |(_, v)| v.as_str());
+                extra.push((format!("c:{cookie_name}"), val.to_string()));
+            }
+        }
+        Self {
+            domain: domain.to_string(),
+            host: host.to_string(),
+            uri,
+            variant,
+            extra,
+        }
+    }
+
+    #[must_use]
+    pub fn path(&self) -> &str {
+        self.uri.split('?').next().unwrap_or(&self.uri)
+    }
+
+    #[must_use]
+    pub fn with_variant(&self, variant: CacheVariant) -> Self {
+        let mut copy = self.clone();
+        copy.variant = variant;
+        copy
+    }
+
+    #[must_use]
+    pub fn display_key(&self) -> String {
+        let mut out = format!("{}:{}{}", self.domain, self.host, self.uri);
+        for (k, v) in &self.extra {
+            out.push_str(&format!("|{k}={v}"));
+        }
+        out
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -34,8 +117,63 @@ pub struct CachedResponse {
     pub status: StatusCode,
     pub headers: HeaderMap,
     pub body: Bytes,
+    pub raw_body: Option<Bytes>,
     pub ttl: Duration,
+    pub store_ttl: Duration,
     pub created_at: Instant,
+    pub tags: Vec<String>,
+    pub rule_id: String,
+}
+
+impl CachedResponse {
+    #[must_use]
+    pub fn is_fresh(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.created_at) < self.ttl
+    }
+
+    #[must_use]
+    pub fn age_secs(&self, now: Instant) -> u64 {
+        now.saturating_duration_since(self.created_at).as_secs()
+    }
+
+    #[must_use]
+    pub fn within_stale_window(&self, now: Instant, stale_secs: u64) -> bool {
+        if stale_secs == 0 {
+            return false;
+        }
+        let elapsed = now.saturating_duration_since(self.created_at);
+        elapsed >= self.ttl && elapsed < self.ttl.saturating_add(Duration::from_secs(stale_secs))
+    }
+
+    #[must_use]
+    pub fn has_validator(&self) -> bool {
+        self.headers.contains_key(ETAG) || self.headers.contains_key(LAST_MODIFIED)
+    }
+}
+
+#[must_use]
+pub fn compute_store_ttl(
+    ttl: Duration,
+    headers: &HeaderMap,
+    serve_stale: ServeStale,
+    has_explicit_rules: bool,
+) -> Duration {
+    let stale_secs = serve_stale
+        .while_revalidate_secs
+        .max(serve_stale.if_error_secs);
+    let has_validator = headers.contains_key(ETAG) || headers.contains_key(LAST_MODIFIED);
+    let extra = if stale_secs > 0 || has_validator {
+        stale_secs.max(if has_validator {
+            VALIDATOR_RETENTION_SECS
+        } else {
+            0
+        })
+    } else if has_explicit_rules {
+        EXPIRED_RETENTION_SECS
+    } else {
+        0
+    };
+    ttl.saturating_add(Duration::from_secs(extra))
 }
 
 struct ResponseExpiry;
@@ -47,16 +185,32 @@ impl Expiry<CacheKey, Arc<CachedResponse>> for ResponseExpiry {
         value: &Arc<CachedResponse>,
         _created_at: Instant,
     ) -> Option<Duration> {
-        Some(value.ttl)
+        Some(value.store_ttl)
+    }
+
+    fn expire_after_update(
+        &self,
+        _key: &CacheKey,
+        value: &Arc<CachedResponse>,
+        _updated_at: Instant,
+        _duration_until_expiry: Option<Duration>,
+    ) -> Option<Duration> {
+        Some(value.store_ttl)
     }
 }
 
 fn entry_byte_weight(key: &CacheKey, value: &Arc<CachedResponse>) -> u32 {
+    let extra_bytes: usize = key
+        .extra
+        .iter()
+        .map(|(k, v)| k.len().saturating_add(v.len()))
+        .sum();
     let key_bytes = key
         .domain
         .len()
         .saturating_add(key.host.len())
-        .saturating_add(key.uri.len());
+        .saturating_add(key.uri.len())
+        .saturating_add(extra_bytes);
     let header_bytes: usize = value
         .headers
         .iter()
@@ -84,12 +238,104 @@ struct InnerMokaCache {
     cache: Cache<CacheKey, Arc<CachedResponse>>,
 }
 
+#[derive(Clone)]
+pub(crate) enum CollapseOutcome {
+    Pending,
+    Ready {
+        identity: Arc<CachedResponse>,
+        gzip: Option<Arc<CachedResponse>>,
+    },
+    Stale(Arc<CachedResponse>),
+    Release,
+}
+
+pub(crate) enum CollapseRole {
+    Leader(CollapseLeaderGuard),
+    Follower(watch::Receiver<CollapseOutcome>),
+}
+
+pub(crate) struct CollapseLeaderGuard {
+    key: CacheKey,
+    inflight: Arc<DashMap<CacheKey, watch::Sender<CollapseOutcome>>>,
+    tx: watch::Sender<CollapseOutcome>,
+    completed: bool,
+}
+
+impl CollapseLeaderGuard {
+    pub(crate) fn complete(
+        mut self,
+        identity: Arc<CachedResponse>,
+        gzip: Option<Arc<CachedResponse>>,
+    ) {
+        self.completed = true;
+        self.inflight.remove(&self.key);
+        let _ = self.tx.send(CollapseOutcome::Ready { identity, gzip });
+    }
+
+    pub(crate) fn complete_stale(mut self, stale: Arc<CachedResponse>) {
+        self.completed = true;
+        self.inflight.remove(&self.key);
+        let _ = self.tx.send(CollapseOutcome::Stale(stale));
+    }
+
+    pub(crate) fn release(mut self) {
+        self.completed = true;
+        self.inflight.remove(&self.key);
+        let _ = self.tx.send(CollapseOutcome::Release);
+    }
+}
+
+impl Drop for CollapseLeaderGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.inflight.remove(&self.key);
+            let _ = self.tx.send(CollapseOutcome::Release);
+        }
+    }
+}
+
+pub(crate) struct RevalidationGuard {
+    key: CacheKey,
+    revalidating: Arc<DashSet<CacheKey>>,
+}
+
+impl Drop for RevalidationGuard {
+    fn drop(&mut self) {
+        self.revalidating.remove(&self.key);
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PurgeRequest {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub urls: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub prefixes: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hosts: Vec<String>,
+}
+
+impl PurgeRequest {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.urls.is_empty()
+            && self.prefixes.is_empty()
+            && self.tags.is_empty()
+            && self.hosts.is_empty()
+    }
+}
+
 /// Lock-free in-memory HTTP response cache backed by `moka` W-TinyLFU with per-domain TTLs
 /// and hot-reloadable `global_cache_max_bytes` capacity.
 #[derive(Clone)]
 pub struct ResponseCache {
     inner: Arc<ArcSwap<InnerMokaCache>>,
     resize_lock: Arc<Mutex<()>>,
+    inflight: Arc<DashMap<CacheKey, watch::Sender<CollapseOutcome>>>,
+    revalidating: Arc<DashSet<CacheKey>>,
 }
 
 impl std::fmt::Debug for ResponseCache {
@@ -118,6 +364,8 @@ impl ResponseCache {
                 cache: build_moka_cache(max_bytes),
             })),
             resize_lock: Arc::new(Mutex::new(())),
+            inflight: Arc::default(),
+            revalidating: Arc::default(),
         }
     }
 
@@ -143,6 +391,37 @@ impl ResponseCache {
         state.cache.insert(key, value);
     }
 
+    pub(crate) fn begin_collapse(&self, key: CacheKey) -> CollapseRole {
+        let key = key.with_variant(CacheVariant::Identity);
+        match self.inflight.entry(key.clone()) {
+            dashmap::mapref::entry::Entry::Occupied(entry) => {
+                CollapseRole::Follower(entry.get().subscribe())
+            }
+            dashmap::mapref::entry::Entry::Vacant(vacant) => {
+                let (tx, _rx) = watch::channel(CollapseOutcome::Pending);
+                vacant.insert(tx.clone());
+                CollapseRole::Leader(CollapseLeaderGuard {
+                    key,
+                    inflight: Arc::clone(&self.inflight),
+                    tx,
+                    completed: false,
+                })
+            }
+        }
+    }
+
+    pub(crate) fn try_begin_revalidation(&self, key: &CacheKey) -> Option<RevalidationGuard> {
+        let key = key.with_variant(CacheVariant::Identity);
+        if self.revalidating.insert(key.clone()) {
+            Some(RevalidationGuard {
+                key,
+                revalidating: Arc::clone(&self.revalidating),
+            })
+        } else {
+            None
+        }
+    }
+
     pub fn invalidate_domain(&self, domain_or_host: &str) {
         let target = normalize_domain(domain_or_host).into_owned();
         if target.is_empty() {
@@ -152,6 +431,56 @@ impl ResponseCache {
         let _ = state
             .cache
             .invalidate_entries_if(move |k, _v| k.domain == target || k.host == target);
+        state.cache.run_pending_tasks();
+    }
+
+    pub fn purge(&self, domain_or_host: &str, req: &PurgeRequest) {
+        if req.is_empty() {
+            self.invalidate_domain(domain_or_host);
+            return;
+        }
+        let target = normalize_domain(domain_or_host).into_owned();
+        if target.is_empty() {
+            return;
+        }
+        let urls: Vec<(Option<String>, String)> =
+            req.urls.iter().map(|u| split_url_target(u)).collect();
+        let prefixes: Vec<(Option<String>, String)> =
+            req.prefixes.iter().map(|p| split_url_target(p)).collect();
+        let tags: Vec<String> = req
+            .tags
+            .iter()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .collect();
+        let hosts: Vec<String> = req
+            .hosts
+            .iter()
+            .map(|h| normalize_domain(h).into_owned())
+            .filter(|h| !h.is_empty())
+            .collect();
+
+        let state = self.inner.load();
+        let _ = state.cache.invalidate_entries_if(move |k, v| {
+            if k.domain != target && k.host != target {
+                return false;
+            }
+            if hosts.iter().any(|h| h == &k.host) {
+                return true;
+            }
+            if tags.iter().any(|wanted| v.tags.iter().any(|t| t == wanted)) {
+                return true;
+            }
+            if prefixes.iter().any(|(host, prefix)| {
+                host.as_deref().is_none_or(|h| h == k.host) && k.uri.starts_with(prefix.as_str())
+            }) {
+                return true;
+            }
+            urls.iter().any(|(host, pq)| {
+                host.as_deref().is_none_or(|h| h == k.host)
+                    && (k.uri == *pq || (!pq.contains('?') && k.path() == pq.as_str()))
+            })
+        });
         state.cache.run_pending_tasks();
     }
 
@@ -203,67 +532,445 @@ impl ResponseCache {
     }
 }
 
+fn split_url_target(raw: &str) -> (Option<String>, String) {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+    {
+        match rest.find('/') {
+            Some(slash) => {
+                let host = normalize_domain(&rest[..slash]).into_owned();
+                let pq = &rest[slash..];
+                (
+                    (!host.is_empty()).then_some(host),
+                    if pq.is_empty() {
+                        "/".to_string()
+                    } else {
+                        pq.to_string()
+                    },
+                )
+            }
+            None => {
+                let host = normalize_domain(rest).into_owned();
+                ((!host.is_empty()).then_some(host), "/".to_string())
+            }
+        }
+    } else if trimmed.starts_with('/') {
+        (None, trimmed.to_string())
+    } else {
+        (None, format!("/{trimmed}"))
+    }
+}
+
+#[must_use]
+pub fn normalize_query(raw_query: Option<&str>, key: &QueryKey) -> String {
+    let Some(raw) = raw_query.filter(|q| !q.is_empty()) else {
+        return String::new();
+    };
+    if *key == QueryKey::Ignore {
+        return String::new();
+    }
+    let mut pairs: Vec<(&str, Option<&str>)> = raw
+        .split('&')
+        .filter(|part| !part.is_empty())
+        .map(|part| match part.split_once('=') {
+            Some((k, v)) => (k, Some(v)),
+            None => (part, None),
+        })
+        .filter(|(k, _)| match key {
+            QueryKey::Include => true,
+            QueryKey::Ignore => false,
+            QueryKey::Only(only) => only.iter().any(|wanted| wanted == k),
+            QueryKey::Except(except) => !except.iter().any(|skipped| skipped == k),
+        })
+        .collect();
+    pairs.sort_unstable();
+    let mut out = String::new();
+    for (idx, (k, v)) in pairs.into_iter().enumerate() {
+        if idx > 0 {
+            out.push('&');
+        }
+        out.push_str(k);
+        if let Some(v) = v {
+            out.push('=');
+            out.push_str(v);
+        }
+    }
+    out
+}
+
+#[must_use]
+pub fn parse_request_cookies(headers: &HeaderMap) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for val in headers.get_all(COOKIE) {
+        let Ok(raw) = val.to_str() else {
+            continue;
+        };
+        for pair in raw.split(';') {
+            let trimmed = pair.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some((name, value)) = trimmed.split_once('=') {
+                out.push((name.trim().to_string(), value.trim().to_string()));
+            }
+        }
+    }
+    out
+}
+
+#[must_use]
+pub fn cookie_matches_pattern(cookie_name: &str, pattern: &str) -> bool {
+    let pat = pattern.trim();
+    if let Some(prefix) = pat.strip_suffix('*') {
+        cookie_name.starts_with(prefix)
+    } else {
+        cookie_name == pat
+    }
+}
+
+#[must_use]
+pub fn has_application_cookies(headers: &HeaderMap) -> bool {
+    parse_request_cookies(headers)
+        .iter()
+        .any(|(name, _)| !name.starts_with("__ditch_"))
+}
+
+#[must_use]
+pub fn match_cache_rule(
+    domain_cfg: &DomainConfig,
+    method: &Method,
+    uri_path: &str,
+    raw_query: Option<&str>,
+    host: &str,
+    headers: &HeaderMap,
+) -> Option<CacheRule> {
+    let opt = &domain_cfg.optimization;
+    if !opt.cache_enabled {
+        return None;
+    }
+    let is_static = matches!(domain_cfg.mode, DomainMode::Static { .. });
+    let cookies = parse_request_cookies(headers);
+    for rule in opt.cache_rules() {
+        if condition_matches(
+            &rule.when, method, uri_path, raw_query, host, headers, &cookies, is_static,
+        ) {
+            return Some(rule);
+        }
+    }
+    if let Some(ua) = opt.cache.under_attack
+        && ua.anonymous_html_secs > 0
+        && matches!(*method, Method::GET | Method::HEAD)
+        && !cookies
+            .iter()
+            .any(|(name, _)| !name.starts_with("__ditch_"))
+    {
+        return Some(CacheRule {
+            id: UNDER_ATTACK_HTML_RULE_ID.to_string(),
+            when: CacheCondition::default(),
+            action: CacheAction::Cache,
+            edge_ttl: EdgeTtl::RespectOrigin {
+                default_secs: ua.anonymous_html_secs,
+            },
+            browser_ttl: BrowserTtl::Respect,
+            status_ttl: BTreeMap::new(),
+            key: CacheKeyConfig::default(),
+            bypass_on_cookies: Vec::new(),
+            strip_set_cookie: false,
+            ignore_vary: false,
+        });
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn condition_matches(
+    when: &CacheCondition,
+    method: &Method,
+    uri_path: &str,
+    raw_query: Option<&str>,
+    host: &str,
+    headers: &HeaderMap,
+    cookies: &[(String, String)],
+    is_static: bool,
+) -> bool {
+    if when.methods.is_empty() {
+        if !matches!(*method, Method::GET | Method::HEAD) {
+            return false;
+        }
+    } else if !when
+        .methods
+        .iter()
+        .any(|m| m.eq_ignore_ascii_case(method.as_str()))
+    {
+        return false;
+    }
+
+    if let (Some(match_type), Some(pattern)) = (when.match_type.as_ref(), when.pattern.as_deref()) {
+        let matched = match match_type {
+            PathMatchType::Exact => uri_path == pattern,
+            PathMatchType::Prefix => uri_path.starts_with(pattern),
+            PathMatchType::Regex => regex::Regex::new(pattern)
+                .map(|re| re.is_match(uri_path))
+                .unwrap_or(false),
+        };
+        if !matched {
+            return false;
+        }
+    }
+
+    if !when.extensions.is_empty() {
+        let ext_ok = path_matches_extensions(uri_path, &when.extensions)
+            || (is_static
+                && uri_path.ends_with('/')
+                && path_matches_extensions("index.html", &when.extensions));
+        if !ext_ok {
+            return false;
+        }
+    }
+
+    if !when.hosts.is_empty() {
+        let norm_host = normalize_domain(host);
+        if !when.hosts.iter().any(|h| normalize_domain(h) == norm_host) {
+            return false;
+        }
+    }
+
+    if let Some(presence) = when.query {
+        let has_query = raw_query.is_some_and(|q| !q.is_empty());
+        match presence {
+            Presence::Present if !has_query => return false,
+            Presence::Absent if has_query => return false,
+            _ => {}
+        }
+    }
+
+    for cond in &when.headers {
+        let values: Vec<&str> = headers
+            .get_all(cond.name.as_str())
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        if values.is_empty() {
+            return false;
+        }
+        if let Some(expected) = &cond.equals
+            && !values.iter().any(|v| *v == expected)
+        {
+            return false;
+        }
+    }
+
+    for required in &when.cookies {
+        if !cookies
+            .iter()
+            .any(|(name, _)| cookie_matches_pattern(name, required))
+        {
+            return false;
+        }
+    }
+
+    true
+}
+
+#[must_use]
+pub fn should_bypass_on_cookies(headers: &HeaderMap, bypass_patterns: &[String]) -> bool {
+    if bypass_patterns.is_empty() {
+        return false;
+    }
+    let cookies = parse_request_cookies(headers);
+    bypass_patterns.iter().any(|pat| {
+        cookies
+            .iter()
+            .any(|(name, _)| cookie_matches_pattern(name, pat))
+    })
+}
+
+const UNKEYED_POISON_HEADERS: [&str; 7] = [
+    "x-forwarded-host",
+    "x-host",
+    "x-forwarded-server",
+    "x-original-url",
+    "x-rewrite-url",
+    "x-original-host",
+    "x-forwarded-scheme",
+];
+
+pub fn strip_unkeyed_poison_headers(headers: &mut HeaderMap, keyed_headers: &[String]) {
+    for name in UNKEYED_POISON_HEADERS {
+        if !keyed_headers.iter().any(|k| k.eq_ignore_ascii_case(name)) {
+            headers.remove(name);
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct CachePolicyDecision {
     pub ttl: Duration,
     pub override_header: Option<HeaderValue>,
+    pub strip_set_cookie: bool,
 }
 
 /// Evaluates origin `Cache-Control` headers. Client request `Cache-Control: no-cache` is
 /// deliberately ignored so attackers cannot bypass the RAM cache during an L7 flood.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn evaluate_cache_policy(
     req_headers: &HeaderMap,
     resp_headers: &HeaderMap,
-    opt: &OptimizationConfig,
+    opt: &crate::config::OptimizationConfig,
 ) -> Option<CachePolicyDecision> {
-    if !opt.cache_enabled || resp_headers.contains_key(SET_COOKIE) {
+    let rules = opt.cache_rules();
+    let rule = rules.first()?;
+    evaluate_rule_policy(req_headers, StatusCode::OK, resp_headers, rule)
+}
+
+#[must_use]
+pub(crate) fn evaluate_rule_policy(
+    req_headers: &HeaderMap,
+    status: StatusCode,
+    resp_headers: &HeaderMap,
+    rule: &CacheRule,
+) -> Option<CachePolicyDecision> {
+    if rule.action != CacheAction::Cache || req_headers.contains_key(AUTHORIZATION) {
+        return None;
+    }
+    if rule.id == UNDER_ATTACK_HTML_RULE_ID && !is_html_content_type(resp_headers) {
         return None;
     }
 
-    if opt.override_cache_control {
-        if opt.cache_ttl_secs == 0 {
+    let mut has_set_cookie = false;
+    for val in resp_headers.get_all(SET_COOKIE) {
+        has_set_cookie = true;
+        let raw = val.to_str().unwrap_or("");
+        if raw.trim_start().starts_with("__ditch_") {
             return None;
         }
-        let header = HeaderValue::from_str(&format!("public, max-age={}", opt.cache_ttl_secs)).ok();
-        return Some(CachePolicyDecision {
-            ttl: Duration::from_secs(opt.cache_ttl_secs),
-            override_header: header,
-        });
+    }
+    if has_set_cookie && !rule.strip_set_cookie {
+        return None;
+    }
+
+    if !rule.ignore_vary && !vary_is_allowed(resp_headers, &rule.key.headers) {
+        return None;
     }
 
     let directives = parse_cache_control(resp_headers);
-    if directives.no_store || directives.no_cache || directives.private {
-        return None;
+    if matches!(rule.edge_ttl, EdgeTtl::RespectOrigin { .. }) {
+        if directives.no_store || directives.no_cache || directives.private {
+            return None;
+        }
+        if !directives.saw_header && pragma_has_no_cache(resp_headers) {
+            return None;
+        }
     }
 
-    if !directives.saw_header && pragma_has_no_cache(resp_headers) {
-        return None;
-    }
-
-    if req_headers.contains_key(AUTHORIZATION)
-        && !directives.public
-        && directives.s_maxage.is_none()
-    {
-        return None;
-    }
-
-    let ttl_secs = if let Some(s_max) = directives.s_maxage {
-        s_max
-    } else if let Some(m_age) = directives.max_age {
-        m_age
+    let ttl_secs = if let Some(status_override) = lookup_status_ttl(&rule.status_ttl, status) {
+        status_override
+    } else if status == StatusCode::OK {
+        match rule.edge_ttl {
+            EdgeTtl::Override { secs } => secs,
+            EdgeTtl::RespectOrigin { default_secs } => {
+                if let Some(s_max) = directives.s_maxage {
+                    s_max
+                } else if let Some(m_age) = directives.max_age {
+                    m_age
+                } else if let Some(exp_secs) = parse_expires_ttl(resp_headers) {
+                    exp_secs
+                } else {
+                    default_secs
+                }
+            }
+        }
     } else {
-        opt.cache_ttl_secs
+        0
     };
 
     if ttl_secs == 0 {
         return None;
     }
 
+    let override_header = match rule.browser_ttl {
+        BrowserTtl::Respect => None,
+        BrowserTtl::Override { secs: 0 } => Some(HeaderValue::from_static("no-cache")),
+        BrowserTtl::Override { secs } => {
+            HeaderValue::from_str(&format!("public, max-age={secs}")).ok()
+        }
+    };
+
     Some(CachePolicyDecision {
         ttl: Duration::from_secs(ttl_secs),
-        override_header: None,
+        override_header,
+        strip_set_cookie: has_set_cookie && rule.strip_set_cookie,
     })
+}
+
+fn is_html_content_type(headers: &HeaderMap) -> bool {
+    headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| {
+            let media = ct.split(';').next().unwrap_or(ct).trim();
+            media.eq_ignore_ascii_case("text/html")
+                || media.eq_ignore_ascii_case("application/xhtml+xml")
+        })
+}
+
+fn lookup_status_ttl(status_ttl: &BTreeMap<String, u64>, status: StatusCode) -> Option<u64> {
+    if status_ttl.is_empty() {
+        return None;
+    }
+    let code = status.as_u16();
+    if let Some(exact) = status_ttl.get(&code.to_string()) {
+        return Some(*exact);
+    }
+    let class = code / 100;
+    for (k, v) in status_ttl {
+        if parse_status_key(k) == Some((class, true)) {
+            return Some(*v);
+        }
+    }
+    None
+}
+
+fn vary_is_allowed(headers: &HeaderMap, key_headers: &[String]) -> bool {
+    for val in headers.get_all(VARY) {
+        let Ok(raw) = val.to_str() else {
+            return false;
+        };
+        for part in raw.split(',') {
+            let token = part.trim();
+            if token.is_empty() {
+                continue;
+            }
+            if token == "*" {
+                return false;
+            }
+            if !token.eq_ignore_ascii_case("accept-encoding")
+                && !key_headers.iter().any(|h| h.eq_ignore_ascii_case(token))
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+pub fn extract_and_strip_cache_tags(headers: &mut HeaderMap) -> Vec<String> {
+    let mut tags = Vec::new();
+    for val in headers.get_all(&CACHE_TAG) {
+        if let Ok(raw) = val.to_str() {
+            for part in raw.split(|c: char| c == ',' || c.is_ascii_whitespace()) {
+                let trimmed = part.trim();
+                if !trimmed.is_empty() && !tags.iter().any(|t| t == trimmed) {
+                    tags.push(trimmed.to_string());
+                }
+            }
+        }
+    }
+    headers.remove(&CACHE_TAG);
+    tags
 }
 
 #[derive(Default)]
@@ -272,7 +979,6 @@ struct ParsedCacheControl {
     no_store: bool,
     no_cache: bool,
     private: bool,
-    public: bool,
     max_age: Option<u64>,
     s_maxage: Option<u64>,
 }
@@ -303,8 +1009,6 @@ fn parse_cache_control(headers: &HeaderMap) -> ParsedCacheControl {
                 out.no_cache = true;
             } else if name.eq_ignore_ascii_case("private") {
                 out.private = true;
-            } else if name.eq_ignore_ascii_case("public") {
-                out.public = true;
             } else if name.eq_ignore_ascii_case("max-age") {
                 out.max_age = Some(maybe_val.and_then(|v| v.parse::<u64>().ok()).unwrap_or(0));
             } else if name.eq_ignore_ascii_case("s-maxage") {
@@ -323,6 +1027,354 @@ fn pragma_has_no_cache(headers: &HeaderMap) -> bool {
         .filter_map(|v| v.to_str().ok())
         .flat_map(|s| s.split(','))
         .any(|tok| tok.trim().eq_ignore_ascii_case("no-cache"))
+}
+
+fn parse_expires_ttl(headers: &HeaderMap) -> Option<u64> {
+    let raw = headers.get(EXPIRES)?.to_str().ok()?;
+    let Some(exp_unix) = parse_http_date(raw) else {
+        return Some(0);
+    };
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    if exp_unix <= now_unix {
+        Some(0)
+    } else {
+        Some((exp_unix - now_unix) as u64)
+    }
+}
+
+/// Parses IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`), RFC 850 (`Sunday, 06-Nov-94 08:49:37 GMT`),
+/// or ANSI C `asctime()` (`Sun Nov  6 08:49:37 1994`) into Unix seconds.
+#[must_use]
+pub fn parse_http_date(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    let (day, month, year, hms) = if let Some((_, rest)) = s.split_once(',') {
+        let parts: Vec<&str> = rest.split_ascii_whitespace().collect();
+        if parts.len() == 5 && parts[4] == "GMT" {
+            let d: u32 = parts[0].parse().ok()?;
+            let m = parse_month(parts[1])?;
+            let y: i32 = parts[2].parse().ok()?;
+            (d, m, y, parts[3])
+        } else if parts.len() == 3 && parts[2] == "GMT" {
+            let mut dmy = parts[0].split('-');
+            let d: u32 = dmy.next()?.parse().ok()?;
+            let m = parse_month(dmy.next()?)?;
+            let y2: i32 = dmy.next()?.parse().ok()?;
+            let y = if y2 >= 70 { 1900 + y2 } else { 2000 + y2 };
+            (d, m, y, parts[1])
+        } else {
+            return None;
+        }
+    } else {
+        let parts: Vec<&str> = s.split_ascii_whitespace().collect();
+        if parts.len() != 5 {
+            return None;
+        }
+        let m = parse_month(parts[1])?;
+        let d: u32 = parts[2].parse().ok()?;
+        let y: i32 = parts[4].parse().ok()?;
+        (d, m, y, parts[3])
+    };
+
+    if !(1..=31).contains(&day) || year < 1970 {
+        return None;
+    }
+    let mut time_parts = hms.split(':');
+    let hour: u32 = time_parts.next()?.parse().ok()?;
+    let min: u32 = time_parts.next()?.parse().ok()?;
+    let sec: u32 = time_parts.next()?.parse().ok()?;
+    if time_parts.next().is_some() || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+
+    let days = days_from_civil(year, month, day)?;
+    Some(days * 86_400 + i64::from(hour) * 3_600 + i64::from(min) * 60 + i64::from(sec.min(59)))
+}
+
+fn parse_month(m: &str) -> Option<u32> {
+    match m {
+        "Jan" => Some(1),
+        "Feb" => Some(2),
+        "Mar" => Some(3),
+        "Apr" => Some(4),
+        "May" => Some(5),
+        "Jun" => Some(6),
+        "Jul" => Some(7),
+        "Aug" => Some(8),
+        "Sep" => Some(9),
+        "Oct" => Some(10),
+        "Nov" => Some(11),
+        "Dec" => Some(12),
+        _ => None,
+    }
+}
+
+fn days_from_civil(year: i32, month: u32, day: u32) -> Option<i64> {
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return None,
+    };
+    if day > max_day {
+        return None;
+    }
+    let y = i64::from(year) - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(month);
+    let d = u64::from(day);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + doe as i64 - 719_468)
+}
+
+#[must_use]
+pub fn client_conditional_matches(req_headers: &HeaderMap, cached_headers: &HeaderMap) -> bool {
+    if req_headers.contains_key(http::header::IF_NONE_MATCH) {
+        let Some(cached_etag) = cached_headers.get(ETAG).and_then(|v| v.to_str().ok()) else {
+            return false;
+        };
+        let cached_weak = strip_weak_etag(cached_etag);
+        for val in req_headers.get_all(http::header::IF_NONE_MATCH) {
+            let Ok(raw) = val.to_str() else {
+                continue;
+            };
+            if raw.trim() == "*" {
+                return true;
+            }
+            for candidate in raw.split(',') {
+                let candidate = candidate.trim();
+                if !candidate.is_empty() && strip_weak_etag(candidate) == cached_weak {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    if let Some(ims) = req_headers
+        .get(http::header::IF_MODIFIED_SINCE)
+        .and_then(|v| v.to_str().ok())
+        && let Some(lm) = cached_headers
+            .get(LAST_MODIFIED)
+            .and_then(|v| v.to_str().ok())
+    {
+        if ims.trim() == lm.trim() {
+            return true;
+        }
+        if let (Some(ims_ts), Some(lm_ts)) = (parse_http_date(ims), parse_http_date(lm)) {
+            return lm_ts <= ims_ts;
+        }
+    }
+
+    false
+}
+
+fn strip_weak_etag(etag: &str) -> &str {
+    let trimmed = etag.trim();
+    trimmed
+        .strip_prefix("W/")
+        .or_else(|| trimmed.strip_prefix("w/"))
+        .unwrap_or(trimmed)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ByteRangeSpec {
+    NotPresent,
+    Satisfiable { start: usize, end: usize },
+    Unsatisfiable,
+}
+
+#[must_use]
+pub fn parse_byte_range(
+    req_headers: &HeaderMap,
+    cached_headers: &HeaderMap,
+    total_len: usize,
+) -> ByteRangeSpec {
+    let Some(raw_range) = req_headers
+        .get(http::header::RANGE)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return ByteRangeSpec::NotPresent;
+    };
+
+    if let Some(if_range) = req_headers
+        .get(http::header::IF_RANGE)
+        .and_then(|v| v.to_str().ok())
+    {
+        let if_range = if_range.trim();
+        let matches = if if_range.starts_with('"') || if_range.starts_with("W/\"") {
+            cached_headers
+                .get(ETAG)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|etag| etag.trim() == if_range)
+        } else {
+            cached_headers
+                .get(LAST_MODIFIED)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|lm| lm.trim() == if_range)
+        };
+        if !matches {
+            return ByteRangeSpec::NotPresent;
+        }
+    }
+
+    let Some(spec) = raw_range.trim().strip_prefix("bytes=") else {
+        return ByteRangeSpec::NotPresent;
+    };
+    if spec.contains(',') {
+        return ByteRangeSpec::NotPresent;
+    }
+    if total_len == 0 {
+        return ByteRangeSpec::Unsatisfiable;
+    }
+    let Some((start_str, end_str)) = spec.trim().split_once('-') else {
+        return ByteRangeSpec::Unsatisfiable;
+    };
+    let (start_str, end_str) = (start_str.trim(), end_str.trim());
+    if start_str.is_empty() {
+        let Ok(suffix) = end_str.parse::<usize>() else {
+            return ByteRangeSpec::Unsatisfiable;
+        };
+        if suffix == 0 {
+            return ByteRangeSpec::Unsatisfiable;
+        }
+        let start = total_len.saturating_sub(suffix);
+        ByteRangeSpec::Satisfiable {
+            start,
+            end: total_len - 1,
+        }
+    } else {
+        let Ok(start) = start_str.parse::<usize>() else {
+            return ByteRangeSpec::Unsatisfiable;
+        };
+        if start >= total_len {
+            return ByteRangeSpec::Unsatisfiable;
+        }
+        let end = if end_str.is_empty() {
+            total_len - 1
+        } else {
+            let Ok(parsed_end) = end_str.parse::<usize>() else {
+                return ByteRangeSpec::Unsatisfiable;
+            };
+            if parsed_end < start {
+                return ByteRangeSpec::Unsatisfiable;
+            }
+            parsed_end.min(total_len - 1)
+        };
+        ByteRangeSpec::Satisfiable { start, end }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CacheTestRequest {
+    pub url: String,
+    #[serde(default = "default_test_method")]
+    pub method: String,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub cookies: BTreeMap<String, String>,
+}
+
+fn default_test_method() -> String {
+    "GET".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CacheTestResult {
+    pub matched_rule: Option<String>,
+    pub action: Option<CacheAction>,
+    pub bypassed_by_cookie: bool,
+    pub cache_key: Option<String>,
+    pub edge_ttl: Option<EdgeTtl>,
+    pub browser_ttl: Option<BrowserTtl>,
+}
+
+#[must_use]
+pub fn evaluate_request_for_test(
+    domain_cfg: &DomainConfig,
+    req: &CacheTestRequest,
+) -> CacheTestResult {
+    let method = Method::from_bytes(req.method.trim().as_bytes()).unwrap_or(Method::GET);
+    let (maybe_host, pq) = split_url_target(&req.url);
+    let host = maybe_host.unwrap_or_else(|| normalize_domain(&domain_cfg.domain).into_owned());
+    let (path, raw_query) = match pq.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (pq.as_str(), None),
+    };
+
+    let mut headers = HeaderMap::new();
+    for (k, v) in &req.headers {
+        if let (Ok(name), Ok(val)) = (
+            HeaderName::from_bytes(k.as_bytes()),
+            HeaderValue::from_str(v),
+        ) {
+            headers.append(name, val);
+        }
+    }
+    if !req.cookies.is_empty() {
+        let joined = req
+            .cookies
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        if let Ok(val) = HeaderValue::from_str(&joined) {
+            headers.append(COOKIE, val);
+        }
+    }
+
+    let Some(rule) = match_cache_rule(domain_cfg, &method, path, raw_query, &host, &headers) else {
+        return CacheTestResult {
+            matched_rule: None,
+            action: None,
+            bypassed_by_cookie: false,
+            cache_key: None,
+            edge_ttl: None,
+            browser_ttl: None,
+        };
+    };
+
+    let bypassed_by_cookie = rule.action == CacheAction::Cache
+        && should_bypass_on_cookies(&headers, &rule.bypass_on_cookies);
+    let cache_key = if rule.action == CacheAction::Cache && !bypassed_by_cookie {
+        let domain = normalize_domain(&domain_cfg.domain).into_owned();
+        let key = CacheKey::build(
+            &domain,
+            &host,
+            path,
+            raw_query,
+            &headers,
+            &rule.key,
+            CacheVariant::Identity,
+        );
+        Some(key.display_key())
+    } else {
+        None
+    };
+
+    CacheTestResult {
+        matched_rule: Some(rule.id),
+        action: Some(if bypassed_by_cookie {
+            CacheAction::Bypass
+        } else {
+            rule.action
+        }),
+        bypassed_by_cookie,
+        cache_key,
+        edge_ttl: Some(rule.edge_ttl),
+        browser_ttl: Some(rule.browser_ttl),
+    }
 }
 
 #[must_use]
@@ -344,6 +1396,7 @@ pub fn path_matches_extensions(uri_path: &str, configured_extensions: &[String])
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::OptimizationConfig;
 
     #[test]
     fn matches_configured_extensions_with_or_without_leading_dot() {
@@ -392,6 +1445,37 @@ mod tests {
                 .as_ref()
                 .and_then(|v| v.to_str().ok()),
             Some("public, max-age=600")
+        );
+    }
+
+    #[test]
+    fn query_key_normalizes_and_filters_parameters() {
+        let q = Some("b=2&a=1&utm=x&b=1");
+        assert_eq!(normalize_query(q, &QueryKey::Include), "a=1&b=1&b=2&utm=x");
+        assert_eq!(normalize_query(q, &QueryKey::Ignore), "");
+        assert_eq!(
+            normalize_query(q, &QueryKey::Only(vec!["b".to_string()])),
+            "b=1&b=2"
+        );
+        assert_eq!(
+            normalize_query(q, &QueryKey::Except(vec!["utm".to_string()])),
+            "a=1&b=1&b=2"
+        );
+    }
+
+    #[test]
+    fn http_dates_parse_across_rfc_formats() {
+        assert_eq!(
+            parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT"),
+            Some(784_111_777)
+        );
+        assert_eq!(
+            parse_http_date("Sunday, 06-Nov-94 08:49:37 GMT"),
+            Some(784_111_777)
+        );
+        assert_eq!(
+            parse_http_date("Sun Nov  6 08:49:37 1994"),
+            Some(784_111_777)
         );
     }
 }

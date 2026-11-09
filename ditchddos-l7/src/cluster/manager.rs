@@ -448,10 +448,21 @@ impl ClusterManager {
     }
 
     pub async fn purge_cache(&self, domain: &str) -> Vec<NodeReply<()>> {
+        self.purge_cache_matching(domain, &crate::optimization::PurgeRequest::default())
+            .await
+    }
+
+    pub async fn purge_cache_matching(
+        &self,
+        domain: &str,
+        target: &crate::optimization::PurgeRequest,
+    ) -> Vec<NodeReply<()>> {
         let domain = Arc::new(domain.to_owned());
+        let target = Arc::new(target.clone());
         self.on_every_node(move |client, node| {
             let domain = Arc::clone(&domain);
-            async move { client.purge_cache(&node, &domain).await }
+            let target = Arc::clone(&target);
+            async move { client.purge_cache(&node, &domain, &target).await }
         })
         .await
     }
