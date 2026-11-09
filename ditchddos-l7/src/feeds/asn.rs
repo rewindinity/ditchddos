@@ -125,21 +125,12 @@ pub fn resolve_asns(config: &FeedsConfig) -> Result<Option<ResolvedAsns>, String
         .schedule
         .clone()
         .unwrap_or_else(|| FeedSchedule::Every(DEFAULT_EVERY.to_string()));
-    let schedule =
-        Schedule::parse(&schedule_config).map_err(|err| format!("feeds.asns.schedule: {err}"))?;
-    if schedule != Schedule::Manual {
-        match schedule.shortest_gap(unix_now() as i64) {
-            None => return Err("feeds.asns.schedule never runs".to_string()),
-            Some(gap) if gap < super::MIN_RIPE_INTERVAL_SECS => {
-                return Err(format!(
-                    "feeds.asns.schedule runs {} minutes apart; RIPEstat jobs run at most every {} hours",
-                    gap / 60,
-                    super::MIN_RIPE_INTERVAL_SECS / 3600
-                ));
-            }
-            Some(_) => {}
-        }
-    }
+    let schedule = super::check_schedule(
+        &schedule_config,
+        unix_now() as i64,
+        super::MIN_RIPE_INTERVAL_SECS,
+    )
+    .map_err(|err| format!("feeds.asns.schedule: {err}"))?;
     let max_shrink_milli = asns
         .max_shrink_ratio
         .map_or(DEFAULT_SHRINK_MILLI, |ratio| ratio.milli());

@@ -51,17 +51,7 @@ pub(crate) async fn serve_request(
     let (number, in_flight) = activity.begin_request();
     let http1 = req.version() <= Version::HTTP_11;
     let req: Request<ReqBody> = req.map(|incoming| incoming.map_err(BodyError::Hyper).boxed());
-    let mut resp = dispatch_request(
-        req,
-        meta,
-        &shared.config_engine,
-        shared.acme_challenges.as_ref(),
-        shared.handler.as_ref(),
-        shared.quic_port,
-        &shared.resolver,
-        &shared.under_attack,
-    )
-    .await;
+    let mut resp = dispatch_request(req, meta, &shared).await;
 
     if http1
         && max_requests > 0

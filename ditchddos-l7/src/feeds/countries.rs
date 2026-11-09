@@ -178,21 +178,9 @@ pub fn resolve_countries(config: &FeedsConfig) -> Result<Option<ResolvedCountrie
         .schedule
         .clone()
         .unwrap_or_else(|| FeedSchedule::Every(DEFAULT_EVERY.to_string()));
-    let schedule = Schedule::parse(&schedule_config)
-        .map_err(|err| format!("feeds.countries.schedule: {err}"))?;
-    if schedule != Schedule::Manual {
-        match schedule.shortest_gap(unix_now() as i64) {
-            None => return Err("feeds.countries.schedule never runs".to_string()),
-            Some(gap) if gap < MIN_RIPE_INTERVAL_SECS => {
-                return Err(format!(
-                    "feeds.countries.schedule runs {} minutes apart; RIPEstat jobs run at most every {} hours",
-                    gap / 60,
-                    MIN_RIPE_INTERVAL_SECS / 3600
-                ));
-            }
-            Some(_) => {}
-        }
-    }
+    let schedule =
+        super::check_schedule(&schedule_config, unix_now() as i64, MIN_RIPE_INTERVAL_SECS)
+            .map_err(|err| format!("feeds.countries.schedule: {err}"))?;
     let max_shrink_milli = countries
         .max_shrink_ratio
         .map_or(DEFAULT_SHRINK_MILLI, |ratio| ratio.milli());
@@ -1222,7 +1210,7 @@ mod tests {
                     chosen.schedule = Some(FeedSchedule::Every("1h".into()));
                     c.countries = Some(chosen);
                 },
-                "every 6 hours",
+                "the minimum is 6 hours",
             ),
             (
                 |c| {

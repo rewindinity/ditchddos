@@ -122,6 +122,10 @@ In `examples/configs/`, each passing `check-config` for its role (`tests/example
   `worker-<host>.pem` and `.key` to that worker.
 - `behind-load-balancer.json`: L7 only behind a TCP load balancer sending PROXY protocol v2, with an
   upstream group and a backup backend, and the panel on a private address.
+- `feeds.json`: uptime monitor and bitwire feeds, country sets from RIPEstat, ASN sets and groups,
+  and the XDP sets they fill.
+- `cache-rules.json`: ordered cache rules with custom keys, stale serving and collapsing, and
+  automatic Under Attack mode.
 
 Replace the placeholder API keys (`openssl rand -hex 32`, the same on the panel and its workers).
 `server_secret_key` is left out: a node generates one on its first start, and a panel pushes its own.
@@ -148,6 +152,8 @@ has a default, so a file needs only what differs; the panel edits all of it. A n
 | `logging`          | `format`: `text` or `json`.                                                                                                |
 | `notifications`    | Discord webhooks (kept on the panel node) and the attack detection thresholds every WAF node uses.                         |
 | `feeds`            | Lists that update themselves into `ipsets/`, and the country sets, below.                                                  |
+| `under_attack`     | How Under Attack mode challenges and tightens, and when it turns on by itself, below.                                     |
+| `cache`            | This node's `disk` tier for large cached objects, below. Never pushed by a panel.                                         |
 | `ja4_tool_fingerprints` | JA4 fingerprints of tools, added to the built-in list for every domain.                                               |
 | `global_cache_max_bytes` | Memory for the response cache across domains (1 GiB).                                                                |
 | `domains`          | One entry per protected domain or `*.wildcard`, below.                                                                     |
@@ -173,8 +179,8 @@ Each entry of `domains`:
 | `tls`          | `{ "mode": "acme" }` (default) or `{ "mode": "custom", "cert_path", "key_path", "sync_to_workers" }`.                      |
 | `protocols`    | `http1`, `http2`, `http3`, `tls12`, `tls13`, all on.                                                                       |
 | `limits`       | Request body (2 MiB), backend timeouts, WebSocket limits, streams per connection.                                          |
-| `optimization` | Cache (on, 1 h, by extension) and gzip (on, from 1 KiB).                                                                   |
-| `waf`          | IP lists, malicious, ASN and GeoIP set rules, anti-bot and JA4 actions, path filter, rate limits (100 requests in 10 s, then a challenge; 300, then a one-hour ban) and per-path rate limits. |
+| `optimization` | Gzip (on, from 1 KiB) and the cache: ordered `cache.rules`, or the legacy extension list (on, 1 h), below.                |
+| `waf`          | IP lists, malicious, ASN and GeoIP set rules, anti-bot and JA4 actions, path filter with `lfi`, rate limits (100 requests in 10 s, then a challenge; 300, then a one-hour ban), per-path rate limits, and `under_attack` overrides. |
 | `challenge`    | `active_type` (`js_pow`, `total_basic`, `math`, `color`, `balloons`, `turnstile`), tiers, clearance lifetime (30 min), proof-of-work difficulty. |
 | `uptime_monitor` | Lets uptime monitors through without challenges, verified by IP, user agent or both.                                     |
 | `error_pages`  | `empty_body`, `default_template` or `custom_html` with templates in `templates/errors/`.                                  |
@@ -243,6 +249,128 @@ and `GET /api/asns/{name}/history`.
 `ditchddos feeds update countries` and `ditchddos feeds update asns` run the RIPEstat jobs now;
 `ditchddos feeds update` runs every feed and both jobs.
 
+### Under Attack mode
+
+While a domain is in the mode, every request that passes the ACME router, the ban check, the uptime
+fast path, the whitelist and the WAF also needs a clearance of at least `challenge` (proof of work
+by default, with `pow_extra_zeros` more). Rate limits are multiplied by `rate_limit_factor`, stale
+cache entries are served for longer, and the challenge page says the site is under heightened
+protection.
+
+```json
+"under_attack": {
+  "auto": true,
+  "auto_on_l3": false,
+  "cluster_wide": false,
+  "min_active_secs": 900,
+  "auto_off_after_secs": 600,
+  "challenge": "js_pow",
+  "pow_extra_zeros": 1,
+  "require_fresh": true,
+  "clearance_ttl_secs": 600,
+  "rate_limit_factor": 0.5,
+  "cache_anonymous_html_secs": 0,
+  "bypass_paths": [{ "match_type": "prefix", "pattern": "/api/" }],
+  "bypass_sets": ["uptime-monitors"],
+  "api_paths_action": "pass"
+}
+```
+
+- **Switching.** By hand in the panel (Overview, the Domains list and each domain), with
+  `POST /api/domains/{name}/under-attack` or `POST /api/under-attack` for every domain
+  (`{ "mode": "on" | "off" | "auto", "for_secs": 3600 }`), or with
+  `ditchddos under-attack on|off|auto|status [domain] [--for 1h]` on the node. A timed `off` holds
+  automatic activation back for that long.
+- **Automatically.** `auto` turns the mode on when the attack detector opens an L7 incident for the
+  domain, on the node that sees it, without asking the panel; `auto_on_l3` does so for every domain of
+  a node with an L3 incident; `cluster_wide` has the panel turn it on everywhere. It stays on for at
+  least `min_active_secs` and turns off `auto_off_after_secs` after the incident ends.
+- **Fresh clearances.** With `require_fresh`, a clearance issued before the mode turned on is
+  refused. Clearance cookies carry the time they were issued for this; those issued by earlier
+  releases carry none and are never fresh. `clearance_ttl_secs` shortens the clearances issued while
+  the mode is on.
+- **API paths.** A fetch call cannot solve a challenge page, so `bypass_paths` and `bypass_sets` (IP
+  sets, `AS<n>`, `group:<name>` or addresses) are never challenged. `api_paths_action` `pass` leaves
+  them to the rate limits; `drop` refuses them.
+- **L3.** On a node where any domain is in the mode, `xdp.under_attack.synproxy` (`on` by default)
+  forces the SYN proxy on, and `xdp.under_attack.limits` (shaped like `xdp.node_limits`) tightens the
+  XDP limits.
+- **State.** The panel's switches are in `state/under_attack.json`, pushed to every worker; a node's
+  own automatic activations are in `state/under_attack-local.json`. Both survive a restart.
+- **Visibility.** Notifications `under_attack_on` and `under_attack_off`, the gauge
+  `ditchddos_under_attack{domain,source}`, the activity log for manual changes, and a badge in the
+  panel while any domain on any node is in the mode.
+
+A domain's `waf.under_attack` holds any of the same fields, which then replace the global ones for
+that domain.
+
+### Cache rules
+
+`optimization.cache.rules` are tried in order, and the first match decides. Without them, the legacy
+`cache_enabled`, `cache_ttl_secs`, `override_cache_control` and `cached_extensions` act as one rule
+named `legacy`.
+
+```json
+"cache": {
+  "rules": [
+    { "id": "api", "when": { "match_type": "prefix", "pattern": "/api/" }, "action": "bypass" },
+    { "id": "static", "when": { "extensions": [".css", ".js", ".woff2", ".mp4"] }, "action": "cache",
+      "edge_ttl": { "mode": "override", "secs": 86400 },
+      "browser_ttl": { "mode": "override", "secs": 3600 }, "key": { "query": "ignore" } }
+  ],
+  "serve_stale": { "while_revalidate_secs": 60, "if_error_secs": 86400 },
+  "collapse_misses": true,
+  "max_object_bytes": 67108864,
+  "collapse_max_bytes": 8388608,
+  "collapse_wait_ms": 5000
+}
+```
+
+- **Conditions** (`when`): `match_type` and `pattern` (exact, prefix or regex), `extensions`,
+  `methods` (GET and HEAD when empty), `hosts`, `query` (`present` or `absent`), `headers`
+  (`{ "name", "equals" }`) and `cookies`.
+- **TTLs.** `edge_ttl` is `respect_origin` (Cache-Control and Expires, else `default_secs`) or
+  `override`; `status_ttl` sets one per status or class (`"404": 60`, `"5xx": 0`); `browser_ttl` is
+  `respect` or `override`.
+- **Key.** Domain, host, path and encoding always count. `key.query` is `include` (sorted),
+  `ignore`, `{ "only": [...] }` or `{ "except": [...] }`; `key.headers` and `key.cookies` add more.
+  A `Vary` on anything else is not stored unless the rule has `ignore_vary`.
+- **Never stored:** answers that set cookies (unless `strip_set_cookie`, and never DitchDDoS's own),
+  answers to requests with `Authorization`, `private` or `no-store` under `respect_origin`, and
+  challenge and error pages. Headers outside the key are not forwarded to the backend.
+- **Serving.** HEAD from the GET entry, ranges as `206`, conditionals as `304`, `Age`, and `X-Cache`
+  (`HIT`, `MISS`, `EXPIRED`, `STALE`, `UPDATING`, `REVALIDATED` or `BYPASS`). An expired entry with a
+  validator is revalidated; `serve_stale` serves it during one background refresh, or while the
+  backend fails. On a miss only one request per key reaches the origin; the others wait for it.
+- **Purge.** `POST /api/domains/{name}/purge` with `{ "urls": [], "prefixes": [], "tags": [] }` on
+  every node; tags come from the origin's `Cache-Tag`, which clients never see.
+
+The node's top-level `cache.disk` keeps objects larger than `ram_max_object_bytes` (1 MiB) in files,
+least recently used out first, across restarts:
+
+```json
+"cache": { "disk": { "path": "/var/cache/ditchddos", "max_bytes": 10737418240 } }
+```
+
+The unit's `CacheDirectory=ditchddos` makes `/var/cache/ditchddos` writable for the service. A
+directory that cannot be used leaves the tier off and says so in the journal.
+
+### File inclusion (LFI)
+
+`waf.path_filter.lfi` catches traversal, absolute paths to well-known files, stream wrappers and NUL
+bytes in the path, the query (`inspect_query`), cookies (`inspect_cookies`) and the first
+`inspect_form_body_bytes` of form bodies, after `%u`, full-width and repeated percent decoding.
+`extra_targets` adds files of your own to the built-in list. Each finding has its own rule ID
+(`lfi-traversal`, `lfi-target`, `lfi-wrapper`, `lfi-nul`) in logs and metrics.
+
+### SYN proxy and QUIC validation
+
+`xdp.synproxy` sets `mode` (`off`, `on`, `auto`), when `auto` turns it on (`auto_above_pps` SYNs a
+second for `auto_after_secs`) and off again (`auto_off_after_secs`), the SYN-ACK budget
+(`synack_max_pps`, `synack_burst`) and how long a source that completed a handshake skips cookies
+(`validated_ttl_secs`). `xdp.quic` sets `enabled` and the per-source rates of Initial packets and of
+unknown versions. The L3 README explains both.
+
 ### The base directory
 
 ```
@@ -253,12 +381,29 @@ and `GET /api/asns/{name}/history`.
 ├── certs/custom/     certificates you provide
 ├── certs/cluster/    the cluster CA and certificates made by the setup
 ├── templates/errors/ custom error pages
-├── state/            bans, ban snapshot, panel certificate, activity log, control socket (0700)
+├── state/            bans, ban snapshot, Under Attack switches, panel certificate, activity log,
+│                     control socket (0700)
 ├── setup-token       while the browser setup waits
 └── panel-initial-password   only for a hand-written file without a password hash
 ```
 
 ## Upgrade notes
+
+From 6.18 to Stage 7:
+
+1. **New maps and programs.** `ditchddos-l3` gains `xdp_synproxy_config`, `xdp_synproxy_keys`,
+   `xdp_synproxy_ports`, `xdp_synproxy_stats`, `xdp_syn_validated`, `xdp_quic_config` and
+   `xdp_quic_keys`, and TC programs on ingress and egress. Install it and attach again
+   (`systemctl reload ditchddos-xdp@IFACE`). Until then L7 runs without the SYN proxy and QUIC
+   validation, logs the missing maps, shows them in the panel's Firewall view, and
+   `ditchddos check-config` warns about them.
+2. **Kernel.** The full SYN proxy needs 6.9 or later; before that only the SYN-ACK budget applies.
+3. **Clearance cookies** now carry their issue time. Existing ones stay valid, but never count as
+   fresh for `under_attack.require_fresh`.
+4. **New sections.** `feeds`, `under_attack`, top-level `cache`, `optimization.cache`,
+   `waf.path_filter.lfi`, `xdp.synproxy`, `xdp.quic` and `xdp.under_attack`. All have defaults, so
+   existing files work unchanged; legacy cache settings become the rule `legacy`.
+5. **Unit.** `ditchddos.service` gains `CacheDirectory=ditchddos` for the disk cache.
 
 From the releases before packaging (6.18):
 
@@ -292,6 +437,8 @@ by a private virtual link: a target installed with `make install` and run by sys
 the link, and an attacker. It needs `/dev/kvm` and `hping3`, and no root. `tests/deploy/vm-systemd.sh`
 uses the same guests to check the installation itself: the units, the account, its capabilities and
 its access to the maps.
+
+### 6.18
 
 Recorded on 2026-11-05 with an AMD Ryzen 9 7900X host, kernel 7.2.14, QEMU 11.1.3 and a release
 build. The target has 4 vCPUs and 2 GiB; `e2e.test` keeps the default protection (CLI tools let
@@ -333,7 +480,51 @@ Target CPU and softirq are shares of all four vCPUs; L7 CPU is a share of one.
 
 The virtual link is one QEMU thread per direction and tops out at about 270,000 packets a second,
 which caps every packet flood above. Run it with
-`tests/deploy/load-test.sh` (about five minutes; `SECONDS_PER_PHASE` changes the length of a phase).
+`tests/deploy/load-test.sh` (about eight minutes; `SECONDS_PER_PHASE` changes the length of a phase).
+
+### Stage 7
+
+Recorded on 2026-11-09, same host and guests, the target with 4 GiB for the feed phase. The phases of
+6.18 run as before, now with the SYN proxy on `auto`, QUIC validation on, and the column Stage 7 for
+what they add. Three phases are new:
+
+- **http-cache-flood:** 256 connections on one cacheable URL of `cache.test`, a proxy whose origin
+  counts the requests that reach it.
+- **http-flood-under-attack:** the attacker switches `ua.test` into Under Attack mode through the
+  panel and floods it, while the probe is a real Chromium (`browser-probe.mjs`) visiting once a
+  second in a fresh browser context; its latency is the time from the request to the page, the
+  proof of work included.
+- **feed-update:** during a paced SYN flood, the attacker has the target fetch a list of 4.6 million
+  addresses (`"layers": ["xdp"]`) from it, which goes through the guards into XDP.
+
+| Phase | Attacker | Packets in/s | XDP drops/s | Target CPU | softirq | L7 CPU | L7 RSS | Bans | Probe | Stage 7 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| idle |  | 0 | 0 | 2% | 0% | 0% | 22 MB | 0 |  |  |
+| http-capacity | 30,126 req/s, p50 6.67 ms, p99 17.01 ms, errors 0 (200: 608,019) | 62,333 | 0 | 90% | 6% | 325% | 45 MB | 0 |  | SYN proxy: 31 SYN-ACKs/s, 0 over budget/s |
+| https-capacity | 29,046 req/s, p50 7.39 ms, p99 16.93 ms, errors 0 (200: 587,179) | 59,618 | 0 | 89% | 6% | 322% | 51 MB | 0 |  | SYN proxy: 30 SYN-ACKs/s, 0 over budget/s |
+| tls-handshake | 15,908 handshakes/s, p50 3.38 ms, p99 214.29 ms, errors 22 (343,121) | 139,157 | 0 | 85% | 15% | 272% | 51 MB | 0 |  |  |
+| http-flood | 3,555 req/s, p50 1.42 ms, p99 15.85 ms, errors 2,560 (200: 25,400, 307: 50,800, 429: 285) | 456 | 420 | 2% | 0% | 1% | 50 MB | 254 | 99/99 ok, p50 0.50 ms |  |
+| syn-flood | 307,337 packets/s sent | 139,216 | 29,759 | 13% | 9% | 1% | 50 MB | 254 | 2/11 ok, p50 0.63 ms | SYN proxy: 108,208 SYN-ACKs/s, 29,720 over budget/s |
+| syn-flood-paced | 54,056 packets/s sent | 54,685 | 15 | 8% | 5% | 1% | 50 MB | 254 | 100/100 ok, p50 0.55 ms | SYN proxy: 53,477 SYN-ACKs/s, 0 over budget/s |
+| syn-flood-one-source | 303,313 packets/s sent | 259,111 | 258,838 | 8% | 4% | 1% | 50 MB | 254 | 36/36 ok, p50 4.84 ms | SYN proxy: 137 SYN-ACKs/s, 0 over budget/s |
+| udp-amplification | 304,457 packets/s sent | 251,724 | 246,146 | 8% | 4% | 0% | 50 MB | 254 | 5/12 ok, p50 105.60 ms |  |
+| udp-443 | 306,740 packets/s sent | 259,570 | 256,408 | 8% | 4% | 3% | 50 MB | 254 | 26/28 ok, p50 5.00 ms |  |
+| http-cache-flood | 43,841 req/s, p50 1.12 ms, p99 208.39 ms, errors 120 (200: 907,520) | 95,201 | 22 | 42% | 11% | 110% | 50 MB | 254 | 88/88 ok, p50 1.28 ms | 1 origin request |
+| http-flood-under-attack | 1,804 req/s, p50 1.06 ms, p99 2.23 ms, errors 2,560 (307: 38,100, 429: 255) | 294 | 282 | 2% | 0% | 0% | 51 MB | 508 | 19/19 ok, p50 412 ms |  |
+| feed-update | 54,141 packets/s sent | 54,868 | 80 | 32% | 6% | 88% | 345 MB | 508 | 100/100 ok, p50 0.56 ms | SYN proxy: 54,684 SYN-ACKs/s, 0 over budget/s; update updated, 4,549,384 entries in 2.5 s |
+
+- **SYN flood from random sources:** XDP now answers every SYN with a cookie and caps the replies at
+  the default budget of 100,000 a second, dropping the rest (29,700 a second here). The target
+  spends 13% of its CPU instead of 16%, and the kernel sees none of these SYNs. The replies still
+  fill the virtual link at full rate, so the probe fares no better than before; a budget below what
+  the uplink carries (`xdp.synproxy.synack_max_pps`) is what keeps room for real traffic.
+- **UDP garbage to 443:** XDP now drops it as packets that carry no connection ID this server
+  issued, 256,000 a second, and L7 spends 3% of a core instead of 61%.
+- **Cache:** 907,520 answers from one origin request, at 44,000 a second.
+- **Under Attack:** every browser visit reached the page, after 412 ms in the middle case, while
+  the flood was challenged and its sources banned.
+- **Feed update:** 4,549,384 entries fetched, guarded and applied in 2.5 s, with all 100 probe
+  requests answered while XDP took the list; L7 peaked at 345 MB.
 
 ### The bitwire list
 

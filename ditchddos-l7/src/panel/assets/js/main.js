@@ -14,7 +14,10 @@ import * as logs from "./views/logs.js";
 import * as notifications from "./views/notifications.js";
 import * as overview from "./views/overview.js";
 import * as settings from "./views/settings.js";
+import { isActive } from "./views/underattack.js";
 import * as waf from "./views/waf.js";
+
+const BADGE_REFRESH_MS = 30_000;
 
 const VIEWS = [
   ["overview", "Overview", "bx-pulse", overview],
@@ -152,14 +155,15 @@ async function refreshUnderAttackBadge(frame) {
   if (!frame?.uaBadge) return;
   try {
     const ua = await api.underAttack();
-    const active = ua.global || (ua.domains ?? []).some((d) => d.active);
-    frame.uaBadge.hidden = !active;
+    frame.uaBadge.hidden = !(ua.domains ?? []).some(isActive);
   } catch {
     frame.uaBadge.hidden = true;
   }
 }
 
 window.addEventListener("under-attack-changed", () => refreshUnderAttackBadge(frame));
+// Automatic activations happen without anyone here, so the badge looks again on its own.
+setInterval(() => refreshUnderAttackBadge(frame), BADGE_REFRESH_MS);
 
 async function route(frame) {
   const { name, params } = parseHash();

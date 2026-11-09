@@ -285,6 +285,52 @@ pub fn parse_status_key(key: &str) -> Option<(u16, bool)> {
     }
 }
 
+/// The node's own cache settings. Never pushed by the panel, since a path is per machine.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NodeCacheConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disk: Option<DiskCacheConfig>,
+}
+
+/// Objects larger than `ram_max_object_bytes` are kept in files under `path` instead of memory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiskCacheConfig {
+    pub path: std::path::PathBuf,
+    pub max_bytes: u64,
+    #[serde(default = "default_ram_max_object_bytes")]
+    pub ram_max_object_bytes: u64,
+}
+
+pub const DEFAULT_RAM_MAX_OBJECT_BYTES: u64 = 1024 * 1024;
+const MIN_DISK_BYTES: u64 = 16 * 1024 * 1024;
+
+const fn default_ram_max_object_bytes() -> u64 {
+    DEFAULT_RAM_MAX_OBJECT_BYTES
+}
+
+pub fn validate_node_cache(cache: &NodeCacheConfig) -> Result<(), String> {
+    let Some(disk) = &cache.disk else {
+        return Ok(());
+    };
+    if !disk.path.is_absolute() {
+        return Err(format!(
+            "cache.disk.path `{}` is not absolute",
+            disk.path.display()
+        ));
+    }
+    if disk.max_bytes < MIN_DISK_BYTES {
+        return Err(format!("cache.disk.max_bytes is at least {MIN_DISK_BYTES}"));
+    }
+    if disk.ram_max_object_bytes > MAX_OBJECT_BYTES_CEILING {
+        return Err(format!(
+            "cache.disk.ram_max_object_bytes is at most {MAX_OBJECT_BYTES_CEILING}"
+        ));
+    }
+    Ok(())
+}
+
 pub fn validate_cache(optimization: &OptimizationConfig, domain: &str) -> Result<(), String> {
     let cache = &optimization.cache;
     let name = format!("domain `{domain}` optimization.cache");

@@ -96,6 +96,8 @@ struct Book {
     feeds: HashMap<(String, String), FeedSeen>,
     under_attack: BTreeMap<String, AttackSeen>,
     under_attack_history: VecDeque<UnderAttackEvent>,
+    /// The last word of each node, kept while it does not answer.
+    counters: BTreeMap<String, Vec<crate::notify::DomainCounters>>,
 }
 
 /// One switch of a domain as the whole cluster saw it.
@@ -226,6 +228,39 @@ impl Notifier {
         book.under_attack_history.iter().rev().cloned().collect()
     }
 
+    /// The nodes each domain is under attack on, as of the last round of node reports.
+    #[must_use]
+    pub fn under_attack_nodes(&self) -> BTreeMap<String, Vec<String>> {
+        let Ok(book) = self.inner.book.lock() else {
+            return BTreeMap::new();
+        };
+        book.under_attack
+            .iter()
+            .map(|(domain, seen)| (domain.clone(), seen.nodes.iter().cloned().collect()))
+            .collect()
+    }
+
+    /// A domain's counters added up over every node that reported them.
+    #[must_use]
+    pub fn domain_counters(&self, domain: &str) -> Option<crate::notify::DomainCounters> {
+        let book = self.inner.book.lock().ok()?;
+        let mut total: Option<crate::notify::DomainCounters> = None;
+        for counters in book
+            .counters
+            .values()
+            .flatten()
+            .filter(|c| c.domain == domain)
+        {
+            total
+                .get_or_insert_with(|| crate::notify::DomainCounters {
+                    domain: domain.to_string(),
+                    ..Default::default()
+                })
+                .add(counters);
+        }
+        total
+    }
+
     pub async fn send_test(&self, name: Option<&str>) -> Vec<TestDelivery> {
         let config = self.inner.engine.snapshot();
         let message = Message {
@@ -330,6 +365,12 @@ impl Notifier {
         let Ok(mut book) = self.inner.book.lock() else {
             return;
         };
+        for (node, report) in reports {
+            if let Ok(report) = report {
+                book.counters
+                    .insert(node.clone(), report.domain_counters.clone());
+            }
+        }
         let mut outgoing = book.track_incidents(config, reports, now, &self.inner.discord);
         outgoing.extend(book.node_alerts(config, reports, statuses, now));
         outgoing.extend(book.certificate_alerts(reports, now));
@@ -1276,6 +1317,7 @@ mod tests {
                 custom_certificates: Vec::new(),
                 feeds: Vec::new(),
                 under_attack: Vec::new(),
+                domain_counters: Vec::new(),
             }),
         )
     }

@@ -131,10 +131,17 @@ fn run_check_config(args: &CliArgs) -> ExitCode {
         .and_then(|config| {
             let mut args = args.clone();
             args.adopt_role(config.role);
-            check_config(&config, &layout, args.operating_mode())
+            check_config(&config, &layout, args.operating_mode())?;
+            Ok(args
+                .requires_xdp()
+                .then(|| ditchddos_l7::config_check::missing_xdp_maps(&config.xdp.bpf_pin_dir))
+                .flatten())
         });
     match checked {
-        Ok(()) => {
+        Ok(warning) => {
+            if let Some(warning) = warning {
+                eprintln!("{}: warning: {warning}", path.display());
+            }
             println!("{}: configuration is valid", path.display());
             ExitCode::SUCCESS
         }
@@ -302,7 +309,7 @@ fn run_under_attack(
     for_secs: Option<u64>,
 ) -> ExitCode {
     use ditchddos_l7::control::{ControlReply, ControlRequest, send};
-    use ditchddos_l7::under_attack::{Source, Switch};
+    use ditchddos_l7::under_attack::{AutoHold, Source, Switch};
 
     let switch = match action {
         UnderAttackAction::On => Some(Switch::On),
@@ -360,11 +367,11 @@ fn run_under_attack(
                     .map_or_else(String::new, |incident| format!(", incident {incident}"));
                 format!("on ({source}{trigger}), {until}")
             }
-            (None, Some(Some(until))) => format!(
+            (None, Some(AutoHold { until: Some(until) })) => format!(
                 "off, automatic activation held back for {} more min",
                 until.saturating_sub(now).div_ceil(60)
             ),
-            (None, Some(None)) => "off until changed".to_string(),
+            (None, Some(AutoHold { until: None })) => "off until changed".to_string(),
             (None, None) if status.auto => "off, automatic".to_string(),
             (None, None) => "off".to_string(),
         };

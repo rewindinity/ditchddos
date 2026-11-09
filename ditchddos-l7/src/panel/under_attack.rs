@@ -11,6 +11,13 @@ const MAX_FOR_SECS: u64 = 30 * 86_400;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(super) struct UnderAttackSettings {
+    settings: crate::config::UnderAttackConfig,
+    xdp: crate::config::XdpUnderAttackConfig,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct UnderAttackSwitch {
     mode: Switch,
     /// Counted from now. Left out, the setting lasts until it is changed.
@@ -22,6 +29,11 @@ impl Panel {
     pub(super) fn under_attack_view(&self) -> serde_json::Value {
         let config = self.context.engine.snapshot();
         let now = unix_now();
+        // This node's own state is `active`, current to the request; the notifier's lags a poll.
+        let mut active_on = self.notifier.under_attack_nodes();
+        for nodes in active_on.values_mut() {
+            nodes.retain(|node| *node != config.node_id);
+        }
         let domains: Vec<serde_json::Value> = self
             .under_attack
             .status(&config, now)
@@ -30,6 +42,7 @@ impl Panel {
             .map(|(status, domain)| {
                 let settings = settings_for(&config, domain);
                 json!({
+                    "active_on": active_on.remove(&status.domain).unwrap_or_default(),
                     "domain": status.domain,
                     "active": status.active,
                     "auto_suppressed": status.auto_suppressed,
@@ -50,6 +63,7 @@ impl Panel {
             "domains": domains,
             "global": global,
             "settings": config.under_attack,
+            "xdp": config.xdp.under_attack,
             "history": self.notifier.under_attack_history(),
         })
     }
@@ -128,11 +142,12 @@ impl Panel {
 
     pub(super) async fn save_under_attack_settings(
         &self,
-        settings: crate::config::UnderAttackConfig,
+        update: UnderAttackSettings,
     ) -> Result<serde_json::Value, Refusal> {
         let applied = self
             .edit_config(move |config| {
-                config.under_attack = settings;
+                config.under_attack = update.settings;
+                config.xdp.under_attack = update.xdp;
                 Ok(())
             })
             .await?;

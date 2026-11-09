@@ -336,6 +336,7 @@ pub struct ResponseCache {
     resize_lock: Arc<Mutex<()>>,
     inflight: Arc<DashMap<CacheKey, watch::Sender<CollapseOutcome>>>,
     revalidating: Arc<DashSet<CacheKey>>,
+    disk: Option<Arc<super::disk::DiskTier>>,
 }
 
 impl std::fmt::Debug for ResponseCache {
@@ -366,12 +367,35 @@ impl ResponseCache {
             resize_lock: Arc::new(Mutex::new(())),
             inflight: Arc::default(),
             revalidating: Arc::default(),
+            disk: None,
         }
+    }
+
+    pub fn with_disk(mut self, config: &crate::config::DiskCacheConfig) -> std::io::Result<Self> {
+        self.disk = Some(super::disk::DiskTier::open(config)?);
+        Ok(self)
     }
 
     #[must_use]
     pub fn max_single_entry_bytes(&self, configured_max_bytes: u64) -> u64 {
-        configured_max_bytes.min(MAX_SINGLE_CACHE_ENTRY_CAP)
+        match &self.disk {
+            Some(disk) => disk.max_bytes(),
+            None => configured_max_bytes.min(MAX_SINGLE_CACHE_ENTRY_CAP),
+        }
+    }
+
+    pub async fn lookup(
+        &self,
+        key: &CacheKey,
+        configured_max_bytes: u64,
+    ) -> Option<Arc<CachedResponse>> {
+        if let Some(hit) = self.get(key, configured_max_bytes) {
+            return Some(hit);
+        }
+        match &self.disk {
+            Some(disk) if configured_max_bytes > 0 => disk.get(key).await,
+            _ => None,
+        }
     }
 
     #[must_use]
@@ -383,11 +407,20 @@ impl ResponseCache {
         state.cache.get(key)
     }
 
+    /// Each key lives in one tier, so that the other cannot later serve an older copy.
     pub fn insert(&self, key: CacheKey, value: Arc<CachedResponse>, configured_max_bytes: u64) {
         if configured_max_bytes == 0 || value.ttl.is_zero() {
             return;
         }
         let state = self.load_with_capacity(configured_max_bytes);
+        if let Some(disk) = &self.disk {
+            if value.body.len() as u64 > disk.ram_max_object_bytes() {
+                state.cache.invalidate(&key);
+                disk.insert(key, value);
+                return;
+            }
+            disk.remove(&key);
+        }
         state.cache.insert(key, value);
     }
 
@@ -427,6 +460,9 @@ impl ResponseCache {
         if target.is_empty() {
             return;
         }
+        if let Some(disk) = &self.disk {
+            disk.remove_matching(|k, _| k.domain == target || k.host == target);
+        }
         let state = self.inner.load();
         let _ = state
             .cache
@@ -460,15 +496,17 @@ impl ResponseCache {
             .filter(|h| !h.is_empty())
             .collect();
 
-        let state = self.inner.load();
-        let _ = state.cache.invalidate_entries_if(move |k, v| {
+        let matches = Arc::new(move |k: &CacheKey, entry_tags: &[String]| {
             if k.domain != target && k.host != target {
                 return false;
             }
             if hosts.iter().any(|h| h == &k.host) {
                 return true;
             }
-            if tags.iter().any(|wanted| v.tags.iter().any(|t| t == wanted)) {
+            if tags
+                .iter()
+                .any(|wanted| entry_tags.iter().any(|t| t == wanted))
+            {
                 return true;
             }
             if prefixes.iter().any(|(host, prefix)| {
@@ -481,10 +519,20 @@ impl ResponseCache {
                     && (k.uri == *pq || (!pq.contains('?') && k.path() == pq.as_str()))
             })
         });
+        if let Some(disk) = &self.disk {
+            disk.remove_matching(|k, entry_tags| matches(k, entry_tags));
+        }
+        let state = self.inner.load();
+        let _ = state
+            .cache
+            .invalidate_entries_if(move |k, v| matches(k, &v.tags));
         state.cache.run_pending_tasks();
     }
 
     pub fn invalidate_all(&self) {
+        if let Some(disk) = &self.disk {
+            disk.remove_matching(|_, _| true);
+        }
         let state = self.inner.load();
         state.cache.invalidate_all();
         state.cache.run_pending_tasks();

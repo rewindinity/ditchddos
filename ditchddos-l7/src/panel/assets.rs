@@ -40,6 +40,7 @@ pub(super) const FILES: &[(&str, &[u8])] = assets![
     "js/views/overview.js",
     "js/views/picker.js",
     "js/views/settings.js",
+    "js/views/underattack.js",
     "js/views/waf.js",
     "js/views/xdplimits.js",
     "vendor/boxicons.min.css",

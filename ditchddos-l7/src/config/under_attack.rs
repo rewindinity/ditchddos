@@ -50,7 +50,7 @@ pub struct BypassPath {
 macro_rules! under_attack_settings {
     ($($(#[$doc:meta])* $field:ident: $kind:ty = $default:expr,)*) => {
         #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-        #[serde(default)]
+        #[serde(default, deny_unknown_fields)]
         pub struct UnderAttackConfig {
             $($(#[$doc])* pub $field: $kind,)*
         }

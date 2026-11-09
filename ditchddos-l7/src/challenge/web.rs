@@ -165,6 +165,18 @@ pub(super) async fn read_post_form(
     })
 }
 
+/// The line a challenge page shows while the domain is under attack.
+pub(super) fn notice(ctx: &RequestContext) -> &'static str {
+    let under_attack = ctx
+        .domain()
+        .is_some_and(|domain| domain.waf.active_under_attack.is_some());
+    if under_attack {
+        r#"<p class="notice">This site is under heightened protection right now.</p>"#
+    } else {
+        ""
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -256,17 +268,5 @@ mod tests {
         );
 
         assert!(form.len() <= MAX_FORM_BYTES, "{}", form.len());
-    }
-}
-
-/// The line a challenge page shows while the domain is under attack.
-pub(super) fn notice(ctx: &RequestContext) -> &'static str {
-    let under_attack = ctx
-        .domain()
-        .is_some_and(|domain| domain.waf.active_under_attack.is_some());
-    if under_attack {
-        r#"<p class="notice">This site is under heightened protection right now.</p>"#
-    } else {
-        ""
     }
 }

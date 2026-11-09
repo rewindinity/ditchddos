@@ -14,14 +14,14 @@ def fields(line):
 
 
 def read(target_log, attacker_log):
-    samples, phases, results, probes = [], {}, {}, {}
+    samples, phases, results, probes, notes = [], {}, {}, {}, {}
     # Console noise from the guest can precede a marker on its line.
     for line in open(target_log, errors="replace"):
         found = re.search(r"SAMPLE (.*)", line)
         if found:
             samples.append({key: float(value) for key, value in fields(found.group(1)).items()})
     for line in open(attacker_log, errors="replace"):
-        found = re.search(r"(PHASE|RESULT|PROBE) (\S+) (.*)", line)
+        found = re.search(r"(PHASE|RESULT|PROBE|NOTE) (\S+) (.*)", line)
         if not found:
             continue
         kind, name, rest = found.groups()
@@ -30,9 +30,11 @@ def read(target_log, attacker_log):
             phases.setdefault(name, {})[moment] = float(at)
         elif kind == "RESULT":
             results[name] = rest
+        elif kind == "NOTE":
+            notes.setdefault(name, []).append(rest.strip())
         else:
             probes[name] = fields(rest)
-    return samples, phases, results, probes
+    return samples, phases, results, probes, notes
 
 
 def client_result(result, seconds):
@@ -61,14 +63,27 @@ def probe_result(probe):
     return f"{ok}/{tried} ok, p50 {probe['p50_ms']} ms"
 
 
+def counters(first, last, seconds, span_samples, notes):
+    """What Stage 7 adds: the SYN proxy's replies, origin requests behind the cache, and notes."""
+    out = []
+    synacks = (last.get("synacks", 0) - first.get("synacks", 0)) / seconds
+    budget = (last.get("budget", 0) - first.get("budget", 0)) / seconds
+    if synacks or budget:
+        out.append(f"SYN proxy: {synacks:,.0f} SYN-ACKs/s, {budget:,.0f} over budget/s")
+    origin = span_samples[-1].get("origin", 0) - span_samples[0].get("origin", 0)
+    if origin:
+        out.append(f"{origin:,.0f} origin request{'' if origin == 1 else 's'}")
+    return "; ".join(out + notes)
+
+
 def main():
-    samples, phases, results, probes = read(sys.argv[1], sys.argv[2])
+    samples, phases, results, probes, notes = read(sys.argv[1], sys.argv[2])
     cpus = None
     print(
         "| Phase | Attacker | Packets in/s | XDP drops/s | Target CPU | softirq "
-        "| L7 CPU | L7 RSS | Bans | Probe |"
+        "| L7 CPU | L7 RSS | Bans | Probe | Stage 7 |"
     )
-    print("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+    print("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
     for name, span in phases.items():
         if "start" not in span or "end" not in span:
             continue
@@ -92,6 +107,15 @@ def main():
             f"{max(s['rss_kb'] for s in window) / 1024:.0f} MB",
             f"{int(max(s['bans'] for s in window)):,}",
             probe_result(probes.get(name)),
+            counters(
+                first,
+                last,
+                seconds,
+                # From the last sample before the phase, since a miss lands in its first instant.
+                [s for s in samples if s["t"] <= span["start"]][-1:]
+                + [s for s in samples if span["start"] < s["t"] <= span["end"]],
+                notes.get(name, []),
+            ),
         ]
         print("| " + " | ".join(row) + " |")
     if cpus:

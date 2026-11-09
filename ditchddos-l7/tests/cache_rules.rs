@@ -1041,3 +1041,175 @@ async fn under_attack_caches_anonymous_html_and_widens_serve_stale() {
 
     server.shutdown().await;
 }
+
+fn files_under(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).expect("read dir").flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            found.extend(files_under(&path));
+        } else {
+            found.push(path);
+        }
+    }
+    found
+}
+
+async fn wait_for_files(dir: &std::path::Path, count: usize) {
+    for _ in 0..300 {
+        if files_under(dir).len() == count {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!(
+        "{} files under the cache directory, not {count}",
+        files_under(dir).len()
+    );
+}
+
+#[tokio::test]
+async fn large_objects_live_on_disk_serve_ranges_survive_a_restart_and_purge() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let upstream_addr = listener.local_addr().expect("addr");
+    let origin_hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&origin_hits);
+    let video: Bytes = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+    let video_srv = video.clone();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let hits_srv = Arc::clone(&hits_srv);
+            let video_srv = video_srv.clone();
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                    hits_srv.fetch_add(1, Ordering::SeqCst);
+                    let body = if req.uri().path() == "/small.mp4" {
+                        Bytes::from_static(b"tiny")
+                    } else {
+                        video_srv.clone()
+                    };
+                    async move {
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .header(CONTENT_TYPE, "video/mp4")
+                                .header(ETAG, "\"clip-1\"")
+                                .header("Cache-Tag", "clips")
+                                .body(Full::new(body))
+                                .expect("resp"),
+                        )
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let base = TempDir::new().expect("tempdir");
+    let disk_dir = base.path().join("disk-cache");
+    let config = || {
+        serde_json::from_value::<DitchConfig>(json!({
+            "cache": { "disk": {
+                "path": disk_dir,
+                "max_bytes": 64 * 1024 * 1024,
+                "ram_max_object_bytes": 1024
+            } },
+            "domains": [{
+                "domain": "video.example.com",
+                "mode": { "type": "proxy", "backend_url": format!("http://{upstream_addr}") },
+                "waf": { "anti_bot": { "cli_tools_action": "pass" } },
+                "uptime_monitor": { "enabled": false },
+                "optimization": {
+                    "cache_enabled": true,
+                    "gzip_enabled": false,
+                    "cache": { "rules": [{
+                        "id": "video",
+                        "when": { "extensions": [".mp4"] },
+                        "action": "cache",
+                        "edge_ttl": { "mode": "override", "secs": 600 }
+                    }] }
+                }
+            }]
+        }))
+        .expect("cfg")
+    };
+    let start = || async {
+        let engine =
+            ConfigEngine::load_or_init_local(base.path().join("config.json")).expect("engine");
+        engine.save_local(config()).expect("save");
+        L7Server::builder(engine)
+            .http_bind("127.0.0.1:0".parse().expect("addr"))
+            .https_bind("127.0.0.1:0".parse().expect("addr"))
+            .bind_and_spawn()
+            .await
+            .expect("spawn")
+    };
+    let host = "video.example.com";
+
+    let server = start().await;
+    let addr = server.http_addr();
+    let (status, headers, body) = send_req(addr, Method::GET, host, "/clip.mp4", &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[&X_CACHE], "MISS");
+    assert_eq!(body, video);
+    let (_, small, _) = send_req(addr, Method::GET, host, "/small.mp4", &[]).await;
+    assert_eq!(small[&X_CACHE], "MISS");
+    wait_for_files(&disk_dir, 1).await;
+
+    let (_, headers, body) = send_req(addr, Method::GET, host, "/clip.mp4", &[]).await;
+    assert_eq!(headers[&X_CACHE], "HIT");
+    assert_eq!(body, video);
+    let (_, small, _) = send_req(addr, Method::GET, host, "/small.mp4", &[]).await;
+    assert_eq!(small[&X_CACHE], "HIT", "small objects stay in memory");
+    assert_eq!(origin_hits.load(Ordering::SeqCst), 2);
+    server.shutdown().await;
+
+    let server = start().await;
+    let addr = server.http_addr();
+    let mut served = None;
+    for _ in 0..100 {
+        let (status, headers, body) = send_req(
+            addr,
+            Method::GET,
+            host,
+            "/clip.mp4",
+            &[(RANGE.as_str(), "bytes=1000-1999")],
+        )
+        .await;
+        if headers[&X_CACHE] == "HIT" {
+            served = Some((status, headers, body));
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let (status, headers, body) = served.expect("a hit from disk after the restart");
+    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(headers[&CONTENT_RANGE], "bytes 1000-1999/200000");
+    assert_eq!(body, video.slice(1000..2000));
+    let (status, headers, _) = send_req(
+        addr,
+        Method::GET,
+        host,
+        "/clip.mp4",
+        &[(IF_NONE_MATCH.as_str(), "\"clip-1\"")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_MODIFIED);
+    assert!(headers.get(AGE).is_some());
+    let (_, small, _) = send_req(addr, Method::GET, host, "/small.mp4", &[]).await;
+    assert_eq!(small[&X_CACHE], "MISS", "memory does not survive a restart");
+    assert_eq!(origin_hits.load(Ordering::SeqCst), 3);
+
+    server.response_cache().purge(
+        host,
+        &ditchddos_l7::optimization::PurgeRequest {
+            tags: vec!["clips".to_string()],
+            ..Default::default()
+        },
+    );
+    wait_for_files(&disk_dir, 0).await;
+    let (_, headers, _) = send_req(addr, Method::GET, host, "/clip.mp4", &[]).await;
+    assert_eq!(headers[&X_CACHE], "MISS");
+    server.shutdown().await;
+}

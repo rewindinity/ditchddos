@@ -12,7 +12,6 @@ import {
   input,
   linesInput,
   notice,
-  numberInput,
   section,
   select,
   statusDot,
@@ -29,138 +28,97 @@ const CATEGORIES = [
   ["asn", "Networks by AS", "AS16509.cidr for one AS, group-hosting.cidr for a group. WAF rules name them AS16509 or group:hosting."],
 ];
 
-const SCHEDULE_CHOICES = [
+const INTERVALS = [
   ["manual", "Manual"],
-  ["1h", "Every 1 hour"],
+  ["1h", "Every hour"],
   ["6h", "Every 6 hours"],
   ["12h", "Every 12 hours"],
   ["24h", "Every 24 hours"],
   ["7d", "Every 7 days"],
   ["cron", "Custom cron"],
 ];
+const POLL_MS = 2000;
 
-function parseCronField(part, min, max) {
-  const allowed = new Set();
-  for (const piece of part.split(",")) {
-    const [rangePart, stepPart] = piece.split("/");
-    const step = stepPart ? Number(stepPart) : 1;
-    if (!Number.isInteger(step) || step < 1) return null;
-    let start = min;
-    let end = max;
-    if (rangePart !== "*") {
-      if (rangePart.includes("-")) {
-        const [a, b] = rangePart.split("-").map(Number);
-        if (!Number.isInteger(a) || !Number.isInteger(b) || a < min || b > max || a > b) return null;
-        start = a;
-        end = b;
-      } else {
-        const val = Number(rangePart);
-        if (!Number.isInteger(val) || val < min || val > max) return null;
-        start = val;
-        end = stepPart ? max : val;
-      }
-    }
-    for (let v = start; v <= end; v += step) allowed.add(v === 7 && max === 7 ? 0 : v);
+// Like el(), skips false, null and undefined, which native replaceChildren would print.
+function fill(node, ...children) {
+  node.replaceChildren(...children.flat().filter((child) => child !== null && child !== undefined && child !== false));
+}
+
+// The preview comes from the node's own cron parser, so it shows exactly when the feed will run.
+function scheduleControls(initial, onChange, of = "feed") {
+  let choice = "manual";
+  let cron = "15 */6 * * *";
+  let zone = "utc";
+  if (initial?.every) choice = initial.every;
+  else if (initial?.cron) {
+    choice = "cron";
+    cron = initial.cron;
+    zone = initial.timezone === "local" ? "local" : "utc";
   }
-  return allowed.size > 0 ? allowed : null;
-}
+  const options = INTERVALS.some(([value]) => value === choice)
+    ? INTERVALS
+    : [...INTERVALS.slice(0, -1), [choice, `Every ${choice}`], INTERVALS.at(-1)];
 
-function nextCronRuns(expr, countWanted = 5) {
-  const parts = expr.trim().split(/\s+/);
-  if (parts.length !== 5) return null;
-  const mins = parseCronField(parts[0], 0, 59);
-  const hours = parseCronField(parts[1], 0, 23);
-  const doms = parseCronField(parts[2], 1, 31);
-  const months = parseCronField(parts[3], 1, 12);
-  const dows = parseCronField(parts[4], 0, 7);
-  if (!mins || !hours || !doms || !months || !dows) return null;
-  const domWild = parts[2] === "*";
-  const dowWild = parts[4] === "*";
-  const out = [];
-  const cur = new Date();
-  cur.setUTCSeconds(0, 0);
-  cur.setUTCMinutes(cur.getUTCMinutes() + 1);
-  for (let steps = 0; steps < 525_600 && out.length < countWanted; steps += 1) {
-    if (
-      months.has(cur.getUTCMonth() + 1) &&
-      hours.has(cur.getUTCHours()) &&
-      mins.has(cur.getUTCMinutes())
-    ) {
-      const domMatch = doms.has(cur.getUTCDate());
-      const dowMatch = dows.has(cur.getUTCDay());
-      const dayOk = domWild && dowWild
-        ? true
-        : domWild
-          ? dowMatch
-          : dowWild
-            ? domMatch
-            : domMatch || dowMatch;
-      if (dayOk) out.push(Math.floor(cur.getTime() / 1000));
-    }
-    cur.setUTCMinutes(cur.getUTCMinutes() + 1);
-  }
-  return out;
-}
+  const preview = el("p.hint", { "aria-live": "polite" });
+  const cronRow = el(
+    "div.field-grid",
+    field("Cron expression", input(cron, (value) => {
+      cron = value;
+      changed();
+    }, { class: "input mono", placeholder: "15 */6 * * *" }), "Minute, hour, day of month, month, day of week."),
+    field("Time zone", select(zone, [["utc", "UTC"], ["local", "The node's local time"]], (value) => {
+      zone = value;
+      changed();
+    })),
+  );
+  let timer = null;
+  let asked = 0;
+  // The default shown for a missing schedule is not written back until it is changed.
+  let touched = false;
 
-function scheduleToChoice(schedule) {
-  if (!schedule || schedule === "manual") return { choice: "manual", cron: "0 */6 * * *" };
-  if (schedule.every) {
-    const known = ["1h", "6h", "12h", "24h", "7d"];
-    if (known.includes(schedule.every)) return { choice: schedule.every, cron: "0 */6 * * *" };
-  }
-  if (schedule.cron) return { choice: "cron", cron: schedule.cron };
-  return { choice: "24h", cron: "0 */6 * * *" };
-}
+  const current = () => {
+    if (choice === "manual") return "manual";
+    if (choice !== "cron") return { every: choice };
+    return zone === "local" ? { cron: cron.trim(), timezone: "local" } : { cron: cron.trim() };
+  };
 
-function choiceToSchedule(choice, cronExpr) {
-  if (choice === "manual") return "manual";
-  if (choice === "cron") return { cron: cronExpr.trim() };
-  return { every: choice };
-}
-
-function scheduleControls(initialSchedule, onChange) {
-  const state = scheduleToChoice(initialSchedule);
-  const preview = el("p.hint");
-  const cronRow = el("div");
-  const updatePreview = () => {
-    if (state.choice !== "cron") {
-      cronRow.hidden = true;
-      preview.textContent = "";
-      onChange(choiceToSchedule(state.choice, state.cron));
+  function changed() {
+    const schedule = current();
+    if (touched) onChange(schedule);
+    touched = true;
+    cronRow.hidden = choice !== "cron";
+    clearTimeout(timer);
+    if (schedule === "manual") {
+      preview.textContent = "Runs only when updated by hand.";
       return;
     }
-    cronRow.hidden = false;
-    const runs = nextCronRuns(state.cron, 5);
-    preview.textContent = runs
-      ? `Next 5 runs (UTC): ${runs.map((ts) => dateTime(ts)).join(" · ")}`
-      : "Enter a 5-field cron expression (minute hour day month weekday).";
-    onChange(choiceToSchedule(state.choice, state.cron));
-  };
-  cronRow.append(
-    field(
-      "Cron expression (UTC)",
-      input(state.cron, (v) => {
-        state.cron = v;
-        updatePreview();
-      }, { class: "input mono", placeholder: "15 */6 * * *" }),
-    ),
+    timer = setTimeout(async () => {
+      asked += 1;
+      const mine = asked;
+      try {
+        const { runs } = await api.schedulePreview(schedule, of);
+        if (mine !== asked) return;
+        preview.textContent = `Next runs, in your time: ${runs.map((at) => dateTime(at)).join(" · ")}`;
+      } catch (err) {
+        if (mine === asked) preview.textContent = err.message;
+      }
+    }, 250);
+  }
+
+  const node = el(
+    "div",
+    field("Schedule", select(choice, options, (value) => {
+      choice = value;
+      changed();
+    })),
+    cronRow,
     preview,
   );
-  updatePreview();
-  return el(
-    "div",
-    field(
-      "Update schedule",
-      select(state.choice, SCHEDULE_CHOICES, (v) => {
-        state.choice = v;
-        updatePreview();
-      }),
-    ),
-    cronRow,
-  );
+  changed();
+  return node;
 }
 
-function showHistoryDialog(title, records) {
+function historyDialog(title, records) {
   formDialog({
     title,
     fields: [
@@ -168,14 +126,14 @@ function showHistoryDialog(title, records) {
         ? empty("No runs recorded yet")
         : table(
             [
-              { title: "When", cell: (r) => ago(r.at) },
-              { title: "Trigger", cell: (r) => r.trigger },
-              { title: "Outcome", cell: (r) => r.outcome },
-              { title: "Entries", cell: (r) => count(r.entries ?? 0) },
-              { title: "Detail", cell: (r) => r.error || r.held_reason || "OK" },
+              { title: "When", cell: (run) => dateTime(run.started_at) },
+              { title: "Trigger", cell: (run) => run.trigger.replace("_", " ") },
+              { title: "Outcome", cell: (run) => run.outcome },
+              { title: "Entries", cell: (run) => `${count(run.entries_before)} → ${count(run.entries_after)}` },
+              { title: "Took", cell: (run) => `${(run.duration_ms / 1000).toFixed(1)} s` },
+              { title: "Detail", cell: (run) => run.error ?? removedLine(run.removed) },
             ],
-            [...records].reverse(),
-            { rowKey: (r) => `${r.at}-${r.trigger}` },
+            records,
           ),
     ],
     submit: "Close",
@@ -183,530 +141,688 @@ function showHistoryDialog(title, records) {
   });
 }
 
-function feedStatusBadge(state) {
-  if (!state) return statusDot("idle", "pending");
-  if (state.held) return statusDot("warn", "held");
-  if (state.last_error) return statusDot("bad", "failed");
-  if (!state.last_success) return statusDot("idle", "stale");
-  return statusDot("good", "ok");
+function removedLine(removed) {
+  if (!removed) return "";
+  const { bogons, protected: kept, too_broad: broad } = removed;
+  return bogons + kept + broad === 0
+    ? ""
+    : `Guards removed ${count(bogons)} non-global, ${count(kept)} protected, ${count(broad)} too broad`;
+}
+
+const FEED_STATUS = {
+  ok: ["good", "OK"],
+  failed: ["bad", "Failed"],
+  held: ["warn", "Held for review"],
+  stale: ["warn", "Stale"],
+  pending: ["idle", "Not fetched yet"],
+};
+
+function statusCell(status, state, running) {
+  if (running) return statusDot("idle", "Running");
+  const [kind, label] = FEED_STATUS[status] ?? FEED_STATUS.pending;
+  const detail = status === "held" ? state?.held?.reason : state?.last_error;
+  return el("div", statusDot(kind, label), detail && el("div.hint", detail));
+}
+
+// Countries and ASN sets carry no schedule of their own, so they are never called stale here.
+function sourceStatus(state) {
+  if (state?.held) return "held";
+  if (state?.consecutive_failures > 0) return "failed";
+  return state?.last_success ? "ok" : "pending";
+}
+
+function changeLine(state) {
+  if (!state?.last_change) return "None yet";
+  const delta = state.last_change_entries ?? 0;
+  return `${delta >= 0 ? "+" : "−"}${count(Math.abs(delta))}, ${ago(state.last_change)}`;
+}
+
+// A view per node; this node's when it fetches, else the first that answered.
+function pickReport(nodes) {
+  return (nodes ?? []).find((node) => node.local && node.report?.fetches_here)?.report
+    ?? (nodes ?? []).find((node) => node.report?.fetches_here)?.report
+    ?? (nodes ?? []).find((node) => node.report)?.report;
+}
+
+function nodeErrors(nodes) {
+  const failed = (nodes ?? []).filter((node) => node.error);
+  return failed.length === 0
+    ? null
+    : notice("warn", "Some nodes did not answer", failed.map((node) => `${node.node}: ${node.error}`).join("; "));
+}
+
+const FEED_CATEGORIES = [
+  ["malicious", "Malicious networks"],
+  ["uptime", "Uptime monitors"],
+  ["proxies", "Trusted proxies"],
+  ["geoip", "Countries"],
+];
+const FEED_FORMATS = [
+  ["plain", "One address, prefix or range per line"],
+  ["columns", "The first address or prefix on each line"],
+  ["csv", "A country CSV database"],
+  ["archive", "A .tar.gz or .zip of country files"],
+];
+
+function feedDialog(view, existing, save) {
+  const draft = existing
+    ? structuredClone(existing)
+    : { name: "", category: "malicious", url: "", format: "plain", schedule: { every: "12h" } };
+  const xdpOnly = () => Array.isArray(draft.layers) && draft.layers.length === 1 && draft.layers[0] === "xdp";
+  const preset = draft.preset ? view.presets.find((entry) => entry.name === draft.preset) : null;
+  const fields = preset
+    ? [el("p", `Preset ${preset.name}: ${preset.url}`)]
+    : [
+        field("Name", input(draft.name, (value) => { draft.name = value.trim(); }, {
+          required: true,
+          class: "input mono",
+          placeholder: "my-blocklist",
+          readonly: Boolean(existing),
+        }), "Also the file name, under the category's folder."),
+        field("Kind of list", select(draft.category ?? "malicious", FEED_CATEGORIES, (value) => { draft.category = value; })),
+        field("URL", input(draft.url ?? "", (value) => { draft.url = value.trim(); }, {
+          required: true,
+          class: "input mono",
+          placeholder: "https://example.com/list.txt",
+        }), "HTTPS only."),
+        field("Format", select(draft.format ?? "plain", FEED_FORMATS, (value) => { draft.format = value; }), "A country database needs the Countries kind."),
+      ];
+  formDialog({
+    title: existing ? `Edit ${existing.name}` : "Add a feed from a URL",
+    fields: [
+      ...fields,
+      scheduleControls(draft.schedule ?? (preset ? { every: preset.every } : null), (schedule) => { draft.schedule = schedule; }),
+      field(
+        "Refuse a result with fewer entries than",
+        el("input.input.input-number", {
+          type: "number",
+          min: 0,
+          value: draft.min_entries ?? "",
+          placeholder: preset ? String(preset.min_entries) : "1",
+          oninput: (event) => {
+            if (event.target.value === "") delete draft.min_entries;
+            else draft.min_entries = Number(event.target.value);
+          },
+        }),
+      ),
+      toggle(xdpOnly(), (on) => {
+        if (on) draft.layers = ["xdp"];
+        else delete draft.layers;
+      }, "Keep it in XDP only", "For large drop lists: L7 leaves it out while XDP enforces it, and loads it again within a second when XDP stops."),
+    ],
+    submit: existing ? "Save feed" : "Add feed",
+    onSubmit: async () => {
+      if (preset && draft.schedule?.every === preset.every) delete draft.schedule;
+      await save(draft);
+      toast(`Saved ${draft.name}`);
+    },
+  });
+}
+
+function presetGallery(view, add) {
+  const configured = new Set(view.sources.map((source) => source.preset ?? source.name));
+  return el(
+    "div.preset-gallery",
+    view.presets.map((preset) => {
+      const host = (() => {
+        try {
+          return new URL(preset.url).host;
+        } catch {
+          return preset.url;
+        }
+      })();
+      return el(
+        "div.preset-card",
+        el("strong", preset.name),
+        el("p.hint", `${FEED_CATEGORIES.find(([value]) => value === preset.category)?.[1] ?? preset.category}, every ${preset.every}, from ${host}`),
+        configured.has(preset.name)
+          ? statusDot("good", "Added")
+          : button("Add", () => add(preset), { name: "bx-plus" }),
+      );
+    }),
+  );
 }
 
 function feedsSection(onChanged) {
   const box = el("div");
+  let view = null;
 
-  const load = async () => {
-    let view;
-    try {
-      view = await api.feeds();
-    } catch (err) {
-      clear(box).append(notice("bad", "Feeds could not be loaded", err.message));
-      return;
-    }
+  async function save(sources) {
+    view = await api.saveFeeds({ sources });
+    draw();
+    onChanged();
+  }
 
-    const sources = view.sources ?? [];
-    const presets = view.presets ?? [];
-    const reportFeeds = new Map();
-    for (const node of view.nodes ?? []) {
-      for (const f of node.report?.feeds ?? []) {
-        if (node.local || !reportFeeds.has(f.name)) reportFeeds.set(f.name, f);
-      }
-    }
-
-    const openFeedDialog = (existing, idx = -1) => {
-      const draft = existing
-        ? structuredClone(existing)
-        : {
-            name: "",
-            category: "malicious",
-            url: "",
-            format: "plain",
-            schedule: { every: "12h" },
-          };
-      formDialog({
-        title: existing ? `Edit feed ${existing.name}` : "Add custom URL feed",
-        fields: [
-          field("Feed name", input(draft.name, (v) => { draft.name = v.trim(); }, { required: true, class: "input mono", placeholder: "my-blocklist" })),
-          field("Category", select(draft.category ?? "malicious", [
-            ["malicious", "Malicious networks"],
-            ["uptime", "Uptime monitors"],
-            ["proxies", "Trusted proxies"],
-            ["geoip", "Countries"],
-          ], (v) => { draft.category = v; })),
-          field("URL (HTTPS)", input(draft.url ?? "", (v) => { draft.url = v.trim(); }, { required: !draft.preset, class: "input mono", placeholder: "https://example.com/list.cidr" })),
-          field("Format", select(draft.format ?? "plain", [
-            ["plain", "Plain .cidr / IP-range lines"],
-            ["columns", "First IP/prefix column per line"],
-            ["csv", "Country CSV database"],
-            ["archive", "Country .tar.gz / .zip archive"],
-          ], (v) => { draft.format = v; })),
-          scheduleControls(draft.schedule, (sched) => { draft.schedule = sched; }),
-          toggle(
-            Array.isArray(draft.layers) && draft.layers.length === 1 && draft.layers[0] === "xdp",
-            (xdpOnly) => { draft.layers = xdpOnly ? ["xdp"] : null; },
-            "Load into XDP only (keep large drop list out of L7 memory)",
-          ),
-        ],
-        submit: existing ? "Save feed" : "Add feed",
-        onSubmit: async () => {
-          const next = [...sources];
-          if (idx >= 0) next[idx] = draft;
-          else next.push(draft);
-          await api.saveFeeds({ fetch_on: view.fetch_on, sources: next });
-          toast(`Saved feed ${draft.name}`);
-          await load();
-          onChanged();
-        },
-      });
-    };
-
-    const addPresetDialog = () => {
-      let chosen = presets[0]?.name ?? "hetrixtools";
-      formDialog({
-        title: "Add built-in preset feed",
-        fields: [
-          field(
-            "Preset",
-            select(
-              chosen,
-              presets.map((p) => [p.name, `${p.name} (${p.category}, every ${p.every})`]),
-              (v) => { chosen = v; },
-            ),
-          ),
-        ],
-        submit: "Add preset",
-        onSubmit: async () => {
-          if (sources.some((s) => s.name === chosen)) {
-            toast(`${chosen} is already configured`, "warn");
-            return;
-          }
-          const next = [...sources, { name: chosen, preset: chosen }];
-          await api.saveFeeds({ fetch_on: view.fetch_on, sources: next });
-          toast(`Added preset ${chosen}`);
-          await load();
-          onChanged();
-        },
-      });
-    };
-
-    clear(box).append(
+  function draw() {
+    const report = pickReport(view.nodes);
+    const states = new Map((report?.feeds ?? []).map((feed) => [feed.name, feed]));
+    const sources = view.sources;
+    const replace = (index, source) => save(sources.map((entry, at) => (at === index ? source : entry)));
+    fill(box, 
+      nodeErrors(view.nodes),
+      report && !report.fetches_here && notice("info", "This node fetches no feeds", "The panel fetches them and sends the files to the workers."),
+      el("h3.subhead", "Presets"),
+      presetGallery(view, (preset) => save([...sources, { name: preset.name, preset: preset.name }])
+        .then(() => toast(`Added ${preset.name}; it is fetched shortly`))),
       el(
         "div.table-tools",
-        button("Add preset feed", addPresetDialog, { kind: "primary", name: "bx-plus" }),
-        button("Add custom URL feed", () => openFeedDialog(null), { name: "bx-link" }),
+        el("h3.subhead", "Sources"),
+        el("div.table-tools-end", button("Add a feed from a URL", () => feedDialog(view, null, (draft) => save([...sources, draft])), { name: "bx-link" })),
       ),
       sources.length === 0
-        ? empty("No feeds configured", "Add a built-in preset (HetrixTools, UptimeRobot, Better Stack, Bitwire) or a custom HTTPS feed.")
+        ? empty("No feeds yet", "Add a preset above or a list of your own.")
         : table(
             [
-              { title: "Name", mono: true, cell: (src) => src.name },
               {
-                title: "Category",
-                cell: (src) => reportFeeds.get(src.name)?.category ?? src.category ?? src.preset ?? "—",
+                title: "Name",
+                cell: (source) => el("div", el("strong", source.name), el("div.hint", states.get(source.name)?.file ?? "")),
               },
               {
-                title: "Last success",
-                cell: (src) => {
-                  const st = reportFeeds.get(src.name)?.state;
-                  return st?.last_success ? ago(st.last_success) : "never";
+                title: "Kind",
+                cell: (source) => {
+                  const category = states.get(source.name)?.category ?? source.category;
+                  return FEED_CATEGORIES.find(([value]) => value === category)?.[1] ?? category ?? "";
                 },
               },
+              { title: "Last success", cell: (source) => ago(states.get(source.name)?.state.last_success) },
               {
                 title: "Next run",
-                cell: (src) => {
-                  const st = reportFeeds.get(src.name)?.state;
-                  return st?.next_run ? dateTime(st.next_run) : "manual";
+                cell: (source) => {
+                  const next = states.get(source.name)?.state.next_run;
+                  return next ? dateTime(next) : "By hand";
                 },
               },
               {
-                title: "Entries (v4 / v6)",
-                cell: (src) => {
-                  const st = reportFeeds.get(src.name)?.state;
-                  if (!st) return "0";
-                  return `${count(st.prefixes_v4)} / ${count(st.prefixes_v6)}`;
+                title: "IPv4 / IPv6",
+                cell: (source) => {
+                  const state = states.get(source.name)?.state;
+                  return state ? `${count(state.prefixes_v4)} / ${count(state.prefixes_v6)}` : "";
                 },
               },
-              {
-                title: "Last change",
-                cell: (src) => {
-                  const st = reportFeeds.get(src.name)?.state;
-                  if (!st?.last_change) return "—";
-                  const d = st.last_change_entries ?? 0;
-                  return `${d >= 0 ? "+" : "−"}${count(Math.abs(d))} (${ago(st.last_change)})`;
-                },
-              },
+              { title: "Last change", cell: (source) => changeLine(states.get(source.name)?.state) },
               {
                 title: "Status",
-                cell: (src) => feedStatusBadge(reportFeeds.get(src.name)?.state),
+                cell: (source) => {
+                  const feed = states.get(source.name);
+                  return statusCell(feed?.status, feed?.state, feed?.running);
+                },
               },
               {
                 title: "",
-                cell: (src, idx) => {
-                  const st = reportFeeds.get(src.name)?.state;
+                cell: (source) => {
+                  const index = sources.indexOf(source);
+                  const feed = states.get(source.name);
                   return el(
                     "div.row-actions",
                     button("Update now", async () => {
-                      await api.updateFeed(src.name);
-                      toast(`Updated ${src.name}`);
-                      await load();
+                      const nodes = await api.updateFeed(source.name);
+                      const failed = nodes.flatMap((node) => [
+                        ...(node.error ? [`${node.node}: ${node.error}`] : []),
+                        ...(node.result ?? []).filter((run) => run.error).map((run) => `${node.node}: ${run.error}`),
+                      ]);
+                      if (failed.length > 0) toast(failed.join("; "), "bad");
+                      else toast(`Updated ${source.name}`);
+                      await reload();
                       onChanged();
-                    }, { kind: "quiet" }),
-                    ...(st?.held
-                      ? [
-                          button("Apply anyway", async () => {
-                            await api.applyHeldFeed(src.name);
-                            toast(`Applied held update for ${src.name}`);
-                            await load();
-                            onChanged();
-                          }, { kind: "quiet" }),
-                        ]
-                      : []),
+                    }, { kind: "quiet", name: "bx-refresh" }),
+                    feed?.state.held && button("Apply anyway", async () => {
+                      await api.applyHeldFeed(source.name);
+                      toast(`Applied the held result of ${source.name}`);
+                      await reload();
+                      onChanged();
+                    }, { kind: "quiet", name: "bx-check" }),
                     button("History", async () => {
-                      const records = await api.feedHistory(src.name);
-                      showHistoryDialog(`Run history: ${src.name}`, records);
-                    }, { kind: "quiet" }),
-                    button("Edit", () => openFeedDialog(src, idx), { kind: "quiet", name: "bx-edit" }),
-                    button("Remove", async () => {
-                      const next = sources.filter((_, i) => i !== idx);
-                      await api.saveFeeds({ fetch_on: view.fetch_on, sources: next });
-                      toast(`Removed feed ${src.name}`);
-                      await load();
-                      onChanged();
-                    }, { kind: "quiet", name: "bx-trash" }),
+                      historyDialog(`History of ${source.name}`, await api.feedHistory(source.name));
+                    }, { kind: "quiet", name: "bx-history" }),
+                    button("Edit", () => feedDialog(view, source, (draft) => replace(index, draft)), { kind: "quiet", name: "bx-edit" }),
+                    button("", async () => {
+                      const sure = await confirmDialog({
+                        title: `Remove ${source.name}?`,
+                        body: "The feed stops updating and its file is removed on every node.",
+                        action: "Remove feed",
+                      });
+                      if (!sure) return;
+                      await save(sources.filter((_, at) => at !== index));
+                      toast(`Removed ${source.name}`);
+                    }, { kind: "quiet", name: "bx-trash", title: `Remove ${source.name}` }),
                   );
                 },
               },
             ],
             sources,
-            { rowKey: (src) => src.name },
+            { rowKey: (source) => source.name },
           ),
     );
+  }
+
+  async function reload() {
+    try {
+      view = await api.feeds();
+      draw();
+    } catch (err) {
+      fill(box, notice("bad", "Feeds could not be loaded", err.message));
+    }
+  }
+
+  reload();
+  return {
+    node: section("Feeds", "Lists downloaded on a schedule, through guards that drop non-global, protected and overly broad entries and hold a result that shrank too much.", box),
+    stop: () => {},
+  };
+}
+
+// Polls only while a job runs, so an idle page sends nothing.
+function poller(load, running) {
+  let timer = null;
+  let stopped = false;
+  return {
+    async run() {
+      clearTimeout(timer);
+      const view = await load();
+      if (!stopped && view && running(view)) timer = setTimeout(() => this.run(), POLL_MS);
+    },
+    stop() {
+      stopped = true;
+      clearTimeout(timer);
+    },
+  };
+}
+
+const jobRunning = (report) => Boolean(report?.running || (report?.progress && !report.progress.finished_at));
+
+function progressLine(report, noun) {
+  const progress = report?.progress;
+  if (!progress) return null;
+  if (!progress.finished_at) {
+    return el(
+      "div.job-progress",
+      el("progress", { max: Math.max(progress.total, 1), value: progress.done }),
+      el("span.hint", `${count(progress.done)} of ${count(progress.total)} ${noun}${progress.current ? `, now ${progress.current}` : ""}`),
+    );
+  }
+  const failed = progress.results.filter((result) => result.outcome === "failed" || result.outcome === "rejected");
+  return el("p.hint", `Last run ${ago(progress.finished_at)}: ${count(progress.results.length)} ${noun}${failed.length > 0 ? `, ${count(failed.length)} failed (${failed.map((result) => result.iso ?? result.name).join(", ")})` : ""}.`);
+}
+
+function lastResult(report, key, name) {
+  const result = report?.progress?.results?.find((entry) => entry[key] === name);
+  if (!result) return "";
+  return result.error ? `${result.outcome}: ${result.error}` : result.outcome;
+}
+
+function countriesDialog(settings, feedNames, save) {
+  const draft = structuredClone(settings ?? { provider: "ripe", codes: [] });
+  let overrides = Object.entries(draft.overrides ?? {}).map(([iso, provider]) => `${iso}=${provider}`);
+  const providers = [["ripe", "RIPEstat"], ["upload", "Uploaded by you"], ...feedNames.map((name) => [name, `Feed ${name}`])];
+  formDialog({
+    title: "Countries",
+    fields: [
+      field("Country codes", linesInput(draft.codes ?? [], (lines) => {
+        draft.codes = lines.flatMap((line) => line.split(/[\s,]+/)).map((code) => code.trim().toUpperCase()).filter(Boolean);
+      }, { class: "input mono", rows: 3, placeholder: "PL, DE, CN" }), "ISO 3166-1 codes, separated by commas, spaces or lines."),
+      field("Source", select(draft.provider ?? "ripe", providers, (value) => { draft.provider = value; })),
+      field("Other sources for some countries", linesInput(overrides, (lines) => { overrides = lines; }, { class: "input mono", rows: 2, placeholder: "PL=upload" }), "One per line: code=source."),
+      scheduleControls(draft.schedule ?? { every: "24h" }, (schedule) => { draft.schedule = schedule; }, "ripestat"),
+    ],
+    submit: "Save countries",
+    onSubmit: async () => {
+      draft.overrides = {};
+      for (const line of overrides) {
+        const [iso, provider] = line.split("=").map((part) => part.trim());
+        if (!iso || !provider) throw new Error(`"${line}" is not code=source.`);
+        draft.overrides[iso.toUpperCase()] = provider;
+      }
+      await save(draft.codes.length === 0 && Object.keys(draft.overrides).length === 0 ? null : draft);
+      toast("Saved the countries");
+    },
+  });
+}
+
+const LAYOUTS = [
+  ["dbip_country_lite", "DB-IP Country Lite: start, end, country"],
+  ["maxmind_geolite2", "MaxMind GeoLite2 Country, the vendor's zip"],
+  ["custom", "My own columns"],
+];
+
+function importDialog(onImported) {
+  const options = { format: "csv", layout: "dbip_country_lite", network: "", start: "1", end: "2", country: "3", header: false, only: "" };
+  let file = null;
+  const previewBox = el("div.import-preview");
+  const customBox = el("div");
+
+  const query = (dryRun) => {
+    const params = { format: options.format };
+    if (options.format === "csv") {
+      params.layout = options.layout;
+      if (options.layout === "custom") {
+        for (const key of ["network", "start", "end", "country"]) if (options[key]) params[key] = options[key];
+        if (options.header) params.header = "true";
+      }
+    }
+    if (options.only.trim()) params.only = options.only.replace(/\s+/g, "");
+    if (dryRun) params.dry_run = "true";
+    return params;
   };
 
-  load();
-  return section(
-    "Feeds",
-    "Scheduled HTTPS IP lists with bogon, protected-address, prefix-length and shrink guards.",
-    box,
-  );
+  async function preview() {
+    if (!file) {
+      fill(previewBox, el("p.hint", "Choose a file to see what it holds."));
+      return;
+    }
+    fill(previewBox, el("p.hint", "Reading…"));
+    try {
+      const report = await api.importCountries(query(true), file);
+      const { database } = report;
+      const rows = database.sample ?? [];
+      const width = Math.max(0, ...rows.map((row) => row.length));
+      fill(previewBox, 
+        el("p.hint", `${count(database.rows)} rows, ${count(report.countries.length)} countries${database.invalid_rows ? `, ${count(database.invalid_rows)} rows unreadable${database.first_invalid ? ` such as "${database.first_invalid}"` : ""}` : ""}${database.unknown_country ? `, ${count(database.unknown_country)} with an unknown country` : ""}.`),
+        rows.length > 0 && table(
+          Array.from({ length: width }, (_, column) => ({ title: `Column ${column + 1}`, mono: true, cell: (row) => row[column] ?? "" })),
+          rows,
+        ),
+        report.skipped.length > 0 && el("p.hint", `Left alone, since another source fills them: ${report.skipped.map((entry) => `${entry.iso} (${entry.written_by})`).join(", ")}.`),
+      );
+    } catch (err) {
+      fill(previewBox, el("p.form-error", err.message));
+    }
+  }
+
+  const column = (key, label) => field(label, el("input.input.input-number", {
+    type: "number",
+    min: 1,
+    value: options[key],
+    oninput: (event) => {
+      options[key] = event.target.value;
+      preview();
+    },
+  }));
+  const drawCustom = () => {
+    customBox.hidden = options.format !== "csv" || options.layout !== "custom";
+    customBox.replaceChildren(
+      el("p.hint", "Columns count from 1. Name the network column, or the start and end columns."),
+      el("div.field-grid", column("network", "Network"), column("start", "Range start"), column("end", "Range end"), column("country", "Country")),
+      toggle(options.header, (on) => {
+        options.header = on;
+        preview();
+      }, "The first line is a header"),
+    );
+  };
+  drawCustom();
+
+  formDialog({
+    title: "Import a country database",
+    intro: "Each country it holds becomes its set, except those another source fills.",
+    fields: [
+      field("File", el("input", {
+        type: "file",
+        accept: ".csv,.gz,.zip,.tar.gz,.tgz",
+        onchange: (event) => {
+          [file] = event.target.files;
+          preview();
+        },
+      })),
+      field("Kind of file", select(options.format, [["csv", "CSV, plain, gzipped or zipped"], ["archive", "Archive of <code>.cidr files"]], (value) => {
+        options.format = value;
+        drawCustom();
+        preview();
+      })),
+      field("CSV layout", select(options.layout, LAYOUTS, (value) => {
+        options.layout = value;
+        drawCustom();
+        preview();
+      })),
+      customBox,
+      field("Only these countries", input("", (value) => { options.only = value; }, { class: "input mono", placeholder: "Every country in the file" })),
+      previewBox,
+    ],
+    submit: "Import",
+    onSubmit: async () => {
+      if (!file) throw new Error("Choose a file first.");
+      const report = await api.importCountries(query(false), file);
+      const updated = report.countries.filter((country) => country.outcome === "updated").length;
+      toast(`Imported ${count(report.countries.length)} countries, ${count(updated)} changed`);
+      onImported();
+    },
+  });
+  preview();
 }
 
 function countriesSection(onChanged) {
   const box = el("div");
-
-  const load = async () => {
-    let view;
+  const watcher = poller(async () => {
     try {
-      view = await api.countries();
+      const [view, feeds] = await Promise.all([api.countries(), api.feeds().catch(() => null)]);
+      draw(view, feeds);
+      return view;
     } catch (err) {
-      clear(box).append(notice("bad", "Countries could not be loaded", err.message));
-      return;
+      fill(box, notice("bad", "Countries could not be loaded", err.message));
+      return null;
     }
+  }, (view) => jobRunning(pickReport(view.nodes)));
 
-    const settings = view.settings ?? { provider: "ripe", codes: [], schedule: { every: "24h" } };
-    const localReport = (view.nodes ?? []).find((n) => n.local)?.report ?? view.nodes?.[0]?.report;
-    const countries = localReport?.countries ?? [];
-    const progress = localReport?.progress;
+  function draw(view, feeds) {
+    const report = pickReport(view.nodes);
+    const countries = report?.countries ?? [];
     const used = view.used ?? {};
-
-    const editCountriesDialog = () => {
-      let codesList = [...(settings.codes ?? [])];
-      let provider = settings.provider ?? "ripe";
-      let schedule = settings.schedule ?? { every: "24h" };
-      formDialog({
-        title: "Configure managed countries",
-        fields: [
-          field("Default provider", select(provider, [
-            ["ripe", "RIPEstat country-resource-list"],
-            ["upload", "Operator upload"],
-          ], (v) => { provider = v; })),
-          field("ISO 3166-1 alpha-2 country codes (one per line or comma-separated)", linesInput(codesList, (v) => {
-            codesList = v.flatMap((line) => line.split(",")).map((s) => s.trim().toUpperCase()).filter(Boolean);
-          }, { rows: 4 }), "Examples: PL, DE, US, CN"),
-          scheduleControls(schedule, (s) => { schedule = s; }),
-        ],
-        submit: "Save countries",
-        onSubmit: async () => {
-          const next = codesList.length === 0
-            ? null
-            : { ...settings, provider, codes: codesList, schedule };
-          await api.saveCountries(next);
-          toast("Saved country settings");
-          await load();
-          onChanged();
-        },
-      });
+    const databaseFeeds = (feeds?.sources ?? [])
+      .filter((source) => ["csv", "archive"].includes(source.format))
+      .map((source) => source.name);
+    const save = async (settings) => {
+      await api.saveCountries(settings);
+      await watcher.run();
+      onChanged();
     };
-
-    const importDatabaseDialog = () => {
-      const draft = { format: "csv", layout: "dbip_country_lite", file: null };
-      const previewBox = el("div.hint");
-      const filePicker = el("input", {
-        type: "file",
-        accept: ".csv,.gz,.zip,.tar.gz,.tgz",
-        onchange: async (e) => {
-          [draft.file] = e.target.files;
-          if (!draft.file) return;
-          try {
-            const rep = await api.importCountries(draft.file, {
-              format: draft.format,
-              layout: draft.layout,
-              dry_run: true,
-            });
-            const sample = (rep.database?.sample ?? []).map((s) => `${s.iso}: ${s.network}`).slice(0, 5);
-            previewBox.textContent = `Preview: ${count(rep.countries?.length ?? 0)} countries (${sample.join(", ") || "no rows"})`;
-          } catch (err) {
-            previewBox.textContent = `Preview failed: ${err.message}`;
-          }
-        },
-      });
-      formDialog({
-        title: "Import country database (CSV or archive)",
-        fields: [
-          field("Database format", select(draft.format, [
-            ["csv", "CSV (plain, .gz or .zip)"],
-            ["archive", "Archive (.tar.gz or .zip of <ISO>.cidr files)"],
-          ], (v) => { draft.format = v; })),
-          field("CSV layout", select(draft.layout, [
-            ["dbip_country_lite", "DB-IP Country Lite (start, end, country)"],
-            ["maxmind_geolite2", "MaxMind GeoLite2 Country"],
-            ["custom", "Custom columns"],
-          ], (v) => { draft.layout = v; })),
-          field("File", filePicker),
-          previewBox,
-        ],
-        submit: "Import database",
-        onSubmit: async () => {
-          if (!draft.file) throw new Error("Choose a database file first.");
-          const rep = await api.importCountries(draft.file, {
-            format: draft.format,
-            layout: draft.layout,
-          });
-          toast(`Imported ${count(rep.countries?.length ?? 0)} country sets`);
-          await load();
-          onChanged();
-        },
-      });
-    };
-
-    clear(box).append(
+    fill(box, 
+      nodeErrors(view.nodes),
       notice(
         "info",
-        "Registered vs. geolocated country prefixes",
-        "RIPEstat country allocations list prefixes registered in a country with an RIR, which may be announced or routed elsewhere. Upload a geolocation CSV/archive when physical location matters.",
+        "Registered, not geolocated",
+        "RIPEstat lists the addresses the registries assigned to a country, which includes space that is unannounced or used abroad. Import a geolocation database where it matters where an address is actually used.",
       ),
-      ...(progress && !progress.finished_at
-        ? [
-            el(
-              "p.hint",
-              `Updating countries: ${count(progress.done)} / ${count(progress.total)}${progress.current ? ` (fetching ${progress.current})` : ""}`,
-            ),
-          ]
-        : []),
       el(
         "div.table-tools",
-        button("Configure countries", editCountriesDialog, { kind: "primary", name: "bx-cog" }),
-        button("Update all now", async () => {
-          await api.updateCountries();
-          toast("Started country update");
-          await load();
-        }, { name: "bx-refresh" }),
-        button("Import CSV / archive…", importDatabaseDialog, { name: "bx-upload" }),
+        progressLine(report, "countries"),
+        el(
+          "div.table-tools-end",
+          button("Choose countries", () => countriesDialog(view.settings, databaseFeeds, save), { kind: "primary", name: "bx-cog" }),
+          button("Update all", async () => {
+            await api.updateCountries();
+            toast("Updating every country from RIPEstat");
+            await watcher.run();
+          }, { name: "bx-refresh" }),
+          button("Import a database", () => importDialog(() => {
+            watcher.run();
+            onChanged();
+          }), { name: "bx-upload" }),
+        ),
       ),
       countries.length === 0
-        ? empty("No country sets managed yet", "Configure ISO country codes or import a country database.")
+        ? empty("No countries yet", "Choose countries for RIPEstat to fill, import a database, or upload a country file below.")
         : table(
             [
-              { title: "ISO", mono: true, cell: (c) => c.iso },
-              { title: "Source", cell: (c) => c.provider ?? "unmanaged" },
-              { title: "Entries", cell: (c) => count(c.state?.entries ?? 0) },
+              { title: "Country", mono: true, cell: (country) => country.iso },
               {
-                title: "Last update",
-                cell: (c) => (c.state?.last_success ? ago(c.state.last_success) : "never"),
+                title: "Source",
+                cell: (country) => ({ ripe: "RIPEstat", upload: "Uploaded" })[country.provider] ?? (country.provider ? `Feed ${country.provider}` : "Uploaded"),
               },
+              { title: "IPv4 / IPv6", cell: (country) => `${count(country.state.prefixes_v4)} / ${count(country.state.prefixes_v6)}` },
+              { title: "Last update", cell: (country) => ago(country.state.last_success) },
+              { title: "Last run", cell: (country) => lastResult(report, "iso", country.iso) },
               {
                 title: "Used by",
-                cell: (c) => {
-                  const u = used[c.iso];
-                  const parts = [];
-                  if (u?.rules) parts.push("GeoIP rule");
-                  if (u?.xdp) parts.push("XDP geoblock");
-                  return parts.join(", ") || "—";
-                },
+                cell: (country) => [used[country.iso]?.rules && "GeoIP rules", used[country.iso]?.xdp && "XDP geoblock"].filter(Boolean).join(", ") || "Nothing",
               },
-              { title: "Status", cell: (c) => feedStatusBadge(c.state) },
+              { title: "Status", cell: (country) => statusCell(sourceStatus(country.state), country.state) },
               {
                 title: "",
-                cell: (c) =>
-                  el(
-                    "div.row-actions",
-                    ...(c.state?.held
-                      ? [
-                          button("Apply anyway", async () => {
-                            await api.applyHeldCountry(c.iso);
-                            toast(`Applied held update for ${c.iso}`);
-                            await load();
-                            onChanged();
-                          }, { kind: "quiet" }),
-                        ]
-                      : []),
-                    button("History", async () => {
-                      const records = await api.countryHistory(c.iso);
-                      showHistoryDialog(`Country history: ${c.iso}`, records);
-                    }, { kind: "quiet" }),
-                  ),
+                cell: (country) => el(
+                  "div.row-actions",
+                  country.provider === "ripe" && button("Update", async () => {
+                    await api.updateCountries([country.iso]);
+                    await watcher.run();
+                  }, { kind: "quiet", name: "bx-refresh" }),
+                  country.state.held && button("Apply anyway", async () => {
+                    await api.applyHeldCountry(country.iso);
+                    toast(`Applied the held result of ${country.iso}`);
+                    await watcher.run();
+                    onChanged();
+                  }, { kind: "quiet", name: "bx-check" }),
+                  button("History", async () => {
+                    historyDialog(`History of ${country.iso}`, await api.countryHistory(country.iso));
+                  }, { kind: "quiet", name: "bx-history" }),
+                ),
               },
             ],
             countries,
-            { rowKey: (c) => c.iso },
+            { rowKey: (country) => country.iso },
           ),
     );
-  };
+  }
 
-  load();
-  return section(
-    "Countries",
-    "Per-country IP sets from RIPEstat or an uploaded CSV/archive database.",
-    box,
-  );
+  watcher.run();
+  return {
+    node: section("Countries", "One set per country, from RIPEstat or a database of your own.", box),
+    stop: () => watcher.stop(),
+  };
+}
+
+function addAsnDialog(onAdded) {
+  const draft = { number: "", group: "" };
+  formDialog({
+    title: "Add an AS",
+    intro: "What it announces in BGP is fetched from RIPEstat into its own set.",
+    fields: [
+      field("AS number", input("", (value) => { draft.number = value.trim(); }, { required: true, class: "input mono", placeholder: "AS16509" })),
+      field("Group", input("", (value) => { draft.group = value.trim(); }, { class: "input mono", placeholder: "None, or a name such as hosting" }), "A group is created when it does not exist."),
+    ],
+    submit: "Add AS",
+    onSubmit: async () => {
+      const view = await api.addAsn(draft.number, draft.group || null);
+      toast(`Added ${draft.number}; it is being fetched`);
+      onAdded(view);
+    },
+  });
+}
+
+function groupsDialog(settings, save) {
+  const draft = structuredClone(settings ?? { provider: "ripe", numbers: [], groups: {} });
+  let groups = Object.entries(draft.groups ?? {}).map(([name, members]) => `${name}: ${members.join(", ")}`);
+  formDialog({
+    title: "AS numbers and groups",
+    fields: [
+      field("AS numbers", linesInput(draft.numbers ?? [], (lines) => {
+        draft.numbers = lines.flatMap((line) => line.split(/[\s,]+/)).filter(Boolean);
+      }, { class: "input mono", rows: 3 }), "Each gets a set AS<n>."),
+      field("Groups", linesInput(groups, (lines) => { groups = lines; }, { class: "input mono", rows: 4, placeholder: "hosting: AS16509, AS14061, AS24940" }), "One per line: the name, a colon, then its AS numbers. WAF rules name a group as group:<name>."),
+      scheduleControls(draft.schedule ?? { every: "24h" }, (schedule) => { draft.schedule = schedule; }, "ripestat"),
+    ],
+    submit: "Save",
+    onSubmit: async () => {
+      draft.groups = {};
+      for (const line of groups) {
+        const split = line.indexOf(":");
+        const name = line.slice(0, split).trim();
+        const members = line.slice(split + 1).split(/[\s,]+/).filter(Boolean);
+        if (split < 0 || !name || members.length === 0) throw new Error(`"${line}" is not name: AS numbers.`);
+        draft.groups[name] = members;
+      }
+      await save(draft.numbers.length === 0 && Object.keys(draft.groups).length === 0 ? null : draft);
+      toast("Saved the AS numbers and groups");
+    },
+  });
 }
 
 function asnsSection(onChanged) {
   const box = el("div");
-
-  const load = async () => {
-    let view;
+  const watcher = poller(async () => {
     try {
-      view = await api.asns();
+      const view = await api.asns();
+      draw(view);
+      return view;
     } catch (err) {
-      clear(box).append(notice("bad", "ASN sets could not be loaded", err.message));
-      return;
+      fill(box, notice("bad", "ASN sets could not be loaded", err.message));
+      return null;
     }
+  }, (view) => jobRunning(pickReport(view.nodes)));
 
-    const settings = view.settings ?? { provider: "ripe", numbers: [], groups: {} };
-    const localReport = (view.nodes ?? []).find((n) => n.local)?.report ?? view.nodes?.[0]?.report;
-    const asns = localReport?.asns ?? [];
+  function draw(view) {
+    const report = pickReport(view.nodes);
+    const asns = report?.asns ?? [];
     const used = view.used ?? {};
-
-    const addAsnDialog = () => {
-      const draft = { number: "", group: "" };
-      formDialog({
-        title: "Add AS by number",
-        fields: [
-          field("AS number", input("", (v) => { draft.number = v.trim(); }, { required: true, class: "input mono", placeholder: "AS16509 or 16509" })),
-          field("Group (optional)", input("", (v) => { draft.group = v.trim(); }, { class: "input mono", placeholder: "hosting" }), "Creates or updates ipsets/asn/group-<name>.cidr."),
-        ],
-        submit: "Add AS",
-        onSubmit: async () => {
-          await api.addAsn({ number: draft.number, group: draft.group || null });
-          toast(`Added ${draft.number}`);
-          await load();
-          onChanged();
-        },
-      });
+    const refreshed = async () => {
+      await watcher.run();
+      onChanged();
     };
-
-    const editGroupsDialog = () => {
-      let groupLines = Object.entries(settings.groups ?? {}).map(
-        ([name, list]) => `${name}=${list.join(",")}`,
-      );
-      let numbersLines = [...(settings.numbers ?? [])];
-      formDialog({
-        title: "Edit ASN numbers & groups",
-        fields: [
-          field("Standalone AS numbers (one per line)", linesInput(numbersLines, (v) => { numbersLines = v; }, { rows: 3 }), "Such as AS16509"),
-          field("ASN groups (group=AS1,AS2 per line)", linesInput(groupLines, (v) => { groupLines = v; }, { rows: 4 }), "Such as hosting=AS16509,AS14618,AS24940"),
-        ],
-        submit: "Save ASN configuration",
-        onSubmit: async () => {
-          const groups = {};
-          for (const line of groupLines) {
-            const eq = line.indexOf("=");
-            if (eq === -1) continue;
-            const gName = line.slice(0, eq).trim();
-            const members = line.slice(eq + 1).split(",").map((s) => s.trim()).filter(Boolean);
-            if (gName && members.length > 0) groups[gName] = members;
-          }
-          const next = numbersLines.length === 0 && Object.keys(groups).length === 0
-            ? null
-            : { ...settings, provider: "ripe", numbers: numbersLines, groups };
-          await api.saveAsns(next);
-          toast("Saved ASN settings");
-          await load();
-          onChanged();
-        },
-      });
-    };
-
-    clear(box).append(
+    fill(box, 
+      nodeErrors(view.nodes),
       el(
         "div.table-tools",
-        button("Add AS", addAsnDialog, { kind: "primary", name: "bx-plus" }),
-        button("Edit groups", editGroupsDialog, { name: "bx-cog" }),
-        button("Update now", async () => {
-          await api.updateAsns();
-          toast("Started ASN update");
-          await load();
-        }, { name: "bx-refresh" }),
+        progressLine(report, "sets"),
+        el(
+          "div.table-tools-end",
+          button("Add an AS", () => addAsnDialog(refreshed), { kind: "primary", name: "bx-plus" }),
+          button("Groups", () => groupsDialog(view.settings, async (settings) => {
+            await api.saveAsns(settings);
+            await refreshed();
+          }), { name: "bx-cog" }),
+          button("Update all", async () => {
+            await api.updateAsns();
+            toast("Updating every AS from RIPEstat");
+            await watcher.run();
+          }, { name: "bx-refresh" }),
+        ),
       ),
       asns.length === 0
-        ? empty("No ASN sets configured", "Add an AS number or group to fetch announced prefixes from RIPEstat.")
+        ? empty("No AS yet", "Add an AS by number, here or from a request log row.")
         : table(
             [
-              { title: "Set", mono: true, cell: (a) => a.name },
+              { title: "Set", mono: true, cell: (asn) => (asn.name.startsWith("group-") ? `group:${asn.name.slice(6)}` : asn.name) },
               {
-                title: "Holder / Members",
-                cell: (a) => a.holder || (a.members?.length ? a.members.join(", ") : "—"),
+                title: "Holder or members",
+                cell: (asn) => el(
+                  "div",
+                  asn.holder ?? asn.members.join(", "),
+                  asn.groups.length > 0 && el("div.hint", `In ${asn.groups.map((group) => `group:${group}`).join(", ")}`),
+                ),
               },
-              {
-                title: "Prefixes (v4 / v6)",
-                cell: (a) => `${count(a.state?.prefixes_v4 ?? 0)} / ${count(a.state?.prefixes_v6 ?? 0)}`,
-              },
+              { title: "IPv4 / IPv6", cell: (asn) => `${count(asn.state.prefixes_v4)} / ${count(asn.state.prefixes_v6)}` },
+              { title: "Last update", cell: (asn) => ago(asn.state.last_success) },
               {
                 title: "Used by",
-                cell: (a) => {
-                  const u = used[a.name];
-                  const parts = [];
-                  if (u?.rules) parts.push("WAF rule");
-                  if (u?.xdp) parts.push("XDP drop");
-                  if (u?.xdp_pass) parts.push("XDP pass");
-                  return parts.join(", ") || "—";
-                },
+                cell: (asn) => [used[asn.name]?.rules && "WAF rules", used[asn.name]?.xdp && "XDP drop", used[asn.name]?.xdp_pass && "XDP pass"].filter(Boolean).join(", ") || "Nothing",
               },
-              { title: "Status", cell: (a) => feedStatusBadge(a.state) },
+              { title: "Status", cell: (asn) => statusCell(sourceStatus(asn.state), asn.state) },
               {
                 title: "",
-                cell: (a) =>
-                  el(
-                    "div.row-actions",
-                    ...(a.state?.held
-                      ? [
-                          button("Apply anyway", async () => {
-                            await api.applyHeldAsn(a.name);
-                            toast(`Applied held update for ${a.name}`);
-                            await load();
-                            onChanged();
-                          }, { kind: "quiet" }),
-                        ]
-                      : []),
-                    button("History", async () => {
-                      const records = await api.asnHistory(a.name);
-                      showHistoryDialog(`ASN history: ${a.name}`, records);
-                    }, { kind: "quiet" }),
-                  ),
+                cell: (asn) => el(
+                  "div.row-actions",
+                  asn.number !== null && button("Update", async () => {
+                    await api.updateAsns([asn.name]);
+                    await watcher.run();
+                  }, { kind: "quiet", name: "bx-refresh" }),
+                  asn.state.held && button("Apply anyway", async () => {
+                    await api.applyHeldAsn(asn.name);
+                    toast(`Applied the held result of ${asn.name}`);
+                    await refreshed();
+                  }, { kind: "quiet", name: "bx-check" }),
+                  button("History", async () => {
+                    historyDialog(`History of ${asn.name}`, await api.asnHistory(asn.name));
+                  }, { kind: "quiet", name: "bx-history" }),
+                ),
               },
             ],
             asns,
-            { rowKey: (a) => a.name },
+            { rowKey: (asn) => asn.name },
           ),
     );
-  };
+  }
 
-  load();
-  return section(
-    "Autonomous Systems (ASN)",
-    "Announced prefixes per AS and ASN group from RIPEstat, for WAF rules and XDP drop/pass lists.",
-    box,
-  );
+  watcher.run();
+  return {
+    node: section("Networks by AS", "What each AS announces in BGP, from RIPEstat, for WAF asn_rules and the XDP asn preset.", box),
+    stop: () => watcher.stop(),
+  };
 }
 
 function feedDetails(set) {
@@ -863,15 +979,14 @@ export async function render(root) {
     }
   };
 
+  const sections = [feedsSection(refreshSets), countriesSection(refreshSets), asnsSection(refreshSets)];
   root.append(
     header("IP Sets & Feeds", "Subnet lists, scheduled feeds, country allocations and AS networks."),
-    feedsSection(refreshSets),
-    countriesSection(refreshSets),
-    asnsSection(refreshSets),
+    ...sections.map((part) => part.node),
     uploadSection(draw),
     lists,
   );
 
   await refreshSets();
-  return null;
+  return () => sections.forEach((part) => part.stop());
 }

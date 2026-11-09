@@ -19,10 +19,15 @@ make -s -C "$SRC/ditchddos-l3" install >/dev/null
 make -s -C "$SRC/ditchddos-l7" install >/dev/null
 systemctl enable --now "ditchddos-xdp@$nic" 2>/dev/null
 
-mkdir -p /srv/site "$BASE/certs/custom"
+mkdir -p /srv/site /srv/ua "$BASE/certs/custom"
 head -c 2048 /dev/urandom | base64 -w 100 >/srv/site/index.html
+head -c 2048 /dev/urandom | base64 -w 100 >/srv/site/asset.css
+echo '<!doctype html><title>ua</title><p>clearance-ok</p>' >/srv/ua/index.html
+# The origin of cache.test, whose log counts the requests that get past the cache.
+(cd /srv/site && exec python3 -m http.server 8081 --bind 127.0.0.1 2>>/run/origin.log) &
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 30 -subj /CN=e2e.test \
-	-addext 'subjectAltName=DNS:e2e.test,DNS:bench.test' -keyout "$BASE/certs/custom/site.key" \
+	-addext 'subjectAltName=DNS:e2e.test,DNS:bench.test,DNS:cache.test,DNS:ua.test' \
+	-keyout "$BASE/certs/custom/site.key" \
 	-out "$BASE/certs/custom/site.pem" 2>/dev/null
 chown -R ditchddos:ditchddos "$BASE/certs"
 install -m 600 /dev/null /run/admin-password
@@ -33,7 +38,9 @@ ditchddos setup --non-interactive --role all --panel-host 192.0.2.1 --panel-tls 
 	--domain-key "$BASE/certs/custom/site.key" >/dev/null 2>&1
 
 # `e2e.test` keeps the defaults but lets CLI tools through, since the generator is one;
-# `bench.test` measures capacity with every limit off.
+# `bench.test` measures capacity with every limit off; `cache.test` proxies to a counted origin with
+# one cache rule; `ua.test` is the site the attacker switches into Under Attack mode. `bigfeed` is a
+# bitwire-sized list the attacker serves and has fetched during a flood.
 python3 - <<'PY'
 import copy, json
 path = "/etc/ditchddos/config.json"
@@ -49,6 +56,22 @@ waf["anti_bot"] = {key: "pass" for key in (
     "crawlers_action", "scanners_action", "seo_action", "ai_scrapers_action",
     "cli_tools_action", "ja4_mismatch_action")}
 config["domains"].append(bench)
+cached = copy.deepcopy(bench)
+cached["domain"] = "cache.test"
+cached["mode"] = {"type": "proxy", "backend_url": "http://127.0.0.1:8081"}
+cached["optimization"] = {"cache_enabled": True, "gzip_enabled": False, "cache": {"rules": [
+    {"id": "asset", "when": {"extensions": [".css"]}, "action": "cache",
+     "edge_ttl": {"mode": "override", "secs": 300}}]}}
+config["domains"].append(cached)
+attacked = copy.deepcopy(protected)
+attacked["domain"] = "ua.test"
+attacked["mode"] = {"type": "static", "root_dir": "/srv/ua"}
+config["domains"].append(attacked)
+config["feeds"] = {"sources": [{
+    "name": "bigfeed", "category": "malicious", "url": "http://192.0.2.2:8000/big.txt",
+    "allow_insecure": True, "schedule": "manual", "max_bytes": 134217728, "layers": ["xdp"]}]}
+config["xdp"]["preset_malicious"] = True
+config["xdp"]["xdp_malicious_sets"] = ["bigfeed"]
 config["listeners"]["max_connections_per_ip"] = 4096
 with open(path, "w") as out:
     json.dump(config, out, indent=2)
@@ -60,7 +83,15 @@ for _ in $(seq 1 100); do
 done
 echo "TARGET ready on $nic: $(ditchddos-xdp status | grep '^attached')"
 
-drops() { ditchddos-xdp status | awk '/^packets drop_/ { sum += $3 } END { print sum + 0 }'; }
+# One read of the counters per sample, so that sampling costs the target as little as it can.
+counters() {
+	ditchddos-xdp status | awk '
+		/^packets drop_/ { drops += $3 }
+		$1 == "synproxy" && $2 == "synack_sent" { synacks = $3 }
+		$1 == "synproxy" && $2 == "budget_drop" { budget = $3 }
+		$1 == "synproxy" && $2 == "cookie_ok" { cookies = $3 }
+		END { printf "drops=%d synacks=%d budget=%d cookies=%d", drops, synacks, budget, cookies }'
+}
 while true; do
 	pid=$(systemctl show -p MainPID --value ditchddos)
 	read -r _ user nice system idle iowait irq softirq steal _ </proc/stat
@@ -69,8 +100,9 @@ while true; do
 	bans=$(curl -s --max-time 1 http://127.0.0.1:9100/metrics |
 		awk '/^ditchddos_bans_active/ { sum += $2 } END { print sum + 0 }')
 	echo "SAMPLE t=$(date +%s.%N) rx=$(cat "/sys/class/net/$nic/statistics/rx_packets")" \
-		"drops=$(drops) busy=$((user + nice + system + irq + softirq + steal))" \
+		"$(counters) busy=$((user + nice + system + irq + softirq + steal))" \
 		"total=$((user + nice + system + idle + iowait + irq + softirq + steal))" \
-		"softirq=$softirq l7=$((stat[13] + stat[14])) rss_kb=$rss bans=$bans"
+		"softirq=$softirq l7=$((stat[13] + stat[14])) rss_kb=$rss bans=$bans" \
+		"origin=$(grep -c '"GET' /run/origin.log)"
 	sleep 1
 done

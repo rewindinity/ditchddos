@@ -775,6 +775,36 @@ fn import_request(uri: &Uri) -> Result<ImportRequest, Refusal> {
     })
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ScheduleOf {
+    #[default]
+    Feed,
+    /// The countries and ASN jobs, which RIPEstat allows less often.
+    Ripestat,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SchedulePreview {
+    schedule: crate::config::FeedSchedule,
+    #[serde(default)]
+    of: ScheduleOf,
+}
+
+const PREVIEW_RUNS: usize = 5;
+
+pub(super) fn schedule_preview(preview: &SchedulePreview) -> Result<serde_json::Value, Refusal> {
+    let now = crate::challenge::unix_now() as i64;
+    let min_secs = match preview.of {
+        ScheduleOf::Feed => crate::feeds::MIN_INTERVAL_SECS,
+        ScheduleOf::Ripestat => crate::feeds::MIN_RIPE_INTERVAL_SECS,
+    };
+    crate::feeds::preview_schedule(&preview.schedule, now, min_secs, PREVIEW_RUNS)
+        .map(|runs| serde_json::json!({ "runs": runs }))
+        .map_err(Refusal::unprocessable)
+}
+
 fn split_reply<T, E: ToString>(node: String, result: Result<T, E>) -> NodeRuns<T> {
     match result {
         Ok(value) => NodeRuns {

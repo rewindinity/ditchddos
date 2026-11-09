@@ -165,6 +165,11 @@ function limitFields(draft, touch, { optional = false, base = null } = {}) {
   ];
 }
 
+// Fields for an override of the shared limits, where an empty field keeps the shared value.
+export function overrideFields(draft, base) {
+  return limitFields(draft, () => {}, { optional: true, base });
+}
+
 function overrideDialog(node, xdp, reload) {
   const base = xdp.limits ?? xdp.defaults;
   const draft = structuredClone(node.status.node_limits ?? {});

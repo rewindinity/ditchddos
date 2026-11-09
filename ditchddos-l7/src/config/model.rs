@@ -65,6 +65,7 @@ pub struct DitchConfig {
     pub server_secret_key: String,
     pub listeners: ListenerConfig,
     pub global_cache_max_bytes: u64,
+    pub cache: super::NodeCacheConfig,
     pub telemetry: TelemetryConfig,
     pub cluster: ClusterConfig,
     pub panel: PanelConfig,
@@ -107,6 +108,7 @@ impl DitchConfig {
             cluster: local.cluster.clone(),
             panel: local.panel.clone(),
             metrics: local.metrics.clone(),
+            cache: local.cache.clone(),
             logging: local.logging,
             listeners: ListenerConfig {
                 http_bind: local.listeners.http_bind.clone(),
@@ -158,6 +160,7 @@ impl Default for DitchConfig {
             server_secret_key: PLACEHOLDER_SERVER_SECRET.to_string(),
             listeners: ListenerConfig::default(),
             global_cache_max_bytes: 1024 * 1024 * 1024, // 1 GiB
+            cache: super::NodeCacheConfig::default(),
             telemetry: TelemetryConfig::default(),
             cluster: ClusterConfig::default(),
             panel: PanelConfig::default(),
@@ -1881,6 +1884,13 @@ mod tests {
                 bpf_pin_dir: PathBuf::from("/custom/bpf"),
                 ..XdpConfig::default()
             },
+            cache: super::super::NodeCacheConfig {
+                disk: Some(super::super::DiskCacheConfig {
+                    path: PathBuf::from("/var/cache/ditchddos"),
+                    max_bytes: 1 << 30,
+                    ram_max_object_bytes: 1 << 20,
+                }),
+            },
             ..DitchConfig::default()
         };
         let pushed = DitchConfig {
@@ -1915,6 +1925,7 @@ mod tests {
         assert_eq!(merged.cluster, local.cluster);
         assert_eq!(merged.panel, local.panel);
         assert_eq!(merged.metrics, local.metrics);
+        assert_eq!(merged.cache, local.cache);
         assert_eq!(merged.logging, local.logging);
         assert_eq!(merged.listeners.http_bind, "10.0.0.1:80");
         assert_eq!(merged.xdp.bpf_pin_dir, PathBuf::from("/custom/bpf"));

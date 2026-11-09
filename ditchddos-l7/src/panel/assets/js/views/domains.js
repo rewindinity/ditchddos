@@ -21,6 +21,7 @@ import {
   toast,
   toggle,
 } from "../ui.js";
+import { domainSection, stateLabel, switchPicker } from "./underattack.js";
 
 const MIB = 1024 * 1024;
 
@@ -70,7 +71,22 @@ function addDomain() {
 }
 
 async function renderList(root) {
-  const domains = await api.domains();
+  const [domains, underAttack] = await Promise.all([
+    api.domains(),
+    api.underAttack().catch(() => null),
+  ]);
+  const states = new Map();
+  const stateCell = (name) => {
+    const cell = el("div.ua-cell");
+    states.set(name, cell);
+    return cell;
+  };
+  const drawStates = (view) => {
+    for (const [name, cell] of states) {
+      const row = view?.domains?.find((entry) => entry.domain === name);
+      cell.replaceChildren(...(row ? [stateLabel(row), switchPicker(name, drawStates)] : []));
+    }
+  };
   root.append(
     header(
       "Domains",
@@ -96,11 +112,13 @@ async function renderList(root) {
               cell: ({ domain }) => (domain.tls.mode === "acme" ? "Let's Encrypt" : "Custom"),
             },
             { title: "Protocols", cell: ({ domain }) => protocolsLabel(domain.protocols) },
+            { title: "Under Attack", cell: ({ domain }) => stateCell(domain.domain) },
           ],
           domains,
           { rowKey: ({ domain }) => domain.domain },
         ),
   );
+  drawStates(underAttack);
 }
 
 const BALANCING = [
@@ -382,7 +400,6 @@ const CACHE_MATCH_TYPES = [
   ["", "Any path"],
   ["exact", "Exact path"],
   ["prefix", "Path prefix"],
-  ["contains", "Path contains"],
   ["regex", "Path regex"],
 ];
 
@@ -475,6 +492,9 @@ function editCacheRuleDialog(existing, onSave) {
       field("HTTP methods", input((rule.when.methods ?? []).join(", "), (v) => {
         rule.when.methods = v.split(",").map((s) => s.trim().toUpperCase()).filter(Boolean);
       }, { class: "input mono", placeholder: "GET, HEAD" })),
+      field("Hosts (comma-separated, empty for any)", input((rule.when.hosts ?? []).join(", "), (v) => {
+        rule.when.hosts = v.split(",").map((s) => s.trim()).filter(Boolean);
+      }, { class: "input mono", placeholder: "static.example.com" })),
       field("Query condition", select(rule.when.query ?? "", [
         ["", "Any"],
         ["present", "Query string present"],
@@ -564,6 +584,7 @@ function cacheRuleTester(domainName) {
   return el(
     "div",
     el("h3.subhead", "Which rule matches this URL?"),
+    el("p.hint", "Tests the saved rules."),
     el(
       "div.field-grid",
       field("Path or URL", input(draft.url, (v) => { draft.url = v.trim() || "/"; }, { class: "input mono", placeholder: "/assets/app.js?v=1" })),
@@ -642,7 +663,7 @@ function optimizationSection(view, touch) {
         ? el("p.hint", "No explicit cache rules configured; using the legacy extension list above.")
         : table(
             [
-              { title: "#", cell: (_, i) => String(i + 1) },
+              { title: "#", cell: (r) => String(rules.indexOf(r) + 1) },
               { title: "ID", mono: true, cell: (r) => r.id },
               { title: "Action", cell: (r) => (r.action === "cache" ? "Cache" : "Bypass") },
               {
@@ -653,7 +674,22 @@ function optimizationSection(view, touch) {
                   if (r.when?.match_type && r.when?.pattern) parts.push(`${r.when.match_type}:${r.when.pattern}`);
                   if (r.when?.extensions?.length) parts.push(`ext:${r.when.extensions.join(",")}`);
                   if (r.when?.query) parts.push(`query:${r.when.query}`);
+                  if (r.when?.methods?.length) parts.push(`method:${r.when.methods.join(",")}`);
+                  if (r.when?.hosts?.length) parts.push(`host:${r.when.hosts.join(",")}`);
+                  for (const h of r.when?.headers ?? []) parts.push(`header:${h.name}${h.equals != null ? `=${h.equals}` : ""}`);
+                  if (r.when?.cookies?.length) parts.push(`cookie:${r.when.cookies.join(",")}`);
                   return parts.join(" ") || "*";
+                },
+              },
+              {
+                title: "Key",
+                mono: true,
+                cell: (r) => {
+                  if (r.action === "bypass") return "—";
+                  const parts = [`query:${formatQueryKey(r.key?.query)}`];
+                  if (r.key?.headers?.length) parts.push(`headers:${r.key.headers.join(",")}`);
+                  if (r.key?.cookies?.length) parts.push(`cookies:${r.key.cookies.join(",")}`);
+                  return parts.join(" ");
                 },
               },
               {
@@ -666,8 +702,9 @@ function optimizationSection(view, touch) {
               },
               {
                 title: "",
-                cell: (r, idx) =>
-                  el(
+                cell: (r) => {
+                  const idx = rules.indexOf(r);
+                  return el(
                     "div.row-actions",
                     button("Up", () => {
                       if (idx === 0) return;
@@ -675,15 +712,16 @@ function optimizationSection(view, touch) {
                       [list[idx - 1], list[idx]] = [list[idx], list[idx - 1]];
                       drawRules();
                       touch();
-                    }, { kind: "quiet", disabled: idx === 0 }),
+                    }, { kind: "quiet" }),
                     button("Down", () => {
                       const list = optimization.cache.rules;
                       if (idx >= list.length - 1) return;
                       [list[idx + 1], list[idx]] = [list[idx], list[idx + 1]];
                       drawRules();
                       touch();
-                    }, { kind: "quiet", disabled: idx >= rules.length - 1 }),
+                    }, { kind: "quiet" }),
                     button("Edit", () => editCacheRuleDialog(r, (updated) => {
+                      if (rules.some((other, at) => at !== idx && other.id === updated.id)) throw new Error(`A rule is already called ${updated.id}.`);
                       optimization.cache.rules[idx] = updated;
                       drawRules();
                       touch();
@@ -694,7 +732,8 @@ function optimizationSection(view, touch) {
                       drawRules();
                       touch();
                     }, { name: "bx-trash", kind: "quiet" }),
-                  ),
+                  );
+                },
               },
             ],
             rules,
@@ -702,6 +741,7 @@ function optimizationSection(view, touch) {
           ),
       button("Add cache rule", () => {
         editCacheRuleDialog(null, (added) => {
+          if ((optimization.cache.rules ?? []).some((other) => other.id === added.id)) throw new Error(`A rule is already called ${added.id}.`);
           optimization.cache.rules ??= [];
           optimization.cache.rules.push(added);
           drawRules();
@@ -756,102 +796,6 @@ function optimizationSection(view, touch) {
     el(
       "div.row-actions",
       button("Purge cache…", () => purgeCacheDialog(domain.domain), { name: "bx-refresh" }),
-    ),
-  );
-}
-
-function underAttackDomainSection(domain, touch) {
-  domain.waf ??= {};
-  domain.waf.under_attack ??= {};
-  const ua = domain.waf.under_attack;
-  const statusBox = el("div");
-
-  const refreshStatus = async () => {
-    try {
-      const view = await api.underAttack();
-      const entry = (view.domains ?? []).find((d) => d.domain === domain.domain);
-      const active = entry?.active;
-      clear(statusBox).append(
-        el(
-          "div.table-tools",
-          statusDot(
-            active ? "warn" : "good",
-            active
-              ? `Under Attack (${active.source}${active.until ? `, until ${ago(active.until)}` : ""})`
-              : "Normal operation",
-          ),
-          el(
-            "div.row-actions",
-            button("15 min", async () => {
-              await api.switchDomainUnderAttack(domain.domain, { mode: "on", duration_secs: 900 });
-              window.dispatchEvent(new CustomEvent("under-attack-changed"));
-              await refreshStatus();
-            }, { kind: "quiet" }),
-            button("1 h", async () => {
-              await api.switchDomainUnderAttack(domain.domain, { mode: "on", duration_secs: 3600 });
-              window.dispatchEvent(new CustomEvent("under-attack-changed"));
-              await refreshStatus();
-            }, { kind: "quiet" }),
-            button("6 h", async () => {
-              await api.switchDomainUnderAttack(domain.domain, { mode: "on", duration_secs: 21600 });
-              window.dispatchEvent(new CustomEvent("under-attack-changed"));
-              await refreshStatus();
-            }, { kind: "quiet" }),
-            button("Until turned off", async () => {
-              await api.switchDomainUnderAttack(domain.domain, { mode: "on" });
-              window.dispatchEvent(new CustomEvent("under-attack-changed"));
-              await refreshStatus();
-            }, { kind: "quiet" }),
-            button("Automatic", async () => {
-              await api.switchDomainUnderAttack(domain.domain, { mode: "auto" });
-              window.dispatchEvent(new CustomEvent("under-attack-changed"));
-              await refreshStatus();
-            }, { kind: "quiet" }),
-            button("Turn off", async () => {
-              await api.switchDomainUnderAttack(domain.domain, { mode: "off" });
-              window.dispatchEvent(new CustomEvent("under-attack-changed"));
-              await refreshStatus();
-            }, { kind: "quiet" }),
-          ),
-        ),
-      );
-    } catch {
-      clear(statusBox);
-    }
-  };
-  refreshStatus();
-
-  return section(
-    "Under Attack mode",
-    "Switch Under Attack mode for this domain or override how it tightens defenses here.",
-    statusBox,
-    el(
-      "div.field-grid",
-      field("Automatic activation", select(ua.auto === undefined || ua.auto === null ? "" : String(ua.auto), [
-        ["", "Inherit cluster setting"],
-        ["true", "On"],
-        ["false", "Off"],
-      ], (v) => {
-        ua.auto = v === "" ? null : v === "true";
-        touch();
-      })),
-      field("Challenge when Under Attack", select(ua.challenge ?? "", [
-        ["", "Inherit cluster setting"],
-        ["js_pow", "JS Proof-of-Work"],
-        ["total_basic", "Click to verify"],
-        ["math", "Math Captcha"],
-        ["color", "Color Captcha"],
-        ["balloons", "Balloons Captcha"],
-        ["turnstile", "Cloudflare Turnstile"],
-      ], (v) => {
-        ua.challenge = v || null;
-        touch();
-      })),
-      field("Cache anonymous HTML (seconds, blank inherits)", input(ua.cache_anonymous_html_secs ?? "", (v) => {
-        const t = v.trim();
-        ua.cache_anonymous_html_secs = t === "" ? null : Math.max(0, Math.round(Number(t) || 0));
-        touch();
-      }, { class: "input mono", placeholder: "Inherit" })),
     ),
   );
 }
@@ -987,7 +931,7 @@ async function renderEditor(root, name) {
       }),
       limitsSection(domain, touch),
       websocketSection(domain, touch),
-      underAttackDomainSection(domain, touch),
+      domainSection(domain, touch),
       optimizationSection(view, touch),
       uptimeSection(domain, touch),
       section(

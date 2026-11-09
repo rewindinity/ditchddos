@@ -151,12 +151,17 @@ pub struct Activation {
     pub all_domains: bool,
 }
 
+/// A manual `off` holding `auto` back until `until`, or until changed with `None`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoHold {
+    pub until: Option<u64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DomainStatus {
     pub domain: String,
     pub active: Option<Activation>,
-    /// A manual `off` is holding `auto` back until this time, or for good with `None`.
-    pub auto_suppressed: Option<Option<u64>>,
+    pub auto_suppressed: Option<AutoHold>,
     pub auto: bool,
 }
 
@@ -455,7 +460,7 @@ impl UnderAttack {
     /// The mode for one configured domain: its own manual entry, then the `*` switch, then an
     /// automatic activation from either file.
     #[must_use]
-    pub fn resolve(&self, domain: &str, now: u64) -> (Option<Activation>, Option<Option<u64>>) {
+    pub fn resolve(&self, domain: &str, now: u64) -> (Option<Activation>, Option<AutoHold>) {
         let name = domain.to_ascii_lowercase();
         let shared = self.inner.shared.entries.lock().expect("under attack lock");
         let local = self.inner.local.entries.lock().expect("under attack lock");
@@ -479,7 +484,7 @@ impl UnderAttack {
         };
         match manual {
             Some(entry) if entry.mode == Mode::On => (Some(activation(entry)), None),
-            Some(entry) => (None, Some(entry.until)),
+            Some(entry) => (None, Some(AutoHold { until: entry.until })),
             None => (
                 live()
                     .filter(|entry| entry.source == Source::Auto && entry.domain == name)

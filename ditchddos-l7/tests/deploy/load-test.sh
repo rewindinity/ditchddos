@@ -3,6 +3,7 @@
 # target phase by phase, and prints a table of what the attacker achieved and what it cost the
 # target. Needs /dev/kvm, hping3 on this host (the attacker borrows the host's root) and no root.
 # LOAD_TEST_LOGS=DIR keeps both consoles; SECONDS_PER_PHASE shortens or lengthens each phase.
+# The Under Attack phase probes with the Playwright Chromium in ~/.cache, or CHROME, when there is one.
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/vm-lib.sh"
 command -v hping3 >/dev/null || { echo "hping3 is needed" >&2; exit 1; }
@@ -23,7 +24,10 @@ build_initramfs "$work" "$work/target" "$work/target.zst"
 mkdir -p "$work/attacker/opt/ditchddos/bin"
 cp "$l7/target/release/examples/loadgen" "$work/attacker/opt/ditchddos/bin/"
 stage_test_unit "$work/attacker" "$deploy/guest-attacker.sh"
-echo "SECONDS_PER_PHASE=${SECONDS_PER_PHASE:-20}" >"$work/attacker/opt/ditchddos/test/env"
+cp "$deploy/browser-probe.mjs" "$work/attacker/opt/ditchddos/test/"
+chrome=${CHROME:-$(find "$HOME/.cache/ms-playwright" -path '*chrome-linux64/chrome' 2>/dev/null | sort | tail -n 1)}
+printf 'SECONDS_PER_PHASE=%s\nCHROME=%s\n' "${SECONDS_PER_PHASE:-20}" "$chrome" \
+	>"$work/attacker/opt/ditchddos/test/env"
 build_initramfs "$work" "$work/attacker" "$work/attacker.zst"
 
 port=$((20000 + RANDOM % 20000))
@@ -34,12 +38,12 @@ link() {
 }
 
 # shellcheck disable=SC2046
-VM_TIMEOUT=1800 run_guest "$work" target "$work/target.zst" "${TARGET_CPUS:-4}" 2048 \
+VM_TIMEOUT=1800 run_guest "$work" target "$work/target.zst" "${TARGET_CPUS:-4}" 4096 \
 	$(link "$port" $((port + 1)) 52:54:00:00:00:01) >/dev/null &
 # shellcheck disable=SC2046
-VM_TIMEOUT=1800 run_guest "$work" attacker "$work/attacker.zst" 4 2048 \
+VM_TIMEOUT=1800 run_guest "$work" attacker "$work/attacker.zst" 4 3072 \
 	$(link $((port + 1)) "$port" 52:54:00:00:00:02) |
-	grep --line-buffered -E '^(PHASE|RESULT|PROBE|ATTACKER)' || true
+	grep --line-buffered -E '^(PHASE|RESULT|PROBE|NOTE|ATTACKER)' || true
 kill "$(cat "$work/target.pid")" 2>/dev/null || true
 wait
 

@@ -845,6 +845,10 @@ input[type="file"]::file-selector-button {
   color: var(--foam);
 }
 
+.dialog:has(.table, .limit-group, .field-grid) {
+  width: min(760px, calc(100vw - 32px));
+}
+
 .dialog::backdrop {
   background: #05101380;
 }
@@ -1394,4 +1398,76 @@ input[type="file"]::file-selector-button {
   .setup {
     grid-template-columns: minmax(0, 1fr);
   }
+}
+
+.ua-overview {
+  display: grid;
+  gap: 12px;
+  margin-bottom: 32px;
+}
+
+.ua-overview td .input,
+.ua-cell .input {
+  width: auto;
+}
+
+.ua-cell {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.ua-limits summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.ua-limits[open] {
+  display: grid;
+  gap: 12px;
+}
+
+.rail > .status {
+  padding: 0 12px 16px;
+  font-weight: 700;
+  text-decoration: none;
+}
+
+.preset-gallery {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+  gap: 12px;
+}
+
+.preset-card {
+  display: grid;
+  gap: 6px;
+  align-content: start;
+  justify-items: start;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--bank);
+}
+
+.preset-card .hint {
+  margin: 0;
+}
+
+.job-progress {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+}
+
+.job-progress progress {
+  width: 160px;
+  accent-color: var(--brass);
+}
+
+.import-preview {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
 }

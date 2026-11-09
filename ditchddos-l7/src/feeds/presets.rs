@@ -187,21 +187,12 @@ pub fn resolve(source: &FeedSourceConfig) -> Result<ResolvedSource, String> {
         (None, None) => FeedSchedule::Manual,
     };
     let schedule_config = schedule;
-    let schedule = Schedule::parse(&schedule_config).map_err(context)?;
-    if schedule != Schedule::Manual {
-        let now = crate::challenge::unix_now() as i64;
-        match schedule.shortest_gap(now) {
-            None => return Err(context("the cron expression never runs".to_string())),
-            Some(gap) if gap < MIN_INTERVAL_SECS => {
-                return Err(context(format!(
-                    "runs {} minutes apart; the minimum is {} minutes",
-                    gap / 60,
-                    MIN_INTERVAL_SECS / 60
-                )));
-            }
-            Some(_) => {}
-        }
-    }
+    let schedule = check_schedule(
+        &schedule_config,
+        crate::challenge::unix_now() as i64,
+        MIN_INTERVAL_SECS,
+    )
+    .map_err(context)?;
 
     let max_bytes = source
         .max_bytes
@@ -317,6 +308,57 @@ pub fn redacted_url(url: &str) -> String {
 }
 
 /// Every source resolves, and no two write the same file.
+/// What a schedule must satisfy: it parses, runs at all, and never more often than `min_secs`,
+/// which is [`MIN_INTERVAL_SECS`] for a feed and longer for the RIPEstat jobs.
+pub fn check_schedule(
+    schedule: &FeedSchedule,
+    now: i64,
+    min_secs: u64,
+) -> Result<Schedule, String> {
+    let parsed = Schedule::parse(schedule)?;
+    if parsed != Schedule::Manual {
+        match parsed.shortest_gap(now) {
+            None => return Err("it never runs".to_string()),
+            Some(gap) if gap < min_secs => {
+                return Err(format!(
+                    "it runs {} apart, and the minimum is {}",
+                    span(gap),
+                    span(min_secs)
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(parsed)
+}
+
+fn span(secs: u64) -> String {
+    let (count, unit) = if secs >= 3600 && secs.is_multiple_of(3600) {
+        (secs / 3600, "hour")
+    } else {
+        (secs / 60, "minute")
+    };
+    format!("{count} {unit}{}", if count == 1 { "" } else { "s" })
+}
+
+pub fn preview_schedule(
+    schedule: &FeedSchedule,
+    now: i64,
+    min_secs: u64,
+    count: usize,
+) -> Result<Vec<i64>, String> {
+    let parsed = check_schedule(schedule, now, min_secs)?;
+    let mut runs = Vec::with_capacity(count);
+    let mut after = now;
+    while runs.len() < count
+        && let Some(next) = parsed.next_after(after)
+    {
+        runs.push(next);
+        after = next;
+    }
+    Ok(runs)
+}
+
 pub fn validate_feeds(config: &FeedsConfig) -> Result<(), String> {
     if config.sources.len() > MAX_SOURCES {
         return Err(format!("feeds.sources holds at most {MAX_SOURCES} sources"));

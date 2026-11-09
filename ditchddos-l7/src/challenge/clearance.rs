@@ -109,12 +109,14 @@ impl Transport {
     }
 }
 
-/// The signed content of a cookie: `{expires_at}.{tier}.{tcp_stack}.{quic_stack}.{signature}`,
+/// The signed content of a cookie: `{expires_at}-{issued_at}.{tier}.{tcp_stack}.{quic_stack}.{signature}`,
 /// with `-` for a transport it was never used on. The stacks are sent in the clear so that the
-/// signature can be checked on a transport whose stack the cookie does not hold yet.
+/// signature can be checked on a transport whose stack the cookie does not hold yet. Cookies from
+/// before Under Attack's `require_fresh` carry no `-{issued_at}`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Clearance<'a> {
     pub expires_at: u64,
+    pub issued_at: Option<u64>,
     /// The challenge that was solved, compared against the domain's tiers when it is presented.
     pub tier: ChallengeType,
     pub tcp_stack: Option<&'a str>,
@@ -131,11 +133,18 @@ impl<'a> Clearance<'a> {
     ) -> Self {
         Self {
             expires_at,
+            issued_at: None,
             tier,
             tcp_stack: None,
             quic_stack: None,
         }
         .with_stack(transport, stack)
+    }
+
+    #[must_use]
+    pub const fn issued(mut self, issued_at: u64) -> Self {
+        self.issued_at = Some(issued_at);
+        self
     }
 
     #[must_use]
@@ -167,8 +176,13 @@ impl<'a> Clearance<'a> {
         ) else {
             return None;
         };
+        let (expires_at, issued_at) = match expires_at.split_once('-') {
+            Some((expires_at, issued_at)) => (expires_at, Some(parse_digits(issued_at)?)),
+            None => (expires_at, None),
+        };
         let clearance = Self {
             expires_at: parse_digits(expires_at)?,
+            issued_at,
             tier: ChallengeType::from_id(parse_digits(tier)?)?,
             tcp_stack: parse_stack(tcp)?,
             quic_stack: parse_stack(quic)?,
@@ -181,11 +195,16 @@ impl<'a> Clearance<'a> {
 
     /// The stacks the client presents are not part of `binding` here: the cookie names them.
     fn signed_message(&self, binding: &ClientBinding<'_>) -> Vec<u8> {
-        let present = u8::from(self.tcp_stack.is_some()) | u8::from(self.quic_stack.is_some()) << 1;
-        let mut trailer = Vec::with_capacity(1 + 8 + 1);
+        let present = u8::from(self.tcp_stack.is_some())
+            | u8::from(self.quic_stack.is_some()) << 1
+            | u8::from(self.issued_at.is_some()) << 2;
+        let mut trailer = Vec::with_capacity(1 + 8 + 1 + 8);
         trailer.push(present);
         trailer.extend_from_slice(&self.expires_at.to_be_bytes());
         trailer.push(self.tier.id());
+        if let Some(issued_at) = self.issued_at {
+            trailer.extend_from_slice(&issued_at.to_be_bytes());
+        }
 
         let fields = [
             binding.domain.as_bytes(),
@@ -229,7 +248,7 @@ pub struct Cleared {
     pub tier: ChallengeType,
     /// The cookie bound to both transports, for a client that just crossed to the other one.
     pub refresh: Option<HeaderValue>,
-    pub expires_at: u64,
+    pub issued_at: Option<u64>,
 }
 
 /// Holds the expanded HMAC key, so that a request does not pay for two extra SHA-256 blocks.
@@ -280,11 +299,14 @@ impl ClearanceKey {
         let tag = hmac::sign(&self.signing, &clearance.signed_message(binding));
 
         let mut cookie =
-            String::with_capacity(20 + 3 + 2 * MAX_STACK_CHARS + 4 + SIGNATURE_BYTES * 2);
+            String::with_capacity(41 + 3 + 2 * MAX_STACK_CHARS + 4 + SIGNATURE_BYTES * 2);
+        let _ = write!(cookie, "{}", clearance.expires_at);
+        if let Some(issued_at) = clearance.issued_at {
+            let _ = write!(cookie, "-{issued_at}");
+        }
         let _ = write!(
             cookie,
-            "{}.{}.{}.{}.",
-            clearance.expires_at,
+            ".{}.{}.{}.",
             clearance.tier.id(),
             clearance.tcp_stack.unwrap_or(NO_STACK),
             clearance.quic_stack.unwrap_or(NO_STACK),
@@ -365,7 +387,7 @@ impl ClearanceKey {
         Some(Cleared {
             tier: clearance.tier,
             refresh,
-            expires_at: clearance.expires_at,
+            issued_at: clearance.issued_at,
         })
     }
 
@@ -383,7 +405,8 @@ impl ClearanceKey {
         let binding = ClientBinding::capture(headers, ctx)?;
         let transport = Transport::of(ctx)?;
         let clearance =
-            Clearance::earned(transport, binding.tls_stack, tier, now.saturating_add(ttl));
+            Clearance::earned(transport, binding.tls_stack, tier, now.saturating_add(ttl))
+                .issued(now);
         if !clearance.is_mintable() {
             return None;
         }
@@ -514,10 +537,8 @@ impl<'a> ClearanceCheck<'a> {
         })
     }
 
-    /// Like [`Self::passes`], and also refuses a clearance issued before `issued_after`. The
-    /// cookie holds only its expiry, so its issue time is taken as the expiry minus `ttl`, the TTL
-    /// that clearances get now. A shorter TTL than when it was issued makes an older cookie look
-    /// newer, by at most the difference.
+    /// Like [`Self::passes`], and also refuses a clearance issued before `issued_after`, or one
+    /// that does not say when it was issued.
     #[must_use]
     pub fn passes_since(
         &self,
@@ -526,7 +547,6 @@ impl<'a> ClearanceCheck<'a> {
         demand: Option<ChallengeType>,
         is_tool: &dyn Fn(&Ja4Fingerprint) -> bool,
         issued_after: Option<u64>,
-        ttl: u64,
     ) -> bool {
         if !self.passes(headers, ctx, demand, is_tool) {
             return false;
@@ -537,7 +557,8 @@ impl<'a> ClearanceCheck<'a> {
         self.cleared
             .get()
             .and_then(Option::as_ref)
-            .is_some_and(|cleared| cleared.expires_at.saturating_sub(ttl) >= issued_after)
+            .and_then(|cleared| cleared.issued_at)
+            .is_some_and(|issued_at| issued_at >= issued_after)
     }
 
     /// Set once a cookie was accepted on a transport it was not earned on.
@@ -981,7 +1002,7 @@ mod tests {
         let value = pair
             .strip_prefix("__ditch_clearance=")
             .expect("cookie name");
-        assert!(value.starts_with(&format!("{}.2.{STACK}.-.", NOW + 900)));
+        assert!(value.starts_with(&format!("{}-{NOW}.2.{STACK}.-.", NOW + 900)));
         assert_eq!(
             attributes,
             "Path=/; Max-Age=900; HttpOnly; Secure; SameSite=Lax"
@@ -996,28 +1017,57 @@ mod tests {
             .expect("issued");
         let headers = presenting(&set_cookie, "ua");
         let issued = unix_now();
-        let check = |issued_after| {
+        let check = |headers: &HeaderMap, issued_after| {
             ClearanceCheck::new(Some(&key())).passes_since(
-                &headers,
+                headers,
                 &ctx,
                 Some(TIER),
                 &|_| false,
                 issued_after,
-                900,
             )
         };
 
-        assert!(check(None));
-        assert!(check(Some(issued.saturating_sub(5))));
-        assert!(!check(Some(issued + 5)));
+        assert!(check(&headers, None));
+        assert!(check(&headers, Some(issued.saturating_sub(5))));
+        assert!(!check(&headers, Some(issued + 5)));
         assert!(ClearanceCheck::waived().passes_since(
             &headers,
             &ctx,
             Some(TIER),
             &|_| false,
             Some(u64::MAX),
-            900
         ));
+
+        let binding = ClientBinding::capture(&headers, &ctx).expect("bound");
+        let undated = Clearance::earned(Transport::Tcp, binding.tls_stack, TIER, issued + 3600);
+        let legacy = cookie_headers(&[&format!(
+            "{CLEARANCE_COOKIE}={}",
+            key().mint(&binding, &undated)
+        )]);
+        let mut legacy = legacy;
+        legacy.insert(USER_AGENT, HeaderValue::from_static("ua"));
+        assert!(check(&legacy, None));
+        assert!(!check(&legacy, Some(issued.saturating_sub(5))));
+    }
+
+    #[test]
+    fn the_issue_time_is_signed() {
+        let ctx = context(Setup::default());
+        let set_cookie = key().issue(&agent("ua"), &ctx, TIER, NOW).expect("issued");
+        let pair = set_cookie
+            .to_str()
+            .expect("ascii")
+            .split(';')
+            .next()
+            .expect("pair");
+        let forged = pair.replacen(&format!("-{NOW}."), &format!("-{}.", NOW + 60), 1);
+        assert_ne!(forged, pair);
+        let undated = pair.replacen(&format!("-{NOW}."), ".", 1);
+        for cookie in [forged, undated] {
+            let mut headers = cookie_headers(&[&cookie]);
+            headers.insert(USER_AGENT, HeaderValue::from_static("ua"));
+            assert_eq!(cleared(&headers, &ctx, NOW + 1), None, "{cookie}");
+        }
     }
 
     #[test]
@@ -1031,7 +1081,7 @@ mod tests {
             Some(Cleared {
                 tier: TIER,
                 refresh: None,
-                expires_at: NOW + 900,
+                issued_at: Some(NOW),
             })
         );
         assert_eq!(cleared(&headers, &ctx, NOW + 900), None);
@@ -1115,7 +1165,7 @@ mod tests {
         let refresh = moved.refresh.expect("refreshed");
         let refreshed = refresh.to_str().expect("ascii");
         assert!(
-            refreshed.contains(&format!("={}.2.{STACK}.{QUIC_STACK}.", NOW + 900)),
+            refreshed.contains(&format!("={}-{NOW}.2.{STACK}.{QUIC_STACK}.", NOW + 900)),
             "{refreshed}"
         );
         assert!(refreshed.contains("; Max-Age=800;"), "{refreshed}");

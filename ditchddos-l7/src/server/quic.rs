@@ -253,17 +253,7 @@ async fn handle_h3_request(
     let body: ReqBody = H3RecvBody::new(recv_stream).boxed();
     let req = Request::from_parts(parts, body);
 
-    let response = dispatch_request(
-        req,
-        conn_meta,
-        &shared.config_engine,
-        shared.acme_challenges.as_ref(),
-        shared.handler.as_ref(),
-        shared.quic_port,
-        &shared.resolver,
-        &shared.under_attack,
-    )
-    .await;
+    let response = dispatch_request(req, conn_meta, &shared).await;
 
     let (mut resp_parts, mut resp_body) = response.into_parts();
     resp_parts.version = Version::HTTP_3;

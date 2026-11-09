@@ -25,6 +25,9 @@
       { "match_type": "prefix", "pattern": "/api/webhooks/" }
     ]
   },
+  "cache": {
+    "disk": { "path": "/var/cache/ditchddos", "max_bytes": 10737418240, "ram_max_object_bytes": 1048576 }
+  },
   "domains": [
     {
       "domain": "shop.example.com",

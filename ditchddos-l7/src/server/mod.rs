@@ -29,7 +29,7 @@ use thiserror::Error;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use tracing::info;
+use tracing::{info, warn};
 
 pub use handler::{
     BodyError, DefaultL7Handler, FnRequestHandler, ReqBody, RequestHandler, RespBody,
@@ -122,7 +122,6 @@ impl L7ServerBuilder {
         let cfg = runtime.config_engine.load();
         WafEngine::validate(&cfg)?;
         let registry = Arc::new(CertRegistry::from_config_and_layout(&cfg, &runtime.layout)?);
-        let cache = ResponseCache::new(cfg.global_cache_max_bytes);
         drop(cfg);
 
         let challenges = Arc::new(AcmeChallengeStore::new());
@@ -146,7 +145,6 @@ impl L7ServerBuilder {
             .cert_registry(registry)
             .acme_challenges(challenges)
             .acme_manager(acme_manager)
-            .response_cache(cache)
             .ip_sets(runtime.ip_sets.clone())
             .waf_engine(
                 WafEngine::standard(runtime.ip_sets.clone())
@@ -282,7 +280,7 @@ impl L7ServerBuilder {
         self
     }
 
-    pub async fn bind_and_spawn(self) -> Result<L7Server, ServerError> {
+    pub async fn bind_and_spawn(mut self) -> Result<L7Server, ServerError> {
         let cert_registry = self
             .cert_registry
             .unwrap_or_else(|| Arc::new(CertRegistry::new()));
@@ -301,7 +299,10 @@ impl L7ServerBuilder {
             Some(addr) => addr,
             None => parse_bind_addr(&cfg.listeners.https_bind)?,
         };
-        let initial_cache_max_bytes = cfg.global_cache_max_bytes;
+        let initial_cache = self
+            .response_cache
+            .take()
+            .unwrap_or_else(|| node_cache(&cfg));
         if !cfg.listeners.trusted_proxies.is_empty() {
             info!(
                 trusted_proxies = ?cfg.listeners.trusted_proxies,
@@ -310,9 +311,7 @@ impl L7ServerBuilder {
         }
         drop(cfg);
 
-        let response_cache = self
-            .response_cache
-            .unwrap_or_else(|| ResponseCache::new(initial_cache_max_bytes));
+        let response_cache = initial_cache;
         let telemetry = self.telemetry.unwrap_or_default();
         let detector = AttackDetector::new(self.ip_sets.clone());
         let mut upstreams = UpstreamHealth::default();
@@ -620,6 +619,25 @@ async fn bind_https_tcp_and_quic_udp(
                     });
                 }
             }
+        }
+    }
+}
+
+/// A disk tier that cannot be opened is left out rather than stopping the node.
+fn node_cache(config: &crate::config::DitchConfig) -> ResponseCache {
+    let cache = ResponseCache::new(config.global_cache_max_bytes);
+    let Some(disk) = &config.cache.disk else {
+        return cache;
+    };
+    match cache.clone().with_disk(disk) {
+        Ok(tiered) => tiered,
+        Err(err) => {
+            warn!(
+                %err,
+                path = %disk.path.display(),
+                "The disk cache is off: its directory cannot be used"
+            );
+            cache
         }
     }
 }

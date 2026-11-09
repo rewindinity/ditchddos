@@ -1,6 +1,6 @@
 use crate::challenge::{TurnstileClient, VERIFY_CAPTCHA_PATH, VERIFY_POW_PATH, WithoutAltSvc};
 use crate::config::{
-    ConfigEngine, DitchConfig, DomainMode, ErrorPageConfig, ProtocolConfig, matches_domain_pattern,
+    DitchConfig, DomainMode, ErrorPageConfig, ProtocolConfig, matches_domain_pattern,
     normalize_domain,
 };
 use crate::edge::{Answer, Edge, EdgeRequest, Source};
@@ -11,7 +11,6 @@ use crate::notify::AttackDetector;
 use crate::optimization::{ResponseCache, execute_optimized_request};
 use crate::proxy::body_limit::{ContentLengthVerdict, inspect_content_length};
 use crate::proxy::{ReverseProxy, is_ws_upgrade_request};
-use crate::server::forwarded::ClientResolver;
 use crate::server::metadata::{ConnectionMetadata, RequestContext, TransportSecurity};
 use crate::static_host::StaticFileServer;
 use crate::telemetry::Telemetry;
@@ -445,13 +444,14 @@ fn edge_answer(
 pub(crate) async fn dispatch_request(
     req: Request<ReqBody>,
     connection: Arc<ConnectionMetadata>,
-    config_engine: &ConfigEngine,
-    acme_challenges: &AcmeChallengeStore,
-    handler: &dyn RequestHandler,
-    quic_port: u16,
-    resolver: &ClientResolver,
-    under_attack: &crate::under_attack::UnderAttack,
+    shared: &crate::server::tcp::Listening,
 ) -> Response<RespBody> {
+    let config_engine = &shared.config_engine;
+    let acme_challenges = shared.acme_challenges.as_ref();
+    let handler = shared.handler.as_ref();
+    let quic_port = shared.quic_port;
+    let resolver = shared.resolver.as_ref();
+    let under_attack = &shared.under_attack;
     let Some(raw_host) = extract_request_host(&req) else {
         return plain_status_response(StatusCode::BAD_REQUEST, "Missing Host or :authority\n");
     };
@@ -726,10 +726,12 @@ pub(crate) fn plain_status_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::ConfigEngine;
     use crate::config::{
         ChallengeConfig, CorsConfig, DomainConfig, DomainLimits, DomainMode, DomainWafConfig,
         HeadersConfig, OptimizationConfig, TlsCertConfig, UptimeMonitorConfig,
     };
+    use crate::server::forwarded::ClientResolver;
     use tempfile::TempDir;
 
     #[tokio::test]
@@ -787,23 +789,24 @@ mod tests {
         let ok_handler = FnRequestHandler::new(|_req, _ctx| async {
             plain_status_response(StatusCode::OK, "DitchDDoS L7 OK\n")
         });
-        let acme_store = AcmeChallengeStore::new();
+        let shared = crate::server::tcp::Listening {
+            config_engine: engine,
+            acme_challenges: Arc::new(AcmeChallengeStore::new()),
+            handler: Arc::new(ok_handler),
+            limiter: Arc::new(crate::server::limits::ConnectionLimiter::new(Arc::new(
+                crate::waf::NoopBanSink,
+            ))),
+            resolver: Arc::new(ClientResolver::default()),
+            quic_port: 443,
+            handshake_timeout: Duration::from_secs(10),
+            under_attack: crate::under_attack::UnderAttack::default(),
+        };
         let req_h3 = Request::builder()
             .uri("/")
             .header(HOST, "h3.example.com")
             .body(Empty::<Bytes>::new().map_err(|e| match e {}).boxed())
             .expect("req");
-        let resp_h3 = dispatch_request(
-            req_h3,
-            Arc::clone(&conn),
-            &engine,
-            &acme_store,
-            &ok_handler,
-            443,
-            &ClientResolver::default(),
-            &crate::under_attack::UnderAttack::default(),
-        )
-        .await;
+        let resp_h3 = dispatch_request(req_h3, Arc::clone(&conn), &shared).await;
         assert_eq!(resp_h3.status(), StatusCode::OK);
         assert_eq!(
             resp_h3.headers().get(ALT_SVC).and_then(|v| v.to_str().ok()),
@@ -815,17 +818,7 @@ mod tests {
             .header(HOST, "noh3.example.com")
             .body(Empty::<Bytes>::new().map_err(|e| match e {}).boxed())
             .expect("req");
-        let resp_noh3 = dispatch_request(
-            req_noh3,
-            conn,
-            &engine,
-            &acme_store,
-            &ok_handler,
-            443,
-            &ClientResolver::default(),
-            &crate::under_attack::UnderAttack::default(),
-        )
-        .await;
+        let resp_noh3 = dispatch_request(req_noh3, conn, &shared).await;
         assert_eq!(resp_noh3.status(), StatusCode::OK);
         assert!(resp_noh3.headers().get(ALT_SVC).is_none());
     }

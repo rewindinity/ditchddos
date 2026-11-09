@@ -48,6 +48,53 @@ pub struct NodeReport {
     /// Domains under attack on this node now.
     #[serde(default)]
     pub under_attack: Vec<UnderAttackReport>,
+    /// Since this node started, for the panel to add up across the cluster.
+    #[serde(default)]
+    pub domain_counters: Vec<DomainCounters>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DomainCounters {
+    pub domain: String,
+    pub cache: Vec<crate::metrics::CacheRuleStats>,
+    /// By LFI rule ID.
+    pub lfi: std::collections::BTreeMap<String, u64>,
+}
+
+pub const LFI_RULE_IDS: [&str; 4] = ["lfi-traversal", "lfi-target", "lfi-wrapper", "lfi-nul"];
+
+impl DomainCounters {
+    #[must_use]
+    pub fn local(domain: &str) -> Self {
+        let metrics = crate::metrics::metrics();
+        Self {
+            domain: domain.to_string(),
+            cache: metrics.cache_rule_stats(domain),
+            lfi: LFI_RULE_IDS
+                .iter()
+                .map(|rule| ((*rule).to_string(), metrics.rule_hits(domain, rule)))
+                .collect(),
+        }
+    }
+
+    pub fn add(&mut self, other: &Self) {
+        for (rule, count) in &other.lfi {
+            *self.lfi.entry(rule.clone()).or_default() += count;
+        }
+        for stats in &other.cache {
+            match self.cache.iter_mut().find(|mine| mine.rule == stats.rule) {
+                Some(mine) => {
+                    mine.hits += stats.hits;
+                    mine.misses += stats.misses;
+                    mine.stale += stats.stale;
+                    mine.collapsed += stats.collapsed;
+                    mine.bytes_served += stats.bytes_served;
+                }
+                None => self.cache.push(stats.clone()),
+            }
+        }
+        self.cache.sort_by(|a, b| a.rule.cmp(&b.rule));
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -127,6 +174,11 @@ impl NodeWatch {
                 active.sort_by(|a, b| a.domain.cmp(&b.domain));
                 active
             },
+            domain_counters: config
+                .domains
+                .iter()
+                .map(|domain| DomainCounters::local(&domain.domain))
+                .collect(),
         }
     }
 }

@@ -83,6 +83,7 @@ export const api = {
   feeds: () => request("GET", "feeds"),
   saveFeeds: (body) => request("PUT", "feeds", { json: body }),
   updateFeed: (name) => request("POST", `feeds/${segment(name)}/update`),
+  schedulePreview: (schedule, of = "feed") => request("POST", "feeds/schedule-preview", { json: { schedule, of } }),
   applyHeldFeed: (name) => request("POST", `feeds/${segment(name)}/apply-held`),
   feedHistory: (name, node) =>
     request("GET", `feeds/${segment(name)}/history${node ? `?node=${encodeURIComponent(node)}` : ""}`),

@@ -442,7 +442,12 @@ async fn the_cookie_carries_the_required_attributes_and_is_set_only_on_solving()
     let value = pair.strip_prefix("__ditch_clearance=").expect("name");
     let fields: Vec<&str> = value.split('.').collect();
     assert_eq!(fields.len(), 5, "{value}");
-    assert!(fields[0].parse::<u64>().is_ok());
+    let (expires_at, issued_at) = fields[0].split_once('-').expect("expiry and issue time");
+    let (expires_at, issued_at) = (
+        expires_at.parse::<u64>().expect("expiry"),
+        issued_at.parse::<u64>().expect("issue time"),
+    );
+    assert_eq!(expires_at - issued_at, 600);
     assert_eq!(fields[1], ChallengeType::JsPow.id().to_string());
     assert_ne!(fields[2], "-", "bound to the TCP stack it was earned on");
     assert_eq!(fields[3], "-");
@@ -558,12 +563,15 @@ async fn forged_tampered_and_expired_cookies_are_challenged() {
     edge.update_config(|config| config.domains[0].challenge.clearance_cookie_ttl_secs = 600);
     let valid = client.solve(&edge).await;
     let (name_and_expiry, signature) = valid.split_once('.').expect("format");
-    let later = name_and_expiry
+    let (expiry, issued) = name_and_expiry
         .strip_prefix("__ditch_clearance=")
         .expect("name")
-        .parse::<u64>()
-        .expect("expiry")
-        + 86_400;
+        .split_once('-')
+        .expect("expiry and issue time");
+    let later = format!(
+        "{}-{issued}",
+        expiry.parse::<u64>().expect("expiry") + 86_400
+    );
 
     let flipped = if signature.starts_with('0') { '1' } else { '0' };
     for cookie in [

@@ -2112,6 +2112,8 @@ async fn new_routes_need_a_session_too() {
         (Method::GET, "/api/under-attack"),
         (Method::POST, "/api/under-attack"),
         (Method::POST, "/api/domains/a.example/under-attack"),
+        (Method::PUT, "/api/under-attack/settings"),
+        (Method::POST, "/api/feeds/schedule-preview"),
     ] {
         let reply = harness
             .send(method.clone(), path, Vec::new(), &Call::default())
@@ -2932,7 +2934,11 @@ async fn under_attack_switches_per_domain_and_for_every_domain() {
         off["domains"][1]["active"].is_null(),
         "a domain's own setting wins"
     );
-    assert!(off["domains"][1]["auto_suppressed"].as_u64().is_some());
+    assert!(
+        off["domains"][1]["auto_suppressed"]["until"]
+            .as_u64()
+            .is_some()
+    );
 
     let cleared = switch("/api/under-attack", json!({ "mode": "auto" }))
         .await
@@ -2945,5 +2951,126 @@ async fn under_attack_switches_per_domain_and_for_every_domain() {
             && entry["summary"] == "Under Attack mode for shop.example: on for 1 h"
     })
     .await;
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn under_attack_settings_save_with_their_l3_part_and_refuse_unknown_fields() {
+    let harness = start(|_| {}).await;
+    let call = harness.login().await;
+    let view = harness
+        .send(Method::GET, "/api/under-attack", Vec::new(), &call)
+        .await
+        .json();
+    let mut settings = view["settings"].clone();
+    settings["auto"] = json!(true);
+    settings["rate_limit_factor"] = json!(0.25);
+    settings["bypass_paths"] = json!([{ "match_type": "prefix", "pattern": "/api/" }]);
+    let xdp = json!({ "synproxy": "off", "limits": { "syn_pps": 50 } });
+
+    let saved = harness
+        .post_json(
+            Method::PUT,
+            "/api/under-attack/settings",
+            &json!({ "settings": settings, "xdp": xdp }),
+            &call,
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{:?}", saved.body);
+    let saved = saved.json();
+    assert_eq!(saved["settings"]["rate_limit_factor"], 0.25);
+    assert_eq!(saved["xdp"], xdp);
+    let config = harness.engine.snapshot();
+    assert!(config.under_attack.auto);
+    assert_eq!(
+        config
+            .xdp
+            .under_attack
+            .limits
+            .as_ref()
+            .expect("limits")
+            .syn_pps,
+        Some(50)
+    );
+
+    let mut unknown = settings.clone();
+    unknown["cooldown_secs"] = json!(60);
+    let mut too_lax = settings.clone();
+    too_lax["rate_limit_factor"] = json!(2.0);
+    for body in [
+        json!({ "settings": unknown, "xdp": xdp }),
+        json!({ "settings": too_lax, "xdp": xdp }),
+    ] {
+        let reply = harness
+            .post_json(Method::PUT, "/api/under-attack/settings", &body, &call)
+            .await;
+        assert!(reply.status.is_client_error(), "{body}");
+    }
+    assert!(
+        harness.engine.load().under_attack.auto,
+        "a refused save changes nothing"
+    );
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_schedule_preview_lists_the_next_runs_or_says_what_is_wrong() {
+    let harness = start(|_| {}).await;
+    let call = harness.login().await;
+    let preview = |schedule: Value| {
+        let harness = &harness;
+        let call = &call;
+        async move {
+            harness
+                .post_json(
+                    Method::POST,
+                    "/api/feeds/schedule-preview",
+                    &json!({ "schedule": schedule }),
+                    call,
+                )
+                .await
+        }
+    };
+
+    let reply = preview(json!({ "cron": "15 */6 * * *" })).await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+    let runs: Vec<i64> = serde_json::from_value(reply.json()["runs"].clone()).expect("runs");
+    assert_eq!(runs.len(), 5);
+    assert!(runs.windows(2).all(|pair| pair[1] - pair[0] == 6 * 3600));
+    assert!(runs.iter().all(|run| run % 3600 == 15 * 60));
+
+    let hourly = preview(json!({ "every": "1h" })).await.json();
+    assert_eq!(hourly["runs"].as_array().expect("runs").len(), 5);
+    let ripestat = harness
+        .post_json(
+            Method::POST,
+            "/api/feeds/schedule-preview",
+            &json!({ "schedule": { "every": "1h" }, "of": "ripestat" }),
+            &call,
+        )
+        .await;
+    assert_eq!(ripestat.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        ripestat.json()["error"]
+            .as_str()
+            .expect("error")
+            .contains("the minimum is 6 hours")
+    );
+
+    for (schedule, says) in [
+        (json!({ "cron": "* * * * *" }), "the minimum is 15 minutes"),
+        (json!({ "cron": "0 0 31 2 *" }), "never runs"),
+        (json!({ "cron": "not cron" }), ""),
+    ] {
+        let reply = preview(schedule.clone()).await;
+        assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY, "{schedule}");
+        assert!(
+            reply.json()["error"]
+                .as_str()
+                .expect("error")
+                .contains(says),
+            "{schedule}"
+        );
+    }
     harness.shutdown().await;
 }

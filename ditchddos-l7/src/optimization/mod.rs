@@ -1,4 +1,5 @@
 pub mod cache;
+mod disk;
 pub mod gzip;
 
 use crate::config::{CacheAction, CacheRule, DomainConfig, DomainMode, normalize_domain};
@@ -563,14 +564,14 @@ async fn lookup_cached_entry(
     let mut expired_candidate: Option<Arc<CachedResponse>> = None;
 
     if client_wants_gzip && !is_range {
-        if let Some(hit) = cache.get(gzip_key, global_max_bytes) {
+        if let Some(hit) = cache.lookup(gzip_key, global_max_bytes).await {
             if hit.is_fresh(now) {
                 return LookupOutcome::Fresh(hit);
             }
             expired_candidate = Some(hit);
         }
 
-        if let Some(hit) = cache.get(id_key, global_max_bytes) {
+        if let Some(hit) = cache.lookup(id_key, global_max_bytes).await {
             if hit.is_fresh(now) {
                 let needs_gzip = !has_non_identity_encoding(&hit.headers)
                     && !has_no_transform_directive(&hit.headers)
@@ -620,14 +621,14 @@ async fn lookup_cached_entry(
         };
     }
 
-    if let Some(hit) = cache.get(id_key, global_max_bytes) {
+    if let Some(hit) = cache.lookup(id_key, global_max_bytes).await {
         if hit.is_fresh(now) {
             return LookupOutcome::Fresh(hit);
         }
         expired_candidate = Some(hit);
     }
 
-    if let Some(gz_hit) = cache.get(gzip_key, global_max_bytes) {
+    if let Some(gz_hit) = cache.lookup(gzip_key, global_max_bytes).await {
         if is_range && gz_hit.is_fresh(now) && gz_hit.raw_body.is_some() {
             return LookupOutcome::Fresh(identity_view(&gz_hit));
         }

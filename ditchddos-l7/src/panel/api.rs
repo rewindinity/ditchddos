@@ -262,23 +262,20 @@ fn domain_revision(domain: &DomainConfig) -> Result<String, Refusal> {
     Ok(sha256_hex(&bytes))
 }
 
-fn domain_view(domain: &DomainConfig) -> Result<DomainView, Refusal> {
+/// `counters` add up every node; without a report from any, this process's own.
+fn domain_view(
+    domain: &DomainConfig,
+    counters: Option<crate::notify::DomainCounters>,
+) -> Result<DomainView, Refusal> {
     let mut redacted = domain.clone();
     redacted.challenge.turnstile_secret_key = None;
-    let m = crate::metrics::metrics();
-    let cache_stats = m.cache_rule_stats(&domain.domain);
-    let lfi_counts = json!({
-        "lfi-traversal": m.rule_hits(&domain.domain, "lfi-traversal"),
-        "lfi-target": m.rule_hits(&domain.domain, "lfi-target"),
-        "lfi-wrapper": m.rule_hits(&domain.domain, "lfi-wrapper"),
-        "lfi-nul": m.rule_hits(&domain.domain, "lfi-nul"),
-    });
+    let counters = counters.unwrap_or_else(|| crate::notify::DomainCounters::local(&domain.domain));
     Ok(DomainView {
         revision: domain_revision(domain)?,
         turnstile_secret_set: domain.challenge.turnstile_secret_key.is_some(),
         domain: redacted,
-        cache_stats,
-        lfi_counts,
+        cache_stats: counters.cache,
+        lfi_counts: json!(counters.lfi),
     })
 }
 
@@ -706,6 +703,10 @@ impl Panel {
                 Ok(save) => reply(self.save_feeds(save).await),
                 Err(refused) => reply(Err::<(), _>(refused)),
             },
+            (&Method::POST, ["feeds", "schedule-preview"]) => match json_body(req).await {
+                Ok(preview) => reply(super::feeds::schedule_preview(&preview)),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
             (&Method::POST, ["feeds", name, "update"]) => reply(self.update_feed(name).await),
             (&Method::POST, ["feeds", name, "apply-held"]) => {
                 reply(self.apply_held_feed(name).await)
@@ -1094,7 +1095,7 @@ impl Panel {
             .load()
             .domains
             .iter()
-            .map(domain_view)
+            .map(|domain| domain_view(domain, self.notifier.domain_counters(&domain.domain)))
             .collect()
     }
 
@@ -1114,7 +1115,7 @@ impl Panel {
             Ok(())
         })
         .await?;
-        domain_view(&created)
+        domain_view(&created, None)
     }
 
     async fn update_domain(
@@ -1155,7 +1156,9 @@ impl Panel {
         })
         .await?;
 
-        domain_view(&stored.ok_or_else(|| Refusal::internal("domain was not stored"))?)
+        let stored = stored.ok_or_else(|| Refusal::internal("domain was not stored"))?;
+        let counters = self.notifier.domain_counters(&stored.domain);
+        domain_view(&stored, counters)
     }
 
     async fn delete_domain(&self, name: &str) -> Result<serde_json::Value, Refusal> {
@@ -1309,7 +1312,8 @@ impl Panel {
                 Ok(())
             })
             .await?;
-        domain_view(&applied.domains[find_domain_index(&applied, name)?])
+        let domain = &applied.domains[find_domain_index(&applied, name)?];
+        domain_view(domain, self.notifier.domain_counters(&domain.domain))
     }
 
     pub(super) fn settings(&self) -> serde_json::Value {

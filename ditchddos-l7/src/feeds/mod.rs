@@ -29,8 +29,8 @@ pub use ripe::{AnnouncedPrefixes, NetworkInfo, Pacing, RIPESTAT, RipeClient};
 
 pub use fetch::{FeedUrl, Fetched, Fetcher, Validators};
 pub use presets::{
-    PRESETS, Preset, ResolvedSource, preset, redacted_url, resolve, resolved_sources,
-    validate_feeds,
+    PRESETS, Preset, ResolvedSource, check_schedule, preset, preview_schedule, redacted_url,
+    resolve, resolved_sources, validate_feeds,
 };
 pub use schedule::{MIN_INTERVAL_SECS, Schedule, jitter, parse_interval};
 pub use state::{
@@ -135,6 +135,38 @@ pub fn sync_exclusions(config: &DitchConfig) -> HashSet<(FileKind, String)> {
     files
 }
 
+/// `stale` is a source that has not succeeded for [`FAILING_AFTER`] of its intervals.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FeedStatus {
+    Ok,
+    Failed,
+    Held,
+    Stale,
+    #[default]
+    Pending,
+}
+
+impl FeedStatus {
+    fn of(schedule: &Schedule, state: &SourceState, started_at: u64, now: u64) -> Self {
+        let since = state.last_success.unwrap_or(started_at);
+        let overdue = schedule.interval(now as i64).is_some_and(|interval| {
+            now.saturating_sub(since) > interval.saturating_mul(u64::from(FAILING_AFTER))
+        });
+        if state.held.is_some() {
+            Self::Held
+        } else if state.consecutive_failures > 0 {
+            Self::Failed
+        } else if overdue {
+            Self::Stale
+        } else if state.last_success.is_none() {
+            Self::Pending
+        } else {
+            Self::Ok
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FeedView {
     pub name: String,
@@ -150,6 +182,8 @@ pub struct FeedView {
     pub xdp_only: bool,
     /// Without the run history, which `history` returns.
     pub state: SourceState,
+    #[serde(default)]
+    pub status: FeedStatus,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1163,6 +1197,7 @@ impl Feeds {
     pub fn report(&self) -> FeedsReport {
         let config = self.inner.engine.load();
         let states = self.inner.states.lock().expect("state lock").clone();
+        let now = unix_now();
         let feeds = resolved_sources(&config.feeds)
             .into_iter()
             .map(|source| {
@@ -1180,6 +1215,7 @@ impl Feeds {
                     state.url = state.url.as_deref().map(redacted_url);
                 }
                 FeedView {
+                    status: FeedStatus::of(&source.schedule, &state, self.inner.started_at, now),
                     running: self.is_running(&source.name),
                     xdp_only: source.xdp_only,
                     file,

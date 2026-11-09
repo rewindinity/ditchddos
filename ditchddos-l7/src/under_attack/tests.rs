@@ -185,7 +185,12 @@ fn a_manual_off_holds_auto_back_for_its_duration() {
     observe(NOW + 10);
     assert!(active_on(&state, &config, NOW + 10).is_empty());
     let suppressed = state.status(&config, NOW + 10)[0].auto_suppressed;
-    assert_eq!(suppressed, Some(Some(NOW + 600)));
+    assert_eq!(
+        suppressed,
+        Some(AutoHold {
+            until: Some(NOW + 600)
+        })
+    );
 
     observe(NOW + 601);
     assert_eq!(active_on(&state, &config, NOW + 601), ["a.example"]);

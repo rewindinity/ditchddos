@@ -24,6 +24,7 @@ pub fn validate_config(config: &DitchConfig) -> Result<(), String> {
     crate::config::validate_notifications(&config.notifications)?;
     crate::feeds::validate_feeds(&config.feeds)?;
     crate::config::validate_under_attack(&config.under_attack, "under_attack")?;
+    crate::config::validate_node_cache(&config.cache)?;
     for domain in &config.domains {
         crate::config::validate_cache(&domain.optimization, &domain.domain)?;
     }
@@ -205,6 +206,27 @@ pub fn check_config(
         }
     }
     Ok(())
+}
+
+/// An attached `ditchddos-l3` older than the SYN proxy and QUIC validation: L7 still runs, without
+/// either, so this is a warning rather than an error.
+#[must_use]
+pub fn missing_xdp_maps(pin_dir: &std::path::Path) -> Option<String> {
+    if !pin_dir.join("xdp_banlist_v4").exists() {
+        return None;
+    }
+    let missing: Vec<&str> = crate::xdp::PROXY_MAPS
+        .iter()
+        .copied()
+        .filter(|name| !pin_dir.join(name).exists())
+        .collect();
+    (!missing.is_empty()).then(|| {
+        format!(
+            "the ditchddos-l3 attached at `{}` has no {}: the SYN proxy and QUIC validation stay off until it is reinstalled and attached again",
+            pin_dir.display(),
+            missing.join(", ")
+        )
+    })
 }
 
 #[cfg(test)]

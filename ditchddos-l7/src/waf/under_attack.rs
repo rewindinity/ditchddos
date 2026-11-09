@@ -104,7 +104,6 @@ impl UnderAttackGate {
             Some(active.challenge),
             &is_tool,
             self.require_fresh.then_some(active.since),
-            domain.challenge.clearance_cookie_ttl_secs,
         );
         (!cleared).then(|| {
             WafDecision::new(
