@@ -284,7 +284,9 @@ protection.
   "cache_anonymous_html_secs": 0,
   "bypass_paths": [{ "match_type": "prefix", "pattern": "/api/" }],
   "bypass_sets": ["uptime-monitors"],
-  "api_paths_action": "pass"
+  "api_paths_action": "pass",
+  "trusted_window_secs": 300,
+  "new_client_policy": "challenge"
 }
 ```
 
@@ -304,6 +306,12 @@ protection.
 - **API paths.** A fetch call cannot solve a challenge page, so `bypass_paths` and `bypass_sets` (IP
   sets, `AS<n>`, `group:<name>` or addresses) are never challenged. `api_paths_action` `pass` leaves
   them to the rate limits; `drop` refuses them.
+- **Clients seen before the attack.** Apps that cannot solve a challenge (a Matrix client, say) keep
+  working: a client that made a request the WAF let through, with no refusal or rate limit since, in
+  the `trusted_window_secs` before the mode turned on is never challenged. Nothing is learned while
+  the mode is on, a violation removes the standing, and a violation blocks new standing for the same
+  window. Whitelisted addresses and uptime monitors are never challenged either. Everyone else
+  without a clearance gets `new_client_policy`: `challenge`, or `drop` to refuse with 403.
 - **L3.** On a node where any domain is in the mode, `xdp.under_attack.synproxy` (`on` by default)
   forces the SYN proxy on, and `xdp.under_attack.limits` (shaped like `xdp.node_limits`) tightens the
   XDP limits.

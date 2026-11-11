@@ -39,7 +39,15 @@ pub(crate) fn challenge_response(
 ) -> Response<RespBody> {
     key.and_then(|key| {
         if !ctx.connection().is_encrypted() {
-            return https_redirect(req, ctx);
+            // A proxy that terminates TLS would send the redirect straight back to itself.
+            return if ctx.client().proxy.is_some() {
+                None
+            } else {
+                https_redirect(req, ctx)
+            };
+        }
+        if web::cookies_dropped(req.headers()) {
+            return Some(cookies_required());
         }
         let challenge = &ctx.domain()?.challenge;
         let kind = demand.unwrap_or(challenge.active_type);
@@ -54,6 +62,16 @@ pub(crate) fn challenge_response(
         resp.headers_mut().insert(CACHE_CONTROL, NO_STORE);
         resp
     })
+}
+
+fn cookies_required() -> Response<RespBody> {
+    let mut resp = plain_status_response(
+        StatusCode::FORBIDDEN,
+        "Your browser did not keep the cookie this check sets. Allow cookies for this site and \
+         try again in a couple of minutes.\n",
+    );
+    resp.headers_mut().insert(CACHE_CONTROL, NO_STORE);
+    resp
 }
 
 /// A clearance needs a TLS fingerprint and a `Secure` cookie, so plain HTTP can never earn one.

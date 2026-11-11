@@ -347,6 +347,7 @@ impl DefaultL7Handler {
         edge: Option<&Arc<EdgeRequest>>,
     ) -> (Response<RespBody>, Option<WafDecision>, Source) {
         if let Some((response, ban)) = self.waf.enforce_ban(&req, &ctx) {
+            self.waf.note_violation(&ctx);
             return (response, Some(ban), Source::Error);
         }
 
@@ -400,6 +401,7 @@ impl DefaultL7Handler {
             Ok(req) => req,
             Err(refused) => {
                 let (response, decision) = *refused;
+                self.waf.note_violation(&ctx);
                 return (response, Some(decision), Source::Error);
             }
         };

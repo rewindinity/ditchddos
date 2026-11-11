@@ -29,6 +29,11 @@ export const SWITCHES = [
   ["auto", "Back to automatic"],
 ];
 const MATCH_TYPES = ["prefix", "exact", "regex"];
+const NEW_CLIENT_POLICIES = [
+  ["challenge", "Challenge them"],
+  ["drop", "Refuse them"],
+];
+
 const API_ACTIONS = [
   ["pass", "Let them through, rate limits only"],
   ["drop", "Block them"],
@@ -128,6 +133,11 @@ function settingFields(draft) {
       secondsField("Cache anonymous HTML (seconds)", draft, "cache_anonymous_html_secs", "Pages for requests without cookies. 0 is off."),
     ),
     toggle(draft.require_fresh, (on) => { draft.require_fresh = on; }, "Require a fresh clearance", "Clearances issued before the mode turned on are refused."),
+    el(
+      "div.field-grid",
+      secondsField("Trust clean clients seen within (seconds)", draft, "trusted_window_secs", "Clients with no violation in this long before the mode turned on are never challenged, for apps that cannot solve one. 0 is off."),
+      field("Everyone else without a clearance", select(draft.new_client_policy, NEW_CLIENT_POLICIES, (value) => { draft.new_client_policy = value; })),
+    ),
     field(
       "Paths never challenged",
       linesInput(formatBypassPaths(draft.bypass_paths), (lines) => { draft.bypass_paths = parseBypassPaths(lines); }, { class: "input mono", rows: 3, placeholder: "prefix /api/\nexact /healthz\nregex ^/v[0-9]+/" }),
@@ -306,6 +316,14 @@ export function domainSection(domain, touch) {
         }))),
         watch(inheritedNumber(override, "pow_extra_zeros", "Extra proof-of-work zeros", global, { max: 4 })),
         watch(inheritedBool(override, "require_fresh", "Require a fresh clearance", global)),
+        watch(inheritedNumber(override, "trusted_window_secs", "Trust clean clients seen within (seconds)", global)),
+        watch(field("Everyone else without a clearance", select(override.new_client_policy ?? INHERIT, [
+          [INHERIT, `As for every domain (${global?.new_client_policy === "drop" ? "refuse" : "challenge"})`],
+          ...NEW_CLIENT_POLICIES,
+        ], (value) => {
+          if (value === INHERIT) delete override.new_client_policy;
+          else override.new_client_policy = value;
+        }))),
         watch(inheritedNumber(override, "clearance_ttl_secs", "Clearance lifetime (seconds)", global)),
         watch(inheritedNumber(override, "rate_limit_factor", "Rate limit factor", global, { step: 0.05, max: 1 })),
         watch(inheritedNumber(override, "cache_anonymous_html_secs", "Cache anonymous HTML (seconds)", global)),

@@ -9,6 +9,7 @@ mod path;
 mod policy;
 mod rate_limit;
 mod scan;
+mod trust;
 mod under_attack;
 mod verdict;
 
@@ -39,7 +40,7 @@ pub use path::{PathFilter, RequestPath, builtin_rule, inspect_request_line};
 pub use policy::{DomainPolicy, WafConfigError};
 pub use rate_limit::RateLimitFilter;
 pub(crate) use rate_limit::rate_bucket;
-pub use under_attack::{UNDER_ATTACK_API_RULE_ID, UNDER_ATTACK_RULE_ID};
+pub use under_attack::{UNDER_ATTACK_API_RULE_ID, UNDER_ATTACK_NEW_RULE_ID, UNDER_ATTACK_RULE_ID};
 pub use verdict::{BanPreset, WafDecision, WafVerdict};
 
 use policy::{CompiledConfig, PolicyCache};
@@ -150,6 +151,7 @@ pub struct WafEngine {
     ip_sets: Option<IpSetManager>,
     policies: Arc<PolicyCache>,
     scans: Arc<scan::ScanTracker>,
+    trust: Arc<trust::TrustTracker>,
 }
 
 impl Default for WafEngine {
@@ -162,6 +164,7 @@ impl Default for WafEngine {
             ip_sets: None,
             policies: Arc::default(),
             scans: Arc::default(),
+            trust: Arc::default(),
         }
     }
 }
@@ -317,6 +320,17 @@ impl WafEngine {
         }
     }
 
+    /// A refused form body counts against the client's standing like any other violation.
+    pub(crate) fn note_violation(&self, ctx: &RequestContext) {
+        let Some(domain) = ctx.domain() else { return };
+        let config = ctx.config();
+        let window = crate::under_attack::settings_for(config, domain).trusted_window_secs;
+        if window > 0 && !ctx.client().is_trusted_proxy {
+            self.trust
+                .note_violation(&domain.domain, ctx.client_ip(), window, unix_now());
+        }
+    }
+
     pub(crate) fn enforce_ban(
         &self,
         req: &Request<ReqBody>,
@@ -384,8 +398,13 @@ impl WafEngine {
         let decision = self.evaluate(&request).or_else(|| {
             request
                 .policy
-                .and_then(|policy| policy.under_attack.evaluate(&request))
+                .and_then(|policy| policy.under_attack.evaluate(&request, &self.trust))
         });
+        if let Some(policy) = request.policy {
+            policy
+                .under_attack
+                .note(&request, decision.as_ref(), &self.trust);
+        }
         let refresh = request.clearance.refresh();
         let Some(decision) = decision else {
             return Enforcement {

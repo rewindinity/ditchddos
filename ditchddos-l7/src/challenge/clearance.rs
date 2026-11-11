@@ -79,8 +79,10 @@ fn signed_message(context: &[u8], ip: IpAddr, fields: &[&[u8]], trailer: &[u8]) 
             message.extend_from_slice(&ip.octets());
         }
         IpAddr::V6(ip) => {
+            // Privacy extensions rotate the lower half of a phone's address within its /64.
             message.push(6);
-            message.extend_from_slice(&ip.octets());
+            message.extend_from_slice(&ip.octets()[..8]);
+            message.extend_from_slice(&[0; 8]);
         }
     }
     for field in fields {
@@ -436,16 +438,16 @@ fn derive_sealing_key(secret: &[u8]) -> aead::LessSafeKey {
 /// HTTP/2 and HTTP/3 clients may split cookies across several header fields.
 #[must_use]
 pub fn clearance_cookie(headers: &HeaderMap) -> Option<&str> {
+    cookie_value(headers, CLEARANCE_COOKIE)
+}
+
+pub(super) fn cookie_value<'h>(headers: &'h HeaderMap, name: &str) -> Option<&'h str> {
     headers
         .get_all(COOKIE)
         .iter()
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(';'))
-        .find_map(|pair| {
-            pair.trim()
-                .strip_prefix(CLEARANCE_COOKIE)?
-                .strip_prefix('=')
-        })
+        .find_map(|pair| pair.trim().strip_prefix(name)?.strip_prefix('='))
 }
 
 /// The integer `FromStr` implementations also accept a leading `+`.

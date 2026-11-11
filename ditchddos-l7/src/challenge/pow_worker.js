@@ -49,7 +49,8 @@ function hasLeadingZeros(state, zeros) {
     return nibbles === 0 || state[words] >>> (32 - nibbles * 4) === 0;
 }
 
-onmessage = ({ data: { salt, zeros } }) => {
+/** Tries the nonces from `start` for `limit` of them, and returns the first that proves the salt. */
+function solve(salt, zeros, start, limit) {
     const prefix = Uint8Array.from(salt, (char) => char.charCodeAt(0));
     const hashed = prefix.length - prefix.length % 64;
 
@@ -65,7 +66,7 @@ onmessage = ({ data: { salt, zeros } }) => {
     tail.set(prefix.subarray(hashed));
     const state = new Int32Array(8);
 
-    for (let nonce = 0; ; nonce++) {
+    for (let nonce = start; nonce < start + limit; nonce++) {
         const digits = String(nonce);
         let length = prefix.length - hashed;
         for (let i = 0; i < digits.length; i++) {
@@ -86,8 +87,15 @@ onmessage = ({ data: { salt, zeros } }) => {
         }
 
         if (hasLeadingZeros(state, zeros)) {
-            postMessage(digits);
-            return;
+            return digits;
         }
     }
-};
+    return null;
+}
+
+// The page runs this file too, as the fallback for a browser that cannot start the worker.
+if (typeof WorkerGlobalScope !== "undefined" && self instanceof WorkerGlobalScope) {
+    onmessage = ({ data: { salt, zeros } }) => {
+        postMessage(solve(salt, zeros, 0, Infinity));
+    };
+}

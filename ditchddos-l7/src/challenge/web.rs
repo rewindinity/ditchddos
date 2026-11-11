@@ -1,4 +1,5 @@
 use super::NO_STORE;
+use super::clearance::cookie_value;
 use crate::server::handler::{
     ReqBody, RespBody, empty_response_body, full_response_body, plain_status_response,
 };
@@ -16,6 +17,8 @@ use percent_encoding::percent_decode_str;
 use std::borrow::Cow;
 use std::time::Duration;
 
+/// Lets a page's own scripts tell a challenge from any other 403 and reload to solve it.
+pub(super) const CHALLENGE_HEADER: &str = "x-ditch-challenge";
 const MAX_RETURN_PATH_BYTES: usize = 2048;
 /// Fits a fully percent-encoded return path next to a 2 KiB Turnstile response.
 const MAX_FORM_BYTES: usize = 16 * 1024;
@@ -75,10 +78,41 @@ pub(super) fn html_response(html: String, policy: HeaderValue) -> Response<RespB
     );
     headers.insert(CACHE_CONTROL, NO_STORE);
     headers.insert(CONTENT_SECURITY_POLICY, policy);
+    headers.insert(CHALLENGE_HEADER, HeaderValue::from_static("required"));
     resp
 }
 
-pub(super) fn back_to_page(location: &str, clearance: Option<HeaderValue>) -> Response<RespBody> {
+/// Counts the clearances a client was just given. A browser that drops the clearance cookie would
+/// otherwise be sent through the challenge again and again.
+const ATTEMPT_COOKIE: &str = "__ditch_try";
+const ATTEMPT_WINDOW_SECS: u64 = 120;
+const MAX_ATTEMPTS: u32 = 3;
+
+/// Whether the client was handed clearances repeatedly and still arrives without one.
+pub(super) fn cookies_dropped(headers: &HeaderMap) -> bool {
+    cookie_value(headers, ATTEMPT_COOKIE)
+        .and_then(|count| count.parse::<u32>().ok())
+        .is_some_and(|count| count >= MAX_ATTEMPTS)
+}
+
+fn attempt_cookie(headers: &HeaderMap) -> Option<HeaderValue> {
+    let count = cookie_value(headers, ATTEMPT_COOKIE)
+        .and_then(|count| count.parse::<u32>().ok())
+        .unwrap_or(0)
+        .saturating_add(1)
+        .min(MAX_ATTEMPTS);
+    HeaderValue::from_str(&format!(
+        "{ATTEMPT_COOKIE}={count}; Path=/; Max-Age={ATTEMPT_WINDOW_SECS}; HttpOnly; Secure; SameSite=Lax"
+    ))
+    .ok()
+}
+
+/// `request` is the form post's headers, which carry the client's attempt count.
+pub(super) fn back_to_page(
+    location: &str,
+    clearance: Option<HeaderValue>,
+    request: &HeaderMap,
+) -> Response<RespBody> {
     let mut resp = Response::new(empty_response_body());
     *resp.status_mut() = StatusCode::SEE_OTHER;
     resp.extensions_mut().insert(WithoutAltSvc);
@@ -89,7 +123,10 @@ pub(super) fn back_to_page(location: &str, clearance: Option<HeaderValue>) -> Re
     );
     headers.insert(CACHE_CONTROL, NO_STORE);
     if let Some(clearance) = clearance {
-        headers.insert(SET_COOKIE, clearance);
+        headers.append(SET_COOKIE, clearance);
+        if let Some(attempt) = attempt_cookie(request) {
+            headers.append(SET_COOKIE, attempt);
+        }
     }
     resp
 }

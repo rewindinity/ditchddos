@@ -296,7 +296,7 @@ pub(crate) async fn verify_captcha(
     let clearance = solved(&submission, key, turnstile, &headers, ctx)
         .await
         .and_then(|tier| key.issue(&headers, ctx, tier, unix_now()));
-    back_to_page(&return_to, clearance)
+    back_to_page(&return_to, clearance, &headers)
 }
 
 #[cfg(test)]

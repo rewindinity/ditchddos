@@ -996,7 +996,7 @@ async fn a_browser_that_moves_to_http3_while_solving_recovers_on_the_next_page()
 
 fn served_worker(page: &str) -> &str {
     let (_, rest) = page
-        .split_once(r#"<script id="pow-worker" type="text/plain">"#)
+        .split_once(r#"<script id="pow-solver">"#)
         .expect("worker block");
     rest.split_once("</script>").expect("end of worker").0
 }
@@ -1005,7 +1005,8 @@ fn served_worker(page: &str) -> &str {
 fn run_worker(worker: &str, salt: &str, zeros: usize) -> Option<String> {
     const HARNESS: &str = r"
         const vm = require('node:vm');
-        const scope = { onmessage: null, postMessage: (nonce) => console.log(nonce) };
+        class WorkerGlobalScope {}
+        const scope = { WorkerGlobalScope, self: new WorkerGlobalScope(), onmessage: null, postMessage: (nonce) => console.log(nonce) };
         vm.createContext(scope);
         vm.runInContext(process.env.WORKER, scope);
         scope.onmessage({ data: { salt: process.env.SALT, zeros: Number(process.env.ZEROS) } });

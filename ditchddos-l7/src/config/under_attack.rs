@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 pub const MAX_BYPASS_ENTRIES: usize = 256;
 pub const MAX_POW_EXTRA_ZEROS: u8 = 4;
 const MAX_HOLD_SECS: u64 = 7 * 86_400;
+const MAX_TRUSTED_WINDOW_SECS: u64 = 86_400;
 const MIN_CLEARANCE_TTL_SECS: u64 = 60;
 
 /// Kept as `f64` in JSON. Compared bit for bit, so that configurations stay `Eq`.
@@ -36,6 +37,15 @@ pub enum ApiPathsAction {
     /// Rate limits only.
     #[default]
     Pass,
+    Drop,
+}
+
+/// What a client with no clearance and no standing gets while the mode is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NewClientPolicy {
+    #[default]
+    Challenge,
     Drop,
 }
 
@@ -108,6 +118,10 @@ under_attack_settings! {
     /// IP, ASN or country sets that are never challenged.
     bypass_sets: Vec<String> = Vec::new(),
     api_paths_action: ApiPathsAction = ApiPathsAction::Pass,
+    /// Clients that were seen without a single violation within this long before the mode turned on
+    /// are never challenged, for apps that cannot solve a challenge. `0` is off.
+    trusted_window_secs: u64 = 300,
+    new_client_policy: NewClientPolicy = NewClientPolicy::Challenge,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -153,6 +167,11 @@ pub fn validate_under_attack(settings: &UnderAttackConfig, name: &str) -> Result
         if secs > MAX_HOLD_SECS {
             return Err(format!("{name}.{field} is at most {MAX_HOLD_SECS} seconds"));
         }
+    }
+    if settings.trusted_window_secs > MAX_TRUSTED_WINDOW_SECS {
+        return Err(format!(
+            "{name}.trusted_window_secs is at most {MAX_TRUSTED_WINDOW_SECS} seconds"
+        ));
     }
     if settings.clearance_ttl_secs != 0 && settings.clearance_ttl_secs < MIN_CLEARANCE_TTL_SECS {
         return Err(format!(

@@ -53,8 +53,10 @@ static PAGE: LazyLock<Page> = LazyLock::new(|| {
     // The worker runs from a blob so that it is not one more request a challenged client has to
     // get past the WAF.
     let script_hash = STANDARD.encode(Sha256::digest(PAGE_SCRIPT));
+    let solver_hash = STANDARD.encode(Sha256::digest(WORKER_SCRIPT));
     let policy = format!(
-        "default-src 'none'; script-src 'sha256-{script_hash}'; worker-src blob:; \
+        "default-src 'none'; script-src 'sha256-{script_hash}' 'sha256-{solver_hash}'; \
+         worker-src blob:; \
          child-src blob:; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; \
          frame-ancestors 'none'"
     );
@@ -234,15 +236,15 @@ pub(crate) async fn verify_pow(
     // A failed proof goes back through the challenge instead of being rejected: its usual causes
     // are a salt that expired in a sleeping tab and a browser that moved to HTTP/3 while solving.
     let Some(target) = target else {
-        return back_to_page(&return_to, None);
+        return back_to_page(&return_to, None, &headers);
     };
     if target == ChallengeType::JsPow {
-        return back_to_page(&return_to, key.issue(&headers, ctx, target, now));
+        return back_to_page(&return_to, key.issue(&headers, ctx, target, now), &headers);
     }
 
     // Captcha tokens only ever exist on this response, so the first tier cannot be skipped.
     captcha::challenge_page(key, &headers, ctx, &return_to, target)
-        .unwrap_or_else(|| back_to_page(&return_to, None))
+        .unwrap_or_else(|| back_to_page(&return_to, None, &headers))
 }
 
 #[cfg(test)]

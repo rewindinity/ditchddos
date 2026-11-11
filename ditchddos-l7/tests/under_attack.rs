@@ -2,7 +2,7 @@ use bytes::Bytes;
 use ditchddos_l7::VERIFY_POW_PATH;
 use ditchddos_l7::config::{
     ApiPathsAction, BypassPath, ConfigEngine, CustomPathRule, DitchConfig, DomainConfig, Factor,
-    PathMatchType, RuleAction, UnderAttackOverride, WafAction,
+    NewClientPolicy, PathMatchType, RuleAction, UnderAttackOverride, WafAction,
 };
 use ditchddos_l7::control::{
     ControlReply, ControlRequest, ControlServer, ControlTargets, ControlUnderAttack, send,
@@ -84,6 +84,13 @@ fn domain(backend: SocketAddr) -> DomainConfig {
         allowed_sources: Vec::new(),
         action: WafAction::Challenge.into(),
     }];
+    domain.waf.path_filter.custom_rules.push(CustomPathRule {
+        id: "forbidden".to_string(),
+        match_type: PathMatchType::Exact,
+        pattern: "/forbidden".to_string(),
+        allowed_sources: Vec::new(),
+        action: WafAction::Drop.into(),
+    });
     domain
 }
 
@@ -118,6 +125,7 @@ impl Edge {
             domains: vec![domain(backend)],
             ..DitchConfig::default()
         };
+        config.under_attack.trusted_window_secs = 0;
         change(&mut config);
         ditchddos_l7::config_check::validate_config(&config).expect("valid");
         let engine = ConfigEngine::load_or_init_local(layout.config_file()).expect("config");
@@ -589,4 +597,67 @@ fn bad_settings_are_configuration_errors() {
     };
     let err = WafEngine::validate(&config).expect_err("no Turnstile keys");
     assert!(err.to_string().contains("Turnstile"), "{err}");
+}
+
+#[tokio::test]
+async fn a_client_seen_clean_before_the_attack_is_not_challenged_and_a_stranger_is() {
+    let edge = Edge::start(|config| config.under_attack.trusted_window_secs = 300).await;
+    edge.get(CLIENT_IP, "/", None)
+        .await
+        .assert_reached_backend();
+
+    edge.switch(Switch::On, now());
+    edge.get(CLIENT_IP, "/", None)
+        .await
+        .assert_reached_backend();
+    assert_eq!(
+        edge.get("127.0.0.3", "/", None).await.status,
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
+async fn standing_cannot_be_earned_during_the_attack() {
+    let edge = Edge::start(|config| config.under_attack.trusted_window_secs = 300).await;
+    edge.switch(Switch::On, now());
+    let first = edge.get(CLIENT_IP, "/", None).await;
+    assert_eq!(first.status, StatusCode::FORBIDDEN);
+
+    edge.switch(Switch::Off, now());
+    edge.get(CLIENT_IP, "/", None)
+        .await
+        .assert_reached_backend();
+}
+
+#[tokio::test]
+async fn a_violation_before_the_attack_costs_the_client_its_standing() {
+    let edge = Edge::start(|config| config.under_attack.trusted_window_secs = 300).await;
+    edge.get(CLIENT_IP, "/", None)
+        .await
+        .assert_reached_backend();
+    let refused = edge.get(CLIENT_IP, "/forbidden", None).await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{refused:?}");
+
+    edge.switch(Switch::On, now());
+    assert!(edge.get(CLIENT_IP, "/", None).await.text().contains(NOTICE));
+}
+
+#[tokio::test]
+async fn a_new_client_policy_of_drop_refuses_without_a_puzzle() {
+    let edge = Edge::start(|config| {
+        config.under_attack.trusted_window_secs = 300;
+        config.under_attack.new_client_policy = NewClientPolicy::Drop;
+    })
+    .await;
+    edge.get(CLIENT_IP, "/", None)
+        .await
+        .assert_reached_backend();
+
+    edge.switch(Switch::On, now());
+    let stranger = edge.get("127.0.0.3", "/", None).await;
+    assert_eq!(stranger.status, StatusCode::FORBIDDEN);
+    assert!(!stranger.text().contains("challenge_salt"));
+    edge.get(CLIENT_IP, "/", None)
+        .await
+        .assert_reached_backend();
 }

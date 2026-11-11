@@ -1,14 +1,17 @@
 use super::path::{PathMatcher, parse_sources};
 use super::policy::{IpList, WafConfigError};
+use super::trust::TrustTracker;
 use super::{WafDecision, WafRequest, WafVerdict};
-use crate::challenge::is_verify_path;
+use crate::challenge::{is_verify_path, unix_now};
 use crate::config::{
-    ApiPathsAction, ChallengeType, DitchConfig, DomainConfig, validate_under_attack,
+    ApiPathsAction, ChallengeType, DitchConfig, DomainConfig, NewClientPolicy,
+    validate_under_attack,
 };
 use http::StatusCode;
 
 pub const UNDER_ATTACK_RULE_ID: &str = "under-attack";
 pub const UNDER_ATTACK_API_RULE_ID: &str = "under-attack:api";
+pub const UNDER_ATTACK_NEW_RULE_ID: &str = "under-attack:new-client";
 
 /// What Under Attack asks of a domain's visitors, compiled whether or not it is on, so that a bad
 /// bypass pattern is reported before it is needed.
@@ -18,6 +21,8 @@ pub(super) struct UnderAttackGate {
     bypass_ips: IpList,
     bypass_sets: Vec<String>,
     api_paths_action: ApiPathsAction,
+    trusted_window_secs: u64,
+    new_client_policy: NewClientPolicy,
 }
 
 impl UnderAttackGate {
@@ -62,11 +67,59 @@ impl UnderAttackGate {
             bypass_ips,
             bypass_sets,
             api_paths_action: settings.api_paths_action,
+            trusted_window_secs: settings.trusted_window_secs,
+            new_client_policy: settings.new_client_policy,
+        }
+    }
+
+    /// Keeps each client's standing for the next attack. `decision` is what the rules decided: only a
+    /// request that went through them untouched counts as clean, and only a refusal counts against.
+    pub(super) fn note(
+        &self,
+        request: &WafRequest<'_>,
+        decision: Option<&WafDecision>,
+        trust: &TrustTracker,
+    ) {
+        if self.trusted_window_secs == 0 || request.ctx.client().is_trusted_proxy {
+            return;
+        }
+        let Some(domain) = request.ctx.domain() else {
+            return;
+        };
+        let now = unix_now();
+        match decision {
+            None if domain.waf.active_under_attack.is_none() => {
+                let config = request.ctx.config();
+                trust.note_clean(
+                    &domain.domain,
+                    request.client_ip,
+                    self.trusted_window_secs,
+                    now,
+                    |name| {
+                        config.domains.iter().any(|candidate| {
+                            candidate.domain == name && candidate.waf.active_under_attack.is_some()
+                        })
+                    },
+                );
+            }
+            Some(decision) if is_violation(decision) => {
+                trust.note_violation(
+                    &domain.domain,
+                    request.client_ip,
+                    self.trusted_window_secs,
+                    now,
+                );
+            }
+            _ => {}
         }
     }
 
     /// Runs after every other rule let the request through.
-    pub(super) fn evaluate(&self, request: &WafRequest<'_>) -> Option<WafDecision> {
+    pub(super) fn evaluate(
+        &self,
+        request: &WafRequest<'_>,
+        trust: &TrustTracker,
+    ) -> Option<WafDecision> {
         let domain = request.ctx.domain()?;
         let active = domain.waf.active_under_attack.as_ref()?;
         if is_verify_path(request.req.uri().path()) {
@@ -93,6 +146,12 @@ impl UnderAttackGate {
             return None;
         }
 
+        if self.trusted_window_secs > 0
+            && trust.is_trusted(&domain.domain, request.client_ip, active.since)
+        {
+            return None;
+        }
+
         let is_tool = |ja4: &crate::tls::Ja4Fingerprint| {
             request
                 .policy
@@ -105,11 +164,33 @@ impl UnderAttackGate {
             &is_tool,
             self.require_fresh.then_some(active.since),
         );
-        (!cleared).then(|| {
-            WafDecision::new(
+        (!cleared).then(|| match self.new_client_policy {
+            NewClientPolicy::Challenge => WafDecision::new(
                 UNDER_ATTACK_RULE_ID,
                 WafVerdict::Challenge(Some(active.challenge)),
-            )
+            ),
+            NewClientPolicy::Drop => WafDecision::new(
+                UNDER_ATTACK_NEW_RULE_ID,
+                WafVerdict::Drop {
+                    status: StatusCode::FORBIDDEN,
+                },
+            ),
         })
+    }
+}
+
+/// A rule that refused the request, as opposed to one that asked a client to prove itself or that an
+/// operator configured to refuse.
+fn is_violation(decision: &WafDecision) -> bool {
+    if matches!(
+        decision.rule_id.as_ref(),
+        UNDER_ATTACK_RULE_ID | UNDER_ATTACK_API_RULE_ID | UNDER_ATTACK_NEW_RULE_ID
+    ) {
+        return false;
+    }
+    match decision.verdict {
+        WafVerdict::Drop { .. } | WafVerdict::FullDrop { .. } => true,
+        WafVerdict::Challenge(_) => decision.rule_id.starts_with("rate-limit"),
+        WafVerdict::Pass | WafVerdict::Bypass => false,
     }
 }
