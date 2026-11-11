@@ -570,6 +570,7 @@ dependencies = [
  "criterion",
  "dashmap",
  "flate2",
+ "foldhash",
  "futures-util",
  "h3",
  "h3-quinn",

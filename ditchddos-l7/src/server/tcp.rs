@@ -1,4 +1,6 @@
-use crate::config::{ConfigEngine, DitchConfig, Http2Limits, ListenerConfig, ProxyProtocolMode};
+use crate::config::{
+    ConfigEngine, DitchConfig, Http1Limits, Http2Limits, ListenerConfig, ProxyProtocolMode,
+};
 use crate::server::connection::{Activity, ConnIo, track};
 use crate::server::forwarded::ClientResolver;
 use crate::server::handler::{BodyError, ReqBody, RequestHandler, RespBody, dispatch_request};
@@ -39,6 +41,7 @@ pub(crate) struct Listening {
     pub(crate) quic_port: u16,
     pub(crate) handshake_timeout: Duration,
     pub(crate) under_attack: crate::under_attack::UnderAttack,
+    pub(crate) runtimes: Arc<crate::server::runtime::RuntimeCache>,
 }
 
 pub(crate) async fn serve_request(
@@ -98,6 +101,62 @@ macro_rules! drive {
             }
         }
     }};
+}
+
+/// The limits a connection keeps for its lifetime, copied so that it holds no configuration.
+#[derive(Clone, Copy)]
+struct HttpLimits {
+    http1: Http1Limits,
+    http2: Http2Limits,
+}
+
+impl HttpLimits {
+    const fn of(listeners: &ListenerConfig) -> Self {
+        Self {
+            http1: listeners.http1,
+            http2: listeners.http2,
+        }
+    }
+}
+
+/// Without descriptors or memory `accept` fails at once, and it would again on the next turn.
+const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
+const ACCEPT_LOG_INTERVAL: Duration = Duration::from_secs(1);
+
+#[derive(Default)]
+struct AcceptErrors {
+    logged: Option<Instant>,
+    unlogged: u64,
+}
+
+impl AcceptErrors {
+    /// Waits out an exhausted resource instead of spinning on it, and logs at most once a second.
+    async fn handle(&mut self, err: &std::io::Error, listener: &'static str) {
+        let exhausted = matches!(
+            err.raw_os_error(),
+            Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)
+        );
+        let now = Instant::now();
+        if self
+            .logged
+            .is_none_or(|at| now.duration_since(at) >= ACCEPT_LOG_INTERVAL)
+        {
+            warn!(
+                error = %err,
+                listener,
+                exhausted,
+                also_failed = self.unlogged,
+                "Failed to accept a TCP connection"
+            );
+            self.logged = Some(now);
+            self.unlogged = 0;
+        } else {
+            self.unlogged += 1;
+        }
+        if exhausted {
+            tokio::time::sleep(ACCEPT_RETRY_DELAY).await;
+        }
+    }
 }
 
 /// A connection admitted under the limits, with the client a PROXY header may name still to read.
@@ -167,6 +226,7 @@ pub(crate) async fn run_http_tcp_listener(
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let local_fallback = listener.local_addr().ok();
+    let mut accept_errors = AcceptErrors::default();
 
     loop {
         tokio::select! {
@@ -179,7 +239,7 @@ pub(crate) async fn run_http_tcp_listener(
                 let (stream, peer_addr) = match accepted {
                     Ok((stream, peer)) => (stream, crate::net::canonical(peer)),
                     Err(err) => {
-                        warn!(error = %err, "Transient error accepting plaintext HTTP TCP connection");
+                        accept_errors.handle(&err, "http").await;
                         continue;
                     }
                 };
@@ -188,8 +248,6 @@ pub(crate) async fn run_http_tcp_listener(
                 let Some(mut admitted) = admit(&shared, &stream, peer_addr, &config, mode) else {
                     continue;
                 };
-                let limits = config.listeners.clone();
-                drop(config);
 
                 let _ = stream.set_nodelay(true);
                 let local_addr = stream.local_addr().ok().map(crate::net::canonical).or(local_fallback).unwrap_or(peer_addr);
@@ -199,10 +257,12 @@ pub(crate) async fn run_http_tcp_listener(
                 tokio::spawn(async move {
                     let deadline = Instant::now() + shared.handshake_timeout;
                     let Some((stream, client)) =
-                        accept_proxy_header(stream, &mut admitted, peer_addr, &limits, deadline).await
+                        accept_proxy_header(stream, &mut admitted, peer_addr, &config.listeners, deadline).await
                     else {
                         return;
                     };
+                    let limits = HttpLimits::of(&config.listeners);
+                    drop(config);
                     let slot = admitted.slot;
                     let conn_meta = Arc::new(
                         ConnectionMetadata::plaintext(peer_addr, local_addr).with_proxied_client(client),
@@ -242,6 +302,7 @@ pub(crate) async fn run_https_tcp_listener(
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let local_fallback = listener.local_addr().ok();
+    let mut accept_errors = AcceptErrors::default();
 
     loop {
         tokio::select! {
@@ -254,7 +315,7 @@ pub(crate) async fn run_https_tcp_listener(
                 let (stream, peer_addr) = match accepted {
                     Ok((stream, peer)) => (stream, crate::net::canonical(peer)),
                     Err(err) => {
-                        warn!(error = %err, "Transient error accepting HTTPS TCP connection");
+                        accept_errors.handle(&err, "https").await;
                         continue;
                     }
                 };
@@ -305,12 +366,19 @@ async fn serve_https_connection(
     conn_shutdown: &mut watch::Receiver<bool>,
 ) {
     let deadline = Instant::now() + shared.handshake_timeout;
-    let limits = shared.config_engine.load().listeners.clone();
-    let Some((stream, client)) =
-        accept_proxy_header(stream, &mut admitted, peer_addr, &limits, deadline).await
+    let config = shared.config_engine.snapshot();
+    let Some((stream, client)) = accept_proxy_header(
+        stream,
+        &mut admitted,
+        peer_addr,
+        &config.listeners,
+        deadline,
+    )
+    .await
     else {
         return;
     };
+    drop(config);
     let slot = admitted.slot;
     let recording_io = RecordingStream::new(stream);
     let lazy_acceptor = LazyConfigAcceptor::new(rustls::server::Acceptor::default(), recording_io);
@@ -383,7 +451,7 @@ async fn serve_https_connection(
     );
 
     let config = shared.config_engine.snapshot();
-    let limits = config.listeners.clone();
+    let limits = HttpLimits::of(&config.listeners);
     let http2 = match alpn {
         Some(NegotiatedAlpn::Http2) => true,
         Some(NegotiatedAlpn::Http11) | None => false,

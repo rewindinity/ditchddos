@@ -4,9 +4,10 @@ use super::{BanPreset, WafDecision, WafRequest, WafRule, WafVerdict};
 use crate::config::{DomainConfig, RuleAction, WafAction};
 use dashmap::DashMap;
 use http::StatusCode;
+use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
@@ -17,9 +18,19 @@ pub(crate) fn rate_bucket(ip: IpAddr) -> IpAddr {
     crate::net::client_bucket(ip)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// A number per scope name, the same across configurations so that a reload keeps the counters.
+/// Names come from the configuration only.
+static SCOPES: LazyLock<Mutex<HashMap<String, u32>>> = LazyLock::new(Mutex::default);
+
+fn scope_id(name: String) -> u32 {
+    let mut scopes = SCOPES.lock().unwrap_or_else(PoisonError::into_inner);
+    let next = u32::try_from(scopes.len()).unwrap_or(u32::MAX);
+    *scopes.entry(name).or_insert(next)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct RateKey {
-    scope: Arc<str>,
+    scope: u32,
     client: IpAddr,
 }
 
@@ -67,7 +78,7 @@ impl WindowCounter {
 }
 
 pub(super) struct RateThresholds {
-    scope: Arc<str>,
+    scope: u32,
     window: Duration,
     soft_limit: u64,
     soft_rule_id: String,
@@ -110,7 +121,7 @@ impl RateThresholds {
         };
 
         Some(Self {
-            scope: scope.into(),
+            scope: scope_id(scope),
             window: Duration::from_secs(config.window_secs),
             soft_limit: config.soft_limit,
             soft_rule_id: format!("{rule_id}:soft"),
@@ -201,8 +212,10 @@ impl RateLimitPolicy {
     }
 }
 
+/// The only part of a key a client chooses is its address, and the hasher is seeded at random, so
+/// SipHash would cost every request more without protecting anything.
 struct Limiter {
-    counters: DashMap<RateKey, WindowCounter>,
+    counters: DashMap<RateKey, WindowCounter, foldhash::fast::RandomState>,
     started: Instant,
     last_sweep_ms: AtomicU64,
 }
@@ -210,7 +223,7 @@ struct Limiter {
 impl Limiter {
     fn check(&self, limits: &RateThresholds, client: IpAddr, now: Instant) -> Option<WafDecision> {
         let key = RateKey {
-            scope: Arc::clone(&limits.scope),
+            scope: limits.scope,
             client,
         };
         let requests = self
@@ -255,7 +268,7 @@ impl RateLimitFilter {
     pub fn new() -> Self {
         Self {
             limiter: Arc::new(Limiter {
-                counters: DashMap::new(),
+                counters: DashMap::with_hasher(foldhash::fast::RandomState::default()),
                 started: Instant::now(),
                 last_sweep_ms: AtomicU64::new(0),
             }),
@@ -467,7 +480,7 @@ mod tests {
         let limiter = limiter();
         let limits = limits(2, WafAction::Drop, 0);
         let other_scope = RateThresholds {
-            scope: "other.example.com".into(),
+            scope: scope_id("other.example.com".into()),
             ..self::limits(2, WafAction::Drop, 0)
         };
         let now = Instant::now();
@@ -480,6 +493,19 @@ mod tests {
         assert!(limiter.check(&limits, first, now).is_some());
         assert_eq!(limiter.check(&limits, client("192.0.2.2"), now), None);
         assert_eq!(limiter.check(&other_scope, first, now), None);
+    }
+
+    #[test]
+    fn a_scope_keeps_its_number_across_configurations() {
+        let first = limits(2, WafAction::Drop, 0);
+        let again = limits(2, WafAction::Drop, 0);
+        let other = RateThresholds {
+            scope: scope_id("another.example.com".into()),
+            ..limits(2, WafAction::Drop, 0)
+        };
+
+        assert_eq!(first.scope, again.scope);
+        assert_ne!(first.scope, other.scope);
     }
 
     #[test]

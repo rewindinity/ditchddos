@@ -203,10 +203,48 @@ async fn race(addresses: Vec<SocketAddr>) -> io::Result<TcpStream> {
 /// `[::]` always takes IPv4 too, whatever `net.ipv6.bindv6only` says, and with `prefer_ipv6` so
 /// does `0.0.0.0`, unless this kernel has no IPv6.
 pub fn listen_tcp(addr: SocketAddr, prefer_ipv6: bool) -> io::Result<std::net::TcpListener> {
-    let socket = open(addr, Type::STREAM, Protocol::TCP, prefer_ipv6)?;
+    listening(open(addr, Type::STREAM, Protocol::TCP, prefer_ipv6, false)?)
+}
+
+fn listening(socket: Socket) -> io::Result<std::net::TcpListener> {
     socket.listen(LISTEN_BACKLOG)?;
     socket.set_nonblocking(true)?;
     Ok(socket.into())
+}
+
+/// `count` sockets on one address, each with its own accept queue, so that accepting scales past
+/// one core. The kernel spreads connections over them by address and port.
+pub fn listen_group(
+    addr: SocketAddr,
+    prefer_ipv6: bool,
+    count: usize,
+) -> io::Result<Vec<tokio::net::TcpListener>> {
+    if count <= 1 {
+        let listener = listen_tcp(addr, prefer_ipv6)?;
+        return Ok(vec![tokio::net::TcpListener::from_std(listener)?]);
+    }
+    // `SO_REUSEPORT` would join a port another instance of this user holds instead of failing.
+    // Port `0` needs no check: the kernel never picks a port that is in use for it.
+    if addr.port() != 0 {
+        drop(open(addr, Type::STREAM, Protocol::TCP, prefer_ipv6, false)?);
+    }
+    let first = open(addr, Type::STREAM, Protocol::TCP, prefer_ipv6, true)?;
+    let bound = first
+        .local_addr()?
+        .as_socket()
+        .ok_or_else(|| io::Error::other("the listener has no IP address"))?;
+    let only_v6 = if bound.is_ipv6() {
+        Some(first.only_v6()?)
+    } else {
+        None
+    };
+    let mut group = Vec::with_capacity(count);
+    group.push(tokio::net::TcpListener::from_std(listening(first)?)?);
+    for _ in 1..count {
+        let socket = bind(bound, Type::STREAM, Protocol::TCP, only_v6, true)?;
+        group.push(tokio::net::TcpListener::from_std(listening(socket)?)?);
+    }
+    Ok(group)
 }
 
 pub async fn listen(addr: SocketAddr, prefer_ipv6: bool) -> io::Result<tokio::net::TcpListener> {
@@ -214,10 +252,16 @@ pub async fn listen(addr: SocketAddr, prefer_ipv6: bool) -> io::Result<tokio::ne
 }
 
 pub fn bind_udp(addr: SocketAddr, prefer_ipv6: bool) -> io::Result<std::net::UdpSocket> {
-    Ok(open(addr, Type::DGRAM, Protocol::UDP, prefer_ipv6)?.into())
+    Ok(open(addr, Type::DGRAM, Protocol::UDP, prefer_ipv6, false)?.into())
 }
 
-fn open(addr: SocketAddr, kind: Type, protocol: Protocol, prefer: bool) -> io::Result<Socket> {
+fn open(
+    addr: SocketAddr,
+    kind: Type,
+    protocol: Protocol,
+    prefer: bool,
+    shared: bool,
+) -> io::Result<Socket> {
     let dual = match addr.ip() {
         IpAddr::V6(ip) if ip.is_unspecified() => Some(addr),
         IpAddr::V4(ip) if ip.is_unspecified() && prefer => Some(SocketAddr::new(
@@ -227,7 +271,7 @@ fn open(addr: SocketAddr, kind: Type, protocol: Protocol, prefer: bool) -> io::R
         _ => None,
     };
     if let Some(dual) = dual {
-        match bind(dual, kind, protocol, Some(false)) {
+        match bind(dual, kind, protocol, Some(false), shared) {
             Ok(socket) => return Ok(socket),
             Err(err) if addr.is_ipv4() && no_ipv6(&err) => {
                 tracing::info!(%addr, "IPv6 is unavailable, so this listener takes IPv4 only");
@@ -235,7 +279,7 @@ fn open(addr: SocketAddr, kind: Type, protocol: Protocol, prefer: bool) -> io::R
             Err(err) => return Err(err),
         }
     }
-    bind(addr, kind, protocol, None)
+    bind(addr, kind, protocol, None, shared)
 }
 
 fn bind(
@@ -243,6 +287,7 @@ fn bind(
     kind: Type,
     protocol: Protocol,
     only_v6: Option<bool>,
+    shared: bool,
 ) -> io::Result<Socket> {
     let socket = Socket::new(Domain::for_address(addr), kind, Some(protocol))?;
     if let Some(only_v6) = only_v6 {
@@ -251,6 +296,10 @@ fn bind(
     #[cfg(unix)]
     if kind == Type::STREAM {
         socket.set_reuse_address(true)?;
+    }
+    #[cfg(unix)]
+    if shared {
+        socket.set_reuse_port(true)?;
     }
     socket.bind(&addr.into())?;
     Ok(socket)
@@ -269,6 +318,36 @@ mod tests {
 
     fn addr(raw: &str) -> SocketAddr {
         raw.parse().expect("socket address")
+    }
+
+    #[tokio::test]
+    async fn a_listener_group_shares_one_port_and_still_refuses_a_busy_one() {
+        let group = listen_group(addr("127.0.0.1:0"), false, 4).expect("group");
+        let bound = group[0].local_addr().expect("address");
+        assert_eq!(group.len(), 4);
+        assert!(
+            group
+                .iter()
+                .all(|listener| listener.local_addr().ok() == Some(bound))
+        );
+
+        let (accepted, mut streams) = tokio::sync::mpsc::unbounded_channel();
+        for listener in group {
+            let accepted = accepted.clone();
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let _ = accepted.send(stream);
+                }
+            });
+        }
+        let mut clients = Vec::new();
+        for _ in 0..32 {
+            clients.push(TcpStream::connect(bound).await.expect("connect"));
+            assert!(streams.recv().await.is_some());
+        }
+
+        assert!(listen_tcp(bound, false).is_err());
+        assert!(listen_group(bound, false, 4).is_err());
     }
 
     #[test]

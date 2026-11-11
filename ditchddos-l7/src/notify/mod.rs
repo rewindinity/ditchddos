@@ -8,6 +8,7 @@ mod reports;
 mod smtp;
 mod topk;
 
+pub(crate) use detect::DetectorSlot;
 pub use detect::{
     AttackDetector, Incident, IncidentKind, Observation, Rates, Second, TopLists, Totals,
 };

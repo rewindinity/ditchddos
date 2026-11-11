@@ -3,6 +3,7 @@ use crate::config::{
     EdgeTtl, PathMatchType, Presence, QueryKey, ServeStale, UNDER_ATTACK_HTML_RULE_ID,
     normalize_domain, parse_status_key,
 };
+use crate::metrics::{CacheSeries, metrics};
 use arc_swap::ArcSwap;
 use bytes::Bytes;
 use dashmap::{DashMap, DashSet};
@@ -15,7 +16,7 @@ use moka::Expiry;
 use moka::sync::Cache;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
 
@@ -71,15 +72,11 @@ impl CacheKey {
                 .join(",");
             extra.push((format!("h:{lower}"), val));
         }
-        if !key_cfg.cookies.is_empty() {
-            let cookies = parse_request_cookies(headers);
-            for cookie_name in &key_cfg.cookies {
-                let val = cookies
-                    .iter()
-                    .find(|(k, _)| k == cookie_name)
-                    .map_or("", |(_, v)| v.as_str());
-                extra.push((format!("c:{cookie_name}"), val.to_string()));
-            }
+        for cookie_name in &key_cfg.cookies {
+            let val = request_cookies(headers)
+                .find(|(name, _)| name == cookie_name)
+                .map_or("", |(_, value)| value);
+            extra.push((format!("c:{cookie_name}"), val.to_string()));
         }
         Self {
             domain: domain.to_string(),
@@ -729,24 +726,15 @@ pub fn normalize_query(raw_query: Option<&str>, key: &QueryKey) -> String {
     out
 }
 
-#[must_use]
-pub fn parse_request_cookies(headers: &HeaderMap) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    for val in headers.get_all(COOKIE) {
-        let Ok(raw) = val.to_str() else {
-            continue;
-        };
-        for pair in raw.split(';') {
-            let trimmed = pair.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if let Some((name, value)) = trimmed.split_once('=') {
-                out.push((name.trim().to_string(), value.trim().to_string()));
-            }
-        }
-    }
-    out
+/// Name and value of each request cookie, borrowed from the headers.
+fn request_cookies(headers: &HeaderMap) -> impl Iterator<Item = (&str, &str)> {
+    headers
+        .get_all(COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|raw| raw.split(';'))
+        .filter_map(|pair| pair.trim().split_once('='))
+        .map(|(name, value)| (name.trim(), value.trim()))
 }
 
 #[must_use]
@@ -761,159 +749,242 @@ pub fn cookie_matches_pattern(cookie_name: &str, pattern: &str) -> bool {
 
 #[must_use]
 pub fn has_application_cookies(headers: &HeaderMap) -> bool {
-    parse_request_cookies(headers)
-        .iter()
-        .any(|(name, _)| !name.starts_with("__ditch_"))
+    request_cookies(headers).any(|(name, _)| !name.starts_with("__ditch_"))
+}
+
+enum PathCondition {
+    Any,
+    Exact(String),
+    Prefix(String),
+    Regex(regex::Regex),
+    /// A pattern that does not compile matches nothing.
+    Never,
+}
+
+impl PathCondition {
+    fn compile(when: &CacheCondition, domain: &str, rule_id: &str) -> Self {
+        let (Some(match_type), Some(pattern)) = (when.match_type.as_ref(), when.pattern.as_deref())
+        else {
+            return Self::Any;
+        };
+        match match_type {
+            PathMatchType::Exact => Self::Exact(pattern.to_owned()),
+            PathMatchType::Prefix => Self::Prefix(pattern.to_owned()),
+            PathMatchType::Regex => match regex::Regex::new(pattern) {
+                Ok(regex) => Self::Regex(regex),
+                Err(err) => {
+                    tracing::error!(domain, rule_id, %err, "Skipping a cache rule with an invalid regex");
+                    Self::Never
+                }
+            },
+        }
+    }
+
+    fn matches(&self, path: &str) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Exact(exact) => path == exact,
+            Self::Prefix(prefix) => path.starts_with(prefix.as_str()),
+            Self::Regex(regex) => regex.is_match(path),
+            Self::Never => false,
+        }
+    }
+}
+
+/// A cache rule with everything a request would otherwise work out again: the compiled path
+/// pattern, the normalized hosts and the rule's counters.
+pub struct CompiledCacheRule {
+    rule: CacheRule,
+    domain: Arc<str>,
+    path: PathCondition,
+    hosts: Vec<String>,
+    series: OnceLock<CacheSeries>,
+}
+
+impl std::ops::Deref for CompiledCacheRule {
+    type Target = CacheRule;
+
+    fn deref(&self) -> &CacheRule {
+        &self.rule
+    }
+}
+
+impl CompiledCacheRule {
+    fn compile(rule: CacheRule, domain: &Arc<str>) -> Arc<Self> {
+        Arc::new(Self {
+            path: PathCondition::compile(&rule.when, domain, &rule.id),
+            hosts: rule
+                .when
+                .hosts
+                .iter()
+                .map(|host| normalize_domain(host).into_owned())
+                .collect(),
+            domain: Arc::clone(domain),
+            series: OnceLock::new(),
+            rule,
+        })
+    }
+
+    fn series(&self) -> &CacheSeries {
+        self.series
+            .get_or_init(|| metrics().cache_series(&self.domain, &self.rule.id))
+    }
+
+    pub(crate) fn record(&self, hit: bool, stale: bool, bytes_served: u64) {
+        self.series().record(hit, stale, bytes_served);
+    }
+
+    pub(crate) fn record_collapsed(&self) {
+        self.series().collapsed();
+    }
+
+    fn matches(
+        &self,
+        method: &Method,
+        uri_path: &str,
+        raw_query: Option<&str>,
+        host: &str,
+        headers: &HeaderMap,
+        is_static: bool,
+    ) -> bool {
+        let when = &self.rule.when;
+        if when.methods.is_empty() {
+            if !matches!(*method, Method::GET | Method::HEAD) {
+                return false;
+            }
+        } else if !when
+            .methods
+            .iter()
+            .any(|m| m.eq_ignore_ascii_case(method.as_str()))
+        {
+            return false;
+        }
+
+        if !self.path.matches(uri_path) {
+            return false;
+        }
+
+        if !when.extensions.is_empty() {
+            let ext_ok = path_matches_extensions(uri_path, &when.extensions)
+                || (is_static
+                    && uri_path.ends_with('/')
+                    && path_matches_extensions("index.html", &when.extensions));
+            if !ext_ok {
+                return false;
+            }
+        }
+
+        if !self.hosts.is_empty() {
+            let norm_host = normalize_domain(host);
+            if !self.hosts.iter().any(|h| *h == norm_host) {
+                return false;
+            }
+        }
+
+        if let Some(presence) = when.query {
+            let has_query = raw_query.is_some_and(|q| !q.is_empty());
+            match presence {
+                Presence::Present if !has_query => return false,
+                Presence::Absent if has_query => return false,
+                _ => {}
+            }
+        }
+
+        for cond in &when.headers {
+            let mut values = headers
+                .get_all(cond.name.as_str())
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .peekable();
+            if values.peek().is_none() {
+                return false;
+            }
+            if let Some(expected) = &cond.equals
+                && !values.any(|v| v == expected)
+            {
+                return false;
+            }
+        }
+
+        when.cookies.iter().all(|required| {
+            request_cookies(headers).any(|(name, _)| cookie_matches_pattern(name, required))
+        })
+    }
+}
+
+/// A domain's cache rules, compiled once per configuration.
+pub struct CacheRules {
+    rules: Vec<Arc<CompiledCacheRule>>,
+    under_attack: Option<Arc<CompiledCacheRule>>,
+    is_static: bool,
+}
+
+impl CacheRules {
+    #[must_use]
+    pub fn compile(domain_cfg: &DomainConfig) -> Self {
+        let opt = &domain_cfg.optimization;
+        let domain: Arc<str> = domain_cfg.domain.as_str().into();
+        let under_attack = opt
+            .cache
+            .under_attack
+            .filter(|ua| opt.cache_enabled && ua.anonymous_html_secs > 0)
+            .map(|ua| {
+                let rule = CacheRule {
+                    id: UNDER_ATTACK_HTML_RULE_ID.to_string(),
+                    when: CacheCondition::default(),
+                    action: CacheAction::Cache,
+                    edge_ttl: EdgeTtl::RespectOrigin {
+                        default_secs: ua.anonymous_html_secs,
+                    },
+                    browser_ttl: BrowserTtl::Respect,
+                    status_ttl: BTreeMap::new(),
+                    key: CacheKeyConfig::default(),
+                    bypass_on_cookies: Vec::new(),
+                    strip_set_cookie: false,
+                    ignore_vary: false,
+                };
+                CompiledCacheRule::compile(rule, &domain)
+            });
+        Self {
+            rules: opt
+                .cache_rules()
+                .into_iter()
+                .map(|rule| CompiledCacheRule::compile(rule, &domain))
+                .collect(),
+            under_attack,
+            is_static: matches!(domain_cfg.mode, DomainMode::Static { .. }),
+        }
+    }
 }
 
 #[must_use]
-pub fn match_cache_rule(
-    domain_cfg: &DomainConfig,
+pub fn match_cache_rule<'a>(
+    rules: &'a CacheRules,
     method: &Method,
     uri_path: &str,
     raw_query: Option<&str>,
     host: &str,
     headers: &HeaderMap,
-) -> Option<CacheRule> {
-    let opt = &domain_cfg.optimization;
-    if !opt.cache_enabled {
-        return None;
-    }
-    let is_static = matches!(domain_cfg.mode, DomainMode::Static { .. });
-    let cookies = parse_request_cookies(headers);
-    for rule in opt.cache_rules() {
-        if condition_matches(
-            &rule.when, method, uri_path, raw_query, host, headers, &cookies, is_static,
-        ) {
-            return Some(rule);
-        }
-    }
-    if let Some(ua) = opt.cache.under_attack
-        && ua.anonymous_html_secs > 0
-        && matches!(*method, Method::GET | Method::HEAD)
-        && !cookies
-            .iter()
-            .any(|(name, _)| !name.starts_with("__ditch_"))
-    {
-        return Some(CacheRule {
-            id: UNDER_ATTACK_HTML_RULE_ID.to_string(),
-            when: CacheCondition::default(),
-            action: CacheAction::Cache,
-            edge_ttl: EdgeTtl::RespectOrigin {
-                default_secs: ua.anonymous_html_secs,
-            },
-            browser_ttl: BrowserTtl::Respect,
-            status_ttl: BTreeMap::new(),
-            key: CacheKeyConfig::default(),
-            bypass_on_cookies: Vec::new(),
-            strip_set_cookie: false,
-            ignore_vary: false,
-        });
-    }
-    None
-}
-
-#[allow(clippy::too_many_arguments)]
-fn condition_matches(
-    when: &CacheCondition,
-    method: &Method,
-    uri_path: &str,
-    raw_query: Option<&str>,
-    host: &str,
-    headers: &HeaderMap,
-    cookies: &[(String, String)],
-    is_static: bool,
-) -> bool {
-    if when.methods.is_empty() {
-        if !matches!(*method, Method::GET | Method::HEAD) {
-            return false;
-        }
-    } else if !when
-        .methods
+) -> Option<&'a Arc<CompiledCacheRule>> {
+    let matched = rules
+        .rules
         .iter()
-        .any(|m| m.eq_ignore_ascii_case(method.as_str()))
-    {
-        return false;
-    }
-
-    if let (Some(match_type), Some(pattern)) = (when.match_type.as_ref(), when.pattern.as_deref()) {
-        let matched = match match_type {
-            PathMatchType::Exact => uri_path == pattern,
-            PathMatchType::Prefix => uri_path.starts_with(pattern),
-            PathMatchType::Regex => regex::Regex::new(pattern)
-                .map(|re| re.is_match(uri_path))
-                .unwrap_or(false),
-        };
-        if !matched {
-            return false;
-        }
-    }
-
-    if !when.extensions.is_empty() {
-        let ext_ok = path_matches_extensions(uri_path, &when.extensions)
-            || (is_static
-                && uri_path.ends_with('/')
-                && path_matches_extensions("index.html", &when.extensions));
-        if !ext_ok {
-            return false;
-        }
-    }
-
-    if !when.hosts.is_empty() {
-        let norm_host = normalize_domain(host);
-        if !when.hosts.iter().any(|h| normalize_domain(h) == norm_host) {
-            return false;
-        }
-    }
-
-    if let Some(presence) = when.query {
-        let has_query = raw_query.is_some_and(|q| !q.is_empty());
-        match presence {
-            Presence::Present if !has_query => return false,
-            Presence::Absent if has_query => return false,
-            _ => {}
-        }
-    }
-
-    for cond in &when.headers {
-        let values: Vec<&str> = headers
-            .get_all(cond.name.as_str())
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .collect();
-        if values.is_empty() {
-            return false;
-        }
-        if let Some(expected) = &cond.equals
-            && !values.iter().any(|v| *v == expected)
-        {
-            return false;
-        }
-    }
-
-    for required in &when.cookies {
-        if !cookies
-            .iter()
-            .any(|(name, _)| cookie_matches_pattern(name, required))
-        {
-            return false;
-        }
-    }
-
-    true
+        .find(|rule| rule.matches(method, uri_path, raw_query, host, headers, rules.is_static));
+    matched.or_else(|| {
+        rules.under_attack.as_ref().filter(|_| {
+            matches!(*method, Method::GET | Method::HEAD) && !has_application_cookies(headers)
+        })
+    })
 }
 
 #[must_use]
 pub fn should_bypass_on_cookies(headers: &HeaderMap, bypass_patterns: &[String]) -> bool {
-    if bypass_patterns.is_empty() {
-        return false;
-    }
-    let cookies = parse_request_cookies(headers);
-    bypass_patterns.iter().any(|pat| {
-        cookies
-            .iter()
-            .any(|(name, _)| cookie_matches_pattern(name, pat))
-    })
+    !bypass_patterns.is_empty()
+        && request_cookies(headers).any(|(name, _)| {
+            bypass_patterns
+                .iter()
+                .any(|pat| cookie_matches_pattern(name, pat))
+        })
 }
 
 const UNKEYED_POISON_HEADERS: [&str; 7] = [
@@ -1463,7 +1534,8 @@ pub fn evaluate_request_for_test(
         }
     }
 
-    let Some(rule) = match_cache_rule(domain_cfg, &method, path, raw_query, &host, &headers) else {
+    let rules = CacheRules::compile(domain_cfg);
+    let Some(rule) = match_cache_rule(&rules, &method, path, raw_query, &host, &headers) else {
         return CacheTestResult {
             matched_rule: None,
             action: None,
@@ -1493,7 +1565,7 @@ pub fn evaluate_request_for_test(
     };
 
     CacheTestResult {
-        matched_rule: Some(rule.id),
+        matched_rule: Some(rule.id.clone()),
         action: Some(if bypassed_by_cookie {
             CacheAction::Bypass
         } else {
@@ -1575,6 +1647,73 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("public, max-age=600")
         );
+    }
+
+    fn domain_with_rules(rules: serde_json::Value) -> DomainConfig {
+        let mut domain: DomainConfig = serde_json::from_value(serde_json::json!({
+            "domain": "a.example",
+            "mode": { "type": "proxy", "backend_url": "http://127.0.0.1:1" },
+        }))
+        .expect("domain");
+        domain.optimization.cache_enabled = true;
+        domain.optimization.cache.rules = Some(serde_json::from_value(rules).expect("rules"));
+        domain
+    }
+
+    fn matched(rules: &CacheRules, path: &str, cookie: Option<&'static str>) -> Option<String> {
+        let mut headers = HeaderMap::new();
+        if let Some(cookie) = cookie {
+            headers.insert(COOKIE, HeaderValue::from_static(cookie));
+        }
+        match_cache_rule(rules, &Method::GET, path, None, "a.example", &headers)
+            .map(|rule| rule.id.clone())
+    }
+
+    #[test]
+    fn compiled_rules_match_as_the_configured_ones_read() {
+        let rules = CacheRules::compile(&domain_with_rules(serde_json::json!([
+            { "id": "broken", "when": { "match_type": "regex", "pattern": "(" }, "action": "cache" },
+            { "id": "member", "when": { "match_type": "prefix", "pattern": "/shop/", "cookies": ["sid*"] },
+              "action": "bypass" },
+            { "id": "images", "when": { "match_type": "regex", "pattern": "^/img/[0-9]+\\.png$" },
+              "action": "cache" },
+            { "id": "exact", "when": { "match_type": "exact", "pattern": "/About",
+              "hosts": ["A.Example."] }, "action": "cache" },
+        ])));
+
+        assert_eq!(
+            matched(&rules, "/img/42.png", None).as_deref(),
+            Some("images")
+        );
+        assert_eq!(matched(&rules, "/IMG/42.png", None), None);
+        assert_eq!(matched(&rules, "/shop/cart", None), None);
+        assert_eq!(
+            matched(&rules, "/shop/cart", Some("theme=dark; sid_1=abc")).as_deref(),
+            Some("member")
+        );
+        assert_eq!(matched(&rules, "/About", None).as_deref(), Some("exact"));
+        assert_eq!(matched(&rules, "/about", None), None);
+    }
+
+    #[test]
+    fn under_attack_caches_anonymous_pages_after_the_configured_rules() {
+        let mut domain = domain_with_rules(serde_json::json!([
+            { "id": "api", "when": { "match_type": "prefix", "pattern": "/api/" }, "action": "bypass" },
+        ]));
+        domain.optimization.cache.under_attack = Some(crate::config::UnderAttackCaching {
+            anonymous_html_secs: 30,
+        });
+        let rules = CacheRules::compile(&domain);
+
+        assert_eq!(matched(&rules, "/api/x", None).as_deref(), Some("api"));
+        assert_eq!(
+            matched(&rules, "/", Some("__ditch_clearance=1")).as_deref(),
+            Some(UNDER_ATTACK_HTML_RULE_ID)
+        );
+        assert_eq!(matched(&rules, "/", Some("session=1")), None);
+
+        domain.optimization.cache_enabled = false;
+        assert_eq!(matched(&CacheRules::compile(&domain), "/", None), None);
     }
 
     #[test]

@@ -2,10 +2,14 @@ mod ray;
 mod template;
 
 use crate::config::{DitchConfig, ErrorPageConfig};
+use crate::metrics::DomainMetrics;
 use crate::server::handler::{ReqBody, RespBody, empty_response_body, full_response_body};
 use crate::server::metadata::RequestContext;
+use crate::server::runtime::ConfigRuntime;
 use arc_swap::ArcSwapOption;
-use http::header::{CACHE_CONTROL, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HeaderValue};
+use http::header::{
+    ACCEPT_LANGUAGE, CACHE_CONTROL, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HeaderValue,
+};
 use http::response::Parts;
 use http::{Method, Request, Response, Version};
 use std::collections::{HashMap, HashSet};
@@ -48,31 +52,48 @@ pub(crate) fn rejection_ray_id(resp: &Response<RespBody>) -> Option<RayId> {
 
 /// What rendering needs after the proxy has consumed the request and its context.
 pub(crate) struct PageRequest {
-    config: Arc<DitchConfig>,
+    runtime: Arc<ConfigRuntime>,
     domain_index: usize,
     client_ip: IpAddr,
     version: Version,
     is_head: bool,
-    locale: &'static crate::i18n::Locale,
+    /// Kept raw: only a rejection needs the locale it names.
+    accept_language: Option<HeaderValue>,
 }
 
 impl PageRequest {
     pub(crate) fn capture(req: &Request<ReqBody>, ctx: &RequestContext) -> Option<Self> {
         Some(Self {
-            config: Arc::clone(ctx.config_arc()),
+            runtime: Arc::clone(ctx.runtime()),
             domain_index: ctx.domain_index()?,
             client_ip: ctx.client_ip(),
             version: req.version(),
             is_head: req.method() == Method::HEAD,
-            locale: crate::challenge::page_locale(ctx, req.headers()),
+            accept_language: req.headers().get(ACCEPT_LANGUAGE).cloned(),
         })
     }
 
-    pub(crate) fn domain_name(&self) -> &str {
-        self.config
+    pub(crate) fn metrics(&self) -> Option<&DomainMetrics> {
+        let (domain, runtime) = self.runtime.domain(self.domain_index)?;
+        Some(runtime.metrics(domain))
+    }
+
+    fn config(&self) -> &Arc<DitchConfig> {
+        self.runtime.config()
+    }
+
+    fn locale(&self) -> &'static crate::i18n::Locale {
+        let config = self.config();
+        let chosen = config
             .domains
             .get(self.domain_index)
-            .map_or("", |domain| domain.domain.as_str())
+            .and_then(|domain| domain.challenge.page_language.as_deref())
+            .unwrap_or(&config.page_language);
+        let accept = self
+            .accept_language
+            .as_ref()
+            .and_then(|value| value.to_str().ok());
+        crate::i18n::page_locale(chosen, accept)
     }
 
     const fn is_http1(&self) -> bool {
@@ -164,7 +185,7 @@ impl ErrorPages {
         let Some(&Rejection(ray_id)) = resp.extensions().get::<Rejection>() else {
             return resp;
         };
-        let Some(domain) = request.config.domains.get(request.domain_index) else {
+        let Some(domain) = request.config().domains.get(request.domain_index) else {
             return resp;
         };
 
@@ -178,7 +199,7 @@ impl ErrorPages {
             status: parts.status,
             ray_id,
             client_ip: request.client_ip,
-            locale: request.locale,
+            locale: request.locale(),
         };
         let html = match &domain.error_pages {
             ErrorPageConfig::EmptyBody => return empty_rejection(parts, request),
@@ -223,9 +244,9 @@ impl ErrorPages {
         let loaded = self.inner.current.load();
         let is_current = loaded
             .as_ref()
-            .is_some_and(|loaded| Arc::ptr_eq(&loaded.config, &request.config));
+            .is_some_and(|loaded| Arc::ptr_eq(&loaded.config, request.config()));
         if !is_current {
-            self.refresh_in_background(&request.config);
+            self.refresh_in_background(request.config());
         }
 
         paths

@@ -1,4 +1,7 @@
 use crate::config::{DitchConfig, DomainConfig};
+use crate::metrics::DomainMetrics;
+use crate::optimization::CacheRules;
+use crate::server::runtime::{ConfigRuntime, DomainRuntime};
 use crate::tls::{Ja4Fingerprint, NegotiatedAlpn, TlsProtocolVersion};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -176,11 +179,11 @@ impl ClientAddress {
     }
 }
 
-/// Holds an `Arc<DitchConfig>` snapshot + index so handlers borrow [`DomainConfig`] without cloning.
+/// Holds a configuration snapshot + index so handlers borrow [`DomainConfig`] without cloning.
 #[derive(Debug, Clone)]
 pub struct RequestContext {
     connection: Arc<ConnectionMetadata>,
-    config: Arc<DitchConfig>,
+    runtime: Arc<ConfigRuntime>,
     host: String,
     domain_index: Option<usize>,
     client: ClientAddress,
@@ -194,10 +197,22 @@ impl RequestContext {
         host: String,
         domain_index: Option<usize>,
     ) -> Self {
+        let runtime = Arc::new(ConfigRuntime::new(&config));
+        Self::with_runtime(connection, runtime, host, domain_index)
+    }
+
+    /// The request path's constructor: `runtime` is shared by every request of a configuration.
+    #[must_use]
+    pub(crate) fn with_runtime(
+        connection: Arc<ConnectionMetadata>,
+        runtime: Arc<ConfigRuntime>,
+        host: String,
+        domain_index: Option<usize>,
+    ) -> Self {
         let client = ClientAddress::direct(&connection);
         Self {
             connection,
-            config,
+            runtime,
             host,
             domain_index,
             client,
@@ -233,12 +248,30 @@ impl RequestContext {
 
     #[must_use]
     pub fn config(&self) -> &DitchConfig {
-        &self.config
+        self.runtime.config()
     }
 
     #[must_use]
     pub fn config_arc(&self) -> &Arc<DitchConfig> {
-        &self.config
+        self.runtime.config()
+    }
+
+    pub(crate) const fn runtime(&self) -> &Arc<ConfigRuntime> {
+        &self.runtime
+    }
+
+    pub(crate) fn domain_runtime(&self) -> Option<&DomainRuntime> {
+        Some(self.runtime.domain(self.domain_index?)?.1)
+    }
+
+    pub(crate) fn domain_metrics(&self) -> Option<&DomainMetrics> {
+        let (domain, runtime) = self.runtime.domain(self.domain_index?)?;
+        Some(runtime.metrics(domain))
+    }
+
+    pub(crate) fn cache_rules(&self) -> Option<&CacheRules> {
+        let (domain, runtime) = self.runtime.domain(self.domain_index?)?;
+        Some(runtime.cache_rules(domain))
     }
 
     #[must_use]
@@ -254,6 +287,6 @@ impl RequestContext {
     #[must_use]
     pub fn domain(&self) -> Option<&DomainConfig> {
         self.domain_index
-            .and_then(|idx| self.config.domains.get(idx))
+            .and_then(|idx| self.runtime.config().domains.get(idx))
     }
 }

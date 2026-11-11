@@ -83,15 +83,14 @@ pub struct RequestProbe {
     telemetry: Telemetry,
     domain: DomainRef,
     detail: Option<Box<RequestDetail>>,
+    /// `full` mode, where a request is logged with its detail.
+    detailed: bool,
     finished: bool,
 }
 
 impl RequestProbe {
-    pub(super) fn begin(
-        telemetry: &Telemetry,
-        req: &Request<ReqBody>,
-        ctx: &RequestContext,
-    ) -> Option<Self> {
+    /// Counts the request without its detail, which [`Self::describe`] adds for those worth a row.
+    pub(super) fn begin(telemetry: &Telemetry, ctx: &RequestContext) -> Option<Self> {
         let mode = ctx.config().telemetry.mode;
         if mode == TelemetryMode::Off || !telemetry.is_running() {
             return None;
@@ -103,23 +102,29 @@ impl RequestProbe {
                 config: Arc::clone(ctx.config_arc()),
                 index: ctx.domain_index()?,
             },
-            detail: (mode == TelemetryMode::Full).then(|| {
-                Box::new(RequestDetail {
-                    timestamp: SystemTime::now(),
-                    connection: Arc::clone(ctx.connection_arc()),
-                    client_ip: ctx.client_ip(),
-                    proxy_ip: ctx.client().proxy,
-                    method: bounded(req.method().as_str(), MAX_METHOD_BYTES),
-                    url_path: bounded(req.uri().path(), MAX_URL_PATH_BYTES),
-                    user_agent: req
-                        .headers()
-                        .get(USER_AGENT)
-                        .map(|agent| bounded_lossy(agent.as_bytes(), MAX_USER_AGENT_BYTES)),
-                    matched_rule_id: None,
-                })
-            }),
+            detail: None,
+            detailed: mode == TelemetryMode::Full,
             finished: false,
         })
+    }
+
+    pub fn describe(&mut self, req: &Request<ReqBody>, ctx: &RequestContext) {
+        if !self.detailed || self.detail.is_some() {
+            return;
+        }
+        self.detail = Some(Box::new(RequestDetail {
+            timestamp: SystemTime::now(),
+            connection: Arc::clone(ctx.connection_arc()),
+            client_ip: ctx.client_ip(),
+            proxy_ip: ctx.client().proxy,
+            method: bounded(req.method().as_str(), MAX_METHOD_BYTES),
+            url_path: bounded(req.uri().path(), MAX_URL_PATH_BYTES),
+            user_agent: req
+                .headers()
+                .get(USER_AGENT)
+                .map(|agent| bounded_lossy(agent.as_bytes(), MAX_USER_AGENT_BYTES)),
+            matched_rule_id: None,
+        }));
     }
 
     #[must_use]
@@ -401,6 +406,38 @@ mod tests {
         assert_eq!(detail.url_path, "/login");
         assert_eq!(detail.user_agent.as_deref(), Some("agent/1.0"));
         assert_eq!(detail.matched_rule_id.as_deref(), Some("ip-blacklist"));
+    }
+
+    #[test]
+    fn a_counted_request_is_logged_only_once_it_is_described() {
+        let mut connected = connected_telemetry(8);
+        let ctx = context_for(TelemetryMode::Full);
+
+        let counted = connected.telemetry.begin_counting(&ctx).expect("probe");
+        let _ = counted.finish(ok(""), None);
+        let mut described = connected.telemetry.begin_counting(&ctx).expect("probe");
+        described.describe(&request("/later"), &ctx);
+        let _ = described.finish(ok(""), None);
+
+        let events = requests(&mut connected);
+        assert_eq!(events.len(), 2);
+        assert!(events[0].detail.is_none());
+        assert_eq!(
+            events[1].detail.as_ref().expect("detail").url_path,
+            "/later"
+        );
+    }
+
+    #[test]
+    fn describing_adds_nothing_outside_full_mode() {
+        let mut connected = connected_telemetry(8);
+        let ctx = context_for(TelemetryMode::Overall);
+
+        let mut probe = connected.telemetry.begin_counting(&ctx).expect("probe");
+        probe.describe(&request("/"), &ctx);
+        let _ = probe.finish(ok(""), None);
+
+        assert!(requests(&mut connected)[0].detail.is_none());
     }
 
     #[test]

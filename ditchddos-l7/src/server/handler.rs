@@ -1,19 +1,17 @@
 use crate::challenge::{TurnstileClient, VERIFY_CAPTCHA_PATH, VERIFY_POW_PATH, WithoutAltSvc};
-use crate::config::{
-    DitchConfig, DomainMode, ErrorPageConfig, ProtocolConfig, matches_domain_pattern,
-    normalize_domain,
-};
+use crate::config::{DomainMode, ErrorPageConfig, ProtocolConfig, normalize_domain};
 use crate::edge::{Answer, Edge, EdgeRequest, Source};
 use crate::error_pages::{ErrorPages, PageRequest, is_rejection};
 use crate::ipset::IpSetManager;
-use crate::metrics::metrics;
-use crate::notify::AttackDetector;
+use crate::metrics::DomainMetrics;
+use crate::notify::{AttackDetector, Observation};
 use crate::optimization::{ResponseCache, execute_optimized_request};
 use crate::proxy::body_limit::{ContentLengthVerdict, inspect_content_length};
 use crate::proxy::{ReverseProxy, is_ws_upgrade_request};
 use crate::server::metadata::{ConnectionMetadata, RequestContext, TransportSecurity};
+use crate::server::runtime::ConfigRuntime;
 use crate::static_host::StaticFileServer;
-use crate::telemetry::Telemetry;
+use crate::telemetry::{RequestProbe, Telemetry};
 use crate::tls::{ACME_CHALLENGE_PREFIX, AcmeChallengeStore};
 use crate::uptime::UptimeFastPath;
 use crate::waf::{WafDecision, WafEngine, WafVerdict};
@@ -270,21 +268,42 @@ impl RequestHandler for DefaultL7Handler {
 
             let started = Instant::now();
             let observation = self.detector.begin(&req, &ctx);
-            let probe = self.telemetry.begin(&req, &ctx);
-            let req = match &probe {
-                Some(probe) => probe.meter_request(req),
-                None => req,
+
+            // A banned client is answered before anything is built for a request that will run.
+            let (response, decision, source, edge, probe) = if let Some((response, ban)) =
+                self.waf.enforce_ban(&req, &ctx)
+            {
+                self.waf.note_violation(&ctx);
+                let edge = self.edge.begin_refused(&req, &ctx);
+                let probe = self.refused_probe(&req, &ctx, observation.as_ref());
+                (response, Some(ban), Source::Error, edge, probe)
+            } else {
+                let logging = Logging::of(observation.as_ref());
+                let mut probe = match logging {
+                    Logging::Every => self.telemetry.begin(&req, &ctx),
+                    Logging::Passed | Logging::PassedAndThis => self.telemetry.begin_counting(&ctx),
+                };
+                let req = match &probe {
+                    Some(probe) => probe.meter_request(req),
+                    None => req,
+                };
+                let edge = self.edge.begin(&req, &ctx);
+                let detail = Detail {
+                    probe: probe.as_mut(),
+                    stopped: logging != Logging::Passed,
+                };
+                let (response, decision, source) =
+                    self.route(req, ctx, edge.as_ref(), detail).await;
+                (response, decision, source, edge, probe)
             };
 
-            let edge = self.edge.begin(&req, &ctx);
-            let (response, decision, source) = self.route(req, ctx, edge.as_ref()).await;
             let response = self.error_pages.apply(response, &page_request);
             let response = match &edge {
                 Some(edge) => edge.finish(response, source),
                 None => response,
             };
             record_request(
-                page_request.domain_name(),
+                page_request.metrics(),
                 decision.as_ref(),
                 Some(started.elapsed()),
             );
@@ -312,17 +331,17 @@ impl RequestHandler for DefaultL7Handler {
                 status: response.status(),
             },
         );
-        let response = match self.edge.begin(req, ctx) {
+        let response = match self.edge.begin_refused(req, ctx) {
             Some(edge) => edge.finish(response, Source::Error),
             None => response,
         };
-        if let Some(domain) = ctx.domain() {
-            record_request(&domain.domain, Some(&decision), None);
-        }
-        if let Some(observation) = self.detector.begin(req, ctx) {
+        record_request(ctx.domain_metrics(), Some(&decision), None);
+        let observation = self.detector.begin(req, ctx);
+        let probe = self.refused_probe(req, ctx, observation.as_ref());
+        if let Some(observation) = observation {
             self.detector.finish(observation, Some(&decision));
         }
-        match self.telemetry.begin(req, ctx) {
+        match probe {
             Some(probe) => probe.finish(response, Some(decision)),
             None => response,
         }
@@ -331,37 +350,95 @@ impl RequestHandler for DefaultL7Handler {
 
 /// Refusals answered before routing leave the latency histogram out, as they never waited on
 /// anything.
-fn record_request(domain: &str, decision: Option<&WafDecision>, elapsed: Option<Duration>) {
+fn record_request(
+    metrics: Option<&DomainMetrics>,
+    decision: Option<&WafDecision>,
+    elapsed: Option<Duration>,
+) {
     let (action, rule) = decision.map_or((crate::config::WafAction::Pass, None), |decision| {
         (decision.verdict.action(), Some(decision.rule_id.as_ref()))
     });
-    metrics().record_request(domain, action, rule, elapsed);
+    if let Some(metrics) = metrics {
+        metrics.record_request(action, rule, elapsed);
+    }
+}
+
+/// Which requests get a row in `full` telemetry. Every request is counted whatever this says.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Logging {
+    Every,
+    /// A domain under attack: requests that are stopped are logged one in a stride, so a flood
+    /// costs no allocation for each request it loses.
+    Passed,
+    PassedAndThis,
+}
+
+impl Logging {
+    fn of(observation: Option<&Observation>) -> Self {
+        match observation {
+            Some(observation) if observation.is_hot() => {
+                if observation.is_sampled() {
+                    Self::PassedAndThis
+                } else {
+                    Self::Passed
+                }
+            }
+            _ => Self::Every,
+        }
+    }
+}
+
+struct Detail<'a> {
+    probe: Option<&'a mut RequestProbe>,
+    /// Whether to describe this request if it is stopped.
+    stopped: bool,
+}
+
+impl Detail<'_> {
+    fn describe(&mut self, req: &Request<ReqBody>, ctx: &RequestContext, stopped: bool) {
+        if let Some(probe) = &mut self.probe
+            && (!stopped || self.stopped)
+        {
+            probe.describe(req, ctx);
+        }
+    }
 }
 
 impl DefaultL7Handler {
+    fn refused_probe(
+        &self,
+        req: &Request<ReqBody>,
+        ctx: &RequestContext,
+        observation: Option<&Observation>,
+    ) -> Option<RequestProbe> {
+        if Logging::of(observation) == Logging::Passed {
+            self.telemetry.begin_counting(ctx)
+        } else {
+            self.telemetry.begin(req, ctx)
+        }
+    }
+
     /// Also returns what decided the request, for telemetry, and where the response came from.
     async fn route(
         &self,
         req: Request<ReqBody>,
         ctx: RequestContext,
         edge: Option<&Arc<EdgeRequest>>,
+        mut detail: Detail<'_>,
     ) -> (Response<RespBody>, Option<WafDecision>, Source) {
-        if let Some((response, ban)) = self.waf.enforce_ban(&req, &ctx) {
-            self.waf.note_violation(&ctx);
-            return (response, Some(ban), Source::Error);
-        }
-
         if let Some(response) = self
             .uptime
             .respond_to_monitor(&req, &ctx, &self.proxy)
             .await
         {
+            detail.describe(&req, &ctx, false);
             let monitor = WafDecision::new(UPTIME_RULE_ID, WafVerdict::Bypass);
             return (response, Some(monitor), Source::Untouched);
         }
 
         // Ahead of the cache as well as the backend, so a cached page cannot outrun a rule.
         let enforcement = self.waf.enforce(&req, &ctx);
+        detail.describe(&req, &ctx, enforcement.response.is_some());
         if let Some(response) = enforcement.response {
             let challenged = enforcement
                 .decision
@@ -472,17 +549,19 @@ pub(crate) async fn dispatch_request(
     }
 
     let config = under_attack.derive(&config_engine.snapshot());
-    let domain_index = find_domain_index(&config, &host);
+    let runtime = shared.runtimes.for_config(&config);
+    let domain_index = runtime.domain_index(&host);
     let client = resolver.resolve(&connection, req.headers(), &config);
 
     if let Some(idx) = domain_index {
-        let ctx = RequestContext::new(connection, config, host, Some(idx)).with_client(client);
+        let ctx =
+            RequestContext::with_runtime(connection, runtime, host, Some(idx)).with_client(client);
         let domain_cfg = &ctx.config().domains[idx];
 
         if let Some(rejection_status) = validate_transport_and_protocol_policy(
             &req,
             ctx.connection(),
-            ctx.config(),
+            ctx.runtime(),
             idx,
             ctx.host(),
         ) {
@@ -549,7 +628,7 @@ pub(crate) async fn dispatch_request(
             );
         }
 
-        let ctx = RequestContext::new(connection, config, host, None).with_client(client);
+        let ctx = RequestContext::with_runtime(connection, runtime, host, None).with_client(client);
         handler.handle(req, ctx).await
     }
 }
@@ -597,11 +676,11 @@ fn try_handle_acme_challenge(
 fn validate_transport_and_protocol_policy(
     req: &Request<ReqBody>,
     connection: &ConnectionMetadata,
-    config: &DitchConfig,
+    config: &ConfigRuntime,
     domain_idx: usize,
     host: &str,
 ) -> Option<StatusCode> {
-    let domain_cfg = &config.domains[domain_idx];
+    let domain_cfg = &config.config().domains[domain_idx];
     let protocols = &domain_cfg.protocols;
 
     match &connection.security {
@@ -641,14 +720,14 @@ fn validate_transport_and_protocol_policy(
 fn sni_matches_target_domain(
     sni_host: &str,
     request_host: &str,
-    config: &DitchConfig,
+    config: &ConfigRuntime,
     target_domain_idx: usize,
 ) -> bool {
     let canonical_sni = normalize_domain(sni_host);
     if canonical_sni == request_host {
         return true;
     }
-    find_domain_index(config, &canonical_sni) == Some(target_domain_idx)
+    config.domain_index(&canonical_sni) == Some(target_domain_idx)
 }
 
 const fn http_version_allowed(version: Version, protocols: &ProtocolConfig) -> bool {
@@ -658,19 +737,6 @@ const fn http_version_allowed(version: Version, protocols: &ProtocolConfig) -> b
         Version::HTTP_3 => protocols.http3,
         _ => false,
     }
-}
-
-fn find_domain_index(config: &DitchConfig, canonical_host: &str) -> Option<usize> {
-    config
-        .domains
-        .iter()
-        .position(|d| normalize_domain(&d.domain) == canonical_host)
-        .or_else(|| {
-            config.domains.iter().position(|d| {
-                d.domain.trim().starts_with("*.")
-                    && matches_domain_pattern(&d.domain, canonical_host)
-            })
-        })
 }
 
 fn extract_request_host<B>(req: &Request<B>) -> Option<&str> {
@@ -740,6 +806,47 @@ mod tests {
     use crate::server::forwarded::ClientResolver;
     use tempfile::TempDir;
 
+    #[test]
+    fn a_flood_of_refusals_is_counted_in_full_and_logged_one_per_stride() {
+        use crate::config::TelemetryMode;
+        use crate::telemetry::test_support::{connected_telemetry, context_for, drain_requests};
+
+        let mut connected = connected_telemetry(8192);
+        let detector = AttackDetector::default();
+        let handler = DefaultL7Handler::new()
+            .with_telemetry(connected.telemetry.clone())
+            .with_detector(detector.clone());
+        let ctx = context_for(TelemetryMode::Full);
+        let mut config = ctx.config().clone();
+        config.notifications.attack_detection = serde_json::from_value(serde_json::json!({
+            "mode": "fixed", "min_rps": 10, "start_after_secs": 1
+        }))
+        .expect("detection");
+        let refuse = |count: usize| {
+            for _ in 0..count {
+                let req = Request::builder()
+                    .uri("/")
+                    .body(empty_response_body())
+                    .expect("request");
+                let refused = plain_status_response(StatusCode::BAD_REQUEST, "refused\n");
+                drop(handler.refused_early(&req, &ctx, BODY_LIMIT_RULE_ID, refused));
+            }
+        };
+        let mut logged = || drain_requests(&mut connected);
+
+        refuse(50);
+        assert_eq!(logged(), (50, 50));
+
+        detector.tick(&config, 0, None);
+        for second in 1..=3 {
+            refuse(2000);
+            logged();
+            detector.tick(&config, second, None);
+        }
+        refuse(2000);
+        assert_eq!(logged(), (2000, 1000));
+    }
+
     #[tokio::test]
     async fn attaches_exact_port_443_alt_svc_header_only_when_http3_enabled() {
         let tmp = TempDir::new().expect("tempdir");
@@ -806,6 +913,7 @@ mod tests {
             quic_port: 443,
             handshake_timeout: Duration::from_secs(10),
             under_attack: crate::under_attack::UnderAttack::default(),
+            runtimes: Arc::default(),
         };
         let req_h3 = Request::builder()
             .uri("/")

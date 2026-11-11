@@ -11,8 +11,8 @@ pub(crate) use server::{check_metrics_config, has_usable_token};
 use crate::config::WafAction;
 use crate::proxy::ProxyError;
 use dashmap::DashMap;
-use std::sync::LazyLock;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 static METRICS: LazyLock<Metrics> = LazyLock::new(Metrics::default);
@@ -147,7 +147,7 @@ const fn action_cell(action: WafAction) -> usize {
 }
 
 #[derive(Default)]
-struct RuleCacheMetrics {
+pub(crate) struct RuleCacheMetrics {
     hits: AtomicU64,
     misses: AtomicU64,
     stale: AtomicU64,
@@ -166,16 +166,117 @@ pub struct CacheRuleStats {
 }
 
 #[derive(Default)]
-struct DomainMetrics {
+pub(crate) struct DomainMetrics {
     /// By action, then rule ID.
     requests: [DashMap<String, AtomicU64>; ACTIONS.len()],
+    /// Requests no rule decided, which is most of them, kept out of the map.
+    unruled: [AtomicU64; ACTIONS.len()],
     request_duration: Histogram,
     backend_duration: Histogram,
     backend_errors: [AtomicU64; BackendErrorKind::ALL.len()],
     cache_hits: AtomicU64,
     cache_misses: AtomicU64,
-    cache_rules: DashMap<String, RuleCacheMetrics>,
+    cache_rules: DashMap<String, Arc<RuleCacheMetrics>>,
     header_rules_skipped: AtomicU64,
+}
+
+impl DomainMetrics {
+    pub(crate) fn record_request(
+        &self,
+        action: WafAction,
+        rule: Option<&str>,
+        elapsed: Option<Duration>,
+    ) {
+        let cell = action_cell(action);
+        match rule {
+            None => {
+                self.unruled[cell].fetch_add(1, Ordering::Relaxed);
+            }
+            Some(rule) => {
+                let by_rule = &self.requests[cell];
+                match by_rule.get(rule) {
+                    Some(count) => count.fetch_add(1, Ordering::Relaxed),
+                    None => by_rule
+                        .entry(rule.to_owned())
+                        .or_default()
+                        .fetch_add(1, Ordering::Relaxed),
+                };
+            }
+        }
+        if let Some(elapsed) = elapsed {
+            self.request_duration.observe(elapsed);
+        }
+    }
+
+    pub(crate) fn observe_backend(&self, elapsed: Duration) {
+        self.backend_duration.observe(elapsed);
+    }
+
+    pub(crate) fn backend_error(&self, kind: BackendErrorKind) {
+        let cell = BackendErrorKind::ALL
+            .iter()
+            .position(|known| *known == kind)
+            .unwrap_or_default();
+        self.backend_errors[cell].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn header_rules_skipped(&self, rules: u64) {
+        self.header_rules_skipped
+            .fetch_add(rules, Ordering::Relaxed);
+    }
+
+    fn cache_rule(&self, rule: &str) -> Arc<RuleCacheMetrics> {
+        if let Some(entry) = self.cache_rules.get(rule) {
+            return Arc::clone(&entry);
+        }
+        Arc::clone(&self.cache_rules.entry(rule.to_owned()).or_default())
+    }
+
+    fn requests_by_rule(&self, cell: usize) -> Vec<(String, u64)> {
+        let mut rules: Vec<_> = self.requests[cell]
+            .iter()
+            .map(|entry| (entry.key().clone(), entry.value().load(Ordering::Relaxed)))
+            .collect();
+        let unruled = self.unruled[cell].load(Ordering::Relaxed);
+        if unruled > 0 {
+            match rules.iter_mut().find(|(rule, _)| rule == NO_RULE) {
+                Some((_, count)) => *count += unruled,
+                None => rules.push((NO_RULE.to_owned(), unruled)),
+            }
+        }
+        rules.sort_unstable();
+        rules
+    }
+}
+
+/// One cache rule's counters with its domain's, so a cached answer is counted without a lookup.
+pub(crate) struct CacheSeries {
+    domain: Arc<DomainMetrics>,
+    rule: Arc<RuleCacheMetrics>,
+}
+
+impl CacheSeries {
+    pub(crate) fn record(&self, hit: bool, stale: bool, bytes_served: u64) {
+        let (domain, rule) = if hit {
+            (&self.domain.cache_hits, &self.rule.hits)
+        } else {
+            (&self.domain.cache_misses, &self.rule.misses)
+        };
+        domain.fetch_add(1, Ordering::Relaxed);
+        rule.fetch_add(1, Ordering::Relaxed);
+        if stale {
+            self.rule.stale.fetch_add(1, Ordering::Relaxed);
+        }
+        if bytes_served > 0 {
+            self.rule
+                .bytes_served
+                .fetch_add(bytes_served, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn collapsed(&self) {
+        self.rule.collapsed.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -187,7 +288,7 @@ struct AcmeAttempt {
 #[derive(Default)]
 pub struct Metrics {
     /// Keyed by the configured name, never the `Host` header, so a wildcard domain stays one series.
-    domains: DashMap<String, DomainMetrics>,
+    domains: DashMap<String, Arc<DomainMetrics>>,
     connections: [AtomicI64; Protocol::ALL.len()],
     telemetry_dropped: AtomicU64,
     acme: DashMap<String, AcmeAttempt>,
@@ -210,11 +311,20 @@ struct AcmeSchedule {
 }
 
 impl Metrics {
-    fn with_domain(&self, domain: &str, record: impl FnOnce(&DomainMetrics)) {
+    /// A domain's cells, for callers that keep them instead of naming the domain per request.
+    #[must_use]
+    pub(crate) fn domain(&self, domain: &str) -> Arc<DomainMetrics> {
         if let Some(metrics) = self.domains.get(domain) {
-            return record(&metrics);
+            return Arc::clone(&metrics);
         }
-        record(&self.domains.entry(domain.to_owned()).or_default());
+        Arc::clone(&self.domains.entry(domain.to_owned()).or_default())
+    }
+
+    #[must_use]
+    pub(crate) fn cache_series(&self, domain: &str, rule: &str) -> CacheSeries {
+        let domain = self.domain(domain);
+        let rule = domain.cache_rule(rule);
+        CacheSeries { domain, rule }
     }
 
     pub fn record_request(
@@ -224,45 +334,11 @@ impl Metrics {
         rule: Option<&str>,
         elapsed: Option<Duration>,
     ) {
-        self.with_domain(domain, |metrics| {
-            let by_rule = &metrics.requests[action_cell(action)];
-            let rule = rule.unwrap_or(NO_RULE);
-            match by_rule.get(rule) {
-                Some(count) => count.fetch_add(1, Ordering::Relaxed),
-                None => by_rule
-                    .entry(rule.to_owned())
-                    .or_default()
-                    .fetch_add(1, Ordering::Relaxed),
-            };
-            if let Some(elapsed) = elapsed {
-                metrics.request_duration.observe(elapsed);
-            }
-        });
-    }
-
-    pub fn observe_backend(&self, domain: &str, elapsed: Duration) {
-        self.with_domain(domain, |metrics| metrics.backend_duration.observe(elapsed));
+        self.domain(domain).record_request(action, rule, elapsed);
     }
 
     pub fn backend_error(&self, domain: &str, kind: BackendErrorKind) {
-        let cell = BackendErrorKind::ALL
-            .iter()
-            .position(|known| *known == kind)
-            .unwrap_or_default();
-        self.with_domain(domain, |metrics| {
-            metrics.backend_errors[cell].fetch_add(1, Ordering::Relaxed);
-        });
-    }
-
-    pub fn cache_lookup(&self, domain: &str, hit: bool) {
-        self.with_domain(domain, |metrics| {
-            let counter = if hit {
-                &metrics.cache_hits
-            } else {
-                &metrics.cache_misses
-            };
-            counter.fetch_add(1, Ordering::Relaxed);
-        });
+        self.domain(domain).backend_error(kind);
     }
 
     pub fn record_cache(
@@ -273,48 +349,8 @@ impl Metrics {
         stale: bool,
         bytes_served: u64,
     ) {
-        self.with_domain(domain, |metrics| {
-            if hit {
-                metrics.cache_hits.fetch_add(1, Ordering::Relaxed);
-            } else {
-                metrics.cache_misses.fetch_add(1, Ordering::Relaxed);
-            }
-            let apply = |entry: &RuleCacheMetrics| {
-                if hit {
-                    entry.hits.fetch_add(1, Ordering::Relaxed);
-                } else {
-                    entry.misses.fetch_add(1, Ordering::Relaxed);
-                }
-                if stale {
-                    entry.stale.fetch_add(1, Ordering::Relaxed);
-                }
-                if bytes_served > 0 {
-                    entry
-                        .bytes_served
-                        .fetch_add(bytes_served, Ordering::Relaxed);
-                }
-            };
-            if let Some(entry) = metrics.cache_rules.get(rule) {
-                apply(&entry);
-            } else {
-                apply(&metrics.cache_rules.entry(rule.to_owned()).or_default());
-            }
-        });
-    }
-
-    pub fn record_cache_collapsed(&self, domain: &str, rule: &str) {
-        self.with_domain(domain, |metrics| {
-            if let Some(entry) = metrics.cache_rules.get(rule) {
-                entry.collapsed.fetch_add(1, Ordering::Relaxed);
-            } else {
-                metrics
-                    .cache_rules
-                    .entry(rule.to_owned())
-                    .or_default()
-                    .collapsed
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-        });
+        self.cache_series(domain, rule)
+            .record(hit, stale, bytes_served);
     }
 
     #[must_use]
@@ -343,19 +379,21 @@ impl Metrics {
         let Some(metrics) = self.domains.get(domain) else {
             return 0;
         };
-        metrics
+        let unruled: u64 = if rule == NO_RULE {
+            metrics
+                .unruled
+                .iter()
+                .map(|count| count.load(Ordering::Relaxed))
+                .sum()
+        } else {
+            0
+        };
+        let ruled: u64 = metrics
             .requests
             .iter()
             .filter_map(|by_rule| by_rule.get(rule).map(|c| c.load(Ordering::Relaxed)))
-            .sum()
-    }
-
-    pub fn header_rules_skipped(&self, domain: &str, rules: u64) {
-        self.with_domain(domain, |metrics| {
-            metrics
-                .header_rules_skipped
-                .fetch_add(rules, Ordering::Relaxed);
-        });
+            .sum();
+        ruled + unruled
     }
 
     pub fn telemetry_dropped(&self) {
@@ -478,13 +516,8 @@ impl Metrics {
             "Requests by domain, WAF action and the rule that decided them.",
         );
         for (domain, metrics) in shown() {
-            for (action, by_rule) in ACTIONS.iter().zip(&metrics.requests) {
-                let mut rules: Vec<_> = by_rule
-                    .iter()
-                    .map(|entry| (entry.key().clone(), entry.value().load(Ordering::Relaxed)))
-                    .collect();
-                rules.sort_unstable();
-                for (rule, count) in rules {
+            for (cell, action) in ACTIONS.iter().enumerate() {
+                for (rule, count) in metrics.requests_by_rule(cell) {
                     out.sample(
                         "ditchddos_requests_total",
                         &[
@@ -813,7 +846,7 @@ mod tests {
     fn domains_that_left_the_configuration_are_not_shown() {
         let metrics = leaked();
         metrics.record_request("gone.example", WafAction::Pass, None, None);
-        metrics.cache_lookup("kept.example", true);
+        metrics.record_cache("kept.example", "legacy", true, false, 0);
 
         let text = rendered(metrics, &["kept.example"]);
 
@@ -826,7 +859,9 @@ mod tests {
     #[test]
     fn slow_requests_land_in_the_overflow_bucket_only() {
         let metrics = leaked();
-        metrics.observe_backend("a.example", Duration::from_secs(60));
+        metrics
+            .domain("a.example")
+            .observe_backend(Duration::from_secs(60));
 
         let text = rendered(metrics, &["a.example"]);
 

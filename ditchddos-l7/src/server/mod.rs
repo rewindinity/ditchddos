@@ -6,6 +6,7 @@ mod limits;
 pub mod metadata;
 mod proxy_protocol;
 mod quic;
+pub(crate) mod runtime;
 mod tcp;
 
 use crate::RuntimeContext;
@@ -345,25 +346,17 @@ impl L7ServerBuilder {
         };
 
         let prefer_ipv6 = self.config_engine.load().ipv6.prefer;
-        let http_listener = crate::net::listen(requested_http, prefer_ipv6)
-            .await
-            .map_err(|source| ServerError::BindTcp {
-                addr: requested_http,
-                source,
-            })?;
-        let http_addr = http_listener
-            .local_addr()
-            .map_err(|source| ServerError::BindTcp {
-                addr: requested_http,
-                source,
-            })?;
+        // One accept loop for each worker, so that a connection flood is not met by a single core.
+        let acceptors = tokio::runtime::Handle::current().metrics().num_workers();
+        let (http_listeners, http_addr) = listen_group(requested_http, prefer_ipv6, acceptors)?;
 
         let quic_base = policy_matrix.quic_server_config();
         let quic_cids = self.quic_cids.unwrap_or_else(|| QuicCidKeys::new(None));
-        let (https_listener, https_tcp_addr, quic_endpoint, https_udp_addr) =
+        let (https_listeners, https_tcp_addr, quic_endpoint, https_udp_addr) =
             bind_https_tcp_and_quic_udp(
                 requested_https,
                 prefer_ipv6,
+                acceptors,
                 quic::server_config(quic_base.clone(), &self.config_engine.load()),
                 &quic_cids,
             )
@@ -392,18 +385,19 @@ impl L7ServerBuilder {
             quic_port,
             handshake_timeout: self.handshake_timeout,
             under_attack: under_attack.clone(),
+            runtimes: Arc::default(),
         };
-        let http_task = tokio::spawn(tcp::run_http_tcp_listener(
-            http_listener,
-            shared.clone(),
-            shutdown_rx.clone(),
-        ));
-        let https_task = tokio::spawn(tcp::run_https_tcp_listener(
-            https_listener,
-            policy_matrix,
-            shared.clone(),
-            shutdown_rx.clone(),
-        ));
+        let http_task = spawn_all(http_listeners.into_iter().map(|listener| {
+            tcp::run_http_tcp_listener(listener, shared.clone(), shutdown_rx.clone())
+        }));
+        let https_task = spawn_all(https_listeners.into_iter().map(|listener| {
+            tcp::run_https_tcp_listener(
+                listener,
+                policy_matrix.clone(),
+                shared.clone(),
+                shutdown_rx.clone(),
+            )
+        }));
         let h3_task = tokio::spawn(quic::run_h3_udp_listener(
             quic_endpoint,
             quic_base,
@@ -557,6 +551,32 @@ impl L7Server {
     }
 }
 
+/// Ends when every one of `tasks` has.
+fn spawn_all<F>(tasks: impl Iterator<Item = F>) -> JoinHandle<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let tasks: Vec<_> = tasks.map(tokio::spawn).collect();
+    tokio::spawn(async move {
+        futures_util::future::join_all(tasks).await;
+    })
+}
+
+fn listen_group(
+    addr: SocketAddr,
+    prefer_ipv6: bool,
+    acceptors: usize,
+) -> Result<(Vec<TcpListener>, SocketAddr), ServerError> {
+    let bind_error = |source| ServerError::BindTcp { addr, source };
+    let listeners = crate::net::listen_group(addr, prefer_ipv6, acceptors).map_err(bind_error)?;
+    let local = listeners
+        .first()
+        .ok_or_else(|| std::io::Error::other("no listener was opened"))
+        .and_then(TcpListener::local_addr)
+        .map_err(bind_error)?;
+    Ok((listeners, local))
+}
+
 fn parse_bind_addr(raw: &str) -> Result<SocketAddr, ServerError> {
     raw.parse::<SocketAddr>()
         .map_err(|source| ServerError::InvalidBindAddress {
@@ -587,24 +607,14 @@ fn quic_endpoint(
 async fn bind_https_tcp_and_quic_udp(
     requested_https: SocketAddr,
     prefer_ipv6: bool,
+    acceptors: usize,
     quic_cfg: quinn::ServerConfig,
     quic_cids: &QuicCidKeys,
-) -> Result<(TcpListener, SocketAddr, quinn::Endpoint, SocketAddr), ServerError> {
+) -> Result<(Vec<TcpListener>, SocketAddr, quinn::Endpoint, SocketAddr), ServerError> {
     let mut attempts_remaining: usize = if requested_https.port() == 0 { 8 } else { 1 };
 
     loop {
-        let tcp_listener = crate::net::listen(requested_https, prefer_ipv6)
-            .await
-            .map_err(|source| ServerError::BindTcp {
-                addr: requested_https,
-                source,
-            })?;
-        let tcp_addr = tcp_listener
-            .local_addr()
-            .map_err(|source| ServerError::BindTcp {
-                addr: requested_https,
-                source,
-            })?;
+        let (tcp_listener, tcp_addr) = listen_group(requested_https, prefer_ipv6, acceptors)?;
 
         match quic_endpoint(quic_cfg.clone(), tcp_addr, quic_cids) {
             Ok(endpoint) => {

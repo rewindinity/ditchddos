@@ -328,6 +328,8 @@ impl UpstreamHealth {
     }
 }
 
+pub(crate) type UpstreamSlot = crate::server::runtime::Slot<Upstreams, Arc<Group>>;
+
 /// Groups are rebuilt, with fresh health, whenever their domain's proxy settings change.
 #[derive(Default)]
 pub(crate) struct Upstreams {

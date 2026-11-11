@@ -159,7 +159,7 @@ has a default, so a file needs only what differs; the panel edits all of it. A n
 | `cluster`          | `api_key`, `worker_nodes` (panel), `api_bind` (worker), `tls` with `cert_path`, `key_path`, `ca_path` for mTLS.            |
 | `acme`             | `auto_renew` (on) and `renew_before_days` (7), which a domain may override.                                                |
 | `xdp`              | `bpf_pin_dir`, `preset_*` switches, `.cidr` sets to mirror into the tries, `limits` and the node's `node_limits`.          |
-| `telemetry`        | `mode` (`off`, `overall`, `full`), `postgres_url`, retention.                                                              |
+| `telemetry`        | `mode` (`off`, `overall`, `full`), `postgres_url`, retention. While a domain is under attack, `full` logs a sample of the refused requests; the counters stay exact. |
 | `metrics`          | `enabled` (on), `bind` (`127.0.0.1:9100`), `bearer_token`, `tls`.                                                          |
 | `logging`          | `format`: `text` or `json`.                                                                                                |
 | `notifications`    | `discord`, `ntfy` and `email` channels and their `language` (kept on the panel node), and the attack detection thresholds every WAF node uses. |

@@ -102,7 +102,16 @@ impl Telemetry {
     /// `None` when the request needs no telemetry, which is the whole cost of `off`.
     #[must_use]
     pub fn begin(&self, req: &Request<ReqBody>, ctx: &RequestContext) -> Option<RequestProbe> {
-        RequestProbe::begin(self, req, ctx)
+        let mut probe = RequestProbe::begin(self, ctx)?;
+        probe.describe(req, ctx);
+        Some(probe)
+    }
+
+    /// As [`Self::begin`], but in `full` mode the request is only counted until
+    /// [`RequestProbe::describe`] is called, so one that gets no log row allocates nothing for it.
+    #[must_use]
+    pub fn begin_counting(&self, ctx: &RequestContext) -> Option<RequestProbe> {
+        RequestProbe::begin(self, ctx)
     }
 
     fn send(&self, event: TelemetryEvent) {
@@ -298,6 +307,18 @@ pub(crate) mod test_support {
         let (sender, events) = mpsc::channel(capacity);
         telemetry.shared.sender.store(Some(Arc::new(sender)));
         Connected { telemetry, events }
+    }
+
+    /// How many request events are queued, and how many of them carry their detail.
+    pub(crate) fn drain_requests(connected: &mut Connected) -> (usize, usize) {
+        let (mut all, mut detailed) = (0, 0);
+        while let Ok(event) = connected.events.try_recv() {
+            if let TelemetryEvent::Request(event) = event {
+                all += 1;
+                detailed += usize::from(event.detail.is_some());
+            }
+        }
+        (all, detailed)
     }
 
     fn config_with_domain(name: &str, mode: TelemetryMode) -> Arc<DitchConfig> {

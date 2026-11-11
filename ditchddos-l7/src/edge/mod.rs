@@ -132,10 +132,30 @@ impl Edge {
         req: &Request<ReqBody>,
         ctx: &RequestContext,
     ) -> Option<Arc<EdgeRequest>> {
+        self.begin_if(req, ctx, |domain| !domain.is_inert())
+    }
+
+    /// For a request already refused: `None` as well when nothing here would touch an error.
+    pub(crate) fn begin_refused(
+        &self,
+        req: &Request<ReqBody>,
+        ctx: &RequestContext,
+    ) -> Option<Arc<EdgeRequest>> {
+        self.begin_if(req, ctx, |domain| {
+            domain.cors.is_some() || (domain.headers.apply_to_errors && !domain.headers.is_empty())
+        })
+    }
+
+    fn begin_if(
+        &self,
+        req: &Request<ReqBody>,
+        ctx: &RequestContext,
+        wanted: impl FnOnce(&DomainEdge) -> bool,
+    ) -> Option<Arc<EdgeRequest>> {
         let domain = self
             .compiled(ctx.config_arc())
             .domain(ctx.domain_index()?)?;
-        if domain.is_inert() {
+        if !wanted(&domain) {
             return None;
         }
 
@@ -344,7 +364,9 @@ impl EdgeRequest {
                 &self.vars(ray_id),
             );
             if skipped > 0 {
-                metrics().header_rules_skipped(&self.domain.name, skipped);
+                metrics()
+                    .domain(&self.domain.name)
+                    .header_rules_skipped(skipped);
             }
         }
 
@@ -378,7 +400,9 @@ pub(crate) fn rewrite_request(parts: &mut http::request::Parts) {
             .headers
             .apply_request(&mut parts.headers, &edge.matched(), &edge.vars(None));
     if skipped > 0 {
-        metrics().header_rules_skipped(&edge.domain.name, skipped);
+        metrics()
+            .domain(&edge.domain.name)
+            .header_rules_skipped(skipped);
     }
 }
 

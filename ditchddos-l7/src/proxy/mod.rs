@@ -5,7 +5,7 @@ pub mod websocket;
 
 use crate::config::{DomainLimits, DomainMode, ProxyConfig};
 use crate::error_pages::{RayId, mark_rejected};
-use crate::metrics::{BackendErrorKind, metrics};
+use crate::metrics::{BackendErrorKind, DomainMetrics};
 use crate::server::handler::{
     ReqBody, RequestHandler, RespBody, empty_response_body, guard_body, plain_status_response,
 };
@@ -42,6 +42,7 @@ pub use pool::{
     UpstreamOrigin as BackendOrigin, UpstreamPool as BackendPool, UpstreamScheme as BackendScheme,
     UpstreamTls as BackendTls,
 };
+pub(crate) use upstream::UpstreamSlot;
 use upstream::Upstreams;
 pub use upstream::{BackendState, DomainUpstreams, UpstreamHealth, validate_upstream};
 pub use websocket::{
@@ -209,9 +210,10 @@ impl ReverseProxy {
     }
 
     pub async fn forward(&self, req: Request<ReqBody>, ctx: RequestContext) -> Response<RespBody> {
-        let Some(domain_cfg) = ctx.domain() else {
+        let Some((domain_cfg, runtime)) = ctx.domain().zip(ctx.domain_runtime()) else {
             return plain_status_response(StatusCode::NOT_FOUND, "Domain not configured\n");
         };
+        let stats = runtime.metrics(domain_cfg);
 
         let proxy_cfg = match &domain_cfg.mode {
             DomainMode::Proxy(proxy_cfg) => proxy_cfg,
@@ -223,15 +225,23 @@ impl ReverseProxy {
         };
 
         let domain = domain_cfg.domain.as_str();
-        let group = match self.upstreams.group(domain, proxy_cfg) {
-            Ok(group) => group,
-            Err(err) => return backend_failed(domain, &err),
+        let built;
+        let group = match runtime.upstreams.get(&self.upstreams) {
+            Some(group) => group,
+            None => {
+                built = match self.upstreams.group(domain, proxy_cfg) {
+                    Ok(group) => group,
+                    Err(err) => return backend_failed(stats, &err),
+                };
+                runtime.upstreams.set(&self.upstreams, Arc::clone(&built));
+                &built
+            }
         };
         self.upstreams
-            .check_health(&group, &self.pool, ctx.host(), &domain_cfg.limits);
+            .check_health(group, &self.pool, ctx.host(), &domain_cfg.limits);
         let client_ip = ctx.client_ip();
         let Some(first) = group.pick(client_ip, None) else {
-            metrics().backend_error(domain, BackendErrorKind::Unavailable);
+            stats.backend_error(BackendErrorKind::Unavailable);
             return bad_gateway_response();
         };
 
@@ -320,7 +330,7 @@ impl ReverseProxy {
             let target = &group.member(member).target;
             parts.uri = match target.build_origin_form_uri(&client_uri) {
                 Ok(uri) => uri,
-                Err(err) => return backend_failed(domain, &err),
+                Err(err) => return backend_failed(stats, &err),
             };
             match self
                 .pool
@@ -330,7 +340,7 @@ impl ReverseProxy {
                 Ok(pair) => break pair,
                 Err(err) => {
                     group.report(member, false);
-                    metrics().backend_error(domain, BackendErrorKind::of(&err));
+                    stats.backend_error(BackendErrorKind::of(&err));
                     if may_fail_over
                         && !failed_over
                         && let Some(next) = group.pick(client_ip, Some(member))
@@ -399,13 +409,13 @@ impl ReverseProxy {
             }
             Err(SendOutcomeError::Proxy(err)) => {
                 group.report(member, false);
-                return backend_failed(domain, &err);
+                return backend_failed(stats, &err);
             }
         };
-        metrics().observe_backend(domain, started.elapsed());
+        stats.observe_backend(started.elapsed());
         let healthy = !upstream_resp.status().is_server_error();
         if !healthy {
-            metrics().backend_error(domain, BackendErrorKind::ServerError);
+            stats.backend_error(BackendErrorKind::ServerError);
         }
         group.report(member, healthy);
 
@@ -749,8 +759,8 @@ fn bad_gateway_response() -> Response<RespBody> {
     )
 }
 
-fn backend_failed(domain: &str, err: &ProxyError) -> Response<RespBody> {
-    metrics().backend_error(domain, BackendErrorKind::of(err));
+fn backend_failed(stats: &DomainMetrics, err: &ProxyError) -> Response<RespBody> {
+    stats.backend_error(BackendErrorKind::of(err));
     map_proxy_error_response(err)
 }
 

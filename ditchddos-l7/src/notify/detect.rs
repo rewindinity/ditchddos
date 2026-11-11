@@ -202,7 +202,7 @@ impl Hitters {
 }
 
 #[derive(Default)]
-struct DomainCounters {
+pub(crate) struct DomainCounters {
     requests: AtomicU64,
     blocked: AtomicU64,
     challenged: AtomicU64,
@@ -226,6 +226,8 @@ impl DomainCounters {
     }
 }
 
+pub(crate) type DetectorSlot = crate::server::runtime::Slot<Inner, Arc<DomainCounters>>;
+
 struct Sample {
     weight: u64,
     ip: IpAddr,
@@ -239,8 +241,23 @@ struct Sample {
 pub struct Observation {
     counters: Arc<DomainCounters>,
     sample: Option<Sample>,
+    hot: bool,
     trusted_proxy: bool,
     finished: bool,
+}
+
+impl Observation {
+    /// Whether the domain is above its attack threshold.
+    #[must_use]
+    pub const fn is_hot(&self) -> bool {
+        self.hot
+    }
+
+    /// Whether this request stands for its share of a flood. Always true while the domain is calm.
+    #[must_use]
+    pub const fn is_sampled(&self) -> bool {
+        !self.hot || self.sample.is_some()
+    }
 }
 
 impl Drop for Observation {
@@ -346,7 +363,7 @@ struct TickState {
     sequence: u64,
 }
 
-struct Inner {
+pub(crate) struct Inner {
     domains: DashMap<String, Arc<DomainCounters>>,
     ip_sets: Option<IpSetManager>,
     state: Mutex<TickState>,
@@ -435,8 +452,17 @@ impl AttackDetector {
     /// entry.
     #[must_use]
     pub fn begin(&self, req: &Request<ReqBody>, ctx: &RequestContext) -> Option<Observation> {
-        let counters = self.counters(&ctx.domain()?.domain);
-        let sample = counters.hot.load(Ordering::Relaxed).then(|| {
+        let slot = &ctx.domain_runtime()?.detector;
+        let counters = match slot.get(&self.inner) {
+            Some(counters) => Arc::clone(counters),
+            None => {
+                let counters = self.counters(&ctx.domain()?.domain);
+                slot.set(&self.inner, Arc::clone(&counters));
+                counters
+            }
+        };
+        let hot = counters.hot.load(Ordering::Relaxed);
+        let sample = hot.then(|| {
             let stride = counters.stride.load(Ordering::Relaxed).max(1);
             let seen = counters.seen.fetch_add(1, Ordering::Relaxed);
             seen.is_multiple_of(stride).then(|| Sample {
@@ -452,6 +478,7 @@ impl AttackDetector {
         Some(Observation {
             counters,
             sample: sample.flatten(),
+            hot,
             trusted_proxy: ctx.client().is_trusted_proxy,
             finished: false,
         })
@@ -1172,6 +1199,48 @@ mod tests {
         let open = detector.incidents(3);
         let sampled = open[0].top.ips[0].count;
         assert!((19_000..=21_000).contains(&sampled), "{sampled}");
+    }
+
+    #[test]
+    fn a_calm_domain_samples_every_request_and_a_flood_one_per_stride() {
+        let config = config(json!({ "mode": "fixed", "min_rps": 10, "start_after_secs": 1 }));
+        let detector = AttackDetector::default();
+        let ctx = context(&config, "203.0.113.9:1");
+
+        let calm = detector.begin(&request("/"), &ctx).expect("domain");
+        assert!(!calm.is_hot() && calm.is_sampled());
+        detector.finish(calm, None);
+
+        detector.tick(&config, 0, None);
+        for second in 1..=3 {
+            send(&detector, &config, 20_000, "203.0.113.9:1", None);
+            detector.tick(&config, second, None);
+        }
+        let sampled = (0..2_000)
+            .filter(|_| {
+                let observation = detector.begin(&request("/"), &ctx).expect("domain");
+                assert!(observation.is_hot());
+                let sampled = observation.is_sampled();
+                detector.finish(observation, None);
+                sampled
+            })
+            .count();
+        assert_eq!(sampled, 100);
+    }
+
+    #[test]
+    fn a_context_keeps_its_counters_for_the_detector_that_filled_it() {
+        let config = config(json!({}));
+        let (first, second) = (AttackDetector::default(), AttackDetector::default());
+        let ctx = context(&config, "203.0.113.9:1");
+
+        for detector in [&first, &first, &second] {
+            let observation = detector.begin(&request("/"), &ctx).expect("domain");
+            detector.finish(observation, None);
+        }
+
+        let requests = |detector: &AttackDetector| detector.counters("a.example").read().requests;
+        assert_eq!((requests(&first), requests(&second)), (2, 1));
     }
 
     #[test]

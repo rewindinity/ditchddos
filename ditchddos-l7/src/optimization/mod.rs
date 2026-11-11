@@ -3,7 +3,6 @@ mod disk;
 pub mod gzip;
 
 use crate::config::{CacheAction, CacheRule, DomainConfig, DomainMode, normalize_domain};
-use crate::metrics::metrics;
 use crate::proxy::{ReverseProxy, strip_hop_by_hop_headers};
 use crate::server::handler::{
     ReqBody, RespBody, empty_response_body, full_response_body, plain_status_response,
@@ -12,9 +11,10 @@ use crate::server::metadata::RequestContext;
 use crate::static_host::StaticFileServer;
 use bytes::{Bytes, BytesMut};
 use cache::{
-    ByteRangeSpec, CollapseOutcome, CollapseRole, RevalidationGuard, client_conditional_matches,
-    compute_store_ttl, evaluate_rule_policy, extract_and_strip_cache_tags, match_cache_rule,
-    parse_byte_range, should_bypass_on_cookies, strip_unkeyed_poison_headers,
+    ByteRangeSpec, CollapseOutcome, CollapseRole, CompiledCacheRule, RevalidationGuard,
+    client_conditional_matches, compute_store_ttl, evaluate_rule_policy,
+    extract_and_strip_cache_tags, match_cache_rule, parse_byte_range, should_bypass_on_cookies,
+    strip_unkeyed_poison_headers,
 };
 use gzip::{
     ReplayResponseBody, apply_gzip_response_headers, compress_bytes_gzip,
@@ -34,9 +34,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub use cache::{
-    CACHE_TAG, CacheEntryInfo, CacheKey, CacheListing, CacheTestRequest, CacheTestResult, CacheVariant, CachedResponse,
-    DEFAULT_GLOBAL_CACHE_MAX_BYTES, MAX_CACHE_LISTING, PurgeRequest, ResponseCache, X_CACHE,
-    evaluate_request_for_test, path_matches_extensions,
+    CACHE_TAG, CacheEntryInfo, CacheKey, CacheListing, CacheRules, CacheTestRequest,
+    CacheTestResult, CacheVariant, CachedResponse, DEFAULT_GLOBAL_CACHE_MAX_BYTES,
+    MAX_CACHE_LISTING, PurgeRequest, ResponseCache, X_CACHE, evaluate_request_for_test,
+    path_matches_extensions,
 };
 pub use gzip::{client_accepts_gzip, is_compressible_content_type};
 
@@ -61,22 +62,17 @@ pub(crate) async fn execute_optimized_request(
     let client_wants_gzip = opt.gzip_enabled && client_accepts_gzip(req.headers());
     let is_range = req.headers().contains_key(RANGE);
 
-    let uri_path = req.uri().path().to_string();
-    let raw_query = req.uri().query().map(str::to_owned);
-    let host = ctx.host().to_string();
+    let uri_path = req.uri().path();
+    let raw_query = req.uri().query();
+    let host = ctx.host();
 
-    let matched_rule = if global_max_bytes > 0 {
-        match_cache_rule(
-            domain_cfg,
-            &method,
-            &uri_path,
-            raw_query.as_deref(),
-            &host,
-            req.headers(),
-        )
-    } else {
-        None
-    };
+    let matched_rule = ctx
+        .cache_rules()
+        .filter(|_| global_max_bytes > 0)
+        .and_then(|rules| {
+            match_cache_rule(rules, &method, uri_path, raw_query, host, req.headers())
+        })
+        .cloned();
 
     let Some(rule) = matched_rule else {
         let mut resp = forward_to_origin(req, ctx, domain_cfg, proxy, static_host).await;
@@ -111,9 +107,9 @@ pub(crate) async fn execute_optimized_request(
     let domain = normalize_domain(&domain_cfg.domain).into_owned();
     let id_key = CacheKey::build(
         &domain,
-        &host,
-        &uri_path,
-        raw_query.as_deref(),
+        host,
+        uri_path,
+        raw_query,
         req.headers(),
         &rule.key,
         CacheVariant::Identity,
@@ -139,7 +135,7 @@ pub(crate) async fn execute_optimized_request(
             LookupOutcome::Fresh(hit) => {
                 let resp = build_cached_response(&hit, &method, req.headers(), "HIT", now);
                 let served_bytes = response_body_len(&resp, &method, &hit);
-                metrics().record_cache(&domain_cfg.domain, &rule.id, true, false, served_bytes);
+                rule.record(true, false, served_bytes);
                 return resp;
             }
             LookupOutcome::Expired(stale) => {
@@ -165,7 +161,7 @@ pub(crate) async fn execute_optimized_request(
                     };
                     let resp = build_cached_response(&stale, &method, req.headers(), status, now);
                     let served_bytes = response_body_len(&resp, &method, &stale);
-                    metrics().record_cache(&domain_cfg.domain, &rule.id, true, true, served_bytes);
+                    rule.record(true, true, served_bytes);
                     return resp;
                 }
                 expired_entry = Some(stale);
@@ -185,7 +181,7 @@ pub(crate) async fn execute_optimized_request(
                 collapse_leader = Some(leader);
             }
             CollapseRole::Follower(mut rx) => {
-                metrics().record_cache_collapsed(&domain_cfg.domain, &rule.id);
+                rule.record_collapsed();
                 let wait = Duration::from_millis(opt.cache.collapse_wait_ms);
                 let outcome = tokio::time::timeout(wait, async move {
                     loop {
@@ -213,13 +209,7 @@ pub(crate) async fn execute_optimized_request(
                         let resp =
                             build_cached_response(&chosen, &method, req.headers(), "HIT", now);
                         let served_bytes = response_body_len(&resp, &method, &chosen);
-                        metrics().record_cache(
-                            &domain_cfg.domain,
-                            &rule.id,
-                            true,
-                            false,
-                            served_bytes,
-                        );
+                        rule.record(true, false, served_bytes);
                         return resp;
                     }
                     Some(CollapseOutcome::Stale(stale)) => {
@@ -227,13 +217,7 @@ pub(crate) async fn execute_optimized_request(
                         let resp =
                             build_cached_response(&stale, &method, req.headers(), "STALE", now);
                         let served_bytes = response_body_len(&resp, &method, &stale);
-                        metrics().record_cache(
-                            &domain_cfg.domain,
-                            &rule.id,
-                            true,
-                            true,
-                            served_bytes,
-                        );
+                        rule.record(true, true, served_bytes);
                         return resp;
                     }
                     Some(CollapseOutcome::Release | CollapseOutcome::Pending) | None => {}
@@ -290,7 +274,7 @@ pub(crate) async fn execute_optimized_request(
         let out =
             build_cached_response(&refreshed, &method, &client_req_headers, "REVALIDATED", now);
         let served_bytes = response_body_len(&out, &method, &refreshed);
-        metrics().record_cache(&domain_cfg.domain, &rule.id, true, false, served_bytes);
+        rule.record(true, false, served_bytes);
         return out;
     }
 
@@ -304,7 +288,7 @@ pub(crate) async fn execute_optimized_request(
         }
         let out = build_cached_response(expired, &method, &client_req_headers, "STALE", now);
         let served_bytes = response_body_len(&out, &method, expired);
-        metrics().record_cache(&domain_cfg.domain, &rule.id, true, true, served_bytes);
+        rule.record(true, true, served_bytes);
         return out;
     }
 
@@ -438,7 +422,7 @@ pub(crate) async fn execute_optimized_request(
                     if let Some(leader) = collapse_leader.take() {
                         leader.complete(Arc::clone(&id_entry), gzip_entry_opt);
                     }
-                    metrics().record_cache(&domain_cfg.domain, &rule.id, false, false, 0);
+                    rule.record(false, false, 0);
 
                     if is_range
                         && parts.status == StatusCode::OK
@@ -483,19 +467,13 @@ pub(crate) async fn execute_optimized_request(
                             now,
                         );
                         let served_bytes = response_body_len(&out, &method, expired);
-                        metrics().record_cache(
-                            &domain_cfg.domain,
-                            &rule.id,
-                            true,
-                            true,
-                            served_bytes,
-                        );
+                        rule.record(true, true, served_bytes);
                         return out;
                     }
                     if let Some(leader) = collapse_leader.take() {
                         leader.release();
                     }
-                    metrics().record_cache(&domain_cfg.domain, &rule.id, false, false, 0);
+                    rule.record(false, false, 0);
                     return Response::from_parts(parts, err_body);
                 }
             }
@@ -505,7 +483,7 @@ pub(crate) async fn execute_optimized_request(
     if let Some(leader) = collapse_leader.take() {
         leader.release();
     }
-    metrics().record_cache(&domain_cfg.domain, &rule.id, false, false, 0);
+    rule.record(false, false, 0);
 
     if method == Method::HEAD
         && let Some(policy) =
@@ -830,7 +808,7 @@ struct BackgroundRefresh {
     cache: ResponseCache,
     id_key: CacheKey,
     gzip_key: CacheKey,
-    rule: CacheRule,
+    rule: Arc<CompiledCacheRule>,
     stale: Arc<CachedResponse>,
     global_max_bytes: u64,
     guard: RevalidationGuard,
@@ -923,7 +901,7 @@ fn spawn_background_refresh(task: BackgroundRefresh) {
                     store_ttl,
                     created_at: now,
                     tags,
-                    rule_id: task.rule.id,
+                    rule_id: task.rule.id.clone(),
                 });
                 task.cache.insert(task.id_key, entry, task.global_max_bytes);
             }
