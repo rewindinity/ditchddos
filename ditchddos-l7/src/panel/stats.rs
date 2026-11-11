@@ -45,6 +45,67 @@ pub(super) struct Point {
     pub(super) blocked: f64,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub(super) struct DomainSeries {
+    pub(super) domain: String,
+    pub(super) series: Vec<Point>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub(super) struct AnalyticsPoint {
+    t: u64,
+    allowed: i64,
+    blocked: i64,
+    challenged: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(super) struct DomainTotals {
+    domain: String,
+    total: i64,
+    blocked: i64,
+    challenged: i64,
+    bytes: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(super) struct TopEntry {
+    key: String,
+    count: i64,
+    /// Requests the WAF did not pass.
+    stopped: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(super) struct Analytics {
+    bucket_secs: u64,
+    series: Vec<AnalyticsPoint>,
+    domains: Vec<DomainTotals>,
+    top: std::collections::BTreeMap<&'static str, Vec<TopEntry>>,
+}
+
+const TOP_COLUMNS: [(&str, &str); 7] = [
+    ("countries", "country_code"),
+    ("asns", "asn"),
+    ("clients", "host(client_ip)"),
+    ("paths", "url_path"),
+    ("rules", "matched_rule_id"),
+    ("statuses", "status_code"),
+    ("actions", "action_taken"),
+];
+
+/// About 100 to 300 points whatever the window, on steps a person reads easily.
+pub(super) fn analytics_bucket(hours: u32) -> i32 {
+    match hours {
+        0..=1 => 60,
+        2..=6 => 120,
+        7..=24 => 600,
+        25..=72 => 1800,
+        73..=336 => 3600,
+        _ => 6 * 3600,
+    }
+}
+
 #[derive(Debug, Default)]
 pub(super) struct LogFilter {
     pub(super) domain: Option<String>,
@@ -156,7 +217,11 @@ impl Stats {
         }
     }
 
-    pub(super) async fn overview(&self, hours: u32) -> Result<(Summary, Vec<Point>), StatsError> {
+    pub(super) async fn overview(
+        &self,
+        hours: u32,
+        domain: Option<&str>,
+    ) -> Result<(Summary, Vec<Point>), StatsError> {
         let hours = i32::try_from(hours).unwrap_or(i32::MAX);
         let client = self.take_client().await?;
         let queries = async {
@@ -169,8 +234,9 @@ impl Stats {
                             coalesce(sum(challenge_count), 0)::BIGINT,
                             coalesce(sum(bytes_transferred), 0)::BIGINT
                      FROM stats_overall
-                     WHERE window_end >= now() - make_interval(hours => $1)",
-                    &[&hours],
+                     WHERE window_end >= now() - make_interval(hours => $1)
+                       AND ($2::TEXT IS NULL OR domain = $2)",
+                    &[&hours, &domain],
                 )
                 .await?;
             let bucket_secs = BUCKET_SECS as i32;
@@ -182,8 +248,9 @@ impl Stats {
                             sum(drop_count + fulldrop_count + challenge_count)::BIGINT
                      FROM stats_overall
                      WHERE window_end >= now() - make_interval(secs => $2)
+                       AND ($3::TEXT IS NULL OR domain = $3)
                      GROUP BY 1",
-                    &[&bucket_secs, &span_secs],
+                    &[&bucket_secs, &span_secs, &domain],
                 )
                 .await?;
             Ok::<_, tokio_postgres::Error>((totals, buckets))
@@ -210,6 +277,148 @@ impl Stats {
             })
             .collect();
         Ok((summary, fill_series(&rows, unix_secs(SystemTime::now()))))
+    }
+
+    /// The live window of every domain at once, for the small charts beside each one.
+    pub(super) async fn domain_series(&self) -> Result<Vec<DomainSeries>, StatsError> {
+        let client = self.take_client().await?;
+        let bucket_secs = BUCKET_SECS as i32;
+        let span_secs = (LIVE_WINDOW_SECS + BUCKET_SECS) as f64;
+        let params: [&(dyn tokio_postgres::types::ToSql + Sync); 2] = [&bucket_secs, &span_secs];
+        let query = client.query(
+            "SELECT domain,
+                    (floor(extract(epoch FROM window_end) / $1::INT) * $1::INT)::BIGINT,
+                    sum(pass_count)::BIGINT,
+                    sum(drop_count + fulldrop_count + challenge_count)::BIGINT
+             FROM stats_overall
+             WHERE window_end >= now() - make_interval(secs => $2)
+             GROUP BY 1, 2",
+            &params,
+        );
+        let rows = tokio::time::timeout(QUERY_TIMEOUT, query)
+            .await
+            .map_err(|_| StatsError::Timeout)??;
+        self.keep_client(client).await;
+
+        let mut by_domain: std::collections::BTreeMap<String, Vec<(u64, i64, i64)>> =
+            std::collections::BTreeMap::new();
+        for row in &rows {
+            let bucket: i64 = row.get(1);
+            by_domain.entry(row.get(0)).or_default().push((
+                u64::try_from(bucket).unwrap_or(0),
+                row.get(2),
+                row.get(3),
+            ));
+        }
+        let now = unix_secs(SystemTime::now());
+        Ok(by_domain
+            .into_iter()
+            .map(|(domain, rows)| DomainSeries {
+                domain,
+                series: fill_series(&rows, now),
+            })
+            .collect())
+    }
+
+    /// Deeper than the overview: a coarser series over the whole window, totals per domain, and
+    /// what the request logs say about who was stopped, which only `full` telemetry records.
+    pub(super) async fn analytics(
+        &self,
+        hours: u32,
+        domain: Option<&str>,
+    ) -> Result<Analytics, StatsError> {
+        let bucket_secs = analytics_bucket(hours);
+        let hours = i32::try_from(hours).unwrap_or(i32::MAX);
+        let client = self.take_client().await?;
+        let queries = async {
+            let series = client
+                .query(
+                    "SELECT (floor(extract(epoch FROM window_end) / $1::INT) * $1::INT)::BIGINT,
+                            sum(pass_count)::BIGINT,
+                            sum(drop_count + fulldrop_count)::BIGINT,
+                            sum(challenge_count)::BIGINT
+                     FROM stats_overall
+                     WHERE window_end >= now() - make_interval(hours => $2)
+                       AND ($3::TEXT IS NULL OR domain = $3)
+                     GROUP BY 1 ORDER BY 1",
+                    &[&bucket_secs, &hours, &domain],
+                )
+                .await?;
+            let domains = client
+                .query(
+                    "SELECT domain,
+                            sum(total_requests)::BIGINT,
+                            sum(drop_count + fulldrop_count)::BIGINT,
+                            sum(challenge_count)::BIGINT,
+                            sum(bytes_transferred)::BIGINT
+                     FROM stats_overall
+                     WHERE window_end >= now() - make_interval(hours => $1)
+                       AND ($2::TEXT IS NULL OR domain = $2)
+                     GROUP BY 1 ORDER BY 3 DESC, 2 DESC LIMIT 20",
+                    &[&hours, &domain],
+                )
+                .await?;
+            let mut top = Vec::with_capacity(TOP_COLUMNS.len());
+            for (name, column) in TOP_COLUMNS {
+                // The column comes from the fixed list above and never from the request.
+                let sql = format!(
+                    r#"SELECT {column}::TEXT, count(*)::BIGINT,
+                              count(*) FILTER (WHERE action_taken <> 'pass')::BIGINT
+                       FROM stats_full_logs
+                       WHERE "timestamp" >= now() - make_interval(hours => $1)
+                         AND ($2::TEXT IS NULL OR domain = $2)
+                         AND {column} IS NOT NULL
+                       GROUP BY 1 ORDER BY 3 DESC, 2 DESC LIMIT 10"#
+                );
+                let rows = client.query(&sql, &[&hours, &domain]).await?;
+                top.push((name, rows));
+            }
+            Ok::<_, tokio_postgres::Error>((series, domains, top))
+        };
+        let (series, domains, top) = tokio::time::timeout(QUERY_TIMEOUT * 2, queries)
+            .await
+            .map_err(|_| StatsError::Timeout)??;
+        self.keep_client(client).await;
+
+        Ok(Analytics {
+            bucket_secs: u64::try_from(bucket_secs).unwrap_or(0),
+            series: series
+                .iter()
+                .map(|row| {
+                    let bucket: i64 = row.get(0);
+                    AnalyticsPoint {
+                        t: u64::try_from(bucket).unwrap_or(0),
+                        allowed: row.get(1),
+                        blocked: row.get(2),
+                        challenged: row.get(3),
+                    }
+                })
+                .collect(),
+            domains: domains
+                .iter()
+                .map(|row| DomainTotals {
+                    domain: row.get(0),
+                    total: row.get(1),
+                    blocked: row.get(2),
+                    challenged: row.get(3),
+                    bytes: row.get(4),
+                })
+                .collect(),
+            top: top
+                .into_iter()
+                .map(|(name, rows)| {
+                    let entries = rows
+                        .iter()
+                        .map(|row| TopEntry {
+                            key: row.get(0),
+                            count: row.get(1),
+                            stopped: row.get(2),
+                        })
+                        .collect();
+                    (name, entries)
+                })
+                .collect(),
+        })
     }
 
     pub(super) async fn logs(&self, filter: &LogFilter) -> Result<Vec<LogRow>, StatsError> {

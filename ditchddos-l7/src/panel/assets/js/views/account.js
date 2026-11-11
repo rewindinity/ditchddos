@@ -4,12 +4,17 @@ import { ago, dateTime } from "../format.js";
 import {
   button,
   confirmDialog,
+  copyButton,
+  empty,
   field,
   formDialog,
   header,
+  infoDialog,
   input,
   notice,
+  pill,
   section,
+  select,
   statusDot,
   table,
   toast,
@@ -207,13 +212,88 @@ function sessionsTable(sessions, reload) {
   );
 }
 
+const LIFETIMES = [
+  ["30", "30 days"],
+  ["90", "90 days"],
+  ["365", "1 year"],
+  ["", "Never expires"],
+];
+
+function createToken(reload) {
+  const draft = { name: "", scope: "read", days: "90", password: "" };
+  formDialog({
+    title: "Create an API token",
+    intro: "For scripts and monitoring. Send it as Authorization: Bearer <token>. No token can manage this account or other tokens.",
+    fields: [
+      field("Name", input("", (value) => { draft.name = value; }, { required: true, placeholder: "grafana, deploy script" })),
+      field("Access", select("read", [
+        ["read", "Read only: statistics, logs and settings"],
+        ["write", "Read and change settings"],
+      ], (value) => { draft.scope = value; })),
+      field("Expires", select("90", LIFETIMES, (value) => { draft.days = value; })),
+      field("Your password", input("", (value) => { draft.password = value; }, { type: "password", autocomplete: "current-password", required: true })),
+    ],
+    submit: "Create token",
+    onSubmit: async () => {
+      const created = await api.createApiToken({
+        name: draft.name,
+        scope: draft.scope,
+        expires_in_days: draft.days ? Number(draft.days) : null,
+        password: draft.password,
+      });
+      infoDialog(
+        "Copy the token now",
+        el("p", "It is shown only this once; only a digest of it is kept."),
+        el("p.secret-once", created.token),
+        copyButton(created.token, "Copy token"),
+      );
+      await reload();
+    },
+  });
+}
+
+function tokensTable(tokens, reload) {
+  if (tokens.length === 0) return empty("No API tokens", "Create one to read statistics or change settings from a script.");
+  return table(
+    [
+      { title: "Name", cell: (token) => el("strong", token.name) },
+      { title: "Access", cell: (token) => (token.scope === "write" ? pill("warn", "Read and write") : pill("good", "Read only")) },
+      { title: "Created", cell: (token) => dateTime(token.created) },
+      {
+        title: "Expires",
+        cell: (token) => token.expired
+          ? pill("bad", "Expired")
+          : token.expires ? dateTime(token.expires) : "Never",
+      },
+      { title: "Last used", cell: (token) => (token.last_used ? ago(token.last_used) : el("span.hint", "Not since the panel started")) },
+      {
+        title: "",
+        cell: (token) => button("Revoke", async () => {
+          const sure = await confirmDialog({
+            title: `Revoke ${token.name}?`,
+            body: "Anything using it is refused from now on.",
+            action: "Revoke token",
+          });
+          if (!sure) return;
+          await api.revokeApiToken(token.id);
+          toast(`Revoked ${token.name}`);
+          await reload();
+        }, { name: "bx-x" }),
+      },
+    ],
+    tokens,
+    { rowKey: (token) => token.id },
+  );
+}
+
 export async function render(root) {
   const body = el("div");
   async function reload() {
     let account;
     let sessions;
+    let tokens;
     try {
-      [account, { sessions }] = await Promise.all([api.account(), api.sessions()]);
+      [account, { sessions }, tokens] = await Promise.all([api.account(), api.sessions(), api.apiTokens()]);
     } catch (err) {
       body.replaceChildren(notice("bad", "The account could not be loaded", err.message));
       return;
@@ -250,9 +330,15 @@ export async function render(root) {
           signedOut("Every session is signed out. Sign in again.");
         }, { kind: "danger", name: "bx-log-out" }),
       ),
+      section(
+        "API tokens",
+        "Each token signs requests to /api from outside a browser. Revoke one the moment it may have leaked; a password reset from the console revokes them all.",
+        tokensTable(tokens, reload),
+        button("Create token", async () => createToken(reload), { kind: "primary", name: "bx-key" }),
+      ),
     );
   }
-  root.append(header("Account", null), body);
+  root.append(header("Account", "Your sign-in, two-factor authentication, sessions and API tokens. Theme and accent are under Settings."), body);
   await reload();
   return null;
 }

@@ -1,8 +1,9 @@
+use super::WafConfigError;
 use super::{WafDecision, WafRequest, WafRule, WafVerdict};
-use crate::config::DomainWafConfig;
+use crate::config::{DomainConfig, UserAgentMatch};
 use crate::tls::Ja4Fingerprint;
 use http::header::USER_AGENT;
-use regex::bytes::{Regex, RegexSet, RegexSetBuilder};
+use regex::bytes::{Regex, RegexBuilder, RegexSet, RegexSetBuilder};
 use std::collections::HashSet;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,7 +137,37 @@ fn tls_stack(fingerprint: &str) -> &str {
         .map_or(fingerprint, |(index, _)| &fingerprint[index + 1..])
 }
 
+enum AgentMatcher {
+    /// Lower case.
+    Contains(Vec<u8>),
+    Exact(Vec<u8>),
+    Regex(Regex),
+}
+
+impl AgentMatcher {
+    fn matches(&self, agent: &[u8]) -> bool {
+        match self {
+            Self::Contains(needle) => {
+                needle.is_empty()
+                    || agent
+                        .windows(needle.len())
+                        .any(|window| window.eq_ignore_ascii_case(needle))
+            }
+            Self::Exact(exact) => agent == exact.as_slice(),
+            Self::Regex(regex) => regex.is_match(agent),
+        }
+    }
+}
+
+struct CustomAgentRule {
+    rule_id: String,
+    matcher: AgentMatcher,
+    verdict: WafVerdict,
+}
+
 pub(super) struct AntiBotPolicy {
+    custom: Vec<CustomAgentRule>,
+    unverified_crawler: WafVerdict,
     crawlers: WafVerdict,
     scanners: WafVerdict,
     seo: WafVerdict,
@@ -147,10 +178,46 @@ pub(super) struct AntiBotPolicy {
 }
 
 impl AntiBotPolicy {
-    pub(super) fn compile(waf: &DomainWafConfig, shared_fingerprints: &[String]) -> Self {
+    pub(super) fn compile(
+        domain: &DomainConfig,
+        shared_fingerprints: &[String],
+        errors: &mut Vec<WafConfigError>,
+    ) -> Self {
+        let waf = &domain.waf;
         let verdict = |rule| WafVerdict::from_rule(rule, waf.full_drop_ban_secs);
         let bots = &waf.anti_bot;
+        let mut custom = Vec::with_capacity(bots.custom_user_agents.len());
+        for rule in &bots.custom_user_agents {
+            let matcher = match rule.match_type {
+                UserAgentMatch::Contains => {
+                    AgentMatcher::Contains(rule.pattern.to_ascii_lowercase().into_bytes())
+                }
+                UserAgentMatch::Exact => AgentMatcher::Exact(rule.pattern.clone().into_bytes()),
+                UserAgentMatch::Regex => match RegexBuilder::new(&rule.pattern)
+                    .case_insensitive(true)
+                    .size_limit(1 << 20)
+                    .build()
+                {
+                    Ok(regex) => AgentMatcher::Regex(regex),
+                    Err(source) => {
+                        errors.push(WafConfigError::InvalidRegex {
+                            domain: domain.domain.clone(),
+                            rule_id: format!("ua:{}", rule.id),
+                            source,
+                        });
+                        continue;
+                    }
+                },
+            };
+            custom.push(CustomAgentRule {
+                rule_id: format!("ua:{}", rule.id),
+                matcher,
+                verdict: verdict(rule.action),
+            });
+        }
         Self {
+            custom,
+            unverified_crawler: verdict(bots.unverified_crawler_action),
             crawlers: verdict(bots.crawlers_action),
             scanners: verdict(bots.scanners_action),
             seo: verdict(bots.seo_action),
@@ -220,6 +287,33 @@ impl WafRule for AntiBotFilter {
     fn evaluate(&self, request: &WafRequest<'_>) -> Option<WafDecision> {
         let policy = &request.policy?.anti_bot;
         let agent = request.req.headers().get(USER_AGENT)?.as_bytes();
+
+        if let Some(rule) = policy
+            .custom
+            .iter()
+            .find(|rule| rule.matcher.matches(agent))
+        {
+            return Some(WafDecision::new(rule.rule_id.clone(), rule.verdict));
+        }
+
+        let mut categories = self
+            .agents
+            .matches(agent)
+            .into_iter()
+            .map(|index| self.categories[index]);
+        let claims_crawler = categories.any(|category| category == BotCategory::Crawler);
+        if claims_crawler
+            && policy.unverified_crawler.stops_pipeline()
+            && let Some(sets) = request.ip_sets
+            && sets.bots_known()
+            && !sets.is_verified_bot()
+            && request.settle(policy.unverified_crawler).stops_pipeline()
+        {
+            return Some(WafDecision::new(
+                "bot:unverified-crawler",
+                policy.unverified_crawler,
+            ));
+        }
 
         let strictest = self
             .agents

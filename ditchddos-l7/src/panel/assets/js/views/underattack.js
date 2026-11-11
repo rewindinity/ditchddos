@@ -19,7 +19,7 @@ import {
 } from "../ui.js";
 import { overrideFields } from "./xdplimits.js";
 
-const SWITCHES = [
+export const SWITCHES = [
   ["on:900", "On for 15 min"],
   ["on:3600", "On for 1 hour"],
   ["on:21600", "On for 6 hours"],
@@ -40,14 +40,15 @@ export function announce() {
   window.dispatchEvent(new CustomEvent("under-attack-changed"));
 }
 
-async function applySwitch(domain, choice) {
+export async function applySwitch(domain, choice) {
   const [mode, secs] = choice.split(":");
   const body = secs ? { mode, for_secs: Number(secs) } : { mode };
   const view = domain
     ? await api.switchDomainUnderAttack(domain, body)
     : await api.switchUnderAttack(body);
   announce();
-  toast(`Under Attack mode for ${domain ?? "every domain"}: ${SWITCHES.find(([value]) => value === choice)[1].toLowerCase()}`);
+  const named = SWITCHES.find(([value]) => value === choice)?.[1] ?? choice;
+  toast(`Under Attack mode for ${domain ?? "every domain"}: ${named.toLowerCase()}`);
   return view;
 }
 
@@ -154,7 +155,7 @@ export async function settingsDialog(view, onSaved) {
     fields: [
       ...settingFields(settings),
       el("h3.subhead", "At L3, on nodes where any domain is under attack"),
-      toggle(xdp.synproxy === "on", (on) => { xdp.synproxy = on ? "on" : "off"; }, "Force the SYN proxy on", "Otherwise the SYN proxy follows its own setting under Firewall."),
+      toggle(xdp.synproxy === "on", (on) => { xdp.synproxy = on ? "on" : "off"; }, "Force the SYN proxy on", "Otherwise the SYN proxy follows its own setting under XDP filtering."),
       base
         ? el(
             "details.ua-limits",
@@ -178,7 +179,7 @@ export async function settingsDialog(view, onSaved) {
   });
 }
 
-function historyTable(history) {
+export function historyTable(history) {
   if (!history?.length) return empty("No activations yet", "Turns on and off seen by this panel since it started are listed here.");
   return table(
     [
@@ -217,7 +218,7 @@ export function overviewSection() {
             [
               {
                 title: "Domain",
-                cell: (row) => el("a", { href: `#/domains/${encodeURIComponent(row.domain)}` }, row.domain),
+                cell: (row) => el("a.row-link", { href: `#/d/${encodeURIComponent(row.domain)}/overview` }, row.domain),
               },
               { title: "State", cell: stateLabel },
               { title: "Trigger", mono: true, cell: (row) => row.active?.incident ?? "" },

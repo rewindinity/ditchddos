@@ -1,5 +1,5 @@
 import { clear, el, svg } from "./dom.js";
-import { axisNumber, clock, count, percent, rate } from "./format.js";
+import { axisNumber, clock, count, dateTime, percent, rate } from "./format.js";
 
 export const ACTION_COLORS = {
   pass: "#27A0C4",
@@ -155,7 +155,7 @@ const CHART_HEIGHT = 200;
 const MARGIN = { top: 12, right: 14, bottom: 26, left: 52 };
 
 // One tooltip reads every series at the hovered time, and the arrow keys walk it for keyboard users.
-export function drawLines(container, { times, series, unit }) {
+export function drawLines(container, { times, series, unit, long = false }) {
   clear(container);
   const width = Math.max(container.clientWidth, 280);
   const plotWidth = width - MARGIN.left - MARGIN.right;
@@ -197,7 +197,7 @@ export function drawLines(container, { times, series, unit }) {
       svg(
         "text",
         { class: "axis-text", x: x(index), y: CHART_HEIGHT - 6, "text-anchor": index === 0 ? "start" : "middle" },
-        clock(times[index]).slice(0, 5),
+        long ? dateTime(times[index]).slice(0, 12) : clock(times[index]).slice(0, 5),
       ),
     );
   }
@@ -234,7 +234,7 @@ export function drawLines(container, { times, series, unit }) {
     crosshair.setAttribute("x2", position);
     crosshair.setAttribute("visibility", "visible");
     tooltip.replaceChildren(
-      el("div.chart-tip-time", clock(times[active])),
+      el("div.chart-tip-time", long ? dateTime(times[active]) : clock(times[active])),
       ...series.map((line) =>
         el(
           "div.chart-tip-row",
@@ -312,6 +312,57 @@ export function seriesTable(times, series, unit) {
           ),
         ),
       ),
+    ),
+  );
+}
+
+// A trend beside a name, too small for axes: its title and the row it sits in carry the numbers.
+export function sparkline(values, color, label) {
+  const width = 120;
+  const height = 28;
+  const top = Math.max(...values, 0) || 1;
+  const x = (index) => (index / Math.max(values.length - 1, 1)) * width;
+  const y = (value) => height - 2 - (value / top) * (height - 4);
+  const line = values.map((value, index) => `${index === 0 ? "M" : "L"}${x(index).toFixed(1)},${y(value).toFixed(1)}`).join(" ");
+  const area = values.length > 1 ? `${line} L${width},${height} L0,${height} Z` : "";
+  return svg(
+    "svg",
+    { class: "spark", viewBox: `0 0 ${width} ${height}`, preserveAspectRatio: "none", role: "img", "aria-label": label },
+    svg("title", {}, label),
+    area && svg("path", { class: "spark-area", d: area, fill: color }),
+    svg("path", { d: line, stroke: color }),
+  );
+}
+
+// Top lists as labelled bars: the stopped share of each entry drawn in its own color.
+export function bars(entries, { label = (entry) => entry.key, mono = false } = {}) {
+  if (entries.length === 0) return el("p.hint", "Nothing recorded in this range.");
+  const top = Math.max(...entries.map((entry) => entry.count), 1);
+  const showsBoth = entries.some((entry) => entry.stopped > 0) && entries.some((entry) => entry.stopped < entry.count);
+  return el(
+    "div",
+    showsBoth && legend([
+      { name: "Stopped", color: ACTION_COLORS.fulldrop },
+      { name: "Passed", color: ACTION_COLORS.pass },
+    ]),
+    el(
+    "ol.bars",
+    entries.map((entry) => {
+      const passed = Math.max(0, entry.count - entry.stopped);
+      const stoppedBar = el("span.bar-fill");
+      stoppedBar.style.width = `${(entry.stopped / top) * 100}%`;
+      stoppedBar.style.background = ACTION_COLORS.fulldrop;
+      const passedBar = el("span.bar-fill");
+      passedBar.style.width = `${(passed / top) * 100}%`;
+      passedBar.style.background = ACTION_COLORS.pass;
+      return el(
+        "li",
+        { title: `${label(entry)}: ${count(entry.count)} requests, ${count(entry.stopped)} stopped` },
+        el(mono ? "span.bar-label.mono" : "span.bar-label", label(entry)),
+        el("span.bar-value", `${count(entry.count)}, ${percent(entry.stopped, entry.count)} stopped`),
+        el("span.bar-track", { "aria-hidden": "true" }, entry.stopped > 0 && stoppedBar, passed > 0 && passedBar),
+      );
+    }),
     ),
   );
 }

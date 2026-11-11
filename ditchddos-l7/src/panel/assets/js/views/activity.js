@@ -1,7 +1,7 @@
 import { api } from "../api.js";
 import { el } from "../dom.js";
 import { dateTime } from "../format.js";
-import { button, empty, header, notice, table } from "../ui.js";
+import { button, empty, header, notice, panel, segmented, table } from "../ui.js";
 
 const KINDS = {
   config: "Configuration",
@@ -16,6 +16,13 @@ const KINDS = {
   api_key: "API key",
   feed: "Feed",
 };
+
+const FILTERS = [
+  ["all", "Everything", () => true],
+  ["config", "Configuration", (kind) => kind === "config" || kind === "import" || kind === "api_key" || kind === "feed"],
+  ["bans", "Bans", (kind) => kind === "ban" || kind === "unban" || kind === "flush"],
+  ["access", "Sign-ins", (kind) => kind.startsWith("sign_") || kind === "sessions"],
+];
 
 function changes(entry) {
   if (!entry.changes?.length) return "";
@@ -37,13 +44,16 @@ function changes(entry) {
 
 export async function render(root) {
   let entries = [];
+  let filter = "all";
   const list = el("div");
   const more = el("div");
   const message = el("div");
 
   function draw() {
+    const keep = FILTERS.find(([key]) => key === filter)[2];
+    const shown = entries.filter((entry) => keep(entry.kind));
     list.replaceChildren(
-      entries.length === 0
+      shown.length === 0
         ? empty("Nothing recorded yet", "Changes, bans and sign-ins appear here.")
         : table(
             [
@@ -52,7 +62,7 @@ export async function render(root) {
               { title: "From", mono: true, cell: (entry) => entry.actor ?? "Console" },
               { title: "Summary", cell: (entry) => el("div", entry.summary, changes(entry)) },
             ],
-            entries,
+            shown,
             { rowKey: (entry) => String(entry.id) },
           ),
     );
@@ -74,8 +84,16 @@ export async function render(root) {
   root.append(
     header("Activity", "Configuration changes, bans, unbans, flushes and sign-ins. Stored in the statistics database when there is one, otherwise in state/activity.jsonl on this node.", button("Refresh", () => load(false), { name: "bx-refresh" })),
     message,
-    list,
-    more,
+    panel(
+      null,
+      null,
+      el("div.table-tools", segmented(filter, FILTERS.map(([key, label]) => [key, label]), (value) => {
+        filter = value;
+        draw();
+      }, "Show")),
+      list,
+      more,
+    ),
   );
   await load(false);
   return null;

@@ -148,6 +148,16 @@ impl Edge {
         status
     }
 
+    async fn get_as(&self, target: &str, agent: &str) -> StatusCode {
+        self.send(
+            request(Method::GET, target)
+                .header(http::header::USER_AGENT, agent)
+                .body(Full::default())
+                .expect("request"),
+        )
+        .await
+    }
+
     async fn get(&self, target: &str) -> StatusCode {
         self.send(
             request(Method::GET, target)
@@ -431,4 +441,144 @@ fn the_lfi_block_round_trips_through_json() {
         "inspect_form_body_bytes": 0, "inspect_cookies": false, "extra_targets": [] }"#;
     let lfi: ditchddos_l7::config::LfiConfig = serde_json::from_str(json).expect("lfi block");
     assert_eq!(lfi, ditchddos_l7::config::LfiConfig::default());
+}
+
+// The SQL injection and XSS filters share the LFI filter's decoding and field walking.
+
+fn injection(
+    enabled: bool,
+    action: WafAction,
+    body_bytes: u64,
+) -> ditchddos_l7::config::InjectionConfig {
+    ditchddos_l7::config::InjectionConfig {
+        enabled,
+        action: action.into(),
+        inspect_form_body_bytes: body_bytes,
+        ..ditchddos_l7::config::InjectionConfig::default()
+    }
+}
+
+#[tokio::test]
+async fn sql_injection_and_xss_are_off_until_turned_on() {
+    let edge = Edge::start(|_| {}).await;
+    assert_eq!(
+        edge.get("/s?q=1%27%20OR%20%271%27=%271").await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        edge.get("/s?q=%3Cscript%3Ealert(1)%3C/script%3E").await,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn sql_injection_is_caught_in_the_path_query_and_form_body() {
+    let edge = Edge::start(|domain| {
+        domain.waf.path_filter.sqli = injection(true, WafAction::FullDrop, 4096);
+    })
+    .await;
+
+    for target in [
+        "/s?q=1%27%20OR%20%271%27=%271",
+        "/s?id=-1+UNION+ALL+SELECT+username,password+FROM+users",
+        "/s?id=1;%20DROP%20TABLE%20users",
+        "/items/1%27%20or%201=1--",
+    ] {
+        assert_eq!(edge.get(target).await, StatusCode::FORBIDDEN, "{target}");
+    }
+    assert_eq!(edge.get("/s?q=o%27reilly%20books").await, StatusCode::OK);
+    assert_eq!(
+        edge.get("/s?q=select+a+size+from+the+list").await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        edge.post(FORM, "user=admin%27--&pass=x").await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(edge.post(FORM, "user=admin&pass=x").await, StatusCode::OK);
+
+    let rules: Vec<String> = edge.bans().into_iter().map(|(_, rule)| rule).collect();
+    assert_eq!(
+        rules,
+        [
+            "sqli-tautology",
+            "sqli-union",
+            "sqli-stacked",
+            "sqli-tautology",
+            "sqli-comment"
+        ]
+    );
+    assert_eq!(
+        edge.backend.bodies(),
+        [Bytes::new(), Bytes::new(), Bytes::from("user=admin&pass=x")]
+    );
+}
+
+#[tokio::test]
+async fn xss_is_caught_with_its_own_action() {
+    let edge = Edge::start(|domain| {
+        domain.waf.path_filter.xss = injection(true, WafAction::Drop, 0);
+    })
+    .await;
+    for target in [
+        "/s?q=%3Cscript%3Ealert(1)%3C/script%3E",
+        "/s?q=%3Cimg%20src=x%20onerror=alert(1)%3E",
+        "/r?next=javascript:alert(document.cookie)",
+    ] {
+        assert_eq!(edge.get(target).await, StatusCode::FORBIDDEN, "{target}");
+    }
+    assert_eq!(
+        edge.get("/s?q=learn+javascript:+the+good+parts").await,
+        StatusCode::OK
+    );
+    assert!(edge.bans().is_empty(), "Block does not ban");
+}
+
+#[tokio::test]
+async fn custom_user_agent_rules_come_before_the_bot_categories() {
+    let edge = Edge::start(|domain| {
+        domain.waf.anti_bot.custom_user_agents = vec![
+            ditchddos_l7::config::CustomUserAgentRule {
+                id: "bad".to_string(),
+                pattern: "evilbot".to_string(),
+                match_type: ditchddos_l7::config::UserAgentMatch::Contains,
+                action: WafAction::Drop.into(),
+            },
+            ditchddos_l7::config::CustomUserAgentRule {
+                id: "partner".to_string(),
+                pattern: "^Partner/[0-9]+".to_string(),
+                match_type: ditchddos_l7::config::UserAgentMatch::Regex,
+                action: WafAction::Pass.into(),
+            },
+        ];
+        domain.waf.anti_bot.cli_tools_action = WafAction::Drop.into();
+    })
+    .await;
+    assert_eq!(
+        edge.get_as("/", "Mozilla/5.0 EvilBot/2").await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(edge.get_as("/", "curl/8.0").await, StatusCode::FORBIDDEN);
+    assert_eq!(edge.get_as("/", "Partner/3 curl/8.0").await, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_paused_domain_forwards_what_its_rules_would_stop() {
+    let edge = Edge::start(|domain| {
+        domain.waf.paused = true;
+        domain.waf.path_filter.sqli = injection(true, WafAction::FullDrop, 4096);
+        domain.waf.anti_bot.scanners_action = WafAction::FullDrop.into();
+    })
+    .await;
+    assert_eq!(
+        edge.get("/download?file=%2Fetc%2Fpasswd").await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        edge.get("/s?q=1%27%20OR%20%271%27=%271").await,
+        StatusCode::OK
+    );
+    assert_eq!(edge.get_as("/", "sqlmap/1.7").await, StatusCode::OK);
+    assert_eq!(edge.post(FORM, "user=admin%27--").await, StatusCode::OK);
+    assert!(edge.bans().is_empty());
 }

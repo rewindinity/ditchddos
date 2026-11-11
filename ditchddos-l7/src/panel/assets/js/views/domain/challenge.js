@@ -1,5 +1,5 @@
-import { api } from "../api.js";
-import { clear, el } from "../dom.js";
+import { api } from "../../api.js";
+import { clear, el } from "../../dom.js";
 import {
   CHALLENGE_TYPES,
   editor,
@@ -13,26 +13,24 @@ import {
   select,
   toast,
   toggle,
-} from "../ui.js";
-import { addDomainLink, domainPicker } from "./picker.js";
+} from "../../ui.js";
+import { domainHref, loadDomain, missing } from "./common.js";
 
 const TYPES = CHALLENGE_TYPES;
 
-export async function render(root, [name]) {
-  let domains;
+export async function render(root, { domain: name }) {
+  let view;
   try {
-    domains = await api.domains();
+    view = await loadDomain(name);
   } catch (err) {
-    root.append(notice("bad", "Domains could not be loaded", err.message));
+    root.append(notice("bad", "This domain could not be loaded", err.message));
     return null;
   }
-  if (domains.length === 0) {
-    root.append(header("Captcha & PoW"), empty("No domains yet", "Add a domain to choose its challenge.", addDomainLink()));
+  if (!view) {
+    missing(root, name);
     return null;
   }
-
-  let view = domains.find(({ domain }) => domain.domain === name) ?? domains[0];
-  const current = view.domain.domain;
+  const current = name;
   const body = el("div");
   const form = editor(async () => {
     view = await api.updateDomain(current, view.domain, view.revision);
@@ -93,12 +91,23 @@ export async function render(root, [name]) {
           "Off keeps a solved challenge when a browser switches between HTTP/2 and HTTP/3 from the same address.",
         ),
       ),
+      section(
+        "Exemptions",
+        "Who never meets a challenge.",
+        el("p", "Addresses on the allow list skip every rule, challenges included. Verified uptime monitors are answered before any rule."),
+        el("p.hint", "While Under Attack mode is on, chosen paths and IP sets can also be exempted, which keeps API clients that cannot solve a challenge working."),
+        el(
+          "div.row-actions",
+          el("a.button", { href: domainHref(current, "waf") }, "Edit the allow list"),
+          el("a.button", { href: domainHref(current, "settings") }, "Under Attack exemptions"),
+          el("a.button", { href: domainHref(current, "cache") }, "Uptime monitors"),
+        ),
+      ),
     );
   }
 
   form.onDiscard(async () => {
-    const fresh = await api.domains();
-    view = fresh.find(({ domain }) => domain.domain === current);
+    view = (await loadDomain(current)) ?? view;
     form.clean();
     draw();
   });
@@ -107,8 +116,7 @@ export async function render(root, [name]) {
   root.append(
     header(
       "Captcha & PoW",
-      "What a visitor has to solve when a rule says Challenge.",
-      domainPicker(domains, current, "challenge"),
+      "What a visitor has to solve when a rule says Challenge, JS challenge or Captcha, and how long the answer lasts.",
     ),
     body,
     form.bar,

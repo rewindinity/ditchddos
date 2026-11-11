@@ -467,6 +467,21 @@ impl ClusterManager {
         .await
     }
 
+    pub async fn cache_entries(
+        &self,
+        domain: &str,
+        search: &str,
+    ) -> Vec<NodeReply<crate::optimization::CacheListing>> {
+        let domain = Arc::new(domain.to_owned());
+        let search = Arc::new(search.to_owned());
+        self.on_every_node(move |client, node| {
+            let domain = Arc::clone(&domain);
+            let search = Arc::clone(&search);
+            async move { client.cache_entries(&node, &domain, &search).await }
+        })
+        .await
+    }
+
     pub async fn certificates(&self) -> Vec<NodeReply<Vec<RenewalStatus>>> {
         self.on_every_node(|client, node| async move { client.certificates(&node).await })
             .await

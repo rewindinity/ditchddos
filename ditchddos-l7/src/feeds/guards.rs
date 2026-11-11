@@ -104,6 +104,14 @@ impl ListParser {
                     None => self.invalid(data),
                 }
             }
+            // Keys, numbers and dates are structure, so a line without a network is not invalid.
+            FeedFormat::Json => {
+                for quoted in text.split('"').skip(1).step_by(2) {
+                    if let Some(network) = parse_cidr_entry(quoted) {
+                        self.add(network);
+                    }
+                }
+            }
         }
     }
 

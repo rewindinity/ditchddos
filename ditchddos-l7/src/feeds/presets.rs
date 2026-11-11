@@ -27,7 +27,7 @@ pub struct Preset {
 
 /// Monitor lists matter most for the shrink guard: a truncated one would let a geoblock or a bad
 /// network list drop the monitors, and the site would look down to the people watching it.
-pub const PRESETS: [Preset; 4] = [
+pub const PRESETS: [Preset; 6] = [
     // 103 lines of `wkN-M.hetrixtools.com <IPv4>` on 2026-11-05, with ETag and Last-Modified.
     Preset {
         name: "hetrixtools",
@@ -74,6 +74,29 @@ pub const PRESETS: [Preset; 4] = [
         min_entries: 100_000,
         max_shrink_milli: 500,
         max_bytes: 128 * 1024 * 1024,
+    },
+    // 317 prefixes, both families, 21.8 kB with Last-Modified, on 2026-11-10. The older
+    // `search/apis/ipranges/googlebot.json` path redirects here.
+    Preset {
+        name: "googlebot",
+        url: "https://developers.google.com/static/crawling/ipranges/common-crawlers.json",
+        category: FeedCategory::Bots,
+        format: FeedFormat::Json,
+        every: "24h",
+        min_entries: 150,
+        max_shrink_milli: 500,
+        max_bytes: 1024 * 1024,
+    },
+    // 29 IPv4 prefixes with ETag on 2026-11-10.
+    Preset {
+        name: "bingbot",
+        url: "https://www.bing.com/toolbox/bingbot.json",
+        category: FeedCategory::Bots,
+        format: FeedFormat::Json,
+        every: "24h",
+        min_entries: 15,
+        max_shrink_milli: 500,
+        max_bytes: 1024 * 1024,
     },
 ];
 
@@ -137,6 +160,7 @@ pub const fn file_kind(category: FeedCategory) -> FileKind {
         FeedCategory::Malicious => FileKind::Malicious,
         FeedCategory::Geoip => FileKind::Geoip,
         FeedCategory::Proxies => FileKind::Proxies,
+        FeedCategory::Bots => FileKind::Bots,
     }
 }
 

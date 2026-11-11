@@ -49,6 +49,16 @@ pub enum WafConfigError {
         bytes: u64,
         max: u64,
     },
+
+    #[error(
+        "domain `{domain}`: path_filter.{filter}.inspect_form_body_bytes is {bytes}, above the {max} byte maximum"
+    )]
+    InjectionBodyTooLarge {
+        domain: String,
+        filter: &'static str,
+        bytes: u64,
+        max: u64,
+    },
 }
 
 pub(super) struct IpList(IpNetworkTable<()>);
@@ -93,7 +103,7 @@ impl DomainPolicy {
 
         let policy = Self {
             network: NetworkPolicy::compile(domain, &config.feeds, &mut errors),
-            anti_bot: AntiBotPolicy::compile(&domain.waf, shared_fingerprints),
+            anti_bot: AntiBotPolicy::compile(domain, shared_fingerprints, &mut errors),
             path: PathPolicy::compile(domain, &mut errors),
             rate_limit: RateLimitPolicy::compile(domain, &mut errors),
             under_attack: super::under_attack::UnderAttackGate::compile(

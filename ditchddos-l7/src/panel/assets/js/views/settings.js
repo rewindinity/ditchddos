@@ -1,6 +1,8 @@
 import { api } from "../api.js";
 import { el } from "../dom.js";
 import { ago, bytes } from "../format.js";
+import { ACCENTS, THEMES, WIDTHS, choose, current } from "../theme.js";
+import { telemetrySection } from "./logs.js";
 import {
   button,
   confirmDialog,
@@ -21,6 +23,48 @@ import {
 } from "../ui.js";
 
 const MIB = 1024 * 1024;
+
+function swatches(options, chosen, onPick, label, dot) {
+  const group = el("div.swatches", { role: "radiogroup", "aria-label": label });
+  const draw = (value) => {
+    group.replaceChildren(
+      ...options.map(([key, text]) =>
+        el(
+          "button.swatch",
+          {
+            type: "button",
+            role: "radio",
+            "aria-checked": key === value ? "true" : "false",
+            onclick: async () => {
+              draw(key);
+              try {
+                await onPick(key);
+              } catch (err) {
+                toast(err.message, "bad");
+                draw(value);
+              }
+            },
+          },
+          dot(key),
+          text,
+        ),
+      ),
+    );
+  };
+  draw(chosen);
+  return group;
+}
+
+function appearanceSection() {
+  const now = current();
+  return section(
+    "Appearance",
+    "Saved with your account, so another browser looks the same after you sign in. The page width stays in this browser.",
+    field("Theme", swatches(THEMES, now.theme, (theme) => choose({ theme }), "Theme", (key) => el("span.swatch-dot", { class: `swatch-dot swatch-theme-${key}` }))),
+    field("Accent color", swatches(ACCENTS, now.accent, (accent) => choose({ accent }), "Accent color", (key) => el("span.swatch-dot", { "data-accent": key }))),
+    field("Page width", segmented(now.width, WIDTHS, (width) => choose({ width }), "Page width"), "Full width uses every pixel of a large monitor."),
+  );
+}
 const PROXY_PROTOCOL = [["off", "Off"], ["v1", "v1"], ["v2", "v2"], ["any", "v1 or v2"]];
 const CLIENT_IP_HEADERS = [["x-forwarded-for", "X-Forwarded-For"], ["forwarded", "Forwarded"], ["none", "None"]];
 const RESTART_NAMES = {
@@ -284,7 +328,7 @@ function cacheSection(settings, reload) {
         type: "number",
         min: 0,
         placeholder: thresholds.length > 1 ? "Differs by domain; leave empty to keep" : "",
-      }), thresholds.length > 1 ? `Now ${thresholds.map((value) => bytes(value)).join(", ")}.` : "Each domain can still change its own under Domains."),
+      }), thresholds.length > 1 ? `Now ${thresholds.map((value) => bytes(value)).join(", ")}.` : "Each domain can still change its own under Cache & uptime."),
     ),
     saveButton("Save cache settings", async () => {
       await api.updateNodeSection("cache", draft);
@@ -334,8 +378,9 @@ export async function render(root) {
   const body = el("div");
   async function reload() {
     let settings;
+    let shared;
     try {
-      settings = await api.nodeSettings();
+      [settings, shared] = await Promise.all([api.nodeSettings(), api.settings()]);
     } catch (err) {
       body.replaceChildren(notice("bad", "Settings could not be loaded", err.message));
       return;
@@ -345,6 +390,8 @@ export async function render(root) {
       restart.length > 0
         ? notice("warn", "Restart this node to apply every saved change", `Read only at start: ${restart.join(", ")}.`)
         : "",
+      appearanceSection(),
+      telemetrySection(shared.telemetry),
       clusterSection(settings, reload),
       listenersSection(settings, reload),
       panelSection(settings, reload),
@@ -353,7 +400,7 @@ export async function render(root) {
       observabilitySection(settings, reload),
     );
   }
-  root.append(header("Settings", "Each section saves on its own. Node settings stay on this node; the rest reaches every worker."), body);
+  root.append(header("Settings", "Appearance, statistics, and this node and cluster. Each section saves on its own; node settings stay on this node, the rest reaches every worker."), body);
   await reload();
   return null;
 }

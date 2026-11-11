@@ -42,7 +42,7 @@ pub fn xdp_only_sets(
                     IpSetCategory::GeoIp,
                     SetKind::Geoip,
                 ),
-                FeedCategory::Uptime | FeedCategory::Proxies => return None,
+                FeedCategory::Uptime | FeedCategory::Proxies | FeedCategory::Bots => return None,
             };
             let name = source.name.to_ascii_lowercase();
             let selected = enabled

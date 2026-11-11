@@ -302,6 +302,19 @@ impl ClusterClient {
             .map(drop)
     }
 
+    pub(super) async fn cache_entries(
+        &self,
+        node: &NodeAddress,
+        domain: &str,
+        search: &str,
+    ) -> Result<crate::optimization::CacheListing, ClusterError> {
+        let search =
+            percent_encoding::utf8_percent_encode(search, percent_encoding::NON_ALPHANUMERIC);
+        let path = format!("cache/{domain}?search={search}");
+        self.json(node, Method::GET, &path, Bytes::new(), QUERY_TIMEOUT)
+            .await
+    }
+
     pub(super) async fn flush_preset(
         &self,
         node: &NodeAddress,

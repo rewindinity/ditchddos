@@ -278,55 +278,61 @@ fn scan_decoded(raw: &[u8], placement: Placement, targets: &LfiTargets) -> Optio
 
 /// Splits on `&` and `=`. A component without `=` is scanned whole, as some applications read the
 /// raw query.
-#[must_use]
-pub fn scan_query(query: &[u8], targets: &LfiTargets) -> Option<LfiRule> {
-    query.split(|&byte| byte == b'&').find_map(|component| {
-        let value = component
+pub(crate) fn query_fields(query: &[u8]) -> impl Iterator<Item = &[u8]> {
+    query.split(|&byte| byte == b'&').map(|component| {
+        component
             .iter()
             .position(|&byte| byte == b'=')
-            .map_or(component, |equals| &component[equals + 1..]);
-        scan(value, Placement::Value, targets)
+            .map_or(component, |equals| &component[equals + 1..])
     })
 }
 
-#[must_use]
-pub fn scan_cookies(headers: &HeaderMap, targets: &LfiTargets) -> Option<LfiRule> {
+pub(crate) fn cookie_fields(headers: &HeaderMap) -> impl Iterator<Item = &[u8]> {
     headers
         .get_all(COOKIE)
         .iter()
         .flat_map(|header| header.as_bytes().split(|&byte| byte == b';'))
-        .find_map(|pair| {
-            let value = pair
-                .iter()
+        .map(|pair| {
+            pair.iter()
                 .position(|&byte| byte == b'=')
-                .map_or(pair, |equals| &pair[equals + 1..]);
-            scan(value, Placement::Value, targets)
+                .map_or(pair, |equals| &pair[equals + 1..])
         })
 }
 
 /// Text fields of a `multipart/form-data` body. File parts are skipped: their content is data, not
 /// a parameter. A part cut off by the inspection limit is scanned as far as it goes.
-#[must_use]
-pub fn scan_multipart(body: &[u8], boundary: &str, targets: &LfiTargets) -> Option<LfiRule> {
-    let delimiter = format!("--{boundary}");
-    let delimiter = delimiter.as_bytes();
-    split_on(body, delimiter).skip(1).find_map(|part| {
+pub(crate) fn multipart_fields<'a>(
+    body: &'a [u8],
+    boundary: &str,
+) -> impl Iterator<Item = &'a [u8]> + 'a {
+    let delimiter = format!("--{boundary}").into_bytes();
+    let parts: Vec<&'a [u8]> = split_on(body, &delimiter).skip(1).collect::<Vec<_>>();
+    parts.into_iter().filter_map(|part| {
         let part = part.strip_prefix(b"\r\n").unwrap_or(part);
-        let (head, value) = match find(part, b"\r\n\r\n") {
-            Some(end) => (&part[..end], &part[end + 4..]),
-            None => return None,
-        };
+        let end = find(part, b"\r\n\r\n")?;
+        let (head, value) = (&part[..end], &part[end + 4..]);
         let is_file = head.split(|&byte| byte == b'\n').any(|line| {
             line.to_ascii_lowercase()
                 .windows(9)
                 .any(|w| w == b"filename=")
         });
-        if is_file {
-            return None;
-        }
-        let value = value.strip_suffix(b"\r\n").unwrap_or(value);
-        scan(value, Placement::Value, targets)
+        (!is_file).then(|| value.strip_suffix(b"\r\n").unwrap_or(value))
     })
+}
+
+#[must_use]
+pub fn scan_query(query: &[u8], targets: &LfiTargets) -> Option<LfiRule> {
+    query_fields(query).find_map(|value| scan(value, Placement::Value, targets))
+}
+
+#[must_use]
+pub fn scan_cookies(headers: &HeaderMap, targets: &LfiTargets) -> Option<LfiRule> {
+    cookie_fields(headers).find_map(|value| scan(value, Placement::Value, targets))
+}
+
+#[must_use]
+pub fn scan_multipart(body: &[u8], boundary: &str, targets: &LfiTargets) -> Option<LfiRule> {
+    multipart_fields(body, boundary).find_map(|value| scan(value, Placement::Value, targets))
 }
 
 #[must_use]
@@ -339,7 +345,7 @@ pub fn multipart_boundary(content_type: &str) -> Option<&str> {
     })
 }
 
-fn split_on<'a>(haystack: &'a [u8], needle: &'a [u8]) -> impl Iterator<Item = &'a [u8]> + 'a {
+fn split_on<'a, 'b>(haystack: &'a [u8], needle: &'b [u8]) -> impl Iterator<Item = &'a [u8]> {
     let mut rest = Some(haystack);
     std::iter::from_fn(move || {
         let current = rest?;

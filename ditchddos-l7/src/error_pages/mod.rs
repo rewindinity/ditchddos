@@ -19,7 +19,7 @@ use tokio::sync::Mutex;
 use tracing::{error, info, warn};
 
 pub use ray::RayId;
-pub(crate) use template::seed_template;
+pub(crate) use template::{preview, seed_template};
 
 use template::{PageValues, Template, default_page};
 

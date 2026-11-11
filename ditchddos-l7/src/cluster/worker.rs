@@ -293,6 +293,23 @@ impl ApiState {
             }
             (&Method::PUT, ["api-key"]) => reply(self.put_api_key(req.into_body()).await),
             (&Method::PUT, ["xdp", "limits"]) => reply(self.put_node_limits(req.into_body()).await),
+            (&Method::GET, ["cache", domain]) => {
+                let query = req.uri().query().unwrap_or_default();
+                let search = query
+                    .split('&')
+                    .find_map(|pair| pair.strip_prefix("search="))
+                    .map(|value| {
+                        percent_encoding::percent_decode_str(&value.replace('+', " "))
+                            .decode_utf8_lossy()
+                            .into_owned()
+                    })
+                    .unwrap_or_default();
+                reply(Ok::<_, Refusal>(self.context.cache.entries(
+                    domain,
+                    &search,
+                    crate::optimization::MAX_CACHE_LISTING,
+                )))
+            }
             (&Method::DELETE | &Method::POST, ["cache", domain]) => {
                 reply(self.purge_cache(domain, req.into_body()).await)
             }

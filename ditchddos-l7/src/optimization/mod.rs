@@ -34,8 +34,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub use cache::{
-    CACHE_TAG, CacheKey, CacheTestRequest, CacheTestResult, CacheVariant, CachedResponse,
-    DEFAULT_GLOBAL_CACHE_MAX_BYTES, PurgeRequest, ResponseCache, X_CACHE,
+    CACHE_TAG, CacheEntryInfo, CacheKey, CacheListing, CacheTestRequest, CacheTestResult, CacheVariant, CachedResponse,
+    DEFAULT_GLOBAL_CACHE_MAX_BYTES, MAX_CACHE_LISTING, PurgeRequest, ResponseCache, X_CACHE,
     evaluate_request_for_test, path_matches_extensions,
 };
 pub use gzip::{client_accepts_gzip, is_compressible_content_type};

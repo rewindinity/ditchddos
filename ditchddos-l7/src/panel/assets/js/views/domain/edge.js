@@ -1,5 +1,5 @@
-import { api } from "../api.js";
-import { clear, el } from "../dom.js";
+import { api } from "../../api.js";
+import { clear, el } from "../../dom.js";
 import {
   button,
   editor,
@@ -16,8 +16,8 @@ import {
   table,
   toast,
   toggle,
-} from "../ui.js";
-import { addDomainLink, domainPicker } from "./picker.js";
+} from "../../ui.js";
+import { loadDomain, missing } from "./common.js";
 
 const MATCH_TYPES = [["exact", "Exact"], ["prefix", "Prefix"], ["regex", "Regex"]];
 const OPS = [["set", "Set"], ["append", "Append"], ["set_if_absent", "Set if absent"], ["remove", "Remove"]];
@@ -290,21 +290,19 @@ function headersSection(headers, touch, errors) {
   };
 }
 
-export async function render(root, [name]) {
-  let domains;
+export async function render(root, { domain: name }) {
+  let view;
   try {
-    domains = await api.domains();
+    view = await loadDomain(name);
   } catch (err) {
-    root.append(notice("bad", "Domains could not be loaded", err.message));
+    root.append(notice("bad", "This domain could not be loaded", err.message));
     return null;
   }
-  if (domains.length === 0) {
-    root.append(header("CORS & headers"), empty("No domains yet", "Add a domain first.", addDomainLink()));
+  if (!view) {
+    missing(root, name);
     return null;
   }
-
-  let view = domains.find(({ domain }) => domain.domain === name) ?? domains[0];
-  const current = view.domain.domain;
+  const current = name;
   const body = el("div");
   const state = { preview: { origin: "", method: "POST", path: "/", request_headers: "content-type" }, errors: [] };
   let timer = null;
@@ -369,15 +367,14 @@ export async function render(root, [name]) {
   }
 
   form.onDiscard(async () => {
-    const fresh = await api.domains();
-    view = fresh.find(({ domain }) => domain.domain === current);
+    view = (await loadDomain(current)) ?? view;
     form.clean();
     draw();
   });
   draw();
 
   root.append(
-    header("CORS & headers", "Answered and rewritten at the edge, for one domain at a time.", domainPicker(domains, current, "edge")),
+    header("CORS & headers", "Cross-origin requests answered at the edge, and headers added, changed or removed on the way to the backend and back."),
     body,
     form.bar,
   );

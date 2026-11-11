@@ -305,6 +305,41 @@ impl Drop for RevalidationGuard {
     }
 }
 
+/// The most entries one node lists for one domain.
+pub const MAX_CACHE_LISTING: usize = 500;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CacheEntryInfo {
+    pub host: String,
+    pub uri: String,
+    pub variant: String,
+    pub tier: String,
+    /// Not kept in the disk tier's index, so `None` there until the object is read.
+    pub status: Option<u16>,
+    pub bytes: u64,
+    pub age_secs: Option<u64>,
+    pub ttl_left_secs: u64,
+    pub tags: Vec<String>,
+    pub rule_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CacheListing {
+    pub matching: usize,
+    pub bytes: u64,
+    pub entries: Vec<CacheEntryInfo>,
+}
+
+impl CacheVariant {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Identity => "identity",
+            Self::Gzip => "gzip",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PurgeRequest {
@@ -527,6 +562,52 @@ impl ResponseCache {
             .cache
             .invalidate_entries_if(move |k, v| matches(k, &v.tags));
         state.cache.run_pending_tasks();
+    }
+
+    /// What is cached for one domain right now, largest first, for the panel's inspector.
+    #[must_use]
+    pub fn entries(&self, domain: &str, search: &str, limit: usize) -> CacheListing {
+        let target = normalize_domain(domain).into_owned();
+        let search = search.trim().to_ascii_lowercase();
+        let wanted = |key: &CacheKey| {
+            (key.domain == target || key.host == target)
+                && (search.is_empty() || key.uri.to_ascii_lowercase().contains(&search))
+        };
+        let now = Instant::now();
+        let mut entries: Vec<CacheEntryInfo> = self
+            .inner
+            .load()
+            .cache
+            .iter()
+            .filter(|(key, _)| wanted(key))
+            .map(|(key, value)| CacheEntryInfo {
+                host: key.host.clone(),
+                uri: key.uri.clone(),
+                variant: key.variant.label().to_owned(),
+                tier: "memory".to_owned(),
+                status: Some(value.status.as_u16()),
+                bytes: (value.body.len() + value.raw_body.as_ref().map_or(0, Bytes::len)) as u64,
+                age_secs: Some(value.age_secs(now)),
+                ttl_left_secs: value
+                    .ttl
+                    .saturating_sub(now.saturating_duration_since(value.created_at))
+                    .as_secs(),
+                tags: value.tags.clone(),
+                rule_id: Some(value.rule_id.clone()).filter(|rule| !rule.is_empty()),
+            })
+            .collect();
+        if let Some(disk) = &self.disk {
+            entries.extend(disk.entries(&wanted));
+        }
+        let matching = entries.len();
+        let bytes = entries.iter().map(|entry| entry.bytes).sum();
+        entries.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.uri.cmp(&b.uri)));
+        entries.truncate(limit);
+        CacheListing {
+            matching,
+            bytes,
+            entries,
+        }
     }
 
     pub fn invalidate_all(&self) {

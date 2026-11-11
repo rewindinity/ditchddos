@@ -66,6 +66,14 @@ fn redact_with(value: &mut Value, marker: &dyn Fn(&Value) -> String) {
     {
         redact_at(hook, &["webhook_url"], marker);
     }
+    for token in value
+        .pointer_mut("/panel/api_tokens")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        redact_at(token, &["digest"], marker);
+    }
     for domain in value
         .get_mut("domains")
         .and_then(Value::as_array_mut)
@@ -143,6 +151,24 @@ pub(super) fn restore(imported: &mut DitchConfig, current: &DitchConfig) {
                 .unwrap_or_default();
         }
     }
+    // A token whose digest is gone could never be presented again, so it is dropped.
+    imported.panel.api_tokens.retain_mut(|token| {
+        if token.digest != REDACTED {
+            return true;
+        }
+        match current
+            .panel
+            .api_tokens
+            .iter()
+            .find(|old| old.id == token.id)
+        {
+            Some(old) => {
+                token.digest.clone_from(&old.digest);
+                true
+            }
+            None => false,
+        }
+    });
     for source in &mut imported.feeds.sources {
         if is_redacted(source.url.as_deref()) {
             source.url = current
@@ -180,6 +206,14 @@ mod tests {
         config.panel.password_hash = Some("pbkdf2-secret-digest".to_string());
         config.panel.totp_recovery_codes = vec!["code".to_string()];
         config.cluster.api_key = Some("k".repeat(40));
+        config.panel.api_tokens = vec![crate::config::ApiTokenConfig {
+            id: "t1".to_string(),
+            name: "ci".to_string(),
+            digest: "token-digest-secret".to_string(),
+            scope: crate::config::ApiTokenScope::Read,
+            created: 1,
+            expires: None,
+        }];
         config.notifications.discord = vec![DiscordWebhookConfig {
             name: "ops".to_string(),
             webhook_url: "https://discord.com/api/webhooks/1/secret".to_string(),
@@ -222,6 +256,7 @@ mod tests {
             "turnstile-secret",
             "ssssssss",
             "vendor-key",
+            "token-digest-secret",
         ] {
             assert!(!text.contains(secret), "{secret} leaked");
         }

@@ -894,6 +894,9 @@ pub struct DomainWafConfig {
     /// Never read from or written to a file.
     #[serde(skip)]
     pub active_under_attack: Option<ActiveUnderAttack>,
+    /// Forwards everything without WAF rules, challenges or Under Attack. Bans still apply.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub paused: bool,
 }
 
 /// When the mode turned on for a domain, what turned it on, and what it demands.
@@ -932,6 +935,12 @@ impl DomainWafConfig {
                 .map(|rule| &rule.action),
         )
         .chain(rate.path_rules.iter().map(|rule| &rule.soft_limit_action))
+        .chain(bots.custom_user_agents.iter().map(|rule| &rule.action))
+        .chain([
+            &bots.unverified_crawler_action,
+            &self.path_filter.sqli.action,
+            &self.path_filter.xss.action,
+        ])
     }
 }
 
@@ -951,6 +960,7 @@ impl Default for DomainWafConfig {
             rate_limit: RateLimitConfig::default(),
             under_attack: super::UnderAttackOverride::default(),
             active_under_attack: None,
+            paused: false,
         }
     }
 }
@@ -967,6 +977,33 @@ pub struct AntiBotConfig {
     /// Added to the built-in list and to [`DitchConfig::ja4_tool_fingerprints`]. Takes a full JA4 or
     /// just `{b}_{c}`; either way the ALPN and SNI flags of section `a` are not compared.
     pub ja4_tool_fingerprints: Vec<String>,
+    /// Checked in order before the built-in categories; the first match decides.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub custom_user_agents: Vec<CustomUserAgentRule>,
+    /// For a User-Agent that names a search crawler from an address outside every `bots` IP set.
+    /// Only applies once at least one such set is loaded, so that no crawler is refused for want
+    /// of a list.
+    pub unverified_crawler_action: RuleAction,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomUserAgentRule {
+    pub id: String,
+    pub pattern: String,
+    #[serde(default)]
+    pub match_type: UserAgentMatch,
+    pub action: RuleAction,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UserAgentMatch {
+    /// Case-insensitive substring.
+    #[default]
+    Contains,
+    Exact,
+    /// Case-insensitive.
+    Regex,
 }
 
 impl Default for AntiBotConfig {
@@ -979,6 +1016,8 @@ impl Default for AntiBotConfig {
             cli_tools_action: WafAction::Challenge.into(),
             ja4_mismatch_action: WafAction::Drop.into(),
             ja4_tool_fingerprints: Vec::new(),
+            custom_user_agents: Vec::new(),
+            unverified_crawler_action: WafAction::Pass.into(),
         }
     }
 }
@@ -1008,6 +1047,35 @@ pub struct PathFilterConfig {
     pub builtin_action: RuleAction,
     pub custom_rules: Vec<CustomPathRule>,
     pub lfi: LfiConfig,
+    pub sqli: InjectionConfig,
+    pub xss: InjectionConfig,
+}
+
+/// The SQL injection and cross-site scripting filters. Off by default: unlike traversal, their
+/// patterns can appear in honest input, such as a forum post about SQL.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InjectionConfig {
+    pub enabled: bool,
+    pub action: RuleAction,
+    pub inspect_path: bool,
+    pub inspect_query: bool,
+    pub inspect_cookies: bool,
+    /// Buffers at most this much of a form body before it is forwarded. `0` leaves bodies alone.
+    pub inspect_form_body_bytes: u64,
+}
+
+impl Default for InjectionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            action: WafAction::Drop.into(),
+            inspect_path: true,
+            inspect_query: true,
+            inspect_cookies: false,
+            inspect_form_body_bytes: 0,
+        }
+    }
 }
 
 impl Default for PathFilterConfig {
@@ -1017,6 +1085,8 @@ impl Default for PathFilterConfig {
             builtin_action: WafAction::FullDrop.into(),
             custom_rules: Vec::new(),
             lfi: LfiConfig::default(),
+            sqli: InjectionConfig::default(),
+            xss: InjectionConfig::default(),
         }
     }
 }
@@ -1343,6 +1413,10 @@ pub struct PanelConfig {
     /// The name or IP address the panel is reached at, which the self-signed certificate names.
     pub host: Option<String>,
     pub tls: Option<PanelTlsConfig>,
+    pub appearance: super::PanelAppearance,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub api_tokens: Vec<super::ApiTokenConfig>,
+    pub backups: super::BackupScheduleConfig,
 }
 
 impl Default for PanelConfig {
@@ -1355,6 +1429,9 @@ impl Default for PanelConfig {
             session_ttl_secs: 12 * 3600,
             host: None,
             tls: None,
+            appearance: super::PanelAppearance::default(),
+            api_tokens: Vec::new(),
+            backups: super::BackupScheduleConfig::default(),
         }
     }
 }
@@ -1370,6 +1447,9 @@ impl std::fmt::Debug for PanelConfig {
             .field("session_ttl_secs", &self.session_ttl_secs)
             .field("host", &self.host)
             .field("tls", &self.tls)
+            .field("appearance", &self.appearance)
+            .field("api_tokens", &self.api_tokens.len())
+            .field("backups", &self.backups)
             .finish()
     }
 }

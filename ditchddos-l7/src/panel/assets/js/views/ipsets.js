@@ -16,13 +16,15 @@ import {
   select,
   statusDot,
   table,
+  tabs,
   toast,
   toggle,
 } from "../ui.js";
 
 const CATEGORIES = [
   ["geoip", "Countries", "Named after the country code, such as PL.cidr."],
-  ["malicious", "Malicious networks", "Lists such as Spamhaus DROP or Tor exits."],
+  ["malicious", "Bad networks and your IP sets", "Threat feeds such as Spamhaus DROP, and lists of your own that any domain's WAF rules can name."],
+  ["bots", "Known bots", "Networks search engines crawl from, which tell a real Googlebot from one that only claims to be."],
   ["uptime", "Uptime monitors", "Addresses of the monitors you use."],
   ["proxies", "Trusted proxies", "Load balancers and CDNs that listeners.trusted_proxies may name."],
   ["asn", "Networks by AS", "AS16509.cidr for one AS, group-hosting.cidr for a group. WAF rules name them AS16509 or group:hosting."],
@@ -192,7 +194,8 @@ function nodeErrors(nodes) {
 }
 
 const FEED_CATEGORIES = [
-  ["malicious", "Malicious networks"],
+  ["malicious", "Bad networks"],
+  ["bots", "Known bots"],
   ["uptime", "Uptime monitors"],
   ["proxies", "Trusted proxies"],
   ["geoip", "Countries"],
@@ -200,6 +203,7 @@ const FEED_CATEGORIES = [
 const FEED_FORMATS = [
   ["plain", "One address, prefix or range per line"],
   ["columns", "The first address or prefix on each line"],
+  ["json", "JSON, such as a search engine's crawler list"],
   ["csv", "A country CSV database"],
   ["archive", "A .tar.gz or .zip of country files"],
 ];
@@ -406,7 +410,7 @@ function feedsSection(onChanged) {
 
   reload();
   return {
-    node: section("Feeds", "Lists downloaded on a schedule, through guards that drop non-global, protected and overly broad entries and hold a result that shrank too much.", box),
+    node: section("Feeds from URLs", "Lists downloaded on a schedule, through guards that drop non-global, protected and overly broad entries and hold a result that shrank too much. Only these refresh on their own; uploaded lists change when you upload them again.", box),
     stop: () => {},
   };
 }
@@ -851,8 +855,8 @@ function setName(set) {
   );
 }
 
-function uploadSection(refresh) {
-  const draft = { category: "geoip", file: null, xdp: false };
+function uploadSection(refresh, initial = "malicious") {
+  const draft = { category: initial, file: null, xdp: false };
   const picker = el("input", {
     type: "file",
     accept: ".cidr,.txt",
@@ -861,6 +865,7 @@ function uploadSection(refresh) {
     },
   });
   const xdpToggle = el("div", toggle(false, (value) => { draft.xdp = value; }, "Also block at L3 with XDP"));
+  xdpToggle.hidden = !["geoip", "malicious", "asn"].includes(initial);
 
   return section(
     "Upload a list",
@@ -868,9 +873,9 @@ function uploadSection(refresh) {
     el(
       "div.field-grid",
       field("File", picker),
-      field("Kind of list", select("geoip", CATEGORIES.map(([value, label]) => [value, label]), (value) => {
+      field("Kind of list", select(initial, CATEGORIES.map(([value, label]) => [value, label]), (value) => {
         draft.category = value;
-        const noXdp = value === "uptime" || value === "proxies";
+        const noXdp = !["geoip", "malicious", "asn"].includes(value);
         xdpToggle.hidden = noXdp;
         if (noXdp) draft.xdp = false;
       })),
@@ -885,7 +890,7 @@ function uploadSection(refresh) {
       const uploaded = sets.find((set) => set.category === draft.category && set.file === draft.file.name);
       if (draft.xdp && uploaded?.preset_enabled === false) {
         const preset = PRESET_SWITCHES[draft.category][1];
-        toast(`Uploaded ${draft.file.name}. It goes to XDP once ${preset} is on under L3/L4 firewall`, "warn");
+        toast(`Uploaded ${draft.file.name}. It goes to XDP once ${preset} is on under XDP filtering`, "warn");
       } else {
         toast(`Uploaded ${draft.file.name}`);
       }
@@ -896,79 +901,115 @@ function uploadSection(refresh) {
   );
 }
 
-export async function render(root) {
-  const lists = el("div");
+const TABS = [
+  ["asn", "ASN sets", ["asn"]],
+  ["countries", "Countries", ["geoip"]],
+  ["threats", "Bad networks", ["malicious"], (set) => Boolean(set.feed)],
+  ["bots", "Known bots", ["bots"]],
+  ["uptime", "Uptime monitors", ["uptime"]],
+  ["proxies", "Trusted proxies", ["proxies"]],
+  ["custom", "Your IP sets", ["malicious"], (set) => !set.feed],
+  ["feeds", "Feeds & presets", []],
+];
 
-  function draw(sets) {
-    clear(lists);
-    for (const [category, label, hint] of CATEGORIES) {
-      const inCategory = sets.filter((set) => set.category === category);
-      lists.append(
-        section(
-          label,
-          hint,
-          inCategory.length === 0
-            ? empty(`No ${label.toLowerCase()} loaded`)
-            : table(
-                [
-                  { title: "Set", cell: setName },
-                  { title: "IPv4 subnets", cell: (set) => count(set.ipv4_prefixes) },
-                  { title: "IPv6 subnets", cell: (set) => count(set.ipv6_prefixes) },
-                  {
-                    title: "Skipped lines",
-                    cell: (set) => (set.invalid_lines > 0 ? count(set.invalid_lines) : "None"),
-                  },
-                  {
-                    title: "Block at L3",
-                    cell: (set) =>
-                      set.xdp === null
-                        ? "Not applicable"
-                        : toggle(set.xdp, async (enabled) => {
-                            try {
-                              draw(await api.setIpSetXdp(set.category, set.file, enabled));
-                              const preset = PRESET_SWITCHES[set.category]?.[1];
-                              if (enabled && set.preset_enabled === false) {
-                                toast(`${set.name} goes to XDP once ${preset} is on under L3/L4 firewall`, "warn");
-                              } else {
-                                toast(enabled ? `${set.name} goes to XDP` : `${set.name} stays at L7`);
-                              }
-                            } catch (err) {
-                              toast(err.message, "bad");
-                            }
-                          }, `Block ${set.name} at L3`, null, { hideLabel: true }),
-                  },
-                  ...(category === "asn" ? [{
-                    title: "Let through at L3",
-                    cell: (set) => toggle(Boolean(set.xdp_pass), async (enabled) => {
-                      try {
-                        draw(await api.setIpSetXdp(set.category, set.file, enabled, true));
-                        toast(enabled ? `${set.name} passes XDP, even through a geoblock` : `${set.name} no longer passes XDP`);
-                      } catch (err) {
-                        toast(err.message, "bad");
-                      }
-                    }, `Let ${set.name} through at L3`, null, { hideLabel: true }),
-                  }] : []),
-                  {
-                    title: "",
-                    cell: (set) => set.feed ? "" :
-                      button("", async () => {
-                        const sure = await confirmDialog({
-                          title: `Delete ${set.name}?`,
-                          body: "Rules naming this set stop matching, on every node.",
-                          action: "Delete set",
-                        });
-                        if (!sure) return;
-                        draw(await api.deleteIpSet(set.category, set.file));
-                        toast(`Deleted ${set.name}`);
-                      }, { name: "bx-trash", title: `Delete ${set.name}`, kind: "quiet" }),
-                  },
-                ],
-                inCategory,
-                { rowKey: (set) => set.name },
-              ),
-        ),
-      );
+const TAB_NOTES = {
+  threats: ["Threat feeds", "Lists of known bad networks, kept current from their URL. Add one from the presets, then choose what each domain does with it under WAF rules, Bad networks."],
+  bots: ["Known bots", "Turn on Fake search crawlers under a domain's WAF rules to refuse a crawler User-Agent from outside these networks. Add Googlebot and Bingbot from the presets."],
+  uptime: ["Uptime monitors", "Requests from these addresses are answered directly when a domain's uptime monitor option is on, so monitors never meet a challenge."],
+  proxies: ["Trusted proxies", "Set by hand: upload the address list of your load balancer or CDN, then name the set under Settings, Listeners, Trusted proxies. It is never refreshed on a timer."],
+  custom: ["Your IP sets", "Named lists you upload once and attach to any number of domains, as an allow or block rule under each domain's WAF rules."],
+};
+
+function setsTable(sets, category, draw) {
+  const inCategory = sets;
+  if (inCategory.length === 0) return empty("Nothing loaded here yet");
+  return table(
+    [
+      { title: "Set", cell: setName },
+      { title: "IPv4 subnets", cell: (set) => count(set.ipv4_prefixes) },
+      { title: "IPv6 subnets", cell: (set) => count(set.ipv6_prefixes) },
+      {
+        title: "Skipped lines",
+        cell: (set) => (set.invalid_lines > 0 ? count(set.invalid_lines) : "None"),
+      },
+      {
+        title: "Block at L3",
+        cell: (set) =>
+          set.xdp === null || set.xdp === undefined
+            ? "Not applicable"
+            : toggle(set.xdp, async (enabled) => {
+                try {
+                  draw(await api.setIpSetXdp(set.category, set.file, enabled));
+                  const preset = PRESET_SWITCHES[set.category]?.[1];
+                  if (enabled && set.preset_enabled === false) {
+                    toast(`${set.name} goes to XDP once ${preset} is on under XDP filtering`, "warn");
+                  } else {
+                    toast(enabled ? `${set.name} goes to XDP` : `${set.name} stays at L7`);
+                  }
+                } catch (err) {
+                  toast(err.message, "bad");
+                }
+              }, `Block ${set.name} at L3`, null, { hideLabel: true }),
+      },
+      ...(category === "asn" ? [{
+        title: "Let through at L3",
+        cell: (set) => toggle(Boolean(set.xdp_pass), async (enabled) => {
+          try {
+            draw(await api.setIpSetXdp(set.category, set.file, enabled, true));
+            toast(enabled ? `${set.name} passes XDP, even through a geoblock` : `${set.name} no longer passes XDP`);
+          } catch (err) {
+            toast(err.message, "bad");
+          }
+        }, `Let ${set.name} through at L3`, null, { hideLabel: true }),
+      }] : []),
+      {
+        title: "",
+        cell: (set) => set.feed ? "" :
+          button("", async () => {
+            const sure = await confirmDialog({
+              title: `Delete ${set.name}?`,
+              body: "Rules naming this set stop matching, on every node.",
+              action: "Delete set",
+            });
+            if (!sure) return;
+            draw(await api.deleteIpSet(set.category, set.file));
+            toast(`Deleted ${set.name}`);
+          }, { name: "bx-trash", title: `Delete ${set.name}`, kind: "quiet" }),
+      },
+    ],
+    inCategory,
+    { rowKey: (set) => set.name },
+  );
+}
+
+export async function render(root, [requested]) {
+  const tab = TABS.find(([key]) => key === requested) ?? TABS[0];
+  const [key, , categories, only = () => true] = tab;
+  const lists = el("div");
+  const tabBar = el("div");
+  let sets = [];
+
+  const drawTabs = () => {
+    const counted = (entry) => sets.filter((set) => entry[2].includes(set.category) && (entry[3] ?? (() => true))(set)).length;
+    tabBar.replaceChildren(tabs(TABS.map((entry) => [`#/ipsets/${entry[0]}`, entry[1], entry[2].length ? counted(entry) : null]), `#/ipsets/${key}`));
+  };
+
+  function draw(next) {
+    sets = next;
+    drawTabs();
+    if (categories.length === 0) {
+      lists.replaceChildren();
+      return;
     }
+    const [category, label, hint] = CATEGORIES.find(([value]) => value === categories[0]);
+    const note = TAB_NOTES[key];
+    lists.replaceChildren(
+      section(
+        note ? note[0] : "Set files",
+        note ? note[1] : `${label}: ${hint}`,
+        setsTable(sets.filter((set) => categories.includes(set.category) && only(set)), category, draw),
+      ),
+    );
   }
 
   const refreshSets = async () => {
@@ -979,12 +1020,23 @@ export async function render(root) {
     }
   };
 
-  const sections = [feedsSection(refreshSets), countriesSection(refreshSets), asnsSection(refreshSets)];
+  const sections = [];
+  if (key === "feeds") sections.push(feedsSection(refreshSets));
+  if (key === "countries") sections.push(countriesSection(refreshSets));
+  if (key === "asn") sections.push(asnsSection(refreshSets));
+  const uploadsHere = ["countries", "asn", "bots", "uptime", "proxies", "custom", "threats"].includes(key);
+  const uploadCategory = { countries: "geoip", asn: "asn", bots: "bots", uptime: "uptime", proxies: "proxies", custom: "malicious", threats: "malicious" }[key];
+  const feedLink = ["threats", "bots", "uptime"].includes(key)
+    ? notice("info", "Kept current from a URL", "Feeds and their schedules are set under Feeds & presets.", el("a", { href: "#/ipsets/feeds" }, "Open feeds & presets"))
+    : null;
+
   root.append(
-    header("IP Sets & Feeds", "Subnet lists, scheduled feeds, country allocations and AS networks."),
+    header("IP sets", "Named address lists that WAF rules and XDP use, and the feeds that keep them current."),
+    tabBar,
+    feedLink ?? "",
     ...sections.map((part) => part.node),
-    uploadSection(draw),
     lists,
+    uploadsHere ? uploadSection(draw, uploadCategory) : "",
   );
 
   await refreshSets();

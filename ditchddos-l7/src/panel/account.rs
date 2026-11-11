@@ -3,7 +3,7 @@ use super::totp::{
     ISSUER, decode_secret, is_recovery_digest, new_secret, otpauth_uri, qr_path, recovery_codes,
     recovery_digest, verify,
 };
-use crate::config::PanelConfig;
+use crate::config::{PanelAppearance, PanelConfig};
 use crate::server::admin::Refusal;
 use http::StatusCode;
 use serde::{Deserialize, Serialize};
@@ -53,6 +53,7 @@ pub(super) struct AccountView {
     username: String,
     totp_enabled: bool,
     recovery_codes_left: usize,
+    appearance: PanelAppearance,
 }
 
 #[derive(Debug, Deserialize)]
@@ -96,10 +97,24 @@ impl Panel {
             username: config.panel.admin_username.clone(),
             totp_enabled: config.panel.totp_secret.is_some(),
             recovery_codes_left: config.panel.totp_recovery_codes.len(),
+            appearance: config.panel.appearance,
         }
     }
 
-    async fn require_password(&self, password: String) -> Result<(), Refusal> {
+    pub(super) async fn save_appearance(
+        &self,
+        appearance: PanelAppearance,
+    ) -> Result<PanelAppearance, Refusal> {
+        let applied = self
+            .edit_config(move |config| {
+                config.panel.appearance = appearance;
+                Ok(())
+            })
+            .await?;
+        Ok(applied.panel.appearance)
+    }
+
+    pub(super) async fn require_password(&self, password: String) -> Result<(), Refusal> {
         if self.verify(password).await? {
             Ok(())
         } else {

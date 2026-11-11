@@ -378,3 +378,223 @@ export function statusDot(kind, label) {
   const names = { good: "bx-check", warn: "bx-error", bad: "bx-x", idle: "bx-minus" };
   return el(`span.status.status-${kind}`, icon(names[kind]), label);
 }
+
+export function pill(kind, label) {
+  const names = { good: "bx-check-circle", warn: "bx-error", bad: "bx-error-circle", idle: "bx-minus-circle" };
+  return el(`span.pill.pill-${kind}`, icon(names[kind]), label);
+}
+
+export function panel(title, hint, ...content) {
+  return el(
+    "section.panel",
+    (title || hint) && el("div.panel-head", title && el("h2", title), hint && el("p.hint", hint)),
+    content,
+  );
+}
+
+export function groupTitle(title, hint) {
+  return el("div.group-title", el("h2", title), hint && el("p", hint));
+}
+
+export function facts(pairs) {
+  return el(
+    "dl.facts",
+    pairs.filter(Boolean).map(([term, value]) => el("div", el("dt", term), el("dd", value))),
+  );
+}
+
+export function skeleton(lines = 3) {
+  return el("div.skeleton", { "aria-hidden": "true" }, Array.from({ length: lines }, () => el("span")));
+}
+
+export function searchInput(value, onInput, placeholder = "Search") {
+  return el(
+    "label.search",
+    icon("bx-search"),
+    el("span.screen-reader", placeholder),
+    el("input.input", {
+      type: "search",
+      value: value ?? "",
+      placeholder,
+      oninput: (event) => onInput(event.target.value),
+    }),
+  );
+}
+
+// Tabs drawn as links keep the browser's history; `onSelect` tabs stay on one address.
+export function tabs(items, current, onSelect) {
+  return el(
+    "div.tabs",
+    { role: "tablist" },
+    items.map(([value, label, extra]) => {
+      const selected = value === current;
+      const props = {
+        role: "tab",
+        "aria-selected": selected ? "true" : "false",
+        tabindex: selected ? "0" : "-1",
+      };
+      const content = [label, extra !== undefined && extra !== null && el("span.tab-count", String(extra))];
+      return onSelect
+        ? el("button", { type: "button", ...props, onclick: () => onSelect(value) }, content)
+        : el("a", { href: value, ...props }, content);
+    }),
+  );
+}
+
+export function downloadJson(fileName, value) {
+  const blob = new Blob([`${JSON.stringify(value, null, 2)}\n`], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const link = el("a", { href: url, download: fileName, hidden: true });
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+export function copyButton(text, label = "Copy") {
+  return button(label, async () => {
+    await navigator.clipboard.writeText(text);
+    toast("Copied");
+  }, { name: "bx-copy" });
+}
+
+// Asks for the exact name before an action that cannot be undone.
+export function typeToConfirm({ title, body, name, action }) {
+  return new Promise((resolve) => {
+    let typed = "";
+    const go = el("button.button.button-danger", { type: "submit", disabled: true }, action);
+    const finish = (answer) => {
+      dialog.close();
+      dialog.remove();
+      resolve(answer);
+    };
+    const dialog = el(
+      "dialog.dialog",
+      { oncancel: () => resolve(false) },
+      el(
+        "form.dialog-form",
+        {
+          onsubmit: (event) => {
+            event.preventDefault();
+            if (typed === name) finish(true);
+          },
+        },
+        el("h2", title),
+        el("p", body),
+        field(`Type ${name} to confirm`, input("", (value) => {
+          typed = value.trim();
+          go.disabled = typed !== name;
+        }, { autocomplete: "off", spellcheck: "false" })),
+        el(
+          "div.dialog-actions",
+          el("button.button.button-plain", { type: "button", onclick: () => finish(false) }, "Keep it"),
+          go,
+        ),
+      ),
+    );
+    document.body.append(dialog);
+    dialog.showModal();
+  });
+}
+
+const CAPTCHAS = CHALLENGE_TYPES.filter(([value]) => value !== "js_pow");
+
+export const VERDICTS = [
+  ["pass", "Allow"],
+  ["challenge", "Challenge"],
+  ["js", "JS challenge"],
+  ["captcha", "Captcha"],
+  ["drop", "Block"],
+  ["full-drop", "Block + ban"],
+];
+
+function verdictOf(rule) {
+  const { action, challenge } = actionOf(rule);
+  if (action !== "challenge") return action;
+  if (!challenge) return "challenge";
+  return challenge === "js_pow" ? "js" : "captcha";
+}
+
+// The rule matrix's action: one row of choices instead of a menu, plus the ban length or the captcha
+// kind where those apply. Emits the same shapes as `actionControl`.
+export function verdictControl(rule, onChange, label, { defaultBanSecs, allow = VERDICTS.map(([value]) => value) } = {}) {
+  const current = actionOf(rule);
+  let verdict = verdictOf(rule);
+  let banSecs = current.ban_secs ?? null;
+  let captcha = current.challenge && current.challenge !== "js_pow" ? current.challenge : "total_basic";
+
+  const seconds = el("input.input.input-number", {
+    type: "number",
+    min: 0,
+    placeholder: defaultBanSecs ? `${defaultBanSecs}s` : "seconds",
+    value: banSecs ?? "",
+    title: "Ban length in seconds. Leave empty for the domain default.",
+    "aria-label": `${label}: ban length in seconds`,
+    oninput: (event) => {
+      banSecs = event.target.value === "" ? null : Number(event.target.value);
+      emit();
+    },
+  });
+  const kind = select(captcha, CAPTCHAS, (value) => {
+    captcha = value;
+    emit();
+  }, { "aria-label": `${label}: captcha kind` });
+  const extra = el("div.verdict-extra");
+  const group = el("div.verdicts", { role: "radiogroup", "aria-label": label });
+
+  function emit() {
+    if (verdict === "full-drop" && banSecs !== null) onChange({ action: "full-drop", ban_secs: banSecs });
+    else if (verdict === "js") onChange({ action: "challenge", challenge: "js_pow" });
+    else if (verdict === "captcha") onChange({ action: "challenge", challenge: captcha });
+    else onChange(verdict);
+  }
+
+  function draw() {
+    group.replaceChildren(
+      ...VERDICTS.filter(([value]) => allow.includes(value)).map(([value, text]) =>
+        el(
+          "button",
+          {
+            type: "button",
+            role: "radio",
+            "data-verdict": value,
+            "aria-checked": value === verdict ? "true" : "false",
+            onclick: () => {
+              verdict = value;
+              draw();
+              emit();
+            },
+          },
+          text,
+        ),
+      ),
+    );
+    extra.replaceChildren(
+      ...(verdict === "full-drop" ? [seconds] : []),
+      ...(verdict === "captcha" ? [kind] : []),
+    );
+  }
+  draw();
+  return el("div.matrix-controls", group, extra);
+}
+
+export function matrixRow(name, hint, control) {
+  return el("div.matrix-row", el("div.matrix-name", el("strong", name), hint && el("span.hint", hint)), control);
+}
+
+export function infoDialog(title, ...content) {
+  const close = () => {
+    dialog.close();
+    dialog.remove();
+  };
+  const dialog = el(
+    "dialog.dialog",
+    { oncancel: () => dialog.remove() },
+    el("h2", title),
+    content,
+    el("div.dialog-actions", el("button.button", { type: "button", onclick: close }, "Close")),
+  );
+  document.body.append(dialog);
+  dialog.showModal();
+  return dialog;
+}

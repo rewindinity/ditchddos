@@ -35,7 +35,33 @@ const MODES = [["baseline", "Above normal traffic"], ["fixed", "Above fixed thre
 
 const parseList = (text) => text.split(",").map((part) => part.trim()).filter(Boolean);
 
-function webhookCard(hook, remove, touch) {
+function domainChoice(hook, domainNames, touch) {
+  const summary = el("summary");
+  const label = () => {
+    const chosen = hook.domains ?? [];
+    summary.textContent = chosen.length === 0 ? "Every domain" : chosen.join(", ");
+  };
+  label();
+  const known = [...new Set([...domainNames, ...(hook.domains ?? [])])].sort();
+  return field("Domains", el(
+    "details.ua-limits",
+    summary,
+    el("p.hint", "Leave all off for every domain. Node events, such as a worker going down, always go out."),
+    el(
+      "div.toggle-list",
+      known.map((name) => toggle((hook.domains ?? []).includes(name), (on) => {
+        const chosen = new Set(hook.domains ?? []);
+        if (on) chosen.add(name);
+        else chosen.delete(name);
+        hook.domains = [...chosen].sort();
+        label();
+        touch();
+      }, name)),
+    ),
+  ));
+}
+
+function webhookCard(hook, remove, touch, domainNames) {
   const events = el(
     "div.toggle-list",
     EVENTS.map(([key, label]) =>
@@ -55,14 +81,12 @@ function webhookCard(hook, remove, touch) {
         autocomplete: "off",
         placeholder: hook.url_set ? "Saved. Leave empty to keep it." : "https://discord.com/api/webhooks/…",
       })),
-      field("Domains", input((hook.domains ?? []).join(", "), (value) => { hook.domains = parseList(value); touch(); }, {
-        placeholder: "Every domain",
-      }), "Limits domain events; node events always go out."),
       field("Mention role ID", input(hook.mention_role_id ?? "", (value) => { hook.mention_role_id = value.trim() || null; touch(); }, {
         class: "input mono",
         placeholder: "None",
       }), "Mentioned when an attack starts or an alert fires."),
     ),
+    domainChoice(hook, domainNames, touch),
     field("Events", events),
     el(
       "div.table-tools",
@@ -151,7 +175,7 @@ function thresholds(detection, domains, touch) {
       field("Ends after (seconds)", numberInput(detection.end_after_secs, set("end_after_secs"))),
       field("Update the message every (seconds)", numberInput(detection.update_every_secs, set("update_every_secs"))),
     ),
-    el("h3.subhead", "Per domain"),
+    el("h3.subhead", "Per-domain alert thresholds"),
     overrides,
   );
 }
@@ -246,31 +270,57 @@ export async function render(root) {
   function draw() {
     draft = structuredClone(data);
     for (const hook of draft.webhooks) hook.saved_name = hook.name;
-    const hooks = el("div.webhooks");
+    const everywhere = el("div.webhooks");
+    const scoped = el("div.webhooks");
+    let adding = "";
     const drawHooks = () => {
-      clear(hooks).append(
-        ...(draft.webhooks.length === 0
-          ? [empty("No webhooks", "Add a Discord webhook to hear about attacks and failures.")]
-          : draft.webhooks.map((hook) =>
-              webhookCard(hook, async () => {
-                draft.webhooks = draft.webhooks.filter((other) => other !== hook);
-                drawHooks();
-                form.touch();
-              }, form.touch),
-            )),
+      const card = (hook) => webhookCard(hook, async () => {
+        draft.webhooks = draft.webhooks.filter((other) => other !== hook);
+        drawHooks();
+        form.touch();
+      }, form.touch, domainNames);
+      const global = draft.webhooks.filter((hook) => !(hook.domains ?? []).length);
+      const perDomain = draft.webhooks.filter((hook) => (hook.domains ?? []).length);
+      clear(everywhere).append(
+        ...(global.length === 0
+          ? [empty("No webhook for everything", "Add a Discord webhook to hear about attacks, expiring certificates and failures.")]
+          : global.map(card)),
+      );
+      clear(scoped).append(
+        ...(perDomain.length === 0
+          ? [el("p.hint", "No domain has a webhook of its own.")]
+          : perDomain.map(card)),
       );
     };
     drawHooks();
     clear(body).append(
       section(
         "Discord webhooks",
-        "Kept on this node, so a cluster push never carries a webhook URL.",
-        hooks,
+        "Every event from every domain: L7 and L3 attacks starting and ending, certificates, Under Attack mode, nodes and feeds. Kept on this node, so a cluster push never carries a webhook URL.",
+        everywhere,
         button("Add webhook", async () => {
           draft.webhooks.push({ name: "", events: EVENTS.map(([key]) => key), domains: [], mention_role_id: null, url_set: false });
           drawHooks();
           form.touch();
         }, { name: "bx-plus" }),
+      ),
+      section(
+        "Per-domain webhooks",
+        "A channel of its own for one domain or a few, such as the team that runs it. Their attack thresholds are set below.",
+        scoped,
+        el(
+          "div.table-tools",
+          select("", [["", "Pick a domain"], ...domainNames.map((name) => [name, name])], (value) => { adding = value; }, { "aria-label": "Domain for the new webhook" }),
+          button("Add webhook for this domain", async () => {
+            if (!adding) {
+              toast("Pick a domain first.", "bad");
+              return;
+            }
+            draft.webhooks.push({ name: adding, events: ["attack_l7", "cert_renewal_failed", "cert_expiring", "under_attack_on", "under_attack_off"], domains: [adding], mention_role_id: null, url_set: false });
+            drawHooks();
+            form.touch();
+          }, { name: "bx-plus" }),
+        ),
       ),
       thresholds(draft.attack_detection, domainNames, form.touch),
       incidentsSection(data.incidents),
@@ -282,6 +332,6 @@ export async function render(root) {
     draw();
   });
   draw();
-  root.append(header("Notifications", "Where attacks and failures are reported."), body, form.bar);
+  root.append(header("Notifications", "Where attacks and failures are reported, for every domain or for one."), body, form.bar);
   return () => form.clean();
 }

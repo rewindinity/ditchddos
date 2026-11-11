@@ -40,8 +40,10 @@ pub async fn reset_password(config_path: &Path, password: &str) -> Result<String
         .await
         .map_err(|err| err.to_string())?
         .ok_or("no randomness available")?;
+    // Whoever took the account may have left tokens behind.
     let config = edit(config_path, |config| {
-        config.panel.password_hash = Some(hash)
+        config.panel.password_hash = Some(hash);
+        config.panel.api_tokens.clear();
     })
     .await?;
     if let Some(base_dir) = config_path.parent() {

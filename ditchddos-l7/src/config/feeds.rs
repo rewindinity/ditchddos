@@ -104,6 +104,7 @@ pub enum FeedCategory {
     Malicious,
     Geoip,
     Proxies,
+    Bots,
 }
 
 impl FeedCategory {
@@ -114,6 +115,7 @@ impl FeedCategory {
             Self::Malicious => "malicious",
             Self::Geoip => "geoip",
             Self::Proxies => "proxies",
+            Self::Bots => "bots",
         }
     }
 
@@ -131,6 +133,9 @@ pub enum FeedFormat {
     Plain,
     /// The first whitespace-separated field of each line that is an address or prefix.
     Columns,
+    /// Every quoted string that is an address or prefix, wherever it sits, as in the JSON lists
+    /// search engines publish for their crawlers.
+    Json,
     /// A country database: one CSV holding every country, plain, gzipped or zipped.
     Csv,
     /// A `.tar.gz` or `.zip` of `<ISO>.cidr` or `<ISO>.txt` files.

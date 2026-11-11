@@ -84,6 +84,39 @@ fn check_xdp_limits(config: &DitchConfig) -> Result<(), String> {
 
 const MAX_USERNAME_CHARS: usize = 64;
 
+fn check_panel_extras(panel: &crate::config::PanelConfig) -> Result<(), String> {
+    use crate::config::{MAX_API_TOKENS, MAX_BACKUP_KEEP};
+    let backups = &panel.backups;
+    if backups.every_hours > 24 * 365 {
+        return Err("panel.backups.every_hours must be at most a year".to_string());
+    }
+    if !(1..=MAX_BACKUP_KEEP).contains(&backups.keep) {
+        return Err(format!("panel.backups.keep must be 1 to {MAX_BACKUP_KEEP}"));
+    }
+    let tokens = &panel.api_tokens;
+    if tokens.len() > MAX_API_TOKENS {
+        return Err(format!(
+            "panel.api_tokens holds at most {MAX_API_TOKENS} tokens"
+        ));
+    }
+    let mut ids = std::collections::HashSet::new();
+    for token in tokens {
+        let hex = |text: &str, len: usize| {
+            text.len() == len && text.bytes().all(|byte| byte.is_ascii_hexdigit())
+        };
+        if !hex(&token.id, 12) || !hex(&token.digest, 64) {
+            return Err(format!(
+                "panel.api_tokens `{}` needs a 12-digit hex id and a SHA-256 digest",
+                token.name
+            ));
+        }
+        if !ids.insert(token.id.as_str()) {
+            return Err(format!("panel.api_tokens id `{}` appears twice", token.id));
+        }
+    }
+    Ok(())
+}
+
 fn check_panel(config: &DitchConfig) -> Result<(), String> {
     let panel = &config.panel;
     let username = &panel.admin_username;
@@ -98,6 +131,7 @@ fn check_panel(config: &DitchConfig) -> Result<(), String> {
         ));
     }
     validate_panel_secrets(panel)?;
+    check_panel_extras(panel)?;
 
     let host = panel
         .host

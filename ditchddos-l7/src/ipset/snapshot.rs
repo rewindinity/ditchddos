@@ -13,6 +13,8 @@ pub enum IpSetCategory {
     Proxies,
     /// `AS<n>` sets and `group-<name>` unions of them.
     Asn,
+    /// Networks that search crawlers really crawl from, which their User-Agents are checked against.
+    Bots,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,6 +42,7 @@ struct Membership {
     country: Option<usize>,
     malicious: bool,
     uptime_monitor: bool,
+    verified_bot: bool,
     /// Sorted indices into [`IpSetSnapshot::sets`].
     sets: Vec<usize>,
     /// The ASN sets holding the most specific ASN prefix of the chain, which decide when a
@@ -56,6 +59,7 @@ impl Membership {
             IpSetCategory::GeoIp => {}
             IpSetCategory::Malicious => self.malicious = true,
             IpSetCategory::Uptime => self.uptime_monitor = true,
+            IpSetCategory::Bots => self.verified_bot = true,
             IpSetCategory::Proxies | IpSetCategory::Asn => {}
         }
     }
@@ -72,6 +76,7 @@ pub struct IpSetSnapshot {
     /// Interned: nearly all entries of a GeoIP list share one membership.
     memberships: Vec<Membership>,
     sets: Vec<IpSetInfo>,
+    has_bots: bool,
 }
 
 impl IpSetSnapshot {
@@ -92,11 +97,15 @@ impl IpSetSnapshot {
         entries.sort_unstable();
         entries.dedup();
 
+        let has_bots = sets
+            .iter()
+            .any(|set| set.category == IpSetCategory::Bots && set.in_l7);
         let mut snapshot = Self {
             generation,
             table: IpNetworkTable::new(),
             memberships: Vec::new(),
             sets,
+            has_bots,
         };
         snapshot.insert_sorted_entries(&entries);
         snapshot
@@ -251,6 +260,19 @@ impl<'a> IpSetLookup<'a> {
         self.membership.is_some_and(|m| m.uptime_monitor)
     }
 
+    #[inline]
+    #[must_use]
+    pub fn is_verified_bot(&self) -> bool {
+        self.membership.is_some_and(|m| m.verified_bot)
+    }
+
+    /// Whether any `bots` set is loaded, without which no crawler can be told from an impostor.
+    #[inline]
+    #[must_use]
+    pub const fn bots_known(&self) -> bool {
+        self.snapshot.has_bots
+    }
+
     pub fn sets(&self) -> impl Iterator<Item = &'a IpSetInfo> + use<'a> {
         let snapshot = self.snapshot;
         self.membership
@@ -304,6 +326,29 @@ mod tests {
 
     fn geoip(name: &str, entries: &[&str]) -> LoadedSet {
         loaded(IpSetCategory::GeoIp, name, entries)
+    }
+
+    #[test]
+    fn crawler_networks_mark_verified_bots_and_say_they_are_known() {
+        let without = IpSetSnapshot::build(1, vec![geoip("US", &["66.0.0.0/8"])]);
+        assert!(
+            !without
+                .lookup("66.249.66.1".parse().expect("ip"))
+                .bots_known()
+        );
+
+        let with = IpSetSnapshot::build(
+            2,
+            vec![
+                geoip("US", &["66.0.0.0/8"]),
+                loaded(IpSetCategory::Bots, "googlebot", &["66.249.64.0/19"]),
+            ],
+        );
+        let crawler = with.lookup("66.249.66.1".parse().expect("ip"));
+        let impostor = with.lookup("66.1.2.3".parse().expect("ip"));
+        assert!(crawler.bots_known() && crawler.is_verified_bot());
+        assert_eq!(crawler.country(), Some("US"));
+        assert!(impostor.bots_known() && !impostor.is_verified_bot());
     }
 
     fn malicious(name: &str, entries: &[&str]) -> LoadedSet {

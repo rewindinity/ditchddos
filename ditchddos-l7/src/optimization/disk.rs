@@ -309,6 +309,34 @@ impl DiskTier {
         }
     }
 
+    pub(crate) fn entries(
+        &self,
+        wanted: &impl Fn(&CacheKey) -> bool,
+    ) -> Vec<super::cache::CacheEntryInfo> {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| {
+                u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+            });
+        self.lock()
+            .entries
+            .iter()
+            .filter(|(key, _)| wanted(key))
+            .map(|(key, meta)| super::cache::CacheEntryInfo {
+                host: key.host.clone(),
+                uri: key.uri.clone(),
+                variant: key.variant.label().to_owned(),
+                tier: "disk".to_owned(),
+                status: None,
+                bytes: meta.size,
+                age_secs: None,
+                ttl_left_secs: meta.expires_unix_ms.saturating_sub(now_ms) / 1000,
+                tags: meta.tags.clone(),
+                rule_id: None,
+            })
+            .collect()
+    }
+
     pub(crate) fn remove_matching(
         self: &Arc<Self>,
         matches: impl Fn(&CacheKey, &[String]) -> bool,

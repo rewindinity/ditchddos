@@ -1,8 +1,9 @@
 use super::decode::{Leniency, fully_decoded, percent_decoded_once};
+use super::inject::{self, InjectionKind};
 use super::lfi::{self, LfiRule, LfiTargets, Placement};
 use super::policy::{IpList, WafConfigError};
 use super::{WafDecision, WafRequest, WafRule, WafVerdict};
-use crate::config::{DomainConfig, MAX_LFI_BODY_BYTES, PathMatchType};
+use crate::config::{DomainConfig, InjectionConfig, MAX_LFI_BODY_BYTES, PathMatchType, RuleAction};
 use crate::ipset::parse_cidr_entry;
 use http::Uri;
 use regex::{Regex, RegexBuilder};
@@ -183,7 +184,76 @@ impl CustomRule {
 pub(super) struct PathPolicy {
     builtin: Option<WafVerdict>,
     lfi: Option<LfiPolicy>,
+    injections: Vec<InjectionPolicy>,
     custom_rules: Vec<CustomRule>,
+}
+
+pub(super) struct InjectionPolicy {
+    pub(super) kind: InjectionKind,
+    pub(super) verdict: WafVerdict,
+    inspect_path: bool,
+    inspect_query: bool,
+    inspect_cookies: bool,
+    pub(super) body_bytes: usize,
+}
+
+impl InjectionPolicy {
+    fn compile(
+        kind: InjectionKind,
+        config: &InjectionConfig,
+        domain: &DomainConfig,
+        verdict: impl Fn(RuleAction) -> WafVerdict,
+        errors: &mut Vec<WafConfigError>,
+    ) -> Option<Self> {
+        if !config.enabled {
+            return None;
+        }
+        if config.inspect_form_body_bytes > MAX_LFI_BODY_BYTES {
+            errors.push(WafConfigError::InjectionBodyTooLarge {
+                domain: domain.domain.clone(),
+                filter: kind.config_name(),
+                bytes: config.inspect_form_body_bytes,
+                max: MAX_LFI_BODY_BYTES,
+            });
+        }
+        let body_limit = config
+            .inspect_form_body_bytes
+            .min(MAX_LFI_BODY_BYTES)
+            .min(domain.limits.max_request_body_size);
+        Some(Self {
+            kind,
+            verdict: verdict(config.action),
+            inspect_path: config.inspect_path,
+            inspect_query: config.inspect_query,
+            inspect_cookies: config.inspect_cookies,
+            body_bytes: usize::try_from(body_limit).unwrap_or(usize::MAX),
+        })
+        .filter(|policy| policy.verdict.stops_pipeline())
+    }
+
+    fn inspect(&self, request: &WafRequest<'_>) -> Option<&'static str> {
+        let uri = request.req.uri();
+        let path = self
+            .inspect_path
+            .then(|| inject::scan(uri.path().as_bytes(), self.kind))
+            .flatten();
+        path.or_else(|| {
+            uri.query()
+                .filter(|_| self.inspect_query)
+                .and_then(|query| {
+                    lfi::query_fields(query.as_bytes())
+                        .find_map(|value| inject::scan(value, self.kind))
+                })
+        })
+        .or_else(|| {
+            self.inspect_cookies
+                .then(|| {
+                    lfi::cookie_fields(request.req.headers())
+                        .find_map(|value| inject::scan(value, self.kind))
+                })
+                .flatten()
+        })
+    }
 }
 
 pub(super) struct LfiPolicy {
@@ -207,6 +277,10 @@ impl LfiPolicy {
 impl PathPolicy {
     pub(super) fn lfi(&self) -> Option<&LfiPolicy> {
         self.lfi.as_ref()
+    }
+
+    pub(super) fn injections(&self) -> &[InjectionPolicy] {
+        &self.injections
     }
 }
 
@@ -289,7 +363,18 @@ impl PathPolicy {
             .min(MAX_LFI_BODY_BYTES)
             .min(domain.limits.max_request_body_size);
 
+        let injections = [
+            (InjectionKind::Sqli, &filter.sqli),
+            (InjectionKind::Xss, &filter.xss),
+        ]
+        .into_iter()
+        .filter_map(|(kind, config)| {
+            InjectionPolicy::compile(kind, config, domain, verdict, errors)
+        })
+        .collect();
+
         Self {
+            injections,
             builtin: filter
                 .builtin_security_filters
                 .then(|| verdict(filter.builtin_action))
@@ -348,6 +433,14 @@ impl WafRule for PathFilter {
             && request.settle(lfi.verdict).stops_pipeline()
         {
             return Some(WafDecision::new(rule.rule_id(), lfi.verdict));
+        }
+
+        for injection in &policy.injections {
+            if let Some(rule_id) = injection.inspect(request)
+                && request.settle(injection.verdict).stops_pipeline()
+            {
+                return Some(WafDecision::new(rule_id, injection.verdict));
+            }
         }
 
         let rule = policy

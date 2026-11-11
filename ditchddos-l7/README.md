@@ -15,6 +15,17 @@ make                 # cargo build --release --locked
 cargo test           # the PostgreSQL tests are #[ignore]d without a server
 ```
 
+`compose.yaml` runs a development PostgreSQL on `127.0.0.1:5432` and `[::1]:5432` for those tests:
+
+```sh
+docker compose up -d --wait
+DITCHDDOS_TEST_POSTGRES_URL=postgres://ditch:ditch@127.0.0.1/ditch \
+    cargo test --test telemetry_postgres --test panel_postgres --test config_database -- --ignored
+docker compose down          # add -v to drop the data volume
+```
+
+The same URL works as `telemetry.postgres_url` or `database_config_url` for a local node.
+
 Release builds use thin LTO and a single codegen unit, which take about two and a half minutes on 24
 cores and make a faster binary.
 
@@ -143,7 +154,7 @@ has a default, so a file needs only what differs; the panel edits all of it. A n
 | `node_id`          | Unique per node: telemetry rows and `ditch_configs` rows are keyed by it.                                                  |
 | `server_secret_key`| Signs clearance cookies and challenge tokens. Generated when missing or weak; shared across a cluster.                      |
 | `listeners`        | Bind addresses, ACME contact, connection limits, HTTP/1.1, HTTP/2 and QUIC limits, trusted proxies and PROXY protocol.     |
-| `panel`            | Admin username, password hash, TOTP, session lifetime, `host` and `tls`.                                                   |
+| `panel`            | Admin username, password hash, TOTP, session lifetime, `host`, `tls`, `appearance`, `api_tokens` and `backups`, below.      |
 | `cluster`          | `api_key`, `worker_nodes` (panel), `api_bind` (worker), `tls` with `cert_path`, `key_path`, `ca_path` for mTLS.            |
 | `acme`             | `auto_renew` (on) and `renew_before_days` (7), which a domain may override.                                                |
 | `xdp`              | `bpf_pin_dir`, `preset_*` switches, `.cidr` sets to mirror into the tries, `limits` and the node's `node_limits`.          |
@@ -180,7 +191,7 @@ Each entry of `domains`:
 | `protocols`    | `http1`, `http2`, `http3`, `tls12`, `tls13`, all on.                                                                       |
 | `limits`       | Request body (2 MiB), backend timeouts, WebSocket limits, streams per connection.                                          |
 | `optimization` | Gzip (on, from 1 KiB) and the cache: ordered `cache.rules`, or the legacy extension list (on, 1 h), below.                |
-| `waf`          | IP lists, malicious, ASN and GeoIP set rules, anti-bot and JA4 actions, path filter with `lfi`, rate limits (100 requests in 10 s, then a challenge; 300, then a one-hour ban), per-path rate limits, and `under_attack` overrides. |
+| `waf`          | IP lists, malicious, ASN and GeoIP set rules, anti-bot and JA4 actions with `custom_user_agents` and `unverified_crawler_action`, path filter with `lfi`, `sqli` and `xss`, rate limits (100 requests in 10 s, then a challenge; 300, then a one-hour ban), per-path rate limits, `under_attack` overrides, and `paused`, which forwards everything without rules, challenges or Under Attack mode (bans still apply). |
 | `challenge`    | `active_type` (`js_pow`, `total_basic`, `math`, `color`, `balloons`, `turnstile`), tiers, clearance lifetime (30 min), proof-of-work difficulty. |
 | `uptime_monitor` | Lets uptime monitors through without challenges, verified by IP, user agent or both.                                     |
 | `error_pages`  | `empty_body`, `default_template` or `custom_html` with templates in `templates/errors/`.                                  |
@@ -196,8 +207,9 @@ enforces), or an object such as `{ "action": "full-drop", "ban_secs": 86400 }` o
 `{ "cron": "15 */6 * * *" }`) into `ipsets/<category>/<name>.cidr`, through guards that drop prefixes
 broader than `/8` or `/16`, non-global addresses and protected ones from drop lists, refuse a result
 under `min_entries` and hold one that shrank under `max_shrink_ratio` until "Apply anyway". Presets:
-`hetrixtools`, `uptimerobot`, `betterstack` (uptime monitors) and `bitwire_inbound` (bad networks,
-every 6 h, up to 128 MiB). `"layers": ["xdp"]` on a malicious or GeoIP source keeps the list out of
+`hetrixtools`, `uptimerobot`, `betterstack` (uptime monitors), `bitwire_inbound` (bad networks,
+every 6 h, up to 128 MiB), and `googlebot` and `bingbot` (known bots, daily, in the `json` format,
+which takes every quoted address or prefix). `"layers": ["xdp"]` on a malicious or GeoIP source keeps the list out of
 L7's table while XDP enforces it whole; L7 loads it again within a second when XDP stops, and keeps
 it on nodes with `trusted_proxies`, since XDP sees only the proxy there.
 
@@ -363,6 +375,41 @@ bytes in the path, the query (`inspect_query`), cookies (`inspect_cookies`) and 
 `extra_targets` adds files of your own to the built-in list. Each finding has its own rule ID
 (`lfi-traversal`, `lfi-target`, `lfi-wrapper`, `lfi-nul`) in logs and metrics.
 
+### SQL injection, XSS and User-Agent rules
+
+`waf.path_filter.sqli` and `waf.path_filter.xss` are off by default, since their patterns can appear
+in honest input. Each takes `enabled`, `action` (`drop` by default), `inspect_path`,
+`inspect_query`, `inspect_cookies` and `inspect_form_body_bytes`, and decodes values as the LFI
+filter does, plus numeric HTML entities for XSS. Rule IDs name what matched: `sqli-tautology`,
+`sqli-union`, `sqli-stacked`, `sqli-time`, `sqli-comment`, `sqli-function`, `sqli-schema`,
+`xss-script`, `xss-handler`, `xss-uri`, `xss-tag`, `xss-dom` and `xss-attribute`. When several
+filters read form bodies, the largest limit is buffered and each filter reads up to its own.
+
+`waf.anti_bot.custom_user_agents` is checked before the built-in bot categories, in order:
+`{ "id", "pattern", "match_type": "contains" | "exact" | "regex", "action" }`, with rule ID `ua:<id>`;
+`pass` exempts a client from the categories. `unverified_crawler_action` (`pass` by default) applies
+to a crawler User-Agent from outside every `ipsets/bots/` set, as `bot:unverified-crawler`, and only
+once at least one such set is loaded.
+
+### Panel API tokens, restore points and appearance
+
+`panel.api_tokens` holds tokens for scripts, made under Account: send `Authorization: Bearer ddp_…`
+to `/api`. Only a SHA-256 digest is stored, a token is shown once, `read` tokens may only `GET`, and
+no token reaches the account routes. `ditchddos admin` password resets revoke them all.
+
+`panel.backups` (`every_hours`, 0 is off; `keep`, 14; `include_sets`; `include_templates`) writes
+restore points to `state/backups/` (`0600`, secrets kept). The routes are `GET /api/backup/points`,
+`POST /api/backup/points`, `PUT /api/backup/schedule`, `GET` and `DELETE /api/backup/points/{name}`,
+and `POST /api/backup/points/{name}/preview|apply`.
+
+`panel.appearance` is `{ "theme": "dark" | "light", "accent": "orange" | "red" | "blue" | "green" |
+"purple" | "yellow" }`, which the panel also keeps in the browser so it applies before the first paint.
+
+Other routes the panel's views use: `GET /api/analytics?hours=&domain=` (series, per-domain totals and
+top lists from the request logs), `GET /api/traffic/domains` (the live window of every domain),
+`GET /api/overview?domain=`, `GET /api/domains/{name}/cache?search=` (what each node has cached) and
+`GET /api/domains/{name}/error-pages/{status}` (a sandboxed preview of the saved page).
+
 ### SYN proxy and QUIC validation
 
 `xdp.synproxy` sets `mode` (`off`, `on`, `auto`), when `auto` turns it on (`auto_above_pps` SYNs a
@@ -376,18 +423,29 @@ unknown versions. The L3 README explains both.
 ```
 /etc/ditchddos/
 ├── config.json
-├── ipsets/{geoip,malicious,uptime,proxies,asn}/*.cidr
+├── ipsets/{geoip,malicious,uptime,proxies,asn,bots}/*.cidr
 ├── certs/acme/       issued certificates and the ACME account
 ├── certs/custom/     certificates you provide
 ├── certs/cluster/    the cluster CA and certificates made by the setup
 ├── templates/errors/ custom error pages
 ├── state/            bans, ban snapshot, Under Attack switches, panel certificate, activity log,
-│                     control socket (0700)
+│                     restore points in backups/, control socket (0700)
 ├── setup-token       while the browser setup waits
 └── panel-initial-password   only for a hand-written file without a password hash
 ```
 
 ## Upgrade notes
+
+From Stage 7 to the panel overhaul:
+
+1. **Update every node together.** A new set category, `bots`, is synced as files of that kind, which
+   older workers refuse.
+2. **New keys**, all with defaults: `panel.appearance`, `panel.api_tokens`, `panel.backups`,
+   `waf.paused`, `waf.path_filter.sqli`, `waf.path_filter.xss`, `waf.anti_bot.custom_user_agents`,
+   `waf.anti_bot.unverified_crawler_action`, the `bots` feed category and the `json` feed format.
+3. **Panel addresses.** Views moved: a domain's pages are under `#/d/<domain>/…`, the firewall is
+   `#/xdp` and statistics are `#/analytics`; old bookmarks are redirected. The panel's CSP now allows
+   `frame-src 'self'` for the error page preview.
 
 From 6.18 to Stage 7:
 

@@ -30,6 +30,7 @@ pub enum FileKind {
     Proxies,
     /// `AS<n>.cidr` and `group-<name>.cidr`.
     Asn,
+    Bots,
     Template,
     /// `state/bans.json`, the manual bans.
     Bans,
@@ -40,12 +41,13 @@ pub enum FileKind {
 }
 
 impl FileKind {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Geoip,
         Self::Malicious,
         Self::Uptime,
         Self::Proxies,
         Self::Asn,
+        Self::Bots,
         Self::Template,
         Self::Bans,
         Self::UnderAttack,
@@ -60,6 +62,7 @@ impl FileKind {
             Self::Uptime => "uptime",
             Self::Proxies => "proxies",
             Self::Asn => "asn",
+            Self::Bots => "bots",
             Self::Template => "template",
             Self::Bans => "bans",
             Self::UnderAttack => "under_attack",
@@ -76,7 +79,7 @@ impl FileKind {
     pub const fn max_bytes(self) -> usize {
         match self {
             Self::Malicious => MAX_MALICIOUS_BYTES,
-            Self::Geoip | Self::Uptime | Self::Proxies | Self::Asn => MAX_CIDR_BYTES,
+            Self::Geoip | Self::Uptime | Self::Proxies | Self::Asn | Self::Bots => MAX_CIDR_BYTES,
             Self::Template => MAX_TEMPLATE_BYTES as usize,
             Self::Bans => MAX_BANS_BYTES,
             Self::UnderAttack => MAX_UNDER_ATTACK_BYTES,
@@ -91,6 +94,7 @@ impl FileKind {
             Self::Uptime => layout.ipsets_uptime_dir(),
             Self::Proxies => layout.ipsets_proxies_dir(),
             Self::Asn => layout.ipsets_asn_dir(),
+            Self::Bots => layout.ipsets_bots_dir(),
             Self::Template => layout.templates_errors_dir(),
             Self::Bans | Self::UnderAttack => layout.state_dir(),
             Self::Certificate => layout.certs_custom_dir(),
@@ -116,9 +120,12 @@ impl FileKind {
         };
 
         let (depth, suffix_matches) = match self {
-            Self::Geoip | Self::Malicious | Self::Uptime | Self::Proxies | Self::Asn => {
-                (1, has_suffix("cidr"))
-            }
+            Self::Geoip
+            | Self::Malicious
+            | Self::Uptime
+            | Self::Proxies
+            | Self::Asn
+            | Self::Bots => (1, has_suffix("cidr")),
             Self::Template => (MAX_TEMPLATE_DEPTH, has_suffix("html") || has_suffix("htm")),
             Self::Bans => return name == BANS_FILE,
             Self::UnderAttack => return name == UNDER_ATTACK_FILE,
@@ -138,7 +145,12 @@ impl FileKind {
             Self::Bans => parse_ban_list(bytes).is_ok(),
             Self::UnderAttack => crate::under_attack::parse_entries(bytes).is_ok(),
             Self::Certificate => bytes.windows(11).any(|window| window == b"-----BEGIN "),
-            Self::Geoip | Self::Malicious | Self::Uptime | Self::Proxies | Self::Asn => {
+            Self::Geoip
+            | Self::Malicious
+            | Self::Uptime
+            | Self::Proxies
+            | Self::Asn
+            | Self::Bots => {
                 let parsed = parse_cidr_list(&String::from_utf8_lossy(bytes));
                 parsed.first_invalid.is_none() || !parsed.networks.is_empty()
             }

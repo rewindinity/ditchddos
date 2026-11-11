@@ -135,7 +135,7 @@ pub fn parse(
                 ranges(&bytes, csv.header, &columns, wanted, floors, &mut out);
             }
         }
-        (FeedFormat::Plain | FeedFormat::Columns, _) => {
+        (FeedFormat::Plain | FeedFormat::Columns | FeedFormat::Json, _) => {
             return Err("not a country database format".to_string());
         }
     }

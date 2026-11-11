@@ -35,6 +35,17 @@ use tracing::{debug, info, warn};
 
 pub const ACME_CHALLENGE_PREFIX: &str = "/.well-known/acme-challenge/";
 pub const DEFAULT_ACME_CHECK_INTERVAL: Duration = Duration::from_secs(12 * 60 * 60);
+/// Let's Encrypt validates from several network perspectives, which can outlast the crate's
+/// default of about 16 seconds of polling.
+pub const ACME_VALIDATION_TIMEOUT: Duration = Duration::from_secs(120);
+
+#[must_use]
+pub const fn default_retry_policy() -> RetryPolicy {
+    RetryPolicy::new()
+        .initial_delay(Duration::from_secs(1))
+        .backoff(1.5)
+        .timeout(ACME_VALIDATION_TIMEOUT)
+}
 
 #[derive(Debug, Error)]
 pub enum AcmeError {
@@ -61,6 +72,9 @@ pub enum AcmeError {
 
     #[error("ACME order for `{domain}` did not reach Ready status (got `{status:?}`)")]
     OrderNotReady { domain: String, status: OrderStatus },
+
+    #[error("the ACME CA could not validate `{domain}`: {reason}")]
+    Validation { domain: String, reason: String },
 
     #[error("failed to persist ACME file `{path}`: {source}")]
     PersistFile {
@@ -240,7 +254,7 @@ impl AcmeManagerBuilder {
             cert_registry,
             challenge_store,
             check_interval: DEFAULT_ACME_CHECK_INTERVAL,
-            retry_policy: RetryPolicy::new(),
+            retry_policy: default_retry_policy(),
             directory_url_override: None,
             transport: AcmeHttpTransport::PlatformTls,
             panel_registry: None,
@@ -843,12 +857,21 @@ impl AcmeManager {
         }
 
         if order.state().status != OrderStatus::Ready {
-            let status = order.poll_ready(&self.retry_policy).await?;
-            if status != OrderStatus::Ready {
-                return Err(AcmeError::OrderNotReady {
-                    domain: domain.to_string(),
-                    status,
-                });
+            match order.poll_ready(&self.retry_policy).await {
+                Ok(OrderStatus::Ready) => {}
+                Ok(OrderStatus::Invalid) | Err(instant_acme::Error::Timeout(_)) => {
+                    return Err(AcmeError::Validation {
+                        domain: domain.to_string(),
+                        reason: validation_failure(&mut order).await,
+                    });
+                }
+                Ok(status) => {
+                    return Err(AcmeError::OrderNotReady {
+                        domain: domain.to_string(),
+                        status,
+                    });
+                }
+                Err(err) => return Err(err.into()),
             }
         }
         drop(challenge_guards);
@@ -981,6 +1004,46 @@ fn certificate_id(cert: &RegisteredCert) -> Option<CertificateIdentifier<'static
     CertificateIdentifier::try_from(leaf)
         .ok()
         .map(CertificateIdentifier::into_owned)
+}
+
+/// The CA's own words for why an order stalled or failed, which `poll_ready` does not carry.
+async fn validation_failure(order: &mut instant_acme::Order) -> String {
+    let mut reasons = Vec::new();
+    let mut authorizations = order.authorizations();
+    while let Some(authz) = authorizations.next().await {
+        let authz = match authz {
+            Ok(authz) => authz,
+            Err(err) => {
+                reasons.push(format!("cannot read the authorization: {err}"));
+                continue;
+            }
+        };
+        if authz.status == AuthorizationStatus::Valid {
+            continue;
+        }
+        let challenge = authz
+            .challenges
+            .iter()
+            .find(|challenge| challenge.r#type == ChallengeType::Http01);
+        reasons.push(match challenge {
+            Some(challenge) => match &challenge.error {
+                Some(problem) => problem
+                    .detail
+                    .clone()
+                    .unwrap_or_else(|| problem.to_string()),
+                None => format!(
+                    "no result in time, the http-01 challenge is still {:?}; port 80 of this \
+                     domain must reach this node",
+                    challenge.status
+                ),
+            },
+            None => format!("authorization is {:?}", authz.status),
+        });
+    }
+    if reasons.is_empty() {
+        reasons.push(format!("order is {:?}", order.state().status));
+    }
+    reasons.join("; ")
 }
 
 fn random_u64() -> u64 {

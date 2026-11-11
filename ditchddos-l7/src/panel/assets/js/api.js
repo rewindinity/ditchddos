@@ -47,12 +47,20 @@ export const api = {
   account: () => request("GET", "account"),
   changeUsername: (username, password) =>
     request("PUT", "account/username", { json: { username, password } }),
+  saveAppearance: (appearance) => request("PUT", "account/appearance", { json: appearance }),
+  apiTokens: () => request("GET", "account/tokens"),
+  createApiToken: (token) => request("POST", "account/tokens", { json: token }),
+  revokeApiToken: (id) => request("DELETE", `account/tokens/${segment(id)}`),
   totpSetup: (password) => request("POST", "account/totp/setup", { json: { password } }),
   totpEnable: (code) => request("POST", "account/totp/enable", { json: { code } }),
   totpDisable: (password, code) =>
     request("POST", "account/totp/disable", { json: { password, code } }),
 
-  overview: (hours) => request("GET", `overview?hours=${hours}`),
+  overview: (hours, domain) =>
+    request("GET", `overview?${new URLSearchParams(domain ? { hours, domain } : { hours })}`),
+  analytics: (hours, domain) =>
+    request("GET", `analytics?${new URLSearchParams(domain ? { hours, domain } : { hours })}`),
+  trafficByDomain: () => request("GET", "traffic/domains"),
   logs: (filters) => request("GET", `logs?${new URLSearchParams(filters)}`),
 
   domains: () => request("GET", "domains"),
@@ -62,6 +70,8 @@ export const api = {
   deleteDomain: (name) => request("DELETE", `domains/${segment(name)}`),
   purgeCache: (name, target) =>
     request("POST", `domains/${segment(name)}/purge`, target ? { json: target } : {}),
+  cacheEntries: (name, search) =>
+    request("GET", `domains/${segment(name)}/cache${search ? `?${new URLSearchParams({ search })}` : ""}`),
   testCacheRule: (name, test) =>
     request("POST", `domains/${segment(name)}/cache/test`, { json: test }),
   underAttack: () => request("GET", "under-attack"),
@@ -145,6 +155,14 @@ export const api = {
   endSession: (id) => request("DELETE", `account/sessions/${segment(id)}`),
   endAllSessions: () => request("POST", "account/sessions/end-all"),
   activity: (before) => request("GET", `activity?limit=100${before ? `&before=${before}` : ""}`),
+  restorePoints: () => request("GET", "backup/points"),
+  createRestorePoint: () => request("POST", "backup/points"),
+  deleteRestorePoint: (name) => request("DELETE", `backup/points/${segment(name)}`),
+  previewRestorePoint: (name, keepNode) =>
+    request("POST", `backup/points/${segment(name)}/preview?keep_node=${keepNode}`),
+  applyRestorePoint: (name, keepNode) =>
+    request("POST", `backup/points/${segment(name)}/apply?keep_node=${keepNode}`),
+  saveBackupSchedule: (schedule) => request("PUT", "backup/schedule", { json: schedule }),
   previewImport: (body, keepNode) =>
     request("POST", `backup/preview?keep_node=${keepNode}`, { body }),
   applyImport: (body, keepNode) => request("POST", `backup/apply?keep_node=${keepNode}`, { body }),

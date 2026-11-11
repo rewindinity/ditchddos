@@ -170,6 +170,7 @@ struct Call {
     origin: Option<String>,
     no_request_header: bool,
     if_none_match: Option<String>,
+    bearer: Option<String>,
 }
 
 impl Harness {
@@ -195,6 +196,9 @@ impl Harness {
         }
         if let Some(etag) = &call.if_none_match {
             req = req.header(IF_NONE_MATCH, etag);
+        }
+        if let Some(token) = &call.bearer {
+            req = req.header(http::header::AUTHORIZATION, format!("Bearer {token}"));
         }
         let req = req.body(Full::new(Bytes::from(body))).expect("request");
 
@@ -2660,7 +2664,9 @@ async fn feeds_are_listed_updated_on_request_and_own_their_files() {
             "hetrixtools",
             "uptimerobot",
             "betterstack",
-            "bitwire_inbound"
+            "bitwire_inbound",
+            "googlebot",
+            "bingbot"
         ]
     );
     assert_eq!(view["nodes"][0]["node"], "edge-1");
@@ -3072,5 +3078,323 @@ async fn a_schedule_preview_lists_the_next_runs_or_says_what_is_wrong() {
             "{schedule}"
         );
     }
+    harness.shutdown().await;
+}
+
+async fn create_token(harness: &Harness, call: &Call, scope: &str) -> (String, String) {
+    let created = harness
+        .post_json(
+            Method::POST,
+            "/api/account/tokens",
+            &json!({ "name": format!("{scope} token"), "scope": scope, "expires_in_days": 30, "password": harness.password }),
+            call,
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::OK, "{:?}", created.body);
+    let body = created.json();
+    let token = body["token"].as_str().expect("token").to_string();
+    let id = body["tokens"]
+        .as_array()
+        .expect("tokens")
+        .iter()
+        .find(|entry| entry["name"] == format!("{scope} token"))
+        .expect("listed")["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+    (token, id)
+}
+
+#[tokio::test]
+async fn api_tokens_read_or_write_and_never_reach_the_account() {
+    let harness = start(|_| {}).await;
+    let call = harness.login().await;
+
+    let refused = harness
+        .post_json(
+            Method::POST,
+            "/api/account/tokens",
+            &json!({ "name": "ci", "password": "wrong password" }),
+            &call,
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN);
+
+    let (read, _) = create_token(&harness, &call, "read").await;
+    let (write, write_id) = create_token(&harness, &call, "write").await;
+    let as_read = Call {
+        bearer: Some(read.clone()),
+        no_request_header: true,
+        ..Call::default()
+    };
+    let as_write = Call {
+        bearer: Some(write.clone()),
+        no_request_header: true,
+        ..Call::default()
+    };
+
+    assert_eq!(
+        harness.get("/api/domains", &as_read).await.status,
+        StatusCode::OK
+    );
+    let read_write = harness
+        .post_json(
+            Method::POST,
+            "/api/domains",
+            &new_domain("read.example"),
+            &as_read,
+        )
+        .await;
+    assert_eq!(read_write.status, StatusCode::FORBIDDEN);
+    assert!(read_write.error().contains("read-only"));
+
+    // Without a cookie, neither the request header nor an Origin is needed.
+    let written = harness
+        .post_json(
+            Method::POST,
+            "/api/domains",
+            &new_domain("token.example"),
+            &as_write,
+        )
+        .await;
+    assert_eq!(written.status, StatusCode::OK, "{:?}", written.body);
+
+    for path in [
+        "/api/account",
+        "/api/account/tokens",
+        "/api/account/sessions",
+    ] {
+        assert_eq!(
+            harness.get(path, &as_write).await.status,
+            StatusCode::FORBIDDEN,
+            "{path}"
+        );
+    }
+
+    let listed = harness.get("/api/account/tokens", &call).await.json();
+    let entry = listed
+        .as_array()
+        .expect("list")
+        .iter()
+        .find(|token| token["id"] == write_id.as_str())
+        .cloned()
+        .expect("entry");
+    assert!(entry["last_used"].as_u64().is_some());
+    assert!(entry.get("digest").is_none());
+    let config = fs::read_to_string(harness.layout.config_file()).expect("config");
+    assert!(
+        !config.contains(write.split('.').nth(1).expect("secret")),
+        "the secret was written"
+    );
+
+    let revoked = harness
+        .send(
+            Method::DELETE,
+            &format!("/api/account/tokens/{write_id}"),
+            Vec::new(),
+            &Call {
+                origin: Some(format!("http://panel.test:{}", harness.addr.port())),
+                ..call.clone()
+            },
+        )
+        .await;
+    assert_eq!(revoked.status, StatusCode::OK, "{:?}", revoked.body);
+    assert_eq!(
+        harness.get("/api/domains", &as_write).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    let forged = Call {
+        bearer: Some(format!("{}x", &read[..read.len() - 1])),
+        ..Call::default()
+    };
+    assert_eq!(
+        harness.get("/api/domains", &forged).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn appearance_is_kept_with_the_account() {
+    let harness = start(|_| {}).await;
+    let call = harness.login().await;
+    assert_eq!(
+        harness.get("/api/account", &call).await.json()["appearance"],
+        json!({ "theme": "dark", "accent": "orange" })
+    );
+
+    let saved = harness
+        .post_json(
+            Method::PUT,
+            "/api/account/appearance",
+            &json!({ "theme": "light", "accent": "purple" }),
+            &call,
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{:?}", saved.body);
+    let bad = harness
+        .post_json(
+            Method::PUT,
+            "/api/account/appearance",
+            &json!({ "theme": "light", "accent": "pink" }),
+            &call,
+        )
+        .await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+
+    assert_eq!(
+        harness.get("/api/account", &call).await.json()["appearance"],
+        json!({ "theme": "light", "accent": "purple" })
+    );
+    assert_eq!(
+        harness.engine.load().panel.appearance.accent,
+        ditchddos_l7::config::PanelAccent::Purple
+    );
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn restore_points_are_made_listed_previewed_and_deleted() {
+    let harness = start(|_| {}).await;
+    let call = harness.login().await;
+    with_domain(&harness, &call, "kept.example").await;
+
+    let made = harness
+        .post_json(Method::POST, "/api/backup/points", &json!({}), &call)
+        .await;
+    assert_eq!(made.status, StatusCode::OK, "{:?}", made.body);
+    let points = made.json()["points"].as_array().expect("points").clone();
+    assert_eq!(points.len(), 1);
+    assert_eq!(points[0]["origin"], "manual");
+    let name = points[0]["name"].as_str().expect("name").to_string();
+
+    let file = harness.layout.state_dir().join("backups").join(&name);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&file).expect("file").permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    let gone = harness
+        .send(
+            Method::DELETE,
+            "/api/domains/kept.example",
+            Vec::new(),
+            &call,
+        )
+        .await;
+    assert_eq!(gone.status, StatusCode::OK);
+    let preview = harness
+        .post_json(
+            Method::POST,
+            &format!("/api/backup/points/{name}/preview"),
+            &json!({}),
+            &call,
+        )
+        .await;
+    assert_eq!(preview.status, StatusCode::OK, "{:?}", preview.body);
+    assert!(
+        preview.json()["changes"]
+            .as_array()
+            .expect("changes")
+            .iter()
+            .any(|change| change["path"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("domains"))
+    );
+    let applied = harness
+        .post_json(
+            Method::POST,
+            &format!("/api/backup/points/{name}/apply"),
+            &json!({}),
+            &call,
+        )
+        .await;
+    assert_eq!(applied.status, StatusCode::OK, "{:?}", applied.body);
+    assert!(
+        harness
+            .engine
+            .load()
+            .domains
+            .iter()
+            .any(|domain| domain.domain == "kept.example")
+    );
+
+    for bad in ["..%2Fconfig.json", "1-auto.tar", "config.json"] {
+        assert_eq!(
+            harness
+                .get(&format!("/api/backup/points/{bad}"), &call)
+                .await
+                .status,
+            StatusCode::NOT_FOUND,
+            "{bad}"
+        );
+    }
+    let schedule = harness
+        .post_json(Method::PUT, "/api/backup/schedule", &json!({ "every_hours": 6, "keep": 0, "include_sets": true, "include_templates": true }), &call)
+        .await;
+    assert_eq!(
+        schedule.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "keep 0 is refused"
+    );
+
+    let deleted = harness
+        .send(
+            Method::DELETE,
+            &format!("/api/backup/points/{name}"),
+            Vec::new(),
+            &call,
+        )
+        .await;
+    assert_eq!(deleted.status, StatusCode::OK);
+    assert!(!file.exists());
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_cache_inspector_and_error_page_preview_answer_for_a_domain() {
+    let harness = start(|_| {}).await;
+    let call = harness.login().await;
+    with_domain(&harness, &call, "page.example").await;
+
+    let listing = harness
+        .get("/api/domains/page.example/cache?search=%2F", &call)
+        .await;
+    assert_eq!(listing.status, StatusCode::OK, "{:?}", listing.body);
+    assert_eq!(listing.json()["nodes"][0]["node"], "edge-1");
+    assert_eq!(listing.json()["nodes"][0]["listing"]["matching"], 0);
+
+    let preview = harness
+        .get("/api/domains/page.example/error-pages/403", &call)
+        .await;
+    assert_eq!(preview.status, StatusCode::OK);
+    let policy = preview.headers[CONTENT_SECURITY_POLICY]
+        .to_str()
+        .expect("csp");
+    assert!(policy.starts_with("sandbox;"), "{policy}");
+    assert_eq!(preview.headers[X_FRAME_OPTIONS], "SAMEORIGIN");
+    assert!(String::from_utf8_lossy(&preview.body).contains("403"));
+    assert_eq!(
+        harness
+            .get("/api/domains/page.example/error-pages/200", &call)
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        harness
+            .get(
+                "/api/domains/page.example/error-pages/403",
+                &Call::default()
+            )
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
     harness.shutdown().await;
 }

@@ -10,6 +10,7 @@ import {
   empty,
   failure,
   field,
+  groupTitle,
   header,
   input,
   notice,
@@ -332,6 +333,35 @@ function quicSection() {
   };
 }
 
+function interfacesTable(xdp) {
+  const rows = xdp?.nodes ?? [];
+  if (rows.length === 0) return empty("No node reports XDP");
+  return table(
+    [
+      { title: "Node", cell: (node) => el("strong", node.node) },
+      {
+        title: "Program",
+        cell: (node) => node.error
+          ? statusDot("bad", node.error)
+          : node.status?.loaded
+            ? statusDot("good", "Loaded")
+            : statusDot("idle", "Not loaded"),
+      },
+      {
+        title: "Interfaces",
+        mono: true,
+        cell: (node) => (node.status?.interfaces?.length ? node.status.interfaces.join(", ") : el("span.hint", "None attached")),
+      },
+      {
+        title: "Dropped since maps were created",
+        cell: (node) => (node.status?.loaded ? compact(node.status.dropped.reduce((sum, entry) => sum + entry.packets, 0)) : ""),
+      },
+    ],
+    rows,
+    { rowKey: (node) => node.node },
+  );
+}
+
 export async function render(root) {
   let filter = "";
   let nodes = [];
@@ -348,6 +378,7 @@ export async function render(root) {
   const dropsNote = el("p.hint");
   const dropsBreakdown = el("div");
   const sets = el("div");
+  const interfaces = el("div");
   const limits = limitsSection();
   const synProxy = synProxySection();
   const quic = quicSection();
@@ -540,6 +571,7 @@ export async function render(root) {
       synProxy.update(xdp);
       quic.update(xdp);
       sets.replaceChildren(setsTable(xdp));
+      interfaces.replaceChildren(interfacesTable(xdp));
     } catch (err) {
       if (!stale) limits.fail(err);
     }
@@ -561,8 +593,11 @@ export async function render(root) {
   }
 
   root.append(
-    header("L3/L4 firewall", "Packet filtering in the network driver, before traffic reaches the WAF."),
+    header("XDP filtering", "Packet filtering in the network driver, before traffic reaches the WAF: interfaces, drop policies, SYN flood protection, thresholds and bans."),
     state,
+    groupTitle("Interfaces and maps"),
+    section("Interfaces", "Where each node's XDP program is attached. Attach it with ditchddos-xdp attach, or the templated systemd unit.", interfaces),
+    section("Sets at L3", "What the last sync loaded on each node, and why any prefixes stayed out.", sets),
   );
 
   try {
@@ -577,6 +612,7 @@ export async function render(root) {
       );
     }
     root.append(
+      groupTitle("Traffic dropped"),
       section(
         "Dropped packets",
         "Sampled by the panel from every node, so the history stays when this page reloads.",
@@ -588,6 +624,7 @@ export async function render(root) {
         dropsChart,
         dropsBreakdown,
       ),
+      groupTitle("Drop policies", "Which kinds of packets are dropped: UDP reflection, ICMP and fragment floods, anomalies and listed networks."),
       presetsSection(settings.xdp),
     );
   } catch (err) {
@@ -595,10 +632,11 @@ export async function render(root) {
   }
 
   root.append(
+    groupTitle("Thresholds and SYN flood protection"),
     limits.node,
     synProxy.node,
     quic.node,
-    section("Sets at L3", "What the last sync loaded on each node, and why any prefixes stayed out.", sets),
+    groupTitle("Bans"),
     section(
       "Manual bans",
       "Kept by the panel with a note, and enforced on the nodes you pick until they end.",

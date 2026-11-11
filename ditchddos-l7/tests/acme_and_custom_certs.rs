@@ -419,6 +419,7 @@ struct MockOrderRecord {
     chall_status: &'static str,
     order_status: &'static str,
     cert_pem: Option<String>,
+    chall_error: Option<String>,
 }
 
 struct MockCaState {
@@ -434,6 +435,13 @@ struct MockCaState {
     issued_ids: HashMap<String, String>,
     replaces: Vec<(String, Option<String>)>,
     rate_limited: HashMap<String, String>,
+    validation: HashMap<String, MockValidation>,
+}
+
+#[derive(Clone)]
+enum MockValidation {
+    Fails(String),
+    Stalls,
 }
 
 struct LocalAcmeCaServer {
@@ -481,6 +489,7 @@ impl LocalAcmeCaServer {
             issued_ids: HashMap::new(),
             replaces: Vec::new(),
             rate_limited: HashMap::new(),
+            validation: HashMap::new(),
         }));
 
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
@@ -580,6 +589,14 @@ impl LocalAcmeCaServer {
             .expect("lock")
             .rate_limited
             .insert(domain.to_string(), detail.to_string());
+    }
+
+    fn validate(&self, domain: &str, outcome: MockValidation) {
+        self.state
+            .lock()
+            .expect("lock")
+            .validation
+            .insert(domain.to_string(), outcome);
     }
 
     fn replaces(&self) -> Vec<(String, Option<String>)> {
@@ -808,6 +825,7 @@ async fn handle_mock_acme_request(
                     chall_status: "pending",
                     order_status: "pending",
                     cert_pem: None,
+                    chall_error: None,
                 },
             );
             (
@@ -831,7 +849,7 @@ async fn handle_mock_acme_request(
 
     if let Some(id_str) = path.strip_prefix("/authz/") {
         let order_id: u64 = id_str.parse().expect("authz id");
-        let (domain, authz_status, chall_status, token) = {
+        let (domain, authz_status, chall_status, token, chall_error) = {
             let guard = state.lock().expect("lock");
             let rec = guard.orders.get(&order_id).expect("order exists");
             (
@@ -839,9 +857,23 @@ async fn handle_mock_acme_request(
                 rec.authz_status,
                 rec.chall_status,
                 rec.token.clone(),
+                rec.chall_error.clone(),
             )
         };
 
+        let mut challenge = serde_json::json!({
+            "type": "http-01",
+            "url": format!("{base_url}/chall/{order_id}"),
+            "status": chall_status,
+            "token": token,
+        });
+        if let Some(detail) = chall_error {
+            challenge["error"] = serde_json::json!({
+                "type": "urn:ietf:params:acme:error:connection",
+                "detail": detail,
+                "status": 400,
+            });
+        }
         return json_acme_response(
             StatusCode::OK,
             nonce,
@@ -849,12 +881,7 @@ async fn handle_mock_acme_request(
             serde_json::json!({
                 "status": authz_status,
                 "identifier": { "type": "dns", "value": domain },
-                "challenges": [{
-                    "type": "http-01",
-                    "url": format!("{base_url}/chall/{order_id}"),
-                    "status": chall_status,
-                    "token": token,
-                }],
+                "challenges": [challenge],
             }),
         );
     }
@@ -862,7 +889,33 @@ async fn handle_mock_acme_request(
     if let Some(id_str) = path.strip_prefix("/chall/") {
         let order_id: u64 = id_str.parse().expect("chall id");
         let (domain, token, expected_key_auth) = {
-            let guard = state.lock().expect("lock");
+            let mut guard = state.lock().expect("lock");
+            let outcome = {
+                let domain = &guard.orders.get(&order_id).expect("order exists").domain;
+                guard.validation.get(domain).cloned()
+            };
+            if let Some(outcome) = outcome {
+                let rec = guard.orders.get_mut(&order_id).expect("order exists");
+                if let MockValidation::Fails(detail) = outcome {
+                    rec.chall_status = "invalid";
+                    rec.authz_status = "invalid";
+                    rec.order_status = "invalid";
+                    rec.chall_error = Some(detail);
+                } else {
+                    rec.chall_status = "processing";
+                }
+                return json_acme_response(
+                    StatusCode::OK,
+                    nonce,
+                    None,
+                    serde_json::json!({
+                        "type": "http-01",
+                        "url": format!("{base_url}/chall/{order_id}"),
+                        "status": "processing",
+                        "token": rec.token,
+                    }),
+                );
+            }
             let rec = guard.orders.get(&order_id).expect("order exists");
             let thumb = guard
                 .accounts
@@ -1577,6 +1630,41 @@ async fn failures_back_off_from_an_hour_and_a_rate_limit_holds_retries() {
             "the retry doubles from an hour",
         );
     }
+    rig.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_failed_or_stalled_validation_reports_what_the_ca_saw() {
+    let detail = "203.0.113.7: Fetching http://refused.example.com/.well-known/acme-challenge/x: \
+                  Timeout during connect (likely firewall problem)";
+    let rig = rig(
+        &[
+            ("refused.example.com", TlsCertConfig::default()),
+            ("stalled.example.com", TlsCertConfig::default()),
+        ],
+        &[],
+        |ca| {
+            ca.validate(
+                "refused.example.com",
+                MockValidation::Fails(detail.to_string()),
+            );
+            ca.validate("stalled.example.com", MockValidation::Stalls);
+        },
+    )
+    .await;
+
+    assert_eq!(rig.manager.reconcile_once().await.failed, 2);
+    let refused = rig.status("refused.example.com").last_error.expect("error");
+    assert!(
+        refused.contains("could not validate `refused.example.com`") && refused.contains(detail),
+        "{refused}"
+    );
+    let stalled = rig.status("stalled.example.com").last_error.expect("error");
+    assert!(
+        stalled.contains("challenge is still Processing") && stalled.contains("port 80"),
+        "{stalled}"
+    );
+
     rig.shutdown().await;
 }
 

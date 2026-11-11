@@ -1,6 +1,7 @@
 mod antibot;
 mod body;
 mod decode;
+pub mod inject;
 pub mod lfi;
 mod network;
 mod path;
@@ -330,7 +331,7 @@ impl WafEngine {
     }
 
     pub(crate) fn enforce(&self, req: &Request<ReqBody>, ctx: &RequestContext) -> Enforcement {
-        if self.rules.is_empty() {
+        if self.rules.is_empty() || ctx.domain().is_some_and(|domain| domain.waf.paused) {
             return Enforcement {
                 decision: None,
                 response: None,
@@ -439,13 +440,28 @@ impl WafEngine {
         {
             return Ok(req);
         }
+        if ctx.domain().is_some_and(|domain| domain.waf.paused) {
+            return Ok(req);
+        }
         let compiled = self.policies.for_config(ctx.config_arc());
         let Some(policy) = ctx.domain_index().and_then(|index| compiled.domain(index)) else {
             return Ok(req);
         };
-        let Some(lfi) = policy.path.lfi().filter(|lfi| lfi.body_bytes > 0) else {
+        let lfi = policy.path.lfi().filter(|lfi| lfi.body_bytes > 0);
+        let injections = policy
+            .path
+            .injections()
+            .iter()
+            .filter(|injection| injection.body_bytes > 0);
+        let wanted = injections
+            .clone()
+            .map(|injection| injection.body_bytes)
+            .chain(lfi.map(|lfi| lfi.body_bytes))
+            .max()
+            .unwrap_or(0);
+        if wanted == 0 {
             return Ok(req);
-        };
+        }
         let Some(form) = FormKind::of(&req) else {
             return Ok(req);
         };
@@ -457,24 +473,45 @@ impl WafEngine {
             Duration::from_millis(domain.limits.read_timeout_ms)
         });
         let (parts, body) = req.into_parts();
-        let (prefix, body) = body::buffer_prefix(body, lfi.body_bytes, read_timeout).await;
+        let (prefix, body) = body::buffer_prefix(body, wanted, read_timeout).await;
         let req = Request::from_parts(parts, body);
 
-        let rule = match &form {
-            FormKind::UrlEncoded => lfi::scan_query(&prefix, &lfi.targets),
-            FormKind::Multipart(boundary) => lfi::scan_multipart(&prefix, boundary, &lfi.targets),
+        // Each filter sees no more of the body than its own limit, as the larger buffer is
+        // another filter's choice.
+        let fields = |limit: usize| -> Vec<&[u8]> {
+            let prefix = &prefix[..prefix.len().min(limit)];
+            match &form {
+                FormKind::UrlEncoded => lfi::query_fields(prefix).collect(),
+                FormKind::Multipart(boundary) => lfi::multipart_fields(prefix, boundary).collect(),
+            }
         };
-        let Some(rule) = rule else {
+        let found = lfi
+            .and_then(|lfi| {
+                let targets = &lfi.targets;
+                fields(lfi.body_bytes)
+                    .into_iter()
+                    .find_map(|value| lfi::scan(value, lfi::Placement::Value, targets))
+                    .map(|rule| (rule.rule_id(), lfi.verdict))
+            })
+            .or_else(|| {
+                injections.into_iter().find_map(|injection| {
+                    fields(injection.body_bytes)
+                        .into_iter()
+                        .find_map(|value| inject::scan(value, injection.kind))
+                        .map(|rule_id| (rule_id, injection.verdict))
+                })
+            });
+        let Some((rule_id, verdict)) = found else {
             return Ok(req);
         };
         let clearance = ClearanceCheck::new(compiled.clearance());
         let is_tool = |ja4: &crate::tls::Ja4Fingerprint| policy.anti_bot.is_tool_fingerprint(ja4);
-        if let WafVerdict::Challenge(demand) = lfi.verdict
+        if let WafVerdict::Challenge(demand) = verdict
             && clearance.passes(req.headers(), ctx, demand, &is_tool)
         {
             return Ok(req);
         }
-        let decision = WafDecision::new(rule.rule_id(), lfi.verdict);
+        let decision = WafDecision::new(rule_id, verdict);
         match self.respond(&decision, &req, ctx, &compiled) {
             Some(response) => Err(Box::new((response, decision))),
             None => Ok(req),

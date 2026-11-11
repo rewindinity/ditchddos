@@ -27,6 +27,20 @@ pub(super) fn default_page(show_client_ip: bool) -> &'static Template {
     }
 }
 
+/// What a visitor would see, with sample values: `source` is a custom page, `None` the built-in one.
+#[must_use]
+pub(crate) fn preview(source: Option<&str>, show_client_ip: bool, status: StatusCode) -> String {
+    let values = PageValues {
+        status,
+        ray_id: RayId::generate(),
+        client_ip: IpAddr::from([203, 0, 113, 7]),
+    };
+    match source {
+        Some(source) => Template::parse(source).render(&values),
+        None => default_page(show_client_ip).render(&values),
+    }
+}
+
 /// Starting point for an operator's `custom_html` page. Keeps the placeholders that vary per request.
 #[must_use]
 pub(crate) fn seed_template(status: StatusCode) -> String {

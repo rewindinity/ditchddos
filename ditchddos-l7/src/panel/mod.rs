@@ -11,9 +11,11 @@ mod editors;
 mod feeds;
 mod notifications;
 pub mod recovery;
+mod restore_points;
 mod secrets;
 mod settings;
 mod stats;
+mod tokens;
 pub(crate) mod tls;
 pub(crate) mod totp;
 mod under_attack;
@@ -140,6 +142,7 @@ pub(crate) struct Panel {
     /// `None` for a plaintext panel.
     panel_cert: Option<Arc<tls::PanelCertResolver>>,
     under_attack: crate::under_attack::UnderAttack,
+    token_use: tokens::TokenUse,
 }
 
 pub struct PanelServer {
@@ -147,6 +150,7 @@ pub struct PanelServer {
     shutdown: watch::Sender<bool>,
     task: JoinHandle<()>,
     sampler: JoinHandle<()>,
+    restore_points: JoinHandle<()>,
     notifier: NotifierService,
     tls: Option<tls::TlsRefresh>,
 }
@@ -234,12 +238,14 @@ impl PanelServer {
             boot: Arc::clone(&config),
             panel_cert: panel_tls.as_ref().map(|panel_tls| panel_tls.resolver()),
             under_attack,
+            token_use: tokens::TokenUse::default(),
         });
 
         let limits = AdminLimits {
             max_connections: MAX_CONNECTIONS,
             keep_alive: true,
         };
+        let restore_points = restore_points::spawn_schedule(Arc::clone(&panel), shutdown_rx.clone());
         let task = tokio::spawn(run_admin_listener(
             listener,
             acceptor,
@@ -257,6 +263,7 @@ impl PanelServer {
             shutdown,
             task,
             sampler,
+            restore_points,
             notifier: notifier_service,
             tls: panel_tls.map(|panel_tls| panel_tls.spawn(context_engine)),
         })
@@ -271,6 +278,7 @@ impl PanelServer {
         let _ = self.shutdown.send(true);
         let _ = self.task.await;
         let _ = self.sampler.await;
+        let _ = self.restore_points.await;
         self.notifier.shutdown().await;
         if let Some(tls) = self.tls {
             tls.shutdown().await;

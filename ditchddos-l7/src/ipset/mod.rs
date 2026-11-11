@@ -74,7 +74,7 @@ pub struct IpSetReloadReport {
     pub elapsed: Duration,
 }
 
-type IpSetSources = [(IpSetCategory, PathBuf); 5];
+type IpSetSources = [(IpSetCategory, PathBuf); 6];
 /// Category and lower-cased name.
 pub type SetKey = (IpSetCategory, String);
 
@@ -113,6 +113,7 @@ impl IpSetManager {
                 layout.ipsets_proxies_dir().to_path_buf(),
             ),
             (IpSetCategory::Asn, layout.ipsets_asn_dir().to_path_buf()),
+            (IpSetCategory::Bots, layout.ipsets_bots_dir().to_path_buf()),
         ];
 
         let (snapshot, _) = build_off_runtime(sources.clone(), BTreeSet::new(), 1).await?;
@@ -409,9 +410,10 @@ pub(crate) fn set_name(category: IpSetCategory, stem: &str) -> String {
     match category {
         IpSetCategory::GeoIp => stem.to_ascii_uppercase(),
         IpSetCategory::Asn => asn_set_name(stem).unwrap_or_else(|| stem.to_owned()),
-        IpSetCategory::Malicious | IpSetCategory::Uptime | IpSetCategory::Proxies => {
-            stem.to_owned()
-        }
+        IpSetCategory::Malicious
+        | IpSetCategory::Uptime
+        | IpSetCategory::Proxies
+        | IpSetCategory::Bots => stem.to_owned(),
     }
 }
 

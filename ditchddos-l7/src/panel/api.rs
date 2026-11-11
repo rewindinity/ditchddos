@@ -45,8 +45,12 @@ const DEFAULT_BAN_ROWS: usize = 1000;
 /// No inline scripts or styles at all: logs show strings chosen by attackers, so this is the second
 /// line of defence behind never building HTML from them.
 pub(crate) const CONTENT_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; \
-     font-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; \
+     font-src 'self'; img-src 'self' data:; connect-src 'self'; frame-src 'self'; base-uri 'none'; \
      form-action 'self'; frame-ancestors 'none'";
+
+/// A sandbox without scripts: a custom page is the administrator's HTML, shown inside the panel.
+const PREVIEW_POLICY: &str = "sandbox; default-src 'none'; style-src 'unsafe-inline'; \
+     img-src data:; font-src data:; frame-ancestors 'self'";
 
 #[derive(Debug, Deserialize)]
 struct Login {
@@ -359,6 +363,7 @@ fn category_kind(category: IpSetCategory) -> FileKind {
         IpSetCategory::Uptime => FileKind::Uptime,
         IpSetCategory::Proxies => FileKind::Proxies,
         IpSetCategory::Asn => FileKind::Asn,
+        IpSetCategory::Bots => FileKind::Bots,
     }
 }
 
@@ -383,6 +388,7 @@ fn xdp_list(config: &mut DitchConfig, kind: FileKind) -> Option<&mut Vec<String>
         FileKind::Asn => Some(&mut config.xdp.xdp_asn_sets),
         FileKind::Uptime
         | FileKind::Proxies
+        | FileKind::Bots
         | FileKind::Template
         | FileKind::Bans
         | FileKind::UnderAttack
@@ -461,12 +467,17 @@ impl Panel {
         };
 
         let headers = response.headers_mut();
-        headers.insert(
-            CONTENT_SECURITY_POLICY,
-            HeaderValue::from_static(CONTENT_POLICY),
-        );
+        // An error page preview brings its own, stricter policy, which lets this panel frame it.
+        if !headers.contains_key(CONTENT_SECURITY_POLICY) {
+            headers.insert(
+                CONTENT_SECURITY_POLICY,
+                HeaderValue::from_static(CONTENT_POLICY),
+            );
+        }
         headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-        headers.insert(X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+        if !headers.contains_key(X_FRAME_OPTIONS) {
+            headers.insert(X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+        }
         headers.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
         response
     }
@@ -523,7 +534,23 @@ impl Panel {
     async fn api(&self, req: Request<Incoming>, peer: SocketAddr, route: &str) -> ApiResponse {
         let method = req.method().clone();
         let mutating = !matches!(method, Method::GET | Method::HEAD);
-        if mutating && !is_same_origin(&req) {
+        // A browser never attaches a bearer token on its own, so forgery is no concern for one.
+        let grant = match super::tokens::presented(&req) {
+            Some(token) => {
+                let now = super::tokens::unix_now();
+                match super::tokens::verify(&self.context.engine.load().panel, token, now) {
+                    Some(grant) => Some(grant),
+                    None => {
+                        return reply(Err::<(), _>(Refusal::new(
+                            StatusCode::UNAUTHORIZED,
+                            "the API token is unknown, revoked or expired",
+                        )));
+                    }
+                }
+            }
+            None => None,
+        };
+        if mutating && grant.is_none() && !is_same_origin(&req) {
             return reply(Err::<(), _>(Refusal::new(
                 StatusCode::FORBIDDEN,
                 "cross-site request refused",
@@ -534,8 +561,15 @@ impl Panel {
         let parts: Vec<&str> = segments.iter().map(String::as_str).collect();
 
         let actor = Some(peer.ip().to_canonical());
+        if let Some(grant) = &grant {
+            if let Some(refused) = super::tokens::refusal(grant, &method, &parts) {
+                return reply(Err::<(), _>(refused));
+            }
+            self.token_use.record(&grant.id);
+        }
         let handled = async {
             match (&method, parts.as_slice()) {
+                _ if grant.is_some() => self.signed_in_route(&method, &parts, req, peer).await,
                 (&Method::POST, ["login"]) => self.login(req, peer).await,
                 (&Method::GET, ["session"]) => reply(Ok(self.session(&req))),
                 _ if !self.is_signed_in(&req) => reply(Err::<(), _>(Refusal::new(
@@ -568,6 +602,16 @@ impl Panel {
                 Ok(change) => reply(self.change_username(change).await),
                 Err(refused) => reply(Err::<(), _>(refused)),
             },
+            (&Method::GET, ["account", "tokens"]) => reply(Ok::<_, Refusal>(self.api_tokens())),
+            (&Method::POST, ["account", "tokens"]) => match json_body(req).await {
+                Ok(request) => reply(self.create_api_token(request).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::DELETE, ["account", "tokens", id]) => reply(self.revoke_api_token(id).await),
+            (&Method::PUT, ["account", "appearance"]) => match json_body(req).await {
+                Ok(appearance) => reply(self.save_appearance(appearance).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
             (&Method::POST, ["account", "totp", "setup"]) => match json_body(req).await {
                 Ok(request) => reply(self.begin_totp(request).await),
                 Err(refused) => reply(Err::<(), _>(refused)),
@@ -583,6 +627,12 @@ impl Panel {
 
             (&Method::GET, ["overview"]) => reply(Ok(self.overview(req.uri()).await)),
             (&Method::GET, ["logs"]) => reply(self.logs(req.uri()).await),
+            (&Method::GET, ["analytics"]) => {
+                reply(Ok::<_, Refusal>(self.analytics(req.uri()).await))
+            }
+            (&Method::GET, ["traffic", "domains"]) => {
+                reply(Ok::<_, Refusal>(self.traffic_by_domain().await))
+            }
 
             (&Method::GET, ["domains"]) => reply(self.domains()),
             (&Method::POST, ["domains"]) => reply(self.create_domain(req).await),
@@ -590,6 +640,12 @@ impl Panel {
             (&Method::DELETE, ["domains", name]) => reply(self.delete_domain(name).await),
             (&Method::POST, ["domains", name, "purge"]) => {
                 reply(self.purge(name, req.into_body()).await)
+            }
+            (&Method::GET, ["domains", name, "cache"]) => {
+                reply(self.cache_entries(name, req.uri()).await)
+            }
+            (&Method::GET, ["domains", name, "error-pages", status]) => {
+                self.error_page_preview(name, status).await
             }
             (&Method::POST, ["domains", name, "cache", "test"]) => match json_body(req).await {
                 Ok(test_req) => reply(self.test_cache_rule(name, &test_req)),
@@ -663,6 +719,34 @@ impl Panel {
                 let (redacted, sets, templates) = (flag("redact"), flag("sets"), flag("templates"));
                 match self.export_archive(redacted, sets, templates).await {
                     Ok(bytes) => download(bytes, "application/gzip", "ditchddos-backup.tar.gz"),
+                    Err(refused) => reply(Err::<(), _>(refused)),
+                }
+            }
+            (&Method::GET, ["backup", "points"]) => reply(Ok::<_, Refusal>(self.restore_points())),
+            (&Method::POST, ["backup", "points"]) => reply(
+                self.create_restore_point(super::restore_points::Origin::Manual)
+                    .await
+                    .map(|_| self.restore_points()),
+            ),
+            (&Method::PUT, ["backup", "schedule"]) => match json_body(req).await {
+                Ok(schedule) => reply(self.save_backup_schedule(schedule).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::GET, ["backup", "points", name]) => match self.read_restore_point(name).await
+            {
+                Ok(bytes) => download(bytes, "application/gzip", "ditchddos-restore-point.tar.gz"),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::DELETE, ["backup", "points", name]) => {
+                reply(self.delete_restore_point(name).await)
+            }
+            (&Method::POST, ["backup", "points", name, action @ ("preview" | "apply")]) => {
+                let keep_node = query_param(req.uri(), "keep_node").as_deref() != Some("false");
+                match self.read_restore_point(name).await {
+                    Ok(body) if *action == "preview" => {
+                        reply(self.preview_import(&body, keep_node).await)
+                    }
+                    Ok(body) => reply(self.apply_import(&body, keep_node).await),
                     Err(refused) => reply(Err::<(), _>(refused)),
                 }
             }
@@ -1193,6 +1277,79 @@ impl Panel {
         ))
     }
 
+    /// This node first, then every worker, each with what it holds for the domain.
+    async fn cache_entries(&self, name: &str, uri: &Uri) -> Result<serde_json::Value, Refusal> {
+        let config = self.context.engine.snapshot();
+        let domain = config.domains[find_domain_index(&config, name)?]
+            .domain
+            .clone();
+        let search = query_param(uri, "search").unwrap_or_default();
+        let mut nodes = Vec::new();
+        if let Some(local) = &self.context.local {
+            nodes.push(json!({
+                "node": config.node_id,
+                "listing": local.cache.entries(&domain, &search, crate::optimization::MAX_CACHE_LISTING),
+            }));
+        }
+        for reply in self.context.manager.cache_entries(&domain, &search).await {
+            nodes.push(match reply.result {
+                Ok(listing) => json!({ "node": reply.url, "listing": listing }),
+                Err(error) => json!({ "node": reply.url, "error": error }),
+            });
+        }
+        Ok(json!({ "domain": domain, "nodes": nodes }))
+    }
+
+    async fn error_page_preview(&self, name: &str, status: &str) -> ApiResponse {
+        let page = async {
+            let status = status
+                .parse::<u16>()
+                .ok()
+                .and_then(|code| StatusCode::from_u16(code).ok())
+                .filter(|status| status.is_client_error() || status.is_server_error())
+                .ok_or_else(|| Refusal::not_found("no error page for that status"))?;
+            let config = self.context.engine.snapshot();
+            let domain = &config.domains[find_domain_index(&config, name)?];
+            let html = match &domain.error_pages {
+                crate::config::ErrorPageConfig::EmptyBody => String::new(),
+                crate::config::ErrorPageConfig::DefaultTemplate { show_client_ip } => {
+                    crate::error_pages::preview(None, *show_client_ip, status)
+                }
+                crate::config::ErrorPageConfig::CustomHtml { templates } => {
+                    let source = match templates.get(&status.as_u16()) {
+                        Some(path) => {
+                            let path = path.to_string_lossy().into_owned();
+                            self.on_files(move |files| files.read(FileKind::Template, &path))
+                                .await
+                                .ok()
+                                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                        }
+                        None => None,
+                    };
+                    crate::error_pages::preview(source.as_deref(), false, status)
+                }
+            };
+            Ok::<_, Refusal>(html)
+        };
+        match page.await {
+            Ok(html) => {
+                let mut response = Response::new(Full::new(Bytes::from(html)));
+                let headers = response.headers_mut();
+                headers.insert(
+                    CONTENT_TYPE,
+                    HeaderValue::from_static("text/html; charset=utf-8"),
+                );
+                headers.insert(
+                    CONTENT_SECURITY_POLICY,
+                    HeaderValue::from_static(PREVIEW_POLICY),
+                );
+                headers.insert(X_FRAME_OPTIONS, HeaderValue::from_static("SAMEORIGIN"));
+                response
+            }
+            Err(refused) => reply(Err::<(), _>(refused)),
+        }
+    }
+
     fn test_cache_rule(
         &self,
         name: &str,
@@ -1435,6 +1592,7 @@ impl Panel {
                     }
                     FileKind::Uptime
                     | FileKind::Proxies
+                    | FileKind::Bots
                     | FileKind::Template
                     | FileKind::Bans
                     | FileKind::UnderAttack
@@ -1762,7 +1920,8 @@ impl Panel {
                 config.telemetry_postgres_url().is_some(),
             )
         };
-        let (summary, series, store) = match self.stats.overview(hours).await {
+        let domain = non_empty(query_param(uri, "domain"));
+        let (summary, series, store) = match self.stats.overview(hours, domain.as_deref()).await {
             Ok((summary, series)) => (Some(summary), series, json!({ "state": "connected" })),
             Err(StatsError::NoDatabase) => (None, Vec::new(), json!({ "state": "none" })),
             Err(err) => (
@@ -1788,6 +1947,45 @@ impl Panel {
             "nodes": self.node_statuses(),
             "local_node": self.context.local.is_some().then(|| self.context.engine.load().node_id.clone()),
         })
+    }
+
+    fn store_state(err: &StatsError) -> serde_json::Value {
+        match err {
+            StatsError::NoDatabase => json!({ "state": "none" }),
+            err => json!({ "state": "unreachable", "error": err.to_string() }),
+        }
+    }
+
+    async fn analytics(&self, uri: &Uri) -> serde_json::Value {
+        let hours = hours_param(uri);
+        let domain = non_empty(query_param(uri, "domain"));
+        let mode = self.context.engine.load().telemetry.mode;
+        let (analytics, store) = match self.stats.analytics(hours, domain.as_deref()).await {
+            Ok(analytics) => (Some(analytics), json!({ "state": "connected" })),
+            Err(err) => (None, Self::store_state(&err)),
+        };
+        json!({
+            "hours": hours,
+            "domain": domain,
+            "telemetry": { "mode": mode, "store": store },
+            "analytics": analytics,
+            "drops": self.drop_series(hours),
+        })
+    }
+
+    async fn traffic_by_domain(&self) -> serde_json::Value {
+        match self.stats.domain_series().await {
+            Ok(domains) => json!({
+                "bucket_secs": super::stats::BUCKET_SECS,
+                "store": { "state": "connected" },
+                "domains": domains,
+            }),
+            Err(err) => json!({
+                "bucket_secs": super::stats::BUCKET_SECS,
+                "store": Self::store_state(&err),
+                "domains": [],
+            }),
+        }
     }
 
     async fn logs(&self, uri: &Uri) -> Result<serde_json::Value, Refusal> {

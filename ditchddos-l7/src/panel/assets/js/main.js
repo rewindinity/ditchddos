@@ -1,58 +1,129 @@
 import { api } from "./api.js";
-import { clear, el, icon } from "./dom.js";
-import { button, confirmDialog, field, input } from "./ui.js";
+import { clear, el, icon, svg } from "./dom.js";
+import { adopt, choose, current } from "./theme.js";
+import { confirmDialog, failure, field, input, pill, select } from "./ui.js";
 import * as account from "./views/account.js";
 import * as activity from "./views/activity.js";
+import * as analytics from "./views/analytics.js";
 import * as backup from "./views/backup.js";
 import * as certificates from "./views/certificates.js";
-import * as challenge from "./views/challenge.js";
+import * as domainCache from "./views/domain/cache.js";
+import * as domainChallenge from "./views/domain/challenge.js";
+import { domainHref } from "./views/domain/common.js";
+import * as domainEdge from "./views/domain/edge.js";
+import * as domainEndpoint from "./views/domain/endpoint.js";
+import * as domainLogs from "./views/domain/logs.js";
+import * as domainOverview from "./views/domain/overview.js";
+import * as domainSettings from "./views/domain/settings.js";
+import * as domainSsl from "./views/domain/ssl.js";
+import * as domainWaf from "./views/domain/waf.js";
 import * as domains from "./views/domains.js";
-import * as edge from "./views/edge.js";
 import * as firewall from "./views/firewall.js";
 import * as ipsets from "./views/ipsets.js";
-import * as logs from "./views/logs.js";
 import * as notifications from "./views/notifications.js";
 import * as overview from "./views/overview.js";
 import * as settings from "./views/settings.js";
 import { isActive } from "./views/underattack.js";
-import * as waf from "./views/waf.js";
 
 const BADGE_REFRESH_MS = 30_000;
 
-const VIEWS = [
-  ["overview", "Overview", "bx-pulse", overview],
-  ["domains", "Domains", "bx-globe", domains],
-  ["waf", "WAF rules", "bx-shield-quarter", waf],
-  ["challenge", "Captcha & PoW", "bx-key", challenge],
-  ["edge", "CORS & headers", "bx-transfer-alt", edge],
-  ["ipsets", "IP Sets & Feeds", "bx-network-chart", ipsets],
-  ["firewall", "L3/L4 firewall", "bx-block", firewall],
-  ["certificates", "Certificates", "bx-lock-alt", certificates],
-  ["notifications", "Notifications", "bx-bell", notifications],
-  ["logs", "Statistics & logs", "bx-list-ul", logs],
-  ["activity", "Activity", "bx-history", activity],
-  ["backup", "Backup", "bx-archive", backup],
-  ["settings", "Settings", "bx-cog", settings],
-  ["account", "Account", "bx-user", account, { hidden: true }],
+// [route, label, icon, module]
+const GLOBAL_NAV = [
+  [null, [
+    ["overview", "Overview", "bx-grid-alt", overview],
+    ["domains", "Domains", "bx-globe", domains],
+  ]],
+  ["Protection", [
+    ["ipsets", "IP sets", "bx-network-chart", ipsets],
+    ["xdp", "XDP filtering", "bx-chip", firewall],
+    ["certificates", "SSL certificates", "bx-lock-alt", certificates],
+  ]],
+  ["Insights", [
+    ["analytics", "Analytics & logs", "bx-line-chart", analytics],
+    ["activity", "Activity", "bx-history", activity],
+  ]],
+  ["Administration", [
+    ["notifications", "Notifications", "bx-bell", notifications],
+    ["backup", "Backup", "bx-archive", backup],
+    ["settings", "Settings", "bx-cog", settings],
+    ["account", "Account", "bx-user", account],
+  ]],
 ];
+
+const DOMAIN_NAV = [
+  [null, [
+    ["overview", "Overview", "bx-grid-alt", domainOverview],
+  ]],
+  ["Traffic", [
+    ["endpoint", "Endpoint", "bx-server", domainEndpoint],
+    ["ssl", "SSL/TLS", "bx-lock-alt", domainSsl],
+    ["cache", "Cache & uptime", "bx-layer", domainCache],
+  ]],
+  ["Security", [
+    ["waf", "WAF rules", "bx-shield-quarter", domainWaf],
+    ["challenge", "Captcha & PoW", "bx-key", domainChallenge],
+    ["edge", "CORS & headers", "bx-transfer-alt", domainEdge],
+  ]],
+  ["Insights", [
+    ["logs", "Logs", "bx-list-ul", domainLogs],
+  ]],
+  ["Domain", [
+    ["settings", "Settings", "bx-cog", domainSettings],
+  ]],
+];
+
+const flat = (nav) => nav.flatMap(([, items]) => items);
+const GLOBAL_VIEWS = flat(GLOBAL_NAV);
+const DOMAIN_VIEWS = flat(DOMAIN_NAV);
+
+// Addresses from before the domain context existed still land where they meant.
+const LEGACY = {
+  waf: (name) => (name ? domainHref(name, "waf") : "#/domains"),
+  challenge: (name) => (name ? domainHref(name, "challenge") : "#/domains"),
+  edge: (name) => (name ? domainHref(name, "edge") : "#/domains"),
+  domains: (name) => (name && name !== "new" ? domainHref(name) : null),
+  firewall: () => "#/xdp",
+  logs: () => "#/analytics",
+};
 
 const app = document.getElementById("app");
 let leaveView = null;
 let unsaved = false;
 let currentHash = "";
+let frame = null;
+let domainNames = [];
 
 window.addEventListener("dirty", (event) => {
   unsaved = event.detail;
 });
 
 function parseHash() {
-  const [name = "overview", ...rest] = location.hash.replace(/^#\/?/, "").split("/");
-  return { name: name || "overview", params: rest.map(decodeURIComponent) };
+  const [first = "", ...rest] = location.hash.replace(/^#\/?/, "").split("/");
+  const parts = rest.map(decodeURIComponent);
+  if (first === "d" && parts[0]) {
+    return { context: "domain", domain: parts[0], name: parts[1] || "overview", params: parts.slice(2) };
+  }
+  return { context: "global", name: first || "overview", params: parts };
+}
+
+function brandMark() {
+  return svg(
+    "svg",
+    { class: "brand-mark", viewBox: "0 0 26 26", "aria-hidden": "true" },
+    svg("rect", { width: 26, height: 26, rx: 7 }),
+    svg("path", { d: "M6 9 L13 18 L20 9" }),
+    svg("path", { d: "M5 21 H21" }),
+  );
+}
+
+function brand() {
+  return el("a.brand", { href: "#/overview" }, brandMark(), el("span.brand-name", "DitchDDoS"));
 }
 
 function showLogin(message) {
   leaveView?.();
   leaveView = null;
+  frame = null;
   const values = { username: "", password: "", code: "" };
   const error = el("p.form-error", { role: "alert", hidden: !message }, message ?? "");
   const user = input("", (value) => { values.username = value; }, {
@@ -60,7 +131,6 @@ function showLogin(message) {
     autocapitalize: "none",
     spellcheck: "false",
     required: true,
-    autofocus: true,
   });
   const box = input("", (value) => { values.password = value; }, {
     type: "password",
@@ -75,6 +145,7 @@ function showLogin(message) {
   const codeField = field("Authenticator or recovery code", code);
   codeField.hidden = true;
 
+  document.title = "Sign in - DitchDDoS";
   clear(app).append(
     el(
       "main.login",
@@ -101,7 +172,8 @@ function showLogin(message) {
             }
           },
         },
-        el("h1", "DitchDDoS"),
+        brand(),
+        el("h1", "Sign in"),
         field("Username", user),
         field("Password", box),
         codeField,
@@ -113,78 +185,285 @@ function showLogin(message) {
   user.focus();
 }
 
-function shell(session) {
-  const links = VIEWS.filter((view) => !view[4]?.hidden).map(([name, label, iconName]) =>
-    el("a", { href: `#/${name}`, "data-view": name }, icon(iconName), el("span", label)),
+function navLinks(nav, href) {
+  const links = [];
+  const groups = nav.map(([label, items]) =>
+    el(
+      "div.nav-group",
+      label && el("p.nav-label", label),
+      items.map(([key, text, iconName]) => {
+        const link = el(
+          "a.nav-link",
+          { href: href(key), "data-view": key, title: text, "aria-label": text },
+          icon(iconName),
+          el("span", text),
+        );
+        links.push(link);
+        return link;
+      }),
+    ),
   );
-  const accountLink = el("a.rail-account", { href: "#/account", "data-view": "account" }, icon("bx-user"), el("span", "Account"));
-  const uaBadge = el(
-    "a.status.status-bad",
-    { href: "#/overview", hidden: true, title: "Under Attack mode is active" },
+  return { groups, links };
+}
+
+function shell(session) {
+  const sidebar = el("aside.sidebar", { id: "sidebar", "aria-label": "Navigation" });
+  const scrim = el("div.scrim", { onclick: () => setDrawer(false) });
+  const crumbs = el("nav.crumbs", { "aria-label": "Breadcrumb" });
+  const content = el("main.content", { id: "content", tabindex: "-1" });
+  const page = el("div.page");
+  content.append(page);
+  const uaChip = el(
+    "a.ua-chip",
+    { href: "#/overview", hidden: true, title: "Under Attack mode is on" },
     icon("bx-error"),
     el("span", "Under Attack"),
   );
-  const content = el("main.content", { id: "content", tabindex: "-1" });
+  const themeButton = el("button.icon-button", {
+    type: "button",
+    onclick: async () => {
+      try {
+        await choose({ theme: current().theme === "dark" ? "light" : "dark" });
+      } catch (err) {
+        failure(err);
+      }
+    },
+  });
+  const drawThemeButton = () => {
+    const dark = current().theme === "dark";
+    const label = dark ? "Switch to light mode" : "Switch to dark mode";
+    themeButton.replaceChildren(icon(dark ? "bx-sun" : "bx-moon"));
+    themeButton.title = label;
+    themeButton.setAttribute("aria-label", label);
+  };
+  drawThemeButton();
+  window.addEventListener("appearance-changed", drawThemeButton);
 
-  clear(app).append(
+  const menuButton = el(
+    "button.icon-button.menu-button",
+    { type: "button", "aria-label": "Open navigation", "aria-controls": "sidebar", "aria-expanded": "false", onclick: () => setDrawer(true) },
+    icon("bx-menu"),
+  );
+  const root = el(
+    "div.shell",
+    sidebar,
+    scrim,
     el(
-      "div.shell",
+      "div.main",
       el(
-        "nav.rail",
-        { "aria-label": "Sections" },
-        el("a.brand", { href: "#/overview" }, "DitchDDoS"),
-        uaBadge,
-        el("div.rail-links", links),
+        "header.topbar",
+        menuButton,
+        crumbs,
         el(
-          "div.rail-foot",
-          el("p.rail-node", session.node_id),
-          accountLink,
-          button("Sign out", async () => {
-            await api.logout();
-            showLogin();
-          }, { name: "bx-log-out" }),
+          "div.topbar-end",
+          uaChip,
+          themeButton,
+          el("a.icon-button", { href: "#/account", title: "Account", "aria-label": "Account" }, icon("bx-user-circle")),
+          el("button.icon-button", {
+            type: "button",
+            title: "Sign out",
+            "aria-label": "Sign out",
+            onclick: async () => {
+              await api.logout().catch(() => {});
+              showLogin();
+            },
+          }, icon("bx-log-out")),
         ),
       ),
       content,
     ),
   );
-  return { content, links: [...links, accountLink], uaBadge };
+
+  function setDrawer(open) {
+    root.classList.toggle("nav-open", open);
+    menuButton.setAttribute("aria-expanded", String(open));
+    if (open) sidebar.querySelector("a, button, select")?.focus();
+  }
+
+  root.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && root.classList.contains("nav-open")) {
+      setDrawer(false);
+      menuButton.focus();
+    }
+  });
+
+  clear(app).append(root);
+  return { root, sidebar, crumbs, page, uaChip, session, setDrawer, links: [], context: null, domain: null };
 }
 
-async function refreshUnderAttackBadge(frame) {
-  if (!frame?.uaBadge) return;
+function closeButton(frame) {
+  return el(
+    "button.icon-button.sidebar-close",
+    { type: "button", "aria-label": "Close navigation", onclick: () => frame.setDrawer(false) },
+    icon("bx-x"),
+  );
+}
+
+function drawGlobalSidebar(frame) {
+  const { groups, links } = navLinks(GLOBAL_NAV, (key) => `#/${key}`);
+  frame.sidebar.replaceChildren(
+    el("div.sidebar-head", brand(), closeButton(frame)),
+    el("nav.side-nav", groups),
+    el("div.sidebar-foot", el("span", "Node"), el("strong", frame.session.node_id ?? "")),
+  );
+  frame.links = links;
+}
+
+function drawDomainSidebar(frame, name) {
+  const { groups, links } = navLinks(DOMAIN_NAV, (key) => domainHref(name, key));
+  const names = domainNames.includes(name) ? domainNames : [name, ...domainNames];
+  const switcher = select(name, names.map((entry) => [entry, entry]), (value) => {
+    const view = parseHash().name;
+    location.hash = domainHref(value, view);
+  }, { "aria-label": "Switch domain" });
+  frame.domainState = el("div.context-state");
+  frame.sidebar.replaceChildren(
+    el("div.sidebar-head", brand(), closeButton(frame)),
+    el(
+      "div.context",
+      el("a.context-back", { href: "#/domains" }, icon("bx-arrow-back"), "All domains"),
+      el("label.context-switch", el("span.screen-reader", "Domain"), switcher),
+      frame.domainState,
+    ),
+    el("nav.side-nav", groups),
+    el("div.sidebar-foot", el("span", "Node"), el("strong", frame.session.node_id ?? "")),
+  );
+  frame.links = links;
+}
+
+async function loadDomainNames() {
   try {
-    const ua = await api.underAttack();
-    frame.uaBadge.hidden = !(ua.domains ?? []).some(isActive);
+    domainNames = (await api.domains()).map(({ domain }) => domain.domain).sort();
   } catch {
-    frame.uaBadge.hidden = true;
+    // The sidebar still works with the domain in the address.
   }
 }
 
-window.addEventListener("under-attack-changed", () => refreshUnderAttackBadge(frame));
-// Automatic activations happen without anyone here, so the badge looks again on its own.
-setInterval(() => refreshUnderAttackBadge(frame), BADGE_REFRESH_MS);
+function drawCrumbs(frame, route, label) {
+  const sep = () => icon("bx-chevron-right");
+  if (route.context === "domain") {
+    frame.crumbs.replaceChildren(
+      el("a", { href: "#/domains" }, "Domains"),
+      sep(),
+      el("a.crumb-domain", { href: domainHref(route.domain) }, route.domain),
+      sep(),
+      el("span", { "aria-current": "page" }, label),
+    );
+  } else {
+    frame.crumbs.replaceChildren(el("span", { "aria-current": "page" }, label));
+  }
+}
 
-async function route(frame) {
-  const { name, params } = parseHash();
-  const view = VIEWS.find(([key]) => key === name) ?? VIEWS[0];
+let underAttack = null;
+
+async function refreshUnderAttack() {
+  if (!frame) return;
+  try {
+    underAttack = await api.underAttack();
+  } catch {
+    underAttack = null;
+  }
+  drawUnderAttack();
+}
+
+function drawUnderAttack() {
+  if (!frame) return;
+  const rows = underAttack?.domains ?? [];
+  const active = rows.filter(isActive);
+  frame.uaChip.hidden = active.length === 0;
+  frame.uaChip.querySelector("span").textContent = active.length === 1
+    ? `Under Attack: ${active[0].domain}`
+    : `Under Attack: ${active.length} domains`;
+  frame.root.classList.toggle("under-attack", active.length > 0);
+  if (frame.context === "domain" && frame.domainState) {
+    const row = rows.find((entry) => entry.domain === frame.domain);
+    const attacked = Boolean(row && isActive(row));
+    frame.domainState.replaceChildren(
+      attacked ? pill("bad", "Under Attack") : frame.paused ? pill("warn", "Protection paused") : pill("good", "Protected"),
+    );
+  }
+}
+
+async function drawDomainState(frame, name) {
+  try {
+    const view = (await api.domains()).find(({ domain }) => domain.domain === name);
+    frame.paused = Boolean(view?.domain.waf?.paused);
+  } catch {
+    frame.paused = false;
+  }
+  drawUnderAttack();
+}
+
+window.addEventListener("under-attack-changed", refreshUnderAttack);
+window.addEventListener("domains-changed", async () => {
+  if (!frame) return;
+  await loadDomainNames();
+  if (frame.context === "domain") {
+    const route = parseHash();
+    drawDomainSidebar(frame, route.domain);
+    markCurrent(frame, route.name);
+    drawDomainState(frame, route.domain);
+  }
+});
+// Automatic activations happen without anyone here, so the badge looks again on its own.
+setInterval(refreshUnderAttack, BADGE_REFRESH_MS);
+
+function markCurrent(frame, name) {
+  for (const link of frame.links) {
+    if (link.dataset.view === name) link.setAttribute("aria-current", "page");
+    else link.removeAttribute("aria-current");
+  }
+}
+
+async function route() {
+  let parsed = parseHash();
+  const legacy = parsed.context === "global" ? LEGACY[parsed.name] : null;
+  const redirect = legacy?.(parsed.params[0]);
+  if (redirect) {
+    history.replaceState(null, "", redirect);
+    currentHash = location.hash;
+    parsed = parseHash();
+  }
+
+  const views = parsed.context === "domain" ? DOMAIN_VIEWS : GLOBAL_VIEWS;
+  const view = views.find(([key]) => key === parsed.name) ?? views[0];
 
   leaveView?.();
   leaveView = null;
-  for (const link of frame.links) {
-    if (link.dataset.view === view[0]) link.setAttribute("aria-current", "page");
-    else link.removeAttribute("aria-current");
-  }
+  frame.setDrawer(false);
 
-  clear(frame.content);
-  document.title = `${view[1]} - DitchDDoS`;
-  refreshUnderAttackBadge(frame);
-  leaveView = (await view[3].render(frame.content, params)) ?? null;
-  frame.content.focus({ preventScroll: true });
+  if (frame.context !== parsed.context || frame.domain !== parsed.domain) {
+    if (parsed.context === "domain") {
+      if (domainNames.length === 0) await loadDomainNames();
+      drawDomainSidebar(frame, parsed.domain);
+      drawDomainState(frame, parsed.domain);
+    } else {
+      drawGlobalSidebar(frame);
+    }
+    frame.context = parsed.context;
+    frame.domain = parsed.domain;
+    frame.root.dataset.context = parsed.context;
+  }
+  markCurrent(frame, view[0]);
+  drawCrumbs(frame, parsed, view[1]);
+  drawUnderAttack();
+
+  const page = frame.page;
+  clear(page);
+  document.title = parsed.context === "domain"
+    ? `${view[1]} - ${parsed.domain} - DitchDDoS`
+    : `${view[1]} - DitchDDoS`;
+  const argument = parsed.context === "domain"
+    ? { domain: parsed.domain, params: parsed.params }
+    : parsed.params;
+  try {
+    leaveView = (await view[3].render(page, argument)) ?? null;
+  } catch (err) {
+    failure(err);
+  }
+  document.getElementById("content")?.focus({ preventScroll: true });
   window.scrollTo(0, 0);
 }
-
-let frame = null;
 
 async function onHashChange() {
   if (!frame || location.hash === currentHash) return;
@@ -201,19 +480,21 @@ async function onHashChange() {
     unsaved = false;
   }
   currentHash = location.hash;
-  await route(frame);
+  await route();
 }
 
 async function start() {
   const session = await api.session();
   if (!session.signed_in) {
-    frame = null;
     showLogin();
     return;
   }
   frame = shell(session);
   currentHash = location.hash;
-  await route(frame);
+  api.account().then((info) => adopt(info.appearance)).catch(() => {});
+  await loadDomainNames();
+  refreshUnderAttack();
+  await route();
 }
 
 window.addEventListener("hashchange", onHashChange);
@@ -221,7 +502,6 @@ window.addEventListener("beforeunload", (event) => {
   if (unsaved) event.preventDefault();
 });
 window.addEventListener("signed-out", (event) => {
-  frame = null;
   unsaved = false;
   showLogin(event.detail ?? "Your session ended. Sign in again.");
 });
