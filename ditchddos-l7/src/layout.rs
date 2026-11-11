@@ -322,6 +322,14 @@ impl DirectoryLayout {
         self.state_dir.join(THREATS_FILE)
     }
 
+    pub fn reports_dir(&self) -> PathBuf {
+        self.state_dir.join("reports")
+    }
+
+    pub fn ipinfo_cache_file(&self) -> PathBuf {
+        self.state_dir.join("ipinfo-cache.json")
+    }
+
     #[must_use]
     pub fn under_attack_file(&self) -> PathBuf {
         self.state_dir.join(UNDER_ATTACK_FILE)

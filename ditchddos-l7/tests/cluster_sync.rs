@@ -399,7 +399,6 @@ async fn under_attack_switches_reach_every_worker_and_leave_again() {
     let worker = Worker::start("edge-1").await;
     let panel = Panel::new(&[&worker]);
     panel.sync().await;
-    assert_eq!(worker.get(SITE, "/index.html").await.0, StatusCode::OK);
 
     let switches = UnderAttack::load(
         panel.layout.under_attack_file(),

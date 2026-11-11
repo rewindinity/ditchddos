@@ -3,7 +3,7 @@ use serde_json::Value;
 
 pub(super) const REDACTED: &str = "<redacted>";
 
-const SECRET_PATHS: [&[&str]; 10] = [
+const SECRET_PATHS: [&[&str]; 11] = [
     &["server_secret_key"],
     &["database_config_url"],
     &["telemetry", "postgres_url"],
@@ -14,6 +14,7 @@ const SECRET_PATHS: [&[&str]; 10] = [
     &["metrics", "bearer_token"],
     &["threats", "abuseipdb_api_key"],
     &["threats", "sniffcat_api_key"],
+    &["reports", "ipinfo_token"],
 ];
 
 fn redact_at(value: &mut Value, path: &[&str], marker: &dyn Fn(&Value) -> String) {
@@ -157,6 +158,10 @@ pub(super) fn restore(imported: &mut DitchConfig, current: &DitchConfig) {
     keep(
         &mut imported.threats.sniffcat_api_key,
         &current.threats.sniffcat_api_key,
+    );
+    keep(
+        &mut imported.reports.ipinfo_token,
+        &current.reports.ipinfo_token,
     );
     if imported.panel.totp_recovery_codes == [REDACTED] {
         imported

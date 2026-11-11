@@ -240,7 +240,7 @@ pub enum AdminCommand {
         #[arg(long)]
         generate: bool,
     },
-    /// Turns two-factor sign-in off and discards the recovery codes.
+    /// Turns two-factor sign-in off: discards the TOTP secret, the recovery codes and every passkey.
     DisableTotp,
 }
 

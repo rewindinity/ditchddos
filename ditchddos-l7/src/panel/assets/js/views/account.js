@@ -1,5 +1,6 @@
 import { api } from "../api.js";
 import { el, svg } from "../dom.js";
+import { createPasskey, passkeyError, passkeysAvailable } from "../passkey.js";
 import { ago, dateTime } from "../format.js";
 import {
   button,
@@ -286,6 +287,111 @@ function tokensTable(tokens, reload) {
   );
 }
 
+function newRecoveryCodes(onDone) {
+  const values = { password: "", code: "" };
+  formDialog({
+    title: "New recovery codes",
+    intro: "The codes you have now stop working.",
+    fields: [
+      field("Password", input("", (value) => { values.password = value; }, {
+        type: "password",
+        autocomplete: "current-password",
+        required: true,
+      })),
+      field("Authenticator or recovery code", input("", (value) => { values.code = value; }, {
+        autocomplete: "one-time-code",
+        required: true,
+      })),
+    ],
+    submit: "Make new codes",
+    onSubmit: async () => {
+      const made = await api.regenerateRecoveryCodes(values.password, values.code);
+      queueMicrotask(() => showRecoveryCodes(made.recovery_codes, onDone));
+    },
+  });
+}
+
+function addPasskey(onDone) {
+  const values = { password: "", name: "" };
+  formDialog({
+    title: "Add a passkey",
+    intro: "Your browser then asks for a security key, a fingerprint, a face or a device PIN.",
+    fields: [
+      field("Name", input("", (value) => { values.name = value; }, { placeholder: "Laptop, YubiKey, phone", maxlength: 64 })),
+      field("Password", input("", (value) => { values.password = value; }, {
+        type: "password",
+        autocomplete: "current-password",
+        required: true,
+      })),
+    ],
+    submit: "Continue",
+    onSubmit: async () => {
+      const options = await api.passkeyCreationOptions(values.password);
+      let created;
+      try {
+        created = await createPasskey(options);
+      } catch (err) {
+        throw new Error(passkeyError(err));
+      }
+      await api.registerPasskey({ name: values.name.trim(), ...created });
+      toast("Passkey added. Sign-in now asks for it or another second factor.");
+      await onDone?.();
+    },
+  });
+}
+
+function removePasskey(passkey, onDone) {
+  let password = "";
+  formDialog({
+    title: `Remove ${passkey.name}?`,
+    intro: "It can no longer sign in or confirm a sign-in.",
+    fields: [
+      field("Password", input("", (value) => { password = value; }, {
+        type: "password",
+        autocomplete: "current-password",
+        required: true,
+      })),
+    ],
+    submit: "Remove passkey",
+    onSubmit: async () => {
+      await api.removePasskey(passkey.id, password);
+      toast(`Removed ${passkey.name}`);
+      await onDone?.();
+    },
+  });
+}
+
+function passkeysSection(account, reload) {
+  const supported = passkeysAvailable();
+  return section(
+    "Passkeys",
+    "Security keys, Touch ID, Windows Hello or a phone. With any passkey, a password sign-in needs it or an authenticator code too. One that checks your fingerprint or PIN also signs in on its own.",
+    supported
+      ? ""
+      : notice("warn", "This browser cannot use passkeys here", "Passkeys need the panel opened by its host name over HTTPS, or on localhost."),
+    account.passkeys.length === 0
+      ? empty("No passkeys", "Add one to sign in without typing the password, or as a second factor.")
+      : table(
+          [
+            { title: "Name", cell: (passkey) => el("div", el("strong", passkey.name), el("div.hint", passkey.rp_id)) },
+            {
+              title: "Use",
+              cell: (passkey) => (passkey.user_verified ? pill("good", "Signs in alone") : pill("idle", "Second factor")),
+            },
+            { title: "Added", cell: (passkey) => dateTime(passkey.created) },
+            { title: "Last used", cell: (passkey) => (passkey.last_used ? ago(passkey.last_used) : "Never") },
+            {
+              title: "",
+              cell: (passkey) => button("Remove", async () => removePasskey(passkey, reload), { kind: "quiet", name: "bx-trash" }),
+            },
+          ],
+          account.passkeys,
+          { rowKey: (passkey) => passkey.id },
+        ),
+    supported && button("Add passkey", async () => addPasskey(reload), { kind: "primary", name: "bx-fingerprint" }),
+  );
+}
+
 export async function render(root) {
   const body = el("div");
   async function reload() {
@@ -298,8 +404,12 @@ export async function render(root) {
       body.replaceChildren(notice("bad", "The account could not be loaded", err.message));
       return;
     }
-    const twoFactor = account.totp_enabled
-      ? `On, with ${account.recovery_codes_left} recovery codes left.`
+    const methods = [
+      account.totp_enabled && `authenticator app, ${account.recovery_codes_left} recovery codes left`,
+      account.passkeys.length > 0 && `${account.passkeys.length} passkey${account.passkeys.length === 1 ? "" : "s"}`,
+    ].filter(Boolean);
+    const twoFactor = methods.length > 0
+      ? `On: ${methods.join("; ")}.`
       : "Off. Anyone with the password can sign in.";
     body.replaceChildren(
       section(
@@ -312,9 +422,14 @@ export async function render(root) {
           button("Change password", async () => changePassword(), { name: "bx-lock-alt" }),
           account.totp_enabled
             ? button("Turn off two-factor", async () => turnOffTotp(reload), { name: "bx-shield-x" })
-            : button("Set up two-factor", async () => setUpTotp(reload), { kind: "primary", name: "bx-shield-quarter" }),
+            : button(account.passkeys.length > 0 ? "Add authenticator app" : "Set up two-factor", async () => setUpTotp(reload), {
+                kind: "primary",
+                name: "bx-shield-quarter",
+              }),
+          account.totp_enabled && button("New recovery codes", async () => newRecoveryCodes(reload), { name: "bx-refresh" }),
         ),
       ),
+      passkeysSection(account, reload),
       section(
         "Sessions",
         "Browsers signed in to this panel. They last until they expire, sign out, or the password changes.",
@@ -338,7 +453,7 @@ export async function render(root) {
       ),
     );
   }
-  root.append(header("Account", "Your sign-in, two-factor authentication, sessions and API tokens. Theme and accent are under Settings."), body);
+  root.append(header("Account", "Your sign-in, two-factor authentication, passkeys, sessions and API tokens. Theme and accent are under Settings."), body);
   await reload();
   return null;
 }

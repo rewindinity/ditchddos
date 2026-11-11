@@ -52,12 +52,14 @@ pub async fn reset_password(config_path: &Path, password: &str) -> Result<String
     Ok(config.panel.admin_username)
 }
 
-/// `false` when two-factor sign-in was already off.
+/// Also removes every passkey, since a lost one is the other way to be locked out. `false` when
+/// two-factor sign-in was already off.
 pub async fn disable_totp(config_path: &Path) -> Result<bool, String> {
     let mut was_on = false;
     edit(config_path, |config| {
-        was_on = config.panel.totp_secret.take().is_some();
+        was_on = config.panel.totp_secret.take().is_some() || !config.panel.passkeys.is_empty();
         config.panel.totp_recovery_codes.clear();
+        config.panel.passkeys.clear();
     })
     .await?;
     Ok(was_on)

@@ -6,9 +6,11 @@ import { telemetrySection } from "./logs.js";
 import {
   button,
   confirmDialog,
+  copyButton,
   empty,
   field,
   header,
+  infoDialog,
   input,
   linesInput,
   notice,
@@ -420,6 +422,95 @@ function scanSection(settings, reload) {
   );
 }
 
+const QUERIES = [
+  ["Requests per second by action", 'sum by (action) (rate(ditchddos_requests_total[1m]))'],
+  ["Share of requests stopped", 'sum(rate(ditchddos_requests_total{action!="pass"}[5m])) / sum(rate(ditchddos_requests_total[5m]))'],
+  ["Challenges per second", 'sum by (domain) (rate(ditchddos_requests_total{action="challenge"}[1m]))'],
+  ["Top rules that stopped requests", 'topk(10, sum by (rule) (rate(ditchddos_requests_total{action!="pass"}[5m])))'],
+  ["XDP drops per second by preset", "sum by (preset) (rate(ditchddos_xdp_dropped_packets_total[1m]))"],
+  ["Response time, 95th percentile", "histogram_quantile(0.95, sum by (le, domain) (rate(ditchddos_request_duration_seconds_bucket[5m])))"],
+  ["Days until a certificate expires", "(ditchddos_certificate_expiry_timestamp_seconds - time()) / 86400"],
+];
+
+function codeBlock(title, text) {
+  return el("div.guide-block", el("div.table-tools", el("strong", title), copyButton(text)), el("pre.code-block", text));
+}
+
+function scrapeConfig(guide) {
+  const port = guide.bind.split(":").pop();
+  const host = guide.bind.replace(/:\d+$/, "");
+  const self = ["0.0.0.0", "[::]"].includes(host) ? `<this node>:${port}` : guide.bind;
+  const workers = guide.workers.map((url) => {
+    try {
+      return `${new URL(url).hostname}:${port}`;
+    } catch {
+      return null;
+    }
+  }).filter(Boolean);
+  const targets = [self, ...workers].map((target) => `"${target}"`).join(", ");
+  return [
+    "scrape_configs:",
+    "  - job_name: ditchddos",
+    "    scrape_interval: 15s",
+    ...(guide.tls ? ["    scheme: https", "    tls_config:", "      ca_file: /etc/prometheus/ditchddos-ca.crt"] : []),
+    ...(guide.token_set ? ["    authorization:", "      type: Bearer", "      credentials_file: /etc/prometheus/ditchddos.token"] : []),
+    "    static_configs:",
+    `      - targets: [${targets}]`,
+    "",
+  ].join("\n");
+}
+
+async function metricsGuide() {
+  const guide = await api.metricsGuide();
+  const groups = [...new Set(guide.families.map((family) => family.group))];
+  const dialog = infoDialog(
+    "Prometheus and Grafana",
+    guide.enabled
+      ? ""
+      : notice("warn", "Metrics are off on this node", "Turn on Serve Prometheus metrics below first."),
+    el(
+      "ol.guide-steps",
+      el("li", `Each node serves its own metrics at ${guide.tls ? "https" : "http"}://${guide.bind}/metrics. Prometheus scrapes every node; the panel does not gather them.`),
+      el("li", guide.tls
+        ? "TLS is on: give Prometheus the CA that signed each node's metrics certificate."
+        : "Outside loopback the endpoint needs TLS, so set a certificate below before scraping over the network."),
+      el("li", guide.token_set
+        ? "A bearer token is set: put it alone in the credentials file, readable only by Prometheus."
+        : "No bearer token is set, so anyone who reaches the port reads the metrics. Set one of 16 or more characters below."),
+      el("li", "In Grafana, add a Prometheus data source pointing at your Prometheus (Connections, Data sources), then build panels from the queries below. A dashboard variable from label_values(ditchddos_requests_total, domain) switches between domains."),
+    ),
+    codeBlock("prometheus.yml", scrapeConfig(guide)),
+    codeBlock("Check the endpoint from the node", `curl -s${guide.tls ? "k" : ""}${guide.token_set ? ' -H "Authorization: Bearer $TOKEN"' : ""} ${guide.tls ? "https" : "http"}://${guide.bind.replace(/^0\.0\.0\.0|^\[::\]/, "127.0.0.1")}/metrics | head`),
+    el("h3.subhead", "Queries for Grafana"),
+    table(
+      [
+        { title: "Panel", cell: ([label]) => label },
+        { title: "PromQL", cell: ([, query]) => el("div.table-tools", el("code", query), copyButton(query, "")) },
+      ],
+      QUERIES,
+      { rowKey: ([label]) => label },
+    ),
+    el("h3.subhead", "Every metric"),
+    el("p.hint", "Counters count since the node started, or since the XDP maps were created, so take a rate() of them. A family appears once it has a value."),
+    groups.map((group) => el(
+      "div",
+      el("h4", group),
+      table(
+        [
+          { title: "Metric", mono: true, cell: (family) => family.name },
+          { title: "Type", cell: (family) => family.kind },
+          { title: "Labels", mono: true, cell: (family) => family.labels.join(", ") || "none" },
+          { title: "Meaning", cell: (family) => family.help },
+        ],
+        guide.families.filter((family) => family.group === group),
+        { rowKey: (family) => family.name },
+      ),
+    )),
+    el("p.hint", "The same guide, with alert rules, is docs/prometheus.md in the source."),
+  );
+  dialog.classList.add("dialog-wide");
+}
+
 function observabilitySection(settings, reload) {
   const draft = { ...settings.observability, metrics_tls: settings.observability.metrics_tls ? { ...settings.observability.metrics_tls } : null };
   delete draft.metrics_token_set;
@@ -446,6 +537,7 @@ function observabilitySection(settings, reload) {
         toast("Bearer token removed");
         await reload();
       }, { kind: "quiet" }),
+    button("Prometheus and Grafana guide", metricsGuide, { name: "bx-book-open" }),
     saveButton("Save metrics and logs", async () => {
       const body = { ...draft, metrics_tls: tls.cert_path && tls.key_path ? tls : null };
       if (!body.metrics_bearer_token) delete body.metrics_bearer_token;

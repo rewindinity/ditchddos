@@ -27,7 +27,7 @@ pub(crate) fn validate_panel_secrets(panel: &PanelConfig) -> Result<(), String> 
     {
         return Err("panel.totp_recovery_codes must hold SHA-256 digests".to_string());
     }
-    Ok(())
+    super::passkeys::validate_passkeys(panel)
 }
 
 struct Pending {
@@ -54,6 +54,7 @@ pub(super) struct AccountView {
     totp_enabled: bool,
     recovery_codes_left: usize,
     appearance: PanelAppearance,
+    passkeys: Vec<super::passkeys::PasskeyView>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -98,6 +99,7 @@ impl Panel {
             totp_enabled: config.panel.totp_secret.is_some(),
             recovery_codes_left: config.panel.totp_recovery_codes.len(),
             appearance: config.panel.appearance,
+            passkeys: super::passkeys::views(&config.panel),
         }
     }
 
@@ -242,6 +244,31 @@ impl Panel {
         let digests: Vec<String> = codes.iter().map(|code| recovery_digest(code)).collect();
         self.edit_config(move |config| {
             config.panel.totp_secret = Some(secret);
+            config.panel.totp_recovery_codes = digests;
+            Ok(())
+        })
+        .await?;
+        Ok(json!({ "issuer": ISSUER, "recovery_codes": codes }))
+    }
+
+    /// Replaces every recovery code, which a stolen or nearly used-up sheet calls for.
+    pub(super) async fn regenerate_recovery_codes(
+        &self,
+        request: PasswordAndCode,
+    ) -> Result<serde_json::Value, Refusal> {
+        self.require_password(request.password).await?;
+        if self.context.engine.load().panel.totp_secret.is_none() {
+            return Err(Refusal::new(
+                StatusCode::CONFLICT,
+                "recovery codes come with two-factor sign-in, which is off",
+            ));
+        }
+        if !self.second_factor(&request.code).await? {
+            return Err(Refusal::new(StatusCode::FORBIDDEN, "the code is wrong"));
+        }
+        let codes = recovery_codes().ok_or_else(|| Refusal::internal("no randomness available"))?;
+        let digests: Vec<String> = codes.iter().map(|code| recovery_digest(code)).collect();
+        self.edit_config(move |config| {
             config.panel.totp_recovery_codes = digests;
             Ok(())
         })

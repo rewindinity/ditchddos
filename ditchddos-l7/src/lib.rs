@@ -57,7 +57,7 @@ pub use optimization::{
     PurgeRequest, ResponseCache, X_CACHE, client_accepts_gzip, evaluate_request_for_test,
     is_compressible_content_type,
 };
-pub use panel::{LocalNode, PanelContext, PanelError, PanelServer};
+pub use panel::{LocalNode, PanelContext, PanelError, PanelOptions, PanelServer};
 pub use proxy::{
     ActiveWsGuard, ActiveWsTracker, BackendOrigin, BackendPool, BackendScheme, ProxyError,
     ReverseProxy, ReverseProxyBuilder, WebSocketFrameViolation, WsFrameInspector,

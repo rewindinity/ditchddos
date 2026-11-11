@@ -471,8 +471,46 @@ async fn sign_in_takes_the_username_and_a_second_factor_once_set_up() {
     let (status, _, _) = client
         .send(
             Method::POST,
-            "/api/account/totp/disable",
+            "/api/account/totp/recovery-codes",
+            &json!({ "password": password, "code": "00000000" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, renewed, _) = client
+        .send(
+            Method::POST,
+            "/api/account/totp/recovery-codes",
             &json!({ "password": password, "code": codes[5] }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{renewed}");
+    let renewed: Vec<String> = renewed["recovery_codes"]
+        .as_array()
+        .expect("codes")
+        .iter()
+        .map(|code| code.as_str().expect("code").to_string())
+        .collect();
+    assert_eq!(renewed.len(), 10);
+    assert!(renewed.iter().all(|code| !codes.contains(code)));
+    client.cookie = None;
+    assert_eq!(
+        client
+            .login(json!({ "username": "admin", "password": password, "code": codes[6] }))
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED,
+        "the old sheet is void"
+    );
+    let (status, _) = client
+        .login(json!({ "username": "admin", "password": password, "code": renewed[0] }))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _, _) = client
+        .send(
+            Method::POST,
+            "/api/account/totp/disable",
+            &json!({ "password": password, "code": renewed[1] }),
         )
         .await;
     assert_eq!(status, StatusCode::OK);

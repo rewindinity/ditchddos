@@ -51,6 +51,32 @@ pub struct ApiTokenConfig {
     pub expires: Option<u64>,
 }
 
+/// A WebAuthn credential of the admin. Nothing in it is secret.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PasskeyConfig {
+    /// The credential ID, base64url.
+    pub id: String,
+    pub name: String,
+    /// The host name it was registered at; the browser offers it nowhere else.
+    pub rp_id: String,
+    /// COSE: -7 ES256, -8 EdDSA, -257 RS256.
+    pub algorithm: i64,
+    /// Base64url: an uncompressed P-256 point, an Ed25519 key, or a DER `RSAPublicKey`.
+    pub public_key: String,
+    #[serde(default)]
+    pub sign_count: u32,
+    /// The authenticator checked a PIN or biometric at registration, so the passkey may sign in
+    /// without the password.
+    #[serde(default)]
+    pub user_verified: bool,
+    pub created: u64,
+    #[serde(default)]
+    pub last_used: Option<u64>,
+}
+
+pub const MAX_PASSKEYS: usize = 20;
+
 /// Restore points written by the panel on a timer, into `state/backups/` on this node.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]

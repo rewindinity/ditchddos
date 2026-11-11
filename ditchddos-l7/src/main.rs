@@ -193,7 +193,9 @@ fn run_admin(args: &CliArgs, action: &AdminCommand) -> ExitCode {
                 .block_on(recovery::disable_totp(&path))
                 .map(|was_on| {
                     if was_on {
-                        println!("Two-factor sign-in is off and the recovery codes are gone.");
+                        println!(
+                            "Two-factor sign-in is off; the recovery codes and passkeys are gone."
+                        );
                     } else {
                         println!("Two-factor sign-in was already off.");
                     }

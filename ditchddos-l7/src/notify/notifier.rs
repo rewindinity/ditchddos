@@ -4,6 +4,7 @@ use super::discord::{
     COLOR_ALERT, COLOR_INFO, COLOR_RESOLVED, COLOR_WARNING, Discord, MAX_FIELD_CHARS, Message,
     MessageSlot, escape_markdown,
 };
+use super::reports::{AttackReport, ReportStore, Timeline, merge_clients};
 use super::topk::{Hitter, merge};
 use super::{NodeReport, NodeWatch, unix_now};
 use crate::cluster::{ClusterManager, NodeStatus};
@@ -31,7 +32,7 @@ const MAX_KEY_CHARS: usize = 96;
 
 /// One attack as the whole cluster saw it: the incidents of every node with the same kind and
 /// domain that overlapped in time.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClusterIncident {
     pub id: u64,
     pub kind: IncidentKind,
@@ -80,7 +81,13 @@ struct Tracked {
     members: HashMap<(String, String), Member>,
     messages: Vec<(String, MessageSlot)>,
     last_update: u64,
+    report_id: String,
+    timeline: Timeline,
+    saved_at: u64,
 }
+
+/// An open attack's report is rewritten at most this often; an ended one at once.
+const REPORT_EVERY_SECS: u64 = 30;
 
 #[derive(Default)]
 struct NodeHealth {
@@ -108,6 +115,7 @@ struct Book {
     under_attack_history: VecDeque<UnderAttackEvent>,
     /// The last word of each node, kept while it does not answer.
     counters: BTreeMap<String, Vec<crate::notify::DomainCounters>>,
+    finished_reports: Vec<AttackReport>,
 }
 
 /// One switch of a domain as the whole cluster saw it.
@@ -146,6 +154,7 @@ struct Inner {
     channels: Channels,
     book: Mutex<Book>,
     under_attack: Mutex<Option<UnderAttack>>,
+    reports: Mutex<Option<ReportStore>>,
 }
 
 /// Runs in the panel process only, so webhook URLs never leave the panel node.
@@ -184,6 +193,7 @@ impl Notifier {
                 channels,
                 book: Mutex::default(),
                 under_attack: Mutex::new(None),
+                reports: Mutex::new(None),
             }),
         }
     }
@@ -193,6 +203,23 @@ impl Notifier {
     pub fn with_under_attack(self, under_attack: UnderAttack) -> Self {
         *self.inner.under_attack.lock().expect("under attack lock") = Some(under_attack);
         self
+    }
+
+    /// Where attacks are kept for the Reports page.
+    #[must_use]
+    pub fn with_reports(self, store: ReportStore) -> Self {
+        *self.inner.reports.lock().expect("reports lock") = Some(store);
+        self
+    }
+
+    /// The report of an attack still going on, which the store holds only as of its last write.
+    #[must_use]
+    pub fn live_report(&self, id: &str) -> Option<AttackReport> {
+        let book = self.inner.book.lock().ok()?;
+        book.open
+            .iter()
+            .find(|tracked| tracked.report_id == id)
+            .map(Tracked::report)
     }
 
     #[must_use]
@@ -425,7 +452,27 @@ impl Notifier {
         outgoing.extend(book.certificate_alerts(reports, now));
         outgoing.extend(book.feed_alerts(reports));
         outgoing.extend(book.under_attack_alerts(reports, now));
+        let due = book.due_reports(now);
         drop(book);
+
+        let store = self
+            .inner
+            .reports
+            .lock()
+            .ok()
+            .and_then(|store| store.clone());
+        if let Some(store) = store
+            && !due.is_empty()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            runtime.spawn_blocking(move || {
+                for report in &due {
+                    if let Err(err) = store.save(report) {
+                        tracing::warn!(%err, id = %report.id, "Cannot save an attack report");
+                    }
+                }
+            });
+        }
 
         for out in outgoing {
             channels.send(
@@ -480,6 +527,24 @@ fn nodes_line(nodes: &[String]) -> String {
 }
 
 impl ClusterIncident {
+    #[cfg(test)]
+    pub(crate) fn empty_for_tests(started_at: u64, ended_at: Option<u64>) -> Self {
+        Self {
+            id: 1,
+            kind: IncidentKind::L7,
+            domain: Some("a.example".to_string()),
+            nodes: vec!["edge-1".to_string()],
+            layer: "rate limiting".to_string(),
+            started_at,
+            ended_at,
+            threshold: 200,
+            current: Rates::default(),
+            peak: Rates::default(),
+            totals: Totals::default(),
+            top: TopLists::default(),
+        }
+    }
+
     fn event(&self) -> NotificationEvent {
         match self.kind {
             IncidentKind::L7 => NotificationEvent::AttackL7,
@@ -615,6 +680,23 @@ impl ClusterIncident {
 }
 
 impl Tracked {
+    fn report(&self) -> AttackReport {
+        let (resolution_secs, timeline) = self.timeline.render();
+        AttackReport {
+            id: self.report_id.clone(),
+            incident: self.view.clone(),
+            resolution_secs,
+            timeline,
+            clients: merge_clients(
+                self.members
+                    .values()
+                    .map(|member| member.incident.clients.as_slice()),
+            ),
+            enriched: false,
+            interrupted: false,
+        }
+    }
+
     fn refresh(&mut self, now: u64, stale_after: u64) -> bool {
         let active: Vec<&Member> = self
             .members
@@ -687,9 +769,13 @@ impl Tracked {
                 .map_or_else(String::new, |member| member.incident.layer.clone()),
         };
 
+        for (key, member) in &self.members {
+            self.timeline.add(key, &member.incident.timeline);
+        }
         if !active.is_empty() {
             return false;
         }
+        let view = &mut self.view;
         view.current = Rates::default();
         view.ended_at = Some(
             self.members
@@ -702,7 +788,25 @@ impl Tracked {
     }
 }
 
+fn report_id(started_at: u64) -> String {
+    let mut random = [0u8; 4];
+    let _ = ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut random);
+    format!("{started_at}-{:08x}", u32::from_be_bytes(random))
+}
+
 impl Book {
+    /// The reports of attacks that ended, and of open ones not written for a while.
+    fn due_reports(&mut self, now: u64) -> Vec<AttackReport> {
+        let mut due = std::mem::take(&mut self.finished_reports);
+        for tracked in &mut self.open {
+            if now.saturating_sub(tracked.saved_at) >= REPORT_EVERY_SECS {
+                tracked.saved_at = now;
+                due.push(tracked.report());
+            }
+        }
+        due
+    }
+
     fn track_incidents(
         &mut self,
         config: &DitchConfig,
@@ -768,6 +872,9 @@ impl Book {
                     members: HashMap::from([(key, member)]),
                     messages: Vec::new(),
                     last_update: now,
+                    report_id: report_id(incident.started_at),
+                    timeline: Timeline::default(),
+                    saved_at: 0,
                 });
             }
         }
@@ -802,6 +909,7 @@ impl Book {
 
             if ended {
                 let tracked = self.open.remove(index);
+                self.finished_reports.push(tracked.report());
                 started.retain(|other| *other != index);
                 for other in &mut started {
                     if *other > index {
@@ -1349,7 +1457,79 @@ mod tests {
                 }],
                 ..TopLists::default()
             },
+            timeline: (995..1000)
+                .map(|at| crate::notify::Second {
+                    at,
+                    blocked: rps,
+                    ..crate::notify::Second::default()
+                })
+                .collect(),
+            clients: vec![crate::notify::ClientTally {
+                ip: "203.0.113.9".to_string(),
+                requests: rps,
+                blocked: rps,
+                state: Some(crate::notify::Mitigation::Blocked),
+                ..crate::notify::ClientTally::default()
+            }],
         }
+    }
+
+    #[tokio::test]
+    async fn a_report_adds_up_every_node_and_is_written_when_the_attack_ends() {
+        let tmp = TempDir::new().expect("tempdir");
+        let store = ReportStore::load(tmp.path().join("reports"));
+        let notifier = notifier(&tmp).with_reports(store.clone());
+        let config = config();
+        notifier.observe(
+            &config,
+            &[
+                report("edge-1", vec![incident("1", "a.example", 300, None)]),
+                report("edge-2", vec![incident("7", "a.example", 500, None)]),
+            ],
+            &[],
+            1010,
+        );
+        let id = store.list().first().map(|summary| summary.id.clone());
+        let open_id = notifier.inner.book.lock().expect("book").open[0]
+            .report_id
+            .clone();
+        let live = notifier.live_report(&open_id).expect("live report");
+        assert_eq!(live.timeline.len(), 5);
+        assert_eq!(live.timeline[0].blocked, 800);
+        assert_eq!(live.clients.len(), 1);
+        assert_eq!(live.clients[0].requests, 800);
+
+        notifier.observe(
+            &config,
+            &[
+                report("edge-1", vec![incident("1", "a.example", 300, Some(1100))]),
+                report("edge-2", vec![incident("7", "a.example", 500, Some(1120))]),
+            ],
+            &[],
+            1125,
+        );
+        for _ in 0..100 {
+            if store
+                .list()
+                .iter()
+                .any(|summary| summary.ended_at.is_some())
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let summary = store.list().into_iter().next().expect("written");
+        assert!(id.is_none() || id.as_deref() == Some(summary.id.as_str()));
+        let saved = store.get(&summary.id).expect("saved");
+        assert_eq!(saved.incident.ended_at, Some(1120));
+        assert_eq!(
+            saved
+                .timeline
+                .iter()
+                .map(|second| second.blocked)
+                .sum::<u64>(),
+            4000
+        );
     }
 
     fn report(node: &str, incidents: Vec<Incident>) -> (String, Result<NodeReport, String>) {

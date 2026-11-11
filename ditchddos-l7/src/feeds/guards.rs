@@ -42,6 +42,12 @@ static NON_GLOBAL: LazyLock<RangeSet> = LazyLock::new(|| {
     )
 });
 
+/// Whether an address can belong to anyone on the internet, which no private or reserved one does.
+#[must_use]
+pub fn is_global(ip: std::net::IpAddr) -> bool {
+    !NON_GLOBAL.contains(ip.to_canonical())
+}
+
 /// Turns a streamed list into ranges, dropping prefixes broader than the source allows.
 #[derive(Debug)]
 pub struct ListParser {

@@ -59,6 +59,29 @@ struct Login {
     password: String,
     #[serde(default)]
     code: Option<String>,
+    #[serde(default)]
+    passkey: Option<super::passkeys::AssertionResponse>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PasswordBody {
+    password: String,
+}
+
+fn user_agent_of(req: &Request<Incoming>) -> String {
+    req.headers()
+        .get(http::header::USER_AGENT)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_owned()
+}
+
+fn host_of(req: &Request<Incoming>) -> Option<String> {
+    req.headers()
+        .get(HOST)
+        .and_then(|host| host.to_str().ok())
+        .map(str::to_owned)
 }
 
 #[derive(Debug, Deserialize)]
@@ -585,6 +608,10 @@ impl Panel {
             match (&method, parts.as_slice()) {
                 _ if grant.is_some() => self.signed_in_route(&method, &parts, req, peer).await,
                 (&Method::POST, ["login"]) => self.login(req, peer).await,
+                (&Method::POST, ["login", "passkey", "options"]) => {
+                    reply(self.passkey_sign_in_options(&req, peer))
+                }
+                (&Method::POST, ["login", "passkey"]) => self.login_with_passkey(req, peer).await,
                 (&Method::GET, ["session"]) => reply(Ok(self.session(&req))),
                 _ if !self.is_signed_in(&req) => reply(Err::<(), _>(Refusal::new(
                     StatusCode::UNAUTHORIZED,
@@ -638,6 +665,49 @@ impl Panel {
                 Ok(request) => reply(self.disable_totp(request).await),
                 Err(refused) => reply(Err::<(), _>(refused)),
             },
+            (&Method::POST, ["account", "totp", "recovery-codes"]) => match json_body(req).await {
+                Ok(request) => reply(self.regenerate_recovery_codes(request).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::POST, ["account", "passkeys", "options"]) => {
+                let host = host_of(&req);
+                match json_body::<PasswordBody>(req).await {
+                    Ok(body) => reply(
+                        self.passkey_creation_options(
+                            body.password,
+                            host.as_deref(),
+                            peer.ip().to_canonical(),
+                        )
+                        .await,
+                    ),
+                    Err(refused) => reply(Err::<(), _>(refused)),
+                }
+            }
+            (&Method::POST, ["account", "passkeys"]) => {
+                let host = host_of(&req);
+                match json_body(req).await {
+                    Ok(registration) => {
+                        reply(self.register_passkey(registration, host.as_deref()).await)
+                    }
+                    Err(refused) => reply(Err::<(), _>(refused)),
+                }
+            }
+            (&Method::POST, ["account", "passkeys", id, "remove"]) => {
+                let id = (*id).to_owned();
+                match json_body::<PasswordBody>(req).await {
+                    Ok(body) => reply(self.remove_passkey(&id, body.password).await),
+                    Err(refused) => reply(Err::<(), _>(refused)),
+                }
+            }
+
+            (&Method::GET, ["metrics", "guide"]) => reply(Ok::<_, Refusal>(self.metrics_guide())),
+            (&Method::GET, ["reports"]) => reply(Ok::<_, Refusal>(self.reports())),
+            (&Method::PUT, ["reports", "settings"]) => match json_body(req).await {
+                Ok(settings) => reply(self.update_report_settings(settings).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::GET, ["reports", id]) => reply(self.report(id).await),
+            (&Method::DELETE, ["reports", id]) => reply(self.delete_report(id)),
 
             (&Method::GET, ["overview"]) => reply(Ok(self.overview(req.uri()).await)),
             (&Method::GET, ["logs"]) => reply(self.logs(req.uri()).await),
@@ -1041,12 +1111,8 @@ impl Panel {
             )));
         }
 
-        let user_agent = req
-            .headers()
-            .get(http::header::USER_AGENT)
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or_default()
-            .to_owned();
+        let user_agent = user_agent_of(&req);
+        let host = host_of(&req);
         let login: Login = match json_body(req).await {
             Ok(login) => login,
             Err(refusal) => return reply(Err::<(), _>(refusal)),
@@ -1073,45 +1139,122 @@ impl Panel {
             Err(refusal) => return reply(Err::<(), _>(refusal)),
         }
 
-        if self.context.engine.load().panel.totp_secret.is_some() {
-            let Some(code) = login.code.filter(|code| !code.trim().is_empty()) else {
-                return json_response(
-                    StatusCode::UNAUTHORIZED,
-                    &json!({
-                        "error": "enter the code from your authenticator app",
-                        "totp_required": true,
-                    }),
-                );
-            };
-            match self.second_factor(&code).await {
-                Ok(true) => {}
-                Ok(false) => {
-                    self.throttle.record_failure(client, now);
-                    self.activity.record(
-                        ActivityKind::SignInFailed,
-                        "Wrong second-factor code",
-                        Vec::new(),
-                    );
-                    return json_response(
-                        StatusCode::UNAUTHORIZED,
-                        &json!({ "error": "wrong code", "totp_required": true }),
-                    );
+        let (totp, passkeys) = {
+            let panel = &self.context.engine.load().panel;
+            (panel.totp_secret.is_some(), !panel.passkeys.is_empty())
+        };
+        // The JSON says which second factors there are, so the page offers the right ones.
+        let needed = |error: &str| {
+            json_response(
+                StatusCode::UNAUTHORIZED,
+                &json!({
+                    "error": error,
+                    "totp_required": true,
+                    "totp": totp,
+                    "passkey": passkeys,
+                }),
+            )
+        };
+        if totp || passkeys {
+            let passed = match (
+                &login.passkey,
+                login.code.filter(|code| !code.trim().is_empty()),
+            ) {
+                (Some(assertion), _) => {
+                    match self
+                        .check_assertion(assertion, host.as_deref(), false)
+                        .await
+                    {
+                        Ok(()) => true,
+                        Err(refusal) if refusal.0 == StatusCode::UNAUTHORIZED => false,
+                        Err(refusal) => return reply(Err::<(), _>(refusal)),
+                    }
                 }
-                Err(refusal) => return reply(Err::<(), _>(refusal)),
+                (None, Some(code)) if totp => match self.second_factor(&code).await {
+                    Ok(passed) => passed,
+                    Err(refusal) => return reply(Err::<(), _>(refusal)),
+                },
+                _ if totp => return needed("enter the code from your authenticator app"),
+                _ => return needed("confirm with your passkey"),
+            };
+            if !passed {
+                self.throttle.record_failure(client, now);
+                self.activity.record(
+                    ActivityKind::SignInFailed,
+                    "Wrong second factor",
+                    Vec::new(),
+                );
+                return needed("the second factor was not accepted");
             }
         }
 
         self.throttle.clear(client);
+        let username = self.context.engine.load().panel.admin_username.clone();
+        self.begin_session(client, &user_agent, format!("Signed in as {username}"))
+    }
+
+    fn passkey_sign_in_options(
+        &self,
+        req: &Request<Incoming>,
+        peer: SocketAddr,
+    ) -> Result<serde_json::Value, Refusal> {
+        let client = peer.ip().to_canonical();
+        if self.throttle.is_blocked(client, Instant::now()) {
+            return Err(Refusal::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too many failed attempts; wait a minute and try again",
+            ));
+        }
+        self.passkey_request_options(host_of(req).as_deref(), client)
+    }
+
+    /// Without the password, so only a passkey that checked a PIN or biometric itself will do.
+    async fn login_with_passkey(&self, req: Request<Incoming>, peer: SocketAddr) -> ApiResponse {
+        let client = peer.ip().to_canonical();
+        let now = Instant::now();
+        if self.throttle.is_blocked(client, now) {
+            return reply(Err::<(), _>(Refusal::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too many failed attempts; wait a minute and try again",
+            )));
+        }
+        let user_agent = user_agent_of(&req);
+        let host = host_of(&req);
+        let assertion: super::passkeys::AssertionResponse = match json_body(req).await {
+            Ok(assertion) => assertion,
+            Err(refusal) => return reply(Err::<(), _>(refusal)),
+        };
+        if let Err(refusal) = self
+            .check_assertion(&assertion, host.as_deref(), true)
+            .await
+        {
+            if refusal.0 == StatusCode::UNAUTHORIZED {
+                self.throttle.record_failure(client, now);
+                self.activity.record(
+                    ActivityKind::SignInFailed,
+                    "Passkey not accepted",
+                    Vec::new(),
+                );
+            }
+            return reply(Err::<(), _>(refusal));
+        }
+        self.throttle.clear(client);
+        let username = self.context.engine.load().panel.admin_username.clone();
+        self.begin_session(
+            client,
+            &user_agent,
+            format!("Signed in as {username} with a passkey"),
+        )
+    }
+
+    fn begin_session(&self, client: IpAddr, user_agent: &str, summary: String) -> ApiResponse {
         let config = self.context.engine.load();
-        self.activity.record(
-            ActivityKind::SignIn,
-            format!("Signed in as {}", config.panel.admin_username),
-            Vec::new(),
-        );
+        self.activity
+            .record(ActivityKind::SignIn, summary, Vec::new());
         let ttl = Duration::from_secs(config.panel.session_ttl_secs.max(60));
         let Some(token) =
             self.sessions
-                .create_for(ttl, &credential(&config.panel), Some(client), &user_agent)
+                .create_for(ttl, &credential(&config.panel), Some(client), user_agent)
         else {
             return reply(Err::<(), _>(Refusal::internal("no randomness available")));
         };

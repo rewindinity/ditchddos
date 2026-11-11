@@ -1,5 +1,6 @@
-import { api } from "./api.js";
+import { ApiError, api } from "./api.js";
 import { clear, el, icon, svg } from "./dom.js";
+import { getPasskey, passkeyError, passkeysAvailable } from "./passkey.js";
 import { adopt, choose, current } from "./theme.js";
 import { confirmDialog, failure, field, input, pill, select } from "./ui.js";
 import * as account from "./views/account.js";
@@ -22,6 +23,7 @@ import * as firewall from "./views/firewall.js";
 import * as ipsets from "./views/ipsets.js";
 import * as notifications from "./views/notifications.js";
 import * as overview from "./views/overview.js";
+import * as reports from "./views/reports.js";
 import * as settings from "./views/settings.js";
 import * as threats from "./views/threats.js";
 import { isActive } from "./views/underattack.js";
@@ -42,6 +44,7 @@ const GLOBAL_NAV = [
   ]],
   ["Insights", [
     ["analytics", "Analytics & logs", "bx-line-chart", analytics],
+    ["reports", "DDoS reports", "bx-target-lock", reports],
     ["activity", "Activity", "bx-history", activity],
   ]],
   ["Administration", [
@@ -146,6 +149,34 @@ function showLogin(message) {
   });
   const codeField = field("Authenticator or recovery code", code);
   codeField.hidden = true;
+  const fail = (message) => {
+    error.textContent = message;
+    error.hidden = false;
+  };
+  const withPasskey = async (sign) => {
+    error.hidden = true;
+    try {
+      const assertion = await getPasskey(await api.passkeySignInOptions());
+      await sign(assertion);
+      await start();
+    } catch (err) {
+      fail(err instanceof ApiError ? err.message : passkeyError(err));
+    }
+  };
+  const secondPasskey = el(
+    "button.button.button-plain",
+    {
+      type: "button",
+      hidden: true,
+      onclick: () => withPasskey((assertion) => api.login(values.username, values.password, undefined, assertion)),
+    },
+    "Use a passkey",
+  );
+  const passkeyOnly = passkeysAvailable() && el(
+    "button.button.button-plain",
+    { type: "button", onclick: () => withPasskey((assertion) => api.loginWithPasskey(assertion)) },
+    "Sign in with a passkey",
+  );
 
   document.title = "Sign in - DitchDDoS";
   clear(app).append(
@@ -164,10 +195,12 @@ function showLogin(message) {
               error.textContent = err.message;
               error.hidden = false;
               if (err.payload?.totp_required) {
-                codeField.hidden = false;
+                codeField.hidden = err.payload.totp === false;
+                secondPasskey.hidden = !(err.payload.passkey && passkeysAvailable());
+                if (passkeyOnly) passkeyOnly.hidden = true;
                 code.value = "";
                 values.code = "";
-                code.focus();
+                if (!codeField.hidden) code.focus();
               } else {
                 box.select();
               }
@@ -181,6 +214,8 @@ function showLogin(message) {
         codeField,
         error,
         el("button.button.button-primary", { type: "submit" }, "Sign in"),
+        secondPasskey,
+        passkeyOnly,
       ),
     ),
   );

@@ -208,6 +208,21 @@ impl Panel {
         .await
     }
 
+    /// What the Prometheus guide needs: every metric family and how this node serves them.
+    pub(super) fn metrics_guide(&self) -> serde_json::Value {
+        let config = self.context.engine.load();
+        let metrics = &config.metrics;
+        json!({
+            "families": crate::metrics::catalog::CATALOG,
+            "node_id": config.node_id,
+            "enabled": metrics.enabled,
+            "bind": metrics.bind,
+            "tls": metrics.tls.is_some(),
+            "token_set": metrics.bearer_token.is_some(),
+            "workers": config.cluster.worker_nodes,
+        })
+    }
+
     /// `client_prefix` reaches every worker; `prefer` stays on this node.
     pub(super) async fn update_ipv6(&self, ipv6: Ipv6Config) -> Result<serde_json::Value, Refusal> {
         ipv6.validate().map_err(Refusal::unprocessable)?;

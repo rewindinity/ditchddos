@@ -65,6 +65,7 @@ pub struct DitchConfig {
     pub server_secret_key: String,
     pub listeners: ListenerConfig,
     pub ipv6: Ipv6Config,
+    pub reports: ReportsConfig,
     pub global_cache_max_bytes: u64,
     pub cache: super::NodeCacheConfig,
     pub telemetry: TelemetryConfig,
@@ -123,6 +124,7 @@ impl DitchConfig {
                 prefer: local.ipv6.prefer,
                 ..self.ipv6
             },
+            reports: local.reports.clone(),
             xdp: XdpConfig {
                 bpf_pin_dir: local.xdp.bpf_pin_dir.clone(),
                 node_limits: local.xdp.node_limits.clone(),
@@ -169,6 +171,7 @@ impl Default for DitchConfig {
             server_secret_key: PLACEHOLDER_SERVER_SECRET.to_string(),
             listeners: ListenerConfig::default(),
             ipv6: Ipv6Config::default(),
+            reports: ReportsConfig::default(),
             global_cache_max_bytes: 1024 * 1024 * 1024, // 1 GiB
             cache: super::NodeCacheConfig::default(),
             telemetry: TelemetryConfig::default(),
@@ -279,6 +282,56 @@ impl Ipv6Config {
         let min = crate::net::MIN_CLIENT_PREFIX_V6;
         if !(min..=128).contains(&self.client_prefix) {
             return Err(format!("ipv6.client_prefix must be {min} to 128"));
+        }
+        Ok(())
+    }
+}
+
+/// Attack reports on the panel node. The token is the panel's own, so a push never carries it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ReportsConfig {
+    /// An ended attack's report is deleted this many days later.
+    pub retention_days: u32,
+    /// ipinfo.io Lite, asked about clients the local GeoIP and ASN sets do not place.
+    pub ipinfo_token: Option<String>,
+}
+
+impl Default for ReportsConfig {
+    fn default() -> Self {
+        Self {
+            retention_days: 90,
+            ipinfo_token: None,
+        }
+    }
+}
+
+impl std::fmt::Debug for ReportsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReportsConfig")
+            .field("retention_days", &self.retention_days)
+            .field(
+                "ipinfo_token",
+                &self.ipinfo_token.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
+impl ReportsConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if !(1..=3650).contains(&self.retention_days) {
+            return Err("reports.retention_days must be 1 to 3650".to_string());
+        }
+        if self.ipinfo_token.as_ref().is_some_and(|token| {
+            !(1..=128).contains(&token.len())
+                || !token
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        }) {
+            return Err(
+                "reports.ipinfo_token must be 1 to 128 letters, digits, `-` or `_`".to_string(),
+            );
         }
         Ok(())
     }
@@ -1532,6 +1585,9 @@ pub struct PanelConfig {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub api_tokens: Vec<super::ApiTokenConfig>,
     pub backups: super::BackupScheduleConfig,
+    /// Any passkey makes a password sign-in need a second factor, as TOTP does.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub passkeys: Vec<super::PasskeyConfig>,
 }
 
 impl Default for PanelConfig {
@@ -1547,6 +1603,7 @@ impl Default for PanelConfig {
             appearance: super::PanelAppearance::default(),
             api_tokens: Vec::new(),
             backups: super::BackupScheduleConfig::default(),
+            passkeys: Vec::new(),
         }
     }
 }
@@ -1565,6 +1622,7 @@ impl std::fmt::Debug for PanelConfig {
             .field("appearance", &self.appearance)
             .field("api_tokens", &self.api_tokens.len())
             .field("backups", &self.backups)
+            .field("passkeys", &self.passkeys.len())
             .finish()
     }
 }

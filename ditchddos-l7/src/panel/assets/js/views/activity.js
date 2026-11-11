@@ -15,13 +15,14 @@ const KINDS = {
   import: "Import",
   api_key: "API key",
   feed: "Feed",
+  account: "Account",
 };
 
 const FILTERS = [
   ["all", "Everything", () => true],
   ["config", "Configuration", (kind) => kind === "config" || kind === "import" || kind === "api_key" || kind === "feed"],
   ["bans", "Bans", (kind) => kind === "ban" || kind === "unban" || kind === "flush"],
-  ["access", "Sign-ins", (kind) => kind.startsWith("sign_") || kind === "sessions"],
+  ["access", "Sign-ins", (kind) => kind.startsWith("sign_") || kind === "sessions" || kind === "account"],
 ];
 
 function changes(entry) {

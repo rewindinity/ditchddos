@@ -354,12 +354,14 @@ async fn an_attack_on_a_worker_is_announced_edited_in_place_and_summarised() {
         .expect("ntfy"),
     ];
     engine.save_local(config).expect("save");
+    let reports = ditchddos_l7::notify::ReportStore::load(layout.reports_dir());
     let notifier = Notifier::new(
         engine.clone(),
         ClusterManager::new(engine, layout),
         None,
         ditchddos_l7::notify::Channels::with_discord(discord.discord()),
-    );
+    )
+    .with_reports(reports.clone());
 
     let stop = Arc::new(AtomicBool::new(false));
     let flood = edge.flood(Arc::clone(&stop));
@@ -458,6 +460,26 @@ async fn an_attack_on_a_worker_is_announced_edited_in_place_and_summarised() {
         "a push service cannot edit, so updates stay on Discord"
     );
     assert_eq!(pushed[0].body["priority"], 4);
+
+    let summary = reports
+        .list()
+        .into_iter()
+        .next()
+        .expect("a report was written");
+    assert_eq!(summary.domain.as_deref(), Some(SITE));
+    let saved = reports.get(&summary.id).expect("report");
+    assert!(saved.incident.ended_at.is_some());
+    let blocked: u64 = saved.timeline.iter().map(|second| second.blocked).sum();
+    assert!(blocked > 0, "{:?}", saved.timeline);
+    assert_eq!(saved.resolution_secs, 1);
+    let client = &saved.clients[0];
+    assert_eq!(client.ip, "127.0.0.1");
+    assert!(client.blocked > 0 && client.passed == 0, "{client:?}");
+    assert_eq!(
+        client.state,
+        Some(ditchddos_l7::notify::Mitigation::Blocked),
+        "path rules drop without banning"
+    );
     assert_eq!(pushed[1].body["priority"], 3);
     assert!(
         pushed[1].body["message"]

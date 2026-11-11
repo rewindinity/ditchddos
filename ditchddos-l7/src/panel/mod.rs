@@ -9,8 +9,11 @@ mod certificates;
 mod drops;
 mod editors;
 mod feeds;
+mod ipinfo;
 mod notifications;
+mod passkeys;
 pub mod recovery;
+mod reports;
 mod restore_points;
 mod secrets;
 mod settings;
@@ -20,6 +23,7 @@ pub(crate) mod tls;
 mod tokens;
 pub(crate) mod totp;
 mod under_attack;
+mod webauthn;
 mod xdp;
 
 use crate::bans::ManualBans;
@@ -47,6 +51,13 @@ use tokio_rustls::TlsAcceptor;
 use tracing::{info, warn};
 
 pub(crate) use account::validate_panel_secrets;
+
+/// What tests replace: where notifications go and where ipinfo.io is asked.
+#[derive(Debug, Default)]
+pub struct PanelOptions {
+    pub channels: crate::notify::Channels,
+    pub ipinfo_origin: Option<String>,
+}
 pub(crate) use api::CONTENT_POLICY;
 pub use tls::{PanelCertResolver, PanelCertificates, binds_overlap, effective_tls, fingerprint};
 
@@ -136,6 +147,9 @@ pub(crate) struct Panel {
     secure_cookies: bool,
     notifier: Notifier,
     totp: account::TotpState,
+    passkey_challenges: passkeys::Challenges,
+    report_store: crate::notify::ReportStore,
+    ipinfo: ipinfo::IpInfo,
     drops: drops::DropHistory,
     activity: activity::Activity,
     /// What restart-only settings were when this process started.
@@ -173,6 +187,26 @@ impl PanelServer {
         context: PanelContext,
         channels: crate::notify::Channels,
     ) -> Result<Self, PanelError> {
+        Self::start_with_options(
+            context,
+            PanelOptions {
+                channels,
+                ..PanelOptions::default()
+            },
+        )
+        .await
+    }
+
+    pub async fn start_with_options(
+        context: PanelContext,
+        options: PanelOptions,
+    ) -> Result<Self, PanelError> {
+        let channels = options.channels;
+        let report_store = crate::notify::ReportStore::load(context.layout.reports_dir());
+        let ipinfo = ipinfo::IpInfo::new(
+            context.layout.ipinfo_cache_file(),
+            options.ipinfo_origin.as_deref(),
+        );
         let config = context.engine.snapshot();
         let requested = panel_bind(&config, context.mode)?;
         let panel_tls = tls::PanelTls::start(
@@ -215,7 +249,8 @@ impl PanelServer {
                 }),
             channels,
         )
-        .with_under_attack(under_attack.clone());
+        .with_under_attack(under_attack.clone())
+        .with_reports(report_store.clone());
         let notifier_service = notifier.spawn();
 
         let context_engine = context.engine.clone();
@@ -241,6 +276,9 @@ impl PanelServer {
             secure_cookies: acceptor.is_some(),
             notifier,
             totp: account::TotpState::default(),
+            passkey_challenges: passkeys::Challenges::default(),
+            report_store,
+            ipinfo,
             drops,
             activity,
             boot: Arc::clone(&config),

@@ -155,7 +155,7 @@ const CHART_HEIGHT = 200;
 const MARGIN = { top: 12, right: 14, bottom: 26, left: 52 };
 
 // One tooltip reads every series at the hovered time, and the arrow keys walk it for keyboard users.
-export function drawLines(container, { times, series, unit, long = false }) {
+export function drawLines(container, { times, series, unit, long = false, seconds = false }) {
   clear(container);
   const width = Math.max(container.clientWidth, 280);
   const plotWidth = width - MARGIN.left - MARGIN.right;
@@ -197,7 +197,7 @@ export function drawLines(container, { times, series, unit, long = false }) {
       svg(
         "text",
         { class: "axis-text", x: x(index), y: CHART_HEIGHT - 6, "text-anchor": index === 0 ? "start" : "middle" },
-        long ? dateTime(times[index]).slice(0, 12) : clock(times[index]).slice(0, 5),
+        long ? dateTime(times[index]).slice(0, 12) : clock(times[index]).slice(0, seconds ? 8 : 5),
       ),
     );
   }

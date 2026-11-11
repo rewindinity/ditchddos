@@ -5,6 +5,7 @@ mod cron;
 mod database;
 mod fetch;
 mod guards;
+pub use guards::is_global;
 mod iso;
 mod presets;
 mod ripe;

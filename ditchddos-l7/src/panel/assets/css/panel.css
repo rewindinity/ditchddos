@@ -1720,7 +1720,8 @@ input[type="file"]::file-selector-button {
   font-size: 1.25rem;
 }
 
-.login .button-primary {
+.login .button-primary,
+.login .button-plain {
   min-height: 42px;
 }
 
@@ -2940,4 +2941,40 @@ input[type="file"]::file-selector-button {
   .expression-row {
     grid-template-columns: 1fr;
   }
+}
+
+/* Prometheus guide */
+
+.dialog.dialog-wide {
+  width: min(980px, calc(100vw - 32px));
+}
+
+.guide-steps {
+  display: grid;
+  gap: 10px;
+  margin: 0 0 16px;
+  padding-left: 20px;
+}
+
+.code-block {
+  overflow-x: auto;
+  margin: 6px 0;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--sunken);
+  font-family: var(--font-mono, monospace);
+  font-size: 0.8125rem;
+  line-height: 1.5;
+  white-space: pre;
+}
+
+.guide-block {
+  display: grid;
+  gap: 4px;
+  margin-bottom: 16px;
+}
+
+.guide-block .table-tools {
+  justify-content: space-between;
 }

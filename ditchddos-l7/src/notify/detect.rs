@@ -1,4 +1,4 @@
-use super::topk::{Hitter, TopK};
+use super::topk::{ClientSketch, ClientTally, Hitter, Met, TopK};
 use crate::config::{
     AttackDetectionConfig, DetectionMode, DitchConfig, DomainThresholds, WafAction,
 };
@@ -17,6 +17,10 @@ use std::sync::{Arc, Mutex};
 
 const TOP_CAPACITY: usize = 32;
 pub(crate) const TOP_LISTED: usize = 5;
+const CLIENT_CAPACITY: usize = 256;
+pub(crate) const CLIENTS_LISTED: usize = 100;
+/// Each report repeats this many seconds, so a panel that misses a few polls loses none.
+pub(crate) const TIMELINE_SENT: usize = 60;
 /// While a domain is under attack every n-th request is sampled so that about this many a second
 /// reach the heavy-hitter lists, whatever the flood's rate.
 const SAMPLES_PER_SEC: u64 = 1000;
@@ -101,6 +105,26 @@ pub struct TopLists {
     pub presets: Vec<Hitter>,
 }
 
+/// One second of an incident: requests for L7, packets for L3.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Second {
+    pub at: u64,
+    pub passed: u64,
+    pub blocked: u64,
+    pub challenged: u64,
+    pub dropped: u64,
+}
+
+impl Second {
+    pub(crate) fn add(&mut self, other: &Self) {
+        self.passed = self.passed.saturating_add(other.passed);
+        self.blocked = self.blocked.saturating_add(other.blocked);
+        self.challenged = self.challenged.saturating_add(other.challenged);
+        self.dropped = self.dropped.saturating_add(other.dropped);
+    }
+}
+
 /// Times are Unix seconds. `id` is unique on the node that reported it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Incident {
@@ -117,6 +141,12 @@ pub struct Incident {
     pub peak: Rates,
     pub totals: Totals,
     pub top: TopLists,
+    /// The last [`TIMELINE_SENT`] seconds.
+    #[serde(default)]
+    pub timeline: Vec<Second>,
+    /// The heaviest clients, with what each met; a node fills in their `state`.
+    #[serde(default)]
+    pub clients: Vec<ClientTally>,
 }
 
 struct Hitters {
@@ -126,6 +156,7 @@ struct Hitters {
     rules: TopK,
     ja4: TopK,
     paths: TopK,
+    clients: ClientSketch,
 }
 
 impl Default for Hitters {
@@ -137,6 +168,7 @@ impl Default for Hitters {
             rules: TopK::new(TOP_CAPACITY),
             ja4: TopK::new(TOP_CAPACITY),
             paths: TopK::new(TOP_CAPACITY),
+            clients: ClientSketch::new(CLIENT_CAPACITY),
         }
     }
 }
@@ -153,6 +185,7 @@ impl Hitters {
         ] {
             top.clear();
         }
+        self.clients.clear();
     }
 
     fn lists(&self) -> TopLists {
@@ -283,6 +316,7 @@ struct Accumulated {
     totals: Totals,
     peak: Rates,
     current: Rates,
+    recent: VecDeque<Second>,
     /// Frozen when the rate first went over it, so the attack does not raise its own bar.
     threshold: f64,
 }
@@ -461,11 +495,19 @@ impl AttackDetector {
         let rule = decision
             .filter(|_| action != WafAction::Pass)
             .map(|decision| decision.rule_id.as_ref());
+        let met = match action {
+            WafAction::Drop | WafAction::FullDrop => Met::Blocked,
+            WafAction::Challenge => Met::Challenged,
+            WafAction::Pass => Met::Passed,
+        };
         let Ok(mut hitters) = counters.hitters.lock() else {
             return;
         };
         let weight = sample.weight;
         hitters.ips.add(&sample.ip.to_string(), weight);
+        hitters
+            .clients
+            .add(sample.ip, weight, met, || (country.clone(), asn.clone()));
         if let Some(country) = country {
             hitters.countries.add(&country, weight);
         }
@@ -549,6 +591,19 @@ impl AttackDetector {
         }
     }
 
+    /// The country and network of an address, from the loaded sets.
+    #[must_use]
+    pub fn locate(&self, ip: IpAddr) -> (Option<String>, Option<String>) {
+        self.inner.ip_sets.as_ref().map_or((None, None), |sets| {
+            let snapshot = sets.load();
+            let lookup = snapshot.lookup(ip);
+            (
+                lookup.country().map(str::to_owned),
+                lookup.asn().map(str::to_owned),
+            )
+        })
+    }
+
     /// Open incidents first, then those that ended within the last hour.
     #[must_use]
     pub fn incidents(&self, now: u64) -> Vec<Incident> {
@@ -570,6 +625,15 @@ impl AttackDetector {
 fn next_id(sequence: &mut u64, started_at: u64) -> String {
     *sequence += 1;
     format!("{started_at}-{sequence}")
+}
+
+impl Accumulated {
+    fn record(&mut self, second: Second) {
+        if self.recent.len() >= TIMELINE_SENT {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(second);
+    }
 }
 
 impl DomainTrack {
@@ -662,6 +726,15 @@ impl DomainTrack {
             self.acc.totals = self.acc.totals.sum(delta);
             self.acc.current = rates;
             self.acc.peak = self.acc.peak.max(rates);
+            self.acc.record(Second {
+                at: now,
+                passed: delta
+                    .requests
+                    .saturating_sub(delta.blocked + delta.challenged),
+                blocked: delta.blocked,
+                challenged: delta.challenged,
+                dropped: 0,
+            });
         }
 
         match step {
@@ -699,11 +772,11 @@ impl DomainTrack {
 
     fn open_incident(&self, name: &str, now: u64) -> Option<Incident> {
         let open = self.lifecycle.open.as_ref()?;
-        let top = self
+        let (top, clients) = self
             .counters
             .hitters
             .lock()
-            .map(|hitters| hitters.lists())
+            .map(|hitters| (hitters.lists(), hitters.clients.top(CLIENTS_LISTED)))
             .unwrap_or_default();
         let stopped = self.acc.totals.blocked + self.acc.totals.challenged;
         let layer = match top.rules.first() {
@@ -725,6 +798,8 @@ impl DomainTrack {
             peak: self.acc.peak,
             totals: self.acc.totals,
             top,
+            timeline: self.acc.recent.iter().copied().collect(),
+            clients,
         })
     }
 }
@@ -749,6 +824,12 @@ impl L3Track {
             by_preset.push((name, delta));
         }
         let pps: u64 = by_preset.iter().map(|(_, delta)| delta).sum();
+        let passed_slot = crate::xdp::STAT_PASSED as usize;
+        let passed = counters
+            .get(passed_slot)
+            .copied()
+            .unwrap_or_default()
+            .saturating_sub(last.get(passed_slot).copied().unwrap_or_default());
         let rates = Rates {
             pps,
             ..Rates::default()
@@ -777,6 +858,12 @@ impl L3Track {
             for (name, delta) in by_preset.into_iter().filter(|(_, delta)| *delta > 0) {
                 *self.presets.entry(name).or_default() += delta;
             }
+            self.acc.record(Second {
+                at: now,
+                passed,
+                dropped: pps,
+                ..Second::default()
+            });
         }
 
         match step {
@@ -836,6 +923,8 @@ impl L3Track {
                 presets,
                 ..TopLists::default()
             },
+            timeline: self.acc.recent.iter().copied().collect(),
+            clients: Vec::new(),
         })
     }
 }

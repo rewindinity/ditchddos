@@ -25,7 +25,7 @@ async function request(method, path, { json, body, headers } = {}) {
   const payload = await response.json().catch(() => null);
   if (response.ok) return payload;
 
-  if (response.status === 401 && path !== "login") {
+  if (response.status === 401 && !path.startsWith("login")) {
     window.dispatchEvent(new CustomEvent("signed-out"));
   }
   throw new ApiError(
@@ -39,8 +39,15 @@ const segment = encodeURIComponent;
 
 export const api = {
   session: () => request("GET", "session"),
-  login: (username, password, code) =>
-    request("POST", "login", { json: { username, password, code: code || undefined } }),
+  login: (username, password, code, passkey) =>
+    request("POST", "login", { json: { username, password, code: code || undefined, passkey } }),
+  passkeySignInOptions: () => request("POST", "login/passkey/options", { json: {} }),
+  loginWithPasskey: (assertion) => request("POST", "login/passkey", { json: assertion }),
+  passkeyCreationOptions: (password) => request("POST", "account/passkeys/options", { json: { password } }),
+  registerPasskey: (registration) => request("POST", "account/passkeys", { json: registration }),
+  removePasskey: (id, password) => request("POST", `account/passkeys/${segment(id)}/remove`, { json: { password } }),
+  regenerateRecoveryCodes: (password, code) =>
+    request("POST", "account/totp/recovery-codes", { json: { password, code } }),
   logout: () => request("POST", "logout"),
   changePassword: (current, next) =>
     request("POST", "password", { json: { current, new: next } }),
@@ -156,6 +163,11 @@ export const api = {
   notifications: () => request("GET", "notifications"),
   updateNotifications: (update) => request("PUT", "notifications", { json: update }),
   testNotifications: (channel, name) => request("POST", "notifications/test", { json: { channel, name } }),
+  metricsGuide: () => request("GET", "metrics/guide"),
+  reports: () => request("GET", "reports"),
+  report: (id) => request("GET", `reports/${segment(id)}`),
+  deleteReport: (id) => request("DELETE", `reports/${segment(id)}`),
+  saveReportSettings: (settings) => request("PUT", "reports/settings", { json: settings }),
   sessions: () => request("GET", "account/sessions"),
   endSession: (id) => request("DELETE", `account/sessions/${segment(id)}`),
   endAllSessions: () => request("POST", "account/sessions/end-all"),

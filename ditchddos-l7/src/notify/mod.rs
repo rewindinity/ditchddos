@@ -4,10 +4,13 @@ mod notifier;
 mod ntfy;
 mod outbox;
 mod plain;
+mod reports;
 mod smtp;
 mod topk;
 
-pub use detect::{AttackDetector, Incident, IncidentKind, Observation, Rates, TopLists, Totals};
+pub use detect::{
+    AttackDetector, Incident, IncidentKind, Observation, Rates, Second, TopLists, Totals,
+};
 pub use discord::{Discord, Message, MessageSlot, escape_markdown};
 pub use notifier::{
     ChannelKind, ClusterIncident, LocalSource, Notifier, NotifierService, TestDelivery,
@@ -15,8 +18,9 @@ pub use notifier::{
 };
 pub use ntfy::Ntfy;
 pub use plain::plain;
+pub use reports::{AttackReport, ReportStore, ReportSummary};
 pub use smtp::Mailer;
-pub use topk::Hitter;
+pub use topk::{ClientTally, Hitter, Mitigation};
 
 use crate::config::{
     ConfigEngine, DitchConfig, NotificationEvent, NotificationsConfig, TlsCertConfig,
@@ -218,7 +222,7 @@ impl NodeWatch {
         NodeReport {
             node_id: config.node_id.clone(),
             custom_certificates,
-            incidents: self.detector.incidents(unix_now()),
+            incidents: self.label_clients(self.detector.incidents(unix_now())),
             xdp_active,
             xdp_enforced: match &self.bans {
                 Some(bans) if xdp_active => Some(bans.enforced_at_l3()),
@@ -252,6 +256,71 @@ impl NodeWatch {
                 .map(|domain| DomainCounters::local(&domain.domain))
                 .collect(),
         }
+    }
+}
+
+/// Bounds the walk of the ban maps for an L3 incident's offenders.
+const BANS_SCANNED: usize = 5000;
+
+impl NodeWatch {
+    /// What became of each client, from this node's live bans; an L3 flood's clients are the
+    /// bans that dropped the most.
+    fn label_clients(&self, mut incidents: Vec<Incident>) -> Vec<Incident> {
+        use crate::waf::BanLookup;
+        use crate::xdp::XdpControl;
+        let enforced = self.bans.as_ref().is_some_and(BanLookup::enforced_at_l3);
+        let banned = if enforced {
+            Mitigation::BannedXdp
+        } else {
+            Mitigation::BannedL7
+        };
+        for incident in &mut incidents {
+            match incident.kind {
+                IncidentKind::L7 => {
+                    for client in &mut incident.clients {
+                        let live = self.bans.as_ref().is_some_and(|bans| {
+                            client
+                                .ip
+                                .parse()
+                                .is_ok_and(|ip| bans.live_ban(ip).is_some())
+                        });
+                        client.state = Some(if live {
+                            banned
+                        } else {
+                            client.dominant_action()
+                        });
+                    }
+                }
+                IncidentKind::L3 if incident.ended_at.is_none() => {
+                    let Some(bans) = &self.bans else {
+                        continue;
+                    };
+                    let mut list = bans.bans(BANS_SCANNED).bans;
+                    list.sort_by_key(|ban| std::cmp::Reverse(ban.dropped_packets));
+                    incident.clients = list
+                        .into_iter()
+                        .filter(|ban| ban.dropped_packets > 0)
+                        .take(detect::CLIENTS_LISTED)
+                        .map(|ban| {
+                            let (country, asn) = self.detector.locate(ban.ip);
+                            ClientTally {
+                                ip: match ban.prefix_len {
+                                    Some(prefix) => format!("{}/{prefix}", ban.ip),
+                                    None => ban.ip.to_string(),
+                                },
+                                dropped_packets: ban.dropped_packets,
+                                country,
+                                asn,
+                                state: Some(banned),
+                                ..ClientTally::default()
+                            }
+                        })
+                        .collect();
+                }
+                IncidentKind::L3 => {}
+            }
+        }
+        incidents
     }
 }
 

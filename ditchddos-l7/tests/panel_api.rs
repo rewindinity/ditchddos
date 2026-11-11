@@ -1109,10 +1109,14 @@ async fn asn_sets_go_to_xdp_as_drops_or_passes_and_the_job_owns_its_files() {
         .await;
     assert_eq!(pass.json()[0]["xdp_pass"], true);
     assert_eq!(harness.engine.load().xdp.xdp_asn_pass_sets, ["AS64500"]);
+    assert!(
+        harness.engine.load().xdp.xdp_asn_sets.is_empty(),
+        "a set has one action"
+    );
     let refused = harness
         .post_json(
             Method::PUT,
-            "/api/ipsets/malicious/x.cidr/xdp",
+            "/api/ipsets/uptime/x.cidr/xdp",
             &json!({ "enabled": true, "pass": true }),
             &call,
         )
@@ -1120,7 +1124,7 @@ async fn asn_sets_go_to_xdp_as_drops_or_passes_and_the_job_owns_its_files() {
     assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
 
     let view = harness.get("/api/asns", &call).await.json();
-    assert_eq!(view["used"]["AS64500"]["xdp"], true);
+    assert_eq!(view["used"]["AS64500"]["xdp"], false);
     assert_eq!(view["used"]["AS64500"]["xdp_pass"], true);
     let listed = view["nodes"][0]["report"]["asns"]
         .as_array()
