@@ -1,5 +1,6 @@
 import { clear, el, svg } from "./dom.js";
-import { field, input, linesInput, notice, numberInput, segmented, toggle } from "./ui.js";
+import { LANGUAGES, language, rememberLanguage, t, tn } from "./i18n.js";
+import { field, input, linesInput, notice, numberInput, segmented, select, toggle } from "./ui.js";
 
 const app = document.getElementById("app");
 
@@ -15,10 +16,10 @@ async function call(method, path, body) {
   try {
     response = await fetch(`/api/setup/${path}`, options);
   } catch {
-    throw new SetupError("The node did not answer. Check that it is still running.");
+    throw new SetupError(t("The node did not answer. Check that it is still running."));
   }
   const payload = await response.json().catch(() => null);
-  if (!response.ok) throw new SetupError(payload?.error ?? `The node answered ${response.status}.`);
+  if (!response.ok) throw new SetupError(payload?.error ?? t("The node answered {status}.", { status: response.status }));
   return payload;
 }
 
@@ -32,16 +33,16 @@ const runsWaf = () => answers.role !== "panel-only";
 const isIp = (host) => /^[0-9.]+$/.test(host) || host.includes(":");
 
 const STEPS = [
-  { title: "Role", show: () => true, draw: drawRole },
-  { title: "Panel address", show: runsPanel, draw: drawPanelAddress, check: checkPanelAddress },
-  { title: "Panel TLS", show: runsPanel, draw: drawPanelTls },
-  { title: "Admin account", show: runsPanel, draw: drawAdmin, check: checkAdmin },
-  { title: "Certificate renewal", show: () => true, draw: drawRenewal },
-  { title: "Statistics", show: () => true, draw: drawStatistics },
-  { title: "Cluster", show: () => true, draw: drawCluster },
-  { title: "Notifications", show: runsPanel, draw: drawNotifications },
-  { title: "First protected domain", show: runsPanel, draw: drawDomain },
-  { title: "Summary", show: () => true, draw: drawSummary },
+  { title: t("Role"), show: () => true, draw: drawRole },
+  { title: t("Panel address"), show: runsPanel, draw: drawPanelAddress, check: checkPanelAddress },
+  { title: t("Panel TLS"), show: runsPanel, draw: drawPanelTls },
+  { title: t("Admin account"), show: runsPanel, draw: drawAdmin, check: checkAdmin },
+  { title: t("Certificate renewal"), show: () => true, draw: drawRenewal },
+  { title: t("Statistics"), show: () => true, draw: drawStatistics },
+  { title: t("Cluster"), show: () => true, draw: drawCluster },
+  { title: t("Notifications"), show: runsPanel, draw: drawNotifications },
+  { title: t("First protected domain"), show: runsPanel, draw: drawDomain },
+  { title: t("Summary"), show: () => true, draw: drawSummary },
 ];
 
 function visibleSteps() {
@@ -59,32 +60,32 @@ function drawRole() {
     clear(xdpBox);
     if (!runsWaf()) return;
     const attached = detected.xdp_interfaces.length
-      ? `attached to ${detected.xdp_interfaces.join(", ")}`
-      : "attached to no interface";
+      ? t("attached to {interfaces}", { interfaces: detected.xdp_interfaces.join(", ") })
+      : t("attached to no interface");
     xdpBox.append(
-      toggle(answers.xdp, (value) => { answers.xdp = value; }, "Filter at L3/L4 with XDP",
-        "Off runs as --no-xdp, with L7 rejecting bans itself."),
+      toggle(answers.xdp, (value) => { answers.xdp = value; }, t("Filter at L3/L4 with XDP"),
+        t("Off runs as --no-xdp, with L7 rejecting bans itself.")),
       detected.xdp_maps_pinned
-        ? result("info", "XDP maps are pinned", `The filter is ${attached}.`)
-        : result("warn", "No pinned XDP maps were found",
+        ? result("info", t("XDP maps are pinned"), t("The filter is {attached}.", { attached }))
+        : result("warn", t("No pinned XDP maps were found"),
           detected.attach_command
-            ? `Attach the filter to the uplink as root before XDP can work: ${detected.attach_command}`
-            : "Attach the filter with ditchddos-xdp before XDP can work."),
+            ? t("Attach the filter to the uplink as root before XDP can work: {attach_command}", { attach_command: detected.attach_command })
+            : t("Attach the filter with ditchddos-xdp before XDP can work.")),
     );
   };
   drawXdp();
   return [
-    field("What does this node run", segmented(answers.role, [
-      ["all", "WAF and panel"],
-      ["waf-only", "WAF only"],
-      ["panel-only", "Panel only"],
+    field(t("What does this node run"), segmented(answers.role, [
+      ["all", t("WAF and panel")],
+      ["waf-only", t("WAF only")],
+      ["panel-only", t("Panel only")],
     ], (value) => {
       answers.role = value;
       drawXdp();
       drawSteps();
-    }, "Role")),
-    state.mode_flag && result("info", "A role flag is on the command line",
-      "It wins over this choice until it is removed from the unit."),
+    }, t("Role"))),
+    state.mode_flag && result("info", t("A role flag is on the command line"),
+      t("It wins over this choice until it is removed from the unit.")),
     xdpBox,
   ];
 }
@@ -94,13 +95,13 @@ let hostWarning = null;
 function drawPanelAddress() {
   hostWarning = el("div");
   return [
-    field("Domain name or IP address", input(answers.panel.host, (value) => {
+    field(t("Domain name or IP address"), input(answers.panel.host, (value) => {
       answers.panel.host = value.trim();
     }, { placeholder: state.detected.hostname ?? "panel.example.com", spellcheck: "false" }),
-    "The name browsers use to reach the panel. An IP address takes a self-signed certificate."),
-    field("Bind address", input(answers.panel.bind, (value) => { answers.panel.bind = value.trim(); }, {
+    t("The name browsers use to reach the panel. An IP address takes a self-signed certificate.")),
+    field(t("Bind address"), input(answers.panel.bind, (value) => { answers.panel.bind = value.trim(); }, {
       spellcheck: "false",
-    }), "Ports 80 and 443 stay with the WAF."),
+    }), t("Ports 80 and 443 stay with the WAF.")),
     hostWarning,
   ];
 }
@@ -114,10 +115,10 @@ async function checkPanelAddress() {
   const check = await call("POST", "check-host", { host });
   if (check.points_here || hostWarning.dataset.shown === host) return true;
   hostWarning.dataset.shown = host;
-  clear(hostWarning).append(result("warn", `${host} does not point to this host`,
+  clear(hostWarning).append(result("warn", t("{host} does not point to this host", { host }),
     check.resolved.length
-      ? `It resolves to ${check.resolved.join(", ")}. Press Next again to keep it.`
-      : "It does not resolve. Press Next again to keep it."));
+      ? t("It resolves to {addresses}. Press Next again to keep it.", { addresses: check.resolved.join(", ") })
+      : t("It does not resolve. Press Next again to keep it.")));
   return false;
 }
 
@@ -128,26 +129,26 @@ function drawPanelTls() {
     clear(acme);
     if (answers.panel.tls !== "acme") return;
     acme.append(
-      field("Contact email for Let's Encrypt", input(answers.panel.acme_email ?? "", (value) => {
+      field(t("Contact email for Let's Encrypt"), input(answers.panel.acme_email ?? "", (value) => {
         answers.panel.acme_email = value.trim() || null;
-      }, { type: "email" }), "Optional; Let's Encrypt writes before a certificate expires."),
+      }, { type: "email" }), t("Optional; Let's Encrypt writes before a certificate expires.")),
       toggle(answers.panel.acme_staging, (value) => { answers.panel.acme_staging = value; },
-        "Use the staging CA", "For trials: its certificates are not trusted by browsers."),
+        t("Use the staging CA"), t("For trials: its certificates are not trusted by browsers.")),
     );
   };
   if (!host || isIp(host)) {
     answers.panel.tls = answers.panel.tls === "custom" ? "custom" : "self_signed";
-    return [result("info", "Self-signed certificate",
-      "A panel reached by IP address cannot get a Let's Encrypt certificate. Compare the fingerprint the console shows with the browser's.")];
+    return [result("info", t("Self-signed certificate"),
+      t("A panel reached by IP address cannot get a Let's Encrypt certificate. Compare the fingerprint the console shows with the browser's."))];
   }
-  const options = [["acme", "Let's Encrypt"], ["self_signed", "Self-signed"]];
-  if (answers.panel.tls === "custom") options.push(["custom", "Keep the custom files"]);
+  const options = [["acme", t("Let's Encrypt")], ["self_signed", t("Self-signed")]];
+  if (answers.panel.tls === "custom") options.push(["custom", t("Keep the custom files")]);
   drawAcme();
   return [
-    field("Panel certificate", segmented(answers.panel.tls, options, (value) => {
+    field(t("Panel certificate"), segmented(answers.panel.tls, options, (value) => {
       answers.panel.tls = value;
       drawAcme();
-    }, "Panel certificate")),
+    }, t("Panel certificate"))),
     acme,
   ];
 }
@@ -167,45 +168,45 @@ function drawAdmin() {
         class: "totp-qr",
         viewBox: `0 0 ${setup.qr_size} ${setup.qr_size}`,
         role: "img",
-        "aria-label": "QR code for the authenticator app",
+        "aria-label": t("QR code for the authenticator app"),
       }, svg("rect", { width: setup.qr_size, height: setup.qr_size, fill: "#fff" }),
       svg("path", { d: setup.qr_path, fill: "#000" })),
       el("p.totp-secret", el("code", setup.secret.match(/.{1,4}/g).join(" "))),
-      field("Code from the app", input("", (value) => { admin.totp_code = value.trim(); }, {
+      field(t("Code from the app"), input("", (value) => { admin.totp_code = value.trim(); }, {
         inputmode: "numeric",
         autocomplete: "one-time-code",
       })),
     );
   };
   return [
-    field("Username", input(admin.username, (value) => { admin.username = value.trim(); }, {
+    field(t("Username"), input(admin.username, (value) => { admin.username = value.trim(); }, {
       autocomplete: "username",
       spellcheck: "false",
     })),
-    field("Password", input("", (value) => { admin.password = value || null; }, {
+    field(t("Password"), input("", (value) => { admin.password = value || null; }, {
       type: "password",
       autocomplete: "new-password",
     }), admin.password_set
-      ? "Leave empty to keep the current password."
-      : "Leave empty to generate one, shown once at the end. At least 12 characters."),
-    field("Repeat the password", input("", (value) => { repeatPassword = value; }, {
+      ? t("Leave empty to keep the current password.")
+      : t("Leave empty to generate one, shown once at the end. At least 12 characters.")),
+    field(t("Repeat the password"), input("", (value) => { repeatPassword = value; }, {
       type: "password",
       autocomplete: "new-password",
     })),
     admin.totp_enabled
-      ? result("info", "Two-factor sign-in stays on", "ditchddos admin disable-totp turns it off.")
+      ? result("info", t("Two-factor sign-in stays on"), t("ditchddos admin disable-totp turns it off."))
       : toggle(false, (on) => { drawTotp(on).catch(showError); },
-        "Two-factor sign-in", "Every sign-in also asks for a code from an authenticator app."),
+        t("Two-factor sign-in"), t("Every sign-in also asks for a code from an authenticator app.")),
     totpBox,
   ];
 }
 
 function checkAdmin() {
   const password = answers.admin.password;
-  if (password && password.length < 12) throw new SetupError("Use at least 12 characters.");
-  if ((password ?? "") !== repeatPassword) throw new SetupError("The passwords differ.");
+  if (password && password.length < 12) throw new SetupError(t("Use at least 12 characters."));
+  if ((password ?? "") !== repeatPassword) throw new SetupError(t("The passwords differ."));
   if (answers.admin.totp_secret && !/^[0-9]{6}$/.test(answers.admin.totp_code ?? "")) {
-    throw new SetupError("Enter the six digits the authenticator shows.");
+    throw new SetupError(t("Enter the six digits the authenticator shows."));
   }
   return true;
 }
@@ -213,9 +214,9 @@ function checkAdmin() {
 function drawRenewal() {
   return [
     toggle(answers.renewal.auto_renew, (value) => { answers.renewal.auto_renew = value; },
-      "Renew certificates automatically",
-      "Off, a certificate is issued once and renewed only on request."),
-    field("Days before expiry", numberInput(answers.renewal.renew_before_days, (value) => {
+      t("Renew certificates automatically"),
+      t("Off, a certificate is issued once and renewed only on request.")),
+    field(t("Days before expiry"), numberInput(answers.renewal.renew_before_days, (value) => {
       answers.renewal.renew_before_days = value;
     }, { min: 1, max: 365 })),
   ];
@@ -229,39 +230,39 @@ function drawStatistics() {
     clear(details);
     if (statistics.mode === "off") return;
     details.append(
-      field("PostgreSQL URL", input("", (value) => { statistics.postgres_url = value.trim() || null; }, {
+      field(t("PostgreSQL URL"), input("", (value) => { statistics.postgres_url = value.trim() || null; }, {
         type: "password",
         autocomplete: "off",
         placeholder: "postgres://ditch:password@db.example.com/ditch",
-      }), statistics.postgres_configured ? "Leave empty to keep the current URL." : null),
+      }), statistics.postgres_configured ? t("Leave empty to keep the current URL.") : null),
       el("div", el("button.button.button-plain", {
         type: "button",
         onclick: async () => {
-          clear(outcome).append(result("info", "Connecting…"));
+          clear(outcome).append(result("info", t("Connecting…")));
           try {
             const check = await call("POST", "test-postgres", { url: statistics.postgres_url ?? "" });
-            clear(outcome).append(result("info", `Connected to PostgreSQL ${check.server_version}`,
-              check.tls ? "The connection uses TLS." : "The connection does not use TLS."));
+            clear(outcome).append(result("info", t("Connected to PostgreSQL {server_version}", { server_version: check.server_version }),
+              check.tls ? t("The connection uses TLS.") : t("The connection does not use TLS.")));
           } catch (err) {
-            clear(outcome).append(result("bad", "No connection", err.message));
+            clear(outcome).append(result("bad", t("No connection"), err.message));
           }
         },
-      }, "Test the connection")),
+      }, t("Test the connection"))),
       outcome,
-      field("Keep traffic totals (hours, 0 keeps them)", numberInput(statistics.overall_retention_hours,
+      field(t("Keep traffic totals (hours, 0 keeps them)"), numberInput(statistics.overall_retention_hours,
         (value) => { statistics.overall_retention_hours = value; })),
-      statistics.mode === "full" && field("Keep request logs (hours, 0 keeps them)",
+      statistics.mode === "full" && field(t("Keep request logs (hours, 0 keeps them)"),
         numberInput(statistics.full_retention_hours, (value) => { statistics.full_retention_hours = value; })),
     );
   };
   drawDetails();
   return [
-    field("Record statistics", segmented(statistics.mode, [
-      ["off", "Off"], ["overall", "Totals"], ["full", "Totals and request logs"],
+    field(t("Record statistics"), segmented(statistics.mode, [
+      ["off", t("Off")], ["overall", t("Totals")], ["full", t("Totals and request logs")],
     ], (value) => {
       statistics.mode = value;
       drawDetails();
-    }, "Statistics")),
+    }, t("Statistics"))),
     details,
   ];
 }
@@ -270,19 +271,19 @@ function drawCluster() {
   const cluster = answers.cluster;
   if (!runsPanel()) {
     return [
-      field("Cluster API bind address", input(cluster.api_bind, (value) => { cluster.api_bind = value.trim(); })),
-      field("API key from the panel", input("", (value) => { cluster.api_key = value.trim() || null; }, {
+      field(t("Cluster API bind address"), input(cluster.api_bind, (value) => { cluster.api_bind = value.trim(); })),
+      field(t("API key from the panel"), input("", (value) => { cluster.api_key = value.trim() || null; }, {
         type: "password",
         autocomplete: "off",
-      }), cluster.api_key_set ? "Leave empty to keep the current key." : "Without it the panel cannot manage this node."),
+      }), cluster.api_key_set ? t("Leave empty to keep the current key.") : t("Without it the panel cannot manage this node.")),
     ];
   }
   return [
-    field("Worker cluster API URLs", linesInput(cluster.worker_nodes, (value) => { cluster.worker_nodes = value; }, {
+    field(t("Worker cluster API URLs"), linesInput(cluster.worker_nodes, (value) => { cluster.worker_nodes = value; }, {
       placeholder: "https://10.0.0.2:9443",
-    }), "One per line. A key is generated for them and shown once at the end."),
+    }), t("One per line. A key is generated for them and shown once at the end.")),
     toggle(cluster.generate_ca, (value) => { cluster.generate_ca = value; },
-      "Generate a cluster CA for mTLS", "Writes a CA, this panel's client certificate, and one server certificate per worker."),
+      t("Generate a cluster CA for mTLS"), t("Writes a CA, this panel's client certificate, and one server certificate per worker.")),
   ];
 }
 
@@ -290,23 +291,23 @@ function drawNotifications() {
   const notifications = answers.notifications;
   const outcome = el("div");
   return [
-    field("Discord webhook URL", input("", (value) => { notifications.webhook_url = value.trim() || null; }, {
+    field(t("Discord webhook URL"), input("", (value) => { notifications.webhook_url = value.trim() || null; }, {
       type: "password",
       autocomplete: "off",
       placeholder: "https://discord.com/api/webhooks/…",
-    }), notifications.webhook_set ? "Leave empty to keep the current webhook." : "Optional; attacks and alerts are posted there."),
+    }), notifications.webhook_set ? t("Leave empty to keep the current webhook.") : t("Optional; attacks and alerts are posted there.")),
     el("div", el("button.button.button-plain", {
       type: "button",
       onclick: async () => {
-        clear(outcome).append(result("info", "Sending…"));
+        clear(outcome).append(result("info", t("Sending…")));
         try {
           await call("POST", "test-discord", { webhook_url: notifications.webhook_url ?? "" });
-          clear(outcome).append(result("info", "Sent", "Check the channel for the test message."));
+          clear(outcome).append(result("info", t("Sent"), t("Check the channel for the test message.")));
         } catch (err) {
-          clear(outcome).append(result("bad", "Not sent", err.message));
+          clear(outcome).append(result("bad", t("Not sent"), err.message));
         }
       },
-    }, "Send a test message")),
+    }, t("Send a test message"))),
     outcome,
   ];
 }
@@ -329,54 +330,54 @@ function drawDomain() {
   const drawLists = () => {
     clear(lists);
     if (!domain.uptime_monitor) return;
-    lists.append(el("p.hint", "Monitors are recognized by address. These lists keep the addresses current:"));
+    lists.append(el("p.hint", t("Monitors are recognized by address. These lists keep the addresses current:")));
     for (const [name, label] of MONITOR_LISTS) {
       lists.append(toggle(domain.monitor_feeds.includes(name), (on) => {
         domain.monitor_feeds = on
           ? [...domain.monitor_feeds.filter((other) => other !== name), name]
           : domain.monitor_feeds.filter((other) => other !== name);
         commit();
-      }, `Fetch the ${label} list`, "Refreshed every 12 hours; a list that shrinks by half waits for review."));
+      }, t("Fetch the {label} list", { label }), t("Refreshed every 12 hours; a list that shrinks by half waits for review.")));
     }
   };
   drawLists();
   return [
-    field("Domain name", input(domain.domain, (value) => { domain.domain = value.trim(); commit(); }, {
+    field(t("Domain name"), input(domain.domain, (value) => { domain.domain = value.trim(); commit(); }, {
       placeholder: "shop.example.com",
       spellcheck: "false",
-    }), "Optional; more can be added in the panel."),
-    field("Backend URL or files directory", input(domain.backend_url ?? domain.static_root ?? "", (value) => {
+    }), t("Optional; more can be added in the panel.")),
+    field(t("Backend URL or files directory"), input(domain.backend_url ?? domain.static_root ?? "", (value) => {
       const target = value.trim();
       domain.backend_url = target.startsWith("/") ? null : target;
       domain.static_root = target.startsWith("/") ? target : null;
       commit();
     }, { placeholder: "http://127.0.0.1:8080" })),
-    field("Certificate", segmented(domain.certificate, [["acme", "Let's Encrypt"]], () => {}, "Certificate"),
-      "Custom certificates can be uploaded in the panel."),
+    field(t("Certificate"), segmented(domain.certificate, [["acme", t("Let's Encrypt")]], () => {}, t("Certificate")),
+      t("Custom certificates can be uploaded in the panel.")),
     toggle(domain.uptime_monitor, (value) => {
       domain.uptime_monitor = value;
       commit();
       drawLists();
-    }, "Answer uptime monitors directly", "Their checks get a short answer and never reach the backend."),
+    }, t("Answer uptime monitors directly"), t("Their checks get a short answer and never reach the backend.")),
     lists,
   ];
 }
 
 function summaryRows() {
-  const rows = [["Role", { all: "WAF and panel", "waf-only": "WAF only", "panel-only": "Panel only" }[answers.role]]];
-  if (runsWaf()) rows.push(["XDP", answers.xdp ? "on" : "off"]);
+  const rows = [[t("Role"), { all: t("WAF and panel"), "waf-only": t("WAF only"), "panel-only": t("Panel only") }[answers.role]]];
+  if (runsWaf()) rows.push(["XDP", answers.xdp ? t("on") : t("off")]);
   if (runsPanel()) {
-    rows.push(["Panel", `${answers.panel.host || "(no name)"} on ${answers.panel.bind}`]);
-    rows.push(["Panel TLS", { acme: "Let's Encrypt", self_signed: "self-signed", custom: "custom files" }[answers.panel.tls]]);
-    rows.push(["Admin", answers.admin.username + (answers.admin.totp_secret ? ", two-factor" : "")]);
+    rows.push([t("Panel"), t("{host} on {bind}", { host: answers.panel.host || t("(no name)"), bind: answers.panel.bind })]);
+    rows.push([t("Panel TLS"), { acme: t("Let's Encrypt"), self_signed: t("self-signed"), custom: t("custom files") }[answers.panel.tls]]);
+    rows.push([t("Admin"), answers.admin.username + (answers.admin.totp_secret ? t(", two-factor") : "")]);
   }
-  rows.push(["Renewal", `${answers.renewal.auto_renew ? "automatic" : "on request"}, ${answers.renewal.renew_before_days} days before expiry`]);
-  rows.push(["Statistics", answers.statistics.mode]);
-  if (runsPanel()) rows.push(["Workers", String(answers.cluster.worker_nodes.length)]);
-  if (answers.domain) rows.push(["First domain", answers.domain.domain]);
+  rows.push([t("Renewal"), tn(answers.renewal.renew_before_days, "{mode}, {n} day before expiry", "{mode}, {n} days before expiry", { mode: answers.renewal.auto_renew ? t("automatic") : t("on request") })]);
+  rows.push([t("Statistics"), answers.statistics.mode]);
+  if (runsPanel()) rows.push([t("Workers"), String(answers.cluster.worker_nodes.length)]);
+  if (answers.domain) rows.push([t("First domain"), answers.domain.domain]);
   if (answers.domain?.uptime_monitor) {
     const lists = answers.domain.monitor_feeds ?? [];
-    rows.push(["Uptime monitors", lists.length ? `answered directly; lists from ${lists.join(", ")}` : "answered directly"]);
+    rows.push([t("Uptime monitors"), lists.length ? t("answered directly; lists from {lists}", { lists: lists.join(", ") }) : t("answered directly")]);
   }
   return rows;
 }
@@ -384,8 +385,8 @@ function summaryRows() {
 function drawSummary() {
   return [
     el("dl.setup-facts", summaryRows().flatMap(([key, value]) => [el("dt", key), el("dd", value)])),
-    result("info", "Nothing is written until you confirm",
-      "The node then writes config.json and starts with it, without a restart."),
+    result("info", t("Nothing is written until you confirm"),
+      t("The node then writes config.json and starts with it, without a restart.")),
   ];
 }
 
@@ -394,7 +395,7 @@ let stepsList = null;
 
 function showError(err) {
   if (!errorBox) return;
-  clear(errorBox).append(result("bad", "Not yet", err.message));
+  clear(errorBox).append(result("bad", t("Not yet"), err.message));
 }
 
 function drawSteps() {
@@ -419,7 +420,7 @@ function render() {
   const steps = visibleSteps();
   current = Math.min(current, steps.length - 1);
   const step = steps[current];
-  stepsList = el("ol.setup-steps", { "aria-label": "Setup steps" });
+  stepsList = el("ol.setup-steps", { "aria-label": t("Setup steps") });
   errorBox = el("div", { role: "alert" });
   const last = current === steps.length - 1;
   const next = el("button.button.button-primary", {
@@ -435,9 +436,18 @@ function render() {
         showError(err);
       }
     },
-  }, last ? "Write and start" : "Next");
+  }, last ? t("Write and start") : t("Next"));
+  // Only on the first step, since a reload loses what the later ones hold.
+  const picker = current === 0 && LANGUAGES.length > 1 && el(
+    "label.language-picker",
+    el("i.bx.bx-globe", { "aria-hidden": "true" }),
+    select(language, LANGUAGES.map(({ code, name }) => [code, name]), (code) => {
+      rememberLanguage(code);
+      location.reload();
+    }, { "aria-label": t("Language") }),
+  );
   clear(app).append(el("main.setup",
-    el("nav", stepsList),
+    el("nav", stepsList, picker),
     el("section.setup-card",
       el("h1", step.title),
       step.draw(),
@@ -447,7 +457,7 @@ function render() {
           type: "button",
           disabled: current === 0,
           onclick: () => { current -= 1; render(); },
-        }, "Back"),
+        }, t("Back")),
         next),
     )));
   drawSteps();
@@ -463,17 +473,18 @@ function drawDone(done) {
   clear(app).append(el("main.setup",
     el("nav"),
     el("section.setup-card",
-      el("h1", "Setup is finished"),
-      shown.length > 0 && result("warn", "Copy these now", "They are not shown again."),
+      el("h1", t("Setup is finished")),
+      shown.length > 0 && result("warn", t("Copy these now"), t("They are not shown again.")),
       shown,
       done.notes.map((note) => el("p", note)),
       done.panel_url
-        ? el("p", "The panel starts in a few seconds at ", el("a", { href: done.panel_url }, done.panel_url), ".")
-        : el("p", "The node starts in a few seconds. This page no longer works."),
+        ? el("p", t("The panel starts in a few seconds at "), el("a", { href: done.panel_url }, done.panel_url), ".")
+        : el("p", t("The node starts in a few seconds. This page no longer works.")),
     )));
 }
 
 async function start() {
+  document.title = t("DitchDDoS setup");
   const params = new URLSearchParams(location.search);
   const token = params.get("token");
   if (token) {

@@ -44,7 +44,7 @@ const CLOSE_DELAY: Duration = Duration::from_millis(500);
 const PAGE: &[u8] = include_bytes!("assets/setup.html");
 const SCRIPT: &[u8] = include_bytes!("assets/setup.js");
 /// Shared with the panel; nothing else of it is served here.
-const PANEL_ASSETS: &[&str] = &["css/panel.css", "js/dom.js", "js/ui.js"];
+const PANEL_ASSETS: &[&str] = &["css/panel.css", "js/dom.js", "js/i18n.js", "js/ui.js"];
 
 #[derive(Debug, Error)]
 pub enum SetupServerError {
@@ -445,6 +445,7 @@ impl SetupState {
             events: NotificationEvent::ALL.to_vec(),
             domains: Vec::new(),
             mentions: Vec::new(),
+            language: None,
         };
         if !crate::config::is_discord_webhook_url(&hook.webhook_url) {
             return Err("that is not a Discord webhook URL".to_string());
@@ -526,7 +527,10 @@ fn asset(req: &Request<Incoming>, path: &str) -> ApiResponse {
     let (bytes, content_type): (&'static [u8], &'static str) = match file {
         "" | "index.html" => (PAGE, "text/html; charset=utf-8"),
         "js/setup.js" => (SCRIPT, "text/javascript; charset=utf-8"),
-        _ if PANEL_ASSETS.contains(&file) || file.starts_with("vendor/") => {
+        _ if PANEL_ASSETS.contains(&file)
+            || file.starts_with("vendor/")
+            || file.starts_with("locales/") =>
+        {
             match crate::panel::assets::find(file) {
                 Some(asset) => (asset.bytes, asset.content_type),
                 None => return reply(Err::<(), _>(Refusal::not_found("not found"))),
@@ -569,5 +573,6 @@ mod tests {
         for file in PANEL_ASSETS {
             assert!(crate::panel::assets::find(file).is_some(), "{file}");
         }
+        assert!(crate::panel::assets::find("locales/index.json").is_some());
     }
 }

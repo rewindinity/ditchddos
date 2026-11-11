@@ -1,3 +1,4 @@
+import { t } from "./i18n.js";
 export class ApiError extends Error {
   constructor(status, message, payload) {
     super(message);
@@ -19,7 +20,7 @@ async function request(method, path, { json, body, headers } = {}) {
   try {
     response = await fetch(`/api/${path}`, options);
   } catch {
-    throw new ApiError(0, "The panel did not respond. Check that it is still running.");
+    throw new ApiError(0, t("The panel did not respond. Check that it is still running."));
   }
 
   const payload = await response.json().catch(() => null);
@@ -30,7 +31,7 @@ async function request(method, path, { json, body, headers } = {}) {
   }
   throw new ApiError(
     response.status,
-    payload?.error ?? `The panel answered ${response.status}.`,
+    payload?.error ?? t("The panel answered {status}.", { status: response.status }),
     payload,
   );
 }
@@ -121,6 +122,7 @@ export const api = {
   promoteThreats: (selection) => request("POST", "threats/promote", { json: selection }),
   forgetThreats: (selection) => request("POST", "threats/forget", { json: selection }),
   saveScanProtection: (settings) => request("PUT", "settings/scan", { json: settings }),
+  savePages: (pages) => request("PUT", "settings/pages", { json: pages }),
   saveThreatSettings: (settings) => request("PUT", "settings/threats", { json: settings }),
   asns: () => request("GET", "asns"),
   saveAsns: (settings) => request("PUT", "asns", { json: settings }),

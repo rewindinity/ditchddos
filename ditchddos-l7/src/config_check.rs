@@ -29,7 +29,17 @@ pub fn validate_config(config: &DitchConfig) -> Result<(), String> {
     crate::feeds::validate_feeds(&config.feeds)?;
     crate::config::validate_under_attack(&config.under_attack, "under_attack")?;
     crate::config::validate_node_cache(&config.cache)?;
+    crate::i18n::check_page_language(&config.page_language, "page_language")?;
+    if let Some(language) = &config.panel.appearance.language {
+        crate::i18n::check_code(language, "panel.appearance.language")?;
+    }
     for domain in &config.domains {
+        if let Some(language) = &domain.challenge.page_language {
+            crate::i18n::check_page_language(
+                language,
+                &format!("{}: challenge.page_language", domain.domain),
+            )?;
+        }
         crate::config::validate_expressions(&domain.waf.expression_rules, &domain.domain)?;
         domain
             .waf

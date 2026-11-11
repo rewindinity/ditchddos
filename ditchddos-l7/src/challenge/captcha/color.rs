@@ -1,6 +1,7 @@
 use super::super::clearance::decode_hex;
 use super::session::Answer;
 use super::{Entropy, Puzzle, View, script_policy};
+use crate::i18n::Locale;
 use http::header::HeaderValue;
 use std::fmt::Write as _;
 use std::sync::LazyLock;
@@ -29,7 +30,30 @@ fn shade(rng: &mut Entropy, base: [u8; 3]) -> String {
 /// A button's real colour and label exist only in randomized CSS variables, while its class, text
 /// and hidden label name the next button's colour. Rotating the labels guarantees that the button a
 /// DOM parser picks for the target is never the right one.
-pub(super) fn puzzle(rng: &mut Entropy) -> Puzzle {
+fn color_name<'a>(l: &'a Locale, name: &'a str) -> &'a str {
+    match name {
+        "Red" => l.tr("Red"),
+        "Blue" => l.tr("Blue"),
+        "Green" => l.tr("Green"),
+        "Yellow" => l.tr("Yellow"),
+        "Purple" => l.tr("Purple"),
+        "Pink" => l.tr("Pink"),
+        other => other,
+    }
+}
+
+/// A CSS string holds the label, so quotes and backslashes in a translation cannot end it.
+fn css_string(text: &str) -> String {
+    text.chars()
+        .filter(|ch| !ch.is_control())
+        .map(|ch| match ch {
+            '"' | '\\' | '<' => format!("\\{:x} ", u32::from(ch)),
+            _ => ch.to_string(),
+        })
+        .collect()
+}
+
+pub(super) fn puzzle(rng: &mut Entropy, l: &Locale) -> Puzzle {
     let mut colors = PALETTE;
     rng.shuffle(&mut colors);
     let colors = &colors[..BUTTONS];
@@ -45,7 +69,10 @@ pub(super) fn puzzle(rng: &mut Entropy) -> Puzzle {
     let mut buttons = String::new();
     for (index, (name, base)) in colors.iter().enumerate() {
         let (label_var, color_var, class) = (rng.class_name(), rng.class_name(), rng.class_name());
-        variables.push(format!("--{label_var}:\"{name}\";"));
+        variables.push(format!(
+            "--{label_var}:\"{}\";",
+            css_string(color_name(l, name))
+        ));
         variables.push(format!("--{color_var}:{};", shade(rng, *base)));
         let _ = write!(
             rules,
@@ -56,8 +83,9 @@ pub(super) fn puzzle(rng: &mut Entropy) -> Puzzle {
         let [a, b, c, d] = choices[index];
         let _ = write!(
             buttons,
-            r#"<button type="submit" class="btn-{} {class}" name="choice" value="{CHOICE_PREFIX}{a:02x}{b:02x}{c:02x}{d:02x}">{decoy}</button>"#,
+            r#"<button type="submit" class="btn-{} {class}" name="choice" value="{CHOICE_PREFIX}{a:02x}{b:02x}{c:02x}{d:02x}">{}</button>"#,
             decoy.to_ascii_lowercase(),
+            super::super::web::escape_html(color_name(l, decoy)),
         );
     }
     rng.shuffle(&mut variables);
@@ -66,7 +94,10 @@ pub(super) fn puzzle(rng: &mut Entropy) -> Puzzle {
         answer: Answer::Choice(choices[target]),
         ttl_ms: TTL_MS,
         view: View {
-            heading: format!("Click the {} button", colors[target].0),
+            heading: l.trf(
+                "Click the {color} button",
+                &[("color", &color_name(l, colors[target].0))],
+            ),
             style: format!(
                 ":root{{{}}}.choices{{display:grid;grid-template-columns:1fr 1fr;gap:.75rem}}.choices button{{font-size:0;padding:0;background:none;overflow:hidden}}.choices button::after{{display:block;font-size:1rem;padding:1rem;color:#fff}}{rules}",
                 variables.concat(),
@@ -170,7 +201,7 @@ mod tests {
     #[test]
     fn the_button_the_visitor_sees_as_the_target_is_the_sealed_answer() {
         for _ in 0..300 {
-            let puzzle = puzzle(&mut entropy());
+            let puzzle = puzzle(&mut entropy(), crate::i18n::source());
             let target = target_name(&puzzle.view);
             let buttons = buttons(&puzzle.view);
 
@@ -187,7 +218,7 @@ mod tests {
     #[test]
     fn a_bot_reading_the_dom_always_picks_the_wrong_button() {
         for _ in 0..300 {
-            let puzzle = puzzle(&mut entropy());
+            let puzzle = puzzle(&mut entropy(), crate::i18n::source());
             let target = target_name(&puzzle.view);
             let expected = choice_bytes(&puzzle);
             let buttons = buttons(&puzzle.view);
@@ -206,7 +237,7 @@ mod tests {
 
     #[test]
     fn the_real_colours_are_not_in_the_markup() {
-        let puzzle = puzzle(&mut entropy());
+        let puzzle = puzzle(&mut entropy(), crate::i18n::source());
 
         assert!(!puzzle.view.fields.contains("style="));
         assert!(!puzzle.view.fields.contains('#'));
@@ -215,7 +246,10 @@ mod tests {
 
     #[test]
     fn choices_are_new_on_every_page() {
-        let (first, second) = (puzzle(&mut entropy()), puzzle(&mut entropy()));
+        let (first, second) = (
+            puzzle(&mut entropy(), crate::i18n::source()),
+            puzzle(&mut entropy(), crate::i18n::source()),
+        );
 
         assert_ne!(choice_bytes(&first), choice_bytes(&second));
     }

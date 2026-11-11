@@ -20,6 +20,7 @@ import {
   table,
   toast,
 } from "../ui.js";
+import { t, tn } from "../i18n.js";
 
 // The shell shows the sign-in form with this message.
 function signedOut(message) {
@@ -29,23 +30,23 @@ function signedOut(message) {
 function changeUsername(current) {
   const values = { username: current, password: "" };
   formDialog({
-    title: "Change username",
-    intro: "This signs out every session, including this one.",
+    title: t("Change username"),
+    intro: t("This signs out every session, including this one."),
     fields: [
-      field("New username", input(current, (value) => { values.username = value; }, {
+      field(t("New username"), input(current, (value) => { values.username = value; }, {
         autocomplete: "username",
         required: true,
       })),
-      field("Password", input("", (value) => { values.password = value; }, {
+      field(t("Password"), input("", (value) => { values.password = value; }, {
         type: "password",
         autocomplete: "current-password",
         required: true,
       })),
     ],
-    submit: "Change username",
+    submit: t("Change username"),
     onSubmit: async () => {
       await api.changeUsername(values.username, values.password);
-      signedOut("Username changed. Sign in with the new one.");
+      signedOut(t("Username changed. Sign in with the new one."));
     },
   });
 }
@@ -53,10 +54,10 @@ function changeUsername(current) {
 function showRecoveryCodes(codes, onDone) {
   const dialog = el(
     "dialog.dialog",
-    el("h2", "Save your recovery codes"),
+    el("h2", t("Save your recovery codes")),
     el(
       "p",
-      "Each code signs in once in place of the authenticator. They are not shown again.",
+      t("Each code signs in once in place of the authenticator. They are not shown again."),
     ),
     el("ol.recovery-codes", codes.map((code) => el("li", el("code", code)))),
     el(
@@ -71,7 +72,7 @@ function showRecoveryCodes(codes, onDone) {
             onDone?.();
           },
         },
-        "I have saved them",
+        t("I have saved them"),
       ),
     ),
   );
@@ -87,28 +88,28 @@ function enableTotp(setup, onDone) {
       class: "totp-qr",
       viewBox: `0 0 ${setup.qr_size} ${setup.qr_size}`,
       role: "img",
-      "aria-label": "QR code for the authenticator app",
+      "aria-label": t("QR code for the authenticator app"),
     },
     svg("rect", { width: setup.qr_size, height: setup.qr_size, fill: "#fff" }),
     svg("path", { d: setup.qr_path, fill: "#000" }),
   );
   formDialog({
-    title: "Scan with your authenticator",
-    intro: "Scan the code, or type the key by hand, then enter the six digits it shows.",
+    title: t("Scan with your authenticator"),
+    intro: t("Scan the code, or type the key by hand, then enter the six digits it shows."),
     fields: [
       qr,
       el("p.totp-secret", el("code", setup.secret.match(/.{1,4}/g).join(" "))),
-      field("Code from the app", input("", (value) => { code = value; }, {
+      field(t("Code from the app"), input("", (value) => { code = value; }, {
         autocomplete: "one-time-code",
         inputmode: "numeric",
         pattern: "[0-9]{6}",
         required: true,
       })),
     ],
-    submit: "Turn on",
+    submit: t("Turn on"),
     onSubmit: async () => {
       const enabled = await api.totpEnable(code);
-      toast("Two-factor sign-in is on.");
+      toast(t("Two-factor sign-in is on."));
       showRecoveryCodes(enabled.recovery_codes, onDone);
     },
   });
@@ -117,16 +118,16 @@ function enableTotp(setup, onDone) {
 function setUpTotp(onDone) {
   let password = "";
   formDialog({
-    title: "Set up two-factor sign-in",
-    intro: "Every sign-in will then ask for a code from an authenticator app.",
+    title: t("Set up two-factor sign-in"),
+    intro: t("Every sign-in will then ask for a code from an authenticator app."),
     fields: [
-      field("Password", input("", (value) => { password = value; }, {
+      field(t("Password"), input("", (value) => { password = value; }, {
         type: "password",
         autocomplete: "current-password",
         required: true,
       })),
     ],
-    submit: "Continue",
+    submit: t("Continue"),
     onSubmit: async () => {
       const setup = await api.totpSetup(password);
       queueMicrotask(() => enableTotp(setup, onDone));
@@ -137,23 +138,23 @@ function setUpTotp(onDone) {
 function turnOffTotp(onDone) {
   const values = { password: "", code: "" };
   formDialog({
-    title: "Turn off two-factor sign-in",
-    intro: "The recovery codes stop working too.",
+    title: t("Turn off two-factor sign-in"),
+    intro: t("The recovery codes stop working too."),
     fields: [
-      field("Password", input("", (value) => { values.password = value; }, {
+      field(t("Password"), input("", (value) => { values.password = value; }, {
         type: "password",
         autocomplete: "current-password",
         required: true,
       })),
-      field("Authenticator or recovery code", input("", (value) => { values.code = value; }, {
+      field(t("Authenticator or recovery code"), input("", (value) => { values.code = value; }, {
         autocomplete: "one-time-code",
         required: true,
       })),
     ],
-    submit: "Turn off",
+    submit: t("Turn off"),
     onSubmit: async () => {
       await api.totpDisable(values.password, values.code);
-      toast("Two-factor sign-in is off.");
+      toast(t("Two-factor sign-in is off."));
       await onDone?.();
     },
   });
@@ -162,25 +163,25 @@ function turnOffTotp(onDone) {
 function changePassword() {
   const values = { current: "", next: "" };
   formDialog({
-    title: "Change password",
-    intro: "This signs out every session, including this one.",
+    title: t("Change password"),
+    intro: t("This signs out every session, including this one."),
     fields: [
-      field("Current password", input("", (value) => { values.current = value; }, {
+      field(t("Current password"), input("", (value) => { values.current = value; }, {
         type: "password",
         autocomplete: "current-password",
         required: true,
       })),
-      field("New password", input("", (value) => { values.next = value; }, {
+      field(t("New password"), input("", (value) => { values.next = value; }, {
         type: "password",
         autocomplete: "new-password",
         required: true,
         minlength: 12,
-      }), "Use at least 12 characters."),
+      }), t("Use at least 12 characters.")),
     ],
-    submit: "Change password",
+    submit: t("Change password"),
     onSubmit: async () => {
       await api.changePassword(values.current, values.next);
-      signedOut("Password changed. Sign in with the new one.");
+      signedOut(t("Password changed. Sign in with the new one."));
     },
   });
 }
@@ -190,20 +191,20 @@ function sessionsTable(sessions, reload) {
   return table(
     [
       {
-        title: "Signed in",
-        cell: (session) => el("div", dateTime(session.created_at), session.current && el("div", statusDot("good", "This session"))),
+        title: t("Signed in"),
+        cell: (session) => el("div", dateTime(session.created_at), session.current && el("div", statusDot("good", t("This session")))),
       },
-      { title: "Last used", cell: (session) => ago(session.last_seen) },
-      { title: "From", mono: true, cell: (session) => session.address ?? "Unknown" },
-      { title: "Browser", cell: (session) => el("span.session-agent", session.user_agent || "Not sent") },
+      { title: t("Last used"), cell: (session) => ago(session.last_seen) },
+      { title: t("From"), mono: true, cell: (session) => session.address ?? t("Unknown") },
+      { title: t("Browser"), cell: (session) => el("span.session-agent", session.user_agent || t("Not sent")) },
       {
         title: "",
         cell: (session) =>
           session.current
             ? ""
-            : button("Sign out", async () => {
+            : button(t("Sign out"), async () => {
                 await api.endSession(session.id);
-                toast("That session is signed out");
+                toast(t("That session is signed out"));
                 await reload();
               }, { name: "bx-log-out" }),
       },
@@ -214,27 +215,27 @@ function sessionsTable(sessions, reload) {
 }
 
 const LIFETIMES = [
-  ["30", "30 days"],
-  ["90", "90 days"],
-  ["365", "1 year"],
-  ["", "Never expires"],
+  ["30", t("30 days")],
+  ["90", t("90 days")],
+  ["365", t("1 year")],
+  ["", t("Never expires")],
 ];
 
 function createToken(reload) {
   const draft = { name: "", scope: "read", days: "90", password: "" };
   formDialog({
-    title: "Create an API token",
-    intro: "For scripts and monitoring. Send it as Authorization: Bearer <token>. No token can manage this account or other tokens.",
+    title: t("Create an API token"),
+    intro: t("For scripts and monitoring. Send it as Authorization: Bearer <token>. No token can manage this account or other tokens."),
     fields: [
-      field("Name", input("", (value) => { draft.name = value; }, { required: true, placeholder: "grafana, deploy script" })),
-      field("Access", select("read", [
-        ["read", "Read only: statistics, logs and settings"],
-        ["write", "Read and change settings"],
+      field(t("Name"), input("", (value) => { draft.name = value; }, { required: true, placeholder: t("grafana, deploy script") })),
+      field(t("Access"), select("read", [
+        ["read", t("Read only: statistics, logs and settings")],
+        ["write", t("Read and change settings")],
       ], (value) => { draft.scope = value; })),
-      field("Expires", select("90", LIFETIMES, (value) => { draft.days = value; })),
-      field("Your password", input("", (value) => { draft.password = value; }, { type: "password", autocomplete: "current-password", required: true })),
+      field(t("Expires"), select("90", LIFETIMES, (value) => { draft.days = value; })),
+      field(t("Your password"), input("", (value) => { draft.password = value; }, { type: "password", autocomplete: "current-password", required: true })),
     ],
-    submit: "Create token",
+    submit: t("Create token"),
     onSubmit: async () => {
       const created = await api.createApiToken({
         name: draft.name,
@@ -243,10 +244,10 @@ function createToken(reload) {
         password: draft.password,
       });
       infoDialog(
-        "Copy the token now",
-        el("p", "It is shown only this once; only a digest of it is kept."),
+        t("Copy the token now"),
+        el("p", t("It is shown only this once; only a digest of it is kept.")),
         el("p.secret-once", created.token),
-        copyButton(created.token, "Copy token"),
+        copyButton(created.token, t("Copy token")),
       );
       await reload();
     },
@@ -254,30 +255,30 @@ function createToken(reload) {
 }
 
 function tokensTable(tokens, reload) {
-  if (tokens.length === 0) return empty("No API tokens", "Create one to read statistics or change settings from a script.");
+  if (tokens.length === 0) return empty(t("No API tokens"), t("Create one to read statistics or change settings from a script."));
   return table(
     [
-      { title: "Name", cell: (token) => el("strong", token.name) },
-      { title: "Access", cell: (token) => (token.scope === "write" ? pill("warn", "Read and write") : pill("good", "Read only")) },
-      { title: "Created", cell: (token) => dateTime(token.created) },
+      { title: t("Name"), cell: (token) => el("strong", token.name) },
+      { title: t("Access"), cell: (token) => (token.scope === "write" ? pill("warn", t("Read and write")) : pill("good", t("Read only"))) },
+      { title: t("Created"), cell: (token) => dateTime(token.created) },
       {
-        title: "Expires",
+        title: t("Expires"),
         cell: (token) => token.expired
-          ? pill("bad", "Expired")
-          : token.expires ? dateTime(token.expires) : "Never",
+          ? pill("bad", t("Expired"))
+          : token.expires ? dateTime(token.expires) : t("Never"),
       },
-      { title: "Last used", cell: (token) => (token.last_used ? ago(token.last_used) : el("span.hint", "Not since the panel started")) },
+      { title: t("Last used"), cell: (token) => (token.last_used ? ago(token.last_used) : el("span.hint", t("Not since the panel started"))) },
       {
         title: "",
-        cell: (token) => button("Revoke", async () => {
+        cell: (token) => button(t("Revoke"), async () => {
           const sure = await confirmDialog({
-            title: `Revoke ${token.name}?`,
-            body: "Anything using it is refused from now on.",
-            action: "Revoke token",
+            title: t("Revoke {name}?", { name: token.name }),
+            body: t("Anything using it is refused from now on."),
+            action: t("Revoke token"),
           });
           if (!sure) return;
           await api.revokeApiToken(token.id);
-          toast(`Revoked ${token.name}`);
+          toast(t("Revoked {name}", { name: token.name }));
           await reload();
         }, { name: "bx-x" }),
       },
@@ -290,20 +291,20 @@ function tokensTable(tokens, reload) {
 function newRecoveryCodes(onDone) {
   const values = { password: "", code: "" };
   formDialog({
-    title: "New recovery codes",
-    intro: "The codes you have now stop working.",
+    title: t("New recovery codes"),
+    intro: t("The codes you have now stop working."),
     fields: [
-      field("Password", input("", (value) => { values.password = value; }, {
+      field(t("Password"), input("", (value) => { values.password = value; }, {
         type: "password",
         autocomplete: "current-password",
         required: true,
       })),
-      field("Authenticator or recovery code", input("", (value) => { values.code = value; }, {
+      field(t("Authenticator or recovery code"), input("", (value) => { values.code = value; }, {
         autocomplete: "one-time-code",
         required: true,
       })),
     ],
-    submit: "Make new codes",
+    submit: t("Make new codes"),
     onSubmit: async () => {
       const made = await api.regenerateRecoveryCodes(values.password, values.code);
       queueMicrotask(() => showRecoveryCodes(made.recovery_codes, onDone));
@@ -314,17 +315,17 @@ function newRecoveryCodes(onDone) {
 function addPasskey(onDone) {
   const values = { password: "", name: "" };
   formDialog({
-    title: "Add a passkey",
-    intro: "Your browser then asks for a security key, a fingerprint, a face or a device PIN.",
+    title: t("Add a passkey"),
+    intro: t("Your browser then asks for a security key, a fingerprint, a face or a device PIN."),
     fields: [
-      field("Name", input("", (value) => { values.name = value; }, { placeholder: "Laptop, YubiKey, phone", maxlength: 64 })),
-      field("Password", input("", (value) => { values.password = value; }, {
+      field(t("Name"), input("", (value) => { values.name = value; }, { placeholder: t("Laptop, YubiKey, phone"), maxlength: 64 })),
+      field(t("Password"), input("", (value) => { values.password = value; }, {
         type: "password",
         autocomplete: "current-password",
         required: true,
       })),
     ],
-    submit: "Continue",
+    submit: t("Continue"),
     onSubmit: async () => {
       const options = await api.passkeyCreationOptions(values.password);
       let created;
@@ -334,7 +335,7 @@ function addPasskey(onDone) {
         throw new Error(passkeyError(err));
       }
       await api.registerPasskey({ name: values.name.trim(), ...created });
-      toast("Passkey added. Sign-in now asks for it or another second factor.");
+      toast(t("Passkey added. Sign-in now asks for it or another second factor."));
       await onDone?.();
     },
   });
@@ -343,19 +344,19 @@ function addPasskey(onDone) {
 function removePasskey(passkey, onDone) {
   let password = "";
   formDialog({
-    title: `Remove ${passkey.name}?`,
-    intro: "It can no longer sign in or confirm a sign-in.",
+    title: t("Remove {name}?", { name: passkey.name }),
+    intro: t("It can no longer sign in or confirm a sign-in."),
     fields: [
-      field("Password", input("", (value) => { password = value; }, {
+      field(t("Password"), input("", (value) => { password = value; }, {
         type: "password",
         autocomplete: "current-password",
         required: true,
       })),
     ],
-    submit: "Remove passkey",
+    submit: t("Remove passkey"),
     onSubmit: async () => {
       await api.removePasskey(passkey.id, password);
-      toast(`Removed ${passkey.name}`);
+      toast(t("Removed {name}", { name: passkey.name }));
       await onDone?.();
     },
   });
@@ -364,31 +365,31 @@ function removePasskey(passkey, onDone) {
 function passkeysSection(account, reload) {
   const supported = passkeysAvailable();
   return section(
-    "Passkeys",
-    "Security keys, Touch ID, Windows Hello or a phone. With any passkey, a password sign-in needs it or an authenticator code too. One that checks your fingerprint or PIN also signs in on its own.",
+    t("Passkeys"),
+    t("Security keys, Touch ID, Windows Hello or a phone. With any passkey, a password sign-in needs it or an authenticator code too. One that checks your fingerprint or PIN also signs in on its own."),
     supported
       ? ""
-      : notice("warn", "This browser cannot use passkeys here", "Passkeys need the panel opened by its host name over HTTPS, or on localhost."),
+      : notice("warn", t("This browser cannot use passkeys here"), t("Passkeys need the panel opened by its host name over HTTPS, or on localhost.")),
     account.passkeys.length === 0
-      ? empty("No passkeys", "Add one to sign in without typing the password, or as a second factor.")
+      ? empty(t("No passkeys"), t("Add one to sign in without typing the password, or as a second factor."))
       : table(
           [
-            { title: "Name", cell: (passkey) => el("div", el("strong", passkey.name), el("div.hint", passkey.rp_id)) },
+            { title: t("Name"), cell: (passkey) => el("div", el("strong", passkey.name), el("div.hint", passkey.rp_id)) },
             {
-              title: "Use",
-              cell: (passkey) => (passkey.user_verified ? pill("good", "Signs in alone") : pill("idle", "Second factor")),
+              title: t("Use"),
+              cell: (passkey) => (passkey.user_verified ? pill("good", t("Signs in alone")) : pill("idle", t("Second factor"))),
             },
-            { title: "Added", cell: (passkey) => dateTime(passkey.created) },
-            { title: "Last used", cell: (passkey) => (passkey.last_used ? ago(passkey.last_used) : "Never") },
+            { title: t("Added"), cell: (passkey) => dateTime(passkey.created) },
+            { title: t("Last used"), cell: (passkey) => (passkey.last_used ? ago(passkey.last_used) : t("Never")) },
             {
               title: "",
-              cell: (passkey) => button("Remove", async () => removePasskey(passkey, reload), { kind: "quiet", name: "bx-trash" }),
+              cell: (passkey) => button(t("Remove"), async () => removePasskey(passkey, reload), { kind: "quiet", name: "bx-trash" }),
             },
           ],
           account.passkeys,
           { rowKey: (passkey) => passkey.id },
         ),
-    supported && button("Add passkey", async () => addPasskey(reload), { kind: "primary", name: "bx-fingerprint" }),
+    supported && button(t("Add passkey"), async () => addPasskey(reload), { kind: "primary", name: "bx-fingerprint" }),
   );
 }
 
@@ -401,59 +402,59 @@ export async function render(root) {
     try {
       [account, { sessions }, tokens] = await Promise.all([api.account(), api.sessions(), api.apiTokens()]);
     } catch (err) {
-      body.replaceChildren(notice("bad", "The account could not be loaded", err.message));
+      body.replaceChildren(notice("bad", t("The account could not be loaded"), err.message));
       return;
     }
     const methods = [
-      account.totp_enabled && `authenticator app, ${account.recovery_codes_left} recovery codes left`,
-      account.passkeys.length > 0 && `${account.passkeys.length} passkey${account.passkeys.length === 1 ? "" : "s"}`,
+      account.totp_enabled && tn(account.recovery_codes_left, "authenticator app, {n} recovery code left", "authenticator app, {n} recovery codes left"),
+      account.passkeys.length > 0 && tn(account.passkeys.length, "{n} passkey", "{n} passkeys"),
     ].filter(Boolean);
     const twoFactor = methods.length > 0
-      ? `On: ${methods.join("; ")}.`
-      : "Off. Anyone with the password can sign in.";
+      ? t("On: {methods}.", { methods: methods.join("; ") })
+      : t("Off. Anyone with the password can sign in.");
     body.replaceChildren(
       section(
-        "Sign-in",
-        "The single administrator of this panel. Renaming or a new password signs out every session.",
-        el("dl.account-facts", el("dt", "Username"), el("dd", account.username), el("dt", "Two-factor sign-in"), el("dd", twoFactor)),
+        t("Sign-in"),
+        t("The single administrator of this panel. Renaming or a new password signs out every session."),
+        el("dl.account-facts", el("dt", t("Username")), el("dd", account.username), el("dt", t("Two-factor sign-in")), el("dd", twoFactor)),
         el(
           "div.table-tools",
-          button("Change username", async () => changeUsername(account.username), { name: "bx-user" }),
-          button("Change password", async () => changePassword(), { name: "bx-lock-alt" }),
+          button(t("Change username"), async () => changeUsername(account.username), { name: "bx-user" }),
+          button(t("Change password"), async () => changePassword(), { name: "bx-lock-alt" }),
           account.totp_enabled
-            ? button("Turn off two-factor", async () => turnOffTotp(reload), { name: "bx-shield-x" })
-            : button(account.passkeys.length > 0 ? "Add authenticator app" : "Set up two-factor", async () => setUpTotp(reload), {
+            ? button(t("Turn off two-factor"), async () => turnOffTotp(reload), { name: "bx-shield-x" })
+            : button(account.passkeys.length > 0 ? t("Add authenticator app") : t("Set up two-factor"), async () => setUpTotp(reload), {
                 kind: "primary",
                 name: "bx-shield-quarter",
               }),
-          account.totp_enabled && button("New recovery codes", async () => newRecoveryCodes(reload), { name: "bx-refresh" }),
+          account.totp_enabled && button(t("New recovery codes"), async () => newRecoveryCodes(reload), { name: "bx-refresh" }),
         ),
       ),
       passkeysSection(account, reload),
       section(
-        "Sessions",
-        "Browsers signed in to this panel. They last until they expire, sign out, or the password changes.",
+        t("Sessions"),
+        t("Browsers signed in to this panel. They last until they expire, sign out, or the password changes."),
         sessionsTable(sessions, reload),
-        button("Sign out everywhere", async () => {
+        button(t("Sign out everywhere"), async () => {
           const sure = await confirmDialog({
-            title: "Sign out every session?",
-            body: "Every browser, this one included, has to sign in again.",
-            action: "Sign out everywhere",
+            title: t("Sign out every session?"),
+            body: t("Every browser, this one included, has to sign in again."),
+            action: t("Sign out everywhere"),
           });
           if (!sure) return;
           await api.endAllSessions();
-          signedOut("Every session is signed out. Sign in again.");
+          signedOut(t("Every session is signed out. Sign in again."));
         }, { kind: "danger", name: "bx-log-out" }),
       ),
       section(
-        "API tokens",
-        "Each token signs requests to /api from outside a browser. Revoke one the moment it may have leaked; a password reset from the console revokes them all.",
+        t("API tokens"),
+        t("Each token signs requests to /api from outside a browser. Revoke one the moment it may have leaked; a password reset from the console revokes them all."),
         tokensTable(tokens, reload),
-        button("Create token", async () => createToken(reload), { kind: "primary", name: "bx-key" }),
+        button(t("Create token"), async () => createToken(reload), { kind: "primary", name: "bx-key" }),
       ),
     );
   }
-  root.append(header("Account", "Your sign-in, two-factor authentication, passkeys, sessions and API tokens. Theme and accent are under Settings."), body);
+  root.append(header(t("Account"), t("Your sign-in, two-factor authentication, passkeys, sessions and API tokens. Theme, accent and language are under Settings.")), body);
   await reload();
   return null;
 }

@@ -569,6 +569,7 @@ impl<C: Console> Wizard<'_, C> {
                 events: NotificationEvent::ALL.to_vec(),
                 domains: Vec::new(),
                 mentions: Vec::new(),
+                language: None,
             };
             let message = Message {
                 title: "DitchDDoS test message".to_string(),

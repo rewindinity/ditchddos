@@ -1,20 +1,21 @@
 import { api } from "./api.js";
+import { chosenLanguage, language, LANGUAGES, rememberLanguage, t } from "./i18n.js";
 
 export const THEMES = [
-  ["dark", "Dark"],
-  ["light", "Light"],
+  ["dark", t("Dark")],
+  ["light", t("Light")],
 ];
 export const ACCENTS = [
-  ["orange", "Orange"],
-  ["red", "Red"],
-  ["blue", "Blue"],
-  ["green", "Green"],
-  ["purple", "Purple"],
-  ["yellow", "Yellow"],
+  ["orange", t("Orange")],
+  ["red", t("Red")],
+  ["blue", t("Blue")],
+  ["green", t("Green")],
+  ["purple", t("Purple")],
+  ["yellow", t("Yellow")],
 ];
 export const WIDTHS = [
-  ["centered", "Centered"],
-  ["full", "Full width"],
+  ["centered", t("Centered")],
+  ["full", t("Full width")],
 ];
 
 const root = document.documentElement;
@@ -53,7 +54,25 @@ function apply({ theme, accent, width }) {
 
 // The account's choice wins on sign-in, so a new browser looks like the last one.
 export function adopt(appearance) {
-  if (appearance) apply({ theme: appearance.theme, accent: appearance.accent });
+  if (!appearance) return;
+  apply({ theme: appearance.theme, accent: appearance.accent });
+  const code = appearance.language;
+  if (code && code !== language && LANGUAGES.some((entry) => entry.code === code)) {
+    rememberLanguage(code);
+    // Without storage the reload would negotiate the same language again, forever.
+    if (chosenLanguage() === code) location.reload();
+  }
+}
+
+// Every label is drawn in the language loaded at start, so a new one needs a reload.
+export async function chooseLanguage(code, { save = true } = {}) {
+  if (code === language) return;
+  rememberLanguage(code);
+  if (save) {
+    const { theme, accent } = current();
+    await api.saveAppearance({ theme, accent, language: code });
+  }
+  location.reload();
 }
 
 // Width is a per-screen convenience and stays in this browser only.
@@ -63,7 +82,7 @@ export async function choose(change) {
   if (!("theme" in change) && !("accent" in change)) return;
   const { theme, accent } = current();
   try {
-    await api.saveAppearance({ theme, accent });
+    await api.saveAppearance({ theme, accent, language: chosenLanguage() ?? undefined });
   } catch (err) {
     apply(before);
     throw err;

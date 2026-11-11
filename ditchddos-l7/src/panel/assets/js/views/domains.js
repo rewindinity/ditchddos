@@ -20,20 +20,21 @@ import {
 import { domainHref, domainsChanged } from "./domain/common.js";
 import { sslState } from "./overview.js";
 import { isActive } from "./underattack.js";
+import { t, tn } from "../i18n.js";
 
 const PAGE_SIZE = 25;
 const FILTERS = [
-  ["all", "All"],
-  ["active", "Active"],
-  ["attack", "Under Attack"],
-  ["ssl", "SSL problems"],
-  ["paused", "Paused"],
+  ["all", t("All")],
+  ["active", t("Active")],
+  ["attack", t("Under Attack")],
+  ["ssl", t("SSL problems")],
+  ["paused", t("Paused")],
 ];
 
 function target(domain) {
   if (domain.mode.type !== "proxy") return domain.mode.root_dir;
   const backends = (domain.mode.backend_url ? 1 : 0) + (domain.mode.backends?.length ?? 0);
-  return backends > 1 ? `${backends} backends` : domain.mode.backend_url || domain.mode.backends?.[0]?.url || "";
+  return backends > 1 ? tn(backends, "{n} backend", "{n} backends") : domain.mode.backend_url || domain.mode.backends?.[0]?.url || "";
 }
 
 const sslProblem = (tls) => {
@@ -46,27 +47,27 @@ const sslProblem = (tls) => {
 export function addDomain() {
   const draft = { domain: "", type: "proxy", target: "", acme: true };
   formDialog({
-    title: "Add domain",
-    intro: "Point the domain's DNS at this cluster first, so the certificate can be issued.",
+    title: t("Add domain"),
+    intro: t("Point the domain's DNS at this cluster first, so the certificate can be issued."),
     fields: [
-      field("Domain", input("", (value) => { draft.domain = value.trim(); }, {
+      field(t("Domain"), input("", (value) => { draft.domain = value.trim(); }, {
         required: true,
         placeholder: "example.com",
         autocapitalize: "none",
         spellcheck: "false",
-      }), "Use *.example.com to cover its subdomains."),
-      field("How it is served", select("proxy", [
-        ["proxy", "Reverse proxy to a backend"],
-        ["static", "Static files from this server"],
+      }), t("Use *.example.com to cover its subdomains.")),
+      field(t("How it is served"), select("proxy", [
+        ["proxy", t("Reverse proxy to a backend")],
+        ["static", t("Static files from this server")],
       ], (value) => { draft.type = value; })),
-      field("Backend address or files directory", input("", (value) => { draft.target = value.trim(); }, {
+      field(t("Backend address or files directory"), input("", (value) => { draft.target = value.trim(); }, {
         required: true,
         class: "input mono",
         placeholder: "http://10.0.0.5:8080",
       })),
-      toggle(true, (on) => { draft.acme = on; }, "Issue a Let's Encrypt certificate", "Turn off to upload your own certificate afterwards, under SSL/TLS."),
+      toggle(true, (on) => { draft.acme = on; }, t("Issue a Let's Encrypt certificate"), t("Turn off to upload your own certificate afterwards, under SSL/TLS.")),
     ],
-    submit: "Add domain",
+    submit: t("Add domain"),
     onSubmit: async () => {
       const mode = draft.type === "proxy"
         ? { type: "proxy", backend_url: draft.target }
@@ -74,7 +75,7 @@ export function addDomain() {
       const body = { domain: draft.domain, mode };
       if (!draft.acme) body.tls = { mode: "custom", cert_path: "", key_path: "" };
       const created = await api.createDomain(body);
-      toast(`Added ${created.domain.domain}`);
+      toast(t("Added {domain}", { domain: created.domain.domain }));
       domainsChanged();
       location.hash = domainHref(created.domain.domain);
     },
@@ -85,9 +86,9 @@ export async function render(root, [action]) {
   const loading = skeleton(5);
   root.append(
     header(
-      "Domains",
-      "Every site this cluster protects. Open one to manage its endpoint, certificate and rules.",
-      button("Add domain", async () => addDomain(), { kind: "primary", name: "bx-plus" }),
+      t("Domains"),
+      t("Every site this cluster protects. Open one to manage its endpoint, certificate and rules."),
+      button(t("Add domain"), async () => addDomain(), { kind: "primary", name: "bx-plus" }),
     ),
     loading,
   );
@@ -102,7 +103,7 @@ export async function render(root, [action]) {
       api.tls().catch(() => null),
     ]);
   } catch (err) {
-    loading.replaceWith(notice("bad", "Domains could not be loaded", err.message));
+    loading.replaceWith(notice("bad", t("Domains could not be loaded"), err.message));
     return null;
   }
   loading.remove();
@@ -150,40 +151,40 @@ export async function render(root, [action]) {
 
     if (rows.length === 0) {
       listHolder.replaceChildren(
-        empty("No domains yet", "Add the first one to start protecting it.", button("Add domain", async () => addDomain(), { kind: "primary", name: "bx-plus" })),
+        empty(t("No domains yet"), t("Add the first one to start protecting it."), button(t("Add domain"), async () => addDomain(), { kind: "primary", name: "bx-plus" })),
       );
       return;
     }
     const frame = table(
       [
         {
-          title: "Domain",
+          title: t("Domain"),
           cell: (row) => el("div.domain-cell", el("a.row-link", { href: domainHref(row.name) }, row.name), el("span.hint.mono", target(row.domain))),
         },
         {
-          title: "Status",
+          title: t("Status"),
           cell: (row) => row.domain.waf?.paused
-            ? pill("warn", "Paused")
+            ? pill("warn", t("Paused"))
             : row.ua && isActive(row.ua)
-              ? pill("bad", "Under Attack")
-              : pill("good", "Active"),
+              ? pill("bad", t("Under Attack"))
+              : pill("good", t("Active")),
         },
-        { title: "Serving Type", cell: (row) => (row.domain.mode.type === "proxy" ? "Reverse Proxy" : "Static") },
+        { title: t("Serving Type"), cell: (row) => (row.domain.mode.type === "proxy" ? t("Reverse Proxy") : t("Static")) },
         {
           title: "SSL",
           cell: (row) => el(
             "div.domain-cell",
             sslState(row.tls),
-            el("span.hint", row.domain.tls.mode === "acme" ? "Let's Encrypt" : "Custom"),
+            el("span.hint", row.domain.tls.mode === "acme" ? t("Let's Encrypt") : t("Custom")),
           ),
         },
         {
-          title: "Rules",
-          cell: (row) => el("a.button.button-small", { href: domainHref(row.name, "waf") }, icon("bx-shield-quarter"), "Rules"),
+          title: t("Rules"),
+          cell: (row) => el("a.button.button-small", { href: domainHref(row.name, "waf") }, icon("bx-shield-quarter"), t("Rules")),
         },
         {
-          title: "Manage",
-          cell: (row) => el("a.button.button-small", { href: domainHref(row.name) }, "Manage"),
+          title: t("Manage"),
+          cell: (row) => el("a.button.button-small", { href: domainHref(row.name) }, t("Manage")),
         },
       ],
       shown,
@@ -191,15 +192,15 @@ export async function render(root, [action]) {
     );
     frame.classList.add("table-sticky");
     listHolder.replaceChildren(
-      found.length === 0 ? empty("No domain matches these filters", "Clear the search or pick another status.") : frame,
+      found.length === 0 ? empty(t("No domain matches these filters"), t("Clear the search or pick another status.")) : frame,
       pages > 1 ? el(
         "div.pager",
-        el("span", `${state.page * PAGE_SIZE + 1} to ${Math.min(found.length, (state.page + 1) * PAGE_SIZE)} of ${found.length}`),
-        button("Previous", () => {
+        el("span", t("{first} to {last} of {total}", { first: state.page * PAGE_SIZE + 1, last: Math.min(found.length, (state.page + 1) * PAGE_SIZE), total: found.length })),
+        button(t("Previous"), () => {
           state.page = Math.max(0, state.page - 1);
           draw();
         }, { name: "bx-chevron-left" }),
-        button("Next", () => {
+        button(t("Next"), () => {
           state.page = Math.min(pages - 1, state.page + 1);
           draw();
         }, { name: "bx-chevron-right" }),
@@ -216,12 +217,12 @@ export async function render(root, [action]) {
           state.search = value;
           state.page = 0;
           draw();
-        }, "Find a domain"),
+        }, t("Find a domain")),
         segmented("all", FILTERS, (value) => {
           state.filter = value;
           state.page = 0;
           draw();
-        }, "Status"),
+        }, t("Status")),
       ),
       listHolder,
     ),

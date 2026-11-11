@@ -464,6 +464,30 @@ main:focus {
   margin-left: auto;
 }
 
+.language-picker {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.language-picker .bx {
+  position: absolute;
+  left: 10px;
+  color: var(--muted);
+  font-size: 1.125rem;
+  pointer-events: none;
+}
+
+.language-picker select.input {
+  width: auto;
+  min-height: 36px;
+  padding-left: 34px;
+}
+
+.login .language-picker {
+  margin-top: 16px;
+}
+
 .ua-chip {
   display: inline-flex;
   gap: 6px;
@@ -1795,7 +1819,7 @@ input[type="file"]::file-selector-button {
   display: grid;
   grid-template-columns: 1fr 1fr;
   align-items: center;
-  width: 152px;
+  min-width: 152px;
   height: 48px;
   padding: 4px;
   border: 1px solid var(--border-strong);
@@ -1809,6 +1833,7 @@ input[type="file"]::file-selector-button {
 .lever-track span {
   position: relative;
   z-index: 1;
+  padding: 0 12px;
   transition: color 140ms ease-out;
 }
 
@@ -2444,6 +2469,10 @@ input[type="file"]::file-selector-button {
   padding: 48px 24px;
 }
 
+.setup nav .language-picker {
+  margin-top: 16px;
+}
+
 .setup-steps {
   display: grid;
   gap: 4px;
@@ -2699,6 +2728,11 @@ input[type="file"]::file-selector-button {
   .icon-button {
     width: 44px;
     min-height: 44px;
+  }
+
+  /* Settings, Appearance holds the same choice. */
+  .topbar .language-picker {
+    display: none;
   }
 
   .content {

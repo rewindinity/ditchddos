@@ -53,6 +53,7 @@ pub(crate) struct PageRequest {
     client_ip: IpAddr,
     version: Version,
     is_head: bool,
+    locale: &'static crate::i18n::Locale,
 }
 
 impl PageRequest {
@@ -63,6 +64,7 @@ impl PageRequest {
             client_ip: ctx.client_ip(),
             version: req.version(),
             is_head: req.method() == Method::HEAD,
+            locale: crate::challenge::page_locale(ctx, req.headers()),
         })
     }
 
@@ -176,12 +178,13 @@ impl ErrorPages {
             status: parts.status,
             ray_id,
             client_ip: request.client_ip,
+            locale: request.locale,
         };
         let html = match &domain.error_pages {
             ErrorPageConfig::EmptyBody => return empty_rejection(parts, request),
             _ if request.is_head => None,
             ErrorPageConfig::DefaultTemplate { show_client_ip } => {
-                Some(default_page(*show_client_ip).render(&values))
+                Some(default_page(*show_client_ip, values.locale).render(&values))
             }
             ErrorPageConfig::CustomHtml { templates } => {
                 Some(self.render_custom(templates, request, &values))
@@ -229,7 +232,7 @@ impl ErrorPages {
             .get(&values.status.as_u16())
             .and_then(|path| loaded.as_ref()?.templates.get(path))
             .map_or_else(
-                || default_page(false).render(values),
+                || default_page(false, values.locale).render(values),
                 |template| template.render(values),
             )
     }
@@ -384,6 +387,21 @@ mod tests {
     async fn body_text(resp: Response<RespBody>) -> String {
         let bytes = resp.into_body().collect().await.expect("body").to_bytes();
         String::from_utf8(bytes.to_vec()).expect("utf-8 body")
+    }
+
+    #[tokio::test]
+    async fn the_default_page_follows_the_page_language() {
+        let mut polish = (*config(ErrorPageConfig::default())).clone();
+        polish.page_language = "pl".to_string();
+        let polish = Arc::new(polish);
+        let request = page_request(&polish, Method::GET, Version::HTTP_11);
+
+        let html =
+            body_text(ErrorPages::default().apply(rejected(StatusCode::FORBIDDEN), &request)).await;
+
+        assert!(html.contains(r#"<html lang="pl">"#), "{html}");
+        assert!(html.contains("<h1>403 Dostęp zabroniony</h1>"));
+        assert!(html.contains("zablokowany przez WAF DitchDDoS"));
     }
 
     #[test]

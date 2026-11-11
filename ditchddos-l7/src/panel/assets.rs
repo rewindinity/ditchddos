@@ -24,6 +24,7 @@ pub(super) const FILES: &[(&str, &[u8])] = assets![
     "js/charts.js",
     "js/dom.js",
     "js/format.js",
+    "js/i18n.js",
     "js/main.js",
     "js/passkey.js",
     "js/presets.js",
@@ -68,33 +69,50 @@ fn content_type(path: &str) -> &'static str {
         Some("html") => "text/html; charset=utf-8",
         Some("css") => "text/css; charset=utf-8",
         Some("js") => "text/javascript; charset=utf-8",
+        Some("json") => "application/json; charset=utf-8",
         _ => "font/woff2",
+    }
+}
+
+fn asset(path: &str, bytes: &'static [u8]) -> Asset {
+    let mut etag = String::from("\"");
+    for byte in &digest(&SHA256, bytes).as_ref()[..12] {
+        let _ = write!(etag, "{byte:02x}");
+    }
+    etag.push('"');
+    Asset {
+        bytes,
+        content_type: content_type(path),
+        etag,
     }
 }
 
 static ASSETS: LazyLock<HashMap<&'static str, Asset>> = LazyLock::new(|| {
     FILES
         .iter()
-        .map(|(path, bytes)| {
-            let mut etag = String::from("\"");
-            for byte in &digest(&SHA256, bytes).as_ref()[..12] {
-                let _ = write!(etag, "{byte:02x}");
-            }
-            etag.push('"');
-            (
-                *path,
-                Asset {
-                    bytes,
-                    content_type: content_type(path),
-                    etag,
-                },
-            )
-        })
+        .map(|(path, bytes)| (*path, asset(path, bytes)))
         .collect()
 });
 
+static LOCALES: LazyLock<HashMap<String, Asset>> = LazyLock::new(|| {
+    let mut locales: HashMap<String, Asset> = crate::i18n::locales()
+        .iter()
+        .map(|locale| {
+            let path = format!("locales/{}.json", locale.code());
+            let served = asset(&path, locale.source().as_bytes());
+            (path, served)
+        })
+        .collect();
+    let index = "locales/index.json";
+    locales.insert(
+        index.to_owned(),
+        asset(index, crate::i18n::index_json().as_bytes()),
+    );
+    locales
+});
+
 pub(crate) fn find(path: &str) -> Option<&'static Asset> {
-    ASSETS.get(path)
+    ASSETS.get(path).or_else(|| LOCALES.get(path))
 }
 
 #[cfg(test)]
@@ -170,6 +188,10 @@ mod tests {
         assert_eq!(content_type("js/main.js"), "text/javascript; charset=utf-8");
         assert_eq!(content_type("css/panel.css"), "text/css; charset=utf-8");
         assert_eq!(content_type("vendor/boxicons.woff2"), "font/woff2");
+        assert_eq!(
+            content_type("locales/pl.json"),
+            "application/json; charset=utf-8"
+        );
     }
 
     #[test]
@@ -178,6 +200,9 @@ mod tests {
 
         assert_eq!(asset.etag.len(), 26);
         assert!(find("index.htm").is_none());
+        assert!(find("locales/index.json").is_some());
+        assert!(find("locales/pl.json").is_some());
+        assert!(find("locales/xx.json").is_none());
         assert!(find("../Cargo.toml").is_none());
     }
 }

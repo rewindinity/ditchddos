@@ -17,13 +17,34 @@ const MAX_HOST_BYTES: usize = 253;
 /// The channels stay on the panel node, like the panel password, so a cluster push never carries
 /// a webhook URL, token or SMTP password. `attack_detection` is shared, because every WAF node
 /// detects for itself.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct NotificationsConfig {
     pub discord: Vec<DiscordWebhookConfig>,
     pub ntfy: Vec<NtfyConfig>,
     pub email: Vec<EmailConfig>,
     pub attack_detection: AttackDetectionConfig,
+    /// Of every message, unless a channel names its own.
+    pub language: String,
+}
+
+impl Default for NotificationsConfig {
+    fn default() -> Self {
+        Self {
+            discord: Vec::new(),
+            ntfy: Vec::new(),
+            email: Vec::new(),
+            attack_detection: AttackDetectionConfig::default(),
+            language: crate::i18n::SOURCE.to_owned(),
+        }
+    }
+}
+
+impl NotificationsConfig {
+    #[must_use]
+    pub fn locale_of(&self, channel: Option<&str>) -> &'static crate::i18n::Locale {
+        crate::i18n::locale(channel.unwrap_or(&self.language))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -206,6 +227,9 @@ pub struct DiscordWebhookConfig {
         deserialize_with = "mentions_or_legacy_role"
     )]
     pub mentions: Vec<Mention>,
+    /// `None` follows `notifications.language`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
 }
 
 /// The URL is the webhook's only credential, and configurations end up in error messages.
@@ -217,6 +241,7 @@ impl fmt::Debug for DiscordWebhookConfig {
             .field("events", &self.events)
             .field("domains", &self.domains)
             .field("mentions", &self.mentions)
+            .field("language", &self.language)
             .finish()
     }
 }
@@ -273,6 +298,8 @@ pub struct NtfyConfig {
     pub events: Vec<NotificationEvent>,
     #[serde(default)]
     pub domains: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
 }
 
 impl fmt::Debug for NtfyConfig {
@@ -291,6 +318,7 @@ impl fmt::Debug for NtfyConfig {
             .field("tags", &self.tags)
             .field("events", &self.events)
             .field("domains", &self.domains)
+            .field("language", &self.language)
             .finish()
     }
 }
@@ -338,6 +366,8 @@ pub struct EmailConfig {
     pub events: Vec<NotificationEvent>,
     #[serde(default)]
     pub domains: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
 }
 
 impl fmt::Debug for EmailConfig {
@@ -353,6 +383,7 @@ impl fmt::Debug for EmailConfig {
             .field("to", &self.to)
             .field("events", &self.events)
             .field("domains", &self.domains)
+            .field("language", &self.language)
             .finish()
     }
 }
@@ -760,6 +791,31 @@ fn validate_email(email: &EmailConfig) -> Result<(), String> {
 }
 
 pub fn validate_notifications(config: &NotificationsConfig) -> Result<(), String> {
+    crate::i18n::check_code(&config.language, "notifications.language")?;
+    let channels = config
+        .discord
+        .iter()
+        .map(|hook| ("discord", &hook.name, &hook.language))
+        .chain(
+            config
+                .ntfy
+                .iter()
+                .map(|ntfy| ("ntfy", &ntfy.name, &ntfy.language)),
+        )
+        .chain(
+            config
+                .email
+                .iter()
+                .map(|email| ("email", &email.name, &email.language)),
+        );
+    for (kind, name, language) in channels {
+        if let Some(language) = language {
+            crate::i18n::check_code(
+                language,
+                &format!("notifications.{kind} `{}`: language", name.trim()),
+            )?;
+        }
+    }
     check_channels(
         "discord",
         config
@@ -873,6 +929,7 @@ mod tests {
             events: all_events(),
             domains: Vec::new(),
             mentions: Vec::new(),
+            language: None,
         }
     }
 
@@ -1139,6 +1196,27 @@ mod tests {
         assert_eq!(api.min_rps, 5000);
         assert_eq!(api.baseline_multiplier, Ratio::from_milli(4000));
         assert_eq!(detection.thresholds_for("other.example").min_rps, 200);
+    }
+
+    #[test]
+    fn languages_must_be_ones_with_a_file() {
+        let mut config = NotificationsConfig::default();
+        assert_eq!(config.language, "en");
+        config.language = "pl".to_string();
+        let mut hook = webhook(URL);
+        hook.language = Some("pl".to_string());
+        config.discord.push(hook);
+        assert!(validate_notifications(&config).is_ok());
+
+        config.discord[0].language = Some("xx".to_string());
+        let refused = validate_notifications(&config).expect_err("unknown language");
+        assert!(
+            refused.contains("notifications.discord `ops`: language"),
+            "{refused}"
+        );
+        config.discord[0].language = None;
+        config.language = "auto".to_string();
+        assert!(validate_notifications(&config).is_err());
     }
 
     #[test]

@@ -9,12 +9,14 @@ import {
   input,
   notice,
   numberInput,
+  pageLanguageOptions,
   section,
   select,
   toast,
   toggle,
 } from "../../ui.js";
 import { domainHref, loadDomain, missing } from "./common.js";
+import { t } from "../../i18n.js";
 
 const TYPES = CHALLENGE_TYPES;
 
@@ -23,7 +25,7 @@ export async function render(root, { domain: name }) {
   try {
     view = await loadDomain(name);
   } catch (err) {
-    root.append(notice("bad", "This domain could not be loaded", err.message));
+    root.append(notice("bad", t("This domain could not be loaded"), err.message));
     return null;
   }
   if (!view) {
@@ -34,7 +36,7 @@ export async function render(root, { domain: name }) {
   const body = el("div");
   const form = editor(async () => {
     view = await api.updateDomain(current, view.domain, view.revision);
-    toast("Changes saved");
+    toast(t("Changes saved"));
     // The controls hold the previous object, so a later edit would never reach this one.
     draw();
   });
@@ -49,58 +51,66 @@ export async function render(root, { domain: name }) {
     const turnstile = el(
       "div.section-body",
       { hidden: challenge.active_type !== "turnstile" },
-      field("Site key", input(challenge.turnstile_site_key, (value) => set("turnstile_site_key")(value || null))),
+      field(t("Site key"), input(challenge.turnstile_site_key, (value) => set("turnstile_site_key")(value || null))),
       field(
-        "Secret key",
+        t("Secret key"),
         input("", (value) => set("turnstile_secret_key")(value || null), {
           type: "password",
           autocomplete: "off",
-          placeholder: view.turnstile_secret_set ? "Saved. Leave empty to keep it." : "",
+          placeholder: view.turnstile_secret_set ? t("Saved. Leave empty to keep it.") : "",
         }),
       ),
     );
 
     clear(body).append(
       section(
-        "Challenge",
+        t("Challenge"),
         null,
-        field("Show visitors", select(challenge.active_type, TYPES, (value) => {
+        field(t("Show visitors"), select(challenge.active_type, TYPES, (value) => {
           turnstile.hidden = value !== "turnstile";
           set("active_type")(value);
         })),
-        toggle(challenge.pow_first_tier, set("pow_first_tier"), "Require proof of work before the Captcha"),
+        toggle(challenge.pow_first_tier, set("pow_first_tier"), t("Require proof of work before the Captcha")),
         turnstile,
       ),
       section(
-        "Difficulty",
-        "Each extra zero makes proof of work about 16 times slower.",
+        t("Difficulty"),
+        t("Each extra zero makes proof of work about 16 times slower."),
         el(
           "div.field-grid",
-          field("Proof-of-work zeros", numberInput(challenge.pow_difficulty_zeros, set("pow_difficulty_zeros"), { min: 1, max: 8 })),
-          field("Fastest allowed answer (ms)", numberInput(challenge.min_solve_time_ms, set("min_solve_time_ms"))),
+          field(t("Proof-of-work zeros"), numberInput(challenge.pow_difficulty_zeros, set("pow_difficulty_zeros"), { min: 1, max: 8 })),
+          field(t("Fastest allowed answer (ms)"), numberInput(challenge.min_solve_time_ms, set("min_solve_time_ms"))),
         ),
       ),
       section(
-        "Clearance",
-        "How long a solved challenge lets a visitor through.",
-        field("Cookie lifetime (seconds)", numberInput(challenge.clearance_cookie_ttl_secs, set("clearance_cookie_ttl_secs"))),
+        t("Clearance"),
+        t("How long a solved challenge lets a visitor through."),
+        field(t("Cookie lifetime (seconds)"), numberInput(challenge.clearance_cookie_ttl_secs, set("clearance_cookie_ttl_secs"))),
         toggle(
           challenge.clearance_strict_transport,
           set("clearance_strict_transport"),
-          "Solve again after moving to HTTP/3",
-          "Off keeps a solved challenge when a browser switches between HTTP/2 and HTTP/3 from the same address.",
+          t("Solve again after moving to HTTP/3"),
+          t("Off keeps a solved challenge when a browser switches between HTTP/2 and HTTP/3 from the same address."),
         ),
       ),
       section(
-        "Exemptions",
-        "Who never meets a challenge.",
-        el("p", "Addresses on the allow list skip every rule, challenges included. Verified uptime monitors are answered before any rule."),
-        el("p.hint", "While Under Attack mode is on, chosen paths and IP sets can also be exempted, which keeps API clients that cannot solve a challenge working."),
+        t("Page language"),
+        t("What this domain's challenge and error pages are written in."),
+        field(t("Language"), select(challenge.page_language ?? "", [["", t("As set under Settings")], ...pageLanguageOptions()], (value) => {
+          challenge.page_language = value || null;
+          form.touch();
+        })),
+      ),
+      section(
+        t("Exemptions"),
+        t("Who never meets a challenge."),
+        el("p", t("Addresses on the allow list skip every rule, challenges included. Verified uptime monitors are answered before any rule.")),
+        el("p.hint", t("While Under Attack mode is on, chosen paths and IP sets can also be exempted, which keeps API clients that cannot solve a challenge working.")),
         el(
           "div.row-actions",
-          el("a.button", { href: domainHref(current, "waf") }, "Edit the allow list"),
-          el("a.button", { href: domainHref(current, "settings") }, "Under Attack exemptions"),
-          el("a.button", { href: domainHref(current, "cache") }, "Uptime monitors"),
+          el("a.button", { href: domainHref(current, "waf") }, t("Edit the allow list")),
+          el("a.button", { href: domainHref(current, "settings") }, t("Under Attack exemptions")),
+          el("a.button", { href: domainHref(current, "cache") }, t("Uptime monitors")),
         ),
       ),
     );
@@ -115,8 +125,8 @@ export async function render(root, { domain: name }) {
 
   root.append(
     header(
-      "Captcha & PoW",
-      "What a visitor has to solve when a rule says Challenge, JS challenge or Captcha, and how long the answer lasts.",
+      t("Captcha & PoW"),
+      t("What a visitor has to solve when a rule says Challenge, JS challenge or Captcha, and how long the answer lasts."),
     ),
     body,
     form.bar,

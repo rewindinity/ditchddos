@@ -1,7 +1,7 @@
 import { api } from "../api.js";
 import { el } from "../dom.js";
 import { ago, bytes } from "../format.js";
-import { ACCENTS, THEMES, WIDTHS, choose, current } from "../theme.js";
+import { ACCENTS, THEMES, WIDTHS, choose, chooseLanguage, current } from "../theme.js";
 import { telemetrySection } from "./logs.js";
 import {
   button,
@@ -15,6 +15,7 @@ import {
   linesInput,
   notice,
   numberInput,
+  pageLanguageOptions,
   section,
   segmented,
   select,
@@ -23,6 +24,7 @@ import {
   toast,
   toggle,
 } from "../ui.js";
+import { language, LANGUAGES, t } from "../i18n.js";
 
 const MIB = 1024 * 1024;
 
@@ -60,25 +62,42 @@ function swatches(options, chosen, onPick, label, dot) {
 function appearanceSection() {
   const now = current();
   return section(
-    "Appearance",
-    "Saved with your account, so another browser looks the same after you sign in. The page width stays in this browser.",
-    field("Theme", swatches(THEMES, now.theme, (theme) => choose({ theme }), "Theme", (key) => el("span.swatch-dot", { class: `swatch-dot swatch-theme-${key}` }))),
-    field("Accent color", swatches(ACCENTS, now.accent, (accent) => choose({ accent }), "Accent color", (key) => el("span.swatch-dot", { "data-accent": key }))),
-    field("Page width", segmented(now.width, WIDTHS, (width) => choose({ width }), "Page width"), "Full width uses every pixel of a large monitor."),
+    t("Appearance"),
+    t("Saved with your account, so another browser looks the same after you sign in. The page width stays in this browser."),
+    field(t("Theme"), swatches(THEMES, now.theme, (theme) => choose({ theme }), t("Theme"), (key) => el("span.swatch-dot", { class: `swatch-dot swatch-theme-${key}` }))),
+    field(t("Accent color"), swatches(ACCENTS, now.accent, (accent) => choose({ accent }), t("Accent color"), (key) => el("span.swatch-dot", { "data-accent": key }))),
+    field(t("Page width"), segmented(now.width, WIDTHS, (width) => choose({ width }), t("Page width")), t("Full width uses every pixel of a large monitor.")),
+    field(t("Panel language"), select(language, LANGUAGES.map(({ code, name }) => [code, name]), (code) => {
+      chooseLanguage(code).catch((err) => toast(err.message, "bad"));
+    }), t("The page reloads in the new language.")),
   );
 }
-const PROXY_PROTOCOL = [["off", "Off"], ["v1", "v1"], ["v2", "v2"], ["any", "v1 or v2"]];
-const CLIENT_IP_HEADERS = [["x-forwarded-for", "X-Forwarded-For"], ["forwarded", "Forwarded"], ["none", "None"]];
+
+function pagesSection(pages, reload) {
+  const draft = { ...pages };
+  return section(
+    t("Visitor pages"),
+    t("The language of challenge and error pages for every domain. A domain can pick its own under Captcha & PoW."),
+    field(t("Language"), select(draft.language, pageLanguageOptions(), (value) => { draft.language = value; }), t("A browser language without a translation gets English.")),
+    saveButton(t("Save visitor pages"), async () => {
+      await api.savePages(draft);
+      toast(t("Visitor pages saved"));
+      await reload();
+    }),
+  );
+}
+const PROXY_PROTOCOL = [["off", t("Off")], ["v1", "v1"], ["v2", "v2"], ["any", t("v1 or v2")]];
+const CLIENT_IP_HEADERS = [["x-forwarded-for", "X-Forwarded-For"], ["forwarded", "Forwarded"], ["none", t("None")]];
 const RESTART_NAMES = {
-  "listeners.http_bind": "the HTTP listener address",
-  "listeners.https_bind": "the HTTPS listener address",
-  "listeners.panel_bind": "the panel address",
-  "ipv6.prefer": "preferring IPv6 on the listeners",
-  "panel.tls": "switching the panel between plaintext and TLS",
-  "cluster.api_bind": "the cluster API address",
-  "cluster.tls": "cluster TLS",
-  metrics: "the metrics listener",
-  logging: "the log format",
+  "listeners.http_bind": t("the HTTP listener address"),
+  "listeners.https_bind": t("the HTTPS listener address"),
+  "listeners.panel_bind": t("the panel address"),
+  "ipv6.prefer": t("preferring IPv6 on the listeners"),
+  "panel.tls": t("switching the panel between plaintext and TLS"),
+  "cluster.api_bind": t("the cluster API address"),
+  "cluster.tls": t("cluster TLS"),
+  metrics: t("the metrics listener"),
+  logging: t("the log format"),
 };
 
 const optionalText = (value) => (value.trim() === "" ? null : value.trim());
@@ -88,9 +107,9 @@ function saveButton(label, action) {
 }
 
 function nodeState(status) {
-  if (!status) return statusDot("idle", "Not synced yet");
-  if (status.error) return statusDot("bad", "Not syncing");
-  return status.in_sync ? statusDot("good", "In sync") : statusDot("warn", "Out of sync");
+  if (!status) return statusDot("idle", t("Not synced yet"));
+  if (status.error) return statusDot("bad", t("Not syncing"));
+  return status.in_sync ? statusDot("good", t("In sync")) : statusDot("warn", t("Out of sync"));
 }
 
 function clusterSection(settings, reload) {
@@ -107,20 +126,20 @@ function clusterSection(settings, reload) {
     const statuses = new Map(cluster.statuses.map((status) => [status.url, status]));
     workers.replaceChildren(
       draft.worker_nodes.length === 0
-        ? empty("No workers", "This node serves alone. Add the cluster API address of each worker.")
+        ? empty(t("No workers"), t("This node serves alone. Add the cluster API address of each worker."))
         : table(
             [
-              { title: "Worker", mono: true, cell: (url) => url },
-              { title: "Node", cell: (url) => statuses.get(url)?.node_id ?? "" },
-              { title: "State", cell: (url) => nodeState(statuses.get(url)) },
-              { title: "Last in sync", cell: (url) => ago(statuses.get(url)?.last_success_unix_secs) },
-              { title: "Details", cell: (url) => statuses.get(url)?.error ?? "" },
+              { title: t("Worker"), mono: true, cell: (url) => url },
+              { title: t("Node"), cell: (url) => statuses.get(url)?.node_id ?? "" },
+              { title: t("State"), cell: (url) => nodeState(statuses.get(url)) },
+              { title: t("Last in sync"), cell: (url) => ago(statuses.get(url)?.last_success_unix_secs) },
+              { title: t("Details"), cell: (url) => statuses.get(url)?.error ?? "" },
               {
                 title: "",
                 cell: (url) => button("", async () => {
                   draft.worker_nodes = draft.worker_nodes.filter((other) => other !== url);
                   drawWorkers();
-                }, { name: "bx-x", title: `Remove ${url}`, kind: "quiet" }),
+                }, { name: "bx-x", title: t("Remove {url}", { url }), kind: "quiet" }),
               },
             ],
             draft.worker_nodes,
@@ -132,34 +151,34 @@ function clusterSection(settings, reload) {
   const newWorker = input("", (value) => { adding = value; }, {
     class: "input mono",
     placeholder: "https://10.0.0.2:9443",
-    "aria-label": "Worker address",
+    "aria-label": t("Worker address"),
   });
   const tlsPath = (key, label) =>
     field(label, input(draft.tls[key] ?? "", (value) => { draft.tls[key] = optionalText(value); }, { class: "input mono" }));
 
   const rotate = async () => {
     const sure = await confirmDialog({
-      title: "Rotate the cluster API key?",
-      body: "A new key goes to every worker first. If any worker refuses it, the others get the old key back and nothing changes.",
-      action: "Rotate key",
+      title: t("Rotate the cluster API key?"),
+      body: t("A new key goes to every worker first. If any worker refuses it, the others get the old key back and nothing changes."),
+      action: t("Rotate key"),
       danger: false,
     });
     if (!sure) return;
     const result = await api.rotateApiKey();
     const failed = result.nodes.filter((node) => node.error);
-    if (result.switched) toast("Every node now uses the new API key");
-    else toast(`The key was not rotated: ${failed.map((node) => `${node.node} (${node.error})`).join(", ")}`, "bad");
+    if (result.switched) toast(t("Every node now uses the new API key"));
+    else toast(t("The key was not rotated: {nodes}", { nodes: failed.map((node) => `${node.node} (${node.error})`).join(", ") }), "bad");
     await reload();
   };
 
   return section(
-    "Node and cluster",
-    `This node is ${settings.node_id}, running ${String(settings.mode).toLowerCase().replace("_", "-")}. The panel pushes the configuration to every worker.`,
+    t("Node and cluster"),
+    t("This node is {node_id}, running {mode}. The panel pushes the configuration to every worker.", { node_id: settings.node_id, mode: String(settings.mode).toLowerCase().replace("_", "-") }),
     workers,
     el(
       "div.table-tools",
       newWorker,
-      button("Add worker", async () => {
+      button(t("Add worker"), async () => {
         const url = adding.trim();
         if (!url) return;
         if (!draft.worker_nodes.includes(url)) draft.worker_nodes.push(url);
@@ -170,20 +189,20 @@ function clusterSection(settings, reload) {
     ),
     el(
       "div.field-grid",
-      field("Cluster API address", input(draft.api_bind, (value) => { draft.api_bind = value; }, { class: "input mono" }), "Where a worker listens for its panel."),
-      field("Sync every (seconds)", numberInput(draft.sync_interval_secs, (value) => { draft.sync_interval_secs = value; }, { min: 1 })),
+      field(t("Cluster API address"), input(draft.api_bind, (value) => { draft.api_bind = value; }, { class: "input mono" }), t("Where a worker listens for its panel.")),
+      field(t("Sync every (seconds)"), numberInput(draft.sync_interval_secs, (value) => { draft.sync_interval_secs = value; }, { min: 1 })),
     ),
-    el("h3.subhead", "Mutual TLS"),
-    el("div.field-grid", tlsPath("cert_path", "Certificate"), tlsPath("key_path", "Private key"), tlsPath("ca_path", "CA that signs the other side")),
-    saveButton("Save cluster settings", async () => {
+    el("h3.subhead", t("Mutual TLS")),
+    el("div.field-grid", tlsPath("cert_path", t("Certificate")), tlsPath("key_path", t("Private key")), tlsPath("ca_path", t("CA that signs the other side"))),
+    saveButton(t("Save cluster settings"), async () => {
       const tls = Object.values(draft.tls).some(Boolean) ? draft.tls : null;
       await api.updateNodeSection("cluster", { ...draft, tls });
-      toast("Cluster settings saved");
+      toast(t("Cluster settings saved"));
       await reload();
     }),
-    el("h3.subhead", "API key"),
-    el("p.hint", cluster.api_key_set ? "A key is set. It never leaves the nodes." : "No key is set, so workers cannot be managed."),
-    button(cluster.api_key_set ? "Rotate the API key" : "Generate an API key", rotate, { name: "bx-key" }),
+    el("h3.subhead", t("API key")),
+    el("p.hint", cluster.api_key_set ? t("A key is set. It never leaves the nodes.") : t("No key is set, so workers cannot be managed.")),
+    button(cluster.api_key_set ? t("Rotate the API key") : t("Generate an API key"), rotate, { name: "bx-key" }),
   );
 }
 
@@ -192,58 +211,58 @@ function listenersSection(settings, reload) {
   const number = (object, key, label, hint, props) =>
     field(label, numberInput(object[key], (value) => { object[key] = value; }, props), hint);
   return section(
-    "Listeners",
-    "Addresses and limits of the HTTP, HTTPS and HTTP/3 listeners.",
+    t("Listeners"),
+    t("Addresses and limits of the HTTP, HTTPS and HTTP/3 listeners."),
     el(
       "div.field-grid",
-      field("HTTP address", input(draft.http_bind, (value) => { draft.http_bind = value; }, { class: "input mono" })),
-      field("HTTPS and HTTP/3 address", input(draft.https_bind, (value) => { draft.https_bind = value; }, { class: "input mono" })),
+      field(t("HTTP address"), input(draft.http_bind, (value) => { draft.http_bind = value; }, { class: "input mono" })),
+      field(t("HTTPS and HTTP/3 address"), input(draft.https_bind, (value) => { draft.https_bind = value; }, { class: "input mono" })),
     ),
-    el("h3.subhead", "Connections"),
+    el("h3.subhead", t("Connections")),
     el(
       "div.field-grid",
-      field("Open connections in all", input(draft.max_connections ?? "", (value) => {
+      field(t("Open connections in all"), input(draft.max_connections ?? "", (value) => {
         draft.max_connections = value.trim() === "" ? null : Number(value);
-      }, { type: "number", min: 1, placeholder: "From the open file limit" })),
-      number(draft, "max_connections_per_ip", `Per address or IPv6 /${settings.ipv6.client_prefix}`, "0 is unlimited. Trusted proxies are exempt."),
-      number(draft.connection_flood_ban, "factor", "Ban after refusals of", "Times the per-address limit within 10 seconds. 0 is off."),
-      number(draft.connection_flood_ban, "ban_secs", "Flood ban length (seconds)"),
+      }, { type: "number", min: 1, placeholder: t("From the open file limit") })),
+      number(draft, "max_connections_per_ip", t("Per address or IPv6 /{client_prefix}", { client_prefix: settings.ipv6.client_prefix }), t("0 is unlimited. Trusted proxies are exempt.")),
+      number(draft.connection_flood_ban, "factor", t("Ban after refusals of"), t("Times the per-address limit within 10 seconds. 0 is off.")),
+      number(draft.connection_flood_ban, "ban_secs", t("Flood ban length (seconds)")),
     ),
     el("h3.subhead", "HTTP/1.1"),
     el(
       "div.field-grid",
-      number(draft.http1, "header_read_timeout_secs", "Request head timeout (s)"),
-      number(draft.http1, "keep_alive_timeout_secs", "Keep-alive timeout (s)"),
-      number(draft.http1, "max_requests_per_connection", "Requests per connection"),
+      number(draft.http1, "header_read_timeout_secs", t("Request head timeout (s)")),
+      number(draft.http1, "keep_alive_timeout_secs", t("Keep-alive timeout (s)")),
+      number(draft.http1, "max_requests_per_connection", t("Requests per connection")),
     ),
     el("h3.subhead", "HTTP/2"),
     el(
       "div.field-grid",
-      number(draft.http2, "max_concurrent_streams", "Concurrent streams"),
-      number(draft.http2, "idle_timeout_secs", "Idle timeout (s)"),
-      number(draft.http2, "max_pending_accept_reset_streams", "Rapid resets allowed"),
-      number(draft.http2, "max_resets_per_sec", "Resets per second"),
-      number(draft.http2, "max_settings_per_sec", "SETTINGS per second"),
-      number(draft.http2, "max_pings_per_sec", "PINGs per second"),
+      number(draft.http2, "max_concurrent_streams", t("Concurrent streams")),
+      number(draft.http2, "idle_timeout_secs", t("Idle timeout (s)")),
+      number(draft.http2, "max_pending_accept_reset_streams", t("Rapid resets allowed")),
+      number(draft.http2, "max_resets_per_sec", t("Resets per second")),
+      number(draft.http2, "max_settings_per_sec", t("SETTINGS per second")),
+      number(draft.http2, "max_pings_per_sec", t("PINGs per second")),
     ),
     el("h3.subhead", "HTTP/3"),
     el(
       "div.field-grid",
-      number(draft.quic, "max_concurrent_bidi_streams", "Concurrent streams"),
-      number(draft.quic, "idle_timeout_secs", "Idle timeout (s)"),
-      number(draft.quic, "retry_above_handshakes", "Retry above handshakes", "Unvalidated clients must answer a Retry beyond this. 0 is off."),
+      number(draft.quic, "max_concurrent_bidi_streams", t("Concurrent streams")),
+      number(draft.quic, "idle_timeout_secs", t("Idle timeout (s)")),
+      number(draft.quic, "retry_above_handshakes", t("Retry above handshakes"), t("Unvalidated clients must answer a Retry beyond this. 0 is off.")),
     ),
-    el("h3.subhead", "Behind a proxy or load balancer"),
-    field("Trusted proxies", linesInput(draft.trusted_proxies, (values) => { draft.trusted_proxies = values; }, { class: "input mono", rows: 3 }), "Subnets, or names of sets under IP sets, Trusted proxies. Only these may name the client."),
+    el("h3.subhead", t("Behind a proxy or load balancer")),
+    field(t("Trusted proxies"), linesInput(draft.trusted_proxies, (values) => { draft.trusted_proxies = values; }, { class: "input mono", rows: 3 }), t("Subnets, or names of sets under IP sets, Trusted proxies. Only these may name the client.")),
     el(
       "div.field-grid",
-      field("Client address header", select(draft.client_ip_header, CLIENT_IP_HEADERS, (value) => { draft.client_ip_header = value; })),
-      field("PROXY protocol on HTTP", select(draft.proxy_protocol.http, PROXY_PROTOCOL, (value) => { draft.proxy_protocol.http = value; })),
-      field("PROXY protocol on HTTPS", select(draft.proxy_protocol.https, PROXY_PROTOCOL, (value) => { draft.proxy_protocol.https = value; })),
+      field(t("Client address header"), select(draft.client_ip_header, CLIENT_IP_HEADERS, (value) => { draft.client_ip_header = value; })),
+      field(t("PROXY protocol on HTTP"), select(draft.proxy_protocol.http, PROXY_PROTOCOL, (value) => { draft.proxy_protocol.http = value; })),
+      field(t("PROXY protocol on HTTPS"), select(draft.proxy_protocol.https, PROXY_PROTOCOL, (value) => { draft.proxy_protocol.https = value; })),
     ),
-    saveButton("Save listener settings", async () => {
+    saveButton(t("Save listener settings"), async () => {
       await api.updateNodeSection("listeners", draft);
-      toast("Listener settings saved");
+      toast(t("Listener settings saved"));
       await reload();
     }),
   );
@@ -252,18 +271,18 @@ function listenersSection(settings, reload) {
 function ipv6Section(settings, reload) {
   const draft = { ...settings.ipv6 };
   return section(
-    "IPv6",
-    "A subscriber is usually given a whole IPv6 prefix and may rotate through it, so DitchDDoS counts that prefix as one client.",
+    t("IPv6"),
+    t("A subscriber is usually given a whole IPv6 prefix and may rotate through it, so DitchDDoS counts that prefix as one client."),
     el(
       "div.field-grid",
-      field("One client is an IPv6 /", numberInput(draft.client_prefix, (value) => { draft.client_prefix = value; }, { min: 32, max: 128 }),
-        "Rate limits, connection caps, path scanner counts and automatic bans cover this prefix. 64 suits most networks; 128 keeps every address apart. Applies to every node. A ban never widens over this node, a cluster node or a trusted proxy."),
+      field(t("One client is an IPv6 /"), numberInput(draft.client_prefix, (value) => { draft.client_prefix = value; }, { min: 32, max: 128 }),
+        t("Rate limits, connection caps, path scanner counts and automatic bans cover this prefix. 64 suits most networks; 128 keeps every address apart. Applies to every node. A ban never widens over this node, a cluster node or a trusted proxy.")),
     ),
-    toggle(draft.prefer, (value) => { draft.prefer = value; }, "Prefer IPv6 on this node",
-      "Listeners on 0.0.0.0 also take IPv6 on one dual-stack socket (after a restart), and backends, feeds and notifications are dialled over IPv6 first, falling back to IPv4 within a quarter second. Listeners on [::] always take both."),
-    saveButton("Save IPv6 settings", async () => {
+    toggle(draft.prefer, (value) => { draft.prefer = value; }, t("Prefer IPv6 on this node"),
+      t("Listeners on 0.0.0.0 also take IPv6 on one dual-stack socket (after a restart), and backends, feeds and notifications are dialled over IPv6 first, falling back to IPv4 within a quarter second. Listeners on [::] always take both.")),
+    saveButton(t("Save IPv6 settings"), async () => {
       await api.updateNodeSection("ipv6", draft);
-      toast("IPv6 settings saved");
+      toast(t("IPv6 settings saved"));
       await reload();
     }),
   );
@@ -277,31 +296,31 @@ function panelSection(settings, reload) {
   const drawExtra = () => {
     extra.replaceChildren(
       ...(tls.mode === "acme"
-        ? [field("Panel domain", input(tls.domain, (value) => { tls.domain = value.trim(); }, { placeholder: "panel.example.com" }), "Not one of the protected domains.")]
+        ? [field(t("Panel domain"), input(tls.domain, (value) => { tls.domain = value.trim(); }, { placeholder: "panel.example.com" }), t("Not one of the protected domains."))]
         : tls.mode === "custom"
           ? [
-              field("Certificate", input(tls.cert_path, (value) => { tls.cert_path = value.trim(); }, { class: "input mono" })),
-              field("Private key", input(tls.key_path, (value) => { tls.key_path = value.trim(); }, { class: "input mono" })),
+              field(t("Certificate"), input(tls.cert_path, (value) => { tls.cert_path = value.trim(); }, { class: "input mono" })),
+              field(t("Private key"), input(tls.key_path, (value) => { tls.key_path = value.trim(); }, { class: "input mono" })),
             ]
           : []),
     );
   };
   drawExtra();
   return section(
-    "Panel",
-    "Where this panel listens and how it is encrypted.",
+    t("Panel"),
+    t("Where this panel listens and how it is encrypted."),
     el(
       "div.field-grid",
-      field("Panel address", input(draft.panel_bind, (value) => { draft.panel_bind = value; }, { class: "input mono" })),
-      field("Reached at", input(draft.host ?? "", (value) => { draft.host = value; }, { placeholder: "panel.example.com or 203.0.113.7" }), "Named by the self-signed certificate."),
-      field("Sessions last (seconds)", numberInput(draft.session_ttl_secs, (value) => { draft.session_ttl_secs = value; }, { min: 60 })),
+      field(t("Panel address"), input(draft.panel_bind, (value) => { draft.panel_bind = value; }, { class: "input mono" })),
+      field(t("Reached at"), input(draft.host ?? "", (value) => { draft.host = value; }, { placeholder: t("panel.example.com or 203.0.113.7") }), t("Named by the self-signed certificate.")),
+      field(t("Sessions last (seconds)"), numberInput(draft.session_ttl_secs, (value) => { draft.session_ttl_secs = value; }, { min: 60 })),
     ),
-    field("TLS", segmented(mode, [["auto", "Automatic"], ["self_signed", "Self-signed"], ["acme", "Let's Encrypt"], ["custom", "Custom"]], (value) => {
+    field("TLS", segmented(mode, [["auto", t("Automatic")], ["self_signed", t("Self-signed")], ["acme", t("Let's Encrypt")], ["custom", t("Custom")]], (value) => {
       tls.mode = value;
       drawExtra();
-    }, "Panel TLS"), "Automatic is plaintext on loopback and self-signed anywhere else."),
+    }, t("Panel TLS")), t("Automatic is plaintext on loopback and self-signed anywhere else.")),
     extra,
-    saveButton("Save panel settings", async () => {
+    saveButton(t("Save panel settings"), async () => {
       const chosen = {
         auto: null,
         self_signed: { mode: "self_signed" },
@@ -309,7 +328,7 @@ function panelSection(settings, reload) {
         custom: { mode: "custom", cert_path: tls.cert_path, key_path: tls.key_path },
       }[tls.mode];
       await api.updateNodeSection("panel", { ...draft, host: draft.host || null, tls: chosen });
-      toast("Panel settings saved");
+      toast(t("Panel settings saved"));
       await reload();
     }),
   );
@@ -318,18 +337,18 @@ function panelSection(settings, reload) {
 function acmeSection(settings, reload) {
   const draft = { ...settings.acme };
   return section(
-    "Let's Encrypt",
-    "Shared by every domain that takes its certificate from ACME. A domain can override renewal under Certificates.",
+    t("Let's Encrypt"),
+    t("Shared by every domain that takes its certificate from ACME. A domain can override renewal under Certificates."),
     el(
       "div.field-grid",
-      field("Contact email", input(draft.contact_email ?? "", (value) => { draft.contact_email = optionalText(value); }, { type: "email" })),
-      field("Renew this many days before expiry", numberInput(draft.renew_before_days, (value) => { draft.renew_before_days = value; }, { min: 1, max: 365 }), "Capped at half a certificate's lifetime. A window the CA suggests comes first."),
+      field(t("Contact email"), input(draft.contact_email ?? "", (value) => { draft.contact_email = optionalText(value); }, { type: "email" })),
+      field(t("Renew this many days before expiry"), numberInput(draft.renew_before_days, (value) => { draft.renew_before_days = value; }, { min: 1, max: 365 }), t("Capped at half a certificate's lifetime. A window the CA suggests comes first.")),
     ),
-    toggle(draft.auto_renew, (value) => { draft.auto_renew = value; }, "Renew automatically"),
-    toggle(draft.staging, (value) => { draft.staging = value; }, "Use the staging CA", "For testing. Browsers do not trust its certificates."),
-    saveButton("Save ACME settings", async () => {
+    toggle(draft.auto_renew, (value) => { draft.auto_renew = value; }, t("Renew automatically")),
+    toggle(draft.staging, (value) => { draft.staging = value; }, t("Use the staging CA"), t("For testing. Browsers do not trust its certificates.")),
+    saveButton(t("Save ACME settings"), async () => {
       await api.updateNodeSection("acme", draft);
-      toast("ACME settings saved");
+      toast(t("ACME settings saved"));
       await reload();
     }),
   );
@@ -340,22 +359,22 @@ function cacheSection(settings, reload) {
   const thresholds = [...new Set(cache.domains.map((domain) => domain.gzip_min_bytes))];
   const draft = { global_cache_max_bytes: cache.global_cache_max_bytes, gzip_min_bytes: null };
   return section(
-    "Cache and compression",
-    "The memory cache is shared by every domain on a node.",
+    t("Cache and compression"),
+    t("The memory cache is shared by every domain on a node."),
     el(
       "div.field-grid",
-      field("Cache size (MiB)", numberInput(Math.round(cache.global_cache_max_bytes / MIB), (value) => { draft.global_cache_max_bytes = value * MIB; })),
-      field("Compress responses over (bytes), for every domain", input(thresholds.length === 1 ? String(thresholds[0]) : "", (value) => {
+      field(t("Cache size (MiB)"), numberInput(Math.round(cache.global_cache_max_bytes / MIB), (value) => { draft.global_cache_max_bytes = value * MIB; })),
+      field(t("Compress responses over (bytes), for every domain"), input(thresholds.length === 1 ? String(thresholds[0]) : "", (value) => {
         draft.gzip_min_bytes = value.trim() === "" ? null : Number(value);
       }, {
         type: "number",
         min: 0,
-        placeholder: thresholds.length > 1 ? "Differs by domain; leave empty to keep" : "",
-      }), thresholds.length > 1 ? `Now ${thresholds.map((value) => bytes(value)).join(", ")}.` : "Each domain can still change its own under Cache & uptime."),
+        placeholder: thresholds.length > 1 ? t("Differs by domain; leave empty to keep") : "",
+      }), thresholds.length > 1 ? t("Now {sizes}.", { sizes: thresholds.map((value) => bytes(value)).join(", ") }) : t("Each domain can still change its own under Cache & uptime.")),
     ),
-    saveButton("Save cache settings", async () => {
+    saveButton(t("Save cache settings"), async () => {
       await api.updateNodeSection("cache", draft);
-      toast("Cache settings saved");
+      toast(t("Cache settings saved"));
       await reload();
     }),
   );
@@ -372,31 +391,31 @@ function threatsSection(settings, reload) {
     type: "password",
     autocomplete: "off",
     class: "input mono",
-    placeholder: isSet ? "Saved. Leave empty to keep it." : "API key",
+    placeholder: isSet ? t("Saved. Leave empty to keep it.") : t("API key"),
   }));
-  const removeKey = (label, name, isSet) => isSet && button(`Remove the ${label} key`, async () => {
+  const removeKey = (label, name, isSet) => isSet && button(t("Remove the {label} key", { label }), async () => {
     await api.saveThreatSettings({ ...draft, report_enabled: false, [name]: "" });
-    toast(`${label} key removed`);
+    toast(t("{label} key removed", { label }));
     await reload();
   }, { kind: "quiet" });
   return section(
-    "Threat reporting",
-    "Reports addresses the threat database caught to AbuseIPDB and SniffCat. Keys apply to every node, and each node reports what it banned.",
-    toggle(draft.report_enabled, (value) => { draft.report_enabled = value; }, "Report offending addresses"),
+    t("Threat reporting"),
+    t("Reports addresses the threat database caught to AbuseIPDB and SniffCat. Keys apply to every node, and each node reports what it banned."),
+    toggle(draft.report_enabled, (value) => { draft.report_enabled = value; }, t("Report offending addresses")),
     el(
       "div.field-grid",
-      field("Violations before a report", numberInput(draft.report_threshold, (value) => { draft.report_threshold = value; }, { min: 1 }), "Counted per address, from WAF blocks, rate limits and floods."),
-      field("Hours between reports of one address", numberInput(draft.report_cooldown_secs / 3600, (value) => { draft.report_cooldown_secs = Math.round(value * 3600); }, { min: 0.5, step: 0.5 }), "Both services refuse a repeat within 20 minutes."),
-      keyField("AbuseIPDB API key", "abuseipdb_api_key", settings.abuseipdb_key_set),
-      keyField("SniffCat API key", "sniffcat_api_key", settings.sniffcat_key_set),
+      field(t("Violations before a report"), numberInput(draft.report_threshold, (value) => { draft.report_threshold = value; }, { min: 1 }), t("Counted per address, from WAF blocks, rate limits and floods.")),
+      field(t("Hours between reports of one address"), numberInput(draft.report_cooldown_secs / 3600, (value) => { draft.report_cooldown_secs = Math.round(value * 3600); }, { min: 0.5, step: 0.5 }), t("Both services refuse a repeat within 20 minutes.")),
+      keyField(t("AbuseIPDB API key"), "abuseipdb_api_key", settings.abuseipdb_key_set),
+      keyField(t("SniffCat API key"), "sniffcat_api_key", settings.sniffcat_key_set),
     ),
     removeKey("AbuseIPDB", "abuseipdb_api_key", settings.abuseipdb_key_set),
     removeKey("SniffCat", "sniffcat_api_key", settings.sniffcat_key_set),
-    saveButton("Save threat reporting", async () => {
+    saveButton(t("Save threat reporting"), async () => {
       const body = { ...draft };
       for (const [name, value] of Object.entries(keys)) if (value) body[name] = value;
       await api.saveThreatSettings(body);
-      toast("Threat reporting saved");
+      toast(t("Threat reporting saved"));
       await reload();
     }),
   );
@@ -405,31 +424,31 @@ function threatsSection(settings, reload) {
 function scanSection(settings, reload) {
   const draft = { ...settings };
   return section(
-    "Path scanner protection",
-    "Bans a client that collects many 404 answers from one domain, which is how a directory scanner behaves. The ban is enforced by XDP where it is active, and the address enters the threat database. A domain can use its own numbers under WAF rules.",
-    toggle(draft.enabled, (value) => { draft.enabled = value; }, "Ban path scanners"),
+    t("Path scanner protection"),
+    t("Bans a client that collects many 404 answers from one domain, which is how a directory scanner behaves. The ban is enforced by XDP where it is active, and the address enters the threat database. A domain can use its own numbers under WAF rules."),
+    toggle(draft.enabled, (value) => { draft.enabled = value; }, t("Ban path scanners")),
     el(
       "div.field-grid",
-      field("404 answers before a ban", numberInput(draft.threshold, (value) => { draft.threshold = value; }, { min: 1 })),
-      field("Within this many seconds", numberInput(draft.window_secs, (value) => { draft.window_secs = value; }, { min: 1 })),
-      field("Ban for this many seconds", numberInput(draft.ban_secs, (value) => { draft.ban_secs = value; }, { min: 1 }), "3600 is one hour."),
+      field(t("404 answers before a ban"), numberInput(draft.threshold, (value) => { draft.threshold = value; }, { min: 1 })),
+      field(t("Within this many seconds"), numberInput(draft.window_secs, (value) => { draft.window_secs = value; }, { min: 1 })),
+      field(t("Ban for this many seconds"), numberInput(draft.ban_secs, (value) => { draft.ban_secs = value; }, { min: 1 }), t("3600 is one hour.")),
     ),
-    saveButton("Save scanner protection", async () => {
+    saveButton(t("Save scanner protection"), async () => {
       await api.saveScanProtection(draft);
-      toast("Scanner protection saved");
+      toast(t("Scanner protection saved"));
       await reload();
     }),
   );
 }
 
 const QUERIES = [
-  ["Requests per second by action", 'sum by (action) (rate(ditchddos_requests_total[1m]))'],
-  ["Share of requests stopped", 'sum(rate(ditchddos_requests_total{action!="pass"}[5m])) / sum(rate(ditchddos_requests_total[5m]))'],
-  ["Challenges per second", 'sum by (domain) (rate(ditchddos_requests_total{action="challenge"}[1m]))'],
-  ["Top rules that stopped requests", 'topk(10, sum by (rule) (rate(ditchddos_requests_total{action!="pass"}[5m])))'],
-  ["XDP drops per second by preset", "sum by (preset) (rate(ditchddos_xdp_dropped_packets_total[1m]))"],
-  ["Response time, 95th percentile", "histogram_quantile(0.95, sum by (le, domain) (rate(ditchddos_request_duration_seconds_bucket[5m])))"],
-  ["Days until a certificate expires", "(ditchddos_certificate_expiry_timestamp_seconds - time()) / 86400"],
+  [t("Requests per second by action"), "sum by (action) (rate(ditchddos_requests_total[1m]))"],
+  [t("Share of requests stopped"), 'sum(rate(ditchddos_requests_total{action!="pass"}[5m])) / sum(rate(ditchddos_requests_total[5m]))'],
+  [t("Challenges per second"), "sum by (domain) (rate(ditchddos_requests_total{action=\"challenge\"}[1m]))"],
+  [t("Top rules that stopped requests"), "topk(10, sum by (rule) (rate(ditchddos_requests_total{action!=\"pass\"}[5m])))"],
+  [t("XDP drops per second by preset"), "sum by (preset) (rate(ditchddos_xdp_dropped_packets_total[1m]))"],
+  [t("Response time, 95th percentile"), "histogram_quantile(0.95, sum by (le, domain) (rate(ditchddos_request_duration_seconds_bucket[5m])))"],
+  [t("Days until a certificate expires"), "(ditchddos_certificate_expiry_timestamp_seconds - time()) / 86400"],
 ];
 
 function codeBlock(title, text) {
@@ -439,7 +458,7 @@ function codeBlock(title, text) {
 function scrapeConfig(guide) {
   const port = guide.bind.split(":").pop();
   const host = guide.bind.replace(/:\d+$/, "");
-  const self = ["0.0.0.0", "[::]"].includes(host) ? `<this node>:${port}` : guide.bind;
+  const self = ["0.0.0.0", "[::]"].includes(host) ? t("<this node>:{port}", { port }) : guide.bind;
   const workers = guide.workers.map((url) => {
     try {
       return `${new URL(url).hostname}:${port}`;
@@ -464,49 +483,49 @@ async function metricsGuide() {
   const guide = await api.metricsGuide();
   const groups = [...new Set(guide.families.map((family) => family.group))];
   const dialog = infoDialog(
-    "Prometheus and Grafana",
+    t("Prometheus and Grafana"),
     guide.enabled
       ? ""
-      : notice("warn", "Metrics are off on this node", "Turn on Serve Prometheus metrics below first."),
+      : notice("warn", t("Metrics are off on this node"), t("Turn on Serve Prometheus metrics below first.")),
     el(
       "ol.guide-steps",
-      el("li", `Each node serves its own metrics at ${guide.tls ? "https" : "http"}://${guide.bind}/metrics. Prometheus scrapes every node; the panel does not gather them.`),
+      el("li", t("Each node serves its own metrics at {scheme}://{bind}/metrics. Prometheus scrapes every node; the panel does not gather them.", { scheme: guide.tls ? "https" : "http", bind: guide.bind })),
       el("li", guide.tls
-        ? "TLS is on: give Prometheus the CA that signed each node's metrics certificate."
-        : "Outside loopback the endpoint needs TLS, so set a certificate below before scraping over the network."),
+        ? t("TLS is on: give Prometheus the CA that signed each node's metrics certificate.")
+        : t("Outside loopback the endpoint needs TLS, so set a certificate below before scraping over the network.")),
       el("li", guide.token_set
-        ? "A bearer token is set: put it alone in the credentials file, readable only by Prometheus."
-        : "No bearer token is set, so anyone who reaches the port reads the metrics. Set one of 16 or more characters below."),
-      el("li", "In Grafana, add a Prometheus data source pointing at your Prometheus (Connections, Data sources), then build panels from the queries below. A dashboard variable from label_values(ditchddos_requests_total, domain) switches between domains."),
+        ? t("A bearer token is set: put it alone in the credentials file, readable only by Prometheus.")
+        : t("No bearer token is set, so anyone who reaches the port reads the metrics. Set one of 16 or more characters below.")),
+      el("li", t("In Grafana, add a Prometheus data source pointing at your Prometheus (Connections, Data sources), then build panels from the queries below. A dashboard variable from label_values(ditchddos_requests_total, domain) switches between domains.")),
     ),
     codeBlock("prometheus.yml", scrapeConfig(guide)),
-    codeBlock("Check the endpoint from the node", `curl -s${guide.tls ? "k" : ""}${guide.token_set ? ' -H "Authorization: Bearer $TOKEN"' : ""} ${guide.tls ? "https" : "http"}://${guide.bind.replace(/^0\.0\.0\.0|^\[::\]/, "127.0.0.1")}/metrics | head`),
-    el("h3.subhead", "Queries for Grafana"),
+    codeBlock(t("Check the endpoint from the node"), `curl -s${guide.tls ? "k" : ""}${guide.token_set ? ' -H "Authorization: Bearer $TOKEN"' : ""} ${guide.tls ? "https" : "http"}://${guide.bind.replace(/^0\.0\.0\.0|^\[::\]/, "127.0.0.1")}/metrics | head`),
+    el("h3.subhead", t("Queries for Grafana")),
     table(
       [
-        { title: "Panel", cell: ([label]) => label },
-        { title: "PromQL", cell: ([, query]) => el("div.table-tools", el("code", query), copyButton(query, "")) },
+        { title: t("Panel"), cell: ([label]) => label },
+        { title: t("PromQL"), cell: ([, query]) => el("div.table-tools", el("code", query), copyButton(query, "")) },
       ],
       QUERIES,
       { rowKey: ([label]) => label },
     ),
-    el("h3.subhead", "Every metric"),
-    el("p.hint", "Counters count since the node started, or since the XDP maps were created, so take a rate() of them. A family appears once it has a value."),
+    el("h3.subhead", t("Every metric")),
+    el("p.hint", t("Counters count since the node started, or since the XDP maps were created, so take a rate() of them. A family appears once it has a value.")),
     groups.map((group) => el(
       "div",
       el("h4", group),
       table(
         [
-          { title: "Metric", mono: true, cell: (family) => family.name },
-          { title: "Type", cell: (family) => family.kind },
-          { title: "Labels", mono: true, cell: (family) => family.labels.join(", ") || "none" },
-          { title: "Meaning", cell: (family) => family.help },
+          { title: t("Metric"), mono: true, cell: (family) => family.name },
+          { title: t("Type"), cell: (family) => family.kind },
+          { title: t("Labels"), mono: true, cell: (family) => family.labels.join(", ") || t("none") },
+          { title: t("Meaning"), cell: (family) => family.help },
         ],
         guide.families.filter((family) => family.group === group),
         { rowKey: (family) => family.name },
       ),
     )),
-    el("p.hint", "The same guide, with alert rules, is docs/prometheus.md in the source."),
+    el("p.hint", t("The same guide, with alert rules, is docs/prometheus.md in the source.")),
   );
   dialog.classList.add("dialog-wide");
 }
@@ -516,33 +535,33 @@ function observabilitySection(settings, reload) {
   delete draft.metrics_token_set;
   const tls = { cert_path: draft.metrics_tls?.cert_path ?? "", key_path: draft.metrics_tls?.key_path ?? "" };
   return section(
-    "Metrics and logs",
-    "Prometheus metrics and the format of this node's log.",
-    toggle(draft.metrics_enabled, (value) => { draft.metrics_enabled = value; }, "Serve Prometheus metrics"),
+    t("Metrics and logs"),
+    t("Prometheus metrics and the format of this node's log."),
+    toggle(draft.metrics_enabled, (value) => { draft.metrics_enabled = value; }, t("Serve Prometheus metrics")),
     el(
       "div.field-grid",
-      field("Metrics address", input(draft.metrics_bind, (value) => { draft.metrics_bind = value; }, { class: "input mono" }), "Outside loopback it needs TLS."),
-      field("Bearer token", input("", (value) => { draft.metrics_bearer_token = value; }, {
+      field(t("Metrics address"), input(draft.metrics_bind, (value) => { draft.metrics_bind = value; }, { class: "input mono" }), t("Outside loopback it needs TLS.")),
+      field(t("Bearer token"), input("", (value) => { draft.metrics_bearer_token = value; }, {
         type: "password",
         autocomplete: "off",
-        placeholder: settings.observability.metrics_token_set ? "Saved. Leave empty to keep it." : "At least 16 characters",
+        placeholder: settings.observability.metrics_token_set ? t("Saved. Leave empty to keep it.") : t("At least 16 characters"),
       })),
-      field("TLS certificate", input(tls.cert_path, (value) => { tls.cert_path = value.trim(); }, { class: "input mono" })),
-      field("TLS key", input(tls.key_path, (value) => { tls.key_path = value.trim(); }, { class: "input mono" })),
-      field("Log format", select(draft.logging.format, [["text", "Text"], ["json", "JSON"]], (value) => { draft.logging = { format: value }; })),
+      field(t("TLS certificate"), input(tls.cert_path, (value) => { tls.cert_path = value.trim(); }, { class: "input mono" })),
+      field(t("TLS key"), input(tls.key_path, (value) => { tls.key_path = value.trim(); }, { class: "input mono" })),
+      field(t("Log format"), select(draft.logging.format, [["text", t("Text")], ["json", "JSON"]], (value) => { draft.logging = { format: value }; })),
     ),
     settings.observability.metrics_token_set &&
-      button("Remove the bearer token", async () => {
+      button(t("Remove the bearer token"), async () => {
         await api.updateNodeSection("observability", { ...draft, metrics_bearer_token: "" });
-        toast("Bearer token removed");
+        toast(t("Bearer token removed"));
         await reload();
       }, { kind: "quiet" }),
-    button("Prometheus and Grafana guide", metricsGuide, { name: "bx-book-open" }),
-    saveButton("Save metrics and logs", async () => {
+    button(t("Prometheus and Grafana guide"), metricsGuide, { name: "bx-book-open" }),
+    saveButton(t("Save metrics and logs"), async () => {
       const body = { ...draft, metrics_tls: tls.cert_path && tls.key_path ? tls : null };
       if (!body.metrics_bearer_token) delete body.metrics_bearer_token;
       await api.updateNodeSection("observability", body);
-      toast("Metrics and log settings saved");
+      toast(t("Metrics and log settings saved"));
       await reload();
     }),
   );
@@ -556,16 +575,17 @@ export async function render(root) {
     try {
       [settings, shared] = await Promise.all([api.nodeSettings(), api.settings()]);
     } catch (err) {
-      body.replaceChildren(notice("bad", "Settings could not be loaded", err.message));
+      body.replaceChildren(notice("bad", t("Settings could not be loaded"), err.message));
       return;
     }
     const restart = settings.restart_required.map((name) => RESTART_NAMES[name] ?? name);
     body.replaceChildren(
       restart.length > 0
-        ? notice("warn", "Restart this node to apply every saved change", `Read only at start: ${restart.join(", ")}.`)
+        ? notice("warn", t("Restart this node to apply every saved change"), t("Read only at start: {settings}.", { settings: restart.join(", ") }))
         : "",
       appearanceSection(),
       telemetrySection(shared.telemetry),
+      pagesSection(shared.pages, reload),
       scanSection(shared.scan_protection, reload),
       threatsSection(shared.threats, reload),
       clusterSection(settings, reload),
@@ -577,7 +597,7 @@ export async function render(root) {
       observabilitySection(settings, reload),
     );
   }
-  root.append(header("Settings", "Appearance, statistics, and this node and cluster. Each section saves on its own; node settings stay on this node, the rest reaches every worker."), body);
+  root.append(header(t("Settings"), t("Appearance, language, statistics, and this node and cluster. Each section saves on its own; node settings stay on this node, the rest reaches every worker.")), body);
   await reload();
   return null;
 }

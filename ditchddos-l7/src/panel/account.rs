@@ -98,7 +98,7 @@ impl Panel {
             username: config.panel.admin_username.clone(),
             totp_enabled: config.panel.totp_secret.is_some(),
             recovery_codes_left: config.panel.totp_recovery_codes.len(),
-            appearance: config.panel.appearance,
+            appearance: config.panel.appearance.clone(),
             passkeys: super::passkeys::views(&config.panel),
         }
     }
@@ -113,7 +113,7 @@ impl Panel {
                 Ok(())
             })
             .await?;
-        Ok(applied.panel.appearance)
+        Ok(applied.panel.appearance.clone())
     }
 
     pub(super) async fn require_password(&self, password: String) -> Result<(), Refusal> {

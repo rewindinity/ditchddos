@@ -111,6 +111,12 @@ struct CertificateUpload {
     private_key_pem: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PagesSettings {
+    language: String,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct TelemetrySettings {
     mode: TelemetryMode,
@@ -957,6 +963,10 @@ impl Panel {
                     Err(refused) => reply(Err::<(), _>(refused)),
                 }
             }
+            (&Method::PUT, ["settings", "pages"]) => match json_body::<PagesSettings>(req).await {
+                Ok(update) => reply(self.update_pages(update).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
             (&Method::PUT, ["settings", "threats"]) => match json_body(req).await {
                 Ok(update) => reply(self.update_threat_settings(update).await),
                 Err(refused) => reply(Err::<(), _>(refused)),
@@ -1650,6 +1660,18 @@ impl Panel {
         domain_view(domain, self.notifier.domain_counters(&domain.domain))
     }
 
+    async fn update_pages(&self, update: PagesSettings) -> Result<PagesSettings, Refusal> {
+        crate::i18n::check_page_language(&update.language, "language")
+            .map_err(Refusal::unprocessable)?;
+        let language = update.language.clone();
+        self.edit_config(move |config| {
+            config.page_language = language;
+            Ok(())
+        })
+        .await?;
+        Ok(update)
+    }
+
     pub(super) fn settings(&self) -> serde_json::Value {
         let config = self.context.engine.load();
         let xdp = &config.xdp;
@@ -1680,6 +1702,7 @@ impl Panel {
             "ja4_tool_fingerprints": config.ja4_tool_fingerprints,
             "threats": super::threats::settings_view(&config.threats),
             "scan_protection": config.scan_protection,
+            "pages": PagesSettings { language: config.page_language.clone() },
         })
     }
 

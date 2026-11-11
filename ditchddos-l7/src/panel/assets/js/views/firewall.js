@@ -2,7 +2,7 @@ import { api } from "../api.js";
 import { addBanDialog, creatorName, editBanDialog, expiryName, scopeName } from "../bans.js";
 import { ACTION_COLORS, drawLines } from "../charts.js";
 import { el } from "../dom.js";
-import { ago, compact, count, duration, rangeName } from "../format.js";
+import { ago, compact, count, duration, inRange } from "../format.js";
 import { dropName } from "../presets.js";
 import {
   button,
@@ -24,51 +24,52 @@ import {
   toggle,
 } from "../ui.js";
 import { limitsSection } from "./xdplimits.js";
+import { t, tn } from "../i18n.js";
 
 const REFRESH_MS = 15_000;
 const RANGES = [
-  ["1", "1 hour"],
-  ["24", "24 hours"],
-  ["168", "7 days"],
+  ["1", t("1 hour")],
+  ["24", t("24 hours")],
+  ["168", t("7 days")],
 ];
 
 const PRESETS = [
-  ["preset_ditchddos", "Bans from the WAF", "Addresses from Block and ban rules."],
-  ["preset_ratelimit", "Bans from rate limits", "Addresses over a hard limit."],
-  ["preset_geoblock", "Geoblocking", "Country sets marked for L3 under IP sets."],
-  ["preset_malicious", "Malicious networks", "Lists marked for L3 under IP sets."],
-  ["preset_asn", "Networks by AS", "ASN sets marked to block at L3 under IP sets."],
-  ["preset_anti_amp", "Anti-amplification", "UDP floods from DNS, NTP, SSDP and memcached reflectors."],
-  ["preset_tls_anomaly", "TLS anomalies", "Malformed handshakes on port 443."],
-  ["preset_quic_anomaly", "QUIC anomalies", "Undersized Initial packets on UDP port 443."],
-  ["preset_synflood", "SYN floods", "Per-source SYN limit, and SYN-ACKs nobody asked for."],
-  ["preset_icmp", "ICMP floods", "Metered pings and bogus messages. Path MTU discovery always passes."],
-  ["preset_fragment", "Fragment attacks", "Tiny and overlapping fragments, and a per-source limit."],
-  ["preset_l4_anomaly", "Protocol anomalies", "Impossible TCP flags and malformed headers."],
-  ["preset_byte_rate", "Bandwidth limit", "Bytes per second from one source."],
+  ["preset_ditchddos", t("Bans from the WAF"), t("Addresses from Block and ban rules.")],
+  ["preset_ratelimit", t("Bans from rate limits"), t("Addresses over a hard limit.")],
+  ["preset_geoblock", t("Geoblocking"), t("Country sets marked for L3 under IP sets.")],
+  ["preset_malicious", t("Malicious networks"), t("Lists marked for L3 under IP sets.")],
+  ["preset_asn", t("Networks by AS"), t("ASN sets marked to block at L3 under IP sets.")],
+  ["preset_anti_amp", t("Anti-amplification"), t("UDP floods from DNS, NTP, SSDP and memcached reflectors.")],
+  ["preset_tls_anomaly", t("TLS anomalies"), t("Malformed handshakes on port 443.")],
+  ["preset_quic_anomaly", t("QUIC anomalies"), t("Undersized Initial packets on UDP port 443.")],
+  ["preset_synflood", t("SYN floods"), t("Per-source SYN limit, and SYN-ACKs nobody asked for.")],
+  ["preset_icmp", t("ICMP floods"), t("Metered pings and bogus messages. Path MTU discovery always passes.")],
+  ["preset_fragment", t("Fragment attacks"), t("Tiny and overlapping fragments, and a per-source limit.")],
+  ["preset_l4_anomaly", t("Protocol anomalies"), t("Impossible TCP flags and malformed headers.")],
+  ["preset_byte_rate", t("Bandwidth limit"), t("Bytes per second from one source.")],
 ];
 
 const REASONS = {
-  ditchddos: "WAF ban",
-  ratelimit: "Rate limit",
-  manual: "Manual",
+  ditchddos: t("WAF ban"),
+  ratelimit: t("Rate limit"),
+  manual: t("Manual"),
 };
 
 const SET_KINDS = {
-  manual: "Blocked by hand",
-  uptime: "Uptime monitors",
-  malicious: "Malicious networks",
-  geoip: "Country",
-  asn: "Networks by AS",
-  asn_pass: "Let through by AS",
-  geoip_pass: "Country let through",
-  malicious_pass: "Network let through",
+  manual: t("Blocked by hand"),
+  uptime: t("Uptime monitors"),
+  malicious: t("Malicious networks"),
+  geoip: t("Country"),
+  asn: t("Networks by AS"),
+  asn_pass: t("Let through by AS"),
+  geoip_pass: t("Country let through"),
+  malicious_pass: t("Network let through"),
 };
 
 function presetsSection(settings) {
   return section(
-    "Presets",
-    "Turning one off stops its blocking on every node.",
+    t("Presets"),
+    t("Turning one off stops its blocking on every node."),
     el(
       "div.toggle-list",
       PRESETS.map(([key, label, hint]) =>
@@ -76,7 +77,7 @@ function presetsSection(settings) {
           settings[key] = value;
           try {
             await api.updatePresets(settings);
-            toast(`${label} ${value ? "on" : "off"}`);
+            toast(value ? t("{label} on", { label }) : t("{label} off", { label }));
           } catch (err) {
             failure(err);
           }
@@ -100,8 +101,8 @@ function dropsTable(series) {
   }));
   return table(
     [
-      { title: "Preset", cell: (row) => dropName(row.preset) },
-      { title: "All nodes", cell: (row) => compact(row.packets) },
+      { title: t("Preset"), cell: (row) => dropName(row.preset) },
+      { title: t("All nodes"), cell: (row) => compact(row.packets) },
       ...(nodes.length > 1
         ? nodes.map((node) => ({ title: node, cell: (row) => compact(row.nodes[node]) }))
         : []),
@@ -113,20 +114,20 @@ function dropsTable(series) {
 
 function setProblems(set) {
   const parts = [];
-  if (set.too_broad) parts.push(`${count(set.too_broad)} too broad`);
-  if (set.shadowed) parts.push(`${count(set.shadowed)} named by an earlier set`);
-  if (set.kept_foreign) parts.push(`${count(set.kept_foreign)} left to an entry added with ditchddos-xdp`);
-  if (set.not_loaded) parts.push(`${count(set.not_loaded)} did not fit in the map`);
+  if (set.too_broad) parts.push(t("{too_broad} too broad", { too_broad: count(set.too_broad) }));
+  if (set.shadowed) parts.push(t("{shadowed} named by an earlier set", { shadowed: count(set.shadowed) }));
+  if (set.kept_foreign) parts.push(t("{kept_foreign} left to an entry added with ditchddos-xdp", { kept_foreign: count(set.kept_foreign) }));
+  if (set.not_loaded) parts.push(t("{not_loaded} did not fit in the map", { not_loaded: count(set.not_loaded) }));
   return parts.join(", ");
 }
 
 function setState(set) {
-  if (set.missing) return statusDot("bad", "No set with this name");
-  if (!set.preset_enabled) return statusDot("idle", "Preset off");
-  if (set.error) return statusDot("bad", "Unreadable, kept as loaded");
-  if (set.not_loaded) return statusDot("bad", "Map full");
-  if (set.too_broad || set.kept_foreign) return statusDot("warn", "Partly loaded");
-  return statusDot("good", "Loaded");
+  if (set.missing) return statusDot("bad", t("No set with this name"));
+  if (!set.preset_enabled) return statusDot("idle", t("Preset off"));
+  if (set.error) return statusDot("bad", t("Unreadable, kept as loaded"));
+  if (set.not_loaded) return statusDot("bad", t("Map full"));
+  if (set.too_broad || set.kept_foreign) return statusDot("warn", t("Partly loaded"));
+  return statusDot("good", t("Loaded"));
 }
 
 function setsTable(xdp) {
@@ -136,16 +137,16 @@ function setsTable(xdp) {
       .map((set) => ({ ...set, node: node.node, at: node.status.sync.at })),
   );
   if (rows.length === 0) {
-    return empty("No set goes to XDP", "Mark country or malicious sets for L3 under IP sets.");
+    return empty(t("No set goes to XDP"), t("Mark country or malicious sets for L3 under IP sets."));
   }
   return table(
     [
-      { title: "Set", cell: (row) => el("div", el("strong", row.name), el("div.hint", SET_KINDS[row.kind])) },
-      { title: "Node", cell: (row) => el("div", row.node, el("div.hint", `synced ${ago(row.at)}`)) },
-      { title: "State", cell: (row) => setState(row) },
-      { title: "Prefixes", cell: (row) => count(row.prefixes) },
-      { title: "At L3", cell: (row) => count(row.loaded) },
-      { title: "Left out", cell: (row) => row.error ?? setProblems(row) },
+      { title: t("Set"), cell: (row) => el("div", el("strong", row.name), el("div.hint", SET_KINDS[row.kind])) },
+      { title: t("Node"), cell: (row) => el("div", row.node, el("div.hint", t("synced {ago}", { ago: ago(row.at) }))) },
+      { title: t("State"), cell: (row) => setState(row) },
+      { title: t("Prefixes"), cell: (row) => count(row.prefixes) },
+      { title: t("At L3"), cell: (row) => count(row.loaded) },
+      { title: t("Left out"), cell: (row) => row.error ?? setProblems(row) },
     ],
     rows,
     { rowKey: (row) => `${row.node} ${row.kind} ${row.name}` },
@@ -160,37 +161,37 @@ function synProxySection() {
   function drawNodes(xdp) {
     const rows = (xdp?.nodes ?? []).filter((n) => n.status?.synproxy || n.status?.missing_maps?.length);
     if (rows.length === 0) {
-      nodesBox.replaceChildren(empty("No SYN proxy telemetry yet", "Attach ditchddos-xdp to an interface to see SYN proxy status."));
+      nodesBox.replaceChildren(empty(t("No SYN proxy telemetry yet"), t("Attach ditchddos-xdp to an interface to see SYN proxy status.")));
       return;
     }
     nodesBox.replaceChildren(
       table(
         [
-          { title: "Node", cell: (n) => el("strong", n.node) },
+          { title: t("Node"), cell: (n) => el("strong", n.node) },
           {
-            title: "Active state",
+            title: t("Active state"),
             cell: (n) => {
               const sp = n.status?.synproxy;
-              if (!sp) return statusDot("warn", `Missing maps: ${(n.status?.missing_maps ?? []).join(", ")}`);
+              if (!sp) return statusDot("warn", t("Missing maps: {maps}", { maps: (n.status?.missing_maps ?? []).join(", ") }));
               return sp.active
-                ? statusDot("good", `Active (${sp.mode})`)
-                : statusDot("idle", `Standby (${sp.mode})`);
+                ? statusDot("good", t("Active ({mode})", { mode: sp.mode }))
+                : statusDot("idle", t("Standby ({mode})", { mode: sp.mode }));
             },
           },
           {
-            title: "Kernel support",
+            title: t("Kernel support"),
             cell: (n) => {
               const sp = n.status?.synproxy;
-              if (!sp) return "Unknown";
+              if (!sp) return t("Unknown");
               return sp.kernel_support
-                ? statusDot("good", "Full SYN proxy (6.9+ & TC attached)")
-                : statusDot("warn", "Budget-only fallback");
+                ? statusDot("good", t("Full SYN proxy (6.9+ & TC attached)"))
+                : statusDot("warn", t("Budget-only fallback"));
             },
           },
-          { title: "Validated sources", cell: (n) => count(n.status?.synproxy?.validated_sources ?? 0) },
-          { title: "SYN-ACKs sent", cell: (n) => compact(n.status?.synproxy?.synacks_sent ?? 0) },
-          { title: "Budget drops", cell: (n) => compact(n.status?.synproxy?.budget_drops ?? 0) },
-          { title: "Protected ports", mono: true, cell: (n) => (n.status?.synproxy?.ports ?? []).join(", ") || "None" },
+          { title: t("Validated sources"), cell: (n) => count(n.status?.synproxy?.validated_sources ?? 0) },
+          { title: t("SYN-ACKs sent"), cell: (n) => compact(n.status?.synproxy?.synacks_sent ?? 0) },
+          { title: t("Budget drops"), cell: (n) => compact(n.status?.synproxy?.budget_drops ?? 0) },
+          { title: t("Protected ports"), mono: true, cell: (n) => (n.status?.synproxy?.ports ?? []).join(", ") || t("None") },
         ],
         rows,
         { rowKey: (n) => n.node },
@@ -212,24 +213,24 @@ function synProxySection() {
     body.replaceChildren(
       el(
         "div.field-grid",
-        field("Mode", select(draft.mode ?? "auto", [
-          ["off", "Off"],
-          ["auto", "Automatic (activates on SYN flood or Under Attack)"],
-          ["on", "Always on"],
+        field(t("Mode"), select(draft.mode ?? "auto", [
+          ["off", t("Off")],
+          ["auto", t("Automatic (activates on SYN flood or Under Attack)")],
+          ["on", t("Always on")],
         ], set("mode"))),
-        field("Auto activate above (SYNs/s)", numberInput(draft.auto_above_pps, set("auto_above_pps"))),
-        field("Sustained for (seconds)", numberInput(draft.auto_after_secs, set("auto_after_secs"), { min: 1 })),
-        field("Turn off after calm (seconds)", numberInput(draft.auto_off_after_secs, set("auto_off_after_secs"), { min: 1 })),
-        field("SYN-ACK budget (per second)", numberInput(draft.synack_max_pps, set("synack_max_pps"))),
-        field("SYN-ACK burst", numberInput(draft.synack_burst, set("synack_burst"))),
-        field("Validated source TTL (seconds)", numberInput(draft.validated_ttl_secs, set("validated_ttl_secs"), { min: 60 })),
+        field(t("Auto activate above (SYNs/s)"), numberInput(draft.auto_above_pps, set("auto_above_pps"))),
+        field(t("Sustained for (seconds)"), numberInput(draft.auto_after_secs, set("auto_after_secs"), { min: 1 })),
+        field(t("Turn off after calm (seconds)"), numberInput(draft.auto_off_after_secs, set("auto_off_after_secs"), { min: 1 })),
+        field(t("SYN-ACK budget (per second)"), numberInput(draft.synack_max_pps, set("synack_max_pps"))),
+        field(t("SYN-ACK burst"), numberInput(draft.synack_burst, set("synack_burst"))),
+        field(t("Validated source TTL (seconds)"), numberInput(draft.validated_ttl_secs, set("validated_ttl_secs"), { min: 60 })),
       ),
-      button("Save SYN proxy settings", async () => {
+      button(t("Save SYN proxy settings"), async () => {
         const saved = await api.updateSynProxy(draft);
-        toast("Saved SYN proxy settings");
+        toast(t("Saved SYN proxy settings"));
         update(saved, true);
       }, { kind: "primary", name: "bx-save" }),
-      el("h3.subhead", "Nodes"),
+      el("h3.subhead", t("Nodes")),
       nodesBox,
     );
   }
@@ -243,8 +244,8 @@ function synProxySection() {
 
   return {
     node: section(
-      "SYN proxy",
-      "Answers SYNs with syncookies in XDP, completes handshakes at TC ingress via bpf_sk_assign_tcp_reqsk, lets validated sources bypass cookies, and caps outbound SYN-ACKs.",
+      t("SYN proxy"),
+      t("Answers SYNs with syncookies in XDP, completes handshakes at TC ingress via bpf_sk_assign_tcp_reqsk, lets validated sources bypass cookies, and caps outbound SYN-ACKs."),
       body,
     ),
     update,
@@ -259,29 +260,29 @@ function quicSection() {
   function drawNodes(xdp) {
     const rows = (xdp?.nodes ?? []).filter((n) => n.status?.quic);
     if (rows.length === 0) {
-      nodesBox.replaceChildren(empty("No QUIC XDP telemetry yet"));
+      nodesBox.replaceChildren(empty(t("No QUIC XDP telemetry yet")));
       return;
     }
     nodesBox.replaceChildren(
       table(
         [
-          { title: "Node", cell: (n) => el("strong", n.node) },
+          { title: t("Node"), cell: (n) => el("strong", n.node) },
           {
-            title: "State",
+            title: t("State"),
             cell: (n) => {
               const q = n.status.quic;
-              if (!q.enabled) return statusDot("idle", "Disabled");
-              return q.keyed ? statusDot("good", "Validating CIDs") : statusDot("warn", "Waiting for CID key");
+              if (!q.enabled) return statusDot("idle", t("Disabled"));
+              return q.keyed ? statusDot("good", t("Validating CIDs")) : statusDot("warn", t("Waiting for CID key"));
             },
           },
-          { title: "Ports", mono: true, cell: (n) => (n.status.quic.ports ?? []).join(", ") || "None" },
-          { title: "Initial rate", cell: (n) => `${count(n.status.quic.initial_pps)}/s (burst ${count(n.status.quic.initial_burst)})` },
-          { title: "Unknown-version rate", cell: (n) => `${count(n.status.quic.unknown_version_pps)}/s (burst ${count(n.status.quic.unknown_version_burst)})` },
+          { title: t("Ports"), mono: true, cell: (n) => (n.status.quic.ports ?? []).join(", ") || t("None") },
+          { title: t("Initial rate"), cell: (n) => t("{rate}/s (burst {burst})", { rate: count(n.status.quic.initial_pps), burst: count(n.status.quic.initial_burst) }) },
+          { title: t("Unknown-version rate"), cell: (n) => t("{rate}/s (burst {burst})", { rate: count(n.status.quic.unknown_version_pps), burst: count(n.status.quic.unknown_version_burst) }) },
           {
-            title: "Key age",
+            title: t("Key age"),
             cell: (n) => (n.status.quic.key_age_secs !== null && n.status.quic.key_age_secs !== undefined
               ? duration(n.status.quic.key_age_secs)
-              : "Not keyed"),
+              : t("Not keyed")),
           },
         ],
         rows,
@@ -300,20 +301,20 @@ function quicSection() {
     });
     const set = (key) => (val) => { draft[key] = val; };
     body.replaceChildren(
-      toggle(Boolean(draft.enabled), set("enabled"), "Validate QUIC packets in XDP"),
+      toggle(Boolean(draft.enabled), set("enabled"), t("Validate QUIC packets in XDP")),
       el(
         "div.field-grid",
-        field("Initial rate per source (packets/s)", numberInput(draft.initial_pps, set("initial_pps"))),
-        field("Initial burst", numberInput(draft.initial_burst, set("initial_burst"))),
-        field("Unknown-version rate (packets/s)", numberInput(draft.unknown_version_pps, set("unknown_version_pps"))),
-        field("Unknown-version burst", numberInput(draft.unknown_version_burst, set("unknown_version_burst"))),
+        field(t("Initial rate per source (packets/s)"), numberInput(draft.initial_pps, set("initial_pps"))),
+        field(t("Initial burst"), numberInput(draft.initial_burst, set("initial_burst"))),
+        field(t("Unknown-version rate (packets/s)"), numberInput(draft.unknown_version_pps, set("unknown_version_pps"))),
+        field(t("Unknown-version burst"), numberInput(draft.unknown_version_burst, set("unknown_version_burst"))),
       ),
-      button("Save QUIC validation settings", async () => {
+      button(t("Save QUIC validation settings"), async () => {
         const saved = await api.updateQuicXdp(draft);
-        toast("Saved QUIC validation settings");
+        toast(t("Saved QUIC validation settings"));
         update(saved, true);
       }, { kind: "primary", name: "bx-save" }),
-      el("h3.subhead", "Nodes"),
+      el("h3.subhead", t("Nodes")),
       nodesBox,
     );
   }
@@ -327,8 +328,8 @@ function quicSection() {
 
   return {
     node: section(
-      "QUIC validation",
-      "Checks short-header and Handshake connection IDs against the rotating SipHash-2-4 key in XDP, drops UDP garbage on QUIC ports, and meters Initial packets per source.",
+      t("QUIC validation"),
+      t("Checks short-header and Handshake connection IDs against the rotating SipHash-2-4 key in XDP, drops UDP garbage on QUIC ports, and meters Initial packets per source."),
       body,
     ),
     update,
@@ -337,25 +338,25 @@ function quicSection() {
 
 function interfacesTable(xdp) {
   const rows = xdp?.nodes ?? [];
-  if (rows.length === 0) return empty("No node reports XDP");
+  if (rows.length === 0) return empty(t("No node reports XDP"));
   return table(
     [
-      { title: "Node", cell: (node) => el("strong", node.node) },
+      { title: t("Node"), cell: (node) => el("strong", node.node) },
       {
-        title: "Program",
+        title: t("Program"),
         cell: (node) => node.error
           ? statusDot("bad", node.error)
           : node.status?.loaded
-            ? statusDot("good", "Loaded")
-            : statusDot("idle", "Not loaded"),
+            ? statusDot("good", t("Loaded"))
+            : statusDot("idle", t("Not loaded")),
       },
       {
-        title: "Interfaces",
+        title: t("Interfaces"),
         mono: true,
-        cell: (node) => (node.status?.interfaces?.length ? node.status.interfaces.join(", ") : el("span.hint", "None attached")),
+        cell: (node) => (node.status?.interfaces?.length ? node.status.interfaces.join(", ") : el("span.hint", t("None attached"))),
       },
       {
-        title: "Dropped since maps were created",
+        title: t("Dropped since maps were created"),
         cell: (node) => (node.status?.loaded ? compact(node.status.dropped.reduce((sum, entry) => sum + entry.packets, 0)) : ""),
       },
     ],
@@ -389,31 +390,31 @@ export async function render(root) {
 
   const flush = (preset) => async () => {
     const sure = await confirmDialog({
-      title: `Remove all ${REASONS[preset].toLowerCase()} bans?`,
-      body: "Every address banned this way is let back in on every node.",
-      action: "Remove bans",
+      title: t("Remove all bans of {reason}?", { reason: REASONS[preset] }),
+      body: t("Every address banned this way is let back in on every node."),
+      action: t("Remove bans"),
     });
     if (!sure) return;
     const { removed } = await api.flushPreset(preset);
-    toast(`Removed ${count(removed)} bans`);
+    toast(tn(removed, "Removed {n} ban", "Removed {n} bans"));
     await load();
   };
 
   const flushManual = async () => {
     const sure = await confirmDialog({
-      title: "Remove every manual ban?",
-      body: "This empties the list, lifts its subnets, and lifts addresses banned with ditchddos-xdp ban, on every node.",
-      action: "Remove manual bans",
+      title: t("Remove every manual ban?"),
+      body: t("This empties the list, lifts its subnets, and lifts addresses banned with ditchddos-xdp ban, on every node."),
+      action: t("Remove manual bans"),
     });
     if (!sure) return;
     const { removed, listed } = await api.flushPreset("manual");
-    toast(`Removed ${count(listed)} listed bans and ${count(removed)} addresses`);
+    toast(t("Removed {listed} and {removed}", { listed: tn(listed, "{n} listed ban", "{n} listed bans"), removed: tn(removed, "{n} address", "{n} addresses") }));
     await load();
   };
 
   const removeListed = async (ban) => {
     await api.removeBan(ban.target);
-    toast(`Lifted the ban of ${ban.target}`);
+    toast(t("Lifted the ban of {target}", { target: ban.target }));
     await load();
   };
 
@@ -423,21 +424,21 @@ export async function render(root) {
   function drawManual() {
     manualList.replaceChildren(
       manual.bans.length === 0
-        ? empty("No manual bans", "Bans added here are kept in state/bans.json and pushed to every node.")
+        ? empty(t("No manual bans"), t("Bans added here are kept in state/bans.json and pushed to every node."))
         : table(
             [
-              { title: "Address or subnet", mono: true, cell: (ban) => ban.target },
-              { title: "Note", cell: (ban) => ban.note || el("span.hint", "None") },
-              { title: "By", cell: (ban) => creatorName(null, ban) },
-              { title: "Where", cell: (ban) => scopeName(ban.scope) },
-              { title: "Ends", cell: (ban) => expiryName(ban) },
+              { title: t("Address or subnet"), mono: true, cell: (ban) => ban.target },
+              { title: t("Note"), cell: (ban) => ban.note || el("span.hint", t("None")) },
+              { title: t("By"), cell: (ban) => creatorName(null, ban) },
+              { title: t("Where"), cell: (ban) => scopeName(ban.scope) },
+              { title: t("Ends"), cell: (ban) => expiryName(ban) },
               {
                 title: "",
                 cell: (ban) =>
                   el(
                     "div.row-actions",
-                    button("Change", () => edit(ban), { name: "bx-edit" }),
-                    button("Lift", () => removeListed(ban), { name: "bx-x" }),
+                    button(t("Change"), () => edit(ban), { name: "bx-edit" }),
+                    button(t("Lift"), () => removeListed(ban), { name: "bx-x" }),
                   ),
               },
             ],
@@ -466,60 +467,60 @@ export async function render(root) {
         : [
             notice(
               "warn",
-              "XDP is not dropping packets",
-              "Banned addresses are rejected with 403 at L7 instead, after their connections are accepted. Packets are only dropped while the XDP program is attached to an interface.",
+              t("XDP is not dropping packets"),
+              t("Banned addresses are rejected with 403 at L7 instead, after their connections are accepted. Packets are only dropped while the XDP program is attached to an interface."),
             ),
           ]),
-      ...failed.map((node) => notice("bad", `${node.node} did not answer`, node.error)),
+      ...failed.map((node) => notice("bad", t("{node} did not answer", { node: node.node }), node.error)),
     );
 
     totals.textContent = shown.length < total
-      ? `Showing ${count(shown.length)} of ${count(total)} bans`
-      : `${count(total)} active bans`;
+      ? t("Showing {shown} of {total} bans", { shown: count(shown.length), total: count(total) })
+      : tn(total, "{n} active ban", "{n} active bans");
 
     bans.replaceChildren(
       shown.length === 0
-        ? empty(filter ? "No banned address matches" : "No active bans")
+        ? empty(filter ? t("No banned address matches") : t("No active bans"))
         : table(
             [
               {
-                title: "Address",
+                title: t("Address"),
                 mono: true,
-                cell: (row) => (row.prefix_len ? el("div", row.target, el("div.hint", "every address in this network")) : row.ip),
+                cell: (row) => (row.prefix_len ? el("div", row.target, el("div.hint", t("every address in this network"))) : row.ip),
               },
               {
-                title: "Reason",
+                title: t("Reason"),
                 cell: (row) =>
-                  el("div", REASONS[row.preset] ?? row.preset, el("div.hint", `by ${creatorName(row.creator, row.manual)}`)),
+                  el("div", REASONS[row.preset] ?? row.preset, el("div.hint", t("by {creator}", { creator: creatorName(row.creator, row.manual) }))),
               },
               {
-                title: "Note",
+                title: t("Note"),
                 cell: (row) =>
                   row.manual
                     ? el("div", row.manual.note, el("div.hint", scopeName(row.manual.scope)))
                     : "",
               },
-              { title: "Time left", cell: (row) => duration(row.remaining_secs) },
-              { title: "Dropped", cell: (row) => compact(row.dropped_packets) },
-              { title: "Node", cell: (row) => el("span.nowrap", row.node) },
+              { title: t("Time left"), cell: (row) => duration(row.remaining_secs) },
+              { title: t("Dropped"), cell: (row) => compact(row.dropped_packets) },
+              { title: t("Node"), cell: (row) => el("span.nowrap", row.node) },
               {
                 title: "",
                 cell: (row) =>
                   el(
                     "div.row-actions",
                     row.manual
-                      ? button("Change", () => edit(row.manual), { name: "bx-edit" })
-                      : button("Ban by hand", () => add(row.target), {
+                      ? button(t("Change"), () => edit(row.manual), { name: "bx-edit" })
+                      : button(t("Ban by hand"), () => add(row.target), {
                           name: "bx-block",
-                          title: "Keep this address banned on every node, with a note",
+                          title: t("Keep this address banned on every node, with a note"),
                         }),
-                    button("Unban", async () => {
+                    button(t("Unban"), async () => {
                       if (row.manual) {
                         await removeListed(row.manual);
                         return;
                       }
                       await api.unban(row.ip);
-                      toast(`Unbanned ${row.target}`);
+                      toast(t("Unbanned {target}", { target: row.target }));
                       await load();
                     }),
                   ),
@@ -534,31 +535,31 @@ export async function render(root) {
   function drawDrops(series, xdp) {
     const filtering = (xdp?.nodes ?? []).some((node) => node.status?.loaded);
     if (!filtering && series.packets === 0) {
-      dropsChart.replaceChildren(empty("No node filters with XDP", "Nodes started with --no-xdp drop nothing at L3; their bans are enforced at L7."));
+      dropsChart.replaceChildren(empty(t("No node filters with XDP"), t("Nodes started with --no-xdp drop nothing at L3; their bans are enforced at L7.")));
     } else if (series.times.length < 2) {
-      dropsChart.replaceChildren(empty("Collecting", "The panel samples every node every 10 seconds; rates appear after two samples."));
+      dropsChart.replaceChildren(empty(t("Collecting"), t("The panel samples every node every 10 seconds; rates appear after two samples.")));
     } else {
       drawLines(dropsChart, {
         times: series.times,
-        series: [{ name: "Dropped packets", color: ACTION_COLORS.fulldrop, values: series.total }],
-        unit: "packets per second",
+        series: [{ name: t("Dropped packets"), color: ACTION_COLORS.fulldrop, values: series.total }],
+        unit: t("packets per second"),
       });
     }
     const started = series.since && series.since > Date.now() / 1000 - hours * 3600
-      ? ` Sampling started ${ago(series.since)}, when the panel did.`
+      ? t(" Sampling started {since}, when the panel did.", { since: ago(series.since) })
       : "";
-    dropsNote.textContent = `${count(series.packets)} packets dropped in the last ${rangeName(hours)}.${started}`;
+    dropsNote.textContent = tn(series.packets, "{n} packet dropped {range}.{started}", "{n} packets dropped {range}.{started}", { range: inRange(hours), started });
 
     const lifetime = (xdp?.nodes ?? [])
       .filter((node) => node.status?.loaded)
       .map((node) => {
         const dropped = node.status.dropped.reduce((sum, entry) => sum + entry.packets, 0);
-        const where = node.status.interfaces.length > 0 ? node.status.interfaces.join(", ") : "no interface";
-        return `${node.node}: ${compact(dropped)} since its maps were created, on ${where}`;
+        const where = node.status.interfaces.length > 0 ? node.status.interfaces.join(", ") : t("no interface");
+        return t("{node}: {dropped} since its maps were created, on {where}", { node: node.node, dropped: compact(dropped), where });
       });
     const breakdown = series.by_preset.length > 0
       ? [dropsTable(series)]
-      : filtering ? [empty("Nothing was dropped in this range")] : [];
+      : filtering ? [empty(t("Nothing was dropped in this range"))] : [];
     dropsBreakdown.replaceChildren(...breakdown, ...lifetime.map((line) => el("p.hint", line)));
   }
 
@@ -568,7 +569,7 @@ export async function render(root) {
     try {
       drawDrops(await api.drops(hours), xdp);
     } catch (err) {
-      dropsBreakdown.replaceChildren(notice("bad", "Drop statistics could not be loaded", err.message));
+      dropsBreakdown.replaceChildren(notice("bad", t("Drop statistics could not be loaded"), err.message));
     }
   }
 
@@ -595,18 +596,18 @@ export async function render(root) {
       drawManual();
       await loadDrops();
     } catch (err) {
-      if (!stale) state.replaceChildren(notice("bad", "Bans could not be loaded", err.message));
+      if (!stale) state.replaceChildren(notice("bad", t("Bans could not be loaded"), err.message));
     } finally {
       if (!stale) timer = setTimeout(load, REFRESH_MS);
     }
   }
 
   root.append(
-    header("XDP filtering", "Packet filtering in the network driver, before traffic reaches the WAF: interfaces, drop policies, SYN flood protection, thresholds and bans."),
+    header(t("XDP filtering"), t("Packet filtering in the network driver, before traffic reaches the WAF: interfaces, drop policies, SYN flood protection, thresholds and bans.")),
     state,
-    groupTitle("Interfaces and maps"),
-    section("Interfaces", "Where each node's XDP program is attached. Attach it with ditchddos-xdp attach, or the templated systemd unit.", interfaces),
-    section("Sets at L3", "What the last sync loaded on each node, and why any prefixes stayed out.", sets),
+    groupTitle(t("Interfaces and maps")),
+    section(t("Interfaces"), t("Where each node's XDP program is attached. Attach it with ditchddos-xdp attach, or the templated systemd unit."), interfaces),
+    section(t("Sets at L3"), t("What the last sync loaded on each node, and why any prefixes stayed out."), sets),
   );
 
   try {
@@ -615,61 +616,61 @@ export async function render(root) {
       root.append(
         notice(
           "info",
-          "Clients behind trusted proxies are banned at L7",
-          "XDP sees only the proxy's address, so bans of clients that come through a trusted proxy are enforced with 403 at L7, on every request, whether or not XDP is attached.",
+          t("Clients behind trusted proxies are banned at L7"),
+          t("XDP sees only the proxy's address, so bans of clients that come through a trusted proxy are enforced with 403 at L7, on every request, whether or not XDP is attached."),
         ),
       );
     }
     root.append(
-      groupTitle("Traffic dropped"),
+      groupTitle(t("Traffic dropped")),
       section(
-        "Dropped packets",
-        "Sampled by the panel from every node, so the history stays when this page reloads.",
+        t("Dropped packets"),
+        t("Sampled by the panel from every node, so the history stays when this page reloads."),
         segmented(String(hours), RANGES, (value) => {
           hours = Number(value);
           loadDrops();
-        }, "Time range"),
+        }, t("Time range")),
         dropsNote,
         dropsChart,
         dropsBreakdown,
       ),
-      groupTitle("Drop policies", "Which kinds of packets are dropped: UDP reflection, ICMP and fragment floods, anomalies and listed networks."),
+      groupTitle(t("Drop policies"), t("Which kinds of packets are dropped: UDP reflection, ICMP and fragment floods, anomalies and listed networks.")),
       presetsSection(settings.xdp),
     );
   } catch (err) {
-    root.append(notice("bad", "Presets could not be loaded", err.message));
+    root.append(notice("bad", t("Presets could not be loaded"), err.message));
   }
 
   root.append(
-    groupTitle("Thresholds and SYN flood protection"),
+    groupTitle(t("Thresholds and SYN flood protection")),
     limits.node,
     synProxy.node,
     quic.node,
-    groupTitle("Bans"),
+    groupTitle(t("Bans")),
     section(
-      "Manual bans",
-      "Kept by the panel with a note, and enforced on the nodes you pick until they end.",
+      t("Manual bans"),
+      t("Kept by the panel with a note, and enforced on the nodes you pick until they end."),
       el(
         "div.table-tools",
-        button("Add a ban", () => add(""), { kind: "primary", name: "bx-plus" }),
-        el("div.table-tools-end", button("Flush manual bans", flushManual, { kind: "danger" })),
+        button(t("Add a ban"), () => add(""), { kind: "primary", name: "bx-plus" }),
+        el("div.table-tools-end", button(t("Flush manual bans"), flushManual, { kind: "danger" })),
       ),
       manualList,
     ),
     section(
-      "Active bans",
-      "Unbanning removes the address from every node.",
+      t("Active bans"),
+      t("Unbanning removes the address from every node."),
       el(
         "div.table-tools",
         input("", (value) => {
           filter = value;
           draw();
-        }, { placeholder: "Find an address", "aria-label": "Find an address", type: "search" }),
+        }, { placeholder: t("Find an address"), "aria-label": t("Find an address"), type: "search" }),
         totals,
         el(
           "div.table-tools-end",
-          button("Flush WAF bans", flush("ditchddos"), { kind: "danger" }),
-          button("Flush rate-limit bans", flush("ratelimit"), { kind: "danger" }),
+          button(t("Flush WAF bans"), flush("ditchddos"), { kind: "danger" }),
+          button(t("Flush rate-limit bans"), flush("ratelimit"), { kind: "danger" }),
         ),
       ),
       bans,

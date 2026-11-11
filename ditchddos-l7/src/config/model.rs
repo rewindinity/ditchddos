@@ -80,6 +80,9 @@ pub struct DitchConfig {
     pub under_attack: super::UnderAttackConfig,
     pub threats: super::ThreatsConfig,
     pub scan_protection: ScanProtectionConfig,
+    /// Of challenge and error pages: `auto` follows the visitor's `Accept-Language`. A domain may
+    /// set `challenge.page_language`.
+    pub page_language: String,
     /// Added to the built-in JA4 list for every domain, so new tool versions need no release.
     pub ja4_tool_fingerprints: Vec<String>,
     pub domains: Vec<DomainConfig>,
@@ -134,6 +137,7 @@ impl DitchConfig {
                 discord: local.notifications.discord.clone(),
                 ntfy: local.notifications.ntfy.clone(),
                 email: local.notifications.email.clone(),
+                language: local.notifications.language.clone(),
                 ..self.notifications
             },
             ..self
@@ -186,6 +190,7 @@ impl Default for DitchConfig {
             under_attack: super::UnderAttackConfig::default(),
             threats: super::ThreatsConfig::default(),
             scan_protection: ScanProtectionConfig::default(),
+            page_language: crate::i18n::AUTO.to_owned(),
             ja4_tool_fingerprints: Vec::new(),
             domains: Vec::new(),
         }
@@ -1494,6 +1499,9 @@ pub struct ChallengeConfig {
     pub min_solve_time_ms: u64,
     pub turnstile_site_key: Option<String>,
     pub turnstile_secret_key: Option<String>,
+    /// Of this domain's challenge and error pages; `None` follows the global `page_language`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page_language: Option<String>,
 }
 
 impl ChallengeConfig {
@@ -1525,6 +1533,7 @@ impl Default for ChallengeConfig {
             min_solve_time_ms: 400,
             turnstile_site_key: None,
             turnstile_secret_key: None,
+            page_language: None,
         }
     }
 }

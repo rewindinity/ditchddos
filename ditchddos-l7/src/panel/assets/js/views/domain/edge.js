@@ -18,18 +18,19 @@ import {
   toggle,
 } from "../../ui.js";
 import { loadDomain, missing } from "./common.js";
+import { t } from "../../i18n.js";
 
-const MATCH_TYPES = [["exact", "Exact"], ["prefix", "Prefix"], ["regex", "Regex"]];
-const OPS = [["set", "Set"], ["append", "Append"], ["set_if_absent", "Set if absent"], ["remove", "Remove"]];
-const TRISTATE = [["", "Inherit"], ["true", "Yes"], ["false", "No"]];
+const MATCH_TYPES = [["exact", t("Exact")], ["prefix", t("Prefix")], ["regex", t("Regex")]];
+const OPS = [["set", t("Set")], ["append", t("Append")], ["set_if_absent", t("Set if absent")], ["remove", t("Remove")]];
+const TRISTATE = [["", t("Inherit")], ["true", t("Yes")], ["false", t("No")]];
 const ERROR_AT = /^(headers\.request|headers\.response|cors\.paths)\[(\d+)\]/;
 const CHECK_DELAY_MS = 400;
 const OUTCOMES = {
-  backend: "CORS is off here, so the backend answers the preflight.",
-  same_origin: "That is this site's own origin, so it is not a cross-origin request.",
-  allowed: "Allowed. The edge answers the preflight itself.",
-  refused: "Refused. The edge answers without CORS headers, so the browser blocks the request.",
-  forbidden: "Forbidden. The edge answers 403 and the request never reaches the backend.",
+  backend: t("CORS is off here, so the backend answers the preflight."),
+  same_origin: t("That is this site's own origin, so it is not a cross-origin request."),
+  allowed: t("Allowed. The edge answers the preflight itself."),
+  refused: t("Refused. The edge answers without CORS headers, so the browser blocks the request."),
+  forbidden: t("Forbidden. The edge answers 403 and the request never reaches the backend."),
 };
 
 const commaList = (values) => (values ?? []).join(", ");
@@ -59,34 +60,34 @@ function corsPathRules(cors, touch, errors) {
         if (value.trim() === "") delete rule[key];
         else rule[key] = parseList(value);
         touch();
-      }, { placeholder: "Inherit", "aria-label": key });
+      }, { placeholder: t("Inherit"), "aria-label": key });
     holder.replaceChildren(
       cors.paths.length === 0
-        ? el("p.hint", "Every path uses the settings above.")
+        ? el("p.hint", t("Every path uses the settings above."))
         : table(
             [
               {
-                title: "Path",
+                title: t("Path"),
                 cell: (rule) => el(
                   "div",
                   el(
                     "div.action-control",
-                    select(rule.match_type, MATCH_TYPES, (value) => { rule.match_type = value; touch(); }, { "aria-label": "Match type" }),
-                    input(rule.pattern, (value) => { rule.pattern = value; touch(); }, { class: "input mono", "aria-label": "Path pattern", placeholder: "/api/" }),
+                    select(rule.match_type, MATCH_TYPES, (value) => { rule.match_type = value; touch(); }, { "aria-label": t("Match type") }),
+                    input(rule.pattern, (value) => { rule.pattern = value; touch(); }, { class: "input mono", "aria-label": t("Path pattern"), placeholder: "/api/" }),
                   ),
                   errors.render(`cors.paths[${rule[INDEX]}]`),
                 ),
               },
-              { title: "Origins", cell: (rule) => optionalList(rule, "allowed_origins") },
-              { title: "Methods", cell: (rule) => optionalList(rule, "allowed_methods") },
-              { title: "Headers", cell: (rule) => optionalList(rule, "allowed_headers") },
+              { title: t("Origins"), cell: (rule) => optionalList(rule, "allowed_origins") },
+              { title: t("Methods"), cell: (rule) => optionalList(rule, "allowed_methods") },
+              { title: t("Headers"), cell: (rule) => optionalList(rule, "allowed_headers") },
               {
-                title: "Credentials",
+                title: t("Credentials"),
                 cell: (rule) => select(rule.allow_credentials === undefined ? "" : String(rule.allow_credentials), TRISTATE, (value) => {
                   if (value === "") delete rule.allow_credentials;
                   else rule.allow_credentials = value === "true";
                   touch();
-                }, { "aria-label": "Credentials" }),
+                }, { "aria-label": t("Credentials") }),
               },
               {
                 title: "",
@@ -94,12 +95,12 @@ function corsPathRules(cors, touch, errors) {
                   cors.paths = cors.paths.filter((other) => other !== rule);
                   draw();
                   touch();
-                }, { name: "bx-x", title: "Remove this override", kind: "quiet" }),
+                }, { name: "bx-x", title: t("Remove this override"), kind: "quiet" }),
               },
             ],
             cors.paths.map((rule, index) => Object.assign(rule, { [INDEX]: index })),
           ),
-      button("Add path override", async () => {
+      button(t("Add path override"), async () => {
         cors.paths.push({ match_type: "prefix", pattern: "" });
         draw();
         touch();
@@ -119,31 +120,31 @@ function corsSection(cors, touch, errors, preview) {
     touch();
   };
   fields.append(
-    field("Allowed origins", linesInput(cors.allowed_origins, set("allowed_origins"), { class: "input mono", rows: 3, placeholder: "https://app.example.com" }), "One per line. https://*.example.com covers one subdomain level; * cannot go with credentials."),
+    field(t("Allowed origins"), linesInput(cors.allowed_origins, set("allowed_origins"), { class: "input mono", rows: 3, placeholder: "https://app.example.com" }), t("One per line. https://*.example.com covers one subdomain level; * cannot go with credentials.")),
     el(
       "div.field-grid",
-      field("Methods", input(commaList(cors.allowed_methods), (value) => set("allowed_methods")(parseList(value)))),
-      field("Request headers", input(commaList(cors.allowed_headers), (value) => set("allowed_headers")(parseList(value)), { placeholder: "Content-Type, Authorization" })),
-      field("Exposed headers", input(commaList(cors.expose_headers), (value) => set("expose_headers")(parseList(value)))),
-      field("Cache preflights for (seconds)", numberInput(cors.max_age_secs, set("max_age_secs"))),
-      field("Other origins", select(cors.rejected_origin, [["omit_headers", "Answer without CORS headers"], ["forbid", "Refuse with 403"]], set("rejected_origin"))),
+      field(t("Methods"), input(commaList(cors.allowed_methods), (value) => set("allowed_methods")(parseList(value)))),
+      field(t("Request headers"), input(commaList(cors.allowed_headers), (value) => set("allowed_headers")(parseList(value)), { placeholder: "Content-Type, Authorization" })),
+      field(t("Exposed headers"), input(commaList(cors.expose_headers), (value) => set("expose_headers")(parseList(value)))),
+      field(t("Cache preflights for (seconds)"), numberInput(cors.max_age_secs, set("max_age_secs"))),
+      field(t("Other origins"), select(cors.rejected_origin, [["omit_headers", t("Answer without CORS headers")], ["forbid", t("Refuse with 403")]], set("rejected_origin"))),
     ),
-    toggle(cors.allow_credentials, set("allow_credentials"), "Allow cookies and credentials"),
-    toggle(cors.allow_private_network, set("allow_private_network"), "Allow private network access", "Answers the Private Network Access preflight of a public page calling this site."),
-    toggle(cors.cors_on_errors, set("cors_on_errors"), "Add CORS headers to DitchDDoS's own errors", "So a script reads a 403 or 429 instead of an opaque network error."),
-    el("h3.subhead", "Path overrides"),
-    el("p.hint", "The first matching path replaces only the fields it sets."),
+    toggle(cors.allow_credentials, set("allow_credentials"), t("Allow cookies and credentials")),
+    toggle(cors.allow_private_network, set("allow_private_network"), t("Allow private network access"), t("Answers the Private Network Access preflight of a public page calling this site.")),
+    toggle(cors.cors_on_errors, set("cors_on_errors"), t("Add CORS headers to DitchDDoS's own errors"), t("So a script reads a 403 or 429 instead of an opaque network error.")),
+    el("h3.subhead", t("Path overrides")),
+    el("p.hint", t("The first matching path replaces only the fields it sets.")),
     corsPathRules(cors, touch, errors),
     preview,
   );
   return section(
     "CORS",
-    "With the edge mode, DitchDDoS answers preflights and writes every Access-Control header itself, before the WAF and the backend.",
-    segmented(cors.mode, [["off", "Leave to the backend"], ["edge", "Answer at the edge"]], (value) => {
+    t("With the edge mode, DitchDDoS answers preflights and writes every Access-Control header itself, before the WAF and the backend."),
+    segmented(cors.mode, [["off", t("Leave to the backend")], ["edge", t("Answer at the edge")]], (value) => {
       cors.mode = value;
       fields.hidden = value !== "edge";
       touch();
-    }, "CORS mode"),
+    }, t("CORS mode")),
     errors.render("cors"),
     fields,
   );
@@ -154,13 +155,13 @@ function previewPanel(state, run) {
   const values = state.preview;
   const node = el(
     "div.preview",
-    el("h3.subhead", "Preview a preflight"),
+    el("h3.subhead", t("Preview a preflight")),
     el(
       "div.field-grid",
-      field("Origin", input(values.origin, (value) => { values.origin = value; run(); }, { class: "input mono", placeholder: "https://app.example.com" })),
-      field("Method", input(values.method, (value) => { values.method = value; run(); })),
-      field("Path", input(values.path, (value) => { values.path = value; run(); }, { class: "input mono" })),
-      field("Request headers", input(values.request_headers, (value) => { values.request_headers = value; run(); }, { placeholder: "content-type" })),
+      field(t("Origin"), input(values.origin, (value) => { values.origin = value; run(); }, { class: "input mono", placeholder: "https://app.example.com" })),
+      field(t("Method"), input(values.method, (value) => { values.method = value; run(); })),
+      field(t("Path"), input(values.path, (value) => { values.path = value; run(); }, { class: "input mono" })),
+      field(t("Request headers"), input(values.request_headers, (value) => { values.request_headers = value; run(); }, { placeholder: "content-type" })),
     ),
     result,
   );
@@ -168,11 +169,11 @@ function previewPanel(state, run) {
     node,
     show(preview) {
       if (!values.origin.trim()) {
-        result.replaceChildren(el("p.hint", "Enter an origin to see the answer."));
+        result.replaceChildren(el("p.hint", t("Enter an origin to see the answer.")));
         return;
       }
       if (!preview) {
-        result.replaceChildren(el("p.hint", "Fix the CORS errors above to see a preview."));
+        result.replaceChildren(el("p.hint", t("Fix the CORS errors above to see a preview.")));
         return;
       }
       result.replaceChildren(
@@ -208,58 +209,58 @@ function ruleTable(rules, side, touch, errors, onChange) {
         "div.rule-when",
         el(
           "div.action-control",
-          select(when.match_type ?? "prefix", MATCH_TYPES, (value) => { when.match_type = value; tidy(); }, { "aria-label": "Path match" }),
-          input(when.pattern ?? "", (value) => { when.pattern = value.trim(); tidy(); }, { class: "input mono", placeholder: "Any path", "aria-label": "Path" }),
+          select(when.match_type ?? "prefix", MATCH_TYPES, (value) => { when.match_type = value; tidy(); }, { "aria-label": t("Path match") }),
+          input(when.pattern ?? "", (value) => { when.pattern = value.trim(); tidy(); }, { class: "input mono", placeholder: t("Any path"), "aria-label": t("Path") }),
         ),
         el(
           "div.action-control",
-          input(commaList(when.methods), (value) => { when.methods = parseList(value); tidy(); }, { placeholder: "Any method", "aria-label": "Methods" }),
+          input(commaList(when.methods), (value) => { when.methods = parseList(value); tidy(); }, { placeholder: t("Any method"), "aria-label": t("Methods") }),
           side === "response" &&
-            input(when.status ?? "", (value) => { when.status = value.trim(); tidy(); }, { placeholder: "Any status, 5xx", "aria-label": "Status" }),
+            input(when.status ?? "", (value) => { when.status = value.trim(); tidy(); }, { placeholder: t("Any status, 5xx"), "aria-label": t("Status") }),
         ),
       );
     };
     holder.replaceChildren(
       list.length === 0
-        ? el("p.hint", "No rules.")
+        ? el("p.hint", t("No rules."))
         : table(
             [
               {
-                title: "Operation",
+                title: t("Operation"),
                 cell: (rule) => select(rule.op, OPS, (value) => {
                   rule.op = value;
                   if (value === "remove") delete rule.value;
                   draw();
                   touch();
-                }, { "aria-label": "Operation" }),
+                }, { "aria-label": t("Operation") }),
               },
               {
-                title: "Header",
+                title: t("Header"),
                 cell: (rule) => el(
                   "div",
-                  input(rule.name, (value) => { rule.name = value; touch(); }, { class: "input mono", "aria-label": "Header name", placeholder: rule.op === "remove" ? "X-Powered-By or X-Debug-*" : "X-Frame-Options" }),
+                  input(rule.name, (value) => { rule.name = value; touch(); }, { class: "input mono", "aria-label": t("Header name"), placeholder: rule.op === "remove" ? t("X-Powered-By or X-Debug-*") : "X-Frame-Options" }),
                   errors.render(`headers.${side}[${rule[INDEX]}]`),
                 ),
               },
               {
-                title: "Value",
+                title: t("Value"),
                 cell: (rule) => rule.op === "remove"
-                  ? el("span.hint", "None")
-                  : input(rule.value ?? "", (value) => { rule.value = value; touch(); }, { class: "input mono", "aria-label": "Header value", placeholder: "{client_ip}" }),
+                  ? el("span.hint", t("None"))
+                  : input(rule.value ?? "", (value) => { rule.value = value; touch(); }, { class: "input mono", "aria-label": t("Header value"), placeholder: "{client_ip}" }),
               },
-              { title: "When", cell: condition },
+              { title: t("When"), cell: condition },
               {
                 title: "",
                 cell: (rule) => button("", async () => {
                   onChange(list.filter((other) => other !== rule));
                   draw();
                   touch();
-                }, { name: "bx-x", title: "Remove this rule", kind: "quiet" }),
+                }, { name: "bx-x", title: t("Remove this rule"), kind: "quiet" }),
               },
             ],
             list.map((rule, index) => Object.assign(rule, { [INDEX]: index })),
           ),
-      button("Add rule", async () => {
+      button(t("Add rule"), async () => {
         onChange([...list, { op: "set", name: "", value: "" }]);
         draw();
         touch();
@@ -275,16 +276,16 @@ function headersSection(headers, touch, errors) {
   const response = ruleTable(() => headers.response, "response", touch, errors, (rules) => { headers.response = rules; });
   return {
     node: section(
-      "Header rules",
-      "Values may use {client_ip}, {country}, {ray_id}, {ja4}, {scheme}, {host} and {domain}. Forwarding headers such as X-Forwarded-For cannot be changed.",
-      field("Security headers", segmented(headers.security_preset, [["off", "Off"], ["basic", "Basic"], ["strict", "Strict"]], (value) => {
+      t("Header rules"),
+      t("Values may use {client_ip}, {country}, {ray_id}, {ja4}, {scheme}, {host} and {domain}. Forwarding headers such as X-Forwarded-For cannot be changed."),
+      field(t("Security headers"), segmented(headers.security_preset, [["off", t("Off")], ["basic", t("Basic")], ["strict", t("Strict")]], (value) => {
         headers.security_preset = value;
         touch();
-      }, "Security preset"), "Basic adds X-Content-Type-Options, Referrer-Policy and X-Frame-Options; strict adds HSTS and Cross-Origin-Opener-Policy. They fill only headers the backend did not send."),
-      toggle(headers.apply_to_errors, (value) => { headers.apply_to_errors = value; touch(); }, "Apply response rules to DitchDDoS's own errors"),
-      el("h3.subhead", "Request, sent to the backend"),
+      }, t("Security preset")), t("Basic adds X-Content-Type-Options, Referrer-Policy and X-Frame-Options; strict adds HSTS and Cross-Origin-Opener-Policy. They fill only headers the backend did not send.")),
+      toggle(headers.apply_to_errors, (value) => { headers.apply_to_errors = value; touch(); }, t("Apply response rules to DitchDDoS's own errors")),
+      el("h3.subhead", t("Request, sent to the backend")),
       request.node,
-      el("h3.subhead", "Response, sent to the visitor"),
+      el("h3.subhead", t("Response, sent to the visitor")),
       response.node,
     ),
   };
@@ -295,7 +296,7 @@ export async function render(root, { domain: name }) {
   try {
     view = await loadDomain(name);
   } catch (err) {
-    root.append(notice("bad", "This domain could not be loaded", err.message));
+    root.append(notice("bad", t("This domain could not be loaded"), err.message));
     return null;
   }
   if (!view) {
@@ -323,7 +324,7 @@ export async function render(root, { domain: name }) {
         holder.replaceChildren(...messages.map((message) => el("li", message)));
       }
       general.replaceChildren(
-        ...rest.filter((message) => !message.startsWith("cors")).map((message) => notice("bad", "This domain has an error", message)),
+        ...rest.filter((message) => !message.startsWith("cors")).map((message) => notice("bad", t("This domain has an error"), message)),
       );
     },
   };
@@ -335,7 +336,7 @@ export async function render(root, { domain: name }) {
       errors.show(report.errors);
       previewer?.show(report.preview);
     } catch (err) {
-      general.replaceChildren(notice("bad", "The rules could not be checked", err.message));
+      general.replaceChildren(notice("bad", t("The rules could not be checked"), err.message));
     }
   }
   const scheduleCheck = () => {
@@ -345,7 +346,7 @@ export async function render(root, { domain: name }) {
 
   const form = editor(async () => {
     view = await api.updateDomain(current, view.domain, view.revision);
-    toast("CORS and header rules saved");
+    toast(t("CORS and header rules saved"));
     // The controls hold the previous object, so a later edit would never reach this one.
     draw();
   });
@@ -374,7 +375,7 @@ export async function render(root, { domain: name }) {
   draw();
 
   root.append(
-    header("CORS & headers", "Cross-origin requests answered at the edge, and headers added, changed or removed on the way to the backend and back."),
+    header(t("CORS & headers"), t("Cross-origin requests answered at the edge, and headers added, changed or removed on the way to the backend and back.")),
     body,
     form.bar,
   );

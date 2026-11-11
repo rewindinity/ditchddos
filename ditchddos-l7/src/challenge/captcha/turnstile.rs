@@ -31,17 +31,18 @@ const MAX_CONCURRENT_VERIFICATIONS: usize = 128;
 static POLICY: LazyLock<HeaderValue> =
     LazyLock::new(|| script_policy(Some(PAGE_SCRIPT), Some(CLOUDFLARE_ORIGIN)));
 
-pub(super) fn puzzle(site_key: &str) -> Puzzle {
+pub(super) fn puzzle(site_key: &str, l: &crate::i18n::Locale) -> Puzzle {
     let site_key = escape_html(site_key);
 
     Puzzle {
         answer: Answer::Widget,
         ttl_ms: TTL_MS,
         view: View {
-            heading: "Security check".to_string(),
+            heading: l.tr("Security check").to_owned(),
             style: String::new(),
             fields: format!(
-                r#"<div class="cf-turnstile" data-sitekey="{site_key}" data-callback="ditchTurnstileSolved"></div><script src="{API_SCRIPT_URL}" async defer></script><noscript><p>Please enable JavaScript to continue.</p></noscript>"#
+                r#"<div class="cf-turnstile" data-sitekey="{site_key}" data-callback="ditchTurnstileSolved"></div><script src="{API_SCRIPT_URL}" async defer></script>{noscript}"#,
+                noscript = super::super::web::noscript(l),
             ),
             script: Some(PAGE_SCRIPT),
             policy: POLICY.clone(),
@@ -162,7 +163,7 @@ mod tests {
 
     #[test]
     fn the_page_escapes_the_site_key_and_loads_the_official_script() {
-        let puzzle = puzzle(r#"0x4A"><script>"#);
+        let puzzle = puzzle(r#"0x4A"><script>"#, crate::i18n::source());
 
         assert!(puzzle.view.fields.contains("0x4A&quot;&gt;&lt;script&gt;"));
         assert!(puzzle.view.fields.contains(API_SCRIPT_URL));
@@ -171,7 +172,7 @@ mod tests {
 
     #[test]
     fn the_callback_the_widget_calls_is_the_one_the_page_defines() {
-        let puzzle = puzzle("0x4A");
+        let puzzle = puzzle("0x4A", crate::i18n::source());
 
         assert!(
             puzzle

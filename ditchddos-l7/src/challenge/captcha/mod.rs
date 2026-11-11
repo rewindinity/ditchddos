@@ -10,6 +10,7 @@ use super::web::{
     Form, PostForm, back_to_page, bad_form, escape_html, html_response, not_found, read_post_form,
 };
 use crate::config::{ChallengeType, DomainConfig};
+use crate::i18n::{Locale, PerLocale};
 use crate::server::handler::{ReqBody, RespBody};
 use crate::server::metadata::RequestContext;
 use base64::Engine;
@@ -112,8 +113,13 @@ struct PageParts {
     tail: String,
 }
 
-static PAGE: LazyLock<PageParts> = LazyLock::new(|| {
-    let source = PAGE_SOURCE.replace("{{verify_path}}", VERIFY_CAPTCHA_PATH);
+static PAGES: LazyLock<PerLocale<PageParts>> = LazyLock::new(|| PerLocale::new(page_parts));
+
+fn page_parts(l: &Locale) -> PageParts {
+    let source = PAGE_SOURCE
+        .replace("{{lang}}", l.code())
+        .replace("{{title}}", &super::web::html(l, "Security check"))
+        .replace("{{verify_path}}", VERIFY_CAPTCHA_PATH);
     let split = |source: &str, slot: &str| {
         let (head, rest) = source.split_once(slot).expect("page slot");
         (head.to_owned(), rest.to_owned())
@@ -136,7 +142,7 @@ static PAGE: LazyLock<PageParts> = LazyLock::new(|| {
         before_script,
         tail,
     }
-});
+}
 
 pub(super) fn challenge_page(
     key: &ClearanceKey,
@@ -148,13 +154,14 @@ pub(super) fn challenge_page(
     let challenge = &ctx.domain()?.challenge;
     let binding = ClientBinding::capture(headers, ctx)?;
     let mut rng = Entropy::new()?;
+    let locale = super::web::page_locale(ctx, headers);
 
     let puzzle = match kind {
-        ChallengeType::TotalBasic => basic::puzzle(),
-        ChallengeType::Math => math::puzzle(&mut rng),
-        ChallengeType::Color => color::puzzle(&mut rng),
-        ChallengeType::Balloons => balloons::puzzle(&mut rng),
-        ChallengeType::Turnstile => turnstile::puzzle(challenge.usable_turnstile_keys()?.0),
+        ChallengeType::TotalBasic => basic::puzzle(locale),
+        ChallengeType::Math => math::puzzle(&mut rng, locale),
+        ChallengeType::Color => color::puzzle(&mut rng, locale),
+        ChallengeType::Balloons => balloons::puzzle(&mut rng, locale),
+        ChallengeType::Turnstile => turnstile::puzzle(challenge.usable_turnstile_keys()?.0, locale),
         ChallengeType::JsPow => return None,
     };
 
@@ -181,14 +188,14 @@ pub(super) fn challenge_page(
     } = puzzle.view;
     let script_tag = script.map_or_else(String::new, |script| format!("<script>{script}</script>"));
 
-    let page = &*PAGE;
+    let page = PAGES.get(locale);
     let html = [
         page.before_style.as_str(),
         &style,
         &page.before_heading,
-        &heading,
+        &escape_html(&heading),
         &page.before_notice,
-        super::web::notice(ctx),
+        super::web::notice(ctx, locale),
         &page.before_token,
         &token_field,
         &page.before_return_to,
@@ -495,11 +502,11 @@ mod tests {
     fn the_buffer_outlasts_the_largest_page() {
         let mut rng = entropy();
 
-        let _ = color::puzzle(&mut rng);
+        let _ = color::puzzle(&mut rng, crate::i18n::source());
         assert!(rng.position * 3 < ENTROPY_BYTES, "{}", rng.position);
 
         let mut rng = entropy();
-        let _ = math::puzzle(&mut rng);
+        let _ = math::puzzle(&mut rng, crate::i18n::source());
         let _ = basic::locked_token(&"t".repeat(66), &mut rng);
         assert!(rng.position < ENTROPY_BYTES, "{}", rng.position);
     }

@@ -1,6 +1,6 @@
 import { api } from "../api.js";
 import { clear, el } from "../dom.js";
-import { compact, count, dateTime, duration } from "../format.js";
+import { compact, count, dateTime, duration, layerName } from "../format.js";
 import {
   button,
   editor,
@@ -17,25 +17,26 @@ import {
   toast,
   toggle,
 } from "../ui.js";
+import { LANGUAGES, t, tn } from "../i18n.js";
 
 const EVENTS = [
-  ["attack_l7", "Attacks on a domain"],
-  ["attack_l3", "Packet floods at L3"],
-  ["cert_renewal_failed", "A certificate renewal failed"],
-  ["cert_expiring", "A certificate is about to expire"],
-  ["node_down", "A worker stopped syncing"],
-  ["xdp_not_enforced", "XDP stopped dropping packets"],
-  ["telemetry_down", "The statistics database is unreachable"],
-  ["feed_update_failed", "An IP set feed stopped updating"],
-  ["feed_held", "A feed update shrank the list and waits for review"],
-  ["under_attack_on", "Under Attack mode turned on"],
-  ["under_attack_off", "Under Attack mode turned off"],
+  ["attack_l7", t("Attacks on a domain")],
+  ["attack_l3", t("Packet floods at L3")],
+  ["cert_renewal_failed", t("A certificate renewal failed")],
+  ["cert_expiring", t("A certificate is about to expire")],
+  ["node_down", t("A worker stopped syncing")],
+  ["xdp_not_enforced", t("XDP stopped dropping packets")],
+  ["telemetry_down", t("The statistics database is unreachable")],
+  ["feed_update_failed", t("An IP set feed stopped updating")],
+  ["feed_held", t("A feed update shrank the list and waits for review")],
+  ["under_attack_on", t("Under Attack mode turned on")],
+  ["under_attack_off", t("Under Attack mode turned off")],
 ];
-const MODES = [["baseline", "Above normal traffic"], ["fixed", "Above fixed thresholds"]];
+const MODES = [["baseline", t("Above normal traffic")], ["fixed", t("Above fixed thresholds")]];
 const DOMAIN_EVENTS = ["attack_l7", "cert_renewal_failed", "cert_expiring", "under_attack_on", "under_attack_off"];
-const PRIORITIES = [["min", "Min"], ["low", "Low"], ["default", "Default"], ["high", "High"], ["urgent", "Urgent"]];
-const NTFY_AUTH = [["none", "None"], ["token", "Access token"], ["basic", "Username and password"]];
-const SMTP_TLS = [["starttls", "STARTTLS"], ["tls", "TLS"], ["none", "None (local relay only)"]];
+const PRIORITIES = [["min", t("Min")], ["low", t("Low")], ["default", t("Default")], ["high", t("High")], ["urgent", t("Urgent")]];
+const NTFY_AUTH = [["none", t("None")], ["token", t("Access token")], ["basic", t("Username and password")]];
+const SMTP_TLS = [["starttls", "STARTTLS"], ["tls", "TLS"], ["none", t("None (local relay only)")]];
 const SMTP_PORTS = { starttls: 587, tls: 465, none: 25 };
 
 const parseList = (text) => text.split(/[\s,]+/).map((part) => part.trim()).filter(Boolean);
@@ -53,6 +54,7 @@ const KINDS = {
       events: hook.events,
       domains: hook.domains ?? [],
       mentions: hook.mentions ?? [],
+      language: hook.language || null,
     }),
   },
   ntfy: {
@@ -76,10 +78,11 @@ const KINDS = {
       tags: ntfy.tags ?? [],
       events: ntfy.events,
       domains: ntfy.domains ?? [],
+      language: ntfy.language || null,
     }),
   },
   email: {
-    label: "Email",
+    label: t("Email"),
     list: "email",
     fresh: (domains, events) => ({
       name: "", smtp_host: "", smtp_port: 587, tls: "starttls", username: null, password_set: false,
@@ -98,6 +101,7 @@ const KINDS = {
       to: email.to ?? [],
       events: email.events,
       domains: email.domains ?? [],
+      language: email.language || null,
     }),
   },
 };
@@ -105,21 +109,21 @@ const KINDS = {
 const secret = (isSet, placeholder) => ({
   type: "password",
   autocomplete: "off",
-  placeholder: isSet ? "Saved. Leave empty to keep it." : placeholder,
+  placeholder: isSet ? t("Saved. Leave empty to keep it.") : placeholder,
 });
 
 function domainChoice(channel, domainNames, touch) {
   const summary = el("summary");
   const label = () => {
     const chosen = channel.domains ?? [];
-    summary.textContent = chosen.length === 0 ? "Every domain" : chosen.join(", ");
+    summary.textContent = chosen.length === 0 ? t("Every domain") : chosen.join(", ");
   };
   label();
   const known = [...new Set([...domainNames, ...(channel.domains ?? [])])].sort();
-  return field("Domains", el(
+  return field(t("Domains"), el(
     "details.ua-limits",
     summary,
-    el("p.hint", "Leave all off for every domain. Node events, such as a worker going down, always go out."),
+    el("p.hint", t("Leave all off for every domain. Node events, such as a worker going down, always go out.")),
     el(
       "div.toggle-list",
       known.map((name) => toggle((channel.domains ?? []).includes(name), (on) => {
@@ -136,11 +140,11 @@ function domainChoice(channel, domainNames, touch) {
 
 function discordFields(hook, touch) {
   return [
-    field("Webhook URL", input("", (value) => { hook.webhook_url = value; touch(); }, secret(hook.url_set, "https://discord.com/api/webhooks/…"))),
-    field("Mentions", input((hook.mentions ?? []).join(" "), (value) => { hook.mentions = parseList(value); touch(); }, {
+    field(t("Webhook URL"), input("", (value) => { hook.webhook_url = value; touch(); }, secret(hook.url_set, "https://discord.com/api/webhooks/…"))),
+    field(t("Mentions"), input((hook.mentions ?? []).join(" "), (value) => { hook.mentions = parseList(value); touch(); }, {
       class: "input mono",
       placeholder: "<@&ROLE_ID> <@USER_ID>",
-    }), "Pinged when an attack starts or an alert fires. A role as <@&ID>, a user as <@ID>."),
+    }), t("Pinged when an attack starts or an alert fires. A role as <@&ID>, a user as <@ID>.")),
   ];
 }
 
@@ -149,22 +153,22 @@ function ntfyFields(ntfy, touch) {
   const drawAuth = () => {
     auth.replaceChildren(
       ...(ntfy.auth === "token"
-        ? [field("Access token", input("", (value) => { ntfy.access_token = value.trim(); touch(); }, { ...secret(ntfy.token_set, "tk_…"), class: "input mono" }))]
+        ? [field(t("Access token"), input("", (value) => { ntfy.access_token = value.trim(); touch(); }, { ...secret(ntfy.token_set, "tk_…"), class: "input mono" }))]
         : ntfy.auth === "basic"
           ? [
-              field("Username", input(ntfy.username ?? "", (value) => { ntfy.username = value.trim() || null; touch(); }, { autocomplete: "off" })),
-              field("Password", input("", (value) => { ntfy.password = value; touch(); }, secret(ntfy.password_set, "Password"))),
+              field(t("Username"), input(ntfy.username ?? "", (value) => { ntfy.username = value.trim() || null; touch(); }, { autocomplete: "off" })),
+              field(t("Password"), input("", (value) => { ntfy.password = value; touch(); }, secret(ntfy.password_set, t("Password")))),
             ]
           : []),
     );
   };
   drawAuth();
   return [
-    field("Server", input(ntfy.server_url, (value) => { ntfy.server_url = value; touch(); }, { class: "input mono", placeholder: "https://ntfy.sh" })),
-    field("Topic", input(ntfy.topic, (value) => { ntfy.topic = value; touch(); }, { class: "input mono", required: true }), "Anyone who knows a topic on ntfy.sh can read it; pick a hard one to guess, or protect it."),
-    field("Priority", select(ntfy.priority, PRIORITIES, (value) => { ntfy.priority = value; touch(); }), "For attacks starting and alerts. Other messages go out at most at Default."),
-    field("Tags", input((ntfy.tags ?? []).join(", "), (value) => { ntfy.tags = value.split(",").map((tag) => tag.trim()).filter(Boolean); touch(); }, { placeholder: "shield, prod" })),
-    field("Sign in", select(ntfy.auth, NTFY_AUTH, (value) => { ntfy.auth = value; drawAuth(); touch(); })),
+    field(t("Server"), input(ntfy.server_url, (value) => { ntfy.server_url = value; touch(); }, { class: "input mono", placeholder: "https://ntfy.sh" })),
+    field(t("Topic"), input(ntfy.topic, (value) => { ntfy.topic = value; touch(); }, { class: "input mono", required: true }), t("Anyone who knows a topic on ntfy.sh can read it; pick a hard one to guess, or protect it.")),
+    field(t("Priority"), select(ntfy.priority, PRIORITIES, (value) => { ntfy.priority = value; touch(); }), t("For attacks starting and alerts. Other messages go out at most at Default.")),
+    field(t("Tags"), input((ntfy.tags ?? []).join(", "), (value) => { ntfy.tags = value.split(",").map((tag) => tag.trim()).filter(Boolean); touch(); }, { placeholder: "shield, prod" })),
+    field(t("Sign in"), select(ntfy.auth, NTFY_AUTH, (value) => { ntfy.auth = value; drawAuth(); touch(); })),
     auth,
   ];
 }
@@ -172,20 +176,20 @@ function ntfyFields(ntfy, touch) {
 function emailFields(email, touch) {
   const port = numberInput(email.smtp_port, (value) => { email.smtp_port = value; touch(); }, { min: 1, max: 65535 });
   return [
-    field("SMTP server", input(email.smtp_host, (value) => { email.smtp_host = value.trim(); touch(); }, { class: "input mono", placeholder: "smtp.example.com" })),
-    field("Encryption", select(email.tls, SMTP_TLS, (value) => {
+    field(t("SMTP server"), input(email.smtp_host, (value) => { email.smtp_host = value.trim(); touch(); }, { class: "input mono", placeholder: "smtp.example.com" })),
+    field(t("Encryption"), select(email.tls, SMTP_TLS, (value) => {
       if (Number(email.smtp_port) === SMTP_PORTS[email.tls]) {
         email.smtp_port = SMTP_PORTS[value];
         port.value = String(email.smtp_port);
       }
       email.tls = value;
       touch();
-    }), "None sends in clear, so the panel takes it only for a relay on this host when it signs in."),
-    field("Port", port),
-    field("Username", input(email.username ?? "", (value) => { email.username = value.trim() || null; touch(); }, { autocomplete: "off", placeholder: "None" })),
-    field("Password", input("", (value) => { email.password = value; touch(); }, secret(email.password_set, "Password"))),
-    field("From", input(email.from, (value) => { email.from = value; touch(); }, { placeholder: "DitchDDoS <alerts@example.com>" })),
-    field("To", input((email.to ?? []).join(", "), (value) => { email.to = parseList(value); touch(); }, { placeholder: "oncall@example.com, ops@example.com" })),
+    }), t("None sends in clear, so the panel takes it only for a relay on this host when it signs in.")),
+    field(t("Port"), port),
+    field(t("Username"), input(email.username ?? "", (value) => { email.username = value.trim() || null; touch(); }, { autocomplete: "off", placeholder: t("None") })),
+    field(t("Password"), input("", (value) => { email.password = value; touch(); }, secret(email.password_set, t("Password")))),
+    field(t("From"), input(email.from, (value) => { email.from = value; touch(); }, { placeholder: "DitchDDoS <alerts@example.com>" })),
+    field(t("To"), input((email.to ?? []).join(", "), (value) => { email.to = parseList(value); touch(); }, { placeholder: "oncall@example.com, ops@example.com" })),
   ];
 }
 
@@ -206,21 +210,25 @@ function channelCard(kind, channel, remove, touch, domainNames) {
     el("p.channel-kind", spec.label, saved ? el("span.hint", saved) : null),
     el(
       "div.field-grid",
-      field("Name", input(channel.name, (value) => { channel.name = value; touch(); }, { required: true })),
+      field(t("Name"), input(channel.name, (value) => { channel.name = value; touch(); }, { required: true })),
       ...spec.fields(channel, touch),
     ),
     domainChoice(channel, domainNames, touch),
-    field("Events", events),
+    field(t("Language"), select(channel.language ?? "", [["", t("As for every channel")], ...LANGUAGES.map(({ code, name }) => [code, name])], (value) => {
+      channel.language = value || null;
+      touch();
+    })),
+    field(t("Events"), events),
     el(
       "div.table-tools",
       saved
-        ? button("Send test", async () => {
+        ? button(t("Send test"), async () => {
             const [delivery] = await api.testNotifications(kind, saved);
-            if (delivery?.error) toast(`${saved}: ${delivery.error}`, "bad");
-            else toast(`Sent a test to ${saved}`);
+            if (delivery?.error) toast(t("{channel}: {error}", { channel: saved, error: delivery.error }), "bad");
+            else toast(t("Sent a test to {saved}", { saved }));
           }, { name: "bx-send" })
-        : el("span.hint", "Save it to send a test."),
-      el("div.table-tools-end", button("Remove", remove, { kind: "danger", name: "bx-trash" })),
+        : el("span.hint", t("Save it to send a test.")),
+      el("div.table-tools-end", button(t("Remove"), remove, { kind: "danger", name: "bx-trash" })),
     ),
   );
 }
@@ -236,30 +244,30 @@ function thresholds(detection, domains, touch) {
     const unused = domains.filter((name) => !(name in detection.overrides));
     overrides.replaceChildren(
       names.length === 0
-        ? el("p.hint", "Every domain uses the thresholds above.")
+        ? el("p.hint", t("Every domain uses the thresholds above."))
         : table(
             [
-              { title: "Domain", cell: (name) => el("strong", name) },
+              { title: t("Domain"), cell: (name) => el("strong", name) },
               {
-                title: "Detect",
-                cell: (name) => select(detection.overrides[name].mode ?? "", [["", "As above"], ...MODES], (value) => {
+                title: t("Detect"),
+                cell: (name) => select(detection.overrides[name].mode ?? "", [["", t("As above")], ...MODES], (value) => {
                   detection.overrides[name].mode = value || null;
                   touch();
-                }, { "aria-label": `Mode for ${name}` }),
+                }, { "aria-label": t("Mode for {name}", { name }) }),
               },
               {
-                title: "At least (req/s)",
+                title: t("At least (req/s)"),
                 cell: (name) => input(detection.overrides[name].min_rps ?? "", (value) => {
                   detection.overrides[name].min_rps = value.trim() === "" ? null : Number(value);
                   touch();
-                }, { type: "number", min: 0, placeholder: String(detection.min_rps), "aria-label": `Minimum rate for ${name}` }),
+                }, { type: "number", min: 0, placeholder: String(detection.min_rps), "aria-label": t("Minimum rate for {name}", { name }) }),
               },
               {
-                title: "Times normal",
+                title: t("Times normal"),
                 cell: (name) => input(detection.overrides[name].baseline_multiplier ?? "", (value) => {
                   detection.overrides[name].baseline_multiplier = value.trim() === "" ? null : Number(value);
                   touch();
-                }, { type: "number", min: 0, step: "0.1", placeholder: String(detection.baseline_multiplier), "aria-label": `Multiplier for ${name}` }),
+                }, { type: "number", min: 0, step: "0.1", placeholder: String(detection.baseline_multiplier), "aria-label": t("Multiplier for {name}", { name }) }),
               },
               {
                 title: "",
@@ -267,89 +275,89 @@ function thresholds(detection, domains, touch) {
                   delete detection.overrides[name];
                   drawOverrides();
                   touch();
-                }, { name: "bx-x", title: `Remove the override of ${name}`, kind: "quiet" }),
+                }, { name: "bx-x", title: t("Remove the override of {name}", { name }), kind: "quiet" }),
               },
             ],
             names,
             { rowKey: (name) => name },
           ),
       unused.length > 0 &&
-        select("", [["", "Override a domain"], ...unused.map((name) => [name, name])], (value) => {
+        select("", [["", t("Override a domain")], ...unused.map((name) => [name, name])], (value) => {
           if (!value) return;
           detection.overrides[value] = {};
           drawOverrides();
           touch();
-        }, { "aria-label": "Override a domain" }),
+        }, { "aria-label": t("Override a domain") }),
     );
   };
   drawOverrides();
 
   return section(
-    "Attack detection",
-    "Every node detects on its own; the panel merges what they report and posts one incident.",
+    t("Attack detection"),
+    t("Every node detects on its own; the panel merges what they report and posts one incident."),
     el(
       "div.field-grid",
-      field("Detect", select(detection.mode, MODES, set("mode"))),
-      field("At least (requests/s)", numberInput(detection.min_rps, set("min_rps"))),
-      field("Times normal traffic", numberInput(detection.baseline_multiplier, set("baseline_multiplier"), { step: "0.1" })),
-      field("Blocked share that counts (%)", numberInput(Math.round(detection.blocked_ratio * 100), set("blocked_ratio", 0.01)), "Of the requests the WAF blocked or challenged."),
-      field("L3 drops that count (packets/s)", numberInput(detection.xdp_min_pps, set("xdp_min_pps"))),
-      field("Starts after (seconds)", numberInput(detection.start_after_secs, set("start_after_secs"))),
-      field("Ends after (seconds)", numberInput(detection.end_after_secs, set("end_after_secs"))),
-      field("Update the message every (seconds)", numberInput(detection.update_every_secs, set("update_every_secs"))),
+      field(t("Detect"), select(detection.mode, MODES, set("mode"))),
+      field(t("At least (requests/s)"), numberInput(detection.min_rps, set("min_rps"))),
+      field(t("Times normal traffic"), numberInput(detection.baseline_multiplier, set("baseline_multiplier"), { step: "0.1" })),
+      field(t("Blocked share that counts (%)"), numberInput(Math.round(detection.blocked_ratio * 100), set("blocked_ratio", 0.01)), t("Of the requests the WAF blocked or challenged.")),
+      field(t("L3 drops that count (packets/s)"), numberInput(detection.xdp_min_pps, set("xdp_min_pps"))),
+      field(t("Starts after (seconds)"), numberInput(detection.start_after_secs, set("start_after_secs"))),
+      field(t("Ends after (seconds)"), numberInput(detection.end_after_secs, set("end_after_secs"))),
+      field(t("Update the message every (seconds)"), numberInput(detection.update_every_secs, set("update_every_secs"))),
     ),
-    el("h3.subhead", "Per-domain alert thresholds"),
+    el("h3.subhead", t("Per-domain alert thresholds")),
     overrides,
   );
 }
 
 function top(list, label) {
   if (!list?.length) return null;
-  return el("div", el("span.hint", `${label}: `), list.slice(0, 3).map((hitter) => `${hitter.key} (${compact(hitter.count)})`).join(", "));
+  return el("div", el("span.hint", t("{label}: ", { label })), list.slice(0, 3).map((hitter) => `${hitter.key} (${compact(hitter.count)})`).join(", "));
 }
 
 function incidentsSection(incidents) {
   return section(
-    "Recent incidents",
-    "Kept by the panel since it started.",
+    t("Recent incidents"),
+    t("Kept by the panel since it started."),
     incidents.length === 0
-      ? empty("No incidents")
+      ? empty(t("No incidents"))
       : table(
           [
             {
-              title: "Started",
-              cell: (incident) => el("div", dateTime(incident.started_at), el("div.hint", incident.ended_at ? `lasted ${duration(incident.ended_at - incident.started_at)}` : "")),
+              title: t("Started"),
+              cell: (incident) => el("div", dateTime(incident.started_at), el("div.hint", incident.ended_at ? t("lasted {duration}", { duration: duration(incident.ended_at - incident.started_at) }) : "")),
             },
             {
-              title: "State",
-              cell: (incident) => (incident.ended_at ? statusDot("idle", "Ended") : statusDot("bad", "Ongoing")),
+              title: t("State"),
+              cell: (incident) => (incident.ended_at ? statusDot("idle", t("Ended")) : statusDot("bad", t("Ongoing"))),
             },
             {
-              title: "What",
+              title: t("What"),
               cell: (incident) => el(
                 "div",
-                el("strong", incident.kind === "l3" ? "Packet flood" : incident.domain ?? "Attack"),
-                el("div.hint", `${incident.layer}, on ${incident.nodes.join(", ")}`),
+                el("strong", incident.kind === "l3" ? t("Packet flood") : incident.domain ?? t("Attack")),
+                el("div.hint", t("{layer}, on {nodes}", { layer: layerName(incident.layer), nodes: incident.nodes.join(", ") })),
               ),
             },
             {
-              title: "Peak",
+              title: t("Peak"),
               cell: (incident) => (incident.kind === "l3"
-                ? `${compact(incident.peak.pps)} packets/s`
-                : `${compact(incident.peak.rps)} req/s, ${compact(incident.peak.blocked_rps)} blocked`),
+                ? t("{rate} packets/s", { rate: compact(incident.peak.pps) })
+                : t("{rate} req/s, {blocked} blocked", { rate: compact(incident.peak.rps), blocked: compact(incident.peak.blocked_rps) })),
             },
             {
-              title: "Summary",
+              title: t("Summary"),
               cell: (incident) => el(
                 "div.incident-summary",
                 incident.kind === "l3"
-                  ? el("div", `${count(incident.totals.dropped_packets)} packets dropped`)
-                  : el("div", `${count(incident.totals.requests)} requests, ${count(incident.totals.blocked)} blocked, ${count(incident.totals.bans)} bans`),
-                top(incident.top.ips, "Addresses"),
-                top(incident.top.countries, "Countries"),
-                top(incident.top.asns, "Networks"),
-                top(incident.top.rules, "Rules"),
-                top(incident.top.presets, "Presets"),
+                  ? el("div", tn(incident.totals.dropped_packets, "{n} packet dropped", "{n} packets dropped"))
+                  : el("div", t("Requests: {requests}, blocked: {blocked}, bans: {bans}", { requests: count(incident.totals.requests), blocked: count(incident.totals.blocked), bans: count(incident.totals.bans) })),
+                top(incident.top.ips, t("Addresses")),
+                top(incident.top.countries, t("Countries")),
+                top(incident.top.asns, t("Networks")),
+                top(incident.top.rules, t("Rules")),
+                top(incident.top.presets, t("Presets")),
               ),
             },
           ],
@@ -365,7 +373,7 @@ export async function render(root) {
   try {
     [data, domains] = await Promise.all([api.notifications(), api.domains()]);
   } catch (err) {
-    root.append(notice("bad", "Notifications could not be loaded", err.message));
+    root.append(notice("bad", t("Notifications could not be loaded"), err.message));
     return null;
   }
   const body = el("div");
@@ -373,10 +381,10 @@ export async function render(root) {
   let draft;
 
   const form = editor(async () => {
-    const payload = { attack_detection: draft.attack_detection };
+    const payload = { attack_detection: draft.attack_detection, language: draft.language };
     for (const [kind, spec] of Object.entries(KINDS)) payload[spec.list] = draft[spec.list].map(spec.payload);
     data = await api.updateNotifications(payload);
-    toast("Notifications saved");
+    toast(t("Notifications saved"));
     // The controls hold the previous object, so a later edit would never reach this one.
     draw();
   });
@@ -402,11 +410,11 @@ export async function render(root) {
         perDomain.push(...list.filter((channel) => (channel.domains ?? []).length).map(card(kind)));
         clear(global[kind]).append(
           ...(everywhere.length === 0
-            ? [el("p.hint", `No ${spec.label} channel for every domain.`)]
+            ? [el("p.hint", t("No {label} channel for every domain.", { label: spec.label }))]
             : everywhere.map(card(kind))),
         );
       }
-      clear(scoped).append(...(perDomain.length === 0 ? [el("p.hint", "No domain has a channel of its own.")] : perDomain));
+      clear(scoped).append(...(perDomain.length === 0 ? [el("p.hint", t("No domain has a channel of its own."))] : perDomain));
     };
     drawChannels();
 
@@ -418,34 +426,42 @@ export async function render(root) {
 
     clear(body).append(
       section(
-        "Discord webhooks",
-        "Every event from every domain: L7 and L3 attacks starting and ending, certificates, Under Attack mode, nodes and feeds. Attack messages are edited in place while they last.",
+        t("Alert language"),
+        t("What Discord, ntfy and email messages are written in. A channel can pick its own."),
+        field(t("Language"), select(draft.language, LANGUAGES.map(({ code, name }) => [code, name]), (value) => {
+          draft.language = value;
+          form.touch();
+        })),
+      ),
+      section(
+        t("Discord webhooks"),
+        t("Every event from every domain: L7 and L3 attacks starting and ending, certificates, Under Attack mode, nodes and feeds. Attack messages are edited in place while they last."),
         global.discord,
-        addButton("discord", "Add webhook"),
+        addButton("discord", t("Add webhook")),
       ),
       section(
-        "ntfy push",
-        "Push notifications to phones and desktops through ntfy.sh or your own ntfy server. An attack sends its start and its summary.",
+        t("ntfy push"),
+        t("Push notifications to phones and desktops through ntfy.sh or your own ntfy server. An attack sends its start and its summary."),
         global.ntfy,
-        addButton("ntfy", "Add ntfy topic"),
+        addButton("ntfy", t("Add ntfy topic")),
       ),
       section(
-        "Email",
-        "Alerts by SMTP. An attack sends its start and its summary.",
+        t("Email"),
+        t("Alerts by SMTP. An attack sends its start and its summary."),
         global.email,
-        addButton("email", "Add email channel"),
+        addButton("email", t("Add email channel")),
       ),
       section(
-        "Per-domain channels",
-        "A channel of its own for one domain or a few, such as the team that runs it. Their attack thresholds are set below.",
+        t("Per-domain channels"),
+        t("A channel of its own for one domain or a few, such as the team that runs it. Their attack thresholds are set below."),
         scoped,
         el(
           "div.table-tools",
-          select("", [["", "Pick a domain"], ...domainNames.map((name) => [name, name])], (value) => { adding = value; }, { "aria-label": "Domain for the new channel" }),
-          select(addingKind, Object.entries(KINDS).map(([kind, spec]) => [kind, spec.label]), (value) => { addingKind = value; }, { "aria-label": "Kind of the new channel" }),
-          button("Add channel for this domain", async () => {
+          select("", [["", t("Pick a domain")], ...domainNames.map((name) => [name, name])], (value) => { adding = value; }, { "aria-label": t("Domain for the new channel") }),
+          select(addingKind, Object.entries(KINDS).map(([kind, spec]) => [kind, spec.label]), (value) => { addingKind = value; }, { "aria-label": t("Kind of the new channel") }),
+          button(t("Add channel for this domain"), async () => {
             if (!adding) {
-              toast("Pick a domain first.", "bad");
+              toast(t("Pick a domain first."), "bad");
               return;
             }
             const channel = KINDS[addingKind].fresh([adding], [...DOMAIN_EVENTS]);
@@ -466,6 +482,6 @@ export async function render(root) {
     draw();
   });
   draw();
-  root.append(header("Notifications", "Where attacks and failures are reported, by Discord, ntfy or email, for every domain or for one."), body, form.bar);
+  root.append(header(t("Notifications"), t("Where attacks and failures are reported, by Discord, ntfy or email, for every domain or for one.")), body, form.bar);
   return () => form.clean();
 }

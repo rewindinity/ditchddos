@@ -18,25 +18,26 @@ import {
   toggle,
 } from "../ui.js";
 import { overrideFields } from "./xdplimits.js";
+import { t } from "../i18n.js";
 
 export const SWITCHES = [
-  ["on:900", "On for 15 min"],
-  ["on:3600", "On for 1 hour"],
-  ["on:21600", "On for 6 hours"],
-  ["on", "On until turned off"],
-  ["off:3600", "Off, hold automatic for 1 hour"],
-  ["off", "Off until changed"],
-  ["auto", "Back to automatic"],
+  ["on:900", t("On for 15 min")],
+  ["on:3600", t("On for 1 hour")],
+  ["on:21600", t("On for 6 hours")],
+  ["on", t("On until turned off")],
+  ["off:3600", t("Off, hold automatic for 1 hour")],
+  ["off", t("Off until changed")],
+  ["auto", t("Back to automatic")],
 ];
 const MATCH_TYPES = ["prefix", "exact", "regex"];
 const NEW_CLIENT_POLICIES = [
-  ["challenge", "Challenge them"],
-  ["drop", "Refuse them"],
+  ["challenge", t("Challenge them")],
+  ["drop", t("Refuse them")],
 ];
 
 const API_ACTIONS = [
-  ["pass", "Let them through, rate limits only"],
-  ["drop", "Block them"],
+  ["pass", t("Let them through, rate limits only")],
+  ["drop", t("Block them")],
 ];
 
 const now = () => Math.floor(Date.now() / 1000);
@@ -53,13 +54,15 @@ export async function applySwitch(domain, choice) {
     : await api.switchUnderAttack(body);
   announce();
   const named = SWITCHES.find(([value]) => value === choice)?.[1] ?? choice;
-  toast(`Under Attack mode for ${domain ?? "every domain"}: ${named.toLowerCase()}`);
+  toast(domain
+    ? t("Under Attack mode for {domain}: {change}", { domain, change: named })
+    : t("Under Attack mode for every domain: {change}", { change: named }));
   return view;
 }
 
 // A menu of switches that resets to its prompt, so the same choice can be made twice.
 export function switchPicker(domain, onSwitched) {
-  const picker = select("", [["", domain ? "Switch…" : "Switch every domain…"], ...SWITCHES], async (choice) => {
+  const picker = select("", [["", domain ? t("Switch…") : t("Switch every domain…")], ...SWITCHES], async (choice) => {
     if (!choice) return;
     picker.disabled = true;
     try {
@@ -70,36 +73,36 @@ export function switchPicker(domain, onSwitched) {
       picker.value = "";
       picker.disabled = false;
     }
-  }, { "aria-label": domain ? `Switch Under Attack mode for ${domain}` : "Switch Under Attack mode for every domain" });
+  }, { "aria-label": domain ? t("Switch Under Attack mode for {domain}", { domain }) : t("Switch Under Attack mode for every domain") });
   return picker;
 }
 
-const left = (until) => `${duration(Math.max(0, until - now()))} left`;
+const left = (until) => t("{duration} left", { duration: duration(Math.max(0, until - now())) });
 
 export const isActive = (row) => Boolean(row.active) || (row.active_on ?? []).length > 0;
 
 export function stateLabel(row) {
   const { active, auto_suppressed: held } = row;
   const elsewhere = (row.active_on ?? []).length > 0 && !active;
-  if (elsewhere) return statusDot("bad", `Under Attack on ${row.active_on.join(", ")}`);
-  const others = (row.active_on ?? []).length > 0 ? `, also on ${row.active_on.join(", ")}` : "";
+  if (elsewhere) return statusDot("bad", t("Under Attack on {nodes}", { nodes: row.active_on.join(", ") }));
+  const others = (row.active_on ?? []).length > 0 ? t(", also on {nodes}", { nodes: row.active_on.join(", ") }) : "";
   if (active) {
-    const how = active.all_domains ? "every domain" : active.source;
-    const until = active.until ? left(active.until) : active.source === "auto" ? "while the incident lasts" : "until turned off";
-    return statusDot("bad", `Under Attack, ${how}, ${until}${others}`);
+    const how = active.all_domains ? t("every domain") : active.source === "auto" ? t("automatic") : t("by hand");
+    const until = active.until ? left(active.until) : active.source === "auto" ? t("while the incident lasts") : t("until turned off");
+    return statusDot("bad", t("Under Attack, {how}, {until}{others}", { how, until, others }));
   }
   if (held) {
-    return statusDot("warn", held.until ? `Off, automatic held, ${left(held.until)}` : "Off until changed");
+    return statusDot("warn", held.until ? t("Off, automatic held, {until}", { until: left(held.until) }) : t("Off until changed"));
   }
-  return statusDot("good", row.auto ? "Normal, automatic" : "Normal");
+  return statusDot("good", row.auto ? t("Normal, automatic") : t("Normal"));
 }
 
 export function globalLabel(entry) {
-  if (!entry) return statusDot("idle", "No switch for every domain");
-  const until = entry.until ? left(entry.until) : "until changed";
+  if (!entry) return statusDot("idle", t("No switch for every domain"));
+  const until = entry.until ? left(entry.until) : t("until changed");
   return entry.mode === "on"
-    ? statusDot("bad", `Every domain on, ${until}`)
-    : statusDot("warn", `Every domain off, ${until}`);
+    ? statusDot("bad", t("Every domain on, {until}", { until }))
+    : statusDot("warn", t("Every domain off, {until}", { until }));
 }
 
 function parseBypassPaths(lines) {
@@ -119,35 +122,35 @@ function secondsField(label, draft, key, hint, props = {}) {
 
 function settingFields(draft) {
   return [
-    toggle(draft.auto, (on) => { draft.auto = on; }, "Turn on automatically", "When the attack detector opens an L7 incident for the domain, on the node that sees it."),
-    toggle(draft.auto_on_l3, (on) => { draft.auto_on_l3 = on; }, "Also on L3 incidents", "A packet flood turns every domain on that node on."),
-    toggle(draft.cluster_wide, (on) => { draft.cluster_wide = on; }, "Across the cluster", "This panel turns the mode on for every node when any node reports the incident."),
+    toggle(draft.auto, (on) => { draft.auto = on; }, t("Turn on automatically"), t("When the attack detector opens an L7 incident for the domain, on the node that sees it.")),
+    toggle(draft.auto_on_l3, (on) => { draft.auto_on_l3 = on; }, t("Also on L3 incidents"), t("A packet flood turns every domain on that node on.")),
+    toggle(draft.cluster_wide, (on) => { draft.cluster_wide = on; }, t("Across the cluster"), t("This panel turns the mode on for every node when any node reports the incident.")),
     el(
       "div.field-grid",
-      secondsField("Stays on at least (seconds)", draft, "min_active_secs"),
-      secondsField("Turns off after the incident (seconds)", draft, "auto_off_after_secs"),
-      field("Challenge", select(draft.challenge, CHALLENGE_TYPES, (value) => { draft.challenge = value; })),
-      secondsField("Extra proof-of-work zeros", draft, "pow_extra_zeros", "Added to the domain's difficulty, at most 4.", { max: 4 }),
-      secondsField("Clearance lifetime (seconds)", draft, "clearance_ttl_secs", "For clearances issued while on. 0 keeps the domain's."),
-      field("Rate limit factor", numberInput(draft.rate_limit_factor, (value) => { draft.rate_limit_factor = value; }, { step: 0.05, max: 1 }), "Soft and hard limits are multiplied by this."),
-      secondsField("Cache anonymous HTML (seconds)", draft, "cache_anonymous_html_secs", "Pages for requests without cookies. 0 is off."),
+      secondsField(t("Stays on at least (seconds)"), draft, "min_active_secs"),
+      secondsField(t("Turns off after the incident (seconds)"), draft, "auto_off_after_secs"),
+      field(t("Challenge"), select(draft.challenge, CHALLENGE_TYPES, (value) => { draft.challenge = value; })),
+      secondsField(t("Extra proof-of-work zeros"), draft, "pow_extra_zeros", t("Added to the domain's difficulty, at most 4."), { max: 4 }),
+      secondsField(t("Clearance lifetime (seconds)"), draft, "clearance_ttl_secs", t("For clearances issued while on. 0 keeps the domain's.")),
+      field(t("Rate limit factor"), numberInput(draft.rate_limit_factor, (value) => { draft.rate_limit_factor = value; }, { step: 0.05, max: 1 }), t("Soft and hard limits are multiplied by this.")),
+      secondsField(t("Cache anonymous HTML (seconds)"), draft, "cache_anonymous_html_secs", t("Pages for requests without cookies. 0 is off.")),
     ),
-    toggle(draft.require_fresh, (on) => { draft.require_fresh = on; }, "Require a fresh clearance", "Clearances issued before the mode turned on are refused."),
+    toggle(draft.require_fresh, (on) => { draft.require_fresh = on; }, t("Require a fresh clearance"), t("Clearances issued before the mode turned on are refused.")),
     el(
       "div.field-grid",
-      secondsField("Trust clean clients seen within (seconds)", draft, "trusted_window_secs", "Clients with no violation in this long before the mode turned on are never challenged, for apps that cannot solve one. 0 is off."),
-      field("Everyone else without a clearance", select(draft.new_client_policy, NEW_CLIENT_POLICIES, (value) => { draft.new_client_policy = value; })),
+      secondsField(t("Trust clean clients seen within (seconds)"), draft, "trusted_window_secs", t("Clients with no violation in this long before the mode turned on are never challenged, for apps that cannot solve one. 0 is off.")),
+      field(t("Everyone else without a clearance"), select(draft.new_client_policy, NEW_CLIENT_POLICIES, (value) => { draft.new_client_policy = value; })),
     ),
     field(
-      "Paths never challenged",
+      t("Paths never challenged"),
       linesInput(formatBypassPaths(draft.bypass_paths), (lines) => { draft.bypass_paths = parseBypassPaths(lines); }, { class: "input mono", rows: 3, placeholder: "prefix /api/\nexact /healthz\nregex ^/v[0-9]+/" }),
-      "One per line: prefix, exact or regex, then the pattern. A fetch call cannot solve a challenge page.",
+      t("One per line: prefix, exact or regex, then the pattern. A fetch call cannot solve a challenge page."),
     ),
-    field("Those paths", select(draft.api_paths_action, API_ACTIONS, (value) => { draft.api_paths_action = value; })),
+    field(t("Those paths"), select(draft.api_paths_action, API_ACTIONS, (value) => { draft.api_paths_action = value; })),
     field(
-      "Sources never challenged",
+      t("Sources never challenged"),
       linesInput(draft.bypass_sets ?? [], (lines) => { draft.bypass_sets = lines; }, { class: "input mono", rows: 2, placeholder: "uptime-monitors\nAS13335\n203.0.113.0/24" }),
-      "IP sets, AS<n>, group:<name>, or addresses, one per line.",
+      t("IP sets, AS<n>, group:<name>, or addresses, one per line."),
     ),
   ];
 }
@@ -160,45 +163,45 @@ export async function settingsDialog(view, onSaved) {
   const tighter = structuredClone(xdp.limits ?? {});
   const base = xdpView ? (xdpView.limits ?? xdpView.defaults) : null;
   formDialog({
-    title: "Under Attack settings",
-    intro: "Every domain uses these unless its own Under Attack section says otherwise.",
+    title: t("Under Attack settings"),
+    intro: t("Every domain uses these unless its own Under Attack section says otherwise."),
     fields: [
       ...settingFields(settings),
-      el("h3.subhead", "At L3, on nodes where any domain is under attack"),
-      toggle(xdp.synproxy === "on", (on) => { xdp.synproxy = on ? "on" : "off"; }, "Force the SYN proxy on", "Otherwise the SYN proxy follows its own setting under XDP filtering."),
+      el("h3.subhead", t("At L3, on nodes where any domain is under attack")),
+      toggle(xdp.synproxy === "on", (on) => { xdp.synproxy = on ? "on" : "off"; }, t("Force the SYN proxy on"), t("Otherwise the SYN proxy follows its own setting under XDP filtering.")),
       base
         ? el(
             "details.ua-limits",
-            el("summary", "Tighter XDP limits while on"),
-            el("p.hint", "Leave a field empty to keep the node's own limit."),
+            el("summary", t("Tighter XDP limits while on")),
+            el("p.hint", t("Leave a field empty to keep the node's own limit.")),
             overrideFields(tighter, base),
           )
-        : el("p.hint", "The XDP limits could not be loaded, so they are left as they are."),
+        : el("p.hint", t("The XDP limits could not be loaded, so they are left as they are.")),
     ],
-    submit: "Save settings",
+    submit: t("Save settings"),
     onSubmit: async () => {
       if (!(settings.rate_limit_factor > 0 && settings.rate_limit_factor <= 1)) {
-        throw new Error("The rate limit factor is above 0 and at most 1.");
+        throw new Error(t("The rate limit factor is above 0 and at most 1."));
       }
       xdp.limits = Object.keys(tighter).length > 0 ? tighter : undefined;
       const saved = await api.saveUnderAttackSettings({ settings, xdp });
       announce();
-      toast("Saved the Under Attack settings");
+      toast(t("Saved the Under Attack settings"));
       onSaved(saved);
     },
   });
 }
 
 export function historyTable(history) {
-  if (!history?.length) return empty("No activations yet", "Turns on and off seen by this panel since it started are listed here.");
+  if (!history?.length) return empty(t("No activations yet"), t("Turns on and off seen by this panel since it started are listed here."));
   return table(
     [
-      { title: "When", cell: (event) => dateTime(event.at) },
-      { title: "Domain", cell: (event) => el("strong", event.domain) },
-      { title: "Change", cell: (event) => (event.on ? statusDot("bad", "On") : statusDot("good", "Off")) },
-      { title: "Source", cell: (event) => (event.source === "auto" ? "Automatic" : "Manual") },
-      { title: "Trigger", mono: true, cell: (event) => event.incident ?? "" },
-      { title: "Nodes", cell: (event) => event.nodes.join(", ") },
+      { title: t("When"), cell: (event) => dateTime(event.at) },
+      { title: t("Domain"), cell: (event) => el("strong", event.domain) },
+      { title: t("Change"), cell: (event) => (event.on ? statusDot("bad", t("On")) : statusDot("good", t("Off"))) },
+      { title: t("Source"), cell: (event) => (event.source === "auto" ? t("Automatic") : t("Manual")) },
+      { title: t("Trigger"), mono: true, cell: (event) => event.incident ?? "" },
+      { title: t("Nodes"), cell: (event) => event.nodes.join(", ") },
     ],
     history.slice(0, 20),
   );
@@ -219,25 +222,25 @@ export function overviewSection() {
         el(
           "div.table-tools-end",
           switchPicker(null, update),
-          button("Settings", () => settingsDialog(view, update), { name: "bx-cog" }),
+          button(t("Settings"), () => settingsDialog(view, update), { name: "bx-cog" }),
         ),
       ),
       domains.length === 0
-        ? empty("No domains yet")
+        ? empty(t("No domains yet"))
         : table(
             [
               {
-                title: "Domain",
+                title: t("Domain"),
                 cell: (row) => el("a.row-link", { href: `#/d/${encodeURIComponent(row.domain)}/overview` }, row.domain),
               },
-              { title: "State", cell: stateLabel },
-              { title: "Trigger", mono: true, cell: (row) => row.active?.incident ?? "" },
+              { title: t("State"), cell: stateLabel },
+              { title: t("Trigger"), mono: true, cell: (row) => row.active?.incident ?? "" },
               { title: "", cell: (row) => switchPicker(row.domain, update) },
             ],
             domains,
             { rowKey: (row) => row.domain },
           ),
-      el("h3.subhead", "Recent activations"),
+      el("h3.subhead", t("Recent activations")),
       historyTable(view.history),
     );
   }
@@ -250,8 +253,8 @@ export function overviewSection() {
   return {
     node: el(
       "section.ua-overview",
-      el("h2", "Under Attack mode"),
-      el("p.hint", "Challenges every visitor without a clearance, tightens rate limits, widens stale caching and can force the SYN proxy on."),
+      el("h2", t("Under Attack mode")),
+      el("p.hint", t("Challenges every visitor without a clearance, tightens rate limits, widens stale caching and can force the SYN proxy on.")),
       body,
     ),
     update,
@@ -263,9 +266,9 @@ const INHERIT = "";
 function inheritedBool(override, key, label, global) {
   const value = override[key] === undefined || override[key] === null ? INHERIT : String(override[key]);
   return field(label, select(value, [
-    [INHERIT, `As for every domain (${global?.[key] ? "yes" : "no"})`],
-    ["true", "Yes"],
-    ["false", "No"],
+    [INHERIT, t("As for every domain ({value})", { value: global?.[key] ? t("yes") : t("no") })],
+    ["true", t("Yes")],
+    ["false", t("No")],
   ], (choice) => {
     if (choice === INHERIT) delete override[key];
     else override[key] = choice === "true";
@@ -304,54 +307,54 @@ export function domainSection(domain, touch) {
     fields.replaceChildren(
       el(
         "div.field-grid",
-        watch(inheritedBool(override, "auto", "Turn on automatically", global)),
-        watch(inheritedBool(override, "auto_on_l3", "Also on L3 incidents", global)),
-        watch(inheritedBool(override, "cluster_wide", "Across the cluster", global)),
-        watch(field("Challenge", select(override.challenge ?? INHERIT, [
-          [INHERIT, `As for every domain (${CHALLENGE_TYPES.find(([value]) => value === global?.challenge)?.[1] ?? "…"})`],
+        watch(inheritedBool(override, "auto", t("Turn on automatically"), global)),
+        watch(inheritedBool(override, "auto_on_l3", t("Also on L3 incidents"), global)),
+        watch(inheritedBool(override, "cluster_wide", t("Across the cluster"), global)),
+        watch(field(t("Challenge"), select(override.challenge ?? INHERIT, [
+          [INHERIT, t("As for every domain ({value})", { value: CHALLENGE_TYPES.find(([value]) => value === global?.challenge)?.[1] ?? "…" })],
           ...CHALLENGE_TYPES,
         ], (value) => {
           if (value === INHERIT) delete override.challenge;
           else override.challenge = value;
         }))),
-        watch(inheritedNumber(override, "pow_extra_zeros", "Extra proof-of-work zeros", global, { max: 4 })),
-        watch(inheritedBool(override, "require_fresh", "Require a fresh clearance", global)),
-        watch(inheritedNumber(override, "trusted_window_secs", "Trust clean clients seen within (seconds)", global)),
-        watch(field("Everyone else without a clearance", select(override.new_client_policy ?? INHERIT, [
-          [INHERIT, `As for every domain (${global?.new_client_policy === "drop" ? "refuse" : "challenge"})`],
+        watch(inheritedNumber(override, "pow_extra_zeros", t("Extra proof-of-work zeros"), global, { max: 4 })),
+        watch(inheritedBool(override, "require_fresh", t("Require a fresh clearance"), global)),
+        watch(inheritedNumber(override, "trusted_window_secs", t("Trust clean clients seen within (seconds)"), global)),
+        watch(field(t("Everyone else without a clearance"), select(override.new_client_policy ?? INHERIT, [
+          [INHERIT, t("As for every domain ({value})", { value: global?.new_client_policy === "drop" ? t("refuse") : t("challenge") })],
           ...NEW_CLIENT_POLICIES,
         ], (value) => {
           if (value === INHERIT) delete override.new_client_policy;
           else override.new_client_policy = value;
         }))),
-        watch(inheritedNumber(override, "clearance_ttl_secs", "Clearance lifetime (seconds)", global)),
-        watch(inheritedNumber(override, "rate_limit_factor", "Rate limit factor", global, { step: 0.05, max: 1 })),
-        watch(inheritedNumber(override, "cache_anonymous_html_secs", "Cache anonymous HTML (seconds)", global)),
-        watch(inheritedNumber(override, "min_active_secs", "Stays on at least (seconds)", global)),
-        watch(inheritedNumber(override, "auto_off_after_secs", "Turns off after the incident (seconds)", global)),
+        watch(inheritedNumber(override, "clearance_ttl_secs", t("Clearance lifetime (seconds)"), global)),
+        watch(inheritedNumber(override, "rate_limit_factor", t("Rate limit factor"), global, { step: 0.05, max: 1 })),
+        watch(inheritedNumber(override, "cache_anonymous_html_secs", t("Cache anonymous HTML (seconds)"), global)),
+        watch(inheritedNumber(override, "min_active_secs", t("Stays on at least (seconds)"), global)),
+        watch(inheritedNumber(override, "auto_off_after_secs", t("Turns off after the incident (seconds)"), global)),
       ),
       watch(field(
-        "Paths never challenged",
+        t("Paths never challenged"),
         linesInput(formatBypassPaths(override.bypass_paths), (lines) => {
           if (lines.length === 0) delete override.bypass_paths;
           else override.bypass_paths = parseBypassPaths(lines);
         }, { class: "input mono", rows: 3, placeholder: formatBypassPaths(global?.bypass_paths).join("\n") || "prefix /api/" }),
-        "Empty uses the list for every domain. One per line: prefix, exact or regex, then the pattern.",
+        t("Empty uses the list for every domain. One per line: prefix, exact or regex, then the pattern."),
       )),
-      watch(field("Those paths", select(override.api_paths_action ?? INHERIT, [
-        [INHERIT, `As for every domain (${global?.api_paths_action === "drop" ? "block" : "let through"})`],
+      watch(field(t("Those paths"), select(override.api_paths_action ?? INHERIT, [
+        [INHERIT, t("As for every domain ({value})", { value: global?.api_paths_action === "drop" ? t("block") : t("let through") })],
         ...API_ACTIONS,
       ], (value) => {
         if (value === INHERIT) delete override.api_paths_action;
         else override.api_paths_action = value;
       }))),
       watch(field(
-        "Sources never challenged",
+        t("Sources never challenged"),
         linesInput(override.bypass_sets ?? [], (lines) => {
           if (lines.length === 0) delete override.bypass_sets;
           else override.bypass_sets = lines;
         }, { class: "input mono", rows: 2, placeholder: (global?.bypass_sets ?? []).join("\n") }),
-        "Empty uses the list for every domain.",
+        t("Empty uses the list for every domain."),
       )),
     );
   }
@@ -361,7 +364,7 @@ export function domainSection(domain, touch) {
     status.replaceChildren(
       el(
         "div.table-tools",
-        row ? stateLabel(row) : statusDot("idle", "Saved domains only"),
+        row ? stateLabel(row) : statusDot("idle", t("Saved domains only")),
         row && el("div.table-tools-end", switchPicker(domain.domain, (next) => {
           view = next;
           drawStatus();
@@ -379,8 +382,8 @@ export function domainSection(domain, touch) {
   drawFields();
 
   return section(
-    "Under Attack mode",
-    "Switch it for this domain, or set how it differs here from the settings for every domain.",
+    t("Under Attack mode"),
+    t("Switch it for this domain, or set how it differs here from the settings for every domain."),
     status,
     fields,
   );

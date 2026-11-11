@@ -11,6 +11,7 @@ pub mod control;
 pub mod edge;
 pub mod error_pages;
 pub mod feeds;
+pub mod i18n;
 pub mod ipset;
 pub mod layout;
 pub mod metrics;

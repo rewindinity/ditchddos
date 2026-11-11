@@ -1,46 +1,47 @@
 import { clear, el, icon } from "../../dom.js";
 import { button, empty, field, input, notice, section, segmented, select, toggle } from "../../ui.js";
+import { t } from "../../i18n.js";
 
 const FIELDS = [
-  ["client_ip", "Client IP"],
-  ["ip_set", "IP set"],
+  ["client_ip", t("Client IP")],
+  ["ip_set", t("IP set")],
   ["asn", "ASN"],
-  ["country", "Country"],
-  ["source", "Source"],
-  ["user_agent", "User-Agent"],
-  ["uri_path", "URI path"],
-  ["suspect", "Suspect request"],
+  ["country", t("Country")],
+  ["source", t("Source")],
+  ["user_agent", t("User-Agent")],
+  ["uri_path", t("URI path")],
+  ["suspect", t("Suspect request")],
 ];
-const MEMBERSHIP = [["eq", "is"], ["ne", "is not"], ["in", "is one of"], ["not_in", "is not one of"]];
-const TEXT_OPS = [...MEMBERSHIP, ["contains", "contains"], ["starts_with", "starts with"], ["ends_with", "ends with"], ["matches", "matches regex"]];
+const MEMBERSHIP = [["eq", t("is")], ["ne", t("is not")], ["in", t("is one of")], ["not_in", t("is not one of")]];
+const TEXT_OPS = [...MEMBERSHIP, ["contains", t("contains")], ["starts_with", t("starts with")], ["ends_with", t("ends with")], ["matches", t("matches regex")]];
 const SOURCES = [
-  ["bad_network", "Bad network"],
-  ["uptime_monitor", "Uptime monitor"],
-  ["verified_bot", "Verified search bot"],
-  ["known_bot", "Any known bot"],
-  ["seo_bot", "SEO bot"],
-  ["search_crawler", "Search crawler"],
-  ["ai_scraper", "AI scraper"],
-  ["scanner", "Vulnerability scanner"],
-  ["cli_tool", "Command line tool"],
+  ["bad_network", t("Bad network")],
+  ["uptime_monitor", t("Uptime monitor")],
+  ["verified_bot", t("Verified search bot")],
+  ["known_bot", t("Any known bot")],
+  ["seo_bot", t("SEO bot")],
+  ["search_crawler", t("Search crawler")],
+  ["ai_scraper", t("AI scraper")],
+  ["scanner", t("Vulnerability scanner")],
+  ["cli_tool", t("Command line tool")],
 ];
 const SUSPECTS = [
-  ["any", "Any of the below"],
-  ["suspect_path", "Suspect path"],
+  ["any", t("Any of the below")],
+  ["suspect_path", t("Suspect path")],
   ["lfi", "LFI"],
-  ["sqli", "SQL injection"],
+  ["sqli", t("SQL injection")],
   ["xss", "XSS"],
 ];
 const ACTIONS = [
-  ["pass", "Pass"],
-  ["block", "Block"],
-  ["challenge", "Challenge"],
-  ["strict", "Pass with fallback Block (strict exclusive rule)"],
+  ["pass", t("Pass")],
+  ["block", t("Block")],
+  ["challenge", t("Challenge")],
+  ["strict", t("Pass with fallback Block (strict exclusive rule)")],
 ];
-const ELSE = [["", "Next rule decides"], ["pass", "Pass"], ["block", "Block"], ["challenge", "Challenge"]];
+const ELSE = [["", t("Next rule decides")], ["pass", t("Pass")], ["block", t("Block")], ["challenge", t("Challenge")]];
 const LABEL = (list, key) => list.find(([value]) => value === key)?.[1] ?? key;
 const placeholders = {
-  client_ip: "203.0.113.10 or 198.51.100.0/24",
+  client_ip: t("203.0.113.10 or 198.51.100.0/24"),
   ip_set: "office-vpn",
   asn: "AS47830",
   country: "PL",
@@ -105,7 +106,7 @@ function conditionRow(item, onChange, onRemove, removable) {
       holder.append(select(item.value, options, (value) => {
         item.value = value;
         onChange();
-      }, { "aria-label": "Value" }));
+      }, { "aria-label": t("Value") }));
       return;
     }
     const hint = item.field === "source" ? SOURCES.map(([value]) => value).join(", ") : item.field === "suspect" ? SUSPECTS.map(([value]) => value).join(", ") : placeholders[item.field];
@@ -113,7 +114,7 @@ function conditionRow(item, onChange, onRemove, removable) {
       if (isList(item.op)) item.values = value.split(",").map((part) => part.trim()).filter(Boolean);
       else item.value = value.trim();
       onChange();
-    }, { class: "input mono", placeholder: isList(item.op) ? `a, b${hint ? ` (${hint})` : ""}` : hint, "aria-label": "Value" }));
+    }, { class: "input mono", placeholder: isList(item.op) ? `a, b${hint ? ` (${hint})` : ""}` : hint, "aria-label": t("Value") }));
   };
   const opWrap = el("div.expression-op");
   const drawOps = () => {
@@ -129,7 +130,7 @@ function conditionRow(item, onChange, onRemove, removable) {
       }
       drawValue();
       onChange();
-    }, { "aria-label": "Operator" }));
+    }, { "aria-label": t("Operator") }));
   };
   drawValue();
   drawOps();
@@ -143,10 +144,10 @@ function conditionRow(item, onChange, onRemove, removable) {
       drawOps();
       drawValue();
       onChange();
-    }, { "aria-label": "Field" }),
+    }, { "aria-label": t("Field") }),
     opWrap,
     holder,
-    removable ? button("", onRemove, { name: "bx-x", title: "Remove condition", kind: "quiet" }) : "",
+    removable ? button("", onRemove, { name: "bx-x", title: t("Remove condition"), kind: "quiet" }) : "",
   );
 
 }
@@ -165,7 +166,7 @@ function ruleCard(rules, index, touch, redraw) {
   const drawConditions = () => {
     clear(conditions);
     if (!parts) {
-      conditions.append(notice("info", "A nested condition", "Edit it in config.json. You can still reorder, switch off or delete the rule."));
+      conditions.append(notice("info", t("A nested condition"), t("Edit it in config.json. You can still reorder, switch off or delete the rule.")));
       return;
     }
     const sync = () => {
@@ -178,7 +179,7 @@ function ruleCard(rules, index, touch, redraw) {
           parts.join = value;
           sync();
           drawConditions();
-        }, "Join conditions")));
+        }, t("Join conditions"))));
       }
       conditions.append(conditionRow(item, sync, () => {
         parts.items.splice(position, 1);
@@ -186,7 +187,7 @@ function ruleCard(rules, index, touch, redraw) {
         drawConditions();
       }, parts.items.length > 1));
     });
-    conditions.append(button("Add condition", async () => {
+    conditions.append(button(t("Add condition"), async () => {
       parts.items.push(newMatch());
       sync();
       drawConditions();
@@ -209,20 +210,20 @@ function ruleCard(rules, index, touch, redraw) {
     el(
       "div.expression-head",
       el("span.expression-order", `${index + 1}`),
-      input(rule.name, (value) => { rule.name = value; touch(); }, { "aria-label": "Rule name", placeholder: "Rule name" }),
-      toggle(rule.enabled, (value) => { rule.enabled = value; touch(); }, "On", null, { hideLabel: false }),
-      button("", move(-1), { name: "bx-chevron-up", title: "Move up", kind: "quiet" }),
-      button("", move(1), { name: "bx-chevron-down", title: "Move down", kind: "quiet" }),
+      input(rule.name, (value) => { rule.name = value; touch(); }, { "aria-label": t("Rule name"), placeholder: t("Rule name") }),
+      toggle(rule.enabled, (value) => { rule.enabled = value; touch(); }, t("On"), null, { hideLabel: false }),
+      button("", move(-1), { name: "bx-chevron-up", title: t("Move up"), kind: "quiet" }),
+      button("", move(1), { name: "bx-chevron-down", title: t("Move down"), kind: "quiet" }),
       button("", async () => {
         rules.splice(index, 1);
         touch();
         redraw();
-      }, { name: "bx-trash", title: "Delete rule", kind: "quiet" }),
+      }, { name: "bx-trash", title: t("Delete rule"), kind: "quiet" }),
     ),
     conditions,
     el(
       "div.field-grid",
-      field("Then", select(strict ? "strict" : rule.then, ACTIONS, (value) => {
+      field(t("Then"), select(strict ? "strict" : rule.then, ACTIONS, (value) => {
         if (value === "strict") {
           rule.then = "pass";
           rule.else = "block";
@@ -233,12 +234,12 @@ function ruleCard(rules, index, touch, redraw) {
         changed();
         redraw();
       })),
-      field("Otherwise", select(rule.else ?? "", ELSE, (value) => {
+      field(t("Otherwise"), select(rule.else ?? "", ELSE, (value) => {
         if (value) rule.else = value;
         else delete rule.else;
         changed();
         redraw();
-      }), "When the condition does not hold."),
+      }), t("When the condition does not hold.")),
     ),
     el("div.expression-line", icon("bx-code-alt"), preview),
   );
@@ -248,14 +249,14 @@ export function modeSwitch(waf, touch, redraw) {
   return el(
     "div.expression-mode",
     segmented(waf.mode ?? "basic", [
-      ["basic", "Basic · Konfiguracja podstawowa"],
-      ["advanced", "Advanced · Konfiguracja zaawansowana"],
+      ["basic", t("Basic mode")],
+      ["advanced", t("Advanced mode")],
     ], (value) => {
       waf.mode = value;
       if (value === "advanced") waf.expression_rules ??= [];
       touch();
       redraw();
-    }, "WAF configuration mode"),
+    }, t("WAF configuration mode")),
   );
 }
 
@@ -266,17 +267,17 @@ export function expressionSection(waf, touch) {
   const draw = () => {
     clear(list);
     if (rules.length === 0) {
-      list.append(empty("No rules yet", "Add a rule, such as one that lets your office IP and uptime monitors through before anything else."));
+      list.append(empty(t("No rules yet"), t("Add a rule, such as one that lets your office IP and uptime monitors through before anything else.")));
     }
     rules.forEach((_, index) => list.append(ruleCard(rules, index, touch, draw)));
   };
   draw();
   return section(
-    "Rules",
-    "Checked from the top. The first rule whose result stops the request decides: Pass skips every later rule and the other checks, Block refuses, Challenge asks for proof unless the client already passed one. In this mode they replace the allow lists, network, country and bot rules; request inspection and rate limits below still apply.",
+    t("Rules"),
+    t("Checked from the top. The first rule whose result stops the request decides: Pass skips every later rule and the other checks, Block refuses, Challenge asks for proof unless the client already passed one. In this mode they replace the allow lists, network, country and bot rules; request inspection and rate limits below still apply."),
     list,
-    button("Add rule", async () => {
-      let name = `rule ${rules.length + 1}`;
+    button(t("Add rule"), async () => {
+      let name = t("rule {number}", { number: rules.length + 1 });
       while (rules.some((rule) => rule.name === name)) name += "'";
       rules.push({ name, enabled: true, when: newMatch(), then: "block" });
       touch();

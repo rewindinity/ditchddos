@@ -4,15 +4,16 @@ import { el } from "../dom.js";
 import { bytes, compact, percent, rangeName } from "../format.js";
 import { header, notice, panel, segmented, select, skeleton } from "../ui.js";
 import { logViewer } from "./logs.js";
+import { language, t } from "../i18n.js";
 
 const RANGES = [
-  ["1", "1 hour"],
-  ["24", "24 hours"],
-  ["168", "7 days"],
-  ["720", "30 days"],
+  ["1", t("1 hour")],
+  ["24", t("24 hours")],
+  ["168", t("7 days")],
+  ["720", t("30 days")],
 ];
 
-const regions = new Intl.DisplayNames(["en"], { type: "region" });
+const regions = new Intl.DisplayNames([language], { type: "region" });
 function countryName(code) {
   try {
     return `${regions.of(code)} (${code})`;
@@ -21,8 +22,8 @@ function countryName(code) {
   }
 }
 
-const STATUS_NAMES = { 200: "OK", 301: "Moved", 302: "Found", 304: "Not modified", 403: "Forbidden", 404: "Not found", 429: "Too many requests", 500: "Server error", 502: "Bad gateway", 503: "Unavailable", 504: "Gateway timeout" };
-const ACTION_NAMES = { pass: "Allowed", challenge: "Challenged", drop: "Blocked", "full-drop": "Blocked and banned" };
+const STATUS_NAMES = { 200: "OK", 301: t("Moved"), 302: t("Found"), 304: t("Not modified"), 403: t("Forbidden"), 404: t("Not found"), 429: t("Too many requests"), 500: t("Server error"), 502: t("Bad gateway"), 503: t("Unavailable"), 504: t("Gateway timeout") };
+const ACTION_NAMES = { pass: t("Allowed"), challenge: t("Challenged"), drop: t("Blocked"), "full-drop": t("Blocked and banned") };
 
 function metric(label, value, note) {
   return el("div.metric", el("span.metric-label", label), el("span.metric-value", value), note && el("span.metric-note", note));
@@ -59,36 +60,36 @@ export async function render(root) {
 
   root.append(
     header(
-      "Analytics & logs",
-      "Who reached your domains, who was stopped, and by which rule. Recording is set under Settings.",
-      select("", [["", "Every domain"], ...domains.map(({ domain: entry }) => [entry.domain, entry.domain])], (value) => {
+      t("Analytics & logs"),
+      t("Who reached your domains, who was stopped, and by which rule. Recording is set under Settings."),
+      select("", [["", t("Every domain")], ...domains.map(({ domain: entry }) => [entry.domain, entry.domain])], (value) => {
         domain = value;
         refresh();
-      }, { "aria-label": "Domain" }),
+      }, { "aria-label": t("Domain") }),
       segmented(String(hours), RANGES, (value) => {
         hours = Number(value);
         refresh();
-      }, "Time range"),
+      }, t("Time range")),
     ),
     note,
     metrics,
-    panel("Requests over time", null, chartLegend, chart, chartTable),
+    panel(t("Requests over time"), null, chartLegend, chart, chartTable),
     el(
       "div.grid-2",
-      panel("Most attacked domains", "By requests stopped.", tops.domains),
-      panel("Top countries", "By requests stopped.", tops.countries),
+      panel(t("Most attacked domains"), t("By requests stopped."), tops.domains),
+      panel(t("Top countries"), t("By requests stopped."), tops.countries),
     ),
     el(
       "div.grid-3",
-      panel("Top networks (AS)", null, tops.asns),
-      panel("Top clients", null, tops.clients),
-      panel("Top paths", null, tops.paths),
+      panel(t("Top networks (AS)"), null, tops.asns),
+      panel(t("Top clients"), null, tops.clients),
+      panel(t("Top paths"), null, tops.paths),
     ),
     el(
       "div.grid-3",
-      panel("Rules that stopped most", null, tops.rules),
-      panel("Status codes", null, tops.statuses),
-      panel("Actions taken", null, tops.actions),
+      panel(t("Rules that stopped most"), null, tops.rules),
+      panel(t("Status codes"), null, tops.statuses),
+      panel(t("Actions taken"), null, tops.actions),
     ),
     viewer.node,
   );
@@ -99,7 +100,7 @@ export async function render(root) {
     try {
       data = await api.analytics(hours, domain || undefined);
     } catch (err) {
-      note.replaceChildren(notice("bad", "Analytics could not be loaded", err.message));
+      note.replaceChildren(notice("bad", t("Analytics could not be loaded"), err.message));
       return;
     }
     if (stale) return;
@@ -108,9 +109,9 @@ export async function render(root) {
     note.replaceChildren(
       store === "connected"
         ? telemetry.mode !== "full"
-          ? notice("info", "Top lists need request logs", "Statistics record totals only. Set them to Full under Settings for countries, networks, clients and paths.", el("a", { href: "#/settings" }, "Open statistics settings"))
+          ? notice("info", t("Top lists need request logs"), t("Statistics record totals only. Set them to Full under Settings for countries, networks, clients and paths."), el("a", { href: "#/settings" }, t("Open statistics settings")))
           : ""
-        : notice(store === "none" ? "info" : "bad", store === "none" ? "No statistics database" : "The statistics database is unreachable", telemetry.store.error ?? "Connect PostgreSQL under Settings to record traffic.", el("a", { href: "#/settings" }, "Open statistics settings")),
+        : notice(store === "none" ? "info" : "bad", store === "none" ? t("No statistics database") : t("The statistics database is unreachable"), telemetry.store.error ?? t("Connect PostgreSQL under Settings to record traffic."), el("a", { href: "#/settings" }, t("Open statistics settings"))),
     );
 
     const series = analytics?.series ?? [];
@@ -120,26 +121,26 @@ export async function render(root) {
     const total = allowed + blocked + challenged;
     const traffic = (analytics?.domains ?? []).reduce((sum, row) => sum + row.bytes, 0);
     metrics.replaceChildren(
-      metric("Requests", compact(total), `last ${rangeName(hours)}`),
-      metric("Stopped at L7", compact(blocked + challenged), `${percent(blocked + challenged, total)} of requests`),
-      metric("Dropped at L3", compact(drops?.packets ?? 0), "packets, every domain"),
-      metric("Bandwidth", bytes(traffic)),
+      metric(t("Requests"), compact(total), rangeName(hours)),
+      metric(t("Stopped at L7"), compact(blocked + challenged), t("{share} of requests", { share: percent(blocked + challenged, total) })),
+      metric(t("Dropped at L3"), compact(drops?.packets ?? 0), t("packets, every domain")),
+      metric(t("Bandwidth"), bytes(traffic)),
     );
 
     if (series.length > 1) {
       const lines = [
-        { name: "Allowed", color: ACTION_COLORS.pass, values: series.map((point) => point.allowed) },
-        { name: "Challenged", color: ACTION_COLORS.challenge, values: series.map((point) => point.challenged) },
-        { name: "Blocked", color: ACTION_COLORS.fulldrop, values: series.map((point) => point.blocked) },
+        { name: t("Allowed"), color: ACTION_COLORS.pass, values: series.map((point) => point.allowed) },
+        { name: t("Challenged"), color: ACTION_COLORS.challenge, values: series.map((point) => point.challenged) },
+        { name: t("Blocked"), color: ACTION_COLORS.fulldrop, values: series.map((point) => point.blocked) },
       ];
       const times = series.map((point) => point.t);
       chartLegend.replaceChildren(legend(lines));
-      drawLines(chart, { times, series: lines, unit: `requests per ${analytics.bucket_secs / 60} minutes`, long: hours > 24 });
-      chartTable.replaceChildren(seriesTable(times, lines, "requests"));
+      drawLines(chart, { times, series: lines, unit: t("requests per {minutes} min", { minutes: analytics.bucket_secs / 60 }), long: hours > 24 });
+      chartTable.replaceChildren(seriesTable(times, lines, t("requests")));
     } else {
       chartLegend.replaceChildren();
       chartTable.replaceChildren();
-      chart.replaceChildren(el("p.hint", "Not enough data in this range yet."));
+      chart.replaceChildren(el("p.hint", t("Not enough data in this range yet.")));
     }
 
     const top = analytics?.top ?? {};

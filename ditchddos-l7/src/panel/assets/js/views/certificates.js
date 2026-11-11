@@ -21,16 +21,17 @@ import {
   toggle,
 } from "../ui.js";
 import { domainHref } from "./domain/common.js";
+import { t, tn } from "../i18n.js";
 
 const DAY = 86_400;
-const SOURCES = { acme: "Let's Encrypt", custom: "Custom" };
-const PANEL_MODES = { plaintext: "No TLS (loopback)", self_signed: "Self-signed", acme: "Let's Encrypt", custom: "Custom" };
+const SOURCES = { acme: t("Let's Encrypt"), custom: t("Custom") };
+const PANEL_MODES = { plaintext: t("No TLS (loopback)"), self_signed: t("Self-signed"), acme: t("Let's Encrypt"), custom: t("Custom") };
 const SOON_DAYS = 14;
 const FILTERS = [
-  ["all", "All"],
-  ["healthy", "Healthy"],
-  ["soon", "Expiring soon"],
-  ["expired", "Expired or missing"],
+  ["all", t("All")],
+  ["healthy", t("Healthy")],
+  ["soon", t("Expiring soon")],
+  ["expired", t("Expired or missing")],
 ];
 
 function daysLeft(held) {
@@ -45,54 +46,54 @@ export function health(held) {
 }
 
 export function expiry(held) {
-  if (!held) return pill("idle", "Not held on this node");
+  if (!held) return pill("idle", t("Not held on this node"));
   const days = daysLeft(held);
   const badge = days < 0
-    ? pill("bad", `Expired ${-days} days ago`)
+    ? pill("bad", tn(-days, "Expired {n} day ago", "Expired {n} days ago"))
     : days < SOON_DAYS
-      ? pill("warn", `Expiring soon, ${days} days left`)
-      : pill("good", `Healthy, ${days} days left`);
+      ? pill("warn", tn(days, "Expiring soon, {n} day left", "Expiring soon, {n} days left"))
+      : pill("good", tn(days, "Healthy, {n} day left", "Healthy, {n} days left"));
   return el("div.domain-cell", badge, el("span.hint", dateTime(held.expires_at)));
 }
 
 export function renewal(status) {
   if (!status) return "";
   const parts = [];
-  if (status.last_attempt) parts.push(`tried ${ago(status.last_attempt)}`);
-  if (status.next_attempt) parts.push(`next ${dateTime(status.next_attempt)}`);
+  if (status.last_attempt) parts.push(t("tried {ago}", { ago: ago(status.last_attempt) }));
+  if (status.next_attempt) parts.push(t("next {at}", { at: dateTime(status.next_attempt) }));
   return el(
     "div",
-    status.last_error ? statusDot("bad", status.last_error) : parts.length > 0 ? statusDot("good", "Renewing as planned") : "",
+    status.last_error ? statusDot("bad", status.last_error) : parts.length > 0 ? statusDot("good", t("Renewing as planned")) : "",
     parts.length > 0 && el("div.hint", parts.join(", ")),
-    status.consecutive_failures > 1 && el("div.hint", `${status.consecutive_failures} failures in a row`),
+    status.consecutive_failures > 1 && el("div.hint", tn(status.consecutive_failures, "{n} failure in a row", "{n} failures in a row")),
   );
 }
 
 // "", true or false: the domain's own setting, with "" following the shared one.
 export function autoRenewControl(row, shared, reload) {
   return select(row.auto_renew === null || row.auto_renew === undefined ? "" : String(row.auto_renew), [
-    ["", `As set for all (${shared ? "on" : "off"})`],
-    ["true", "On"],
-    ["false", "Off"],
+    ["", shared ? t("As set for all (on)") : t("As set for all (off)")],
+    ["true", t("On")],
+    ["false", t("Off")],
   ], async (value) => {
     try {
       await api.updateTlsPolicy(row.domain, {
         auto_renew: value === "" ? null : value === "true",
         renew_before_days: row.renew_before_days ?? null,
       });
-      toast(`Auto-renew of ${row.domain} saved`);
+      toast(t("Auto-renew of {domain} saved", { domain: row.domain }));
       await reload();
     } catch (err) {
       toast(err.message, "bad");
     }
-  }, { "aria-label": `Auto-renew ${row.domain}` });
+  }, { "aria-label": t("Auto-renew {domain}", { domain: row.domain }) });
 }
 
 async function renewNow(row, reload) {
   const nodes = await api.renewCertificate(row.domain);
   const failed = nodes.filter((node) => node.error);
-  if (failed.length > 0) toast(`Not renewed on ${failed.map((node) => `${node.node}: ${node.error}`).join("; ")}`, "bad");
-  else toast(`Renewed ${row.domain}`);
+  if (failed.length > 0) toast(t("Not renewed on {nodes}", { nodes: failed.map((node) => `${node.node}: ${node.error}`).join("; ") }), "bad");
+  else toast(t("Renewed {domain}", { domain: row.domain }));
   await reload();
 }
 
@@ -100,50 +101,50 @@ function details(row) {
   infoDialog(
     row.domain,
     facts([
-      ["Source", SOURCES[row.source] ?? row.source],
-      ["Issuer", row.held?.self_signed ? "Self-signed" : row.held?.issuer ?? "None"],
-      ["Expires", row.held ? dateTime(row.held.expires_at) : "Not held"],
-      ["Renewal", renewal(row.renewal) || "Not renewed here"],
-      ["Sent to workers", row.source === "custom" ? (row.sync_to_workers ? "Yes, over TLS" : "No") : "Each worker orders its own"],
+      [t("Source"), SOURCES[row.source] ?? row.source],
+      [t("Issuer"), row.held?.self_signed ? t("Self-signed") : row.held?.issuer ?? t("None")],
+      [t("Expires"), row.held ? dateTime(row.held.expires_at) : t("Not held")],
+      [t("Renewal"), renewal(row.renewal) || t("Not renewed here")],
+      [t("Sent to workers"), row.source === "custom" ? (row.sync_to_workers ? t("Yes, over TLS") : t("No")) : t("Each worker orders its own")],
     ]),
   );
 }
 
 function domainsTable(rows, data, reload) {
-  if (rows.length === 0) return empty("No certificate matches", "Clear the search or pick another state.");
+  if (rows.length === 0) return empty(t("No certificate matches"), t("Clear the search or pick another state."));
   const frame = table(
     [
-      { title: "Domain", cell: (row) => el("a.row-link", { href: domainHref(row.domain, "ssl") }, row.domain) },
-      { title: "Issuer", cell: (row) => el("div.domain-cell", el("span", row.held?.self_signed ? "Self-signed" : row.held?.issuer ?? "None yet"), el("span.hint", SOURCES[row.source] ?? row.source)) },
-      { title: "Expires", cell: (row) => expiry(row.held) },
+      { title: t("Domain"), cell: (row) => el("a.row-link", { href: domainHref(row.domain, "ssl") }, row.domain) },
+      { title: t("Issuer"), cell: (row) => el("div.domain-cell", el("span", row.held?.self_signed ? t("Self-signed") : row.held?.issuer ?? t("None yet")), el("span.hint", SOURCES[row.source] ?? row.source)) },
+      { title: t("Expires"), cell: (row) => expiry(row.held) },
       {
-        title: "Auto-renew",
-        cell: (row) => (row.source === "acme" ? autoRenewControl(row, data.acme.auto_renew, reload) : el("span.hint", "Upload a new one to renew")),
+        title: t("Auto-renew"),
+        cell: (row) => (row.source === "acme" ? autoRenewControl(row, data.acme.auto_renew, reload) : el("span.hint", t("Upload a new one to renew"))),
       },
       {
-        title: "Send to workers",
+        title: t("Send to workers"),
         cell: (row) =>
           row.source !== "custom"
-            ? el("span.hint", "Each worker orders its own")
+            ? el("span.hint", t("Each worker orders its own"))
             : !row.syncable
-              ? el("span.hint", "Upload it here to send it")
+              ? el("span.hint", t("Upload it here to send it"))
               : toggle(row.sync_to_workers, async (on) => {
                   try {
                     await api.updateTlsPolicy(row.domain, { sync_to_workers: on });
-                    toast(on ? `${row.domain} goes to workers over TLS` : `${row.domain} stays on this node`);
+                    toast(on ? t("{domain} goes to workers over TLS", { domain: row.domain }) : t("{domain} stays on this node", { domain: row.domain }));
                   } catch (err) {
                     toast(err.message, "bad");
                   }
                   await reload();
-                }, `Send ${row.domain} to workers`, "Only to workers reached over https, since it holds the private key.", { hideLabel: true }),
+                }, t("Send {domain} to workers", { domain: row.domain }), t("Only to workers reached over https, since it holds the private key."), { hideLabel: true }),
       },
       {
         title: "",
         cell: (row) => el(
           "div.row-actions",
-          row.source === "acme" && button("Renew", () => renewNow(row, reload), { name: "bx-refresh" }),
-          button("", async () => details(row), { name: "bx-detail", title: `Details of ${row.domain}`, kind: "quiet" }),
-          el("a.button.button-small", { href: domainHref(row.domain, "ssl") }, icon("bx-cog"), "SSL settings"),
+          row.source === "acme" && button(t("Renew"), () => renewNow(row, reload), { name: "bx-refresh" }),
+          button("", async () => details(row), { name: "bx-detail", title: t("Details of {domain}", { domain: row.domain }), kind: "quiet" }),
+          el("a.button.button-small", { href: domainHref(row.domain, "ssl") }, icon("bx-cog"), t("SSL settings")),
         ),
       },
     ],
@@ -160,16 +161,16 @@ function workersTable(data) {
       ? [{ node: worker.node, error: worker.error }]
       : (worker.certificates ?? []).map((status) => ({ node: worker.node, status })),
   );
-  if (rows.length === 0) return empty("No worker reports certificates");
+  if (rows.length === 0) return empty(t("No worker reports certificates"));
   return table(
     [
-      { title: "Worker", mono: true, cell: (row) => row.node },
-      { title: "Domain", cell: (row) => row.status?.domain ?? "" },
+      { title: t("Worker"), mono: true, cell: (row) => row.node },
+      { title: t("Domain"), cell: (row) => row.status?.domain ?? "" },
       {
-        title: "Expires",
-        cell: (row) => (row.error ? statusDot("bad", row.error) : row.status.expires_at ? expiry({ expires_at: row.status.expires_at }) : statusDot("warn", "None yet")),
+        title: t("Expires"),
+        cell: (row) => (row.error ? statusDot("bad", row.error) : row.status.expires_at ? expiry({ expires_at: row.status.expires_at }) : statusDot("warn", t("None yet"))),
       },
-      { title: "Renewal", cell: (row) => renewal(row.status) },
+      { title: t("Renewal"), cell: (row) => renewal(row.status) },
     ],
     rows,
   );
@@ -184,7 +185,7 @@ export async function render(root) {
     try {
       data = await api.tls();
     } catch (err) {
-      body.replaceChildren(notice("bad", "Certificates could not be loaded", err.message));
+      body.replaceChildren(notice("bad", t("Certificates could not be loaded"), err.message));
       return;
     }
     const list = el("div");
@@ -194,52 +195,52 @@ export async function render(root) {
       const rows = data.domains.filter((row) =>
         row.domain.toLowerCase().includes(state.search.toLowerCase())
         && (state.filter === "all" || health(row.held) === state.filter));
-      list.replaceChildren(data.domains.length === 0 ? empty("No domains yet") : domainsTable(rows, data, reload));
+      list.replaceChildren(data.domains.length === 0 ? empty(t("No domains yet")) : domainsTable(rows, data, reload));
     };
     drawList();
     const panelTls = data.panel;
     body.replaceChildren(
       !data.local_node
-        ? notice("info", "This panel serves no domains itself", "Issuers and expiry come from the nodes that hold the certificates, listed below.")
+        ? notice("info", t("This panel serves no domains itself"), t("Issuers and expiry come from the nodes that hold the certificates, listed below."))
         : "",
       el(
         "div.metrics",
-        el("div.metric", el("span.metric-label", "Certificates"), el("span.metric-value", String(data.domains.length))),
-        el("div.metric", el("span.metric-label", "Healthy"), el("span.metric-value", String(counts.healthy))),
-        el("div.metric", el("span.metric-label", "Expiring within 14 days"), el("span.metric-value", String(counts.soon))),
-        el("div.metric", el("span.metric-label", "Expired or missing"), el("span.metric-value", String(counts.expired))),
+        el("div.metric", el("span.metric-label", t("Certificates")), el("span.metric-value", String(data.domains.length))),
+        el("div.metric", el("span.metric-label", t("Healthy")), el("span.metric-value", String(counts.healthy))),
+        el("div.metric", el("span.metric-label", t("Expiring within 14 days")), el("span.metric-value", String(counts.soon))),
+        el("div.metric", el("span.metric-label", t("Expired or missing")), el("span.metric-value", String(counts.expired))),
       ),
       panel(
-        "Domains",
-        "Certificates this node serves. Workers order their own Let's Encrypt certificates.",
+        t("Domains"),
+        t("Certificates this node serves. Workers order their own Let's Encrypt certificates."),
         el(
           "div.table-tools",
           searchInput(state.search, (value) => {
             state.search = value;
             drawList();
-          }, "Find a domain"),
+          }, t("Find a domain")),
           segmented(state.filter, FILTERS, (value) => {
             state.filter = value;
             drawList();
-          }, "Certificate state"),
+          }, t("Certificate state")),
         ),
         list,
       ),
       section(
-        "Panel",
-        "The certificate of this panel's own address.",
+        t("Panel"),
+        t("The certificate of this panel's own address."),
         facts([
           ["TLS", PANEL_MODES[panelTls.mode] ?? panelTls.mode],
-          panelTls.domain && ["Domain", panelTls.domain],
-          panelTls.held && ["Issuer", panelTls.held.self_signed ? "Self-signed" : panelTls.held.issuer],
-          panelTls.held && ["Expires", expiry(panelTls.held)],
-          panelTls.renewal && ["Renewal", renewal(panelTls.renewal)],
+          panelTls.domain && [t("Domain"), panelTls.domain],
+          panelTls.held && [t("Issuer"), panelTls.held.self_signed ? t("Self-signed") : panelTls.held.issuer],
+          panelTls.held && [t("Expires"), expiry(panelTls.held)],
+          panelTls.renewal && [t("Renewal"), renewal(panelTls.renewal)],
         ]),
       ),
-      section("Workers", "What each worker reports for its Let's Encrypt certificates.", workersTable(data)),
+      section(t("Workers"), t("What each worker reports for its Let's Encrypt certificates."), workersTable(data)),
     );
   }
-  root.append(header("SSL certificates", "Every certificate in the cluster, when it expires and how it is renewed."), body);
+  root.append(header(t("SSL certificates"), t("Every certificate in the cluster, when it expires and how it is renewed.")), body);
   await reload();
   return null;
 }

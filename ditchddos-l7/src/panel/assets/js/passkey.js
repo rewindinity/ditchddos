@@ -1,3 +1,4 @@
+import { t } from "./i18n.js";
 // WebAuthn speaks ArrayBuffers and the panel's API base64url, so every call converts both ways.
 function toBytes(text) {
   const base64 = text.replace(/-/g, "+").replace(/_/g, "/");
@@ -18,9 +19,9 @@ export function passkeysAvailable() {
 }
 
 export function passkeyError(err) {
-  if (err?.name === "NotAllowedError") return "The passkey prompt was closed or timed out.";
-  if (err?.name === "InvalidStateError") return "This authenticator already holds a passkey for the panel.";
-  if (err?.name === "SecurityError") return "The browser refused passkeys for this address. Open the panel by its host name over HTTPS.";
+  if (err?.name === "NotAllowedError") return t("The passkey prompt was closed or timed out.");
+  if (err?.name === "InvalidStateError") return t("This authenticator already holds a passkey for the panel.");
+  if (err?.name === "SecurityError") return t("The browser refused passkeys for this address. Open the panel by its host name over HTTPS.");
   return err?.message ?? String(err);
 }
 

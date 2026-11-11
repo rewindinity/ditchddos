@@ -5,6 +5,7 @@ use super::web::{
     return_path,
 };
 use crate::config::ChallengeType;
+use crate::i18n::{Locale, PerLocale};
 use crate::server::handler::{ReqBody, RespBody};
 use crate::server::metadata::RequestContext;
 use base64::Engine;
@@ -39,8 +40,17 @@ struct Page {
     content_security_policy: HeaderValue,
 }
 
-static PAGE: LazyLock<Page> = LazyLock::new(|| {
+static PAGES: LazyLock<PerLocale<Page>> = LazyLock::new(|| PerLocale::new(page));
+
+fn page(l: &Locale) -> Page {
     let source = PAGE_SOURCE
+        .replace("{{lang}}", l.code())
+        .replace("{{title}}", &super::web::html(l, "Checking your browser"))
+        .replace(
+            "{{lead}}",
+            &super::web::html(l, "This only takes a moment and needs no action from you."),
+        )
+        .replace("{{noscript}}", &super::web::noscript(l))
         .replace("{{verify_path}}", VERIFY_POW_PATH)
         .replace("{{worker_script}}", WORKER_SCRIPT)
         .replace("{{page_script}}", PAGE_SCRIPT);
@@ -69,7 +79,7 @@ static PAGE: LazyLock<Page> = LazyLock::new(|| {
         tail: tail.to_owned(),
         content_security_policy: HeaderValue::from_str(&policy).expect("visible ASCII policy"),
     }
-});
+}
 
 fn salt_trailer(
     expires_at: u64,
@@ -185,10 +195,11 @@ pub(super) fn challenge_page(
     let binding = ClientBinding::capture(req.headers(), ctx)?;
     let salt = key.mint_salt(&binding, zeros, target, unix_now())?;
 
-    let page = &*PAGE;
+    let locale = super::web::page_locale(ctx, req.headers());
+    let page = PAGES.get(locale);
     let html = [
         page.before_notice.as_str(),
-        super::web::notice(ctx),
+        super::web::notice(ctx, locale),
         &page.before_zeros,
         &zeros.to_string(),
         &page.before_salt,
@@ -527,6 +538,42 @@ mod tests {
     fn between<'a>(text: &'a str, start: &str, end: &str) -> &'a str {
         let (_, rest) = text.split_once(start).expect("start marker");
         rest.split_once(end).expect("end marker").0
+    }
+
+    async fn page_in(accept_language: Option<&str>, page_language: Option<&str>) -> String {
+        let mut builder = Request::builder().uri("/");
+        if let Some(accept) = accept_language {
+            builder = builder.header(http::header::ACCEPT_LANGUAGE, accept);
+        }
+        let req = builder.body(empty_response_body()).expect("request");
+        let mut ctx = context(1);
+        let mut config = ctx.config().clone();
+        config.domains[0].challenge.page_language = page_language.map(str::to_owned);
+        ctx = RequestContext::new(
+            Arc::clone(ctx.connection_arc()),
+            Arc::new(config),
+            "example.com".to_string(),
+            Some(0),
+        );
+        let resp = challenge_page(&key(), &req, &ctx, TARGET).expect("page");
+        let html = resp.into_body().collect().await.expect("body").to_bytes();
+        String::from_utf8(html.to_vec()).expect("utf8")
+    }
+
+    #[tokio::test]
+    async fn the_page_speaks_the_language_the_domain_or_the_visitor_asks_for() {
+        let polish = page_in(Some("pl-PL,pl;q=0.9,en;q=0.8"), None).await;
+        assert!(polish.contains(r#"<html lang="pl">"#));
+        assert!(polish.contains("<h1>Sprawdzamy Twoją przeglądarkę</h1>"));
+        assert!(!polish.contains("{{"));
+
+        let english = page_in(Some("de-DE"), None).await;
+        assert!(english.contains("<h1>Checking your browser</h1>"));
+
+        let fixed = page_in(Some("pl"), Some("en")).await;
+        assert!(fixed.contains(r#"<html lang="en">"#));
+        let forced = page_in(None, Some("pl")).await;
+        assert!(forced.contains("Włącz JavaScript, aby kontynuować."));
     }
 
     #[tokio::test]

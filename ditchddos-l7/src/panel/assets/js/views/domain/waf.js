@@ -21,9 +21,10 @@ import {
 } from "../../ui.js";
 import { domainEditor } from "./common.js";
 import { expressionSection, modeSwitch } from "./expressions.js";
+import { language, t } from "../../i18n.js";
 
-const MATCH_TYPES = [["exact", "Exact"], ["prefix", "Prefix"], ["regex", "Regex"]];
-const UA_MATCH = [["contains", "Contains"], ["exact", "Exact"], ["regex", "Regex"]];
+const MATCH_TYPES = [["exact", t("Exact")], ["prefix", t("Prefix")], ["regex", t("Regex")]];
+const UA_MATCH = [["contains", t("Contains")], ["exact", t("Exact")], ["regex", t("Regex")]];
 const SOFT = ["challenge", "js", "captcha", "drop"];
 
 function newRuleId(rules, prefix) {
@@ -44,12 +45,12 @@ function listsSection(waf, touch) {
     touch();
   };
   return section(
-    "Allow and block lists",
-    "One IP or subnet per line. An allowed address skips every rule on this page; a blocked one is refused before any of them.",
+    t("Allow and block lists"),
+    t("One IP or subnet per line. An allowed address skips every rule on this page; a blocked one is refused before any of them."),
     el(
       "div.field-grid",
-      field("Always allow", linesInput(waf.ip_whitelist, set("ip_whitelist"), { class: "input mono", rows: 6, placeholder: "203.0.113.10\n198.51.100.0/24\nset:office-vpn" }), "An address, a prefix, or set:NAME for one of your IP sets."),
-      field("Always block", linesInput(waf.ip_blacklist, set("ip_blacklist"), { class: "input mono", rows: 6, placeholder: "set:known-bad" }), "The same forms as Always allow."),
+      field(t("Always allow"), linesInput(waf.ip_whitelist, set("ip_whitelist"), { class: "input mono", rows: 6, placeholder: "203.0.113.10\n198.51.100.0/24\nset:office-vpn" }), t("An address, a prefix, or set:NAME for one of your IP sets.")),
+      field(t("Always block"), linesInput(waf.ip_blacklist, set("ip_blacklist"), { class: "input mono", rows: 6, placeholder: "set:known-bad" }), t("The same forms as Always allow.")),
     ),
   );
 }
@@ -69,8 +70,8 @@ function ruleMapRows(rules, names, touch, { addLabel, emptyHint, labelOf = (name
             verdictControl(rules[name], (value) => {
               rules[name] = value;
               touch();
-            }, `Action for ${name}`, { defaultBanSecs: banDefault }),
-            removeButton(`Remove the rule for ${name}`, () => {
+            }, t("Action for {name}", { name }), { defaultBanSecs: banDefault }),
+            removeButton(t("Remove the rule for {name}", { name }), () => {
               delete rules[name];
               draw();
               touch();
@@ -109,7 +110,7 @@ function networkGroup(waf, sets, touch) {
     .map((set) => (set.name.startsWith("group-") ? `group:${set.name.slice(6)}` : set.name));
   const malicious = sets.filter((set) => set.category === "malicious");
   const feeds = new Set(malicious.filter((set) => set.feed).map((set) => set.name));
-  const regionName = new Intl.DisplayNames(["en"], { type: "region" });
+  const regionName = new Intl.DisplayNames([language], { type: "region" });
   const country = (code) => {
     try {
       return `${regionName.of(code)} (${code})`;
@@ -119,50 +120,50 @@ function networkGroup(waf, sets, touch) {
   };
 
   return [
-    groupTitle("Network and geo", "Decided from the address alone: countries, AS networks and IP lists."),
+    groupTitle(t("Network and geo"), t("Decided from the address alone: countries, AS networks and IP lists.")),
     panel(
-      "Countries",
-      "From the country sets under IP sets. A visitor from a country without a rule gets the action for every other country.",
+      t("Countries"),
+      t("From the country sets under IP sets. A visitor from a country without a rule gets the action for every other country."),
       ruleMapRows(waf.geoip_rules, countries, touch, {
-        addLabel: "Add a country",
-        emptyHint: "Load country sets under IP sets first.",
+        addLabel: t("Add a country"),
+        emptyHint: t("Load country sets under IP sets first."),
         labelOf: country,
         banDefault: ban,
       }),
-      el("div.matrix", matrixRow("Every other country", null, verdictControl(waf.geoip_default_action, (value) => {
+      el("div.matrix", matrixRow(t("Every other country"), null, verdictControl(waf.geoip_default_action, (value) => {
         waf.geoip_default_action = value;
         touch();
-      }, "Action for every other country", { defaultBanSecs: ban }))),
+      }, t("Action for every other country"), { defaultBanSecs: ban }))),
     ),
     panel(
-      "Networks by AS",
-      "From the ASN sets and groups under IP sets. The most specific announcement decides.",
+      t("Networks by AS"),
+      t("From the ASN sets and groups under IP sets. The most specific announcement decides."),
       ruleMapRows(waf.asn_rules, asns, touch, {
-        addLabel: "Add an AS or group",
-        emptyHint: "Add ASN sets under IP sets first.",
+        addLabel: t("Add an AS or group"),
+        emptyHint: t("Add ASN sets under IP sets first."),
         banDefault: ban,
       }),
     ),
     panel(
-      "Bad networks and your IP sets",
-      "Threat feeds update on their own schedule; your sets are files you uploaded. A list without its own row gets the default.",
+      t("Bad networks and your IP sets"),
+      t("Threat feeds update on their own schedule; your sets are files you uploaded. A list without its own row gets the default."),
       ruleMapRows(waf.malicious_rules, malicious.map((set) => set.name), touch, {
-        addLabel: "Add a list",
-        emptyHint: "Add a threat feed or upload a list under IP sets first.",
-        labelOf: (name) => `${name}${feeds.has(name) ? ", threat feed" : ", your set"}`,
+        addLabel: t("Add a list"),
+        emptyHint: t("Add a threat feed or upload a list under IP sets first."),
+        labelOf: (name) => (feeds.has(name) ? t("{name}, threat feed", { name }) : t("{name}, your set", { name })),
         banDefault: ban,
       }),
       el(
         "div.matrix",
-        matrixRow("Any other listed network", null, verdictControl(waf.malicious_ipset_action, (value) => {
+        matrixRow(t("Any other listed network"), null, verdictControl(waf.malicious_ipset_action, (value) => {
           waf.malicious_ipset_action = value;
           touch();
-        }, "Default action for listed networks", { defaultBanSecs: ban })),
+        }, t("Default action for listed networks"), { defaultBanSecs: ban })),
       ),
-      field("Default ban length (seconds)", numberInput(waf.full_drop_ban_secs, (value) => {
+      field(t("Default ban length (seconds)"), numberInput(waf.full_drop_ban_secs, (value) => {
         waf.full_drop_ban_secs = value;
         touch();
-      }), "For every Block + ban without a length of its own, on this page."),
+      }), t("For every Block + ban without a length of its own, on this page.")),
     ),
   ];
 }
@@ -178,17 +179,17 @@ function customAgents(bots, ban, touch) {
           "div.matrix-row",
           el(
             "div.action-control",
-            select(rule.match_type ?? "contains", UA_MATCH, (value) => { rule.match_type = value; touch(); }, { "aria-label": "Match type" }),
+            select(rule.match_type ?? "contains", UA_MATCH, (value) => { rule.match_type = value; touch(); }, { "aria-label": t("Match type") }),
             input(rule.pattern, (value) => { rule.pattern = value; touch(); }, {
               class: "input mono",
               placeholder: "BadBot/1.0",
-              "aria-label": "User-Agent pattern",
+              "aria-label": t("User-Agent pattern"),
             }),
           ),
           el(
             "div.matrix-controls",
-            verdictControl(rule.action, (value) => { rule.action = value; touch(); }, `Action for ${rule.pattern || "this User-Agent"}`, { defaultBanSecs: ban }),
-            removeButton("Remove this User-Agent rule", () => {
+            verdictControl(rule.action, (value) => { rule.action = value; touch(); }, rule.pattern ? t("Action for {name}", { name: rule.pattern }) : t("Action for this User-Agent"), { defaultBanSecs: ban }),
+            removeButton(t("Remove this User-Agent rule"), () => {
               bots.custom_user_agents = rules.filter((other) => other !== rule);
               draw();
               touch();
@@ -198,7 +199,7 @@ function customAgents(bots, ban, touch) {
       ),
       el(
         "div.matrix-row",
-        button("Add User-Agent rule", async () => {
+        button(t("Add User-Agent rule"), async () => {
           rules.push({ id: newRuleId(rules, "ua"), pattern: "", match_type: "contains", action: "drop" });
           draw();
           touch();
@@ -215,7 +216,7 @@ function ja4List(entries, onChange, { rows = 4, label }) {
   const stacks = el("ul.ja4-stacks");
   const drawStacks = (values) => {
     stacks.replaceChildren(
-      ...values.map((entry) => el("li", el("span.mono", ja4Stack(entry)), entry !== ja4Stack(entry) && el("span.hint", ` from ${entry}`))),
+      ...values.map((entry) => el("li", el("span.mono", ja4Stack(entry)), entry !== ja4Stack(entry) && el("span.hint", t(" from {entry}", { entry })))),
     );
   };
   drawStacks(entries);
@@ -224,7 +225,7 @@ function ja4List(entries, onChange, { rows = 4, label }) {
     field(label, linesInput(entries, (values) => {
       drawStacks(values);
       onChange(values);
-    }, { class: "input mono", rows, spellcheck: "false" }), "A full JA4 or just its b_c part, one per line. Only the TLS stack (b_c) is compared."),
+    }, { class: "input mono", rows, spellcheck: "false" }), t("A full JA4 or just its b_c part, one per line. Only the TLS stack (b_c) is compared.")),
     stacks,
   );
 }
@@ -232,17 +233,17 @@ function ja4List(entries, onChange, { rows = 4, label }) {
 function ja4Section(waf, touch, shared) {
   const draft = { fingerprints: [...shared.ja4_tool_fingerprints] };
   return section(
-    "JA4 tool fingerprints",
-    "A client claiming to be a browser while its TLS handshake matches one of these is a JA4 mismatch. Built-in tools are always included.",
+    t("JA4 tool fingerprints"),
+    t("A client claiming to be a browser while its TLS handshake matches one of these is a JA4 mismatch. Built-in tools are always included."),
     ja4List(waf.anti_bot.ja4_tool_fingerprints, (values) => {
       waf.anti_bot.ja4_tool_fingerprints = values;
       touch();
-    }, { label: "For this domain" }),
-    ja4List(draft.fingerprints, (values) => { draft.fingerprints = values; }, { label: "For every domain" }),
-    button("Save the list for every domain", async () => {
+    }, { label: t("For this domain") }),
+    ja4List(draft.fingerprints, (values) => { draft.fingerprints = values; }, { label: t("For every domain") }),
+    button(t("Save the list for every domain"), async () => {
       const saved = await api.updateJa4(draft.fingerprints);
       shared.ja4_tool_fingerprints = saved.ja4_tool_fingerprints;
-      toast("Saved the JA4 list for every domain");
+      toast(t("Saved the JA4 list for every domain"));
     }, { name: "bx-save" }),
   );
 }
@@ -253,20 +254,20 @@ function botsGroup(waf, sets, touch, shared) {
   const ban = waf.full_drop_ban_secs;
   const knownBots = sets.some((set) => set.category === "bots");
   const rows = [
-    ["crawlers_action", "Search crawlers", "Googlebot, Bingbot and the like, by User-Agent"],
-    ["unverified_crawler_action", "Fake search crawlers", knownBots
-      ? "Claims to be a crawler from outside every Known bots set"
-      : "Needs a Known bots set under IP sets; until then nobody matches"],
-    ["scanners_action", "Malicious User-Agents", "Scanners such as sqlmap, nuclei and nikto"],
-    ["seo_action", "SEO tools", "AhrefsBot, SemrushBot"],
-    ["ai_scrapers_action", "AI scrapers", "GPTBot, ClaudeBot, Bytespider"],
-    ["cli_tools_action", "Command-line tools", "curl, wget, python-requests"],
-    ["ja4_mismatch_action", "JA4 mismatch", "Claims to be a browser, but its TLS says otherwise"],
+    ["crawlers_action", t("Search crawlers"), t("Googlebot, Bingbot and the like, by User-Agent")],
+    ["unverified_crawler_action", t("Fake search crawlers"), knownBots
+      ? t("Claims to be a crawler from outside every Known bots set")
+      : t("Needs a Known bots set under IP sets; until then nobody matches")],
+    ["scanners_action", t("Malicious User-Agents"), t("Scanners such as sqlmap, nuclei and nikto")],
+    ["seo_action", t("SEO tools"), "AhrefsBot, SemrushBot"],
+    ["ai_scrapers_action", t("AI scrapers"), "GPTBot, ClaudeBot, Bytespider"],
+    ["cli_tools_action", t("Command-line tools"), "curl, wget, python-requests"],
+    ["ja4_mismatch_action", t("JA4 mismatch"), t("Claims to be a browser, but its TLS says otherwise")],
   ];
   return [
-    groupTitle("Automated threats", "Recognized from the User-Agent and the TLS fingerprint."),
+    groupTitle(t("Automated threats"), t("Recognized from the User-Agent and the TLS fingerprint.")),
     panel(
-      "Bots",
+      t("Bots"),
       null,
       el(
         "div.matrix",
@@ -274,13 +275,13 @@ function botsGroup(waf, sets, touch, shared) {
           matrixRow(label, hint, verdictControl(bots[key], (value) => {
             bots[key] = value;
             touch();
-          }, `Action for ${label}`, { defaultBanSecs: ban })),
+          }, t("Action for {label}", { label }), { defaultBanSecs: ban })),
         ),
       ),
     ),
     panel(
-      "Custom User-Agents",
-      "Checked before the categories above, in order; the first match decides. Allow here exempts a client from them.",
+      t("Custom User-Agents"),
+      t("Checked before the categories above, in order; the first match decides. Allow here exempts a client from them."),
       customAgents(bots, ban, touch),
     ),
     ja4Section(waf, touch, shared),
@@ -295,24 +296,24 @@ function inspectionRow(name, hint, config, touch, ban, extra = []) {
   };
   const options = el(
     "details.ua-limits",
-    el("summary", "Where it looks"),
+    el("summary", t("Where it looks")),
     el(
       "div.toggle-list",
-      "inspect_path" in config && toggle(config.inspect_path, set("inspect_path"), "The path"),
-      toggle(config.inspect_query, set("inspect_query"), "Query parameters"),
-      toggle(config.inspect_cookies, set("inspect_cookies"), "Cookies", "Off by default: some sites keep such values in cookies."),
+      "inspect_path" in config && toggle(config.inspect_path, set("inspect_path"), t("The path")),
+      toggle(config.inspect_query, set("inspect_query"), t("Query parameters")),
+      toggle(config.inspect_cookies, set("inspect_cookies"), t("Cookies"), t("Off by default: some sites keep such values in cookies.")),
     ),
     field(
-      "Form bodies up to (bytes)",
+      t("Form bodies up to (bytes)"),
       numberInput(config.inspect_form_body_bytes, set("inspect_form_body_bytes"), { max: 1048576, step: 1024 }),
-      "0 leaves bodies alone. Above 0, that much of each form body is held back and checked before it reaches the backend.",
+      t("0 leaves bodies alone. Above 0, that much of each form body is held back and checked before it reaches the backend."),
     ),
     extra,
   );
   return el(
     "div.matrix-row",
     el("div.matrix-name", toggle(config.enabled, set("enabled"), name, hint)),
-    verdictControl(config.action, set("action"), `Action for ${name}`, { defaultBanSecs: ban }),
+    verdictControl(config.action, set("action"), t("Action for {name}", { name }), { defaultBanSecs: ban }),
     el("div", { class: "matrix-options" }, options),
   );
 }
@@ -326,31 +327,31 @@ function pathRules(waf, touch) {
       const frame = table(
         [
           {
-            title: "Path",
+            title: t("Path"),
             cell: (rule) => el(
               "div.action-control",
-              select(rule.match_type, MATCH_TYPES, (value) => { rule.match_type = value; touch(); }, { "aria-label": "Match type" }),
+              select(rule.match_type, MATCH_TYPES, (value) => { rule.match_type = value; touch(); }, { "aria-label": t("Match type") }),
               input(rule.pattern, (value) => { rule.pattern = value; touch(); }, {
                 class: "input mono",
-                "aria-label": "Path pattern",
+                "aria-label": t("Path pattern"),
                 placeholder: "/admin/",
               }),
             ),
           },
           {
-            title: "Allowed from",
+            title: t("Allowed from"),
             cell: (rule) => input(rule.allowed_sources.join(", "), (value) => {
               rule.allowed_sources = value.split(",").map((entry) => entry.trim()).filter(Boolean);
               touch();
-            }, { placeholder: "PL.cidr, 192.0.2.0/24", "aria-label": "Allowed sources" }),
+            }, { placeholder: "PL.cidr, 192.0.2.0/24", "aria-label": t("Allowed sources") }),
           },
           {
-            title: "Everyone else",
-            cell: (rule) => verdictControl(rule.action, (value) => { rule.action = value; touch(); }, "Action for other sources", { defaultBanSecs: waf.full_drop_ban_secs }),
+            title: t("Everyone else"),
+            cell: (rule) => verdictControl(rule.action, (value) => { rule.action = value; touch(); }, t("Action for other sources"), { defaultBanSecs: waf.full_drop_ban_secs }),
           },
           {
             title: "",
-            cell: (rule) => removeButton("Remove this rule", () => {
+            cell: (rule) => removeButton(t("Remove this rule"), () => {
               filter.custom_rules = filter.custom_rules.filter((other) => other !== rule);
               draw();
               touch();
@@ -363,7 +364,7 @@ function pathRules(waf, touch) {
       holder.append(frame);
     }
     holder.append(
-      button("Add path rule", async () => {
+      button(t("Add path rule"), async () => {
         filter.custom_rules.push({
           id: newRuleId(filter.custom_rules, "path"),
           match_type: "prefix",
@@ -387,12 +388,12 @@ function inspectionGroup(view, touch) {
   filter.sqli ??= { enabled: false, action: "drop", inspect_path: true, inspect_query: true, inspect_cookies: false, inspect_form_body_bytes: 0 };
   filter.xss ??= { enabled: false, action: "drop", inspect_path: true, inspect_query: true, inspect_cookies: false, inspect_form_body_bytes: 0 };
   const counts = view.lfi_counts ?? {};
-  const lfiCounts = `Matched since start: ${count(counts["lfi-traversal"] ?? 0)} traversal, ${count(counts["lfi-target"] ?? 0)} target file, ${count(counts["lfi-wrapper"] ?? 0)} stream wrapper, ${count(counts["lfi-nul"] ?? 0)} NUL byte.`;
+  const lfiCounts = t("Matched since start: {traversal} traversal, {target} target file, {wrapper} stream wrapper, {nul} NUL byte.", { traversal: count(counts["lfi-traversal"] ?? 0), target: count(counts["lfi-target"] ?? 0), wrapper: count(counts["lfi-wrapper"] ?? 0), nul: count(counts["lfi-nul"] ?? 0) });
 
   return [
-    groupTitle("Request inspection", "Looks inside the path, parameters, cookies and form bodies, through every encoding a backend might decode."),
+    groupTitle(t("Request inspection"), t("Looks inside the path, parameters, cookies and form bodies, through every encoding a backend might decode.")),
     panel(
-      "Filters",
+      t("Filters"),
       null,
       el(
         "div.matrix",
@@ -401,26 +402,26 @@ function inspectionGroup(view, touch) {
           el("div.matrix-name", toggle(filter.builtin_security_filters, (value) => {
             filter.builtin_security_filters = value;
             touch();
-          }, "Malicious paths", "Traversal, over-encoding and files such as /.env and /.git")),
+          }, t("Malicious paths"), t("Traversal, over-encoding and files such as /.env and /.git"))),
           verdictControl(filter.builtin_action, (value) => {
             filter.builtin_action = value;
             touch();
-          }, "Action for malicious paths", { defaultBanSecs: ban }),
+          }, t("Action for malicious paths"), { defaultBanSecs: ban }),
         ),
-        inspectionRow("File inclusion (LFI)", lfiCounts, filter.lfi, touch, ban, [
+        inspectionRow(t("File inclusion (LFI)"), lfiCounts, filter.lfi, touch, ban, [
           field(
-            "Extra files to protect",
+            t("Extra files to protect"),
             linesInput(filter.lfi.extra_targets, (values) => { filter.lfi.extra_targets = values; touch(); }, { placeholder: "/srv/app/config/secrets.yml", class: "input mono" }),
-            "One path per line. They join the built-in list of system files.",
+            t("One path per line. They join the built-in list of system files."),
           ),
         ]),
-        inspectionRow("SQL injection (SQLi)", "Tautologies, UNION SELECT, stacked and time-based queries", filter.sqli, touch, ban),
-        inspectionRow("Cross-site scripting (XSS)", "Script tags, event handlers, javascript: URLs", filter.xss, touch, ban),
+        inspectionRow(t("SQL injection (SQLi)"), t("Tautologies, UNION SELECT, stacked and time-based queries"), filter.sqli, touch, ban),
+        inspectionRow(t("Cross-site scripting (XSS)"), t("Script tags, event handlers, javascript: URLs"), filter.xss, touch, ban),
       ),
     ),
     panel(
-      "Custom path rules",
-      "Who may reach a path. Sources may be addresses, IP sets, AS<n> or group:<name>; everyone else gets the action.",
+      t("Custom path rules"),
+      t("Who may reach a path. Sources may be addresses, IP sets, AS<n> or group:<name>; everyone else gets the action."),
       pathRules(waf, touch),
     ),
   ];
@@ -433,32 +434,32 @@ function pathRateRules(limit, touch) {
     const number = (rule, key, label) =>
       numberInput(rule[key], (value) => { rule[key] = value; touch(); }, { "aria-label": label, min: key === "window_secs" ? 1 : 0 });
     const frame = rules.length === 0
-      ? el("p.hint", "No path has its own limit. Paths without one share the limits above.")
+      ? el("p.hint", t("No path has its own limit. Paths without one share the limits above."))
       : table(
           [
             {
-              title: "Path",
+              title: t("Path"),
               cell: (rule) => el(
                 "div.action-control",
-                select(rule.match_type, MATCH_TYPES, (value) => { rule.match_type = value; touch(); }, { "aria-label": "Match type" }),
+                select(rule.match_type, MATCH_TYPES, (value) => { rule.match_type = value; touch(); }, { "aria-label": t("Match type") }),
                 input(rule.pattern, (value) => { rule.pattern = value; touch(); }, {
                   class: "input mono",
-                  "aria-label": "Path pattern",
+                  "aria-label": t("Path pattern"),
                   placeholder: "/login",
                 }),
               ),
             },
-            { title: "Window (s)", cell: (rule) => number(rule, "window_secs", "Window in seconds") },
-            { title: "Soft limit", cell: (rule) => number(rule, "soft_limit_requests", "Soft limit in requests") },
+            { title: t("Window (s)"), cell: (rule) => number(rule, "window_secs", t("Window in seconds")) },
+            { title: t("Soft limit"), cell: (rule) => number(rule, "soft_limit_requests", t("Soft limit in requests")) },
             {
-              title: "Then",
-              cell: (rule) => verdictControl(rule.soft_limit_action, (value) => { rule.soft_limit_action = value; touch(); }, `Over the soft limit of ${rule.pattern || "this path"}`, { allow: SOFT }),
+              title: t("Then"),
+              cell: (rule) => verdictControl(rule.soft_limit_action, (value) => { rule.soft_limit_action = value; touch(); }, rule.pattern ? t("Over the soft limit of {path}", { path: rule.pattern }) : t("Over the soft limit of this path"), { allow: SOFT }),
             },
-            { title: "Hard limit", cell: (rule) => number(rule, "hard_limit_requests", "Hard limit in requests") },
-            { title: "Ban (s)", cell: (rule) => number(rule, "hard_limit_ban_secs", "Ban length in seconds") },
+            { title: t("Hard limit"), cell: (rule) => number(rule, "hard_limit_requests", t("Hard limit in requests")) },
+            { title: t("Ban (s)"), cell: (rule) => number(rule, "hard_limit_ban_secs", t("Ban length in seconds")) },
             {
               title: "",
-              cell: (rule) => removeButton("Remove this limit", () => {
+              cell: (rule) => removeButton(t("Remove this limit"), () => {
                 limit.path_rules = rules.filter((other) => other !== rule);
                 draw();
                 touch();
@@ -470,7 +471,7 @@ function pathRateRules(limit, touch) {
     frame.classList?.add("table-sticky");
     holder.replaceChildren(
       frame,
-      button("Add path limit", async () => {
+      button(t("Add path limit"), async () => {
         limit.path_rules.push({
           id: newRuleId(limit.path_rules, "rate"),
           match_type: "prefix",
@@ -498,15 +499,15 @@ function scanSection(waf, touch, global) {
     if (value.trim() === "" || !Number.isFinite(parsed) || parsed < 1) delete own[key];
     else own[key] = Math.round(parsed);
     touch();
-  }, { type: "number", min: 1, placeholder: `Global: ${global[key]}` }), hint);
+  }, { type: "number", min: 1, placeholder: t("Global: {value}", { value: global[key] }) }), hint);
   const state = own.enabled === undefined ? "inherit" : own.enabled ? "on" : "off";
   return section(
-    "Path scanner protection",
-    "Bans a client that collects too many 404 answers from this domain. Leave a field empty to use the global value from Settings.",
-    field("Protection", select(state, [
-      ["inherit", `Use the global setting (${global.enabled ? "on" : "off"})`],
-      ["on", "On for this domain"],
-      ["off", "Off for this domain"],
+    t("Path scanner protection"),
+    t("Bans a client that collects too many 404 answers from this domain. Leave a field empty to use the global value from Settings."),
+    field(t("Protection"), select(state, [
+      ["inherit", global.enabled ? t("Use the global setting (on)") : t("Use the global setting (off)")],
+      ["on", t("On for this domain")],
+      ["off", t("Off for this domain")],
     ], (value) => {
       if (value === "inherit") delete own.enabled;
       else own.enabled = value === "on";
@@ -514,9 +515,9 @@ function scanSection(waf, touch, global) {
     })),
     el(
       "div.field-grid",
-      number("threshold", "404 answers before a ban"),
-      number("window_secs", "Within this many seconds"),
-      number("ban_secs", "Ban length (seconds)"),
+      number("threshold", t("404 answers before a ban")),
+      number("window_secs", t("Within this many seconds")),
+      number("ban_secs", t("Ban length (seconds)")),
     ),
   );
 }
@@ -528,20 +529,20 @@ function rateGroup(waf, touch, scan) {
     touch();
   };
   return [
-    groupTitle("Rate limiting and bans", "Counted per client IP. Going over the hard limit bans the address, at L3 where XDP runs."),
+    groupTitle(t("Rate limiting and bans"), t("Counted per client IP. Going over the hard limit bans the address, at L3 where XDP runs.")),
     section(
-      "Requests per client",
-      "A path with its own limit is counted apart, and the first matching path wins.",
-      toggle(limit.enabled, set("enabled"), "Limit requests per client"),
+      t("Requests per client"),
+      t("A path with its own limit is counted apart, and the first matching path wins."),
+      toggle(limit.enabled, set("enabled"), t("Limit requests per client")),
       el(
         "div.field-grid",
-        field("Window (seconds)", numberInput(limit.window_secs, set("window_secs"), { min: 1 })),
-        field("Soft limit (requests)", numberInput(limit.soft_limit_requests, set("soft_limit_requests"))),
-        field("Hard limit (requests)", numberInput(limit.hard_limit_requests, set("hard_limit_requests"))),
-        field("Ban length (seconds)", numberInput(limit.hard_limit_ban_secs, set("hard_limit_ban_secs"))),
+        field(t("Window (seconds)"), numberInput(limit.window_secs, set("window_secs"), { min: 1 })),
+        field(t("Soft limit (requests)"), numberInput(limit.soft_limit_requests, set("soft_limit_requests"))),
+        field(t("Hard limit (requests)"), numberInput(limit.hard_limit_requests, set("hard_limit_requests"))),
+        field(t("Ban length (seconds)"), numberInput(limit.hard_limit_ban_secs, set("hard_limit_ban_secs"))),
       ),
-      field("Over the soft limit", verdictControl(limit.soft_limit_action, set("soft_limit_action"), "Over the soft limit", { allow: SOFT })),
-      el("h3.subhead", "Per path"),
+      field(t("Over the soft limit"), verdictControl(limit.soft_limit_action, set("soft_limit_action"), t("Over the soft limit"), { allow: SOFT })),
+      el("h3.subhead", t("Per path")),
       pathRateRules(limit, touch),
     ),
     scanSection(waf, touch, scan),
@@ -555,9 +556,9 @@ function networkAndBots(waf, sets, touch, shared) {
     clear(holder).append(
       modeSwitch(waf, touch, draw),
       ...(waf.mode === "advanced"
-        ? [groupTitle("Expression rules"), expressionSection(waf, touch)]
+        ? [groupTitle(t("Expression rules")), expressionSection(waf, touch)]
         : [
-          groupTitle("Fast access lists"),
+          groupTitle(t("Fast access lists")),
           listsSection(waf, touch),
           ...networkGroup(waf, sets, touch),
           ...botsGroup(waf, sets, touch, shared),
@@ -574,18 +575,18 @@ export async function render(root, { domain: name }) {
   try {
     [sets, shared] = await Promise.all([api.ipSets(), api.settings()]);
   } catch (err) {
-    root.append(notice("bad", "IP sets could not be loaded", err.message));
+    root.append(notice("bad", t("IP sets could not be loaded"), err.message));
   }
   return domainEditor(root, name, {
     view: "waf",
-    title: "WAF rules",
-    intro: "Checked top to bottom: the lists, network and geo, automated threats, request inspection, then rate limits. The first rule that stops a request decides.",
-    saved: "Rules saved",
+    title: t("WAF rules"),
+    intro: t("Checked top to bottom: the lists, network and geo, automated threats, request inspection, then rate limits. The first rule that stops a request decides."),
+    saved: t("Rules saved"),
     build: (view, touch) => {
       const { waf } = view.domain;
       return [
         view.domain.waf.paused
-          ? notice("warn", "Protection is paused", "None of these rules apply until it is resumed under Settings.")
+          ? notice("warn", t("Protection is paused"), t("None of these rules apply until it is resumed under Settings."))
           : null,
         networkAndBots(waf, sets, touch, shared),
         ...inspectionGroup(view, touch),

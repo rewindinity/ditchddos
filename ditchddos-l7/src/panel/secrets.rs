@@ -273,6 +273,7 @@ mod tests {
             events: Vec::new(),
             domains: Vec::new(),
             mentions: Vec::new(),
+            language: None,
         }];
         config.notifications.ntfy = vec![
             serde_json::from_value(serde_json::json!({

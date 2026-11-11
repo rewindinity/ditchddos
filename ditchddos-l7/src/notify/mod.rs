@@ -26,6 +26,7 @@ use crate::config::{
     ConfigEngine, DitchConfig, NotificationEvent, NotificationsConfig, TlsCertConfig,
     normalize_domain,
 };
+use crate::i18n::Locale;
 
 /// Every way the panel notifies. Tests point each at a local server.
 #[derive(Debug, Clone, Default)]
@@ -56,17 +57,19 @@ impl Channels {
         config: &NotificationsConfig,
         event: NotificationEvent,
         domain: Option<&str>,
-        message: &Message,
+        message: &dyn Fn(&Locale) -> Message,
     ) {
         for ntfy in config.ntfy.iter().filter(|ntfy| ntfy.wants(event, domain)) {
-            self.ntfy.send(ntfy, message);
+            self.ntfy
+                .send(ntfy, &message(config.locale_of(ntfy.language.as_deref())));
         }
         for email in config
             .email
             .iter()
             .filter(|email| email.wants(event, domain))
         {
-            self.email.send(email, message);
+            self.email
+                .send(email, &message(config.locale_of(email.language.as_deref())));
         }
     }
 
@@ -75,14 +78,15 @@ impl Channels {
         config: &NotificationsConfig,
         event: NotificationEvent,
         domain: Option<&str>,
-        message: &Message,
+        message: &dyn Fn(&Locale) -> Message,
     ) {
         for hook in config
             .discord
             .iter()
             .filter(|hook| hook.wants(event, domain))
         {
-            self.discord.post(hook, message);
+            self.discord
+                .post(hook, &message(config.locale_of(hook.language.as_deref())));
         }
         self.send_unedited(config, event, domain, message);
     }

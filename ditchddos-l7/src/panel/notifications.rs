@@ -15,6 +15,7 @@ pub(super) struct WebhookView {
     domains: Vec<String>,
     mentions: Vec<Mention>,
     url_set: bool,
+    language: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -30,6 +31,7 @@ pub(super) struct NtfyView {
     tags: Vec<String>,
     events: Vec<NotificationEvent>,
     domains: Vec<String>,
+    language: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -44,6 +46,7 @@ pub(super) struct EmailView {
     to: Vec<String>,
     events: Vec<NotificationEvent>,
     domains: Vec<String>,
+    language: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -52,6 +55,7 @@ pub(super) struct NotificationsView {
     ntfy: Vec<NtfyView>,
     email: Vec<EmailView>,
     attack_detection: AttackDetectionConfig,
+    language: String,
     incidents: Vec<ClusterIncident>,
 }
 
@@ -72,6 +76,8 @@ pub(super) struct WebhookUpdate {
     /// From before `mentions`.
     #[serde(default)]
     mention_role_id: Option<String>,
+    #[serde(default)]
+    language: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -107,6 +113,8 @@ pub(super) struct NtfyUpdate {
     events: Vec<NotificationEvent>,
     #[serde(default)]
     domains: Vec<String>,
+    #[serde(default)]
+    language: Option<String>,
 }
 
 /// An empty `username` signs in with nothing; a left-out `password` keeps the stored one.
@@ -128,6 +136,8 @@ pub(super) struct EmailUpdate {
     events: Vec<NotificationEvent>,
     #[serde(default)]
     domains: Vec<String>,
+    #[serde(default)]
+    language: Option<String>,
 }
 
 /// A channel list left out stays as it is.
@@ -141,6 +151,8 @@ pub(super) struct NotificationsUpdate {
     email: Option<Vec<EmailUpdate>>,
     #[serde(default)]
     attack_detection: Option<AttackDetectionConfig>,
+    #[serde(default)]
+    language: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -227,6 +239,7 @@ fn ntfy_config(update: NtfyUpdate, stored_list: &[NtfyConfig]) -> Result<NtfyCon
             .collect(),
         events: update.events,
         domains: update.domains,
+        language: given(update.language),
     })
 }
 
@@ -264,6 +277,7 @@ fn email_config(update: EmailUpdate, stored_list: &[EmailConfig]) -> Result<Emai
             .collect(),
         events: update.events,
         domains: update.domains,
+        language: given(update.language),
     })
 }
 
@@ -281,6 +295,7 @@ impl Panel {
                     domains: hook.domains.clone(),
                     mentions: hook.mentions.clone(),
                     url_set: !hook.webhook_url.is_empty(),
+                    language: hook.language.clone(),
                 })
                 .collect(),
             ntfy: notifications
@@ -302,6 +317,7 @@ impl Panel {
                     tags: ntfy.tags.clone(),
                     events: ntfy.events.clone(),
                     domains: ntfy.domains.clone(),
+                    language: ntfy.language.clone(),
                 })
                 .collect(),
             email: notifications
@@ -318,9 +334,11 @@ impl Panel {
                     to: email.to.clone(),
                     events: email.events.clone(),
                     domains: email.domains.clone(),
+                    language: email.language.clone(),
                 })
                 .collect(),
             attack_detection: notifications.attack_detection.clone(),
+            language: notifications.language.clone(),
             incidents: self.notifier.incidents(),
         }
     }
@@ -354,6 +372,7 @@ impl Panel {
                     events: hook.events,
                     domains: hook.domains,
                     mentions,
+                    language: given(hook.language),
                 });
             }
             if let Some(updates) = update.ntfy {
@@ -373,6 +392,9 @@ impl Panel {
             notifications.discord = webhooks;
             if let Some(detection) = update.attack_detection {
                 notifications.attack_detection = detection;
+            }
+            if let Some(language) = given(update.language) {
+                notifications.language = language;
             }
             Ok(())
         })

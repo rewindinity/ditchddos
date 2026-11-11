@@ -17,23 +17,24 @@ import {
   toast,
   toggle,
 } from "../../ui.js";
+import { t } from "../../i18n.js";
 
 const MIB = 1024 * 1024;
 
 const BALANCING = [
-  ["round_robin", "Weighted round robin"],
-  ["least_connections", "Fewest active requests"],
-  ["ip_hash", "Same backend per client"],
+  ["round_robin", t("Weighted round robin")],
+  ["least_connections", t("Fewest active requests")],
+  ["ip_hash", t("Same backend per client")],
 ];
 export const HEALTH_REFRESH_MS = 10_000;
 
 export function backendHealth(state) {
-  if (!state) return statusDot("idle", "No traffic yet");
-  if (state.cooling_down_secs) return statusDot("bad", `Out for ${state.cooling_down_secs}s after errors`);
-  if (state.probe_healthy === false) return statusDot("bad", "Health check failing");
-  if (!state.up) return statusDot("bad", "Down");
-  const busy = state.active_requests > 0 ? `, ${state.active_requests} in flight` : "";
-  return statusDot("good", `Up${busy}`);
+  if (!state) return statusDot("idle", t("No traffic yet"));
+  if (state.cooling_down_secs) return statusDot("bad", t("Out for {seconds}s after errors", { seconds: state.cooling_down_secs }));
+  if (state.probe_healthy === false) return statusDot("bad", t("Health check failing"));
+  if (!state.up) return statusDot("bad", t("Down"));
+  const busy = state.active_requests > 0 ? t(", {requests} in flight", { requests: state.active_requests }) : "";
+  return statusDot("good", `${t("Up")}${busy}`);
 }
 
 // The single backend_url becomes the first entry of the list once the list is edited.
@@ -61,7 +62,7 @@ export function upstreamEditor(domain, touch, health) {
           const state = node.domains
             ?.find((entry) => entry.domain === domain.domain)
             ?.backends.find((backend) => backend.url === url);
-          const dot = node.error ? statusDot("warn", "Unknown") : backendHealth(state);
+          const dot = node.error ? statusDot("warn", t("Unknown")) : backendHealth(state);
           return health.nodes.length > 1 ? el("div", el("span.hint", `${node.node}: `), dot) : dot;
         }),
       );
@@ -73,27 +74,27 @@ export function upstreamEditor(domain, touch, health) {
     const rows = listed().map((backend, index) => ({ ...backend, index }));
     holder.replaceChildren(
       rows.length === 0
-        ? el("p.hint", "Add at least one backend.")
+        ? el("p.hint", t("Add at least one backend."))
         : table(
             [
               {
-                title: "Backend",
+                title: t("Backend"),
                 cell: (row) => input(row.url, (value) => { asList()[row.index].url = value.trim(); touch(); }, {
                   class: "input mono",
                   placeholder: "http://10.0.0.5:8080",
-                  "aria-label": "Backend address",
+                  "aria-label": t("Backend address"),
                 }),
               },
               {
-                title: "Weight",
-                cell: (row) => numberInput(row.weight, (value) => { asList()[row.index].weight = Math.max(1, value); touch(); }, { min: 1, "aria-label": "Weight" }),
+                title: t("Weight"),
+                cell: (row) => numberInput(row.weight, (value) => { asList()[row.index].weight = Math.max(1, value); touch(); }, { min: 1, "aria-label": t("Weight") }),
               },
               {
-                title: "Backup",
-                cell: (row) => toggle(row.backup, (value) => { asList()[row.index].backup = value; touch(); }, "Backup", "Used only while every primary is down", { hideLabel: true }),
+                title: t("Backup"),
+                cell: (row) => toggle(row.backup, (value) => { asList()[row.index].backup = value; touch(); }, t("Backup"), t("Used only while every primary is down"), { hideLabel: true }),
               },
               {
-                title: "Health",
+                title: t("Health"),
                 cell: (row) => {
                   const cell = el("div.backend-health");
                   cells.push({ url: row.url, cell });
@@ -106,12 +107,12 @@ export function upstreamEditor(domain, touch, health) {
                   asList().splice(row.index, 1);
                   draw();
                   touch();
-                }, { name: "bx-x", title: "Remove this backend", kind: "quiet" }),
+                }, { name: "bx-x", title: t("Remove this backend"), kind: "quiet" }),
               },
             ],
             rows,
           ),
-      button("Add backend", async () => {
+      button(t("Add backend"), async () => {
         asList().push({ url: "", weight: 1, backup: false });
         draw();
         touch();
@@ -132,18 +133,18 @@ export function upstreamEditor(domain, touch, health) {
       holder,
       el(
         "div.field-grid",
-        field("Balancing", select(proxy.balancing ?? "round_robin", BALANCING, set("balancing"))),
-        field("Errors before taking one out", numberInput(proxy.max_fails ?? 3, set("max_fails")), "Connect errors, timeouts or 5xx in a row. 0 turns passive checks off."),
-        field("Kept out for (seconds)", numberInput(proxy.fail_cooldown_secs ?? 10, set("fail_cooldown_secs"))),
-        field("Health check path", input(proxy.health_path ?? "", (value) => set("health_path")(value.trim() || null), { class: "input mono", placeholder: "Off" }), "A GET every interval while the domain has traffic."),
-        field("Health check every (seconds)", numberInput(proxy.health_interval_secs ?? 10, set("health_interval_secs"), { min: 1 })),
+        field(t("Balancing"), select(proxy.balancing ?? "round_robin", BALANCING, set("balancing"))),
+        field(t("Errors before taking one out"), numberInput(proxy.max_fails ?? 3, set("max_fails")), t("Connect errors, timeouts or 5xx in a row. 0 turns passive checks off.")),
+        field(t("Kept out for (seconds)"), numberInput(proxy.fail_cooldown_secs ?? 10, set("fail_cooldown_secs"))),
+        field(t("Health check path"), input(proxy.health_path ?? "", (value) => set("health_path")(value.trim() || null), { class: "input mono", placeholder: t("Off") }), t("A GET every interval while the domain has traffic.")),
+        field(t("Health check every (seconds)"), numberInput(proxy.health_interval_secs ?? 10, set("health_interval_secs"), { min: 1 })),
       ),
-      el("h3.subhead", "HTTPS backends"),
-      toggle(proxy.verify_tls ?? true, set("verify_tls"), "Verify backend certificates"),
+      el("h3.subhead", t("HTTPS backends")),
+      toggle(proxy.verify_tls ?? true, set("verify_tls"), t("Verify backend certificates")),
       el(
         "div.field-grid",
-        field("CA file", input(proxy.ca_path ?? "", (value) => set("ca_path")(value.trim() || null), { class: "input mono", placeholder: "System roots" })),
-        field("Server name (SNI)", input(proxy.sni ?? "", (value) => set("sni")(value.trim() || null), { placeholder: "The backend's host" })),
+        field(t("CA file"), input(proxy.ca_path ?? "", (value) => set("ca_path")(value.trim() || null), { class: "input mono", placeholder: t("System roots") })),
+        field(t("Server name (SNI)"), input(proxy.sni ?? "", (value) => set("sni")(value.trim() || null), { placeholder: t("The backend's host") })),
       ),
     ),
   };
@@ -158,25 +159,25 @@ export function modeSection(domain, touch, health) {
     holder.replaceChildren(
       proxy
         ? upstream.node
-        : field("Files directory", input(domain.mode.root_dir, (value) => {
+        : field(t("Files directory"), input(domain.mode.root_dir, (value) => {
             domain.mode.root_dir = value;
             touch();
-          }, { placeholder: "/var/www/example" }), "An absolute path on each worker."),
+          }, { placeholder: "/var/www/example" }), t("An absolute path on each worker.")),
     );
   };
   draw();
   health.redraw = () => upstream?.drawHealth();
 
   return section(
-    "Where traffic goes",
+    t("Where traffic goes"),
     null,
-    segmented(domain.mode.type, [["proxy", "Reverse proxy"], ["static", "Static hosting"]], (value) => {
+    segmented(domain.mode.type, [["proxy", t("Reverse proxy")], ["static", t("Static hosting")]], (value) => {
       domain.mode = value === "proxy"
         ? { type: "proxy", backend_url: "", backends: [] }
         : { type: "static", root_dir: "" };
       draw();
       touch();
-    }, "How this domain is served"),
+    }, t("How this domain is served")),
     holder,
   );
 }
@@ -188,8 +189,8 @@ export function protocolsSection(domain, touch) {
   };
   const { protocols } = domain;
   return section(
-    "Protocols",
-    "HTTP/3 needs TLS 1.3.",
+    t("Protocols"),
+    t("HTTP/3 needs TLS 1.3."),
     el(
       "div.toggle-grid",
       toggle(protocols.http1, flip("http1"), "HTTP/1.1"),
@@ -213,16 +214,16 @@ export function uploadCertificate(name, onDone) {
       },
     });
   formDialog({
-    title: "Upload certificate",
-    intro: "Use PEM files. The chain goes first in the certificate file.",
+    title: t("Upload certificate"),
+    intro: t("Use PEM files. The chain goes first in the certificate file."),
     fields: [
-      field("Certificate", fileInto("cert")),
-      field("Private key", fileInto("key")),
+      field(t("Certificate"), fileInto("cert")),
+      field(t("Private key"), fileInto("key")),
     ],
-    submit: "Upload certificate",
+    submit: t("Upload certificate"),
     onSubmit: async () => {
       const view = await api.uploadCertificate(name, pair.cert, pair.key);
-      toast("Certificate uploaded");
+      toast(t("Certificate uploaded"));
       onDone(view);
     },
   });
@@ -234,11 +235,11 @@ export function certificateSection(view, touch, reload) {
   const draw = () => {
     holder.replaceChildren(
       domain.tls.mode === "acme"
-        ? el("p.hint", "Issued and renewed automatically. The domain must already point at this cluster.")
+        ? el("p.hint", t("Issued and renewed automatically. The domain must already point at this cluster."))
         : el(
             "div",
-            el("p.hint.mono", domain.tls.cert_path ?? "No certificate uploaded"),
-            button("Upload certificate", async () => uploadCertificate(domain.domain, reload), {
+            el("p.hint.mono", domain.tls.cert_path ?? t("No certificate uploaded")),
+            button(t("Upload certificate"), async () => uploadCertificate(domain.domain, reload), {
               name: "bx-upload",
             }),
           ),
@@ -247,13 +248,13 @@ export function certificateSection(view, touch, reload) {
   draw();
 
   return section(
-    "Certificate",
-    "Uploaded certificates stay on this node. Workers report any they are missing on the Overview.",
-    segmented(domain.tls.mode, [["acme", "Let's Encrypt"], ["custom", "Custom certificate"]], (value) => {
+    t("Certificate"),
+    t("Uploaded certificates stay on this node. Workers report any they are missing on the Overview."),
+    segmented(domain.tls.mode, [["acme", t("Let's Encrypt")], ["custom", t("Custom certificate")]], (value) => {
       domain.tls = value === "acme" ? { mode: "acme" } : { mode: "custom", cert_path: "", key_path: "" };
       draw();
       touch();
-    }, "Certificate source"),
+    }, t("Certificate source")),
     holder,
   );
 }
@@ -265,14 +266,14 @@ export function limitsSection(domain, touch) {
     touch();
   };
   return section(
-    "Limits",
-    "Requests over a limit are refused before they reach the backend.",
+    t("Limits"),
+    t("Requests over a limit are refused before they reach the backend."),
     el(
       "div.field-grid",
-      field("Largest request body (MiB)", numberInput(limits.max_request_body_size / MIB, set("max_request_body_size", MIB), { step: "any" })),
-      field("Connect timeout (ms)", numberInput(limits.connect_timeout_ms, set("connect_timeout_ms"))),
-      field("Read timeout (ms)", numberInput(limits.read_timeout_ms, set("read_timeout_ms"))),
-      field("Write timeout (ms)", numberInput(limits.write_timeout_ms, set("write_timeout_ms"))),
+      field(t("Largest request body (MiB)"), numberInput(limits.max_request_body_size / MIB, set("max_request_body_size", MIB), { step: "any" })),
+      field(t("Connect timeout (ms)"), numberInput(limits.connect_timeout_ms, set("connect_timeout_ms"))),
+      field(t("Read timeout (ms)"), numberInput(limits.read_timeout_ms, set("read_timeout_ms"))),
+      field(t("Write timeout (ms)"), numberInput(limits.write_timeout_ms, set("write_timeout_ms"))),
     ),
   );
 }
@@ -284,22 +285,22 @@ export function websocketSection(domain, touch) {
     touch();
   };
   return section(
-    "WebSockets",
-    "Going over a frame limit closes that connection.",
+    t("WebSockets"),
+    t("Going over a frame limit closes that connection."),
     el(
       "div.field-grid",
-      field("Connections per IP", numberInput(limits.max_ws_connections_per_ip, set("max_ws_connections_per_ip"))),
-      field("Frames per second", numberInput(limits.max_ws_frames_per_sec, set("max_ws_frames_per_sec"))),
-      field("Largest frame (bytes)", numberInput(limits.max_ws_frame_size, set("max_ws_frame_size"))),
+      field(t("Connections per IP"), numberInput(limits.max_ws_connections_per_ip, set("max_ws_connections_per_ip"))),
+      field(t("Frames per second"), numberInput(limits.max_ws_frames_per_sec, set("max_ws_frames_per_sec"))),
+      field(t("Largest frame (bytes)"), numberInput(limits.max_ws_frame_size, set("max_ws_frame_size"))),
     ),
   );
 }
 
 const CACHE_MATCH_TYPES = [
-  ["", "Any path"],
-  ["exact", "Exact path"],
-  ["prefix", "Path prefix"],
-  ["regex", "Path regex"],
+  ["", t("Any path")],
+  ["exact", t("Exact path")],
+  ["prefix", t("Path prefix")],
+  ["regex", t("Path regex")],
 ];
 
 function formatQueryKey(q) {
@@ -375,67 +376,67 @@ function editCacheRuleDialog(existing, onSave) {
   let headerCondLines = formatHeaderConds(rule.when.headers).split("\n").filter(Boolean);
 
   formDialog({
-    title: existing ? `Edit cache rule ${existing.id}` : "Add cache rule",
+    title: existing ? t("Edit cache rule {id}", { id: existing.id }) : t("Add cache rule"),
     fields: [
-      field("Rule ID", input(rule.id, (v) => { rule.id = v.trim(); }, { required: true, class: "input mono", placeholder: "static-assets" })),
-      field("Action", select(rule.action, [["cache", "Cache"], ["bypass", "Bypass cache"]], (v) => { rule.action = v; })),
-      field("Path match", select(rule.when.match_type ?? "", CACHE_MATCH_TYPES, (v) => {
+      field(t("Rule ID"), input(rule.id, (v) => { rule.id = v.trim(); }, { required: true, class: "input mono", placeholder: "static-assets" })),
+      field(t("Action"), select(rule.action, [["cache", t("Cache")], ["bypass", t("Bypass cache")]], (v) => { rule.action = v; })),
+      field(t("Path match"), select(rule.when.match_type ?? "", CACHE_MATCH_TYPES, (v) => {
         rule.when.match_type = v || null;
       })),
-      field("Path pattern", input(rule.when.pattern ?? "", (v) => {
+      field(t("Path pattern"), input(rule.when.pattern ?? "", (v) => {
         rule.when.pattern = v.trim() || null;
       }, { class: "input mono", placeholder: "/assets/" })),
-      field("File extensions", input((rule.when.extensions ?? []).join(", "), (v) => {
+      field(t("File extensions"), input((rule.when.extensions ?? []).join(", "), (v) => {
         rule.when.extensions = v.split(",").map((s) => s.trim()).filter(Boolean);
       }, { class: "input mono", placeholder: ".css, .js, .woff2" })),
-      field("HTTP methods", input((rule.when.methods ?? []).join(", "), (v) => {
+      field(t("HTTP methods"), input((rule.when.methods ?? []).join(", "), (v) => {
         rule.when.methods = v.split(",").map((s) => s.trim().toUpperCase()).filter(Boolean);
       }, { class: "input mono", placeholder: "GET, HEAD" })),
-      field("Hosts (comma-separated, empty for any)", input((rule.when.hosts ?? []).join(", "), (v) => {
+      field(t("Hosts (comma-separated, empty for any)"), input((rule.when.hosts ?? []).join(", "), (v) => {
         rule.when.hosts = v.split(",").map((s) => s.trim()).filter(Boolean);
       }, { class: "input mono", placeholder: "static.example.com" })),
-      field("Query condition", select(rule.when.query ?? "", [
-        ["", "Any"],
-        ["present", "Query string present"],
-        ["absent", "Query string absent"],
+      field(t("Query condition"), select(rule.when.query ?? "", [
+        ["", t("Any")],
+        ["present", t("Query string present")],
+        ["absent", t("Query string absent")],
       ], (v) => { rule.when.query = v || null; })),
-      field("Required headers (name or name=value per line)", linesInput(headerCondLines, (v) => { headerCondLines = v; }, { rows: 2 })),
-      field("Required cookies (comma-separated)", input((rule.when.cookies ?? []).join(", "), (v) => {
+      field(t("Required headers (name or name=value per line)"), linesInput(headerCondLines, (v) => { headerCondLines = v; }, { rows: 2 })),
+      field(t("Required cookies (comma-separated)"), input((rule.when.cookies ?? []).join(", "), (v) => {
         rule.when.cookies = v.split(",").map((s) => s.trim()).filter(Boolean);
       }, { class: "input mono" })),
-      field("Edge TTL mode", select(edgeMode, [
-        ["respect_origin", "Respect origin Cache-Control (with fallback)"],
-        ["override", "Override origin TTL"],
+      field(t("Edge TTL mode"), select(edgeMode, [
+        ["respect_origin", t("Respect origin Cache-Control (with fallback)")],
+        ["override", t("Override origin TTL")],
       ], (v) => { edgeMode = v; })),
-      field("Edge TTL (seconds)", numberInput(edgeSecs, (v) => { edgeSecs = Math.max(0, v); })),
-      field("Browser TTL mode", select(browserMode, [
-        ["respect", "Keep origin Cache-Control"],
-        ["override", "Rewrite client Cache-Control max-age"],
+      field(t("Edge TTL (seconds)"), numberInput(edgeSecs, (v) => { edgeSecs = Math.max(0, v); })),
+      field(t("Browser TTL mode"), select(browserMode, [
+        ["respect", t("Keep origin Cache-Control")],
+        ["override", t("Rewrite client Cache-Control max-age")],
       ], (v) => { browserMode = v; })),
-      field("Browser TTL (seconds, when overriding)", numberInput(browserSecs, (v) => { browserSecs = Math.max(0, v); })),
-      field("Per-status TTLs (code=secs or 5xx=secs per line)", linesInput(statusLines, (v) => { statusLines = v; }, { rows: 2 })),
-      field("Cache key query string", select(qMode, [
-        ["include", "Include all parameters (sorted)"],
-        ["ignore", "Ignore query string"],
-        ["only", "Include only listed parameters"],
-        ["except", "Include all except listed parameters"],
+      field(t("Browser TTL (seconds, when overriding)"), numberInput(browserSecs, (v) => { browserSecs = Math.max(0, v); })),
+      field(t("Per-status TTLs (code=secs or 5xx=secs per line)"), linesInput(statusLines, (v) => { statusLines = v; }, { rows: 2 })),
+      field(t("Cache key query string"), select(qMode, [
+        ["include", t("Include all parameters (sorted)")],
+        ["ignore", t("Ignore query string")],
+        ["only", t("Include only listed parameters")],
+        ["except", t("Include all except listed parameters")],
       ], (v) => { qMode = v; })),
-      field("Query parameters for only/except (comma-separated)", input(qParams, (v) => { qParams = v; }, { class: "input mono", placeholder: "page, sort" })),
-      field("Cache key headers (comma-separated)", input((rule.key.headers ?? []).join(", "), (v) => {
+      field(t("Query parameters for only/except (comma-separated)"), input(qParams, (v) => { qParams = v; }, { class: "input mono", placeholder: "page, sort" })),
+      field(t("Cache key headers (comma-separated)"), input((rule.key.headers ?? []).join(", "), (v) => {
         rule.key.headers = v.split(",").map((s) => s.trim()).filter(Boolean);
       }, { class: "input mono", placeholder: "accept-language" })),
-      field("Cache key cookies (comma-separated)", input((rule.key.cookies ?? []).join(", "), (v) => {
+      field(t("Cache key cookies (comma-separated)"), input((rule.key.cookies ?? []).join(", "), (v) => {
         rule.key.cookies = v.split(",").map((s) => s.trim()).filter(Boolean);
       }, { class: "input mono" })),
-      field("Bypass cache on cookies (comma-separated, * suffix for prefix)", input((rule.bypass_on_cookies ?? []).join(", "), (v) => {
+      field(t("Bypass cache on cookies (comma-separated, * suffix for prefix)"), input((rule.bypass_on_cookies ?? []).join(", "), (v) => {
         rule.bypass_on_cookies = v.split(",").map((s) => s.trim()).filter(Boolean);
       }, { class: "input mono", placeholder: "session*, wp_logged_in_*" })),
-      toggle(Boolean(rule.strip_set_cookie), (v) => { rule.strip_set_cookie = v; }, "Strip Set-Cookie from cached responses"),
-      toggle(Boolean(rule.ignore_vary), (v) => { rule.ignore_vary = v; }, "Ignore Vary headers outside the cache key"),
+      toggle(Boolean(rule.strip_set_cookie), (v) => { rule.strip_set_cookie = v; }, t("Strip Set-Cookie from cached responses")),
+      toggle(Boolean(rule.ignore_vary), (v) => { rule.ignore_vary = v; }, t("Ignore Vary headers outside the cache key")),
     ],
-    submit: existing ? "Save rule" : "Add rule",
+    submit: existing ? t("Save rule") : t("Add rule"),
     onSubmit: async () => {
-      if (!rule.id) throw new Error("Give the rule an ID.");
+      if (!rule.id) throw new Error(t("Give the rule an ID."));
       rule.edge_ttl = edgeMode === "override"
         ? { mode: "override", secs: edgeSecs }
         : { mode: "respect_origin", default_secs: edgeSecs };
@@ -453,17 +454,17 @@ function editCacheRuleDialog(existing, onSave) {
 export function purgeCacheDialog(domainName) {
   const draft = { mode: "all", lines: [] };
   formDialog({
-    title: `Purge cache for ${domainName}`,
+    title: t("Purge cache for {domain}", { domain: domainName }),
     fields: [
-      field("Purge scope", select("all", [
-        ["all", "Everything for this domain"],
-        ["urls", "Exact URLs or paths (one per line)"],
-        ["prefixes", "Path prefixes (one per line)"],
-        ["tags", "Cache-Tag values (one per line)"],
+      field(t("Purge scope"), select("all", [
+        ["all", t("Everything for this domain")],
+        ["urls", t("Exact URLs or paths (one per line)")],
+        ["prefixes", t("Path prefixes (one per line)")],
+        ["tags", t("Cache-Tag values (one per line)")],
       ], (v) => { draft.mode = v; })),
-      field("Targets (when not purging everything)", linesInput([], (v) => { draft.lines = v; }, { rows: 4 }), "Leave empty when purging everything."),
+      field(t("Targets (when not purging everything)"), linesInput([], (v) => { draft.lines = v; }, { rows: 4 }), t("Leave empty when purging everything.")),
     ],
-    submit: "Purge",
+    submit: t("Purge"),
     onSubmit: async () => {
       const target = {};
       if (draft.mode === "urls") target.urls = draft.lines;
@@ -471,8 +472,8 @@ export function purgeCacheDialog(domainName) {
       else if (draft.mode === "tags") target.tags = draft.lines;
       const nodes = await api.purgeCache(domainName, target);
       const failed = nodes.filter((node) => node.error);
-      if (failed.length > 0) toast(`Not purged on ${failed.map((node) => node.node).join(", ")}`, "bad");
-      else toast("Cache purged");
+      if (failed.length > 0) toast(t("Not purged on {nodes}", { nodes: failed.map((node) => node.node).join(", ") }), "bad");
+      else toast(t("Cache purged"));
     },
   });
 }
@@ -482,15 +483,15 @@ export function cacheRuleTester(domainName) {
   const resultBox = el("div.hint");
   return el(
     "div",
-    el("h3.subhead", "Which rule matches this URL?"),
-    el("p.hint", "Tests the saved rules."),
+    el("h3.subhead", t("Which rule matches this URL?")),
+    el("p.hint", t("Tests the saved rules.")),
     el(
       "div.field-grid",
-      field("Path or URL", input(draft.url, (v) => { draft.url = v.trim() || "/"; }, { class: "input mono", placeholder: "/assets/app.js?v=1" })),
-      field("Method", select(draft.method, [["GET", "GET"], ["HEAD", "HEAD"], ["POST", "POST"]], (v) => { draft.method = v; })),
-      field("Cookies (optional, name=value; ...)", input(draft.cookie, (v) => { draft.cookie = v; }, { class: "input mono", placeholder: "session=abc" })),
+      field(t("Path or URL"), input(draft.url, (v) => { draft.url = v.trim() || "/"; }, { class: "input mono", placeholder: "/assets/app.js?v=1" })),
+      field(t("Method"), select(draft.method, [["GET", "GET"], ["HEAD", "HEAD"], ["POST", "POST"]], (v) => { draft.method = v; })),
+      field(t("Cookies (optional, name=value; ...)"), input(draft.cookie, (v) => { draft.cookie = v; }, { class: "input mono", placeholder: "session=abc" })),
     ),
-    button("Test URL", async () => {
+    button(t("Test URL"), async () => {
       try {
         const cookies = {};
         for (const part of draft.cookie.split(";")) {
@@ -499,11 +500,11 @@ export function cacheRuleTester(domainName) {
         }
         const res = await api.testCacheRule(domainName, { url: draft.url, method: draft.method, cookies });
         if (!res.matched_rule) {
-          resultBox.textContent = "No cache rule matched (request bypasses cache).";
+          resultBox.textContent = t("No cache rule matched (request bypasses cache).");
         } else {
-          const parts = [`Rule: ${res.matched_rule}`, `Action: ${res.action}`];
-          if (res.bypassed_by_cookie) parts.push("bypassed by cookie");
-          if (res.cache_key) parts.push(`Key: ${res.cache_key}`);
+          const parts = [t("Rule: {rule}", { rule: res.matched_rule }), t("Action: {action}", { action: res.action })];
+          if (res.bypassed_by_cookie) parts.push(t("bypassed by cookie"));
+          if (res.cache_key) parts.push(t("Key: {key}", { key: res.cache_key }));
           resultBox.textContent = parts.join(" · ");
         }
       } catch (err) {
@@ -535,19 +536,19 @@ export function optimizationSection(view, touch) {
   const totalHits = statsRows.reduce((s, r) => s + r.hits, 0);
   const totalMisses = statsRows.reduce((s, r) => s + r.misses, 0);
   const statsBox = statsRows.length === 0
-    ? el("p.hint", "No cache hits or misses recorded for this domain yet.")
+    ? el("p.hint", t("No cache hits or misses recorded for this domain yet."))
     : el(
         "div",
-        el("p.hint", `Domain hit ratio: ${percent(totalHits, totalHits + totalMisses)} (${count(totalHits)} hits, ${count(totalMisses)} misses)`),
+        el("p.hint", t("Domain hit ratio: {ratio} (hits: {hits}, misses: {misses})", { ratio: percent(totalHits, totalHits + totalMisses), hits: count(totalHits), misses: count(totalMisses) })),
         table(
           [
-            { title: "Rule", mono: true, cell: (r) => r.rule },
-            { title: "Hit ratio", cell: (r) => percent(r.hits, r.hits + r.misses) },
-            { title: "Hits", cell: (r) => count(r.hits) },
-            { title: "Misses", cell: (r) => count(r.misses) },
-            { title: "Stale served", cell: (r) => count(r.stale) },
-            { title: "Collapsed", cell: (r) => count(r.collapsed) },
-            { title: "Bytes served", cell: (r) => bytes(r.bytes_served) },
+            { title: t("Rule"), mono: true, cell: (r) => r.rule },
+            { title: t("Hit ratio"), cell: (r) => percent(r.hits, r.hits + r.misses) },
+            { title: t("Hits"), cell: (r) => count(r.hits) },
+            { title: t("Misses"), cell: (r) => count(r.misses) },
+            { title: t("Stale served"), cell: (r) => count(r.stale) },
+            { title: t("Collapsed"), cell: (r) => count(r.collapsed) },
+            { title: t("Bytes served"), cell: (r) => bytes(r.bytes_served) },
           ],
           statsRows,
           { rowKey: (r) => r.rule },
@@ -559,14 +560,14 @@ export function optimizationSection(view, touch) {
     const rules = optimization.cache.rules ?? [];
     rulesHolder.replaceChildren(
       rules.length === 0
-        ? el("p.hint", "No explicit cache rules configured; using the legacy extension list above.")
+        ? el("p.hint", t("No explicit cache rules configured; using the legacy extension list above."))
         : table(
             [
               { title: "#", cell: (r) => String(rules.indexOf(r) + 1) },
               { title: "ID", mono: true, cell: (r) => r.id },
-              { title: "Action", cell: (r) => (r.action === "cache" ? "Cache" : "Bypass") },
+              { title: t("Action"), cell: (r) => (r.action === "cache" ? t("Cache") : t("Bypass")) },
               {
-                title: "When",
+                title: t("When"),
                 mono: true,
                 cell: (r) => {
                   const parts = [];
@@ -581,7 +582,7 @@ export function optimizationSection(view, touch) {
                 },
               },
               {
-                title: "Key",
+                title: t("Key"),
                 mono: true,
                 cell: (r) => {
                   if (r.action === "bypass") return "—";
@@ -592,12 +593,12 @@ export function optimizationSection(view, touch) {
                 },
               },
               {
-                title: "Edge TTL",
+                title: t("Edge TTL"),
                 cell: (r) => r.action === "bypass"
                   ? "—"
                   : r.edge_ttl?.mode === "override"
-                    ? `override ${duration(r.edge_ttl.secs)}`
-                    : `origin (default ${duration(r.edge_ttl?.default_secs ?? 0)})`,
+                    ? t("override {duration}", { duration: duration(r.edge_ttl.secs) })
+                    : t("origin (default {duration})", { duration: duration(r.edge_ttl?.default_secs ?? 0) }),
               },
               {
                 title: "",
@@ -605,27 +606,27 @@ export function optimizationSection(view, touch) {
                   const idx = rules.indexOf(r);
                   return el(
                     "div.row-actions",
-                    button("Up", () => {
+                    button(t("Up"), () => {
                       if (idx === 0) return;
                       const list = optimization.cache.rules;
                       [list[idx - 1], list[idx]] = [list[idx], list[idx - 1]];
                       drawRules();
                       touch();
                     }, { kind: "quiet" }),
-                    button("Down", () => {
+                    button(t("Down"), () => {
                       const list = optimization.cache.rules;
                       if (idx >= list.length - 1) return;
                       [list[idx + 1], list[idx]] = [list[idx], list[idx + 1]];
                       drawRules();
                       touch();
                     }, { kind: "quiet" }),
-                    button("Edit", () => editCacheRuleDialog(r, (updated) => {
-                      if (rules.some((other, at) => at !== idx && other.id === updated.id)) throw new Error(`A rule is already called ${updated.id}.`);
+                    button(t("Edit"), () => editCacheRuleDialog(r, (updated) => {
+                      if (rules.some((other, at) => at !== idx && other.id === updated.id)) throw new Error(t("A rule is already called {id}.", { id: updated.id }));
                       optimization.cache.rules[idx] = updated;
                       drawRules();
                       touch();
                     }), { name: "bx-edit", kind: "quiet" }),
-                    button("Delete", () => {
+                    button(t("Delete"), () => {
                       optimization.cache.rules.splice(idx, 1);
                       if (optimization.cache.rules.length === 0) optimization.cache.rules = null;
                       drawRules();
@@ -638,9 +639,9 @@ export function optimizationSection(view, touch) {
             rules,
             { rowKey: (r) => r.id },
           ),
-      button("Add cache rule", () => {
+      button(t("Add cache rule"), () => {
         editCacheRuleDialog(null, (added) => {
-          if ((optimization.cache.rules ?? []).some((other) => other.id === added.id)) throw new Error(`A rule is already called ${added.id}.`);
+          if ((optimization.cache.rules ?? []).some((other) => other.id === added.id)) throw new Error(t("A rule is already called {id}.", { id: added.id }));
           optimization.cache.rules ??= [];
           optimization.cache.rules.push(added);
           drawRules();
@@ -652,29 +653,29 @@ export function optimizationSection(view, touch) {
   drawRules();
 
   return section(
-    "Speed & Cache Rules",
-    "Rules are evaluated top-to-bottom and the first match decides. Without explicit rules, the cached file types list acts as one rule.",
-    toggle(optimization.gzip_enabled, set("gzip_enabled"), "Compress text responses with gzip"),
-    toggle(optimization.cache_enabled, set("cache_enabled"), "Enable response cache"),
+    t("Speed & Cache Rules"),
+    t("Rules are evaluated top-to-bottom and the first match decides. Without explicit rules, the cached file types list acts as one rule."),
+    toggle(optimization.gzip_enabled, set("gzip_enabled"), t("Compress text responses with gzip")),
+    toggle(optimization.cache_enabled, set("cache_enabled"), t("Enable response cache")),
     toggle(
       optimization.override_cache_control,
       set("override_cache_control"),
-      "Ignore the backend's Cache-Control (legacy rule)",
+      t("Ignore the backend's Cache-Control (legacy rule)"),
     ),
     el(
       "div.field-grid",
-      field("Compress responses over (bytes)", numberInput(optimization.gzip_min_bytes, set("gzip_min_bytes"))),
-      field("Legacy cache lifetime (seconds)", numberInput(optimization.cache_ttl_secs, set("cache_ttl_secs"))),
-      field("Legacy cached file types", linesInput(optimization.cached_extensions, set("cached_extensions"), { rows: 3 }), "One per line, such as .css"),
-      field("Stale-while-revalidate (seconds)", numberInput(optimization.cache.serve_stale.while_revalidate_secs, (v) => {
+      field(t("Compress responses over (bytes)"), numberInput(optimization.gzip_min_bytes, set("gzip_min_bytes"))),
+      field(t("Legacy cache lifetime (seconds)"), numberInput(optimization.cache_ttl_secs, set("cache_ttl_secs"))),
+      field(t("Legacy cached file types"), linesInput(optimization.cached_extensions, set("cached_extensions"), { rows: 3 }), t("One per line, such as .css")),
+      field(t("Stale-while-revalidate (seconds)"), numberInput(optimization.cache.serve_stale.while_revalidate_secs, (v) => {
         optimization.cache.serve_stale.while_revalidate_secs = Math.max(0, v);
         touch();
       })),
-      field("Stale-if-error (seconds)", numberInput(optimization.cache.serve_stale.if_error_secs, (v) => {
+      field(t("Stale-if-error (seconds)"), numberInput(optimization.cache.serve_stale.if_error_secs, (v) => {
         optimization.cache.serve_stale.if_error_secs = Math.max(0, v);
         touch();
       })),
-      field("Max cached object (MiB)", numberInput(Math.round((optimization.cache.max_object_bytes ?? 64 * MIB) / MIB), (v) => {
+      field(t("Max cached object (MiB)"), numberInput(Math.round((optimization.cache.max_object_bytes ?? 64 * MIB) / MIB), (v) => {
         const bytesVal = Math.max(1, v) * MIB;
         optimization.cache.max_object_bytes = bytesVal;
         if ((optimization.cache.collapse_max_bytes ?? 0) > bytesVal) {
@@ -686,15 +687,15 @@ export function optimizationSection(view, touch) {
     toggle(optimization.cache.collapse_misses ?? true, (v) => {
       optimization.cache.collapse_misses = v;
       touch();
-    }, "Collapse concurrent cache misses to one origin request"),
-    el("h3.subhead", "Ordered cache rules"),
+    }, t("Collapse concurrent cache misses to one origin request")),
+    el("h3.subhead", t("Ordered cache rules")),
     rulesHolder,
-    el("h3.subhead", "Cache performance"),
+    el("h3.subhead", t("Cache performance")),
     statsBox,
     cacheRuleTester(domain.domain),
     el(
       "div.row-actions",
-      button("Purge cache…", () => purgeCacheDialog(domain.domain), { name: "bx-refresh" }),
+      button(t("Purge cache…"), () => purgeCacheDialog(domain.domain), { name: "bx-refresh" }),
     ),
   );
 }
@@ -706,7 +707,7 @@ export function monitorSources(monitor) {
   const draw = async () => {
     if (!monitor.enabled || monitor.verify_mode === "ua_only") {
       clear(box).append(el("p.hint", monitor.enabled
-        ? "Monitors are recognized by User-Agent alone, so no address list is used."
+        ? t("Monitors are recognized by User-Agent alone, so no address list is used.")
         : ""));
       return;
     }
@@ -726,24 +727,24 @@ export function monitorSources(monitor) {
     }
     const monitors = sets.filter((set) => set.category === "uptime");
     if (monitors.length === 0) {
-      clear(box).append(notice("warn", "No monitor addresses",
-        "Add an uptime monitor feed or upload a list under IP sets, or no monitor is recognized."));
+      clear(box).append(notice("warn", t("No monitor addresses"),
+        t("Add an uptime monitor feed or upload a list under IP sets, or no monitor is recognized.")));
       return;
     }
     const freshness = (set) => {
       if (!set.feed) return "";
       const state = states.get(set.feed)?.state;
-      if (state?.held) return "an update is held for review";
-      if (state?.last_error) return `failing: ${state.last_error}`;
-      return state?.last_success ? `checked ${ago(state.last_success)}` : "not fetched yet";
+      if (state?.held) return t("an update is held for review");
+      if (state?.last_error) return t("failing: {error}", { error: state.last_error });
+      return state?.last_success ? t("checked {ago}", { ago: ago(state.last_success) }) : t("not fetched yet");
     };
     clear(box).append(
-      el("p.hint", "Monitor addresses come from:"),
+      el("p.hint", t("Monitor addresses come from:")),
       table([
-        { title: "File", mono: true, cell: (set) => set.file },
-        { title: "Source", cell: (set) => (set.feed ? `feed ${set.feed}` : "uploaded") },
-        { title: "Prefixes", cell: (set) => count(set.ipv4_prefixes + set.ipv6_prefixes) },
-        { title: "State", cell: freshness },
+        { title: t("File"), mono: true, cell: (set) => set.file },
+        { title: t("Source"), cell: (set) => (set.feed ? t("feed {feed}", { feed: set.feed }) : t("uploaded")) },
+        { title: t("Prefixes"), cell: (set) => count(set.ipv4_prefixes + set.ipv6_prefixes) },
+        { title: t("State"), cell: freshness },
       ], monitors, { rowKey: (set) => set.file }),
     );
   };
@@ -760,18 +761,18 @@ export function uptimeSection(domain, touch) {
     sources.draw();
   };
   return section(
-    "Uptime monitors",
-    "Verified monitors are answered before any WAF rule, so they never meet a challenge or a rate limit, and get a two-byte answer from one shared health check instead of reaching the backend.",
-    toggle(monitor.enabled, set("enabled"), "Answer uptime monitors directly"),
+    t("Uptime monitors"),
+    t("Verified monitors are answered before any WAF rule, so they never meet a challenge or a rate limit, and get a two-byte answer from one shared health check instead of reaching the backend."),
+    toggle(monitor.enabled, set("enabled"), t("Answer uptime monitors directly")),
     el(
       "div.field-grid",
-      field("Verify monitors by", select(monitor.verify_mode, [
-        ["ip_only", "IP address"],
-        ["ua_only", "User-Agent"],
-        ["ip_and_ua", "Both"],
+      field(t("Verify monitors by"), select(monitor.verify_mode, [
+        ["ip_only", t("IP address")],
+        ["ua_only", t("User-Agent")],
+        ["ip_and_ua", t("Both")],
       ], set("verify_mode"))),
-      field("Health check path", input(monitor.healthcheck_path, set("healthcheck_path"))),
-      field("Reuse a result for (seconds)", numberInput(monitor.cache_ttl_secs, set("cache_ttl_secs"))),
+      field(t("Health check path"), input(monitor.healthcheck_path, set("healthcheck_path"))),
+      field(t("Reuse a result for (seconds)"), numberInput(monitor.cache_ttl_secs, set("cache_ttl_secs"))),
     ),
     sources.box,
   );

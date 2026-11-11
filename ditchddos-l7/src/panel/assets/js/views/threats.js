@@ -13,6 +13,7 @@ import {
   table,
   toast,
 } from "../ui.js";
+import { t, tn } from "../i18n.js";
 
 const PAGE_SIZE = 50;
 const EXPORT_LIMIT = 200_000;
@@ -26,7 +27,7 @@ function reasons(record) {
 
 function reported(record) {
   const marks = Object.entries(record.reports ?? {});
-  if (marks.length === 0) return el("span.hint", "Not reported");
+  if (marks.length === 0) return el("span.hint", t("Not reported"));
   return el("span", marks.map(([service, mark]) => `${service} ${ago(mark.at)}`).join(", "));
 }
 
@@ -67,7 +68,7 @@ export async function render(root) {
   const exportAs = (format) => async () => {
     const { records } = await load(EXPORT_LIMIT);
     if (records.length === 0) {
-      toast("There is nothing to export yet.", "bad");
+      toast(t("There is nothing to export yet."), "bad");
       return;
     }
     download(`ditchddos-threats.${format}`, exportText(records, format), format === "csv" ? "text/csv" : "text/plain");
@@ -75,7 +76,7 @@ export async function render(root) {
 
   const promote = async (body, done) => {
     const result = await api.promoteThreats(body);
-    toast(`${result.added} address${result.added === 1 ? "" : "es"} added to ${result.set}`);
+    toast(tn(result.added, "{n} address added to {set}", "{n} addresses added to {set}", { set: result.set }));
     await done();
   };
 
@@ -84,7 +85,7 @@ export async function render(root) {
     try {
       data = await load(5000);
     } catch (err) {
-      holder.replaceChildren(notice("bad", "The threat database could not be loaded", err.message));
+      holder.replaceChildren(notice("bad", t("The threat database could not be loaded"), err.message));
       return;
     }
     state.data = data;
@@ -96,26 +97,26 @@ export async function render(root) {
     const shown = found.slice(state.page * PAGE_SIZE, (state.page + 1) * PAGE_SIZE);
 
     const rows = found.length === 0
-      ? empty("No addresses recorded", "An address appears here once a WAF rule, rate limit or flood ban catches it.")
+      ? empty(t("No addresses recorded"), t("An address appears here once a WAF rule, rate limit or flood ban catches it."))
       : table([
-        { title: "Address", mono: true, cell: (record) => record.ip },
-        { title: "Violations", cell: (record) => count(record.violations) },
-        { title: "Reasons", cell: reasons },
-        { title: "First seen", cell: (record) => dateTime(record.first_seen) },
-        { title: "Last seen", cell: (record) => ago(record.last_seen) },
-        { title: "Reported", cell: reported },
+        { title: t("Address"), mono: true, cell: (record) => record.ip },
+        { title: t("Violations"), cell: (record) => count(record.violations) },
+        { title: t("Reasons"), cell: reasons },
+        { title: t("First seen"), cell: (record) => dateTime(record.first_seen) },
+        { title: t("Last seen"), cell: (record) => ago(record.last_seen) },
+        { title: t("Reported"), cell: reported },
         {
-          title: "Blocklist",
+          title: t("Blocklist"),
           cell: (record) => record.promoted
-            ? pill("good", "Permanent")
-            : button("Block permanently", () => promote({ ips: [record.ip] }, draw), { kind: "small" }),
+            ? pill("good", t("Permanent"))
+            : button(t("Block permanently"), () => promote({ ips: [record.ip] }, draw), { kind: "small" }),
         },
         {
           title: "",
           cell: (record) => button("", async () => {
             await api.forgetThreats({ ips: [record.ip] });
             await draw();
-          }, { name: "bx-trash", title: `Forget ${record.ip}`, kind: "quiet" }),
+          }, { name: "bx-trash", title: t("Forget {ip}", { ip: record.ip }), kind: "quiet" }),
         },
       ], shown, { rowKey: (record) => record.ip });
 
@@ -126,25 +127,25 @@ export async function render(root) {
           state.search = value;
           state.page = 0;
           draw();
-        }, "Find an address or reason"),
+        }, t("Find an address or reason")),
         el(
           "div.row-actions",
-          button("Export .txt", exportAs("txt"), { name: "bx-download" }),
-          button("Export .csv", exportAs("csv"), { name: "bx-download" }),
-          button("Block all with 5+ violations", async () => {
+          button(t("Export .txt"), exportAs("txt"), { name: "bx-download" }),
+          button(t("Export .csv"), exportAs("csv"), { name: "bx-download" }),
+          button(t("Block all with 5+ violations"), async () => {
             const sure = await confirmDialog({
-              title: "Block every address with 5 or more violations?",
-              body: `They go to ${data.blocklist}, a list every domain's WAF rules can name. It is also sent to XDP, so they are dropped before any request.`,
-              action: "Block them",
+              title: t("Block every address with 5 or more violations?"),
+              body: t("They go to {blocklist}, a list every domain's WAF rules can name. It is also sent to XDP, so they are dropped before any request.", { blocklist: data.blocklist }),
+              action: t("Block them"),
               danger: false,
             });
             if (sure) await promote({ min_violations: 5, xdp: true }, draw);
           }, { kind: "primary", name: "bx-block" }),
-          button("Clear all", async () => {
+          button(t("Clear all"), async () => {
             const sure = await confirmDialog({
-              title: "Forget every recorded address?",
-              body: "Counts start again from zero. Addresses already on the permanent blocklist stay blocked.",
-              action: "Clear the database",
+              title: t("Forget every recorded address?"),
+              body: t("Counts start again from zero. Addresses already on the permanent blocklist stay blocked."),
+              action: t("Clear the database"),
             });
             if (!sure) return;
             await api.forgetThreats({ all: true });
@@ -155,31 +156,31 @@ export async function render(root) {
       rows,
       pages > 1 ? el(
         "div.pager",
-        el("span", `${state.page * PAGE_SIZE + 1} to ${Math.min(found.length, (state.page + 1) * PAGE_SIZE)} of ${found.length}`),
-        button("Previous", () => {
+        el("span", t("{first} to {last} of {total}", { first: state.page * PAGE_SIZE + 1, last: Math.min(found.length, (state.page + 1) * PAGE_SIZE), total: found.length })),
+        button(t("Previous"), () => {
           state.page = Math.max(0, state.page - 1);
           draw();
         }, { name: "bx-chevron-left" }),
-        button("Next", () => {
+        button(t("Next"), () => {
           state.page = Math.min(pages - 1, state.page + 1);
           draw();
         }, { name: "bx-chevron-right" }),
       ) : null,
       data.total > data.records.length
-        ? notice("info", `Showing the ${count(data.records.length)} worst of ${count(data.total)} addresses`, "Exports include every address.")
+        ? notice("info", t("Showing the {shown} worst of {total} addresses", { shown: count(data.records.length), total: count(data.total) }), t("Exports include every address."))
         : null,
     );
   }
 
   root.append(
     header(
-      "Threat database",
-      "Addresses this node banned for rate limits, flooding or WAF blocks. Counts are kept per node and survive restarts.",
+      t("Threat database"),
+      t("Addresses this node banned for rate limits, flooding or WAF blocks. Counts are kept per node and survive restarts."),
     ),
     section(
-      "Public reporting",
-      "Addresses that reach the violation threshold are reported to AbuseIPDB and SniffCat, each at most once per cooldown. Set the keys and the threshold under Settings.",
-      el("a.button", { href: "#/settings" }, "Open settings"),
+      t("Public reporting"),
+      t("Addresses that reach the violation threshold are reported to AbuseIPDB and SniffCat, each at most once per cooldown. Set the keys and the threshold under Settings."),
+      el("a.button", { href: "#/settings" }, t("Open settings")),
     ),
     holder,
   );

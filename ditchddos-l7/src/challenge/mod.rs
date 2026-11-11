@@ -19,7 +19,7 @@ pub use clearance::{
 };
 pub use pow::VERIFY_POW_PATH;
 pub(crate) use pow::verify_pow;
-pub(crate) use web::WithoutAltSvc;
+pub(crate) use web::{WithoutAltSvc, page_locale};
 
 #[must_use]
 pub fn is_verify_path(path: &str) -> bool {

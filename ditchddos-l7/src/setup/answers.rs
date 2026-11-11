@@ -590,6 +590,7 @@ impl SetupAnswers {
                 events: NotificationEvent::ALL.to_vec(),
                 domains: Vec::new(),
                 mentions: Vec::new(),
+                language: None,
             });
         }
         Ok(())
@@ -751,6 +752,7 @@ mod tests {
             events: NotificationEvent::ALL.to_vec(),
             domains: Vec::new(),
             mentions: Vec::new(),
+            language: None,
         });
 
         let edit = SetupAnswers::from_config(&stored, None);

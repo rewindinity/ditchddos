@@ -1,7 +1,8 @@
 import { ApiError, api } from "./api.js";
 import { clear, el, icon, svg } from "./dom.js";
 import { getPasskey, passkeyError, passkeysAvailable } from "./passkey.js";
-import { adopt, choose, current } from "./theme.js";
+import { language, LANGUAGES, t, tn } from "./i18n.js";
+import { adopt, choose, chooseLanguage, current } from "./theme.js";
 import { confirmDialog, failure, field, input, pill, select } from "./ui.js";
 import * as account from "./views/account.js";
 import * as activity from "./views/activity.js";
@@ -33,47 +34,47 @@ const BADGE_REFRESH_MS = 30_000;
 // [route, label, icon, module]
 const GLOBAL_NAV = [
   [null, [
-    ["overview", "Overview", "bx-grid-alt", overview],
-    ["domains", "Domains", "bx-globe", domains],
+    ["overview", t("Overview"), "bx-grid-alt", overview],
+    ["domains", t("Domains"), "bx-globe", domains],
   ]],
-  ["Protection", [
-    ["ipsets", "IP sets", "bx-network-chart", ipsets],
-    ["threats", "Threat database", "bx-shield-x", threats],
-    ["xdp", "XDP filtering", "bx-chip", firewall],
-    ["certificates", "SSL certificates", "bx-lock-alt", certificates],
+  [t("Protection"), [
+    ["ipsets", t("IP sets"), "bx-network-chart", ipsets],
+    ["threats", t("Threat database"), "bx-shield-x", threats],
+    ["xdp", t("XDP filtering"), "bx-chip", firewall],
+    ["certificates", t("SSL certificates"), "bx-lock-alt", certificates],
   ]],
-  ["Insights", [
-    ["analytics", "Analytics & logs", "bx-line-chart", analytics],
-    ["reports", "DDoS reports", "bx-target-lock", reports],
-    ["activity", "Activity", "bx-history", activity],
+  [t("Insights"), [
+    ["analytics", t("Analytics & logs"), "bx-line-chart", analytics],
+    ["reports", t("DDoS reports"), "bx-target-lock", reports],
+    ["activity", t("Activity"), "bx-history", activity],
   ]],
-  ["Administration", [
-    ["notifications", "Notifications", "bx-bell", notifications],
-    ["backup", "Backup", "bx-archive", backup],
-    ["settings", "Settings", "bx-cog", settings],
-    ["account", "Account", "bx-user", account],
+  [t("Administration"), [
+    ["notifications", t("Notifications"), "bx-bell", notifications],
+    ["backup", t("Backup"), "bx-archive", backup],
+    ["settings", t("Settings"), "bx-cog", settings],
+    ["account", t("Account"), "bx-user", account],
   ]],
 ];
 
 const DOMAIN_NAV = [
   [null, [
-    ["overview", "Overview", "bx-grid-alt", domainOverview],
+    ["overview", t("Overview"), "bx-grid-alt", domainOverview],
   ]],
-  ["Traffic", [
-    ["endpoint", "Endpoint", "bx-server", domainEndpoint],
+  [t("Traffic"), [
+    ["endpoint", t("Endpoint"), "bx-server", domainEndpoint],
     ["ssl", "SSL/TLS", "bx-lock-alt", domainSsl],
-    ["cache", "Cache & uptime", "bx-layer", domainCache],
+    ["cache", t("Cache & uptime"), "bx-layer", domainCache],
   ]],
-  ["Security", [
-    ["waf", "WAF rules", "bx-shield-quarter", domainWaf],
-    ["challenge", "Captcha & PoW", "bx-key", domainChallenge],
-    ["edge", "CORS & headers", "bx-transfer-alt", domainEdge],
+  [t("Security"), [
+    ["waf", t("WAF rules"), "bx-shield-quarter", domainWaf],
+    ["challenge", t("Captcha & PoW"), "bx-key", domainChallenge],
+    ["edge", t("CORS & headers"), "bx-transfer-alt", domainEdge],
   ]],
-  ["Insights", [
-    ["logs", "Logs", "bx-list-ul", domainLogs],
+  [t("Insights"), [
+    ["logs", t("Logs"), "bx-list-ul", domainLogs],
   ]],
-  ["Domain", [
-    ["settings", "Settings", "bx-cog", domainSettings],
+  [t("Domain"), [
+    ["settings", t("Settings"), "bx-cog", domainSettings],
   ]],
 ];
 
@@ -125,6 +126,20 @@ function brand() {
   return el("a.brand", { href: "#/overview" }, brandMark(), el("span.brand-name", "DitchDDoS"));
 }
 
+function languagePicker({ save }) {
+  if (LANGUAGES.length < 2) return null;
+  const choice = select(
+    language,
+    LANGUAGES.map(({ code, name }) => [code, name]),
+    (code) => chooseLanguage(code, { save }).catch((err) => {
+      choice.value = language;
+      failure(err);
+    }),
+    { "aria-label": t("Language"), title: t("Language") },
+  );
+  return el("label.language-picker", icon("bx-globe"), choice);
+}
+
 function showLogin(message) {
   leaveView?.();
   leaveView = null;
@@ -147,7 +162,7 @@ function showLogin(message) {
     inputmode: "text",
     spellcheck: "false",
   });
-  const codeField = field("Authenticator or recovery code", code);
+  const codeField = field(t("Authenticator or recovery code"), code);
   codeField.hidden = true;
   const fail = (message) => {
     error.textContent = message;
@@ -170,15 +185,15 @@ function showLogin(message) {
       hidden: true,
       onclick: () => withPasskey((assertion) => api.login(values.username, values.password, undefined, assertion)),
     },
-    "Use a passkey",
+    t("Use a passkey"),
   );
   const passkeyOnly = passkeysAvailable() && el(
     "button.button.button-plain",
     { type: "button", onclick: () => withPasskey((assertion) => api.loginWithPasskey(assertion)) },
-    "Sign in with a passkey",
+    t("Sign in with a passkey"),
   );
 
-  document.title = "Sign in - DitchDDoS";
+  document.title = t("Sign in - DitchDDoS");
   clear(app).append(
     el(
       "main.login",
@@ -208,15 +223,16 @@ function showLogin(message) {
           },
         },
         brand(),
-        el("h1", "Sign in"),
-        field("Username", user),
-        field("Password", box),
+        el("h1", t("Sign in")),
+        field(t("Username"), user),
+        field(t("Password"), box),
         codeField,
         error,
-        el("button.button.button-primary", { type: "submit" }, "Sign in"),
+        el("button.button.button-primary", { type: "submit" }, t("Sign in")),
         secondPasskey,
         passkeyOnly,
       ),
+      languagePicker({ save: false }),
     ),
   );
   user.focus();
@@ -244,17 +260,17 @@ function navLinks(nav, href) {
 }
 
 function shell(session) {
-  const sidebar = el("aside.sidebar", { id: "sidebar", "aria-label": "Navigation" });
+  const sidebar = el("aside.sidebar", { id: "sidebar", "aria-label": t("Navigation") });
   const scrim = el("div.scrim", { onclick: () => setDrawer(false) });
-  const crumbs = el("nav.crumbs", { "aria-label": "Breadcrumb" });
+  const crumbs = el("nav.crumbs", { "aria-label": t("Breadcrumb") });
   const content = el("main.content", { id: "content", tabindex: "-1" });
   const page = el("div.page");
   content.append(page);
   const uaChip = el(
     "a.ua-chip",
-    { href: "#/overview", hidden: true, title: "Under Attack mode is on" },
+    { href: "#/overview", hidden: true, title: t("Under Attack mode is on") },
     icon("bx-error"),
-    el("span", "Under Attack"),
+    el("span", t("Under Attack")),
   );
   const themeButton = el("button.icon-button", {
     type: "button",
@@ -268,7 +284,7 @@ function shell(session) {
   });
   const drawThemeButton = () => {
     const dark = current().theme === "dark";
-    const label = dark ? "Switch to light mode" : "Switch to dark mode";
+    const label = dark ? t("Switch to light mode") : t("Switch to dark mode");
     themeButton.replaceChildren(icon(dark ? "bx-sun" : "bx-moon"));
     themeButton.title = label;
     themeButton.setAttribute("aria-label", label);
@@ -278,7 +294,7 @@ function shell(session) {
 
   const menuButton = el(
     "button.icon-button.menu-button",
-    { type: "button", "aria-label": "Open navigation", "aria-controls": "sidebar", "aria-expanded": "false", onclick: () => setDrawer(true) },
+    { type: "button", "aria-label": t("Open navigation"), "aria-controls": "sidebar", "aria-expanded": "false", onclick: () => setDrawer(true) },
     icon("bx-menu"),
   );
   const root = el(
@@ -294,12 +310,13 @@ function shell(session) {
         el(
           "div.topbar-end",
           uaChip,
+          languagePicker({ save: true }),
           themeButton,
-          el("a.icon-button", { href: "#/account", title: "Account", "aria-label": "Account" }, icon("bx-user-circle")),
+          el("a.icon-button", { href: "#/account", title: t("Account"), "aria-label": t("Account") }, icon("bx-user-circle")),
           el("button.icon-button", {
             type: "button",
-            title: "Sign out",
-            "aria-label": "Sign out",
+            title: t("Sign out"),
+            "aria-label": t("Sign out"),
             onclick: async () => {
               await api.logout().catch(() => {});
               showLogin();
@@ -331,7 +348,7 @@ function shell(session) {
 function closeButton(frame) {
   return el(
     "button.icon-button.sidebar-close",
-    { type: "button", "aria-label": "Close navigation", onclick: () => frame.setDrawer(false) },
+    { type: "button", "aria-label": t("Close navigation"), onclick: () => frame.setDrawer(false) },
     icon("bx-x"),
   );
 }
@@ -341,7 +358,7 @@ function drawGlobalSidebar(frame) {
   frame.sidebar.replaceChildren(
     el("div.sidebar-head", brand(), closeButton(frame)),
     el("nav.side-nav", groups),
-    el("div.sidebar-foot", el("span", "Node"), el("strong", frame.session.node_id ?? "")),
+    el("div.sidebar-foot", el("span", t("Node")), el("strong", frame.session.node_id ?? "")),
   );
   frame.links = links;
 }
@@ -352,18 +369,18 @@ function drawDomainSidebar(frame, name) {
   const switcher = select(name, names.map((entry) => [entry, entry]), (value) => {
     const view = parseHash().name;
     location.hash = domainHref(value, view);
-  }, { "aria-label": "Switch domain" });
+  }, { "aria-label": t("Switch domain") });
   frame.domainState = el("div.context-state");
   frame.sidebar.replaceChildren(
     el("div.sidebar-head", brand(), closeButton(frame)),
     el(
       "div.context",
-      el("a.context-back", { href: "#/domains" }, icon("bx-arrow-back"), "All domains"),
-      el("label.context-switch", el("span.screen-reader", "Domain"), switcher),
+      el("a.context-back", { href: "#/domains" }, icon("bx-arrow-back"), t("All domains")),
+      el("label.context-switch", el("span.screen-reader", t("Domain")), switcher),
       frame.domainState,
     ),
     el("nav.side-nav", groups),
-    el("div.sidebar-foot", el("span", "Node"), el("strong", frame.session.node_id ?? "")),
+    el("div.sidebar-foot", el("span", t("Node")), el("strong", frame.session.node_id ?? "")),
   );
   frame.links = links;
 }
@@ -380,7 +397,7 @@ function drawCrumbs(frame, route, label) {
   const sep = () => icon("bx-chevron-right");
   if (route.context === "domain") {
     frame.crumbs.replaceChildren(
-      el("a", { href: "#/domains" }, "Domains"),
+      el("a", { href: "#/domains" }, t("Domains")),
       sep(),
       el("a.crumb-domain", { href: domainHref(route.domain) }, route.domain),
       sep(),
@@ -409,14 +426,14 @@ function drawUnderAttack() {
   const active = rows.filter(isActive);
   frame.uaChip.hidden = active.length === 0;
   frame.uaChip.querySelector("span").textContent = active.length === 1
-    ? `Under Attack: ${active[0].domain}`
-    : `Under Attack: ${active.length} domains`;
+    ? t("Under Attack: {domain}", { domain: active[0].domain })
+    : tn(active.length, "Under Attack: {n} domain", "Under Attack: {n} domains");
   frame.root.classList.toggle("under-attack", active.length > 0);
   if (frame.context === "domain" && frame.domainState) {
     const row = rows.find((entry) => entry.domain === frame.domain);
     const attacked = Boolean(row && isActive(row));
     frame.domainState.replaceChildren(
-      attacked ? pill("bad", "Under Attack") : frame.paused ? pill("warn", "Protection paused") : pill("good", "Protected"),
+      attacked ? pill("bad", t("Under Attack")) : frame.paused ? pill("warn", t("Protection paused")) : pill("good", t("Protected")),
     );
   }
 }
@@ -506,9 +523,9 @@ async function onHashChange() {
   if (!frame || location.hash === currentHash) return;
   if (unsaved) {
     const leave = await confirmDialog({
-      title: "Discard unsaved changes?",
-      body: "Your edits on this page have not been saved.",
-      action: "Discard changes",
+      title: t("Discard unsaved changes?"),
+      body: t("Your edits on this page have not been saved."),
+      action: t("Discard changes"),
     });
     if (!leave) {
       history.replaceState(null, "", currentHash);
@@ -540,7 +557,7 @@ window.addEventListener("beforeunload", (event) => {
 });
 window.addEventListener("signed-out", (event) => {
   unsaved = false;
-  showLogin(event.detail ?? "Your session ended. Sign in again.");
+  showLogin(event.detail ?? t("Your session ended. Sign in again."));
 });
 
 start().catch((err) => {

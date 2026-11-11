@@ -21,26 +21,44 @@ import {
   toast,
   toggle,
 } from "../ui.js";
+import { t, tn } from "../i18n.js";
 
 const CATEGORIES = [
-  ["geoip", "Countries", "Named after the country code, such as PL.cidr."],
-  ["malicious", "Bad networks and your IP sets", "Threat feeds such as Spamhaus DROP, and lists of your own that any domain's WAF rules can name."],
-  ["bots", "Known bots", "Networks search engines crawl from, which tell a real Googlebot from one that only claims to be."],
-  ["uptime", "Uptime monitors", "Addresses of the monitors you use."],
-  ["proxies", "Trusted proxies", "Load balancers and CDNs that listeners.trusted_proxies may name."],
-  ["asn", "Networks by AS", "AS16509.cidr for one AS, group-hosting.cidr for a group. WAF rules name them AS16509 or group:hosting."],
+  ["geoip", t("Countries"), t("Named after the country code, such as PL.cidr.")],
+  ["malicious", t("Bad networks and your IP sets"), t("Threat feeds such as Spamhaus DROP, and lists of your own that any domain's WAF rules can name.")],
+  ["bots", t("Known bots"), t("Networks search engines crawl from, which tell a real Googlebot from one that only claims to be.")],
+  ["uptime", t("Uptime monitors"), t("Addresses of the monitors you use.")],
+  ["proxies", t("Trusted proxies"), t("Load balancers and CDNs that listeners.trusted_proxies may name.")],
+  ["asn", t("Networks by AS"), t("AS16509.cidr for one AS, group-hosting.cidr for a group. WAF rules name them AS16509 or group:hosting.")],
 ];
 
 const INTERVALS = [
-  ["manual", "Manual"],
-  ["1h", "Every hour"],
-  ["6h", "Every 6 hours"],
-  ["12h", "Every 12 hours"],
-  ["24h", "Every 24 hours"],
-  ["7d", "Every 7 days"],
-  ["cron", "Custom cron"],
+  ["manual", t("Manual")],
+  ["1h", t("Every hour")],
+  ["6h", t("Every 6 hours")],
+  ["12h", t("Every 12 hours")],
+  ["24h", t("Every 24 hours")],
+  ["7d", t("Every 7 days")],
+  ["cron", t("Custom cron")],
 ];
 const POLL_MS = 2000;
+
+const TRIGGERS = {
+  schedule: t("Scheduled"),
+  retry: t("Retry"),
+  manual: t("By hand"),
+  apply_held: t("Applied anyway"),
+  upload: t("Upload"),
+};
+const OUTCOMES = {
+  updated: t("Updated"),
+  unchanged: t("Unchanged"),
+  not_modified: t("Not modified"),
+  held: t("Held"),
+  rejected: t("Rejected"),
+  failed: t("Failed"),
+};
+const outcomeName = (outcome) => OUTCOMES[outcome] ?? outcome;
 
 // Like el(), skips false, null and undefined, which native replaceChildren would print.
 function fill(node, ...children) {
@@ -60,16 +78,16 @@ function scheduleControls(initial, onChange, of = "feed") {
   }
   const options = INTERVALS.some(([value]) => value === choice)
     ? INTERVALS
-    : [...INTERVALS.slice(0, -1), [choice, `Every ${choice}`], INTERVALS.at(-1)];
+    : [...INTERVALS.slice(0, -1), [choice, t("Every {choice}", { choice })], INTERVALS.at(-1)];
 
   const preview = el("p.hint", { "aria-live": "polite" });
   const cronRow = el(
     "div.field-grid",
-    field("Cron expression", input(cron, (value) => {
+    field(t("Cron expression"), input(cron, (value) => {
       cron = value;
       changed();
-    }, { class: "input mono", placeholder: "15 */6 * * *" }), "Minute, hour, day of month, month, day of week."),
-    field("Time zone", select(zone, [["utc", "UTC"], ["local", "The node's local time"]], (value) => {
+    }, { class: "input mono", placeholder: "15 */6 * * *" }), t("Minute, hour, day of month, month, day of week.")),
+    field(t("Time zone"), select(zone, [["utc", "UTC"], ["local", t("The node's local time")]], (value) => {
       zone = value;
       changed();
     })),
@@ -92,7 +110,7 @@ function scheduleControls(initial, onChange, of = "feed") {
     cronRow.hidden = choice !== "cron";
     clearTimeout(timer);
     if (schedule === "manual") {
-      preview.textContent = "Runs only when updated by hand.";
+      preview.textContent = t("Runs only when updated by hand.");
       return;
     }
     timer = setTimeout(async () => {
@@ -101,7 +119,7 @@ function scheduleControls(initial, onChange, of = "feed") {
       try {
         const { runs } = await api.schedulePreview(schedule, of);
         if (mine !== asked) return;
-        preview.textContent = `Next runs, in your time: ${runs.map((at) => dateTime(at)).join(" · ")}`;
+        preview.textContent = t("Next runs, in your time: {runs}", { runs: runs.map((at) => dateTime(at)).join(" · ") });
       } catch (err) {
         if (mine === asked) preview.textContent = err.message;
       }
@@ -110,7 +128,7 @@ function scheduleControls(initial, onChange, of = "feed") {
 
   const node = el(
     "div",
-    field("Schedule", select(choice, options, (value) => {
+    field(t("Schedule"), select(choice, options, (value) => {
       choice = value;
       changed();
     })),
@@ -126,20 +144,20 @@ function historyDialog(title, records) {
     title,
     fields: [
       records.length === 0
-        ? empty("No runs recorded yet")
+        ? empty(t("No runs recorded yet"))
         : table(
             [
-              { title: "When", cell: (run) => dateTime(run.started_at) },
-              { title: "Trigger", cell: (run) => run.trigger.replace("_", " ") },
-              { title: "Outcome", cell: (run) => run.outcome },
-              { title: "Entries", cell: (run) => `${count(run.entries_before)} → ${count(run.entries_after)}` },
-              { title: "Took", cell: (run) => `${(run.duration_ms / 1000).toFixed(1)} s` },
-              { title: "Detail", cell: (run) => run.error ?? removedLine(run.removed) },
+              { title: t("When"), cell: (run) => dateTime(run.started_at) },
+              { title: t("Trigger"), cell: (run) => TRIGGERS[run.trigger] ?? run.trigger },
+              { title: t("Outcome"), cell: (run) => outcomeName(run.outcome) },
+              { title: t("Entries"), cell: (run) => `${count(run.entries_before)} → ${count(run.entries_after)}` },
+              { title: t("Took"), cell: (run) => `${(run.duration_ms / 1000).toFixed(1)} s` },
+              { title: t("Detail"), cell: (run) => run.error ?? removedLine(run.removed) },
             ],
             records,
           ),
     ],
-    submit: "Close",
+    submit: t("Close"),
     onSubmit: async () => {},
   });
 }
@@ -149,19 +167,19 @@ function removedLine(removed) {
   const { bogons, protected: kept, too_broad: broad } = removed;
   return bogons + kept + broad === 0
     ? ""
-    : `Guards removed ${count(bogons)} non-global, ${count(kept)} protected, ${count(broad)} too broad`;
+    : t("Guards removed {bogons} non-global, {kept} protected, {broad} too broad", { bogons: count(bogons), kept: count(kept), broad: count(broad) });
 }
 
 const FEED_STATUS = {
-  ok: ["good", "OK"],
-  failed: ["bad", "Failed"],
-  held: ["warn", "Held for review"],
-  stale: ["warn", "Stale"],
-  pending: ["idle", "Not fetched yet"],
+  ok: ["good", t("OK")],
+  failed: ["bad", t("Failed")],
+  held: ["warn", t("Held for review")],
+  stale: ["warn", t("Stale")],
+  pending: ["idle", t("Not fetched yet")],
 };
 
 function statusCell(status, state, running) {
-  if (running) return statusDot("idle", "Running");
+  if (running) return statusDot("idle", t("Running"));
   const [kind, label] = FEED_STATUS[status] ?? FEED_STATUS.pending;
   const detail = status === "held" ? state?.held?.reason : state?.last_error;
   return el("div", statusDot(kind, label), detail && el("div.hint", detail));
@@ -175,7 +193,7 @@ function sourceStatus(state) {
 }
 
 function changeLine(state) {
-  if (!state?.last_change) return "None yet";
+  if (!state?.last_change) return t("None yet");
   const delta = state.last_change_entries ?? 0;
   return `${delta >= 0 ? "+" : "−"}${count(Math.abs(delta))}, ${ago(state.last_change)}`;
 }
@@ -191,22 +209,22 @@ function nodeErrors(nodes) {
   const failed = (nodes ?? []).filter((node) => node.error);
   return failed.length === 0
     ? null
-    : notice("warn", "Some nodes did not answer", failed.map((node) => `${node.node}: ${node.error}`).join("; "));
+    : notice("warn", t("Some nodes did not answer"), failed.map((node) => `${node.node}: ${node.error}`).join("; "));
 }
 
 const FEED_CATEGORIES = [
-  ["malicious", "Bad networks"],
-  ["bots", "Known bots"],
-  ["uptime", "Uptime monitors"],
-  ["proxies", "Trusted proxies"],
-  ["geoip", "Countries"],
+  ["malicious", t("Bad networks")],
+  ["bots", t("Known bots")],
+  ["uptime", t("Uptime monitors")],
+  ["proxies", t("Trusted proxies")],
+  ["geoip", t("Countries")],
 ];
 const FEED_FORMATS = [
-  ["plain", "One address, prefix or range per line"],
-  ["columns", "The first address or prefix on each line"],
-  ["json", "JSON, such as a search engine's crawler list"],
-  ["csv", "A country CSV database"],
-  ["archive", "A .tar.gz or .zip of country files"],
+  ["plain", t("One address, prefix or range per line")],
+  ["columns", t("The first address or prefix on each line")],
+  ["json", t("JSON, such as a search engine's crawler list")],
+  ["csv", t("A country CSV database")],
+  ["archive", t("A .tar.gz or .zip of country files")],
 ];
 
 function feedDialog(view, existing, save) {
@@ -216,29 +234,29 @@ function feedDialog(view, existing, save) {
   const xdpOnly = () => Array.isArray(draft.layers) && draft.layers.length === 1 && draft.layers[0] === "xdp";
   const preset = draft.preset ? view.presets.find((entry) => entry.name === draft.preset) : null;
   const fields = preset
-    ? [el("p", `Preset ${preset.name}: ${preset.url}`)]
+    ? [el("p", t("Preset {name}: {url}", { name: preset.name, url: preset.url }))]
     : [
-        field("Name", input(draft.name, (value) => { draft.name = value.trim(); }, {
+        field(t("Name"), input(draft.name, (value) => { draft.name = value.trim(); }, {
           required: true,
           class: "input mono",
           placeholder: "my-blocklist",
           readonly: Boolean(existing),
-        }), "Also the file name, under the category's folder."),
-        field("Kind of list", select(draft.category ?? "malicious", FEED_CATEGORIES, (value) => { draft.category = value; })),
+        }), t("Also the file name, under the category's folder.")),
+        field(t("Kind of list"), select(draft.category ?? "malicious", FEED_CATEGORIES, (value) => { draft.category = value; })),
         field("URL", input(draft.url ?? "", (value) => { draft.url = value.trim(); }, {
           required: true,
           class: "input mono",
           placeholder: "https://example.com/list.txt",
-        }), "HTTPS only."),
-        field("Format", select(draft.format ?? "plain", FEED_FORMATS, (value) => { draft.format = value; }), "A country database needs the Countries kind."),
+        }), t("HTTPS only.")),
+        field(t("Format"), select(draft.format ?? "plain", FEED_FORMATS, (value) => { draft.format = value; }), t("A country database needs the Countries kind.")),
       ];
   formDialog({
-    title: existing ? `Edit ${existing.name}` : "Add a feed from a URL",
+    title: existing ? t("Edit {name}", { name: existing.name }) : t("Add a feed from a URL"),
     fields: [
       ...fields,
       scheduleControls(draft.schedule ?? (preset ? { every: preset.every } : null), (schedule) => { draft.schedule = schedule; }),
       field(
-        "Refuse a result with fewer entries than",
+        t("Refuse a result with fewer entries than"),
         el("input.input.input-number", {
           type: "number",
           min: 0,
@@ -253,13 +271,13 @@ function feedDialog(view, existing, save) {
       toggle(xdpOnly(), (on) => {
         if (on) draft.layers = ["xdp"];
         else delete draft.layers;
-      }, "Keep it in XDP only", "For large drop lists: L7 leaves it out while XDP enforces it, and loads it again within a second when XDP stops."),
+      }, t("Keep it in XDP only"), t("For large drop lists: L7 leaves it out while XDP enforces it, and loads it again within a second when XDP stops.")),
     ],
-    submit: existing ? "Save feed" : "Add feed",
+    submit: existing ? t("Save feed") : t("Add feed"),
     onSubmit: async () => {
       if (preset && draft.schedule?.every === preset.every) delete draft.schedule;
       await save(draft);
-      toast(`Saved ${draft.name}`);
+      toast(t("Saved {name}", { name: draft.name }));
     },
   });
 }
@@ -279,10 +297,14 @@ function presetGallery(view, add) {
       return el(
         "div.preset-card",
         el("strong", preset.name),
-        el("p.hint", `${FEED_CATEGORIES.find(([value]) => value === preset.category)?.[1] ?? preset.category}, every ${preset.every}, from ${host}`),
+        el("p.hint", t("{kind}, {schedule}, from {host}", {
+          kind: FEED_CATEGORIES.find(([value]) => value === preset.category)?.[1] ?? preset.category,
+          schedule: INTERVALS.find(([value]) => value === preset.every)?.[1] ?? t("Every {choice}", { choice: preset.every }),
+          host,
+        })),
         configured.has(preset.name)
-          ? statusDot("good", "Added")
-          : button("Add", () => add(preset), { name: "bx-plus" }),
+          ? statusDot("good", t("Added"))
+          : button(t("Add"), () => add(preset), { name: "bx-plus" }),
       );
     }),
   );
@@ -305,48 +327,48 @@ function feedsSection(onChanged) {
     const replace = (index, source) => save(sources.map((entry, at) => (at === index ? source : entry)));
     fill(box, 
       nodeErrors(view.nodes),
-      report && !report.fetches_here && notice("info", "This node fetches no feeds", "The panel fetches them and sends the files to the workers."),
-      el("h3.subhead", "Presets"),
+      report && !report.fetches_here && notice("info", t("This node fetches no feeds"), t("The panel fetches them and sends the files to the workers.")),
+      el("h3.subhead", t("Presets")),
       presetGallery(view, (preset) => save([...sources, { name: preset.name, preset: preset.name }])
-        .then(() => toast(`Added ${preset.name}; it is fetched shortly`))),
+        .then(() => toast(t("Added {name}; it is fetched shortly", { name: preset.name })))),
       el(
         "div.table-tools",
-        el("h3.subhead", "Sources"),
-        el("div.table-tools-end", button("Add a feed from a URL", () => feedDialog(view, null, (draft) => save([...sources, draft])), { name: "bx-link" })),
+        el("h3.subhead", t("Sources")),
+        el("div.table-tools-end", button(t("Add a feed from a URL"), () => feedDialog(view, null, (draft) => save([...sources, draft])), { name: "bx-link" })),
       ),
       sources.length === 0
-        ? empty("No feeds yet", "Add a preset above or a list of your own.")
+        ? empty(t("No feeds yet"), t("Add a preset above or a list of your own."))
         : table(
             [
               {
-                title: "Name",
+                title: t("Name"),
                 cell: (source) => el("div", el("strong", source.name), el("div.hint", states.get(source.name)?.file ?? "")),
               },
               {
-                title: "Kind",
+                title: t("Kind"),
                 cell: (source) => {
                   const category = states.get(source.name)?.category ?? source.category;
                   return FEED_CATEGORIES.find(([value]) => value === category)?.[1] ?? category ?? "";
                 },
               },
-              { title: "Last success", cell: (source) => ago(states.get(source.name)?.state.last_success) },
+              { title: t("Last success"), cell: (source) => ago(states.get(source.name)?.state.last_success) },
               {
-                title: "Next run",
+                title: t("Next run"),
                 cell: (source) => {
                   const next = states.get(source.name)?.state.next_run;
-                  return next ? dateTime(next) : "By hand";
+                  return next ? dateTime(next) : t("By hand");
                 },
               },
               {
-                title: "IPv4 / IPv6",
+                title: t("IPv4 / IPv6"),
                 cell: (source) => {
                   const state = states.get(source.name)?.state;
                   return state ? `${count(state.prefixes_v4)} / ${count(state.prefixes_v6)}` : "";
                 },
               },
-              { title: "Last change", cell: (source) => changeLine(states.get(source.name)?.state) },
+              { title: t("Last change"), cell: (source) => changeLine(states.get(source.name)?.state) },
               {
-                title: "Status",
+                title: t("Status"),
                 cell: (source) => {
                   const feed = states.get(source.name);
                   return statusCell(feed?.status, feed?.state, feed?.running);
@@ -359,37 +381,37 @@ function feedsSection(onChanged) {
                   const feed = states.get(source.name);
                   return el(
                     "div.row-actions",
-                    button("Update now", async () => {
+                    button(t("Update now"), async () => {
                       const nodes = await api.updateFeed(source.name);
                       const failed = nodes.flatMap((node) => [
                         ...(node.error ? [`${node.node}: ${node.error}`] : []),
                         ...(node.result ?? []).filter((run) => run.error).map((run) => `${node.node}: ${run.error}`),
                       ]);
                       if (failed.length > 0) toast(failed.join("; "), "bad");
-                      else toast(`Updated ${source.name}`);
+                      else toast(t("Updated {name}", { name: source.name }));
                       await reload();
                       onChanged();
                     }, { kind: "quiet", name: "bx-refresh" }),
-                    feed?.state.held && button("Apply anyway", async () => {
+                    feed?.state.held && button(t("Apply anyway"), async () => {
                       await api.applyHeldFeed(source.name);
-                      toast(`Applied the held result of ${source.name}`);
+                      toast(t("Applied the held result of {name}", { name: source.name }));
                       await reload();
                       onChanged();
                     }, { kind: "quiet", name: "bx-check" }),
-                    button("History", async () => {
-                      historyDialog(`History of ${source.name}`, await api.feedHistory(source.name));
+                    button(t("History"), async () => {
+                      historyDialog(t("History of {name}", { name: source.name }), await api.feedHistory(source.name));
                     }, { kind: "quiet", name: "bx-history" }),
-                    button("Edit", () => feedDialog(view, source, (draft) => replace(index, draft)), { kind: "quiet", name: "bx-edit" }),
+                    button(t("Edit"), () => feedDialog(view, source, (draft) => replace(index, draft)), { kind: "quiet", name: "bx-edit" }),
                     button("", async () => {
                       const sure = await confirmDialog({
-                        title: `Remove ${source.name}?`,
-                        body: "The feed stops updating and its file is removed on every node.",
-                        action: "Remove feed",
+                        title: t("Remove {name}?", { name: source.name }),
+                        body: t("The feed stops updating and its file is removed on every node."),
+                        action: t("Remove feed"),
                       });
                       if (!sure) return;
                       await save(sources.filter((_, at) => at !== index));
-                      toast(`Removed ${source.name}`);
-                    }, { kind: "quiet", name: "bx-trash", title: `Remove ${source.name}` }),
+                      toast(t("Removed {name}", { name: source.name }));
+                    }, { kind: "quiet", name: "bx-trash", title: t("Remove {name}", { name: source.name }) }),
                   );
                 },
               },
@@ -405,13 +427,13 @@ function feedsSection(onChanged) {
       view = await api.feeds();
       draw();
     } catch (err) {
-      fill(box, notice("bad", "Feeds could not be loaded", err.message));
+      fill(box, notice("bad", t("Feeds could not be loaded"), err.message));
     }
   }
 
   reload();
   return {
-    node: section("Feeds from URLs", "Lists downloaded on a schedule, through guards that drop non-global, protected and overly broad entries and hold a result that shrank too much. Only these refresh on their own; uploaded lists change when you upload them again.", box),
+    node: section(t("Feeds from URLs"), t("Lists downloaded on a schedule, through guards that drop non-global, protected and overly broad entries and hold a result that shrank too much. Only these refresh on their own; uploaded lists change when you upload them again."), box),
     stop: () => {},
   };
 }
@@ -442,51 +464,56 @@ function progressLine(report, noun) {
     return el(
       "div.job-progress",
       el("progress", { max: Math.max(progress.total, 1), value: progress.done }),
-      el("span.hint", `${count(progress.done)} of ${count(progress.total)} ${noun}${progress.current ? `, now ${progress.current}` : ""}`),
+      el("span.hint", t("{done} of {items}", { done: count(progress.done), items: noun(progress.total) }), progress.current ? t(", now {current}", { current: progress.current }) : ""),
     );
   }
   const failed = progress.results.filter((result) => result.outcome === "failed" || result.outcome === "rejected");
-  return el("p.hint", `Last run ${ago(progress.finished_at)}: ${count(progress.results.length)} ${noun}${failed.length > 0 ? `, ${count(failed.length)} failed (${failed.map((result) => result.iso ?? result.name).join(", ")})` : ""}.`);
+  return el(
+    "p.hint",
+    t("Last run {ago}: {items}", { ago: ago(progress.finished_at), items: noun(progress.results.length) }),
+    failed.length > 0 ? t(", {failed} failed ({names})", { failed: count(failed.length), names: failed.map((result) => result.iso ?? result.name).join(", ") }) : "",
+    ".",
+  );
 }
 
 function lastResult(report, key, name) {
   const result = report?.progress?.results?.find((entry) => entry[key] === name);
   if (!result) return "";
-  return result.error ? `${result.outcome}: ${result.error}` : result.outcome;
+  return result.error ? `${outcomeName(result.outcome)}: ${result.error}` : outcomeName(result.outcome);
 }
 
 function countriesDialog(settings, feedNames, save) {
   const draft = structuredClone(settings ?? { provider: "ripe", codes: [] });
   let overrides = Object.entries(draft.overrides ?? {}).map(([iso, provider]) => `${iso}=${provider}`);
-  const providers = [["ripe", "RIPEstat"], ["upload", "Uploaded by you"], ...feedNames.map((name) => [name, `Feed ${name}`])];
+  const providers = [["ripe", t("RIPEstat")], ["upload", t("Uploaded by you")], ...feedNames.map((name) => [name, t("Feed {name}", { name })])];
   formDialog({
-    title: "Countries",
+    title: t("Countries"),
     fields: [
-      field("Country codes", linesInput(draft.codes ?? [], (lines) => {
+      field(t("Country codes"), linesInput(draft.codes ?? [], (lines) => {
         draft.codes = lines.flatMap((line) => line.split(/[\s,]+/)).map((code) => code.trim().toUpperCase()).filter(Boolean);
-      }, { class: "input mono", rows: 3, placeholder: "PL, DE, CN" }), "ISO 3166-1 codes, separated by commas, spaces or lines."),
-      field("Source", select(draft.provider ?? "ripe", providers, (value) => { draft.provider = value; })),
-      field("Other sources for some countries", linesInput(overrides, (lines) => { overrides = lines; }, { class: "input mono", rows: 2, placeholder: "PL=upload" }), "One per line: code=source."),
+      }, { class: "input mono", rows: 3, placeholder: "PL, DE, CN" }), t("ISO 3166-1 codes, separated by commas, spaces or lines.")),
+      field(t("Source"), select(draft.provider ?? "ripe", providers, (value) => { draft.provider = value; })),
+      field(t("Other sources for some countries"), linesInput(overrides, (lines) => { overrides = lines; }, { class: "input mono", rows: 2, placeholder: "PL=upload" }), t("One per line: code=source.")),
       scheduleControls(draft.schedule ?? { every: "24h" }, (schedule) => { draft.schedule = schedule; }, "ripestat"),
     ],
-    submit: "Save countries",
+    submit: t("Save countries"),
     onSubmit: async () => {
       draft.overrides = {};
       for (const line of overrides) {
         const [iso, provider] = line.split("=").map((part) => part.trim());
-        if (!iso || !provider) throw new Error(`"${line}" is not code=source.`);
+        if (!iso || !provider) throw new Error(t("\"{line}\" is not code=source.", { line }));
         draft.overrides[iso.toUpperCase()] = provider;
       }
       await save(draft.codes.length === 0 && Object.keys(draft.overrides).length === 0 ? null : draft);
-      toast("Saved the countries");
+      toast(t("Saved the countries"));
     },
   });
 }
 
 const LAYOUTS = [
-  ["dbip_country_lite", "DB-IP Country Lite: start, end, country"],
-  ["maxmind_geolite2", "MaxMind GeoLite2 Country, the vendor's zip"],
-  ["custom", "My own columns"],
+  ["dbip_country_lite", t("DB-IP Country Lite: start, end, country")],
+  ["maxmind_geolite2", t("MaxMind GeoLite2 Country, the vendor's zip")],
+  ["custom", t("My own columns")],
 ];
 
 function importDialog(onImported) {
@@ -511,22 +538,31 @@ function importDialog(onImported) {
 
   async function preview() {
     if (!file) {
-      fill(previewBox, el("p.hint", "Choose a file to see what it holds."));
+      fill(previewBox, el("p.hint", t("Choose a file to see what it holds.")));
       return;
     }
-    fill(previewBox, el("p.hint", "Reading…"));
+    fill(previewBox, el("p.hint", t("Reading…")));
     try {
       const report = await api.importCountries(query(true), file);
       const { database } = report;
       const rows = database.sample ?? [];
       const width = Math.max(0, ...rows.map((row) => row.length));
       fill(previewBox, 
-        el("p.hint", `${count(database.rows)} rows, ${count(report.countries.length)} countries${database.invalid_rows ? `, ${count(database.invalid_rows)} rows unreadable${database.first_invalid ? ` such as "${database.first_invalid}"` : ""}` : ""}${database.unknown_country ? `, ${count(database.unknown_country)} with an unknown country` : ""}.`),
+        el(
+          "p.hint",
+          tn(database.rows, "{n} row", "{n} rows"),
+          ", ",
+          tn(report.countries.length, "{n} country", "{n} countries"),
+          database.invalid_rows ? t(", unreadable rows: {rows}", { rows: count(database.invalid_rows) }) : "",
+          database.invalid_rows && database.first_invalid ? t(" such as \"{row}\"", { row: database.first_invalid }) : "",
+          database.unknown_country ? t(", with an unknown country: {rows}", { rows: count(database.unknown_country) }) : "",
+          ".",
+        ),
         rows.length > 0 && table(
-          Array.from({ length: width }, (_, column) => ({ title: `Column ${column + 1}`, mono: true, cell: (row) => row[column] ?? "" })),
+          Array.from({ length: width }, (_, column) => ({ title: t("Column {number}", { number: column + 1 }), mono: true, cell: (row) => row[column] ?? "" })),
           rows,
         ),
-        report.skipped.length > 0 && el("p.hint", `Left alone, since another source fills them: ${report.skipped.map((entry) => `${entry.iso} (${entry.written_by})`).join(", ")}.`),
+        report.skipped.length > 0 && el("p.hint", t("Left alone, since another source fills them: {countries}.", { countries: report.skipped.map((entry) => `${entry.iso} (${entry.written_by})`).join(", ") })),
       );
     } catch (err) {
       fill(previewBox, el("p.form-error", err.message));
@@ -545,21 +581,21 @@ function importDialog(onImported) {
   const drawCustom = () => {
     customBox.hidden = options.format !== "csv" || options.layout !== "custom";
     customBox.replaceChildren(
-      el("p.hint", "Columns count from 1. Name the network column, or the start and end columns."),
-      el("div.field-grid", column("network", "Network"), column("start", "Range start"), column("end", "Range end"), column("country", "Country")),
+      el("p.hint", t("Columns count from 1. Name the network column, or the start and end columns.")),
+      el("div.field-grid", column("network", t("Network")), column("start", t("Range start")), column("end", t("Range end")), column("country", t("Country"))),
       toggle(options.header, (on) => {
         options.header = on;
         preview();
-      }, "The first line is a header"),
+      }, t("The first line is a header")),
     );
   };
   drawCustom();
 
   formDialog({
-    title: "Import a country database",
-    intro: "Each country it holds becomes its set, except those another source fills.",
+    title: t("Import a country database"),
+    intro: t("Each country it holds becomes its set, except those another source fills."),
     fields: [
-      field("File", el("input", {
+      field(t("File"), el("input", {
         type: "file",
         accept: ".csv,.gz,.zip,.tar.gz,.tgz",
         onchange: (event) => {
@@ -567,26 +603,26 @@ function importDialog(onImported) {
           preview();
         },
       })),
-      field("Kind of file", select(options.format, [["csv", "CSV, plain, gzipped or zipped"], ["archive", "Archive of <code>.cidr files"]], (value) => {
+      field(t("Kind of file"), select(options.format, [["csv", t("CSV, plain, gzipped or zipped")], ["archive", t("Archive of <code>.cidr files")]], (value) => {
         options.format = value;
         drawCustom();
         preview();
       })),
-      field("CSV layout", select(options.layout, LAYOUTS, (value) => {
+      field(t("CSV layout"), select(options.layout, LAYOUTS, (value) => {
         options.layout = value;
         drawCustom();
         preview();
       })),
       customBox,
-      field("Only these countries", input("", (value) => { options.only = value; }, { class: "input mono", placeholder: "Every country in the file" })),
+      field(t("Only these countries"), input("", (value) => { options.only = value; }, { class: "input mono", placeholder: t("Every country in the file") })),
       previewBox,
     ],
-    submit: "Import",
+    submit: t("Import"),
     onSubmit: async () => {
-      if (!file) throw new Error("Choose a file first.");
+      if (!file) throw new Error(t("Choose a file first."));
       const report = await api.importCountries(query(false), file);
       const updated = report.countries.filter((country) => country.outcome === "updated").length;
-      toast(`Imported ${count(report.countries.length)} countries, ${count(updated)} changed`);
+      toast(t("Imported {countries}, changed: {changed}", { countries: tn(report.countries.length, "{n} country", "{n} countries"), changed: count(updated) }));
       onImported();
     },
   });
@@ -601,7 +637,7 @@ function countriesSection(onChanged) {
       draw(view, feeds);
       return view;
     } catch (err) {
-      fill(box, notice("bad", "Countries could not be loaded", err.message));
+      fill(box, notice("bad", t("Countries could not be loaded"), err.message));
       return null;
     }
   }, (view) => jobRunning(pickReport(view.nodes)));
@@ -622,59 +658,59 @@ function countriesSection(onChanged) {
       nodeErrors(view.nodes),
       notice(
         "info",
-        "Registered, not geolocated",
-        "RIPEstat lists the addresses the registries assigned to a country, which includes space that is unannounced or used abroad. Import a geolocation database where it matters where an address is actually used.",
+        t("Registered, not geolocated"),
+        t("RIPEstat lists the addresses the registries assigned to a country, which includes space that is unannounced or used abroad. Import a geolocation database where it matters where an address is actually used."),
       ),
       el(
         "div.table-tools",
-        progressLine(report, "countries"),
+        progressLine(report, (n) => tn(n, "{n} country", "{n} countries")),
         el(
           "div.table-tools-end",
-          button("Choose countries", () => countriesDialog(view.settings, databaseFeeds, save), { kind: "primary", name: "bx-cog" }),
-          button("Update all", async () => {
+          button(t("Choose countries"), () => countriesDialog(view.settings, databaseFeeds, save), { kind: "primary", name: "bx-cog" }),
+          button(t("Update all"), async () => {
             await api.updateCountries();
-            toast("Updating every country from RIPEstat");
+            toast(t("Updating every country from RIPEstat"));
             await watcher.run();
           }, { name: "bx-refresh" }),
-          button("Import a database", () => importDialog(() => {
+          button(t("Import a database"), () => importDialog(() => {
             watcher.run();
             onChanged();
           }), { name: "bx-upload" }),
         ),
       ),
       countries.length === 0
-        ? empty("No countries yet", "Choose countries for RIPEstat to fill, import a database, or upload a country file below.")
+        ? empty(t("No countries yet"), t("Choose countries for RIPEstat to fill, import a database, or upload a country file below."))
         : table(
             [
-              { title: "Country", mono: true, cell: (country) => country.iso },
+              { title: t("Country"), mono: true, cell: (country) => country.iso },
               {
-                title: "Source",
-                cell: (country) => ({ ripe: "RIPEstat", upload: "Uploaded" })[country.provider] ?? (country.provider ? `Feed ${country.provider}` : "Uploaded"),
+                title: t("Source"),
+                cell: (country) => ({ ripe: t("RIPEstat"), upload: t("Uploaded") })[country.provider] ?? (country.provider ? t("Feed {provider}", { provider: country.provider }) : t("Uploaded")),
               },
-              { title: "IPv4 / IPv6", cell: (country) => `${count(country.state.prefixes_v4)} / ${count(country.state.prefixes_v6)}` },
-              { title: "Last update", cell: (country) => ago(country.state.last_success) },
-              { title: "Last run", cell: (country) => lastResult(report, "iso", country.iso) },
+              { title: t("IPv4 / IPv6"), cell: (country) => `${count(country.state.prefixes_v4)} / ${count(country.state.prefixes_v6)}` },
+              { title: t("Last update"), cell: (country) => ago(country.state.last_success) },
+              { title: t("Last run"), cell: (country) => lastResult(report, "iso", country.iso) },
               {
-                title: "Used by",
-                cell: (country) => [used[country.iso]?.rules && "GeoIP rules", used[country.iso]?.xdp && "XDP geoblock"].filter(Boolean).join(", ") || "Nothing",
+                title: t("Used by"),
+                cell: (country) => [used[country.iso]?.rules && t("GeoIP rules"), used[country.iso]?.xdp && t("XDP geoblock")].filter(Boolean).join(", ") || t("Nothing"),
               },
-              { title: "Status", cell: (country) => statusCell(sourceStatus(country.state), country.state) },
+              { title: t("Status"), cell: (country) => statusCell(sourceStatus(country.state), country.state) },
               {
                 title: "",
                 cell: (country) => el(
                   "div.row-actions",
-                  country.provider === "ripe" && button("Update", async () => {
+                  country.provider === "ripe" && button(t("Update"), async () => {
                     await api.updateCountries([country.iso]);
                     await watcher.run();
                   }, { kind: "quiet", name: "bx-refresh" }),
-                  country.state.held && button("Apply anyway", async () => {
+                  country.state.held && button(t("Apply anyway"), async () => {
                     await api.applyHeldCountry(country.iso);
-                    toast(`Applied the held result of ${country.iso}`);
+                    toast(t("Applied the held result of {iso}", { iso: country.iso }));
                     await watcher.run();
                     onChanged();
                   }, { kind: "quiet", name: "bx-check" }),
-                  button("History", async () => {
-                    historyDialog(`History of ${country.iso}`, await api.countryHistory(country.iso));
+                  button(t("History"), async () => {
+                    historyDialog(t("History of {iso}", { iso: country.iso }), await api.countryHistory(country.iso));
                   }, { kind: "quiet", name: "bx-history" }),
                 ),
               },
@@ -687,7 +723,7 @@ function countriesSection(onChanged) {
 
   watcher.run();
   return {
-    node: section("Countries", "One set per country, from RIPEstat or a database of your own.", box),
+    node: section(t("Countries"), t("One set per country, from RIPEstat or a database of your own."), box),
     stop: () => watcher.stop(),
   };
 }
@@ -695,16 +731,16 @@ function countriesSection(onChanged) {
 function addAsnDialog(onAdded) {
   const draft = { number: "", group: "" };
   formDialog({
-    title: "Add an AS",
-    intro: "What it announces in BGP is fetched from RIPEstat into its own set.",
+    title: t("Add an AS"),
+    intro: t("What it announces in BGP is fetched from RIPEstat into its own set."),
     fields: [
-      field("AS number", input("", (value) => { draft.number = value.trim(); }, { required: true, class: "input mono", placeholder: "AS16509" })),
-      field("Group", input("", (value) => { draft.group = value.trim(); }, { class: "input mono", placeholder: "None, or a name such as hosting" }), "A group is created when it does not exist."),
+      field(t("AS number"), input("", (value) => { draft.number = value.trim(); }, { required: true, class: "input mono", placeholder: "AS16509" })),
+      field(t("Group"), input("", (value) => { draft.group = value.trim(); }, { class: "input mono", placeholder: t("None, or a name such as hosting") }), t("A group is created when it does not exist.")),
     ],
-    submit: "Add AS",
+    submit: t("Add AS"),
     onSubmit: async () => {
       const view = await api.addAsn(draft.number, draft.group || null);
-      toast(`Added ${draft.number}; it is being fetched`);
+      toast(t("Added {number}; it is being fetched", { number: draft.number }));
       onAdded(view);
     },
   });
@@ -714,26 +750,26 @@ function groupsDialog(settings, save) {
   const draft = structuredClone(settings ?? { provider: "ripe", numbers: [], groups: {} });
   let groups = Object.entries(draft.groups ?? {}).map(([name, members]) => `${name}: ${members.join(", ")}`);
   formDialog({
-    title: "AS numbers and groups",
+    title: t("AS numbers and groups"),
     fields: [
-      field("AS numbers", linesInput(draft.numbers ?? [], (lines) => {
+      field(t("AS numbers"), linesInput(draft.numbers ?? [], (lines) => {
         draft.numbers = lines.flatMap((line) => line.split(/[\s,]+/)).filter(Boolean);
-      }, { class: "input mono", rows: 3 }), "Each gets a set AS<n>."),
-      field("Groups", linesInput(groups, (lines) => { groups = lines; }, { class: "input mono", rows: 4, placeholder: "hosting: AS16509, AS14061, AS24940" }), "One per line: the name, a colon, then its AS numbers. WAF rules name a group as group:<name>."),
+      }, { class: "input mono", rows: 3 }), t("Each gets a set AS<n>.")),
+      field(t("Groups"), linesInput(groups, (lines) => { groups = lines; }, { class: "input mono", rows: 4, placeholder: "hosting: AS16509, AS14061, AS24940" }), t("One per line: the name, a colon, then its AS numbers. WAF rules name a group as group:<name>.")),
       scheduleControls(draft.schedule ?? { every: "24h" }, (schedule) => { draft.schedule = schedule; }, "ripestat"),
     ],
-    submit: "Save",
+    submit: t("Save"),
     onSubmit: async () => {
       draft.groups = {};
       for (const line of groups) {
         const split = line.indexOf(":");
         const name = line.slice(0, split).trim();
         const members = line.slice(split + 1).split(/[\s,]+/).filter(Boolean);
-        if (split < 0 || !name || members.length === 0) throw new Error(`"${line}" is not name: AS numbers.`);
+        if (split < 0 || !name || members.length === 0) throw new Error(t("\"{line}\" is not name: AS numbers.", { line }));
         draft.groups[name] = members;
       }
       await save(draft.numbers.length === 0 && Object.keys(draft.groups).length === 0 ? null : draft);
-      toast("Saved the AS numbers and groups");
+      toast(t("Saved the AS numbers and groups"));
     },
   });
 }
@@ -746,7 +782,7 @@ function asnsSection(onChanged) {
       draw(view);
       return view;
     } catch (err) {
-      fill(box, notice("bad", "ASN sets could not be loaded", err.message));
+      fill(box, notice("bad", t("ASN sets could not be loaded"), err.message));
       return null;
     }
   }, (view) => jobRunning(pickReport(view.nodes)));
@@ -763,56 +799,56 @@ function asnsSection(onChanged) {
       nodeErrors(view.nodes),
       el(
         "div.table-tools",
-        progressLine(report, "sets"),
+        progressLine(report, (n) => tn(n, "{n} set", "{n} sets")),
         el(
           "div.table-tools-end",
-          button("Add an AS", () => addAsnDialog(refreshed), { kind: "primary", name: "bx-plus" }),
-          button("Groups", () => groupsDialog(view.settings, async (settings) => {
+          button(t("Add an AS"), () => addAsnDialog(refreshed), { kind: "primary", name: "bx-plus" }),
+          button(t("Groups"), () => groupsDialog(view.settings, async (settings) => {
             await api.saveAsns(settings);
             await refreshed();
           }), { name: "bx-cog" }),
-          button("Update all", async () => {
+          button(t("Update all"), async () => {
             await api.updateAsns();
-            toast("Updating every AS from RIPEstat");
+            toast(t("Updating every AS from RIPEstat"));
             await watcher.run();
           }, { name: "bx-refresh" }),
         ),
       ),
       asns.length === 0
-        ? empty("No AS yet", "Add an AS by number, here or from a request log row.")
+        ? empty(t("No AS yet"), t("Add an AS by number, here or from a request log row."))
         : table(
             [
-              { title: "Set", mono: true, cell: (asn) => (asn.name.startsWith("group-") ? `group:${asn.name.slice(6)}` : asn.name) },
+              { title: t("Set"), mono: true, cell: (asn) => (asn.name.startsWith("group-") ? `group:${asn.name.slice(6)}` : asn.name) },
               {
-                title: "Holder or members",
+                title: t("Holder or members"),
                 cell: (asn) => el(
                   "div",
                   asn.holder ?? asn.members.join(", "),
                   asn.groups.length > 0 && el("div.hint", `In ${asn.groups.map((group) => `group:${group}`).join(", ")}`),
                 ),
               },
-              { title: "IPv4 / IPv6", cell: (asn) => `${count(asn.state.prefixes_v4)} / ${count(asn.state.prefixes_v6)}` },
-              { title: "Last update", cell: (asn) => ago(asn.state.last_success) },
+              { title: t("IPv4 / IPv6"), cell: (asn) => `${count(asn.state.prefixes_v4)} / ${count(asn.state.prefixes_v6)}` },
+              { title: t("Last update"), cell: (asn) => ago(asn.state.last_success) },
               {
-                title: "Used by",
-                cell: (asn) => [used[asn.name]?.rules && "WAF rules", used[asn.name]?.xdp && "XDP drop", used[asn.name]?.xdp_pass && "XDP pass"].filter(Boolean).join(", ") || "Nothing",
+                title: t("Used by"),
+                cell: (asn) => [used[asn.name]?.rules && t("WAF rules"), used[asn.name]?.xdp && t("XDP drop"), used[asn.name]?.xdp_pass && t("XDP pass")].filter(Boolean).join(", ") || t("Nothing"),
               },
-              { title: "Status", cell: (asn) => statusCell(sourceStatus(asn.state), asn.state) },
+              { title: t("Status"), cell: (asn) => statusCell(sourceStatus(asn.state), asn.state) },
               {
                 title: "",
                 cell: (asn) => el(
                   "div.row-actions",
-                  asn.number !== null && button("Update", async () => {
+                  asn.number !== null && button(t("Update"), async () => {
                     await api.updateAsns([asn.name]);
                     await watcher.run();
                   }, { kind: "quiet", name: "bx-refresh" }),
-                  asn.state.held && button("Apply anyway", async () => {
+                  asn.state.held && button(t("Apply anyway"), async () => {
                     await api.applyHeldAsn(asn.name);
-                    toast(`Applied the held result of ${asn.name}`);
+                    toast(t("Applied the held result of {name}", { name: asn.name }));
                     await refreshed();
                   }, { kind: "quiet", name: "bx-check" }),
-                  button("History", async () => {
-                    historyDialog(`History of ${asn.name}`, await api.asnHistory(asn.name));
+                  button(t("History"), async () => {
+                    historyDialog(t("History of {name}", { name: asn.name }), await api.asnHistory(asn.name));
                   }, { kind: "quiet", name: "bx-history" }),
                 ),
               },
@@ -825,7 +861,7 @@ function asnsSection(onChanged) {
 
   watcher.run();
   return {
-    node: section("Networks by AS", "What each AS announces in BGP, from RIPEstat, for WAF asn_rules and the XDP asn preset.", box),
+    node: section(t("Networks by AS"), t("What each AS announces in BGP, from RIPEstat, for WAF asn_rules and the XDP asn preset."), box),
     stop: () => watcher.stop(),
   };
 }
@@ -834,10 +870,10 @@ function feedDetails(set) {
   const figures = set.feed_state;
   if (!figures) return null;
   const { bogons, protected: kept, too_broad: broad } = figures.removed;
-  const parts = [`${count(figures.entries)} entries`];
+  const parts = [tn(figures.entries, "{n} entry", "{n} entries")];
   parts.push(bogons + kept + broad === 0
-    ? "guards removed nothing"
-    : `guards removed ${count(bogons)} non-global, ${count(kept)} protected, ${count(broad)} too broad`);
+    ? t("guards removed nothing")
+    : t("guards removed {bogons} non-global, {kept} protected, {broad} too broad", { bogons: count(bogons), kept: count(kept), broad: count(broad) }));
   if (figures.last_change) {
     const delta = figures.last_change_entries;
     parts.push(`${delta >= 0 ? "+" : "−"}${count(Math.abs(delta))} ${ago(figures.last_change)}`);
@@ -850,8 +886,8 @@ function setName(set) {
   return el(
     "div",
     el("strong", set.name),
-    el("span.hint", set.feed === "countries" || set.feed === "asns" ? " from RIPEstat" : ` from feed ${set.feed}`),
-    !set.in_l7 && el("span.hint", " · XDP only while XDP enforces it"),
+    el("span.hint", set.feed === "countries" || set.feed === "asns" ? t(" from RIPEstat") : t(" from feed {feed}", { feed: set.feed })),
+    !set.in_l7 && el("span.hint", t(" · XDP only while XDP enforces it")),
     feedDetails(set),
   );
 }
@@ -865,16 +901,16 @@ function uploadSection(refresh, initial = "malicious") {
       [draft.file] = event.target.files;
     },
   });
-  const xdpToggle = el("div", toggle(false, (value) => { draft.xdp = value; }, "Also block at L3 with XDP"));
+  const xdpToggle = el("div", toggle(false, (value) => { draft.xdp = value; }, t("Also block at L3 with XDP")));
   xdpToggle.hidden = !["geoip", "malicious", "asn"].includes(initial);
 
   return section(
-    "Upload a list",
-    "One IP, subnet or range (a.b.c.d-e.f.g.h) per line. Lines starting with # or ; are ignored. Uploading a name that exists replaces it.",
+    t("Upload a list"),
+    t("One IP, subnet or range (a.b.c.d-e.f.g.h) per line. Lines starting with # or ; are ignored. Uploading a name that exists replaces it."),
     el(
       "div.field-grid",
-      field("File", picker),
-      field("Kind of list", select(initial, CATEGORIES.map(([value, label]) => [value, label]), (value) => {
+      field(t("File"), picker),
+      field(t("Kind of list"), select(initial, CATEGORIES.map(([value, label]) => [value, label]), (value) => {
         draft.category = value;
         const noXdp = !["geoip", "malicious", "asn"].includes(value);
         xdpToggle.hidden = noXdp;
@@ -882,18 +918,18 @@ function uploadSection(refresh, initial = "malicious") {
       })),
     ),
     xdpToggle,
-    button("Upload list", async () => {
+    button(t("Upload list"), async () => {
       if (!draft.file) {
-        toast("Choose a .cidr or .txt file first.", "bad");
+        toast(t("Choose a .cidr or .txt file first."), "bad");
         return;
       }
       const sets = await api.uploadIpSet(draft.category, draft.file.name, draft.file, draft.xdp);
       const uploaded = sets.find((set) => set.category === draft.category && set.file === draft.file.name);
       if (draft.xdp && uploaded?.preset_enabled === false) {
         const preset = PRESET_SWITCHES[draft.category][1];
-        toast(`Uploaded ${draft.file.name}. It goes to XDP once ${preset} is on under XDP filtering`, "warn");
+        toast(t("Uploaded {name}. It goes to XDP once {preset} is on under XDP filtering", { name: draft.file.name, preset }), "warn");
       } else {
-        toast(`Uploaded ${draft.file.name}`);
+        toast(t("Uploaded {name}", { name: draft.file.name }));
       }
       picker.value = "";
       draft.file = null;
@@ -903,9 +939,9 @@ function uploadSection(refresh, initial = "malicious") {
 }
 
 const XDP_ACTIONS = [
-  ["continue", "Continue to L7"],
-  ["pass", "Pass, skip further filtering"],
-  ["drop", "Drop"],
+  ["continue", t("Continue to L7")],
+  ["pass", t("Pass, skip further filtering")],
+  ["drop", t("Drop")],
 ];
 
 const ENTRY = /^[0-9a-f:.]+(\/\d{1,3})?(-[0-9a-f:.]+)?$/i;
@@ -951,28 +987,28 @@ function customSetSection(refresh) {
     placeholder: "office-vpn",
   });
   return section(
-    "Create an IP set",
-    "Name a list of IPv4 and IPv6 addresses, prefixes or ranges (a.b.c.d-e.f.g.h). Paste them or load a .txt or .csv file; every address in it is kept. Creating a name that exists replaces its content. Reference the set by name: under a domain's WAF rules, in Always allow or Always block as set:NAME, and with Block at L3 for XDP.",
+    t("Create an IP set"),
+    t("Name a list of IPv4 and IPv6 addresses, prefixes or ranges (a.b.c.d-e.f.g.h). Paste them or load a .txt or .csv file; every address in it is kept. Creating a name that exists replaces its content. Reference the set by name: under a domain's WAF rules, in Always allow or Always block as set:NAME, and with Block at L3 for XDP."),
     el(
       "div.field-grid",
-      field("Set name", nameInput, "Letters, digits, dots, dashes and underscores."),
-      field("Load a file", picker),
+      field(t("Set name"), nameInput, t("Letters, digits, dots, dashes and underscores.")),
+      field(t("Load a file"), picker),
     ),
-    field("Addresses", area),
-    toggle(false, (value) => { draft.xdp = value; }, "Also block at L3 with XDP"),
-    button("Create set", async () => {
+    field(t("Addresses"), area),
+    toggle(false, (value) => { draft.xdp = value; }, t("Also block at L3 with XDP")),
+    button(t("Create set"), async () => {
       const name = draft.name.replace(/\.cidr$/i, "");
       if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name)) {
-        toast("Give the set a name made of letters, digits, dots, dashes and underscores.", "bad");
+        toast(t("Give the set a name made of letters, digits, dots, dashes and underscores."), "bad");
         return;
       }
       const { kept, skipped } = addressLines(draft.text);
       if (kept.length === 0) {
-        toast("No address, prefix or range found in the text.", "bad");
+        toast(t("No address, prefix or range found in the text."), "bad");
         return;
       }
       const sets = await api.uploadIpSet("malicious", `${name}.cidr`, `${kept.join("\n")}\n`, draft.xdp);
-      toast(`Saved ${name} with ${kept.length} entr${kept.length === 1 ? "y" : "ies"}${skipped ? `, ${skipped} unreadable skipped` : ""}`);
+      toast(`${tn(kept.length, "Saved {name} with {n} entry", "Saved {name} with {n} entries", { name })}${skipped ? t(", skipped as unreadable: {skipped}", { skipped }) : ""}`);
       draft.text = "";
       area.value = "";
       refresh(sets);
@@ -981,55 +1017,55 @@ function customSetSection(refresh) {
 }
 
 const TABS = [
-  ["asn", "ASN sets", ["asn"]],
-  ["countries", "Countries", ["geoip"]],
-  ["threats", "Bad networks", ["malicious"], (set) => Boolean(set.feed)],
-  ["bots", "Known bots", ["bots"]],
-  ["uptime", "Uptime monitors", ["uptime"]],
-  ["proxies", "Trusted proxies", ["proxies"]],
-  ["custom", "Your IP sets", ["malicious"], (set) => !set.feed],
-  ["feeds", "Feeds & presets", []],
+  ["asn", t("ASN sets"), ["asn"]],
+  ["countries", t("Countries"), ["geoip"]],
+  ["threats", t("Bad networks"), ["malicious"], (set) => Boolean(set.feed)],
+  ["bots", t("Known bots"), ["bots"]],
+  ["uptime", t("Uptime monitors"), ["uptime"]],
+  ["proxies", t("Trusted proxies"), ["proxies"]],
+  ["custom", t("Your IP sets"), ["malicious"], (set) => !set.feed],
+  ["feeds", t("Feeds & presets"), []],
 ];
 
 const TAB_NOTES = {
-  threats: ["Threat feeds", "Lists of known bad networks, kept current from their URL. Add one from the presets, then choose what each domain does with it under WAF rules, Bad networks."],
-  bots: ["Known bots", "Turn on Fake search crawlers under a domain's WAF rules to refuse a crawler User-Agent from outside these networks. Add Googlebot and Bingbot from the presets."],
-  uptime: ["Uptime monitors", "Requests from these addresses are answered directly when a domain's uptime monitor option is on, so monitors never meet a challenge."],
-  proxies: ["Trusted proxies", "Set by hand: upload the address list of your load balancer or CDN, then name the set under Settings, Listeners, Trusted proxies. It is never refreshed on a timer."],
-  custom: ["Your IP sets", "Named lists you create once and attach to any number of domains: as a rule under WAF rules, as set:NAME in Always allow or Always block, or at L3 with XDP."],
+  threats: [t("Threat feeds"), t("Lists of known bad networks, kept current from their URL. Add one from the presets, then choose what each domain does with it under WAF rules, Bad networks.")],
+  bots: [t("Known bots"), t("Turn on Fake search crawlers under a domain's WAF rules to refuse a crawler User-Agent from outside these networks. Add Googlebot and Bingbot from the presets.")],
+  uptime: [t("Uptime monitors"), t("Requests from these addresses are answered directly when a domain's uptime monitor option is on, so monitors never meet a challenge.")],
+  proxies: [t("Trusted proxies"), t("Set by hand: upload the address list of your load balancer or CDN, then name the set under Settings, Listeners, Trusted proxies. It is never refreshed on a timer.")],
+  custom: [t("Your IP sets"), t("Named lists you create once and attach to any number of domains: as a rule under WAF rules, as set:NAME in Always allow or Always block, or at L3 with XDP.")],
 };
 
 function setsTable(sets, category, draw) {
   const inCategory = sets;
-  if (inCategory.length === 0) return empty("Nothing loaded here yet");
+  if (inCategory.length === 0) return empty(t("Nothing loaded here yet"));
   return table(
     [
-      { title: "Set", cell: setName },
-      { title: "IPv4 subnets", cell: (set) => count(set.ipv4_prefixes) },
-      { title: "IPv6 subnets", cell: (set) => count(set.ipv6_prefixes) },
+      { title: t("Set"), cell: setName },
+      { title: t("IPv4 subnets"), cell: (set) => count(set.ipv4_prefixes) },
+      { title: t("IPv6 subnets"), cell: (set) => count(set.ipv6_prefixes) },
       {
-        title: "Skipped lines",
-        cell: (set) => (set.invalid_lines > 0 ? count(set.invalid_lines) : "None"),
+        title: t("Skipped lines"),
+        cell: (set) => (set.invalid_lines > 0 ? count(set.invalid_lines) : t("None")),
       },
       {
-        title: "At L3 (XDP)",
+        title: t("At L3 (XDP)"),
         cell: (set) => {
-          if (set.xdp === null || set.xdp === undefined) return "Not applicable";
+          if (set.xdp === null || set.xdp === undefined) return t("Not applicable");
           const current = set.xdp_pass ? "pass" : set.xdp ? "drop" : "continue";
           return select(current, XDP_ACTIONS, async (action) => {
             try {
               draw(await api.setIpSetXdp(set.category, set.file, action));
               const preset = PRESET_SWITCHES[set.category]?.[1];
               if (action === "drop" && set.preset_enabled === false) {
-                toast(`${set.name} is dropped once ${preset} is on under XDP filtering`, "warn");
+                toast(t("{name} is dropped once {preset} is on under XDP filtering", { name: set.name, preset }), "warn");
               } else {
-                toast(`${set.name}: ${XDP_ACTIONS.find(([value]) => value === action)[1].toLowerCase()}`);
+                toast(t("{name}: {action}", { name: set.name, action: XDP_ACTIONS.find(([value]) => value === action)[1] }));
               }
             } catch (err) {
               toast(err.message, "bad");
               draw(await api.ipSets());
             }
-          }, { "aria-label": `Action for ${set.name} at L3` });
+          }, { "aria-label": t("Action for {name} at L3", { name: set.name }) });
         },
       },
       {
@@ -1037,14 +1073,14 @@ function setsTable(sets, category, draw) {
         cell: (set) => set.feed ? "" :
           button("", async () => {
             const sure = await confirmDialog({
-              title: `Delete ${set.name}?`,
-              body: "Rules naming this set stop matching, on every node.",
-              action: "Delete set",
+              title: t("Delete {name}?", { name: set.name }),
+              body: t("Rules naming this set stop matching, on every node."),
+              action: t("Delete set"),
             });
             if (!sure) return;
             draw(await api.deleteIpSet(set.category, set.file));
-            toast(`Deleted ${set.name}`);
-          }, { name: "bx-trash", title: `Delete ${set.name}`, kind: "quiet" }),
+            toast(t("Deleted {name}", { name: set.name }));
+          }, { name: "bx-trash", title: t("Delete {name}", { name: set.name }), kind: "quiet" }),
       },
     ],
     inCategory,
@@ -1075,7 +1111,7 @@ export async function render(root, [requested]) {
     const note = TAB_NOTES[key];
     lists.replaceChildren(
       section(
-        note ? note[0] : "Set files",
+        note ? note[0] : t("Set files"),
         note ? note[1] : `${label}: ${hint}`,
         setsTable(sets.filter((set) => categories.includes(set.category) && only(set)), category, draw),
       ),
@@ -1086,7 +1122,7 @@ export async function render(root, [requested]) {
     try {
       draw(await api.ipSets());
     } catch (err) {
-      lists.replaceChildren(notice("bad", "IP sets could not be loaded", err.message));
+      lists.replaceChildren(notice("bad", t("IP sets could not be loaded"), err.message));
     }
   };
 
@@ -1097,11 +1133,11 @@ export async function render(root, [requested]) {
   const uploadsHere = ["countries", "asn", "bots", "uptime", "proxies", "custom", "threats"].includes(key);
   const uploadCategory = { countries: "geoip", asn: "asn", bots: "bots", uptime: "uptime", proxies: "proxies", custom: "malicious", threats: "malicious" }[key];
   const feedLink = ["threats", "bots", "uptime"].includes(key)
-    ? notice("info", "Kept current from a URL", "Feeds and their schedules are set under Feeds & presets.", el("a", { href: "#/ipsets/feeds" }, "Open feeds & presets"))
+    ? notice("info", t("Kept current from a URL"), t("Feeds and their schedules are set under Feeds & presets."), el("a", { href: "#/ipsets/feeds" }, t("Open feeds & presets")))
     : null;
 
   root.append(
-    header("IP sets", "Named address lists that WAF rules and XDP use, and the feeds that keep them current."),
+    header(t("IP sets"), t("Named address lists that WAF rules and XDP use, and the feeds that keep them current.")),
     tabBar,
     feedLink ?? "",
     ...sections.map((part) => part.node),

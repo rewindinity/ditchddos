@@ -3,9 +3,10 @@ import { clear, el } from "../../dom.js";
 import { facts, field, section, segmented, textarea, toggle } from "../../ui.js";
 import { domainEditor } from "./common.js";
 import { HEALTH_REFRESH_MS, limitsSection, modeSection, websocketSection } from "./sections.js";
+import { t } from "../../i18n.js";
 
 const ERROR_STATUSES = [403, 429, 502];
-const PROXY_PROTOCOL = { off: "Off", v1: "v1", v2: "v2", any: "v1 or v2" };
+const PROXY_PROTOCOL = { off: t("Off"), v1: "v1", v2: "v2", any: t("v1 or v2") };
 
 function templateName(domainName, status) {
   const folder = domainName.replace("*.", "wildcard.");
@@ -19,8 +20,8 @@ function protocolsSection(domain, touch) {
   };
   const { protocols } = domain;
   return section(
-    "HTTP versions",
-    "What clients may speak to this domain. HTTP/3 needs TLS 1.3, under SSL/TLS.",
+    t("HTTP versions"),
+    t("What clients may speak to this domain. HTTP/3 needs TLS 1.3, under SSL/TLS."),
     el(
       "div.toggle-grid",
       toggle(protocols.http1, flip("http1"), "HTTP/1.1"),
@@ -36,16 +37,16 @@ function listeningSection(settings) {
   const { listeners } = settings;
   const proxy = listeners.proxy_protocol ?? {};
   return section(
-    "Listening",
-    "Shared by every domain on the node. Change them under Settings, Listeners.",
+    t("Listening"),
+    t("Shared by every domain on the node. Change them under Settings, Listeners."),
     facts([
       ["HTTP", el("span.mono", listeners.http_bind)],
-      ["HTTPS and HTTP/3", el("span.mono", listeners.https_bind)],
-      ["PROXY protocol", `HTTP ${PROXY_PROTOCOL[proxy.http] ?? proxy.http ?? "off"}, HTTPS ${PROXY_PROTOCOL[proxy.https] ?? proxy.https ?? "off"}`],
-      ["Client address from", listeners.client_ip_header === "none" ? "The connection" : listeners.client_ip_header],
-      ["Trusted proxies", listeners.trusted_proxies?.length ? listeners.trusted_proxies.join(", ") : "None"],
+      [t("HTTPS and HTTP/3"), el("span.mono", listeners.https_bind)],
+      [t("PROXY protocol"), `HTTP ${PROXY_PROTOCOL[proxy.http] ?? proxy.http ?? "off"}, HTTPS ${PROXY_PROTOCOL[proxy.https] ?? proxy.https ?? "off"}`],
+      [t("Client address from"), listeners.client_ip_header === "none" ? t("The connection") : listeners.client_ip_header],
+      [t("Trusted proxies"), listeners.trusted_proxies?.length ? listeners.trusted_proxies.join(", ") : t("None")],
     ]),
-    el("a.button", { href: "#/settings" }, "Open listener settings"),
+    el("a.button", { href: "#/settings" }, t("Open listener settings")),
   );
 }
 
@@ -58,7 +59,7 @@ function errorPagesSection(view, touch, context) {
   });
   const holder = el("div");
   let shown = ERROR_STATUSES[0];
-  const frame = el("iframe.page-preview", { title: "Error page preview", sandbox: "", loading: "lazy" });
+  const frame = el("iframe.page-preview", { title: t("Error page preview"), sandbox: "", loading: "lazy" });
   const loadPreview = () => {
     frame.src = `/api/domains/${encodeURIComponent(domain.domain)}/error-pages/${shown}?t=${Date.now()}`;
   };
@@ -66,19 +67,19 @@ function errorPagesSection(view, touch, context) {
     "div.preview",
     el(
       "div.table-tools",
-      el("strong", "Preview"),
-      el("span.hint", "Shows the saved pages; save to see an edit."),
+      el("strong", t("Preview")),
+      el("span.hint", t("Shows the saved pages; save to see an edit.")),
       el("div.table-tools-end", segmented(String(shown), ERROR_STATUSES.map((status) => [String(status), String(status)]), (value) => {
         shown = Number(value);
         loadPreview();
-      }, "Status to preview")),
+      }, t("Status to preview"))),
     ),
     frame,
   );
 
   async function drawCustom() {
     clear(holder);
-    holder.append(el("p.hint", "Placeholders: {{status}}, {{reason}}, {{description}}, {{ray_id}}, {{client_ip}}."));
+    holder.append(el("p.hint", t("Placeholders: {{status}}, {{reason}}, {{description}}, {{ray_id}}, {{client_ip}}.")));
     for (const status of ERROR_STATUSES) {
       const name = domain.error_pages.templates?.[status];
       let html = "";
@@ -88,7 +89,7 @@ function errorPagesSection(view, touch, context) {
         html = "";
       }
       holder.append(
-        field(`${status} page`, textarea(html, (value) => {
+        field(t("{status} page", { status }), textarea(html, (value) => {
           const target = templateName(domain.domain, status);
           domain.error_pages.templates[status] = target;
           pending.set(target, value);
@@ -106,12 +107,12 @@ function errorPagesSection(view, touch, context) {
         toggle(domain.error_pages.show_client_ip ?? false, (value) => {
           domain.error_pages.show_client_ip = value;
           touch();
-        }, "Show visitors their IP address"),
+        }, t("Show visitors their IP address")),
       );
     } else if (domain.error_pages.mode === "custom_html") {
       drawCustom();
     } else {
-      holder.append(el("p.hint", "Sends only the status code, which saves the most bandwidth during an attack."));
+      holder.append(el("p.hint", t("Sends only the status code, which saves the most bandwidth during an attack.")));
     }
   };
 
@@ -124,17 +125,17 @@ function errorPagesSection(view, touch, context) {
   loadPreview();
 
   return section(
-    "Error and block pages",
-    "What a refused visitor sees for 403 (blocked), 429 (rate limited) and 502 (backend unreachable). The challenge page is set under Captcha & PoW.",
+    t("Error and block pages"),
+    t("What a refused visitor sees for 403 (blocked), 429 (rate limited) and 502 (backend unreachable). The challenge page is set under Captcha & PoW."),
     segmented(domain.error_pages.mode, [
-      ["empty_body", "Empty response"],
-      ["default_template", "Default page"],
-      ["custom_html", "Custom HTML"],
+      ["empty_body", t("Empty response")],
+      ["default_template", t("Default page")],
+      ["custom_html", t("Custom HTML")],
     ], (value) => {
       domain.error_pages = modes[value]();
       draw();
       touch();
-    }, "Error page format"),
+    }, t("Error page format")),
     holder,
     preview,
   );
@@ -144,8 +145,8 @@ export async function render(root, { domain: name }) {
   const settings = await api.nodeSettings().catch(() => null);
   return domainEditor(root, name, {
     view: "endpoint",
-    title: "Endpoint",
-    intro: "Where this domain's traffic goes, how clients reach it, and what refused visitors see.",
+    title: t("Endpoint"),
+    intro: t("Where this domain's traffic goes, how clients reach it, and what refused visitors see."),
     build: (view, touch, context) => {
       const health = { nodes: [], redraw: () => {} };
       let timer = null;

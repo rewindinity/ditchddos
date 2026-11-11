@@ -8,7 +8,8 @@ use super::reports::{AttackReport, ReportStore, Timeline, merge_clients};
 use super::topk::{Hitter, merge};
 use super::{NodeReport, NodeWatch, unix_now};
 use crate::cluster::{ClusterManager, NodeStatus};
-use crate::config::{ConfigEngine, DiscordWebhookConfig, DitchConfig, NotificationEvent};
+use crate::config::{ConfigEngine, DitchConfig, NotificationEvent, NotificationsConfig};
+use crate::i18n::Locale;
 use crate::tls::{AcmeManager, CertRegistry};
 use crate::under_attack::{OpenIncident, Scope, Source, UnderAttack};
 use serde::{Deserialize, Serialize};
@@ -141,10 +142,37 @@ struct FeedSeen {
     held_at: Option<u64>,
 }
 
+/// Composed for each channel in the channel's language.
+type Compose = Box<dyn Fn(&Locale) -> Message>;
+
 struct Outgoing {
     event: NotificationEvent,
     domain: Option<String>,
-    message: Message,
+    message: Compose,
+}
+
+/// A message with no fields, from its title and description.
+fn alert(
+    event: NotificationEvent,
+    domain: Option<String>,
+    color: u32,
+    mention: bool,
+    text: impl Fn(&Locale) -> (String, String) + 'static,
+) -> Outgoing {
+    Outgoing {
+        event,
+        domain,
+        message: Box::new(move |l| {
+            let (title, description) = text(l);
+            Message {
+                title,
+                description,
+                color,
+                mention,
+                ..Message::default()
+            }
+        }),
+    }
 }
 
 struct Inner {
@@ -306,11 +334,12 @@ impl Notifier {
         name: Option<&str>,
     ) -> Vec<TestDelivery> {
         let config = self.inner.engine.snapshot();
-        let message = Message {
-            title: "DitchDDoS test message".to_string(),
-            description: format!(
-                "Notifications from the panel on **{}** reach this channel.",
-                escape_markdown(&config.node_id, 100)
+        let node = escape_markdown(&config.node_id, 100);
+        let message = |l: &Locale| Message {
+            title: l.tr("DitchDDoS test message").to_owned(),
+            description: l.trf(
+                "Notifications from the panel on **{node}** reach this channel.",
+                &[("node", &node)],
             ),
             color: COLOR_INFO,
             mention: true,
@@ -330,7 +359,14 @@ impl Notifier {
                 TestDelivery {
                     channel: ChannelKind::Discord,
                     name: hook.name.clone(),
-                    error: channels.discord.send_and_wait(hook, message).await.err(),
+                    error: channels
+                        .discord
+                        .send_and_wait(
+                            hook,
+                            &message(notifications.locale_of(hook.language.as_deref())),
+                        )
+                        .await
+                        .err(),
                 }
             });
         let ntfy = notifications
@@ -341,7 +377,14 @@ impl Notifier {
                 TestDelivery {
                     channel: ChannelKind::Ntfy,
                     name: ntfy.name.clone(),
-                    error: channels.ntfy.send_and_wait(ntfy, message).await.err(),
+                    error: channels
+                        .ntfy
+                        .send_and_wait(
+                            ntfy,
+                            &message(notifications.locale_of(ntfy.language.as_deref())),
+                        )
+                        .await
+                        .err(),
                 }
             });
         let email = notifications
@@ -352,7 +395,14 @@ impl Notifier {
                 TestDelivery {
                     channel: ChannelKind::Email,
                     name: email.name.clone(),
-                    error: channels.email.send_and_wait(email, message).await.err(),
+                    error: channels
+                        .email
+                        .send_and_wait(
+                            email,
+                            &message(notifications.locale_of(email.language.as_deref())),
+                        )
+                        .await
+                        .err(),
                 }
             });
         let (mut sent, ntfy, email) = futures_util::join!(
@@ -479,22 +529,14 @@ impl Notifier {
                 &config.notifications,
                 out.event,
                 out.domain.as_deref(),
-                &out.message,
+                &*out.message,
             );
         }
     }
 }
 
 fn thousands(value: u64) -> String {
-    let digits = value.to_string();
-    let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
-    for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            grouped.push('\u{202F}');
-        }
-        grouped.push(digit);
-    }
-    grouped
+    crate::i18n::grouped(value)
 }
 
 fn duration(secs: u64) -> String {
@@ -526,6 +568,25 @@ fn nodes_line(nodes: &[String]) -> String {
         .join(", ")
 }
 
+/// The detector names a layer in English; the panel and alerts show it in their language.
+fn layer_name(l: &Locale, layer: &str) -> String {
+    let known = match layer {
+        "bans" => l.tr("bans"),
+        "rate limiting" => l.tr("rate limiting"),
+        "GeoIP rules" => l.tr("GeoIP rules"),
+        "network lists" => l.tr("network lists"),
+        "anti-bot" => l.tr("anti-bot"),
+        "path rules" => l.tr("path rules"),
+        "challenges" => l.tr("challenges"),
+        "Under Attack" => l.tr("Under Attack"),
+        "protocol checks" => l.tr("protocol checks"),
+        "WAF rules" => l.tr("WAF rules"),
+        "none: requests reached the backend" => l.tr("none: requests reached the backend"),
+        other => other,
+    };
+    known.to_owned()
+}
+
 impl ClusterIncident {
     #[cfg(test)]
     pub(crate) fn empty_for_tests(started_at: u64, ended_at: Option<u64>) -> Self {
@@ -552,130 +613,144 @@ impl ClusterIncident {
         }
     }
 
-    fn subject(&self) -> String {
+    fn subject(&self, l: &Locale) -> String {
         match (&self.kind, &self.domain) {
-            (IncidentKind::L7, Some(domain)) => {
-                format!("Attack on {}", escape_markdown(domain, 200))
-            }
-            _ => "L3 flood dropped by XDP".to_string(),
+            (IncidentKind::L7, Some(domain)) => l.trf(
+                "Attack on {domain}",
+                &[("domain", &escape_markdown(domain, 200))],
+            ),
+            _ => l.tr("L3 flood dropped by XDP").to_owned(),
         }
     }
 
-    fn with_rates(&self, message: Message, rates: &Rates, prefix: &str) -> Message {
-        match self.kind {
-            IncidentKind::L7 => message
-                .field(&format!("{prefix}requests/s"), thousands(rates.rps), true)
+    fn layer(&self, l: &Locale) -> String {
+        escape_markdown(&layer_name(l, &self.layer), 100)
+    }
+
+    fn with_rates(&self, message: Message, rates: &Rates, peak: bool, l: &Locale) -> Message {
+        match (self.kind, peak) {
+            (IncidentKind::L7, false) => message
+                .field(l.tr("requests/s"), thousands(rates.rps), true)
+                .field(l.tr("blocked/s"), thousands(rates.blocked_rps), true)
+                .field(l.tr("challenged/s"), thousands(rates.challenged_rps), true)
+                .field(l.tr("bans/min"), thousands(rates.bans_per_min), true),
+            (IncidentKind::L7, true) => message
+                .field(l.tr("Peak requests/s"), thousands(rates.rps), true)
+                .field(l.tr("Peak blocked/s"), thousands(rates.blocked_rps), true)
                 .field(
-                    &format!("{prefix}blocked/s"),
-                    thousands(rates.blocked_rps),
-                    true,
-                )
-                .field(
-                    &format!("{prefix}challenged/s"),
+                    l.tr("Peak challenged/s"),
                     thousands(rates.challenged_rps),
                     true,
                 )
-                .field(
-                    &format!("{prefix}bans/min"),
-                    thousands(rates.bans_per_min),
-                    true,
-                ),
-            IncidentKind::L3 => message.field(
-                &format!("{prefix}packets dropped/s"),
-                thousands(rates.pps),
-                true,
-            ),
+                .field(l.tr("Peak bans/min"), thousands(rates.bans_per_min), true),
+            (IncidentKind::L3, false) => {
+                message.field(l.tr("packets dropped/s"), thousands(rates.pps), true)
+            }
+            (IncidentKind::L3, true) => {
+                message.field(l.tr("Peak packets dropped/s"), thousands(rates.pps), true)
+            }
         }
     }
 
-    fn start_message(&self) -> Message {
+    fn start_message(&self, l: &Locale) -> Message {
         let message = Message {
-            title: self.subject(),
-            description: format!(
-                "Started <t:{}:R>, caught by **{}**.",
-                self.started_at,
-                escape_markdown(&self.layer, 100)
+            title: self.subject(l),
+            description: l.trf(
+                "Started <t:{at}:R>, caught by **{layer}**.",
+                &[("at", &self.started_at), ("layer", &self.layer(l))],
             ),
             color: COLOR_ALERT,
             mention: true,
             ..Message::default()
         }
-        .field("Nodes", nodes_line(&self.nodes), false);
-        self.with_rates(message, &self.current, "").field(
-            "Threshold",
+        .field(l.tr("Nodes"), nodes_line(&self.nodes), false);
+        self.with_rates(message, &self.current, false, l).field(
+            l.tr("Threshold"),
             thousands(self.threshold),
             true,
         )
     }
 
-    fn update_message(&self, now: u64) -> Message {
+    fn update_message(&self, now: u64, l: &Locale) -> Message {
         let message = Message {
-            title: format!("{} (ongoing)", self.subject()),
-            description: format!(
-                "Started <t:{}:R>, caught by **{}**. Updated <t:{now}:R>.",
-                self.started_at,
-                escape_markdown(&self.layer, 100)
+            title: l.trf("{subject} (ongoing)", &[("subject", &self.subject(l))]),
+            description: l.trf(
+                "Started <t:{at}:R>, caught by **{layer}**. Updated <t:{now}:R>.",
+                &[
+                    ("at", &self.started_at),
+                    ("layer", &self.layer(l)),
+                    ("now", &now),
+                ],
             ),
             color: COLOR_ALERT,
             ..Message::default()
         }
-        .field("Nodes", nodes_line(&self.nodes), false);
-        let message = self.with_rates(message, &self.current, "");
-        self.with_rates(message, &self.peak, "Peak ")
+        .field(l.tr("Nodes"), nodes_line(&self.nodes), false);
+        let message = self.with_rates(message, &self.current, false, l);
+        self.with_rates(message, &self.peak, true, l)
     }
 
-    fn ended_message(&self) -> Message {
+    fn ended_message(&self, l: &Locale) -> Message {
         let ended = self.ended_at.unwrap_or(self.started_at);
         let message = Message {
-            title: format!("{} (ended)", self.subject()),
-            description: format!(
-                "Lasted {}, from <t:{}:f> to <t:{ended}:t>. See the summary below.",
-                duration(ended.saturating_sub(self.started_at)),
-                self.started_at
+            title: l.trf("{subject} (ended)", &[("subject", &self.subject(l))]),
+            description: l.trf(
+                "Lasted {duration}, from <t:{start}:f> to <t:{end}:t>. See the summary below.",
+                &[
+                    ("duration", &duration(ended.saturating_sub(self.started_at))),
+                    ("start", &self.started_at),
+                    ("end", &ended),
+                ],
             ),
             color: COLOR_RESOLVED,
             ..Message::default()
         };
-        self.with_rates(message, &self.peak, "Peak ")
+        self.with_rates(message, &self.peak, true, l)
     }
 
-    fn summary_message(&self) -> Message {
+    fn summary_message(&self, l: &Locale) -> Message {
         let ended = self.ended_at.unwrap_or(self.started_at);
         let message = Message {
-            title: format!("Summary: {}", self.subject()),
-            description: format!(
-                "Lasted {} from <t:{}:f>, caught by **{}**.",
-                duration(ended.saturating_sub(self.started_at)),
-                self.started_at,
-                escape_markdown(&self.layer, 100)
+            title: l.trf("Summary: {subject}", &[("subject", &self.subject(l))]),
+            description: l.trf(
+                "Lasted {duration} from <t:{start}:f>, caught by **{layer}**.",
+                &[
+                    ("duration", &duration(ended.saturating_sub(self.started_at))),
+                    ("start", &self.started_at),
+                    ("layer", &self.layer(l)),
+                ],
             ),
             color: COLOR_RESOLVED,
             ..Message::default()
         }
-        .field("Nodes", nodes_line(&self.nodes), false);
+        .field(l.tr("Nodes"), nodes_line(&self.nodes), false);
         let message = match self.kind {
             IncidentKind::L7 => message
-                .field("Peak requests/s", thousands(self.peak.rps), true)
-                .field("Requests", thousands(self.totals.requests), true)
-                .field("Blocked", thousands(self.totals.blocked), true)
-                .field("Challenged", thousands(self.totals.challenged), true)
-                .field("Bans issued", thousands(self.totals.bans), true),
+                .field(l.tr("Peak requests/s"), thousands(self.peak.rps), true)
+                .field(l.tr("Requests"), thousands(self.totals.requests), true)
+                .field(l.tr("Blocked"), thousands(self.totals.blocked), true)
+                .field(l.tr("Challenged"), thousands(self.totals.challenged), true)
+                .field(l.tr("Bans issued"), thousands(self.totals.bans), true),
             IncidentKind::L3 => message
-                .field("Peak packets dropped/s", thousands(self.peak.pps), true)
                 .field(
-                    "Packets dropped",
+                    l.tr("Peak packets dropped/s"),
+                    thousands(self.peak.pps),
+                    true,
+                )
+                .field(
+                    l.tr("Packets dropped"),
                     thousands(self.totals.dropped_packets),
                     true,
                 ),
         };
         message
-            .field("Top client IPs", hitters(&self.top.ips), true)
-            .field("Top countries", hitters(&self.top.countries), true)
-            .field("Top networks (AS)", hitters(&self.top.asns), true)
-            .field("Top rules", hitters(&self.top.rules), true)
-            .field("Top JA4 stacks", hitters(&self.top.ja4), false)
-            .field("Top paths", hitters(&self.top.paths), false)
-            .field("Top XDP presets", hitters(&self.top.presets), true)
+            .field(l.tr("Top client IPs"), hitters(&self.top.ips), true)
+            .field(l.tr("Top countries"), hitters(&self.top.countries), true)
+            .field(l.tr("Top networks (AS)"), hitters(&self.top.asns), true)
+            .field(l.tr("Top rules"), hitters(&self.top.rules), true)
+            .field(l.tr("Top JA4 stacks"), hitters(&self.top.ja4), false)
+            .field(l.tr("Top paths"), hitters(&self.top.paths), false)
+            .field(l.tr("Top XDP presets"), hitters(&self.top.presets), true)
     }
 }
 
@@ -879,32 +954,44 @@ impl Book {
             }
         }
 
-        let webhooks = &config.notifications.discord;
-        let find = |name: &str| webhooks.iter().find(|hook| hook.name == name);
+        let notifications = &config.notifications;
         let mut outgoing = Vec::new();
         let mut index = 0;
         while index < self.open.len() {
             let tracked = &mut self.open[index];
             let ended = tracked.refresh(now, stale_after);
             if started.contains(&index) {
-                let message = tracked.view.start_message();
                 let event = tracked.view.event();
-                let domain = tracked.view.domain.as_deref();
-                for hook in webhooks.iter().filter(|hook| hook.wants(event, domain)) {
+                let domain = tracked.view.domain.clone();
+                for hook in notifications
+                    .discord
+                    .iter()
+                    .filter(|hook| hook.wants(event, domain.as_deref()))
+                {
+                    let message = tracked
+                        .view
+                        .start_message(notifications.locale_of(hook.language.as_deref()));
                     if let Some(slot) = channels.discord.post(hook, &message) {
                         tracked.messages.push((hook.name.clone(), slot));
                     }
                 }
-                channels.send_unedited(&config.notifications, event, domain, &message);
+                let view = &tracked.view;
+                channels.send_unedited(notifications, event, domain.as_deref(), &|l| {
+                    view.start_message(l)
+                });
             } else if ended {
-                let edit = tracked.view.ended_message();
-                edit_all(&channels.discord, &tracked.messages, &find, &edit);
+                let view = &tracked.view;
+                edit_all(&channels.discord, notifications, &tracked.messages, &|l| {
+                    view.ended_message(l)
+                });
             } else if now.saturating_sub(tracked.last_update)
                 >= u64::from(detection.update_every_secs)
             {
                 tracked.last_update = now;
-                let edit = tracked.view.update_message(now);
-                edit_all(&channels.discord, &tracked.messages, &find, &edit);
+                let view = &tracked.view;
+                edit_all(&channels.discord, notifications, &tracked.messages, &|l| {
+                    view.update_message(now, l)
+                });
             }
 
             if ended {
@@ -916,10 +1003,11 @@ impl Book {
                         *other -= 1;
                     }
                 }
+                let view = tracked.view.clone();
                 outgoing.push(Outgoing {
-                    event: tracked.view.event(),
-                    domain: tracked.view.domain.clone(),
-                    message: tracked.view.summary_message(),
+                    event: view.event(),
+                    domain: view.domain.clone(),
+                    message: Box::new(move |l| view.summary_message(l)),
                 });
                 self.history.push_back(tracked.view);
                 while self.history.len() > HISTORY_KEPT {
@@ -940,17 +1028,6 @@ impl Book {
         now: u64,
     ) -> Vec<Outgoing> {
         let mut outgoing = Vec::new();
-        let alert = |event, title: String, description: String, color, mention| Outgoing {
-            event,
-            domain: None,
-            message: Message {
-                title,
-                description,
-                color,
-                mention,
-                ..Message::default()
-            },
-        };
 
         self.nodes
             .retain(|node, _| reports.iter().any(|(reported, _)| reported == node));
@@ -963,16 +1040,24 @@ impl Book {
                     health.last_error.clone_from(error);
                     if health.unreachable_polls >= UNREACHABLE_POLLS && !health.down {
                         health.down = true;
+                        let polls = u64::from(health.unreachable_polls);
+                        let error = escape_markdown(error, 500);
                         outgoing.push(alert(
                             NotificationEvent::NodeDown,
-                            format!("Node unreachable: {name}"),
-                            format!(
-                                "The panel has not reached this node for {} polls: {}",
-                                health.unreachable_polls,
-                                escape_markdown(error, 500)
-                            ),
+                            None,
                             COLOR_ALERT,
                             true,
+                            move |l| {
+                                (
+                                l.trf("Node unreachable: {node}", &[("node", &name)]),
+                                l.trn(
+                                    polls,
+                                    "The panel has not reached this node for {n} poll: {error}",
+                                    "The panel has not reached this node for {n} polls: {error}",
+                                    &[("error", &error)],
+                                ),
+                            )
+                            },
                         ));
                     }
                     continue;
@@ -980,12 +1065,18 @@ impl Book {
                 Ok(report) => {
                     health.unreachable_polls = 0;
                     if std::mem::take(&mut health.down) {
+                        let name = name.clone();
                         outgoing.push(alert(
                             NotificationEvent::NodeDown,
-                            format!("Node reachable again: {name}"),
-                            "The panel reaches this node again.".to_string(),
+                            None,
                             COLOR_RESOLVED,
                             false,
+                            move |l| {
+                                (
+                                    l.trf("Node reachable again: {node}", &[("node", &name)]),
+                                    l.tr("The panel reaches this node again.").to_owned(),
+                                )
+                            },
                         ));
                     }
 
@@ -993,24 +1084,29 @@ impl Book {
                     health.xdp_polls = if unenforced { health.xdp_polls + 1 } else { 0 };
                     if health.xdp_polls >= FAILING_POLLS && !health.xdp_alerted {
                         health.xdp_alerted = true;
-                        outgoing.push(alert(
-                            NotificationEvent::XdpNotEnforced,
-                            format!("XDP is not filtering on {name}"),
-                            "No XDP program is attached, or it no longer reads the pinned maps. \
-                             L7 rejects banned clients itself until it is attached again."
-                                .to_string(),
-                            COLOR_ALERT,
-                            true,
-                        ));
+                        let name = name.clone();
+                        outgoing.push(alert(NotificationEvent::XdpNotEnforced, None, COLOR_ALERT, true, move |l| {
+                            (
+                                l.trf("XDP is not filtering on {node}", &[("node", &name)]),
+                                l.tr("No XDP program is attached, or it no longer reads the pinned maps. L7 rejects banned clients itself until it is attached again.").to_owned(),
+                            )
+                        }));
                     } else if report.xdp_enforced == Some(true)
                         && std::mem::take(&mut health.xdp_alerted)
                     {
+                        let name = name.clone();
                         outgoing.push(alert(
                             NotificationEvent::XdpNotEnforced,
-                            format!("XDP filters again on {name}"),
-                            "The XDP program drops banned addresses again.".to_string(),
+                            None,
                             COLOR_RESOLVED,
                             false,
+                            move |l| {
+                                (
+                                    l.trf("XDP filters again on {node}", &[("node", &name)]),
+                                    l.tr("The XDP program drops banned addresses again.")
+                                        .to_owned(),
+                                )
+                            },
                         ));
                     }
 
@@ -1021,22 +1117,43 @@ impl Book {
                     };
                     if health.telemetry_polls >= FAILING_POLLS && !health.telemetry_alerted {
                         health.telemetry_alerted = true;
+                        let name = name.clone();
                         outgoing.push(alert(
                             NotificationEvent::TelemetryDown,
-                            format!("Telemetry database unreachable from {name}"),
-                            "Statistics are not being written; traffic is unaffected.".to_string(),
+                            None,
                             COLOR_WARNING,
                             true,
+                            move |l| {
+                                (
+                                    l.trf(
+                                        "Telemetry database unreachable from {node}",
+                                        &[("node", &name)],
+                                    ),
+                                    l.tr(
+                                        "Statistics are not being written; traffic is unaffected.",
+                                    )
+                                    .to_owned(),
+                                )
+                            },
                         ));
                     } else if !report.telemetry_failing
                         && std::mem::take(&mut health.telemetry_alerted)
                     {
+                        let name = name.clone();
                         outgoing.push(alert(
                             NotificationEvent::TelemetryDown,
-                            format!("Telemetry database reachable again from {name}"),
-                            "Statistics are being written again.".to_string(),
+                            None,
                             COLOR_RESOLVED,
                             false,
+                            move |l| {
+                                (
+                                    l.trf(
+                                        "Telemetry database reachable again from {node}",
+                                        &[("node", &name)],
+                                    ),
+                                    l.tr("Statistics are being written again.").to_owned(),
+                                )
+                            },
                         ));
                     }
                 }
@@ -1054,10 +1171,16 @@ impl Book {
                 if std::mem::take(&mut health.out_of_sync) {
                     outgoing.push(alert(
                         NotificationEvent::NodeDown,
-                        format!("Node in sync again: {name}"),
-                        "The node runs the panel's configuration again.".to_string(),
+                        None,
                         COLOR_RESOLVED,
                         false,
+                        move |l| {
+                            (
+                                l.trf("Node in sync again: {node}", &[("node", &name)]),
+                                l.tr("The node runs the panel's configuration again.")
+                                    .to_owned(),
+                            )
+                        },
                     ));
                 }
                 continue;
@@ -1071,17 +1194,17 @@ impl Book {
                     .error
                     .clone()
                     .unwrap_or_else(|| status.warnings.join("; "));
-                outgoing.push(alert(
-                    NotificationEvent::NodeDown,
-                    format!("Node out of sync: {name}"),
-                    format!(
-                        "The node has not taken the panel's configuration for {}: {}",
-                        duration(now.saturating_sub(since)),
-                        escape_markdown(&reason, 500)
-                    ),
-                    COLOR_WARNING,
-                    true,
-                ));
+                let lasted = duration(now.saturating_sub(since));
+                let reason = escape_markdown(&reason, 500);
+                outgoing.push(alert(NotificationEvent::NodeDown, None, COLOR_WARNING, true, move |l| {
+                    (
+                        l.trf("Node out of sync: {node}", &[("node", &name)]),
+                        l.trf(
+                            "The node has not taken the panel's configuration for {duration}: {reason}",
+                            &[("duration", &lasted), ("reason", &reason)],
+                        ),
+                    )
+                }));
             }
         }
         outgoing
@@ -1090,17 +1213,6 @@ impl Book {
     /// Edges only: a feed that keeps failing, or keeps the same result held, is announced once.
     fn feed_alerts(&mut self, reports: &[(String, Result<NodeReport, String>)]) -> Vec<Outgoing> {
         let mut outgoing = Vec::new();
-        let alert = |event, title: String, description: String, color, mention| Outgoing {
-            event,
-            domain: None,
-            message: Message {
-                title,
-                description,
-                color,
-                mention,
-                ..Message::default()
-            },
-        };
         let mut listed = std::collections::HashSet::new();
         for (node, report) in reports {
             let Ok(report) = report else {
@@ -1115,32 +1227,61 @@ impl Book {
                     .or_default();
                 let name = escape_markdown(&feed.name, 100);
                 if feed.failing && !seen.failing {
-                    let why = if feed.consecutive_failures >= 3 {
-                        format!("failed {} times in a row", feed.consecutive_failures)
-                    } else {
-                        "has not updated for three of its intervals".to_string()
-                    };
-                    let mut message = alert(
-                        NotificationEvent::FeedUpdateFailed,
-                        format!("Feed not updating: {name}"),
-                        format!("**{name}** on {place} {why}. The last good list stays in use."),
-                        COLOR_ALERT,
-                        true,
-                    );
-                    if let Some(error) = &feed.last_error {
-                        message.message =
-                            message
-                                .message
-                                .field("Last error", escape_markdown(error, 500), false);
-                    }
-                    outgoing.push(message);
+                    let failures = u64::from(feed.consecutive_failures);
+                    let error = feed
+                        .last_error
+                        .as_deref()
+                        .map(|error| escape_markdown(error, 500));
+                    let (name, place) = (name.clone(), place.clone());
+                    outgoing.push(Outgoing {
+                        event: NotificationEvent::FeedUpdateFailed,
+                        domain: None,
+                        message: Box::new(move |l| {
+                            let why = if failures >= 3 {
+                                l.trn(
+                                    failures,
+                                    "failed {n} time in a row",
+                                    "failed {n} times in a row",
+                                    &[],
+                                )
+                            } else {
+                                l.tr("has not updated for three of its intervals")
+                                    .to_owned()
+                            };
+                            let message = Message {
+                                title: l.trf("Feed not updating: {name}", &[("name", &name)]),
+                                description: l.trf(
+                                    "**{name}** on {place} {why}. The last good list stays in use.",
+                                    &[("name", &name), ("place", &place), ("why", &why)],
+                                ),
+                                color: COLOR_ALERT,
+                                mention: true,
+                                ..Message::default()
+                            };
+                            match &error {
+                                Some(error) => {
+                                    message.field(l.tr("Last error"), error.clone(), false)
+                                }
+                                None => message,
+                            }
+                        }),
+                    });
                 } else if !feed.failing && seen.failing {
+                    let (name, place) = (name.clone(), place.clone());
                     outgoing.push(alert(
                         NotificationEvent::FeedUpdateFailed,
-                        format!("Feed updating again: {name}"),
-                        format!("**{name}** on {place} updated successfully."),
+                        None,
                         COLOR_RESOLVED,
                         false,
+                        move |l| {
+                            (
+                                l.trf("Feed updating again: {name}", &[("name", &name)]),
+                                l.trf(
+                                    "**{name}** on {place} updated successfully.",
+                                    &[("name", &name), ("place", &place)],
+                                ),
+                            )
+                        },
                     ));
                 }
                 seen.failing = feed.failing;
@@ -1149,19 +1290,18 @@ impl Book {
                 if let Some(held) = &feed.held
                     && held_at != seen.held_at
                 {
-                    outgoing.push(alert(
-                        NotificationEvent::FeedHeld,
-                        format!("Feed update held: {name}"),
-                        format!(
-                            "A download of **{name}** on {place} lists {} entries against {} \
-                             before, so the previous list stays. Review it, then use Apply \
-                             anyway in the panel if the source really shrank.",
-                            thousands(held.entries),
-                            thousands(held.previous_entries)
-                        ),
-                        COLOR_WARNING,
-                        false,
-                    ));
+                    let (name, place) = (name.clone(), place.clone());
+                    let (entries, previous) =
+                        (thousands(held.entries), thousands(held.previous_entries));
+                    outgoing.push(alert(NotificationEvent::FeedHeld, None, COLOR_WARNING, false, move |l| {
+                        (
+                            l.trf("Feed update held: {name}", &[("name", &name)]),
+                            l.trf(
+                                "A download of **{name}** on {place} lists {entries} entries against {previous} before, so the previous list stays. Review it, then use Apply anyway in the panel if the source really shrank.",
+                                &[("name", &name), ("place", &place), ("entries", &entries), ("previous", &previous)],
+                            ),
+                        )
+                    }));
                 }
                 seen.held_at = held_at;
             }
@@ -1219,16 +1359,6 @@ impl Book {
         }
 
         let mut outgoing = Vec::new();
-        let message = |event, domain: &str, title: String, description: String, color| Outgoing {
-            event,
-            domain: Some(domain.to_owned()),
-            message: Message {
-                title,
-                description,
-                color,
-                ..Message::default()
-            },
-        };
         let mut record = |domain: &str, on, seen: &AttackSeen| {
             if self.under_attack_history.len() >= HISTORY_KEPT {
                 self.under_attack_history.pop_front();
@@ -1248,34 +1378,53 @@ impl Book {
             }
             record(domain, true, seen);
             let name = escape_markdown(domain, 200);
-            let trigger = match (seen.source, &seen.incident) {
-                (Source::Manual, _) => "switched on by hand".to_string(),
-                (Source::Auto, Some(incident)) => {
-                    format!("switched on by incident {}", escape_markdown(incident, 80))
-                }
-                (Source::Auto, None) => "switched on automatically".to_string(),
-            };
-            outgoing.push(message(
+            let source = seen.source;
+            let incident = seen
+                .incident
+                .as_deref()
+                .map(|incident| escape_markdown(incident, 80));
+            let nodes = nodes_line(&seen.nodes.iter().cloned().collect::<Vec<_>>());
+            outgoing.push(alert(
                 NotificationEvent::UnderAttackOn,
-                domain,
-                format!("Under Attack mode on: {name}"),
-                format!(
-                    "**{name}** challenges every visitor without a clearance, {trigger}, on {}.",
-                    nodes_line(&seen.nodes.iter().cloned().collect::<Vec<_>>())
-                ),
+                Some(domain.clone()),
                 COLOR_WARNING,
+                false,
+                move |l| {
+                    let trigger = match (source, &incident) {
+                        (Source::Manual, _) => l.tr("switched on by hand").to_owned(),
+                        (Source::Auto, Some(incident)) => {
+                            l.trf("switched on by incident {incident}", &[("incident", incident)])
+                        }
+                        (Source::Auto, None) => l.tr("switched on automatically").to_owned(),
+                    };
+                    (
+                        l.trf("Under Attack mode on: {domain}", &[("domain", &name)]),
+                        l.trf(
+                            "**{domain}** challenges every visitor without a clearance, {trigger}, on {nodes}.",
+                            &[("domain", &name), ("trigger", &trigger), ("nodes", &nodes)],
+                        ),
+                    )
+                },
             ));
         }
         for (domain, seen) in &self.under_attack {
             if !now_active.contains_key(domain) {
                 record(domain, false, seen);
                 let name = escape_markdown(domain, 200);
-                outgoing.push(message(
+                outgoing.push(alert(
                     NotificationEvent::UnderAttackOff,
-                    domain,
-                    format!("Under Attack mode off: {name}"),
-                    format!("**{name}** is back to its usual protection on every node."),
+                    Some(domain.clone()),
                     COLOR_RESOLVED,
+                    false,
+                    move |l| {
+                        (
+                            l.trf("Under Attack mode off: {domain}", &[("domain", &name)]),
+                            l.trf(
+                                "**{domain}** is back to its usual protection on every node.",
+                                &[("domain", &name)],
+                            ),
+                        )
+                    },
                 ));
             }
         }
@@ -1347,57 +1496,71 @@ impl Book {
 
         let mut outgoing = Vec::new();
         for (domain, (nodes, error)) in failed {
+            let name = escape_markdown(&domain, 200);
+            let error = escape_markdown(&error, 1000);
+            let nodes = nodes_line(&nodes);
             outgoing.push(Outgoing {
                 event: NotificationEvent::CertRenewalFailed,
-                domain: Some(domain.clone()),
-                message: Message {
-                    title: format!(
-                        "Certificate renewal failed for {}",
-                        escape_markdown(&domain, 200)
-                    ),
-                    description: escape_markdown(&error, 1000),
-                    color: COLOR_WARNING,
-                    mention: true,
-                    ..Message::default()
-                }
-                .field("Nodes", nodes_line(&nodes), false),
+                domain: Some(domain),
+                message: Box::new(move |l| {
+                    Message {
+                        title: l.trf(
+                            "Certificate renewal failed for {domain}",
+                            &[("domain", &name)],
+                        ),
+                        description: error.clone(),
+                        color: COLOR_WARNING,
+                        mention: true,
+                        ..Message::default()
+                    }
+                    .field(l.tr("Nodes"), nodes.clone(), false)
+                }),
             });
         }
         for (domain, (nodes, expires_at)) in expiring {
-            let title = if expires_at <= now_signed {
-                format!("Certificate expired for {}", escape_markdown(&domain, 200))
-            } else {
-                format!(
-                    "Certificate expires soon for {}",
-                    escape_markdown(&domain, 200)
-                )
-            };
+            let name = escape_markdown(&domain, 200);
+            let expired = expires_at <= now_signed;
+            let nodes = nodes_line(&nodes);
             outgoing.push(Outgoing {
                 event: NotificationEvent::CertExpiring,
                 domain: Some(domain),
-                message: Message {
-                    title,
-                    description: format!("Expires <t:{expires_at}:R>."),
-                    color: COLOR_ALERT,
-                    mention: true,
-                    ..Message::default()
-                }
-                .field("Nodes", nodes_line(&nodes), false),
+                message: Box::new(move |l| {
+                    let title = if expired {
+                        l.trf("Certificate expired for {domain}", &[("domain", &name)])
+                    } else {
+                        l.trf(
+                            "Certificate expires soon for {domain}",
+                            &[("domain", &name)],
+                        )
+                    };
+                    Message {
+                        title,
+                        description: l.trf("Expires <t:{at}:R>.", &[("at", &expires_at)]),
+                        color: COLOR_ALERT,
+                        mention: true,
+                        ..Message::default()
+                    }
+                    .field(l.tr("Nodes"), nodes.clone(), false)
+                }),
             });
         }
         outgoing
     }
 }
 
-fn edit_all<'a>(
+fn edit_all(
     discord: &Discord,
+    notifications: &NotificationsConfig,
     messages: &[(String, MessageSlot)],
-    find: &impl Fn(&str) -> Option<&'a DiscordWebhookConfig>,
-    message: &Message,
+    message: &dyn Fn(&Locale) -> Message,
 ) {
     for (name, slot) in messages {
-        if let Some(hook) = find(name) {
-            discord.edit(hook, slot, message);
+        if let Some(hook) = notifications.discord.iter().find(|hook| hook.name == *name) {
+            discord.edit(
+                hook,
+                slot,
+                &message(notifications.locale_of(hook.language.as_deref())),
+            );
         }
     }
 }
@@ -1781,7 +1944,11 @@ mod tests {
         );
         let fired = book.node_alerts(&config, &reports, std::slice::from_ref(&status), 1300);
         assert_eq!(fired.len(), 1);
-        assert!(fired[0].message.title.contains("out of sync"));
+        assert!(
+            (fired[0].message)(crate::i18n::source())
+                .title
+                .contains("out of sync")
+        );
 
         let synced = NodeStatus {
             in_sync: true,
@@ -1818,7 +1985,7 @@ mod tests {
         };
         let events = |out: Vec<Outgoing>| -> Vec<(NotificationEvent, String)> {
             out.into_iter()
-                .map(|out| (out.event, out.message.title))
+                .map(|out| (out.event, (out.message)(crate::i18n::source()).title))
                 .collect()
         };
 
@@ -1880,7 +2047,10 @@ mod tests {
                 NotificationEvent::CertExpiring
             ]
         );
-        assert_eq!(fired[0].message.fields[0].1, "edge\\-1, edge\\-2");
+        assert_eq!(
+            (fired[0].message)(crate::i18n::source()).fields[0].1,
+            "edge\\-1, edge\\-2"
+        );
         assert!(book.certificate_alerts(&reports, 1060).is_empty());
 
         let healthy = [with("edge-1", status(1000 + 60 * 86_400, None))];
@@ -1896,11 +2066,29 @@ mod tests {
         let fired = book.certificate_alerts(&[custom], 1100);
         assert_eq!(fired.len(), 1);
         assert!(
-            fired[0]
-                .message
+            (fired[0].message)(crate::i18n::source())
                 .title
                 .starts_with("Certificate expired for own")
         );
+    }
+
+    #[test]
+    fn alerts_are_written_in_each_language() {
+        let view = ClusterIncident::empty_for_tests(1000, Some(1600));
+        let polish = crate::i18n::locale("pl");
+
+        let summary = view.summary_message(polish);
+        assert_eq!(summary.title, "Podsumowanie: Atak na a\\.example");
+        assert!(
+            summary
+                .description
+                .contains("wykryty przez: **limity żądań**")
+        );
+        assert_eq!(summary.fields[0].0, "Węzły");
+
+        let english = view.summary_message(crate::i18n::source());
+        assert_eq!(english.title, "Summary: Attack on a\\.example");
+        assert!(english.description.contains("caught by **rate limiting**"));
     }
 
     #[test]
@@ -1927,7 +2115,7 @@ mod tests {
             count: 1_234_567,
         }];
 
-        let summary = view.summary_message();
+        let summary = view.summary_message(crate::i18n::source());
         let paths = summary
             .fields
             .iter()

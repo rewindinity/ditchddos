@@ -1,8 +1,12 @@
-const whole = new Intl.NumberFormat("en-US");
-const short = new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 });
+import { numberLocale, t, timeLocale, tn } from "./i18n.js";
+
+const whole = new Intl.NumberFormat(numberLocale);
+const short = new Intl.NumberFormat(numberLocale, { notation: "compact", maximumFractionDigits: 1 });
+const fraction = new Intl.NumberFormat(numberLocale, { maximumFractionDigits: 1 });
 
 export const count = (value) => whole.format(value);
 export const compact = (value) => short.format(value);
+export const decimal = (value) => fraction.format(value);
 
 export function axisNumber(value, top) {
   return top >= 10_000 ? compact(value) : whole.format(value);
@@ -10,14 +14,14 @@ export function axisNumber(value, top) {
 
 export function rate(value) {
   if (value >= 100) return whole.format(Math.round(value));
-  return value.toLocaleString("en-US", { maximumFractionDigits: 1 });
+  return fraction.format(value);
 }
 
 export function percent(part, total) {
   if (!total) return "0%";
   const share = (part / total) * 100;
-  if (share > 0 && share < 0.1) return "under 0.1%";
-  return `${share.toLocaleString("en-US", { maximumFractionDigits: 1 })}%`;
+  if (share > 0 && share < 0.1) return t("under 0.1%");
+  return `${fraction.format(share)}%`;
 }
 
 export function bytes(value) {
@@ -29,11 +33,11 @@ export function bytes(value) {
     unit += 1;
   }
   const digits = unit === 0 || size >= 100 ? 0 : 1;
-  return `${size.toFixed(digits)} ${units[unit]}`;
+  return `${size.toLocaleString(numberLocale, { minimumFractionDigits: digits, maximumFractionDigits: digits })} ${units[unit]}`;
 }
 
 export function duration(seconds) {
-  if (seconds === null || seconds === undefined) return "permanent";
+  if (seconds === null || seconds === undefined) return t("permanent");
   if (seconds < 60) return `${seconds}s`;
   if (seconds < 3600) return `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
   if (seconds < 86_400) return `${Math.floor(seconds / 3600)}h ${Math.floor((seconds % 3600) / 60)}m`;
@@ -41,22 +45,46 @@ export function duration(seconds) {
 }
 
 export function clock(unixSeconds) {
-  return new Date(unixSeconds * 1000).toLocaleTimeString("en-GB");
+  return new Date(unixSeconds * 1000).toLocaleTimeString(timeLocale);
 }
 
 export function dateTime(unixSeconds) {
   const date = new Date(unixSeconds * 1000);
-  const day = date.toLocaleDateString("en-GB", { day: "2-digit", month: "short" });
-  return `${day} ${date.toLocaleTimeString("en-GB")}`;
+  const day = date.toLocaleDateString(timeLocale, { day: "2-digit", month: "short" });
+  return `${day} ${date.toLocaleTimeString(timeLocale)}`;
 }
 
 export function ago(unixSeconds) {
-  if (!unixSeconds) return "never";
+  if (!unixSeconds) return t("never");
   const seconds = Math.max(0, Math.round(Date.now() / 1000 - unixSeconds));
-  return seconds < 2 ? "just now" : `${duration(seconds)} ago`;
+  return seconds < 2 ? t("just now") : t("{duration} ago", { duration: duration(seconds) });
 }
 
+// The range as a label of its own, such as a chart's.
 export function rangeName(hours) {
-  if (hours % 24 === 0 && hours > 24) return `${hours / 24} days`;
-  return hours === 1 ? "hour" : `${hours} hours`;
+  if (hours % 24 === 0 && hours > 24) return tn(hours / 24, "last day", "last {n} days");
+  return tn(hours, "last hour", "last {n} hours");
 }
+
+// The range inside a sentence: "No requests {range}."
+export function inRange(hours) {
+  if (hours % 24 === 0 && hours > 24) return tn(hours / 24, "in the last day", "in the last {n} days");
+  return tn(hours, "in the last hour", "in the last {n} hours");
+}
+
+// The detector names layers in English.
+const LAYERS = {
+  bans: t("bans"),
+  "rate limiting": t("rate limiting"),
+  "GeoIP rules": t("GeoIP rules"),
+  "network lists": t("network lists"),
+  "anti-bot": t("anti-bot"),
+  "path rules": t("path rules"),
+  challenges: t("challenges"),
+  "Under Attack": t("Under Attack"),
+  "protocol checks": t("protocol checks"),
+  "WAF rules": t("WAF rules"),
+  "none: requests reached the backend": t("none: requests reached the backend"),
+};
+
+export const layerName = (layer) => LAYERS[layer] ?? layer;

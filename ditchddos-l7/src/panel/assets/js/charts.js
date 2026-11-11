@@ -1,5 +1,6 @@
 import { clear, el, svg } from "./dom.js";
 import { axisNumber, clock, count, dateTime, percent, rate } from "./format.js";
+import { t } from "./i18n.js";
 
 export const ACTION_COLORS = {
   pass: "#27A0C4",
@@ -170,7 +171,7 @@ export function drawLines(container, { times, series, unit, long = false, second
     viewBox: `0 0 ${width} ${CHART_HEIGHT}`,
     tabindex: "0",
     role: "img",
-    "aria-label": `${series.map((line) => line.name).join(" and ")}, ${unit}. Use the arrow keys to read values.`,
+    "aria-label": t("{series}, {unit}. Use the arrow keys to read values.", { series: series.map((line) => line.name).join(", "), unit }),
   });
 
   for (const tick of [0, 0.5, 1]) {
@@ -292,14 +293,14 @@ export function seriesTable(times, series, unit) {
     .reverse();
   return el(
     "details.chart-table",
-    el("summary", "Show as a table"),
+    el("summary", t("Show as a table")),
     el(
       "div.table-frame",
       el(
         "table.table",
         el(
           "thead",
-          el("tr", el("th", "Time"), series.map((line) => el("th", `${line.name} (${unit})`))),
+          el("tr", el("th", t("Time")), series.map((line) => el("th", `${line.name} (${unit})`))),
         ),
         el(
           "tbody",
@@ -336,14 +337,14 @@ export function sparkline(values, color, label) {
 
 // Top lists as labelled bars: the stopped share of each entry drawn in its own color.
 export function bars(entries, { label = (entry) => entry.key, mono = false } = {}) {
-  if (entries.length === 0) return el("p.hint", "Nothing recorded in this range.");
+  if (entries.length === 0) return el("p.hint", t("Nothing recorded in this range."));
   const top = Math.max(...entries.map((entry) => entry.count), 1);
   const showsBoth = entries.some((entry) => entry.stopped > 0) && entries.some((entry) => entry.stopped < entry.count);
   return el(
     "div",
     showsBoth && legend([
-      { name: "Stopped", color: ACTION_COLORS.fulldrop },
-      { name: "Passed", color: ACTION_COLORS.pass },
+      { name: t("Stopped"), color: ACTION_COLORS.fulldrop },
+      { name: t("Passed"), color: ACTION_COLORS.pass },
     ]),
     el(
     "ol.bars",
@@ -357,9 +358,9 @@ export function bars(entries, { label = (entry) => entry.key, mono = false } = {
       passedBar.style.background = ACTION_COLORS.pass;
       return el(
         "li",
-        { title: `${label(entry)}: ${count(entry.count)} requests, ${count(entry.stopped)} stopped` },
+        { title: t("{label}: {requests} requests, {stopped} stopped", { label: label(entry), requests: count(entry.count), stopped: count(entry.stopped) }) },
         el(mono ? "span.bar-label.mono" : "span.bar-label", label(entry)),
-        el("span.bar-value", `${count(entry.count)}, ${percent(entry.stopped, entry.count)} stopped`),
+        el("span.bar-value", t("{requests}, {share} stopped", { requests: count(entry.count), share: percent(entry.stopped, entry.count) })),
         el("span.bar-track", { "aria-hidden": "true" }, entry.stopped > 0 && stoppedBar, passed > 0 && passedBar),
       );
     }),

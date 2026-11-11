@@ -2,25 +2,26 @@ import { api } from "./api.js";
 import { el } from "./dom.js";
 import { dateTime, duration } from "./format.js";
 import { field, formDialog, input, numberInput, select, toast, toggle } from "./ui.js";
+import { t } from "./i18n.js";
 
 const HOUR = 3600;
 const DAY = 24 * HOUR;
 const LENGTHS = [
-  ["3600", "1 hour"],
-  ["86400", "24 hours"],
-  ["604800", "7 days"],
-  ["0", "Permanent"],
-  ["custom", "Custom"],
+  ["3600", t("1 hour")],
+  ["86400", t("24 hours")],
+  ["604800", t("7 days")],
+  ["0", t("Permanent")],
+  ["custom", t("Custom")],
 ];
 const UNITS = [
-  ["60", "minutes"],
-  [String(HOUR), "hours"],
-  [String(DAY), "days"],
+  ["60", t("minutes")],
+  [String(HOUR), t("hours")],
+  [String(DAY), t("days")],
 ];
 const FORCE_HINT = "send `force: true`";
 
 export function scopeName(scope) {
-  if (!scope || scope === "all") return "All nodes";
+  if (!scope || scope === "all") return t("All nodes");
   return scope.join(", ");
 }
 
@@ -32,17 +33,17 @@ export function creatorName(creator, manual) {
     case "cli":
       return "CLI";
     case "rule":
-      return `WAF rule ${creator.rule}`;
+      return t("WAF rule {rule}", { rule: creator.rule });
     case "l7":
       return "WAF";
     default:
-      return "Unknown";
+      return t("Unknown");
   }
 }
 
 export function expiryName(ban) {
-  if (ban.expires_at === null || ban.expires_at === undefined) return "Permanent";
-  return `${dateTime(ban.expires_at)} (${duration(ban.remaining_secs)} left)`;
+  if (ban.expires_at === null || ban.expires_at === undefined) return t("Permanent");
+  return t("{at} ({left} left)", { at: dateTime(ban.expires_at), left: duration(ban.remaining_secs) });
 }
 
 // Returns the seconds chosen, `0` for permanent, or `null` to keep the current expiry.
@@ -50,25 +51,25 @@ function lengthControl(keepOption) {
   const state = { choice: keepOption ? "keep" : "86400", amount: 2, unit: String(HOUR) };
   const amount = numberInput(state.amount, (value) => { state.amount = value; }, {
     min: 1,
-    "aria-label": "Custom length",
+    "aria-label": t("Custom length"),
   });
   const unit = select(state.unit, UNITS, (value) => { state.unit = value; }, {
-    "aria-label": "Unit",
+    "aria-label": t("Unit"),
   });
   const custom = el("div.action-control", { hidden: true }, amount, unit);
-  const options = keepOption ? [["keep", "Keep the current expiry"], ...LENGTHS] : LENGTHS;
+  const options = keepOption ? [["keep", t("Keep the current expiry")], ...LENGTHS] : LENGTHS;
   const choice = select(state.choice, options, (value) => {
     state.choice = value;
     custom.hidden = value !== "custom";
   });
 
   return {
-    nodes: [field(keepOption ? "New length, from now" : "Length", choice), custom],
+    nodes: [field(keepOption ? t("New length, from now") : t("Length"), choice), custom],
     seconds() {
       if (state.choice === "keep") return null;
       if (state.choice !== "custom") return Number(state.choice);
       const seconds = Math.round(state.amount * Number(state.unit));
-      if (!(seconds > 0)) throw new Error("Enter a length above zero.");
+      if (!(seconds > 0)) throw new Error(t("Enter a length above zero."));
       return seconds;
     },
   };
@@ -91,13 +92,13 @@ function scopeControl(scope, nodes) {
   const all = toggle(everywhere, (on) => {
     everywhere = on;
     list.hidden = on;
-  }, "Every node", "Off to pick the nodes that enforce it.");
+  }, t("Every node"), t("Off to pick the nodes that enforce it."));
 
   return {
-    nodes: known.length > 0 ? [el("div.field", el("label", "Where"), all, list)] : [],
+    nodes: known.length > 0 ? [el("div.field", el("label", t("Where")), all, list)] : [],
     value() {
       if (everywhere || known.length === 0) return "all";
-      if (chosen.size === 0) throw new Error("Pick at least one node, or turn on Every node.");
+      if (chosen.size === 0) throw new Error(t("Pick at least one node, or turn on Every node."));
       return [...chosen];
     },
   };
@@ -107,7 +108,7 @@ function friendly(err, forceToggle) {
   if (!err.message.includes(FORCE_HINT)) return err;
   forceToggle.hidden = false;
   const reason = err.message.split(";")[0];
-  return new Error(`${reason}. Turn on "Ban it anyway" to go ahead.`);
+  return new Error(t("{reason}. Turn on \"Ban it anyway\" to go ahead.", { reason }));
 }
 
 export function addBanDialog({ target = "", nodes = [], onDone }) {
@@ -117,25 +118,25 @@ export function addBanDialog({ target = "", nodes = [], onDone }) {
   const force = el(
     "div",
     { hidden: true },
-    toggle(false, (on) => { draft.force = on; }, "Ban it anyway", "It covers an address this node relies on."),
+    toggle(false, (on) => { draft.force = on; }, t("Ban it anyway"), t("It covers an address this node relies on.")),
   );
 
   formDialog({
-    title: "Add a ban",
-    intro: "Addresses are dropped at L3 where XDP is attached, and at L7 everywhere.",
+    title: t("Add a ban"),
+    intro: t("Addresses are dropped at L3 where XDP is attached, and at L7 everywhere."),
     fields: [
-      field("IP address or subnet", input(target, (value) => { draft.target = value; }, {
+      field(t("IP address or subnet"), input(target, (value) => { draft.target = value; }, {
         class: "input mono",
         required: true,
-        placeholder: "192.0.2.1 or 198.51.100.0/24",
+        placeholder: t("192.0.2.1 or 198.51.100.0/24"),
         spellcheck: "false",
       })),
       ...length.nodes,
-      field("Note", input("", (value) => { draft.note = value; }, { maxlength: 512 }), "Shown in the bans table."),
+      field(t("Note"), input("", (value) => { draft.note = value; }, { maxlength: 512 }), t("Shown in the bans table.")),
       ...scope.nodes,
       force,
     ],
-    submit: "Add ban",
+    submit: t("Add ban"),
     onSubmit: async () => {
       const ban = {
         target: draft.target.trim(),
@@ -149,7 +150,7 @@ export function addBanDialog({ target = "", nodes = [], onDone }) {
       } catch (err) {
         throw friendly(err, force);
       }
-      toast(`Banned ${ban.target}`);
+      toast(t("Banned {target}", { target: ban.target }));
       await onDone?.();
     },
   });
@@ -161,20 +162,20 @@ export function editBanDialog({ ban, nodes = [], onDone }) {
   const scope = scopeControl(ban.scope, nodes);
 
   formDialog({
-    title: `Change the ban of ${ban.target}`,
-    intro: `It now ends: ${expiryName(ban)}.`,
+    title: t("Change the ban of {target}", { target: ban.target }),
+    intro: t("It now ends: {ban}.", { ban: expiryName(ban) }),
     fields: [
       ...length.nodes,
-      field("Note", input(draft.note, (value) => { draft.note = value; }, { maxlength: 512 })),
+      field(t("Note"), input(draft.note, (value) => { draft.note = value; }, { maxlength: 512 })),
       ...scope.nodes,
     ],
-    submit: "Save",
+    submit: t("Save"),
     onSubmit: async () => {
       const change = { note: draft.note, scope: scope.value() };
       const seconds = length.seconds();
       if (seconds !== null) change.duration_secs = seconds;
       await api.changeBan(ban.target, change);
-      toast(`Changed the ban of ${ban.target}`);
+      toast(t("Changed the ban of {target}", { target: ban.target }));
       await onDone?.();
     },
   });

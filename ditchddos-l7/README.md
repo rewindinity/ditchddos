@@ -162,11 +162,12 @@ has a default, so a file needs only what differs; the panel edits all of it. A n
 | `telemetry`        | `mode` (`off`, `overall`, `full`), `postgres_url`, retention.                                                              |
 | `metrics`          | `enabled` (on), `bind` (`127.0.0.1:9100`), `bearer_token`, `tls`.                                                          |
 | `logging`          | `format`: `text` or `json`.                                                                                                |
-| `notifications`    | `discord`, `ntfy` and `email` channels (kept on the panel node) and the attack detection thresholds every WAF node uses.   |
+| `notifications`    | `discord`, `ntfy` and `email` channels and their `language` (kept on the panel node), and the attack detection thresholds every WAF node uses. |
 | `feeds`            | Lists that update themselves into `ipsets/`, and the country sets, below.                                                  |
 | `under_attack`     | How Under Attack mode challenges and tightens, and when it turns on by itself, below.                                     |
 | `cache`            | This node's `disk` tier for large cached objects, below. Never pushed by a panel.                                         |
 | `ja4_tool_fingerprints` | JA4 fingerprints of tools, added to the built-in list for every domain.                                               |
+| `page_language`    | Of challenge and error pages: `auto` (default) follows the visitor's `Accept-Language`, or a language code, below.         |
 | `global_cache_max_bytes` | Memory for the response cache across domains (1 GiB).                                                                |
 | `domains`          | One entry per protected domain or `*.wildcard`, below.                                                                     |
 
@@ -195,7 +196,8 @@ Each notification channel names its `events` and, optionally, the `domains` it i
   `password`, `from` and `to`. `none` signs in only to a relay on this host.
 
 Discord messages of an attack are edited in place while it lasts; ntfy and email get its start and
-its summary. Secrets are write-only in the panel and redacted in exports.
+its summary. Secrets are write-only in the panel and redacted in exports. Messages are written in
+`notifications.language` (`en`), or in the `language` a channel names.
 `trusted_proxies` lists CIDRs or sets in `ipsets/proxies/`; only those may name the client, through
 `client_ip_header` (`x-forwarded-for`, `forwarded` or `none`) or `proxy_protocol` (`off`, `v1`, `v2`,
 `any`, or per listener as `{ "http": …, "https": … }`).
@@ -215,7 +217,7 @@ Each entry of `domains`:
 | `limits`       | Request body (2 MiB), backend timeouts, WebSocket limits, streams per connection.                                          |
 | `optimization` | Gzip (on, from 1 KiB) and the cache: ordered `cache.rules`, or the legacy extension list (on, 1 h), below.                |
 | `waf`          | IP lists, malicious, ASN and GeoIP set rules, anti-bot and JA4 actions with `custom_user_agents` and `unverified_crawler_action`, path filter with `lfi`, `sqli` and `xss`, rate limits (100 requests in 10 s, then a challenge; 300, then a one-hour ban), per-path rate limits, `under_attack` overrides, and `paused`, which forwards everything without rules, challenges or Under Attack mode (bans still apply). |
-| `challenge`    | `active_type` (`js_pow`, `total_basic`, `math`, `color`, `balloons`, `turnstile`), tiers, clearance lifetime (30 min), proof-of-work difficulty. |
+| `challenge`    | `active_type` (`js_pow`, `total_basic`, `math`, `color`, `balloons`, `turnstile`), tiers, clearance lifetime (30 min), proof-of-work difficulty, and `page_language`, which overrides the global one for this domain's challenge and error pages. |
 | `uptime_monitor` | Lets uptime monitors through without challenges, verified by IP, user agent or both.                                     |
 | `error_pages`  | `empty_body`, `default_template` or `custom_html` with templates in `templates/errors/`.                                  |
 | `cors`, `headers` | CORS answered at the edge, and request and response header rules with a security preset.                               |
@@ -434,7 +436,19 @@ restore points to `state/backups/` (`0600`, secrets kept). The routes are `GET /
 and `POST /api/backup/points/{name}/preview|apply`.
 
 `panel.appearance` is `{ "theme": "dark" | "light", "accent": "orange" | "red" | "blue" | "green" |
-"purple" | "yellow" }`, which the panel also keeps in the browser so it applies before the first paint.
+"purple" | "yellow", "language": "en" | "pl" }`, which the panel also keeps in the browser so it applies
+before the first paint. Without `language` each browser gets the first of its languages there is a
+translation for.
+
+### Languages
+
+The panel, the setup, alerts and the challenge and error pages come in English and Polish. Each
+language is one file in `locales/`, `{ "language", "name", "panel", "server" }`, whose sections map
+the English text to its translation; a count takes one form per plural category of the language
+(`one`, `few`, `many`, `other` in Polish). To add one, copy `locales/pl.json`, translate the values,
+and list the file in `LOCALE_FILES` in `src/i18n.rs`: `cargo test i18n` names every string the file
+misses or no longer needs, and every placeholder it changes. Custom error pages fill `{{reason}}` and
+`{{description}}` in the page's language too.
 
 Other routes the panel's views use: `GET /api/analytics?hours=&domain=` (series, per-domain totals and
 top lists from the request logs), `GET /api/traffic/domains` (the live window of every domain),
@@ -466,6 +480,11 @@ unknown versions. The L3 README explains both.
 ```
 
 ## Upgrade notes
+
+To the localized release: update every node together. A pushed configuration now carries
+`notifications.language`, which older nodes refuse as an unknown field. The other new keys,
+`page_language`, `challenge.page_language`, a channel's `language` and `panel.appearance.language`,
+all have defaults.
 
 From Stage 7 to the panel overhaul:
 

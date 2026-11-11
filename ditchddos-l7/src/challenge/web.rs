@@ -1,5 +1,6 @@
 use super::NO_STORE;
 use super::clearance::cookie_value;
+use crate::i18n::{Locale, PerLocale};
 use crate::server::handler::{
     ReqBody, RespBody, empty_response_body, full_response_body, plain_status_response,
 };
@@ -7,14 +8,15 @@ use crate::server::metadata::RequestContext;
 use crate::waf::without_body_for_head;
 use bytes::Bytes;
 use http::header::{
-    ALLOW, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, HeaderMap, HeaderValue, LOCATION,
-    SET_COOKIE,
+    ACCEPT_LANGUAGE, ALLOW, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, HeaderMap,
+    HeaderValue, LOCATION, SET_COOKIE,
 };
 use http::uri::PathAndQuery;
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Limited};
 use percent_encoding::percent_decode_str;
 use std::borrow::Cow;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 /// Lets a page's own scripts tell a challenge from any other 403 and reload to solve it.
@@ -202,16 +204,48 @@ pub(super) async fn read_post_form(
     })
 }
 
+/// The domain's page language, else the global one; `auto` follows `Accept-Language`.
+pub(crate) fn page_locale(ctx: &RequestContext, headers: &HeaderMap) -> &'static Locale {
+    let chosen = ctx
+        .domain()
+        .and_then(|domain| domain.challenge.page_language.as_deref())
+        .unwrap_or(&ctx.config().page_language);
+    let accept = headers
+        .get(ACCEPT_LANGUAGE)
+        .and_then(|value| value.to_str().ok());
+    crate::i18n::page_locale(chosen, accept)
+}
+
+/// A translation, ready to go between HTML tags; never into an attribute.
+pub(super) fn html(l: &Locale, english: &str) -> String {
+    l.tr(english)
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+pub(super) fn noscript(l: &Locale) -> String {
+    format!(
+        "<noscript><p>{}</p></noscript>",
+        html(l, "Please enable JavaScript to continue.")
+    )
+}
+
+static NOTICES: LazyLock<PerLocale<String>> = LazyLock::new(|| {
+    PerLocale::new(|l| {
+        format!(
+            r#"<p class="notice">{}</p>"#,
+            html(l, "This site is under heightened protection right now.")
+        )
+    })
+});
+
 /// The line a challenge page shows while the domain is under attack.
-pub(super) fn notice(ctx: &RequestContext) -> &'static str {
+pub(super) fn notice(ctx: &RequestContext, l: &Locale) -> &'static str {
     let under_attack = ctx
         .domain()
         .is_some_and(|domain| domain.waf.active_under_attack.is_some());
-    if under_attack {
-        r#"<p class="notice">This site is under heightened protection right now.</p>"#
-    } else {
-        ""
-    }
+    if under_attack { NOTICES.get(l) } else { "" }
 }
 
 #[cfg(test)]

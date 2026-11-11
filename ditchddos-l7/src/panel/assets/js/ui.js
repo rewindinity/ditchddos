@@ -1,4 +1,5 @@
 import { clear, el, icon } from "./dom.js";
+import { LANGUAGES, t } from "./i18n.js";
 
 const MAX_TOASTS = 3;
 let toastRegion = null;
@@ -53,7 +54,7 @@ export function confirmDialog({ title, body, action, danger = true }) {
       el("p", body),
       el(
         "div.dialog-actions",
-        el("button.button.button-plain", { type: "button", onclick: () => finish(false) }, "Keep it"),
+        el("button.button.button-plain", { type: "button", onclick: () => finish(false) }, t("Keep it")),
         el(
           `button.button.${danger ? "button-danger" : "button-primary"}`,
           { type: "button", onclick: () => finish(true) },
@@ -99,7 +100,7 @@ export function formDialog({ title, intro, fields, submit, onSubmit }) {
             dialog.remove();
           },
         },
-        "Cancel",
+        t("Cancel"),
       ),
       el("button.button.button-primary", { type: "submit" }, submit),
     ),
@@ -244,7 +245,7 @@ export function header(title, intro, ...tools) {
 export function table(columns, rows, { rowKey } = {}) {
   return el(
     "div.table-frame",
-    { tabindex: "0", role: "region", "aria-label": "Scrollable table" },
+    { tabindex: "0", role: "region", "aria-label": t("Scrollable table") },
     el(
       "table.table",
       el("thead", el("tr", columns.map((column) => el("th", { scope: "col" }, column.title)))),
@@ -271,9 +272,9 @@ export function editor(onSave) {
   const bar = el(
     "div.save-bar",
     { hidden: true },
-    el("span", "Unsaved changes"),
-    button("Discard", () => onDiscard?.(), { kind: "plain" }),
-    button("Save changes", async () => {
+    el("span", t("Unsaved changes")),
+    button(t("Discard"), () => onDiscard?.(), { kind: "plain" }),
+    button(t("Save changes"), async () => {
       await onSave();
       setDirty(false);
     }, { kind: "primary" }),
@@ -303,29 +304,29 @@ export function actionOf(rule) {
 }
 
 const ACTIONS = [
-  ["pass", "Allow"],
-  ["challenge", "Challenge"],
-  ["drop", "Block"],
-  ["full-drop", "Block and ban"],
+  ["pass", t("Allow")],
+  ["challenge", t("Challenge")],
+  ["drop", t("Block")],
+  ["full-drop", t("Block and ban")],
 ];
 
 export const actionName = (value) =>
   ACTIONS.find(([action]) => action === value)?.[1] ?? value;
 
 export const CHALLENGE_TYPES = [
-  ["js_pow", "Invisible proof of work"],
-  ["total_basic", "I'm not a robot"],
-  ["math", "Math problem"],
-  ["color", "Pick a color"],
-  ["balloons", "Pop the balloons"],
-  ["turnstile", "Cloudflare Turnstile"],
+  ["js_pow", t("Invisible proof of work")],
+  ["total_basic", t("I'm not a robot")],
+  ["math", t("Math problem")],
+  ["color", t("Pick a color")],
+  ["balloons", t("Pop the balloons")],
+  ["turnstile", t("Cloudflare Turnstile")],
 ];
 
 // A rule's challenge type, where "" means the domain's own.
 export function challengeSelect(value, onChange, label) {
-  return select(value ?? "", [["", "Domain's challenge"], ...CHALLENGE_TYPES], onChange, {
-    "aria-label": `${label}: challenge type`,
-    title: "The challenge this rule serves. A cookie for an easier one does not pass it.",
+  return select(value ?? "", [["", t("Domain's challenge")], ...CHALLENGE_TYPES], onChange, {
+    "aria-label": t("{label}: challenge type", { label }),
+    title: t("The challenge this rule serves. A cookie for an easier one does not pass it."),
   });
 }
 
@@ -337,8 +338,8 @@ export function actionControl(rule, onChange, label, { defaultBanSecs, actions =
     min: 0,
     placeholder: defaultBanSecs ? String(defaultBanSecs) : "",
     value: current.ban_secs ?? "",
-    title: "Ban length in seconds. Leave empty for the domain default.",
-    "aria-label": `${label}: ban length in seconds`,
+    title: t("Ban length in seconds. Leave empty for the domain default."),
+    "aria-label": t("{label}: ban length in seconds", { label }),
     hidden: current.action !== "full-drop",
     oninput: emit,
   });
@@ -407,7 +408,7 @@ export function skeleton(lines = 3) {
   return el("div.skeleton", { "aria-hidden": "true" }, Array.from({ length: lines }, () => el("span")));
 }
 
-export function searchInput(value, onInput, placeholder = "Search") {
+export function searchInput(value, onInput, placeholder = t("Search")) {
   return el(
     "label.search",
     icon("bx-search"),
@@ -451,10 +452,10 @@ export function downloadJson(fileName, value) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-export function copyButton(text, label = "Copy") {
+export function copyButton(text, label = t("Copy")) {
   return button(label, async () => {
     await navigator.clipboard.writeText(text);
-    toast("Copied");
+    toast(t("Copied"));
   }, { name: "bx-copy" });
 }
 
@@ -481,13 +482,13 @@ export function typeToConfirm({ title, body, name, action }) {
         },
         el("h2", title),
         el("p", body),
-        field(`Type ${name} to confirm`, input("", (value) => {
+        field(t("Type {name} to confirm", { name }), input("", (value) => {
           typed = value.trim();
           go.disabled = typed !== name;
         }, { autocomplete: "off", spellcheck: "false" })),
         el(
           "div.dialog-actions",
-          el("button.button.button-plain", { type: "button", onclick: () => finish(false) }, "Keep it"),
+          el("button.button.button-plain", { type: "button", onclick: () => finish(false) }, t("Keep it")),
           go,
         ),
       ),
@@ -500,12 +501,12 @@ export function typeToConfirm({ title, body, name, action }) {
 const CAPTCHAS = CHALLENGE_TYPES.filter(([value]) => value !== "js_pow");
 
 export const VERDICTS = [
-  ["pass", "Allow"],
-  ["challenge", "Challenge"],
-  ["js", "JS challenge"],
-  ["captcha", "Captcha"],
-  ["drop", "Block"],
-  ["full-drop", "Block + ban"],
+  ["pass", t("Allow")],
+  ["challenge", t("Challenge")],
+  ["js", t("JS challenge")],
+  ["captcha", t("Captcha")],
+  ["drop", t("Block")],
+  ["full-drop", t("Block + ban")],
 ];
 
 function verdictOf(rule) {
@@ -526,10 +527,10 @@ export function verdictControl(rule, onChange, label, { defaultBanSecs, allow = 
   const seconds = el("input.input.input-number", {
     type: "number",
     min: 0,
-    placeholder: defaultBanSecs ? `${defaultBanSecs}s` : "seconds",
+    placeholder: defaultBanSecs ? `${defaultBanSecs}s` : t("seconds"),
     value: banSecs ?? "",
-    title: "Ban length in seconds. Leave empty for the domain default.",
-    "aria-label": `${label}: ban length in seconds`,
+    title: t("Ban length in seconds. Leave empty for the domain default."),
+    "aria-label": t("{label}: ban length in seconds", { label }),
     oninput: (event) => {
       banSecs = event.target.value === "" ? null : Number(event.target.value);
       emit();
@@ -538,7 +539,7 @@ export function verdictControl(rule, onChange, label, { defaultBanSecs, allow = 
   const kind = select(captcha, CAPTCHAS, (value) => {
     captcha = value;
     emit();
-  }, { "aria-label": `${label}: captcha kind` });
+  }, { "aria-label": t("{label}: captcha kind", { label }) });
   const extra = el("div.verdict-extra");
   const group = el("div.verdicts", { role: "radiogroup", "aria-label": label });
 
@@ -592,9 +593,15 @@ export function infoDialog(title, ...content) {
     { oncancel: () => dialog.remove() },
     el("h2", title),
     content,
-    el("div.dialog-actions", el("button.button", { type: "button", onclick: close }, "Close")),
+    el("div.dialog-actions", el("button.button", { type: "button", onclick: close }, t("Close"))),
   );
   document.body.append(dialog);
   dialog.showModal();
   return dialog;
 }
+
+// For challenge and error pages: "auto" follows the visitor's Accept-Language.
+export const pageLanguageOptions = () => [
+  ["auto", t("The visitor's browser language")],
+  ...LANGUAGES.map(({ code, name }) => [code, name]),
+];
