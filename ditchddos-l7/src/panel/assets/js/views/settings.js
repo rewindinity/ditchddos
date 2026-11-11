@@ -338,6 +338,47 @@ function cacheSection(settings, reload) {
   );
 }
 
+function threatsSection(settings, reload) {
+  const draft = {
+    report_enabled: settings.report_enabled,
+    report_threshold: settings.report_threshold,
+    report_cooldown_secs: settings.report_cooldown_secs,
+  };
+  const keys = {};
+  const keyField = (label, name, isSet) => field(label, input("", (value) => { keys[name] = value.trim(); }, {
+    type: "password",
+    autocomplete: "off",
+    class: "input mono",
+    placeholder: isSet ? "Saved. Leave empty to keep it." : "API key",
+  }));
+  const removeKey = (label, name, isSet) => isSet && button(`Remove the ${label} key`, async () => {
+    await api.saveThreatSettings({ ...draft, report_enabled: false, [name]: "" });
+    toast(`${label} key removed`);
+    await reload();
+  }, { kind: "quiet" });
+  return section(
+    "Threat reporting",
+    "Reports addresses the threat database caught to AbuseIPDB and SniffCat. Keys apply to every node, and each node reports what it banned.",
+    toggle(draft.report_enabled, (value) => { draft.report_enabled = value; }, "Report offending addresses"),
+    el(
+      "div.field-grid",
+      field("Violations before a report", numberInput(draft.report_threshold, (value) => { draft.report_threshold = value; }, { min: 1 }), "Counted per address, from WAF blocks, rate limits and floods."),
+      field("Hours between reports of one address", numberInput(draft.report_cooldown_secs / 3600, (value) => { draft.report_cooldown_secs = Math.round(value * 3600); }, { min: 0.5, step: 0.5 }), "Both services refuse a repeat within 20 minutes."),
+      keyField("AbuseIPDB API key", "abuseipdb_api_key", settings.abuseipdb_key_set),
+      keyField("SniffCat API key", "sniffcat_api_key", settings.sniffcat_key_set),
+    ),
+    removeKey("AbuseIPDB", "abuseipdb_api_key", settings.abuseipdb_key_set),
+    removeKey("SniffCat", "sniffcat_api_key", settings.sniffcat_key_set),
+    saveButton("Save threat reporting", async () => {
+      const body = { ...draft };
+      for (const [name, value] of Object.entries(keys)) if (value) body[name] = value;
+      await api.saveThreatSettings(body);
+      toast("Threat reporting saved");
+      await reload();
+    }),
+  );
+}
+
 function observabilitySection(settings, reload) {
   const draft = { ...settings.observability, metrics_tls: settings.observability.metrics_tls ? { ...settings.observability.metrics_tls } : null };
   delete draft.metrics_token_set;
@@ -392,6 +433,7 @@ export async function render(root) {
         : "",
       appearanceSection(),
       telemetrySection(shared.telemetry),
+      threatsSection(shared.threats, reload),
       clusterSection(settings, reload),
       listenersSection(settings, reload),
       panelSection(settings, reload),

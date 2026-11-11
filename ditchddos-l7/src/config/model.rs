@@ -76,6 +76,7 @@ pub struct DitchConfig {
     pub notifications: super::NotificationsConfig,
     pub feeds: super::FeedsConfig,
     pub under_attack: super::UnderAttackConfig,
+    pub threats: super::ThreatsConfig,
     /// Added to the built-in JA4 list for every domain, so new tool versions need no release.
     pub ja4_tool_fingerprints: Vec<String>,
     pub domains: Vec<DomainConfig>,
@@ -171,6 +172,7 @@ impl Default for DitchConfig {
             notifications: super::NotificationsConfig::default(),
             feeds: super::FeedsConfig::default(),
             under_attack: super::UnderAttackConfig::default(),
+            threats: super::ThreatsConfig::default(),
             ja4_tool_fingerprints: Vec::new(),
             domains: Vec::new(),
         }

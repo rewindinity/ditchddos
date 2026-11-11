@@ -47,8 +47,8 @@ function listsSection(waf, touch) {
     "One IP or subnet per line. An allowed address skips every rule on this page; a blocked one is refused before any of them.",
     el(
       "div.field-grid",
-      field("Always allow", linesInput(waf.ip_whitelist, set("ip_whitelist"), { class: "input mono", rows: 6, placeholder: "203.0.113.10\n198.51.100.0/24" })),
-      field("Always block", linesInput(waf.ip_blacklist, set("ip_blacklist"), { class: "input mono", rows: 6 })),
+      field("Always allow", linesInput(waf.ip_whitelist, set("ip_whitelist"), { class: "input mono", rows: 6, placeholder: "203.0.113.10\n198.51.100.0/24\nset:office-vpn" }), "An address, a prefix, or set:NAME for one of your IP sets."),
+      field("Always block", linesInput(waf.ip_blacklist, set("ip_blacklist"), { class: "input mono", rows: 6, placeholder: "set:known-bad" }), "The same forms as Always allow."),
     ),
   );
 }

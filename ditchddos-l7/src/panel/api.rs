@@ -415,7 +415,7 @@ fn listed(list: &[String], name: &str) -> bool {
     })
 }
 
-fn set_xdp(list: &mut Vec<String>, name: &str, enabled: bool) {
+pub(super) fn set_xdp(list: &mut Vec<String>, name: &str, enabled: bool) {
     list.retain(|entry| !listed(std::slice::from_ref(entry), name));
     if enabled {
         list.push(name.to_owned());
@@ -858,6 +858,19 @@ impl Panel {
             (&Method::GET, ["asns", "lookup"]) => reply(self.asn_lookup(req.uri()).await),
             (&Method::POST, ["asns", name, "apply-held"]) => reply(self.apply_held_asn(name).await),
             (&Method::GET, ["asns", name, "history"]) => reply(self.asn_history(name)),
+            (&Method::GET, ["threats"]) => reply(Ok::<_, Refusal>(self.threats(req.uri()))),
+            (&Method::POST, ["threats", "promote"]) => match json_body(req).await {
+                Ok(selection) => reply(self.promote_threats(selection).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::POST, ["threats", "forget"]) => match json_body(req).await {
+                Ok(selection) => reply(self.forget_threats(&selection)),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::PUT, ["settings", "threats"]) => match json_body(req).await {
+                Ok(update) => reply(self.update_threat_settings(update).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
             (&Method::GET, ["ipsets"]) => reply(Ok(self.ip_sets())),
             (&Method::PUT, ["ipsets", category, file]) => {
                 reply(self.upload_ip_set(category, file, req).await)
@@ -1501,6 +1514,7 @@ impl Panel {
             },
             "trusted_proxies": !config.listeners.trusted_proxies.is_empty(),
             "ja4_tool_fingerprints": config.ja4_tool_fingerprints,
+            "threats": super::threats::settings_view(&config.threats),
         })
     }
 
@@ -1658,7 +1672,7 @@ impl Panel {
         }
     }
 
-    async fn reload_ip_sets(&self) -> Result<(), Refusal> {
+    pub(super) async fn reload_ip_sets(&self) -> Result<(), Refusal> {
         self.context
             .ip_sets
             .reload()

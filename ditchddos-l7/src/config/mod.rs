@@ -5,6 +5,7 @@ pub mod feeds;
 pub mod model;
 pub mod notify;
 pub mod panel;
+pub mod threats;
 pub mod postgres;
 pub mod under_attack;
 pub mod xdp;
@@ -27,6 +28,7 @@ pub use feeds::*;
 pub use model::*;
 pub use notify::*;
 pub use panel::*;
+pub use threats::*;
 pub use postgres::{PostgresConfigError, PostgresConfigStore};
 pub use under_attack::*;
 pub use xdp::{

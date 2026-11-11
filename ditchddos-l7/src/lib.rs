@@ -23,6 +23,7 @@ pub mod server;
 pub mod setup;
 pub mod static_host;
 pub mod telemetry;
+pub mod threats;
 pub mod tls;
 pub mod under_attack;
 pub mod uptime;
@@ -108,6 +109,7 @@ pub struct RuntimeContext {
     pub error_pages: ErrorPages,
     pub bans: BanBackend,
     pub manual_bans: bans::ManualBans,
+    pub threats: threats::ThreatStore,
     pub under_attack: under_attack::UnderAttack,
     /// The panel's ACME certificate, kept apart from those of protected domains.
     pub panel_certs: Arc<tls::CertRegistry>,
@@ -155,6 +157,10 @@ impl RuntimeContext {
 
         let ip_sets = IpSetManager::load_from_layout(&layout).await?;
         let manual_bans = bans::ManualBans::load(layout.bans_file())?;
+        let threats = threats::ThreatStore::load(layout.threats_file());
+        if mode.runs_waf() {
+            threats.spawn_worker(config_engine.clone());
+        }
         let under_attack = under_attack::UnderAttack::load(
             layout.under_attack_file(),
             layout.under_attack_local_file(),
@@ -208,6 +214,7 @@ impl RuntimeContext {
             error_pages,
             bans,
             manual_bans,
+            threats,
             under_attack,
             panel_certs: Arc::default(),
             quic_cids,
@@ -218,6 +225,7 @@ impl RuntimeContext {
     /// Keeps the long WAF and rate-limit bans for the next start, if
     /// `xdp.persist_bans_longer_than_secs` asks for it.
     pub async fn save_ban_snapshot(&self) {
+        self.threats.flush();
         let longer_than = self.config_engine.load().xdp.persist_bans_longer_than_secs;
         if longer_than == 0 || !self.mode.runs_waf() {
             return;

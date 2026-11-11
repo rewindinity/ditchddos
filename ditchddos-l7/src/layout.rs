@@ -51,6 +51,7 @@ pub enum LayoutError {
 }
 
 pub const BANS_FILE: &str = "bans.json";
+pub const THREATS_FILE: &str = "threats.json";
 pub const UNDER_ATTACK_FILE: &str = "under_attack.json";
 pub const UNDER_ATTACK_LOCAL_FILE: &str = "under_attack-local.json";
 
@@ -314,6 +315,11 @@ impl DirectoryLayout {
     #[must_use]
     pub fn bans_file(&self) -> PathBuf {
         self.state_dir.join(BANS_FILE)
+    }
+
+    #[must_use]
+    pub fn threats_file(&self) -> PathBuf {
+        self.state_dir.join(THREATS_FILE)
     }
 
     #[must_use]

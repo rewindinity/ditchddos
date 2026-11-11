@@ -22,6 +22,7 @@ pub fn validate_config(config: &DitchConfig) -> Result<(), String> {
     check_renewal_windows(config)?;
     check_xdp_limits(config)?;
     crate::config::validate_notifications(&config.notifications)?;
+    crate::config::validate_threats(&config.threats)?;
     crate::feeds::validate_feeds(&config.feeds)?;
     crate::config::validate_under_attack(&config.under_attack, "under_attack")?;
     crate::config::validate_node_cache(&config.cache)?;

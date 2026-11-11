@@ -15,6 +15,7 @@ mod restore_points;
 mod secrets;
 mod settings;
 mod stats;
+mod threats;
 mod tokens;
 pub(crate) mod tls;
 pub(crate) mod totp;
@@ -116,6 +117,7 @@ pub struct PanelContext {
     pub mode: OperatingMode,
     pub local: Option<LocalNode>,
     pub manual_bans: ManualBans,
+    pub threats: crate::threats::ThreatStore,
     pub certificates: PanelCertificates,
     /// `None` shows no feeds of this node.
     pub feeds: Option<crate::feeds::Feeds>,

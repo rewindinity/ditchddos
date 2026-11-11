@@ -15,6 +15,7 @@ import {
   section,
   select,
   statusDot,
+  textarea,
   table,
   tabs,
   toast,
@@ -901,6 +902,78 @@ function uploadSection(refresh, initial = "malicious") {
   );
 }
 
+const ENTRY = /^[0-9a-f:.]+(\/\d{1,3})?(-[0-9a-f:.]+)?$/i;
+
+// Reads pasted lines, CSV cells and .txt lists alike: any cell that looks like an address, prefix or range.
+function addressLines(text) {
+  const kept = [];
+  let skipped = 0;
+  for (const line of text.split(/\r?\n/)) {
+    for (const cell of line.split("#")[0].split(/[\s,;]+/)) {
+      if (!cell) continue;
+      const token = cell.replace(/^["']|["']$/g, "");
+      if (ENTRY.test(token) && /[.:]/.test(token)) kept.push(token);
+      else skipped += 1;
+    }
+  }
+  return { kept: [...new Set(kept)], skipped };
+}
+
+function customSetSection(refresh) {
+  const draft = { name: "", text: "", xdp: false };
+  const area = textarea("", (value) => { draft.text = value; }, {
+    rows: 8,
+    class: "input mono",
+    placeholder: "203.0.113.10\n198.51.100.0/24\n2001:db8::/32",
+  });
+  const picker = el("input", {
+    type: "file",
+    accept: ".txt,.csv,.cidr,text/plain,text/csv",
+    onchange: async (event) => {
+      const [file] = event.target.files;
+      if (!file) return;
+      const text = await file.text();
+      draft.text = draft.text ? `${draft.text.trimEnd()}\n${text}` : text;
+      area.value = draft.text;
+      if (!draft.name) draft.name = file.name.replace(/\.[^.]*$/, "").replace(/[^A-Za-z0-9._-]/g, "-");
+      nameInput.value = draft.name;
+      picker.value = "";
+    },
+  });
+  const nameInput = input("", (value) => { draft.name = value.trim(); }, {
+    class: "input mono",
+    placeholder: "office-vpn",
+  });
+  return section(
+    "Create an IP set",
+    "Name a list of IPv4 and IPv6 addresses, prefixes or ranges (a.b.c.d-e.f.g.h). Paste them or load a .txt or .csv file; every address in it is kept. Creating a name that exists replaces its content. Reference the set by name: under a domain's WAF rules, in Always allow or Always block as set:NAME, and with Block at L3 for XDP.",
+    el(
+      "div.field-grid",
+      field("Set name", nameInput, "Letters, digits, dots, dashes and underscores."),
+      field("Load a file", picker),
+    ),
+    field("Addresses", area),
+    toggle(false, (value) => { draft.xdp = value; }, "Also block at L3 with XDP"),
+    button("Create set", async () => {
+      const name = draft.name.replace(/\.cidr$/i, "");
+      if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name)) {
+        toast("Give the set a name made of letters, digits, dots, dashes and underscores.", "bad");
+        return;
+      }
+      const { kept, skipped } = addressLines(draft.text);
+      if (kept.length === 0) {
+        toast("No address, prefix or range found in the text.", "bad");
+        return;
+      }
+      const sets = await api.uploadIpSet("malicious", `${name}.cidr`, `${kept.join("\n")}\n`, draft.xdp);
+      toast(`Saved ${name} with ${kept.length} entr${kept.length === 1 ? "y" : "ies"}${skipped ? `, ${skipped} unreadable skipped` : ""}`);
+      draft.text = "";
+      area.value = "";
+      refresh(sets);
+    }, { kind: "primary", name: "bx-plus" }),
+  );
+}
+
 const TABS = [
   ["asn", "ASN sets", ["asn"]],
   ["countries", "Countries", ["geoip"]],
@@ -917,7 +990,7 @@ const TAB_NOTES = {
   bots: ["Known bots", "Turn on Fake search crawlers under a domain's WAF rules to refuse a crawler User-Agent from outside these networks. Add Googlebot and Bingbot from the presets."],
   uptime: ["Uptime monitors", "Requests from these addresses are answered directly when a domain's uptime monitor option is on, so monitors never meet a challenge."],
   proxies: ["Trusted proxies", "Set by hand: upload the address list of your load balancer or CDN, then name the set under Settings, Listeners, Trusted proxies. It is never refreshed on a timer."],
-  custom: ["Your IP sets", "Named lists you upload once and attach to any number of domains, as an allow or block rule under each domain's WAF rules."],
+  custom: ["Your IP sets", "Named lists you create once and attach to any number of domains: as a rule under WAF rules, as set:NAME in Always allow or Always block, or at L3 with XDP."],
 };
 
 function setsTable(sets, category, draw) {
@@ -1035,6 +1108,7 @@ export async function render(root, [requested]) {
     tabBar,
     feedLink ?? "",
     ...sections.map((part) => part.node),
+    key === "custom" ? customSetSection(draw) : "",
     lists,
     uploadsHere ? uploadSection(draw, uploadCategory) : "",
   );

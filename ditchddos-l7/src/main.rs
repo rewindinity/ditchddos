@@ -728,6 +728,7 @@ async fn start_panel(
         mode: runtime.mode,
         local,
         manual_bans: runtime.manual_bans.clone(),
+        threats: runtime.threats.clone(),
         certificates,
         feeds: Some(runtime.feeds.clone()),
         under_attack: runtime.under_attack.clone(),

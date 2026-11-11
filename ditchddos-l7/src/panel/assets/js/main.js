@@ -23,6 +23,7 @@ import * as ipsets from "./views/ipsets.js";
 import * as notifications from "./views/notifications.js";
 import * as overview from "./views/overview.js";
 import * as settings from "./views/settings.js";
+import * as threats from "./views/threats.js";
 import { isActive } from "./views/underattack.js";
 
 const BADGE_REFRESH_MS = 30_000;
@@ -35,6 +36,7 @@ const GLOBAL_NAV = [
   ]],
   ["Protection", [
     ["ipsets", "IP sets", "bx-network-chart", ipsets],
+    ["threats", "Threat database", "bx-shield-x", threats],
     ["xdp", "XDP filtering", "bx-chip", firewall],
     ["certificates", "SSL certificates", "bx-lock-alt", certificates],
   ]],

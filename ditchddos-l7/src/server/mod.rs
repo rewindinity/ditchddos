@@ -139,8 +139,13 @@ impl L7ServerBuilder {
             acme_builder.build()
         });
 
+        let recorded: Arc<dyn BanSink> = Arc::new(crate::threats::RecordingSink::new(
+            Arc::new(runtime.bans.clone()),
+            runtime.threats.clone(),
+        ));
+
         Ok(Self::new(runtime.config_engine.clone())
-            .ban_sink(Arc::new(runtime.bans.clone()))
+            .ban_sink(Arc::clone(&recorded))
             .detection_bans(runtime.bans.clone())
             .cert_registry(registry)
             .acme_challenges(challenges)
@@ -148,7 +153,7 @@ impl L7ServerBuilder {
             .ip_sets(runtime.ip_sets.clone())
             .waf_engine(
                 WafEngine::standard(runtime.ip_sets.clone())
-                    .with_ban_sink(Arc::new(runtime.bans.clone()))
+                    .with_ban_sink(recorded)
                     .with_ban_lookup(Arc::new(runtime.bans.clone()))
                     .with_manual_bans(runtime.manual_bans.clone()),
             )
