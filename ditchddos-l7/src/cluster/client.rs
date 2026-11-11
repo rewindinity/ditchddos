@@ -21,7 +21,6 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -163,7 +162,7 @@ impl ClusterClient {
         path: &str,
         (body, gzipped): (Bytes, bool),
     ) -> Result<Bytes, ClusterError> {
-        let connect = TcpStream::connect((node.host.as_str(), node.port));
+        let connect = crate::net::connect_tcp(&node.host, node.port);
         let stream = tokio::time::timeout(CONNECT_TIMEOUT, connect)
             .await
             .map_err(|_| ClusterError::Timeout)?

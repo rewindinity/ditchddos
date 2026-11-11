@@ -80,8 +80,53 @@ fn bans_round_trip_for_both_address_families() {
     let v4 = v4.expect("v4 ban listed");
     assert_eq!(v4.preset, BanPreset::RateLimit);
     assert!(v4.remaining_secs.is_some_and(|secs| secs > 3590));
-    let v6 = list.bans.iter().find(|ban| ban.ip == ip("2001:db8::10"));
-    assert_eq!(v6.expect("v6 ban listed").preset, BanPreset::DitchDdos);
+    let v6 = list.bans.iter().find(|ban| ban.ip == ip("2001:db8::"));
+    let v6 = v6.expect("the v6 client prefix is listed");
+    assert_eq!(v6.preset, BanPreset::DitchDdos);
+    assert_eq!(v6.prefix_len, Some(64));
+}
+
+#[test]
+#[ignore = "needs CAP_BPF and pinned maps"]
+fn an_ipv6_ban_covers_the_client_prefix_that_xdp_masks_to() {
+    let maps = maps();
+    assert_eq!(
+        maps.limits().expect("limits").v6_ban_prefix,
+        64,
+        "seeded by attach"
+    );
+    maps.ban_for_rule(
+        BanRequest {
+            ip: ip("2001:db8:1:2:aaaa::1"),
+            duration: LIVE,
+            preset: BanPreset::RateLimit,
+        },
+        "rate-limit:hard",
+    );
+
+    let listed = maps.bans(LISTED);
+    let ban = listed
+        .bans
+        .iter()
+        .find(|ban| ban.ip == ip("2001:db8:1:2::"))
+        .expect("listed under its network");
+    assert_eq!(ban.prefix_len, Some(64));
+    assert_eq!(
+        ban.creator,
+        Some(BanCreator::Rule {
+            rule: "rate-limit:hard".to_string()
+        })
+    );
+    assert_eq!(
+        maps.live_ban(ip("2001:db8:1:2:ffff::9")),
+        Some(BanPreset::RateLimit)
+    );
+    assert_eq!(maps.live_ban(ip("2001:db8:1:3::1")), None);
+    assert!(
+        maps.unban(ip("2001:db8:1:2::77")),
+        "any address of the network lifts it"
+    );
+    assert_eq!(maps.live_ban(ip("2001:db8:1:2::1")), None);
 }
 
 #[test]

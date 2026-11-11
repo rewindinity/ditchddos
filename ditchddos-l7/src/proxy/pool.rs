@@ -557,7 +557,7 @@ impl UpstreamPool {
         };
 
         let dial_fut = async {
-            let tcp = TcpStream::connect((origin.host.as_str(), origin.port))
+            let tcp = crate::net::connect_tcp(&origin.host, origin.port)
                 .await
                 .map_err(ProxyError::ConnectIo)?;
             let _ = tcp.set_nodelay(true);

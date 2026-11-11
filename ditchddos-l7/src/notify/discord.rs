@@ -1,4 +1,4 @@
-use crate::config::{DiscordWebhookConfig, is_discord_webhook_url};
+use crate::config::{DiscordWebhookConfig, Mention, is_discord_webhook_url};
 use crate::proxy::pool::{ParsedBackendTarget, UpstreamOrigin, UpstreamPool};
 use crate::server::handler::full_response_body;
 use bytes::Bytes;
@@ -103,11 +103,11 @@ impl Message {
         self
     }
 
-    /// Mentions nobody unless the configured role is named: a crafted string can then never
-    /// reach `@everyone`, `@here` or a user.
+    /// Pings only the configured roles and users, each named in `allowed_mentions`, so a crafted
+    /// string can never reach `@everyone`, `@here` or anyone else.
     #[must_use]
-    pub fn payload(&self, role: Option<&str>) -> Value {
-        let role = role.filter(|_| self.mention);
+    pub fn payload(&self, mentions: &[Mention]) -> Value {
+        let mentions = if self.mention { mentions } else { &[] };
         let fields: Vec<Value> = self
             .fields
             .iter()
@@ -129,9 +129,18 @@ impl Message {
             }],
             "allowed_mentions": { "parse": [] },
         });
-        if let Some(role) = role {
-            payload["content"] = json!(format!("<@&{role}>"));
-            payload["allowed_mentions"]["roles"] = json!([role]);
+        if !mentions.is_empty() {
+            let content: Vec<String> = mentions.iter().map(ToString::to_string).collect();
+            payload["content"] = json!(content.join(" "));
+            let (roles, users): (Vec<&Mention>, Vec<&Mention>) = mentions
+                .iter()
+                .partition(|mention| matches!(mention, Mention::Role(_)));
+            for (key, ids) in [("roles", roles), ("users", users)] {
+                if !ids.is_empty() {
+                    let ids: Vec<&str> = ids.into_iter().map(Mention::id).collect();
+                    payload["allowed_mentions"][key] = json!(ids);
+                }
+            }
         }
         payload
     }
@@ -284,7 +293,7 @@ impl Discord {
             warn!(webhook = %webhook.name, "Refusing to send to a URL that is no Discord webhook");
             return false;
         }
-        let payload = message.payload(webhook.mention_role_id.as_deref());
+        let payload = message.payload(&webhook.mentions);
         let Ok(payload) = serde_json::to_vec(&payload) else {
             return false;
         };
@@ -501,29 +510,42 @@ mod tests {
     }
 
     #[test]
-    fn payloads_mention_nobody_unless_a_role_is_configured() {
+    fn payloads_ping_exactly_the_configured_roles_and_users() {
         let message = Message {
             title: "Attack".to_string(),
             mention: true,
             ..Message::default()
         };
 
-        let silent = message.payload(None);
+        let silent = message.payload(&[]);
         assert_eq!(silent["allowed_mentions"], json!({ "parse": [] }));
         assert!(silent.get("content").is_none());
 
-        let pinged = message.payload(Some("123"));
+        let role = [Mention::Role("123".into())];
+        let pinged = message.payload(&role);
         assert_eq!(
             pinged["allowed_mentions"],
             json!({ "parse": [], "roles": ["123"] })
         );
         assert_eq!(pinged["content"], "<@&123>");
 
+        let both = [
+            Mention::User("7".into()),
+            Mention::Role("123".into()),
+            Mention::User("8".into()),
+        ];
+        let pinged = message.payload(&both);
+        assert_eq!(pinged["content"], "<@7> <@&123> <@8>");
+        assert_eq!(
+            pinged["allowed_mentions"],
+            json!({ "parse": [], "roles": ["123"], "users": ["7", "8"] })
+        );
+
         let update = Message {
             mention: false,
             ..message
         };
-        assert!(update.payload(Some("123")).get("content").is_none());
+        assert!(update.payload(&both).get("content").is_none());
     }
 
     #[test]

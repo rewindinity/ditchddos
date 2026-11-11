@@ -155,6 +155,7 @@ impl ConfigEngine {
     }
 
     fn new(config_path: PathBuf, initial_config: DitchConfig) -> Self {
+        crate::net::apply(&initial_config);
         Self {
             config_path,
             current: Arc::new(ArcSwap::from_pointee(initial_config)),
@@ -163,6 +164,7 @@ impl ConfigEngine {
     }
 
     fn publish(&self, config: Arc<DitchConfig>) {
+        crate::net::apply(&config);
         self.current.store(config);
         self.changes.send_replace(());
     }

@@ -71,6 +71,7 @@ const RESTART_NAMES = {
   "listeners.http_bind": "the HTTP listener address",
   "listeners.https_bind": "the HTTPS listener address",
   "listeners.panel_bind": "the panel address",
+  "ipv6.prefer": "preferring IPv6 on the listeners",
   "panel.tls": "switching the panel between plaintext and TLS",
   "cluster.api_bind": "the cluster API address",
   "cluster.tls": "cluster TLS",
@@ -202,7 +203,7 @@ function listenersSection(settings, reload) {
       field("Open connections in all", input(draft.max_connections ?? "", (value) => {
         draft.max_connections = value.trim() === "" ? null : Number(value);
       }, { type: "number", min: 1, placeholder: "From the open file limit" })),
-      number(draft, "max_connections_per_ip", "Per address or IPv6 /64", "0 is unlimited. Trusted proxies are exempt."),
+      number(draft, "max_connections_per_ip", `Per address or IPv6 /${settings.ipv6.client_prefix}`, "0 is unlimited. Trusted proxies are exempt."),
       number(draft.connection_flood_ban, "factor", "Ban after refusals of", "Times the per-address limit within 10 seconds. 0 is off."),
       number(draft.connection_flood_ban, "ban_secs", "Flood ban length (seconds)"),
     ),
@@ -241,6 +242,26 @@ function listenersSection(settings, reload) {
     saveButton("Save listener settings", async () => {
       await api.updateNodeSection("listeners", draft);
       toast("Listener settings saved");
+      await reload();
+    }),
+  );
+}
+
+function ipv6Section(settings, reload) {
+  const draft = { ...settings.ipv6 };
+  return section(
+    "IPv6",
+    "A subscriber is usually given a whole IPv6 prefix and may rotate through it, so DitchDDoS counts that prefix as one client.",
+    el(
+      "div.field-grid",
+      field("One client is an IPv6 /", numberInput(draft.client_prefix, (value) => { draft.client_prefix = value; }, { min: 32, max: 128 }),
+        "Rate limits, connection caps, path scanner counts and automatic bans cover this prefix. 64 suits most networks; 128 keeps every address apart. Applies to every node. A ban never widens over this node, a cluster node or a trusted proxy."),
+    ),
+    toggle(draft.prefer, (value) => { draft.prefer = value; }, "Prefer IPv6 on this node",
+      "Listeners on 0.0.0.0 also take IPv6 on one dual-stack socket (after a restart), and backends, feeds and notifications are dialled over IPv6 first, falling back to IPv4 within a quarter second. Listeners on [::] always take both."),
+    saveButton("Save IPv6 settings", async () => {
+      await api.updateNodeSection("ipv6", draft);
+      toast("IPv6 settings saved");
       await reload();
     }),
   );
@@ -457,6 +478,7 @@ export async function render(root) {
       threatsSection(shared.threats, reload),
       clusterSection(settings, reload),
       listenersSection(settings, reload),
+      ipv6Section(settings, reload),
       panelSection(settings, reload),
       acmeSection(settings, reload),
       cacheSection(settings, reload),

@@ -1878,6 +1878,7 @@ async fn the_panel_drives_a_worker_it_does_not_run_on() {
         .await
         .expect("sets");
     let server = ditchddos_l7::PanelServer::start(ditchddos_l7::PanelContext {
+        threats: ditchddos_l7::threats::ThreatStore::load(panel.layout.threats_file()),
         engine: panel.engine.clone(),
         layout: panel.layout.clone(),
         ip_sets,

@@ -110,6 +110,7 @@ impl Rig {
 
         let ip_sets = IpSetManager::load_from_layout(&layout).await.expect("sets");
         let server = PanelServer::start(PanelContext {
+            threats: ditchddos_l7::threats::ThreatStore::load(layout.threats_file()),
             manager: ClusterManager::new(engine.clone(), layout.clone()),
             engine,
             layout,

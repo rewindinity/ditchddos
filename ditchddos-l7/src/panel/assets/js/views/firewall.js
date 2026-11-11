@@ -451,11 +451,14 @@ export async function render(root) {
     const failed = nodes.filter((node) => node.error);
     const listed = manualByTarget();
     const rows = nodes.flatMap((node) =>
-      (node.list?.bans ?? []).map((ban) => ({ ...ban, node: node.node, manual: listed.get(ban.ip) })),
+      (node.list?.bans ?? []).map((ban) => {
+        const target = ban.prefix_len ? `${ban.ip}/${ban.prefix_len}` : ban.ip;
+        return { ...ban, target, node: node.node, manual: listed.get(target) };
+      }),
     );
     const total = nodes.reduce((sum, node) => sum + (node.list?.total ?? 0), 0);
     const enforced = nodes.some((node) => node.list?.enforced);
-    const shown = rows.filter((row) => row.ip.includes(filter.trim()));
+    const shown = rows.filter((row) => row.target.includes(filter.trim()));
 
     state.replaceChildren(
       ...(enforced
@@ -479,7 +482,11 @@ export async function render(root) {
         ? empty(filter ? "No banned address matches" : "No active bans")
         : table(
             [
-              { title: "Address", mono: true, cell: (row) => row.ip },
+              {
+                title: "Address",
+                mono: true,
+                cell: (row) => (row.prefix_len ? el("div", row.target, el("div.hint", "every address in this network")) : row.ip),
+              },
               {
                 title: "Reason",
                 cell: (row) =>
@@ -502,7 +509,7 @@ export async function render(root) {
                     "div.row-actions",
                     row.manual
                       ? button("Change", () => edit(row.manual), { name: "bx-edit" })
-                      : button("Ban by hand", () => add(row.ip), {
+                      : button("Ban by hand", () => add(row.target), {
                           name: "bx-block",
                           title: "Keep this address banned on every node, with a note",
                         }),
@@ -512,14 +519,14 @@ export async function render(root) {
                         return;
                       }
                       await api.unban(row.ip);
-                      toast(`Unbanned ${row.ip}`);
+                      toast(`Unbanned ${row.target}`);
                       await load();
                     }),
                   ),
               },
             ],
             shown,
-            { rowKey: (row) => `${row.node} ${row.ip}` },
+            { rowKey: (row) => `${row.node} ${row.target}` },
           ),
     );
   }

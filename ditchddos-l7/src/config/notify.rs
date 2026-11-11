@@ -7,13 +7,22 @@ const MAX_WEBHOOK_NAME_CHARS: usize = 64;
 const MAX_WEBHOOK_URL_BYTES: usize = 512;
 const MAX_DETECTION_SECS: u32 = 86_400;
 const MAX_RATIO_MILLI: u32 = 1_000_000;
+const MAX_MENTIONS: usize = 20;
+const MAX_NTFY_TAGS: usize = 10;
+const MAX_NTFY_TAG_CHARS: usize = 64;
+const MAX_SECRET_BYTES: usize = 512;
+const MAX_RECIPIENTS: usize = 20;
+const MAX_HOST_BYTES: usize = 253;
 
-/// `discord` stays on the panel node, like the panel password, so a cluster push never carries a
-/// webhook URL. `attack_detection` is shared, because every WAF node detects for itself.
+/// The channels stay on the panel node, like the panel password, so a cluster push never carries
+/// a webhook URL, token or SMTP password. `attack_detection` is shared, because every WAF node
+/// detects for itself.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct NotificationsConfig {
     pub discord: Vec<DiscordWebhookConfig>,
+    pub ntfy: Vec<NtfyConfig>,
+    pub email: Vec<EmailConfig>,
     pub attack_detection: AttackDetectionConfig,
 }
 
@@ -68,6 +77,118 @@ fn all_events() -> Vec<NotificationEvent> {
     NotificationEvent::ALL.to_vec()
 }
 
+/// An empty `domains` means every domain; node events ignore it.
+fn wants(
+    events: &[NotificationEvent],
+    domains: &[String],
+    event: NotificationEvent,
+    domain: Option<&str>,
+) -> bool {
+    if !events.contains(&event) {
+        return false;
+    }
+    match domain {
+        Some(domain) if event.is_per_domain() && !domains.is_empty() => domains
+            .iter()
+            .any(|wanted| super::normalize_domain(wanted) == super::normalize_domain(domain)),
+        _ => true,
+    }
+}
+
+/// Written as Discord writes them, `<@&ROLE_ID>` or `<@USER_ID>`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Mention {
+    Role(String),
+    User(String),
+}
+
+fn is_snowflake(id: &str) -> bool {
+    (1..=20).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit())
+}
+
+impl Mention {
+    #[must_use]
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Role(id) | Self::User(id) => id,
+        }
+    }
+}
+
+impl std::str::FromStr for Mention {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, String> {
+        let raw = raw.trim();
+        let inner = raw
+            .strip_prefix("<@")
+            .and_then(|rest| rest.strip_suffix('>'));
+        let mention = match inner {
+            Some(inner) => match inner.strip_prefix('&') {
+                Some(role) => Self::Role(role.to_owned()),
+                None => Self::User(inner.strip_prefix('!').unwrap_or(inner).to_owned()),
+            },
+            None => {
+                return Err(format!(
+                    "`{raw}` is no mention: write a role as <@&ROLE_ID> and a user as <@USER_ID>"
+                ));
+            }
+        };
+        if is_snowflake(mention.id()) {
+            Ok(mention)
+        } else {
+            Err(format!("`{raw}` does not hold a numeric Discord ID"))
+        }
+    }
+}
+
+impl fmt::Display for Mention {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Role(id) => write!(f, "<@&{id}>"),
+            Self::User(id) => write!(f, "<@{id}>"),
+        }
+    }
+}
+
+impl Serialize for Mention {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for Mention {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+/// Also reads the single `mention_role_id` of older configurations, a bare role ID.
+fn mentions_or_legacy_role<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<Mention>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Field {
+        List(Vec<Mention>),
+        One(Option<String>),
+    }
+    match Field::deserialize(deserializer)? {
+        Field::List(mentions) => Ok(mentions),
+        Field::One(None) => Ok(Vec::new()),
+        Field::One(Some(raw)) if raw.trim().is_empty() => Ok(Vec::new()),
+        Field::One(Some(raw)) if is_snowflake(raw.trim()) => {
+            Ok(vec![Mention::Role(raw.trim().to_owned())])
+        }
+        Field::One(Some(raw)) => raw
+            .parse()
+            .map(|mention| vec![mention])
+            .map_err(serde::de::Error::custom),
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DiscordWebhookConfig {
@@ -78,8 +199,13 @@ pub struct DiscordWebhookConfig {
     /// Empty means every domain.
     #[serde(default)]
     pub domains: Vec<String>,
-    #[serde(default)]
-    pub mention_role_id: Option<String>,
+    /// Pinged when an attack starts or an alert fires.
+    #[serde(
+        default,
+        alias = "mention_role_id",
+        deserialize_with = "mentions_or_legacy_role"
+    )]
+    pub mentions: Vec<Mention>,
 }
 
 /// The URL is the webhook's only credential, and configurations end up in error messages.
@@ -90,7 +216,7 @@ impl fmt::Debug for DiscordWebhookConfig {
             .field("webhook_url", &"<redacted>")
             .field("events", &self.events)
             .field("domains", &self.domains)
-            .field("mention_role_id", &self.mention_role_id)
+            .field("mentions", &self.mentions)
             .finish()
     }
 }
@@ -98,17 +224,228 @@ impl fmt::Debug for DiscordWebhookConfig {
 impl DiscordWebhookConfig {
     #[must_use]
     pub fn wants(&self, event: NotificationEvent, domain: Option<&str>) -> bool {
-        if !self.events.contains(&event) {
-            return false;
-        }
-        match domain {
-            Some(domain) if event.is_per_domain() && !self.domains.is_empty() => self
-                .domains
-                .iter()
-                .any(|wanted| super::normalize_domain(wanted) == super::normalize_domain(domain)),
-            _ => true,
-        }
+        wants(&self.events, &self.domains, event, domain)
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum NtfyPriority {
+    Min,
+    Low,
+    Default,
+    #[default]
+    High,
+    Urgent,
+}
+
+impl NtfyPriority {
+    #[must_use]
+    pub const fn level(self) -> u8 {
+        self as u8 + 1
+    }
+}
+
+fn default_ntfy_server() -> String {
+    "https://ntfy.sh".to_string()
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NtfyConfig {
+    pub name: String,
+    #[serde(default = "default_ntfy_server")]
+    pub server_url: String,
+    pub topic: String,
+    /// Sent as `Bearer`; takes precedence over `username` and `password`.
+    #[serde(default)]
+    pub access_token: Option<String>,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub password: Option<String>,
+    /// For attacks starting and alerts; other messages go out at most at `default`.
+    #[serde(default)]
+    pub priority: NtfyPriority,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default = "all_events")]
+    pub events: Vec<NotificationEvent>,
+    #[serde(default)]
+    pub domains: Vec<String>,
+}
+
+impl fmt::Debug for NtfyConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NtfyConfig")
+            .field("name", &self.name)
+            .field("server_url", &self.server_url)
+            .field("topic", &self.topic)
+            .field(
+                "access_token",
+                &self.access_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("priority", &self.priority)
+            .field("tags", &self.tags)
+            .field("events", &self.events)
+            .field("domains", &self.domains)
+            .finish()
+    }
+}
+
+impl NtfyConfig {
+    #[must_use]
+    pub fn wants(&self, event: NotificationEvent, domain: Option<&str>) -> bool {
+        wants(&self.events, &self.domains, event, domain)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SmtpTls {
+    /// TLS from the first byte, usually on port 465.
+    Tls,
+    /// Plaintext upgraded with STARTTLS, which the server must offer, usually on port 587.
+    #[default]
+    Starttls,
+    /// Only to a relay on this host, since credentials and alerts would cross the network in clear.
+    None,
+}
+
+const fn default_smtp_port() -> u16 {
+    587
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EmailConfig {
+    pub name: String,
+    pub smtp_host: String,
+    #[serde(default = "default_smtp_port")]
+    pub smtp_port: u16,
+    #[serde(default)]
+    pub tls: SmtpTls,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub password: Option<String>,
+    /// An address, optionally with a display name: `DitchDDoS <alerts@example.com>`.
+    pub from: String,
+    pub to: Vec<String>,
+    #[serde(default = "all_events")]
+    pub events: Vec<NotificationEvent>,
+    #[serde(default)]
+    pub domains: Vec<String>,
+}
+
+impl fmt::Debug for EmailConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EmailConfig")
+            .field("name", &self.name)
+            .field("smtp_host", &self.smtp_host)
+            .field("smtp_port", &self.smtp_port)
+            .field("tls", &self.tls)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("from", &self.from)
+            .field("to", &self.to)
+            .field("events", &self.events)
+            .field("domains", &self.domains)
+            .finish()
+    }
+}
+
+impl EmailConfig {
+    #[must_use]
+    pub fn wants(&self, event: NotificationEvent, domain: Option<&str>) -> bool {
+        wants(&self.events, &self.domains, event, domain)
+    }
+
+    /// The display name, if any, and the address of `from`.
+    #[must_use]
+    pub fn sender(&self) -> (Option<&str>, &str) {
+        split_mailbox(&self.from)
+    }
+}
+
+/// `Name <address>` or a bare address.
+#[must_use]
+pub fn split_mailbox(raw: &str) -> (Option<&str>, &str) {
+    let raw = raw.trim();
+    match raw.strip_suffix('>').and_then(|rest| rest.rsplit_once('<')) {
+        Some((name, address)) => {
+            let name = name.trim().trim_matches('"').trim();
+            ((!name.is_empty()).then_some(name), address.trim())
+        }
+        None => (None, raw),
+    }
+}
+
+/// ASCII only, without anything that could end a header or an SMTP command.
+#[must_use]
+pub fn is_email_address(address: &str) -> bool {
+    let Some((local, domain)) = address.rsplit_once('@') else {
+        return false;
+    };
+    let local_ok = (1..=64).contains(&local.len())
+        && !local.starts_with('.')
+        && !local.ends_with('.')
+        && !local.contains("..")
+        && local
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-/=?^_`{|}~.".contains(&b));
+    local_ok && address.len() <= 254 && is_hostname(domain) && domain.contains('.')
+}
+
+fn is_hostname(host: &str) -> bool {
+    (1..=MAX_HOST_BYTES).contains(&host.len())
+        && host.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.to_canonical().is_loopback())
+}
+
+/// `http(s)://host[:port][/path]`, without credentials, a query or a fragment.
+#[must_use]
+pub fn is_ntfy_server_url(url: &str) -> bool {
+    let Some(rest) = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or_default();
+    if authority.is_empty() || authority.contains('@') || url.contains(['?', '#']) {
+        return false;
+    }
+    url.parse::<http::Uri>()
+        .is_ok_and(|uri| uri.host().is_some_and(|host| !host.is_empty()))
+}
+
+fn is_ntfy_topic(topic: &str) -> bool {
+    (1..=64).contains(&topic.len())
+        && topic
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn has_control(value: &str) -> bool {
+    value.chars().any(char::is_control)
 }
 
 /// Only `https://discord.com/api/webhooks/{id}/{token}` (or `discordapp.com`, optionally with an
@@ -278,30 +615,174 @@ impl AttackDetectionConfig {
     }
 }
 
-pub fn validate_notifications(config: &NotificationsConfig) -> Result<(), String> {
-    if config.discord.len() > MAX_WEBHOOKS {
+/// What every channel has: a unique name and at least one event.
+fn check_channels<'a>(
+    kind: &str,
+    channels: impl ExactSizeIterator<Item = (&'a str, &'a [NotificationEvent])>,
+) -> Result<(), String> {
+    if channels.len() > MAX_WEBHOOKS {
         return Err(format!(
-            "notifications.discord holds at most {MAX_WEBHOOKS} webhooks"
+            "notifications.{kind} holds at most {MAX_WEBHOOKS} channels"
         ));
     }
-    for (index, webhook) in config.discord.iter().enumerate() {
-        let name = webhook.name.trim();
+    let mut seen: Vec<&str> = Vec::new();
+    for (index, (name, events)) in channels.enumerate() {
+        let name = name.trim();
         if name.is_empty() || name.chars().count() > MAX_WEBHOOK_NAME_CHARS {
             return Err(format!(
-                "notifications.discord[{index}].name must be 1 to {MAX_WEBHOOK_NAME_CHARS} characters"
+                "notifications.{kind}[{index}].name must be 1 to {MAX_WEBHOOK_NAME_CHARS} characters"
             ));
         }
-        if name.chars().any(char::is_control) {
+        if has_control(name) {
             return Err(format!(
-                "notifications.discord[{index}].name must not hold control characters"
+                "notifications.{kind}[{index}].name must not hold control characters"
             ));
         }
-        if config.discord[..index]
-            .iter()
-            .any(|other| other.name.trim() == name)
-        {
-            return Err(format!("notifications.discord: `{name}` is named twice"));
+        if seen.contains(&name) {
+            return Err(format!("notifications.{kind}: `{name}` is named twice"));
         }
+        seen.push(name);
+        if events.is_empty() {
+            return Err(format!(
+                "notifications.{kind} `{name}`: events must name at least one event"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_secret(kind: &str, name: &str, field: &str, value: Option<&str>) -> Result<(), String> {
+    match value {
+        Some(value) if value.is_empty() || value.len() > MAX_SECRET_BYTES || has_control(value) => {
+            Err(format!(
+                "notifications.{kind} `{name}`: {field} must be 1 to {MAX_SECRET_BYTES} bytes without control characters"
+            ))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn validate_ntfy(ntfy: &NtfyConfig) -> Result<(), String> {
+    let name = ntfy.name.trim();
+    if ntfy.server_url.len() > MAX_WEBHOOK_URL_BYTES || !is_ntfy_server_url(&ntfy.server_url) {
+        return Err(format!(
+            "notifications.ntfy `{name}`: server_url must be an http:// or https:// address without credentials, such as https://ntfy.sh"
+        ));
+    }
+    if !is_ntfy_topic(&ntfy.topic) {
+        return Err(format!(
+            "notifications.ntfy `{name}`: topic must be 1 to 64 letters, digits, `-` or `_`"
+        ));
+    }
+    check_secret("ntfy", name, "access_token", ntfy.access_token.as_deref())?;
+    check_secret("ntfy", name, "username", ntfy.username.as_deref())?;
+    check_secret("ntfy", name, "password", ntfy.password.as_deref())?;
+    if ntfy
+        .username
+        .as_deref()
+        .is_some_and(|user| user.contains(':'))
+    {
+        return Err(format!(
+            "notifications.ntfy `{name}`: username must not contain `:`"
+        ));
+    }
+    if ntfy.username.is_some() != ntfy.password.is_some() {
+        return Err(format!(
+            "notifications.ntfy `{name}`: username and password go together"
+        ));
+    }
+    if ntfy.tags.len() > MAX_NTFY_TAGS
+        || ntfy.tags.iter().any(|tag| {
+            tag.trim().is_empty()
+                || tag.chars().count() > MAX_NTFY_TAG_CHARS
+                || tag.contains(',')
+                || has_control(tag)
+        })
+    {
+        return Err(format!(
+            "notifications.ntfy `{name}`: at most {MAX_NTFY_TAGS} tags of 1 to {MAX_NTFY_TAG_CHARS} characters, without commas"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_email(email: &EmailConfig) -> Result<(), String> {
+    let name = email.name.trim();
+    let host = email
+        .smtp_host
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    if !(is_hostname(host) || host.parse::<std::net::IpAddr>().is_ok()) {
+        return Err(format!(
+            "notifications.email `{name}`: smtp_host must be a host name or an IP address"
+        ));
+    }
+    if email.smtp_port == 0 {
+        return Err(format!(
+            "notifications.email `{name}`: smtp_port must be 1 to 65535"
+        ));
+    }
+    check_secret("email", name, "username", email.username.as_deref())?;
+    check_secret("email", name, "password", email.password.as_deref())?;
+    if email.username.is_some() != email.password.is_some() {
+        return Err(format!(
+            "notifications.email `{name}`: username and password go together"
+        ));
+    }
+    if email.tls == SmtpTls::None && email.username.is_some() && !is_loopback_host(host) {
+        return Err(format!(
+            "notifications.email `{name}`: credentials need TLS or STARTTLS unless the relay is on this host"
+        ));
+    }
+    let (display, address) = email.sender();
+    if !is_email_address(address)
+        || display.is_some_and(|display| has_control(display) || display.contains(['<', '>']))
+    {
+        return Err(format!(
+            "notifications.email `{name}`: from must be an address, optionally as `Name <address>`"
+        ));
+    }
+    if email.to.is_empty() || email.to.len() > MAX_RECIPIENTS {
+        return Err(format!(
+            "notifications.email `{name}`: to must list 1 to {MAX_RECIPIENTS} addresses"
+        ));
+    }
+    if let Some(bad) = email.to.iter().find(|to| !is_email_address(to)) {
+        return Err(format!(
+            "notifications.email `{name}`: `{}` is not an email address",
+            bad.chars()
+                .filter(|ch| !ch.is_control())
+                .take(80)
+                .collect::<String>()
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_notifications(config: &NotificationsConfig) -> Result<(), String> {
+    check_channels(
+        "discord",
+        config
+            .discord
+            .iter()
+            .map(|hook| (hook.name.as_str(), hook.events.as_slice())),
+    )?;
+    check_channels(
+        "ntfy",
+        config
+            .ntfy
+            .iter()
+            .map(|ntfy| (ntfy.name.as_str(), ntfy.events.as_slice())),
+    )?;
+    check_channels(
+        "email",
+        config
+            .email
+            .iter()
+            .map(|email| (email.name.as_str(), email.events.as_slice())),
+    )?;
+    for webhook in &config.discord {
+        let name = webhook.name.trim();
         // The URL itself stays out of the message.
         if webhook.webhook_url.len() > MAX_WEBHOOK_URL_BYTES
             || !is_discord_webhook_url(&webhook.webhook_url)
@@ -310,18 +791,26 @@ pub fn validate_notifications(config: &NotificationsConfig) -> Result<(), String
                 "notifications.discord `{name}`: webhook_url must be https://discord.com/api/webhooks/<id>/<token>"
             ));
         }
-        if webhook.events.is_empty() {
+        if webhook.mentions.len() > MAX_MENTIONS {
             return Err(format!(
-                "notifications.discord `{name}`: events must name at least one event"
+                "notifications.discord `{name}`: at most {MAX_MENTIONS} mentions"
             ));
         }
-        if let Some(role) = &webhook.mention_role_id
-            && !((1..=20).contains(&role.len()) && role.bytes().all(|b| b.is_ascii_digit()))
+        if webhook
+            .mentions
+            .iter()
+            .any(|mention| !is_snowflake(mention.id()))
         {
             return Err(format!(
-                "notifications.discord `{name}`: mention_role_id must be a numeric Discord ID"
+                "notifications.discord `{name}`: mentions must hold numeric Discord IDs"
             ));
         }
+    }
+    for ntfy in &config.ntfy {
+        validate_ntfy(ntfy)?;
+    }
+    for email in &config.email {
+        validate_email(email)?;
     }
 
     let detection = &config.attack_detection;
@@ -383,8 +872,169 @@ mod tests {
             webhook_url: url.to_string(),
             events: all_events(),
             domains: Vec::new(),
-            mention_role_id: None,
+            mentions: Vec::new(),
         }
+    }
+
+    fn ntfy() -> NtfyConfig {
+        serde_json::from_value(json!({ "name": "phone", "topic": "ditch-alerts" })).expect("ntfy")
+    }
+
+    fn email() -> EmailConfig {
+        serde_json::from_value(json!({
+            "name": "ops-mail",
+            "smtp_host": "smtp.example.com",
+            "username": "alerts",
+            "password": "smtp-secret",
+            "from": "DitchDDoS <alerts@example.com>",
+            "to": ["oncall@example.com"],
+        }))
+        .expect("email")
+    }
+
+    #[test]
+    fn mentions_read_discord_syntax_and_the_old_role_field() {
+        let parsed: DiscordWebhookConfig = serde_json::from_value(json!({
+            "name": "ops", "webhook_url": URL,
+            "mentions": ["<@&111>", "<@222>", "<@!333>"],
+        }))
+        .expect("parse");
+        assert_eq!(
+            parsed.mentions,
+            [
+                Mention::Role("111".into()),
+                Mention::User("222".into()),
+                Mention::User("333".into())
+            ]
+        );
+        assert_eq!(
+            serde_json::to_value(&parsed.mentions).expect("json"),
+            json!(["<@&111>", "<@222>", "<@333>"])
+        );
+
+        let legacy: DiscordWebhookConfig = serde_json::from_value(json!({
+            "name": "ops", "webhook_url": URL, "mention_role_id": "444",
+        }))
+        .expect("legacy");
+        assert_eq!(legacy.mentions, [Mention::Role("444".into())]);
+        let unset: DiscordWebhookConfig = serde_json::from_value(json!({
+            "name": "ops", "webhook_url": URL, "mention_role_id": null,
+        }))
+        .expect("unset");
+        assert!(unset.mentions.is_empty());
+
+        for bad in ["@everyone", "<@here>", "<@&12a>", "123", "<@&>"] {
+            assert!(
+                serde_json::from_value::<DiscordWebhookConfig>(json!({
+                    "name": "ops", "webhook_url": URL, "mentions": [bad],
+                }))
+                .is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn ntfy_and_email_take_defaults_and_hide_their_secrets() {
+        let phone = ntfy();
+        assert_eq!(phone.server_url, "https://ntfy.sh");
+        assert_eq!(phone.priority, NtfyPriority::High);
+        assert_eq!(NtfyPriority::Urgent.level(), 5);
+        let mail = email();
+        assert_eq!((mail.smtp_port, mail.tls), (587, SmtpTls::Starttls));
+        assert_eq!(mail.sender(), (Some("DitchDDoS"), "alerts@example.com"));
+
+        let mut config = NotificationsConfig::default();
+        config.ntfy.push(NtfyConfig {
+            access_token: Some("tk_secret".into()),
+            ..phone
+        });
+        config.email.push(mail);
+        validate_notifications(&config).expect("valid");
+        let debug = format!("{config:?}");
+        assert!(
+            !debug.contains("tk_secret") && !debug.contains("smtp-secret"),
+            "{debug}"
+        );
+    }
+
+    #[test]
+    fn addresses_that_could_break_a_header_are_refused() {
+        assert!(is_email_address("a.b+tag@mail.example.com"));
+        for bad in [
+            "a@b",
+            "a b@example.com",
+            "a@example.com\r\nBcc: x@evil.example",
+            "<a@example.com>",
+            "a@@example.com",
+            ".a@example.com",
+            "ä@example.com",
+        ] {
+            assert!(!is_email_address(bad), "{bad}");
+        }
+        assert_eq!(
+            split_mailbox("alerts@example.com"),
+            (None, "alerts@example.com")
+        );
+        assert_eq!(
+            split_mailbox("\"Ops team\" <ops@example.com>"),
+            (Some("Ops team"), "ops@example.com")
+        );
+    }
+
+    #[test]
+    fn ntfy_servers_are_plain_origins() {
+        for good in [
+            "https://ntfy.sh",
+            "http://10.0.0.5:8080",
+            "https://push.example/ntfy",
+            "http://[::1]:2586",
+        ] {
+            assert!(is_ntfy_server_url(good), "{good}");
+        }
+        for bad in [
+            "ftp://ntfy.sh",
+            "https://user:pw@ntfy.sh",
+            "https://ntfy.sh/?x=1",
+            "https://",
+            "ntfy.sh",
+        ] {
+            assert!(!is_ntfy_server_url(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn invalid_channels_are_refused() {
+        let cases: [fn(&mut NotificationsConfig); 11] = [
+            |config| config.ntfy[0].topic = "a/b".into(),
+            |config| config.ntfy[0].server_url = "https://ntfy.sh?topic=x".into(),
+            |config| config.ntfy[0].username = Some("only-user".into()),
+            |config| config.ntfy[0].tags = vec!["a,b".into()],
+            |config| config.ntfy.push(config.ntfy[0].clone()),
+            |config| config.email[0].to.clear(),
+            |config| config.email[0].from = "Ops <not an address>".into(),
+            |config| config.email[0].password = None,
+            |config| config.email[0].tls = SmtpTls::None,
+            |config| config.email[0].smtp_host = "smtp example".into(),
+            |config| config.discord[0].mentions = vec![Mention::Role("x".into())],
+        ];
+        for (index, break_it) in cases.iter().enumerate() {
+            let mut config = NotificationsConfig::default();
+            config.discord.push(webhook(URL));
+            config.ntfy.push(ntfy());
+            config.email.push(email());
+            validate_notifications(&config).expect("valid before");
+            break_it(&mut config);
+            assert!(validate_notifications(&config).is_err(), "case {index}");
+        }
+
+        let mut relay = NotificationsConfig::default();
+        relay.email.push(EmailConfig {
+            smtp_host: "127.0.0.1".into(),
+            tls: SmtpTls::None,
+            ..email()
+        });
+        validate_notifications(&relay).expect("credentials may go to a local relay in clear");
     }
 
     #[test]
@@ -497,7 +1147,7 @@ mod tests {
             |config| config.discord[0].name = " ".to_string(),
             |config| config.discord.push(config.discord[0].clone()),
             |config| config.discord[0].events.clear(),
-            |config| config.discord[0].mention_role_id = Some("@everyone".to_string()),
+            |config| config.discord[0].mentions = vec![Mention::User("@everyone".to_string())],
             |config| config.attack_detection.min_rps = 0,
             |config| config.attack_detection.blocked_ratio = Ratio::from_milli(1500),
             |config| config.attack_detection.start_after_secs = 0,

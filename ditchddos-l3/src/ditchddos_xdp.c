@@ -71,7 +71,7 @@ static const struct limit limits[] = {
 	LIMIT(rate_bytes),  LIMIT(rate_burst),  LIMIT(syn_pps),    LIMIT(syn_burst),
 	LIMIT(icmp_pps),    LIMIT(icmp_burst),  LIMIT(icmp_errors), LIMIT(frag_pps),
 	LIMIT(frag_burst),  LIMIT(amp_ephemeral), LIMIT(v4_prefix), LIMIT(v6_prefix),
-	LIMIT(v6_max_ext),
+	LIMIT(v6_max_ext),  LIMIT(v6_ban_prefix),
 };
 
 /* 1 Gbit/s per source. Bytes, not packets, or a bulk transfer from one client trips the limit. */
@@ -87,6 +87,7 @@ static const struct xdp_limits default_limits = {
 	.amp_ephemeral = 32768,
 	.v4_prefix = 32,
 	.v6_prefix = 64,
+	.v6_ban_prefix = 64,
 };
 
 static const __u16 default_amp_ports[] = {
@@ -1500,13 +1501,15 @@ static void list_family(int family)
 
 	while (!bpf_map_get_next_key(fd, cursor, next)) {
 		struct ban_entry ban;
-		char text[INET6_ADDRSTRLEN];
+		char text[INET6_ADDRSTRLEN + 4];
 
 		memcpy(key, next, sizeof(key));
 		cursor = key;
 		if (bpf_map_lookup_elem(fd, key, &ban) || !ban_is_live(&ban, now))
 			continue;
 		format_address(family, key, text, sizeof(text));
+		if (ban.flags & BAN_FLAG_PREFIX)
+			snprintf(text + strlen(text), sizeof(text) - strlen(text), "/%u", ban.prefixlen);
 		if (ban.expires_at_ns)
 			printf("%-40s %-10s %10llus %12llu dropped\n", text,
 			       ban_preset_name(ban.preset_id),

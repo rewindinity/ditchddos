@@ -104,7 +104,7 @@ pub(crate) async fn run_h3_udp_listener(
                     break;
                 };
 
-                let peer_addr = incoming.remote_address();
+                let peer_addr = crate::net::canonical(incoming.remote_address());
                 let config = shared.config_engine.snapshot();
                 let limits = &config.listeners;
                 let trusted = shared.resolver.is_trusted(&config, peer_addr.ip());

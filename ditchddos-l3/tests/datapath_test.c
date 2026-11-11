@@ -880,6 +880,44 @@ static void test_bans_count_their_own_drops(void)
 	CHECK(stat_total(PRESET_DITCHDDOS) == before + 3);
 }
 
+static void put_prefix_ban6(const char *network, __u8 prefixlen, __u8 flags)
+{
+	struct in6_addr addr = v6(network);
+	struct ban_entry ban = { .preset_id = PRESET_RATELIMIT, .flags = flags, .prefixlen = prefixlen };
+
+	if (bpf_map_update_elem(ban6, &addr, &ban, BPF_ANY))
+		abort();
+}
+
+static void test_a_prefix_ban_covers_its_whole_network(void)
+{
+	struct in6_addr network = v6("2001:db8:5:1::");
+	struct ban_entry ban;
+
+	put_prefix_ban6("2001:db8:5:1::", 64, BAN_FLAG_L7 | BAN_FLAG_PREFIX);
+	CHECK(packet_v6(v6("2001:db8:5:1::7")) == XDP_PASS_RESULT);
+
+	limits.v6_ban_prefix = 64;
+	push_limits();
+	CHECK(packet_v6(v6("2001:db8:5:1::7")) == XDP_DROP_RESULT);
+	CHECK(packet_v6(v6("2001:db8:5:1:ffff:ffff:ffff:ffff")) == XDP_DROP_RESULT);
+	CHECK(packet_v6(v6("2001:db8:5:2::7")) == XDP_PASS_RESULT);
+	CHECK(!bpf_map_lookup_elem(ban6, &network, &ban) && ban.dropped_packets == 2);
+
+	/* The bare network address of a /128 ban is no prefix ban. */
+	put_prefix_ban6("2001:db8:5:3::", 0, BAN_FLAG_L7);
+	CHECK(packet_v6(v6("2001:db8:5:3::")) == XDP_DROP_RESULT);
+	CHECK(packet_v6(v6("2001:db8:5:3::1")) == XDP_PASS_RESULT);
+
+	/* Written for another width, so the masked lookup never finds it. */
+	put_prefix_ban6("2001:db8:6::", 48, BAN_FLAG_L7 | BAN_FLAG_PREFIX);
+	CHECK(packet_v6(v6("2001:db8:6::9")) == XDP_PASS_RESULT);
+	limits.v6_ban_prefix = 48;
+	push_limits();
+	CHECK(packet_v6(v6("2001:db8:6:ffff::9")) == XDP_DROP_RESULT);
+	reset_limits();
+}
+
 static void test_expired_bans_stop_dropping(void)
 {
 	__u32 addr = v4("192.0.2.2");
@@ -1934,6 +1972,7 @@ int main(int argc, char **argv)
 	test_malformed_frames_drop();
 	test_non_ip_passes();
 	test_bans_count_their_own_drops();
+	test_a_prefix_ban_covers_its_whole_network();
 	test_expired_bans_stop_dropping();
 	test_a_short_ban_expires_while_it_is_being_enforced();
 	test_permanent_bans_never_expire();

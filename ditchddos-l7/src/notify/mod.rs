@@ -1,16 +1,88 @@
 mod detect;
 mod discord;
 mod notifier;
+mod ntfy;
+mod outbox;
+mod plain;
+mod smtp;
 mod topk;
 
 pub use detect::{AttackDetector, Incident, IncidentKind, Observation, Rates, TopLists, Totals};
 pub use discord::{Discord, Message, MessageSlot, escape_markdown};
 pub use notifier::{
-    ClusterIncident, LocalSource, Notifier, NotifierService, TestDelivery, UnderAttackEvent,
+    ChannelKind, ClusterIncident, LocalSource, Notifier, NotifierService, TestDelivery,
+    UnderAttackEvent,
 };
+pub use ntfy::Ntfy;
+pub use plain::plain;
+pub use smtp::Mailer;
 pub use topk::Hitter;
 
-use crate::config::{ConfigEngine, DitchConfig, TlsCertConfig, normalize_domain};
+use crate::config::{
+    ConfigEngine, DitchConfig, NotificationEvent, NotificationsConfig, TlsCertConfig,
+    normalize_domain,
+};
+
+/// Every way the panel notifies. Tests point each at a local server.
+#[derive(Debug, Clone, Default)]
+pub struct Channels {
+    pub discord: Discord,
+    pub ntfy: Ntfy,
+    pub email: Mailer,
+}
+
+impl Channels {
+    #[must_use]
+    pub fn with_discord(discord: Discord) -> Self {
+        Self {
+            discord,
+            ..Self::default()
+        }
+    }
+
+    fn retain(&self, config: &NotificationsConfig) {
+        self.discord.retain(&config.discord);
+        self.ntfy.retain(&config.ntfy);
+        self.email.retain(&config.email);
+    }
+
+    /// Discord is left out: its messages are posted with a slot so later updates can edit them.
+    fn send_unedited(
+        &self,
+        config: &NotificationsConfig,
+        event: NotificationEvent,
+        domain: Option<&str>,
+        message: &Message,
+    ) {
+        for ntfy in config.ntfy.iter().filter(|ntfy| ntfy.wants(event, domain)) {
+            self.ntfy.send(ntfy, message);
+        }
+        for email in config
+            .email
+            .iter()
+            .filter(|email| email.wants(event, domain))
+        {
+            self.email.send(email, message);
+        }
+    }
+
+    fn send(
+        &self,
+        config: &NotificationsConfig,
+        event: NotificationEvent,
+        domain: Option<&str>,
+        message: &Message,
+    ) {
+        for hook in config
+            .discord
+            .iter()
+            .filter(|hook| hook.wants(event, domain))
+        {
+            self.discord.post(hook, message);
+        }
+        self.send_unedited(config, event, domain, message);
+    }
+}
 use crate::telemetry::Telemetry;
 use crate::tls::{AcmeManager, CertRegistry, RenewalStatus};
 use crate::under_attack::{OpenIncident, Scope, Source, UnderAttack};

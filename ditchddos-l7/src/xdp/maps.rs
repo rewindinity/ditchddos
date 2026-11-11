@@ -46,6 +46,7 @@ pub const PRESET_SLOTS: u32 = 32;
 
 pub const BAN_FLAG_STORED: u8 = 0x1;
 pub const BAN_FLAG_L7: u8 = 0x2;
+pub const BAN_FLAG_PREFIX: u8 = 0x4;
 
 pub const CIDR_ACTION_PASS: u8 = 0;
 pub const CIDR_ACTION_DROP: u8 = 1;
@@ -84,7 +85,7 @@ pub const DROP_SLOTS: [(u8, &str); 17] = [
 
 const BAN_ENTRY_SIZE: usize = 24;
 const XDP_LIMITS_SIZE: usize = 128;
-const LIMIT_FIELDS: usize = 13;
+const LIMIT_FIELDS: usize = 14;
 const AMP_PORT_SLOTS: u32 = 65_536;
 /// Bounds what a flood of distinct addresses can make L7 remember about who banned them.
 const MAX_BAN_ORIGINS: usize = 1 << 16;
@@ -334,6 +335,8 @@ pub struct BanEntry {
     pub dropped_packets: u64,
     pub preset_id: u8,
     pub flags: u8,
+    /// With [`BAN_FLAG_PREFIX`], the IPv6 key is a network this long.
+    pub prefixlen: u8,
 }
 
 impl BanEntry {
@@ -343,6 +346,7 @@ impl BanEntry {
         bytes[8..16].copy_from_slice(&self.dropped_packets.to_ne_bytes());
         bytes[16] = self.preset_id;
         bytes[17] = self.flags;
+        bytes[18] = self.prefixlen;
         bytes
     }
 
@@ -352,6 +356,7 @@ impl BanEntry {
             dropped_packets: u64::from_ne_bytes(bytes.get(8..16)?.try_into().ok()?),
             preset_id: *bytes.get(16)?,
             flags: *bytes.get(17)?,
+            prefixlen: *bytes.get(18)?,
         })
     }
 
@@ -375,6 +380,7 @@ impl BanEntry {
             remaining_secs: self.remaining_secs(now_ns),
             dropped_packets: self.dropped_packets,
             creator: Some(creator),
+            prefix_len: (self.flags & BAN_FLAG_PREFIX != 0).then_some(self.prefixlen),
         }
     }
 }
@@ -395,6 +401,7 @@ impl XdpLimitValues {
             self.v4_prefix,
             self.v6_prefix,
             self.v6_max_ext,
+            self.v6_ban_prefix,
         ]
     }
 
@@ -413,6 +420,7 @@ impl XdpLimitValues {
             v4_prefix: fields[10],
             v6_prefix: fields[11],
             v6_max_ext: fields[12],
+            v6_ban_prefix: fields[13],
         }
     }
 
@@ -1094,6 +1102,25 @@ impl XdpMaps {
         Ok(found.then(|| BanEntry::from_bytes(&value)).flatten())
     }
 
+    /// The ban of `ip` itself, or of the IPv6 client prefix holding it.
+    fn find_ban(&self, ip: IpAddr) -> io::Result<Option<(IpAddr, BanEntry)>> {
+        let ip = ip.to_canonical();
+        if let Some(entry) = self.read_ban(ip)? {
+            return Ok(Some((ip, entry)));
+        }
+        let (IpAddr::V6(v6), prefix) = (ip, crate::net::client_prefix_v6()) else {
+            return Ok(None);
+        };
+        if prefix >= 128 {
+            return Ok(None);
+        }
+        let network = IpAddr::V6(crate::net::mask_v6(v6, prefix));
+        Ok(self
+            .read_ban(network)?
+            .filter(|entry| entry.flags & BAN_FLAG_PREFIX != 0 && entry.prefixlen == prefix)
+            .map(|entry| (network, entry)))
+    }
+
     fn write_ban(&self, ip: IpAddr, entry: BanEntry) -> io::Result<()> {
         match ip {
             IpAddr::V4(ip) => self.banlist_v4.update(&ip.octets(), &entry.to_bytes()),
@@ -1108,12 +1135,16 @@ impl XdpMaps {
         }
     }
 
-    /// A rule never replaces a live manual ban, which would shorten what an operator decided.
-    /// Returns the expiry written, if any.
-    fn store_ban(&self, request: BanRequest, now: u64) -> io::Result<Option<u64>> {
+    /// A rule never replaces a live manual ban, which would shorten what an operator decided. An
+    /// IPv6 address is banned with its client prefix. Returns the key and expiry written, if any.
+    fn store_ban(&self, request: BanRequest, now: u64) -> io::Result<Option<(IpAddr, u64)>> {
         let ip = request.ip.to_canonical();
+        let (key, prefixlen) = match (ip, crate::net::ban_prefix(ip)) {
+            (IpAddr::V6(v6), Some(prefix)) => (IpAddr::V6(crate::net::mask_v6(v6, prefix)), prefix),
+            _ => (ip, 0),
+        };
         let duration = u64::try_from(request.duration.as_nanos()).unwrap_or(u64::MAX);
-        let existing = self.read_ban(ip)?;
+        let existing = self.read_ban(key)?;
         if existing.is_some_and(|ban| ban.preset_id == PRESET_MANUAL && ban.is_live(now)) {
             return Ok(None);
         }
@@ -1121,15 +1152,20 @@ impl XdpMaps {
         // Zero would turn this into a permanent ban.
         let expires_at_ns = now.saturating_add(duration).max(1);
         self.write_ban(
-            ip,
+            key,
             BanEntry {
                 expires_at_ns,
                 dropped_packets: existing.map_or(0, |ban| ban.dropped_packets),
                 preset_id: request.preset as u8,
-                flags: BAN_FLAG_L7,
+                flags: if prefixlen == 0 {
+                    BAN_FLAG_L7
+                } else {
+                    BAN_FLAG_L7 | BAN_FLAG_PREFIX
+                },
+                prefixlen,
             },
         )?;
-        Ok(Some(expires_at_ns))
+        Ok(Some((key, expires_at_ns)))
     }
 
     /// Writes a ban of L7's manual list, converting its wall-clock expiry to the kernel's clock.
@@ -1166,6 +1202,7 @@ impl XdpMaps {
                 dropped_packets: existing.map_or(0, |ban| ban.dropped_packets),
                 preset_id: PRESET_MANUAL,
                 flags: BAN_FLAG_STORED,
+                prefixlen: 0,
             },
         )?;
         Ok(true)
@@ -1266,7 +1303,7 @@ impl XdpMaps {
 
     #[must_use]
     pub fn live_ban(&self, ip: IpAddr) -> Option<BanPreset> {
-        let entry = self.read_ban(ip.to_canonical()).ok().flatten()?;
+        let (_, entry) = self.find_ban(ip).ok().flatten()?;
         if !entry.is_live(sys::monotonic_ns()) {
             return None;
         }
@@ -1342,9 +1379,8 @@ impl BanSink for XdpMaps {
     fn ban_for_rule(&self, request: BanRequest, rule: &str) {
         let now = sys::monotonic_ns();
         match self.store_ban(request, now) {
-            Ok(Some(expires_at_ns)) => {
-                self.origins
-                    .record(request.ip.to_canonical(), rule, expires_at_ns, now);
+            Ok(Some((key, expires_at_ns))) => {
+                self.origins.record(key, rule, expires_at_ns, now);
             }
             Ok(None) => {}
             Err(err) => warn!(%err, ip = %request.ip, "Failed to write an XDP ban"),
@@ -1442,12 +1478,10 @@ impl XdpControl for XdpMaps {
     }
 
     fn unban(&self, ip: IpAddr) -> bool {
-        let ip = ip.to_canonical();
-        let live = self
-            .read_ban(ip)
-            .ok()
-            .flatten()
-            .is_some_and(|entry| entry.is_live(sys::monotonic_ns()));
+        let Some((ip, entry)) = self.find_ban(ip).ok().flatten() else {
+            return false;
+        };
+        let live = entry.is_live(sys::monotonic_ns());
         match self.delete_ban(ip) {
             Ok(deleted) => deleted && live,
             Err(err) => {
@@ -1528,6 +1562,7 @@ mod tests {
             ("PRESET_SYNPROXY", PRESET_SYNPROXY),
             ("BAN_FLAG_STORED", BAN_FLAG_STORED),
             ("BAN_FLAG_L7", BAN_FLAG_L7),
+            ("BAN_FLAG_PREFIX", BAN_FLAG_PREFIX),
             ("CIDR_ACTION_PASS", CIDR_ACTION_PASS),
             ("CIDR_ACTION_DROP", CIDR_ACTION_DROP),
         ] {
@@ -1615,6 +1650,7 @@ mod tests {
             dropped_packets: 0,
             preset_id: PRESET_DITCHDDOS,
             flags,
+            prefixlen: 0,
         };
         origins.record(ip, "path-7", 500, 100);
 
@@ -1695,7 +1731,8 @@ mod tests {
             expires_at_ns: 0x0102_0304_0506_0708,
             dropped_packets: 0x1112_1314_1516_1718,
             preset_id: PRESET_RATELIMIT,
-            flags: BAN_FLAG_STORED,
+            flags: BAN_FLAG_STORED | BAN_FLAG_PREFIX,
+            prefixlen: 56,
         };
 
         let bytes = entry.to_bytes();
@@ -1703,8 +1740,9 @@ mod tests {
         assert_eq!(bytes[..8], entry.expires_at_ns.to_ne_bytes());
         assert_eq!(bytes[8..16], entry.dropped_packets.to_ne_bytes());
         assert_eq!(bytes[16], PRESET_RATELIMIT);
-        assert_eq!(bytes[17], BAN_FLAG_STORED);
-        assert_eq!(bytes[18..], [0; 6]);
+        assert_eq!(bytes[17], BAN_FLAG_STORED | BAN_FLAG_PREFIX);
+        assert_eq!(bytes[18], 56);
+        assert_eq!(bytes[19..], [0; 5]);
         assert_eq!(BanEntry::from_bytes(&bytes), Some(entry));
     }
 
@@ -1769,6 +1807,7 @@ mod tests {
             dropped_packets: 0,
             preset_id: PRESET_MANUAL,
             flags: 0,
+            prefixlen: 0,
         };
 
         assert!(permanent.is_live(u64::MAX));
@@ -1782,6 +1821,7 @@ mod tests {
             dropped_packets: 0,
             preset_id: PRESET_DITCHDDOS,
             flags: 0,
+            prefixlen: 0,
         };
 
         assert!(entry.is_live(4_999_999_999));

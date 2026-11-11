@@ -923,6 +923,19 @@ input[type="file"]::file-selector-button {
   background: var(--sunken);
 }
 
+.channel-kind {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+  margin: 0;
+  font-size: 0.875rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+
 .backend-health {
   display: grid;
   gap: 2px;

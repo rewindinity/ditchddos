@@ -87,6 +87,7 @@ async fn start(adjust: impl FnOnce(&mut DitchConfig)) -> Harness {
     .build();
 
     let server = PanelServer::start(PanelContext {
+        threats: ditchddos_l7::threats::ThreatStore::load(layout.threats_file()),
         engine: engine.clone(),
         layout: layout.clone(),
         ip_sets: ip_sets.clone(),
@@ -1922,6 +1923,7 @@ async fn start_with_bind(panel: PanelConfig, bind: &str) -> Result<PanelServer, 
     let ip_sets = IpSetManager::load_from_layout(&layout).await.expect("sets");
 
     PanelServer::start(PanelContext {
+        threats: ditchddos_l7::threats::ThreatStore::load(layout.threats_file()),
         manager: ClusterManager::new(engine.clone(), layout.clone()),
         engine,
         layout,

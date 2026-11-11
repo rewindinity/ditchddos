@@ -154,6 +154,7 @@ has a default, so a file needs only what differs; the panel edits all of it. A n
 | `node_id`          | Unique per node: telemetry rows and `ditch_configs` rows are keyed by it.                                                  |
 | `server_secret_key`| Signs clearance cookies and challenge tokens. Generated when missing or weak; shared across a cluster.                      |
 | `listeners`        | Bind addresses, ACME contact, connection limits, HTTP/1.1, HTTP/2 and QUIC limits, trusted proxies and PROXY protocol.     |
+| `ipv6`             | `client_prefix` (64), the IPv6 prefix counted and banned as one client, and the node's `prefer` switch, below.             |
 | `panel`            | Admin username, password hash, TOTP, session lifetime, `host`, `tls`, `appearance`, `api_tokens` and `backups`, below.      |
 | `cluster`          | `api_key`, `worker_nodes` (panel), `api_bind` (worker), `tls` with `cert_path`, `key_path`, `ca_path` for mTLS.            |
 | `acme`             | `auto_renew` (on) and `renew_before_days` (7), which a domain may override.                                                |
@@ -161,7 +162,7 @@ has a default, so a file needs only what differs; the panel edits all of it. A n
 | `telemetry`        | `mode` (`off`, `overall`, `full`), `postgres_url`, retention.                                                              |
 | `metrics`          | `enabled` (on), `bind` (`127.0.0.1:9100`), `bearer_token`, `tls`.                                                          |
 | `logging`          | `format`: `text` or `json`.                                                                                                |
-| `notifications`    | Discord webhooks (kept on the panel node) and the attack detection thresholds every WAF node uses.                         |
+| `notifications`    | `discord`, `ntfy` and `email` channels (kept on the panel node) and the attack detection thresholds every WAF node uses.   |
 | `feeds`            | Lists that update themselves into `ipsets/`, and the country sets, below.                                                  |
 | `under_attack`     | How Under Attack mode challenges and tightens, and when it turns on by itself, below.                                     |
 | `cache`            | This node's `disk` tier for large cached objects, below. Never pushed by a panel.                                         |
@@ -173,6 +174,28 @@ has a default, so a file needs only what differs; the panel edits all of it. A n
 `0.0.0.0:8998`, `max_connections` from `RLIMIT_NOFILE` (the unit raises it to 1048576),
 `max_connections_per_ip` 256, `http1` header timeout 10 s, keep-alive 30 s and 1000 requests per
 connection, `http2` 128 streams, `quic` 128 streams and a `Retry` above 256 handshakes in progress.
+
+A listener on `[::]` always takes IPv4 too, whatever `net.ipv6.bindv6only` says, and IPv4 clients
+show as plain IPv4 everywhere. With `ipv6.prefer` (a node setting, read at start) a listener on
+`0.0.0.0` becomes `[::]` the same way, unless the kernel has no IPv6, and backends, feeds, cluster
+nodes and notification servers are dialled IPv6 first. Every outbound connection tries the next
+address after 250 ms (RFC 8305), so a broken route of one family costs a moment, not the timeout.
+`ipv6.client_prefix` (32 to 128) is what rate limits, per-address connection caps, the path scanner
+and the pre-attack trust list count as one client. An automatic ban of an IPv6 address covers that
+prefix too, and XDP drops the whole network, unless the prefix would reach this node, a cluster node
+or a trusted proxy, in which case only the address is banned.
+
+Each notification channel names its `events` and, optionally, the `domains` it is for:
+
+- `discord`: `webhook_url` and `mentions`, roles as `<@&ID>` and users as `<@ID>`, pinged when an
+  attack starts or an alert fires. A single `mention_role_id` from older files is still read.
+- `ntfy`: `server_url` (`https://ntfy.sh`), `topic`, `access_token` or `username` and `password`,
+  `priority` (`high`) for attacks and alerts, other messages at most `default`, and `tags`.
+- `email`: `smtp_host`, `smtp_port` (587), `tls` (`starttls`, `tls` or `none`), `username` and
+  `password`, `from` and `to`. `none` signs in only to a relay on this host.
+
+Discord messages of an attack are edited in place while it lasts; ntfy and email get its start and
+its summary. Secrets are write-only in the panel and redacted in exports.
 `trusted_proxies` lists CIDRs or sets in `ipsets/proxies/`; only those may name the client, through
 `client_ip_header` (`x-forwarded-for`, `forwarded` or `none`) or `proxy_protocol` (`off`, `v1`, `v2`,
 `any`, or per listener as `{ "http": …, "https": … }`).

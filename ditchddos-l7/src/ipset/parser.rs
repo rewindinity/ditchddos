@@ -86,12 +86,13 @@ pub fn parse_range_entry(entry: &str) -> Option<(IpAddr, IpAddr)> {
 }
 
 /// Host bits are truncated, matching `ipset`. IPv4-mapped entries become IPv4 because lookups
-/// canonicalize mapped client addresses, so an entry kept as IPv6 could never match.
+/// canonicalize mapped client addresses, so an entry kept as IPv6 could never match. IPv6 may be
+/// bracketed, as in URLs and logs.
 #[must_use]
 pub fn parse_cidr_entry(entry: &str) -> Option<IpNetwork> {
     let (address, prefix) = match entry.split_once('/') {
-        Some((address, prefix)) => (address.parse().ok()?, Some(parse_prefix_len(prefix)?)),
-        None => (entry.parse().ok()?, None),
+        Some((address, prefix)) => (parse_address(address)?, Some(parse_prefix_len(prefix)?)),
+        None => (parse_address(entry)?, None),
     };
 
     let (address, prefix) = match address {
@@ -106,6 +107,16 @@ pub fn parse_cidr_entry(entry: &str) -> Option<IpNetwork> {
     };
 
     IpNetwork::new_truncate(address, prefix).ok()
+}
+
+fn parse_address(raw: &str) -> Option<IpAddr> {
+    match raw
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+    {
+        Some(inner) => inner.parse::<std::net::Ipv6Addr>().ok().map(IpAddr::V6),
+        None => raw.parse().ok(),
+    }
 }
 
 /// `u8::from_str` alone would also accept a leading `+`.
@@ -127,6 +138,20 @@ mod tests {
             prefix.parse().expect("test prefix"),
         )
         .expect("test network has no host bits")
+    }
+
+    #[test]
+    fn bracketed_ipv6_is_read_as_in_a_url() {
+        assert_eq!(
+            parse_cidr_entry("[2001:db8::1]"),
+            Some(network("2001:db8::1/128"))
+        );
+        assert_eq!(
+            parse_cidr_entry("[2001:DB8:0:0:1::]/48"),
+            Some(network("2001:db8::/48"))
+        );
+        assert_eq!(parse_cidr_entry("[192.0.2.1]"), None);
+        assert_eq!(parse_cidr_entry("[2001:db8::1"), None);
     }
 
     #[test]

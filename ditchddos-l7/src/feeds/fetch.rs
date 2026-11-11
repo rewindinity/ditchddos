@@ -13,7 +13,6 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -307,7 +306,7 @@ impl Fetcher {
     }
 
     async fn connect(&self, url: &FeedUrl) -> Result<Box<dyn Stream>, String> {
-        let tcp = TcpStream::connect((url.host.as_str(), url.port))
+        let tcp = crate::net::connect_tcp(&url.host, url.port)
             .await
             .map_err(|err| format!("cannot connect to {}: {err}", url.authority()))?;
         let _ = tcp.set_nodelay(true);

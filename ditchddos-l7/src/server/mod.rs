@@ -344,13 +344,13 @@ impl L7ServerBuilder {
             }
         };
 
-        let http_listener =
-            TcpListener::bind(requested_http)
-                .await
-                .map_err(|source| ServerError::BindTcp {
-                    addr: requested_http,
-                    source,
-                })?;
+        let prefer_ipv6 = self.config_engine.load().ipv6.prefer;
+        let http_listener = crate::net::listen(requested_http, prefer_ipv6)
+            .await
+            .map_err(|source| ServerError::BindTcp {
+                addr: requested_http,
+                source,
+            })?;
         let http_addr = http_listener
             .local_addr()
             .map_err(|source| ServerError::BindTcp {
@@ -363,6 +363,7 @@ impl L7ServerBuilder {
         let (https_listener, https_tcp_addr, quic_endpoint, https_udp_addr) =
             bind_https_tcp_and_quic_udp(
                 requested_https,
+                prefer_ipv6,
                 quic::server_config(quic_base.clone(), &self.config_engine.load()),
                 &quic_cids,
             )
@@ -574,7 +575,7 @@ fn quic_endpoint(
     let mut endpoint_config = quinn::EndpointConfig::default();
     let keys = keys.clone();
     endpoint_config.cid_generator(move || keys.generator());
-    let socket = std::net::UdpSocket::bind(addr)?;
+    let socket = crate::net::bind_udp(addr, false)?;
     quinn::Endpoint::new(
         endpoint_config,
         Some(quic_cfg),
@@ -585,19 +586,19 @@ fn quic_endpoint(
 
 async fn bind_https_tcp_and_quic_udp(
     requested_https: SocketAddr,
+    prefer_ipv6: bool,
     quic_cfg: quinn::ServerConfig,
     quic_cids: &QuicCidKeys,
 ) -> Result<(TcpListener, SocketAddr, quinn::Endpoint, SocketAddr), ServerError> {
     let mut attempts_remaining: usize = if requested_https.port() == 0 { 8 } else { 1 };
 
     loop {
-        let tcp_listener =
-            TcpListener::bind(requested_https)
-                .await
-                .map_err(|source| ServerError::BindTcp {
-                    addr: requested_https,
-                    source,
-                })?;
+        let tcp_listener = crate::net::listen(requested_https, prefer_ipv6)
+            .await
+            .map_err(|source| ServerError::BindTcp {
+                addr: requested_https,
+                source,
+            })?;
         let tcp_addr = tcp_listener
             .local_addr()
             .map_err(|source| ServerError::BindTcp {

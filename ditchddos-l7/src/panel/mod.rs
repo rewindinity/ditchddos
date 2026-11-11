@@ -16,8 +16,8 @@ mod secrets;
 mod settings;
 mod stats;
 mod threats;
-mod tokens;
 pub(crate) mod tls;
+mod tokens;
 pub(crate) mod totp;
 mod under_attack;
 mod xdp;
@@ -41,7 +41,6 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use thiserror::Error;
-use tokio::net::TcpListener;
 use tokio::sync::{Mutex, Semaphore, watch};
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
@@ -167,6 +166,13 @@ impl PanelServer {
         context: PanelContext,
         discord: Discord,
     ) -> Result<Self, PanelError> {
+        Self::start_with_channels(context, crate::notify::Channels::with_discord(discord)).await
+    }
+
+    pub async fn start_with_channels(
+        context: PanelContext,
+        channels: crate::notify::Channels,
+    ) -> Result<Self, PanelError> {
         let config = context.engine.snapshot();
         let requested = panel_bind(&config, context.mode)?;
         let panel_tls = tls::PanelTls::start(
@@ -181,7 +187,7 @@ impl PanelServer {
             None => None,
         };
 
-        let listener = TcpListener::bind(requested)
+        let listener = crate::net::listen(requested, config.ipv6.prefer)
             .await
             .map_err(|source| PanelError::Bind {
                 addr: requested,
@@ -207,7 +213,7 @@ impl PanelServer {
                     certs: Some(Arc::clone(&local.refresh.certs)),
                     xdp_active: local.xdp_active,
                 }),
-            discord,
+            channels,
         )
         .with_under_attack(under_attack.clone());
         let notifier_service = notifier.spawn();
@@ -247,7 +253,8 @@ impl PanelServer {
             max_connections: MAX_CONNECTIONS,
             keep_alive: true,
         };
-        let restore_points = restore_points::spawn_schedule(Arc::clone(&panel), shutdown_rx.clone());
+        let restore_points =
+            restore_points::spawn_schedule(Arc::clone(&panel), shutdown_rx.clone());
         let task = tokio::spawn(run_admin_listener(
             listener,
             acceptor,

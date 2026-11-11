@@ -440,13 +440,14 @@ async fn json_body<T: DeserializeOwned>(req: Request<Incoming>) -> Result<T, Ref
     serde_json::from_slice(&bytes).map_err(Refusal::bad_request)
 }
 
-const NODE_SECTIONS: [&str; 6] = [
+const NODE_SECTIONS: [&str; 7] = [
     "listeners",
     "panel",
     "acme",
     "cache",
     "observability",
     "cluster",
+    "ipv6",
 ];
 
 fn download(bytes: Vec<u8>, content_type: &'static str, file: &str) -> ApiResponse {
@@ -880,10 +881,12 @@ impl Panel {
                 Ok(selection) => reply(self.forget_threats(&selection)),
                 Err(refused) => reply(Err::<(), _>(refused)),
             },
-            (&Method::PUT, ["settings", "scan"]) => match json_body::<crate::config::ScanProtectionConfig>(req).await {
-                Ok(update) => reply(self.update_scan_protection(update).await),
-                Err(refused) => reply(Err::<(), _>(refused)),
-            },
+            (&Method::PUT, ["settings", "scan"]) => {
+                match json_body::<crate::config::ScanProtectionConfig>(req).await {
+                    Ok(update) => reply(self.update_scan_protection(update).await),
+                    Err(refused) => reply(Err::<(), _>(refused)),
+                }
+            }
             (&Method::PUT, ["settings", "threats"]) => match json_body(req).await {
                 Ok(update) => reply(self.update_threat_settings(update).await),
                 Err(refused) => reply(Err::<(), _>(refused)),
@@ -960,6 +963,7 @@ impl Panel {
             "acme" => apply!(update_acme),
             "cache" => apply!(update_cache),
             "observability" => apply!(update_observability),
+            "ipv6" => apply!(update_ipv6),
             _ => apply!(update_cluster),
         }
     }
@@ -1818,9 +1822,7 @@ impl Panel {
         let action = match sync.action.as_deref() {
             Some(action @ ("pass" | "drop" | "continue")) => action.to_owned(),
             Some(_) => {
-                return Err(Refusal::unprocessable(
-                    "action is pass, drop or continue",
-                ));
+                return Err(Refusal::unprocessable("action is pass, drop or continue"));
             }
             None if sync.pass && sync.enabled => "pass".to_owned(),
             None if sync.pass => "continue".to_owned(),

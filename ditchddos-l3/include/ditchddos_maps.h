@@ -58,13 +58,16 @@
 #define BAN_FLAG_STORED 0x1
 /* Written by an L7 rule, which tells such a ban apart from one made with `ditchddos-xdp ban`. */
 #define BAN_FLAG_L7 0x2
+/* The key is an IPv6 network of prefixlen bits, matched against xdp_limits.v6_ban_prefix. */
+#define BAN_FLAG_PREFIX 0x4
 
 struct ban_entry {
 	__u64 expires_at_ns; /* bpf_ktime_get_ns() clock, 0 = permanent */
 	__u64 dropped_packets;
 	__u8 preset_id;
 	__u8 flags;
-	__u8 reserved[6];
+	__u8 prefixlen;
+	__u8 reserved[5];
 };
 
 struct cidr_rule {
@@ -98,7 +101,9 @@ struct xdp_limits {
 	__u64 v4_prefix;
 	__u64 v6_prefix;
 	__u64 v6_max_ext;
-	__u64 reserved[3];
+	/* 0 or 128: IPv6 bans hold single addresses only. */
+	__u64 v6_ban_prefix;
+	__u64 reserved[2];
 };
 
 /* IPv4 sources are stored as ::ffff:a.b.c.d, so that both families share one path. */

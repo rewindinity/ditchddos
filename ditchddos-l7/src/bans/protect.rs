@@ -92,7 +92,7 @@ fn parse_network(raw: &str) -> Option<IpNetwork> {
     raw.parse::<BanTarget>().ok().map(BanTarget::network)
 }
 
-fn url_host_ip(url: &str) -> Option<IpAddr> {
+pub(crate) fn url_host_ip(url: &str) -> Option<IpAddr> {
     let authority = url.split_once("://")?.1.split('/').next()?;
     let host = match authority.strip_prefix('[') {
         Some(rest) => rest.split_once(']')?.0,

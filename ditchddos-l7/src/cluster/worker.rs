@@ -32,7 +32,6 @@ use serde::Serialize;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use tokio::net::TcpListener;
 use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
@@ -168,7 +167,7 @@ impl WorkerApi {
             None => None,
         };
 
-        let listener = TcpListener::bind(requested)
+        let listener = crate::net::listen(requested, config.ipv6.prefer)
             .await
             .map_err(|source| ClusterError::Bind {
                 addr: requested,

@@ -201,10 +201,17 @@ impl XdpManager {
         {
             limits = Some(tighter.apply(&limits.unwrap_or_default()));
         }
+        let ban_prefix = config.ipv6.client_prefix;
         let Some(limits) = limits else {
+            // The CLI owns the other fields then, but only L7 knows the prefix its bans cover.
+            let mut current = self.maps.limits()?;
+            if current.v6_ban_prefix != u64::from(ban_prefix) {
+                current.v6_ban_prefix = u64::from(ban_prefix);
+                self.maps.write_limits(&current)?;
+            }
             return Ok(());
         };
-        let values = XdpLimitValues::from_config(&limits, ephemeral_port_floor());
+        let values = XdpLimitValues::from_config(&limits, ephemeral_port_floor(), ban_prefix);
         let rewritten = self.maps.write_limits(&values)?;
         let ports = self.maps.write_amp_ports(&limits.amp_ports)?;
         if rewritten || ports > 0 {
@@ -968,7 +975,11 @@ mod tests {
                 ("DE", SetKind::Geoip),
             ]
         );
-        assert!(selected[..2].iter().all(|set| set.rule.action == CIDR_ACTION_PASS));
+        assert!(
+            selected[..2]
+                .iter()
+                .all(|set| set.rule.action == CIDR_ACTION_PASS)
+        );
     }
 
     #[tokio::test]

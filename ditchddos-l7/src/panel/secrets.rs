@@ -68,6 +68,21 @@ fn redact_with(value: &mut Value, marker: &dyn Fn(&Value) -> String) {
     {
         redact_at(hook, &["webhook_url"], marker);
     }
+    for (list, fields) in [
+        ("/notifications/ntfy", &["access_token", "password"][..]),
+        ("/notifications/email", &["password"][..]),
+    ] {
+        for channel in value
+            .pointer_mut(list)
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            for field in fields {
+                redact_at(channel, &[field], marker);
+            }
+        }
+    }
     for token in value
         .pointer_mut("/panel/api_tokens")
         .and_then(Value::as_array_mut)
@@ -161,6 +176,29 @@ pub(super) fn restore(imported: &mut DitchConfig, current: &DitchConfig) {
                 .unwrap_or_default();
         }
     }
+    for ntfy in &mut imported.notifications.ntfy {
+        let old = current
+            .notifications
+            .ntfy
+            .iter()
+            .find(|old| old.name == ntfy.name);
+        if is_redacted(ntfy.access_token.as_deref()) {
+            ntfy.access_token = old.and_then(|old| old.access_token.clone());
+        }
+        if is_redacted(ntfy.password.as_deref()) {
+            ntfy.password = old.and_then(|old| old.password.clone());
+        }
+    }
+    for email in &mut imported.notifications.email {
+        if is_redacted(email.password.as_deref()) {
+            email.password = current
+                .notifications
+                .email
+                .iter()
+                .find(|old| old.name == email.name)
+                .and_then(|old| old.password.clone());
+        }
+    }
     // A token whose digest is gone could never be presented again, so it is dropped.
     imported.panel.api_tokens.retain_mut(|token| {
         if token.digest != REDACTED {
@@ -229,8 +267,25 @@ mod tests {
             webhook_url: "https://discord.com/api/webhooks/1/secret".to_string(),
             events: Vec::new(),
             domains: Vec::new(),
-            mention_role_id: None,
+            mentions: Vec::new(),
         }];
+        config.notifications.ntfy = vec![
+            serde_json::from_value(serde_json::json!({
+                "name": "phone", "topic": "t", "access_token": "tk_ntfy-secret",
+            }))
+            .expect("ntfy"),
+            serde_json::from_value(serde_json::json!({
+                "name": "self-hosted", "topic": "t", "username": "u", "password": "ntfy-password",
+            }))
+            .expect("ntfy"),
+        ];
+        config.notifications.email = vec![
+            serde_json::from_value(serde_json::json!({
+                "name": "mail", "smtp_host": "smtp.example.com", "username": "u",
+                "password": "smtp-password", "from": "a@example.com", "to": ["b@example.com"],
+            }))
+            .expect("email"),
+        ];
         config.feeds.sources = vec![
             serde_json::from_value(serde_json::json!({
                 "name": "dbip", "category": "geoip", "format": "csv",
@@ -267,6 +322,9 @@ mod tests {
             "ssssssss",
             "vendor-key",
             "token-digest-secret",
+            "tk_ntfy-secret",
+            "ntfy-password",
+            "smtp-password",
         ] {
             assert!(!text.contains(secret), "{secret} leaked");
         }

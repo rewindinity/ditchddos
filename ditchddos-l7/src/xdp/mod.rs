@@ -16,12 +16,13 @@ use tokio::runtime::Handle;
 
 pub use manager::{SyncReport, XdpManager};
 pub use maps::{
-    BAN_FLAG_L7, BAN_FLAG_STORED, CIDR_ACTION_DROP, CIDR_ACTION_PASS, CIDR_SET_MANAGED, CidrRule,
-    DROP_SLOTS, PASSED_SLOTS, PRESET_ANTI_AMP, PRESET_ASN, PRESET_BYTE_RATE, PRESET_DITCHDDOS,
-    PRESET_FRAGMENT, PRESET_GEOBLOCK, PRESET_ICMP, PRESET_L4_ANOMALY, PRESET_MALICIOUS,
-    PRESET_MANUAL, PRESET_MANUAL_BLOCK, PRESET_NONE, PRESET_QUIC_ANOMALY, PRESET_RATELIMIT,
-    PRESET_SLOTS, PRESET_SYNFLOOD, PRESET_SYNPROXY, PRESET_TLS_ANOMALY, PROXY_MAPS, QuicCell,
-    STAT_MALFORMED, STAT_NON_IP, STAT_PASSED, STAT_WHITELISTED, SynProxyCell, XdpError, XdpMaps,
+    BAN_FLAG_L7, BAN_FLAG_PREFIX, BAN_FLAG_STORED, CIDR_ACTION_DROP, CIDR_ACTION_PASS,
+    CIDR_SET_MANAGED, CidrRule, DROP_SLOTS, PASSED_SLOTS, PRESET_ANTI_AMP, PRESET_ASN,
+    PRESET_BYTE_RATE, PRESET_DITCHDDOS, PRESET_FRAGMENT, PRESET_GEOBLOCK, PRESET_ICMP,
+    PRESET_L4_ANOMALY, PRESET_MALICIOUS, PRESET_MANUAL, PRESET_MANUAL_BLOCK, PRESET_NONE,
+    PRESET_QUIC_ANOMALY, PRESET_RATELIMIT, PRESET_SLOTS, PRESET_SYNFLOOD, PRESET_SYNPROXY,
+    PRESET_TLS_ANOMALY, PROXY_MAPS, QuicCell, STAT_MALFORMED, STAT_NON_IP, STAT_PASSED,
+    STAT_WHITELISTED, SynProxyCell, XdpError, XdpMaps,
 };
 pub use offload::{spawn_offload, xdp_only_sets};
 pub use synproxy::{AutoSwitch, SynProxyController, listener_ports};
@@ -62,6 +63,9 @@ pub struct BanRecord {
     /// `None` from a node older than this field.
     #[serde(default)]
     pub creator: Option<BanCreator>,
+    /// Set when `ip` is the IPv6 network of a client prefix this long.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_len: Option<u8>,
 }
 
 /// `struct xdp_limits` without its spare fields, in the same order.
@@ -80,12 +84,19 @@ pub struct XdpLimitValues {
     pub v4_prefix: u64,
     pub v6_prefix: u64,
     pub v6_max_ext: u64,
+    /// L7's IPv6 client prefix, which automatic bans cover. Not part of `xdp.limits`.
+    #[serde(default)]
+    pub v6_ban_prefix: u64,
 }
 
 impl XdpLimitValues {
     /// `ephemeral_floor` stands in for a configuration that follows `ip_local_port_range`.
     #[must_use]
-    pub fn from_config(limits: &crate::config::XdpLimitsConfig, ephemeral_floor: u64) -> Self {
+    pub fn from_config(
+        limits: &crate::config::XdpLimitsConfig,
+        ephemeral_floor: u64,
+        v6_ban_prefix: u8,
+    ) -> Self {
         Self {
             rate_bytes: limits.rate_bytes,
             rate_burst: limits.rate_burst,
@@ -100,6 +111,7 @@ impl XdpLimitValues {
             v4_prefix: limits.v4_prefix,
             v6_prefix: limits.v6_prefix,
             v6_max_ext: limits.v6_max_ext,
+            v6_ban_prefix: u64::from(v6_ban_prefix),
         }
     }
 }
@@ -262,6 +274,8 @@ struct Ban {
     expires_at: Instant,
     preset: BanPreset,
     rule: Option<Arc<str>>,
+    /// The key is the IPv6 network of a client prefix this long.
+    prefix: Option<u8>,
 }
 
 #[derive(Debug)]
@@ -313,8 +327,25 @@ impl BanTable {
         self.inner.entries.retain(|_, ban| ban.expires_at > now);
     }
 
+    /// The key of the ban of `ip` itself, or of the IPv6 client prefix holding it.
+    fn find(&self, ip: IpAddr) -> Option<IpAddr> {
+        let ip = ip.to_canonical();
+        if self.inner.entries.contains_key(&ip) {
+            return Some(ip);
+        }
+        let (IpAddr::V6(v6), prefix) = (ip, crate::net::client_prefix_v6()) else {
+            return None;
+        };
+        let network = IpAddr::V6(crate::net::mask_v6(v6, prefix));
+        self.inner
+            .entries
+            .get(&network)
+            .is_some_and(|ban| ban.prefix == Some(prefix))
+            .then_some(network)
+    }
+
     fn live_ban(&self, ip: IpAddr) -> Option<BanPreset> {
-        let ban = self.inner.entries.get(&ip)?;
+        let ban = self.inner.entries.get(&self.find(ip)?)?;
         (ban.expires_at > Instant::now()).then_some(ban.preset)
     }
 
@@ -342,18 +373,26 @@ impl BanTable {
 impl BanTable {
     fn record(&self, request: BanRequest, rule: Option<&str>) {
         let now = Instant::now();
+        let ip = request.ip.to_canonical();
+        let (key, prefix) = match (ip, crate::net::ban_prefix(ip)) {
+            (IpAddr::V6(v6), Some(prefix)) => {
+                (IpAddr::V6(crate::net::mask_v6(v6, prefix)), Some(prefix))
+            }
+            _ => (ip, None),
+        };
         let entries = &self.inner.entries;
-        if entries.len() >= self.inner.capacity && !entries.contains_key(&request.ip) {
+        if entries.len() >= self.inner.capacity && !entries.contains_key(&key) {
             self.sweep_if_due(now);
             return;
         }
 
         entries.insert(
-            request.ip,
+            key,
             Ban {
                 expires_at: now + request.duration,
                 preset: request.preset,
                 rule: rule.map(Arc::from),
+                prefix,
             },
         );
     }
@@ -389,6 +428,7 @@ impl XdpControl for BanTable {
                         rule: rule.to_string(),
                     }
                 })),
+                prefix_len: entry.prefix,
             })
             .collect();
 
@@ -402,9 +442,8 @@ impl XdpControl for BanTable {
 
     fn unban(&self, ip: IpAddr) -> bool {
         let now = Instant::now();
-        self.inner
-            .entries
-            .remove(&ip)
+        self.find(ip)
+            .and_then(|key| self.inner.entries.remove(&key))
             .is_some_and(|(_, ban)| ban.expires_at > now)
     }
 
@@ -473,7 +512,7 @@ impl BanSink for BanBackend {
 impl BanLookup for BanBackend {
     fn live_ban(&self, ip: IpAddr) -> Option<BanPreset> {
         match self {
-            Self::Memory(table) => table.live_ban(ip.to_canonical()),
+            Self::Memory(table) => table.live_ban(ip),
             Self::Xdp(maps) => maps.live_ban(ip),
         }
     }
@@ -692,6 +731,7 @@ mod tests {
                 expires_at: Instant::now(),
                 preset: BanPreset::DitchDdos,
                 rule: None,
+                prefix: None,
             },
         );
 

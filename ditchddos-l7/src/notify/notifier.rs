@@ -1,3 +1,4 @@
+use super::Channels;
 use super::detect::{Incident, IncidentKind, Rates, TOP_LISTED, TopLists, Totals, layer_of};
 use super::discord::{
     COLOR_ALERT, COLOR_INFO, COLOR_RESOLVED, COLOR_WARNING, Discord, MAX_FIELD_CHARS, Message,
@@ -9,7 +10,7 @@ use crate::cluster::{ClusterManager, NodeStatus};
 use crate::config::{ConfigEngine, DiscordWebhookConfig, DitchConfig, NotificationEvent};
 use crate::tls::{AcmeManager, CertRegistry};
 use crate::under_attack::{OpenIncident, Scope, Source, UnderAttack};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
@@ -46,9 +47,18 @@ pub struct ClusterIncident {
     pub top: TopLists,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChannelKind {
+    Discord,
+    Ntfy,
+    Email,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TestDelivery {
-    pub webhook: String,
+    pub channel: ChannelKind,
+    pub name: String,
     pub error: Option<String>,
 }
 
@@ -133,7 +143,7 @@ struct Inner {
     engine: ConfigEngine,
     manager: ClusterManager,
     local: Option<LocalSource>,
-    discord: Discord,
+    channels: Channels,
     book: Mutex<Book>,
     under_attack: Mutex<Option<UnderAttack>>,
 }
@@ -164,14 +174,14 @@ impl Notifier {
         engine: ConfigEngine,
         manager: ClusterManager,
         local: Option<LocalSource>,
-        discord: Discord,
+        channels: Channels,
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
                 engine,
                 manager,
                 local,
-                discord,
+                channels,
                 book: Mutex::default(),
                 under_attack: Mutex::new(None),
             }),
@@ -261,7 +271,13 @@ impl Notifier {
         total
     }
 
-    pub async fn send_test(&self, name: Option<&str>) -> Vec<TestDelivery> {
+    /// Every configured channel of `kind`, or of any kind, named `name` or any name. A test pings
+    /// the mentions, which is what it checks.
+    pub async fn send_test(
+        &self,
+        kind: Option<ChannelKind>,
+        name: Option<&str>,
+    ) -> Vec<TestDelivery> {
         let config = self.inner.engine.snapshot();
         let message = Message {
             title: "DitchDDoS test message".to_string(),
@@ -270,23 +286,56 @@ impl Notifier {
                 escape_markdown(&config.node_id, 100)
             ),
             color: COLOR_INFO,
+            mention: true,
             ..Message::default()
         };
-        let sends = config
-            .notifications
+        let notifications = &config.notifications;
+        let chosen = |channel: ChannelKind, channel_name: &str| {
+            kind.is_none_or(|kind| kind == channel) && name.is_none_or(|name| name == channel_name)
+        };
+        let channels = &self.inner.channels;
+        let message = &message;
+        let discord = notifications
             .discord
             .iter()
-            .filter(|hook| name.is_none_or(|name| hook.name == name))
-            .map(|hook| {
-                let message = &message;
-                async move {
-                    TestDelivery {
-                        webhook: hook.name.clone(),
-                        error: self.inner.discord.send_and_wait(hook, message).await.err(),
-                    }
+            .filter(|hook| chosen(ChannelKind::Discord, &hook.name))
+            .map(|hook| async move {
+                TestDelivery {
+                    channel: ChannelKind::Discord,
+                    name: hook.name.clone(),
+                    error: channels.discord.send_and_wait(hook, message).await.err(),
                 }
             });
-        futures_util::future::join_all(sends).await
+        let ntfy = notifications
+            .ntfy
+            .iter()
+            .filter(|ntfy| chosen(ChannelKind::Ntfy, &ntfy.name))
+            .map(|ntfy| async move {
+                TestDelivery {
+                    channel: ChannelKind::Ntfy,
+                    name: ntfy.name.clone(),
+                    error: channels.ntfy.send_and_wait(ntfy, message).await.err(),
+                }
+            });
+        let email = notifications
+            .email
+            .iter()
+            .filter(|email| chosen(ChannelKind::Email, &email.name))
+            .map(|email| async move {
+                TestDelivery {
+                    channel: ChannelKind::Email,
+                    name: email.name.clone(),
+                    error: channels.email.send_and_wait(email, message).await.err(),
+                }
+            });
+        let (mut sent, ntfy, email) = futures_util::join!(
+            futures_util::future::join_all(discord),
+            futures_util::future::join_all(ntfy),
+            futures_util::future::join_all(email),
+        );
+        sent.extend(ntfy);
+        sent.extend(email);
+        sent
     }
 
     pub async fn poll(&self) {
@@ -360,8 +409,8 @@ impl Notifier {
         statuses: &[NodeStatus],
         now: u64,
     ) {
-        let webhooks = &config.notifications.discord;
-        self.inner.discord.retain(webhooks);
+        let channels = &self.inner.channels;
+        channels.retain(&config.notifications);
         let Ok(mut book) = self.inner.book.lock() else {
             return;
         };
@@ -371,7 +420,7 @@ impl Notifier {
                     .insert(node.clone(), report.domain_counters.clone());
             }
         }
-        let mut outgoing = book.track_incidents(config, reports, now, &self.inner.discord);
+        let mut outgoing = book.track_incidents(config, reports, now, channels);
         outgoing.extend(book.node_alerts(config, reports, statuses, now));
         outgoing.extend(book.certificate_alerts(reports, now));
         outgoing.extend(book.feed_alerts(reports));
@@ -379,12 +428,12 @@ impl Notifier {
         drop(book);
 
         for out in outgoing {
-            for hook in webhooks
-                .iter()
-                .filter(|hook| hook.wants(out.event, out.domain.as_deref()))
-            {
-                self.inner.discord.post(hook, &out.message);
-            }
+            channels.send(
+                &config.notifications,
+                out.event,
+                out.domain.as_deref(),
+                &out.message,
+            );
         }
     }
 }
@@ -659,7 +708,7 @@ impl Book {
         config: &DitchConfig,
         reports: &[(String, Result<NodeReport, String>)],
         now: u64,
-        discord: &Discord,
+        channels: &Channels,
     ) -> Vec<Outgoing> {
         let detection = &config.notifications.attack_detection;
         let stale_after = u64::from(detection.end_after_secs).max(MIN_STALE_SECS);
@@ -733,23 +782,22 @@ impl Book {
             if started.contains(&index) {
                 let message = tracked.view.start_message();
                 let event = tracked.view.event();
-                for hook in webhooks
-                    .iter()
-                    .filter(|hook| hook.wants(event, tracked.view.domain.as_deref()))
-                {
-                    if let Some(slot) = discord.post(hook, &message) {
+                let domain = tracked.view.domain.as_deref();
+                for hook in webhooks.iter().filter(|hook| hook.wants(event, domain)) {
+                    if let Some(slot) = channels.discord.post(hook, &message) {
                         tracked.messages.push((hook.name.clone(), slot));
                     }
                 }
+                channels.send_unedited(&config.notifications, event, domain, &message);
             } else if ended {
                 let edit = tracked.view.ended_message();
-                edit_all(discord, &tracked.messages, &find, &edit);
+                edit_all(&channels.discord, &tracked.messages, &find, &edit);
             } else if now.saturating_sub(tracked.last_update)
                 >= u64::from(detection.update_every_secs)
             {
                 tracked.last_update = now;
                 let edit = tracked.view.update_message(now);
-                edit_all(discord, &tracked.messages, &find, &edit);
+                edit_all(&channels.discord, &tracked.messages, &find, &edit);
             }
 
             if ended {
@@ -1262,7 +1310,7 @@ mod tests {
             engine.clone(),
             ClusterManager::new(engine, layout),
             None,
-            Discord::default(),
+            Channels::default(),
         )
     }
 

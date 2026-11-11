@@ -14,6 +14,7 @@ pub mod feeds;
 pub mod ipset;
 pub mod layout;
 pub mod metrics;
+pub mod net;
 pub mod notify;
 pub mod optimization;
 pub mod panel;

@@ -589,7 +589,7 @@ impl SetupAnswers {
                 webhook_url: url.to_owned(),
                 events: NotificationEvent::ALL.to_vec(),
                 domains: Vec::new(),
-                mention_role_id: None,
+                mentions: Vec::new(),
             });
         }
         Ok(())
@@ -750,7 +750,7 @@ mod tests {
             webhook_url: "https://discord.com/api/webhooks/1/t".to_string(),
             events: NotificationEvent::ALL.to_vec(),
             domains: Vec::new(),
-            mention_role_id: None,
+            mentions: Vec::new(),
         });
 
         let edit = SetupAnswers::from_config(&stored, None);

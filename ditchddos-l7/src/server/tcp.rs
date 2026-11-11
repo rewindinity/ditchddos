@@ -177,7 +177,7 @@ pub(crate) async fn run_http_tcp_listener(
             }
             accepted = listener.accept() => {
                 let (stream, peer_addr) = match accepted {
-                    Ok(pair) => pair,
+                    Ok((stream, peer)) => (stream, crate::net::canonical(peer)),
                     Err(err) => {
                         warn!(error = %err, "Transient error accepting plaintext HTTP TCP connection");
                         continue;
@@ -192,7 +192,7 @@ pub(crate) async fn run_http_tcp_listener(
                 drop(config);
 
                 let _ = stream.set_nodelay(true);
-                let local_addr = stream.local_addr().ok().or(local_fallback).unwrap_or(peer_addr);
+                let local_addr = stream.local_addr().ok().map(crate::net::canonical).or(local_fallback).unwrap_or(peer_addr);
                 let shared = shared.clone();
                 let mut conn_shutdown = shutdown_rx.clone();
 
@@ -252,7 +252,7 @@ pub(crate) async fn run_https_tcp_listener(
             }
             accepted = listener.accept() => {
                 let (stream, peer_addr) = match accepted {
-                    Ok(pair) => pair,
+                    Ok((stream, peer)) => (stream, crate::net::canonical(peer)),
                     Err(err) => {
                         warn!(error = %err, "Transient error accepting HTTPS TCP connection");
                         continue;
@@ -266,7 +266,7 @@ pub(crate) async fn run_https_tcp_listener(
                 drop(config);
 
                 let _ = stream.set_nodelay(true);
-                let local_addr = stream.local_addr().ok().or(local_fallback).unwrap_or(peer_addr);
+                let local_addr = stream.local_addr().ok().map(crate::net::canonical).or(local_fallback).unwrap_or(peer_addr);
                 let matrix = policy_matrix.clone();
                 let shared = shared.clone();
                 let mut conn_shutdown = shutdown_rx.clone();

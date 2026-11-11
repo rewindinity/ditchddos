@@ -64,6 +64,7 @@ pub struct DitchConfig {
     /// Server-wide HMAC secret key used to sign stateless clearance cookies and challenge tokens.
     pub server_secret_key: String,
     pub listeners: ListenerConfig,
+    pub ipv6: Ipv6Config,
     pub global_cache_max_bytes: u64,
     pub cache: super::NodeCacheConfig,
     pub telemetry: TelemetryConfig,
@@ -118,6 +119,10 @@ impl DitchConfig {
                 panel_bind: local.listeners.panel_bind.clone(),
                 ..self.listeners
             },
+            ipv6: Ipv6Config {
+                prefer: local.ipv6.prefer,
+                ..self.ipv6
+            },
             xdp: XdpConfig {
                 bpf_pin_dir: local.xdp.bpf_pin_dir.clone(),
                 node_limits: local.xdp.node_limits.clone(),
@@ -125,6 +130,8 @@ impl DitchConfig {
             },
             notifications: super::NotificationsConfig {
                 discord: local.notifications.discord.clone(),
+                ntfy: local.notifications.ntfy.clone(),
+                email: local.notifications.email.clone(),
                 ..self.notifications
             },
             ..self
@@ -161,6 +168,7 @@ impl Default for DitchConfig {
             node_id: "default".to_string(),
             server_secret_key: PLACEHOLDER_SERVER_SECRET.to_string(),
             listeners: ListenerConfig::default(),
+            ipv6: Ipv6Config::default(),
             global_cache_max_bytes: 1024 * 1024 * 1024, // 1 GiB
             cache: super::NodeCacheConfig::default(),
             telemetry: TelemetryConfig::default(),
@@ -243,6 +251,36 @@ impl Default for ListenerConfig {
             client_ip_header: ClientIpHeader::default(),
             proxy_protocol: ProxyProtocolConfig::default(),
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Ipv6Config {
+    /// Rate limits, connection caps, scanner and trust tracking count an IPv6 prefix this long as
+    /// one client, and automatic bans cover it. `128` keeps every address apart.
+    pub client_prefix: u8,
+    /// Node setting: listeners on `0.0.0.0` also take IPv6 on one dual-stack socket, and upstreams,
+    /// feeds and notifications dial IPv6 first. Listeners need a restart.
+    pub prefer: bool,
+}
+
+impl Default for Ipv6Config {
+    fn default() -> Self {
+        Self {
+            client_prefix: crate::net::DEFAULT_CLIENT_PREFIX_V6,
+            prefer: false,
+        }
+    }
+}
+
+impl Ipv6Config {
+    pub fn validate(&self) -> Result<(), String> {
+        let min = crate::net::MIN_CLIENT_PREFIX_V6;
+        if !(min..=128).contains(&self.client_prefix) {
+            return Err(format!("ipv6.client_prefix must be {min} to 128"));
+        }
+        Ok(())
     }
 }
 

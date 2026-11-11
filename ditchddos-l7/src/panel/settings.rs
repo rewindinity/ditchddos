@@ -3,7 +3,8 @@ use super::auth::random_hex;
 use super::{Panel, check_panel_config};
 use crate::cluster::{NodeStatus, check_cluster_config};
 use crate::config::{
-    CertPairConfig, ClusterTlsConfig, DitchConfig, ListenerConfig, LoggingConfig, PanelTlsConfig,
+    CertPairConfig, ClusterTlsConfig, DitchConfig, Ipv6Config, ListenerConfig, LoggingConfig,
+    PanelTlsConfig,
 };
 use crate::metrics::check_metrics_config;
 use crate::server::admin::Refusal;
@@ -96,6 +97,7 @@ fn restart_fields(boot: &DitchConfig, now: &DitchConfig) -> Vec<&'static str> {
         "listeners.panel_bind",
         boot.listeners.panel_bind != now.listeners.panel_bind,
     );
+    check("ipv6.prefer", boot.ipv6.prefer != now.ipv6.prefer);
     check(
         "panel.tls",
         boot.panel.tls.is_some() != now.panel.tls.is_some(),
@@ -137,6 +139,7 @@ impl Panel {
                 statuses: self.context.manager.statuses(),
             },
             "listeners": listeners,
+            "ipv6": config.ipv6,
             "panel": PanelSettings {
                 panel_bind: listeners.panel_bind.clone(),
                 host: config.panel.host.clone(),
@@ -200,6 +203,16 @@ impl Panel {
                 acme_staging: kept.acme_staging,
                 ..listeners
             };
+            Ok(())
+        })
+        .await
+    }
+
+    /// `client_prefix` reaches every worker; `prefer` stays on this node.
+    pub(super) async fn update_ipv6(&self, ipv6: Ipv6Config) -> Result<serde_json::Value, Refusal> {
+        ipv6.validate().map_err(Refusal::unprocessable)?;
+        self.edit_node(move |config| {
+            config.ipv6 = ipv6;
             Ok(())
         })
         .await

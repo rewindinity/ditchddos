@@ -4,20 +4,17 @@ use super::{BanPreset, WafDecision, WafRequest, WafRule, WafVerdict};
 use crate::config::{DomainConfig, RuleAction, WafAction};
 use dashmap::DashMap;
 use http::StatusCode;
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 
-/// One host usually controls a whole `/64`, so counting single addresses would let it rotate past
-/// the limit and fill the table.
+/// One host usually controls a whole IPv6 prefix, so counting single addresses would let it rotate
+/// past the limit and fill the table.
 pub(crate) fn rate_bucket(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V4(_) => ip,
-        IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from(u128::from(v6) & (u128::MAX << 64))),
-    }
+    crate::net::client_bucket(ip)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

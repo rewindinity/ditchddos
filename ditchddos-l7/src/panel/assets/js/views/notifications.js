@@ -32,28 +32,101 @@ const EVENTS = [
   ["under_attack_off", "Under Attack mode turned off"],
 ];
 const MODES = [["baseline", "Above normal traffic"], ["fixed", "Above fixed thresholds"]];
+const DOMAIN_EVENTS = ["attack_l7", "cert_renewal_failed", "cert_expiring", "under_attack_on", "under_attack_off"];
+const PRIORITIES = [["min", "Min"], ["low", "Low"], ["default", "Default"], ["high", "High"], ["urgent", "Urgent"]];
+const NTFY_AUTH = [["none", "None"], ["token", "Access token"], ["basic", "Username and password"]];
+const SMTP_TLS = [["starttls", "STARTTLS"], ["tls", "TLS"], ["none", "None (local relay only)"]];
+const SMTP_PORTS = { starttls: 587, tls: 465, none: 25 };
 
-const parseList = (text) => text.split(",").map((part) => part.trim()).filter(Boolean);
+const parseList = (text) => text.split(/[\s,]+/).map((part) => part.trim()).filter(Boolean);
 
-function domainChoice(hook, domainNames, touch) {
+const KINDS = {
+  discord: {
+    label: "Discord",
+    list: "webhooks",
+    fresh: (domains, events) => ({ name: "", events, domains, mentions: [], url_set: false }),
+    fields: discordFields,
+    payload: (hook) => ({
+      name: hook.name.trim(),
+      webhook_url: hook.webhook_url || undefined,
+      previous_name: hook.saved_name ?? undefined,
+      events: hook.events,
+      domains: hook.domains ?? [],
+      mentions: hook.mentions ?? [],
+    }),
+  },
+  ntfy: {
+    label: "ntfy",
+    list: "ntfy",
+    fresh: (domains, events) => ({
+      name: "", server_url: "https://ntfy.sh", topic: "", auth: "none", username: null,
+      token_set: false, password_set: false, priority: "high", tags: [], events, domains,
+    }),
+    fields: ntfyFields,
+    payload: (ntfy) => ({
+      name: ntfy.name.trim(),
+      previous_name: ntfy.saved_name ?? undefined,
+      server_url: ntfy.server_url.trim(),
+      topic: ntfy.topic.trim(),
+      auth: ntfy.auth,
+      access_token: ntfy.access_token || undefined,
+      username: ntfy.auth === "basic" ? ntfy.username ?? undefined : undefined,
+      password: ntfy.password || undefined,
+      priority: ntfy.priority,
+      tags: ntfy.tags ?? [],
+      events: ntfy.events,
+      domains: ntfy.domains ?? [],
+    }),
+  },
+  email: {
+    label: "Email",
+    list: "email",
+    fresh: (domains, events) => ({
+      name: "", smtp_host: "", smtp_port: 587, tls: "starttls", username: null, password_set: false,
+      from: "", to: [], events, domains,
+    }),
+    fields: emailFields,
+    payload: (email) => ({
+      name: email.name.trim(),
+      previous_name: email.saved_name ?? undefined,
+      smtp_host: email.smtp_host.trim(),
+      smtp_port: Number(email.smtp_port),
+      tls: email.tls,
+      username: email.username || undefined,
+      password: email.password || undefined,
+      from: email.from.trim(),
+      to: email.to ?? [],
+      events: email.events,
+      domains: email.domains ?? [],
+    }),
+  },
+};
+
+const secret = (isSet, placeholder) => ({
+  type: "password",
+  autocomplete: "off",
+  placeholder: isSet ? "Saved. Leave empty to keep it." : placeholder,
+});
+
+function domainChoice(channel, domainNames, touch) {
   const summary = el("summary");
   const label = () => {
-    const chosen = hook.domains ?? [];
+    const chosen = channel.domains ?? [];
     summary.textContent = chosen.length === 0 ? "Every domain" : chosen.join(", ");
   };
   label();
-  const known = [...new Set([...domainNames, ...(hook.domains ?? [])])].sort();
+  const known = [...new Set([...domainNames, ...(channel.domains ?? [])])].sort();
   return field("Domains", el(
     "details.ua-limits",
     summary,
     el("p.hint", "Leave all off for every domain. Node events, such as a worker going down, always go out."),
     el(
       "div.toggle-list",
-      known.map((name) => toggle((hook.domains ?? []).includes(name), (on) => {
-        const chosen = new Set(hook.domains ?? []);
+      known.map((name) => toggle((channel.domains ?? []).includes(name), (on) => {
+        const chosen = new Set(channel.domains ?? []);
         if (on) chosen.add(name);
         else chosen.delete(name);
-        hook.domains = [...chosen].sort();
+        channel.domains = [...chosen].sort();
         label();
         touch();
       }, name)),
@@ -61,40 +134,90 @@ function domainChoice(hook, domainNames, touch) {
   ));
 }
 
-function webhookCard(hook, remove, touch, domainNames) {
+function discordFields(hook, touch) {
+  return [
+    field("Webhook URL", input("", (value) => { hook.webhook_url = value; touch(); }, secret(hook.url_set, "https://discord.com/api/webhooks/…"))),
+    field("Mentions", input((hook.mentions ?? []).join(" "), (value) => { hook.mentions = parseList(value); touch(); }, {
+      class: "input mono",
+      placeholder: "<@&ROLE_ID> <@USER_ID>",
+    }), "Pinged when an attack starts or an alert fires. A role as <@&ID>, a user as <@ID>."),
+  ];
+}
+
+function ntfyFields(ntfy, touch) {
+  const auth = el("div.field-grid");
+  const drawAuth = () => {
+    auth.replaceChildren(
+      ...(ntfy.auth === "token"
+        ? [field("Access token", input("", (value) => { ntfy.access_token = value.trim(); touch(); }, { ...secret(ntfy.token_set, "tk_…"), class: "input mono" }))]
+        : ntfy.auth === "basic"
+          ? [
+              field("Username", input(ntfy.username ?? "", (value) => { ntfy.username = value.trim() || null; touch(); }, { autocomplete: "off" })),
+              field("Password", input("", (value) => { ntfy.password = value; touch(); }, secret(ntfy.password_set, "Password"))),
+            ]
+          : []),
+    );
+  };
+  drawAuth();
+  return [
+    field("Server", input(ntfy.server_url, (value) => { ntfy.server_url = value; touch(); }, { class: "input mono", placeholder: "https://ntfy.sh" })),
+    field("Topic", input(ntfy.topic, (value) => { ntfy.topic = value; touch(); }, { class: "input mono", required: true }), "Anyone who knows a topic on ntfy.sh can read it; pick a hard one to guess, or protect it."),
+    field("Priority", select(ntfy.priority, PRIORITIES, (value) => { ntfy.priority = value; touch(); }), "For attacks starting and alerts. Other messages go out at most at Default."),
+    field("Tags", input((ntfy.tags ?? []).join(", "), (value) => { ntfy.tags = value.split(",").map((tag) => tag.trim()).filter(Boolean); touch(); }, { placeholder: "shield, prod" })),
+    field("Sign in", select(ntfy.auth, NTFY_AUTH, (value) => { ntfy.auth = value; drawAuth(); touch(); })),
+    auth,
+  ];
+}
+
+function emailFields(email, touch) {
+  const port = numberInput(email.smtp_port, (value) => { email.smtp_port = value; touch(); }, { min: 1, max: 65535 });
+  return [
+    field("SMTP server", input(email.smtp_host, (value) => { email.smtp_host = value.trim(); touch(); }, { class: "input mono", placeholder: "smtp.example.com" })),
+    field("Encryption", select(email.tls, SMTP_TLS, (value) => {
+      if (Number(email.smtp_port) === SMTP_PORTS[email.tls]) {
+        email.smtp_port = SMTP_PORTS[value];
+        port.value = String(email.smtp_port);
+      }
+      email.tls = value;
+      touch();
+    }), "None sends in clear, so the panel takes it only for a relay on this host when it signs in."),
+    field("Port", port),
+    field("Username", input(email.username ?? "", (value) => { email.username = value.trim() || null; touch(); }, { autocomplete: "off", placeholder: "None" })),
+    field("Password", input("", (value) => { email.password = value; touch(); }, secret(email.password_set, "Password"))),
+    field("From", input(email.from, (value) => { email.from = value; touch(); }, { placeholder: "DitchDDoS <alerts@example.com>" })),
+    field("To", input((email.to ?? []).join(", "), (value) => { email.to = parseList(value); touch(); }, { placeholder: "oncall@example.com, ops@example.com" })),
+  ];
+}
+
+function channelCard(kind, channel, remove, touch, domainNames) {
+  const spec = KINDS[kind];
   const events = el(
     "div.toggle-list",
     EVENTS.map(([key, label]) =>
-      toggle(hook.events.includes(key), (on) => {
-        hook.events = on ? [...hook.events, key] : hook.events.filter((event) => event !== key);
+      toggle(channel.events.includes(key), (on) => {
+        channel.events = on ? [...channel.events, key] : channel.events.filter((event) => event !== key);
         touch();
       }, label),
     ),
   );
+  const saved = channel.saved_name;
   return el(
     "div.webhook",
+    el("p.channel-kind", spec.label, saved ? el("span.hint", saved) : null),
     el(
       "div.field-grid",
-      field("Name", input(hook.name, (value) => { hook.name = value; touch(); }, { required: true })),
-      field("Webhook URL", input("", (value) => { hook.webhook_url = value; touch(); }, {
-        type: "password",
-        autocomplete: "off",
-        placeholder: hook.url_set ? "Saved. Leave empty to keep it." : "https://discord.com/api/webhooks/…",
-      })),
-      field("Mention role ID", input(hook.mention_role_id ?? "", (value) => { hook.mention_role_id = value.trim() || null; touch(); }, {
-        class: "input mono",
-        placeholder: "None",
-      }), "Mentioned when an attack starts or an alert fires."),
+      field("Name", input(channel.name, (value) => { channel.name = value; touch(); }, { required: true })),
+      ...spec.fields(channel, touch),
     ),
-    domainChoice(hook, domainNames, touch),
+    domainChoice(channel, domainNames, touch),
     field("Events", events),
     el(
       "div.table-tools",
-      hook.url_set && hook.saved_name
+      saved
         ? button("Send test", async () => {
-            const [delivery] = await api.testNotifications(hook.saved_name);
-            if (delivery?.error) toast(`${hook.saved_name}: ${delivery.error}`, "bad");
-            else toast(`Sent a test to ${hook.saved_name}`);
+            const [delivery] = await api.testNotifications(kind, saved);
+            if (delivery?.error) toast(`${saved}: ${delivery.error}`, "bad");
+            else toast(`Sent a test to ${saved}`);
           }, { name: "bx-send" })
         : el("span.hint", "Save it to send a test."),
       el("div.table-tools-end", button("Remove", remove, { kind: "danger", name: "bx-trash" })),
@@ -250,18 +373,9 @@ export async function render(root) {
   let draft;
 
   const form = editor(async () => {
-    const saved = await api.updateNotifications({
-      webhooks: draft.webhooks.map((hook) => ({
-        name: hook.name.trim(),
-        webhook_url: hook.webhook_url || undefined,
-        previous_name: hook.saved_name ?? undefined,
-        events: hook.events,
-        domains: hook.domains ?? [],
-        mention_role_id: hook.mention_role_id ?? undefined,
-      })),
-      attack_detection: draft.attack_detection,
-    });
-    data = saved;
+    const payload = { attack_detection: draft.attack_detection };
+    for (const [kind, spec] of Object.entries(KINDS)) payload[spec.list] = draft[spec.list].map(spec.payload);
+    data = await api.updateNotifications(payload);
     toast("Notifications saved");
     // The controls hold the previous object, so a later edit would never reach this one.
     draw();
@@ -269,55 +383,75 @@ export async function render(root) {
 
   function draw() {
     draft = structuredClone(data);
-    for (const hook of draft.webhooks) hook.saved_name = hook.name;
-    const everywhere = el("div.webhooks");
+    for (const spec of Object.values(KINDS)) for (const channel of draft[spec.list]) channel.saved_name = channel.name;
+    const global = Object.fromEntries(Object.keys(KINDS).map((kind) => [kind, el("div.webhooks")]));
     const scoped = el("div.webhooks");
     let adding = "";
-    const drawHooks = () => {
-      const card = (hook) => webhookCard(hook, async () => {
-        draft.webhooks = draft.webhooks.filter((other) => other !== hook);
-        drawHooks();
+    let addingKind = "discord";
+
+    const drawChannels = () => {
+      const card = (kind) => (channel) => channelCard(kind, channel, async () => {
+        draft[KINDS[kind].list] = draft[KINDS[kind].list].filter((other) => other !== channel);
+        drawChannels();
         form.touch();
       }, form.touch, domainNames);
-      const global = draft.webhooks.filter((hook) => !(hook.domains ?? []).length);
-      const perDomain = draft.webhooks.filter((hook) => (hook.domains ?? []).length);
-      clear(everywhere).append(
-        ...(global.length === 0
-          ? [empty("No webhook for everything", "Add a Discord webhook to hear about attacks, expiring certificates and failures.")]
-          : global.map(card)),
-      );
-      clear(scoped).append(
-        ...(perDomain.length === 0
-          ? [el("p.hint", "No domain has a webhook of its own.")]
-          : perDomain.map(card)),
-      );
+      const perDomain = [];
+      for (const [kind, spec] of Object.entries(KINDS)) {
+        const list = draft[spec.list];
+        const everywhere = list.filter((channel) => !(channel.domains ?? []).length);
+        perDomain.push(...list.filter((channel) => (channel.domains ?? []).length).map(card(kind)));
+        clear(global[kind]).append(
+          ...(everywhere.length === 0
+            ? [el("p.hint", `No ${spec.label} channel for every domain.`)]
+            : everywhere.map(card(kind))),
+        );
+      }
+      clear(scoped).append(...(perDomain.length === 0 ? [el("p.hint", "No domain has a channel of its own.")] : perDomain));
     };
-    drawHooks();
+    drawChannels();
+
+    const addButton = (kind, label) => button(label, async () => {
+      draft[KINDS[kind].list].push(KINDS[kind].fresh([], EVENTS.map(([key]) => key)));
+      drawChannels();
+      form.touch();
+    }, { name: "bx-plus" });
+
     clear(body).append(
       section(
         "Discord webhooks",
-        "Every event from every domain: L7 and L3 attacks starting and ending, certificates, Under Attack mode, nodes and feeds. Kept on this node, so a cluster push never carries a webhook URL.",
-        everywhere,
-        button("Add webhook", async () => {
-          draft.webhooks.push({ name: "", events: EVENTS.map(([key]) => key), domains: [], mention_role_id: null, url_set: false });
-          drawHooks();
-          form.touch();
-        }, { name: "bx-plus" }),
+        "Every event from every domain: L7 and L3 attacks starting and ending, certificates, Under Attack mode, nodes and feeds. Attack messages are edited in place while they last.",
+        global.discord,
+        addButton("discord", "Add webhook"),
       ),
       section(
-        "Per-domain webhooks",
+        "ntfy push",
+        "Push notifications to phones and desktops through ntfy.sh or your own ntfy server. An attack sends its start and its summary.",
+        global.ntfy,
+        addButton("ntfy", "Add ntfy topic"),
+      ),
+      section(
+        "Email",
+        "Alerts by SMTP. An attack sends its start and its summary.",
+        global.email,
+        addButton("email", "Add email channel"),
+      ),
+      section(
+        "Per-domain channels",
         "A channel of its own for one domain or a few, such as the team that runs it. Their attack thresholds are set below.",
         scoped,
         el(
           "div.table-tools",
-          select("", [["", "Pick a domain"], ...domainNames.map((name) => [name, name])], (value) => { adding = value; }, { "aria-label": "Domain for the new webhook" }),
-          button("Add webhook for this domain", async () => {
+          select("", [["", "Pick a domain"], ...domainNames.map((name) => [name, name])], (value) => { adding = value; }, { "aria-label": "Domain for the new channel" }),
+          select(addingKind, Object.entries(KINDS).map(([kind, spec]) => [kind, spec.label]), (value) => { addingKind = value; }, { "aria-label": "Kind of the new channel" }),
+          button("Add channel for this domain", async () => {
             if (!adding) {
               toast("Pick a domain first.", "bad");
               return;
             }
-            draft.webhooks.push({ name: adding, events: ["attack_l7", "cert_renewal_failed", "cert_expiring", "under_attack_on", "under_attack_off"], domains: [adding], mention_role_id: null, url_set: false });
-            drawHooks();
+            const channel = KINDS[addingKind].fresh([adding], [...DOMAIN_EVENTS]);
+            channel.name = adding;
+            draft[KINDS[addingKind].list].push(channel);
+            drawChannels();
             form.touch();
           }, { name: "bx-plus" }),
         ),
@@ -332,6 +466,6 @@ export async function render(root) {
     draw();
   });
   draw();
-  root.append(header("Notifications", "Where attacks and failures are reported, for every domain or for one."), body, form.bar);
+  root.append(header("Notifications", "Where attacks and failures are reported, by Discord, ntfy or email, for every domain or for one."), body, form.bar);
   return () => form.clean();
 }

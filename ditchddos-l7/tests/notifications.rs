@@ -37,6 +37,7 @@ struct Received {
     method: Method,
     path: String,
     host: String,
+    authorization: Option<String>,
     body: Value,
 }
 
@@ -89,6 +90,11 @@ impl MockDiscord {
                                     .and_then(|host| host.to_str().ok())
                                     .unwrap_or_default()
                                     .to_string(),
+                                authorization: parts
+                                    .headers
+                                    .get(http::header::AUTHORIZATION)
+                                    .and_then(|value| value.to_str().ok())
+                                    .map(str::to_owned),
                                 body: serde_json::from_slice(&bytes).unwrap_or(Value::Null),
                             });
                             let reply = if parts.method == Method::POST {
@@ -335,14 +341,24 @@ fn title(received: &Received) -> &str {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_attack_on_a_worker_is_announced_edited_in_place_and_summarised() {
     let discord = MockDiscord::spawn().await;
+    let ntfy = MockDiscord::spawn().await;
     let edge = Edge::start().await;
     let tmp = TempDir::new().expect("tempdir");
     let (engine, layout) = panel_engine(&tmp, Some(edge.api.local_addr()));
+    let mut config = (*engine.snapshot()).clone();
+    config.notifications.ntfy = vec![
+        serde_json::from_value(json!({
+            "name": "phone", "server_url": format!("http://{}", ntfy.addr), "topic": "ditch",
+            "events": ["attack_l7"], "domains": [SITE],
+        }))
+        .expect("ntfy"),
+    ];
+    engine.save_local(config).expect("save");
     let notifier = Notifier::new(
         engine.clone(),
         ClusterManager::new(engine, layout),
         None,
-        discord.discord(),
+        ditchddos_l7::notify::Channels::with_discord(discord.discord()),
     );
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -428,6 +444,29 @@ async fn an_attack_on_a_worker_is_announced_edited_in_place_and_summarised() {
     );
     assert!(notifier.incidents()[0].ended_at.is_some());
 
+    let pushed = ntfy.wait_for(2).await;
+    let titles: Vec<&str> = pushed
+        .iter()
+        .map(|message| message.body["title"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        titles,
+        [
+            format!("Attack on {SITE}"),
+            format!("Summary: Attack on {SITE}")
+        ],
+        "a push service cannot edit, so updates stay on Discord"
+    );
+    assert_eq!(pushed[0].body["priority"], 4);
+    assert_eq!(pushed[1].body["priority"], 3);
+    assert!(
+        pushed[1].body["message"]
+            .as_str()
+            .is_some_and(|text| text.contains("Top paths: /admin — ")),
+        "{:?}",
+        pushed[1].body
+    );
+
     edge.api.shutdown().await;
     edge.server.shutdown().await;
 }
@@ -444,6 +483,7 @@ impl Panel {
         let ip_sets = IpSetManager::load_from_layout(&layout).await.expect("sets");
         let server = PanelServer::start_with_discord(
             PanelContext {
+                threats: ditchddos_l7::threats::ThreatStore::load(layout.threats_file()),
                 manager: ClusterManager::new(engine.clone(), layout.clone()),
                 engine,
                 layout,
@@ -561,7 +601,10 @@ async fn the_panel_never_returns_a_webhook_url_and_sends_a_test_message() {
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let deliveries: Value = serde_json::from_str(&body).expect("json");
-    assert_eq!(deliveries, json!([{ "webhook": "alerts", "error": null }]));
+    assert_eq!(
+        deliveries,
+        json!([{ "channel": "discord", "name": "alerts", "error": null }])
+    );
     let sent = discord.wait_for(1).await;
     assert_eq!(sent[0].path, "/api/webhooks/42/secret-token?wait=true");
     assert_eq!(sent[0].body["allowed_mentions"], json!({ "parse": [] }));
@@ -586,4 +629,197 @@ async fn webhook_urls_and_discord_settings_never_reach_a_worker() {
 
     assert!(pushed.notifications.discord.is_empty());
     assert_eq!(pushed.notifications.attack_detection.min_rps, 20);
+}
+
+/// Takes one session, answers like a relay that wants a login, and returns every line it read.
+async fn smtp_relay() -> (u16, tokio::task::JoinHandle<Vec<String>>) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let task = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept");
+        let (read, mut write) = stream.into_split();
+        let mut lines = BufReader::new(read).lines();
+        let mut seen = Vec::new();
+        let mut data = false;
+        write
+            .write_all(b"220 relay ESMTP\r\n")
+            .await
+            .expect("greet");
+        while let Ok(Some(line)) = lines.next_line().await {
+            seen.push(line.clone());
+            let answer: &[u8] = if data {
+                if line != "." {
+                    continue;
+                }
+                data = false;
+                b"250 queued\r\n"
+            } else if line.starts_with("EHLO") {
+                b"250-relay\r\n250 AUTH PLAIN\r\n"
+            } else if line.starts_with("AUTH") {
+                b"235 ok\r\n"
+            } else if line == "DATA" {
+                data = true;
+                b"354 go on\r\n"
+            } else if line == "QUIT" {
+                write.write_all(b"221 bye\r\n").await.expect("bye");
+                break;
+            } else {
+                b"250 ok\r\n"
+            };
+            write.write_all(answer).await.expect("answer");
+        }
+        seen
+    });
+    (port, task)
+}
+
+#[tokio::test]
+async fn ntfy_and_email_channels_keep_their_secrets_and_send_tests() {
+    let ntfy = MockDiscord::spawn().await;
+    let (smtp_port, smtp) = smtp_relay().await;
+    let tmp = TempDir::new().expect("tempdir");
+    let panel = Panel::start(&tmp, Discord::default()).await;
+
+    let update = |token: Option<&str>, password: Option<&str>| {
+        json!({
+            "webhooks": [],
+            "ntfy": [{
+                "name": "phone",
+                "server_url": format!("http://{}", ntfy.addr),
+                "topic": "ditch-alerts",
+                "auth": "token",
+                "access_token": token,
+                "priority": "urgent",
+                "tags": ["shield"],
+                "events": ["attack_l7"],
+                "domains": [SITE],
+            }],
+            "email": [{
+                "name": "oncall",
+                "smtp_host": "127.0.0.1",
+                "smtp_port": smtp_port,
+                "tls": "none",
+                "username": "alerts",
+                "password": password,
+                "from": "DitchDDoS <alerts@example.com>",
+                "to": ["oncall@example.com"],
+                "events": ["attack_l7", "node_down"],
+            }],
+        })
+        .to_string()
+    };
+    let (status, _, body) = panel
+        .send(
+            Method::PUT,
+            "/api/notifications",
+            update(None, Some("smtp-pw")),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "a token is needed: {body}"
+    );
+
+    let (status, _, body) = panel
+        .send(
+            Method::PUT,
+            "/api/notifications",
+            update(Some("tk_secret"), Some("smtp-pw")),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        !body.contains("tk_secret") && !body.contains("smtp-pw"),
+        "{body}"
+    );
+    let view: Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(view["ntfy"][0]["auth"], "token");
+    assert_eq!(view["ntfy"][0]["token_set"], true);
+    assert_eq!(view["email"][0]["password_set"], true);
+
+    let (status, _, body) = panel
+        .send(Method::PUT, "/api/notifications", update(None, None))
+        .await;
+    assert_eq!(status, StatusCode::OK, "left-out secrets are kept: {body}");
+    let stored = fs::read_to_string(tmp.path().join("config.json")).expect("config");
+    assert!(stored.contains("tk_secret") && stored.contains("smtp-pw"));
+
+    let (status, _, body) = panel
+        .send(
+            Method::POST,
+            "/api/notifications/test",
+            json!({ "channel": "ntfy", "name": "phone" }).to_string(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).expect("json"),
+        json!([{ "channel": "ntfy", "name": "phone", "error": null }])
+    );
+    let published = &ntfy.wait_for(1).await[0];
+    assert_eq!(
+        (published.method.clone(), published.path.as_str()),
+        (Method::POST, "/")
+    );
+    assert_eq!(published.authorization.as_deref(), Some("Bearer tk_secret"));
+    assert_eq!(published.body["topic"], "ditch-alerts");
+    assert_eq!(published.body["title"], "DitchDDoS test message");
+    assert_eq!(published.body["priority"], 5);
+    assert_eq!(
+        published.body["tags"],
+        json!(["information_source", "shield"])
+    );
+    assert!(
+        published.body["message"]
+            .as_str()
+            .is_some_and(|text| text.contains("on panel reach") && !text.contains('*')),
+        "{published:?}"
+    );
+
+    let (status, _, body) = panel
+        .send(
+            Method::POST,
+            "/api/notifications/test",
+            json!({ "channel": "email" }).to_string(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).expect("json"),
+        json!([{ "channel": "email", "name": "oncall", "error": null }])
+    );
+    let session = smtp.await.expect("relay");
+    assert!(
+        session.iter().any(|line| line.starts_with("AUTH PLAIN ")),
+        "{session:?}"
+    );
+    assert!(session.contains(&"MAIL FROM:<alerts@example.com>".to_string()));
+    assert!(session.contains(&"RCPT TO:<oncall@example.com>".to_string()));
+    assert!(
+        session
+            .iter()
+            .any(|line| line.starts_with("Subject: [DitchDDoS] DitchDDoS test message"))
+    );
+
+    let (status, _, _) = panel
+        .send(
+            Method::POST,
+            "/api/notifications/test",
+            json!({ "channel": "discord" }).to_string(),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "no Discord webhook is left"
+    );
+
+    let pushed = ditchddos_l7::cluster::shared_config(
+        &ConfigEngine::read_file(&tmp.path().join("config.json")).expect("read"),
+    );
+    assert!(pushed.notifications.ntfy.is_empty() && pushed.notifications.email.is_empty());
+
+    panel.server.shutdown().await;
 }

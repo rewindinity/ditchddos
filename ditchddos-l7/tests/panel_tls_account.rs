@@ -116,6 +116,7 @@ async fn start(change: impl FnOnce(&mut DitchConfig)) -> Result<Node, PanelError
     engine.save_local(config).expect("save");
     let ip_sets = IpSetManager::load_from_layout(&layout).await.expect("sets");
     let server = PanelServer::start(PanelContext {
+        threats: ditchddos_l7::threats::ThreatStore::load(layout.threats_file()),
         manager: ClusterManager::new(engine.clone(), layout.clone()),
         engine: engine.clone(),
         layout,
@@ -201,6 +202,7 @@ async fn a_replaced_custom_certificate_is_served_without_a_restart() {
     engine.save_local(config.clone()).expect("save");
     let ip_sets = IpSetManager::load_from_layout(&layout).await.expect("sets");
     let server = PanelServer::start(PanelContext {
+        threats: ditchddos_l7::threats::ThreatStore::load(layout.threats_file()),
         manager: ClusterManager::new(engine.clone(), layout.clone()),
         engine: engine.clone(),
         layout,

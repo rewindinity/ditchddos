@@ -1821,6 +1821,7 @@ async fn a_panel_only_node_orders_the_panel_certificate_through_a_temporary_resp
         .await
         .expect("sets");
     let panel = ditchddos_l7::PanelServer::start(ditchddos_l7::PanelContext {
+        threats: ditchddos_l7::threats::ThreatStore::load(layout.threats_file()),
         manager: ditchddos_l7::ClusterManager::new(engine.clone(), layout.clone()),
         engine: engine.clone(),
         layout: layout.clone(),

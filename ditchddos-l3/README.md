@@ -90,7 +90,9 @@ ditchddos-xdp amp del 500                  # for a host running an IKE responder
 ```
 
 Buckets key on `v4_prefix` and `v6_prefix`, /32 and /64 by default: per-address IPv6 limits are free to
-sidestep. `amp_ephemeral` starts at the kernel's `ip_local_port_range`, and must follow it if that sysctl
+sidestep. For the same reason a ban flagged as a prefix ban holds an IPv6 network of `v6_ban_prefix`
+bits (64, written by L7 from `ipv6.client_prefix`); after the exact lookup misses, the source masked
+to that length is looked up too. `0` or `128` turns this off. `amp_ephemeral` starts at the kernel's `ip_local_port_range`, and must follow it if that sysctl
 changes. Set it to `0` to drop on the source port alone, which is right only on a host whose DNS and NTP
 servers are all whitelisted with `cidr add pass`. It also turns off the SYN-ACK check.
 
@@ -196,7 +198,7 @@ prefix of it still hides a shorter prefix of another preset.
 When `config.json` has `xdp.limits` (or the node has `xdp.node_limits`, a per-node override the
 panel sets and never pushes), L7 writes `xdp_limits` and `xdp_amp_ports` from it, and puts back
 within 30 seconds whatever `ditchddos-xdp limit` or `amp` changed. Without either section L7 leaves
-both maps alone, so tuning them here keeps working.
+both maps alone, apart from `v6_ban_prefix`, which only L7 knows, so tuning them here keeps working.
 
 Bans L7 writes carry `BAN_FLAG_L7`, which tells them apart from bans made with `ditchddos-xdp ban`.
 

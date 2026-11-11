@@ -444,7 +444,7 @@ impl SetupState {
             webhook_url: webhook_url.trim().to_string(),
             events: NotificationEvent::ALL.to_vec(),
             domains: Vec::new(),
-            mention_role_id: None,
+            mentions: Vec::new(),
         };
         if !crate::config::is_discord_webhook_url(&hook.webhook_url) {
             return Err("that is not a Discord webhook URL".to_string());

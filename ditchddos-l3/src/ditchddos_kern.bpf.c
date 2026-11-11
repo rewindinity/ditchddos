@@ -399,11 +399,8 @@ static __always_inline int over_packet_limit(void *map, const struct bucket_key 
 	return over_limit(map, key, pps * MILLI_TOKENS, burst * MILLI_TOKENS, MILLI_TOKENS);
 }
 
-/* One allocation is the unit an attacker pays for: per-address IPv6 buckets are free to rotate. */
-static __always_inline void mask_source(struct bucket_key *key, const struct xdp_limits *limits,
-					int is_v4)
+static __always_inline void mask_address(__u8 *addr, __u64 prefix)
 {
-	__u64 prefix = is_v4 ? limits->v4_prefix + 96 : limits->v6_prefix;
 	__u64 high, low, high_mask, low_mask;
 
 	if (prefix > 128)
@@ -416,12 +413,36 @@ static __always_inline void mask_source(struct bucket_key *key, const struct xdp
 		low_mask = 0;
 	}
 
-	__builtin_memcpy(&high, key->addr, sizeof(high));
-	__builtin_memcpy(&low, key->addr + 8, sizeof(low));
+	__builtin_memcpy(&high, addr, sizeof(high));
+	__builtin_memcpy(&low, addr + 8, sizeof(low));
 	high &= __builtin_bswap64(high_mask);
 	low &= __builtin_bswap64(low_mask);
-	__builtin_memcpy(key->addr, &high, sizeof(high));
-	__builtin_memcpy(key->addr + 8, &low, sizeof(low));
+	__builtin_memcpy(addr, &high, sizeof(high));
+	__builtin_memcpy(addr + 8, &low, sizeof(low));
+}
+
+/* One allocation is the unit an attacker pays for: per-address IPv6 buckets are free to rotate. */
+static __always_inline void mask_source(struct bucket_key *key, const struct xdp_limits *limits,
+					int is_v4)
+{
+	mask_address(key->addr, is_v4 ? limits->v4_prefix + 96 : limits->v6_prefix);
+}
+
+/* An entry stored under the bare network address of a /128 ban is no prefix ban. */
+static __always_inline int prefix_banned(const __u8 *source, const struct xdp_limits *limits)
+{
+	__u64 prefix = limits->v6_ban_prefix;
+	struct ban_entry *ban;
+	__u8 network[16];
+
+	if (!prefix || prefix >= 128)
+		return 0;
+	__builtin_memcpy(network, source, sizeof(network));
+	mask_address(network, prefix);
+	ban = bpf_map_lookup_elem(&xdp_banlist_v6, network);
+	if (!ban || !(ban->flags & BAN_FLAG_PREFIX) || ban->prefixlen != prefix)
+		return 0;
+	return banned(ban);
 }
 
 /*
@@ -1497,6 +1518,8 @@ static __noinline int filter_v6(struct xdp_md *ctx, struct ipv6hdr *ip, void *da
 	limits = bpf_map_lookup_elem(&xdp_limits, &zero);
 	if (!limits)
 		return XDP_PASS;
+	if (prefix_banned(key.addr, limits))
+		return XDP_DROP;
 
 	p.l3 = ip;
 	p.l3_offset = l3_offset;

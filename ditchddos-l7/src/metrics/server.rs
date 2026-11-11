@@ -15,7 +15,6 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use thiserror::Error;
-use tokio::net::TcpListener;
 use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
@@ -78,7 +77,7 @@ impl MetricsServer {
         }
         let (requested, acceptor) = listener_settings(&config, &sources.base_dir)?;
 
-        let listener = TcpListener::bind(requested)
+        let listener = crate::net::listen(requested, config.ipv6.prefer)
             .await
             .map_err(|source| MetricsError::Bind {
                 addr: requested,
