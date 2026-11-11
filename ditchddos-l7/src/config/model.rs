@@ -77,6 +77,7 @@ pub struct DitchConfig {
     pub feeds: super::FeedsConfig,
     pub under_attack: super::UnderAttackConfig,
     pub threats: super::ThreatsConfig,
+    pub scan_protection: ScanProtectionConfig,
     /// Added to the built-in JA4 list for every domain, so new tool versions need no release.
     pub ja4_tool_fingerprints: Vec<String>,
     pub domains: Vec<DomainConfig>,
@@ -173,6 +174,7 @@ impl Default for DitchConfig {
             feeds: super::FeedsConfig::default(),
             under_attack: super::UnderAttackConfig::default(),
             threats: super::ThreatsConfig::default(),
+            scan_protection: ScanProtectionConfig::default(),
             ja4_tool_fingerprints: Vec::new(),
             domains: Vec::new(),
         }
@@ -875,6 +877,11 @@ impl From<RuleAction> for RuleActionRepr {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DomainWafConfig {
+    #[serde(skip_serializing_if = "super::WafMode::is_basic")]
+    pub mode: super::WafMode,
+    /// Run in order, in `advanced` mode only.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub expression_rules: Vec<super::ExpressionRule>,
     pub ip_whitelist: Vec<String>,
     pub ip_blacklist: Vec<String>,
     /// Applies to every malicious set that `malicious_rules` does not name, so `pass` here limits a
@@ -890,6 +897,8 @@ pub struct DomainWafConfig {
     pub anti_bot: AntiBotConfig,
     pub path_filter: PathFilterConfig,
     pub rate_limit: RateLimitConfig,
+    #[serde(skip_serializing_if = "ScanProtectionOverride::is_empty")]
+    pub scan_protection: ScanProtectionOverride,
     #[serde(skip_serializing_if = "super::UnderAttackOverride::is_empty")]
     pub under_attack: super::UnderAttackOverride,
     /// Set only in the configuration the request path sees while the mode is on for the domain.
@@ -949,6 +958,8 @@ impl DomainWafConfig {
 impl Default for DomainWafConfig {
     fn default() -> Self {
         Self {
+            mode: super::WafMode::Basic,
+            expression_rules: Vec::new(),
             ip_whitelist: Vec::new(),
             ip_blacklist: Vec::new(),
             malicious_ipset_action: WafAction::FullDrop.into(),
@@ -960,6 +971,7 @@ impl Default for DomainWafConfig {
             anti_bot: AntiBotConfig::default(),
             path_filter: PathFilterConfig::default(),
             rate_limit: RateLimitConfig::default(),
+            scan_protection: ScanProtectionOverride::default(),
             under_attack: super::UnderAttackOverride::default(),
             active_under_attack: None,
             paused: false,
@@ -1119,6 +1131,69 @@ impl Default for LfiConfig {
             inspect_cookies: false,
             extra_targets: Vec::new(),
         }
+    }
+}
+
+/// Bans a client that collects too many `404 Not Found` answers, which is what a path scanner does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ScanProtectionConfig {
+    pub enabled: bool,
+    pub threshold: u64,
+    pub window_secs: u64,
+    pub ban_secs: u64,
+}
+
+impl Default for ScanProtectionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            threshold: 50,
+            window_secs: 60,
+            ban_secs: 3600,
+        }
+    }
+}
+
+/// A domain's departures from the global `scan_protection`, field by field.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ScanProtectionOverride {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub threshold: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ban_secs: Option<u64>,
+}
+
+impl ScanProtectionOverride {
+    #[must_use]
+    pub fn resolve(&self, global: &ScanProtectionConfig) -> ScanProtectionConfig {
+        ScanProtectionConfig {
+            enabled: self.enabled.unwrap_or(global.enabled),
+            threshold: self.threshold.unwrap_or(global.threshold),
+            window_secs: self.window_secs.unwrap_or(global.window_secs),
+            ban_secs: self.ban_secs.unwrap_or(global.ban_secs),
+        }
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+impl ScanProtectionConfig {
+    pub fn validate(&self, scope: &str) -> Result<(), String> {
+        if self.enabled && (self.threshold == 0 || self.window_secs == 0 || self.ban_secs == 0) {
+            return Err(format!(
+                "{scope}: threshold, window_secs and ban_secs must each be at least 1"
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -1632,7 +1707,11 @@ pub struct XdpConfig {
     pub preset_l4_anomaly: bool,
     pub preset_byte_rate: bool,
     pub xdp_geoblock_sets: Vec<String>,
+    /// Countries let through at L3, so that a geoblock never reaches them and nothing after the match is checked.
+    pub xdp_geoblock_pass_sets: Vec<String>,
     pub xdp_malicious_sets: Vec<String>,
+    /// Bad-network and custom sets let through at L3, ahead of every drop list.
+    pub xdp_malicious_pass_sets: Vec<String>,
     pub preset_asn: bool,
     /// ASN sets dropped under the `asn` preset, named `AS<n>` or `group:<name>`.
     pub xdp_asn_sets: Vec<String>,
@@ -1677,7 +1756,9 @@ impl Default for XdpConfig {
             preset_l4_anomaly: true,
             preset_byte_rate: true,
             xdp_geoblock_sets: Vec::new(),
+            xdp_geoblock_pass_sets: Vec::new(),
             xdp_malicious_sets: Vec::new(),
+            xdp_malicious_pass_sets: Vec::new(),
             preset_asn: true,
             xdp_asn_sets: Vec::new(),
             xdp_asn_pass_sets: Vec::new(),

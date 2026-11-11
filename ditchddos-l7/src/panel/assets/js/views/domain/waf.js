@@ -20,6 +20,7 @@ import {
   verdictControl,
 } from "../../ui.js";
 import { domainEditor } from "./common.js";
+import { expressionSection, modeSwitch } from "./expressions.js";
 
 const MATCH_TYPES = [["exact", "Exact"], ["prefix", "Prefix"], ["regex", "Regex"]];
 const UA_MATCH = [["contains", "Contains"], ["exact", "Exact"], ["regex", "Regex"]];
@@ -489,7 +490,38 @@ function pathRateRules(limit, touch) {
   return holder;
 }
 
-function rateGroup(waf, touch) {
+function scanSection(waf, touch, global) {
+  waf.scan_protection ??= {};
+  const own = waf.scan_protection;
+  const number = (key, label, hint) => field(label, input(own[key] ?? "", (value) => {
+    const parsed = Number(value);
+    if (value.trim() === "" || !Number.isFinite(parsed) || parsed < 1) delete own[key];
+    else own[key] = Math.round(parsed);
+    touch();
+  }, { type: "number", min: 1, placeholder: `Global: ${global[key]}` }), hint);
+  const state = own.enabled === undefined ? "inherit" : own.enabled ? "on" : "off";
+  return section(
+    "Path scanner protection",
+    "Bans a client that collects too many 404 answers from this domain. Leave a field empty to use the global value from Settings.",
+    field("Protection", select(state, [
+      ["inherit", `Use the global setting (${global.enabled ? "on" : "off"})`],
+      ["on", "On for this domain"],
+      ["off", "Off for this domain"],
+    ], (value) => {
+      if (value === "inherit") delete own.enabled;
+      else own.enabled = value === "on";
+      touch();
+    })),
+    el(
+      "div.field-grid",
+      number("threshold", "404 answers before a ban"),
+      number("window_secs", "Within this many seconds"),
+      number("ban_secs", "Ban length (seconds)"),
+    ),
+  );
+}
+
+function rateGroup(waf, touch, scan) {
   const limit = waf.rate_limit;
   const set = (key) => (value) => {
     limit[key] = value;
@@ -512,12 +544,33 @@ function rateGroup(waf, touch) {
       el("h3.subhead", "Per path"),
       pathRateRules(limit, touch),
     ),
+    scanSection(waf, touch, scan),
   ];
+}
+
+// The rules that advanced mode replaces, drawn again when the mode changes.
+function networkAndBots(waf, sets, touch, shared) {
+  const holder = el("div");
+  const draw = () => {
+    clear(holder).append(
+      modeSwitch(waf, touch, draw),
+      ...(waf.mode === "advanced"
+        ? [groupTitle("Expression rules"), expressionSection(waf, touch)]
+        : [
+          groupTitle("Fast access lists"),
+          listsSection(waf, touch),
+          ...networkGroup(waf, sets, touch),
+          ...botsGroup(waf, sets, touch, shared),
+        ]),
+    );
+  };
+  draw();
+  return holder;
 }
 
 export async function render(root, { domain: name }) {
   let sets = [];
-  let shared = { ja4_tool_fingerprints: [] };
+  let shared = { ja4_tool_fingerprints: [], scan_protection: { enabled: true, threshold: 50, window_secs: 60, ban_secs: 3600 } };
   try {
     [sets, shared] = await Promise.all([api.ipSets(), api.settings()]);
   } catch (err) {
@@ -534,12 +587,9 @@ export async function render(root, { domain: name }) {
         view.domain.waf.paused
           ? notice("warn", "Protection is paused", "None of these rules apply until it is resumed under Settings.")
           : null,
-        groupTitle("Fast access lists"),
-        listsSection(waf, touch),
-        ...networkGroup(waf, sets, touch),
-        ...botsGroup(waf, sets, touch, shared),
+        networkAndBots(waf, sets, touch, shared),
         ...inspectionGroup(view, touch),
-        ...rateGroup(waf, touch),
+        ...rateGroup(waf, touch, shared.scan_protection),
       ];
     },
   });

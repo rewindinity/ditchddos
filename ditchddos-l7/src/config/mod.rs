@@ -1,6 +1,7 @@
 pub mod cache;
 mod db_watch;
 pub mod edge;
+pub mod expr;
 pub mod feeds;
 pub mod model;
 pub mod notify;
@@ -24,6 +25,7 @@ use tracing::{debug, info, warn};
 pub use cache::*;
 pub use db_watch::spawn_database_watch;
 pub use edge::*;
+pub use expr::*;
 pub use feeds::*;
 pub use model::*;
 pub use notify::*;

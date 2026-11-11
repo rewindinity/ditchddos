@@ -466,6 +466,20 @@ fn selected_sets(
             SetKind::AsnPass,
         ),
         (
+            true,
+            &config.xdp_geoblock_pass_sets,
+            IpSetCategory::GeoIp,
+            PRESET_GEOBLOCK,
+            SetKind::GeoipPass,
+        ),
+        (
+            true,
+            &config.xdp_malicious_pass_sets,
+            IpSetCategory::Malicious,
+            PRESET_MALICIOUS,
+            SetKind::MaliciousPass,
+        ),
+        (
             config.preset_malicious,
             &config.xdp_malicious_sets,
             IpSetCategory::Malicious,
@@ -499,6 +513,9 @@ fn selected_sets(
                 .find(|set| set.category == category && set.name.eq_ignore_ascii_case(&wanted));
             let rule = |set_name: &str| match kind {
                 SetKind::AsnPass => CidrRule::pass(managed_set_id(PRESET_ASN, set_name)),
+                SetKind::GeoipPass | SetKind::MaliciousPass => {
+                    CidrRule::pass(managed_set_id(preset, set_name))
+                }
                 _ => CidrRule::drop(preset, managed_set_id(preset, set_name)),
             };
             match set {
@@ -909,6 +926,49 @@ mod tests {
             idle.iter()
                 .any(|set| set.name == "AS64500" && !set.preset_enabled)
         );
+    }
+
+    #[tokio::test]
+    async fn country_and_network_pass_sets_win_over_every_drop_list() {
+        let base = tempfile::TempDir::new().expect("tempdir");
+        let layout = crate::layout::DirectoryLayout::new(base.path());
+        layout.ensure_directories().expect("dirs");
+        for (dir, name) in [
+            (layout.ipsets_geoip_dir(), "PL.cidr"),
+            (layout.ipsets_geoip_dir(), "DE.cidr"),
+            (layout.ipsets_malicious_dir(), "office.cidr"),
+            (layout.ipsets_malicious_dir(), "bad.cidr"),
+        ] {
+            std::fs::write(dir.join(name), "192.0.2.0/24\n").expect("write set");
+        }
+        let sets = IpSetManager::load_from_layout(&layout)
+            .await
+            .expect("sets")
+            .snapshot();
+        let xdp = XdpConfig {
+            preset_geoblock: true,
+            xdp_geoblock_sets: vec!["DE".to_string()],
+            xdp_geoblock_pass_sets: vec!["PL".to_string()],
+            xdp_malicious_sets: vec!["bad".to_string()],
+            xdp_malicious_pass_sets: vec!["office".to_string()],
+            ..XdpConfig::default()
+        };
+
+        let (selected, _) = selected_sets(&xdp, false, &sets);
+        let order: Vec<(&str, SetKind)> = selected
+            .iter()
+            .map(|set| (set.name.as_str(), set.kind))
+            .collect();
+        assert_eq!(
+            order,
+            [
+                ("PL", SetKind::GeoipPass),
+                ("office", SetKind::MaliciousPass),
+                ("bad", SetKind::Malicious),
+                ("DE", SetKind::Geoip),
+            ]
+        );
+        assert!(selected[..2].iter().all(|set| set.rule.action == CIDR_ACTION_PASS));
     }
 
     #[tokio::test]

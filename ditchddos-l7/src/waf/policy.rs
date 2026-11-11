@@ -32,6 +32,13 @@ pub enum WafConfigError {
     #[error("domain `{domain}`: the Turnstile challenge needs both a site key and a secret key")]
     MissingTurnstileKeys { domain: String },
 
+    #[error("domain `{domain}`: expression rule `{rule}`: {message}")]
+    Expression {
+        domain: String,
+        rule: String,
+        message: String,
+    },
+
     #[error("domain `{domain}`: upstream: {message}")]
     Upstream { domain: String, message: String },
 
@@ -81,6 +88,7 @@ pub struct DomainPolicy {
     pub(super) network: NetworkPolicy,
     pub(super) anti_bot: AntiBotPolicy,
     pub(super) path: PathPolicy,
+    pub(super) expression: super::expression::ExpressionPolicy,
     pub(super) rate_limit: RateLimitPolicy,
     pub(super) under_attack: super::under_attack::UnderAttackGate,
 }
@@ -105,6 +113,7 @@ impl DomainPolicy {
             network: NetworkPolicy::compile(domain, &config.feeds, &mut errors),
             anti_bot: AntiBotPolicy::compile(domain, shared_fingerprints, &mut errors),
             path: PathPolicy::compile(domain, &mut errors),
+            expression: super::expression::ExpressionPolicy::compile(domain, &mut errors),
             rate_limit: RateLimitPolicy::compile(domain, &mut errors),
             under_attack: super::under_attack::UnderAttackGate::compile(
                 domain,

@@ -1,0 +1,157 @@
+use serde::{Deserialize, Serialize};
+
+pub const MAX_EXPRESSION_RULES: usize = 100;
+pub const MAX_CONDITION_NODES: usize = 64;
+pub const MAX_CONDITION_DEPTH: usize = 6;
+pub const MAX_RULE_NAME_CHARS: usize = 64;
+
+/// Basic keeps the matrix of switches; advanced runs the ordered expression rules in place of the
+/// network, geo and bot rules, and leaves request inspection and rate limits as configured.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WafMode {
+    #[default]
+    Basic,
+    Advanced,
+}
+
+impl WafMode {
+    #[must_use]
+    pub const fn is_basic(&self) -> bool {
+        matches!(self, Self::Basic)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExprAction {
+    /// Stops every later rule and lets the request through.
+    Pass,
+    Block,
+    Challenge,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExprField {
+    ClientIp,
+    /// A loaded IP set of any category, by name.
+    IpSet,
+    Asn,
+    Country,
+    /// Where the client comes from or what it claims to be: see [`SOURCES`].
+    Source,
+    UserAgent,
+    UriPath,
+    /// `suspect_path`, `lfi`, `sqli`, `xss` or `any`.
+    Suspect,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExprOp {
+    Eq,
+    Ne,
+    In,
+    NotIn,
+    Contains,
+    StartsWith,
+    EndsWith,
+    Matches,
+}
+
+pub const SOURCES: [&str; 9] = [
+    "bad_network",
+    "uptime_monitor",
+    "verified_bot",
+    "known_bot",
+    "seo_bot",
+    "search_crawler",
+    "ai_scraper",
+    "scanner",
+    "cli_tool",
+];
+pub const SUSPECTS: [&str; 5] = ["any", "suspect_path", "lfi", "sqli", "xss"];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Predicate {
+    pub field: ExprField,
+    pub op: ExprOp,
+    /// For `eq`, `ne` and the text operators.
+    #[serde(default)]
+    pub value: String,
+    /// For `in` and `not_in`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub values: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Condition {
+    All { of: Vec<Condition> },
+    Any { of: Vec<Condition> },
+    Not { of: Box<Condition> },
+    Match(Predicate),
+}
+
+impl Condition {
+    #[must_use]
+    pub fn size(&self) -> usize {
+        match self {
+            Self::All { of } | Self::Any { of } => 1 + of.iter().map(Self::size).sum::<usize>(),
+            Self::Not { of } => 1 + of.size(),
+            Self::Match(_) => 1,
+        }
+    }
+
+    #[must_use]
+    pub fn depth(&self) -> usize {
+        match self {
+            Self::All { of } | Self::Any { of } => 1 + of.iter().map(Self::depth).max().unwrap_or(0),
+            Self::Not { of } => 1 + of.depth(),
+            Self::Match(_) => 1,
+        }
+    }
+}
+
+fn enabled() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExpressionRule {
+    pub name: String,
+    #[serde(default = "enabled")]
+    pub enabled: bool,
+    pub when: Condition,
+    pub then: ExprAction,
+    /// What happens when the condition does not hold. Without it, the next rule decides.
+    #[serde(default, rename = "else", skip_serializing_if = "Option::is_none")]
+    pub otherwise: Option<ExprAction>,
+}
+
+pub fn validate_expressions(rules: &[ExpressionRule], scope: &str) -> Result<(), String> {
+    if rules.len() > MAX_EXPRESSION_RULES {
+        return Err(format!(
+            "{scope}: at most {MAX_EXPRESSION_RULES} expression rules"
+        ));
+    }
+    for (index, rule) in rules.iter().enumerate() {
+        let name = rule.name.trim();
+        if name.is_empty() || name.chars().count() > MAX_RULE_NAME_CHARS || name.chars().any(char::is_control) {
+            return Err(format!(
+                "{scope}: rule {} needs a name of 1 to {MAX_RULE_NAME_CHARS} characters",
+                index + 1
+            ));
+        }
+        if rules[..index].iter().any(|other| other.name.trim() == name) {
+            return Err(format!("{scope}: the rule name `{name}` is used twice"));
+        }
+        if rule.when.size() > MAX_CONDITION_NODES || rule.when.depth() > MAX_CONDITION_DEPTH {
+            return Err(format!("{scope}: rule `{name}` has too large a condition"));
+        }
+    }
+    Ok(())
+}

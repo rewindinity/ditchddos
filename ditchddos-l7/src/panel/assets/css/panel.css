@@ -2850,3 +2850,81 @@ input[type="file"]::file-selector-button {
 .legend + .bars {
   margin-top: 10px;
 }
+
+.expression-mode {
+  margin-bottom: 16px;
+}
+
+.expression-list {
+  display: grid;
+  gap: 16px;
+  margin-bottom: 16px;
+}
+
+.expression-rule {
+  display: grid;
+  gap: 14px;
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card);
+  background: var(--surface);
+}
+
+.expression-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.expression-head .input {
+  flex: 1 1 180px;
+}
+
+.expression-order {
+  min-width: 28px;
+  padding: 2px 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  color: var(--muted);
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.expression-conditions {
+  display: grid;
+  gap: 8px;
+}
+
+.expression-row {
+  display: grid;
+  grid-template-columns: minmax(130px, 1fr) minmax(130px, 1fr) minmax(180px, 2fr) auto;
+  gap: 8px;
+  align-items: center;
+}
+
+.expression-join {
+  display: flex;
+}
+
+.expression-line {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--accent) 8%, var(--surface));
+  color: var(--muted);
+}
+
+.expression-preview {
+  font-family: var(--mono, ui-monospace, monospace);
+  overflow-wrap: anywhere;
+  color: inherit;
+}
+
+@media (max-width: 700px) {
+  .expression-row {
+    grid-template-columns: 1fr;
+  }
+}

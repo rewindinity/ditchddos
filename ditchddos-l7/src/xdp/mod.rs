@@ -140,6 +140,8 @@ pub enum SetKind {
     Asn,
     /// An ASN set loaded as L3 `pass`.
     AsnPass,
+    GeoipPass,
+    MaliciousPass,
 }
 
 /// What the last sync did with one set on one node. Counts are prefixes.

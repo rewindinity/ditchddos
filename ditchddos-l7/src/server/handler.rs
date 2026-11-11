@@ -411,6 +411,7 @@ impl DefaultL7Handler {
             edge.attach(&mut req);
         }
 
+        let scan_ctx = ctx.clone();
         let proxied = ctx
             .domain()
             .is_some_and(|domain| matches!(domain.mode, DomainMode::Proxy(_)));
@@ -427,6 +428,9 @@ impl DefaultL7Handler {
         } else {
             Source::Content
         };
+        if response.status() == StatusCode::NOT_FOUND && source == Source::Content {
+            self.waf.note_not_found(&scan_ctx);
+        }
         (response, enforcement.decision, source)
     }
 }

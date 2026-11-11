@@ -80,6 +80,21 @@ fn keep_key(slot: &mut Option<String>, update: Option<String>) {
 }
 
 impl Panel {
+    pub(super) async fn update_scan_protection(
+        &self,
+        update: crate::config::ScanProtectionConfig,
+    ) -> Result<crate::config::ScanProtectionConfig, Refusal> {
+        update
+            .validate("scan_protection")
+            .map_err(Refusal::unprocessable)?;
+        self.edit_config(move |config| {
+            config.scan_protection = update;
+            Ok(())
+        })
+        .await?;
+        Ok(update)
+    }
+
     pub(super) fn threats(&self, uri: &http::Uri) -> serde_json::Value {
         let limit = query_param(uri, "limit")
             .and_then(|raw| raw.parse::<usize>().ok())

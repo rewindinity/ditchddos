@@ -61,6 +61,8 @@ const SET_KINDS = {
   geoip: "Country",
   asn: "Networks by AS",
   asn_pass: "Let through by AS",
+  geoip_pass: "Country let through",
+  malicious_pass: "Network let through",
 };
 
 function presetsSection(settings) {

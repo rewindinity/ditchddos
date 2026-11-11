@@ -108,11 +108,12 @@ export const api = {
   uploadIpSet: (category, file, content, xdp) =>
     request("PUT", `ipsets/${category}/${segment(file)}?xdp=${xdp}`, { body: content }),
   deleteIpSet: (category, file) => request("DELETE", `ipsets/${category}/${segment(file)}`),
-  setIpSetXdp: (category, file, enabled, pass = false) =>
-    request("PUT", `ipsets/${category}/${segment(file)}/xdp`, { json: { enabled, pass } }),
+  setIpSetXdp: (category, file, action) =>
+    request("PUT", `ipsets/${category}/${segment(file)}/xdp`, { json: { action } }),
   threats: (limit = 1000) => request("GET", `threats?limit=${limit}`),
   promoteThreats: (selection) => request("POST", "threats/promote", { json: selection }),
   forgetThreats: (selection) => request("POST", "threats/forget", { json: selection }),
+  saveScanProtection: (settings) => request("PUT", "settings/scan", { json: settings }),
   saveThreatSettings: (settings) => request("PUT", "settings/threats", { json: settings }),
   asns: () => request("GET", "asns"),
   saveAsns: (settings) => request("PUT", "asns", { json: settings }),

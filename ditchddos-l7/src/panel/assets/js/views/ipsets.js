@@ -902,6 +902,12 @@ function uploadSection(refresh, initial = "malicious") {
   );
 }
 
+const XDP_ACTIONS = [
+  ["continue", "Continue to L7"],
+  ["pass", "Pass, skip further filtering"],
+  ["drop", "Drop"],
+];
+
 const ENTRY = /^[0-9a-f:.]+(\/\d{1,3})?(-[0-9a-f:.]+)?$/i;
 
 // Reads pasted lines, CSV cells and .txt lists alike: any cell that looks like an address, prefix or range.
@@ -1006,35 +1012,26 @@ function setsTable(sets, category, draw) {
         cell: (set) => (set.invalid_lines > 0 ? count(set.invalid_lines) : "None"),
       },
       {
-        title: "Block at L3",
-        cell: (set) =>
-          set.xdp === null || set.xdp === undefined
-            ? "Not applicable"
-            : toggle(set.xdp, async (enabled) => {
-                try {
-                  draw(await api.setIpSetXdp(set.category, set.file, enabled));
-                  const preset = PRESET_SWITCHES[set.category]?.[1];
-                  if (enabled && set.preset_enabled === false) {
-                    toast(`${set.name} goes to XDP once ${preset} is on under XDP filtering`, "warn");
-                  } else {
-                    toast(enabled ? `${set.name} goes to XDP` : `${set.name} stays at L7`);
-                  }
-                } catch (err) {
-                  toast(err.message, "bad");
-                }
-              }, `Block ${set.name} at L3`, null, { hideLabel: true }),
+        title: "At L3 (XDP)",
+        cell: (set) => {
+          if (set.xdp === null || set.xdp === undefined) return "Not applicable";
+          const current = set.xdp_pass ? "pass" : set.xdp ? "drop" : "continue";
+          return select(current, XDP_ACTIONS, async (action) => {
+            try {
+              draw(await api.setIpSetXdp(set.category, set.file, action));
+              const preset = PRESET_SWITCHES[set.category]?.[1];
+              if (action === "drop" && set.preset_enabled === false) {
+                toast(`${set.name} is dropped once ${preset} is on under XDP filtering`, "warn");
+              } else {
+                toast(`${set.name}: ${XDP_ACTIONS.find(([value]) => value === action)[1].toLowerCase()}`);
+              }
+            } catch (err) {
+              toast(err.message, "bad");
+              draw(await api.ipSets());
+            }
+          }, { "aria-label": `Action for ${set.name} at L3` });
+        },
       },
-      ...(category === "asn" ? [{
-        title: "Let through at L3",
-        cell: (set) => toggle(Boolean(set.xdp_pass), async (enabled) => {
-          try {
-            draw(await api.setIpSetXdp(set.category, set.file, enabled, true));
-            toast(enabled ? `${set.name} passes XDP, even through a geoblock` : `${set.name} no longer passes XDP`);
-          } catch (err) {
-            toast(err.message, "bad");
-          }
-        }, `Let ${set.name} through at L3`, null, { hideLabel: true }),
-      }] : []),
       {
         title: "",
         cell: (set) => set.feed ? "" :

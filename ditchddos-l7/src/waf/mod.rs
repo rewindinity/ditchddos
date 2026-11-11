@@ -1,12 +1,14 @@
 mod antibot;
 mod body;
 mod decode;
+mod expression;
 pub mod inject;
 pub mod lfi;
 mod network;
 mod path;
 mod policy;
 mod rate_limit;
+mod scan;
 mod under_attack;
 mod verdict;
 
@@ -30,6 +32,7 @@ use std::time::Duration;
 use tracing::debug;
 
 pub use antibot::AntiBotFilter;
+pub use expression::ExpressionFilter;
 pub use network::NetworkFilter;
 pub(crate) use path::PathMatcher;
 pub use path::{PathFilter, RequestPath, builtin_rule, inspect_request_line};
@@ -146,6 +149,7 @@ pub struct WafEngine {
     manual_bans: Option<ManualBans>,
     ip_sets: Option<IpSetManager>,
     policies: Arc<PolicyCache>,
+    scans: Arc<scan::ScanTracker>,
 }
 
 impl Default for WafEngine {
@@ -157,6 +161,7 @@ impl Default for WafEngine {
             manual_bans: None,
             ip_sets: None,
             policies: Arc::default(),
+            scans: Arc::default(),
         }
     }
 }
@@ -179,6 +184,7 @@ impl WafEngine {
     pub fn standard(ip_sets: IpSetManager) -> Self {
         Self::new()
             .with_ip_sets(ip_sets)
+            .with_rule(ExpressionFilter)
             .with_rule(NetworkFilter)
             .with_rule(AntiBotFilter::new())
             .with_rule(PathFilter)
@@ -291,6 +297,24 @@ impl WafEngine {
     ) -> Response<RespBody> {
         let compiled = self.policies.for_config(ctx.config_arc());
         verify_captcha(compiled.clearance(), turnstile, req, ctx).await
+    }
+
+    /// Counts a `404` the backend or a static root answered. A client that reaches the threshold is
+    /// banned, which XDP then enforces where it is active.
+    pub(crate) fn note_not_found(&self, ctx: &RequestContext) {
+        let Some(domain) = ctx.domain() else { return };
+        let settings = domain.waf.scan_protection.resolve(&ctx.config().scan_protection);
+        if !settings.enabled || domain.waf.paused || ctx.client().is_trusted_proxy {
+            return;
+        }
+        let client = ctx.client_ip();
+        if self
+            .scans
+            .note(&domain.domain, client, &settings, std::time::Instant::now())
+        {
+            tracing::warn!(%client, host = %domain.domain, "Banning a client for scanning paths");
+            scan::ban(self.ban_sink.as_ref(), client, &settings);
+        }
     }
 
     pub(crate) fn enforce_ban(

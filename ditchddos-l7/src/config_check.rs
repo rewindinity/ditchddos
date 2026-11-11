@@ -23,10 +23,17 @@ pub fn validate_config(config: &DitchConfig) -> Result<(), String> {
     check_xdp_limits(config)?;
     crate::config::validate_notifications(&config.notifications)?;
     crate::config::validate_threats(&config.threats)?;
+    config.scan_protection.validate("scan_protection")?;
     crate::feeds::validate_feeds(&config.feeds)?;
     crate::config::validate_under_attack(&config.under_attack, "under_attack")?;
     crate::config::validate_node_cache(&config.cache)?;
     for domain in &config.domains {
+        crate::config::validate_expressions(&domain.waf.expression_rules, &domain.domain)?;
+        domain
+            .waf
+            .scan_protection
+            .resolve(&config.scan_protection)
+            .validate(&format!("{}: scan_protection", domain.domain))?;
         crate::config::validate_cache(&domain.optimization, &domain.domain)?;
     }
     check_panel(config)?;

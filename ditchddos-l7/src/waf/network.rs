@@ -150,6 +150,12 @@ pub struct NetworkFilter;
 
 impl WafRule for NetworkFilter {
     fn evaluate(&self, request: &WafRequest<'_>) -> Option<WafDecision> {
+        if request.policy?.expression.replaces_basic() {
+            return None;
+        }
+        if request.policy?.expression.replaces_basic() {
+            return None;
+        }
         let policy = &request.policy?.network;
 
         let lookup = request.ip_sets.as_ref();

@@ -5,6 +5,7 @@ use crate::tls::Ja4Fingerprint;
 use http::header::USER_AGENT;
 use regex::bytes::{Regex, RegexBuilder, RegexSet, RegexSetBuilder};
 use std::collections::HashSet;
+use std::sync::LazyLock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BotCategory {
@@ -251,6 +252,41 @@ impl AntiBotPolicy {
     }
 }
 
+static CLASSIFIER: LazyLock<(RegexSet, Vec<BotCategory>)> = LazyLock::new(|| {
+    let (categories, patterns): (Vec<_>, Vec<_>) = BOT_PATTERNS
+        .iter()
+        .flat_map(|(category, patterns)| patterns.iter().map(|pattern| (*category, *pattern)))
+        .unzip();
+    let set = RegexSetBuilder::new(patterns)
+        .case_insensitive(true)
+        .build()
+        .expect("built-in bot patterns are valid");
+    (set, categories)
+});
+
+/// The names under `config::SOURCES` that a User-Agent claims, from the same patterns the bot
+/// filter uses.
+pub(super) fn claimed_sources(agent: &[u8]) -> Vec<&'static str> {
+    let (set, categories) = &*CLASSIFIER;
+    let mut found: Vec<&'static str> = set
+        .matches(agent)
+        .into_iter()
+        .map(|index| match categories[index] {
+            BotCategory::Crawler => "search_crawler",
+            BotCategory::Scanner => "scanner",
+            BotCategory::Seo => "seo_bot",
+            BotCategory::AiScraper => "ai_scraper",
+            BotCategory::CliTool => "cli_tool",
+        })
+        .collect();
+    found.sort_unstable();
+    found.dedup();
+    if !found.is_empty() {
+        found.push("known_bot");
+    }
+    found
+}
+
 pub struct AntiBotFilter {
     agents: RegexSet,
     categories: Vec<BotCategory>,
@@ -285,6 +321,9 @@ impl Default for AntiBotFilter {
 
 impl WafRule for AntiBotFilter {
     fn evaluate(&self, request: &WafRequest<'_>) -> Option<WafDecision> {
+        if request.policy?.expression.replaces_basic() {
+            return None;
+        }
         let policy = &request.policy?.anti_bot;
         let agent = request.req.headers().get(USER_AGENT)?.as_bytes();
 

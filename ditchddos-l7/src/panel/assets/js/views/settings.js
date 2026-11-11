@@ -379,6 +379,26 @@ function threatsSection(settings, reload) {
   );
 }
 
+function scanSection(settings, reload) {
+  const draft = { ...settings };
+  return section(
+    "Path scanner protection",
+    "Bans a client that collects many 404 answers from one domain, which is how a directory scanner behaves. The ban is enforced by XDP where it is active, and the address enters the threat database. A domain can use its own numbers under WAF rules.",
+    toggle(draft.enabled, (value) => { draft.enabled = value; }, "Ban path scanners"),
+    el(
+      "div.field-grid",
+      field("404 answers before a ban", numberInput(draft.threshold, (value) => { draft.threshold = value; }, { min: 1 })),
+      field("Within this many seconds", numberInput(draft.window_secs, (value) => { draft.window_secs = value; }, { min: 1 })),
+      field("Ban for this many seconds", numberInput(draft.ban_secs, (value) => { draft.ban_secs = value; }, { min: 1 }), "3600 is one hour."),
+    ),
+    saveButton("Save scanner protection", async () => {
+      await api.saveScanProtection(draft);
+      toast("Scanner protection saved");
+      await reload();
+    }),
+  );
+}
+
 function observabilitySection(settings, reload) {
   const draft = { ...settings.observability, metrics_tls: settings.observability.metrics_tls ? { ...settings.observability.metrics_tls } : null };
   delete draft.metrics_token_set;
@@ -433,6 +453,7 @@ export async function render(root) {
         : "",
       appearanceSection(),
       telemetrySection(shared.telemetry),
+      scanSection(shared.scan_protection, reload),
       threatsSection(shared.threats, reload),
       clusterSection(settings, reload),
       listenersSection(settings, reload),

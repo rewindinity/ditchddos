@@ -156,10 +156,14 @@ struct FeedFigures {
 
 #[derive(Debug, Deserialize)]
 struct XdpSync {
+    #[serde(default)]
     enabled: bool,
-    /// For an ASN set: the L3 `pass` list instead of the `asn` drop preset.
+    /// The L3 `pass` list instead of the drop preset.
     #[serde(default)]
     pass: bool,
+    /// `pass`, `drop` or `continue`, which takes the place of `enabled` and `pass`.
+    #[serde(default)]
+    action: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -378,6 +382,15 @@ fn parse_ipset_kind(raw: &str) -> Result<FileKind, Refusal> {
             Ok(kind)
         }
         _ => Err(Refusal::not_found("unknown IP set category")),
+    }
+}
+
+fn xdp_pass_list(config: &mut DitchConfig, kind: FileKind) -> Option<&mut Vec<String>> {
+    match kind {
+        FileKind::Geoip => Some(&mut config.xdp.xdp_geoblock_pass_sets),
+        FileKind::Malicious => Some(&mut config.xdp.xdp_malicious_pass_sets),
+        FileKind::Asn => Some(&mut config.xdp.xdp_asn_pass_sets),
+        _ => None,
     }
 }
 
@@ -865,6 +878,10 @@ impl Panel {
             },
             (&Method::POST, ["threats", "forget"]) => match json_body(req).await {
                 Ok(selection) => reply(self.forget_threats(&selection)),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::PUT, ["settings", "scan"]) => match json_body::<crate::config::ScanProtectionConfig>(req).await {
+                Ok(update) => reply(self.update_scan_protection(update).await),
                 Err(refused) => reply(Err::<(), _>(refused)),
             },
             (&Method::PUT, ["settings", "threats"]) => match json_body(req).await {
@@ -1515,6 +1532,7 @@ impl Panel {
             "trusted_proxies": !config.listeners.trusted_proxies.is_empty(),
             "ja4_tool_fingerprints": config.ja4_tool_fingerprints,
             "threats": super::threats::settings_view(&config.threats),
+            "scan_protection": config.scan_protection,
         })
     }
 
@@ -1589,14 +1607,20 @@ impl Panel {
                 let category = category_kind(set.category);
                 let mut xdp_pass = None;
                 let (xdp, preset_enabled) = match category {
-                    FileKind::Geoip => (
-                        Some(config.xdp.xdp_geoblock_sets.contains(&set.name)),
-                        Some(config.xdp.preset_geoblock),
-                    ),
-                    FileKind::Malicious => (
-                        Some(config.xdp.xdp_malicious_sets.contains(&set.name)),
-                        Some(config.xdp.preset_malicious),
-                    ),
+                    FileKind::Geoip => {
+                        xdp_pass = Some(listed(&config.xdp.xdp_geoblock_pass_sets, &set.name));
+                        (
+                            Some(config.xdp.xdp_geoblock_sets.contains(&set.name)),
+                            Some(config.xdp.preset_geoblock),
+                        )
+                    }
+                    FileKind::Malicious => {
+                        xdp_pass = Some(listed(&config.xdp.xdp_malicious_pass_sets, &set.name));
+                        (
+                            Some(config.xdp.xdp_malicious_sets.contains(&set.name)),
+                            Some(config.xdp.preset_malicious),
+                        )
+                    }
                     FileKind::Asn => {
                         xdp_pass = Some(listed(&config.xdp.xdp_asn_pass_sets, &set.name));
                         (
@@ -1774,8 +1798,8 @@ impl Panel {
             if let Some(list) = xdp_list(config, kind) {
                 set_xdp(list, &set, false);
             }
-            if kind == FileKind::Asn {
-                set_xdp(&mut config.xdp.xdp_asn_pass_sets, &set, false);
+            if let Some(list) = xdp_pass_list(config, kind) {
+                set_xdp(list, &set, false);
             }
             Ok(())
         })
@@ -1791,19 +1815,30 @@ impl Panel {
     ) -> Result<Vec<IpSetView>, Refusal> {
         let kind = parse_ipset_kind(category)?;
         let sync: XdpSync = json_body(req).await?;
+        let action = match sync.action.as_deref() {
+            Some(action @ ("pass" | "drop" | "continue")) => action.to_owned(),
+            Some(_) => {
+                return Err(Refusal::unprocessable(
+                    "action is pass, drop or continue",
+                ));
+            }
+            None if sync.pass && sync.enabled => "pass".to_owned(),
+            None if sync.pass => "continue".to_owned(),
+            None if sync.enabled => "drop".to_owned(),
+            None => "continue".to_owned(),
+        };
         let set = set_name(kind, file);
         self.edit_config(move |config| {
-            let list = match (kind, sync.pass) {
-                (FileKind::Asn, true) => Some(&mut config.xdp.xdp_asn_pass_sets),
-                (_, true) => {
-                    return Err(Refusal::unprocessable(
-                        "only ASN sets are loaded as L3 pass entries",
-                    ));
-                }
-                (_, false) => xdp_list(config, kind),
+            if xdp_list(config, kind).is_none() {
+                return Err(Refusal::unprocessable("this kind of set never goes to XDP"));
             }
-            .ok_or_else(|| Refusal::unprocessable("this kind of set never goes to XDP"))?;
-            set_xdp(list, &set, sync.enabled);
+            // A set has one action, so choosing one clears the other list.
+            if let Some(list) = xdp_list(config, kind) {
+                set_xdp(list, &set, action == "drop");
+            }
+            if let Some(list) = xdp_pass_list(config, kind) {
+                set_xdp(list, &set, action == "pass");
+            }
             Ok(())
         })
         .await?;
