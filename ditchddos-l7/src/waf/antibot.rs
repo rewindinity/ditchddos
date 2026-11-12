@@ -342,7 +342,18 @@ impl WafRule for AntiBotFilter {
             return None;
         }
         let policy = &request.policy?.anti_bot;
-        let agent = request.req.headers().get(USER_AGENT)?.as_bytes();
+        let agent = request
+            .req
+            .headers()
+            .get(USER_AGENT)
+            .map_or(&[][..], |agent| agent.as_bytes().trim_ascii());
+        // Browsers always name themselves, so a request that does not comes from a tool.
+        if agent.is_empty() {
+            let verdict = request.settle(policy.cli_tools);
+            return verdict
+                .stops_pipeline()
+                .then(|| WafDecision::new("bot:no-agent", verdict));
+        }
 
         if let Some(rule) = policy.custom.first_match(agent) {
             return Some(WafDecision::new(rule.rule_id.clone(), rule.verdict));
@@ -379,10 +390,24 @@ impl WafRule for AntiBotFilter {
 
         // A client without a fingerprint (plain HTTP) has nothing to contradict its User-Agent.
         let fingerprint = request.ctx.connection().ja4()?;
-        (policy.ja4_mismatch.stops_pipeline()
-            && policy.is_tool_fingerprint(fingerprint)
-            && classifier.browser_claim.is_match(agent))
-        .then(|| WafDecision::new("ja4-mismatch", policy.ja4_mismatch))
+        if !policy.is_tool_fingerprint(fingerprint) {
+            return None;
+        }
+        if classifier.browser_claim.is_match(agent) {
+            return policy
+                .ja4_mismatch
+                .stops_pipeline()
+                .then(|| WafDecision::new("ja4-mismatch", policy.ja4_mismatch));
+        }
+        // The handshake names the tool whatever the agent says. A crawler verified by address has
+        // already been judged as one.
+        if request.ip_sets.is_some_and(|sets| sets.is_verified_bot()) {
+            return None;
+        }
+        let verdict = request.settle(policy.cli_tools);
+        verdict
+            .stops_pipeline()
+            .then(|| WafDecision::new("bot:tool-stack", verdict))
     }
 }
 
@@ -555,7 +580,6 @@ mod tests {
             "MyCompanyApp/3.2",
             "Mozilla/5.0 (compatible; Javaland/1.0)",
             "Mozilla/5.0 (curlew-reader)",
-            "",
         ] {
             assert_eq!(by_agent(agent), None, "{agent}");
         }
@@ -623,8 +647,16 @@ mod tests {
     }
 
     #[test]
-    fn missing_user_agent_is_not_a_bot_signal() {
-        assert_eq!(classify(distinct_verdicts_config(), None, None), None);
+    fn a_missing_or_empty_user_agent_is_judged_as_a_cli_tool() {
+        for agent in [None, Some(""), Some("  ")] {
+            let decision = classify(distinct_verdicts_config(), agent, None).expect("decision");
+            assert_eq!(decision.rule_id, "bot:no-agent", "{agent:?}");
+            assert!(matches!(decision.verdict, WafVerdict::Challenge(_)));
+        }
+
+        let mut config = distinct_verdicts_config();
+        config.domains[0].waf.anti_bot.cli_tools_action = WafAction::Pass.into();
+        assert_eq!(classify(config, None, None), None);
     }
 
     #[test]
@@ -784,14 +816,19 @@ mod tests {
     }
 
     #[test]
-    fn honest_tool_agent_with_a_tool_fingerprint_is_not_a_mismatch() {
-        let result = classify(
-            distinct_verdicts_config(),
-            Some("MyCompanyApp/3.2"),
-            Some("t13d4312h1_c7886603b240_b26ce05bbdd6"),
-        );
+    fn a_tool_fingerprint_is_judged_as_a_cli_tool_whatever_the_agent_says() {
+        let tool = Some("t13d4312h1_c7886603b240_b26ce05bbdd6");
+        let decision =
+            classify(distinct_verdicts_config(), Some("MyCompanyApp/3.2"), tool).expect("decision");
+        assert_eq!(decision.rule_id, "bot:tool-stack");
+        assert!(matches!(decision.verdict, WafVerdict::Challenge(_)));
 
-        assert_eq!(result, None);
+        let mut config = distinct_verdicts_config();
+        config.domains[0].waf.anti_bot.cli_tools_action = WafAction::Pass.into();
+        assert_eq!(classify(config.clone(), Some("MyCompanyApp/3.2"), tool), None);
+        // A browser claim stays with its own action.
+        let mismatch = classify(config, Some(CHROME), tool).expect("mismatch");
+        assert_eq!(mismatch.rule_id, "ja4-mismatch");
     }
 
     #[test]

@@ -139,7 +139,11 @@ impl Edge {
         }
     }
 
-    async fn send(&self, req: Request<Full<Bytes>>) -> StatusCode {
+    async fn send(&self, mut req: Request<Full<Bytes>>) -> StatusCode {
+        // Without an agent a request would be judged as a command-line tool.
+        req.headers_mut()
+            .entry(http::header::USER_AGENT)
+            .or_insert(http::HeaderValue::from_static("filter-test/1.0"));
         let (mut sender, connection) = handshake(self.server.http_addr()).await;
         tokio::spawn(connection);
         let response = sender.send_request(req).await.expect("send");
@@ -369,6 +373,7 @@ async fn only_the_configured_prefix_is_held_and_a_long_body_streams_on_intact() 
         .send_request(
             request(Method::POST, "/submit")
                 .header(CONTENT_TYPE, FORM)
+                .header(http::header::USER_AGENT, "filter-test/1.0")
                 .body(StreamBody::new(frames))
                 .expect("request"),
         )

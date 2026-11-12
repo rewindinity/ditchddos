@@ -231,11 +231,11 @@ async fn send_to(
         .expect("handshake");
     tokio::spawn(connection);
 
-    let mut builder = Request::builder().uri(path).header(HOST, host);
-    if let Some(agent) = agent {
-        builder = builder.header(USER_AGENT, agent);
-    }
-    let req = builder.body(Empty::<Bytes>::new()).expect("request");
+    // Without an agent of its own a request would be judged as a command-line tool.
+    let req = Request::builder()
+        .uri(path)
+        .header(HOST, host)
+        .header(USER_AGENT, agent.unwrap_or("layer-test/1.0")).body(Empty::<Bytes>::new()).expect("request");
 
     let (parts, body) = sender.send_request(req).await.expect("send").into_parts();
     Reply {
@@ -817,8 +817,8 @@ async fn browser_claim_over_a_tool_tls_stack_is_rejected() {
     );
     assert_eq!(
         send_over_tls(tls_addr, root, "InternalService/2.0").await,
-        StatusCode::OK,
-        "an honest agent contradicts nothing"
+        StatusCode::FORBIDDEN,
+        "a listed stack is a command-line tool under any agent"
     );
     send_to(
         edge.server.http_addr(),
@@ -908,7 +908,7 @@ async fn a_listed_tool_stays_rejected_when_it_resumes_its_session() {
     );
     assert_eq!(
         send_with_session(&tool, tls_addr, honest).await,
-        StatusCode::OK
+        StatusCode::FORBIDDEN
     );
 }
 

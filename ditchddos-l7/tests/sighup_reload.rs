@@ -169,7 +169,7 @@ fn fetch_rejection(addr: SocketAddr) -> String {
         .expect("read timeout");
     write!(
         stream,
-        "GET / HTTP/1.1\r\nHost: {BLOCKED_HOST}\r\nConnection: close\r\n\r\n"
+        "GET / HTTP/1.1\r\nHost: {BLOCKED_HOST}\r\nUser-Agent: reload-test/1.0\r\nConnection: close\r\n\r\n"
     )
     .expect("write request");
 
@@ -216,7 +216,7 @@ fn fetch_status(addr: SocketAddr) -> String {
         .expect("read timeout");
     write!(
         stream,
-        "GET / HTTP/1.1\r\nHost: {BLOCKED_HOST}\r\nConnection: close\r\n\r\n"
+        "GET / HTTP/1.1\r\nHost: {BLOCKED_HOST}\r\nUser-Agent: reload-test/1.0\r\nConnection: close\r\n\r\n"
     )
     .expect("write request");
     let mut response = String::new();
