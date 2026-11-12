@@ -307,11 +307,7 @@ impl ReverseProxy {
 
         parts.version = Version::HTTP_11;
         strip_hop_by_hop_headers(&mut parts.headers);
-        if !parts.headers.contains_key(HOST)
-            && let Some(host) = &client_host
-        {
-            parts.headers.insert(HOST, host.clone());
-        }
+        set_upstream_host(&mut parts.headers, client_host.as_ref());
         configure_upstream_framing_headers(&mut parts.headers, &parts.method, exact_len);
         apply_forwarding_headers(
             &mut parts.headers,
@@ -664,15 +660,44 @@ pub(crate) fn apply_forwarding_headers(
 }
 
 /// [`extract_client_host`] as a header value, sharing the request's own `Host` bytes when it can.
-fn client_host_value<B>(req: &Request<B>, fallback_host: &str) -> Option<HeaderValue> {
+fn client_host_value<B>(req: &Request<B>, routed_host: &str) -> Option<HeaderValue> {
     if let Some(value) = req.headers().get(HOST)
         && let Ok(raw) = value.to_str()
-        && !raw.is_empty()
         && raw.trim().len() == raw.len()
+        && names_host(raw, routed_host)
     {
         return Some(value.clone());
     }
-    HeaderValue::from_str(&extract_client_host(req, fallback_host)).ok()
+    HeaderValue::from_str(&extract_client_host(req, routed_host)).ok()
+}
+
+/// Replaces whatever `Host` headers the client sent, however many.
+pub(crate) fn set_upstream_host(headers: &mut HeaderMap, host: Option<&HeaderValue>) {
+    match host {
+        Some(host) => headers.insert(HOST, host.clone()),
+        None => headers.remove(HOST),
+    };
+}
+
+pub(crate) fn strip_host_port(raw: &str) -> Option<&str> {
+    if let Some(rest) = raw.strip_prefix('[') {
+        let end_bracket = rest.find(']')?;
+        return Some(&raw[..=end_bracket + 1]);
+    }
+
+    match raw.rsplit_once(':') {
+        Some((host_part, port_part))
+            if !host_part.contains(':') && port_part.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            Some(host_part)
+        }
+        _ => Some(raw),
+    }
+}
+
+fn names_host(raw: &str, routed_host: &str) -> bool {
+    !raw.is_empty()
+        && strip_host_port(raw).is_some_and(|host| crate::config::normalize_domain(host) == routed_host)
 }
 
 /// HTTP/2 names the target in `:scheme` and `:authority`, taken from the URI, instead of `Host`.
@@ -698,20 +723,25 @@ fn shape_for_http2(parts: &mut http::request::Parts) {
     }
 }
 
+/// The host a backend is told, which must name the domain whose policy was applied: the origin may
+/// serve a stricter vhost under any other name. The client's spelling is kept while it names that
+/// domain, since it can carry a port.
 pub(crate) fn extract_client_host<'a, B>(
     req: &'a Request<B>,
-    fallback_host: &'a str,
+    routed_host: &'a str,
 ) -> Cow<'a, str> {
     if let Some(raw_host) = req.headers().get(HOST).and_then(|v| v.to_str().ok()) {
         let trimmed = raw_host.trim();
-        if !trimmed.is_empty() {
+        if names_host(trimmed, routed_host) {
             return Cow::Borrowed(trimmed);
         }
     }
-    if let Some(authority) = req.uri().authority() {
+    if let Some(authority) = req.uri().authority()
+        && names_host(authority.as_str(), routed_host)
+    {
         return Cow::Borrowed(authority.as_str());
     }
-    Cow::Borrowed(fallback_host)
+    Cow::Borrowed(routed_host)
 }
 
 pub(crate) fn strip_hop_by_hop_headers(headers: &mut HeaderMap) {
@@ -861,6 +891,39 @@ const fn duration_from_ms(ms: u64) -> Option<Duration> {
 mod tests {
     use super::*;
     use crate::server::metadata::ConnectionMetadata;
+
+    #[test]
+    fn a_backend_is_only_told_the_host_that_was_routed() {
+        let request = |uri: &str, hosts: &[&'static str]| {
+            let mut req = Request::builder().uri(uri).body(()).expect("request");
+            for host in hosts {
+                req.headers_mut().append(HOST, HeaderValue::from_static(host));
+            }
+            req
+        };
+        let told = |req: &Request<()>| {
+            let mut headers = req.headers().clone();
+            set_upstream_host(&mut headers, client_host_value(req, "a.example").as_ref());
+            headers
+                .get_all(HOST)
+                .iter()
+                .map(|host| host.to_str().expect("host").to_owned())
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(told(&request("/", &["A.Example.:8443"])), ["A.Example.:8443"]);
+        assert_eq!(told(&request("/", &["b.example"])), ["a.example"]);
+        assert_eq!(told(&request("/", &["b.example", "a.example"])), ["a.example"]);
+        assert_eq!(
+            told(&request("https://a.example:8443/", &["b.example"])),
+            ["a.example:8443"]
+        );
+        assert_eq!(told(&request("https://b.example/", &[])), ["a.example"]);
+        assert_eq!(
+            extract_client_host(&request("/", &["b.example"]), "a.example"),
+            "a.example"
+        );
+    }
 
     #[test]
     fn hop_by_hop_headers_go_and_forwarding_headers_name_the_client() {

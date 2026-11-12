@@ -3,14 +3,14 @@ use crate::error_pages::{RayId, mark_rejected};
 use crate::proxy::pool::{IoTimeoutBudget, ParsedBackendTarget, TimeoutIo, UpstreamPool};
 use crate::proxy::upstream::ActiveRequest;
 use crate::proxy::{
-    ProxyError, apply_forwarding_headers, extract_client_host, headers_contain_token,
+    ProxyError, apply_forwarding_headers, extract_client_host, headers_contain_token, set_upstream_host,
     map_proxy_error_response, strip_hop_by_hop_headers_preserving_upgrade,
 };
 use crate::server::handler::{ReqBody, RespBody, empty_response_body, plain_status_response};
 use crate::server::metadata::RequestContext;
 use crate::telemetry::ByteMeter;
 use bytes::Bytes;
-use http::header::{CONNECTION, HOST, HeaderValue, UPGRADE};
+use http::header::{CONNECTION, HeaderValue, UPGRADE};
 use http::{Method, Request, Response, StatusCode, Version};
 use http_body_util::{BodyExt, Empty};
 use hyper::upgrade::OnUpgrade;
@@ -433,16 +433,13 @@ pub(crate) async fn handle_websocket_upgrade(
     parts
         .headers
         .insert(UPGRADE, HeaderValue::from_static("websocket"));
-    if !parts.headers.contains_key(HOST)
-        && let Ok(hv) = HeaderValue::from_str(&client_host)
-    {
-        parts.headers.insert(HOST, hv);
-    }
+    let client_host = HeaderValue::from_str(&client_host).ok();
+    set_upstream_host(&mut parts.headers, client_host.as_ref());
     apply_forwarding_headers(
         &mut parts.headers,
         ctx.client(),
         ctx.connection().is_encrypted(),
-        HeaderValue::from_str(&client_host).ok(),
+        client_host,
     );
     crate::edge::rewrite_request(&mut parts);
 

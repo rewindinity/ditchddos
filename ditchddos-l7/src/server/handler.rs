@@ -7,7 +7,7 @@ use crate::metrics::DomainMetrics;
 use crate::notify::{AttackDetector, Observation};
 use crate::optimization::{ResponseCache, execute_optimized_request};
 use crate::proxy::body_limit::{ContentLengthVerdict, inspect_content_length};
-use crate::proxy::{ReverseProxy, is_ws_upgrade_request};
+use crate::proxy::{ReverseProxy, is_ws_upgrade_request, strip_host_port};
 use crate::server::metadata::{ConnectionMetadata, RequestContext, TransportSecurity};
 use crate::server::runtime::ConfigRuntime;
 use crate::static_host::StaticFileServer;
@@ -535,8 +535,9 @@ pub(crate) async fn dispatch_request(
     let quic_port = shared.quic_port;
     let resolver = shared.resolver.as_ref();
     let under_attack = &shared.under_attack;
-    let Some(raw_host) = extract_request_host(&req) else {
-        return plain_status_response(StatusCode::BAD_REQUEST, "Missing Host or :authority\n");
+    let raw_host = match extract_request_host(&req, connection.is_encrypted()) {
+        Ok(raw_host) => raw_host,
+        Err(reason) => return plain_status_response(StatusCode::BAD_REQUEST, reason),
     };
 
     let host = normalize_domain(raw_host).into_owned();
@@ -739,32 +740,43 @@ const fn http_version_allowed(version: Version, protocols: &ProtocolConfig) -> b
     }
 }
 
-fn extract_request_host<B>(req: &Request<B>) -> Option<&str> {
-    if let Some(authority) = req.uri().authority() {
-        return Some(authority.host());
-    }
+const MISSING_HOST: &str = "Missing Host or :authority\n";
+const CONFLICTING_HOST: &str = "Host does not match the request target\n";
 
-    let raw_header = req.headers().get(HOST)?.to_str().ok()?.trim();
-    if raw_header.is_empty() {
-        return None;
+/// A request names its target in the URI (`:authority`, or an absolute-form target), in `Host`, or
+/// in both. The policy is chosen from one and a backend may route on the other, so two that
+/// disagree are refused, as is a second `Host`.
+fn extract_request_host<B>(req: &Request<B>, encrypted: bool) -> Result<&str, &'static str> {
+    let mut headers = req.headers().get_all(HOST).iter();
+    let header = match headers.next() {
+        Some(value) => Some(value.to_str().map_err(|_| CONFLICTING_HOST)?.trim()),
+        None => None,
+    };
+    if headers.next().is_some() {
+        return Err(CONFLICTING_HOST);
     }
+    let header = header.filter(|raw| !raw.is_empty());
 
-    strip_host_port(raw_header)
+    let Some(authority) = req.uri().authority() else {
+        return header.and_then(strip_host_port).ok_or(MISSING_HOST);
+    };
+    if let Some(header) = header {
+        let default_port = if encrypted { 443 } else { 80 };
+        let (host, port) = split_host_port(header).ok_or(CONFLICTING_HOST)?;
+        if normalize_domain(host) != normalize_domain(authority.host())
+            || port.unwrap_or(default_port) != authority.port_u16().unwrap_or(default_port)
+        {
+            return Err(CONFLICTING_HOST);
+        }
+    }
+    Ok(authority.host())
 }
 
-fn strip_host_port(raw: &str) -> Option<&str> {
-    if let Some(rest) = raw.strip_prefix('[') {
-        let end_bracket = rest.find(']')?;
-        return Some(&raw[..=end_bracket + 1]);
-    }
-
-    match raw.rsplit_once(':') {
-        Some((host_part, port_part))
-            if !host_part.contains(':') && port_part.bytes().all(|b| b.is_ascii_digit()) =>
-        {
-            Some(host_part)
-        }
-        _ => Some(raw),
+fn split_host_port(raw: &str) -> Option<(&str, Option<u16>)> {
+    let host = strip_host_port(raw)?;
+    match raw[host.len()..].strip_prefix(':') {
+        Some(port) => Some((host, Some(port.parse().ok()?))),
+        None => (host.len() == raw.len()).then_some((host, None)),
     }
 }
 
