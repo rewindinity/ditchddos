@@ -610,21 +610,29 @@ impl Panel {
             }
             self.token_use.record(&grant.id);
         }
+        // One boxed call site: the route future is large, and each inline copy of it costs a
+        // debug build its full size in stack.
         let handled = async {
-            match (&method, parts.as_slice()) {
-                _ if grant.is_some() => self.signed_in_route(&method, &parts, req, peer).await,
-                (&Method::POST, ["login"]) => self.login(req, peer).await,
-                (&Method::POST, ["login", "passkey", "options"]) => {
-                    reply(self.passkey_sign_in_options(&req, peer))
+            if grant.is_none() {
+                match (&method, parts.as_slice()) {
+                    (&Method::POST, ["login"]) => return self.login(req, peer).await,
+                    (&Method::POST, ["login", "passkey", "options"]) => {
+                        return reply(self.passkey_sign_in_options(&req, peer));
+                    }
+                    (&Method::POST, ["login", "passkey"]) => {
+                        return self.login_with_passkey(req, peer).await;
+                    }
+                    (&Method::GET, ["session"]) => return reply(Ok(self.session(&req))),
+                    _ if !self.is_signed_in(&req) => {
+                        return reply(Err::<(), _>(Refusal::new(
+                            StatusCode::UNAUTHORIZED,
+                            "sign in first",
+                        )));
+                    }
+                    _ => {}
                 }
-                (&Method::POST, ["login", "passkey"]) => self.login_with_passkey(req, peer).await,
-                (&Method::GET, ["session"]) => reply(Ok(self.session(&req))),
-                _ if !self.is_signed_in(&req) => reply(Err::<(), _>(Refusal::new(
-                    StatusCode::UNAUTHORIZED,
-                    "sign in first",
-                ))),
-                _ => self.signed_in_route(&method, &parts, req, peer).await,
             }
+            Box::pin(self.signed_in_route(&method, &parts, req, peer)).await
         };
         let mut response = ACTOR.scope(actor, handled).await;
         response.headers_mut().insert(

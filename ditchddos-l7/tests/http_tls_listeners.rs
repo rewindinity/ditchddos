@@ -782,7 +782,10 @@ async fn a_host_header_that_contradicts_the_request_target_is_refused() {
         // The h3 crate refuses a first `Host` that differs from `:authority` on both ends, and
         // looks no further.
         for (hosts, status) in [
-            (&["a.example.com", "b.example.com"][..], StatusCode::BAD_REQUEST),
+            (
+                &["a.example.com", "b.example.com"][..],
+                StatusCode::BAD_REQUEST,
+            ),
             (&["a.example.com"][..], StatusCode::OK),
         ] {
             let mut req = Request::builder()

@@ -1,6 +1,7 @@
 use super::XdpMaps;
 use super::maps::{
-    LIMIT_MAX_BURST, LIMIT_MAX_PPS, QuicCell, SYNPROXY_AUTO, SYNPROXY_OFF, SYNPROXY_ON, SYNPROXY_STAT_SYN, XdpError,
+    LIMIT_MAX_BURST, LIMIT_MAX_PPS, QuicCell, SYNPROXY_AUTO, SYNPROXY_OFF, SYNPROXY_ON,
+    SYNPROXY_STAT_SYN, XdpError,
 };
 use crate::cli::OperatingMode;
 use crate::config::{ConfigEngine, DitchConfig, SynProxyConfig, SynProxyMode, UnderAttackSynProxy};

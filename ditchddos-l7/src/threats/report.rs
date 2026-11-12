@@ -294,7 +294,16 @@ mod tests {
 
     #[test]
     fn local_and_reserved_addresses_are_never_reported() {
-        for raw in ["10.0.0.1", "127.0.0.1", "192.168.1.5", "100.64.0.1", "::1", "fd00::1", "fe80::1", "2001:db8::1"] {
+        for raw in [
+            "10.0.0.1",
+            "127.0.0.1",
+            "192.168.1.5",
+            "100.64.0.1",
+            "::1",
+            "fd00::1",
+            "fe80::1",
+            "2001:db8::1",
+        ] {
             assert!(!reportable(raw.parse().expect("ip")), "{raw}");
         }
         for raw in ["203.0.114.7", "8.8.8.8", "2606:4700::1111"] {

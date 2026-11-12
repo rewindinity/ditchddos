@@ -141,6 +141,7 @@ with XDP, the ACME ones only for ACME domains.
 | `ditchddos_header_rules_skipped_total` | counter | `domain` | Header rules left out because a variable made their value invalid. |
 | `ditchddos_active_connections` | gauge | `protocol` | Open client connections by protocol. |
 | `ditchddos_under_attack` | gauge | `domain`, `source` | 1 while Under Attack mode is on for the domain, by what turned it on. |
+| `ditchddos_client_tables_full_total` | counter | `table` | New clients a full per-client table left out, so only wider limits judged them. Tables: `rate_limit`, `rate_limit_network`, `scan`, `trust`. |
 
 ### Cache
 

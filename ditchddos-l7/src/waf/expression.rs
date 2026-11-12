@@ -1,12 +1,10 @@
 use super::antibot::claimed_sources;
-use super::path::{builtin_rule, inspect_request_line};
-use super::policy::{IpList, WafConfigError};
 use super::inject::{self, InjectionKind};
 use super::lfi::{self, LfiTargets};
+use super::path::{builtin_rule, inspect_request_line};
+use super::policy::{IpList, WafConfigError};
 use super::{WafDecision, WafRequest, WafRule, WafVerdict};
-use crate::config::{
-    Condition, DomainConfig, ExprAction, ExprField, ExprOp, Predicate, WafMode,
-};
+use crate::config::{Condition, DomainConfig, ExprAction, ExprField, ExprOp, Predicate, WafMode};
 use crate::ipset::{asn_set_name, parse_cidr_entry, strip_cidr_suffix};
 use http::StatusCode;
 use http::header::USER_AGENT;
@@ -131,8 +129,12 @@ fn compile_predicate(predicate: &Predicate) -> Result<Node, String> {
         ExprOp::Eq | ExprOp::Ne | ExprOp::In | ExprOp::NotIn
     );
     let check = match predicate.field {
-        ExprField::ClientIp | ExprField::IpSet | ExprField::Asn | ExprField::Country
-        | ExprField::Source | ExprField::Suspect
+        ExprField::ClientIp
+        | ExprField::IpSet
+        | ExprField::Asn
+        | ExprField::Country
+        | ExprField::Source
+        | ExprField::Suspect
             if !membership =>
         {
             return Err(format!(
@@ -144,7 +146,8 @@ fn compile_predicate(predicate: &Predicate) -> Result<Node, String> {
             let mut ips = IpList::new();
             for item in &items {
                 ips.insert(
-                    parse_cidr_entry(item).ok_or_else(|| format!("`{item}` is not an IP or CIDR"))?,
+                    parse_cidr_entry(item)
+                        .ok_or_else(|| format!("`{item}` is not an IP or CIDR"))?,
                 );
             }
             Check::Ips(ips)
@@ -158,7 +161,9 @@ fn compile_predicate(predicate: &Predicate) -> Result<Node, String> {
         ExprField::Asn => Check::Asns(
             items
                 .iter()
-                .map(|item| asn_set_name(item).ok_or_else(|| format!("`{item}` is not an AS number")))
+                .map(|item| {
+                    asn_set_name(item).ok_or_else(|| format!("`{item}` is not an AS number"))
+                })
                 .collect::<Result<_, _>>()?,
         ),
         ExprField::Country => Check::Countries(
@@ -194,7 +199,12 @@ fn compile_predicate(predicate: &Predicate) -> Result<Node, String> {
                     "lfi" => Ok(vec![Suspect::Lfi]),
                     "sqli" => Ok(vec![Suspect::Sqli]),
                     "xss" => Ok(vec![Suspect::Xss]),
-                    "any" => Ok(vec![Suspect::Path, Suspect::Lfi, Suspect::Sqli, Suspect::Xss]),
+                    "any" => Ok(vec![
+                        Suspect::Path,
+                        Suspect::Lfi,
+                        Suspect::Sqli,
+                        Suspect::Xss,
+                    ]),
                     other => Err(format!("`{other}` is not a suspect kind")),
                 })
                 .collect::<Result<Vec<_>, _>>()?
@@ -242,9 +252,11 @@ impl Check {
                 lookup.is_some_and(|lookup| names.iter().any(|name| lookup.contains(name)))
             }
             Self::Asns(names) => lookup.is_some_and(|lookup| {
-                lookup
-                    .asn_sets()
-                    .any(|set| names.iter().any(|name| name.eq_ignore_ascii_case(&set.name)))
+                lookup.asn_sets().any(|set| {
+                    names
+                        .iter()
+                        .any(|name| name.eq_ignore_ascii_case(&set.name))
+                })
             }),
             Self::Countries(codes) => lookup
                 .and_then(|lookup| lookup.country())
@@ -268,12 +280,19 @@ impl Check {
                 let value = text_of(text, request).to_ascii_lowercase();
                 let trimmed = value.trim_end_matches('/');
                 items.iter().any(|item| {
-                    *item == value || (matches!(text, Text::Path) && item.trim_end_matches('/') == trimmed)
+                    *item == value
+                        || (matches!(text, Text::Path) && item.trim_end_matches('/') == trimmed)
                 })
             }
-            Self::Contains(text, needle) => text_of(text, request).to_ascii_lowercase().contains(needle),
-            Self::Prefix(text, needle) => text_of(text, request).to_ascii_lowercase().starts_with(needle),
-            Self::Suffix(text, needle) => text_of(text, request).to_ascii_lowercase().ends_with(needle),
+            Self::Contains(text, needle) => {
+                text_of(text, request).to_ascii_lowercase().contains(needle)
+            }
+            Self::Prefix(text, needle) => text_of(text, request)
+                .to_ascii_lowercase()
+                .starts_with(needle),
+            Self::Suffix(text, needle) => text_of(text, request)
+                .to_ascii_lowercase()
+                .ends_with(needle),
             Self::Pattern(text, pattern) => pattern.is_match(&text_of(text, request)),
         }
     }
@@ -304,7 +323,8 @@ fn suspect(kind: Suspect, request: &WafRequest<'_>, lfi: &LfiTargets) -> bool {
             };
             inject::scan(uri.path().as_bytes(), which).is_some()
                 || uri.query().is_some_and(|query| {
-                    lfi::query_fields(query.as_bytes()).any(|value| inject::scan(value, which).is_some())
+                    lfi::query_fields(query.as_bytes())
+                        .any(|value| inject::scan(value, which).is_some())
                 })
         }
     }
@@ -404,7 +424,11 @@ mod tests {
     }
 
     fn m(field: &str, op: &str, value: serde_json::Value) -> serde_json::Value {
-        let key = if op == "in" || op == "not_in" { "values" } else { "value" };
+        let key = if op == "in" || op == "not_in" {
+            "values"
+        } else {
+            "value"
+        };
         json!({ "type": "match", "field": field, "op": op, key: value })
     }
 
@@ -435,7 +459,10 @@ mod tests {
             ("Mozilla/5.0 (compatible; AhrefsBot/7.0)", "198.51.100.1:1"),
         ] {
             let decision = run(plan_rules(), "/", agent, peer).expect(agent);
-            assert_eq!((decision.rule_id.as_ref(), decision.verdict), ("expr:bypass", WafVerdict::Bypass));
+            assert_eq!(
+                (decision.rule_id.as_ref(), decision.verdict),
+                ("expr:bypass", WafVerdict::Bypass)
+            );
         }
     }
 
@@ -457,7 +484,10 @@ mod tests {
         assert_eq!(admin.verdict, WafVerdict::Bypass);
         for (uri, peer) in [("/admin", "198.51.100.1:1"), ("/", "123.43.56.76:1")] {
             let other = run(rules.clone(), uri, "Mozilla", peer).expect("blocked");
-            assert!(matches!(other.verdict, WafVerdict::Drop { .. }), "{uri} {peer}");
+            assert!(
+                matches!(other.verdict, WafVerdict::Drop { .. }),
+                "{uri} {peer}"
+            );
         }
     }
 

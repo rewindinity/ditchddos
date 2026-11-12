@@ -193,20 +193,26 @@ impl Panel {
             })
             .await?;
         }
-        Ok(json!({ "added": added, "already_listed": chosen.len() - added, "set": LOCAL_BLOCKLIST }))
+        Ok(
+            json!({ "added": added, "already_listed": chosen.len() - added, "set": LOCAL_BLOCKLIST }),
+        )
     }
 
-    pub(super) fn forget_threats(&self, selection: &Selection) -> Result<serde_json::Value, Refusal> {
-        let removed = if selection.all && selection.ips.is_empty() && selection.min_violations.is_none() {
-            self.context.threats.clear()
-        } else {
-            let ips: Vec<IpAddr> = self
-                .select_threats(selection)?
-                .into_iter()
-                .map(|record| record.ip)
-                .collect();
-            self.context.threats.remove(&ips)
-        };
+    pub(super) fn forget_threats(
+        &self,
+        selection: &Selection,
+    ) -> Result<serde_json::Value, Refusal> {
+        let removed =
+            if selection.all && selection.ips.is_empty() && selection.min_violations.is_none() {
+                self.context.threats.clear()
+            } else {
+                let ips: Vec<IpAddr> = self
+                    .select_threats(selection)?
+                    .into_iter()
+                    .map(|record| record.ip)
+                    .collect();
+                self.context.threats.remove(&ips)
+            };
         Ok(json!({ "removed": removed, "at": unix_now() }))
     }
 
@@ -233,7 +239,9 @@ impl Panel {
             Ok(())
         })
         .await?;
-        Ok(serde_json::to_value(settings_view(&self.context.engine.load().threats))
-            .unwrap_or_default())
+        Ok(
+            serde_json::to_value(settings_view(&self.context.engine.load().threats))
+                .unwrap_or_default(),
+        )
     }
 }

@@ -193,9 +193,13 @@ impl ThreatStore {
         let mut state = self.state();
         if let Some(record) = state.records.get_mut(&canonical(ip)) {
             let violations = record.violations;
-            record
-                .reports
-                .insert(service.as_str().to_owned(), ReportMark { at: now, violations });
+            record.reports.insert(
+                service.as_str().to_owned(),
+                ReportMark {
+                    at: now,
+                    violations,
+                },
+            );
             state.dirty = true;
         }
     }
@@ -203,7 +207,13 @@ impl ThreatStore {
     /// Addresses at or over `threshold` that `service` has not heard about since `cooldown` ago, or
     /// that have not offended again since it did.
     #[must_use]
-    pub fn due(&self, service: Service, threshold: u32, cooldown: u64, now: u64) -> Vec<ThreatRecord> {
+    pub fn due(
+        &self,
+        service: Service,
+        threshold: u32,
+        cooldown: u64,
+        now: u64,
+    ) -> Vec<ThreatRecord> {
         self.state()
             .records
             .values()
@@ -285,8 +295,11 @@ impl RecordingSink {
 impl BanSink for RecordingSink {
     fn ban(&self, request: BanRequest) {
         if request.preset != BanPreset::Manual {
-            self.store
-                .record(request.ip, request.preset.as_str(), crate::challenge::unix_now());
+            self.store.record(
+                request.ip,
+                request.preset.as_str(),
+                crate::challenge::unix_now(),
+            );
         }
         self.inner.ban(request);
     }

@@ -56,6 +56,45 @@ pub const X_REAL_IP: HeaderName = HeaderName::from_static("x-real-ip");
 pub const X_FORWARDED_PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto");
 pub const X_FORWARDED_HOST: HeaderName = HeaderName::from_static("x-forwarded-host");
 
+/// Headers origins commonly trust for the client's address, port or scheme. A trusted proxy in
+/// front sets them itself, so they pass from one; from anyone else they are the client's word.
+const CLIENT_ADDRESS_HEADERS: [&str; 8] = [
+    "x-forwarded-port",
+    "x-forwarded-scheme",
+    "x-forwarded-ssl",
+    "x-client-ip",
+    "true-client-ip",
+    "cf-connecting-ip",
+    "x-cluster-client-ip",
+    "fastly-client-ip",
+];
+/// Headers that make some frameworks route by another URL or host than the one the WAF judged.
+/// Proxies relay them as the client sent them, so a trusted peer does not vouch for them.
+const OVERRIDE_HEADERS: [&str; 3] = ["x-original-url", "x-rewrite-url", "x-original-host"];
+
+/// Refuses names that `pass_client_headers` cannot mean: every other header already passes, and
+/// the forwarding headers DitchDDoS writes are never the client's.
+pub fn check_passed_headers(names: &[String]) -> Result<(), String> {
+    for name in names {
+        let known = CLIENT_ADDRESS_HEADERS
+            .iter()
+            .chain(&OVERRIDE_HEADERS)
+            .any(|known| known.eq_ignore_ascii_case(name.trim()));
+        if !known {
+            return Err(format!(
+                "`{name}` is not one of {}",
+                CLIENT_ADDRESS_HEADERS
+                    .iter()
+                    .chain(&OVERRIDE_HEADERS)
+                    .copied()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+    }
+    Ok(())
+}
+
 const PROBE_USER_AGENT: &str = "DitchDDoS-Healthcheck";
 const KEEP_ALIVE_HEADER: HeaderName = HeaderName::from_static("keep-alive");
 const PROXY_CONNECTION_HEADER: HeaderName = HeaderName::from_static("proxy-connection");
@@ -314,11 +353,14 @@ impl ReverseProxy {
             ctx.client(),
             ctx.connection().is_encrypted(),
             client_host,
+            &proxy_cfg.pass_client_headers,
         );
         crate::edge::rewrite_request(&mut parts);
 
         // Nothing has reached a backend that failed to connect, so an idempotent request moves on.
         let may_fail_over = matches!(parts.method, Method::GET | Method::HEAD | Method::OPTIONS);
+        let idempotent =
+            may_fail_over || matches!(parts.method, Method::PUT | Method::DELETE | Method::TRACE);
         let started = Instant::now();
         let checkout = Checkout {
             connect_timeout,
@@ -373,9 +415,11 @@ impl ReverseProxy {
         )
         .await;
 
+        // A pooled connection the backend closed fails the next request. Hyper reports it as
+        // canceled only when none of it was written; past that the backend may have acted on it.
         let sent = match first_attempt {
-            Err(SendOutcomeError::Proxy(ProxyError::UpstreamHttp(_)))
-                if was_reused && replay_bytes.is_some() =>
+            Err(SendOutcomeError::Proxy(ProxyError::UpstreamHttp(err)))
+                if was_reused && replay_bytes.is_some() && (idempotent || err.is_canceled()) =>
             {
                 drop(conn);
                 let (Some(fresh_parts), Some(bytes)) = (retry_parts, replay_bytes) else {
@@ -497,6 +541,7 @@ pub(crate) async fn probe_target(
             client,
             probe.client_encrypted,
             HeaderValue::from_str(&probe.host).ok(),
+            &[],
         );
     }
 
@@ -625,14 +670,31 @@ fn configure_upstream_framing_headers(
 
 /// `X-Forwarded-For` carries only the hops `trusted_proxies` vouched for, ending with the peer, so
 /// whatever a client wrote further left never reaches the backend. A client's own `Forwarded` is
-/// dropped for the same reason.
+/// dropped for the same reason, and so are the other proxy headers unless `passed` names them.
 pub(crate) fn apply_forwarding_headers(
     headers: &mut HeaderMap,
     client: &ClientAddress,
     is_encrypted: bool,
     client_host: Option<HeaderValue>,
+    passed: &[String],
 ) {
     headers.remove(FORWARDED);
+    let trusted_peer = client.proxy.is_some() || client.is_trusted_proxy;
+    let is_passed = |name: &str| {
+        passed
+            .iter()
+            .any(|kept| kept.trim().eq_ignore_ascii_case(name))
+    };
+    for name in CLIENT_ADDRESS_HEADERS {
+        if !trusted_peer && !is_passed(name) {
+            headers.remove(name);
+        }
+    }
+    for name in OVERRIDE_HEADERS {
+        if !is_passed(name) {
+            headers.remove(name);
+        }
+    }
     if let Ok(real_ip) = HeaderValue::from_str(&client.ip.to_string()) {
         let forwarded_for = if client.hops.is_empty() {
             Some(real_ip.clone())
@@ -697,7 +759,8 @@ pub(crate) fn strip_host_port(raw: &str) -> Option<&str> {
 
 fn names_host(raw: &str, routed_host: &str) -> bool {
     !raw.is_empty()
-        && strip_host_port(raw).is_some_and(|host| crate::config::normalize_domain(host) == routed_host)
+        && strip_host_port(raw)
+            .is_some_and(|host| crate::config::normalize_domain(host) == routed_host)
 }
 
 /// HTTP/2 names the target in `:scheme` and `:authority`, taken from the URI, instead of `Host`.
@@ -897,7 +960,8 @@ mod tests {
         let request = |uri: &str, hosts: &[&'static str]| {
             let mut req = Request::builder().uri(uri).body(()).expect("request");
             for host in hosts {
-                req.headers_mut().append(HOST, HeaderValue::from_static(host));
+                req.headers_mut()
+                    .append(HOST, HeaderValue::from_static(host));
             }
             req
         };
@@ -911,9 +975,15 @@ mod tests {
                 .collect::<Vec<_>>()
         };
 
-        assert_eq!(told(&request("/", &["A.Example.:8443"])), ["A.Example.:8443"]);
+        assert_eq!(
+            told(&request("/", &["A.Example.:8443"])),
+            ["A.Example.:8443"]
+        );
         assert_eq!(told(&request("/", &["b.example"])), ["a.example"]);
-        assert_eq!(told(&request("/", &["b.example", "a.example"])), ["a.example"]);
+        assert_eq!(
+            told(&request("/", &["b.example", "a.example"])),
+            ["a.example"]
+        );
         assert_eq!(
             told(&request("https://a.example:8443/", &["b.example"])),
             ["a.example:8443"]
@@ -953,6 +1023,7 @@ mod tests {
             &ClientAddress::direct(&peer),
             true,
             Some(HeaderValue::from_static("victim.example.com")),
+            &[],
         );
         assert!(headers.get(FORWARDED).is_none());
 
@@ -974,6 +1045,54 @@ mod tests {
             headers.get(&X_FORWARDED_HOST).and_then(|v| v.to_str().ok()),
             Some("victim.example.com")
         );
+    }
+
+    #[test]
+    fn client_proxy_headers_pass_only_from_trusted_peers_or_when_a_domain_allows_them() {
+        let sent = || {
+            let mut headers = HeaderMap::new();
+            for name in CLIENT_ADDRESS_HEADERS.iter().chain(&OVERRIDE_HEADERS) {
+                headers.insert(*name, HeaderValue::from_static("spoofed"));
+            }
+            headers
+        };
+        let peer = ConnectionMetadata::plaintext(
+            "198.51.100.77:1000".parse().expect("peer"),
+            "127.0.0.1:443".parse().expect("local"),
+        );
+        let direct = ClientAddress::direct(&peer);
+        let behind_proxy = ClientAddress {
+            ip: "203.0.113.9".parse().expect("client"),
+            proxy: Some("198.51.100.77".parse().expect("proxy")),
+            is_trusted_proxy: false,
+            hops: Vec::new(),
+        };
+        let kept = |client: &ClientAddress, passed: &[String]| {
+            let mut headers = sent();
+            apply_forwarding_headers(&mut headers, client, true, None, passed);
+            CLIENT_ADDRESS_HEADERS
+                .iter()
+                .chain(&OVERRIDE_HEADERS)
+                .filter(|name| headers.contains_key(**name))
+                .copied()
+                .collect::<Vec<_>>()
+        };
+
+        assert!(kept(&direct, &[]).is_empty());
+        assert_eq!(kept(&behind_proxy, &[]), CLIENT_ADDRESS_HEADERS);
+        assert_eq!(
+            kept(
+                &direct,
+                &["True-Client-IP".to_string(), " x-original-url ".to_string()]
+            ),
+            ["true-client-ip", "x-original-url"]
+        );
+
+        assert_eq!(
+            check_passed_headers(&["CF-Connecting-IP".to_string()]),
+            Ok(())
+        );
+        assert!(check_passed_headers(&["x-real-ip".to_string()]).is_err());
     }
 
     #[test]

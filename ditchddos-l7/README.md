@@ -154,7 +154,7 @@ has a default, so a file needs only what differs; the panel edits all of it. A n
 | `node_id`          | Unique per node: telemetry rows and `ditch_configs` rows are keyed by it.                                                  |
 | `server_secret_key`| Signs clearance cookies and challenge tokens. Generated when missing or weak; shared across a cluster.                      |
 | `listeners`        | Bind addresses, ACME contact, connection limits, HTTP/1.1, HTTP/2 and QUIC limits, trusted proxies and PROXY protocol.     |
-| `ipv6`             | `client_prefix` (64), the IPv6 prefix counted and banned as one client, and the node's `prefer` switch, below.             |
+| `ipv6`             | `client_prefix` (64), the IPv6 prefix counted and banned as one client, `network_prefix` (48) and `network_factor` (16) for the wider count, and the node's `prefer` switch, below. |
 | `panel`            | Admin username, password hash, TOTP, session lifetime, `host`, `tls`, `appearance`, `api_tokens` and `backups`, below.      |
 | `cluster`          | `api_key`, `worker_nodes` (panel), `api_bind` (worker), `tls` with `cert_path`, `key_path`, `ca_path` for mTLS.            |
 | `acme`             | `auto_renew` (on) and `renew_before_days` (7), which a domain may override.                                                |
@@ -185,6 +185,12 @@ address after 250 ms (RFC 8305), so a broken route of one family costs a moment,
 and the pre-attack trust list count as one client. An automatic ban of an IPv6 address covers that
 prefix too, and XDP drops the whole network, unless the prefix would reach this node, a cluster node
 or a trusted proxy, in which case only the address is banned.
+Rate limits and the path scanner also count each `ipv6.network_prefix` network as a whole, against
+limits `ipv6.network_factor` times higher (`0` turns that off), so a host that rotates through the
+client prefixes of its allocation still reaches them. Every request or `404` over the network's
+limit is judged as the client's own would be, under rule ids ending in `:network:soft` or
+`:network:hard`. Per-client tables are bounded; a full one leaves new clients to the network count
+and counts them in `ditchddos_client_tables_full_total`.
 
 Each notification channel names its `events` and, optionally, the `domains` it is for:
 
@@ -202,6 +208,14 @@ its summary. Secrets are write-only in the panel and redacted in exports. Messag
 `client_ip_header` (`x-forwarded-for`, `forwarded` or `none`) or `proxy_protocol` (`off`, `v1`, `v2`,
 `any`, or per listener as `{ "http": …, "https": … }`).
 
+Backends get `X-Forwarded-For`, `X-Real-IP`, `X-Forwarded-Proto` and `X-Forwarded-Host` written by
+DitchDDoS, never a client's `Forwarded`. `X-Forwarded-Port`, `X-Forwarded-Scheme`, `X-Forwarded-Ssl`,
+`X-Client-IP`, `True-Client-IP`, `CF-Connecting-IP`, `X-Cluster-Client-IP` and `Fastly-Client-IP`
+pass only from a trusted proxy, and `X-Original-URL`, `X-Rewrite-URL` and `X-Original-Host` never,
+since proxies relay them as the client wrote them. A proxy domain's `pass_client_headers` lets named
+ones through from anyone. A request with a body that a reused backend connection drops is sent again
+on a new connection only for idempotent methods, or when none of it was written.
+
 `panel.tls` is `{ "mode": "self_signed" }`, `{ "mode": "acme", "domain": … }` or
 `{ "mode": "custom", "cert_path": …, "key_path": … }`. A panel on an IP address takes `self_signed` or
 `custom`; a non-loopback panel without `tls` gets `self_signed`.
@@ -211,7 +225,7 @@ Each entry of `domains`:
 | Field          | What it holds                                                                                                              |
 | -------------- | -------------------------------------------------------------------------------------------------------------------------- |
 | `domain`       | The name, or `*.example.com` for one label; an exact match wins over a wildcard.                                           |
-| `mode`         | `{ "type": "static", "root_dir": … }` or `{ "type": "proxy", "backend_url": … }`, or `backends` with `url`, `weight`, `backup`, plus `balancing` (`round_robin`, `least_connections`, `ip_hash`), `health_path`, `max_fails`, `verify_tls`, `ca_path`, `sni`, `http2` (HTTP/2 to HTTPS backends that offer it, on by default), `keepalive_connections` (idle HTTP/1.1 connections kept per backend, 64). |
+| `mode`         | `{ "type": "static", "root_dir": … }` or `{ "type": "proxy", "backend_url": … }`, or `backends` with `url`, `weight`, `backup`, plus `balancing` (`round_robin`, `least_connections`, `ip_hash`), `health_path`, `max_fails`, `verify_tls`, `ca_path`, `sni`, `http2` (HTTP/2 to HTTPS backends that offer it, on by default), `keepalive_connections` (idle HTTP/1.1 connections kept per backend, 64), `pass_client_headers` (below). |
 | `tls`          | `{ "mode": "acme" }` (default) or `{ "mode": "custom", "cert_path", "key_path", "sync_to_workers" }`.                      |
 | `protocols`    | `http1`, `http2`, `http3`, `tls12`, `tls13`, all on.                                                                       |
 | `limits`       | Request body (2 MiB), backend timeouts, WebSocket limits, streams per connection.                                          |

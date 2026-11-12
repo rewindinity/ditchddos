@@ -285,7 +285,9 @@ pub fn validate_synproxy(config: &SynProxyConfig) -> Result<(), String> {
 
 pub fn validate_quic(config: &XdpQuicConfig) -> Result<(), String> {
     if config.cid_pps == 0 || config.cid_burst < config.cid_pps {
-        return Err("xdp.quic.cid_pps must be at least 1 and cid_burst at least as high".to_string());
+        return Err(
+            "xdp.quic.cid_pps must be at least 1 and cid_burst at least as high".to_string(),
+        );
     }
     for (rate, burst, rate_name, burst_name) in [
         (

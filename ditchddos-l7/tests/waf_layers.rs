@@ -235,7 +235,9 @@ async fn send_to(
     let req = Request::builder()
         .uri(path)
         .header(HOST, host)
-        .header(USER_AGENT, agent.unwrap_or("layer-test/1.0")).body(Empty::<Bytes>::new()).expect("request");
+        .header(USER_AGENT, agent.unwrap_or("layer-test/1.0"))
+        .body(Empty::<Bytes>::new())
+        .expect("request");
 
     let (parts, body) = sender.send_request(req).await.expect("send").into_parts();
     Reply {

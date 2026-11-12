@@ -139,6 +139,8 @@ export function upstreamEditor(domain, touch, health) {
         field(t("Health check path"), input(proxy.health_path ?? "", (value) => set("health_path")(value.trim() || null), { class: "input mono", placeholder: t("Off") }), t("A GET every interval while the domain has traffic.")),
         field(t("Health check every (seconds)"), numberInput(proxy.health_interval_secs ?? 10, set("health_interval_secs"), { min: 1 })),
         field(t("Idle connections kept per backend"), numberInput(proxy.keepalive_connections ?? 64, set("keepalive_connections"), { min: 0 }), t("0 closes each connection after its request.")),
+        field(t("Client proxy headers to pass"), linesInput(proxy.pass_client_headers ?? [], set("pass_client_headers"), { class: "input mono", rows: 3, placeholder: "X-Forwarded-Port" }),
+          t("One per line. Removed by default: X-Forwarded-Port, X-Forwarded-Scheme, X-Forwarded-Ssl, X-Client-IP, True-Client-IP, CF-Connecting-IP, X-Cluster-Client-IP and Fastly-Client-IP unless a trusted proxy sent the request, and X-Original-URL, X-Rewrite-URL and X-Original-Host always.")),
       ),
       el("h3.subhead", t("HTTPS backends")),
       toggle(proxy.verify_tls ?? true, set("verify_tls"), t("Verify backend certificates")),

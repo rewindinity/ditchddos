@@ -1,9 +1,12 @@
+use crate::metrics::ClientTable;
 use dashmap::DashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const MAX_ENTRIES: usize = 262_144;
 const SWEEP_AT: usize = 65_536;
+const SWEEP_INTERVAL_SECS: u64 = 5;
 
 #[derive(Debug, Clone, Copy, Default)]
 struct Standing {
@@ -19,6 +22,7 @@ struct Standing {
 #[derive(Debug, Default)]
 pub(crate) struct TrustTracker {
     standing: DashMap<(Arc<str>, IpAddr), Standing>,
+    last_sweep: AtomicU64,
 }
 
 impl TrustTracker {
@@ -32,9 +36,9 @@ impl TrustTracker {
     ) {
         let key = (Arc::<str>::from(domain), super::rate_bucket(client));
         if self.standing.len() >= SWEEP_AT {
-            self.sweep(now, attacked);
+            self.sweep_if_due(now, attacked);
         }
-        if self.standing.len() >= MAX_ENTRIES && !self.standing.contains_key(&key) {
+        if self.is_full_without(&key) {
             return;
         }
         let mut entry = self.standing.entry(key).or_default();
@@ -47,7 +51,7 @@ impl TrustTracker {
 
     pub(crate) fn note_violation(&self, domain: &str, client: IpAddr, window_secs: u64, now: u64) {
         let key = (Arc::<str>::from(domain), super::rate_bucket(client));
-        if self.standing.len() >= MAX_ENTRIES && !self.standing.contains_key(&key) {
+        if self.is_full_without(&key) {
             return;
         }
         let mut entry = self.standing.entry(key).or_default();
@@ -62,6 +66,28 @@ impl TrustTracker {
         self.standing
             .get(&key)
             .is_some_and(|entry| entry.last_clean != 0 && entry.clean_until >= since)
+    }
+
+    fn is_full_without(&self, key: &(Arc<str>, IpAddr)) -> bool {
+        let full = self.standing.len() >= MAX_ENTRIES && !self.standing.contains_key(key);
+        if full {
+            crate::metrics::metrics().client_table_full(ClientTable::Trust);
+        }
+        full
+    }
+
+    /// At most once per interval, so a table full of live entries is not walked on every request.
+    fn sweep_if_due(&self, now: u64, attacked: impl Fn(&str) -> bool) {
+        let last = self.last_sweep.load(Ordering::Relaxed);
+        if now < last.saturating_add(SWEEP_INTERVAL_SECS)
+            || self
+                .last_sweep
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_err()
+        {
+            return;
+        }
+        self.sweep(now, attacked);
     }
 
     fn sweep(&self, now: u64, attacked: impl Fn(&str) -> bool) {
@@ -112,5 +138,19 @@ mod tests {
         tracker.sweep(5_000, |domain| domain == "a.test");
         assert!(tracker.is_trusted("a.test", ip(), 1_100));
         assert!(!tracker.is_trusted("b.test", ip(), 1_100));
+    }
+
+    #[test]
+    fn sweeps_run_at_most_once_per_interval() {
+        let tracker = TrustTracker::default();
+        tracker.note_clean("a.test", ip(), 300, 1_000, |_| false);
+        tracker.sweep_if_due(2_000, |_| false);
+        assert!(tracker.standing.is_empty());
+
+        tracker.note_clean("a.test", ip(), 300, 1_000, |_| false);
+        tracker.sweep_if_due(2_001, |_| false);
+        assert_eq!(tracker.standing.len(), 1);
+        tracker.sweep_if_due(2_000 + SWEEP_INTERVAL_SECS, |_| false);
+        assert!(tracker.standing.is_empty());
     }
 }

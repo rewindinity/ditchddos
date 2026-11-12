@@ -47,6 +47,10 @@ pub fn validate_config(config: &DitchConfig) -> Result<(), String> {
             .resolve(&config.scan_protection)
             .validate(&format!("{}: scan_protection", domain.domain))?;
         crate::config::validate_cache(&domain.optimization, &domain.domain)?;
+        if let crate::config::DomainMode::Proxy(proxy) = &domain.mode {
+            crate::proxy::check_passed_headers(&proxy.pass_client_headers)
+                .map_err(|err| format!("{}: mode.pass_client_headers: {err}", domain.domain))?;
+        }
     }
     check_panel(config)?;
 
@@ -459,6 +463,22 @@ mod tests {
                     config
                 },
                 "metrics.bearer_token",
+            ),
+            (
+                with_domain(|domain| {
+                    if let crate::config::DomainMode::Proxy(proxy) = &mut domain.mode {
+                        proxy.pass_client_headers = vec!["X-Forwarded-For".to_string()];
+                    }
+                }),
+                "mode.pass_client_headers: `X-Forwarded-For` is not one of",
+            ),
+            (
+                {
+                    let mut config = with_domain(|_| {});
+                    config.ipv6.network_factor = u64::MAX;
+                    config
+                },
+                "ipv6.network_factor",
             ),
         ];
 

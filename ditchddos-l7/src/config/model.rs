@@ -268,6 +268,12 @@ pub struct Ipv6Config {
     /// Rate limits, connection caps, scanner and trust tracking count an IPv6 prefix this long as
     /// one client, and automatic bans cover it. `128` keeps every address apart.
     pub client_prefix: u8,
+    /// Rate limits and the path scanner also count each wider prefix of this length, with limits
+    /// `network_factor` times higher, so a host rotating through many client prefixes inside one
+    /// allocation still reaches them. Off when not shorter than `client_prefix`.
+    pub network_prefix: u8,
+    /// `0` turns the wider count off.
+    pub network_factor: u64,
     /// Node setting: listeners on `0.0.0.0` also take IPv6 on one dual-stack socket, and upstreams,
     /// feeds and notifications dial IPv6 first. Listeners need a restart.
     pub prefer: bool,
@@ -277,6 +283,8 @@ impl Default for Ipv6Config {
     fn default() -> Self {
         Self {
             client_prefix: crate::net::DEFAULT_CLIENT_PREFIX_V6,
+            network_prefix: crate::net::DEFAULT_NETWORK_PREFIX_V6,
+            network_factor: crate::net::DEFAULT_NETWORK_FACTOR,
             prefer: false,
         }
     }
@@ -287,6 +295,13 @@ impl Ipv6Config {
         let min = crate::net::MIN_CLIENT_PREFIX_V6;
         if !(min..=128).contains(&self.client_prefix) {
             return Err(format!("ipv6.client_prefix must be {min} to 128"));
+        }
+        if !(min..=128).contains(&self.network_prefix) {
+            return Err(format!("ipv6.network_prefix must be {min} to 128"));
+        }
+        let max = crate::net::MAX_NETWORK_FACTOR;
+        if self.network_factor > max {
+            return Err(format!("ipv6.network_factor must be 0 to {max}"));
         }
         Ok(())
     }
@@ -604,6 +619,10 @@ pub struct ProxyConfig {
     pub http2: bool,
     /// Idle HTTP/1.1 connections kept per backend. `0` closes each connection after its request.
     pub keepalive_connections: usize,
+    /// Proxy headers such as `X-Forwarded-Port` or `X-Original-URL` that this backend still gets
+    /// from clients other than trusted proxies. The rest are removed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pass_client_headers: Vec<String>,
 }
 
 impl Default for ProxyConfig {
@@ -621,6 +640,7 @@ impl Default for ProxyConfig {
             sni: None,
             http2: true,
             keepalive_connections: crate::proxy::pool::DEFAULT_POOL_MAX_IDLE_PER_ORIGIN,
+            pass_client_headers: Vec::new(),
         }
     }
 }

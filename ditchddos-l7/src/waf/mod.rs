@@ -306,16 +306,27 @@ impl WafEngine {
     /// banned, which XDP then enforces where it is active.
     pub(crate) fn note_not_found(&self, ctx: &RequestContext) {
         let Some(domain) = ctx.domain() else { return };
-        let settings = domain.waf.scan_protection.resolve(&ctx.config().scan_protection);
+        let settings = domain
+            .waf
+            .scan_protection
+            .resolve(&ctx.config().scan_protection);
         if !settings.enabled || domain.waf.paused || ctx.client().is_trusted_proxy {
             return;
         }
         let client = ctx.client_ip();
-        if self
+        let verdict = self
             .scans
-            .note(&domain.domain, client, &settings, std::time::Instant::now())
-        {
-            tracing::warn!(%client, host = %domain.domain, "Banning a client for scanning paths");
+            .note(&domain.domain, client, &settings, std::time::Instant::now());
+        match verdict {
+            scan::ScanVerdict::Client => {
+                tracing::warn!(%client, host = %domain.domain, "Banning a client for scanning paths");
+            }
+            scan::ScanVerdict::Network { first: true } => {
+                tracing::warn!(%client, host = %domain.domain, "Banning clients of an IPv6 network for scanning paths");
+            }
+            _ => {}
+        }
+        if verdict.bans() {
             scan::ban(self.ban_sink.as_ref(), client, &settings);
         }
     }

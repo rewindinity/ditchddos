@@ -108,7 +108,9 @@ impl Condition {
     #[must_use]
     pub fn depth(&self) -> usize {
         match self {
-            Self::All { of } | Self::Any { of } => 1 + of.iter().map(Self::depth).max().unwrap_or(0),
+            Self::All { of } | Self::Any { of } => {
+                1 + of.iter().map(Self::depth).max().unwrap_or(0)
+            }
             Self::Not { of } => 1 + of.depth(),
             Self::Match(_) => 1,
         }
@@ -140,7 +142,10 @@ pub fn validate_expressions(rules: &[ExpressionRule], scope: &str) -> Result<(),
     }
     for (index, rule) in rules.iter().enumerate() {
         let name = rule.name.trim();
-        if name.is_empty() || name.chars().count() > MAX_RULE_NAME_CHARS || name.chars().any(char::is_control) {
+        if name.is_empty()
+            || name.chars().count() > MAX_RULE_NAME_CHARS
+            || name.chars().any(char::is_control)
+        {
             return Err(format!(
                 "{scope}: rule {} needs a name of 1 to {MAX_RULE_NAME_CHARS} characters",
                 index + 1

@@ -74,6 +74,13 @@ pub const CATALOG: &[Family] = &[
         "1 while Under Attack mode is on for the domain, by what turned it on."
     ),
     family!(
+        "ditchddos_client_tables_full_total",
+        "counter",
+        ["table"],
+        L7,
+        "New clients a full per-client table left out, so only wider limits judged them."
+    ),
+    family!(
         "ditchddos_cache_requests_total",
         "counter",
         ["domain", "result"],

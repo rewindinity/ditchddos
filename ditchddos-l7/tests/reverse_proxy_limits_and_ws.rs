@@ -1449,3 +1449,147 @@ async fn https_upstreams_that_pick_h2_share_one_multiplexed_connection() {
 
     server.shutdown().await;
 }
+
+/// Answers the first request on each connection and closes the connection after reading the
+/// second, the way a backend does when its keep-alive timer fires as a request arrives.
+async fn spawn_backend_closing_after_one_request()
+-> (SocketAddr, Arc<std::sync::Mutex<Vec<String>>>) {
+    async fn read_head_and_body(stream: &mut TcpStream) -> Option<String> {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let head_end = loop {
+            if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break end + 4;
+            }
+            let n = stream.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        };
+        let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+        let body_len = head
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())?
+            })
+            .unwrap_or(0);
+        while buf.len() < head_end + body_len {
+            let n = stream.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        Some(head)
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = Arc::clone(&seen);
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let log = Arc::clone(&log);
+            tokio::spawn(async move {
+                let Some(first) = read_head_and_body(&mut stream).await else {
+                    return;
+                };
+                log.lock().unwrap().push(first);
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+                    .await;
+                if let Some(second) = read_head_and_body(&mut stream).await {
+                    log.lock().unwrap().push(second);
+                }
+            });
+        }
+    });
+    (addr, seen)
+}
+
+#[tokio::test]
+async fn a_request_a_closing_keepalive_connection_dropped_is_replayed_only_when_idempotent() {
+    let (backend, seen) = spawn_backend_closing_after_one_request().await;
+    let tmp = TempDir::new().expect("tempdir");
+    let layout = DirectoryLayout::new(tmp.path());
+    layout.ensure_directories().expect("dirs");
+    let config_engine = ConfigEngine::load_or_init_local(layout.config_file()).expect("cfg");
+    let mut cfg = DitchConfig::default();
+    let mut domain = make_proxy_domain(
+        "replay.example.com",
+        format!("http://{backend}"),
+        DomainLimits::default(),
+    );
+    if let DomainMode::Proxy(proxy) = &mut domain.mode {
+        proxy.pass_client_headers = vec!["X-Forwarded-Port".to_string()];
+    }
+    cfg.domains.push(domain);
+    config_engine.save_local(cfg).expect("save");
+    let server = L7Server::builder(config_engine)
+        .reverse_proxy(ReverseProxy::builder().build())
+        .http_bind("127.0.0.1:0".parse().expect("addr"))
+        .https_bind("127.0.0.1:0".parse().expect("addr"))
+        .bind_and_spawn()
+        .await
+        .expect("bind L7Server");
+
+    let tcp = TcpStream::connect(server.http_addr())
+        .await
+        .expect("connect");
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
+        .await
+        .expect("handshake");
+    tokio::spawn(conn);
+    let mut send = async |method: Method, path: &str| {
+        let req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(HOST, "replay.example.com")
+            .header("x-original-url", "/admin")
+            .header("cf-connecting-ip", "192.0.2.1")
+            .header("x-forwarded-port", "8443")
+            .body(
+                Full::new(Bytes::from_static(b"payload"))
+                    .map_err(|never| match never {})
+                    .boxed(),
+            )
+            .expect("request");
+        sender.ready().await.expect("ready");
+        let resp = sender.send_request(req).await.expect("response");
+        let status = resp.status();
+        let _ = resp.into_body().collect().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        status
+    };
+
+    assert_eq!(send(Method::GET, "/warm").await, StatusCode::OK);
+    assert_eq!(send(Method::POST, "/order").await, StatusCode::BAD_GATEWAY);
+    assert_eq!(send(Method::GET, "/warm").await, StatusCode::OK);
+    assert_eq!(send(Method::PUT, "/item").await, StatusCode::OK);
+
+    let seen = seen.lock().unwrap().clone();
+    let lines: Vec<&str> = seen
+        .iter()
+        .map(|head| head.lines().next().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "GET /warm HTTP/1.1",
+            "POST /order HTTP/1.1",
+            "GET /warm HTTP/1.1",
+            "PUT /item HTTP/1.1",
+            "PUT /item HTTP/1.1",
+        ],
+        "a POST the backend may have acted on is never sent twice"
+    );
+    for head in &seen {
+        let head = head.to_ascii_lowercase();
+        assert!(!head.contains("x-original-url"), "{head}");
+        assert!(!head.contains("cf-connecting-ip"), "{head}");
+        assert!(head.contains("x-forwarded-port: 8443"), "{head}");
+    }
+}

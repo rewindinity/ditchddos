@@ -1,10 +1,10 @@
-use crate::config::{DomainConfig, normalize_domain};
+use crate::config::{DomainConfig, DomainMode, normalize_domain};
 use crate::error_pages::{RayId, mark_rejected};
 use crate::proxy::pool::{IoTimeoutBudget, ParsedBackendTarget, TimeoutIo, UpstreamPool};
 use crate::proxy::upstream::ActiveRequest;
 use crate::proxy::{
-    ProxyError, apply_forwarding_headers, extract_client_host, headers_contain_token, set_upstream_host,
-    map_proxy_error_response, strip_hop_by_hop_headers_preserving_upgrade,
+    ProxyError, apply_forwarding_headers, extract_client_host, headers_contain_token,
+    map_proxy_error_response, set_upstream_host, strip_hop_by_hop_headers_preserving_upgrade,
 };
 use crate::server::handler::{ReqBody, RespBody, empty_response_body, plain_status_response};
 use crate::server::metadata::RequestContext;
@@ -434,12 +434,17 @@ pub(crate) async fn handle_websocket_upgrade(
         .headers
         .insert(UPGRADE, HeaderValue::from_static("websocket"));
     let client_host = HeaderValue::from_str(&client_host).ok();
+    let passed_headers = match &domain_cfg.mode {
+        DomainMode::Proxy(proxy) => proxy.pass_client_headers.as_slice(),
+        DomainMode::Static { .. } => &[],
+    };
     set_upstream_host(&mut parts.headers, client_host.as_ref());
     apply_forwarding_headers(
         &mut parts.headers,
         ctx.client(),
         ctx.connection().is_encrypted(),
         client_host,
+        passed_headers,
     );
     crate::edge::rewrite_request(&mut parts);
 

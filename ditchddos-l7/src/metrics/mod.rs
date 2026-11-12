@@ -74,6 +74,33 @@ impl Protocol {
     }
 }
 
+/// A bounded per-client table that had to leave a new client out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClientTable {
+    RateLimit,
+    RateLimitNetwork,
+    Scan,
+    Trust,
+}
+
+impl ClientTable {
+    const ALL: [Self; 4] = [
+        Self::RateLimit,
+        Self::RateLimitNetwork,
+        Self::Scan,
+        Self::Trust,
+    ];
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::RateLimit => "rate_limit",
+            Self::RateLimitNetwork => "rate_limit_network",
+            Self::Scan => "scan",
+            Self::Trust => "trust",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendErrorKind {
     ConnectTimeout,
@@ -291,6 +318,7 @@ pub struct Metrics {
     domains: DashMap<String, Arc<DomainMetrics>>,
     connections: [AtomicI64; Protocol::ALL.len()],
     telemetry_dropped: AtomicU64,
+    tables_full: [AtomicU64; ClientTable::ALL.len()],
     acme: DashMap<String, AcmeAttempt>,
     acme_schedule: DashMap<String, AcmeSchedule>,
     feeds: DashMap<String, FeedSample>,
@@ -398,6 +426,15 @@ impl Metrics {
 
     pub fn telemetry_dropped(&self) {
         self.telemetry_dropped.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn client_table_full(&self, table: ClientTable) {
+        self.tables_full[table as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[must_use]
+    pub fn clients_left_out(&self, table: ClientTable) -> u64 {
+        self.tables_full[table as usize].load(Ordering::Relaxed)
     }
 
     pub fn acme_attempt(&self, domain: &str, succeeded: bool) {
@@ -657,6 +694,19 @@ impl Metrics {
                 "ditchddos_active_connections",
                 &[("protocol", protocol.as_str())],
                 self.connection_gauge(protocol).load(Ordering::Relaxed),
+            );
+        }
+
+        out.header(
+            "ditchddos_client_tables_full_total",
+            "counter",
+            "New clients a full per-client table left out, so only wider limits judged them.",
+        );
+        for table in ClientTable::ALL {
+            out.sample(
+                "ditchddos_client_tables_full_total",
+                &[("table", table.as_str())],
+                self.clients_left_out(table),
             );
         }
 

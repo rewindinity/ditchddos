@@ -312,7 +312,10 @@ struct CidrHint {
 impl CidrHint {
     /// `None` leaves the lease at zero, and the filter on the trie alone.
     fn open(pin_dir: &Path) -> Option<Self> {
-        if !CIDR_HINT_MAPS.iter().all(|name| pin_dir.join(name).exists()) {
+        if !CIDR_HINT_MAPS
+            .iter()
+            .all(|name| pin_dir.join(name).exists())
+        {
             return None;
         }
         let array = |name, value_size, min_entries| Expected {
@@ -478,7 +481,9 @@ impl CidrTries {
         } else if id == pair.alt.info().id {
             Ok(true)
         } else {
-            Err(io::Error::other("the trie in use is not one of the pinned pair"))
+            Err(io::Error::other(
+                "the trie in use is not one of the pinned pair",
+            ))
         }
     }
 
@@ -620,7 +625,11 @@ impl Drop for CidrWriter<'_> {
 /// The /24s that `network` touches, as bit numbers of the hint.
 fn slash24s(network: Ipv4Network) -> std::ops::Range<u32> {
     let prefix = u32::from(network.netmask());
-    let count = if prefix >= 24 { 1 } else { 1u32 << (24 - prefix) };
+    let count = if prefix >= 24 {
+        1
+    } else {
+        1u32 << (24 - prefix)
+    };
     let first = (u32::from(network.network_address()) >> 8) & !(count - 1);
     first..first + count
 }
@@ -2022,7 +2031,10 @@ mod tests {
             ("SYNPROXY_STAT_VALIDATED_PASS", SYNPROXY_STAT_VALIDATED_PASS),
             ("SYNPROXY_STAT_ASSIGN_FAILED", SYNPROXY_STAT_ASSIGN_FAILED),
             ("SYNPROXY_STAT_SHAPE_DROP", SYNPROXY_STAT_SHAPE_DROP),
-            ("SYNPROXY_STAT_VALIDATED_CAPPED", SYNPROXY_STAT_VALIDATED_CAPPED),
+            (
+                "SYNPROXY_STAT_VALIDATED_CAPPED",
+                SYNPROXY_STAT_VALIDATED_CAPPED,
+            ),
             ("SYNPROXY_STAT_SLOTS", SYNPROXY_STAT_SLOTS),
         ] {
             assert_eq!(c_define(name) as usize, cell, "{name}");

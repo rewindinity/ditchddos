@@ -2,15 +2,21 @@ use super::path::PathMatcher;
 use super::policy::WafConfigError;
 use super::{BanPreset, WafDecision, WafRequest, WafRule, WafVerdict};
 use crate::config::{DomainConfig, RuleAction, WafAction};
+use crate::metrics::ClientTable;
 use dashmap::DashMap;
+use dashmap::mapref::entry::Entry;
 use http::StatusCode;
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
+/// A full table is swept this often instead, so expired counters make room soon.
+const FULL_SWEEP_INTERVAL: Duration = Duration::from_secs(1);
+const MAX_CLIENT_COUNTERS: usize = 1 << 19;
+const MAX_NETWORK_COUNTERS: usize = 1 << 17;
 
 /// One host usually controls a whole IPv6 prefix, so counting single addresses would let it rotate
 /// past the limit and fill the table.
@@ -86,6 +92,8 @@ pub(super) struct RateThresholds {
     hard_limit: u64,
     hard_rule_id: String,
     hard_verdict: WafVerdict,
+    network_soft_rule_id: String,
+    network_hard_rule_id: String,
 }
 
 struct ThresholdConfig {
@@ -129,18 +137,37 @@ impl RateThresholds {
             hard_limit: config.hard_limit,
             hard_rule_id: format!("{rule_id}:hard"),
             hard_verdict,
+            network_soft_rule_id: format!("{rule_id}:network:soft"),
+            network_hard_rule_id: format!("{rule_id}:network:hard"),
         })
     }
 
     fn decide(&self, requests: u64) -> Option<WafDecision> {
-        if self.hard_limit > 0 && requests > self.hard_limit {
-            return Some(WafDecision::new(
-                self.hard_rule_id.clone(),
-                self.hard_verdict,
-            ));
+        self.judge(requests, 1, &self.soft_rule_id, &self.hard_rule_id)
+    }
+
+    fn decide_network(&self, requests: u64, factor: u64) -> Option<WafDecision> {
+        self.judge(
+            requests,
+            factor,
+            &self.network_soft_rule_id,
+            &self.network_hard_rule_id,
+        )
+    }
+
+    fn judge(
+        &self,
+        requests: u64,
+        factor: u64,
+        soft_id: &str,
+        hard_id: &str,
+    ) -> Option<WafDecision> {
+        let over = |limit: u64| limit > 0 && requests > limit.saturating_mul(factor);
+        if over(self.hard_limit) {
+            return Some(WafDecision::new(hard_id.to_owned(), self.hard_verdict));
         }
-        (self.soft_limit > 0 && requests > self.soft_limit && self.soft_verdict.stops_pipeline())
-            .then(|| WafDecision::new(self.soft_rule_id.clone(), self.soft_verdict))
+        (over(self.soft_limit) && self.soft_verdict.stops_pipeline())
+            .then(|| WafDecision::new(soft_id.to_owned(), self.soft_verdict))
     }
 }
 
@@ -214,29 +241,61 @@ impl RateLimitPolicy {
 
 /// The only part of a key a client chooses is its address, and the hasher is seeded at random, so
 /// SipHash would cost every request more without protecting anything.
+///
+/// A full table leaves new clients out rather than evicting, so a flood of fresh addresses cannot
+/// reset the counters of clients already being limited.
 struct Limiter {
     counters: DashMap<RateKey, WindowCounter, foldhash::fast::RandomState>,
+    len: AtomicUsize,
+    capacity: usize,
+    table: ClientTable,
     started: Instant,
     last_sweep_ms: AtomicU64,
 }
 
 impl Limiter {
-    fn check(&self, limits: &RateThresholds, client: IpAddr, now: Instant) -> Option<WafDecision> {
+    fn new(capacity: usize, table: ClientTable) -> Arc<Self> {
+        Arc::new(Self {
+            counters: DashMap::with_hasher(foldhash::fast::RandomState::default()),
+            len: AtomicUsize::new(0),
+            capacity,
+            table,
+            started: Instant::now(),
+            last_sweep_ms: AtomicU64::new(0),
+        })
+    }
+
+    /// The client's estimate for the window, or `None` when the table had no room for it.
+    fn record(&self, limits: &RateThresholds, client: IpAddr, now: Instant) -> Option<u64> {
         let key = RateKey {
             scope: limits.scope,
             client,
         };
-        let requests = self
-            .counters
-            .entry(key)
-            .or_insert_with(|| WindowCounter::new(now))
-            .record(now, limits.window);
-
-        limits.decide(requests)
+        match self.counters.entry(key) {
+            Entry::Occupied(mut entry) => Some(entry.get_mut().record(now, limits.window)),
+            Entry::Vacant(entry) => {
+                if self.len.load(Ordering::Relaxed) >= self.capacity {
+                    crate::metrics::metrics().client_table_full(self.table);
+                    return None;
+                }
+                self.len.fetch_add(1, Ordering::Relaxed);
+                Some(
+                    entry
+                        .insert(WindowCounter::new(now))
+                        .record(now, limits.window),
+                )
+            }
+        }
     }
 
     fn sweep(&self, now: Instant) {
-        self.counters.retain(|_, counter| counter.expires_at > now);
+        let mut removed = 0;
+        self.counters.retain(|_, counter| {
+            let keep = counter.expires_at > now;
+            removed += usize::from(!keep);
+            keep
+        });
+        self.len.fetch_sub(removed, Ordering::Relaxed);
     }
 
     /// Sweeps off the request path, because `retain` walks every shard of a possibly huge table.
@@ -244,8 +303,13 @@ impl Limiter {
         let elapsed_ms = now.saturating_duration_since(self.started).as_millis();
         let elapsed_ms = u64::try_from(elapsed_ms).unwrap_or(u64::MAX);
         let last = self.last_sweep_ms.load(Ordering::Relaxed);
+        let interval = if self.len.load(Ordering::Relaxed) >= self.capacity {
+            FULL_SWEEP_INTERVAL
+        } else {
+            SWEEP_INTERVAL
+        };
 
-        if elapsed_ms.saturating_sub(last) < SWEEP_INTERVAL.as_millis() as u64 {
+        if elapsed_ms.saturating_sub(last) < interval.as_millis() as u64 {
             return;
         }
         let claimed = self
@@ -259,20 +323,40 @@ impl Limiter {
     }
 }
 
+/// Counts each client, and each IPv6 network wider than a client under `network_factor` times the
+/// limits, so that rotating through the client prefixes of one allocation still converges.
 pub struct RateLimitFilter {
-    limiter: Arc<Limiter>,
+    clients: Arc<Limiter>,
+    networks: Arc<Limiter>,
 }
 
 impl RateLimitFilter {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            limiter: Arc::new(Limiter {
-                counters: DashMap::with_hasher(foldhash::fast::RandomState::default()),
-                started: Instant::now(),
-                last_sweep_ms: AtomicU64::new(0),
-            }),
+            clients: Limiter::new(MAX_CLIENT_COUNTERS, ClientTable::RateLimit),
+            networks: Limiter::new(MAX_NETWORK_COUNTERS, ClientTable::RateLimitNetwork),
         }
+    }
+
+    fn check(
+        &self,
+        limits: &RateThresholds,
+        client: IpAddr,
+        network: Option<(IpAddr, u64)>,
+        now: Instant,
+    ) -> Option<WafDecision> {
+        let wide = network.and_then(|(network, factor)| {
+            let requests = self.networks.record(limits, network, now)?;
+            limits.decide_network(requests, factor)
+        });
+        let own = self
+            .clients
+            .record(limits, client, now)
+            .and_then(|requests| limits.decide(requests));
+        wide.into_iter()
+            .chain(own)
+            .max_by_key(|decision| decision.verdict.severity())
     }
 }
 
@@ -287,17 +371,19 @@ impl WafRule for RateLimitFilter {
         let policy = &request.policy?.rate_limit;
         let now = Instant::now();
         let client = rate_bucket(request.client_ip);
-        self.limiter.sweep_if_due(now);
+        let network = crate::net::network_bucket(request.client_ip);
+        self.clients.sweep_if_due(now);
+        self.networks.sweep_if_due(now);
 
         let domain = policy
             .domain
             .as_ref()
-            .and_then(|limits| self.limiter.check(limits, client, now));
+            .and_then(|limits| self.check(limits, client, network, now));
         let path = policy
             .path_rules
             .iter()
             .find(|rule| rule.matcher.matches(&request.path.normalized))
-            .and_then(|rule| self.limiter.check(&rule.limits, client, now));
+            .and_then(|rule| self.check(&rule.limits, client, network, now));
 
         domain
             .into_iter()
@@ -332,7 +418,18 @@ mod tests {
     }
 
     fn limiter() -> Arc<Limiter> {
-        RateLimitFilter::new().limiter
+        RateLimitFilter::new().clients
+    }
+
+    impl Limiter {
+        fn check(
+            &self,
+            limits: &RateThresholds,
+            client: IpAddr,
+            now: Instant,
+        ) -> Option<WafDecision> {
+            limits.decide(self.record(limits, client, now)?)
+        }
     }
 
     fn client(raw: &str) -> IpAddr {
@@ -556,5 +653,65 @@ mod tests {
 
         limiter.sweep_if_due(start + SWEEP_INTERVAL + Duration::from_secs(1));
         assert_eq!(limiter.last_sweep_ms.load(Ordering::Relaxed), 30_000);
+    }
+
+    #[test]
+    fn a_full_table_leaves_new_clients_out_and_keeps_counting_known_ones() {
+        let limiter = Limiter::new(2, ClientTable::RateLimit);
+        let limits = limits(1, WafAction::Drop, 0);
+        let now = Instant::now();
+        let before = crate::metrics::metrics().clients_left_out(ClientTable::RateLimit);
+
+        assert_eq!(limiter.check(&limits, client("192.0.2.1"), now), None);
+        assert_eq!(limiter.check(&limits, client("192.0.2.2"), now), None);
+        assert_eq!(limiter.record(&limits, client("192.0.2.3"), now), None);
+        assert!(limiter.check(&limits, client("192.0.2.1"), now).is_some());
+        assert_eq!(limiter.counters.len(), 2);
+        assert!(crate::metrics::metrics().clients_left_out(ClientTable::RateLimit) > before);
+
+        limiter.sweep(now + WINDOW * 2);
+        assert_eq!(limiter.len.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            limiter.record(&limits, client("192.0.2.3"), now + WINDOW * 2),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn a_full_table_is_swept_sooner() {
+        let limiter = Limiter::new(1, ClientTable::RateLimit);
+        let start = limiter.started;
+        limiter.record(&limits(1, WafAction::Drop, 0), client("192.0.2.1"), start);
+
+        limiter.sweep_if_due(start + FULL_SWEEP_INTERVAL);
+        assert_eq!(limiter.last_sweep_ms.load(Ordering::Relaxed), 1_000);
+    }
+
+    #[test]
+    fn rotating_client_prefixes_inside_one_network_still_reaches_the_limits() {
+        let filter = RateLimitFilter::new();
+        let limits = limits(2, WafAction::Drop, 4);
+        let now = Instant::now();
+        let network = Some((client("2001:db8:1::"), 2));
+
+        let decisions: Vec<_> = (0..10)
+            .map(|n| {
+                let rotated = client(&format!("2001:db8:1:{n:x}::1"));
+                filter.check(&limits, rate_bucket(rotated), network, now)
+            })
+            .collect();
+
+        assert!(decisions[..4].iter().all(Option::is_none));
+        assert_eq!(
+            decisions[4].as_ref().map(|decision| &*decision.rule_id),
+            Some("rate-limit:network:soft")
+        );
+        assert!(decisions[8..].iter().all(|decision| {
+            decision.as_ref().map(|decision| &*decision.rule_id) == Some("rate-limit:network:hard")
+        }));
+        assert_eq!(
+            filter.check(&limits, client("2001:db8:2::1"), None, now),
+            None
+        );
     }
 }

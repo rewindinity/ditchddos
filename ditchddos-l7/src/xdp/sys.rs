@@ -14,7 +14,6 @@ const BPF_OBJ_GET: libc::c_int = 7;
 const BPF_OBJ_GET_INFO_BY_FD: libc::c_int = 15;
 const BPF_MAP_LOOKUP_BATCH: libc::c_int = 24;
 
-
 pub(super) const BPF_MAP_TYPE_ARRAY: u32 = 2;
 pub(super) const BPF_MAP_TYPE_PERCPU_ARRAY: u32 = 6;
 pub(super) const BPF_MAP_TYPE_LRU_HASH: u32 = 9;
@@ -486,7 +485,12 @@ pub(super) fn xdp_attach_mode(ifindex: u32) -> Option<u8> {
         {
             return None;
         }
-        libc::recv(socket.as_raw_fd(), reply.as_mut_ptr().cast(), reply.len(), 0)
+        libc::recv(
+            socket.as_raw_fd(),
+            reply.as_mut_ptr().cast(),
+            reply.len(),
+            0,
+        )
     };
     xdp_attached(reply.get(..usize::try_from(received).ok()?)?)
 }
@@ -530,7 +534,10 @@ mod tests {
 
     #[test]
     fn a_reply_without_the_attribute_or_cut_short_says_nothing() {
-        assert_eq!(xdp_attached(&link_reply(&attribute_bytes(3, b"eth0\0"))), None);
+        assert_eq!(
+            xdp_attached(&link_reply(&attribute_bytes(3, b"eth0\0"))),
+            None
+        );
         let mut cut = link_reply(&attribute_bytes(IFLA_XDP, &attribute_bytes(2, &[1])));
         cut.truncate(cut.len() - 6);
         assert_eq!(xdp_attached(&cut), None);

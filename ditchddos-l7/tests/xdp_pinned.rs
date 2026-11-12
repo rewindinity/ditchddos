@@ -371,7 +371,8 @@ fn the_status_reads_counters_limits_ports_and_interfaces() {
     assert_eq!(status.amp_ports, Some(maps.amp_ports().expect("ports")));
     let v0 = status.interfaces.iter().position(|name| name == "v0");
     assert_eq!(
-        v0.and_then(|at| status.attach_modes.get(at)).map(String::as_str),
+        v0.and_then(|at| status.attach_modes.get(at))
+            .map(String::as_str),
         Some("native"),
         "{status:?}"
     );
@@ -957,7 +958,12 @@ async fn a_set_that_mostly_changes_is_switched_in_whole() {
     assert!(node.holds("192.0.2.0/24") && node.holds("2001:db8:6::/48"));
     assert_eq!(node.rule("203.0.113.0/24"), Some(CidrRule::pass(0)));
     assert_eq!(node.rule("2001:db8:5::/48"), Some(CidrRule::pass(0)));
-    assert!(node.maps.network_rule(network("192.0.2.9/32")).expect("read").is_some());
+    assert!(
+        node.maps
+            .network_rule(network("192.0.2.9/32"))
+            .expect("read")
+            .is_some()
+    );
 
     node.write_country(
         "CN",
@@ -1188,7 +1194,11 @@ fn quic_cells_and_keys_round_trip() {
     let maps = Arc::new(maps());
     let before = maps.quic().expect("read");
     assert!(before.enabled && before.ports[0] == 443, "seeded by attach");
-    assert_eq!((before.cid_pps, before.cid_burst), (100_000, 200_000), "seeded by attach");
+    assert_eq!(
+        (before.cid_pps, before.cid_burst),
+        (100_000, 200_000),
+        "seeded by attach"
+    );
 
     let cell = QuicCell {
         ports: [8443, 0, 0, 0, 0, 0, 0, 0],

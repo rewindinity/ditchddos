@@ -1,6 +1,6 @@
 use super::maps::{
-    CidrRule, CidrWriter, PRESET_ASN, PRESET_GEOBLOCK, PRESET_MALICIOUS, PRESET_MANUAL_BLOCK, PRESET_NONE,
-    XdpError, XdpMaps,
+    CidrRule, CidrWriter, PRESET_ASN, PRESET_GEOBLOCK, PRESET_MALICIOUS, PRESET_MANUAL_BLOCK,
+    PRESET_NONE, XdpError, XdpMaps,
 };
 use super::{SetKind, SetSync, SyncStatus, XdpLimitValues};
 use crate::bans::{BanTarget, ManualBans, is_too_broad};

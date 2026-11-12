@@ -825,7 +825,10 @@ mod tests {
 
         let mut config = distinct_verdicts_config();
         config.domains[0].waf.anti_bot.cli_tools_action = WafAction::Pass.into();
-        assert_eq!(classify(config.clone(), Some("MyCompanyApp/3.2"), tool), None);
+        assert_eq!(
+            classify(config.clone(), Some("MyCompanyApp/3.2"), tool),
+            None
+        );
         // A browser claim stays with its own action.
         let mismatch = classify(config, Some(CHROME), tool).expect("mismatch");
         assert_eq!(mismatch.rule_id, "ja4-mismatch");

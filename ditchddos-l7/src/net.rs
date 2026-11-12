@@ -6,18 +6,23 @@ use ip_network::IpNetwork;
 use socket2::{Domain, Protocol, Socket, Type};
 use std::io;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 
 pub const DEFAULT_CLIENT_PREFIX_V6: u8 = 64;
 pub const MIN_CLIENT_PREFIX_V6: u8 = 32;
+pub const DEFAULT_NETWORK_PREFIX_V6: u8 = 48;
+pub const DEFAULT_NETWORK_FACTOR: u64 = 16;
+pub const MAX_NETWORK_FACTOR: u64 = 1 << 20;
 /// RFC 8305's recommended pause before the next address is tried alongside the previous one.
 const CONNECTION_ATTEMPT_DELAY: Duration = Duration::from_millis(250);
 const LISTEN_BACKLOG: i32 = 1024;
 
 static CLIENT_PREFIX_V6: AtomicU8 = AtomicU8::new(DEFAULT_CLIENT_PREFIX_V6);
+static NETWORK_PREFIX_V6: AtomicU8 = AtomicU8::new(DEFAULT_NETWORK_PREFIX_V6);
+static NETWORK_FACTOR: AtomicU64 = AtomicU64::new(DEFAULT_NETWORK_FACTOR);
 static PREFER_IPV6: AtomicBool = AtomicBool::new(false);
 static KEEP_NARROW: LazyLock<ArcSwap<Vec<IpNetwork>>> = LazyLock::new(ArcSwap::default);
 
@@ -25,6 +30,8 @@ static KEEP_NARROW: LazyLock<ArcSwap<Vec<IpNetwork>>> = LazyLock::new(ArcSwap::d
 /// configuration at hand, and a node runs one configuration at a time.
 pub fn apply(config: &DitchConfig) {
     CLIENT_PREFIX_V6.store(config.ipv6.client_prefix, Ordering::Relaxed);
+    NETWORK_PREFIX_V6.store(config.ipv6.network_prefix, Ordering::Relaxed);
+    NETWORK_FACTOR.store(config.ipv6.network_factor, Ordering::Relaxed);
     PREFER_IPV6.store(config.ipv6.prefer, Ordering::Relaxed);
     let keep_narrow = never_widened_over(config, &crate::bans::local_addresses());
     KEEP_NARROW.store(Arc::new(keep_narrow));
@@ -60,6 +67,31 @@ pub fn client_bucket_with(ip: IpAddr, prefix_v6: u8) -> IpAddr {
         IpAddr::V6(v6) => IpAddr::V6(mask_v6(v6, prefix_v6)),
         v4 => v4,
     }
+}
+
+/// The wider IPv6 prefix `ip` belongs to and the factor its limits are multiplied by, or `None`
+/// when no wider count applies.
+#[must_use]
+pub fn network_bucket(ip: IpAddr) -> Option<(IpAddr, u64)> {
+    network_bucket_with(
+        ip,
+        client_prefix_v6(),
+        NETWORK_PREFIX_V6.load(Ordering::Relaxed),
+        NETWORK_FACTOR.load(Ordering::Relaxed),
+    )
+}
+
+fn network_bucket_with(
+    ip: IpAddr,
+    client_prefix: u8,
+    network_prefix: u8,
+    factor: u64,
+) -> Option<(IpAddr, u64)> {
+    let IpAddr::V6(v6) = ip.to_canonical() else {
+        return None;
+    };
+    (factor > 0 && network_prefix < client_prefix)
+        .then(|| (IpAddr::V6(mask_v6(v6, network_prefix)), factor))
 }
 
 /// How wide an automatic ban of `ip` is: `None` for the address alone, or the client prefix
@@ -374,7 +406,9 @@ mod tests {
         let port = listener.local_addr().expect("address").port();
         let key = ("localhost".to_owned(), port);
 
-        connect_tcp_cached("localhost", port).await.expect("connect");
+        connect_tcp_cached("localhost", port)
+            .await
+            .expect("connect");
         assert!(resolved().contains_key(&key));
         connect_tcp_cached("localhost", port)
             .await
@@ -447,6 +481,21 @@ mod tests {
             "2001:db8:1::".parse::<IpAddr>().expect("ip")
         );
         assert_eq!(client_bucket_with(v6, 128), v6);
+    }
+
+    #[test]
+    fn the_wider_count_covers_ipv6_prefixes_shorter_than_a_client() {
+        let ip = |raw: &str| raw.parse::<IpAddr>().expect("ip");
+        assert_eq!(
+            network_bucket_with(ip("2001:db8:1:2::5"), 64, 48, 16),
+            Some((ip("2001:db8:1::"), 16))
+        );
+        assert_eq!(
+            network_bucket_with(ip("::ffff:192.0.2.1"), 64, 48, 16),
+            None
+        );
+        assert_eq!(network_bucket_with(ip("2001:db8::1"), 48, 48, 16), None);
+        assert_eq!(network_bucket_with(ip("2001:db8::1"), 64, 48, 0), None);
     }
 
     #[test]
