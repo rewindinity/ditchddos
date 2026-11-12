@@ -72,7 +72,7 @@ chmod +x "$root/init"
 
 (cd "$root" && find . -print0 | cpio --null --quiet -o -H newc | zstd -q -T0 -3 -o "$work/initramfs.zst")
 
-timeout "${VM_TIMEOUT:-600}" qemu-system-x86_64 -enable-kvm -cpu host -smp 2 -m 2048 -no-reboot \
+timeout "${VM_TIMEOUT:-600}" qemu-system-x86_64 -enable-kvm -cpu host -smp 2 -m 4096 -no-reboot \
 	-nographic -kernel "$kernel" -initrd "$work/initramfs.zst" \
 	-append "console=ttyS0 quiet panic=-1 rdinit=/init" | tr -d '\r' | tee "$work/console.log"
 

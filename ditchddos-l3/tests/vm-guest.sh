@@ -429,6 +429,11 @@ scenario_set_sync() {
 	config_list xdp_geoblock_sets ''
 	push_config
 	check "deselecting a set lifts it in real time" eventually reachable
+	check "the node vouches for the trie hint" eventually output_has 'cidr hint in use' xdp status
+	xdp cidr add manual 10.99.0.0/24
+	check "a prefix added under a live hint applies at once" unreachable
+	xdp cidr del 10.99.0.0/24
+	check "and lifts again" reachable
 	config_list xdp_geoblock_sets '"XX"'
 	push_config
 	check "selecting a set blocks in real time" eventually unreachable
@@ -511,6 +516,8 @@ scenario_set_sync() {
 
 	stop_l7
 	check "synced sets stay enforced with L7 dead" unreachable
+	check "the hint lapses once nothing vouches for it" eventually_slow output_has 'cidr hint idle' xdp status
+	check "and the trie alone still enforces the set" unreachable
 	config_list xdp_geoblock_sets ''
 	start_l7
 	check "a restart removes what was deselected while it was down" eventually reachable

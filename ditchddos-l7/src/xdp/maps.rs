@@ -9,7 +9,7 @@ use super::{
 use crate::config::XdpConfig;
 use crate::waf::{BanPreset, BanRequest, BanSink};
 use dashmap::DashMap;
-use ip_network::IpNetwork;
+use ip_network::{IpNetwork, Ipv4Network};
 use std::collections::BTreeSet;
 use std::fs;
 use std::io;
@@ -105,6 +105,16 @@ const QUIC_PORTS: usize = 8;
 pub const SYNPROXY_STAT_SLOTS: usize = 16;
 /// Two cookie periods and slack, as `SYNPROXY_ACK_GRACE_NS` in `ditchddos_maps.h`.
 const SYNPROXY_ACK_GRACE_NS: u64 = 130_000_000_000;
+
+/// Maps of the IPv4 trie hint, which an older `ditchddos-l3` object lacks.
+pub const CIDR_HINT_MAPS: [&str; 2] = ["xdp_cidr_v4_hint", "xdp_cidr_hint_state"];
+const CIDR_V4_HINT_WORDS: u32 = 1 << 18;
+const HINT_STATE_SIZE: usize = 32;
+/// How long the filter trusts the hint after the last renewal, so that it falls back to the trie
+/// soon after this process stops vouching for the bits.
+const CIDR_HINT_LEASE: Duration = Duration::from_secs(10);
+/// Lets packets already past the lease check finish before the bits are cleared.
+const CIDR_HINT_DRAIN: Duration = Duration::from_millis(5);
 
 /// Maps that `ditchddos-l3` gained in 7.1 and 7.2. An object from before has none of them.
 pub const PROXY_MAPS: [&str; 7] = [
@@ -260,6 +270,69 @@ struct ProxyMaps {
     quic_keys: Map,
 }
 
+/// One bit per IPv4 /24 that holds any trie entry, which lets the filter skip the trie for every
+/// other source. Bits are set around each insert here and by `ditchddos-xdp`, and the filter trusts
+/// them only while the lease in `xdp_cidr_hint_state` runs, which only this process extends.
+#[derive(Debug)]
+struct CidrHint {
+    words: sys::MappedWords,
+    state: Map,
+    /// Whether the bits were rebuilt from the trie. Held across a rebuild, so that the lease is
+    /// never extended over half-built bits.
+    built: Mutex<bool>,
+}
+
+impl CidrHint {
+    /// `None` leaves the lease at zero, and the filter on the trie alone.
+    fn open(pin_dir: &Path) -> Option<Self> {
+        if !CIDR_HINT_MAPS.iter().all(|name| pin_dir.join(name).exists()) {
+            return None;
+        }
+        let array = |name, value_size, min_entries| Expected {
+            name,
+            map_type: BPF_MAP_TYPE_ARRAY,
+            key_size: 4,
+            value_size,
+            min_entries,
+        };
+        let open = || -> Result<Self, XdpError> {
+            let bits = open_checked(pin_dir, &array(CIDR_HINT_MAPS[0], 8, CIDR_V4_HINT_WORDS))?;
+            Ok(Self {
+                words: bits.map_words()?,
+                state: open_checked(pin_dir, &array(CIDR_HINT_MAPS[1], HINT_STATE_SIZE, 1))?,
+                built: Mutex::new(false),
+            })
+        };
+        open()
+            .inspect_err(|err| warn!(%err, "Not using the XDP CIDR hint"))
+            .ok()
+    }
+
+    fn mark(&self, network: Ipv4Network) {
+        let words = self.words.words();
+        let covered = slash24s(network);
+        let mut bit = covered.start;
+        while bit < covered.end {
+            let Some(word) = words.get((bit >> 6) as usize) else {
+                return;
+            };
+            if bit & 63 == 0 && covered.end - bit >= 64 {
+                word.fetch_or(u64::MAX, Ordering::SeqCst);
+                bit += 64;
+            } else {
+                word.fetch_or(1 << (bit & 63), Ordering::SeqCst);
+                bit += 1;
+            }
+        }
+    }
+
+    fn write_lease(&self, valid_until_ns: u64) -> io::Result<()> {
+        let mut state = [0; HINT_STATE_SIZE];
+        state[..8].copy_from_slice(&valid_until_ns.to_ne_bytes());
+        self.state.update(&0u32.to_ne_bytes(), &state)
+    }
+}
+
 impl ProxyMaps {
     fn open(pin_dir: &Path) -> Result<Option<Self>, XdpError> {
         if !PROXY_MAPS.iter().all(|name| pin_dir.join(name).exists()) {
@@ -303,6 +376,18 @@ impl ProxyMaps {
             quic_keys: open_checked(pin_dir, &array("xdp_quic_keys", SIPHASH_KEY_SIZE, 2))?,
         }))
     }
+}
+
+/// The /24s that `network` touches, as bit numbers of the hint.
+fn slash24s(network: Ipv4Network) -> std::ops::Range<u32> {
+    let prefix = u32::from(network.netmask());
+    let count = if prefix >= 24 { 1 } else { 1u32 << (24 - prefix) };
+    let first = (u32::from(network.network_address()) >> 8) & !(count - 1);
+    first..first + count
+}
+
+fn lease_ns() -> u64 {
+    u64::try_from(CIDR_HINT_LEASE.as_nanos()).unwrap_or(u64::MAX)
 }
 
 #[derive(Debug, Error)]
@@ -636,6 +721,7 @@ pub struct XdpMaps {
     amp_ports: Map,
     /// `None` when the loaded `ditchddos-l3` predates the SYN proxy and QUIC validation.
     proxy: Option<ProxyMaps>,
+    cidr_hint: Option<CidrHint>,
     /// When L7 last wrote a QUIC key, in Unix seconds.
     quic_key_written_at: AtomicU64,
     opened_at: Instant,
@@ -710,6 +796,7 @@ impl XdpMaps {
                 },
             )?,
             proxy: ProxyMaps::open(pin_dir)?,
+            cidr_hint: CidrHint::open(pin_dir),
             quic_key_written_at: AtomicU64::new(0),
             opened_at: Instant::now(),
             enforcing: AtomicBool::new(false),
@@ -1045,8 +1132,61 @@ impl XdpMaps {
 
     pub fn insert_network(&self, network: IpNetwork, rule: CidrRule) -> Result<(), XdpError> {
         let (is_v4, key, key_size) = cidr_key(network);
-        self.cidr_map(is_v4)
-            .update(&key[..key_size], &rule.to_bytes())?;
+        let hinted = match (&self.cidr_hint, network) {
+            (Some(hint), IpNetwork::V4(network)) => Some((hint, network)),
+            _ => None,
+        };
+        // Again after the insert: a rebuild may have cleared the bits in between.
+        if let Some((hint, network)) = hinted {
+            hint.mark(network);
+        }
+        let written = self
+            .cidr_map(is_v4)
+            .update(&key[..key_size], &rule.to_bytes());
+        if let Some((hint, network)) = hinted {
+            hint.mark(network);
+        }
+        Ok(written?)
+    }
+
+    #[must_use]
+    pub fn cidr_hint_built(&self) -> Option<bool> {
+        let hint = self.cidr_hint.as_ref()?;
+        Some(*hint.built.lock().expect("hint lock"))
+    }
+
+    /// Drops the bits of prefixes that are gone. The lease is withdrawn first and the trie walked
+    /// only after the bits are cleared, so an insert racing with this keeps its bit: either it set
+    /// the bit after the clearing, or the walk saw its entry. Returns `false` without a hint.
+    pub fn rebuild_cidr_hint(&self) -> Result<bool, XdpError> {
+        let Some(hint) = &self.cidr_hint else {
+            return Ok(false);
+        };
+        let mut built = hint.built.lock().expect("hint lock");
+        *built = false;
+        hint.write_lease(0)?;
+        std::thread::sleep(CIDR_HINT_DRAIN);
+        for word in hint.words.words() {
+            word.store(0, Ordering::SeqCst);
+        }
+        Self::walk_cidr(&self.cidr_v4, |network, _| {
+            if let IpNetwork::V4(network) = network {
+                hint.mark(network);
+            }
+        })?;
+        *built = true;
+        hint.write_lease(sys::monotonic_ns().saturating_add(lease_ns()))?;
+        Ok(true)
+    }
+
+    /// Extends the lease of a built hint. Skipped during a rebuild, which ends with its own.
+    pub fn renew_cidr_hint(&self) -> Result<(), XdpError> {
+        if let Some(hint) = &self.cidr_hint
+            && let Ok(built) = hint.built.try_lock()
+            && *built
+        {
+            hint.write_lease(sys::monotonic_ns().saturating_add(lease_ns()))?;
+        }
         Ok(())
     }
 
@@ -1063,7 +1203,7 @@ impl XdpMaps {
         Ok(self.cidr_map(is_v4).delete(&key[..key_size])?)
     }
 
-    fn walk_cidr(map: &Map, entries: &mut Vec<(IpNetwork, CidrRule)>) -> Result<(), XdpError> {
+    fn walk_cidr(map: &Map, mut visit: impl FnMut(IpNetwork, CidrRule)) -> Result<(), XdpError> {
         let mut key = vec![0; map.info().key_size as usize];
         let mut next = key.clone();
         let mut value = [0; CIDR_RULE_SIZE];
@@ -1079,7 +1219,7 @@ impl XdpMaps {
             if map.lookup(&key, &mut value)?
                 && let Some(network) = network_from_key(&key)
             {
-                entries.push((network, CidrRule::from_bytes(value)));
+                visit(network, CidrRule::from_bytes(value));
             }
         }
         Ok(())
@@ -1088,8 +1228,8 @@ impl XdpMaps {
     /// Both tries, including entries the sync does not own.
     pub fn cidr_entries(&self) -> Result<Vec<(IpNetwork, CidrRule)>, XdpError> {
         let mut entries = Vec::new();
-        Self::walk_cidr(&self.cidr_v4, &mut entries)?;
-        Self::walk_cidr(&self.cidr_v6, &mut entries)?;
+        Self::walk_cidr(&self.cidr_v4, |network, rule| entries.push((network, rule)))?;
+        Self::walk_cidr(&self.cidr_v6, |network, rule| entries.push((network, rule)))?;
         Ok(entries)
     }
 
@@ -1514,6 +1654,22 @@ impl XdpControl for XdpMaps {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_prefix_marks_every_slash24_it_touches() {
+        let bits = |network: &str| {
+            let IpNetwork::V4(network) = network.parse().expect("network") else {
+                panic!("IPv4 only");
+            };
+            slash24s(network)
+        };
+
+        assert_eq!(bits("10.1.2.3/32"), 0x0a_0102..0x0a_0103);
+        assert_eq!(bits("10.1.2.0/24"), 0x0a_0102..0x0a_0103);
+        assert_eq!(bits("10.1.2.0/23"), 0x0a_0102..0x0a_0104);
+        assert_eq!(bits("10.0.0.0/8"), 0x0a_0000..0x0b_0000);
+        assert_eq!(bits("0.0.0.0/0"), 0..1 << 24);
+    }
 
     const HEADER: &str = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),

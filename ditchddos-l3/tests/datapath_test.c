@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <netinet/in.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -20,6 +21,8 @@
 #include "ditchddos_maps.h"
 #include "ditchddos_siphash.h"
 
+/* Expiries are read on the coarse clock, which trails the precise one by up to a tick. */
+#define CLOCK_TICK_NS 50000000ULL
 #define TEST_PIN_DIR "/sys/fs/bpf/ditchddos_test"
 #define XDP_DROP_RESULT 1
 #define XDP_PASS_RESULT 2
@@ -30,6 +33,8 @@
 static int program, ban4, ban6, cidr4, cidr6, config, stats, amp_ports;
 static int tc_ingress, tc_egress, synproxy_map, synproxy_keys, synproxy_ports, synproxy_stats;
 static int syn_validated, synack_budget, quic_map, quic_keys;
+static int hint_state, bucket_syn, bucket_bytes;
+static __u64 *hint_words;
 static int failures, checks;
 
 #define CHECK(condition)                                                                   \
@@ -535,6 +540,12 @@ static void test_a_transport_header_must_fit_its_ip_length(void)
 	ip->tot_len = htons(24);
 	CHECK(run(frame_bytes, sizeof(frame_bytes)) == XDP_DROP_RESULT);
 	CHECK(stat_total(STAT_MALFORMED) == before + 2);
+
+	/* Refused before the lists are read, so not even a whitelisted source gets it through. */
+	put_cidr4("192.0.2.50", 32, CIDR_ACTION_PASS, PRESET_NONE);
+	CHECK(run(frame_bytes, sizeof(frame_bytes)) == XDP_DROP_RESULT);
+	CHECK(stat_total(STAT_MALFORMED) == before + 3);
+	del_cidr4("192.0.2.50", 32);
 }
 
 static void test_syn_bucket_meters_bare_syns_per_source(void)
@@ -924,8 +935,8 @@ static void test_expired_bans_stop_dropping(void)
 	struct in6_addr addr6 = v6("2001:db8::2");
 	struct ban_entry ban;
 
-	put_ban4(addr, monotonic_ns() - 1, PRESET_RATELIMIT);
-	put_ban6(addr6, monotonic_ns() - 1, PRESET_RATELIMIT);
+	put_ban4(addr, monotonic_ns() - CLOCK_TICK_NS, PRESET_RATELIMIT);
+	put_ban6(addr6, monotonic_ns() - CLOCK_TICK_NS, PRESET_RATELIMIT);
 
 	CHECK(packet_v4(addr) == XDP_PASS_RESULT);
 	CHECK(packet_v6(addr6) == XDP_PASS_RESULT);
@@ -1045,6 +1056,59 @@ static void test_a_cidr_block_ignores_the_banlist_counter(void)
 
 	CHECK(packet_v4(addr) == XDP_DROP_RESULT);
 	CHECK(!bpf_map_lookup_elem(ban4, &addr, &ban) && ban.dropped_packets == 0);
+}
+
+static void set_hint_lease(__u64 valid_until_ns)
+{
+	struct cidr_hint_state state = { .valid_until_ns = valid_until_ns };
+	__u32 zero = 0;
+
+	if (bpf_map_update_elem(hint_state, &zero, &state, BPF_ANY))
+		abort();
+}
+
+static void set_hint_bit(const char *addr, int listed)
+{
+	__u32 slash24 = ntohl(v4(addr)) >> 8;
+
+	if (listed)
+		__atomic_fetch_or(&hint_words[slash24 >> 6], 1ULL << (slash24 & 63), __ATOMIC_RELAXED);
+	else
+		__atomic_fetch_and(&hint_words[slash24 >> 6], ~(1ULL << (slash24 & 63)),
+				   __ATOMIC_RELAXED);
+}
+
+static void test_the_hint_is_trusted_only_while_its_lease_runs(void)
+{
+	__u32 blocked = v4("198.51.77.9"), neighbour = v4("198.51.78.9");
+
+	put_cidr4("198.51.77.0", 24, CIDR_ACTION_DROP, PRESET_GEOBLOCK);
+	put_cidr4("198.51.0.0", 16, CIDR_ACTION_PASS, PRESET_NONE);
+	set_hint_bit("198.51.77.0", 0);
+	set_hint_bit("198.51.78.0", 1);
+	CHECK(packet_v4(blocked) == XDP_DROP_RESULT);
+
+	/* A clear bit under a live lease is the only state that skips the trie. */
+	set_hint_lease(monotonic_ns() + 60 * 1000000000ULL);
+	{
+		__u64 whitelisted = stat_total(STAT_WHITELISTED);
+
+		CHECK(packet_v4(blocked) == XDP_PASS_RESULT);
+		CHECK(stat_total(STAT_WHITELISTED) == whitelisted);
+		CHECK(packet_v4(neighbour) == XDP_PASS_RESULT);
+		CHECK(stat_total(STAT_WHITELISTED) == whitelisted + 1);
+	}
+	set_hint_bit("198.51.77.0", 1);
+	CHECK(packet_v4(blocked) == XDP_DROP_RESULT);
+
+	set_hint_bit("198.51.77.0", 0);
+	set_hint_lease(monotonic_ns() - CLOCK_TICK_NS);
+	CHECK(packet_v4(blocked) == XDP_DROP_RESULT);
+	set_hint_lease(0);
+	CHECK(packet_v4(blocked) == XDP_DROP_RESULT);
+
+	del_cidr4("198.51.77.0", 24);
+	del_cidr4("198.51.0.0", 16);
 }
 
 static void test_manual_blocks_drop_and_count_in_their_own_cell(void)
@@ -1577,6 +1641,57 @@ static void test_validated_sources_reach_the_kernel(void)
 	reset_limits();
 }
 
+static int has_bucket(int map, __u32 source)
+{
+	struct bucket_key key = { 0 };
+	struct bucket bucket;
+
+	key.addr[10] = key.addr[11] = 0xff;
+	memcpy(&key.addr[12], &source, sizeof(source));
+	return !bpf_map_lookup_elem(map, &key, &bucket);
+}
+
+static void test_a_syn_flood_is_answered_without_touching_a_bucket(void)
+{
+	struct syn_spec spec = linux_syn(v4("192.0.2.87"));
+	struct bucket_key key = { 0 };
+	__u64 expires = monotonic_ns() + 60 * 1000000000ULL;
+	__u64 flood = stat_total(PRESET_SYNFLOOD);
+	struct frame in, out;
+
+	reset_synproxy();
+	limits.syn_pps = 1;
+	limits.syn_burst = 2;
+	limits.rate_bytes = 1000000;
+	limits.rate_burst = 1000000;
+	push_limits();
+
+	for (int i = 0; i < 8; i++) {
+		spec.sport = (__u16)(42000 + i);
+		build_segment(&in, &spec);
+		CHECK(run_out(&in, &out) == XDP_TX_RESULT);
+	}
+	CHECK(!has_bucket(bucket_syn, spec.source));
+	CHECK(!has_bucket(bucket_bytes, spec.source));
+	CHECK(stat_total(PRESET_SYNFLOOD) == flood);
+
+	/* Once a source has proven itself, its SYNs go to the kernel and are metered again. */
+	key.addr[10] = key.addr[11] = 0xff;
+	memcpy(&key.addr[12], &spec.source, sizeof(spec.source));
+	if (bpf_map_update_elem(syn_validated, &key, &expires, BPF_ANY))
+		abort();
+	for (int i = 0; i < 2; i++)
+		CHECK(run_out(&in, &out) == XDP_PASS_RESULT);
+	CHECK(run_out(&in, &out) == XDP_DROP_RESULT);
+	CHECK(has_bucket(bucket_syn, spec.source));
+	CHECK(has_bucket(bucket_bytes, spec.source));
+	CHECK(stat_total(PRESET_SYNFLOOD) == flood + 1);
+
+	bpf_map_delete_elem(syn_validated, &key);
+	reset_limits();
+	reset_synproxy();
+}
+
 static void test_the_budget_caps_replies_to_unproven_sources(void)
 {
 	struct syn_spec spec = linux_syn(v4("192.0.2.86"));
@@ -1924,6 +2039,62 @@ static void test_initials_and_unknown_versions_are_metered_per_source(void)
 	set_quic_keys(0);
 }
 
+static double ns_per_packet(struct frame *f)
+{
+	LIBBPF_OPTS(bpf_test_run_opts, opts, .data_in = f->bytes, .data_size_in = f->size,
+		    .repeat = 2000000);
+
+	if (bpf_prog_test_run_opts(program, &opts))
+		abort();
+	return (double)opts.duration;
+}
+
+/*
+ * Prints what the hint costs and saves a source that no rule matches. The source sits among the
+ * prefixes, where a miss walks deepest. One packet repeated keeps every cache line warm, so this
+ * understates the trie under a flood of scattered sources. Timings under KVM are only a guide.
+ */
+static void measure_the_trie_and_the_hint(void)
+{
+	enum { PREFIXES = 200000 };
+	struct cidr_rule rule = { .action = CIDR_ACTION_DROP, .preset_id = PRESET_GEOBLOCK };
+	__u8 l4[64];
+	__u32 size = l4_tcp(l4, SERVICE_PORT, TCP_ACK, NULL, 0);
+	struct frame f;
+	double empty, loaded[2], skipped[2], both[2];
+	__u32 seed = 12345;
+
+	set_preset(PRESET_BYTE_RATE, 0);
+	frame_ether(&f, ETH_P_IP);
+	frame_v4(&f, v4("11.200.200.200"), IPPROTO_TCP, l4, size, NO_FRAGMENT);
+	empty = ns_per_packet(&f);
+
+	for (int i = 0; i < PREFIXES; i++) {
+		struct cidr_key_v4 key = { .prefixlen = 32 };
+
+		seed = seed * 1664525 + 1013904223;
+		key.addr = htonl(0x0b000000 | (seed >> 8));
+		if (key.addr == v4("11.200.200.200"))
+			continue;
+		if (bpf_map_update_elem(cidr4, &key, &rule, BPF_ANY))
+			abort();
+	}
+	for (int round = 0; round < 2; round++) {
+		set_hint_lease(0);
+		loaded[round] = ns_per_packet(&f);
+		set_hint_lease(monotonic_ns() + 600 * 1000000000ULL);
+		set_hint_bit("11.200.200.0", 0);
+		skipped[round] = ns_per_packet(&f);
+		set_hint_bit("11.200.200.0", 1);
+		both[round] = ns_per_packet(&f);
+	}
+	set_hint_lease(0);
+	set_preset(PRESET_BYTE_RATE, 1);
+	printf("ns/packet, unmatched source: %.0f empty trie; %d prefixes: trie %.0f/%.0f, "
+	       "hint skips it %.0f/%.0f, hint then trie %.0f/%.0f\n",
+	       empty, PREFIXES, loaded[0], loaded[1], skipped[0], skipped[1], both[0], both[1]);
+}
+
 int main(int argc, char **argv)
 {
 	struct bpf_object *object;
@@ -1963,6 +2134,15 @@ int main(int argc, char **argv)
 	synack_budget = map_fd(object, "xdp_synack_budget");
 	quic_map = map_fd(object, "xdp_quic_config");
 	quic_keys = map_fd(object, "xdp_quic_keys");
+	hint_state = map_fd(object, "xdp_cidr_hint_state");
+	bucket_syn = map_fd(object, "xdp_bucket_syn");
+	bucket_bytes = map_fd(object, "xdp_bucket_bytes");
+	hint_words = mmap(NULL, CIDR_V4_HINT_WORDS * sizeof(__u64), PROT_READ | PROT_WRITE, MAP_SHARED,
+			  map_fd(object, "xdp_cidr_v4_hint"), 0);
+	if (hint_words == MAP_FAILED) {
+		perror("mapping xdp_cidr_v4_hint");
+		return 1;
+	}
 
 	for (__u32 id = PRESET_DITCHDDOS; id <= PRESET_MANUAL_BLOCK; id++)
 		set_preset(id, 1);
@@ -1983,6 +2163,7 @@ int main(int argc, char **argv)
 	test_the_whitelist_is_checked_before_the_banlist();
 	test_a_cidr_block_ignores_the_banlist_counter();
 	test_manual_blocks_drop_and_count_in_their_own_cell();
+	test_the_hint_is_trusted_only_while_its_lease_runs();
 	test_a_real_hello_passes();
 	test_a_post_quantum_hello_spanning_segments_passes();
 	test_a_hello_with_impossible_fields_drops();
@@ -2011,6 +2192,7 @@ int main(int argc, char **argv)
 	test_ipv6_and_vlan_syns_are_answered();
 	test_the_proxy_leaves_what_it_does_not_own();
 	test_validated_sources_reach_the_kernel();
+	test_a_syn_flood_is_answered_without_touching_a_bucket();
 	test_the_budget_caps_replies_to_unproven_sources();
 	test_only_valid_cookies_complete_a_handshake();
 	test_the_egress_budget_meters_the_kernels_syn_acks();
@@ -2018,6 +2200,7 @@ int main(int argc, char **argv)
 	test_short_headers_need_a_connection_id_we_issued();
 	test_long_headers_are_checked_by_type();
 	test_initials_and_unknown_versions_are_metered_per_source();
+	measure_the_trie_and_the_hint();
 
 	struct bpf_prog_info info;
 	__u32 info_size = sizeof(info);

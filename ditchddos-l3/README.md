@@ -68,7 +68,18 @@ again, or `systemctl reload ditchddos-xdp@IFACE`.
 Packets are judged in this order: frame and IP header sanity, the CIDR tries, the ban lists, then the
 transport filters below. Stateless checks run before the per-source buckets, so a dropped packet costs
 no bucket insert. VLAN tags (two at most) and IPv6 extension headers are walked first, so neither hides
-a packet from the filters.
+a packet from the filters. An IPv4 TCP or UDP header cut short by the IP length is refused before the
+tries are read, so not even a `pass` entry lets it through.
+
+While the SYN proxy answers for a port, a bare SYN from a source that has not completed a handshake
+is answered before any per-source bucket: a spoofed flood then fills none of the bucket maps, and
+`syn_pps` and `rate_bytes` meter only SYNs that go on to the kernel.
+
+The IPv4 trie has a hint in front of it: one bit for every /24 that holds any entry, which lets every
+other source skip the lookup. `cidr add` and `cidr load` set the bits themselves, but the filter
+trusts them only while L7 vouches for them, with a lease it renews every two seconds after rebuilding
+the bits from the trie. Without a running L7 every source is looked up in the trie, as before.
+`ditchddos-xdp status` shows `cidr hint in use` or `idle`.
 
 | Preset         | Drops                                                                      |
 | -------------- | -------------------------------------------------------------------------- |

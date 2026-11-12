@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/random.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
@@ -369,15 +370,68 @@ static void seed_presets(const char *list)
 	close(fd);
 }
 
+/* NULL when the attached filter predates the hint, which then has nothing to keep in step. */
+static __u64 *cidr_hint_words(void)
+{
+	static __u64 *words;
+	static int opened;
+	char path[PATH_MAX];
+	int fd;
+
+	if (opened)
+		return words;
+	opened = 1;
+	pin_path(path, sizeof(path), "xdp_cidr_v4_hint");
+	fd = bpf_obj_get(path);
+	if (fd < 0)
+		return NULL;
+	words = mmap(NULL, CIDR_V4_HINT_WORDS * sizeof(__u64), PROT_READ | PROT_WRITE, MAP_SHARED, fd,
+		     0);
+	/* A prefix whose bits cannot be set would be skipped by the filter, so it is not added. */
+	if (words == MAP_FAILED)
+		fail("mapping %s: %s", path, strerror(errno));
+	close(fd);
+	return words;
+}
+
+/* Atomic, because the L7 sync sets bits in the same words. */
+static void cidr_hint_mark(const struct network *network)
+{
+	__u64 *words = cidr_hint_words();
+	__u32 host, first, count;
+
+	if (!words)
+		return;
+	memcpy(&host, network->addr, sizeof(host));
+	host = ntohl(host);
+	count = network->prefixlen >= 24 ? 1 : 1U << (24 - network->prefixlen);
+	first = (host >> 8) & ~(count - 1);
+	for (__u32 bit = first, end = first + count; bit < end;) {
+		if (!(bit & 63) && end - bit >= 64) {
+			__atomic_fetch_or(&words[bit >> 6], ~0ULL, __ATOMIC_SEQ_CST);
+			bit += 64;
+		} else {
+			__atomic_fetch_or(&words[bit >> 6], 1ULL << (bit & 63), __ATOMIC_SEQ_CST);
+			bit++;
+		}
+	}
+}
+
 static int cidr_update(int fd_v4, int fd_v6, const struct network *network,
 		       const struct cidr_rule *rule)
 {
 	if (network->family == AF_INET) {
 		struct cidr_key_v4 key = { .prefixlen = network->prefixlen };
+		int result;
 
 		memcpy(&key.addr, network->addr, sizeof(key.addr));
-		return rule ? bpf_map_update_elem(fd_v4, &key, rule, BPF_ANY) :
-			      bpf_map_delete_elem(fd_v4, &key);
+		if (!rule)
+			return bpf_map_delete_elem(fd_v4, &key);
+		/* Again after the insert: a rebuild by L7 may have cleared the bits in between. */
+		cidr_hint_mark(network);
+		result = bpf_map_update_elem(fd_v4, &key, rule, BPF_ANY);
+		cidr_hint_mark(network);
+		return result;
 	} else {
 		struct cidr_key_v6 key = { .prefixlen = network->prefixlen };
 
@@ -1218,11 +1272,28 @@ static void print_quic(void)
 					  "none, tags not checked");
 }
 
+static void print_cidr_hint(void)
+{
+	struct cidr_hint_state state;
+	__u32 zero = 0;
+	int fd = try_open_map("xdp_cidr_hint_state");
+
+	if (fd < 0)
+		return;
+	if (bpf_map_lookup_elem(fd, &zero, &state))
+		fail("reading the CIDR hint: %s", strerror(errno));
+	close(fd);
+	printf("cidr hint %s\n", state.valid_until_ns > monotonic_ns() ?
+					 "in use" :
+					 "idle, every source is looked up in the trie (L7 keeps it in use)");
+}
+
 static int cmd_status(void)
 {
 	print_links();
 	print_presets();
 	print_limits();
+	print_cidr_hint();
 	print_stats();
 	print_synproxy();
 	print_quic();

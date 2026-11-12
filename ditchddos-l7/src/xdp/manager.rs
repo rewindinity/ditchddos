@@ -22,6 +22,8 @@ use tracing::{error, info, warn};
 /// Expires manual subnets, which the trie keeps forever, puts back manual bans the LRU map evicted
 /// or a CLI `unban` lifted, and limits a CLI `limit` changed under a configuration that sets them.
 const MANUAL_CHECK_INTERVAL: Duration = Duration::from_secs(30);
+/// Well inside the lease, so that one late tick does not send the filter back to the trie.
+const HINT_RENEW_INTERVAL: Duration = Duration::from_secs(2);
 const EPHEMERAL_RANGE: &str = "/proc/sys/net/ipv4/ip_local_port_range";
 const DEFAULT_EPHEMERAL_FLOOR: u64 = 32_768;
 
@@ -104,6 +106,18 @@ impl XdpManager {
         tokio::task::spawn_blocking(move || first.sync_and_log())
             .await
             .map_err(std::io::Error::other)??;
+
+        let vouching = Arc::clone(&manager);
+        tokio::spawn(async move {
+            let mut ticks = tokio::time::interval(HINT_RENEW_INTERVAL);
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticks.tick().await;
+                if let Err(err) = vouching.maps.renew_cidr_hint() {
+                    warn!(%err, "Failed to renew the XDP CIDR hint");
+                }
+            }
+        });
 
         tokio::spawn(async move {
             let mut ticks = tokio::time::interval(MANUAL_CHECK_INTERVAL);
@@ -188,6 +202,12 @@ impl XdpManager {
 
         let report = report?;
         *synced = Some(wanted);
+        // Removals leave their bits behind, which is safe but sends those sources to the trie.
+        if (report.removed > 0 || self.maps.cidr_hint_built() == Some(false))
+            && let Err(err) = self.maps.rebuild_cidr_hint()
+        {
+            warn!(%err, "Failed to rebuild the XDP CIDR hint, so the filter keeps to the trie");
+        }
         Ok(Some(report))
     }
 

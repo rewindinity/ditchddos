@@ -53,6 +53,8 @@
 #define SYN_VALIDATED_MAX_ENTRIES (1 << 18)
 #define QUIC_BUCKET_MAX_ENTRIES (1 << 17)
 #define QUIC_VN_BUCKET_MAX_ENTRIES (1 << 15)
+/* One bit per IPv4 /24, in 64-bit words. */
+#define CIDR_V4_HINT_WORDS (1 << 18)
 
 /* ban_entry.flags: written from L7's list of manual bans, which may remove only these. */
 #define BAN_FLAG_STORED 0x1
@@ -62,7 +64,8 @@
 #define BAN_FLAG_PREFIX 0x4
 
 struct ban_entry {
-	__u64 expires_at_ns; /* bpf_ktime_get_ns() clock, 0 = permanent */
+	/* bpf_ktime_get_ns() clock, 0 = permanent. Read on the coarse clock, so up to a tick late. */
+	__u64 expires_at_ns;
 	__u64 dropped_packets;
 	__u8 preset_id;
 	__u8 flags;
@@ -104,6 +107,17 @@ struct xdp_limits {
 	/* 0 or 128: IPv6 bans hold single addresses only. */
 	__u64 v6_ban_prefix;
 	__u64 reserved[2];
+};
+
+/*
+ * xdp_cidr_v4_hint lets a source in a /24 without any rule skip the trie. Whoever adds an IPv4
+ * prefix sets its bits before and after the insert, with atomic ORs on the mapped words. The filter
+ * trusts the bits only until valid_until_ns, a lease that L7 renews after it has rebuilt them from
+ * the trie, so a writer that does not know the hint costs speed and never a rule.
+ */
+struct cidr_hint_state {
+	__u64 valid_until_ns; /* as ban_entry.expires_at_ns, 0 = never */
+	__u64 reserved[3];
 };
 
 /* IPv4 sources are stored as ::ffff:a.b.c.d, so that both families share one path. */
@@ -184,6 +198,7 @@ _Static_assert(sizeof(struct cidr_rule) == 4, "cidr_rule ABI");
 _Static_assert(sizeof(struct cidr_key_v4) == 8, "cidr_key_v4 ABI");
 _Static_assert(sizeof(struct cidr_key_v6) == 20, "cidr_key_v6 ABI");
 _Static_assert(sizeof(struct xdp_limits) == 128, "xdp_limits ABI");
+_Static_assert(sizeof(struct cidr_hint_state) == 32, "cidr_hint_state ABI");
 _Static_assert(sizeof(struct siphash_key) == 16, "siphash_key ABI");
 _Static_assert(sizeof(struct xdp_synproxy_config) == 128, "xdp_synproxy_config ABI");
 _Static_assert(sizeof(struct synack_budget) == 16, "synack_budget ABI");

@@ -4,6 +4,7 @@ use std::mem::{size_of, zeroed};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
+use std::sync::atomic::AtomicU64;
 
 const BPF_MAP_LOOKUP_ELEM: libc::c_int = 1;
 const BPF_MAP_UPDATE_ELEM: libc::c_int = 2;
@@ -281,6 +282,60 @@ impl Map {
             position = next_position;
             started = true;
         }
+    }
+}
+
+/// The values of a `BPF_F_MMAPABLE` array of 64-bit words: memory shared with the kernel and with
+/// every other process that maps it, so each word is only ever touched atomically.
+#[derive(Debug)]
+pub(super) struct MappedWords {
+    start: std::ptr::NonNull<AtomicU64>,
+    len: usize,
+}
+
+// SAFETY: the mapping is plain shared memory that is only reached through atomics.
+unsafe impl Send for MappedWords {}
+// SAFETY: as above.
+unsafe impl Sync for MappedWords {}
+
+impl MappedWords {
+    pub(super) fn words(&self) -> &[AtomicU64] {
+        // SAFETY: the mapping holds `len` page-aligned words and lives as long as `self`.
+        unsafe { std::slice::from_raw_parts(self.start.as_ptr(), self.len) }
+    }
+}
+
+impl Drop for MappedWords {
+    fn drop(&mut self) {
+        // SAFETY: this is the mapping `Map::map_words` made, unmapped once.
+        unsafe { libc::munmap(self.start.as_ptr().cast(), self.len * size_of::<u64>()) };
+    }
+}
+
+impl Map {
+    pub(super) fn map_words(&self) -> io::Result<MappedWords> {
+        if self.info.value_size as usize != size_of::<u64>() {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
+        let len = self.info.max_entries as usize;
+        // SAFETY: a new shared mapping of the map's own value area, which the kernel sizes as
+        // `max_entries` words, placed wherever the kernel chooses.
+        let start = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len * size_of::<u64>(),
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                self.fd.as_raw_fd(),
+                0,
+            )
+        };
+        if start == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        std::ptr::NonNull::new(start.cast())
+            .map(|start| MappedWords { start, len })
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))
     }
 }
 
