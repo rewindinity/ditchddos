@@ -369,8 +369,10 @@ fn the_status_reads_counters_limits_ports_and_interfaces() {
     assert_eq!(status.dropped.len(), ditchddos_l7::xdp::DROP_SLOTS.len());
     assert_eq!(status.limits, Some(maps.limits().expect("limits")));
     assert_eq!(status.amp_ports, Some(maps.amp_ports().expect("ports")));
-    assert!(
-        status.interfaces.iter().any(|name| name == "v0"),
+    let v0 = status.interfaces.iter().position(|name| name == "v0");
+    assert_eq!(
+        v0.and_then(|at| status.attach_modes.get(at)).map(String::as_str),
+        Some("native"),
         "{status:?}"
     );
     assert_eq!(
@@ -930,6 +932,54 @@ async fn entries_the_sync_does_not_own_survive_it() {
     assert!(node.holds("198.51.100.0/24"));
     node.maps.remove_network(trusted).expect("remove");
     node.maps.remove_network(operator).expect("remove");
+}
+
+#[tokio::test]
+#[ignore = "needs CAP_BPF and pinned maps"]
+async fn a_set_that_mostly_changes_is_switched_in_whole() {
+    let node = Node::start().await;
+    let trusted = network("203.0.113.0/24");
+    let trusted_v6 = network("2001:db8:5::/48");
+    node.maps
+        .insert_network(trusted, CidrRule::pass(0))
+        .expect("whitelist");
+    node.maps
+        .insert_network(trusted_v6, CidrRule::pass(0))
+        .expect("whitelist");
+
+    node.write_country("CN", "192.0.2.0/24\n198.51.100.0/24\n2001:db8:6::/48\n");
+    node.reload().await;
+    node.configure(|xdp| select(&mut xdp.xdp_geoblock_sets, &["CN"]));
+    let report = node.sync();
+
+    assert!(report.replaced, "{report:?}");
+    assert_eq!(report.written, 3);
+    assert!(node.holds("192.0.2.0/24") && node.holds("2001:db8:6::/48"));
+    assert_eq!(node.rule("203.0.113.0/24"), Some(CidrRule::pass(0)));
+    assert_eq!(node.rule("2001:db8:5::/48"), Some(CidrRule::pass(0)));
+    assert!(node.maps.network_rule(network("192.0.2.9/32")).expect("read").is_some());
+
+    node.write_country(
+        "CN",
+        "192.0.2.0/24\n198.51.100.0/24\n2001:db8:6::/48\n10.7.0.0/16\n",
+    );
+    node.reload().await;
+    let report = node.sync();
+
+    assert!(!report.replaced, "{report:?}");
+    assert_eq!(report.written, 1);
+    assert!(node.holds("10.7.0.0/16") && node.holds("198.51.100.0/24"));
+
+    node.configure(|xdp| select(&mut xdp.xdp_geoblock_sets, &[]));
+    let report = node.sync();
+
+    assert!(report.replaced, "{report:?}");
+    assert_eq!(report.removed, 4);
+    assert!(!node.holds("192.0.2.0/24") && !node.holds("10.7.0.0/16"));
+    assert_eq!(node.rule("203.0.113.0/24"), Some(CidrRule::pass(0)));
+    // A writer that opens after the switch must find the trie now in use.
+    assert!(node.maps.remove_network(trusted).expect("remove"));
+    assert!(node.maps.remove_network(trusted_v6).expect("remove"));
 }
 
 #[tokio::test]

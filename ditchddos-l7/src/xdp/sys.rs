@@ -20,6 +20,7 @@ pub(super) const BPF_MAP_TYPE_ARRAY: u32 = 2;
 pub(super) const BPF_MAP_TYPE_PERCPU_ARRAY: u32 = 6;
 pub(super) const BPF_MAP_TYPE_LRU_HASH: u32 = 9;
 pub(super) const BPF_MAP_TYPE_LPM_TRIE: u32 = 11;
+pub(super) const BPF_MAP_TYPE_ARRAY_OF_MAPS: u32 = 12;
 
 const BATCH_ENTRIES: usize = 4096;
 
@@ -202,6 +203,14 @@ impl Map {
         Ok(())
     }
 
+    /// Makes cell 0 of a map-in-map point at `inner`, which the kernel takes as a descriptor.
+    pub(super) fn point_at(&self, inner: &Self) -> io::Result<()> {
+        self.update(
+            &0u32.to_ne_bytes(),
+            &inner.fd.as_raw_fd().cast_unsigned().to_ne_bytes(),
+        )
+    }
+
     pub(super) fn delete(&self, key: &[u8]) -> io::Result<bool> {
         self.check(key, None);
         let mut attr = self.elem_attr(key, 0);
@@ -381,4 +390,170 @@ pub(super) fn interface_name(index: u32) -> String {
     unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) }
         .to_string_lossy()
         .into_owned()
+}
+
+/// An exclusive `flock` on a directory, released when dropped. Blocks until it is granted.
+#[derive(Debug)]
+pub(super) struct DirLock(#[allow(dead_code)] std::fs::File);
+
+impl DirLock {
+    pub(super) fn acquire(dir: &Path) -> io::Result<Self> {
+        let file = std::fs::File::open(dir)?;
+        // SAFETY: the descriptor is open for as long as `file` lives.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(file))
+    }
+}
+
+const IFLA_XDP: u16 = 43;
+const IFLA_XDP_ATTACHED: u16 = 2;
+const NLA_TYPE_MASK: u16 = 0x3fff;
+const NETLINK_REPLY_BYTES: usize = 1 << 16;
+
+#[repr(C)]
+struct LinkRequest {
+    header: libc::nlmsghdr,
+    link: libc::ifinfomsg,
+}
+
+fn align4(length: usize) -> usize {
+    (length + 3) & !3
+}
+
+/// The payload of the first attribute of type `wanted` in a run of netlink attributes.
+fn attribute(mut attributes: &[u8], wanted: u16) -> Option<&[u8]> {
+    while attributes.len() >= 4 {
+        let length = usize::from(u16::from_ne_bytes([attributes[0], attributes[1]]));
+        let kind = u16::from_ne_bytes([attributes[2], attributes[3]]) & NLA_TYPE_MASK;
+        if length < 4 || length > attributes.len() {
+            return None;
+        }
+        if kind == wanted {
+            return Some(&attributes[4..length]);
+        }
+        attributes = attributes.get(align4(length)..)?;
+    }
+    None
+}
+
+/// `IFLA_XDP_ATTACHED` out of an `RTM_NEWLINK` reply: 1 is the driver, 2 generic, 3 the NIC.
+fn xdp_attached(reply: &[u8]) -> Option<u8> {
+    let header = size_of::<libc::nlmsghdr>();
+    let length = u32::from_ne_bytes(reply.get(..4)?.try_into().ok()?) as usize;
+    let kind = u16::from_ne_bytes(reply.get(4..6)?.try_into().ok()?);
+    if kind != libc::RTM_NEWLINK {
+        return None;
+    }
+    let attributes = reply
+        .get(..length)?
+        .get(header + align4(size_of::<libc::ifinfomsg>())..)?;
+    attribute(attribute(attributes, IFLA_XDP)?, IFLA_XDP_ATTACHED)?
+        .first()
+        .copied()
+}
+
+/// How the kernel runs the XDP program on an interface, asked over rtnetlink, which needs no
+/// privilege. `None` when the kernel does not say.
+pub(super) fn xdp_attach_mode(ifindex: u32) -> Option<u8> {
+    // SAFETY: a new netlink socket, owned by the `OwnedFd` right below.
+    let socket = unsafe {
+        libc::socket(
+            libc::AF_NETLINK,
+            libc::SOCK_RAW | libc::SOCK_CLOEXEC,
+            libc::NETLINK_ROUTE,
+        )
+    };
+    if socket < 0 {
+        return None;
+    }
+    // SAFETY: the kernel just returned this descriptor and nothing else owns it.
+    let socket = unsafe { OwnedFd::from_raw_fd(socket) };
+    let timeout = libc::timeval {
+        tv_sec: 1,
+        tv_usec: 0,
+    };
+    // SAFETY: every field is a plain integer, for which zero is valid.
+    let mut request: LinkRequest = unsafe { zeroed() };
+    request.header.nlmsg_len = size_of::<LinkRequest>() as u32;
+    request.header.nlmsg_type = libc::RTM_GETLINK;
+    request.header.nlmsg_flags = libc::NLM_F_REQUEST as u16;
+    request.link.ifi_index = i32::try_from(ifindex).ok()?;
+    let mut reply = vec![0u8; NETLINK_REPLY_BYTES];
+    // SAFETY: each buffer is live and passed with its own length, and a netlink send without an
+    // address goes to the kernel.
+    let received = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            (&raw const timeout).cast(),
+            size_of::<libc::timeval>() as libc::socklen_t,
+        );
+        if libc::send(
+            socket.as_raw_fd(),
+            (&raw const request).cast(),
+            size_of::<LinkRequest>(),
+            0,
+        ) < 0
+        {
+            return None;
+        }
+        libc::recv(socket.as_raw_fd(), reply.as_mut_ptr().cast(), reply.len(), 0)
+    };
+    xdp_attached(reply.get(..usize::try_from(received).ok()?)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn attribute_bytes(kind: u16, payload: &[u8]) -> Vec<u8> {
+        let mut bytes = ((payload.len() + 4) as u16).to_ne_bytes().to_vec();
+        bytes.extend(kind.to_ne_bytes());
+        bytes.extend(payload);
+        bytes.resize(align4(bytes.len()), 0);
+        bytes
+    }
+
+    fn link_reply(attributes: &[u8]) -> Vec<u8> {
+        let fixed = size_of::<libc::nlmsghdr>() + size_of::<libc::ifinfomsg>();
+        let mut reply = vec![0u8; fixed];
+        reply[..4].copy_from_slice(&((fixed + attributes.len()) as u32).to_ne_bytes());
+        reply[4..6].copy_from_slice(&libc::RTM_NEWLINK.to_ne_bytes());
+        reply.extend(attributes);
+        reply
+    }
+
+    #[test]
+    fn the_attach_mode_is_read_from_the_nested_xdp_attribute() {
+        let nested = [
+            attribute_bytes(3, &7u32.to_ne_bytes()),
+            attribute_bytes(IFLA_XDP_ATTACHED, &[2]),
+        ]
+        .concat();
+        let attributes = [
+            attribute_bytes(3, b"eth0\0"),
+            // The kernel sets the nested flag on some versions.
+            attribute_bytes(IFLA_XDP | 0x8000, &nested),
+        ]
+        .concat();
+        assert_eq!(xdp_attached(&link_reply(&attributes)), Some(2));
+    }
+
+    #[test]
+    fn a_reply_without_the_attribute_or_cut_short_says_nothing() {
+        assert_eq!(xdp_attached(&link_reply(&attribute_bytes(3, b"eth0\0"))), None);
+        let mut cut = link_reply(&attribute_bytes(IFLA_XDP, &attribute_bytes(2, &[1])));
+        cut.truncate(cut.len() - 6);
+        assert_eq!(xdp_attached(&cut), None);
+        assert_eq!(xdp_attached(&[]), None);
+    }
+
+    #[test]
+    fn loopback_answers_without_a_program() {
+        let lo = unsafe { libc::if_nametoindex(c"lo".as_ptr()) };
+        assert_eq!(xdp_attach_mode(lo), Some(0));
+    }
 }

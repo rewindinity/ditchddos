@@ -1,6 +1,6 @@
 use super::sys::{
-    self, BPF_MAP_TYPE_ARRAY, BPF_MAP_TYPE_LPM_TRIE, BPF_MAP_TYPE_LRU_HASH,
-    BPF_MAP_TYPE_PERCPU_ARRAY, Map,
+    self, BPF_MAP_TYPE_ARRAY, BPF_MAP_TYPE_ARRAY_OF_MAPS, BPF_MAP_TYPE_LPM_TRIE,
+    BPF_MAP_TYPE_LRU_HASH, BPF_MAP_TYPE_PERCPU_ARRAY, Map,
 };
 use super::{
     BanCreator, BanList, BanRecord, PresetCount, QuicXdpStatus, SynProxyStatus, SyncStatus,
@@ -96,6 +96,9 @@ const CIDR_RULE_SIZE: usize = 4;
 const CIDR_KEY_V4_SIZE: usize = 8;
 const CIDR_KEY_V6_SIZE: usize = 20;
 const LINK_PIN_PREFIX: &str = "link_";
+const ATTACH_NATIVE: &str = "native";
+/// The driver has no XDP support, so the program runs on packets the kernel already buffered.
+pub const ATTACH_GENERIC: &str = "generic";
 const SYNPROXY_CONFIG_SIZE: usize = 128;
 const QUIC_CONFIG_SIZE: usize = 128;
 const SIPHASH_KEY_SIZE: usize = 16;
@@ -115,6 +118,7 @@ const HINT_STATE_SIZE: usize = 32;
 const CIDR_HINT_LEASE: Duration = Duration::from_secs(10);
 /// Lets packets already past the lease check finish before the bits are cleared.
 const CIDR_HINT_DRAIN: Duration = Duration::from_millis(5);
+const CIDR_WALK_ATTEMPTS: usize = 3;
 
 /// Maps that `ditchddos-l3` gained in 7.1 and 7.2. An object from before has none of them.
 pub const PROXY_MAPS: [&str; 7] = [
@@ -375,6 +379,218 @@ impl ProxyMaps {
             quic_config: open_checked(pin_dir, &array("xdp_quic_config", QUIC_CONFIG_SIZE, 1))?,
             quic_keys: open_checked(pin_dir, &array("xdp_quic_keys", SIPHASH_KEY_SIZE, 2))?,
         }))
+    }
+}
+
+/// The two tries of one family. The filter reads the one that `active` points at, so a set can be
+/// built in the other and switched in whole.
+#[derive(Debug)]
+struct CidrTries {
+    first: Map,
+    /// `None` when the loaded `ditchddos-l3` predates the pair, which leaves only `first`.
+    pair: Option<CidrPair>,
+}
+
+#[derive(Debug)]
+struct CidrPair {
+    alt: Map,
+    active: Map,
+}
+
+impl CidrTries {
+    fn open(pin_dir: &Path, name: &'static str, key_size: usize) -> Result<Self, XdpError> {
+        let trie = |name| Expected {
+            name,
+            map_type: BPF_MAP_TYPE_LPM_TRIE,
+            key_size,
+            value_size: CIDR_RULE_SIZE,
+            min_entries: 1,
+        };
+        let (alt, active) = match name {
+            "xdp_cidr_v4" => ("xdp_cidr_v4_alt", "xdp_cidr_v4_active"),
+            _ => ("xdp_cidr_v6_alt", "xdp_cidr_v6_active"),
+        };
+        let paired = pin_dir.join(alt).exists() && pin_dir.join(active).exists();
+        Ok(Self {
+            first: open_checked(pin_dir, &trie(name))?,
+            pair: if paired {
+                Some(CidrPair {
+                    alt: open_checked(pin_dir, &trie(alt))?,
+                    active: open_checked(
+                        pin_dir,
+                        &Expected {
+                            name: active,
+                            map_type: BPF_MAP_TYPE_ARRAY_OF_MAPS,
+                            key_size: 4,
+                            value_size: 4,
+                            min_entries: 1,
+                        },
+                    )?,
+                })
+            } else {
+                None
+            },
+        })
+    }
+
+    fn trie(&self, alt: bool) -> &Map {
+        match &self.pair {
+            Some(pair) if alt => &pair.alt,
+            _ => &self.first,
+        }
+    }
+
+    /// Whether the filter reads the second trie. Read from user space, the cell holds a map id.
+    fn alt_in_use(&self) -> io::Result<bool> {
+        let Some(pair) = &self.pair else {
+            return Ok(false);
+        };
+        let mut id = [0; 4];
+        if !pair.active.lookup(&0u32.to_ne_bytes(), &mut id)? {
+            return Err(io::Error::other("the trie in use is not set"));
+        }
+        let id = u32::from_ne_bytes(id);
+        if id == self.first.info().id {
+            Ok(false)
+        } else if id == pair.alt.info().id {
+            Ok(true)
+        } else {
+            Err(io::Error::other("the trie in use is not one of the pinned pair"))
+        }
+    }
+
+    fn in_use(&self) -> io::Result<&Map> {
+        Ok(self.trie(self.alt_in_use()?))
+    }
+
+    fn switch_to(&self, alt: bool) -> io::Result<()> {
+        match &self.pair {
+            Some(pair) => pair.active.point_at(self.trie(alt)),
+            None => Ok(()),
+        }
+    }
+}
+
+fn empty_trie(map: &Map) -> io::Result<()> {
+    let mut key = vec![0; map.info().key_size as usize];
+    while map.next_key(None, &mut key)? {
+        map.delete(&key)?;
+    }
+    Ok(())
+}
+
+/// Exclusive use of the tries, shared with `ditchddos-xdp` through a lock on the pin directory:
+/// a write made after another process switched tries would land in the one the filter left.
+#[derive(Debug)]
+pub struct CidrWriter<'a> {
+    maps: &'a XdpMaps,
+    /// Per family, IPv4 first: whether writes go to the second trie.
+    alt: [bool; 2],
+    staged: bool,
+    _lock: sys::DirLock,
+}
+
+impl CidrWriter<'_> {
+    fn tries(&self, is_v4: bool) -> &CidrTries {
+        if is_v4 {
+            &self.maps.cidr_v4
+        } else {
+            &self.maps.cidr_v6
+        }
+    }
+
+    fn target(&self, is_v4: bool) -> &Map {
+        self.tries(is_v4).trie(self.alt[usize::from(!is_v4)])
+    }
+
+    pub fn insert(&self, network: IpNetwork, rule: CidrRule) -> Result<(), XdpError> {
+        let (is_v4, key, key_size) = cidr_key(network);
+        let hinted = match (&self.maps.cidr_hint, network) {
+            (Some(hint), IpNetwork::V4(network)) => Some((hint, network)),
+            _ => None,
+        };
+        // Again after the insert: a rebuild may have cleared the bits in between.
+        if let Some((hint, network)) = hinted {
+            hint.mark(network);
+        }
+        let written = self
+            .target(is_v4)
+            .update(&key[..key_size], &rule.to_bytes());
+        if let Some((hint, network)) = hinted {
+            hint.mark(network);
+        }
+        Ok(written?)
+    }
+
+    pub fn remove(&self, network: IpNetwork) -> Result<bool, XdpError> {
+        let (is_v4, key, key_size) = cidr_key(network);
+        Ok(self.target(is_v4).delete(&key[..key_size])?)
+    }
+
+    /// Both tries the filter reads, including entries the sync does not own.
+    pub fn entries(&self) -> Result<Vec<(IpNetwork, CidrRule)>, XdpError> {
+        let mut entries = Vec::new();
+        for tries in [&self.maps.cidr_v4, &self.maps.cidr_v6] {
+            XdpMaps::walk_cidr(tries.in_use()?, |network, rule| {
+                entries.push((network, rule));
+            })?;
+        }
+        Ok(entries)
+    }
+
+    #[must_use]
+    pub fn can_replace(&self) -> bool {
+        self.maps.cidr_v4.pair.is_some() && self.maps.cidr_v6.pair.is_some()
+    }
+
+    /// Sends the writes that follow to the idle tries, emptied first, until [`Self::switch`].
+    pub fn stage(&mut self) -> Result<(), XdpError> {
+        for (family, tries) in [&self.maps.cidr_v4, &self.maps.cidr_v6]
+            .into_iter()
+            .enumerate()
+        {
+            let idle = !tries.alt_in_use()?;
+            empty_trie(tries.trie(idle))?;
+            self.alt[family] = idle;
+        }
+        self.staged = true;
+        Ok(())
+    }
+
+    /// Makes the filter read the staged tries. Each family changes in one step, and what the
+    /// tries held before is freed after.
+    pub fn switch(&mut self) -> Result<(), XdpError> {
+        if !self.staged {
+            return Ok(());
+        }
+        for (family, tries) in [&self.maps.cidr_v4, &self.maps.cidr_v6]
+            .into_iter()
+            .enumerate()
+        {
+            tries.switch_to(self.alt[family])?;
+        }
+        self.staged = false;
+        self.empty_idle();
+        Ok(())
+    }
+
+    fn empty_idle(&self) {
+        for tries in [&self.maps.cidr_v4, &self.maps.cidr_v6] {
+            let emptied = tries
+                .alt_in_use()
+                .and_then(|alt| empty_trie(tries.trie(!alt)));
+            if let Err(err) = emptied {
+                warn!(%err, "Failed to empty the idle XDP trie, which holds memory until the next sync");
+            }
+        }
+    }
+}
+
+impl Drop for CidrWriter<'_> {
+    fn drop(&mut self) {
+        if self.staged {
+            self.empty_idle();
+        }
     }
 }
 
@@ -713,8 +929,8 @@ pub struct XdpMaps {
     pin_dir: PathBuf,
     banlist_v4: Map,
     banlist_v6: Map,
-    cidr_v4: Map,
-    cidr_v6: Map,
+    cidr_v4: CidrTries,
+    cidr_v6: CidrTries,
     presets: Map,
     stats: Map,
     limits: Map,
@@ -741,20 +957,12 @@ impl XdpMaps {
             value_size: BAN_ENTRY_SIZE,
             min_entries: 1,
         };
-        let cidr = |name, key_size| Expected {
-            name,
-            map_type: BPF_MAP_TYPE_LPM_TRIE,
-            key_size,
-            value_size: CIDR_RULE_SIZE,
-            min_entries: 1,
-        };
-
         let maps = Self {
             pin_dir: pin_dir.to_path_buf(),
             banlist_v4: open_checked(pin_dir, &banlist("xdp_banlist_v4", 4))?,
             banlist_v6: open_checked(pin_dir, &banlist("xdp_banlist_v6", 16))?,
-            cidr_v4: open_checked(pin_dir, &cidr("xdp_cidr_v4", CIDR_KEY_V4_SIZE))?,
-            cidr_v6: open_checked(pin_dir, &cidr("xdp_cidr_v6", CIDR_KEY_V6_SIZE))?,
+            cidr_v4: CidrTries::open(pin_dir, "xdp_cidr_v4", CIDR_KEY_V4_SIZE)?,
+            cidr_v6: CidrTries::open(pin_dir, "xdp_cidr_v6", CIDR_KEY_V6_SIZE)?,
             presets: open_checked(
                 pin_dir,
                 &Expected {
@@ -1126,27 +1334,23 @@ impl XdpMaps {
         self.sync_status.lock().expect("sync status lock").clone()
     }
 
-    fn cidr_map(&self, is_v4: bool) -> &Map {
+    fn cidr_tries(&self, is_v4: bool) -> &CidrTries {
         if is_v4 { &self.cidr_v4 } else { &self.cidr_v6 }
     }
 
+    /// Blocks while another writer, here or in `ditchddos-xdp`, holds the tries.
+    pub fn cidr_writer(&self) -> Result<CidrWriter<'_>, XdpError> {
+        let lock = sys::DirLock::acquire(&self.pin_dir)?;
+        Ok(CidrWriter {
+            maps: self,
+            alt: [self.cidr_v4.alt_in_use()?, self.cidr_v6.alt_in_use()?],
+            staged: false,
+            _lock: lock,
+        })
+    }
+
     pub fn insert_network(&self, network: IpNetwork, rule: CidrRule) -> Result<(), XdpError> {
-        let (is_v4, key, key_size) = cidr_key(network);
-        let hinted = match (&self.cidr_hint, network) {
-            (Some(hint), IpNetwork::V4(network)) => Some((hint, network)),
-            _ => None,
-        };
-        // Again after the insert: a rebuild may have cleared the bits in between.
-        if let Some((hint, network)) = hinted {
-            hint.mark(network);
-        }
-        let written = self
-            .cidr_map(is_v4)
-            .update(&key[..key_size], &rule.to_bytes());
-        if let Some((hint, network)) = hinted {
-            hint.mark(network);
-        }
-        Ok(written?)
+        self.cidr_writer()?.insert(network, rule)
     }
 
     #[must_use]
@@ -1169,7 +1373,7 @@ impl XdpMaps {
         for word in hint.words.words() {
             word.store(0, Ordering::SeqCst);
         }
-        Self::walk_cidr(&self.cidr_v4, |network, _| {
+        Self::walk_cidr(self.cidr_v4.in_use()?, |network, _| {
             if let IpNetwork::V4(network) = network {
                 hint.mark(network);
             }
@@ -1194,13 +1398,15 @@ impl XdpMaps {
     pub fn network_rule(&self, network: IpNetwork) -> Result<Option<CidrRule>, XdpError> {
         let (is_v4, key, key_size) = cidr_key(network);
         let mut value = [0; CIDR_RULE_SIZE];
-        let found = self.cidr_map(is_v4).lookup(&key[..key_size], &mut value)?;
+        let found = self
+            .cidr_tries(is_v4)
+            .in_use()?
+            .lookup(&key[..key_size], &mut value)?;
         Ok(found.then(|| CidrRule::from_bytes(value)))
     }
 
     pub fn remove_network(&self, network: IpNetwork) -> Result<bool, XdpError> {
-        let (is_v4, key, key_size) = cidr_key(network);
-        Ok(self.cidr_map(is_v4).delete(&key[..key_size])?)
+        self.cidr_writer()?.remove(network)
     }
 
     fn walk_cidr(map: &Map, mut visit: impl FnMut(IpNetwork, CidrRule)) -> Result<(), XdpError> {
@@ -1225,11 +1431,22 @@ impl XdpMaps {
         Ok(())
     }
 
-    /// Both tries, including entries the sync does not own.
+    /// Both tries the filter reads, including entries the sync does not own. Takes no lock, so a
+    /// walk that a switch overtook is read again.
     pub fn cidr_entries(&self) -> Result<Vec<(IpNetwork, CidrRule)>, XdpError> {
         let mut entries = Vec::new();
-        Self::walk_cidr(&self.cidr_v4, |network, rule| entries.push((network, rule)))?;
-        Self::walk_cidr(&self.cidr_v6, |network, rule| entries.push((network, rule)))?;
+        for _ in 0..CIDR_WALK_ATTEMPTS {
+            entries.clear();
+            let read = [self.cidr_v4.alt_in_use()?, self.cidr_v6.alt_in_use()?];
+            for (tries, alt) in [&self.cidr_v4, &self.cidr_v6].into_iter().zip(read) {
+                Self::walk_cidr(tries.trie(alt), |network, rule| {
+                    entries.push((network, rule));
+                })?;
+            }
+            if read == [self.cidr_v4.alt_in_use()?, self.cidr_v6.alt_in_use()?] {
+                break;
+            }
+        }
         Ok(entries)
     }
 
@@ -1416,6 +1633,23 @@ impl XdpMaps {
             .collect()
     }
 
+    /// Each attached interface by name, with how the kernel runs the program there.
+    #[must_use]
+    pub fn attached(&self) -> Vec<(String, &'static str)> {
+        self.attached_interfaces()
+            .into_iter()
+            .map(|index| {
+                let mode = match sys::xdp_attach_mode(index) {
+                    Some(1) => ATTACH_NATIVE,
+                    Some(2) => ATTACH_GENERIC,
+                    Some(3) => "offload",
+                    _ => "unknown",
+                };
+                (sys::interface_name(index), mode)
+            })
+            .collect()
+    }
+
     fn check_enforcement(&self) -> bool {
         let enforcing = self.opened_maps_are_current() && !self.attached_interfaces().is_empty();
         self.enforcing.store(enforcing, Ordering::Relaxed);
@@ -1559,14 +1793,12 @@ impl XdpControl for XdpMaps {
     }
 
     fn status(&self) -> XdpStatus {
+        let attached = self.attached();
         let mut status = XdpStatus {
             loaded: true,
             enforced: self.check_enforcement(),
-            interfaces: self
-                .attached_interfaces()
-                .into_iter()
-                .map(sys::interface_name)
-                .collect(),
+            attach_modes: attached.iter().map(|(_, mode)| mode.to_string()).collect(),
+            interfaces: attached.into_iter().map(|(name, _)| name).collect(),
             sync: self.sync_status(),
             ..XdpStatus::default()
         };

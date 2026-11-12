@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <netinet/in.h>
+#include <pthread.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -34,6 +35,7 @@ static int program, ban4, ban6, cidr4, cidr6, config, stats, amp_ports;
 static int tc_ingress, tc_egress, synproxy_map, synproxy_keys, synproxy_ports, synproxy_stats;
 static int syn_validated, synack_budget, quic_map, quic_keys;
 static int hint_state, bucket_syn, bucket_bytes;
+static int cidr4_alt, cidr6_alt, cidr4_active, cidr6_active;
 static __u64 *hint_words;
 static int failures, checks;
 
@@ -584,6 +586,61 @@ static void test_a_bucket_refills_with_time(void)
 	reset_limits();
 }
 
+struct flood {
+	struct frame frame;
+	__u32 repeat;
+};
+
+static void *flood_thread(void *arg)
+{
+	struct flood *flood = arg;
+	LIBBPF_OPTS(bpf_test_run_opts, opts, .data_in = flood->frame.bytes,
+		    .data_size_in = flood->frame.size, .repeat = flood->repeat);
+
+	if (bpf_prog_test_run_opts(program, &opts))
+		abort();
+	return NULL;
+}
+
+/*
+ * One source spread over every receive queue. A CPU that read the bucket's clock just before
+ * another advanced it used to see a minute pass and refill the whole burst.
+ */
+static void test_a_bucket_keeps_its_rate_when_cpus_race(void)
+{
+	enum { THREADS = 4, PPS = 1000, BURST = 50 };
+	struct flood flood = { .repeat = 400000 };
+	pthread_t threads[THREADS];
+	__u8 l4[64];
+	__u32 size = l4_tcp(l4, 443, TCP_SYN, NULL, 0);
+	__u64 passed, started, allowed;
+
+	limits.syn_pps = PPS;
+	limits.syn_burst = BURST;
+	push_limits();
+	set_preset(PRESET_BYTE_RATE, 0);
+	frame_ether(&flood.frame, ETH_P_IP);
+	frame_v4(&flood.frame, v4("192.0.2.57"), IPPROTO_TCP, l4, size, NO_FRAGMENT);
+
+	passed = stat_total(STAT_PASSED);
+	started = monotonic_ns();
+	for (int i = 0; i < THREADS; i++)
+		if (pthread_create(&threads[i], NULL, flood_thread, &flood))
+			abort();
+	for (int i = 0; i < THREADS; i++)
+		pthread_join(threads[i], NULL);
+	allowed = BURST + (monotonic_ns() - started) * PPS / 1000000000ULL + THREADS;
+	passed = stat_total(STAT_PASSED) - passed;
+
+	CHECK(passed >= BURST);
+	CHECK(passed <= allowed);
+	if (passed > allowed)
+		fprintf(stderr, "passed %llu of at most %llu\n", (unsigned long long)passed,
+			(unsigned long long)allowed);
+	set_preset(PRESET_BYTE_RATE, 1);
+	reset_limits();
+}
+
 static void test_reflected_syn_acks_drop(void)
 {
 	__u32 src = v4("192.0.2.54");
@@ -1056,6 +1113,53 @@ static void test_a_cidr_block_ignores_the_banlist_counter(void)
 
 	CHECK(packet_v4(addr) == XDP_DROP_RESULT);
 	CHECK(!bpf_map_lookup_elem(ban4, &addr, &ban) && ban.dropped_packets == 0);
+}
+
+static void use_trie(int active, int trie)
+{
+	__u32 zero = 0;
+
+	if (bpf_map_update_elem(active, &zero, &trie, BPF_ANY))
+		abort();
+}
+
+static void test_a_switch_replaces_the_whole_set_at_once(void)
+{
+	struct cidr_rule drop = { .action = CIDR_ACTION_DROP, .preset_id = PRESET_GEOBLOCK };
+	struct cidr_key_v4 next4 = { .prefixlen = 24, .addr = v4("198.51.101.0") };
+	struct cidr_key_v6 next6 = { .prefixlen = 48 };
+	struct in6_addr network = v6("2001:db8:b::");
+
+	memcpy(next6.addr, &network, sizeof(next6.addr));
+	put_cidr4("198.51.100.0", 24, CIDR_ACTION_DROP, PRESET_GEOBLOCK);
+	put_cidr6("2001:db8:a::", 48, CIDR_ACTION_DROP, PRESET_GEOBLOCK);
+	if (bpf_map_update_elem(cidr4_alt, &next4, &drop, BPF_ANY) ||
+	    bpf_map_update_elem(cidr6_alt, &next6, &drop, BPF_ANY))
+		abort();
+
+	/* The idle tries are not read, whatever they hold. */
+	CHECK(packet_v4(v4("198.51.100.5")) == XDP_DROP_RESULT);
+	CHECK(packet_v4(v4("198.51.101.5")) == XDP_PASS_RESULT);
+	CHECK(packet_v6(v6("2001:db8:a::5")) == XDP_DROP_RESULT);
+	CHECK(packet_v6(v6("2001:db8:b::5")) == XDP_PASS_RESULT);
+
+	use_trie(cidr4_active, cidr4_alt);
+	use_trie(cidr6_active, cidr6_alt);
+	CHECK(packet_v4(v4("198.51.100.5")) == XDP_PASS_RESULT);
+	CHECK(packet_v4(v4("198.51.101.5")) == XDP_DROP_RESULT);
+	CHECK(packet_v6(v6("2001:db8:a::5")) == XDP_PASS_RESULT);
+	CHECK(packet_v6(v6("2001:db8:b::5")) == XDP_DROP_RESULT);
+
+	use_trie(cidr4_active, cidr4);
+	use_trie(cidr6_active, cidr6);
+	CHECK(packet_v4(v4("198.51.100.5")) == XDP_DROP_RESULT);
+	CHECK(packet_v4(v4("198.51.101.5")) == XDP_PASS_RESULT);
+	del_cidr4("198.51.100.0", 24);
+	network = v6("2001:db8:a::");
+	bpf_map_delete_elem(cidr4_alt, &next4);
+	bpf_map_delete_elem(cidr6_alt, &next6);
+	memcpy(next6.addr, &network, sizeof(next6.addr));
+	bpf_map_delete_elem(cidr6, &next6);
 }
 
 static void set_hint_lease(__u64 valid_until_ns)
@@ -2120,6 +2224,10 @@ int main(int argc, char **argv)
 	ban6 = map_fd(object, "xdp_banlist_v6");
 	cidr4 = map_fd(object, "xdp_cidr_v4");
 	cidr6 = map_fd(object, "xdp_cidr_v6");
+	cidr4_alt = map_fd(object, "xdp_cidr_v4" CIDR_ALT_SUFFIX);
+	cidr6_alt = map_fd(object, "xdp_cidr_v6" CIDR_ALT_SUFFIX);
+	cidr4_active = map_fd(object, "xdp_cidr_v4" CIDR_ACTIVE_SUFFIX);
+	cidr6_active = map_fd(object, "xdp_cidr_v6" CIDR_ACTIVE_SUFFIX);
 	config = map_fd(object, "xdp_presets_config");
 	stats = map_fd(object, "xdp_stats");
 	amp_ports = map_fd(object, "xdp_amp_ports");
@@ -2164,6 +2272,7 @@ int main(int argc, char **argv)
 	test_a_cidr_block_ignores_the_banlist_counter();
 	test_manual_blocks_drop_and_count_in_their_own_cell();
 	test_the_hint_is_trusted_only_while_its_lease_runs();
+	test_a_switch_replaces_the_whole_set_at_once();
 	test_a_real_hello_passes();
 	test_a_post_quantum_hello_spanning_segments_passes();
 	test_a_hello_with_impossible_fields_drops();
@@ -2176,6 +2285,7 @@ int main(int argc, char **argv)
 	test_a_transport_header_must_fit_its_ip_length();
 	test_syn_bucket_meters_bare_syns_per_source();
 	test_a_bucket_refills_with_time();
+	test_a_bucket_keeps_its_rate_when_cpus_race();
 	test_reflected_syn_acks_drop();
 	test_byte_rate_charges_by_size();
 	test_buckets_key_on_the_configured_prefix();

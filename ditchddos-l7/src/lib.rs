@@ -136,7 +136,16 @@ impl RuntimeContext {
             layout.verify_xdp_environment(&bpf_pin_dir)?;
 
             let maps = Arc::new(XdpMaps::open(&bpf_pin_dir)?);
-            let interfaces = maps.attached_interfaces();
+            let interfaces = maps.attached();
+            for (interface, _) in interfaces
+                .iter()
+                .filter(|(_, mode)| *mode == xdp::ATTACH_GENERIC)
+            {
+                warn!(
+                    interface,
+                    "XDP runs in generic mode here, because the driver has no native support: each packet costs several times more and is dropped only after the kernel has allocated a buffer for it"
+                );
+            }
             if interfaces.is_empty() {
                 warn!(
                     bpf_pin_dir = %bpf_pin_dir.display(),

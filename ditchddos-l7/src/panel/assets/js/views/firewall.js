@@ -336,10 +336,40 @@ function quicSection() {
   };
 }
 
+function genericInterfaces(node) {
+  const modes = node.status?.attach_modes ?? [];
+  return (node.status?.interfaces ?? []).filter((_, index) => modes[index] === "generic");
+}
+
+function interfaceList(status) {
+  const names = status?.interfaces ?? [];
+  if (names.length === 0) return el("span.hint", t("None attached"));
+  const modes = status.attach_modes ?? [];
+  return names
+    .map((name, index) => (modes[index] === "generic"
+      ? t("{interface} (generic mode)", { interface: name })
+      : modes[index] ? `${name} (${modes[index]})` : name))
+    .join(", ");
+}
+
 function interfacesTable(xdp) {
   const rows = xdp?.nodes ?? [];
   if (rows.length === 0) return empty(t("No node reports XDP"));
-  return table(
+  const generic = rows.flatMap((node) => genericInterfaces(node).map((name) => `${node.node}: ${name}`));
+  const tableOf = (columns) => {
+    const nodes = table(columns, rows, { rowKey: (node) => node.node });
+    if (generic.length === 0) return nodes;
+    return el(
+      "div",
+      notice(
+        "warn",
+        t("XDP runs in generic mode on {where}", { where: generic.join(", ") }),
+        t("The driver of that interface has no native XDP support, so every packet costs several times more and is dropped only after the kernel has allocated a buffer for it. Holding a flood takes a network card whose driver supports native XDP."),
+      ),
+      nodes,
+    );
+  };
+  return tableOf(
     [
       { title: t("Node"), cell: (node) => el("strong", node.node) },
       {
@@ -353,15 +383,13 @@ function interfacesTable(xdp) {
       {
         title: t("Interfaces"),
         mono: true,
-        cell: (node) => (node.status?.interfaces?.length ? node.status.interfaces.join(", ") : el("span.hint", t("None attached"))),
+        cell: (node) => interfaceList(node.status),
       },
       {
         title: t("Dropped since maps were created"),
         cell: (node) => (node.status?.loaded ? compact(node.status.dropped.reduce((sum, entry) => sum + entry.packets, 0)) : ""),
       },
     ],
-    rows,
-    { rowKey: (node) => node.node },
   );
 }
 

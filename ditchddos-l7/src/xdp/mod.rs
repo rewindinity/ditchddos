@@ -16,8 +16,8 @@ use tokio::runtime::Handle;
 
 pub use manager::{SyncReport, XdpManager};
 pub use maps::{
-    BAN_FLAG_L7, BAN_FLAG_PREFIX, BAN_FLAG_STORED, CIDR_ACTION_DROP, CIDR_ACTION_PASS,
-    CIDR_SET_MANAGED, CidrRule, DROP_SLOTS, PASSED_SLOTS, PRESET_ANTI_AMP, PRESET_ASN,
+    ATTACH_GENERIC, BAN_FLAG_L7, BAN_FLAG_PREFIX, BAN_FLAG_STORED, CIDR_ACTION_DROP, CIDR_ACTION_PASS,
+    CIDR_SET_MANAGED, CidrRule, CidrWriter, DROP_SLOTS, PASSED_SLOTS, PRESET_ANTI_AMP, PRESET_ASN,
     PRESET_BYTE_RATE, PRESET_DITCHDDOS, PRESET_FRAGMENT, PRESET_GEOBLOCK, PRESET_ICMP,
     PRESET_L4_ANOMALY, PRESET_MALICIOUS, PRESET_MANUAL, PRESET_MANUAL_BLOCK, PRESET_NONE,
     PRESET_QUIC_ANOMALY, PRESET_RATELIMIT, PRESET_SLOTS, PRESET_SYNFLOOD, PRESET_SYNPROXY,
@@ -231,6 +231,10 @@ pub struct XdpStatus {
     pub loaded: bool,
     pub enforced: bool,
     pub interfaces: Vec<String>,
+    /// How the kernel runs the program on each of `interfaces`, in the same order: `native` in the
+    /// driver, `generic` after the kernel has built its packet buffer, `offload` on the NIC.
+    #[serde(default)]
+    pub attach_modes: Vec<String>,
     pub passed: Vec<PresetCount>,
     pub dropped: Vec<PresetCount>,
     pub limits: Option<XdpLimitValues>,

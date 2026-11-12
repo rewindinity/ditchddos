@@ -6,6 +6,7 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <grp.h>
 #include <limits.h>
 #include <linux/if_link.h>
@@ -16,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/random.h>
 #include <sys/stat.h>
@@ -441,10 +443,67 @@ static int cidr_update(int fd_v4, int fd_v6, const struct network *network,
 	}
 }
 
+static int try_open_map(const char *name)
+{
+	char path[PATH_MAX];
+
+	pin_path(path, sizeof(path), name);
+	return bpf_obj_get(path);
+}
+
+static __u32 map_id(int fd)
+{
+	struct bpf_map_info info;
+	__u32 size = sizeof(info);
+
+	memset(&info, 0, sizeof(info));
+	if (bpf_map_get_info_by_fd(fd, &info, &size))
+		fail("reading a map's id: %s", strerror(errno));
+	return info.id;
+}
+
+/* Held until exit: a swap by L7 in the middle of a write would strand it in the idle trie. */
+static void lock_cidr(void)
+{
+	static int fd = -1;
+
+	if (fd >= 0)
+		return;
+	fd = open(pin_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (fd < 0 || flock(fd, LOCK_EX))
+		fail("locking %s: %s", pin_dir, strerror(errno));
+}
+
+/* The trie of the pair that the filter reads. A filter from before the pair has only the first. */
+static int open_cidr(const char *name)
+{
+	char other[64];
+	__u32 zero = 0, active;
+	int fd, outer, alt;
+
+	lock_cidr();
+	fd = open_map(name);
+	snprintf(other, sizeof(other), "%s" CIDR_ACTIVE_SUFFIX, name);
+	outer = try_open_map(other);
+	if (outer < 0)
+		return fd;
+	if (bpf_map_lookup_elem(outer, &zero, &active))
+		fail("reading %s: %s", other, strerror(errno));
+	close(outer);
+	if (map_id(fd) == active)
+		return fd;
+	snprintf(other, sizeof(other), "%s" CIDR_ALT_SUFFIX, name);
+	alt = open_map(other);
+	if (map_id(alt) != active)
+		fail("%s" CIDR_ACTIVE_SUFFIX " points at a map that is not pinned in %s", name, pin_dir);
+	close(fd);
+	return alt;
+}
+
 static void seed_local_networks(void)
 {
 	const struct cidr_rule rule = { .action = CIDR_ACTION_PASS };
-	int fd_v4 = open_map("xdp_cidr_v4"), fd_v6 = open_map("xdp_cidr_v6");
+	int fd_v4 = open_cidr("xdp_cidr_v4"), fd_v6 = open_cidr("xdp_cidr_v6");
 
 	for (size_t i = 0; i < ARRAY_SIZE(local_networks); i++) {
 		struct network network;
@@ -491,14 +550,6 @@ static void seed_filters(void)
 			fail("writing amp port %u: %s", port, strerror(errno));
 	}
 	close(fd);
-}
-
-static int try_open_map(const char *name)
-{
-	char path[PATH_MAX];
-
-	pin_path(path, sizeof(path), name);
-	return bpf_obj_get(path);
 }
 
 static int pin_exists(const char *name)
@@ -665,6 +716,19 @@ static const char *attach_mode_name(int ifindex)
 	}
 }
 
+static const char *report_mode(const char *ifname, int ifindex)
+{
+	const char *mode = attach_mode_name(ifindex);
+
+	if (!strcmp(mode, "generic"))
+		fprintf(stderr,
+			"ditchddos-xdp: warning: %s runs the filter in generic mode, because its driver "
+			"has no native XDP: every packet costs several times more and is dropped only "
+			"after the kernel has allocated a buffer for it\n",
+			ifname);
+	return mode;
+}
+
 /* A pinned link outlives this process and swaps programs atomically, so a reload never unprotects. */
 static int attach_interface(struct bpf_program *program, const char *ifname)
 {
@@ -688,7 +752,7 @@ static int attach_interface(struct bpf_program *program, const char *ifname)
 
 		bpf_link__destroy(link);
 		if (!err) {
-			printf("%s: reloaded (%s)\n", ifname, attach_mode_name(ifindex));
+			printf("%s: reloaded (%s)\n", ifname, report_mode(ifname, ifindex));
 			return 0;
 		}
 		/* Anything but a dead link keeps the running filter rather than unprotecting. */
@@ -710,7 +774,7 @@ static int attach_interface(struct bpf_program *program, const char *ifname)
 		return -1;
 	}
 	bpf_link__destroy(link);
-	printf("%s: attached (%s)\n", ifname, attach_mode_name(ifindex));
+	printf("%s: attached (%s)\n", ifname, report_mode(ifname, ifindex));
 	return 0;
 }
 
@@ -1088,7 +1152,7 @@ static void print_links(void)
 		    if_indextoname(info.xdp.ifindex, ifname)) {
 			char tc_name[IF_NAMESIZE + 16];
 
-			printf("attached: %s (%s)\n", ifname, attach_mode_name((int)info.xdp.ifindex));
+			printf("attached: %s (%s)\n", ifname, report_mode(ifname, (int)info.xdp.ifindex));
 			tc_pin_name(tc_name, sizeof(tc_name), TC_INGRESS_PREFIX, ifname);
 			printf("tc: %s %s\n", ifname,
 			       pin_exists(tc_name)                     ? "tcx" :
@@ -1720,8 +1784,8 @@ static int cmd_cidr(int argc, char **argv)
 
 	if (argc < 3)
 		usage();
-	fd_v4 = open_map("xdp_cidr_v4");
-	fd_v6 = open_map("xdp_cidr_v6");
+	fd_v4 = open_cidr("xdp_cidr_v4");
+	fd_v6 = open_cidr("xdp_cidr_v6");
 
 	if (!strcmp(argv[1], "add") && (argc == 4 || argc == 5)) {
 		if (parse_network(argv[3], &network))

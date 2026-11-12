@@ -1,5 +1,5 @@
 use super::maps::{
-    CidrRule, PRESET_ASN, PRESET_GEOBLOCK, PRESET_MALICIOUS, PRESET_MANUAL_BLOCK, PRESET_NONE,
+    CidrRule, CidrWriter, PRESET_ASN, PRESET_GEOBLOCK, PRESET_MALICIOUS, PRESET_MANUAL_BLOCK, PRESET_NONE,
     XdpError, XdpMaps,
 };
 use super::{SetKind, SetSync, SyncStatus, XdpLimitValues};
@@ -41,6 +41,8 @@ pub struct SyncReport {
     pub too_broad: usize,
     /// The trie ran out of room.
     pub not_loaded: usize,
+    /// The set was built in the idle tries and switched in whole.
+    pub replaced: bool,
 }
 
 /// Mirrors the sets `config.json` marks for XDP into the tries by comparing the live tries with what
@@ -311,7 +313,8 @@ impl XdpManager {
             reports.push(report);
         }
 
-        let mut actual = self.maps.cidr_entries()?;
+        let mut writer = self.maps.cidr_writer()?;
+        let mut actual = writer.entries()?;
         actual.sort_unstable_by_key(|(network, _)| *network);
         for (rule, list) in unreadable {
             let start = all.len();
@@ -333,6 +336,18 @@ impl XdpManager {
             report.shadowed = *shadowed;
         }
         let plan = plan_changes(&actual, &merged.desired);
+        let replace = writer.can_replace()
+            && worth_replacing(plan.write.len() + plan.remove.len(), merged.desired.len());
+        // Not the sync's to drop, so they move to the new tries with it.
+        let foreign: Vec<Entry> = if replace {
+            actual
+                .iter()
+                .filter(|(_, rule)| !rule.is_managed())
+                .copied()
+                .collect()
+        } else {
+            Vec::new()
+        };
         drop(actual);
         for (_, _, list) in &merged.desired {
             reports[*list as usize].loaded += 1;
@@ -346,7 +361,19 @@ impl XdpManager {
             too_broad: merged.too_broad.iter().sum(),
             ..SyncReport::default()
         };
-        self.apply(&merged.desired, plan, &mut report, &mut reports)?;
+        if replace {
+            self.replace(
+                &mut writer,
+                &merged.desired,
+                &foreign,
+                &plan,
+                &mut report,
+                &mut reports,
+            )?;
+        } else {
+            self.apply(&writer, &merged.desired, plan, &mut report, &mut reports)?;
+        }
+        drop(writer);
 
         reports.extend(idle);
         self.maps.record_sync(SyncStatus {
@@ -360,27 +387,79 @@ impl XdpManager {
     /// Writes come first, so that replacing a list never leaves a gap in it.
     fn apply(
         &self,
+        writer: &CidrWriter<'_>,
         desired: &[Sourced],
         plan: Plan,
         report: &mut SyncReport,
         sets: &mut [SetSync],
     ) -> Result<(), XdpError> {
-        let mut pending = self.write_until_full(desired, &plan.write, report, sets)?;
+        let mut pending = Self::write_until_full(writer, desired, &plan.write, report, sets)?;
         for network in plan.remove {
-            report.removed += usize::from(self.maps.remove_network(network)?);
+            report.removed += usize::from(writer.remove(network)?);
         }
-        pending = self.write_until_full(desired, pending, report, sets)?;
+        pending = Self::write_until_full(writer, desired, pending, report, sets)?;
+        Self::count_not_loaded(desired, pending, report, sets);
+        Ok(())
+    }
+
+    /// Packets keep to the old set until the new one is whole, and the prefixes that left it cost
+    /// no deletes.
+    fn replace(
+        &self,
+        writer: &mut CidrWriter<'_>,
+        desired: &[Sourced],
+        foreign: &[Entry],
+        plan: &Plan,
+        report: &mut SyncReport,
+        sets: &mut [SetSync],
+    ) -> Result<(), XdpError> {
+        writer.stage()?;
+        for (network, rule) in foreign {
+            writer.insert(*network, *rule)?;
+        }
+        let writes: Vec<u32> = desired
+            .iter()
+            .enumerate()
+            .filter(|(_, (network, _, _))| {
+                foreign
+                    .binary_search_by_key(network, |(held, _)| *held)
+                    .is_err()
+            })
+            .map(|(index, _)| u32::try_from(index).unwrap_or(u32::MAX))
+            .collect();
+        let mut rebuilt = SyncReport::default();
+        let mut rebuilt_sets = sets.to_vec();
+        let pending =
+            Self::write_until_full(writer, desired, &writes, &mut rebuilt, &mut rebuilt_sets)?;
+        Self::count_not_loaded(desired, pending, report, sets);
+        writer.switch()?;
+        // As after a sync in place, `written` names what is new, not all that the rebuild wrote.
+        let loaded_below = pending.first().copied().unwrap_or(u32::MAX);
+        for index in plan.write.iter().filter(|index| **index < loaded_below) {
+            report.written += 1;
+            sets[desired[*index as usize].2 as usize].written += 1;
+        }
+        report.removed = plan.remove.len();
+        report.replaced = true;
+        Ok(())
+    }
+
+    fn count_not_loaded(
+        desired: &[Sourced],
+        pending: &[u32],
+        report: &mut SyncReport,
+        sets: &mut [SetSync],
+    ) {
         report.not_loaded = pending.len();
         for index in pending {
             let list = desired[*index as usize].2 as usize;
             sets[list].not_loaded += 1;
             sets[list].loaded -= 1;
         }
-        Ok(())
     }
 
     fn write_until_full<'a>(
-        &self,
+        writer: &CidrWriter<'_>,
         desired: &[Sourced],
         writes: &'a [u32],
         report: &mut SyncReport,
@@ -388,7 +467,7 @@ impl XdpManager {
     ) -> Result<&'a [u32], XdpError> {
         for (at, index) in writes.iter().enumerate() {
             let (network, rule, list) = desired[*index as usize];
-            match self.maps.insert_network(network, rule) {
+            match writer.insert(network, rule) {
                 Ok(()) => {
                     report.written += 1;
                     sets[list as usize].written += 1;
@@ -615,6 +694,12 @@ fn merge_sorted(mut all: Vec<Sourced>, lists: usize) -> Merged {
     }
 }
 
+/// A rebuild writes every prefix and holds the set twice until the switch, so it is chosen only
+/// when the sync would rewrite most of the set anyway.
+fn worth_replacing(changes: usize, desired: usize) -> bool {
+    changes > 0 && changes.saturating_mul(2) >= desired
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Plan {
     /// Indices into the desired entries.
@@ -693,6 +778,15 @@ mod tests {
             .into_iter()
             .map(|(network, rule)| (network, rule, list))
             .collect()
+    }
+
+    #[test]
+    fn a_set_is_rebuilt_only_when_most_of_it_changes() {
+        assert!(worth_replacing(1, 1));
+        assert!(worth_replacing(500, 1000));
+        assert!(worth_replacing(3, 0));
+        assert!(!worth_replacing(499, 1000));
+        assert!(!worth_replacing(0, 0));
     }
 
     #[test]

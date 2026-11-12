@@ -55,6 +55,14 @@ ditchddos-xdp detach                       # stops filtering, keeps the maps and
 list or ban that catches those sources cuts off the host's own infrastructure. Pass `-B` on a host
 that shares a private segment with untrusted neighbours.
 
+### Attach mode
+
+`attach` and `status` name the mode the kernel chose for each interface. `native` runs in the driver,
+before a packet buffer exists, and is what the filter is built for. `generic` means the driver has no
+XDP support: the kernel runs the program after it has allocated the buffer, each packet costs several
+times more, and a flood is dropped too late to save the host. Both commands then print a warning,
+and the L7 log and the panel repeat it. `offload` runs on the NIC itself.
+
 ## Access for the L7 service
 
 Pins are created `0600` for root, and opening one needs read and write permission on it. When a
@@ -80,6 +88,15 @@ other source skip the lookup. `cidr add` and `cidr load` set the bits themselves
 trusts them only while L7 vouches for them, with a lease it renews every two seconds after rebuilding
 the bits from the trie. Without a running L7 every source is looked up in the trie, as before.
 `ditchddos-xdp status` shows `cidr hint in use` or `idle`.
+
+Each family has two tries, and the filter reads the one that `xdp_cidr_v4_active` or
+`xdp_cidr_v6_active` points at. L7 replaces a set by filling the idle trie and switching that cell,
+so packets see the old set or the new one, never half of either. `cidr add`, `del` and `load` find the
+trie in use themselves, and take a lock on the pin directory that the L7 sync also takes, so a
+`cidr load` waits for a running sync and the other way round.
+
+The per-source buckets are updated without a lock. When several CPUs handle one source at once, only
+one of them refills its bucket, and each can overdraw it by one packet at most.
 
 | Preset         | Drops                                                                      |
 | -------------- | -------------------------------------------------------------------------- |
@@ -163,7 +180,8 @@ Clients rarely send one, and the connection then times out instead of closing at
 
 Running `attach` again swaps the program in place without a gap; under systemd that is
 `systemctl reload`, while `restart` detaches first. The maps live in bpffs, so they are empty after a
-reboot. If a build changes a map definition, `attach` refuses the old pins: remove
+reboot. A filter from before the trie pairs is upgraded the same way: `attach` adds the new maps and
+keeps the loaded prefixes. If a build changes a map definition, `attach` refuses the old pins: remove
 `/sys/fs/bpf/ditchddos`, attach again and restart the L7 backend, which holds descriptors to the old
 maps and reports `enforced: false` until then.
 
@@ -177,6 +195,8 @@ drop counter in `xdp_stats`.
 | ---------------------------------- | ------------- | --------------- | ------------------- |
 | `xdp_banlist_v4`, `xdp_banlist_v6` | LRU hash      | source address  | `struct ban_entry`  |
 | `xdp_cidr_v4`, `xdp_cidr_v6`       | LPM trie      | prefix, address | `struct cidr_rule`  |
+| `xdp_cidr_v4_alt`, `xdp_cidr_v6_alt` | LPM trie    | prefix, address | `struct cidr_rule`  |
+| `xdp_cidr_v4_active`, `xdp_cidr_v6_active` | array of maps | `0`    | the trie in use     |
 | `xdp_presets_config`               | array         | preset id       | `0` or `1`          |
 | `xdp_stats`                        | per-CPU array | preset id       | packets             |
 | `xdp_limits`                       | array         | `0`             | `struct xdp_limits` |
@@ -194,6 +214,20 @@ The TC programs are pinned as `tc_in_IFACE` and `tc_eg_IFACE` next to `link_IFAC
 before the SYN proxy lack its maps: `attach` creates and seeds them, and L7 reports them missing
 until then.
 
+### Memory
+
+Since Linux 5.11 a map is charged to the memory cgroup of the process that created it, which is
+`ditchddos-xdp attach`, and that includes the prefixes L7 inserts later. Older kernels count it
+against that process's `memlock` limit instead. Measured on Linux 7.2, x86-64:
+
+- About 290 MB as soon as the object is loaded. The ban lists, the buckets and the port tables are
+  allocated in full, whether or not they hold anything.
+- About 130 bytes for each prefix in a trie, IPv4 or IPv6, since the tries allocate per entry. A
+  full IPv4 trie (8 388 608 prefixes) takes about 1.1 GB and a full IPv6 trie (2 097 152) about
+  270 MB.
+- While L7 replaces a set, the old and the new one are both held until the switch, so allow twice
+  the size of the loaded sets.
+
 ## L7 set sync
 
 The L7 backend mirrors the sets `config.json` lists under `xdp_geoblock_sets`,
@@ -202,7 +236,9 @@ whenever the configuration or a `.cidr` file changes. `xdp_asn_pass_sets` loads 
 entries, ahead of every drop list, to keep a network such as a payment provider reachable through a
 geoblock. It owns `set_id` values from `0x8000` and never touches other entries, so whatever is
 loaded here stays, and such an entry wins when both claim the same prefix. Sets of a disabled preset
-leave the map, and prefixes broader than `/8` or `/12` are refused. While L7 runs, its configuration
+leave the map, and prefixes broader than `/8` or `/12` are refused. A sync that changes at least half
+of the loaded prefixes builds the whole set in the idle tries, copies the entries it does not own, and
+switches; a smaller change is written in place. While L7 runs, its configuration
 decides the presets. Turning one off here while its sets are loaded only stops that preset: a longer
 prefix of it still hides a shorter prefix of another preset.
 

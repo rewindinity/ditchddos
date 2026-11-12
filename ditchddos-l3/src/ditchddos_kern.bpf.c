@@ -61,6 +61,7 @@ char LICENSE[] SEC("license") = "Dual MIT/GPL";
 #define TS_OPT_ECN 0x20
 #define TS_OPT_MASK 0x3f
 #define BUDGET_REFILL_NS 1000000ULL
+#define BUCKET_REFILL_NS 1000000LL
 
 #define PMTU_MIN_V4 552
 #define PMTU_MIN_V6 1280
@@ -158,23 +159,56 @@ struct {
 	__uint(pinning, LIBBPF_PIN_BY_NAME);
 } xdp_banlist_v6 SEC(".maps");
 
+#define CIDR_TRIE(key_type, entries)                    \
+	__uint(type, BPF_MAP_TYPE_LPM_TRIE);            \
+	__uint(max_entries, entries);                   \
+	__type(key, key_type);                          \
+	__type(value, struct cidr_rule);                \
+	__uint(map_flags, BPF_F_NO_PREALLOC)
+
+struct cidr_trie_v4 {
+	CIDR_TRIE(struct cidr_key_v4, CIDR_V4_MAX_ENTRIES);
+};
+
+struct cidr_trie_v6 {
+	CIDR_TRIE(struct cidr_key_v6, CIDR_V6_MAX_ENTRIES);
+};
+
+/*
+ * Two tries per family, so that a set can be built off to the side and swapped in whole. The filter
+ * reads the one its *_active map points at, and so must every writer.
+ */
+#define CIDR_TRIE_PINNED(name, key_type, entries)       \
+	struct {                                        \
+		CIDR_TRIE(key_type, entries);           \
+		__uint(pinning, LIBBPF_PIN_BY_NAME);    \
+	} name SEC(".maps")
+
+CIDR_TRIE_PINNED(xdp_cidr_v4, struct cidr_key_v4, CIDR_V4_MAX_ENTRIES);
+CIDR_TRIE_PINNED(xdp_cidr_v4_alt, struct cidr_key_v4, CIDR_V4_MAX_ENTRIES);
+CIDR_TRIE_PINNED(xdp_cidr_v6, struct cidr_key_v6, CIDR_V6_MAX_ENTRIES);
+CIDR_TRIE_PINNED(xdp_cidr_v6_alt, struct cidr_key_v6, CIDR_V6_MAX_ENTRIES);
+
+/* libbpf fills the slot only when it creates the map, so a reload keeps the trie in use. */
 struct {
-	__uint(type, BPF_MAP_TYPE_LPM_TRIE);
-	__uint(max_entries, CIDR_V4_MAX_ENTRIES);
-	__type(key, struct cidr_key_v4);
-	__type(value, struct cidr_rule);
-	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__uint(type, BPF_MAP_TYPE_ARRAY_OF_MAPS);
+	__uint(max_entries, 1);
+	__type(key, __u32);
 	__uint(pinning, LIBBPF_PIN_BY_NAME);
-} xdp_cidr_v4 SEC(".maps");
+	__array(values, struct cidr_trie_v4);
+} xdp_cidr_v4_active SEC(".maps") = {
+	.values = { (void *)&xdp_cidr_v4 },
+};
 
 struct {
-	__uint(type, BPF_MAP_TYPE_LPM_TRIE);
-	__uint(max_entries, CIDR_V6_MAX_ENTRIES);
-	__type(key, struct cidr_key_v6);
-	__type(value, struct cidr_rule);
-	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__uint(type, BPF_MAP_TYPE_ARRAY_OF_MAPS);
+	__uint(max_entries, 1);
+	__type(key, __u32);
 	__uint(pinning, LIBBPF_PIN_BY_NAME);
-} xdp_cidr_v6 SEC(".maps");
+	__array(values, struct cidr_trie_v6);
+} xdp_cidr_v6_active SEC(".maps") = {
+	.values = { (void *)&xdp_cidr_v6 },
+};
 
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
@@ -347,6 +381,14 @@ static __always_inline int preset_on(__u32 id)
 	return enabled && *enabled;
 }
 
+static __always_inline struct cidr_rule *cidr_lookup(void *active, const void *key)
+{
+	__u32 zero = 0;
+	void *trie = bpf_map_lookup_elem(active, &zero);
+
+	return trie ? bpf_map_lookup_elem(trie, key) : NULL;
+}
+
 static __always_inline int cidr_verdict(const struct cidr_rule *rule)
 {
 	if (!rule)
@@ -401,29 +443,45 @@ static __always_inline __u64 refill(__u64 elapsed_ns, __u64 per_second)
 	return seconds * per_second + rest * per_second / NSEC_PER_SEC;
 }
 
+/*
+ * Lock-free, since an LRU map cannot hold a bpf_spin_lock. Only the CPU that wins last_refill_ns
+ * adds tokens, and a clock that another CPU moved past `now` counts as no time at all: read as
+ * unsigned, it would look like a minute and hand the source a full burst. CPUs racing past the last
+ * token overdraw it by at most one cost each, which the next refill pays back.
+ */
 static __always_inline int over_limit(void *map, const struct bucket_key *key, __u64 per_second,
 				      __u64 burst, __u64 cost, __u64 now)
 {
 	struct bucket *bucket = bpf_map_lookup_elem(map, key);
-	__u64 added;
+	__s64 tokens, elapsed, limit = (__s64)burst, price = (__s64)cost;
+	__u64 last;
 
 	if (!bucket) {
-		struct bucket fresh = { .tokens = burst > cost ? burst - cost : 0,
+		struct bucket fresh = { .tokens = limit > price ? limit - price : 0,
 					.last_refill_ns = now };
 
 		bpf_map_update_elem(map, key, &fresh, BPF_ANY);
 		return 0;
 	}
 
-	added = refill(now - bucket->last_refill_ns, per_second);
-	if (added) {
-		bucket->tokens = bucket->tokens + added > burst ? burst : bucket->tokens + added;
-		bucket->last_refill_ns = now;
+	last = *(volatile __u64 *)&bucket->last_refill_ns;
+	elapsed = (__s64)(now - last);
+	tokens = *(volatile __s64 *)&bucket->tokens;
+	if (elapsed > 0 && (elapsed >= BUCKET_REFILL_NS || tokens < price)) {
+		__s64 added = (__s64)refill((__u64)elapsed, per_second);
+
+		if (added &&
+		    __sync_val_compare_and_swap(&bucket->last_refill_ns, last, now) == last) {
+			if (tokens > limit)
+				added = limit - tokens;
+			else if (added > limit - tokens)
+				added = limit - tokens;
+			tokens = __sync_fetch_and_add(&bucket->tokens, added) + added;
+		}
 	}
-	if (bucket->tokens < cost)
+	if (tokens < price)
 		return 1;
-	bucket->tokens -= cost;
-	return 0;
+	return __sync_fetch_and_add(&bucket->tokens, -price) < price;
 }
 
 static __always_inline int over_packet_limit(void *map, const struct bucket_key *key, __u64 pps,
@@ -982,7 +1040,8 @@ static __always_inline int budget_take(const struct xdp_synproxy_config *config,
 		return 1;
 
 	last = *(volatile __u64 *)&budget->last_refill_ns;
-	if (now - last >= BUDGET_REFILL_NS &&
+	/* Signed: behind a clock that another CPU just advanced, no time has passed. */
+	if ((__s64)(now - last) >= (__s64)BUDGET_REFILL_NS &&
 	    __sync_val_compare_and_swap(&budget->last_refill_ns, last, now) == last) {
 		__s64 added = (__s64)refill(now - last, config->synack_max_pps * MILLI_TOKENS);
 
@@ -1434,7 +1493,7 @@ static __noinline int filter_v4(struct xdp_md *ctx, struct iphdr *ip, void *data
 
 	key.addr = ip->saddr;
 	if (!cidr_v4_unlisted(key.addr)) {
-		verdict = cidr_verdict(bpf_map_lookup_elem(&xdp_cidr_v4, &key));
+		verdict = cidr_verdict(cidr_lookup(&xdp_cidr_v4_active, &key));
 		if (verdict != NO_VERDICT)
 			return verdict;
 	}
@@ -1554,7 +1613,7 @@ static __noinline int filter_v6(struct xdp_md *ctx, struct ipv6hdr *ip, void *da
 	}
 
 	__builtin_memcpy(key.addr, &ip->saddr, sizeof(key.addr));
-	verdict = cidr_verdict(bpf_map_lookup_elem(&xdp_cidr_v6, &key));
+	verdict = cidr_verdict(cidr_lookup(&xdp_cidr_v6_active, &key));
 	if (verdict != NO_VERDICT)
 		return verdict;
 	if (banned(bpf_map_lookup_elem(&xdp_banlist_v6, key.addr)))

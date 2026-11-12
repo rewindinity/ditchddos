@@ -92,7 +92,8 @@ scenario_standalone() {
 	check "traffic flows before attaching" reachable
 	check "the verifier accepts the object in native mode" \
 		output_has 'v0: attached (native)' xdp attach -B -o "$OBJECT" v0
-	for map in xdp_banlist_v4 xdp_banlist_v6 xdp_cidr_v4 xdp_cidr_v6 xdp_presets_config xdp_stats \
+	for map in xdp_banlist_v4 xdp_banlist_v6 xdp_cidr_v4 xdp_cidr_v6 xdp_cidr_v4_alt xdp_cidr_v6_alt \
+		xdp_cidr_v4_active xdp_cidr_v6_active xdp_presets_config xdp_stats \
 		xdp_limits xdp_amp_ports xdp_synproxy_config xdp_synproxy_keys xdp_synproxy_ports \
 		xdp_synproxy_stats xdp_syn_validated xdp_quic_config xdp_quic_keys; do
 		check "$map is pinned" test -e "$PINS/$map"
@@ -125,6 +126,9 @@ scenario_standalone() {
 	check "detaching stops filtering" eventually reachable
 	check "maps stay pinned after detaching" output_has '10.99.0.2' xdp bans
 	check "status reports nothing is attached" output_has 'attached: none' xdp status
+	check "an interface without native XDP is reported as generic, with a warning" \
+		output_has 'warning: lo runs the filter in generic mode' xdp attach -B -o "$OBJECT" lo
+	xdp detach lo
 	xdp attach -B -o "$OBJECT" v0 >/dev/null
 	check "re-attaching enforces the kept bans" unreachable
 	xdp unban 10.99.0.2
@@ -437,6 +441,10 @@ scenario_set_sync() {
 	config_list xdp_geoblock_sets '"XX"'
 	push_config
 	check "selecting a set blocks in real time" eventually unreachable
+	check "the set was switched in whole" output_has 'replaced: true' cat /tmp/l7/log
+	check "a reload keeps the trie that L7 switched to" \
+		output_has 'v0: reloaded (native)' xdp attach -B -o "$OBJECT" v0
+	check "and its set still blocks" unreachable
 
 	push_set geoip YY.cidr 10.99.0.0/24
 	config_list xdp_geoblock_sets '"XX","YY"'
