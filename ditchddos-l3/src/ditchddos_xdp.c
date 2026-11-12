@@ -137,6 +137,7 @@ static const struct stat_name synproxy_stat_names[] = {
 	{ "cookie_bad", SYNPROXY_STAT_COOKIE_BAD },
 	{ "validated_pass", SYNPROXY_STAT_VALIDATED_PASS },
 	{ "assign_failed", SYNPROXY_STAT_ASSIGN_FAILED },
+	{ "shape_drop", SYNPROXY_STAT_SHAPE_DROP },
 };
 
 /* Defaults mirror SynProxyConfig::default() and XdpQuicConfig::default() in ditchddos-l7. */

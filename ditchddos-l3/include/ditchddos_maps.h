@@ -169,6 +169,8 @@ struct bucket {
 #define SYNPROXY_STAT_COOKIE_BAD 5
 #define SYNPROXY_STAT_VALIDATED_PASS 6
 #define SYNPROXY_STAT_ASSIGN_FAILED 7
+/* SYNs the proxy cannot rebuild (IP options, IPv6 extension headers, fragments), dropped. */
+#define SYNPROXY_STAT_SHAPE_DROP 8
 #define SYNPROXY_STAT_SLOTS 16
 
 /* Two cookie periods plus slack: TC keeps completing handshakes this long after turning off. */

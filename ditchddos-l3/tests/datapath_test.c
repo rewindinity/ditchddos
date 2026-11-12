@@ -1870,6 +1870,104 @@ static void test_a_syn_flood_is_answered_without_touching_a_bucket(void)
 	reset_synproxy();
 }
 
+static void *answer_thread(void *arg)
+{
+	struct flood *flood = arg;
+	LIBBPF_OPTS(bpf_test_run_opts, opts, .data_in = flood->frame.bytes,
+		    .data_size_in = flood->frame.size, .repeat = 1);
+
+	/* One run per call: a repeated run would see the SYN-ACK the first one wrote. */
+	for (__u32 i = 0; i < flood->repeat; i++)
+		if (bpf_prog_test_run_opts(program, &opts))
+			abort();
+	return NULL;
+}
+
+static void test_the_budget_keeps_its_rate_when_cpus_race(void)
+{
+	enum { THREADS = 4, PPS = 1000, BURST = 50 };
+	struct flood flood = { .repeat = 20000 };
+	struct syn_spec spec = linux_syn(v4("198.18.73.1"));
+	pthread_t threads[THREADS];
+	__u64 sent, started, allowed;
+
+	reset_synproxy();
+	synproxy.synack_max_pps = PPS;
+	synproxy.synack_burst = BURST;
+	push_synproxy();
+	build_segment(&flood.frame, &spec);
+
+	sent = synproxy_total(SYNPROXY_STAT_SYNACK_SENT);
+	started = monotonic_ns();
+	for (int i = 0; i < THREADS; i++)
+		if (pthread_create(&threads[i], NULL, answer_thread, &flood))
+			abort();
+	for (int i = 0; i < THREADS; i++)
+		pthread_join(threads[i], NULL);
+	allowed = BURST + (monotonic_ns() - started) * PPS / 1000000000ULL + THREADS;
+	sent = synproxy_total(SYNPROXY_STAT_SYNACK_SENT) - sent;
+
+	CHECK(sent >= BURST);
+	CHECK(sent <= allowed);
+	if (sent > allowed)
+		fprintf(stderr, "sent %llu of at most %llu\n", (unsigned long long)sent,
+			(unsigned long long)allowed);
+	reset_synproxy();
+}
+
+static int syn_v4_with_options(__u32 source, __u16 dport)
+{
+	struct iphdr ip = { .version = 4, .ihl = 6, .ttl = 64, .protocol = IPPROTO_TCP };
+	__u8 options[4] = { 1, 1, 1, 0 }, l4[64];
+	__u32 size = l4_tcp(l4, dport, TCP_SYN, NULL, 0);
+	struct frame f;
+
+	ip.tot_len = htons((__u16)(sizeof(ip) + sizeof(options) + size));
+	ip.saddr = source;
+	ip.daddr = v4("198.51.100.1");
+	ip.frag_off = htons(NO_FRAGMENT);
+	frame_ether(&f, ETH_P_IP);
+	frame_put(&f, &ip, sizeof(ip));
+	frame_put(&f, options, sizeof(options));
+	frame_put(&f, l4, size);
+	return run(f.bytes, f.size);
+}
+
+static void test_syns_the_proxy_cannot_rebuild_drop_while_it_answers(void)
+{
+	__u32 src = v4("198.18.72.1");
+	struct in6_addr src6 = v6("2001:db8:72::1");
+	__u8 hop[8] = { 6, 0 }, l4[64], chain[64];
+	__u32 size = l4_tcp(l4, SYN_PORT, TCP_SYN, NULL, 0);
+	__u64 shape = synproxy_total(SYNPROXY_STAT_SHAPE_DROP);
+	__u64 dropped = stat_total(PRESET_SYNPROXY);
+
+	reset_synproxy();
+	CHECK(syn_v4_with_options(src, SYN_PORT) == XDP_DROP_RESULT);
+	CHECK(syn_v4_with_options(src, SERVICE_PORT) == XDP_PASS_RESULT);
+	CHECK(send_v4(src, IPPROTO_TCP, l4, size, IP_MF) == XDP_DROP_RESULT);
+	CHECK(chain_v6(src6, NEXT_HOPOPTS, hop, sizeof(hop), l4, size) == XDP_DROP_RESULT);
+	CHECK(synproxy_total(SYNPROXY_STAT_SHAPE_DROP) == shape + 3);
+	CHECK(stat_total(PRESET_SYNPROXY) == dropped + 3);
+
+	/* Too long to walk: without l4_anomaly nothing else would look at it. */
+	memset(chain, 0, sizeof(chain));
+	for (int i = 0; i < 6; i++)
+		chain[i * 8] = NEXT_DSTOPTS;
+	chain[5 * 8] = IPPROTO_TCP;
+	set_preset(PRESET_L4_ANOMALY, 0);
+	CHECK(chain_v6(src6, NEXT_DSTOPTS, chain, 48, l4, size) == XDP_DROP_RESULT);
+	CHECK(synproxy_total(SYNPROXY_STAT_SHAPE_DROP) == shape + 4);
+
+	synproxy.active = 0;
+	push_synproxy();
+	CHECK(chain_v6(src6, NEXT_DSTOPTS, chain, 48, l4, size) == XDP_PASS_RESULT);
+	set_preset(PRESET_L4_ANOMALY, 1);
+	CHECK(syn_v4_with_options(src, SYN_PORT) == XDP_PASS_RESULT);
+	CHECK(chain_v6(src6, NEXT_HOPOPTS, hop, sizeof(hop), l4, size) == XDP_PASS_RESULT);
+	reset_synproxy();
+}
+
 static void test_the_budget_caps_replies_to_unproven_sources(void)
 {
 	struct syn_spec spec = linux_syn(v4("192.0.2.86"));
@@ -2381,6 +2479,8 @@ int main(int argc, char **argv)
 	test_the_proxy_answers_trusted_sources();
 	test_a_syn_flood_is_answered_without_touching_a_bucket();
 	test_the_budget_caps_replies_to_unproven_sources();
+	test_the_budget_keeps_its_rate_when_cpus_race();
+	test_syns_the_proxy_cannot_rebuild_drop_while_it_answers();
 	test_only_valid_cookies_complete_a_handshake();
 	test_the_egress_budget_meters_the_kernels_syn_acks();
 	test_quic_tags_match_the_shared_vector();

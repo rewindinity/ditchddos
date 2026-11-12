@@ -33,7 +33,8 @@ pub mod maps_stat {
         SYNPROXY_STAT_ASSIGN_FAILED as ASSIGN_FAILED, SYNPROXY_STAT_BUDGET_DROP as BUDGET_DROP,
         SYNPROXY_STAT_COOKIE_BAD as COOKIE_BAD, SYNPROXY_STAT_COOKIE_OK as COOKIE_OK,
         SYNPROXY_STAT_EGRESS_DROP as EGRESS_DROP, SYNPROXY_STAT_SYN as SYN,
-        SYNPROXY_STAT_SYNACK_SENT as SYNACK_SENT, SYNPROXY_STAT_VALIDATED_PASS as VALIDATED_PASS,
+        SYNPROXY_STAT_SHAPE_DROP as SHAPE_DROP, SYNPROXY_STAT_SYNACK_SENT as SYNACK_SENT,
+        SYNPROXY_STAT_VALIDATED_PASS as VALIDATED_PASS,
     };
 }
 
@@ -209,6 +210,10 @@ pub struct SynProxyStatus {
     pub cookies_bad: u64,
     pub validated_passes: u64,
     pub assign_failures: u64,
+    /// SYNs to protected ports the proxy cannot rebuild (IP options, IPv6 extension headers,
+    /// fragments) and IPv6 chains that hide the transport header, dropped while it is active.
+    #[serde(default)]
+    pub shape_drops: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

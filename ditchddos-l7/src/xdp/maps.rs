@@ -146,6 +146,7 @@ pub const SYNPROXY_STAT_COOKIE_OK: usize = 4;
 pub const SYNPROXY_STAT_COOKIE_BAD: usize = 5;
 pub const SYNPROXY_STAT_VALIDATED_PASS: usize = 6;
 pub const SYNPROXY_STAT_ASSIGN_FAILED: usize = 7;
+pub const SYNPROXY_STAT_SHAPE_DROP: usize = 8;
 
 /// `struct xdp_synproxy_config` without its spare fields.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1736,6 +1737,7 @@ impl XdpMaps {
             cookies_bad: counters[SYNPROXY_STAT_COOKIE_BAD],
             validated_passes: counters[SYNPROXY_STAT_VALIDATED_PASS],
             assign_failures: counters[SYNPROXY_STAT_ASSIGN_FAILED],
+            shape_drops: counters[SYNPROXY_STAT_SHAPE_DROP],
         })
     }
 
@@ -1935,7 +1937,7 @@ mod tests {
             .filter_map(|define| define.split_once(char::is_whitespace))
             .find(|(candidate, _)| *candidate == name)
             .and_then(|(_, value)| {
-                let value = value.trim();
+                let value = value.split_whitespace().next()?;
                 match value.strip_prefix("0x") {
                     Some(hex) => u32::from_str_radix(hex, 16).ok(),
                     None => value.parse().ok(),
@@ -1980,6 +1982,20 @@ mod tests {
         assert_eq!(c_define("PRESET_SLOTS"), PRESET_SLOTS);
         assert_eq!(c_define("CIDR_SET_MANAGED"), u32::from(CIDR_SET_MANAGED));
         assert_eq!(c_define("CIDR_SET_LOCAL"), u32::from(CIDR_SET_LOCAL));
+        for (name, cell) in [
+            ("SYNPROXY_STAT_SYN", SYNPROXY_STAT_SYN),
+            ("SYNPROXY_STAT_SYNACK_SENT", SYNPROXY_STAT_SYNACK_SENT),
+            ("SYNPROXY_STAT_BUDGET_DROP", SYNPROXY_STAT_BUDGET_DROP),
+            ("SYNPROXY_STAT_EGRESS_DROP", SYNPROXY_STAT_EGRESS_DROP),
+            ("SYNPROXY_STAT_COOKIE_OK", SYNPROXY_STAT_COOKIE_OK),
+            ("SYNPROXY_STAT_COOKIE_BAD", SYNPROXY_STAT_COOKIE_BAD),
+            ("SYNPROXY_STAT_VALIDATED_PASS", SYNPROXY_STAT_VALIDATED_PASS),
+            ("SYNPROXY_STAT_ASSIGN_FAILED", SYNPROXY_STAT_ASSIGN_FAILED),
+            ("SYNPROXY_STAT_SHAPE_DROP", SYNPROXY_STAT_SHAPE_DROP),
+            ("SYNPROXY_STAT_SLOTS", SYNPROXY_STAT_SLOTS),
+        ] {
+            assert_eq!(c_define(name) as usize, cell, "{name}");
+        }
         assert_eq!(c_define("STAT_WHITELISTED"), STAT_WHITELISTED);
         assert_eq!(c_define("STAT_MALFORMED"), STAT_MALFORMED);
         assert_eq!(c_define("STAT_NON_IP"), STAT_NON_IP);

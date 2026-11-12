@@ -109,7 +109,9 @@ trie in use themselves, and take a lock on the pin directory that the L7 sync al
 `cidr load` waits for a running sync and the other way round.
 
 The per-source buckets are updated without a lock. When several CPUs handle one source at once, only
-one of them refills its bucket, and each can overdraw it by one packet at most.
+one of them refills its bucket, and each can overdraw it by one packet at most. A clock that another
+CPU moved past the packet's own counts as no time at all, and a source's first packet never replaces
+a bucket that another CPU created in the meantime, so neither hands out a second burst.
 
 | Preset         | Drops                                                                      |
 | -------------- | -------------------------------------------------------------------------- |
@@ -146,6 +148,12 @@ handshake complete in the TC ingress program through `bpf_sk_assign_tcp_reqsk`, 
 `accept()` works as usual. A source that completed a handshake is validated for an hour and reaches
 the kernel directly from then on. Bans and the `syn_pps` bucket still run first. A `pass` source
 skips the proxy, a `trust` source does not.
+
+While the proxy answers, a bare SYN to a protected port that it cannot rebuild is dropped: one with
+IPv4 options, behind IPv6 extension headers, or in a fragment. So is an IPv6 packet whose extension
+chain is too long to find its transport header, even with `l4_anomaly` off. Real clients send none
+of these, and TC ingress would refuse to complete such a handshake anyway. They count as
+`drop_synproxy` and as `synproxy shape_drop`, whether or not the source is validated.
 
 ```sh
 ditchddos-xdp synproxy status

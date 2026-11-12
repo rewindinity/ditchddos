@@ -69,6 +69,13 @@ char LICENSE[] SEC("license") = "Dual MIT/GPL";
 
 #define V6_MAX_EXTHDR 4
 #define V6_MAX_CHAIN 512
+/* Above the largest offset of a transport header: VLAN tags, the IPv6 header and its chain. */
+#define L4_OFFSET_MASK 1023
+
+/* How synproxy_syn sees a packet. */
+#define SYN_V4 0x1
+#define SYN_UNANSWERABLE 0x2 /* a SYN behind IP options, extension headers or in a fragment */
+#define SYN_NO_TRANSPORT 0x4 /* an IPv6 chain that hides the transport header */
 
 #define IPPROTO_ROUTING_ 43
 #define IPPROTO_FRAGMENT_ 44
@@ -101,6 +108,7 @@ struct parsed {
 	__u8 l3_offset;
 	__u16 l4_offset;
 	__u8 trusted;
+	__u8 no_transport;
 };
 
 struct tcp_options {
@@ -473,8 +481,12 @@ static __always_inline int over_limit(void *map, const struct bucket_key *key, _
 		struct bucket fresh = { .tokens = limit > price ? limit - price : 0,
 					.last_refill_ns = now };
 
-		bpf_map_update_elem(map, key, &fresh, BPF_ANY);
-		return 0;
+		/* Overwriting a bucket another CPU created since the lookup would refill its burst. */
+		if (!bpf_map_update_elem(map, key, &fresh, BPF_NOEXIST))
+			return 0;
+		bucket = bpf_map_lookup_elem(map, key);
+		if (!bucket)
+			return 0;
 	}
 
 	last = *(volatile __u64 *)&bucket->last_refill_ns;
@@ -1330,12 +1342,38 @@ static __always_inline int synproxy_answer(struct xdp_md *ctx, struct parsed *p,
 }
 
 /*
+ * Real clients never send these, and the kernel's SYN queue would take them while the proxy shields
+ * it from every other SYN. TC ingress refuses to complete such a handshake anyway.
+ */
+static __always_inline int synproxy_refuse(struct xdp_md *ctx, __u32 l4_offset, __u32 shape)
+{
+	void *data = (void *)(long)ctx->data;
+	void *data_end = (void *)(long)ctx->data_end;
+	struct tcphdr *th = data + (l4_offset & L4_OFFSET_MASK);
+	struct xdp_synproxy_config *config;
+	__u32 zero = 0;
+
+	if (!(shape & SYN_NO_TRANSPORT)) {
+		if ((void *)(th + 1) > data_end || !port_listed(&xdp_synproxy_ports, th->dest))
+			return NO_VERDICT;
+		synproxy_count(SYNPROXY_STAT_SYN);
+	}
+	config = bpf_map_lookup_elem(&xdp_synproxy_config, &zero);
+	if (!config || !config->active || !config->handshake_ready)
+		return NO_VERDICT;
+	synproxy_count(SYNPROXY_STAT_SHAPE_DROP);
+	count(PRESET_SYNPROXY);
+	return XDP_DROP;
+}
+
+/*
  * Runs after bans and before every per-source bucket: a spoofed flood is answered without state, so
  * it must not fill the LRU maps that hold the budgets of real clients. A global function is
  * verified once on its own, where a static one would be verified again for every state its callers
  * reach it in, so it takes no packet pointers and reads the headers again.
  */
-__noinline int synproxy_syn(struct xdp_md *ctx, __u32 l3_offset, __u32 is_v4, __u64 now)
+__noinline int synproxy_syn(struct xdp_md *ctx, __u32 l3_offset, __u32 l4_offset, __u32 shape,
+			    __u64 now)
 {
 	void *data = (void *)(long)ctx->data;
 	void *data_end = (void *)(long)ctx->data_end;
@@ -1343,10 +1381,12 @@ __noinline int synproxy_syn(struct xdp_md *ctx, __u32 l3_offset, __u32 is_v4, __
 	struct xdp_limits *limits;
 	struct parsed p = {};
 	struct tcphdr *th;
-	__u32 zero = 0;
+	__u32 zero = 0, is_v4 = shape & SYN_V4;
 
 	if (!ctx)
 		return NO_VERDICT;
+	if (shape & (SYN_UNANSWERABLE | SYN_NO_TRANSPORT))
+		return synproxy_refuse(ctx, l4_offset, shape);
 	p.l3_offset = l3_offset & 31;
 	p.l3 = data + p.l3_offset;
 	if (is_v4) {
@@ -1440,8 +1480,18 @@ static __always_inline int filter_transport(struct xdp_md *ctx, struct parsed *p
 
 	now = bpf_ktime_get_ns();
 	/* Only a SYN the proxy leaves alone, such as one from a validated source, is metered. */
-	if (p->bare_syn && p->proto == IPPROTO_TCP && p->fragment == FRAGMENT_NONE) {
-		int verdict = synproxy_syn(ctx, p->l3_offset, is_v4, now);
+	if (p->bare_syn && p->proto == IPPROTO_TCP && p->fragment != FRAGMENT_LATER) {
+		__u32 shape = is_v4 ? SYN_V4 : 0;
+		int verdict;
+
+		if (fragmented || p->l4_offset - p->l3_offset != (is_v4 ? sizeof(struct iphdr) :
+										sizeof(struct ipv6hdr)))
+			shape |= SYN_UNANSWERABLE;
+		verdict = synproxy_syn(ctx, p->l3_offset, p->l4_offset, shape, now);
+		if (verdict != NO_VERDICT)
+			return verdict;
+	} else if (p->no_transport) {
+		int verdict = synproxy_syn(ctx, p->l3_offset, 0, SYN_NO_TRANSPORT, now);
 
 		if (verdict != NO_VERDICT)
 			return verdict;
@@ -1597,8 +1647,10 @@ static __always_inline void walk_v6_chain(struct ipv6hdr *ip, void *data_end, __
 	}
 
 	offset &= V6_MAX_CHAIN - 1;
-	if (v6_is_extension(next))
+	if (v6_is_extension(next)) {
 		p->chain_anomaly = 1;
+		p->no_transport = 1;
+	}
 
 	p->l4 = (__u8 *)(ip + 1) + offset;
 	p->l4_offset = p->l3_offset + sizeof(*ip) + offset;
