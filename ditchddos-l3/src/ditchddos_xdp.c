@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
+#include <ifaddrs.h>
 #include <limits.h>
 #include <linux/if_link.h>
 #include <net/if.h>
@@ -166,10 +167,22 @@ struct network {
 	__u8 addr[16];
 };
 
-/* Only local infrastructure can use these sources, so a list or ban must never cut it off. */
-static const char *const local_networks[] = {
+/* Earlier versions passed these by without any check. Attach removes them, see seed_local_networks. */
+static const char *const legacy_local_networks[] = {
 	"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "127.0.0.0/8",
 	"169.254.0.0/16", "0.0.0.0/8", "::1/128", "fe80::/10", "fc00::/7",
+};
+
+static const char *const local_networks[] = { "127.0.0.0/8", "169.254.0.0/16", "::1/128",
+					       "fe80::/10" };
+
+/*
+ * An interface prefix inside these is this host's own infrastructure. A public prefix is not trusted,
+ * because a hosting subnet holds other tenants, and none of these is trusted where no interface
+ * uses it, because upstreams that do not filter bogons let them be spoofed from anywhere.
+ */
+static const char *const private_networks[] = {
+	"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "fc00::/7",
 };
 
 static const char *pin_dir = DITCHDDOS_PIN_DIR;
@@ -199,9 +212,9 @@ static void usage(void)
 	      "  unban IP\n"
 	      "  bans\n"
 	      "  flush ditchddos|ratelimit|manual\n"
-	      "  cidr add pass|geoblock|malicious|asn|manual PREFIX [SET_ID]\n"
+	      "  cidr add pass|trust|geoblock|malicious|asn|manual PREFIX [SET_ID]\n"
 	      "  cidr del PREFIX\n"
-	      "  cidr load pass|geoblock|malicious|asn|manual SET_ID FILE\n"
+	      "  cidr load pass|trust|geoblock|malicious|asn|manual SET_ID FILE\n"
 	      "  synproxy on|off|auto|status\n"
 	      "  synproxy budget PPS [BURST]   (0 = unlimited)\n"
 	      "  synproxy port add|del PORT\n"
@@ -209,7 +222,7 @@ static void usage(void)
 	      "  quic ports PORT...\n"
 	      "  quic initial PPS [BURST]\n"
 	      "  quic unknown PPS [BURST]      (0 drops versions other than 1 and 2)\n"
-	      "  -B: do not whitelist local address space, for untrusted private segments\n"
+	      "  -B: do not trust local address space, for untrusted private segments\n"
 	      "  -L: attach the TC programs through clsact even where tcx exists\n"
 	      "  -g: group that may open the pins (default: " SERVICE_GROUP " if it exists)\n",
 	      stderr);
@@ -276,12 +289,21 @@ static __u64 monotonic_ns(void)
 	return (__u64)now.tv_sec * NSEC_PER_SEC + (__u64)now.tv_nsec;
 }
 
+static void mask_addr(__u8 *addr, __u32 prefixlen)
+{
+	__u32 whole = prefixlen / 8, bits = prefixlen % 8;
+
+	if (bits)
+		addr[whole++] &= (__u8)(0xff << (8 - bits));
+	memset(addr + whole, 0, 16 - whole);
+}
+
 static int parse_network(const char *text, struct network *out)
 {
 	char address[INET6_ADDRSTRLEN + 8];
 	const char *slash = strchr(text, '/');
 	size_t length = slash ? (size_t)(slash - text) : strlen(text);
-	unsigned int max_prefix, whole, bits;
+	unsigned int max_prefix;
 	unsigned long prefix;
 	char *end;
 
@@ -309,13 +331,19 @@ static int parse_network(const char *text, struct network *out)
 			return -1;
 	}
 	out->prefixlen = (__u32)prefix;
-
-	whole = out->prefixlen / 8;
-	bits = out->prefixlen % 8;
-	if (bits)
-		out->addr[whole++] &= (__u8)(0xff << (8 - bits));
-	memset(out->addr + whole, 0, sizeof(out->addr) - whole);
+	mask_addr(out->addr, out->prefixlen);
 	return 0;
+}
+
+static int network_contains(const struct network *outer, const struct network *inner)
+{
+	__u8 masked[16];
+
+	if (outer->family != inner->family || inner->prefixlen < outer->prefixlen)
+		return 0;
+	memcpy(masked, inner->addr, sizeof(masked));
+	mask_addr(masked, outer->prefixlen);
+	return !memcmp(masked, outer->addr, sizeof(masked));
 }
 
 static void parse_address(const char *text, struct network *out)
@@ -420,7 +448,7 @@ static void cidr_hint_mark(const struct network *network)
 }
 
 static int cidr_update(int fd_v4, int fd_v6, const struct network *network,
-		       const struct cidr_rule *rule)
+		       const struct cidr_rule *rule, __u64 flags)
 {
 	if (network->family == AF_INET) {
 		struct cidr_key_v4 key = { .prefixlen = network->prefixlen };
@@ -431,14 +459,14 @@ static int cidr_update(int fd_v4, int fd_v6, const struct network *network,
 			return bpf_map_delete_elem(fd_v4, &key);
 		/* Again after the insert: a rebuild by L7 may have cleared the bits in between. */
 		cidr_hint_mark(network);
-		result = bpf_map_update_elem(fd_v4, &key, rule, BPF_ANY);
+		result = bpf_map_update_elem(fd_v4, &key, rule, flags);
 		cidr_hint_mark(network);
 		return result;
 	} else {
 		struct cidr_key_v6 key = { .prefixlen = network->prefixlen };
 
 		memcpy(key.addr, network->addr, sizeof(key.addr));
-		return rule ? bpf_map_update_elem(fd_v6, &key, rule, BPF_ANY) :
+		return rule ? bpf_map_update_elem(fd_v6, &key, rule, flags) :
 			      bpf_map_delete_elem(fd_v6, &key);
 	}
 }
@@ -500,18 +528,204 @@ static int open_cidr(const char *name)
 	return alt;
 }
 
-static void seed_local_networks(void)
+static void format_network(const struct network *network, char *text, size_t size)
 {
-	const struct cidr_rule rule = { .action = CIDR_ACTION_PASS };
-	int fd_v4 = open_cidr("xdp_cidr_v4"), fd_v6 = open_cidr("xdp_cidr_v6");
+	format_address(network->family, network->addr, text, size);
+	snprintf(text + strlen(text), size - strlen(text), "/%u", network->prefixlen);
+}
+
+/* The longest entry no longer than the network that covers it: the network's own entry if it has one. */
+static int cidr_covering(int fd_v4, int fd_v6, const struct network *network,
+			 struct cidr_rule *rule)
+{
+	if (network->family == AF_INET) {
+		struct cidr_key_v4 key = { .prefixlen = network->prefixlen };
+
+		memcpy(&key.addr, network->addr, sizeof(key.addr));
+		return bpf_map_lookup_elem(fd_v4, &key, rule);
+	} else {
+		struct cidr_key_v6 key = { .prefixlen = network->prefixlen };
+
+		memcpy(key.addr, network->addr, sizeof(key.addr));
+		return bpf_map_lookup_elem(fd_v6, &key, rule);
+	}
+}
+
+static int remove_if_rule(int fd_v4, int fd_v6, const struct network *network,
+			  const struct cidr_rule *expected)
+{
+	struct cidr_rule rule;
+	char text[INET6_ADDRSTRLEN + 4];
+
+	if (cidr_covering(fd_v4, fd_v6, network, &rule) || memcmp(&rule, expected, sizeof(rule)))
+		return 0;
+	if (!cidr_update(fd_v4, fd_v6, network, NULL, BPF_ANY))
+		return 1;
+	if (errno == ENOENT)
+		return 0;
+	format_network(network, text, sizeof(text));
+	fail("removing %s: %s", text, strerror(errno));
+	return 0;
+}
+
+static void parse_builtin(const char *text, struct network *out)
+{
+	if (parse_network(text, out))
+		fail("bad built-in prefix %s", text);
+}
+
+static int same_network(const struct network *a, const struct network *b)
+{
+	return a->family == b->family && a->prefixlen == b->prefixlen &&
+	       !memcmp(a->addr, b->addr, sizeof(a->addr));
+}
+
+static size_t add_network(struct network *list, size_t count, const struct network *network)
+{
+	char text[INET6_ADDRSTRLEN + 4];
+
+	for (size_t i = 0; i < count; i++)
+		if (same_network(&list[i], network))
+			return count;
+	if (count < CIDR_LOCAL_MAX_ENTRIES) {
+		list[count] = *network;
+		return count + 1;
+	}
+	format_network(network, text, sizeof(text));
+	fprintf(stderr, "ditchddos-xdp: more than %d local prefixes, %s is not trusted\n",
+		CIDR_LOCAL_MAX_ENTRIES, text);
+	return count;
+}
+
+static __u32 mask_length(const void *mask, size_t bytes)
+{
+	const __u8 *byte = mask;
+	__u32 bits = 0;
+
+	for (size_t i = 0; i < bytes; i++)
+		bits += (__u32)__builtin_popcount(byte[i]);
+	return bits;
+}
+
+static size_t local_address_space(struct network *list)
+{
+	struct network privates[ARRAY_SIZE(private_networks)], network;
+	struct ifaddrs *addresses, *at;
+	size_t count = 0;
 
 	for (size_t i = 0; i < ARRAY_SIZE(local_networks); i++) {
-		struct network network;
-
-		if (parse_network(local_networks[i], &network) ||
-		    cidr_update(fd_v4, fd_v6, &network, &rule))
-			fail("whitelisting %s: %s", local_networks[i], strerror(errno));
+		parse_builtin(local_networks[i], &network);
+		count = add_network(list, count, &network);
 	}
+	for (size_t i = 0; i < ARRAY_SIZE(private_networks); i++)
+		parse_builtin(private_networks[i], &privates[i]);
+
+	if (getifaddrs(&addresses))
+		fail("listing interface addresses: %s", strerror(errno));
+	for (at = addresses; at; at = at->ifa_next) {
+		__u32 max_prefix;
+
+		if (!at->ifa_addr || !at->ifa_netmask)
+			continue;
+		memset(&network, 0, sizeof(network));
+		network.family = at->ifa_addr->sa_family;
+		if (network.family == AF_INET) {
+			memcpy(network.addr, &((struct sockaddr_in *)at->ifa_addr)->sin_addr, 4);
+			network.prefixlen =
+				mask_length(&((struct sockaddr_in *)at->ifa_netmask)->sin_addr, 4);
+			max_prefix = 32;
+		} else if (network.family == AF_INET6) {
+			memcpy(network.addr, &((struct sockaddr_in6 *)at->ifa_addr)->sin6_addr, 16);
+			network.prefixlen =
+				mask_length(&((struct sockaddr_in6 *)at->ifa_netmask)->sin6_addr, 16);
+			max_prefix = 128;
+		} else {
+			continue;
+		}
+		/* A host-length prefix names this host alone, which no packet from outside may claim. */
+		if (network.prefixlen >= max_prefix)
+			continue;
+		mask_addr(network.addr, network.prefixlen);
+		for (size_t i = 0; i < ARRAY_SIZE(privates); i++)
+			if (network_contains(&privates[i], &network)) {
+				count = add_network(list, count, &network);
+				break;
+			}
+	}
+	freeifaddrs(addresses);
+	return count;
+}
+
+static struct cidr_local_key local_key(const struct network *network)
+{
+	struct cidr_local_key key = { .prefixlen = network->prefixlen,
+				      .family = (__u32)network->family };
+
+	memcpy(key.addr, network->addr, sizeof(key.addr));
+	return key;
+}
+
+/*
+ * Trusted entries are recorded, so that a prefix an interface no longer has, or all of them under
+ * -B, can be removed again. An entry an operator put at the same prefix is left as it is.
+ */
+static void seed_local_networks(int trust_local)
+{
+	const struct cidr_rule local = { .action = CIDR_ACTION_TRUST, .set_id = CIDR_SET_LOCAL };
+	const struct cidr_rule legacy = { .action = CIDR_ACTION_PASS };
+	struct network wanted[CIDR_LOCAL_MAX_ENTRIES], network;
+	struct cidr_local_key key, next;
+	size_t count = trust_local ? local_address_space(wanted) : 0;
+	int fd_v4 = open_cidr("xdp_cidr_v4"), fd_v6 = open_cidr("xdp_cidr_v6");
+	int record = open_map("xdp_cidr_local"), have_key;
+	char text[INET6_ADDRSTRLEN + 4];
+	struct cidr_rule rule;
+	__u8 one = 1;
+
+	for (size_t i = 0; i < ARRAY_SIZE(legacy_local_networks); i++) {
+		parse_builtin(legacy_local_networks[i], &network);
+		if (remove_if_rule(fd_v4, fd_v6, &network, &legacy))
+			printf("cidr: %s no longer skips every check\n", legacy_local_networks[i]);
+	}
+
+	have_key = !bpf_map_get_next_key(record, NULL, &key);
+	while (have_key) {
+		size_t i = 0;
+
+		have_key = !bpf_map_get_next_key(record, &key, &next);
+		memset(&network, 0, sizeof(network));
+		network.family = (int)key.family;
+		network.prefixlen = key.prefixlen;
+		memcpy(network.addr, key.addr, sizeof(network.addr));
+		while (i < count && !same_network(&wanted[i], &network))
+			i++;
+		if (i == count) {
+			remove_if_rule(fd_v4, fd_v6, &network, &local);
+			bpf_map_delete_elem(record, &key);
+		}
+		key = next;
+	}
+
+	for (size_t i = 0; i < count; i++) {
+		format_network(&wanted[i], text, sizeof(text));
+		key = local_key(&wanted[i]);
+		if (bpf_map_update_elem(record, &key, &one, BPF_ANY))
+			fail("recording %s: %s", text, strerror(errno));
+		if (!cidr_update(fd_v4, fd_v6, &wanted[i], &local, BPF_NOEXIST)) {
+			printf("trusted: %s\n", text);
+			continue;
+		}
+		if (errno != EEXIST)
+			fail("trusting %s: %s", text, strerror(errno));
+		if (!cidr_covering(fd_v4, fd_v6, &wanted[i], &rule) &&
+		    !memcmp(&rule, &local, sizeof(rule))) {
+			printf("trusted: %s\n", text);
+			continue;
+		}
+		bpf_map_delete_elem(record, &key);
+		printf("trusted: %s keeps the entry it already has\n", text);
+	}
+	close(record);
 	close(fd_v4);
 	close(fd_v6);
 }
@@ -1033,8 +1247,7 @@ static int cmd_attach(int argc, char **argv)
 		seed_manual_block(fd);
 		close(fd);
 	}
-	if (trust_local)
-		seed_local_networks();
+	seed_local_networks(trust_local);
 	if (fresh_synproxy)
 		seed_synproxy();
 	if (fresh_quic)
@@ -1703,6 +1916,8 @@ static struct cidr_rule cidr_rule_for(const char *kind, __u16 set_id)
 
 	if (!strcmp(kind, "pass"))
 		rule.action = CIDR_ACTION_PASS;
+	else if (!strcmp(kind, "trust"))
+		rule.action = CIDR_ACTION_TRUST;
 	else if (!strcmp(kind, "geoblock"))
 		rule.preset_id = PRESET_GEOBLOCK;
 	else if (!strcmp(kind, "malicious"))
@@ -1723,6 +1938,8 @@ static __u16 parse_set_id(const char *text)
 
 	if (end == text || *end || id >= CIDR_SET_MANAGED)
 		fail("invalid set id: %s (ids from %d belong to the L7 sync)", text, CIDR_SET_MANAGED);
+	if (id == CIDR_SET_LOCAL)
+		fail("invalid set id: %s (it marks the local address space that attach trusts)", text);
 	return (__u16)id;
 }
 
@@ -1758,7 +1975,7 @@ static int cidr_load(int fd_v4, int fd_v6, const struct cidr_rule *rule, const c
 			invalid++;
 			continue;
 		}
-		if (cidr_update(fd_v4, fd_v6, &network, rule)) {
+		if (cidr_update(fd_v4, fd_v6, &network, rule, BPF_ANY)) {
 			if (errno != ENOSPC)
 				fail("loading %s: %s", entry, strerror(errno));
 			full = 1;
@@ -1791,12 +2008,12 @@ static int cmd_cidr(int argc, char **argv)
 		if (parse_network(argv[3], &network))
 			fail("not a prefix: %s", argv[3]);
 		rule = cidr_rule_for(argv[2], argc == 5 ? parse_set_id(argv[4]) : 0);
-		if (cidr_update(fd_v4, fd_v6, &network, &rule))
+		if (cidr_update(fd_v4, fd_v6, &network, &rule, BPF_ANY))
 			fail("adding %s: %s", argv[3], strerror(errno));
 	} else if (!strcmp(argv[1], "del") && argc == 3) {
 		if (parse_network(argv[2], &network))
 			fail("not a prefix: %s", argv[2]);
-		if (cidr_update(fd_v4, fd_v6, &network, NULL))
+		if (cidr_update(fd_v4, fd_v6, &network, NULL, BPF_ANY))
 			fail("removing %s: %s", argv[2], strerror(errno));
 	} else if (!strcmp(argv[1], "load") && argc == 5) {
 		rule = cidr_rule_for(argv[2], parse_set_id(argv[3]));

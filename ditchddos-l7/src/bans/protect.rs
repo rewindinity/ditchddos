@@ -27,7 +27,7 @@ impl ProtectedNetworks {
             match maps.cidr_entries() {
                 Ok(entries) => {
                     for (network, rule) in entries {
-                        if rule.action == crate::xdp::CIDR_ACTION_PASS && !rule.is_managed() {
+                        if rule.exempts() && !rule.is_managed() {
                             protected.add(Some(network), "address space whitelisted at L3");
                         }
                     }

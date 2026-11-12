@@ -277,7 +277,8 @@ malicious sets and before GeoIP. When an address is in several ASN sets, the AS 
 longest prefix decides: its own rule first, else the rules of the groups it belongs to. Path rules
 can name `AS<n>` or `group:<name>` in `allowed_sources`. In XDP, `xdp.xdp_asn_sets` drops under the
 `asn` preset (`preset_asn`), and `xdp.xdp_asn_pass_sets` whitelists, which also subtracts those
-networks from every other drop list a feed writes. Request logs and incidents name the AS. On a log
+networks from every other drop list a feed writes. Like every pass set, it is a `trust` entry in XDP:
+it exempts the networks from lists and bans, not from the SYN proxy or the per-source limits. Request logs and incidents name the AS. On a log
 row, "Which AS is this address?" asks RIPEstat `network-info` from the panel, cached for a day, and
 offers to add the AS. The routes are `GET /api/asns`, `POST /api/asns` (`{ "number", "group" }`),
 `POST /api/asns/update`, `GET /api/asns/lookup?ip=`, `POST /api/asns/{AS<n>|group-<name>}/apply-held`
@@ -480,6 +481,16 @@ unknown versions. The L3 README explains both.
 ```
 
 ## Upgrade notes
+
+To the trusted-ranges release: update `ditchddos-xdp` with L7, then run `attach` again
+(`systemctl reload ditchddos-xdp@IFACE`). Pass sets (uptime monitors and the `xdp_*_pass_sets`) are
+now written as `trust` entries, which skip drop lists and bans but no longer the SYN proxy, the
+per-source buckets or the stateless checks, because any of these ranges can be spoofed. An older L3
+object reads `trust` as no rule at the longest match, so drop lists still miss those sources while
+their bans apply. `attach` no longer passes RFC 1918, CGNAT and ULA space unchecked: it trusts
+loopback, link-local and the private prefixes of this host's interfaces, and removes the old entries.
+A load balancer in front of the node that aggregates many clients needs `ditchddos-xdp cidr add pass`
+for its address, or the per-source buckets will meter it.
 
 To the localized release: update every node together. A pushed configuration now carries
 `notifications.language`, which older nodes refuse as an unknown field. The other new keys,

@@ -37,11 +37,17 @@
 #define STAT_MALFORMED 5
 #define STAT_NON_IP 6
 
+/* Skips every check. Only for sources that cannot be spoofed, such as a load balancer's own link. */
 #define CIDR_ACTION_PASS 0
 #define CIDR_ACTION_DROP 1
+/* Skips drop lists and bans, but the stateless checks, buckets and SYN proxy still apply. */
+#define CIDR_ACTION_TRUST 2
 
 /* The L7 sync owns these set ids and leaves every other entry alone. */
 #define CIDR_SET_MANAGED 0x8000
+/* Local address space trusted by attach, which records each entry in xdp_cidr_local. */
+#define CIDR_SET_LOCAL 0x7fff
+#define CIDR_LOCAL_MAX_ENTRIES 256
 
 /*
  * Each family has two tries, xdp_cidr_vN and xdp_cidr_vN_alt, and the filter reads the one whose id
@@ -129,6 +135,12 @@ struct cidr_hint_state {
 	__u64 reserved[3];
 };
 
+struct cidr_local_key {
+	__u32 prefixlen;
+	__u32 family; /* AF_INET or AF_INET6 */
+	__u8 addr[16];
+};
+
 /* IPv4 sources are stored as ::ffff:a.b.c.d, so that both families share one path. */
 struct bucket_key {
 	__u8 addr[16];
@@ -208,6 +220,7 @@ _Static_assert(sizeof(struct cidr_key_v4) == 8, "cidr_key_v4 ABI");
 _Static_assert(sizeof(struct cidr_key_v6) == 20, "cidr_key_v6 ABI");
 _Static_assert(sizeof(struct xdp_limits) == 128, "xdp_limits ABI");
 _Static_assert(sizeof(struct cidr_hint_state) == 32, "cidr_hint_state ABI");
+_Static_assert(sizeof(struct cidr_local_key) == 24, "cidr_local_key ABI");
 _Static_assert(sizeof(struct bucket) == 16, "bucket ABI");
 _Static_assert(sizeof(struct siphash_key) == 16, "siphash_key ABI");
 _Static_assert(sizeof(struct xdp_synproxy_config) == 128, "xdp_synproxy_config ABI");

@@ -10,7 +10,7 @@ use ditchddos_l7::xdp::CIDR_SET_MANAGED;
 use ditchddos_l7::xdp::quic::QuicCidKeys;
 use ditchddos_l7::xdp::{BanCreator, SetKind};
 use ditchddos_l7::xdp::{
-    CIDR_ACTION_DROP, CIDR_ACTION_PASS, PRESET_ANTI_AMP, PRESET_BYTE_RATE, PRESET_DITCHDDOS,
+    CIDR_ACTION_DROP, CIDR_ACTION_TRUST, PRESET_ANTI_AMP, PRESET_BYTE_RATE, PRESET_DITCHDDOS,
     PRESET_FRAGMENT, PRESET_GEOBLOCK, PRESET_ICMP, PRESET_L4_ANOMALY, PRESET_MALICIOUS,
     PRESET_MANUAL_BLOCK, PRESET_QUIC_ANOMALY, PRESET_RATELIMIT, PRESET_SYNFLOOD,
     PRESET_TLS_ANOMALY, STAT_NON_IP, STAT_PASSED, STAT_WHITELISTED,
@@ -199,7 +199,7 @@ fn cidr_rules_round_trip_with_their_set_id() {
 
     maps.insert_network(blocked, CidrRule::drop(PRESET_GEOBLOCK, 77))
         .expect("insert v4");
-    maps.insert_network(trusted, CidrRule::pass(78))
+    maps.insert_network(trusted, CidrRule::trust(78))
         .expect("insert v6");
 
     let rule = maps
@@ -213,7 +213,7 @@ fn cidr_rules_round_trip_with_their_set_id() {
         .network_rule(trusted)
         .expect("read v6")
         .expect("v6 rule");
-    assert_eq!(rule.action, CIDR_ACTION_PASS);
+    assert_eq!(rule.action, CIDR_ACTION_TRUST);
     assert_eq!(rule.set_id, 78);
 
     assert!(maps.remove_network(blocked).expect("remove v4"));
@@ -856,7 +856,7 @@ async fn monitors_pass_at_l3_while_a_domain_verifies_them_by_address() {
     assert_eq!(node.sync().written, 2);
 
     let monitor = node.rule("203.0.113.7/32").expect("monitor loaded");
-    assert_eq!(monitor.action, CIDR_ACTION_PASS);
+    assert_eq!(monitor.action, CIDR_ACTION_TRUST);
     assert!(monitor.is_managed());
     assert!(node.holds("203.0.113.0/24"), "the country around it stays");
 

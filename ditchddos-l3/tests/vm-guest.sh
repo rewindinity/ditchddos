@@ -145,12 +145,39 @@ scenario_standalone() {
 	check "set ids of the L7 sync are refused" output_has 'belong to the L7 sync' \
 		xdp cidr add geoblock 10.99.0.0/24 32768
 
-	xdp attach -o "$OBJECT" v0 >/dev/null
+	# What earlier versions seeded, and an operator's own entry at an interface prefix.
+	xdp cidr add pass 10.0.0.0/8
+	xdp cidr add pass fd99::/64 5
+	xdp attach -o "$OBJECT" v0 >/tmp/attach.log 2>&1
+	check "the old whitelist of private space is removed" \
+		output_has '10.0.0.0/8 no longer skips every check' cat /tmp/attach.log
+	check "the private prefix of an interface is trusted" \
+		output_has 'trusted: 10.99.0.0/24$' cat /tmp/attach.log
+	check "loopback and link-local are trusted" \
+		eval 'grep -q "trusted: 127.0.0.0/8" /tmp/attach.log && grep -q "trusted: fe80::/10" /tmp/attach.log'
+	check "private space no interface uses is not" \
+		eval '! grep -Eq "trusted: (192\.168|172\.16|100\.64|10\.0\.0\.0|fc00)" /tmp/attach.log'
+	check "an operator's entry at an interface prefix is kept" \
+		output_has 'trusted: fd99::/64 keeps the entry' cat /tmp/attach.log
+	xdp cidr del fd99::/64
+	check "the set id of trusted local space is refused" \
+		output_has 'local address space' xdp cidr add trust 10.98.0.0/24 32767
+
 	xdp ban 10.99.0.2
-	check "local address space is whitelisted by default" reachable
-	xdp cidr del 10.0.0.0/8
-	check "without the whitelist the ban applies" unreachable
+	check "a trusted source skips bans" reachable
+	xdp limit icmp_pps 1 icmp_burst 2
+	sleep 3
+	icmp_before=$(drop_count icmp)
+	client ping -c 8 -i 0.02 -W 1 -q 10.99.0.1 >/dev/null 2>&1
+	check "a trusted source is still metered" [ "$(drop_count icmp)" -gt "$icmp_before" ]
+	xdp limit icmp_pps 100 icmp_burst 200
+	check "attach -B withdraws the trust" output_has 'v0: reloaded' xdp attach -B -o "$OBJECT" v0
+	check "without the trust the ban applies" unreachable
 	xdp unban 10.99.0.2
+	check "a trusted prefix is added by hand" eval 'xdp cidr add trust 10.99.0.0/24 && xdp ban 10.99.0.2'
+	check "and skips bans like the seeded ones" reachable
+	xdp unban 10.99.0.2
+	xdp cidr del 10.99.0.0/24
 
 	check "a typo in a ban duration is refused" output_has 'invalid duration' xdp ban 10.99.0.9 6O
 	check "the refused ban was not stored" unbanned 10.99.0.9
@@ -188,8 +215,9 @@ scenario_standalone() {
 	xdp limit icmp_pps 1 icmp_burst 2
 	check "limits can be changed live" output_has 'limit icmp_pps *1$' xdp limit
 	sleep 3
+	icmp_before=$(drop_count icmp)
 	client ping -c 8 -i 0.02 -W 1 -q 10.99.0.1 >/dev/null 2>&1
-	check "an echo flood is metered on real packets" output_has 'drop_icmp *[1-9]' xdp status
+	check "an echo flood is metered on real packets" [ "$(drop_count icmp)" -gt "$icmp_before" ]
 	xdp limit icmp_pps 100 icmp_burst 200
 	check "ping works again under the default budget" reachable
 	check "a fragmented ping survives the fragment filter" \
@@ -215,8 +243,6 @@ peer_xdp() {
 }
 
 scenario_synproxy() {
-	# The standalone scenario's attach without -B whitelisted ULA, which would pass fd99::2 by.
-	xdp cidr del fc00::/7
 	peer_xdp on
 	client ip addr add 10.99.0.3/24 dev v1
 	"$BIN/synproxy_peer" serve 9080 >/tmp/peer.log 2>&1 &

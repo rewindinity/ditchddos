@@ -50,7 +50,9 @@ pub const BAN_FLAG_PREFIX: u8 = 0x4;
 
 pub const CIDR_ACTION_PASS: u8 = 0;
 pub const CIDR_ACTION_DROP: u8 = 1;
+pub const CIDR_ACTION_TRUST: u8 = 2;
 pub const CIDR_SET_MANAGED: u16 = 0x8000;
+pub const CIDR_SET_LOCAL: u16 = 0x7fff;
 
 pub const STAT_PASSED: u32 = 0;
 pub const STAT_WHITELISTED: u32 = 4;
@@ -795,6 +797,7 @@ pub struct CidrRule {
 }
 
 impl CidrRule {
+    /// Skips every XDP check, including the SYN proxy and the per-source buckets.
     #[must_use]
     pub const fn pass(set_id: u16) -> Self {
         Self {
@@ -802,6 +805,23 @@ impl CidrRule {
             preset_id: PRESET_NONE,
             set_id,
         }
+    }
+
+    /// Skips drop lists and bans only, so that a spoofed source in the range still meets the
+    /// stateless checks, the buckets and the SYN proxy.
+    #[must_use]
+    pub const fn trust(set_id: u16) -> Self {
+        Self {
+            action: CIDR_ACTION_TRUST,
+            preset_id: PRESET_NONE,
+            set_id,
+        }
+    }
+
+    /// A source this rule matches is exempt from bans and drop lists.
+    #[must_use]
+    pub const fn exempts(self) -> bool {
+        self.action == CIDR_ACTION_PASS || self.action == CIDR_ACTION_TRUST
     }
 
     #[must_use]
@@ -1953,11 +1973,13 @@ mod tests {
             ("BAN_FLAG_PREFIX", BAN_FLAG_PREFIX),
             ("CIDR_ACTION_PASS", CIDR_ACTION_PASS),
             ("CIDR_ACTION_DROP", CIDR_ACTION_DROP),
+            ("CIDR_ACTION_TRUST", CIDR_ACTION_TRUST),
         ] {
             assert_eq!(c_define(name), u32::from(value), "{name}");
         }
         assert_eq!(c_define("PRESET_SLOTS"), PRESET_SLOTS);
         assert_eq!(c_define("CIDR_SET_MANAGED"), u32::from(CIDR_SET_MANAGED));
+        assert_eq!(c_define("CIDR_SET_LOCAL"), u32::from(CIDR_SET_LOCAL));
         assert_eq!(c_define("STAT_WHITELISTED"), STAT_WHITELISTED);
         assert_eq!(c_define("STAT_MALFORMED"), STAT_MALFORMED);
         assert_eq!(c_define("STAT_NON_IP"), STAT_NON_IP);

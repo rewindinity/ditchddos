@@ -543,7 +543,8 @@ fn monitors_pass_by_address(config: &DitchConfig) -> bool {
 /// Monitors and ASN `pass` sets sort first, so that a prefix they share with a blocklist stays
 /// reachable. Malicious sets come next, then ASN sets, so that each names a prefix it shares with a
 /// broader kind of list. Also returns, for the report, the listed sets that are missing or whose
-/// preset is off.
+/// preset is off. Pass sets are written as `trust`, because their ranges can be spoofed: they skip
+/// the lists and bans, not the SYN proxy, the buckets or the stateless checks.
 fn selected_sets(
     config: &XdpConfig,
     monitors: bool,
@@ -556,7 +557,7 @@ fn selected_sets(
         .map(|set| SelectedSet {
             name: set.name.clone(),
             path: set.path.clone(),
-            rule: CidrRule::pass(managed_set_id(PRESET_NONE, &set.name)),
+            rule: CidrRule::trust(managed_set_id(PRESET_NONE, &set.name)),
             kind: SetKind::Uptime,
         })
         .collect();
@@ -618,9 +619,9 @@ fn selected_sets(
                 .iter()
                 .find(|set| set.category == category && set.name.eq_ignore_ascii_case(&wanted));
             let rule = |set_name: &str| match kind {
-                SetKind::AsnPass => CidrRule::pass(managed_set_id(PRESET_ASN, set_name)),
+                SetKind::AsnPass => CidrRule::trust(managed_set_id(PRESET_ASN, set_name)),
                 SetKind::GeoipPass | SetKind::MaliciousPass => {
-                    CidrRule::pass(managed_set_id(preset, set_name))
+                    CidrRule::trust(managed_set_id(preset, set_name))
                 }
                 _ => CidrRule::drop(preset, managed_set_id(preset, set_name)),
             };
@@ -752,7 +753,7 @@ fn plan_changes(actual: &[Entry], desired: &[Sourced]) -> Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::xdp::CIDR_ACTION_PASS;
+    use crate::xdp::CIDR_ACTION_TRUST;
 
     const GEO: CidrRule = CidrRule::drop(PRESET_GEOBLOCK, CIDR_SET_MANAGED | 1);
     const OTHER_GEO: CidrRule = CidrRule::drop(PRESET_GEOBLOCK, CIDR_SET_MANAGED | 2);
@@ -957,7 +958,7 @@ mod tests {
         assert!(idle.is_empty());
         let rules: Vec<_> = selected.iter().map(|set| set.rule).collect();
         assert_eq!(rules.len(), 2);
-        assert_eq!(rules[0].action, CIDR_ACTION_PASS);
+        assert_eq!(rules[0].action, CIDR_ACTION_TRUST);
         assert!(rules[0].is_managed());
         assert_eq!(rules[1].preset_id, PRESET_GEOBLOCK);
 
@@ -1014,7 +1015,7 @@ mod tests {
                 ("XX", SetKind::Geoip),
             ]
         );
-        assert_eq!(selected[0].rule.action, CIDR_ACTION_PASS);
+        assert_eq!(selected[0].rule.action, CIDR_ACTION_TRUST);
         assert!(selected[0].rule.is_managed());
         assert_eq!(selected[2].rule.preset_id, PRESET_ASN);
         let missing = idle
@@ -1092,7 +1093,7 @@ mod tests {
         assert!(
             selected[..2]
                 .iter()
-                .all(|set| set.rule.action == CIDR_ACTION_PASS)
+                .all(|set| set.rule.action == CIDR_ACTION_TRUST)
         );
     }
 

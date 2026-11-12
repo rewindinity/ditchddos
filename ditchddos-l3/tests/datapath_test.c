@@ -1115,6 +1115,65 @@ static void test_a_cidr_block_ignores_the_banlist_counter(void)
 	CHECK(!bpf_map_lookup_elem(ban4, &addr, &ban) && ban.dropped_packets == 0);
 }
 
+static void test_trust_skips_lists_and_bans_but_not_the_checks(void)
+{
+	__u32 addr = v4("198.18.70.7");
+	__u64 whitelisted = stat_total(STAT_WHITELISTED), passed = stat_total(STAT_PASSED);
+
+	put_cidr4("198.18.70.0", 24, CIDR_ACTION_DROP, PRESET_MALICIOUS);
+	put_cidr4("198.18.70.7", 32, CIDR_ACTION_TRUST, PRESET_NONE);
+	put_ban4(addr, 0, PRESET_MANUAL);
+	CHECK(packet_v4(addr) == XDP_PASS_RESULT);
+	CHECK(stat_total(STAT_WHITELISTED) == whitelisted + 1);
+	CHECK(stat_total(STAT_PASSED) == passed);
+
+	CHECK(tcp_v4(addr, 80, TCP_SYN | TCP_FIN, NULL, 0) == XDP_DROP_RESULT);
+	limits.syn_pps = 1;
+	limits.syn_burst = 2;
+	push_limits();
+	for (int i = 0; i < 2; i++)
+		CHECK(tcp_v4(addr, 80, TCP_SYN, NULL, 0) == XDP_PASS_RESULT);
+	CHECK(tcp_v4(addr, 80, TCP_SYN, NULL, 0) == XDP_DROP_RESULT);
+	reset_limits();
+
+	put_cidr4("198.18.70.7", 32, CIDR_ACTION_PASS, PRESET_NONE);
+	CHECK(tcp_v4(addr, 80, TCP_SYN | TCP_FIN, NULL, 0) == XDP_PASS_RESULT);
+
+	del_cidr4("198.18.70.7", 32);
+	CHECK(packet_v4(addr) == XDP_DROP_RESULT);
+	del_cidr4("198.18.70.0", 24);
+	CHECK(packet_v4(addr) == XDP_DROP_RESULT);
+	bpf_map_delete_elem(ban4, &addr);
+	CHECK(packet_v4(addr) == XDP_PASS_RESULT);
+}
+
+static void test_trust_skips_ipv6_prefix_bans_but_not_the_checks(void)
+{
+	struct in6_addr addr = v6("2001:db8:70:1::7"), network = v6("2001:db8:70:1::");
+	struct cidr_key_v6 key = { .prefixlen = 48 };
+	__u8 routing[8] = { 6, 0, 0, 1 }, l4[64];
+	__u32 size = l4_tcp(l4, 80, TCP_ACK, NULL, 0);
+
+	limits.v6_ban_prefix = 64;
+	push_limits();
+	put_prefix_ban6("2001:db8:70:1::", 64, BAN_FLAG_L7 | BAN_FLAG_PREFIX);
+	put_ban6(addr, 0, PRESET_MANUAL);
+	CHECK(packet_v6(addr) == XDP_DROP_RESULT);
+
+	put_cidr6("2001:db8:70::", 48, CIDR_ACTION_TRUST, PRESET_NONE);
+	CHECK(packet_v6(addr) == XDP_PASS_RESULT);
+	CHECK(packet_v6(v6("2001:db8:70:1::8")) == XDP_PASS_RESULT);
+	CHECK(chain_v6(addr, NEXT_ROUTING, routing, sizeof(routing), l4, size) == XDP_DROP_RESULT);
+
+	memcpy(key.addr, &network, sizeof(key.addr));
+	if (bpf_map_delete_elem(cidr6, &key))
+		abort();
+	CHECK(packet_v6(addr) == XDP_DROP_RESULT);
+	bpf_map_delete_elem(ban6, &addr);
+	bpf_map_delete_elem(ban6, &network);
+	reset_limits();
+}
+
 static void use_trie(int active, int trie)
 {
 	__u32 zero = 0;
@@ -1745,6 +1804,21 @@ static void test_validated_sources_reach_the_kernel(void)
 	reset_limits();
 }
 
+static void test_the_proxy_answers_trusted_sources(void)
+{
+	struct syn_spec spec = linux_syn(v4("198.18.71.1"));
+	struct frame in, out;
+
+	reset_synproxy();
+	put_cidr4("198.18.71.1", 32, CIDR_ACTION_TRUST, PRESET_NONE);
+	build_segment(&in, &spec);
+	CHECK(run_out(&in, &out) == XDP_TX_RESULT);
+	put_cidr4("198.18.71.1", 32, CIDR_ACTION_PASS, PRESET_NONE);
+	CHECK(run_out(&in, &out) == XDP_PASS_RESULT);
+	del_cidr4("198.18.71.1", 32);
+	reset_synproxy();
+}
+
 static int has_bucket(int map, __u32 source)
 {
 	struct bucket_key key = { 0 };
@@ -2270,6 +2344,8 @@ int main(int argc, char **argv)
 	test_a_longer_whitelist_prefix_beats_a_block();
 	test_the_whitelist_is_checked_before_the_banlist();
 	test_a_cidr_block_ignores_the_banlist_counter();
+	test_trust_skips_lists_and_bans_but_not_the_checks();
+	test_trust_skips_ipv6_prefix_bans_but_not_the_checks();
 	test_manual_blocks_drop_and_count_in_their_own_cell();
 	test_the_hint_is_trusted_only_while_its_lease_runs();
 	test_a_switch_replaces_the_whole_set_at_once();
@@ -2302,6 +2378,7 @@ int main(int argc, char **argv)
 	test_ipv6_and_vlan_syns_are_answered();
 	test_the_proxy_leaves_what_it_does_not_own();
 	test_validated_sources_reach_the_kernel();
+	test_the_proxy_answers_trusted_sources();
 	test_a_syn_flood_is_answered_without_touching_a_bucket();
 	test_the_budget_caps_replies_to_unproven_sources();
 	test_only_valid_cookies_complete_a_handshake();

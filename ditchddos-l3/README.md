@@ -43,7 +43,8 @@ ditchddos-xdp flush ratelimit
 
 ditchddos-xdp preset geoblock on
 ditchddos-xdp cidr load geoblock 1 /etc/ditchddos/ipsets/geoip/CN.cidr
-ditchddos-xdp cidr add pass 203.0.113.0/24
+ditchddos-xdp cidr add trust 203.0.113.0/24  # exempt from lists and bans, still rate limited
+ditchddos-xdp cidr add pass 192.0.2.10       # exempt from every check
 ditchddos-xdp cidr load asn 3 /etc/ditchddos/ipsets/asn/AS64500.cidr
 ditchddos-xdp cidr add manual 198.51.100.0/24   # blocks a subnet whatever the presets say
 ditchddos-xdp cidr del 203.0.113.0/24
@@ -51,9 +52,21 @@ ditchddos-xdp cidr del 203.0.113.0/24
 ditchddos-xdp detach                       # stops filtering, keeps the maps and their contents
 ```
 
-`attach` whitelists local address space (RFC1918, CGNAT, loopback, link-local, IPv6 ULA), because a
-list or ban that catches those sources cuts off the host's own infrastructure. Pass `-B` on a host
-that shares a private segment with untrusted neighbours.
+A CIDR entry decides by its longest prefix. `pass` skips every check, including the SYN proxy and
+the per-source buckets, so keep it for sources that cannot be spoofed and need no limit, such as a
+load balancer that forwards many clients from one address. `trust` skips only the drop lists and
+the bans: the stateless checks, the buckets and the SYN proxy still apply, so a flood spoofed from a
+trusted range is metered like any other. The pass sets L7 mirrors (uptime monitors, ASN, GeoIP and
+malicious pass sets) are written as `trust`.
+
+`attach` trusts loopback, link-local and the private prefixes (RFC 1918, CGNAT, ULA) configured on
+this host's interfaces, and prints each one, because a list or ban that catches them cuts off the
+host's own infrastructure. Private space that no interface uses is not trusted, since an upstream
+that does not filter bogons lets anyone spoof it, and neither is a public interface prefix, since a
+hosting subnet holds other tenants. Attach records what it trusted and removes a prefix once no
+interface has it; an entry an operator put at the same prefix is kept. It also removes the full
+`pass` entries that earlier versions seeded for all private space. Pass `-B` on a host that shares a
+private segment with untrusted neighbours: it withdraws the trust instead.
 
 ### Attach mode
 
@@ -131,7 +144,8 @@ so the replies fill the uplink. On the ports listed in `xdp_synproxy_ports` (80 
 L7's listeners while it runs), the proxy answers SYNs in XDP with its own cookie and lets the
 handshake complete in the TC ingress program through `bpf_sk_assign_tcp_reqsk`, after which
 `accept()` works as usual. A source that completed a handshake is validated for an hour and reaches
-the kernel directly from then on. Bans and the `syn_pps` bucket still run first.
+the kernel directly from then on. Bans and the `syn_pps` bucket still run first. A `pass` source
+skips the proxy, a `trust` source does not.
 
 ```sh
 ditchddos-xdp synproxy status

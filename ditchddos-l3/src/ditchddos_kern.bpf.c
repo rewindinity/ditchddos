@@ -21,6 +21,7 @@ char LICENSE[] SEC("license") = "Dual MIT/GPL";
 #endif
 
 #define NO_VERDICT (-1)
+#define TRUSTED (-2)
 #define NOT_DROPPED STAT_PASSED
 
 #define HTTPS_PORT 443
@@ -99,6 +100,7 @@ struct parsed {
 	__u8 bare_syn;
 	__u8 l3_offset;
 	__u16 l4_offset;
+	__u8 trusted;
 };
 
 struct tcp_options {
@@ -226,6 +228,15 @@ struct {
 	__type(value, struct cidr_hint_state);
 	__uint(pinning, LIBBPF_PIN_BY_NAME);
 } xdp_cidr_hint_state SEC(".maps");
+
+/* Read and written only by attach, which removes the entries it trusted once they are gone. */
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, CIDR_LOCAL_MAX_ENTRIES);
+	__type(key, struct cidr_local_key);
+	__type(value, __u8);
+	__uint(pinning, LIBBPF_PIN_BY_NAME);
+} xdp_cidr_local SEC(".maps");
 
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
@@ -397,6 +408,8 @@ static __always_inline int cidr_verdict(const struct cidr_rule *rule)
 		count(STAT_WHITELISTED);
 		return XDP_PASS;
 	}
+	if (rule->action == CIDR_ACTION_TRUST)
+		return TRUSTED;
 	if (rule->action != CIDR_ACTION_DROP || !preset_on(rule->preset_id))
 		return NO_VERDICT;
 	count(rule->preset_id);
@@ -1458,7 +1471,7 @@ static __always_inline int filter_transport(struct xdp_md *ctx, struct parsed *p
 
 	if (slot != NOT_DROPPED)
 		goto drop;
-	count(STAT_PASSED);
+	count(p->trusted ? STAT_WHITELISTED : STAT_PASSED);
 	return XDP_PASS;
 
 drop:
@@ -1494,10 +1507,12 @@ static __noinline int filter_v4(struct xdp_md *ctx, struct iphdr *ip, void *data
 	key.addr = ip->saddr;
 	if (!cidr_v4_unlisted(key.addr)) {
 		verdict = cidr_verdict(cidr_lookup(&xdp_cidr_v4_active, &key));
-		if (verdict != NO_VERDICT)
+		if (verdict == TRUSTED)
+			p.trusted = 1;
+		else if (verdict != NO_VERDICT)
 			return verdict;
 	}
-	if (banned(bpf_map_lookup_elem(&xdp_banlist_v4, &key.addr)))
+	if (!p.trusted && banned(bpf_map_lookup_elem(&xdp_banlist_v4, &key.addr)))
 		return XDP_DROP;
 
 	/* An offload path can leave tot_len at zero, which says nothing about the packet. */
@@ -1614,15 +1629,17 @@ static __noinline int filter_v6(struct xdp_md *ctx, struct ipv6hdr *ip, void *da
 
 	__builtin_memcpy(key.addr, &ip->saddr, sizeof(key.addr));
 	verdict = cidr_verdict(cidr_lookup(&xdp_cidr_v6_active, &key));
-	if (verdict != NO_VERDICT)
+	if (verdict == TRUSTED)
+		p.trusted = 1;
+	else if (verdict != NO_VERDICT)
 		return verdict;
-	if (banned(bpf_map_lookup_elem(&xdp_banlist_v6, key.addr)))
+	if (!p.trusted && banned(bpf_map_lookup_elem(&xdp_banlist_v6, key.addr)))
 		return XDP_DROP;
 
 	limits = bpf_map_lookup_elem(&xdp_limits, &zero);
 	if (!limits)
 		return XDP_PASS;
-	if (prefix_banned(key.addr, limits))
+	if (!p.trusted && prefix_banned(key.addr, limits))
 		return XDP_DROP;
 
 	p.l3 = ip;
