@@ -17,7 +17,7 @@ use cache::{
     strip_unkeyed_poison_headers,
 };
 use gzip::{
-    ReplayResponseBody, apply_gzip_response_headers, compress_bytes_gzip,
+    AcceptedEncodings, ReplayResponseBody, apply_encoded_response_headers, compress_bytes,
     ensure_vary_accept_encoding, has_no_transform_directive, has_non_identity_encoding,
     is_gzip_encoded, maybe_gzip_response_stream, parse_single_content_length,
 };
@@ -59,8 +59,10 @@ pub(crate) async fn execute_optimized_request(
     let method = req.method().clone();
     let opt = &domain_cfg.optimization;
     let global_max_bytes = config_snapshot.global_cache_max_bytes;
-    let client_wants_gzip = opt.gzip_enabled && client_accepts_gzip(req.headers());
+    let accepted = AcceptedEncodings::of(req.headers());
+    let client_wants_gzip = opt.gzip_enabled && accepted.gzip;
     let is_range = req.headers().contains_key(RANGE);
+    let wanted = accepted.stored_variant(opt).filter(|_| !is_range);
 
     let uri_path = req.uri().path();
     let raw_query = req.uri().query();
@@ -124,6 +126,7 @@ pub(crate) async fn execute_optimized_request(
             cache,
             &id_key,
             &gzip_key,
+            wanted,
             client_wants_gzip,
             is_range,
             opt.gzip_min_bytes,
@@ -199,12 +202,15 @@ pub(crate) async fn execute_optimized_request(
                 .flatten();
 
                 match outcome {
-                    Some(CollapseOutcome::Ready { identity, gzip }) => {
+                    Some(CollapseOutcome::Ready { identity, encoded }) => {
                         let now = Instant::now();
-                        let chosen = if client_wants_gzip && !is_range {
-                            gzip.unwrap_or(identity)
-                        } else {
-                            identity
+                        let chosen = match encoded {
+                            Some((variant, entry))
+                                if wanted.is_some() && accepted.allows(variant) =>
+                            {
+                                entry
+                            }
+                            _ => identity,
                         };
                         let resp =
                             build_cached_response(&chosen, &method, req.headers(), "HIT", now);
@@ -361,16 +367,16 @@ pub(crate) async fn execute_optimized_request(
                         rule_id: rule.id.clone(),
                     });
 
-                    let mut gzip_entry_opt = None;
+                    let mut encoded_entry = None;
                     let final_bytes = if can_compress
-                        && client_wants_gzip
-                        && !is_range
+                        && let Some(variant) = wanted
                         && raw_bytes.len() > opt.gzip_min_bytes
                     {
-                        match compress_bytes_gzip(&raw_bytes).await {
+                        match compress_bytes(variant, raw_bytes.clone()).await {
                             Ok(compressed) => {
-                                apply_gzip_response_headers(
+                                apply_encoded_response_headers(
                                     &mut parts.headers,
+                                    variant,
                                     Some(compressed.len()),
                                 );
                                 let gz = Arc::new(CachedResponse {
@@ -384,8 +390,17 @@ pub(crate) async fn execute_optimized_request(
                                     tags: resp_tags,
                                     rule_id: rule.id.clone(),
                                 });
-                                cache.insert(gzip_key, Arc::clone(&gz), global_max_bytes);
-                                gzip_entry_opt = Some(gz);
+                                cache.insert(
+                                    id_key.with_variant(variant),
+                                    Arc::clone(&gz),
+                                    global_max_bytes,
+                                );
+                                // Revalidation and ranges read only the identity and gzip
+                                // entries, and a gzip entry answers both out of `raw_body`.
+                                if variant != CacheVariant::Gzip {
+                                    cache.insert(id_key, Arc::clone(&id_entry), global_max_bytes);
+                                }
+                                encoded_entry = Some((variant, gz));
                                 compressed
                             }
                             Err(_) => {
@@ -414,13 +429,13 @@ pub(crate) async fn execute_optimized_request(
                             Some(CacheVariant::Gzip) => {
                                 cache.insert(gzip_key, Arc::clone(&id_entry), global_max_bytes);
                             }
-                            None => {}
+                            _ => {}
                         }
                         raw_bytes
                     };
 
                     if let Some(leader) = collapse_leader.take() {
-                        leader.complete(Arc::clone(&id_entry), gzip_entry_opt);
+                        leader.complete(Arc::clone(&id_entry), encoded_entry);
                     }
                     rule.record(false, false, 0);
 
@@ -528,11 +543,49 @@ enum LookupOutcome {
     Miss,
 }
 
+fn can_be_encoded(identity: &CachedResponse, gzip_min_bytes: usize) -> bool {
+    !has_non_identity_encoding(&identity.headers)
+        && !has_no_transform_directive(&identity.headers)
+        && !identity.headers.contains_key(CONTENT_RANGE)
+        && is_compressible_content_type(&identity.headers)
+        && identity.body.len() > gzip_min_bytes
+}
+
+/// Compresses `identity` into `variant` and stores it, unless another request is already doing
+/// so. A hit then costs each coding one compression however many clients wait for it.
+async fn derive_variant(
+    cache: &ResponseCache,
+    id_key: &CacheKey,
+    identity: &CachedResponse,
+    variant: CacheVariant,
+    global_max_bytes: u64,
+) -> Option<Arc<CachedResponse>> {
+    let key = id_key.with_variant(variant);
+    let _deriving = cache.try_begin_derive(&key)?;
+    let compressed = compress_bytes(variant, identity.body.clone()).await.ok()?;
+    let mut headers = identity.headers.clone();
+    apply_encoded_response_headers(&mut headers, variant, Some(compressed.len()));
+    let derived = Arc::new(CachedResponse {
+        status: identity.status,
+        headers,
+        body: compressed,
+        raw_body: Some(identity.body.clone()),
+        ttl: identity.ttl,
+        store_ttl: identity.store_ttl,
+        created_at: identity.created_at,
+        tags: identity.tags.clone(),
+        rule_id: identity.rule_id.clone(),
+    });
+    cache.insert(key, Arc::clone(&derived), global_max_bytes);
+    Some(derived)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn lookup_cached_entry(
     cache: &ResponseCache,
     id_key: &CacheKey,
     gzip_key: &CacheKey,
+    wanted: Option<CacheVariant>,
     client_wants_gzip: bool,
     is_range: bool,
     gzip_min_bytes: usize,
@@ -541,9 +594,34 @@ async fn lookup_cached_entry(
 ) -> LookupOutcome {
     let mut expired_candidate: Option<Arc<CachedResponse>> = None;
 
+    // Brotli and zstd entries are only ever derived, so an expired one is not worth keeping:
+    // the identity or gzip entry beside it carries the validators.
+    let denser = wanted.filter(|variant| *variant != CacheVariant::Gzip);
+    if let Some(variant) = denser
+        && let Some(hit) = cache
+            .lookup(&id_key.with_variant(variant), global_max_bytes)
+            .await
+        && hit.is_fresh(now)
+    {
+        return LookupOutcome::Fresh(hit);
+    }
+
     if client_wants_gzip && !is_range {
         if let Some(hit) = cache.lookup(gzip_key, global_max_bytes).await {
             if hit.is_fresh(now) {
+                if let Some(variant) = denser
+                    && hit.raw_body.is_some()
+                    && let Some(derived) = derive_variant(
+                        cache,
+                        id_key,
+                        &identity_view(&hit),
+                        variant,
+                        global_max_bytes,
+                    )
+                    .await
+                {
+                    return LookupOutcome::Fresh(derived);
+                }
                 return LookupOutcome::Fresh(hit);
             }
             expired_candidate = Some(hit);
@@ -551,40 +629,14 @@ async fn lookup_cached_entry(
 
         if let Some(hit) = cache.lookup(id_key, global_max_bytes).await {
             if hit.is_fresh(now) {
-                let needs_gzip = !has_non_identity_encoding(&hit.headers)
-                    && !has_no_transform_directive(&hit.headers)
-                    && !hit.headers.contains_key(CONTENT_RANGE)
-                    && is_compressible_content_type(&hit.headers)
-                    && hit.body.len() > gzip_min_bytes;
-
-                if !needs_gzip {
-                    return LookupOutcome::Fresh(hit);
-                }
-
-                let rem_ttl = hit
-                    .ttl
-                    .saturating_sub(now.saturating_duration_since(hit.created_at));
-                if rem_ttl > Duration::ZERO
-                    && let Ok(compressed) = compress_bytes_gzip(&hit.body).await
-                {
-                    let mut gzip_headers = hit.headers.clone();
-                    apply_gzip_response_headers(&mut gzip_headers, Some(compressed.len()));
-                    let rem_store = hit
-                        .store_ttl
-                        .saturating_sub(now.saturating_duration_since(hit.created_at));
-                    let derived = Arc::new(CachedResponse {
-                        status: hit.status,
-                        headers: gzip_headers,
-                        body: compressed,
-                        raw_body: Some(hit.body.clone()),
-                        ttl: rem_ttl,
-                        store_ttl: rem_store.max(rem_ttl),
-                        created_at: now,
-                        tags: hit.tags.clone(),
-                        rule_id: hit.rule_id.clone(),
-                    });
-                    cache.insert(gzip_key.clone(), Arc::clone(&derived), global_max_bytes);
-                    return LookupOutcome::Fresh(derived);
+                if can_be_encoded(&hit, gzip_min_bytes) {
+                    for variant in denser.into_iter().chain([CacheVariant::Gzip]) {
+                        if let Some(derived) =
+                            derive_variant(cache, id_key, &hit, variant, global_max_bytes).await
+                        {
+                            return LookupOutcome::Fresh(derived);
+                        }
+                    }
                 }
                 return LookupOutcome::Fresh(hit);
             }
@@ -601,6 +653,13 @@ async fn lookup_cached_entry(
 
     if let Some(hit) = cache.lookup(id_key, global_max_bytes).await {
         if hit.is_fresh(now) {
+            if let Some(variant) = denser
+                && can_be_encoded(&hit, gzip_min_bytes)
+                && let Some(derived) =
+                    derive_variant(cache, id_key, &hit, variant, global_max_bytes).await
+            {
+                return LookupOutcome::Fresh(derived);
+            }
             return LookupOutcome::Fresh(hit);
         }
         expired_candidate = Some(hit);
@@ -724,7 +783,7 @@ fn build_cached_response(
     let mut resp = Response::new(body);
     *resp.status_mut() = hit.status;
     *resp.headers_mut() = hit.headers.clone();
-    if hit.status == StatusCode::OK && !is_gzip_encoded(&hit.headers) {
+    if hit.status == StatusCode::OK && !has_non_identity_encoding(&hit.headers) {
         resp.headers_mut()
             .insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     }

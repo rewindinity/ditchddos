@@ -2,6 +2,7 @@ use super::WafConfigError;
 use super::{WafDecision, WafRequest, WafRule, WafVerdict};
 use crate::config::{DomainConfig, UserAgentMatch};
 use crate::tls::Ja4Fingerprint;
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder};
 use http::header::USER_AGENT;
 use regex::bytes::{Regex, RegexBuilder, RegexSet, RegexSetBuilder};
 use std::collections::HashSet;
@@ -139,25 +140,10 @@ fn tls_stack(fingerprint: &str) -> &str {
 }
 
 enum AgentMatcher {
-    /// Lower case.
-    Contains(Vec<u8>),
+    /// Matched by [`CustomAgents::contains`].
+    Contains,
     Exact(Vec<u8>),
     Regex(Regex),
-}
-
-impl AgentMatcher {
-    fn matches(&self, agent: &[u8]) -> bool {
-        match self {
-            Self::Contains(needle) => {
-                needle.is_empty()
-                    || agent
-                        .windows(needle.len())
-                        .any(|window| window.eq_ignore_ascii_case(needle))
-            }
-            Self::Exact(exact) => agent == exact.as_slice(),
-            Self::Regex(regex) => regex.is_match(agent),
-        }
-    }
 }
 
 struct CustomAgentRule {
@@ -166,8 +152,48 @@ struct CustomAgentRule {
     verdict: WafVerdict,
 }
 
+#[derive(Default)]
+struct CustomAgents {
+    rules: Vec<CustomAgentRule>,
+    /// Every `Contains` needle in one case-insensitive automaton, with the rule of each pattern.
+    contains: Option<(AhoCorasick, Vec<usize>)>,
+}
+
+impl CustomAgents {
+    fn new(rules: Vec<CustomAgentRule>, needles: Vec<(usize, &str)>) -> Self {
+        let contains = (!needles.is_empty())
+            .then(|| {
+                AhoCorasickBuilder::new()
+                    .ascii_case_insensitive(true)
+                    .build(needles.iter().map(|(_, needle)| needle))
+                    .ok()
+            })
+            .flatten()
+            .map(|automaton| (automaton, needles.iter().map(|&(rule, _)| rule).collect()));
+        Self { rules, contains }
+    }
+
+    /// The first rule in configured order that matches.
+    fn first_match(&self, agent: &[u8]) -> Option<&CustomAgentRule> {
+        let contained = self.contains.as_ref().and_then(|(automaton, rule_of)| {
+            automaton
+                .find_overlapping_iter(agent)
+                .map(|found| rule_of[found.pattern().as_usize()])
+                .min()
+        });
+        let other = self.rules[..contained.unwrap_or(self.rules.len())]
+            .iter()
+            .find(|rule| match &rule.matcher {
+                AgentMatcher::Contains => false,
+                AgentMatcher::Exact(exact) => agent == exact.as_slice(),
+                AgentMatcher::Regex(regex) => regex.is_match(agent),
+            });
+        other.or_else(|| contained.map(|index| &self.rules[index]))
+    }
+}
+
 pub(super) struct AntiBotPolicy {
-    custom: Vec<CustomAgentRule>,
+    custom: CustomAgents,
     unverified_crawler: WafVerdict,
     crawlers: WafVerdict,
     scanners: WafVerdict,
@@ -188,10 +214,12 @@ impl AntiBotPolicy {
         let verdict = |rule| WafVerdict::from_rule(rule, waf.full_drop_ban_secs);
         let bots = &waf.anti_bot;
         let mut custom = Vec::with_capacity(bots.custom_user_agents.len());
+        let mut needles = Vec::new();
         for rule in &bots.custom_user_agents {
             let matcher = match rule.match_type {
                 UserAgentMatch::Contains => {
-                    AgentMatcher::Contains(rule.pattern.to_ascii_lowercase().into_bytes())
+                    needles.push((custom.len(), rule.pattern.as_str()));
+                    AgentMatcher::Contains
                 }
                 UserAgentMatch::Exact => AgentMatcher::Exact(rule.pattern.clone().into_bytes()),
                 UserAgentMatch::Regex => match RegexBuilder::new(&rule.pattern)
@@ -217,7 +245,7 @@ impl AntiBotPolicy {
             });
         }
         Self {
-            custom,
+            custom: CustomAgents::new(custom, needles),
             unverified_crawler: verdict(bots.unverified_crawler_action),
             crawlers: verdict(bots.crawlers_action),
             scanners: verdict(bots.scanners_action),
@@ -252,26 +280,37 @@ impl AntiBotPolicy {
     }
 }
 
-static CLASSIFIER: LazyLock<(RegexSet, Vec<BotCategory>)> = LazyLock::new(|| {
+struct Classifier {
+    agents: RegexSet,
+    categories: Vec<BotCategory>,
+    browser_claim: Regex,
+}
+
+static CLASSIFIER: LazyLock<Classifier> = LazyLock::new(|| {
     let (categories, patterns): (Vec<_>, Vec<_>) = BOT_PATTERNS
         .iter()
         .flat_map(|(category, patterns)| patterns.iter().map(|pattern| (*category, *pattern)))
         .unzip();
-    let set = RegexSetBuilder::new(patterns)
-        .case_insensitive(true)
-        .build()
-        .expect("built-in bot patterns are valid");
-    (set, categories)
+    Classifier {
+        agents: RegexSetBuilder::new(patterns)
+            .case_insensitive(true)
+            .build()
+            .expect("built-in bot patterns are valid"),
+        categories,
+        browser_claim: Regex::new(r"^Mozilla/5\.0 .*\b(?:Chrome|Firefox|Safari)/")
+            .expect("built-in browser pattern is valid"),
+    }
 });
 
 /// The names under `config::SOURCES` that a User-Agent claims, from the same patterns the bot
 /// filter uses.
 pub(super) fn claimed_sources(agent: &[u8]) -> Vec<&'static str> {
-    let (set, categories) = &*CLASSIFIER;
-    let mut found: Vec<&'static str> = set
+    let classifier = &*CLASSIFIER;
+    let mut found: Vec<&'static str> = classifier
+        .agents
         .matches(agent)
         .into_iter()
-        .map(|index| match categories[index] {
+        .map(|index| match classifier.categories[index] {
             BotCategory::Crawler => "search_crawler",
             BotCategory::Scanner => "scanner",
             BotCategory::Seo => "seo_bot",
@@ -287,35 +326,13 @@ pub(super) fn claimed_sources(agent: &[u8]) -> Vec<&'static str> {
     found
 }
 
-pub struct AntiBotFilter {
-    agents: RegexSet,
-    categories: Vec<BotCategory>,
-    browser_claim: Regex,
-}
+#[derive(Default)]
+pub struct AntiBotFilter;
 
 impl AntiBotFilter {
     #[must_use]
-    pub fn new() -> Self {
-        let (categories, patterns): (Vec<_>, Vec<_>) = BOT_PATTERNS
-            .iter()
-            .flat_map(|(category, patterns)| patterns.iter().map(|pattern| (*category, *pattern)))
-            .unzip();
-
-        Self {
-            agents: RegexSetBuilder::new(patterns)
-                .case_insensitive(true)
-                .build()
-                .expect("built-in bot patterns are valid"),
-            categories,
-            browser_claim: Regex::new(r"^Mozilla/5\.0 .*\b(?:Chrome|Firefox|Safari)/")
-                .expect("built-in browser pattern is valid"),
-        }
-    }
-}
-
-impl Default for AntiBotFilter {
-    fn default() -> Self {
-        Self::new()
+    pub const fn new() -> Self {
+        Self
     }
 }
 
@@ -327,20 +344,15 @@ impl WafRule for AntiBotFilter {
         let policy = &request.policy?.anti_bot;
         let agent = request.req.headers().get(USER_AGENT)?.as_bytes();
 
-        if let Some(rule) = policy
-            .custom
-            .iter()
-            .find(|rule| rule.matcher.matches(agent))
-        {
+        if let Some(rule) = policy.custom.first_match(agent) {
             return Some(WafDecision::new(rule.rule_id.clone(), rule.verdict));
         }
 
-        let mut categories = self
-            .agents
-            .matches(agent)
-            .into_iter()
-            .map(|index| self.categories[index]);
-        let claims_crawler = categories.any(|category| category == BotCategory::Crawler);
+        let classifier = &*CLASSIFIER;
+        let matched = classifier.agents.matches(agent);
+        let claims_crawler = matched
+            .iter()
+            .any(|index| classifier.categories[index] == BotCategory::Crawler);
         if claims_crawler
             && policy.unverified_crawler.stops_pipeline()
             && let Some(sets) = request.ip_sets
@@ -354,11 +366,9 @@ impl WafRule for AntiBotFilter {
             ));
         }
 
-        let strictest = self
-            .agents
-            .matches(agent)
+        let strictest = matched
             .iter()
-            .map(|index| policy.category(self.categories[index]))
+            .map(|index| policy.category(classifier.categories[index]))
             .map(|(verdict, rule_id)| (request.settle(verdict), rule_id))
             .max_by_key(|(verdict, _)| verdict.severity());
         if let Some((verdict, rule_id)) = strictest
@@ -371,7 +381,7 @@ impl WafRule for AntiBotFilter {
         let fingerprint = request.ctx.connection().ja4()?;
         (policy.ja4_mismatch.stops_pipeline()
             && policy.is_tool_fingerprint(fingerprint)
-            && self.browser_claim.is_match(agent))
+            && classifier.browser_claim.is_match(agent))
         .then(|| WafDecision::new("ja4-mismatch", policy.ja4_mismatch))
     }
 }
@@ -552,6 +562,30 @@ mod tests {
     }
 
     #[test]
+    fn the_first_custom_rule_in_configured_order_decides() {
+        let mut config = distinct_verdicts_config();
+        config.domains[0].waf.anti_bot.custom_user_agents = serde_json::from_value(
+            serde_json::json!([
+                { "id": "exact", "pattern": "Probe/1.0", "match_type": "exact", "action": "drop" },
+                { "id": "first", "pattern": "PROBE", "action": "pass" },
+                { "id": "regex", "pattern": "^internal-\\d+$", "match_type": "regex", "action": "drop" },
+                { "id": "later", "pattern": "internal", "action": "challenge" },
+                { "id": "inner", "pattern": "robe/2", "action": "drop" }
+            ]),
+        )
+        .expect("rules");
+        let rule = |agent: &str| {
+            classify(config.clone(), Some(agent), None).map(|decision| decision.rule_id.to_string())
+        };
+
+        assert_eq!(rule("Probe/1.0").as_deref(), Some("ua:exact"));
+        assert_eq!(rule("my probe/2.0").as_deref(), Some("ua:first"));
+        assert_eq!(rule("internal-42").as_deref(), Some("ua:regex"));
+        assert_eq!(rule("INTERNAL tool").as_deref(), Some("ua:later"));
+        assert_eq!(rule("Mozilla/5.0 plain"), None);
+    }
+
+    #[test]
     fn matching_is_case_insensitive() {
         assert_eq!(
             by_agent("SQLMAP/1.8").expect("match").rule_id,
@@ -581,10 +615,10 @@ mod tests {
         let (policy, _) = DomainPolicy::compile(&config.domains[0], &config);
         let agent = b"curl/8.5 \xff\xfe";
 
-        let matched: Vec<_> = FILTER.agents.matches(agent).iter().collect();
+        let matched: Vec<_> = CLASSIFIER.agents.matches(agent).iter().collect();
 
         assert_eq!(matched.len(), 1);
-        let (_, rule_id) = policy.anti_bot.category(FILTER.categories[matched[0]]);
+        let (_, rule_id) = policy.anti_bot.category(CLASSIFIER.categories[matched[0]]);
         assert_eq!(rule_id, "bot:cli-tool");
     }
 

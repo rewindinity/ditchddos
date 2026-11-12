@@ -48,6 +48,8 @@ impl TrustedProxies {
 pub(crate) struct ClientResolver {
     ip_sets: Option<IpSetManager>,
     cache: ArcSwapOption<TrustedProxies>,
+    /// After a reload one worker compiles and the rest wait for its result.
+    compiling: std::sync::Mutex<()>,
 }
 
 impl ClientResolver {
@@ -55,14 +57,28 @@ impl ClientResolver {
         Self {
             ip_sets,
             cache: ArcSwapOption::empty(),
+            compiling: std::sync::Mutex::new(()),
         }
     }
 
+    fn cached(&self, config: &Arc<DitchConfig>) -> Option<Arc<TrustedProxies>> {
+        self.cache
+            .load()
+            .as_ref()
+            .filter(|compiled| Arc::ptr_eq(&compiled.config, config))
+            .map(Arc::clone)
+    }
+
     fn trusted(&self, config: &Arc<DitchConfig>) -> Arc<TrustedProxies> {
-        if let Some(compiled) = &*self.cache.load()
-            && Arc::ptr_eq(&compiled.config, config)
-        {
-            return Arc::clone(compiled);
+        if let Some(compiled) = self.cached(config) {
+            return compiled;
+        }
+        let _compiling = self
+            .compiling
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(compiled) = self.cached(config) {
+            return compiled;
         }
         let compiled = Arc::new(TrustedProxies::compile(config));
         self.cache.store(Some(Arc::clone(&compiled)));

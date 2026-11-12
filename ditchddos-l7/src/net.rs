@@ -8,7 +8,7 @@ use std::io;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, LazyLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 
 pub const DEFAULT_CLIENT_PREFIX_V6: u8 = 64;
@@ -138,6 +138,52 @@ pub async fn connect_tcp(host: &str, port: u16) -> io::Result<TcpStream> {
         Err(_) => tokio::net::lookup_host((host, port)).await?.collect(),
     };
     race(order(addresses, prefers_ipv6())).await
+}
+
+const RESOLVE_TTL: Duration = Duration::from_secs(10);
+const RESOLVE_CACHE_MAX: usize = 1024;
+
+type Resolved = dashmap::DashMap<(String, u16), (Instant, Vec<SocketAddr>)>;
+
+fn resolved() -> &'static Resolved {
+    static RESOLVED: std::sync::OnceLock<Resolved> = std::sync::OnceLock::new();
+    RESOLVED.get_or_init(Resolved::default)
+}
+
+/// [`connect_tcp`] with the resolver's answer kept for [`RESOLVE_TTL`]. A failed connect forgets
+/// the answer, so a host that moved is resolved again on the next attempt.
+pub async fn connect_tcp_cached(host: &str, port: u16) -> io::Result<TcpStream> {
+    let host = host
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return TcpStream::connect(canonical(SocketAddr::new(ip, port))).await;
+    }
+
+    let key = (host.to_owned(), port);
+    let cache = resolved();
+    let known = cache
+        .get(&key)
+        .filter(|entry| entry.0.elapsed() < RESOLVE_TTL)
+        .map(|entry| entry.1.clone());
+    let addresses = match known {
+        Some(addresses) => addresses,
+        None => {
+            let found: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await?.collect();
+            let ordered = order(found, prefers_ipv6());
+            if cache.len() >= RESOLVE_CACHE_MAX {
+                cache.clear();
+            }
+            cache.insert(key.clone(), (Instant::now(), ordered.clone()));
+            ordered
+        }
+    };
+    let connected = race(addresses).await;
+    if connected.is_err() {
+        cache.remove(&key);
+    }
+    connected
 }
 
 /// Alternates the families, beginning with IPv6 when it is preferred and otherwise with the
@@ -318,6 +364,25 @@ mod tests {
 
     fn addr(raw: &str) -> SocketAddr {
         raw.parse().expect("socket address")
+    }
+
+    #[tokio::test]
+    async fn a_resolved_host_is_remembered_until_a_connect_fails() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("address").port();
+        let key = ("localhost".to_owned(), port);
+
+        connect_tcp_cached("localhost", port).await.expect("connect");
+        assert!(resolved().contains_key(&key));
+        connect_tcp_cached("localhost", port)
+            .await
+            .expect("connect from the cache");
+
+        drop(listener);
+        assert!(connect_tcp_cached("localhost", port).await.is_err());
+        assert!(!resolved().contains_key(&key), "a failure resolves afresh");
     }
 
     #[tokio::test]

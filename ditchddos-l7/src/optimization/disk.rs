@@ -28,6 +28,9 @@ struct StoredKey {
     host: String,
     uri: String,
     gzip: bool,
+    /// Codings added after `gzip`; older entries lack the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    coding: Option<String>,
     extra: Vec<(String, String)>,
 }
 
@@ -38,6 +41,8 @@ impl From<&CacheKey> for StoredKey {
             host: key.host.clone(),
             uri: key.uri.clone(),
             gzip: key.variant == CacheVariant::Gzip,
+            coding: matches!(key.variant, CacheVariant::Brotli | CacheVariant::Zstd)
+                .then(|| key.variant.label().to_owned()),
             extra: key.extra.clone(),
         }
     }
@@ -49,10 +54,11 @@ impl From<StoredKey> for CacheKey {
             domain: key.domain,
             host: key.host,
             uri: key.uri,
-            variant: if key.gzip {
-                CacheVariant::Gzip
-            } else {
-                CacheVariant::Identity
+            variant: match key.coding.as_deref() {
+                Some("br") => CacheVariant::Brotli,
+                Some("zstd") => CacheVariant::Zstd,
+                _ if key.gzip => CacheVariant::Gzip,
+                _ => CacheVariant::Identity,
             },
             extra: key.extra,
         }
@@ -439,11 +445,7 @@ impl DiskTier {
 }
 
 fn display(key: &CacheKey) -> String {
-    let variant = match key.variant {
-        CacheVariant::Identity => "identity",
-        CacheVariant::Gzip => "gzip",
-    };
-    format!("{}|{variant}", key.display_key())
+    format!("{}|{}", key.display_key(), key.variant.label())
 }
 
 fn object_files(dir: &Path) -> Vec<PathBuf> {

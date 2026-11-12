@@ -1293,3 +1293,159 @@ async fn read_ws_frame<R: AsyncRead + Unpin>(
 
     Ok(Some((opcode, payload)))
 }
+
+#[tokio::test]
+async fn https_upstreams_that_pick_h2_share_one_multiplexed_connection() {
+    let (up_pem, up_key, up_der) = generate_test_cert(&["localhost"]);
+    let up_ck = load_certified_key_from_pem_bytes(up_pem.as_bytes(), up_key.as_bytes(), "up")
+        .expect("up key");
+    let mut up_cfg = rustls::ServerConfig::builder_with_provider(ring_crypto_provider())
+        .with_safe_default_protocol_versions()
+        .expect("tls versions")
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(SingleCertResolver(up_ck)));
+    up_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let acceptor = TlsAcceptor::from(Arc::new(up_cfg));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let up_port = listener.local_addr().expect("addr").port();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let accepts_bg = Arc::clone(&accepts);
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            let accepts = Arc::clone(&accepts_bg);
+            tokio::spawn(async move {
+                let Ok(tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                accepts.fetch_add(1, Ordering::AcqRel);
+                let svc = service_fn(|req: Request<Incoming>| async move {
+                    let version = req.version();
+                    let host = req
+                        .uri()
+                        .authority()
+                        .map(ToString::to_string)
+                        .or_else(|| {
+                            req.headers()
+                                .get(HOST)
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_owned)
+                        })
+                        .unwrap_or_default();
+                    let path = req.uri().path().to_owned();
+                    let forwarded_host = req
+                        .headers()
+                        .get(&X_FORWARDED_HOST)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or_default()
+                        .to_owned();
+                    let body = req.into_body().collect().await.expect("body").to_bytes();
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(format!(
+                        "{version:?}|{host}|{forwarded_host}|{path}|{}",
+                        body.len()
+                    )))))
+                });
+                let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(tls), svc)
+                    .await;
+            });
+        }
+    });
+
+    let tmp = TempDir::new().expect("tempdir");
+    let layout = DirectoryLayout::new(tmp.path());
+    layout.ensure_directories().expect("dirs");
+    let config_engine = ConfigEngine::load_or_init_local(layout.config_file()).expect("cfg");
+    let mut cfg = DitchConfig::default();
+    cfg.domains.push(make_proxy_domain(
+        "multiplexed.example.com",
+        format!("https://localhost:{up_port}"),
+        DomainLimits::default(),
+    ));
+    let mut plain = make_proxy_domain(
+        "one-by-one.example.com",
+        format!("https://localhost:{up_port}"),
+        DomainLimits::default(),
+    );
+    if let DomainMode::Proxy(proxy) = &mut plain.mode {
+        proxy.http2 = false;
+    }
+    cfg.domains.push(plain);
+    config_engine.save_local(cfg).expect("save");
+
+    let proxy = ReverseProxy::builder()
+        .upstream_tls_config(build_rustls_client_config(&[up_der], &[]))
+        .build();
+    let inspect = proxy.clone();
+    let server = L7Server::builder(config_engine)
+        .reverse_proxy(proxy)
+        .http_bind("127.0.0.1:0".parse().expect("addr"))
+        .https_bind("127.0.0.1:0".parse().expect("addr"))
+        .bind_and_spawn()
+        .await
+        .expect("bind L7Server");
+
+    let fetch = |host: &'static str, path: String, body: &'static [u8]| {
+        let addr = server.http_addr();
+        async move {
+            let tcp = TcpStream::connect(addr).await.expect("connect");
+            let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
+                .await
+                .expect("handshake");
+            tokio::spawn(conn);
+            let req = Request::builder()
+                .method(if body.is_empty() {
+                    Method::GET
+                } else {
+                    Method::POST
+                })
+                .uri(path)
+                .header(HOST, host)
+                .body(Full::new(Bytes::from_static(body)))
+                .expect("req");
+            let resp = sender.send_request(req).await.expect("resp");
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = resp.into_body().collect().await.expect("body").to_bytes();
+            String::from_utf8(body.to_vec()).expect("utf8")
+        }
+    };
+
+    let first = fetch("multiplexed.example.com", "/warm?x=1".to_owned(), b"").await;
+    assert_eq!(
+        first,
+        "HTTP/2.0|multiplexed.example.com|multiplexed.example.com|/warm|0"
+    );
+
+    let burst: Vec<_> = (0..16)
+        .map(|n| {
+            tokio::spawn(fetch(
+                "multiplexed.example.com",
+                format!("/burst/{n}"),
+                b"payload",
+            ))
+        })
+        .collect();
+    for (n, task) in burst.into_iter().enumerate() {
+        assert_eq!(
+            task.await.expect("join"),
+            format!("HTTP/2.0|multiplexed.example.com|multiplexed.example.com|/burst/{n}|7")
+        );
+    }
+    assert_eq!(
+        accepts.load(Ordering::Acquire),
+        1,
+        "seventeen requests travel over one HTTP/2 connection"
+    );
+    assert_eq!(inspect.pool().connections_created(), 1);
+
+    let plain = fetch("one-by-one.example.com", "/plain".to_owned(), b"").await;
+    assert_eq!(
+        plain,
+        "HTTP/1.1|one-by-one.example.com|one-by-one.example.com|/plain|0"
+    );
+    assert_eq!(accepts.load(Ordering::Acquire), 2);
+
+    server.shutdown().await;
+}

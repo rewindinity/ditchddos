@@ -212,6 +212,51 @@ async fn static_hosting_serves_index_mimes_streams_and_blocks_all_traversal_vect
     let decompressed = gunzip_bytes(&body).await;
     assert_eq!(decompressed, root_html.as_bytes());
 
+    // 1b. Files carry validators, and a matching conditional request is answered with 304.
+    let (status, headers, _) =
+        send_h1_request(addr, Method::GET, "static.example.com", "/docs/", &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    let etag = headers
+        .get(ETAG)
+        .and_then(|v| v.to_str().ok())
+        .expect("etag")
+        .to_owned();
+    let modified = headers
+        .get(http::header::LAST_MODIFIED)
+        .and_then(|v| v.to_str().ok())
+        .expect("last-modified")
+        .to_owned();
+    for condition in [
+        ("if-none-match", etag.as_str()),
+        ("if-modified-since", modified.as_str()),
+    ] {
+        let (status, headers, body) = send_h1_request(
+            addr,
+            Method::GET,
+            "static.example.com",
+            "/docs/",
+            &[condition],
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_MODIFIED, "{condition:?}");
+        assert!(body.is_empty());
+        assert_eq!(
+            headers.get(ETAG).and_then(|v| v.to_str().ok()),
+            Some(etag.as_str())
+        );
+        assert!(headers.get(CONTENT_LENGTH).is_none());
+    }
+    let (status, _, body) = send_h1_request(
+        addr,
+        Method::GET,
+        "static.example.com",
+        "/docs/",
+        &[("if-none-match", "\"stale\"")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_ref(), b"<h1>Docs Home</h1>");
+
     // 2. Subdirectory `index.html` resolution with and without trailing slash.
     for path in ["/docs/", "/docs"] {
         let (st, hdrs, b) =
@@ -1006,6 +1051,147 @@ async fn streaming_gzip_compresses_text_above_1kb_across_h1_h2_and_h3_without_do
         );
         endpoint.close(0u32.into(), b"done");
     }
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn cached_text_is_kept_once_per_coding_and_served_in_the_densest_one_accepted() {
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let upstream_addr = upstream_listener.local_addr().expect("addr");
+    let origin_hits = Arc::new(Mutex::new(0usize));
+    let hits_bg = Arc::clone(&origin_hits);
+    let page: Bytes = "<p>The quick brown fox jumps over the lazy dog.</p>\n"
+        .repeat(400)
+        .into();
+    let page_bg = page.clone();
+
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = upstream_listener.accept().await {
+            let hits = Arc::clone(&hits_bg);
+            let page = page_bg.clone();
+            tokio::spawn(async move {
+                let svc = service_fn(move |_req: Request<Incoming>| {
+                    let hits = Arc::clone(&hits);
+                    let page = page.clone();
+                    async move {
+                        *hits.lock().expect("lock") += 1;
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .header(CONTENT_TYPE, "text/css")
+                                .header(CACHE_CONTROL, "public, max-age=60")
+                                .body(Full::new(page))
+                                .expect("resp"),
+                        )
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let tmp = TempDir::new().expect("tempdir");
+    let layout = DirectoryLayout::new(tmp.path());
+    layout.ensure_directories().expect("dirs");
+    let config_engine = ConfigEngine::load_or_init_local(layout.config_file()).expect("cfg");
+    let mut cfg = DitchConfig::default();
+    cfg.domains.push(make_domain(
+        "dense.example.com",
+        DomainMode::proxy(format!("http://{upstream_addr}")),
+        OptimizationConfig::default(),
+    ));
+    cfg.domains.push(make_domain(
+        "gzip-only.example.com",
+        DomainMode::proxy(format!("http://{upstream_addr}")),
+        OptimizationConfig {
+            brotli_enabled: false,
+            zstd_enabled: false,
+            ..OptimizationConfig::default()
+        },
+    ));
+    config_engine.save_local(cfg).expect("save");
+
+    let server = L7Server::builder(config_engine)
+        .http_bind("127.0.0.1:0".parse().expect("addr"))
+        .https_bind("127.0.0.1:0".parse().expect("addr"))
+        .bind_and_spawn()
+        .await
+        .expect("spawn server");
+    let addr = server.http_addr();
+
+    let get = |host: &'static str, accept: &'static str| async move {
+        let headers: &[(&str, &str)] = if accept.is_empty() {
+            &[]
+        } else {
+            &[("accept-encoding", accept)]
+        };
+        let (status, headers, body) =
+            send_h1_request(addr, Method::GET, host, "/site.css", headers).await;
+        assert_eq!(status, StatusCode::OK);
+        let coding = headers
+            .get(CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("identity")
+            .to_owned();
+        let cache = headers
+            .get(&X_CACHE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        assert_eq!(
+            headers.get(VARY).and_then(|v| v.to_str().ok()),
+            Some("Accept-Encoding")
+        );
+        (coding, cache, body)
+    };
+    let unbrotli = |body: &[u8]| {
+        let mut out = Vec::new();
+        brotli::BrotliDecompress(&mut &body[..], &mut out).expect("valid brotli");
+        out
+    };
+
+    let (coding, cache, body) = get("dense.example.com", "gzip, deflate, br, zstd").await;
+    assert_eq!((coding.as_str(), cache.as_str()), ("zstd", "MISS"));
+    assert_eq!(zstd::decode_all(&body[..]).expect("valid zstd"), page);
+    assert!(body.len() < page.len() / 4);
+
+    let (coding, cache, again) = get("dense.example.com", "zstd").await;
+    assert_eq!((coding.as_str(), cache.as_str()), ("zstd", "HIT"));
+    assert_eq!(again, body, "the stored variant is served, not a new one");
+
+    let (coding, cache, body) = get("dense.example.com", "gzip, br").await;
+    assert_eq!((coding.as_str(), cache.as_str()), ("br", "HIT"));
+    assert_eq!(unbrotli(&body), page);
+
+    let (coding, cache, body) = get("dense.example.com", "gzip, zstd;q=0").await;
+    assert_eq!((coding.as_str(), cache.as_str()), ("gzip", "HIT"));
+    assert_eq!(gunzip_bytes(&body).await, page);
+
+    let (coding, cache, body) = get("dense.example.com", "").await;
+    assert_eq!((coding.as_str(), cache.as_str()), ("identity", "HIT"));
+    assert_eq!(body, page);
+
+    let (status, headers, body) = send_h1_request(
+        addr,
+        Method::GET,
+        "dense.example.com",
+        "/site.css",
+        &[("accept-encoding", "zstd"), ("range", "bytes=3-9")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+    assert!(headers.get(CONTENT_ENCODING).is_none());
+    assert_eq!(body, page.slice(3..=9));
+    assert_eq!(*origin_hits.lock().expect("lock"), 1);
+
+    let (coding, cache, body) = get("gzip-only.example.com", "gzip, br, zstd").await;
+    assert_eq!((coding.as_str(), cache.as_str()), ("gzip", "MISS"));
+    assert_eq!(gunzip_bytes(&body).await, page);
+    let (coding, _, body) = get("gzip-only.example.com", "br").await;
+    assert_eq!(coding, "identity");
+    assert_eq!(body, page);
 
     server.shutdown().await;
 }

@@ -50,7 +50,7 @@ function inspector(name) {
               cell: (entry) => el("div.domain-cell", el("span.mono", entry.uri), el("span.hint", entry.host)),
             },
             { title: t("Tier"), cell: (entry) => (entry.tier === "disk" ? pill("idle", t("Disk")) : pill("good", t("Memory"))) },
-            { title: t("Variant"), cell: (entry) => (entry.variant === "gzip" ? "gzip" : t("Plain")) },
+            { title: t("Variant"), cell: (entry) => (entry.variant === "identity" ? t("Plain") : entry.variant) },
             { title: t("Status"), cell: (entry) => (entry.status ? String(entry.status) : "") },
             { title: t("Size"), cell: (entry) => bytes(entry.bytes) },
             { title: t("Age"), cell: (entry) => (entry.age_secs === null || entry.age_secs === undefined ? "" : duration(entry.age_secs)) },

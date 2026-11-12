@@ -32,6 +32,8 @@ const EXPIRED_RETENTION_SECS: u64 = 300;
 pub enum CacheVariant {
     Identity,
     Gzip,
+    Brotli,
+    Zstd,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -240,7 +242,7 @@ pub(crate) enum CollapseOutcome {
     Pending,
     Ready {
         identity: Arc<CachedResponse>,
-        gzip: Option<Arc<CachedResponse>>,
+        encoded: Option<(CacheVariant, Arc<CachedResponse>)>,
     },
     Stale(Arc<CachedResponse>),
     Release,
@@ -262,11 +264,11 @@ impl CollapseLeaderGuard {
     pub(crate) fn complete(
         mut self,
         identity: Arc<CachedResponse>,
-        gzip: Option<Arc<CachedResponse>>,
+        encoded: Option<(CacheVariant, Arc<CachedResponse>)>,
     ) {
         self.completed = true;
         self.inflight.remove(&self.key);
-        let _ = self.tx.send(CollapseOutcome::Ready { identity, gzip });
+        let _ = self.tx.send(CollapseOutcome::Ready { identity, encoded });
     }
 
     pub(crate) fn complete_stale(mut self, stale: Arc<CachedResponse>) {
@@ -333,6 +335,8 @@ impl CacheVariant {
         match self {
             Self::Identity => "identity",
             Self::Gzip => "gzip",
+            Self::Brotli => "br",
+            Self::Zstd => "zstd",
         }
     }
 }
@@ -485,6 +489,16 @@ impl ResponseCache {
         } else {
             None
         }
+    }
+
+    /// One caller at a time compresses a variant; the others serve what is already there.
+    pub(crate) fn try_begin_derive(&self, variant_key: &CacheKey) -> Option<RevalidationGuard> {
+        self.revalidating
+            .insert(variant_key.clone())
+            .then(|| RevalidationGuard {
+                key: variant_key.clone(),
+                revalidating: Arc::clone(&self.revalidating),
+            })
     }
 
     pub fn invalidate_domain(&self, domain_or_host: &str) {

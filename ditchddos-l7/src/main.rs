@@ -17,6 +17,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 /// Set once the L7 listeners exist; reloads before that have nothing of theirs to refresh.
 type LateRefresh = Arc<OnceLock<NodeRefresh>>;
 

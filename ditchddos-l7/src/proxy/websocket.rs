@@ -442,7 +442,7 @@ pub(crate) async fn handle_websocket_upgrade(
         &mut parts.headers,
         ctx.client(),
         ctx.connection().is_encrypted(),
-        &client_host,
+        HeaderValue::from_str(&client_host).ok(),
     );
     crate::edge::rewrite_request(&mut parts);
 

@@ -600,6 +600,10 @@ pub struct ProxyConfig {
     pub ca_path: Option<PathBuf>,
     /// Server name sent to HTTPS backends instead of their host.
     pub sni: Option<String>,
+    /// Speaks HTTP/2 to HTTPS backends that select it through ALPN.
+    pub http2: bool,
+    /// Idle HTTP/1.1 connections kept per backend. `0` closes each connection after its request.
+    pub keepalive_connections: usize,
 }
 
 impl Default for ProxyConfig {
@@ -615,6 +619,8 @@ impl Default for ProxyConfig {
             verify_tls: true,
             ca_path: None,
             sni: None,
+            http2: true,
+            keepalive_connections: crate::proxy::pool::DEFAULT_POOL_MAX_IDLE_PER_ORIGIN,
         }
     }
 }
@@ -803,8 +809,12 @@ pub struct OptimizationConfig {
     pub cache_ttl_secs: u64,
     pub override_cache_control: bool,
     pub cached_extensions: Vec<String>,
+    /// Switches all response compression.
     pub gzip_enabled: bool,
     pub gzip_min_bytes: usize,
+    /// Cached responses are also kept in these codings for clients that accept them.
+    pub brotli_enabled: bool,
+    pub zstd_enabled: bool,
     pub cache: super::CacheConfig,
 }
 
@@ -826,6 +836,8 @@ impl Default for OptimizationConfig {
             ],
             gzip_enabled: true,
             gzip_min_bytes: 1024,
+            brotli_enabled: true,
+            zstd_enabled: true,
             cache: super::CacheConfig::default(),
         }
     }

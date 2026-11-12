@@ -6,7 +6,8 @@ use arc_swap::ArcSwap;
 use quinn_proto::crypto::rustls::QuicServerConfig;
 use rustls::ProtocolVersion;
 use rustls::server::{
-    ClientHello, ResolvesServerCert, ServerSessionMemoryCache, StoresServerSessions,
+    ClientHello, ProducesTickets, ResolvesServerCert, ServerSessionMemoryCache,
+    StoresServerSessions,
 };
 use rustls::sign::CertifiedKey;
 use serde::{Deserialize, Serialize};
@@ -359,6 +360,8 @@ impl TlsPolicyMatrix {
                 let session_cache: Arc<dyn StoresServerSessions> = Arc::new(
                     GenerationSessionCache::new(Arc::clone(&cert_registry), 1024),
                 );
+                let ticketer: Arc<dyn ProducesTickets> =
+                    Arc::new(GenerationTicketer::new(Arc::clone(&cert_registry)));
                 let resolver: Arc<dyn ResolvesServerCert> = Arc::new(DynamicSniResolver::new(
                     config_engine.clone(),
                     Arc::clone(&cert_registry),
@@ -376,6 +379,9 @@ impl TlsPolicyMatrix {
                                 .with_cert_resolver(Arc::clone(&resolver));
 
                         server_cfg.alpn_protocols = alpn.alpn_bytes();
+                        // Tickets carry resumption without the cache's lock on every
+                        // handshake; the cache is left for TLS 1.2 clients that resume by ID.
+                        server_cfg.ticketer = Arc::clone(&ticketer);
                         server_cfg.session_storage = Arc::clone(&session_cache);
                         Ok(Arc::new(server_cfg))
                     };
@@ -501,6 +507,65 @@ impl TlsPolicyMatrix {
     #[must_use]
     pub fn config_engine(&self) -> &ConfigEngine {
         &self.config_engine
+    }
+}
+
+/// Issues stateless tickets under keys that are replaced whenever [`CertRegistry`] hot-swaps
+/// certificates, as [`GenerationSessionCache`] replaces its store. Each row of server
+/// configurations has its own, so a session never resumes under another TLS version policy.
+struct GenerationTicketer {
+    cert_registry: Arc<CertRegistry>,
+    observed_generation: AtomicU64,
+    /// `None` after the key generator failed, which turns tickets off until the next swap.
+    inner: ArcSwap<Option<Arc<dyn ProducesTickets>>>,
+}
+
+impl fmt::Debug for GenerationTicketer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GenerationTicketer").finish_non_exhaustive()
+    }
+}
+
+impl GenerationTicketer {
+    fn new(cert_registry: Arc<CertRegistry>) -> Self {
+        Self {
+            observed_generation: AtomicU64::new(cert_registry.generation()),
+            cert_registry,
+            inner: ArcSwap::from_pointee(rustls::crypto::ring::Ticketer::new().ok()),
+        }
+    }
+
+    fn current(&self) -> Option<Arc<dyn ProducesTickets>> {
+        let latest = self.cert_registry.generation();
+        let seen = self.observed_generation.load(Ordering::Acquire);
+        if latest != seen
+            && self
+                .observed_generation
+                .compare_exchange(seen, latest, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            self.inner
+                .store(Arc::new(rustls::crypto::ring::Ticketer::new().ok()));
+        }
+        Option::clone(&self.inner.load())
+    }
+}
+
+impl ProducesTickets for GenerationTicketer {
+    fn enabled(&self) -> bool {
+        true
+    }
+
+    fn lifetime(&self) -> u32 {
+        self.current().map_or(0, |ticketer| ticketer.lifetime())
+    }
+
+    fn encrypt(&self, plain: &[u8]) -> Option<Vec<u8>> {
+        self.current()?.encrypt(plain)
+    }
+
+    fn decrypt(&self, cipher: &[u8]) -> Option<Vec<u8>> {
+        self.current()?.decrypt(cipher)
     }
 }
 

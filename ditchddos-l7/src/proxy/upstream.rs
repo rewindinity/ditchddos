@@ -1,4 +1,4 @@
-use super::pool::{ParsedBackendTarget, UpstreamPool, UpstreamTls};
+use super::pool::{OriginPool, ParsedBackendTarget, UpstreamPool, UpstreamTls};
 use super::{BackendProbe, ProxyError, probe_target};
 use crate::config::{Balancing, DomainLimits, ProxyConfig};
 use crate::uptime::{BackendHealth, HealthTracker};
@@ -7,8 +7,8 @@ use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::net::IpAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tracing::{debug, warn};
 
@@ -18,6 +18,7 @@ const STALE_PROBE_INTERVALS: u64 = 3;
 
 pub(crate) struct Member {
     pub(crate) target: ParsedBackendTarget,
+    connections: OnceLock<Arc<OriginPool>>,
     url: String,
     weight: u32,
     backup: bool,
@@ -26,6 +27,13 @@ pub(crate) struct Member {
     down_until_ms: AtomicU64,
     probe_failing: AtomicBool,
     probed_at_ms: AtomicU64,
+}
+
+impl Member {
+    pub(crate) fn connections(&self, pool: &UpstreamPool) -> &Arc<OriginPool> {
+        self.connections
+            .get_or_init(|| pool.origin(&self.target.origin))
+    }
 }
 
 pub(crate) struct Group {
@@ -65,6 +73,7 @@ impl Group {
             .map(|(url, weight, backup)| {
                 Ok(Member {
                     target: ParsedBackendTarget::parse(url)?.with_tls(tls.clone()),
+                    connections: OnceLock::new(),
                     url: url.to_string(),
                     weight: weight.max(1),
                     backup,

@@ -169,14 +169,29 @@ impl CompiledConfig {
 #[derive(Default)]
 pub(super) struct PolicyCache {
     current: ArcSwapOption<CompiledConfig>,
+    /// After a reload one worker compiles and the rest wait for its result.
+    compiling: std::sync::Mutex<()>,
 }
 
 impl PolicyCache {
+    fn cached(&self, config: &Arc<DitchConfig>) -> Option<Arc<CompiledConfig>> {
+        self.current
+            .load()
+            .as_ref()
+            .filter(|compiled| Arc::ptr_eq(&compiled.config, config))
+            .map(Arc::clone)
+    }
+
     pub(super) fn for_config(&self, config: &Arc<DitchConfig>) -> Arc<CompiledConfig> {
-        if let Some(compiled) = &*self.current.load()
-            && Arc::ptr_eq(&compiled.config, config)
-        {
-            return Arc::clone(compiled);
+        if let Some(compiled) = self.cached(config) {
+            return compiled;
+        }
+        let _compiling = self
+            .compiling
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(compiled) = self.cached(config) {
+            return compiled;
         }
 
         let compiled = Arc::new(CompiledConfig::new(config));

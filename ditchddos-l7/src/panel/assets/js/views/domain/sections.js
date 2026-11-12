@@ -138,9 +138,11 @@ export function upstreamEditor(domain, touch, health) {
         field(t("Kept out for (seconds)"), numberInput(proxy.fail_cooldown_secs ?? 10, set("fail_cooldown_secs"))),
         field(t("Health check path"), input(proxy.health_path ?? "", (value) => set("health_path")(value.trim() || null), { class: "input mono", placeholder: t("Off") }), t("A GET every interval while the domain has traffic.")),
         field(t("Health check every (seconds)"), numberInput(proxy.health_interval_secs ?? 10, set("health_interval_secs"), { min: 1 })),
+        field(t("Idle connections kept per backend"), numberInput(proxy.keepalive_connections ?? 64, set("keepalive_connections"), { min: 0 }), t("0 closes each connection after its request.")),
       ),
       el("h3.subhead", t("HTTPS backends")),
       toggle(proxy.verify_tls ?? true, set("verify_tls"), t("Verify backend certificates")),
+      toggle(proxy.http2 ?? true, set("http2"), t("Use HTTP/2 when the backend offers it")),
       el(
         "div.field-grid",
         field(t("CA file"), input(proxy.ca_path ?? "", (value) => set("ca_path")(value.trim() || null), { class: "input mono", placeholder: t("System roots") })),
@@ -656,6 +658,8 @@ export function optimizationSection(view, touch) {
     t("Speed & Cache Rules"),
     t("Rules are evaluated top-to-bottom and the first match decides. Without explicit rules, the cached file types list acts as one rule."),
     toggle(optimization.gzip_enabled, set("gzip_enabled"), t("Compress text responses with gzip")),
+    toggle(optimization.brotli_enabled ?? true, set("brotli_enabled"), t("Also keep cached text as Brotli")),
+    toggle(optimization.zstd_enabled ?? true, set("zstd_enabled"), t("Also keep cached text as Zstandard")),
     toggle(optimization.cache_enabled, set("cache_enabled"), t("Enable response cache")),
     toggle(
       optimization.override_cache_control,
