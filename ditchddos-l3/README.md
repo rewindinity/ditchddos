@@ -80,8 +80,9 @@ and the L7 log and the panel repeat it. `offload` runs on the NIC itself.
 
 Pins are created `0600` for root, and opening one needs read and write permission on it. When a
 `ditchddos` group exists (the L7 `make install` creates it), `attach` gives that group the pin
-directory (`0750`) and every pin (`0660`), and adds search permission for others to the bpffs root,
-which systemd mounts `0700`. `-g GROUP` names another group. Created the group after attaching? Attach
+directory (`0750`) and every map pin (`0660`), and adds search permission for others to the bpffs root,
+which systemd mounts `0700`. The `link_*` and `tc_*` pins stay `0600`, because opening a link is
+enough to detach it. `-g GROUP` names another group. Created the group after attaching? Attach
 again, or `systemctl reload ditchddos-xdp@IFACE`.
 
 ## Filters
@@ -116,7 +117,7 @@ a bucket that another CPU created in the meantime, so neither hands out a second
 | Preset         | Drops                                                                      |
 | -------------- | -------------------------------------------------------------------------- |
 | `anti_amp`     | UDP from a reflector port, unless it lands on an ephemeral port            |
-| `tls_anomaly`  | On 443/tcp, a ClientHello with an impossible record version or length      |
+| `tls_anomaly`  | On the SYN proxy's ports, a ClientHello with an impossible version or length |
 | `quic_anomaly` | On the QUIC ports, packets whose connection ID this server never issued (below) |
 | `synflood`     | SYNs over `syn_pps`, and SYN-ACKs aimed at a port below the ephemeral range |
 | `icmp`         | Echo over `icmp_pps`, routing tricks, Path MTU messages below the minimum  |

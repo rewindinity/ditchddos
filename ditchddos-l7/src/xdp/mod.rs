@@ -24,6 +24,7 @@ pub use maps::{
     PRESET_TLS_ANOMALY, PROXY_MAPS, QuicCell, STAT_MALFORMED, STAT_NON_IP, STAT_PASSED,
     STAT_WHITELISTED, SynProxyCell, XdpError, XdpMaps,
 };
+use maps::{LIMIT_MAX_BURST, LIMIT_MAX_PPS, LIMIT_MAX_RATE_BYTES};
 pub use offload::{spawn_offload, xdp_only_sets};
 pub use synproxy::{AutoSwitch, SynProxyController, listener_ports};
 
@@ -100,15 +101,15 @@ impl XdpLimitValues {
         v6_ban_prefix: u8,
     ) -> Self {
         Self {
-            rate_bytes: limits.rate_bytes,
-            rate_burst: limits.rate_burst,
-            syn_pps: limits.syn_pps,
-            syn_burst: limits.syn_burst,
-            icmp_pps: limits.icmp_pps,
-            icmp_burst: limits.icmp_burst,
+            rate_bytes: limits.rate_bytes.min(LIMIT_MAX_RATE_BYTES),
+            rate_burst: limits.rate_burst.min(LIMIT_MAX_BURST),
+            syn_pps: limits.syn_pps.min(LIMIT_MAX_PPS),
+            syn_burst: limits.syn_burst.min(LIMIT_MAX_BURST),
+            icmp_pps: limits.icmp_pps.min(LIMIT_MAX_PPS),
+            icmp_burst: limits.icmp_burst.min(LIMIT_MAX_BURST),
             icmp_errors: u64::from(limits.icmp_errors),
-            frag_pps: limits.frag_pps,
-            frag_burst: limits.frag_burst,
+            frag_pps: limits.frag_pps.min(LIMIT_MAX_PPS),
+            frag_burst: limits.frag_burst.min(LIMIT_MAX_BURST),
             amp_ephemeral: limits.amp_ephemeral.unwrap_or(ephemeral_floor),
             v4_prefix: limits.v4_prefix,
             v6_prefix: limits.v6_prefix,

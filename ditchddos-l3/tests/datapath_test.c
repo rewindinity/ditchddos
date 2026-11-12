@@ -331,6 +331,12 @@ static __u32 tls_hello(__u8 *out, __u8 record_major, __u8 record_minor, __u16 re
 	return size;
 }
 
+static void list_port(__u32 port, __u8 listed)
+{
+	if (bpf_map_update_elem(synproxy_ports, &port, &listed, BPF_ANY))
+		abort();
+}
+
 static void test_a_real_hello_passes(void)
 {
 	__u32 src = v4("192.0.2.40");
@@ -370,6 +376,9 @@ static void test_a_hello_with_impossible_fields_drops(void)
 
 	tls_hello(hello, 3, 4, 508, 3, 3, size);
 	CHECK(tcp_v4(src, 8443, TCP_PSH | TCP_ACK, hello, size) == XDP_PASS_RESULT);
+	list_port(8443, 1);
+	CHECK(tcp_v4(src, 8443, TCP_PSH | TCP_ACK, hello, size) == XDP_DROP_RESULT);
+	list_port(8443, 0);
 	set_preset(PRESET_TLS_ANOMALY, 0);
 	CHECK(tcp_v4(src, 443, TCP_PSH | TCP_ACK, hello, size) == XDP_PASS_RESULT);
 	set_preset(PRESET_TLS_ANOMALY, 1);
@@ -421,13 +430,16 @@ static void test_quic_initials_must_be_padded(void)
 	CHECK(udp_v4(src, CLIENT_PORT, 443, q, 1199) == XDP_DROP_RESULT);
 	CHECK(udp_v4(src, CLIENT_PORT, 443, q, 200) == XDP_DROP_RESULT);
 	CHECK(udp_v4(src, CLIENT_PORT, 9443, q, 200) == XDP_PASS_RESULT);
+	list_port(9443, 1);
+	CHECK(udp_v4(src, CLIENT_PORT, 9443, q, 200) == XDP_DROP_RESULT);
+	list_port(9443, 0);
 
 	quic_long_header(q, 0xd0, 0x6b3343cf, 8, sizeof(q));
 	CHECK(udp_v4(src, CLIENT_PORT, 443, q, 200) == XDP_DROP_RESULT);
 
 	quic_long_header(q, 0xc0, 1, 21, sizeof(q));
 	CHECK(udp_v4(src, CLIENT_PORT, 443, q, 1200) == XDP_DROP_RESULT);
-	CHECK(stat_total(PRESET_QUIC_ANOMALY) == before + 4);
+	CHECK(stat_total(PRESET_QUIC_ANOMALY) == before + 5);
 
 	quic_long_header(q, 0xc0, 1, 8, sizeof(q));
 	set_preset(PRESET_QUIC_ANOMALY, 0);
@@ -870,6 +882,8 @@ static void test_vlan_tags_cannot_bypass_the_filter(void)
 {
 	__u16 single[] = { htons(ETH_P_8021Q) };
 	__u16 stacked[] = { htons(ETH_P_8021AD), htons(ETH_P_8021Q) };
+	__u16 triple[] = { htons(ETH_P_8021AD), htons(ETH_P_8021Q), htons(ETH_P_8021Q) };
+	__u64 malformed;
 	__u32 banned_source = v4("192.0.2.63"), clean = v4("192.0.2.64");
 	__u8 frame_bytes[16];
 
@@ -878,6 +892,9 @@ static void test_vlan_tags_cannot_bypass_the_filter(void)
 	CHECK(tagged(banned_source, stacked, 2) == XDP_DROP_RESULT);
 	CHECK(tagged(clean, single, 1) == XDP_PASS_RESULT);
 	CHECK(tagged(clean, stacked, 2) == XDP_PASS_RESULT);
+	malformed = stat_total(STAT_MALFORMED);
+	CHECK(tagged(clean, triple, 3) == XDP_DROP_RESULT);
+	CHECK(stat_total(STAT_MALFORMED) == malformed + 1);
 
 	memset(frame_bytes, 0, sizeof(frame_bytes));
 	((struct ethhdr *)frame_bytes)->h_proto = htons(ETH_P_8021Q);
@@ -1575,7 +1592,13 @@ static struct synack check_synack(const struct frame *out, const struct syn_spec
 		CHECK(fold(sum_bytes((const __u8 *)ip, sizeof(*ip))) == 0xffff);
 		sum = sum_bytes((const __u8 *)&ip->saddr, 8) + htons(6) + htons((__u16)tcp_size);
 	}
-	CHECK(out->size == l4 + tcp_size);
+	if (l4 + tcp_size < ETH_ZLEN) {
+		CHECK(out->size == ETH_ZLEN);
+		for (__u32 i = l4 + tcp_size; i < ETH_ZLEN; i++)
+			CHECK(out->bytes[i] == 0);
+	} else {
+		CHECK(out->size == l4 + tcp_size);
+	}
 	th = (const void *)(out->bytes + l4);
 	CHECK(fold(sum + sum_bytes((const __u8 *)th, tcp_size)) == 0xffff);
 	CHECK(ntohs(th->source) == SYN_PORT && ntohs(th->dest) == spec->sport);
@@ -2522,6 +2545,7 @@ int main(int argc, char **argv)
 	for (__u32 id = PRESET_DITCHDDOS; id <= PRESET_MANUAL_BLOCK; id++)
 		set_preset(id, 1);
 	reset_limits();
+	list_port(443, 1);
 
 	test_clean_traffic_passes();
 	test_malformed_frames_drop();

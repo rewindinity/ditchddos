@@ -53,6 +53,8 @@ char LICENSE[] SEC("license") = "Dual MIT/GPL";
 #define SYNACK_TTL 64
 #define SYNACK_TCP_SHORT 24
 #define SYNACK_TCP_LONG 40
+/* ETH_ZLEN less an untagged IPv4 reply without timestamps. */
+#define SYNACK_PADDING 2
 
 /* The low bits of a cookie: MSS index, counter parity, key slot. The hash fills the rest. */
 #define COOKIE_LOW_BITS 0xf
@@ -790,8 +792,9 @@ static __always_inline __u32 judge_tcp(struct parsed *p, void *data_end,
 		}
 	}
 
-	if (bpf_ntohs(th->dest) == HTTPS_PORT && th->doff >= 5 && preset_on(PRESET_TLS_ANOMALY) &&
-	    tls_anomaly(th, p, data_end))
+	/* The port is looked up last: few packets get past the byte checks. */
+	if (th->doff >= 5 && preset_on(PRESET_TLS_ANOMALY) && tls_anomaly(th, p, data_end) &&
+	    port_listed(&xdp_synproxy_ports, th->dest))
 		return PRESET_TLS_ANOMALY;
 	return NOT_DROPPED;
 }
@@ -834,7 +837,8 @@ static __always_inline __u32 judge_udp(struct xdp_md *ctx, struct parsed *p, voi
 		}
 		return verdict & 0xff;
 	}
-	if (port == HTTPS_PORT && quic_anomaly(uh, data_end))
+	if (quic_anomaly(uh, data_end) &&
+	    ((quic && quic_port(quic, port)) || port_listed(&xdp_synproxy_ports, uh->dest)))
 		return PRESET_QUIC_ANOMALY;
 	return NOT_DROPPED;
 }
@@ -1248,7 +1252,7 @@ static __always_inline int synproxy_answer(struct xdp_md *ctx, struct parsed *p,
 	__u8 mac[ETH_ALEN];
 	struct ethhdr *eth;
 	void *l3, *l4;
-	long frame, length;
+	long frame, length, padding = 0;
 
 	if ((void *)(th + 1) > data_end)
 		return NO_VERDICT;
@@ -1322,6 +1326,11 @@ static __always_inline int synproxy_answer(struct xdp_md *ctx, struct parsed *p,
 
 	l3_offset = p->l3_offset;
 	frame = (long)l3_offset + (is_v4 ? sizeof(struct iphdr) : sizeof(struct ipv6hdr)) + tcp_size;
+	/* Not every XDP_TX path pads a runt, and only the short untagged IPv4 reply is one. */
+	if (frame < ETH_ZLEN) {
+		padding = ETH_ZLEN - frame;
+		frame = ETH_ZLEN;
+	}
 	data = (void *)(long)ctx->data;
 	data_end = (void *)(long)ctx->data_end;
 	/* In C clang subtracts the 32-bit context fields, which the verifier refuses for pointers. */
@@ -1375,6 +1384,13 @@ static __always_inline int synproxy_answer(struct xdp_md *ctx, struct parsed *p,
 	}
 
 	__builtin_memcpy(l4, &scratch->reply, SYNACK_TCP_SHORT);
+	if (padding) {
+		__u8 *pad = l4 + SYNACK_TCP_SHORT;
+
+		if ((void *)(pad + SYNACK_PADDING) > data_end)
+			return XDP_DROP;
+		__builtin_memset(pad, 0, SYNACK_PADDING);
+	}
 	if (tcp_size == SYNACK_TCP_LONG) {
 		if (l4 + SYNACK_TCP_LONG > data_end)
 			return XDP_DROP;
@@ -1785,6 +1801,12 @@ int xdp_filter(struct xdp_md *ctx)
 	}
 
 	switch (proto) {
+	case bpf_htons(ETH_P_8021Q):
+	case bpf_htons(ETH_P_8021AD):
+	case bpf_htons(ETH_P_QINQ1):
+		/* A third tag, behind which nothing would be filtered. */
+		count(STAT_MALFORMED);
+		return XDP_DROP;
 	case bpf_htons(ETH_P_IP):
 		return filter_v4(ctx, next, data_end, l3_offset);
 	case bpf_htons(ETH_P_IPV6):

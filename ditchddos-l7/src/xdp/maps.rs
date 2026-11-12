@@ -106,6 +106,11 @@ const QUIC_CONFIG_SIZE: usize = 128;
 const SIPHASH_KEY_SIZE: usize = 16;
 const BUCKET_KEY_SIZE: usize = 16;
 const PORT_SLOTS: u32 = 65_536;
+
+/// What the filter's 64-bit refill arithmetic holds; see `LIMIT_MAX_*` in the header.
+pub(super) const LIMIT_MAX_RATE_BYTES: u64 = 10_000_000_000;
+pub(super) const LIMIT_MAX_PPS: u64 = 10_000_000;
+pub(super) const LIMIT_MAX_BURST: u64 = 1 << 50;
 const QUIC_PORTS: usize = 8;
 pub const SYNPROXY_STAT_SLOTS: usize = 16;
 /// Two cookie periods and slack, as `SYNPROXY_ACK_GRACE_NS` in `ditchddos_maps.h`.
@@ -1652,33 +1657,42 @@ impl XdpMaps {
         counts
     }
 
-    #[must_use]
-    pub fn attached_interfaces(&self) -> Vec<u32> {
+    /// The link pins belong to root alone, since opening one is enough to detach it. Their names
+    /// say where the loader attached, and the kernel says whether a program still runs there: a
+    /// link outlives its interface, and a new interface of that name starts without one.
+    fn attached_links(&self) -> Vec<(u32, u8)> {
         let Ok(entries) = fs::read_dir(&self.pin_dir) else {
             return Vec::new();
         };
         entries
             .flatten()
-            .filter(|entry| {
-                entry
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with(LINK_PIN_PREFIX)
+            .filter_map(|entry| {
+                let name = entry.file_name();
+                let index = sys::interface_index(name.to_str()?.strip_prefix(LINK_PIN_PREFIX)?)?;
+                let mode = sys::xdp_attach_mode(index)?;
+                (mode != 0).then_some((index, mode))
             })
-            .filter_map(|entry| sys::xdp_link_ifindex(&entry.path()).ok().flatten())
+            .collect()
+    }
+
+    #[must_use]
+    pub fn attached_interfaces(&self) -> Vec<u32> {
+        self.attached_links()
+            .into_iter()
+            .map(|(index, _)| index)
             .collect()
     }
 
     /// Each attached interface by name, with how the kernel runs the program there.
     #[must_use]
     pub fn attached(&self) -> Vec<(String, &'static str)> {
-        self.attached_interfaces()
+        self.attached_links()
             .into_iter()
-            .map(|index| {
-                let mode = match sys::xdp_attach_mode(index) {
-                    Some(1) => ATTACH_NATIVE,
-                    Some(2) => ATTACH_GENERIC,
-                    Some(3) => "offload",
+            .map(|(index, mode)| {
+                let mode = match mode {
+                    1 => ATTACH_NATIVE,
+                    2 => ATTACH_GENERIC,
+                    3 => "offload",
                     _ => "unknown",
                 };
                 (sys::interface_name(index), mode)
@@ -2017,6 +2031,9 @@ mod tests {
         assert_eq!(c_define("STAT_MALFORMED"), STAT_MALFORMED);
         assert_eq!(c_define("STAT_NON_IP"), STAT_NON_IP);
         assert_eq!(c_define("AMP_PORT_SLOTS"), AMP_PORT_SLOTS);
+        assert!(HEADER.contains(&format!("LIMIT_MAX_PPS {LIMIT_MAX_PPS}ULL")));
+        assert!(HEADER.contains(&format!("LIMIT_MAX_RATE_BYTES {LIMIT_MAX_RATE_BYTES}ULL")));
+        assert!(HEADER.contains("LIMIT_MAX_BURST (1ULL << 50)"));
     }
 
     #[test]

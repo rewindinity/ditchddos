@@ -34,7 +34,7 @@ install_with_libraries() {
 	done
 }
 
-for tool in bash ip mount ping curl sleep cat grep rm seq insmod mkdir sed env sysctl tc ls cp head tail; do
+for tool in bash ip mount ping curl sleep cat grep rm seq insmod mkdir sed env sysctl tc ls cp head tail stat chmod; do
 	install_with_libraries "$(command -v "$tool")" "$root/usr/bin/$tool"
 done
 install_with_libraries "$l3/build/ditchddos-xdp" "$root/ditchddos/ditchddos-xdp"

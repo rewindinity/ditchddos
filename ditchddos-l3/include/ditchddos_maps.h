@@ -125,6 +125,14 @@ struct xdp_limits {
 };
 
 /*
+ * The filter multiplies a rate by up to a second of nanoseconds, and a packet rate by MILLI_TOKENS
+ * before that, in 64 bits. Every writer of a rate or burst keeps to these.
+ */
+#define LIMIT_MAX_RATE_BYTES 10000000000ULL
+#define LIMIT_MAX_PPS 10000000ULL
+#define LIMIT_MAX_BURST (1ULL << 50)
+
+/*
  * xdp_cidr_v4_hint lets a source in a /24 without any rule skip the trie. Whoever adds an IPv4
  * prefix sets its bits before and after the insert, with atomic ORs on the mapped words. The filter
  * trusts the bits only until valid_until_ns, a lease that L7 renews after it has rebuilt them from

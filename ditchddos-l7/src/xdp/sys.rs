@@ -14,7 +14,6 @@ const BPF_OBJ_GET: libc::c_int = 7;
 const BPF_OBJ_GET_INFO_BY_FD: libc::c_int = 15;
 const BPF_MAP_LOOKUP_BATCH: libc::c_int = 24;
 
-const BPF_LINK_TYPE_XDP: u32 = 6;
 
 pub(super) const BPF_MAP_TYPE_ARRAY: u32 = 2;
 pub(super) const BPF_MAP_TYPE_PERCPU_ARRAY: u32 = 6;
@@ -71,17 +70,6 @@ pub(super) struct MapInfo {
     pub map_flags: u32,
 }
 
-/// The leading fields of `struct bpf_link_info`, with the union's `xdp.ifindex` at offset 16.
-#[repr(C)]
-struct LinkInfo {
-    link_type: u32,
-    id: u32,
-    prog_id: u32,
-    pad: u32,
-    xdp_ifindex: u32,
-    union_rest: [u32; 11],
-}
-
 /// # Safety
 /// `T` must be the `bpf_attr` member for `command`, and each pointer in it must stay valid for the
 /// sizes that command reads or writes.
@@ -129,15 +117,6 @@ fn object_info<T>(fd: &OwnedFd, info: &mut T) -> io::Result<()> {
     // SAFETY: `info` is a live buffer of exactly `info_len` bytes.
     unsafe { bpf(BPF_OBJ_GET_INFO_BY_FD, &mut attr)? };
     Ok(())
-}
-
-/// The interface an XDP link is attached to. `None` once that interface is gone.
-pub(super) fn xdp_link_ifindex(path: &Path) -> io::Result<Option<u32>> {
-    let fd = open_pinned(path)?;
-    // SAFETY: every field is a plain integer, for which zero is valid.
-    let mut info: LinkInfo = unsafe { zeroed() };
-    object_info(&fd, &mut info)?;
-    Ok((info.link_type == BPF_LINK_TYPE_XDP && info.xdp_ifindex != 0).then_some(info.xdp_ifindex))
 }
 
 #[derive(Debug)]
@@ -379,6 +358,13 @@ pub(super) fn monotonic_ns() -> u64 {
 }
 
 /// The index stands in for an interface that went away since it was attached.
+pub(super) fn interface_index(name: &str) -> Option<u32> {
+    let name = CString::new(name).ok()?;
+    // SAFETY: the name is NUL-terminated and lives through the call.
+    let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+    (index != 0).then_some(index)
+}
+
 pub(super) fn interface_name(index: u32) -> String {
     let mut name = [0 as libc::c_char; libc::IF_NAMESIZE];
     // SAFETY: the buffer holds IF_NAMESIZE bytes, which is what the call writes at most.

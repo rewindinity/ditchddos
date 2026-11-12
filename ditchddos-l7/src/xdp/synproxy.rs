@@ -1,6 +1,6 @@
 use super::XdpMaps;
 use super::maps::{
-    QuicCell, SYNPROXY_AUTO, SYNPROXY_OFF, SYNPROXY_ON, SYNPROXY_STAT_SYN, XdpError,
+    LIMIT_MAX_BURST, LIMIT_MAX_PPS, QuicCell, SYNPROXY_AUTO, SYNPROXY_OFF, SYNPROXY_ON, SYNPROXY_STAT_SYN, XdpError,
 };
 use crate::cli::OperatingMode;
 use crate::config::{ConfigEngine, DitchConfig, SynProxyConfig, SynProxyMode, UnderAttackSynProxy};
@@ -111,12 +111,12 @@ fn quic_cell(config: &DitchConfig) -> QuicCell {
     QuicCell {
         enabled: quic.enabled,
         ports,
-        initial_pps: quic.initial_pps,
-        initial_burst: quic.initial_burst,
-        unknown_version_pps: quic.unknown_version_pps,
-        unknown_version_burst: quic.unknown_version_burst,
-        cid_pps: quic.cid_pps,
-        cid_burst: quic.cid_burst,
+        initial_pps: quic.initial_pps.min(LIMIT_MAX_PPS),
+        initial_burst: quic.initial_burst.min(LIMIT_MAX_BURST),
+        unknown_version_pps: quic.unknown_version_pps.min(LIMIT_MAX_PPS),
+        unknown_version_burst: quic.unknown_version_burst.min(LIMIT_MAX_BURST),
+        cid_pps: quic.cid_pps.min(LIMIT_MAX_PPS),
+        cid_burst: quic.cid_burst.min(LIMIT_MAX_BURST),
     }
 }
 
@@ -256,10 +256,10 @@ impl SynProxyController {
             cell.mode = mode_cell(mode);
             cell.active = active;
             cell.validated_ttl_secs = synproxy.validated_ttl_secs;
-            cell.synack_max_pps = synproxy.synack_max_pps;
-            cell.synack_burst = synproxy.synack_burst;
-            cell.validated_syn_pps = synproxy.validated_syn_pps;
-            cell.validated_syn_burst = synproxy.validated_syn_burst;
+            cell.synack_max_pps = synproxy.synack_max_pps.min(LIMIT_MAX_PPS);
+            cell.synack_burst = synproxy.synack_burst.min(LIMIT_MAX_BURST);
+            cell.validated_syn_pps = synproxy.validated_syn_pps.min(LIMIT_MAX_PPS);
+            cell.validated_syn_burst = synproxy.validated_syn_burst.min(LIMIT_MAX_BURST);
         })?;
         if before.active != active {
             info!(

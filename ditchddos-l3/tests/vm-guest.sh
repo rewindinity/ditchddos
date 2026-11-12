@@ -211,6 +211,20 @@ scenario_standalone() {
 	xdp preset geoblock off
 	check "drops are counted per preset" output_has 'drop_malicious *[1-9]' xdp status
 
+	mkdir -p /etc
+	echo 'ditchddos:x:990:' >/etc/group
+	chmod 660 "$PINS/link_v0"
+	xdp attach -B -o "$OBJECT" v0 >/dev/null
+	check "the service group can open the maps" [ "$(stat -c %a:%g "$PINS/xdp_limits")" = 660:990 ]
+	check "the links stay with root, also after an older attach" \
+		[ "$(stat -c %a "$PINS/link_v0")" = 600 ]
+	check "the TC programs stay with root" \
+		eval '[ ! -e "$PINS/tc_in_v0" ] || [ "$(stat -c %a "$PINS/tc_in_v0")" = 600 ]'
+	rm /etc/group
+
+	check "a byte rate the filter would overflow on is refused" \
+		output_has 'rate_bytes must be at most' xdp limit rate_bytes 20000000000
+	check "a packet rate too" output_has 'at most' xdp synproxy budget 20000000
 	check "the reply boundary comes from the kernel" output_has 'limit amp_ephemeral *32768' xdp status
 	xdp limit icmp_pps 1 icmp_burst 2
 	check "limits can be changed live" output_has 'limit icmp_pps *1$' xdp limit

@@ -67,15 +67,19 @@ static const struct preset presets[] = {
 struct limit {
 	const char *name;
 	size_t offset;
+	unsigned long long max; /* 0 = none */
 };
 
-#define LIMIT(field) { #field, offsetof(struct xdp_limits, field) }
+#define LIMIT(field, max) { #field, offsetof(struct xdp_limits, field), max }
 
 static const struct limit limits[] = {
-	LIMIT(rate_bytes),  LIMIT(rate_burst),  LIMIT(syn_pps),    LIMIT(syn_burst),
-	LIMIT(icmp_pps),    LIMIT(icmp_burst),  LIMIT(icmp_errors), LIMIT(frag_pps),
-	LIMIT(frag_burst),  LIMIT(amp_ephemeral), LIMIT(v4_prefix), LIMIT(v6_prefix),
-	LIMIT(v6_max_ext),  LIMIT(v6_ban_prefix),
+	LIMIT(rate_bytes, LIMIT_MAX_RATE_BYTES), LIMIT(rate_burst, LIMIT_MAX_BURST),
+	LIMIT(syn_pps, LIMIT_MAX_PPS),		 LIMIT(syn_burst, LIMIT_MAX_BURST),
+	LIMIT(icmp_pps, LIMIT_MAX_PPS),		 LIMIT(icmp_burst, LIMIT_MAX_BURST),
+	LIMIT(icmp_errors, 0),			 LIMIT(frag_pps, LIMIT_MAX_PPS),
+	LIMIT(frag_burst, LIMIT_MAX_BURST),	 LIMIT(amp_ephemeral, 0),
+	LIMIT(v4_prefix, 0),			 LIMIT(v6_prefix, 0),
+	LIMIT(v6_max_ext, 0),			 LIMIT(v6_ban_prefix, 0),
 };
 
 /* 1 Gbit/s per source. Bytes, not packets, or a bulk transfer from one client trips the limit. */
@@ -1141,9 +1145,17 @@ static void grant_entry(const char *path, gid_t gid, mode_t mode)
 		fail("granting group access to %s: %s", path, strerror(errno));
 }
 
+static int is_program_pin(const char *name)
+{
+	return !strncmp(name, DITCHDDOS_LINK_PREFIX, strlen(DITCHDDOS_LINK_PREFIX)) ||
+	       !strncmp(name, TC_INGRESS_PREFIX, strlen(TC_INGRESS_PREFIX)) ||
+	       !strncmp(name, TC_EGRESS_PREFIX, strlen(TC_EGRESS_PREFIX));
+}
+
 /*
  * Pins are created 0600 for their creator, and BPF_OBJ_GET checks read and write permission on the
- * pin itself, so the group needs both on every pin and search permission on the way there.
+ * pin itself, so the group needs both on every map pin and search permission on the way there.
+ * Whoever can open a link can detach it, so those stay with root, also after an older attach.
  */
 static void grant_group_access(gid_t gid)
 {
@@ -1161,6 +1173,11 @@ static void grant_group_access(gid_t gid)
 		if (entry->d_name[0] == '.')
 			continue;
 		pin_path(path, sizeof(path), entry->d_name);
+		if (is_program_pin(entry->d_name)) {
+			if (chmod(path, 0600))
+				fail("restricting %s: %s", path, strerror(errno));
+			continue;
+		}
 		grant_entry(path, gid, 0660);
 	}
 	closedir(dir);
@@ -1325,8 +1342,7 @@ static int cmd_detach(int argc, char **argv)
 	while ((entry = readdir(dir))) {
 		const char *pin = entry->d_name;
 
-		if (strncmp(pin, TC_INGRESS_PREFIX, strlen(TC_INGRESS_PREFIX)) &&
-		    strncmp(pin, TC_EGRESS_PREFIX, strlen(TC_EGRESS_PREFIX)) && !is_link_pin(entry))
+		if (!is_program_pin(pin))
 			continue;
 		names = realloc(names, (count + 1) * sizeof(*names));
 		if (!names)
@@ -1616,9 +1632,13 @@ static unsigned long parse_port(const char *text)
 static void parse_rate(int argc, char **argv, __u64 *rate, __u64 *burst)
 {
 	*rate = parse_count(argv[0]);
+	if (*rate > LIMIT_MAX_PPS)
+		fail("the rate must be at most %llu", LIMIT_MAX_PPS);
 	*burst = argc > 1 ? parse_count(argv[1]) : *rate * 2;
 	if (*rate && *burst < *rate)
 		fail("the burst must be at least the rate");
+	if (*burst > LIMIT_MAX_BURST)
+		fail("the burst must be at most %llu", LIMIT_MAX_BURST);
 }
 
 /* These caps cannot be switched off: a zero in the map stands for the built-in default. */
@@ -1747,6 +1767,8 @@ static int cmd_limit(int argc, char **argv)
 		value = strtoull(argv[i + 1], &end, 10);
 		if (errno || end == argv[i + 1] || *end || *argv[i + 1] == '-')
 			fail("invalid value: %s", argv[i + 1]);
+		if (limit->max && value > limit->max)
+			fail("%s must be at most %llu", limit->name, limit->max);
 		*(__u64 *)((char *)&current + limit->offset) = value;
 	}
 	if (bpf_map_update_elem(fd, &zero, &current, BPF_ANY))
