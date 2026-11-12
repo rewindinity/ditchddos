@@ -138,6 +138,7 @@ static const struct stat_name synproxy_stat_names[] = {
 	{ "validated_pass", SYNPROXY_STAT_VALIDATED_PASS },
 	{ "assign_failed", SYNPROXY_STAT_ASSIGN_FAILED },
 	{ "shape_drop", SYNPROXY_STAT_SHAPE_DROP },
+	{ "validated_capped", SYNPROXY_STAT_VALIDATED_CAPPED },
 };
 
 /* Defaults mirror SynProxyConfig::default() and XdpQuicConfig::default() in ditchddos-l7. */
@@ -147,6 +148,8 @@ static const struct xdp_synproxy_config default_synproxy = {
 	.synack_max_pps = 100000,
 	.synack_burst = 200000,
 	.rcv_wscale = 7,
+	.validated_syn_pps = 100,
+	.validated_syn_burst = 200,
 };
 
 static const __u16 default_synproxy_ports[] = { 80, 443 };
@@ -158,6 +161,8 @@ static const struct xdp_quic_config default_quic = {
 	.initial_burst = 200,
 	.unknown_version_pps = 10,
 	.unknown_version_burst = 20,
+	.cid_pps = 100000,
+	.cid_burst = 200000,
 };
 
 static const char *const synproxy_modes[] = { "off", "on", "auto" };
@@ -218,11 +223,13 @@ static void usage(void)
 	      "  cidr load pass|trust|geoblock|malicious|asn|manual SET_ID FILE\n"
 	      "  synproxy on|off|auto|status\n"
 	      "  synproxy budget PPS [BURST]   (0 = unlimited)\n"
+	      "  synproxy validated PPS [BURST]  (SYNs per validated address that skip it)\n"
 	      "  synproxy port add|del PORT\n"
 	      "  quic on|off|status\n"
 	      "  quic ports PORT...\n"
 	      "  quic initial PPS [BURST]\n"
 	      "  quic unknown PPS [BURST]      (0 drops versions other than 1 and 2)\n"
+	      "  quic cid PPS [BURST]          (packets per connection ID we issued)\n"
 	      "  -B: do not trust local address space, for untrusted private segments\n"
 	      "  -L: attach the TC programs through clsact even where tcx exists\n"
 	      "  -g: group that may open the pins (default: " SERVICE_GROUP " if it exists)\n",
@@ -1491,6 +1498,9 @@ static void print_synproxy(void)
 	printf("synproxy budget %llu pps, burst %llu\n", (unsigned long long)config.synack_max_pps,
 	       (unsigned long long)config.synack_burst);
 	printf("synproxy validated_ttl %llus\n", (unsigned long long)config.validated_ttl_secs);
+	printf("synproxy validated_syn %llu pps, burst %llu\n",
+	       (unsigned long long)(config.validated_syn_pps ?: SYNPROXY_VALIDATED_SYN_PPS),
+	       (unsigned long long)(config.validated_syn_burst ?: SYNPROXY_VALIDATED_SYN_BURST));
 	fd = open_map("xdp_synproxy_ports");
 	print_ports(fd, "synproxy ports");
 	close(fd);
@@ -1545,6 +1555,9 @@ static void print_quic(void)
 	printf("quic unknown_version %llu pps, burst %llu\n",
 	       (unsigned long long)config.unknown_version_pps,
 	       (unsigned long long)config.unknown_version_burst);
+	printf("quic cid %llu pps, burst %llu\n",
+	       (unsigned long long)(config.cid_pps ?: QUIC_CID_PPS),
+	       (unsigned long long)(config.cid_burst ?: QUIC_CID_BURST));
 	printf("quic keys %s\n", keys[0].k0 || keys[0].k1 || keys[1].k0 || keys[1].k1 ?
 					  "set, tags checked" :
 					  "none, tags not checked");
@@ -1608,6 +1621,14 @@ static void parse_rate(int argc, char **argv, __u64 *rate, __u64 *burst)
 		fail("the burst must be at least the rate");
 }
 
+/* These caps cannot be switched off: a zero in the map stands for the built-in default. */
+static void parse_cap(int argc, char **argv, __u64 *rate, __u64 *burst)
+{
+	parse_rate(argc, argv, rate, burst);
+	if (!*rate)
+		fail("the rate must be at least 1");
+}
+
 static int cmd_synproxy(int argc, char **argv)
 {
 	struct xdp_synproxy_config config;
@@ -1632,6 +1653,8 @@ static int cmd_synproxy(int argc, char **argv)
 	read_synproxy(fd, &config);
 	if (!strcmp(argv[1], "budget") && (argc == 3 || argc == 4)) {
 		parse_rate(argc - 2, argv + 2, &config.synack_max_pps, &config.synack_burst);
+	} else if (!strcmp(argv[1], "validated") && (argc == 3 || argc == 4)) {
+		parse_cap(argc - 2, argv + 2, &config.validated_syn_pps, &config.validated_syn_burst);
 	} else if (argc != 2) {
 		usage();
 	} else if (!strcmp(argv[1], "on")) {
@@ -1682,6 +1705,8 @@ static int cmd_quic(int argc, char **argv)
 	} else if (!strcmp(argv[1], "unknown") && (argc == 3 || argc == 4)) {
 		parse_rate(argc - 2, argv + 2, &config.unknown_version_pps,
 			   &config.unknown_version_burst);
+	} else if (!strcmp(argv[1], "cid") && (argc == 3 || argc == 4)) {
+		parse_cap(argc - 2, argv + 2, &config.cid_pps, &config.cid_burst);
 	} else {
 		usage();
 	}

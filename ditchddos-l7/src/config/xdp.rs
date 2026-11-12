@@ -197,6 +197,10 @@ pub struct SynProxyConfig {
     pub synack_max_pps: u64,
     pub synack_burst: u64,
     pub validated_ttl_secs: u64,
+    /// SYNs per second and address that skip the proxy once validated. Past it the address gets
+    /// cookies again, so a spoofer of a validated address cannot flood the kernel's SYN queue.
+    pub validated_syn_pps: u64,
+    pub validated_syn_burst: u64,
 }
 
 impl Default for SynProxyConfig {
@@ -209,6 +213,8 @@ impl Default for SynProxyConfig {
             synack_max_pps: 100_000,
             synack_burst: 200_000,
             validated_ttl_secs: 3_600,
+            validated_syn_pps: 100,
+            validated_syn_burst: 200,
         }
     }
 }
@@ -224,6 +230,10 @@ pub struct XdpQuicConfig {
     /// Other versions pass at this rate so that Version Negotiation keeps working. `0` drops them.
     pub unknown_version_pps: u64,
     pub unknown_version_burst: u64,
+    /// Packets per second addressed to one connection ID this server issued, from all sources
+    /// together: a tag proves who issued the ID, not who uses it.
+    pub cid_pps: u64,
+    pub cid_burst: u64,
 }
 
 impl Default for XdpQuicConfig {
@@ -234,6 +244,8 @@ impl Default for XdpQuicConfig {
             initial_burst: 200,
             unknown_version_pps: 10,
             unknown_version_burst: 20,
+            cid_pps: 100_000,
+            cid_burst: 200_000,
         }
     }
 }
@@ -257,6 +269,12 @@ pub fn validate_synproxy(config: &SynProxyConfig) -> Result<(), String> {
             "xdp.synproxy.auto_after_secs and auto_off_after_secs must be at least 1".to_string(),
         );
     }
+    if config.validated_syn_pps == 0 || config.validated_syn_burst < config.validated_syn_pps {
+        return Err(
+            "xdp.synproxy.validated_syn_pps must be at least 1 and validated_syn_burst at least as high"
+                .to_string(),
+        );
+    }
     if config.validated_ttl_secs < MIN_VALIDATED_TTL_SECS {
         return Err(format!(
             "xdp.synproxy.validated_ttl_secs must be at least {MIN_VALIDATED_TTL_SECS}"
@@ -266,6 +284,9 @@ pub fn validate_synproxy(config: &SynProxyConfig) -> Result<(), String> {
 }
 
 pub fn validate_quic(config: &XdpQuicConfig) -> Result<(), String> {
+    if config.cid_pps == 0 || config.cid_burst < config.cid_pps {
+        return Err("xdp.quic.cid_pps must be at least 1 and cid_burst at least as high".to_string());
+    }
     for (rate, burst, rate_name, burst_name) in [
         (
             config.initial_pps,
@@ -386,6 +407,10 @@ mod tests {
             ("initial_burst", quic.initial_burst),
             ("unknown_version_pps", quic.unknown_version_pps),
             ("unknown_version_burst", quic.unknown_version_burst),
+            ("validated_syn_pps", synproxy.validated_syn_pps),
+            ("validated_syn_burst", synproxy.validated_syn_burst),
+            ("cid_pps", quic.cid_pps),
+            ("cid_burst", quic.cid_burst),
         ] {
             assert!(
                 source.contains(&format!(".{field} = {value},")),

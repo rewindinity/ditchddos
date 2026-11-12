@@ -91,7 +91,16 @@ struct vlan_tag {
 
 enum fragment_kind { FRAGMENT_NONE, FRAGMENT_FIRST, FRAGMENT_LATER, FRAGMENT_ATOMIC };
 enum icmp_class { ICMP_PASS, ICMP_DROP, ICMP_LIMIT };
-enum bucket_kind { BUCKET_NONE, BUCKET_SYN, BUCKET_ICMP, BUCKET_QUIC_INITIAL, BUCKET_QUIC_VN };
+enum bucket_kind {
+	BUCKET_NONE,
+	BUCKET_SYN,
+	BUCKET_ICMP,
+	BUCKET_QUIC_INITIAL,
+	BUCKET_QUIC_VN,
+	BUCKET_QUIC_CID_SHORT, /* from judge_quic: our tagged CID, in a short header */
+	BUCKET_QUIC_CID_LONG, /* in a long header */
+	BUCKET_QUIC_CID, /* the CID is in parsed.cid */
+};
 
 struct parsed {
 	void *l3;
@@ -109,6 +118,7 @@ struct parsed {
 	__u16 l4_offset;
 	__u8 trusted;
 	__u8 no_transport;
+	struct quic_cid_key cid;
 };
 
 struct tcp_options {
@@ -298,6 +308,18 @@ BUCKET_MAP(xdp_bucket_icmp, BUCKET_MAX_ENTRIES);
 BUCKET_MAP(xdp_bucket_frag, FRAGMENT_BUCKET_MAX_ENTRIES);
 BUCKET_MAP(xdp_bucket_quic, QUIC_BUCKET_MAX_ENTRIES);
 BUCKET_MAP(xdp_bucket_quic_vn, QUIC_VN_BUCKET_MAX_ENTRIES);
+/* Keyed by exact address and inserted only for validated sources. */
+BUCKET_MAP(xdp_bucket_validated, SYN_VALIDATED_MAX_ENTRIES);
+
+/* Inserted only for tags this server issued, which a flood cannot forge. */
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, QUIC_BUCKET_MAX_ENTRIES);
+	__type(key, struct quic_cid_key);
+	__type(value, struct bucket);
+	__uint(map_flags, BPF_F_NO_COMMON_LRU);
+	__uint(pinning, LIBBPF_PIN_BY_NAME);
+} xdp_bucket_quic_cid SEC(".maps");
 
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
@@ -470,7 +492,7 @@ static __always_inline __u64 refill(__u64 elapsed_ns, __u64 per_second)
  * unsigned, it would look like a minute and hand the source a full burst. CPUs racing past the last
  * token overdraw it by at most one cost each, which the next refill pays back.
  */
-static __always_inline int over_limit(void *map, const struct bucket_key *key, __u64 per_second,
+static __always_inline int over_limit(void *map, const void *key, __u64 per_second,
 				      __u64 burst, __u64 cost, __u64 now)
 {
 	struct bucket *bucket = bpf_map_lookup_elem(map, key);
@@ -509,7 +531,7 @@ static __always_inline int over_limit(void *map, const struct bucket_key *key, _
 	return __sync_fetch_and_add(&bucket->tokens, -price) < price;
 }
 
-static __always_inline int over_packet_limit(void *map, const struct bucket_key *key, __u64 pps,
+static __always_inline int over_packet_limit(void *map, const void *key, __u64 pps,
 					     __u64 burst, __u64 now)
 {
 	return over_limit(map, key, pps * MILLI_TOKENS, burst * MILLI_TOKENS, MILLI_TOKENS, now);
@@ -673,9 +695,11 @@ __noinline int judge_quic(struct xdp_md *ctx, __u32 udp_offset)
 	if ((void *)(p + 1) > data_end)
 		return QUIC_VERDICT(keyed ? PRESET_QUIC_ANOMALY : NOT_DROPPED, BUCKET_NONE);
 	if (!(p[0] & 0x80)) {
-		if (keyed && !quic_cid_valid(slot0, slot1, p + 1, data_end))
+		if (!keyed)
+			return QUIC_VERDICT(NOT_DROPPED, BUCKET_NONE);
+		if (!quic_cid_valid(slot0, slot1, p + 1, data_end))
 			return QUIC_VERDICT(PRESET_QUIC_ANOMALY, BUCKET_NONE);
-		return QUIC_VERDICT(NOT_DROPPED, BUCKET_NONE);
+		return QUIC_VERDICT(NOT_DROPPED, BUCKET_QUIC_CID_SHORT);
 	}
 
 	if ((void *)(p + 6) > data_end)
@@ -706,15 +730,16 @@ __noinline int judge_quic(struct xdp_md *ctx, __u32 udp_offset)
 			return QUIC_VERDICT(PRESET_QUIC_ANOMALY, BUCKET_NONE);
 		if (keyed && dcid_length == QUIC_CID_LEN &&
 		    quic_cid_valid(slot0, slot1, p + 6, data_end))
-			return QUIC_VERDICT(NOT_DROPPED, BUCKET_NONE);
+			return QUIC_VERDICT(NOT_DROPPED, BUCKET_QUIC_CID_LONG);
 		return QUIC_VERDICT(NOT_DROPPED, BUCKET_QUIC_INITIAL);
 	case QUIC_TYPE_0RTT:
 		return QUIC_VERDICT(NOT_DROPPED, BUCKET_QUIC_INITIAL);
 	case QUIC_TYPE_HANDSHAKE:
-		if (keyed && (dcid_length != QUIC_CID_LEN ||
-			      !quic_cid_valid(slot0, slot1, p + 6, data_end)))
+		if (!keyed)
+			return QUIC_VERDICT(NOT_DROPPED, BUCKET_NONE);
+		if (dcid_length != QUIC_CID_LEN || !quic_cid_valid(slot0, slot1, p + 6, data_end))
 			return QUIC_VERDICT(PRESET_QUIC_ANOMALY, BUCKET_NONE);
-		return QUIC_VERDICT(NOT_DROPPED, BUCKET_NONE);
+		return QUIC_VERDICT(NOT_DROPPED, BUCKET_QUIC_CID_LONG);
 	default: /* Retry, which only a server sends */
 		return QUIC_VERDICT(PRESET_QUIC_ANOMALY, BUCKET_NONE);
 	}
@@ -771,7 +796,7 @@ static __always_inline __u32 judge_tcp(struct parsed *p, void *data_end,
 	return NOT_DROPPED;
 }
 
-static __always_inline __u32 judge_udp(struct xdp_md *ctx, const struct parsed *p, void *data_end,
+static __always_inline __u32 judge_udp(struct xdp_md *ctx, struct parsed *p, void *data_end,
 				       const struct xdp_limits *limits, enum bucket_kind *bucket)
 {
 	const struct udphdr *uh = p->l4;
@@ -798,6 +823,15 @@ static __always_inline __u32 judge_udp(struct xdp_md *ctx, const struct parsed *
 			return NOT_DROPPED;
 		verdict = judge_quic(ctx, p->l4_offset);
 		*bucket = (verdict >> 8) & 0xff;
+		if (*bucket == BUCKET_QUIC_CID_SHORT || *bucket == BUCKET_QUIC_CID_LONG) {
+			const __u8 *cid = (const __u8 *)(uh + 1) +
+					  (*bucket == BUCKET_QUIC_CID_SHORT ? 1 : 6);
+
+			if ((void *)(cid + QUIC_CID_LEN) > data_end)
+				return PRESET_QUIC_ANOMALY;
+			__builtin_memcpy(p->cid.cid, cid, QUIC_CID_LEN);
+			*bucket = BUCKET_QUIC_CID;
+		}
 		return verdict & 0xff;
 	}
 	if (port == HTTPS_PORT && quic_anomaly(uh, data_end))
@@ -1040,11 +1074,21 @@ static __always_inline int cookie_valid(const struct syn_flow *flow, __u32 cooki
 	return syn_cookie(key, flow, counter, low, m) == cookie;
 }
 
+/* Keyed by exact address: a validation must not cover a /64 that anyone in it can spoof from. */
 static __always_inline int source_validated(const struct bucket_key *source, __u64 now)
 {
 	__u64 *expires = bpf_map_lookup_elem(&xdp_syn_validated, source);
 
 	return expires && *expires > now;
+}
+
+/* Whoever spoofs a validated address gains this many SYNs past the proxy, whatever the presets. */
+static __always_inline int validated_within_cap(const struct xdp_synproxy_config *config,
+						const struct bucket_key *source, __u64 now)
+{
+	return !over_packet_limit(&xdp_bucket_validated, source,
+				  config->validated_syn_pps ?: SYNPROXY_VALIDATED_SYN_PPS,
+				  config->validated_syn_burst ?: SYNPROXY_VALIDATED_SYN_BURST, now);
 }
 
 /*
@@ -1378,7 +1422,6 @@ __noinline int synproxy_syn(struct xdp_md *ctx, __u32 l3_offset, __u32 l4_offset
 	void *data = (void *)(long)ctx->data;
 	void *data_end = (void *)(long)ctx->data_end;
 	struct xdp_synproxy_config *config;
-	struct xdp_limits *limits;
 	struct parsed p = {};
 	struct tcphdr *th;
 	__u32 zero = 0, is_v4 = shape & SYN_V4;
@@ -1409,26 +1452,31 @@ __noinline int synproxy_syn(struct xdp_md *ctx, __u32 l3_offset, __u32 l4_offset
 	synproxy_count(SYNPROXY_STAT_SYN);
 
 	config = bpf_map_lookup_elem(&xdp_synproxy_config, &zero);
-	limits = bpf_map_lookup_elem(&xdp_limits, &zero);
-	if (!config || !limits || !config->active || !config->handshake_ready)
+	if (!config || !config->active || !config->handshake_ready)
 		return NO_VERDICT;
 	address_key(&p.source, p.l3, is_v4, 1);
-	mask_source(&p.source, limits, is_v4);
 	if (source_validated(&p.source, now)) {
-		synproxy_count(SYNPROXY_STAT_VALIDATED_PASS);
-		return NO_VERDICT;
+		if (validated_within_cap(config, &p.source, now)) {
+			synproxy_count(SYNPROXY_STAT_VALIDATED_PASS);
+			return NO_VERDICT;
+		}
+		synproxy_count(SYNPROXY_STAT_VALIDATED_CAPPED);
 	}
 	return synproxy_answer(ctx, &p, is_v4, config, now);
 }
 
+/* A tag says this server issued the CID, not to whom, so one handshake's CID is metered as a whole. */
 static __always_inline int quic_over_limit(enum bucket_kind bucket, const struct bucket_key *source,
-					   __u64 now)
+					   const struct quic_cid_key *cid, __u64 now)
 {
 	__u32 zero = 0;
 	struct xdp_quic_config *quic = bpf_map_lookup_elem(&xdp_quic_config, &zero);
 
 	if (!quic)
 		return 0;
+	if (bucket == BUCKET_QUIC_CID)
+		return over_packet_limit(&xdp_bucket_quic_cid, cid, quic->cid_pps ?: QUIC_CID_PPS,
+					 quic->cid_burst ?: QUIC_CID_BURST, now);
 	if (bucket == BUCKET_QUIC_INITIAL)
 		return quic->initial_pps &&
 		       over_packet_limit(&xdp_bucket_quic, source, quic->initial_pps,
@@ -1514,8 +1562,9 @@ static __always_inline int filter_transport(struct xdp_md *ctx, struct parsed *p
 		   over_packet_limit(&xdp_bucket_icmp, &p->source, limits->icmp_pps,
 				     limits->icmp_burst, now)) {
 		slot = PRESET_ICMP;
-	} else if ((bucket == BUCKET_QUIC_INITIAL || bucket == BUCKET_QUIC_VN) &&
-		   quic_over_limit(bucket, &p->source, now)) {
+	} else if ((bucket == BUCKET_QUIC_INITIAL || bucket == BUCKET_QUIC_VN ||
+		    bucket == BUCKET_QUIC_CID) &&
+		   quic_over_limit(bucket, &p->source, &p->cid, now)) {
 		slot = PRESET_QUIC_ANOMALY;
 	}
 
@@ -1804,27 +1853,14 @@ static __always_inline int tc_parse_tcp(struct __sk_buff *skb, struct tc_tcp *ou
 	return (void *)(out->th + 1) <= data_end && out->th->doff >= 5;
 }
 
-static __always_inline int masked_key(struct bucket_key *key, const void *l3, int is_v4,
-				      int source)
-{
-	__u32 zero = 0;
-	struct xdp_limits *limits = bpf_map_lookup_elem(&xdp_limits, &zero);
-
-	if (!limits)
-		return 0;
-	address_key(key, l3, is_v4, source);
-	mask_source(key, limits, is_v4);
-	return 1;
-}
-
 static __always_inline void mark_validated(const void *l3, int is_v4,
 					   const struct xdp_synproxy_config *config, __u64 now)
 {
 	struct bucket_key key;
 	__u64 expires = now + config->validated_ttl_secs * NSEC_PER_SEC;
 
-	if (masked_key(&key, l3, is_v4, 1))
-		bpf_map_update_elem(&xdp_syn_validated, &key, &expires, BPF_ANY);
+	address_key(&key, l3, is_v4, 1);
+	bpf_map_update_elem(&xdp_syn_validated, &key, &expires, BPF_ANY);
 }
 
 static __always_inline struct bpf_sock *lookup_tcp(struct __sk_buff *skb, const struct tc_tcp *t)
@@ -1934,7 +1970,8 @@ int tc_synproxy_ingress(struct __sk_buff *skb)
 	if (!cookie_valid(&flow, cookie, now)) {
 		bpf_sk_release(skc);
 		/* A validated source may be completing one of the kernel's own cookies. */
-		if (masked_key(&key, t.l3, t.is_v4, 1) && source_validated(&key, now))
+		address_key(&key, t.l3, t.is_v4, 1);
+		if (source_validated(&key, now))
 			return TC_ACT_OK;
 		synproxy_count(SYNPROXY_STAT_COOKIE_BAD);
 		count(PRESET_SYNPROXY);
@@ -1975,7 +2012,10 @@ int tc_synproxy_egress(struct __sk_buff *skb)
 	if (!t.th->syn || !t.th->ack || !port_listed(&xdp_synproxy_ports, t.th->source))
 		return TC_ACT_OK;
 	now = bpf_ktime_get_ns();
-	if (masked_key(&key, t.l3, t.is_v4, 0) && source_validated(&key, now))
+	address_key(&key, t.l3, t.is_v4, 0);
+	/* While XDP answers, it has already held these SYNs to the cap. */
+	if (source_validated(&key, now) &&
+	    ((config->active && config->handshake_ready) || validated_within_cap(config, &key, now)))
 		return TC_ACT_OK;
 	if (budget_take(config, now))
 		return TC_ACT_OK;

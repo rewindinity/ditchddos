@@ -393,7 +393,7 @@ fn render_bans(out: &mut Exposition, bans: &BanBackend) {
     render_synproxy(out, maps);
 }
 
-const SYNPROXY_EVENTS: [(usize, &str); 9] = [
+const SYNPROXY_EVENTS: [(usize, &str); 10] = [
     (crate::xdp::maps_stat::SYN, "syn"),
     (crate::xdp::maps_stat::SYNACK_SENT, "synack_sent"),
     (crate::xdp::maps_stat::BUDGET_DROP, "budget_drop"),
@@ -403,6 +403,7 @@ const SYNPROXY_EVENTS: [(usize, &str); 9] = [
     (crate::xdp::maps_stat::VALIDATED_PASS, "validated_pass"),
     (crate::xdp::maps_stat::ASSIGN_FAILED, "assign_failed"),
     (crate::xdp::maps_stat::SHAPE_DROP, "shape_drop"),
+    (crate::xdp::maps_stat::VALIDATED_CAPPED, "validated_capped"),
 ];
 
 fn render_synproxy(out: &mut Exposition, maps: &crate::xdp::XdpMaps) {

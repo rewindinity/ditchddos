@@ -171,11 +171,19 @@ struct bucket {
 #define SYNPROXY_STAT_ASSIGN_FAILED 7
 /* SYNs the proxy cannot rebuild (IP options, IPv6 extension headers, fragments), dropped. */
 #define SYNPROXY_STAT_SHAPE_DROP 8
+/* SYNs of validated sources over validated_syn_pps, answered with a cookie instead. */
+#define SYNPROXY_STAT_VALIDATED_CAPPED 9
 #define SYNPROXY_STAT_SLOTS 16
 
 /* Two cookie periods plus slack: TC keeps completing handshakes this long after turning off. */
 #define SYNPROXY_ACK_GRACE_NS (130ULL * 1000000000ULL)
 #define SYN_COOKIE_PERIOD_NS (64ULL * 1000000000ULL)
+
+/* What a zero in the fields below means, so that pins from before them get the cap too. */
+#define SYNPROXY_VALIDATED_SYN_PPS 100
+#define SYNPROXY_VALIDATED_SYN_BURST 200
+#define QUIC_CID_PPS 100000
+#define QUIC_CID_BURST 200000
 
 #define QUIC_PORTS 8
 #define QUIC_CID_LEN 8
@@ -197,7 +205,14 @@ struct xdp_synproxy_config {
 	__u64 synack_burst;
 	__u32 rcv_wscale;
 	__u32 features; /* SYNPROXY_NO_*: what the sysctls make the kernel refuse in a request */
-	__u64 reserved[9];
+	/* SYNs per second and address that skip the proxy once validated. Over it, cookies again. */
+	__u64 validated_syn_pps;
+	__u64 validated_syn_burst;
+	__u64 reserved[7];
+};
+
+struct quic_cid_key {
+	__u8 cid[QUIC_CID_LEN];
 };
 
 struct synack_budget {
@@ -213,7 +228,10 @@ struct xdp_quic_config {
 	__u64 initial_burst;
 	__u64 unknown_version_pps; /* 0 drops versions other than 1 and 2 */
 	__u64 unknown_version_burst;
-	__u64 reserved[9];
+	/* Packets per second addressed to one connection ID we issued, from every source together. */
+	__u64 cid_pps;
+	__u64 cid_burst;
+	__u64 reserved[7];
 };
 
 _Static_assert(sizeof(struct ban_entry) == 24, "ban_entry ABI");
@@ -228,5 +246,6 @@ _Static_assert(sizeof(struct siphash_key) == 16, "siphash_key ABI");
 _Static_assert(sizeof(struct xdp_synproxy_config) == 128, "xdp_synproxy_config ABI");
 _Static_assert(sizeof(struct synack_budget) == 16, "synack_budget ABI");
 _Static_assert(sizeof(struct xdp_quic_config) == 128, "xdp_quic_config ABI");
+_Static_assert(sizeof(struct quic_cid_key) == 8, "quic_cid_key ABI");
 
 #endif

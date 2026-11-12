@@ -115,6 +115,8 @@ fn quic_cell(config: &DitchConfig) -> QuicCell {
         initial_burst: quic.initial_burst,
         unknown_version_pps: quic.unknown_version_pps,
         unknown_version_burst: quic.unknown_version_burst,
+        cid_pps: quic.cid_pps,
+        cid_burst: quic.cid_burst,
     }
 }
 
@@ -256,6 +258,8 @@ impl SynProxyController {
             cell.validated_ttl_secs = synproxy.validated_ttl_secs;
             cell.synack_max_pps = synproxy.synack_max_pps;
             cell.synack_burst = synproxy.synack_burst;
+            cell.validated_syn_pps = synproxy.validated_syn_pps;
+            cell.validated_syn_burst = synproxy.validated_syn_burst;
         })?;
         if before.active != active {
             info!(

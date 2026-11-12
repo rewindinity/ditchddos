@@ -490,7 +490,12 @@ object reads `trust` as no rule at the longest match, so drop lists still miss t
 their bans apply. `attach` no longer passes RFC 1918, CGNAT and ULA space unchecked: it trusts
 loopback, link-local and the private prefixes of this host's interfaces, and removes the old entries.
 A load balancer in front of the node that aggregates many clients needs `ditchddos-xdp cidr add pass`
-for its address, or the per-source buckets will meter it.
+for its address, or the per-source buckets will meter it. Update every node together:
+`xdp.synproxy.validated_syn_pps` and `validated_syn_burst` (100 and 200: SYNs per second and validated
+address that skip the proxy) and `xdp.quic.cid_pps` and `cid_burst` (100 000 and 200 000: packets
+per connection ID this server issued, from all sources together) are new keys, which older nodes
+refuse. Validation now covers the exact address instead of the bucket prefix, so an IPv6 client that
+changes its address completes one cookie handshake again.
 
 To the localized release: update every node together. A pushed configuration now carries
 `notifications.language`, which older nodes refuse as an unknown field. The other new keys,

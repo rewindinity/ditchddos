@@ -145,8 +145,12 @@ A spoofed SYN flood passes every per-source limit, and the kernel's own SYN cook
 so the replies fill the uplink. On the ports listed in `xdp_synproxy_ports` (80 and 443 by default,
 L7's listeners while it runs), the proxy answers SYNs in XDP with its own cookie and lets the
 handshake complete in the TC ingress program through `bpf_sk_assign_tcp_reqsk`, after which
-`accept()` works as usual. A source that completed a handshake is validated for an hour and reaches
-the kernel directly from then on. Bans and the `syn_pps` bucket still run first. A `pass` source
+`accept()` works as usual. An address that completed a handshake is validated for an hour and its
+SYNs reach the kernel directly from then on, up to `validated_syn` per second (100, burst 200);
+past that it gets cookies again. Validation covers the exact address, not the bucket prefix, so
+neither one handshake from a /64 nor someone spoofing a validated address can push more than that
+into the kernel's SYN queue. TC egress holds the kernel's SYN-ACKs to a validated address to the
+same rate before the budget applies. Bans and the `syn_pps` bucket still run first. A `pass` source
 skips the proxy, a `trust` source does not.
 
 While the proxy answers, a bare SYN to a protected port that it cannot rebuild is dropped: one with
@@ -159,6 +163,7 @@ of these, and TC ingress would refuse to complete such a handshake anyway. They 
 ditchddos-xdp synproxy status
 ditchddos-xdp synproxy on                  # or off, or auto (L7 switches it on under a flood)
 ditchddos-xdp synproxy budget 50000 100000 # SYN-ACKs per second to unvalidated sources, 0 = unlimited
+ditchddos-xdp synproxy validated 100 200   # SYNs per second a validated address sends past it
 ditchddos-xdp synproxy port add 8443
 ```
 
@@ -174,8 +179,7 @@ ditchddos-xdp synproxy port add 8443
   `TCPReqQFullDrop` grows, and off after `auto_off_after_secs` below half the threshold. Without L7,
   `auto` keeps whatever state it found.
 
-SYNs with IPv4 options or IPv6 extension headers go to the kernel, under the budget. `attach -L`
-uses clsact even where tcx exists.
+`attach -L` uses clsact even where tcx exists.
 
 ## QUIC validation
 
@@ -185,10 +189,16 @@ Initial may also carry a DCID the client chose, which must be 8 bytes or more, a
 packets with such DCIDs are metered per source (`initial_pps`). Versions other than 1 and 2 pass at
 `unknown_version_pps`, Version Negotiation and Retry packets never reach a server and are dropped.
 
+A tag proves that this server issued the ID, not to whom, and an ID must keep working when a client
+migrates. So packets that name one of our IDs are metered per ID, from all sources together
+(`cid`, 100 000 per second, burst 200 000): an ID read from one real handshake and replayed from
+spoofed sources gets one client's worth of packets, not one per source.
+
 ```sh
 ditchddos-xdp quic status
 ditchddos-xdp quic ports 443 8443
 ditchddos-xdp quic initial 100 200
+ditchddos-xdp quic cid 100000 200000
 ```
 
 With both key slots empty nothing is checked, so this filter drops no valid QUIC before L7 starts or

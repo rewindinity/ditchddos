@@ -147,6 +147,7 @@ pub const SYNPROXY_STAT_COOKIE_BAD: usize = 5;
 pub const SYNPROXY_STAT_VALIDATED_PASS: usize = 6;
 pub const SYNPROXY_STAT_ASSIGN_FAILED: usize = 7;
 pub const SYNPROXY_STAT_SHAPE_DROP: usize = 8;
+pub const SYNPROXY_STAT_VALIDATED_CAPPED: usize = 9;
 
 /// `struct xdp_synproxy_config` without its spare fields.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -162,6 +163,9 @@ pub struct SynProxyCell {
     pub synack_burst: u64,
     pub rcv_wscale: u32,
     pub features: u32,
+    /// `0` stands for the built-in cap in XDP, never for none.
+    pub validated_syn_pps: u64,
+    pub validated_syn_burst: u64,
 }
 
 impl SynProxyCell {
@@ -185,6 +189,8 @@ impl SynProxyCell {
             synack_burst: Self::read_u64(bytes, 40),
             rcv_wscale: Self::read_u32(bytes, 48),
             features: Self::read_u32(bytes, 52),
+            validated_syn_pps: Self::read_u64(bytes, 56),
+            validated_syn_burst: Self::read_u64(bytes, 64),
         }
     }
 
@@ -200,6 +206,8 @@ impl SynProxyCell {
         bytes[40..48].copy_from_slice(&self.synack_burst.to_ne_bytes());
         bytes[48..52].copy_from_slice(&self.rcv_wscale.to_ne_bytes());
         bytes[52..56].copy_from_slice(&self.features.to_ne_bytes());
+        bytes[56..64].copy_from_slice(&self.validated_syn_pps.to_ne_bytes());
+        bytes[64..72].copy_from_slice(&self.validated_syn_burst.to_ne_bytes());
     }
 }
 
@@ -212,6 +220,9 @@ pub struct QuicCell {
     pub initial_burst: u64,
     pub unknown_version_pps: u64,
     pub unknown_version_burst: u64,
+    /// `0` stands for the built-in cap in XDP, never for none.
+    pub cid_pps: u64,
+    pub cid_burst: u64,
 }
 
 impl QuicCell {
@@ -229,6 +240,8 @@ impl QuicCell {
             initial_burst: u64_at(32),
             unknown_version_pps: u64_at(40),
             unknown_version_burst: u64_at(48),
+            cid_pps: u64_at(56),
+            cid_burst: u64_at(64),
         }
     }
 
@@ -243,6 +256,8 @@ impl QuicCell {
             (32, self.initial_burst),
             (40, self.unknown_version_pps),
             (48, self.unknown_version_burst),
+            (56, self.cid_pps),
+            (64, self.cid_burst),
         ] {
             bytes[at..at + 8].copy_from_slice(&value.to_ne_bytes());
         }
@@ -1738,6 +1753,7 @@ impl XdpMaps {
             validated_passes: counters[SYNPROXY_STAT_VALIDATED_PASS],
             assign_failures: counters[SYNPROXY_STAT_ASSIGN_FAILED],
             shape_drops: counters[SYNPROXY_STAT_SHAPE_DROP],
+            validated_capped: counters[SYNPROXY_STAT_VALIDATED_CAPPED],
         })
     }
 
@@ -1992,6 +2008,7 @@ mod tests {
             ("SYNPROXY_STAT_VALIDATED_PASS", SYNPROXY_STAT_VALIDATED_PASS),
             ("SYNPROXY_STAT_ASSIGN_FAILED", SYNPROXY_STAT_ASSIGN_FAILED),
             ("SYNPROXY_STAT_SHAPE_DROP", SYNPROXY_STAT_SHAPE_DROP),
+            ("SYNPROXY_STAT_VALIDATED_CAPPED", SYNPROXY_STAT_VALIDATED_CAPPED),
             ("SYNPROXY_STAT_SLOTS", SYNPROXY_STAT_SLOTS),
         ] {
             assert_eq!(c_define(name) as usize, cell, "{name}");

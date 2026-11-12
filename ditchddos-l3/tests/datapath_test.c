@@ -34,7 +34,7 @@
 static int program, ban4, ban6, cidr4, cidr6, config, stats, amp_ports;
 static int tc_ingress, tc_egress, synproxy_map, synproxy_keys, synproxy_ports, synproxy_stats;
 static int syn_validated, synack_budget, quic_map, quic_keys;
-static int hint_state, bucket_syn, bucket_bytes;
+static int hint_state, bucket_syn, bucket_bytes, bucket_quic_cid;
 static int cidr4_alt, cidr6_alt, cidr4_active, cidr6_active;
 static __u64 *hint_words;
 static int failures, checks;
@@ -1788,12 +1788,19 @@ static void test_validated_sources_reach_the_kernel(void)
 	reset_synproxy();
 	limits.v4_prefix = 24;
 	push_limits();
+	/* Buckets keyed on /24 do not widen a validation to the neighbours. */
 	key.addr[10] = key.addr[11] = 0xff;
 	key.addr[12] = 192;
 	key.addr[14] = 2;
 	if (bpf_map_update_elem(syn_validated, &key, &expires, BPF_ANY))
 		abort();
 	build_segment(&in, &spec);
+	CHECK(run_out(&in, &out) == XDP_TX_RESULT);
+	bpf_map_delete_elem(syn_validated, &key);
+
+	key.addr[15] = 85;
+	if (bpf_map_update_elem(syn_validated, &key, &expires, BPF_ANY))
+		abort();
 	CHECK(run_out(&in, &out) == XDP_PASS_RESULT);
 	CHECK(synproxy_total(SYNPROXY_STAT_VALIDATED_PASS) == passed + 1);
 
@@ -1801,7 +1808,38 @@ static void test_validated_sources_reach_the_kernel(void)
 	if (bpf_map_update_elem(syn_validated, &key, &expires, BPF_ANY))
 		abort();
 	CHECK(run_out(&in, &out) == XDP_TX_RESULT);
+	bpf_map_delete_elem(syn_validated, &key);
 	reset_limits();
+}
+
+static void validate(__u32 source)
+{
+	struct bucket_key key = { 0 };
+	__u64 expires = monotonic_ns() + 60 * 1000000000ULL;
+
+	key.addr[10] = key.addr[11] = 0xff;
+	memcpy(&key.addr[12], &source, sizeof(source));
+	if (bpf_map_update_elem(syn_validated, &key, &expires, BPF_ANY))
+		abort();
+}
+
+static void test_a_validated_source_skips_the_proxy_only_up_to_its_cap(void)
+{
+	struct syn_spec spec = linux_syn(v4("198.18.74.1"));
+	__u64 capped = synproxy_total(SYNPROXY_STAT_VALIDATED_CAPPED);
+	struct frame in, out;
+
+	reset_synproxy();
+	synproxy.validated_syn_pps = 1;
+	synproxy.validated_syn_burst = 2;
+	push_synproxy();
+	validate(spec.source);
+	build_segment(&in, &spec);
+	for (int i = 0; i < 2; i++)
+		CHECK(run_out(&in, &out) == XDP_PASS_RESULT);
+	CHECK(run_out(&in, &out) == XDP_TX_RESULT);
+	CHECK(synproxy_total(SYNPROXY_STAT_VALIDATED_CAPPED) == capped + 1);
+	reset_synproxy();
 }
 
 static void test_the_proxy_answers_trusted_sources(void)
@@ -2155,7 +2193,18 @@ static void test_the_egress_budget_meters_the_kernels_syn_acks(void)
 	memcpy(&key.addr[12], &client, 4);
 	if (bpf_map_update_elem(syn_validated, &key, &expires, BPF_ANY))
 		abort();
+	synproxy.validated_syn_pps = 1;
+	synproxy.validated_syn_burst = 2;
+	push_synproxy();
 	CHECK(run_tc(tc_egress, &f) == TC_OK_RESULT);
+	CHECK(run_tc(tc_egress, &f) == TC_OK_RESULT);
+	/* Past its cap a validated client falls back to the budget, which is spent. */
+	CHECK(run_tc(tc_egress, &f) == TC_SHOT_RESULT);
+	/* While XDP answers, it has held this client's SYNs to the cap already. */
+	synproxy.active = 1;
+	push_synproxy();
+	CHECK(run_tc(tc_egress, &f) == TC_OK_RESULT);
+	synproxy.active = 0;
 
 	synproxy.synack_max_pps = 0;
 	push_synproxy();
@@ -2289,6 +2338,51 @@ static void test_long_headers_are_checked_by_type(void)
 	set_quic(0, 0, 0);
 }
 
+static void test_a_connection_id_is_metered_across_sources(void)
+{
+	struct quic_cid_key key;
+	struct xdp_quic_config quic;
+	__u8 q[1200], random_dcid[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+	__u32 zero = 0;
+	__u64 dropped = stat_total(PRESET_QUIC_ANOMALY);
+
+	set_quic(1, 0, 0);
+	set_quic_keys(1);
+	if (bpf_map_lookup_elem(quic_map, &zero, &quic))
+		abort();
+	quic.cid_pps = 1;
+	quic.cid_burst = 3;
+	if (bpf_map_update_elem(quic_map, &zero, &quic, BPF_ANY))
+		abort();
+	memcpy(key.cid, quic_vector_cid, sizeof(key.cid));
+	bpf_map_delete_elem(bucket_quic_cid, &key);
+
+	/* A CID read from one handshake and replayed from spoofed sources shares one budget. */
+	quic_short(q, quic_vector_cid, 64);
+	for (__u32 i = 1; i <= 3; i++)
+		CHECK(udp_v4(htonl(ntohl(v4("198.18.75.0")) + i), CLIENT_PORT, 443, q, 64) ==
+		      XDP_PASS_RESULT);
+	CHECK(udp_v4(v4("198.18.75.9"), CLIENT_PORT, 443, q, 64) == XDP_DROP_RESULT);
+	quic_long(q, 0xe0, 1, 8, quic_vector_cid, sizeof(q));
+	CHECK(udp_v4(v4("198.18.75.10"), CLIENT_PORT, 443, q, 64) == XDP_DROP_RESULT);
+	CHECK(stat_total(PRESET_QUIC_ANOMALY) == dropped + 2);
+
+	/* A client's own DCID is metered per source as before, not per CID. */
+	quic_long(q, 0xc0, 1, 8, random_dcid, sizeof(q));
+	CHECK(udp_v4(v4("198.18.75.11"), CLIENT_PORT, 443, q, 1200) == XDP_PASS_RESULT);
+
+	/* A zero in the map means the built-in cap, never none. */
+	quic.cid_pps = 0;
+	quic.cid_burst = 0;
+	if (bpf_map_update_elem(quic_map, &zero, &quic, BPF_ANY))
+		abort();
+	bpf_map_delete_elem(bucket_quic_cid, &key);
+	quic_short(q, quic_vector_cid, 64);
+	CHECK(udp_v4(v4("198.18.75.12"), CLIENT_PORT, 443, q, 64) == XDP_PASS_RESULT);
+	set_quic_keys(0);
+	set_quic(0, 0, 0);
+}
+
 static void test_initials_and_unknown_versions_are_metered_per_source(void)
 {
 	__u32 src = v4("192.0.2.92"), other = v4("192.0.2.93");
@@ -2417,6 +2511,7 @@ int main(int argc, char **argv)
 	hint_state = map_fd(object, "xdp_cidr_hint_state");
 	bucket_syn = map_fd(object, "xdp_bucket_syn");
 	bucket_bytes = map_fd(object, "xdp_bucket_bytes");
+	bucket_quic_cid = map_fd(object, "xdp_bucket_quic_cid");
 	hint_words = mmap(NULL, CIDR_V4_HINT_WORDS * sizeof(__u64), PROT_READ | PROT_WRITE, MAP_SHARED,
 			  map_fd(object, "xdp_cidr_v4_hint"), 0);
 	if (hint_words == MAP_FAILED) {
@@ -2476,6 +2571,7 @@ int main(int argc, char **argv)
 	test_ipv6_and_vlan_syns_are_answered();
 	test_the_proxy_leaves_what_it_does_not_own();
 	test_validated_sources_reach_the_kernel();
+	test_a_validated_source_skips_the_proxy_only_up_to_its_cap();
 	test_the_proxy_answers_trusted_sources();
 	test_a_syn_flood_is_answered_without_touching_a_bucket();
 	test_the_budget_caps_replies_to_unproven_sources();
@@ -2487,6 +2583,7 @@ int main(int argc, char **argv)
 	test_short_headers_need_a_connection_id_we_issued();
 	test_long_headers_are_checked_by_type();
 	test_initials_and_unknown_versions_are_metered_per_source();
+	test_a_connection_id_is_metered_across_sources();
 	measure_the_trie_and_the_hint();
 
 	struct bpf_prog_info info;

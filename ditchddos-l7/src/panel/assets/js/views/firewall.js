@@ -208,6 +208,8 @@ function synProxySection() {
       synack_max_pps: 100000,
       synack_burst: 200000,
       validated_ttl_secs: 3600,
+      validated_syn_pps: 100,
+      validated_syn_burst: 200,
     });
     const set = (key) => (val) => { draft[key] = val; };
     body.replaceChildren(
@@ -224,6 +226,8 @@ function synProxySection() {
         field(t("SYN-ACK budget (per second)"), numberInput(draft.synack_max_pps, set("synack_max_pps"))),
         field(t("SYN-ACK burst"), numberInput(draft.synack_burst, set("synack_burst"))),
         field(t("Validated source TTL (seconds)"), numberInput(draft.validated_ttl_secs, set("validated_ttl_secs"), { min: 60 })),
+        field(t("Validated SYNs per address (per second)"), numberInput(draft.validated_syn_pps, set("validated_syn_pps"), { min: 1 })),
+        field(t("Validated SYN burst"), numberInput(draft.validated_syn_burst, set("validated_syn_burst"), { min: 1 })),
       ),
       button(t("Save SYN proxy settings"), async () => {
         const saved = await api.updateSynProxy(draft);
@@ -298,6 +302,8 @@ function quicSection() {
       initial_burst: 200,
       unknown_version_pps: 10,
       unknown_version_burst: 20,
+      cid_pps: 100000,
+      cid_burst: 200000,
     });
     const set = (key) => (val) => { draft[key] = val; };
     body.replaceChildren(
@@ -308,6 +314,8 @@ function quicSection() {
         field(t("Initial burst"), numberInput(draft.initial_burst, set("initial_burst"))),
         field(t("Unknown-version rate (packets/s)"), numberInput(draft.unknown_version_pps, set("unknown_version_pps"))),
         field(t("Unknown-version burst"), numberInput(draft.unknown_version_burst, set("unknown_version_burst"))),
+        field(t("Packets per connection ID (per second)"), numberInput(draft.cid_pps, set("cid_pps"), { min: 1 })),
+        field(t("Connection ID burst"), numberInput(draft.cid_burst, set("cid_burst"), { min: 1 })),
       ),
       button(t("Save QUIC validation settings"), async () => {
         const saved = await api.updateQuicXdp(draft);

@@ -34,6 +34,7 @@ pub mod maps_stat {
         SYNPROXY_STAT_COOKIE_BAD as COOKIE_BAD, SYNPROXY_STAT_COOKIE_OK as COOKIE_OK,
         SYNPROXY_STAT_EGRESS_DROP as EGRESS_DROP, SYNPROXY_STAT_SYN as SYN,
         SYNPROXY_STAT_SHAPE_DROP as SHAPE_DROP, SYNPROXY_STAT_SYNACK_SENT as SYNACK_SENT,
+        SYNPROXY_STAT_VALIDATED_CAPPED as VALIDATED_CAPPED,
         SYNPROXY_STAT_VALIDATED_PASS as VALIDATED_PASS,
     };
 }
@@ -214,6 +215,9 @@ pub struct SynProxyStatus {
     /// fragments) and IPv6 chains that hide the transport header, dropped while it is active.
     #[serde(default)]
     pub shape_drops: u64,
+    /// SYNs of validated sources over `validated_syn_pps`, answered with a cookie instead.
+    #[serde(default)]
+    pub validated_capped: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -1126,6 +1126,11 @@ fn the_synproxy_cell_round_trips_and_switching_off_opens_the_grace_period() {
     assert!(maps.has_proxy_maps(), "{:?}", maps.missing_proxy_maps());
     let before = maps.synproxy().expect("read");
     assert_eq!(before.validated_ttl_secs, 3600, "seeded by attach");
+    assert_eq!(
+        (before.validated_syn_pps, before.validated_syn_burst),
+        (100, 200),
+        "seeded by attach"
+    );
     assert!(before.rcv_wscale <= 14);
 
     assert!(
@@ -1183,6 +1188,7 @@ fn quic_cells_and_keys_round_trip() {
     let maps = Arc::new(maps());
     let before = maps.quic().expect("read");
     assert!(before.enabled && before.ports[0] == 443, "seeded by attach");
+    assert_eq!((before.cid_pps, before.cid_burst), (100_000, 200_000), "seeded by attach");
 
     let cell = QuicCell {
         ports: [8443, 0, 0, 0, 0, 0, 0, 0],
