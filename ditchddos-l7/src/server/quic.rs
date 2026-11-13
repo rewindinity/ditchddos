@@ -1,5 +1,6 @@
 use crate::config::{DitchConfig, QuicLimits};
 use crate::metrics::{Protocol, metrics};
+use crate::server::connection::MAX_SEND_PIECE;
 use crate::server::handler::{BodyError, ReqBody, dispatch_request};
 use crate::server::limits::HandshakeGuard;
 use crate::server::metadata::ConnectionMetadata;
@@ -253,40 +254,98 @@ async fn handle_h3_request(
     let body: ReqBody = H3RecvBody::new(recv_stream).boxed();
     let req = Request::from_parts(parts, body);
 
-    let response = dispatch_request(req, conn_meta, &shared).await;
+    let (response, limits) = dispatch_request(req, conn_meta, &shared).await;
 
-    let (mut resp_parts, mut resp_body) = response.into_parts();
+    let (mut resp_parts, resp_body) = response.into_parts();
     resp_parts.version = Version::HTTP_3;
     strip_forbidden_h3_headers(&mut resp_parts.headers);
 
-    send_stream
-        .send_response(Response::from_parts(resp_parts, ()))
-        .await?;
+    let send = send_response(&mut send_stream, resp_parts, resp_body, limits.stall);
+    let sent = match limits.lifetime {
+        Some(lifetime) => tokio::time::timeout(lifetime, send).await.ok(),
+        None => Some(send.await),
+    };
+    match sent {
+        Some(Ok(Sent::Whole)) => Ok(()),
+        Some(Ok(Sent::BodyFailed)) => {
+            send_stream.stop_stream(h3::error::Code::H3_INTERNAL_ERROR);
+            Ok(())
+        }
+        Some(Ok(Sent::Stalled)) | None => {
+            trace!(
+                "Resetting an HTTP/3 stream whose client stopped taking it or that ran too long"
+            );
+            send_stream.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+            Ok(())
+        }
+        Some(Err(err)) => Err(err),
+    }
+}
 
-    while let Some(frame_res) = resp_body.frame().await {
-        match frame_res {
-            Ok(frame) => match frame.into_data() {
-                Ok(data) => {
-                    if !data.is_empty() {
-                        send_stream.send_data(data).await?;
-                    }
-                }
-                Err(other_frame) => {
-                    if let Ok(trailers) = other_frame.into_trailers() {
-                        send_stream.send_trailers(trailers).await?;
-                    }
-                }
-            },
-            Err(err) => {
-                debug!(error = %err, "Resetting HTTP/3 stream after upstream response body error");
-                send_stream.stop_stream(h3::error::Code::H3_INTERNAL_ERROR);
-                return Ok(());
-            }
+enum Sent {
+    Whole,
+    BodyFailed,
+    Stalled,
+}
+
+/// Each write may wait `stall` for the client's flow control, which a stream that is never read
+/// would otherwise hold open with its backend connection.
+async fn send_response(
+    stream: &mut RequestStream<h3_quinn::SendStream<Bytes>, Bytes>,
+    parts: http::response::Parts,
+    mut body: crate::server::handler::RespBody,
+    stall: Option<Duration>,
+) -> Result<Sent, h3::error::StreamError> {
+    async fn within<T>(
+        stall: Option<Duration>,
+        write: impl Future<Output = Result<T, h3::error::StreamError>>,
+    ) -> Option<Result<T, h3::error::StreamError>> {
+        match stall {
+            Some(stall) => tokio::time::timeout(stall, write).await.ok(),
+            None => Some(write.await),
         }
     }
 
-    send_stream.finish().await?;
-    Ok(())
+    let Some(written) = within(stall, stream.send_response(Response::from_parts(parts, ()))).await
+    else {
+        return Ok(Sent::Stalled);
+    };
+    written?;
+
+    while let Some(frame_res) = body.frame().await {
+        let written = match frame_res {
+            Ok(frame) => match frame.into_data() {
+                Ok(data) if data.is_empty() => continue,
+                Ok(mut data) => {
+                    while data.len() > MAX_SEND_PIECE {
+                        let piece = data.split_to(MAX_SEND_PIECE);
+                        let Some(written) = within(stall, stream.send_data(piece)).await else {
+                            return Ok(Sent::Stalled);
+                        };
+                        written?;
+                    }
+                    within(stall, stream.send_data(data)).await
+                }
+                Err(other_frame) => match other_frame.into_trailers() {
+                    Ok(trailers) => within(stall, stream.send_trailers(trailers)).await,
+                    Err(_) => continue,
+                },
+            },
+            Err(err) => {
+                debug!(error = %err, "Resetting HTTP/3 stream after upstream response body error");
+                return Ok(Sent::BodyFailed);
+            }
+        };
+        let Some(written) = written else {
+            return Ok(Sent::Stalled);
+        };
+        written?;
+    }
+
+    match within(stall, stream.finish()).await {
+        Some(finished) => finished.map(|()| Sent::Whole),
+        None => Ok(Sent::Stalled),
+    }
 }
 
 /// RFC 9114 §4.2 forbids connection-specific HTTP/1.x headers in HTTP/3.

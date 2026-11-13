@@ -137,11 +137,11 @@ with XDP, the ACME ones only for ACME domains.
 | `ditchddos_requests_total` | counter | `domain`, `action`, `rule` | Requests by domain, WAF action and the rule that decided them. |
 | `ditchddos_request_duration_seconds` | histogram | `domain` | Time from a request's arrival until its response head was ready. |
 | `ditchddos_backend_duration_seconds` | histogram | `domain` | Time from picking a backend until its response head arrived. |
-| `ditchddos_backend_errors_total` | counter | `domain`, `kind` | Failed backend attempts by kind, including those a failover recovered from. |
+| `ditchddos_backend_errors_total` | counter | `domain`, `kind` | Failed backend attempts by kind, including those a failover recovered from. `saturated` is a backend at `max_requests_per_backend` for the whole wait, `client_limit` a client at `max_requests_per_client`. |
 | `ditchddos_header_rules_skipped_total` | counter | `domain` | Header rules left out because a variable made their value invalid. |
 | `ditchddos_active_connections` | gauge | `protocol` | Open client connections by protocol. |
 | `ditchddos_under_attack` | gauge | `domain`, `source` | 1 while Under Attack mode is on for the domain, by what turned it on. |
-| `ditchddos_client_tables_full_total` | counter | `table` | New clients a full per-client table left out, so only wider limits judged them. Tables: `rate_limit`, `rate_limit_network`, `scan`, `trust`. |
+| `ditchddos_client_tables_full_total` | counter | `table` | New clients a full per-client table left out, so only wider limits judged them. Tables: `rate_limit`, `rate_limit_network`, `scan`, `trust`, `pow_salts` (spent proof-of-work salts, which then go unrecorded), `upstream_clients` (clients counted for `max_requests_per_client`). |
 
 ### Cache
 

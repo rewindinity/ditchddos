@@ -106,6 +106,9 @@ pub struct CacheRule {
     /// Stores a response whose `Vary` names headers outside the key.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ignore_vary: bool,
+    /// Stores a `Cache-Control: private` response under an `override` edge TTL.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cache_private: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -268,6 +271,7 @@ impl OptimizationConfig {
             bypass_on_cookies: Vec::new(),
             strip_set_cookie: false,
             ignore_vary: false,
+            cache_private: false,
         }]
     }
 }

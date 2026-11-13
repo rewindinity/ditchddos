@@ -139,6 +139,8 @@ export function upstreamEditor(domain, touch, health) {
         field(t("Health check path"), input(proxy.health_path ?? "", (value) => set("health_path")(value.trim() || null), { class: "input mono", placeholder: t("Off") }), t("A GET every interval while the domain has traffic.")),
         field(t("Health check every (seconds)"), numberInput(proxy.health_interval_secs ?? 10, set("health_interval_secs"), { min: 1 })),
         field(t("Idle connections kept per backend"), numberInput(proxy.keepalive_connections ?? 64, set("keepalive_connections"), { min: 0 }), t("0 closes each connection after its request.")),
+        field(t("Requests at once per backend"), numberInput(proxy.max_requests_per_backend ?? 0, set("max_requests_per_backend"), { min: 0 }), t("More wait up to the connect timeout for one to end, then get 503. 0 is unlimited.")),
+        field(t("Requests at once per client"), numberInput(proxy.max_requests_per_client ?? 256, set("max_requests_per_client"), { min: 0 }), t("Across all backends; more get 503 at once. 0 is unlimited.")),
         field(t("Client proxy headers to pass"), linesInput(proxy.pass_client_headers ?? [], set("pass_client_headers"), { class: "input mono", rows: 3, placeholder: "X-Forwarded-Port" }),
           t("One per line. Removed by default: X-Forwarded-Port, X-Forwarded-Scheme, X-Forwarded-Ssl, X-Client-IP, True-Client-IP, CF-Connecting-IP, X-Cluster-Client-IP and Fastly-Client-IP unless a trusted proxy sent the request, and X-Original-URL, X-Rewrite-URL and X-Original-Host always.")),
       ),
@@ -277,7 +279,8 @@ export function limitsSection(domain, touch) {
       field(t("Largest request body (MiB)"), numberInput(limits.max_request_body_size / MIB, set("max_request_body_size", MIB), { step: "any" })),
       field(t("Connect timeout (ms)"), numberInput(limits.connect_timeout_ms, set("connect_timeout_ms"))),
       field(t("Read timeout (ms)"), numberInput(limits.read_timeout_ms, set("read_timeout_ms"))),
-      field(t("Write timeout (ms)"), numberInput(limits.write_timeout_ms, set("write_timeout_ms"))),
+      field(t("Write timeout (ms)"), numberInput(limits.write_timeout_ms, set("write_timeout_ms")), t("Also how long a client may take nothing of a response before its connection is closed.")),
+      field(t("Longest response (seconds)"), numberInput(limits.max_response_secs ?? 0, set("max_response_secs"), { min: 0 }), t("However steadily it moves. 0 is unlimited.")),
     ),
   );
 }
@@ -366,6 +369,7 @@ function editCacheRuleDialog(existing, onSave) {
         bypass_on_cookies: [],
         strip_set_cookie: false,
         ignore_vary: false,
+        cache_private: false,
       };
   rule.when ??= {};
   rule.key ??= { query: "include", headers: [], cookies: [] };
@@ -437,6 +441,7 @@ function editCacheRuleDialog(existing, onSave) {
       }, { class: "input mono", placeholder: "session*, wp_logged_in_*" })),
       toggle(Boolean(rule.strip_set_cookie), (v) => { rule.strip_set_cookie = v; }, t("Strip Set-Cookie from cached responses")),
       toggle(Boolean(rule.ignore_vary), (v) => { rule.ignore_vary = v; }, t("Ignore Vary headers outside the cache key")),
+      toggle(Boolean(rule.cache_private), (v) => { rule.cache_private = v; }, t("Store private responses under an overridden edge TTL")),
     ],
     submit: existing ? t("Save rule") : t("Add rule"),
     onSubmit: async () => {
@@ -711,10 +716,16 @@ export function optimizationSection(view, touch) {
 export function monitorSources(monitor) {
   const box = el("div.monitor-sources");
   const draw = async () => {
-    if (!monitor.enabled || monitor.verify_mode === "ua_only") {
-      clear(box).append(el("p.hint", monitor.enabled
-        ? t("Monitors are recognized by User-Agent alone, so no address list is used.")
-        : ""));
+    if (!monitor.enabled) {
+      clear(box);
+      return;
+    }
+    if (monitor.verify_mode === "ua_only") {
+      clear(box).append(
+        notice("warn", t("Any client can pass as a monitor"),
+          t("A User-Agent is the client's word, so anyone who copies a monitor's gets the health answer without WAF rules or rate limits. Prefer IP address or Both.")),
+        el("p.hint", t("Monitors are recognized by User-Agent alone, so no address list is used.")),
+      );
       return;
     }
     let sets;

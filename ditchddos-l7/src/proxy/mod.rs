@@ -297,6 +297,11 @@ impl ReverseProxy {
             .await;
         }
 
+        let Some(share) = group.admit_client(client_ip) else {
+            stats.backend_error(BackendErrorKind::ClientLimit);
+            return busy_response();
+        };
+
         let limits = &domain_cfg.limits;
         let req_version = req.version();
         let has_unread_stream = !req.body().is_end_stream();
@@ -367,20 +372,31 @@ impl ReverseProxy {
             http2: proxy_cfg.http2,
             max_idle: proxy_cfg.keepalive_connections,
         };
+        let slot_wait = connect_timeout.unwrap_or(DEFAULT_SLOT_WAIT);
         let mut member = first;
         let mut failed_over = false;
-        let (mut conn, was_reused) = loop {
+        let mut passed_full = false;
+        let (mut conn, was_reused, active) = loop {
             let backend = group.member(member);
             parts.uri = match backend.target.build_origin_form_uri(&client_uri) {
                 Ok(uri) => uri,
                 Err(err) => return backend_failed(stats, &err),
+            };
+            let Some(active) = group.acquire(member, slot_wait).await else {
+                stats.backend_error(BackendErrorKind::Saturated);
+                if !passed_full && let Some(next) = group.pick(client_ip, Some(member)) {
+                    passed_full = true;
+                    member = next;
+                    continue;
+                }
+                return busy_response();
             };
             match self
                 .pool
                 .checkout(backend.connections(&self.pool), checkout)
                 .await
             {
-                Ok(pair) => break pair,
+                Ok((conn, reused)) => break (conn, reused, active),
                 Err(err) => {
                     group.report(member, false);
                     stats.backend_error(BackendErrorKind::of(&err));
@@ -397,7 +413,6 @@ impl ReverseProxy {
                 }
             }
         };
-        let active = group.begin(member);
         let backend = group.member(member);
         let retry_parts = replay_bytes.as_ref().map(|_| parts.clone());
         if conn.is_h2() {
@@ -491,7 +506,7 @@ impl ReverseProxy {
             active_conn,
             allow_keepalive,
             read_timeout,
-            active,
+            (active, share),
         );
         Response::from_parts(resp_parts, resp_body)
     }
@@ -906,6 +921,16 @@ fn abort_reason_response(reason: BodyAbortReason, req_version: Version) -> Respo
             true,
         ),
     }
+}
+
+/// How long a request waits for `max_requests_per_backend` when `connect_timeout_ms` is unlimited.
+const DEFAULT_SLOT_WAIT: Duration = Duration::from_secs(5);
+
+fn busy_response() -> Response<RespBody> {
+    let mut resp = plain_status_response(StatusCode::SERVICE_UNAVAILABLE, "Service Unavailable\n");
+    resp.headers_mut()
+        .insert(http::header::RETRY_AFTER, HeaderValue::from_static("1"));
+    mark_rejected(resp, RayId::generate())
 }
 
 fn bad_gateway_response() -> Response<RespBody> {

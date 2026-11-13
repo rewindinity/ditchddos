@@ -225,14 +225,14 @@ Each entry of `domains`:
 | Field          | What it holds                                                                                                              |
 | -------------- | -------------------------------------------------------------------------------------------------------------------------- |
 | `domain`       | The name, or `*.example.com` for one label; an exact match wins over a wildcard.                                           |
-| `mode`         | `{ "type": "static", "root_dir": … }` or `{ "type": "proxy", "backend_url": … }`, or `backends` with `url`, `weight`, `backup`, plus `balancing` (`round_robin`, `least_connections`, `ip_hash`), `health_path`, `max_fails`, `verify_tls`, `ca_path`, `sni`, `http2` (HTTP/2 to HTTPS backends that offer it, on by default), `keepalive_connections` (idle HTTP/1.1 connections kept per backend, 64), `pass_client_headers` (below). |
+| `mode`         | `{ "type": "static", "root_dir": … }` or `{ "type": "proxy", "backend_url": … }`, or `backends` with `url`, `weight`, `backup`, plus `balancing` (`round_robin`, `least_connections`, `ip_hash`), `health_path`, `max_fails`, `verify_tls`, `ca_path`, `sni`, `http2` (HTTP/2 to HTTPS backends that offer it, on by default), `keepalive_connections` (idle HTTP/1.1 connections kept per backend, 64), `pass_client_headers` (below), `max_requests_per_backend` (requests in flight to one backend; more wait up to the connect timeout, then get `503`; unlimited by default) and `max_requests_per_client` (requests in flight from one client to the domain's backends, 256; more get `503`). |
 | `tls`          | `{ "mode": "acme" }` (default) or `{ "mode": "custom", "cert_path", "key_path", "sync_to_workers" }`.                      |
 | `protocols`    | `http1`, `http2`, `http3`, `tls12`, `tls13`, all on.                                                                       |
-| `limits`       | Request body (2 MiB), backend timeouts, WebSocket limits, streams per connection.                                          |
+| `limits`       | Request body (2 MiB), backend timeouts, WebSocket limits, streams per connection. `write_timeout_ms` (30 s) also closes a connection, or resets an HTTP/3 stream, whose client takes nothing of a response for that long, and `max_response_secs` bounds a whole response (unlimited). |
 | `optimization` | Gzip (on, from 1 KiB), `brotli_enabled` and `zstd_enabled` for cached text (on; `gzip_enabled: false` turns all compression off), and the cache: ordered `cache.rules`, or the legacy extension list (on, 1 h), below. |
 | `waf`          | IP lists, malicious, ASN and GeoIP set rules, anti-bot and JA4 actions with `custom_user_agents` and `unverified_crawler_action`, path filter with `lfi`, `sqli` and `xss`, rate limits (100 requests in 10 s, then a challenge; 300, then a one-hour ban), per-path rate limits, `under_attack` overrides, and `paused`, which forwards everything without rules, challenges or Under Attack mode (bans still apply). |
-| `challenge`    | `active_type` (`js_pow`, `total_basic`, `math`, `color`, `balloons`, `turnstile`), tiers, clearance lifetime (30 min), proof-of-work difficulty, and `page_language`, which overrides the global one for this domain's challenge and error pages. |
-| `uptime_monitor` | Lets uptime monitors through without challenges, verified by IP, user agent or both.                                     |
+| `challenge`    | `active_type` (`js_pow`, `total_basic`, `math`, `color`, `balloons`, `turnstile`), tiers, clearance lifetime (30 min), proof-of-work difficulty (each solved puzzle buys one clearance), and `page_language`, which overrides the global one for this domain's challenge and error pages. |
+| `uptime_monitor` | Lets uptime monitors through without challenges, verified by IP (default), user agent or both. A user agent alone lets anyone who copies it read the health answer without WAF rules or rate limits. |
 | `error_pages`  | `empty_body`, `default_template` or `custom_html` with templates in `templates/errors/`.                                  |
 | `cors`, `headers` | CORS answered at the edge, and request and response header rules with a security preset.                               |
 
@@ -396,8 +396,13 @@ named `legacy`.
   `ignore`, `{ "only": [...] }` or `{ "except": [...] }`; `key.headers` and `key.cookies` add more.
   A `Vary` on anything else is not stored unless the rule has `ignore_vary`.
 - **Never stored:** answers that set cookies (unless `strip_set_cookie`, and never DitchDDoS's own),
-  answers to requests with `Authorization`, `private` or `no-store` under `respect_origin`, and
+  answers to requests with `Authorization`, `no-store` under `respect_origin`, `private` unless an
+  `override` rule sets `cache_private`, answers to a rule with `extensions` whose `Content-Type`
+  does not fit the requested one (a page or JSON under `.css`, `.js`, an image or a font), and
   challenge and error pages. Headers outside the key are not forwarded to the backend.
+- **Ambiguous paths** never meet a rule: `;` parameters, backslashes, empty or dot segments,
+  encoded `/`, `\`, `;`, `.`, `%`, `?`, `#` or controls, and trailing dots or spaces. Other escapes
+  are decoded for matching; the key keeps the path as sent.
 - **Serving.** HEAD from the GET entry, ranges as `206`, conditionals as `304`, `Age`, and `X-Cache`
   (`HIT`, `MISS`, `EXPIRED`, `STALE`, `UPDATING`, `REVALIDATED` or `BYPASS`). An expired entry with a
   validator is revalidated; `serve_stale` serves it during one background refresh, or while the

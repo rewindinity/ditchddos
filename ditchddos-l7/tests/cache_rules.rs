@@ -1213,3 +1213,99 @@ async fn large_objects_live_on_disk_serve_ranges_survive_a_restart_and_purge() {
     assert_eq!(headers[&X_CACHE], "MISS");
     server.shutdown().await;
 }
+
+/// An origin that, like many frameworks, ignores whatever follows its script in the path, and
+/// answers with the page of whoever asked.
+#[tokio::test]
+async fn personal_pages_behind_static_looking_paths_are_never_stored() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let upstream_addr = listener.local_addr().expect("addr");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let hits_srv = Arc::clone(&hits_srv);
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                    hits_srv.fetch_add(1, Ordering::SeqCst);
+                    let user = req
+                        .headers()
+                        .get(COOKIE)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("anonymous")
+                        .to_owned();
+                    let path = req.uri().path().to_owned();
+                    async move {
+                        let response = if path.starts_with("/static/") {
+                            Response::builder()
+                                .header(CONTENT_TYPE, "text/css")
+                                .body(Full::new(Bytes::from_static(b"body {}")))
+                        } else {
+                            Response::builder()
+                                .header(CONTENT_TYPE, "text/html; charset=utf-8")
+                                .header(CACHE_CONTROL, "no-store, no-cache, must-revalidate")
+                                .body(Full::new(Bytes::from(format!("<p>{user}</p>"))))
+                        };
+                        Ok::<_, Infallible>(response.expect("resp"))
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let tmp = TempDir::new().expect("tempdir");
+    let layout = DirectoryLayout::new(tmp.path());
+    layout.ensure_directories().expect("dirs");
+    let engine = ConfigEngine::load_or_init_local(layout.config_file()).expect("cfg");
+    let cfg: DitchConfig = serde_json::from_value(json!({
+        "domains": [{
+            "domain": "shop.example.com",
+            "mode": { "type": "proxy", "backend_url": format!("http://{upstream_addr}") },
+            "waf": { "anti_bot": { "cli_tools_action": "pass" } },
+            "optimization": {
+                "cache_enabled": true,
+                "override_cache_control": true,
+                "gzip_enabled": false
+            }
+        }]
+    }))
+    .expect("cfg");
+    engine.save_local(cfg).expect("save");
+    let server = L7Server::builder(engine)
+        .http_bind("127.0.0.1:0".parse().expect("addr"))
+        .https_bind("127.0.0.1:0".parse().expect("addr"))
+        .bind_and_spawn()
+        .await
+        .expect("spawn");
+    let addr = server.http_addr();
+
+    for path in [
+        "/account/settings/x.css",
+        "/profile.php/a.js",
+        "/account;x.css",
+        "/account%3Bx.css",
+        "/account%2Fx.css",
+    ] {
+        let victim = (COOKIE.as_str(), "session=victim");
+        let (status, _, body) =
+            send_req(addr, Method::GET, "shop.example.com", path, &[victim]).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        assert_eq!(&body[..], b"<p>session=victim</p>", "{path}");
+
+        let before = hits.load(Ordering::SeqCst);
+        let (_, _, body) = send_req(addr, Method::GET, "shop.example.com", path, &[]).await;
+        assert_eq!(&body[..], b"<p>anonymous</p>", "{path}");
+        assert_eq!(hits.load(Ordering::SeqCst), before + 1, "{path}");
+    }
+
+    let (_, first, _) = send_req(addr, Method::GET, "shop.example.com", "/static/a.css", &[]).await;
+    let (_, second, _) =
+        send_req(addr, Method::GET, "shop.example.com", "/static/a.css", &[]).await;
+    assert_eq!(first.get(&X_CACHE).unwrap(), "MISS");
+    assert_eq!(second.get(&X_CACHE).unwrap(), "HIT");
+
+    server.shutdown().await;
+}

@@ -59,7 +59,14 @@ impl Backend {
                             .header("access-control-allow-credentials", "true")
                             .header("server", "backend/1.0")
                             .header("x-powered-by", "php")
-                            .header("content-type", "text/plain");
+                            .header(
+                                "content-type",
+                                if req.uri().path().ends_with(".js") {
+                                    "text/javascript"
+                                } else {
+                                    "text/plain"
+                                },
+                            );
                         // The cache refuses responses that set cookies.
                         if !req.uri().path().ends_with(".js") {
                             response = response.header("set-cookie", "session=1");

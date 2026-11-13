@@ -1,8 +1,11 @@
-use super::handler::{RespBody, guard_body};
+use super::handler::{BodyError, RespBody, guard_body};
 use super::limits::ConnectionSlot;
-use crate::config::{Http1Limits, Http2Limits};
+use crate::config::{DomainLimits, Http1Limits, Http2Limits};
 use crate::metrics::{OpenConnection, Protocol, metrics};
+use bytes::Bytes;
 use http::Response;
+use http_body::{Body, Frame, SizeHint};
+use http_body_util::BodyExt;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -21,12 +24,51 @@ const FRAME_RST_STREAM: u8 = 0x3;
 const FRAME_SETTINGS: u8 = 0x4;
 const FRAME_PING: u8 = 0x6;
 const FLAG_ACK: u8 = 0x1;
+/// The most a watched body hands over at once. A cached object is one frame of up to 64 MiB, and
+/// hyper polls again only once most of a frame is sent, so a slow but steady client would look
+/// stalled for the whole of it.
+pub(crate) const MAX_SEND_PIECE: usize = 64 * 1024;
+
+/// How long a response may wait on its client, from its domain's limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SendLimits {
+    pub(crate) stall: Option<Duration>,
+    pub(crate) lifetime: Option<Duration>,
+}
+
+impl SendLimits {
+    pub(crate) fn of(limits: &DomainLimits) -> Self {
+        Self {
+            stall: (limits.write_timeout_ms > 0)
+                .then(|| Duration::from_millis(limits.write_timeout_ms)),
+            lifetime: (limits.max_response_secs > 0)
+                .then(|| Duration::from_secs(limits.max_response_secs)),
+        }
+    }
+}
+
+impl Default for SendLimits {
+    fn default() -> Self {
+        Self::of(&DomainLimits::default())
+    }
+}
+
+/// A response being sent. Hyper stops polling a body while its client takes nothing, so the
+/// body cannot time itself out; the connection's timer reads this instead.
+struct Sending {
+    /// Milliseconds after [`Activity::epoch`], plus one, since the body handed over a frame that
+    /// the client has not made room for. `0` while it waits on its own source instead.
+    waiting_since: AtomicU64,
+    stall: Option<Duration>,
+    expires: Option<Instant>,
+}
 
 struct State {
     in_flight: usize,
     /// Bytes of a new HTTP/1.1 request head have arrived while nothing was in flight.
     head_started: bool,
     since: Instant,
+    sending: Vec<Arc<Sending>>,
 }
 
 /// What the connection is doing, for timers hyper cannot express: its HTTP/1.1 header timer also
@@ -36,20 +78,72 @@ pub(crate) struct Activity {
     changed: Notify,
     requests: AtomicU64,
     http2: AtomicBool,
+    epoch: Instant,
 }
 
 impl Activity {
     pub(crate) fn new(http2: bool) -> Arc<Self> {
+        let now = Instant::now();
         Arc::new(Self {
             state: Mutex::new(State {
                 in_flight: 0,
                 head_started: !http2,
-                since: Instant::now(),
+                since: now,
+                sending: Vec::new(),
             }),
             changed: Notify::new(),
             requests: AtomicU64::new(0),
             http2: AtomicBool::new(http2),
+            epoch: now,
         })
+    }
+
+    fn mark(&self) -> u64 {
+        u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX - 1) + 1
+    }
+
+    fn start_sending(&self, limits: SendLimits) -> Arc<Sending> {
+        let sending = Arc::new(Sending {
+            waiting_since: AtomicU64::new(self.mark()),
+            stall: limits.stall,
+            expires: limits.lifetime.map(|lifetime| Instant::now() + lifetime),
+        });
+        self.state().sending.push(Arc::clone(&sending));
+        self.changed.notify_waiters();
+        sending
+    }
+
+    fn stop_sending(&self, sending: &Arc<Sending>) {
+        let mut state = self.state();
+        if let Some(index) = state
+            .sending
+            .iter()
+            .position(|other| Arc::ptr_eq(other, sending))
+        {
+            state.sending.swap_remove(index);
+        }
+    }
+
+    /// The earliest moment a response runs out of time. One that is not waiting on its client is
+    /// looked at again a stall later, as it cannot run out before that.
+    fn sending_deadline(&self, state: &State, now: Instant) -> Option<(Instant, &'static str)> {
+        state
+            .sending
+            .iter()
+            .flat_map(|sending| {
+                let stalled = sending.stall.map(|stall| {
+                    let since = match sending.waiting_since.load(Ordering::Acquire) {
+                        0 => now,
+                        mark => self.epoch + Duration::from_millis(mark - 1),
+                    };
+                    (since + stall, "a client stopped taking a response")
+                });
+                let expired = sending
+                    .expires
+                    .map(|expires| (expires, "a response outlived max_response_secs"));
+                stalled.into_iter().chain(expired)
+            })
+            .min_by_key(|(deadline, _)| *deadline)
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
@@ -87,30 +181,36 @@ impl Activity {
         (number, InFlight(Arc::clone(self)))
     }
 
-    pub(crate) async fn expired(&self, http1: Http1Limits, http2: Http2Limits) {
+    /// Returns why the connection should close.
+    pub(crate) async fn expired(&self, http1: Http1Limits, http2: Http2Limits) -> &'static str {
         loop {
             let notified = self.changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
 
+            let now = Instant::now();
             let deadline = {
                 let state = self.state();
-                let limit_secs = if state.in_flight > 0 {
-                    0
-                } else if self.http2.load(Ordering::Acquire) {
-                    http2.idle_timeout_secs
-                } else if state.head_started {
-                    http1.header_read_timeout_secs
+                if state.in_flight > 0 {
+                    self.sending_deadline(&state, now)
                 } else {
-                    http1.keep_alive_timeout_secs
-                };
-                (limit_secs > 0).then(|| state.since + Duration::from_secs(limit_secs))
+                    let (limit_secs, reason) = if self.http2.load(Ordering::Acquire) {
+                        (http2.idle_timeout_secs, "it idled")
+                    } else if state.head_started {
+                        (http1.header_read_timeout_secs, "a request head stalled")
+                    } else {
+                        (http1.keep_alive_timeout_secs, "it idled")
+                    };
+                    (limit_secs > 0)
+                        .then(|| (state.since + Duration::from_secs(limit_secs), reason))
+                }
             };
 
             match deadline {
                 None => notified.await,
-                Some(deadline) => tokio::select! {
-                    () = tokio::time::sleep_until(deadline) => return,
+                Some((deadline, reason)) if deadline <= now => return reason,
+                Some((deadline, _)) => tokio::select! {
+                    () = tokio::time::sleep_until(deadline) => {}
                     () = notified => {}
                 },
             }
@@ -132,8 +232,84 @@ impl Drop for InFlight {
     }
 }
 
-pub(crate) fn track(response: Response<RespBody>, in_flight: InFlight) -> Response<RespBody> {
-    response.map(|body| guard_body(body, in_flight))
+pub(crate) fn track(
+    response: Response<RespBody>,
+    in_flight: InFlight,
+    limits: SendLimits,
+) -> Response<RespBody> {
+    if limits.stall.is_none() && limits.lifetime.is_none() {
+        return response.map(|body| guard_body(body, in_flight));
+    }
+    let activity = Arc::clone(&in_flight.0);
+    let sending = activity.start_sending(limits);
+    response.map(|body| {
+        WatchedBody {
+            body,
+            rest: Bytes::new(),
+            sending,
+            activity,
+            _in_flight: in_flight,
+        }
+        .boxed()
+    })
+}
+
+struct WatchedBody {
+    body: RespBody,
+    /// What is left of a frame larger than [`MAX_SEND_PIECE`].
+    rest: Bytes,
+    sending: Arc<Sending>,
+    activity: Arc<Activity>,
+    _in_flight: InFlight,
+}
+
+impl Body for WatchedBody {
+    type Data = Bytes;
+    type Error = BodyError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, BodyError>>> {
+        self.sending.waiting_since.store(0, Ordering::Release);
+        let this = &mut *self;
+        let frame = if this.rest.is_empty() {
+            match ready!(Pin::new(&mut this.body).poll_frame(cx)) {
+                Some(Ok(frame)) => match frame.into_data() {
+                    Ok(mut data) if data.len() > MAX_SEND_PIECE => {
+                        let piece = data.split_to(MAX_SEND_PIECE);
+                        this.rest = data;
+                        Frame::data(piece)
+                    }
+                    Ok(data) => Frame::data(data),
+                    Err(frame) => frame,
+                },
+                other => return Poll::Ready(other),
+            }
+        } else {
+            let take = this.rest.len().min(MAX_SEND_PIECE);
+            Frame::data(this.rest.split_to(take))
+        };
+        if !this.is_end_stream() {
+            let mark = this.activity.mark();
+            this.sending.waiting_since.store(mark, Ordering::Release);
+        }
+        Poll::Ready(Some(Ok(frame)))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.rest.is_empty() && self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
+    }
+}
+
+impl Drop for WatchedBody {
+    fn drop(&mut self) {
+        self.activity.stop_sending(&self.sending);
+    }
 }
 
 enum Scan {
@@ -517,6 +693,122 @@ mod tests {
         };
         assert!(expired(idle(60)).await.is_ok());
         assert!(expired(idle(0)).await.is_err());
+    }
+
+    struct Feed(tokio::sync::mpsc::UnboundedReceiver<Bytes>);
+
+    impl Body for Feed {
+        type Data = Bytes;
+        type Error = BodyError;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, BodyError>>> {
+            self.0
+                .poll_recv(cx)
+                .map(|chunk| chunk.map(|chunk| Ok(Frame::data(chunk))))
+        }
+    }
+
+    fn sending(
+        activity: &Arc<Activity>,
+        limits: SendLimits,
+    ) -> (RespBody, tokio::sync::mpsc::UnboundedSender<Bytes>) {
+        let (feed, source) = tokio::sync::mpsc::unbounded_channel();
+        let (_, in_flight) = activity.begin_request();
+        let response = track(Response::new(Feed(source).boxed()), in_flight, limits);
+        (response.into_body(), feed)
+    }
+
+    const STALL: SendLimits = SendLimits {
+        stall: Some(Duration::from_secs(5)),
+        lifetime: None,
+    };
+
+    #[tokio::test(start_paused = true)]
+    async fn a_response_its_client_stops_taking_closes_the_connection() {
+        let activity = Activity::new(false);
+        let (mut body, feed) = sending(&activity, STALL);
+        feed.send(Bytes::from_static(b"part")).expect("feed");
+
+        body.frame().await.expect("frame").expect("data");
+
+        assert!(!expires_within(&activity, http1(5, 30), 4).await);
+        assert!(expires_within(&activity, http1(5, 30), 1).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_response_waiting_on_its_source_or_moving_is_not_stalled() {
+        let activity = Activity::new(false);
+        let (mut body, feed) = sending(&activity, STALL);
+
+        for _ in 0..10 {
+            feed.send(Bytes::from_static(b"part")).expect("feed");
+            body.frame().await.expect("frame").expect("data");
+            assert!(!expires_within(&activity, http1(5, 30), 4).await);
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), body.frame())
+                .await
+                .is_err()
+        );
+        assert!(!expires_within(&activity, http1(5, 30), 100).await);
+
+        drop(body);
+        assert!(!expires_within(&activity, http1(5, 30), 29).await);
+        assert!(expires_within(&activity, http1(5, 30), 1).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_response_past_its_lifetime_closes_the_connection_however_it_moves() {
+        let activity = Activity::new(true);
+        let limits = SendLimits {
+            lifetime: Some(Duration::from_secs(10)),
+            ..STALL
+        };
+        let (mut body, feed) = sending(&activity, limits);
+
+        for _ in 0..3 {
+            feed.send(Bytes::from_static(b"part")).expect("feed");
+            body.frame().await.expect("frame").expect("data");
+            assert!(!expires_within(&activity, http1(5, 30), 3).await);
+        }
+        assert!(expires_within(&activity, http1(5, 30), 1).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_large_frame_is_handed_over_in_pieces_that_each_count_as_progress() {
+        let activity = Activity::new(false);
+        let (mut body, feed) = sending(&activity, STALL);
+        let large: Bytes = (0..MAX_SEND_PIECE * 2 + 10).map(|i| i as u8).collect();
+        feed.send(large.clone()).expect("feed");
+        drop(feed);
+
+        let mut received = Vec::new();
+        while let Some(frame) = body.frame().await {
+            let data = frame.expect("frame").into_data().expect("data");
+            assert!(data.len() <= MAX_SEND_PIECE);
+            received.extend_from_slice(&data);
+            if !body.is_end_stream() {
+                assert!(!expires_within(&activity, http1(5, 30), 4).await);
+            }
+        }
+        assert_eq!(received, large);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn without_limits_a_response_is_never_timed() {
+        let activity = Activity::new(false);
+        let unlimited = SendLimits {
+            stall: None,
+            lifetime: None,
+        };
+        let (mut body, feed) = sending(&activity, unlimited);
+        feed.send(Bytes::from_static(b"part")).expect("feed");
+        body.frame().await.expect("frame").expect("data");
+
+        assert!(!expires_within(&activity, http1(5, 30), 1000).await);
     }
 
     #[test]

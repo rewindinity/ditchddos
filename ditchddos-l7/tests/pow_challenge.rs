@@ -478,6 +478,23 @@ async fn a_wrong_nonce_goes_back_to_the_challenge_without_a_clearance() {
 }
 
 #[tokio::test]
+async fn a_solved_salt_buys_one_clearance() {
+    let backend = Backend::spawn().await;
+    let edge = Edge::protecting(&backend).await;
+    let client = Client::browser(&edge);
+    let puzzle = client.get(&edge, "/account", None).await.puzzle();
+
+    let first = client.post(&edge, puzzle.solved_form()).await;
+    let replayed = client.post(&edge, puzzle.solved_form()).await;
+
+    assert_eq!(first.status, StatusCode::SEE_OTHER);
+    assert!(!first.cookie_pair().is_empty());
+    assert_eq!(replayed.status, StatusCode::SEE_OTHER);
+    assert_eq!(replayed.header(LOCATION), "/account");
+    replayed.assert_no_clearance();
+}
+
+#[tokio::test]
 async fn a_solution_is_worthless_to_any_other_client() {
     let backend = Backend::spawn().await;
     let edge = Edge::start(

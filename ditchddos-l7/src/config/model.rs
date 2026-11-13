@@ -623,6 +623,12 @@ pub struct ProxyConfig {
     /// from clients other than trusted proxies. The rest are removed.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub pass_client_headers: Vec<String>,
+    /// Requests in flight to one backend. More wait up to `connect_timeout_ms` for one to end,
+    /// then get `503`. `0` is unlimited.
+    pub max_requests_per_backend: u32,
+    /// Requests in flight from one client (an IPv4 address or an `ipv6.client_prefix` network) to
+    /// this domain's backends. More get `503` at once. `0` is unlimited.
+    pub max_requests_per_client: u32,
 }
 
 impl Default for ProxyConfig {
@@ -641,6 +647,8 @@ impl Default for ProxyConfig {
             http2: true,
             keepalive_connections: crate::proxy::pool::DEFAULT_POOL_MAX_IDLE_PER_ORIGIN,
             pass_client_headers: Vec::new(),
+            max_requests_per_backend: 0,
+            max_requests_per_client: 256,
         }
     }
 }
@@ -798,7 +806,11 @@ pub struct DomainLimits {
     pub max_request_body_size: u64,
     pub connect_timeout_ms: u64,
     pub read_timeout_ms: u64,
+    /// Also how long a response may wait for its client to take the next part of it; past that
+    /// the connection is closed, or the HTTP/3 stream reset. `0` is unlimited.
     pub write_timeout_ms: u64,
+    /// How long one response may take to send, however steadily it moves. `0` is unlimited.
+    pub max_response_secs: u64,
     pub max_ws_connections_per_ip: u32,
     pub max_ws_frames_per_sec: u32,
     pub max_ws_frame_size: usize,
@@ -814,6 +826,7 @@ impl Default for DomainLimits {
             connect_timeout_ms: 5_000,
             read_timeout_ms: 30_000,
             write_timeout_ms: 30_000,
+            max_response_secs: 0,
             max_ws_connections_per_ip: 15,
             max_ws_frames_per_sec: 60,
             max_ws_frame_size: 64 * 1024,

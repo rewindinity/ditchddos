@@ -12,7 +12,7 @@ use crate::static_host::StaticFileServer;
 use bytes::{Bytes, BytesMut};
 use cache::{
     ByteRangeSpec, CollapseOutcome, CollapseRole, CompiledCacheRule, RevalidationGuard,
-    client_conditional_matches, compute_store_ttl, evaluate_rule_policy,
+    cacheable_path, client_conditional_matches, compute_store_ttl, evaluate_rule_policy,
     extract_and_strip_cache_tags, match_cache_rule, parse_byte_range, should_bypass_on_cookies,
     strip_unkeyed_poison_headers,
 };
@@ -68,15 +68,22 @@ pub(crate) async fn execute_optimized_request(
     let raw_query = req.uri().query();
     let host = ctx.host();
 
-    let matched_rule = ctx
-        .cache_rules()
-        .filter(|_| global_max_bytes > 0)
-        .and_then(|rules| {
-            match_cache_rule(rules, &method, uri_path, raw_query, host, req.headers())
-        })
-        .cloned();
+    let (matched_rule, rule_path) = match cacheable_path(uri_path) {
+        Some(path) => {
+            let rule = ctx
+                .cache_rules()
+                .filter(|_| global_max_bytes > 0)
+                .and_then(|rules| {
+                    match_cache_rule(rules, &method, &path, raw_query, host, req.headers())
+                })
+                .cloned();
+            let path = rule.is_some().then(|| path.into_owned());
+            (rule, path)
+        }
+        None => (None, None),
+    };
 
-    let Some(rule) = matched_rule else {
+    let (Some(rule), Some(rule_path)) = (matched_rule, rule_path) else {
         let mut resp = forward_to_origin(req, ctx, domain_cfg, proxy, static_host).await;
         extract_and_strip_cache_tags(resp.headers_mut());
         return maybe_gzip_response_stream(
@@ -146,6 +153,7 @@ pub(crate) async fn execute_optimized_request(
                     let status = if let Some(guard) = cache.try_begin_revalidation(&id_key) {
                         spawn_background_refresh(BackgroundRefresh {
                             req_uri: req.uri().clone(),
+                            rule_path: rule_path.clone(),
                             req_headers: req.headers().clone(),
                             ctx: ctx.clone(),
                             proxy: proxy.clone(),
@@ -264,6 +272,7 @@ pub(crate) async fn execute_optimized_request(
             resp.headers(),
             &resp_tags,
             &client_req_headers,
+            &rule_path,
             &rule,
             domain_cfg,
             now,
@@ -306,8 +315,13 @@ pub(crate) async fn execute_optimized_request(
 
     if method == Method::GET
         && !req_has_auth
-        && let Some(policy) =
-            evaluate_rule_policy(&client_req_headers, resp.status(), resp.headers(), &rule)
+        && let Some(policy) = evaluate_rule_policy(
+            &client_req_headers,
+            &rule_path,
+            resp.status(),
+            resp.headers(),
+            &rule,
+        )
     {
         let max_entry_bytes = cache
             .max_single_entry_bytes(global_max_bytes)
@@ -501,8 +515,13 @@ pub(crate) async fn execute_optimized_request(
     rule.record(false, false, 0);
 
     if method == Method::HEAD
-        && let Some(policy) =
-            evaluate_rule_policy(&client_req_headers, resp.status(), resp.headers(), &rule)
+        && let Some(policy) = evaluate_rule_policy(
+            &client_req_headers,
+            &rule_path,
+            resp.status(),
+            resp.headers(),
+            &rule,
+        )
     {
         if policy.strip_set_cookie {
             resp.headers_mut().remove(SET_COOKIE);
@@ -803,11 +822,13 @@ fn response_body_len(resp: &Response<RespBody>, method: &Method, hit: &CachedRes
     parse_single_content_length(resp.headers()).unwrap_or(hit.body.len() as u64)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn refresh_cached_entry(
     expired: &CachedResponse,
     new_headers: &HeaderMap,
     new_tags: &[String],
     req_headers: &HeaderMap,
+    path: &str,
     rule: &CacheRule,
     domain_cfg: &DomainConfig,
     now: Instant,
@@ -828,7 +849,7 @@ fn refresh_cached_entry(
             }
         }
     }
-    let policy = evaluate_rule_policy(req_headers, expired.status, &merged_headers, rule);
+    let policy = evaluate_rule_policy(req_headers, path, expired.status, &merged_headers, rule);
     let ttl = policy.as_ref().map_or(expired.ttl, |p| p.ttl);
     if let Some(override_cc) = policy.and_then(|p| p.override_header) {
         merged_headers.insert(CACHE_CONTROL, override_cc);
@@ -860,6 +881,7 @@ fn refresh_cached_entry(
 
 struct BackgroundRefresh {
     req_uri: http::Uri,
+    rule_path: String,
     req_headers: HeaderMap,
     ctx: RequestContext,
     proxy: ReverseProxy,
@@ -909,6 +931,7 @@ fn spawn_background_refresh(task: BackgroundRefresh) {
                 resp.headers(),
                 &tags,
                 &task.req_headers,
+                &task.rule_path,
                 &task.rule,
                 domain_cfg,
                 now,
@@ -923,9 +946,13 @@ fn spawn_background_refresh(task: BackgroundRefresh) {
             return;
         }
 
-        if let Some(policy) =
-            evaluate_rule_policy(&task.req_headers, resp.status(), resp.headers(), &task.rule)
-        {
+        if let Some(policy) = evaluate_rule_policy(
+            &task.req_headers,
+            &task.rule_path,
+            resp.status(),
+            resp.headers(),
+            &task.rule,
+        ) {
             let opt = &domain_cfg.optimization;
             let max_entry_bytes = task
                 .cache

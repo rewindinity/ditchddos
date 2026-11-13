@@ -81,14 +81,18 @@ pub enum ClientTable {
     RateLimitNetwork,
     Scan,
     Trust,
+    PowSalts,
+    UpstreamClients,
 }
 
 impl ClientTable {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 6] = [
         Self::RateLimit,
         Self::RateLimitNetwork,
         Self::Scan,
         Self::Trust,
+        Self::PowSalts,
+        Self::UpstreamClients,
     ];
 
     const fn as_str(self) -> &'static str {
@@ -97,6 +101,8 @@ impl ClientTable {
             Self::RateLimitNetwork => "rate_limit_network",
             Self::Scan => "scan",
             Self::Trust => "trust",
+            Self::PowSalts => "pow_salts",
+            Self::UpstreamClients => "upstream_clients",
         }
     }
 }
@@ -112,10 +118,14 @@ pub enum BackendErrorKind {
     /// Every backend of the group was down.
     Unavailable,
     ServerError,
+    /// `max_requests_per_backend` stayed full for the whole wait.
+    Saturated,
+    /// The client already held `max_requests_per_client`.
+    ClientLimit,
 }
 
 impl BackendErrorKind {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 10] = [
         Self::ConnectTimeout,
         Self::Connect,
         Self::WriteTimeout,
@@ -124,6 +134,8 @@ impl BackendErrorKind {
         Self::Config,
         Self::Unavailable,
         Self::ServerError,
+        Self::Saturated,
+        Self::ClientLimit,
     ];
 
     const fn as_str(self) -> &'static str {
@@ -136,6 +148,8 @@ impl BackendErrorKind {
             Self::Config => "config",
             Self::Unavailable => "unavailable",
             Self::ServerError => "server_error",
+            Self::Saturated => "saturated",
+            Self::ClientLimit => "client_limit",
         }
     }
 

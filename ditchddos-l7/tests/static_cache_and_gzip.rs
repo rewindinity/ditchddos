@@ -443,8 +443,16 @@ async fn moka_ram_cache_enforces_extensions_ttl_cache_control_override_and_memor
                                 Response::builder()
                                     .status(StatusCode::OK)
                                     .header(CONTENT_TYPE, "text/css")
-                                    .header(CACHE_CONTROL, "private, no-store, max-age=0")
+                                    .header(CACHE_CONTROL, "no-store, max-age=0")
                                     .body(Full::new(Bytes::from("h1 { color: red; }")))
+                                    .expect("resp"),
+                            ),
+                            "/private.css" => Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(CONTENT_TYPE, "text/css")
+                                    .header(CACHE_CONTROL, "private, max-age=60")
+                                    .body(Full::new(Bytes::from("h1 { color: blue; }")))
                                     .expect("resp"),
                             ),
                             "/short-max-age.css" => Ok::<_, Infallible>(
@@ -685,6 +693,23 @@ async fn moka_ram_cache_enforces_extensions_ttl_cache_control_override_and_memor
         Some("HIT")
     );
     assert_eq!(count_for("/no-store.css"), 3);
+
+    // `private` stays binding under the override.
+    for _ in 0..2 {
+        let (_, h_private, _) = send_h1_request(
+            addr,
+            Method::GET,
+            "override.example.com",
+            "/private.css",
+            &[],
+        )
+        .await;
+        assert_eq!(
+            h_private.get(&X_CACHE).and_then(|v| v.to_str().ok()),
+            Some("MISS")
+        );
+    }
+    assert_eq!(count_for("/private.css"), 2);
 
     // 5. Domain-selective cache purge (`invalidate_domain`).
     server

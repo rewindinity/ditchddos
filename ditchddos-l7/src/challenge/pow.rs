@@ -6,6 +6,7 @@ use super::web::{
 };
 use crate::config::ChallengeType;
 use crate::i18n::{Locale, PerLocale};
+use crate::metrics::{ClientTable, metrics};
 use crate::server::handler::{ReqBody, RespBody};
 use crate::server::metadata::RequestContext;
 use base64::Engine;
@@ -14,16 +15,17 @@ use http::header::HeaderValue;
 use http::{Request, Response};
 use ring::rand::{SecureRandom, SystemRandom};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::fmt::Write as _;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex};
 
 pub const VERIFY_POW_PATH: &str = "/_ditch/verify/pow";
 
 const SIGNING_CONTEXT: &[u8] = b"ditchddos-pow-v1\0";
 const RANDOM_BYTES: usize = 16;
-/// Replay is harmless within this window: the salt is bound to one client, which can only renew
-/// its own clearance. It has to outlast a high difficulty on a slow phone.
+/// It has to outlast a high difficulty on a slow phone.
 const SALT_TTL_SECS: u64 = 300;
+const MAX_SPENT_PER_GENERATION: usize = 1 << 18;
 const MAX_NONCE_DIGITS: usize = 20;
 
 const PAGE_SOURCE: &str = include_str!("pow.html");
@@ -185,6 +187,62 @@ impl ClearanceKey {
     }
 }
 
+/// Salts that already bought a clearance or a Captcha, kept for two generations of
+/// `SALT_TTL_SECS` so that every one that has not expired is remembered.
+struct SpentSalts(Mutex<Generations>);
+
+struct Generations {
+    current: HashSet<u128>,
+    previous: HashSet<u128>,
+    rotated_at: u64,
+}
+
+static SPENT: LazyLock<SpentSalts> = LazyLock::new(SpentSalts::new);
+
+impl SpentSalts {
+    fn new() -> Self {
+        Self(Mutex::new(Generations {
+            current: HashSet::new(),
+            previous: HashSet::new(),
+            rotated_at: 0,
+        }))
+    }
+
+    /// `false` when the salt was already spent. A full generation lets salts through unrecorded:
+    /// a replay only renews its solver's own clearance, which beats refusing every visitor.
+    fn spend(&self, salt: &str, now: u64) -> bool {
+        let Some(signature) = salt.rsplit('.').next().and_then(decode_hex::<32>) else {
+            return false;
+        };
+        let mut id = [0; 16];
+        id.copy_from_slice(&signature[..16]);
+        let id = u128::from_le_bytes(id);
+
+        let mut spent = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if now >= spent.rotated_at.saturating_add(SALT_TTL_SECS) {
+            let current = std::mem::take(&mut spent.current);
+            spent.previous = if now >= spent.rotated_at.saturating_add(2 * SALT_TTL_SECS) {
+                HashSet::new()
+            } else {
+                current
+            };
+            spent.rotated_at = now;
+        }
+        if spent.current.contains(&id) || spent.previous.contains(&id) {
+            return false;
+        }
+        if spent.current.len() >= MAX_SPENT_PER_GENERATION {
+            metrics().client_table_full(ClientTable::PowSalts);
+        } else {
+            spent.current.insert(id);
+        }
+        true
+    }
+}
+
 pub(super) fn challenge_page(
     key: &ClearanceKey,
     req: &Request<ReqBody>,
@@ -242,10 +300,12 @@ pub(crate) async fn verify_pow(
     let required_zeros = domain.challenge.pow_difficulty_zeros;
     let target = ClientBinding::capture(&headers, ctx)
         .and_then(|binding| key.verify_proof(salt, nonce, &binding, required_zeros, now))
-        .filter(|target| domain.offers_challenge(*target));
+        .filter(|target| domain.offers_challenge(*target))
+        .filter(|_| SPENT.spend(salt, now));
 
     // A failed proof goes back through the challenge instead of being rejected: its usual causes
     // are a salt that expired in a sleeping tab and a browser that moved to HTTP/3 while solving.
+    // A spent salt does the same, so a resubmitted form costs its sender a new proof.
     let Some(target) = target else {
         return back_to_page(&return_to, None, &headers);
     };
@@ -462,6 +522,20 @@ mod tests {
         push_hex(&mut forged, tag.as_ref());
 
         assert!(!proves(&forged, "0", &binding(), 0, NOW));
+    }
+
+    #[test]
+    fn a_salt_is_spent_once_and_remembered_until_it_expires() {
+        let spent = SpentSalts::new();
+        let first = salt();
+        let second = salt();
+
+        assert!(spent.spend(&first, NOW));
+        assert!(!spent.spend(&first, NOW));
+        assert!(spent.spend(&second, NOW + SALT_TTL_SECS - 1));
+        assert!(!spent.spend(&first, NOW + SALT_TTL_SECS));
+        assert!(!spent.spend(&second, NOW + 2 * SALT_TTL_SECS - 1));
+        assert!(spent.spend(&first, NOW + 3 * SALT_TTL_SECS));
     }
 
     #[test]

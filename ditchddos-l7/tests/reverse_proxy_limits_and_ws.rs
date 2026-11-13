@@ -1593,3 +1593,306 @@ async fn a_request_a_closing_keepalive_connection_dropped_is_replayed_only_when_
         assert!(head.contains("x-forwarded-port: 8443"), "{head}");
     }
 }
+
+async fn start_proxy(domain: DomainConfig) -> (L7Server, TempDir) {
+    let tmp = TempDir::new().expect("tempdir");
+    let layout = DirectoryLayout::new(tmp.path());
+    layout.ensure_directories().expect("dirs");
+    let config_engine = ConfigEngine::load_or_init_local(layout.config_file()).expect("cfg");
+    let mut cfg = DitchConfig::default();
+    cfg.domains.push(domain);
+    config_engine.save_local(cfg).expect("save");
+    let server = L7Server::builder(config_engine)
+        .reverse_proxy(ReverseProxy::builder().build())
+        .http_bind("127.0.0.1:0".parse().expect("addr"))
+        .https_bind("127.0.0.1:0".parse().expect("addr"))
+        .bind_and_spawn()
+        .await
+        .expect("bind L7Server");
+    (server, tmp)
+}
+
+async fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+struct Open(Arc<AtomicUsize>);
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Streams 64 KiB chunks until the proxy drops the response; `open` counts responses in progress.
+async fn spawn_endless_backend(open: Arc<AtomicUsize>) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let backend = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let counter = Arc::clone(&open);
+            tokio::spawn(async move {
+                let svc = service_fn(move |_req: Request<Incoming>| {
+                    counter.fetch_add(1, Ordering::AcqRel);
+                    let guard = Open(Arc::clone(&counter));
+                    let endless = stream::unfold(guard, |guard| async move {
+                        let chunk = Bytes::from(vec![b'x'; 64 * 1024]);
+                        Some((Ok::<_, Infallible>(Frame::data(chunk)), guard))
+                    });
+                    async move { Ok::<_, Infallible>(Response::new(StreamBody::new(endless).boxed())) }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+    backend
+}
+
+async fn start_stall_proxy(backend: SocketAddr) -> (L7Server, TempDir) {
+    start_proxy(make_proxy_domain(
+        "stall.example.com",
+        format!("http://{backend}"),
+        DomainLimits {
+            write_timeout_ms: 300,
+            ..DomainLimits::default()
+        },
+    ))
+    .await
+}
+
+#[tokio::test]
+async fn a_client_that_stops_reading_loses_its_connection_and_frees_the_backend() {
+    let open = Arc::new(AtomicUsize::new(0));
+    let backend = spawn_endless_backend(Arc::clone(&open)).await;
+    let (server, _tmp) = start_stall_proxy(backend).await;
+
+    let socket = TcpSocket::new_v4().expect("socket");
+    let _ = socket.set_recv_buffer_size(4096);
+    let mut client = socket.connect(server.http_addr()).await.expect("connect");
+    client
+        .write_all(b"GET /big HTTP/1.1\r\nhost: stall.example.com\r\n\r\n")
+        .await
+        .expect("request");
+
+    wait_for("the backend to start", || open.load(Ordering::Acquire) == 1).await;
+    let stalled = Instant::now();
+    wait_for("the backend response to be dropped", || {
+        open.load(Ordering::Acquire) == 0
+    })
+    .await;
+    assert!(stalled.elapsed() < Duration::from_secs(5));
+
+    let mut sink = vec![0; 1 << 16];
+    let closed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match client.read(&mut sink).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+    })
+    .await;
+    assert!(closed.is_ok(), "the stalled connection was closed");
+}
+
+#[tokio::test]
+async fn backends_and_clients_hold_at_most_their_share_of_requests() {
+    let (release, released) = tokio::sync::watch::channel(false);
+    let arrived = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let backend = listener.local_addr().expect("addr");
+    let seen = Arc::clone(&arrived);
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let seen = Arc::clone(&seen);
+            let released = released.clone();
+            tokio::spawn(async move {
+                let svc = service_fn(move |_req: Request<Incoming>| {
+                    seen.fetch_add(1, Ordering::AcqRel);
+                    let mut released = released.clone();
+                    async move {
+                        let _ = released.wait_for(|open| *open).await;
+                        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"ok"))))
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let mut domain = make_proxy_domain(
+        "caps.example.com",
+        format!("http://{backend}"),
+        DomainLimits {
+            connect_timeout_ms: 300,
+            ..DomainLimits::default()
+        },
+    );
+    if let DomainMode::Proxy(proxy) = &mut domain.mode {
+        proxy.max_requests_per_backend = 3;
+        proxy.max_requests_per_client = 2;
+    }
+    let (server, _tmp) = start_proxy(domain).await;
+    let edge = server.http_addr();
+
+    let get = move |source: &'static str| async move {
+        let socket = TcpSocket::new_v4().expect("socket");
+        socket
+            .bind(format!("{source}:0").parse().expect("source"))
+            .expect("bind source");
+        let tcp = socket.connect(edge).await.expect("connect");
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
+            .await
+            .expect("handshake");
+        tokio::spawn(conn);
+        let req = Request::builder()
+            .uri("/slow")
+            .header(HOST, "caps.example.com")
+            .body(Empty::<Bytes>::new())
+            .expect("request");
+        let resp = sender.send_request(req).await.expect("response");
+        let status = resp.status();
+        let _ = resp.into_body().collect().await;
+        status
+    };
+
+    let first = tokio::spawn(get("127.0.0.1"));
+    let second = tokio::spawn(get("127.0.0.1"));
+    wait_for("two requests", || arrived.load(Ordering::Acquire) == 2).await;
+    assert_eq!(
+        get("127.0.0.1").await,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "a third request from the same client"
+    );
+
+    let other = tokio::spawn(get("127.0.0.2"));
+    wait_for("a third backend request", || {
+        arrived.load(Ordering::Acquire) == 3
+    })
+    .await;
+    let waited = Instant::now();
+    assert_eq!(get("127.0.0.3").await, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(waited.elapsed() >= Duration::from_millis(250));
+
+    let queued = tokio::spawn(get("127.0.0.3"));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    release.send(true).expect("release");
+    for held in [first, second, other, queued] {
+        assert_eq!(held.await.expect("join"), StatusCode::OK);
+    }
+    assert_eq!(get("127.0.0.1").await, StatusCode::OK);
+    assert_eq!(arrived.load(Ordering::Acquire), 5);
+}
+
+#[tokio::test]
+async fn an_http2_client_that_keeps_its_window_shut_loses_its_connection() {
+    let open = Arc::new(AtomicUsize::new(0));
+    let backend = spawn_endless_backend(Arc::clone(&open)).await;
+    let (server, _tmp) = start_stall_proxy(backend).await;
+
+    let tcp = TcpStream::connect(server.http_addr())
+        .await
+        .expect("connect");
+    let (mut sender, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+        .initial_stream_window_size(16 * 1024)
+        .initial_connection_window_size(16 * 1024)
+        .adaptive_window(false)
+        .handshake(TokioIo::new(tcp))
+        .await
+        .expect("handshake");
+    let connection = tokio::spawn(conn);
+    let req = Request::builder()
+        .uri("http://stall.example.com/big")
+        .body(Empty::<Bytes>::new())
+        .expect("request");
+    let resp = sender.send_request(req).await.expect("response");
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    wait_for("the backend response to be dropped", || {
+        open.load(Ordering::Acquire) == 0
+    })
+    .await;
+    let closed = tokio::time::timeout(Duration::from_secs(5), connection).await;
+    assert!(closed.is_ok(), "the stalled connection was closed");
+    drop(resp);
+}
+
+#[tokio::test]
+async fn an_http3_stream_its_client_stops_reading_is_reset_and_frees_the_backend() {
+    let open = Arc::new(AtomicUsize::new(0));
+    let backend = spawn_endless_backend(Arc::clone(&open)).await;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let layout = DirectoryLayout::new(tmp.path());
+    layout.ensure_directories().expect("dirs");
+    let (pem, key, der) = generate_test_cert(&["stall.example.com"]);
+    let registry = Arc::new(CertRegistry::new());
+    registry.upsert(
+        "stall.example.com",
+        load_certified_key_from_pem_bytes(pem.as_bytes(), key.as_bytes(), "stall.example.com")
+            .expect("key"),
+    );
+    let config_engine = ConfigEngine::load_or_init_local(layout.config_file()).expect("cfg");
+    let mut cfg = DitchConfig::default();
+    cfg.domains.push(make_proxy_domain(
+        "stall.example.com",
+        format!("http://{backend}"),
+        DomainLimits {
+            write_timeout_ms: 300,
+            ..DomainLimits::default()
+        },
+    ));
+    config_engine.save_local(cfg).expect("save");
+    let server = L7Server::builder(config_engine)
+        .cert_registry(registry)
+        .reverse_proxy(ReverseProxy::builder().build())
+        .http_bind("127.0.0.1:0".parse().expect("addr"))
+        .https_bind("127.0.0.1:0".parse().expect("addr"))
+        .bind_and_spawn()
+        .await
+        .expect("bind L7Server");
+
+    let tls = build_rustls_client_config(std::slice::from_ref(&der), &[b"h3"]);
+    let crypto = QuicClientConfig::try_from((*tls).clone()).expect("quic cfg");
+    let mut endpoint =
+        quinn::Endpoint::client("127.0.0.1:0".parse().expect("addr")).expect("endpoint");
+    endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(crypto)));
+    let quic = endpoint
+        .connect(server.https_udp_addr(), "stall.example.com")
+        .expect("connect")
+        .await
+        .expect("quic handshake");
+    let (mut driver, mut send_req) = h3::client::new(h3_quinn::Connection::new(quic))
+        .await
+        .expect("h3 client");
+    tokio::spawn(async move {
+        let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+    });
+
+    let req = Request::builder()
+        .uri("https://stall.example.com/big")
+        .body(())
+        .expect("request");
+    let mut stream = send_req.send_request(req).await.expect("send");
+    stream.finish().await.expect("finish");
+    let resp = stream.recv_response().await.expect("response");
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    wait_for("the backend response to be dropped", || {
+        open.load(Ordering::Acquire) == 0
+    })
+    .await;
+    let ended = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Ok(Some(_)) = stream.recv_data().await {}
+    })
+    .await;
+    assert!(ended.is_ok(), "the stream was reset");
+}

@@ -15,6 +15,7 @@ use http::{Method, StatusCode};
 use moka::Expiry;
 use moka::sync::Cache;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -956,6 +957,7 @@ impl CacheRules {
                     bypass_on_cookies: Vec::new(),
                     strip_set_cookie: false,
                     ignore_vary: false,
+                    cache_private: false,
                 };
                 CompiledCacheRule::compile(rule, &domain)
             });
@@ -1037,12 +1039,14 @@ pub(crate) fn evaluate_cache_policy(
 ) -> Option<CachePolicyDecision> {
     let rules = opt.cache_rules();
     let rule = rules.first()?;
-    evaluate_rule_policy(req_headers, StatusCode::OK, resp_headers, rule)
+    evaluate_rule_policy(req_headers, "/", StatusCode::OK, resp_headers, rule)
 }
 
+/// `path` is the one the rule matched.
 #[must_use]
 pub(crate) fn evaluate_rule_policy(
     req_headers: &HeaderMap,
+    path: &str,
     status: StatusCode,
     resp_headers: &HeaderMap,
     rule: &CacheRule,
@@ -1051,6 +1055,9 @@ pub(crate) fn evaluate_rule_policy(
         return None;
     }
     if rule.id == UNDER_ATTACK_HTML_RULE_ID && !is_html_content_type(resp_headers) {
+        return None;
+    }
+    if !rule.when.extensions.is_empty() && !content_fits_extension(path, resp_headers) {
         return None;
     }
 
@@ -1071,6 +1078,9 @@ pub(crate) fn evaluate_rule_policy(
     }
 
     let directives = parse_cache_control(resp_headers);
+    if directives.private && !rule.cache_private {
+        return None;
+    }
     if matches!(rule.edge_ttl, EdgeTtl::RespectOrigin { .. }) {
         if directives.no_store || directives.no_cache || directives.private {
             return None;
@@ -1120,15 +1130,111 @@ pub(crate) fn evaluate_rule_policy(
     })
 }
 
+/// Whether the response's media type can be what a request for `path` names. A page or JSON under
+/// `.css` is how a personalised answer from an origin that ignores trailing path info would reach
+/// a static-looking key. A response without a type is not judged.
+fn content_fits_extension(path: &str, headers: &HeaderMap) -> bool {
+    let Some(media) = headers.get(CONTENT_TYPE) else {
+        return true;
+    };
+    let media = media.to_str().unwrap_or_default();
+    let media = media
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let file_name = path.rsplit('/').next().unwrap_or(path);
+    let Some((_, extension)) = file_name.rsplit_once('.') else {
+        return true;
+    };
+    let extension = extension.to_ascii_lowercase();
+
+    let json = media == "application/json" || media == "text/json" || media.ends_with("+json");
+    let binary = media == "application/octet-stream";
+    match extension.as_str() {
+        "css" => media == "text/css",
+        "js" | "mjs" | "cjs" => matches!(
+            media.as_str(),
+            "text/javascript"
+                | "application/javascript"
+                | "application/x-javascript"
+                | "application/ecmascript"
+                | "text/ecmascript"
+        ),
+        "png" | "apng" | "jpg" | "jpeg" | "jfif" | "gif" | "webp" | "avif" | "jxl" | "heic"
+        | "svg" | "ico" | "bmp" | "tif" | "tiff" => media.starts_with("image/") || binary,
+        "woff" | "woff2" | "ttf" | "otf" | "eot" => {
+            media.starts_with("font/")
+                || media.starts_with("application/font-")
+                || media.starts_with("application/x-font")
+                || media == "application/vnd.ms-fontobject"
+                || binary
+        }
+        "mp4" | "m4v" | "webm" | "mkv" | "mov" | "mp3" | "m4a" | "aac" | "ogg" | "oga" | "ogv"
+        | "opus" | "wav" | "flac" => {
+            media.starts_with("video/")
+                || media.starts_with("audio/")
+                || media == "application/ogg"
+                || binary
+        }
+        "json" | "map" => json,
+        "html" | "htm" => true,
+        _ => !(json || is_html_media(&media)),
+    }
+}
+
+fn is_html_media(media: &str) -> bool {
+    media.eq_ignore_ascii_case("text/html") || media.eq_ignore_ascii_case("application/xhtml+xml")
+}
+
+/// The path cache rules judge, or `None` when an origin could resolve the raw path to another
+/// resource than it reads as: `;` parameters, backslashes, empty or dot segments, encoded
+/// separators, dots, `%` or controls, and the trailing dots and spaces Windows drops. The key
+/// stays the raw path, since a decoded one would let `/a%2561` share an entry with `/aa`.
+#[must_use]
+pub fn cacheable_path(raw: &str) -> Option<Cow<'_, str>> {
+    if !raw.starts_with('/') || raw.contains(['\\', ';']) || raw.contains("//") {
+        return None;
+    }
+    let decoded = if raw.contains('%') {
+        let bytes = raw.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut index = 0;
+        while index < bytes.len() {
+            if bytes[index] != b'%' {
+                out.push(bytes[index]);
+                index += 1;
+                continue;
+            }
+            let hex = bytes.get(index + 1..index + 3)?;
+            let byte = u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?;
+            if byte < 0x20 || matches!(byte, b'/' | b'\\' | b';' | b'.' | b'%' | b'?' | b'#' | 0x7f)
+            {
+                return None;
+            }
+            out.push(byte);
+            index += 3;
+        }
+        Cow::Owned(String::from_utf8(out).ok()?)
+    } else {
+        Cow::Borrowed(raw)
+    };
+    let segments = decoded[1..].strip_suffix('/').unwrap_or(&decoded[1..]);
+    let ambiguous = !segments.is_empty()
+        && segments.split('/').any(|segment| {
+            segment.contains("::$")
+                || segment.ends_with(['.', ' '])
+                || segment.trim_matches('.').is_empty()
+        });
+    (!ambiguous).then_some(decoded)
+}
+
 fn is_html_content_type(headers: &HeaderMap) -> bool {
     headers
         .get(CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|ct| {
-            let media = ct.split(';').next().unwrap_or(ct).trim();
-            media.eq_ignore_ascii_case("text/html")
-                || media.eq_ignore_ascii_case("application/xhtml+xml")
-        })
+        .is_some_and(|ct| is_html_media(ct.split(';').next().unwrap_or(ct).trim()))
 }
 
 fn lookup_status_ttl(status_ttl: &BTreeMap<String, u64>, status: StatusCode) -> Option<u64> {
@@ -1549,7 +1655,10 @@ pub fn evaluate_request_for_test(
     }
 
     let rules = CacheRules::compile(domain_cfg);
-    let Some(rule) = match_cache_rule(&rules, &method, path, raw_query, &host, &headers) else {
+    let rule = cacheable_path(path).and_then(|rule_path| {
+        match_cache_rule(&rules, &method, &rule_path, raw_query, &host, &headers)
+    });
+    let Some(rule) = rule else {
         return CacheTestResult {
             matched_rule: None,
             action: None,
@@ -1651,8 +1760,14 @@ mod tests {
         assert!(dec.override_header.is_none());
 
         opt.override_cache_control = true;
-        let overridden =
-            evaluate_cache_policy(&req_h, &no_store_h, &opt).expect("override caches no-store");
+        assert!(evaluate_cache_policy(&req_h, &no_store_h, &opt).is_none());
+        let mut public_no_store_h = HeaderMap::new();
+        public_no_store_h.insert(
+            CACHE_CONTROL,
+            HeaderValue::from_static("no-store, max-age=0"),
+        );
+        let overridden = evaluate_cache_policy(&req_h, &public_no_store_h, &opt)
+            .expect("override caches no-store");
         assert_eq!(overridden.ttl, Duration::from_secs(600));
         assert_eq!(
             overridden
@@ -1661,6 +1776,121 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("public, max-age=600")
         );
+    }
+
+    fn typed(content_type: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_str(content_type).expect("type"),
+        );
+        headers
+    }
+
+    #[test]
+    fn a_private_answer_is_stored_under_override_only_when_the_rule_allows_it() {
+        let mut rule = OptimizationConfig {
+            override_cache_control: true,
+            ..OptimizationConfig::default()
+        }
+        .cache_rules()
+        .remove(0);
+        let mut private = typed("text/css");
+        private.insert(
+            CACHE_CONTROL,
+            HeaderValue::from_static("private, max-age=60"),
+        );
+        let policy = |rule: &CacheRule| {
+            evaluate_rule_policy(&HeaderMap::new(), "/a.css", StatusCode::OK, &private, rule)
+        };
+
+        assert!(policy(&rule).is_none());
+        rule.cache_private = true;
+        assert!(policy(&rule).is_some());
+    }
+
+    #[test]
+    fn an_extension_rule_stores_only_a_type_that_fits_the_extension() {
+        let rule = OptimizationConfig {
+            override_cache_control: true,
+            cached_extensions: vec![".css".into(), ".js".into(), ".png".into(), ".dat".into()],
+            ..OptimizationConfig::default()
+        }
+        .cache_rules()
+        .remove(0);
+        let stores = |path: &str, headers: &HeaderMap| {
+            evaluate_rule_policy(&HeaderMap::new(), path, StatusCode::OK, headers, &rule).is_some()
+        };
+
+        assert!(stores("/a.css", &typed("text/css; charset=utf-8")));
+        assert!(stores("/a.js", &typed("application/javascript")));
+        assert!(stores("/a.PNG", &typed("image/png")));
+        assert!(stores("/a.dat", &typed("application/octet-stream")));
+        assert!(stores("/a.css", &HeaderMap::new()));
+
+        assert!(!stores(
+            "/account/settings/x.css",
+            &typed("text/html; charset=utf-8")
+        ));
+        assert!(!stores("/profile.php/a.js", &typed("application/json")));
+        assert!(!stores("/a.png", &typed("text/plain")));
+        assert!(!stores("/a.dat", &typed("text/html")));
+        assert!(!stores("/a.dat", &typed("application/problem+json")));
+
+        let path_rule = CacheRule {
+            when: CacheCondition::default(),
+            ..rule.clone()
+        };
+        assert!(
+            evaluate_rule_policy(
+                &HeaderMap::new(),
+                "/page.css",
+                StatusCode::OK,
+                &typed("text/html"),
+                &path_rule,
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn only_paths_that_cannot_resolve_elsewhere_are_judged_by_cache_rules() {
+        for (raw, judged) in [
+            ("/", "/"),
+            ("/a/b.css", "/a/b.css"),
+            ("/dir/", "/dir/"),
+            ("/my%20photo.jpg", "/my photo.jpg"),
+            ("/%C3%A9t%C3%A9.css", "/\u{e9}t\u{e9}.css"),
+            ("/.well-known/x.txt", "/.well-known/x.txt"),
+        ] {
+            assert_eq!(cacheable_path(raw).as_deref(), Some(judged), "{raw}");
+        }
+        for raw in [
+            "/account;x.css",
+            "/account/x;.css",
+            "/a%2Fb.css",
+            "/a%2fb.css",
+            "/a%2Ecss",
+            "/a%5Cb.css",
+            "/a%3Bx.css",
+            "/a%253B.css",
+            "/a%3Fx.css",
+            "/a%00.css",
+            "/a%zz.css",
+            "/a%2",
+            "/a%FF.css",
+            "/a\\b.css",
+            "//a.css",
+            "/a//b.css",
+            "/./a.css",
+            "/b/../a.css",
+            "/a.css.",
+            "/a.css%20",
+            "/a.css::$DATA",
+            "a.css",
+        ] {
+            assert_eq!(cacheable_path(raw), None, "{raw}");
+        }
     }
 
     fn domain_with_rules(rules: serde_json::Value) -> DomainConfig {

@@ -1,16 +1,22 @@
 use super::pool::{OriginPool, ParsedBackendTarget, UpstreamPool, UpstreamTls};
 use super::{BackendProbe, ProxyError, probe_target};
 use crate::config::{Balancing, DomainLimits, ProxyConfig};
+use crate::metrics::{ClientTable, metrics};
 use crate::uptime::{BackendHealth, HealthTracker};
 use crate::waf::rate_bucket;
 use dashmap::DashMap;
+use dashmap::mapref::entry::Entry;
 use serde::{Deserialize, Serialize};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
+use tokio::sync::Notify;
 use tracing::{debug, warn};
+
+/// Clients counted at once for `max_requests_per_client`. Past it new clients go uncounted.
+const MAX_COUNTED_CLIENTS: usize = 1 << 16;
 
 /// A probe result older than this many intervals says nothing about the backend any more, which
 /// matters because probes run only while the domain has traffic.
@@ -23,6 +29,8 @@ pub(crate) struct Member {
     weight: u32,
     backup: bool,
     active: AtomicUsize,
+    /// Wakes a request waiting for `max_requests_per_backend`.
+    freed: Notify,
     fails: AtomicU32,
     down_until_ms: AtomicU64,
     probe_failing: AtomicBool,
@@ -41,6 +49,9 @@ pub(crate) struct Group {
     members: Vec<Member>,
     next: AtomicUsize,
     epoch: Instant,
+    clients: DashMap<IpAddr, u32>,
+    /// Kept apart because `DashMap::len` read-locks every shard.
+    counted_clients: AtomicUsize,
 }
 
 pub fn validate_upstream(config: &ProxyConfig) -> Result<(), String> {
@@ -78,6 +89,7 @@ impl Group {
                     weight: weight.max(1),
                     backup,
                     active: AtomicUsize::new(0),
+                    freed: Notify::new(),
                     fails: AtomicU32::new(0),
                     down_until_ms: AtomicU64::new(0),
                     probe_failing: AtomicBool::new(false),
@@ -90,6 +102,8 @@ impl Group {
             members,
             next: AtomicUsize::new(0),
             epoch: Instant::now(),
+            clients: DashMap::new(),
+            counted_clients: AtomicUsize::new(0),
         })
     }
 
@@ -234,6 +248,8 @@ impl Group {
         }
     }
 
+    /// Not held to `max_requests_per_backend`, which WebSocket tunnels use because they have
+    /// their own per-client cap.
     pub(crate) fn begin(self: &Arc<Self>, index: usize) -> ActiveRequest {
         self.members[index].active.fetch_add(1, Ordering::AcqRel);
         ActiveRequest {
@@ -241,9 +257,76 @@ impl Group {
             index,
         }
     }
+
+    /// Waits up to `wait` while the backend has `max_requests_per_backend` in flight, and returns
+    /// `None` if none ended in that time.
+    pub(crate) async fn acquire(
+        self: &Arc<Self>,
+        index: usize,
+        wait: Duration,
+    ) -> Option<ActiveRequest> {
+        let limit = self.config.max_requests_per_backend as usize;
+        if limit == 0 {
+            return Some(self.begin(index));
+        }
+        let member = &self.members[index];
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            let freed = member.freed.notified();
+            tokio::pin!(freed);
+            freed.as_mut().enable();
+            let admitted = member
+                .active
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |active| {
+                    (active < limit).then_some(active + 1)
+                })
+                .is_ok();
+            if admitted {
+                return Some(ActiveRequest {
+                    group: Arc::clone(self),
+                    index,
+                });
+            }
+            tokio::time::timeout_at(deadline, freed).await.ok()?;
+        }
+    }
+
+    /// `None` when the client already has `max_requests_per_client` requests in flight.
+    pub(crate) fn admit_client(self: &Arc<Self>, client: IpAddr) -> Option<ClientShare> {
+        let limit = self.config.max_requests_per_client;
+        let uncounted = || ClientShare {
+            group: Arc::clone(self),
+            client: None,
+        };
+        if limit == 0 {
+            return Some(uncounted());
+        }
+        let client = crate::net::client_bucket(client);
+        match self.clients.entry(client) {
+            Entry::Occupied(mut held) => {
+                if *held.get() >= limit {
+                    return None;
+                }
+                *held.get_mut() += 1;
+            }
+            Entry::Vacant(vacant) => {
+                if self.counted_clients.load(Ordering::Acquire) >= MAX_COUNTED_CLIENTS {
+                    metrics().client_table_full(ClientTable::UpstreamClients);
+                    return Some(uncounted());
+                }
+                self.counted_clients.fetch_add(1, Ordering::AcqRel);
+                vacant.insert(1);
+            }
+        }
+        Some(ClientShare {
+            group: Arc::clone(self),
+            client: Some(client),
+        })
+    }
 }
 
-/// Counts toward least-connections balancing until the response or WebSocket tunnel ends.
+/// Counts toward least-connections balancing and `max_requests_per_backend` until the response or
+/// WebSocket tunnel ends.
 pub(crate) struct ActiveRequest {
     group: Arc<Group>,
     index: usize,
@@ -251,9 +334,33 @@ pub(crate) struct ActiveRequest {
 
 impl Drop for ActiveRequest {
     fn drop(&mut self) {
-        self.group.members[self.index]
-            .active
-            .fetch_sub(1, Ordering::AcqRel);
+        let member = &self.group.members[self.index];
+        member.active.fetch_sub(1, Ordering::AcqRel);
+        if self.group.config.max_requests_per_backend > 0 {
+            member.freed.notify_one();
+        }
+    }
+}
+
+/// One of a client's `max_requests_per_client`, held until the response ends.
+pub(crate) struct ClientShare {
+    group: Arc<Group>,
+    client: Option<IpAddr>,
+}
+
+impl Drop for ClientShare {
+    fn drop(&mut self) {
+        let Some(client) = self.client else {
+            return;
+        };
+        if let Entry::Occupied(mut held) = self.group.clients.entry(client) {
+            if *held.get() <= 1 {
+                held.remove();
+                self.group.counted_clients.fetch_sub(1, Ordering::AcqRel);
+            } else {
+                *held.get_mut() -= 1;
+            }
+        }
     }
 }
 
@@ -452,6 +559,68 @@ mod tests {
 
     fn group(balancing: Balancing, backends: &[(&str, u32, bool)]) -> Arc<Group> {
         Arc::new(Group::build(&config(balancing, backends)).expect("group"))
+    }
+
+    fn capped(per_backend: u32, per_client: u32) -> Arc<Group> {
+        let config = ProxyConfig {
+            max_requests_per_backend: per_backend,
+            max_requests_per_client: per_client,
+            ..config(Balancing::RoundRobin, &[("http://a", 1, false)])
+        };
+        Arc::new(Group::build(&config).expect("group"))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_full_backend_hands_its_next_free_slot_to_a_waiting_request() {
+        let group = capped(1, 0);
+        let first = group.acquire(0, Duration::ZERO).await.expect("free");
+
+        assert!(group.acquire(0, Duration::from_secs(1)).await.is_none());
+
+        let waiting = tokio::spawn({
+            let group = Arc::clone(&group);
+            async move { group.acquire(0, Duration::from_secs(5)).await.is_some() }
+        });
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        drop(first);
+        assert!(waiting.await.expect("join"));
+        assert_eq!(group.members[0].active.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn an_uncapped_backend_never_waits() {
+        let group = capped(0, 0);
+        let held: Vec<_> =
+            futures_util::future::join_all((0..100).map(|_| group.acquire(0, Duration::ZERO)))
+                .await;
+
+        assert!(held.iter().all(Option::is_some));
+    }
+
+    #[test]
+    fn a_client_holds_at_most_its_share_and_gets_it_back() {
+        let group = capped(0, 2);
+        let a = ip("2001:db8::1");
+
+        let first = group.admit_client(a).expect("first");
+        let _second = group.admit_client(ip("2001:db8::2")).expect("same /64");
+        assert!(group.admit_client(a).is_none());
+        assert!(group.admit_client(ip("192.0.2.1")).is_some());
+
+        drop(first);
+        let _third = group.admit_client(a).expect("freed");
+        assert!(group.admit_client(a).is_none());
+    }
+
+    #[test]
+    fn a_client_that_ends_every_request_leaves_no_entry() {
+        let group = capped(0, 2);
+        for _ in 0..3 {
+            drop(group.admit_client(ip("192.0.2.1")));
+        }
+
+        assert!(group.clients.is_empty());
+        assert_eq!(group.counted_clients.load(Ordering::Acquire), 0);
     }
 
     fn ip(raw: &str) -> IpAddr {

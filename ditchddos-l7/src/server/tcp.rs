@@ -54,7 +54,7 @@ pub(crate) async fn serve_request(
     let (number, in_flight) = activity.begin_request();
     let http1 = req.version() <= Version::HTTP_11;
     let req: Request<ReqBody> = req.map(|incoming| incoming.map_err(BodyError::Hyper).boxed());
-    let mut resp = dispatch_request(req, meta, &shared).await;
+    let (mut resp, limits) = dispatch_request(req, meta, &shared).await;
 
     if http1
         && max_requests > 0
@@ -64,7 +64,7 @@ pub(crate) async fn serve_request(
         resp.headers_mut()
             .insert(CONNECTION, HeaderValue::from_static("close"));
     }
-    Ok(track(resp, in_flight))
+    Ok(track(resp, in_flight, limits))
 }
 
 macro_rules! limit_http2 {
@@ -90,8 +90,8 @@ macro_rules! drive {
                     trace!(peer = %$peer, error = %err, "Connection closed with error");
                 }
             }
-            () = $activity.expired($limits.http1, $limits.http2) => {
-                trace!(peer = %$peer, "Closing a connection that idled or stalled in a request head");
+            reason = $activity.expired($limits.http1, $limits.http2) => {
+                trace!(peer = %$peer, reason, "Closing a connection");
                 conn.as_mut().graceful_shutdown();
                 let _ = tokio::time::timeout(GRACEFUL_CLOSE, conn).await;
             }
