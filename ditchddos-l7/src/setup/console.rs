@@ -114,6 +114,7 @@ struct Wizard<'a, C: Console> {
     console: &'a mut C,
     detected: &'a Detected,
     discord: &'a Discord,
+    base_dir: &'a std::path::Path,
 }
 
 impl<C: Console> Wizard<'_, C> {
@@ -263,6 +264,29 @@ impl<C: Console> Wizard<'_, C> {
                 .map(|addr| addr.to_string())
                 .map_err(|err| format!("{answer}: {err}"))
         })?;
+        if answers.panel.allowed_networks.is_empty()
+            && let Some(admin) = ssh_client()
+        {
+            answers.panel.allowed_networks = vec![crate::panel::own_network(admin)];
+        }
+        let allowed = answers.panel.allowed_networks.join(", ");
+        answers.panel.allowed_networks = self.ask_valid(
+            "Addresses or CIDRs that may open the panel, comma-separated (empty lets anyone)",
+            &allowed,
+            |answer| {
+                let entries: Vec<String> = answer
+                    .split([',', ' '])
+                    .map(str::trim)
+                    .filter(|entry| !entry.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                crate::panel::check_allowed_networks(&entries).map(|()| entries)
+            },
+        )?;
+        if !answers.panel.allowed_networks.is_empty() {
+            self.console
+                .say("  Loopback may always connect, so an SSH tunnel still reaches the panel.");
+        }
         let host = answers.panel.host.trim().to_string();
         let is_ip = host.parse::<IpAddr>().is_ok();
         if !host.is_empty() && !is_ip {
@@ -495,13 +519,31 @@ impl<C: Console> Wizard<'_, C> {
                 };
                 let key = self.secret(prompt)?;
                 answers.cluster.api_key = (!key.is_empty()).then_some(key);
+                let copied = answers
+                    .cluster
+                    .tls
+                    .clone()
+                    .or_else(|| super::cluster_ca::copied_worker_files(self.base_dir));
+                let default_path = |path: Option<&PathBuf>, fallback: &str| {
+                    path.map_or_else(|| fallback.to_owned(), |path| path.display().to_string())
+                };
                 if self.yes(
                     "Use certificates copied from the panel for the API",
-                    answers.cluster.tls.is_some(),
+                    copied.is_some(),
                 )? {
-                    let cert = self.ask("Certificate file", "certs/cluster/worker.pem")?;
-                    let key = self.ask("Key file", "certs/cluster/worker.key")?;
-                    let ca = self.ask("Cluster CA file", "certs/cluster/ca.pem")?;
+                    let copied = copied.unwrap_or_default();
+                    let cert = self.ask(
+                        "Certificate file",
+                        &default_path(copied.cert_path.as_ref(), "certs/cluster/worker.pem"),
+                    )?;
+                    let key = self.ask(
+                        "Key file",
+                        &default_path(copied.key_path.as_ref(), "certs/cluster/worker.key"),
+                    )?;
+                    let ca = self.ask(
+                        "Cluster CA file",
+                        &default_path(copied.ca_path.as_ref(), "certs/cluster/ca.pem"),
+                    )?;
                     answers.cluster.tls = Some(ClusterTlsConfig {
                         cert_path: Some(PathBuf::from(cert)),
                         key_path: Some(PathBuf::from(key)),
@@ -777,6 +819,7 @@ pub async fn run<C: Console>(
             console,
             detected: &detected,
             discord,
+            base_dir: layout.base_dir(),
         };
         wizard.run(&mut answers).await?;
         match answers.apply(base, layout) {
@@ -802,6 +845,14 @@ pub async fn run<C: Console>(
             }
         }
     }
+}
+
+/// The address an SSH session to this host comes from, which the panel's allow list offers.
+fn ssh_client() -> Option<IpAddr> {
+    let connection = std::env::var("SSH_CONNECTION")
+        .or_else(|_| std::env::var("SSH_CLIENT"))
+        .ok()?;
+    connection.split_whitespace().next()?.parse().ok()
 }
 
 #[cfg(test)]
@@ -855,6 +906,8 @@ pub(crate) mod tests {
             "panel-only",
             "192.0.2.10",
             "",
+            "198.51.100.0/33",
+            "198.51.100.0/24, 2001:db8::/48",
             "ops",
             "short",
             "a long enough passphrase",
@@ -895,6 +948,11 @@ pub(crate) mod tests {
             Some(crate::config::PanelTlsConfig::SelfSigned)
         );
         assert_eq!(config.panel.admin_username, "ops");
+        assert_eq!(
+            config.panel.allowed_networks,
+            ["198.51.100.0/24", "2001:db8::/48"]
+        );
+        assert!(console.output.contains("is not an address or a CIDR"));
         assert_eq!(config.cluster.worker_nodes, ["http://127.0.0.1:9443"]);
         assert_eq!(config.domains[0].domain, "shop.example.com");
         assert!(config.domains[0].uptime_monitor.enabled);

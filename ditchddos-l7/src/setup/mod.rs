@@ -171,6 +171,9 @@ fn unattended(answers: &mut SetupAnswers, flags: &SetupArgs, args: &CliArgs) -> 
     if let Some(bind) = &flags.panel_bind {
         panel.bind.clone_from(bind);
     }
+    if !flags.panel_allow.is_empty() {
+        panel.allowed_networks.clone_from(&flags.panel_allow);
+    }
     if let Some(tls) = flags.panel_tls {
         panel.tls = tls;
     } else if panel.host.parse::<std::net::IpAddr>().is_ok() {

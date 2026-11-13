@@ -20,7 +20,11 @@ pub(super) const SESSION_COOKIE: &str = "ditch_panel";
 /// Evicting the oldest keeps a stolen password from growing this without limit.
 const MAX_SESSIONS: usize = 64;
 const THROTTLE_WINDOW: Duration = Duration::from_secs(60);
+/// Per IPv4 address or IPv6 client prefix.
 const MAX_FAILED_LOGINS: u32 = 5;
+/// From everyone together. Past it sign-in pauses for all but loopback, which also caps how much
+/// hashing strangers can cause.
+const MAX_FAILED_LOGINS_IN_ALL: u32 = 30;
 const MAX_THROTTLED_ADDRESSES: usize = 4096;
 
 fn to_hex(bytes: &[u8]) -> String {
@@ -193,6 +197,20 @@ impl Sessions {
         Some(token)
     }
 
+    /// Whether a live session was started from `peer`'s client network.
+    pub(super) fn held_from(&self, peer: IpAddr, credential: &[u8]) -> bool {
+        let network = crate::net::client_bucket(peer);
+        let now = Instant::now();
+        let expiries = self.expiries.lock().expect("session lock");
+        expiries.values().any(|session| {
+            session.expiry > now
+                && session.credential == credential
+                && session
+                    .address
+                    .is_some_and(|address| crate::net::client_bucket(address) == network)
+        })
+    }
+
     pub(super) fn is_valid(&self, token: &str, credential: &[u8]) -> bool {
         let mut expiries = self.expiries.lock().expect("session lock");
         match expiries.get_mut(&token_digest(token)) {
@@ -251,43 +269,100 @@ struct Failures {
     window_start: Instant,
 }
 
-#[derive(Default)]
+impl Failures {
+    const fn new(now: Instant) -> Self {
+        Self {
+            count: 0,
+            window_start: now,
+        }
+    }
+
+    fn live(&self, now: Instant) -> bool {
+        now.duration_since(self.window_start) < THROTTLE_WINDOW
+    }
+
+    fn count(&mut self, now: Instant) -> u32 {
+        if !self.live(now) {
+            *self = Self::new(now);
+        }
+        self.count += 1;
+        self.count
+    }
+}
+
+/// Counted per client network, so rotating through an IPv6 prefix gains nothing, and once the
+/// table is full new networks are refused rather than left uncounted.
 pub(crate) struct LoginThrottle {
     failures: DashMap<IpAddr, Failures>,
+    all: Mutex<Failures>,
+}
+
+impl Default for LoginThrottle {
+    fn default() -> Self {
+        Self {
+            failures: DashMap::new(),
+            all: Mutex::new(Failures::new(Instant::now())),
+        }
+    }
 }
 
 impl LoginThrottle {
+    /// Checked before any password is hashed.
     pub(crate) fn is_blocked(&self, client: IpAddr, now: Instant) -> bool {
-        self.failures.get(&client).is_some_and(|failures| {
-            now.duration_since(failures.window_start) < THROTTLE_WINDOW
-                && failures.count >= MAX_FAILED_LOGINS
-        })
+        let client = client.to_canonical();
+        let network = crate::net::client_bucket(client);
+        if self
+            .failures
+            .get(&network)
+            .is_some_and(|failures| failures.live(now) && failures.count >= MAX_FAILED_LOGINS)
+        {
+            return true;
+        }
+        if client.is_loopback() {
+            return false;
+        }
+        if self
+            .all
+            .lock()
+            .is_ok_and(|all| all.live(now) && all.count >= MAX_FAILED_LOGINS_IN_ALL)
+        {
+            return true;
+        }
+        !self.failures.contains_key(&network) && !self.has_room(now)
+    }
+
+    fn has_room(&self, now: Instant) -> bool {
+        if self.failures.len() < MAX_THROTTLED_ADDRESSES {
+            return true;
+        }
+        self.failures.retain(|_, failures| failures.live(now));
+        self.failures.len() < MAX_THROTTLED_ADDRESSES
     }
 
     pub(crate) fn record_failure(&self, client: IpAddr, now: Instant) {
-        if self.failures.len() >= MAX_THROTTLED_ADDRESSES {
-            self.failures
-                .retain(|_, failures| now.duration_since(failures.window_start) < THROTTLE_WINDOW);
+        let client = client.to_canonical();
+        let network = crate::net::client_bucket(client);
+        if !client.is_loopback()
+            && let Ok(mut all) = self.all.lock()
+            && all.count(now) == MAX_FAILED_LOGINS_IN_ALL
+        {
+            tracing::warn!(
+                failures = MAX_FAILED_LOGINS_IN_ALL,
+                "Sign-in is paused for a minute after many failed attempts; loopback still works"
+            );
         }
-        if self.failures.len() >= MAX_THROTTLED_ADDRESSES {
+        if !self.failures.contains_key(&network) && !self.has_room(now) {
             return;
         }
-
-        let mut failures = self.failures.entry(client).or_insert(Failures {
-            count: 0,
-            window_start: now,
-        });
-        if now.duration_since(failures.window_start) >= THROTTLE_WINDOW {
-            *failures = Failures {
-                count: 0,
-                window_start: now,
-            };
-        }
-        failures.count += 1;
+        self.failures
+            .entry(network)
+            .or_insert_with(|| Failures::new(now))
+            .count(now);
     }
 
     pub(crate) fn clear(&self, client: IpAddr) {
-        self.failures.remove(&client);
+        self.failures
+            .remove(&crate::net::client_bucket(client.to_canonical()));
     }
 }
 
@@ -432,6 +507,55 @@ mod tests {
         throttle.clear(client);
 
         assert!(!throttle.is_blocked(client, now));
+    }
+
+    #[test]
+    fn addresses_of_one_ipv6_prefix_share_a_count() {
+        let throttle = LoginThrottle::default();
+        let now = Instant::now();
+        for host in 1..=MAX_FAILED_LOGINS {
+            throttle.record_failure(format!("2001:db8::{host}").parse().expect("ip"), now);
+        }
+
+        assert!(throttle.is_blocked("2001:db8::ffff".parse().expect("ip"), now));
+        assert!(!throttle.is_blocked("2001:db8:1::1".parse().expect("ip"), now));
+    }
+
+    #[test]
+    fn many_failures_from_everyone_pause_sign_in_except_over_loopback() {
+        let throttle = LoginThrottle::default();
+        let now = Instant::now();
+        for host in 0..MAX_FAILED_LOGINS_IN_ALL {
+            let client: IpAddr = format!("198.51.100.{host}").parse().expect("ip");
+            assert!(!throttle.is_blocked(client, now));
+            throttle.record_failure(client, now);
+        }
+
+        assert!(throttle.is_blocked("203.0.113.1".parse().expect("ip"), now));
+        assert!(!throttle.is_blocked("127.0.0.1".parse().expect("ip"), now));
+        assert!(!throttle.is_blocked("203.0.113.1".parse().expect("ip"), now + THROTTLE_WINDOW));
+    }
+
+    #[test]
+    fn a_full_table_refuses_new_networks_instead_of_forgetting_them() {
+        let throttle = LoginThrottle::default();
+        let now = Instant::now();
+        for index in 0..MAX_THROTTLED_ADDRESSES {
+            let network = u32::try_from(index).expect("index") << 16;
+            throttle.failures.insert(
+                IpAddr::from(std::net::Ipv4Addr::from(network)),
+                Failures {
+                    count: 1,
+                    window_start: now,
+                },
+            );
+        }
+        let held = IpAddr::from(std::net::Ipv4Addr::from(0));
+
+        assert!(throttle.is_blocked("203.0.113.1".parse().expect("ip"), now));
+        assert!(!throttle.is_blocked(held, now));
+        assert!(!throttle.is_blocked("127.0.0.1".parse().expect("ip"), now));
+        assert!(!throttle.is_blocked("203.0.113.1".parse().expect("ip"), now + THROTTLE_WINDOW));
     }
 
     #[test]

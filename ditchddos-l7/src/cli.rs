@@ -141,6 +141,9 @@ pub struct SetupArgs {
     pub panel_host: Option<String>,
     #[arg(long)]
     pub panel_bind: Option<String>,
+    /// An address or CIDR that may connect to the panel; repeat for several. None lets anyone.
+    #[arg(long = "panel-allow", value_name = "CIDR")]
+    pub panel_allow: Vec<String>,
     /// `acme`, `self-signed` or `custom`.
     #[arg(long, value_parser = panel_tls)]
     pub panel_tls: Option<crate::setup::PanelTlsChoice>,

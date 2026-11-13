@@ -1,3 +1,4 @@
+mod access;
 mod account;
 mod activity;
 mod api;
@@ -35,7 +36,7 @@ use crate::ipset::IpSetManager;
 use crate::layout::DirectoryLayout;
 use crate::notify::{Discord, NodeWatch, Notifier, NotifierService};
 use crate::optimization::ResponseCache;
-use crate::server::admin::{AdminLimits, run_admin_listener};
+use crate::server::admin::{AdminLimits, Admission, run_admin_listener};
 use crate::tls::load_certified_key_from_pem_files;
 use crate::xdp::{XdpControl, XdpMaps};
 use auth::{LoginThrottle, Sessions, hash_password, random_hex};
@@ -58,10 +59,13 @@ pub struct PanelOptions {
     pub channels: crate::notify::Channels,
     pub ipinfo_origin: Option<String>,
 }
+pub(crate) use access::{check_allowed_networks, own_network};
 pub(crate) use api::CONTENT_POLICY;
 pub use tls::{PanelCertResolver, PanelCertificates, binds_overlap, effective_tls, fingerprint};
 
 const MAX_CONNECTIONS: usize = 256;
+/// A browser opens six at most; the rest of a busy address waits for them.
+pub(crate) const MAX_CONNECTIONS_PER_ADDRESS: usize = 16;
 pub(crate) const INITIAL_PASSWORD_FILE: &str = "panel-initial-password";
 /// A hash takes a core for about 100 ms, and this port has no WAF in front of it.
 const MAX_CONCURRENT_HASHES: usize = 2;
@@ -91,6 +95,9 @@ pub enum PanelError {
 
     #[error("panel TLS is unusable: {0}")]
     Tls(String),
+
+    #[error("{0}")]
+    Access(String),
 
     #[error("failed to generate the initial panel password")]
     GeneratePassword,
@@ -290,13 +297,17 @@ impl PanelServer {
         let limits = AdminLimits {
             max_connections: MAX_CONNECTIONS,
             keep_alive: true,
+            per_address: MAX_CONNECTIONS_PER_ADDRESS,
+            reserved: MAX_CONNECTIONS / 4,
         };
+        let admission: Arc<dyn Admission> = Arc::clone(&panel) as Arc<dyn Admission>;
         let restore_points =
             restore_points::spawn_schedule(Arc::clone(&panel), shutdown_rx.clone());
         let task = tokio::spawn(run_admin_listener(
             listener,
             acceptor,
             limits,
+            Some(admission),
             shutdown_rx,
             move |req, peer| {
                 let panel = Arc::clone(&panel);
@@ -374,6 +385,7 @@ pub(crate) fn check_panel_config(
     mode: OperatingMode,
 ) -> Result<(), PanelError> {
     panel_bind(config, mode)?;
+    access::check_allowed_networks(&config.panel.allowed_networks).map_err(PanelError::Access)?;
     match &config.panel.tls {
         Some(PanelTlsConfig::Custom(pair)) => {
             tls::custom_pair_loads(base_dir, &pair.cert_path, &pair.key_path)

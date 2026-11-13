@@ -156,10 +156,18 @@ impl WorkerApi {
                     source,
                 })?;
         let acceptor = match &cluster.tls {
-            Some(tls) => Some(TlsAcceptor::from(Arc::new(server_config(
-                tls,
-                context.layout.base_dir(),
-            )?))),
+            Some(tls) => {
+                if tls.ca_path.is_none() {
+                    warn!(
+                        "The cluster API takes any client with the API key; `cluster.tls.ca_path` \
+                         would admit only the panel's client certificate"
+                    );
+                }
+                Some(TlsAcceptor::from(Arc::new(server_config(
+                    tls,
+                    context.layout.base_dir(),
+                )?)))
+            }
             // This channel carries `server_secret_key` and every Turnstile secret.
             None if !requested.ip().is_loopback() => {
                 return Err(ClusterError::PlaintextBind { addr: requested });
@@ -185,14 +193,12 @@ impl WorkerApi {
             reload_pending: AtomicBool::new(false),
         });
         let (shutdown, shutdown_rx) = watch::channel(false);
-        let limits = AdminLimits {
-            max_connections: MAX_CONNECTIONS,
-            keep_alive: false,
-        };
+        let limits = AdminLimits::shared(MAX_CONNECTIONS, false);
         let task = tokio::spawn(run_admin_listener(
             listener,
             acceptor,
             limits,
+            None,
             shutdown_rx,
             move |req, _peer| {
                 let state = Arc::clone(&state);

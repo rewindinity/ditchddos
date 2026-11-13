@@ -319,6 +319,8 @@ function panelSection(settings, reload) {
       field(t("Reached at"), input(draft.host ?? "", (value) => { draft.host = value; }, { placeholder: t("panel.example.com or 203.0.113.7") }), t("Named by the self-signed certificate.")),
       field(t("Sessions last (seconds)"), numberInput(draft.session_ttl_secs, (value) => { draft.session_ttl_secs = value; }, { min: 60 })),
     ),
+    field(t("Who may connect"), linesInput(draft.allowed_networks ?? [], (values) => { draft.allowed_networks = values; }, { class: "input mono", rows: 3, placeholder: "203.0.113.7\n2001:db8::/48" }),
+      t("Addresses or CIDRs, one per line. Empty lets anyone. Loopback always may, so an SSH tunnel still reaches the panel. Takes effect at once.")),
     field("TLS", segmented(mode, [["auto", t("Automatic")], ["self_signed", t("Self-signed")], ["acme", t("Let's Encrypt")], ["custom", t("Custom")]], (value) => {
       tls.mode = value;
       drawExtra();

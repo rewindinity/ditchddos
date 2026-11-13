@@ -36,6 +36,8 @@ pub struct PanelAnswers {
     pub key_path: Option<PathBuf>,
     pub acme_email: Option<String>,
     pub acme_staging: bool,
+    /// Who may connect to the panel; the wizards offer the administrator's own network.
+    pub allowed_networks: Vec<String>,
 }
 
 impl Default for PanelAnswers {
@@ -48,6 +50,7 @@ impl Default for PanelAnswers {
             key_path: None,
             acme_email: None,
             acme_staging: false,
+            allowed_networks: Vec::new(),
         }
     }
 }
@@ -266,6 +269,7 @@ impl SetupAnswers {
                 key_path,
                 acme_email: config.listeners.acme_contact_email.clone(),
                 acme_staging: config.listeners.acme_staging,
+                allowed_networks: config.panel.allowed_networks.clone(),
             },
             admin: AdminAnswers {
                 username: config.panel.admin_username.clone(),
@@ -323,7 +327,7 @@ impl SetupAnswers {
             xdp: self.xdp,
         });
         if mode.runs_panel() {
-            self.apply_panel(&mut config)?;
+            self.apply_panel(&mut config, &mut notes)?;
             self.apply_admin(&mut config, &mut shown_once, &mut notes)?;
             self.apply_notifications(&mut config)?;
         }
@@ -349,7 +353,7 @@ impl SetupAnswers {
         })
     }
 
-    fn apply_panel(&self, config: &mut DitchConfig) -> Result<(), String> {
+    fn apply_panel(&self, config: &mut DitchConfig, notes: &mut Vec<String>) -> Result<(), String> {
         let panel = &self.panel;
         let bind: SocketAddr = panel
             .bind
@@ -391,6 +395,22 @@ impl SetupAnswers {
             return Err(format!("`{email}` is not an email address"));
         }
         config.listeners.acme_staging = panel.acme_staging;
+
+        let allowed: Vec<String> = panel
+            .allowed_networks
+            .iter()
+            .map(|entry| entry.trim().to_owned())
+            .filter(|entry| !entry.is_empty())
+            .collect();
+        crate::panel::check_allowed_networks(&allowed)?;
+        if allowed.is_empty() && !bind.ip().is_loopback() {
+            notes.push(
+                "The panel takes connections from any address. `panel.allowed_networks`, under \
+                 Settings > Panel, narrows that down."
+                    .to_string(),
+            );
+        }
+        config.panel.allowed_networks = allowed;
         Ok(())
     }
 
@@ -559,6 +579,16 @@ impl SetupAnswers {
             ));
         } else if cluster.tls.is_some() {
             config.cluster.tls.clone_from(&cluster.tls);
+        } else if mode == OperatingMode::WafOnly
+            && config.cluster.tls.is_none()
+            && let Some(copied) = cluster_ca::copied_worker_files(layout.base_dir())
+        {
+            notes.push(
+                "The API uses the cluster certificates copied from the panel and accepts only the \
+                 panel's client certificate."
+                    .to_string(),
+            );
+            config.cluster.tls = Some(copied);
         }
         if mode.runs_panel()
             && config
@@ -735,6 +765,77 @@ mod tests {
         assert_eq!(applied.shown_once.len(), 1);
         assert_eq!(applied.shown_once[0].value, key);
         assert!(config.has_strong_server_secret());
+    }
+
+    #[test]
+    fn the_panel_allow_list_is_checked_and_kept() {
+        let (_tmp, layout) = layout();
+        let mut answers = panel_answers();
+        answers.panel.allowed_networks = vec![" 203.0.113.7 ".to_string(), String::new()];
+        let applied = answers
+            .apply(&DitchConfig::default(), &layout)
+            .expect("apply");
+        assert_eq!(applied.config.panel.allowed_networks, ["203.0.113.7"]);
+        assert!(
+            !applied
+                .notes
+                .iter()
+                .any(|note| note.contains("allowed_networks"))
+        );
+
+        answers.panel.allowed_networks = vec!["203.0.113.0/33".to_string()];
+        assert!(answers.apply(&DitchConfig::default(), &layout).is_err());
+
+        answers.panel.allowed_networks.clear();
+        let open = answers
+            .apply(&DitchConfig::default(), &layout)
+            .expect("open");
+        assert!(
+            open.notes
+                .iter()
+                .any(|note| note.contains("allowed_networks"))
+        );
+    }
+
+    #[test]
+    fn a_worker_with_the_panels_certificates_turns_on_mtls() {
+        let (_panel_dir, panel) = layout();
+        cluster_ca::generate(panel.base_dir(), &["10.0.0.2".to_string()]).expect("generate");
+        let (_worker_dir, worker) = layout();
+        let dir = worker.base_dir().join(cluster_ca::CLUSTER_DIR);
+        std::fs::create_dir_all(&dir).expect("dir");
+        for name in ["ca.pem", "worker-10.0.0.2.pem", "worker-10.0.0.2.key"] {
+            std::fs::copy(
+                panel.base_dir().join(cluster_ca::CLUSTER_DIR).join(name),
+                dir.join(name),
+            )
+            .expect("copy");
+        }
+        let answers = SetupAnswers {
+            role: RoleMode::WafOnly,
+            cluster: ClusterAnswers {
+                api_key: Some("k".repeat(40)),
+                api_bind: "0.0.0.0:9443".to_string(),
+                ..ClusterAnswers::default()
+            },
+            ..SetupAnswers::default()
+        };
+
+        let applied = answers
+            .apply(&DitchConfig::default(), &worker)
+            .expect("apply");
+
+        let tls = applied.config.cluster.tls.clone().expect("tls");
+        assert_eq!(
+            tls.ca_path,
+            Some(PathBuf::from(cluster_ca::CLUSTER_DIR).join("ca.pem"))
+        );
+        crate::cluster::check_cluster_config(
+            &applied.config,
+            worker.base_dir(),
+            OperatingMode::WafOnly,
+        )
+        .expect("the worker loads them");
     }
 
     #[test]
@@ -934,7 +1035,7 @@ mod tests {
         let applied = answers
             .apply(&DitchConfig::default(), &layout)
             .expect("apply");
-        let tls = applied.config.cluster.tls.expect("tls");
+        let tls = applied.config.cluster.tls.clone().expect("tls");
         assert!(tmp.path().join(tls.cert_path.expect("cert")).is_file());
         assert!(
             tmp.path()

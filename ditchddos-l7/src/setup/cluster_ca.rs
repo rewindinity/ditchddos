@@ -43,6 +43,37 @@ fn file_stem(host: &str) -> String {
         .to_string()
 }
 
+/// What a worker finds after `ca.pem` and its own `worker-<host>` pair were copied from the panel,
+/// with `ca_path` set so that only the panel's client certificate opens the API. `None` unless
+/// exactly one pair is there.
+pub(crate) fn copied_worker_files(base: &Path) -> Option<ClusterTlsConfig> {
+    let dir = PathBuf::from(CLUSTER_DIR);
+    let ca = dir.join("ca.pem");
+    if !base.join(&ca).is_file() {
+        return None;
+    }
+    let mut pairs = std::fs::read_dir(base.join(&dir))
+        .ok()?
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .filter_map(|name| {
+            let stem = name
+                .strip_prefix("worker-")?
+                .strip_suffix(".pem")?
+                .to_owned();
+            let key = dir.join(format!("worker-{stem}.key"));
+            base.join(&key).is_file().then(|| (dir.join(&name), key))
+        });
+    let (cert_path, key_path) = pairs.next()?;
+    if pairs.next().is_some() {
+        return None;
+    }
+    Some(ClusterTlsConfig {
+        cert_path: Some(cert_path),
+        key_path: Some(key_path),
+        ca_path: Some(ca),
+    })
+}
+
 /// A CA, a client certificate for the panel, and one server certificate per worker host. The
 /// CA key stays under `certs/cluster/`, so that more workers can be issued later; a worker needs
 /// `ca.pem` and its own pair only.
@@ -161,6 +192,46 @@ mod tests {
             ca_path: files.this_node.ca_path.clone(),
         });
         check_cluster_config(&worker, tmp.path(), OperatingMode::WafOnly).expect("worker side");
+    }
+
+    #[test]
+    fn a_worker_finds_its_copied_pair_only_when_it_is_the_only_one() {
+        let panel = TempDir::new().expect("panel");
+        generate(
+            panel.path(),
+            &["10.0.0.2".to_string(), "10.0.0.3".to_string()],
+        )
+        .expect("generate");
+        let worker = TempDir::new().expect("worker");
+        let copy = |name: &str| {
+            let relative = PathBuf::from(CLUSTER_DIR).join(name);
+            std::fs::create_dir_all(worker.path().join(CLUSTER_DIR)).expect("dir");
+            std::fs::copy(panel.path().join(&relative), worker.path().join(&relative))
+                .expect("copy");
+        };
+
+        assert_eq!(copied_worker_files(worker.path()), None);
+        copy("worker-10.0.0.2.pem");
+        copy("worker-10.0.0.2.key");
+        assert_eq!(copied_worker_files(worker.path()), None, "no CA yet");
+        copy("ca.pem");
+        let found = copied_worker_files(worker.path()).expect("found");
+        assert_eq!(
+            found.cert_path,
+            Some(PathBuf::from(CLUSTER_DIR).join("worker-10.0.0.2.pem"))
+        );
+        assert_eq!(
+            found.ca_path,
+            Some(PathBuf::from(CLUSTER_DIR).join("ca.pem"))
+        );
+
+        copy("worker-10.0.0.3.pem");
+        copy("worker-10.0.0.3.key");
+        assert_eq!(
+            copied_worker_files(worker.path()),
+            None,
+            "which one is ambiguous"
+        );
     }
 
     #[test]

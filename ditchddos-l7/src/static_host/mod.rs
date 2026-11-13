@@ -55,8 +55,8 @@ pub struct SanitizedPath {
     pub trailing_slash: bool,
 }
 
-/// Decodes percent-escapes once and rejects NUL/control bytes, backslashes, and `..` segments
-/// before touching the filesystem.
+/// Decodes percent-escapes once and rejects NUL/control bytes, backslashes, `..` segments and
+/// dot-files other than `/.well-known` before touching the filesystem.
 pub fn sanitize_static_path(raw_path: &str) -> Result<SanitizedPath, StaticHostError> {
     if !raw_path.starts_with('/') {
         return Err(StaticHostError::MalformedPath);
@@ -73,12 +73,16 @@ pub fn sanitize_static_path(raw_path: &str) -> Result<SanitizedPath, StaticHostE
     let trailing_slash = decoded.ends_with('/');
     let mut rel_path = PathBuf::new();
 
-    for segment in decoded.split('/') {
+    for (index, segment) in decoded.split('/').skip(1).enumerate() {
         if segment.is_empty() || segment == "." {
             continue;
         }
         if segment == ".." {
             return Err(StaticHostError::TraversalAttempt);
+        }
+        // Dot-files are what a deploy leaves behind (`.env`, `.git`, `.htpasswd`), never content.
+        if segment.starts_with('.') && !(index == 0 && segment == ".well-known") {
+            return Err(StaticHostError::NotFound);
         }
 
         let mut comps = Path::new(segment).components();
@@ -595,6 +599,31 @@ mod tests {
         let nested = sanitize_static_path("/assets/css/main.css").expect("nested valid");
         assert_eq!(nested.rel_path, PathBuf::from("assets/css/main.css"));
         assert!(!nested.trailing_slash);
+    }
+
+    #[test]
+    fn dot_files_are_never_served_but_well_known_is() {
+        for hidden in [
+            "/.env",
+            "/.git/config",
+            "/%2egit/HEAD",
+            "/assets/.htpasswd",
+            "/.well-known/.secret",
+            "/app/.well-known/x",
+        ] {
+            assert!(
+                matches!(sanitize_static_path(hidden), Err(StaticHostError::NotFound)),
+                "{hidden}"
+            );
+        }
+
+        let well_known = sanitize_static_path("/.well-known/security.txt").expect("well-known");
+        assert_eq!(
+            well_known.rel_path,
+            PathBuf::from(".well-known/security.txt")
+        );
+        let dotted = sanitize_static_path("/assets/app.min.js").expect("dot inside a name");
+        assert_eq!(dotted.rel_path, PathBuf::from("assets/app.min.js"));
     }
 
     fn find(

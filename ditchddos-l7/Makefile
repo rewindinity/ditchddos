@@ -50,4 +50,9 @@ uninstall:
 clean:
 	$(CARGO) clean
 
-.PHONY: all install uninstall clean FORCE
+# Needs `cargo install cargo-audit cargo-deny`; both fetch the RustSec advisory database.
+audit:
+	$(CARGO) audit --deny warnings
+	$(CARGO) deny check advisories bans sources
+
+.PHONY: all install uninstall clean audit FORCE

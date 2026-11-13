@@ -184,15 +184,18 @@ async fn without_a_terminal_the_first_start_waits_for_the_browser_and_then_boots
     let url = field(line.as_str(), "url").to_string();
     let fingerprint = field(line.as_str(), "fingerprint");
     assert_eq!(fingerprint.len(), 95, "{line}");
-    let (origin, token) = url
+    let origin = url
         .strip_prefix("https://")
-        .and_then(|rest| rest.split_once("/?token="))
+        .and_then(|rest| rest.strip_suffix('/'))
         .expect("url");
     let addr: SocketAddr = origin.parse().expect("addr");
     let token_file = base_dir.path().join("setup-token");
-    assert_eq!(
-        std::fs::read_to_string(&token_file).expect("token").trim(),
-        token
+    let token = std::fs::read_to_string(&token_file).expect("token");
+    let token = token.trim();
+    assert_eq!(token.len(), 32);
+    assert!(
+        !line.contains(token),
+        "the token stays out of the log: {line}"
     );
     assert_eq!(
         std::fs::metadata(&token_file)

@@ -4,7 +4,12 @@ import { field, input, linesInput, notice, numberInput, segmented, select, toggl
 
 const app = document.getElementById("app");
 
-class SetupError extends Error {}
+class SetupError extends Error {
+  constructor(message, status) {
+    super(message);
+    this.status = status;
+  }
+}
 
 async function call(method, path, body) {
   const options = { method, headers: { "X-Ditch-Setup": "1" } };
@@ -19,7 +24,9 @@ async function call(method, path, body) {
     throw new SetupError(t("The node did not answer. Check that it is still running."));
   }
   const payload = await response.json().catch(() => null);
-  if (!response.ok) throw new SetupError(payload?.error ?? t("The node answered {status}.", { status: response.status }));
+  if (!response.ok) {
+    throw new SetupError(payload?.error ?? t("The node answered {status}.", { status: response.status }), response.status);
+  }
   return payload;
 }
 
@@ -102,6 +109,10 @@ function drawPanelAddress() {
     field(t("Bind address"), input(answers.panel.bind, (value) => { answers.panel.bind = value.trim(); }, {
       spellcheck: "false",
     }), t("Ports 80 and 443 stay with the WAF.")),
+    field(t("Who may open the panel"), linesInput(answers.panel.allowed_networks, (value) => { answers.panel.allowed_networks = value; }, {
+      rows: 3,
+      spellcheck: "false",
+    }), t("Addresses or CIDRs, one per line; filled in with the network this browser connects from. Empty lets anyone. Loopback always may, so an SSH tunnel still works.")),
     hostWarning,
   ];
 }
@@ -483,6 +494,39 @@ function drawDone(done) {
     )));
 }
 
+// The token is kept out of the log, so a link without one asks for it.
+function askForToken(message) {
+  let token = "";
+  const error = el("p.form-error", { role: "alert", hidden: !message }, message ?? "");
+  const box = input("", (value) => { token = value.trim(); }, {
+    class: "input mono",
+    autocomplete: "off",
+    spellcheck: "false",
+    required: true,
+  });
+  clear(app).append(el("main.login", el("form", {
+    onsubmit: async (event) => {
+      event.preventDefault();
+      error.hidden = true;
+      try {
+        await call("POST", "session", { token });
+      } catch (err) {
+        error.textContent = err.message;
+        error.hidden = false;
+        box.select();
+        return;
+      }
+      await start();
+    },
+  },
+  el("h1", t("DitchDDoS setup")),
+  el("p", t("Paste the token from the setup-token file in the node's directory, such as /etc/ditchddos/setup-token.")),
+  field(t("Setup token"), box),
+  error,
+  el("button.button.button-primary", { type: "submit" }, t("Continue")))));
+  box.focus();
+}
+
 async function start() {
   document.title = t("DitchDDoS setup");
   const params = new URLSearchParams(location.search);
@@ -492,13 +536,17 @@ async function start() {
     try {
       await call("POST", "session", { token });
     } catch (err) {
-      clear(app).append(el("main.login", el("p.form-error", err.message)));
+      askForToken(err.message);
       return;
     }
   }
   try {
     state = await call("GET", "state");
   } catch (err) {
+    if (err.status === 401) {
+      askForToken();
+      return;
+    }
     clear(app).append(el("main.login", el("p.form-error", err.message)));
     return;
   }

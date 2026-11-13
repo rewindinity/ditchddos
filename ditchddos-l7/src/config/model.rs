@@ -1642,6 +1642,10 @@ pub struct PanelConfig {
     /// Any passkey makes a password sign-in need a second factor, as TOTP does.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub passkeys: Vec<super::PasskeyConfig>,
+    /// Addresses or CIDRs that may connect to the panel; empty lets anyone. Loopback always may,
+    /// so an SSH tunnel still reaches a panel this shuts out.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub allowed_networks: Vec<String>,
 }
 
 impl Default for PanelConfig {
@@ -1658,6 +1662,7 @@ impl Default for PanelConfig {
             api_tokens: Vec::new(),
             backups: super::BackupScheduleConfig::default(),
             passkeys: Vec::new(),
+            allowed_networks: Vec::new(),
         }
     }
 }
@@ -1677,6 +1682,7 @@ impl std::fmt::Debug for PanelConfig {
             .field("api_tokens", &self.api_tokens.len())
             .field("backups", &self.backups)
             .field("passkeys", &self.passkeys.len())
+            .field("allowed_networks", &self.allowed_networks)
             .finish()
     }
 }

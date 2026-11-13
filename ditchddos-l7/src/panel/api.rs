@@ -786,7 +786,7 @@ impl Panel {
 
             (&Method::GET, ["settings", "node"]) => reply(Ok::<_, Refusal>(self.node_settings())),
             (&Method::PUT, ["settings", section]) if NODE_SECTIONS.contains(section) => {
-                self.update_node_section(section, req).await
+                self.update_node_section(section, req, peer).await
             }
             (&Method::POST, ["settings", "cluster", "rotate-key"]) => {
                 reply(self.rotate_api_key().await)
@@ -1036,7 +1036,12 @@ impl Panel {
         }
     }
 
-    async fn update_node_section(&self, section: &str, req: Request<Incoming>) -> ApiResponse {
+    async fn update_node_section(
+        &self,
+        section: &str,
+        req: Request<Incoming>,
+        peer: SocketAddr,
+    ) -> ApiResponse {
         macro_rules! apply {
             ($method:ident) => {
                 match json_body(req).await {
@@ -1047,7 +1052,10 @@ impl Panel {
         }
         match section {
             "listeners" => apply!(update_listeners),
-            "panel" => apply!(update_panel_settings),
+            "panel" => match json_body(req).await {
+                Ok(body) => reply(self.update_panel_settings(body, peer.ip()).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
             "acme" => apply!(update_acme),
             "cache" => apply!(update_cache),
             "observability" => apply!(update_observability),

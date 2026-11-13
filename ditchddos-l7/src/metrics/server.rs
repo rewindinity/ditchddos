@@ -93,14 +93,12 @@ impl MetricsServer {
             scraping: Mutex::new(()),
         });
         let (shutdown, shutdown_rx) = watch::channel(false);
-        let limits = AdminLimits {
-            max_connections: MAX_CONNECTIONS,
-            keep_alive: true,
-        };
+        let limits = AdminLimits::shared(MAX_CONNECTIONS, true);
         let task = tokio::spawn(run_admin_listener(
             listener,
             acceptor,
             limits,
+            None,
             shutdown_rx,
             move |req, _peer| {
                 let scraper = Arc::clone(&scraper);

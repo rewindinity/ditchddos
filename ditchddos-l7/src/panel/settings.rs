@@ -1,3 +1,4 @@
+use super::access::{check_allowed_networks, network_allows};
 use super::activity::ActivityKind;
 use super::auth::random_hex;
 use super::{Panel, check_panel_config};
@@ -10,6 +11,7 @@ use crate::metrics::check_metrics_config;
 use crate::server::admin::Refusal;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::net::IpAddr;
 
 #[derive(Debug, Serialize)]
 struct ClusterView {
@@ -28,6 +30,8 @@ pub(super) struct PanelSettings {
     host: Option<String>,
     tls: Option<PanelTlsConfig>,
     session_ttl_secs: u64,
+    #[serde(default)]
+    allowed_networks: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -145,6 +149,7 @@ impl Panel {
                 host: config.panel.host.clone(),
                 tls: config.panel.tls.clone(),
                 session_ttl_secs: config.panel.session_ttl_secs,
+                allowed_networks: config.panel.allowed_networks.clone(),
             },
             "acme": AcmeSettings {
                 contact_email: listeners.acme_contact_email.clone(),
@@ -233,20 +238,36 @@ impl Panel {
         .await
     }
 
+    /// Refuses an allow list that would shut out the address saving it.
     pub(super) async fn update_panel_settings(
         &self,
         panel: PanelSettings,
+        editor: IpAddr,
     ) -> Result<serde_json::Value, Refusal> {
         if panel.session_ttl_secs < 60 {
             return Err(Refusal::unprocessable(
                 "a session lasts at least 60 seconds",
             ));
         }
+        let allowed: Vec<String> = panel
+            .allowed_networks
+            .iter()
+            .map(|entry| entry.trim().to_owned())
+            .filter(|entry| !entry.is_empty())
+            .collect();
+        check_allowed_networks(&allowed).map_err(Refusal::unprocessable)?;
+        if !network_allows(&allowed, editor) {
+            return Err(Refusal::unprocessable(format!(
+                "the list leaves out {}, the address this change comes from; add it first",
+                editor.to_canonical()
+            )));
+        }
         self.edit_node(move |config| {
             config.listeners.panel_bind = panel.panel_bind.trim().to_owned();
             config.panel.host = trimmed(panel.host);
             config.panel.tls = panel.tls;
             config.panel.session_ttl_secs = panel.session_ttl_secs;
+            config.panel.allowed_networks = allowed;
             Ok(())
         })
         .await

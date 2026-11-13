@@ -37,6 +37,7 @@ make && sudo make install
 sudo systemctl enable --now ditchddos-xdp@eth0                  # the uplink; skip without XDP
 sudo systemctl enable --now ditchddos
 journalctl -u ditchddos                                         # the setup URL on a first start
+sudo cat /etc/ditchddos/setup-token                             # and the token it asks for
 ```
 
 `make install` (with `PREFIX=/usr/local` and `CONFDIR=/etc/ditchddos` by default):
@@ -48,6 +49,8 @@ journalctl -u ditchddos                                         # the setup URL 
 
 `make` builds as the invoking user, and `sudo make install` only copies, unless the binary is missing.
 `DESTDIR=` stages an installation and skips the account, ownership and `daemon-reload` steps.
+`make audit` checks the locked dependencies against the RustSec advisories with `cargo audit` and
+`cargo deny` (`deny.toml`), which have to be installed first.
 
 ### The service
 
@@ -103,15 +106,22 @@ A first start without `config.json` runs the setup before anything else binds:
 
 - **On a terminal** it asks in the console.
 - **Without one**, as under systemd, it serves a browser wizard on `0.0.0.0:8998` with a self-signed
-  certificate. The URL with a one-time token and the certificate's fingerprint are in the journal;
-  the token is also in `/etc/ditchddos/setup-token`. Once finished, the node carries on booting.
+  certificate. The URL and the certificate's fingerprint are in the journal; the page asks for the
+  one-time token in `/etc/ditchddos/setup-token`, which stays out of the journal. Once finished, the
+  node carries on booting.
 - **Unattended**, `ditchddos setup --non-interactive` takes the answers from flags and writes the file:
 
 ```sh
 sudo ditchddos setup --non-interactive --role all --panel-host panel.example.com --panel-tls acme \
     --acme-email ops@example.com --admin-user admin --admin-password-file /root/panel-password \
-    --domain example.com --backend http://127.0.0.1:8080
+    --domain example.com --backend http://127.0.0.1:8080 --panel-allow 203.0.113.0/24
 ```
+
+Every path asks who may open the panel (`panel.allowed_networks`): the browser wizard fills in the
+address it is used from, the console wizard the one of the SSH session, and `--panel-allow` sets it
+unattended. Empty lets anyone. A worker that finds `ca.pem` and one `worker-<host>` pair copied from
+the panel under `certs/cluster/` serves its API with them and admits only the panel's client
+certificate.
 
 `ditchddos setup` on an existing configuration edits it and keeps the secrets it is not given.
 `ditchddos check-config` runs every check the node would run for its role and writes nothing. If the
@@ -155,7 +165,7 @@ has a default, so a file needs only what differs; the panel edits all of it. A n
 | `server_secret_key`| Signs clearance cookies and challenge tokens. Generated when missing or weak; shared across a cluster.                      |
 | `listeners`        | Bind addresses, ACME contact, connection limits, HTTP/1.1, HTTP/2 and QUIC limits, trusted proxies and PROXY protocol.     |
 | `ipv6`             | `client_prefix` (64), the IPv6 prefix counted and banned as one client, `network_prefix` (48) and `network_factor` (16) for the wider count, and the node's `prefer` switch, below. |
-| `panel`            | Admin username, password hash, TOTP, session lifetime, `host`, `tls`, `appearance`, `api_tokens` and `backups`, below.      |
+| `panel`            | Admin username, password hash, TOTP, session lifetime, `host`, `tls`, `allowed_networks`, `appearance`, `api_tokens` and `backups`, below. |
 | `cluster`          | `api_key`, `worker_nodes` (panel), `api_bind` (worker), `tls` with `cert_path`, `key_path`, `ca_path` for mTLS.            |
 | `acme`             | `auto_renew` (on) and `renew_before_days` (7), which a domain may override.                                                |
 | `xdp`              | `bpf_pin_dir`, `preset_*` switches, `.cidr` sets to mirror into the tries, `limits` and the node's `node_limits`.          |
@@ -220,12 +230,20 @@ on a new connection only for idempotent methods, or when none of it was written.
 `{ "mode": "custom", "cert_path": …, "key_path": … }`. A panel on an IP address takes `self_signed` or
 `custom`; a non-loopback panel without `tls` gets `self_signed`.
 
+The panel guards itself, since no WAF stands in front of it. `panel.allowed_networks` (empty lets
+anyone) is checked before the TLS handshake. One address or IPv6 `client_prefix` network holds at
+most 16 of its 256 connections, and 64 are kept for loopback and for networks that hold a live
+session. Sign-in allows five failures a minute per network and 30 from everyone together; past
+those it pauses for all but loopback, refused before any password is hashed. Loopback always gets
+in, so an SSH tunnel (`ssh -L 8998:127.0.0.1:8998`) reaches a panel bound to all addresses
+whatever happens to the rest.
+
 Each entry of `domains`:
 
 | Field          | What it holds                                                                                                              |
 | -------------- | -------------------------------------------------------------------------------------------------------------------------- |
 | `domain`       | The name, or `*.example.com` for one label; an exact match wins over a wildcard.                                           |
-| `mode`         | `{ "type": "static", "root_dir": … }` or `{ "type": "proxy", "backend_url": … }`, or `backends` with `url`, `weight`, `backup`, plus `balancing` (`round_robin`, `least_connections`, `ip_hash`), `health_path`, `max_fails`, `verify_tls`, `ca_path`, `sni`, `http2` (HTTP/2 to HTTPS backends that offer it, on by default), `keepalive_connections` (idle HTTP/1.1 connections kept per backend, 64), `pass_client_headers` (below), `max_requests_per_backend` (requests in flight to one backend; more wait up to the connect timeout, then get `503`; unlimited by default) and `max_requests_per_client` (requests in flight from one client to the domain's backends, 256; more get `503`). |
+| `mode`         | `{ "type": "static", "root_dir": … }` (dot-files other than `/.well-known` are never served) or `{ "type": "proxy", "backend_url": … }`, or `backends` with `url`, `weight`, `backup`, plus `balancing` (`round_robin`, `least_connections`, `ip_hash`), `health_path`, `max_fails`, `verify_tls`, `ca_path`, `sni`, `http2` (HTTP/2 to HTTPS backends that offer it, on by default), `keepalive_connections` (idle HTTP/1.1 connections kept per backend, 64), `pass_client_headers` (below), `max_requests_per_backend` (requests in flight to one backend; more wait up to the connect timeout, then get `503`; unlimited by default) and `max_requests_per_client` (requests in flight from one client to the domain's backends, 256; more get `503`). |
 | `tls`          | `{ "mode": "acme" }` (default) or `{ "mode": "custom", "cert_path", "key_path", "sync_to_workers" }`.                      |
 | `protocols`    | `http1`, `http2`, `http3`, `tls12`, `tls13`, all on.                                                                       |
 | `limits`       | Request body (2 MiB), backend timeouts, WebSocket limits, streams per connection. `write_timeout_ms` (30 s) also closes a connection, or resets an HTTP/3 stream, whose client takes nothing of a response for that long, and `max_response_secs` bounds a whole response (unlimited). |

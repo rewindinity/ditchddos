@@ -151,8 +151,8 @@ impl SetupServer {
 
         let (shutdown, shutdown_rx) = watch::channel(false);
         let limits = AdminLimits {
-            max_connections: MAX_CONNECTIONS,
-            keep_alive: true,
+            per_address: crate::panel::MAX_CONNECTIONS_PER_ADDRESS,
+            ..AdminLimits::shared(MAX_CONNECTIONS, true)
         };
         let handler_state = Arc::clone(&state);
         let task = tokio::spawn(async move {
@@ -169,7 +169,7 @@ impl SetupServer {
                 }
             };
             tokio::select! {
-                () = run_admin_listener(listener, Some(acceptor), limits, shutdown_rx, move |req, peer| {
+                () = run_admin_listener(listener, Some(acceptor), limits, None, shutdown_rx, move |req, peer| {
                     let state = Arc::clone(&handler_state);
                     async move { state.handle(req, peer).await }
                 }) => {}
@@ -273,17 +273,18 @@ impl SetupState {
             .map_err(|err| SetupServerError::Token(err.to_string()))?;
         if let Ok(mut token) = self.token.lock() {
             *token = Token {
-                value: value.clone(),
+                value,
                 issued: Instant::now(),
                 used: false,
             };
         }
+        // The token stays out of the log, which more accounts can read than the token file.
         warn!(
-            url = %format!("https://{}:{}/?token={value}", self.url_host, self.port),
+            url = %format!("https://{}:{}/", self.url_host, self.port),
             fingerprint = %self.fingerprint,
             token_file = %file.display(),
-            "Setup is waiting in the browser; open the URL once, within an hour, and compare the \
-             certificate fingerprint"
+            "Setup is waiting in the browser; open the URL, compare the certificate fingerprint, \
+             and paste the token from the file within an hour"
         );
         Ok(())
     }
@@ -347,12 +348,22 @@ impl SetupState {
             )));
         }
         match (&method, route) {
-            (&Method::GET, "state") => reply(Ok(json!({
-                "answers": SetupAnswers::from_config(&self.base, self.mode_hint),
-                "detected": self.detected,
-                "existing": self.base.setup_completed,
-                "mode_flag": self.mode_hint,
-            }))),
+            (&Method::GET, "state") => {
+                let mut answers = SetupAnswers::from_config(&self.base, self.mode_hint);
+                let admin = peer.ip().to_canonical();
+                if !self.base.setup_completed
+                    && answers.panel.allowed_networks.is_empty()
+                    && !admin.is_loopback()
+                {
+                    answers.panel.allowed_networks = vec![crate::panel::own_network(admin)];
+                }
+                reply(Ok(json!({
+                    "answers": answers,
+                    "detected": self.detected,
+                    "existing": self.base.setup_completed,
+                    "mode_flag": self.mode_hint,
+                })))
+            }
             (&Method::POST, "check-host") => match json_body::<HostQuery>(req).await {
                 Ok(query) => reply(Ok(detect::check_host(
                     &query.host,
@@ -406,7 +417,7 @@ impl SetupState {
             self.throttle.record_failure(client, now);
             return reply(Err::<(), _>(Refusal::new(
                 StatusCode::UNAUTHORIZED,
-                "this setup link is wrong, used or expired; take the newest one from the console",
+                "this setup token is wrong, used or expired; take the newest one from the setup-token file",
             )));
         }
         let Some(session) = random_hex(32) else {
