@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <bpf/bpf.h>
+#include <bpf/btf.h>
 #include <bpf/libbpf.h>
 #include <errno.h>
 #include <linux/if_ether.h>
@@ -2106,6 +2107,17 @@ static int listener(int family)
  * BPF_PROG_TEST_RUN is not at TC ingress, so the kfunc refuses even a valid cookie, which then
  * passes. What this proves is which ACKs reach the kfunc and which are dropped first.
  */
+/* Without it (before 6.9) the TC program lets every ACK through to the kernel. */
+static int kernel_completes_cookies(void)
+{
+	struct btf *vmlinux = btf__load_vmlinux_btf();
+	int found = vmlinux &&
+		    btf__find_by_name_kind(vmlinux, "bpf_sk_assign_tcp_reqsk", BTF_KIND_FUNC) >= 0;
+
+	btf__free(vmlinux);
+	return found;
+}
+
 static void test_only_valid_cookies_complete_a_handshake(void)
 {
 	struct syn_spec spec = linux_syn(v4("192.0.2.87"));
@@ -2601,7 +2613,10 @@ int main(int argc, char **argv)
 	test_the_budget_caps_replies_to_unproven_sources();
 	test_the_budget_keeps_its_rate_when_cpus_race();
 	test_syns_the_proxy_cannot_rebuild_drop_while_it_answers();
-	test_only_valid_cookies_complete_a_handshake();
+	if (kernel_completes_cookies())
+		test_only_valid_cookies_complete_a_handshake();
+	else
+		puts("skip test_only_valid_cookies_complete_a_handshake (needs 6.9)");
 	test_the_egress_budget_meters_the_kernels_syn_acks();
 	test_quic_tags_match_the_shared_vector();
 	test_short_headers_need_a_connection_id_we_issued();

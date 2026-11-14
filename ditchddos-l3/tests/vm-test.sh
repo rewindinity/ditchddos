@@ -50,7 +50,14 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 
 cp "$l3/build/ditchddos_kern.o" "$root/ditchddos/"
 cp "$tests/vm-guest.sh" "$root/ditchddos/guest.sh"
 for module in drivers/net/veth net/sched/sch_ingress net/sched/cls_bpf; do
-	zstd -dqc "$modules/kernel/$module.ko.zst" >"$root/ditchddos/${module##*/}.ko"
+	source=$modules/kernel/$module.ko
+	if [ -e "$source.zst" ]; then
+		zstd -dqc "$source.zst" >"$root/ditchddos/${module##*/}.ko"
+	elif [ -e "$source.xz" ]; then
+		xz -dc "$source.xz" >"$root/ditchddos/${module##*/}.ko"
+	else
+		cp "$source" "$root/ditchddos/${module##*/}.ko"
+	fi
 done
 
 cat >"$root/init" <<'INIT'
@@ -72,7 +79,7 @@ chmod +x "$root/init"
 
 (cd "$root" && find . -print0 | cpio --null --quiet -o -H newc | zstd -q -T0 -3 -o "$work/initramfs.zst")
 
-timeout "${VM_TIMEOUT:-600}" qemu-system-x86_64 -enable-kvm -cpu host -smp 2 -m 4096 -no-reboot \
+timeout "${VM_TIMEOUT:-600}" qemu-system-x86_64 -enable-kvm -cpu host -smp "${VM_SMP:-2}" -m "${VM_MEM:-4096}" -no-reboot \
 	-nographic -kernel "$kernel" -initrd "$work/initramfs.zst" \
 	-append "console=ttyS0 quiet panic=-1 rdinit=/init" | tr -d '\r' | tee "$work/console.log"
 

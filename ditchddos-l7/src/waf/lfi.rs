@@ -345,7 +345,7 @@ pub fn multipart_boundary(content_type: &str) -> Option<&str> {
     })
 }
 
-fn split_on<'a, 'b>(haystack: &'a [u8], needle: &'b [u8]) -> impl Iterator<Item = &'a [u8]> {
+fn split_on<'a>(haystack: &'a [u8], needle: &[u8]) -> impl Iterator<Item = &'a [u8]> {
     let mut rest = Some(haystack);
     std::iter::from_fn(move || {
         let current = rest?;

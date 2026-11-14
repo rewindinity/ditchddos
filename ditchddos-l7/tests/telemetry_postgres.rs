@@ -513,9 +513,11 @@ async fn a_failed_batch_leaves_the_store_usable() {
 #[tokio::test]
 #[ignore = "needs DITCHDDOS_TEST_POSTGRES_URL"]
 async fn an_unreachable_server_is_an_error_and_not_a_hang() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let port = listener.local_addr().expect("addr").port();
-    drop(listener);
+    let socket = tokio::net::TcpSocket::new_v4().expect("socket");
+    socket
+        .bind("127.0.0.1:0".parse().expect("addr"))
+        .expect("bind");
+    let port = socket.local_addr().expect("addr").port();
     let url = format!("postgres://ditch@127.0.0.1:{port}/postgres");
     let mut store = PostgresTelemetryStore::open(&url, "edge-1").expect("open is lazy");
 

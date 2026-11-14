@@ -29,7 +29,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use thiserror::Error;
-use tokio::io::AsyncWriteExt;
 use tokio::sync::{Mutex, Notify, watch};
 use tracing::{debug, info, warn};
 
@@ -1082,51 +1081,31 @@ async fn atomic_write_file(
             })?;
     }
 
-    let tmp_name = format!(
-        ".{}.tmp",
-        target_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("acme")
-    );
-    let tmp_path = target_path.with_file_name(tmp_name);
-
-    let mut open_opts = tokio::fs::OpenOptions::new();
-    open_opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    if restrict_permissions {
-        open_opts.mode(0o600);
-    }
-    #[cfg(not(unix))]
-    let _ = restrict_permissions;
-
-    let mut file = open_opts
-        .open(&tmp_path)
-        .await
-        .map_err(|source| AcmeError::PersistFile {
-            path: tmp_path.clone(),
-            source,
-        })?;
-    file.write_all(contents)
-        .await
-        .map_err(|source| AcmeError::PersistFile {
-            path: tmp_path.clone(),
-            source,
-        })?;
-    file.sync_all()
-        .await
-        .map_err(|source| AcmeError::PersistFile {
-            path: tmp_path.clone(),
-            source,
-        })?;
-    drop(file);
-
-    tokio::fs::rename(&tmp_path, target_path)
-        .await
-        .map_err(|source| AcmeError::PersistFile {
-            path: target_path.to_path_buf(),
-            source,
+    let target = target_path.to_path_buf();
+    let contents = contents.to_vec();
+    tokio::task::spawn_blocking(move || {
+        let (tmp_path, mut file) = crate::layout::create_temp_beside(&target, restrict_permissions)
+            .map_err(|source| AcmeError::PersistFile {
+                path: target.clone(),
+                source,
+            })?;
+        let written = std::io::Write::write_all(&mut file, &contents)
+            .and_then(|()| file.sync_all())
+            .map(|()| drop(file))
+            .and_then(|()| std::fs::rename(&tmp_path, &target));
+        written.map_err(|source| {
+            let _ = std::fs::remove_file(&tmp_path);
+            AcmeError::PersistFile {
+                path: target.clone(),
+                source,
+            }
         })
+    })
+    .await
+    .map_err(|err| AcmeError::PersistFile {
+        path: target_path.to_path_buf(),
+        source: std::io::Error::other(err),
+    })?
 }
 
 async fn wait_for_shutdown_signal(rx: &mut watch::Receiver<bool>) {

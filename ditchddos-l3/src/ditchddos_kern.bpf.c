@@ -997,20 +997,26 @@ __noinline int tc_tcp_options(struct __sk_buff *skb, __u32 tcp_offset, struct tc
 	return 1;
 }
 
-static __always_inline void address_key(struct bucket_key *key, const void *l3, int is_v4,
-					int source)
+/* Each branch checks its own bound: Linux 6.1 loses which header a recomputed is_v4 belongs to. */
+static __always_inline int address_key(struct bucket_key *key, const void *l3, int is_v4,
+				       int source, const void *data_end)
 {
 	__builtin_memset(key, 0, sizeof(*key));
 	if (is_v4) {
 		const struct iphdr *ip = l3;
 
+		if ((void *)(ip + 1) > data_end)
+			return -1;
 		key->addr[10] = key->addr[11] = 0xff;
 		__builtin_memcpy(&key->addr[12], source ? &ip->saddr : &ip->daddr, 4);
 	} else {
 		const struct ipv6hdr *ip = l3;
 
+		if ((void *)(ip + 1) > data_end)
+			return -1;
 		__builtin_memcpy(key->addr, source ? &ip->saddr : &ip->daddr, 16);
 	}
+	return 0;
 }
 
 /* The kernel's msstab: a cookie has room for an index, not for the MSS itself. */
@@ -1035,11 +1041,15 @@ static __always_inline __u16 mss_value(__u32 index, int is_v4)
 	}
 }
 
-static __always_inline void flow_addresses(struct syn_flow *flow, const void *l3, int is_v4)
+/* Each branch checks its own bound: Linux 6.1 loses which header a recomputed is_v4 belongs to. */
+static __always_inline int flow_addresses(struct syn_flow *flow, const void *l3, int is_v4,
+					  const void *data_end)
 {
 	if (is_v4) {
 		const struct iphdr *ip = l3;
 
+		if ((void *)(ip + 1) > data_end)
+			return -1;
 		flow->saddr[10] = flow->saddr[11] = 0xff;
 		flow->daddr[10] = flow->daddr[11] = 0xff;
 		__builtin_memcpy(&flow->saddr[12], &ip->saddr, 4);
@@ -1047,9 +1057,12 @@ static __always_inline void flow_addresses(struct syn_flow *flow, const void *l3
 	} else {
 		const struct ipv6hdr *ip = l3;
 
+		if ((void *)(ip + 1) > data_end)
+			return -1;
 		__builtin_memcpy(flow->saddr, &ip->saddr, 16);
 		__builtin_memcpy(flow->daddr, &ip->daddr, 16);
 	}
+	return 0;
 }
 
 static __always_inline __u32 syn_cookie(const struct siphash_key *key, const struct syn_flow *flow,
@@ -1286,9 +1299,8 @@ static __always_inline int synproxy_answer(struct xdp_md *ctx, struct parsed *p,
 		scratch->options = options;
 	}
 	data_end = (void *)(long)ctx->data_end;
-	if ((void *)(th + 1) > data_end)
+	if ((void *)(th + 1) > data_end || flow_addresses(&scratch->flow, p->l3, is_v4, data_end))
 		return NO_VERDICT;
-	flow_addresses(&scratch->flow, p->l3, is_v4);
 	scratch->flow.sport = th->source;
 	scratch->flow.dport = th->dest;
 	scratch->flow.isn = bpf_ntohl(th->seq);
@@ -1312,16 +1324,15 @@ static __always_inline int synproxy_answer(struct xdp_md *ctx, struct parsed *p,
 	tcp_size = build_synack(&scratch->reply, th, &scratch->options, cookie, (__u16)mss, config,
 				key, now);
 
+	/*
+	 * The pseudo-header comes from the flow copy, not the packet: Linux 6.1 loses the packet range
+	 * once clang merges the IPv4 and IPv6 sums into one loop with a variable length.
+	 */
 	sum = csum_words(&scratch->reply, SYNACK_TCP_LONG) + bpf_htons(IPPROTO_TCP) + bpf_htons(tcp_size);
-	if (is_v4) {
-		struct iphdr *ip = p->l3;
-
-		sum += csum_words(&ip->saddr, 8);
-	} else {
-		struct ipv6hdr *ip = p->l3;
-
-		sum += csum_words(&ip->saddr, 32);
-	}
+	if (is_v4)
+		sum += csum_words(&scratch->flow.saddr[12], 4) + csum_words(&scratch->flow.daddr[12], 4);
+	else
+		sum += csum_words(scratch->flow.saddr, 32);
 	scratch->reply.th.check = csum_fold(sum);
 
 	l3_offset = p->l3_offset;
@@ -1470,7 +1481,8 @@ __noinline int synproxy_syn(struct xdp_md *ctx, __u32 l3_offset, __u32 l4_offset
 	config = bpf_map_lookup_elem(&xdp_synproxy_config, &zero);
 	if (!config || !config->active || !config->handshake_ready)
 		return NO_VERDICT;
-	address_key(&p.source, p.l3, is_v4, 1);
+	if (address_key(&p.source, p.l3, is_v4, 1, data_end))
+		return NO_VERDICT;
 	if (source_validated(&p.source, now)) {
 		if (validated_within_cap(config, &p.source, now)) {
 			synproxy_count(SYNPROXY_STAT_VALIDATED_PASS);
@@ -1875,13 +1887,14 @@ static __always_inline int tc_parse_tcp(struct __sk_buff *skb, struct tc_tcp *ou
 	return (void *)(out->th + 1) <= data_end && out->th->doff >= 5;
 }
 
-static __always_inline void mark_validated(const void *l3, int is_v4,
+static __always_inline void mark_validated(const void *l3, int is_v4, const void *data_end,
 					   const struct xdp_synproxy_config *config, __u64 now)
 {
 	struct bucket_key key;
 	__u64 expires = now + config->validated_ttl_secs * NSEC_PER_SEC;
 
-	address_key(&key, l3, is_v4, 1);
+	if (address_key(&key, l3, is_v4, 1, data_end))
+		return;
 	bpf_map_update_elem(&xdp_syn_validated, &key, &expires, BPF_ANY);
 }
 
@@ -1978,7 +1991,10 @@ int tc_synproxy_ingress(struct __sk_buff *skb)
 		return TC_ACT_OK;
 	}
 	cookie = bpf_ntohl(t.th->ack_seq) - 1;
-	flow_addresses(&flow, t.l3, t.is_v4);
+	if (flow_addresses(&flow, t.l3, t.is_v4, data_end)) {
+		bpf_sk_release(skc);
+		return TC_ACT_OK;
+	}
 	flow.sport = t.th->source;
 	flow.dport = t.th->dest;
 	flow.isn = bpf_ntohl(t.th->seq) - 1;
@@ -1992,8 +2008,8 @@ int tc_synproxy_ingress(struct __sk_buff *skb)
 	if (!cookie_valid(&flow, cookie, now)) {
 		bpf_sk_release(skc);
 		/* A validated source may be completing one of the kernel's own cookies. */
-		address_key(&key, t.l3, t.is_v4, 1);
-		if (source_validated(&key, now))
+		if (!address_key(&key, t.l3, t.is_v4, 1, (void *)(long)skb->data_end) &&
+		    source_validated(&key, now))
 			return TC_ACT_OK;
 		synproxy_count(SYNPROXY_STAT_COOKIE_BAD);
 		count(PRESET_SYNPROXY);
@@ -2010,9 +2026,7 @@ int tc_synproxy_ingress(struct __sk_buff *skb)
 	}
 	synproxy_count(SYNPROXY_STAT_COOKIE_OK);
 
-	data_end = (void *)(long)skb->data_end;
-	if (t.l3 + (t.is_v4 ? sizeof(struct iphdr) : sizeof(struct ipv6hdr)) <= data_end)
-		mark_validated(t.l3, t.is_v4, config, now);
+	mark_validated(t.l3, t.is_v4, (void *)(long)skb->data_end, config, now);
 	return TC_ACT_OK;
 }
 
@@ -2034,7 +2048,8 @@ int tc_synproxy_egress(struct __sk_buff *skb)
 	if (!t.th->syn || !t.th->ack || !port_listed(&xdp_synproxy_ports, t.th->source))
 		return TC_ACT_OK;
 	now = bpf_ktime_get_ns();
-	address_key(&key, t.l3, t.is_v4, 0);
+	if (address_key(&key, t.l3, t.is_v4, 0, (void *)(long)skb->data_end))
+		return TC_ACT_OK;
 	/* While XDP answers, it has already held these SYNs to the cap. */
 	if (source_validated(&key, now) &&
 	    ((config->active && config->handshake_ready) || validated_within_cap(config, &key, now)))

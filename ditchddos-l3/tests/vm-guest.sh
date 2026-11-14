@@ -27,6 +27,22 @@ check() {
 	fi
 }
 
+# Cookie completion needs bpf_sk_assign_tcp_reqsk (6.9) and tcx needs 6.6. Older kernels run the
+# SYN proxy as budget_only through clsact, which the checks below then require instead.
+read -r release </proc/sys/kernel/osrelease
+minor=${release#*.}
+kernel=$((${release%%.*} * 1000 + ${minor%%[!0-9]*}))
+since() {
+	local version=$1
+	shift
+	if [ "$kernel" -ge "$version" ]; then
+		check "$@"
+	else
+		echo "skip $1 (needs $((version / 1000)).$((version % 1000)))"
+	fi
+}
+before() { [ "$kernel" -lt "$1" ]; }
+
 output_has() {
 	local needle=$1
 	shift
@@ -262,10 +278,18 @@ scenario_synproxy() {
 	"$BIN/synproxy_peer" serve 9080 >/tmp/peer.log 2>&1 &
 	local peer=$!
 	xdp attach -B -o "$OBJECT" v0 >/tmp/attach.log 2>&1
-	check "attach puts the TC programs on tcx" output_has 'v0: tc tcx' cat /tmp/attach.log
-	check "this kernel completes cookie handshakes" output_has 'synproxy: cookies' cat /tmp/attach.log
-	check "a fresh node starts in auto and idle" output_has 'synproxy mode auto, idle, cookies' \
+	since 6006 "attach puts the TC programs on tcx" output_has 'v0: tc tcx' cat /tmp/attach.log
+	since 6009 "this kernel completes cookie handshakes" output_has 'synproxy: cookies' cat /tmp/attach.log
+	since 6009 "a fresh node starts in auto and idle" output_has 'synproxy mode auto, idle, cookies' \
 		xdp synproxy status
+	if before 6009; then
+		check "an older kernel reports budget_only" output_has 'synproxy: budget_only' cat /tmp/attach.log
+		check "and starts in auto and idle" output_has 'synproxy mode auto, idle, budget_only' \
+			xdp synproxy status
+	fi
+	if before 6006; then
+		check "an older kernel puts the TC programs on clsact" output_has 'v0: tc clsact' cat /tmp/attach.log
+	fi
 	check "80 and 443 are protected by default" output_has 'synproxy ports 80 443$' \
 		xdp synproxy status
 	check "QUIC validation starts on, without keys" output_has 'quic keys none' xdp status
@@ -273,24 +297,24 @@ scenario_synproxy() {
 	xdp synproxy on >/dev/null
 
 	check "an IPv4 handshake completes through a cookie" peer_answers http://10.99.0.1:9080/
-	check "TC checked the cookie" stat_at_least cookie_ok 1
+	since 6009 "TC checked the cookie" stat_at_least cookie_ok 1
 	check "timestamps, SACK and window scaling survive the cookie" peer_negotiated ::ffff:10.99.0.2 1
 	check "the validated source then goes to the kernel" peer_answers http://10.99.0.1:9080/
-	check "XDP passed it without a cookie" stat_at_least validated_pass 1
+	since 6009 "XDP passed it without a cookie" stat_at_least validated_pass 1
 	check "an IPv6 handshake completes through a cookie" peer_answers 'http://[fd99::1]:9080/'
-	check "the validated sources are listed" stat_at_least validated 2
+	since 6009 "the validated sources are listed" stat_at_least validated 2
 	client sysctl -qw net.ipv4.tcp_timestamps=0
 	check "a client without timestamps completes too" \
 		peer_answers --interface 10.99.0.3 http://10.99.0.1:9080/
 	client sysctl -qw net.ipv4.tcp_timestamps=1
-	check "without timestamps the options are lost" peer_negotiated ::ffff:10.99.0.3 0
+	since 6009 "without timestamps the options are lost" peer_negotiated ::ffff:10.99.0.3 0
 	check "no cookie handshake failed in the kernel" stat_at_most assign_failed 0
 
 	local bad
 	bad=$(synproxy_stat cookie_bad)
 	client "$BIN/synproxy_peer" ack random 10.99.0.1 9080 50
-	check "forged ACKs are dropped" eventually stat_at_least cookie_bad $((bad + 50))
-	check "and counted as SYN proxy drops" output_has 'drop_synproxy *[1-9]' xdp status
+	since 6009 "forged ACKs are dropped" eventually stat_at_least cookie_bad $((bad + 50))
+	since 6009 "and counted as SYN proxy drops" output_has 'drop_synproxy *[1-9]' xdp status
 
 	local sent dropped
 	xdp synproxy budget 100 100
@@ -300,7 +324,7 @@ scenario_synproxy() {
 	client "$BIN/synproxy_peer" syn random 10.99.0.1 9080 2000
 	sleep 0.3
 	check "the budget caps replies to a spoofed flood" stat_at_most synack_sent $((sent + 110))
-	check "the rest of the flood is dropped" stat_at_least budget_drop $((dropped + 1890))
+	since 6009 "the rest of the flood is dropped" stat_at_least budget_drop $((dropped + 1890))
 	check "a real client still connects during the budget" \
 		peer_answers http://10.99.0.1:9080/
 
@@ -322,8 +346,8 @@ scenario_synproxy() {
 	check "a handshake completes through clsact" \
 		peer_answers --interface 10.99.0.3 http://10.99.0.1:9080/
 	xdp attach -B -o "$OBJECT" v0 >/tmp/attach.log 2>&1
-	check "attaching again moves back to tcx" output_has 'tc: v0 tcx' xdp status
-	check "and leaves no clsact filter behind" [ -z "$(tc filter show dev v0 ingress)" ]
+	since 6006 "attaching again moves back to tcx" output_has 'tc: v0 tcx' xdp status
+	since 6006 "and leaves no clsact filter behind" [ -z "$(tc filter show dev v0 ingress)" ]
 	xdp detach
 	check "detaching removes the TC programs" [ -z "$(ls "$PINS" | grep '^tc_')" ]
 	xdp attach -B -o "$OBJECT" v0 >/dev/null
@@ -602,7 +626,8 @@ scenario_presets_from_l7() {
 		eventually xdp_status_has '"limits_managed":true'
 	check "the API reports the configured reflector ports" xdp_status_has '"amp_ports":\[53,123\]'
 	check "the API names the attached interface" xdp_status_has '"interfaces":\["v0"\]'
-	check "the API reports what each set loaded" xdp_status_has '"sets":\[\{"name":"manual"'
+	check "the API reports what each set loaded" \
+		xdp_status_has '"sets":\[\{"name":"trusted".*\{"name":"manual"'
 	xdp limit syn_pps 5
 	check "the periodic check undoes a CLI change to a managed limit" \
 		eventually_slow output_has 'limit syn_pps *333$' xdp limit
@@ -711,7 +736,7 @@ JSON
 	node=$!
 	eventually api_answers
 	check "L7 serves HTTPS" eventually https_status '200 1.1' --http1.1
-	check "L7 switches the SYN proxy on" eventually output_has 'synproxy mode on, active, cookies' \
+	since 6009 "L7 switches the SYN proxy on" eventually output_has 'synproxy mode on, active, cookies' \
 		xdp synproxy status
 	check "it protects the listeners L7 opened" eventually output_has 'synproxy ports 8080 8443$' \
 		xdp synproxy status
@@ -721,7 +746,7 @@ JSON
 	local ok
 	ok=$(synproxy_stat cookie_ok)
 	check "HTTPS completes through a cookie" https_status '200 1.1' --http1.1 --interface 10.99.0.4
-	check "TC completed that handshake" stat_at_least cookie_ok $((ok + 1))
+	since 6009 "TC completed that handshake" stat_at_least cookie_ok $((ok + 1))
 	check "HTTP/2 completes on the validated source" https_status '200 2' --http2 --interface 10.99.0.4
 	check "HTTP/3 completes with checked connection IDs" https_status '200 3' --http3-only
 
@@ -740,13 +765,13 @@ JSON
 	check "parallel handshakes past the Retry threshold all complete" parallel_http3
 	check "no real QUIC packet was dropped" quic_dropped_exactly "$drops"
 
-	check "the API reports the SYN proxy" \
+	since 6009 "the API reports the SYN proxy" \
 		output_has '"synproxy":{"mode":"on","active":true,"kernel_support":true' \
 		api "$API/cluster/v1/xdp/status"
 	check "the API reports QUIC validation with a key" output_has '"keyed":true' \
 		api "$API/cluster/v1/xdp/status"
 	check "metrics report the active proxy" metrics_has '^ditchddos_xdp_synproxy_active 1$'
-	check "metrics count completed cookies" \
+	since 6009 "metrics count completed cookies" \
 		metrics_has '^ditchddos_xdp_synproxy_events_total\{event="cookie_ok"\} [1-9]'
 	check "metrics report the QUIC key" metrics_has '^ditchddos_xdp_quic_keyed 1$'
 

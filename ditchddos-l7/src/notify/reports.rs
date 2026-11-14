@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tracing::warn;
 
@@ -153,6 +154,9 @@ fn valid_id(id: &str) -> bool {
 pub struct ReportStore {
     dir: PathBuf,
     index: Arc<Mutex<BTreeMap<String, ReportSummary>>>,
+    /// The newest ticket written for each report, held while writing.
+    written: Arc<Mutex<HashMap<String, u64>>>,
+    tickets: Arc<AtomicU64>,
 }
 
 impl std::fmt::Debug for ReportStore {
@@ -207,6 +211,8 @@ impl ReportStore {
         let store = Self {
             dir,
             index: Arc::new(Mutex::new(index)),
+            written: Arc::default(),
+            tickets: Arc::default(),
         };
         for report in &interrupted {
             if let Err(err) = store.save(report) {
@@ -221,12 +227,33 @@ impl ReportStore {
     }
 
     pub fn save(&self, report: &AttackReport) -> std::io::Result<()> {
+        self.save_ticketed(self.ticket(), report)
+    }
+
+    /// Orders saves that finish on other threads: take it where the report is built.
+    #[must_use]
+    pub fn ticket(&self) -> u64 {
+        self.tickets.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// Skips a report older than one already written, so a late save of an open report never
+    /// replaces the ended one.
+    pub fn save_ticketed(&self, ticket: u64, report: &AttackReport) -> std::io::Result<()> {
         if !valid_id(&report.id) {
             return Err(std::io::Error::other("invalid report id"));
+        }
+        let mut written = self
+            .written
+            .lock()
+            .map_err(|_| std::io::Error::other("report store poisoned"))?;
+        if written.get(&report.id).is_some_and(|&last| last > ticket) {
+            return Ok(());
         }
         fs::create_dir_all(&self.dir)?;
         let bytes = serde_json::to_vec(report).map_err(std::io::Error::other)?;
         atomic_write_private(&self.path(&report.id), &bytes)?;
+        written.insert(report.id.clone(), ticket);
+        drop(written);
         if let Ok(mut index) = self.index.lock() {
             index.insert(report.id.clone(), report.summary());
         }
@@ -261,12 +288,16 @@ impl ReportStore {
         if !valid_id(id) {
             return false;
         }
+        let written = self.written.lock();
         let removed = self
             .index
             .lock()
             .map(|mut index| index.remove(id).is_some())
             .unwrap_or(false);
         let _ = fs::remove_file(self.path(id));
+        if let Ok(mut written) = written {
+            written.remove(id);
+        }
         removed
     }
 

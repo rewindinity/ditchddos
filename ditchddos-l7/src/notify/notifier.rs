@@ -515,9 +515,10 @@ impl Notifier {
             && !due.is_empty()
             && let Ok(runtime) = tokio::runtime::Handle::try_current()
         {
+            let ticket = store.ticket();
             runtime.spawn_blocking(move || {
                 for report in &due {
-                    if let Err(err) = store.save(report) {
+                    if let Err(err) = store.save_ticketed(ticket, report) {
                         tracing::warn!(%err, id = %report.id, "Cannot save an attack report");
                     }
                 }

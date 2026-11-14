@@ -212,7 +212,7 @@ static void fail(const char *format, ...)
 static void usage(void)
 {
 	fputs("usage: ditchddos-xdp [-d pin_dir] COMMAND\n"
-	      "  attach [-o object] [-P preset,...|none] [-B] [-L] [-g group] IFACE...\n"
+	      "  attach [-o object] [-P preset,...|none] [-B] [-L] [-g group] [-m 1|2|4|8|16] IFACE...\n"
 	      "  detach [IFACE...]\n"
 	      "  status\n"
 	      "  limit [NAME VALUE]...\n"
@@ -236,7 +236,8 @@ static void usage(void)
 	      "  quic cid PPS [BURST]          (packets per connection ID we issued)\n"
 	      "  -B: do not trust local address space, for untrusted private segments\n"
 	      "  -L: attach the TC programs through clsact even where tcx exists\n"
-	      "  -g: group that may open the pins (default: " SERVICE_GROUP " if it exists)\n",
+	      "  -g: group that may open the pins (default: " SERVICE_GROUP " if it exists)\n"
+	      "  -m: divide the ban and rate tables, about 290 MB whole (default: by the RAM size)\n",
 	      stderr);
 	exit(2);
 }
@@ -786,6 +787,73 @@ static int pin_exists(const char *name)
 	return !access(path, F_OK);
 }
 
+/* Preallocated whole when created, which is most of the memory the object takes. */
+static const char *const sized_maps[] = {
+	"xdp_banlist_v4",	"xdp_banlist_v6",	"xdp_bucket_bytes",	"xdp_bucket_syn",
+	"xdp_bucket_icmp",	"xdp_bucket_frag",	"xdp_bucket_quic",	"xdp_bucket_quic_vn",
+	"xdp_bucket_validated", "xdp_bucket_quic_cid", "xdp_syn_validated",
+};
+
+static unsigned int divisor_for_memory(void)
+{
+	FILE *file = fopen("/proc/meminfo", "r");
+	unsigned long long kib = 0;
+
+	if (file) {
+		if (fscanf(file, "MemTotal: %llu kB", &kib) != 1)
+			kib = 0;
+		fclose(file);
+	}
+	if (!kib)
+		return 1;
+	return kib < (1ULL << 20) ? 8 : kib < (2ULL << 20) ? 4 : kib < (4ULL << 20) ? 2 : 1;
+}
+
+/*
+ * A pin keeps the size it was created with, which libbpf must match to reuse it: the kernel also
+ * rounds an LRU without a common list up to a multiple of the possible CPUs. Only new maps take the
+ * divisor, so resizing means detaching and removing the pins.
+ */
+static void size_maps(struct bpf_object *object, unsigned int divisor, int chosen)
+{
+	unsigned int kept = 0, resized = 0;
+
+	for (size_t i = 0; i < sizeof(sized_maps) / sizeof(sized_maps[0]); i++) {
+		struct bpf_map *map = bpf_object__find_map_by_name(object, sized_maps[i]);
+		struct bpf_map_info info = {};
+		__u32 length = sizeof(info);
+		char path[PATH_MAX];
+		int fd;
+
+		if (!map)
+			fail("map %s is missing from the object", sized_maps[i]);
+		pin_path(path, sizeof(path), sized_maps[i]);
+		fd = bpf_obj_get(path);
+		if (fd >= 0) {
+			if (!bpf_map_get_info_by_fd(fd, &info, &length) && info.max_entries) {
+				__u32 wanted = bpf_map__max_entries(map) / divisor;
+				int cpus = libbpf_num_possible_cpus();
+
+				if ((bpf_map__map_flags(map) & BPF_F_NO_COMMON_LRU) && cpus > 0)
+					wanted = (wanted + cpus - 1) / cpus * cpus;
+				kept += info.max_entries != wanted;
+				bpf_map__set_max_entries(map, info.max_entries);
+			}
+			close(fd);
+			continue;
+		}
+		if (divisor > 1) {
+			bpf_map__set_max_entries(map, bpf_map__max_entries(map) / divisor);
+			resized++;
+		}
+	}
+	if (resized)
+		printf("tables: 1/%u size (%s)\n", divisor, chosen ? "-m" : "by the RAM size");
+	if (kept && chosen)
+		fprintf(stderr, "ditchddos-xdp: %u pinned tables keep their size; detach and remove %s "
+				"to resize them\n", kept, pin_dir);
+}
+
 static unsigned long long proc_value(const char *path, int field, unsigned long long fallback)
 {
 	FILE *file = fopen(path, "r");
@@ -1206,11 +1274,12 @@ static int cmd_attach(int argc, char **argv)
 	struct group *group;
 	char config_path[PATH_MAX];
 	int opt, fresh, fresh_synproxy, fresh_quic, failed = 0, trust_local = 1, grant = 0;
-	int legacy_tc = 0, tc_ready = 1;
+	int legacy_tc = 0, tc_ready = 1, divisor_chosen = 0;
+	unsigned int divisor = 0;
 	gid_t gid = 0;
 
 	optind = 1;
-	while ((opt = getopt(argc, argv, "o:P:BLg:")) != -1) {
+	while ((opt = getopt(argc, argv, "o:P:BLg:m:")) != -1) {
 		if (opt == 'o')
 			object_path = optarg;
 		else if (opt == 'P')
@@ -1221,11 +1290,18 @@ static int cmd_attach(int argc, char **argv)
 			legacy_tc = 1;
 		else if (opt == 'g')
 			group_name = optarg;
-		else
+		else if (opt == 'm') {
+			divisor = (unsigned int)strtoul(optarg, NULL, 10);
+			if (divisor != 1 && divisor != 2 && divisor != 4 && divisor != 8 && divisor != 16)
+				fail("-m takes 1, 2, 4, 8 or 16");
+			divisor_chosen = 1;
+		} else
 			usage();
 	}
 	if (optind >= argc)
 		usage();
+	if (!divisor)
+		divisor = divisor_for_memory();
 	group = getgrnam(group_name ? group_name : SERVICE_GROUP);
 	if (!group && group_name)
 		fail("unknown group %s", group_name);
@@ -1254,6 +1330,7 @@ static int cmd_attach(int argc, char **argv)
 		bpf_program__set_expected_attach_type(ingress, BPF_TCX_INGRESS);
 		bpf_program__set_expected_attach_type(egress, BPF_TCX_EGRESS);
 	}
+	size_maps(object, divisor, divisor_chosen);
 
 	if (bpf_object__load(object))
 		fail("loading %s failed: see the libbpf output above. If it reports an incompatible "

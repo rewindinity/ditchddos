@@ -878,6 +878,10 @@ impl Panel {
                 Ok(quic) => reply(self.update_quic(quic).await),
                 Err(refused) => reply(Err::<(), _>(refused)),
             },
+            (&Method::PUT, ["xdp", "trusted"]) => match json_body(req).await {
+                Ok(update) => reply(self.update_trusted(update).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
             (&Method::GET, ["xdp", "drops"]) => reply(Ok(self.drop_series(hours_param(req.uri())))),
 
             (&Method::GET, ["feeds"]) => reply(Ok::<_, Refusal>(self.feeds_view().await)),

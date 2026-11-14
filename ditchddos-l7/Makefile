@@ -5,16 +5,19 @@ CONFDIR     ?= /etc/ditchddos
 UNITDIR     ?= /etc/systemd/system
 SYSUSERSDIR ?= /etc/sysusers.d
 SERVICE     := ditchddos
-BIN         := target/release/ditchddos
+# `lowmem` builds where fat LTO would run out of memory, below 4 GiB of RAM.
+PROFILE     ?= $(shell awk '/^MemTotal:/ { print ($$2 < 4000000 ? "lowmem" : "release") }' \
+                 /proc/meminfo 2>/dev/null || echo release)
+BIN         := target/$(PROFILE)/ditchddos
 BUILD       := target/install
 SUBST       := sed -e 's|@BINDIR@|$(BINDIR)|g' -e 's|@CONFDIR@|$(CONFDIR)|g'
 
 all:
-	$(CARGO) build --release --locked --bin ditchddos
+	$(CARGO) build --profile $(PROFILE) --locked --bin ditchddos
 
 # Built only when missing, so that `make && sudo make install` does not compile as root.
 $(BIN):
-	$(CARGO) build --release --locked --bin ditchddos
+	$(CARGO) build --profile $(PROFILE) --locked --bin ditchddos
 
 $(BUILD)/%: systemd/% FORCE | $(BUILD)
 	$(SUBST) $< >$@

@@ -24,6 +24,12 @@ pub(super) struct NodeLimitsUpdate {
     limits: Option<XdpLimitsOverride>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct TrustedUpdate {
+    trusted_networks: Vec<String>,
+}
+
 #[derive(Debug, Serialize)]
 struct NodeXdp {
     node: String,
@@ -78,6 +84,11 @@ impl Panel {
             "defaults": XdpLimitsConfig::default(),
             "synproxy": config.xdp.synproxy,
             "quic": config.xdp.quic,
+            "trusted_networks": config.xdp.trusted_networks,
+            "trusted_effective": crate::bans::admin_networks(&config)
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
             "nodes": nodes,
         }))
     }
@@ -100,6 +111,25 @@ impl Panel {
     ) -> Result<serde_json::Value, Refusal> {
         self.edit_config(move |config| {
             config.xdp.quic = quic;
+            Ok(())
+        })
+        .await?;
+        self.xdp().await
+    }
+
+    pub(super) async fn update_trusted(
+        &self,
+        update: TrustedUpdate,
+    ) -> Result<serde_json::Value, Refusal> {
+        let trusted: Vec<String> = update
+            .trusted_networks
+            .iter()
+            .map(|entry| entry.trim().to_owned())
+            .filter(|entry| !entry.is_empty())
+            .collect();
+        crate::config_check::check_trusted_networks(&trusted).map_err(Refusal::unprocessable)?;
+        self.edit_config(move |config| {
+            config.xdp.trusted_networks = trusted;
             Ok(())
         })
         .await?;

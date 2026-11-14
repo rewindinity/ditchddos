@@ -150,6 +150,7 @@ export const api = {
     request("PUT", "xdp/node-limits", { json: { node, limits } }),
   updateSynProxy: (synproxy) => request("PUT", "xdp/synproxy", { json: synproxy }),
   updateQuicXdp: (quic) => request("PUT", "xdp/quic", { json: quic }),
+  updateTrustedNetworks: (networks) => request("PUT", "xdp/trusted", { json: { trusted_networks: networks } }),
   drops: (hours) => request("GET", `xdp/drops?hours=${hours}`),
 
   upstreams: () => request("GET", "upstreams"),

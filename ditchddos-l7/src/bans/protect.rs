@@ -1,5 +1,6 @@
-use super::BanTarget;
+use super::{BanTarget, is_too_broad};
 use crate::config::DitchConfig;
+use crate::ipset::parse_cidr_entry;
 use crate::xdp::XdpMaps;
 use ip_network::IpNetwork;
 use std::net::{IpAddr, SocketAddr};
@@ -57,6 +58,9 @@ impl ProtectedNetworks {
         for proxy in &listeners.trusted_proxies {
             protected.add(parse_network(proxy), "a trusted proxy");
         }
+        for network in admin_networks(config) {
+            protected.add(Some(network), "a trusted administrator network");
+        }
         for url in &config.cluster.worker_nodes {
             protected.add(url_host_ip(url).map(IpNetwork::from), "a cluster node");
         }
@@ -86,6 +90,23 @@ impl ProtectedNetworks {
             .find(|(network, _)| target.overlaps(*network))
             .map(|(network, reason)| format!("`{target}` covers {reason} (`{network}`)"))
     }
+}
+
+/// `xdp.trusted_networks` and this node's panel allow list, sorted and without duplicates. An
+/// entry too broad to ban is left out, so that an allow list of `0.0.0.0/0` trusts nobody.
+#[must_use]
+pub fn admin_networks(config: &DitchConfig) -> Vec<IpNetwork> {
+    let mut networks: Vec<IpNetwork> = config
+        .xdp
+        .trusted_networks
+        .iter()
+        .chain(&config.panel.allowed_networks)
+        .filter_map(|raw| parse_cidr_entry(raw.trim()))
+        .filter(|network| !is_too_broad(network))
+        .collect();
+    networks.sort_unstable();
+    networks.dedup();
+    networks
 }
 
 fn parse_network(raw: &str) -> Option<IpNetwork> {
@@ -180,6 +201,34 @@ mod tests {
         for free in ["192.0.2.41", "198.51.100.16/28", "10.9.0.0/16"] {
             assert_eq!(protected.conflict(target(free)), None, "{free}");
         }
+    }
+
+    #[test]
+    fn trusted_and_panel_networks_are_protected_unless_too_broad() {
+        let mut config = DitchConfig::default();
+        config.xdp.trusted_networks =
+            vec!["198.51.100.7".to_string(), " 192.0.2.0/24 ".to_string()];
+        config.panel.allowed_networks = vec![
+            "192.0.2.0/24".to_string(),
+            "2001:db8:5::/48".to_string(),
+            "0.0.0.0/0".to_string(),
+        ];
+        let admin: Vec<String> = admin_networks(&config)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            admin,
+            ["192.0.2.0/24", "198.51.100.7/32", "2001:db8:5::/48"]
+        );
+
+        let protected = ProtectedNetworks::gather(&config, None, &[], None);
+        let conflict = protected
+            .conflict(target("198.51.100.0/24"))
+            .unwrap_or_default();
+        assert!(conflict.contains("trusted administrator"), "{conflict:?}");
+        assert!(protected.conflict(target("2001:db8:5:1::9")).is_some());
+        assert_eq!(protected.conflict(target("203.0.113.0/24")), None);
     }
 
     #[test]

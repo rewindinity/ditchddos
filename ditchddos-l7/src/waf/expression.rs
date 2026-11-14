@@ -24,7 +24,7 @@ enum Text {
 }
 
 enum Check {
-    Ips(IpList),
+    Ips(Box<IpList>),
     Sets(Vec<String>),
     Asns(Vec<String>),
     Countries(Vec<String>),
@@ -150,7 +150,7 @@ fn compile_predicate(predicate: &Predicate) -> Result<Node, String> {
                         .ok_or_else(|| format!("`{item}` is not an IP or CIDR"))?,
                 );
             }
-            Check::Ips(ips)
+            Check::Ips(Box::new(ips))
         }
         ExprField::IpSet => Check::Sets(
             items

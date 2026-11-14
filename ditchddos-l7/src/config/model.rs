@@ -1873,6 +1873,11 @@ pub struct XdpConfig {
     pub xdp_asn_sets: Vec<String>,
     /// ASN sets whitelisted at L3, such as a payment provider that a geoblock would drop.
     pub xdp_asn_pass_sets: Vec<String>,
+    /// The administrator's networks, loaded as L3 `trust` on every node together with that node's
+    /// `panel.allowed_networks`: no list or ban drops them, while buckets and the SYN proxy still
+    /// apply. Bans refuse them and feeds leave them out.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub trusted_networks: Vec<String>,
     /// WAF and rate-limit bans with more left than this are saved on shutdown and restored on
     /// start. `0` is off.
     pub persist_bans_longer_than_secs: u64,
@@ -1918,6 +1923,7 @@ impl Default for XdpConfig {
             preset_asn: true,
             xdp_asn_sets: Vec::new(),
             xdp_asn_pass_sets: Vec::new(),
+            trusted_networks: Vec::new(),
             persist_bans_longer_than_secs: 0,
             limits: None,
             node_limits: None,

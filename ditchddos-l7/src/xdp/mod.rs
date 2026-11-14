@@ -157,6 +157,8 @@ pub enum SetKind {
     AsnPass,
     GeoipPass,
     MaliciousPass,
+    /// `xdp.trusted_networks` and the panel allow list, loaded as L3 `trust`.
+    Trusted,
 }
 
 /// What the last sync did with one set on one node. Counts are prefixes.

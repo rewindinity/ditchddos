@@ -11,7 +11,7 @@ Needs Rust 1.88 or newer (edition 2024 with `let` chains; developed on 1.99) and
 `ring`.
 
 ```sh
-make                 # cargo build --release --locked
+make                 # cargo build --profile release (or lowmem) --locked
 cargo test           # the PostgreSQL tests are #[ignore]d without a server
 ```
 
@@ -26,8 +26,14 @@ docker compose down          # add -v to drop the data volume
 
 The same URL works as `telemetry.postgres_url` or `database_config_url` for a local node.
 
-Release builds use thin LTO and a single codegen unit, which take about two and a half minutes on 24
-cores and make a faster binary.
+Release builds use fat LTO and a single codegen unit, which take about six minutes on 24 cores and
+several gigabytes of memory. Below 4 GiB of RAM, `make` builds the `lowmem` profile instead (thin
+LTO, 16 codegen units) into `target/lowmem/`; `PROFILE=release` or `PROFILE=lowmem` overrides the
+choice. On a 1 or 2 GB VPS add swap as well, or set `CARGO_BUILD_JOBS=1`.
+
+Build on the system that runs the node, or in a container of the same distribution: a binary built
+on a newer distribution needs a newer glibc than Debian or Ubuntu LTS ship. Supported targets are
+Debian 12 and 13 and Ubuntu 24.04 or newer; the L3 README lists what each kernel supports.
 
 ## Install
 
@@ -168,7 +174,7 @@ has a default, so a file needs only what differs; the panel edits all of it. A n
 | `panel`            | Admin username, password hash, TOTP, session lifetime, `host`, `tls`, `allowed_networks`, `appearance`, `api_tokens` and `backups`, below. |
 | `cluster`          | `api_key`, `worker_nodes` (panel), `api_bind` (worker), `tls` with `cert_path`, `key_path`, `ca_path` for mTLS.            |
 | `acme`             | `auto_renew` (on) and `renew_before_days` (7), which a domain may override.                                                |
-| `xdp`              | `bpf_pin_dir`, `preset_*` switches, `.cidr` sets to mirror into the tries, `limits` and the node's `node_limits`.          |
+| `xdp`              | `bpf_pin_dir`, `preset_*` switches, `.cidr` sets to mirror into the tries, `trusted_networks`, `limits` and the node's `node_limits`. |
 | `telemetry`        | `mode` (`off`, `overall`, `full`), `postgres_url`, retention. While a domain is under attack, `full` logs a sample of the refused requests; the counters stay exact. |
 | `metrics`          | `enabled` (on), `bind` (`127.0.0.1:9100`), `bearer_token`, `tls`.                                                          |
 | `logging`          | `format`: `text` or `json`.                                                                                                |
@@ -178,7 +184,7 @@ has a default, so a file needs only what differs; the panel edits all of it. A n
 | `cache`            | This node's `disk` tier for large cached objects, below. Never pushed by a panel.                                         |
 | `ja4_tool_fingerprints` | JA4 fingerprints of tools, added to the built-in list for every domain.                                               |
 | `page_language`    | Of challenge and error pages: `auto` (default) follows the visitor's `Accept-Language`, or a language code, below.         |
-| `global_cache_max_bytes` | Memory for the response cache across domains (1 GiB).                                                                |
+| `global_cache_max_bytes` | Memory for the response cache across domains (1 GiB), held to a quarter of the RAM or of the service's cgroup limit. |
 | `domains`          | One entry per protected domain or `*.wildcard`, below.                                                                     |
 
 `listeners` defaults: `http_bind` `0.0.0.0:80`, `https_bind` `0.0.0.0:443`, `panel_bind`
@@ -237,6 +243,18 @@ session. Sign-in allows five failures a minute per network and 30 from everyone 
 those it pauses for all but loopback, refused before any password is hashed. Loopback always gets
 in, so an SSH tunnel (`ssh -L 8998:127.0.0.1:8998`) reaches a panel bound to all addresses
 whatever happens to the rest.
+
+### Staying reachable
+
+XDP drops by source address on every port, SSH included, so a geoblock, a feed or a ban that covers
+the administrator shuts them out of the whole host. `xdp.trusted_networks` (Firewall, Trusted
+networks in the panel) lists addresses or CIDRs that every node loads as L3 `trust` entries, together
+with that node's own `panel.allowed_networks`: no list, country, feed or ban drops them, while the
+per-source buckets, the stateless checks and the SYN proxy still apply. Bans that cover one are
+refused without `force`, and feeds, country and ASN lists leave them out. Entries broader than `/8`
+or `/12` are refused in `trusted_networks` and ignored in the allow list, so an allow list of
+`0.0.0.0/0` trusts nobody. Add your address there before turning on geoblocks or feeds, and make
+sure the provider's VNC or serial console works, so that `ditchddos-xdp detach` stays in reach.
 
 Each entry of `domains`:
 
@@ -518,6 +536,15 @@ unknown versions. The L3 README explains both.
 ```
 
 ## Upgrade notes
+
+Take a restore point or a backup before any upgrade: unknown keys in `config.json` are refused, so
+once a newer binary writes a new key, an older one no longer starts on that file.
+
+To the production-readiness release: `panel.allowed_networks` and the new `xdp.trusted_networks` are
+loaded at L3 as `trust` (the `trusted` set in the sync report) and left out of feed, country and ASN
+lists, so check the allow list before upgrading. `ditchddos-xdp attach` now sizes the ban and rate
+tables by the RAM (the L3 README has the figures), but only when it creates them: existing pins keep
+their size until they are removed after a detach.
 
 To the trusted-ranges release: update `ditchddos-xdp` with L7, then run `attach` again
 (`systemctl reload ditchddos-xdp@IFACE`). Pass sets (uptime monitors and the `xdp_*_pass_sets`) are

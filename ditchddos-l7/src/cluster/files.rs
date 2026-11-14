@@ -2,9 +2,9 @@ use super::wire::{FileDigest, sha256_hex};
 use crate::bans::parse_ban_list;
 use crate::error_pages::MAX_TEMPLATE_BYTES;
 use crate::ipset::parse_cidr_list;
-use crate::layout::{BANS_FILE, DirectoryLayout, UNDER_ATTACK_FILE};
+use crate::layout::{BANS_FILE, DirectoryLayout, UNDER_ATTACK_FILE, create_temp_beside};
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
@@ -368,33 +368,21 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     write_then_rename(path, bytes, false)
 }
 
-/// The temporary name is hidden, so that a reload never mistakes it for a list.
 fn write_then_rename(path: &Path, bytes: &[u8], private: bool) -> io::Result<()> {
     let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     fs::create_dir_all(parent)?;
 
-    let file_name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
-    let mut tmp_name = std::ffi::OsString::from(".");
-    tmp_name.push(file_name);
-    tmp_name.push(".tmp");
-    let tmp_path = parent.join(tmp_name);
-
-    let mut options = OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    if private {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+    let (tmp_path, tmp) = create_temp_beside(path, private)?;
+    let written = (|mut tmp: File| {
+        tmp.write_all(bytes)?;
+        tmp.sync_all()?;
+        drop(tmp);
+        fs::rename(&tmp_path, path)
+    })(tmp);
+    if let Err(err) = written {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
     }
-    #[cfg(not(unix))]
-    let _ = private;
-
-    let mut tmp = options.open(&tmp_path)?;
-    tmp.write_all(bytes)?;
-    tmp.sync_all()?;
-    drop(tmp);
-
-    fs::rename(&tmp_path, path)?;
     File::open(parent)?.sync_all()
 }
 

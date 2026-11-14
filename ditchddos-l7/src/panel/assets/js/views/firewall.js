@@ -13,6 +13,7 @@ import {
   groupTitle,
   header,
   input,
+  linesInput,
   notice,
   numberInput,
   section,
@@ -64,6 +65,7 @@ const SET_KINDS = {
   asn_pass: t("Let through by AS"),
   geoip_pass: t("Country let through"),
   malicious_pass: t("Network let through"),
+  trusted: t("Trusted networks"),
 };
 
 function presetsSection(settings) {
@@ -133,7 +135,7 @@ function setState(set) {
 function setsTable(xdp) {
   const rows = xdp.nodes.flatMap((node) =>
     (node.status?.sync?.sets ?? [])
-      .filter((set) => set.kind !== "manual" || set.prefixes > 0)
+      .filter((set) => (set.kind !== "manual" && set.kind !== "trusted") || set.prefixes > 0)
       .map((set) => ({ ...set, node: node.node, at: node.status.sync.at })),
   );
   if (rows.length === 0) {
@@ -344,6 +346,43 @@ function quicSection() {
   };
 }
 
+function trustedSection() {
+  const body = el("div");
+  let current = null;
+
+  function draw(xdp) {
+    let draft = [...(xdp?.trusted_networks ?? [])];
+    const effective = xdp?.trusted_effective ?? [];
+    body.replaceChildren(
+      field(t("Trusted networks"), linesInput(draft, (values) => { draft = values; }, { class: "input mono", rows: 4, placeholder: "203.0.113.7\n2001:db8::/48" }),
+        t("Addresses or CIDRs, one per line, on every node. No list, country, feed or ban drops them in XDP, while rate limits and the SYN proxy still apply. Add your own address before turning on geoblocks or feeds.")),
+      el("p.hint", effective.length === 0
+        ? t("Nothing is trusted on this node yet.")
+        : t("Trusted on this node, with the panel's allowed networks: {list}", { list: effective.join(", ") })),
+      button(t("Save trusted networks"), async () => {
+        const saved = await api.updateTrustedNetworks(draft);
+        toast(t("Saved trusted networks"));
+        update(saved, true);
+      }, { kind: "primary", name: "bx-save" }),
+    );
+  }
+
+  function update(xdp, forceRedraw = false) {
+    const first = current === null;
+    current = xdp;
+    if (first || forceRedraw) draw(xdp);
+  }
+
+  return {
+    node: section(
+      t("Trusted networks"),
+      t("Keeps administrators reachable over SSH and the panel whatever the lists and bans hold."),
+      body,
+    ),
+    update,
+  };
+}
+
 function genericInterfaces(node) {
   const modes = node.status?.attach_modes ?? [];
   return (node.status?.interfaces ?? []).filter((_, index) => modes[index] === "generic");
@@ -421,6 +460,7 @@ export async function render(root) {
   const limits = limitsSection();
   const synProxy = synProxySection();
   const quic = quicSection();
+  const trusted = trustedSection();
 
   const manualByTarget = () => new Map(manual.bans.map((ban) => [ban.target, ban]));
 
@@ -616,6 +656,7 @@ export async function render(root) {
       limits.update(xdp);
       synProxy.update(xdp);
       quic.update(xdp);
+      trusted.update(xdp);
       sets.replaceChildren(setsTable(xdp));
       interfaces.replaceChildren(interfacesTable(xdp));
     } catch (err) {
@@ -679,6 +720,7 @@ export async function render(root) {
 
   root.append(
     groupTitle(t("Thresholds and SYN flood protection")),
+    trusted.node,
     limits.node,
     synProxy.node,
     quic.node,

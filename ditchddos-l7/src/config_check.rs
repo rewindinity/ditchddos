@@ -103,7 +103,32 @@ fn check_xdp_limits(config: &DitchConfig) -> Result<(), String> {
         validate_limits(&tighter.apply(&base), "xdp.under_attack.limits")?;
     }
     validate_synproxy(&config.xdp.synproxy)?;
-    validate_quic(&config.xdp.quic)
+    validate_quic(&config.xdp.quic)?;
+    check_trusted_networks(&config.xdp.trusted_networks)
+}
+
+/// A trusted entry skips every drop list and ban, so one as broad as `0.0.0.0/0` would switch them
+/// off for everyone.
+pub(crate) fn check_trusted_networks(entries: &[String]) -> Result<(), String> {
+    const MAX_TRUSTED_NETWORKS: usize = 1024;
+    if entries.len() > MAX_TRUSTED_NETWORKS {
+        return Err(format!(
+            "`xdp.trusted_networks` holds more than {MAX_TRUSTED_NETWORKS} entries"
+        ));
+    }
+    for entry in entries {
+        let network = crate::ipset::parse_cidr_entry(entry.trim()).ok_or_else(|| {
+            format!("`xdp.trusted_networks` entry `{entry}` is not an address or a CIDR")
+        })?;
+        if crate::bans::is_too_broad(&network) {
+            return Err(format!(
+                "`xdp.trusted_networks` entry `{entry}` is too broad: use at least /{} for IPv4 or /{} for IPv6",
+                crate::bans::MIN_PREFIX_V4,
+                crate::bans::MIN_PREFIX_V6
+            ));
+        }
+    }
+    Ok(())
 }
 
 const MAX_USERNAME_CHARS: usize = 64;
@@ -329,6 +354,18 @@ mod tests {
             OperatingMode::PanelOnly,
         ] {
             assert_eq!(check_config(&config, &layout, mode), Ok(()), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn trusted_networks_must_parse_and_stay_narrow_enough() {
+        let mut config = DitchConfig::default();
+        config.xdp.trusted_networks = vec!["198.51.100.7".into(), "2001:db8::/32".into()];
+        assert_eq!(validate_config(&config), Ok(()));
+        for bad in ["0.0.0.0/0", "2000::/3", "not-an-address"] {
+            config.xdp.trusted_networks = vec![bad.into()];
+            let err = validate_config(&config).expect_err(bad);
+            assert!(err.contains("xdp.trusted_networks"), "{bad}: {err}");
         }
     }
 

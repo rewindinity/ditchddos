@@ -93,10 +93,15 @@ impl Backend {
     }
 }
 
+/// Bound without `SO_REUSEADDR` and never listening, so connections are refused and no parallel
+/// test can take the port. The socket is leaked to hold the port for the rest of the run.
 async fn dead_backend_url() -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let addr = listener.local_addr().expect("addr");
-    drop(listener);
+    let socket = TcpSocket::new_v4().expect("socket");
+    socket
+        .bind("127.0.0.1:0".parse().expect("addr"))
+        .expect("bind");
+    let addr = socket.local_addr().expect("addr");
+    std::mem::forget(socket);
     format!("http://{addr}")
 }
 

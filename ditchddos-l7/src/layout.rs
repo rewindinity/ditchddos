@@ -125,6 +125,44 @@ pub fn read_as_invoker(path: &Path) -> std::io::Result<String> {
     fs::read_to_string(path)
 }
 
+/// A new hidden file beside `path` that no other writer shares, so that concurrent atomic saves of
+/// one path never write into one inode. Hidden, so that a reload never mistakes it for a list.
+pub(crate) fn create_temp_beside(
+    path: &Path,
+    private: bool,
+) -> std::io::Result<(PathBuf, fs::File)> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    let parent = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    let name = path.file_name().ok_or(std::io::ErrorKind::InvalidInput)?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+    loop {
+        let mut tmp_name = std::ffi::OsString::from(".");
+        tmp_name.push(name);
+        tmp_name.push(format!(
+            ".{}.{}.tmp",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let tmp_path = parent.join(tmp_name);
+        match options.open(&tmp_path) {
+            Ok(file) => return Ok((tmp_path, file)),
+            // Left behind by an earlier process that had the same PID.
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 /// Manages the `/etc/ditchddos` disk directory hierarchy for config, ipsets, certs, and templates.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirectoryLayout {

@@ -587,6 +587,29 @@ async fn manual_subnets_enter_the_trie_and_leave_when_they_expire_or_go() {
     assert!(!node.holds("198.51.100.0/24"));
 }
 
+#[tokio::test]
+#[ignore = "needs CAP_BPF and pinned maps"]
+async fn trusted_and_panel_networks_are_loaded_as_trust_and_follow_the_config() {
+    let node = Node::start().await;
+    node.configure(|xdp| xdp.trusted_networks = vec!["198.51.100.7".into()]);
+    let mut config = (**node.engine.load()).clone();
+    config.panel.allowed_networks = vec!["2001:db8:5::/48".into(), "0.0.0.0/0".into()];
+    node.engine.save_local(config).expect("save config");
+
+    node.sync();
+    for raw in ["198.51.100.7/32", "2001:db8:5::/48"] {
+        let rule = node.rule(raw).expect("trusted");
+        assert_eq!(rule.action, CIDR_ACTION_TRUST, "{raw}");
+        assert!(rule.is_managed(), "{raw}");
+    }
+    assert!(!node.holds("0.0.0.0/0"), "too broad to trust");
+
+    node.configure(|xdp| xdp.trusted_networks.clear());
+    node.sync();
+    assert!(!node.holds("198.51.100.7/32"));
+    assert!(node.holds("2001:db8:5::/48"), "the panel allow list stays");
+}
+
 #[test]
 #[ignore = "needs CAP_BPF and pinned maps"]
 fn manual_addresses_are_flagged_and_only_flagged_ones_are_lifted() {

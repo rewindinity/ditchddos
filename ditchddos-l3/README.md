@@ -7,8 +7,18 @@ drives the presets from `config.json`.
 
 ## Build
 
-Needs clang, libbpf 1.3 or newer and kernel 5.12 or newer. The SYN proxy completes handshakes only from 6.9, and
-attaches its TC programs through tcx from 6.6 (clsact before that).
+Needs clang, make, the libelf and zlib headers (`libelf-dev zlib1g-dev` on Debian and Ubuntu) and
+Linux 6.1 or newer. `make` links the system libbpf when it is 1.3 or newer, and otherwise downloads
+libbpf 1.5.0 once, checks its SHA-256 and links it statically; `LIBBPF=system` or `LIBBPF=bundled`
+overrides the choice.
+
+| Kernel | Tested on | What runs |
+| --- | --- | --- |
+| 6.1 – 6.5 | Debian 12 (6.1.0-50) | Everything except cookie completion: the SYN proxy runs `budget_only`, its TC programs attach through clsact |
+| 6.6 – 6.8 | Ubuntu 24.04 (6.8.0-149) | The same, with tcx |
+| 6.9 or newer | Arch (7.2), Ubuntu 24.04 HWE | Everything, including SYN cookie completion |
+
+Older kernels are untested. `tests/vm-test.sh` boots any of them, see Test.
 
 ```sh
 make
@@ -253,8 +263,12 @@ Since Linux 5.11 a map is charged to the memory cgroup of the process that creat
 `ditchddos-xdp attach`, and that includes the prefixes L7 inserts later. Older kernels count it
 against that process's `memlock` limit instead. Measured on Linux 7.2, x86-64:
 
-- About 290 MB as soon as the object is loaded. The ban lists, the buckets and the port tables are
-  allocated in full, whether or not they hold anything.
+- About 290 MB as soon as the object is loaded with full-size tables. The ban lists and the buckets
+  are allocated in full, whether or not they hold anything, so `attach` divides them by the RAM
+  when it creates them: by 8 below 1 GiB, by 4 below 2 GiB and by 2 below 4 GiB, which leaves about
+  40, 75 and 145 MB. `attach -m 1|2|4|8|16` picks the divisor. Pinned tables keep the size they were
+  created with, which `attach` reads back, so resizing them takes a `detach` and `rm -rf` of the pin
+  directory. A quarter-size table still holds 262 144 bans per family.
 - About 130 bytes for each prefix in a trie, IPv4 or IPv6, since the tries allocate per entry. A
   full IPv4 trie (8 388 608 prefixes) takes about 1.1 GB and a full IPv6 trie (2 097 152) about
   270 MB.
@@ -293,3 +307,13 @@ an address is banned by hand, a WAF or rate-limit ban does not replace it.
 `sudo make test` runs packet checks through `BPF_PROG_TEST_RUN`. `tests/vm-test.sh` needs no root: it
 boots the host kernel under KVM with its own throwaway network and runs those checks, the CLI, the
 Rust map tests and the real L7 binary against live traffic.
+
+To test a distribution kernel, unpack its packages and point the harness at them. Ubuntu needs
+`linux-image-unsigned-*` and `linux-modules-*`, Debian `linux-image-*-amd64`. Checks a kernel cannot
+pass (cookies before 6.9, tcx before 6.6) are skipped there, and the older behaviour is checked
+instead. `VM_SMP` and `VM_MEM` (MiB) set the guest's CPUs and memory, and with them the table sizes.
+
+```sh
+KERNEL=<dir>/boot/vmlinuz-<ver> MODULES=<dir>/lib/modules/<ver> tests/vm-test.sh
+VM_SMP=3 tests/vm-test.sh
+```

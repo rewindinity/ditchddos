@@ -5,33 +5,63 @@ PREFIX     ?= /usr/local
 BINDIR     ?= $(PREFIX)/bin
 LIBDIR     ?= $(PREFIX)/lib/ditchddos
 UNITDIR    ?= /etc/systemd/system
-BPF_CFLAGS := -O2 -g -target bpf -mcpu=v3 -Wall -Wextra -Werror -Iinclude \
-              -I/usr/include/$(shell uname -m)-linux-gnu
 HEADER     := include/ditchddos_maps.h
 BUILD      := build
+
+# tcx and bpf_ksym_exists need libbpf 1.3. Debian 12 and Ubuntu 22.04 ship older ones, so there a
+# pinned release is built and linked statically, which needs libelf-dev, zlib1g-dev and network
+# access once. LIBBPF=system or LIBBPF=bundled overrides the choice.
+LIBBPF_VERSION := 1.5.0
+LIBBPF_SHA256  := 53492aff6dd47e4da04ef5e672d753b9743848bdb38e9d90eafbe190b7983c44
+LIBBPF_URL     := https://github.com/libbpf/libbpf/archive/refs/tags/v$(LIBBPF_VERSION).tar.gz
+LIBBPF_DIR     := $(BUILD)/libbpf
+LIBBPF ?= $(shell pkg-config --atleast-version=1.3 libbpf 2>/dev/null && echo system || echo bundled)
+
+ifeq ($(LIBBPF),bundled)
+LIBBPF_DEP    := $(LIBBPF_DIR)/libbpf.a
+LIBBPF_CFLAGS := -I$(LIBBPF_DIR)/include
+LIBBPF_LIBS   := $(LIBBPF_DIR)/libbpf.a -lelf -lz
+else
+LIBBPF_DEP    :=
+LIBBPF_CFLAGS :=
+LIBBPF_LIBS   := -lbpf
+endif
+
+BPF_CFLAGS := -O2 -g -target bpf -mcpu=v3 -Wall -Wextra -Werror -Iinclude $(LIBBPF_CFLAGS) \
+              -I/usr/include/$(shell uname -m)-linux-gnu
 
 all: $(BUILD)/ditchddos_kern.o $(BUILD)/ditchddos-xdp
 
 $(BUILD):
 	mkdir -p $(BUILD)
 
-$(BUILD)/ditchddos_kern.o: src/ditchddos_kern.bpf.c $(HEADER) include/ditchddos_siphash.h | $(BUILD)
+$(LIBBPF_DIR)/libbpf.a: | $(BUILD)
+	rm -rf $(LIBBPF_DIR) && mkdir -p $(LIBBPF_DIR)/source
+	curl -sSfL -o $(LIBBPF_DIR)/libbpf.tar.gz $(LIBBPF_URL)
+	echo '$(LIBBPF_SHA256)  $(LIBBPF_DIR)/libbpf.tar.gz' | sha256sum -c --quiet -
+	tar -xzf $(LIBBPF_DIR)/libbpf.tar.gz -C $(LIBBPF_DIR)/source --strip-components=1
+	$(MAKE) -C $(LIBBPF_DIR)/source/src BUILD_STATIC_ONLY=y OBJDIR=$(CURDIR)/$(LIBBPF_DIR) \
+		DESTDIR=$(CURDIR)/$(LIBBPF_DIR) PREFIX= INCLUDEDIR=/include CFLAGS='-O2 -fPIC' \
+		install_headers $(CURDIR)/$(LIBBPF_DIR)/libbpf.a
+
+$(BUILD)/ditchddos_kern.o: src/ditchddos_kern.bpf.c $(HEADER) include/ditchddos_siphash.h $(LIBBPF_DEP) | $(BUILD)
 	$(CLANG) $(BPF_CFLAGS) -c $< -o $@
 
 # The object path is compiled in, so a different PREFIX needs a rebuild.
 $(BUILD)/object-path: FORCE | $(BUILD)
 	@echo '$(LIBDIR)/ditchddos_kern.o' | cmp -s - $@ || echo '$(LIBDIR)/ditchddos_kern.o' >$@
 
-$(BUILD)/ditchddos-xdp: src/ditchddos_xdp.c $(HEADER) $(BUILD)/object-path | $(BUILD)
-	$(CC) $(CFLAGS) -Iinclude -DDEFAULT_OBJECT='"$(LIBDIR)/ditchddos_kern.o"' $< -o $@ -lbpf
+$(BUILD)/ditchddos-xdp: src/ditchddos_xdp.c $(HEADER) $(BUILD)/object-path $(LIBBPF_DEP) | $(BUILD)
+	$(CC) $(CFLAGS) -Iinclude $(LIBBPF_CFLAGS) -DDEFAULT_OBJECT='"$(LIBDIR)/ditchddos_kern.o"' $< \
+		-o $@ $(LIBBPF_LIBS)
 
-$(BUILD)/datapath_test: tests/datapath_test.c $(HEADER) include/ditchddos_siphash.h | $(BUILD)
-	$(CC) $(CFLAGS) -Iinclude $< -o $@ -lbpf
+$(BUILD)/datapath_test: tests/datapath_test.c $(HEADER) include/ditchddos_siphash.h $(LIBBPF_DEP) | $(BUILD)
+	$(CC) $(CFLAGS) -Iinclude $(LIBBPF_CFLAGS) $< -o $@ $(LIBBPF_LIBS)
 
 $(BUILD)/synproxy_peer: tests/synproxy_peer.c | $(BUILD)
 	$(CC) $(CFLAGS) $< -o $@
 
-$(BUILD)/xdp_pass.o: tests/xdp_pass.bpf.c | $(BUILD)
+$(BUILD)/xdp_pass.o: tests/xdp_pass.bpf.c $(LIBBPF_DEP) | $(BUILD)
 	$(CLANG) $(BPF_CFLAGS) -c $< -o $@
 
 $(BUILD)/ditchddos-xdp@.service: systemd/ditchddos-xdp@.service FORCE | $(BUILD)

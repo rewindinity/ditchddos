@@ -224,9 +224,58 @@ fn entry_byte_weight(key: &CacheKey, value: &Arc<CachedResponse>) -> u32 {
     total.clamp(1, u32::MAX as usize) as u32
 }
 
+/// A quarter of the RAM or of the service's cgroup limit, whichever is lower, so that the 1 GiB
+/// default cannot push a small VPS into the OOM killer. Entries cost more than their weight.
+fn memory_ceiling() -> u64 {
+    static CEILING: OnceLock<u64> = OnceLock::new();
+    *CEILING.get_or_init(|| {
+        let total = std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|info| {
+                info.lines()
+                    .find_map(|line| line.strip_prefix("MemTotal:"))
+                    .and_then(|rest| {
+                        rest.trim()
+                            .trim_end_matches("kB")
+                            .trim()
+                            .parse::<u64>()
+                            .ok()
+                    })
+            })
+            .map(|kib| kib.saturating_mul(1024));
+        let cgroup = std::fs::read_to_string("/proc/self/cgroup")
+            .ok()
+            .and_then(|own| {
+                own.lines()
+                    .find_map(|line| line.strip_prefix("0::").map(str::to_owned))
+            })
+            .and_then(|path| {
+                std::fs::read_to_string(format!(
+                    "/sys/fs/cgroup{}/memory.max",
+                    path.trim_end_matches('/')
+                ))
+                .ok()
+            })
+            .and_then(|raw| raw.trim().parse::<u64>().ok());
+        match (total, cgroup) {
+            (Some(total), Some(limit)) => total.min(limit) / 4,
+            (Some(only), None) | (None, Some(only)) => only / 4,
+            (None, None) => u64::MAX,
+        }
+    })
+}
+
 fn build_moka_cache(max_bytes: u64) -> Cache<CacheKey, Arc<CachedResponse>> {
+    let ceiling = memory_ceiling();
+    if max_bytes > ceiling {
+        tracing::warn!(
+            configured = max_bytes,
+            used = ceiling,
+            "global_cache_max_bytes is over a quarter of this machine's memory, so the memory cache keeps to that"
+        );
+    }
     Cache::builder()
-        .max_capacity(max_bytes)
+        .max_capacity(max_bytes.min(ceiling))
         .weigher(entry_byte_weight)
         .expire_after(ResponseExpiry)
         .support_invalidation_closures()

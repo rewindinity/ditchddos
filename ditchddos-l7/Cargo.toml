@@ -95,3 +95,9 @@ tokio = { version = "1.40", features = ["test-util"] }
 lto = "fat"
 codegen-units = 1
 strip = "debuginfo"
+
+# Fat LTO over one codegen unit needs several GB of RAM, more than a small VPS has.
+[profile.lowmem]
+inherits = "release"
+lto = "thin"
+codegen-units = 16

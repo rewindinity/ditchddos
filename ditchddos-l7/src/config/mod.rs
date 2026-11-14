@@ -11,10 +11,11 @@ pub mod threats;
 pub mod under_attack;
 pub mod xdp;
 
+use crate::layout::create_temp_beside;
 use arc_swap::{ArcSwap, Guard};
 use ring::rand::{SecureRandom, SystemRandom};
 use std::fmt::Write as _;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -367,7 +368,7 @@ impl ConfigEngine {
         Ok(cfg)
     }
 
-    /// Writes `config.json.tmp`, calls `fsync()`, and atomically renames over `target_path`.
+    /// Writes a private temporary file, calls `fsync()`, and atomically renames it over `target_path`.
     fn atomic_write_to_disk(target_path: &Path, config: &DitchConfig) -> Result<(), ConfigError> {
         if let Some(parent) = target_path.parent()
             && !parent.exists()
@@ -378,59 +379,40 @@ impl ConfigEngine {
             })?;
         }
 
-        let tmp_path = Self::temp_path_for(target_path);
         let serialized = serde_json::to_vec_pretty(config)?;
-
-        {
-            let mut options = OpenOptions::new();
-            options.write(true).create(true).truncate(true);
-            // It holds password hashes, API keys and webhook URLs.
-            #[cfg(unix)]
-            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-            let mut tmp_file =
-                options
-                    .open(&tmp_path)
-                    .map_err(|source| ConfigError::WriteTempFile {
-                        tmp_path: tmp_path.clone(),
-                        source,
-                    })?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
+        // It holds password hashes, API keys and webhook URLs.
+        let (tmp_path, mut tmp_file) =
+            create_temp_beside(target_path, true).map_err(|source| ConfigError::WriteTempFile {
+                tmp_path: target_path.to_path_buf(),
+                source,
+            })?;
+        let written = tmp_file
+            .write_all(&serialized)
+            .map_err(|source| ConfigError::WriteTempFile {
+                tmp_path: tmp_path.clone(),
+                source,
+            })
+            .and_then(|()| {
                 tmp_file
-                    .set_permissions(fs::Permissions::from_mode(0o600))
-                    .map_err(|source| ConfigError::WriteTempFile {
+                    .sync_all()
+                    .map_err(|source| ConfigError::FsyncTempFile {
                         tmp_path: tmp_path.clone(),
                         source,
-                    })?;
-            }
-
-            tmp_file
-                .write_all(&serialized)
-                .map_err(|source| ConfigError::WriteTempFile {
-                    tmp_path: tmp_path.clone(),
-                    source,
-                })?;
-
-            tmp_file
-                .flush()
-                .map_err(|source| ConfigError::WriteTempFile {
-                    tmp_path: tmp_path.clone(),
-                    source,
-                })?;
-
-            tmp_file
-                .sync_all()
-                .map_err(|source| ConfigError::FsyncTempFile {
-                    tmp_path: tmp_path.clone(),
-                    source,
-                })?;
+                    })
+            });
+        drop(tmp_file);
+        if let Err(err) = written {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
         }
 
-        fs::rename(&tmp_path, target_path).map_err(|source| ConfigError::AtomicRename {
-            tmp_path: tmp_path.clone(),
-            target_path: target_path.to_path_buf(),
-            source,
+        fs::rename(&tmp_path, target_path).map_err(|source| {
+            let _ = fs::remove_file(&tmp_path);
+            ConfigError::AtomicRename {
+                tmp_path: tmp_path.clone(),
+                target_path: target_path.to_path_buf(),
+                source,
+            }
         })?;
 
         if let Some(parent) = target_path.parent()
@@ -445,13 +427,6 @@ impl ConfigEngine {
         );
 
         Ok(())
-    }
-
-    #[must_use]
-    pub fn temp_path_for(target_path: &Path) -> PathBuf {
-        let mut os_str = target_path.as_os_str().to_os_string();
-        os_str.push(".tmp");
-        PathBuf::from(os_str)
     }
 }
 
@@ -470,7 +445,11 @@ mod tests {
             .expect("load_or_init succeeds");
 
         assert!(cfg_path.is_file());
-        assert!(!ConfigEngine::temp_path_for(&cfg_path).exists());
+        assert_eq!(
+            fs::read_dir(tmp.path()).expect("dir").count(),
+            1,
+            "only config.json is left"
+        );
 
         let initial = engine.load();
         assert_eq!(initial.node_id, "default");

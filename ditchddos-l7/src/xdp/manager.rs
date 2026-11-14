@@ -3,7 +3,7 @@ use super::maps::{
     PRESET_NONE, XdpError, XdpMaps,
 };
 use super::{SetKind, SetSync, SyncStatus, XdpLimitValues};
-use crate::bans::{BanTarget, ManualBans, is_too_broad};
+use crate::bans::{BanTarget, ManualBans, admin_networks, is_too_broad};
 use crate::challenge::unix_now;
 use crate::config::{ConfigEngine, DitchConfig, MonitorVerifyMode, XdpConfig};
 use crate::ipset::{
@@ -68,7 +68,8 @@ pub struct XdpManager {
     stored_generation: Mutex<Option<u64>>,
 }
 
-type Wanted = (XdpConfig, bool, u64, Vec<IpNetwork>);
+/// Manual subnets, then trusted networks.
+type Wanted = (XdpConfig, bool, u64, Vec<IpNetwork>, Vec<IpNetwork>);
 
 impl XdpManager {
     #[must_use]
@@ -191,7 +192,14 @@ impl XdpManager {
             })
             .collect();
         subnets.sort_unstable();
-        let wanted = (config.xdp.clone(), monitors, sets.generation(), subnets);
+        let trusted = admin_networks(&config);
+        let wanted = (
+            config.xdp.clone(),
+            monitors,
+            sets.generation(),
+            subnets,
+            trusted,
+        );
         if synced.as_ref() == Some(&wanted) {
             return Ok(None);
         }
@@ -199,7 +207,7 @@ impl XdpManager {
         // Off before the trie changes and on after it, so that a preset never acts on a partial
         // set: turning one off takes effect at once, however long its prefixes take to remove.
         self.maps.disable_presets(&config.xdp)?;
-        let report = self.reconcile(&config.xdp, monitors, &sets, &wanted.3);
+        let report = self.reconcile(&config.xdp, monitors, &sets, &wanted.3, &wanted.4);
         self.maps.apply_presets(&config.xdp)?;
 
         let report = report?;
@@ -280,20 +288,32 @@ impl XdpManager {
         monitors: bool,
         sets: &IpSetSnapshot,
         manual_subnets: &[IpNetwork],
+        trusted: &[IpNetwork],
     ) -> Result<SyncReport, XdpError> {
-        // First, so that an operator's block wins a prefix it shares with any list.
+        // Trusted first, so that no list or ban at the same prefix shuts the administrator out;
+        // then an operator's block, so that it wins a prefix it shares with any list.
+        let trusted_rule = CidrRule::trust(managed_set_id(PRESET_NONE, "trusted"));
         let manual_rule = CidrRule::drop(
             PRESET_MANUAL_BLOCK,
             managed_set_id(PRESET_MANUAL_BLOCK, "manual"),
         );
-        let mut reports = vec![SetSync::new("manual", SetKind::Manual, true)];
-        reports[0].prefixes = manual_subnets.len();
+        let mut reports = vec![
+            SetSync::new("trusted", SetKind::Trusted, true),
+            SetSync::new("manual", SetKind::Manual, true),
+        ];
+        reports[0].prefixes = trusted.len();
+        reports[1].prefixes = manual_subnets.len();
         let (selected, idle) = selected_sets(config, monitors, sets);
         // Streamed straight into one buffer, and the live trie walked only after, so a
         // bad-network list is never held twice.
-        let mut all: Vec<Sourced> = manual_subnets
+        let mut all: Vec<Sourced> = trusted
             .iter()
-            .map(|network| (*network, manual_rule, 0))
+            .map(|network| (*network, trusted_rule, 0))
+            .chain(
+                manual_subnets
+                    .iter()
+                    .map(|network| (*network, manual_rule, 1)),
+            )
             .collect();
         let mut unreadable = Vec::new();
         for set in selected {
