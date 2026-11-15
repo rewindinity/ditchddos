@@ -1,3 +1,4 @@
+pub mod agents;
 pub mod cache;
 mod db_watch;
 pub mod edge;
@@ -23,6 +24,7 @@ use thiserror::Error;
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
+pub use agents::*;
 pub use cache::*;
 pub use db_watch::spawn_database_watch;
 pub use edge::*;

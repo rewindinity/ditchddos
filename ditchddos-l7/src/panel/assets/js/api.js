@@ -98,6 +98,14 @@ export const api = {
   updatePresets: (presets) => request("PUT", "settings/xdp", { json: presets }),
 
   ipSets: () => request("GET", "ipsets"),
+  agents: () => request("GET", "agents"),
+  saveAgentSources: (settings) => request("PUT", "agents/sources", { json: settings }),
+  testAgent: (userAgent) => request("POST", "agents/test", { json: { user_agent: userAgent } }),
+  uploadAgentSet: (category, file, content, options = {}) => {
+    const query = new URLSearchParams(Object.entries(options).filter(([, value]) => value !== "" && value !== undefined && value !== null));
+    return request("PUT", `agents/${segment(category)}/${segment(file)}?${query}`, { body: content });
+  },
+  deleteAgentSet: (category, file) => request("DELETE", `agents/${segment(category)}/${segment(file)}`),
   feeds: () => request("GET", "feeds"),
   saveFeeds: (body) => request("PUT", "feeds", { json: body }),
   updateFeed: (name) => request("POST", `feeds/${segment(name)}/update`),
@@ -113,8 +121,8 @@ export const api = {
     request("POST", `countries/import?${new URLSearchParams(query)}`, { body: content }),
   applyHeldCountry: (iso) => request("POST", `countries/${segment(iso)}/apply-held`),
   countryHistory: (iso) => request("GET", `countries/${segment(iso)}/history`),
-  uploadIpSet: (category, file, content, xdp) =>
-    request("PUT", `ipsets/${category}/${segment(file)}?xdp=${xdp}`, { body: content }),
+  uploadIpSet: (category, file, content, xdp, format = "") =>
+    request("PUT", `ipsets/${category}/${segment(file)}?xdp=${xdp}${format ? `&format=${encodeURIComponent(format)}` : ""}`, { body: content }),
   deleteIpSet: (category, file) => request("DELETE", `ipsets/${category}/${segment(file)}`),
   setIpSetXdp: (category, file, action) =>
     request("PUT", `ipsets/${category}/${segment(file)}/xdp`, { json: { action } }),

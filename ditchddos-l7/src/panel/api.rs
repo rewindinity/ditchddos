@@ -405,7 +405,11 @@ fn parse_ipset_kind(raw: &str) -> Result<FileKind, Refusal> {
         Some(kind)
             if !matches!(
                 kind,
-                FileKind::Template | FileKind::Bans | FileKind::UnderAttack | FileKind::Certificate
+                FileKind::Template
+                    | FileKind::Bans
+                    | FileKind::UnderAttack
+                    | FileKind::Certificate
+                    | FileKind::Agents
             ) =>
         {
             Ok(kind)
@@ -434,7 +438,8 @@ fn xdp_list(config: &mut DitchConfig, kind: FileKind) -> Option<&mut Vec<String>
         | FileKind::Template
         | FileKind::Bans
         | FileKind::UnderAttack
-        | FileKind::Certificate => None,
+        | FileKind::Certificate
+        | FileKind::Agents => None,
     }
 }
 
@@ -983,6 +988,21 @@ impl Panel {
                 Ok(update) => reply(self.update_threat_settings(update).await),
                 Err(refused) => reply(Err::<(), _>(refused)),
             },
+            (&Method::GET, ["agents"]) => reply(Ok(self.agents_view())),
+            (&Method::PUT, ["agents", "sources"]) => match json_body(req).await {
+                Ok(settings) => reply(self.save_agent_sources(settings).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::POST, ["agents", "test"]) => match json_body(req).await {
+                Ok(test) => reply(self.test_agent(&test)),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::PUT, ["agents", category, file]) => {
+                reply(self.upload_agent_set(category, file, req).await)
+            }
+            (&Method::DELETE, ["agents", category, file]) => {
+                reply(self.delete_agent_set(category, file).await)
+            }
             (&Method::GET, ["ipsets"]) => reply(Ok(self.ip_sets())),
             (&Method::PUT, ["ipsets", category, file]) => {
                 reply(self.upload_ip_set(category, file, req).await)
@@ -1824,7 +1844,8 @@ impl Panel {
                     | FileKind::Template
                     | FileKind::Bans
                     | FileKind::UnderAttack
-                    | FileKind::Certificate => (None, None),
+                    | FileKind::Certificate
+                    | FileKind::Agents => (None, None),
                 };
                 let file = set
                     .path
@@ -1903,12 +1924,33 @@ impl Panel {
         req: Request<Incoming>,
     ) -> Result<Vec<IpSetView>, Refusal> {
         let kind = parse_ipset_kind(category)?;
+        // A list in another format is rewritten as `.cidr`, so that every node reads one grammar.
+        let format = query_param(req.uri(), "format")
+            .filter(|format| !format.is_empty() && format != "auto")
+            .or_else(|| {
+                file.rsplit_once('.')
+                    .map(|(_, extension)| extension.to_ascii_lowercase())
+                    .filter(|extension| {
+                        matches!(extension.as_str(), "txt" | "csv" | "tsv" | "json" | "list")
+                    })
+            });
+        if let Some(format) = &format
+            && !matches!(
+                format.as_str(),
+                "cidr" | "txt" | "csv" | "tsv" | "json" | "list"
+            )
+        {
+            return Err(Refusal::unprocessable("format is cidr, txt, csv or json"));
+        }
+        let normalize_as = format.filter(|format| format != "cidr");
         let renamed;
-        let file = match file.rsplit_once('.') {
-            Some((stem, extension))
-                if kind == FileKind::Geoip && extension.eq_ignore_ascii_case("txt") =>
-            {
+        let file = match (file.rsplit_once('.'), &normalize_as) {
+            (Some((stem, _)), Some(_)) => {
                 renamed = format!("{stem}.cidr");
+                renamed.as_str()
+            }
+            (None, Some(_)) => {
+                renamed = format!("{file}.cidr");
                 renamed.as_str()
             }
             _ => file,
@@ -1932,7 +1974,29 @@ impl Panel {
         }
 
         let wants_xdp = query_param(req.uri(), "xdp").as_deref() == Some("true");
-        let bytes = read_body(req.into_body(), kind.max_bytes()).await?;
+        let mut bytes = read_body(req.into_body(), kind.max_bytes()).await?;
+        if let Some(format) = normalize_as {
+            let json = format == "json";
+            let normalized = tokio::task::spawn_blocking(move || {
+                crate::feeds::normalize_ip_upload(&bytes, json)
+            })
+            .await
+            .map_err(Refusal::internal)?;
+            if normalized.entries == 0 {
+                return Err(Refusal::unprocessable(match normalized.first_invalid {
+                    Some(sample) => format!(
+                        "no address or network in the list; {} lines did not parse, the first being {sample:?}",
+                        normalized.invalid_lines
+                    ),
+                    None => "no address or network in the list".to_string(),
+                }));
+            }
+            let header = format!(
+                "# Uploaded as {format}: {} entries, {} unreadable lines, {} too broad.\n",
+                normalized.entries, normalized.invalid_lines, normalized.too_broad
+            );
+            bytes = bytes::Bytes::from(header + &normalized.text);
+        }
         let name = file.to_owned();
         self.on_files(move |files| files.write(kind, &name, &bytes))
             .await?;

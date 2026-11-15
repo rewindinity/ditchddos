@@ -142,6 +142,12 @@ fn prepare_layout() -> (TempDir, DirectoryLayout) {
         "127.0.6.0/23\n",
     );
     write(layout.ipsets_asn_dir(), "AS64502.cidr", "127.0.1.0/25\n");
+    fs::create_dir_all(layout.agents_dir().join("partners")).expect("agents dir");
+    write(
+        &layout.agents_dir().join("partners"),
+        "acme.txt",
+        "# partner crawlers\n*AcmePartnerBot*\n",
+    );
     (tmp, layout)
 }
 
@@ -394,6 +400,46 @@ async fn a_domain_can_limit_itself_to_the_malicious_sets_it_names() {
     let edge = Edge::start(vec![other]).await;
 
     edge.get(MALICIOUS_IP, "/").await.assert_allowed();
+}
+
+#[tokio::test]
+async fn a_custom_user_agent_category_works_in_both_waf_modes() {
+    let backend = Backend::spawn().await;
+    let agent = Some("Mozilla/5.0 (compatible; AcmePartnerBot/3.1)");
+    let mut basic = domain(&backend);
+    basic
+        .waf
+        .anti_bot
+        .agent_rules
+        .insert("partners".to_string(), WafAction::Drop.into());
+    let edge = Edge::start(vec![basic]).await;
+    edge.send(OTHER_IP, HOST_NAME, "/", agent)
+        .await
+        .assert_rejected();
+    edge.send(OTHER_IP, HOST_NAME, "/", Some("AcmeOtherBot/1"))
+        .await
+        .assert_allowed();
+
+    let mut advanced = domain(&backend);
+    advanced.waf = serde_json::from_value(serde_json::json!({
+        "mode": "advanced",
+        "expression_rules": [{
+            "name": "partners only on /partner",
+            "when": { "type": "all", "of": [
+                { "type": "match", "field": "agent_set", "op": "eq", "value": "partners" },
+                { "type": "match", "field": "uri_path", "op": "ne", "value": "/partner" }
+            ] },
+            "then": "block"
+        }]
+    }))
+    .expect("waf");
+    let edge = Edge::start(vec![advanced]).await;
+    edge.send(OTHER_IP, HOST_NAME, "/", agent)
+        .await
+        .assert_rejected();
+    edge.send(OTHER_IP, HOST_NAME, "/partner", agent)
+        .await
+        .assert_allowed();
 }
 
 #[tokio::test]

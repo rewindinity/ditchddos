@@ -1,110 +1,16 @@
 use super::WafConfigError;
 use super::{WafDecision, WafRequest, WafRule, WafVerdict};
+use crate::agents::{
+    AI_CRAWLER, AgentMatch, AgentSnapshot, MALICIOUS, OTHER_BOT, SEARCH_CRAWLER, SEO, TOOL,
+};
 use crate::config::{DomainConfig, UserAgentMatch};
 use crate::tls::Ja4Fingerprint;
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder};
 use http::header::USER_AGENT;
-use regex::bytes::{Regex, RegexBuilder, RegexSet, RegexSetBuilder};
+use regex::bytes::{Regex, RegexBuilder};
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::LazyLock;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BotCategory {
-    Crawler,
-    Scanner,
-    Seo,
-    AiScraper,
-    CliTool,
-}
-
-const BOT_PATTERNS: &[(BotCategory, &[&str])] = &[
-    (
-        BotCategory::Crawler,
-        &[
-            "googlebot",
-            "bingbot",
-            "duckduckbot",
-            "baiduspider",
-            "yandexbot",
-            "applebot",
-            "slurp",
-            "facebookexternalhit",
-            "twitterbot",
-            "linkedinbot",
-            r"crawler\b",
-            r"spider\b",
-        ],
-    ),
-    (
-        BotCategory::Scanner,
-        &[
-            "sqlmap",
-            "nuclei",
-            "nikto",
-            "nmap",
-            "masscan",
-            "zgrab",
-            "wpscan",
-            "gobuster",
-            "dirbuster",
-            "feroxbuster",
-            "ffuf",
-            "acunetix",
-            "nessus",
-            "openvas",
-            "whatweb",
-        ],
-    ),
-    (
-        BotCategory::Seo,
-        &[
-            "ahrefsbot",
-            "semrushbot",
-            "mj12bot",
-            "dotbot",
-            "blexbot",
-            "dataforseobot",
-        ],
-    ),
-    (
-        BotCategory::AiScraper,
-        &[
-            "gptbot",
-            "chatgpt-user",
-            "oai-searchbot",
-            "claudebot",
-            "claude-web",
-            "anthropic-ai",
-            "perplexitybot",
-            "perplexity-user",
-            "bytespider",
-            "ccbot",
-            "amazonbot",
-            "meta-externalagent",
-            "cohere-ai",
-        ],
-    ),
-    (
-        BotCategory::CliTool,
-        &[
-            r"\bcurl/",
-            r"\bwget/",
-            "python-requests",
-            "python-urllib",
-            "python-httpx",
-            "aiohttp",
-            "go-http-client",
-            "libwww-perl",
-            "okhttp",
-            r"\baxios/",
-            "node-fetch",
-            "apache-httpclient",
-            r"\bjava/",
-            "httpie",
-            "scrapy",
-        ],
-    ),
-];
 
 /// JA4 sections `{b}_{c}`, from the FoxIO JA4+ mapping table and from measuring default clients.
 /// Section `a` is not compared, because a tool changes it with one flag: `curl --http1.1` differs
@@ -194,6 +100,8 @@ impl CustomAgents {
 
 pub(super) struct AntiBotPolicy {
     custom: CustomAgents,
+    /// Categories without a field of their own, by name, with their rule id.
+    agent_rules: Vec<(String, WafVerdict, String)>,
     unverified_crawler: WafVerdict,
     crawlers: WafVerdict,
     scanners: WafVerdict,
@@ -246,6 +154,17 @@ impl AntiBotPolicy {
         }
         Self {
             custom: CustomAgents::new(custom, needles),
+            agent_rules: bots
+                .agent_rules
+                .iter()
+                .map(|(category, rule)| {
+                    (
+                        category.clone(),
+                        verdict(*rule),
+                        format!("agents:{category}"),
+                    )
+                })
+                .collect(),
             unverified_crawler: verdict(bots.unverified_crawler_action),
             crawlers: verdict(bots.crawlers_action),
             scanners: verdict(bots.scanners_action),
@@ -263,14 +182,28 @@ impl AntiBotPolicy {
         }
     }
 
-    const fn category(&self, category: BotCategory) -> (WafVerdict, &'static str) {
-        match category {
-            BotCategory::Crawler => (self.crawlers, "bot:crawler"),
-            BotCategory::Scanner => (self.scanners, "bot:scanner"),
-            BotCategory::Seo => (self.seo, "bot:seo"),
-            BotCategory::AiScraper => (self.ai_scrapers, "bot:ai-scraper"),
-            BotCategory::CliTool => (self.cli_tools, "bot:cli-tool"),
-        }
+    /// The verdict and rule id of every category the agent falls into.
+    fn verdicts<'p>(
+        &'p self,
+        sets: &'p AgentSnapshot,
+        found: AgentMatch,
+    ) -> impl Iterator<Item = (WafVerdict, Cow<'static, str>)> + 'p {
+        let fixed = [
+            (SEARCH_CRAWLER, self.crawlers, "bot:crawler"),
+            (MALICIOUS, self.scanners, "bot:scanner"),
+            (SEO, self.seo, "bot:seo"),
+            (AI_CRAWLER, self.ai_scrapers, "bot:ai-scraper"),
+            (TOOL, self.cli_tools, "bot:cli-tool"),
+        ]
+        .into_iter()
+        .filter(move |(bit, _, _)| found.has(*bit))
+        .map(|(_, verdict, id)| (verdict, Cow::Borrowed(id)));
+        let named = self
+            .agent_rules
+            .iter()
+            .filter(move |(category, _, _)| sets.has(found, category))
+            .map(|(_, verdict, id)| (*verdict, Cow::Owned(id.clone())));
+        fixed.chain(named)
     }
 
     pub(super) fn is_tool_fingerprint(&self, fingerprint: &Ja4Fingerprint) -> bool {
@@ -280,50 +213,29 @@ impl AntiBotPolicy {
     }
 }
 
-struct Classifier {
-    agents: RegexSet,
-    categories: Vec<BotCategory>,
-    browser_claim: Regex,
-}
-
-static CLASSIFIER: LazyLock<Classifier> = LazyLock::new(|| {
-    let (categories, patterns): (Vec<_>, Vec<_>) = BOT_PATTERNS
-        .iter()
-        .flat_map(|(category, patterns)| patterns.iter().map(|pattern| (*category, *pattern)))
-        .unzip();
-    Classifier {
-        agents: RegexSetBuilder::new(patterns)
-            .case_insensitive(true)
-            .build()
-            .expect("built-in bot patterns are valid"),
-        categories,
-        browser_claim: Regex::new(r"^Mozilla/5\.0 .*\b(?:Chrome|Firefox|Safari)/")
-            .expect("built-in browser pattern is valid"),
-    }
+static BROWSER_CLAIM: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^Mozilla/5\.0 .*\b(?:Chrome|Firefox|Safari)/")
+        .expect("built-in browser pattern is valid")
 });
 
-/// The names under `config::SOURCES` that a User-Agent claims, from the same patterns the bot
-/// filter uses.
-pub(super) fn claimed_sources(agent: &[u8]) -> Vec<&'static str> {
-    let classifier = &*CLASSIFIER;
-    let mut found: Vec<&'static str> = classifier
-        .agents
-        .matches(agent)
-        .into_iter()
-        .map(|index| match classifier.categories[index] {
-            BotCategory::Crawler => "search_crawler",
-            BotCategory::Scanner => "scanner",
-            BotCategory::Seo => "seo_bot",
-            BotCategory::AiScraper => "ai_scraper",
-            BotCategory::CliTool => "cli_tool",
-        })
-        .collect();
-    found.sort_unstable();
-    found.dedup();
-    if !found.is_empty() {
-        found.push("known_bot");
+/// The names under `config::SOURCES` that the agent's categories stand for.
+pub(super) fn claimed_sources(found: AgentMatch) -> Vec<&'static str> {
+    let mut claimed: Vec<&'static str> = [
+        (SEARCH_CRAWLER, "search_crawler"),
+        (MALICIOUS, "scanner"),
+        (SEO, "seo_bot"),
+        (AI_CRAWLER, "ai_scraper"),
+        (TOOL, "cli_tool"),
+        (OTHER_BOT, "other_bot"),
+    ]
+    .into_iter()
+    .filter(|(bit, _)| found.has(*bit))
+    .map(|(_, name)| name)
+    .collect();
+    if !claimed.is_empty() {
+        claimed.push("known_bot");
     }
-    found
+    claimed
 }
 
 #[derive(Default)]
@@ -359,12 +271,9 @@ impl WafRule for AntiBotFilter {
             return Some(WafDecision::new(rule.rule_id.clone(), rule.verdict));
         }
 
-        let classifier = &*CLASSIFIER;
-        let matched = classifier.agents.matches(agent);
-        let claims_crawler = matched
-            .iter()
-            .any(|index| classifier.categories[index] == BotCategory::Crawler);
-        if claims_crawler
+        let sets = request.agent_sets();
+        let found = request.agent_match();
+        if found.has(SEARCH_CRAWLER)
             && policy.unverified_crawler.stops_pipeline()
             && let Some(sets) = request.ip_sets
             && sets.bots_known()
@@ -377,9 +286,8 @@ impl WafRule for AntiBotFilter {
             ));
         }
 
-        let strictest = matched
-            .iter()
-            .map(|index| policy.category(classifier.categories[index]))
+        let strictest = policy
+            .verdicts(sets, found)
             .map(|(verdict, rule_id)| (request.settle(verdict), rule_id))
             .max_by_key(|(verdict, _)| verdict.severity());
         if let Some((verdict, rule_id)) = strictest
@@ -393,7 +301,7 @@ impl WafRule for AntiBotFilter {
         if !policy.is_tool_fingerprint(fingerprint) {
             return None;
         }
-        if classifier.browser_claim.is_match(agent) {
+        if BROWSER_CLAIM.is_match(agent) {
             return policy
                 .ja4_mismatch
                 .stops_pipeline()
@@ -504,6 +412,7 @@ mod tests {
             policy: Some(policy),
             path: RequestPath::parse(req.uri()),
             clearance: crate::challenge::ClearanceCheck::default(),
+            agent: crate::waf::AgentCategories::default(),
         })
     }
 
@@ -639,11 +548,59 @@ mod tests {
         let (policy, _) = DomainPolicy::compile(&config.domains[0], &config);
         let agent = b"curl/8.5 \xff\xfe";
 
-        let matched: Vec<_> = CLASSIFIER.agents.matches(agent).iter().collect();
+        let sets = AgentSnapshot::builtin_ref();
 
-        assert_eq!(matched.len(), 1);
-        let (_, rule_id) = policy.anti_bot.category(CLASSIFIER.categories[matched[0]]);
-        assert_eq!(rule_id, "bot:cli-tool");
+        let ids: Vec<_> = policy
+            .anti_bot
+            .verdicts(sets, sets.classify(agent))
+            .map(|(_, id)| id)
+            .collect();
+        assert_eq!(ids, vec!["bot:cli-tool"]);
+    }
+
+    #[test]
+    fn categories_without_a_field_take_their_action_from_agent_rules() {
+        let mut config = distinct_verdicts_config();
+        let bots = &mut config.domains[0].waf.anti_bot;
+        bots.agent_rules
+            .insert("uptime_monitor".into(), WafAction::Challenge.into());
+        bots.agent_rules
+            .insert("other_bot".into(), WafAction::Drop.into());
+        let monitor = "Mozilla/5.0 (compatible; UptimeRobot/2.0; http://www.uptimerobot.com/)";
+        let decision = classify(config.clone(), Some(monitor), None).expect("monitor");
+        assert_eq!(decision.rule_id, "agents:uptime_monitor");
+        assert!(matches!(decision.verdict, WafVerdict::Challenge(_)));
+
+        let decision = classify(config, Some("Aether/1.0"), None).expect("other bot");
+        assert_eq!(decision.rule_id, "agents:other_bot");
+        assert!(matches!(decision.verdict, WafVerdict::Drop { .. }));
+        assert_eq!(
+            classify(distinct_verdicts_config(), Some(monitor), None),
+            None,
+            "without an entry the category passes"
+        );
+    }
+
+    #[test]
+    fn the_wider_built_in_lists_catch_more_tools_and_ai_crawlers() {
+        for (agent, rule) in [
+            ("axios/1.7.7", "bot:cli-tool"),
+            (
+                "node-fetch/1.0 (+https://github.com/bitinn/node-fetch)",
+                "bot:cli-tool",
+            ),
+            (
+                "Mozilla/5.0 (compatible; Bytespider; spider-feedback@bytedance.com)",
+                "bot:ai-scraper",
+            ),
+            (
+                "Mozilla/5.0 (compatible; SemrushBot/7~bl; +http://www.semrush.com/bot.html)",
+                "bot:seo",
+            ),
+        ] {
+            let decision = by_agent(agent).expect(agent);
+            assert_eq!(decision.rule_id, rule, "{agent}");
+        }
     }
 
     #[test]

@@ -92,7 +92,7 @@ const RESTART_NAMES = {
   "listeners.http_bind": t("the HTTP listener address"),
   "listeners.https_bind": t("the HTTPS listener address"),
   "listeners.panel_bind": t("the panel address"),
-  "ipv6.prefer": t("preferring IPv6 on the listeners"),
+  "ipv6.prefer": t("preferring IPv6 on the panel and cluster listeners"),
   "panel.tls": t("switching the panel between plaintext and TLS"),
   "cluster.api_bind": t("the cluster API address"),
   "cluster.tls": t("cluster TLS"),
@@ -283,7 +283,7 @@ function ipv6Section(settings, reload) {
         t("0 turns the wider count off.")),
     ),
     toggle(draft.prefer, (value) => { draft.prefer = value; }, t("Prefer IPv6 on this node"),
-      t("Listeners on 0.0.0.0 also take IPv6 on one dual-stack socket (after a restart), and backends, feeds and notifications are dialled over IPv6 first, falling back to IPv4 within a quarter second. Listeners on [::] always take both.")),
+      t("The panel, metrics and cluster listeners on 0.0.0.0 also take IPv6 (after a restart), and backends, feeds and notifications are dialled over IPv6 first, falling back to IPv4 within a quarter second. The public HTTP, HTTPS and QUIC listeners always take both.")),
     saveButton(t("Save IPv6 settings"), async () => {
       await api.updateNodeSection("ipv6", draft);
       toast(t("IPv6 settings saved"));

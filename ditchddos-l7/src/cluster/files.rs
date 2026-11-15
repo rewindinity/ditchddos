@@ -18,6 +18,7 @@ pub(crate) const GZIP_ABOVE_BYTES: usize = 64 * 1024;
 const MAX_BANS_BYTES: usize = 64 * 1024 * 1024;
 const MAX_UNDER_ATTACK_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CERT_BYTES: usize = 256 * 1024;
+const MAX_AGENTS_BYTES: usize = 16 * 1024 * 1024;
 const MAX_NAME_COMPONENT_BYTES: usize = 128;
 const MAX_TEMPLATE_DEPTH: usize = 4;
 
@@ -38,10 +39,12 @@ pub enum FileKind {
     UnderAttack,
     /// Custom certificates and keys in `certs/custom/`, for domains with `sync_to_workers`.
     Certificate,
+    /// User-Agent sets, `<category>/<name>.txt` under `agents/`.
+    Agents,
 }
 
 impl FileKind {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Geoip,
         Self::Malicious,
         Self::Uptime,
@@ -52,6 +55,7 @@ impl FileKind {
         Self::Bans,
         Self::UnderAttack,
         Self::Certificate,
+        Self::Agents,
     ];
 
     #[must_use]
@@ -67,6 +71,7 @@ impl FileKind {
             Self::Bans => "bans",
             Self::UnderAttack => "under_attack",
             Self::Certificate => "certificate",
+            Self::Agents => "agents",
         }
     }
 
@@ -84,6 +89,7 @@ impl FileKind {
             Self::Bans => MAX_BANS_BYTES,
             Self::UnderAttack => MAX_UNDER_ATTACK_BYTES,
             Self::Certificate => MAX_CERT_BYTES,
+            Self::Agents => MAX_AGENTS_BYTES,
         }
     }
 
@@ -98,6 +104,7 @@ impl FileKind {
             Self::Template => layout.templates_errors_dir(),
             Self::Bans | Self::UnderAttack => layout.state_dir(),
             Self::Certificate => layout.certs_custom_dir(),
+            Self::Agents => layout.agents_dir(),
         }
     }
 
@@ -133,6 +140,15 @@ impl FileKind {
                 1,
                 has_suffix("pem") || has_suffix("key") || has_suffix("crt"),
             ),
+            Self::Agents => {
+                let mut parts = name.split('/');
+                let category = parts.next().unwrap_or_default();
+                if name.split('/').count() != 2 || crate::agents::check_category(category).is_err()
+                {
+                    return false;
+                }
+                (2, has_suffix(crate::agents::SET_SUFFIX))
+            }
         };
         suffix_matches && name.split('/').count() <= depth && name.split('/').all(component_is_safe)
     }
@@ -145,6 +161,9 @@ impl FileKind {
             Self::Bans => parse_ban_list(bytes).is_ok(),
             Self::UnderAttack => crate::under_attack::parse_entries(bytes).is_ok(),
             Self::Certificate => bytes.windows(11).any(|window| window == b"-----BEGIN "),
+            Self::Agents => String::from_utf8_lossy(bytes)
+                .lines()
+                .any(|line| matches!(crate::agents::Pattern::parse(line), Ok(Some(_)))),
             Self::Geoip
             | Self::Malicious
             | Self::Uptime
@@ -309,7 +328,12 @@ fn collect_names(
         let name = format!("{prefix}{file_name}");
 
         if entry.file_type().map_err(read_error)?.is_dir() {
-            if kind == FileKind::Template && depth + 1 < MAX_TEMPLATE_DEPTH {
+            let max_depth = match kind {
+                FileKind::Template => MAX_TEMPLATE_DEPTH,
+                FileKind::Agents => 2,
+                _ => 1,
+            };
+            if depth + 1 < max_depth {
                 collect_names(
                     &dir.join(&file_name),
                     &format!("{name}/"),

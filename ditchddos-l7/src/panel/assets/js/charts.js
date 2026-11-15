@@ -137,7 +137,7 @@ export function drawFlow(container, branches, total) {
           return el(
             "div",
             el("dt", swatch, branch.name),
-            el("dd", `${count(branch.value)}, ${percent(branch.value, total)}`),
+            el("dd", `${count(branch.value)} (${percent(branch.value, total)})`),
           );
         }),
       ),
@@ -360,7 +360,11 @@ export function bars(entries, { label = (entry) => entry.key, mono = false } = {
         "li",
         { title: t("{label}: {requests} requests, {stopped} stopped", { label: label(entry), requests: count(entry.count), stopped: count(entry.stopped) }) },
         el(mono ? "span.bar-label.mono" : "span.bar-label", label(entry)),
-        el("span.bar-value", t("{requests}, {share} stopped", { requests: count(entry.count), share: percent(entry.stopped, entry.count) })),
+        el(
+          "span.bar-value",
+          el("span.bar-count", count(entry.count)),
+          entry.stopped > 0 && el("span.bar-share", t("{share} stopped", { share: percent(entry.stopped, entry.count) })),
+        ),
         el("span.bar-track", { "aria-hidden": "true" }, entry.stopped > 0 && stoppedBar, passed > 0 && passedBar),
       );
     }),

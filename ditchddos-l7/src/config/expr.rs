@@ -41,6 +41,8 @@ pub enum ExprField {
     Country,
     /// Where the client comes from or what it claims to be: see [`SOURCES`].
     Source,
+    /// A User-Agent category, built-in or custom, by name.
+    AgentSet,
     UserAgent,
     UriPath,
     /// `suspect_path`, `lfi`, `sqli`, `xss` or `any`.
@@ -60,7 +62,7 @@ pub enum ExprOp {
     Matches,
 }
 
-pub const SOURCES: [&str; 9] = [
+pub const SOURCES: [&str; 10] = [
     "bad_network",
     "uptime_monitor",
     "verified_bot",
@@ -70,6 +72,7 @@ pub const SOURCES: [&str; 9] = [
     "ai_scraper",
     "scanner",
     "cli_tool",
+    "other_bot",
 ];
 pub const SUSPECTS: [&str; 5] = ["any", "suspect_path", "lfi", "sqli", "xss"];
 

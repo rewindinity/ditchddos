@@ -1,9 +1,25 @@
 # ditchddos-l7
 
-The L7 half of DitchDDoS: a WAF and reverse proxy for HTTP/1.1, HTTP/2 and HTTP/3, challenge pages,
+The L7 part of DitchDDoS: a WAF and reverse proxy for HTTP/1.1, HTTP/2 and HTTP/3, challenge pages,
 static hosting with a cache, ACME certificates, and the management panel with its cluster API. On a
 host running the XDP filter from `ditchddos-l3`, it opens the pinned maps, writes its bans there and
 drives the presets, so a client it bans is dropped at L3 from then on.
+
+This is the detailed reference. For an overview of the project and a quick start, see the
+[top-level README](../README.md); for the packet filter, see [`ditchddos-l3`](../ditchddos-l3/README.md).
+
+**Contents:** [Build](#build) · [Install](#install) · [Operating modes](#operating-modes) ·
+[Setup](#setup) · [Command line](#command-line) · [Example configurations](#example-configurations) ·
+[Configuration reference](#configuration-reference) · [Monitoring with Prometheus](#monitoring-with-prometheus) ·
+[Upgrade notes](#upgrade-notes) · [Load test baseline](#load-test-baseline)
+
+Configuration reference subsections: [Staying reachable](#staying-reachable) · [Feeds](#feeds) ·
+[Under Attack mode](#under-attack-mode) · [Cache rules](#cache-rules) ·
+[File inclusion (LFI)](#file-inclusion-lfi) ·
+[SQL injection, XSS and User-Agent rules](#sql-injection-xss-and-user-agent-rules) ·
+[Panel API tokens, restore points and appearance](#panel-api-tokens-restore-points-and-appearance) ·
+[Languages](#languages) · [SYN proxy and QUIC validation](#syn-proxy-and-quic-validation) ·
+[The base directory](#the-base-directory)
 
 ## Build
 
@@ -55,6 +71,11 @@ sudo cat /etc/ditchddos/setup-token                             # and the token 
 
 `make` builds as the invoking user, and `sudo make install` only copies, unless the binary is missing.
 `DESTDIR=` stages an installation and skips the account, ownership and `daemon-reload` steps.
+`NOBUILD=1` never runs cargo: it installs `BIN` (default `target/<profile>/ditchddos`) as it is,
+after `ldd` has confirmed that it runs on this host, which is how prebuilt packages install
+(`make package` at the repository root; see
+[Installing prebuilt binaries](../README.md#installing-prebuilt-binaries-on-a-server)).
+`TARGET_DIR` moves cargo's output directory.
 `make audit` checks the locked dependencies against the RustSec advisories with `cargo audit` and
 `cargo deny` (`deny.toml`), which have to be installed first.
 
@@ -87,24 +108,24 @@ so the files they create stay readable by the service. Files named on their comm
 
 ## Operating modes
 
-| Mode           | Runs                                                   | Typical host                  |
-| -------------- | ------------------------------------------------------ | ----------------------------- |
-| `--all`        | WAF and proxy, XDP integration, panel                  | a single node                 |
-| `--waf-only`   | WAF and proxy, XDP integration, cluster API on `9443`  | a worker managed by a panel   |
-| `--panel-only` | panel, cluster manager pushing to workers; never XDP   | a control node                |
+| Mode           | Runs                                                  | Typical host                |
+| -------------- | ----------------------------------------------------- | --------------------------- |
+| `--all`        | WAF and proxy, XDP integration, panel                 | a single node               |
+| `--waf-only`   | WAF and proxy, XDP integration, cluster API on `9443` | a worker managed by a panel |
+| `--panel-only` | panel, cluster manager pushing to workers; never XDP  | a control node              |
 
 `--no-xdp` runs the WAF without the pinned maps, for a host without the L3 filter or one behind a load
 balancer, where XDP would only see the balancer. Bans are then enforced by L7 itself. A flag on the
 command line wins; otherwise `role` in `config.json` decides (`{ "mode": "waf-only", "xdp": true }`),
 and without either the node runs `--all` with XDP.
 
-| Port         | Protocol | What                                                             |
-| ------------ | -------- | ---------------------------------------------------------------- |
-| 80           | TCP      | HTTP, ACME HTTP-01                                               |
-| 443          | TCP, UDP | HTTPS, HTTP/3                                                    |
-| 8998         | TCP      | panel (and the setup until it has finished)                      |
-| 9443         | TCP      | cluster API on workers; loopback unless `cluster.tls` is set     |
-| 9100         | TCP      | Prometheus metrics; loopback unless `metrics.tls` is set         |
+| Port | Protocol | What                                                         |
+| ---- | -------- | ------------------------------------------------------------ |
+| 80   | TCP      | HTTP, ACME HTTP-01                                           |
+| 443  | TCP, UDP | HTTPS, HTTP/3                                                |
+| 8998 | TCP      | panel (and the setup until it has finished)                  |
+| 9443 | TCP      | cluster API on workers; loopback unless `cluster.tls` is set |
+| 9100 | TCP      | Prometheus metrics; loopback unless `metrics.tls` is set     |
 
 ## Setup
 
@@ -137,6 +158,27 @@ account; a running node applies them on reload.
 During setup, a WAF node with XDP that finds no attached filter names the unit to enable, such as
 `systemctl enable --now ditchddos-xdp@ens3` for the interface of the default route.
 
+## Command line
+
+```
+ditchddos [--all | --waf-only | --panel-only] [--no-xdp] [--base-dir /etc/ditchddos] [COMMAND]
+```
+
+Without a command the binary runs the node. `--base-dir` (or `DITCHDDOS_BASE_DIR`, default
+`/etc/ditchddos`) is where
+`config.json`, the sets, certificates and state live. The commands below that talk to a running
+node do so through the control socket in `state/`, so they must use the same base directory.
+
+| Command                                                  | What it does                                                                                                      |
+| -------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `check-config`                                           | Runs every check the node would run for its role and exits non-zero on the first error. Writes nothing.           |
+| `setup [--non-interactive …]`                            | Runs the setup in the console, or from flags, and writes `config.json`. `ditchddos setup --help` lists the flags. |
+| `admin reset-password [--password-file F \| --generate]` | Sets a new panel password and revokes API tokens and sessions.                                                    |
+| `admin disable-totp`                                     | Turns two-factor sign-in off: TOTP secret, recovery codes and passkeys.                                           |
+| `under-attack on\|off\|auto\|status [domain] [--for 1h]` | Switches Under Attack mode on the running node, for one domain or all.                                            |
+| `feeds update [name\|countries\|asns]`                   | Runs one feed, the RIPEstat jobs, or everything, and waits for the result.                                        |
+| `cert renew <domain>`                                    | Orders a new ACME certificate now and waits for the result.                                                       |
+
 ## Example configurations
 
 In `examples/configs/`, each passing `check-config` for its role (`tests/example_configs.rs`):
@@ -163,29 +205,29 @@ Everything lives in `/etc/ditchddos/config.json` (`0600`, owned by the service a
 has a default, so a file needs only what differs; the panel edits all of it. A node that has
 `database_config_url` keeps its configuration in PostgreSQL's `ditch_configs` and follows changes.
 
-| Section            | What it holds                                                                                                              |
-| ------------------ | -------------------------------------------------------------------------------------------------------------------------- |
-| `setup_completed`  | `false` runs the setup at the next start. Hand-written files leave it out.                                                 |
-| `role`             | `mode` (`all`, `waf-only`, `panel-only`) and `xdp`, used when no mode flag is given.                                       |
-| `node_id`          | Unique per node: telemetry rows and `ditch_configs` rows are keyed by it.                                                  |
-| `server_secret_key`| Signs clearance cookies and challenge tokens. Generated when missing or weak; shared across a cluster.                      |
-| `listeners`        | Bind addresses, ACME contact, connection limits, HTTP/1.1, HTTP/2 and QUIC limits, trusted proxies and PROXY protocol.     |
-| `ipv6`             | `client_prefix` (64), the IPv6 prefix counted and banned as one client, `network_prefix` (48) and `network_factor` (16) for the wider count, and the node's `prefer` switch, below. |
-| `panel`            | Admin username, password hash, TOTP, session lifetime, `host`, `tls`, `allowed_networks`, `appearance`, `api_tokens` and `backups`, below. |
-| `cluster`          | `api_key`, `worker_nodes` (panel), `api_bind` (worker), `tls` with `cert_path`, `key_path`, `ca_path` for mTLS.            |
-| `acme`             | `auto_renew` (on) and `renew_before_days` (7), which a domain may override.                                                |
-| `xdp`              | `bpf_pin_dir`, `preset_*` switches, `.cidr` sets to mirror into the tries, `trusted_networks`, `limits` and the node's `node_limits`. |
-| `telemetry`        | `mode` (`off`, `overall`, `full`), `postgres_url`, retention. While a domain is under attack, `full` logs a sample of the refused requests; the counters stay exact. |
-| `metrics`          | `enabled` (on), `bind` (`127.0.0.1:9100`), `bearer_token`, `tls`.                                                          |
-| `logging`          | `format`: `text` or `json`.                                                                                                |
-| `notifications`    | `discord`, `ntfy` and `email` channels and their `language` (kept on the panel node), and the attack detection thresholds every WAF node uses. |
-| `feeds`            | Lists that update themselves into `ipsets/`, and the country sets, below.                                                  |
-| `under_attack`     | How Under Attack mode challenges and tightens, and when it turns on by itself, below.                                     |
-| `cache`            | This node's `disk` tier for large cached objects, below. Never pushed by a panel.                                         |
-| `ja4_tool_fingerprints` | JA4 fingerprints of tools, added to the built-in list for every domain.                                               |
-| `page_language`    | Of challenge and error pages: `auto` (default) follows the visitor's `Accept-Language`, or a language code, below.         |
-| `global_cache_max_bytes` | Memory for the response cache across domains (1 GiB), held to a quarter of the RAM or of the service's cgroup limit. |
-| `domains`          | One entry per protected domain or `*.wildcard`, below.                                                                     |
+| Section                  | What it holds                                                                                                                                                                       |
+| ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `setup_completed`        | `false` runs the setup at the next start. Hand-written files leave it out.                                                                                                          |
+| `role`                   | `mode` (`all`, `waf-only`, `panel-only`) and `xdp`, used when no mode flag is given.                                                                                                |
+| `node_id`                | Unique per node: telemetry rows and `ditch_configs` rows are keyed by it.                                                                                                           |
+| `server_secret_key`      | Signs clearance cookies and challenge tokens. Generated when missing or weak; shared across a cluster.                                                                              |
+| `listeners`              | Bind addresses, ACME contact, connection limits, HTTP/1.1, HTTP/2 and QUIC limits, trusted proxies and PROXY protocol.                                                              |
+| `ipv6`                   | `client_prefix` (64), the IPv6 prefix counted and banned as one client, `network_prefix` (48) and `network_factor` (16) for the wider count, and the node's `prefer` switch, below. |
+| `panel`                  | Admin username, password hash, TOTP, session lifetime, `host`, `tls`, `allowed_networks`, `appearance`, `api_tokens` and `backups`, below.                                          |
+| `cluster`                | `api_key`, `worker_nodes` (panel), `api_bind` (worker), `tls` with `cert_path`, `key_path`, `ca_path` for mTLS.                                                                     |
+| `acme`                   | `auto_renew` (on) and `renew_before_days` (7), which a domain may override.                                                                                                         |
+| `xdp`                    | `bpf_pin_dir`, `preset_*` switches, `.cidr` sets to mirror into the tries, `trusted_networks`, `limits` and the node's `node_limits`.                                               |
+| `telemetry`              | `mode` (`off`, `overall`, `full`), `postgres_url`, retention. While a domain is under attack, `full` logs a sample of the refused requests; the counters stay exact.                |
+| `metrics`                | `enabled` (on), `bind` (`127.0.0.1:9100`), `bearer_token`, `tls`; see [Monitoring with Prometheus](#monitoring-with-prometheus).                                                    |
+| `logging`                | `format`: `text` or `json`.                                                                                                                                                         |
+| `notifications`          | `discord`, `ntfy` and `email` channels and their `language` (kept on the panel node), and the attack detection thresholds every WAF node uses.                                      |
+| `feeds`                  | Lists that update themselves into `ipsets/`, and the country sets, below.                                                                                                           |
+| `under_attack`           | How Under Attack mode challenges and tightens, and when it turns on by itself, below.                                                                                               |
+| `cache`                  | This node's `disk` tier for large cached objects, below. Never pushed by a panel.                                                                                                   |
+| `ja4_tool_fingerprints`  | JA4 fingerprints of tools, added to the built-in list for every domain.                                                                                                             |
+| `page_language`          | Of challenge and error pages: `auto` (default) follows the visitor's `Accept-Language`, or a language code, below.                                                                  |
+| `global_cache_max_bytes` | Memory for the response cache across domains (1 GiB), held to a quarter of the RAM or of the service's cgroup limit.                                                                |
+| `domains`                | One entry per protected domain or `*.wildcard`, below.                                                                                                                              |
 
 `listeners` defaults: `http_bind` `0.0.0.0:80`, `https_bind` `0.0.0.0:443`, `panel_bind`
 `0.0.0.0:8998`, `max_connections` from `RLIMIT_NOFILE` (the unit raises it to 1048576),
@@ -193,9 +235,11 @@ has a default, so a file needs only what differs; the panel edits all of it. A n
 connection, `http2` 128 streams, `quic` 128 streams and a `Retry` above 256 handshakes in progress.
 
 A listener on `[::]` always takes IPv4 too, whatever `net.ipv6.bindv6only` says, and IPv4 clients
-show as plain IPv4 everywhere. With `ipv6.prefer` (a node setting, read at start) a listener on
-`0.0.0.0` becomes `[::]` the same way, unless the kernel has no IPv6, and backends, feeds, cluster
-nodes and notification servers are dialled IPv6 first. Every outbound connection tries the next
+show as plain IPv4 everywhere. The public HTTP, HTTPS and QUIC listeners on `0.0.0.0` always become
+`[::]` that way, unless the kernel has no IPv6, so a domain with an AAAA record is reached over IPv6
+by every client that has it. With `ipv6.prefer` (a node setting, read at start) the panel, metrics
+and cluster listeners do the same, and backends, feeds, cluster nodes and notification servers are
+dialled IPv6 first. Every outbound connection tries the next
 address after 250 ms (RFC 8305), so a broken route of one family costs a moment, not the timeout.
 `ipv6.client_prefix` (32 to 128) is what rate limits, per-address connection caps, the path scanner
 and the pre-attack trust list count as one client. An automatic ban of an IPv6 address covers that
@@ -258,19 +302,19 @@ sure the provider's VNC or serial console works, so that `ditchddos-xdp detach` 
 
 Each entry of `domains`:
 
-| Field          | What it holds                                                                                                              |
-| -------------- | -------------------------------------------------------------------------------------------------------------------------- |
-| `domain`       | The name, or `*.example.com` for one label; an exact match wins over a wildcard.                                           |
-| `mode`         | `{ "type": "static", "root_dir": … }` (dot-files other than `/.well-known` are never served) or `{ "type": "proxy", "backend_url": … }`, or `backends` with `url`, `weight`, `backup`, plus `balancing` (`round_robin`, `least_connections`, `ip_hash`), `health_path`, `max_fails`, `verify_tls`, `ca_path`, `sni`, `http2` (HTTP/2 to HTTPS backends that offer it, on by default), `keepalive_connections` (idle HTTP/1.1 connections kept per backend, 64), `pass_client_headers` (below), `max_requests_per_backend` (requests in flight to one backend; more wait up to the connect timeout, then get `503`; unlimited by default) and `max_requests_per_client` (requests in flight from one client to the domain's backends, 256; more get `503`). |
-| `tls`          | `{ "mode": "acme" }` (default) or `{ "mode": "custom", "cert_path", "key_path", "sync_to_workers" }`.                      |
-| `protocols`    | `http1`, `http2`, `http3`, `tls12`, `tls13`, all on.                                                                       |
-| `limits`       | Request body (2 MiB), backend timeouts, WebSocket limits, streams per connection. `write_timeout_ms` (30 s) also closes a connection, or resets an HTTP/3 stream, whose client takes nothing of a response for that long, and `max_response_secs` bounds a whole response (unlimited). |
-| `optimization` | Gzip (on, from 1 KiB), `brotli_enabled` and `zstd_enabled` for cached text (on; `gzip_enabled: false` turns all compression off), and the cache: ordered `cache.rules`, or the legacy extension list (on, 1 h), below. |
-| `waf`          | IP lists, malicious, ASN and GeoIP set rules, anti-bot and JA4 actions with `custom_user_agents` and `unverified_crawler_action`, path filter with `lfi`, `sqli` and `xss`, rate limits (100 requests in 10 s, then a challenge; 300, then a one-hour ban), per-path rate limits, `under_attack` overrides, and `paused`, which forwards everything without rules, challenges or Under Attack mode (bans still apply). |
-| `challenge`    | `active_type` (`js_pow`, `total_basic`, `math`, `color`, `balloons`, `turnstile`), tiers, clearance lifetime (30 min), proof-of-work difficulty (each solved puzzle buys one clearance), and `page_language`, which overrides the global one for this domain's challenge and error pages. |
-| `uptime_monitor` | Lets uptime monitors through without challenges, verified by IP (default), user agent or both. A user agent alone lets anyone who copies it read the health answer without WAF rules or rate limits. |
-| `error_pages`  | `empty_body`, `default_template` or `custom_html` with templates in `templates/errors/`.                                  |
-| `cors`, `headers` | CORS answered at the edge, and request and response header rules with a security preset.                               |
+| Field             | What it holds                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `domain`          | The name, or `*.example.com` for one label; an exact match wins over a wildcard.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| `mode`            | `{ "type": "static", "root_dir": … }` (dot-files other than `/.well-known` are never served) or `{ "type": "proxy", "backend_url": … }`, or `backends` with `url`, `weight`, `backup`, plus `balancing` (`round_robin`, `least_connections`, `ip_hash`), `health_path`, `max_fails`, `verify_tls`, `ca_path`, `sni`, `http2` (HTTP/2 to HTTPS backends that offer it, on by default), `keepalive_connections` (idle HTTP/1.1 connections kept per backend, 64), `pass_client_headers` (below), `max_requests_per_backend` (requests in flight to one backend; more wait up to the connect timeout, then get `503`; unlimited by default) and `max_requests_per_client` (requests in flight from one client to the domain's backends, 256; more get `503`). |
+| `tls`             | `{ "mode": "acme" }` (default) or `{ "mode": "custom", "cert_path", "key_path", "sync_to_workers" }`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `protocols`       | `http1`, `http2`, `http3`, `tls12`, `tls13`, all on.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| `limits`          | Request body (2 MiB), backend timeouts, WebSocket limits, streams per connection. `write_timeout_ms` (30 s) also closes a connection, or resets an HTTP/3 stream, whose client takes nothing of a response for that long, and `max_response_secs` bounds a whole response (unlimited).                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `optimization`    | Gzip (on, from 1 KiB), `brotli_enabled` and `zstd_enabled` for cached text (on; `gzip_enabled: false` turns all compression off), and the cache: ordered `cache.rules`, or the legacy extension list (on, 1 h), below.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `waf`             | IP lists, malicious, ASN and GeoIP set rules, anti-bot and JA4 actions with `custom_user_agents` and `unverified_crawler_action`, path filter with `lfi`, `sqli` and `xss`, rate limits (100 requests in 10 s, then a challenge; 300, then a one-hour ban), per-path rate limits, `under_attack` overrides, and `paused`, which forwards everything without rules, challenges or Under Attack mode (bans still apply).                                                                                                                                                                                                                                                                                                                                     |
+| `challenge`       | `active_type` (`js_pow`, `total_basic`, `math`, `color`, `balloons`, `turnstile`), tiers, clearance lifetime (30 min), proof-of-work difficulty (each solved puzzle buys one clearance), and `page_language`, which overrides the global one for this domain's challenge and error pages.                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `uptime_monitor`  | Lets uptime monitors through without challenges, verified by IP (default), user agent or both. A user agent alone lets anyone who copies it read the health answer without WAF rules or rate limits.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| `error_pages`     | `empty_body`, `default_template` or `custom_html` with templates in `templates/errors/`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `cors`, `headers` | CORS answered at the edge, and request and response header rules with a security preset.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 
 A WAF action is `pass`, `drop`, `challenge` or `full-drop` (which bans the client, at L3 when XDP
 enforces), or an object such as `{ "action": "full-drop", "ban_secs": 86400 }` or
@@ -283,8 +327,20 @@ enforces), or an object such as `{ "action": "full-drop", "ban_secs": 86400 }` o
 broader than `/8` or `/16`, non-global addresses and protected ones from drop lists, refuse a result
 under `min_entries` and hold one that shrank under `max_shrink_ratio` until "Apply anyway". Presets:
 `hetrixtools`, `uptimerobot`, `betterstack` (uptime monitors), `bitwire_inbound` (bad networks,
-every 6 h, up to 128 MiB), and `googlebot` and `bingbot` (known bots, daily, in the `json` format,
-which takes every quoted address or prefix). `"layers": ["xdp"]` on a malicious or GeoIP source keeps the list out of
+every 6 h, up to 128 MiB), `googlebot` and `bingbot` (known bots, daily, in the `json` format,
+which takes every quoted address or prefix), and from
+[awesome-lists](https://github.com/mthcht/awesome-lists) `tor_exit` (every 6 h), `open_proxies`
+(every 12 h, with a looser shrink guard since public proxies come and go by the hour) and `nordvpn`
+(daily). Those three are bad networks only in that a domain may want to treat them apart: until its
+`malicious_rules` names one, the default action for listed networks applies, so add a rule such as
+`"tor_exit": "challenge"` before adding the preset if blocking is not what you want. The `columns`
+format takes the first address on each line, with fields split by whitespace, commas, semicolons or
+`|`, so it reads CSV lists; a line without digits is taken for a header.
+
+An uploaded list (IP sets in the panel, `PUT /api/ipsets/{category}/{file}`) named `.txt`, `.csv`,
+`.tsv`, `.json` or `.list`, or sent with `?format=txt|csv|json`, is rewritten as `<name>.cidr`: each
+line is read as `.cidr` first and then as a table, JSON gives every quoted address, and prefixes
+broader than `/8` or `/16` are left out. A `.cidr` upload is stored as it is. `"layers": ["xdp"]` on a malicious or GeoIP source keeps the list out of
 L7's table while XDP enforces it whole; L7 loads it again within a second when XDP stops, and keeps
 it on nodes with `trusted_proxies`, since XDP sees only the proxy there.
 
@@ -480,6 +536,65 @@ filters read form bodies, the largest limit is buffered and each filter reads up
 to a crawler User-Agent from outside every `ipsets/bots/` set, as `bot:unverified-crawler`, and only
 once at least one such set is loaded.
 
+### User-Agent sets
+
+The bot categories are User-Agent sets. Seven are built in, generated by `tools/agent_sets.py` from
+[Crawler-Detect](https://github.com/JayBizzle/Crawler-Detect),
+[ai.robots.txt](https://github.com/ai-robots-txt/ai.robots.txt) and
+[awesome-lists](https://github.com/mthcht/awesome-lists) (all MIT, see `src/agents/builtin/NOTICE.md`):
+
+| Category         | Action field                   | Rule ID             | Holds                                                   |
+|------------------|--------------------------------|---------------------|---------------------------------------------------------|
+| `search_crawler` | `crawlers_action`              | `bot:crawler`       | Search engines and link previews                        |
+| `seo`            | `seo_action`                   | `bot:seo`           | SEO and backlink crawlers                               |
+| `ai_crawler`     | `ai_scrapers_action`           | `bot:ai-scraper`    | AI crawlers, assistants and data scrapers               |
+| `malicious`      | `scanners_action`              | `bot:scanner`       | Scanners, exploit tools and malware                     |
+| `tool`           | `cli_tools_action`             | `bot:cli-tool`      | HTTP libraries and command line tools                   |
+| `uptime_monitor` | `agent_rules.uptime_monitor`   | `agents:<category>` | Uptime and health check services                        |
+| `other_bot`      | `agent_rules.other_bot`        | `agents:<category>` | Every other crawler Crawler-Detect knows                |
+
+`agents/<category>/<name>.txt` adds a set: to a built-in category under its name, or to a category of
+your own (lowercase letters, digits, `-` and `_`, 64 categories at most). A line is a glob matched
+against the whole User-Agent without regard to case, where `*` stands for any run of characters
+(`*GPTBot*` contains, `curl/*` starts with, a line without `*` is the exact User-Agent), or `re:` and
+a regular expression that may match anywhere. A pattern that matches an ordinary browser is left out
+and counted, whatever set it is in. The sets load and reload with the IP sets, and are synced to
+workers as files of the `agents` kind, so update every node together.
+
+`waf.anti_bot.agent_rules` gives an action to `uptime_monitor`, `other_bot` and custom categories
+(`{ "partners": "pass", "other_bot": "challenge" }`); a category without an entry passes. In
+advanced mode, the `agent_set` field takes category names, and `source` gains `other_bot`.
+
+The panel (IP sets, User-Agent sets) uploads text, CSV or JSON, or pasted lines, and normalizes them
+into this grammar: `PUT /api/agents/{category}/{name}?format=txt|csv|json&syntax=auto|glob|regex|contains|exact&column=&keep_column=&keep_values=`
+(`dry_run=true` previews). `auto` reads `re:` and `/…/` as regexes, a `*` as a glob and anything
+else as contained; CSV finds the column by a header such as `user_agent` or `http_user_agent`, and
+JSON takes an array of strings or objects, an object under `patterns` or `agents`, or the keys of an
+object as in ai.robots.txt. `POST /api/agents/test` (`{ "user_agent" }`) names the categories an
+agent falls into and the pattern that put it there.
+
+`agents.sources` downloads such lists on a schedule, on the nodes that fetch feeds, with the same
+options plus `min_entries` and `max_shrink_ratio`; they share names, state, history and
+`POST /api/feeds/{name}/update` with the IP feeds. Presets: `crawler_detect` (`other_bot`),
+`ai_robots_txt` (`ai_crawler`) and `awesome_suspicious_agents` (`malicious`, the rows graded `none`
+or `low` for false positives):
+
+```json
+"agents": {
+  "sources": [
+    { "name": "ai_robots_txt", "preset": "ai_robots_txt" },
+    { "name": "partners", "category": "partners", "url": "https://example.com/bots.csv",
+      "format": "csv", "column": "agent", "syntax": "contains" }
+  ]
+}
+```
+
+### Expression rules
+
+In `advanced` mode a domain's `expression_rules` run in order. Negated tests of one field joined by
+OR mean "is none of these": `client_ip is not A OR client_ip is not B` blocks only clients outside
+both A and B, as `client_ip not_in [A, B]` would, where read literally it would hold for everyone.
+
 ### Panel API tokens, restore points and appearance
 
 `panel.api_tokens` holds tokens for scripts, made under Account: send `Authorization: Bearer ddp_…`
@@ -535,10 +650,197 @@ unknown versions. The L3 README explains both.
 └── panel-initial-password   only for a hand-written file without a password hash
 ```
 
+## Monitoring with Prometheus
+
+Every node, whatever its role, serves its own metrics in the Prometheus text format at
+`GET /metrics`. Prometheus scrapes each node directly: a cluster is one scrape job with one target
+per node, and the panel does not aggregate them. A step-by-step guide with Grafana dashboards is in
+[`docs/prometheus.md`](docs/prometheus.md); the panel shows the same guide under
+**Settings → Metrics and logs**.
+
+### Enabling the endpoint
+
+```json
+"metrics": {
+  "enabled": true,
+  "bind": "127.0.0.1:9100",
+  "bearer_token": "output-of-openssl-rand-hex-24",
+  "tls": { "cert_path": "certs/custom/metrics.crt", "key_path": "certs/custom/metrics.key" }
+}
+```
+
+| Field          | Default          | Meaning                                                                                                                                                                   |
+| -------------- | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `enabled`      | `true`           | Serve the endpoint at all.                                                                                                                                                |
+| `bind`         | `127.0.0.1:9100` | Listening address. Anything outside loopback requires `tls`, or the node refuses to start, because the metrics name your domains and rules.                               |
+| `bearer_token` | none             | When set, every scrape must send `Authorization: Bearer <token>`; others get `401`. At least 16 characters. Without it, anyone who reaches the port can read the metrics. |
+| `tls`          | none             | `cert_path` and `key_path` of the certificate the endpoint serves; relative paths resolve against the base directory.                                                     |
+
+- `metrics` is node-local: a panel never pushes it, so each node keeps its own token and
+  certificate. Changing `bind` or `tls` needs a restart; the token is read on every scrape.
+- A port already in use (node_exporter also defaults to `9100`) is logged and the node keeps
+  filtering without metrics. Pick another `bind` in that case.
+- The endpoint takes at most 16 connections, answers only `GET /metrics`, and serves one scrape at a
+  time, since reading the ban maps costs a system call per entry. A scrape interval of 15 to 60
+  seconds is plenty.
+- `ditchddos check-config` reports an unusable `metrics` section before the node starts.
+
+Check it on the node:
+
+```sh
+curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:9100/metrics | grep '^ditchddos_' | head
+```
+
+### Scrape configuration
+
+A Prometheus on the same host as a single node:
+
+```yaml
+scrape_configs:
+ - job_name: ditchddos
+   scrape_interval: 15s
+   authorization:
+    type: Bearer
+    credentials_file: /etc/prometheus/ditchddos.token
+   static_configs:
+    - targets: ["127.0.0.1:9100"]
+```
+
+A cluster scraped over the network, with every node's `metrics.bind` on `0.0.0.0:9100`, a
+certificate in `metrics.tls` and the same token:
+
+```yaml
+scrape_configs:
+ - job_name: ditchddos
+   scrape_interval: 15s
+   scheme: https
+   authorization:
+    type: Bearer
+    credentials_file: /etc/prometheus/ditchddos.token # the token alone, mode 0600
+   tls_config:
+    ca_file: /etc/prometheus/ditchddos-ca.crt # the CA, or each self-signed certificate
+   static_configs:
+    - targets: ["panel.example.net:9100", "edge-1.example.net:9100", "edge-2.example.net:9100"]
+      labels:
+       cluster: production
+```
+
+Nodes with different tokens need a job each. Restrict port `9100` to the Prometheus server's address
+in your firewall as well; the endpoint is not behind the WAF. The metrics carry no node label of
+their own: Prometheus's `instance` label tells the nodes apart.
+
+### What is exported
+
+Counters count since the node started (the XDP ones since the pinned maps were created), so always
+take a `rate()` or `increase()`. A family appears once it has a value: the XDP families only on a
+node with the filter attached, ACME ones only for ACME domains, cluster ones only on a panel.
+
+| Metric                                                        | Type      | Labels                     | Meaning                                                                                                                                                                                                                                             |
+| ------------------------------------------------------------- | --------- | -------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ditchddos_requests_total`                                    | counter   | `domain`, `action`, `rule` | Requests by WAF verdict (`pass`, `drop`, `full-drop`, `challenge`) and the rule that decided them (`none` when no rule did).                                                                                                                        |
+| `ditchddos_request_duration_seconds`                          | histogram | `domain`                   | Time from a request's arrival until the response head was ready.                                                                                                                                                                                    |
+| `ditchddos_backend_duration_seconds`                          | histogram | `domain`                   | Time from picking a backend until its response head arrived.                                                                                                                                                                                        |
+| `ditchddos_backend_errors_total`                              | counter   | `domain`, `kind`           | Failed backend attempts: `connect_timeout`, `connect`, `write_timeout`, `read_timeout`, `protocol`, `config`, `unavailable`, `server_error`, `saturated` (at `max_requests_per_backend`), `client_limit` (at `max_requests_per_client`).            |
+| `ditchddos_header_rules_skipped_total`                        | counter   | `domain`                   | Header rules left out because a variable made their value invalid.                                                                                                                                                                                  |
+| `ditchddos_active_connections`                                | gauge     | `protocol`                 | Open client connections: `http1`, `http2`, `http3`.                                                                                                                                                                                                 |
+| `ditchddos_under_attack`                                      | gauge     | `domain`, `source`         | 1 while Under Attack mode is on, by `manual` or `auto`.                                                                                                                                                                                             |
+| `ditchddos_client_tables_full_total`                          | counter   | `table`                    | New clients a full per-client table left out: `rate_limit`, `rate_limit_network`, `scan`, `trust`, `pow_salts`, `upstream_clients`.                                                                                                                 |
+| `ditchddos_cache_requests_total`                              | counter   | `domain`, `result`         | Cacheable requests, `hit` or `miss`.                                                                                                                                                                                                                |
+| `ditchddos_cache_hits_total`, `_misses_total`, `_stale_total` | counter   | `domain`, `rule`           | Hits, misses and stale answers by cache rule.                                                                                                                                                                                                       |
+| `ditchddos_cache_collapsed_waiters_total`                     | counter   | `domain`, `rule`           | Misses that waited on an origin request already in flight.                                                                                                                                                                                          |
+| `ditchddos_cache_bytes_served_total`                          | counter   | `domain`, `rule`           | Body bytes served from the cache.                                                                                                                                                                                                                   |
+| `ditchddos_bans_active`                                       | gauge     | `preset`                   | Live bans by the preset that issued them.                                                                                                                                                                                                           |
+| `ditchddos_xdp_enforced`                                      | gauge     |                            | 1 while XDP drops banned addresses, 0 while L7 refuses them itself.                                                                                                                                                                                 |
+| `ditchddos_xdp_packets_total`                                 | counter   | `verdict`                  | Packets XDP let through: `passed`, `whitelisted`, `non_ip`.                                                                                                                                                                                         |
+| `ditchddos_xdp_dropped_packets_total`                         | counter   | `preset`                   | Packets XDP dropped, by preset (`malformed`, `ditchddos`, `ratelimit`, `manual`, `geoblock`, `malicious`, `anti_amp`, `tls_anomaly`, `quic_anomaly`, `synflood`, `icmp`, `fragment`, `l4_anomaly`, `byte_rate`, `manual_block`, `asn`, `synproxy`). |
+| `ditchddos_xdp_synproxy_active`                               | gauge     |                            | 1 while the SYN proxy answers SYNs with cookies.                                                                                                                                                                                                    |
+| `ditchddos_xdp_synproxy_kernel_support`                       | gauge     |                            | 1 with full cookie completion, 0 in `budget_only`.                                                                                                                                                                                                  |
+| `ditchddos_xdp_synproxy_validated_sources`                    | gauge     |                            | Sources that completed a cookie handshake and skip cookies.                                                                                                                                                                                         |
+| `ditchddos_xdp_synproxy_events_total`                         | counter   | `event`                    | `syn`, `synack_sent`, `budget_drop`, `egress_drop`, `cookie_ok`, `cookie_bad`, `validated_pass`, `validated_capped`, `assign_failed`, `shape_drop`.                                                                                                 |
+| `ditchddos_xdp_quic_keyed`                                    | gauge     |                            | 1 while XDP checks QUIC connection IDs against this node's key.                                                                                                                                                                                     |
+| `ditchddos_certificate_expiry_timestamp_seconds`              | gauge     | `domain`, `source`         | When the domain's certificate expires (Unix time).                                                                                                                                                                                                  |
+| `ditchddos_acme_last_renewal_success`                         | gauge     | `domain`                   | 1 if the last ACME order succeeded.                                                                                                                                                                                                                 |
+| `ditchddos_acme_last_renewal_timestamp_seconds`               | gauge     | `domain`                   | When the last ACME order ended.                                                                                                                                                                                                                     |
+| `ditchddos_acme_next_renewal_timestamp_seconds`               | gauge     | `domain`                   | When the next order is due; absent while auto-renew is off.                                                                                                                                                                                         |
+| `ditchddos_acme_renewal_failures`                             | gauge     | `domain`                   | ACME orders that failed in a row.                                                                                                                                                                                                                   |
+| `ditchddos_feed_last_success_timestamp_seconds`               | gauge     | `feed`                     | When the feed last fetched a usable list.                                                                                                                                                                                                           |
+| `ditchddos_feed_entries`                                      | gauge     | `feed`, `family`           | Prefixes in the feed's set after aggregation, per address family.                                                                                                                                                                                   |
+| `ditchddos_feed_failures_total`                               | counter   | `feed`                     | Feed runs that failed or a guard rejected.                                                                                                                                                                                                          |
+| `ditchddos_cluster_node_in_sync`                              | gauge     | `node`                     | On a panel: 1 if the worker ended the last sync round in sync.                                                                                                                                                                                      |
+| `ditchddos_cluster_node_last_success_timestamp_seconds`       | gauge     | `node`                     | On a panel: when the worker was last fully in sync.                                                                                                                                                                                                 |
+| `ditchddos_telemetry_events_dropped_total`                    | counter   |                            | Telemetry events dropped because the writer fell behind.                                                                                                                                                                                            |
+
+Both histograms use the buckets 1, 5, 10, 25, 50, 100, 250, 500 ms and 1, 2.5, 5, 10 s, and expose
+the usual `_bucket`, `_sum` and `_count` series. Only configured domains appear in `domain`, so a
+flood of random `Host` headers adds no series.
+
+### Queries
+
+| Question                         | PromQL                                                                                                        |
+| -------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| Requests per second by verdict   | `sum by (action) (rate(ditchddos_requests_total[1m]))`                                                        |
+| Share of requests stopped        | `sum(rate(ditchddos_requests_total{action!="pass"}[5m])) / sum(rate(ditchddos_requests_total[5m]))`           |
+| Top rules that stopped requests  | `topk(10, sum by (rule) (rate(ditchddos_requests_total{action!="pass"}[5m])))`                                |
+| 95th percentile response time    | `histogram_quantile(0.95, sum by (le, domain) (rate(ditchddos_request_duration_seconds_bucket[5m])))`         |
+| Backend errors per second        | `sum by (domain, kind) (rate(ditchddos_backend_errors_total[5m]))`                                            |
+| Cache hit ratio                  | `sum(rate(ditchddos_cache_requests_total{result="hit"}[5m])) / sum(rate(ditchddos_cache_requests_total[5m]))` |
+| XDP drops per second by preset   | `sum by (instance, preset) (rate(ditchddos_xdp_dropped_packets_total[1m]))`                                   |
+| SYN-ACKs held back by the budget | `rate(ditchddos_xdp_synproxy_events_total{event="budget_drop"}[1m])`                                          |
+| Live bans                        | `sum by (instance, preset) (ditchddos_bans_active)`                                                           |
+| Days until a certificate expires | `(ditchddos_certificate_expiry_timestamp_seconds - time()) / 86400`                                           |
+
+### Alerting rules
+
+```yaml
+groups:
+ - name: ditchddos
+   rules:
+    - alert: DitchDDoSDown
+      expr: up{job="ditchddos"} == 0
+      for: 2m
+    - alert: DitchDDoSXdpNotEnforced
+      expr: ditchddos_xdp_enforced == 0
+      for: 2m
+      annotations:
+       summary: "XDP is not dropping banned addresses on {{ $labels.instance }}"
+    - alert: DitchDDoSCertificateExpiring
+      expr: (ditchddos_certificate_expiry_timestamp_seconds - time()) < 7 * 86400
+      annotations:
+       summary: "The certificate of {{ $labels.domain }} expires within a week"
+    - alert: DitchDDoSAcmeFailing
+      expr: ditchddos_acme_renewal_failures >= 3
+      annotations:
+       summary: "ACME renewal of {{ $labels.domain }} failed {{ $value }} times in a row"
+    - alert: DitchDDoSFeedStale
+      expr: time() - ditchddos_feed_last_success_timestamp_seconds > 3 * 86400
+      annotations:
+       summary: "Feed {{ $labels.feed }} has not updated for three days"
+    - alert: DitchDDoSNodeOutOfSync
+      expr: ditchddos_cluster_node_in_sync == 0
+      for: 10m
+      annotations:
+       summary: "Worker {{ $labels.node }} does not run the panel's configuration"
+    - alert: DitchDDoSUnderAttack
+      expr: max by (instance, domain) (ditchddos_under_attack) == 1
+      annotations:
+       summary: "{{ $labels.domain }} is in Under Attack mode on {{ $labels.instance }}"
+```
+
+Attack detection itself is built in, with DDoS reports in the panel and the notification channels;
+these rules cover what a node cannot report about itself, such as being down.
+
 ## Upgrade notes
 
 Take a restore point or a backup before any upgrade: unknown keys in `config.json` are refused, so
 once a newer binary writes a new key, an older one no longer starts on that file.
+
+To the User-Agent sets release: update every node together. `agents` files are a new synced kind,
+and `agents`, `waf.anti_bot.agent_rules` and the `agent_set` expression field are new keys that older
+nodes refuse. The built-in bot lists are much longer, so check the `seo_action`, `ai_scrapers_action`
+and `cli_tools_action` of each domain. The public HTTP, HTTPS and QUIC listeners on `0.0.0.0` now
+also take IPv6 without `ipv6.prefer`; open the IPv6 ports in your firewall, or bind them to an IPv4
+address to keep the old behaviour. In expression rules, `is not` tests of one field joined by OR now
+mean "is none of these".
 
 To the production-readiness release: `panel.allowed_networks` and the new `xdp.trusted_networks` are
 loaded at L3 as `trust` (the `trusted` set in the sync report) and left out of feed, country and ASN
@@ -635,18 +937,18 @@ measure capacity. Both serve a 2.7 KiB static page. Each phase lasts 20 seconds,
 taken from its middle. The probe is a legitimate client making five requests a second on fresh
 connections from an address of its own, during the floods that name it.
 
-| Phase | Attacker | Packets in/s | XDP drops/s | Target CPU | softirq | L7 CPU | L7 RSS | Bans | Probe |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| idle |  | 0 | 0 | 1% | 0% | 0% | 19 MB | 0 |  |
-| http-capacity | 33,548 req/s, p50 5.74 ms, p99 15.82 ms, errors 0 (200: 678,003) | 69,886 | 0 | 93% | 6% | 340% | 40 MB | 0 |  |
-| https-capacity | 32,091 req/s, p50 6.87 ms, p99 15.16 ms, errors 0 (200: 648,732) | 66,871 | 0 | 90% | 6% | 332% | 48 MB | 0 |  |
-| tls-handshake | 17,082 handshakes/s, p50 3.16 ms, p99 212.73 ms, errors 64 (362,075) | 146,244 | 0 | 80% | 14% | 263% | 48 MB | 0 |  |
-| http-flood | 3,615 req/s, p50 1.21 ms, p99 12.65 ms, errors 2,560 (200: 25,400, 307: 50,800, 429: 289) | 472 | 436 | 1% | 0% | 0% | 46 MB | 254 | 99/99 ok, p50 0.49 ms |
-| syn-flood | 305,803 packets/s sent | 140,605 | 1 | 16% | 14% | 0% | 46 MB | 254 | 3/12 ok, p50 2.54 ms |
-| syn-flood-paced | 54,119 packets/s sent | 54,774 | 4 | 9% | 7% | 0% | 45 MB | 254 | 100/100 ok, p50 0.47 ms |
-| syn-flood-one-source | 308,040 packets/s sent | 267,024 | 266,729 | 7% | 4% | 0% | 45 MB | 254 | 30/31 ok, p50 4.84 ms |
-| udp-amplification | 296,301 packets/s sent | 259,776 | 255,847 | 7% | 4% | 0% | 45 MB | 254 | 11/15 ok, p50 34.90 ms |
-| udp-443 | 283,856 packets/s sent | 263,739 | 121 | 34% | 18% | 61% | 47 MB | 254 | 33/36 ok, p50 5.20 ms |
+| Phase                | Attacker                                                                                  | Packets in/s | XDP drops/s | Target CPU | softirq | L7 CPU | L7 RSS | Bans | Probe                   |
+| -------------------- | ----------------------------------------------------------------------------------------- | ------------ | ----------- | ---------- | ------- | ------ | ------ | ---- | ----------------------- |
+| idle                 |                                                                                           | 0            | 0           | 1%         | 0%      | 0%     | 19 MB  | 0    |                         |
+| http-capacity        | 33,548 req/s, p50 5.74 ms, p99 15.82 ms, errors 0 (200: 678,003)                          | 69,886       | 0           | 93%        | 6%      | 340%   | 40 MB  | 0    |                         |
+| https-capacity       | 32,091 req/s, p50 6.87 ms, p99 15.16 ms, errors 0 (200: 648,732)                          | 66,871       | 0           | 90%        | 6%      | 332%   | 48 MB  | 0    |                         |
+| tls-handshake        | 17,082 handshakes/s, p50 3.16 ms, p99 212.73 ms, errors 64 (362,075)                      | 146,244      | 0           | 80%        | 14%     | 263%   | 48 MB  | 0    |                         |
+| http-flood           | 3,615 req/s, p50 1.21 ms, p99 12.65 ms, errors 2,560 (200: 25,400, 307: 50,800, 429: 289) | 472          | 436         | 1%         | 0%      | 0%     | 46 MB  | 254  | 99/99 ok, p50 0.49 ms   |
+| syn-flood            | 305,803 packets/s sent                                                                    | 140,605      | 1           | 16%        | 14%     | 0%     | 46 MB  | 254  | 3/12 ok, p50 2.54 ms    |
+| syn-flood-paced      | 54,119 packets/s sent                                                                     | 54,774       | 4           | 9%         | 7%      | 0%     | 45 MB  | 254  | 100/100 ok, p50 0.47 ms |
+| syn-flood-one-source | 308,040 packets/s sent                                                                    | 267,024      | 266,729     | 7%         | 4%      | 0%     | 45 MB  | 254  | 30/31 ok, p50 4.84 ms   |
+| udp-amplification    | 296,301 packets/s sent                                                                    | 259,776      | 255,847     | 7%         | 4%      | 0%     | 45 MB  | 254  | 11/15 ok, p50 34.90 ms  |
+| udp-443              | 283,856 packets/s sent                                                                    | 263,739      | 121         | 34%        | 18%     | 61%    | 47 MB  | 254  | 33/36 ok, p50 5.20 ms   |
 
 Target CPU and softirq are shares of all four vCPUs; L7 CPU is a share of one.
 
@@ -685,21 +987,21 @@ what they add. Three phases are new:
 - **feed-update:** during a paced SYN flood, the attacker has the target fetch a list of 4.6 million
   addresses (`"layers": ["xdp"]`) from it, which goes through the guards into XDP.
 
-| Phase | Attacker | Packets in/s | XDP drops/s | Target CPU | softirq | L7 CPU | L7 RSS | Bans | Probe | Stage 7 |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| idle |  | 0 | 0 | 2% | 0% | 0% | 22 MB | 0 |  |  |
-| http-capacity | 30,126 req/s, p50 6.67 ms, p99 17.01 ms, errors 0 (200: 608,019) | 62,333 | 0 | 90% | 6% | 325% | 45 MB | 0 |  | SYN proxy: 31 SYN-ACKs/s, 0 over budget/s |
-| https-capacity | 29,046 req/s, p50 7.39 ms, p99 16.93 ms, errors 0 (200: 587,179) | 59,618 | 0 | 89% | 6% | 322% | 51 MB | 0 |  | SYN proxy: 30 SYN-ACKs/s, 0 over budget/s |
-| tls-handshake | 15,908 handshakes/s, p50 3.38 ms, p99 214.29 ms, errors 22 (343,121) | 139,157 | 0 | 85% | 15% | 272% | 51 MB | 0 |  |  |
-| http-flood | 3,555 req/s, p50 1.42 ms, p99 15.85 ms, errors 2,560 (200: 25,400, 307: 50,800, 429: 285) | 456 | 420 | 2% | 0% | 1% | 50 MB | 254 | 99/99 ok, p50 0.50 ms |  |
-| syn-flood | 307,337 packets/s sent | 139,216 | 29,759 | 13% | 9% | 1% | 50 MB | 254 | 2/11 ok, p50 0.63 ms | SYN proxy: 108,208 SYN-ACKs/s, 29,720 over budget/s |
-| syn-flood-paced | 54,056 packets/s sent | 54,685 | 15 | 8% | 5% | 1% | 50 MB | 254 | 100/100 ok, p50 0.55 ms | SYN proxy: 53,477 SYN-ACKs/s, 0 over budget/s |
-| syn-flood-one-source | 303,313 packets/s sent | 259,111 | 258,838 | 8% | 4% | 1% | 50 MB | 254 | 36/36 ok, p50 4.84 ms | SYN proxy: 137 SYN-ACKs/s, 0 over budget/s |
-| udp-amplification | 304,457 packets/s sent | 251,724 | 246,146 | 8% | 4% | 0% | 50 MB | 254 | 5/12 ok, p50 105.60 ms |  |
-| udp-443 | 306,740 packets/s sent | 259,570 | 256,408 | 8% | 4% | 3% | 50 MB | 254 | 26/28 ok, p50 5.00 ms |  |
-| http-cache-flood | 43,841 req/s, p50 1.12 ms, p99 208.39 ms, errors 120 (200: 907,520) | 95,201 | 22 | 42% | 11% | 110% | 50 MB | 254 | 88/88 ok, p50 1.28 ms | 1 origin request |
-| http-flood-under-attack | 1,804 req/s, p50 1.06 ms, p99 2.23 ms, errors 2,560 (307: 38,100, 429: 255) | 294 | 282 | 2% | 0% | 0% | 51 MB | 508 | 19/19 ok, p50 412 ms |  |
-| feed-update | 54,141 packets/s sent | 54,868 | 80 | 32% | 6% | 88% | 345 MB | 508 | 100/100 ok, p50 0.56 ms | SYN proxy: 54,684 SYN-ACKs/s, 0 over budget/s; update updated, 4,549,384 entries in 2.5 s |
+| Phase                   | Attacker                                                                                  | Packets in/s | XDP drops/s | Target CPU | softirq | L7 CPU | L7 RSS | Bans | Probe                   | Stage 7                                                                                   |
+| ----------------------- | ----------------------------------------------------------------------------------------- | ------------ | ----------- | ---------- | ------- | ------ | ------ | ---- | ----------------------- | ----------------------------------------------------------------------------------------- |
+| idle                    |                                                                                           | 0            | 0           | 2%         | 0%      | 0%     | 22 MB  | 0    |                         |                                                                                           |
+| http-capacity           | 30,126 req/s, p50 6.67 ms, p99 17.01 ms, errors 0 (200: 608,019)                          | 62,333       | 0           | 90%        | 6%      | 325%   | 45 MB  | 0    |                         | SYN proxy: 31 SYN-ACKs/s, 0 over budget/s                                                 |
+| https-capacity          | 29,046 req/s, p50 7.39 ms, p99 16.93 ms, errors 0 (200: 587,179)                          | 59,618       | 0           | 89%        | 6%      | 322%   | 51 MB  | 0    |                         | SYN proxy: 30 SYN-ACKs/s, 0 over budget/s                                                 |
+| tls-handshake           | 15,908 handshakes/s, p50 3.38 ms, p99 214.29 ms, errors 22 (343,121)                      | 139,157      | 0           | 85%        | 15%     | 272%   | 51 MB  | 0    |                         |                                                                                           |
+| http-flood              | 3,555 req/s, p50 1.42 ms, p99 15.85 ms, errors 2,560 (200: 25,400, 307: 50,800, 429: 285) | 456          | 420         | 2%         | 0%      | 1%     | 50 MB  | 254  | 99/99 ok, p50 0.50 ms   |                                                                                           |
+| syn-flood               | 307,337 packets/s sent                                                                    | 139,216      | 29,759      | 13%        | 9%      | 1%     | 50 MB  | 254  | 2/11 ok, p50 0.63 ms    | SYN proxy: 108,208 SYN-ACKs/s, 29,720 over budget/s                                       |
+| syn-flood-paced         | 54,056 packets/s sent                                                                     | 54,685       | 15          | 8%         | 5%      | 1%     | 50 MB  | 254  | 100/100 ok, p50 0.55 ms | SYN proxy: 53,477 SYN-ACKs/s, 0 over budget/s                                             |
+| syn-flood-one-source    | 303,313 packets/s sent                                                                    | 259,111      | 258,838     | 8%         | 4%      | 1%     | 50 MB  | 254  | 36/36 ok, p50 4.84 ms   | SYN proxy: 137 SYN-ACKs/s, 0 over budget/s                                                |
+| udp-amplification       | 304,457 packets/s sent                                                                    | 251,724      | 246,146     | 8%         | 4%      | 0%     | 50 MB  | 254  | 5/12 ok, p50 105.60 ms  |                                                                                           |
+| udp-443                 | 306,740 packets/s sent                                                                    | 259,570      | 256,408     | 8%         | 4%      | 3%     | 50 MB  | 254  | 26/28 ok, p50 5.00 ms   |                                                                                           |
+| http-cache-flood        | 43,841 req/s, p50 1.12 ms, p99 208.39 ms, errors 120 (200: 907,520)                       | 95,201       | 22          | 42%        | 11%     | 110%   | 50 MB  | 254  | 88/88 ok, p50 1.28 ms   | 1 origin request                                                                          |
+| http-flood-under-attack | 1,804 req/s, p50 1.06 ms, p99 2.23 ms, errors 2,560 (307: 38,100, 429: 255)               | 294          | 282         | 2%         | 0%      | 0%     | 51 MB  | 508  | 19/19 ok, p50 412 ms    |                                                                                           |
+| feed-update             | 54,141 packets/s sent                                                                     | 54,868       | 80          | 32%        | 6%      | 88%    | 345 MB | 508  | 100/100 ok, p50 0.56 ms | SYN proxy: 54,684 SYN-ACKs/s, 0 over budget/s; update updated, 4,549,384 entries in 2.5 s |
 
 - **SYN flood from random sources:** XDP now answers every SYN with a cookie and caps the replies at
   the default budget of 100,000 a second, dropping the rest (29,700 a second here). The target
@@ -720,16 +1022,16 @@ Measured on 2026-11-06, same host, release build, the XDP figures in a KVM guest
 6 GiB. The list was 67.1 MB with 4,666,927 lines (2,956 IPv6), already aggregated: after the guards
 it holds 4,663,946 IPv4 and 2,956 IPv6 prefixes, 26 non-global entries having been removed.
 
-| Step | Time | Memory |
-| --- | --- | --- |
-| Parse and guard a download | 0.3 s | |
-| First update, from download to reloaded sets | 1.5 s | |
-| Update answered `304`, or a download with nothing changed | 6 ms, no reload | |
-| First XDP sync | 4.7 s, 4,666,927 writes | kernel slab +569 MiB |
-| Any later sync: walking the live trie | 8.4 s, zero writes when unchanged | |
-| A 1% change | 9.1 s, 46,669 writes and 46,670 deletes | |
-| L7 with `"layers": ["xdp"]`, XDP enforcing | | RSS +12 MB, peak +241 MB |
-| L7 keeping the list in its own table | | RSS +104 MB, peak +327 MB |
+| Step                                                      | Time                                    | Memory                    |
+| --------------------------------------------------------- | --------------------------------------- | ------------------------- |
+| Parse and guard a download                                | 0.3 s                                   |                           |
+| First update, from download to reloaded sets              | 1.5 s                                   |                           |
+| Update answered `304`, or a download with nothing changed | 6 ms, no reload                         |                           |
+| First XDP sync                                            | 4.7 s, 4,666,927 writes                 | kernel slab +569 MiB      |
+| Any later sync: walking the live trie                     | 8.4 s, zero writes when unchanged       |                           |
+| A 1% change                                               | 9.1 s, 46,669 writes and 46,670 deletes |                           |
+| L7 with `"layers": ["xdp"]`, XDP enforcing                |                                         | RSS +12 MB, peak +241 MB  |
+| L7 keeping the list in its own table                      |                                         | RSS +104 MB, peak +327 MB |
 
 The peaks come from the sync, which holds the list and the walked trie side by side. The trie walk
 needs two system calls per prefix and runs whenever any set reloads, so it bounds how quickly

@@ -1991,9 +1991,24 @@ input[type="file"]::file-selector-button {
 }
 
 .bar-value {
+  display: inline-flex;
+  gap: 8px;
+  align-items: baseline;
+  justify-content: flex-end;
   color: var(--muted);
   font-size: 0.875rem;
-  text-align: right;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.bar-count {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.bar-share::before {
+  content: "·";
+  margin-right: 8px;
 }
 
 .bar-track {
@@ -3011,4 +3026,153 @@ input[type="file"]::file-selector-button {
 
 .guide-block .table-tools {
   justify-content: space-between;
+}
+
+/* Country picker. The options flow in the page instead of floating, so a dialog never clips them. */
+.country-search {
+  display: grid;
+  gap: 4px;
+  width: 100%;
+}
+
+.country-options {
+  max-height: 280px;
+  margin: 0;
+  padding: 4px;
+  overflow-y: auto;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  background: var(--raised);
+  list-style: none;
+}
+
+.country-option {
+  display: grid;
+  grid-template-columns: 1.6em minmax(0, 1fr) auto;
+  gap: 4px 10px;
+  align-items: center;
+  padding: 7px 8px;
+  border-radius: var(--radius);
+  cursor: pointer;
+}
+
+.country-option .hint {
+  grid-column: 2 / -1;
+  font-size: 0.8125rem;
+}
+
+.country-option:hover,
+.country-option[aria-selected="true"] {
+  background: var(--accent-soft);
+}
+
+.country-none {
+  padding: 7px 8px;
+  color: var(--muted);
+}
+
+.country-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.country-code {
+  color: var(--muted);
+}
+
+.country-flag {
+  line-height: 1;
+}
+
+.country-picker {
+  display: grid;
+  gap: 8px;
+}
+
+.country-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.country-chip {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+  padding: 3px 4px 3px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  background: var(--raised);
+}
+
+.chip-remove {
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  cursor: pointer;
+}
+
+.chip-remove:hover,
+.chip-remove:focus-visible {
+  background: var(--accent-soft);
+  color: var(--text);
+}
+
+/* User-Agent sets */
+.agent-sets {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.agent-sets li {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 4px;
+  align-items: center;
+}
+
+.agent-test {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.agent-test .input {
+  flex: 1;
+  min-width: 0;
+}
+
+.agent-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.import-preview pre {
+  max-height: 240px;
+  margin: 0;
+  padding: 10px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--sunken);
+  white-space: pre;
+}
+
+.import-preview:empty {
+  display: none;
 }

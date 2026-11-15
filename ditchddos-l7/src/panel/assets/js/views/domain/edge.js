@@ -176,12 +176,12 @@ function previewPanel(state, run) {
         result.replaceChildren(el("p.hint", t("Fix the CORS errors above to see a preview.")));
         return;
       }
-      result.replaceChildren(
+      result.replaceChildren(...[
         el("p", el("strong", preview.status ? `${preview.status}. ` : ""), OUTCOMES[preview.outcome]),
         preview.headers.length > 0
           ? el("dl.preview-headers", preview.headers.map(([name, value]) => el("div", el("dt.mono", name), el("dd.mono", value))))
           : null,
-      );
+      ].filter(Boolean));
     },
   };
 }

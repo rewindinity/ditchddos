@@ -1,3 +1,4 @@
+mod agents;
 mod archive;
 mod asn;
 mod countries;
@@ -5,13 +6,17 @@ mod cron;
 mod database;
 mod fetch;
 mod guards;
-pub use guards::is_global;
+pub use guards::{NormalizedList, is_global, normalize_ip_upload};
 mod iso;
 mod presets;
 mod ripe;
 mod schedule;
 mod state;
 
+pub use agents::{
+    AGENT_PRESETS, AgentFeedView, AgentPreset, ResolvedAgentSource, agent_owner_of, agent_preset,
+    resolve_agent_source, resolved_agent_sources, validate_agent_sources,
+};
 #[cfg(test)]
 pub(crate) use archive::field_text;
 pub use archive::tar_entries;
@@ -133,6 +138,11 @@ pub fn sync_exclusions(config: &DitchConfig) -> HashSet<(FileKind, String)> {
                 .map(|name| (FileKind::Asn, format!("{name}.cidr"))),
         );
     }
+    files.extend(
+        resolved_agent_sources(&config.agents)
+            .into_iter()
+            .map(|source| (FileKind::Agents, source.file_name())),
+    );
     files
 }
 
@@ -192,6 +202,9 @@ pub struct FeedsReport {
     pub node_id: String,
     pub fetches_here: bool,
     pub feeds: Vec<FeedView>,
+    /// User-Agent sources, which older nodes do not report.
+    #[serde(default)]
+    pub agents: Vec<AgentFeedView>,
 }
 
 /// What the panel alerts on. Travels in the node report, so workers that fetch for themselves are
@@ -226,6 +239,7 @@ struct Inner {
     runs: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// The resolved source each next run was planned from.
     planned: Mutex<HashMap<String, ResolvedSource>>,
+    planned_agents: Mutex<HashMap<String, ResolvedAgentSource>>,
     wake: Notify,
     started_at: u64,
     boot_delay: Duration,
@@ -379,6 +393,7 @@ impl Feeds {
                 saving: tokio::sync::Mutex::new(()),
                 runs: Mutex::default(),
                 planned: Mutex::default(),
+                planned_agents: Mutex::default(),
                 wake: Notify::new(),
                 started_at: unix_now(),
                 boot_delay,
@@ -439,9 +454,40 @@ impl Feeds {
     /// Starts every run that is due, and returns how long to sleep before the next one.
     fn tick(&self, config: &DitchConfig) -> Duration {
         let sources = resolved_sources(&config.feeds);
-        self.forget_unconfigured(&sources);
+        let agent_sources = resolved_agent_sources(&config.agents);
+        self.forget_unconfigured(
+            sources
+                .iter()
+                .map(|source| source.name.as_str())
+                .chain(agent_sources.iter().map(|source| source.name.as_str()))
+                .collect(),
+        );
         let now = unix_now();
         let mut soonest = now + IDLE_RECHECK.as_secs();
+        for source in agent_sources {
+            let Some(next) = self.plan_agent(config, &source, now) else {
+                continue;
+            };
+            if next > now {
+                soonest = soonest.min(next);
+                continue;
+            }
+            if self.is_running(&source.name) {
+                continue;
+            }
+            let trigger = if self.state(&source.name).retry_step > 0 {
+                Trigger::Retry
+            } else {
+                Trigger::Schedule
+            };
+            let feeds = self.clone();
+            tokio::spawn(async move {
+                if let Err(err) = feeds.run_agent(&source.name, trigger).await {
+                    warn!(source = %source.name, %err, "User-Agent source run did not start");
+                }
+                feeds.inner.wake.notify_one();
+            });
+        }
         for source in sources {
             let Some(next) = self.plan(config, &source, now) else {
                 continue;
@@ -469,9 +515,22 @@ impl Feeds {
         match resolved_countries(&config.feeds).filter(|resolved| !resolved.ripe_codes().is_empty())
         {
             None => *self.inner.planned_countries.lock().expect("plan lock") = None,
-            Some(resolved) => match self.plan_countries(config, &resolved, now) {
-                Some(next) if next > now => soonest = soonest.min(next),
-                Some(_) if !self.countries_running() => {
+            Some(resolved) => match (
+                self.added_countries(&resolved),
+                self.plan_countries(config, &resolved, now),
+            ) {
+                (added, Some(next)) if next > now && !added.is_empty() => {
+                    soonest = soonest.min(next);
+                    let feeds = self.clone();
+                    tokio::spawn(async move {
+                        if let Err(err) = feeds.update_countries(Some(added), Trigger::Manual).await
+                        {
+                            warn!(%err, "The added countries were not fetched");
+                        }
+                    });
+                }
+                (_, Some(next)) if next > now => soonest = soonest.min(next),
+                (_, Some(_)) if !self.countries_running() => {
                     let trigger = if self.state_of(&StateKey::CountriesJob).retry_step > 0 {
                         Trigger::Retry
                     } else {
@@ -485,7 +544,7 @@ impl Feeds {
                         feeds.inner.wake.notify_one();
                     });
                 }
-                Some(_) | None => {}
+                (_, Some(_) | None) => {}
             },
         }
         match resolved_asns(&config.feeds) {
@@ -534,8 +593,7 @@ impl Feeds {
         state.next_run
     }
 
-    fn forget_unconfigured(&self, sources: &[ResolvedSource]) {
-        let configured: HashSet<&str> = sources.iter().map(|source| source.name.as_str()).collect();
+    fn forget_unconfigured(&self, configured: HashSet<&str>) {
         let forgotten: Vec<String> = {
             let mut states = self.inner.states.lock().expect("state lock");
             let gone: Vec<String> = states
@@ -557,8 +615,14 @@ impl Feeds {
             .lock()
             .expect("plan lock")
             .retain(|name, _| configured.contains(name.as_str()));
+        self.inner
+            .planned_agents
+            .lock()
+            .expect("plan lock")
+            .retain(|name, _| configured.contains(name.as_str()));
         for name in &forgotten {
             let _ = fs::remove_file(self.held_path(name));
+            let _ = fs::remove_file(self.agent_held_path(name));
             info!(feed = %name, "Forgot a feed that left the configuration; its file stays");
         }
         let feeds = self.clone();
@@ -647,7 +711,9 @@ impl Feeds {
             Some(COUNTRIES_JOB) if ripe => vec![COUNTRIES_JOB.to_owned()],
             Some(ASNS_JOB) if asns => vec![ASNS_JOB.to_owned()],
             Some(name) => {
-                self.source(name)?;
+                if !self.is_agent_source(name) {
+                    self.source(name)?;
+                }
                 vec![name.to_owned()]
             }
             None => config
@@ -655,6 +721,13 @@ impl Feeds {
                 .sources
                 .iter()
                 .map(|source| source.name.clone())
+                .chain(
+                    config
+                        .agents
+                        .sources
+                        .iter()
+                        .map(|source| source.name.clone()),
+                )
                 .collect(),
         };
         if name.is_none() && ripe {
@@ -691,6 +764,9 @@ impl Feeds {
 
     /// Runs one feed now, waiting for a run already under way to end first.
     pub async fn run(&self, name: &str, trigger: Trigger) -> Result<RunRecord, String> {
+        if self.is_agent_source(name) {
+            return self.run_agent(name, trigger).await;
+        }
         let (config, source) = self.source(name)?;
         let lock = self.run_lock(name);
         let _running = lock.lock().await;
@@ -1128,6 +1204,9 @@ impl Feeds {
     /// "Apply anyway" for a result the shrink guard held.
     pub async fn apply_held(&self, name: &str) -> Result<RunRecord, String> {
         self.require_fetching()?;
+        if self.is_agent_source(name) {
+            return self.apply_held_agent(name).await;
+        }
         let (config, source) = self.source(name)?;
         let lock = self.run_lock(name);
         let _running = lock.lock().await;
@@ -1234,6 +1313,7 @@ impl Feeds {
             node_id: config.node_id.clone(),
             fetches_here: fetches_here(&config, self.inner.mode),
             feeds,
+            agents: self.agent_report(),
         }
     }
 
@@ -1286,6 +1366,14 @@ impl Feeds {
                 health(source.name, &source.schedule, state)
             })
             .collect();
+        for source in resolved_agent_sources(&config.agents) {
+            let state = states
+                .sources
+                .get(&source.name)
+                .cloned()
+                .unwrap_or_default();
+            feeds.push(health(source.name, &source.schedule, state));
+        }
         if let Some(resolved) = resolved_countries(&config.feeds)
             && !resolved.ripe_codes().is_empty()
         {
@@ -1443,6 +1531,16 @@ fn open_part(path: &Path, private: bool) -> io::Result<(PathBuf, File)> {
 fn commit(part: &Path, path: &Path) -> io::Result<()> {
     fs::rename(part, path)?;
     File::open(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?.sync_all()
+}
+
+fn write_text_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let (part, file) = open_part(path, false)?;
+    let mut out = BufWriter::new(file);
+    out.write_all(bytes)?;
+    out.into_inner()
+        .map_err(io::IntoInnerError::into_error)?
+        .sync_all()?;
+    commit(&part, path)
 }
 
 fn write_list(path: &Path, header: &Header, set: &mut RangeSet, private: bool) -> io::Result<()> {

@@ -77,6 +77,8 @@ pub struct DitchConfig {
     pub acme: AcmeConfig,
     pub notifications: super::NotificationsConfig,
     pub feeds: super::FeedsConfig,
+    #[serde(default, skip_serializing_if = "super::AgentsConfig::is_empty")]
+    pub agents: super::AgentsConfig,
     pub under_attack: super::UnderAttackConfig,
     pub threats: super::ThreatsConfig,
     pub scan_protection: ScanProtectionConfig,
@@ -187,6 +189,7 @@ impl Default for DitchConfig {
             acme: AcmeConfig::default(),
             notifications: super::NotificationsConfig::default(),
             feeds: super::FeedsConfig::default(),
+            agents: super::AgentsConfig::default(),
             under_attack: super::UnderAttackConfig::default(),
             threats: super::ThreatsConfig::default(),
             scan_protection: ScanProtectionConfig::default(),
@@ -274,8 +277,9 @@ pub struct Ipv6Config {
     pub network_prefix: u8,
     /// `0` turns the wider count off.
     pub network_factor: u64,
-    /// Node setting: listeners on `0.0.0.0` also take IPv6 on one dual-stack socket, and upstreams,
-    /// feeds and notifications dial IPv6 first. Listeners need a restart.
+    /// Node setting: the panel, metrics and cluster listeners on `0.0.0.0` also take IPv6 on one
+    /// dual-stack socket, and upstreams, feeds and notifications dial IPv6 first. The public HTTP,
+    /// HTTPS and QUIC listeners take IPv6 either way. Listeners need a restart.
     pub prefer: bool,
 }
 
@@ -1139,6 +1143,30 @@ pub struct AntiBotConfig {
     /// Only applies once at least one such set is loaded, so that no crawler is refused for want
     /// of a list.
     pub unverified_crawler_action: RuleAction,
+    /// Actions for User-Agent categories without a field of their own: `uptime_monitor`,
+    /// `other_bot` and every custom category. A category without an entry passes.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub agent_rules: std::collections::BTreeMap<String, RuleAction>,
+}
+
+/// The built-in User-Agent categories that [`AntiBotConfig`] gives a field of their own.
+pub const AGENT_CATEGORIES_WITH_FIELDS: [&str; 5] =
+    ["search_crawler", "seo", "ai_crawler", "malicious", "tool"];
+
+impl AntiBotConfig {
+    pub fn validate(&self, scope: &str) -> Result<(), String> {
+        for category in self.agent_rules.keys() {
+            crate::agents::check_category(category).map_err(|reason| {
+                format!("{scope}: anti_bot.agent_rules `{category}`: {reason}")
+            })?;
+            if AGENT_CATEGORIES_WITH_FIELDS.contains(&category.as_str()) {
+                return Err(format!(
+                    "{scope}: anti_bot.agent_rules `{category}`: this category has its own action field"
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1173,6 +1201,7 @@ impl Default for AntiBotConfig {
             ja4_tool_fingerprints: Vec::new(),
             custom_user_agents: Vec::new(),
             unverified_crawler_action: WafAction::Pass.into(),
+            agent_rules: std::collections::BTreeMap::new(),
         }
     }
 }

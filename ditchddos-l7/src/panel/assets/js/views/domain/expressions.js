@@ -8,6 +8,7 @@ const FIELDS = [
   ["asn", "ASN"],
   ["country", t("Country")],
   ["source", t("Source")],
+  ["agent_set", t("User-Agent set")],
   ["user_agent", t("User-Agent")],
   ["uri_path", t("URI path")],
   ["suspect", t("Suspect request")],
@@ -24,6 +25,7 @@ const SOURCES = [
   ["ai_scraper", t("AI scraper")],
   ["scanner", t("Vulnerability scanner")],
   ["cli_tool", t("Command line tool")],
+  ["other_bot", t("Other known crawler")],
 ];
 const SUSPECTS = [
   ["any", t("Any of the below")],
@@ -45,9 +47,16 @@ const placeholders = {
   ip_set: "office-vpn",
   asn: "AS47830",
   country: "PL",
+  agent_set: "seo, ai_crawler, partners",
   user_agent: "curl/",
   uri_path: "/admin",
 };
+
+// The User-Agent categories loaded on this cluster, offered as choices for `agent_set`.
+let agentSets = [];
+export function useAgentCategories(names) {
+  agentSets = names.map((name) => [name, name]);
+}
 
 const opsFor = (fieldName) => (fieldName === "user_agent" || fieldName === "uri_path" ? TEXT_OPS : MEMBERSHIP);
 const isList = (op) => op === "in" || op === "not_in";
@@ -80,14 +89,35 @@ function describeMatch(item) {
   return `${fieldLabel} ${op} ${value}`;
 }
 
+// Mirrors merge_negations in waf/expression.rs: "is not A OR is not B" means "is none of A, B".
+function mergeNegations(parts) {
+  const negated = (part) => part.type === "match" && (part.op === "ne" || part.op === "not_in");
+  const values = (part) => (isList(part.op) ? part.values ?? [] : [part.value]);
+  const merged = [];
+  for (const part of parts) {
+    const first = negated(part) ? merged.find((earlier) => negated(earlier) && earlier.field === part.field) : null;
+    if (!first) {
+      merged.push(negated(part) ? { ...part } : part);
+      continue;
+    }
+    first.values = [...values(first), ...values(part)];
+    first.op = "not_in";
+    first.value = "";
+  }
+  return merged;
+}
+
 export function describe(when) {
   switch (when.type) {
     case "match":
       return describeMatch(when);
     case "not":
       return `NOT (${describe(when.of)})`;
-    default:
-      return when.of.map((part) => (part.type === "match" ? describe(part) : `(${describe(part)})`)).join(when.type === "all" ? " AND " : " OR ");
+    default: {
+      const parts = when.type === "any" ? mergeNegations(when.of) : when.of;
+      if (parts.length === 1) return describe(parts[0]);
+      return parts.map((part) => (part.type === "match" ? describe(part) : `(${describe(part)})`)).join(when.type === "all" ? " AND " : " OR ");
+    }
   }
 }
 
@@ -100,8 +130,9 @@ function conditionRow(item, onChange, onRemove, removable) {
   const holder = el("div.expression-value");
   const drawValue = () => {
     clear(holder);
-    if ((item.field === "source" || item.field === "suspect") && !isList(item.op)) {
-      const options = item.field === "source" ? SOURCES : SUSPECTS;
+    const choices = item.field === "agent_set" && agentSets.length > 0;
+    if ((item.field === "source" || item.field === "suspect" || choices) && !isList(item.op)) {
+      const options = item.field === "source" ? SOURCES : item.field === "suspect" ? SUSPECTS : agentSets;
       if (!options.some(([value]) => value === item.value)) item.value = options[0][0];
       holder.append(select(item.value, options, (value) => {
         item.value = value;

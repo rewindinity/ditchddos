@@ -611,6 +611,13 @@ fn postgres_addr(url: &str) -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], port))
 }
 
+/// The same URL with its host and port replaced, whether or not it named a port.
+fn through(url: &str, addr: SocketAddr) -> String {
+    let (user, rest) = url.split_once('@').expect("a postgres:// URL with a user");
+    let tail = rest.find(['/', '?']).map_or("", |at| &rest[at..]);
+    format!("{user}@{addr}{tail}")
+}
+
 struct Edge {
     _tmp: TempDir,
     server: L7Server,
@@ -743,10 +750,7 @@ async fn a_database_outage_costs_logs_but_neither_requests_nor_counters() {
     let database = Database::new().await;
     let backend = spawn_backend().await;
     let tunnel = Tunnel::spawn(postgres_addr(&server_url())).await;
-    let through_tunnel = database.url.replace(
-        &postgres_addr(&server_url()).to_string(),
-        &tunnel.addr.to_string(),
-    );
+    let through_tunnel = through(&database.url, tunnel.addr);
     assert_ne!(through_tunnel, database.url);
     let edge = start_edge(&through_tunnel, backend).await;
 

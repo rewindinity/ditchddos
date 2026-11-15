@@ -19,9 +19,19 @@ import {
   toggle,
   verdictControl,
 } from "../../ui.js";
+import { countryLabel, countryName, countrySearch } from "../../countries.js";
 import { domainEditor } from "./common.js";
-import { expressionSection, modeSwitch } from "./expressions.js";
-import { language, t } from "../../i18n.js";
+import { expressionSection, modeSwitch, useAgentCategories } from "./expressions.js";
+import { t } from "../../i18n.js";
+
+// Filled by render from /api/agents: categories without an action field of their own.
+let agentCategories = [];
+
+export const AGENT_CATEGORY_NAMES = {
+  uptime_monitor: t("Uptime monitors, by User-Agent"),
+  other_bot: t("Other known crawlers"),
+};
+const agentLabel = (name) => AGENT_CATEGORY_NAMES[name] ?? name;
 
 const MATCH_TYPES = [["exact", t("Exact")], ["prefix", t("Prefix")], ["regex", t("Regex")]];
 const UA_MATCH = [["contains", t("Contains")], ["exact", t("Exact")], ["regex", t("Regex")]];
@@ -56,7 +66,7 @@ function listsSection(waf, touch) {
 }
 
 // A name-to-action map as matrix rows, with a menu that adds a name not used yet.
-function ruleMapRows(rules, names, touch, { addLabel, emptyHint, labelOf = (name) => name, banDefault }) {
+function ruleMapRows(rules, names, touch, { addLabel, emptyHint, labelOf = (name) => name, banDefault, adder }) {
   const holder = el("div.matrix");
   const draw = () => {
     clear(holder);
@@ -81,7 +91,13 @@ function ruleMapRows(rules, names, touch, { addLabel, emptyHint, labelOf = (name
       );
     }
     const unused = names.filter((name) => !(name in rules));
-    if (unused.length > 0) {
+    if (adder) {
+      holder.append(el("div.matrix-row", adder((name) => {
+        rules[name] = "drop";
+        draw();
+        touch();
+      })));
+    } else if (unused.length > 0) {
       holder.append(
         el(
           "div.matrix-row",
@@ -101,6 +117,29 @@ function ruleMapRows(rules, names, touch, { addLabel, emptyHint, labelOf = (name
   return holder;
 }
 
+// A rule needs the country's set, so a country without one joins the RIPEstat list at once; the
+// node fetches a newly listed country without waiting for the schedule.
+async function fetchCountry(code, loaded) {
+  try {
+    const { settings } = await api.countries();
+    const next = structuredClone(settings ?? { provider: "ripe", codes: [], schedule: { every: "24h" } });
+    next.codes ??= [];
+    const assigned = next.codes.includes(code) || code in (next.overrides ?? {});
+    if (!assigned) {
+      next.codes.push(code);
+      await api.saveCountries(next);
+    }
+    loaded.add(code);
+    const source = next.overrides?.[code] ?? next.provider ?? "ripe";
+    if (assigned && source !== "ripe") return;
+    toast(source === "ripe"
+      ? t("{country} is being fetched from RIPEstat", { country: countryName(code) })
+      : t("{country} was added to the country list; its set comes from {source}", { country: countryName(code), source }));
+  } catch (err) {
+    toast(t("{country} could not be added to the country list: {error}", { country: countryName(code), error: err.message }), "bad");
+  }
+}
+
 function networkGroup(waf, sets, touch) {
   waf.asn_rules ??= {};
   const ban = waf.full_drop_ban_secs;
@@ -110,14 +149,7 @@ function networkGroup(waf, sets, touch) {
     .map((set) => (set.name.startsWith("group-") ? `group:${set.name.slice(6)}` : set.name));
   const malicious = sets.filter((set) => set.category === "malicious");
   const feeds = new Set(malicious.filter((set) => set.feed).map((set) => set.name));
-  const regionName = new Intl.DisplayNames([language], { type: "region" });
-  const country = (code) => {
-    try {
-      return `${regionName.of(code)} (${code})`;
-    } catch {
-      return code;
-    }
-  };
+  const loaded = new Set(countries);
 
   return [
     groupTitle(t("Network and geo"), t("Decided from the address alone: countries, AS networks and IP lists.")),
@@ -125,10 +157,16 @@ function networkGroup(waf, sets, touch) {
       t("Countries"),
       t("From the country sets under IP sets. A visitor from a country without a rule gets the action for every other country."),
       ruleMapRows(waf.geoip_rules, countries, touch, {
-        addLabel: t("Add a country"),
-        emptyHint: t("Load country sets under IP sets first."),
-        labelOf: country,
+        labelOf: countryLabel,
         banDefault: ban,
+        adder: (add) => countrySearch((code) => {
+          add(code);
+          if (!loaded.has(code)) fetchCountry(code, loaded);
+        }, {
+          exclude: () => Object.keys(waf.geoip_rules),
+          note: (code) => (loaded.has(code) ? "" : t("fetched from RIPEstat")),
+          placeholder: t("Add a country by name or code"),
+        }),
       }),
       el("div.matrix", matrixRow(t("Every other country"), null, verdictControl(waf.geoip_default_action, (value) => {
         waf.geoip_default_action = value;
@@ -278,6 +316,16 @@ function botsGroup(waf, sets, touch, shared) {
           }, t("Action for {label}", { label }), { defaultBanSecs: ban })),
         ),
       ),
+    ),
+    panel(
+      t("Other User-Agent categories"),
+      t("Uptime monitors, other known crawlers and the categories you add under IP sets, User-Agent sets. A category without a row passes. A User-Agent is easy to fake, so allow by address where you can."),
+      ruleMapRows(bots.agent_rules ??= {}, agentCategories, touch, {
+        addLabel: t("Add a category"),
+        emptyHint: t("Add User-Agent sets under IP sets first."),
+        labelOf: agentLabel,
+        banDefault: ban,
+      }),
     ),
     panel(
       t("Custom User-Agents"),
@@ -573,7 +621,11 @@ export async function render(root, { domain: name }) {
   let sets = [];
   let shared = { ja4_tool_fingerprints: [], scan_protection: { enabled: true, threshold: 50, window_secs: 60, ban_secs: 3600 } };
   try {
-    [sets, shared] = await Promise.all([api.ipSets(), api.settings()]);
+    let agents;
+    [sets, shared, agents] = await Promise.all([api.ipSets(), api.settings(), api.agents().catch(() => null)]);
+    const categories = agents?.categories ?? [];
+    agentCategories = categories.filter((category) => !category.own_field).map((category) => category.name);
+    useAgentCategories(categories.map((category) => category.name));
   } catch (err) {
     root.append(notice("bad", t("IP sets could not be loaded"), err.message));
   }

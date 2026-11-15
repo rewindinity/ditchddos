@@ -131,7 +131,9 @@ impl FeedCategory {
 pub enum FeedFormat {
     /// The `.cidr` grammar, dashed ranges included.
     Plain,
-    /// The first whitespace-separated field of each line that is an address or prefix.
+    /// The first field of each line that is an address or prefix, with fields split by
+    /// whitespace, commas, semicolons or `|`, as in tables and CSV lists. A line without digits is
+    /// a header.
     Columns,
     /// Every quoted string that is an address or prefix, wherever it sits, as in the JSON lists
     /// search engines publish for their crawlers.

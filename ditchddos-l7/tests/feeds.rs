@@ -906,6 +906,128 @@ fn ripe_answer(ipv4: &[&str], ipv6: &[&str]) -> Route {
 }
 
 #[tokio::test]
+async fn a_user_agent_source_is_normalized_guarded_and_loaded() {
+    let server = ListServer::start(None).await;
+    server.serve(
+        "/agents.csv",
+        Route::list(
+            "http_user_agent,metadata_fp_risk\n\
+             *EvilScanner*,low\n\
+             AcmeRipper/*,none\n\
+             *Chrome*,low\n\
+             curl/*,high\n",
+            Some("\"v1\""),
+        ),
+    );
+    let node = Node::start(json!({})).await;
+    let mut config = (*node.engine.snapshot()).clone();
+    config.agents = serde_json::from_value(json!({ "sources": [{
+        "name": "suspicious",
+        "category": "malicious",
+        "url": server.url("/agents.csv"),
+        "allow_insecure": true,
+        "format": "csv",
+        "syntax": "glob",
+        "keep": { "column": "metadata_fp_risk", "values": ["none", "low"] },
+        "min_entries": 2,
+    }] }))
+    .expect("agents");
+    validate_config(&config).expect("valid");
+    node.engine.save_local(config).expect("save");
+
+    let run = node.update("suspicious").await;
+    assert_eq!(run.outcome, Outcome::Updated, "{:?}", run.error);
+    assert_eq!(run.entries_after, 3);
+    let file = node.layout.agents_dir().join("malicious/suspicious.txt");
+    let written = std::fs::read_to_string(&file).expect("set file");
+    assert!(
+        written.contains("User-Agent source `suspicious`"),
+        "{written}"
+    );
+    assert!(
+        written.contains("\n*evilscanner*\nacmeripper/*\n*chrome*\n"),
+        "{written}"
+    );
+
+    let snapshot = node.ip_sets.snapshot();
+    let agents = snapshot.agents();
+    let set = agents
+        .sets()
+        .iter()
+        .find(|set| set.name == "suspicious")
+        .expect("loaded");
+    assert_eq!(
+        (set.patterns, set.browser_matches),
+        (2, 1),
+        "*chrome* matches browsers"
+    );
+    assert!(agents.has(agents.classify(b"AcmeRipper/2.0"), "malicious"));
+
+    let again = node.update("suspicious").await;
+    assert_eq!(again.outcome, Outcome::NotModified);
+    let report = node.feeds.report();
+    assert_eq!(report.agents.len(), 1);
+    assert_eq!(report.agents[0].file, "malicious/suspicious.txt");
+
+    server.serve(
+        "/agents.csv",
+        Route::list(
+            "http_user_agent,metadata_fp_risk\n*Only*,low\n",
+            Some("\"v2\""),
+        ),
+    );
+    let refused = node.update("suspicious").await;
+    assert_eq!(refused.outcome, Outcome::Rejected, "below min_entries");
+    assert!(file.is_file(), "the previous set stays");
+}
+
+#[tokio::test]
+async fn a_country_added_later_is_fetched_at_once_and_alone() {
+    let ripe = ListServer::start(None).await;
+    ripe.serve(&ripe_path("PL"), ripe_answer(&["45.10.0.0/16"], &[]));
+    ripe.serve(&ripe_path("DE"), ripe_answer(&["45.20.0.0/16"], &[]));
+    let node = Node::start_ripe(
+        json!({ "countries": { "codes": ["PL"], "schedule": { "every": "24h" } } }),
+        &ripe,
+    )
+    .await;
+    let service = node.feeds.spawn();
+    let wait_for = |iso: &'static str| {
+        let node = &node;
+        async move {
+            for _ in 0..100 {
+                if node.has_country_file(iso) && !node.feeds.countries_running() {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            false
+        }
+    };
+    assert!(wait_for("PL").await, "the first run fills PL");
+
+    let mut config = (*node.engine.snapshot()).clone();
+    config
+        .feeds
+        .countries
+        .as_mut()
+        .expect("countries")
+        .codes
+        .push("DE".into());
+    node.engine.save_local(config).expect("save");
+    let filled = wait_for("DE").await;
+    service.shutdown().await;
+
+    assert!(filled, "DE is fetched without waiting a day");
+    assert_eq!(node.country("45.20.1.1").as_deref(), Some("DE"));
+    assert_eq!(
+        ripe.requests(&ripe_path("PL")),
+        1,
+        "PL is not fetched again"
+    );
+}
+
+#[tokio::test]
 async fn country_sets_come_from_ripestat_one_country_at_a_time() {
     let ripe = ListServer::start(None).await;
     ripe.serve(

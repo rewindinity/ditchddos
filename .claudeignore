@@ -1,0 +1,25 @@
+# Build output
+**/target/
+ditchddos-l3/build/
+**/*.o
+
+# Lockfiles and archives
+**/Cargo.lock
+*.tgz
+
+# Legacy and data
+old/
+ditchddos-l7/tests/data/
+ditchddos-l7/src/waf/lfi_targets.txt
+ditchddos-l7/src/panel/assets/vendor/
+**/*.woff2
+
+# Planning docs and tooling
+plan*.md
+audit.md
+security-review.md
+optimization-review.md
+.agents/
+.claude/skills/
+skills/
+skills-lock.json

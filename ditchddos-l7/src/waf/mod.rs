@@ -87,6 +87,34 @@ pub struct WafRequest<'a> {
     pub policy: Option<&'a DomainPolicy>,
     pub path: RequestPath<'a>,
     pub clearance: ClearanceCheck<'a>,
+    pub agent: AgentCategories,
+}
+
+/// The User-Agent's categories, worked out when a rule first asks and kept for the others.
+#[derive(Debug, Default)]
+pub struct AgentCategories(std::cell::OnceCell<crate::agents::AgentMatch>);
+
+impl<'a> WafRequest<'a> {
+    /// The loaded User-Agent sets, or the built-in ones where no IP sets are loaded.
+    #[must_use]
+    pub fn agent_sets(&self) -> &'a crate::agents::AgentSnapshot {
+        match self.ip_sets {
+            Some(lookup) => lookup.agents(),
+            None => crate::agents::AgentSnapshot::builtin_ref(),
+        }
+    }
+
+    #[must_use]
+    pub fn agent_match(&self) -> crate::agents::AgentMatch {
+        *self.agent.0.get_or_init(|| {
+            let agent = self
+                .req
+                .headers()
+                .get(http::header::USER_AGENT)
+                .map_or(&[][..], |agent| agent.as_bytes().trim_ascii());
+            self.agent_sets().classify(agent)
+        })
+    }
 }
 
 impl WafRequest<'_> {
@@ -398,6 +426,7 @@ impl WafEngine {
             ip_sets: ip_sets.as_ref().map(|sets| sets.lookup(client_ip)),
             policy: ctx.domain_index().and_then(|index| compiled.domain(index)),
             path: RequestPath::parse(req.uri()),
+            agent: AgentCategories::default(),
             clearance: if is_verify_path(req.uri().path()) {
                 // Clients under challenge must reach it. It ends in the handler and never at the
                 // backend, and every drop and rate limit still applies on the way.
@@ -675,6 +704,7 @@ mod tests {
             ctx: &ctx,
             client_ip: ctx.connection().peer_addr.ip(),
             ip_sets: None,
+            agent: AgentCategories::default(),
             policy: None,
             path: RequestPath::parse(req.uri()),
             clearance: ClearanceCheck::default(),

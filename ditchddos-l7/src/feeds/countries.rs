@@ -1062,6 +1062,25 @@ impl Feeds {
     }
 
     /// The next run of the RIPEstat job, worked out again whenever its definition changes.
+    /// RIPEstat countries added since the last plan that were never fetched here, so that a
+    /// country picked in the panel gets its set now and not at the next scheduled run. Empty on
+    /// the first plan, which keeps the boot delay, and for a manual schedule.
+    pub(super) fn added_countries(&self, resolved: &ResolvedCountries) -> Vec<String> {
+        let planned = self.inner.planned_countries.lock().expect("plan lock");
+        if planned.is_none()
+            || planned.as_ref() == Some(resolved)
+            || resolved.schedule == Schedule::Manual
+        {
+            return Vec::new();
+        }
+        let states = self.inner.states.lock().expect("state lock");
+        resolved
+            .ripe_codes()
+            .into_iter()
+            .filter(|iso| !states.countries.contains_key(iso))
+            .collect()
+    }
+
     pub(super) fn plan_countries(
         &self,
         config: &DitchConfig,

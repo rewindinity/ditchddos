@@ -345,17 +345,20 @@ impl L7ServerBuilder {
             }
         };
 
-        let prefer_ipv6 = self.config_engine.load().ipv6.prefer;
+        // Browsers race IPv6 and IPv4 (RFC 8305) and stay on whichever answers, so a site whose
+        // AAAA record points here must take IPv6 on the public ports, QUIC included, whatever
+        // `ipv6.prefer` says. A kernel without IPv6 falls back to an IPv4 socket.
+        let dual_stack = true;
         // One accept loop for each worker, so that a connection flood is not met by a single core.
         let acceptors = tokio::runtime::Handle::current().metrics().num_workers();
-        let (http_listeners, http_addr) = listen_group(requested_http, prefer_ipv6, acceptors)?;
+        let (http_listeners, http_addr) = listen_group(requested_http, dual_stack, acceptors)?;
 
         let quic_base = policy_matrix.quic_server_config();
         let quic_cids = self.quic_cids.unwrap_or_else(|| QuicCidKeys::new(None));
         let (https_listeners, https_tcp_addr, quic_endpoint, https_udp_addr) =
             bind_https_tcp_and_quic_udp(
                 requested_https,
-                prefer_ipv6,
+                dual_stack,
                 acceptors,
                 quic::server_config(quic_base.clone(), &self.config_engine.load()),
                 &quic_cids,

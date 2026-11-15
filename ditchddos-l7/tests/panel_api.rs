@@ -969,8 +969,13 @@ async fn a_bad_upload_never_replaces_a_good_list() {
             StatusCode::UNPROCESSABLE_ENTITY,
         ),
         (
-            "/api/ipsets/malicious/evil.txt",
+            "/api/ipsets/malicious/evil.exe",
             b"192.0.2.0/24\n".to_vec(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            "/api/ipsets/malicious/empty.csv",
+            b"dest_ip,dest_port\nnot-an-address-1,80\n".to_vec(),
             StatusCode::UNPROCESSABLE_ENTITY,
         ),
         (
@@ -993,6 +998,36 @@ async fn a_bad_upload_never_replaces_a_good_list() {
         "192.0.2.0/24\n"
     );
     assert!(harness.layout.config_file().exists());
+    assert!(
+        !harness
+            .layout
+            .ipsets_malicious_dir()
+            .join("empty.cidr")
+            .exists()
+    );
+
+    let reply = harness
+        .send(
+            Method::PUT,
+            "/api/ipsets/malicious/proxies.csv",
+            b"dest_ip,dest_port\n198.51.100.7,8080\n\"2001:db8::1\",443\n".to_vec(),
+            &call,
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+    let stored = fs::read_to_string(harness.layout.ipsets_malicious_dir().join("proxies.cidr"))
+        .expect("normalized file");
+    assert!(
+        stored.ends_with("198.51.100.7/32\n2001:db8::1/128\n"),
+        "{stored}"
+    );
+    assert!(
+        !harness
+            .layout
+            .ipsets_malicious_dir()
+            .join("proxies.csv")
+            .exists()
+    );
 }
 
 #[tokio::test]
@@ -2672,7 +2707,10 @@ async fn feeds_are_listed_updated_on_request_and_own_their_files() {
             "betterstack",
             "bitwire_inbound",
             "googlebot",
-            "bingbot"
+            "bingbot",
+            "tor_exit",
+            "open_proxies",
+            "nordvpn"
         ]
     );
     assert_eq!(view["nodes"][0]["node"], "edge-1");

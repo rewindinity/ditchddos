@@ -63,9 +63,13 @@ impl Panel {
 
     fn known_feed(&self, name: &str) -> Result<(), Refusal> {
         let config = self.context.engine.load();
-        if resolved_sources(&config.feeds)
+        let agent_source = crate::feeds::resolved_agent_sources(&config.agents)
             .iter()
-            .any(|source| source.name == name)
+            .any(|source| source.name == name);
+        if agent_source
+            || resolved_sources(&config.feeds)
+                .iter()
+                .any(|source| source.name == name)
         {
             Ok(())
         } else {

@@ -77,6 +77,8 @@ pub struct IpSetSnapshot {
     memberships: Vec<Membership>,
     sets: Vec<IpSetInfo>,
     has_bots: bool,
+    /// Loaded and swapped together with the networks, so one reload path serves both.
+    agents: std::sync::Arc<crate::agents::AgentSnapshot>,
 }
 
 impl IpSetSnapshot {
@@ -106,9 +108,21 @@ impl IpSetSnapshot {
             memberships: Vec::new(),
             sets,
             has_bots,
+            agents: crate::agents::AgentSnapshot::builtin(),
         };
         snapshot.insert_sorted_entries(&entries);
         snapshot
+    }
+
+    #[must_use]
+    pub fn with_agents(mut self, agents: std::sync::Arc<crate::agents::AgentSnapshot>) -> Self {
+        self.agents = agents;
+        self
+    }
+
+    #[must_use]
+    pub fn agents(&self) -> &crate::agents::AgentSnapshot {
+        &self.agents
     }
 
     fn insert_sorted_entries(&mut self, entries: &[(IpNetwork, usize)]) {
@@ -271,6 +285,11 @@ impl<'a> IpSetLookup<'a> {
     #[must_use]
     pub const fn bots_known(&self) -> bool {
         self.snapshot.has_bots
+    }
+
+    #[must_use]
+    pub fn agents(&self) -> &'a crate::agents::AgentSnapshot {
+        &self.snapshot.agents
     }
 
     pub fn sets(&self) -> impl Iterator<Item = &'a IpSetInfo> + use<'a> {

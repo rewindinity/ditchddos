@@ -21,6 +21,8 @@ import {
   toast,
   toggle,
 } from "../ui.js";
+import { countryChips, countryLabel } from "../countries.js";
+import { agentsTab } from "./agents.js";
 import { t, tn } from "../i18n.js";
 
 const CATEGORIES = [
@@ -66,7 +68,7 @@ function fill(node, ...children) {
 }
 
 // The preview comes from the node's own cron parser, so it shows exactly when the feed will run.
-function scheduleControls(initial, onChange, of = "feed") {
+export function scheduleControls(initial, onChange, of = "feed") {
   let choice = "manual";
   let cron = "15 */6 * * *";
   let zone = "utc";
@@ -139,7 +141,7 @@ function scheduleControls(initial, onChange, of = "feed") {
   return node;
 }
 
-function historyDialog(title, records) {
+export function historyDialog(title, records) {
   formDialog({
     title,
     fields: [
@@ -178,7 +180,7 @@ const FEED_STATUS = {
   pending: ["idle", t("Not fetched yet")],
 };
 
-function statusCell(status, state, running) {
+export function statusCell(status, state, running) {
   if (running) return statusDot("idle", t("Running"));
   const [kind, label] = FEED_STATUS[status] ?? FEED_STATUS.pending;
   const detail = status === "held" ? state?.held?.reason : state?.last_error;
@@ -199,7 +201,7 @@ function changeLine(state) {
 }
 
 // A view per node; this node's when it fetches, else the first that answered.
-function pickReport(nodes) {
+export function pickReport(nodes) {
   return (nodes ?? []).find((node) => node.local && node.report?.fetches_here)?.report
     ?? (nodes ?? []).find((node) => node.report?.fetches_here)?.report
     ?? (nodes ?? []).find((node) => node.report)?.report;
@@ -221,7 +223,7 @@ const FEED_CATEGORIES = [
 ];
 const FEED_FORMATS = [
   ["plain", t("One address, prefix or range per line")],
-  ["columns", t("The first address or prefix on each line")],
+  ["columns", t("The first address on each line, also from CSV tables")],
   ["json", t("JSON, such as a search engine's crawler list")],
   ["csv", t("A country CSV database")],
   ["archive", t("A .tar.gz or .zip of country files")],
@@ -489,9 +491,8 @@ function countriesDialog(settings, feedNames, save) {
   formDialog({
     title: t("Countries"),
     fields: [
-      field(t("Country codes"), linesInput(draft.codes ?? [], (lines) => {
-        draft.codes = lines.flatMap((line) => line.split(/[\s,]+/)).map((code) => code.trim().toUpperCase()).filter(Boolean);
-      }, { class: "input mono", rows: 3, placeholder: "PL, DE, CN" }), t("ISO 3166-1 codes, separated by commas, spaces or lines.")),
+      field(t("Countries"), countryChips(draft.codes ?? [], (codes) => { draft.codes = codes; }),
+        t("Type a country's name, in the panel's language or in English, or its two-letter code. With RIPEstat as the source, a newly added country is fetched right after saving.")),
       field(t("Source"), select(draft.provider ?? "ripe", providers, (value) => { draft.provider = value; })),
       field(t("Other sources for some countries"), linesInput(overrides, (lines) => { overrides = lines; }, { class: "input mono", rows: 2, placeholder: "PL=upload" }), t("One per line: code=source.")),
       scheduleControls(draft.schedule ?? { every: "24h" }, (schedule) => { draft.schedule = schedule; }, "ripestat"),
@@ -682,7 +683,7 @@ function countriesSection(onChanged) {
         ? empty(t("No countries yet"), t("Choose countries for RIPEstat to fill, import a database, or upload a country file below."))
         : table(
             [
-              { title: t("Country"), mono: true, cell: (country) => country.iso },
+              { title: t("Country"), cell: (country) => countryLabel(country.iso) },
               {
                 title: t("Source"),
                 cell: (country) => ({ ripe: t("RIPEstat"), upload: t("Uploaded") })[country.provider] ?? (country.provider ? t("Feed {provider}", { provider: country.provider }) : t("Uploaded")),
@@ -896,7 +897,7 @@ function uploadSection(refresh, initial = "malicious") {
   const draft = { category: initial, file: null, xdp: false };
   const picker = el("input", {
     type: "file",
-    accept: ".cidr,.txt",
+    accept: ".cidr,.txt,.csv,.tsv,.json,text/plain,text/csv,application/json",
     onchange: (event) => {
       [draft.file] = event.target.files;
     },
@@ -906,7 +907,7 @@ function uploadSection(refresh, initial = "malicious") {
 
   return section(
     t("Upload a list"),
-    t("One IP, subnet or range (a.b.c.d-e.f.g.h) per line. Lines starting with # or ; are ignored. Uploading a name that exists replaces it."),
+    t("A .cidr file holds one IP, subnet or range (a.b.c.d-e.f.g.h) per line. A .txt, .csv or .json list is rewritten as .cidr: the first address on each line or row is kept, and in JSON every quoted address. Uploading a name that exists replaces it."),
     el(
       "div.field-grid",
       field(t("File"), picker),
@@ -920,11 +921,12 @@ function uploadSection(refresh, initial = "malicious") {
     xdpToggle,
     button(t("Upload list"), async () => {
       if (!draft.file) {
-        toast(t("Choose a .cidr or .txt file first."), "bad");
+        toast(t("Choose a .cidr, .txt, .csv or .json file first."), "bad");
         return;
       }
       const sets = await api.uploadIpSet(draft.category, draft.file.name, draft.file, draft.xdp);
-      const uploaded = sets.find((set) => set.category === draft.category && set.file === draft.file.name);
+      const stored = /\.cidr$/i.test(draft.file.name) ? draft.file.name : `${draft.file.name.replace(/\.[^.]*$/, "")}.cidr`;
+      const uploaded = sets.find((set) => set.category === draft.category && set.file === stored);
       if (draft.xdp && uploaded?.preset_enabled === false) {
         const preset = PRESET_SWITCHES[draft.category][1];
         toast(t("Uploaded {name}. It goes to XDP once {preset} is on under XDP filtering", { name: draft.file.name, preset }), "warn");
@@ -1024,6 +1026,7 @@ const TABS = [
   ["uptime", t("Uptime monitors"), ["uptime"]],
   ["proxies", t("Trusted proxies"), ["proxies"]],
   ["custom", t("Your IP sets"), ["malicious"], (set) => !set.feed],
+  ["agents", t("User-Agent sets"), []],
   ["feeds", t("Feeds & presets"), []],
 ];
 
@@ -1130,6 +1133,7 @@ export async function render(root, [requested]) {
   if (key === "feeds") sections.push(feedsSection(refreshSets));
   if (key === "countries") sections.push(countriesSection(refreshSets));
   if (key === "asn") sections.push(asnsSection(refreshSets));
+  if (key === "agents") sections.push(agentsTab());
   const uploadsHere = ["countries", "asn", "bots", "uptime", "proxies", "custom", "threats"].includes(key);
   const uploadCategory = { countries: "geoip", asn: "asn", bots: "bots", uptime: "uptime", proxies: "proxies", custom: "malicious", threats: "malicious" }[key];
   const feedLink = ["threats", "bots", "uptime"].includes(key)

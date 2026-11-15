@@ -120,7 +120,7 @@ export async function render(root) {
         },
       ], shown, { rowKey: (record) => record.ip });
 
-    holder.replaceChildren(
+    holder.replaceChildren(...[
       el(
         "div.table-tools",
         searchInput(state.search, (value) => {
@@ -169,7 +169,7 @@ export async function render(root) {
       data.total > data.records.length
         ? notice("info", t("Showing the {shown} worst of {total} addresses", { shown: count(data.records.length), total: count(data.total) }), t("Exports include every address."))
         : null,
-    );
+    ].filter(Boolean));
   }
 
   root.append(

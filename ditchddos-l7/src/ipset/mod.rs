@@ -62,6 +62,9 @@ pub enum IpSetError {
 
     #[error("IP set loader task failed: {0}")]
     LoaderTask(#[from] tokio::task::JoinError),
+
+    #[error("User-Agent sets: {0}")]
+    Agents(#[from] crate::agents::AgentSetError),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,6 +74,7 @@ pub struct IpSetReloadReport {
     pub ipv4_prefixes: usize,
     pub ipv6_prefixes: usize,
     pub invalid_lines: usize,
+    pub agent_patterns: usize,
     pub elapsed: Duration,
 }
 
@@ -81,6 +85,7 @@ pub type SetKey = (IpSetCategory, String);
 #[derive(Debug)]
 struct Inner {
     sources: IpSetSources,
+    agents_dir: Option<PathBuf>,
     xdp_only: ArcSwap<BTreeSet<SetKey>>,
     current: ArcSwap<IpSetSnapshot>,
     /// Stops a slower, older reload from overwriting the result of a newer one.
@@ -116,10 +121,13 @@ impl IpSetManager {
             (IpSetCategory::Bots, layout.ipsets_bots_dir().to_path_buf()),
         ];
 
-        let (snapshot, _) = build_off_runtime(sources.clone(), BTreeSet::new(), 1).await?;
+        let agents_dir = Some(layout.agents_dir().to_path_buf());
+        let (snapshot, _) =
+            build_off_runtime(sources.clone(), agents_dir.clone(), BTreeSet::new(), 1).await?;
         Ok(Self {
             inner: Arc::new(Inner {
                 sources,
+                agents_dir,
                 xdp_only: ArcSwap::default(),
                 current: ArcSwap::from_pointee(snapshot),
                 reload_lock: Mutex::new(()),
@@ -154,8 +162,10 @@ impl IpSetManager {
 
         let generation = self.load().generation() + 1;
         let sources = self.inner.sources.clone();
+        let agents_dir = self.inner.agents_dir.clone();
         let xdp_only = BTreeSet::clone(&self.inner.xdp_only.load());
-        let (snapshot, report) = build_off_runtime(sources, xdp_only, generation).await?;
+        let (snapshot, report) =
+            build_off_runtime(sources, agents_dir, xdp_only, generation).await?;
 
         self.inner.current.store(Arc::new(snapshot));
         self.inner.changes.send_replace(());
@@ -186,14 +196,19 @@ impl IpSetManager {
 
 async fn build_off_runtime(
     sources: IpSetSources,
+    agents_dir: Option<PathBuf>,
     xdp_only: BTreeSet<SetKey>,
     generation: u64,
 ) -> Result<(IpSetSnapshot, IpSetReloadReport), IpSetError> {
-    tokio::task::spawn_blocking(move || build_snapshot(&sources, &xdp_only, generation)).await?
+    tokio::task::spawn_blocking(move || {
+        build_snapshot(&sources, agents_dir.as_deref(), &xdp_only, generation)
+    })
+    .await?
 }
 
 fn build_snapshot(
     sources: &IpSetSources,
+    agents_dir: Option<&Path>,
     xdp_only: &BTreeSet<SetKey>,
     generation: u64,
 ) -> Result<(IpSetSnapshot, IpSetReloadReport), IpSetError> {
@@ -204,7 +219,14 @@ fn build_snapshot(
         load_category(*category, dir, xdp_only, &mut loaded)?;
     }
 
-    let snapshot = IpSetSnapshot::build(generation, loaded);
+    let agents = match agents_dir {
+        Some(dir) => Arc::new(crate::agents::AgentSnapshot::build(
+            crate::agents::load_dir(dir)?,
+        )?),
+        None => crate::agents::AgentSnapshot::builtin(),
+    };
+    let agent_patterns = agents.sets().iter().map(|set| set.patterns).sum();
+    let snapshot = IpSetSnapshot::build(generation, loaded).with_agents(agents);
     let (ipv4_prefixes, ipv6_prefixes) = snapshot.prefix_counts();
     let report = IpSetReloadReport {
         generation,
@@ -212,6 +234,7 @@ fn build_snapshot(
         ipv4_prefixes,
         ipv6_prefixes,
         invalid_lines: snapshot.sets().iter().map(|set| set.invalid_lines).sum(),
+        agent_patterns,
         elapsed: started.elapsed(),
     };
 

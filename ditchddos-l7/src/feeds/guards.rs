@@ -105,8 +105,14 @@ impl ListParser {
                 if data.is_empty() {
                     return;
                 }
-                match data.split_whitespace().find_map(parse_cidr_entry) {
+                let found = data
+                    .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '|'))
+                    .map(|field| field.trim_matches(|c| c == '"' || c == '\''))
+                    .find_map(parse_cidr_entry);
+                match found {
                     Some(network) => self.add(network),
+                    // A CSV header such as `dest_ip,dest_port` names columns and lists nothing.
+                    None if !data.bytes().any(|byte| byte.is_ascii_digit()) => {}
                     None => self.invalid(data),
                 }
             }
@@ -192,10 +198,80 @@ pub fn apply(parsed: ListParser, protected: Option<&RangeSet>) -> Guarded {
     }
 }
 
+/// An uploaded list in another format, rewritten in the `.cidr` grammar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NormalizedList {
+    pub text: String,
+    pub entries: u64,
+    pub invalid_lines: u64,
+    pub first_invalid: Option<String>,
+    pub too_broad: u64,
+}
+
+/// `json` takes every quoted address; any other format reads each line as `.cidr` first and then as
+/// a table, so that plain lists, ranges, CSV and `host address` lines all work. Prefixes broader
+/// than a /8 or a /16 are left out, as in feeds.
+#[must_use]
+pub fn normalize_ip_upload(bytes: &[u8], json: bool) -> NormalizedList {
+    let format = if json {
+        FeedFormat::Json
+    } else {
+        FeedFormat::Columns
+    };
+    let mut parser = ListParser::with_format(format, 8, 16);
+    let text = String::from_utf8_lossy(bytes);
+    for line in text.lines() {
+        if json {
+            parser.line(line.as_bytes());
+            continue;
+        }
+        let data = line.trim().trim_start_matches('\u{feff}');
+        match classify_cidr_line(data) {
+            CidrLine::Blank => {}
+            CidrLine::Network(network) => parser.add(network),
+            CidrLine::Range(start, end) => parser.add_range(start, end),
+            CidrLine::Invalid(_) => parser.line(data.as_bytes()),
+        }
+    }
+    let (invalid_lines, first_invalid, too_broad) = (
+        parser.invalid_lines,
+        parser.first_invalid.clone(),
+        parser.too_broad,
+    );
+    let mut guarded = apply(parser, None);
+    let mut out = String::new();
+    guarded.set.for_each_network(|network| {
+        out.push_str(&network.to_string());
+        out.push('\n');
+    });
+    NormalizedList {
+        text: out,
+        entries: guarded.entries,
+        invalid_lines,
+        first_invalid,
+        too_broad,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::{FeedCategory, FeedSourceConfig};
+
+    #[test]
+    fn uploads_in_any_format_become_cidr_lines() {
+        let csv = normalize_ip_upload(
+            b"dest_ip,dest_port\n203.0.113.7,8080\n\"2001:db8::1\",443\n198.51.100.0-198.51.100.3\n10.0.0.0/4\nnope 1\n",
+            false,
+        );
+        assert_eq!(
+            csv.text,
+            "198.51.100.0/30\n203.0.113.7/32\n2001:db8::1/128\n"
+        );
+        assert_eq!((csv.entries, csv.too_broad, csv.invalid_lines), (3, 1, 1));
+        let json = normalize_ip_upload(br#"{"prefixes": [{"ipv4Prefix": "192.0.2.0/24"}]}"#, true);
+        assert_eq!(json.text, "192.0.2.0/24\n");
+    }
 
     fn parser(format: FeedFormat) -> ListParser {
         let source = FeedSourceConfig {
@@ -241,6 +317,28 @@ mod tests {
             ["45.1.2.3/32", "52.207.41.187/32", "2a01:4f8::1/128"]
         );
         assert_eq!(guarded.entries, 3);
+    }
+
+    #[test]
+    fn columns_read_csv_lists_and_skip_their_header() {
+        let mut parser = parser(FeedFormat::Columns);
+        feed(
+            &mut parser,
+            "dest_ip,dest_port,metadata_comment\n\
+             1.0.171.213,8080,\"PROXY_ALL_openproxy_list.csv, other.csv\"\n\
+             \"2620:7:6003::141\";443\n\
+             204.8.96.141|9001\n\
+             not-an-address-42,1\n",
+        );
+        assert_eq!(
+            (parser.invalid_lines, parser.first_invalid.clone()),
+            (1, Some("not-an-address-42,1".into()))
+        );
+        let mut guarded = apply(parser, None);
+        assert_eq!(
+            listed(&mut guarded),
+            ["1.0.171.213/32", "204.8.96.141/32", "2620:7:6003::141/128"]
+        );
     }
 
     #[test]

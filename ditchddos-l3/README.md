@@ -5,6 +5,24 @@ and attaches through pinned BPF links, so filtering continues after the tool exi
 the L7 backend is running. When the backend runs, it opens the same maps, writes its bans there and
 drives the presets from `config.json`.
 
+This is the detailed reference for the filter. For an overview of the project and a quick start,
+see the [top-level README](../README.md); for the L7 backend and its `xdp` configuration section,
+see [`ditchddos-l7`](../ditchddos-l7/README.md).
+
+**Contents:** [Build](#build) · [Use](#use) · [CLI reference](#cli-reference) ·
+[Access for the L7 service](#access-for-the-l7-service) · [Filters](#filters) ·
+[SYN proxy](#syn-proxy) · [QUIC validation](#quic-validation) · [Reloading](#reloading) ·
+[Shared maps](#shared-maps) · [L7 set sync](#l7-set-sync) · [Monitoring](#monitoring) · [Test](#test)
+
+### What it drops, in order
+
+1. Frames and IP headers that are not sane, including TCP or UDP headers cut short.
+2. Sources whose longest matching CIDR entry is a drop list (geoblock, malicious, ASN, manual
+   block); `trust` and `pass` entries exempt them.
+3. Banned addresses and, for IPv6, banned prefixes.
+4. Stateless anomalies: reflection ports, impossible TCP flags, bad fragments, TLS and QUIC shapes.
+5. The SYN proxy on protected ports, then per-source buckets for SYNs, ICMP, fragments and bytes.
+
 ## Build
 
 Needs clang, make, the libelf and zlib headers (`libelf-dev zlib1g-dev` on Debian and Ubuntu) and
@@ -25,6 +43,11 @@ make
 sudo make install                          # PREFIX=/usr/local by default
 sudo systemctl enable --now ditchddos-xdp@eth0
 ```
+
+`NOBUILD=1 make install` installs what is already in `BUILD` (default `build/`) without compiling,
+after checking that the binary runs on this host and was built for the same `PREFIX`; prebuilt
+packages from `make package` at the repository root install this way, with libbpf linked in
+statically (`LIBBPF=bundled`).
 
 `make install` puts `ditchddos-xdp` in `$(PREFIX)/bin`, the BPF object in `$(PREFIX)/lib/ditchddos/`
 and `ditchddos-xdp@.service` in `/etc/systemd/system`. The object path is compiled into the tool, so a
@@ -77,6 +100,49 @@ hosting subnet holds other tenants. Attach records what it trusted and removes a
 interface has it; an entry an operator put at the same prefix is kept. It also removes the full
 `pass` entries that earlier versions seeded for all private space. Pass `-B` on a host that shares a
 private segment with untrusted neighbours: it withdraws the trust instead.
+
+## CLI reference
+
+```
+ditchddos-xdp [-d pin_dir] COMMAND
+```
+
+`-d` defaults to `/sys/fs/bpf/ditchddos`. `attach` and `detach` need root; the other commands only
+open the map pins, which root and members of the pin group can do (see
+[Access for the L7 service](#access-for-the-l7-service)).
+
+| Command | What it does |
+| --- | --- |
+| `attach [-o object] [-P preset,…\|none] [-B] [-L] [-g group] [-m 1\|2\|4\|8\|16] IFACE…` | Creates or reuses the pins and attaches XDP and the TC programs. `-P` picks the presets turned on, `-B` withdraws trust from local private prefixes, `-L` forces clsact, `-g` names the group given access, `-m` divides the ban and rate tables. |
+| `detach [IFACE…]` | Stops filtering on the interfaces (all without arguments); maps and contents stay. |
+| `status` | Attach mode per interface, presets, limits, counters, the CIDR hint. |
+| `limit [NAME VALUE]…` | Shows or sets the limits below. |
+| `amp add\|del PORT` | Edits the reflector port list used by `anti_amp`. |
+| `preset NAME on\|off` | Switches a preset. |
+| `ban IP [SECONDS] [ditchddos\|ratelimit\|manual]` | Bans an address; no or `0` seconds is permanent. |
+| `unban IP`, `bans`, `flush ditchddos\|ratelimit\|manual` | Removes one ban, lists bans, removes the bans of one kind. |
+| `cidr add pass\|trust\|geoblock\|malicious\|asn\|manual PREFIX [SET_ID]` | Adds one prefix. |
+| `cidr del PREFIX` | Removes one prefix. |
+| `cidr load KIND SET_ID FILE` | Loads a `.cidr` file, one prefix per line, under a set id. |
+| `synproxy on\|off\|auto\|status`, `budget PPS [BURST]`, `validated PPS [BURST]`, `port add\|del PORT` | See [SYN proxy](#syn-proxy). |
+| `quic on\|off\|status`, `ports PORT…`, `initial PPS [BURST]`, `unknown PPS [BURST]`, `cid PPS [BURST]` | See [QUIC validation](#quic-validation). |
+
+Limits for `limit`, with their defaults:
+
+| Name | Default | Meaning |
+| --- | --- | --- |
+| `rate_bytes`, `rate_burst` | 125 000 000, 250 000 000 | Bytes per second per source (1 Gbit/s), preset `byte_rate` |
+| `syn_pps`, `syn_burst` | 200, 400 | SYNs per second per source, preset `synflood` |
+| `icmp_pps`, `icmp_burst` | 100, 200 | ICMP echo per second per source, preset `icmp` |
+| `icmp_errors` | 0 | Non-zero meters ICMP error messages in the ICMP bucket too, not only echo |
+| `frag_pps`, `frag_burst` | 100, 200 | Fragments per second per source, preset `fragment` |
+| `amp_ephemeral` | `ip_local_port_range` start (32768) | First ephemeral port; `0` drops reflector ports whatever the destination |
+| `v4_prefix`, `v6_prefix` | 32, 64 | Prefix length a bucket counts as one source |
+| `v6_max_ext` | 0 | Extension headers walked before a packet counts as abusive (`l4_anomaly`); `0` means the built-in cap of 4 |
+| `v6_ban_prefix` | 64 | Prefix a prefix ban covers; written by L7 from `ipv6.client_prefix` |
+
+While L7 runs with an `xdp.limits` or `xdp.node_limits` section, it puts its own values back within
+30 seconds (see [L7 set sync](#l7-set-sync)).
 
 ### Attach mode
 
@@ -301,6 +367,15 @@ Their subnets are managed entries of preset `manual_block` (20), whose cell has 
 on. Their addresses go to the ban maps with preset `manual` and `BAN_FLAG_STORED`, and L7 removes
 only flagged entries, so a ban made here with `ditchddos-xdp ban` is never lifted by the sync. While
 an address is banned by hand, a WAF or rate-limit ban does not replace it.
+
+## Monitoring
+
+`ditchddos-xdp status`, `synproxy status` and `quic status` print the counters of `xdp_stats` and
+`xdp_synproxy_stats`. On a host where L7 runs, its Prometheus endpoint exports the same counters as
+`ditchddos_xdp_packets_total{verdict}`, `ditchddos_xdp_dropped_packets_total{preset}`,
+`ditchddos_xdp_synproxy_events_total{event}`, `ditchddos_bans_active{preset}` and a few gauges; see
+[Monitoring with Prometheus](../ditchddos-l7/README.md#monitoring-with-prometheus). The counters
+start when the maps are created, so they survive a re-attach and an L7 restart, but not a reboot.
 
 ## Test
 

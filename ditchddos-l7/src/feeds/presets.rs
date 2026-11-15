@@ -27,7 +27,7 @@ pub struct Preset {
 
 /// Monitor lists matter most for the shrink guard: a truncated one would let a geoblock or a bad
 /// network list drop the monitors, and the site would look down to the people watching it.
-pub const PRESETS: [Preset; 6] = [
+pub const PRESETS: [Preset; 9] = [
     // 103 lines of `wkN-M.hetrixtools.com <IPv4>` on 2026-11-05, with ETag and Last-Modified.
     Preset {
         name: "hetrixtools",
@@ -97,6 +97,44 @@ pub const PRESETS: [Preset; 6] = [
         min_entries: 15,
         max_shrink_milli: 500,
         max_bytes: 1024 * 1024,
+    },
+    // From mthcht/awesome-lists (MIT), CSV with a `dest_ip` header. Bad networks only in the sense
+    // that a domain may want to treat them apart: until a domain's `malicious_rules` names one, the
+    // default action for listed networks applies. Tor exit relays: 7,906 rows,
+    // 2,174 distinct addresses of both families, 139 kB with an ETag, on 2026-11-15.
+    Preset {
+        name: "tor_exit",
+        url: "https://raw.githubusercontent.com/mthcht/awesome-lists/main/Lists/TOR/only_tor_exit_nodes_IP_list.csv",
+        category: FeedCategory::Malicious,
+        format: FeedFormat::Columns,
+        every: "6h",
+        min_entries: 1000,
+        max_shrink_milli: 500,
+        max_bytes: 8 * 1024 * 1024,
+    },
+    // Open HTTP and SOCKS proxies gathered from public lists: 19,038 rows, 13,849 distinct
+    // addresses, 1.17 MB with an ETag, on 2026-11-15. They come and go by the hour, so the shrink
+    // guard is looser than for other lists.
+    Preset {
+        name: "open_proxies",
+        url: "https://raw.githubusercontent.com/mthcht/awesome-lists/main/Lists/PROXY/ALL_PROXY_Lists.csv",
+        category: FeedCategory::Malicious,
+        format: FeedFormat::Columns,
+        every: "12h",
+        min_entries: 3000,
+        max_shrink_milli: 250,
+        max_bytes: 16 * 1024 * 1024,
+    },
+    // NordVPN servers: 7,131 rows, 7,031 distinct addresses, 782 kB with an ETag, on 2026-11-15.
+    Preset {
+        name: "nordvpn",
+        url: "https://raw.githubusercontent.com/mthcht/awesome-lists/main/Lists/VPN/NordVPN/nordvpn_ips_list.csv",
+        category: FeedCategory::Malicious,
+        format: FeedFormat::Columns,
+        every: "24h",
+        min_entries: 3000,
+        max_shrink_milli: 500,
+        max_bytes: 8 * 1024 * 1024,
     },
 ];
 

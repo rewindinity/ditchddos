@@ -191,7 +191,7 @@ export async function render(root, [action]) {
       { rowKey: (row) => row.name },
     );
     frame.classList.add("table-sticky");
-    listHolder.replaceChildren(
+    listHolder.replaceChildren(...[
       found.length === 0 ? empty(t("No domain matches these filters"), t("Clear the search or pick another status.")) : frame,
       pages > 1 ? el(
         "div.pager",
@@ -205,7 +205,7 @@ export async function render(root, [action]) {
           draw();
         }, { name: "bx-chevron-right" }),
       ) : null,
-    );
+    ].filter(Boolean));
   }
 
   root.append(

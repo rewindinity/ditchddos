@@ -175,6 +175,7 @@ pub struct DirectoryLayout {
     ipsets_proxies_dir: PathBuf,
     ipsets_asn_dir: PathBuf,
     ipsets_bots_dir: PathBuf,
+    agents_dir: PathBuf,
     certs_dir: PathBuf,
     certs_acme_dir: PathBuf,
     certs_custom_dir: PathBuf,
@@ -203,6 +204,7 @@ impl DirectoryLayout {
         let ipsets_proxies_dir = ipsets_dir.join("proxies");
         let ipsets_asn_dir = ipsets_dir.join("asn");
         let ipsets_bots_dir = ipsets_dir.join("bots");
+        let agents_dir = base_dir.join("agents");
 
         let certs_dir = base_dir.join("certs");
         let certs_acme_dir = certs_dir.join("acme");
@@ -223,6 +225,7 @@ impl DirectoryLayout {
             ipsets_proxies_dir,
             ipsets_asn_dir,
             ipsets_bots_dir,
+            agents_dir,
             certs_dir,
             certs_acme_dir,
             certs_custom_dir,
@@ -243,6 +246,7 @@ impl DirectoryLayout {
             &self.ipsets_proxies_dir,
             &self.ipsets_asn_dir,
             &self.ipsets_bots_dir,
+            &self.agents_dir,
             &self.certs_dir,
             &self.certs_acme_dir,
             &self.certs_custom_dir,
@@ -423,6 +427,12 @@ impl DirectoryLayout {
     #[must_use]
     pub fn ipsets_bots_dir(&self) -> &Path {
         &self.ipsets_bots_dir
+    }
+
+    /// User-Agent sets, `<category>/<name>.txt`.
+    #[must_use]
+    pub fn agents_dir(&self) -> &Path {
+        &self.agents_dir
     }
 
     /// Ranges of the proxies and load balancers `listeners.trusted_proxies` may name.

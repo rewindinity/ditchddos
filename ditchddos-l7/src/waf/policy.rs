@@ -80,7 +80,7 @@ impl IpList {
     }
 
     pub(super) fn contains(&self, ip: IpAddr) -> bool {
-        self.0.longest_match(ip).is_some()
+        self.0.longest_match(ip.to_canonical()).is_some()
     }
 }
 

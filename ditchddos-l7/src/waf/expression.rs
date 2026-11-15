@@ -29,6 +29,7 @@ enum Check {
     Asns(Vec<String>),
     Countries(Vec<String>),
     Sources(Vec<String>),
+    Agents(Vec<String>),
     Suspects(Vec<Suspect>),
     Equals(Text, Vec<String>),
     Contains(Text, String),
@@ -109,10 +110,54 @@ fn list(predicate: &Predicate) -> Vec<String> {
     }
 }
 
+/// Read literally, `ip is not A OR ip is not B` holds for every client, since A is not B. Whoever
+/// writes it means "is none of A, B", so negated tests of one field in an OR group are joined into
+/// one `not_in` over all their values, in place of the first of them.
+fn merge_negations(of: &[Condition]) -> Vec<Condition> {
+    let negated = |condition: &Condition| match condition {
+        Condition::Match(predicate) if matches!(predicate.op, ExprOp::Ne | ExprOp::NotIn) => {
+            Some(predicate.field)
+        }
+        _ => None,
+    };
+    let mut merged: Vec<Condition> = Vec::with_capacity(of.len());
+    for condition in of {
+        let Some(field) = negated(condition) else {
+            merged.push(condition.clone());
+            continue;
+        };
+        let Condition::Match(predicate) = condition else {
+            continue;
+        };
+        match merged
+            .iter_mut()
+            .find(|earlier| negated(earlier) == Some(field))
+        {
+            Some(Condition::Match(first)) => {
+                let mut values = list(first);
+                values.extend(list(predicate));
+                *first = Predicate {
+                    field,
+                    op: ExprOp::NotIn,
+                    value: String::new(),
+                    values,
+                };
+            }
+            _ => merged.push(condition.clone()),
+        }
+    }
+    merged
+}
+
 fn compile_node(condition: &Condition) -> Result<Node, String> {
     Ok(match condition {
         Condition::All { of } => Node::All(of.iter().map(compile_node).collect::<Result<_, _>>()?),
-        Condition::Any { of } => Node::Any(of.iter().map(compile_node).collect::<Result<_, _>>()?),
+        Condition::Any { of } => Node::Any(
+            merge_negations(of)
+                .iter()
+                .map(compile_node)
+                .collect::<Result<_, _>>()?,
+        ),
         Condition::Not { of } => Node::Not(Box::new(compile_node(of)?)),
         Condition::Match(predicate) => compile_predicate(predicate)?,
     })
@@ -134,6 +179,7 @@ fn compile_predicate(predicate: &Predicate) -> Result<Node, String> {
         | ExprField::Asn
         | ExprField::Country
         | ExprField::Source
+        | ExprField::AgentSet
         | ExprField::Suspect
             if !membership =>
         {
@@ -188,6 +234,17 @@ fn compile_predicate(predicate: &Predicate) -> Result<Node, String> {
                         .contains(&name.as_str())
                         .then_some(name)
                         .ok_or_else(|| format!("`{item}` is not a known source"))
+                })
+                .collect::<Result<_, _>>()?,
+        ),
+        ExprField::AgentSet => Check::Agents(
+            items
+                .iter()
+                .map(|item| {
+                    let name = item.to_ascii_lowercase();
+                    crate::agents::check_category(&name)
+                        .map(|()| name)
+                        .map_err(|reason| format!("`{item}`: {reason}"))
                 })
                 .collect::<Result<_, _>>()?,
         ),
@@ -261,13 +318,12 @@ impl Check {
             Self::Countries(codes) => lookup
                 .and_then(|lookup| lookup.country())
                 .is_some_and(|country| codes.iter().any(|code| code.eq_ignore_ascii_case(country))),
+            Self::Agents(names) => {
+                let (sets, found) = (request.agent_sets(), request.agent_match());
+                names.iter().any(|name| sets.has(found, name))
+            }
             Self::Sources(wanted) => {
-                let claimed = request
-                    .req
-                    .headers()
-                    .get(USER_AGENT)
-                    .map(|agent| claimed_sources(agent.as_bytes()))
-                    .unwrap_or_default();
+                let claimed = claimed_sources(request.agent_match());
                 wanted.iter().any(|source| match source.as_str() {
                     "bad_network" => lookup.is_some_and(|lookup| lookup.is_malicious()),
                     "uptime_monitor" => lookup.is_some_and(|lookup| lookup.is_uptime_monitor()),
@@ -420,6 +476,7 @@ mod tests {
             policy: Some(policy),
             path: RequestPath::parse(req.uri()),
             clearance: crate::challenge::ClearanceCheck::default(),
+            agent: crate::waf::AgentCategories::default(),
         })
     }
 
@@ -489,6 +546,39 @@ mod tests {
                 "{uri} {peer}"
             );
         }
+    }
+
+    #[test]
+    fn negated_tests_of_one_field_joined_by_or_block_only_other_clients() {
+        let rules = json!([{ "name": "only office", "when": { "type": "any", "of": [
+            m("client_ip", "ne", json!("2001:db8:5::7/64")),
+            m("client_ip", "ne", json!("193.0.2.10")),
+        ] }, "then": "block" }]);
+        for peer in [
+            "[2001:db8:5::99]:1",
+            "193.0.2.10:1",
+            "[::ffff:193.0.2.10]:1",
+        ] {
+            assert!(run(rules.clone(), "/", "Mozilla", peer).is_none(), "{peer}");
+        }
+        for peer in ["198.51.100.1:1", "[2001:db8:6::1]:1"] {
+            let decision = run(rules.clone(), "/", "Mozilla", peer).expect(peer);
+            assert!(
+                matches!(decision.verdict, WafVerdict::Drop { .. }),
+                "{peer}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_or_group_keeps_negations_of_different_fields_apart() {
+        let rules = json!([{ "name": "either", "when": { "type": "any", "of": [
+            m("client_ip", "ne", json!("193.0.2.10")),
+            m("uri_path", "ne", json!("/open")),
+        ] }, "then": "block" }]);
+        assert!(run(rules.clone(), "/open", "Mozilla", "193.0.2.10:1").is_none());
+        assert!(run(rules.clone(), "/open", "Mozilla", "198.51.100.1:1").is_some());
+        assert!(run(rules, "/x", "Mozilla", "193.0.2.10:1").is_some());
     }
 
     #[test]

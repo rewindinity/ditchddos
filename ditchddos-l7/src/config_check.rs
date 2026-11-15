@@ -27,6 +27,7 @@ pub fn validate_config(config: &DitchConfig) -> Result<(), String> {
     crate::config::validate_threats(&config.threats)?;
     config.scan_protection.validate("scan_protection")?;
     crate::feeds::validate_feeds(&config.feeds)?;
+    crate::feeds::validate_agent_sources(&config.agents, &config.feeds)?;
     crate::config::validate_under_attack(&config.under_attack, "under_attack")?;
     crate::config::validate_node_cache(&config.cache)?;
     crate::i18n::check_page_language(&config.page_language, "page_language")?;
@@ -41,6 +42,7 @@ pub fn validate_config(config: &DitchConfig) -> Result<(), String> {
             )?;
         }
         crate::config::validate_expressions(&domain.waf.expression_rules, &domain.domain)?;
+        domain.waf.anti_bot.validate(&domain.domain)?;
         domain
             .waf
             .scan_protection
