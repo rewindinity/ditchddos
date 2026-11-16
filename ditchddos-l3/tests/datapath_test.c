@@ -35,7 +35,7 @@
 static int program, ban4, ban6, cidr4, cidr6, config, stats, amp_ports;
 static int tc_ingress, tc_egress, synproxy_map, synproxy_keys, synproxy_ports, synproxy_stats;
 static int syn_validated, synack_budget, quic_map, quic_keys;
-static int hint_state, bucket_syn, bucket_bytes, bucket_quic_cid;
+static int hint_state, bucket_syn, bucket_bytes, bucket_quic_cid, guard_map, strikes;
 static int cidr4_alt, cidr6_alt, cidr4_active, cidr6_active;
 static __u64 *hint_words;
 static int failures, checks;
@@ -92,6 +92,7 @@ static int run(void *frame, __u32 size)
 #define FRAME_MAX 2048
 #define CLIENT_PORT 40000
 #define SERVICE_PORT 9000
+#define NSEC_PER_SEC 1000000000ULL
 #define TCP_FIN 0x01
 #define TCP_SYN 0x02
 #define TCP_RST 0x04
@@ -701,6 +702,146 @@ static void test_buckets_key_on_the_configured_prefix(void)
 	CHECK(send_v6(v6("2001:db8:7:1::a"), 6, l4, size) == XDP_PASS_RESULT);
 	CHECK(send_v6(v6("2001:db8:7:1::b"), 6, l4, size) == XDP_DROP_RESULT);
 	CHECK(send_v6(v6("2001:db8:7:2::b"), 6, l4, size) == XDP_PASS_RESULT);
+	reset_limits();
+}
+
+static struct xdp_source_guard guard;
+
+static void push_guard(void)
+{
+	__u32 zero = 0;
+
+	if (bpf_map_update_elem(guard_map, &zero, &guard, BPF_ANY))
+		abort();
+}
+
+static void reset_guard(void)
+{
+	memset(&guard, 0, sizeof(guard));
+	push_guard();
+}
+
+static void test_the_packet_rate_meters_every_protocol(void)
+{
+	__u32 src = v4("192.0.2.60"), other = v4("192.0.2.61");
+	__u64 dropped = stat_total(PRESET_BYTE_RATE);
+
+	guard.pps = 1;
+	guard.pps_burst = 3;
+	push_guard();
+
+	CHECK(udp_v4(src, CLIENT_PORT, SERVICE_PORT, "x", 1) == XDP_PASS_RESULT);
+	CHECK(tcp_v4(src, 443, TCP_ACK, NULL, 0) == XDP_PASS_RESULT);
+	CHECK(packet_v4(src) == XDP_PASS_RESULT);
+	CHECK(tcp_v4(src, 443, TCP_ACK, NULL, 0) == XDP_DROP_RESULT);
+	CHECK(udp_v4(src, CLIENT_PORT, SERVICE_PORT, "x", 1) == XDP_DROP_RESULT);
+	CHECK(stat_total(PRESET_BYTE_RATE) == dropped + 2);
+	CHECK(udp_v4(other, CLIENT_PORT, SERVICE_PORT, "x", 1) == XDP_PASS_RESULT);
+
+	set_preset(PRESET_BYTE_RATE, 0);
+	CHECK(udp_v4(src, CLIENT_PORT, SERVICE_PORT, "x", 1) == XDP_PASS_RESULT);
+	set_preset(PRESET_BYTE_RATE, 1);
+	reset_guard();
+}
+
+static void test_a_source_that_keeps_flooding_is_banned(void)
+{
+	__u32 src = v4("192.0.2.62"), shedding = v4("192.0.2.63");
+	struct ban_entry ban;
+	__u64 now = monotonic_ns(), banned_drops;
+
+	guard.pps = 1;
+	guard.pps_burst = 1;
+	guard.ban_after = 5;
+	guard.ban_window_secs = 10;
+	guard.ban_secs = 60;
+	push_guard();
+
+	CHECK(udp_v4(src, CLIENT_PORT, SERVICE_PORT, "x", 1) == XDP_PASS_RESULT);
+	for (int i = 0; i < 5; i++)
+		CHECK(udp_v4(src, CLIENT_PORT, SERVICE_PORT, "x", 1) == XDP_DROP_RESULT);
+	CHECK(bpf_map_lookup_elem(ban4, &src, &ban) != 0);
+	CHECK(udp_v4(src, CLIENT_PORT, SERVICE_PORT, "x", 1) == XDP_DROP_RESULT);
+	CHECK(bpf_map_lookup_elem(ban4, &src, &ban) == 0);
+	CHECK(ban.preset_id == PRESET_DITCHDDOS);
+	CHECK(ban.flags == BAN_FLAG_AUTO);
+	CHECK(ban.cause == PRESET_BYTE_RATE);
+	CHECK(ban.expires_at_ns > now + 50 * NSEC_PER_SEC);
+	CHECK(ban.expires_at_ns < now + 70 * NSEC_PER_SEC);
+
+	banned_drops = stat_total(PRESET_DITCHDDOS);
+	CHECK(udp_v4(src, CLIENT_PORT, SERVICE_PORT, "x", 1) == XDP_DROP_RESULT);
+	CHECK(stat_total(PRESET_DITCHDDOS) == banned_drops + 1);
+	bpf_map_delete_elem(ban4, &src);
+
+	/* A few drops, then a refilled budget: the strikes never run out. */
+	CHECK(udp_v4(shedding, CLIENT_PORT, SERVICE_PORT, "x", 1) == XDP_PASS_RESULT);
+	for (int i = 0; i < 3; i++)
+		CHECK(udp_v4(shedding, CLIENT_PORT, SERVICE_PORT, "x", 1) == XDP_DROP_RESULT);
+	CHECK(bpf_map_lookup_elem(ban4, &shedding, &ban) != 0);
+
+	set_preset(PRESET_DITCHDDOS, 0);
+	for (int i = 0; i < 10; i++)
+		CHECK(udp_v4(shedding, CLIENT_PORT, SERVICE_PORT, "x", 1) == XDP_DROP_RESULT);
+	CHECK(bpf_map_lookup_elem(ban4, &shedding, &ban) != 0);
+	set_preset(PRESET_DITCHDDOS, 1);
+	bpf_map_delete_elem(strikes, &(struct bucket_key){ .addr = { [10] = 0xff, [11] = 0xff,
+		[12] = 192, [13] = 0, [14] = 2, [15] = 63 } });
+	reset_guard();
+}
+
+static void test_an_auto_ban_keeps_an_existing_ban_and_spares_trusted_sources(void)
+{
+	__u32 manual = v4("192.0.2.64"), trusted = v4("198.18.71.7");
+	struct ban_entry ban;
+
+	guard.pps = 1;
+	guard.pps_burst = 1;
+	guard.ban_after = 1;
+	guard.ban_window_secs = 10;
+	guard.ban_secs = 60;
+	push_guard();
+
+	put_cidr4("198.18.71.7", 32, CIDR_ACTION_TRUST, PRESET_NONE);
+	for (int i = 0; i < 20; i++)
+		udp_v4(trusted, CLIENT_PORT, SERVICE_PORT, "x", 1);
+	CHECK(bpf_map_lookup_elem(ban4, &trusted, &ban) != 0);
+	del_cidr4("198.18.71.7", 32);
+
+	put_ban4(manual, 0, PRESET_MANUAL);
+	set_preset(PRESET_MANUAL, 0);
+	for (int i = 0; i < 20; i++)
+		udp_v4(manual, CLIENT_PORT, SERVICE_PORT, "x", 1);
+	set_preset(PRESET_MANUAL, 1);
+	CHECK(bpf_map_lookup_elem(ban4, &manual, &ban) == 0);
+	CHECK(ban.preset_id == PRESET_MANUAL && ban.expires_at_ns == 0 && ban.flags == 0);
+	bpf_map_delete_elem(ban4, &manual);
+	reset_guard();
+}
+
+static void test_an_ipv6_flood_is_banned_by_its_client_prefix(void)
+{
+	struct in6_addr src = v6("2001:db8:9:1::a"), network = v6("2001:db8:9:1::");
+	struct ban_entry ban;
+	__u8 l4[64];
+	__u32 size = l4_udp(l4, CLIENT_PORT, SERVICE_PORT, "x", 1);
+
+	limits.v6_ban_prefix = 64;
+	push_limits();
+	guard.pps = 1;
+	guard.pps_burst = 1;
+	guard.ban_after = 2;
+	guard.ban_window_secs = 10;
+	guard.ban_secs = 60;
+	push_guard();
+
+	for (int i = 0; i < 5; i++)
+		send_v6(src, IPPROTO_UDP, l4, size);
+	CHECK(bpf_map_lookup_elem(ban6, &network, &ban) == 0);
+	CHECK(ban.flags == (BAN_FLAG_AUTO | BAN_FLAG_PREFIX) && ban.prefixlen == 64);
+	CHECK(send_v6(v6("2001:db8:9:1::b"), IPPROTO_UDP, l4, size) == XDP_DROP_RESULT);
+	bpf_map_delete_elem(ban6, &network);
+	reset_guard();
 	reset_limits();
 }
 
@@ -2547,6 +2688,8 @@ int main(int argc, char **argv)
 	bucket_syn = map_fd(object, "xdp_bucket_syn");
 	bucket_bytes = map_fd(object, "xdp_bucket_bytes");
 	bucket_quic_cid = map_fd(object, "xdp_bucket_quic_cid");
+	guard_map = map_fd(object, "xdp_source_guard");
+	strikes = map_fd(object, "xdp_strikes");
 	hint_words = mmap(NULL, CIDR_V4_HINT_WORDS * sizeof(__u64), PROT_READ | PROT_WRITE, MAP_SHARED,
 			  map_fd(object, "xdp_cidr_v4_hint"), 0);
 	if (hint_words == MAP_FAILED) {
@@ -2594,6 +2737,10 @@ int main(int argc, char **argv)
 	test_reflected_syn_acks_drop();
 	test_byte_rate_charges_by_size();
 	test_buckets_key_on_the_configured_prefix();
+	test_the_packet_rate_meters_every_protocol();
+	test_a_source_that_keeps_flooding_is_banned();
+	test_an_auto_ban_keeps_an_existing_ban_and_spares_trusted_sources();
+	test_an_ipv6_flood_is_banned_by_its_client_prefix();
 	test_echo_is_metered_and_routing_tricks_drop();
 	test_path_mtu_and_neighbour_discovery_survive_a_tight_budget();
 	test_path_mtu_messages_below_the_floor_drop();

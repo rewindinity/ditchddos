@@ -379,10 +379,12 @@ impl AttackDetector {
                 let config = engine.snapshot();
                 let now = unix_now();
                 detector.tick(&config, now, xdp.as_ref().map(|c| &c[..]));
+                let mut l3_open = false;
                 let open: Vec<OpenIncident> = detector
                     .incidents(now)
                     .into_iter()
                     .filter(|incident| incident.ended_at.is_none())
+                    .inspect(|incident| l3_open |= incident.kind == IncidentKind::L3)
                     .map(|incident| OpenIncident {
                         domain: match incident.kind {
                             IncidentKind::L7 => incident.domain,
@@ -391,6 +393,7 @@ impl AttackDetector {
                         id: incident.id,
                     })
                     .collect();
+                under_attack.set_l3_incident(l3_open);
                 let under_attack = under_attack.clone();
                 let observed = tokio::task::spawn_blocking(move || {
                     let observed =

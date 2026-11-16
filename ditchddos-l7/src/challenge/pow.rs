@@ -641,8 +641,12 @@ mod tests {
         assert!(polish.contains("<h1>Sprawdzamy Twoją przeglądarkę</h1>"));
         assert!(!polish.contains("{{"));
 
-        let english = page_in(Some("de-DE"), None).await;
+        let english = page_in(Some("ja-JP"), None).await;
         assert!(english.contains("<h1>Checking your browser</h1>"));
+
+        let german = page_in(Some("de-DE"), None).await;
+        assert!(german.contains(r#"<html lang="de">"#));
+        assert!(german.contains("<h1>Ihr Browser wird überprüft</h1>"));
 
         let fixed = page_in(Some("pl"), Some("en")).await;
         assert!(fixed.contains(r#"<html lang="en">"#));

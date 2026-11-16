@@ -711,6 +711,7 @@ async fn selecting_a_set_loads_it_and_deselecting_removes_it() {
 async fn configured_limits_reach_the_map_and_win_over_a_later_cli_change() {
     let node = Node::start().await;
     let untouched = node.maps.limits().expect("limits");
+    let untouched_guard = node.maps.guard().expect("guard").expect("attach made it");
     node.manager.sync_limits().expect("sync limits");
     assert_eq!(
         node.maps.limits().expect("limits"),
@@ -724,12 +725,21 @@ async fn configured_limits_reach_the_map_and_win_over_a_later_cli_change() {
             syn_burst: 642,
             amp_ephemeral: Some(40_000),
             amp_ports: vec![53, 123],
+            pps: 777,
+            pps_burst: 1554,
+            auto_ban_secs: 90,
             ..XdpLimitsConfig::default()
         });
     });
     node.manager.sync_limits().expect("sync limits");
     let written = node.maps.limits().expect("limits");
     assert_eq!((written.syn_pps, written.amp_ephemeral), (321, 40_000));
+    let guard = node.maps.guard().expect("guard").expect("guard map");
+    assert_eq!(
+        (guard.pps, guard.pps_burst, guard.ban_secs),
+        (777, 1554, 90)
+    );
+    assert_eq!(guard.ban_after, XdpLimitsConfig::default().auto_ban_after);
     assert_eq!(node.maps.amp_ports().expect("ports"), [53, 123]);
 
     let mut tampered = written;
@@ -742,6 +752,9 @@ async fn configured_limits_reach_the_map_and_win_over_a_later_cli_change() {
     node.manager.sync_limits().expect("restore defaults");
     node.configure(|xdp| xdp.limits = None);
     node.maps.write_limits(&untouched).expect("restore");
+    node.maps
+        .write_guard(&untouched_guard)
+        .expect("restore guard");
 }
 
 #[tokio::test]

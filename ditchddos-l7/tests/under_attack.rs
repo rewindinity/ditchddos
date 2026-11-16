@@ -12,7 +12,8 @@ use ditchddos_l7::layout::DirectoryLayout;
 use ditchddos_l7::server::L7Server;
 use ditchddos_l7::tls::{CertRegistry, load_certified_key_from_pem_bytes, ring_crypto_provider};
 use ditchddos_l7::under_attack::{Scope, Source, Switch};
-use ditchddos_l7::waf::WafEngine;
+use ditchddos_l7::waf::{BanPreset, WafEngine};
+use ditchddos_l7::xdp::{BanCreator, BanTable, XdpControl};
 use http::header::{CONTENT_TYPE, COOKIE, HOST, HeaderMap, SET_COOKIE, USER_AGENT};
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Empty, Full};
@@ -100,6 +101,7 @@ struct Edge {
     server: L7Server,
     engine: ConfigEngine,
     root: CertificateDer<'static>,
+    bans: BanTable,
 }
 
 impl Edge {
@@ -137,10 +139,11 @@ impl Edge {
             layout.under_attack_local_file(),
         )
         .expect("state");
+        let bans = BanTable::default();
         let server = L7Server::builder(engine.clone())
             .cert_registry(registry)
             .ip_sets(ip_sets.clone())
-            .waf_engine(WafEngine::standard(ip_sets))
+            .waf_engine(WafEngine::standard(ip_sets).with_ban_sink(Arc::new(bans.clone())))
             .under_attack(under_attack)
             .http_bind("127.0.0.1:0".parse().expect("addr"))
             .https_bind("127.0.0.1:0".parse().expect("addr"))
@@ -153,6 +156,7 @@ impl Edge {
             server,
             engine,
             root: certified.cert.der().clone(),
+            bans,
         }
     }
 
@@ -660,4 +664,51 @@ async fn a_new_client_policy_of_drop_refuses_without_a_puzzle() {
     edge.get(CLIENT_IP, "/", None)
         .await
         .assert_reached_backend();
+}
+
+#[tokio::test]
+async fn a_client_that_keeps_ignoring_challenges_is_banned_and_one_that_solves_them_is_not() {
+    let edge = Edge::start(|config| config.under_attack.unsolved_challenges = 3).await;
+    let flood = "127.0.0.3";
+    edge.switch(Switch::On, now());
+    for _ in 0..3 {
+        let page = edge.get(flood, "/", None).await;
+        assert!(page.text().contains("challenge_salt"), "{page:?}");
+    }
+    let refused = edge.get(flood, "/", None).await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN);
+    assert!(!refused.text().contains("challenge_salt"));
+    let banned = edge.bans.bans(10).bans;
+    assert_eq!(banned.len(), 1, "{banned:?}");
+    assert_eq!(banned[0].ip.to_string(), flood);
+    assert_eq!(banned[0].preset, BanPreset::DitchDdos);
+    assert_eq!(
+        banned[0].creator,
+        Some(BanCreator::Rule {
+            rule: "under-attack:unsolved".to_string()
+        })
+    );
+
+    for _ in 0..2 {
+        edge.get(CLIENT_IP, "/", None).await;
+    }
+    let (cookie, _) = edge.clear("/").await;
+    edge.get(CLIENT_IP, "/", Some(&cookie))
+        .await
+        .assert_reached_backend();
+    for _ in 0..3 {
+        let page = edge.get(CLIENT_IP, "/", None).await;
+        assert!(page.text().contains("challenge_salt"), "{page:?}");
+    }
+    assert_eq!(edge.bans.bans(10).total, 1);
+}
+
+#[tokio::test]
+async fn challenges_are_not_counted_while_the_mode_is_off() {
+    let edge = Edge::start(|config| config.under_attack.unsolved_challenges = 1).await;
+    for _ in 0..4 {
+        let page = edge.get(CLIENT_IP, "/gate", None).await;
+        assert!(page.text().contains("challenge_salt"), "{page:?}");
+    }
+    assert_eq!(edge.bans.bans(10).total, 0);
 }

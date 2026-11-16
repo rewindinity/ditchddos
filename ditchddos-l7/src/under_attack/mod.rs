@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
 use tokio::sync::watch;
@@ -263,6 +264,7 @@ struct Inner {
     derived: ArcSwapOption<Derived>,
     building: Mutex<()>,
     generation: watch::Sender<u64>,
+    l3_incident: AtomicBool,
 }
 
 /// Runtime state, not configuration: it lives in `state/under_attack.json`, which the panel owns
@@ -311,6 +313,7 @@ impl UnderAttack {
                 derived: ArcSwapOption::empty(),
                 building: Mutex::new(()),
                 generation: watch::channel(0).0,
+                l3_incident: AtomicBool::new(false),
             }),
         }
     }
@@ -561,10 +564,21 @@ impl UnderAttack {
         self.inner.active.load_full()
     }
 
-    /// Whether any domain on this node is under attack, which tightens L3 too.
+    /// Whether any domain on this node is under attack or the node has an open L3 incident, either
+    /// of which tightens L3.
     #[must_use]
     pub fn node_active(&self) -> bool {
-        !self.inner.active.load().is_empty()
+        self.inner.l3_incident.load(Ordering::Relaxed) || !self.inner.active.load().is_empty()
+    }
+
+    /// Wakes the XDP controllers when it changes.
+    pub fn set_l3_incident(&self, open: bool) {
+        if self.inner.l3_incident.swap(open, Ordering::Relaxed) != open {
+            info!(open, "L3 incident changes the XDP limits");
+            self.inner
+                .generation
+                .send_modify(|generation| *generation += 1);
+        }
     }
 
     /// The configuration requests see: `base` itself while no domain is under attack, otherwise a

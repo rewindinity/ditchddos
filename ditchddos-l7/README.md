@@ -613,10 +613,11 @@ translation for.
 
 ### Languages
 
-The panel, the setup, alerts and the challenge and error pages come in English and Polish. Each
-language is one file in `locales/`, `{ "language", "name", "panel", "server" }`, whose sections map
+The panel, the setup, alerts and the challenge and error pages come in English, Czech, Danish,
+Dutch, French, German, Italian, Polish, Russian, Slovak, Spanish and Swedish. Each language is one file in `locales/`, `{ "language", "name", "panel", "server" }`, whose sections map
 the English text to its translation; a count takes one form per plural category of the language
-(`one`, `few`, `many`, `other` in Polish). To add one, copy `locales/pl.json`, translate the values,
+(`one`, `few`, `many`, `other` in Polish and Russian, `one`, `few`, `other` in Czech and Slovak,
+`one`, `other` in the rest). A new UI string needs an entry in every file. To add a language, copy `locales/pl.json`, translate the values,
 and list the file in `LOCALE_FILES` in `src/i18n.rs`: `cargo test i18n` names every string the file
 misses or no longer needs, and every placeholder it changes. Custom error pages fill `{{reason}}` and
 `{{description}}` in the page's language too.

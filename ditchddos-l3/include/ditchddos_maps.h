@@ -77,6 +77,8 @@
 #define BAN_FLAG_L7 0x2
 /* The key is an IPv6 network of prefixlen bits, matched against xdp_limits.v6_ban_prefix. */
 #define BAN_FLAG_PREFIX 0x4
+/* Written by the filter itself for a source that kept going over a limit; `cause` names the preset. */
+#define BAN_FLAG_AUTO 0x8
 
 struct ban_entry {
 	/* bpf_ktime_get_ns() clock, 0 = permanent. Read on the coarse clock, so up to a tick late. */
@@ -85,7 +87,8 @@ struct ban_entry {
 	__u8 preset_id;
 	__u8 flags;
 	__u8 prefixlen;
-	__u8 reserved[5];
+	__u8 cause;
+	__u8 reserved[4];
 };
 
 struct cidr_rule {
@@ -123,6 +126,22 @@ struct xdp_limits {
 	__u64 v6_ban_prefix;
 	__u64 reserved[2];
 };
+
+/*
+ * Lives in its own map so that pins from before it are seeded on the next attach. Every field at 0
+ * is off. A source whose limit drops exceed ban_after within ban_window_secs is banned for ban_secs
+ * under PRESET_DITCHDDOS, so a sustained flood costs one ban lookup per packet instead of buckets.
+ */
+struct xdp_source_guard {
+	__u64 pps; /* every packet of a source, whatever its protocol, counted under PRESET_BYTE_RATE */
+	__u64 pps_burst;
+	__u64 ban_after;
+	__u64 ban_window_secs;
+	__u64 ban_secs;
+	__u64 reserved[3];
+};
+
+#define GUARD_MAX_BAN_SECS (30ULL * 86400ULL)
 
 /*
  * The filter multiplies a rate by up to a second of nanoseconds, and a packet rate by MILLI_TOKENS
@@ -247,6 +266,7 @@ _Static_assert(sizeof(struct cidr_rule) == 4, "cidr_rule ABI");
 _Static_assert(sizeof(struct cidr_key_v4) == 8, "cidr_key_v4 ABI");
 _Static_assert(sizeof(struct cidr_key_v6) == 20, "cidr_key_v6 ABI");
 _Static_assert(sizeof(struct xdp_limits) == 128, "xdp_limits ABI");
+_Static_assert(sizeof(struct xdp_source_guard) == 64, "xdp_source_guard ABI");
 _Static_assert(sizeof(struct cidr_hint_state) == 32, "cidr_hint_state ABI");
 _Static_assert(sizeof(struct cidr_local_key) == 24, "cidr_local_key ABI");
 _Static_assert(sizeof(struct bucket) == 16, "bucket ABI");

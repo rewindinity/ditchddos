@@ -7,7 +7,17 @@ use std::sync::LazyLock;
 /// string the code uses.
 pub const LOCALE_FILES: &[(&str, &str)] = &[
     ("en", include_str!("../locales/en.json")),
+    ("cs", include_str!("../locales/cs.json")),
+    ("da", include_str!("../locales/da.json")),
+    ("de", include_str!("../locales/de.json")),
+    ("es", include_str!("../locales/es.json")),
+    ("fr", include_str!("../locales/fr.json")),
+    ("it", include_str!("../locales/it.json")),
+    ("nl", include_str!("../locales/nl.json")),
     ("pl", include_str!("../locales/pl.json")),
+    ("ru", include_str!("../locales/ru.json")),
+    ("sk", include_str!("../locales/sk.json")),
+    ("sv", include_str!("../locales/sv.json")),
 ];
 
 pub const SOURCE: &str = "en";

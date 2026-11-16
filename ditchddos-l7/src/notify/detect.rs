@@ -31,6 +31,8 @@ const BAN_WINDOW_SECS: usize = 60;
 const ENDED_KEPT: usize = 32;
 /// Long enough for a panel that was briefly unreachable to still see how an incident ended.
 const ENDED_KEPT_SECS: u64 = 3600;
+/// Pressure at which a flood opens its incident in half of `start_after_secs`.
+const FAST_PRESSURE: f64 = 8.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -276,10 +278,12 @@ enum Step {
 }
 
 /// Pressure is the measured rate over its threshold: `1` starts an incident, and it ends once
-/// pressure stays under half that.
+/// pressure stays under half that. Each second over it adds two points, or four from
+/// [`FAST_PRESSURE`], and each second under takes one away, so that a flood pulsing on and off still
+/// adds up while a lone spike fades.
 #[derive(Debug, Default)]
 struct Lifecycle {
-    exceeded_secs: u32,
+    score: u32,
     pending_since: u64,
     open: Option<OpenIncident>,
     calm_secs: u32,
@@ -293,7 +297,7 @@ struct OpenIncident {
 
 impl Lifecycle {
     fn is_active(&self) -> bool {
-        self.exceeded_secs > 0 || self.open.is_some()
+        self.score > 0 || self.open.is_some()
     }
 
     fn step(&mut self, pressure: f64, now: u64, start_after: u32, end_after: u32) -> Step {
@@ -309,14 +313,15 @@ impl Lifecycle {
             return Step::Calm;
         }
         if pressure < 1.0 {
-            self.exceeded_secs = 0;
+            self.score = self.score.saturating_sub(1);
             return Step::Calm;
         }
-        if self.exceeded_secs == 0 {
+        if self.score == 0 {
             self.pending_since = now;
         }
-        self.exceeded_secs += 1;
-        if self.exceeded_secs >= start_after {
+        let points = if pressure >= FAST_PRESSURE { 4 } else { 2 };
+        self.score = self.score.saturating_add(points);
+        if self.score >= start_after.max(1).saturating_mul(2) {
             return Step::Started;
         }
         Step::Calm
@@ -351,6 +356,9 @@ struct DomainTrack {
 
 struct L3Track {
     last: Option<Vec<u64>>,
+    /// Of packets that passed, learnt like a domain's request baseline.
+    baseline: f64,
+    samples: u64,
     lifecycle: Lifecycle,
     acc: Accumulated,
     presets: HashMap<&'static str, u64>,
@@ -430,6 +438,8 @@ impl AttackDetector {
                     domains: HashMap::new(),
                     l3: L3Track {
                         last: None,
+                        baseline: 0.0,
+                        samples: 0,
                         lifecycle: Lifecycle::default(),
                         acc: Accumulated::default(),
                         presets: HashMap::new(),
@@ -862,7 +872,20 @@ impl L3Track {
             ..Rates::default()
         };
         let threshold = as_f64(detection.xdp_min_pps);
-        let pressure = as_f64(pps) / threshold.max(1.0);
+        // A flood the filter lets through, such as one spread thinly over many sources, shows only
+        // as passed packets. Fixed mode keeps to drops, as it has no baseline.
+        let passing = detection.mode == DetectionMode::Baseline && self.samples > 0;
+        let passed_threshold = threshold.max(self.baseline * detection.baseline_multiplier.get());
+        let pressure = (as_f64(pps) / threshold.max(1.0)).max(if passing {
+            as_f64(passed) / passed_threshold.max(1.0)
+        } else {
+            0.0
+        });
+        if !self.lifecycle.is_active() && pressure < 1.0 {
+            self.samples += 1;
+            let weight = (1.0 / as_f64(self.samples)).max(1.0 - (-1.0 / BASELINE_SECS).exp());
+            self.baseline += weight * (as_f64(passed) - self.baseline);
+        }
 
         let was_active = self.lifecycle.is_active();
         let step = self.lifecycle.step(
@@ -931,9 +954,10 @@ impl L3Track {
                 .then_with(|| left.key.cmp(&right.key))
         });
         presets.truncate(TOP_LISTED);
-        let layer = presets
-            .first()
-            .map_or_else(|| "XDP".to_string(), |top| format!("XDP: {}", top.key));
+        let layer = presets.first().map_or_else(
+            || "none: packets passed the filter".to_string(),
+            |top| format!("XDP: {}", top.key),
+        );
         Some(Incident {
             id: open.id.clone(),
             kind: IncidentKind::L3,
@@ -1067,18 +1091,82 @@ mod tests {
     }
 
     #[test]
-    fn a_short_burst_never_becomes_an_incident() {
+    fn a_lone_spike_fades_without_an_incident() {
         let config = config(json!({ "mode": "fixed", "min_rps": 10, "start_after_secs": 3 }));
         let detector = AttackDetector::default();
 
+        send(&detector, &config, 1, "198.51.100.1:1", None);
         detector.tick(&config, 0, None);
         for second in 1..=10 {
-            let burst = if second % 2 == 0 { 100 } else { 0 };
+            let burst = match second {
+                1 => 100,
+                5 | 9 => 20,
+                _ => 0,
+            };
             send(&detector, &config, burst, "203.0.113.9:1", None);
             detector.tick(&config, second, None);
         }
 
         assert!(detector.incidents(10).is_empty());
+    }
+
+    #[test]
+    fn a_flood_pulsing_on_and_off_still_opens_an_incident() {
+        let config = config(json!({ "mode": "fixed", "min_rps": 10, "start_after_secs": 3 }));
+        let detector = AttackDetector::default();
+
+        send(&detector, &config, 1, "198.51.100.1:1", None);
+        detector.tick(&config, 0, None);
+        for second in 1..=10 {
+            let burst = if second % 2 == 0 { 30 } else { 0 };
+            send(&detector, &config, burst, "203.0.113.9:1", None);
+            detector.tick(&config, second, None);
+        }
+
+        let open = detector.incidents(10);
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].started_at, 2);
+    }
+
+    #[test]
+    fn a_flood_far_over_the_threshold_opens_in_half_the_delay() {
+        let config = config(json!({ "mode": "fixed", "min_rps": 10, "start_after_secs": 4 }));
+        let detector = AttackDetector::default();
+
+        send(&detector, &config, 1, "198.51.100.1:1", None);
+        detector.tick(&config, 0, None);
+        for second in 1..=2 {
+            send(&detector, &config, 100, "203.0.113.9:1", None);
+            detector.tick(&config, second, None);
+        }
+
+        assert_eq!(detector.incidents(2).len(), 1);
+    }
+
+    #[test]
+    fn a_packet_flood_the_filter_lets_through_opens_an_l3_incident() {
+        let config = config(json!({
+            "xdp_min_pps": 1000, "baseline_multiplier": 4.0, "start_after_secs": 2
+        }));
+        let detector = AttackDetector::default();
+        let passed = crate::xdp::STAT_PASSED as usize;
+        let mut counters = vec![0u64; 32];
+
+        detector.tick(&config, 0, Some(&counters));
+        for second in 1..=30 {
+            counters[passed] += 3000;
+            detector.tick(&config, second, Some(&counters));
+        }
+        assert!(detector.incidents(30).is_empty(), "normal traffic");
+
+        for second in 31..=32 {
+            counters[passed] += 20_000;
+            detector.tick(&config, second, Some(&counters));
+        }
+        let open = detector.incidents(32);
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].kind, IncidentKind::L3);
+        assert_eq!(open[0].layer, "none: packets passed the filter");
     }
 
     #[test]

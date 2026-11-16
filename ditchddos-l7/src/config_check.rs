@@ -303,11 +303,12 @@ pub fn missing_xdp_maps(pin_dir: &std::path::Path) -> Option<String> {
     let missing: Vec<&str> = crate::xdp::PROXY_MAPS
         .iter()
         .copied()
+        .chain([crate::xdp::GUARD_MAP])
         .filter(|name| !pin_dir.join(name).exists())
         .collect();
     (!missing.is_empty()).then(|| {
         format!(
-            "the ditchddos-l3 attached at `{}` has no {}: the SYN proxy and QUIC validation stay off until it is reinstalled and attached again",
+            "the ditchddos-l3 attached at `{}` has no {}: the features they hold (SYN proxy, QUIC validation, per-source packet limit and automatic bans) stay off until it is reinstalled and attached again",
             pin_dir.display(),
             missing.join(", ")
         )

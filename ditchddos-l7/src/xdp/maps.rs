@@ -4,7 +4,7 @@ use super::sys::{
 };
 use super::{
     BanCreator, BanList, BanRecord, PresetCount, QuicXdpStatus, SynProxyStatus, SyncStatus,
-    XdpControl, XdpLimitValues, XdpStatus,
+    XdpControl, XdpGuardValues, XdpLimitValues, XdpStatus,
 };
 use crate::config::XdpConfig;
 use crate::waf::{BanPreset, BanRequest, BanSink};
@@ -47,6 +47,7 @@ pub const PRESET_SLOTS: u32 = 32;
 pub const BAN_FLAG_STORED: u8 = 0x1;
 pub const BAN_FLAG_L7: u8 = 0x2;
 pub const BAN_FLAG_PREFIX: u8 = 0x4;
+pub const BAN_FLAG_AUTO: u8 = 0x8;
 
 pub const CIDR_ACTION_PASS: u8 = 0;
 pub const CIDR_ACTION_DROP: u8 = 1;
@@ -88,6 +89,10 @@ pub const DROP_SLOTS: [(u8, &str); 17] = [
 const BAN_ENTRY_SIZE: usize = 24;
 const XDP_LIMITS_SIZE: usize = 128;
 const LIMIT_FIELDS: usize = 14;
+const GUARD_SIZE: usize = 64;
+const GUARD_FIELDS: usize = 5;
+/// Gained after 7.12. Without it the filter neither meters packets per source nor bans by itself.
+pub const GUARD_MAP: &str = "xdp_source_guard";
 const AMP_PORT_SLOTS: u32 = 65_536;
 /// Bounds what a flood of distinct addresses can make L7 remember about who banned them.
 const MAX_BAN_ORIGINS: usize = 1 << 16;
@@ -670,6 +675,8 @@ pub struct BanEntry {
     pub flags: u8,
     /// With [`BAN_FLAG_PREFIX`], the IPv6 key is a network this long.
     pub prefixlen: u8,
+    /// With [`BAN_FLAG_AUTO`], the preset whose limit the source kept going over.
+    pub cause: u8,
 }
 
 impl BanEntry {
@@ -680,6 +687,7 @@ impl BanEntry {
         bytes[16] = self.preset_id;
         bytes[17] = self.flags;
         bytes[18] = self.prefixlen;
+        bytes[19] = self.cause;
         bytes
     }
 
@@ -690,6 +698,7 @@ impl BanEntry {
             preset_id: *bytes.get(16)?,
             flags: *bytes.get(17)?,
             prefixlen: *bytes.get(18)?,
+            cause: *bytes.get(19)?,
         })
     }
 
@@ -807,6 +816,11 @@ impl BanOrigins {
         if entry.flags & BAN_FLAG_STORED != 0 {
             return BanCreator::Panel;
         }
+        if entry.flags & BAN_FLAG_AUTO != 0 {
+            return BanCreator::Xdp {
+                cause: drop_slot_name(entry.cause).to_string(),
+            };
+        }
         if entry.flags & BAN_FLAG_L7 == 0 {
             return BanCreator::Cli;
         }
@@ -878,6 +892,47 @@ impl CidrRule {
             action: bytes[0],
             preset_id: bytes[1],
             set_id: u16::from_ne_bytes([bytes[2], bytes[3]]),
+        }
+    }
+}
+
+fn drop_slot_name(slot: u8) -> &'static str {
+    DROP_SLOTS
+        .iter()
+        .find(|(id, _)| *id == slot)
+        .map_or("unknown", |(_, name)| name)
+}
+
+impl XdpGuardValues {
+    const fn fields(&self) -> [u64; GUARD_FIELDS] {
+        [
+            self.pps,
+            self.pps_burst,
+            self.ban_after,
+            self.ban_window_secs,
+            self.ban_secs,
+        ]
+    }
+
+    fn from_bytes(bytes: &[u8; GUARD_SIZE]) -> Self {
+        let mut fields = [0; GUARD_FIELDS];
+        for (field, cell) in fields.iter_mut().zip(bytes.as_chunks::<8>().0) {
+            *field = u64::from_ne_bytes(*cell);
+        }
+        let [pps, pps_burst, ban_after, ban_window_secs, ban_secs] = fields;
+        Self {
+            pps,
+            pps_burst,
+            ban_after,
+            ban_window_secs,
+            ban_secs,
+        }
+    }
+
+    /// Leaves the spare fields after the known ones as they were.
+    fn write_into(&self, bytes: &mut [u8; GUARD_SIZE]) {
+        for (cell, value) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(self.fields()) {
+            *cell = value.to_ne_bytes();
         }
     }
 }
@@ -985,6 +1040,7 @@ pub struct XdpMaps {
     stats: Map,
     limits: Map,
     amp_ports: Map,
+    guard: Option<Map>,
     /// `None` when the loaded `ditchddos-l3` predates the SYN proxy and QUIC validation.
     proxy: Option<ProxyMaps>,
     cidr_hint: Option<CidrHint>,
@@ -1053,6 +1109,20 @@ impl XdpMaps {
                     min_entries: AMP_PORT_SLOTS,
                 },
             )?,
+            guard: if pin_dir.join(GUARD_MAP).exists() {
+                Some(open_checked(
+                    pin_dir,
+                    &Expected {
+                        name: GUARD_MAP,
+                        map_type: BPF_MAP_TYPE_ARRAY,
+                        key_size: 4,
+                        value_size: GUARD_SIZE,
+                        min_entries: 1,
+                    },
+                )?)
+            } else {
+                None
+            },
             proxy: ProxyMaps::open(pin_dir)?,
             cidr_hint: CidrHint::open(pin_dir),
             quic_key_written_at: AtomicU64::new(0),
@@ -1146,6 +1216,32 @@ impl XdpMaps {
             return Ok(false);
         }
         self.limits.update(&0u32.to_ne_bytes(), &wanted)?;
+        Ok(true)
+    }
+
+    /// `None` when the loaded `ditchddos-l3` predates the source guard.
+    pub fn guard(&self) -> Result<Option<XdpGuardValues>, XdpError> {
+        let Some(map) = &self.guard else {
+            return Ok(None);
+        };
+        let mut bytes = [0; GUARD_SIZE];
+        map.lookup(&0u32.to_ne_bytes(), &mut bytes)?;
+        Ok(Some(XdpGuardValues::from_bytes(&bytes)))
+    }
+
+    /// Returns `false` when the map already held these values or does not exist.
+    pub fn write_guard(&self, values: &XdpGuardValues) -> Result<bool, XdpError> {
+        let Some(map) = &self.guard else {
+            return Ok(false);
+        };
+        let mut current = [0; GUARD_SIZE];
+        map.lookup(&0u32.to_ne_bytes(), &mut current)?;
+        let mut wanted = current;
+        values.write_into(&mut wanted);
+        if wanted == current {
+            return Ok(false);
+        }
+        map.update(&0u32.to_ne_bytes(), &wanted)?;
         Ok(true)
     }
 
@@ -1570,6 +1666,7 @@ impl XdpMaps {
                     BAN_FLAG_L7 | BAN_FLAG_PREFIX
                 },
                 prefixlen,
+                cause: 0,
             },
         )?;
         Ok(Some((key, expires_at_ns)))
@@ -1610,6 +1707,7 @@ impl XdpMaps {
                 preset_id: PRESET_MANUAL,
                 flags: BAN_FLAG_STORED,
                 prefixlen: 0,
+                cause: 0,
             },
         )?;
         Ok(true)
@@ -1881,7 +1979,14 @@ impl XdpControl for XdpMaps {
             }
             Err(err) => status.error = Some(err.to_string()),
         }
+        match self.guard() {
+            Ok(guard) => status.guard = guard,
+            Err(err) => status.error = Some(err.to_string()),
+        }
         status.missing_maps = self.missing_proxy_maps();
+        if self.guard.is_none() {
+            status.missing_maps.push(GUARD_MAP.to_string());
+        }
         if self.has_proxy_maps() {
             match self.synproxy_status() {
                 Ok(synproxy) => status.synproxy = Some(synproxy),
@@ -2012,6 +2117,7 @@ mod tests {
             ("BAN_FLAG_STORED", BAN_FLAG_STORED),
             ("BAN_FLAG_L7", BAN_FLAG_L7),
             ("BAN_FLAG_PREFIX", BAN_FLAG_PREFIX),
+            ("BAN_FLAG_AUTO", BAN_FLAG_AUTO),
             ("CIDR_ACTION_PASS", CIDR_ACTION_PASS),
             ("CIDR_ACTION_DROP", CIDR_ACTION_DROP),
             ("CIDR_ACTION_TRUST", CIDR_ACTION_TRUST),
@@ -2056,6 +2162,7 @@ mod tests {
             ("cidr_key_v4", CIDR_KEY_V4_SIZE),
             ("cidr_key_v6", CIDR_KEY_V6_SIZE),
             ("xdp_limits", XDP_LIMITS_SIZE),
+            ("xdp_source_guard", GUARD_SIZE),
         ] {
             let assertion = format!("sizeof(struct {name}) == {size},");
             assert!(HEADER.contains(&assertion), "{assertion}");
@@ -2096,6 +2203,47 @@ mod tests {
     }
 
     #[test]
+    fn guard_fields_follow_the_c_struct_in_order() {
+        let body = HEADER
+            .split("struct xdp_source_guard {")
+            .nth(1)
+            .and_then(|rest| rest.split("};").next())
+            .expect("struct xdp_source_guard");
+        let fields: Vec<&str> = body
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("__u64 "))
+            .filter_map(|field| field.split(';').next())
+            .filter(|field| !field.starts_with("reserved"))
+            .collect();
+        assert_eq!(
+            fields,
+            [
+                "pps",
+                "pps_burst",
+                "ban_after",
+                "ban_window_secs",
+                "ban_secs"
+            ]
+        );
+
+        let mut bytes = [0xAB; GUARD_SIZE];
+        let values = XdpGuardValues {
+            pps: 1,
+            pps_burst: 2,
+            ban_after: 3,
+            ban_window_secs: 4,
+            ban_secs: 5,
+        };
+        values.write_into(&mut bytes);
+        assert_eq!(XdpGuardValues::from_bytes(&bytes), values);
+        assert_eq!(bytes[16..24], 3u64.to_ne_bytes());
+        assert_eq!(
+            bytes[GUARD_FIELDS * 8..],
+            [0xAB; GUARD_SIZE - GUARD_FIELDS * 8]
+        );
+    }
+
+    #[test]
     fn writing_limits_keeps_the_spare_fields() {
         let mut bytes = [0xAB; XDP_LIMITS_SIZE];
         let values = XdpLimitValues {
@@ -2123,6 +2271,7 @@ mod tests {
             preset_id: PRESET_DITCHDDOS,
             flags,
             prefixlen: 0,
+            cause: 0,
         };
         origins.record(ip, "path-7", 500, 100);
 
@@ -2142,6 +2291,18 @@ mod tests {
             BanCreator::L7,
             "a later ban of the address"
         );
+        let auto = BanEntry {
+            cause: PRESET_SYNFLOOD,
+            ..entry(BAN_FLAG_AUTO, 500)
+        };
+        assert_eq!(
+            origins.creator(ip, &auto),
+            BanCreator::Xdp {
+                cause: "synflood".to_string()
+            }
+        );
+        let from_bytes = BanEntry::from_bytes(&auto.to_bytes()).expect("entry");
+        assert_eq!(from_bytes, auto);
     }
 
     #[test]
@@ -2205,6 +2366,7 @@ mod tests {
             preset_id: PRESET_RATELIMIT,
             flags: BAN_FLAG_STORED | BAN_FLAG_PREFIX,
             prefixlen: 56,
+            cause: 0,
         };
 
         let bytes = entry.to_bytes();
@@ -2280,6 +2442,7 @@ mod tests {
             preset_id: PRESET_MANUAL,
             flags: 0,
             prefixlen: 0,
+            cause: 0,
         };
 
         assert!(permanent.is_live(u64::MAX));
@@ -2294,6 +2457,7 @@ mod tests {
             preset_id: PRESET_DITCHDDOS,
             flags: 0,
             prefixlen: 0,
+            cause: 0,
         };
 
         assert!(entry.is_live(4_999_999_999));

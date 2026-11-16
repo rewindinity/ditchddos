@@ -28,7 +28,7 @@ L7 opens L3's pinned maps under `/sys/fs/bpf/ditchddos` and writes bans/presets 
 | One test file | `cargo test --test waf_layers` ; one test: `cargo test --test waf_layers <name>` |
 | Unit tests of a module | `cargo test --lib waf::rate_limit` |
 | PostgreSQL tests | `DITCHDDOS_TEST_POSTGRES_URL=postgres://ditch:ditch@127.0.0.1/ditch cargo test --test telemetry_postgres --test panel_postgres --test config_database -- --ignored` (`docker compose up -d --wait` for the DB) |
-| i18n catalog | `cargo test i18n` (fails on a UI string missing from `locales/pl.json`) |
+| i18n catalog | `cargo test i18n` (fails on a UI string missing from any `locales/*.json`) |
 | Bench | `cargo bench --bench ipset_lookup` |
 | Run locally | `cargo run -- --all --no-xdp --base-dir ./dev-base` (modes: `--all`/`--waf-only`/`--panel-only`) |
 | Validate config | `cargo run -- --base-dir ./dev-base check-config` |
@@ -67,7 +67,7 @@ L7 opens L3's pinned maps under `/sys/fs/bpf/ditchddos` and writes bans/presets 
 | Panel frontend | `panel/assets/js/main.js` (router), `api.js` (client), `ui.js`/`dom.js` (widgets) | views in `js/views/`, domain pages in `js/views/domain/`; embedded via `panel/assets.rs` `FILES` |
 | First-run setup | `setup/{mod,web,console,answers}.rs`, `setup/assets/` | |
 | Control socket (local CLI → daemon) | `control.rs` | |
-| i18n | `i18n.rs`, `ditchddos-l7/locales/{en,pl}.json` | |
+| i18n | `i18n.rs`, `ditchddos-l7/locales/*.json` (en source + cs da de es fr it nl pl ru sk sv) | |
 | L3 datapath | `ditchddos-l3/src/ditchddos_kern.bpf.c`, shared ABI `ditchddos-l3/include/ditchddos_maps.h` | loader/CLI `ditchddos-l3/src/ditchddos_xdp.c` |
 | Deploy | `ditchddos-l7/systemd/`, `ditchddos-l3/systemd/`, `ditchddos-l7/tests/deploy/` (KVM systemd + load tests) | examples `ditchddos-l7/examples/configs/` |
 
@@ -81,7 +81,7 @@ L7 opens L3's pinned maps under `/sys/fs/bpf/ditchddos` and writes bans/presets 
 | Cluster worker call | arm in `src/cluster/worker.rs`, type in `cluster/wire.rs`, caller in `cluster/client.rs` |
 | Notification channel | `src/notify/ntfy.rs`, wired in `notify/mod.rs` |
 | PostgreSQL store | `src/panel/activity.rs` (`SCHEMA` const with `IF NOT EXISTS`, query timeouts, row caps) |
-| Panel view | `src/panel/assets/js/views/activity.js`; register in `main.js` and `panel/assets.rs`; strings via `t()`/`tn()` + `locales/pl.json` |
+| Panel view | `src/panel/assets/js/views/activity.js`; register in `main.js` and `panel/assets.rs`; strings via `t()`/`tn()` + an entry in every non-English `locales/*.json` |
 | Domain editor section | `src/panel/assets/js/views/domain/settings.js` via `views/domain/common.js` `domainEditor` |
 | Unit test | in-file `#[cfg(test)] mod tests` (e.g. bottom of `src/config/threats.rs`) |
 | Integration test (spawns binary) | `tests/sighup_reload.rs` ; panel API test: `tests/panel_reports.rs` |

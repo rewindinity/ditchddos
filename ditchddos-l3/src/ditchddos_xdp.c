@@ -82,10 +82,10 @@ static const struct limit limits[] = {
 	LIMIT(v6_max_ext, 0),			 LIMIT(v6_ban_prefix, 0),
 };
 
-/* 1 Gbit/s per source. Bytes, not packets, or a bulk transfer from one client trips the limit. */
+/* 400 Mbit/s per source. TCP backs off under drops, while a flood does not. */
 static const struct xdp_limits default_limits = {
-	.rate_bytes = 125000000,
-	.rate_burst = 250000000,
+	.rate_bytes = 50000000,
+	.rate_burst = 100000000,
 	.syn_pps = 200,
 	.syn_burst = 400,
 	.icmp_pps = 100,
@@ -96,6 +96,32 @@ static const struct xdp_limits default_limits = {
 	.v4_prefix = 32,
 	.v6_prefix = 64,
 	.v6_ban_prefix = 64,
+};
+
+struct guard_field {
+	const char *name;
+	size_t offset;
+	unsigned long long max;
+};
+
+#define GUARD(field, max) { #field, offsetof(struct xdp_source_guard, field), max }
+
+static const struct guard_field guard_fields[] = {
+	GUARD(pps, LIMIT_MAX_PPS),	 GUARD(pps_burst, LIMIT_MAX_BURST),
+	GUARD(ban_after, LIMIT_MAX_PPS), GUARD(ban_window_secs, 86400),
+	GUARD(ban_secs, GUARD_MAX_BAN_SECS),
+};
+
+/*
+ * Mirrors XdpLimitsConfig::default() in ditchddos-l7. The packet rate sits above the ACKs of a fast
+ * download, since ACK drops do not slow the sender and would end in a ban.
+ */
+static const struct xdp_source_guard default_guard = {
+	.pps = 100000,
+	.pps_burst = 200000,
+	.ban_after = 3000,
+	.ban_window_secs = 10,
+	.ban_secs = 600,
 };
 
 static const __u16 default_amp_ports[] = {
@@ -216,6 +242,7 @@ static void usage(void)
 	      "  detach [IFACE...]\n"
 	      "  status\n"
 	      "  limit [NAME VALUE]...\n"
+	      "  guard [pps|pps_burst|ban_after|ban_window_secs|ban_secs VALUE]...   (0 = off)\n"
 	      "  amp add|del PORT\n"
 	      "  preset NAME on|off\n"
 	      "  ban IP [SECONDS] [ditchddos|ratelimit|manual]   (0 or no SECONDS = permanent)\n"
@@ -237,7 +264,7 @@ static void usage(void)
 	      "  -B: do not trust local address space, for untrusted private segments\n"
 	      "  -L: attach the TC programs through clsact even where tcx exists\n"
 	      "  -g: group that may open the pins (default: " SERVICE_GROUP " if it exists)\n"
-	      "  -m: divide the ban and rate tables, about 290 MB whole (default: by the RAM size)\n",
+	      "  -m: divide the ban and rate tables, about 310 MB whole (default: by the RAM size)\n",
 	      stderr);
 	exit(2);
 }
@@ -791,7 +818,8 @@ static int pin_exists(const char *name)
 static const char *const sized_maps[] = {
 	"xdp_banlist_v4",	"xdp_banlist_v6",	"xdp_bucket_bytes",	"xdp_bucket_syn",
 	"xdp_bucket_icmp",	"xdp_bucket_frag",	"xdp_bucket_quic",	"xdp_bucket_quic_vn",
-	"xdp_bucket_validated", "xdp_bucket_quic_cid", "xdp_syn_validated",
+	"xdp_bucket_validated", "xdp_bucket_quic_cid", "xdp_syn_validated", "xdp_bucket_pps",
+	"xdp_strikes",
 };
 
 static unsigned int divisor_for_memory(void)
@@ -979,6 +1007,16 @@ static void refresh_synproxy_kernel(int handshake_ready)
 	config.features = synproxy_features();
 	config.handshake_ready = (__u32)handshake_ready;
 	write_synproxy(fd, &config);
+	close(fd);
+}
+
+static void seed_guard(void)
+{
+	__u32 zero = 0;
+	int fd = open_map("xdp_source_guard");
+
+	if (bpf_map_update_elem(fd, &zero, &default_guard, BPF_ANY))
+		fail("writing the source guard: %s", strerror(errno));
 	close(fd);
 }
 
@@ -1273,7 +1311,7 @@ static int cmd_attach(int argc, char **argv)
 	struct bpf_program *program, *ingress, *egress;
 	struct group *group;
 	char config_path[PATH_MAX];
-	int opt, fresh, fresh_synproxy, fresh_quic, failed = 0, trust_local = 1, grant = 0;
+	int opt, fresh, fresh_synproxy, fresh_quic, fresh_guard, failed = 0, trust_local = 1, grant = 0;
 	int legacy_tc = 0, tc_ready = 1, divisor_chosen = 0;
 	unsigned int divisor = 0;
 	gid_t gid = 0;
@@ -1317,6 +1355,7 @@ static int cmd_attach(int argc, char **argv)
 	/* Pins from before 7.1 lack these maps, which the load below creates empty. */
 	fresh_synproxy = !pin_exists("xdp_synproxy_config");
 	fresh_quic = !pin_exists("xdp_quic_config");
+	fresh_guard = !pin_exists("xdp_source_guard");
 
 	LIBBPF_OPTS(bpf_object_open_opts, open_opts, .pin_root_path = pin_dir);
 	object = bpf_object__open_file(object_path, &open_opts);
@@ -1354,6 +1393,8 @@ static int cmd_attach(int argc, char **argv)
 		seed_synproxy();
 	if (fresh_quic)
 		seed_quic();
+	if (fresh_guard)
+		seed_guard();
 	seed_synproxy_key();
 
 	program = bpf_object__find_program_by_name(object, "xdp_filter");
@@ -1509,6 +1550,20 @@ static void print_limits(void)
 	for (size_t i = 0; i < ARRAY_SIZE(limits); i++)
 		printf("limit %-14s %llu\n", limits[i].name,
 		       (unsigned long long)*(__u64 *)((char *)&current + limits[i].offset));
+}
+
+static void print_guard(void)
+{
+	struct xdp_source_guard current;
+	__u32 zero = 0;
+	int fd = open_map("xdp_source_guard");
+
+	if (bpf_map_lookup_elem(fd, &zero, &current))
+		fail("reading the source guard: %s", strerror(errno));
+	close(fd);
+	for (size_t i = 0; i < ARRAY_SIZE(guard_fields); i++)
+		printf("guard %-14s %llu\n", guard_fields[i].name,
+		       (unsigned long long)*(__u64 *)((char *)&current + guard_fields[i].offset));
 }
 
 static void print_stats(void)
@@ -1677,6 +1732,7 @@ static int cmd_status(void)
 	print_links();
 	print_presets();
 	print_limits();
+	print_guard();
 	print_cidr_hint();
 	print_stats();
 	print_synproxy();
@@ -1854,6 +1910,43 @@ static int cmd_limit(int argc, char **argv)
 	return 0;
 }
 
+static int cmd_guard(int argc, char **argv)
+{
+	struct xdp_source_guard current;
+	__u32 zero = 0;
+	int fd;
+
+	if (argc == 1) {
+		print_guard();
+		return 0;
+	}
+	if (argc % 2 == 0)
+		usage();
+
+	fd = open_map("xdp_source_guard");
+	if (bpf_map_lookup_elem(fd, &zero, &current))
+		fail("reading the source guard: %s", strerror(errno));
+	for (int i = 1; i < argc; i += 2) {
+		const struct guard_field *field = NULL;
+		unsigned long long value = parse_count(argv[i + 1]);
+
+		for (size_t j = 0; j < ARRAY_SIZE(guard_fields); j++)
+			if (!strcmp(guard_fields[j].name, argv[i]))
+				field = &guard_fields[j];
+		if (!field)
+			fail("unknown guard field: %s", argv[i]);
+		if (value > field->max)
+			fail("%s must be at most %llu", field->name, field->max);
+		*(__u64 *)((char *)&current + field->offset) = value;
+	}
+	if (current.pps && current.pps_burst < current.pps)
+		fail("pps_burst must be at least pps");
+	if (bpf_map_update_elem(fd, &zero, &current, BPF_ANY))
+		fail("writing the source guard: %s", strerror(errno));
+	close(fd);
+	return 0;
+}
+
 static int cmd_amp(int argc, char **argv)
 {
 	char *end;
@@ -1965,6 +2058,14 @@ static int ban_is_live(const struct ban_entry *ban, __u64 now)
 	return !ban->expires_at_ns || ban->expires_at_ns > now;
 }
 
+static const char *stat_name_of(__u32 slot)
+{
+	for (size_t i = 0; i < ARRAY_SIZE(stat_names); i++)
+		if (stat_names[i].slot == slot)
+			return stat_names[i].name;
+	return "unknown";
+}
+
 static void list_family(int family)
 {
 	__u8 key[16] = { 0 }, next[16] = { 0 };
@@ -1984,10 +2085,12 @@ static void list_family(int family)
 		if (ban.flags & BAN_FLAG_PREFIX)
 			snprintf(text + strlen(text), sizeof(text) - strlen(text), "/%u", ban.prefixlen);
 		if (ban.expires_at_ns)
-			printf("%-40s %-10s %10llus %12llu dropped\n", text,
+			printf("%-40s %-10s %10llus %12llu dropped%s%s\n", text,
 			       ban_preset_name(ban.preset_id),
 			       (unsigned long long)((ban.expires_at_ns - now) / NSEC_PER_SEC),
-			       (unsigned long long)ban.dropped_packets);
+			       (unsigned long long)ban.dropped_packets,
+			       ban.flags & BAN_FLAG_AUTO ? " auto:" : "",
+			       ban.flags & BAN_FLAG_AUTO ? stat_name_of(ban.cause) : "");
 		else
 			printf("%-40s %-10s  permanent %12llu dropped\n", text,
 			       ban_preset_name(ban.preset_id),
@@ -2178,6 +2281,8 @@ int main(int argc, char **argv)
 		return cmd_status();
 	if (!strcmp(command, "limit"))
 		return cmd_limit(argc, argv);
+	if (!strcmp(command, "guard"))
+		return cmd_guard(argc, argv);
 	if (!strcmp(command, "amp"))
 		return cmd_amp(argc, argv);
 	if (!strcmp(command, "preset"))

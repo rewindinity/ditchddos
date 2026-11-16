@@ -2,7 +2,7 @@ use super::maps::{
     CidrRule, CidrWriter, PRESET_ASN, PRESET_GEOBLOCK, PRESET_MALICIOUS, PRESET_MANUAL_BLOCK,
     PRESET_NONE, XdpError, XdpMaps,
 };
-use super::{SetKind, SetSync, SyncStatus, XdpLimitValues};
+use super::{SetKind, SetSync, SyncStatus, XdpGuardValues, XdpLimitValues};
 use crate::bans::{BanTarget, ManualBans, admin_networks, is_too_broad};
 use crate::challenge::unix_now;
 use crate::config::{ConfigEngine, DitchConfig, MonitorVerifyMode, XdpConfig};
@@ -243,10 +243,14 @@ impl XdpManager {
         };
         let values = XdpLimitValues::from_config(&limits, ephemeral_port_floor(), ban_prefix);
         let rewritten = self.maps.write_limits(&values)?;
+        let guard = self
+            .maps
+            .write_guard(&XdpGuardValues::from_config(&limits))?;
         let ports = self.maps.write_amp_ports(&limits.amp_ports)?;
-        if rewritten || ports > 0 {
+        if rewritten || guard || ports > 0 {
             info!(
                 limits = rewritten,
+                guard,
                 amp_ports = ports,
                 "Wrote the XDP limits from the configuration"
             );

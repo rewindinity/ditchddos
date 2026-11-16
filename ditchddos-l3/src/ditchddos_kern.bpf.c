@@ -284,6 +284,14 @@ struct {
 
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct xdp_source_guard);
+	__uint(pinning, LIBBPF_PIN_BY_NAME);
+} xdp_source_guard SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
 	__uint(max_entries, AMP_PORT_SLOTS);
 	__type(key, __u32);
 	__type(value, __u8);
@@ -305,6 +313,9 @@ struct {
 	} name SEC(".maps")
 
 BUCKET_MAP(xdp_bucket_bytes, BUCKET_MAX_ENTRIES);
+BUCKET_MAP(xdp_bucket_pps, BUCKET_MAX_ENTRIES);
+/* Limit drops per source group: only a sustained flood empties one and earns a ban. */
+BUCKET_MAP(xdp_strikes, BUCKET_MAX_ENTRIES);
 BUCKET_MAP(xdp_bucket_syn, BUCKET_MAX_ENTRIES);
 BUCKET_MAP(xdp_bucket_icmp, BUCKET_MAX_ENTRIES);
 BUCKET_MAP(xdp_bucket_frag, FRAGMENT_BUCKET_MAX_ENTRIES);
@@ -1513,12 +1524,71 @@ static __always_inline int quic_over_limit(enum bucket_kind bucket, const struct
 				 quic->unknown_version_burst, now);
 }
 
+struct guard_scratch {
+	struct ban_entry ban;
+	struct bucket_key source; /* before mask_source, as bucket keys are */
+};
+
+/* Off the stack, which the XDP call chain would otherwise overrun. */
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct guard_scratch);
+} xdp_guard_scratch SEC(".maps");
+
+/*
+ * The strike bucket holds ban_after drops and refills over ban_window_secs, so drops the limit sheds
+ * now and then never ban, and a source that floods past it is banned within ban_after packets.
+ * BPF_NOEXIST keeps a ban written by L7 or by hand, and its length, as they were.
+ */
+static __always_inline void escalate(const struct xdp_source_guard *guard,
+				     const struct xdp_limits *limits, const struct bucket_key *group,
+				     struct guard_scratch *scratch, int is_v4, __u32 slot, __u64 now)
+{
+	__u64 window, ban_secs = guard->ban_secs, after = guard->ban_after;
+
+	if (!ban_secs || !preset_on(PRESET_DITCHDDOS))
+		return;
+	window = guard->ban_window_secs ?: 1;
+	if (ban_secs > GUARD_MAX_BAN_SECS)
+		ban_secs = GUARD_MAX_BAN_SECS;
+	if (after > LIMIT_MAX_PPS)
+		after = LIMIT_MAX_PPS;
+	if (!over_limit(&xdp_strikes, group, after * MILLI_TOKENS / window ?: 1,
+			after * MILLI_TOKENS, MILLI_TOKENS, now))
+		return;
+
+	__builtin_memset(&scratch->ban, 0, sizeof(scratch->ban));
+	scratch->ban.expires_at_ns = now + ban_secs * NSEC_PER_SEC;
+	scratch->ban.preset_id = PRESET_DITCHDDOS;
+	scratch->ban.flags = BAN_FLAG_AUTO;
+	scratch->ban.cause = (__u8)slot;
+	if (is_v4) {
+		bpf_map_update_elem(&xdp_banlist_v4, &scratch->source.addr[12], &scratch->ban,
+				    BPF_NOEXIST);
+	} else {
+		__u64 prefix = limits->v6_ban_prefix;
+
+		if (prefix && prefix < 128) {
+			mask_address(scratch->source.addr, prefix);
+			scratch->ban.flags |= BAN_FLAG_PREFIX;
+			scratch->ban.prefixlen = (__u8)prefix;
+		}
+		bpf_map_update_elem(&xdp_banlist_v6, scratch->source.addr, &scratch->ban,
+				    BPF_NOEXIST);
+	}
+	bpf_map_delete_elem(&xdp_strikes, group);
+}
+
 /* Everything stateless runs first, so that a dropped packet costs no bucket insert. */
 static __always_inline int filter_transport(struct xdp_md *ctx, struct parsed *p, void *data_end,
 					    int is_v4)
 {
 	__u32 zero = 0;
 	struct xdp_limits *limits = bpf_map_lookup_elem(&xdp_limits, &zero);
+	struct xdp_source_guard *guard;
+	struct guard_scratch *scratch = NULL;
 	enum bucket_kind bucket = BUCKET_NONE;
 	__u32 slot = NOT_DROPPED;
 	int fragmented = p->fragment != FRAGMENT_NONE;
@@ -1573,10 +1643,19 @@ static __always_inline int filter_transport(struct xdp_md *ctx, struct parsed *p
 			return verdict;
 	}
 
+	guard = bpf_map_lookup_elem(&xdp_source_guard, &zero);
+	if (guard && guard->ban_after && !p->trusted) {
+		scratch = bpf_map_lookup_elem(&xdp_guard_scratch, &zero);
+		if (scratch)
+			scratch->source = p->source;
+	}
 	mask_source(&p->source, limits, is_v4);
 	if (limits->rate_bytes && preset_on(PRESET_BYTE_RATE) &&
 	    over_limit(&xdp_bucket_bytes, &p->source, limits->rate_bytes, limits->rate_burst,
 		       p->length, now)) {
+		slot = PRESET_BYTE_RATE;
+	} else if (guard && guard->pps && preset_on(PRESET_BYTE_RATE) &&
+		   over_packet_limit(&xdp_bucket_pps, &p->source, guard->pps, guard->pps_burst, now)) {
 		slot = PRESET_BYTE_RATE;
 	} else if (fragmented && limits->frag_pps && preset_on(PRESET_FRAGMENT) &&
 		   over_packet_limit(&xdp_bucket_frag, &p->source, limits->frag_pps,
@@ -1593,11 +1672,16 @@ static __always_inline int filter_transport(struct xdp_md *ctx, struct parsed *p
 	} else if ((bucket == BUCKET_QUIC_INITIAL || bucket == BUCKET_QUIC_VN ||
 		    bucket == BUCKET_QUIC_CID) &&
 		   quic_over_limit(bucket, &p->source, &p->cid, now)) {
-		slot = PRESET_QUIC_ANOMALY;
+		/* Not escalated: a CID bucket is shared by every source of the connection. */
+		count(PRESET_QUIC_ANOMALY);
+		return XDP_DROP;
 	}
 
-	if (slot != NOT_DROPPED)
+	if (slot != NOT_DROPPED) {
+		if (scratch)
+			escalate(guard, limits, &p->source, scratch, is_v4, slot, now);
 		goto drop;
+	}
 	count(p->trusted ? STAT_WHITELISTED : STAT_PASSED);
 	return XDP_PASS;
 

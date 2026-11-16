@@ -583,6 +583,7 @@ fn layer_name(l: &Locale, layer: &str) -> String {
         "protocol checks" => l.tr("protocol checks"),
         "WAF rules" => l.tr("WAF rules"),
         "none: requests reached the backend" => l.tr("none: requests reached the backend"),
+        "none: packets passed the filter" => l.tr("none: packets passed the filter"),
         other => other,
     };
     known.to_owned()

@@ -333,15 +333,15 @@ Root is `DitchConfig`. Fields are `name: Type`; `[rename_all=...]` etc. are serd
 - struct BypassPath (L52): {match_type: PathMatchType, pattern: String}
 - struct UnderAttackConfig (L62): {}
 - struct UnderAttackOverride (L75): {}
-- enum UnderAttackSynProxy [rename_all=snake_case] (L127): On | Off
-- struct XdpUnderAttackConfig (L137): {synproxy: UnderAttackSynProxy, limits: Option<XdpLimitsOverride>}
+- enum UnderAttackSynProxy [rename_all=snake_case] (L132): On | Off
+- struct XdpUnderAttackConfig (L142): {synproxy: UnderAttackSynProxy, limits: Option<XdpLimitsOverride>}
 
 ### ditchddos-l7/src/config/xdp.rs
-- struct XdpLimitsConfig (L13): {rate_bytes: u64, rate_burst: u64, syn_pps: u64, syn_burst: u64, icmp_pps: u64, icmp_burst: u64, icmp_errors: bool, frag_pps: u64, frag_burst: u64, amp_ephemeral: Option<u64>, v4_prefix: u64, v6_prefix: u64, v6_max_ext: u64, amp_ports: Vec<u16>}
-- struct XdpLimitsOverride (L55): {rate_bytes: Option<u64>, rate_burst: Option<u64>, syn_pps: Option<u64>, syn_burst: Option<u64>, icmp_pps: Option<u64>, icmp_burst: Option<u64>, icmp_errors: Option<bool>, frag_pps: Option<u64>, frag_burst: Option<u64>, amp_ephemeral: Option<u64>, v4_prefix: Option<u64>, v6_prefix: Option<u64>, v6_max_ext: Option<u64>, amp_ports: Option<Vec<u16>>}
-- enum SynProxyMode [rename_all=snake_case] (L176): Off | On | Auto
-- struct SynProxyConfig (L186): {mode: SynProxyMode, auto_above_pps: u64, auto_after_secs: u64, auto_off_after_secs: u64, synack_max_pps: u64, synack_burst: u64, validated_ttl_secs: u64, validated_syn_pps: u64, validated_syn_burst: u64}
-- struct XdpQuicConfig (L223): {enabled: bool, initial_pps: u64, initial_burst: u64, unknown_version_pps: u64, unknown_version_burst: u64, cid_pps: u64, cid_burst: u64}
+- struct XdpLimitsConfig (L19): {rate_bytes: u64, rate_burst: u64, syn_pps: u64, syn_burst: u64, icmp_pps: u64, icmp_burst: u64, icmp_errors: bool, frag_pps: u64, frag_burst: u64, amp_ephemeral: Option<u64>, v4_prefix: u64, v6_prefix: u64, v6_max_ext: u64, amp_ports: Vec<u16>, pps: u64, pps_burst: u64, auto_ban_after: u64, auto_ban_window_secs: u64, auto_ban_secs: u64}
+- struct XdpLimitsOverride (L73): {rate_bytes: Option<u64>, rate_burst: Option<u64>, syn_pps: Option<u64>, syn_burst: Option<u64>, icmp_pps: Option<u64>, icmp_burst: Option<u64>, icmp_errors: Option<bool>, frag_pps: Option<u64>, frag_burst: Option<u64>, amp_ephemeral: Option<u64>, v4_prefix: Option<u64>, v6_prefix: Option<u64>, v6_max_ext: Option<u64>, amp_ports: Option<Vec<u16>>, pps: Option<u64>, pps_burst: Option<u64>, auto_ban_after: Option<u64>, auto_ban_window_secs: Option<u64>, auto_ban_secs: Option<u64>}
+- enum SynProxyMode [rename_all=snake_case] (L232): Off | On | Auto
+- struct SynProxyConfig (L242): {mode: SynProxyMode, auto_above_pps: u64, auto_after_secs: u64, auto_off_after_secs: u64, synack_max_pps: u64, synack_burst: u64, validated_ttl_secs: u64, validated_syn_pps: u64, validated_syn_burst: u64}
+- struct XdpQuicConfig (L279): {enabled: bool, initial_pps: u64, initial_burst: u64, unknown_version_pps: u64, unknown_version_burst: u64, cid_pps: u64, cid_burst: u64}
 
 ## Cluster wire types (ditchddos-l7/src/cluster/wire.rs)
 
@@ -362,7 +362,7 @@ Default base dir /etc/ditchddos. agents_dir = base_dir/agents; ban_snapshot_file
 
 Presets: PRESET_NONE=0, PRESET_DITCHDDOS=1, PRESET_RATELIMIT=2, PRESET_MANUAL=3, PRESET_GEOBLOCK=10, PRESET_MALICIOUS=11, PRESET_ANTI_AMP=12, PRESET_TLS_ANOMALY=13, PRESET_QUIC_ANOMALY=14, PRESET_SYNFLOOD=15, PRESET_ICMP=16, PRESET_FRAGMENT=17, PRESET_L4_ANOMALY=18, PRESET_BYTE_RATE=19, PRESET_MANUAL_BLOCK=20, PRESET_ASN=21, PRESET_SYNPROXY=22, PRESET_SLOTS=32
 
-CIDR actions and ban flags: CIDR_ACTION_PASS=0, CIDR_ACTION_DROP=1, CIDR_ACTION_TRUST=2, BAN_FLAG_STORED=0x1, BAN_FLAG_L7=0x2, BAN_FLAG_PREFIX=0x4, SYNPROXY_OFF=0, SYNPROXY_ON=1, SYNPROXY_AUTO=2, SYNPROXY_NO_WSCALE=0x1, SYNPROXY_NO_SACK=0x2, SYNPROXY_NO_TIMESTAMPS=0x4, SYNPROXY_STAT_SYN=0, SYNPROXY_STAT_SYNACK_SENT=1, SYNPROXY_STAT_BUDGET_DROP=2, SYNPROXY_STAT_EGRESS_DROP=3, SYNPROXY_STAT_COOKIE_OK=4, SYNPROXY_STAT_COOKIE_BAD=5, SYNPROXY_STAT_VALIDATED_PASS=6, SYNPROXY_STAT_ASSIGN_FAILED=7, SYNPROXY_STAT_SHAPE_DROP=8, SYNPROXY_STAT_VALIDATED_CAPPED=9, SYNPROXY_STAT_SLOTS=16, SYNPROXY_ACK_GRACE_NS=(130ULL * 1000000000ULL), SYNPROXY_VALIDATED_SYN_PPS=100, SYNPROXY_VALIDATED_SYN_BURST=200
+CIDR actions and ban flags: CIDR_ACTION_PASS=0, CIDR_ACTION_DROP=1, CIDR_ACTION_TRUST=2, BAN_FLAG_STORED=0x1, BAN_FLAG_L7=0x2, BAN_FLAG_PREFIX=0x4, BAN_FLAG_AUTO=0x8, SYNPROXY_OFF=0, SYNPROXY_ON=1, SYNPROXY_AUTO=2, SYNPROXY_NO_WSCALE=0x1, SYNPROXY_NO_SACK=0x2, SYNPROXY_NO_TIMESTAMPS=0x4, SYNPROXY_STAT_SYN=0, SYNPROXY_STAT_SYNACK_SENT=1, SYNPROXY_STAT_BUDGET_DROP=2, SYNPROXY_STAT_EGRESS_DROP=3, SYNPROXY_STAT_COOKIE_OK=4, SYNPROXY_STAT_COOKIE_BAD=5, SYNPROXY_STAT_VALIDATED_PASS=6, SYNPROXY_STAT_ASSIGN_FAILED=7, SYNPROXY_STAT_SHAPE_DROP=8, SYNPROXY_STAT_VALIDATED_CAPPED=9, SYNPROXY_STAT_SLOTS=16, SYNPROXY_ACK_GRACE_NS=(130ULL * 1000000000ULL), SYNPROXY_VALIDATED_SYN_PPS=100, SYNPROXY_VALIDATED_SYN_BURST=200
 
 ### Maps
 - xdp_banlist_v4: LRU_HASH key=__u32 value=struct ban_entry max=BAN_MAX_ENTRIES
@@ -375,6 +375,7 @@ CIDR actions and ban flags: CIDR_ACTION_PASS=0, CIDR_ACTION_DROP=1, CIDR_ACTION_
 - xdp_presets_config: ARRAY key=__u32 value=__u32 max=PRESET_SLOTS
 - xdp_stats: PERCPU_ARRAY key=__u32 value=__u64 max=PRESET_SLOTS
 - xdp_limits: ARRAY key=__u32 value=struct xdp_limits max=1
+- xdp_source_guard: ARRAY key=__u32 value=struct xdp_source_guard max=1
 - xdp_amp_ports: ARRAY key=__u32 value=__u8 max=AMP_PORT_SLOTS
 - xdp_bucket_quic_cid: LRU_HASH key=struct quic_cid_key value=struct bucket max=QUIC_BUCKET_MAX_ENTRIES
 - xdp_synproxy_ports: ARRAY key=__u32 value=__u8 max=PORT_SLOTS
@@ -386,7 +387,10 @@ CIDR actions and ban flags: CIDR_ACTION_PASS=0, CIDR_ACTION_DROP=1, CIDR_ACTION_
 - xdp_quic_config: ARRAY key=__u32 value=struct xdp_quic_config max=1
 - xdp_quic_keys: ARRAY key=__u32 value=struct siphash_key max=2
 - xdp_synproxy_scratch: PERCPU_ARRAY key=__u32 value=struct synproxy_scratch max=1
+- xdp_guard_scratch: PERCPU_ARRAY key=__u32 value=struct guard_scratch max=1
 - xdp_bucket_bytes: LRU_HASH key=struct bucket_key value=struct bucket max=BUCKET_MAX_ENTRIES
+- xdp_bucket_pps: LRU_HASH key=struct bucket_key value=struct bucket max=BUCKET_MAX_ENTRIES
+- xdp_strikes: LRU_HASH key=struct bucket_key value=struct bucket max=BUCKET_MAX_ENTRIES
 - xdp_bucket_syn: LRU_HASH key=struct bucket_key value=struct bucket max=BUCKET_MAX_ENTRIES
 - xdp_bucket_icmp: LRU_HASH key=struct bucket_key value=struct bucket max=BUCKET_MAX_ENTRIES
 - xdp_bucket_frag: LRU_HASH key=struct bucket_key value=struct bucket max=FRAGMENT_BUCKET_MAX_ENTRIES
@@ -395,11 +399,12 @@ CIDR actions and ban flags: CIDR_ACTION_PASS=0, CIDR_ACTION_DROP=1, CIDR_ACTION_
 - xdp_bucket_validated: LRU_HASH key=struct bucket_key value=struct bucket max=SYN_VALIDATED_MAX_ENTRIES
 
 ### Shared structs (include/ditchddos_maps.h)
-- struct ban_entry {__u64 expires_at_ns; __u64 dropped_packets; __u8 preset_id; __u8 flags; __u8 prefixlen; __u8 reserved[5]}
+- struct ban_entry {__u64 expires_at_ns; __u64 dropped_packets; __u8 preset_id; __u8 flags; __u8 prefixlen; __u8 cause; __u8 reserved[4]}
 - struct cidr_rule {__u8 action; __u8 preset_id; __u16 set_id}
 - struct cidr_key_v4 {__u32 prefixlen; __u32 addr}
 - struct cidr_key_v6 {__u32 prefixlen; __u8 addr[16]}
 - struct xdp_limits {__u64 rate_bytes; __u64 rate_burst; __u64 syn_pps; __u64 syn_burst; __u64 icmp_pps; __u64 icmp_burst; __u64 icmp_errors; __u64 frag_pps; __u64 frag_burst; __u64 amp_ephemeral; __u64 v4_prefix; __u64 v6_prefix; __u64 v6_max_ext; __u64 v6_ban_prefix; __u64 reserved[2]}
+- struct xdp_source_guard {__u64 pps; __u64 pps_burst; __u64 ban_after; __u64 ban_window_secs; __u64 ban_secs; __u64 reserved[3]}
 - struct cidr_hint_state {__u64 valid_until_ns; __u64 reserved[3]}
 - struct cidr_local_key {__u32 prefixlen; __u32 family; __u8 addr[16]}
 - struct bucket_key {__u8 addr[16]}

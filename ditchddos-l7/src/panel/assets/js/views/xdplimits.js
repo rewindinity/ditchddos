@@ -26,6 +26,15 @@ const GROUPS = [
     ["rate_bytes", t("Rate, bytes per second"), bitRate],
     ["rate_burst", t("Burst, bytes"), bytes],
   ]],
+  [t("Packets per source"), t("Every protocol. Used while Bandwidth limit is on. 0 turns the limit off."), [
+    ["pps", t("Rate, per second")],
+    ["pps_burst", t("Burst")],
+  ]],
+  [t("Automatic bans"), t("A source whose packets these limits keep dropping is banned under the ditchddos preset. 0 drops turns it off."), [
+    ["auto_ban_after", t("Dropped packets")],
+    ["auto_ban_window_secs", t("Within, seconds")],
+    ["auto_ban_secs", t("Ban length, seconds")],
+  ]],
   [t("SYN packets per source"), t("Used while SYN floods is on. 0 turns the limit off."), [
     ["syn_pps", t("Rate, per second")],
     ["syn_burst", t("Burst")],
@@ -209,13 +218,23 @@ function nodeRows(xdp, reload) {
       {
         title: t("In the map now"),
         cell: (node) => {
-          const live = node.status?.limits;
+          const guard = node.status?.guard;
+          const live = node.status?.limits && {
+            ...node.status.limits,
+            ...(guard && {
+              pps: guard.pps,
+              pps_burst: guard.pps_burst,
+              auto_ban_after: guard.ban_after,
+              auto_ban_window_secs: guard.ban_window_secs,
+              auto_ban_secs: guard.ban_secs,
+            }),
+          };
           if (!live) return "";
           const wanted = node.status.limits_managed
             ? effective(xdp.limits ?? xdp.defaults, node.status.node_limits)
             : null;
           const differs = wanted
-            ? NUMBERS.filter(([key]) => key in wanted && wanted[key] !== live[key]).map(([key]) => key)
+            ? NUMBERS.filter(([key]) => key in wanted && key in live && wanted[key] !== live[key]).map(([key]) => key)
             : [];
           const summary = tn(node.status.amp_ports?.length ?? 0, "SYN {syn_pps}/s, {rate_bytes}/s, /{v4_prefix} and /{v6_prefix}, {n} reflector port", "SYN {syn_pps}/s, {rate_bytes}/s, /{v4_prefix} and /{v6_prefix}, {n} reflector ports", { syn_pps: count(live.syn_pps), rate_bytes: bytes(live.rate_bytes), v4_prefix: live.v4_prefix, v6_prefix: live.v6_prefix });
           return el(

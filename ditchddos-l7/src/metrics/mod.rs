@@ -83,16 +83,18 @@ pub enum ClientTable {
     Trust,
     PowSalts,
     UpstreamClients,
+    Unsolved,
 }
 
 impl ClientTable {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::RateLimit,
         Self::RateLimitNetwork,
         Self::Scan,
         Self::Trust,
         Self::PowSalts,
         Self::UpstreamClients,
+        Self::Unsolved,
     ];
 
     const fn as_str(self) -> &'static str {
@@ -103,6 +105,7 @@ impl ClientTable {
             Self::Trust => "trust",
             Self::PowSalts => "pow_salts",
             Self::UpstreamClients => "upstream_clients",
+            Self::Unsolved => "unsolved_challenges",
         }
     }
 }

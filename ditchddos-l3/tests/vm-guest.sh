@@ -250,6 +250,17 @@ scenario_standalone() {
 	check "an echo flood is metered on real packets" [ "$(drop_count icmp)" -gt "$icmp_before" ]
 	xdp limit icmp_pps 100 icmp_burst 200
 	check "ping works again under the default budget" reachable
+	check "attach seeds the source guard" output_has 'guard ban_after *3000$' xdp guard
+	check "a guard burst under its rate is refused" output_has 'pps_burst must be at least' \
+		xdp guard pps 10 pps_burst 5
+	xdp guard pps 5 pps_burst 5 ban_after 10 ban_window_secs 10 ban_secs 60
+	client ping -c 40 -i 0.01 -W 1 -q 10.99.0.1 >/dev/null 2>&1
+	check "a source that keeps flooding is banned by the filter" \
+		output_has '^10.99.0.2 .*auto:drop_byte_rate' xdp bans
+	check "and is cut off" unreachable
+	xdp unban 10.99.0.2
+	xdp guard pps 100000 pps_burst 200000 ban_after 3000 ban_window_secs 10 ban_secs 600
+	check "and can be unbanned" reachable
 	check "a fragmented ping survives the fragment filter" \
 		client ping -c 1 -W 2 -q -s 4000 10.99.0.1
 	check "an IPv6 fragmented ping survives too" client ping -6 -c 1 -W 2 -q -s 4000 fd99::1

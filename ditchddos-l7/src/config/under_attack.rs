@@ -96,7 +96,7 @@ macro_rules! under_attack_settings {
 
 under_attack_settings! {
     /// Turns the mode on when the attack detector opens an L7 incident for the domain.
-    auto: bool = false,
+    auto: bool = true,
     /// Also when it opens an L3 incident on the node.
     auto_on_l3: bool = false,
     /// The panel turns the mode on for every node when any node reports the incident.
@@ -122,12 +122,17 @@ under_attack_settings! {
     /// are never challenged, for apps that cannot solve a challenge. `0` is off.
     trusted_window_secs: u64 = 300,
     new_client_policy: NewClientPolicy = NewClientPolicy::Challenge,
+    /// Bans a client served more than this many challenges within `unsolved_window_secs` without
+    /// solving one, as a flood never does. `0` is off.
+    unsolved_challenges: u64 = 40,
+    unsolved_window_secs: u64 = 60,
+    unsolved_ban_secs: u64 = 600,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UnderAttackSynProxy {
-    /// Forces the SYN proxy on while any domain on the node is under attack.
+    /// Forces the SYN proxy on while any domain on the node is under attack or an L3 incident is open.
     #[default]
     On,
     /// Leaves it as `xdp.synproxy` says.
@@ -138,7 +143,8 @@ pub enum UnderAttackSynProxy {
 #[serde(default, deny_unknown_fields)]
 pub struct XdpUnderAttackConfig {
     pub synproxy: UnderAttackSynProxy,
-    /// Applied over the node's effective limits while any domain on the node is under attack.
+    /// Applied over the node's effective limits while any domain on the node is under attack or an L3
+    /// incident is open.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limits: Option<XdpLimitsOverride>,
 }
@@ -166,6 +172,18 @@ pub fn validate_under_attack(settings: &UnderAttackConfig, name: &str) -> Result
     ] {
         if secs > MAX_HOLD_SECS {
             return Err(format!("{name}.{field} is at most {MAX_HOLD_SECS} seconds"));
+        }
+    }
+    if settings.unsolved_challenges > 0 {
+        if !(1..=MAX_TRUSTED_WINDOW_SECS).contains(&settings.unsolved_window_secs) {
+            return Err(format!(
+                "{name}.unsolved_window_secs must be 1 to {MAX_TRUSTED_WINDOW_SECS} seconds"
+            ));
+        }
+        if !(1..=MAX_HOLD_SECS).contains(&settings.unsolved_ban_secs) {
+            return Err(format!(
+                "{name}.unsolved_ban_secs must be 1 to {MAX_HOLD_SECS} seconds"
+            ));
         }
     }
     if settings.trusted_window_secs > MAX_TRUSTED_WINDOW_SECS {
@@ -241,5 +259,14 @@ mod tests {
         assert!(check(|s| s.pow_extra_zeros = 9).is_err());
         assert!(check(|s| s.clearance_ttl_secs = 10).is_err());
         assert!(check(|s| s.min_active_secs = 30 * 86_400).is_err());
+        assert!(check(|s| s.unsolved_window_secs = 0).is_err());
+        assert!(check(|s| s.unsolved_ban_secs = 0).is_err());
+        assert!(
+            check(|s| {
+                s.unsolved_challenges = 0;
+                s.unsolved_ban_secs = 0;
+            })
+            .is_ok()
+        );
     }
 }

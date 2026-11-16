@@ -11,6 +11,7 @@ mod rate_limit;
 mod scan;
 mod trust;
 mod under_attack;
+mod unsolved;
 mod verdict;
 
 use crate::bans::ManualBans;
@@ -180,6 +181,7 @@ pub struct WafEngine {
     policies: Arc<PolicyCache>,
     scans: Arc<scan::ScanTracker>,
     trust: Arc<trust::TrustTracker>,
+    unsolved: Arc<unsolved::UnsolvedTracker>,
 }
 
 impl Default for WafEngine {
@@ -193,6 +195,7 @@ impl Default for WafEngine {
             policies: Arc::default(),
             scans: Arc::default(),
             trust: Arc::default(),
+            unsolved: Arc::default(),
         }
     }
 }
@@ -435,11 +438,21 @@ impl WafEngine {
                 ClearanceCheck::new(compiled.clearance())
             },
         };
-        let decision = self.evaluate(&request).or_else(|| {
-            request
-                .policy
-                .and_then(|policy| policy.under_attack.evaluate(&request, &self.trust))
-        });
+        let decision = self
+            .evaluate(&request)
+            .or_else(|| {
+                request.policy.and_then(|policy| {
+                    policy
+                        .under_attack
+                        .evaluate(&request, &self.trust, &self.unsolved)
+                })
+            })
+            .map(|decision| match request.policy {
+                Some(policy) => policy
+                    .under_attack
+                    .escalate(&request, decision, &self.unsolved),
+                None => decision,
+            });
         if let Some(policy) = request.policy {
             policy
                 .under_attack

@@ -85,6 +85,7 @@ const LAYERS = {
   "protocol checks": t("protocol checks"),
   "WAF rules": t("WAF rules"),
   "none: requests reached the backend": t("none: requests reached the backend"),
+  "none: packets passed the filter": t("none: packets passed the filter"),
 };
 
 export const layerName = (layer) => LAYERS[layer] ?? layer;

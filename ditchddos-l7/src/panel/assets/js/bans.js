@@ -36,6 +36,8 @@ export function creatorName(creator, manual) {
       return t("WAF rule {rule}", { rule: creator.rule });
     case "l7":
       return "WAF";
+    case "xdp":
+      return t("XDP, over the {limit} limit", { limit: creator.cause });
     default:
       return t("Unknown");
   }

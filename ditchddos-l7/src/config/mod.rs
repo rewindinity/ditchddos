@@ -37,8 +37,9 @@ pub use postgres::{PostgresConfigError, PostgresConfigStore};
 pub use threats::*;
 pub use under_attack::*;
 pub use xdp::{
-    DEFAULT_AMP_PORTS, SynProxyConfig, SynProxyMode, XdpLimitsConfig, XdpLimitsOverride,
-    XdpQuicConfig, effective_limits, validate_limits, validate_quic, validate_synproxy,
+    DEFAULT_AMP_PORTS, MAX_AUTO_BAN_SECS, SynProxyConfig, SynProxyMode, XdpLimitsConfig,
+    XdpLimitsOverride, XdpQuicConfig, effective_limits, validate_limits, validate_quic,
+    validate_synproxy,
 };
 
 #[derive(Debug, Error)]

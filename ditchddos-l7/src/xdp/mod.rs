@@ -16,13 +16,14 @@ use tokio::runtime::Handle;
 
 pub use manager::{SyncReport, XdpManager};
 pub use maps::{
-    ATTACH_GENERIC, BAN_FLAG_L7, BAN_FLAG_PREFIX, BAN_FLAG_STORED, CIDR_ACTION_DROP,
+    ATTACH_GENERIC, BAN_FLAG_AUTO, BAN_FLAG_L7, BAN_FLAG_PREFIX, BAN_FLAG_STORED, CIDR_ACTION_DROP,
     CIDR_ACTION_PASS, CIDR_ACTION_TRUST, CIDR_SET_LOCAL, CIDR_SET_MANAGED, CidrRule, CidrWriter,
-    DROP_SLOTS, PASSED_SLOTS, PRESET_ANTI_AMP, PRESET_ASN, PRESET_BYTE_RATE, PRESET_DITCHDDOS,
-    PRESET_FRAGMENT, PRESET_GEOBLOCK, PRESET_ICMP, PRESET_L4_ANOMALY, PRESET_MALICIOUS,
-    PRESET_MANUAL, PRESET_MANUAL_BLOCK, PRESET_NONE, PRESET_QUIC_ANOMALY, PRESET_RATELIMIT,
-    PRESET_SLOTS, PRESET_SYNFLOOD, PRESET_SYNPROXY, PRESET_TLS_ANOMALY, PROXY_MAPS, QuicCell,
-    STAT_MALFORMED, STAT_NON_IP, STAT_PASSED, STAT_WHITELISTED, SynProxyCell, XdpError, XdpMaps,
+    DROP_SLOTS, GUARD_MAP, PASSED_SLOTS, PRESET_ANTI_AMP, PRESET_ASN, PRESET_BYTE_RATE,
+    PRESET_DITCHDDOS, PRESET_FRAGMENT, PRESET_GEOBLOCK, PRESET_ICMP, PRESET_L4_ANOMALY,
+    PRESET_MALICIOUS, PRESET_MANUAL, PRESET_MANUAL_BLOCK, PRESET_NONE, PRESET_QUIC_ANOMALY,
+    PRESET_RATELIMIT, PRESET_SLOTS, PRESET_SYNFLOOD, PRESET_SYNPROXY, PRESET_TLS_ANOMALY,
+    PROXY_MAPS, QuicCell, STAT_MALFORMED, STAT_NON_IP, STAT_PASSED, STAT_WHITELISTED, SynProxyCell,
+    XdpError, XdpMaps,
 };
 use maps::{LIMIT_MAX_BURST, LIMIT_MAX_PPS, LIMIT_MAX_RATE_BYTES};
 pub use offload::{spawn_offload, xdp_only_sets};
@@ -53,7 +54,13 @@ pub enum BanCreator {
     Panel,
     Cli,
     L7,
-    Rule { rule: String },
+    Rule {
+        rule: String,
+    },
+    /// The filter itself, for a source that kept going over the limit of the preset `cause`.
+    Xdp {
+        cause: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,6 +76,30 @@ pub struct BanRecord {
     /// Set when `ip` is the IPv6 network of a client prefix this long.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefix_len: Option<u8>,
+}
+
+/// `struct xdp_source_guard` without its spare fields.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct XdpGuardValues {
+    pub pps: u64,
+    pub pps_burst: u64,
+    pub ban_after: u64,
+    pub ban_window_secs: u64,
+    pub ban_secs: u64,
+}
+
+impl XdpGuardValues {
+    #[must_use]
+    pub fn from_config(limits: &crate::config::XdpLimitsConfig) -> Self {
+        Self {
+            pps: limits.pps.min(LIMIT_MAX_PPS),
+            pps_burst: limits.pps_burst.min(LIMIT_MAX_BURST),
+            ban_after: limits.auto_ban_after.min(LIMIT_MAX_PPS),
+            ban_window_secs: limits.auto_ban_window_secs,
+            ban_secs: limits.auto_ban_secs.min(crate::config::MAX_AUTO_BAN_SECS),
+        }
+    }
 }
 
 /// `struct xdp_limits` without its spare fields, in the same order.
@@ -250,6 +281,9 @@ pub struct XdpStatus {
     pub passed: Vec<PresetCount>,
     pub dropped: Vec<PresetCount>,
     pub limits: Option<XdpLimitValues>,
+    /// `None` when the loaded `ditchddos-l3` predates the source guard.
+    #[serde(default)]
+    pub guard: Option<XdpGuardValues>,
     pub amp_ports: Option<Vec<u16>>,
     pub sync: Option<SyncStatus>,
     pub error: Option<String>,

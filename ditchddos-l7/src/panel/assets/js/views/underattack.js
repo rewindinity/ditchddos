@@ -141,6 +141,12 @@ function settingFields(draft) {
       secondsField(t("Trust clean clients seen within (seconds)"), draft, "trusted_window_secs", t("Clients with no violation in this long before the mode turned on are never challenged, for apps that cannot solve one. 0 is off.")),
       field(t("Everyone else without a clearance"), select(draft.new_client_policy, NEW_CLIENT_POLICIES, (value) => { draft.new_client_policy = value; })),
     ),
+    el(
+      "div.field-grid",
+      secondsField(t("Ban after unsolved challenges"), draft, "unsolved_challenges", t("A client served more challenges than this without solving one is banned. 0 is off.")),
+      secondsField(t("Counted over (seconds)"), draft, "unsolved_window_secs"),
+      secondsField(t("Ban length (seconds)"), draft, "unsolved_ban_secs"),
+    ),
     field(
       t("Paths never challenged"),
       linesInput(formatBypassPaths(draft.bypass_paths), (lines) => { draft.bypass_paths = parseBypassPaths(lines); }, { class: "input mono", rows: 3, placeholder: "prefix /api/\nexact /healthz\nregex ^/v[0-9]+/" }),
@@ -320,6 +326,7 @@ export function domainSection(domain, touch) {
         watch(inheritedNumber(override, "pow_extra_zeros", t("Extra proof-of-work zeros"), global, { max: 4 })),
         watch(inheritedBool(override, "require_fresh", t("Require a fresh clearance"), global)),
         watch(inheritedNumber(override, "trusted_window_secs", t("Trust clean clients seen within (seconds)"), global)),
+        watch(inheritedNumber(override, "unsolved_challenges", t("Ban after unsolved challenges"), global)),
         watch(field(t("Everyone else without a clearance"), select(override.new_client_policy ?? INHERIT, [
           [INHERIT, t("As for every domain ({value})", { value: global?.new_client_policy === "drop" ? t("refuse") : t("challenge") })],
           ...NEW_CLIENT_POLICIES,

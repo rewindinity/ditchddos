@@ -59,7 +59,7 @@ panel node (optional) ── config, bans, sets, certificates over mTLS ─▶ m
 
 **Management**
 
-- A web panel (English and Polish) with live traffic, analytics, bans, firewall, feeds, domains,
+- A web panel (English plus 11 translations: cs, da, de, es, fr, it, nl, pl, ru, sk, sv) with live traffic, analytics, bans, firewall, feeds, domains,
   cache and certificates, protected by an allow list, TOTP and passkeys, plus API tokens for scripts.
 - Cluster mode: one panel pushes configuration, bans, sets and certificates to many WAF workers
   over mutual TLS.
@@ -68,14 +68,14 @@ panel node (optional) ── config, bans, sets, certificates over mTLS ─▶ m
 
 ## Requirements
 
-| | |
-| --- | --- |
-| OS | Debian 12 or 13, Ubuntu 24.04 or newer (other distributions with systemd should work) |
-| Kernel | Linux 6.1 or newer for XDP; 6.9 or newer for the full SYN proxy |
-| L3 build | clang, make, `libelf-dev`, `zlib1g-dev` |
-| L7 build | Rust 1.88 or newer and a C compiler |
-| Memory | 1 GB works with the `lowmem` build profile and swap; 2–4 GB recommended |
-| Optional | PostgreSQL for telemetry, analytics and shared configuration |
+|          |                                                                                       |
+| -------- | ------------------------------------------------------------------------------------- |
+| OS       | Debian 12 or 13, Ubuntu 24.04 or newer (other distributions with systemd should work) |
+| Kernel   | Linux 6.1 or newer for XDP; 6.9 or newer for the full SYN proxy                       |
+| L3 build | clang, make, `libelf-dev`, `zlib1g-dev`                                               |
+| L7 build | Rust 1.88 or newer and a C compiler                                                   |
+| Memory   | 1 GB works with the `lowmem` build profile and swap; 2–4 GB recommended               |
+| Optional | PostgreSQL for telemetry, analytics and shared configuration                          |
 
 Build on the machine that will run the node, or in a container of the same distribution, so the
 binary links against the glibc the target has.
@@ -146,24 +146,24 @@ sudo systemctl enable --now ditchddos-xdp@eth0 ditchddos
 
 ## Deployment shapes
 
-| Shape | How |
-| --- | --- |
-| **Single node** | `--all` (the default): WAF, XDP and panel on one host. |
-| **Cluster** | One `--panel-only` node runs the panel and pushes to several `--waf-only` workers, each with its own XDP filter. Generate the cluster CA with `--generate-cluster-ca` on the panel and copy each worker its certificate. |
-| **Behind a load balancer** | `--no-xdp`, with the balancer in `trusted_proxies` and PROXY protocol on, since XDP would only see the balancer's address. |
-| **XDP only** | `ditchddos-l3` alone protects any host, managed with the `ditchddos-xdp` CLI. |
+| Shape                      | How                                                                                                                                                                                                                      |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **Single node**            | `--all` (the default): WAF, XDP and panel on one host.                                                                                                                                                                   |
+| **Cluster**                | One `--panel-only` node runs the panel and pushes to several `--waf-only` workers, each with its own XDP filter. Generate the cluster CA with `--generate-cluster-ca` on the panel and copy each worker its certificate. |
+| **Behind a load balancer** | `--no-xdp`, with the balancer in `trusted_proxies` and PROXY protocol on, since XDP would only see the balancer's address.                                                                                               |
+| **XDP only**               | `ditchddos-l3` alone protects any host, managed with the `ditchddos-xdp` CLI.                                                                                                                                            |
 
 Ready-made configurations for each shape are in `ditchddos-l7/examples/configs/`.
 
 ## Ports
 
-| Port | Protocol | Purpose |
-| --- | --- | --- |
-| 80 | TCP | HTTP and ACME HTTP-01 |
-| 443 | TCP, UDP | HTTPS and HTTP/3 |
-| 8998 | TCP | Management panel and first-run setup |
-| 9443 | TCP | Cluster API on workers (mTLS) |
-| 9100 | TCP | Prometheus metrics, loopback by default |
+| Port | Protocol | Purpose                                 |
+| ---- | -------- | --------------------------------------- |
+| 80   | TCP      | HTTP and ACME HTTP-01                   |
+| 443  | TCP, UDP | HTTPS and HTTP/3                        |
+| 8998 | TCP      | Management panel and first-run setup    |
+| 9443 | TCP      | Cluster API on workers (mTLS)           |
+| 9100 | TCP      | Prometheus metrics, loopback by default |
 
 ## Everyday operation
 

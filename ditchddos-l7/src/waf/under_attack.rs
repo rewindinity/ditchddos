@@ -1,7 +1,8 @@
 use super::path::{PathMatcher, parse_sources};
 use super::policy::{IpList, WafConfigError};
 use super::trust::TrustTracker;
-use super::{WafDecision, WafRequest, WafVerdict};
+use super::unsolved::UnsolvedTracker;
+use super::{BanPreset, WafDecision, WafRequest, WafVerdict};
 use crate::challenge::{is_verify_path, unix_now};
 use crate::config::{
     ApiPathsAction, ChallengeType, DitchConfig, DomainConfig, NewClientPolicy,
@@ -12,6 +13,7 @@ use http::StatusCode;
 pub const UNDER_ATTACK_RULE_ID: &str = "under-attack";
 pub const UNDER_ATTACK_API_RULE_ID: &str = "under-attack:api";
 pub const UNDER_ATTACK_NEW_RULE_ID: &str = "under-attack:new-client";
+pub const UNDER_ATTACK_UNSOLVED_RULE_ID: &str = "under-attack:unsolved";
 
 /// What Under Attack asks of a domain's visitors, compiled whether or not it is on, so that a bad
 /// bypass pattern is reported before it is needed.
@@ -23,6 +25,9 @@ pub(super) struct UnderAttackGate {
     api_paths_action: ApiPathsAction,
     trusted_window_secs: u64,
     new_client_policy: NewClientPolicy,
+    unsolved_challenges: u64,
+    unsolved_window_secs: u64,
+    unsolved_ban_secs: u64,
 }
 
 impl UnderAttackGate {
@@ -69,6 +74,9 @@ impl UnderAttackGate {
             api_paths_action: settings.api_paths_action,
             trusted_window_secs: settings.trusted_window_secs,
             new_client_policy: settings.new_client_policy,
+            unsolved_challenges: settings.unsolved_challenges,
+            unsolved_window_secs: settings.unsolved_window_secs,
+            unsolved_ban_secs: settings.unsolved_ban_secs,
         }
     }
 
@@ -119,6 +127,7 @@ impl UnderAttackGate {
         &self,
         request: &WafRequest<'_>,
         trust: &TrustTracker,
+        unsolved: &UnsolvedTracker,
     ) -> Option<WafDecision> {
         let domain = request.ctx.domain()?;
         let active = domain.waf.active_under_attack.as_ref()?;
@@ -164,7 +173,11 @@ impl UnderAttackGate {
             &is_tool,
             self.require_fresh.then_some(active.since),
         );
-        (!cleared).then(|| match self.new_client_policy {
+        if cleared {
+            unsolved.forget(&domain.domain, request.client_ip);
+            return None;
+        }
+        Some(match self.new_client_policy {
             NewClientPolicy::Challenge => WafDecision::new(
                 UNDER_ATTACK_RULE_ID,
                 WafVerdict::Challenge(Some(active.challenge)),
@@ -176,6 +189,54 @@ impl UnderAttackGate {
                 },
             ),
         })
+    }
+}
+
+impl UnderAttackGate {
+    /// Turns a challenge, whichever rule asked for it, into a ban once the client has ignored too
+    /// many of them while the domain is under attack.
+    pub(super) fn escalate(
+        &self,
+        request: &WafRequest<'_>,
+        decision: WafDecision,
+        unsolved: &UnsolvedTracker,
+    ) -> WafDecision {
+        if self.unsolved_challenges == 0
+            || !matches!(decision.verdict, WafVerdict::Challenge(_))
+            || request.ctx.client().is_trusted_proxy
+            || is_verify_path(request.req.uri().path())
+        {
+            return decision;
+        }
+        let Some(domain) = request
+            .ctx
+            .domain()
+            .filter(|domain| domain.waf.active_under_attack.is_some())
+        else {
+            return decision;
+        };
+        if !unsolved.note(
+            &domain.domain,
+            request.client_ip,
+            self.unsolved_challenges,
+            self.unsolved_window_secs,
+            unix_now(),
+        ) {
+            return decision;
+        }
+        tracing::warn!(
+            client = %request.client_ip,
+            host = %domain.domain,
+            "Banning a client that keeps ignoring challenges under attack"
+        );
+        WafDecision::new(
+            UNDER_ATTACK_UNSOLVED_RULE_ID,
+            WafVerdict::FullDrop {
+                status: StatusCode::FORBIDDEN,
+                ban_secs: self.unsolved_ban_secs,
+                preset: BanPreset::DitchDdos,
+            },
+        )
     }
 }
 

@@ -8,6 +8,12 @@ pub const DEFAULT_AMP_PORTS: [u16; 31] = [
 
 /// The kernel's bucket walks at most this many IPv6 extension headers whatever the limit says.
 pub const MAX_V6_EXTENSIONS: u64 = 4;
+/// `GUARD_MAX_BAN_SECS` in `ditchddos_maps.h`.
+pub const MAX_AUTO_BAN_SECS: u64 = 30 * 86_400;
+const MAX_AUTO_BAN_WINDOW_SECS: u64 = 86_400;
+/// `LIMIT_MAX_PPS` and `LIMIT_MAX_BURST` in `ditchddos_maps.h`.
+const MAX_PPS: u64 = 10_000_000;
+const MAX_BURST: u64 = 1 << 50;
 
 /// What L7 writes to `xdp_limits` and `xdp_amp_ports`. Defaults mirror `ditchddos-xdp attach`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,13 +34,20 @@ pub struct XdpLimitsConfig {
     pub v6_prefix: u64,
     pub v6_max_ext: u64,
     pub amp_ports: Vec<u16>,
+    /// Packets per second of one source, any protocol, under the bandwidth preset. `0` is off.
+    pub pps: u64,
+    pub pps_burst: u64,
+    /// Bans a source whose limit drops pass this many within `auto_ban_window_secs`. `0` is off.
+    pub auto_ban_after: u64,
+    pub auto_ban_window_secs: u64,
+    pub auto_ban_secs: u64,
 }
 
 impl Default for XdpLimitsConfig {
     fn default() -> Self {
         Self {
-            rate_bytes: 125_000_000,
-            rate_burst: 250_000_000,
+            rate_bytes: 50_000_000,
+            rate_burst: 100_000_000,
             syn_pps: 200,
             syn_burst: 400,
             icmp_pps: 100,
@@ -47,6 +60,11 @@ impl Default for XdpLimitsConfig {
             v6_prefix: 64,
             v6_max_ext: 0,
             amp_ports: DEFAULT_AMP_PORTS.to_vec(),
+            pps: 100_000,
+            pps_burst: 200_000,
+            auto_ban_after: 3000,
+            auto_ban_window_secs: 10,
+            auto_ban_secs: 600,
         }
     }
 }
@@ -84,6 +102,16 @@ pub struct XdpLimitsOverride {
     pub v6_max_ext: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub amp_ports: Option<Vec<u16>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pps: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pps_burst: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_ban_after: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_ban_window_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_ban_secs: Option<u64>,
 }
 
 impl XdpLimitsOverride {
@@ -112,6 +140,13 @@ impl XdpLimitsOverride {
                 .amp_ports
                 .clone()
                 .unwrap_or_else(|| base.amp_ports.clone()),
+            pps: self.pps.unwrap_or(base.pps),
+            pps_burst: self.pps_burst.unwrap_or(base.pps_burst),
+            auto_ban_after: self.auto_ban_after.unwrap_or(base.auto_ban_after),
+            auto_ban_window_secs: self
+                .auto_ban_window_secs
+                .unwrap_or(base.auto_ban_window_secs),
+            auto_ban_secs: self.auto_ban_secs.unwrap_or(base.auto_ban_secs),
         }
     }
 }
@@ -144,10 +179,31 @@ pub fn validate_limits(limits: &XdpLimitsConfig, name: &str) -> Result<(), Strin
         (limits.syn_pps, limits.syn_burst, "syn_pps", "syn_burst"),
         (limits.icmp_pps, limits.icmp_burst, "icmp_pps", "icmp_burst"),
         (limits.frag_pps, limits.frag_burst, "frag_pps", "frag_burst"),
+        (limits.pps, limits.pps_burst, "pps", "pps_burst"),
     ] {
         if rate > 0 && burst < rate {
             return Err(format!(
                 "{name}.{burst_name} must be at least {name}.{rate_name} ({rate})"
+            ));
+        }
+    }
+    if limits.pps > MAX_PPS || limits.auto_ban_after > MAX_PPS {
+        return Err(format!(
+            "{name}.pps and {name}.auto_ban_after are at most {MAX_PPS}"
+        ));
+    }
+    if limits.pps_burst > MAX_BURST {
+        return Err(format!("{name}.pps_burst is at most {MAX_BURST}"));
+    }
+    if limits.auto_ban_after > 0 {
+        if !(1..=MAX_AUTO_BAN_WINDOW_SECS).contains(&limits.auto_ban_window_secs) {
+            return Err(format!(
+                "{name}.auto_ban_window_secs must be 1 to {MAX_AUTO_BAN_WINDOW_SECS}"
+            ));
+        }
+        if !(1..=MAX_AUTO_BAN_SECS).contains(&limits.auto_ban_secs) {
+            return Err(format!(
+                "{name}.auto_ban_secs must be 1 to {MAX_AUTO_BAN_SECS}"
             ));
         }
     }
@@ -356,6 +412,29 @@ mod tests {
     }
 
     #[test]
+    fn the_packet_rate_and_automatic_bans_are_validated() {
+        let check = |change: fn(&mut XdpLimitsConfig)| {
+            let mut limits = XdpLimitsConfig::default();
+            change(&mut limits);
+            validate_limits(&limits, "xdp.limits")
+        };
+        assert!(check(|l| l.pps_burst = l.pps - 1).is_err());
+        assert!(check(|l| l.pps = 20_000_000).is_err());
+        assert!(check(|l| l.auto_ban_window_secs = 0).is_err());
+        assert!(check(|l| l.auto_ban_secs = MAX_AUTO_BAN_SECS + 1).is_err());
+        assert!(
+            check(|l| {
+                l.auto_ban_after = 0;
+                l.auto_ban_window_secs = 0;
+                l.auto_ban_secs = 0;
+                l.pps = 0;
+                l.pps_burst = 0;
+            })
+            .is_ok()
+        );
+    }
+
+    #[test]
     fn the_defaults_pass_validation_and_mirror_the_cli() {
         let defaults = XdpLimitsConfig::default();
         validate_limits(&defaults, "xdp.limits").expect("valid");
@@ -375,6 +454,11 @@ mod tests {
             ("frag_burst", defaults.frag_burst),
             ("v4_prefix", defaults.v4_prefix),
             ("v6_prefix", defaults.v6_prefix),
+            ("pps", defaults.pps),
+            ("pps_burst", defaults.pps_burst),
+            ("ban_after", defaults.auto_ban_after),
+            ("ban_window_secs", defaults.auto_ban_window_secs),
+            ("ban_secs", defaults.auto_ban_secs),
         ] {
             assert!(
                 source.contains(&format!(".{field} = {value},")),

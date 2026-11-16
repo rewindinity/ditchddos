@@ -274,23 +274,36 @@ fn the_index_lists_every_language_once() {
         .iter()
         .filter_map(|entry| entry["code"].as_str())
         .collect();
-    assert_eq!(codes, ["en", "pl"]);
-    assert_eq!(index[1]["name"], "Polski");
+    assert_eq!(
+        codes,
+        [
+            "en", "cs", "da", "de", "es", "fr", "it", "nl", "pl", "ru", "sk", "sv"
+        ]
+    );
+    assert_eq!(index[0]["name"], "English");
+    let names: BTreeSet<&str> = index
+        .iter()
+        .filter_map(|entry| entry["name"].as_str())
+        .collect();
+    assert_eq!(names.len(), index.len());
+    assert!(names.contains("Polski") && names.contains("Русский"));
 }
 
 #[test]
 fn accept_language_picks_the_best_language_there_is() {
     let code = |header: &str| negotiate(header).map(Locale::code);
     assert_eq!(code("pl-PL,pl;q=0.9,en-US;q=0.8,en;q=0.7"), Some("pl"));
-    assert_eq!(code("de-DE,de;q=0.9,en;q=0.5,pl;q=0.4"), Some("en"));
+    assert_eq!(code("de-DE,de;q=0.9,en;q=0.5,pl;q=0.4"), Some("de"));
+    assert_eq!(code("pt-BR, ru;q=0.5"), Some("ru"));
+    assert_eq!(code("fr-CA"), Some("fr"));
     assert_eq!(code("en;q=0.5, pl;q=0.8"), Some("pl"));
     assert_eq!(code("PL"), Some("pl"));
     assert_eq!(code("pl;q=0, en;q=0.1"), Some("en"));
-    assert_eq!(code("de, fr"), None);
+    assert_eq!(code("ja, zh"), None);
     assert_eq!(code("*"), None);
     assert_eq!(code("pl;q=1.5, en"), Some("en"));
     assert_eq!(code(""), None);
-    assert_eq!(page_locale(AUTO, Some("de, pl")).code(), "pl");
+    assert_eq!(page_locale(AUTO, Some("ja, pl")).code(), "pl");
     assert_eq!(page_locale(AUTO, None).code(), "en");
     assert_eq!(page_locale("pl", Some("en")).code(), "pl");
     assert_eq!(page_locale("xx", None).code(), "en");
@@ -314,6 +327,24 @@ fn polish_counts_take_three_forms() {
 }
 
 #[test]
+fn slavic_and_french_counts_follow_their_rules() {
+    let of = |code: &str, numbers: &[u64]| -> Vec<&'static str> {
+        numbers.iter().map(|n| plural_category(code, *n)).collect()
+    };
+    assert_eq!(
+        of("ru", &[1, 2, 5, 11, 21, 22, 25, 111]),
+        ["one", "few", "many", "many", "one", "few", "many", "many"]
+    );
+    assert_eq!(
+        of("cs", &[1, 2, 4, 5, 22]),
+        ["one", "few", "few", "other", "other"]
+    );
+    assert_eq!(of("sk", &[1, 3, 5]), ["one", "few", "other"]);
+    assert_eq!(of("fr", &[0, 1, 2]), ["one", "one", "other"]);
+    assert_eq!(of("de", &[0, 1, 2]), ["other", "one", "other"]);
+}
+
+#[test]
 fn translations_fill_placeholders_and_counts() {
     let polish = locale("pl");
     assert_eq!(polish.tr("Nodes"), "Węzły");
@@ -327,6 +358,18 @@ fn translations_fill_placeholders_and_counts() {
         ),
         "zawiodło 3 razy z rzędu"
     );
+    let failed = |code: &str, n: u64| {
+        locale(code).trn(
+            n,
+            "failed {n} time in a row",
+            "failed {n} times in a row",
+            &[],
+        )
+    };
+    assert_eq!(failed("ru", 3), "не удалось 3 раза подряд");
+    assert_eq!(failed("ru", 5), "не удалось 5 раз подряд");
+    assert_eq!(failed("cs", 1), "selhalo 1krát za sebou");
+    assert_eq!(failed("de", 2), "2-mal in Folge fehlgeschlagen");
     assert_eq!(
         source().trn(
             1,
@@ -353,7 +396,7 @@ fn codes_are_checked_against_the_files() {
     assert!(check_code("auto", "x").is_err());
     assert!(check_page_language("auto", "x").is_ok());
     let refused = check_code("klingon", "notifications.language").expect_err("unknown");
-    assert!(refused.contains("en, pl"), "{refused}");
+    assert!(refused.contains("en, cs, da, de"), "{refused}");
 }
 
 #[test]
