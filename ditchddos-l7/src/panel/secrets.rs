@@ -263,7 +263,9 @@ mod tests {
             id: "t1".to_string(),
             name: "ci".to_string(),
             digest: "token-digest-secret".to_string(),
-            scope: crate::config::ApiTokenScope::Read,
+            permissions: crate::config::ApiTokenConfig::everything(crate::config::ApiAccess::Read),
+            domains: Vec::new(),
+            networks: Vec::new(),
             created: 1,
             expires: None,
         }];

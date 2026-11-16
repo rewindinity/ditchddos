@@ -570,16 +570,27 @@ L629 impl AttackDetectionConfig
 L793 fn validate_notifications(config: &NotificationsConfig) -> Result<(), String>
 
 ### ditchddos-l7/src/config/panel.rs
-L5 enum PanelTheme
-L13 enum PanelAccent
-L25 struct PanelAppearance
-L35 enum ApiTokenScope
-L44 struct ApiTokenConfig
-L60 struct PasskeyConfig
-L81 const MAX_PASSKEYS: usize
-L86 struct BackupScheduleConfig
-L106 const MAX_BACKUP_KEEP: u32
-L107 const MAX_API_TOKENS: usize
+L6 enum PanelTheme
+L14 enum PanelAccent
+L26 struct PanelAppearance
+L37 enum ApiArea
+L55 impl ApiArea
+  L56 const ALL: [Self; 15]
+  L74 fn as_str(self) -> &'static str
+L98 enum ApiAccess
+L103 type ApiPermissions
+L105 const MAX_TOKEN_DOMAINS: usize
+L106 const MAX_TOKEN_NETWORKS: usize
+L111 struct ApiTokenConfig
+L128 impl ApiTokenConfig
+  L129 fn allows(&self, area: ApiArea, access: ApiAccess) -> bool
+  L135 fn everything(access: ApiAccess) -> ApiPermissions
+  L143 fn check_limits(domains: &[String], networks: &[String]) -> Result<(), String>
+L213 struct PasskeyConfig
+L234 const MAX_PASSKEYS: usize
+L239 struct BackupScheduleConfig
+L259 const MAX_BACKUP_KEEP: u32
+L260 const MAX_API_TOKENS: usize
 
 ### ditchddos-l7/src/config/postgres.rs
 L7 enum PostgresConfigError
@@ -632,8 +643,8 @@ L342 fn validate_quic(config: &XdpQuicConfig) -> Result<(), String>
 ### ditchddos-l7/src/config_check.rs
 L19 fn validate_config(config: &DitchConfig) -> Result<(), String>
 L114 (crate) fn check_trusted_networks(entries: &[String]) -> Result<(), String>
-L263 fn check_config(config: &DitchConfig, layout: &DirectoryLayout, mode: OperatingMode) -> Result<(), String>
-L299 fn missing_xdp_maps(pin_dir: &std::path::Path) -> Option<String>
+L265 fn check_config(config: &DitchConfig, layout: &DirectoryLayout, mode: OperatingMode) -> Result<(), String>
+L301 fn missing_xdp_maps(pin_dir: &std::path::Path) -> Option<String>
 
 ### ditchddos-l7/src/control.rs
 L22 const REPLY_TIMEOUT: Duration
@@ -934,30 +945,30 @@ L146 fn save(path: &Path, states: &FeedStates) -> std::io::Result<()>
 
 ### ditchddos-l7/src/i18n.rs
 L8 const LOCALE_FILES: &[(&str, &str)]
-L13 const SOURCE: &str
-L15 const AUTO: &str
-L33 struct Locale
-L69 fn locales() -> &'static [Locale]
-L75 fn index_json() -> &'static str
-L80 fn find(code: &str) -> Option<&'static Locale>
-L86 fn locale(code: &str) -> &'static Locale
-L91 fn source() -> &'static Locale
-L95 fn check_code(code: &str, field: &str) -> Result<(), String>
-L111 fn check_page_language(code: &str, field: &str) -> Result<(), String>
-L122 fn negotiate(accept_language: &str) -> Option<&'static Locale>
-L201 struct PerLocale<T>
-L205 impl<T> PerLocale<T>
-  L206 fn new(build: impl Fn(&'static Locale) -> T) -> Self
-  L213 fn get(&self, locale: &Locale) -> &T
-L224 fn page_locale(chosen: &str, accept_language: Option<&str>) -> &'static Locale
-L234 fn grouped(value: u64) -> String
-L273 impl Locale
-  L275 fn code(&self) -> &str
-  L280 fn name(&self) -> &str
-  L286 fn source(&self) -> &'static str
-  L292 fn tr<'a>(&'a self, english: &'a str) -> &'a str
-  L301 fn trf(&self, english: &str, args: &[(&str, &dyn Display)]) -> String
-  L307 fn trn(&self, n: u64, one: &str, other: &str, args: &[(&str, &dyn Display)]) -> String
+L23 const SOURCE: &str
+L25 const AUTO: &str
+L43 struct Locale
+L79 fn locales() -> &'static [Locale]
+L85 fn index_json() -> &'static str
+L90 fn find(code: &str) -> Option<&'static Locale>
+L96 fn locale(code: &str) -> &'static Locale
+L101 fn source() -> &'static Locale
+L105 fn check_code(code: &str, field: &str) -> Result<(), String>
+L121 fn check_page_language(code: &str, field: &str) -> Result<(), String>
+L132 fn negotiate(accept_language: &str) -> Option<&'static Locale>
+L211 struct PerLocale<T>
+L215 impl<T> PerLocale<T>
+  L216 fn new(build: impl Fn(&'static Locale) -> T) -> Self
+  L223 fn get(&self, locale: &Locale) -> &T
+L234 fn page_locale(chosen: &str, accept_language: Option<&str>) -> &'static Locale
+L244 fn grouped(value: u64) -> String
+L283 impl Locale
+  L285 fn code(&self) -> &str
+  L290 fn name(&self) -> &str
+  L296 fn source(&self) -> &'static str
+  L302 fn tr<'a>(&'a self, english: &'a str) -> &'a str
+  L311 fn trf(&self, english: &str, args: &[(&str, &dyn Display)]) -> String
+  L317 fn trn(&self, n: u64, one: &str, other: &str, args: &[(&str, &dyn Display)]) -> String
 
 ### ditchddos-l7/src/ipset/algebra.rs
 L4 (crate) trait Word: Copy + Ord + std::fmt::Debug
@@ -1495,7 +1506,7 @@ L40 impl Admission for Panel
 L17 (crate) fn validate_panel_secrets(panel: &PanelConfig) -> Result<(), String>
 
 ### ditchddos-l7/src/panel/api.rs
-L47 (crate) const CONTENT_POLICY: &str
+L48 (crate) const CONTENT_POLICY: &str
 
 ### ditchddos-l7/src/panel/assets.rs
 L6 (crate) struct Asset
@@ -2807,7 +2818,7 @@ L586 function infoDialog(title, ...content)
 L604 const pageLanguageOptions()
 
 ### ditchddos-l7/src/panel/assets/js/views/account.js
-L396 async function render(root)
+L518 async function render(root)
 
 ### ditchddos-l7/src/panel/assets/js/views/activity.js
 L47 async function render(root)
@@ -3133,7 +3144,7 @@ L2258 int main(int argc, char **argv)
 - ditchddos-l7/tests/lfi_filter.rs: 16
 - ditchddos-l7/tests/metrics_endpoint.rs: 3
 - ditchddos-l7/tests/notifications.rs: 4
-- ditchddos-l7/tests/panel_api.rs: 67
+- ditchddos-l7/tests/panel_api.rs: 68
 - ditchddos-l7/tests/panel_passkeys.rs: 2
 - ditchddos-l7/tests/panel_postgres.rs: 6, 6 ignored
 - ditchddos-l7/tests/panel_reports.rs: 1

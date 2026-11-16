@@ -164,6 +164,8 @@ fn check_panel_extras(panel: &crate::config::PanelConfig) -> Result<(), String> 
         if !ids.insert(token.id.as_str()) {
             return Err(format!("panel.api_tokens id `{}` appears twice", token.id));
         }
+        crate::config::ApiTokenConfig::check_limits(&token.domains, &token.networks)
+            .map_err(|reason| format!("panel.api_tokens `{}`: {reason}", token.name))?;
     }
     Ok(())
 }

@@ -1,8 +1,9 @@
-use super::activity::{ACTOR, ActivityKind};
+use super::activity::{ACTOR, ActivityKind, TOKEN};
 use super::auth::{
     MIN_PASSWORD_CHARS, SESSION_COOKIE, credential, hash_password, same_text, verify_password,
 };
 use super::stats::{LogFilter, MAX_LOG_ROWS, StatsError};
+use super::tokens::TokenGrant;
 use super::{INITIAL_PASSWORD_FILE, Panel, assets};
 use crate::cluster::files::atomic_write_private;
 use crate::cluster::{FileKind, NodeReply, NodeStatus, sha256_hex};
@@ -469,6 +470,16 @@ pub(super) fn set_xdp(list: &mut Vec<String>, name: &str, enabled: bool) {
     }
 }
 
+fn outside_token(grant: Option<&TokenGrant>, domain: &str) -> Result<(), Refusal> {
+    match grant {
+        Some(grant) if !grant.covers(domain) => Err(Refusal::new(
+            StatusCode::FORBIDDEN,
+            format!("this token does not cover {domain}"),
+        )),
+        _ => Ok(()),
+    }
+}
+
 async fn json_body<T: DeserializeOwned>(req: Request<Incoming>) -> Result<T, Refusal> {
     let bytes = read_body(req.into_body(), MAX_JSON_BYTES).await?;
     serde_json::from_slice(&bytes).map_err(Refusal::bad_request)
@@ -610,11 +621,18 @@ impl Panel {
 
         let actor = Some(peer.ip().to_canonical());
         if let Some(grant) = &grant {
-            if let Some(refused) = super::tokens::refusal(grant, &method, &parts) {
+            if !grant.admits(peer.ip()) {
+                return reply(Err::<(), _>(Refusal::new(
+                    StatusCode::FORBIDDEN,
+                    "this API token is not accepted from your address",
+                )));
+            }
+            if let Some(refused) = super::tokens::refusal(grant, &method, &parts, req.uri()) {
                 return reply(Err::<(), _>(refused));
             }
-            self.token_use.record(&grant.id);
+            self.token_use.record(grant.id());
         }
+        let token_name = grant.as_ref().map(|grant| grant.name().to_owned());
         // One boxed call site: the route future is large, and each inline copy of it costs a
         // debug build its full size in stack.
         let handled = async {
@@ -637,9 +655,9 @@ impl Panel {
                     _ => {}
                 }
             }
-            Box::pin(self.signed_in_route(&method, &parts, req, peer)).await
+            Box::pin(self.signed_in_route(&method, &parts, req, peer, grant.as_ref())).await
         };
-        let mut response = ACTOR.scope(actor, handled).await;
+        let mut response = ACTOR.scope(actor, TOKEN.scope(token_name, handled)).await;
         response.headers_mut().insert(
             http::header::CACHE_CONTROL,
             HeaderValue::from_static("no-store"),
@@ -653,70 +671,12 @@ impl Panel {
         parts: &[&str],
         req: Request<Incoming>,
         peer: SocketAddr,
+        grant: Option<&TokenGrant>,
     ) -> ApiResponse {
         match (method, parts) {
-            (&Method::POST, ["logout"]) => self.logout(&req),
-            (&Method::POST, ["password"]) => reply(self.change_password(req).await),
-            (&Method::GET, ["account"]) => reply(Ok(self.account())),
-            (&Method::PUT, ["account", "username"]) => match json_body(req).await {
-                Ok(change) => reply(self.change_username(change).await),
-                Err(refused) => reply(Err::<(), _>(refused)),
-            },
-            (&Method::GET, ["account", "tokens"]) => reply(Ok::<_, Refusal>(self.api_tokens())),
-            (&Method::POST, ["account", "tokens"]) => match json_body(req).await {
-                Ok(request) => reply(self.create_api_token(request).await),
-                Err(refused) => reply(Err::<(), _>(refused)),
-            },
-            (&Method::DELETE, ["account", "tokens", id]) => reply(self.revoke_api_token(id).await),
-            (&Method::PUT, ["account", "appearance"]) => match json_body(req).await {
-                Ok(appearance) => reply(self.save_appearance(appearance).await),
-                Err(refused) => reply(Err::<(), _>(refused)),
-            },
-            (&Method::POST, ["account", "totp", "setup"]) => match json_body(req).await {
-                Ok(request) => reply(self.begin_totp(request).await),
-                Err(refused) => reply(Err::<(), _>(refused)),
-            },
-            (&Method::POST, ["account", "totp", "enable"]) => match json_body(req).await {
-                Ok(request) => reply(self.enable_totp(request).await),
-                Err(refused) => reply(Err::<(), _>(refused)),
-            },
-            (&Method::POST, ["account", "totp", "disable"]) => match json_body(req).await {
-                Ok(request) => reply(self.disable_totp(request).await),
-                Err(refused) => reply(Err::<(), _>(refused)),
-            },
-            (&Method::POST, ["account", "totp", "recovery-codes"]) => match json_body(req).await {
-                Ok(request) => reply(self.regenerate_recovery_codes(request).await),
-                Err(refused) => reply(Err::<(), _>(refused)),
-            },
-            (&Method::POST, ["account", "passkeys", "options"]) => {
-                let host = host_of(&req);
-                match json_body::<PasswordBody>(req).await {
-                    Ok(body) => reply(
-                        self.passkey_creation_options(
-                            body.password,
-                            host.as_deref(),
-                            peer.ip().to_canonical(),
-                        )
-                        .await,
-                    ),
-                    Err(refused) => reply(Err::<(), _>(refused)),
-                }
-            }
-            (&Method::POST, ["account", "passkeys"]) => {
-                let host = host_of(&req);
-                match json_body(req).await {
-                    Ok(registration) => {
-                        reply(self.register_passkey(registration, host.as_deref()).await)
-                    }
-                    Err(refused) => reply(Err::<(), _>(refused)),
-                }
-            }
-            (&Method::POST, ["account", "passkeys", id, "remove"]) => {
-                let id = (*id).to_owned();
-                match json_body::<PasswordBody>(req).await {
-                    Ok(body) => reply(self.remove_passkey(&id, body.password).await),
-                    Err(refused) => reply(Err::<(), _>(refused)),
-                }
+            (&Method::GET, ["token"]) => reply(self.token_self(grant)),
+            (_, ["logout" | "password" | "account", ..]) => {
+                Box::pin(self.account_route(method, parts, req, peer)).await
             }
 
             (&Method::GET, ["metrics", "guide"]) => reply(Ok::<_, Refusal>(self.metrics_guide())),
@@ -731,15 +691,17 @@ impl Panel {
             (&Method::GET, ["overview"]) => reply(Ok(self.overview(req.uri()).await)),
             (&Method::GET, ["logs"]) => reply(self.logs(req.uri()).await),
             (&Method::GET, ["analytics"]) => {
-                reply(Ok::<_, Refusal>(self.analytics(req.uri()).await))
+                let node_wide = grant.is_none_or(|grant| !grant.is_limited());
+                reply(Ok::<_, Refusal>(self.analytics(req.uri(), node_wide).await))
             }
             (&Method::GET, ["traffic", "domains"]) => {
                 reply(Ok::<_, Refusal>(self.traffic_by_domain().await))
             }
 
-            (&Method::GET, ["domains"]) => reply(self.domains()),
-            (&Method::POST, ["domains"]) => reply(self.create_domain(req).await),
-            (&Method::PUT, ["domains", name]) => reply(self.update_domain(name, req).await),
+            (&Method::GET, ["domains"]) => reply(self.domains(grant)),
+            (&Method::GET, ["domains", name]) => reply(self.domain(name)),
+            (&Method::POST, ["domains"]) => reply(self.create_domain(req, grant).await),
+            (&Method::PUT, ["domains", name]) => reply(self.update_domain(name, req, grant).await),
             (&Method::DELETE, ["domains", name]) => reply(self.delete_domain(name).await),
             (&Method::POST, ["domains", name, "purge"]) => {
                 reply(self.purge(name, req.into_body()).await)
@@ -774,6 +736,9 @@ impl Panel {
                 reply(self.renew_certificate(name).await)
             }
             (&Method::GET, ["certificates"]) => reply(Ok(self.certificates().await)),
+            (&Method::GET, ["domains", name, "certificate"]) => {
+                reply(self.domain_certificate(name))
+            }
 
             (&Method::GET, ["settings"]) => reply(Ok(self.settings())),
             (&Method::PUT, ["settings", "telemetry"]) => reply(self.update_telemetry(req).await),
@@ -801,14 +766,6 @@ impl Panel {
                 Ok(update) => reply(self.update_tls_policy(name, update).await),
                 Err(refused) => reply(Err::<(), _>(refused)),
             },
-            (&Method::GET, ["account", "sessions"]) => {
-                let current = session_token(&req).map(str::to_owned);
-                reply(Ok::<_, Refusal>(self.account_sessions(current.as_deref())))
-            }
-            (&Method::DELETE, ["account", "sessions", id]) => reply(self.end_session(id)),
-            (&Method::POST, ["account", "sessions", "end-all"]) => {
-                reply(Ok::<_, Refusal>(self.end_all_sessions()))
-            }
             (&Method::GET, ["activity"]) => reply(self.activity_page(req.uri()).await),
             (&Method::GET, ["backup", "config"]) => {
                 let redacted = query_param(req.uri(), "redact").as_deref() != Some("false");
@@ -1056,6 +1013,95 @@ impl Panel {
             (&Method::DELETE, ["presets", "manual"]) => reply(self.flush_manual().await),
             (&Method::DELETE, ["presets", preset]) => reply(self.flush_preset(preset).await),
 
+            _ => reply(Err::<(), _>(Refusal::not_found("unknown route"))),
+        }
+    }
+
+    /// Boxed apart from `signed_in_route`: a debug build gives one `match` a poll frame holding every
+    /// arm's temporaries, and together they overflow the 2 MiB stack of a test thread.
+    async fn account_route(
+        &self,
+        method: &Method,
+        parts: &[&str],
+        req: Request<Incoming>,
+        peer: SocketAddr,
+    ) -> ApiResponse {
+        match (method, parts) {
+            (&Method::POST, ["logout"]) => self.logout(&req),
+            (&Method::POST, ["password"]) => reply(self.change_password(req).await),
+            (&Method::GET, ["account"]) => reply(Ok(self.account())),
+            (&Method::PUT, ["account", "username"]) => match json_body(req).await {
+                Ok(change) => reply(self.change_username(change).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::GET, ["account", "tokens"]) => reply(Ok::<_, Refusal>(self.api_tokens())),
+            (&Method::POST, ["account", "tokens"]) => match json_body(req).await {
+                Ok(request) => reply(self.create_api_token(request).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::PUT, ["account", "tokens", id]) => match json_body(req).await {
+                Ok(change) => reply(self.change_api_token(id, change).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::DELETE, ["account", "tokens", id]) => reply(self.revoke_api_token(id).await),
+            (&Method::PUT, ["account", "appearance"]) => match json_body(req).await {
+                Ok(appearance) => reply(self.save_appearance(appearance).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::POST, ["account", "totp", "setup"]) => match json_body(req).await {
+                Ok(request) => reply(self.begin_totp(request).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::POST, ["account", "totp", "enable"]) => match json_body(req).await {
+                Ok(request) => reply(self.enable_totp(request).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::POST, ["account", "totp", "disable"]) => match json_body(req).await {
+                Ok(request) => reply(self.disable_totp(request).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::POST, ["account", "totp", "recovery-codes"]) => match json_body(req).await {
+                Ok(request) => reply(self.regenerate_recovery_codes(request).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::POST, ["account", "passkeys", "options"]) => {
+                let host = host_of(&req);
+                match json_body::<PasswordBody>(req).await {
+                    Ok(body) => reply(
+                        self.passkey_creation_options(
+                            body.password,
+                            host.as_deref(),
+                            peer.ip().to_canonical(),
+                        )
+                        .await,
+                    ),
+                    Err(refused) => reply(Err::<(), _>(refused)),
+                }
+            }
+            (&Method::POST, ["account", "passkeys"]) => {
+                let host = host_of(&req);
+                match json_body(req).await {
+                    Ok(registration) => {
+                        reply(self.register_passkey(registration, host.as_deref()).await)
+                    }
+                    Err(refused) => reply(Err::<(), _>(refused)),
+                }
+            }
+            (&Method::POST, ["account", "passkeys", id, "remove"]) => {
+                let id = (*id).to_owned();
+                match json_body::<PasswordBody>(req).await {
+                    Ok(body) => reply(self.remove_passkey(&id, body.password).await),
+                    Err(refused) => reply(Err::<(), _>(refused)),
+                }
+            }
+            (&Method::GET, ["account", "sessions"]) => {
+                let current = session_token(&req).map(str::to_owned);
+                reply(Ok::<_, Refusal>(self.account_sessions(current.as_deref())))
+            }
+            (&Method::DELETE, ["account", "sessions", id]) => reply(self.end_session(id)),
+            (&Method::POST, ["account", "sessions", "end-all"]) => {
+                reply(Ok::<_, Refusal>(self.end_all_sessions()))
+            }
             _ => reply(Err::<(), _>(Refusal::not_found("unknown route"))),
         }
     }
@@ -1400,20 +1446,32 @@ impl Panel {
         Ok(applied)
     }
 
-    fn domains(&self) -> Result<Vec<DomainView>, Refusal> {
+    fn domains(&self, grant: Option<&TokenGrant>) -> Result<Vec<DomainView>, Refusal> {
         self.context
             .engine
             .load()
             .domains
             .iter()
+            .filter(|domain| grant.is_none_or(|grant| grant.covers(&domain.domain)))
             .map(|domain| domain_view(domain, self.notifier.domain_counters(&domain.domain)))
             .collect()
     }
 
-    async fn create_domain(&self, req: Request<Incoming>) -> Result<DomainView, Refusal> {
+    fn domain(&self, name: &str) -> Result<DomainView, Refusal> {
+        let config = self.context.engine.load();
+        let domain = &config.domains[find_domain_index(&config, name)?];
+        domain_view(domain, self.notifier.domain_counters(&domain.domain))
+    }
+
+    async fn create_domain(
+        &self,
+        req: Request<Incoming>,
+        grant: Option<&TokenGrant>,
+    ) -> Result<DomainView, Refusal> {
         let update: DomainUpdate = json_body(req).await?;
         let mut domain = update.domain;
         domain.domain = normalize_domain(&domain.domain).into_owned();
+        outside_token(grant, &domain.domain)?;
         domain.challenge.turnstile_secret_key = domain
             .challenge
             .turnstile_secret_key
@@ -1433,10 +1491,12 @@ impl Panel {
         &self,
         name: &str,
         req: Request<Incoming>,
+        grant: Option<&TokenGrant>,
     ) -> Result<DomainView, Refusal> {
         let update: DomainUpdate = json_body(req).await?;
         let mut replacement = update.domain;
         replacement.domain = normalize_domain(&replacement.domain).into_owned();
+        outside_token(grant, &replacement.domain)?;
 
         let mut stored = None;
         let result = &mut stored;
@@ -2257,7 +2317,8 @@ impl Panel {
         }
     }
 
-    async fn analytics(&self, uri: &Uri) -> serde_json::Value {
+    /// `drops` counts XDP on the whole node, so a domain-limited token is not shown it.
+    async fn analytics(&self, uri: &Uri, node_wide: bool) -> serde_json::Value {
         let hours = hours_param(uri);
         let domain = non_empty(query_param(uri, "domain"));
         let mode = self.context.engine.load().telemetry.mode;
@@ -2270,7 +2331,7 @@ impl Panel {
             "domain": domain,
             "telemetry": { "mode": mode, "store": store },
             "analytics": analytics,
-            "drops": self.drop_series(hours),
+            "drops": node_wide.then(|| self.drop_series(hours)),
         })
     }
 

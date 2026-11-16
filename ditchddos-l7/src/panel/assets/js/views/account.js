@@ -12,9 +12,12 @@ import {
   header,
   infoDialog,
   input,
+  linesInput,
+  matrixRow,
   notice,
   pill,
   section,
+  segmented,
   select,
   statusDot,
   table,
@@ -221,17 +224,84 @@ const LIFETIMES = [
   ["", t("Never expires")],
 ];
 
+// The order and names match the `ApiArea` values the server takes.
+const AREAS = [
+  ["stats", () => t("Statistics"), () => t("Overview, analytics, request logs and traffic per domain.")],
+  ["reports", () => t("DDoS reports"), () => t("Attack reports and their retention.")],
+  ["activity", () => t("Activity"), () => t("The log of changes made in the panel.")],
+  ["domains", () => t("Domains"), () => t("Domain settings: proxy, WAF, challenges, limits, CORS and headers.")],
+  ["cache", () => t("Cache"), () => t("Cached entries, cache rule tests and purges.")],
+  ["certificates", () => t("Certificates"), () => t("Certificates, TLS policies, uploads and renewals.")],
+  ["under_attack", () => t("Under Attack mode"), () => t("Turn Under Attack mode on or off, globally or per domain.")],
+  ["bans", () => t("Bans"), () => t("Manual and automatic bans, and flushing them.")],
+  ["threats", () => t("Threats"), () => t("Reported threats and their reporting settings.")],
+  ["xdp", () => t("XDP firewall"), () => t("XDP limits, SYN proxy, QUIC, trusted networks and drop counters.")],
+  ["datasets", () => t("Data sets"), () => t("Feeds, countries, ASNs, IP sets and user-agent sets.")],
+  ["notifications", () => t("Notifications"), () => t("Alert channels and test messages.")],
+  ["settings", () => t("Settings"), () => t("Node settings, telemetry, JA4, scan protection, pages and templates.")],
+  ["system", () => t("Panel access and cluster"), () => t("Panel host, TLS and allow list, cluster settings and key rotation. Write only.")],
+  ["backup", () => t("Backup"), () => t("Exports and restore points. Write restores whole configurations and exports secrets, so it equals full access.")],
+];
+const WRITE_ONLY = new Set(["system"]);
+
+function everything(access) {
+  return Object.fromEntries(AREAS.map(([area]) => [area, WRITE_ONLY.has(area) && access === "read" ? "" : access]));
+}
+
+function permissionMatrix(draft) {
+  const rows = el("div.matrix");
+  const levels = (area) => [
+    ["", t("No access")],
+    ...(WRITE_ONLY.has(area) ? [] : [["read", t("Read")]]),
+    ["write", t("Write")],
+  ];
+  const draw = () => {
+    rows.replaceChildren(...AREAS.map(([area, name, hint]) =>
+      matrixRow(name(), hint(), segmented(draft.permissions[area] ?? "", levels(area), (value) => {
+        draft.permissions[area] = value;
+      }, name())),
+    ));
+  };
+  const preset = (label, permissions) => button(label, () => {
+    draft.permissions = permissions();
+    draw();
+  });
+  draw();
+  return el(
+    "div",
+    el("div.token-presets", preset(t("Read everything"), () => everything("read")), preset(t("Full access"), () => everything("write")), preset(t("Clear"), () => ({}))),
+    rows,
+  );
+}
+
+function granted(permissions) {
+  return Object.fromEntries(Object.entries(permissions).filter(([, access]) => access));
+}
+
+function tokenFields(draft) {
+  return [
+    field(t("Name"), input(draft.name, (value) => { draft.name = value; }, { required: true, placeholder: t("grafana, deploy script") })),
+    el("div.field", el("label", t("Permissions")), permissionMatrix(draft)),
+    field(
+      t("Limit to domains"),
+      linesInput(draft.domains, (values) => { draft.domains = values; }, { placeholder: "shop.example" }),
+      t("One per line. A limited token reaches only these domains and refuses routes that span all of them."),
+    ),
+    field(
+      t("Accept only from"),
+      linesInput(draft.networks, (values) => { draft.networks = values; }, { placeholder: "203.0.113.0/24" }),
+      t("Addresses or subnets, one per line. Empty accepts any address the panel lets in."),
+    ),
+  ];
+}
+
 function createToken(reload) {
-  const draft = { name: "", scope: "read", days: "90", password: "" };
+  const draft = { name: "", permissions: everything("read"), domains: [], networks: [], days: "90", password: "" };
   formDialog({
     title: t("Create an API token"),
     intro: t("For scripts and monitoring. Send it as Authorization: Bearer <token>. No token can manage this account or other tokens."),
     fields: [
-      field(t("Name"), input("", (value) => { draft.name = value; }, { required: true, placeholder: t("grafana, deploy script") })),
-      field(t("Access"), select("read", [
-        ["read", t("Read only: statistics, logs and settings")],
-        ["write", t("Read and change settings")],
-      ], (value) => { draft.scope = value; })),
+      ...tokenFields(draft),
       field(t("Expires"), select("90", LIFETIMES, (value) => { draft.days = value; })),
       field(t("Your password"), input("", (value) => { draft.password = value; }, { type: "password", autocomplete: "current-password", required: true })),
     ],
@@ -239,7 +309,9 @@ function createToken(reload) {
     onSubmit: async () => {
       const created = await api.createApiToken({
         name: draft.name,
-        scope: draft.scope,
+        permissions: granted(draft.permissions),
+        domains: draft.domains,
+        networks: draft.networks,
         expires_in_days: draft.days ? Number(draft.days) : null,
         password: draft.password,
       });
@@ -254,12 +326,58 @@ function createToken(reload) {
   });
 }
 
+function editToken(token, reload) {
+  const draft = {
+    name: token.name,
+    permissions: { ...token.permissions },
+    domains: [...token.domains],
+    networks: [...token.networks],
+    password: "",
+  };
+  formDialog({
+    title: t("Edit {name}", { name: token.name }),
+    intro: t("The secret stays the same; only what the token may do changes."),
+    fields: [
+      ...tokenFields(draft),
+      field(t("Your password"), input("", (value) => { draft.password = value; }, { type: "password", autocomplete: "current-password", required: true })),
+    ],
+    submit: t("Save"),
+    onSubmit: async () => {
+      await api.changeApiToken(token.id, {
+        name: draft.name,
+        permissions: granted(draft.permissions),
+        domains: draft.domains,
+        networks: draft.networks,
+        password: draft.password,
+      });
+      toast(t("Saved {name}", { name: draft.name }));
+      await reload();
+    },
+  });
+}
+
+function accessPills(token) {
+  const levels = Object.values(token.permissions);
+  const writes = levels.filter((access) => access === "write").length;
+  const reads = levels.length - writes;
+  const pills = [];
+  if (writes === AREAS.length) pills.push(pill("warn", t("Full access")));
+  else {
+    if (writes > 0) pills.push(pill("warn", tn(writes, "Changes {n} area", "Changes {n} areas")));
+    if (writes === 0 && reads >= AREAS.length - WRITE_ONLY.size) pills.push(pill("good", t("Read only")));
+    else if (reads > 0) pills.push(pill("good", tn(reads, "Reads {n} area", "Reads {n} areas")));
+  }
+  if (token.domains.length > 0) pills.push(pill("idle", tn(token.domains.length, "{n} domain", "{n} domains")));
+  if (token.networks.length > 0) pills.push(pill("idle", tn(token.networks.length, "{n} network", "{n} networks")));
+  return el("div.token-access", pills);
+}
+
 function tokensTable(tokens, reload) {
   if (tokens.length === 0) return empty(t("No API tokens"), t("Create one to read statistics or change settings from a script."));
   return table(
     [
       { title: t("Name"), cell: (token) => el("strong", token.name) },
-      { title: t("Access"), cell: (token) => (token.scope === "write" ? pill("warn", t("Read and write")) : pill("good", t("Read only"))) },
+      { title: t("Access"), cell: accessPills },
       { title: t("Created"), cell: (token) => dateTime(token.created) },
       {
         title: t("Expires"),
@@ -270,17 +388,21 @@ function tokensTable(tokens, reload) {
       { title: t("Last used"), cell: (token) => (token.last_used ? ago(token.last_used) : el("span.hint", t("Not since the panel started"))) },
       {
         title: "",
-        cell: (token) => button(t("Revoke"), async () => {
-          const sure = await confirmDialog({
-            title: t("Revoke {name}?", { name: token.name }),
-            body: t("Anything using it is refused from now on."),
-            action: t("Revoke token"),
-          });
-          if (!sure) return;
-          await api.revokeApiToken(token.id);
-          toast(t("Revoked {name}", { name: token.name }));
-          await reload();
-        }, { name: "bx-x" }),
+        cell: (token) => el(
+          "div.row-actions",
+          button("", () => editToken(token, reload), { name: "bx-edit", title: t("Edit {name}", { name: token.name }), kind: "quiet" }),
+          button("", async () => {
+            const sure = await confirmDialog({
+              title: t("Revoke {name}?", { name: token.name }),
+              body: t("Anything using it is refused from now on."),
+              action: t("Revoke token"),
+            });
+            if (!sure) return;
+            await api.revokeApiToken(token.id);
+            toast(t("Revoked {name}", { name: token.name }));
+            await reload();
+          }, { name: "bx-x", title: t("Revoke token"), kind: "quiet" }),
+        ),
       },
     ],
     tokens,

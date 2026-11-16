@@ -3125,14 +3125,18 @@ async fn a_schedule_preview_lists_the_next_runs_or_says_what_is_wrong() {
     harness.shutdown().await;
 }
 
-async fn create_token(harness: &Harness, call: &Call, scope: &str) -> (String, String) {
+async fn create_token(
+    harness: &Harness,
+    call: &Call,
+    name: &str,
+    limits: Value,
+) -> (String, String) {
+    let mut body = json!({ "name": name, "expires_in_days": 30, "password": harness.password });
+    body.as_object_mut()
+        .expect("object")
+        .extend(limits.as_object().expect("limits").clone());
     let created = harness
-        .post_json(
-            Method::POST,
-            "/api/account/tokens",
-            &json!({ "name": format!("{scope} token"), "scope": scope, "expires_in_days": 30, "password": harness.password }),
-            call,
-        )
+        .post_json(Method::POST, "/api/account/tokens", &body, call)
         .await;
     assert_eq!(created.status, StatusCode::OK, "{:?}", created.body);
     let body = created.json();
@@ -3141,7 +3145,7 @@ async fn create_token(harness: &Harness, call: &Call, scope: &str) -> (String, S
         .as_array()
         .expect("tokens")
         .iter()
-        .find(|entry| entry["name"] == format!("{scope} token"))
+        .find(|entry| entry["name"] == name)
         .expect("listed")["id"]
         .as_str()
         .expect("id")
@@ -3149,8 +3153,16 @@ async fn create_token(harness: &Harness, call: &Call, scope: &str) -> (String, S
     (token, id)
 }
 
+fn bearer(token: &str) -> Call {
+    Call {
+        bearer: Some(token.to_string()),
+        no_request_header: true,
+        ..Call::default()
+    }
+}
+
 #[tokio::test]
-async fn api_tokens_read_or_write_and_never_reach_the_account() {
+async fn api_tokens_hold_per_area_permissions_and_never_reach_the_account() {
     let harness = start(|_| {}).await;
     let call = harness.login().await;
 
@@ -3158,24 +3170,36 @@ async fn api_tokens_read_or_write_and_never_reach_the_account() {
         .post_json(
             Method::POST,
             "/api/account/tokens",
-            &json!({ "name": "ci", "password": "wrong password" }),
+            &json!({ "name": "ci", "permissions": { "stats": "read" }, "password": "wrong password" }),
             &call,
         )
         .await;
     assert_eq!(refused.status, StatusCode::FORBIDDEN);
+    let nothing = harness
+        .post_json(
+            Method::POST,
+            "/api/account/tokens",
+            &json!({ "name": "ci", "permissions": {}, "password": harness.password }),
+            &call,
+        )
+        .await;
+    assert_eq!(nothing.status, StatusCode::UNPROCESSABLE_ENTITY);
 
-    let (read, _) = create_token(&harness, &call, "read").await;
-    let (write, write_id) = create_token(&harness, &call, "write").await;
-    let as_read = Call {
-        bearer: Some(read.clone()),
-        no_request_header: true,
-        ..Call::default()
-    };
-    let as_write = Call {
-        bearer: Some(write.clone()),
-        no_request_header: true,
-        ..Call::default()
-    };
+    let (read, _) = create_token(
+        &harness,
+        &call,
+        "reader",
+        json!({ "permissions": { "domains": "read", "stats": "read" } }),
+    )
+    .await;
+    let (write, write_id) = create_token(
+        &harness,
+        &call,
+        "admin",
+        json!({ "permissions": { "domains": "write", "cache": "write", "settings": "write" } }),
+    )
+    .await;
+    let (as_read, as_write) = (bearer(&read), bearer(&write));
 
     assert_eq!(
         harness.get("/api/domains", &as_read).await.status,
@@ -3190,7 +3214,10 @@ async fn api_tokens_read_or_write_and_never_reach_the_account() {
         )
         .await;
     assert_eq!(read_write.status, StatusCode::FORBIDDEN);
-    assert!(read_write.error().contains("read-only"));
+    assert!(read_write.error().contains("write access to `domains`"));
+    let other_area = harness.get("/api/bans", &as_read).await;
+    assert_eq!(other_area.status, StatusCode::FORBIDDEN);
+    assert!(other_area.error().contains("`bans`"));
 
     // Without a cookie, neither the request header nor an Origin is needed.
     let written = harness
@@ -3202,6 +3229,20 @@ async fn api_tokens_read_or_write_and_never_reach_the_account() {
         )
         .await;
     assert_eq!(written.status, StatusCode::OK, "{:?}", written.body);
+    let one = harness.get("/api/domains/token.example", &as_read).await;
+    assert_eq!(one.status, StatusCode::OK, "{:?}", one.body);
+    assert_eq!(one.json()["domain"]["domain"], "token.example");
+
+    let me = harness.get("/api/token", &as_read).await;
+    assert_eq!(me.status, StatusCode::OK, "{:?}", me.body);
+    assert_eq!(
+        me.json()["permissions"],
+        json!({ "domains": "read", "stats": "read" })
+    );
+    assert_eq!(
+        harness.get("/api/token", &call).await.status,
+        StatusCode::NOT_FOUND
+    );
 
     for path in [
         "/api/account",
@@ -3231,6 +3272,12 @@ async fn api_tokens_read_or_write_and_never_reach_the_account() {
         "the secret was written"
     );
 
+    let activity = harness.get("/api/activity", &call).await.json();
+    assert!(
+        activity.to_string().contains("(API token admin)"),
+        "{activity}"
+    );
+
     let revoked = harness
         .send(
             Method::DELETE,
@@ -3255,6 +3302,108 @@ async fn api_tokens_read_or_write_and_never_reach_the_account() {
         harness.get("/api/domains", &forged).await.status,
         StatusCode::UNAUTHORIZED
     );
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn domain_and_network_limits_hold_and_can_be_changed() {
+    let harness = start(|_| {}).await;
+    let call = harness.login().await;
+    with_domain(&harness, &call, "shop.example").await;
+    with_domain(&harness, &call, "other.example").await;
+
+    let refused = harness
+        .post_json(
+            Method::POST,
+            "/api/account/tokens",
+            &json!({
+                "name": "bad", "permissions": { "domains": "read" },
+                "domains": ["shop example"], "password": harness.password,
+            }),
+            &call,
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let (token, id) = create_token(
+        &harness,
+        &call,
+        "shop bot",
+        json!({
+            "permissions": { "domains": "write", "cache": "write", "stats": "read" },
+            "domains": ["Shop.Example"],
+        }),
+    )
+    .await;
+    let shop = bearer(&token);
+
+    let listed = harness.get("/api/domains", &shop).await.json();
+    let names: Vec<&str> = listed
+        .as_array()
+        .expect("list")
+        .iter()
+        .filter_map(|view| view["domain"]["domain"].as_str())
+        .collect();
+    assert_eq!(names, ["shop.example"]);
+    assert_eq!(
+        harness
+            .send(
+                Method::POST,
+                "/api/domains/shop.example/purge",
+                Vec::new(),
+                &shop
+            )
+            .await
+            .status,
+        StatusCode::OK
+    );
+    for path in [
+        "/api/domains/other.example",
+        "/api/domains/other.example/cache",
+    ] {
+        assert_eq!(
+            harness.get(path, &shop).await.status,
+            StatusCode::FORBIDDEN,
+            "{path}"
+        );
+    }
+    let foreign = harness
+        .post_json(
+            Method::POST,
+            "/api/domains",
+            &new_domain("third.example"),
+            &shop,
+        )
+        .await;
+    assert_eq!(foreign.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        harness.get("/api/overview", &shop).await.status,
+        StatusCode::FORBIDDEN
+    );
+    let analytics = harness
+        .get("/api/analytics?domain=shop.example", &shop)
+        .await;
+    assert_eq!(analytics.status, StatusCode::OK, "{:?}", analytics.body);
+    assert!(analytics.json()["drops"].is_null());
+
+    let changed = harness
+        .post_json(
+            Method::PUT,
+            &format!("/api/account/tokens/{id}"),
+            &json!({
+                "name": "shop bot", "permissions": { "domains": "read" },
+                "networks": ["203.0.113.0/24"], "password": harness.password,
+            }),
+            &Call {
+                origin: Some(format!("http://panel.test:{}", harness.addr.port())),
+                ..call.clone()
+            },
+        )
+        .await;
+    assert_eq!(changed.status, StatusCode::OK, "{:?}", changed.body);
+    let elsewhere = harness.get("/api/token", &shop).await;
+    assert_eq!(elsewhere.status, StatusCode::FORBIDDEN);
+    assert!(elsewhere.error().contains("your address"));
     harness.shutdown().await;
 }
 

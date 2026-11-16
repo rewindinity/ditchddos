@@ -1,0 +1,131 @@
+# Notifications
+
+The panel sends alerts to Discord webhooks, ntfy topics and email. The channels stay on the panel
+node, so a cluster push never carries a webhook URL, token or SMTP password. `attack_detection` is
+shared with every node, since each WAF node detects attacks for itself.
+
+| Route | Permission |
+|---|---|
+| `GET /api/notifications` | `notifications: read` |
+| `PUT /api/notifications` | `notifications: write` |
+| `POST /api/notifications/test` | `notifications: write` |
+
+## Events
+
+| Event | When |
+|---|---|
+| `attack_l7` | An L7 attack on a domain starts, changes and ends |
+| `attack_l3` | An L3 attack on a node starts, changes and ends |
+| `under_attack_on`, `under_attack_off` | Under Attack mode turns on or off |
+| `cert_renewal_failed` | An ACME renewal failed |
+| `cert_expiring` | A certificate is close to expiry |
+| `node_down` | A worker stopped answering |
+| `xdp_not_enforced` | A node runs without its XDP program |
+| `telemetry_down` | The statistics database is unreachable |
+| `feed_update_failed` | A feed or RIPEstat job failed |
+| `feed_held` | A guard held a feed result back |
+
+## `GET /api/notifications`
+
+```json
+{
+  "webhooks": [
+    { "name": "ops", "events": ["attack_l7", "under_attack_on"], "domains": [], "mentions": ["<@&112233>"], "url_set": true, "language": null }
+  ],
+  "ntfy": [
+    { "name": "phone", "server_url": "https://ntfy.sh", "topic": "ditch-alerts", "auth": "token", "username": null,
+      "token_set": true, "password_set": false, "priority": "high", "tags": ["warning"], "events": ["attack_l3"], "domains": [], "language": "de" }
+  ],
+  "email": [
+    { "name": "noc", "smtp_host": "smtp.example.com", "smtp_port": 587, "tls": "starttls", "username": "alerts", "password_set": true,
+      "from": "ditchddos@example.com", "to": ["noc@example.com"], "events": ["node_down"], "domains": [], "language": null }
+  ],
+  "attack_detection": { "mode": "baseline", "min_rps": 200, "…": "see below" },
+  "language": "en",
+  "incidents": [ { "…": "open incidents across the cluster" } ]
+}
+```
+
+`domains` limits a channel's domain events to those domains; empty means every domain. `language` is
+the channel's alert language, `null` for the global `language`.
+
+## `PUT /api/notifications`
+
+Replaces the channel lists and, optionally, the detection settings and alert language.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `webhooks` | array | Required; the Discord webhooks |
+| `ntfy` | array | Optional; left out keeps the stored list |
+| `email` | array | Optional; left out keeps the stored list |
+| `attack_detection` | object | Optional |
+| `language` | string | Optional; default alert language |
+
+Secrets are never read back, so each channel keeps its stored secret when the field is left out or
+empty. To rename a channel and keep its secret, send the old name as `previous_name`.
+
+### Discord webhook
+
+| Field | Meaning |
+|---|---|
+| `name` | Unique among webhooks |
+| `webhook_url` | `https://discord.com/api/webhooks/…`; left out keeps the stored one |
+| `previous_name` | The name it had, when renaming |
+| `events` | Event names |
+| `domains` | Optional |
+| `mentions` | Optional; `<@&ROLE_ID>` or `<@USER_ID>`, pinged on attack alerts |
+| `language` | Optional |
+
+### ntfy
+
+| Field | Meaning |
+|---|---|
+| `name`, `previous_name`, `events`, `domains`, `language` | As for Discord |
+| `server_url` | Such as `https://ntfy.sh` |
+| `topic` | |
+| `auth` | `none`, `token` (with `access_token`) or `basic` (with `username`, `password`) |
+| `priority` | `min`, `low`, `default`, `high`, `urgent` |
+| `tags` | ntfy tags or emoji short codes |
+
+### Email
+
+| Field | Meaning |
+|---|---|
+| `name`, `previous_name`, `events`, `domains`, `language` | As for Discord |
+| `smtp_host`, `smtp_port` | |
+| `tls` | `tls`, `starttls` or `none` |
+| `username`, `password` | `username` empty or left out signs in with nothing |
+| `from` | Sender address |
+| `to` | Recipients |
+
+Reply: the body of `GET /api/notifications`. Errors: `422` a channel without its URL or secret, a
+duplicate name, or an unknown event.
+
+## Attack detection
+
+| Field | Default | Meaning |
+|---|---|---|
+| `mode` | `baseline` | `baseline`: a moving average of normal traffic times `baseline_multiplier`, never below `min_rps`; `fixed`: `min_rps` and `xdp_min_pps` alone |
+| `min_rps` | `200` | Requests per second to one domain |
+| `baseline_multiplier` | `4.0` | |
+| `blocked_ratio` | `0.5` | Share of dropped or challenged requests that makes `min_rps` an attack even below the baseline |
+| `xdp_min_pps` | `50000` | Packets per second XDP passed or dropped on a node, for L3 incidents |
+| `start_after_secs` | `10` | How long the threshold must hold before an incident opens |
+| `end_after_secs` | `300` | Quiet time before it closes |
+| `update_every_secs` | `60` | How often an open incident's alert is updated |
+| `overrides` | `{}` | Per domain: `mode`, `min_rps`, `baseline_multiplier`, `blocked_ratio` |
+
+## `POST /api/notifications/test`
+
+Sends a test message. With no body, to every channel.
+
+| Field | Meaning |
+|---|---|
+| `channel` | Optional: `discord`, `ntfy` or `email` |
+| `name` | Optional: one channel by name |
+
+```json
+[ { "channel": "discord", "name": "ops", "error": null } ]
+```
+
+Errors: `404` no channel with that name; `422` no channel is configured.

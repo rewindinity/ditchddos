@@ -1,6 +1,8 @@
 use super::Panel;
 use super::api::find_domain_index;
-use crate::config::{MAX_RENEW_BEFORE_DAYS, PanelTlsConfig, TlsCertConfig, normalize_domain};
+use crate::config::{
+    DomainConfig, MAX_RENEW_BEFORE_DAYS, PanelTlsConfig, TlsCertConfig, normalize_domain,
+};
 use crate::server::admin::Refusal;
 use crate::tls::RenewalStatus;
 use rustls::sign::CertifiedKey;
@@ -61,16 +63,62 @@ pub(super) struct TlsPolicyUpdate {
 }
 
 impl Panel {
-    pub(super) async fn certificate_overview(&self) -> serde_json::Value {
-        let config = self.context.engine.snapshot();
-        let local = self.context.local.as_ref();
-        let statuses = self
-            .context
+    fn renewal_statuses(&self) -> Vec<RenewalStatus> {
+        self.context
             .local
             .as_ref()
             .and_then(|local| local.refresh.acme.as_ref())
             .map(|acme| acme.renewal_statuses())
-            .unwrap_or_default();
+            .unwrap_or_default()
+    }
+
+    fn certificate_of(
+        &self,
+        domain: &DomainConfig,
+        statuses: &[RenewalStatus],
+    ) -> DomainCertificate {
+        let name = normalize_domain(&domain.domain).into_owned();
+        let registered = self
+            .context
+            .local
+            .as_ref()
+            .and_then(|local| local.refresh.certs.get_exact(&name));
+        let (source, auto_renew, renew_before_days, sync_to_workers) = match &domain.tls {
+            TlsCertConfig::Acme {
+                auto_renew,
+                renew_before_days,
+            } => ("acme", *auto_renew, *renew_before_days, false),
+            TlsCertConfig::Custom {
+                sync_to_workers, ..
+            } => ("custom", None, None, *sync_to_workers),
+        };
+        DomainCertificate {
+            held: registered.and_then(|cert| held(cert.certified_key())),
+            renewal: statuses
+                .iter()
+                .find(|status| status.domain == name)
+                .cloned(),
+            syncable: domain.tls.custom_files().is_some(),
+            domain: domain.domain.clone(),
+            source,
+            auto_renew,
+            renew_before_days,
+            sync_to_workers,
+        }
+    }
+
+    /// What this node holds for one domain; workers are left to `GET /api/certificates`.
+    pub(super) fn domain_certificate(&self, name: &str) -> Result<serde_json::Value, Refusal> {
+        let config = self.context.engine.load();
+        let domain = &config.domains[find_domain_index(&config, name)?];
+        let certificate = self.certificate_of(domain, &self.renewal_statuses());
+        serde_json::to_value(certificate).map_err(Refusal::internal)
+    }
+
+    pub(super) async fn certificate_overview(&self) -> serde_json::Value {
+        let config = self.context.engine.snapshot();
+        let local = self.context.local.as_ref();
+        let statuses = self.renewal_statuses();
         let status_of = |name: &str| {
             statuses
                 .iter()
@@ -81,29 +129,7 @@ impl Panel {
         let domains: Vec<DomainCertificate> = config
             .domains
             .iter()
-            .map(|domain| {
-                let name = normalize_domain(&domain.domain).into_owned();
-                let registered = local.and_then(|local| local.refresh.certs.get_exact(&name));
-                let (source, auto_renew, renew_before_days, sync_to_workers) = match &domain.tls {
-                    TlsCertConfig::Acme {
-                        auto_renew,
-                        renew_before_days,
-                    } => ("acme", *auto_renew, *renew_before_days, false),
-                    TlsCertConfig::Custom {
-                        sync_to_workers, ..
-                    } => ("custom", None, None, *sync_to_workers),
-                };
-                DomainCertificate {
-                    held: registered.and_then(|cert| held(cert.certified_key())),
-                    renewal: status_of(&name),
-                    syncable: domain.tls.custom_files().is_some(),
-                    domain: domain.domain.clone(),
-                    source,
-                    auto_renew,
-                    renew_before_days,
-                    sync_to_workers,
-                }
-            })
+            .map(|domain| self.certificate_of(domain, &statuses))
             .collect();
 
         let panel_tls = match &config.panel.tls {

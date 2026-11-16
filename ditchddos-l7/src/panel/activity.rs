@@ -36,6 +36,8 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS panel_activity (
 tokio::task_local! {
     /// The address of the operator whose request is being handled.
     pub(super) static ACTOR: Option<IpAddr>;
+    /// The name of the API token the request came with, if it came with one.
+    pub(super) static TOKEN: Option<String>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -289,12 +291,16 @@ impl Activity {
         changes: Vec<Change>,
     ) {
         let actor = ACTOR.try_with(|actor| *actor).ok().flatten();
+        let mut summary = summary.into();
+        if let Ok(Some(token)) = TOKEN.try_with(Clone::clone) {
+            summary = format!("{summary} (API token {token})");
+        }
         let entry = ActivityEntry {
             id: self.inner.next_id.fetch_add(1, Ordering::Relaxed),
             at: unix_now(),
             kind,
             actor,
-            summary: summary.into(),
+            summary,
             changes,
         };
         let activity = self.clone();

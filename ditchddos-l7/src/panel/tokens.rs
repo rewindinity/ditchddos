@@ -1,13 +1,18 @@
 use super::Panel;
+use super::api::query_param;
 use super::auth::{random_hex, same_text};
 use crate::cluster::sha256_hex;
-use crate::config::{ApiTokenConfig, ApiTokenScope, MAX_API_TOKENS, PanelConfig};
+use crate::config::{
+    ApiAccess, ApiArea, ApiPermissions, ApiTokenConfig, MAX_API_TOKENS, PanelConfig,
+    normalize_domain,
+};
 use crate::server::admin::Refusal;
 use http::header::AUTHORIZATION;
-use http::{Method, Request, StatusCode};
+use http::{Method, Request, StatusCode, Uri};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -42,8 +47,35 @@ fn split(token: &str) -> Option<(&str, &str)> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct TokenGrant {
-    pub(super) id: String,
-    pub(super) scope: ApiTokenScope,
+    pub(super) token: ApiTokenConfig,
+}
+
+impl TokenGrant {
+    pub(super) fn name(&self) -> &str {
+        &self.token.name
+    }
+
+    pub(super) fn id(&self) -> &str {
+        &self.token.id
+    }
+
+    pub(super) fn is_limited(&self) -> bool {
+        !self.token.domains.is_empty()
+    }
+
+    pub(super) fn covers(&self, domain: &str) -> bool {
+        let domain = normalize_domain(domain);
+        !self.is_limited() || self.token.domains.iter().any(|own| *own == domain)
+    }
+
+    pub(super) fn admits(&self, address: IpAddr) -> bool {
+        let address = address.to_canonical();
+        self.token.networks.is_empty()
+            || self.token.networks.iter().any(|network| {
+                crate::ipset::parse_cidr_entry(network)
+                    .is_some_and(|network| network.contains(address))
+            })
+    }
 }
 
 /// Every stored digest is compared, so the time taken says nothing about which id exists.
@@ -55,32 +87,194 @@ pub(super) fn verify(panel: &PanelConfig, token: &str, now: u64) -> Option<Token
         let matches = same_text(&digest, &stored.digest) & same_text(id, &stored.id);
         if matches && stored.expires.is_none_or(|expires| now < expires) {
             grant = Some(TokenGrant {
-                id: stored.id.clone(),
-                scope: stored.scope,
+                token: stored.clone(),
             });
         }
     }
     grant
 }
 
-/// Why a valid token may still not make this request, if it may not.
-pub(super) fn refusal(grant: &TokenGrant, method: &Method, parts: &[&str]) -> Option<Refusal> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Requirement {
+    /// Any valid token.
+    Token,
+    Needs(ApiArea, ApiAccess),
+    /// Sign-in and account routes, which only a browser session reaches.
+    Account,
+    Unknown,
+}
+
+/// The one place a route is tied to a permission; a route missing here is closed to tokens.
+pub(super) fn requirement(method: &Method, parts: &[&str], uri: &Uri) -> Requirement {
+    use ApiAccess::{Read, Write};
+    use ApiArea::*;
+    use Requirement::{Needs, Token};
+
     if parts
         .first()
         .is_some_and(|first| ACCOUNT_ROUTES.contains(first))
     {
-        return Some(Refusal::new(
-            StatusCode::FORBIDDEN,
-            "API tokens cannot use account routes; sign in to the panel instead",
-        ));
+        return Requirement::Account;
     }
-    let reads = matches!(*method, Method::GET | Method::HEAD);
-    (grant.scope == ApiTokenScope::Read && !reads).then(|| {
-        Refusal::new(
-            StatusCode::FORBIDDEN,
-            "this token is read-only; create a token with write access to change settings",
+    let unredacted = || query_param(uri, "redact").as_deref() == Some("false");
+    match (method.as_str(), parts) {
+        ("GET", ["token"]) => Token,
+
+        (
+            "GET",
+            ["overview" | "logs" | "analytics"] | ["traffic", "domains"] | ["metrics", "guide"],
+        ) => Needs(Stats, Read),
+
+        ("GET", ["reports"] | ["reports", _]) => Needs(Reports, Read),
+        ("PUT", ["reports", "settings"]) | ("DELETE", ["reports", _]) => Needs(Reports, Write),
+
+        ("GET", ["activity"]) => Needs(Activity, Read),
+
+        (
+            "GET",
+            ["domains"] | ["domains", _] | ["domains", _, "error-pages", _] | ["upstreams"],
         )
-    })
+        | ("POST", ["edge", "check"]) => Needs(Domains, Read),
+        ("POST", ["domains"]) | ("PUT" | "DELETE", ["domains", _]) => Needs(Domains, Write),
+
+        ("GET", ["domains", _, "cache"]) | ("POST", ["domains", _, "cache", "test"]) => {
+            Needs(Cache, Read)
+        }
+        ("POST", ["domains", _, "purge"]) => Needs(Cache, Write),
+
+        ("GET", ["certificates"] | ["tls"] | ["domains", _, "certificate"]) => {
+            Needs(Certificates, Read)
+        }
+        ("PUT", ["domains", _, "certificate" | "tls"])
+        | ("POST", ["domains", _, "certificate", "renew"]) => Needs(Certificates, Write),
+
+        ("GET", ["under-attack"]) => Needs(UnderAttack, Read),
+        ("POST", ["under-attack"] | ["domains", _, "under-attack"])
+        | ("PUT", ["under-attack", "settings"]) => Needs(UnderAttack, Write),
+
+        ("GET", ["bans"] | ["bans", "manual"]) => Needs(Bans, Read),
+        ("POST", ["bans"]) | ("DELETE", ["presets", _]) => Needs(Bans, Write),
+        ("PATCH" | "DELETE", ["bans", target @ ..]) if matches!(target.len(), 1 | 2) => {
+            Needs(Bans, Write)
+        }
+
+        ("GET", ["threats"]) => Needs(Threats, Read),
+        ("POST", ["threats", "promote" | "forget"]) | ("PUT", ["settings", "threats"]) => {
+            Needs(Threats, Write)
+        }
+
+        ("GET", ["xdp"] | ["xdp", "drops"]) => Needs(Xdp, Read),
+        (
+            "PUT",
+            [
+                "xdp",
+                "limits" | "node-limits" | "synproxy" | "quic" | "trusted",
+            ],
+        )
+        | ("PUT", ["settings", "xdp"]) => Needs(Xdp, Write),
+
+        (
+            "GET",
+            ["feeds" | "countries" | "asns" | "ipsets" | "agents"]
+            | ["feeds" | "countries" | "asns", _, "history"]
+            | ["asns", "lookup"],
+        )
+        | ("POST", ["feeds", "schedule-preview"] | ["agents", "test"]) => Needs(Datasets, Read),
+        ("PUT", ["feeds" | "countries" | "asns"] | ["agents", "sources"])
+        | ("POST", ["asns"] | ["countries" | "asns", "update"] | ["countries", "import"])
+        | ("POST", ["feeds", _, "update"] | ["feeds" | "countries" | "asns", _, "apply-held"])
+        | ("PUT" | "DELETE", ["agents" | "ipsets", _, _])
+        | ("PUT", ["ipsets", _, _, "xdp"]) => Needs(Datasets, Write),
+
+        ("GET", ["notifications"]) => Needs(Notifications, Read),
+        ("PUT", ["notifications"]) | ("POST", ["notifications", "test"]) => {
+            Needs(Notifications, Write)
+        }
+
+        ("GET", ["settings"] | ["settings", "node"] | ["templates", ..]) => Needs(Settings, Read),
+        (
+            "PUT",
+            [
+                "settings",
+                "telemetry" | "ja4" | "scan" | "pages" | "listeners" | "acme" | "cache"
+                | "observability" | "ipv6",
+            ]
+            | ["templates", ..],
+        ) => Needs(Settings, Write),
+        ("PUT", ["settings", "panel" | "cluster"])
+        | ("POST", ["settings", "cluster", "rotate-key"]) => Needs(System, Write),
+
+        // Restore points and unredacted exports carry every secret of the node.
+        ("GET", ["backup", "config" | "archive"]) if unredacted() => Needs(Backup, Write),
+        ("GET", ["backup", "config" | "archive" | "points"]) => Needs(Backup, Read),
+        ("GET", ["backup", "points", _])
+        | ("POST", ["backup", "points"] | ["backup", "preview" | "apply"])
+        | ("POST", ["backup", "points", _, "preview" | "apply"])
+        | ("PUT", ["backup", "schedule"])
+        | ("DELETE", ["backup", "points", _]) => Needs(Backup, Write),
+
+        _ => Requirement::Unknown,
+    }
+}
+
+fn forbidden(message: impl Into<String>) -> Refusal {
+    Refusal::new(StatusCode::FORBIDDEN, message)
+}
+
+/// Why a valid token may still not make this request, if it may not.
+pub(super) fn refusal(
+    grant: &TokenGrant,
+    method: &Method,
+    parts: &[&str],
+    uri: &Uri,
+) -> Option<Refusal> {
+    match requirement(method, parts, uri) {
+        Requirement::Account => {
+            return Some(forbidden(
+                "API tokens cannot use account routes; sign in to the panel instead",
+            ));
+        }
+        Requirement::Unknown => return Some(Refusal::not_found("unknown route")),
+        Requirement::Needs(area, access) if !grant.token.allows(area, access) => {
+            let level = match access {
+                ApiAccess::Read => "read",
+                ApiAccess::Write => "write",
+            };
+            return Some(forbidden(format!(
+                "this token lacks {level} access to `{}`",
+                area.as_str()
+            )));
+        }
+        Requirement::Token | Requirement::Needs(..) => {}
+    }
+    if grant.is_limited() {
+        return domain_refusal(grant, method, parts, uri);
+    }
+    None
+}
+
+fn domain_refusal(
+    grant: &TokenGrant,
+    method: &Method,
+    parts: &[&str],
+    uri: &Uri,
+) -> Option<Refusal> {
+    let outside = |domain: &str| forbidden(format!("this token does not cover {domain}"));
+    match (method.as_str(), parts) {
+        ("GET", ["token"]) | ("GET" | "POST", ["domains"]) => None,
+        (_, ["domains", name, ..]) => (!grant.covers(name)).then(|| outside(name)),
+        ("GET", ["analytics" | "logs"]) => {
+            match query_param(uri, "domain").filter(|domain| !domain.is_empty()) {
+                Some(domain) => (!grant.covers(&domain)).then(|| outside(&domain)),
+                None => Some(forbidden(
+                    "this token is limited to some domains; add ?domain= with one of them",
+                )),
+            }
+        }
+        _ => Some(forbidden(
+            "this token is limited to some domains, and this route is not tied to one",
+        )),
+    }
 }
 
 #[derive(Default)]
@@ -110,7 +304,9 @@ impl TokenUse {
 pub(super) struct TokenView {
     id: String,
     name: String,
-    scope: ApiTokenScope,
+    permissions: ApiPermissions,
+    domains: Vec<String>,
+    networks: Vec<String>,
     created: u64,
     expires: Option<u64>,
     expired: bool,
@@ -118,16 +314,90 @@ pub(super) struct TokenView {
     last_used: Option<u64>,
 }
 
+impl TokenView {
+    fn of(token: &ApiTokenConfig, last_used: Option<u64>, now: u64) -> Self {
+        Self {
+            id: token.id.clone(),
+            name: token.name.clone(),
+            permissions: token.permissions.clone(),
+            domains: token.domains.clone(),
+            networks: token.networks.clone(),
+            created: token.created,
+            expires: token.expires,
+            expired: token.expires.is_some_and(|expires| now >= expires),
+            last_used,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct NewToken {
     name: String,
+    permissions: ApiPermissions,
     #[serde(default)]
-    scope: ApiTokenScope,
+    domains: Vec<String>,
+    #[serde(default)]
+    networks: Vec<String>,
     /// `None` never expires.
     #[serde(default)]
     expires_in_days: Option<u64>,
     password: String,
+}
+
+/// Replaces what a token may do; its secret and expiry stay.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct TokenChange {
+    name: String,
+    permissions: ApiPermissions,
+    #[serde(default)]
+    domains: Vec<String>,
+    #[serde(default)]
+    networks: Vec<String>,
+    password: String,
+}
+
+struct Shape {
+    name: String,
+    domains: Vec<String>,
+    networks: Vec<String>,
+}
+
+fn shape(
+    name: &str,
+    permissions: &ApiPermissions,
+    domains: Vec<String>,
+    networks: Vec<String>,
+) -> Result<Shape, Refusal> {
+    let name = name.trim().to_owned();
+    if name.is_empty() || name.chars().count() > MAX_NAME_CHARS {
+        return Err(Refusal::unprocessable(format!(
+            "name the token in 1 to {MAX_NAME_CHARS} characters"
+        )));
+    }
+    if permissions.is_empty() {
+        return Err(Refusal::unprocessable(
+            "grant the token read or write access to at least one area",
+        ));
+    }
+    let mut domains: Vec<String> = domains
+        .iter()
+        .map(|domain| normalize_domain(domain).into_owned())
+        .collect();
+    domains.sort();
+    domains.dedup();
+    let mut networks: Vec<String> = networks
+        .iter()
+        .map(|network| network.trim().to_owned())
+        .collect();
+    networks.dedup();
+    ApiTokenConfig::check_limits(&domains, &networks).map_err(Refusal::unprocessable)?;
+    Ok(Shape {
+        name,
+        domains,
+        networks,
+    })
 }
 
 impl Panel {
@@ -139,16 +409,19 @@ impl Panel {
             .panel
             .api_tokens
             .iter()
-            .map(|token| TokenView {
-                id: token.id.clone(),
-                name: token.name.clone(),
-                scope: token.scope,
-                created: token.created,
-                expires: token.expires,
-                expired: token.expires.is_some_and(|expires| now >= expires),
-                last_used: self.token_use.last(&token.id),
-            })
+            .map(|token| TokenView::of(token, self.token_use.last(&token.id), now))
             .collect()
+    }
+
+    pub(super) fn token_self(&self, grant: Option<&TokenGrant>) -> Result<TokenView, Refusal> {
+        let grant = grant.ok_or_else(|| {
+            Refusal::not_found("this route describes the API token a request comes with")
+        })?;
+        Ok(TokenView::of(
+            &grant.token,
+            self.token_use.last(grant.id()),
+            unix_now(),
+        ))
     }
 
     pub(super) async fn create_api_token(
@@ -156,12 +429,16 @@ impl Panel {
         request: NewToken,
     ) -> Result<serde_json::Value, Refusal> {
         self.require_password(request.password).await?;
-        let name = request.name.trim().to_owned();
-        if name.is_empty() || name.chars().count() > MAX_NAME_CHARS {
-            return Err(Refusal::unprocessable(format!(
-                "name the token in 1 to {MAX_NAME_CHARS} characters"
-            )));
-        }
+        let Shape {
+            name,
+            domains,
+            networks,
+        } = shape(
+            &request.name,
+            &request.permissions,
+            request.domains,
+            request.networks,
+        )?;
         let created = unix_now();
         let expires = match request.expires_in_days {
             None => None,
@@ -179,7 +456,9 @@ impl Panel {
             id: id.clone(),
             name,
             digest: sha256_hex(secret.as_bytes()),
-            scope: request.scope,
+            permissions: request.permissions,
+            domains,
+            networks,
             created,
             expires,
         };
@@ -201,6 +480,41 @@ impl Panel {
             "token": format!("{PREFIX}{id}.{secret}"),
             "tokens": self.api_tokens(),
         }))
+    }
+
+    pub(super) async fn change_api_token(
+        &self,
+        id: &str,
+        change: TokenChange,
+    ) -> Result<serde_json::Value, Refusal> {
+        self.require_password(change.password).await?;
+        let Shape {
+            name,
+            domains,
+            networks,
+        } = shape(
+            &change.name,
+            &change.permissions,
+            change.domains,
+            change.networks,
+        )?;
+        let target = id.to_owned();
+        let permissions = change.permissions;
+        self.edit_config_noted(Some(format!("Changed API token {name}")), move |config| {
+            let token = config
+                .panel
+                .api_tokens
+                .iter_mut()
+                .find(|token| token.id == target)
+                .ok_or_else(|| Refusal::not_found("no token with that id"))?;
+            token.name = name;
+            token.permissions = permissions;
+            token.domains = domains;
+            token.networks = networks;
+            Ok(())
+        })
+        .await?;
+        Ok(json!({ "tokens": self.api_tokens() }))
     }
 
     pub(super) async fn revoke_api_token(&self, id: &str) -> Result<serde_json::Value, Refusal> {
@@ -228,24 +542,48 @@ impl Panel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ApiAccess::{Read, Write};
 
-    fn panel_with(scope: ApiTokenScope, expires: Option<u64>) -> PanelConfig {
-        PanelConfig {
-            api_tokens: vec![ApiTokenConfig {
-                id: "a1b2c3".to_string(),
-                name: "ci".to_string(),
-                digest: sha256_hex(b"secret"),
-                scope,
-                created: 1,
-                expires,
-            }],
-            ..PanelConfig::default()
+    fn token(
+        permissions: ApiPermissions,
+        domains: &[&str],
+        expires: Option<u64>,
+    ) -> ApiTokenConfig {
+        ApiTokenConfig {
+            id: "a1b2c3".to_string(),
+            name: "ci".to_string(),
+            digest: sha256_hex(b"secret"),
+            permissions,
+            domains: domains.iter().map(|domain| (*domain).to_string()).collect(),
+            networks: Vec::new(),
+            created: 1,
+            expires,
         }
+    }
+
+    fn grant(permissions: &[(ApiArea, ApiAccess)], domains: &[&str]) -> TokenGrant {
+        TokenGrant {
+            token: token(permissions.iter().copied().collect(), domains, None),
+        }
+    }
+
+    fn uri(path: &str) -> Uri {
+        path.parse().expect("uri")
+    }
+
+    fn refused(grant: &TokenGrant, method: Method, path: &str) -> Option<StatusCode> {
+        let uri = uri(path);
+        let route = uri.path().trim_start_matches("/api/").to_owned();
+        let parts: Vec<&str> = route.split('/').collect();
+        refusal(grant, &method, &parts, &uri).map(|refusal| refusal.0)
     }
 
     #[test]
     fn only_the_exact_token_is_accepted() {
-        let panel = panel_with(ApiTokenScope::Read, None);
+        let panel = PanelConfig {
+            api_tokens: vec![token(ApiTokenConfig::everything(Read), &[], None)],
+            ..PanelConfig::default()
+        };
 
         assert!(verify(&panel, "ddp_a1b2c3.secret", 10).is_some());
         assert!(verify(&panel, "ddp_a1b2c3.secreT", 10).is_none());
@@ -256,29 +594,255 @@ mod tests {
 
     #[test]
     fn an_expired_token_stops_working() {
-        let panel = panel_with(ApiTokenScope::Write, Some(100));
+        let panel = PanelConfig {
+            api_tokens: vec![token(ApiTokenConfig::everything(Write), &[], Some(100))],
+            ..PanelConfig::default()
+        };
 
         assert!(verify(&panel, "ddp_a1b2c3.secret", 99).is_some());
         assert!(verify(&panel, "ddp_a1b2c3.secret", 100).is_none());
     }
 
     #[test]
-    fn read_tokens_only_read_and_no_token_touches_the_account() {
-        let read = TokenGrant {
-            id: "a".to_string(),
-            scope: ApiTokenScope::Read,
-        };
-        let write = TokenGrant {
-            id: "a".to_string(),
-            scope: ApiTokenScope::Write,
-        };
+    fn each_area_grants_only_its_own_routes() {
+        let reader = grant(&[(ApiArea::Stats, Read), (ApiArea::Cache, Write)], &[]);
 
-        assert!(refusal(&read, &Method::GET, &["domains"]).is_none());
-        assert!(refusal(&read, &Method::PUT, &["domains", "a.example"]).is_some());
-        assert!(refusal(&write, &Method::PUT, &["domains", "a.example"]).is_none());
-        assert!(refusal(&write, &Method::POST, &["account", "tokens"]).is_some());
-        assert!(refusal(&write, &Method::GET, &["account"]).is_some());
-        assert!(refusal(&write, &Method::POST, &["password"]).is_some());
+        assert_eq!(refused(&reader, Method::GET, "/api/overview"), None);
+        assert_eq!(refused(&reader, Method::GET, "/api/logs?limit=5"), None);
+        assert_eq!(
+            refused(&reader, Method::POST, "/api/domains/a.example/purge"),
+            None
+        );
+        assert_eq!(
+            refused(&reader, Method::GET, "/api/domains"),
+            Some(StatusCode::FORBIDDEN)
+        );
+        assert_eq!(
+            refused(&reader, Method::PUT, "/api/reports/settings"),
+            Some(StatusCode::FORBIDDEN)
+        );
+        assert_eq!(refused(&reader, Method::GET, "/api/token"), None);
+        assert_eq!(
+            refused(&reader, Method::GET, "/api/nothing-here"),
+            Some(StatusCode::NOT_FOUND)
+        );
+    }
+
+    #[test]
+    fn no_token_touches_the_account() {
+        let admin = TokenGrant {
+            token: token(ApiTokenConfig::everything(Write), &[], None),
+        };
+        for (method, path) in [
+            (Method::POST, "/api/account/tokens"),
+            (Method::GET, "/api/account"),
+            (Method::POST, "/api/password"),
+            (Method::GET, "/api/session"),
+            (Method::POST, "/api/logout"),
+        ] {
+            assert_eq!(
+                refused(&admin, method, path),
+                Some(StatusCode::FORBIDDEN),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn secrets_leave_only_with_backup_write() {
+        let reader = grant(&[(ApiArea::Backup, Read)], &[]);
+        let writer = grant(&[(ApiArea::Backup, Write)], &[]);
+
+        assert_eq!(refused(&reader, Method::GET, "/api/backup/config"), None);
+        for path in [
+            "/api/backup/config?redact=false",
+            "/api/backup/archive?redact=false&sets=false",
+            "/api/backup/points/2026-01-01T00-00-00Z-manual",
+        ] {
+            assert_eq!(
+                refused(&reader, Method::GET, path),
+                Some(StatusCode::FORBIDDEN),
+                "{path}"
+            );
+            assert_eq!(refused(&writer, Method::GET, path), None, "{path}");
+        }
+    }
+
+    #[test]
+    fn a_domain_limited_token_reaches_only_its_domains() {
+        let shop = grant(
+            &[
+                (ApiArea::Domains, Write),
+                (ApiArea::Stats, Read),
+                (ApiArea::Cache, Write),
+                (ApiArea::Bans, Write),
+            ],
+            &["shop.example"],
+        );
+
+        assert_eq!(refused(&shop, Method::GET, "/api/domains"), None);
+        assert_eq!(
+            refused(&shop, Method::GET, "/api/domains/Shop.Example"),
+            None
+        );
+        assert_eq!(
+            refused(&shop, Method::POST, "/api/domains/shop.example/purge"),
+            None
+        );
+        assert_eq!(
+            refused(&shop, Method::POST, "/api/domains/other.example/purge"),
+            Some(StatusCode::FORBIDDEN)
+        );
+        assert_eq!(
+            refused(&shop, Method::GET, "/api/logs?domain=shop.example"),
+            None
+        );
+        assert_eq!(
+            refused(&shop, Method::GET, "/api/logs"),
+            Some(StatusCode::FORBIDDEN)
+        );
+        assert_eq!(
+            refused(&shop, Method::GET, "/api/overview?domain=shop.example"),
+            Some(StatusCode::FORBIDDEN)
+        );
+        assert_eq!(
+            refused(&shop, Method::POST, "/api/bans"),
+            Some(StatusCode::FORBIDDEN)
+        );
+    }
+
+    #[test]
+    fn every_route_of_the_router_has_a_requirement() {
+        let routes: &[(Method, &str)] = &[
+            (Method::GET, "metrics/guide"),
+            (Method::GET, "reports"),
+            (Method::PUT, "reports/settings"),
+            (Method::GET, "reports/r1"),
+            (Method::DELETE, "reports/r1"),
+            (Method::GET, "overview"),
+            (Method::GET, "logs"),
+            (Method::GET, "analytics"),
+            (Method::GET, "traffic/domains"),
+            (Method::GET, "domains"),
+            (Method::POST, "domains"),
+            (Method::GET, "domains/a"),
+            (Method::PUT, "domains/a"),
+            (Method::DELETE, "domains/a"),
+            (Method::POST, "domains/a/purge"),
+            (Method::GET, "domains/a/cache"),
+            (Method::GET, "domains/a/error-pages/502"),
+            (Method::POST, "domains/a/cache/test"),
+            (Method::POST, "domains/a/under-attack"),
+            (Method::GET, "under-attack"),
+            (Method::POST, "under-attack"),
+            (Method::PUT, "under-attack/settings"),
+            (Method::GET, "domains/a/certificate"),
+            (Method::PUT, "domains/a/certificate"),
+            (Method::POST, "domains/a/certificate/renew"),
+            (Method::GET, "certificates"),
+            (Method::GET, "settings"),
+            (Method::PUT, "settings/telemetry"),
+            (Method::PUT, "settings/xdp"),
+            (Method::GET, "upstreams"),
+            (Method::POST, "edge/check"),
+            (Method::PUT, "settings/ja4"),
+            (Method::GET, "settings/node"),
+            (Method::PUT, "settings/listeners"),
+            (Method::PUT, "settings/panel"),
+            (Method::PUT, "settings/acme"),
+            (Method::PUT, "settings/cache"),
+            (Method::PUT, "settings/observability"),
+            (Method::PUT, "settings/cluster"),
+            (Method::PUT, "settings/ipv6"),
+            (Method::POST, "settings/cluster/rotate-key"),
+            (Method::GET, "tls"),
+            (Method::PUT, "domains/a/tls"),
+            (Method::GET, "activity"),
+            (Method::GET, "backup/config"),
+            (Method::GET, "backup/archive"),
+            (Method::GET, "backup/points"),
+            (Method::POST, "backup/points"),
+            (Method::PUT, "backup/schedule"),
+            (Method::GET, "backup/points/p"),
+            (Method::DELETE, "backup/points/p"),
+            (Method::POST, "backup/points/p/preview"),
+            (Method::POST, "backup/points/p/apply"),
+            (Method::POST, "backup/preview"),
+            (Method::POST, "backup/apply"),
+            (Method::GET, "xdp"),
+            (Method::PUT, "xdp/limits"),
+            (Method::PUT, "xdp/node-limits"),
+            (Method::PUT, "xdp/synproxy"),
+            (Method::PUT, "xdp/quic"),
+            (Method::PUT, "xdp/trusted"),
+            (Method::GET, "xdp/drops"),
+            (Method::GET, "feeds"),
+            (Method::PUT, "feeds"),
+            (Method::POST, "feeds/schedule-preview"),
+            (Method::POST, "feeds/f/update"),
+            (Method::POST, "feeds/f/apply-held"),
+            (Method::GET, "feeds/f/history"),
+            (Method::GET, "countries"),
+            (Method::PUT, "countries"),
+            (Method::POST, "countries/update"),
+            (Method::POST, "countries/import"),
+            (Method::POST, "countries/de/apply-held"),
+            (Method::GET, "countries/de/history"),
+            (Method::GET, "asns"),
+            (Method::PUT, "asns"),
+            (Method::POST, "asns"),
+            (Method::POST, "asns/update"),
+            (Method::GET, "asns/lookup"),
+            (Method::POST, "asns/a/apply-held"),
+            (Method::GET, "asns/a/history"),
+            (Method::GET, "threats"),
+            (Method::POST, "threats/promote"),
+            (Method::POST, "threats/forget"),
+            (Method::PUT, "settings/scan"),
+            (Method::PUT, "settings/pages"),
+            (Method::PUT, "settings/threats"),
+            (Method::GET, "agents"),
+            (Method::PUT, "agents/sources"),
+            (Method::POST, "agents/test"),
+            (Method::PUT, "agents/bots/list.txt"),
+            (Method::DELETE, "agents/bots/list.txt"),
+            (Method::GET, "ipsets"),
+            (Method::PUT, "ipsets/malicious/list.txt"),
+            (Method::DELETE, "ipsets/malicious/list.txt"),
+            (Method::PUT, "ipsets/malicious/list.txt/xdp"),
+            (Method::GET, "templates/errors/502.html"),
+            (Method::PUT, "templates/errors/502.html"),
+            (Method::GET, "bans"),
+            (Method::GET, "bans/manual"),
+            (Method::POST, "bans"),
+            (Method::PATCH, "bans/203.0.113.0/24"),
+            (Method::DELETE, "bans/203.0.113.7"),
+            (Method::GET, "notifications"),
+            (Method::PUT, "notifications"),
+            (Method::POST, "notifications/test"),
+            (Method::DELETE, "presets/manual"),
+            (Method::DELETE, "presets/ratelimit"),
+        ];
+        let blank = uri("/");
+        for (method, path) in routes {
+            let parts: Vec<&str> = path.split('/').collect();
+            assert!(
+                matches!(requirement(method, &parts, &blank), Requirement::Needs(..)),
+                "{method} /api/{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_listed_networks_may_present_a_limited_token() {
+        let mut limited = grant(&[(ApiArea::Stats, Read)], &[]);
+        assert!(limited.admits("198.51.100.9".parse().expect("ip")));
+
+        limited.token.networks = vec!["203.0.113.0/24".to_string(), "2001:db8::/32".to_string()];
+        assert!(limited.admits("203.0.113.40".parse().expect("ip")));
+        assert!(limited.admits("::ffff:203.0.113.40".parse().expect("ip")));
+        assert!(limited.admits("2001:db8::5".parse().expect("ip")));
+        assert!(!limited.admits("198.51.100.9".parse().expect("ip")));
     }
 
     #[test]

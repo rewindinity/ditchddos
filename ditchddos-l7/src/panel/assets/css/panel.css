@@ -856,6 +856,17 @@ input[type="file"]::file-selector-button {
   justify-content: flex-end;
 }
 
+.token-access,
+.token-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.token-presets {
+  margin-bottom: 8px;
+}
+
 .subhead {
   margin: 8px 0 0;
   font-size: 1rem;

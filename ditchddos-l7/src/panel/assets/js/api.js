@@ -58,6 +58,7 @@ export const api = {
   saveAppearance: (appearance) => request("PUT", "account/appearance", { json: appearance }),
   apiTokens: () => request("GET", "account/tokens"),
   createApiToken: (token) => request("POST", "account/tokens", { json: token }),
+  changeApiToken: (id, token) => request("PUT", `account/tokens/${segment(id)}`, { json: token }),
   revokeApiToken: (id) => request("DELETE", `account/tokens/${segment(id)}`),
   totpSetup: (password) => request("POST", "account/totp/setup", { json: { password } }),
   totpEnable: (code) => request("POST", "account/totp/enable", { json: { code } }),
