@@ -804,9 +804,9 @@ impl Panel {
                 let keep_node = query_param(req.uri(), "keep_node").as_deref() != Some("false");
                 match self.read_restore_point(name).await {
                     Ok(body) if *action == "preview" => {
-                        reply(self.preview_import(&body, keep_node).await)
+                        reply(self.preview_import(body.into(), keep_node).await)
                     }
-                    Ok(body) => reply(self.apply_import(&body, keep_node).await),
+                    Ok(body) => reply(self.apply_import(body.into(), keep_node).await),
                     Err(refused) => reply(Err::<(), _>(refused)),
                 }
             }
@@ -817,9 +817,9 @@ impl Panel {
                     Err(refused) => return reply(Err::<(), _>(refused)),
                 };
                 if *action == "preview" {
-                    reply(self.preview_import(&body, keep_node).await)
+                    reply(self.preview_import(body, keep_node).await)
                 } else {
-                    reply(self.apply_import(&body, keep_node).await)
+                    reply(self.apply_import(body, keep_node).await)
                 }
             }
 
@@ -1554,7 +1554,7 @@ impl Panel {
         let domain = &config.domains[find_domain_index(&config, name)?].domain;
 
         if let Some(local) = &self.context.local {
-            local.cache.purge(domain, &target);
+            local.cache.purge_off_reactor(domain, &target).await;
         }
         Ok(outcomes(
             self.context
@@ -1575,7 +1575,10 @@ impl Panel {
         if let Some(local) = &self.context.local {
             nodes.push(json!({
                 "node": config.node_id,
-                "listing": local.cache.entries(&domain, &search, crate::optimization::MAX_CACHE_LISTING),
+                "listing": local
+                    .cache
+                    .entries_off_reactor(&domain, &search, crate::optimization::MAX_CACHE_LISTING)
+                    .await,
             }));
         }
         for reply in self.context.manager.cache_entries(&domain, &search).await {
@@ -2192,13 +2195,22 @@ impl Panel {
         let limit = query_param(uri, "limit")
             .and_then(|limit| limit.parse().ok())
             .unwrap_or(DEFAULT_BAN_ROWS);
+        self.bans_listed(limit).await
+    }
 
+    /// A limit of 0 asks each node for counts only, which it serves from a cached walk.
+    async fn bans_listed(&self, limit: usize) -> Vec<NodeBans> {
         let mut nodes = Vec::new();
         if let Some(local) = &self.context.local {
+            let xdp = Arc::clone(&local.xdp);
+            let (list, error) = match tokio::task::spawn_blocking(move || xdp.bans(limit)).await {
+                Ok(list) => (Some(list), None),
+                Err(err) => (None, Some(err.to_string())),
+            };
             nodes.push(NodeBans {
                 node: self.context.engine.load().node_id.clone(),
-                list: Some(local.xdp.bans(limit)),
-                error: None,
+                list,
+                error,
             });
         }
         for reply in self.context.manager.bans(limit).await {
@@ -2270,7 +2282,7 @@ impl Panel {
     async fn overview(&self, uri: &Uri) -> serde_json::Value {
         let hours = hours_param(uri);
 
-        let bans = self.bans(uri).await;
+        let bans = self.bans_listed(0).await;
         let lists = || bans.iter().filter_map(|node| node.list.as_ref());
         let dropped_packets: u64 = lists().map(|list| list.dropped_total).sum();
 

@@ -17,6 +17,7 @@ use moka::sync::Cache;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
@@ -37,19 +38,79 @@ pub enum CacheVariant {
     Zstd,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct CacheKey {
-    pub domain: String,
+#[derive(Debug, PartialEq, Eq)]
+pub struct KeyBase {
+    pub domain: Arc<str>,
     pub host: String,
     pub uri: String,
-    pub variant: CacheVariant,
     pub extra: Vec<(String, String)>,
+}
+
+/// The variants of one URL share their base, and its hash is computed once, so a lookup across
+/// codings neither copies nor rehashes the URL.
+#[derive(Debug, Clone)]
+pub struct CacheKey {
+    base: Arc<KeyBase>,
+    hash: u64,
+    pub variant: CacheVariant,
+}
+
+impl std::ops::Deref for CacheKey {
+    type Target = KeyBase;
+
+    fn deref(&self) -> &KeyBase {
+        &self.base
+    }
+}
+
+impl PartialEq for CacheKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.variant == other.variant
+            && self.hash == other.hash
+            && (Arc::ptr_eq(&self.base, &other.base) || self.base == other.base)
+    }
+}
+
+impl Eq for CacheKey {}
+
+impl std::hash::Hash for CacheKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_u64(self.hash);
+        self.variant.hash(state);
+    }
 }
 
 impl CacheKey {
     #[must_use]
+    pub fn new(
+        domain: Arc<str>,
+        host: String,
+        uri: String,
+        extra: Vec<(String, String)>,
+        variant: CacheVariant,
+    ) -> Self {
+        use std::hash::BuildHasher;
+        // Seeded per process, so that crafted URLs cannot be chosen to collide.
+        static SEED: OnceLock<std::collections::hash_map::RandomState> = OnceLock::new();
+        let base = KeyBase {
+            domain,
+            host,
+            uri,
+            extra,
+        };
+        let hash = SEED
+            .get_or_init(std::collections::hash_map::RandomState::new)
+            .hash_one((&*base.domain, &base.host, &base.uri, &base.extra));
+        Self {
+            base: Arc::new(base),
+            hash,
+            variant,
+        }
+    }
+
+    #[must_use]
     pub fn build(
-        domain: &str,
+        domain: Arc<str>,
         host: &str,
         path: &str,
         raw_query: Option<&str>,
@@ -81,13 +142,7 @@ impl CacheKey {
                 .map_or("", |(_, value)| value);
             extra.push((format!("c:{cookie_name}"), val.to_string()));
         }
-        Self {
-            domain: domain.to_string(),
-            host: host.to_string(),
-            uri,
-            variant,
-            extra,
-        }
+        Self::new(domain, host.to_string(), uri, extra, variant)
     }
 
     #[must_use]
@@ -97,9 +152,11 @@ impl CacheKey {
 
     #[must_use]
     pub fn with_variant(&self, variant: CacheVariant) -> Self {
-        let mut copy = self.clone();
-        copy.variant = variant;
-        copy
+        Self {
+            base: Arc::clone(&self.base),
+            hash: self.hash,
+            variant,
+        }
     }
 
     #[must_use]
@@ -219,6 +276,7 @@ fn entry_byte_weight(key: &CacheKey, value: &Arc<CachedResponse>) -> u32 {
     let total = value
         .body
         .len()
+        .saturating_add(value.raw_body.as_ref().map_or(0, Bytes::len))
         .saturating_add(key_bytes)
         .saturating_add(header_bytes);
     total.clamp(1, u32::MAX as usize) as u32
@@ -278,7 +336,6 @@ fn build_moka_cache(max_bytes: u64) -> Cache<CacheKey, Arc<CachedResponse>> {
         .max_capacity(max_bytes.min(ceiling))
         .weigher(entry_byte_weight)
         .expire_after(ResponseExpiry)
-        .support_invalidation_closures()
         .build()
 }
 
@@ -340,6 +397,39 @@ impl Drop for CollapseLeaderGuard {
             self.inflight.remove(&self.key);
             let _ = self.tx.send(CollapseOutcome::Release);
         }
+    }
+}
+
+/// Bytes a cache fill holds while it collects an origin body, counted against one node-wide
+/// budget so that concurrent misses on distinct keys cannot pin unbounded memory.
+pub(crate) struct FillPermit {
+    used: Arc<AtomicU64>,
+    limit: u64,
+    held: u64,
+}
+
+impl FillPermit {
+    pub(crate) fn reserve_up_to(&mut self, total: u64) -> bool {
+        let Some(more) = total.checked_sub(self.held).filter(|more| *more > 0) else {
+            return true;
+        };
+        let limit = self.limit;
+        let reserved = self
+            .used
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                used.checked_add(more).filter(|next| *next <= limit)
+            })
+            .is_ok();
+        if reserved {
+            self.held = total;
+        }
+        reserved
+    }
+}
+
+impl Drop for FillPermit {
+    fn drop(&mut self) {
+        self.used.fetch_sub(self.held, Ordering::AcqRel);
     }
 }
 
@@ -422,6 +512,7 @@ pub struct ResponseCache {
     resize_lock: Arc<Mutex<()>>,
     inflight: Arc<DashMap<CacheKey, watch::Sender<CollapseOutcome>>>,
     revalidating: Arc<DashSet<CacheKey>>,
+    filling: Arc<AtomicU64>,
     disk: Option<Arc<super::disk::DiskTier>>,
 }
 
@@ -453,6 +544,7 @@ impl ResponseCache {
             resize_lock: Arc::new(Mutex::new(())),
             inflight: Arc::default(),
             revalidating: Arc::default(),
+            filling: Arc::default(),
             disk: None,
         }
     }
@@ -470,16 +562,36 @@ impl ResponseCache {
         }
     }
 
-    pub async fn lookup(
+    /// An eighth of the memory cache, and never less than one object of the largest default size.
+    pub(crate) fn fill_permit(&self, configured_max_bytes: u64) -> FillPermit {
+        FillPermit {
+            used: Arc::clone(&self.filling),
+            limit: (configured_max_bytes.min(memory_ceiling()) / 8).max(MAX_SINGLE_CACHE_ENTRY_CAP),
+            held: 0,
+        }
+    }
+
+    pub(crate) fn disk_probe(
+        &self,
+        method: &Method,
+        req_headers: &HeaderMap,
+    ) -> Option<super::disk::DiskProbe> {
+        self.disk
+            .as_ref()
+            .and_then(|_| super::disk::DiskProbe::of(method, req_headers))
+    }
+
+    pub(crate) async fn lookup(
         &self,
         key: &CacheKey,
         configured_max_bytes: u64,
+        probe: Option<&super::disk::DiskProbe>,
     ) -> Option<Arc<CachedResponse>> {
         if let Some(hit) = self.get(key, configured_max_bytes) {
             return Some(hit);
         }
         match &self.disk {
-            Some(disk) if configured_max_bytes > 0 => disk.get(key).await,
+            Some(disk) if configured_max_bytes > 0 => disk.get(key, probe).await,
             _ => None,
         }
     }
@@ -489,8 +601,12 @@ impl ResponseCache {
         if configured_max_bytes == 0 {
             return None;
         }
-        let state = self.load_with_capacity(configured_max_bytes);
-        state.cache.get(key)
+        let current = self.inner.load();
+        if current.max_bytes == configured_max_bytes {
+            return current.cache.get(key);
+        }
+        drop(current);
+        self.load_with_capacity(configured_max_bytes).cache.get(key)
     }
 
     /// Each key lives in one tier, so that the other cannot later serve an older copy.
@@ -502,7 +618,9 @@ impl ResponseCache {
         if let Some(disk) = &self.disk {
             if value.body.len() as u64 > disk.ram_max_object_bytes() {
                 state.cache.invalidate(&key);
-                disk.insert(key, value);
+                if disk.admit(&key) {
+                    disk.insert(key, value);
+                }
                 return;
             }
             disk.remove(&key);
@@ -551,19 +669,56 @@ impl ResponseCache {
             })
     }
 
+    /// [`Self::invalidate_domain`] on the blocking pool: it walks every entry of both tiers.
+    pub async fn invalidate_domain_off_reactor(&self, domain_or_host: &str) {
+        let (cache, target) = (self.clone(), domain_or_host.to_owned());
+        let _ = tokio::task::spawn_blocking(move || cache.invalidate_domain(&target)).await;
+    }
+
+    /// [`Self::purge`] on the blocking pool: it walks every entry of both tiers.
+    pub async fn purge_off_reactor(&self, domain_or_host: &str, req: &PurgeRequest) {
+        let (cache, target, req) = (self.clone(), domain_or_host.to_owned(), req.clone());
+        let _ = tokio::task::spawn_blocking(move || cache.purge(&target, &req)).await;
+    }
+
+    /// [`Self::entries`] on the blocking pool: it walks every entry of both tiers.
+    pub async fn entries_off_reactor(
+        &self,
+        domain: &str,
+        search: &str,
+        limit: usize,
+    ) -> CacheListing {
+        let (cache, domain, search) = (self.clone(), domain.to_owned(), search.to_owned());
+        tokio::task::spawn_blocking(move || cache.entries(&domain, &search, limit))
+            .await
+            .unwrap_or_default()
+    }
+
+    /// Collects the keys first, so that no predicate is left for every later `get` to evaluate
+    /// until moka's maintenance gets to it.
+    fn invalidate_matching(&self, matches: impl Fn(&CacheKey, &CachedResponse) -> bool) {
+        let state = self.inner.load();
+        let doomed: Vec<Arc<CacheKey>> = state
+            .cache
+            .iter()
+            .filter(|(key, value)| matches(key, value))
+            .map(|(key, _)| key)
+            .collect();
+        for key in doomed {
+            state.cache.invalidate(&*key);
+        }
+        state.cache.run_pending_tasks();
+    }
+
     pub fn invalidate_domain(&self, domain_or_host: &str) {
         let target = normalize_domain(domain_or_host).into_owned();
         if target.is_empty() {
             return;
         }
         if let Some(disk) = &self.disk {
-            disk.remove_matching(|k, _| k.domain == target || k.host == target);
+            disk.remove_matching(|k, _| *k.domain == *target || k.host == target);
         }
-        let state = self.inner.load();
-        let _ = state
-            .cache
-            .invalidate_entries_if(move |k, _v| k.domain == target || k.host == target);
-        state.cache.run_pending_tasks();
+        self.invalidate_matching(|k, _| *k.domain == *target || k.host == target);
     }
 
     pub fn purge(&self, domain_or_host: &str, req: &PurgeRequest) {
@@ -593,7 +748,7 @@ impl ResponseCache {
             .collect();
 
         let matches = Arc::new(move |k: &CacheKey, entry_tags: &[String]| {
-            if k.domain != target && k.host != target {
+            if *k.domain != *target && k.host != target {
                 return false;
             }
             if hosts.iter().any(|h| h == &k.host) {
@@ -618,11 +773,7 @@ impl ResponseCache {
         if let Some(disk) = &self.disk {
             disk.remove_matching(|k, entry_tags| matches(k, entry_tags));
         }
-        let state = self.inner.load();
-        let _ = state
-            .cache
-            .invalidate_entries_if(move |k, v| matches(k, &v.tags));
-        state.cache.run_pending_tasks();
+        self.invalidate_matching(|k, v| matches(k, &v.tags));
     }
 
     /// What is cached for one domain right now, largest first, for the panel's inspector.
@@ -631,7 +782,7 @@ impl ResponseCache {
         let target = normalize_domain(domain).into_owned();
         let search = search.trim().to_ascii_lowercase();
         let wanted = |key: &CacheKey| {
-            (key.domain == target || key.host == target)
+            (*key.domain == *target || key.host == target)
                 && (search.is_empty() || key.uri.to_ascii_lowercase().contains(&search))
         };
         let now = Instant::now();
@@ -860,6 +1011,7 @@ impl PathCondition {
 pub struct CompiledCacheRule {
     rule: CacheRule,
     domain: Arc<str>,
+    key_domain: Arc<str>,
     path: PathCondition,
     hosts: Vec<String>,
     series: OnceLock<CacheSeries>,
@@ -883,10 +1035,16 @@ impl CompiledCacheRule {
                 .iter()
                 .map(|host| normalize_domain(host).into_owned())
                 .collect(),
+            key_domain: normalize_domain(domain).into(),
             domain: Arc::clone(domain),
             series: OnceLock::new(),
             rule,
         })
+    }
+
+    /// The domain as cache keys hold it.
+    pub(crate) fn key_domain(&self) -> Arc<str> {
+        Arc::clone(&self.key_domain)
     }
 
     fn series(&self) -> &CacheSeries {
@@ -1721,9 +1879,8 @@ pub fn evaluate_request_for_test(
     let bypassed_by_cookie = rule.action == CacheAction::Cache
         && should_bypass_on_cookies(&headers, &rule.bypass_on_cookies);
     let cache_key = if rule.action == CacheAction::Cache && !bypassed_by_cookie {
-        let domain = normalize_domain(&domain_cfg.domain).into_owned();
         let key = CacheKey::build(
-            &domain,
+            normalize_domain(&domain_cfg.domain).into(),
             &host,
             path,
             raw_query,

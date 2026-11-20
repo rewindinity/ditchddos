@@ -359,6 +359,98 @@ async fn a_log_table_from_before_the_asn_column_gains_it() {
 
 #[tokio::test]
 #[ignore = "needs DITCHDDOS_TEST_POSTGRES_URL"]
+async fn logs_live_in_daily_partitions_and_an_older_table_moves_over_in_chunks() {
+    let database = Database::new().await;
+    let mut store = database.store("edge-1");
+    let now = SystemTime::now();
+    store
+        .save_logs(&[log(now, "192.0.2.1")])
+        .await
+        .expect("create tables");
+
+    let partitions: Vec<String> = database
+        .client
+        .query(
+            "SELECT c.relname::TEXT FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid \
+             WHERE i.inhparent = 'stats_full_logs'::regclass ORDER BY 1",
+            &[],
+        )
+        .await
+        .expect("partitions")
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(partitions.len(), 6, "{partitions:?}");
+    assert!(partitions.contains(&"stats_full_logs_default".to_string()));
+    let in_default = database.count("stats_full_logs_default").await;
+    assert_eq!(in_default, 0, "today's row went to today's partition");
+
+    database
+        .client
+        .batch_execute(
+            "CREATE TABLE stats_full_logs_legacy (LIKE stats_full_logs INCLUDING DEFAULTS);
+             INSERT INTO stats_full_logs_legacy (id, \"timestamp\", node_id, domain, client_ip,
+                 method, url_path, action_taken, status_code)
+             SELECT -n, now(), 'n', 'd', '192.0.2.9', 'GET', '/', 'pass', 200
+             FROM generate_series(1, 120000) AS n",
+        )
+        .await
+        .expect("legacy rows");
+    let mut passes = 0;
+    while store.maintain().await.expect("maintain") {
+        passes += 1;
+        assert!(passes < 10, "never drained");
+    }
+    assert_eq!(passes, 2, "50 000 rows a pass");
+    assert_eq!(database.count("stats_full_logs").await, 120_001);
+    let legacy: Option<String> = database
+        .client
+        .query_one("SELECT to_regclass('stats_full_logs_legacy')::TEXT", &[])
+        .await
+        .expect("legacy")
+        .get(0);
+    assert_eq!(legacy, None, "dropped once empty");
+
+    let tomorrow = now + Duration::from_secs(2 * 86_400);
+    store
+        .delete_expired(RetentionCutoffs {
+            overall_before: None,
+            logs_before: Some(tomorrow),
+        })
+        .await
+        .expect("retention");
+    let left: i64 = database
+        .client
+        .query_one(
+            "SELECT count(*) FROM pg_inherits WHERE inhparent = 'stats_full_logs'::regclass",
+            &[],
+        )
+        .await
+        .expect("partitions")
+        .get(0);
+    assert!(left < 6, "whole expired days were dropped");
+
+    let trigram = database
+        .client
+        .query_opt("SELECT 1 FROM pg_extension WHERE extname = 'pg_trgm'", &[])
+        .await
+        .expect("extension")
+        .is_some();
+    let indexed = database
+        .client
+        .query_opt(
+            "SELECT 1 FROM pg_class WHERE oid = to_regclass('stats_full_logs_url_path_trgm_idx')",
+            &[],
+        )
+        .await
+        .expect("index")
+        .is_some();
+    assert_eq!(trigram, indexed);
+    database.drop_schema().await;
+}
+
+#[tokio::test]
+#[ignore = "needs DITCHDDOS_TEST_POSTGRES_URL"]
 async fn retention_deletes_each_table_by_its_own_cutoff() {
     let database = Database::new().await;
     let mut store = database.store("edge-1");

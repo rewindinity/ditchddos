@@ -407,7 +407,8 @@ impl AcmeManager {
         let cfg = self.config_engine.snapshot();
         if !self.panel_only {
             self.cert_registry
-                .reconcile_from_config_lenient(&cfg, &self.layout);
+                .reconcile_off_runtime(Arc::clone(&cfg), self.layout.clone())
+                .await;
         }
         self.load_panel_certificate(&cfg);
 

@@ -119,6 +119,11 @@ impl XdpManager {
                 if let Err(err) = vouching.maps.renew_cidr_hint() {
                     warn!(%err, "Failed to renew the XDP CIDR hint");
                 }
+                let maps = Arc::clone(&vouching.maps);
+                let vouched = tokio::task::spawn_blocking(move || maps.vouch_prefix_bans_only());
+                if let Ok(Err(err)) = vouched.await {
+                    warn!(%err, "Failed to check the XDP IPv6 bans for single addresses");
+                }
             }
         });
 
@@ -212,12 +217,6 @@ impl XdpManager {
 
         let report = report?;
         *synced = Some(wanted);
-        // Removals leave their bits behind, which is safe but sends those sources to the trie.
-        if (report.removed > 0 || self.maps.cidr_hint_built() == Some(false))
-            && let Err(err) = self.maps.rebuild_cidr_hint()
-        {
-            warn!(%err, "Failed to rebuild the XDP CIDR hint, so the filter keeps to the trie");
-        }
         Ok(Some(report))
     }
 
@@ -338,6 +337,8 @@ impl XdpManager {
         }
 
         let mut writer = self.maps.cidr_writer()?;
+        // Before the walk, so that a bit set by an insert outside this process is kept.
+        let hint_before = self.maps.cidr_hint_snapshot();
         let mut actual = writer.entries()?;
         actual.sort_unstable_by_key(|(network, _)| *network);
         for (rule, list) in unreadable {
@@ -372,6 +373,18 @@ impl XdpManager {
         } else {
             Vec::new()
         };
+        let unmanaged: Vec<IpNetwork> = actual
+            .iter()
+            .filter(|(_, rule)| !rule.is_managed())
+            .map(|(network, _)| *network)
+            .collect();
+        self.maps.remember_l3_whitelist(
+            actual
+                .iter()
+                .filter(|(_, rule)| rule.exempts() && !rule.is_managed())
+                .map(|(network, _)| *network)
+                .collect(),
+        );
         drop(actual);
         for (_, _, list) in &merged.desired {
             reports[*list as usize].loaded += 1;
@@ -396,6 +409,20 @@ impl XdpManager {
             )?;
         } else {
             self.apply(&writer, &merged.desired, plan, &mut report, &mut reports)?;
+        }
+        // Prefixes that left keep their bits until this, which costs only a trie lookup.
+        if let Some(before) = hint_before
+            && (report.removed > 0 || report.replaced || self.maps.cidr_hint_built() == Some(false))
+            && let Err(err) = self.maps.rewrite_cidr_hint(
+                &before,
+                merged
+                    .desired
+                    .iter()
+                    .map(|(network, _, _)| *network)
+                    .chain(unmanaged),
+            )
+        {
+            warn!(%err, "Failed to rewrite the XDP CIDR hint, so the filter keeps to the trie");
         }
         drop(writer);
 

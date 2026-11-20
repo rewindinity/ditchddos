@@ -37,6 +37,8 @@ pub fn save(
         .bans
         .into_iter()
         .filter(|ban| ban.preset != BanPreset::Manual)
+        // The filter's own bans are mostly spoofed sources, and it bans them again if they return.
+        .filter(|ban| !matches!(ban.creator, Some(crate::xdp::BanCreator::Xdp { .. })))
         .filter(|ban| {
             ban.remaining_secs
                 .is_none_or(|left| left > longer_than_secs)

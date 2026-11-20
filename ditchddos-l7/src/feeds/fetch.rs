@@ -1,4 +1,3 @@
-use async_compression::tokio::write::GzipDecoder;
 use bytes::Bytes;
 use http::header::{
     ACCEPT, ACCEPT_ENCODING, CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH, ETAG, HOST,
@@ -9,10 +8,11 @@ use http_body_util::{BodyExt, Empty};
 use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
+use std::io::Write;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::TlsConnector;
 
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -357,15 +357,25 @@ async fn stream_body(
     }
 
     let mut body = response.into_body();
-    let mut decoder = gzip.then(|| GzipDecoder::new(Vec::new()));
-    let (mut wire, mut decoded) = (0u64, 0u64);
-    let mut deliver = |chunk: &[u8], decoded: &mut u64| -> Result<(), String> {
-        *decoded += chunk.len() as u64;
-        if *decoded > max_bytes {
-            return Err(too_large());
+    let mut wire = 0u64;
+    let out = Bounded {
+        decoded: 0,
+        max_bytes,
+        sink,
+    };
+    // Writes its output in slices of its own buffer, so a small frame that expands a thousand
+    // times is stopped at `max_bytes` instead of being decoded whole first.
+    let mut writer: Box<dyn DecodedWriter + '_> = if gzip {
+        Box::new(flate2::write::GzDecoder::new(out))
+    } else {
+        Box::new(out)
+    };
+    let damaged = |err: std::io::Error| {
+        if err.kind() == std::io::ErrorKind::FileTooLarge {
+            too_large()
+        } else {
+            format!("the gzip body is damaged: {err}")
         }
-        sink(chunk);
-        Ok(())
     };
     while let Some(frame) = body.frame().await {
         let frame = frame.map_err(|err| format!("the download broke off: {err}"))?;
@@ -376,31 +386,51 @@ async fn stream_body(
         if wire > max_bytes {
             return Err(too_large());
         }
-        match &mut decoder {
-            None => deliver(&chunk, &mut decoded)?,
-            Some(decoder) => {
-                decoder
-                    .write_all(&chunk)
-                    .await
-                    .map_err(|err| format!("the gzip body is damaged: {err}"))?;
-                decoder.flush().await.map_err(|err| err.to_string())?;
-                let out = std::mem::take(decoder.get_mut());
-                deliver(&out, &mut decoded)?;
-            }
-        }
+        writer.write_all(&chunk).map_err(damaged)?;
     }
-    if let Some(mut decoder) = decoder {
-        decoder
-            .shutdown()
-            .await
-            .map_err(|err| format!("the gzip body is damaged: {err}"))?;
-        let out = std::mem::take(decoder.get_mut());
-        deliver(&out, &mut decoded)?;
-    }
+    let decoded = writer.finish().map_err(damaged)?;
     Ok(Fetched::Body {
         validators,
         bytes: decoded,
     })
+}
+
+struct Bounded<'a> {
+    decoded: u64,
+    max_bytes: u64,
+    sink: &'a mut (dyn FnMut(&[u8]) + Send),
+}
+
+trait DecodedWriter: std::io::Write + Send {
+    /// Ends the stream and returns how many decoded bytes were delivered.
+    fn finish(self: Box<Self>) -> std::io::Result<u64>;
+}
+
+impl DecodedWriter for Bounded<'_> {
+    fn finish(self: Box<Self>) -> std::io::Result<u64> {
+        Ok(self.decoded)
+    }
+}
+
+impl DecodedWriter for flate2::write::GzDecoder<Bounded<'_>> {
+    fn finish(self: Box<Self>) -> std::io::Result<u64> {
+        Ok((*self).finish()?.decoded)
+    }
+}
+
+impl std::io::Write for Bounded<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.decoded += buf.len() as u64;
+        if self.decoded > self.max_bytes {
+            return Err(std::io::ErrorKind::FileTooLarge.into());
+        }
+        (self.sink)(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Splits a stream into lines without holding more than one, and counts lines over the limit,
@@ -547,5 +577,44 @@ mod tests {
         let exact = vec![b'y'; MAX_LINE_BYTES];
         let (out, too_long) = split(&[&exact]);
         assert_eq!((out.len(), too_long), (1, 0));
+    }
+}
+
+#[cfg(test)]
+mod bounded_tests {
+    use super::*;
+
+    fn gzip(raw: &[u8]) -> Vec<u8> {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(raw).expect("write");
+        encoder.finish().expect("finish")
+    }
+
+    fn decode(packed: &[u8], max_bytes: u64) -> (std::io::Result<u64>, usize) {
+        let mut seen = 0usize;
+        let mut sink = |chunk: &[u8]| seen += chunk.len();
+        let out = Bounded {
+            decoded: 0,
+            max_bytes,
+            sink: &mut sink,
+        };
+        let mut writer: Box<dyn DecodedWriter + '_> = Box::new(flate2::write::GzDecoder::new(out));
+        let result = writer.write_all(packed).and_then(|()| writer.finish());
+        (result, seen)
+    }
+
+    #[test]
+    fn decoding_stops_at_the_limit_and_a_cut_stream_is_an_error() {
+        let bomb = gzip(&vec![0u8; 64 * 1024 * 1024]);
+        let (result, seen) = decode(&bomb, 1024 * 1024);
+        assert_eq!(
+            result.expect_err("over the limit").kind(),
+            std::io::ErrorKind::FileTooLarge
+        );
+        assert!(seen <= 1024 * 1024);
+
+        let whole = gzip(b"192.0.2.0/24\n");
+        assert_eq!(decode(&whole, 1024).0.expect("whole"), 13);
+        assert!(decode(&whole[..whole.len() - 4], 1024).0.is_err());
     }
 }

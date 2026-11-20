@@ -6,13 +6,17 @@ use crate::config::DitchConfig;
 use crate::config_check::validate_config;
 #[cfg(test)]
 use crate::feeds::field_text;
+#[cfg(test)]
 use crate::feeds::tar_entries;
+use crate::feeds::tar_entry_ranges;
 use crate::server::admin::Refusal;
-use async_compression::tokio::bufread::GzipDecoder;
-use async_compression::tokio::write::GzipEncoder;
+use bytes::Bytes;
+use flate2::Compression;
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
 use serde::Serialize;
 use std::collections::HashMap;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use std::io::{Read, Write};
 
 pub(super) const MAX_IMPORT_BYTES: usize = 128 * 1024 * 1024;
 const BLOCK: usize = 512;
@@ -61,14 +65,16 @@ fn tar_header(name: &str, size: usize) -> Option<[u8; BLOCK]> {
     Some(header)
 }
 
-fn tar_append(archive: &mut Vec<u8>, name: &str, bytes: &[u8]) -> bool {
+/// `Ok(false)` for a name a tar header cannot hold, which is left out.
+fn tar_append(out: &mut impl Write, name: &str, bytes: &[u8]) -> std::io::Result<bool> {
     let Some(header) = tar_header(name, bytes.len()) else {
-        return false;
+        return Ok(false);
     };
-    archive.extend_from_slice(&header);
-    archive.extend_from_slice(bytes);
-    archive.resize(archive.len().next_multiple_of(BLOCK), 0);
-    true
+    out.write_all(&header)?;
+    out.write_all(bytes)?;
+    let padding = bytes.len().next_multiple_of(BLOCK) - bytes.len();
+    out.write_all(&[0; BLOCK][..padding])?;
+    Ok(true)
 }
 
 fn redacted_json(config: &DitchConfig, redacted: bool) -> Result<Vec<u8>, Refusal> {
@@ -95,9 +101,54 @@ pub(super) struct ImportPreview {
     redacted_secrets_kept: bool,
 }
 
+/// Slices of the one unpacked archive.
+type ArchivedFiles = Vec<(FileKind, String, Bytes)>;
+
 struct Import {
     config: DitchConfig,
-    files: Vec<(FileKind, String, Vec<u8>)>,
+    files: ArchivedFiles,
+}
+
+/// Unpacks once and hands out slices of that one buffer.
+fn unpack_import(body: &[u8]) -> Result<(Bytes, ArchivedFiles), Refusal> {
+    let mut archive = Vec::new();
+    GzDecoder::new(body)
+        .take(MAX_IMPORT_BYTES as u64 + 1)
+        .read_to_end(&mut archive)
+        .map_err(|err| Refusal::unprocessable(format!("not a gzip archive: {err}")))?;
+    if archive.len() > MAX_IMPORT_BYTES {
+        return Err(Refusal::unprocessable(format!(
+            "the archive unpacks to more than {MAX_IMPORT_BYTES} bytes"
+        )));
+    }
+    let ranges = tar_entry_ranges(&archive).map_err(Refusal::unprocessable)?;
+    let archive = Bytes::from(archive);
+    let mut config = None;
+    let mut files = Vec::new();
+    for (name, range) in ranges {
+        let bytes = archive.slice(range);
+        if name == CONFIG_ENTRY {
+            config = Some(bytes);
+            continue;
+        }
+        let found = ARCHIVE_KINDS.iter().find_map(|(kind, dir)| {
+            name.strip_prefix(dir)?
+                .strip_prefix('/')
+                .map(|rest| (*kind, rest))
+        });
+        match found {
+            Some((kind, rest)) if kind.accepts_name(rest) => {
+                files.push((kind, rest.to_owned(), bytes));
+            }
+            _ => {
+                return Err(Refusal::unprocessable(format!(
+                    "the archive holds `{name}`, which a backup never contains"
+                )));
+            }
+        }
+    }
+    let config = config.ok_or_else(|| Refusal::unprocessable("the archive has no config.json"))?;
+    Ok((config, files))
 }
 
 impl Panel {
@@ -113,10 +164,10 @@ impl Panel {
     ) -> Result<Vec<u8>, Refusal> {
         let config = redacted_json(&self.context.engine.load(), redacted)?;
         let files = SyncedFiles::new(self.context.layout.clone());
-        let archive = tokio::task::spawn_blocking(move || {
-            let mut archive = Vec::new();
-            tar_append(&mut archive, CONFIG_ENTRY, &config);
-            let manifest = files.manifest().map_err(Refusal::internal)?;
+        // Compressed as it is written, so only the result and one file at a time are held.
+        tokio::task::spawn_blocking(move || {
+            let mut archive = GzEncoder::new(Vec::new(), Compression::default());
+            tar_append(&mut archive, CONFIG_ENTRY, &config).map_err(Refusal::internal)?;
             for (kind, dir) in ARCHIVE_KINDS {
                 let wanted = if kind == FileKind::Template {
                     templates
@@ -126,64 +177,36 @@ impl Panel {
                 if !wanted {
                     continue;
                 }
-                for file in manifest.iter().filter(|file| file.kind == kind) {
-                    let bytes = files.read(kind, &file.name).map_err(Refusal::internal)?;
-                    tar_append(&mut archive, &format!("{dir}/{}", file.name), &bytes);
+                for name in files.names(kind).map_err(Refusal::internal)? {
+                    let bytes = match files.read(kind, &name) {
+                        Ok(bytes) => bytes,
+                        Err(err) => {
+                            tracing::warn!(%err, "Leaving an unreadable file out of the backup");
+                            continue;
+                        }
+                    };
+                    tar_append(&mut archive, &format!("{dir}/{name}"), &bytes)
+                        .map_err(Refusal::internal)?;
                 }
             }
-            archive.extend_from_slice(&[0; 2 * BLOCK]);
-            Ok::<_, Refusal>(archive)
+            archive
+                .write_all(&[0; 2 * BLOCK])
+                .map_err(Refusal::internal)?;
+            archive.finish().map_err(Refusal::internal)
         })
         .await
-        .map_err(Refusal::internal)??;
-
-        let mut encoder = GzipEncoder::new(Vec::new());
-        encoder
-            .write_all(&archive)
-            .await
-            .map_err(Refusal::internal)?;
-        encoder.shutdown().await.map_err(Refusal::internal)?;
-        Ok(encoder.into_inner())
+        .map_err(Refusal::internal)?
     }
 
     /// Takes a `config.json` or an archive made by [`Self::export_archive`], and checks it as a
     /// save would, before anything is written.
-    async fn parse_import(&self, body: &[u8], keep_node: bool) -> Result<Import, Refusal> {
+    async fn parse_import(&self, body: Bytes, keep_node: bool) -> Result<Import, Refusal> {
         let (config_bytes, files) = if body.starts_with(&[0x1f, 0x8b]) {
-            let mut archive = Vec::new();
-            GzipDecoder::new(body)
-                .take(MAX_IMPORT_BYTES as u64)
-                .read_to_end(&mut archive)
+            tokio::task::spawn_blocking(move || unpack_import(&body))
                 .await
-                .map_err(|err| Refusal::unprocessable(format!("not a gzip archive: {err}")))?;
-            let mut config = None;
-            let mut files = Vec::new();
-            for (name, bytes) in tar_entries(&archive).map_err(Refusal::unprocessable)? {
-                if name == CONFIG_ENTRY {
-                    config = Some(bytes);
-                    continue;
-                }
-                let found = ARCHIVE_KINDS.iter().find_map(|(kind, dir)| {
-                    name.strip_prefix(dir)?
-                        .strip_prefix('/')
-                        .map(|rest| (*kind, rest))
-                });
-                match found {
-                    Some((kind, rest)) if kind.accepts_name(rest) => {
-                        files.push((kind, rest.to_owned(), bytes));
-                    }
-                    _ => {
-                        return Err(Refusal::unprocessable(format!(
-                            "the archive holds `{name}`, which a backup never contains"
-                        )));
-                    }
-                }
-            }
-            let config =
-                config.ok_or_else(|| Refusal::unprocessable("the archive has no config.json"))?;
-            (config, files)
+                .map_err(Refusal::internal)??
         } else {
-            (body.to_vec(), Vec::new())
+            (body, Vec::new())
         };
 
         let mut config: DitchConfig = serde_json::from_slice(&config_bytes)
@@ -199,9 +222,10 @@ impl Panel {
 
     pub(super) async fn preview_import(
         &self,
-        body: &[u8],
+        body: Bytes,
         keep_node: bool,
     ) -> Result<ImportPreview, Refusal> {
+        let redacted_secrets_kept = body.windows(10).any(|window| window == b"<redacted>");
         let import = self.parse_import(body, keep_node).await?;
         let current = self.context.engine.snapshot();
         let synced = SyncedFiles::new(self.context.layout.clone());
@@ -221,7 +245,7 @@ impl Panel {
                     name: name.clone(),
                     status: match existing.get(&(*kind, name.clone())) {
                         None => "new",
-                        Some(old) if old == bytes => "same",
+                        Some(old) if old[..] == bytes[..] => "same",
                         Some(_) => "changed",
                     },
                 })
@@ -230,7 +254,7 @@ impl Panel {
         .await
         .map_err(Refusal::internal)?;
         Ok(ImportPreview {
-            redacted_secrets_kept: body.windows(10).any(|window| window == b"<redacted>"),
+            redacted_secrets_kept,
             changes: config_changes(&current, &import.config),
             files,
         })
@@ -238,7 +262,7 @@ impl Panel {
 
     pub(super) async fn apply_import(
         &self,
-        body: &[u8],
+        body: Bytes,
         keep_node: bool,
     ) -> Result<serde_json::Value, Refusal> {
         let import = self.parse_import(body, keep_node).await?;
@@ -291,13 +315,11 @@ mod tests {
     fn an_archive_reads_back_what_was_written() {
         let long = format!("templates/errors/{}/403.html", "d".repeat(110));
         let mut archive = Vec::new();
-        assert!(tar_append(&mut archive, CONFIG_ENTRY, b"{}"));
-        assert!(tar_append(&mut archive, &long, b"<p>no</p>"));
-        assert!(tar_append(
-            &mut archive,
-            "ipsets/geoip/PL.cidr",
-            &vec![b'1'; 1500]
-        ));
+        assert!(tar_append(&mut archive, CONFIG_ENTRY, b"{}").expect("write"));
+        assert!(tar_append(&mut archive, &long, b"<p>no</p>").expect("write"));
+        assert!(
+            tar_append(&mut archive, "ipsets/geoip/PL.cidr", &vec![b'1'; 1500]).expect("write")
+        );
         archive.extend_from_slice(&[0; 2 * BLOCK]);
 
         let entries = tar_entries(&archive).expect("entries");
@@ -323,7 +345,7 @@ mod tests {
     #[test]
     fn a_truncated_archive_is_refused() {
         let mut archive = Vec::new();
-        tar_append(&mut archive, "config.json", &vec![b'x'; 2000]);
+        tar_append(&mut archive, "config.json", &vec![b'x'; 2000]).expect("write");
         archive.truncate(1000);
 
         assert!(tar_entries(&archive).is_err());

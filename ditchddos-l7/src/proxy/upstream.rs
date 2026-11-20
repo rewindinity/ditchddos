@@ -69,6 +69,12 @@ pub fn validate_upstream(config: &ProxyConfig) -> Result<(), String> {
     {
         return Err(format!("`sni` `{sni}` is not a valid server name"));
     }
+    if let Some(path) = &config.ca_path {
+        let pem = super::pool::read_ca_file(path).map_err(|err| format!("`ca_path` {err}"))?;
+        if !rustls_pemfile::certs(&mut pem.as_slice()).any(|cert| cert.is_ok()) {
+            return Err(format!("`ca_path` {} holds no certificate", path.display()));
+        }
+    }
     Ok(())
 }
 
@@ -155,14 +161,10 @@ impl Group {
                 .map(|(index, _)| index)
                 .collect()
         };
-        let candidates = [
-            eligible(false, true),
-            eligible(true, true),
-            eligible(false, false),
-            eligible(true, false),
-        ]
-        .into_iter()
-        .find(|candidates| !candidates.is_empty())?;
+        let candidates = [(false, true), (true, true), (false, false), (true, false)]
+            .into_iter()
+            .map(|(backup, healthy)| eligible(backup, healthy))
+            .find(|candidates| !candidates.is_empty())?;
 
         let turn = self.next.fetch_add(1, Ordering::Relaxed);
         Some(match self.config.balancing {

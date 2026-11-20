@@ -6,9 +6,11 @@ use super::policy::{IpList, WafConfigError};
 use super::{WafDecision, WafRequest, WafRule, WafVerdict};
 use crate::config::{Condition, DomainConfig, ExprAction, ExprField, ExprOp, Predicate, WafMode};
 use crate::ipset::{asn_set_name, parse_cidr_entry, strip_cidr_suffix};
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder};
 use http::StatusCode;
 use http::header::USER_AGENT;
 use regex::{Regex, RegexBuilder};
+use std::borrow::Cow;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Suspect {
@@ -32,7 +34,7 @@ enum Check {
     Agents(Vec<String>),
     Suspects(Vec<Suspect>),
     Equals(Text, Vec<String>),
-    Contains(Text, String),
+    Contains(Text, AhoCorasick),
     Prefix(Text, String),
     Suffix(Text, String),
     Pattern(Text, Regex),
@@ -46,7 +48,7 @@ enum Node {
 }
 
 struct Rule {
-    id: String,
+    id: super::RuleId,
     when: Node,
     then: ExprAction,
     otherwise: Option<ExprAction>,
@@ -68,7 +70,7 @@ impl ExpressionPolicy {
             for rule in waf.expression_rules.iter().filter(|rule| rule.enabled) {
                 match compile_node(&rule.when) {
                     Ok(when) => rules.push(Rule {
-                        id: format!("expr:{}", rule.name.trim()),
+                        id: format!("expr:{}", rule.name.trim()).into(),
                         when,
                         then: rule.then,
                         otherwise: rule.otherwise,
@@ -283,7 +285,13 @@ fn compile_predicate(predicate: &Predicate) -> Result<Node, String> {
                     text(),
                     items.iter().map(|item| item.to_ascii_lowercase()).collect(),
                 ),
-                ExprOp::Contains => Check::Contains(text(), first.to_ascii_lowercase()),
+                ExprOp::Contains => Check::Contains(
+                    text(),
+                    AhoCorasickBuilder::new()
+                        .ascii_case_insensitive(true)
+                        .build([first.as_bytes()])
+                        .map_err(|err| format!("invalid text `{first}`: {err}"))?,
+                ),
                 ExprOp::StartsWith => Check::Prefix(text(), first.to_ascii_lowercase()),
                 ExprOp::EndsWith => Check::Suffix(text(), first.to_ascii_lowercase()),
                 ExprOp::Matches => Check::Pattern(
@@ -333,36 +341,43 @@ impl Check {
             }
             Self::Suspects(kinds) => kinds.iter().any(|kind| suspect(*kind, request, lfi)),
             Self::Equals(text, items) => {
-                let value = text_of(text, request).to_ascii_lowercase();
+                let value = text_of(text, request);
                 let trimmed = value.trim_end_matches('/');
                 items.iter().any(|item| {
-                    *item == value
-                        || (matches!(text, Text::Path) && item.trim_end_matches('/') == trimmed)
+                    item.eq_ignore_ascii_case(&value)
+                        || (matches!(text, Text::Path)
+                            && item.trim_end_matches('/').eq_ignore_ascii_case(trimmed))
                 })
             }
-            Self::Contains(text, needle) => {
-                text_of(text, request).to_ascii_lowercase().contains(needle)
+            Self::Contains(text, needle) => needle.is_match(text_of(text, request).as_bytes()),
+            Self::Prefix(text, needle) => {
+                let value = text_of(text, request);
+                value
+                    .as_bytes()
+                    .get(..needle.len())
+                    .is_some_and(|start| start.eq_ignore_ascii_case(needle.as_bytes()))
             }
-            Self::Prefix(text, needle) => text_of(text, request)
-                .to_ascii_lowercase()
-                .starts_with(needle),
-            Self::Suffix(text, needle) => text_of(text, request)
-                .to_ascii_lowercase()
-                .ends_with(needle),
+            Self::Suffix(text, needle) => {
+                let value = text_of(text, request);
+                value.len().checked_sub(needle.len()).is_some_and(|from| {
+                    value.as_bytes()[from..].eq_ignore_ascii_case(needle.as_bytes())
+                })
+            }
             Self::Pattern(text, pattern) => pattern.is_match(&text_of(text, request)),
         }
     }
 }
 
-fn text_of(text: &Text, request: &WafRequest<'_>) -> String {
+fn text_of<'r>(text: &Text, request: &'r WafRequest<'_>) -> Cow<'r, str> {
     match text {
         Text::Agent => request
             .req
             .headers()
             .get(USER_AGENT)
-            .map(|agent| String::from_utf8_lossy(agent.as_bytes()).into_owned())
-            .unwrap_or_default(),
-        Text::Path => request.path.normalized.to_string(),
+            .map_or(Cow::Borrowed(""), |agent| {
+                String::from_utf8_lossy(agent.as_bytes())
+            }),
+        Text::Path => Cow::Borrowed(&request.path.normalized),
     }
 }
 

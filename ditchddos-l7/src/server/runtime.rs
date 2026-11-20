@@ -1,8 +1,7 @@
-use crate::config::{DitchConfig, DomainConfig, normalize_domain};
+use crate::config::{DitchConfig, DomainConfig, DomainIndex};
 use crate::metrics::{DomainMetrics, metrics};
 use crate::optimization::CacheRules;
 use arc_swap::ArcSwapOption;
-use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
@@ -40,6 +39,7 @@ pub(crate) struct DomainRuntime {
     metrics: OnceLock<Arc<DomainMetrics>>,
     cache_rules: OnceLock<CacheRules>,
     pub(crate) detector: crate::notify::DetectorSlot,
+    pub(crate) telemetry: crate::telemetry::TallySlot,
     pub(crate) upstreams: crate::proxy::UpstreamSlot,
 }
 
@@ -56,9 +56,7 @@ impl DomainRuntime {
 
 pub(crate) struct ConfigRuntime {
     config: Arc<DitchConfig>,
-    exact: HashMap<String, usize>,
-    /// Keyed by what follows `*.`.
-    wildcards: HashMap<String, usize>,
+    index: DomainIndex,
     domains: Box<[DomainRuntime]>,
 }
 
@@ -70,22 +68,9 @@ impl fmt::Debug for ConfigRuntime {
 
 impl ConfigRuntime {
     pub(crate) fn new(config: &Arc<DitchConfig>) -> Self {
-        let mut exact = HashMap::with_capacity(config.domains.len());
-        let mut wildcards = HashMap::new();
-        // The first domain of a name wins, as it did when the list was searched in order.
-        for (index, domain) in config.domains.iter().enumerate() {
-            let name = normalize_domain(&domain.domain);
-            if let Some(suffix) = name.strip_prefix("*.")
-                && !suffix.is_empty()
-            {
-                wildcards.entry(suffix.to_owned()).or_insert(index);
-            }
-            exact.entry(name.into_owned()).or_insert(index);
-        }
         Self {
             config: Arc::clone(config),
-            exact,
-            wildcards,
+            index: DomainIndex::new(config),
             domains: config
                 .domains
                 .iter()
@@ -98,16 +83,8 @@ impl ConfigRuntime {
         &self.config
     }
 
-    /// An exact name first, then a wildcard for the one label in front of its suffix.
     pub(crate) fn domain_index(&self, canonical_host: &str) -> Option<usize> {
-        if let Some(index) = self.exact.get(canonical_host) {
-            return Some(*index);
-        }
-        let (label, suffix) = canonical_host.split_once('.')?;
-        if label.is_empty() {
-            return None;
-        }
-        self.wildcards.get(suffix).copied()
+        self.index.get(canonical_host)
     }
 
     pub(crate) fn domain(&self, index: usize) -> Option<(&DomainConfig, &DomainRuntime)> {

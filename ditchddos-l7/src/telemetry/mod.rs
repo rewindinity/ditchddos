@@ -22,9 +22,12 @@ pub use event::RequestProbe;
 pub use store::{PostgresTelemetryStore, RetentionCutoffs, TelemetryStore, TelemetryStoreError};
 
 pub(crate) use event::ByteMeter;
-pub(crate) use store::SCHEMA;
+pub(crate) use store::ensure_schema;
 
+use aggregate::{DomainTally, Tallies};
 use event::TelemetryEvent;
+
+pub(crate) type TallySlot = crate::server::runtime::Slot<Shared, Arc<DomainTally>>;
 use worker::Pipeline;
 
 /// Bounds shutdown against a database that stopped answering. The thread ends on its own once its
@@ -36,9 +39,10 @@ pub type StoreOpener =
     Arc<dyn Fn(&str, &str) -> Result<Box<dyn TelemetryStore>, TelemetryStoreError> + Send + Sync>;
 
 #[derive(Default)]
-struct Shared {
+pub(crate) struct Shared {
     /// Empty whenever no pipeline runs, which is the only state `off` ever sees.
     sender: ArcSwapOption<mpsc::Sender<TelemetryEvent>>,
+    tallies: Arc<Tallies>,
     lost: Arc<AtomicU64>,
     /// The store could not be opened, or its last write failed.
     failing: Arc<AtomicBool>,
@@ -214,9 +218,12 @@ impl Telemetry {
         };
         self.shared.failing.store(false, Ordering::Relaxed);
 
+        // Counts from before this pipeline belong to no window it writes.
+        drop(self.shared.tallies.take());
         let (sender, events) = mpsc::channel(settings.channel_capacity);
         let done = worker::spawn_thread(Pipeline {
             events,
+            tallies: Arc::clone(&self.shared.tallies),
             store,
             lost: Arc::clone(&self.shared.lost),
             failing: Arc::clone(&self.shared.failing),
@@ -309,16 +316,25 @@ pub(crate) mod test_support {
         Connected { telemetry, events }
     }
 
-    /// How many request events are queued, and how many of them carry their detail.
+    /// How many requests were counted, and how many were queued with their detail.
     pub(crate) fn drain_requests(connected: &mut Connected) -> (usize, usize) {
-        let (mut all, mut detailed) = (0, 0);
-        while let Ok(event) = connected.events.try_recv() {
-            if let TelemetryEvent::Request(event) = event {
-                all += 1;
-                detailed += usize::from(event.detail.is_some());
-            }
+        let mut detailed = 0;
+        while connected.events.try_recv().is_ok() {
+            detailed += 1;
         }
-        (all, detailed)
+        (
+            counted(&connected.telemetry).total_requests as usize,
+            detailed,
+        )
+    }
+
+    /// Takes every domain's counts, summed.
+    pub(crate) fn counted(telemetry: &Telemetry) -> Counters {
+        let mut sum = Counters::default();
+        for (_, counters) in telemetry.shared.tallies.take() {
+            sum.merge(counters);
+        }
+        sum
     }
 
     fn config_with_domain(name: &str, mode: TelemetryMode) -> Arc<DitchConfig> {

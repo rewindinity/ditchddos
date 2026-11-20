@@ -1,6 +1,5 @@
 use super::{Histogram, LATENCY_BUCKETS_SECS};
 use std::fmt::{Display, Write};
-use std::sync::atomic::Ordering;
 
 /// Prometheus text format 0.0.4.
 #[derive(Default)]
@@ -23,18 +22,14 @@ impl Exposition {
     pub(crate) fn histogram(&mut self, name: &str, labels: &[(&str, &str)], histogram: &Histogram) {
         let mut cumulative = 0u64;
         let bounds = LATENCY_BUCKETS_SECS.iter().map(ToString::to_string);
-        for (count, bound) in histogram
-            .counts
-            .iter()
-            .zip(bounds.chain(["+Inf".to_string()]))
-        {
-            cumulative += count.load(Ordering::Relaxed);
+        for (count, bound) in histogram.counts().zip(bounds.chain(["+Inf".to_string()])) {
+            cumulative += count;
             let _ = write!(self.out, "{name}_bucket");
             self.labels(labels, Some(&bound));
             let _ = writeln!(self.out, " {cumulative}");
         }
 
-        let sum = histogram.sum_micros.load(Ordering::Relaxed) as f64 / 1e6;
+        let sum = histogram.sum_micros() as f64 / 1e6;
         self.sample(&format!("{name}_sum"), labels, sum);
         self.sample(&format!("{name}_count"), labels, cumulative);
     }

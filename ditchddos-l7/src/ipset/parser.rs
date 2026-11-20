@@ -1,8 +1,12 @@
-use super::algebra::range_to_networks;
+use super::algebra::{range_cover_len, range_to_networks};
 use ip_network::IpNetwork;
 use std::net::IpAddr;
 
 const MAX_INVALID_TEXT_CHARS: usize = 64;
+
+/// Prefixes one IP set file or feed may expand to. A range line costs up to 254 of them, so the
+/// byte caps alone would let a small file take gigabytes once expanded.
+pub const MAX_SET_PREFIXES: usize = 2_000_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InvalidCidrLine {
@@ -17,6 +21,8 @@ pub struct ParsedCidrList {
     pub networks: Vec<IpNetwork>,
     pub invalid_lines: usize,
     pub first_invalid: Option<InvalidCidrLine>,
+    /// Set when the file expands past [`MAX_SET_PREFIXES`]; parsing stopped there.
+    pub too_many_prefixes: bool,
 }
 
 /// One IP address, CIDR subnet or dashed range (`a.b.c.d-e.f.g.h`) per line. `#` and `;` start a
@@ -27,6 +33,15 @@ pub fn parse_cidr_list(content: &str) -> ParsedCidrList {
     let mut parsed = ParsedCidrList::default();
 
     for (index, line) in content.lines().enumerate() {
+        let cost = match classify_cidr_line(line) {
+            CidrLine::Network(_) => 1,
+            CidrLine::Range(start, end) => range_cover_len(start, end).unwrap_or(0),
+            CidrLine::Blank | CidrLine::Invalid(_) => 0,
+        };
+        if parsed.networks.len() + cost > MAX_SET_PREFIXES {
+            parsed.too_many_prefixes = true;
+            return parsed;
+        }
         match classify_cidr_line(line) {
             CidrLine::Blank => {}
             CidrLine::Network(network) => parsed.networks.push(network),
@@ -44,6 +59,31 @@ pub fn parse_cidr_list(content: &str) -> ParsedCidrList {
     }
 
     parsed
+}
+
+/// Whether an uploaded list may replace a file: within [`MAX_SET_PREFIXES`] once expanded, and
+/// with a valid entry unless every line is valid. Builds no networks.
+#[must_use]
+pub fn cidr_list_acceptable(content: &str) -> bool {
+    let (mut prefixes, mut valid, mut invalid) = (0usize, false, false);
+    for line in content.strip_prefix('\u{feff}').unwrap_or(content).lines() {
+        match classify_cidr_line(line) {
+            CidrLine::Blank => {}
+            CidrLine::Network(_) => {
+                valid = true;
+                prefixes += 1;
+            }
+            CidrLine::Range(start, end) => {
+                valid = true;
+                prefixes += range_cover_len(start, end).unwrap_or(0);
+            }
+            CidrLine::Invalid(_) => invalid = true,
+        }
+        if prefixes > MAX_SET_PREFIXES {
+            return false;
+        }
+    }
+    valid || !invalid
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,6 +170,25 @@ fn parse_prefix_len(raw: &str) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_that_expands_past_the_prefix_cap_is_refused_before_it_is_built() {
+        // 254 prefixes a line, so this many lines are over the cap in well under a megabyte.
+        let line = "::1-ffff:ffff:ffff:ffff:ffff:ffff:ffff:fffe\n";
+        let lines = MAX_SET_PREFIXES / 254 + 1;
+        let content = line.repeat(lines);
+        assert!(content.len() < 2 * 1024 * 1024);
+
+        let parsed = parse_cidr_list(&content);
+        assert!(parsed.too_many_prefixes);
+        assert!(parsed.networks.len() <= MAX_SET_PREFIXES);
+        assert!(!cidr_list_acceptable(&content));
+
+        assert!(cidr_list_acceptable(&line.repeat(10)));
+        assert!(cidr_list_acceptable("# only a comment\n"));
+        assert!(cidr_list_acceptable("192.0.2.0/24\nnot an address\n"));
+        assert!(!cidr_list_acceptable("<html>\n"));
+    }
 
     fn network(raw: &str) -> IpNetwork {
         let (address, prefix) = raw.split_once('/').expect("test network has a prefix");

@@ -19,7 +19,7 @@ pub use agents::{
 };
 #[cfg(test)]
 pub(crate) use archive::field_text;
-pub use archive::tar_entries;
+pub use archive::{tar_entries, tar_entry_ranges};
 pub use asn::{
     AsnResult, AsnView, AsnsProgress, AsnsReport, JOB as ASNS_JOB, LookupAsn, MAX_ASNS,
     NetworkLookup, ResolvedAsns, resolve_asns, resolved_asns,
@@ -967,10 +967,22 @@ impl Feeds {
             _ => Validators::default(),
         };
 
+        // Parsed on the blocking pool as it arrives; what waits there is bounded by `max_bytes`,
+        // as the download is.
+        let (chunks, mut received) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
         let mut parser = guards::ListParser::new(source);
-        let mut lines = fetch::Lines::default();
+        let parsing = tokio::task::spawn_blocking(move || {
+            let mut lines = fetch::Lines::default();
+            while let Some(chunk) = received.blocking_recv() {
+                lines.push(&chunk, &mut |line| parser.line(line));
+            }
+            lines.finish(&mut |line| parser.line(line));
+            (parser, lines.too_long)
+        });
         let fetched = {
-            let mut sink = |chunk: &[u8]| lines.push(chunk, &mut |line| parser.line(line));
+            let mut sink = |chunk: &[u8]| {
+                let _ = chunks.send(chunk.to_vec());
+            };
             self.inner
                 .fetcher
                 .fetch(
@@ -993,8 +1005,12 @@ impl Feeds {
             }
             Ok(Fetched::Body { validators, bytes }) => (validators, bytes),
         };
-        lines.finish(&mut |line| parser.line(line));
-        let invalid_lines = parser.invalid_lines + lines.too_long as u64;
+        drop(chunks);
+        let (parser, too_long) = match parsing.await {
+            Ok(parsed) => parsed,
+            Err(err) => return Attempt::failed(err.to_string()),
+        };
+        let invalid_lines = parser.invalid_lines + too_long as u64;
         let first_invalid = parser.first_invalid.clone();
 
         let guarded =
@@ -1065,6 +1081,15 @@ impl Feeds {
     ) -> bool {
         attempt.entries_after = guarded.entries;
         attempt.removed = guarded.removed;
+        let prefixes = guarded.prefixes_v4 + guarded.prefixes_v6;
+        if prefixes > crate::ipset::MAX_SET_PREFIXES as u64 {
+            attempt.outcome = Outcome::Rejected;
+            attempt.error = Some(format!(
+                "{prefixes} prefixes, more than the {} one IP set may hold",
+                crate::ipset::MAX_SET_PREFIXES
+            ));
+            return false;
+        }
         if guarded.entries < target.min_entries {
             attempt.outcome = Outcome::Rejected;
             let mut error = format!(

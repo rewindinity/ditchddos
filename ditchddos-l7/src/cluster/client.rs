@@ -10,16 +10,19 @@ use crate::tls::RenewalStatus;
 use crate::waf::BanPreset;
 use crate::xdp::BanList;
 use bytes::Bytes;
-use http::header::{AUTHORIZATION, CONTENT_ENCODING, CONTENT_LENGTH, HOST, HeaderValue};
+use http::header::{
+    AUTHORIZATION, CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH, HOST, HeaderValue,
+};
 use http::{Method, Request, StatusCode, Uri};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
 use serde::de::DeserializeOwned;
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::TlsConnector;
 
@@ -94,11 +97,19 @@ impl NodeAddress {
     }
 }
 
-/// Opens one connection per request: these are rare, and it keeps a dropped or half-closed
-/// connection from ever being a state to handle.
+type Sender = hyper::client::conn::http1::SendRequest<Full<Bytes>>;
+
+/// Below the worker's 10 s wait for the next request, so a pooled connection is never one the
+/// worker is closing.
+const IDLE_FOR: Duration = Duration::from_secs(6);
+const MAX_IDLE_PER_NODE: usize = 2;
+
+/// Keeps a few idle connections per node, so that a sync round or a report poll reuses the TLS
+/// session instead of handshaking for every call.
 pub(super) struct ClusterClient {
     authorization: HeaderValue,
     connector: Option<TlsConnector>,
+    idle: std::sync::Mutex<HashMap<String, Vec<(Instant, Sender)>>>,
 }
 
 impl ClusterClient {
@@ -127,7 +138,57 @@ impl ClusterClient {
         Ok(Self {
             authorization,
             connector,
+            idle: std::sync::Mutex::default(),
         })
+    }
+
+    fn idle(&self) -> std::sync::MutexGuard<'_, HashMap<String, Vec<(Instant, Sender)>>> {
+        self.idle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn take_idle(&self, node: &NodeAddress) -> Option<Sender> {
+        let mut idle = self.idle();
+        let pooled = idle.get_mut(&node.url)?;
+        while let Some((since, sender)) = pooled.pop() {
+            if since.elapsed() < IDLE_FOR && sender.is_ready() {
+                return Some(sender);
+            }
+        }
+        None
+    }
+
+    fn keep_idle(&self, node: &NodeAddress, sender: Sender) {
+        let mut idle = self.idle();
+        let pooled = idle.entry(node.url.clone()).or_default();
+        pooled.retain(|(since, sender)| since.elapsed() < IDLE_FOR && !sender.is_closed());
+        if pooled.len() < MAX_IDLE_PER_NODE {
+            pooled.push((Instant::now(), sender));
+        }
+    }
+
+    async fn open(&self, node: &NodeAddress) -> Result<Sender, ClusterError> {
+        let connect = crate::net::connect_tcp(&node.host, node.port);
+        let stream = tokio::time::timeout(CONNECT_TIMEOUT, connect)
+            .await
+            .map_err(|_| ClusterError::Timeout)?
+            .map_err(ClusterError::Connect)?;
+        let _ = stream.set_nodelay(true);
+        if !node.tls {
+            return handshake(stream).await;
+        }
+        let connector = self
+            .connector
+            .as_ref()
+            .ok_or_else(|| ClusterError::TlsConfig("no TLS client configured".to_string()))?;
+        let server_name = ServerName::try_from(node.host.clone())
+            .map_err(|err| ClusterError::TlsConfig(err.to_string()))?;
+        let tls = connector
+            .connect(server_name, stream)
+            .await
+            .map_err(ClusterError::Connect)?;
+        handshake(tls).await
     }
 
     async fn request(
@@ -162,13 +223,6 @@ impl ClusterClient {
         path: &str,
         (body, gzipped): (Bytes, bool),
     ) -> Result<Bytes, ClusterError> {
-        let connect = crate::net::connect_tcp(&node.host, node.port);
-        let stream = tokio::time::timeout(CONNECT_TIMEOUT, connect)
-            .await
-            .map_err(|_| ClusterError::Timeout)?
-            .map_err(ClusterError::Connect)?;
-        let _ = stream.set_nodelay(true);
-
         let host = HeaderValue::from_str(&node.host)
             .map_err(|err| ClusterError::Protocol(err.to_string()))?;
         let mut req = Request::builder()
@@ -184,21 +238,35 @@ impl ClusterClient {
             .body(Full::new(body))
             .map_err(|err| ClusterError::Protocol(err.to_string()))?;
 
-        if !node.tls {
-            return round_trip(stream, req).await;
+        let protocol = |err: hyper::Error| ClusterError::Protocol(err.to_string());
+        let (mut sender, response) = match self.take_idle(node) {
+            Some(mut sender) => match sender.try_send_request(req).await {
+                Ok(response) => (sender, response),
+                // The worker closed it before taking the request, so it is safe to send again.
+                Err(mut failed) => match failed.take_message() {
+                    Some(req) => {
+                        let mut sender = self.open(node).await?;
+                        let response = sender.send_request(req).await.map_err(protocol)?;
+                        (sender, response)
+                    }
+                    None => return Err(protocol(failed.into_error())),
+                },
+            },
+            None => {
+                let mut sender = self.open(node).await?;
+                let response = sender.send_request(req).await.map_err(protocol)?;
+                (sender, response)
+            }
+        };
+        let reusable = !response
+            .headers()
+            .get(CONNECTION)
+            .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"close"));
+        let body = read_reply(response).await?;
+        if reusable && sender.ready().await.is_ok() {
+            self.keep_idle(node, sender);
         }
-
-        let connector = self
-            .connector
-            .as_ref()
-            .ok_or_else(|| ClusterError::TlsConfig("no TLS client configured".to_string()))?;
-        let server_name = ServerName::try_from(node.host.clone())
-            .map_err(|err| ClusterError::TlsConfig(err.to_string()))?;
-        let tls = connector
-            .connect(server_name, stream)
-            .await
-            .map_err(ClusterError::Connect)?;
-        round_trip(tls, req).await
+        Ok(body)
     }
 
     async fn json<T: DeserializeOwned>(
@@ -494,26 +562,27 @@ impl ClusterClient {
     }
 }
 
-async fn round_trip<I>(io: I, req: Request<Full<Bytes>>) -> Result<Bytes, ClusterError>
+async fn handshake<I>(io: I) -> Result<Sender, ClusterError>
 where
     I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(io))
+    let (sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(io))
         .await
         .map_err(|err| ClusterError::Protocol(err.to_string()))?;
-    let driver = tokio::spawn(connection);
+    // Ends once every sender for it is dropped.
+    tokio::spawn(connection);
+    Ok(sender)
+}
 
-    let response = sender
-        .send_request(req)
-        .await
-        .map_err(|err| ClusterError::Protocol(err.to_string()))?;
+async fn read_reply(
+    response: http::Response<hyper::body::Incoming>,
+) -> Result<Bytes, ClusterError> {
     let status = response.status();
     let body = Limited::new(response.into_body(), MAX_REPLY_BYTES)
         .collect()
         .await
         .map_err(|err| ClusterError::Protocol(err.to_string()))?
         .to_bytes();
-    driver.abort();
 
     if status.is_success() {
         return Ok(body);
@@ -534,6 +603,70 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A plain local server that answers `{}` and counts the connections it accepted.
+    async fn counting_server(keep_alive: bool) -> (NodeAddress, Arc<AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&accepted);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                counter.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(
+                    hyper::server::conn::http1::Builder::new()
+                        .keep_alive(keep_alive)
+                        .serve_connection(
+                            TokioIo::new(stream),
+                            hyper::service::service_fn(|_| async {
+                                Ok::<_, std::convert::Infallible>(http::Response::new(Full::new(
+                                    Bytes::from_static(b"{}"),
+                                )))
+                            }),
+                        ),
+                );
+            }
+        });
+        let node = NodeAddress::parse(&format!("http://127.0.0.1:{port}")).expect("node");
+        (node, accepted)
+    }
+
+    fn plain_client() -> ClusterClient {
+        ClusterClient {
+            authorization: HeaderValue::from_static("Bearer test"),
+            connector: None,
+            idle: std::sync::Mutex::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn calls_to_one_node_reuse_an_idle_connection() {
+        let (node, accepted) = counting_server(true).await;
+        let client = plain_client();
+        for _ in 0..3 {
+            client
+                .request(&node, Method::GET, "state", Bytes::new(), QUERY_TIMEOUT)
+                .await
+                .expect("call");
+        }
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_node_that_closes_each_connection_still_answers_every_call() {
+        let (node, accepted) = counting_server(false).await;
+        let client = plain_client();
+        for _ in 0..3 {
+            client
+                .request(&node, Method::GET, "state", Bytes::new(), QUERY_TIMEOUT)
+                .await
+                .expect("call");
+        }
+        assert_eq!(accepted.load(Ordering::SeqCst), 3);
+    }
 
     #[test]
     fn https_nodes_get_their_host_and_port() {

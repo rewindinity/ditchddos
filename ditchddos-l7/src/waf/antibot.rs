@@ -1,5 +1,5 @@
 use super::WafConfigError;
-use super::{WafDecision, WafRequest, WafRule, WafVerdict};
+use super::{RuleId, WafDecision, WafRequest, WafRule, WafVerdict};
 use crate::agents::{
     AI_CRAWLER, AgentMatch, AgentSnapshot, MALICIOUS, OTHER_BOT, SEARCH_CRAWLER, SEO, TOOL,
 };
@@ -8,7 +8,6 @@ use crate::tls::Ja4Fingerprint;
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder};
 use http::header::USER_AGENT;
 use regex::bytes::{Regex, RegexBuilder};
-use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
@@ -53,7 +52,7 @@ enum AgentMatcher {
 }
 
 struct CustomAgentRule {
-    rule_id: String,
+    rule_id: RuleId,
     matcher: AgentMatcher,
     verdict: WafVerdict,
 }
@@ -101,7 +100,7 @@ impl CustomAgents {
 pub(super) struct AntiBotPolicy {
     custom: CustomAgents,
     /// Categories without a field of their own, by name, with their rule id.
-    agent_rules: Vec<(String, WafVerdict, String)>,
+    agent_rules: Vec<(String, WafVerdict, RuleId)>,
     unverified_crawler: WafVerdict,
     crawlers: WafVerdict,
     scanners: WafVerdict,
@@ -147,7 +146,7 @@ impl AntiBotPolicy {
                 },
             };
             custom.push(CustomAgentRule {
-                rule_id: format!("ua:{}", rule.id),
+                rule_id: format!("ua:{}", rule.id).into(),
                 matcher,
                 verdict: verdict(rule.action),
             });
@@ -161,7 +160,7 @@ impl AntiBotPolicy {
                     (
                         category.clone(),
                         verdict(*rule),
-                        format!("agents:{category}"),
+                        format!("agents:{category}").into(),
                     )
                 })
                 .collect(),
@@ -187,7 +186,7 @@ impl AntiBotPolicy {
         &'p self,
         sets: &'p AgentSnapshot,
         found: AgentMatch,
-    ) -> impl Iterator<Item = (WafVerdict, Cow<'static, str>)> + 'p {
+    ) -> impl Iterator<Item = (WafVerdict, RuleId)> + 'p {
         let fixed = [
             (SEARCH_CRAWLER, self.crawlers, "bot:crawler"),
             (MALICIOUS, self.scanners, "bot:scanner"),
@@ -197,12 +196,12 @@ impl AntiBotPolicy {
         ]
         .into_iter()
         .filter(move |(bit, _, _)| found.has(*bit))
-        .map(|(_, verdict, id)| (verdict, Cow::Borrowed(id)));
+        .map(|(_, verdict, id)| (verdict, RuleId::Static(id)));
         let named = self
             .agent_rules
             .iter()
             .filter(move |(category, _, _)| sets.has(found, category))
-            .map(|(_, verdict, id)| (*verdict, Cow::Owned(id.clone())));
+            .map(|(_, verdict, id)| (*verdict, id.clone()));
         fixed.chain(named)
     }
 

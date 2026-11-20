@@ -42,7 +42,7 @@ pub use policy::{DomainPolicy, WafConfigError};
 pub use rate_limit::RateLimitFilter;
 pub(crate) use rate_limit::rate_bucket;
 pub use under_attack::{UNDER_ATTACK_API_RULE_ID, UNDER_ATTACK_NEW_RULE_ID, UNDER_ATTACK_RULE_ID};
-pub use verdict::{BanPreset, WafDecision, WafVerdict};
+pub use verdict::{BanPreset, RuleId, WafDecision, WafVerdict};
 
 use policy::{CompiledConfig, PolicyCache};
 
@@ -67,6 +67,11 @@ pub trait BanSink: Send + Sync + 'static {
 /// path, so implementations must not block.
 pub trait BanLookup: Send + Sync + 'static {
     fn live_ban(&self, ip: IpAddr) -> Option<BanPreset>;
+
+    /// For a client behind a trusted proxy, whose address only an L7 ban can name.
+    fn live_ban_behind_proxy(&self, ip: IpAddr) -> Option<BanPreset> {
+        self.live_ban(ip)
+    }
 
     /// An attached XDP program already drops banned addresses that connect directly.
     fn enforced_at_l3(&self) -> bool;
@@ -392,7 +397,13 @@ impl WafEngine {
         let preset = self
             .ban_lookup
             .as_ref()
-            .and_then(|lookup| lookup.live_ban(client_ip))
+            .and_then(|lookup| {
+                if client.proxy.is_some() {
+                    lookup.live_ban_behind_proxy(client_ip)
+                } else {
+                    lookup.live_ban(client_ip)
+                }
+            })
             .filter(|preset| preset.drops_under(&config.xdp))
             .or_else(|| {
                 self.manual_bans
@@ -572,31 +583,19 @@ impl WafEngine {
         let (prefix, body) = body::buffer_prefix(body, wanted, read_timeout).await;
         let req = Request::from_parts(parts, body);
 
-        // Each filter sees no more of the body than its own limit, as the larger buffer is
-        // another filter's choice.
-        let fields = |limit: usize| -> Vec<&[u8]> {
-            let prefix = &prefix[..prefix.len().min(limit)];
-            match &form {
-                FormKind::UrlEncoded => lfi::query_fields(prefix).collect(),
-                FormKind::Multipart(boundary) => lfi::multipart_fields(prefix, boundary).collect(),
-            }
+        let Some(index) = ctx.domain_index() else {
+            return Ok(req);
         };
-        let found = lfi
-            .and_then(|lfi| {
-                let targets = &lfi.targets;
-                fields(lfi.body_bytes)
-                    .into_iter()
-                    .find_map(|value| lfi::scan(value, lfi::Placement::Value, targets))
-                    .map(|rule| (rule.rule_id(), lfi.verdict))
-            })
-            .or_else(|| {
-                injections.into_iter().find_map(|injection| {
-                    fields(injection.body_bytes)
-                        .into_iter()
-                        .find_map(|value| inject::scan(value, injection.kind))
-                        .map(|rule_id| (rule_id, injection.verdict))
-                })
-            });
+        // A large body is scanned off the async workers, which every other request needs.
+        let found = if prefix.len() > INLINE_SCAN_BYTES {
+            let (compiled, prefix) = (Arc::clone(&compiled), prefix.clone());
+            tokio::task::spawn_blocking(move || scan_form(&compiled, index, &prefix, &form))
+                .await
+                .ok()
+                .flatten()
+        } else {
+            scan_form(&compiled, index, &prefix, &form)
+        };
         let Some((rule_id, verdict)) = found else {
             return Ok(req);
         };
@@ -613,6 +612,54 @@ impl WafEngine {
             None => Ok(req),
         }
     }
+}
+
+const INLINE_SCAN_BYTES: usize = 64 * 1024;
+
+/// Each filter sees no more of the body than its own limit, as the larger buffer is another
+/// filter's choice. Filters usually share a limit, so the body is split once per distinct one.
+fn scan_form(
+    compiled: &CompiledConfig,
+    index: usize,
+    prefix: &[u8],
+    form: &FormKind,
+) -> Option<(&'static str, WafVerdict)> {
+    let policy = compiled.domain(index)?;
+    let lfi = policy.path.lfi().filter(|lfi| lfi.body_bytes > 0);
+    let mut split: Vec<(usize, Vec<&[u8]>)> = Vec::new();
+    let mut fields = |limit: usize| -> Vec<&[u8]> {
+        let limit = prefix.len().min(limit);
+        if let Some((_, fields)) = split.iter().find(|(seen, _)| *seen == limit) {
+            return fields.clone();
+        }
+        let prefix = &prefix[..limit];
+        let fields: Vec<&[u8]> = match form {
+            FormKind::UrlEncoded => lfi::query_fields(prefix).collect(),
+            FormKind::Multipart(boundary) => lfi::multipart_fields(prefix, boundary).collect(),
+        };
+        split.push((limit, fields.clone()));
+        fields
+    };
+    lfi.and_then(|lfi| {
+        let targets = &lfi.targets;
+        fields(lfi.body_bytes)
+            .into_iter()
+            .find_map(|value| lfi::scan(value, lfi::Placement::Value, targets))
+            .map(|rule| (rule.rule_id(), lfi.verdict))
+    })
+    .or_else(|| {
+        policy
+            .path
+            .injections()
+            .iter()
+            .filter(|injection| injection.body_bytes > 0)
+            .find_map(|injection| {
+                fields(injection.body_bytes)
+                    .into_iter()
+                    .find_map(|value| inject::scan(value, injection.kind))
+                    .map(|rule_id| (rule_id, injection.verdict))
+            })
+    })
 }
 
 enum FormKind {

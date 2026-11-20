@@ -34,7 +34,7 @@ pub struct IpSetInfo {
 #[derive(Debug)]
 pub(super) struct LoadedSet {
     pub(super) info: IpSetInfo,
-    pub(super) networks: Vec<IpNetwork>,
+    pub(super) networks: std::sync::Arc<[IpNetwork]>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
@@ -93,7 +93,7 @@ impl IpSetSnapshot {
         let mut entries: Vec<(IpNetwork, usize)> = Vec::with_capacity(total);
         let mut sets = Vec::with_capacity(loaded.len());
         for (index, set) in loaded.into_iter().enumerate() {
-            entries.extend(set.networks.into_iter().map(|network| (network, index)));
+            entries.extend(set.networks.iter().map(|network| (*network, index)));
             sets.push(set.info);
         }
         entries.sort_unstable();
@@ -339,7 +339,8 @@ mod tests {
             networks: entries
                 .iter()
                 .map(|entry| parse_cidr_entry(entry).expect("valid test entry"))
-                .collect(),
+                .collect::<Vec<_>>()
+                .into(),
         }
     }
 
@@ -751,7 +752,7 @@ mod tests {
                         invalid_lines: 0,
                         in_l7: true,
                     },
-                    networks: networks.clone(),
+                    networks: networks.clone().into(),
                 })
                 .collect(),
         );

@@ -25,12 +25,10 @@ impl ProtectedNetworks {
         }
 
         if let Some(maps) = maps {
-            match maps.cidr_entries() {
-                Ok(entries) => {
-                    for (network, rule) in entries {
-                        if rule.exempts() && !rule.is_managed() {
-                            protected.add(Some(network), "address space whitelisted at L3");
-                        }
+            match maps.l3_whitelist() {
+                Ok(networks) => {
+                    for network in networks.iter() {
+                        protected.add(Some(*network), "address space whitelisted at L3");
                     }
                 }
                 Err(err) => tracing::warn!(%err, "Failed to read the L3 whitelist for a ban check"),

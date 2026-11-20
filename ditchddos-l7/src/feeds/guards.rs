@@ -89,9 +89,34 @@ impl ListParser {
         }
     }
 
+    /// Stored as the runs of its cover that clear the prefix floor, usually one range, rather
+    /// than the up to 254 prefixes of the cover.
     pub fn add_range(&mut self, start: std::net::IpAddr, end: std::net::IpAddr) {
+        let floor = if start.is_ipv4() {
+            self.min_v4
+        } else {
+            self.min_v6
+        };
+        let mut run: Option<(std::net::IpAddr, std::net::IpAddr)> = None;
         for network in range_to_networks(start, end).unwrap_or_default() {
-            self.add(network);
+            if network.netmask() < floor {
+                self.too_broad += 1;
+                if let Some((first, last)) = run.take() {
+                    self.set.add_range(first, last);
+                }
+                continue;
+            }
+            let last = match network {
+                IpNetwork::V4(network) => std::net::IpAddr::V4(network.broadcast_address()),
+                IpNetwork::V6(network) => std::net::IpAddr::V6(network.last_address()),
+            };
+            run = Some((
+                run.map_or(network.network_address(), |(first, _)| first),
+                last,
+            ));
+        }
+        if let Some((first, last)) = run {
+            self.set.add_range(first, last);
         }
     }
 
@@ -257,6 +282,19 @@ pub fn normalize_ip_upload(bytes: &[u8], json: bool) -> NormalizedList {
 mod tests {
     use super::*;
     use crate::config::{FeedCategory, FeedSourceConfig};
+
+    #[test]
+    fn a_range_line_is_stored_as_ranges_not_as_its_cover() {
+        let mut parser = ListParser::with_format(FeedFormat::Plain, 8, 16);
+        parser.entry("2a00:1::1-2a00:1:ffff:ffff:ffff:ffff:ffff:fffe");
+        parser.entry("10.0.0.0-12.255.255.255");
+        assert_eq!(parser.too_broad, 1, "10.0.0.0/7 is under the /8 floor");
+        assert_eq!(parser.set.v6_ranges().len(), 1);
+        assert_eq!(parser.set.v4_ranges().len(), 1, "only 12.0.0.0/8 is kept");
+        let guarded = apply(parser, None);
+        assert_eq!(guarded.prefixes_v6, 190);
+        assert_eq!(guarded.prefixes_v4, 1);
+    }
 
     #[test]
     fn uploads_in_any_format_become_cidr_lines() {

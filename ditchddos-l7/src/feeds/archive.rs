@@ -56,6 +56,14 @@ pub(crate) fn field_text(field: &[u8]) -> &str {
 
 /// Regular files only; anything else in the archive is skipped.
 pub fn tar_entries(archive: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
+    Ok(tar_entry_ranges(archive)?
+        .into_iter()
+        .map(|(name, range)| (name, archive[range].to_vec()))
+        .collect())
+}
+
+/// As [`tar_entries`], but each file is where it lies in `archive`, so nothing is copied.
+pub fn tar_entry_ranges(archive: &[u8]) -> Result<Vec<(String, std::ops::Range<usize>)>, String> {
     let mut entries = Vec::new();
     let mut offset = 0;
     while offset + BLOCK <= archive.len() {
@@ -78,10 +86,7 @@ pub fn tar_entries(archive: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
             .filter(|end| *end <= archive.len())
             .ok_or_else(|| "the archive is cut short".to_string())?;
         if matches!(header[156], b'0' | 0) {
-            entries.push((
-                name.trim_start_matches("./").to_owned(),
-                archive[start..end].to_vec(),
-            ));
+            entries.push((name.trim_start_matches("./").to_owned(), start..end));
         }
         offset = start + size.next_multiple_of(BLOCK);
     }

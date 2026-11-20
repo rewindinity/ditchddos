@@ -115,7 +115,18 @@ struct Inner {
     files: SyncedFiles,
     statuses: Mutex<HashMap<String, NodeStatus>>,
     wake: Notify,
+    /// Rebuilt when the cluster section changes, and now and then for certificate files replaced
+    /// under the same path.
+    client: Mutex<
+        Option<(
+            crate::config::ClusterConfig,
+            std::time::Instant,
+            Arc<ClusterClient>,
+        )>,
+    >,
 }
+
+const CLIENT_REFRESH: Duration = Duration::from_secs(600);
 
 /// The panel's side of the cluster. Runs wherever the panel does, and treats what is on this node
 /// as the truth: each round compares every worker against it and sends only the difference, so a
@@ -140,8 +151,39 @@ impl ClusterManager {
                 layout,
                 statuses: Mutex::default(),
                 wake: Notify::new(),
+                client: Mutex::default(),
             }),
         }
+    }
+
+    async fn client(&self, config: &Arc<DitchConfig>) -> Result<Arc<ClusterClient>, ClusterError> {
+        let cached = || {
+            self.inner
+                .client
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        if let Some((cluster, built, client)) = cached().as_ref()
+            && *cluster == config.cluster
+            && built.elapsed() < CLIENT_REFRESH
+        {
+            return Ok(Arc::clone(client));
+        }
+        let (owned, base_dir) = (
+            Arc::clone(config),
+            self.inner.layout.base_dir().to_path_buf(),
+        );
+        let client = tokio::task::spawn_blocking(move || {
+            ClusterClient::from_config(&owned, &base_dir).map(Arc::new)
+        })
+        .await
+        .map_err(|err| ClusterError::Protocol(err.to_string()))??;
+        *cached() = Some((
+            config.cluster.clone(),
+            std::time::Instant::now(),
+            Arc::clone(&client),
+        ));
+        Ok(client)
     }
 
     /// For changes the configuration pointer does not show, such as an uploaded `.cidr` file.
@@ -200,7 +242,7 @@ impl ClusterManager {
         }
 
         let attempted = async {
-            let client = ClusterClient::from_config(&config, self.inner.layout.base_dir())?;
+            let client = self.client(&config).await?;
             Ok::<_, ClusterError>((client, self.round_target(&config).await?))
         }
         .await;
@@ -414,8 +456,7 @@ impl ClusterManager {
         if config.cluster.worker_nodes.is_empty() {
             return Vec::new();
         }
-        let client =
-            ClusterClient::from_config(&config, self.inner.layout.base_dir()).map(Arc::new);
+        let client = self.client(&config).await;
 
         let calls = config.cluster.worker_nodes.iter().map(|url| {
             let (client, operation) = (&client, &operation);
@@ -572,8 +613,7 @@ impl ClusterManager {
         }
         let result = async {
             let body = serde_json::to_vec(&limits).map_err(|err| err.to_string())?;
-            let client = ClusterClient::from_config(&config, self.inner.layout.base_dir())
-                .map_err(|err| err.to_string())?;
+            let client = self.client(&config).await.map_err(|err| err.to_string())?;
             let node = NodeAddress::parse(url).map_err(|err| err.to_string())?;
             client
                 .put_node_limits(&node, body.into())
@@ -671,8 +711,7 @@ impl ClusterManager {
             return None;
         }
         let result = async {
-            let client = ClusterClient::from_config(&config, self.inner.layout.base_dir())
-                .map_err(|err| err.to_string())?;
+            let client = self.client(&config).await.map_err(|err| err.to_string())?;
             let node = NodeAddress::parse(url).map_err(|err| err.to_string())?;
             client
                 .feed_history(&node, name)

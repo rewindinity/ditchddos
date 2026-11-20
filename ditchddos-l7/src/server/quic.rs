@@ -1,4 +1,5 @@
-use crate::config::{DitchConfig, QuicLimits};
+use super::h3_limit::{LimitedConnection, LimitedRecv};
+use crate::config::{ConfigEngine, DitchConfig, QuicLimits};
 use crate::metrics::{Protocol, metrics};
 use crate::server::connection::MAX_SEND_PIECE;
 use crate::server::handler::{BodyError, ReqBody, dispatch_request};
@@ -36,8 +37,8 @@ fn initial_bidi_streams(config: &DitchConfig) -> u32 {
         .fold(config.listeners.quic.max_concurrent_bidi_streams, u32::min)
 }
 
-fn bidi_streams_for(config: &DitchConfig, sni: Option<&str>) -> u32 {
-    sni.and_then(|sni| config.find_domain(sni))
+fn bidi_streams_for(engine: &ConfigEngine, config: &Arc<DitchConfig>, sni: Option<&str>) -> u32 {
+    sni.and_then(|sni| engine.find_domain(config, sni))
         .and_then(|domain| domain.limits.max_concurrent_streams)
         .unwrap_or(config.listeners.quic.max_concurrent_bidi_streams)
 }
@@ -76,7 +77,7 @@ pub(crate) fn server_config(
 pub(crate) async fn run_h3_udp_listener(
     endpoint: quinn::Endpoint,
     base_config: quinn::ServerConfig,
-    shared: Listening,
+    shared: Arc<Listening>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let local_fallback = endpoint.local_addr().ok();
@@ -147,7 +148,7 @@ async fn serve_quic_connection(
     handshake: HandshakeGuard,
     peer_addr: std::net::SocketAddr,
     local_addr: std::net::SocketAddr,
-    shared: Listening,
+    shared: Arc<Listening>,
     conn_shutdown: &mut watch::Receiver<bool>,
 ) {
     let quic_conn = match tokio::time::timeout(shared.handshake_timeout, incoming).await {
@@ -191,7 +192,8 @@ async fn serve_quic_connection(
         None => (None, Some(NegotiatedAlpn::Http3), None),
     };
 
-    let streams = bidi_streams_for(&config, sni.as_deref());
+    let head_limit = config.listeners.http2.max_header_list_size;
+    let streams = bidi_streams_for(&shared.config_engine, &config, sni.as_deref());
     if streams > initial_bidi_streams(&config) {
         quic_conn.set_max_concurrent_bi_streams(VarInt::from_u32(streams));
     }
@@ -201,14 +203,20 @@ async fn serve_quic_connection(
         peer_addr, local_addr, sni, alpn, ja4,
     ));
 
-    let mut h3_conn: h3::server::Connection<h3_quinn::Connection, Bytes> =
-        match h3::server::Connection::new(h3_quinn::Connection::new(quic_conn)).await {
-            Ok(conn) => conn,
-            Err(err) => {
-                debug!(%peer_addr, error = ?err, "Failed to initialize HTTP/3 connection");
-                return;
-            }
-        };
+    // The same head limit as HTTP/2: decoded by h3 itself, and on the encoded frame, with room
+    // for QPACK's overhead, before h3 buffers it.
+    let limited = LimitedConnection::new(quic_conn, u64::from(head_limit) * 2);
+    let mut h3_conn: h3::server::Connection<LimitedConnection, Bytes> = match h3::server::builder()
+        .max_field_section_size(u64::from(head_limit))
+        .build(limited)
+        .await
+    {
+        Ok(conn) => conn,
+        Err(err) => {
+            debug!(%peer_addr, error = ?err, "Failed to initialize HTTP/3 connection");
+            return;
+        }
+    };
 
     loop {
         tokio::select! {
@@ -241,11 +249,26 @@ async fn serve_quic_connection(
 }
 
 async fn handle_h3_request(
-    resolver: h3::server::RequestResolver<h3_quinn::Connection, Bytes>,
+    resolver: h3::server::RequestResolver<LimitedConnection, Bytes>,
     conn_meta: Arc<ConnectionMetadata>,
-    shared: Listening,
+    shared: Arc<Listening>,
 ) -> Result<(), h3::error::StreamError> {
-    let (req_head, stream) = resolver.resolve_request().await?;
+    let header_timeout = Duration::from_secs(
+        shared
+            .config_engine
+            .load()
+            .listeners
+            .http1
+            .header_read_timeout_secs
+            .max(1),
+    );
+    // Dropping the resolver resets the stream.
+    let Ok(resolved) = tokio::time::timeout(header_timeout, resolver.resolve_request()).await
+    else {
+        trace!("Dropping an HTTP/3 stream whose request head did not arrive in time");
+        return Ok(());
+    };
+    let (req_head, stream) = resolved?;
     let (mut send_stream, recv_stream) = stream.split();
 
     let (mut parts, ()) = req_head.into_parts();
@@ -364,12 +387,12 @@ enum H3RecvPhase {
 }
 
 struct H3RecvBody {
-    recv: RequestStream<h3_quinn::RecvStream, Bytes>,
+    recv: RequestStream<LimitedRecv, Bytes>,
     phase: H3RecvPhase,
 }
 
 impl H3RecvBody {
-    const fn new(recv: RequestStream<h3_quinn::RecvStream, Bytes>) -> Self {
+    const fn new(recv: RequestStream<LimitedRecv, Bytes>) -> Self {
         Self {
             recv,
             phase: H3RecvPhase::Data,

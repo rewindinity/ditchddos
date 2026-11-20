@@ -6,7 +6,9 @@ use crate::ipset::IpSetManager;
 use crate::metrics::DomainMetrics;
 use crate::notify::{AttackDetector, Observation};
 use crate::optimization::{ResponseCache, execute_optimized_request};
-use crate::proxy::body_limit::{ContentLengthVerdict, inspect_content_length};
+use crate::proxy::body_limit::{
+    CheckedContentLength, ContentLengthVerdict, inspect_content_length,
+};
 use crate::proxy::{ReverseProxy, is_ws_upgrade_request, strip_host_port};
 use crate::server::connection::SendLimits;
 use crate::server::metadata::{ConnectionMetadata, RequestContext, TransportSecurity};
@@ -271,32 +273,30 @@ impl RequestHandler for DefaultL7Handler {
             let observation = self.detector.begin(&req, &ctx);
 
             // A banned client is answered before anything is built for a request that will run.
-            let (response, decision, source, edge, probe) = if let Some((response, ban)) =
-                self.waf.enforce_ban(&req, &ctx)
-            {
-                self.waf.note_violation(&ctx);
-                let edge = self.edge.begin_refused(&req, &ctx);
-                let probe = self.refused_probe(&req, &ctx, observation.as_ref());
-                (response, Some(ban), Source::Error, edge, probe)
-            } else {
-                let logging = Logging::of(observation.as_ref());
-                let mut probe = match logging {
-                    Logging::Every => self.telemetry.begin(&req, &ctx),
-                    Logging::Passed | Logging::PassedAndThis => self.telemetry.begin_counting(&ctx),
+            let (response, decision, source, edge, probe) =
+                if let Some((response, ban)) = self.waf.enforce_ban(&req, &ctx) {
+                    self.waf.note_violation(&ctx);
+                    let edge = self.edge.begin_refused(&req, &ctx);
+                    let probe = self.refused_probe(&req, &ctx, observation.as_ref());
+                    (response, Some(ban), Source::Error, edge, probe)
+                } else {
+                    let logging = Logging::of(observation.as_ref());
+                    let mut probe = match logging {
+                        Logging::Every => self.telemetry.begin(&req, &ctx),
+                        Logging::Skipped | Logging::Sampled => self.telemetry.begin_counting(&ctx),
+                    };
+                    let req = match &probe {
+                        Some(probe) => probe.meter_request(req),
+                        None => req,
+                    };
+                    let edge = self.edge.begin(&req, &ctx);
+                    let detail = Detail {
+                        probe: probe.as_mut().filter(|_| logging != Logging::Skipped),
+                    };
+                    let (response, decision, source) =
+                        self.route(req, ctx, edge.as_ref(), detail).await;
+                    (response, decision, source, edge, probe)
                 };
-                let req = match &probe {
-                    Some(probe) => probe.meter_request(req),
-                    None => req,
-                };
-                let edge = self.edge.begin(&req, &ctx);
-                let detail = Detail {
-                    probe: probe.as_mut(),
-                    stopped: logging != Logging::Passed,
-                };
-                let (response, decision, source) =
-                    self.route(req, ctx, edge.as_ref(), detail).await;
-                (response, decision, source, edge, probe)
-            };
 
             let response = self.error_pages.apply(response, &page_request);
             let response = match &edge {
@@ -368,10 +368,10 @@ fn record_request(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Logging {
     Every,
-    /// A domain under attack: requests that are stopped are logged one in a stride, so a flood
-    /// costs no allocation for each request it loses.
-    Passed,
-    PassedAndThis,
+    /// A domain under attack logs one request in a stride, passed or stopped, so a flood costs
+    /// no allocation for each request it sends; the rows still show what the flood looked like.
+    Skipped,
+    Sampled,
 }
 
 impl Logging {
@@ -379,9 +379,9 @@ impl Logging {
         match observation {
             Some(observation) if observation.is_hot() => {
                 if observation.is_sampled() {
-                    Self::PassedAndThis
+                    Self::Sampled
                 } else {
-                    Self::Passed
+                    Self::Skipped
                 }
             }
             _ => Self::Every,
@@ -389,17 +389,14 @@ impl Logging {
     }
 }
 
+/// `None` when this request gets no log row.
 struct Detail<'a> {
     probe: Option<&'a mut RequestProbe>,
-    /// Whether to describe this request if it is stopped.
-    stopped: bool,
 }
 
 impl Detail<'_> {
-    fn describe(&mut self, req: &Request<ReqBody>, ctx: &RequestContext, stopped: bool) {
-        if let Some(probe) = &mut self.probe
-            && (!stopped || self.stopped)
-        {
+    fn describe(&mut self, req: &Request<ReqBody>, ctx: &RequestContext) {
+        if let Some(probe) = &mut self.probe {
             probe.describe(req, ctx);
         }
     }
@@ -412,7 +409,7 @@ impl DefaultL7Handler {
         ctx: &RequestContext,
         observation: Option<&Observation>,
     ) -> Option<RequestProbe> {
-        if Logging::of(observation) == Logging::Passed {
+        if Logging::of(observation) == Logging::Skipped {
             self.telemetry.begin_counting(ctx)
         } else {
             self.telemetry.begin(req, ctx)
@@ -432,14 +429,14 @@ impl DefaultL7Handler {
             .respond_to_monitor(&req, &ctx, &self.proxy)
             .await
         {
-            detail.describe(&req, &ctx, false);
+            detail.describe(&req, &ctx);
             let monitor = WafDecision::new(UPTIME_RULE_ID, WafVerdict::Bypass);
             return (response, Some(monitor), Source::Untouched);
         }
 
         // Ahead of the cache as well as the backend, so a cached page cannot outrun a rule.
         let enforcement = self.waf.enforce(&req, &ctx);
-        detail.describe(&req, &ctx, enforcement.response.is_some());
+        detail.describe(&req, &ctx);
         if let Some(response) = enforcement.response {
             let challenged = enforcement
                 .decision
@@ -537,7 +534,7 @@ pub(crate) async fn dispatch_request(
 }
 
 async fn dispatch(
-    req: Request<ReqBody>,
+    mut req: Request<ReqBody>,
     connection: Arc<ConnectionMetadata>,
     shared: &crate::server::tcp::Listening,
     limits: &mut SendLimits,
@@ -562,10 +559,12 @@ async fn dispatch(
         return acme_response;
     }
 
-    let config = under_attack.derive(&config_engine.snapshot());
+    let base = config_engine.snapshot();
+    let config = under_attack.derive(&base);
     let runtime = shared.runtimes.for_config(&config);
     let domain_index = runtime.domain_index(&host);
-    let client = resolver.resolve(&connection, req.headers(), &config);
+    // Under Attack never changes the listeners, and the resolver caches by the base snapshot.
+    let client = resolver.resolve(&connection, req.headers(), &base);
 
     if let Some(idx) = domain_index {
         let ctx =
@@ -595,7 +594,9 @@ async fn dispatch(
             req.body(),
             domain_cfg.limits.max_request_body_size,
         ) {
-            ContentLengthVerdict::Valid(_) => {}
+            ContentLengthVerdict::Valid(len) => {
+                req.extensions_mut().insert(CheckedContentLength(len));
+            }
             ContentLengthVerdict::TooLarge { .. } => {
                 let mut rejected = crate::proxy::early_rejection_response(
                     StatusCode::PAYLOAD_TOO_LARGE,

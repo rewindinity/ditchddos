@@ -17,6 +17,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use http::header::{HeaderMap, HeaderValue};
 use http::{Request, Response};
+use ring::aead::NONCE_LEN;
 use ring::rand::{SecureRandom, SystemRandom};
 use session::{Answer, Session};
 use sha2::{Digest, Sha256};
@@ -49,13 +50,20 @@ struct View {
 struct Entropy {
     bytes: [u8; ENTROPY_BYTES],
     position: usize,
+    /// Kept apart from `bytes`, which may wrap, so that the token's nonce is never drawn twice.
+    nonce: [u8; NONCE_LEN],
 }
 
 impl Entropy {
     fn new() -> Option<Self> {
-        let mut bytes = [0; ENTROPY_BYTES];
-        SystemRandom::new().fill(&mut bytes).ok()?;
-        Some(Self { bytes, position: 0 })
+        let mut read = [0; ENTROPY_BYTES + NONCE_LEN];
+        SystemRandom::new().fill(&mut read).ok()?;
+        let (bytes, nonce) = read.split_at(ENTROPY_BYTES);
+        Some(Self {
+            bytes: bytes.try_into().ok()?,
+            position: 0,
+            nonce: nonce.try_into().ok()?,
+        })
     }
 
     fn byte(&mut self) -> u8 {
@@ -167,6 +175,7 @@ pub(super) fn challenge_page(
 
     let issued_at_ms = unix_now_ms();
     let token = key.seal(
+        rng.nonce,
         &binding,
         &Session {
             answer: puzzle.answer,

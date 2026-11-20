@@ -1,6 +1,7 @@
 pub mod agents;
 pub mod cache;
 mod db_watch;
+mod domain_index;
 pub mod edge;
 pub mod expr;
 pub mod feeds;
@@ -27,6 +28,7 @@ use tracing::{debug, info, warn};
 pub use agents::*;
 pub use cache::*;
 pub use db_watch::spawn_database_watch;
+pub use domain_index::DomainIndex;
 pub use edge::*;
 pub use expr::*;
 pub use feeds::*;
@@ -86,6 +88,9 @@ pub enum ConfigError {
     #[error("PostgreSQL configuration synchronization failed: {0}")]
     Postgres(#[from] PostgresConfigError),
 
+    #[error("the configuration file task failed: {0}")]
+    FileTask(String),
+
     #[error("the system random number generator failed while generating `server_secret_key`")]
     GenerateSecret,
 
@@ -114,8 +119,9 @@ pub(crate) fn generate_server_secret() -> Result<String, ConfigError> {
 /// Lock-free configuration engine backed by [`ArcSwap`] and atomic file replacement.
 #[derive(Debug, Clone)]
 pub struct ConfigEngine {
-    config_path: PathBuf,
+    config_path: Arc<Path>,
     current: Arc<ArcSwap<DitchConfig>>,
+    domains: Arc<domain_index::DomainIndexCache>,
     changes: watch::Sender<()>,
 }
 
@@ -161,8 +167,9 @@ impl ConfigEngine {
     fn new(config_path: PathBuf, initial_config: DitchConfig) -> Self {
         crate::net::apply(&initial_config);
         Self {
-            config_path,
+            config_path: config_path.into(),
             current: Arc::new(ArcSwap::from_pointee(initial_config)),
+            domains: Arc::default(),
             changes: watch::Sender::new(()),
         }
     }
@@ -193,6 +200,16 @@ impl ConfigEngine {
         self.current.load_full()
     }
 
+    /// [`DitchConfig::find_domain`] through an index built once per snapshot.
+    #[must_use]
+    pub fn find_domain<'a>(
+        &self,
+        config: &'a Arc<DitchConfig>,
+        host: &str,
+    ) -> Option<&'a DomainConfig> {
+        self.domains.find(config, host)
+    }
+
     #[must_use]
     pub fn config_path(&self) -> &Path {
         &self.config_path
@@ -220,13 +237,20 @@ impl ConfigEngine {
             store.save_config(&new_config).await?;
         }
 
-        self.save_local(new_config)
+        let shared = Arc::new(new_config);
+        self.write_off_runtime(&shared).await?;
+        self.publish(Arc::clone(&shared));
+        info!(path = %self.config_path.display(), "Saved and applied the configuration");
+        Ok(shared)
     }
 
     /// Rereads `config.json`, and the node's `ditch_configs` row where one is configured, and keeps
     /// the active configuration unless what was read passes `check`.
+    /// Publishes nothing when what was read equals the active configuration, so that unchanged
+    /// state derived from it is not rebuilt.
     pub async fn reload(&self, check: &ConfigCheck) -> Result<Arc<DitchConfig>, ConfigError> {
-        let disk = Self::read_from_disk(&self.config_path)?;
+        let path = self.config_path.clone();
+        let disk = Arc::new(Self::off_runtime(move || Self::read_from_disk(&path)).await?);
         check(&disk).map_err(|message| ConfigError::Invalid {
             origin: "config.json",
             message,
@@ -245,7 +269,10 @@ impl ConfigEngine {
                             origin: "ditch_configs",
                             message,
                         })?;
-                        Self::atomic_write_to_disk(&self.config_path, &remote)?;
+                        let remote = Arc::new(remote);
+                        if remote != disk {
+                            self.write_off_runtime(&remote).await?;
+                        }
                         remote
                     }
                     None => {
@@ -257,9 +284,25 @@ impl ConfigEngine {
             None => disk,
         };
 
-        let shared = Arc::new(next);
-        self.publish(Arc::clone(&shared));
-        Ok(shared)
+        let current = self.snapshot();
+        if *current == *next {
+            return Ok(current);
+        }
+        self.publish(Arc::clone(&next));
+        Ok(next)
+    }
+
+    async fn off_runtime<T: Send + 'static>(
+        task: impl FnOnce() -> Result<T, ConfigError> + Send + 'static,
+    ) -> Result<T, ConfigError> {
+        tokio::task::spawn_blocking(task)
+            .await
+            .map_err(|err| ConfigError::FileTask(err.to_string()))?
+    }
+
+    async fn write_off_runtime(&self, config: &Arc<DitchConfig>) -> Result<(), ConfigError> {
+        let (path, config) = (self.config_path.clone(), Arc::clone(config));
+        Self::off_runtime(move || Self::atomic_write_to_disk(&path, &config)).await
     }
 
     /// Applies this node's `ditch_configs` row if it differs from the active configuration and
@@ -290,8 +333,8 @@ impl ConfigEngine {
             message,
         })?;
 
-        Self::atomic_write_to_disk(&self.config_path, &remote)?;
         let shared = Arc::new(remote);
+        self.write_off_runtime(&shared).await?;
         self.publish(Arc::clone(&shared));
         info!(node_id = %shared.node_id, "Applied a changed `ditch_configs` row");
         Ok(Some(shared))
@@ -339,8 +382,9 @@ impl ConfigEngine {
         let store = PostgresConfigStore::new(db_url);
         match store.fetch_config(&current_snapshot.node_id).await? {
             Some(remote_cfg) => {
-                Self::atomic_write_to_disk(&self.config_path, &remote_cfg)?;
-                self.publish(Arc::new(remote_cfg));
+                let remote_cfg = Arc::new(remote_cfg);
+                self.write_off_runtime(&remote_cfg).await?;
+                self.publish(remote_cfg);
                 info!(
                     node_id = %current_snapshot.node_id,
                     "Synchronized local config.json and ArcSwap from PostgreSQL `ditch_configs`"
@@ -571,8 +615,22 @@ mod tests {
         assert!(changes.has_changed().expect("sender alive"));
         changes.mark_unchanged();
 
+        let held = engine.snapshot();
+        let reloaded = engine.reload(&|_| Ok(())).await.expect("reload");
+        assert!(Arc::ptr_eq(&held, &reloaded));
+        assert!(
+            !changes.has_changed().expect("sender alive"),
+            "an unchanged file publishes nothing"
+        );
+
+        let edited = DitchConfig {
+            node_id: "edited".to_string(),
+            ..DitchConfig::default()
+        };
+        ConfigEngine::write_file(&cfg_path, &edited).expect("edit");
         engine.reload(&|_| Ok(())).await.expect("reload");
         assert!(changes.has_changed().expect("sender alive"));
+        assert_eq!(engine.load().node_id, "edited");
     }
 
     #[test]

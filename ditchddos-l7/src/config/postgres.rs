@@ -1,6 +1,9 @@
 use crate::config::model::DitchConfig;
 use crate::postgres_tls::{PostgresConnectError, PostgresUrl};
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex};
 use thiserror::Error;
+use tokio_postgres::Client;
 use tracing::{debug, info};
 
 #[derive(Debug, Error)]
@@ -13,6 +16,39 @@ pub enum PostgresConfigError {
 
     #[error("failed to serialize or deserialize DitchConfig JSON in `ditch_configs`: {0}")]
     Json(#[from] serde_json::Error),
+}
+
+const SCHEMA: &str = r#"
+    CREATE TABLE IF NOT EXISTS ditch_configs (
+        node_id VARCHAR(128) PRIMARY KEY,
+        config_json JSONB NOT NULL,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    DO $$ BEGIN
+        IF to_regproc('ditch_config_notify') IS NULL THEN
+            CREATE OR REPLACE FUNCTION ditch_config_notify() RETURNS trigger AS $f$
+            BEGIN
+                PERFORM pg_notify('ditch_config_changed', NEW.node_id);
+                RETURN NEW;
+            END;
+            $f$ LANGUAGE plpgsql;
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'ditch_config_changed'
+                AND tgrelid = 'ditch_configs'::regclass) THEN
+            CREATE TRIGGER ditch_config_changed
+                AFTER INSERT OR UPDATE ON ditch_configs
+                FOR EACH ROW EXECUTE FUNCTION ditch_config_notify();
+        END IF;
+    EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL;
+    END $$;
+"#;
+
+static CLIENTS: LazyLock<Mutex<HashMap<String, Arc<Client>>>> = LazyLock::new(Mutex::default);
+
+fn shared() -> std::sync::MutexGuard<'static, HashMap<String, Arc<Client>>> {
+    CLIENTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// The channel a trigger on `ditch_configs` notifies, with the changed row's `node_id`.
@@ -37,36 +73,22 @@ impl PostgresConfigStore {
         &self.connection_url
     }
 
-    pub(super) async fn connect(&self) -> Result<tokio_postgres::Client, PostgresConfigError> {
+    /// One client per URL serves every poll and save, and the schema is applied once per process,
+    /// since its DDL takes catalog locks.
+    pub(super) async fn connect(&self) -> Result<Arc<Client>, PostgresConfigError> {
+        if let Some(client) = shared()
+            .get(&self.connection_url)
+            .filter(|client| !client.is_closed())
+        {
+            return Ok(Arc::clone(client));
+        }
         let client = PostgresUrl::parse(&self.connection_url)
             .map_err(PostgresConnectError::from)?
             .connect_spawned("config")
             .await?;
-
-        client
-            .batch_execute(
-                r#"
-                CREATE TABLE IF NOT EXISTS ditch_configs (
-                    node_id VARCHAR(128) PRIMARY KEY,
-                    config_json JSONB NOT NULL,
-                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-                );
-                CREATE OR REPLACE FUNCTION ditch_config_notify() RETURNS trigger AS $$
-                BEGIN
-                    PERFORM pg_notify('ditch_config_changed', NEW.node_id);
-                    RETURN NEW;
-                END;
-                $$ LANGUAGE plpgsql;
-                DO $$ BEGIN
-                    CREATE TRIGGER ditch_config_changed
-                        AFTER INSERT OR UPDATE ON ditch_configs
-                        FOR EACH ROW EXECUTE FUNCTION ditch_config_notify();
-                EXCEPTION WHEN duplicate_object THEN NULL;
-                END $$;
-                "#,
-            )
-            .await?;
-
+        client.batch_execute(SCHEMA).await?;
+        let client = Arc::new(client);
+        shared().insert(self.connection_url.clone(), Arc::clone(&client));
         Ok(client)
     }
 

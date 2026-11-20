@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const PREFIX: &str = "ddp_";
@@ -45,12 +45,46 @@ fn split(token: &str) -> Option<(&str, &str)> {
     token.strip_prefix(PREFIX)?.split_once('.')
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(super) struct TokenGrant {
-    pub(super) token: ApiTokenConfig,
+    pub(super) token: Arc<ApiTokenConfig>,
+    networks: Arc<[ip_network::IpNetwork]>,
+}
+
+/// Each token's configuration and parsed networks, rebuilt only when that token changes, so a
+/// request with a token neither copies its settings nor parses its networks.
+fn compiled(token: &ApiTokenConfig) -> TokenGrant {
+    static COMPILED: Mutex<Option<HashMap<String, TokenGrant>>> = Mutex::new(None);
+    let mut cache = COMPILED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let cache = cache.get_or_insert_with(HashMap::new);
+    if let Some(grant) = cache.get(&token.id)
+        && *grant.token == *token
+    {
+        return grant.clone();
+    }
+    if cache.len() >= 1024 {
+        cache.clear();
+    }
+    let grant = TokenGrant::new(token.clone());
+    cache.insert(token.id.clone(), grant.clone());
+    grant
 }
 
 impl TokenGrant {
+    fn new(token: ApiTokenConfig) -> Self {
+        let networks = token
+            .networks
+            .iter()
+            .filter_map(|network| crate::ipset::parse_cidr_entry(network))
+            .collect();
+        Self {
+            token: Arc::new(token),
+            networks,
+        }
+    }
+
     pub(super) fn name(&self) -> &str {
         &self.token.name
     }
@@ -71,10 +105,10 @@ impl TokenGrant {
     pub(super) fn admits(&self, address: IpAddr) -> bool {
         let address = address.to_canonical();
         self.token.networks.is_empty()
-            || self.token.networks.iter().any(|network| {
-                crate::ipset::parse_cidr_entry(network)
-                    .is_some_and(|network| network.contains(address))
-            })
+            || self
+                .networks
+                .iter()
+                .any(|network| network.contains(address))
     }
 }
 
@@ -82,16 +116,14 @@ impl TokenGrant {
 pub(super) fn verify(panel: &PanelConfig, token: &str, now: u64) -> Option<TokenGrant> {
     let (id, secret) = split(token)?;
     let digest = sha256_hex(secret.as_bytes());
-    let mut grant = None;
+    let mut granted = None;
     for stored in &panel.api_tokens {
         let matches = same_text(&digest, &stored.digest) & same_text(id, &stored.id);
         if matches && stored.expires.is_none_or(|expires| now < expires) {
-            grant = Some(TokenGrant {
-                token: stored.clone(),
-            });
+            granted = Some(stored);
         }
     }
-    grant
+    granted.map(compiled)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -562,9 +594,7 @@ mod tests {
     }
 
     fn grant(permissions: &[(ApiArea, ApiAccess)], domains: &[&str]) -> TokenGrant {
-        TokenGrant {
-            token: token(permissions.iter().copied().collect(), domains, None),
-        }
+        TokenGrant::new(token(permissions.iter().copied().collect(), domains, None))
     }
 
     fn uri(path: &str) -> Uri {
@@ -630,9 +660,7 @@ mod tests {
 
     #[test]
     fn no_token_touches_the_account() {
-        let admin = TokenGrant {
-            token: token(ApiTokenConfig::everything(Write), &[], None),
-        };
+        let admin = TokenGrant::new(token(ApiTokenConfig::everything(Write), &[], None));
         for (method, path) in [
             (Method::POST, "/api/account/tokens"),
             (Method::GET, "/api/account"),
@@ -835,10 +863,12 @@ mod tests {
 
     #[test]
     fn only_listed_networks_may_present_a_limited_token() {
-        let mut limited = grant(&[(ApiArea::Stats, Read)], &[]);
-        assert!(limited.admits("198.51.100.9".parse().expect("ip")));
+        let open = grant(&[(ApiArea::Stats, Read)], &[]);
+        assert!(open.admits("198.51.100.9".parse().expect("ip")));
 
-        limited.token.networks = vec!["203.0.113.0/24".to_string(), "2001:db8::/32".to_string()];
+        let mut config = token([(ApiArea::Stats, Read)].into_iter().collect(), &[], None);
+        config.networks = vec!["203.0.113.0/24".to_string(), "2001:db8::/32".to_string()];
+        let limited = TokenGrant::new(config);
         assert!(limited.admits("203.0.113.40".parse().expect("ip")));
         assert!(limited.admits("::ffff:203.0.113.40".parse().expect("ip")));
         assert!(limited.admits("2001:db8::5".parse().expect("ip")));

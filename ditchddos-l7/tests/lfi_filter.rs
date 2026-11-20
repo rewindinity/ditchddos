@@ -324,6 +324,19 @@ async fn form_bodies_are_inspected_only_when_enabled_and_reach_the_backend_whole
 }
 
 #[tokio::test]
+async fn a_large_form_body_is_scanned_off_the_async_workers_with_the_same_verdicts() {
+    let padding = "a".repeat(200 * 1024);
+    let attack: &'static str = format!("pad={padding}&tpl=..%2F..%2F..%2Fetc%2Fpasswd").leak();
+    let clean: &'static str = format!("pad={padding}&next=%2Faccount").leak();
+    let edge = Edge::start(|domain| {
+        domain.waf.path_filter.lfi.inspect_form_body_bytes = 512 * 1024;
+    })
+    .await;
+    assert_eq!(edge.post(FORM, attack).await, StatusCode::FORBIDDEN);
+    assert_eq!(edge.post(FORM, clean).await, StatusCode::OK);
+}
+
+#[tokio::test]
 async fn a_whitelisted_client_sends_any_form_body() {
     let attack = "tpl=..%2F..%2F..%2Fetc%2Fpasswd";
     let edge = Edge::start(|domain| {

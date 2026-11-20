@@ -165,7 +165,7 @@ impl PathMatcher {
 }
 
 struct CustomRule {
-    rule_id: String,
+    rule_id: super::RuleId,
     matcher: PathMatcher,
     allowed_ips: IpList,
     allowed_sets: Vec<String>,
@@ -342,7 +342,7 @@ impl PathPolicy {
             let (allowed_ips, allowed_sets) = parse_sources(&rule.allowed_sources);
 
             custom_rules.push(CustomRule {
-                rule_id: format!("path:{}", rule.id),
+                rule_id: format!("path:{}", rule.id).into(),
                 matcher,
                 allowed_ips,
                 allowed_sets,

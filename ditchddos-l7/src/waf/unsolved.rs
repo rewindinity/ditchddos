@@ -1,8 +1,9 @@
+use super::trust::{DomainClient, DomainClientKey};
 use crate::metrics::ClientTable;
 use dashmap::DashMap;
+use dashmap::mapref::entry::Entry;
 use std::net::IpAddr;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 const MAX_ENTRIES: usize = 262_144;
 const SWEEP_INTERVAL_SECS: u64 = 5;
@@ -19,7 +20,8 @@ struct Count {
 /// flood does, reaches the limit, and an address shared by people who do solve them never does.
 #[derive(Debug, Default)]
 pub(crate) struct UnsolvedTracker {
-    counts: DashMap<(Arc<str>, IpAddr), Count>,
+    counts: DashMap<DomainClient, Count>,
+    len: AtomicUsize,
     last_sweep: AtomicU64,
 }
 
@@ -33,42 +35,59 @@ impl UnsolvedTracker {
         window_secs: u64,
         now: u64,
     ) -> bool {
-        let key = (Arc::<str>::from(domain), super::rate_bucket(client));
-        if self.counts.len() >= MAX_ENTRIES && !self.counts.contains_key(&key) {
-            self.sweep_if_due(now);
-            if self.counts.len() >= MAX_ENTRIES {
-                crate::metrics::metrics().client_table_full(ClientTable::Unsolved);
-                return false;
-            }
-        }
-        let over = {
-            let mut entry = self.counts.entry(key.clone()).or_insert(Count {
-                window_start: now,
-                served: 0,
-                window_secs,
-            });
+        let client = super::rate_bucket(client);
+        let key = (domain, client);
+        let key = &key as &dyn DomainClientKey;
+        let fresh = Count {
+            window_start: now,
+            served: 0,
+            window_secs,
+        };
+        let count = |entry: &mut Count| {
             if now.saturating_sub(entry.window_start) >= window_secs {
-                *entry = Count {
-                    window_start: now,
-                    served: 0,
-                    window_secs,
-                };
+                *entry = fresh;
             }
             entry.served += 1;
             entry.served > limit
         };
+        let existing = self.counts.get_mut(key).map(|mut entry| count(&mut entry));
+        let over = match existing {
+            Some(over) => over,
+            None => {
+                if self.len.load(Ordering::Relaxed) >= MAX_ENTRIES {
+                    self.sweep_if_due(now);
+                    if self.len.load(Ordering::Relaxed) >= MAX_ENTRIES {
+                        crate::metrics::metrics().client_table_full(ClientTable::Unsolved);
+                        return false;
+                    }
+                }
+                let mut entry = match self.counts.entry(DomainClient::new(domain, client)) {
+                    Entry::Occupied(entry) => entry.into_ref(),
+                    Entry::Vacant(entry) => {
+                        self.len.fetch_add(1, Ordering::Relaxed);
+                        entry.insert(fresh)
+                    }
+                };
+                count(&mut entry)
+            }
+        };
         if over {
-            self.counts.remove(&key);
+            self.remove(key);
         }
         over
     }
 
     pub(crate) fn forget(&self, domain: &str, client: IpAddr) {
-        if self.counts.is_empty() {
+        if self.len.load(Ordering::Relaxed) == 0 {
             return;
         }
-        self.counts
-            .remove(&(Arc::<str>::from(domain), super::rate_bucket(client)));
+        self.remove(&(domain, super::rate_bucket(client)));
+    }
+
+    fn remove(&self, key: &dyn DomainClientKey) {
+        if self.counts.remove(key).is_some() {
+            self.len.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 
     fn sweep_if_due(&self, now: u64) {
@@ -81,8 +100,13 @@ impl UnsolvedTracker {
         {
             return;
         }
-        self.counts
-            .retain(|_, count| now.saturating_sub(count.window_start) < count.window_secs);
+        let mut removed = 0;
+        self.counts.retain(|_, count| {
+            let keep = now.saturating_sub(count.window_start) < count.window_secs;
+            removed += usize::from(!keep);
+            keep
+        });
+        self.len.fetch_sub(removed, Ordering::Relaxed);
     }
 }
 

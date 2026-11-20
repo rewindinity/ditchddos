@@ -6,27 +6,32 @@ use crate::optimization::path_matches_extensions;
 use crate::server::handler::{
     BodyError, ReqBody, RespBody, empty_response_body, full_response_body, plain_status_response,
 };
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use http::header::{
-    ALLOW, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, ETAG, HeaderMap, HeaderValue,
-    IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED,
+    ALLOW, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, ETAG, HeaderMap, HeaderValue, LAST_MODIFIED,
 };
 use http::{Method, Request, Response, StatusCode};
 use http_body::{Body, Frame, SizeHint};
 use http_body_util::BodyExt;
 use std::ffi::OsString;
+use std::future::Future;
 use std::io::{self, Read};
+use std::os::unix::fs::FileExt;
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, UNIX_EPOCH};
 use thiserror::Error;
-use tokio::fs::File;
-use tokio::io::{AsyncRead, ReadBuf};
+use tokio::task::JoinHandle;
 
 pub use mime::{detect_mime_str, detect_mime_type};
 
 const STATIC_READ_CHUNK_BYTES: usize = 64 * 1024;
+/// How stale a cached small file, a missing path or the document root's descriptor may get, so
+/// that a deploy shows within this long.
+const RECHECK_EVERY: Duration = Duration::from_secs(1);
+const SMALL_FILE_CACHE_BYTES: u64 = 32 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum StaticHostError {
@@ -49,7 +54,7 @@ pub enum StaticHostError {
     Io(#[source] io::Error),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SanitizedPath {
     pub rel_path: PathBuf,
     pub trailing_slash: bool,
@@ -156,45 +161,70 @@ impl StaticFileServer {
             Err(err) => return map_static_error(&err),
         };
 
-        let mut conditions = HeaderMap::new();
-        for name in [IF_NONE_MATCH, IF_MODIFIED_SINCE] {
-            for value in req.headers().get_all(&name) {
-                conditions.append(&name, value.clone());
-            }
-        }
-
-        // Every filesystem call of a request shares one trip to the blocking pool.
-        let root = root_dir.to_path_buf();
-        let lookup =
-            tokio::task::spawn_blocking(move || lookup(&root, &sanitized, &conditions, is_head))
-                .await;
-        let found = match lookup {
-            Ok(Ok(found)) => found,
-            Ok(Err(err)) => return map_static_error(&err),
-            Err(_) => {
-                return map_static_error(&StaticHostError::Io(io::Error::other(
-                    "static file lookup was cancelled",
-                )));
+        let key = (root_dir.to_path_buf(), sanitized);
+        let found = match small_files().get(&key) {
+            Some(Some((meta, bytes))) => Found {
+                meta,
+                content: Content::Whole(bytes),
+            },
+            Some(None) => return map_static_error(&StaticHostError::NotFound),
+            None => {
+                // Every filesystem call of a request shares one trip to the blocking pool.
+                let (root, sanitized) = key.clone();
+                match tokio::task::spawn_blocking(move || lookup(&root, &sanitized)).await {
+                    Ok(Ok(found)) => {
+                        if let Content::Whole(bytes) = &found.content {
+                            small_files()
+                                .insert(key, Some((Arc::clone(&found.meta), bytes.clone())));
+                        }
+                        found
+                    }
+                    Ok(Err(err)) => {
+                        if matches!(err, StaticHostError::NotFound) {
+                            small_files().insert(key, None);
+                        }
+                        return map_static_error(&err);
+                    }
+                    Err(_) => {
+                        return map_static_error(&StaticHostError::Io(io::Error::other(
+                            "static file lookup was cancelled",
+                        )));
+                    }
+                }
             }
         };
+        let meta = &found.meta;
+
+        let mut validators = HeaderMap::new();
+        if let Some(etag) = &meta.etag {
+            validators.insert(ETAG, etag.clone());
+        }
+        if let Some(last_modified) = &meta.last_modified {
+            validators.insert(LAST_MODIFIED, last_modified.clone());
+        }
+        let not_modified = client_conditional_matches(req.headers(), &validators);
 
         let mut resp = Response::new(match found.content {
-            Content::None => empty_response_body(),
+            _ if is_head || not_modified || meta.len == 0 => empty_response_body(),
             Content::Whole(bytes) => full_response_body(bytes),
-            Content::Stream(file) => StaticFileBody::new(File::from_std(file), found.len).boxed(),
+            Content::Stream(file) => {
+                let Ok(descriptor) = Arc::clone(crate::server::descriptors()).try_acquire_owned()
+                else {
+                    return plain_status_response(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "Service Unavailable\n",
+                    );
+                };
+                StaticFileBody::new(file, meta.len, descriptor).boxed()
+            }
         });
         let headers = resp.headers_mut();
-        if let Some(etag) = found.etag {
-            headers.insert(ETAG, etag);
-        }
-        if let Some(modified) = found.last_modified {
-            headers.insert(LAST_MODIFIED, modified);
-        }
+        *headers = validators;
 
         let opt = &domain_cfg.optimization;
         if opt.cache_enabled
             && opt.cache_ttl_secs > 0
-            && let Some(file_name) = found.name.to_str()
+            && let Some(file_name) = meta.name.to_str()
             && path_matches_extensions(file_name, &opt.cached_extensions)
             && let Ok(cc) =
                 HeaderValue::from_str(&format!("public, max-age={}", opt.cache_ttl_secs))
@@ -202,38 +232,57 @@ impl StaticFileServer {
             headers.insert(CACHE_CONTROL, cc);
         }
 
-        if found.not_modified {
+        if not_modified {
             *resp.status_mut() = StatusCode::NOT_MODIFIED;
             return resp;
         }
-        headers.insert(CONTENT_TYPE, detect_mime_type(Path::new(&found.name)));
-        headers.insert(CONTENT_LENGTH, HeaderValue::from(found.len));
+        headers.insert(CONTENT_TYPE, detect_mime_type(Path::new(&meta.name)));
+        headers.insert(CONTENT_LENGTH, HeaderValue::from(meta.len));
         resp
     }
 }
 
+type SmallFileKey = (PathBuf, SanitizedPath);
+type SmallFile = Option<(Arc<FileMeta>, Bytes)>;
+
+/// Files of up to one read chunk, and paths that were not found, for [`RECHECK_EVERY`], so a
+/// flood on one page or one missing path costs no trip to the blocking pool.
+fn small_files() -> &'static moka::sync::Cache<SmallFileKey, SmallFile> {
+    static CACHE: OnceLock<moka::sync::Cache<SmallFileKey, SmallFile>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        moka::sync::Cache::builder()
+            .max_capacity(SMALL_FILE_CACHE_BYTES)
+            .weigher(|(root, path): &SmallFileKey, value: &SmallFile| {
+                let bytes = root.as_os_str().len()
+                    + path.rel_path.as_os_str().len()
+                    + value.as_ref().map_or(0, |(_, bytes)| bytes.len())
+                    + 128;
+                u32::try_from(bytes).unwrap_or(u32::MAX)
+            })
+            .time_to_live(RECHECK_EVERY)
+            .build()
+    })
+}
+
 enum Content {
-    None,
-    Whole(Vec<u8>),
+    Whole(Bytes),
     Stream(std::fs::File),
 }
 
-struct Found {
+struct FileMeta {
     /// The requested name, or `index.html` for a directory. A symlink is typed by its own name.
     name: OsString,
     len: u64,
     etag: Option<HeaderValue>,
     last_modified: Option<HeaderValue>,
-    not_modified: bool,
+}
+
+struct Found {
+    meta: Arc<FileMeta>,
     content: Content,
 }
 
-fn lookup(
-    root: &Path,
-    sanitized: &SanitizedPath,
-    conditions: &HeaderMap,
-    is_head: bool,
-) -> Result<Found, StaticHostError> {
+fn lookup(root: &Path, sanitized: &SanitizedPath) -> Result<Found, StaticHostError> {
     let (mut file, meta, is_index) = match open_beneath(root, sanitized)? {
         Some(opened) => opened,
         None => open_canonical(root, sanitized)?,
@@ -265,31 +314,21 @@ fn lookup(
         .and_then(|at| http_date(at.as_secs()))
         .and_then(|date| HeaderValue::from_str(&date).ok());
 
-    let mut validators = HeaderMap::new();
-    if let Some(etag) = &etag {
-        validators.insert(ETAG, etag.clone());
-    }
-    if let Some(last_modified) = &last_modified {
-        validators.insert(LAST_MODIFIED, last_modified.clone());
-    }
-    let not_modified = client_conditional_matches(conditions, &validators);
-
-    let content = if is_head || not_modified || len == 0 {
-        Content::None
-    } else if len <= STATIC_READ_CHUNK_BYTES as u64 {
-        let mut bytes = vec![0u8; len as usize];
+    let content = if len <= STATIC_READ_CHUNK_BYTES as u64 {
+        let mut bytes = BytesMut::zeroed(len as usize);
         file.read_exact(&mut bytes).map_err(map_io_error)?;
-        Content::Whole(bytes)
+        Content::Whole(bytes.freeze())
     } else {
         Content::Stream(file)
     };
 
     Ok(Found {
-        name,
-        len,
-        etag,
-        last_modified,
-        not_modified,
+        meta: Arc::new(FileMeta {
+            name,
+            len,
+            etag,
+            last_modified,
+        }),
         content,
     })
 }
@@ -332,7 +371,6 @@ fn regular_file(
 fn open_beneath(root: &Path, sanitized: &SanitizedPath) -> Result<Option<Opened>, StaticHostError> {
     use std::os::fd::{AsRawFd, FromRawFd, RawFd};
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::OpenOptionsExt;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     static UNSUPPORTED: AtomicBool = AtomicBool::new(false);
@@ -371,11 +409,7 @@ fn open_beneath(root: &Path, sanitized: &SanitizedPath) -> Result<Option<Opened>
         _ => false,
     };
 
-    let root_dir = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
-        .open(root)
-        .map_err(map_io_error)?;
+    let root_dir = root_descriptor(root).map_err(map_io_error)?;
 
     let index = c"index.html";
     let rel = sanitized.rel_path.as_os_str();
@@ -416,6 +450,39 @@ fn open_beneath(root: &Path, sanitized: &SanitizedPath) -> Result<Option<Opened>
     Ok(Some((file, meta, true)))
 }
 
+/// One `O_PATH` descriptor per document root, reopened after [`RECHECK_EVERY`] so that a root
+/// behind a swapped symlink follows the swap.
+#[cfg(target_os = "linux")]
+fn root_descriptor(root: &Path) -> io::Result<Arc<std::fs::File>> {
+    use std::collections::HashMap;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::sync::Mutex;
+    use std::time::Instant;
+
+    type Roots = Mutex<HashMap<PathBuf, (Arc<std::fs::File>, Instant)>>;
+    static ROOTS: OnceLock<Roots> = OnceLock::new();
+    let roots = ROOTS.get_or_init(Roots::default);
+    if let Some((fd, opened)) = roots
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(root)
+        && opened.elapsed() < RECHECK_EVERY
+    {
+        return Ok(Arc::clone(fd));
+    }
+    let fd = Arc::new(
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
+            .open(root)?,
+    );
+    roots
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(root.to_path_buf(), (Arc::clone(&fd), Instant::now()));
+    Ok(fd)
+}
+
 #[cfg(not(target_os = "linux"))]
 fn open_beneath(_: &Path, _: &SanitizedPath) -> Result<Option<Opened>, StaticHostError> {
     Ok(None)
@@ -426,14 +493,7 @@ fn open_beneath(_: &Path, _: &SanitizedPath) -> Result<Option<Opened>, StaticHos
 fn open_canonical(root_dir: &Path, sanitized: &SanitizedPath) -> Result<Opened, StaticHostError> {
     use std::fs;
 
-    let canonical_root = fs::canonicalize(root_dir).map_err(map_io_error)?;
-    if !fs::metadata(&canonical_root)
-        .map_err(map_io_error)?
-        .is_dir()
-    {
-        return Err(StaticHostError::NotFound);
-    }
-
+    let canonical_root = canonical_root(root_dir)?;
     let canonical_target =
         fs::canonicalize(canonical_root.join(&sanitized.rel_path)).map_err(map_io_error)?;
     if !canonical_target.starts_with(&canonical_root) {
@@ -459,6 +519,38 @@ fn open_canonical(root_dir: &Path, sanitized: &SanitizedPath) -> Result<Opened, 
     }
     let file = fs::File::open(&canonical_target).map_err(map_io_error)?;
     regular_file(file, target_meta, sanitized)
+}
+
+/// Resolved once per [`RECHECK_EVERY`], so that a root behind a swapped symlink follows the swap.
+fn canonical_root(root: &Path) -> Result<Arc<Path>, StaticHostError> {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::time::Instant;
+
+    type Roots = Mutex<HashMap<PathBuf, (Arc<Path>, Instant)>>;
+    static ROOTS: OnceLock<Roots> = OnceLock::new();
+    let roots = ROOTS.get_or_init(Roots::default);
+    if let Some((canonical, resolved)) = roots
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(root)
+        && resolved.elapsed() < RECHECK_EVERY
+    {
+        return Ok(Arc::clone(canonical));
+    }
+    let canonical = std::fs::canonicalize(root).map_err(map_io_error)?;
+    if !std::fs::metadata(&canonical)
+        .map_err(map_io_error)?
+        .is_dir()
+    {
+        return Err(StaticHostError::NotFound);
+    }
+    let canonical: Arc<Path> = canonical.into();
+    roots
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(root.to_path_buf(), (Arc::clone(&canonical), Instant::now()));
+    Ok(canonical)
 }
 
 fn map_io_error(err: io::Error) -> StaticHostError {
@@ -492,19 +584,28 @@ fn method_not_allowed_response() -> Response<RespBody> {
     resp
 }
 
+/// Reads each chunk with one positional read straight into the buffer it is sent in. A chunk
+/// is one trip to the blocking pool, so a slow reader holds no blocking thread between them.
 struct StaticFileBody {
-    file: File,
-    scratch: Vec<u8>,
+    file: Arc<std::fs::File>,
+    _descriptor: tokio::sync::OwnedSemaphorePermit,
+    offset: u64,
     remaining: u64,
+    reading: Option<JoinHandle<io::Result<Bytes>>>,
 }
 
 impl StaticFileBody {
-    fn new(file: File, file_len: u64) -> Self {
-        let cap = file_len.min(STATIC_READ_CHUNK_BYTES as u64) as usize;
+    fn new(
+        file: std::fs::File,
+        file_len: u64,
+        descriptor: tokio::sync::OwnedSemaphorePermit,
+    ) -> Self {
         Self {
-            file,
-            scratch: vec![0u8; cap],
+            file: Arc::new(file),
+            _descriptor: descriptor,
+            offset: 0,
             remaining: file_len,
+            reading: None,
         }
     }
 }
@@ -521,25 +622,27 @@ impl Body for StaticFileBody {
         if this.remaining == 0 {
             return Poll::Ready(None);
         }
-
-        let max_to_read = (this.remaining.min(this.scratch.len() as u64)) as usize;
-        let mut read_buf = ReadBuf::new(&mut this.scratch[..max_to_read]);
-
-        match Pin::new(&mut this.file).poll_read(cx, &mut read_buf) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Ok(())) => {
-                let n = read_buf.filled().len();
-                if n == 0 {
-                    this.remaining = 0;
-                    return Poll::Ready(Some(Err(BodyError::StaticFileIo(io::Error::from(
-                        io::ErrorKind::UnexpectedEof,
-                    )))));
-                }
-                this.remaining = this.remaining.saturating_sub(n as u64);
-                let chunk = Bytes::copy_from_slice(read_buf.filled());
+        let reading = this.reading.get_or_insert_with(|| {
+            let (file, offset) = (Arc::clone(&this.file), this.offset);
+            let len = this.remaining.min(STATIC_READ_CHUNK_BYTES as u64) as usize;
+            tokio::task::spawn_blocking(move || {
+                let mut chunk = BytesMut::zeroed(len);
+                file.read_exact_at(&mut chunk, offset)?;
+                Ok(chunk.freeze())
+            })
+        });
+        let read = match Pin::new(reading).poll(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(joined) => joined.unwrap_or_else(|err| Err(io::Error::other(err))),
+        };
+        this.reading = None;
+        match read {
+            Ok(chunk) => {
+                this.offset += chunk.len() as u64;
+                this.remaining = this.remaining.saturating_sub(chunk.len() as u64);
                 Poll::Ready(Some(Ok(Frame::data(chunk))))
             }
-            Poll::Ready(Err(err)) => {
+            Err(err) => {
                 this.remaining = 0;
                 Poll::Ready(Some(Err(BodyError::StaticFileIo(err))))
             }
@@ -560,6 +663,7 @@ impl Body for StaticFileBody {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use http::header::{IF_MODIFIED_SINCE, IF_NONE_MATCH};
 
     #[test]
     fn sanitizer_blocks_raw_and_encoded_traversal_vectors() {
@@ -629,18 +733,23 @@ mod tests {
     fn find(
         root: &Path,
         path: &str,
-        conditions: &[(http::HeaderName, &str)],
+        _: &[(http::HeaderName, &str)],
     ) -> Result<Found, StaticHostError> {
+        lookup(root, &sanitize_static_path(path).expect("path"))
+    }
+
+    fn not_modified(found: &Found, conditions: &[(http::HeaderName, &str)]) -> bool {
         let mut headers = HeaderMap::new();
         for (name, value) in conditions {
             headers.insert(name, HeaderValue::from_str(value).expect("value"));
         }
-        lookup(
-            root,
-            &sanitize_static_path(path).expect("path"),
-            &headers,
-            false,
-        )
+        let mut validators = HeaderMap::new();
+        validators.insert(ETAG, found.meta.etag.clone().expect("etag"));
+        validators.insert(
+            LAST_MODIFIED,
+            found.meta.last_modified.clone().expect("date"),
+        );
+        client_conditional_matches(&headers, &validators)
     }
 
     #[test]
@@ -649,11 +758,13 @@ mod tests {
         std::fs::write(dir.path().join("page.html"), b"<p>hello</p>").expect("write");
 
         let fresh = find(dir.path(), "/page.html", &[]).expect("found");
-        assert!(matches!(&fresh.content, Content::Whole(bytes) if bytes == b"<p>hello</p>"));
-        let etag = fresh.etag.expect("etag");
+        assert!(
+            matches!(&fresh.content, Content::Whole(bytes) if bytes[..] == b"<p>hello</p>"[..])
+        );
+        let etag = fresh.meta.etag.clone().expect("etag");
         let etag = etag.to_str().expect("etag text");
         assert!(etag.starts_with('"') && etag.ends_with('"'), "{etag}");
-        let modified = fresh.last_modified.expect("last-modified");
+        let modified = fresh.meta.last_modified.clone().expect("last-modified");
         let modified = modified.to_str().expect("date");
         assert!(
             crate::optimization::cache::parse_http_date(modified).is_some(),
@@ -664,16 +775,16 @@ mod tests {
             vec![(IF_NONE_MATCH, etag)],
             vec![(IF_MODIFIED_SINCE, modified)],
         ] {
-            let again = find(dir.path(), "/page.html", &conditions).expect("found");
-            assert!(again.not_modified);
-            assert!(matches!(again.content, Content::None));
+            assert!(not_modified(&fresh, &conditions));
         }
-        let other = find(dir.path(), "/page.html", &[(IF_NONE_MATCH, "\"other\"")]).expect("found");
-        assert!(!other.not_modified);
+        assert!(!not_modified(&fresh, &[(IF_NONE_MATCH, "\"other\"")]));
 
         std::fs::write(dir.path().join("page.html"), b"<p>changed, and longer</p>").expect("write");
-        let changed = find(dir.path(), "/page.html", &[(IF_NONE_MATCH, etag)]).expect("found");
-        assert!(!changed.not_modified, "a new size is a new validator");
+        let changed = find(dir.path(), "/page.html", &[]).expect("found");
+        assert!(
+            !not_modified(&changed, &[(IF_NONE_MATCH, etag)]),
+            "a new size is a new validator"
+        );
     }
 
     #[test]
@@ -697,12 +808,12 @@ mod tests {
 
         let big = find(dir.path(), "/big.bin", &[]).expect("found");
         assert!(matches!(big.content, Content::Stream(_)));
-        assert_eq!(big.len, STATIC_READ_CHUNK_BYTES as u64 + 1);
+        assert_eq!(big.meta.len, STATIC_READ_CHUNK_BYTES as u64 + 1);
 
         for path in ["/docs", "/docs/"] {
             let index = find(dir.path(), path, &[]).expect("found");
-            assert_eq!(index.name, "index.html");
-            assert!(matches!(&index.content, Content::Whole(bytes) if bytes == b"index"));
+            assert_eq!(index.meta.name, "index.html");
+            assert!(matches!(&index.content, Content::Whole(bytes) if bytes[..] == b"index"[..]));
         }
         assert!(matches!(
             find(dir.path(), "/docs/index.html/", &[]),
@@ -737,7 +848,7 @@ mod tests {
         for path in ["/real.txt", "/relative.txt", "/absolute.txt"] {
             let found = find(&root, path, &[]).expect(path);
             assert!(
-                matches!(&found.content, Content::Whole(bytes) if bytes == b"inside"),
+                matches!(&found.content, Content::Whole(bytes) if bytes[..] == b"inside"[..]),
                 "{path}"
             );
         }
@@ -758,6 +869,8 @@ mod tests {
         let swapped = dir.path().join("current");
         symlink(&root, &swapped).expect("link");
         let through_link = find(&swapped, "/real.txt", &[]).expect("root behind a symlink");
-        assert!(matches!(&through_link.content, Content::Whole(bytes) if bytes == b"inside"));
+        assert!(
+            matches!(&through_link.content, Content::Whole(bytes) if bytes[..] == b"inside"[..])
+        );
     }
 }

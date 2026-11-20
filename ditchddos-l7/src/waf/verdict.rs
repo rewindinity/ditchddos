@@ -1,7 +1,10 @@
 use crate::config::{ChallengeType, RuleAction, WafAction, XdpConfig};
 use http::StatusCode;
 use serde::{Deserialize, Serialize};
-use std::borrow::Cow;
+use std::collections::HashMap;
+use std::fmt;
+use std::ops::Deref;
+use std::sync::{Arc, LazyLock, PoisonError, RwLock};
 
 /// Discriminants are the `preset_id` values of `struct ban_entry` in the XDP program.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -118,15 +121,133 @@ impl WafVerdict {
     }
 }
 
+/// A rule's name, shared by reference so that a refused request does not allocate one.
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum RuleId {
+    Static(&'static str),
+    Shared(Arc<str>),
+}
+
+impl RuleId {
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Static(id) => id,
+            Self::Shared(id) => id,
+        }
+    }
+
+    /// `prefix` and `name` joined, built once per distinct name. Names come from the configuration
+    /// and the lists, so the table stays small; past its bound an id is built each time.
+    #[must_use]
+    pub fn interned(prefix: &str, name: &str) -> Self {
+        const MAX_INTERNED: usize = 4096;
+        static IDS: LazyLock<RwLock<HashMap<Box<str>, Arc<str>>>> = LazyLock::new(RwLock::default);
+        let mut buffer = [0u8; 128];
+        let Some(key) = buffer
+            .get_mut(..prefix.len() + name.len())
+            .map(|key| {
+                key[..prefix.len()].copy_from_slice(prefix.as_bytes());
+                key[prefix.len()..].copy_from_slice(name.as_bytes());
+                &*key
+            })
+            .and_then(|key| std::str::from_utf8(key).ok())
+        else {
+            return Self::Shared(format!("{prefix}{name}").into());
+        };
+        let read = |ids: &HashMap<Box<str>, Arc<str>>| ids.get(key).cloned().map(Self::Shared);
+        if let Some(id) = read(&IDS.read().unwrap_or_else(PoisonError::into_inner)) {
+            return id;
+        }
+        let mut ids = IDS.write().unwrap_or_else(PoisonError::into_inner);
+        if let Some(id) = read(&ids) {
+            return id;
+        }
+        let id: Arc<str> = key.into();
+        if ids.len() < MAX_INTERNED {
+            ids.insert(key.into(), Arc::clone(&id));
+        }
+        Self::Shared(id)
+    }
+}
+
+impl Deref for RuleId {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl AsRef<str> for RuleId {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl fmt::Display for RuleId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl fmt::Debug for RuleId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+impl From<&'static str> for RuleId {
+    fn from(id: &'static str) -> Self {
+        Self::Static(id)
+    }
+}
+
+impl From<String> for RuleId {
+    fn from(id: String) -> Self {
+        Self::Shared(id.into())
+    }
+}
+
+impl From<Arc<str>> for RuleId {
+    fn from(id: Arc<str>) -> Self {
+        Self::Shared(id)
+    }
+}
+
+impl From<&RuleId> for RuleId {
+    fn from(id: &RuleId) -> Self {
+        id.clone()
+    }
+}
+
+impl PartialEq<str> for RuleId {
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl PartialEq<&str> for RuleId {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl PartialEq<String> for RuleId {
+    fn eq(&self, other: &String) -> bool {
+        self.as_str() == other
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WafDecision {
-    pub rule_id: Cow<'static, str>,
+    pub rule_id: RuleId,
     pub verdict: WafVerdict,
 }
 
 impl WafDecision {
     #[must_use]
-    pub fn new(rule_id: impl Into<Cow<'static, str>>, verdict: WafVerdict) -> Self {
+    pub fn new(rule_id: impl Into<RuleId>, verdict: WafVerdict) -> Self {
         Self {
             rule_id: rule_id.into(),
             verdict,

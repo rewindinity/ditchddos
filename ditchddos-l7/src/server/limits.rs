@@ -2,14 +2,36 @@ use crate::config::{CONNECTION_FLOOD_WINDOW_SECS, ListenerConfig};
 use crate::waf::{BanPreset, BanRequest, BanSink, NoopBanSink, rate_bucket};
 use dashmap::DashMap;
 use std::net::IpAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
+use tokio::sync::Semaphore;
 use tracing::{info, warn};
 
 /// Kept free for files, IP sets, the panel and the cluster API.
 const RESERVED_DESCRIPTORS: usize = 256;
 const MIN_DERIVED_CONNECTIONS: usize = 64;
+
+/// One permit for every static file a request streams and every backend socket opened for one.
+/// HTTP/2 and HTTP/3 streams multiply these past what counting connections bounds, so they get
+/// the descriptors that client connections, capped at the other half, leave.
+pub(crate) fn descriptors() -> &'static Arc<Semaphore> {
+    static PERMITS: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    PERMITS.get_or_init(|| {
+        let usable = soft_nofile().saturating_sub(RESERVED_DESCRIPTORS);
+        Arc::new(Semaphore::new(
+            usable
+                .saturating_sub(derived_max_connections())
+                .max(MIN_DERIVED_CONNECTIONS),
+        ))
+    })
+}
+
+fn soft_nofile() -> usize {
+    nofile_limit().map_or(1024, |limit| {
+        usize::try_from(limit.rlim_cur.min(1 << 22)).unwrap_or(1 << 22)
+    })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Refusal {
@@ -60,6 +82,7 @@ impl ConnectionLimiter {
             self.tcp_open.fetch_sub(1, Ordering::AcqRel);
             return Err(Refusal::Total);
         }
+
         let taken = if trusted_proxy {
             Ok(None)
         } else {
@@ -223,10 +246,7 @@ fn nofile_limit() -> Option<libc::rlimit> {
 
 /// A proxied connection also holds a backend socket, so half of what the reserve leaves.
 fn derived_max_connections() -> usize {
-    let soft = nofile_limit().map_or(1024, |limit| {
-        usize::try_from(limit.rlim_cur.min(1 << 22)).unwrap_or(1 << 22)
-    });
-    (soft.saturating_sub(RESERVED_DESCRIPTORS) / 2).max(MIN_DERIVED_CONNECTIONS)
+    (soft_nofile().saturating_sub(RESERVED_DESCRIPTORS) / 2).max(MIN_DERIVED_CONNECTIONS)
 }
 
 /// Raises the soft `RLIMIT_NOFILE` to the hard limit. The default soft limit of 1024 would cap the

@@ -441,41 +441,66 @@ static void seed_presets(const char *list)
 }
 
 /* NULL when the attached filter predates the hint, which then has nothing to keep in step. */
-static __u64 *cidr_hint_words(void)
+static __u64 *cidr_hint_words(int v6)
 {
-	static __u64 *words;
-	static int opened;
+	static __u64 *words[2];
+	static int opened[2];
+	const char *name = v6 ? "xdp_cidr_v6_hint" : "xdp_cidr_v4_hint";
+	size_t count = v6 ? CIDR_V6_HINT_WORDS : CIDR_V4_HINT_WORDS;
 	char path[PATH_MAX];
 	int fd;
 
-	if (opened)
-		return words;
-	opened = 1;
-	pin_path(path, sizeof(path), "xdp_cidr_v4_hint");
+	if (opened[v6])
+		return words[v6];
+	opened[v6] = 1;
+	pin_path(path, sizeof(path), name);
 	fd = bpf_obj_get(path);
 	if (fd < 0)
 		return NULL;
-	words = mmap(NULL, CIDR_V4_HINT_WORDS * sizeof(__u64), PROT_READ | PROT_WRITE, MAP_SHARED, fd,
-		     0);
+	words[v6] = mmap(NULL, count * sizeof(__u64), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
 	/* A prefix whose bits cannot be set would be skipped by the filter, so it is not added. */
-	if (words == MAP_FAILED)
+	if (words[v6] == MAP_FAILED)
 		fail("mapping %s: %s", path, strerror(errno));
 	close(fd);
-	return words;
+	return words[v6];
+}
+
+/* The /24s of an IPv4 prefix, or the /27s of 2000::/3 an IPv6 one touches; 0 when none. */
+static __u32 cidr_hint_bits(const struct network *network, __u32 *first)
+{
+	__u32 top, count;
+
+	memcpy(&top, network->addr, sizeof(top));
+	top = ntohl(top);
+	if (network->family == AF_INET) {
+		count = network->prefixlen >= 24 ? 1 : 1U << (24 - network->prefixlen);
+		*first = (top >> 8) & ~(count - 1);
+		return count;
+	}
+	if (network->prefixlen < 3) {
+		*first = 0;
+		return !network->prefixlen ||
+				       top >> (32 - network->prefixlen) ==
+					       0x20000000U >> (32 - network->prefixlen) ?
+			       1U << 24 :
+			       0;
+	}
+	if (top >> 29 != 1)
+		return 0;
+	count = network->prefixlen >= 27 ? 1 : 1U << (27 - network->prefixlen);
+	*first = ((top >> 5) & 0xffffff) & ~(count - 1);
+	return count;
 }
 
 /* Atomic, because the L7 sync sets bits in the same words. */
 static void cidr_hint_mark(const struct network *network)
 {
-	__u64 *words = cidr_hint_words();
-	__u32 host, first, count;
+	__u64 *words = cidr_hint_words(network->family != AF_INET);
+	__u32 first, count;
 
 	if (!words)
 		return;
-	memcpy(&host, network->addr, sizeof(host));
-	host = ntohl(host);
-	count = network->prefixlen >= 24 ? 1 : 1U << (24 - network->prefixlen);
-	first = (host >> 8) & ~(count - 1);
+	count = cidr_hint_bits(network, &first);
 	for (__u32 bit = first, end = first + count; bit < end;) {
 		if (!(bit & 63) && end - bit >= 64) {
 			__atomic_fetch_or(&words[bit >> 6], ~0ULL, __ATOMIC_SEQ_CST);
@@ -504,10 +529,15 @@ static int cidr_update(int fd_v4, int fd_v6, const struct network *network,
 		return result;
 	} else {
 		struct cidr_key_v6 key = { .prefixlen = network->prefixlen };
+		int result;
 
 		memcpy(key.addr, network->addr, sizeof(key.addr));
-		return rule ? bpf_map_update_elem(fd_v6, &key, rule, flags) :
-			      bpf_map_delete_elem(fd_v6, &key);
+		if (!rule)
+			return bpf_map_delete_elem(fd_v6, &key);
+		cidr_hint_mark(network);
+		result = bpf_map_update_elem(fd_v6, &key, rule, flags);
+		cidr_hint_mark(network);
+		return result;
 	}
 }
 
@@ -816,11 +846,24 @@ static int pin_exists(const char *name)
 
 /* Preallocated whole when created, which is most of the memory the object takes. */
 static const char *const sized_maps[] = {
-	"xdp_banlist_v4",	"xdp_banlist_v6",	"xdp_bucket_bytes",	"xdp_bucket_syn",
+	"xdp_banlist_v4",	"xdp_banlist_v6",	"xdp_bucket_rate",	"xdp_bucket_syn",
 	"xdp_bucket_icmp",	"xdp_bucket_frag",	"xdp_bucket_quic",	"xdp_bucket_quic_vn",
-	"xdp_bucket_validated", "xdp_bucket_quic_cid", "xdp_syn_validated", "xdp_bucket_pps",
-	"xdp_strikes",
+	"xdp_bucket_validated", "xdp_bucket_quic_cid", "xdp_syn_validated", "xdp_strikes",
 };
+
+/* Pins of maps that later objects replaced, which would otherwise keep their memory for good. */
+static const char *const retired_pins[] = { "xdp_bucket_bytes", "xdp_bucket_pps" };
+
+static void remove_retired_pins(void)
+{
+	char path[PATH_MAX];
+
+	for (size_t i = 0; i < sizeof(retired_pins) / sizeof(retired_pins[0]); i++) {
+		pin_path(path, sizeof(path), retired_pins[i]);
+		if (unlink(path) && errno != ENOENT)
+			fprintf(stderr, "ditchddos-xdp: removing %s: %s\n", path, strerror(errno));
+	}
+}
 
 static unsigned int divisor_for_memory(void)
 {
@@ -838,12 +881,42 @@ static unsigned int divisor_for_memory(void)
 }
 
 /*
+ * The kernel splits a table without a common LRU list evenly over every possible CPU, and only the
+ * online ones receive packets. Where hotplug slots outnumber them, such a table grows by that ratio,
+ * up to LRU_SPREAD_MAX, so that each online CPU keeps about the share the size was chosen for.
+ */
+#define LRU_SPREAD_MAX 4
+
+static unsigned int lru_spread(void)
+{
+	int possible = libbpf_num_possible_cpus();
+	long online = sysconf(_SC_NPROCESSORS_ONLN);
+	unsigned int spread;
+
+	if (possible <= 0 || online <= 0 || possible <= online)
+		return 1;
+	spread = (unsigned int)((possible + online - 1) / online);
+	return spread > LRU_SPREAD_MAX ? LRU_SPREAD_MAX : spread;
+}
+
+static __u32 wanted_entries(struct bpf_map *map, unsigned int divisor, unsigned int spread)
+{
+	__u32 wanted = bpf_map__max_entries(map) / divisor;
+
+	if (bpf_map__map_flags(map) & BPF_F_NO_COMMON_LRU)
+		wanted *= spread;
+	return wanted;
+}
+
+/*
  * A pin keeps the size it was created with, which libbpf must match to reuse it: the kernel also
  * rounds an LRU without a common list up to a multiple of the possible CPUs. Only new maps take the
- * divisor, so resizing means detaching and removing the pins.
+ * divisor and the spread, so resizing means detaching and removing the pins.
  */
 static void size_maps(struct bpf_object *object, unsigned int divisor, int chosen)
 {
+	unsigned int spread = lru_spread();
+
 	unsigned int kept = 0, resized = 0;
 
 	for (size_t i = 0; i < sizeof(sized_maps) / sizeof(sized_maps[0]); i++) {
@@ -859,7 +932,7 @@ static void size_maps(struct bpf_object *object, unsigned int divisor, int chose
 		fd = bpf_obj_get(path);
 		if (fd >= 0) {
 			if (!bpf_map_get_info_by_fd(fd, &info, &length) && info.max_entries) {
-				__u32 wanted = bpf_map__max_entries(map) / divisor;
+				__u32 wanted = wanted_entries(map, divisor, spread);
 				int cpus = libbpf_num_possible_cpus();
 
 				if ((bpf_map__map_flags(map) & BPF_F_NO_COMMON_LRU) && cpus > 0)
@@ -870,13 +943,16 @@ static void size_maps(struct bpf_object *object, unsigned int divisor, int chose
 			close(fd);
 			continue;
 		}
-		if (divisor > 1) {
-			bpf_map__set_max_entries(map, bpf_map__max_entries(map) / divisor);
+		if (wanted_entries(map, divisor, spread) != bpf_map__max_entries(map)) {
+			bpf_map__set_max_entries(map, wanted_entries(map, divisor, spread));
 			resized++;
 		}
 	}
-	if (resized)
+	if (resized && divisor > 1)
 		printf("tables: 1/%u size (%s)\n", divisor, chosen ? "-m" : "by the RAM size");
+	if (resized && spread > 1)
+		printf("tables: per-CPU tables %ux, for %ld online of %d possible CPUs\n", spread,
+		       sysconf(_SC_NPROCESSORS_ONLN), libbpf_num_possible_cpus());
 	if (kept && chosen)
 		fprintf(stderr, "ditchddos-xdp: %u pinned tables keep their size; detach and remove %s "
 				"to resize them\n", kept, pin_dir);
@@ -1420,6 +1496,8 @@ static int cmd_attach(int argc, char **argv)
 	       "budget_only (needs " REQSK_KFUNC ", tcp_syncookies and the TC programs)");
 
 	bpf_object__close(object);
+	if (!failed)
+		remove_retired_pins();
 	if (grant)
 		grant_group_access(gid);
 	return failed;
@@ -1711,6 +1789,21 @@ static void print_quic(void)
 					  "none, tags not checked");
 }
 
+/* What one online CPU gets of a per-CPU table: a spoofed flood evicts within that many sources. */
+static void print_lru_share(void)
+{
+	struct bpf_map_info info = {};
+	__u32 length = sizeof(info);
+	int fd = try_open_map("xdp_bucket_rate"), possible = libbpf_num_possible_cpus();
+
+	if (fd < 0)
+		return;
+	if (!bpf_map_get_info_by_fd(fd, &info, &length) && possible > 0)
+		printf("per-CPU tables %u sources per CPU (%ld online, %d possible)\n",
+		       info.max_entries / (__u32)possible, sysconf(_SC_NPROCESSORS_ONLN), possible);
+	close(fd);
+}
+
 static void print_cidr_hint(void)
 {
 	struct cidr_hint_state state;
@@ -1734,6 +1827,7 @@ static int cmd_status(void)
 	print_limits();
 	print_guard();
 	print_cidr_hint();
+	print_lru_share();
 	print_stats();
 	print_synproxy();
 	print_quic();
@@ -1904,6 +1998,8 @@ static int cmd_limit(int argc, char **argv)
 			fail("%s must be at most %llu", limit->name, limit->max);
 		*(__u64 *)((char *)&current + limit->offset) = value;
 	}
+	/* A new ban prefix changes which keys are single addresses; L7 walks the bans again. */
+	current.v6_prefix_bans_only = 0;
 	if (bpf_map_update_elem(fd, &zero, &current, BPF_ANY))
 		fail("writing limits: %s", strerror(errno));
 	close(fd);
@@ -2008,6 +2104,21 @@ static __u64 parse_seconds(const char *text)
 	return seconds;
 }
 
+/* The filter skips single-address IPv6 bans while this flag says there are none. */
+static void clear_prefix_bans_only(void)
+{
+	struct xdp_limits current;
+	__u32 zero = 0;
+	int fd = open_map("xdp_limits");
+
+	if (!bpf_map_lookup_elem(fd, &zero, &current) && current.v6_prefix_bans_only) {
+		current.v6_prefix_bans_only = 0;
+		if (bpf_map_update_elem(fd, &zero, &current, BPF_ANY))
+			fail("writing limits: %s", strerror(errno));
+	}
+	close(fd);
+}
+
 static int cmd_ban(int argc, char **argv)
 {
 	struct ban_entry ban = { .preset_id = PRESET_MANUAL };
@@ -2030,6 +2141,9 @@ static int cmd_ban(int argc, char **argv)
 	if (bpf_map_update_elem(fd, address.addr, &ban, BPF_ANY))
 		fail("banning %s: %s", argv[1], strerror(errno));
 	close(fd);
+	/* After the write: a walk by L7 that sets the flag again then sees this ban. */
+	if (address.family == AF_INET6)
+		clear_prefix_bans_only();
 	return 0;
 }
 

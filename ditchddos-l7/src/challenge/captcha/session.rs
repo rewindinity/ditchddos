@@ -3,7 +3,6 @@ use crate::config::{ChallengeType, DomainConfig};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ring::aead::{Aad, MAX_TAG_LEN, NONCE_LEN, Nonce};
-use ring::rand::{SecureRandom, SystemRandom};
 
 const SEALING_CONTEXT: &[u8] = b"ditchddos-captcha-v1\0";
 const HEADER_BYTES: usize = 1 + 8 + 8;
@@ -106,10 +105,13 @@ impl Session {
 impl ClearanceKey {
     /// The client's IP, domain, User-Agent and TLS stack go in as associated data rather than into
     /// the ciphertext, which is what makes a token impossible to open for any other client.
-    pub(super) fn seal(&self, binding: &ClientBinding<'_>, session: &Session) -> Option<String> {
-        let mut nonce = [0; NONCE_LEN];
-        SystemRandom::new().fill(&mut nonce).ok()?;
-
+    /// `nonce` must be fresh randomness, used for no other token.
+    pub(super) fn seal(
+        &self,
+        nonce: [u8; NONCE_LEN],
+        binding: &ClientBinding<'_>,
+        session: &Session,
+    ) -> Option<String> {
         let aad = binding.signed_message(SEALING_CONTEXT, &[]);
         let mut sealed = session.encode();
         self.sealing_key()
@@ -183,9 +185,16 @@ mod tests {
         }
     }
 
+    fn nonce() -> [u8; NONCE_LEN] {
+        let mut nonce = [0; NONCE_LEN];
+        ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut nonce)
+            .expect("random");
+        nonce
+    }
+
     fn token() -> String {
         key()
-            .seal(&binding(), &session(Answer::Number(-7)))
+            .seal(nonce(), &binding(), &session(Answer::Number(-7)))
             .expect("sealed")
     }
 
@@ -202,7 +211,9 @@ mod tests {
             },
             Answer::Widget,
         ] {
-            let token = key().seal(&binding(), &session(answer)).expect("sealed");
+            let token = key()
+                .seal(nonce(), &binding(), &session(answer))
+                .expect("sealed");
 
             assert_eq!(key().open(&token, &binding()), Some(session(answer)));
             assert!(token.len() <= MAX_TOKEN_CHARS, "{}", token.len());

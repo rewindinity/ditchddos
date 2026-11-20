@@ -2,7 +2,7 @@ pub mod cache;
 mod disk;
 pub mod gzip;
 
-use crate::config::{CacheAction, CacheRule, DomainConfig, DomainMode, normalize_domain};
+use crate::config::{CacheAction, CacheRule, DomainConfig, DomainMode};
 use crate::proxy::{ReverseProxy, strip_hop_by_hop_headers};
 use crate::server::handler::{
     ReqBody, RespBody, empty_response_body, full_response_body, plain_status_response,
@@ -11,11 +11,12 @@ use crate::server::metadata::RequestContext;
 use crate::static_host::StaticFileServer;
 use bytes::{Bytes, BytesMut};
 use cache::{
-    ByteRangeSpec, CollapseOutcome, CollapseRole, CompiledCacheRule, RevalidationGuard,
+    ByteRangeSpec, CollapseOutcome, CollapseRole, CompiledCacheRule, FillPermit, RevalidationGuard,
     cacheable_path, client_conditional_matches, compute_store_ttl, evaluate_rule_policy,
     extract_and_strip_cache_tags, match_cache_rule, parse_byte_range, should_bypass_on_cookies,
     strip_unkeyed_poison_headers,
 };
+use disk::DiskProbe;
 use gzip::{
     AcceptedEncodings, ReplayResponseBody, apply_encoded_response_headers, compress_bytes,
     ensure_vary_accept_encoding, has_no_transform_directive, has_non_identity_encoding,
@@ -113,9 +114,8 @@ pub(crate) async fn execute_optimized_request(
         .await;
     }
 
-    let domain = normalize_domain(&domain_cfg.domain).into_owned();
     let id_key = CacheKey::build(
-        &domain,
+        rule.key_domain(),
         host,
         uri_path,
         raw_query,
@@ -138,6 +138,7 @@ pub(crate) async fn execute_optimized_request(
             is_range,
             opt.gzip_min_bytes,
             global_max_bytes,
+            cache.disk_probe(&method, req.headers()).as_ref(),
             now,
         )
         .await
@@ -333,9 +334,10 @@ pub(crate) async fn execute_optimized_request(
             leader.release();
         }
 
-        if !declared_len.is_some_and(|len| len > max_entry_bytes) {
+        let mut fill = cache.fill_permit(global_max_bytes);
+        if !declared_len.is_some_and(|len| len > max_entry_bytes || !fill.reserve_up_to(len)) {
             let (mut parts, body) = resp.into_parts();
-            match collect_body_bounded(body, max_entry_bytes).await {
+            match collect_body_bounded(body, max_entry_bytes, &mut fill).await {
                 BoundedCollect::Complete(raw_bytes) => {
                     if raw_bytes.len() as u64 > opt.cache.collapse_max_bytes
                         && let Some(leader) = collapse_leader.take()
@@ -358,9 +360,9 @@ pub(crate) async fn execute_optimized_request(
                     if can_compress && opt.gzip_enabled {
                         ensure_vary_accept_encoding(&mut parts.headers);
                     }
-
-                    let mut id_headers = parts.headers.clone();
-                    id_headers.insert(CONTENT_LENGTH, HeaderValue::from(raw_bytes.len()));
+                    parts
+                        .headers
+                        .insert(CONTENT_LENGTH, HeaderValue::from(raw_bytes.len()));
 
                     let now = Instant::now();
                     let store_ttl = compute_store_ttl(
@@ -371,85 +373,27 @@ pub(crate) async fn execute_optimized_request(
                     );
                     let id_entry = Arc::new(CachedResponse {
                         status: parts.status,
-                        headers: id_headers,
+                        headers: parts.headers.clone(),
                         body: raw_bytes.clone(),
                         raw_body: None,
                         ttl: policy.ttl,
                         store_ttl,
                         created_at: now,
-                        tags: resp_tags.clone(),
+                        tags: resp_tags,
                         rule_id: rule.id.clone(),
                     });
 
-                    let mut encoded_entry = None;
-                    let final_bytes = if can_compress
-                        && let Some(variant) = wanted
-                        && raw_bytes.len() > opt.gzip_min_bytes
-                    {
-                        match compress_bytes(variant, raw_bytes.clone()).await {
-                            Ok(compressed) => {
-                                apply_encoded_response_headers(
-                                    &mut parts.headers,
-                                    variant,
-                                    Some(compressed.len()),
-                                );
-                                let gz = Arc::new(CachedResponse {
-                                    status: parts.status,
-                                    headers: parts.headers.clone(),
-                                    body: compressed.clone(),
-                                    raw_body: Some(raw_bytes.clone()),
-                                    ttl: policy.ttl,
-                                    store_ttl,
-                                    created_at: now,
-                                    tags: resp_tags,
-                                    rule_id: rule.id.clone(),
-                                });
-                                cache.insert(
-                                    id_key.with_variant(variant),
-                                    Arc::clone(&gz),
-                                    global_max_bytes,
-                                );
-                                // Revalidation and ranges read only the identity and gzip
-                                // entries, and a gzip entry answers both out of `raw_body`.
-                                if variant != CacheVariant::Gzip {
-                                    cache.insert(id_key, Arc::clone(&id_entry), global_max_bytes);
-                                }
-                                encoded_entry = Some((variant, gz));
-                                compressed
-                            }
-                            Err(_) => {
-                                parts
-                                    .headers
-                                    .insert(CONTENT_LENGTH, HeaderValue::from(raw_bytes.len()));
-                                cache.insert(id_key, Arc::clone(&id_entry), global_max_bytes);
-                                raw_bytes
-                            }
-                        }
-                    } else {
-                        parts
-                            .headers
-                            .insert(CONTENT_LENGTH, HeaderValue::from(raw_bytes.len()));
-                        let variant = if !has_non_identity_encoding(&parts.headers) {
-                            Some(CacheVariant::Identity)
-                        } else if is_gzip_encoded(&parts.headers) {
-                            Some(CacheVariant::Gzip)
-                        } else {
-                            None
-                        };
-                        match variant {
-                            Some(CacheVariant::Identity) => {
-                                cache.insert(id_key, Arc::clone(&id_entry), global_max_bytes);
-                            }
-                            Some(CacheVariant::Gzip) => {
-                                cache.insert(gzip_key, Arc::clone(&id_entry), global_max_bytes);
-                            }
-                            _ => {}
-                        }
-                        raw_bytes
-                    };
+                    // Stored codings are derived on the first hit, so that a flood of one-off
+                    // keys costs only the cheap dynamic gzip below.
+                    if !has_non_identity_encoding(&parts.headers) {
+                        cache.insert(id_key, Arc::clone(&id_entry), global_max_bytes);
+                    } else if is_gzip_encoded(&parts.headers) {
+                        cache.insert(gzip_key, Arc::clone(&id_entry), global_max_bytes);
+                    }
+                    drop(fill);
 
                     if let Some(leader) = collapse_leader.take() {
-                        leader.complete(Arc::clone(&id_entry), encoded_entry);
+                        leader.complete(Arc::clone(&id_entry), None);
                     }
                     rule.record(false, false, 0);
 
@@ -469,7 +413,14 @@ pub(crate) async fn execute_optimized_request(
                     parts
                         .headers
                         .insert(X_CACHE, HeaderValue::from_static(miss_label));
-                    return Response::from_parts(parts, full_response_body(final_bytes));
+                    return maybe_gzip_response_stream(
+                        Response::from_parts(parts, full_response_body(raw_bytes)),
+                        &method,
+                        client_wants_gzip && can_compress && !is_range,
+                        opt.gzip_enabled,
+                        opt.gzip_min_bytes,
+                    )
+                    .await;
                 }
                 BoundedCollect::Overflow(replayed) => {
                     if let Some(leader) = collapse_leader.take() {
@@ -588,7 +539,7 @@ async fn derive_variant(
         status: identity.status,
         headers,
         body: compressed,
-        raw_body: Some(identity.body.clone()),
+        raw_body: (variant == CacheVariant::Gzip).then(|| identity.body.clone()),
         ttl: identity.ttl,
         store_ttl: identity.store_ttl,
         created_at: identity.created_at,
@@ -609,6 +560,7 @@ async fn lookup_cached_entry(
     is_range: bool,
     gzip_min_bytes: usize,
     global_max_bytes: u64,
+    probe: Option<&DiskProbe>,
     now: Instant,
 ) -> LookupOutcome {
     let mut expired_candidate: Option<Arc<CachedResponse>> = None;
@@ -618,7 +570,7 @@ async fn lookup_cached_entry(
     let denser = wanted.filter(|variant| *variant != CacheVariant::Gzip);
     if let Some(variant) = denser
         && let Some(hit) = cache
-            .lookup(&id_key.with_variant(variant), global_max_bytes)
+            .lookup(&id_key.with_variant(variant), global_max_bytes, probe)
             .await
         && hit.is_fresh(now)
     {
@@ -626,7 +578,7 @@ async fn lookup_cached_entry(
     }
 
     if client_wants_gzip && !is_range {
-        if let Some(hit) = cache.lookup(gzip_key, global_max_bytes).await {
+        if let Some(hit) = cache.lookup(gzip_key, global_max_bytes, probe).await {
             if hit.is_fresh(now) {
                 if let Some(variant) = denser
                     && hit.raw_body.is_some()
@@ -646,7 +598,7 @@ async fn lookup_cached_entry(
             expired_candidate = Some(hit);
         }
 
-        if let Some(hit) = cache.lookup(id_key, global_max_bytes).await {
+        if let Some(hit) = cache.lookup(id_key, global_max_bytes, probe).await {
             if hit.is_fresh(now) {
                 if can_be_encoded(&hit, gzip_min_bytes) {
                     for variant in denser.into_iter().chain([CacheVariant::Gzip]) {
@@ -670,7 +622,7 @@ async fn lookup_cached_entry(
         };
     }
 
-    if let Some(hit) = cache.lookup(id_key, global_max_bytes).await {
+    if let Some(hit) = cache.lookup(id_key, global_max_bytes, probe).await {
         if hit.is_fresh(now) {
             if let Some(variant) = denser
                 && can_be_encoded(&hit, gzip_min_bytes)
@@ -684,7 +636,7 @@ async fn lookup_cached_entry(
         expired_candidate = Some(hit);
     }
 
-    if let Some(gz_hit) = cache.lookup(gzip_key, global_max_bytes).await {
+    if let Some(gz_hit) = cache.lookup(gzip_key, global_max_bytes, probe).await {
         if is_range && gz_hit.is_fresh(now) && gz_hit.raw_body.is_some() {
             return LookupOutcome::Fresh(identity_view(&gz_hit));
         }
@@ -959,8 +911,9 @@ fn spawn_background_refresh(task: BackgroundRefresh) {
                 .max_single_entry_bytes(task.global_max_bytes)
                 .min(opt.cache.max_object_bytes);
             let (mut parts, body) = resp.into_parts();
+            let mut fill = task.cache.fill_permit(task.global_max_bytes);
             if let BoundedCollect::Complete(raw_bytes) =
-                collect_body_bounded(body, max_entry_bytes).await
+                collect_body_bounded(body, max_entry_bytes, &mut fill).await
             {
                 strip_hop_by_hop_headers(&mut parts.headers);
                 if policy.strip_set_cookie {
@@ -1001,7 +954,13 @@ enum BoundedCollect {
     Failed(RespBody),
 }
 
-async fn collect_body_bounded(mut body: RespBody, max_bytes: u64) -> BoundedCollect {
+/// Overflows when the body is larger than `max_bytes` or the node's fill budget runs out, so
+/// the caller streams it through without storing it.
+async fn collect_body_bounded(
+    mut body: RespBody,
+    max_bytes: u64,
+    fill: &mut FillPermit,
+) -> BoundedCollect {
     if body.is_end_stream() {
         return BoundedCollect::Complete(Bytes::new());
     }
@@ -1017,7 +976,7 @@ async fn collect_body_bounded(mut body: RespBody, max_bytes: u64) -> BoundedColl
             Ok(frame) => {
                 if let Some(data) = frame.data_ref() {
                     total_bytes = total_bytes.saturating_add(data.len() as u64);
-                    if total_bytes > max_bytes {
+                    if total_bytes > max_bytes || !fill.reserve_up_to(total_bytes) {
                         frames.push_back(frame);
                         return BoundedCollect::Overflow(
                             ReplayResponseBody::new(frames, Some(body)).boxed(),

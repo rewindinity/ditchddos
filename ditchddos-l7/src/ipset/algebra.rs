@@ -119,18 +119,21 @@ impl RangeSet {
     }
 
     /// Sorts and drops repeated listings without merging, so that each listed entry can still be
-    /// judged on its own. Returns how many remain.
+    /// judged on its own. Returns how many remain, a listed range counting once per prefix of its
+    /// cover, as if it had been listed as those prefixes.
     pub fn dedup_listed(&mut self) -> usize {
-        if !self.normalized {
-            self.v4.sort_unstable();
-            self.v4.dedup();
-            self.v6.sort_unstable();
-            self.v6.dedup();
+        if self.normalized {
+            return self.v4.len() + self.v6.len();
         }
-        self.v4.len() + self.v6.len()
+        self.v4.sort_unstable();
+        self.v4.dedup();
+        self.v6.sort_unstable();
+        self.v6.dedup();
+        cidr_count(&self.v4) + cidr_count(&self.v6)
     }
 
-    /// How many of the ranges as listed meet `other`, and how many lie entirely inside it.
+    /// How many of the prefixes as listed meet `other`, and how many lie entirely inside it, a
+    /// listed range standing for the prefixes of its cover.
     #[must_use]
     pub fn listed_against(&self, other: &Self) -> (usize, usize) {
         let other = other.normalized_view();
@@ -285,13 +288,19 @@ fn against<T: Word>(ranges: &[(T, T)], other: &[(T, T)]) -> (usize, usize) {
     let mut touching = 0;
     let mut inside = 0;
     for &(start, end) in ranges {
-        let index = other.partition_point(|&(_, other_end)| other_end < start);
-        if let Some(&(other_start, other_end)) = other.get(index)
-            && other_start <= end
-        {
-            touching += 1;
-            inside += usize::from(other_start <= start && end <= other_end);
-        }
+        range_cidrs(start, end, |block, bits| {
+            let block_end = block
+                .checked_add_pow2(bits)
+                .and_then(Word::checked_sub_one)
+                .unwrap_or(T::MAX);
+            let index = other.partition_point(|&(_, other_end)| other_end < block);
+            if let Some(&(other_start, other_end)) = other.get(index)
+                && other_start <= block_end
+            {
+                touching += 1;
+                inside += usize::from(other_start <= block && block_end <= other_end);
+            }
+        });
     }
     (touching, inside)
 }
@@ -387,6 +396,20 @@ fn range_cidrs<T: Word>(mut start: T, end: T, mut each: impl FnMut(T, u32)) {
             Some(next) if next <= end && next > start => start = next,
             _ => return,
         }
+    }
+}
+
+/// How many prefixes [`range_to_networks`] would return, counted without building them.
+#[must_use]
+pub fn range_cover_len(start: IpAddr, end: IpAddr) -> Option<usize> {
+    match (start, end) {
+        (IpAddr::V4(start), IpAddr::V4(end)) if start <= end => {
+            Some(cidr_count(&[(u32::from(start), u32::from(end))]))
+        }
+        (IpAddr::V6(start), IpAddr::V6(end)) if start <= end => {
+            Some(cidr_count(&[(u128::from(start), u128::from(end))]))
+        }
+        _ => None,
     }
 }
 

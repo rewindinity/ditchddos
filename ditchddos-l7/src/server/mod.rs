@@ -1,8 +1,10 @@
 pub(crate) mod admin;
 mod connection;
 mod forwarded;
+mod h3_limit;
 pub mod handler;
 mod limits;
+pub(crate) use limits::descriptors;
 pub mod metadata;
 mod proxy_protocol;
 mod quic;
@@ -377,7 +379,7 @@ impl L7ServerBuilder {
         let quic_port = https_udp_addr.port();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-        let shared = tcp::Listening {
+        let shared = Arc::new(tcp::Listening {
             config_engine: self.config_engine.clone(),
             acme_challenges: Arc::clone(&acme_challenges),
             handler,
@@ -389,7 +391,7 @@ impl L7ServerBuilder {
             handshake_timeout: self.handshake_timeout,
             under_attack: under_attack.clone(),
             runtimes: Arc::default(),
-        };
+        });
         let http_task = spawn_all(http_listeners.into_iter().map(|listener| {
             tcp::run_http_tcp_listener(listener, shared.clone(), shutdown_rx.clone())
         }));

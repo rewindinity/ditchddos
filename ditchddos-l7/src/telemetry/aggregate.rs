@@ -1,10 +1,18 @@
-use super::event::{DomainRef, RequestEvent, TelemetryEvent};
+use super::event::{RequestEvent, TelemetryEvent};
+use super::worker::LOG_BATCH_ROWS;
 use crate::config::WafAction;
 use crate::ipset::IpSetManager;
-use std::collections::HashMap;
+use crate::striped::Striped;
+use dashmap::DashMap;
+use std::collections::{HashMap, VecDeque};
 use std::mem;
 use std::net::IpAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::SystemTime;
+
+/// What one node may hold of log rows waiting for the database, besides the row budget.
+const MAX_BUFFERED_LOG_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Counters {
@@ -16,18 +24,74 @@ pub struct Counters {
     pub bytes_transferred: u64,
 }
 
-impl Counters {
-    const fn count(&mut self, action: WafAction) {
-        self.total_requests += 1;
-        match action {
-            WafAction::Pass => self.pass_count += 1,
-            WafAction::Drop => self.drop_count += 1,
-            WafAction::FullDrop => self.fulldrop_count += 1,
-            WafAction::Challenge => self.challenge_count += 1,
-        }
+const PASS: usize = 0;
+const DROP: usize = 1;
+const FULLDROP: usize = 2;
+const CHALLENGE: usize = 3;
+const BYTES: usize = 4;
+
+/// One domain's counts since the last window. Requests count here on their own thread's stripe
+/// instead of queueing an event each, and the pipeline takes the sums once per window.
+#[derive(Debug, Default)]
+pub(crate) struct DomainTally(Striped<5>);
+
+impl DomainTally {
+    pub(super) fn count(&self, action: WafAction) {
+        let cell = match action {
+            WafAction::Pass => PASS,
+            WafAction::Drop => DROP,
+            WafAction::FullDrop => FULLDROP,
+            WafAction::Challenge => CHALLENGE,
+        };
+        self.0.add(cell, 1);
     }
 
-    const fn merge(&mut self, other: Self) {
+    pub(super) fn add_bytes(&self, bytes: u64) {
+        self.0.add(BYTES, bytes);
+    }
+
+    fn take(&self) -> Counters {
+        let [
+            pass_count,
+            drop_count,
+            fulldrop_count,
+            challenge_count,
+            bytes_transferred,
+        ] = [PASS, DROP, FULLDROP, CHALLENGE, BYTES].map(|cell| self.0.take(cell));
+        Counters {
+            total_requests: pass_count + drop_count + fulldrop_count + challenge_count,
+            pass_count,
+            drop_count,
+            fulldrop_count,
+            challenge_count,
+            bytes_transferred,
+        }
+    }
+}
+
+/// Keyed by the configured domain name, which bounds it by the configuration.
+#[derive(Debug, Default)]
+pub(crate) struct Tallies(DashMap<String, Arc<DomainTally>>);
+
+impl Tallies {
+    pub(super) fn domain(&self, name: &str) -> Arc<DomainTally> {
+        if let Some(tally) = self.0.get(name) {
+            return Arc::clone(&tally);
+        }
+        Arc::clone(&self.0.entry(name.to_owned()).or_default())
+    }
+
+    pub(super) fn take(&self) -> Vec<(String, Counters)> {
+        self.0
+            .iter()
+            .map(|entry| (entry.key().clone(), entry.value().take()))
+            .filter(|(_, counters)| *counters != Counters::default())
+            .collect()
+    }
+}
+
+impl Counters {
+    pub(super) const fn merge(&mut self, other: Self) {
         self.total_requests += other.total_requests;
         self.pass_count += other.pass_count;
         self.drop_count += other.drop_count;
@@ -98,52 +162,98 @@ impl UnsavedOverall {
     }
 }
 
+impl LogRecord {
+    fn weight(&self) -> usize {
+        let text = |value: &Option<String>| value.as_ref().map_or(0, String::len);
+        mem::size_of::<Self>()
+            + self.domain.len()
+            + self.method.len()
+            + self.url_path.len()
+            + text(&self.country_code)
+            + text(&self.asn)
+            + text(&self.user_agent)
+            + text(&self.ja4_hash)
+            + text(&self.matched_rule_id)
+    }
+}
+
+/// Log rows shipped to the writer and not yet stored, which count against the same budget as the
+/// buffered ones, so that a stalled database holds at most one budget of rows in all.
+#[derive(Debug, Default)]
+pub(super) struct LogsInFlight {
+    rows: AtomicUsize,
+    bytes: AtomicUsize,
+}
+
+impl LogsInFlight {
+    pub(super) fn release(&self, rows: usize, bytes: usize) {
+        self.rows.fetch_sub(rows, Ordering::Relaxed);
+        self.bytes.fetch_sub(bytes, Ordering::Relaxed);
+    }
+}
+
+/// A batch of log rows and the bytes they hold against the budget.
+#[derive(Debug)]
+pub(super) struct LogBatch {
+    pub(super) rows: Vec<LogRecord>,
+    pub(super) bytes: usize,
+}
+
 pub(super) struct Aggregator {
     ip_sets: Option<IpSetManager>,
     window_start: SystemTime,
-    counters: HashMap<String, Counters>,
-    logs: Vec<LogRecord>,
+    tallies: Arc<Tallies>,
+    logs: VecDeque<LogRecord>,
+    buffered_bytes: usize,
     max_buffered_logs: usize,
+    max_buffered_bytes: usize,
+    in_flight: Arc<LogsInFlight>,
     overflowed_logs: u64,
 }
 
 impl Aggregator {
-    pub(super) fn new(ip_sets: Option<IpSetManager>, max_buffered_logs: usize) -> Self {
+    pub(super) fn new(
+        ip_sets: Option<IpSetManager>,
+        max_buffered_logs: usize,
+        tallies: Arc<Tallies>,
+    ) -> Self {
         Self {
             ip_sets,
             window_start: SystemTime::now(),
-            counters: HashMap::new(),
-            logs: Vec::new(),
+            tallies,
+            logs: VecDeque::new(),
+            buffered_bytes: 0,
             max_buffered_logs,
+            max_buffered_bytes: MAX_BUFFERED_LOG_BYTES,
+            in_flight: Arc::default(),
             overflowed_logs: 0,
         }
     }
 
-    pub(super) fn apply(&mut self, event: TelemetryEvent) {
-        match event {
-            TelemetryEvent::Bytes { domain, bytes } => {
-                self.update(&domain, |counters| counters.bytes_transferred += bytes);
-            }
-            TelemetryEvent::Request(event) => {
-                self.update(&event.domain, |counters| counters.count(event.action));
-                self.buffer_log(event);
-            }
-        }
+    #[cfg(test)]
+    pub(super) const fn with_byte_budget(mut self, bytes: usize) -> Self {
+        self.max_buffered_bytes = bytes;
+        self
     }
 
-    fn update(&mut self, domain: &DomainRef, change: impl FnOnce(&mut Counters)) {
-        if let Some(counters) = self.counters.get_mut(domain.name()) {
-            change(counters);
-        } else {
-            let mut counters = Counters::default();
-            change(&mut counters);
-            self.counters.insert(domain.name().to_owned(), counters);
-        }
+    pub(super) fn in_flight(&self) -> Arc<LogsInFlight> {
+        Arc::clone(&self.in_flight)
+    }
+
+    fn over_budget(&self) -> bool {
+        self.logs.len() + self.in_flight.rows.load(Ordering::Relaxed) >= self.max_buffered_logs
+            || self.buffered_bytes + self.in_flight.bytes.load(Ordering::Relaxed)
+                >= self.max_buffered_bytes
+    }
+
+    pub(super) fn apply(&mut self, event: TelemetryEvent) {
+        let TelemetryEvent::Request(event) = event;
+        self.buffer_log(event);
     }
 
     fn buffer_log(&mut self, event: RequestEvent) {
-        let Some(detail) = event.detail else { return };
-        if self.logs.len() >= self.max_buffered_logs {
+        let detail = event.detail;
+        if self.over_budget() {
             self.overflowed_logs += 1;
             return;
         }
@@ -158,7 +268,7 @@ impl Aggregator {
             )
         });
 
-        self.logs.push(LogRecord {
+        let record = LogRecord {
             timestamp: detail.timestamp,
             domain: event.domain.name().to_owned(),
             client_ip,
@@ -170,17 +280,26 @@ impl Aggregator {
             user_agent: detail.user_agent,
             ja4_hash: detail.connection.ja4().map(|ja4| ja4.as_str().to_owned()),
             action_taken: event.action,
-            matched_rule_id: detail.matched_rule_id.map(Into::into),
+            matched_rule_id: detail.matched_rule_id.map(|id| id.to_string()),
             status_code: event.status,
-        });
+        };
+        self.buffered_bytes += record.weight();
+        self.logs.push_back(record);
     }
 
-    pub(super) const fn buffered_logs(&self) -> usize {
+    pub(super) fn buffered_logs(&self) -> usize {
         self.logs.len()
     }
 
-    pub(super) fn take_logs(&mut self) -> Vec<LogRecord> {
-        mem::take(&mut self.logs)
+    /// The oldest rows, at most [`LOG_BATCH_ROWS`], now counted as in flight until released.
+    pub(super) fn take_log_batch(&mut self) -> LogBatch {
+        let count = self.logs.len().min(LOG_BATCH_ROWS);
+        let rows: Vec<LogRecord> = self.logs.drain(..count).collect();
+        let bytes = rows.iter().map(LogRecord::weight).sum();
+        self.buffered_bytes -= bytes;
+        self.in_flight.rows.fetch_add(rows.len(), Ordering::Relaxed);
+        self.in_flight.bytes.fetch_add(bytes, Ordering::Relaxed);
+        LogBatch { rows, bytes }
     }
 
     pub(super) const fn take_overflowed_logs(&mut self) -> u64 {
@@ -189,8 +308,9 @@ impl Aggregator {
 
     pub(super) fn take_overall(&mut self, now: SystemTime) -> Vec<OverallRow> {
         let window_start = mem::replace(&mut self.window_start, now);
-        self.counters
-            .drain()
+        self.tallies
+            .take()
+            .into_iter()
             .map(|(domain, counters)| OverallRow {
                 domain,
                 window_start,
@@ -212,21 +332,12 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    fn counted(domain: &str, action: WafAction) -> TelemetryEvent {
-        TelemetryEvent::Request(RequestEvent {
-            domain: domain_ref(domain),
-            action,
-            status: 200,
-            detail: None,
-        })
-    }
-
     fn logged(connection: ConnectionMetadata) -> TelemetryEvent {
         TelemetryEvent::Request(RequestEvent {
             domain: domain_ref("a.example"),
             action: WafAction::FullDrop,
             status: 403,
-            detail: Some(Box::new(RequestDetail {
+            detail: Box::new(RequestDetail {
                 timestamp: SystemTime::UNIX_EPOCH,
                 client_ip: connection.client_ip(),
                 proxy_ip: None,
@@ -235,7 +346,7 @@ mod tests {
                 url_path: "/x".to_string(),
                 user_agent: Some("agent".to_string()),
                 matched_rule_id: Some("scanner".into()),
-            })),
+            }),
         })
     }
 
@@ -261,7 +372,7 @@ mod tests {
 
     #[test]
     fn every_action_has_its_own_counter_and_all_count_towards_the_total() {
-        let mut aggregator = Aggregator::new(None, 8);
+        let mut aggregator = Aggregator::new(None, 8, Arc::default());
         for action in [
             WafAction::Pass,
             WafAction::Pass,
@@ -274,16 +385,10 @@ mod tests {
             WafAction::FullDrop,
             WafAction::Challenge,
         ] {
-            aggregator.apply(counted("a.example", action));
+            aggregator.tallies.domain("a.example").count(action);
         }
-        aggregator.apply(TelemetryEvent::Bytes {
-            domain: domain_ref("a.example"),
-            bytes: 100,
-        });
-        aggregator.apply(TelemetryEvent::Bytes {
-            domain: domain_ref("a.example"),
-            bytes: 23,
-        });
+        aggregator.tallies.domain("a.example").add_bytes(100);
+        aggregator.tallies.domain("a.example").add_bytes(23);
 
         let rows = aggregator.take_overall(SystemTime::now());
 
@@ -303,9 +408,15 @@ mod tests {
 
     #[test]
     fn domains_are_counted_apart() {
-        let mut aggregator = Aggregator::new(None, 8);
-        aggregator.apply(counted("a.example", WafAction::Pass));
-        aggregator.apply(counted("b.example", WafAction::Drop));
+        let mut aggregator = Aggregator::new(None, 8, Arc::default());
+        aggregator
+            .tallies
+            .domain("a.example")
+            .count(WafAction::Pass);
+        aggregator
+            .tallies
+            .domain("b.example")
+            .count(WafAction::Drop);
 
         let mut rows = aggregator.take_overall(SystemTime::now());
         rows.sort_by(|left, right| left.domain.cmp(&right.domain));
@@ -318,11 +429,8 @@ mod tests {
 
     #[test]
     fn a_domain_seen_only_through_its_bytes_still_gets_a_row() {
-        let mut aggregator = Aggregator::new(None, 8);
-        aggregator.apply(TelemetryEvent::Bytes {
-            domain: domain_ref("a.example"),
-            bytes: 7,
-        });
+        let mut aggregator = Aggregator::new(None, 8, Arc::default());
+        aggregator.tallies.domain("a.example").add_bytes(7);
 
         let rows = aggregator.take_overall(SystemTime::now());
 
@@ -332,13 +440,19 @@ mod tests {
 
     #[test]
     fn windows_join_up_and_counters_restart() {
-        let mut aggregator = Aggregator::new(None, 8);
+        let mut aggregator = Aggregator::new(None, 8, Arc::default());
         let first_end = SystemTime::UNIX_EPOCH + Duration::from_secs(10);
         let second_end = SystemTime::UNIX_EPOCH + Duration::from_secs(20);
 
-        aggregator.apply(counted("a.example", WafAction::Pass));
+        aggregator
+            .tallies
+            .domain("a.example")
+            .count(WafAction::Pass);
         let first = aggregator.take_overall(first_end);
-        aggregator.apply(counted("a.example", WafAction::Pass));
+        aggregator
+            .tallies
+            .domain("a.example")
+            .count(WafAction::Pass);
         let second = aggregator.take_overall(second_end);
 
         assert_eq!(first[0].window_end, first_end);
@@ -349,14 +463,14 @@ mod tests {
 
     #[test]
     fn an_idle_window_has_no_rows() {
-        let mut aggregator = Aggregator::new(None, 8);
+        let mut aggregator = Aggregator::new(None, 8, Arc::default());
 
         assert!(aggregator.take_overall(SystemTime::now()).is_empty());
     }
 
     #[test]
     fn log_records_resolve_the_connection_off_the_request_path() {
-        let mut aggregator = Aggregator::new(None, 8);
+        let mut aggregator = Aggregator::new(None, 8, Arc::default());
         let ja4 = Ja4Fingerprint::from("t13d1516h2_8daaf6152771_e5627efa2ab1".to_string());
         aggregator.apply(logged(ConnectionMetadata::tls(
             peer("[::ffff:192.0.2.9]:1000"),
@@ -367,7 +481,7 @@ mod tests {
             Some(ja4.clone()),
         )));
 
-        let logs = aggregator.take_logs();
+        let logs = aggregator.take_log_batch().rows;
 
         assert_eq!(
             logs,
@@ -392,17 +506,21 @@ mod tests {
 
     #[test]
     fn plaintext_connections_log_no_ja4() {
-        let mut aggregator = Aggregator::new(None, 8);
+        let mut aggregator = Aggregator::new(None, 8, Arc::default());
         aggregator.apply(logged(plaintext("198.51.100.1:1000")));
 
-        assert_eq!(aggregator.take_logs()[0].ja4_hash, None);
+        assert_eq!(aggregator.take_log_batch().rows[0].ja4_hash, None);
     }
 
     #[test]
     fn the_log_buffer_is_bounded_but_counters_keep_counting() {
-        let mut aggregator = Aggregator::new(None, 2);
+        let mut aggregator = Aggregator::new(None, 2, Arc::default());
 
         for _ in 0..5 {
+            aggregator
+                .tallies
+                .domain("a.example")
+                .count(WafAction::FullDrop);
             aggregator.apply(logged(plaintext("198.51.100.1:1000")));
         }
 
@@ -411,6 +529,49 @@ mod tests {
         assert_eq!(aggregator.take_overflowed_logs(), 0);
         let rows = aggregator.take_overall(SystemTime::now());
         assert_eq!(rows[0].counters.total_requests, 5);
+    }
+
+    #[test]
+    fn shipped_rows_and_bytes_count_against_the_budget_until_released() {
+        let mut aggregator = Aggregator::new(None, 3, Arc::default());
+        for _ in 0..3 {
+            aggregator.apply(logged(plaintext("198.51.100.1:1000")));
+        }
+        let batch = aggregator.take_log_batch();
+        assert_eq!(batch.rows.len(), 3);
+        aggregator.apply(logged(plaintext("198.51.100.1:1000")));
+        assert_eq!(
+            aggregator.buffered_logs(),
+            0,
+            "the shipped rows still fill the budget"
+        );
+
+        aggregator
+            .in_flight()
+            .release(batch.rows.len(), batch.bytes);
+        aggregator.apply(logged(plaintext("198.51.100.1:1000")));
+        assert_eq!(aggregator.buffered_logs(), 1);
+        assert_eq!(aggregator.take_overflowed_logs(), 1);
+    }
+
+    #[test]
+    fn the_byte_budget_bounds_rows_before_the_row_budget_does() {
+        let mut aggregator = Aggregator::new(None, 1000, Arc::default()).with_byte_budget(1);
+        aggregator.apply(logged(plaintext("198.51.100.1:1000")));
+        aggregator.apply(logged(plaintext("198.51.100.1:1000")));
+        assert_eq!(aggregator.buffered_logs(), 1);
+        assert_eq!(aggregator.take_overflowed_logs(), 1);
+    }
+
+    #[test]
+    fn batches_never_exceed_the_batch_size() {
+        let mut aggregator = Aggregator::new(None, LOG_BATCH_ROWS + 5, Arc::default());
+        for _ in 0..LOG_BATCH_ROWS + 5 {
+            aggregator.apply(logged(plaintext("198.51.100.1:1000")));
+        }
+        assert_eq!(aggregator.take_log_batch().rows.len(), LOG_BATCH_ROWS);
+        assert_eq!(aggregator.take_log_batch().rows.len(), 5);
+        assert_eq!(aggregator.buffered_logs(), 0);
     }
 
     #[test]

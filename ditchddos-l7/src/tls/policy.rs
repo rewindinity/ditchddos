@@ -235,7 +235,7 @@ impl ResolvesServerCert for DynamicSniResolver {
         }
 
         let cfg = self.config_engine.load();
-        let Some(domain_cfg) = cfg.find_domain(&sni) else {
+        let Some(domain_cfg) = self.config_engine.find_domain(&cfg, &sni) else {
             debug!(sni = %sni, "Rejecting TLS ClientHello: domain not configured");
             return None;
         };
@@ -448,11 +448,12 @@ impl TlsPolicyMatrix {
         }
 
         let cfg = self.config_engine.load();
-        let domain_cfg =
-            cfg.find_domain(&canonical_sni)
-                .ok_or_else(|| TlsPolicyRejection::UnknownDomain {
-                    sni: canonical_sni.clone(),
-                })?;
+        let domain_cfg = self
+            .config_engine
+            .find_domain(&cfg, &canonical_sni)
+            .ok_or_else(|| TlsPolicyRejection::UnknownDomain {
+                sni: canonical_sni.clone(),
+            })?;
 
         let enabled_ver = match TlsVersionPolicy::from_protocols(&domain_cfg.protocols) {
             TlsVersionPolicy::Tls12And13 => EnabledTlsVersions::Tls12And13,

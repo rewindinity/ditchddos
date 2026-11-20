@@ -4,6 +4,7 @@ use base64::engine::general_purpose::STANDARD;
 use http::HeaderMap;
 use http::header::COOKIE;
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
@@ -13,6 +14,17 @@ static BUILTIN_TARGETS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
         .collect()
 });
+
+static BUILTIN_MAX_LEN: LazyLock<usize> = LazyLock::new(|| {
+    BUILTIN_TARGETS
+        .iter()
+        .map(|target| target.len())
+        .max()
+        .unwrap_or(0)
+});
+
+/// A C string ends at its first NUL; later cuts only matter to code that splits on them again.
+const MAX_NUL_CUTS: usize = 4;
 
 /// Names that are attacks even without a directory part, as no site serves them from a root or
 /// reaches them by traversal for a good reason. Anything shorter would block `?next=/index.php`.
@@ -62,19 +74,28 @@ pub enum Placement {
 #[derive(Debug, Clone, Default)]
 pub struct LfiTargets {
     extra: HashSet<String>,
+    extra_max_len: usize,
 }
 
 impl LfiTargets {
     /// Entries that normalize to nothing, such as a bare `..`, are skipped.
     #[must_use]
     pub fn with_extra<'a>(extra: impl IntoIterator<Item = &'a str>) -> Self {
+        let extra: HashSet<String> = extra.into_iter().filter_map(normalize_target).collect();
+        let extra_max_len = extra.iter().map(String::len).max().unwrap_or(0);
         Self {
-            extra: extra.into_iter().filter_map(normalize_target).collect(),
+            extra,
+            extra_max_len,
         }
     }
 
+    fn max_len(&self) -> usize {
+        (*BUILTIN_MAX_LEN).max(self.extra_max_len)
+    }
+
     fn contains(&self, target: &str) -> bool {
-        BUILTIN_TARGETS.contains(target) || self.extra.contains(target)
+        target.len() <= self.max_len()
+            && (BUILTIN_TARGETS.contains(target) || self.extra.contains(target))
     }
 
     #[must_use]
@@ -449,6 +470,14 @@ impl Class {
     }
 }
 
+thread_local! {
+    /// Reused across values, as a value can be a form field of up to a megabyte.
+    static CHARS: RefCell<Vec<(char, Class)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A larger buffer is dropped after use rather than kept by every worker.
+const KEPT_CHARS: usize = 1 << 14;
+
 struct Analysis {
     /// Lower-case names joined by `/`, without empty segments.
     canon: String,
@@ -475,8 +504,24 @@ impl Analysis {
             || matches!(expanded, Cow::Owned(_))
             || matches!(bytes, Cow::Owned(_));
         let text = String::from_utf8_lossy(&bytes);
-        let chars: Vec<(char, Class)> = text.chars().map(|c| (c, Class::of(c))).collect();
+        CHARS.with_borrow_mut(|chars| {
+            chars.clear();
+            chars.extend(text.chars().map(|c| (c, Class::of(c))));
+            let analysis = Self::of_chars(raw, &decoded, evasive_encoding, &text, chars);
+            if chars.capacity() > KEPT_CHARS {
+                *chars = Vec::new();
+            }
+            analysis
+        })
+    }
 
+    fn of_chars(
+        raw: &[u8],
+        decoded: &Decoded,
+        evasive_encoding: bool,
+        text: &str,
+        chars: &[(char, Class)],
+    ) -> Self {
         let start = chars
             .iter()
             .position(|&(_, class)| !matches!(class, Class::Space | Class::Control))
@@ -495,7 +540,7 @@ impl Analysis {
             canon: String::with_capacity(text.len()),
             cuts: Vec::new(),
             root_len: 0,
-            traversal: decoded.overlong || has_nibble_escapes(raw) || has_traversal(&chars),
+            traversal: decoded.overlong || has_nibble_escapes(raw) || has_traversal(chars),
             junk: evasive_encoding
                 || chars.iter().any(|&(_, class)| {
                     matches!(class, Class::Junk | Class::Control | Class::Question)
@@ -509,7 +554,7 @@ impl Analysis {
             wrapper: is_wrapper(text.trim_start_matches(|c: char| c.is_whitespace() || c == '/')),
             unc: is_unc(text.trim_start_matches(|c: char| c.is_whitespace() || c.is_control())),
         };
-        analysis.build_canon(&chars);
+        analysis.build_canon(chars);
         analysis.junk |= analysis
             .canon
             .split('/')
@@ -582,7 +627,12 @@ impl Analysis {
     fn reaches_target(&self, placement: Placement, targets: &LfiTargets) -> bool {
         let suspicious =
             self.traversal || self.junk || (placement == Placement::Value && self.absolute);
-        let ends = self.cuts.iter().copied().chain([self.canon.len()]);
+        let ends = self
+            .cuts
+            .iter()
+            .copied()
+            .take(MAX_NUL_CUTS)
+            .chain([self.canon.len()]);
         for end in ends {
             let canon = &self.canon[..end];
             if placement == Placement::Value
@@ -607,12 +657,25 @@ impl Analysis {
     }
 }
 
+/// Linear in `canon`: dictionary lookups stop at the longest target, a session file depends only on
+/// the last two names, and a `/proc` target only on the names after `proc`.
 fn ends_in_target(canon: &str, targets: &LfiTargets) -> bool {
-    let hit = |suffix: &str| targets.contains(suffix) || is_structural_target(suffix);
-    hit(canon)
-        || canon
-            .match_indices('/')
-            .any(|(slash, _)| hit(&canon[slash + 1..]))
+    let max_len = targets.max_len();
+    let starts = || {
+        canon
+            .rmatch_indices('/')
+            .map(|(slash, _)| slash + 1)
+            .chain([0])
+    };
+    starts()
+        .map(|start| &canon[start..])
+        .take_while(|suffix| suffix.len() <= max_len)
+        .any(|suffix| targets.contains(suffix))
+        || is_session_file(canon)
+        || starts().any(|start| {
+            let suffix = &canon[start..];
+            suffix.starts_with("proc/") && is_proc_target(suffix)
+        })
 }
 
 /// `%%32%%66` splits an escape into nibbles, which only serves to slip `.` and `/` past a filter.

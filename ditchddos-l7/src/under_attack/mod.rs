@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
 use tokio::sync::watch;
@@ -255,6 +255,16 @@ struct Derived {
     config: Arc<DitchConfig>,
 }
 
+impl Inner {
+    fn bump(&self) {
+        self.generation.send_modify(|generation| {
+            *generation += 1;
+            self.current_generation
+                .store(*generation, Ordering::Release);
+        });
+    }
+}
+
 struct Inner {
     shared: Store,
     local: Store,
@@ -264,6 +274,8 @@ struct Inner {
     derived: ArcSwapOption<Derived>,
     building: Mutex<()>,
     generation: watch::Sender<u64>,
+    /// `generation` for the request path, which a watch would read under a lock.
+    current_generation: AtomicU64,
     l3_incident: AtomicBool,
 }
 
@@ -313,6 +325,7 @@ impl UnderAttack {
                 derived: ArcSwapOption::empty(),
                 building: Mutex::new(()),
                 generation: watch::channel(0).0,
+                current_generation: AtomicU64::new(0),
                 l3_incident: AtomicBool::new(false),
             }),
         }
@@ -553,9 +566,7 @@ impl UnderAttack {
             }
         }
         self.inner.active.store(Arc::new(active));
-        self.inner
-            .generation
-            .send_modify(|generation| *generation += 1);
+        self.inner.bump();
         transitions
     }
 
@@ -575,9 +586,7 @@ impl UnderAttack {
     pub fn set_l3_incident(&self, open: bool) {
         if self.inner.l3_incident.swap(open, Ordering::Relaxed) != open {
             info!(open, "L3 incident changes the XDP limits");
-            self.inner
-                .generation
-                .send_modify(|generation| *generation += 1);
+            self.inner.bump();
         }
     }
 
@@ -585,11 +594,12 @@ impl UnderAttack {
     /// copy with each such domain tightened, built once per change.
     #[must_use]
     pub fn derive(&self, base: &Arc<DitchConfig>) -> Arc<DitchConfig> {
+        // Read before `active`, which is stored before the bump, so a build is never older than its tag.
+        let generation = self.inner.current_generation.load(Ordering::Acquire);
         let active = self.inner.active.load();
         if active.is_empty() {
             return Arc::clone(base);
         }
-        let generation = *self.inner.generation.borrow();
         let fresh = |derived: &Derived| {
             Arc::ptr_eq(&derived.base, base) && derived.generation == generation
         };

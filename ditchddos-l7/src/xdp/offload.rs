@@ -63,13 +63,22 @@ pub fn xdp_only_sets(
         .collect()
 }
 
-/// Rechecks every second, so L7 loads a set again soon after XDP stops enforcing it.
+/// Rechecks every second, and at once when a pin appears or goes, which is how a detach shows,
+/// so L7 loads a set again soon after XDP stops enforcing it.
 pub fn spawn_offload(maps: Arc<XdpMaps>, engine: ConfigEngine, ip_sets: IpSetManager) {
+    let pins_changed = Arc::new(tokio::sync::Notify::new());
+    watch_pins(maps.pin_dir().to_path_buf(), Arc::clone(&pins_changed));
     tokio::spawn(async move {
         let mut ticks = tokio::time::interval(RECHECK);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
-            ticks.tick().await;
+            tokio::select! {
+                _ = ticks.tick() => {}
+                () = pins_changed.notified() => {
+                    let checking = Arc::clone(&maps);
+                    let _ = tokio::task::spawn_blocking(move || checking.recheck_enforcement()).await;
+                }
+            }
             let config = engine.load();
             let wanted = xdp_only_sets(&config, maps.is_enforcing(), maps.sync_status().as_ref());
             drop(config);
@@ -89,6 +98,52 @@ pub fn spawn_offload(maps: Arc<XdpMaps>, engine: ConfigEngine, ip_sets: IpSetMan
             }
         }
     });
+}
+
+/// A thread blocked on inotify for the pin directory. Without inotify the loop only polls.
+fn watch_pins(pin_dir: std::path::PathBuf, changed: Arc<tokio::sync::Notify>) {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(path) = std::ffi::CString::new(pin_dir.as_os_str().as_bytes()) else {
+        return;
+    };
+    let spawned = std::thread::Builder::new()
+        .name("xdp-pin-watch".to_string())
+        .spawn(move || {
+            // SAFETY: plain syscalls on a descriptor owned by this thread, with a valid path and
+            // a buffer of the length given.
+            unsafe {
+                let fd = libc::inotify_init1(libc::IN_CLOEXEC);
+                if fd < 0 {
+                    return;
+                }
+                let mask = libc::IN_CREATE
+                    | libc::IN_DELETE
+                    | libc::IN_MOVED_FROM
+                    | libc::IN_MOVED_TO
+                    | libc::IN_DELETE_SELF;
+                if libc::inotify_add_watch(fd, path.as_ptr(), mask) < 0 {
+                    libc::close(fd);
+                    return;
+                }
+                let mut events = [0u8; 4096];
+                loop {
+                    let read = libc::read(fd, events.as_mut_ptr().cast(), events.len());
+                    if read > 0 {
+                        changed.notify_one();
+                    } else if read < 0
+                        && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+                    {
+                        continue;
+                    } else {
+                        break;
+                    }
+                }
+                libc::close(fd);
+            }
+        });
+    if let Err(err) = spawned {
+        warn!(%err, "Watching the XDP pins only by polling");
+    }
 }
 
 #[cfg(test)]

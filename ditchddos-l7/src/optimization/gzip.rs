@@ -14,9 +14,10 @@ use http_body_util::BodyExt;
 use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::pin::Pin;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use tokio::io::{AsyncBufRead, AsyncRead, ReadBuf};
+use tokio::sync::Semaphore;
 
 const GZIP_STREAM_CHUNK_BYTES: usize = 16 * 1024;
 /// Responses compressed as they pass are compressed again for every request, so they trade a
@@ -295,9 +296,31 @@ pub(crate) fn apply_encoded_response_headers(
     }
 }
 
-/// Compresses a whole body for the cache.
+/// Compresses a whole body for the cache. Fails with `WouldBlock` while the node already runs
+/// as many stored-level compressions as half its cores, so a miss flood cannot fill the
+/// blocking pool; the caller then serves what it already has.
 pub(crate) async fn compress_bytes(variant: CacheVariant, input: Bytes) -> io::Result<Bytes> {
-    compress_off_reactor(input, move |input| compress_stored(variant, input)).await
+    if input.len() <= INLINE_COMPRESS_MAX_BYTES {
+        return compress_stored(variant, &input);
+    }
+    let permit = stored_compressions()
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| io::Error::from(io::ErrorKind::WouldBlock))?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        compress_stored(variant, &input)
+    })
+    .await
+    .map_err(io::Error::other)?
+}
+
+fn stored_compressions() -> &'static Arc<Semaphore> {
+    static PERMITS: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    PERMITS.get_or_init(|| {
+        let cores = std::thread::available_parallelism().map_or(2, std::num::NonZero::get);
+        Arc::new(Semaphore::new((cores / 2).max(1)))
+    })
 }
 
 async fn compress_gzip_dynamic(input: Bytes) -> io::Result<Bytes> {

@@ -8,7 +8,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use thiserror::Error;
 use tokio::sync::{Mutex, watch};
 use tracing::{info, warn};
@@ -18,7 +18,8 @@ use ip_network::IpNetwork;
 pub use algebra::{RangeSet, range_to_networks};
 pub(crate) use parser::{CidrLine, classify_cidr_line};
 pub use parser::{
-    InvalidCidrLine, ParsedCidrList, parse_cidr_entry, parse_cidr_list, parse_range_entry,
+    InvalidCidrLine, MAX_SET_PREFIXES, ParsedCidrList, cidr_list_acceptable, parse_cidr_entry,
+    parse_cidr_list, parse_range_entry,
 };
 pub use snapshot::{IpSetCategory, IpSetInfo, IpSetLookup, IpSetSnapshot};
 
@@ -60,6 +61,9 @@ pub enum IpSetError {
         second: PathBuf,
     },
 
+    #[error("IP set file `{path}` expands to more than {limit} prefixes")]
+    TooManyPrefixes { path: PathBuf, limit: usize },
+
     #[error("IP set loader task failed: {0}")]
     LoaderTask(#[from] tokio::task::JoinError),
 
@@ -91,6 +95,102 @@ struct Inner {
     /// Stops a slower, older reload from overwriting the result of a newer one.
     reload_lock: Mutex<()>,
     changes: watch::Sender<()>,
+    built: std::sync::Mutex<Option<Built>>,
+    parsed: ParseCache,
+}
+
+/// Each list file's networks as last parsed, so that a reload parses only the files that changed.
+/// It holds a second copy of every list, which is what a rebuild after one feed refresh saves.
+type ParseCache = Arc<std::sync::Mutex<HashMap<PathBuf, ParsedFile>>>;
+
+#[derive(Debug)]
+struct ParsedFile {
+    stamp: FileStamp,
+    networks: Arc<[IpNetwork]>,
+    invalid_lines: usize,
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::metadata(path).ok()?;
+    Some(FileStamp {
+        path: path.to_path_buf(),
+        len: meta.len(),
+        modified: meta.modified().ok(),
+        changed: (meta.ctime(), meta.ctime_nsec()),
+        ino: meta.ino(),
+    })
+}
+
+/// What the current snapshot was built from, so that a reload with nothing changed keeps it.
+#[derive(Debug)]
+struct Built {
+    stamps: Vec<FileStamp>,
+    xdp_only: BTreeSet<SetKey>,
+    started: SystemTime,
+    report: IpSetReloadReport,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileStamp {
+    path: PathBuf,
+    len: u64,
+    modified: Option<SystemTime>,
+    changed: (i64, i64),
+    ino: u64,
+}
+
+/// Timestamps are as coarse as the kernel tick, so a file written in the same tick as the last
+/// build might have changed without its stamp showing it.
+const RACY_WINDOW: Duration = Duration::from_secs(2);
+
+fn stamp_files(sources: &IpSetSources, agents_dir: Option<&Path>) -> Option<Vec<FileStamp>> {
+    use std::os::unix::fs::MetadataExt;
+    let mut paths = Vec::new();
+    for (_, dir) in sources {
+        paths.extend(list_cidr_files(dir).ok()?);
+    }
+    if let Some(dir) = agents_dir {
+        match fs::read_dir(dir) {
+            Ok(entries) => {
+                for entry in entries {
+                    let path = entry.ok()?.path();
+                    if path.is_dir() {
+                        for file in fs::read_dir(&path).ok()? {
+                            paths.push(file.ok()?.path());
+                        }
+                    }
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+    }
+    paths.sort();
+    paths
+        .into_iter()
+        .map(|path| {
+            let meta = fs::metadata(&path).ok()?;
+            Some(FileStamp {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+                changed: (meta.ctime(), meta.ctime_nsec()),
+                ino: meta.ino(),
+                path,
+            })
+        })
+        .collect()
+}
+
+impl Built {
+    fn unchanged(&self, stamps: &[FileStamp], xdp_only: &BTreeSet<SetKey>) -> bool {
+        let settled = self.started.checked_sub(RACY_WINDOW);
+        self.xdp_only == *xdp_only
+            && self.stamps == stamps
+            && stamps.iter().all(|stamp| {
+                matches!((stamp.modified, settled), (Some(modified), Some(settled)) if modified < settled)
+            })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -122,8 +222,27 @@ impl IpSetManager {
         ];
 
         let agents_dir = Some(layout.agents_dir().to_path_buf());
-        let (snapshot, _) =
-            build_off_runtime(sources.clone(), agents_dir.clone(), BTreeSet::new(), 1).await?;
+        let started = SystemTime::now();
+        let stamps = {
+            let (sources, agents_dir) = (sources.clone(), agents_dir.clone());
+            tokio::task::spawn_blocking(move || stamp_files(&sources, agents_dir.as_deref()))
+                .await?
+        };
+        let parsed = ParseCache::default();
+        let (snapshot, report) = build_off_runtime(
+            sources.clone(),
+            agents_dir.clone(),
+            BTreeSet::new(),
+            1,
+            Arc::clone(&parsed),
+        )
+        .await?;
+        let built = stamps.map(|stamps| Built {
+            stamps,
+            xdp_only: BTreeSet::new(),
+            started,
+            report,
+        });
         Ok(Self {
             inner: Arc::new(Inner {
                 sources,
@@ -132,6 +251,8 @@ impl IpSetManager {
                 current: ArcSwap::from_pointee(snapshot),
                 reload_lock: Mutex::new(()),
                 changes: watch::Sender::new(()),
+                built: std::sync::Mutex::new(built),
+                parsed,
             }),
         })
     }
@@ -164,12 +285,46 @@ impl IpSetManager {
         let sources = self.inner.sources.clone();
         let agents_dir = self.inner.agents_dir.clone();
         let xdp_only = BTreeSet::clone(&self.inner.xdp_only.load());
-        let (snapshot, report) =
-            build_off_runtime(sources, agents_dir, xdp_only, generation).await?;
+        let started = SystemTime::now();
+        let stamps = {
+            let (sources, agents_dir) = (sources.clone(), agents_dir.clone());
+            tokio::task::spawn_blocking(move || stamp_files(&sources, agents_dir.as_deref()))
+                .await?
+        };
+        if let Some(stamps) = &stamps
+            && let Some(built) = self.built().as_ref()
+            && built.unchanged(stamps, &xdp_only)
+        {
+            return Ok(IpSetReloadReport {
+                elapsed: Duration::ZERO,
+                ..built.report.clone()
+            });
+        }
+        let (snapshot, report) = build_off_runtime(
+            sources,
+            agents_dir,
+            xdp_only.clone(),
+            generation,
+            Arc::clone(&self.inner.parsed),
+        )
+        .await?;
 
         self.inner.current.store(Arc::new(snapshot));
         self.inner.changes.send_replace(());
+        *self.built() = stamps.map(|stamps| Built {
+            stamps,
+            xdp_only,
+            started,
+            report: report.clone(),
+        });
         Ok(report)
+    }
+
+    fn built(&self) -> std::sync::MutexGuard<'_, Option<Built>> {
+        self.inner
+            .built
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Leaves these sets out of the L7 table from now on, and reloads if that changes anything.
@@ -199,9 +354,16 @@ async fn build_off_runtime(
     agents_dir: Option<PathBuf>,
     xdp_only: BTreeSet<SetKey>,
     generation: u64,
+    parsed: ParseCache,
 ) -> Result<(IpSetSnapshot, IpSetReloadReport), IpSetError> {
     tokio::task::spawn_blocking(move || {
-        build_snapshot(&sources, agents_dir.as_deref(), &xdp_only, generation)
+        build_snapshot(
+            &sources,
+            agents_dir.as_deref(),
+            &xdp_only,
+            generation,
+            &parsed,
+        )
     })
     .await?
 }
@@ -211,13 +373,20 @@ fn build_snapshot(
     agents_dir: Option<&Path>,
     xdp_only: &BTreeSet<SetKey>,
     generation: u64,
+    parsed: &ParseCache,
 ) -> Result<(IpSetSnapshot, IpSetReloadReport), IpSetError> {
     let started = Instant::now();
 
     let mut loaded = Vec::new();
     for (category, dir) in sources {
-        load_category(*category, dir, xdp_only, &mut loaded)?;
+        load_category(*category, dir, xdp_only, parsed, &mut loaded)?;
     }
+    let listed: std::collections::HashSet<&Path> =
+        loaded.iter().map(|set| set.info.path.as_path()).collect();
+    parsed
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain(|path, _| listed.contains(path.as_path()));
 
     let agents = match agents_dir {
         Some(dir) => Arc::new(crate::agents::AgentSnapshot::build(
@@ -255,6 +424,7 @@ fn load_category(
     category: IpSetCategory,
     dir: &Path,
     xdp_only: &BTreeSet<SetKey>,
+    parsed: &ParseCache,
     loaded: &mut Vec<LoadedSet>,
 ) -> Result<(), IpSetError> {
     let mut seen: HashMap<String, PathBuf> = HashMap::new();
@@ -272,10 +442,10 @@ fn load_category(
                     invalid_lines: 0,
                     in_l7: false,
                 },
-                networks: Vec::new(),
+                networks: Arc::from([]),
             }
         } else {
-            load_set(category, path)?
+            load_set(category, path, parsed)?
         };
 
         // Names are matched case-insensitively, so `pl.cidr` and `PL.cidr` would be ambiguous.
@@ -329,6 +499,12 @@ fn parse_file(path: &Path) -> Result<ParsedCidrList, IpSetError> {
     })?;
     // Lossy, because list headers are often Latin-1. Damaged entries still fail to parse.
     let parsed = parse_cidr_list(&String::from_utf8_lossy(&bytes));
+    if parsed.too_many_prefixes {
+        return Err(IpSetError::TooManyPrefixes {
+            path: path.to_path_buf(),
+            limit: MAX_SET_PREFIXES,
+        });
+    }
 
     match parsed.first_invalid {
         Some(first_invalid) if parsed.networks.is_empty() => Err(IpSetError::NoValidEntries {
@@ -370,6 +546,17 @@ pub(crate) fn read_networks_with(
         } else {
             &text
         };
+        let cost = match classify_cidr_line(text) {
+            CidrLine::Network(_) => 1,
+            CidrLine::Range(start, end) => algebra::range_cover_len(start, end).unwrap_or(0),
+            CidrLine::Blank | CidrLine::Invalid(_) => 0,
+        };
+        if count + cost > MAX_SET_PREFIXES {
+            return Err(IpSetError::TooManyPrefixes {
+                path: path.to_path_buf(),
+                limit: MAX_SET_PREFIXES,
+            });
+        }
         match classify_cidr_line(text) {
             CidrLine::Blank => {}
             CidrLine::Network(network) => {
@@ -401,18 +588,59 @@ pub(crate) fn read_networks_with(
     }
 }
 
-fn load_set(category: IpSetCategory, path: PathBuf) -> Result<LoadedSet, IpSetError> {
-    let parsed = parse_file(&path)?;
-
-    if let Some(first_invalid) = parsed.first_invalid {
-        warn!(
-            path = %path.display(),
-            invalid_lines = parsed.invalid_lines,
-            first_line = first_invalid.line,
-            first_text = ?first_invalid.text,
-            "Skipped unparseable lines in IP set file"
-        );
-    }
+fn load_set(
+    category: IpSetCategory,
+    path: PathBuf,
+    cache: &ParseCache,
+) -> Result<LoadedSet, IpSetError> {
+    let lock = || {
+        cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    let stamp = file_stamp(&path);
+    let cached = stamp.as_ref().and_then(|stamp| {
+        lock()
+            .get(&path)
+            .filter(|known| known.stamp == *stamp)
+            .map(|known| (Arc::clone(&known.networks), known.invalid_lines))
+    });
+    let (networks, invalid_lines) = match cached {
+        Some(hit) => hit,
+        None => {
+            let parsed = parse_file(&path)?;
+            if let Some(first_invalid) = &parsed.first_invalid {
+                warn!(
+                    path = %path.display(),
+                    invalid_lines = parsed.invalid_lines,
+                    first_line = first_invalid.line,
+                    first_text = ?first_invalid.text,
+                    "Skipped unparseable lines in IP set file"
+                );
+            }
+            let networks: Arc<[IpNetwork]> = parsed.networks.into();
+            // A file changed in the same timestamp tick could look unchanged later.
+            let settled = stamp.as_ref().is_some_and(|stamp| {
+                stamp
+                    .modified
+                    .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+                    .is_some_and(|age| age >= RACY_WINDOW)
+            });
+            if let Some(stamp) = stamp.filter(|_| settled)
+                && file_stamp(&path).as_ref() == Some(&stamp)
+            {
+                lock().insert(
+                    path.clone(),
+                    ParsedFile {
+                        stamp,
+                        networks: Arc::clone(&networks),
+                        invalid_lines: parsed.invalid_lines,
+                    },
+                );
+            }
+            (networks, parsed.invalid_lines)
+        }
+    };
 
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
     Ok(LoadedSet {
@@ -422,10 +650,10 @@ fn load_set(category: IpSetCategory, path: PathBuf) -> Result<LoadedSet, IpSetEr
             path,
             ipv4_prefixes: 0,
             ipv6_prefixes: 0,
-            invalid_lines: parsed.invalid_lines,
+            invalid_lines,
             in_l7: true,
         },
-        networks: parsed.networks,
+        networks,
     })
 }
 
@@ -486,6 +714,76 @@ pub fn asn_set_name(raw: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rebuild_parses_only_the_files_that_changed() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let layout = DirectoryLayout::new(tmp.path());
+        layout.ensure_directories().expect("dirs");
+        let geoip = layout.ipsets_geoip_dir().to_path_buf();
+        let old = SystemTime::now() - Duration::from_secs(3600);
+        let write = |name: &str, body: &str| {
+            let path = geoip.join(name);
+            fs::write(&path, body).expect("write");
+            fs::File::options()
+                .append(true)
+                .open(&path)
+                .and_then(|file| file.set_modified(old))
+                .expect("backdate");
+            path
+        };
+        let pl = write("PL.cidr", "192.0.2.0/24\n");
+        let de = write("DE.cidr", "198.51.100.0/24\n");
+        let sources = IpSetSources::from(std::array::from_fn(|n| {
+            let category = [
+                IpSetCategory::GeoIp,
+                IpSetCategory::Malicious,
+                IpSetCategory::Uptime,
+                IpSetCategory::Proxies,
+                IpSetCategory::Asn,
+                IpSetCategory::Bots,
+            ][n];
+            let dir = if n == 0 {
+                geoip.clone()
+            } else {
+                tmp.path().join(format!("empty-{n}"))
+            };
+            fs::create_dir_all(&dir).expect("dir");
+            (category, dir)
+        }));
+        let cache = ParseCache::default();
+        let held = |path: &Path| {
+            Arc::clone(
+                &cache
+                    .lock()
+                    .expect("cache")
+                    .get(path)
+                    .expect("cached")
+                    .networks,
+            )
+        };
+
+        build_snapshot(&sources, None, &BTreeSet::new(), 1, &cache).expect("first");
+        let (pl_first, de_first) = (held(&pl), held(&de));
+        write("DE.cidr", "203.0.113.0/24\n");
+        let (snapshot, _) =
+            build_snapshot(&sources, None, &BTreeSet::new(), 2, &cache).expect("second");
+
+        assert!(
+            Arc::ptr_eq(&pl_first, &held(&pl)),
+            "unchanged, so not parsed again"
+        );
+        assert!(!Arc::ptr_eq(&de_first, &held(&de)));
+        assert_eq!(
+            snapshot
+                .lookup("203.0.113.9".parse().expect("ip"))
+                .country(),
+            Some("DE")
+        );
+        fs::remove_file(&pl).expect("remove");
+        build_snapshot(&sources, None, &BTreeSet::new(), 3, &cache).expect("third");
+        assert!(!cache.lock().expect("cache").contains_key(&pl));
+    }
 
     #[test]
     fn asn_names_read_numbers_and_groups_in_any_spelling() {

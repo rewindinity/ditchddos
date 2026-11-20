@@ -1,4 +1,5 @@
 use super::Telemetry;
+use super::aggregate::DomainTally;
 use crate::config::{DitchConfig, TelemetryMode, WafAction};
 use crate::proxy::is_ws_upgrade_request;
 use crate::server::handler::{BodyError, ReqBody, RespBody};
@@ -9,7 +10,6 @@ use http::header::USER_AGENT;
 use http::{Request, Response};
 use http_body::{Body, Frame, SizeHint};
 use http_body_util::BodyExt;
-use std::borrow::Cow;
 use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -54,19 +54,19 @@ pub(crate) struct RequestDetail {
     pub(super) method: String,
     pub(super) url_path: String,
     pub(super) user_agent: Option<String>,
-    pub(super) matched_rule_id: Option<Cow<'static, str>>,
+    pub(super) matched_rule_id: Option<crate::waf::RuleId>,
 }
 
+/// Only requests that get a log row are queued; every request is counted in its [`DomainTally`].
 pub(crate) struct RequestEvent {
     pub(super) domain: DomainRef,
     pub(super) action: WafAction,
     pub(super) status: u16,
-    pub(super) detail: Option<Box<RequestDetail>>,
+    pub(super) detail: Box<RequestDetail>,
 }
 
 pub(crate) enum TelemetryEvent {
     Request(RequestEvent),
-    Bytes { domain: DomainRef, bytes: u64 },
 }
 
 fn bounded(value: &str, limit: usize) -> String {
@@ -80,11 +80,10 @@ fn bounded_lossy(value: &[u8], limit: usize) -> String {
 /// Follows one request to its end. Dropping it unfinished means the client left while the request
 /// was in progress, which is also what HTTP/2 rapid reset looks like, so that still counts.
 pub struct RequestProbe {
-    telemetry: Telemetry,
-    domain: DomainRef,
+    tally: Arc<DomainTally>,
+    /// In `full` mode, where a described request is queued for a log row.
+    logging: Option<(Telemetry, DomainRef)>,
     detail: Option<Box<RequestDetail>>,
-    /// `full` mode, where a request is logged with its detail.
-    detailed: bool,
     finished: bool,
 }
 
@@ -95,21 +94,35 @@ impl RequestProbe {
         if mode == TelemetryMode::Off || !telemetry.is_running() {
             return None;
         }
+        let index = ctx.domain_index()?;
+        let slot = &ctx.domain_runtime()?.telemetry;
+        let tally = match slot.get(&telemetry.shared) {
+            Some(tally) => Arc::clone(tally),
+            None => {
+                let tally = telemetry.shared.tallies.domain(&ctx.domain()?.domain);
+                slot.set(&telemetry.shared, Arc::clone(&tally));
+                tally
+            }
+        };
 
         Some(Self {
-            telemetry: telemetry.clone(),
-            domain: DomainRef {
-                config: Arc::clone(ctx.config_arc()),
-                index: ctx.domain_index()?,
-            },
+            tally,
+            logging: (mode == TelemetryMode::Full).then(|| {
+                (
+                    telemetry.clone(),
+                    DomainRef {
+                        config: Arc::clone(ctx.config_arc()),
+                        index,
+                    },
+                )
+            }),
             detail: None,
-            detailed: mode == TelemetryMode::Full,
             finished: false,
         })
     }
 
     pub fn describe(&mut self, req: &Request<ReqBody>, ctx: &RequestContext) {
-        if !self.detailed || self.detail.is_some() {
+        if self.logging.is_none() || self.detail.is_some() {
             return;
         }
         self.detail = Some(Box::new(RequestDetail {
@@ -161,8 +174,7 @@ impl RequestProbe {
 
     fn meter(&self) -> ByteMeter {
         ByteMeter {
-            telemetry: self.telemetry.clone(),
-            domain: self.domain.clone(),
+            tally: Arc::clone(&self.tally),
             pending: 0,
         }
     }
@@ -171,19 +183,21 @@ impl RequestProbe {
         &mut self,
         action: WafAction,
         status: u16,
-        matched_rule_id: Option<Cow<'static, str>>,
+        matched_rule_id: Option<crate::waf::RuleId>,
     ) {
         self.finished = true;
-        let mut detail = self.detail.take();
-        if let Some(detail) = &mut detail {
+        self.tally.count(action);
+        if let (Some(mut detail), Some((telemetry, domain))) =
+            (self.detail.take(), self.logging.take())
+        {
             detail.matched_rule_id = matched_rule_id;
+            telemetry.send(TelemetryEvent::Request(RequestEvent {
+                domain,
+                action,
+                status,
+                detail,
+            }));
         }
-        self.telemetry.send(TelemetryEvent::Request(RequestEvent {
-            domain: self.domain.clone(),
-            action,
-            status,
-            detail,
-        }));
     }
 }
 
@@ -195,11 +209,10 @@ impl Drop for RequestProbe {
     }
 }
 
-/// Reports what remains when dropped, so that an aborted transfer counts as far as it got.
+/// Counts what remains when dropped, so that an aborted transfer counts as far as it got.
 #[derive(Debug)]
 pub(crate) struct ByteMeter {
-    telemetry: Telemetry,
-    domain: DomainRef,
+    tally: Arc<DomainTally>,
     pending: u64,
 }
 
@@ -212,10 +225,7 @@ impl ByteMeter {
     }
 
     fn report(&mut self) {
-        self.telemetry.send(TelemetryEvent::Bytes {
-            domain: self.domain.clone(),
-            bytes: std::mem::take(&mut self.pending),
-        });
+        self.tally.add_bytes(std::mem::take(&mut self.pending));
     }
 }
 
@@ -223,8 +233,7 @@ impl ByteMeter {
 impl Clone for ByteMeter {
     fn clone(&self) -> Self {
         Self {
-            telemetry: self.telemetry.clone(),
-            domain: self.domain.clone(),
+            tally: Arc::clone(&self.tally),
             pending: 0,
         }
     }
@@ -272,7 +281,7 @@ impl Body for MeteredBody {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_support::{Connected, connected_telemetry, context_for};
+    use super::super::test_support::{Connected, connected_telemetry, context_for, counted};
     use super::*;
     use crate::server::handler::{empty_response_body, full_response_body};
     use crate::waf::WafVerdict;
@@ -304,22 +313,14 @@ mod tests {
 
     fn requests(connected: &mut Connected) -> Vec<RequestEvent> {
         let mut seen = Vec::new();
-        while let Ok(event) = connected.events.try_recv() {
-            if let TelemetryEvent::Request(event) = event {
-                seen.push(event);
-            }
+        while let Ok(TelemetryEvent::Request(event)) = connected.events.try_recv() {
+            seen.push(event);
         }
         seen
     }
 
     fn metered_bytes(connected: &mut Connected) -> u64 {
-        let mut total = 0;
-        while let Ok(event) = connected.events.try_recv() {
-            if let TelemetryEvent::Bytes { bytes, .. } = event {
-                total += bytes;
-            }
-        }
-        total
+        counted(&connected.telemetry).bytes_transferred
     }
 
     #[test]
@@ -368,7 +369,7 @@ mod tests {
     }
 
     #[test]
-    fn overall_mode_sends_counts_without_any_request_detail() {
+    fn overall_mode_counts_without_queueing_anything() {
         let mut connected = connected_telemetry(8);
         let ctx = context_for(TelemetryMode::Overall);
         let probe = connected
@@ -378,11 +379,9 @@ mod tests {
 
         let _ = probe.finish(ok(""), None);
 
-        let events = requests(&mut connected);
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].action, WafAction::Pass);
-        assert_eq!(events[0].status, 200);
-        assert!(events[0].detail.is_none());
+        assert!(requests(&mut connected).is_empty());
+        let counts = counted(&connected.telemetry);
+        assert_eq!((counts.total_requests, counts.pass_count), (1, 1));
     }
 
     #[test]
@@ -400,7 +399,7 @@ mod tests {
         let _ = probe.finish(ok(""), Some(WafDecision::new("ip-blacklist", drop)));
 
         let events = requests(&mut connected);
-        let detail = events[0].detail.as_ref().expect("detail");
+        let detail = &events[0].detail;
         assert_eq!(events[0].action, WafAction::Drop);
         assert_eq!(detail.method, "POST");
         assert_eq!(detail.url_path, "/login");
@@ -413,19 +412,16 @@ mod tests {
         let mut connected = connected_telemetry(8);
         let ctx = context_for(TelemetryMode::Full);
 
-        let counted = connected.telemetry.begin_counting(&ctx).expect("probe");
-        let _ = counted.finish(ok(""), None);
+        let only_counted = connected.telemetry.begin_counting(&ctx).expect("probe");
+        let _ = only_counted.finish(ok(""), None);
         let mut described = connected.telemetry.begin_counting(&ctx).expect("probe");
         described.describe(&request("/later"), &ctx);
         let _ = described.finish(ok(""), None);
 
         let events = requests(&mut connected);
-        assert_eq!(events.len(), 2);
-        assert!(events[0].detail.is_none());
-        assert_eq!(
-            events[1].detail.as_ref().expect("detail").url_path,
-            "/later"
-        );
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].detail.url_path, "/later");
+        assert_eq!(counted(&connected.telemetry).total_requests, 2);
     }
 
     #[test]
@@ -437,7 +433,8 @@ mod tests {
         probe.describe(&request("/"), &ctx);
         let _ = probe.finish(ok(""), None);
 
-        assert!(requests(&mut connected)[0].detail.is_none());
+        assert!(requests(&mut connected).is_empty());
+        assert_eq!(counted(&connected.telemetry).total_requests, 1);
     }
 
     #[test]
@@ -455,7 +452,7 @@ mod tests {
         let _ = probe.finish(ok(""), None);
 
         let events = requests(&mut connected);
-        let detail = events[0].detail.as_ref().expect("detail");
+        let detail = &events[0].detail;
         assert_eq!(detail.method.len(), MAX_METHOD_BYTES);
         assert_eq!(detail.url_path.len(), MAX_URL_PATH_BYTES);
         assert_eq!(
@@ -477,7 +474,7 @@ mod tests {
             .finish(ok(""), None);
 
         let events = requests(&mut connected);
-        assert_eq!(events[0].detail.as_ref().expect("detail").user_agent, None);
+        assert_eq!(events[0].detail.user_agent, None);
     }
 
     #[test]
@@ -495,12 +492,7 @@ mod tests {
         let events = requests(&mut connected);
         assert_eq!(events[0].action, WafAction::Pass);
         assert_eq!(
-            events[0]
-                .detail
-                .as_ref()
-                .expect("detail")
-                .matched_rule_id
-                .as_deref(),
+            events[0].detail.matched_rule_id.as_deref(),
             Some("ip-whitelist")
         );
     }
@@ -535,12 +527,13 @@ mod tests {
         drop(probe.finish(Response::new(empty_response_body()), None));
 
         assert_eq!(requests(&mut connected).len(), 1);
+        assert_eq!(counted(&connected.telemetry).total_requests, 1);
     }
 
     #[tokio::test]
-    async fn a_full_channel_loses_the_event_and_never_blocks() {
+    async fn a_full_channel_loses_the_log_row_but_never_the_count() {
         let mut connected = connected_telemetry(1);
-        let ctx = context_for(TelemetryMode::Overall);
+        let ctx = context_for(TelemetryMode::Full);
 
         for _ in 0..3 {
             let probe = connected
@@ -552,6 +545,7 @@ mod tests {
 
         assert_eq!(requests(&mut connected).len(), 1);
         assert_eq!(connected.telemetry.lost_events(), 2);
+        assert_eq!(counted(&connected.telemetry).total_requests, 3);
     }
 
     #[tokio::test]

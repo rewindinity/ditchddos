@@ -37,7 +37,7 @@ static int tc_ingress, tc_egress, synproxy_map, synproxy_keys, synproxy_ports, s
 static int syn_validated, synack_budget, quic_map, quic_keys;
 static int hint_state, bucket_syn, bucket_bytes, bucket_quic_cid, guard_map, strikes;
 static int cidr4_alt, cidr6_alt, cidr4_active, cidr6_active;
-static __u64 *hint_words;
+static __u64 *hint_words, *hint_words6;
 static int failures, checks;
 
 #define CHECK(condition)                                                                   \
@@ -1105,6 +1105,37 @@ static void test_bans_count_their_own_drops(void)
 	CHECK(!bpf_map_lookup_elem(ban4, &addr, &ban) && ban.dropped_packets == 2);
 	CHECK(!bpf_map_lookup_elem(ban6, &addr6, &ban) && ban.dropped_packets == 1);
 	CHECK(stat_total(PRESET_DITCHDDOS) == before + 3);
+
+	/* The stateless checks come before the ban lookup and count what they drop. */
+	{
+		__u64 anomalies = stat_total(PRESET_L4_ANOMALY);
+
+		CHECK(tcp_v4(addr, 80, TCP_SYN | TCP_FIN, NULL, 0) == XDP_DROP_RESULT);
+		CHECK(stat_total(PRESET_L4_ANOMALY) == anomalies + 1);
+		CHECK(!bpf_map_lookup_elem(ban4, &addr, &ban) && ban.dropped_packets == 2);
+	}
+}
+
+/* Exact for the first drops; past them, a sample is counted for all, so floods stop sharing one line. */
+static void test_a_flooded_ban_counts_by_sampling(void)
+{
+	enum { FLOOD = 6400 };
+	__u32 addr = v4("192.0.2.9");
+	struct ban_entry ban;
+	struct flood flood = { .repeat = FLOOD };
+	__u8 l4[64];
+	__u64 counted;
+
+	put_ban4(addr, 0, PRESET_DITCHDDOS);
+	frame_ether(&flood.frame, ETH_P_IP);
+	frame_v4(&flood.frame, addr, 17, l4, l4_udp(l4, CLIENT_PORT, SERVICE_PORT, "x", 1),
+		 NO_FRAGMENT);
+	flood_thread(&flood);
+	CHECK(!bpf_map_lookup_elem(ban4, &addr, &ban));
+	counted = ban.dropped_packets;
+	CHECK(counted >= 64 && (counted - 64) % 64 == 0);
+	CHECK(counted >= FLOOD / 2 && counted <= FLOOD * 2);
+	bpf_map_delete_elem(ban4, &addr);
 }
 
 static void put_prefix_ban6(const char *network, __u8 prefixlen, __u8 flags)
@@ -1135,6 +1166,18 @@ static void test_a_prefix_ban_covers_its_whole_network(void)
 	put_prefix_ban6("2001:db8:5:3::", 0, BAN_FLAG_L7);
 	CHECK(packet_v6(v6("2001:db8:5:3::")) == XDP_DROP_RESULT);
 	CHECK(packet_v6(v6("2001:db8:5:3::1")) == XDP_PASS_RESULT);
+
+	/* Vouched to hold prefix bans only, the map is not asked about single addresses. */
+	limits.v6_prefix_bans_only = 1;
+	push_limits();
+	CHECK(packet_v6(v6("2001:db8:5:3::")) == XDP_PASS_RESULT);
+	CHECK(packet_v6(v6("2001:db8:5:1::7")) == XDP_DROP_RESULT);
+	limits.v6_ban_prefix = 128;
+	push_limits();
+	CHECK(packet_v6(v6("2001:db8:5:3::")) == XDP_DROP_RESULT); /* a /128 setting ignores it */
+	limits.v6_ban_prefix = 64;
+	limits.v6_prefix_bans_only = 0;
+	push_limits();
 
 	/* Written for another width, so the masked lookup never finds it. */
 	put_prefix_ban6("2001:db8:6::", 48, BAN_FLAG_L7 | BAN_FLAG_PREFIX);
@@ -1431,6 +1474,50 @@ static void test_the_hint_is_trusted_only_while_its_lease_runs(void)
 
 	del_cidr4("198.51.77.0", 24);
 	del_cidr4("198.51.0.0", 16);
+}
+
+static void set_hint_bit6(const char *addr, int listed)
+{
+	struct in6_addr parsed = v6(addr);
+	__u32 top, index;
+
+	memcpy(&top, &parsed, sizeof(top));
+	index = (ntohl(top) >> 5) & 0xffffff;
+	if (listed)
+		__atomic_fetch_or(&hint_words6[index >> 6], 1ULL << (index & 63), __ATOMIC_RELAXED);
+	else
+		__atomic_fetch_and(&hint_words6[index >> 6], ~(1ULL << (index & 63)),
+				   __ATOMIC_RELAXED);
+}
+
+static void del_cidr6(const char *addr, __u32 prefixlen)
+{
+	struct cidr_key_v6 key = { .prefixlen = prefixlen };
+	struct in6_addr parsed = v6(addr);
+
+	memcpy(key.addr, &parsed, sizeof(parsed));
+	if (bpf_map_delete_elem(cidr6, &key))
+		abort();
+}
+
+static void test_the_v6_hint_covers_global_unicast_only(void)
+{
+	put_cidr6("2001:db8:77::", 48, CIDR_ACTION_DROP, PRESET_GEOBLOCK);
+	put_cidr6("fd00:77::", 32, CIDR_ACTION_DROP, PRESET_GEOBLOCK);
+	set_hint_bit6("2001:db8:77::", 0);
+	set_hint_bit6("fd00:77::", 0);
+	set_hint_lease(monotonic_ns() + 60 * 1000000000ULL);
+
+	CHECK(packet_v6(v6("2001:db8:77::9")) == XDP_PASS_RESULT);
+	CHECK(packet_v6(v6("fd00:77::9")) == XDP_DROP_RESULT); /* outside 2000::/3: the trie */
+	set_hint_bit6("2001:db8:77::", 1);
+	CHECK(packet_v6(v6("2001:db8:77::9")) == XDP_DROP_RESULT);
+	set_hint_bit6("2001:db8:77::", 0);
+	set_hint_lease(0);
+	CHECK(packet_v6(v6("2001:db8:77::9")) == XDP_DROP_RESULT);
+
+	del_cidr6("2001:db8:77::", 48);
+	del_cidr6("fd00:77::", 32);
 }
 
 static void test_manual_blocks_drop_and_count_in_their_own_cell(void)
@@ -2025,11 +2112,11 @@ static void test_the_proxy_answers_trusted_sources(void)
 static int has_bucket(int map, __u32 source)
 {
 	struct bucket_key key = { 0 };
-	struct bucket bucket;
+	__u8 bucket[64];
 
 	key.addr[10] = key.addr[11] = 0xff;
 	memcpy(&key.addr[12], &source, sizeof(source));
-	return !bpf_map_lookup_elem(map, &key, &bucket);
+	return !bpf_map_lookup_elem(map, &key, bucket);
 }
 
 static void test_a_syn_flood_is_answered_without_touching_a_bucket(void)
@@ -2196,7 +2283,7 @@ static void test_the_budget_caps_replies_to_unproven_sources(void)
 	synproxy.synack_max_pps = 1000;
 	synproxy.synack_burst = 1000000;
 	push_synproxy();
-	usleep(2000);
+	usleep(12000); /* past a jiffy of the coarse clock, at any HZ */
 	spec.sport = 41010;
 	build_segment(&in, &spec);
 	CHECK(run_out(&in, &out) == XDP_TX_RESULT);
@@ -2316,6 +2403,23 @@ static void test_only_valid_cookies_complete_a_handshake(void)
 	CHECK(run_tc(tc_ingress, &in) == TC_SHOT_RESULT);
 	reset_synproxy();
 
+	/* XDP judges the same ACKs first, before the kernel builds an skb for them. */
+	bad = synproxy_total(SYNPROXY_STAT_COOKIE_BAD);
+	for (int v6_spec = 0; v6_spec < 2; v6_spec++) {
+		spec.v6 = v6_spec;
+		spec.ack = expected_cookie(&spec, counter, 0) + 1;
+		build_segment(&in, &spec);
+		CHECK(run_out(&in, &out) == XDP_PASS_RESULT);
+		spec.ack ^= 0x40;
+		build_segment(&in, &spec);
+		CHECK(run_out(&in, &out) == XDP_DROP_RESULT);
+	}
+	CHECK(synproxy_total(SYNPROXY_STAT_COOKIE_BAD) == bad + 2);
+	synproxy.handshake_ready = 0;
+	push_synproxy();
+	CHECK(run_out(&in, &out) == XDP_PASS_RESULT); /* TC cannot complete a cookie: not judged */
+	reset_synproxy();
+
 	spec.flags = TCP_ACK | TCP_RST;
 	build_segment(&in, &spec);
 	CHECK(run_tc(tc_ingress, &in) == TC_OK_RESULT);
@@ -2325,6 +2429,10 @@ static void test_only_valid_cookies_complete_a_handshake(void)
 	spec.flags = 0;
 	build_segment(&in, &spec);
 	CHECK(run_tc(tc_ingress, &in) == TC_OK_RESULT); /* nothing listens: not ours to judge */
+	spec.flags = TCP_ACK;
+	spec.ack ^= 0x40;
+	build_segment(&in, &spec);
+	CHECK(run_out(&in, &out) == XDP_PASS_RESULT);
 }
 
 /* A SYN-ACK of the kernel, from SYN_PORT back to the client. */
@@ -2686,7 +2794,7 @@ int main(int argc, char **argv)
 	quic_keys = map_fd(object, "xdp_quic_keys");
 	hint_state = map_fd(object, "xdp_cidr_hint_state");
 	bucket_syn = map_fd(object, "xdp_bucket_syn");
-	bucket_bytes = map_fd(object, "xdp_bucket_bytes");
+	bucket_bytes = map_fd(object, "xdp_bucket_rate");
 	bucket_quic_cid = map_fd(object, "xdp_bucket_quic_cid");
 	guard_map = map_fd(object, "xdp_source_guard");
 	strikes = map_fd(object, "xdp_strikes");
@@ -2694,6 +2802,12 @@ int main(int argc, char **argv)
 			  map_fd(object, "xdp_cidr_v4_hint"), 0);
 	if (hint_words == MAP_FAILED) {
 		perror("mapping xdp_cidr_v4_hint");
+		return 1;
+	}
+	hint_words6 = mmap(NULL, CIDR_V6_HINT_WORDS * sizeof(__u64), PROT_READ | PROT_WRITE,
+			   MAP_SHARED, map_fd(object, "xdp_cidr_v6_hint"), 0);
+	if (hint_words6 == MAP_FAILED) {
+		perror("mapping xdp_cidr_v6_hint");
 		return 1;
 	}
 
@@ -2706,6 +2820,7 @@ int main(int argc, char **argv)
 	test_malformed_frames_drop();
 	test_non_ip_passes();
 	test_bans_count_their_own_drops();
+	test_a_flooded_ban_counts_by_sampling();
 	test_a_prefix_ban_covers_its_whole_network();
 	test_expired_bans_stop_dropping();
 	test_a_short_ban_expires_while_it_is_being_enforced();
@@ -2720,6 +2835,7 @@ int main(int argc, char **argv)
 	test_trust_skips_ipv6_prefix_bans_but_not_the_checks();
 	test_manual_blocks_drop_and_count_in_their_own_cell();
 	test_the_hint_is_trusted_only_while_its_lease_runs();
+	test_the_v6_hint_covers_global_unicast_only();
 	test_a_switch_replaces_the_whole_set_at_once();
 	test_a_real_hello_passes();
 	test_a_post_quantum_hello_spanning_segments_passes();

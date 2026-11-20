@@ -70,6 +70,8 @@
 #define QUIC_VN_BUCKET_MAX_ENTRIES (1 << 15)
 /* One bit per IPv4 /24, in 64-bit words. */
 #define CIDR_V4_HINT_WORDS (1 << 18)
+/* One bit per /27 of 2000::/3, the global unicast space; other sources always read the trie. */
+#define CIDR_V6_HINT_WORDS (1 << 18)
 
 /* ban_entry.flags: written from L7's list of manual bans, which may remove only these. */
 #define BAN_FLAG_STORED 0x1
@@ -124,7 +126,14 @@ struct xdp_limits {
 	__u64 v6_max_ext;
 	/* 0 or 128: IPv6 bans hold single addresses only. */
 	__u64 v6_ban_prefix;
-	__u64 reserved[2];
+	/*
+	 * Set by L7 after a walk of xdp_banlist_v6 found only prefix bans, and cleared by whoever
+	 * writes a single-address one or changes these limits, so that a v6 packet then pays one
+	 * ban lookup and not two. Only userspace writes it: escalation adds single addresses only
+	 * while v6_ban_prefix is 0 or 128, when the flag is not obeyed.
+	 */
+	__u64 v6_prefix_bans_only;
+	__u64 reserved[1];
 };
 
 /*
@@ -152,10 +161,11 @@ struct xdp_source_guard {
 #define LIMIT_MAX_BURST (1ULL << 50)
 
 /*
- * xdp_cidr_v4_hint lets a source in a /24 without any rule skip the trie. Whoever adds an IPv4
- * prefix sets its bits before and after the insert, with atomic ORs on the mapped words. The filter
- * trusts the bits only until valid_until_ns, a lease that L7 renews after it has rebuilt them from
- * the trie, so a writer that does not know the hint costs speed and never a rule.
+ * xdp_cidr_v4_hint lets a source in a /24 without any rule skip the trie, and xdp_cidr_v6_hint one
+ * in a /27 of 2000::/3. Whoever adds a prefix sets its bits before and after the insert, with
+ * atomic ORs on the mapped words. The filter trusts both hints only until valid_until_ns, a lease
+ * that L7 renews after it has rebuilt them from the tries, so a writer that does not know a hint
+ * costs speed and never a rule.
  */
 struct cidr_hint_state {
 	__u64 valid_until_ns; /* as ban_entry.expires_at_ns, 0 = never */
@@ -176,6 +186,13 @@ struct bucket_key {
 /* Tokens are signed: CPUs racing past the last token overdraw it by at most one cost each. */
 struct bucket {
 	__s64 tokens;
+	__u64 last_refill_ns;
+};
+
+/* The byte and packet budgets of one source, which every packet pays together. */
+struct rate_bucket {
+	__s64 byte_tokens;
+	__s64 packet_tokens;
 	__u64 last_refill_ns;
 };
 
@@ -270,6 +287,7 @@ _Static_assert(sizeof(struct xdp_source_guard) == 64, "xdp_source_guard ABI");
 _Static_assert(sizeof(struct cidr_hint_state) == 32, "cidr_hint_state ABI");
 _Static_assert(sizeof(struct cidr_local_key) == 24, "cidr_local_key ABI");
 _Static_assert(sizeof(struct bucket) == 16, "bucket ABI");
+_Static_assert(sizeof(struct rate_bucket) == 24, "rate_bucket ABI");
 _Static_assert(sizeof(struct siphash_key) == 16, "siphash_key ABI");
 _Static_assert(sizeof(struct xdp_synproxy_config) == 128, "xdp_synproxy_config ABI");
 _Static_assert(sizeof(struct synack_budget) == 16, "synack_budget ABI");

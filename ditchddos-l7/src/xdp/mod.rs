@@ -309,6 +309,30 @@ pub struct BanList {
     pub bans: Vec<BanRecord>,
 }
 
+/// Ban counts and the addresses that dropped the most, for reports, the overview and metrics.
+#[derive(Debug, Clone)]
+pub struct BanSummary {
+    pub total: u64,
+    pub by_preset: [(BanPreset, u64); 3],
+    /// Most dropped packets first, at most [`TOP_DROPPERS`], only those that dropped any.
+    pub top_dropped: Vec<BanRecord>,
+}
+
+pub const TOP_DROPPERS: usize = 100;
+/// How often the proxied-client ban mirror relearns the maps.
+pub const L7_BAN_RESEED: std::time::Duration = std::time::Duration::from_secs(60);
+const BAN_SUMMARY_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
+impl Default for BanSummary {
+    fn default() -> Self {
+        Self {
+            total: 0,
+            by_preset: BanPreset::ALL.map(|preset| (preset, 0)),
+            top_dropped: Vec::new(),
+        }
+    }
+}
+
 /// What a remote panel can do to a node's ban state.
 pub trait XdpControl: Send + Sync + 'static {
     fn bans(&self, limit: usize) -> BanList;
@@ -541,6 +565,20 @@ impl BanBackend {
             Self::Xdp(maps) => maps.live_bans_by_preset(),
         }
     }
+
+    /// Never walks the ban maps on the caller's thread: a stale summary is returned while a fresh
+    /// one is built on the blocking pool, and `None` until the first one exists.
+    #[must_use]
+    pub fn recent_ban_summary(&self) -> Option<Arc<BanSummary>> {
+        match self {
+            Self::Memory(table) => Some(Arc::new(BanSummary {
+                total: table.inner.entries.len() as u64,
+                by_preset: table.live_bans_by_preset(),
+                top_dropped: Vec::new(),
+            })),
+            Self::Xdp(maps) => XdpMaps::recent_ban_summary(maps),
+        }
+    }
 }
 
 impl BanSink for BanBackend {
@@ -564,6 +602,13 @@ impl BanLookup for BanBackend {
         match self {
             Self::Memory(table) => table.live_ban(ip),
             Self::Xdp(maps) => maps.live_ban(ip),
+        }
+    }
+
+    fn live_ban_behind_proxy(&self, ip: IpAddr) -> Option<BanPreset> {
+        match self {
+            Self::Memory(table) => table.live_ban(ip),
+            Self::Xdp(maps) => maps.live_ban_behind_proxy(ip),
         }
     }
 

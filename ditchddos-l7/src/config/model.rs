@@ -1631,6 +1631,7 @@ pub struct TelemetryConfig {
     pub overall_retention_hours: u32,
     /// `0` keeps rows forever.
     pub full_retention_hours: u32,
+    /// Bounds the event queue, and the log rows held while waiting for the database in all.
     pub channel_capacity: usize,
 }
 

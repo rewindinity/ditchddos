@@ -10,6 +10,7 @@ pub(crate) use server::{check_metrics_config, has_usable_token};
 
 use crate::config::WafAction;
 use crate::proxy::ProxyError;
+use crate::striped::Striped;
 use dashmap::DashMap;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
@@ -29,11 +30,14 @@ const LATENCY_BUCKETS_SECS: [f64; 12] = [
 ];
 const NO_RULE: &str = "none";
 
+const HISTOGRAM_CELLS: usize = LATENCY_BUCKETS_SECS.len() + 2;
+const SUM_CELL: usize = HISTOGRAM_CELLS - 1;
+
+/// Per bucket, not cumulative: the cell after the buckets holds what exceeds every bucket, and the
+/// last one the sum in microseconds.
 #[derive(Default)]
 pub(crate) struct Histogram {
-    /// Not cumulative; the last cell holds what exceeds every bucket.
-    counts: [AtomicU64; LATENCY_BUCKETS_SECS.len() + 1],
-    sum_micros: AtomicU64,
+    cells: Striped<HISTOGRAM_CELLS>,
 }
 
 impl Histogram {
@@ -43,15 +47,21 @@ impl Histogram {
             .iter()
             .position(|bound| secs <= *bound)
             .unwrap_or(LATENCY_BUCKETS_SECS.len());
-        self.counts[cell].fetch_add(1, Ordering::Relaxed);
+        self.cells.add(cell, 1);
         let micros = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
-        self.sum_micros.fetch_add(micros, Ordering::Relaxed);
+        self.cells.add(SUM_CELL, micros);
+    }
+
+    pub(crate) fn counts(&self) -> impl Iterator<Item = u64> + '_ {
+        (0..SUM_CELL).map(|cell| self.cells.get(cell))
+    }
+
+    pub(crate) fn sum_micros(&self) -> u64 {
+        self.cells.get(SUM_CELL)
     }
 
     fn is_empty(&self) -> bool {
-        self.counts
-            .iter()
-            .all(|count| count.load(Ordering::Relaxed) == 0)
+        self.counts().all(|count| count == 0)
     }
 }
 
@@ -164,6 +174,7 @@ impl BackendErrorKind {
             ProxyError::WriteTimeout => Self::WriteTimeout,
             ProxyError::ReadTimeout => Self::ReadTimeout,
             ProxyError::UpstreamHttp(_) => Self::Protocol,
+            ProxyError::NoDescriptor => Self::Saturated,
             ProxyError::InvalidBackendUrl { .. }
             | ProxyError::UnsupportedBackendScheme { .. }
             | ProxyError::MissingBackendAuthority { .. }
@@ -209,12 +220,36 @@ pub struct CacheRuleStats {
     pub bytes_served: u64,
 }
 
+/// Never reused, unlike an address, so a thread's memo can't count into a removed domain.
+struct MetricsId(u64);
+
+impl Default for MetricsId {
+    fn default() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+/// The counter a thread used last, so that a flood refused by one rule skips the map.
+struct LastRuleCounter {
+    domain: u64,
+    cell: usize,
+    rule: String,
+    counter: Arc<AtomicU64>,
+}
+
+thread_local! {
+    static LAST_RULE_COUNTER: std::cell::RefCell<Option<LastRuleCounter>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 #[derive(Default)]
 pub(crate) struct DomainMetrics {
+    id: MetricsId,
     /// By action, then rule ID.
-    requests: [DashMap<String, AtomicU64>; ACTIONS.len()],
+    requests: [DashMap<String, Arc<AtomicU64>>; ACTIONS.len()],
     /// Requests no rule decided, which is most of them, kept out of the map.
-    unruled: [AtomicU64; ACTIONS.len()],
+    unruled: Striped<{ ACTIONS.len() }>,
     request_duration: Histogram,
     backend_duration: Histogram,
     backend_errors: [AtomicU64; BackendErrorKind::ALL.len()],
@@ -234,22 +269,48 @@ impl DomainMetrics {
         let cell = action_cell(action);
         match rule {
             None => {
-                self.unruled[cell].fetch_add(1, Ordering::Relaxed);
+                self.unruled.add(cell, 1);
             }
-            Some(rule) => {
-                let by_rule = &self.requests[cell];
-                match by_rule.get(rule) {
-                    Some(count) => count.fetch_add(1, Ordering::Relaxed),
-                    None => by_rule
-                        .entry(rule.to_owned())
-                        .or_default()
-                        .fetch_add(1, Ordering::Relaxed),
-                };
-            }
+            Some(rule) => self.count_rule(cell, rule),
         }
         if let Some(elapsed) = elapsed {
             self.request_duration.observe(elapsed);
         }
+    }
+
+    fn count_rule(&self, cell: usize, rule: &str) {
+        let counted = LAST_RULE_COUNTER.with_borrow(|last| {
+            last.as_ref()
+                .filter(|last| last.domain == self.id.0 && last.cell == cell && *last.rule == *rule)
+                .map(|last| last.counter.fetch_add(1, Ordering::Relaxed))
+                .is_some()
+        });
+        if counted {
+            return;
+        }
+        let by_rule = &self.requests[cell];
+        let counter = match by_rule.get(rule) {
+            Some(counter) => Arc::clone(&counter),
+            None => Arc::clone(&by_rule.entry(rule.to_owned()).or_default()),
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+        LAST_RULE_COUNTER.with_borrow_mut(|last| match last {
+            Some(last) => {
+                last.domain = self.id.0;
+                last.cell = cell;
+                last.rule.clear();
+                last.rule.push_str(rule);
+                last.counter = counter;
+            }
+            None => {
+                *last = Some(LastRuleCounter {
+                    domain: self.id.0,
+                    cell,
+                    rule: rule.to_owned(),
+                    counter,
+                });
+            }
+        });
     }
 
     pub(crate) fn observe_backend(&self, elapsed: Duration) {
@@ -281,7 +342,7 @@ impl DomainMetrics {
             .iter()
             .map(|entry| (entry.key().clone(), entry.value().load(Ordering::Relaxed)))
             .collect();
-        let unruled = self.unruled[cell].load(Ordering::Relaxed);
+        let unruled = self.unruled.get(cell);
         if unruled > 0 {
             match rules.iter_mut().find(|(rule, _)| rule == NO_RULE) {
                 Some((_, count)) => *count += unruled,
@@ -425,10 +486,8 @@ impl Metrics {
             return 0;
         };
         let unruled: u64 = if rule == NO_RULE {
-            metrics
-                .unruled
-                .iter()
-                .map(|count| count.load(Ordering::Relaxed))
+            (0..ACTIONS.len())
+                .map(|cell| metrics.unruled.get(cell))
                 .sum()
         } else {
             0
@@ -838,6 +897,26 @@ impl Drop for OpenConnection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_per_thread_rule_memo_never_mixes_rules_actions_or_domains() {
+        let (a, b) = (DomainMetrics::default(), DomainMetrics::default());
+        for _ in 0..3 {
+            a.record_request(WafAction::Drop, Some("bot"), None);
+            a.record_request(WafAction::Drop, Some("bot"), None);
+            a.record_request(WafAction::Challenge, Some("bot"), None);
+            a.record_request(WafAction::Drop, Some("sqli"), None);
+            b.record_request(WafAction::Drop, Some("bot"), None);
+        }
+        let drop = action_cell(WafAction::Drop);
+        let challenge = action_cell(WafAction::Challenge);
+        assert_eq!(
+            a.requests_by_rule(drop),
+            [("bot".to_string(), 6), ("sqli".to_string(), 3)]
+        );
+        assert_eq!(a.requests_by_rule(challenge), [("bot".to_string(), 3)]);
+        assert_eq!(b.requests_by_rule(drop), [("bot".to_string(), 3)]);
+    }
 
     fn leaked() -> &'static Metrics {
         Box::leak(Box::default())

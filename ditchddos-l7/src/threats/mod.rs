@@ -14,6 +14,7 @@ use std::time::Duration;
 use tracing::{info, warn};
 
 const MAX_RECORDS: usize = 100_000;
+const EVICT_BATCH: usize = MAX_RECORDS / 10;
 const MAX_REASONS_PER_IP: usize = 16;
 const MAX_REASON_BYTES: usize = 64;
 const FLUSH_EVERY: Duration = Duration::from_secs(15);
@@ -38,6 +39,34 @@ pub struct ThreatRecord {
     pub reports: BTreeMap<String, ReportMark>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub promoted: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct ThreatSummary {
+    pub records: Vec<ThreatRecord>,
+    pub total: usize,
+    pub promoted: usize,
+    pub violations: u64,
+}
+
+/// Drops the least recently seen tenth of the unpromoted records in one pass, so that a full store
+/// pays the scan once per `EVICT_BATCH` new addresses instead of on each one.
+fn evict_oldest(records: &mut HashMap<IpAddr, ThreatRecord>) {
+    let mut candidates: Vec<(u64, IpAddr)> = records
+        .values()
+        .filter(|record| !record.promoted)
+        .map(|record| (record.last_seen, record.ip))
+        .collect();
+    let count = EVICT_BATCH.min(candidates.len());
+    if count == 0 {
+        return;
+    }
+    if count < candidates.len() {
+        candidates.select_nth_unstable(count - 1);
+    }
+    for (_, ip) in &candidates[..count] {
+        records.remove(ip);
+    }
 }
 
 #[derive(Default)]
@@ -121,17 +150,9 @@ impl ThreatStore {
         let reason: String = reason.chars().take(MAX_REASON_BYTES).collect();
         let mut state = self.state();
         if !state.records.contains_key(&ip) && state.records.len() >= MAX_RECORDS {
-            let oldest = state
-                .records
-                .values()
-                .filter(|record| !record.promoted)
-                .min_by_key(|record| record.last_seen)
-                .map(|record| record.ip);
-            match oldest {
-                Some(oldest) => {
-                    state.records.remove(&oldest);
-                }
-                None => return,
+            evict_oldest(&mut state.records);
+            if state.records.len() >= MAX_RECORDS {
+                return;
             }
         }
         let record = state.records.entry(ip).or_insert_with(|| ThreatRecord {
@@ -149,6 +170,36 @@ impl ThreatStore {
             *record.reasons.entry(reason).or_insert(0) += 1;
         }
         state.dirty = true;
+    }
+
+    /// The `limit` records with the most violations, most recent first among equals, and totals
+    /// over the whole store. Only the returned rows are cloned.
+    #[must_use]
+    pub fn top(&self, limit: usize) -> ThreatSummary {
+        let state = self.state();
+        let mut summary = ThreatSummary {
+            total: state.records.len(),
+            ..ThreatSummary::default()
+        };
+        let mut refs: Vec<&ThreatRecord> = Vec::with_capacity(state.records.len());
+        for record in state.records.values() {
+            summary.promoted += usize::from(record.promoted);
+            summary.violations += record.violations;
+            refs.push(record);
+        }
+        let order = |a: &&ThreatRecord, b: &&ThreatRecord| {
+            b.violations
+                .cmp(&a.violations)
+                .then(b.last_seen.cmp(&a.last_seen))
+                .then(a.ip.cmp(&b.ip))
+        };
+        if limit < refs.len() {
+            refs.select_nth_unstable_by(limit, order);
+            refs.truncate(limit);
+        }
+        refs.sort_unstable_by(order);
+        summary.records = refs.into_iter().cloned().collect();
+        summary
     }
 
     #[must_use]
@@ -204,8 +255,10 @@ impl ThreatStore {
         }
     }
 
-    /// Addresses at or over `threshold` that `service` has not heard about since `cooldown` ago, or
-    /// that have not offended again since it did.
+    /// At most `limit` addresses at or over `threshold` that `service` has not heard about since
+    /// `cooldown` ago, or that have not offended again since it did. Due addresses that may not be
+    /// reported, such as private ones, are marked as reported on the way, so only what one run
+    /// can send is cloned.
     #[must_use]
     pub fn due(
         &self,
@@ -213,41 +266,64 @@ impl ThreatStore {
         threshold: u32,
         cooldown: u64,
         now: u64,
+        limit: usize,
     ) -> Vec<ThreatRecord> {
-        self.state()
-            .records
-            .values()
-            .filter(|record| record.violations >= u64::from(threshold))
-            .filter(|record| match record.reports.get(service.as_str()) {
-                None => true,
-                Some(mark) => {
-                    now.saturating_sub(mark.at) >= cooldown && record.violations > mark.violations
-                }
-            })
-            .cloned()
-            .collect()
+        let mut state = self.state();
+        let mut due = Vec::new();
+        let mut marked = false;
+        for record in state.records.values_mut() {
+            if due.len() == limit {
+                break;
+            }
+            let is_due = record.violations >= u64::from(threshold)
+                && match record.reports.get(service.as_str()) {
+                    None => true,
+                    Some(mark) => {
+                        now.saturating_sub(mark.at) >= cooldown
+                            && record.violations > mark.violations
+                    }
+                };
+            if !is_due {
+                continue;
+            }
+            if report::reportable(record.ip) {
+                due.push(record.clone());
+            } else {
+                record.reports.insert(
+                    service.as_str().to_owned(),
+                    ReportMark {
+                        at: now,
+                        violations: record.violations,
+                    },
+                );
+                marked = true;
+            }
+        }
+        state.dirty |= marked;
+        due
     }
 
     pub fn flush(&self) {
         let Some(path) = &self.inner.path else {
             return;
         };
-        let bytes = {
+        let mut list: Vec<ThreatRecord> = {
             let mut state = self.state();
             if !state.dirty {
                 return;
             }
             state.dirty = false;
-            let mut list: Vec<_> = state.records.values().collect();
-            list.sort_by_key(|record| record.ip);
-            match serde_json::to_vec(&list) {
-                Ok(bytes) => bytes,
-                Err(err) => {
-                    warn!(%err, "Failed to serialize the threat database");
-                    return;
-                }
+            state.records.values().cloned().collect()
+        };
+        list.sort_unstable_by_key(|record| record.ip);
+        let bytes = match serde_json::to_vec(&list) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                warn!(%err, "Failed to serialize the threat database");
+                return;
             }
         };
+        drop(list);
         if let Err(err) = atomic_write_private(path, &bytes) {
             warn!(%err, path = %path.display(), "Failed to save the threat database");
             self.state().dirty = true;
@@ -278,36 +354,64 @@ impl ThreatStore {
     }
 }
 
+/// Bans waiting for the recording thread. A flood that fills it loses records, never requests.
+const RECORD_QUEUE: usize = 65_536;
+
+type Recorded = (IpAddr, std::borrow::Cow<'static, str>, u64);
+
 /// Counts every ban that answers what an address did. Manual bans are the administrator's decision,
-/// not a violation, and the restored ones never pass through here.
+/// not a violation, and the restored ones never pass through here. Records go to a thread of
+/// their own, so a banning request never waits for the store's lock.
 pub struct RecordingSink {
     inner: Arc<dyn BanSink>,
     store: ThreatStore,
+    queue: Option<std::sync::mpsc::SyncSender<Recorded>>,
 }
 
 impl RecordingSink {
     #[must_use]
     pub fn new(inner: Arc<dyn BanSink>, store: ThreatStore) -> Self {
-        Self { inner, store }
+        let (queue, records) = std::sync::mpsc::sync_channel::<Recorded>(RECORD_QUEUE);
+        let recorder = store.clone();
+        let spawned = std::thread::Builder::new()
+            .name("ditch-threats".to_string())
+            .spawn(move || {
+                while let Ok((ip, reason, now)) = records.recv() {
+                    recorder.record(ip, &reason, now);
+                }
+            });
+        if let Err(err) = &spawned {
+            warn!(%err, "Recording threats on the request path: no thread for it");
+        }
+        Self {
+            inner,
+            store,
+            queue: spawned.ok().map(|_| queue),
+        }
+    }
+
+    fn record(&self, ip: IpAddr, reason: std::borrow::Cow<'static, str>) {
+        let now = crate::challenge::unix_now();
+        match &self.queue {
+            Some(queue) => {
+                let _ = queue.try_send((ip, reason, now));
+            }
+            None => self.store.record(ip, &reason, now),
+        }
     }
 }
 
 impl BanSink for RecordingSink {
     fn ban(&self, request: BanRequest) {
         if request.preset != BanPreset::Manual {
-            self.store.record(
-                request.ip,
-                request.preset.as_str(),
-                crate::challenge::unix_now(),
-            );
+            self.record(request.ip, request.preset.as_str().into());
         }
         self.inner.ban(request);
     }
 
     fn ban_for_rule(&self, request: BanRequest, rule: &str) {
         if request.preset != BanPreset::Manual {
-            self.store
-                .record(request.ip, rule, crate::challenge::unix_now());
+            self.record(request.ip, rule.to_owned().into());
         }
         self.inner.ban_for_rule(request, rule);
     }
@@ -341,14 +445,88 @@ mod tests {
         for _ in 0..5 {
             store.record(address, "ratelimit", 100);
         }
-        assert_eq!(store.due(Service::AbuseIpDb, 5, 3600, 100).len(), 1);
+        assert_eq!(
+            store
+                .due(Service::AbuseIpDb, 5, 3600, 100, usize::MAX)
+                .len(),
+            1
+        );
 
         store.mark_reported(address, Service::AbuseIpDb, 100);
-        assert!(store.due(Service::AbuseIpDb, 5, 3600, 200).is_empty());
+        assert!(
+            store
+                .due(Service::AbuseIpDb, 5, 3600, 200, usize::MAX)
+                .is_empty()
+        );
         store.record(address, "ratelimit", 300);
-        assert!(store.due(Service::AbuseIpDb, 5, 3600, 400).is_empty());
-        assert_eq!(store.due(Service::AbuseIpDb, 5, 3600, 4000).len(), 1);
-        assert_eq!(store.due(Service::SniffCat, 5, 3600, 400).len(), 1);
+        assert!(
+            store
+                .due(Service::AbuseIpDb, 5, 3600, 400, usize::MAX)
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .due(Service::AbuseIpDb, 5, 3600, 4000, usize::MAX)
+                .len(),
+            1
+        );
+        assert_eq!(
+            store.due(Service::SniffCat, 5, 3600, 400, usize::MAX).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_full_store_evicts_the_oldest_tenth_and_keeps_promoted_records() {
+        let store = ThreatStore::in_memory();
+        for n in 0..MAX_RECORDS as u32 {
+            store.record(IpAddr::from(n.to_be_bytes()), "scan", u64::from(n));
+        }
+        let first = IpAddr::from(0u32.to_be_bytes());
+        store.mark_promoted(&[first]);
+        store.record(ip("2001:db8::9"), "scan", u64::MAX);
+
+        assert_eq!(store.all().len(), MAX_RECORDS - EVICT_BATCH + 1);
+        assert!(store.get(first).is_some());
+        assert!(store.get(IpAddr::from(1u32.to_be_bytes())).is_none());
+        assert!(
+            store
+                .get(IpAddr::from((EVICT_BATCH as u32 + 1).to_be_bytes()))
+                .is_some()
+        );
+
+        let top = store.top(2);
+        assert_eq!(top.total, MAX_RECORDS - EVICT_BATCH + 1);
+        assert_eq!(top.records.len(), 2);
+        assert_eq!(top.records[0].ip, ip("2001:db8::9"));
+    }
+
+    #[test]
+    fn bans_are_recorded_off_the_request_path_and_manual_ones_are_not() {
+        let store = ThreatStore::in_memory();
+        let sink = RecordingSink::new(Arc::new(crate::waf::NoopBanSink), store.clone());
+        let request = |raw: &str, preset| BanRequest {
+            ip: ip(raw),
+            duration: Duration::from_secs(60),
+            preset,
+        };
+        sink.ban(request("198.51.100.1", BanPreset::RateLimit));
+        sink.ban_for_rule(request("198.51.100.2", BanPreset::DitchDdos), "sqli");
+        sink.ban(request("198.51.100.3", BanPreset::Manual));
+        drop(sink);
+
+        for _ in 0..200 {
+            if store.all().len() == 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            store.get(ip("198.51.100.2")).expect("rule ban").reasons["sqli"],
+            1
+        );
+        assert!(store.get(ip("198.51.100.1")).is_some());
+        assert!(store.get(ip("198.51.100.3")).is_none());
     }
 
     #[test]

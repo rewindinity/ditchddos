@@ -1,3 +1,4 @@
+use super::trust::{DomainClient, DomainClientKey};
 use super::{BanPreset, BanRequest, BanSink};
 use crate::config::ScanProtectionConfig;
 use crate::metrics::ClientTable;
@@ -28,13 +29,6 @@ impl Window {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct Key {
-    domain: Arc<str>,
-    holder: IpAddr,
-    network: bool,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ScanVerdict {
     Clean,
@@ -57,14 +51,16 @@ impl ScanVerdict {
 /// windows, so a client costs one small entry however fast it scans.
 #[derive(Debug, Default)]
 pub(crate) struct ScanTracker {
-    windows: DashMap<Key, Window>,
+    windows: DashMap<DomainClient, Window>,
+    /// Kept apart, as a network can have the address of a client bucket.
+    networks: DashMap<DomainClient, Window>,
     len: AtomicUsize,
     last_sweep_ms: AtomicU64,
 }
 
 impl ScanTracker {
     pub(crate) fn note(
-        &self,
+        self: &Arc<Self>,
         domain: &str,
         client: IpAddr,
         settings: &ScanProtectionConfig,
@@ -75,7 +71,7 @@ impl ScanTracker {
     }
 
     fn note_with(
-        &self,
+        self: &Arc<Self>,
         domain: &str,
         client: IpAddr,
         network: Option<(IpAddr, u64)>,
@@ -83,25 +79,15 @@ impl ScanTracker {
         now: Instant,
     ) -> ScanVerdict {
         self.sweep_if_due(now);
-        let domain = Arc::<str>::from(domain);
         let span = Duration::from_secs(settings.window_secs);
 
-        let own = Key {
-            domain: Arc::clone(&domain),
-            holder: super::rate_bucket(client),
-            network: false,
-        };
-        let tripped =
-            self.count(own, span, now, Some(settings.threshold)) == Some(settings.threshold);
+        let own = (domain, super::rate_bucket(client));
+        let tripped = self.count(&self.windows, own, span, now, Some(settings.threshold))
+            == Some(settings.threshold);
 
         let wide = network.and_then(|(network, factor)| {
-            let key = Key {
-                domain,
-                holder: network,
-                network: true,
-            };
             let threshold = settings.threshold.saturating_mul(factor);
-            let count = self.count(key, span, now, None)?;
+            let count = self.count(&self.networks, (domain, network), span, now, None)?;
             (count >= threshold).then_some(ScanVerdict::Network {
                 first: count == threshold,
             })
@@ -115,21 +101,34 @@ impl ScanTracker {
 
     /// Adds one to the window and returns the new count, starting over after `reset_at`; `None`
     /// when the table had no room.
-    fn count(&self, key: Key, span: Duration, now: Instant, reset_at: Option<u64>) -> Option<u64> {
+    fn count(
+        &self,
+        table: &DashMap<DomainClient, Window>,
+        (domain, holder): (&str, IpAddr),
+        span: Duration,
+        now: Instant,
+        reset_at: Option<u64>,
+    ) -> Option<u64> {
         let fresh = Window {
             started: now,
             span,
             count: 0,
         };
-        let mut window = match self.windows.entry(key) {
-            Entry::Occupied(entry) => entry.into_ref(),
-            Entry::Vacant(entry) => {
+        let existing = table.get_mut(&(domain, holder) as &dyn DomainClientKey);
+        let mut window = match existing {
+            Some(window) => window,
+            None => {
                 if self.len.load(Ordering::Relaxed) >= MAX_ENTRIES {
                     crate::metrics::metrics().client_table_full(ClientTable::Scan);
                     return None;
                 }
-                self.len.fetch_add(1, Ordering::Relaxed);
-                entry.insert(fresh)
+                match table.entry(DomainClient::new(domain, holder)) {
+                    Entry::Occupied(entry) => entry.into_ref(),
+                    Entry::Vacant(entry) => {
+                        self.len.fetch_add(1, Ordering::Relaxed);
+                        entry.insert(fresh)
+                    }
+                }
             }
         };
         if window.is_over(now) {
@@ -144,9 +143,8 @@ impl ScanTracker {
         Some(count)
     }
 
-    /// Runs inline, but at most once per interval, so a table full of live windows is not walked on
-    /// every `404`.
-    fn sweep_if_due(&self, now: Instant) {
+    /// At most once per interval and off the request path, because `retain` walks every shard.
+    fn sweep_if_due(self: &Arc<Self>, now: Instant) {
         if self.len.load(Ordering::Relaxed) < SWEEP_AT {
             return;
         }
@@ -163,12 +161,24 @@ impl ScanTracker {
         {
             return;
         }
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                let tracker = Arc::clone(self);
+                runtime.spawn_blocking(move || tracker.sweep(Instant::now()));
+            }
+            Err(_) => self.sweep(now),
+        }
+    }
+
+    fn sweep(&self, now: Instant) {
         let mut removed = 0;
-        self.windows.retain(|_, window| {
-            let keep = !window.is_over(now);
-            removed += usize::from(!keep);
-            keep
-        });
+        for table in [&self.windows, &self.networks] {
+            table.retain(|_, window| {
+                let keep = !window.is_over(now);
+                removed += usize::from(!keep);
+                keep
+            });
+        }
         self.len.fetch_sub(removed, Ordering::Relaxed);
     }
 }
@@ -202,7 +212,7 @@ mod tests {
 
     #[test]
     fn the_threshold_trips_within_a_window_and_not_across_two() {
-        let tracker = ScanTracker::default();
+        let tracker = Arc::new(ScanTracker::default());
         let ip = ip("203.0.113.7");
         let start = Instant::now();
         let note = |domain, at| tracker.note(domain, ip, &settings(), at);
@@ -220,7 +230,7 @@ mod tests {
 
     #[test]
     fn rotating_through_one_network_trips_its_wider_threshold() {
-        let tracker = ScanTracker::default();
+        let tracker = Arc::new(ScanTracker::default());
         let network = Some((ip("2001:db8:1::"), 2));
         let now = Instant::now();
         let verdicts: Vec<_> = (0..8)
@@ -245,7 +255,7 @@ mod tests {
 
     #[test]
     fn a_full_table_leaves_new_clients_out_and_expired_windows_are_swept() {
-        let tracker = ScanTracker::default();
+        let tracker = Arc::new(ScanTracker::default());
         let now = Instant::now();
         tracker.len.store(MAX_ENTRIES, Ordering::Relaxed);
         assert_eq!(

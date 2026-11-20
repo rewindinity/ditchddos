@@ -352,6 +352,92 @@ async fn each_log_filter_narrows_the_results() {
 
 #[tokio::test]
 #[ignore = "needs DITCHDDOS_TEST_POSTGRES_URL"]
+async fn analytics_lists_the_top_of_every_column_from_one_scan() {
+    let rig = Rig::start().await;
+    let mut rows = vec![
+        record("192.0.2.1", "/a", Some("PL"), WafAction::Pass, None),
+        record(
+            "192.0.2.2",
+            "/b",
+            Some("DE"),
+            WafAction::Drop,
+            Some("bot:scanner"),
+        ),
+        record(
+            "192.0.2.2",
+            "/b",
+            Some("DE"),
+            WafAction::Drop,
+            Some("bot:scanner"),
+        ),
+        record(
+            "192.0.2.3",
+            "/c",
+            None,
+            WafAction::Challenge,
+            Some("geoip:CN"),
+        ),
+    ];
+    for n in 0..12 {
+        rows.push(record(
+            &format!("198.51.100.{n}"),
+            "/a",
+            Some("PL"),
+            WafAction::Pass,
+            None,
+        ));
+    }
+    rig.store().save_logs(&rows).await.expect("seed");
+
+    let (status, body) = rig.get("/api/analytics?hours=1").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let top = &body["analytics"]["top"];
+    let keys = |list: &str| -> Vec<(String, i64, i64)> {
+        top[list]
+            .as_array()
+            .unwrap_or_else(|| panic!("{list}: {top}"))
+            .iter()
+            .map(|entry| {
+                (
+                    entry["key"].as_str().expect("key").to_string(),
+                    entry["count"].as_i64().expect("count"),
+                    entry["stopped"].as_i64().expect("stopped"),
+                )
+            })
+            .collect()
+    };
+    assert_eq!(
+        keys("countries"),
+        vec![("DE".to_string(), 2, 2), ("PL".to_string(), 13, 0)]
+    );
+    assert_eq!(keys("clients")[0], ("192.0.2.2".to_string(), 2, 2));
+    assert_eq!(keys("clients").len(), 10);
+    assert_eq!(keys("paths")[0], ("/b".to_string(), 2, 2));
+    assert_eq!(keys("rules").len(), 2);
+    assert_eq!(keys("statuses"), vec![("200".to_string(), 16, 3)]);
+    assert_eq!(keys("actions").len(), 3);
+    assert_eq!(keys("asns"), vec![("AS3333".to_string(), 15, 2)]);
+
+    let built: i64 = rig
+        .admin
+        .query_one(
+            "SELECT count(*) FROM pg_index WHERE indisvalid AND indexrelid IN
+             (to_regclass($1 || '.stats_full_logs_domain_id_idx'),
+              to_regclass($1 || '.stats_full_logs_client_ip_idx'))",
+            &[&rig.schema],
+        )
+        .await
+        .expect("indexes")
+        .get(0);
+    assert_eq!(
+        built, 2,
+        "a small log table gets its search indexes at once"
+    );
+    rig.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "needs DITCHDDOS_TEST_POSTGRES_URL"]
 async fn filters_cannot_change_the_query() {
     let rig = Rig::start().await;
     rig.store()

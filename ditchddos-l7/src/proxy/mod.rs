@@ -11,8 +11,8 @@ use crate::server::handler::{
 };
 use crate::server::metadata::{ClientAddress, RequestContext};
 use body_limit::{
-    BodyAbortReason, BodyAbortSignal, ContentLengthVerdict, inspect_content_length,
-    prepare_request_body,
+    BodyAbortReason, BodyAbortSignal, CheckedContentLength, ContentLengthVerdict,
+    inspect_content_length, prepare_request_body,
 };
 use http::header::{
     CONNECTION, CONTENT_LENGTH, FORWARDED, HOST, HeaderMap, HeaderName, HeaderValue,
@@ -140,6 +140,9 @@ pub enum ProxyError {
 
     #[error("upstream HTTP protocol error: {0}")]
     UpstreamHttp(#[source] hyper::Error),
+
+    #[error("the node has no file descriptor left for another backend connection")]
+    NoDescriptor,
 }
 
 pub struct ReverseProxyBuilder {
@@ -306,26 +309,36 @@ impl ReverseProxy {
         let req_version = req.version();
         let has_unread_stream = !req.body().is_end_stream();
 
-        let declared_len =
-            match inspect_content_length(req.headers(), req.body(), limits.max_request_body_size) {
-                ContentLengthVerdict::Valid(len) => len,
-                ContentLengthVerdict::TooLarge { .. } => {
-                    return early_rejection_response(
-                        StatusCode::PAYLOAD_TOO_LARGE,
-                        "Payload Too Large\n",
-                        req_version,
-                        has_unread_stream,
-                    );
-                }
-                ContentLengthVerdict::Invalid => {
-                    return early_rejection_response(
-                        StatusCode::BAD_REQUEST,
-                        "Invalid Content-Length header\n",
-                        req_version,
-                        has_unread_stream,
-                    );
-                }
-            };
+        let verdict = match req.extensions().get::<CheckedContentLength>() {
+            Some(checked)
+                if checked
+                    .0
+                    .is_none_or(|len| len <= limits.max_request_body_size)
+                    && req.body().size_hint().lower() <= limits.max_request_body_size =>
+            {
+                ContentLengthVerdict::Valid(checked.0)
+            }
+            _ => inspect_content_length(req.headers(), req.body(), limits.max_request_body_size),
+        };
+        let declared_len = match verdict {
+            ContentLengthVerdict::Valid(len) => len,
+            ContentLengthVerdict::TooLarge { .. } => {
+                return early_rejection_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "Payload Too Large\n",
+                    req_version,
+                    has_unread_stream,
+                );
+            }
+            ContentLengthVerdict::Invalid => {
+                return early_rejection_response(
+                    StatusCode::BAD_REQUEST,
+                    "Invalid Content-Length header\n",
+                    req_version,
+                    has_unread_stream,
+                );
+            }
+        };
 
         let connect_timeout = duration_from_ms(limits.connect_timeout_ms);
         let read_timeout = duration_from_ms(limits.read_timeout_ms);
@@ -371,6 +384,7 @@ impl ReverseProxy {
             connect_timeout,
             http2: proxy_cfg.http2,
             max_idle: proxy_cfg.keepalive_connections,
+            client: Some(crate::net::client_bucket(client_ip)),
         };
         let slot_wait = connect_timeout.unwrap_or(DEFAULT_SLOT_WAIT);
         let mut member = first;
@@ -414,7 +428,7 @@ impl ReverseProxy {
             }
         };
         let backend = group.member(member);
-        let retry_parts = replay_bytes.as_ref().map(|_| parts.clone());
+        let retry_parts = (was_reused && replay_bytes.is_some()).then(|| parts.clone());
         if conn.is_h2() {
             shape_for_http2(&mut parts);
         }
@@ -846,26 +860,37 @@ pub(crate) fn strip_hop_by_hop_headers_preserving_upgrade(headers: &mut HeaderMa
     headers.remove(TRANSFER_ENCODING);
 }
 
+/// A client nominates its own headers, so tokens past this many cost CPU and change nothing it
+/// could not have sent unnominated.
+const MAX_CONNECTION_TOKENS: usize = 32;
+
 fn remove_connection_nominated_headers(headers: &mut HeaderMap, preserve_upgrade: bool) {
-    let mut nominated = Vec::new();
-    for val in headers.get_all(CONNECTION) {
-        let Ok(raw) = val.to_str() else {
+    let mut nominated: Vec<HeaderName> = Vec::new();
+    let tokens = headers
+        .get_all(CONNECTION)
+        .iter()
+        .filter_map(|val| val.to_str().ok())
+        .flat_map(|raw| raw.split(','))
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .take(MAX_CONNECTION_TOKENS);
+    for trimmed in tokens {
+        if trimmed.eq_ignore_ascii_case("host")
+            || trimmed.eq_ignore_ascii_case("content-length")
+            || (preserve_upgrade
+                && (trimmed.eq_ignore_ascii_case("upgrade")
+                    || trimmed
+                        .get(..14)
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("sec-websocket-"))))
+            || !headers.contains_key(trimmed)
+            || nominated
+                .iter()
+                .any(|name| name.as_str().eq_ignore_ascii_case(trimmed))
+        {
             continue;
-        };
-        for token in raw.split(',') {
-            let trimmed = token.trim();
-            if trimmed.is_empty()
-                || trimmed.eq_ignore_ascii_case("host")
-                || trimmed.eq_ignore_ascii_case("content-length")
-                || (preserve_upgrade
-                    && (trimmed.eq_ignore_ascii_case("upgrade")
-                        || trimmed.to_ascii_lowercase().starts_with("sec-websocket-")))
-            {
-                continue;
-            }
-            if let Ok(name) = HeaderName::from_bytes(trimmed.as_bytes()) {
-                nominated.push(name);
-            }
+        }
+        if let Ok(name) = HeaderName::from_bytes(trimmed.as_bytes()) {
+            nominated.push(name);
         }
     }
     for name in nominated {
@@ -949,6 +974,9 @@ pub(crate) fn map_proxy_error_response(err: &ProxyError) -> Response<RespBody> {
     let resp = match err {
         ProxyError::ConnectTimeout | ProxyError::ReadTimeout | ProxyError::WriteTimeout => {
             plain_status_response(StatusCode::GATEWAY_TIMEOUT, "Gateway Timeout\n")
+        }
+        ProxyError::NoDescriptor => {
+            plain_status_response(StatusCode::SERVICE_UNAVAILABLE, "Service Unavailable\n")
         }
         ProxyError::InvalidBackendUrl { .. }
         | ProxyError::UnsupportedBackendScheme { .. }

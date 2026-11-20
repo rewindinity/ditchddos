@@ -25,6 +25,7 @@ pub mod proxy;
 pub mod server;
 pub mod setup;
 pub mod static_host;
+pub(crate) mod striped;
 pub mod telemetry;
 pub mod threats;
 pub mod tls;
@@ -137,6 +138,17 @@ impl RuntimeContext {
             layout.verify_xdp_environment(&bpf_pin_dir)?;
 
             let maps = Arc::new(XdpMaps::open(&bpf_pin_dir)?);
+            let seeding = Arc::downgrade(&maps);
+            tokio::spawn(async move {
+                let mut every = tokio::time::interval(xdp::L7_BAN_RESEED);
+                loop {
+                    every.tick().await;
+                    let Some(maps) = seeding.upgrade() else {
+                        return;
+                    };
+                    let _ = tokio::task::spawn_blocking(move || maps.seed_l7_bans()).await;
+                }
+            });
             let interfaces = maps.attached();
             for (interface, _) in interfaces
                 .iter()

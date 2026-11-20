@@ -45,7 +45,7 @@ pub(crate) struct Listening {
 }
 
 pub(crate) async fn serve_request(
-    shared: Listening,
+    shared: Arc<Listening>,
     meta: Arc<ConnectionMetadata>,
     activity: Arc<Activity>,
     max_requests: u64,
@@ -67,11 +67,25 @@ pub(crate) async fn serve_request(
     Ok(track(resp, in_flight, limits))
 }
 
+/// Room for the longest URI `http` accepts (64 KiB) and ordinary headers. hyper's default of about
+/// 400 KiB lets a client make the server parse that much per request head.
+const H1_MAX_HEAD_BYTES: usize = 80 * 1024;
+
+/// What one HTTP/2 connection may stage for a client that stops reading, split across its
+/// streams; hyper's default is 400 KiB for each stream.
+const H2_CONNECTION_SEND_BUDGET: usize = 2 * 1024 * 1024;
+const H2_MIN_STREAM_SEND_BUF: usize = 16 * 1024;
+
+fn h2_stream_send_buf(streams: u32) -> usize {
+    (H2_CONNECTION_SEND_BUDGET / streams.max(1) as usize).max(H2_MIN_STREAM_SEND_BUF)
+}
+
 macro_rules! limit_http2 {
     ($builder:expr, $limits:expr, $streams:expr) => {
         $builder
             .timer(TokioTimer::new())
             .max_concurrent_streams($streams)
+            .max_send_buf_size(h2_stream_send_buf($streams))
             .max_pending_accept_reset_streams($limits.max_pending_accept_reset_streams)
             .max_local_error_reset_streams($limits.max_local_error_reset_streams)
             .max_header_list_size($limits.max_header_list_size)
@@ -222,7 +236,7 @@ async fn accept_proxy_header(
 
 pub(crate) async fn run_http_tcp_listener(
     listener: TcpListener,
-    shared: Listening,
+    shared: Arc<Listening>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let local_fallback = listener.local_addr().ok();
@@ -280,6 +294,7 @@ pub(crate) async fn run_http_tcp_listener(
                         .http1()
                         .timer(TokioTimer::new())
                         .header_read_timeout(None)
+                        .max_buf_size(H1_MAX_HEAD_BYTES)
                         .preserve_header_case(true);
                     limit_http2!(builder.http2(), limits.http2, limits.http2.max_concurrent_streams);
                     drive!(
@@ -298,7 +313,7 @@ pub(crate) async fn run_http_tcp_listener(
 pub(crate) async fn run_https_tcp_listener(
     listener: TcpListener,
     policy_matrix: TlsPolicyMatrix,
-    shared: Listening,
+    shared: Arc<Listening>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let local_fallback = listener.local_addr().ok();
@@ -349,9 +364,14 @@ pub(crate) async fn run_https_tcp_listener(
     }
 }
 
-fn stream_limit(limits: &Http2Limits, config: &crate::config::DitchConfig, domain: &str) -> u32 {
-    config
-        .find_domain(domain)
+fn stream_limit(
+    limits: &Http2Limits,
+    engine: &crate::config::ConfigEngine,
+    config: &Arc<crate::config::DitchConfig>,
+    domain: &str,
+) -> u32 {
+    engine
+        .find_domain(config, domain)
         .and_then(|domain| domain.limits.max_concurrent_streams)
         .unwrap_or(limits.max_concurrent_streams)
 }
@@ -362,7 +382,7 @@ async fn serve_https_connection(
     peer_addr: SocketAddr,
     local_addr: SocketAddr,
     policy_matrix: TlsPolicyMatrix,
-    shared: Listening,
+    shared: Arc<Listening>,
     conn_shutdown: &mut watch::Receiver<bool>,
 ) {
     let deadline = Instant::now() + shared.handshake_timeout;
@@ -470,6 +490,7 @@ async fn serve_https_connection(
         slot,
     ));
     let max_requests = limits.http1.max_requests_per_connection;
+    let streams = stream_limit(&limits.http2, &shared.config_engine, &config, &domain);
     let svc_activity = Arc::clone(&activity);
     let svc = service_fn(move |req| {
         serve_request(
@@ -482,7 +503,6 @@ async fn serve_https_connection(
     });
 
     if http2 {
-        let streams = stream_limit(&limits.http2, &config, &domain);
         drop(config);
         let mut builder = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
         limit_http2!(builder, limits.http2, streams);
@@ -500,6 +520,7 @@ async fn serve_https_connection(
             .timer(TokioTimer::new())
             .header_read_timeout(None)
             .keep_alive(true)
+            .max_buf_size(H1_MAX_HEAD_BYTES)
             .preserve_header_case(true);
         drive!(
             builder.serve_connection(io, svc).with_upgrades(),

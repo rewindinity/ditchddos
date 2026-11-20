@@ -1,7 +1,7 @@
 mod access;
-mod agents;
 mod account;
 mod activity;
+mod agents;
 mod api;
 pub(crate) mod assets;
 pub(crate) mod auth;

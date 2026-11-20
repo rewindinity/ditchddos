@@ -1,6 +1,6 @@
 use crate::config::ConfigEngine;
 use crate::postgres_tls::{PostgresConnectError, PostgresUrl};
-use crate::telemetry::SCHEMA;
+use crate::telemetry::ensure_schema;
 use serde::Serialize;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
@@ -84,15 +84,67 @@ pub(super) struct Analytics {
     top: std::collections::BTreeMap<&'static str, Vec<TopEntry>>,
 }
 
-const TOP_COLUMNS: [(&str, &str); 7] = [
-    ("countries", "country_code"),
-    ("asns", "asn"),
-    ("clients", "host(client_ip)"),
-    ("paths", "url_path"),
-    ("rules", "matched_rule_id"),
-    ("statuses", "status_code"),
-    ("actions", "action_taken"),
+const TOP_NAMES: [&str; 7] = [
+    "countries",
+    "asns",
+    "clients",
+    "paths",
+    "rules",
+    "statuses",
+    "actions",
 ];
+
+/// Every top list in one scan of the logs. `GROUPING()` has one bit per column, set for the columns
+/// a row is not grouped by, so each row's list is the one bit left clear.
+const TOP_QUERY: &str = r#"
+    SELECT list, key, total, stopped FROM (
+        SELECT list, key, total, stopped,
+               row_number() OVER (PARTITION BY list ORDER BY stopped DESC, total DESC) AS rank
+        FROM (
+            SELECT GROUPING(country_code, asn, client, url_path, matched_rule_id, status,
+                            action_taken) AS list,
+                   coalesce(country_code, asn, client, url_path, matched_rule_id, status,
+                            action_taken) AS key,
+                   count(*)::BIGINT AS total,
+                   count(*) FILTER (WHERE action_taken <> 'pass')::BIGINT AS stopped
+            FROM (
+                SELECT country_code, asn, host(client_ip) AS client, url_path, matched_rule_id,
+                       status_code::TEXT AS status, action_taken
+                FROM stats_full_logs
+                WHERE "timestamp" >= now() - make_interval(hours => $1)
+                  AND ($2::TEXT IS NULL OR domain = $2)
+            ) AS scoped
+            GROUP BY GROUPING SETS ((country_code), (asn), (client), (url_path),
+                                    (matched_rule_id), (status), (action_taken))
+        ) AS grouped
+        WHERE key IS NOT NULL
+    ) AS ranked
+    WHERE rank <= 10
+    ORDER BY list, rank
+"#;
+
+fn top_entries(
+    rows: &[tokio_postgres::Row],
+) -> std::collections::BTreeMap<&'static str, Vec<TopEntry>> {
+    let mut top: std::collections::BTreeMap<&'static str, Vec<TopEntry>> =
+        TOP_NAMES.iter().map(|name| (*name, Vec::new())).collect();
+    for row in rows {
+        let list: i32 = row.get(0);
+        let grouped = !list & 0x7f;
+        if grouped.count_ones() != 1 {
+            continue;
+        }
+        let index = TOP_NAMES.len() - 1 - grouped.trailing_zeros() as usize;
+        if let Some(entries) = top.get_mut(TOP_NAMES[index]) {
+            entries.push(TopEntry {
+                key: row.get(1),
+                count: row.get(2),
+                stopped: row.get(3),
+            });
+        }
+    }
+    top
+}
 
 /// About 100 to 300 points whatever the window, on steps a person reads easily.
 pub(super) fn analytics_bucket(hours: u32) -> i32 {
@@ -188,7 +240,7 @@ impl Stats {
             .await?;
 
         // A database that has never received telemetry should read as empty, not as broken.
-        client.batch_execute(SCHEMA).await?;
+        ensure_schema(&client, url).await?;
         client.batch_execute("SET statement_timeout = 5000").await?;
         Ok(client)
     }
@@ -358,21 +410,7 @@ impl Stats {
                     &[&hours, &domain],
                 )
                 .await?;
-            let mut top = Vec::with_capacity(TOP_COLUMNS.len());
-            for (name, column) in TOP_COLUMNS {
-                // The column comes from the fixed list above and never from the request.
-                let sql = format!(
-                    r#"SELECT {column}::TEXT, count(*)::BIGINT,
-                              count(*) FILTER (WHERE action_taken <> 'pass')::BIGINT
-                       FROM stats_full_logs
-                       WHERE "timestamp" >= now() - make_interval(hours => $1)
-                         AND ($2::TEXT IS NULL OR domain = $2)
-                         AND {column} IS NOT NULL
-                       GROUP BY 1 ORDER BY 3 DESC, 2 DESC LIMIT 10"#
-                );
-                let rows = client.query(&sql, &[&hours, &domain]).await?;
-                top.push((name, rows));
-            }
+            let top = client.query(TOP_QUERY, &[&hours, &domain]).await?;
             Ok::<_, tokio_postgres::Error>((series, domains, top))
         };
         let (series, domains, top) = tokio::time::timeout(QUERY_TIMEOUT * 2, queries)
@@ -404,29 +442,29 @@ impl Stats {
                     bytes: row.get(4),
                 })
                 .collect(),
-            top: top
-                .into_iter()
-                .map(|(name, rows)| {
-                    let entries = rows
-                        .iter()
-                        .map(|row| TopEntry {
-                            key: row.get(0),
-                            count: row.get(1),
-                            stopped: row.get(2),
-                        })
-                        .collect();
-                    (name, entries)
-                })
-                .collect(),
+            top: top_entries(&top),
         })
     }
 
     pub(super) async fn logs(&self, filter: &LogFilter) -> Result<Vec<LogRow>, StatsError> {
         let client = self.take_client().await?;
+        // A `LIKE` pattern, which a trigram index on `lower(url_path)` can answer.
+        let path = filter.path.as_deref().map(|path| {
+            let mut pattern = String::with_capacity(path.len() + 2);
+            pattern.push('%');
+            for c in path.chars() {
+                if matches!(c, '%' | '_' | '\\') {
+                    pattern.push('\\');
+                }
+                pattern.push(c);
+            }
+            pattern.push('%');
+            pattern
+        });
         let params: [&(dyn tokio_postgres::types::ToSql + Sync); 9] = [
             &filter.domain,
             &filter.client,
-            &filter.path,
+            &path,
             &filter.country,
             &filter.action,
             &filter.rule,
@@ -441,7 +479,7 @@ impl Stats {
                FROM stats_full_logs
                WHERE ($1::TEXT IS NULL OR domain = $1)
                  AND ($2::TEXT IS NULL OR client_ip <<= $2::TEXT::INET)
-                 AND ($3::TEXT IS NULL OR position(lower($3) IN lower(url_path)) > 0)
+                 AND ($3::TEXT IS NULL OR lower(url_path) LIKE lower($3))
                  AND ($4::TEXT IS NULL OR country_code = $4)
                  AND ($5::TEXT IS NULL OR action_taken = $5)
                  AND ($6::TEXT IS NULL OR matched_rule_id = $6)

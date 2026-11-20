@@ -250,6 +250,13 @@ impl ClientWsFrameInspector {
         now: Instant,
         out: &mut Vec<u8>,
     ) -> Result<(), WsFrameViolation> {
+        self.inspect(chunk, now)?;
+        out.extend_from_slice(chunk);
+        Ok(())
+    }
+
+    /// Validates a chunk without changing it, so the caller forwards the bytes it read.
+    pub fn inspect(&mut self, chunk: &[u8], now: Instant) -> Result<(), WsFrameViolation> {
         let mut cursor = 0usize;
 
         while cursor < chunk.len() {
@@ -309,7 +316,6 @@ impl ClientWsFrameInspector {
                     }
 
                     self.rate_limiter.check_and_record(now)?;
-                    out.extend_from_slice(&buf[..expected_header_len]);
 
                     let mask_len = if (buf[1] & 0x80) != 0 { 4u64 } else { 0u64 };
                     let remaining = mask_len.saturating_add(payload_len);
@@ -325,7 +331,6 @@ impl ClientWsFrameInspector {
                 FrameParseState::Payload { remaining } => {
                     let avail = (chunk.len() - cursor) as u64;
                     let take = (*remaining).min(avail) as usize;
-                    out.extend_from_slice(&chunk[cursor..cursor + take]);
                     cursor += take;
                     *remaining -= take as u64;
                     if *remaining == 0 {
@@ -600,7 +605,6 @@ where
 {
     let mut inspector = ClientWsFrameInspector::new(max_frame_size, max_frames_per_sec);
     let mut read_buf = vec![0u8; TUNNEL_IO_BUF_SIZE];
-    let mut forward_buf = Vec::with_capacity(TUNNEL_IO_BUF_SIZE);
 
     loop {
         let n = client_rd.read(&mut read_buf).await?;
@@ -612,17 +616,11 @@ where
             meter.add(n);
         }
 
-        forward_buf.clear();
-        if let Err(violation) =
-            inspector.inspect_and_emit(&read_buf[..n], Instant::now(), &mut forward_buf)
-        {
+        if let Err(violation) = inspector.inspect(&read_buf[..n], Instant::now()) {
             debug!(%violation, "Closing WebSocket tunnel due to client frame policy violation");
             return Err(io::Error::new(io::ErrorKind::InvalidData, violation));
         }
-
-        if !forward_buf.is_empty() {
-            write_and_flush_bounded(backend_wr, &forward_buf, write_timeout).await?;
-        }
+        write_and_flush_bounded(backend_wr, &read_buf[..n], write_timeout).await?;
     }
 }
 

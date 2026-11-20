@@ -264,15 +264,11 @@ impl NodeWatch {
     }
 }
 
-/// Bounds the walk of the ban maps for an L3 incident's offenders.
-const BANS_SCANNED: usize = 5000;
-
 impl NodeWatch {
     /// What became of each client, from this node's live bans; an L3 flood's clients are the
     /// bans that dropped the most.
     fn label_clients(&self, mut incidents: Vec<Incident>) -> Vec<Incident> {
         use crate::waf::BanLookup;
-        use crate::xdp::XdpControl;
         let enforced = self.bans.as_ref().is_some_and(BanLookup::enforced_at_l3);
         let banned = if enforced {
             Mitigation::BannedXdp
@@ -300,11 +296,12 @@ impl NodeWatch {
                     let Some(bans) = &self.bans else {
                         continue;
                     };
-                    let mut list = bans.bans(BANS_SCANNED).bans;
-                    list.sort_by_key(|ban| std::cmp::Reverse(ban.dropped_packets));
-                    incident.clients = list
-                        .into_iter()
-                        .filter(|ban| ban.dropped_packets > 0)
+                    let Some(summary) = bans.recent_ban_summary() else {
+                        continue;
+                    };
+                    incident.clients = summary
+                        .top_dropped
+                        .iter()
                         .take(detect::CLIENTS_LISTED)
                         .map(|ban| {
                             let (country, asn) = self.detector.locate(ban.ip);

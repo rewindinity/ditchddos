@@ -74,6 +74,10 @@ pub fn inspect_content_length(
     ContentLengthVerdict::Valid(parsed_len)
 }
 
+/// The declared length the listener already validated, so the proxy need not parse it again.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CheckedContentLength(pub(crate) Option<u64>);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BodyAbortReason {
     PayloadTooLarge,

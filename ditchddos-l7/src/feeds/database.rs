@@ -242,7 +242,7 @@ fn maxmind(
         .filter(|(name, _)| base(name).contains("Locations-") && has_extension(name, "csv"))
         .min_by_key(|(name, _)| !base(name).contains("Locations-en"))
         .ok_or("the zip holds no GeoLite2 Locations file")?;
-    let mut countries: HashMap<String, String> = HashMap::new();
+    let mut countries: HashMap<u64, Box<str>> = HashMap::new();
     let mut rows = lines(&locations.1);
     let header = split_csv(&rows.next().unwrap_or_default());
     let (Some(id), Some(code)) = (
@@ -253,10 +253,12 @@ fn maxmind(
     };
     for row in rows {
         let fields = split_csv(&row);
-        if let (Some(id), Some(code)) = (fields.get(id), fields.get(code))
-            && !code.is_empty()
+        if let (Some(id), Some(code)) = (
+            fields.get(id).and_then(|id| id.trim().parse::<u64>().ok()),
+            fields.get(code),
+        ) && !code.is_empty()
         {
-            countries.insert(id.clone(), code.clone());
+            countries.insert(id, code.as_str().into());
         }
     }
 
@@ -294,7 +296,10 @@ fn maxmind(
                 .flatten()
                 .filter_map(|at| fields.get(at))
                 .find(|id| !id.is_empty());
-            let Some(code) = id.and_then(|id| countries.get(id)) else {
+            let Some(code) = id
+                .and_then(|id| id.trim().parse::<u64>().ok())
+                .and_then(|id| countries.get(&id))
+            else {
                 out.unknown_country += 1;
                 continue;
             };

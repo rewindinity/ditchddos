@@ -6,6 +6,7 @@ use crate::ipset::IpSetManager;
 use crate::metrics::XDP_DROP_SLOTS;
 use crate::server::handler::ReqBody;
 use crate::server::metadata::RequestContext;
+use crate::striped::Striped;
 use crate::waf::{WafDecision, WafVerdict};
 use dashmap::DashMap;
 use http::Request;
@@ -203,26 +204,36 @@ impl Hitters {
     }
 }
 
+const REQUESTS: usize = 0;
+const BLOCKED: usize = 1;
+const CHALLENGED: usize = 2;
+const BANS: usize = 3;
+/// Per stripe, so each thread samples one in a stride of the requests it sees.
+const SEEN: usize = 4;
+
+/// Read on every request and written once a second, so kept off the lines that requests write.
 #[derive(Default)]
-pub(crate) struct DomainCounters {
-    requests: AtomicU64,
-    blocked: AtomicU64,
-    challenged: AtomicU64,
-    bans: AtomicU64,
+#[repr(align(128))]
+struct Sampling {
     /// Set while the domain is above its threshold, which is the only time anything is sampled.
     hot: AtomicBool,
     stride: AtomicU64,
-    seen: AtomicU64,
+}
+
+#[derive(Default)]
+pub(crate) struct DomainCounters {
+    sampling: Sampling,
+    counts: Striped<5>,
     hitters: Mutex<Hitters>,
 }
 
 impl DomainCounters {
     fn read(&self) -> Totals {
         Totals {
-            requests: self.requests.load(Ordering::Relaxed),
-            blocked: self.blocked.load(Ordering::Relaxed),
-            challenged: self.challenged.load(Ordering::Relaxed),
-            bans: self.bans.load(Ordering::Relaxed),
+            requests: self.counts.get(REQUESTS),
+            blocked: self.counts.get(BLOCKED),
+            challenged: self.counts.get(CHALLENGED),
+            bans: self.counts.get(BANS),
             dropped_packets: 0,
         }
     }
@@ -265,7 +276,7 @@ impl Observation {
 impl Drop for Observation {
     fn drop(&mut self) {
         if !self.finished {
-            self.counters.requests.fetch_add(1, Ordering::Relaxed);
+            self.counters.counts.add(REQUESTS, 1);
         }
     }
 }
@@ -471,10 +482,10 @@ impl AttackDetector {
                 counters
             }
         };
-        let hot = counters.hot.load(Ordering::Relaxed);
+        let hot = counters.sampling.hot.load(Ordering::Relaxed);
         let sample = hot.then(|| {
-            let stride = counters.stride.load(Ordering::Relaxed).max(1);
-            let seen = counters.seen.fetch_add(1, Ordering::Relaxed);
+            let stride = counters.sampling.stride.load(Ordering::Relaxed).max(1);
+            let seen = counters.counts.add_local(SEEN, 1);
             seen.is_multiple_of(stride).then(|| Sample {
                 weight: stride,
                 ip: ctx.client_ip(),
@@ -497,14 +508,14 @@ impl AttackDetector {
     pub fn finish(&self, mut observation: Observation, decision: Option<&WafDecision>) {
         observation.finished = true;
         let counters = &observation.counters;
-        counters.requests.fetch_add(1, Ordering::Relaxed);
+        counters.counts.add(REQUESTS, 1);
         let action = decision.map_or(WafAction::Pass, |decision| decision.verdict.action());
         match action {
             WafAction::Drop | WafAction::FullDrop => {
-                counters.blocked.fetch_add(1, Ordering::Relaxed);
+                counters.counts.add(BLOCKED, 1);
             }
             WafAction::Challenge => {
-                counters.challenged.fetch_add(1, Ordering::Relaxed);
+                counters.counts.add(CHALLENGED, 1);
             }
             WafAction::Pass => {}
         }
@@ -515,7 +526,7 @@ impl AttackDetector {
             && *ban_secs > 0
             && !observation.trusted_proxy
         {
-            counters.bans.fetch_add(1, Ordering::Relaxed);
+            counters.counts.add(BANS, 1);
         }
 
         let Some(sample) = observation.sample.take() else {
@@ -723,6 +734,7 @@ impl DomainTrack {
             pps: 0,
         };
         self.counters
+            .sampling
             .stride
             .store((rates.rps / SAMPLES_PER_SEC).max(1), Ordering::Relaxed);
 
@@ -757,7 +769,7 @@ impl DomainTrack {
                 threshold,
                 ..Accumulated::default()
             };
-            self.counters.hot.store(true, Ordering::Relaxed);
+            self.counters.sampling.hot.store(true, Ordering::Relaxed);
         }
         if self.lifecycle.is_active() || step == Step::Ended {
             self.acc.totals = self.acc.totals.sum(delta);
@@ -789,7 +801,7 @@ impl DomainTrack {
                 incident.ended_at = Some(ended_at);
                 incident.current = Rates::default();
                 self.lifecycle = Lifecycle::default();
-                self.counters.hot.store(false, Ordering::Relaxed);
+                self.counters.sampling.hot.store(false, Ordering::Relaxed);
                 if let Ok(mut hitters) = self.counters.hitters.lock() {
                     hitters.clear();
                 }
@@ -797,7 +809,7 @@ impl DomainTrack {
             }
             Step::Calm => {
                 if was_active && !self.lifecycle.is_active() {
-                    self.counters.hot.store(false, Ordering::Relaxed);
+                    self.counters.sampling.hot.store(false, Ordering::Relaxed);
                     if let Ok(mut hitters) = self.counters.hitters.lock() {
                         hitters.clear();
                     }
@@ -987,7 +999,6 @@ mod tests {
     use crate::server::metadata::ConnectionMetadata;
     use http::StatusCode;
     use serde_json::json;
-    use std::borrow::Cow;
 
     fn config(detection: serde_json::Value) -> Arc<DitchConfig> {
         let domain: DomainConfig = serde_json::from_value(json!({
@@ -1021,7 +1032,7 @@ mod tests {
 
     fn drop_decision() -> WafDecision {
         WafDecision {
-            rule_id: Cow::Borrowed("geoip:CN"),
+            rule_id: "geoip:CN".into(),
             verdict: WafVerdict::FullDrop {
                 status: StatusCode::FORBIDDEN,
                 ban_secs: 60,
@@ -1265,7 +1276,7 @@ mod tests {
         detector.tick(&config, 1, None);
 
         let counters = detector.counters("a.example");
-        assert!(!counters.hot.load(Ordering::Relaxed));
+        assert!(!counters.sampling.hot.load(Ordering::Relaxed));
         assert!(counters.hitters.lock().expect("lock").ips.top(1).is_empty());
     }
 
@@ -1283,7 +1294,7 @@ mod tests {
         detector.tick(&config, 3, None);
 
         let counters = detector.counters("a.example");
-        assert_eq!(counters.stride.load(Ordering::Relaxed), 20);
+        assert_eq!(counters.sampling.stride.load(Ordering::Relaxed), 20);
         let open = detector.incidents(3);
         let sampled = open[0].top.ips[0].count;
         assert!((19_000..=21_000).contains(&sampled), "{sampled}");

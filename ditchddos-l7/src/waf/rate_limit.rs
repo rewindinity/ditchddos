@@ -1,6 +1,6 @@
 use super::path::PathMatcher;
 use super::policy::WafConfigError;
-use super::{BanPreset, WafDecision, WafRequest, WafRule, WafVerdict};
+use super::{BanPreset, RuleId, WafDecision, WafRequest, WafRule, WafVerdict};
 use crate::config::{DomainConfig, RuleAction, WafAction};
 use crate::metrics::ClientTable;
 use dashmap::DashMap;
@@ -87,13 +87,13 @@ pub(super) struct RateThresholds {
     scope: u32,
     window: Duration,
     soft_limit: u64,
-    soft_rule_id: String,
+    soft_rule_id: RuleId,
     soft_verdict: WafVerdict,
     hard_limit: u64,
-    hard_rule_id: String,
+    hard_rule_id: RuleId,
     hard_verdict: WafVerdict,
-    network_soft_rule_id: String,
-    network_hard_rule_id: String,
+    network_soft_rule_id: RuleId,
+    network_hard_rule_id: RuleId,
 }
 
 struct ThresholdConfig {
@@ -132,13 +132,13 @@ impl RateThresholds {
             scope: scope_id(scope),
             window: Duration::from_secs(config.window_secs),
             soft_limit: config.soft_limit,
-            soft_rule_id: format!("{rule_id}:soft"),
+            soft_rule_id: format!("{rule_id}:soft").into(),
             soft_verdict,
             hard_limit: config.hard_limit,
-            hard_rule_id: format!("{rule_id}:hard"),
+            hard_rule_id: format!("{rule_id}:hard").into(),
             hard_verdict,
-            network_soft_rule_id: format!("{rule_id}:network:soft"),
-            network_hard_rule_id: format!("{rule_id}:network:hard"),
+            network_soft_rule_id: format!("{rule_id}:network:soft").into(),
+            network_hard_rule_id: format!("{rule_id}:network:hard").into(),
         })
     }
 
@@ -159,15 +159,15 @@ impl RateThresholds {
         &self,
         requests: u64,
         factor: u64,
-        soft_id: &str,
-        hard_id: &str,
+        soft_id: &RuleId,
+        hard_id: &RuleId,
     ) -> Option<WafDecision> {
         let over = |limit: u64| limit > 0 && requests > limit.saturating_mul(factor);
         if over(self.hard_limit) {
-            return Some(WafDecision::new(hard_id.to_owned(), self.hard_verdict));
+            return Some(WafDecision::new(hard_id, self.hard_verdict));
         }
         (over(self.soft_limit) && self.soft_verdict.stops_pipeline())
-            .then(|| WafDecision::new(soft_id.to_owned(), self.soft_verdict))
+            .then(|| WafDecision::new(soft_id, self.soft_verdict))
     }
 }
 

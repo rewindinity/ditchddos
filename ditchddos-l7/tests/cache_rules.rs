@@ -1149,10 +1149,15 @@ async fn large_objects_live_on_disk_serve_ranges_survive_a_restart_and_purge() {
 
     let server = start().await;
     let addr = server.http_addr();
-    let (status, headers, body) = send_req(addr, Method::GET, host, "/clip.mp4", &[]).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(headers[&X_CACHE], "MISS");
-    assert_eq!(body, video);
+    for _ in 0..2 {
+        let (status, headers, body) = send_req(addr, Method::GET, host, "/clip.mp4", &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            headers[&X_CACHE], "MISS",
+            "the disk tier writes on the second miss"
+        );
+        assert_eq!(body, video);
+    }
     let (_, small, _) = send_req(addr, Method::GET, host, "/small.mp4", &[]).await;
     assert_eq!(small[&X_CACHE], "MISS");
     wait_for_files(&disk_dir, 1).await;
@@ -1162,7 +1167,7 @@ async fn large_objects_live_on_disk_serve_ranges_survive_a_restart_and_purge() {
     assert_eq!(body, video);
     let (_, small, _) = send_req(addr, Method::GET, host, "/small.mp4", &[]).await;
     assert_eq!(small[&X_CACHE], "HIT", "small objects stay in memory");
-    assert_eq!(origin_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(origin_hits.load(Ordering::SeqCst), 3);
     server.shutdown().await;
 
     let server = start().await;
@@ -1199,7 +1204,7 @@ async fn large_objects_live_on_disk_serve_ranges_survive_a_restart_and_purge() {
     assert!(headers.get(AGE).is_some());
     let (_, small, _) = send_req(addr, Method::GET, host, "/small.mp4", &[]).await;
     assert_eq!(small[&X_CACHE], "MISS", "memory does not survive a restart");
-    assert_eq!(origin_hits.load(Ordering::SeqCst), 3);
+    assert_eq!(origin_hits.load(Ordering::SeqCst), 4);
 
     server.response_cache().purge(
         host,

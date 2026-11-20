@@ -178,27 +178,46 @@ impl Edge {
         }))
     }
 
+    /// Only the variables the domain's header rules use; the rest stay empty.
     fn values(&self, domain: &DomainEdge, ctx: &RequestContext) -> RequestValues {
+        let uses = |var| domain.headers.uses(var);
         let client_ip = ctx.client_ip();
         let country = self
             .ip_sets
             .as_ref()
-            .filter(|_| domain.headers.uses(Var::Country))
+            .filter(|_| uses(Var::Country))
             .and_then(|sets| sets.load().lookup(client_ip).country().map(str::to_owned))
             .unwrap_or_default();
         let encrypted = ctx.connection().is_encrypted();
         RequestValues {
-            client_ip: client_ip.to_string(),
+            client_ip: if uses(Var::ClientIp) {
+                client_ip.to_string()
+            } else {
+                String::new()
+            },
             country,
-            ray_id: crate::error_pages::RayId::generate().to_string(),
+            ray_id: if uses(Var::RayId) {
+                crate::error_pages::RayId::generate().to_string()
+            } else {
+                String::new()
+            },
             ja4: ctx
                 .connection()
                 .ja4()
+                .filter(|_| uses(Var::Ja4))
                 .map(ToString::to_string)
                 .unwrap_or_default(),
             scheme: if encrypted { "https" } else { "http" },
-            host: ctx.host().to_owned(),
-            domain: domain.name.clone(),
+            host: if uses(Var::Host) {
+                ctx.host().to_owned()
+            } else {
+                String::new()
+            },
+            domain: if uses(Var::Domain) {
+                domain.name.clone()
+            } else {
+                String::new()
+            },
         }
     }
 }

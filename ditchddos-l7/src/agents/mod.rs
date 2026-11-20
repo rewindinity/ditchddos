@@ -14,9 +14,12 @@ pub use pattern::Pattern;
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use regex::bytes::{RegexSet, RegexSetBuilder};
 use serde::Serialize;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
+use std::hash::BuildHasher;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use thiserror::Error;
 use tracing::warn;
@@ -280,10 +283,14 @@ impl Matcher {
     /// Calls `each` with every entry that matches.
     fn each_match(&self, agent: &[u8], mut each: impl FnMut(usize)) {
         let agent = &agent[..agent.len().min(MAX_AGENT_BYTES)];
-        if !self.exact.is_empty()
-            && let Some(found) = self.exact.get(&agent.to_ascii_lowercase())
-        {
-            found.iter().copied().for_each(&mut each);
+        if !self.exact.is_empty() {
+            let mut lower = [0u8; MAX_AGENT_BYTES];
+            let lower = &mut lower[..agent.len()];
+            lower.copy_from_slice(agent);
+            lower.make_ascii_lowercase();
+            if let Some(found) = self.exact.get(&*lower) {
+                found.iter().copied().for_each(&mut each);
+            }
         }
         if let Some(literals) = &self.literals {
             for found in literals.find_overlapping_iter(agent) {
@@ -378,6 +385,8 @@ impl Compiled {
 /// only compiles the sets read from files.
 #[derive(Debug)]
 pub struct AgentSnapshot {
+    /// Unique per build, unlike the address, so a cached result never outlives its snapshot.
+    id: u64,
     categories: Vec<String>,
     sets: Vec<AgentSetInfo>,
     builtin: Arc<Compiled>,
@@ -413,6 +422,30 @@ static BUILTIN_PART: LazyLock<(Vec<AgentSetInfo>, Arc<Compiled>)> = LazyLock::ne
     let compiled = Compiled::new(entries, &mut sets);
     (sets, Arc::new(compiled))
 });
+
+static NEXT_SNAPSHOT_ID: AtomicU64 = AtomicU64::new(0);
+
+const CACHE_SLOTS: usize = 256;
+
+struct Classified {
+    snapshot: u64,
+    hash: u64,
+    agent: Box<[u8]>,
+    found: AgentMatch,
+}
+
+struct ClassifyCache {
+    hasher: foldhash::fast::RandomState,
+    slots: Vec<Option<Classified>>,
+}
+
+thread_local! {
+    /// Requests mostly repeat a few agents, and matching one costs about a microsecond.
+    static CLASSIFIED: RefCell<ClassifyCache> = RefCell::new(ClassifyCache {
+        hasher: foldhash::fast::RandomState::default(),
+        slots: std::iter::repeat_with(|| None).take(CACHE_SLOTS).collect(),
+    });
+}
 
 static BUILTIN_SNAPSHOT: LazyLock<Arc<AgentSnapshot>> =
     LazyLock::new(|| Arc::new(AgentSnapshot::build(Vec::new()).expect("built-in sets compile")));
@@ -461,6 +494,7 @@ impl AgentSnapshot {
         }
         let files = Compiled::new(entries, &mut sets);
         Ok(Self {
+            id: NEXT_SNAPSHOT_ID.fetch_add(1, Ordering::Relaxed),
             categories,
             sets,
             builtin: Arc::clone(builtin),
@@ -477,9 +511,28 @@ impl AgentSnapshot {
 
     #[must_use]
     pub fn classify(&self, agent: &[u8]) -> AgentMatch {
-        let mut found = 0u64;
-        self.each_match(agent, |entry| found |= 1 << entry.category);
-        AgentMatch(found)
+        let agent = &agent[..agent.len().min(MAX_AGENT_BYTES)];
+        CLASSIFIED.with_borrow_mut(|cache| {
+            let hash = cache.hasher.hash_one(agent);
+            let slot = &mut cache.slots[(hash as usize) % CACHE_SLOTS];
+            if let Some(cached) = slot
+                && cached.snapshot == self.id
+                && cached.hash == hash
+                && *cached.agent == *agent
+            {
+                return cached.found;
+            }
+            let mut found = 0u64;
+            self.each_match(agent, |entry| found |= 1 << entry.category);
+            let found = AgentMatch(found);
+            *slot = Some(Classified {
+                snapshot: self.id,
+                hash,
+                agent: agent.into(),
+                found,
+            });
+            found
+        })
     }
 
     /// Each category the agent falls into, with the first pattern that put it there.

@@ -30,7 +30,8 @@ const DEFAULT_EVERY: &str = "24h";
 const DEFAULT_MIN_PREFIX: (u8, u8) = (8, 16);
 const DEFAULT_SHRINK_MILLI: u32 = 500;
 /// What an uploaded or downloaded database may unpack to.
-const MAX_UNPACKED_BYTES: u64 = 1024 * 1024 * 1024;
+/// Real country databases unpack to tens of MB; the whole file is held while it is read.
+const MAX_UNPACKED_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_ERRORS_SHOWN: usize = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]

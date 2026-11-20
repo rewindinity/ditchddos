@@ -130,15 +130,21 @@ impl ClientResolver {
             std::mem::take(&mut client.hops)
         };
         let mut trusted_to_the_end = true;
+        let mut outer = Vec::new();
         for hop in header_hops(headers, config.listeners.client_ip_header) {
             let Some(hop) = hop else {
                 break;
             };
-            hops.insert(0, hop);
+            outer.push(hop);
             if !self.contains(&trusted, hop) {
                 trusted_to_the_end = false;
                 break;
             }
+        }
+        if !outer.is_empty() {
+            outer.reverse();
+            outer.append(&mut hops);
+            hops = outer;
         }
 
         client.ip = hops[0];
@@ -154,28 +160,21 @@ fn header_hops(
     headers: &HeaderMap,
     header: ClientIpHeader,
 ) -> impl Iterator<Item = Option<IpAddr>> + '_ {
-    let values: Vec<&str> = match header {
-        ClientIpHeader::None => Vec::new(),
+    let name = match header {
+        ClientIpHeader::None => None,
         // A client could otherwise have a proxy drop it as hop-by-hop after it was read.
         ClientIpHeader::XForwardedFor
             if headers_contain_token(headers, &CONNECTION, "x-forwarded-for") =>
         {
-            Vec::new()
+            None
         }
-        ClientIpHeader::XForwardedFor => headers
-            .get_all(&X_FORWARDED_FOR)
-            .iter()
-            .flat_map(|value| value.to_str().map_or(vec![""], |v| v.split(',').collect()))
-            .collect(),
-        ClientIpHeader::Forwarded => headers
-            .get_all(FORWARDED)
-            .iter()
-            .flat_map(|value| value.to_str().map_or(vec![""], |v| v.split(',').collect()))
-            .collect(),
+        ClientIpHeader::XForwardedFor => Some(X_FORWARDED_FOR),
+        ClientIpHeader::Forwarded => Some(FORWARDED),
     };
-    values
-        .into_iter()
-        .rev()
+    // A line that is not text reads as one empty element, which ends the walk.
+    name.into_iter()
+        .flat_map(|name| headers.get_all(name).iter().rev())
+        .flat_map(|value| value.to_str().unwrap_or_default().rsplit(','))
         .take(MAX_HOPS)
         .map(move |entry| match header {
             ClientIpHeader::Forwarded => forwarded_for(entry).and_then(parse_node),

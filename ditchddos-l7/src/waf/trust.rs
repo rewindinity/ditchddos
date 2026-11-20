@@ -1,12 +1,86 @@
 use crate::metrics::ClientTable;
 use dashmap::DashMap;
+use dashmap::mapref::entry::Entry;
+use std::borrow::Borrow;
+use std::hash::{Hash, Hasher};
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 const MAX_ENTRIES: usize = 262_144;
 const SWEEP_AT: usize = 65_536;
 const SWEEP_INTERVAL_SECS: u64 = 5;
+
+/// A per-domain client key that can be looked up as `(&str, IpAddr)`, so that only an insert
+/// allocates the domain.
+#[derive(Debug, Clone)]
+pub(super) struct DomainClient {
+    domain: Arc<str>,
+    client: IpAddr,
+}
+
+impl DomainClient {
+    pub(super) fn new(domain: &str, client: IpAddr) -> Self {
+        Self {
+            domain: Arc::from(domain),
+            client,
+        }
+    }
+
+    pub(super) fn domain(&self) -> &str {
+        &self.domain
+    }
+}
+
+pub(super) trait DomainClientKey {
+    fn parts(&self) -> (&str, IpAddr);
+}
+
+impl DomainClientKey for DomainClient {
+    fn parts(&self) -> (&str, IpAddr) {
+        (&self.domain, self.client)
+    }
+}
+
+impl DomainClientKey for (&str, IpAddr) {
+    fn parts(&self) -> (&str, IpAddr) {
+        *self
+    }
+}
+
+impl<'a> Borrow<dyn DomainClientKey + 'a> for DomainClient {
+    fn borrow(&self) -> &(dyn DomainClientKey + 'a) {
+        self
+    }
+}
+
+impl Hash for dyn DomainClientKey + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.parts().hash(state);
+    }
+}
+
+impl PartialEq for dyn DomainClientKey + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+
+impl Eq for dyn DomainClientKey + '_ {}
+
+impl Hash for DomainClient {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        (self as &dyn DomainClientKey).hash(state);
+    }
+}
+
+impl PartialEq for DomainClient {
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+
+impl Eq for DomainClient {}
 
 #[derive(Debug, Clone, Copy, Default)]
 struct Standing {
@@ -21,7 +95,8 @@ struct Standing {
 /// that a client cannot earn standing during the attack itself.
 #[derive(Debug, Default)]
 pub(crate) struct TrustTracker {
-    standing: DashMap<(Arc<str>, IpAddr), Standing>,
+    standing: DashMap<DomainClient, Standing>,
+    len: AtomicUsize,
     last_sweep: AtomicU64,
 }
 
@@ -34,46 +109,54 @@ impl TrustTracker {
         now: u64,
         attacked: impl Fn(&str) -> bool,
     ) {
-        let key = (Arc::<str>::from(domain), super::rate_bucket(client));
-        if self.standing.len() >= SWEEP_AT {
+        if self.len.load(Ordering::Relaxed) >= SWEEP_AT {
             self.sweep_if_due(now, attacked);
         }
-        if self.is_full_without(&key) {
-            return;
-        }
-        let mut entry = self.standing.entry(key).or_default();
-        if entry.tainted_until > now {
-            return;
-        }
-        entry.last_clean = now;
-        entry.clean_until = now.saturating_add(window_secs);
+        self.update(domain, client, |entry| {
+            if entry.tainted_until <= now {
+                entry.last_clean = now;
+                entry.clean_until = now.saturating_add(window_secs);
+            }
+        });
     }
 
     pub(crate) fn note_violation(&self, domain: &str, client: IpAddr, window_secs: u64, now: u64) {
-        let key = (Arc::<str>::from(domain), super::rate_bucket(client));
-        if self.is_full_without(&key) {
-            return;
-        }
-        let mut entry = self.standing.entry(key).or_default();
-        entry.last_clean = 0;
-        entry.clean_until = 0;
-        entry.tainted_until = now.saturating_add(window_secs);
+        self.update(domain, client, |entry| {
+            entry.last_clean = 0;
+            entry.clean_until = 0;
+            entry.tainted_until = now.saturating_add(window_secs);
+        });
     }
 
     /// Whether the client was clean at some point in the `window_secs` before `since`.
     pub(crate) fn is_trusted(&self, domain: &str, client: IpAddr, since: u64) -> bool {
-        let key = (Arc::<str>::from(domain), super::rate_bucket(client));
+        let key = (domain, super::rate_bucket(client));
         self.standing
-            .get(&key)
+            .get(&key as &dyn DomainClientKey)
             .is_some_and(|entry| entry.last_clean != 0 && entry.clean_until >= since)
     }
 
-    fn is_full_without(&self, key: &(Arc<str>, IpAddr)) -> bool {
-        let full = self.standing.len() >= MAX_ENTRIES && !self.standing.contains_key(key);
-        if full {
-            crate::metrics::metrics().client_table_full(ClientTable::Trust);
+    fn update(&self, domain: &str, client: IpAddr, apply: impl FnOnce(&mut Standing)) {
+        let client = super::rate_bucket(client);
+        if let Some(mut entry) = self
+            .standing
+            .get_mut(&(domain, client) as &dyn DomainClientKey)
+        {
+            apply(&mut entry);
+            return;
         }
-        full
+        if self.len.load(Ordering::Relaxed) >= MAX_ENTRIES {
+            crate::metrics::metrics().client_table_full(ClientTable::Trust);
+            return;
+        }
+        let mut entry = match self.standing.entry(DomainClient::new(domain, client)) {
+            Entry::Occupied(entry) => entry.into_ref(),
+            Entry::Vacant(entry) => {
+                self.len.fetch_add(1, Ordering::Relaxed);
+                entry.insert(Standing::default())
+            }
+        };
+        apply(&mut entry);
     }
 
     /// At most once per interval, so a table full of live entries is not walked on every request.
@@ -91,9 +174,14 @@ impl TrustTracker {
     }
 
     fn sweep(&self, now: u64, attacked: impl Fn(&str) -> bool) {
-        self.standing.retain(|(domain, _), entry| {
-            attacked(domain) || entry.clean_until > now || entry.tainted_until > now
+        let mut removed = 0;
+        self.standing.retain(|key, entry| {
+            let keep =
+                attacked(key.domain()) || entry.clean_until > now || entry.tainted_until > now;
+            removed += usize::from(!keep);
+            keep
         });
+        self.len.fetch_sub(removed, Ordering::Relaxed);
     }
 }
 

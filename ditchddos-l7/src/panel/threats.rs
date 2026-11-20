@@ -99,22 +99,12 @@ impl Panel {
         let limit = query_param(uri, "limit")
             .and_then(|raw| raw.parse::<usize>().ok())
             .map_or(DEFAULT_LIMIT, |limit| limit.clamp(1, MAX_LIMIT));
-        let mut records = self.context.threats.all();
-        let total = records.len();
-        let promoted = records.iter().filter(|record| record.promoted).count();
-        let violations: u64 = records.iter().map(|record| record.violations).sum();
-        records.sort_by(|a, b| {
-            b.violations
-                .cmp(&a.violations)
-                .then(b.last_seen.cmp(&a.last_seen))
-                .then(a.ip.cmp(&b.ip))
-        });
-        records.truncate(limit);
+        let summary = self.context.threats.top(limit);
         json!({
-            "records": records,
-            "total": total,
-            "promoted": promoted,
-            "violations": violations,
+            "records": summary.records,
+            "total": summary.total,
+            "promoted": summary.promoted,
+            "violations": summary.violations,
             "blocklist": LOCAL_BLOCKLIST,
         })
     }

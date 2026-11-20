@@ -15,6 +15,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io;
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
@@ -31,6 +32,14 @@ pub const DEFAULT_POOL_MAX_IDLE_PER_ORIGIN: usize = 64;
 pub const DEFAULT_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 const H2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(20);
 const H2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+/// A stream can then hold at most this much of the shared connection's window unread, and the
+/// connection window covers many such streams, so a few clients that stop reading cannot starve
+/// the others.
+const H2_STREAM_WINDOW: u32 = 256 * 1024;
+const H2_CONNECTION_WINDOW: u32 = H2_STREAM_WINDOW * 256;
+/// Streams one client bucket may hold on a shared HTTP/2 connection. Past it, the client's
+/// requests go over HTTP/1.1 connections of their own.
+const H2_STREAMS_PER_CLIENT: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UpstreamScheme {
@@ -264,16 +273,22 @@ impl IoTimeoutBudget {
     }
 }
 
-pub(crate) enum UpstreamStream {
+enum UpstreamIo {
     Plain(TcpStream),
     Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
 }
 
+/// Holds a permit of the node's descriptor budget for as long as the socket is open.
+pub(crate) struct UpstreamStream {
+    io: UpstreamIo,
+    _descriptor: tokio::sync::OwnedSemaphorePermit,
+}
+
 impl UpstreamStream {
     fn negotiated_h2(&self) -> bool {
-        match self {
-            Self::Plain(_) => false,
-            Self::Tls(stream) => stream.get_ref().1.alpn_protocol() == Some(b"h2"),
+        match &self.io {
+            UpstreamIo::Plain(_) => false,
+            UpstreamIo::Tls(stream) => stream.get_ref().1.alpn_protocol() == Some(b"h2"),
         }
     }
 }
@@ -284,9 +299,9 @@ impl AsyncRead for UpstreamStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        match &mut *self {
-            Self::Plain(s) => Pin::new(s).poll_read(cx, buf),
-            Self::Tls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
+        match &mut self.io {
+            UpstreamIo::Plain(s) => Pin::new(s).poll_read(cx, buf),
+            UpstreamIo::Tls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
         }
     }
 }
@@ -297,23 +312,23 @@ impl AsyncWrite for UpstreamStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        match &mut *self {
-            Self::Plain(s) => Pin::new(s).poll_write(cx, buf),
-            Self::Tls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
+        match &mut self.io {
+            UpstreamIo::Plain(s) => Pin::new(s).poll_write(cx, buf),
+            UpstreamIo::Tls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
         }
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match &mut *self {
-            Self::Plain(s) => Pin::new(s).poll_flush(cx),
-            Self::Tls(s) => Pin::new(s.as_mut()).poll_flush(cx),
+        match &mut self.io {
+            UpstreamIo::Plain(s) => Pin::new(s).poll_flush(cx),
+            UpstreamIo::Tls(s) => Pin::new(s.as_mut()).poll_flush(cx),
         }
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match &mut *self {
-            Self::Plain(s) => Pin::new(s).poll_shutdown(cx),
-            Self::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
+        match &mut self.io {
+            UpstreamIo::Plain(s) => Pin::new(s).poll_shutdown(cx),
+            UpstreamIo::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
         }
     }
 }
@@ -321,8 +336,8 @@ impl AsyncWrite for UpstreamStream {
 pub(crate) struct TimeoutIo<S> {
     inner: S,
     budget: Arc<IoTimeoutBudget>,
-    read_sleep: Option<Pin<Box<Sleep>>>,
-    write_sleep: Option<Pin<Box<Sleep>>>,
+    read_sleep: Deadline,
+    write_sleep: Deadline,
 }
 
 impl<S: Unpin> TimeoutIo<S> {
@@ -331,8 +346,8 @@ impl<S: Unpin> TimeoutIo<S> {
         Self {
             inner,
             budget,
-            read_sleep: None,
-            write_sleep: None,
+            read_sleep: Deadline::default(),
+            write_sleep: Deadline::default(),
         }
     }
 }
@@ -346,20 +361,19 @@ impl<S: AsyncRead + Unpin> AsyncRead for TimeoutIo<S> {
         let this = self.as_mut().get_mut();
         match Pin::new(&mut this.inner).poll_read(cx, buf) {
             Poll::Ready(res) => {
-                this.read_sleep = None;
+                this.read_sleep.disarm();
                 Poll::Ready(res)
             }
             Poll::Pending => {
                 let timeout_ms = this.budget.read_ms();
                 if timeout_ms == 0 {
-                    this.read_sleep = None;
+                    this.read_sleep.disarm();
                     return Poll::Pending;
                 }
-                let sleep = this.read_sleep.get_or_insert_with(|| {
-                    Box::pin(tokio::time::sleep(Duration::from_millis(timeout_ms)))
-                });
-                if sleep.as_mut().poll(cx).is_ready() {
-                    this.read_sleep = None;
+                if this
+                    .read_sleep
+                    .expired(cx, Duration::from_millis(timeout_ms))
+                {
                     this.budget.record_timeout(TimeoutPhase::Read);
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::TimedOut,
@@ -381,7 +395,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TimeoutIo<S> {
         let this = self.as_mut().get_mut();
         match Pin::new(&mut this.inner).poll_write(cx, buf) {
             Poll::Ready(res) => {
-                this.write_sleep = None;
+                this.write_sleep.disarm();
                 Poll::Ready(res)
             }
             Poll::Pending => poll_write_deadline(&mut this.write_sleep, &this.budget, cx),
@@ -392,7 +406,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TimeoutIo<S> {
         let this = self.as_mut().get_mut();
         match Pin::new(&mut this.inner).poll_flush(cx) {
             Poll::Ready(res) => {
-                this.write_sleep = None;
+                this.write_sleep.disarm();
                 Poll::Ready(res)
             }
             Poll::Pending => poll_write_deadline(&mut this.write_sleep, &this.budget, cx),
@@ -401,25 +415,55 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TimeoutIo<S> {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.as_mut().get_mut();
-        this.write_sleep = None;
+        this.write_sleep.disarm();
         Pin::new(&mut this.inner).poll_shutdown(cx)
     }
 }
 
+/// One timer per direction, re-armed in place, so that a wait after progress costs no new
+/// allocation.
+#[derive(Default)]
+struct Deadline {
+    sleep: Option<Pin<Box<Sleep>>>,
+    armed: bool,
+}
+
+impl Deadline {
+    const fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    fn expired(&mut self, cx: &mut Context<'_>, after: Duration) -> bool {
+        if !self.armed {
+            let deadline = tokio::time::Instant::now() + after;
+            match &mut self.sleep {
+                Some(sleep) => sleep.as_mut().reset(deadline),
+                None => self.sleep = Some(Box::pin(tokio::time::sleep_until(deadline))),
+            }
+            self.armed = true;
+        }
+        let fired = self
+            .sleep
+            .as_mut()
+            .is_some_and(|sleep| sleep.as_mut().poll(cx).is_ready());
+        if fired {
+            self.armed = false;
+        }
+        fired
+    }
+}
+
 fn poll_write_deadline<T>(
-    write_sleep: &mut Option<Pin<Box<Sleep>>>,
+    write_sleep: &mut Deadline,
     budget: &IoTimeoutBudget,
     cx: &mut Context<'_>,
 ) -> Poll<io::Result<T>> {
     let timeout_ms = budget.write_ms();
     if timeout_ms == 0 {
-        *write_sleep = None;
+        write_sleep.disarm();
         return Poll::Pending;
     }
-    let sleep = write_sleep
-        .get_or_insert_with(|| Box::pin(tokio::time::sleep(Duration::from_millis(timeout_ms))));
-    if sleep.as_mut().poll(cx).is_ready() {
-        *write_sleep = None;
+    if write_sleep.expired(cx, Duration::from_millis(timeout_ms)) {
         budget.record_timeout(TimeoutPhase::Write);
         return Poll::Ready(Err(io::Error::new(
             io::ErrorKind::TimedOut,
@@ -449,12 +493,31 @@ struct SharedH2 {
     last_used: Instant,
 }
 
+/// One client's stream on the shared HTTP/2 connection, given back when the response ends.
+struct H2Share {
+    origin: Arc<OriginPool>,
+    client: IpAddr,
+}
+
+impl Drop for H2Share {
+    fn drop(&mut self) {
+        let mut shares = self.origin.h2_shares();
+        if let Some(held) = shares.get_mut(&self.client) {
+            *held -= 1;
+            if *held == 0 {
+                shares.remove(&self.client);
+            }
+        }
+    }
+}
+
 /// The connections to one origin: idle HTTP/1.1 sockets and at most one multiplexed HTTP/2
 /// connection.
 pub struct OriginPool {
     origin: UpstreamOrigin,
     idle: Mutex<VecDeque<IdleConn>>,
     h2: Mutex<Option<SharedH2>>,
+    h2_shares: Mutex<HashMap<IpAddr, usize>>,
     /// Held while dialing an origin known to speak HTTP/2, so a burst opens one connection.
     h2_dial: tokio::sync::Mutex<()>,
     speaks_h2: AtomicBool,
@@ -466,6 +529,7 @@ impl OriginPool {
             origin,
             idle: Mutex::new(VecDeque::new()),
             h2: Mutex::new(None),
+            h2_shares: Mutex::default(),
             h2_dial: tokio::sync::Mutex::new(()),
             speaks_h2: AtomicBool::new(false),
         }
@@ -475,6 +539,26 @@ impl OriginPool {
         self.idle
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn h2_shares(&self) -> std::sync::MutexGuard<'_, HashMap<IpAddr, usize>> {
+        self.h2_shares
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// `None` when the client already holds its share of the shared connection.
+    fn take_h2_share(self: &Arc<Self>, client: IpAddr) -> Option<H2Share> {
+        let mut shares = self.h2_shares();
+        let held = shares.entry(client).or_default();
+        if *held >= H2_STREAMS_PER_CLIENT {
+            return None;
+        }
+        *held += 1;
+        Some(H2Share {
+            origin: Arc::clone(self),
+            client,
+        })
     }
 
     fn h2(&self) -> std::sync::MutexGuard<'_, Option<SharedH2>> {
@@ -551,10 +635,18 @@ pub(crate) struct Checkout {
     pub(crate) connect_timeout: Option<Duration>,
     pub(crate) http2: bool,
     pub(crate) max_idle: usize,
+    /// The client bucket the request is for, which bounds its share of a shared connection.
+    pub(crate) client: Option<IpAddr>,
 }
 
 type OriginMap = Mutex<HashMap<UpstreamOrigin, Arc<OriginPool>>>;
-type TlsConfigMap = Mutex<HashMap<(Option<UpstreamTls>, bool), Arc<rustls::ClientConfig>>>;
+/// A failed build is kept for a while too, so that a bad `ca_path` is not read again per request.
+type TlsConfigMap = Mutex<
+    HashMap<(Option<UpstreamTls>, bool), (Result<Arc<rustls::ClientConfig>, String>, Instant)>,
+>;
+const TLS_FAILURE_KEPT: Duration = Duration::from_secs(30);
+const DESCRIPTOR_WAIT: Duration = Duration::from_secs(30);
+const MAX_CA_FILE_BYTES: u64 = 1024 * 1024;
 
 /// Keep-Alive connection pool supporting `http://` and `https://` upstreams with per-request
 /// deadlines. HTTPS origins that pick `h2` share one multiplexed connection.
@@ -645,6 +737,7 @@ impl UpstreamPool {
             connect_timeout,
             http2: false,
             max_idle: self.max_idle_per_origin,
+            client: None,
         };
         self.checkout(&self.origin(origin), checkout).await
     }
@@ -654,9 +747,14 @@ impl UpstreamPool {
         origin: &Arc<OriginPool>,
         checkout: Checkout,
     ) -> Result<(CheckedOutConn, bool), ProxyError> {
-        let http2 = checkout.http2 && origin.origin.scheme == UpstreamScheme::Https;
+        let mut http2 = checkout.http2 && origin.origin.scheme == UpstreamScheme::Https;
+        let mut share = None;
+        if http2 && let Some(client) = checkout.client {
+            share = origin.take_h2_share(client);
+            http2 = share.is_some();
+        }
         if http2 && let Some(sender) = origin.shared_h2(self.idle_timeout) {
-            return Ok((self.checked_out_h2(origin, sender), true));
+            return Ok((self.checked_out_h2(origin, sender, share), true));
         }
 
         while let Some(mut candidate) = origin.pop_fresh_idle(self.idle_timeout) {
@@ -686,7 +784,7 @@ impl UpstreamPool {
         let _dialing = if origin.speaks_h2.load(Ordering::Relaxed) {
             let guard = origin.h2_dial.lock().await;
             if let Some(sender) = origin.shared_h2(self.idle_timeout) {
-                return Ok((self.checked_out_h2(origin, sender), true));
+                return Ok((self.checked_out_h2(origin, sender, share), true));
             }
             Some(guard)
         } else {
@@ -706,6 +804,8 @@ impl UpstreamPool {
 
         let handshake = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
             .timer(TokioTimer::new())
+            .initial_stream_window_size(H2_STREAM_WINDOW)
+            .initial_connection_window_size(H2_CONNECTION_WINDOW)
             .keep_alive_interval(H2_KEEP_ALIVE_INTERVAL)
             .keep_alive_timeout(H2_KEEP_ALIVE_TIMEOUT)
             .handshake(TokioIo::new(stream));
@@ -725,19 +825,23 @@ impl UpstreamPool {
             sender: sender.clone(),
             last_used: Instant::now(),
         });
-        Ok((self.checked_out_h2(origin, sender), false))
+        Ok((self.checked_out_h2(origin, sender, share), false))
     }
 
     fn checked_out_h2(
         &self,
         origin: &Arc<OriginPool>,
         sender: H2SendRequest<ReqBody>,
+        share: Option<H2Share>,
     ) -> CheckedOutConn {
         CheckedOutConn {
             origin: Arc::clone(origin),
             max_idle: 0,
             idle_timeout: self.idle_timeout,
-            link: Link::H2(sender),
+            link: Link::H2 {
+                sender,
+                _share: share,
+            },
             budget: Arc::new(IoTimeoutBudget::new()),
         }
     }
@@ -822,17 +926,25 @@ impl UpstreamPool {
     ) -> Result<UpstreamStream, ProxyError> {
         let tls_cfg = match origin.scheme {
             UpstreamScheme::Http => None,
-            UpstreamScheme::Https => Some(self.resolve_tls_config(&origin.tls, http2)?),
+            UpstreamScheme::Https => Some(self.resolve_tls_config(&origin.tls, http2).await?),
         };
 
         let dial_fut = async {
+            let descriptor = Arc::clone(crate::server::descriptors())
+                .acquire_owned()
+                .await
+                .map_err(|_| ProxyError::NoDescriptor)?;
+            let stream = |io| UpstreamStream {
+                io,
+                _descriptor: descriptor,
+            };
             let tcp = crate::net::connect_tcp_cached(&origin.host, origin.port)
                 .await
                 .map_err(ProxyError::ConnectIo)?;
             let _ = tcp.set_nodelay(true);
 
             match tls_cfg {
-                None => Ok(UpstreamStream::Plain(tcp)),
+                None => Ok(stream(UpstreamIo::Plain(tcp))),
                 Some(cfg) => {
                     let name = origin.tls.sni.as_ref().unwrap_or(&origin.host);
                     let sni = ServerName::try_from(name.clone())
@@ -842,48 +954,73 @@ impl UpstreamPool {
                         .connect(sni, tcp)
                         .await
                         .map_err(ProxyError::ConnectIo)?;
-                    Ok(UpstreamStream::Tls(Box::new(tls_stream)))
+                    Ok(stream(UpstreamIo::Tls(Box::new(tls_stream))))
                 }
             }
         };
 
-        match connect_timeout {
-            Some(timeout) => tokio::time::timeout(timeout, dial_fut)
-                .await
-                .map_err(|_| ProxyError::ConnectTimeout)?,
-            None => dial_fut.await,
-        }
+        // Waiting for a descriptor counts toward the connect timeout, and is bounded without one.
+        tokio::time::timeout(connect_timeout.unwrap_or(DESCRIPTOR_WAIT), dial_fut)
+            .await
+            .map_err(|_| ProxyError::ConnectTimeout)?
     }
 
-    fn resolve_tls_config(
+    /// Built on the blocking pool and outside the shared lock, since a CA file is read from disk.
+    async fn resolve_tls_config(
         &self,
         tls: &UpstreamTls,
         http2: bool,
     ) -> Result<Arc<rustls::ClientConfig>, ProxyError> {
         let default = tls.verify && tls.ca_path.is_none();
         let key = ((!default).then(|| tls.clone()), http2);
-        let mut configs = self
-            .tls_configs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(config) = configs.get(&key) {
-            return Ok(Arc::clone(config));
-        }
-        let mut config = match (&self.custom_tls_config, default) {
-            (Some(custom), true) => Ok(rustls::ClientConfig::clone(custom)),
-            (_, true) => build_default_upstream_tls_config(),
-            (_, false) => build_upstream_tls_config(tls),
-        }
-        .map_err(ProxyError::UpstreamTlsConfig)?;
-        config.alpn_protocols = if http2 {
-            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
-        } else {
-            vec![b"http/1.1".to_vec()]
+        let cached = || {
+            self.tls_configs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
         };
-        let config = Arc::new(config);
-        configs.insert(key, Arc::clone(&config));
-        Ok(config)
+        if let Some((built, at)) = cached().get(&key)
+            && (built.is_ok() || at.elapsed() < TLS_FAILURE_KEPT)
+        {
+            return built.clone().map_err(ProxyError::UpstreamTlsConfig);
+        }
+        let (custom, wanted) = (self.custom_tls_config.clone(), tls.clone());
+        let built = tokio::task::spawn_blocking(move || {
+            let mut config = match (custom, default) {
+                (Some(custom), true) => Ok(rustls::ClientConfig::clone(&custom)),
+                (_, true) => build_default_upstream_tls_config(),
+                (_, false) => build_upstream_tls_config(&wanted),
+            }?;
+            config.alpn_protocols = if http2 {
+                vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+            } else {
+                vec![b"http/1.1".to_vec()]
+            };
+            Ok(Arc::new(config))
+        })
+        .await
+        .unwrap_or_else(|err| Err(err.to_string()));
+        cached().insert(key, (built.clone(), Instant::now()));
+        built.map_err(ProxyError::UpstreamTlsConfig)
     }
+}
+
+/// Only a regular file of bounded size, since the path comes from the configuration and a device
+/// or pipe there would block or never end.
+pub(crate) fn read_ca_file(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let named = |err: &dyn std::fmt::Display| format!("{}: {err}", path.display());
+    let meta = std::fs::metadata(path).map_err(|err| named(&err))?;
+    if !meta.is_file() {
+        return Err(named(&"not a regular file"));
+    }
+    if meta.len() > MAX_CA_FILE_BYTES {
+        return Err(named(&format!("larger than {MAX_CA_FILE_BYTES} bytes")));
+    }
+    let mut pem = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(MAX_CA_FILE_BYTES).read_to_end(&mut pem))
+        .map_err(|err| named(&err))?;
+    Ok(pem)
 }
 
 /// A CA file is read once per process; changing it takes a restart.
@@ -894,7 +1031,7 @@ fn build_upstream_tls_config(tls: &UpstreamTls) -> Result<rustls::ClientConfig, 
     Ok(if tls.verify {
         let mut roots = RootCertStore::empty();
         if let Some(path) = &tls.ca_path {
-            let pem = std::fs::read(path).map_err(|err| format!("{}: {err}", path.display()))?;
+            let pem = read_ca_file(path)?;
             for cert in rustls_pemfile::certs(&mut pem.as_slice()) {
                 roots
                     .add(cert.map_err(|err| format!("{}: {err}", path.display()))?)
@@ -928,7 +1065,10 @@ enum Link {
         sender: Option<SendRequest<ReqBody>>,
         conn_task: Option<JoinHandle<()>>,
     },
-    H2(H2SendRequest<ReqBody>),
+    H2 {
+        sender: H2SendRequest<ReqBody>,
+        _share: Option<H2Share>,
+    },
 }
 
 /// RAII checkout guard: aborts the background HTTP/1.1 connection task on drop unless explicitly
@@ -946,12 +1086,12 @@ impl CheckedOutConn {
     pub(crate) fn sender_mut(&mut self) -> Option<&mut SendRequest<ReqBody>> {
         match &mut self.link {
             Link::H1 { sender, .. } => sender.as_mut(),
-            Link::H2(_) => None,
+            Link::H2 { .. } => None,
         }
     }
 
     pub(crate) const fn is_h2(&self) -> bool {
-        matches!(self.link, Link::H2(_))
+        matches!(self.link, Link::H2 { .. })
     }
 
     /// `None` when the connection is already gone.
@@ -961,7 +1101,7 @@ impl CheckedOutConn {
     ) -> Option<hyper::Result<http::Response<Incoming>>> {
         match &mut self.link {
             Link::H1 { sender, .. } => Some(sender.as_mut()?.send_request(req).await),
-            Link::H2(sender) => Some(sender.send_request(req).await),
+            Link::H2 { sender, .. } => Some(sender.send_request(req).await),
         }
     }
 
@@ -1040,7 +1180,7 @@ pub(crate) fn wrap_upstream_response_body<G: Send + Sync + Unpin + 'static>(
         conn: Mutex::new(Some(conn)),
         allow_keepalive,
         read_timeout,
-        frame_sleep: None,
+        frame_sleep: Deadline::default(),
         _guard: guard,
     }
     .boxed()
@@ -1053,7 +1193,7 @@ struct TrackedUpstreamBody<G> {
     conn: Mutex<Option<CheckedOutConn>>,
     allow_keepalive: bool,
     read_timeout: Option<Duration>,
-    frame_sleep: Option<Pin<Box<Sleep>>>,
+    frame_sleep: Deadline,
     _guard: G,
 }
 
@@ -1087,19 +1227,19 @@ impl<G: Unpin> Body for TrackedUpstreamBody<G> {
         let this = self.as_mut().get_mut();
         match Pin::new(&mut this.incoming).poll_frame(cx) {
             Poll::Ready(Some(Ok(frame))) => {
-                this.frame_sleep = None;
+                this.frame_sleep.disarm();
                 if this.incoming.is_end_stream() {
                     this.finish_cleanly();
                 }
                 Poll::Ready(Some(Ok(frame)))
             }
             Poll::Ready(None) => {
-                this.frame_sleep = None;
+                this.frame_sleep.disarm();
                 this.finish_cleanly();
                 Poll::Ready(None)
             }
             Poll::Ready(Some(Err(err))) => {
-                this.frame_sleep = None;
+                this.frame_sleep.disarm();
                 let phase = this.take_and_abort();
                 if matches!(phase, Some(TimeoutPhase::Read)) {
                     Poll::Ready(Some(Err(BodyError::UpstreamReadTimeout)))
@@ -1108,15 +1248,11 @@ impl<G: Unpin> Body for TrackedUpstreamBody<G> {
                 }
             }
             Poll::Pending => {
-                if let Some(timeout) = this.read_timeout {
-                    let sleep = this
-                        .frame_sleep
-                        .get_or_insert_with(|| Box::pin(tokio::time::sleep(timeout)));
-                    if sleep.as_mut().poll(cx).is_ready() {
-                        this.frame_sleep = None;
-                        let _ = this.take_and_abort();
-                        return Poll::Ready(Some(Err(BodyError::UpstreamReadTimeout)));
-                    }
+                if let Some(timeout) = this.read_timeout
+                    && this.frame_sleep.expired(cx, timeout)
+                {
+                    let _ = this.take_and_abort();
+                    return Poll::Ready(Some(Err(BodyError::UpstreamReadTimeout)));
                 }
                 Poll::Pending
             }
@@ -1129,5 +1265,56 @@ impl<G: Unpin> Body for TrackedUpstreamBody<G> {
 
     fn size_hint(&self) -> SizeHint {
         self.incoming.size_hint()
+    }
+}
+
+#[cfg(test)]
+mod share_tests {
+    use super::*;
+
+    #[test]
+    fn a_client_holds_a_bounded_share_of_a_shared_connection_until_its_streams_end() {
+        let origin = Arc::new(OriginPool::new(UpstreamOrigin {
+            scheme: UpstreamScheme::Https,
+            host: "backend.example".to_string(),
+            port: 443,
+            tls: UpstreamTls::default(),
+        }));
+        let client: IpAddr = "203.0.113.7".parse().expect("ip");
+        let other: IpAddr = "198.51.100.1".parse().expect("ip");
+
+        let held: Vec<H2Share> = (0..H2_STREAMS_PER_CLIENT)
+            .map(|_| origin.take_h2_share(client).expect("within the share"))
+            .collect();
+        assert!(origin.take_h2_share(client).is_none());
+        assert!(
+            origin.take_h2_share(other).is_some(),
+            "others are unaffected"
+        );
+
+        drop(held);
+        assert!(origin.take_h2_share(client).is_some());
+        assert!(
+            origin.h2_shares().len() <= 1,
+            "released clients leave the table"
+        );
+    }
+}
+
+#[cfg(test)]
+mod ca_file_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_bounded_regular_file_is_read_as_a_ca_bundle() {
+        assert!(read_ca_file(std::path::Path::new("/dev/zero")).is_err());
+        assert!(read_ca_file(std::path::Path::new("/nonexistent/ca.pem")).is_err());
+        let dir = tempfile::tempdir().expect("dir");
+        let big = dir.path().join("big.pem");
+        std::fs::write(&big, vec![b'a'; MAX_CA_FILE_BYTES as usize + 1]).expect("write");
+        assert!(read_ca_file(&big).is_err());
+        let fine = dir.path().join("ca.pem");
+        std::fs::write(&fine, b"-----BEGIN CERTIFICATE-----\n").expect("write");
+        assert_eq!(read_ca_file(&fine).expect("read").len(), 28);
     }
 }

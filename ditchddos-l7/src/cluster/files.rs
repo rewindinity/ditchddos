@@ -1,12 +1,15 @@
 use super::wire::{FileDigest, sha256_hex};
 use crate::bans::parse_ban_list;
 use crate::error_pages::MAX_TEMPLATE_BYTES;
-use crate::ipset::parse_cidr_list;
+use crate::ipset::cidr_list_acceptable;
 use crate::layout::{BANS_FILE, DirectoryLayout, UNDER_ATTACK_FILE, create_temp_beside};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 use thiserror::Error;
 use tracing::warn;
 
@@ -169,10 +172,7 @@ impl FileKind {
             | Self::Uptime
             | Self::Proxies
             | Self::Asn
-            | Self::Bots => {
-                let parsed = parse_cidr_list(&String::from_utf8_lossy(bytes));
-                parsed.first_invalid.is_none() || !parsed.networks.is_empty()
-            }
+            | Self::Bots => cidr_list_acceptable(&String::from_utf8_lossy(bytes)),
         }
     }
 }
@@ -203,20 +203,87 @@ pub enum SyncedFileError {
     },
 }
 
+/// What a file looked like when it was hashed. A file changed within [`SETTLE`] of its hashing is
+/// never cached, since timestamps are only as fine as the kernel tick.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    changed: (i64, i64),
+    ino: u64,
+}
+
+const SETTLE: Duration = Duration::from_secs(2);
+
+impl FileStamp {
+    fn of(meta: &fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            changed: (meta.ctime(), meta.ctime_nsec()),
+            ino: meta.ino(),
+        }
+    }
+
+    fn settled(&self, now: SystemTime) -> bool {
+        self.modified
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age >= SETTLE)
+    }
+}
+
 /// The files a panel distributes. All methods touch the disk, so they belong off the async runtime.
 #[derive(Debug, Clone)]
 pub struct SyncedFiles {
     layout: DirectoryLayout,
+    digests: Arc<Mutex<HashMap<PathBuf, (FileStamp, String)>>>,
 }
 
 impl SyncedFiles {
     #[must_use]
-    pub const fn new(layout: DirectoryLayout) -> Self {
-        Self { layout }
+    pub fn new(layout: DirectoryLayout) -> Self {
+        Self {
+            layout,
+            digests: Arc::default(),
+        }
+    }
+
+    fn digest(&self, path: &Path, now: SystemTime) -> io::Result<String> {
+        let stamp = FileStamp::of(&fs::metadata(path)?);
+        if let Some((known, digest)) = self.digests().get(path)
+            && *known == stamp
+        {
+            return Ok(digest.clone());
+        }
+        let bytes = fs::read(path)?;
+        let digest = sha256_hex(&bytes);
+        let after = FileStamp::of(&fs::metadata(path)?);
+        if after == stamp && stamp.settled(now) {
+            self.digests()
+                .insert(path.to_path_buf(), (stamp, digest.clone()));
+        }
+        Ok(digest)
+    }
+
+    fn digests(&self) -> std::sync::MutexGuard<'_, HashMap<PathBuf, (FileStamp, String)>> {
+        self.digests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The names of one kind's files, sorted, without reading them.
+    pub fn names(&self, kind: FileKind) -> Result<Vec<String>, SyncedFileError> {
+        let mut names = Vec::new();
+        collect_names(kind.dir(&self.layout), "", kind, 0, &mut names)?;
+        names.sort();
+        Ok(names)
     }
 
     /// Skips what cannot be synchronized, which leaves it alone on both sides.
     pub fn manifest(&self) -> Result<Vec<FileDigest>, SyncedFileError> {
+        let now = SystemTime::now();
+        let mut seen = HashSet::new();
         let mut manifest = Vec::new();
         for kind in FileKind::ALL {
             let dir = kind.dir(&self.layout);
@@ -226,16 +293,14 @@ impl SyncedFiles {
 
             for name in names {
                 let path = dir.join(&name);
-                match fs::read(&path) {
-                    Ok(bytes) => manifest.push(FileDigest {
-                        kind,
-                        sha256: sha256_hex(&bytes),
-                        name,
-                    }),
+                match self.digest(&path, now) {
+                    Ok(sha256) => manifest.push(FileDigest { kind, sha256, name }),
                     Err(err) => warn!(path = %path.display(), %err, "Skipping unreadable file"),
                 }
+                seen.insert(path);
             }
         }
+        self.digests().retain(|path, _| seen.contains(path));
         Ok(manifest)
     }
 
@@ -420,6 +485,42 @@ mod tests {
         let layout = DirectoryLayout::new(tmp.path());
         layout.ensure_directories().expect("directories");
         (tmp, SyncedFiles::new(layout))
+    }
+
+    fn digest_of(files: &SyncedFiles, name: &str) -> String {
+        files
+            .manifest()
+            .expect("manifest")
+            .into_iter()
+            .find(|file| file.name == name)
+            .expect("listed")
+            .sha256
+    }
+
+    #[test]
+    fn digests_follow_rewrites_whether_or_not_they_were_cached() {
+        let (tmp, files) = files();
+        let path = tmp.path().join("ipsets/geoip/PL.cidr");
+        fs::write(&path, "192.0.2.0/24\n").expect("write");
+        let first = digest_of(&files, "PL.cidr");
+        fs::write(&path, "192.0.2.9/32\n").expect("same length, same tick");
+        let second = digest_of(&files, "PL.cidr");
+        assert_ne!(first, second);
+
+        let old = SystemTime::now() - Duration::from_secs(3600);
+        File::options()
+            .append(true)
+            .open(&path)
+            .and_then(|file| file.set_modified(old))
+            .expect("backdate");
+        assert_eq!(digest_of(&files, "PL.cidr"), second);
+        assert_eq!(files.digests().len(), 1, "a settled file is cached");
+
+        fs::write(&path, "198.51.100.0/24\n").expect("rewrite");
+        assert_ne!(digest_of(&files, "PL.cidr"), second);
+        fs::remove_file(&path).expect("remove");
+        files.manifest().expect("manifest");
+        assert!(files.digests().is_empty(), "removed files leave the cache");
     }
 
     #[test]

@@ -69,6 +69,17 @@ struct State {
     head_started: bool,
     since: Instant,
     sending: Vec<Arc<Sending>>,
+    /// The deadline the waiter in [`Activity::expired`] sleeps until, `None` while it waits for a
+    /// change. Only a change that brings the deadline before it has to wake the waiter.
+    armed: Option<Instant>,
+    idle: IdleLimits,
+}
+
+#[derive(Clone, Copy, Default)]
+struct IdleLimits {
+    header_read_secs: u64,
+    keep_alive_secs: u64,
+    http2_secs: u64,
 }
 
 /// What the connection is doing, for timers hyper cannot express: its HTTP/1.1 header timer also
@@ -90,6 +101,8 @@ impl Activity {
                 head_started: !http2,
                 since: now,
                 sending: Vec::new(),
+                armed: None,
+                idle: IdleLimits::default(),
             }),
             changed: Notify::new(),
             requests: AtomicU64::new(0),
@@ -108,8 +121,9 @@ impl Activity {
             stall: limits.stall,
             expires: limits.lifetime.map(|lifetime| Instant::now() + lifetime),
         });
-        self.state().sending.push(Arc::clone(&sending));
-        self.changed.notify_waiters();
+        let mut state = self.state();
+        state.sending.push(Arc::clone(&sending));
+        self.wake_if_sooner(state);
         sending
     }
 
@@ -146,6 +160,30 @@ impl Activity {
             .min_by_key(|(deadline, _)| *deadline)
     }
 
+    fn deadline(&self, state: &State, now: Instant) -> Option<(Instant, &'static str)> {
+        if state.in_flight > 0 {
+            return self.sending_deadline(state, now);
+        }
+        let (limit_secs, reason) = if self.http2.load(Ordering::Acquire) {
+            (state.idle.http2_secs, "it idled")
+        } else if state.head_started {
+            (state.idle.header_read_secs, "a request head stalled")
+        } else {
+            (state.idle.keep_alive_secs, "it idled")
+        };
+        (limit_secs > 0).then(|| (state.since + Duration::from_secs(limit_secs), reason))
+    }
+
+    fn wake_if_sooner(&self, state: std::sync::MutexGuard<'_, State>) {
+        let sooner = self
+            .deadline(&state, Instant::now())
+            .is_some_and(|(deadline, _)| state.armed.is_none_or(|armed| deadline < armed));
+        drop(state);
+        if sooner {
+            self.changed.notify_waiters();
+        }
+    }
+
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
         self.state
             .lock()
@@ -165,24 +203,30 @@ impl Activity {
         if state.in_flight == 0 && !state.head_started {
             state.head_started = true;
             state.since = Instant::now();
-            drop(state);
-            self.changed.notify_waiters();
+            self.wake_if_sooner(state);
         }
     }
 
-    /// Returns the request's number on this connection, counting from 1.
+    /// Returns the request's number on this connection, counting from 1. A request in flight with
+    /// nothing being sent has no deadline, so the waiter needs no wake-up.
     pub(crate) fn begin_request(self: &Arc<Self>) -> (u64, InFlight) {
         let mut state = self.state();
         state.in_flight += 1;
         state.head_started = false;
         drop(state);
-        self.changed.notify_waiters();
         let number = self.requests.fetch_add(1, Ordering::AcqRel) + 1;
         (number, InFlight(Arc::clone(self)))
     }
 
     /// Returns why the connection should close.
     pub(crate) async fn expired(&self, http1: Http1Limits, http2: Http2Limits) -> &'static str {
+        let idle = IdleLimits {
+            header_read_secs: http1.header_read_timeout_secs,
+            keep_alive_secs: http1.keep_alive_timeout_secs,
+            http2_secs: http2.idle_timeout_secs,
+        };
+        let sleep = tokio::time::sleep_until(Instant::now());
+        tokio::pin!(sleep);
         loop {
             let notified = self.changed.notified();
             tokio::pin!(notified);
@@ -190,29 +234,23 @@ impl Activity {
 
             let now = Instant::now();
             let deadline = {
-                let state = self.state();
-                if state.in_flight > 0 {
-                    self.sending_deadline(&state, now)
-                } else {
-                    let (limit_secs, reason) = if self.http2.load(Ordering::Acquire) {
-                        (http2.idle_timeout_secs, "it idled")
-                    } else if state.head_started {
-                        (http1.header_read_timeout_secs, "a request head stalled")
-                    } else {
-                        (http1.keep_alive_timeout_secs, "it idled")
-                    };
-                    (limit_secs > 0)
-                        .then(|| (state.since + Duration::from_secs(limit_secs), reason))
-                }
+                let mut state = self.state();
+                state.idle = idle;
+                let deadline = self.deadline(&state, now);
+                state.armed = deadline.map(|(deadline, _)| deadline);
+                deadline
             };
 
             match deadline {
                 None => notified.await,
                 Some((deadline, reason)) if deadline <= now => return reason,
-                Some((deadline, _)) => tokio::select! {
-                    () = tokio::time::sleep_until(deadline) => {}
-                    () = notified => {}
-                },
+                Some((deadline, _)) => {
+                    sleep.as_mut().reset(deadline);
+                    tokio::select! {
+                        () = &mut sleep => {}
+                        () = notified => {}
+                    }
+                }
             }
         }
     }
@@ -226,9 +264,8 @@ impl Drop for InFlight {
         state.in_flight -= 1;
         if state.in_flight == 0 {
             state.since = Instant::now();
+            self.0.wake_if_sooner(state);
         }
-        drop(state);
-        self.0.changed.notify_waiters();
     }
 }
 

@@ -173,17 +173,9 @@ impl Reporter {
                 config.report_threshold,
                 config.report_cooldown_secs,
                 now,
+                MAX_REPORTS_PER_RUN,
             );
-            let mut sent = 0;
             for record in due {
-                if !reportable(record.ip) {
-                    store.mark_reported(record.ip, service, now);
-                    continue;
-                }
-                if sent == MAX_REPORTS_PER_RUN {
-                    break;
-                }
-                sent += 1;
                 match self.send(service, key, &record).await {
                     ReportOutcome::Sent => {
                         info!(ip = %record.ip, service = service.as_str(), "Reported a threat");

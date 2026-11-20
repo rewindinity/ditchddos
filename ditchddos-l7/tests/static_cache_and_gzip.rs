@@ -592,13 +592,15 @@ async fn moka_ram_cache_enforces_extensions_ttl_cache_control_override_and_memor
     assert_eq!(b1, b2);
     assert_eq!(count_for("/app.js"), 1);
 
-    // Client WITHOUT `Accept-Encoding: gzip` must NOT receive gzipped bytes.
+    // Client WITHOUT `Accept-Encoding: gzip` must NOT receive gzipped bytes; the miss stored
+    // the identity body it is served from.
     let (st3, h3, b3) =
         send_h1_request(addr, Method::GET, "respect.example.com", "/app.js", &[]).await;
     assert_eq!(st3, StatusCode::OK);
+    assert_eq!(h3.get(&X_CACHE).and_then(|v| v.to_str().ok()), Some("HIT"));
     assert!(h3.get(CONTENT_ENCODING).is_none());
     assert_eq!(&b3[..], &unzipped[..]);
-    assert_eq!(count_for("/app.js"), 2);
+    assert_eq!(count_for("/app.js"), 1);
 
     // 2. Binary `.png` shares single Identity cache entry across gzip and non-gzip clients.
     let (_, h_png1, _) = send_h1_request(
@@ -1177,8 +1179,14 @@ async fn cached_text_is_kept_once_per_coding_and_served_in_the_densest_one_accep
         out
     };
 
+    // A miss answers with the cheap dynamic gzip and stores identity only; the first hit
+    // derives the stored coding.
     let (coding, cache, body) = get("dense.example.com", "gzip, deflate, br, zstd").await;
-    assert_eq!((coding.as_str(), cache.as_str()), ("zstd", "MISS"));
+    assert_eq!((coding.as_str(), cache.as_str()), ("gzip", "MISS"));
+    assert_eq!(gunzip_bytes(&body).await, page);
+
+    let (coding, cache, body) = get("dense.example.com", "gzip, deflate, br, zstd").await;
+    assert_eq!((coding.as_str(), cache.as_str()), ("zstd", "HIT"));
     assert_eq!(zstd::decode_all(&body[..]).expect("valid zstd"), page);
     assert!(body.len() < page.len() / 4);
 

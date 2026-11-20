@@ -394,6 +394,23 @@ impl CertRegistry {
         Ok(count)
     }
 
+    /// [`Self::reconcile_from_config_lenient`] on the blocking pool, since it reads every
+    /// certificate file.
+    pub async fn reconcile_off_runtime(
+        self: &Arc<Self>,
+        config: Arc<DitchConfig>,
+        layout: DirectoryLayout,
+    ) {
+        let registry = Arc::clone(self);
+        let reconciled = tokio::task::spawn_blocking(move || {
+            registry.reconcile_from_config_lenient(&config, &layout);
+        })
+        .await;
+        if let Err(err) = reconciled {
+            tracing::warn!(%err, "The certificate reconcile task failed");
+        }
+    }
+
     pub fn reconcile_from_config_lenient(&self, config: &DitchConfig, layout: &DirectoryLayout) {
         let current_snapshot = self.entries.load_full();
         let mut next_map = HashMap::with_capacity(config.domains.len());

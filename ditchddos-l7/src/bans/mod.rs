@@ -15,6 +15,7 @@ use std::io;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
 use tokio::sync::watch;
@@ -295,6 +296,10 @@ struct Inner {
     current: ArcSwap<Vec<ManualBan>>,
     compiled: ArcSwapOption<Compiled>,
     generation: watch::Sender<u64>,
+    /// `generation` for the request path, which a watch would read under a lock.
+    current_generation: AtomicU64,
+    /// One worker compiles a changed list while the rest wait for it.
+    compiling: Mutex<()>,
     /// Held across read, change and save, so that two edits cannot lose one another.
     edits: Mutex<()>,
 }
@@ -327,6 +332,8 @@ impl ManualBans {
                 current: ArcSwap::from_pointee(bans),
                 compiled: ArcSwapOption::empty(),
                 generation: watch::channel(0).0,
+                current_generation: AtomicU64::new(0),
+                compiling: Mutex::new(()),
                 edits: Mutex::new(()),
             }),
         })
@@ -341,6 +348,8 @@ impl ManualBans {
                 current: ArcSwap::from_pointee(Vec::new()),
                 compiled: ArcSwapOption::empty(),
                 generation: watch::channel(0).0,
+                current_generation: AtomicU64::new(0),
+                compiling: Mutex::new(()),
                 edits: Mutex::new(()),
             }),
         }
@@ -363,7 +372,7 @@ impl ManualBans {
 
     #[must_use]
     pub fn generation(&self) -> u64 {
-        *self.inner.generation.borrow()
+        self.inner.current_generation.load(Ordering::Acquire)
     }
 
     /// Rereads the file, keeping the active list if it fails. Blocking.
@@ -399,9 +408,12 @@ impl ManualBans {
 
     fn publish(&self, bans: Vec<ManualBan>) {
         self.inner.current.store(Arc::new(bans));
-        self.inner
-            .generation
-            .send_modify(|generation| *generation += 1);
+        self.inner.generation.send_modify(|generation| {
+            *generation += 1;
+            self.inner
+                .current_generation
+                .store(*generation, Ordering::Release);
+        });
     }
 
     #[must_use]
@@ -420,17 +432,24 @@ impl ManualBans {
             return false;
         }
         let generation = self.generation();
-        let compiled = self.inner.compiled.load();
-        let compiled = match compiled.as_ref() {
-            Some(compiled) if compiled.generation == generation && compiled.node_id == node_id => {
-                Arc::clone(compiled)
-            }
-            _ => {
+        let current = || {
+            self.inner
+                .compiled
+                .load_full()
+                .filter(|compiled| compiled.generation == generation && compiled.node_id == node_id)
+        };
+        let compiled = current().unwrap_or_else(|| {
+            let _compiling = self
+                .inner
+                .compiling
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            current().unwrap_or_else(|| {
                 let fresh = Arc::new(self.compile(generation, node_id));
                 self.inner.compiled.store(Some(Arc::clone(&fresh)));
                 fresh
-            }
-        };
+            })
+        });
         compiled
             .table
             .matches(ip.to_canonical())

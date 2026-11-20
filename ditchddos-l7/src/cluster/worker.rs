@@ -71,7 +71,8 @@ pub struct NodeRefresh {
 impl NodeRefresh {
     pub async fn refresh(&self, applied: Arc<DitchConfig>) {
         self.certs
-            .reconcile_from_config_lenient(&applied, &self.layout);
+            .reconcile_off_runtime(Arc::clone(&applied), self.layout.clone())
+            .await;
         if let Some(acme) = &self.acme {
             acme.trigger_reconcile();
         }
@@ -193,7 +194,8 @@ impl WorkerApi {
             reload_pending: AtomicBool::new(false),
         });
         let (shutdown, shutdown_rx) = watch::channel(false);
-        let limits = AdminLimits::shared(MAX_CONNECTIONS, false);
+        // An idle connection is closed after the header timeout, so the panel's pool holds few.
+        let limits = AdminLimits::shared(MAX_CONNECTIONS, true);
         let task = tokio::spawn(run_admin_listener(
             listener,
             acceptor,
@@ -290,7 +292,7 @@ impl ApiState {
             (&Method::POST, ["reload"]) => reply(self.reload().await),
             (&Method::PUT, ["files", kind, name]) => reply(self.put_file(kind, name, req).await),
             (&Method::DELETE, ["files", kind, name]) => reply(self.delete_file(kind, name).await),
-            (&Method::GET, ["xdp", "bans"]) => reply(Ok(self.bans(req.uri().query()))),
+            (&Method::GET, ["xdp", "bans"]) => reply(self.bans(req.uri().query()).await),
             (&Method::GET, ["xdp", "status"]) => reply(self.xdp_status().await),
             (&Method::GET, ["xdp", "drops"]) => reply(self.xdp_drops().await),
             (&Method::GET, ["upstreams"]) => {
@@ -309,11 +311,16 @@ impl ApiState {
                             .into_owned()
                     })
                     .unwrap_or_default();
-                reply(Ok::<_, Refusal>(self.context.cache.entries(
-                    domain,
-                    &search,
-                    crate::optimization::MAX_CACHE_LISTING,
-                )))
+                reply(Ok::<_, Refusal>(
+                    self.context
+                        .cache
+                        .entries_off_reactor(
+                            domain,
+                            &search,
+                            crate::optimization::MAX_CACHE_LISTING,
+                        )
+                        .await,
+                ))
             }
             (&Method::DELETE | &Method::POST, ["cache", domain]) => {
                 reply(self.purge_cache(domain, req.into_body()).await)
@@ -485,7 +492,8 @@ impl ApiState {
         .map_err(Refusal::unprocessable)?;
         self.context
             .certs
-            .reconcile_from_config_lenient(&config, &self.context.layout);
+            .reconcile_off_runtime(Arc::clone(&config), self.context.layout.clone())
+            .await;
         self.context.error_pages.reload(config).await;
         self.reload_pending.store(false, Ordering::SeqCst);
         Ok(Done {})
@@ -494,22 +502,28 @@ impl ApiState {
     async fn purge_cache(&self, domain: &str, body: Incoming) -> Result<Done, Refusal> {
         let bytes = read_body(body, 64 * 1024).await?;
         if bytes.is_empty() {
-            self.context.cache.invalidate_domain(domain);
+            self.context
+                .cache
+                .invalidate_domain_off_reactor(domain)
+                .await;
         } else {
             let target: crate::optimization::PurgeRequest =
                 serde_json::from_slice(&bytes).map_err(Refusal::bad_request)?;
-            self.context.cache.purge(domain, &target);
+            self.context.cache.purge_off_reactor(domain, &target).await;
         }
         Ok(Done {})
     }
 
-    fn bans(&self, query: Option<&str>) -> BanList {
+    async fn bans(&self, query: Option<&str>) -> Result<BanList, Refusal> {
         let limit = query
             .and_then(|query| query.strip_prefix("limit="))
             .and_then(|limit| limit.parse::<usize>().ok())
             .unwrap_or(DEFAULT_BAN_LIMIT)
             .min(MAX_BAN_LIMIT);
-        self.context.xdp.bans(limit)
+        let xdp = Arc::clone(&self.context.xdp);
+        tokio::task::spawn_blocking(move || xdp.bans(limit))
+            .await
+            .map_err(Refusal::internal)
     }
 
     /// Takes effect with the reply, so the panel's next call must already carry the new key.

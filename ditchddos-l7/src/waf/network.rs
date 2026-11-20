@@ -1,5 +1,5 @@
 use super::policy::{IpList, WafConfigError};
-use super::{WafDecision, WafRequest, WafRule, WafVerdict};
+use super::{RuleId, WafDecision, WafRequest, WafRule, WafVerdict};
 use crate::config::{DomainConfig, FeedsConfig};
 use crate::ipset::{IpSetCategory, asn_set_name, parse_cidr_entry, strip_cidr_suffix};
 use http::StatusCode;
@@ -17,7 +17,7 @@ pub(super) struct NetworkPolicy {
     geoip: HashMap<String, WafVerdict>,
     geoip_default: WafVerdict,
     /// Keyed by set name, `AS<n>` or `group-<name>`, each with its configuration key as rule ID.
-    asn: HashMap<String, (String, WafVerdict)>,
+    asn: HashMap<String, (RuleId, WafVerdict)>,
     /// The configured groups of each AS, so that a group rule follows the AS the longest prefix
     /// names even where the group's union aggregated that prefix away.
     asn_groups: HashMap<String, Vec<String>>,
@@ -40,7 +40,7 @@ impl NetworkPolicy {
                         Some(group) => format!("asn:group:{group}"),
                         None => format!("asn:{name}"),
                     };
-                    asn.insert(name, (id, verdict(*rule)));
+                    asn.insert(name, (RuleId::from(id), verdict(*rule)));
                 }
                 None => errors.push(WafConfigError::InvalidAsnRule {
                     domain: domain.domain.clone(),
@@ -110,7 +110,7 @@ impl NetworkPolicy {
 
     /// The rules for a set holding the longest ASN prefix: an AS's own rule wins over the rules of
     /// the groups it is in. Loaded set names are already canonical, so nothing is allocated here.
-    fn asn_rules<'a>(&'a self, set: &'a str) -> impl Iterator<Item = &'a (String, WafVerdict)> {
+    fn asn_rules<'a>(&'a self, set: &'a str) -> impl Iterator<Item = &'a (RuleId, WafVerdict)> {
         let own = self.asn.get(set);
         let groups = own
             .is_none()
@@ -153,9 +153,6 @@ impl WafRule for NetworkFilter {
         if request.policy?.expression.replaces_basic() {
             return None;
         }
-        if request.policy?.expression.replaces_basic() {
-            return None;
-        }
         let policy = &request.policy?.network;
 
         let lookup = request.ip_sets.as_ref();
@@ -182,7 +179,10 @@ impl WafRule for NetworkFilter {
             .filter(|(_, verdict)| verdict.stops_pipeline())
             .max_by_key(|(_, verdict)| verdict.severity());
         if let Some((set, verdict)) = malicious {
-            return Some(WafDecision::new(format!("malicious:{}", set.name), verdict));
+            return Some(WafDecision::new(
+                RuleId::interned("malicious:", &set.name),
+                verdict,
+            ));
         }
 
         if !policy.asn.is_empty() {
@@ -205,8 +205,10 @@ impl WafRule for NetworkFilter {
             .unwrap_or(policy.geoip_default);
 
         request.settle(verdict).stops_pipeline().then(|| {
-            let rule_id = format!("geoip:{}", country.unwrap_or("unknown"));
-            WafDecision::new(rule_id, verdict)
+            WafDecision::new(
+                RuleId::interned("geoip:", country.unwrap_or("unknown")),
+                verdict,
+            )
         })
     }
 }

@@ -1,18 +1,30 @@
-use super::cache::{CacheKey, CacheVariant, CachedResponse};
+use super::cache::{
+    ByteRangeSpec, CacheKey, CacheVariant, CachedResponse, client_conditional_matches,
+    parse_byte_range,
+};
+use super::gzip::has_non_identity_encoding;
 use crate::config::DiskCacheConfig;
 use bytes::Bytes;
 use dashmap::DashMap;
-use http::StatusCode;
-use http::header::{HeaderMap, HeaderName, HeaderValue};
+use http::header::{
+    ACCEPT_RANGES, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, HeaderMap, HeaderName,
+    HeaderValue, IF_MODIFIED_SINCE, IF_NONE_MATCH, IF_RANGE, RANGE,
+};
+use http::{Method, StatusCode};
 use ring::digest::{SHA256, digest};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
+use std::collections::hash_map::RandomState;
 use std::fs::{self, File};
+use std::hash::BuildHasher;
 use std::io::{self, Read, Write};
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::Semaphore;
 use tracing::{info, warn};
 
 const MAGIC: &[u8; 8] = b"DDCACHE1";
@@ -21,6 +33,12 @@ const OBJECT_SUFFIX: &str = ".obj";
 const TEMP_SUFFIX: &str = ".tmp";
 /// Hits move the file's mtime at most this often; the next start orders the LRU by it.
 const TOUCH_EVERY: Duration = Duration::from_secs(60);
+const PREFIX_BYTES: usize = 8 + 4 + 32;
+/// Writes beyond this many at once are dropped, so a miss flood cannot queue bodies on the
+/// blocking pool.
+const MAX_CONCURRENT_WRITES: usize = 4;
+/// Slots remembering keys missed once; an object is written on its second miss.
+const DOORKEEPER_SLOTS: usize = 1 << 16;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct StoredKey {
@@ -37,7 +55,7 @@ struct StoredKey {
 impl From<&CacheKey> for StoredKey {
     fn from(key: &CacheKey) -> Self {
         Self {
-            domain: key.domain.clone(),
+            domain: key.domain.to_string(),
             host: key.host.clone(),
             uri: key.uri.clone(),
             gzip: key.variant == CacheVariant::Gzip,
@@ -50,18 +68,13 @@ impl From<&CacheKey> for StoredKey {
 
 impl From<StoredKey> for CacheKey {
     fn from(key: StoredKey) -> Self {
-        Self {
-            domain: key.domain,
-            host: key.host,
-            uri: key.uri,
-            variant: match key.coding.as_deref() {
-                Some("br") => CacheVariant::Brotli,
-                Some("zstd") => CacheVariant::Zstd,
-                _ if key.gzip => CacheVariant::Gzip,
-                _ => CacheVariant::Identity,
-            },
-            extra: key.extra,
-        }
+        let variant = match key.coding.as_deref() {
+            Some("br") => CacheVariant::Brotli,
+            Some("zstd") => CacheVariant::Zstd,
+            _ if key.gzip => CacheVariant::Gzip,
+            _ => CacheVariant::Identity,
+        };
+        Self::new(key.domain.into(), key.host, key.uri, key.extra, variant)
     }
 }
 
@@ -85,9 +98,7 @@ impl Header {
     }
 
     fn file_len(&self, header_bytes: usize) -> u64 {
-        (MAGIC.len() + 4 + 32 + header_bytes) as u64
-            + self.body_len
-            + self.raw_body_len.unwrap_or_default()
+        (PREFIX_BYTES + header_bytes) as u64 + self.body_len + self.raw_body_len.unwrap_or_default()
     }
 }
 
@@ -96,45 +107,76 @@ struct Meta {
     size: u64,
     expires_unix_ms: u64,
     tags: Vec<String>,
-    tick: u64,
-    touched: Instant,
+    /// Unix milliseconds of the last hit, written only when it moves, so that a hot object's hits
+    /// share the index under a read lock.
+    last_used_ms: AtomicU64,
+    touched_ms: AtomicU64,
+}
+
+impl Meta {
+    fn used(&self, now_ms: u64) {
+        if self.last_used_ms.load(Ordering::Relaxed) < now_ms {
+            self.last_used_ms.store(now_ms, Ordering::Relaxed);
+        }
+    }
+
+    /// Claims the file touch for this period, so that only one hit does it.
+    fn claim_touch(&self, now_ms: u64) -> bool {
+        let last = self.touched_ms.load(Ordering::Relaxed);
+        now_ms.saturating_sub(last) >= millis(TOUCH_EVERY)
+            && self
+                .touched_ms
+                .compare_exchange(last, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+    }
 }
 
 #[derive(Default)]
 struct Index {
     entries: HashMap<CacheKey, Meta>,
-    lru: BTreeMap<u64, CacheKey>,
-    next_tick: u64,
     total: u64,
 }
 
 impl Index {
-    fn tick(&mut self) -> u64 {
-        self.next_tick += 1;
-        self.next_tick
-    }
-
     fn remove(&mut self, key: &CacheKey) -> Option<Meta> {
         let meta = self.entries.remove(key)?;
-        self.lru.remove(&meta.tick);
         self.total = self.total.saturating_sub(meta.size);
         Some(meta)
     }
 
-    /// Returns the files that no longer belong to any entry.
-    fn insert(&mut self, key: CacheKey, mut meta: Meta, max_bytes: u64) -> Vec<PathBuf> {
-        let mut unused: Vec<PathBuf> = self.remove(&key).map(|old| old.file).into_iter().collect();
-        while self.total.saturating_add(meta.size) > max_bytes {
-            let Some((_, oldest)) = self.lru.pop_first() else {
-                break;
-            };
-            if let Some(evicted) = self.entries.remove(&oldest) {
-                self.total = self.total.saturating_sub(evicted.size);
-                unused.push(evicted.file);
+    /// Returns the files that no longer belong to any entry, with the keys they held. A full tier
+    /// evicts the least recently used objects down to nine tenths of its size at once, so the
+    /// scan for them is paid once per batch rather than per insert.
+    fn insert(&mut self, key: CacheKey, meta: Meta, max_bytes: u64) -> Vec<(CacheKey, PathBuf)> {
+        let mut unused: Vec<(CacheKey, PathBuf)> = self
+            .remove(&key)
+            .map(|old| (key.clone(), old.file))
+            .into_iter()
+            .collect();
+        if self.total.saturating_add(meta.size) > max_bytes {
+            let target = (max_bytes - max_bytes / 10).saturating_sub(meta.size);
+            let mut by_age: Vec<(u64, &CacheKey, u64)> = self
+                .entries
+                .iter()
+                .map(|(key, meta)| (meta.last_used_ms.load(Ordering::Relaxed), key, meta.size))
+                .collect();
+            by_age.sort_unstable_by_key(|(used, _, _)| *used);
+            let mut left = self.total;
+            let doomed: Vec<CacheKey> = by_age
+                .into_iter()
+                .take_while(|(_, _, size)| {
+                    let going = left > target;
+                    left = left.saturating_sub(*size);
+                    going
+                })
+                .map(|(_, key, _)| key.clone())
+                .collect();
+            for oldest in doomed {
+                if let Some(evicted) = self.remove(&oldest) {
+                    unused.push((oldest, evicted.file));
+                }
             }
         }
-        meta.tick = self.tick();
-        self.lru.insert(meta.tick, key.clone());
         self.total = self.total.saturating_add(meta.size);
         self.entries.insert(key, meta);
         unused
@@ -148,10 +190,55 @@ pub(crate) struct DiskTier {
     dir: PathBuf,
     max_bytes: u64,
     ram_max_object_bytes: u64,
-    index: Mutex<Index>,
+    index: RwLock<Index>,
     /// Requests for one object share its body while any of them holds it.
     loaded: DashMap<CacheKey, (PathBuf, Weak<CachedResponse>)>,
+    /// One reader per object; the others wait and share what it read.
+    loading: DashMap<CacheKey, Arc<tokio::sync::Mutex<()>>>,
+    /// Objects being written, served from memory until the index has them.
+    pending: DashMap<CacheKey, Arc<CachedResponse>>,
+    writes: Arc<Semaphore>,
+    doorkeeper: Box<[AtomicU64]>,
+    hasher: RandomState,
     random: SystemRandom,
+}
+
+/// What a request needs that a header, or a slice of the body, can answer without reading the
+/// whole object.
+#[derive(Clone)]
+pub(crate) struct DiskProbe {
+    head: bool,
+    headers: HeaderMap,
+}
+
+impl DiskProbe {
+    pub(crate) fn of(method: &Method, req_headers: &HeaderMap) -> Option<Self> {
+        let head = *method == Method::HEAD;
+        if !head && *method != Method::GET {
+            return None;
+        }
+        let mut headers = HeaderMap::new();
+        for name in [IF_NONE_MATCH, IF_MODIFIED_SINCE, RANGE, IF_RANGE] {
+            for value in req_headers.get_all(&name) {
+                headers.append(name.clone(), value.clone());
+            }
+        }
+        (head || !headers.is_empty()).then_some(Self { head, headers })
+    }
+}
+
+struct LoadGate<'a> {
+    loading: &'a DashMap<CacheKey, Arc<tokio::sync::Mutex<()>>>,
+    key: &'a CacheKey,
+    gate: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl Drop for LoadGate<'_> {
+    fn drop(&mut self) {
+        self.loading.remove_if(self.key, |_, gate| {
+            Arc::ptr_eq(gate, &self.gate) && Arc::strong_count(gate) <= 2
+        });
+    }
 }
 
 impl std::fmt::Debug for DiskTier {
@@ -176,8 +263,13 @@ impl DiskTier {
             dir: config.path.clone(),
             max_bytes: config.max_bytes,
             ram_max_object_bytes: config.ram_max_object_bytes,
-            index: Mutex::new(Index::default()),
+            index: RwLock::new(Index::default()),
             loaded: DashMap::new(),
+            loading: DashMap::new(),
+            pending: DashMap::new(),
+            writes: Arc::new(Semaphore::new(MAX_CONCURRENT_WRITES)),
+            doorkeeper: (0..DOORKEEPER_SLOTS).map(|_| AtomicU64::new(0)).collect(),
+            hasher: RandomState::new(),
             random: SystemRandom::new(),
         });
         let scanning = Arc::clone(&tier);
@@ -197,68 +289,93 @@ impl DiskTier {
 
     #[cfg(test)]
     fn stored_bytes(&self) -> u64 {
-        self.lock().total
+        self.read().total
     }
 
     #[cfg(test)]
     fn entry_count(&self) -> usize {
-        self.lock().entries.len()
+        self.read().entries.len()
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Index> {
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, Index> {
         self.index
-            .lock()
+            .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    pub(crate) async fn get(self: &Arc<Self>, key: &CacheKey) -> Option<Arc<CachedResponse>> {
+    fn lock(&self) -> std::sync::RwLockWriteGuard<'_, Index> {
+        self.index
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) async fn get(
+        self: &Arc<Self>,
+        key: &CacheKey,
+        probe: Option<&DiskProbe>,
+    ) -> Option<Arc<CachedResponse>> {
         let now_ms = unix_ms();
         let (file, touch) = {
-            let mut index = self.lock();
-            let meta = index.entries.get(key)?;
-            if meta.expires_unix_ms <= now_ms {
-                let expired = index.remove(key).map(|meta| meta.file);
+            let index = self.read();
+            let Some(meta) = index.entries.get(key) else {
                 drop(index);
+                return self.pending.get(key).map(|entry| Arc::clone(entry.value()));
+            };
+            if meta.expires_unix_ms <= now_ms {
+                drop(index);
+                let mut index = self.lock();
+                let expired = index
+                    .entries
+                    .get(key)
+                    .is_some_and(|meta| meta.expires_unix_ms <= now_ms)
+                    .then(|| index.remove(key).map(|meta| meta.file))
+                    .flatten();
+                drop(index);
+                self.loaded.remove(key);
                 self.delete_later(expired.into_iter().collect());
                 return None;
             }
-            let tick = index.tick();
-            let meta = index.entries.get_mut(key)?;
-            let old_tick = std::mem::replace(&mut meta.tick, tick);
-            let touch = meta.touched.elapsed() >= TOUCH_EVERY;
-            if touch {
-                meta.touched = Instant::now();
-            }
-            let file = meta.file.clone();
-            index.lru.remove(&old_tick);
-            index.lru.insert(tick, key.clone());
-            (file, touch)
+            meta.used(now_ms);
+            (meta.file.clone(), meta.claim_touch(now_ms))
         };
+        if touch {
+            touch_later(file.clone());
+        }
 
-        if let Some(shared) = self
-            .loaded
-            .get(key)
-            .and_then(|loaded| (loaded.0 == file).then(|| loaded.1.upgrade()).flatten())
-        {
-            if touch {
-                touch_later(file);
-            }
+        if let Some(shared) = self.shared(key, &file) {
             return Some(shared);
         }
 
+        if let Some(probe) = probe {
+            let (path, wanted, probe) = (file.clone(), StoredKey::from(key), probe.clone());
+            match tokio::task::spawn_blocking(move || read_partial(&path, &wanted, &probe)).await {
+                Ok(Ok(Some(partial))) => return Some(Arc::new(partial)),
+                Ok(Ok(None)) => {}
+                Ok(Err(_)) => {
+                    self.drop_unreadable(key, file);
+                    return None;
+                }
+                Err(_) => return None,
+            }
+        }
+
+        let gate = LoadGate {
+            loading: &self.loading,
+            key,
+            gate: Arc::clone(self.loading.entry(key.clone()).or_default().value()),
+        };
+        let _reading = gate.gate.lock().await;
+        if let Some(shared) = self.shared(key, &file) {
+            return Some(shared);
+        }
         let wanted = StoredKey::from(key);
         let path = file.clone();
-        let read = tokio::task::spawn_blocking(move || read_object(&path, Some(&wanted), touch))
+        let read = tokio::task::spawn_blocking(move || read_object(&path, Some(&wanted)))
             .await
             .ok()
             .and_then(Result::ok);
         let Some(response) = read else {
-            let mut index = self.lock();
-            if index.entries.get(key).is_some_and(|meta| meta.file == file) {
-                index.remove(key);
-            }
-            drop(index);
-            self.delete_later(vec![file]);
+            self.drop_unreadable(key, file);
             return None;
         };
         let response = Arc::new(response);
@@ -267,12 +384,42 @@ impl DiskTier {
         Some(response)
     }
 
-    /// Writes in the background: the caller already holds the response it serves.
+    fn shared(&self, key: &CacheKey, file: &Path) -> Option<Arc<CachedResponse>> {
+        self.loaded
+            .get(key)
+            .and_then(|loaded| (loaded.0 == file).then(|| loaded.1.upgrade()).flatten())
+    }
+
+    fn drop_unreadable(&self, key: &CacheKey, file: PathBuf) {
+        let mut index = self.lock();
+        if index.entries.get(key).is_some_and(|meta| meta.file == file) {
+            index.remove(key);
+        }
+        drop(index);
+        self.loaded.remove(key);
+        self.delete_later(vec![file]);
+    }
+
+    /// True on the second miss of a key within the doorkeeper's memory, or for a key the tier
+    /// already holds, so one-off keys never cost a write or evict a popular object.
+    pub(crate) fn admit(&self, key: &CacheKey) -> bool {
+        let hash = self.hasher.hash_one(key) | 1;
+        let slot = &self.doorkeeper[(hash as usize) % self.doorkeeper.len()];
+        slot.swap(hash, Ordering::Relaxed) == hash
+            || self.pending.contains_key(key)
+            || self.read().entries.contains_key(key)
+    }
+
+    /// Writes in the background: the caller already holds the response it serves. Dropped when
+    /// too many writes are already running.
     pub(crate) fn insert(self: &Arc<Self>, key: CacheKey, value: Arc<CachedResponse>) {
         let size = (value.body.len() + value.raw_body.as_ref().map_or(0, Bytes::len)) as u64;
         if size > self.max_bytes {
             return;
         }
+        let Ok(permit) = Arc::clone(&self.writes).try_acquire_owned() else {
+            return;
+        };
         let mut suffix = [0u8; 8];
         if self.random.fill(&mut suffix).is_err() {
             return;
@@ -283,13 +430,21 @@ impl DiskTier {
             hex(&suffix)
         );
         let file = self.dir.join(&name[..2]).join(&name);
+        self.pending.insert(key.clone(), Arc::clone(&value));
         let tier = Arc::clone(self);
         tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let still_wanted = |tier: &Self| {
+                tier.pending
+                    .remove_if(&key, |_, held| Arc::ptr_eq(held, &value))
+                    .is_some()
+            };
             let header = match write_object(&file, &key, &value) {
                 Ok(header) => header,
                 Err(err) => {
                     warn!(%err, file = %file.display(), "Cannot write a cached object to disk");
                     let _ = fs::remove_file(temp_path(&file));
+                    still_wanted(&tier);
                     return;
                 }
             };
@@ -298,19 +453,44 @@ impl DiskTier {
                 size: header.body_len + header.raw_body_len.unwrap_or_default(),
                 expires_unix_ms: header.expires_unix_ms(),
                 tags: header.tags,
-                tick: 0,
-                touched: Instant::now(),
+                last_used_ms: AtomicU64::new(unix_ms()),
+                touched_ms: AtomicU64::new(unix_ms()),
             };
-            let unused = tier.lock().insert(key.clone(), meta, tier.max_bytes);
-            tier.loaded.insert(key, (file, Arc::downgrade(&value)));
-            remove_files(&unused);
+            // Purges take the pending entry before the index, so a write they raced with
+            // either sees its entry gone here or lands in the index before they clear it.
+            let unused = {
+                let mut index = tier.lock();
+                if !still_wanted(&tier) {
+                    drop(index);
+                    remove_files(&[file]);
+                    return;
+                }
+                index.insert(key.clone(), meta, tier.max_bytes)
+            };
+            tier.loaded
+                .insert(key.clone(), (file, Arc::downgrade(&value)));
+            tier.forget(&key, unused);
         });
     }
 
+    fn forget(&self, kept: &CacheKey, unused: Vec<(CacheKey, PathBuf)>) {
+        let files = unused
+            .into_iter()
+            .map(|(key, file)| {
+                if key != *kept {
+                    self.loaded.remove(&key);
+                }
+                file
+            })
+            .collect::<Vec<_>>();
+        remove_files(&files);
+    }
+
     pub(crate) fn remove(self: &Arc<Self>, key: &CacheKey) {
+        self.pending.remove(key);
         let removed = self.lock().remove(key).map(|meta| meta.file);
+        self.loaded.remove(key);
         if let Some(file) = removed {
-            self.loaded.remove(key);
             self.delete_later(vec![file]);
         }
     }
@@ -324,7 +504,7 @@ impl DiskTier {
             .map_or(0, |since| {
                 u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
             });
-        self.lock()
+        self.read()
             .entries
             .iter()
             .filter(|(key, _)| wanted(key))
@@ -347,14 +527,17 @@ impl DiskTier {
         self: &Arc<Self>,
         matches: impl Fn(&CacheKey, &[String]) -> bool,
     ) {
+        self.pending.retain(|key, value| !matches(key, &value.tags));
+        // Matched under the read lock, so hits go on while a purge scans the whole index.
+        let keys: Vec<CacheKey> = self
+            .read()
+            .entries
+            .iter()
+            .filter(|(key, meta)| matches(key, &meta.tags))
+            .map(|(key, _)| key.clone())
+            .collect();
         let files = {
             let mut index = self.lock();
-            let keys: Vec<CacheKey> = index
-                .entries
-                .iter()
-                .filter(|(key, meta)| matches(key, &meta.tags))
-                .map(|(key, _)| key.clone())
-                .collect();
             keys.iter()
                 .filter_map(|key| {
                     self.loaded.remove(key);
@@ -404,6 +587,9 @@ impl DiskTier {
             let modified = fs::metadata(&file)
                 .and_then(|meta| meta.modified())
                 .unwrap_or(UNIX_EPOCH);
+            let modified_ms = modified.duration_since(UNIX_EPOCH).map_or(0, |since| {
+                u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+            });
             let expires_unix_ms = header.expires_unix_ms();
             found.push((
                 modified,
@@ -413,8 +599,8 @@ impl DiskTier {
                     size: header.body_len + header.raw_body_len.unwrap_or_default(),
                     expires_unix_ms,
                     tags: header.tags,
-                    tick: 0,
-                    touched: Instant::now(),
+                    last_used_ms: AtomicU64::new(modified_ms),
+                    touched_ms: AtomicU64::new(modified_ms),
                 },
             ));
         }
@@ -430,7 +616,10 @@ impl DiskTier {
                     unused.push(meta.file);
                     continue;
                 }
-                unused.extend(index.insert(key, meta, self.max_bytes));
+                for (evicted, file) in index.insert(key, meta, self.max_bytes) {
+                    self.loaded.remove(&evicted);
+                    unused.push(file);
+                }
             }
         }
         remove_files(&unused);
@@ -520,8 +709,7 @@ fn read_header(file: &Path) -> io::Result<(Header, usize)> {
 }
 
 fn read_header_from(input: &mut File) -> io::Result<(Header, usize)> {
-    let invalid = |what: &str| io::Error::new(io::ErrorKind::InvalidData, what.to_string());
-    let mut prefix = [0u8; 8 + 4 + 32];
+    let mut prefix = [0u8; PREFIX_BYTES];
     input.read_exact(&mut prefix)?;
     if &prefix[..8] != MAGIC {
         return Err(invalid("not a cached object"));
@@ -539,8 +727,11 @@ fn read_header_from(input: &mut File) -> io::Result<(Header, usize)> {
     Ok((header, encoded.len()))
 }
 
-fn read_object(file: &Path, wanted: Option<&StoredKey>, touch: bool) -> io::Result<CachedResponse> {
-    let invalid = |what: &str| io::Error::new(io::ErrorKind::InvalidData, what.to_string());
+fn invalid(what: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, what.to_string())
+}
+
+fn open_object(file: &Path, wanted: Option<&StoredKey>) -> io::Result<(File, Header, usize)> {
     let mut input = File::open(file)?;
     let (header, header_bytes) = read_header_from(&mut input)?;
     if wanted.is_some_and(|wanted| *wanted != header.key) {
@@ -549,6 +740,11 @@ fn read_object(file: &Path, wanted: Option<&StoredKey>, touch: bool) -> io::Resu
     if input.metadata()?.len() != header.file_len(header_bytes) {
         return Err(invalid("the file is truncated"));
     }
+    Ok((input, header, header_bytes))
+}
+
+fn read_object(file: &Path, wanted: Option<&StoredKey>) -> io::Result<CachedResponse> {
+    let (mut input, header, _) = open_object(file, wanted)?;
     let mut body = vec![0u8; usize::try_from(header.body_len).map_err(io::Error::other)?];
     input.read_exact(&mut body)?;
     let raw_body = match header.raw_body_len {
@@ -559,10 +755,62 @@ fn read_object(file: &Path, wanted: Option<&StoredKey>, touch: bool) -> io::Resu
         }
         None => None,
     };
-    if touch {
-        let _ = input.set_modified(SystemTime::now());
-    }
+    response_from(header, Bytes::from(body), raw_body)
+}
 
+/// Answers a fresh object's HEAD or matching conditional request from its header, and a single
+/// range of an identity object with one read of that range. `None` when the whole object is
+/// needed.
+fn read_partial(
+    file: &Path,
+    wanted: &StoredKey,
+    probe: &DiskProbe,
+) -> io::Result<Option<CachedResponse>> {
+    let (input, header, header_bytes) = open_object(file, Some(wanted))?;
+    let (body_len, encoded) = (header.body_len, header.raw_body_len.is_some());
+    let response = response_from(header, Bytes::new(), None)?;
+    if !response.is_fresh(Instant::now()) {
+        return Ok(None);
+    }
+    if probe.head
+        || (response.status == StatusCode::OK
+            && client_conditional_matches(&probe.headers, &response.headers))
+    {
+        return Ok(Some(response));
+    }
+    if response.status != StatusCode::OK || encoded || has_non_identity_encoding(&response.headers)
+    {
+        return Ok(None);
+    }
+    let total = usize::try_from(body_len).map_err(io::Error::other)?;
+    let ByteRangeSpec::Satisfiable { start, end } =
+        parse_byte_range(&probe.headers, &response.headers, total)
+    else {
+        return Ok(None);
+    };
+    let mut slice = vec![0u8; end - start + 1];
+    input.read_exact_at(&mut slice, (PREFIX_BYTES + header_bytes + start) as u64)?;
+
+    let mut headers = response.headers.clone();
+    headers.remove(CONTENT_ENCODING);
+    headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    if let Ok(range) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total}")) {
+        headers.insert(CONTENT_RANGE, range);
+    }
+    headers.insert(CONTENT_LENGTH, HeaderValue::from(slice.len()));
+    Ok(Some(CachedResponse {
+        status: StatusCode::PARTIAL_CONTENT,
+        headers,
+        body: Bytes::from(slice),
+        ..response
+    }))
+}
+
+fn response_from(
+    header: Header,
+    body: Bytes,
+    raw_body: Option<Bytes>,
+) -> io::Result<CachedResponse> {
     let mut headers = HeaderMap::with_capacity(header.headers.len());
     for (name, value) in &header.headers {
         let (Ok(name), Ok(value)) = (
@@ -588,7 +836,7 @@ fn read_object(file: &Path, wanted: Option<&StoredKey>, touch: bool) -> io::Resu
     Ok(CachedResponse {
         status: StatusCode::from_u16(header.status).map_err(|_| invalid("a bad status"))?,
         headers,
-        body: Bytes::from(body),
+        body,
         raw_body,
         ttl,
         store_ttl,
@@ -643,13 +891,13 @@ mod tests {
     use super::*;
 
     fn key(uri: &str) -> CacheKey {
-        CacheKey {
-            domain: "example.com".to_string(),
-            host: "example.com".to_string(),
-            uri: uri.to_string(),
-            variant: CacheVariant::Identity,
-            extra: vec![("h:accept-language".to_string(), "pl".to_string())],
-        }
+        CacheKey::new(
+            "example.com".into(),
+            "example.com".to_string(),
+            uri.to_string(),
+            vec![("h:accept-language".to_string(), "pl".to_string())],
+            CacheVariant::Identity,
+        )
     }
 
     fn object(len: usize, tag: &str) -> Arc<CachedResponse> {
@@ -700,14 +948,14 @@ mod tests {
 
         let reopened = DiskTier::open(&config(dir.path(), 1 << 30)).expect("reopen");
         settle(&reopened, 1).await;
-        let hit = reopened.get(&key("/a.mp4")).await.expect("hit");
+        let hit = reopened.get(&key("/a.mp4"), None).await.expect("hit");
         assert_eq!(hit.body.len(), 5000);
         assert_eq!(hit.headers["etag"], "\"v1\"");
         assert_eq!(hit.tags, ["videos"]);
         assert!(hit.is_fresh(Instant::now()));
-        assert!(reopened.get(&key("/b.mp4")).await.is_none());
+        assert!(reopened.get(&key("/b.mp4"), None).await.is_none());
 
-        let again = reopened.get(&key("/a.mp4")).await.expect("hit");
+        let again = reopened.get(&key("/a.mp4"), None).await.expect("hit");
         assert!(
             Arc::ptr_eq(&hit, &again),
             "concurrent readers share one body"
@@ -722,7 +970,7 @@ mod tests {
             tier.insert(key(name), object(10_000, "t"));
             settle(&tier, if name == "/1" { 1 } else { 2 }).await;
         }
-        assert!(tier.get(&key("/1")).await.is_some());
+        assert!(tier.get(&key("/1"), None).await.is_some());
         tier.insert(key("/3"), object(10_000, "t"));
         for _ in 0..200 {
             if tier.lock().entries.contains_key(&key("/3")) {
@@ -731,9 +979,9 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
 
-        assert!(tier.get(&key("/2")).await.is_none());
-        assert!(tier.get(&key("/1")).await.is_some());
-        assert!(tier.get(&key("/3")).await.is_some());
+        assert!(tier.get(&key("/2"), None).await.is_none());
+        assert!(tier.get(&key("/1"), None).await.is_some());
+        assert!(tier.get(&key("/3"), None).await.is_some());
         assert_eq!(tier.stored_bytes(), 20_000);
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(object_files(dir.path()).len(), 2);
@@ -772,9 +1020,96 @@ mod tests {
         settle(&tier, 2).await;
 
         tier.remove_matching(|_, tags| tags.iter().any(|tag| tag == "drop"));
-        assert!(tier.get(&key("/b")).await.is_none());
-        assert!(tier.get(&key("/a")).await.is_some());
+        assert!(tier.get(&key("/b"), None).await.is_none());
+        assert!(tier.get(&key("/a"), None).await.is_some());
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(object_files(dir.path()).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn evicted_objects_leave_no_shared_body_behind() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tier = DiskTier::open(&config(dir.path(), 15_000)).expect("open");
+        tier.insert(key("/1"), object(10_000, "t"));
+        settle(&tier, 1).await;
+        let held = tier.get(&key("/1"), None).await.expect("hit");
+        tier.insert(key("/2"), object(10_000, "t"));
+        for _ in 0..200 {
+            if tier.lock().entries.contains_key(&key("/2")) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!tier.loaded.contains_key(&key("/1")));
+        assert_eq!(held.body.len(), 10_000);
+    }
+
+    #[tokio::test]
+    async fn head_conditional_and_range_requests_read_only_what_they_need() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tier = DiskTier::open(&config(dir.path(), 1 << 30)).expect("open");
+        let body: Bytes = (0..5000u32).map(|i| (i % 251) as u8).collect();
+        let mut value = (*object(0, "t")).clone();
+        value.body = body.clone();
+        value
+            .headers
+            .insert(CONTENT_LENGTH, HeaderValue::from(body.len()));
+        tier.insert(key("/a"), Arc::new(value));
+        settle(&tier, 1).await;
+        let probe = |method: Method, name: HeaderName, value: &'static str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(name, HeaderValue::from_static(value));
+            DiskProbe::of(&method, &headers).expect("probe")
+        };
+
+        let head = probe(Method::HEAD, IF_RANGE, "x");
+        let hit = tier.get(&key("/a"), Some(&head)).await.expect("head");
+        assert!(hit.body.is_empty());
+        assert_eq!(hit.headers[CONTENT_LENGTH], "5000");
+
+        let cond = probe(Method::GET, IF_NONE_MATCH, "\"v1\"");
+        let hit = tier
+            .get(&key("/a"), Some(&cond))
+            .await
+            .expect("conditional");
+        assert!(hit.body.is_empty());
+
+        let range = probe(Method::GET, RANGE, "bytes=100-199");
+        let hit = tier.get(&key("/a"), Some(&range)).await.expect("range");
+        assert_eq!(hit.status, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(hit.body, body.slice(100..200));
+        assert_eq!(hit.headers[CONTENT_RANGE], "bytes 100-199/5000");
+        assert!(
+            tier.loaded
+                .get(&key("/a"))
+                .is_none_or(|loaded| loaded.1.upgrade().is_none()),
+            "no partial read is shared as the object"
+        );
+
+        let stale = probe(Method::GET, IF_NONE_MATCH, "\"v0\"");
+        let full = tier.get(&key("/a"), Some(&stale)).await.expect("full");
+        assert_eq!(full.body, body);
+    }
+
+    #[tokio::test]
+    async fn an_object_is_served_while_it_is_written_and_a_purge_wins_the_race() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tier = DiskTier::open(&config(dir.path(), 1 << 30)).expect("open");
+        tier.insert(key("/a"), object(4000, "t"));
+        tier.remove(&key("/a"));
+        tier.insert(key("/b"), object(4000, "t"));
+        assert!(tier.get(&key("/b"), None).await.is_some());
+        settle(&tier, 1).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(tier.get(&key("/a"), None).await.is_none());
+        assert_eq!(object_files(dir.path()).len(), 1);
+    }
+
+    #[test]
+    fn a_key_is_admitted_on_its_second_miss() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tier = DiskTier::open(&config(dir.path(), 1 << 30)).expect("open");
+        assert!(!tier.admit(&key("/a")));
+        assert!(tier.admit(&key("/a")));
     }
 }
