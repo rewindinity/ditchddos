@@ -24,6 +24,7 @@ static CLIENT_PREFIX_V6: AtomicU8 = AtomicU8::new(DEFAULT_CLIENT_PREFIX_V6);
 static NETWORK_PREFIX_V6: AtomicU8 = AtomicU8::new(DEFAULT_NETWORK_PREFIX_V6);
 static NETWORK_FACTOR: AtomicU64 = AtomicU64::new(DEFAULT_NETWORK_FACTOR);
 static PREFER_IPV6: AtomicBool = AtomicBool::new(false);
+static ALLOW_PRIVATE_OUTBOUND: AtomicBool = AtomicBool::new(false);
 static KEEP_NARROW: LazyLock<ArcSwap<Vec<IpNetwork>>> = LazyLock::new(ArcSwap::default);
 
 /// Process-wide, like the metrics registry: rate limiters, ban sinks and dialers have no
@@ -33,6 +34,7 @@ pub fn apply(config: &DitchConfig) {
     NETWORK_PREFIX_V6.store(config.ipv6.network_prefix, Ordering::Relaxed);
     NETWORK_FACTOR.store(config.ipv6.network_factor, Ordering::Relaxed);
     PREFER_IPV6.store(config.ipv6.prefer, Ordering::Relaxed);
+    ALLOW_PRIVATE_OUTBOUND.store(config.allow_private_outbound, Ordering::Relaxed);
     let keep_narrow = never_widened_over(config, &crate::bans::local_addresses());
     KEEP_NARROW.store(Arc::new(keep_narrow));
 }
@@ -170,6 +172,85 @@ pub async fn connect_tcp(host: &str, port: u16) -> io::Result<TcpStream> {
         Err(_) => tokio::net::lookup_host((host, port)).await?.collect(),
     };
     race(order(addresses, prefers_ipv6())).await
+}
+
+/// Reachable from the internet at large: not loopback, private, CGNAT, link-local, ULA, multicast
+/// or reserved, including IPv4 embedded in the NAT64 prefix.
+#[must_use]
+pub fn is_public(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            !(v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || a == 0
+                || a >= 240
+                || (a == 100 && (b & 0xc0) == 64)
+                || (a == 192 && b == 0 && c == 0)
+                || (a == 198 && (b & 0xfe) == 18))
+        }
+        IpAddr::V6(v6) => {
+            let segments = v6.segments();
+            if segments[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+                let [.., high, low] = segments;
+                return is_public(IpAddr::V4(std::net::Ipv4Addr::from(
+                    (u32::from(high) << 16) | u32::from(low),
+                )));
+            }
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || segments[..6] == [0; 6]
+                || (segments[0] & 0xfe00) == 0xfc00
+                || (segments[0] & 0xffc0) == 0xfe80)
+        }
+    }
+}
+
+/// [`connect_tcp`] for destinations an API token may choose: feeds, User-Agent sources, ntfy and
+/// SMTP. Checked after resolution, so neither a name nor a redirect can point inward, unless
+/// `allow_private_outbound` is set.
+pub async fn connect_tcp_outbound(host: &str, port: u16) -> io::Result<TcpStream> {
+    if ALLOW_PRIVATE_OUTBOUND.load(Ordering::Relaxed)
+        || (cfg!(test) && PRIVATE_OUTBOUND_IN_TESTS.load(Ordering::Relaxed))
+    {
+        return connect_tcp(host, port).await;
+    }
+    connect_tcp_public(host, port).await
+}
+
+/// Apart from the configured flag, which other tests reset through [`apply`].
+static PRIVATE_OUTBOUND_IN_TESTS: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+pub(crate) fn allow_private_outbound_in_tests() {
+    PRIVATE_OUTBOUND_IN_TESTS.store(true, Ordering::Relaxed);
+}
+
+async fn connect_tcp_public(host: &str, port: u16) -> io::Result<TcpStream> {
+    let host = host
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(host);
+    let addresses: Vec<SocketAddr> = match host.parse::<IpAddr>() {
+        Ok(ip) => vec![SocketAddr::new(ip, port)],
+        Err(_) => tokio::net::lookup_host((host, port)).await?.collect(),
+    };
+    let public: Vec<SocketAddr> = addresses
+        .into_iter()
+        .filter(|addr| is_public(addr.ip()))
+        .collect();
+    if public.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "not a public address; set `allow_private_outbound` in config.json to reach it",
+        ));
+    }
+    race(order(public, prefers_ipv6())).await
 }
 
 const RESOLVE_TTL: Duration = Duration::from_secs(10);
@@ -390,9 +471,153 @@ fn no_ipv6(err: &io::Error) -> bool {
     )
 }
 
+/// Without descriptors or memory `accept` fails at once, and it would again on the next turn.
+const ACCEPT_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
+const ACCEPT_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+#[derive(Default)]
+pub(crate) struct AcceptErrors {
+    logged: Option<std::time::Instant>,
+    unlogged: u64,
+}
+
+impl AcceptErrors {
+    /// Waits out an exhausted resource instead of spinning on it, and logs at most once a second.
+    pub(crate) async fn handle(&mut self, err: &std::io::Error, listener: &'static str) {
+        let exhausted = matches!(
+            err.raw_os_error(),
+            Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)
+        );
+        let now = std::time::Instant::now();
+        if self
+            .logged
+            .is_none_or(|at| now.duration_since(at) >= ACCEPT_LOG_INTERVAL)
+        {
+            tracing::warn!(
+                error = %err,
+                listener,
+                exhausted,
+                also_failed = self.unlogged,
+                "Failed to accept a connection"
+            );
+            self.logged = Some(now);
+            self.unlogged = 0;
+        } else {
+            self.unlogged += 1;
+        }
+        if exhausted {
+            tokio::time::sleep(ACCEPT_RETRY_DELAY).await;
+        }
+    }
+}
+
+/// The panel, cluster API and metrics listeners of this process. A backend is never let reach
+/// them: the edge connects from this host, so a domain's backend pointed at one would hand its
+/// clients a way past the panel's allow list.
+static ADMIN_LISTENERS: std::sync::Mutex<Vec<SocketAddr>> = std::sync::Mutex::new(Vec::new());
+
+pub(crate) fn register_admin_listener(addr: SocketAddr) {
+    let mut listeners = ADMIN_LISTENERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !listeners.contains(&addr) {
+        listeners.push(addr);
+    }
+}
+
+/// Whether a connection to `peer` reaches one of [`register_admin_listener`]'s listeners.
+pub(crate) fn is_admin_listener(peer: SocketAddr) -> bool {
+    let peer = canonical(peer);
+    let listeners: Vec<SocketAddr> = ADMIN_LISTENERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .copied()
+        .filter(|listener| listener.port() == peer.port())
+        .collect();
+    if listeners.is_empty() {
+        return false;
+    }
+    let local = || {
+        peer.ip().is_loopback()
+            || peer.ip().is_unspecified()
+            || crate::bans::local_addresses()
+                .iter()
+                .any(|ip| ip.to_canonical() == peer.ip())
+    };
+    listeners.iter().any(|listener| {
+        let listener = canonical(*listener);
+        listener.ip() == peer.ip() || (listener.ip().is_unspecified() && local())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn admin_listeners_are_recognized_by_port_and_local_address() {
+        register_admin_listener(addr("127.0.0.1:47611"));
+        register_admin_listener(addr("0.0.0.0:47612"));
+        assert!(is_admin_listener(addr("127.0.0.1:47611")));
+        assert!(!is_admin_listener(addr("127.0.0.1:47613")));
+        assert!(
+            is_admin_listener(addr("127.0.0.1:47612")),
+            "a wildcard bind on loopback"
+        );
+        assert!(is_admin_listener(addr("[::ffff:127.0.0.1]:47612")));
+        assert!(
+            !is_admin_listener(addr("203.0.113.9:47612")),
+            "not this host"
+        );
+    }
+
+    #[test]
+    fn only_addresses_the_internet_can_reach_are_public() {
+        for public in [
+            "203.0.113.9",
+            "8.8.8.8",
+            "2606:4700::1111",
+            "64:ff9b::808:808",
+        ] {
+            assert!(is_public(public.parse().expect("ip")), "{public}");
+        }
+        for inward in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",
+            "255.255.255.255",
+            "224.0.0.1",
+            "198.18.0.1",
+            "240.0.0.1",
+            "::1",
+            "::",
+            "::ffff:127.0.0.1",
+            "::127.0.0.1",
+            "fd00::1",
+            "fe80::1",
+            "ff02::1",
+            "64:ff9b::a9fe:a9fe",
+        ] {
+            assert!(!is_public(inward.parse().expect("ip")), "{inward}");
+        }
+    }
+
+    #[tokio::test]
+    async fn token_chosen_destinations_never_reach_loopback() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("address").port();
+        for host in ["127.0.0.1", "localhost", "[::1]"] {
+            let err = connect_tcp_public(host, port).await.expect_err("refused");
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{host}");
+        }
+    }
 
     fn addr(raw: &str) -> SocketAddr {
         raw.parse().expect("socket address")

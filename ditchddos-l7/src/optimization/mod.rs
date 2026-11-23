@@ -5,7 +5,7 @@ pub mod gzip;
 use crate::config::{CacheAction, CacheRule, DomainConfig, DomainMode};
 use crate::proxy::{ReverseProxy, strip_hop_by_hop_headers};
 use crate::server::handler::{
-    ReqBody, RespBody, empty_response_body, full_response_body, plain_status_response,
+    ReqBody, RespBody, empty_response_body, full_response_body, guard_body, plain_status_response,
 };
 use crate::server::metadata::RequestContext;
 use crate::static_host::StaticFileServer;
@@ -122,6 +122,12 @@ pub(crate) async fn execute_optimized_request(
         req.headers(),
         &rule.key,
         CacheVariant::Identity,
+    )
+    .with_origin(
+        ctx.connection().is_encrypted(),
+        &crate::proxy::client_host_value(&req, host)
+            .and_then(|value| value.to_str().ok().map(str::to_owned))
+            .unwrap_or_else(|| host.to_owned()),
     );
     let gzip_key = id_key.with_variant(CacheVariant::Gzip);
     let req_has_auth = req.headers().contains_key(AUTHORIZATION);
@@ -390,7 +396,6 @@ pub(crate) async fn execute_optimized_request(
                     } else if is_gzip_encoded(&parts.headers) {
                         cache.insert(gzip_key, Arc::clone(&id_entry), global_max_bytes);
                     }
-                    drop(fill);
 
                     if let Some(leader) = collapse_leader.take() {
                         leader.complete(Arc::clone(&id_entry), None);
@@ -401,19 +406,22 @@ pub(crate) async fn execute_optimized_request(
                         && parts.status == StatusCode::OK
                         && !is_gzip_encoded(&parts.headers)
                     {
-                        return build_cached_response(
-                            &id_entry,
-                            &method,
-                            &client_req_headers,
-                            miss_label,
-                            now,
+                        return hold_fill(
+                            build_cached_response(
+                                &id_entry,
+                                &method,
+                                &client_req_headers,
+                                miss_label,
+                                now,
+                            ),
+                            fill,
                         );
                     }
 
                     parts
                         .headers
                         .insert(X_CACHE, HeaderValue::from_static(miss_label));
-                    return maybe_gzip_response_stream(
+                    let out = maybe_gzip_response_stream(
                         Response::from_parts(parts, full_response_body(raw_bytes)),
                         &method,
                         client_wants_gzip && can_compress && !is_range,
@@ -421,12 +429,13 @@ pub(crate) async fn execute_optimized_request(
                         opt.gzip_min_bytes,
                     )
                     .await;
+                    return hold_fill(out, fill);
                 }
                 BoundedCollect::Overflow(replayed) => {
                     if let Some(leader) = collapse_leader.take() {
                         leader.release();
                     }
-                    resp = Response::from_parts(parts, replayed);
+                    resp = Response::from_parts(parts, guard_body(replayed, fill));
                 }
                 BoundedCollect::Failed(err_body) => {
                     if let Some(ref expired) = expired_entry
@@ -454,7 +463,7 @@ pub(crate) async fn execute_optimized_request(
                         leader.release();
                     }
                     rule.record(false, false, 0);
-                    return Response::from_parts(parts, err_body);
+                    return Response::from_parts(parts, guard_body(err_body, fill));
                 }
             }
         }
@@ -503,7 +512,11 @@ async fn forward_to_origin(
 ) -> Response<RespBody> {
     match &domain_cfg.mode {
         DomainMode::Proxy(_) => proxy.forward(req, ctx).await,
-        DomainMode::Static { root_dir } => static_host.serve(&req, domain_cfg, root_dir).await,
+        DomainMode::Static { root_dir } => {
+            static_host
+                .serve(&req, domain_cfg, root_dir, ctx.client_ip())
+                .await
+        }
     }
 }
 
@@ -946,6 +959,13 @@ fn spawn_background_refresh(task: BackgroundRefresh) {
             }
         }
     });
+}
+
+/// The collected bytes stay in memory until a slow client has read them, so the fill's share of
+/// the budget is released only when the response body is dropped.
+fn hold_fill(response: Response<RespBody>, fill: FillPermit) -> Response<RespBody> {
+    let (parts, body) = response.into_parts();
+    Response::from_parts(parts, guard_body(body, fill))
 }
 
 enum BoundedCollect {

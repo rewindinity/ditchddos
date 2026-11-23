@@ -27,7 +27,8 @@ One of three modes:
 | `empty_body` | Nothing, only the status |
 | `custom_html` | A template per status code; statuses without one get the default page |
 
-Template paths are relative to `templates/errors/`. Upload templates with `PUT /api/templates/{path}`
+Template paths are relative to `templates/errors/` and must stay inside it: absolute paths, `..`,
+dot-files and names without a `.html` or `.htm` suffix are refused with `422`. Upload templates with `PUT /api/templates/{path}`
 ([settings.md](../general/settings.md#templates)). Placeholders: `{{status}}`, `{{reason}}`,
 `{{description}}`, `{{ray_id}}`, `{{client_ip}}`.
 

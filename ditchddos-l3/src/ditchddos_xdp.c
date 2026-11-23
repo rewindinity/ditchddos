@@ -287,6 +287,19 @@ static int open_map(const char *name)
 	return fd;
 }
 
+/* -1 for a map that pins from an older object lack, until the next attach creates it. */
+static int open_map_if_pinned(const char *name)
+{
+	char path[PATH_MAX];
+	int fd;
+
+	pin_path(path, sizeof(path), name);
+	fd = bpf_obj_get(path);
+	if (fd < 0 && errno != ENOENT)
+		fail("cannot open %s: %s (are you root?)", path, strerror(errno));
+	return fd;
+}
+
 static const struct preset *find_preset(const char *name)
 {
 	for (size_t i = 0; i < ARRAY_SIZE(presets); i++)
@@ -844,12 +857,24 @@ static int pin_exists(const char *name)
 	return !access(path, F_OK);
 }
 
-/* Preallocated whole when created, which is most of the memory the object takes. */
+/*
+ * Preallocated whole when created, which is most of the memory the object takes. The operator ban
+ * lists keep their size, so that L7's manual list fits on any host.
+ */
 static const char *const sized_maps[] = {
-	"xdp_banlist_v4",	"xdp_banlist_v6",	"xdp_bucket_rate",	"xdp_bucket_syn",
-	"xdp_bucket_icmp",	"xdp_bucket_frag",	"xdp_bucket_quic",	"xdp_bucket_quic_vn",
-	"xdp_bucket_validated", "xdp_bucket_quic_cid", "xdp_syn_validated", "xdp_strikes",
+	"xdp_autoban_v4",	"xdp_autoban_v6",
+	"xdp_bucket_rate",	"xdp_bucket_syn",	"xdp_bucket_icmp",	"xdp_bucket_frag",
+	"xdp_bucket_quic",	"xdp_bucket_quic_vn",	"xdp_bucket_validated", "xdp_bucket_quic_cid",
+	"xdp_bucket_synproxy",	"xdp_syn_validated",	"xdp_syn_validated_v4", "xdp_syn_validated_nets",
+	"xdp_strikes",
 };
+
+/*
+ * Never resized when created, but an existing pin's size is adopted: before the auto-bans moved out,
+ * these were sized by the RAM divisor (never below their fixed size), and a mismatch would stop
+ * attach until the pins, with every live ban, were removed.
+ */
+static const char *const adopted_maps[] = { "xdp_banlist_v4", "xdp_banlist_v6" };
 
 /* Pins of maps that later objects replaced, which would otherwise keep their memory for good. */
 static const char *const retired_pins[] = { "xdp_bucket_bytes", "xdp_bucket_pps" };
@@ -919,6 +944,23 @@ static void size_maps(struct bpf_object *object, unsigned int divisor, int chose
 
 	unsigned int kept = 0, resized = 0;
 
+	for (size_t i = 0; i < sizeof(adopted_maps) / sizeof(adopted_maps[0]); i++) {
+		struct bpf_map *map = bpf_object__find_map_by_name(object, adopted_maps[i]);
+		struct bpf_map_info info = {};
+		__u32 length = sizeof(info);
+		char path[PATH_MAX];
+		int fd;
+
+		if (!map)
+			fail("map %s is missing from the object", adopted_maps[i]);
+		pin_path(path, sizeof(path), adopted_maps[i]);
+		fd = bpf_obj_get(path);
+		if (fd < 0)
+			continue;
+		if (!bpf_map_get_info_by_fd(fd, &info, &length) && info.max_entries)
+			bpf_map__set_max_entries(map, info.max_entries);
+		close(fd);
+	}
 	for (size_t i = 0; i < sizeof(sized_maps) / sizeof(sized_maps[0]); i++) {
 		struct bpf_map *map = bpf_object__find_map_by_name(object, sized_maps[i]);
 		struct bpf_map_info info = {};
@@ -1321,10 +1363,37 @@ static void detach_tc(const char *ifname)
 		detach_clsact(ifindex);
 }
 
-static void grant_entry(const char *path, gid_t gid, mode_t mode)
+/*
+ * A pin directory someone else created or can write could hold links that the group grant below
+ * would follow as root, and its owner could unlink the pins in it, so only one this account owns,
+ * with no group or other write permission, on bpffs, is used.
+ */
+static int open_pin_dir(void)
 {
-	if (chown(path, (uid_t)-1, gid) || chmod(path, mode))
-		fail("granting group access to %s: %s", path, strerror(errno));
+	struct statfs fs;
+	struct stat st;
+	int fd;
+
+	fd = open(pin_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	if (fd < 0)
+		fail("opening %s: %s", pin_dir, strerror(errno));
+	if (fstat(fd, &st) || fstatfs(fd, &fs))
+		fail("checking %s: %s", pin_dir, strerror(errno));
+	if (fs.f_type != BPF_FS_MAGIC)
+		fail("refusing %s: it is not on bpffs", pin_dir);
+	if (st.st_uid != geteuid())
+		fail("refusing %s: it is owned by uid %u; remove it and attach again", pin_dir,
+		     (unsigned int)st.st_uid);
+	if (st.st_mode & (S_IWGRP | S_IWOTH))
+		fail("refusing %s: it is writable by group or others; remove it and attach again",
+		     pin_dir);
+	return fd;
+}
+
+static void grant_entry(int dir, const char *name, gid_t gid, mode_t mode)
+{
+	if (fchownat(dir, name, (uid_t)-1, gid, AT_SYMLINK_NOFOLLOW) || fchmodat(dir, name, mode, 0))
+		fail("granting group access to %s/%s: %s", pin_dir, name, strerror(errno));
 }
 
 static int is_program_pin(const char *name)
@@ -1341,26 +1410,32 @@ static int is_program_pin(const char *name)
  */
 static void grant_group_access(gid_t gid)
 {
-	char parent[PATH_MAX], path[PATH_MAX], *slash;
+	char parent[PATH_MAX], *slash;
 	struct dirent *entry;
 	struct statfs fs;
 	struct stat st;
+	int dir_fd;
 	DIR *dir;
 
-	grant_entry(pin_dir, gid, 0750);
-	dir = opendir(pin_dir);
+	dir_fd = open_pin_dir();
+	if (fchown(dir_fd, (uid_t)-1, gid) || fchmod(dir_fd, 0750))
+		fail("granting group access to %s: %s", pin_dir, strerror(errno));
+	dir = fdopendir(dir_fd);
 	if (!dir)
 		fail("opening %s: %s", pin_dir, strerror(errno));
 	while ((entry = readdir(dir))) {
 		if (entry->d_name[0] == '.')
 			continue;
-		pin_path(path, sizeof(path), entry->d_name);
+		if (fstatat(dir_fd, entry->d_name, &st, AT_SYMLINK_NOFOLLOW))
+			fail("checking %s/%s: %s", pin_dir, entry->d_name, strerror(errno));
+		if (!S_ISREG(st.st_mode))
+			continue;
 		if (is_program_pin(entry->d_name)) {
-			if (chmod(path, 0600))
-				fail("restricting %s: %s", path, strerror(errno));
+			if (fchmodat(dir_fd, entry->d_name, 0600, 0))
+				fail("restricting %s/%s: %s", pin_dir, entry->d_name, strerror(errno));
 			continue;
 		}
-		grant_entry(path, gid, 0660);
+		grant_entry(dir_fd, entry->d_name, gid, 0660);
 	}
 	closedir(dir);
 
@@ -1426,6 +1501,7 @@ static int cmd_attach(int argc, char **argv)
 
 	if (mkdir(pin_dir, 0700) && errno != EEXIST)
 		fail("creating %s: %s", pin_dir, strerror(errno));
+	close(open_pin_dir());
 	pin_path(config_path, sizeof(config_path), "xdp_limits");
 	fresh = access(config_path, F_OK) != 0;
 	/* Pins from before 7.1 lack these maps, which the load below creates empty. */
@@ -1710,6 +1786,7 @@ static void print_synproxy(void)
 {
 	struct xdp_synproxy_config config;
 	int fd = try_open_map("xdp_synproxy_config"), cpus = libbpf_num_possible_cpus();
+	unsigned long live;
 	__u64 *values;
 
 	if (fd < 0) {
@@ -1731,8 +1808,14 @@ static void print_synproxy(void)
 	print_ports(fd, "synproxy ports");
 	close(fd);
 	fd = open_map("xdp_syn_validated");
-	printf("synproxy validated %lu\n", count_validated(fd));
+	live = count_validated(fd);
 	close(fd);
+	fd = open_map_if_pinned("xdp_syn_validated_v4");
+	if (fd >= 0) {
+		live += count_validated(fd);
+		close(fd);
+	}
+	printf("synproxy validated %lu\n", live);
 
 	if (cpus <= 0)
 		fail("cannot count CPUs");
@@ -2092,6 +2175,11 @@ static int open_banlist(int family)
 	return open_map(family == AF_INET ? "xdp_banlist_v4" : "xdp_banlist_v6");
 }
 
+static int open_autobans(int family)
+{
+	return open_map_if_pinned(family == AF_INET ? "xdp_autoban_v4" : "xdp_autoban_v6");
+}
+
 static __u64 parse_seconds(const char *text)
 {
 	char *end;
@@ -2150,20 +2238,28 @@ static int cmd_ban(int argc, char **argv)
 static int cmd_unban(int argc, char **argv)
 {
 	struct network address;
-	int fd;
+	int fd, removed;
 
 	if (argc != 2)
 		usage();
 	parse_address(argv[1], &address);
 	fd = open_banlist(address.family);
-	if (bpf_map_delete_elem(fd, address.addr)) {
-		if (errno == ENOENT) {
-			fprintf(stderr, "%s is not banned\n", argv[1]);
-			return 1;
-		}
+	removed = !bpf_map_delete_elem(fd, address.addr);
+	if (!removed && errno != ENOENT)
 		fail("unbanning %s: %s", argv[1], strerror(errno));
-	}
 	close(fd);
+	fd = open_autobans(address.family);
+	if (fd >= 0) {
+		if (!bpf_map_delete_elem(fd, address.addr))
+			removed = 1;
+		else if (errno != ENOENT)
+			fail("unbanning %s: %s", argv[1], strerror(errno));
+		close(fd);
+	}
+	if (!removed) {
+		fprintf(stderr, "%s is not banned\n", argv[1]);
+		return 1;
+	}
 	return 0;
 }
 
@@ -2180,12 +2276,11 @@ static const char *stat_name_of(__u32 slot)
 	return "unknown";
 }
 
-static void list_family(int family)
+static void list_map(int fd, int family)
 {
 	__u8 key[16] = { 0 }, next[16] = { 0 };
 	void *cursor = NULL;
 	__u64 now = monotonic_ns();
-	int fd = open_banlist(family);
 
 	while (!bpf_map_get_next_key(fd, cursor, next)) {
 		struct ban_entry ban;
@@ -2210,7 +2305,19 @@ static void list_family(int family)
 			       ban_preset_name(ban.preset_id),
 			       (unsigned long long)ban.dropped_packets);
 	}
+}
+
+static void list_family(int family)
+{
+	int fd = open_banlist(family);
+
+	list_map(fd, family);
 	close(fd);
+	fd = open_autobans(family);
+	if (fd >= 0) {
+		list_map(fd, family);
+		close(fd);
+	}
 }
 
 static int cmd_bans(void)
@@ -2220,11 +2327,11 @@ static int cmd_bans(void)
 	return 0;
 }
 
-static unsigned long flush_family(int family, __u8 preset_id)
+static unsigned long flush_map(int fd, __u8 preset_id)
 {
 	__u8 key[16] = { 0 }, next[16] = { 0 };
 	unsigned long removed = 0;
-	int fd = open_banlist(family), have_key;
+	int have_key;
 
 	have_key = !bpf_map_get_next_key(fd, NULL, key);
 	while (have_key) {
@@ -2237,7 +2344,20 @@ static unsigned long flush_family(int family, __u8 preset_id)
 			removed++;
 		memcpy(key, next, sizeof(key));
 	}
+	return removed;
+}
+
+static unsigned long flush_family(int family, __u8 preset_id)
+{
+	int fd = open_banlist(family);
+	unsigned long removed = flush_map(fd, preset_id);
+
 	close(fd);
+	fd = open_autobans(family);
+	if (fd >= 0) {
+		removed += flush_map(fd, preset_id);
+		close(fd);
+	}
 	return removed;
 }
 

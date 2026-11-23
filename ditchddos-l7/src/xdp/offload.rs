@@ -100,7 +100,8 @@ pub fn spawn_offload(maps: Arc<XdpMaps>, engine: ConfigEngine, ip_sets: IpSetMan
     });
 }
 
-/// A thread blocked on inotify for the pin directory. Without inotify the loop only polls.
+/// A thread blocked on inotify for the pin directory. Without inotify the loop only polls. A
+/// removed directory takes its watch along, so the watch is set again once it is back.
 fn watch_pins(pin_dir: std::path::PathBuf, changed: Arc<tokio::sync::Notify>) {
     use std::os::unix::ffi::OsStrExt;
     let Ok(path) = std::ffi::CString::new(pin_dir.as_os_str().as_bytes()) else {
@@ -121,21 +122,27 @@ fn watch_pins(pin_dir: std::path::PathBuf, changed: Arc<tokio::sync::Notify>) {
                     | libc::IN_MOVED_FROM
                     | libc::IN_MOVED_TO
                     | libc::IN_DELETE_SELF;
-                if libc::inotify_add_watch(fd, path.as_ptr(), mask) < 0 {
-                    libc::close(fd);
-                    return;
-                }
                 let mut events = [0u8; 4096];
-                loop {
-                    let read = libc::read(fd, events.as_mut_ptr().cast(), events.len());
-                    if read > 0 {
-                        changed.notify_one();
-                    } else if read < 0
-                        && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
-                    {
-                        continue;
-                    } else {
-                        break;
+                'watch: loop {
+                    while libc::inotify_add_watch(fd, path.as_ptr(), mask) < 0 {
+                        std::thread::sleep(std::time::Duration::from_secs(1));
+                    }
+                    loop {
+                        let read = libc::read(fd, events.as_mut_ptr().cast(), events.len());
+                        if read > 0 {
+                            changed.notify_one();
+                            let read = usize::try_from(read).unwrap_or(0);
+                            if watch_ended(&events[..read]) {
+                                continue 'watch;
+                            }
+                        } else if read < 0
+                            && std::io::Error::last_os_error().kind()
+                                == std::io::ErrorKind::Interrupted
+                        {
+                            continue;
+                        } else {
+                            break 'watch;
+                        }
                     }
                 }
                 libc::close(fd);
@@ -146,10 +153,45 @@ fn watch_pins(pin_dir: std::path::PathBuf, changed: Arc<tokio::sync::Notify>) {
     }
 }
 
+/// Whether a batch of `inotify_event`s holds `IN_IGNORED`, which the kernel sends once a watch is
+/// gone.
+fn watch_ended(mut events: &[u8]) -> bool {
+    const HEADER: usize = std::mem::size_of::<libc::inotify_event>();
+    while events.len() >= HEADER {
+        let field = |at: usize| {
+            u32::from_ne_bytes([events[at], events[at + 1], events[at + 2], events[at + 3]])
+        };
+        if field(4) & libc::IN_IGNORED != 0 {
+            return true;
+        }
+        let next = HEADER + field(12) as usize;
+        events = events.get(next..).unwrap_or_default();
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::xdp::SetSync;
+
+    #[test]
+    fn an_ignored_event_ends_the_watch() {
+        let event = |mask: u32, name_len: u32| {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(&1i32.to_ne_bytes());
+            bytes.extend_from_slice(&mask.to_ne_bytes());
+            bytes.extend_from_slice(&0u32.to_ne_bytes());
+            bytes.extend_from_slice(&name_len.to_ne_bytes());
+            bytes.resize(bytes.len() + name_len as usize, 0);
+            bytes
+        };
+        let mut batch = event(libc::IN_CREATE, 16);
+        assert!(!watch_ended(&batch));
+        batch.extend(event(libc::IN_DELETE_SELF, 0));
+        batch.extend(event(libc::IN_IGNORED, 0));
+        assert!(watch_ended(&batch));
+    }
 
     fn config(trusted: bool) -> DitchConfig {
         let mut config: DitchConfig = serde_json::from_value(serde_json::json!({

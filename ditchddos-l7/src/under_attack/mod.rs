@@ -273,6 +273,8 @@ struct Inner {
     active: ArcSwap<HashMap<String, Activation>>,
     derived: ArcSwapOption<Derived>,
     building: Mutex<()>,
+    /// One refresh at a time, so a slower one cannot store an older map over a newer one.
+    refreshing: Mutex<()>,
     generation: watch::Sender<u64>,
     /// `generation` for the request path, which a watch would read under a lock.
     current_generation: AtomicU64,
@@ -324,6 +326,7 @@ impl UnderAttack {
                 active: ArcSwap::from_pointee(HashMap::new()),
                 derived: ArcSwapOption::empty(),
                 building: Mutex::new(()),
+                refreshing: Mutex::new(()),
                 generation: watch::channel(0).0,
                 current_generation: AtomicU64::new(0),
                 l3_incident: AtomicBool::new(false),
@@ -531,6 +534,11 @@ impl UnderAttack {
     /// Recomputes which domains are under attack, for the request path and the XDP controllers.
     /// Returns what turned on or off since the last call.
     pub fn refresh(&self, config: &DitchConfig, now: u64) -> Vec<Transition> {
+        let _refreshing = self
+            .inner
+            .refreshing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut active = HashMap::new();
         for domain in &config.domains {
             if let (Some(activation), _) = self.resolve(&domain.domain, now) {
@@ -609,7 +617,12 @@ impl UnderAttack {
             return Arc::clone(&derived.config);
         }
 
-        let _building = self.inner.building.lock().expect("derive lock");
+        // A panic while deriving leaves nothing half-published, so a poisoned lock is still usable.
+        let _building = self
+            .inner
+            .building
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(derived) = &*self.inner.derived.load()
             && fresh(derived)
         {

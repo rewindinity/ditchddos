@@ -173,6 +173,20 @@ fn flushing_a_preset_leaves_the_others_alone() {
 
 #[test]
 #[ignore = "needs CAP_BPF and pinned maps"]
+fn flushing_a_rule_preset_keeps_a_manual_ban_on_the_same_address() {
+    let maps = maps();
+    ban(&maps, "192.0.2.17", LIVE, BanPreset::RateLimit);
+    ban(&maps, "192.0.2.17", LIVE, BanPreset::Manual);
+
+    assert_eq!(maps.flush_preset(BanPreset::RateLimit), 1);
+    let list = maps.bans(LISTED);
+    assert_eq!(list.total, 1);
+    assert_eq!(list.bans[0].preset, BanPreset::Manual);
+    assert!(maps.unban(ip("192.0.2.17")));
+}
+
+#[test]
+#[ignore = "needs CAP_BPF and pinned maps"]
 fn a_listing_spans_several_kernel_batches_but_honors_the_limit() {
     let maps = maps();
     let total: u64 = 10_000;
@@ -922,6 +936,29 @@ fn l7_reads_live_bans_and_whether_xdp_drops_them() {
     );
     assert_eq!(maps.live_ban(ip("192.0.2.31")), None, "expired");
     assert_eq!(maps.live_ban(ip("192.0.2.32")), None);
+}
+
+#[test]
+#[ignore = "needs CAP_BPF and pinned maps"]
+fn an_expired_operator_ban_does_not_hide_a_live_rule_ban() {
+    let maps = maps();
+    ban(&maps, "192.0.2.33", Duration::ZERO, BanPreset::Manual);
+    ban(&maps, "192.0.2.33", LIVE, BanPreset::RateLimit);
+    ban(&maps, "2001:db8:7:7::1", Duration::ZERO, BanPreset::Manual);
+    ban(&maps, "2001:db8:7:7::2", LIVE, BanPreset::RateLimit);
+
+    assert_eq!(maps.live_ban(ip("192.0.2.33")), Some(BanPreset::RateLimit));
+    assert_eq!(
+        maps.live_ban_behind_proxy(ip("192.0.2.33")),
+        Some(BanPreset::RateLimit)
+    );
+    assert_eq!(
+        maps.live_ban(ip("2001:db8:7:7::1")),
+        Some(BanPreset::RateLimit),
+        "IPv6 reads the auto-ban map too"
+    );
+    assert!(maps.unban(ip("192.0.2.33")));
+    assert_eq!(maps.live_ban(ip("192.0.2.33")), None);
 }
 
 #[tokio::test]

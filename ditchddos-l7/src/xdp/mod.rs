@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 
+pub(crate) use manager::monitors_pass_by_address;
 pub use manager::{SyncReport, XdpManager};
 pub use maps::{
     ATTACH_GENERIC, BAN_FLAG_AUTO, BAN_FLAG_L7, BAN_FLAG_PREFIX, BAN_FLAG_STORED, CIDR_ACTION_DROP,
@@ -188,7 +189,8 @@ pub enum SetKind {
     AsnPass,
     GeoipPass,
     MaliciousPass,
-    /// `xdp.trusted_networks` and the panel allow list, loaded as L3 `trust`.
+    /// `xdp.trusted_networks`, the panel allow list, trusted proxies and cluster nodes, loaded as
+    /// L3 `trust`.
     Trusted,
 }
 
@@ -515,6 +517,7 @@ impl XdpControl for BanTable {
     }
 
     fn unban(&self, ip: IpAddr) -> bool {
+        crate::threats::ThreatStore::forget_unbanned(ip);
         let now = Instant::now();
         self.find(ip)
             .and_then(|key| self.inner.entries.remove(&key))

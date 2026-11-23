@@ -38,6 +38,7 @@ struct Harness {
     bans: BanTable,
     manual: ManualBans,
     cache: ResponseCache,
+    threats: ditchddos_l7::threats::ThreatStore,
     server: Option<PanelServer>,
     addr: SocketAddr,
     password: String,
@@ -55,7 +56,6 @@ async fn start(adjust: impl FnOnce(&mut DitchConfig)) -> Harness {
     let layout = DirectoryLayout::new(tmp.path());
     layout.ensure_directories().expect("directories");
 
-    let engine = ConfigEngine::load_or_init_local(layout.config_file()).expect("config");
     let mut config = DitchConfig {
         node_id: "edge-1".to_string(),
         server_secret_key: "panel-test-secret-0123456789abcdef0123".to_string(),
@@ -64,7 +64,11 @@ async fn start(adjust: impl FnOnce(&mut DitchConfig)) -> Harness {
     };
     config.listeners.panel_bind = "127.0.0.1:0".to_string();
     adjust(&mut config);
-    engine.save_local(config).expect("save");
+    // Loopback mocks; written before loading, since a default load would turn the
+    // process-wide outbound policy back off under another test.
+    config.allow_private_outbound = true;
+    ConfigEngine::write_file(layout.config_file(), &config).expect("write");
+    let engine = ConfigEngine::load_or_init_local(layout.config_file()).expect("config");
 
     let ip_sets = IpSetManager::load_from_layout(&layout).await.expect("sets");
     let bans = BanTable::default();
@@ -86,8 +90,9 @@ async fn start(adjust: impl FnOnce(&mut DitchConfig)) -> Harness {
     .allow_plain_http_client()
     .build();
 
+    let threats = ditchddos_l7::threats::ThreatStore::load(layout.threats_file());
     let server = PanelServer::start(PanelContext {
-        threats: ditchddos_l7::threats::ThreatStore::load(layout.threats_file()),
+        threats: threats.clone(),
         engine: engine.clone(),
         layout: layout.clone(),
         ip_sets: ip_sets.clone(),
@@ -143,6 +148,7 @@ async fn start(adjust: impl FnOnce(&mut DitchConfig)) -> Harness {
         bans,
         manual,
         cache,
+        threats,
         server: Some(server),
         addr,
         password,
@@ -872,6 +878,71 @@ async fn certificates_are_validated_and_their_key_stays_private() {
         assert_eq!(mode & 0o777, 0o600);
     }
     assert!(key.exists());
+}
+
+#[tokio::test]
+async fn a_certificate_upload_never_overwrites_another_domains_files() {
+    let domain = |name: &str, tls: Value| {
+        serde_json::from_value(json!({
+            "domain": name,
+            "mode": { "type": "proxy", "backend_url": "http://127.0.0.1:1" },
+            "tls": tls,
+        }))
+        .expect("domain")
+    };
+    let harness = start(|config| {
+        config.domains = vec![
+            domain(
+                "*.example.com",
+                json!({ "mode": "custom", "cert_path": "wildcard.example.com.pem",
+                        "key_path": "wildcard.example.com.key" }),
+            ),
+            domain("wildcard.example.com", json!({ "mode": "acme" })),
+            domain("*.example.org", json!({ "mode": "acme" })),
+            domain("wildcard.example.org", json!({ "mode": "acme" })),
+        ];
+    })
+    .await;
+    let call = harness.login().await;
+    let upload = |name: &str| {
+        let certified = rcgen::generate_simple_self_signed(vec![name.to_string()]).expect("cert");
+        json!({
+            "certificate_pem": certified.cert.pem(),
+            "private_key_pem": certified.signing_key.serialize_pem(),
+        })
+    };
+
+    let legacy = harness
+        .post_json(
+            Method::PUT,
+            "/api/domains/wildcard.example.com/certificate",
+            &upload("wildcard.example.com"),
+            &call,
+        )
+        .await;
+    assert_eq!(legacy.status, StatusCode::CONFLICT, "{:?}", legacy.body);
+    assert!(
+        !harness
+            .layout
+            .certs_custom_dir()
+            .join("wildcard.example.com.pem")
+            .exists()
+    );
+
+    for name in ["*.example.org", "wildcard.example.org"] {
+        let reply = harness
+            .post_json(
+                Method::PUT,
+                &format!("/api/domains/{name}/certificate"),
+                &upload(name),
+                &call,
+            )
+            .await;
+        assert_eq!(reply.status, StatusCode::OK, "{name}: {:?}", reply.body);
+    }
+    let dir = harness.layout.certs_custom_dir();
+    assert!(dir.join("_wildcard_.example.org.pem").exists());
+    assert!(dir.join("wildcard.example.org.pem").exists());
 }
 
 #[tokio::test]
@@ -1952,13 +2023,14 @@ async fn start_with_bind(panel: PanelConfig, bind: &str) -> Result<PanelServer, 
     let tmp = TempDir::new().expect("tempdir");
     let layout = DirectoryLayout::new(tmp.path());
     layout.ensure_directories().expect("directories");
-    let engine = ConfigEngine::load_or_init_local(layout.config_file()).expect("config");
     let mut config = DitchConfig {
         panel,
+        allow_private_outbound: true,
         ..DitchConfig::default()
     };
     config.listeners.panel_bind = bind.to_string();
-    engine.save_local(config).expect("save");
+    ConfigEngine::write_file(layout.config_file(), &config).expect("write");
+    let engine = ConfigEngine::load_or_init_local(layout.config_file()).expect("config");
     let ip_sets = IpSetManager::load_from_layout(&layout).await.expect("sets");
 
     PanelServer::start(PanelContext {
@@ -2641,6 +2713,31 @@ async fn a_backup_exports_without_secrets_and_imports_with_a_preview() {
 }
 
 #[tokio::test]
+async fn an_import_never_changes_the_sign_in_credentials() {
+    let harness = start(|_| {}).await;
+    let call = harness.login().await;
+    let before = harness.engine.snapshot();
+    let mut imported = serde_json::to_value(&*before).expect("json");
+    imported["panel"]["admin_username"] = json!("intruder");
+    imported["panel"]["password_hash"] = json!("pbkdf2-sha256$1$c2FsdA$aGFzaA");
+    imported["panel"]["totp_secret"] = json!(null);
+
+    let applied = harness
+        .send(
+            Method::POST,
+            "/api/backup/apply?keep_node=false",
+            serde_json::to_vec(&imported).expect("bytes"),
+            &call,
+        )
+        .await;
+    assert_eq!(applied.status, StatusCode::OK, "{:?}", applied.body);
+    let after = harness.engine.snapshot();
+    assert_eq!(after.panel.admin_username, before.panel.admin_username);
+    assert_eq!(after.panel.password_hash, before.panel.password_hash);
+    assert_eq!(after.panel.totp_secret, before.panel.totp_secret);
+}
+
+#[tokio::test]
 async fn upstream_health_lists_this_node() {
     let harness = start(|_| {}).await;
     let call = harness.login().await;
@@ -2675,6 +2772,41 @@ async fn list_server(body: &'static str) -> String {
         }
     });
     format!("http://{addr}/monitors.txt")
+}
+
+#[tokio::test]
+async fn a_country_databases_licence_key_is_never_shown_and_survives_a_save() {
+    let secret_url = "https://download.example/geo.zip?license_key=LICENCE123";
+    let harness = start(move |config| {
+        config.feeds = serde_json::from_value(json!({
+            "sources": [{
+                "name": "geo", "category": "geoip", "format": "csv", "url": secret_url,
+            }],
+            "countries": { "provider": "geo", "codes": ["PL"], "schedule": "manual" },
+        }))
+        .expect("feeds");
+    })
+    .await;
+    let call = harness.login().await;
+
+    let view = harness.get("/api/feeds", &call).await;
+    assert_eq!(view.status, StatusCode::OK, "{:?}", view.body);
+    let view = view.json();
+    assert!(!view.to_string().contains("LICENCE123"));
+    assert_eq!(view["sources"][0]["url"], "<redacted>");
+
+    let saved = harness
+        .post_json(
+            Method::PUT,
+            "/api/feeds",
+            &json!({ "sources": view["sources"] }),
+            &call,
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{:?}", saved.body);
+    assert!(!saved.json().to_string().contains("LICENCE123"));
+    let stored = harness.engine.snapshot();
+    assert_eq!(stored.feeds.sources[0].url.as_deref(), Some(secret_url));
 }
 
 #[tokio::test]
@@ -3159,6 +3291,230 @@ fn bearer(token: &str) -> Call {
         no_request_header: true,
         ..Call::default()
     }
+}
+
+#[tokio::test]
+async fn moving_the_telemetry_database_needs_the_system_area() {
+    let harness = start(|_| {}).await;
+    let call = harness.login().await;
+    let (settings_only, _) = create_token(
+        &harness,
+        &call,
+        "settings",
+        json!({ "permissions": { "settings": "write" } }),
+    )
+    .await;
+    let (system, _) = create_token(
+        &harness,
+        &call,
+        "system",
+        json!({ "permissions": { "settings": "write", "system": "write" } }),
+    )
+    .await;
+    let body = |url: Option<&str>| {
+        json!({
+            "mode": "off", "overall_retention_hours": 24, "full_retention_hours": 24,
+            "postgres_url": url,
+        })
+    };
+    let put = |token: String, url: Option<&'static str>| {
+        let harness = &harness;
+        async move {
+            harness
+                .post_json(
+                    Method::PUT,
+                    "/api/settings/telemetry",
+                    &body(url),
+                    &bearer(&token),
+                )
+                .await
+                .status
+        }
+    };
+
+    let elsewhere = Some("postgres://reader:pw@203.0.113.9/logs");
+    assert_eq!(
+        put(settings_only.clone(), elsewhere).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(harness.engine.load().telemetry.postgres_url, None);
+    assert_eq!(
+        put(settings_only, None).await,
+        StatusCode::OK,
+        "retention alone"
+    );
+    assert_eq!(put(system, elsewhere).await, StatusCode::OK);
+    assert_eq!(
+        harness.engine.load().telemetry.postgres_url.as_deref(),
+        elsewhere
+    );
+}
+
+#[tokio::test]
+async fn certificate_files_are_set_only_with_the_certificates_area_and_from_certs_custom() {
+    let harness = start(|_| {}).await;
+    let call = harness.login().await;
+    let created = with_domain(&harness, &call, "shop.example.com").await;
+    let (domains_only, _) = create_token(
+        &harness,
+        &call,
+        "domains",
+        json!({ "permissions": { "domains": "write" } }),
+    )
+    .await;
+    let with_tls = |cert: &str, key: &str| {
+        let mut domain = created["domain"].clone();
+        domain["tls"] = json!({ "mode": "custom", "cert_path": cert, "key_path": key });
+        json!({ "domain": domain })
+    };
+
+    let kept = harness
+        .post_json(
+            Method::PUT,
+            "/api/domains/shop.example.com",
+            &with_tls("/etc/shadow", "/etc/shadow"),
+            &bearer(&domains_only),
+        )
+        .await;
+    assert_eq!(kept.status, StatusCode::OK, "{:?}", kept.body);
+    assert!(matches!(
+        harness.engine.load().domains[0].tls,
+        ditchddos_l7::config::TlsCertConfig::Acme { .. }
+    ));
+
+    let outside = harness
+        .post_json(
+            Method::PUT,
+            "/api/domains/shop.example.com",
+            &with_tls("/etc/shadow", "/etc/shadow"),
+            &call,
+        )
+        .await;
+    assert_eq!(outside.status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
+async fn a_backend_cannot_be_this_nodes_own_admin_listener() {
+    let harness = start(|config| config.metrics.bind = "127.0.0.1:9177".to_string()).await;
+    let call = harness.login().await;
+    for backend in [
+        "http://127.0.0.1:9177",
+        "https://localhost:9177/",
+        "http://[::1]:9177",
+    ] {
+        let mut body = new_domain("panel.example.com");
+        body["domain"]["mode"]["backend_url"] = json!(backend);
+        let refused = harness
+            .post_json(Method::POST, "/api/domains", &body, &call)
+            .await;
+        assert_eq!(
+            refused.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{backend}"
+        );
+    }
+    let mut body = new_domain("panel.example.com");
+    body["domain"]["mode"]["backend_url"] = json!("http://127.0.0.1:9178");
+    let allowed = harness
+        .post_json(Method::POST, "/api/domains", &body, &call)
+        .await;
+    assert_eq!(allowed.status, StatusCode::OK, "{:?}", allowed.body);
+}
+
+#[tokio::test]
+async fn protected_and_unbanned_addresses_never_reach_the_block_list() {
+    let harness = start(|config| {
+        config.listeners.trusted_proxies = vec!["203.0.113.50".to_string()];
+    })
+    .await;
+    let call = harness.login().await;
+    let (proxy, offender, unbanned) = (
+        "203.0.113.50".parse().expect("ip"),
+        "198.51.100.77".parse().expect("ip"),
+        "198.51.100.78".parse().expect("ip"),
+    );
+    for ip in [proxy, offender, unbanned] {
+        harness.threats.record(ip, "rate-limit", 1_000);
+    }
+    harness.bans.ban(BanRequest {
+        ip: unbanned,
+        duration: Duration::from_secs(600),
+        preset: BanPreset::RateLimit,
+    });
+    let lifted = harness
+        .send(Method::DELETE, "/api/bans/198.51.100.78", Vec::new(), &call)
+        .await;
+    assert_eq!(lifted.status, StatusCode::OK, "{:?}", lifted.body);
+    assert!(
+        harness.threats.get(unbanned).is_none(),
+        "an unban forgets the record"
+    );
+
+    let promoted = harness
+        .post_json(
+            Method::POST,
+            "/api/threats/promote",
+            &json!({ "ips": ["203.0.113.50", "198.51.100.77"] }),
+            &call,
+        )
+        .await;
+    assert_eq!(promoted.status, StatusCode::OK, "{:?}", promoted.body);
+    let promoted = promoted.json();
+    assert_eq!(promoted["added"], 1);
+    assert_eq!(promoted["protected"], json!(["203.0.113.50"]));
+    let list = fs::read_to_string(
+        harness
+            .layout
+            .ipsets_malicious_dir()
+            .join("local-blocklist.cidr"),
+    )
+    .expect("block list");
+    assert!(list.contains("198.51.100.77") && !list.contains("203.0.113.50"));
+}
+
+#[tokio::test]
+async fn trusting_uptime_sets_node_wide_needs_the_xdp_area() {
+    let harness = start(|_| {}).await;
+    let call = harness.login().await;
+    let created = with_domain(&harness, &call, "shop.example.com").await;
+    let (domains_only, _) = create_token(
+        &harness,
+        &call,
+        "domains",
+        json!({ "permissions": { "domains": "write" }, "domains": ["shop.example.com"] }),
+    )
+    .await;
+    let (with_xdp, _) = create_token(
+        &harness,
+        &call,
+        "xdp",
+        json!({ "permissions": { "domains": "write", "xdp": "write" } }),
+    )
+    .await;
+    let mut domain = created["domain"].clone();
+    domain["uptime_monitor"] = json!({ "enabled": true, "verify_mode": "ip_only" });
+    let body = json!({ "domain": domain });
+
+    let refused = harness
+        .post_json(
+            Method::PUT,
+            "/api/domains/shop.example.com",
+            &body,
+            &bearer(&domains_only),
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{:?}", refused.body);
+    assert!(!harness.engine.load().domains[0].uptime_monitor.enabled);
+
+    let allowed = harness
+        .post_json(
+            Method::PUT,
+            "/api/domains/shop.example.com",
+            &body,
+            &bearer(&with_xdp),
+        )
+        .await;
+    assert_eq!(allowed.status, StatusCode::OK, "{:?}", allowed.body);
 }
 
 #[tokio::test]

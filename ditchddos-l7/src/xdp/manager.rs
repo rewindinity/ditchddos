@@ -3,7 +3,7 @@ use super::maps::{
     PRESET_NONE, XdpError, XdpMaps,
 };
 use super::{SetKind, SetSync, SyncStatus, XdpGuardValues, XdpLimitValues};
-use crate::bans::{BanTarget, ManualBans, admin_networks, is_too_broad};
+use crate::bans::{BanTarget, ManualBans, guard_exempt_networks, is_too_broad};
 use crate::challenge::unix_now;
 use crate::config::{ConfigEngine, DitchConfig, MonitorVerifyMode, XdpConfig};
 use crate::ipset::{
@@ -68,8 +68,15 @@ pub struct XdpManager {
     stored_generation: Mutex<Option<u64>>,
 }
 
-/// Manual subnets, then trusted networks.
-type Wanted = (XdpConfig, bool, u64, Vec<IpNetwork>, Vec<IpNetwork>);
+/// Manual subnets, trusted networks, then the proxy sets named as trusted proxies.
+type Wanted = (
+    XdpConfig,
+    bool,
+    u64,
+    Vec<IpNetwork>,
+    Vec<IpNetwork>,
+    Vec<String>,
+);
 
 impl XdpManager {
     #[must_use]
@@ -197,13 +204,14 @@ impl XdpManager {
             })
             .collect();
         subnets.sort_unstable();
-        let trusted = admin_networks(&config);
+        let trusted = guard_exempt_networks(&config, &crate::bans::system_resolvers());
         let wanted = (
             config.xdp.clone(),
             monitors,
             sets.generation(),
             subnets,
             trusted,
+            trusted_proxy_sets(&config),
         );
         if synced.as_ref() == Some(&wanted) {
             return Ok(None);
@@ -212,7 +220,13 @@ impl XdpManager {
         // Off before the trie changes and on after it, so that a preset never acts on a partial
         // set: turning one off takes effect at once, however long its prefixes take to remove.
         self.maps.disable_presets(&config.xdp)?;
-        let report = self.reconcile(&config.xdp, monitors, &sets, &wanted.3, &wanted.4);
+        let report = self.reconcile(
+            &config.xdp,
+            monitors,
+            &sets,
+            &wanted.3,
+            (&wanted.4, &wanted.5),
+        );
         self.maps.apply_presets(&config.xdp)?;
 
         let report = report?;
@@ -291,7 +305,7 @@ impl XdpManager {
         monitors: bool,
         sets: &IpSetSnapshot,
         manual_subnets: &[IpNetwork],
-        trusted: &[IpNetwork],
+        (trusted, proxy_sets): (&[IpNetwork], &[String]),
     ) -> Result<SyncReport, XdpError> {
         // Trusted first, so that no list or ban at the same prefix shuts the administrator out;
         // then an operator's block, so that it wins a prefix it shares with any list.
@@ -306,7 +320,8 @@ impl XdpManager {
         ];
         reports[0].prefixes = trusted.len();
         reports[1].prefixes = manual_subnets.len();
-        let (selected, idle) = selected_sets(config, monitors, sets);
+        let (mut selected, idle) = selected_sets(config, monitors, sets);
+        selected.splice(0..0, selected_proxy_sets(proxy_sets, sets));
         // Streamed straight into one buffer, and the live trie walked only after, so a
         // bad-network list is never held twice.
         let mut all: Vec<Sourced> = trusted
@@ -580,7 +595,7 @@ fn managed_set_id(preset: u8, name: &str) -> u16 {
 }
 
 /// `ua_only` trusts any address, so its monitors get no address whitelisted at L3.
-fn monitors_pass_by_address(config: &DitchConfig) -> bool {
+pub(crate) fn monitors_pass_by_address(config: &DitchConfig) -> bool {
     config.domains.iter().any(|domain| {
         let monitor = &domain.uptime_monitor;
         monitor.enabled
@@ -589,6 +604,37 @@ fn monitors_pass_by_address(config: &DitchConfig) -> bool {
                 MonitorVerifyMode::IpOnly | MonitorVerifyMode::IpAndUa
             )
     })
+}
+
+/// The names in `listeners.trusted_proxies` that are not networks, as the client resolver reads them.
+fn trusted_proxy_sets(config: &DitchConfig) -> Vec<String> {
+    let mut names: Vec<String> = config
+        .listeners
+        .trusted_proxies
+        .iter()
+        .map(|entry| entry.trim())
+        .filter(|entry| crate::ipset::parse_cidr_entry(entry).is_none())
+        .map(|entry| strip_cidr_suffix(entry).to_ascii_lowercase())
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
+fn selected_proxy_sets(names: &[String], sets: &IpSetSnapshot) -> Vec<SelectedSet> {
+    sets.sets()
+        .iter()
+        .filter(|set| {
+            set.category == IpSetCategory::Proxies
+                && names.iter().any(|name| set.name.eq_ignore_ascii_case(name))
+        })
+        .map(|set| SelectedSet {
+            name: set.name.clone(),
+            path: set.path.clone(),
+            rule: CidrRule::trust(managed_set_id(PRESET_NONE, &set.name)),
+            kind: SetKind::Trusted,
+        })
+        .collect()
 }
 
 /// Monitors and ASN `pass` sets sort first, so that a prefix they share with a blocklist stays
@@ -983,6 +1029,35 @@ mod tests {
             MonitorVerifyMode::IpOnly
         )));
         assert!(!monitors_pass_by_address(&DitchConfig::default()));
+    }
+
+    #[tokio::test]
+    async fn proxy_sets_named_as_trusted_proxies_are_selected_as_trust() {
+        let base = tempfile::TempDir::new().expect("tempdir");
+        let layout = crate::layout::DirectoryLayout::new(base.path());
+        layout.ensure_directories().expect("dirs");
+        for name in ["edge.cidr", "other.cidr"] {
+            std::fs::write(layout.ipsets_proxies_dir().join(name), "203.0.113.0/24\n")
+                .expect("write set");
+        }
+        let sets = IpSetManager::load_from_layout(&layout)
+            .await
+            .expect("sets")
+            .snapshot();
+        let mut config = DitchConfig::default();
+        config.listeners.trusted_proxies =
+            vec!["198.51.100.0/24".to_string(), " Edge.cidr ".to_string()];
+
+        let names = trusted_proxy_sets(&config);
+        assert_eq!(names, ["edge"]);
+        let selected = selected_proxy_sets(&names, &sets);
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].name, "edge");
+        assert_eq!(selected[0].kind, SetKind::Trusted);
+        assert_eq!(
+            selected[0].rule,
+            CidrRule::trust(managed_set_id(PRESET_NONE, "edge"))
+        );
     }
 
     #[tokio::test]

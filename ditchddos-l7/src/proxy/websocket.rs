@@ -74,7 +74,10 @@ impl WsConnectionTracker {
             return None;
         }
 
-        let key = (normalize_domain(domain).into_owned(), client_ip);
+        let key = (
+            normalize_domain(domain).into_owned(),
+            crate::net::client_bucket(client_ip),
+        );
         let mut map = self.per_ip.lock().ok()?;
         let current = map.get(&key).copied().unwrap_or(0);
         if current >= max_per_ip {
@@ -94,7 +97,10 @@ impl WsConnectionTracker {
 
     #[must_use]
     pub fn active_for_ip(&self, domain: &str, client_ip: IpAddr) -> u32 {
-        let key = (normalize_domain(domain).into_owned(), client_ip);
+        let key = (
+            normalize_domain(domain).into_owned(),
+            crate::net::client_bucket(client_ip),
+        );
         self.per_ip
             .lock()
             .ok()
@@ -382,6 +388,7 @@ pub(crate) async fn handle_websocket_upgrade(
 
     let client_on_upgrade = hyper::upgrade::on(&mut req);
     let meter = req.extensions_mut().remove::<ByteMeter>();
+    let still_allowed = req.extensions_mut().remove::<TunnelCheck>();
     let target_uri = match target.build_origin_form_uri(req.uri()) {
         Ok(uri) => uri,
         Err(err) => return map_proxy_error_response(&err),
@@ -495,8 +502,11 @@ pub(crate) async fn handle_websocket_upgrade(
     let (resp_parts, _) = upstream_resp.into_parts();
     let response = Response::from_parts(resp_parts, empty_response_body());
 
-    let max_frame_size = limits.max_ws_frame_size;
-    let max_frames_per_sec = limits.max_ws_frames_per_sec;
+    let tunnel = TunnelLimits {
+        max_frame_size: limits.max_ws_frame_size,
+        max_frames_per_sec: limits.max_ws_frames_per_sec,
+        write_timeout,
+    };
 
     tokio::spawn(async move {
         let _active = active;
@@ -504,10 +514,9 @@ pub(crate) async fn handle_websocket_upgrade(
             client_on_upgrade,
             backend_on_upgrade,
             ws_guard,
-            max_frame_size,
-            max_frames_per_sec,
-            write_timeout,
+            tunnel,
             meter,
+            still_allowed,
         )
         .await;
     });
@@ -542,15 +551,26 @@ async fn collect_non_upgraded_body(
     ))
 }
 
+#[derive(Clone, Copy)]
+struct TunnelLimits {
+    max_frame_size: usize,
+    max_frames_per_sec: u32,
+    write_timeout: Option<Duration>,
+}
+
 async fn run_guarded_ws_tunnel(
     client_upgrade: OnUpgrade,
     backend_upgrade: OnUpgrade,
     _ws_guard: WsConnectionGuard,
-    max_frame_size: usize,
-    max_frames_per_sec: u32,
-    write_timeout: Option<Duration>,
+    limits: TunnelLimits,
     meter: Option<ByteMeter>,
+    still_allowed: Option<TunnelCheck>,
 ) {
+    let TunnelLimits {
+        max_frame_size,
+        max_frames_per_sec,
+        write_timeout,
+    } = limits;
     let Ok(Ok(client_upgraded)) =
         tokio::time::timeout(UPGRADE_RESOLVE_TIMEOUT, client_upgrade).await
     else {
@@ -576,6 +596,21 @@ async fn run_guarded_ws_tunnel(
     let b2c = pump_backend_to_client(&mut backend_rd, &mut client_wr, write_timeout, meter);
     tokio::pin!(c2b);
     tokio::pin!(b2c);
+    let revoked = async {
+        let Some(still_allowed) = still_allowed else {
+            return std::future::pending().await;
+        };
+        let mut every = tokio::time::interval(TUNNEL_RECHECK);
+        every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        every.tick().await;
+        loop {
+            every.tick().await;
+            if !(still_allowed.0)() {
+                return;
+            }
+        }
+    };
+    tokio::pin!(revoked);
 
     tokio::select! {
         res = &mut c2b => {
@@ -588,8 +623,17 @@ async fn run_guarded_ws_tunnel(
                 let _ = tokio::time::timeout(HALF_CLOSE_DRAIN_TIMEOUT, &mut c2b).await;
             }
         }
+        () = &mut revoked => {}
     }
 }
+
+/// How often an open tunnel asks whether its client may still have it.
+const TUNNEL_RECHECK: Duration = Duration::from_secs(5);
+
+/// Whether a tunnel admitted earlier may stay open: the request path checks a client once, and a
+/// tunnel lives for hours. Put on the upgrade request by the handler.
+#[derive(Clone)]
+pub(crate) struct TunnelCheck(pub(crate) Arc<dyn Fn() -> bool + Send + Sync>);
 
 async fn pump_client_to_backend<R, W>(
     client_rd: &mut R,
@@ -678,6 +722,19 @@ const fn duration_from_ms(ms: u64) -> Option<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ws_cap_counts_one_ipv6_client_prefix() {
+        let tracker = WsConnectionTracker::new();
+        let first: IpAddr = "2001:db8:1:2::1".parse().unwrap();
+        let second: IpAddr = "2001:db8:1:2::2".parse().unwrap();
+        let other: IpAddr = "2001:db8:1:3::1".parse().unwrap();
+        let _a = tracker.try_acquire("site.test", first, 2).unwrap();
+        let _b = tracker.try_acquire("site.test", second, 2).unwrap();
+        assert!(tracker.try_acquire("site.test", second, 2).is_none());
+        assert_eq!(tracker.active_for_ip("site.test", first), 2);
+        assert!(tracker.try_acquire("site.test", other, 2).is_some());
+    }
 
     fn encode_masked_ws_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
         let mask = [0x37, 0xfa, 0x21, 0x3d];

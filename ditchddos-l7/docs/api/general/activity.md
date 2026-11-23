@@ -2,8 +2,9 @@
 
 Every change made through the panel or the API is recorded: configuration edits with a field-by-field
 diff, bans, flushes, sign-ins, imports, feed runs, Under Attack switches and account changes. With a
-telemetry database the log is kept in PostgreSQL (`panel_activity`); without one, in a capped file on
-the panel node.
+telemetry database the log is kept in PostgreSQL (`panel_activity`) and in a capped file on the panel
+node; without one, in the file alone. The file copy means a changed database cannot hide later
+entries.
 
 Permission: **`activity: read`**.
 

@@ -145,7 +145,7 @@ Replaces the feed list. `fetch_on` is optional.
 | `name` | Unique; also the set's file name |
 | `preset` | A preset from `presets`, which fills in `url`, `category`, `format` and `schedule` |
 | `category` | `uptime`, `malicious`, `geoip`, `proxies` or `bots` |
-| `url` | `https://`; `http://` needs `allow_insecure: true` |
+| `url` | `https://`; `http://` needs `allow_insecure: true`. Loopback, private, CGNAT, link-local and ULA addresses are refused after DNS resolution and on every redirect, unless the node's own `config.json` sets `"allow_private_outbound": true`; the API cannot change it. |
 | `format` | `plain`, `columns`, `json`, `csv` or `archive` |
 | `schedule` | See [Schedules](#schedules) |
 | `max_bytes` | Download limit |

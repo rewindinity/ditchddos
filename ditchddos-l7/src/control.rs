@@ -144,7 +144,15 @@ impl ControlServer {
 
         info!(path = %path.display(), "Control socket listening");
         let task = tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
+            let mut accept_errors = crate::net::AcceptErrors::default();
+            loop {
+                let stream = match listener.accept().await {
+                    Ok((stream, _)) => stream,
+                    Err(err) => {
+                        accept_errors.handle(&err, "control").await;
+                        continue;
+                    }
+                };
                 let targets = targets.clone();
                 tokio::spawn(async move {
                     if let Err(err) = serve(stream, &targets).await {

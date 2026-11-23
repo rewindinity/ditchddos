@@ -85,6 +85,7 @@ A domain switch overrides the global one for that domain.
     "bypass_sets": ["office"],
     "api_paths_action": "pass",
     "trusted_window_secs": 300,
+    "trusted_min_age_secs": 600,
     "new_client_policy": "challenge",
     "unsolved_challenges": 40,
     "unsolved_window_secs": 60,
@@ -111,6 +112,7 @@ A domain switch overrides the global one for that domain.
 | `api_paths_action` | `pass` | What `bypass_paths` get: `pass` (rate limits only) or `drop` |
 | `bypass_sets` | `[]` | IP, ASN or country sets that are never challenged |
 | `trusted_window_secs` | `300` | Clients seen without a violation this long before the mode turned on are not challenged; `0` off |
+| `trusted_min_age_secs` | `600` | Such a client must also have been seen clean, with no gap longer than `trusted_window_secs`, since at least this long before the mode turned on. An automatic activation follows the attack it reacts to, so clients first seen shortly before it are challenged |
 | `new_client_policy` | `challenge` | `challenge` or `drop` for clients without a clearance |
 | `unsolved_challenges` | `40` | Ban a client served this many challenges in the window without solving one; `0` off |
 | `unsolved_window_secs` | `60` | |

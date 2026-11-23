@@ -173,7 +173,7 @@ extern int bpf_sk_assign_tcp_reqsk(struct __sk_buff *skb, struct sock *sk,
 
 struct {
 	__uint(type, BPF_MAP_TYPE_LRU_HASH);
-	__uint(max_entries, BAN_MAX_ENTRIES);
+	__uint(max_entries, OPERATOR_BAN_MAX_ENTRIES);
 	__type(key, __u32);
 	__type(value, struct ban_entry);
 	__uint(pinning, LIBBPF_PIN_BY_NAME);
@@ -181,11 +181,31 @@ struct {
 
 struct {
 	__uint(type, BPF_MAP_TYPE_LRU_HASH);
-	__uint(max_entries, BAN_MAX_ENTRIES);
+	__uint(max_entries, OPERATOR_BAN_MAX_ENTRIES);
 	__type(key, struct in6_addr);
 	__type(value, struct ban_entry);
 	__uint(pinning, LIBBPF_PIN_BY_NAME);
 } xdp_banlist_v6 SEC(".maps");
+
+/*
+ * Filled by the filter itself, at a rate a spoofed flood controls, so they are kept apart from the
+ * bans an operator or an L7 rule wrote: a full table then evicts only other auto-bans.
+ */
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, BAN_MAX_ENTRIES);
+	__type(key, __u32);
+	__type(value, struct ban_entry);
+	__uint(pinning, LIBBPF_PIN_BY_NAME);
+} xdp_autoban_v4 SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, BAN_MAX_ENTRIES);
+	__type(key, struct in6_addr);
+	__type(value, struct ban_entry);
+	__uint(pinning, LIBBPF_PIN_BY_NAME);
+} xdp_autoban_v6 SEC(".maps");
 
 #define CIDR_TRIE(key_type, entries)                    \
 	__uint(type, BPF_MAP_TYPE_LPM_TRIE);            \
@@ -345,6 +365,8 @@ BUCKET_MAP(xdp_bucket_quic, QUIC_BUCKET_MAX_ENTRIES);
 BUCKET_MAP(xdp_bucket_quic_vn, QUIC_VN_BUCKET_MAX_ENTRIES);
 /* Keyed by exact address and inserted only for validated sources. */
 BUCKET_MAP(xdp_bucket_validated, SYN_VALIDATED_MAX_ENTRIES);
+/* A source's share of the SYN-ACK budget, touched only while the budget runs short. */
+BUCKET_MAP(xdp_bucket_synproxy, BUCKET_MAX_ENTRIES);
 
 /* Inserted only for tags this server issued, which a flood cannot forge. */
 struct {
@@ -388,14 +410,39 @@ struct {
 	__uint(pinning, LIBBPF_PIN_BY_NAME);
 } xdp_synproxy_stats SEC(".maps");
 
-/* Inserted only by a completed handshake, so a flood cannot churn it. */
+/*
+ * Inserted only by a completed handshake. IPv6 sources, of which one /64 holds many, have their
+ * own table and a count per /64, so that they cannot evict IPv4 validations or each other's.
+ */
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, SYN_VALIDATED_V6_MAX_ENTRIES);
+	__type(key, struct bucket_key);
+	__type(value, __u64);
+	__uint(pinning, LIBBPF_PIN_BY_NAME);
+} xdp_syn_validated SEC(".maps");
+
 struct {
 	__uint(type, BPF_MAP_TYPE_LRU_HASH);
 	__uint(max_entries, SYN_VALIDATED_MAX_ENTRIES);
 	__type(key, struct bucket_key);
 	__type(value, __u64);
 	__uint(pinning, LIBBPF_PIN_BY_NAME);
-} xdp_syn_validated SEC(".maps");
+} xdp_syn_validated_v4 SEC(".maps");
+
+struct validated_net {
+	__u64 count;
+	__u64 until_ns;
+};
+
+/* Keyed by the masked address, whose last byte holds the prefix length so that both sizes fit. */
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, SYN_VALIDATED_NET_MAX_ENTRIES);
+	__type(key, struct bucket_key);
+	__type(value, struct validated_net);
+	__uint(pinning, LIBBPF_PIN_BY_NAME);
+} xdp_syn_validated_nets SEC(".maps");
 
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
@@ -481,12 +528,16 @@ static __always_inline int cidr_verdict(const struct cidr_rule *rule)
 	return XDP_DROP;
 }
 
-static __always_inline int hint_leased(__u64 now)
+static __always_inline int hint_leased(__u64 now, int v6)
 {
 	__u32 zero = 0;
 	struct cidr_hint_state *state = bpf_map_lookup_elem(&xdp_cidr_hint_state, &zero);
+	__u64 until;
 
-	return state && state->valid_until_ns && now < state->valid_until_ns;
+	if (!state)
+		return 0;
+	until = v6 ? state->v6_valid_until_ns : state->valid_until_ns;
+	return until && now < until;
 }
 
 /* The trie is the dearest lookup here, and most sources sit in a /24 that no rule touches. */
@@ -495,7 +546,7 @@ static __always_inline int cidr_v4_unlisted(__be32 saddr, __u64 now)
 	__u32 host = bpf_ntohl(saddr), word = host >> 14;
 	__u64 *bits;
 
-	if (!hint_leased(now))
+	if (!hint_leased(now, 0))
 		return 0;
 	bits = bpf_map_lookup_elem(&xdp_cidr_v4_hint, &word);
 	return bits && !((*bits >> ((host >> 8) & 63)) & 1);
@@ -507,7 +558,7 @@ static __always_inline int cidr_v6_unlisted(const __u8 *addr, __u64 now)
 	__u32 index = (top >> 5) & 0xffffff, word = index >> 6;
 	__u64 *bits;
 
-	if ((top >> 29) != 1 || !hint_leased(now))
+	if ((top >> 29) != 1 || !hint_leased(now, 1))
 		return 0;
 	bits = bpf_map_lookup_elem(&xdp_cidr_v6_hint, &word);
 	return bits && !((*bits >> (index & 63)) & 1);
@@ -708,9 +759,13 @@ static __always_inline int source_banned(const struct parsed *p, const struct xd
 	if (p->trusted)
 		return 0;
 	if (is_v4)
-		return banned(bpf_map_lookup_elem(&xdp_banlist_v4, &p->source.addr[12]), now);
+		return banned(bpf_map_lookup_elem(&xdp_banlist_v4, &p->source.addr[12]), now) ||
+		       banned(bpf_map_lookup_elem(&xdp_autoban_v4, &p->source.addr[12]), now);
 	if (!(limits->v6_prefix_bans_only && prefix && prefix < 128) &&
 	    banned(bpf_map_lookup_elem(&xdp_banlist_v6, p->source.addr), now))
+		return 1;
+	if ((!prefix || prefix >= 128) &&
+	    banned(bpf_map_lookup_elem(&xdp_autoban_v6, p->source.addr), now))
 		return 1;
 	return prefix_banned(p->source.addr, limits, now);
 }
@@ -727,9 +782,10 @@ static __always_inline int prefix_banned(const __u8 *source, const struct xdp_li
 	__builtin_memcpy(network, source, sizeof(network));
 	mask_address(network, prefix);
 	ban = bpf_map_lookup_elem(&xdp_banlist_v6, network);
-	if (!ban || !(ban->flags & BAN_FLAG_PREFIX) || ban->prefixlen != prefix)
-		return 0;
-	return banned(ban, now);
+	if (ban && (ban->flags & BAN_FLAG_PREFIX) && ban->prefixlen == prefix && banned(ban, now))
+		return 1;
+	ban = bpf_map_lookup_elem(&xdp_autoban_v6, network);
+	return ban && (ban->flags & BAN_FLAG_PREFIX) && ban->prefixlen == prefix && banned(ban, now);
 }
 
 /*
@@ -1239,10 +1295,19 @@ static __always_inline int cookie_valid(const struct syn_flow *flow, __u32 cooki
 }
 
 /* Keyed by exact address: a validation must not cover a /64 that anyone in it can spoof from. */
+static __always_inline int is_mapped_v4(const struct bucket_key *key)
+{
+	return key->addr[10] == 0xff && key->addr[11] == 0xff;
+}
+
 static __always_inline int source_validated(const struct bucket_key *source, __u64 now)
 {
-	__u64 *expires = bpf_map_lookup_elem(&xdp_syn_validated, source);
+	__u64 *expires;
 
+	if (is_mapped_v4(source))
+		expires = bpf_map_lookup_elem(&xdp_syn_validated_v4, source);
+	else
+		expires = bpf_map_lookup_elem(&xdp_syn_validated, source);
 	return expires && *expires > now;
 }
 
@@ -1293,6 +1358,26 @@ static __always_inline int budget_take(const struct xdp_synproxy_config *config,
 	if (*(volatile __s64 *)&budget->tokens < MILLI_TOKENS)
 		return 0;
 	return __sync_fetch_and_add(&budget->tokens, -MILLI_TOKENS) >= MILLI_TOKENS;
+}
+
+/*
+ * Below half its burst the budget is contended: only then is a source's share of it metered. An
+ * empty budget is left to budget_take, which drops the SYN (or refills) without touching the
+ * per-source LRU, so a spoofed flood inserts at most at the budget's rate, not at its own.
+ */
+static __always_inline int budget_short(const struct xdp_synproxy_config *config)
+{
+	__u32 zero = 0;
+	struct synack_budget *budget;
+	__s64 tokens;
+
+	if (!config->synack_max_pps)
+		return 0;
+	budget = bpf_map_lookup_elem(&xdp_synack_budget, &zero);
+	if (!budget)
+		return 0;
+	tokens = *(volatile __s64 *)&budget->tokens;
+	return tokens >= MILLI_TOKENS && tokens < (__s64)(config->synack_burst * MILLI_TOKENS / 2);
 }
 
 static __always_inline __u32 csum_words(const void *buffer, __u32 bytes)
@@ -1649,6 +1734,23 @@ __noinline int synproxy_syn(struct xdp_md *ctx, __u32 l3_offset, __u32 l4_offset
 		}
 		synproxy_count(SYNPROXY_STAT_VALIDATED_CAPPED);
 	}
+	/*
+	 * A real source that floods would otherwise keep the one budget empty without ever being
+	 * metered. Spoofed SYNs churn only this map, so the buckets of real clients stay as they were.
+	 */
+	if (budget_short(config)) {
+		struct xdp_limits *limits = bpf_map_lookup_elem(&xdp_limits, &zero);
+
+		if (limits && limits->syn_pps) {
+			mask_source(&source, limits, is_v4);
+			if (over_packet_limit(&xdp_bucket_synproxy, &source, limits->syn_pps,
+					      limits->syn_burst, now)) {
+				synproxy_count(SYNPROXY_STAT_BUDGET_DROP);
+				count(PRESET_SYNPROXY);
+				return XDP_DROP;
+			}
+		}
+	}
 	return synproxy_answer(ctx, &p, is_v4, config, now);
 }
 
@@ -1686,9 +1788,22 @@ struct {
 } xdp_guard_scratch SEC(".maps");
 
 /*
+ * A live auto-ban keeps its length; an expired one is a leftover, overwritten with BPF_ANY so that
+ * the LRU evicting it in the meantime cannot make the write fail after the strikes are spent.
+ */
+static __always_inline void put_auto_ban(void *map, const void *key, const struct ban_entry *ban,
+					 __u64 now)
+{
+	struct ban_entry *old = bpf_map_lookup_elem(map, key);
+
+	if (old && (!old->expires_at_ns || now < old->expires_at_ns))
+		return;
+	bpf_map_update_elem(map, key, ban, old ? BPF_ANY : BPF_NOEXIST);
+}
+
+/*
  * The strike bucket holds ban_after drops and refills over ban_window_secs, so drops the limit sheds
  * now and then never ban, and a source that floods past it is banned within ban_after packets.
- * BPF_NOEXIST keeps a ban written by L7 or by hand, and its length, as they were.
  */
 static __always_inline void escalate(const struct xdp_source_guard *guard,
 				     const struct xdp_limits *limits, const struct bucket_key *group,
@@ -1713,8 +1828,7 @@ static __always_inline void escalate(const struct xdp_source_guard *guard,
 	scratch->ban.flags = BAN_FLAG_AUTO;
 	scratch->ban.cause = (__u8)slot;
 	if (is_v4) {
-		bpf_map_update_elem(&xdp_banlist_v4, &scratch->source.addr[12], &scratch->ban,
-				    BPF_NOEXIST);
+		put_auto_ban(&xdp_autoban_v4, &scratch->source.addr[12], &scratch->ban, now);
 	} else {
 		__u64 prefix = limits->v6_ban_prefix;
 
@@ -1723,8 +1837,7 @@ static __always_inline void escalate(const struct xdp_source_guard *guard,
 			scratch->ban.flags |= BAN_FLAG_PREFIX;
 			scratch->ban.prefixlen = (__u8)prefix;
 		}
-		bpf_map_update_elem(&xdp_banlist_v6, scratch->source.addr, &scratch->ban,
-				    BPF_NOEXIST);
+		put_auto_ban(&xdp_autoban_v6, scratch->source.addr, &scratch->ban, now);
 	}
 	bpf_map_delete_elem(&xdp_strikes, group);
 }
@@ -1916,7 +2029,8 @@ static __always_inline int filter_transport(struct xdp_md *ctx, struct parsed *p
 	}
 
 	if (slot != NOT_DROPPED) {
-		if (scratch)
+		/* Echo requests and fragments need no handshake, so their source proves nothing. */
+		if (scratch && slot != PRESET_ICMP && slot != PRESET_FRAGMENT)
 			escalate(guard, limits, &p->source, scratch, is_v4, slot, now);
 		goto drop;
 	}
@@ -2207,6 +2321,70 @@ static __always_inline int tc_parse_tcp(struct __sk_buff *skb, struct tc_tcp *ou
 	return (void *)(out->th + 1) <= data_end && out->th->doff >= 5;
 }
 
+static __always_inline void validated_net_key(const struct bucket_key *source,
+					      struct bucket_key *key, __u8 prefix)
+{
+	*key = *source;
+	mask_address(key->addr, prefix);
+	key->addr[15] = prefix;
+}
+
+/*
+ * Takes one of the `cap` slots of a network, or refuses. The add claims the slot, so CPUs racing
+ * for the last one cannot both win. A window runs until the last validation it counted expires, so
+ * at most `cap` are ever live; an expired one is restarted by whichever CPU wins its until_ns.
+ */
+static __always_inline int claim_validation(const struct bucket_key *key, __u64 cap, __u64 until,
+					    __u64 now)
+{
+	struct validated_net fresh = { .count = 1, .until_ns = until };
+	struct validated_net *net = bpf_map_lookup_elem(&xdp_syn_validated_nets, key);
+	__u64 seen_until, seen_count;
+
+	if (!net)
+		return !bpf_map_update_elem(&xdp_syn_validated_nets, key, &fresh, BPF_NOEXIST);
+	seen_until = *(volatile __u64 *)&net->until_ns;
+	if (seen_until <= now) {
+		seen_count = *(volatile __u64 *)&net->count;
+		if (__sync_val_compare_and_swap(&net->until_ns, seen_until, until) != seen_until)
+			return 0;
+		__sync_fetch_and_add(&net->count, 1 - seen_count);
+		return 1;
+	}
+	if (__sync_fetch_and_add(&net->count, 1) >= cap) {
+		__sync_fetch_and_add(&net->count, -1);
+		return 0;
+	}
+	if (until > seen_until)
+		*(volatile __u64 *)&net->until_ns = until;
+	return 1;
+}
+
+static __always_inline void release_validation(const struct bucket_key *key)
+{
+	struct validated_net *net = bpf_map_lookup_elem(&xdp_syn_validated_nets, key);
+
+	if (net)
+		__sync_fetch_and_add(&net->count, -1);
+}
+
+/* A refusal costs the client nothing it had: its handshake is complete, only not remembered. */
+static __always_inline int net_may_validate(const struct bucket_key *source, __u64 until,
+					    __u64 now)
+{
+	struct bucket_key net_key, site_key;
+
+	validated_net_key(source, &net_key, 64);
+	validated_net_key(source, &site_key, 48);
+	if (!claim_validation(&net_key, SYN_VALIDATED_PER_NET, until, now))
+		return 0;
+	if (!claim_validation(&site_key, SYN_VALIDATED_PER_SITE, until, now)) {
+		release_validation(&net_key);
+		return 0;
+	}
+	return 1;
+}
+
 static __always_inline void mark_validated(const void *l3, int is_v4, const void *data_end,
 					   const struct xdp_synproxy_config *config, __u64 now)
 {
@@ -2214,6 +2392,12 @@ static __always_inline void mark_validated(const void *l3, int is_v4, const void
 	__u64 expires = now + config->validated_ttl_secs * NSEC_PER_SEC;
 
 	if (address_key(&key, l3, is_v4, 1, data_end))
+		return;
+	if (is_v4) {
+		bpf_map_update_elem(&xdp_syn_validated_v4, &key, &expires, BPF_ANY);
+		return;
+	}
+	if (!net_may_validate(&key, expires, now))
 		return;
 	bpf_map_update_elem(&xdp_syn_validated, &key, &expires, BPF_ANY);
 }

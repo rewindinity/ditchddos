@@ -1501,6 +1501,22 @@ async fn production_startup_refuses_an_invalid_regex() {
 }
 
 #[tokio::test]
+async fn one_domains_missing_certificate_does_not_stop_the_node() {
+    let backend = Backend::spawn().await;
+    let (tmp, layout) = prepare_layout();
+    let mut domain = domain(&backend);
+    domain.tls = ditchddos_l7::config::TlsCertConfig::Custom {
+        cert_path: "missing.pem".into(),
+        key_path: "missing.key".into(),
+        sync_to_workers: false,
+    };
+    save_runtime_config(&layout, domain);
+    let runtime = bootstrap(&tmp).await;
+
+    assert!(L7Server::from_runtime(&runtime).is_ok());
+}
+
+#[tokio::test]
 async fn production_startup_refuses_an_invalid_whitelist_entry() {
     let backend = Backend::spawn().await;
     let (tmp, layout) = prepare_layout();

@@ -1594,6 +1594,103 @@ async fn a_request_a_closing_keepalive_connection_dropped_is_replayed_only_when_
     }
 }
 
+/// Answers every WebSocket upgrade and echoes each frame back.
+async fn spawn_ws_echo_backend() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let svc = service_fn(|mut req: Request<Incoming>| async move {
+                    let key = req
+                        .headers()
+                        .get("sec-websocket-key")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    let on_upgrade = hyper::upgrade::on(&mut req);
+                    tokio::spawn(async move {
+                        let Ok(upgraded) = on_upgrade.await else {
+                            return;
+                        };
+                        let mut io = TokioIo::new(upgraded);
+                        while let Ok(Some((opcode, payload))) = read_ws_frame(&mut io).await {
+                            if write_unmasked_ws_frame(&mut io, opcode, &payload)
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    });
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(StatusCode::SWITCHING_PROTOCOLS)
+                            .header(CONNECTION, "Upgrade")
+                            .header(UPGRADE, "websocket")
+                            .header("Sec-WebSocket-Accept", compute_ws_accept(&key))
+                            .body(Empty::<Bytes>::new())
+                            .expect("101"),
+                    )
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .with_upgrades()
+                    .await;
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn an_open_websocket_tunnel_closes_once_its_domain_is_removed() {
+    let backend = spawn_ws_echo_backend().await;
+    let domain = make_proxy_domain(
+        "ws.example.com",
+        format!("http://{backend}"),
+        DomainLimits::default(),
+    );
+    let tmp = TempDir::new().expect("tempdir");
+    let layout = DirectoryLayout::new(tmp.path());
+    layout.ensure_directories().expect("dirs");
+    let engine = ConfigEngine::load_or_init_local(layout.config_file()).expect("cfg");
+    let mut cfg = DitchConfig::default();
+    cfg.domains.push(domain);
+    engine.save_local(cfg.clone()).expect("save");
+    let server = L7Server::builder(engine.clone())
+        .reverse_proxy(ReverseProxy::builder().build())
+        .http_bind("127.0.0.1:0".parse().expect("addr"))
+        .https_bind("127.0.0.1:0".parse().expect("addr"))
+        .bind_and_spawn()
+        .await
+        .expect("bind L7Server");
+
+    let mut ws = connect_plain_ws(server.http_addr(), "ws.example.com", "/socket").await;
+    write_masked_ws_frame(&mut ws, 0x1, b"before")
+        .await
+        .expect("write");
+    let echoed = read_ws_frame(&mut ws).await.expect("read").expect("frame");
+    assert_eq!(echoed.1, b"before");
+
+    cfg.domains.clear();
+    engine.save_local(cfg).expect("remove the domain");
+    let closed = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let _ = write_masked_ws_frame(&mut ws, 0x1, b"after").await;
+            match read_ws_frame(&mut ws).await {
+                Ok(Some(_)) => tokio::time::sleep(Duration::from_millis(500)).await,
+                _ => return,
+            }
+        }
+    })
+    .await;
+    assert!(
+        closed.is_ok(),
+        "the tunnel stayed open after its domain was removed"
+    );
+}
+
 async fn start_proxy(domain: DomainConfig) -> (L7Server, TempDir) {
     let tmp = TempDir::new().expect("tempdir");
     let layout = DirectoryLayout::new(tmp.path());

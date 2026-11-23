@@ -49,6 +49,19 @@ pub fn validate_config(config: &DitchConfig) -> Result<(), String> {
             .resolve(&config.scan_protection)
             .validate(&format!("{}: scan_protection", domain.domain))?;
         crate::config::validate_cache(&domain.optimization, &domain.domain)?;
+        if let crate::config::ErrorPageConfig::CustomHtml { templates } = &domain.error_pages {
+            for (status, path) in templates {
+                if !path
+                    .to_str()
+                    .is_some_and(crate::error_pages::template_name_is_safe)
+                {
+                    return Err(format!(
+                        "{}: error_pages.templates.{status} must name a page under templates/errors, such as `403.html`",
+                        domain.domain
+                    ));
+                }
+            }
+        }
         if let crate::config::DomainMode::Proxy(proxy) = &domain.mode {
             crate::proxy::check_passed_headers(&proxy.pass_client_headers)
                 .map_err(|err| format!("{}: mode.pass_client_headers: {err}", domain.domain))?;

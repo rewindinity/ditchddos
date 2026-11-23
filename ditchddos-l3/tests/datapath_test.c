@@ -34,7 +34,9 @@
 
 static int program, ban4, ban6, cidr4, cidr6, config, stats, amp_ports;
 static int tc_ingress, tc_egress, synproxy_map, synproxy_keys, synproxy_ports, synproxy_stats;
-static int syn_validated, synack_budget, quic_map, quic_keys;
+static int syn_validated, syn_validated_v6, synack_budget, quic_map, quic_keys;
+static int auto4, auto6, bucket_synproxy;
+#define AUTOBAN_TEST_ENTRIES 256
 static int hint_state, bucket_syn, bucket_bytes, bucket_quic_cid, guard_map, strikes;
 static int cidr4_alt, cidr6_alt, cidr4_active, cidr6_active;
 static __u64 *hint_words, *hint_words6;
@@ -760,9 +762,9 @@ static void test_a_source_that_keeps_flooding_is_banned(void)
 	CHECK(udp_v4(src, CLIENT_PORT, SERVICE_PORT, "x", 1) == XDP_PASS_RESULT);
 	for (int i = 0; i < 5; i++)
 		CHECK(udp_v4(src, CLIENT_PORT, SERVICE_PORT, "x", 1) == XDP_DROP_RESULT);
-	CHECK(bpf_map_lookup_elem(ban4, &src, &ban) != 0);
+	CHECK(bpf_map_lookup_elem(auto4, &src, &ban) != 0);
 	CHECK(udp_v4(src, CLIENT_PORT, SERVICE_PORT, "x", 1) == XDP_DROP_RESULT);
-	CHECK(bpf_map_lookup_elem(ban4, &src, &ban) == 0);
+	CHECK(bpf_map_lookup_elem(auto4, &src, &ban) == 0);
 	CHECK(ban.preset_id == PRESET_DITCHDDOS);
 	CHECK(ban.flags == BAN_FLAG_AUTO);
 	CHECK(ban.cause == PRESET_BYTE_RATE);
@@ -772,18 +774,18 @@ static void test_a_source_that_keeps_flooding_is_banned(void)
 	banned_drops = stat_total(PRESET_DITCHDDOS);
 	CHECK(udp_v4(src, CLIENT_PORT, SERVICE_PORT, "x", 1) == XDP_DROP_RESULT);
 	CHECK(stat_total(PRESET_DITCHDDOS) == banned_drops + 1);
-	bpf_map_delete_elem(ban4, &src);
+	bpf_map_delete_elem(auto4, &src);
 
 	/* A few drops, then a refilled budget: the strikes never run out. */
 	CHECK(udp_v4(shedding, CLIENT_PORT, SERVICE_PORT, "x", 1) == XDP_PASS_RESULT);
 	for (int i = 0; i < 3; i++)
 		CHECK(udp_v4(shedding, CLIENT_PORT, SERVICE_PORT, "x", 1) == XDP_DROP_RESULT);
-	CHECK(bpf_map_lookup_elem(ban4, &shedding, &ban) != 0);
+	CHECK(bpf_map_lookup_elem(auto4, &shedding, &ban) != 0);
 
 	set_preset(PRESET_DITCHDDOS, 0);
 	for (int i = 0; i < 10; i++)
 		CHECK(udp_v4(shedding, CLIENT_PORT, SERVICE_PORT, "x", 1) == XDP_DROP_RESULT);
-	CHECK(bpf_map_lookup_elem(ban4, &shedding, &ban) != 0);
+	CHECK(bpf_map_lookup_elem(auto4, &shedding, &ban) != 0);
 	set_preset(PRESET_DITCHDDOS, 1);
 	bpf_map_delete_elem(strikes, &(struct bucket_key){ .addr = { [10] = 0xff, [11] = 0xff,
 		[12] = 192, [13] = 0, [14] = 2, [15] = 63 } });
@@ -805,7 +807,7 @@ static void test_an_auto_ban_keeps_an_existing_ban_and_spares_trusted_sources(vo
 	put_cidr4("198.18.71.7", 32, CIDR_ACTION_TRUST, PRESET_NONE);
 	for (int i = 0; i < 20; i++)
 		udp_v4(trusted, CLIENT_PORT, SERVICE_PORT, "x", 1);
-	CHECK(bpf_map_lookup_elem(ban4, &trusted, &ban) != 0);
+	CHECK(bpf_map_lookup_elem(auto4, &trusted, &ban) != 0);
 	del_cidr4("198.18.71.7", 32);
 
 	put_ban4(manual, 0, PRESET_MANUAL);
@@ -815,8 +817,61 @@ static void test_an_auto_ban_keeps_an_existing_ban_and_spares_trusted_sources(vo
 	set_preset(PRESET_MANUAL, 1);
 	CHECK(bpf_map_lookup_elem(ban4, &manual, &ban) == 0);
 	CHECK(ban.preset_id == PRESET_MANUAL && ban.expires_at_ns == 0 && ban.flags == 0);
+	CHECK(bpf_map_lookup_elem(auto4, &manual, &ban) != 0);
 	bpf_map_delete_elem(ban4, &manual);
 	reset_guard();
+}
+
+static int icmp_v4(__u32 source, __u8 type, __u8 code, __u16 mtu);
+
+static void test_an_auto_ban_replaces_an_expired_ban(void)
+{
+	__u32 src = v4("192.0.2.65");
+	struct ban_entry ban;
+
+	guard.pps = 1;
+	guard.pps_burst = 1;
+	guard.ban_after = 1;
+	guard.ban_window_secs = 10;
+	guard.ban_secs = 60;
+	push_guard();
+
+	{
+		struct ban_entry expired = { .expires_at_ns = 1, .preset_id = PRESET_DITCHDDOS,
+					     .flags = BAN_FLAG_AUTO };
+
+		if (bpf_map_update_elem(auto4, &src, &expired, BPF_ANY))
+			abort();
+	}
+	for (int i = 0; i < 20; i++)
+		udp_v4(src, CLIENT_PORT, SERVICE_PORT, "x", 1);
+	CHECK(bpf_map_lookup_elem(auto4, &src, &ban) == 0);
+	CHECK(ban.preset_id == PRESET_DITCHDDOS && ban.flags == BAN_FLAG_AUTO);
+	CHECK(ban.expires_at_ns > monotonic_ns());
+	bpf_map_delete_elem(auto4, &src);
+	reset_guard();
+}
+
+static void test_echo_and_fragment_floods_are_metered_but_never_banned(void)
+{
+	__u32 src = v4("192.0.2.66");
+	struct ban_entry ban;
+
+	limits.icmp_pps = 1;
+	limits.icmp_burst = 1;
+	push_limits();
+	guard.ban_after = 1;
+	guard.ban_window_secs = 10;
+	guard.ban_secs = 60;
+	push_guard();
+
+	CHECK(icmp_v4(src, 8, 0, 0) == XDP_PASS_RESULT);
+	for (int i = 0; i < 20; i++)
+		CHECK(icmp_v4(src, 8, 0, 0) == XDP_DROP_RESULT);
+	CHECK(bpf_map_lookup_elem(auto4, &src, &ban) != 0);
+	CHECK(tcp_v4(src, 443, TCP_ACK, NULL, 0) == XDP_PASS_RESULT);
+	reset_guard();
+	reset_limits();
 }
 
 static void test_an_ipv6_flood_is_banned_by_its_client_prefix(void)
@@ -837,12 +892,45 @@ static void test_an_ipv6_flood_is_banned_by_its_client_prefix(void)
 
 	for (int i = 0; i < 5; i++)
 		send_v6(src, IPPROTO_UDP, l4, size);
-	CHECK(bpf_map_lookup_elem(ban6, &network, &ban) == 0);
+	CHECK(bpf_map_lookup_elem(auto6, &network, &ban) == 0);
 	CHECK(ban.flags == (BAN_FLAG_AUTO | BAN_FLAG_PREFIX) && ban.prefixlen == 64);
 	CHECK(send_v6(v6("2001:db8:9:1::b"), IPPROTO_UDP, l4, size) == XDP_DROP_RESULT);
-	bpf_map_delete_elem(ban6, &network);
+	bpf_map_delete_elem(auto6, &network);
 	reset_guard();
 	reset_limits();
+}
+
+/* The auto-ban maps are loaded with AUTOBAN_TEST_ENTRIES, so a flood fills them here. */
+static void test_a_full_auto_ban_table_never_evicts_an_operator_ban(void)
+{
+	__u32 manual = v4("192.0.2.67"), rule = v4("192.0.2.68");
+	struct ban_entry ban, l7 = { .preset_id = PRESET_RATELIMIT, .flags = BAN_FLAG_L7 };
+
+	guard.pps = 1;
+	guard.pps_burst = 1;
+	guard.ban_after = 1;
+	guard.ban_window_secs = 10;
+	guard.ban_secs = 60;
+	push_guard();
+	put_ban4(manual, 0, PRESET_MANUAL);
+	if (bpf_map_update_elem(ban4, &rule, &l7, BPF_ANY))
+		abort();
+
+	for (__u32 i = 0; i < 4 * AUTOBAN_TEST_ENTRIES; i++) {
+		__u32 spoofed = htonl(0x0b000000 | i);
+
+		for (int j = 0; j < 4; j++)
+			udp_v4(spoofed, CLIENT_PORT, SERVICE_PORT, "x", 1);
+	}
+	CHECK(bpf_map_lookup_elem(auto4, &(__u32){ htonl(0x0b000000 + 4 * AUTOBAN_TEST_ENTRIES - 1) },
+				  &ban) == 0);
+	CHECK(bpf_map_lookup_elem(ban4, &manual, &ban) == 0 && ban.preset_id == PRESET_MANUAL);
+	CHECK(bpf_map_lookup_elem(ban4, &rule, &ban) == 0 && ban.flags == BAN_FLAG_L7);
+	CHECK(udp_v4(manual, CLIENT_PORT, SERVICE_PORT, "x", 1) == XDP_DROP_RESULT);
+	CHECK(udp_v4(rule, CLIENT_PORT, SERVICE_PORT, "x", 1) == XDP_DROP_RESULT);
+	bpf_map_delete_elem(ban4, &manual);
+	bpf_map_delete_elem(ban4, &rule);
+	reset_guard();
 }
 
 static int icmp_v4(__u32 source, __u8 type, __u8 code, __u16 mtu)
@@ -1423,13 +1511,19 @@ static void test_a_switch_replaces_the_whole_set_at_once(void)
 	bpf_map_delete_elem(cidr6, &next6);
 }
 
-static void set_hint_lease(__u64 valid_until_ns)
+static void set_hint_leases(__u64 valid_until_ns, __u64 v6_valid_until_ns)
 {
-	struct cidr_hint_state state = { .valid_until_ns = valid_until_ns };
+	struct cidr_hint_state state = { .valid_until_ns = valid_until_ns,
+					 .v6_valid_until_ns = v6_valid_until_ns };
 	__u32 zero = 0;
 
 	if (bpf_map_update_elem(hint_state, &zero, &state, BPF_ANY))
 		abort();
+}
+
+static void set_hint_lease(__u64 valid_until_ns)
+{
+	set_hint_leases(valid_until_ns, valid_until_ns);
 }
 
 static void set_hint_bit(const char *addr, int listed)
@@ -1513,6 +1607,9 @@ static void test_the_v6_hint_covers_global_unicast_only(void)
 	set_hint_bit6("2001:db8:77::", 1);
 	CHECK(packet_v6(v6("2001:db8:77::9")) == XDP_DROP_RESULT);
 	set_hint_bit6("2001:db8:77::", 0);
+	/* An L7 that does not hold the v6 hint renews only the v4 lease. */
+	set_hint_leases(monotonic_ns() + 60 * 1000000000ULL, 0);
+	CHECK(packet_v6(v6("2001:db8:77::9")) == XDP_DROP_RESULT);
 	set_hint_lease(0);
 	CHECK(packet_v6(v6("2001:db8:77::9")) == XDP_DROP_RESULT);
 
@@ -2301,6 +2398,86 @@ static void test_the_budget_caps_replies_to_unproven_sources(void)
 	reset_synproxy();
 }
 
+static void test_one_source_cannot_hold_the_whole_syn_ack_budget(void)
+{
+	struct syn_spec flood = linux_syn(v4("198.51.100.7")), client = linux_syn(v4("198.51.100.8"));
+	struct frame in, out;
+	int answered = 0, flood_answered = 0;
+
+	reset_synproxy();
+	synproxy.synack_max_pps = 1000;
+	synproxy.synack_burst = 1000;
+	push_synproxy();
+	limits.syn_pps = 10;
+	limits.syn_burst = 10;
+	push_limits();
+
+	for (int i = 0; i < 1000; i++) {
+		flood.sport = (__u16)(30000 + i);
+		build_segment(&in, &flood);
+		flood_answered += run_out(&in, &out) == XDP_TX_RESULT;
+	}
+	CHECK(flood_answered < 600);
+	CHECK(has_bucket(bucket_synproxy, flood.source));
+	for (int i = 0; i < 100; i++) {
+		client.sport = (__u16)(31000 + i);
+		build_segment(&in, &client);
+		answered += run_out(&in, &out) == XDP_TX_RESULT;
+	}
+	CHECK(answered >= 10);
+	CHECK(!has_bucket(bucket_syn, flood.source));
+	reset_limits();
+	reset_synproxy();
+}
+
+static void test_an_empty_budget_drops_syns_without_metering_their_source(void)
+{
+	struct syn_spec spec = linux_syn(0);
+	struct frame in, out;
+
+	reset_synproxy();
+	synproxy.synack_max_pps = 1;
+	synproxy.synack_burst = 2;
+	push_synproxy();
+	limits.syn_pps = 10;
+	limits.syn_burst = 10;
+	push_limits();
+	for (int i = 0; i < 2; i++) {
+		spec.source = v4(i ? "198.51.100.21" : "198.51.100.20");
+		build_segment(&in, &spec);
+		CHECK(run_out(&in, &out) == XDP_TX_RESULT);
+	}
+	spec.source = v4("198.51.100.22");
+	build_segment(&in, &spec);
+	CHECK(run_out(&in, &out) == XDP_DROP_RESULT);
+	CHECK(!has_bucket(bucket_synproxy, spec.source));
+	reset_limits();
+	reset_synproxy();
+}
+
+static void test_ipv6_validations_have_a_table_of_their_own(void)
+{
+	struct syn_spec spec = linux_syn(0);
+	struct bucket_key key = { 0 };
+	__u64 expires = monotonic_ns() + 60 * 1000000000ULL;
+	struct frame in, out;
+
+	reset_synproxy();
+	spec.v6 = 1;
+	spec.source6 = v6("2001:db8:77::1");
+	memcpy(key.addr, &spec.source6, sizeof(key.addr));
+	build_segment(&in, &spec);
+	if (bpf_map_update_elem(syn_validated, &key, &expires, BPF_ANY))
+		abort();
+	CHECK(run_out(&in, &out) == XDP_TX_RESULT);
+	bpf_map_delete_elem(syn_validated, &key);
+	if (bpf_map_update_elem(syn_validated_v6, &key, &expires, BPF_ANY))
+		abort();
+	CHECK(run_out(&in, &out) == XDP_PASS_RESULT);
+	bpf_map_delete_elem(syn_validated_v6, &key);
+	reset_synproxy();
+}
+
 static int listener(int family)
 {
 	struct sockaddr_storage address = { 0 };
@@ -2764,6 +2941,13 @@ int main(int argc, char **argv)
 	}
 	LIBBPF_OPTS(bpf_object_open_opts, opts, .pin_root_path = TEST_PIN_DIR);
 	object = bpf_object__open_file(argv[1], &opts);
+	if (object && (bpf_map__set_max_entries(bpf_object__find_map_by_name(object, "xdp_autoban_v4"),
+						AUTOBAN_TEST_ENTRIES) ||
+		       bpf_map__set_max_entries(bpf_object__find_map_by_name(object, "xdp_autoban_v6"),
+						AUTOBAN_TEST_ENTRIES))) {
+		fprintf(stderr, "cannot size the auto-ban maps\n");
+		return 1;
+	}
 	if (!object || bpf_object__load(object)) {
 		fprintf(stderr, "cannot load %s\n", argv[1]);
 		return 1;
@@ -2788,7 +2972,11 @@ int main(int argc, char **argv)
 	synproxy_keys = map_fd(object, "xdp_synproxy_keys");
 	synproxy_ports = map_fd(object, "xdp_synproxy_ports");
 	synproxy_stats = map_fd(object, "xdp_synproxy_stats");
-	syn_validated = map_fd(object, "xdp_syn_validated");
+	syn_validated = map_fd(object, "xdp_syn_validated_v4");
+	syn_validated_v6 = map_fd(object, "xdp_syn_validated");
+	auto4 = map_fd(object, "xdp_autoban_v4");
+	auto6 = map_fd(object, "xdp_autoban_v6");
+	bucket_synproxy = map_fd(object, "xdp_bucket_synproxy");
 	synack_budget = map_fd(object, "xdp_synack_budget");
 	quic_map = map_fd(object, "xdp_quic_config");
 	quic_keys = map_fd(object, "xdp_quic_keys");
@@ -2856,7 +3044,10 @@ int main(int argc, char **argv)
 	test_the_packet_rate_meters_every_protocol();
 	test_a_source_that_keeps_flooding_is_banned();
 	test_an_auto_ban_keeps_an_existing_ban_and_spares_trusted_sources();
+	test_an_auto_ban_replaces_an_expired_ban();
+	test_echo_and_fragment_floods_are_metered_but_never_banned();
 	test_an_ipv6_flood_is_banned_by_its_client_prefix();
+	test_a_full_auto_ban_table_never_evicts_an_operator_ban();
 	test_echo_is_metered_and_routing_tricks_drop();
 	test_path_mtu_and_neighbour_discovery_survive_a_tight_budget();
 	test_path_mtu_messages_below_the_floor_drop();
@@ -2874,6 +3065,9 @@ int main(int argc, char **argv)
 	test_the_proxy_answers_trusted_sources();
 	test_a_syn_flood_is_answered_without_touching_a_bucket();
 	test_the_budget_caps_replies_to_unproven_sources();
+	test_one_source_cannot_hold_the_whole_syn_ack_budget();
+	test_an_empty_budget_drops_syns_without_metering_their_source();
+	test_ipv6_validations_have_a_table_of_their_own();
 	test_the_budget_keeps_its_rate_when_cpus_race();
 	test_syns_the_proxy_cannot_rebuild_drop_while_it_answers();
 	if (kernel_completes_cookies())

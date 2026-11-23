@@ -205,7 +205,6 @@ impl Edge {
         let tmp = TempDir::new().expect("tempdir");
         let layout = DirectoryLayout::new(tmp.path());
         layout.ensure_directories().expect("directories");
-        let engine = ConfigEngine::load_or_init_local(layout.config_file()).expect("config");
         let mut config = DitchConfig {
             node_id: "edge-1".to_string(),
             domains: vec![site(backend)],
@@ -216,7 +215,11 @@ impl Edge {
         config.notifications.attack_detection =
             serde_json::from_value(detection()).expect("detection");
         ditchddos_l7::config_check::validate_config(&config).expect("valid");
-        engine.save_local(config).expect("save");
+        // Loopback mocks; written before loading, since a default load would turn the
+        // process-wide outbound policy back off under another test.
+        config.allow_private_outbound = true;
+        ConfigEngine::write_file(layout.config_file(), &config).expect("write");
+        let engine = ConfigEngine::load_or_init_local(layout.config_file()).expect("config");
 
         let ip_sets = IpSetManager::load_from_layout(&layout).await.expect("sets");
         let server = L7Server::builder(engine.clone())
@@ -308,7 +311,6 @@ impl Edge {
 fn panel_engine(tmp: &TempDir, worker: Option<SocketAddr>) -> (ConfigEngine, DirectoryLayout) {
     let layout = DirectoryLayout::new(tmp.path());
     layout.ensure_directories().expect("directories");
-    let engine = ConfigEngine::load_or_init_local(layout.config_file()).expect("config");
     let mut config: DitchConfig = serde_json::from_value(json!({
         "node_id": "panel",
         "notifications": {
@@ -328,7 +330,11 @@ fn panel_engine(tmp: &TempDir, worker: Option<SocketAddr>) -> (ConfigEngine, Dir
         config.cluster.worker_nodes = vec![format!("http://{worker}")];
     }
     ditchddos_l7::config_check::validate_config(&config).expect("valid");
-    engine.save_local(config).expect("save");
+    // Loopback mocks; written before loading, since a default load would turn the
+    // process-wide outbound policy back off under another test.
+    config.allow_private_outbound = true;
+    ConfigEngine::write_file(layout.config_file(), &config).expect("write");
+    let engine = ConfigEngine::load_or_init_local(layout.config_file()).expect("config");
     (engine, layout)
 }
 

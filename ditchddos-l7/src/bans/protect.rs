@@ -62,6 +62,15 @@ impl ProtectedNetworks {
         for url in &config.cluster.worker_nodes {
             protected.add(url_host_ip(url).map(IpNetwork::from), "a cluster node");
         }
+        for network in cluster_peer_networks(config) {
+            protected.add(Some(network), "a network allowed to call the cluster API");
+        }
+        for ip in backend_addresses(config) {
+            protected.add(Some(IpNetwork::from(ip)), "a backend of a domain");
+        }
+        for ip in known_resolvers() {
+            protected.add(Some(IpNetwork::from(ip)), "a DNS resolver of this node");
+        }
         if let Some(operator) = operator {
             protected.add(
                 Some(IpNetwork::from(operator.to_canonical())),
@@ -105,6 +114,107 @@ pub fn admin_networks(config: &DitchConfig) -> Vec<IpNetwork> {
     networks.sort_unstable();
     networks.dedup();
     networks
+}
+
+/// What the in-kernel source guard must never ban, written as L3 trust: the administrator
+/// networks, and the trusted proxies, cluster peers, IP-literal backends and resolvers a manual ban
+/// needs `force` for. A forged source would otherwise get any of them banned. Trust keeps the
+/// buckets and stateless checks, so these sources are still rate-limited.
+#[must_use]
+pub fn guard_exempt_networks(config: &DitchConfig, resolvers: &[IpAddr]) -> Vec<IpNetwork> {
+    let mut networks = admin_networks(config);
+    networks.extend(cluster_peer_networks(config));
+    networks.extend(backend_addresses(config).map(IpNetwork::from));
+    networks.extend(
+        resolvers
+            .iter()
+            .map(|ip| IpNetwork::from(ip.to_canonical())),
+    );
+    networks.extend(
+        config
+            .listeners
+            .trusted_proxies
+            .iter()
+            .filter_map(|raw| parse_network(raw.trim())),
+    );
+    networks.extend(
+        config
+            .cluster
+            .worker_nodes
+            .iter()
+            .filter_map(|url| url_host_ip(url))
+            .map(|ip| IpNetwork::from(ip.to_canonical())),
+    );
+    networks.retain(|network| !is_too_broad(network));
+    networks.sort_unstable();
+    networks.dedup();
+    networks
+}
+
+/// `cluster.allowed_networks`: on a worker, where the panel calls from.
+fn cluster_peer_networks(config: &DitchConfig) -> impl Iterator<Item = IpNetwork> + '_ {
+    config
+        .cluster
+        .allowed_networks
+        .iter()
+        .filter_map(|raw| parse_cidr_entry(raw.trim()))
+        .filter(|network| !is_too_broad(network))
+}
+
+/// Backends written as IP literals; a host name is resolved per connection and not followed here.
+fn backend_addresses(config: &DitchConfig) -> impl Iterator<Item = IpAddr> + '_ {
+    config
+        .domains
+        .iter()
+        .filter_map(|domain| match &domain.mode {
+            crate::config::DomainMode::Proxy(proxy) => Some(proxy),
+            _ => None,
+        })
+        .flat_map(|proxy| proxy.members())
+        .filter_map(|(url, _, _)| url_host_ip(url))
+        .map(|ip| ip.to_canonical())
+        .filter(|ip| !ip.is_loopback() && !ip.is_unspecified())
+}
+
+static KNOWN_RESOLVERS: std::sync::Mutex<Vec<IpAddr>> = std::sync::Mutex::new(Vec::new());
+
+/// Reads the nameservers of `/etc/resolv.conf`, apart from local stubs, and remembers them for
+/// [`known_resolvers`]. Blocking.
+#[must_use]
+pub fn system_resolvers() -> Vec<IpAddr> {
+    let resolvers = std::fs::read_to_string("/etc/resolv.conf")
+        .map(|text| parse_resolv_conf(&text))
+        .unwrap_or_default();
+    *KNOWN_RESOLVERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = resolvers.clone();
+    resolvers
+}
+
+/// What [`system_resolvers`] last read, without touching the disk.
+#[must_use]
+pub fn known_resolvers() -> Vec<IpAddr> {
+    KNOWN_RESOLVERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+fn parse_resolv_conf(text: &str) -> Vec<IpAddr> {
+    let mut resolvers: Vec<IpAddr> = text
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("nameserver"))
+        .filter_map(|rest| {
+            // A link-local IPv6 resolver may carry a zone, which an address cannot hold.
+            let raw = rest.trim().split('%').next()?;
+            raw.parse::<IpAddr>().ok()
+        })
+        .map(|ip| ip.to_canonical())
+        .filter(|ip| !ip.is_loopback() && !ip.is_unspecified())
+        .collect();
+    resolvers.sort_unstable();
+    resolvers.dedup();
+    resolvers
 }
 
 fn parse_network(raw: &str) -> Option<IpNetwork> {
@@ -227,6 +337,63 @@ mod tests {
         assert!(conflict.contains("trusted administrator"), "{conflict:?}");
         assert!(protected.conflict(target("2001:db8:5:1::9")).is_some());
         assert_eq!(protected.conflict(target("203.0.113.0/24")), None);
+    }
+
+    #[test]
+    fn the_source_guard_spares_trusted_proxies_and_cluster_nodes() {
+        let mut config = DitchConfig::default();
+        config.xdp.trusted_networks = vec!["192.0.2.0/24".to_string()];
+        config.listeners.trusted_proxies = vec![
+            "203.0.113.0/24".to_string(),
+            "198.51.100.9".to_string(),
+            "cloudflare".to_string(),
+            "0.0.0.0/0".to_string(),
+        ];
+        config.cluster.worker_nodes = vec![
+            "https://10.0.0.2:9443".to_string(),
+            "https://edge:9443".to_string(),
+        ];
+        config.cluster.allowed_networks = vec!["10.9.0.1".to_string(), "::/0".to_string()];
+        config.domains = vec![
+            serde_json::from_value(serde_json::json!({
+                "domain": "example.com",
+                "mode": {
+                    "type": "proxy",
+                    "backend_url": "http://198.51.100.40:8080",
+                    "backends": [{ "url": "https://origin.example" }, { "url": "http://[2001:db8::40]" }]
+                }
+            }))
+            .expect("domain"),
+        ];
+        let resolvers = ["9.9.9.9".parse().expect("ip")];
+        let exempt: Vec<String> = guard_exempt_networks(&config, &resolvers)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            exempt,
+            [
+                "9.9.9.9/32",
+                "10.0.0.2/32",
+                "10.9.0.1/32",
+                "192.0.2.0/24",
+                "198.51.100.9/32",
+                "198.51.100.40/32",
+                "203.0.113.0/24",
+                "2001:db8::40/128"
+            ]
+        );
+    }
+
+    #[test]
+    fn resolvers_are_read_without_local_stubs_or_zones() {
+        let text = "# comment\nnameserver 127.0.0.53\nnameserver 1.1.1.1\n\
+                    nameserver fe80::1%eth0\nsearch example\nnameserver 1.1.1.1\n";
+        let resolvers: Vec<String> = parse_resolv_conf(text)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(resolvers, ["1.1.1.1", "fe80::1"]);
     }
 
     #[test]

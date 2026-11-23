@@ -87,6 +87,7 @@ impl MetricsServer {
             addr: requested,
             source,
         })?;
+        crate::net::register_admin_listener(addr);
 
         let scraper = Arc::new(Scraper {
             sources,

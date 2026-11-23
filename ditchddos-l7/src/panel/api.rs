@@ -89,6 +89,11 @@ fn host_of(req: &Request<Incoming>) -> Option<String> {
 struct PasswordChange {
     current: String,
     new: String,
+    /// Someone who had the old password may have registered a passkey, which signs in without it.
+    #[serde(default)]
+    end_passkeys: bool,
+    #[serde(default)]
+    end_tokens: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -326,6 +331,40 @@ pub(super) fn find_domain_index(config: &DitchConfig, name: &str) -> Result<usiz
         .ok_or_else(|| Refusal::not_found(format!("no domain named {name}")))
 }
 
+/// A loopback backend on the port of the panel, cluster API or metrics listener would let the
+/// domain's clients past the panel's allow list. Names are checked again where the pool dials.
+fn names_admin_listener(url: &str, config: &DitchConfig) -> bool {
+    let Ok(uri) = url.parse::<http::Uri>() else {
+        return false;
+    };
+    let Some(host) = uri.host() else {
+        return false;
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let local = host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.to_canonical().is_loopback() || ip.is_unspecified());
+    if !local {
+        return false;
+    }
+    let port = uri
+        .port_u16()
+        .unwrap_or(if uri.scheme_str() == Some("https") {
+            443
+        } else {
+            80
+        });
+    [
+        config.listeners.panel_bind.as_str(),
+        config.cluster.api_bind.as_str(),
+        config.metrics.bind.as_str(),
+    ]
+    .iter()
+    .filter_map(|bind| bind.parse::<std::net::SocketAddr>().ok())
+    .any(|bind| bind.port() == port)
+}
+
 fn check_domain(
     domain: &DomainConfig,
     config: &DitchConfig,
@@ -352,6 +391,15 @@ fn check_domain(
     match &domain.mode {
         DomainMode::Proxy(proxy) => {
             validate_upstream(proxy).map_err(Refusal::unprocessable)?;
+            if let Some(url) = proxy
+                .members()
+                .map(|(url, _, _)| url)
+                .find(|url| names_admin_listener(url, config))
+            {
+                return Err(Refusal::unprocessable(format!(
+                    "`{url}` is this node's panel, cluster API or metrics listener"
+                )));
+            }
         }
         DomainMode::Static { root_dir } => {
             if !root_dir.is_absolute() {
@@ -387,7 +435,9 @@ fn segment(raw: &str) -> String {
 }
 
 fn certificate_file_stem(domain: &str) -> String {
-    normalize_domain(domain).replace("*.", "wildcard.")
+    // `_` is never part of a valid DNS label, so no other domain can share this stem; ACME files
+    // use the same marker.
+    normalize_domain(domain).replace("*.", "_wildcard_.")
 }
 
 fn category_kind(category: IpSetCategory) -> FileKind {
@@ -468,6 +518,69 @@ pub(super) fn set_xdp(list: &mut Vec<String>, name: &str, enabled: bool) {
     if enabled {
         list.push(name.to_owned());
     }
+}
+
+/// ASN files are stored as `AS<n>.cidr`; `as64500.cidr` or `64500.cidr` names the same set.
+fn canonical_set_file<'a>(category: &str, file: &'a str) -> std::borrow::Cow<'a, str> {
+    match crate::ipset::asn_set_name(file).filter(|_| category == "asn") {
+        Some(set) if file.to_ascii_lowercase().ends_with(".cidr") => {
+            std::borrow::Cow::Owned(format!("{set}.cidr"))
+        }
+        _ => std::borrow::Cow::Borrowed(file),
+    }
+}
+
+/// A domain's address-checked uptime monitor makes every Uptime set pass XDP for the whole node,
+/// so switching that on takes the XDP area, not only the domain.
+fn may_trust_monitors(grant: Option<&TokenGrant>) -> bool {
+    grant.is_none_or(|grant| {
+        grant
+            .token
+            .allows(crate::config::ApiArea::Xdp, crate::config::ApiAccess::Write)
+    })
+}
+
+fn refuse_new_monitor_trust(
+    before: bool,
+    config: &DitchConfig,
+    may_trust: bool,
+) -> Result<(), Refusal> {
+    if before || may_trust || !crate::xdp::monitors_pass_by_address(config) {
+        return Ok(());
+    }
+    Err(Refusal::new(
+        StatusCode::FORBIDDEN,
+        "an uptime monitor checked by address lets the Uptime sets pass XDP on the whole node; \
+         that needs the xdp area with write access",
+    ))
+}
+
+/// A session, or a token with the certificates area: a domain's certificate files are read from
+/// the node's disk.
+fn may_set_certificate(grant: Option<&TokenGrant>) -> bool {
+    grant.is_none_or(|grant| {
+        grant.token.allows(
+            crate::config::ApiArea::Certificates,
+            crate::config::ApiAccess::Write,
+        )
+    })
+}
+
+/// A custom pair the panel sets must be files uploaded to `certs/custom/`, not any path on the
+/// node. A pair already stored as it is may stay.
+fn check_certificate_files(
+    tls: &crate::config::TlsCertConfig,
+    current: Option<&crate::config::TlsCertConfig>,
+) -> Result<(), Refusal> {
+    if current == Some(tls)
+        || !matches!(tls, crate::config::TlsCertConfig::Custom { .. })
+        || tls.custom_files().is_some()
+    {
+        return Ok(());
+    }
+    Err(Refusal::unprocessable(
+        "a custom certificate and key are file names in certs/custom/; upload them first",
+    ))
 }
 
 fn outside_token(grant: Option<&TokenGrant>, domain: &str) -> Result<(), Refusal> {
@@ -741,7 +854,9 @@ impl Panel {
             }
 
             (&Method::GET, ["settings"]) => reply(Ok(self.settings())),
-            (&Method::PUT, ["settings", "telemetry"]) => reply(self.update_telemetry(req).await),
+            (&Method::PUT, ["settings", "telemetry"]) => {
+                reply(self.update_telemetry(req, grant).await)
+            }
             (&Method::PUT, ["settings", "xdp"]) => reply(self.update_presets(req).await),
 
             (&Method::GET, ["upstreams"]) => reply(Ok::<_, Refusal>(self.upstreams().await)),
@@ -965,10 +1080,12 @@ impl Panel {
                 reply(self.upload_ip_set(category, file, req).await)
             }
             (&Method::DELETE, ["ipsets", category, file]) => {
-                reply(self.delete_ip_set(category, file).await)
+                let file = canonical_set_file(category, file);
+                reply(self.delete_ip_set(category, &file).await)
             }
             (&Method::PUT, ["ipsets", category, file, "xdp"]) => {
-                reply(self.set_ip_set_xdp(category, file, req).await)
+                let file = canonical_set_file(category, file);
+                reply(self.set_ip_set_xdp(category, &file, req).await)
             }
 
             (&Method::GET, ["templates", name @ ..]) => reply(self.read_template(name).await),
@@ -1183,10 +1300,21 @@ impl Panel {
     }
 
     pub(super) async fn verify(&self, password: String) -> Result<bool, Refusal> {
-        let Some(stored) = self.context.engine.load().panel.password_hash.clone() else {
+        let stored = self.context.engine.load().panel.password_hash.clone();
+        self.verify_against(&self.step_up_hashing, stored, password)
+            .await
+    }
+
+    async fn verify_against(
+        &self,
+        hashing: &tokio::sync::Semaphore,
+        stored: Option<String>,
+        password: String,
+    ) -> Result<bool, Refusal> {
+        let Some(stored) = stored else {
             return Ok(false);
         };
-        let Ok(_permit) = self.hashing.try_acquire() else {
+        let Ok(_permit) = hashing.try_acquire() else {
             return Err(Refusal::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 "too many sign-in attempts at once; try again shortly",
@@ -1213,12 +1341,20 @@ impl Panel {
             Ok(login) => login,
             Err(refusal) => return reply(Err::<(), _>(refusal)),
         };
+        // One snapshot for the check and the session, so a credential change while the hash runs
+        // leaves this sign-in bound to the credential it proved, which is then refused.
+        let proved = self.context.engine.snapshot();
+        let bound = credential(&proved.panel);
         // The password is checked whatever the username, so the time taken does not tell them apart.
-        let username_matches = same_text(
-            login.username.trim(),
-            &self.context.engine.load().panel.admin_username,
-        );
-        match self.verify(login.password).await {
+        let username_matches = same_text(login.username.trim(), &proved.panel.admin_username);
+        match self
+            .verify_against(
+                &self.hashing,
+                proved.panel.password_hash.clone(),
+                login.password,
+            )
+            .await
+        {
             Ok(true) if username_matches => {}
             Ok(_) => {
                 self.throttle.record_failure(client, now);
@@ -1270,8 +1406,15 @@ impl Panel {
                     Ok(passed) => passed,
                     Err(refusal) => return reply(Err::<(), _>(refusal)),
                 },
-                _ if totp => return needed("enter the code from your authenticator app"),
-                _ => return needed("confirm with your passkey"),
+                // The password alone proves nothing here; counted so that it cannot repeat freely.
+                _ => {
+                    self.throttle.record_failure(client, now);
+                    return needed(if totp {
+                        "enter the code from your authenticator app"
+                    } else {
+                        "confirm with your passkey"
+                    });
+                }
             };
             if !passed {
                 self.throttle.record_failure(client, now);
@@ -1285,8 +1428,13 @@ impl Panel {
         }
 
         self.throttle.clear(client);
-        let username = self.context.engine.load().panel.admin_username.clone();
-        self.begin_session(client, &user_agent, format!("Signed in as {username}"))
+        let username = &proved.panel.admin_username;
+        self.begin_session(
+            client,
+            &user_agent,
+            &bound,
+            format!("Signed in as {username}"),
+        )
     }
 
     fn passkey_sign_in_options(
@@ -1320,6 +1468,8 @@ impl Panel {
             Ok(assertion) => assertion,
             Err(refusal) => return reply(Err::<(), _>(refusal)),
         };
+        let proved = self.context.engine.snapshot();
+        let bound = credential(&proved.panel);
         if let Err(refusal) = self
             .check_assertion(&assertion, host.as_deref(), true)
             .await
@@ -1335,22 +1485,36 @@ impl Panel {
             return reply(Err::<(), _>(refusal));
         }
         self.throttle.clear(client);
-        let username = self.context.engine.load().panel.admin_username.clone();
+        let username = &proved.panel.admin_username;
         self.begin_session(
             client,
             &user_agent,
+            &bound,
             format!("Signed in as {username} with a passkey"),
         )
     }
 
-    fn begin_session(&self, client: IpAddr, user_agent: &str, summary: String) -> ApiResponse {
+    /// `bound` is the credential the sign-in proved, read before its checks began.
+    fn begin_session(
+        &self,
+        client: IpAddr,
+        user_agent: &str,
+        bound: &[u8],
+        summary: String,
+    ) -> ApiResponse {
         let config = self.context.engine.load();
+        if credential(&config.panel) != bound {
+            return reply(Err::<(), _>(Refusal::new(
+                StatusCode::UNAUTHORIZED,
+                "the username or password changed while signing in",
+            )));
+        }
         self.activity
             .record(ActivityKind::SignIn, summary, Vec::new());
         let ttl = Duration::from_secs(config.panel.session_ttl_secs.max(60));
-        let Some(token) =
-            self.sessions
-                .create_for(ttl, &credential(&config.panel), Some(client), user_agent)
+        let Some(token) = self
+            .sessions
+            .create_for(ttl, bound, Some(client), user_agent)
         else {
             return reply(Err::<(), _>(Refusal::internal("no randomness available")));
         };
@@ -1397,12 +1561,19 @@ impl Panel {
             ));
         }
 
+        let (end_passkeys, end_tokens) = (change.end_passkeys, change.end_tokens);
         let hash = tokio::task::spawn_blocking(move || hash_password(&change.new))
             .await
             .map_err(Refusal::internal)?
             .ok_or_else(|| Refusal::internal("no randomness available"))?;
         self.edit_config(move |config| {
             config.panel.password_hash = Some(hash);
+            if end_passkeys {
+                config.panel.passkeys.clear();
+            }
+            if end_tokens {
+                config.panel.api_tokens.clear();
+            }
             Ok(())
         })
         .await?;
@@ -1477,10 +1648,18 @@ impl Panel {
             .turnstile_secret_key
             .filter(|key| !key.is_empty());
 
+        if !may_set_certificate(grant) {
+            domain.tls = crate::config::TlsCertConfig::default();
+        }
+        check_certificate_files(&domain.tls, None)?;
+        let may_trust = may_trust_monitors(grant);
+
         let created = domain.clone();
         self.edit_config(move |config| {
             check_domain(&domain, config, None)?;
+            let trusted_before = crate::xdp::monitors_pass_by_address(config);
             config.domains.push(domain);
+            refuse_new_monitor_trust(trusted_before, config, may_trust)?;
             Ok(())
         })
         .await?;
@@ -1498,11 +1677,17 @@ impl Panel {
         replacement.domain = normalize_domain(&replacement.domain).into_owned();
         outside_token(grant, &replacement.domain)?;
 
+        let may_set_certificate = may_set_certificate(grant);
+        let may_trust = may_trust_monitors(grant);
         let mut stored = None;
         let result = &mut stored;
         self.edit_config(move |config| {
             let index = find_domain_index(config, name)?;
             let current = &config.domains[index];
+            if !may_set_certificate {
+                replacement.tls = current.tls.clone();
+            }
+            check_certificate_files(&replacement.tls, Some(&current.tls))?;
             if let Some(revision) = &update.revision
                 && *revision != domain_revision(current)?
             {
@@ -1521,7 +1706,9 @@ impl Panel {
                 };
 
             check_domain(&replacement, config, Some(index))?;
+            let trusted_before = crate::xdp::monitors_pass_by_address(config);
             config.domains[index] = replacement.clone();
+            refuse_new_monitor_trust(trusted_before, config, may_trust)?;
             *result = Some(replacement);
             Ok(())
         })
@@ -1736,6 +1923,28 @@ impl Panel {
         let stem = certificate_file_stem(&config.domains[index].domain);
         let (cert_file, key_file) = (format!("{stem}.pem"), format!("{stem}.key"));
         let dir = self.context.layout.certs_custom_dir();
+        // Configs written before the stem changed may still point another domain at these names.
+        let targets = [dir.join(&cert_file), dir.join(&key_file)];
+        let shared = config.domains.iter().enumerate().any(|(other, domain)| {
+            let TlsCertConfig::Custom {
+                cert_path,
+                key_path,
+                ..
+            } = &domain.tls
+            else {
+                return false;
+            };
+            other != index
+                && [cert_path, key_path]
+                    .into_iter()
+                    .any(|path| targets.contains(&dir.join(path)))
+        });
+        if shared {
+            return Err(Refusal::new(
+                StatusCode::CONFLICT,
+                format!("{cert_file} belongs to another domain"),
+            ));
+        }
         atomic_write_private(&dir.join(&cert_file), upload.certificate_pem.as_bytes())
             .map_err(Refusal::internal)?;
         atomic_write_private(&dir.join(&key_file), upload.private_key_pem.as_bytes())
@@ -1809,8 +2018,31 @@ impl Panel {
         })
     }
 
-    async fn update_telemetry(&self, req: Request<Incoming>) -> Result<serde_json::Value, Refusal> {
+    async fn update_telemetry(
+        &self,
+        req: Request<Incoming>,
+        grant: Option<&TokenGrant>,
+    ) -> Result<serde_json::Value, Refusal> {
         let update: TelemetrySettings = json_body(req).await?;
+        // The database receives every domain's request log and the panel's activity log, so
+        // choosing it is a system setting, not a statistics one.
+        let moves_database = update.postgres_url.as_deref().is_some_and(|url| {
+            !url.trim().is_empty()
+                && self.context.engine.load().telemetry.postgres_url.as_deref() != Some(url)
+        });
+        if moves_database
+            && grant.is_some_and(|grant| {
+                !grant.token.allows(
+                    crate::config::ApiArea::System,
+                    crate::config::ApiAccess::Write,
+                )
+            })
+        {
+            return Err(Refusal::new(
+                StatusCode::FORBIDDEN,
+                "changing the telemetry database needs the system area with write access",
+            ));
+        }
         if update.overall_retention_hours > MAX_RETENTION_HOURS
             || update.full_retention_hours > MAX_RETENTION_HOURS
         {
@@ -2018,6 +2250,14 @@ impl Panel {
             }
             _ => file,
         };
+        let canonical;
+        let file = match crate::ipset::asn_set_name(file).filter(|_| kind == FileKind::Asn) {
+            Some(set) => {
+                canonical = format!("{set}.cidr");
+                canonical.as_str()
+            }
+            None => file,
+        };
         self.refuse_feed_file(kind, file)?;
         if !kind.accepts_name(file) {
             return Err(Refusal::unprocessable(
@@ -2025,9 +2265,13 @@ impl Panel {
             ));
         }
 
-        // Names match without case, so `pl.cidr` beside `PL.cidr` would stop every later reload.
+        // Set names match without case, so `pl.cidr` beside `PL.cidr` would stop every later
+        // reload.
+        let wanted = set_name(kind, file).to_ascii_lowercase();
         let existing = self.ip_sets().into_iter().find(|set| {
-            set.category == kind && set.file.eq_ignore_ascii_case(file) && set.file != file
+            set.category == kind
+                && set_name(kind, &set.file).to_ascii_lowercase() == wanted
+                && set.file != file
         });
         if let Some(existing) = existing {
             return Err(Refusal::new(
@@ -2061,9 +2305,23 @@ impl Panel {
             bytes = bytes::Bytes::from(header + &normalized.text);
         }
         let name = file.to_owned();
-        self.on_files(move |files| files.write(kind, &name, &bytes))
+        let previous = self
+            .on_files(move |files| {
+                let previous = files.read(kind, &name).ok();
+                files.write(kind, &name, &bytes).map(|()| previous)
+            })
             .await?;
-        self.reload_ip_sets().await?;
+        if let Err(refusal) = self.reload_ip_sets().await {
+            // A file the node cannot load would fail every later reload and the next start too.
+            let name = file.to_owned();
+            let _ = self
+                .on_files(move |files| match previous {
+                    Some(previous) => files.write(kind, &name, &previous),
+                    None => files.remove(kind, &name).map(drop),
+                })
+                .await;
+            return Err(refusal);
+        }
 
         if wants_xdp {
             let set = set_name(kind, file);
@@ -2426,7 +2684,11 @@ mod tests {
     fn wildcards_get_a_file_name_that_is_safe() {
         assert_eq!(
             certificate_file_stem("*.Example.com"),
-            "wildcard.example.com"
+            "_wildcard_.example.com"
+        );
+        assert_ne!(
+            certificate_file_stem("*.example.com"),
+            certificate_file_stem("wildcard.example.com")
         );
     }
 

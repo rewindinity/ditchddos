@@ -243,14 +243,18 @@ impl Node {
         let layout = DirectoryLayout::new(tmp.path());
         layout.ensure_directories().expect("directories");
         seed(&layout);
-        let engine = ConfigEngine::load_or_init_local(layout.config_file()).expect("config");
         let config = DitchConfig {
             node_id: "edge-1".to_string(),
             feeds: serde_json::from_value::<FeedsConfig>(feeds).expect("feeds"),
+            // The list servers of these tests listen on loopback.
+            allow_private_outbound: true,
             ..DitchConfig::default()
         };
         validate_config(&config).expect("valid configuration");
-        engine.save_local(config).expect("save");
+        // Written before the engine loads it: loading a default first would switch the
+        // process-wide outbound policy back off under another test's fetch.
+        ConfigEngine::write_file(layout.config_file(), &config).expect("write");
+        let engine = ConfigEngine::load_or_init_local(layout.config_file()).expect("config");
         let ip_sets = IpSetManager::load_from_layout(&layout).await.expect("sets");
         let fetcher = fetcher.unwrap_or_else(|| Fetcher::new().expect("fetcher"));
         let feeds = Feeds::with_fetcher(

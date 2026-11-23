@@ -139,6 +139,7 @@ function settingFields(draft) {
     el(
       "div.field-grid",
       secondsField(t("Trust clean clients seen within (seconds)"), draft, "trusted_window_secs", t("Clients with no violation in this long before the mode turned on are never challenged, for apps that cannot solve one. 0 is off.")),
+      secondsField(t("Trusted clients seen clean for at least (seconds)"), draft, "trusted_min_age_secs", t("Clients first seen shortly before the mode turned on are usually part of the attack, so they are challenged.")),
       field(t("Everyone else without a clearance"), select(draft.new_client_policy, NEW_CLIENT_POLICIES, (value) => { draft.new_client_policy = value; })),
     ),
     el(
@@ -326,6 +327,7 @@ export function domainSection(domain, touch) {
         watch(inheritedNumber(override, "pow_extra_zeros", t("Extra proof-of-work zeros"), global, { max: 4 })),
         watch(inheritedBool(override, "require_fresh", t("Require a fresh clearance"), global)),
         watch(inheritedNumber(override, "trusted_window_secs", t("Trust clean clients seen within (seconds)"), global)),
+        watch(inheritedNumber(override, "trusted_min_age_secs", t("Trusted clients seen clean for at least (seconds)"), global)),
         watch(inheritedNumber(override, "unsolved_challenges", t("Ban after unsolved challenges"), global)),
         watch(field(t("Everyone else without a clearance"), select(override.new_client_policy ?? INHERIT, [
           [INHERIT, t("As for every domain ({value})", { value: global?.new_client_policy === "drop" ? t("refuse") : t("challenge") })],

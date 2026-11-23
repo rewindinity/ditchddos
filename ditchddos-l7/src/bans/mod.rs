@@ -2,7 +2,10 @@ mod protect;
 pub mod snapshot;
 
 pub(crate) use protect::url_host_ip;
-pub use protect::{ProtectedNetworks, admin_networks, local_addresses};
+pub use protect::{
+    ProtectedNetworks, admin_networks, guard_exempt_networks, known_resolvers, local_addresses,
+    system_resolvers,
+};
 
 use crate::cluster::files::atomic_write_private;
 use arc_swap::{ArcSwap, ArcSwapOption};

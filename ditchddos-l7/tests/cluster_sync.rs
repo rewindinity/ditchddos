@@ -885,7 +885,7 @@ async fn an_oversized_template_is_refused() {
 }
 
 #[tokio::test]
-async fn a_failed_reload_stays_visible_until_it_succeeds() {
+async fn a_second_spelling_of_a_set_is_refused_and_stays_visible_until_it_is_gone() {
     let worker = Worker::start("edge-1").await;
     let panel = Panel::new(&[&worker]);
     panel.write_set("PL.cidr", "192.0.2.0/24\n");
@@ -896,7 +896,11 @@ async fn a_failed_reload_stays_visible_until_it_succeeds() {
     let status = status_of(&statuses, &worker);
     assert!(!status.in_sync);
     assert!(status.error.is_some());
-    assert!(worker.state().await.reload_pending);
+    assert!(
+        !worker.state().await.reload_pending,
+        "refused before it was written, so nothing waits to load"
+    );
+    assert!(!worker.layout.ipsets_geoip_dir().join("pl.cidr").exists());
     assert_eq!(worker.country_of("192.0.2.1").as_deref(), Some("PL"));
 
     fs::remove_file(panel.layout.ipsets_geoip_dir().join("pl.cidr")).expect("remove");

@@ -47,7 +47,7 @@ impl std::fmt::Debug for Ntfy {
 impl Ntfy {
     #[must_use]
     pub fn new(spacing: Duration) -> Self {
-        let pool = UpstreamPool::default();
+        let pool = UpstreamPool::default().with_outbound_policy();
         Self {
             outbox: Outbox::new(
                 "ntfy",

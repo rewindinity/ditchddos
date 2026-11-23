@@ -1,13 +1,15 @@
 //! h3 decodes a HEADERS frame only once all of it has arrived, and checks its size only after
 //! that, so a client could make it buffer any amount for a request that never starts. These
 //! wrappers watch the frame boundaries on each request stream and fail the stream as soon as a
-//! frame other than DATA declares more than the head limit, before h3 reads its payload.
+//! frame other than DATA declares more than the head limit, before h3 reads its payload. The
+//! peer's control stream gets the same check, since h3 buffers its frames the same way.
 
 use bytes::{Buf, Bytes};
 use h3::quic::{self, ConnectionErrorIncoming, StreamErrorIncoming, StreamId, WriteBuf};
 use std::task::{Context, Poll, ready};
 
 const DATA_FRAME: u64 = 0x0;
+const CONTROL_STREAM: u64 = 0x0;
 const H3_EXCESSIVE_LOAD: u64 = 0x107;
 
 pub(crate) struct LimitedConnection {
@@ -25,14 +27,18 @@ impl LimitedConnection {
 }
 
 impl<B: Buf> quic::Connection<B> for LimitedConnection {
-    type RecvStream = h3_quinn::RecvStream;
+    type RecvStream = LimitedUni;
     type OpenStreams = LimitedOpener;
 
     fn poll_accept_recv(
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<Result<Self::RecvStream, ConnectionErrorIncoming>> {
-        quic::Connection::<B>::poll_accept_recv(&mut self.inner, cx)
+        let stream = ready!(quic::Connection::<B>::poll_accept_recv(&mut self.inner, cx))?;
+        Poll::Ready(Ok(LimitedUni {
+            inner: stream,
+            guard: UniGuard::Type(Varint::default(), self.head_limit),
+        }))
     }
 
     fn poll_accept_bidi(
@@ -143,9 +149,13 @@ impl<B: Buf> quic::RecvStream for LimitedBidi<B> {
         cx: &mut Context<'_>,
     ) -> Poll<Result<Option<Self::Buf>, StreamErrorIncoming>> {
         let polled = ready!(quic::RecvStream::poll_data(&mut self.inner, cx));
-        Poll::Ready(checked(polled, &mut self.guard, |code| {
-            quic::RecvStream::stop_sending(&mut self.inner, code);
-        }))
+        Poll::Ready(checked(
+            polled,
+            |chunk| self.guard.feed(chunk),
+            |code| {
+                quic::RecvStream::stop_sending(&mut self.inner, code);
+            },
+        ))
     }
 
     fn stop_sending(&mut self, error_code: u64) {
@@ -192,9 +202,13 @@ impl quic::RecvStream for LimitedRecv {
         cx: &mut Context<'_>,
     ) -> Poll<Result<Option<Self::Buf>, StreamErrorIncoming>> {
         let polled = ready!(quic::RecvStream::poll_data(&mut self.inner, cx));
-        Poll::Ready(checked(polled, &mut self.guard, |code| {
-            quic::RecvStream::stop_sending(&mut self.inner, code);
-        }))
+        Poll::Ready(checked(
+            polled,
+            |chunk| self.guard.feed(chunk),
+            |code| {
+                quic::RecvStream::stop_sending(&mut self.inner, code);
+            },
+        ))
     }
 
     fn stop_sending(&mut self, error_code: u64) {
@@ -206,17 +220,78 @@ impl quic::RecvStream for LimitedRecv {
     }
 }
 
+pub(crate) struct LimitedUni {
+    inner: h3_quinn::RecvStream,
+    guard: UniGuard,
+}
+
+impl quic::RecvStream for LimitedUni {
+    type Buf = Bytes;
+
+    fn poll_data(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<Option<Self::Buf>, StreamErrorIncoming>> {
+        let polled = ready!(quic::RecvStream::poll_data(&mut self.inner, cx));
+        Poll::Ready(checked(
+            polled,
+            |chunk| self.guard.feed(chunk),
+            |code| {
+                quic::RecvStream::stop_sending(&mut self.inner, code);
+            },
+        ))
+    }
+
+    fn stop_sending(&mut self, error_code: u64) {
+        quic::RecvStream::stop_sending(&mut self.inner, error_code);
+    }
+
+    fn recv_id(&self) -> StreamId {
+        quic::RecvStream::recv_id(&self.inner)
+    }
+}
+
+/// h3 never reads QPACK or unknown streams, so quinn's stream window bounds those.
+#[derive(Debug)]
+enum UniGuard {
+    Type(Varint, u64),
+    Control(FrameGuard),
+    Other,
+}
+
+impl UniGuard {
+    fn feed(&mut self, mut bytes: &[u8]) -> Result<(), ()> {
+        while let Self::Type(kind, limit) = self {
+            let Some((&byte, rest)) = bytes.split_first() else {
+                return Ok(());
+            };
+            bytes = rest;
+            if let Some(kind) = kind.push(byte) {
+                *self = if kind == CONTROL_STREAM {
+                    Self::Control(FrameGuard::new(*limit))
+                } else {
+                    Self::Other
+                };
+            }
+        }
+        match self {
+            Self::Control(guard) => guard.feed(bytes),
+            Self::Type(..) | Self::Other => Ok(()),
+        }
+    }
+}
+
 fn checked(
     polled: Result<Option<Bytes>, StreamErrorIncoming>,
-    guard: &mut FrameGuard,
+    feed: impl FnOnce(&[u8]) -> Result<(), ()>,
     stop: impl FnOnce(u64),
 ) -> Result<Option<Bytes>, StreamErrorIncoming> {
     if let Ok(Some(chunk)) = &polled
-        && guard.feed(chunk).is_err()
+        && feed(chunk).is_err()
     {
         stop(H3_EXCESSIVE_LOAD);
         return Err(StreamErrorIncoming::Unknown(
-            "an HTTP/3 frame other than DATA is over the request head limit".into(),
+            "an HTTP/3 frame other than DATA is over the head limit".into(),
         ));
     }
     polled
@@ -347,5 +422,19 @@ mod tests {
         stream.extend(frame(0x01, &[0x40, 101]));
         assert!(guard.feed(&stream[..13]).is_ok());
         assert!(guard.feed(&stream[13..]).is_err());
+    }
+
+    #[test]
+    fn a_large_frame_on_the_control_stream_is_refused_and_other_streams_are_left_alone() {
+        let mut control = UniGuard::Type(Varint::default(), 100);
+        assert!(control.feed(&[0x00, 0x04, 0x00]).is_ok());
+        assert!(control.feed(&[0x21, 0x80, 0x40, 0x00, 0x00]).is_err());
+
+        let mut encoder = UniGuard::Type(Varint::default(), 100);
+        assert!(encoder.feed(&[0x02, 0x21, 0x80, 0x40, 0x00, 0x00]).is_ok());
+
+        let mut split = UniGuard::Type(Varint::default(), 100);
+        assert!(split.feed(&[0x40]).is_ok());
+        assert!(split.feed(&[0x00, 0x21, 0x40, 101]).is_err());
     }
 }

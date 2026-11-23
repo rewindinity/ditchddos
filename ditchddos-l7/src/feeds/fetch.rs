@@ -306,7 +306,7 @@ impl Fetcher {
     }
 
     async fn connect(&self, url: &FeedUrl) -> Result<Box<dyn Stream>, String> {
-        let tcp = crate::net::connect_tcp(&url.host, url.port)
+        let tcp = crate::net::connect_tcp_outbound(&url.host, url.port)
             .await
             .map_err(|err| format!("cannot connect to {}: {err}", url.authority()))?;
         let _ = tcp.set_nodelay(true);

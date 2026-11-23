@@ -51,6 +51,11 @@ first, so that the change cannot lock you out.
 
 The cluster API key is not set here; see below. Errors: `422` a worker URL that does not parse.
 
+A worker's API keeps half of its 32 connections for known peers: loopback, addresses that presented
+the cluster key within the last hour, and `cluster.allowed_networks` or `xdp.trusted_networks`.
+Other addresses may hold 8 connections each. `cluster.allowed_networks` is set in the worker's own
+`config.json`; when it is not empty, the worker refuses every other address at accept.
+
 ## `POST /api/settings/cluster/rotate-key`
 
 Generates a new cluster API key and hands it to every worker. No body.

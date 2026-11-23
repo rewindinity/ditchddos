@@ -2,6 +2,7 @@ use crate::config::model::DitchConfig;
 use crate::postgres_tls::{PostgresConnectError, PostgresUrl};
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
 use thiserror::Error;
 use tokio_postgres::Client;
 use tracing::{debug, info};
@@ -16,7 +17,14 @@ pub enum PostgresConfigError {
 
     #[error("failed to serialize or deserialize DitchConfig JSON in `ditch_configs`: {0}")]
     Json(#[from] serde_json::Error),
+
+    #[error("PostgreSQL did not answer within {} s", QUERY_TIMEOUT.as_secs())]
+    Timeout,
 }
+
+/// Bounds each connect and query. The client is reused, so a connection a firewall dropped
+/// silently would otherwise hold every later poll and save until TCP gives up, many minutes on.
+const QUERY_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 15 });
 
 const SCHEMA: &str = r#"
     CREATE TABLE IF NOT EXISTS ditch_configs (
@@ -82,14 +90,43 @@ impl PostgresConfigStore {
         {
             return Ok(Arc::clone(client));
         }
-        let client = PostgresUrl::parse(&self.connection_url)
-            .map_err(PostgresConnectError::from)?
-            .connect_spawned("config")
-            .await?;
-        client.batch_execute(SCHEMA).await?;
+        let url = PostgresUrl::parse(&self.connection_url).map_err(PostgresConnectError::from)?;
+        let client = tokio::time::timeout(QUERY_TIMEOUT, async {
+            let client = url.connect_spawned("config").await?;
+            client.batch_execute(SCHEMA).await?;
+            Ok::<_, PostgresConfigError>(client)
+        })
+        .await
+        .map_err(|_| PostgresConfigError::Timeout)??;
         let client = Arc::new(client);
-        shared().insert(self.connection_url.clone(), Arc::clone(&client));
+        // A node follows one URL at a time, so a changed URL leaves no connection behind.
+        let mut clients = shared();
+        clients.retain(|url, _| *url == self.connection_url);
+        clients.insert(self.connection_url.clone(), Arc::clone(&client));
+        drop(clients);
         Ok(client)
+    }
+
+    /// Runs one query on the shared client, which is dropped on a timeout or an error so that the
+    /// next call connects afresh.
+    async fn bounded<T>(
+        &self,
+        client: &Arc<Client>,
+        query: impl Future<Output = Result<T, tokio_postgres::Error>>,
+    ) -> Result<T, PostgresConfigError> {
+        let result = match tokio::time::timeout(QUERY_TIMEOUT, query).await {
+            Ok(Ok(value)) => return Ok(value),
+            Ok(Err(err)) => PostgresConfigError::Database(err),
+            Err(_) => PostgresConfigError::Timeout,
+        };
+        let mut clients = shared();
+        if clients
+            .get(&self.connection_url)
+            .is_some_and(|cached| Arc::ptr_eq(cached, client))
+        {
+            clients.remove(&self.connection_url);
+        }
+        Err(result)
     }
 
     pub async fn fetch_config(
@@ -102,10 +139,13 @@ impl PostgresConfigStore {
             "Fetching DitchConfig from PostgreSQL `ditch_configs`"
         );
 
-        let row = client
-            .query_opt(
-                "SELECT config_json::TEXT FROM ditch_configs WHERE node_id = $1",
-                &[&node_id],
+        let row = self
+            .bounded(
+                &client,
+                client.query_opt(
+                    "SELECT config_json::TEXT FROM ditch_configs WHERE node_id = $1",
+                    &[&node_id],
+                ),
             )
             .await?;
 
@@ -130,8 +170,9 @@ impl PostgresConfigStore {
         let client = self.connect().await?;
         let raw_json = serde_json::to_string(config)?;
 
-        client
-            .execute(
+        self.bounded(
+            &client,
+            client.execute(
                 r#"
                 INSERT INTO ditch_configs (node_id, config_json, updated_at)
                 VALUES ($1, $2::TEXT::JSONB, NOW())
@@ -140,13 +181,42 @@ impl PostgresConfigStore {
                     updated_at = NOW()
                 "#,
                 &[&config.node_id, &raw_json],
-            )
-            .await?;
+            ),
+        )
+        .await?;
 
         info!(
             node_id = %config.node_id,
             "Synchronized DitchConfig to PostgreSQL `ditch_configs` table"
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_server_that_never_answers_times_out_instead_of_hanging() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let held = tokio::spawn(async move {
+            let mut accepted = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                accepted.push(stream);
+            }
+        });
+        let store = PostgresConfigStore::new(format!("postgres://ditch@127.0.0.1:{port}/ditch"));
+
+        let started = std::time::Instant::now();
+        let result = store.fetch_config("node").await;
+
+        assert!(
+            matches!(result, Err(PostgresConfigError::Timeout)),
+            "{result:?}"
+        );
+        assert!(started.elapsed() < QUERY_TIMEOUT * 3);
+        held.abort();
     }
 }

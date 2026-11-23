@@ -489,10 +489,15 @@ impl DefaultL7Handler {
         }
 
         let scan_ctx = ctx.clone();
+        let foreign = crate::waf::chosen_by_another_page(req.headers());
         let proxied = ctx
             .domain()
             .is_some_and(|domain| matches!(domain.mode, DomainMode::Proxy(_)));
         let mut response = if proxied && is_ws_upgrade_request(&req) {
+            if let Some(live) = req.extensions_mut().remove::<LiveConfig>() {
+                let check = self.tunnel_check(live, &ctx);
+                req.extensions_mut().insert(check);
+            }
             self.proxy.forward(req, ctx).await
         } else {
             execute_optimized_request(req, ctx, &self.proxy, &self.static_host, &self.cache).await
@@ -505,7 +510,10 @@ impl DefaultL7Handler {
         } else {
             Source::Content
         };
-        if response.status() == StatusCode::NOT_FOUND && source == Source::Content {
+        if response.status() == StatusCode::NOT_FOUND
+            && source == Source::Content
+            && !self.waf.spares_induced(foreign, scan_ctx.client_ip())
+        {
             self.waf.note_not_found(&scan_ctx);
         }
         (response, enforcement.decision, source)
@@ -564,7 +572,9 @@ async fn dispatch(
     let runtime = shared.runtimes.for_config(&config);
     let domain_index = runtime.domain_index(&host);
     // Under Attack never changes the listeners, and the resolver caches by the base snapshot.
-    let client = resolver.resolve(&connection, req.headers(), &base);
+    let Ok(client) = resolver.resolve(&connection, req.headers(), &base) else {
+        return plain_status_response(StatusCode::BAD_REQUEST, "Unreadable forwarding header\n");
+    };
 
     if let Some(idx) = domain_index {
         let ctx =
@@ -623,6 +633,12 @@ async fn dispatch(
             }
         }
 
+        if is_ws_upgrade_request(&req) {
+            req.extensions_mut().insert(LiveConfig {
+                engine: config_engine.clone(),
+                under_attack: under_attack.clone(),
+            });
+        }
         let mut response = handler.handle(req, ctx).await;
 
         let bare_rejection = bare_rejections && is_rejection(&response);
@@ -646,6 +662,55 @@ async fn dispatch(
 
         let ctx = RequestContext::with_runtime(connection, runtime, host, None).with_client(client);
         handler.handle(req, ctx).await
+    }
+}
+
+/// The configuration as it changes, for checks that outlive the request.
+#[derive(Clone)]
+struct LiveConfig {
+    engine: crate::config::ConfigEngine,
+    under_attack: crate::under_attack::UnderAttack,
+}
+
+/// What a tunnel was admitted under, to compare with what holds now.
+fn backends(domain: &crate::config::DomainConfig) -> Vec<(String, u32, bool)> {
+    match &domain.mode {
+        DomainMode::Proxy(proxy) => proxy
+            .members()
+            .map(|(url, weight, backup)| (url.to_owned(), weight, backup))
+            .collect(),
+        DomainMode::Static { .. } => Vec::new(),
+    }
+}
+
+impl DefaultL7Handler {
+    /// A tunnel closes once its client is banned, its domain is gone, paused or has other
+    /// backends, or Under Attack came on after it opened: the client then reconnects through the
+    /// checks that apply now.
+    fn tunnel_check(
+        &self,
+        live: LiveConfig,
+        ctx: &RequestContext,
+    ) -> crate::proxy::websocket::TunnelCheck {
+        let waf = self.waf.clone();
+        let client = ctx.client().clone();
+        let host = ctx.host().to_owned();
+        let admitted = ctx
+            .domain()
+            .map(|domain| (backends(domain), domain.waf.active_under_attack.is_some()));
+        crate::proxy::websocket::TunnelCheck(Arc::new(move || {
+            let Some((admitted_backends, admitted_under_attack)) = &admitted else {
+                return false;
+            };
+            let config = live.under_attack.derive(&live.engine.snapshot());
+            let Some(domain) = config.find_domain(&host) else {
+                return false;
+            };
+            !domain.waf.paused
+                && backends(domain) == *admitted_backends
+                && (*admitted_under_attack || domain.waf.active_under_attack.is_none())
+                && waf.ban_at_l7(&client, &config).is_none()
+        }))
     }
 }
 

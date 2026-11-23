@@ -156,6 +156,9 @@ pub struct ClientAddress {
     pub proxy: Option<IpAddr>,
     /// Every hop was a trusted proxy, so `ip` is one of them and must never be banned.
     pub is_trusted_proxy: bool,
+    /// The sender of the HTTP request (the PROXY-protocol client, or else the TCP peer) is a trusted
+    /// proxy. A balancer that only speaks PROXY protocol never writes HTTP headers.
+    pub sender_trusted: bool,
     /// From the client to the TCP peer, left to right, when trusted proxies stand between them.
     /// Empty means just `ip`.
     pub hops: Vec<IpAddr>,
@@ -170,6 +173,7 @@ impl ClientAddress {
             ip,
             proxy: (ip != peer).then_some(peer),
             is_trusted_proxy: false,
+            sender_trusted: false,
             hops: if ip == peer {
                 Vec::new()
             } else {

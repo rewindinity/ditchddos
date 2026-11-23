@@ -220,7 +220,9 @@ field by field. A field left out follows the global value.
 ## Expression rules
 
 In `advanced` mode the WAF runs `expression_rules` in order instead of the network and anti-bot
-layers. The path filter and rate limits still run as configured. Up to 100 rules.
+layers. The path filter, rate limits and Under Attack still run for every request that no rule
+passes. `pass` is a whitelist that skips them too, so keep it for clients you fully trust; `allow`
+only ends the rules. Up to 100 rules.
 
 ```json
 {
@@ -246,7 +248,7 @@ layers. The path filter and rate limits still run as configured. Up to 100 rules
       "name": "only EU and US",
       "when": { "type": "match", "field": "country", "op": "not_in", "values": ["DE", "PL", "FR", "US"] },
       "then": "block",
-      "else": "pass"
+      "else": "allow"
     }
   ]
 }
@@ -257,7 +259,7 @@ layers. The path filter and rate limits still run as configured. Up to 100 rules
 | `name` | Up to 64 characters; shown as the matched rule in logs |
 | `enabled` | Default `true` |
 | `when` | A condition |
-| `then` | `pass` (stops every later rule and lets the request through), `block` or `challenge` |
+| `then` | `allow` (stops every later rule; the path filter, rate limits and Under Attack still run), `pass` (whitelist: stops every later rule and skips the path filter, rate limits and Under Attack), `block` or `challenge` |
 | `else` | Optional: what happens when the condition does not hold; without it, the next rule decides |
 
 A condition is `{ "type": "all", "of": [ … ] }`, `{ "type": "any", "of": [ … ] }`,

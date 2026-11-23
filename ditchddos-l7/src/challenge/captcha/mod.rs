@@ -21,7 +21,8 @@ use ring::aead::NONCE_LEN;
 use ring::rand::{SecureRandom, SystemRandom};
 use session::{Answer, Session};
 use sha2::{Digest, Sha256};
-use std::sync::LazyLock;
+use std::collections::HashSet;
+use std::sync::{LazyLock, Mutex};
 
 pub use turnstile::TurnstileClient;
 
@@ -226,6 +227,63 @@ struct Submission<'a> {
     token: &'a str,
 }
 
+/// Turnstile's TTL, the longest a token lives.
+const SPENT_WINDOW_MS: u64 = 300_000;
+const MAX_SPENT_PER_GENERATION: usize = 1 << 18;
+
+/// A token takes one answer. Without this, one page (and with `pow_first_tier`, one proof of work)
+/// buys every answer in a puzzle's range.
+struct SpentTokens(Mutex<SpentGenerations>);
+
+#[derive(Default)]
+struct SpentGenerations {
+    current: HashSet<u128>,
+    previous: HashSet<u128>,
+    rotated_at_ms: u64,
+}
+
+static SPENT_TOKENS: LazyLock<SpentTokens> =
+    LazyLock::new(|| SpentTokens(Mutex::new(SpentGenerations::default())));
+
+impl SpentTokens {
+    /// `false` for a token that was already answered. A full generation rotates early instead of
+    /// refusing, since refusing would lock every solver out; reuse then needs its sender to push
+    /// two full generations of fresh tokens through first.
+    fn spend(&self, token: &str, now_ms: u64) -> bool {
+        let digest = Sha256::digest(token.as_bytes());
+        let mut id = [0; 16];
+        id.copy_from_slice(&digest[..16]);
+        let id = u128::from_le_bytes(id);
+
+        let mut spent = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if now_ms >= spent.rotated_at_ms.saturating_add(SPENT_WINDOW_MS) {
+            spent.rotate(now_ms);
+        }
+        if spent.current.contains(&id) || spent.previous.contains(&id) {
+            return false;
+        }
+        if spent.current.len() >= MAX_SPENT_PER_GENERATION {
+            spent.rotate(now_ms);
+        }
+        spent.current.insert(id)
+    }
+}
+
+impl SpentGenerations {
+    fn rotate(&mut self, now_ms: u64) {
+        let current = std::mem::take(&mut self.current);
+        self.previous = if now_ms >= self.rotated_at_ms.saturating_add(2 * SPENT_WINDOW_MS) {
+            HashSet::new()
+        } else {
+            current
+        };
+        self.rotated_at_ms = now_ms;
+    }
+}
+
 async fn solved(
     submission: &Submission<'_>,
     key: &ClearanceKey,
@@ -244,7 +302,7 @@ async fn solved(
         ClientBinding::capture(headers, ctx).and_then(|binding| key.open(token, &binding))?;
 
     let now_ms = unix_now_ms();
-    if !session.accepts_submission(domain, now_ms) {
+    if !session.accepts_submission(domain, now_ms) || !SPENT_TOKENS.spend(token, now_ms) {
         return None;
     }
 
@@ -267,7 +325,7 @@ async fn solved(
                 form.decoded_field("cf-turnstile-response"),
             ) {
                 (Some((_, secret)), Some(response)) => {
-                    turnstile.verify(secret, &response, client_ip).await
+                    turnstile.verify(secret, &response, client_ip, token).await
                 }
                 _ => false,
             }
@@ -318,6 +376,22 @@ pub(crate) async fn verify_captcha(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_token_is_spent_once_and_a_full_generation_rotates_early() {
+        let spent = SpentTokens(Mutex::new(SpentGenerations::default()));
+        assert!(spent.spend("a", 1_000));
+        assert!(!spent.spend("a", 1_000 + SPENT_WINDOW_MS));
+        assert!(spent.spend("a", 1_000 + 3 * SPENT_WINDOW_MS));
+
+        let full = SpentTokens(Mutex::new(SpentGenerations::default()));
+        for n in 0..MAX_SPENT_PER_GENERATION {
+            assert!(full.spend(&n.to_string(), 1));
+        }
+        assert!(full.spend("next", 1));
+        assert!(!full.spend("0", 1));
+        assert!(!full.spend("next", 1));
+    }
     use crate::config::{ChallengeConfig, DitchConfig};
     use crate::server::metadata::ConnectionMetadata;
     use crate::tls::{Ja4Fingerprint, TlsProtocolVersion};

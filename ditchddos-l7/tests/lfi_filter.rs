@@ -362,6 +362,18 @@ Content-Type: text/plain\r\n\r\nsee /etc/passwd\r\n--XyZ--\r\n";
 php://input\r\n--XyZ--\r\n";
     assert_eq!(edge.post(MULTIPART, upload).await, StatusCode::OK);
     assert_eq!(edge.post(MULTIPART, field).await, StatusCode::FORBIDDEN);
+
+    // PHP splits on the first `boundary` substring, here inside `xboundary`.
+    let ambiguous = "multipart/form-data; xboundary=AAA; boundary=XyZ";
+    let php_field = "--AAA\r\nContent-Disposition: form-data; name=\"page\"\r\n\r\n\
+php://filter/resource=/etc/passwd\r\n--AAA--\r\n";
+    assert_eq!(edge.post(ambiguous, php_field).await, StatusCode::FORBIDDEN);
+    let ambiguous_upload = upload.replace("XyZ", "AAA");
+    let ambiguous_upload: &'static str = Box::leak(ambiguous_upload.into_boxed_str());
+    assert_eq!(edge.post(ambiguous, ambiguous_upload).await, StatusCode::OK);
+    let bare_lf =
+        "--XyZ\nContent-Disposition: form-data; name=\"page\"\n\n../../../../etc/passwd\n--XyZ--\n";
+    assert_eq!(edge.post(MULTIPART, bare_lf).await, StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]

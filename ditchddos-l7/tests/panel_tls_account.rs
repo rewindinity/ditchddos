@@ -506,6 +506,23 @@ async fn sign_in_takes_the_username_and_a_second_factor_once_set_up() {
         .await;
     assert_eq!(status, StatusCode::OK);
 
+    let signed_in = client.cookie.take();
+    for _ in 0..5 {
+        let (status, _) = client
+            .login(json!({ "username": "admin", "password": password }))
+            .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    let (status, reply) = client
+        .login(json!({ "username": "admin", "password": password }))
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "the password alone is counted: {reply}"
+    );
+    client.cookie = signed_in;
+
     let (status, _, _) = client
         .send(
             Method::POST,
@@ -588,4 +605,37 @@ async fn a_console_reset_ends_every_session_once_the_node_reloads() {
     );
 
     node.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_sign_in_running_across_a_password_change_holds_no_session() {
+    let node = start(|_| {}).await.expect("start");
+    let password = fs::read_to_string(node.tmp.path().join("panel-initial-password"))
+        .expect("password")
+        .trim()
+        .to_string();
+    let addr = node.server.local_addr();
+    let racing = tokio::spawn(async move {
+        let mut client = Client { addr, cookie: None };
+        let (status, _) = client
+            .login(json!({ "username": "admin", "password": password }))
+            .await;
+        (status, client)
+    });
+
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let mut config = (*node.engine.snapshot()).clone();
+    config.panel.password_hash = Some("rotated-while-hashing".to_string());
+    node.engine.save_local(config).expect("save");
+
+    let (status, client) = racing.await.expect("sign-in");
+    if status == StatusCode::OK {
+        assert_eq!(
+            client
+                .send(Method::GET, "/api/account", &Value::Null)
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+    }
 }

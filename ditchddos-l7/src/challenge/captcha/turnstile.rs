@@ -7,9 +7,12 @@ use crate::server::handler::{ReqBody, full_response_body};
 use http::header::{CONTENT_LENGTH, CONTENT_TYPE, HOST, HeaderValue};
 use http::{Method, Request, Uri};
 use http_body_util::{BodyExt, Limited};
+use moka::sync::Cache;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::Deserialize;
+use std::hash::BuildHasher;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use tokio::sync::Semaphore;
@@ -27,6 +30,13 @@ const SITEVERIFY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Each submission costs an outbound HTTPS call, so an attacker holding valid session tokens must
 /// not be able to turn this into an unbounded flood of them or pile up tasks waiting on Cloudflare.
 const MAX_CONCURRENT_VERIFICATIONS: usize = 128;
+/// A person needs one call per clearance. The node-wide permits alone fall to a few tens of
+/// addresses replaying junk, because the hard rate limit lets each keep about 30 x RTT calls
+/// waiting; a per-client call rate makes that take many thousands.
+const CALLS_PER_CLIENT: u8 = 8;
+const CLIENT_WINDOW: Duration = Duration::from_secs(60);
+/// Eviction under pressure forgets a count or a spent token instead of refusing everyone.
+const MAX_TRACKED: u64 = 1 << 16;
 
 static POLICY: LazyLock<HeaderValue> =
     LazyLock::new(|| script_policy(Some(PAGE_SCRIPT), Some(CLOUDFLARE_ORIGIN)));
@@ -62,6 +72,21 @@ pub struct TurnstileClient {
     origin: UpstreamOrigin,
     uri: Uri,
     permits: Arc<Semaphore>,
+    calls: Cache<[u8; 16], Arc<AtomicU8>>,
+    spent: Cache<u64, ()>,
+    token_hasher: std::hash::RandomState,
+}
+
+/// IPv6 clients are counted per /64, as the clearance binding does.
+fn client_key(ip: IpAddr) -> [u8; 16] {
+    match ip.to_canonical() {
+        IpAddr::V4(ip) => ip.to_ipv6_mapped().octets(),
+        IpAddr::V6(ip) => {
+            let mut key = [0; 16];
+            key[..8].copy_from_slice(&ip.octets()[..8]);
+            key
+        }
+    }
 }
 
 impl Default for TurnstileClient {
@@ -82,12 +107,43 @@ impl TurnstileClient {
             origin: target.origin,
             uri,
             permits: Arc::new(Semaphore::new(MAX_CONCURRENT_VERIFICATIONS)),
+            calls: Cache::builder()
+                .max_capacity(MAX_TRACKED)
+                .time_to_live(CLIENT_WINDOW)
+                .build(),
+            spent: Cache::builder()
+                .max_capacity(MAX_TRACKED)
+                .time_to_live(Duration::from_millis(TTL_MS))
+                .build(),
+            token_hasher: std::hash::RandomState::new(),
         })
     }
 
     /// An unreachable Cloudflare fails closed: the visitor gets a new challenge, never a clearance.
-    pub(super) async fn verify(&self, secret: &str, response: &str, client_ip: IpAddr) -> bool {
+    /// Each session token buys one call, whatever its answer.
+    pub(super) async fn verify(
+        &self,
+        secret: &str,
+        response: &str,
+        client_ip: IpAddr,
+        session_token: &str,
+    ) -> bool {
         if response.is_empty() || response.len() > MAX_RESPONSE_CHARS {
+            return false;
+        }
+        let token = self.token_hasher.hash_one(session_token);
+        if !self.spent.entry(token).or_insert(()).is_fresh() {
+            return false;
+        }
+        let count = self
+            .calls
+            .get_with(client_key(client_ip), || Arc::new(AtomicU8::new(0)));
+        if count
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |calls| {
+                (calls < CALLS_PER_CLIENT).then_some(calls + 1)
+            })
+            .is_err()
+        {
             return false;
         }
         let Ok(_permit) = self.permits.try_acquire() else {
@@ -197,8 +253,8 @@ mod tests {
         let client = TurnstileClient::with_endpoint("http://127.0.0.1:1/siteverify").expect("url");
         let ip = "203.0.113.7".parse().expect("ip");
 
-        assert!(!client.verify("secret", "", ip).await);
-        assert!(!client.verify("secret", &"r".repeat(2049), ip).await);
+        assert!(!client.verify("secret", "", ip, "t1").await);
+        assert!(!client.verify("secret", &"r".repeat(2049), ip, "t2").await);
         assert_eq!(client.pool.connections_created(), 0);
     }
 
@@ -211,7 +267,7 @@ mod tests {
             .try_acquire_many(u32::try_from(MAX_CONCURRENT_VERIFICATIONS).expect("fits"))
             .expect("all permits");
 
-        assert!(!client.verify("secret", "response", ip).await);
+        assert!(!client.verify("secret", "response", ip, "t1").await);
         assert_eq!(client.pool.connections_created(), 0);
     }
 
@@ -220,6 +276,61 @@ mod tests {
         let client = TurnstileClient::with_endpoint("http://127.0.0.1:1/siteverify").expect("url");
         let ip = "203.0.113.7".parse().expect("ip");
 
-        assert!(!client.verify("secret", "response", ip).await);
+        assert!(!client.verify("secret", "response", ip, "t1").await);
+    }
+
+    async fn counting_siteverify() -> (TurnstileClient, Arc<std::sync::atomic::AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!(
+            "http://{}/siteverify",
+            listener.local_addr().expect("address")
+        );
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&accepted);
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                counter.fetch_add(1, Ordering::SeqCst);
+                drop(socket);
+            }
+        });
+        let client = TurnstileClient::with_endpoint(&url).expect("url");
+        (client, accepted)
+    }
+
+    async fn calls(accepted: &std::sync::atomic::AtomicUsize) -> usize {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        accepted.load(Ordering::SeqCst)
+    }
+
+    #[tokio::test]
+    async fn a_session_token_buys_one_call() {
+        let (client, accepted) = counting_siteverify().await;
+        let ip = "203.0.113.7".parse().expect("ip");
+
+        assert!(!client.verify("secret", "junk", ip, "token").await);
+        assert_eq!(calls(&accepted).await, 1);
+        assert!(!client.verify("secret", "junk", ip, "token").await);
+        assert_eq!(calls(&accepted).await, 1);
+    }
+
+    #[tokio::test]
+    async fn one_client_runs_out_of_calls_and_others_still_reach_cloudflare() {
+        let (client, accepted) = counting_siteverify().await;
+        let flooder: IpAddr = "2001:db8:1:2::1".parse().expect("ip");
+        let neighbour: IpAddr = "2001:db8:1:2::99".parse().expect("ip");
+        let visitor: IpAddr = "203.0.113.8".parse().expect("ip");
+
+        for i in 0..CALLS_PER_CLIENT {
+            client
+                .verify("secret", "junk", flooder, &format!("f{i}"))
+                .await;
+        }
+        assert_eq!(calls(&accepted).await, usize::from(CALLS_PER_CLIENT));
+        client.verify("secret", "junk", neighbour, "f-extra").await;
+        assert_eq!(calls(&accepted).await, usize::from(CALLS_PER_CLIENT));
+        client.verify("secret", "good", visitor, "v").await;
+        assert_eq!(calls(&accepted).await, usize::from(CALLS_PER_CLIENT) + 1);
     }
 }

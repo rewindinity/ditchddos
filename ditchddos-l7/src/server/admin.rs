@@ -61,7 +61,10 @@ impl From<crate::cluster::SyncedFileError> for Refusal {
 
         let status = match err {
             Error::InvalidName { .. } | Error::SymlinkInPath { .. } => StatusCode::BAD_REQUEST,
-            Error::InvalidContent { .. } => StatusCode::UNPROCESSABLE_ENTITY,
+            Error::SameSet { .. } => StatusCode::CONFLICT,
+            Error::InvalidContent { .. } | Error::NodeBudget { .. } => {
+                StatusCode::UNPROCESSABLE_ENTITY
+            }
             Error::TooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
             Error::Io { .. } => StatusCode::INTERNAL_SERVER_ERROR,
         };
@@ -209,6 +212,7 @@ pub(crate) async fn run_admin_listener<H, F>(
         limits,
         state: Mutex::default(),
     });
+    let mut accept_errors = crate::net::AcceptErrors::default();
 
     loop {
         let (stream, peer) = tokio::select! {
@@ -217,7 +221,7 @@ pub(crate) async fn run_admin_listener<H, F>(
             accepted = listener.accept() => match accepted {
                 Ok(accepted) => accepted,
                 Err(err) => {
-                    debug!(%err, "Failed to accept an admin connection");
+                    accept_errors.handle(&err, "admin").await;
                     continue;
                 }
             },

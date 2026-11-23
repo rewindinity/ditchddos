@@ -86,10 +86,40 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     hex
 }
 
-/// What a panel sends, which leaves its credentials and node settings out.
+/// What a panel sends, which leaves its credentials and node settings out. A telemetry URL that
+/// logs in as the config database's role stays behind too, since that role may rewrite any node's
+/// `ditch_configs` row; workers then need a telemetry URL of their own.
 #[must_use]
 pub fn shared_config(config: &DitchConfig) -> DitchConfig {
-    config.clone().for_node(&DitchConfig::default())
+    let mut shared = config.clone().for_node(&DitchConfig::default());
+    if let (Some(telemetry), Some(database)) = (
+        config.telemetry.postgres_url.as_deref(),
+        config.database_config_url.as_deref(),
+    ) && same_database_login(telemetry, database)
+    {
+        shared.telemetry.postgres_url = None;
+    }
+    shared
+}
+
+/// Whether both URLs log in as one role on one server. An unparsable URL is compared as text.
+fn same_database_login(a: &str, b: &str) -> bool {
+    let login = |raw: &str| {
+        raw.trim()
+            .parse::<tokio_postgres::Config>()
+            .ok()
+            .map(|config| {
+                (
+                    config.get_user().map(str::to_owned),
+                    config.get_password().map(<[u8]>::to_vec),
+                    format!("{:?}", config.get_hosts()),
+                )
+            })
+    };
+    match (login(a), login(b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => a.trim() == b.trim(),
+    }
 }
 
 /// Equal for two nodes that differ only in node settings. Goes through [`serde_json::Value`] for its
@@ -105,6 +135,47 @@ mod tests {
     use crate::config::{ClusterConfig, RuleAction, WafAction};
     use serde_json::json;
     use std::collections::HashMap;
+
+    #[test]
+    fn a_telemetry_url_with_the_config_databases_login_is_not_shared() {
+        let mut panel = DitchConfig {
+            database_config_url: Some("postgres://ditch:secret@db.internal/ditch".to_string()),
+            ..DitchConfig::default()
+        };
+        for same in [
+            "postgres://ditch:secret@db.internal/ditch",
+            "postgresql://ditch:secret@db.internal/telemetry?sslmode=require",
+        ] {
+            panel.telemetry.postgres_url = Some(same.to_string());
+            let json = serde_json::to_string(&shared_config(&panel)).expect("json");
+            assert!(!json.contains("ditch:secret@"), "{same}");
+        }
+
+        let own = "postgres://telemetry:other@db.internal/ditch";
+        panel.telemetry.postgres_url = Some(own.to_string());
+        assert_eq!(
+            shared_config(&panel).telemetry.postgres_url.as_deref(),
+            Some(own)
+        );
+    }
+
+    #[test]
+    fn a_database_row_does_not_move_a_nodes_telemetry() {
+        let mut local = DitchConfig::default();
+        local.telemetry.postgres_url = Some("postgres://t:t@local/ditch".to_string());
+        let mut row = DitchConfig::default();
+        row.telemetry.postgres_url = Some("postgres://t:t@elsewhere/ditch".to_string());
+        row.telemetry.full_retention_hours = 48;
+
+        let merged = row.clone().for_node_from_database(&local);
+        assert_eq!(merged.telemetry.postgres_url, local.telemetry.postgres_url);
+        assert_eq!(merged.telemetry.full_retention_hours, 48);
+        assert_eq!(
+            row.for_node(&local).telemetry.postgres_url.as_deref(),
+            Some("postgres://t:t@elsewhere/ditch"),
+            "a panel push still carries it"
+        );
+    }
 
     fn domain_with_rules(rules: &[&str]) -> crate::config::DomainConfig {
         let mut domain: crate::config::DomainConfig = serde_json::from_value(json!({

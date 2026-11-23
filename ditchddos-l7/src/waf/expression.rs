@@ -412,13 +412,14 @@ impl Node {
     }
 }
 
-fn verdict(action: ExprAction) -> WafVerdict {
+fn verdict(action: ExprAction) -> Option<WafVerdict> {
     match action {
-        ExprAction::Pass => WafVerdict::Bypass,
-        ExprAction::Block => WafVerdict::Drop {
+        ExprAction::Pass => Some(WafVerdict::Bypass),
+        ExprAction::Allow => None,
+        ExprAction::Block => Some(WafVerdict::Drop {
             status: StatusCode::FORBIDDEN,
-        },
-        ExprAction::Challenge => WafVerdict::Challenge(None),
+        }),
+        ExprAction::Challenge => Some(WafVerdict::Challenge(None)),
     }
 }
 
@@ -429,18 +430,19 @@ pub struct ExpressionFilter;
 impl WafRule for ExpressionFilter {
     fn evaluate(&self, request: &WafRequest<'_>) -> Option<WafDecision> {
         let policy = &request.policy?.expression;
-        policy.rules.iter().find_map(|rule| {
+        for rule in &policy.rules {
             let action = if rule.when.holds(request, &policy.lfi) {
                 Some(rule.then)
             } else {
                 rule.otherwise
-            }?;
-            let verdict = verdict(action);
-            request
-                .settle(verdict)
-                .stops_pipeline()
-                .then(|| WafDecision::new(rule.id.clone(), verdict))
-        })
+            };
+            let Some(action) = action else { continue };
+            let verdict = verdict(action)?;
+            if request.settle(verdict).stops_pipeline() {
+                return Some(WafDecision::new(rule.id.clone(), verdict));
+            }
+        }
+        None
     }
 }
 
@@ -547,6 +549,19 @@ mod tests {
         let challenged = run(plan_rules(), "/", "Mozilla", "198.51.100.1:1").expect("challenged");
         assert_eq!(challenged.rule_id, "expr:suspect");
         assert_eq!(challenged.verdict, WafVerdict::Challenge(None));
+    }
+
+    #[test]
+    fn allow_ends_the_rules_without_skipping_later_checks() {
+        let rules = json!([
+            { "name": "only PL", "when": m("client_ip", "in", json!(["198.51.100.0/24"])),
+              "then": "allow", "else": "block" },
+            { "name": "never reached", "when": m("uri_path", "eq", json!("/")), "then": "block" },
+        ]);
+        assert!(run(rules.clone(), "/", "Mozilla", "198.51.100.1:1").is_none());
+        let other = run(rules, "/", "Mozilla", "203.0.113.1:1").expect("blocked");
+        assert_eq!(other.rule_id, "expr:only PL");
+        assert!(matches!(other.verdict, WafVerdict::Drop { .. }));
     }
 
     #[test]

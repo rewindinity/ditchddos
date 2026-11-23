@@ -391,8 +391,10 @@ async fn logs_live_in_daily_partitions_and_an_older_table_moves_over_in_chunks()
             "CREATE TABLE stats_full_logs_legacy (LIKE stats_full_logs INCLUDING DEFAULTS);
              INSERT INTO stats_full_logs_legacy (id, \"timestamp\", node_id, domain, client_ip,
                  method, url_path, action_taken, status_code)
-             SELECT -n, now(), 'n', 'd', '192.0.2.9', 'GET', '/', 'pass', 200
-             FROM generate_series(1, 120000) AS n",
+             SELECT -n, now() - (n % 10) * interval '1 day', 'n', 'd', '192.0.2.9', 'GET', '/',
+                 'pass', 200
+             FROM generate_series(1, 120000) AS n;
+             CREATE INDEX ON stats_full_logs_legacy (\"timestamp\")",
         )
         .await
         .expect("legacy rows");
@@ -410,6 +412,11 @@ async fn logs_live_in_daily_partitions_and_an_older_table_moves_over_in_chunks()
         .expect("legacy")
         .get(0);
     assert_eq!(legacy, None, "dropped once empty");
+    assert_eq!(
+        database.count("stats_full_logs_default").await,
+        0,
+        "older legacy days got partitions of their own"
+    );
 
     let tomorrow = now + Duration::from_secs(2 * 86_400);
     store

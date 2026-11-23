@@ -26,7 +26,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::time::Instant;
 use tokio_rustls::LazyConfigAcceptor;
-use tracing::{debug, trace, warn};
+use tracing::{debug, trace};
 
 /// How long a connection closed for idling or a stalled head may take to send a GOAWAY.
 const GRACEFUL_CLOSE: Duration = Duration::from_secs(1);
@@ -133,46 +133,6 @@ impl HttpLimits {
     }
 }
 
-/// Without descriptors or memory `accept` fails at once, and it would again on the next turn.
-const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
-const ACCEPT_LOG_INTERVAL: Duration = Duration::from_secs(1);
-
-#[derive(Default)]
-struct AcceptErrors {
-    logged: Option<Instant>,
-    unlogged: u64,
-}
-
-impl AcceptErrors {
-    /// Waits out an exhausted resource instead of spinning on it, and logs at most once a second.
-    async fn handle(&mut self, err: &std::io::Error, listener: &'static str) {
-        let exhausted = matches!(
-            err.raw_os_error(),
-            Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)
-        );
-        let now = Instant::now();
-        if self
-            .logged
-            .is_none_or(|at| now.duration_since(at) >= ACCEPT_LOG_INTERVAL)
-        {
-            warn!(
-                error = %err,
-                listener,
-                exhausted,
-                also_failed = self.unlogged,
-                "Failed to accept a TCP connection"
-            );
-            self.logged = Some(now);
-            self.unlogged = 0;
-        } else {
-            self.unlogged += 1;
-        }
-        if exhausted {
-            tokio::time::sleep(ACCEPT_RETRY_DELAY).await;
-        }
-    }
-}
-
 /// A connection admitted under the limits, with the client a PROXY header may name still to read.
 struct Admitted {
     slot: ConnectionSlot,
@@ -240,7 +200,7 @@ pub(crate) async fn run_http_tcp_listener(
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let local_fallback = listener.local_addr().ok();
-    let mut accept_errors = AcceptErrors::default();
+    let mut accept_errors = crate::net::AcceptErrors::default();
 
     loop {
         tokio::select! {
@@ -317,7 +277,7 @@ pub(crate) async fn run_https_tcp_listener(
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let local_fallback = listener.local_addr().ok();
-    let mut accept_errors = AcceptErrors::default();
+    let mut accept_errors = crate::net::AcceptErrors::default();
 
     loop {
         tokio::select! {

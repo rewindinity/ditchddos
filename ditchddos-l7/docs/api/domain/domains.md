@@ -70,6 +70,10 @@ One domain view. Errors: `404` no domain with that name.
 Only `domain` and `mode` are required; every other section takes its defaults. The new domain gets a
 Let's Encrypt certificate unless `tls` says otherwise. Reply: the domain view.
 
+`tls` is taken only from a session or a token with `certificates: write`; from any other token the
+stored setting stays (the default for a new domain). A custom pair the request changes must name
+files directly in `certs/custom/`, uploaded through the certificate routes.
+
 Errors: `409` the name is already configured; `422` not a valid domain name, an invalid backend,
 no HTTP or TLS version enabled, or another check the message names.
 
@@ -183,6 +187,9 @@ verified monitor's `GET` or `HEAD` gets a minimal answer that only says whether 
 | `verify_mode` | `ip_only` | How a monitor is recognised: `ip_only` (its address is in an `uptime` IP set), `ua_only` (a known monitor User-Agent) or `ip_and_ua` |
 | `healthcheck_path` | `/` | |
 | `cache_ttl_secs` | `5` | The backend is probed at most once in this long |
+
+A monitor checked by address (`ip_only` or `ip_and_ua`) on any domain lets every `uptime` set pass
+XDP on the whole node, so an API token needs `xdp: write` to switch one on where none was.
 
 ## `GET /api/upstreams`
 

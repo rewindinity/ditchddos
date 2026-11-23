@@ -356,6 +356,43 @@ pub(super) fn monotonic_ns() -> u64 {
         .saturating_add(now.tv_nsec as u64)
 }
 
+/// Up, non-loopback interfaces holding an IP address: where traffic for this host's listeners
+/// arrives. A bridge member or container veth holds none, and its traffic reaches the host through
+/// an interface that does.
+pub(super) fn addressed_interfaces() -> Vec<String> {
+    let mut names = Vec::new();
+    // SAFETY: `getifaddrs` hands back a list that stays valid until `freeifaddrs`; every pointer
+    // is checked for null, and `ifa_name` is a NUL-terminated string.
+    unsafe {
+        let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&raw mut list) != 0 {
+            return names;
+        }
+        let mut cursor = list;
+        while !cursor.is_null() {
+            let entry = &*cursor;
+            let flags = entry.ifa_flags;
+            let addressed = !entry.ifa_addr.is_null()
+                && matches!(
+                    i32::from((*entry.ifa_addr).sa_family),
+                    libc::AF_INET | libc::AF_INET6
+                );
+            if addressed
+                && flags & libc::IFF_UP as u32 != 0
+                && flags & libc::IFF_LOOPBACK as u32 == 0
+                && !entry.ifa_name.is_null()
+                && let Ok(name) = std::ffi::CStr::from_ptr(entry.ifa_name).to_str()
+                && !names.iter().any(|known| known == name)
+            {
+                names.push(name.to_owned());
+            }
+            cursor = entry.ifa_next;
+        }
+        libc::freeifaddrs(list);
+    }
+    names
+}
+
 /// The index stands in for an interface that went away since it was attached.
 pub(super) fn interface_index(name: &str) -> Option<u32> {
     let name = CString::new(name).ok()?;

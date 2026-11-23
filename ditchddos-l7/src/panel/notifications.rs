@@ -201,9 +201,12 @@ fn mentions(update: &WebhookUpdate) -> Result<Vec<Mention>, Refusal> {
 
 fn ntfy_config(update: NtfyUpdate, stored_list: &[NtfyConfig]) -> Result<NtfyConfig, Refusal> {
     let name = update.name.trim().to_owned();
+    let server_url = update.server_url.trim().trim_end_matches('/').to_owned();
+    // A stored secret only goes back to the server it was entered for.
     let old = stored(stored_list, &name, update.previous_name.as_deref(), |old| {
         &old.name
-    });
+    })
+    .filter(|old| old.server_url == server_url);
     let (access_token, username, password) = match update.auth {
         NtfyAuth::None => (None, None, None),
         NtfyAuth::Token => {
@@ -218,14 +221,17 @@ fn ntfy_config(update: NtfyUpdate, stored_list: &[NtfyConfig]) -> Result<NtfyCon
             let password = update
                 .password
                 .filter(|password| !password.is_empty())
-                .or_else(|| old.and_then(|old| old.password.clone()))
+                .or_else(|| {
+                    old.filter(|old| old.username.as_deref() == Some(user.as_str()))
+                        .and_then(|old| old.password.clone())
+                })
                 .ok_or_else(|| Refusal::unprocessable(format!("`{name}` needs a password")))?;
             (None, Some(user), Some(password))
         }
     };
     Ok(NtfyConfig {
         name,
-        server_url: update.server_url.trim().trim_end_matches('/').to_owned(),
+        server_url,
         topic: update.topic.trim().to_owned(),
         access_token,
         username,
@@ -245,10 +251,17 @@ fn ntfy_config(update: NtfyUpdate, stored_list: &[NtfyConfig]) -> Result<NtfyCon
 
 fn email_config(update: EmailUpdate, stored_list: &[EmailConfig]) -> Result<EmailConfig, Refusal> {
     let name = update.name.trim().to_owned();
+    let smtp_host = update.smtp_host.trim().to_owned();
+    let username = given(update.username);
     let old = stored(stored_list, &name, update.previous_name.as_deref(), |old| {
         &old.name
+    })
+    .filter(|old| {
+        old.smtp_host.eq_ignore_ascii_case(&smtp_host)
+            && old.smtp_port == update.smtp_port
+            && old.tls == update.tls
+            && old.username == username
     });
-    let username = given(update.username);
     let password = match &username {
         None => None,
         Some(_) => Some(
@@ -263,7 +276,7 @@ fn email_config(update: EmailUpdate, stored_list: &[EmailConfig]) -> Result<Emai
     };
     Ok(EmailConfig {
         name,
-        smtp_host: update.smtp_host.trim().to_owned(),
+        smtp_host,
         smtp_port: update.smtp_port,
         tls: update.tls,
         username,
@@ -440,5 +453,79 @@ impl Panel {
             .notifier
             .send_test(request.channel, request.name.as_deref())
             .await)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn ntfy(value: serde_json::Value, stored_list: &[NtfyConfig]) -> Result<NtfyConfig, Refusal> {
+        ntfy_config(serde_json::from_value(value).unwrap(), stored_list)
+    }
+
+    fn ok<T>(result: Result<T, Refusal>) -> T {
+        result.unwrap_or_else(|_| panic!("refused"))
+    }
+
+    fn email(
+        value: serde_json::Value,
+        stored_list: &[EmailConfig],
+    ) -> Result<EmailConfig, Refusal> {
+        email_config(serde_json::from_value(value).unwrap(), stored_list)
+    }
+
+    #[test]
+    fn ntfy_secret_stays_with_its_server() {
+        let phone = ok(ntfy(
+            json!({"name": "phone", "server_url": "https://ntfy.example", "topic": "t",
+                   "auth": "token", "access_token": "tk", "events": ["attack_l7"]}),
+            &[],
+        ));
+        let stored_list = [phone];
+        let kept = ok(ntfy(
+            json!({"name": "phone", "server_url": "https://ntfy.example/", "topic": "t",
+                   "auth": "token", "events": ["attack_l7"]}),
+            &stored_list,
+        ));
+        assert_eq!(kept.access_token.as_deref(), Some("tk"));
+        for server_url in ["http://ntfy.example", "https://attacker.example"] {
+            assert!(
+                ntfy(
+                    json!({"name": "copy", "previous_name": "phone", "server_url": server_url,
+                           "topic": "t", "auth": "token", "events": ["attack_l7"]}),
+                    &stored_list,
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn smtp_password_stays_with_its_relay() {
+        let base = json!({"name": "oncall", "smtp_host": "smtp.example.com", "smtp_port": 587,
+                          "tls": "starttls", "username": "alerts", "password": "pw",
+                          "from": "a@example.com", "to": ["b@example.com"], "events": ["attack_l7"]});
+        let stored_list = [ok(email(base.clone(), &[]))];
+        let mut same = base.clone();
+        same.as_object_mut().unwrap().remove("password");
+        same["smtp_host"] = json!("SMTP.example.com");
+        assert_eq!(
+            ok(email(same.clone(), &stored_list)).password.as_deref(),
+            Some("pw")
+        );
+        for (field, value) in [
+            ("smtp_host", json!("smtp.attacker.example")),
+            ("smtp_port", json!(2525)),
+            ("tls", json!("tls")),
+            ("username", json!("other")),
+        ] {
+            let mut changed = same.clone();
+            changed[field] = value;
+            changed["name"] = json!("copy");
+            changed["previous_name"] = json!("oncall");
+            assert!(email(changed, &stored_list).is_err(), "{field}");
+        }
     }
 }

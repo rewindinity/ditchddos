@@ -13,7 +13,7 @@ make -s -C "$l3" all build/datapath_test build/synproxy_peer build/xdp_pass.o
 cargo build --quiet --manifest-path "$l7/Cargo.toml" --bin ditchddos
 test_binary() {
 	cargo test --manifest-path "$l7/Cargo.toml" --test "$1" --no-run 2>&1 |
-		grep -o "target/debug/deps/$1-[0-9a-f]*" | head -n 1
+		grep -o "target/debug/[^ )]*/$1-[0-9a-f]*" | head -n 1
 }
 pinned_test=$(test_binary xdp_pinned)
 quic_test=$(test_binary quic_xdp)
@@ -34,7 +34,8 @@ install_with_libraries() {
 	done
 }
 
-for tool in bash ip mount ping curl sleep cat grep rm seq insmod mkdir sed env sysctl tc ls cp head tail stat chmod; do
+for tool in bash ip mount ping curl sleep cat grep rm seq insmod mkdir sed env sysctl tc ls cp head tail stat chmod \
+	setpriv ln; do
 	install_with_libraries "$(command -v "$tool")" "$root/usr/bin/$tool"
 done
 install_with_libraries "$l3/build/ditchddos-xdp" "$root/ditchddos/ditchddos-xdp"
@@ -48,6 +49,11 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 
 	-addext subjectAltName=DNS:e2e.test -keyout "$root/ditchddos/e2e.key" \
 	-out "$root/ditchddos/e2e.crt" 2>/dev/null
 cp "$l3/build/ditchddos_kern.o" "$root/ditchddos/"
+if [ -n "${PREVIOUS_L3:-}" ]; then
+	mkdir -p "$root/ditchddos/previous"
+	install_with_libraries "$PREVIOUS_L3/build/ditchddos-xdp" "$root/ditchddos/previous/ditchddos-xdp"
+	cp "$PREVIOUS_L3/build/ditchddos_kern.o" "$root/ditchddos/previous/"
+fi
 cp "$tests/vm-guest.sh" "$root/ditchddos/guest.sh"
 for module in drivers/net/veth net/sched/sch_ingress net/sched/cls_bpf; do
 	source=$modules/kernel/$module.ko

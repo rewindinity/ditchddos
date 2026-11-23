@@ -75,9 +75,14 @@ struct State {
     dirty: bool,
 }
 
+/// This node's file-backed stores, for [`ThreatStore::forget_unbanned`].
+static NODE_STORES: Mutex<Vec<std::sync::Weak<Inner>>> = Mutex::new(Vec::new());
+
 struct Inner {
     path: Option<PathBuf>,
     state: Mutex<State>,
+    /// Records a [`RecordingSink`] queued that its thread has not stored yet.
+    queued: std::sync::atomic::AtomicUsize,
 }
 
 /// Addresses that DitchDDoS banned for what they did, with how often and why. Each node keeps its
@@ -111,6 +116,7 @@ impl ThreatStore {
                     records,
                     dirty: false,
                 }),
+                queued: std::sync::atomic::AtomicUsize::new(0),
             }),
         }
     }
@@ -135,7 +141,12 @@ impl ThreatStore {
                 HashMap::new()
             }
         };
-        Self::with(Some(path), records)
+        let store = Self::with(Some(path), records);
+        NODE_STORES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(Arc::downgrade(&store.inner));
+        store
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
@@ -212,6 +223,22 @@ impl ThreatStore {
         self.state().records.get(&canonical(ip)).cloned()
     }
 
+    /// An unban is an operator saying the address is fine, so it is neither promoted nor reported
+    /// for what led to the ban. Every unban reaches [`crate::xdp::XdpControl::unban`], which calls
+    /// this for the node's stores.
+    pub fn forget_unbanned(ip: IpAddr) {
+        let stores: Vec<Arc<Inner>> = {
+            let mut stores = NODE_STORES
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            stores.retain(|store| store.strong_count() > 0);
+            stores.iter().filter_map(std::sync::Weak::upgrade).collect()
+        };
+        for inner in stores {
+            Self { inner }.remove(&[ip]);
+        }
+    }
+
     pub fn remove(&self, ips: &[IpAddr]) -> usize {
         let mut state = self.state();
         let removed = ips
@@ -232,12 +259,16 @@ impl ThreatStore {
 
     pub fn mark_promoted(&self, ips: &[IpAddr]) {
         let mut state = self.state();
+        let mut changed = false;
         for ip in ips {
-            if let Some(record) = state.records.get_mut(&canonical(*ip)) {
+            if let Some(record) = state.records.get_mut(&canonical(*ip))
+                && !record.promoted
+            {
                 record.promoted = true;
+                changed = true;
             }
         }
-        state.dirty = true;
+        state.dirty |= changed;
     }
 
     pub fn mark_reported(&self, ip: IpAddr, service: Service, now: u64) {
@@ -303,6 +334,18 @@ impl ThreatStore {
         due
     }
 
+    /// For shutdown: gives the recording thread up to `wait` to store what is queued, then
+    /// saves. Blocking.
+    pub fn flush_after_queue(&self, wait: std::time::Duration) {
+        let deadline = std::time::Instant::now() + wait;
+        while self.inner.queued.load(std::sync::atomic::Ordering::Acquire) > 0
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        self.flush();
+    }
+
     pub fn flush(&self) {
         let Some(path) = &self.inner.path else {
             return;
@@ -344,8 +387,19 @@ impl ThreatStore {
                         let _ = tokio::task::spawn_blocking(move || store.flush()).await;
                     }
                     _ = reports.tick() => {
-                        let settings = config.load().threats.clone();
-                        client.run_once(&store, &settings, crate::challenge::unix_now()).await;
+                        let snapshot = config.snapshot();
+                        let protected = crate::bans::guard_exempt_networks(
+                            &snapshot,
+                            &crate::bans::known_resolvers(),
+                        );
+                        client
+                            .run_once(
+                                &store,
+                                &snapshot.threats,
+                                &protected,
+                                crate::challenge::unix_now(),
+                            )
+                            .await;
                     }
                 }
             }
@@ -378,6 +432,10 @@ impl RecordingSink {
             .spawn(move || {
                 while let Ok((ip, reason, now)) = records.recv() {
                     recorder.record(ip, &reason, now);
+                    recorder
+                        .inner
+                        .queued
+                        .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
                 }
             });
         if let Err(err) = &spawned {
@@ -394,7 +452,11 @@ impl RecordingSink {
         let now = crate::challenge::unix_now();
         match &self.queue {
             Some(queue) => {
-                let _ = queue.try_send((ip, reason, now));
+                let queued = &self.store.inner.queued;
+                queued.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                if queue.try_send((ip, reason, now)).is_err() {
+                    queued.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                }
             }
             None => self.store.record(ip, &reason, now),
         }

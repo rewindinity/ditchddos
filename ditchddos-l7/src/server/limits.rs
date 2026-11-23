@@ -17,13 +17,75 @@ const MIN_DERIVED_CONNECTIONS: usize = 64;
 /// the descriptors that client connections, capped at the other half, leave.
 pub(crate) fn descriptors() -> &'static Arc<Semaphore> {
     static PERMITS: OnceLock<Arc<Semaphore>> = OnceLock::new();
-    PERMITS.get_or_init(|| {
-        let usable = soft_nofile().saturating_sub(RESERVED_DESCRIPTORS);
-        Arc::new(Semaphore::new(
-            usable
-                .saturating_sub(derived_max_connections())
-                .max(MIN_DERIVED_CONNECTIONS),
-        ))
+    PERMITS.get_or_init(|| Arc::new(Semaphore::new(descriptor_total())))
+}
+
+fn descriptor_total() -> usize {
+    static TOTAL: OnceLock<usize> = OnceLock::new();
+    *TOTAL.get_or_init(|| {
+        soft_nofile()
+            .saturating_sub(RESERVED_DESCRIPTORS)
+            .saturating_sub(derived_max_connections())
+            .max(MIN_DERIVED_CONNECTIONS)
+    })
+}
+
+/// The descriptors one client bucket may hold for static files at once, so that one client's
+/// HTTP/2 or HTTP/3 streams of slow reads cannot take what every other client needs. Backend
+/// sockets are bounded per client by `max_requests_per_client` instead, as a pooled socket
+/// outlives the request that opened it.
+fn client_descriptor_share() -> usize {
+    static SHARE: OnceLock<usize> = OnceLock::new();
+    *SHARE.get_or_init(|| (descriptor_total() / 8).max(16))
+}
+
+fn descriptor_holders() -> &'static DashMap<IpAddr, usize> {
+    static HOLDERS: OnceLock<DashMap<IpAddr, usize>> = OnceLock::new();
+    HOLDERS.get_or_init(DashMap::new)
+}
+
+/// A descriptor permit counted against its client's share until dropped.
+pub(crate) struct ClientDescriptor {
+    _permit: tokio::sync::OwnedSemaphorePermit,
+    client: IpAddr,
+}
+
+impl Drop for ClientDescriptor {
+    fn drop(&mut self) {
+        if let dashmap::Entry::Occupied(mut held) = descriptor_holders().entry(self.client) {
+            *held.get_mut() -= 1;
+            if *held.get() == 0 {
+                held.remove();
+            }
+        }
+    }
+}
+
+/// `None` when the node is out of descriptors or the client holds its share.
+pub(crate) fn client_descriptor(client: IpAddr) -> Option<ClientDescriptor> {
+    client_descriptor_within(client, client_descriptor_share())
+}
+
+fn client_descriptor_within(client: IpAddr, share: usize) -> Option<ClientDescriptor> {
+    let client = rate_bucket(client.to_canonical());
+    let mut held = descriptor_holders().entry(client).or_insert(0);
+    let permit = if *held < share {
+        Arc::clone(descriptors()).try_acquire_owned().ok()
+    } else {
+        None
+    };
+    let Some(permit) = permit else {
+        let empty = *held == 0;
+        drop(held);
+        if empty {
+            descriptor_holders().remove_if(&client, |_, held| *held == 0);
+        }
+        return None;
+    };
+    *held += 1;
+    Some(ClientDescriptor {
+        _permit: permit,
+        client,
     })
 }
 
@@ -273,6 +335,21 @@ pub fn raise_nofile_limit() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_client_holds_at_most_its_share_of_descriptors() {
+        let client: IpAddr = "2001:db8:44::1".parse().expect("ip");
+        let held: Vec<ClientDescriptor> = (0..3)
+            .map(|_| client_descriptor_within(client, 3).expect("within the share"))
+            .collect();
+        let same_network: IpAddr = "2001:db8:44::2".parse().expect("ip");
+        assert!(client_descriptor_within(same_network, 3).is_none());
+        let other: IpAddr = "198.51.100.44".parse().expect("ip");
+        drop(client_descriptor_within(other, 3).expect("others are unaffected"));
+        drop(held);
+        assert!(client_descriptor_within(client, 3).is_some());
+        assert!(!descriptor_holders().contains_key(&rate_bucket(other)));
+    }
     use crate::config::ConnectionFloodBan;
     use std::sync::Mutex;
 

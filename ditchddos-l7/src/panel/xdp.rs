@@ -85,7 +85,7 @@ impl Panel {
             "synproxy": config.xdp.synproxy,
             "quic": config.xdp.quic,
             "trusted_networks": config.xdp.trusted_networks,
-            "trusted_effective": crate::bans::admin_networks(&config)
+            "trusted_effective": crate::bans::guard_exempt_networks(&config, &crate::bans::known_resolvers())
                 .iter()
                 .map(ToString::to_string)
                 .collect::<Vec<_>>(),

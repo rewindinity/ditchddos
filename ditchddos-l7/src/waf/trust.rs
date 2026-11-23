@@ -2,6 +2,7 @@ use crate::metrics::ClientTable;
 use dashmap::DashMap;
 use dashmap::mapref::entry::Entry;
 use std::borrow::Borrow;
+use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -84,6 +85,8 @@ impl Eq for DomainClient {}
 
 #[derive(Debug, Clone, Copy, Default)]
 struct Standing {
+    /// Start of the current clean run; zero when never seen clean, or after a violation.
+    first_clean: u64,
     /// Zero when never seen clean, or after a violation.
     last_clean: u64,
     clean_until: u64,
@@ -101,19 +104,23 @@ pub(crate) struct TrustTracker {
 }
 
 impl TrustTracker {
+    /// `attacked` lists the domains under attack; it is called only when a sweep is due.
     pub(crate) fn note_clean(
-        &self,
+        self: &Arc<Self>,
         domain: &str,
         client: IpAddr,
         window_secs: u64,
         now: u64,
-        attacked: impl Fn(&str) -> bool,
+        attacked: impl FnOnce() -> HashSet<String>,
     ) {
         if self.len.load(Ordering::Relaxed) >= SWEEP_AT {
             self.sweep_if_due(now, attacked);
         }
         self.update(domain, client, |entry| {
             if entry.tainted_until <= now {
+                if entry.first_clean == 0 || entry.clean_until < now {
+                    entry.first_clean = now;
+                }
                 entry.last_clean = now;
                 entry.clean_until = now.saturating_add(window_secs);
             }
@@ -122,18 +129,30 @@ impl TrustTracker {
 
     pub(crate) fn note_violation(&self, domain: &str, client: IpAddr, window_secs: u64, now: u64) {
         self.update(domain, client, |entry| {
+            entry.first_clean = 0;
             entry.last_clean = 0;
             entry.clean_until = 0;
             entry.tainted_until = now.saturating_add(window_secs);
         });
     }
 
-    /// Whether the client was clean at some point in the `window_secs` before `since`.
-    pub(crate) fn is_trusted(&self, domain: &str, client: IpAddr, since: u64) -> bool {
+    /// Whether the client was clean at some point in the `window_secs` before `since`, in a clean
+    /// run that began at least `min_age_secs` before it.
+    pub(crate) fn is_trusted(
+        &self,
+        domain: &str,
+        client: IpAddr,
+        since: u64,
+        min_age_secs: u64,
+    ) -> bool {
         let key = (domain, super::rate_bucket(client));
         self.standing
             .get(&key as &dyn DomainClientKey)
-            .is_some_and(|entry| entry.last_clean != 0 && entry.clean_until >= since)
+            .is_some_and(|entry| {
+                entry.last_clean != 0
+                    && entry.clean_until >= since
+                    && entry.first_clean.saturating_add(min_age_secs) <= since
+            })
     }
 
     fn update(&self, domain: &str, client: IpAddr, apply: impl FnOnce(&mut Standing)) {
@@ -159,8 +178,9 @@ impl TrustTracker {
         apply(&mut entry);
     }
 
-    /// At most once per interval, so a table full of live entries is not walked on every request.
-    fn sweep_if_due(&self, now: u64, attacked: impl Fn(&str) -> bool) {
+    /// At most once per interval and off the request path, so a table full of live entries is not
+    /// walked on every request.
+    fn sweep_if_due(self: &Arc<Self>, now: u64, attacked: impl FnOnce() -> HashSet<String>) {
         let last = self.last_sweep.load(Ordering::Relaxed);
         if now < last.saturating_add(SWEEP_INTERVAL_SECS)
             || self
@@ -170,14 +190,22 @@ impl TrustTracker {
         {
             return;
         }
-        self.sweep(now, attacked);
+        let attacked = attacked();
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                let tracker = Arc::clone(self);
+                runtime.spawn_blocking(move || tracker.sweep(now, &attacked));
+            }
+            Err(_) => self.sweep(now, &attacked),
+        }
     }
 
-    fn sweep(&self, now: u64, attacked: impl Fn(&str) -> bool) {
+    fn sweep(&self, now: u64, attacked: &HashSet<String>) {
         let mut removed = 0;
         self.standing.retain(|key, entry| {
-            let keep =
-                attacked(key.domain()) || entry.clean_until > now || entry.tainted_until > now;
+            let keep = attacked.contains(key.domain())
+                || entry.clean_until > now
+                || entry.tainted_until > now;
             removed += usize::from(!keep);
             keep
         });
@@ -197,48 +225,65 @@ mod tests {
 
     #[test]
     fn a_client_seen_clean_before_the_attack_is_trusted_for_the_window() {
-        let tracker = TrustTracker::default();
-        tracker.note_clean("a.test", ip(), 300, 1_000, |_| false);
-        assert!(tracker.is_trusted("a.test", ip(), 1_200));
-        assert!(!tracker.is_trusted("a.test", ip(), 1_301));
-        assert!(!tracker.is_trusted("b.test", ip(), 1_200));
-        assert!(!tracker.is_trusted("a.test", "203.0.113.8".parse().unwrap(), 1_200));
+        let tracker = Arc::new(TrustTracker::default());
+        tracker.note_clean("a.test", ip(), 300, 1_000, HashSet::new);
+        assert!(tracker.is_trusted("a.test", ip(), 1_200, 0));
+        assert!(!tracker.is_trusted("a.test", ip(), 1_301, 0));
+        assert!(!tracker.is_trusted("b.test", ip(), 1_200, 0));
+        assert!(!tracker.is_trusted("a.test", "203.0.113.8".parse().unwrap(), 1_200, 0));
+    }
+
+    #[test]
+    fn standing_must_predate_the_activation_by_the_minimum_age() {
+        let tracker = Arc::new(TrustTracker::default());
+        tracker.note_clean("a.test", ip(), 300, 1_000, HashSet::new);
+        tracker.note_clean("a.test", ip(), 300, 1_250, HashSet::new);
+        tracker.note_clean("a.test", ip(), 300, 1_500, HashSet::new);
+        assert!(tracker.is_trusted("a.test", ip(), 1_600, 600));
+        assert!(!tracker.is_trusted("a.test", ip(), 1_599, 600));
+
+        let flood: IpAddr = "198.51.100.9".parse().unwrap();
+        tracker.note_clean("a.test", flood, 300, 1_595, HashSet::new);
+        assert!(!tracker.is_trusted("a.test", flood, 1_600, 600));
+
+        tracker.note_clean("a.test", ip(), 300, 2_000, HashSet::new);
+        assert!(!tracker.is_trusted("a.test", ip(), 2_100, 600));
     }
 
     #[test]
     fn a_violation_removes_standing_and_blocks_it_for_the_window() {
-        let tracker = TrustTracker::default();
-        tracker.note_clean("a.test", ip(), 300, 1_000, |_| false);
+        let tracker = Arc::new(TrustTracker::default());
+        tracker.note_clean("a.test", ip(), 300, 1_000, HashSet::new);
         tracker.note_violation("a.test", ip(), 300, 1_100);
-        assert!(!tracker.is_trusted("a.test", ip(), 1_200));
+        assert!(!tracker.is_trusted("a.test", ip(), 1_200, 0));
 
-        tracker.note_clean("a.test", ip(), 300, 1_200, |_| false);
-        assert!(!tracker.is_trusted("a.test", ip(), 1_300));
-        tracker.note_clean("a.test", ip(), 300, 1_401, |_| false);
-        assert!(tracker.is_trusted("a.test", ip(), 1_500));
+        tracker.note_clean("a.test", ip(), 300, 1_200, HashSet::new);
+        assert!(!tracker.is_trusted("a.test", ip(), 1_300, 0));
+        tracker.note_clean("a.test", ip(), 300, 1_401, HashSet::new);
+        assert!(tracker.is_trusted("a.test", ip(), 1_500, 0));
     }
 
     #[test]
     fn a_sweep_keeps_what_an_attack_may_still_need() {
-        let tracker = TrustTracker::default();
-        tracker.note_clean("a.test", ip(), 300, 1_000, |_| false);
-        tracker.note_clean("b.test", ip(), 300, 1_000, |_| false);
-        tracker.sweep(5_000, |domain| domain == "a.test");
-        assert!(tracker.is_trusted("a.test", ip(), 1_100));
-        assert!(!tracker.is_trusted("b.test", ip(), 1_100));
+        let tracker = Arc::new(TrustTracker::default());
+        tracker.note_clean("a.test", ip(), 300, 1_000, HashSet::new);
+        tracker.note_clean("b.test", ip(), 300, 1_000, HashSet::new);
+        tracker.sweep(5_000, &HashSet::from(["a.test".to_owned()]));
+        assert!(tracker.is_trusted("a.test", ip(), 1_100, 0));
+        assert!(!tracker.is_trusted("b.test", ip(), 1_100, 0));
     }
 
     #[test]
     fn sweeps_run_at_most_once_per_interval() {
-        let tracker = TrustTracker::default();
-        tracker.note_clean("a.test", ip(), 300, 1_000, |_| false);
-        tracker.sweep_if_due(2_000, |_| false);
+        let tracker = Arc::new(TrustTracker::default());
+        tracker.note_clean("a.test", ip(), 300, 1_000, HashSet::new);
+        tracker.sweep_if_due(2_000, HashSet::new);
         assert!(tracker.standing.is_empty());
 
-        tracker.note_clean("a.test", ip(), 300, 1_000, |_| false);
-        tracker.sweep_if_due(2_001, |_| false);
+        tracker.note_clean("a.test", ip(), 300, 1_000, HashSet::new);
+        tracker.sweep_if_due(2_001, HashSet::new);
         assert_eq!(tracker.standing.len(), 1);
-        tracker.sweep_if_due(2_000 + SWEEP_INTERVAL_SECS, |_| false);
+        tracker.sweep_if_due(2_000 + SWEEP_INTERVAL_SECS, HashSet::new);
         assert!(tracker.standing.is_empty());
     }
 }

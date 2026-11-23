@@ -40,6 +40,11 @@ const H2_CONNECTION_WINDOW: u32 = H2_STREAM_WINDOW * 256;
 /// Streams one client bucket may hold on a shared HTTP/2 connection. Past it, the client's
 /// requests go over HTTP/1.1 connections of their own.
 const H2_STREAMS_PER_CLIENT: usize = 32;
+/// Streams all clients together may hold on the shared connection: half of 100, the smallest
+/// `SETTINGS_MAX_CONCURRENT_STREAMS` origins commonly send (nginx 128), so buckets that each stay
+/// within their share cannot fill the peer's slots and queue everyone else behind unread streams.
+/// Past it, requests go over HTTP/1.1.
+const H2_SHARED_STREAMS: usize = 50;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UpstreamScheme {
@@ -502,13 +507,20 @@ struct H2Share {
 impl Drop for H2Share {
     fn drop(&mut self) {
         let mut shares = self.origin.h2_shares();
-        if let Some(held) = shares.get_mut(&self.client) {
+        if let Some(held) = shares.clients.get_mut(&self.client) {
             *held -= 1;
             if *held == 0 {
-                shares.remove(&self.client);
+                shares.clients.remove(&self.client);
             }
+            shares.total -= 1;
         }
     }
+}
+
+#[derive(Default)]
+struct H2Shares {
+    clients: HashMap<IpAddr, usize>,
+    total: usize,
 }
 
 /// The connections to one origin: idle HTTP/1.1 sockets and at most one multiplexed HTTP/2
@@ -517,7 +529,7 @@ pub struct OriginPool {
     origin: UpstreamOrigin,
     idle: Mutex<VecDeque<IdleConn>>,
     h2: Mutex<Option<SharedH2>>,
-    h2_shares: Mutex<HashMap<IpAddr, usize>>,
+    h2_shares: Mutex<H2Shares>,
     /// Held while dialing an origin known to speak HTTP/2, so a burst opens one connection.
     h2_dial: tokio::sync::Mutex<()>,
     speaks_h2: AtomicBool,
@@ -541,20 +553,25 @@ impl OriginPool {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn h2_shares(&self) -> std::sync::MutexGuard<'_, HashMap<IpAddr, usize>> {
+    fn h2_shares(&self) -> std::sync::MutexGuard<'_, H2Shares> {
         self.h2_shares
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// `None` when the client already holds its share of the shared connection.
+    /// `None` when the client already holds its share of the shared connection, or all clients
+    /// together hold the connection's.
     fn take_h2_share(self: &Arc<Self>, client: IpAddr) -> Option<H2Share> {
         let mut shares = self.h2_shares();
-        let held = shares.entry(client).or_default();
+        if shares.total >= H2_SHARED_STREAMS {
+            return None;
+        }
+        let held = shares.clients.entry(client).or_default();
         if *held >= H2_STREAMS_PER_CLIENT {
             return None;
         }
         *held += 1;
+        shares.total += 1;
         Some(H2Share {
             origin: Arc::clone(self),
             client,
@@ -658,6 +675,7 @@ pub struct UpstreamPool {
     custom_tls_config: Option<Arc<rustls::ClientConfig>>,
     tls_configs: Arc<TlsConfigMap>,
     connections_created: Arc<AtomicU64>,
+    outbound_policy: bool,
 }
 
 impl std::fmt::Debug for UpstreamPool {
@@ -689,7 +707,15 @@ impl UpstreamPool {
             custom_tls_config: None,
             tls_configs: Arc::default(),
             connections_created: Arc::new(AtomicU64::new(0)),
+            outbound_policy: false,
         }
+    }
+
+    /// For destinations an API token may choose, see [`crate::net::connect_tcp_outbound`].
+    #[must_use]
+    pub fn with_outbound_policy(mut self) -> Self {
+        self.outbound_policy = true;
+        self
     }
 
     #[must_use]
@@ -938,9 +964,18 @@ impl UpstreamPool {
                 io,
                 _descriptor: descriptor,
             };
-            let tcp = crate::net::connect_tcp_cached(&origin.host, origin.port)
-                .await
-                .map_err(ProxyError::ConnectIo)?;
+            let tcp = if self.outbound_policy {
+                crate::net::connect_tcp_outbound(&origin.host, origin.port).await
+            } else {
+                crate::net::connect_tcp_cached(&origin.host, origin.port).await
+            }
+            .map_err(ProxyError::ConnectIo)?;
+            if tcp.peer_addr().is_ok_and(crate::net::is_admin_listener) {
+                return Err(ProxyError::ConnectIo(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "the backend is this node's panel, cluster or metrics listener",
+                )));
+            }
             let _ = tcp.set_nodelay(true);
 
             match tls_cfg {
@@ -1295,9 +1330,31 @@ mod share_tests {
         drop(held);
         assert!(origin.take_h2_share(client).is_some());
         assert!(
-            origin.h2_shares().len() <= 1,
+            origin.h2_shares().clients.len() <= 1,
             "released clients leave the table"
         );
+    }
+
+    #[test]
+    fn clients_together_hold_at_most_the_shared_connections_share() {
+        let origin = Arc::new(OriginPool::new(UpstreamOrigin {
+            scheme: UpstreamScheme::Https,
+            host: "backend.example".to_string(),
+            port: 443,
+            tls: UpstreamTls::default(),
+        }));
+        let held: Vec<H2Share> = (0..H2_SHARED_STREAMS)
+            .map(|n| {
+                let client = IpAddr::from([2001, 0xdb8, 0, n as u16, 0, 0, 0, 1]);
+                origin.take_h2_share(client).expect("within the total")
+            })
+            .collect();
+        let late: IpAddr = "198.51.100.1".parse().expect("ip");
+        assert!(origin.take_h2_share(late).is_none());
+
+        drop(held);
+        assert_eq!(origin.h2_shares().total, 0);
+        assert!(origin.take_h2_share(late).is_some());
     }
 }
 

@@ -59,13 +59,16 @@ The settings in force for each domain are listed in `GET /api/under-attack` (`au
 While the mode is on for a domain:
 
 - Clients without a clearance get the mode's `challenge`, or `403` with `new_client_policy: drop`.
-  Clients seen without a violation in the `trusted_window_secs` before the mode turned on, and
-  addresses in `bypass_sets`, are left alone; `bypass_paths` get `api_paths_action`.
+  Clients seen without a violation in the `trusted_window_secs` before the mode turned on, in a
+  clean run that began at least `trusted_min_age_secs` before it, and addresses in `bypass_sets`,
+  are left alone; `bypass_paths` get `api_paths_action`.
 - With `require_fresh`, clearances from before the mode turned on are refused.
 - The proof of work needs `pow_extra_zeros` more zero digits.
 - Rate limits are multiplied by `rate_limit_factor`.
 - A client served `unsolved_challenges` challenges within `unsolved_window_secs` without solving one
-  is banned for `unsolved_ban_secs`.
+  is banned for `unsolved_ban_secs`. Only challenges it could have solved count: HTTPS top-level
+  navigations not sent from another site. A client that showed a clearance is not counted for the
+  next `unsolved_window_secs`.
 - The cache serves stale entries for longer, and with `cache_anonymous_html_secs` caches HTML for
   visitors without cookies.
 - With the global `xdp.synproxy: on`, the node's XDP SYN proxy is forced on, and `xdp.limits`

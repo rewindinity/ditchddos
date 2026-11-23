@@ -2,6 +2,7 @@ mod antibot;
 mod body;
 mod decode;
 mod expression;
+mod induced;
 pub mod inject;
 pub mod lfi;
 mod network;
@@ -187,6 +188,7 @@ pub struct WafEngine {
     scans: Arc<scan::ScanTracker>,
     trust: Arc<trust::TrustTracker>,
     unsolved: Arc<unsolved::UnsolvedTracker>,
+    induced: Arc<induced::InducedTracker>,
 }
 
 impl Default for WafEngine {
@@ -201,6 +203,7 @@ impl Default for WafEngine {
             scans: Arc::default(),
             trust: Arc::default(),
             unsolved: Arc::default(),
+            induced: Arc::default(),
         }
     }
 }
@@ -340,6 +343,12 @@ impl WafEngine {
 
     /// Counts a `404` the backend or a static root answered. A client that reaches the threshold is
     /// banned, which XDP then enforces where it is active.
+    /// Whether a refusal or 404 of a request that `foreign` says another page chose is spared the
+    /// ban and the scan count. Each one counts, and past a limit per window it is not.
+    pub(crate) fn spares_induced(&self, foreign: bool, client: IpAddr) -> bool {
+        foreign && self.induced.spare(client, unix_now())
+    }
+
     pub(crate) fn note_not_found(&self, ctx: &RequestContext) {
         let Some(domain) = ctx.domain() else { return };
         let settings = domain
@@ -378,13 +387,13 @@ impl WafEngine {
         }
     }
 
-    pub(crate) fn enforce_ban(
+    /// The ban L7 must enforce for `client`, if any. XDP sees only the proxy, so a client behind
+    /// one is never dropped at L3; any other is, while XDP enforces.
+    pub(crate) fn ban_at_l7(
         &self,
-        req: &Request<ReqBody>,
-        ctx: &RequestContext,
-    ) -> Option<(Response<RespBody>, WafDecision)> {
-        let client = ctx.client();
-        // XDP sees only the proxy, so a client behind one is never dropped at L3.
+        client: &crate::server::metadata::ClientAddress,
+        config: &DitchConfig,
+    ) -> Option<BanPreset> {
         let at_l3 = self
             .ban_lookup
             .as_ref()
@@ -393,9 +402,7 @@ impl WafEngine {
             return None;
         }
         let client_ip = client.ip;
-        let config = ctx.config();
-        let preset = self
-            .ban_lookup
+        self.ban_lookup
             .as_ref()
             .and_then(|lookup| {
                 if client.proxy.is_some() {
@@ -410,7 +417,17 @@ impl WafEngine {
                     .as_ref()
                     .filter(|manual| manual.blocks(client_ip, &config.node_id, unix_now()))
                     .map(|_| BanPreset::Manual)
-            })?;
+            })
+    }
+
+    pub(crate) fn enforce_ban(
+        &self,
+        req: &Request<ReqBody>,
+        ctx: &RequestContext,
+    ) -> Option<(Response<RespBody>, WafDecision)> {
+        let client = ctx.client();
+        let client_ip = client.ip;
+        let preset = self.ban_at_l7(client, ctx.config())?;
 
         let ray_id = RayId::generate();
         debug!(%ray_id, %client_ip, ?preset, host = ctx.host(), "Rejected a banned client at L7");
@@ -512,8 +529,13 @@ impl WafEngine {
                 ban_secs,
                 preset,
             } => {
-                // Banning a trusted proxy would cut off every client behind it.
-                if ban_secs > 0 && !ctx.client().is_trusted_proxy {
+                // Banning a trusted proxy would cut off every client behind it, and a single request
+                // a browser sent on another page's behalf would ban whoever that page chose.
+                if ban_secs > 0
+                    && !ctx.client().is_trusted_proxy
+                    && (preset == BanPreset::RateLimit
+                        || !self.spares_induced(chosen_by_another_page(req.headers()), client_ip))
+                {
                     self.ban_sink.ban_for_rule(
                         BanRequest {
                             ip: client_ip,
@@ -635,7 +657,19 @@ fn scan_form(
         let prefix = &prefix[..limit];
         let fields: Vec<&[u8]> = match form {
             FormKind::UrlEncoded => lfi::query_fields(prefix).collect(),
-            FormKind::Multipart(boundary) => lfi::multipart_fields(prefix, boundary).collect(),
+            FormKind::Multipart(boundaries) => {
+                let (mut fields, mut split) = (Vec::new(), false);
+                for boundary in boundaries {
+                    if lfi::find(prefix, format!("--{boundary}").as_bytes()).is_some() {
+                        split = true;
+                        fields.extend(lfi::multipart_fields(prefix, boundary));
+                    }
+                }
+                if !split {
+                    fields.push(prefix);
+                }
+                fields
+            }
         };
         split.push((limit, fields.clone()));
         fields
@@ -664,7 +698,9 @@ fn scan_form(
 
 enum FormKind {
     UrlEncoded,
-    Multipart(String),
+    /// Each boundary a backend might use. A body that none of them splits is inspected as a
+    /// single value.
+    Multipart(Vec<String>),
 }
 
 impl FormKind {
@@ -674,8 +710,12 @@ impl FormKind {
         if essence.eq_ignore_ascii_case("application/x-www-form-urlencoded") {
             Some(Self::UrlEncoded)
         } else if essence.eq_ignore_ascii_case("multipart/form-data") {
-            lfi::multipart_boundary(content_type)
-                .map(|boundary| Self::Multipart(boundary.to_owned()))
+            Some(Self::Multipart(
+                lfi::multipart_boundaries(content_type)
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+            ))
         } else {
             None
         }
@@ -701,6 +741,43 @@ pub(crate) fn without_body_for_head(
         *resp.body_mut() = empty_response_body();
     }
     resp
+}
+
+/// Browsers mark requests a page made them send, always with all three fetch metadata headers and
+/// in combinations a browser can produce. A client that sets them itself is still refused, and is
+/// spared the ban only up to [`WafEngine::spares_induced`]'s limit.
+pub(crate) fn chosen_by_another_page(headers: &http::HeaderMap) -> bool {
+    let value = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_ascii_lowercase)
+    };
+    let (Some(site), Some(mode), Some(dest)) = (
+        value("sec-fetch-site"),
+        value("sec-fetch-mode"),
+        value("sec-fetch-dest"),
+    ) else {
+        return false;
+    };
+    let site_known = matches!(
+        site.as_str(),
+        "cross-site" | "same-site" | "same-origin" | "none"
+    );
+    let mode_known = matches!(
+        mode.as_str(),
+        "cors" | "navigate" | "no-cors" | "same-origin" | "websocket"
+    );
+    let navigable = matches!(
+        dest.as_str(),
+        "document" | "iframe" | "frame" | "embed" | "object"
+    );
+    if !site_known || !mode_known || (mode == "navigate") != navigable {
+        return false;
+    }
+    let cross = site == "cross-site" || site == "same-site";
+    let subresource = dest != "document" && dest != "empty";
+    cross || subresource
 }
 
 #[cfg(test)]
@@ -1113,6 +1190,111 @@ mod tests {
                 preset: BanPreset::DitchDdos,
             }]
         );
+    }
+
+    #[test]
+    fn full_drop_from_another_page_is_refused_without_a_ban() {
+        let sink = Arc::new(RecordingSink::default());
+        let engine = WafEngine::new()
+            .with_ban_sink(sink.clone())
+            .with_rule(always(
+                "path:sensitive-file",
+                WafVerdict::FullDrop {
+                    status: StatusCode::FORBIDDEN,
+                    ban_secs: 3600,
+                    preset: BanPreset::DitchDdos,
+                },
+            ));
+        let ctx = context("192.0.2.9:1000");
+        let with = |marks: &[(&'static str, &'static str)]| {
+            let mut req = get_request();
+            for (name, value) in marks {
+                req.headers_mut()
+                    .insert(*name, http::HeaderValue::from_static(value));
+            }
+            req
+        };
+        for marks in [
+            [
+                ("sec-fetch-site", "cross-site"),
+                ("sec-fetch-mode", "navigate"),
+                ("sec-fetch-dest", "document"),
+            ],
+            [
+                ("sec-fetch-site", "same-site"),
+                ("sec-fetch-mode", "cors"),
+                ("sec-fetch-dest", "empty"),
+            ],
+            [
+                ("sec-fetch-site", "same-origin"),
+                ("sec-fetch-mode", "no-cors"),
+                ("sec-fetch-dest", "image"),
+            ],
+        ] {
+            let resp = engine
+                .enforce(&with(&marks), &ctx)
+                .response
+                .expect("rejected");
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        }
+        assert!(sink.bans().is_empty());
+
+        for marks in [
+            &[("sec-fetch-dest", "image")][..],
+            &[
+                ("sec-fetch-site", "cross-site"),
+                ("sec-fetch-mode", "navigate"),
+                ("sec-fetch-dest", "image"),
+            ],
+            &[
+                ("sec-fetch-site", "same-origin"),
+                ("sec-fetch-mode", "navigate"),
+                ("sec-fetch-dest", "document"),
+            ],
+        ] {
+            let ctx = context("192.0.2.10:1000");
+            engine
+                .enforce(&with(marks), &ctx)
+                .response
+                .expect("rejected");
+        }
+        assert_eq!(
+            sink.bans().len(),
+            3,
+            "incomplete, impossible or own-page marks"
+        );
+    }
+
+    #[test]
+    fn marks_of_another_page_spare_a_client_only_up_to_a_limit() {
+        let sink = Arc::new(RecordingSink::default());
+        let engine = WafEngine::new()
+            .with_ban_sink(sink.clone())
+            .with_rule(always(
+                "path:sensitive-file",
+                WafVerdict::FullDrop {
+                    status: StatusCode::FORBIDDEN,
+                    ban_secs: 3600,
+                    preset: BanPreset::DitchDdos,
+                },
+            ));
+        let ctx = context("192.0.2.11:1000");
+        let mut req = get_request();
+        for (name, value) in [
+            ("sec-fetch-site", "cross-site"),
+            ("sec-fetch-mode", "no-cors"),
+            ("sec-fetch-dest", "image"),
+        ] {
+            req.headers_mut()
+                .insert(name, http::HeaderValue::from_static(value));
+        }
+        let mut refused = 0;
+        while sink.bans().is_empty() {
+            engine.enforce(&req, &ctx).response.expect("rejected");
+            refused += 1;
+            assert!(refused <= 100, "never banned");
+        }
+        assert!(refused > 10, "a page's few requests are spared");
     }
 
     #[test]

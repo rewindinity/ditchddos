@@ -605,7 +605,11 @@ fn bad_settings_are_configuration_errors() {
 
 #[tokio::test]
 async fn a_client_seen_clean_before_the_attack_is_not_challenged_and_a_stranger_is() {
-    let edge = Edge::start(|config| config.under_attack.trusted_window_secs = 300).await;
+    let edge = Edge::start(|config| {
+        config.under_attack.trusted_window_secs = 300;
+        config.under_attack.trusted_min_age_secs = 0;
+    })
+    .await;
     edge.get(CLIENT_IP, "/", None)
         .await
         .assert_reached_backend();
@@ -621,8 +625,23 @@ async fn a_client_seen_clean_before_the_attack_is_not_challenged_and_a_stranger_
 }
 
 #[tokio::test]
-async fn standing_cannot_be_earned_during_the_attack() {
+async fn standing_earned_just_before_an_activation_does_not_count() {
     let edge = Edge::start(|config| config.under_attack.trusted_window_secs = 300).await;
+    edge.get(CLIENT_IP, "/", None)
+        .await
+        .assert_reached_backend();
+
+    edge.switch(Switch::On, now());
+    assert!(edge.get(CLIENT_IP, "/", None).await.text().contains(NOTICE));
+}
+
+#[tokio::test]
+async fn standing_cannot_be_earned_during_the_attack() {
+    let edge = Edge::start(|config| {
+        config.under_attack.trusted_window_secs = 300;
+        config.under_attack.trusted_min_age_secs = 0;
+    })
+    .await;
     edge.switch(Switch::On, now());
     let first = edge.get(CLIENT_IP, "/", None).await;
     assert_eq!(first.status, StatusCode::FORBIDDEN);
@@ -635,7 +654,11 @@ async fn standing_cannot_be_earned_during_the_attack() {
 
 #[tokio::test]
 async fn a_violation_before_the_attack_costs_the_client_its_standing() {
-    let edge = Edge::start(|config| config.under_attack.trusted_window_secs = 300).await;
+    let edge = Edge::start(|config| {
+        config.under_attack.trusted_window_secs = 300;
+        config.under_attack.trusted_min_age_secs = 0;
+    })
+    .await;
     edge.get(CLIENT_IP, "/", None)
         .await
         .assert_reached_backend();
@@ -650,6 +673,7 @@ async fn a_violation_before_the_attack_costs_the_client_its_standing() {
 async fn a_new_client_policy_of_drop_refuses_without_a_puzzle() {
     let edge = Edge::start(|config| {
         config.under_attack.trusted_window_secs = 300;
+        config.under_attack.trusted_min_age_secs = 0;
         config.under_attack.new_client_policy = NewClientPolicy::Drop;
     })
     .await;
@@ -701,6 +725,31 @@ async fn a_client_that_keeps_ignoring_challenges_is_banned_and_one_that_solves_t
         assert!(page.text().contains("challenge_salt"), "{page:?}");
     }
     assert_eq!(edge.bans.bans(10).total, 1);
+}
+
+#[tokio::test]
+async fn requests_another_page_makes_are_challenged_but_never_get_the_visitor_banned() {
+    let edge = Edge::start(|config| config.under_attack.unsolved_challenges = 3).await;
+    edge.switch(Switch::On, now());
+    let visitor = "127.0.0.4";
+    for _ in 0..10 {
+        // What an iframe on another site's page sends for every visitor who opens that page.
+        let req = Request::builder()
+            .uri("/")
+            .header(HOST, HOST_NAME)
+            .header(USER_AGENT, BROWSER)
+            .header("sec-fetch-site", "cross-site")
+            .header("sec-fetch-mode", "navigate")
+            .header("sec-fetch-dest", "iframe")
+            .body(Full::new(Bytes::new()))
+            .expect("request");
+        let page = edge.send(visitor, req).await;
+        assert!(
+            page.text().contains("challenge_salt"),
+            "still challenged: {page:?}"
+        );
+    }
+    assert_eq!(edge.bans.bans(10).total, 0);
 }
 
 #[tokio::test]

@@ -116,6 +116,8 @@ pub fn zip_entries(archive: &[u8], limit: u64) -> Result<Vec<(String, Vec<u8>)>,
     let mut at = u32_at(archive, end + 16).ok_or_else(damaged)? as usize;
     let mut entries = Vec::with_capacity(count);
     let mut total = 0u64;
+    // Central entries that share local data would count it once each but copy it again each time.
+    let mut locals = std::collections::HashSet::new();
     for _ in 0..count {
         if u32_at(archive, at) != Some(ZIP_CENTRAL) {
             return Err(damaged());
@@ -138,7 +140,11 @@ pub fn zip_entries(archive: &[u8], limit: u64) -> Result<Vec<(String, Vec<u8>)>,
         if total > limit {
             return Err(format!("it unpacks to more than {limit} bytes"));
         }
-        if u32_at(archive, local) != Some(ZIP_LOCAL) {
+        if u32_at(archive, local) != Some(ZIP_LOCAL) || !locals.insert(local) {
+            return Err(damaged());
+        }
+        // A stored entry is copied as it sits, so its declared size must be what is copied.
+        if method == 0 && compressed as u64 != size {
             return Err(damaged());
         }
         let start = local
@@ -216,6 +222,38 @@ pub mod tests {
         out.extend_from_slice(&start.to_le_bytes());
         out.extend_from_slice(&[0; 2]);
         out
+    }
+
+    /// Byte offsets of the central directory entries.
+    fn central_entries(archive: &[u8]) -> Vec<usize> {
+        (0..archive.len().saturating_sub(4))
+            .filter(|at| u32_at(archive, *at) == Some(ZIP_CENTRAL))
+            .collect()
+    }
+
+    #[test]
+    fn stored_entries_and_shared_local_data_cannot_pass_the_limit() {
+        let body = vec![b'1'; 4096];
+        let archive = zip(&[("a.cidr", &body), ("b.cidr", &body)]);
+        let central = central_entries(&archive);
+        assert_eq!(central.len(), 2);
+
+        let mut stored = archive.clone();
+        stored[central[0] + 10..central[0] + 12].copy_from_slice(&0u16.to_le_bytes());
+        stored[central[0] + 24..central[0] + 28].copy_from_slice(&1u32.to_le_bytes());
+        assert!(
+            zip_entries(&stored, 10_000).is_err(),
+            "declared 1 byte, copies more"
+        );
+
+        let mut shared = archive.clone();
+        shared[central[1] + 42..central[1] + 46].copy_from_slice(&0u32.to_le_bytes());
+        assert!(
+            zip_entries(&shared, 10_000).is_err(),
+            "two entries, one local file"
+        );
+
+        assert_eq!(zip_entries(&archive, 10_000).expect("intact").len(), 2);
     }
 
     #[test]

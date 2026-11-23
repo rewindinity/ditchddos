@@ -67,8 +67,9 @@ Errors: `404` no such domain.
 ## `PUT /api/domains/{name}/certificate`
 
 Uploads a certificate and its key, and switches the domain to `custom` mode with them. The files are
-written to `certs/custom/` as `<domain>.pem` and `<domain>.key` (`wildcard.` for a leading `*.`),
-readable by the service only.
+written to `certs/custom/` as `<domain>.pem` and `<domain>.key` (`_wildcard_.` for a leading `*.`),
+readable by the service only. An upload whose files another domain's `custom` configuration already
+uses is refused with `409`.
 
 ```json
 {

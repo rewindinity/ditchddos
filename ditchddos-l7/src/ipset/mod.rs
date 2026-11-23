@@ -18,8 +18,8 @@ use ip_network::IpNetwork;
 pub use algebra::{RangeSet, range_to_networks};
 pub(crate) use parser::{CidrLine, classify_cidr_line};
 pub use parser::{
-    InvalidCidrLine, MAX_SET_PREFIXES, ParsedCidrList, cidr_list_acceptable, parse_cidr_entry,
-    parse_cidr_list, parse_range_entry,
+    InvalidCidrLine, MAX_NODE_PREFIXES, MAX_SET_PREFIXES, ParsedCidrList, cidr_list_acceptable,
+    cidr_list_prefixes, parse_cidr_entry, parse_cidr_list, parse_range_entry,
 };
 pub use snapshot::{IpSetCategory, IpSetInfo, IpSetLookup, IpSetSnapshot};
 
@@ -381,6 +381,7 @@ fn build_snapshot(
     for (category, dir) in sources {
         load_category(*category, dir, xdp_only, parsed, &mut loaded)?;
     }
+    keep_within_node_budget(&mut loaded);
     let listed: std::collections::HashSet<&Path> =
         loaded.iter().map(|set| set.info.path.as_path()).collect();
     parsed
@@ -418,6 +419,67 @@ fn build_snapshot(
     );
 
     Ok((snapshot, report))
+}
+
+/// Prefixes per set file as of the last build, for [`upload_within_node_budget`].
+static NODE_SET_PREFIXES: std::sync::Mutex<Option<HashMap<PathBuf, usize>>> =
+    std::sync::Mutex::new(None);
+
+/// Leaves out of the L7 table, in load order, every set that would take the node past
+/// [`MAX_NODE_PREFIXES`], so the rest still load; a failed build would keep any change out.
+fn keep_within_node_budget(loaded: &mut [LoadedSet]) {
+    let counts = keep_within(loaded, MAX_NODE_PREFIXES);
+    *NODE_SET_PREFIXES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(counts);
+}
+
+fn keep_within(loaded: &mut [LoadedSet], limit: usize) -> HashMap<PathBuf, usize> {
+    let mut total = 0usize;
+    let mut counts = HashMap::new();
+    for set in loaded.iter_mut() {
+        let len = set.networks.len();
+        if total + len > limit {
+            tracing::error!(
+                set = set.info.name,
+                prefixes = len,
+                limit,
+                "Left an IP set out of the L7 table: this node's sets together would pass the limit"
+            );
+            set.networks = Arc::from([]);
+            counts.insert(set.info.path.clone(), 0);
+            continue;
+        }
+        total += len;
+        counts.insert(set.info.path.clone(), len);
+    }
+    counts
+}
+
+/// Whether a set file of `prefixes` at `path` keeps the node within [`MAX_NODE_PREFIXES`], counting
+/// the other files as the last build loaded them. Without a build yet, only the file counts.
+#[must_use]
+pub fn upload_within_node_budget(path: &Path, prefixes: usize) -> bool {
+    let counts = NODE_SET_PREFIXES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    fits(counts.as_ref(), path, prefixes, MAX_NODE_PREFIXES)
+}
+
+fn fits(
+    counts: Option<&HashMap<PathBuf, usize>>,
+    path: &Path,
+    prefixes: usize,
+    limit: usize,
+) -> bool {
+    let others: usize = counts.map_or(0, |counts| {
+        counts
+            .iter()
+            .filter(|(known, _)| known.as_path() != path)
+            .map(|(_, count)| count)
+            .sum()
+    });
+    others + prefixes <= limit
 }
 
 fn load_category(
@@ -546,18 +608,14 @@ pub(crate) fn read_networks_with(
         } else {
             &text
         };
-        let cost = match classify_cidr_line(text) {
-            CidrLine::Network(_) => 1,
-            CidrLine::Range(start, end) => algebra::range_cover_len(start, end).unwrap_or(0),
-            CidrLine::Blank | CidrLine::Invalid(_) => 0,
-        };
-        if count + cost > MAX_SET_PREFIXES {
+        let classified = classify_cidr_line(text);
+        if count + classified.cost() > MAX_SET_PREFIXES {
             return Err(IpSetError::TooManyPrefixes {
                 path: path.to_path_buf(),
                 limit: MAX_SET_PREFIXES,
             });
         }
-        match classify_cidr_line(text) {
+        match classified {
             CidrLine::Blank => {}
             CidrLine::Network(network) => {
                 count += 1;
@@ -714,6 +772,42 @@ pub fn asn_set_name(raw: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sets_past_the_node_budget_are_left_out_and_uploads_counted_against_it() {
+        let set = |name: &str, len: u32| LoadedSet {
+            info: IpSetInfo {
+                category: IpSetCategory::Malicious,
+                name: name.to_string(),
+                path: PathBuf::from(format!("/sets/{name}.cidr")),
+                ipv4_prefixes: 0,
+                ipv6_prefixes: 0,
+                invalid_lines: 0,
+                in_l7: true,
+            },
+            networks: (0..len)
+                .map(|n| IpNetwork::from(std::net::Ipv4Addr::from(0x0a00_0000 + n)))
+                .collect(),
+        };
+        let mut loaded = vec![set("a", 6), set("b", 5), set("c", 4)];
+        let counts = keep_within(&mut loaded, 10);
+        let lens: Vec<usize> = loaded.iter().map(|set| set.networks.len()).collect();
+        assert_eq!(
+            lens,
+            [6, 0, 4],
+            "the set that would pass the limit is left out"
+        );
+
+        let path = |name: &str| PathBuf::from(format!("/sets/{name}.cidr"));
+        assert!(
+            fits(Some(&counts), &path("a"), 6, 10),
+            "a replacement frees its own count"
+        );
+        assert!(!fits(Some(&counts), &path("b"), 1, 10));
+        assert!(fits(Some(&counts), &path("c"), 4, 10));
+        assert!(!fits(Some(&counts), &path("new"), 1, 10));
+        assert!(fits(None, &path("new"), 10, 10));
+    }
 
     #[test]
     fn a_rebuild_parses_only_the_files_that_changed() {

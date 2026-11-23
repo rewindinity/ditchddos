@@ -87,6 +87,9 @@ pub struct DitchConfig {
     pub page_language: String,
     /// Added to the built-in JA4 list for every domain, so new tool versions need no release.
     pub ja4_tool_fingerprints: Vec<String>,
+    /// Lets feeds, User-Agent sources, ntfy and SMTP reach loopback, private and link-local
+    /// addresses. Only `config.json` sets it, since API tokens for those areas may pick the URLs.
+    pub allow_private_outbound: bool,
     pub domains: Vec<DomainConfig>,
 }
 
@@ -114,6 +117,7 @@ impl DitchConfig {
             role: local.role,
             database_config_url: local.database_config_url.clone(),
             node_id: local.node_id.clone(),
+            allow_private_outbound: local.allow_private_outbound,
             cluster: local.cluster.clone(),
             panel: local.panel.clone(),
             metrics: local.metrics.clone(),
@@ -144,6 +148,18 @@ impl DitchConfig {
             },
             ..self
         }
+    }
+
+    /// [`Self::for_node`] for a `ditch_configs` row, whose writer may be any node holding the
+    /// shared database role: it does not get to point this node's telemetry elsewhere either.
+    #[must_use]
+    pub fn for_node_from_database(self, local: &Self) -> Self {
+        let mut merged = self.for_node(local);
+        merged
+            .telemetry
+            .postgres_url
+            .clone_from(&local.telemetry.postgres_url);
+        merged
     }
 
     /// Prefers exact domain matches over wildcard patterns.
@@ -195,6 +211,7 @@ impl Default for DitchConfig {
             scan_protection: ScanProtectionConfig::default(),
             page_language: crate::i18n::AUTO.to_owned(),
             ja4_tool_fingerprints: Vec::new(),
+            allow_private_outbound: false,
             domains: Vec::new(),
         }
     }
@@ -1850,6 +1867,9 @@ pub struct ClusterConfig {
     pub api_bind: String,
     pub sync_interval_secs: u64,
     pub tls: Option<ClusterTlsConfig>,
+    /// On a worker, the only networks besides loopback that may connect to `api_bind`. Empty lets
+    /// anyone connect, and only a peer that recently presented the key gets the reserved slots.
+    pub allowed_networks: Vec<String>,
 }
 
 impl Default for ClusterConfig {
@@ -1860,6 +1880,7 @@ impl Default for ClusterConfig {
             api_bind: "127.0.0.1:9443".to_string(),
             sync_interval_secs: 60,
             tls: None,
+            allowed_networks: Vec::new(),
         }
     }
 }
@@ -2438,13 +2459,13 @@ mod tests {
         );
         assert_eq!(
             parse_error_pages(
-                r#"{ "mode": "custom_html", "templates": { "403": "a.html", "429": "/b.html" } }"#
+                r#"{ "mode": "custom_html", "templates": { "403": "a.html", "429": "b/c.html" } }"#
             )
             .expect("custom_html"),
             ErrorPageConfig::CustomHtml {
                 templates: HashMap::from([
                     (403, PathBuf::from("a.html")),
-                    (429, PathBuf::from("/b.html")),
+                    (429, PathBuf::from("b/c.html")),
                 ])
             }
         );

@@ -149,6 +149,7 @@ impl StaticFileServer {
         req: &Request<ReqBody>,
         domain_cfg: &DomainConfig,
         root_dir: &Path,
+        client: std::net::IpAddr,
     ) -> Response<RespBody> {
         let is_head = match *req.method() {
             Method::GET => false,
@@ -208,8 +209,7 @@ impl StaticFileServer {
             _ if is_head || not_modified || meta.len == 0 => empty_response_body(),
             Content::Whole(bytes) => full_response_body(bytes),
             Content::Stream(file) => {
-                let Ok(descriptor) = Arc::clone(crate::server::descriptors()).try_acquire_owned()
-                else {
+                let Some(descriptor) = crate::server::client_descriptor(client) else {
                     return plain_status_response(
                         StatusCode::SERVICE_UNAVAILABLE,
                         "Service Unavailable\n",
@@ -489,36 +489,75 @@ fn open_beneath(_: &Path, _: &SanitizedPath) -> Result<Option<Opened>, StaticHos
 }
 
 /// Enforces OS-level `canonicalize` prefix containment against `root_dir` so symlinks inside the
-/// document root cannot escape to arbitrary host files.
+/// document root cannot escape to arbitrary host files. The canonical path is reopened one
+/// component at a time without following links, so a component swapped for a link after the check
+/// fails instead of leaving the root.
 fn open_canonical(root_dir: &Path, sanitized: &SanitizedPath) -> Result<Opened, StaticHostError> {
     use std::fs;
 
     let canonical_root = canonical_root(root_dir)?;
     let canonical_target =
         fs::canonicalize(canonical_root.join(&sanitized.rel_path)).map_err(map_io_error)?;
-    if !canonical_target.starts_with(&canonical_root) {
-        return Err(StaticHostError::TraversalAttempt);
-    }
-
-    let target_meta = fs::metadata(&canonical_target).map_err(map_io_error)?;
-    if target_meta.is_dir() {
+    let (file, meta) = open_without_links(&canonical_root, &canonical_target)?;
+    if meta.is_dir() {
         let canonical_index =
             fs::canonicalize(canonical_target.join("index.html")).map_err(map_io_error)?;
-        if !canonical_index.starts_with(&canonical_root) {
-            return Err(StaticHostError::TraversalAttempt);
-        }
-        let index_meta = fs::metadata(&canonical_index).map_err(map_io_error)?;
-        if !index_meta.is_file() {
+        let (file, meta) = open_without_links(&canonical_root, &canonical_index)?;
+        if !meta.is_file() {
             return Err(StaticHostError::NotFound);
         }
-        let file = fs::File::open(&canonical_index).map_err(map_io_error)?;
-        return Ok((file, index_meta, true));
+        return Ok((file, meta, true));
     }
-    if !target_meta.is_file() {
-        return Err(StaticHostError::Forbidden);
+    regular_file(file, meta, sanitized)
+}
+
+fn open_without_links(
+    canonical_root: &Path,
+    canonical: &Path,
+) -> Result<(std::fs::File, std::fs::Metadata), StaticHostError> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let rel = canonical
+        .strip_prefix(canonical_root)
+        .map_err(|_| StaticHostError::TraversalAttempt)?;
+    let names = rel
+        .components()
+        .map(|part| match part {
+            Component::Normal(name) => Ok(name),
+            _ => Err(StaticHostError::TraversalAttempt),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut current = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(canonical_root)
+        .map_err(map_io_error)?;
+    for (index, name) in names.iter().enumerate() {
+        let name =
+            std::ffi::CString::new(name.as_bytes()).map_err(|_| StaticHostError::MalformedPath)?;
+        // `O_NONBLOCK` keeps a FIFO swapped in for the leaf from parking the thread.
+        let flags = if index + 1 == names.len() {
+            libc::O_RDONLY | libc::O_NONBLOCK
+        } else {
+            libc::O_PATH | libc::O_DIRECTORY
+        } | libc::O_NOFOLLOW
+            | libc::O_CLOEXEC;
+        // SAFETY: `name` is NUL-terminated and `current` is an open descriptor.
+        let fd = unsafe { libc::openat(current.as_raw_fd(), name.as_ptr(), flags) };
+        if fd < 0 {
+            let err = io::Error::last_os_error();
+            return Err(match err.raw_os_error() {
+                Some(libc::ELOOP | libc::ENOTDIR) => StaticHostError::TraversalAttempt,
+                _ => map_io_error(err),
+            });
+        }
+        // SAFETY: the kernel just returned this descriptor and nothing else owns it.
+        current = unsafe { std::fs::File::from_raw_fd(fd) };
     }
-    let file = fs::File::open(&canonical_target).map_err(map_io_error)?;
-    regular_file(file, target_meta, sanitized)
+    let meta = current.metadata().map_err(map_io_error)?;
+    Ok((current, meta))
 }
 
 /// Resolved once per [`RECHECK_EVERY`], so that a root behind a swapped symlink follows the swap.
@@ -588,7 +627,7 @@ fn method_not_allowed_response() -> Response<RespBody> {
 /// is one trip to the blocking pool, so a slow reader holds no blocking thread between them.
 struct StaticFileBody {
     file: Arc<std::fs::File>,
-    _descriptor: tokio::sync::OwnedSemaphorePermit,
+    _descriptor: crate::server::ClientDescriptor,
     offset: u64,
     remaining: u64,
     reading: Option<JoinHandle<io::Result<Bytes>>>,
@@ -598,7 +637,7 @@ impl StaticFileBody {
     fn new(
         file: std::fs::File,
         file_len: u64,
-        descriptor: tokio::sync::OwnedSemaphorePermit,
+        descriptor: crate::server::ClientDescriptor,
     ) -> Self {
         Self {
             file: Arc::new(file),
@@ -872,5 +911,35 @@ mod tests {
         assert!(
             matches!(&through_link.content, Content::Whole(bytes) if bytes[..] == b"inside"[..])
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonical_reopen_refuses_a_component_swapped_for_a_link() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(dir.path())
+            .expect("canonical")
+            .join("root");
+        let outside = root.parent().expect("parent").join("outside");
+        std::fs::create_dir_all(root.join("dir")).expect("mkdir");
+        std::fs::create_dir(&outside).expect("mkdir");
+        std::fs::write(root.join("dir/config.json"), b"decoy").expect("write");
+        std::fs::write(outside.join("config.json"), b"secret").expect("write");
+        symlink(root.join("dir"), root.join("link")).expect("link");
+
+        let found = find(&root, "/link/config.json", &[]).expect("absolute link inside the root");
+        assert!(matches!(&found.content, Content::Whole(bytes) if bytes[..] == b"decoy"[..]));
+
+        std::fs::rename(root.join("dir"), root.join("moved")).expect("rename");
+        symlink(&outside, root.join("dir")).expect("link");
+        symlink(outside.join("config.json"), root.join("leaf.json")).expect("link");
+        for checked in [root.join("dir/config.json"), root.join("leaf.json")] {
+            assert!(matches!(
+                open_without_links(&root, &checked),
+                Err(StaticHostError::TraversalAttempt)
+            ));
+        }
     }
 }

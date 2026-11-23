@@ -40,10 +40,11 @@ pub async fn reset_password(config_path: &Path, password: &str) -> Result<String
         .await
         .map_err(|err| err.to_string())?
         .ok_or("no randomness available")?;
-    // Whoever took the account may have left tokens behind.
+    // Whoever took the account may have left tokens or a passkey, which signs in alone, behind.
     let config = edit(config_path, |config| {
         config.panel.password_hash = Some(hash);
         config.panel.api_tokens.clear();
+        config.panel.passkeys.clear();
     })
     .await?;
     if let Some(base_dir) = config_path.parent() {
@@ -77,6 +78,13 @@ mod tests {
         config.panel.admin_username = "ops".to_string();
         config.panel.totp_secret = Some("JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP".to_string());
         config.panel.totp_recovery_codes = vec!["0".repeat(64)];
+        config.panel.passkeys = vec![
+            serde_json::from_value(serde_json::json!({
+                "id": "AAAA", "name": "left behind", "rp_id": "panel.example",
+                "algorithm": -7, "public_key": "AAAA", "created": 0,
+            }))
+            .expect("passkey"),
+        ];
         std::fs::write(&path, serde_json::to_vec(&config).expect("json")).expect("write");
         std::fs::write(tmp.path().join(INITIAL_PASSWORD_FILE), "old\n").expect("initial");
         path
@@ -99,6 +107,10 @@ mod tests {
         assert!(
             stored.panel.totp_secret.is_some(),
             "the second factor stays"
+        );
+        assert!(
+            stored.panel.passkeys.is_empty(),
+            "a passkey signs in without the password"
         );
     }
 

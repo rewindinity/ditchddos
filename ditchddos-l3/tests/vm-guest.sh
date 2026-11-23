@@ -14,6 +14,8 @@ reachable() { client ping -c 1 -W 1 -q 10.99.0.1 >/dev/null 2>&1; }
 reachable_v6() { client ping -6 -c 1 -W 1 -q fd99::1 >/dev/null 2>&1; }
 unreachable() { ! reachable; }
 unreachable_v6() { ! reachable_v6; }
+# Neighbour discovery was dropped with the ban, so the first echo may wait for it to resolve again.
+reachable_v6_again() { client ping -6 -c 3 -i 0.3 -W 2 -q fd99::1 >/dev/null 2>&1; }
 unbanned() { ! xdp bans | grep -q "$1"; }
 
 check() {
@@ -111,7 +113,8 @@ scenario_standalone() {
 	for map in xdp_banlist_v4 xdp_banlist_v6 xdp_cidr_v4 xdp_cidr_v6 xdp_cidr_v4_alt xdp_cidr_v6_alt \
 		xdp_cidr_v4_active xdp_cidr_v6_active xdp_presets_config xdp_stats \
 		xdp_limits xdp_amp_ports xdp_synproxy_config xdp_synproxy_keys xdp_synproxy_ports \
-		xdp_synproxy_stats xdp_syn_validated xdp_quic_config xdp_quic_keys; do
+		xdp_synproxy_stats xdp_syn_validated xdp_syn_validated_v4 xdp_syn_validated_nets \
+		xdp_autoban_v4 xdp_autoban_v6 xdp_bucket_synproxy xdp_quic_config xdp_quic_keys; do
 		check "$map is pinned" test -e "$PINS/$map"
 	done
 	check "first attach seeds the default presets" output_has 'preset malicious     on' xdp status
@@ -126,11 +129,11 @@ scenario_standalone() {
 	check "a v6 ban drops real packets" unreachable_v6
 	check "a v6 ban lists its preset and TTL" output_has 'fd99::2 .*ratelimit' xdp bans
 	xdp preset ratelimit off
-	check "disabling a preset releases its bans at once" reachable_v6
+	check "disabling a preset releases its bans at once" reachable_v6_again
 	xdp preset ratelimit on
 	check "enabling the preset restores them" unreachable_v6
 	xdp unban fd99::2
-	check "unban lifts a v6 ban" reachable_v6
+	check "unban lifts a v6 ban" reachable_v6_again
 
 	check "a second attach swaps the program in place" \
 		output_has 'v0: reloaded (native)' xdp attach -B -o "$OBJECT" v0
@@ -314,6 +317,32 @@ scenario_synproxy() {
 	since 6009 "XDP passed it without a cookie" stat_at_least validated_pass 1
 	check "an IPv6 handshake completes through a cookie" peer_answers 'http://[fd99::1]:9080/'
 	since 6009 "the validated sources are listed" stat_at_least validated 2
+	local validated answered=0
+	validated=$(synproxy_stat validated)
+	for host in $(seq 256 275); do
+		client ip addr add "fd99::$(printf %x "$host")/64" dev v1 nodad
+		peer_answers --interface "fd99::$(printf %x "$host")" 'http://[fd99::1]:9080/' &&
+			answered=$((answered + 1))
+		client ip addr del "fd99::$(printf %x "$host")/64" dev v1
+	done
+	check "twenty addresses of one /64 all complete their handshakes" [ "$answered" -eq 20 ]
+	since 6009 "but that /64 holds at most 16 validations" stat_at_most validated $((validated + 15))
+	since 6009 "and up to that many" stat_at_least validated $((validated + 15))
+	ip -6 route add fd99::/48 dev v0
+	validated=$(synproxy_stat validated)
+	answered=0
+	for net in $(seq 1 17); do
+		for host in $(seq 1 16); do
+			client ip addr add "fd99:0:0:$net::$host/64" dev v1 nodad
+			peer_answers --interface "fd99:0:0:$net::$host" 'http://[fd99::1]:9080/' &&
+				answered=$((answered + 1))
+			client ip addr del "fd99:0:0:$net::$host/64" dev v1
+		done
+	done
+	ip -6 route del fd99::/48 dev v0
+	check "272 addresses of one /48 all complete their handshakes" [ "$answered" -eq 272 ]
+	since 6009 "but that /48 holds at most 256 validations" stat_at_most validated $((validated + 240))
+	since 6009 "and up to that many" stat_at_least validated $((validated + 240))
 	client sysctl -qw net.ipv4.tcp_timestamps=0
 	check "a client without timestamps completes too" \
 		peer_answers --interface 10.99.0.3 http://10.99.0.1:9080/
@@ -410,6 +439,14 @@ JSON
 	check "the client is then dropped at L3" eventually times_out
 	check "the API lists the ban" api_has '"ip":"10.99.0.2"'
 	check "the API reports real enforcement" api_has '"enforced":true'
+	ip link add w0 type veth peer name w1
+	ip addr add 10.98.0.1/24 dev w0
+	ip link set w0 up
+	check "an addressed interface without XDP ends node-wide enforcement" \
+		eventually api_has '"enforced":false'
+	check "L7 names the uncovered interface" output_has 'interfaces=\["w0"\]' cat /tmp/l7/log
+	ip link del w0
+	check "enforcement is back once every interface is covered" eventually api_has '"enforced":true'
 	check "the API lists the preset" api_has '"preset":"ditchddos"'
 	check "the API names the rule that banned" api_has '"creator":\{"kind":"rule","rule":"[^"]+"\}'
 	check "the API fills in dropped packets" eventually dropped_packets_recorded
@@ -839,7 +876,54 @@ JSON
 	stop_l7
 }
 
+# bpffs here is mounted 1777, as it is without systemd, so any user can create the pin directory.
+scenario_planted_pin_dir() {
+	local nobody="setpriv --reuid 65534 --regid 65534 --clear-groups"
+
+	xdp detach >/dev/null 2>&1
+	rm -rf "$PINS"
+	echo 'ditchddos:x:990:' >/etc/group
+	echo victim >/tmp/victim
+	chmod 644 /tmp/victim
+	$nobody mkdir "$PINS"
+	$nobody ln -s /tmp/victim "$PINS/evil"
+	$nobody ln -s /tmp/victim "$PINS/link_zz"
+	check "attach refuses a pin directory another user created" \
+		output_has 'refusing' xdp attach -B -o "$OBJECT" v0
+	check "and changes nothing its links point at" [ "$(stat -c %a:%g /tmp/victim)" = 644:0 ]
+	rm -rf "$PINS"
+	mkdir -m 0700 "$PINS"
+	ln -s /tmp/victim "$PINS/evil"
+	check "a directory of root's own still attaches" \
+		output_has 'v0: attached' xdp attach -B -o "$OBJECT" v0
+	check "and the group grant skips its links" [ "$(stat -c %a:%g /tmp/victim)" = 644:0 ]
+	check "while the maps are granted" [ "$(stat -c %a:%g "$PINS/xdp_limits")" = 660:990 ]
+	rm -f "$PINS/evil" /etc/group
+}
+
+# An upgrade attaches over the pins a previous release created, with their bans in them. Runs when
+# vm-test.sh was given PREVIOUS_L3 (a build of the previous release's ditchddos-l3).
+scenario_upgrade() {
+	local previous=$BIN/previous
+
+	[ -x "$previous/ditchddos-xdp" ] || return 0
+	xdp detach >/dev/null 2>&1
+	rm -rf "$PINS"
+	check "the previous release attaches" \
+		output_has 'v0: attached' "$previous/ditchddos-xdp" attach -B -o "$previous/ditchddos_kern.o" v0
+	"$previous/ditchddos-xdp" ban 10.99.0.2 >/dev/null
+	"$previous/ditchddos-xdp" detach >/dev/null 2>&1
+	check "this release attaches over its pins" output_has 'v0: attached' xdp attach -B -o "$OBJECT" v0
+	check "and keeps the bans it wrote" output_has '10.99.0.2' xdp bans
+	check "which are still enforced" unreachable
+	xdp unban 10.99.0.2 >/dev/null
+	check "and can be lifted" reachable
+	xdp detach >/dev/null 2>&1
+	rm -rf "$PINS"
+}
+
 setup_network
+scenario_upgrade
 scenario_datapath
 scenario_standalone
 scenario_rust_maps
@@ -851,6 +935,7 @@ scenario_presets_from_l7
 scenario_manual_bans
 scenario_l7_synproxy_and_quic
 scenario_xdp_only_feed
+scenario_planted_pin_dir
 
 echo "failures: $failures"
 [ "$failures" -eq 0 ]

@@ -216,6 +216,7 @@ impl Panel {
         if keep_node {
             config = config.for_node(&current);
         }
+        keep_account(&mut config, &current);
         validate_config(&config).map_err(Refusal::unprocessable)?;
         Ok(Import { config, files })
     }
@@ -305,6 +306,20 @@ impl Panel {
         }
         Ok(serde_json::json!({ "files": written }))
     }
+}
+
+/// The sign-in credentials change only through the account routes, which ask for the password and
+/// the second factor; an import only needs a session.
+fn keep_account(config: &mut DitchConfig, current: &DitchConfig) {
+    let (panel, current) = (&mut config.panel, &current.panel);
+    panel.admin_username.clone_from(&current.admin_username);
+    panel.password_hash.clone_from(&current.password_hash);
+    panel.totp_secret.clone_from(&current.totp_secret);
+    panel
+        .totp_recovery_codes
+        .clone_from(&current.totp_recovery_codes);
+    panel.passkeys.clone_from(&current.passkeys);
+    panel.api_tokens.clone_from(&current.api_tokens);
 }
 
 #[cfg(test)]

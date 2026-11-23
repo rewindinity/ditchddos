@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::Notify;
+use tokio::sync::{AcquireError, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 use tracing::debug;
 
@@ -28,6 +28,11 @@ const FLAG_ACK: u8 = 0x1;
 /// hyper polls again only once most of a frame is sent, so a slow but steady client would look
 /// stalled for the whole of it.
 pub(crate) const MAX_SEND_PIECE: usize = 64 * 1024;
+
+/// How many responses of one connection may pull from their source while their client has not
+/// taken the last piece. HTTP/2 multiplexes many streams, and a client that stops reading would
+/// otherwise make each of them hold a piece and a source chunk until the write stall.
+const SEND_BUDGET_PIECES: usize = 32;
 
 /// How long a response may wait on its client, from its domain's limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,6 +95,7 @@ pub(crate) struct Activity {
     requests: AtomicU64,
     http2: AtomicBool,
     epoch: Instant,
+    send_budget: Arc<Semaphore>,
 }
 
 impl Activity {
@@ -108,6 +114,7 @@ impl Activity {
             requests: AtomicU64::new(0),
             http2: AtomicBool::new(http2),
             epoch: now,
+            send_budget: Arc::new(Semaphore::new(SEND_BUDGET_PIECES)),
         })
     }
 
@@ -284,6 +291,9 @@ pub(crate) fn track(
             body,
             rest: Bytes::new(),
             sending,
+            budget: Arc::clone(&activity.send_budget),
+            held: None,
+            acquiring: None,
             activity,
             _in_flight: in_flight,
         }
@@ -291,13 +301,35 @@ pub(crate) fn track(
     })
 }
 
+type Acquiring =
+    Pin<Box<dyn Future<Output = Result<OwnedSemaphorePermit, AcquireError>> + Send + Sync>>;
+
 struct WatchedBody {
     body: RespBody,
     /// What is left of a frame larger than [`MAX_SEND_PIECE`].
     rest: Bytes,
     sending: Arc<Sending>,
     activity: Arc<Activity>,
+    budget: Arc<Semaphore>,
+    /// Held from a pull until the client's side asks for more, which means it took the piece.
+    held: Option<OwnedSemaphorePermit>,
+    acquiring: Option<Acquiring>,
     _in_flight: InFlight,
+}
+
+impl WatchedBody {
+    fn poll_budget(&mut self, cx: &mut Context<'_>) -> Poll<OwnedSemaphorePermit> {
+        if self.acquiring.is_none() {
+            if let Ok(permit) = Arc::clone(&self.budget).try_acquire_owned() {
+                return Poll::Ready(permit);
+            }
+            self.acquiring = Some(Box::pin(Arc::clone(&self.budget).acquire_owned()));
+        }
+        let acquiring = self.acquiring.as_mut().expect("set above");
+        let permit = ready!(acquiring.as_mut().poll(cx));
+        self.acquiring = None;
+        Poll::Ready(permit.expect("the budget is never closed"))
+    }
 }
 
 impl Body for WatchedBody {
@@ -311,7 +343,11 @@ impl Body for WatchedBody {
         self.sending.waiting_since.store(0, Ordering::Release);
         let this = &mut *self;
         let frame = if this.rest.is_empty() {
-            match ready!(Pin::new(&mut this.body).poll_frame(cx)) {
+            this.held = None;
+            let permit = ready!(this.poll_budget(cx));
+            let polled = ready!(Pin::new(&mut this.body).poll_frame(cx));
+            this.held = Some(permit);
+            match polled {
                 Some(Ok(frame)) => match frame.into_data() {
                     Ok(mut data) if data.len() > MAX_SEND_PIECE => {
                         let piece = data.split_to(MAX_SEND_PIECE);
@@ -832,6 +868,40 @@ mod tests {
             }
         }
         assert_eq!(received, large);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn streams_whose_client_stopped_taking_pieces_hold_the_connection_budget() {
+        let activity = Activity::new(true);
+        let mut stalled = Vec::new();
+        for _ in 0..SEND_BUDGET_PIECES {
+            let (mut body, feed) = sending(&activity, STALL);
+            feed.send(Bytes::from_static(b"part")).expect("feed");
+            body.frame().await.expect("frame").expect("data");
+            stalled.push((body, feed));
+        }
+
+        let (mut waiting, feed) = sending(&activity, STALL);
+        feed.send(Bytes::from_static(b"part")).expect("feed");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), waiting.frame())
+                .await
+                .is_err()
+        );
+
+        let (mut idle, _idle_feed) = sending(&activity, STALL);
+        let (mut moving, _moving_feed) = stalled.pop().expect("stalled");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), moving.frame())
+                .await
+                .is_err()
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), idle.frame())
+                .await
+                .is_err()
+        );
+        waiting.frame().await.expect("frame").expect("data");
     }
 
     #[tokio::test(start_paused = true)]

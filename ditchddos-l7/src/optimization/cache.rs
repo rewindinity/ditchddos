@@ -159,6 +159,31 @@ impl CacheKey {
         }
     }
 
+    /// The backend is told the scheme and the client's spelling of the host, port included, and
+    /// either can shape the body, so requests that differ in them must not share an entry. The
+    /// usual HTTPS request for the routed host keeps the plain key.
+    #[must_use]
+    pub fn with_origin(self, encrypted: bool, authority: &str) -> Self {
+        let mut extra = Vec::new();
+        if !encrypted {
+            extra.push(("scheme".to_owned(), "http".to_owned()));
+        }
+        if authority != self.host {
+            extra.push(("authority".to_owned(), authority.to_owned()));
+        }
+        if extra.is_empty() {
+            return self;
+        }
+        extra.extend(self.extra.iter().cloned());
+        Self::new(
+            Arc::clone(&self.domain),
+            self.host.clone(),
+            self.uri.clone(),
+            extra,
+            self.variant,
+        )
+    }
+
     #[must_use]
     pub fn display_key(&self) -> String {
         let mut out = format!("{}:{}{}", self.domain, self.host, self.uri);
@@ -1261,6 +1286,16 @@ pub(crate) fn evaluate_rule_policy(
     if rule.action != CacheAction::Cache || req_headers.contains_key(AUTHORIZATION) {
         return None;
     }
+    // These answer the client's own Range or preconditions, not the resource.
+    if matches!(
+        status,
+        StatusCode::PARTIAL_CONTENT
+            | StatusCode::NOT_MODIFIED
+            | StatusCode::PRECONDITION_FAILED
+            | StatusCode::RANGE_NOT_SATISFIABLE
+    ) {
+        return None;
+    }
     if rule.id == UNDER_ATTACK_HTML_RULE_ID && !is_html_content_type(resp_headers) {
         return None;
     }
@@ -1929,6 +1964,42 @@ mod tests {
     use crate::config::OptimizationConfig;
 
     #[test]
+    fn the_scheme_and_a_host_spelled_with_a_port_get_their_own_entries() {
+        let key = |encrypted: bool, authority: &str| {
+            CacheKey::new(
+                "site.example".into(),
+                "site.example".to_owned(),
+                "/app.js".to_owned(),
+                Vec::new(),
+                CacheVariant::Identity,
+            )
+            .with_origin(encrypted, authority)
+        };
+        let plain = key(true, "site.example");
+        assert!(plain.extra.is_empty());
+        assert_ne!(plain, key(false, "site.example"));
+        assert_ne!(plain, key(true, "site.example:1337"));
+        assert_ne!(key(false, "site.example"), key(true, "site.example:1337"));
+        assert_eq!(
+            key(true, "site.example:1337"),
+            key(true, "site.example:1337")
+        );
+
+        for spelling in ["Site.Example", "site.example.", "SITE.EXAMPLE."] {
+            let req = http::Request::builder()
+                .header(http::header::HOST, spelling)
+                .body(())
+                .expect("request");
+            let told = crate::proxy::client_host_value(&req, "site.example").expect("host");
+            assert_eq!(
+                key(true, told.to_str().expect("text")),
+                plain,
+                "{spelling} shares the entry"
+            );
+        }
+    }
+
+    #[test]
     fn matches_configured_extensions_with_or_without_leading_dot() {
         let exts = vec![".css".to_string(), "woff2".to_string(), ".JS".to_string()];
         assert!(path_matches_extensions("/assets/app.css", &exts));
@@ -2057,6 +2128,33 @@ mod tests {
             )
             .is_some()
         );
+    }
+
+    #[test]
+    fn answers_shaped_by_the_request_are_never_stored() {
+        let mut rule = OptimizationConfig {
+            override_cache_control: true,
+            cached_extensions: vec![".js".into()],
+            ..OptimizationConfig::default()
+        }
+        .cache_rules()
+        .remove(0);
+        for class in ["2xx", "3xx", "4xx"] {
+            rule.status_ttl.insert(class.into(), 300);
+        }
+        let headers = typed("application/javascript");
+        let stores = |status| {
+            evaluate_rule_policy(&HeaderMap::new(), "/a.js", status, &headers, &rule).is_some()
+        };
+        assert!(stores(StatusCode::OK));
+        for status in [
+            StatusCode::PARTIAL_CONTENT,
+            StatusCode::NOT_MODIFIED,
+            StatusCode::PRECONDITION_FAILED,
+            StatusCode::RANGE_NOT_SATISFIABLE,
+        ] {
+            assert!(!stores(status), "{status}");
+        }
     }
 
     #[test]

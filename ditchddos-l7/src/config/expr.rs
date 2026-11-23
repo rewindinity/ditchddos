@@ -27,6 +27,9 @@ impl WafMode {
 pub enum ExprAction {
     /// Stops every later rule and lets the request through.
     Pass,
+    /// Ends the expression rules only: the path filter, rate limits and Under Attack still judge
+    /// the request.
+    Allow,
     Block,
     Challenge,
 }

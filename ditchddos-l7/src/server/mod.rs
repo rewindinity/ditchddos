@@ -4,7 +4,7 @@ mod forwarded;
 mod h3_limit;
 pub mod handler;
 mod limits;
-pub(crate) use limits::descriptors;
+pub(crate) use limits::{ClientDescriptor, client_descriptor, descriptors};
 pub mod metadata;
 mod proxy_protocol;
 mod quic;
@@ -124,7 +124,10 @@ impl L7ServerBuilder {
     pub fn from_runtime(runtime: &RuntimeContext) -> Result<Self, ServerError> {
         let cfg = runtime.config_engine.load();
         WafEngine::validate(&cfg)?;
-        let registry = Arc::new(CertRegistry::from_config_and_layout(&cfg, &runtime.layout)?);
+        // One domain's missing or broken certificate must not keep every other domain down;
+        // `check-config` still reports it.
+        let registry = Arc::new(CertRegistry::new());
+        registry.reconcile_from_config_lenient(&cfg, &runtime.layout);
         drop(cfg);
 
         let challenges = Arc::new(AcmeChallengeStore::new());

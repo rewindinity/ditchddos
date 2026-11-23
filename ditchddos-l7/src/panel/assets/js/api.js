@@ -50,8 +50,10 @@ export const api = {
   regenerateRecoveryCodes: (password, code) =>
     request("POST", "account/totp/recovery-codes", { json: { password, code } }),
   logout: () => request("POST", "logout"),
-  changePassword: (current, next) =>
-    request("POST", "password", { json: { current, new: next } }),
+  changePassword: (current, next, endPasskeys, endTokens) =>
+    request("POST", "password", {
+      json: { current, new: next, end_passkeys: endPasskeys, end_tokens: endTokens },
+    }),
   account: () => request("GET", "account"),
   changeUsername: (username, password) =>
     request("PUT", "account/username", { json: { username, password } }),

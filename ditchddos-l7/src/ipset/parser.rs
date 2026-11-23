@@ -8,6 +8,10 @@ const MAX_INVALID_TEXT_CHARS: usize = 64;
 /// byte caps alone would let a small file take gigabytes once expanded.
 pub const MAX_SET_PREFIXES: usize = 2_000_000;
 
+/// Prefixes all IP sets of a node may hold in the L7 table together, about 160 MB of networks and
+/// trie nodes: the per-set cap alone does not bound how many sets a dataset token uploads.
+pub const MAX_NODE_PREFIXES: usize = 8_000_000;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InvalidCidrLine {
     /// 1-based.
@@ -33,16 +37,12 @@ pub fn parse_cidr_list(content: &str) -> ParsedCidrList {
     let mut parsed = ParsedCidrList::default();
 
     for (index, line) in content.lines().enumerate() {
-        let cost = match classify_cidr_line(line) {
-            CidrLine::Network(_) => 1,
-            CidrLine::Range(start, end) => range_cover_len(start, end).unwrap_or(0),
-            CidrLine::Blank | CidrLine::Invalid(_) => 0,
-        };
-        if parsed.networks.len() + cost > MAX_SET_PREFIXES {
+        let classified = classify_cidr_line(line);
+        if parsed.networks.len() + classified.cost() > MAX_SET_PREFIXES {
             parsed.too_many_prefixes = true;
             return parsed;
         }
-        match classify_cidr_line(line) {
+        match classified {
             CidrLine::Blank => {}
             CidrLine::Network(network) => parsed.networks.push(network),
             CidrLine::Range(start, end) => parsed
@@ -65,6 +65,12 @@ pub fn parse_cidr_list(content: &str) -> ParsedCidrList {
 /// with a valid entry unless every line is valid. Builds no networks.
 #[must_use]
 pub fn cidr_list_acceptable(content: &str) -> bool {
+    cidr_list_prefixes(content).is_some()
+}
+
+/// The prefixes an acceptable list expands to, or `None` for one [`cidr_list_acceptable`] refuses.
+#[must_use]
+pub fn cidr_list_prefixes(content: &str) -> Option<usize> {
     let (mut prefixes, mut valid, mut invalid) = (0usize, false, false);
     for line in content.strip_prefix('\u{feff}').unwrap_or(content).lines() {
         match classify_cidr_line(line) {
@@ -80,10 +86,10 @@ pub fn cidr_list_acceptable(content: &str) -> bool {
             CidrLine::Invalid(_) => invalid = true,
         }
         if prefixes > MAX_SET_PREFIXES {
-            return false;
+            return None;
         }
     }
-    valid || !invalid
+    (valid || !invalid).then_some(prefixes)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +98,17 @@ pub(crate) enum CidrLine<'a> {
     Network(IpNetwork),
     Range(IpAddr, IpAddr),
     Invalid(&'a str),
+}
+
+impl CidrLine<'_> {
+    /// The prefixes this line expands to.
+    pub(crate) fn cost(&self) -> usize {
+        match self {
+            Self::Network(_) => 1,
+            Self::Range(start, end) => range_cover_len(*start, *end).unwrap_or(0),
+            Self::Blank | Self::Invalid(_) => 0,
+        }
+    }
 }
 
 pub(crate) fn classify_cidr_line(line: &str) -> CidrLine<'_> {

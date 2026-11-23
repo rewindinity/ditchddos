@@ -356,7 +356,7 @@ async fn deliver(
         .trim_end_matches(']');
     let tcp = timeout(
         CONNECT_TIMEOUT,
-        crate::net::connect_tcp(host, config.smtp_port),
+        crate::net::connect_tcp_outbound(host, config.smtp_port),
     )
     .await
     .map_err(|_| SmtpError::Transient(format!("connecting to {host} timed out")))??;
@@ -476,6 +476,7 @@ mod tests {
 
     /// A relay that offers `extensions`, takes any login, refuses `nobody@` and records the session.
     async fn relay(extensions: &'static str) -> (u16, tokio::task::JoinHandle<Vec<String>>) {
+        crate::net::allow_private_outbound_in_tests();
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
         let port = listener.local_addr().expect("addr").port();
         let task = tokio::spawn(async move {

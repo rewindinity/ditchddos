@@ -241,17 +241,43 @@ pub fn load_certified_key_from_pem_files(
     cert_path: &Path,
     key_path: &Path,
 ) -> Result<Arc<CertifiedKey>, TlsError> {
-    let cert_bytes = fs::read(cert_path).map_err(|source| TlsError::ReadFile {
+    let cert_bytes = read_pem_file(cert_path).map_err(|source| TlsError::ReadFile {
         path: cert_path.to_path_buf(),
         source,
     })?;
-    let key_bytes = fs::read(key_path).map_err(|source| TlsError::ReadFile {
+    let key_bytes = read_pem_file(key_path).map_err(|source| TlsError::ReadFile {
         path: key_path.to_path_buf(),
         source,
     })?;
 
     let label = cert_path.display().to_string();
     load_certified_key_from_pem_bytes(&cert_bytes, &key_bytes, &label)
+}
+
+/// More than any certificate chain or key needs.
+const MAX_PEM_FILE_BYTES: u64 = 1024 * 1024;
+
+/// A configured path may name a device, a FIFO or a huge file; only a regular file of a sane size
+/// is read, and the open does not wait on a FIFO's writer.
+fn read_pem_file(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    if meta.len() > MAX_PEM_FILE_BYTES {
+        return Err(std::io::Error::other(format!(
+            "larger than {MAX_PEM_FILE_BYTES} bytes"
+        )));
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    file.take(MAX_PEM_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 #[must_use]

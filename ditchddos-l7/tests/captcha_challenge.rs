@@ -641,6 +641,38 @@ async fn math_goes_back_to_the_challenge_on_a_wrong_answer() {
 }
 
 #[tokio::test]
+async fn a_captcha_token_takes_one_answer() {
+    let backend = Backend::spawn().await;
+    let edge = Edge::protecting(&backend, ChallengeType::Math).await;
+    let client = Client::browser(&edge);
+
+    let page = client.get(&edge, TARGET, None).await;
+    let answer = solve_math(page.text());
+    client
+        .submit(
+            &edge,
+            &page,
+            &page.token(),
+            &format!("answer={}", answer + 1),
+        )
+        .await
+        .assert_no_clearance();
+    client
+        .submit(&edge, &page, &page.token(), &format!("answer={answer}"))
+        .await
+        .assert_no_clearance();
+
+    let page = client.get(&edge, TARGET, None).await;
+    let answer = format!("answer={}", solve_math(page.text()));
+    let first = client.submit(&edge, &page, &page.token(), &answer).await;
+    assert!(first.headers.contains_key(SET_COOKIE), "{first:?}");
+    client
+        .submit(&edge, &page, &page.token(), &answer)
+        .await
+        .assert_no_clearance();
+}
+
+#[tokio::test]
 async fn color_clears_a_client_that_clicks_what_it_sees() {
     let backend = Backend::spawn().await;
     let edge = Edge::protecting(&backend, ChallengeType::Color).await;
@@ -1305,6 +1337,10 @@ async fn a_wrong_answer_after_the_first_tier_starts_over_at_the_proof() {
 
     reply.assert_no_clearance();
     client
+        .submit(&edge, &captcha, &captcha.token(), "answer=998")
+        .await
+        .assert_no_clearance();
+    client
         .get(&edge, reply.header(LOCATION), None)
         .await
         .assert_is_pow_page();
@@ -1338,11 +1374,12 @@ async fn http3_is_only_advertised_once_a_client_is_past_the_challenge() {
     let client = Client::browser(&edge);
 
     let page = client.get(&edge, "/", None).await;
-    let fields = format!("answer={}", solve_math(page.text()));
     let wrong = client
         .submit(&edge, &page, &page.token(), "answer=999")
         .await;
-    let verified = client.submit(&edge, &page, &page.token(), &fields).await;
+    let retry = client.get(&edge, "/", None).await;
+    let fields = format!("answer={}", solve_math(retry.text()));
+    let verified = client.submit(&edge, &retry, &retry.token(), &fields).await;
     let reached = client.get(&edge, "/", Some(verified.cookie_pair())).await;
 
     assert!(!page.headers.contains_key(ALT_SVC));

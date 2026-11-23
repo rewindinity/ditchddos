@@ -261,7 +261,7 @@ impl ReverseProxy {
             DomainMode::Proxy(proxy_cfg) => proxy_cfg,
             DomainMode::Static { root_dir } => {
                 return crate::static_host::StaticFileServer::new()
-                    .serve(&req, domain_cfg, root_dir)
+                    .serve(&req, domain_cfg, root_dir, ctx.client_ip())
                     .await;
             }
         };
@@ -708,7 +708,7 @@ pub(crate) fn apply_forwarding_headers(
     passed: &[String],
 ) {
     headers.remove(FORWARDED);
-    let trusted_peer = client.proxy.is_some() || client.is_trusted_proxy;
+    let trusted_peer = client.sender_trusted;
     let is_passed = |name: &str| {
         passed
             .iter()
@@ -751,11 +751,12 @@ pub(crate) fn apply_forwarding_headers(
 }
 
 /// [`extract_client_host`] as a header value, sharing the request's own `Host` bytes when it can.
-fn client_host_value<B>(req: &Request<B>, routed_host: &str) -> Option<HeaderValue> {
+pub(crate) fn client_host_value<B>(req: &Request<B>, routed_host: &str) -> Option<HeaderValue> {
     if let Some(value) = req.headers().get(HOST)
         && let Ok(raw) = value.to_str()
         && raw.trim().len() == raw.len()
         && names_host(raw, routed_host)
+        && matches!(canonical_host(raw, routed_host), Cow::Borrowed(_))
     {
         return Some(value.clone());
     }
@@ -816,8 +817,8 @@ fn shape_for_http2(parts: &mut http::request::Parts) {
 }
 
 /// The host a backend is told, which must name the domain whose policy was applied: the origin may
-/// serve a stricter vhost under any other name. The client's spelling is kept while it names that
-/// domain, since it can carry a port.
+/// serve a stricter vhost under any other name. It is the routed host in its normal spelling, with
+/// the client's port if it gave one, so the cache key covers every spelling a backend can see.
 pub(crate) fn extract_client_host<'a, B>(
     req: &'a Request<B>,
     routed_host: &'a str,
@@ -825,15 +826,24 @@ pub(crate) fn extract_client_host<'a, B>(
     if let Some(raw_host) = req.headers().get(HOST).and_then(|v| v.to_str().ok()) {
         let trimmed = raw_host.trim();
         if names_host(trimmed, routed_host) {
-            return Cow::Borrowed(trimmed);
+            return canonical_host(trimmed, routed_host);
         }
     }
     if let Some(authority) = req.uri().authority()
         && names_host(authority.as_str(), routed_host)
     {
-        return Cow::Borrowed(authority.as_str());
+        return canonical_host(authority.as_str(), routed_host);
     }
     Cow::Borrowed(routed_host)
+}
+
+/// `raw` must name `routed_host`; only its port is kept.
+fn canonical_host<'a>(raw: &'a str, routed_host: &str) -> Cow<'a, str> {
+    let host = strip_host_port(raw).unwrap_or(raw);
+    if host == routed_host {
+        return Cow::Borrowed(raw);
+    }
+    Cow::Owned(format!("{routed_host}{}", &raw[host.len()..]))
 }
 
 pub(crate) fn strip_hop_by_hop_headers(headers: &mut HeaderMap) {
@@ -1030,7 +1040,7 @@ mod tests {
 
         assert_eq!(
             told(&request("/", &["A.Example.:8443"])),
-            ["A.Example.:8443"]
+            ["a.example:8443"]
         );
         assert_eq!(told(&request("/", &["b.example"])), ["a.example"]);
         assert_eq!(
@@ -1046,6 +1056,8 @@ mod tests {
             extract_client_host(&request("/", &["b.example"]), "a.example"),
             "a.example"
         );
+        assert_eq!(told(&request("/", &["A.Example."])), ["a.example"]);
+        assert_eq!(told(&request("/", &["A.EXAMPLE:8443"])), ["a.example:8443"]);
     }
 
     #[test]
@@ -1118,7 +1130,12 @@ mod tests {
             ip: "203.0.113.9".parse().expect("client"),
             proxy: Some("198.51.100.77".parse().expect("proxy")),
             is_trusted_proxy: false,
+            sender_trusted: true,
             hops: Vec::new(),
+        };
+        let behind_balancer = ClientAddress {
+            sender_trusted: false,
+            ..behind_proxy.clone()
         };
         let kept = |client: &ClientAddress, passed: &[String]| {
             let mut headers = sent();
@@ -1133,6 +1150,7 @@ mod tests {
 
         assert!(kept(&direct, &[]).is_empty());
         assert_eq!(kept(&behind_proxy, &[]), CLIENT_ADDRESS_HEADERS);
+        assert!(kept(&behind_balancer, &[]).is_empty());
         assert_eq!(
             kept(
                 &direct,

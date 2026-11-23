@@ -156,6 +156,28 @@ impl FileKind {
         suffix_matches && name.split('/').count() <= depth && name.split('/').all(component_is_safe)
     }
 
+    /// The set a file of this kind loads as, compared without case as the loader does.
+    fn set_key(self, name: &str) -> Option<String> {
+        let category = match self {
+            Self::Geoip => crate::ipset::IpSetCategory::GeoIp,
+            Self::Malicious => crate::ipset::IpSetCategory::Malicious,
+            Self::Uptime => crate::ipset::IpSetCategory::Uptime,
+            Self::Proxies => crate::ipset::IpSetCategory::Proxies,
+            Self::Asn => crate::ipset::IpSetCategory::Asn,
+            Self::Bots => crate::ipset::IpSetCategory::Bots,
+            _ => return None,
+        };
+        let stem = crate::ipset::strip_cidr_suffix(name);
+        Some(crate::ipset::set_name(category, stem).to_ascii_lowercase())
+    }
+
+    const fn is_ip_set(self) -> bool {
+        matches!(
+            self,
+            Self::Geoip | Self::Malicious | Self::Uptime | Self::Proxies | Self::Asn | Self::Bots
+        )
+    }
+
     /// Stops a corrupted list before it replaces a good one, because the reload that follows would
     /// fail for the whole node.
     fn accepts_content(self, bytes: &[u8]) -> bool {
@@ -184,6 +206,12 @@ pub enum SyncedFileError {
 
     #[error("`{name}` has no valid entries")]
     InvalidContent { name: String },
+
+    #[error("`{name}` names the same set as `{other}`")]
+    SameSet { name: String, other: String },
+
+    #[error("`{name}` would take this node's IP sets past {limit} prefixes in all")]
+    NodeBudget { name: String, limit: usize },
 
     #[error("`{name}` is {bytes} bytes, over the {limit} byte limit")]
     TooLarge {
@@ -348,6 +376,33 @@ impl SyncedFiles {
         if !kind.accepts_content(bytes) {
             return Err(SyncedFileError::InvalidContent {
                 name: name.to_owned(),
+            });
+        }
+        // `64500.cidr` beside `AS64500.cidr`, or `pl.cidr` beside `PL.cidr`, names one set twice,
+        // which stops every reload and the next start.
+        if let Some(key) = kind.set_key(name)
+            && let Ok(entries) = fs::read_dir(kind.dir(&self.layout))
+            && let Some(other) = entries.flatten().find_map(|entry| {
+                let other = entry.file_name().into_string().ok()?;
+                (other != name
+                    && kind.accepts_name(&other)
+                    && kind.set_key(&other).as_deref() == Some(key.as_str()))
+                .then_some(other)
+            })
+        {
+            return Err(SyncedFileError::SameSet {
+                name: name.to_owned(),
+                other,
+            });
+        }
+        if kind.is_ip_set()
+            && let Some(prefixes) =
+                crate::ipset::cidr_list_prefixes(&String::from_utf8_lossy(bytes))
+            && !crate::ipset::upload_within_node_budget(&path, prefixes)
+        {
+            return Err(SyncedFileError::NodeBudget {
+                name: name.to_owned(),
+                limit: crate::ipset::MAX_NODE_PREFIXES,
             });
         }
 
@@ -565,6 +620,32 @@ mod tests {
         assert!(!FileKind::Geoip.accepts_name("nested/PL.cidr"));
         assert!(FileKind::Template.accepts_name("a/b/c/d.html"));
         assert!(!FileKind::Template.accepts_name("a/b/c/d/e.html"));
+    }
+
+    #[test]
+    fn a_second_spelling_of_one_set_is_refused_and_the_first_is_kept() {
+        let (_tmp, files) = files();
+        files
+            .write(FileKind::Asn, "AS64500.cidr", b"192.0.2.0/24\n")
+            .expect("write");
+        for spelling in ["64500.cidr", "AS064500.cidr", "as64500.cidr"] {
+            let err = files
+                .write(FileKind::Asn, spelling, b"198.51.100.0/24\n")
+                .expect_err(spelling);
+            assert!(matches!(err, SyncedFileError::SameSet { .. }), "{spelling}");
+        }
+        files
+            .write(FileKind::Asn, "AS64500.cidr", b"203.0.113.0/24\n")
+            .expect("the same file again");
+        files
+            .write(FileKind::Geoip, "PL.cidr", b"192.0.2.0/24\n")
+            .expect("write");
+        assert!(
+            files
+                .write(FileKind::Geoip, "pl.cidr", b"192.0.2.0/24\n")
+                .is_err()
+        );
+        assert!(files.remove(FileKind::Asn, "AS64500.cidr").expect("remove"));
     }
 
     #[test]

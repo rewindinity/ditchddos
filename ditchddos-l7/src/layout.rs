@@ -359,6 +359,12 @@ impl DirectoryLayout {
         self.state_dir.join(BANS_FILE)
     }
 
+    /// The peers that last passed this worker's cluster key check, kept across a restart.
+    #[must_use]
+    pub fn cluster_peers_file(&self) -> PathBuf {
+        self.state_dir.join("cluster-peers.json")
+    }
+
     #[must_use]
     pub fn threats_file(&self) -> PathBuf {
         self.state_dir.join(THREATS_FILE)

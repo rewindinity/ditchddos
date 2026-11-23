@@ -107,8 +107,9 @@ private segment with untrusted neighbours: it withdraws the trust instead.
 ditchddos-xdp [-d pin_dir] COMMAND
 ```
 
-`-d` defaults to `/sys/fs/bpf/ditchddos`. `attach` and `detach` need root; the other commands only
-open the map pins, which root and members of the pin group can do (see
+`-d` defaults to `/sys/fs/bpf/ditchddos`. `attach` and `detach` need root, and `attach` refuses a
+pin directory that is not on bpffs, is owned by another user, or is writable by group or others; the
+other commands only open the map pins, which root and members of the pin group can do (see
 [Access for the L7 service](#access-for-the-l7-service)).
 
 | Command | What it does |
@@ -171,13 +172,19 @@ tries are read, so not even a `pass` entry lets it through.
 
 While the SYN proxy answers for a port, a bare SYN from a source that has not completed a handshake
 is answered before any per-source bucket: a spoofed flood then fills none of the bucket maps, and
-`syn_pps` and `rate_bytes` meter only SYNs that go on to the kernel.
+`syn_pps` and `rate_bytes` meter only SYNs that go on to the kernel. Once the SYN-ACK budget falls
+below half its burst, each source is also held to `syn_pps` of it in a map of its own, so that one
+real address cannot keep the budget empty. At most 16 validated addresses of one IPv6 /64, and 256
+of one /48, are live at a time: a network's count starts over only once every validation it counted
+has expired. IPv4 validations have their own table, so that a /64 cannot push out anyone else's.
 
 The IPv4 trie has a hint in front of it: one bit for every /24 that holds any entry, which lets every
 other source skip the lookup. `cidr add` and `cidr load` set the bits themselves, but the filter
 trusts them only while L7 vouches for them, with a lease it renews every two seconds after rebuilding
 the bits from the trie. Without a running L7 every source is looked up in the trie, as before.
-`ditchddos-xdp status` shows `cidr hint in use` or `idle`.
+`ditchddos-xdp status` shows `cidr hint in use` or `idle`. The IPv6 trie has the same hint over
+2000::/3, one bit per /27, with a lease of its own: only an L7 that holds the IPv6 hint map renews
+it, so an older L7 still running after an upgrade of L3 leaves IPv6 sources on the trie.
 
 Each family has two tries, and the filter reads the one that `xdp_cidr_v4_active` or
 `xdp_cidr_v6_active` points at. L7 replaces a set by filling the idle trie and switching that cell,
@@ -292,7 +299,8 @@ Running `attach` again swaps the program in place without a gap; under systemd t
 reboot. A filter from before the trie pairs is upgraded the same way: `attach` adds the new maps and
 keeps the loaded prefixes. If a build changes a map definition, `attach` refuses the old pins: remove
 `/sys/fs/bpf/ditchddos`, attach again and restart the L7 backend, which holds descriptors to the old
-maps and reports `enforced: false` until then.
+maps and reports `enforced: false` until then. L7 also reports `enforced: false` while any up
+interface with an address has no XDP program, and keeps enforcing in L7 for that time.
 
 ## Shared maps
 
@@ -303,6 +311,7 @@ drop counter in `xdp_stats`.
 | Map                                | Type          | Key             | Value               |
 | ---------------------------------- | ------------- | --------------- | ------------------- |
 | `xdp_banlist_v4`, `xdp_banlist_v6` | LRU hash      | source address  | `struct ban_entry`  |
+| `xdp_autoban_v4`, `xdp_autoban_v6` | LRU hash      | source address  | `struct ban_entry` written by the filter itself, apart so that a flood never evicts a CLI or L7 ban |
 | `xdp_cidr_v4`, `xdp_cidr_v6`       | LPM trie      | prefix, address | `struct cidr_rule`  |
 | `xdp_cidr_v4_alt`, `xdp_cidr_v6_alt` | LPM trie    | prefix, address | `struct cidr_rule`  |
 | `xdp_cidr_v4_active`, `xdp_cidr_v6_active` | array of maps | `0`    | the trie in use     |
@@ -314,7 +323,9 @@ drop counter in `xdp_stats`.
 | `xdp_synproxy_keys`                | array         | slot `0`, `1`   | `struct siphash_key` |
 | `xdp_synproxy_ports`               | array         | TCP port        | `1` when protected  |
 | `xdp_synproxy_stats`               | per-CPU array | event           | count               |
-| `xdp_syn_validated`                | LRU hash      | masked source   | expiry (ns)         |
+| `xdp_syn_validated`                | LRU hash      | IPv6 source     | expiry (ns)         |
+| `xdp_syn_validated_v4`             | LRU hash      | IPv4 source     | expiry (ns)         |
+| `xdp_syn_validated_nets`           | LRU hash      | IPv6 /64, /48   | validations counted |
 | `xdp_synack_budget`                | array         | `0`             | `struct synack_budget` |
 | `xdp_quic_config`                  | array         | `0`             | `struct xdp_quic_config` |
 | `xdp_quic_keys`                    | array         | slot `0`, `1`   | `struct siphash_key` |
@@ -329,12 +340,14 @@ Since Linux 5.11 a map is charged to the memory cgroup of the process that creat
 `ditchddos-xdp attach`, and that includes the prefixes L7 inserts later. Older kernels count it
 against that process's `memlock` limit instead. Measured on Linux 7.2, x86-64:
 
-- About 290 MB as soon as the object is loaded with full-size tables. The ban lists and the buckets
-  are allocated in full, whether or not they hold anything, so `attach` divides them by the RAM
-  when it creates them: by 8 below 1 GiB, by 4 below 2 GiB and by 2 below 4 GiB, which leaves about
-  40, 75 and 145 MB. `attach -m 1|2|4|8|16` picks the divisor. Pinned tables keep the size they were
-  created with, which `attach` reads back, so resizing them takes a `detach` and `rm -rf` of the pin
-  directory. A quarter-size table still holds 262 144 bans per family.
+- About 400 MB as soon as the object is loaded with full-size tables, of which the auto-ban tables
+  take 210 MB and the operator ban lists 26 MB. The tables are allocated in full, whether or not
+  they hold anything, so `attach` divides them by the RAM when it creates them: by 8 below 1 GiB, by
+  4 below 2 GiB and by 2 below 4 GiB, which leaves about 78, 124 and 217 MB. The operator ban lists
+  keep their 131 072 entries per family on every host, room for L7's manual list. `attach -m
+  1|2|4|8|16` picks the divisor. Pinned tables keep the size they were created with, which `attach`
+  reads back, so resizing them takes a `detach` and `rm -rf` of the pin directory. A quarter-size
+  table still holds 262 144 auto-bans per family.
 - About 130 bytes for each prefix in a trie, IPv4 or IPv6, since the tries allocate per entry. A
   full IPv4 trie (8 388 608 prefixes) takes about 1.1 GB and a full IPv6 trie (2 097 152) about
   270 MB.
@@ -391,4 +404,12 @@ instead. `VM_SMP` and `VM_MEM` (MiB) set the guest's CPUs and memory, and with t
 ```sh
 KERNEL=<dir>/boot/vmlinuz-<ver> MODULES=<dir>/lib/modules/<ver> tests/vm-test.sh
 VM_SMP=3 tests/vm-test.sh
+```
+
+`PREVIOUS_L3` adds an upgrade check: the previous release's loader and object attach first and write a
+ban, then this build must attach over their pins and keep the ban. Point it at a built copy:
+
+```sh
+git archive <previous-tag> ditchddos-l3 | tar -x -C /tmp/prev && make -C /tmp/prev/ditchddos-l3
+PREVIOUS_L3=/tmp/prev/ditchddos-l3 tests/vm-test.sh
 ```

@@ -16,7 +16,7 @@ sections in [system.md](system.md).
 | `GET /api/settings` | `settings: read` |
 | `GET /api/settings/node` | `settings: read` |
 | `GET /api/templates/{path}` | `settings: read` |
-| `PUT /api/settings/telemetry` | `settings: write` |
+| `PUT /api/settings/telemetry` | `settings: write`; a new `postgres_url` also needs `system: write` |
 | `PUT /api/settings/ja4` | `settings: write` |
 | `PUT /api/settings/scan` | `settings: write` |
 | `PUT /api/settings/pages` | `settings: write` |

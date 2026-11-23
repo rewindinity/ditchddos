@@ -83,14 +83,39 @@ async fn a_changed_row_is_followed_by_notification_or_polling_and_only_if_valid(
         serde_json::from_slice(&std::fs::read(&path).expect("read")).expect("json");
     assert_eq!(on_disk.global_cache_max_bytes, 12_345);
 
-    set("listeners,https_bind", serde_json::json!("not an address")).await;
+    set("under_attack,rate_limit_factor", serde_json::json!(5.0)).await;
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert_eq!(
-        engine.load().listeners.https_bind,
-        DitchConfig::default().listeners.https_bind,
+        engine.load().under_attack.rate_limit_factor,
+        DitchConfig::default().under_attack.rate_limit_factor,
         "an invalid row is refused"
     );
-    set("listeners,https_bind", serde_json::json!("0.0.0.0:443")).await;
+    set("under_attack,rate_limit_factor", serde_json::json!(0.5)).await;
+
+    let before = engine.snapshot();
+    set("panel,password_hash", serde_json::json!("planted")).await;
+    set(
+        "cluster,api_key",
+        serde_json::json!("planted-cluster-key-0123456789"),
+    )
+    .await;
+    set("node_id", serde_json::json!("someone-else")).await;
+    set("global_cache_max_bytes", serde_json::json!(4_321)).await;
+    assert!(
+        eventually(Duration::from_secs(3), || engine
+            .load()
+            .global_cache_max_bytes
+            == 4_321)
+        .await
+    );
+    let after = engine.snapshot();
+    assert_eq!(
+        after.panel, before.panel,
+        "a row never replaces the panel credentials"
+    );
+    assert_eq!(after.cluster, before.cluster);
+    assert_eq!(after.node_id, node_id);
+    set("node_id", serde_json::json!(node_id)).await;
 
     set("config_poll_secs", serde_json::json!(1)).await;
     assert!(

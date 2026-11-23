@@ -40,7 +40,10 @@ DITCHDDOS_TEST_POSTGRES_URL=postgres://ditch:ditch@127.0.0.1/ditch \
 docker compose down          # add -v to drop the data volume
 ```
 
-The same URL works as `telemetry.postgres_url` or `database_config_url` for a local node.
+The same URL works as `telemetry.postgres_url` or `database_config_url` for a local node. A panel does not push a
+`telemetry.postgres_url` that logs in with the same role and password as its `database_config_url`
+to its workers, since that role may rewrite any node's `ditch_configs` row; give workers a telemetry
+role of their own. A `ditch_configs` row never changes a node's `telemetry.postgres_url`.
 
 Release builds use fat LTO and a single codegen unit, which take about six minutes on 24 cores and
 several gigabytes of memory. Below 4 GiB of RAM, `make` builds the `lowmem` profile instead (thin
@@ -204,6 +207,9 @@ Replace the placeholder API keys (`openssl rand -hex 32`, the same on the panel 
 Everything lives in `/etc/ditchddos/config.json` (`0600`, owned by the service account). Every field
 has a default, so a file needs only what differs; the panel edits all of it. A node that has
 `database_config_url` keeps its configuration in PostgreSQL's `ditch_configs` and follows changes.
+As with a cluster push, a row never replaces the node's own settings, such as `node_id`, `role`,
+`database_config_url`, `panel` (credentials and API tokens), `cluster`, `metrics`, `cache`, `reports`,
+the bind addresses and the notification channels stay as config.json has them.
 
 | Section                  | What it holds                                                                                                                                                                       |
 | ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -342,7 +348,9 @@ An uploaded list (IP sets in the panel, `PUT /api/ipsets/{category}/{file}`) nam
 line is read as `.cidr` first and then as a table, JSON gives every quoted address, and prefixes
 broader than `/8` or `/16` are left out. A `.cidr` upload is stored as it is. `"layers": ["xdp"]` on a malicious or GeoIP source keeps the list out of
 L7's table while XDP enforces it whole; L7 loads it again within a second when XDP stops, and keeps
-it on nodes with `trusted_proxies`, since XDP sees only the proxy there.
+it on nodes with `trusted_proxies`, since XDP sees only the proxy there. XDP counts as enforcing only
+while it is attached to every up interface that holds an address: one left out would let its traffic
+past both layers, so L7 then keeps every set and checks bans itself, and logs the interfaces missing.
 
 `feeds.countries` fills `ipsets/geoip/<ISO>.cidr`:
 

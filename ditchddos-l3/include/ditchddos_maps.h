@@ -58,7 +58,10 @@
 #define CIDR_ALT_SUFFIX "_alt"
 #define CIDR_ACTIVE_SUFFIX "_active"
 
+/* Filter auto-bans and L7 rule bans, whose number an attacker controls. */
 #define BAN_MAX_ENTRIES (1 << 20)
+/* Bans an operator wrote: the CLI's, L7's manual list (at most 100 000) and single IPv6 addresses. */
+#define OPERATOR_BAN_MAX_ENTRIES (1 << 17)
 #define CIDR_V4_MAX_ENTRIES (1 << 23)
 #define CIDR_V6_MAX_ENTRIES (1 << 21)
 #define BUCKET_MAX_ENTRIES (1 << 17)
@@ -66,6 +69,16 @@
 #define AMP_PORT_SLOTS 65536
 #define PORT_SLOTS 65536
 #define SYN_VALIDATED_MAX_ENTRIES (1 << 18)
+/* IPv6 sources are capped per /64 and /48, so their table can be the smaller one. */
+#define SYN_VALIDATED_V6_MAX_ENTRIES (1 << 17)
+/* IPv6 /64s and /48s with a validation count; an IPv4 address is one client and needs none. */
+#define SYN_VALIDATED_NET_MAX_ENTRIES (1 << 16)
+/*
+ * Validations one IPv6 /64, and one /48, may hold per validated_ttl_secs, so that neither can evict
+ * everyone else's: a /48 holds 65 536 /64s, which would otherwise fill the table on their own.
+ */
+#define SYN_VALIDATED_PER_NET 16
+#define SYN_VALIDATED_PER_SITE 256
 #define QUIC_BUCKET_MAX_ENTRIES (1 << 17)
 #define QUIC_VN_BUCKET_MAX_ENTRIES (1 << 15)
 /* One bit per IPv4 /24, in 64-bit words. */
@@ -169,7 +182,12 @@ struct xdp_source_guard {
  */
 struct cidr_hint_state {
 	__u64 valid_until_ns; /* as ban_entry.expires_at_ns, 0 = never */
-	__u64 reserved[3];
+	/*
+	 * The lease of xdp_cidr_v6_hint alone. Only an L7 that holds that map sets it; an older one
+	 * writes it as 0 with every renewal, so a v6 hint it never fills is not trusted.
+	 */
+	__u64 v6_valid_until_ns;
+	__u64 reserved[2];
 };
 
 struct cidr_local_key {

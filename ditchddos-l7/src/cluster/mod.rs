@@ -27,6 +27,9 @@ pub enum ClusterError {
     #[error("`cluster.api_key` must be at least 32 bytes of header-safe text")]
     WeakApiKey,
 
+    #[error("`cluster.allowed_networks` entry `{0}` is not an address or CIDR")]
+    InvalidAllowedNetwork(String),
+
     #[error("invalid `cluster.api_bind` address `{address}`: {source}")]
     InvalidBindAddress {
         address: String,
@@ -96,6 +99,13 @@ pub(crate) fn check_cluster_config(
 ) -> Result<(), ClusterError> {
     use crate::cli::OperatingMode;
     let cluster = &config.cluster;
+    if let Some(entry) = cluster
+        .allowed_networks
+        .iter()
+        .find(|entry| crate::ipset::parse_cidr_entry(entry.trim()).is_none())
+    {
+        return Err(ClusterError::InvalidAllowedNetwork(entry.clone()));
+    }
     if mode == OperatingMode::WafOnly {
         let requested: SocketAddr =
             cluster

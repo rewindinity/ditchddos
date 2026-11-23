@@ -35,12 +35,13 @@ const SUSPECTS = [
   ["xss", "XSS"],
 ];
 const ACTIONS = [
+  ["allow", t("Allow")],
   ["pass", t("Pass")],
   ["block", t("Block")],
   ["challenge", t("Challenge")],
-  ["strict", t("Pass with fallback Block (strict exclusive rule)")],
+  ["strict", t("Allow with fallback Block (strict exclusive rule)")],
 ];
-const ELSE = [["", t("Next rule decides")], ["pass", t("Pass")], ["block", t("Block")], ["challenge", t("Challenge")]];
+const ELSE = [["", t("Next rule decides")], ["allow", t("Allow")], ["pass", t("Pass")], ["block", t("Block")], ["challenge", t("Challenge")]];
 const LABEL = (list, key) => list.find(([value]) => value === key)?.[1] ?? key;
 const placeholders = {
   client_ip: t("203.0.113.10 or 198.51.100.0/24"),
@@ -227,7 +228,9 @@ function ruleCard(rules, index, touch, redraw) {
   drawConditions();
   showPreview();
 
-  const strict = rule.then === "pass" && rule.else === "block";
+  const strict = rule.then === "allow" && rule.else === "block";
+  // Saved before Allow existed, the strict preset and an "else pass" whitelist everyone they cover.
+  const broadPass = (rule.then === "pass" && rule.else === "block") || rule.else === "pass";
   const move = (by) => async () => {
     const target = index + by;
     if (target < 0 || target >= rules.length) return;
@@ -252,11 +255,24 @@ function ruleCard(rules, index, touch, redraw) {
       }, { name: "bx-trash", title: t("Delete rule"), kind: "quiet" }),
     ),
     conditions,
+    broadPass
+      ? notice(
+        "warn",
+        t("Pass lets these clients skip every check"),
+        t("Request inspection, rate limits and Under Attack are skipped too. Allow ends the rules and keeps those checks."),
+        button(t("Switch to Allow"), async () => {
+          if (rule.then === "pass") rule.then = "allow";
+          if (rule.else === "pass") rule.else = "allow";
+          changed();
+          redraw();
+        }, { kind: "quiet" }),
+      )
+      : "",
     el(
       "div.field-grid",
       field(t("Then"), select(strict ? "strict" : rule.then, ACTIONS, (value) => {
         if (value === "strict") {
-          rule.then = "pass";
+          rule.then = "allow";
           rule.else = "block";
         } else {
           if (strict) delete rule.else;
@@ -305,7 +321,7 @@ export function expressionSection(waf, touch) {
   draw();
   return section(
     t("Rules"),
-    t("Checked from the top. The first rule whose result stops the request decides: Pass skips every later rule and the other checks, Block refuses, Challenge asks for proof unless the client already passed one. In this mode they replace the allow lists, network, country and bot rules; request inspection and rate limits below still apply."),
+    t("Checked from the top. The first rule with a result decides: Allow ends the rules and leaves the request to inspection, rate limits and Under Attack, Pass is a whitelist that also skips all of those, Block refuses, Challenge asks for proof unless the client already passed one. In this mode they replace the allow lists, network, country and bot rules."),
     list,
     button(t("Add rule"), async () => {
       let name = t("rule {number}", { number: rules.length + 1 });

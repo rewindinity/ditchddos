@@ -86,7 +86,7 @@ L7 opens L3's pinned maps under `/sys/fs/bpf/ditchddos` and writes bans/presets 
 | Unit test | in-file `#[cfg(test)] mod tests` (e.g. bottom of `src/config/threats.rs`) |
 | Integration test (spawns binary) | `tests/sighup_reload.rs` ; panel API test: `tests/panel_reports.rs` |
 | Benchmark | `benches/ipset_lookup.rs` + `[[bench]]` entry in `Cargo.toml` |
-| BPF map | define in `ditchddos_kern.bpf.c`, ABI struct in `ditchddos_maps.h`, mirror in `src/xdp/maps.rs`, add to `EXPECTED_BPF_MAPS` |
+| BPF map | define in `ditchddos_kern.bpf.c`, ABI struct in `ditchddos_maps.h`, mirror in `src/xdp/maps.rs`, add to `EXPECTED_BPF_MAPS` only if L7 cannot run without it (a map newer than the L3 object L7 may meet is opened with `open_if_pinned`, as `xdp_autoban_*`), list preallocated maps in `sized_maps` (`ditchddos_xdp.c`) and in the pin check of `tests/vm-guest.sh` |
 
 ## Conventions
 

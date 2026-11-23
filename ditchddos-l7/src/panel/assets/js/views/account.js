@@ -22,6 +22,7 @@ import {
   statusDot,
   table,
   toast,
+  toggle,
 } from "../ui.js";
 import { t, tn } from "../i18n.js";
 
@@ -164,7 +165,7 @@ function turnOffTotp(onDone) {
 }
 
 function changePassword() {
-  const values = { current: "", next: "" };
+  const values = { current: "", next: "", endPasskeys: true, endTokens: false };
   formDialog({
     title: t("Change password"),
     intro: t("This signs out every session, including this one."),
@@ -180,10 +181,14 @@ function changePassword() {
         required: true,
         minlength: 12,
       }), t("Use at least 12 characters.")),
+      toggle(values.endPasskeys, (value) => { values.endPasskeys = value; }, t("Remove passkeys"),
+        t("A passkey someone else registered would still sign in after the change.")),
+      toggle(values.endTokens, (value) => { values.endTokens = value; }, t("Revoke API tokens"),
+        t("Scripts and integrations that use them stop working.")),
     ],
     submit: t("Change password"),
     onSubmit: async () => {
-      await api.changePassword(values.current, values.next);
+      await api.changePassword(values.current, values.next, values.endPasskeys, values.endTokens);
       signedOut(t("Password changed. Sign in with the new one."));
     },
   });

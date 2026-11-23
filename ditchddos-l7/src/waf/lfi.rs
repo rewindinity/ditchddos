@@ -23,9 +23,6 @@ static BUILTIN_MAX_LEN: LazyLock<usize> = LazyLock::new(|| {
         .unwrap_or(0)
 });
 
-/// A C string ends at its first NUL; later cuts only matter to code that splits on them again.
-const MAX_NUL_CUTS: usize = 4;
-
 /// Names that are attacks even without a directory part, as no site serves them from a root or
 /// reaches them by traversal for a good reason. Anything shorter would block `?next=/index.php`.
 const BARE_TARGETS: &[&str] = &["boot.ini", "win.ini", "system.ini"];
@@ -321,7 +318,9 @@ pub(crate) fn cookie_fields(headers: &HeaderMap) -> impl Iterator<Item = &[u8]> 
 }
 
 /// Text fields of a `multipart/form-data` body. File parts are skipped: their content is data, not
-/// a parameter. A part cut off by the inspection limit is scanned as far as it goes.
+/// a parameter. A part is a file only when its Content-Disposition carries a `filename` or
+/// `filename*` parameter, as backends decide. A part cut off by the inspection limit is scanned as
+/// far as it goes, and one whose header block has no end is scanned whole.
 pub(crate) fn multipart_fields<'a>(
     body: &'a [u8],
     boundary: &str,
@@ -329,15 +328,77 @@ pub(crate) fn multipart_fields<'a>(
     let delimiter = format!("--{boundary}").into_bytes();
     let parts: Vec<&'a [u8]> = split_on(body, &delimiter).skip(1).collect::<Vec<_>>();
     parts.into_iter().filter_map(|part| {
-        let part = part.strip_prefix(b"\r\n").unwrap_or(part);
-        let end = find(part, b"\r\n\r\n")?;
-        let (head, value) = (&part[..end], &part[end + 4..]);
-        let is_file = head.split(|&byte| byte == b'\n').any(|line| {
-            line.to_ascii_lowercase()
-                .windows(9)
-                .any(|w| w == b"filename=")
-        });
-        (!is_file).then(|| value.strip_suffix(b"\r\n").unwrap_or(value))
+        let part = part
+            .strip_prefix(b"\r\n")
+            .or_else(|| part.strip_prefix(b"\n"))
+            .unwrap_or(part);
+        let Some((head_end, value_start)) = header_block_end(part) else {
+            return Some(part);
+        };
+        let value = &part[value_start..];
+        (!is_file_part(&part[..head_end])).then(|| {
+            value
+                .strip_suffix(b"\r\n")
+                .or_else(|| value.strip_suffix(b"\n"))
+                .unwrap_or(value)
+        })
+    })
+}
+
+/// Where a part's headers end, at the first empty line. Backends such as PHP accept lines that end
+/// in a bare LF, so a value hidden behind `\n\n` must still be found.
+fn header_block_end(part: &[u8]) -> Option<(usize, usize)> {
+    let mut start = 0;
+    while let Some(newline) = part[start..].iter().position(|&byte| byte == b'\n') {
+        let line = &part[start..start + newline];
+        if line.is_empty() || line == b"\r" {
+            return Some((start, start + newline + 1));
+        }
+        start += newline + 1;
+    }
+    None
+}
+
+/// A header block that cannot be read is scanned, not skipped.
+fn is_file_part(head: &[u8]) -> bool {
+    head.split(|&byte| byte == b'\n')
+        .filter_map(|line| {
+            let line = std::str::from_utf8(line).ok()?.trim_end_matches('\r');
+            let (name, value) = line.split_once(':')?;
+            name.trim()
+                .eq_ignore_ascii_case("content-disposition")
+                .then_some(value)
+        })
+        .any(|value| {
+            header_parameters(value).skip(1).any(|parameter| {
+                parameter.split_once('=').is_some_and(|(name, _)| {
+                    let name = name.trim();
+                    name.eq_ignore_ascii_case("filename") || name.eq_ignore_ascii_case("filename*")
+                })
+            })
+        })
+}
+
+/// Splits on `;` outside quoted strings, so a quoted value cannot carry a parameter of its own.
+fn header_parameters(value: &str) -> impl Iterator<Item = &str> {
+    let mut rest = Some(value);
+    std::iter::from_fn(move || {
+        let current = rest?;
+        let (mut quoted, mut escaped) = (false, false);
+        for (at, byte) in current.bytes().enumerate() {
+            match byte {
+                _ if escaped => escaped = false,
+                b'\\' if quoted => escaped = true,
+                b'"' => quoted = !quoted,
+                b';' if !quoted => {
+                    rest = Some(&current[at + 1..]);
+                    return Some(&current[..at]);
+                }
+                _ => {}
+            }
+        }
+        rest = None;
+        Some(current)
     })
 }
 
@@ -356,14 +417,56 @@ pub fn scan_multipart(body: &[u8], boundary: &str, targets: &LfiTargets) -> Opti
     multipart_fields(body, boundary).find_map(|value| scan(value, Placement::Value, targets))
 }
 
+/// At most this many boundaries are tried per body. The ones common parsers pick come first, so a
+/// longer list only drops choices no common backend makes.
+pub const MAX_MULTIPART_BOUNDARIES: usize = 4;
+
+/// Every boundary a backend might split the body on, so that an ambiguous header cannot hide the
+/// fields one backend sees: the first `boundary` parameter (most parsers), PHP's pick (the first
+/// case-sensitive `boundary` substring anywhere, then the next `=`), Rack's (the last
+/// `boundary=`), then any other occurrence. Empty when there is none.
 #[must_use]
-pub fn multipart_boundary(content_type: &str) -> Option<&str> {
-    content_type.split(';').skip(1).find_map(|parameter| {
-        let (name, value) = parameter.trim().split_once('=')?;
-        name.eq_ignore_ascii_case("boundary")
-            .then(|| value.trim_matches('"'))
-            .filter(|boundary| !boundary.is_empty() && boundary.len() <= 200)
-    })
+pub fn multipart_boundaries(content_type: &str) -> Vec<&str> {
+    fn value_after(rest: &str) -> &str {
+        match rest.strip_prefix('"') {
+            Some(quoted) => quoted.split('"').next().unwrap_or(quoted),
+            None => rest.split([';', ',']).next().unwrap_or(rest).trim(),
+        }
+    }
+    fn add<'a>(found: &mut Vec<&'a str>, boundary: &'a str) {
+        if !boundary.is_empty()
+            && !found.contains(&boundary)
+            && found.len() < MAX_MULTIPART_BOUNDARIES
+        {
+            found.push(boundary);
+        }
+    }
+    let mut found: Vec<&str> = Vec::new();
+    if let Some(parsed) = header_parameters(content_type)
+        .skip(1)
+        .find_map(|parameter| {
+            let (name, value) = parameter.trim().split_once('=')?;
+            name.trim()
+                .eq_ignore_ascii_case("boundary")
+                .then_some(value.trim())
+        })
+    {
+        add(&mut found, value_after(parsed));
+    }
+    if let Some(at) = content_type.find("boundary")
+        && let Some(equals) = content_type[at..].find('=')
+    {
+        add(&mut found, value_after(&content_type[at + equals + 1..]));
+    }
+    let lower = content_type.to_ascii_lowercase();
+    let occurrences: Vec<usize> = lower.match_indices("boundary=").map(|(at, _)| at).collect();
+    for at in occurrences.last().into_iter().chain(&occurrences) {
+        add(
+            &mut found,
+            value_after(&content_type[at + "boundary=".len()..]),
+        );
+    }
+    found
 }
 
 fn split_on<'a>(haystack: &'a [u8], needle: &[u8]) -> impl Iterator<Item = &'a [u8]> {
@@ -383,7 +486,7 @@ fn split_on<'a>(haystack: &'a [u8], needle: &[u8]) -> impl Iterator<Item = &'a [
     })
 }
 
-fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+pub(crate) fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack
         .windows(needle.len())
         .position(|window| window == needle)
@@ -624,15 +727,16 @@ impl Analysis {
         segment.clear();
     }
 
+    /// Every NUL cut is checked, so padding cannot hide a later target, and each costs bounded
+    /// work beyond the names it adds.
     fn reaches_target(&self, placement: Placement, targets: &LfiTargets) -> bool {
         let suspicious =
             self.traversal || self.junk || (placement == Placement::Value && self.absolute);
-        let ends = self
-            .cuts
-            .iter()
-            .copied()
-            .take(MAX_NUL_CUTS)
-            .chain([self.canon.len()]);
+        let any_proc_end = segment_starts(&self.canon)
+            .filter_map(|start| proc_target_end(&self.canon, start))
+            .min();
+        let rooted_proc_end = proc_target_end(&self.canon, self.root_len);
+        let ends = self.cuts.iter().copied().chain([self.canon.len()]);
         for end in ends {
             let canon = &self.canon[..end];
             if placement == Placement::Value
@@ -645,11 +749,17 @@ impl Analysis {
             }
             if placement == Placement::Path {
                 let unrooted = &canon[self.root_len.min(canon.len())..];
-                if targets.contains(unrooted) || is_structural_target(unrooted) {
+                if targets.contains(unrooted)
+                    || is_session_file(unrooted)
+                    || rooted_proc_end.is_some_and(|needed| end >= needed)
+                {
                     return true;
                 }
             }
-            if suspicious && ends_in_target(canon, targets) {
+            if suspicious
+                && (any_proc_end.is_some_and(|needed| end >= needed)
+                    || ends_in_target(canon, targets))
+            {
                 return true;
             }
         }
@@ -657,25 +767,33 @@ impl Analysis {
     }
 }
 
-/// Linear in `canon`: dictionary lookups stop at the longest target, a session file depends only on
-/// the last two names, and a `/proc` target only on the names after `proc`.
+/// Only the tail no longer than the longest target is searched, and a session file depends only on
+/// the last two names. `/proc` targets are found once per value by [`proc_target_end`].
 fn ends_in_target(canon: &str, targets: &LfiTargets) -> bool {
     let max_len = targets.max_len();
-    let starts = || {
-        canon
-            .rmatch_indices('/')
-            .map(|(slash, _)| slash + 1)
-            .chain([0])
-    };
-    starts()
-        .map(|start| &canon[start..])
-        .take_while(|suffix| suffix.len() <= max_len)
-        .any(|suffix| targets.contains(suffix))
+    let mut tail = canon.len().saturating_sub(max_len + 1);
+    while !canon.is_char_boundary(tail) {
+        tail += 1;
+    }
+    let from_start = (canon.len() <= max_len).then_some(0);
+    canon[tail..]
+        .match_indices('/')
+        .map(|(slash, _)| tail + slash + 1)
+        .chain(from_start)
+        .any(|start| targets.contains(&canon[start..]))
         || is_session_file(canon)
-        || starts().any(|start| {
-            let suffix = &canon[start..];
-            suffix.starts_with("proc/") && is_proc_target(suffix)
-        })
+}
+
+fn segment_starts(canon: &str) -> impl Iterator<Item = usize> + '_ {
+    std::iter::once(0).chain(canon.match_indices('/').map(|(slash, _)| slash + 1))
+}
+
+/// The shortest prefix of `canon` in which the names from `start` on make a `/proc` target.
+fn proc_target_end(canon: &str, start: usize) -> Option<usize> {
+    let rest = canon.get(start..)?.strip_prefix("proc/")?;
+    let (process, _) = rest.split_once('/')?;
+    let name_start = start + "proc/".len() + process.len() + 1;
+    (name_start < canon.len() && is_proc_target(&canon[start..])).then_some(name_start + 1)
 }
 
 /// `%%32%%66` splits an escape into nibbles, which only serves to slip `.` and `/` past a filter.
@@ -1018,8 +1136,100 @@ mod tests {
         let without = b"--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"x\"\r\n\r\n/etc/passwd\r\n--b--";
         assert_eq!(scan_multipart(without, "b", &targets), None);
         assert_eq!(
-            multipart_boundary("multipart/form-data; boundary=\"abc\""),
-            Some("abc")
+            multipart_boundaries("multipart/form-data; boundary=\"abc\""),
+            ["abc"]
+        );
+        assert_eq!(
+            multipart_boundaries("multipart/form-data; xboundary=AAA; boundary=BBB"),
+            ["BBB", "AAA"]
+        );
+        assert_eq!(
+            multipart_boundaries("multipart/form-data; boundary=BBB; boundary=CCC"),
+            ["BBB", "CCC"]
+        );
+        assert_eq!(
+            multipart_boundaries("multipart/form-data; name=\"x boundary=AAA\"; boundary=BBB"),
+            ["BBB", "AAA\""]
+        );
+        assert_eq!(
+            multipart_boundaries("multipart/form-data; BOUNDARY=AAA; boundary=BBB; x=boundary=CCC"),
+            ["AAA", "BBB", "CCC"]
+        );
+        assert!(multipart_boundaries("multipart/form-data").is_empty());
+    }
+
+    #[test]
+    fn a_part_with_bare_lf_headers_or_no_header_end_is_still_scanned() {
+        let targets = LfiTargets::default();
+        let bare =
+            b"--b\nContent-Disposition: form-data; name=\"f\"\n\n../../../../etc/passwd\n--b--\n";
+        assert_eq!(scan_multipart(bare, "b", &targets), Some(LfiRule::Target));
+        let file = b"--b\nContent-Disposition: form-data; name=\"f\"; filename=\"x\"\n\n../../../../etc/passwd\n--b--";
+        assert_eq!(scan_multipart(file, "b", &targets), None);
+        let headless = b"--b\r\nX: y\r\n../../../../etc/passwd";
+        assert_eq!(
+            scan_multipart(headless, "b", &targets),
+            Some(LfiRule::Target)
+        );
+    }
+
+    #[test]
+    fn only_a_content_disposition_filename_makes_a_part_a_file() {
+        let targets = LfiTargets::default();
+        for head in [
+            "Content-Disposition: form-data; name=\"page\"\r\nX-Note: filename=",
+            "Content-Disposition: form-data; name=\"page\"; xfilename=\"a\"",
+            "Content-Disposition: form-data; name=\"page; filename=x\"",
+        ] {
+            let body = format!("--b\r\n{head}\r\n\r\n../../../../etc/passwd\r\n--b--\r\n");
+            assert_eq!(
+                scan_multipart(body.as_bytes(), "b", &targets),
+                Some(LfiRule::Target),
+                "{head}"
+            );
+        }
+        let file = "--b\r\nContent-Disposition: form-data; name=\"f\"; FileName*=UTF-8''x\r\n\r\n\
+../../../../etc/passwd\r\n--b--\r\n";
+        assert_eq!(scan_multipart(file.as_bytes(), "b", &targets), None);
+    }
+
+    #[test]
+    fn hostile_values_cost_linear_work() {
+        let targets = LfiTargets::default();
+        for value in [
+            "a%00*".repeat(13_000),
+            format!("*{}", "a/".repeat(32_000)),
+            format!("*{}", "proc/".repeat(13_000)),
+            format!("{}%00*", "proc/".repeat(13_000)).repeat(2),
+            format!("../{}{}", "x".repeat(30_000), "/a%00*".repeat(5_000)),
+        ] {
+            let started = std::time::Instant::now();
+            let _ = scan(value.as_bytes(), Placement::Value, &targets);
+            let _ = scan(value.as_bytes(), Placement::Path, &targets);
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(2),
+                "{} bytes took {:?}",
+                value.len(),
+                started.elapsed()
+            );
+        }
+    }
+
+    #[test]
+    fn a_target_after_many_nul_cuts_is_still_found() {
+        let targets = LfiTargets::default();
+        let padded = format!("{}..%2f..%2fetc%2fpasswd%00.png", "a%00*".repeat(50));
+        assert_eq!(
+            scan(padded.as_bytes(), Placement::Value, &targets),
+            Some(LfiRule::Target)
+        );
+        let proc = format!(
+            "{}..%2f..%2fproc%2fself%2fenviron%00.png",
+            "a%00*".repeat(50)
+        );
+        assert_eq!(
+            scan(proc.as_bytes(), Placement::Value, &targets),
+            Some(LfiRule::Target)
         );
     }
 }

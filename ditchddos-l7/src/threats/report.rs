@@ -160,7 +160,15 @@ impl Reporter {
         }
     }
 
-    pub(super) async fn run_once(&self, store: &ThreatStore, config: &ThreatsConfig, now: u64) {
+    /// `protected` is never reported: a trusted proxy or an admin host can be recorded from a
+    /// forged flood. Such a record is marked as handled, so it does not hold up the run.
+    pub(super) async fn run_once(
+        &self,
+        store: &ThreatStore,
+        config: &ThreatsConfig,
+        protected: &[ip_network::IpNetwork],
+        now: u64,
+    ) {
         if !config.report_enabled || config.report_threshold == 0 {
             return;
         }
@@ -176,6 +184,10 @@ impl Reporter {
                 MAX_REPORTS_PER_RUN,
             );
             for record in due {
+                if protected.iter().any(|network| network.contains(record.ip)) {
+                    store.mark_reported(record.ip, service, now);
+                    continue;
+                }
                 match self.send(service, key, &record).await {
                     ReportOutcome::Sent => {
                         info!(ip = %record.ip, service = service.as_str(), "Reported a threat");
@@ -283,6 +295,36 @@ fn outcome(status: StatusCode) -> ReportOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_protected_address_is_marked_handled_and_never_sent() {
+        let store = ThreatStore::in_memory();
+        let ip: std::net::IpAddr = "203.0.113.50".parse().expect("ip");
+        for _ in 0..3 {
+            store.record(ip, "rate-limit", 1_000);
+        }
+        let config = ThreatsConfig {
+            report_enabled: true,
+            report_threshold: 1,
+            abuseipdb_api_key: Some("key".to_string()),
+            ..ThreatsConfig::default()
+        };
+        let protected = ["203.0.113.0/24".parse().expect("network")];
+        Reporter::new()
+            .run_once(&store, &config, &protected, 2_000)
+            .await;
+        assert!(
+            store
+                .due(
+                    Service::AbuseIpDb,
+                    1,
+                    config.report_cooldown_secs,
+                    2_000,
+                    10
+                )
+                .is_empty()
+        );
+    }
 
     #[test]
     fn local_and_reserved_addresses_are_never_reported() {

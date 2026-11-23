@@ -204,7 +204,7 @@ own domains ([authentication.md](authentication.md#domains)).
 | GET | `/api/settings` | read |
 | GET | `/api/settings/node` | read |
 | GET | `/api/templates/{path}` | read |
-| PUT | `/api/settings/telemetry` | write |
+| PUT | `/api/settings/telemetry` | write; a new `postgres_url` also needs `system: write` |
 | PUT | `/api/settings/ja4` | write |
 | PUT | `/api/settings/scan` | write |
 | PUT | `/api/settings/pages` | write |

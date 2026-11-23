@@ -249,7 +249,11 @@ impl RuntimeContext {
     /// Keeps the long WAF and rate-limit bans for the next start, if
     /// `xdp.persist_bans_longer_than_secs` asks for it.
     pub async fn save_ban_snapshot(&self) {
-        self.threats.flush();
+        let threats = self.threats.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            threats.flush_after_queue(std::time::Duration::from_secs(2));
+        })
+        .await;
         let longer_than = self.config_engine.load().xdp.persist_bans_longer_than_secs;
         if longer_than == 0 || !self.mode.runs_waf() {
             return;

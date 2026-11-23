@@ -358,7 +358,7 @@ function trustedSection() {
         t("Addresses or CIDRs, one per line, on every node. No list, country, feed or ban drops them in XDP, while rate limits and the SYN proxy still apply. Add your own address before turning on geoblocks or feeds.")),
       el("p.hint", effective.length === 0
         ? t("Nothing is trusted on this node yet.")
-        : t("Trusted on this node, with the panel's allowed networks: {list}", { list: effective.join(", ") })),
+        : t("Trusted on this node, with the panel's allowed networks, trusted proxies and cluster nodes: {list}", { list: effective.join(", ") })),
       button(t("Save trusted networks"), async () => {
         const saved = await api.updateTrustedNetworks(draft);
         toast(t("Saved trusted networks"));

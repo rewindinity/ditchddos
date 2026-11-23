@@ -26,6 +26,9 @@ pub enum PostgresUrlError {
 
     #[error("sslrootcert `{path}`: {message}")]
     RootCert { path: PathBuf, message: String },
+
+    #[error("{0}")]
+    WeakVerification(&'static str),
 }
 
 /// libpq's modes. `Prefer` is only ever the default for loopback hosts, where nobody sits between
@@ -66,7 +69,16 @@ impl PostgresUrl {
             None | Some("system") => Roots::System,
             Some(path) => Roots::File(PathBuf::from(path)),
         };
+        let system_named = root_cert.as_deref() == Some("system");
+        // As in libpq 16: the system store holds every public CA, so it is trusted only together
+        // with the host name, never for `verify-ca`, which takes any name.
+        if system_named && mode.as_deref().is_some_and(|mode| mode != "verify-full") {
+            return Err(PostgresUrlError::WeakVerification(
+                "sslrootcert=system needs sslmode=verify-full",
+            ));
+        }
         let mode = match mode.as_deref() {
+            None if system_named => PgSslMode::VerifyFull,
             Some("disable") => PgSslMode::Disable,
             Some("allow" | "prefer") => PgSslMode::Prefer,
             // As in libpq, a root certificate turns `require` into `verify-ca`.
@@ -78,6 +90,12 @@ impl PostgresUrl {
             None if only_loopback(&config) => PgSslMode::Prefer,
             None => PgSslMode::VerifyFull,
         };
+        if mode == PgSslMode::VerifyCa && roots == Roots::System {
+            return Err(PostgresUrlError::WeakVerification(
+                "sslmode=verify-ca needs sslrootcert naming a CA file; use verify-full to trust the \
+                 system store",
+            ));
+        }
         Ok(Self {
             config,
             mode,
@@ -477,7 +495,6 @@ mod tests {
             ("allow", PgSslMode::Prefer),
             ("prefer", PgSslMode::Prefer),
             ("require", PgSslMode::Require),
-            ("verify-ca", PgSslMode::VerifyCa),
             ("verify-full", PgSslMode::VerifyFull),
         ] {
             assert_eq!(
@@ -559,6 +576,33 @@ mod tests {
 
         let system = PostgresUrl::parse("host=db.example.com sslrootcert=system").expect("system");
         assert_eq!(system.roots, Roots::System);
+        assert_eq!(system.mode, PgSslMode::VerifyFull);
         assert!(system.connector().is_ok());
+    }
+
+    #[test]
+    fn the_system_store_is_never_trusted_without_the_host_name() {
+        for weak in [
+            "postgres://u@db.example.com/d?sslmode=verify-ca",
+            "host=db.example.com sslmode=verify-ca user=u",
+            "postgres://u@db.example.com/d?sslmode=verify-ca&sslrootcert=system",
+            "postgres://u@db.example.com/d?sslmode=require&sslrootcert=system",
+        ] {
+            assert!(
+                matches!(
+                    PostgresUrl::parse(weak),
+                    Err(PostgresUrlError::WeakVerification(_))
+                ),
+                "{weak}"
+            );
+        }
+        assert_eq!(
+            mode("postgres://u@db.example.com/d?sslmode=verify-ca&sslrootcert=/etc/ca.pem"),
+            PgSslMode::VerifyCa
+        );
+        assert_eq!(
+            mode("postgres://u@db.example.com/d?sslmode=verify-full&sslrootcert=system"),
+            PgSslMode::VerifyFull
+        );
     }
 }

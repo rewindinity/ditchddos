@@ -200,6 +200,8 @@ pub(crate) struct DiskTier {
     writes: Arc<Semaphore>,
     doorkeeper: Box<[AtomicU64]>,
     hasher: RandomState,
+    /// In the name of every file this process writes, so the start-up scan can tell them apart.
+    own_mark: String,
     random: SystemRandom,
 }
 
@@ -271,6 +273,7 @@ impl DiskTier {
             doorkeeper: (0..DOORKEEPER_SLOTS).map(|_| AtomicU64::new(0)).collect(),
             hasher: RandomState::new(),
             random: SystemRandom::new(),
+            own_mark: own_mark(),
         });
         let scanning = Arc::clone(&tier);
         std::thread::Builder::new()
@@ -379,8 +382,14 @@ impl DiskTier {
             return None;
         };
         let response = Arc::new(response);
-        self.loaded
-            .insert(key.clone(), (file, Arc::downgrade(&response)));
+        // Every remover takes the key out of the index before `loaded`, so under the read lock a
+        // key the index still maps to this file cannot have been dropped from `loaded` yet.
+        let index = self.read();
+        if index.entries.get(key).is_some_and(|meta| meta.file == file) {
+            self.loaded
+                .insert(key.clone(), (file, Arc::downgrade(&response)));
+        }
+        drop(index);
         Some(response)
     }
 
@@ -420,13 +429,14 @@ impl DiskTier {
         let Ok(permit) = Arc::clone(&self.writes).try_acquire_owned() else {
             return;
         };
-        let mut suffix = [0u8; 8];
+        let mut suffix = [0u8; 4];
         if self.random.fill(&mut suffix).is_err() {
             return;
         }
         let name = format!(
-            "{}-{}{OBJECT_SUFFIX}",
+            "{}{}{}{OBJECT_SUFFIX}",
             hex(&digest(&SHA256, display(&key).as_bytes()).as_ref()[..16]),
+            self.own_mark,
             hex(&suffix)
         );
         let file = self.dir.join(&name[..2]).join(&name);
@@ -465,25 +475,23 @@ impl DiskTier {
                     remove_files(&[file]);
                     return;
                 }
-                index.insert(key.clone(), meta, tier.max_bytes)
+                let unused = index.insert(key.clone(), meta, tier.max_bytes);
+                // Under the lock, so that nobody sees the index without what `loaded` follows.
+                tier.loaded
+                    .insert(key.clone(), (file, Arc::downgrade(&value)));
+                tier.forget_loaded(&key, &unused);
+                unused
             };
-            tier.loaded
-                .insert(key.clone(), (file, Arc::downgrade(&value)));
-            tier.forget(&key, unused);
+            remove_files(&unused.into_iter().map(|(_, file)| file).collect::<Vec<_>>());
         });
     }
 
-    fn forget(&self, kept: &CacheKey, unused: Vec<(CacheKey, PathBuf)>) {
-        let files = unused
-            .into_iter()
-            .map(|(key, file)| {
-                if key != *kept {
-                    self.loaded.remove(&key);
-                }
-                file
-            })
-            .collect::<Vec<_>>();
-        remove_files(&files);
+    fn forget_loaded(&self, kept: &CacheKey, unused: &[(CacheKey, PathBuf)]) {
+        for (key, _) in unused {
+            if key != kept {
+                self.loaded.remove(key);
+            }
+        }
     }
 
     pub(crate) fn remove(self: &Arc<Self>, key: &CacheKey) {
@@ -566,6 +574,15 @@ impl DiskTier {
         let mut found: Vec<(SystemTime, CacheKey, Meta)> = Vec::new();
         let mut dropped = 0usize;
         for file in object_files(&self.dir) {
+            // This process's own files are in the index already, being written, or removed on
+            // purpose; taking or deleting one here would undo that.
+            if file
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.contains(&self.own_mark))
+            {
+                continue;
+            }
             let name = file
                 .file_name()
                 .and_then(|name| name.to_str())
@@ -612,8 +629,10 @@ impl DiskTier {
             let mut index = self.lock();
             for (_, key, meta) in found {
                 // Something written since the start is newer than what the scan found.
-                if index.entries.contains_key(&key) {
-                    unused.push(meta.file);
+                if let Some(current) = index.entries.get(&key) {
+                    if current.file != meta.file {
+                        unused.push(meta.file);
+                    }
                     continue;
                 }
                 for (evicted, file) in index.insert(key, meta, self.max_bytes) {
@@ -653,6 +672,13 @@ fn object_files(dir: &Path) -> Vec<PathBuf> {
         }
     }
     files
+}
+
+/// The name's `-` and the first eight hex digits after it, the first half of its random part.
+fn own_mark() -> String {
+    let mut mark = [0u8; 4];
+    let _ = SystemRandom::new().fill(&mut mark);
+    format!("-{}", hex(&mark))
 }
 
 fn temp_path(file: &Path) -> PathBuf {
@@ -925,8 +951,9 @@ mod tests {
         }
     }
 
+    /// Writes land on the blocking pool, which a parallel test run keeps busy for seconds.
     async fn settle(tier: &Arc<DiskTier>, entries: usize) {
-        for _ in 0..200 {
+        for _ in 0..1000 {
             if tier.entry_count() == entries {
                 return;
             }
@@ -969,10 +996,12 @@ mod tests {
         for name in ["/1", "/2"] {
             tier.insert(key(name), object(10_000, "t"));
             settle(&tier, if name == "/1" { 1 } else { 2 }).await;
+            // Use times are in milliseconds, and a tie would leave the eviction order to chance.
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert!(tier.get(&key("/1"), None).await.is_some());
         tier.insert(key("/3"), object(10_000, "t"));
-        for _ in 0..200 {
+        for _ in 0..1000 {
             if tier.lock().entries.contains_key(&key("/3")) {
                 break;
             }

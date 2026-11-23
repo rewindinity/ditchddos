@@ -321,6 +321,8 @@ impl Activity {
         self.record(ActivityKind::Config, summary, changes);
     }
 
+    /// The local file gets every entry, a database too: whoever may point the database elsewhere
+    /// must not be able to keep later entries off this node.
     async fn store(&self, entry: ActivityEntry) {
         let url = self
             .inner
@@ -328,17 +330,16 @@ impl Activity {
             .load()
             .telemetry_postgres_url()
             .map(str::to_owned);
+        let activity = self.clone();
+        let local = entry.clone();
+        let _ = tokio::task::spawn_blocking(move || activity.append(&local)).await;
         if let Some(url) = url {
             match tokio::time::timeout(QUERY_TIMEOUT, self.insert(&url, &entry)).await {
-                Ok(Ok(())) => return,
-                Ok(Err(err)) => {
-                    warn!(%err, "Writing activity to the local file: the database refused it")
-                }
-                Err(_) => warn!("Writing activity to the local file: the database did not answer"),
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => warn!(%err, "The database refused an activity entry"),
+                Err(_) => warn!("The database did not answer for an activity entry"),
             }
         }
-        let activity = self.clone();
-        let _ = tokio::task::spawn_blocking(move || activity.append(&entry)).await;
     }
 
     async fn client(&self, url: &str) -> Result<Client, String> {
@@ -457,6 +458,14 @@ impl Activity {
             let rows = tokio::time::timeout(QUERY_TIMEOUT, self.query(&url, before, limit))
                 .await
                 .map_err(|_| "the database did not answer in time".to_string())??;
+            // Each entry is in the file too; the database's copy is listed.
+            let same = |a: &ActivityEntry, b: &ActivityEntry| {
+                a.at == b.at
+                    && a.kind.as_str() == b.kind.as_str()
+                    && a.actor == b.actor
+                    && a.summary == b.summary
+            };
+            entries.retain(|local| !rows.iter().any(|row| same(local, row)));
             entries.extend(rows);
             entries.sort_by_key(|entry| std::cmp::Reverse(entry.id));
             entries.truncate(limit);

@@ -145,6 +145,35 @@ impl Panel {
         if chosen.is_empty() {
             return Err(Refusal::unprocessable("no recorded address matches"));
         }
+        // A forged flood can get a trusted proxy or an admin host recorded; the block list must
+        // not take them, as fetched feeds do not.
+        let config = self.context.engine.snapshot();
+        let maps = self
+            .context
+            .local
+            .as_ref()
+            .and_then(|local| local.maps.clone());
+        let (chosen, protected): (Vec<IpAddr>, Vec<IpAddr>) =
+            tokio::task::spawn_blocking(move || {
+                let guard = crate::bans::ProtectedNetworks::gather(
+                    &config,
+                    maps.as_deref(),
+                    &crate::bans::local_addresses(),
+                    None,
+                );
+                chosen.into_iter().partition(|ip| {
+                    guard
+                        .conflict(crate::bans::BanTarget::Address(*ip))
+                        .is_none()
+                })
+            })
+            .await
+            .map_err(Refusal::internal)?;
+        if chosen.is_empty() {
+            return Err(Refusal::unprocessable(
+                "every matching address is protected: a trusted proxy, admin network or this node",
+            ));
+        }
 
         let name = format!("{LOCAL_BLOCKLIST}.cidr");
         let read_name = name.clone();
@@ -183,9 +212,12 @@ impl Panel {
             })
             .await?;
         }
-        Ok(
-            json!({ "added": added, "already_listed": chosen.len() - added, "set": LOCAL_BLOCKLIST }),
-        )
+        Ok(json!({
+            "added": added,
+            "already_listed": chosen.len() - added,
+            "protected": protected,
+            "set": LOCAL_BLOCKLIST,
+        }))
     }
 
     pub(super) fn forget_threats(

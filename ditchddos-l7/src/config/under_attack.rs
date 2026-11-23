@@ -121,6 +121,10 @@ under_attack_settings! {
     /// Clients that were seen without a single violation within this long before the mode turned on
     /// are never challenged, for apps that cannot solve a challenge. `0` is off.
     trusted_window_secs: u64 = 300,
+    /// How long a client must have behaved, without a gap longer than `trusted_window_secs`, before
+    /// the mode turned on. An automatic activation follows the attack it reacts to, so standing
+    /// earned shortly before it is usually the attack's own.
+    trusted_min_age_secs: u64 = 600,
     new_client_policy: NewClientPolicy = NewClientPolicy::Challenge,
     /// Bans a client served more than this many challenges within `unsolved_window_secs` without
     /// solving one, as a flood never does. `0` is off.
@@ -186,10 +190,15 @@ pub fn validate_under_attack(settings: &UnderAttackConfig, name: &str) -> Result
             ));
         }
     }
-    if settings.trusted_window_secs > MAX_TRUSTED_WINDOW_SECS {
-        return Err(format!(
-            "{name}.trusted_window_secs is at most {MAX_TRUSTED_WINDOW_SECS} seconds"
-        ));
+    for (field, secs) in [
+        ("trusted_window_secs", settings.trusted_window_secs),
+        ("trusted_min_age_secs", settings.trusted_min_age_secs),
+    ] {
+        if secs > MAX_TRUSTED_WINDOW_SECS {
+            return Err(format!(
+                "{name}.{field} is at most {MAX_TRUSTED_WINDOW_SECS} seconds"
+            ));
+        }
     }
     if settings.clearance_ttl_secs != 0 && settings.clearance_ttl_secs < MIN_CLEARANCE_TTL_SECS {
         return Err(format!(

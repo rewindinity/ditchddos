@@ -62,7 +62,10 @@ Replaces the channel lists and, optionally, the detection settings and alert lan
 | `language` | string | Optional; default alert language |
 
 Secrets are never read back, so each channel keeps its stored secret when the field is left out or
-empty. To rename a channel and keep its secret, send the old name as `previous_name`.
+empty. To rename a channel and keep its secret, send the old name as `previous_name`. A stored
+secret is kept only while its destination is unchanged: a new ntfy `server_url` or Basic `username`,
+or a new SMTP host, port, `tls` or `username`, needs the secret again and is refused with 422
+without it.
 
 ### Discord webhook
 
@@ -81,7 +84,7 @@ empty. To rename a channel and keep its secret, send the old name as `previous_n
 | Field | Meaning |
 |---|---|
 | `name`, `previous_name`, `events`, `domains`, `language` | As for Discord |
-| `server_url` | Such as `https://ntfy.sh` |
+| `server_url` | Such as `https://ntfy.sh`. Loopback, private, CGNAT, link-local and ULA addresses are refused after DNS resolution and on every redirect, unless the node's own `config.json` sets `"allow_private_outbound": true`; the API cannot change it. |
 | `topic` | |
 | `auth` | `none`, `token` (with `access_token`) or `basic` (with `username`, `password`) |
 | `priority` | `min`, `low`, `default`, `high`, `urgent` |
@@ -92,7 +95,7 @@ empty. To rename a channel and keep its secret, send the old name as `previous_n
 | Field | Meaning |
 |---|---|
 | `name`, `previous_name`, `events`, `domains`, `language` | As for Discord |
-| `smtp_host`, `smtp_port` | |
+| `smtp_host`, `smtp_port` | A relay on this host or the LAN needs `allow_private_outbound` too, as for ntfy |
 | `tls` | `tls`, `starttls` or `none` |
 | `username`, `password` | `username` empty or left out signs in with nothing |
 | `from` | Sender address |

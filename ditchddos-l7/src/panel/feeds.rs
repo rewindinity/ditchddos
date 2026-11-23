@@ -104,7 +104,18 @@ impl Panel {
         }
         FeedsView {
             fetch_on: config.feeds.fetch_on,
-            sources: config.feeds.sources.clone(),
+            sources: config
+                .feeds
+                .sources
+                .iter()
+                .cloned()
+                .map(|mut source| {
+                    if holds_licence_key(&source) {
+                        source.url = Some(super::secrets::REDACTED.to_owned());
+                    }
+                    source
+                })
+                .collect(),
             presets: PRESETS
                 .iter()
                 .map(|preset| PresetView {
@@ -125,7 +136,26 @@ impl Panel {
             if let Some(fetch_on) = save.fetch_on {
                 config.feeds.fetch_on = fetch_on;
             }
-            config.feeds.sources = save.sources;
+            let mut sources = save.sources;
+            for source in &mut sources {
+                if source.url.as_deref() != Some(super::secrets::REDACTED) {
+                    continue;
+                }
+                let stored = config
+                    .feeds
+                    .sources
+                    .iter()
+                    .find(|stored| stored.name.eq_ignore_ascii_case(&source.name))
+                    .and_then(|stored| stored.url.clone());
+                let Some(stored) = stored else {
+                    return Err(Refusal::new(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        format!("feed {} needs its URL", source.name),
+                    ));
+                };
+                source.url = Some(stored);
+            }
+            config.feeds.sources = sources;
             Ok(())
         })
         .await?;
@@ -822,4 +852,11 @@ fn split_reply<T, E: ToString>(node: String, result: Result<T, E>) -> NodeRuns<T
             error: Some(error.to_string()),
         },
     }
+}
+
+/// A country database's download URL carries the vendor's licence key, which a token that may only
+/// read datasets must not see.
+fn holds_licence_key(source: &crate::config::FeedSourceConfig) -> bool {
+    source.url.is_some()
+        && crate::feeds::resolve(source).is_ok_and(|resolved| resolved.secret_url())
 }

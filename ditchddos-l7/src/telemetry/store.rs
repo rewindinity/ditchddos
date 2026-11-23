@@ -141,6 +141,27 @@ const MOVE_LEGACY_CHUNK: &str = r#"
     SELECT * FROM moved
 "#;
 
+/// A `CREATE TABLE` for each day that holds legacy rows and has no partition yet, found with one
+/// index probe per day. A row moved without its day's partition would land in the default one,
+/// which every later partition creation then scans under a lock on the parent.
+const MISSING_LEGACY_PARTITIONS: &str = r#"
+    WITH RECURSIVE days(day) AS (
+        SELECT (min("timestamp") AT TIME ZONE 'UTC')::date FROM stats_full_logs_legacy
+        UNION ALL
+        SELECT (SELECT (min("timestamp") AT TIME ZONE 'UTC')::date FROM stats_full_logs_legacy
+                WHERE "timestamp" >= (day + 1)::timestamp AT TIME ZONE 'UTC')
+        FROM days WHERE day IS NOT NULL
+    )
+    SELECT format(
+        'CREATE TABLE IF NOT EXISTS %I PARTITION OF stats_full_logs FOR VALUES FROM (%L) TO (%L)',
+        'stats_full_logs_p' || to_char(day, 'YYYYMMDD'),
+        day::timestamp AT TIME ZONE 'UTC',
+        (day + 1)::timestamp AT TIME ZONE 'UTC')
+    FROM days
+    WHERE day IS NOT NULL
+      AND to_regclass('stats_full_logs_p' || to_char(day, 'YYYYMMDD')) IS NULL
+"#;
+
 /// A legacy table this small moves in one statement when the schema is applied.
 const MOVE_LEGACY_AT_ONCE_BYTES: i64 = 64 * 1024 * 1024;
 
@@ -181,6 +202,9 @@ async fn apply_schema(client: &Client) -> Result<(), tokio_postgres::Error> {
         return Err(err);
     }
     client.batch_execute(ENSURE_PARTITIONS).await?;
+    if !partition_legacy_days(client).await? {
+        return Ok(());
+    }
     let small_legacy: bool = client
         .query_one(
             "SELECT to_regclass('stats_full_logs_legacy') IS NOT NULL \
@@ -196,6 +220,28 @@ async fn apply_schema(client: &Client) -> Result<(), tokio_postgres::Error> {
             .await?;
     }
     Ok(())
+}
+
+/// Whether every day of the legacy table has its partition, so its rows may move. The caller
+/// holds a short `lock_timeout`; a day whose lock is busy is left for the next run.
+async fn partition_legacy_days(client: &Client) -> Result<bool, tokio_postgres::Error> {
+    if client
+        .query_opt("SELECT to_regclass('stats_full_logs_legacy')::TEXT", &[])
+        .await?
+        .and_then(|row| row.get::<_, Option<String>>(0))
+        .is_none()
+    {
+        return Ok(true);
+    }
+    let mut complete = true;
+    for row in client.query(MISSING_LEGACY_PARTITIONS, &[]).await? {
+        let statement: String = row.get(0);
+        if let Err(err) = client.batch_execute(&statement).await {
+            tracing::debug!(%err, "Left a legacy log day for the next maintenance run");
+            complete = false;
+        }
+    }
+    Ok(complete)
 }
 
 /// `pg_trgm` lets the panel's path search use an index; a database that may not have it searches
@@ -497,14 +543,19 @@ impl PostgresTelemetryStore {
         let client = self.take_client().await?;
         client.batch_execute("SET lock_timeout = '1s'").await?;
         let partitions = client.batch_execute(ENSURE_PARTITIONS).await;
+        let legacy_ready = match partitions {
+            Ok(()) => partition_legacy_days(&client).await,
+            Err(err) => Err(err),
+        };
         client.batch_execute("RESET lock_timeout").await?;
-        partitions?;
+        let legacy_ready = legacy_ready?;
         let mut more = false;
-        if client
-            .query_opt("SELECT to_regclass('stats_full_logs_legacy')::TEXT", &[])
-            .await?
-            .and_then(|row| row.get::<_, Option<String>>(0))
-            .is_some()
+        if legacy_ready
+            && client
+                .query_opt("SELECT to_regclass('stats_full_logs_legacy')::TEXT", &[])
+                .await?
+                .and_then(|row| row.get::<_, Option<String>>(0))
+                .is_some()
         {
             let moved = client
                 .execute(MOVE_LEGACY_CHUNK, &[&RETENTION_CHUNK_ROWS])

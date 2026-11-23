@@ -131,7 +131,9 @@ Reply `200`: `{ "tokens": [ … ] }`. Errors as for creation, and `404` for an u
 Session only. Requests with the token are refused with `401` from then on. Reply `200`:
 `{ "tokens": [ … ] }`.
 
-A password reset from the server console (`ditchddos admin reset-password`) revokes every token.
+A password reset from the server console (`ditchddos admin reset-password`) revokes every token
+and removes every passkey. A password change in the panel (`POST /api/password` with `current` and
+`new`) removes them when the body also sets `end_passkeys` or `end_tokens` to `true`.
 
 ## Limits
 

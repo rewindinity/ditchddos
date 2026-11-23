@@ -265,6 +265,7 @@ impl ConfigEngine {
                 let store = PostgresConfigStore::new(url);
                 match store.fetch_config(&disk.node_id).await? {
                     Some(remote) => {
+                        let remote = remote.for_node_from_database(&disk);
                         check(&remote).map_err(|message| ConfigError::Invalid {
                             origin: "ditch_configs",
                             message,
@@ -306,7 +307,9 @@ impl ConfigEngine {
     }
 
     /// Applies this node's `ditch_configs` row if it differs from the active configuration and
-    /// passes `check`. Returns the applied configuration.
+    /// passes `check`. Returns the applied configuration. Like a cluster push, a row never replaces
+    /// what [`DitchConfig::for_node`] keeps local, such as the panel credentials and the cluster key,
+    /// since every node that follows the table holds a role that can write any node's row.
     pub async fn refresh_from_database(
         &self,
         check: &ConfigCheck,
@@ -325,6 +328,7 @@ impl ConfigEngine {
         else {
             return Ok(None);
         };
+        let remote = remote.for_node_from_database(&current);
         if remote == *current {
             return Ok(None);
         }
@@ -382,7 +386,7 @@ impl ConfigEngine {
         let store = PostgresConfigStore::new(db_url);
         match store.fetch_config(&current_snapshot.node_id).await? {
             Some(remote_cfg) => {
-                let remote_cfg = Arc::new(remote_cfg);
+                let remote_cfg = Arc::new(remote_cfg.for_node_from_database(&current_snapshot));
                 self.write_off_runtime(&remote_cfg).await?;
                 self.publish(remote_cfg);
                 info!(

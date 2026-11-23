@@ -161,7 +161,7 @@ extensions for `cache_ttl_secs`, and with `override_cache_control` ignore the ba
 | `action` | `cache` or `bypass` |
 | `edge_ttl` | `{ "mode": "respect_origin", "default_secs": n }` (honour `Cache-Control`, else `n`) or `{ "mode": "override", "secs": n }` |
 | `browser_ttl` | `{ "mode": "respect" }` or `{ "mode": "override", "secs": n }`, which rewrites `Cache-Control` towards the client |
-| `status_ttl` | Status code or class (`5xx`) → seconds; overrides `edge_ttl`; `0` never stores |
+| `status_ttl` | Status code or class (`5xx`) → seconds; overrides `edge_ttl`; `0` never stores. `206`, `304`, `412` and `416` answer the client's own `Range` or precondition headers and are never stored |
 | `key` | `query`: `"include"` (sorted), `"ignore"`, `{ "only": [ … ] }` or `{ "except": [ … ] }`; `headers` and `cookies` to add to the key |
 | `bypass_on_cookies` | Requests with one of these cookies go to the backend; a trailing `*` matches a prefix |
 | `strip_set_cookie` | Store a response that sets cookies, without them |

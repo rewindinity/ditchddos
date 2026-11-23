@@ -308,6 +308,8 @@ struct ProxyMaps {
     synproxy_ports: Map,
     synproxy_stats: Map,
     syn_validated: Map,
+    /// `None` before IPv4 validations got a table of their own.
+    syn_validated_v4: Option<Map>,
     quic_config: Map,
     quic_keys: Map,
 }
@@ -396,9 +398,14 @@ impl CidrHint {
             .collect()
     }
 
+    /// The v6 lease stays 0 without the v6 map, so a hint created zeroed by a later attach is
+    /// not trusted until a process that fills it renews.
     fn write_lease(&self, valid_until_ns: u64) -> io::Result<()> {
         let mut state = [0; HINT_STATE_SIZE];
         state[..8].copy_from_slice(&valid_until_ns.to_ne_bytes());
+        if self.words_v6.is_some() {
+            state[8..16].copy_from_slice(&valid_until_ns.to_ne_bytes());
+        }
         self.state.update(&0u32.to_ne_bytes(), &state)
     }
 }
@@ -436,6 +443,16 @@ impl ProxyMaps {
                 pin_dir,
                 &Expected {
                     name: "xdp_syn_validated",
+                    map_type: BPF_MAP_TYPE_LRU_HASH,
+                    key_size: BUCKET_KEY_SIZE,
+                    value_size: 8,
+                    min_entries: 1,
+                },
+            )?,
+            syn_validated_v4: open_if_pinned(
+                pin_dir,
+                &Expected {
+                    name: "xdp_syn_validated_v4",
                     map_type: BPF_MAP_TYPE_LRU_HASH,
                     key_size: BUCKET_KEY_SIZE,
                     value_size: 8,
@@ -925,14 +942,18 @@ const L7_BAN_KEY_V6_PREFIX: u8 = 32;
 
 /// Where the bans this process writes may be, so that a client behind a proxy, which XDP never
 /// sees, costs a map lookup only when it may be banned. Until it is seeded from the maps, and once
-/// it overflows, every lookup goes to the maps. Bans another process writes, such as the CLI's,
-/// are learned at the next reseed, every [`super::L7_BAN_RESEED`] or with a ban summary walk.
+/// it overflows, every lookup goes to the maps, until a walk of the maps fits again. Bans another
+/// process writes, such as the CLI's, are learned at the next reseed, every
+/// [`super::L7_BAN_RESEED`] or with a ban summary walk.
 #[derive(Debug, Default)]
 struct L7BanKeys {
     entries: DashMap<IpAddr, u64>,
     len: AtomicUsize,
     seeded: AtomicBool,
-    overflowed: AtomicBool,
+    /// Overflowed while this differs from `cleared_at`: a count, so that an overflow during a
+    /// walk is never lost to that walk's clearing.
+    overflows: AtomicU64,
+    cleared_at: AtomicU64,
     last_sweep_ns: AtomicU64,
 }
 
@@ -946,7 +967,7 @@ impl L7BanKeys {
 
     fn record(&self, ban_key: IpAddr, prefixlen: u8, expires_at_ns: u64, now_ns: u64) {
         if ban_key.is_ipv6() && prefixlen != 0 && prefixlen < L7_BAN_KEY_V6_PREFIX {
-            self.overflowed.store(true, Ordering::Relaxed);
+            self.overflows.fetch_add(1, Ordering::AcqRel);
             return;
         }
         let key = Self::key(ban_key);
@@ -962,7 +983,7 @@ impl L7BanKeys {
         if self.len.load(Ordering::Relaxed) >= MAX_L7_BAN_KEYS {
             self.sweep_if_due(now_ns);
             if self.len.load(Ordering::Relaxed) >= MAX_L7_BAN_KEYS {
-                self.overflowed.store(true, Ordering::Relaxed);
+                self.overflows.fetch_add(1, Ordering::AcqRel);
                 return;
             }
         }
@@ -986,6 +1007,10 @@ impl L7BanKeys {
         {
             return;
         }
+        self.sweep(now_ns);
+    }
+
+    fn sweep(&self, now_ns: u64) {
         let mut removed = 0;
         self.entries.retain(|_, expires| {
             let keep = *expires == 0 || *expires > now_ns;
@@ -995,9 +1020,23 @@ impl L7BanKeys {
         self.len.fetch_sub(removed, Ordering::Relaxed);
     }
 
+    /// Starts a walk that records every live ban in the maps; returns the mark for
+    /// [`Self::end_walk`].
+    fn begin_walk(&self, now_ns: u64) -> u64 {
+        self.sweep(now_ns);
+        self.overflows.load(Ordering::Acquire)
+    }
+
+    /// A walk that recorded every ban without overflowing turns lookups back on.
+    fn end_walk(&self, mark: u64) {
+        if self.overflows.load(Ordering::Acquire) == mark {
+            self.cleared_at.store(mark, Ordering::Release);
+        }
+    }
+
     fn may_be_banned(&self, ip: IpAddr, now_ns: u64) -> bool {
         !self.seeded.load(Ordering::Acquire)
-            || self.overflowed.load(Ordering::Relaxed)
+            || self.overflows.load(Ordering::Acquire) != self.cleared_at.load(Ordering::Acquire)
             || self
                 .entries
                 .get(&Self::key(ip))
@@ -1170,6 +1209,15 @@ struct Expected {
     min_entries: u32,
 }
 
+/// `None` for a map that pins from an older `ditchddos-l3` lack.
+fn open_if_pinned(pin_dir: &Path, expected: &Expected) -> Result<Option<Map>, XdpError> {
+    if pin_dir.join(expected.name).exists() {
+        open_checked(pin_dir, expected).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
 fn open_checked(pin_dir: &Path, expected: &Expected) -> Result<Map, XdpError> {
     let path = pin_dir.join(expected.name);
     let map = Map::open(&path).map_err(|source| XdpError::Open {
@@ -1206,6 +1254,8 @@ pub struct XdpMaps {
     pin_dir: PathBuf,
     banlist_v4: Map,
     banlist_v6: Map,
+    /// The filter's own bans, apart from the ones above; `None` before they had maps of their own.
+    autobans: Option<(Map, Map)>,
     cidr_v4: CidrTries,
     cidr_v6: CidrTries,
     presets: Map,
@@ -1221,6 +1271,8 @@ pub struct XdpMaps {
     opened_at: Instant,
     enforcing: AtomicBool,
     enforcement_checked_ms: AtomicU64,
+    /// The uncovered interfaces last warned about, so a lasting gap is logged once.
+    uncovered_warned: Mutex<Vec<String>>,
     origins: BanOrigins,
     l7_ban_keys: L7BanKeys,
     /// Written by [`super::XdpManager`] after every sync.
@@ -1248,6 +1300,13 @@ impl XdpMaps {
             pin_dir: pin_dir.to_path_buf(),
             banlist_v4: open_checked(pin_dir, &banlist("xdp_banlist_v4", 4))?,
             banlist_v6: open_checked(pin_dir, &banlist("xdp_banlist_v6", 16))?,
+            autobans: match (
+                open_if_pinned(pin_dir, &banlist("xdp_autoban_v4", 4))?,
+                open_if_pinned(pin_dir, &banlist("xdp_autoban_v6", 16))?,
+            ) {
+                (Some(v4), Some(v6)) => Some((v4, v6)),
+                _ => None,
+            },
             cidr_v4: CidrTries::open(pin_dir, "xdp_cidr_v4", CIDR_KEY_V4_SIZE)?,
             cidr_v6: CidrTries::open(pin_dir, "xdp_cidr_v6", CIDR_KEY_V6_SIZE)?,
             presets: open_checked(
@@ -1309,6 +1368,7 @@ impl XdpMaps {
             quic_key_written_at: AtomicU64::new(0),
             opened_at: Instant::now(),
             enforcing: AtomicBool::new(false),
+            uncovered_warned: Mutex::new(Vec::new()),
             enforcement_checked_ms: AtomicU64::new(0),
             prefix_bans: Mutex::new(()),
             prefix_vouched_ns: AtomicU64::new(0),
@@ -1564,13 +1624,16 @@ impl XdpMaps {
     pub fn validated_sources(&self) -> Result<u64, XdpError> {
         let now = sys::monotonic_ns();
         let mut live = 0;
-        self.proxy_maps()?.syn_validated.for_each(|_, value| {
-            if let Ok(expires) = <[u8; 8]>::try_from(value)
-                && u64::from_ne_bytes(expires) > now
-            {
-                live += 1;
-            }
-        })?;
+        let proxy = self.proxy_maps()?;
+        for map in std::iter::once(&proxy.syn_validated).chain(&proxy.syn_validated_v4) {
+            map.for_each(|_, value| {
+                if let Ok(expires) = <[u8; 8]>::try_from(value)
+                    && u64::from_ne_bytes(expires) > now
+                {
+                    live += 1;
+                }
+            })?;
+        }
         Ok(live)
     }
 
@@ -1857,32 +1920,57 @@ impl XdpMaps {
         Ok(entries)
     }
 
+    /// The entry for `ip` in the operator list or the auto-ban list. Both can hold one, and the
+    /// kernel drops on either, so a live entry wins over an expired one the LRU has not evicted yet.
     fn read_ban(&self, ip: IpAddr) -> io::Result<Option<BanEntry>> {
         let mut value = [0; BAN_ENTRY_SIZE];
         let found = match ip {
             IpAddr::V4(ip) => self.banlist_v4.lookup(&ip.octets(), &mut value)?,
             IpAddr::V6(ip) => self.banlist_v6.lookup(&ip.octets(), &mut value)?,
         };
-        Ok(found.then(|| BanEntry::from_bytes(&value)).flatten())
+        let operator = found.then(|| BanEntry::from_bytes(&value)).flatten();
+        let now = sys::monotonic_ns();
+        if operator.is_some_and(|ban| ban.is_live(now)) {
+            return Ok(operator);
+        }
+        let Some((v4, v6)) = &self.autobans else {
+            return Ok(operator);
+        };
+        let found = match ip {
+            IpAddr::V4(ip) => v4.lookup(&ip.octets(), &mut value)?,
+            IpAddr::V6(ip) => v6.lookup(&ip.octets(), &mut value)?,
+        };
+        let auto = found.then(|| BanEntry::from_bytes(&value)).flatten();
+        Ok(match (operator, auto) {
+            (_, Some(auto)) if auto.is_live(now) => Some(auto),
+            (Some(operator), _) => Some(operator),
+            (None, auto) => auto,
+        })
     }
 
-    /// The ban of `ip` itself, or of the IPv6 client prefix holding it.
+    /// The ban of `ip` itself, or of the IPv6 client prefix holding it, a live one first.
     fn find_ban(&self, ip: IpAddr) -> io::Result<Option<(IpAddr, BanEntry)>> {
         let ip = ip.to_canonical();
-        if let Some(entry) = self.read_ban(ip)? {
-            return Ok(Some((ip, entry)));
+        let exact = self.read_ban(ip)?.map(|entry| (ip, entry));
+        if exact.is_some_and(|(_, entry)| entry.is_live(sys::monotonic_ns())) {
+            return Ok(exact);
         }
         let (IpAddr::V6(v6), prefix) = (ip, crate::net::client_prefix_v6()) else {
-            return Ok(None);
+            return Ok(exact);
         };
         if prefix >= 128 {
-            return Ok(None);
+            return Ok(exact);
         }
         let network = IpAddr::V6(crate::net::mask_v6(v6, prefix));
-        Ok(self
+        let covering = self
             .read_ban(network)?
             .filter(|entry| entry.flags & BAN_FLAG_PREFIX != 0 && entry.prefixlen == prefix)
-            .map(|entry| (network, entry)))
+            .map(|entry| (network, entry));
+        Ok(match (exact, covering) {
+            (_, Some(covering)) if covering.1.is_live(sys::monotonic_ns()) => Some(covering),
+            (Some(exact), _) => Some(exact),
+            (None, covering) => covering,
+        })
     }
 
     /// A single-address IPv6 ban withdraws `v6_prefix_bans_only` after it is written, so that a
@@ -1971,9 +2059,26 @@ impl XdpMaps {
     }
 
     fn delete_ban(&self, ip: IpAddr) -> io::Result<bool> {
-        match ip {
-            IpAddr::V4(ip) => self.banlist_v4.delete(&ip.octets()),
-            IpAddr::V6(ip) => self.banlist_v6.delete(&ip.octets()),
+        let deleted = match ip {
+            IpAddr::V4(ip) => self.banlist_v4.delete(&ip.octets())?,
+            IpAddr::V6(ip) => self.banlist_v6.delete(&ip.octets())?,
+        };
+        let auto = match (&self.autobans, ip) {
+            (Some((v4, _)), IpAddr::V4(ip)) => v4.delete(&ip.octets())?,
+            (Some((_, v6)), IpAddr::V6(ip)) => v6.delete(&ip.octets())?,
+            (None, _) => false,
+        };
+        Ok(deleted || auto)
+    }
+
+    /// Deletes from one table only, so a flush leaves another preset's ban on the address.
+    fn delete_ban_in(&self, ip: IpAddr, in_auto: bool) -> io::Result<bool> {
+        match (in_auto, &self.autobans, ip) {
+            (false, _, IpAddr::V4(ip)) => self.banlist_v4.delete(&ip.octets()),
+            (false, _, IpAddr::V6(ip)) => self.banlist_v6.delete(&ip.octets()),
+            (true, Some((v4, _)), IpAddr::V4(ip)) => v4.delete(&ip.octets()),
+            (true, Some((_, v6)), IpAddr::V6(ip)) => v6.delete(&ip.octets()),
+            (true, None, _) => Ok(false),
         }
     }
 
@@ -1986,9 +2091,6 @@ impl XdpMaps {
             _ => (ip, 0),
         };
         let duration = u64::try_from(request.duration.as_nanos()).unwrap_or(u64::MAX);
-        if request.preset == BanPreset::Manual {
-            self.forget_ban_summary();
-        }
         let existing = self.read_ban(key)?;
         if existing.is_some_and(|ban| ban.preset_id == PRESET_MANUAL && ban.is_live(now)) {
             return Ok(None);
@@ -1996,21 +2098,34 @@ impl XdpMaps {
 
         // Zero would turn this into a permanent ban.
         let expires_at_ns = now.saturating_add(duration).max(1);
-        self.write_ban(
-            key,
-            BanEntry {
-                expires_at_ns,
-                dropped_packets: existing.map_or(0, |ban| ban.dropped_packets),
-                preset_id: request.preset as u8,
-                flags: if prefixlen == 0 {
-                    BAN_FLAG_L7
-                } else {
-                    BAN_FLAG_L7 | BAN_FLAG_PREFIX
-                },
-                prefixlen,
-                cause: 0,
+        let write = |entry: BanEntry| {
+            // A botnet controls how many of these there are, so they share the filter's own
+            // tables and never evict a ban an operator wrote. The filter looks a single IPv6
+            // address up there only without prefix bans, so such a ban stays with the others.
+            match (&self.autobans, key) {
+                (Some(_), _) if request.preset == BanPreset::Manual => self.write_ban(key, entry),
+                (Some((v4, _)), IpAddr::V4(ip)) => v4.update(&ip.octets(), &entry.to_bytes()),
+                (Some((_, v6)), IpAddr::V6(ip)) if prefixlen != 0 => {
+                    v6.update(&ip.octets(), &entry.to_bytes())
+                }
+                _ => self.write_ban(key, entry),
+            }
+        };
+        write(BanEntry {
+            expires_at_ns,
+            dropped_packets: existing.map_or(0, |ban| ban.dropped_packets),
+            preset_id: request.preset as u8,
+            flags: if prefixlen == 0 {
+                BAN_FLAG_L7
+            } else {
+                BAN_FLAG_L7 | BAN_FLAG_PREFIX
             },
-        )?;
+            prefixlen,
+            cause: 0,
+        })?;
+        if request.preset == BanPreset::Manual {
+            self.forget_ban_summary();
+        }
         self.l7_ban_keys.record(key, prefixlen, expires_at_ns, now);
         Ok(Some((key, expires_at_ns)))
     }
@@ -2073,27 +2188,44 @@ impl XdpMaps {
     }
 
     fn for_each_ban(&self, mut visit: impl FnMut(IpAddr, BanEntry)) {
-        let v4 = self.banlist_v4.for_each(|key, value| {
-            if let (Ok(octets), Some(entry)) =
-                (<[u8; 4]>::try_from(key), BanEntry::from_bytes(value))
-            {
-                visit(IpAddr::V4(Ipv4Addr::from(octets)), entry);
-            }
-        });
-        let v6 = self.banlist_v6.for_each(|key, value| {
-            if let (Ok(octets), Some(entry)) =
-                (<[u8; 16]>::try_from(key), BanEntry::from_bytes(value))
-            {
-                visit(IpAddr::V6(Ipv6Addr::from(octets)), entry);
-            }
-        });
-        if let Err(err) = v4.and(v6) {
+        self.for_each_ban_in(|ip, entry, _| visit(ip, entry));
+    }
+
+    /// `visit` learns whether the entry sits in an auto-ban map, since one address can hold an
+    /// operator ban and an auto or rule ban at once.
+    fn for_each_ban_in(&self, mut visit: impl FnMut(IpAddr, BanEntry, bool)) {
+        let auto = self.autobans.as_ref();
+        let v4_maps =
+            std::iter::once((&self.banlist_v4, false)).chain(auto.map(|(v4, _)| (v4, true)));
+        let v6_maps =
+            std::iter::once((&self.banlist_v6, false)).chain(auto.map(|(_, v6)| (v6, true)));
+        let mut result = Ok(());
+        for (map, in_auto) in v4_maps {
+            result = result.and(map.for_each(|key, value| {
+                if let (Ok(octets), Some(entry)) =
+                    (<[u8; 4]>::try_from(key), BanEntry::from_bytes(value))
+                {
+                    visit(IpAddr::V4(Ipv4Addr::from(octets)), entry, in_auto);
+                }
+            }));
+        }
+        for (map, in_auto) in v6_maps {
+            result = result.and(map.for_each(|key, value| {
+                if let (Ok(octets), Some(entry)) =
+                    (<[u8; 16]>::try_from(key), BanEntry::from_bytes(value))
+                {
+                    visit(IpAddr::V6(Ipv6Addr::from(octets)), entry, in_auto);
+                }
+            }));
+        }
+        if let Err(err) = result {
             warn!(%err, "Failed to read the XDP ban maps");
         }
     }
 
     fn walk_ban_summary(&self) -> BanSummary {
         let now = sys::monotonic_ns();
+        let mark = self.l7_ban_keys.begin_walk(now);
         let mut summary = BanSummary::default();
         let mut droppers: Vec<(IpAddr, BanPreset, BanEntry)> = Vec::new();
         let by_drops = |a: &(IpAddr, BanPreset, BanEntry), b: &(IpAddr, BanPreset, BanEntry)| {
@@ -2120,6 +2252,7 @@ impl XdpMaps {
                 }
             }
         });
+        self.l7_ban_keys.end_walk(mark);
         droppers.sort_unstable_by(by_drops);
         droppers.truncate(TOP_DROPPERS);
         summary.top_dropped = droppers
@@ -2192,6 +2325,8 @@ impl XdpMaps {
         maps.cached_ban_summary(false)
     }
 
+    /// Called after the map change: a walk that began before it is then either dropped here or
+    /// refused when it tries to store, by the generation.
     fn forget_ban_summary(&self) {
         self.ban_summary_generation.fetch_add(1, Ordering::AcqRel);
         *self
@@ -2253,8 +2388,36 @@ impl XdpMaps {
         self.check_enforcement()
     }
 
+    /// XDP enforces for the node only when it runs on every interface traffic arrives on;
+    /// otherwise L7 keeps its own ban checks and the sets it would leave to XDP, for everyone.
     fn check_enforcement(&self) -> bool {
-        let enforcing = self.opened_maps_are_current() && !self.attached_interfaces().is_empty();
+        let attached = self.attached_interfaces();
+        let uncovered: Vec<String> = if attached.is_empty() {
+            Vec::new()
+        } else {
+            sys::addressed_interfaces()
+                .into_iter()
+                .filter(|name| {
+                    sys::interface_index(name).is_none_or(|index| !attached.contains(&index))
+                })
+                .collect()
+        };
+        let enforcing =
+            self.opened_maps_are_current() && !attached.is_empty() && uncovered.is_empty();
+        let mut warned = self
+            .uncovered_warned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *warned != uncovered {
+            if !uncovered.is_empty() {
+                warn!(
+                    interfaces = ?uncovered,
+                    "XDP is not attached to every interface with an address; L7 keeps enforcing bans and every IP set itself"
+                );
+            }
+            *warned = uncovered;
+        }
+        drop(warned);
         self.enforcing.store(enforcing, Ordering::Relaxed);
         enforcing
     }
@@ -2303,15 +2466,17 @@ impl XdpMaps {
 
     /// Learns the bans in the maps that this process did not write: those that outlive it, and the
     /// CLI's. In-kernel bans are left out: they name packet sources, never a client behind a proxy,
-    /// and a spoofed flood would fill the table with them. Blocking: walks both maps.
+    /// and a spoofed flood would fill the table with them. Blocking: walks every ban map.
     pub fn seed_l7_bans(&self) {
         let now = sys::monotonic_ns();
+        let mark = self.l7_ban_keys.begin_walk(now);
         self.for_each_ban(|ip, entry| {
             if entry.flags & BAN_FLAG_AUTO == 0 && entry.is_live(now) {
                 self.l7_ban_keys
                     .record(ip, entry.prefixlen, entry.expires_at_ns, now);
             }
         });
+        self.l7_ban_keys.end_walk(mark);
         self.l7_ban_keys.seeded.store(true, Ordering::Release);
     }
 
@@ -2501,12 +2666,14 @@ impl XdpControl for XdpMaps {
     }
 
     fn unban(&self, ip: IpAddr) -> bool {
+        crate::threats::ThreatStore::forget_unbanned(ip);
         let Some((ip, entry)) = self.find_ban(ip).ok().flatten() else {
             return false;
         };
         let live = entry.is_live(sys::monotonic_ns());
+        let deleted = self.delete_ban(ip);
         self.forget_ban_summary();
-        match self.delete_ban(ip) {
+        match deleted {
             Ok(deleted) => deleted && live,
             Err(err) => {
                 warn!(%err, %ip, "Failed to remove an XDP ban");
@@ -2518,20 +2685,20 @@ impl XdpControl for XdpMaps {
     fn flush_preset(&self, preset: BanPreset) -> u64 {
         let now = sys::monotonic_ns();
         let mut matching = Vec::new();
-        self.for_each_ban(|ip, entry| {
+        self.for_each_ban_in(|ip, entry, in_auto| {
             if entry.preset_id == preset as u8 {
-                matching.push((ip, entry.is_live(now)));
+                matching.push((ip, in_auto, entry.is_live(now)));
             }
         });
 
-        self.forget_ban_summary();
         let mut removed = 0;
-        for (ip, live) in matching {
-            match self.delete_ban(ip) {
+        for (ip, in_auto, live) in matching {
+            match self.delete_ban_in(ip, in_auto) {
                 Ok(deleted) => removed += u64::from(deleted && live),
                 Err(err) => warn!(%err, %ip, "Failed to remove an XDP ban"),
             }
         }
+        self.forget_ban_summary();
         removed
     }
 }
@@ -2561,6 +2728,22 @@ mod tests {
             keys.may_be_banned(ip("2001:db9::1"), 500),
             "a wider ban turns it off"
         );
+
+        let mark = keys.begin_walk(500);
+        keys.record(ip("2001:db8::"), 24, 0, 500);
+        keys.end_walk(mark);
+        assert!(
+            keys.may_be_banned(ip("2001:db9::1"), 500),
+            "a walk that still meets the wide ban keeps it off"
+        );
+        let mark = keys.begin_walk(1_000);
+        keys.record(ip("2001:db8:1:2::"), 64, 0, 1_000);
+        keys.end_walk(mark);
+        assert!(
+            !keys.may_be_banned(ip("2001:db9::1"), 1_000),
+            "a walk that fits turns it back on"
+        );
+        assert!(keys.may_be_banned(ip("2001:db8:1:2::7"), 1_000));
     }
 
     #[test]

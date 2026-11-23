@@ -110,19 +110,22 @@ impl ClientResolver {
     }
 
     /// Walks from the TCP peer towards the client and stops at the first hop that is not a
-    /// trusted proxy, so that whatever a client wrote further left is never believed.
+    /// trusted proxy, so that whatever a client wrote further left is never believed. An
+    /// unreadable hop inside the trusted part of the chain is refused: taking the proxy as the
+    /// client would either exempt the sender from bans or let it get the proxy banned.
     pub(crate) fn resolve(
         &self,
         connection: &ConnectionMetadata,
         headers: &HeaderMap,
         config: &Arc<DitchConfig>,
-    ) -> ClientAddress {
+    ) -> Result<ClientAddress, UnreadableChain> {
         let mut client = ClientAddress::direct(connection);
         let trusted = self.trusted(config);
         if trusted.is_empty() || !self.contains(&trusted, client.ip) {
-            return client;
+            return Ok(client);
         }
 
+        client.sender_trusted = true;
         let peer = connection.peer_addr.ip().to_canonical();
         let mut hops = if client.hops.is_empty() {
             vec![client.ip]
@@ -133,7 +136,7 @@ impl ClientResolver {
         let mut outer = Vec::new();
         for hop in header_hops(headers, config.listeners.client_ip_header) {
             let Some(hop) = hop else {
-                break;
+                return Err(UnreadableChain);
             };
             outer.push(hop);
             if !self.contains(&trusted, hop) {
@@ -151,30 +154,40 @@ impl ClientResolver {
         client.proxy = (client.ip != peer).then_some(peer);
         client.is_trusted_proxy = trusted_to_the_end;
         client.hops = if hops.len() > 1 { hops } else { Vec::new() };
-        client
+        Ok(client)
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct UnreadableChain;
 
 /// Right to left. `None` is a hop that is not an address, past which nothing can be trusted.
 fn header_hops(
     headers: &HeaderMap,
     header: ClientIpHeader,
 ) -> impl Iterator<Item = Option<IpAddr>> + '_ {
-    let name = match header {
+    let mut name = match header {
         ClientIpHeader::None => None,
-        // A client could otherwise have a proxy drop it as hop-by-hop after it was read.
-        ClientIpHeader::XForwardedFor
-            if headers_contain_token(headers, &CONNECTION, "x-forwarded-for") =>
-        {
-            None
-        }
         ClientIpHeader::XForwardedFor => Some(X_FORWARDED_FOR),
         ClientIpHeader::Forwarded => Some(FORWARDED),
     };
-    // A line that is not text reads as one empty element, which ends the walk.
-    name.into_iter()
+    // A client could otherwise have a proxy drop it as hop-by-hop after it was read.
+    let hop_by_hop = header == ClientIpHeader::XForwardedFor
+        && headers.contains_key(X_FORWARDED_FOR)
+        && headers_contain_token(headers, &CONNECTION, "x-forwarded-for");
+    if hop_by_hop {
+        name = None;
+    }
+    // Split before decoding, so that bytes a client wrote spoil only its own elements and never
+    // the hop a proxy appended to the same line.
+    let elements = name
+        .into_iter()
         .flat_map(|name| headers.get_all(name).iter().rev())
-        .flat_map(|value| value.to_str().unwrap_or_default().rsplit(','))
+        .flat_map(|value| value.as_bytes().rsplit(|&byte| byte == b','))
+        .map(|element| std::str::from_utf8(element).unwrap_or_default());
+    std::iter::once("")
+        .filter(move |_| hop_by_hop)
+        .chain(elements)
         .take(MAX_HOPS)
         .map(move |entry| match header {
             ClientIpHeader::Forwarded => forwarded_for(entry).and_then(parse_node),
@@ -248,10 +261,20 @@ mod tests {
         peer: &str,
         pairs: &[(&'static str, &str)],
     ) -> ClientAddress {
+        ClientResolver::default()
+            .resolve(&connection(peer), &headers(pairs), &config(trusted, header))
+            .expect("readable chain")
+    }
+
+    fn resolve_raw(pairs: &[(&'static str, &[u8])]) -> Result<ClientAddress, UnreadableChain> {
+        let mut map = HeaderMap::new();
+        for (name, value) in pairs {
+            map.append(*name, HeaderValue::from_bytes(value).expect("value"));
+        }
         ClientResolver::default().resolve(
-            &connection(peer),
-            &headers(pairs),
-            &config(trusted, header),
+            &connection("10.0.0.2"),
+            &map,
+            &config(&["10.0.0.0/8"], ClientIpHeader::XForwardedFor),
         )
     }
 
@@ -316,16 +339,31 @@ mod tests {
     }
 
     #[test]
-    fn garbage_stops_the_walk_at_the_last_trusted_hop() {
-        let client = resolve(
-            &["10.0.0.0/8"],
-            ClientIpHeader::XForwardedFor,
-            "10.0.0.2",
-            &[("x-forwarded-for", "203.0.113.9, unknown")],
+    fn garbage_inside_the_trusted_chain_is_refused() {
+        assert_eq!(
+            resolve_raw(&[("x-forwarded-for", b"203.0.113.9, unknown")]),
+            Err(UnreadableChain)
         );
+        assert_eq!(
+            resolve_raw(&[("x-forwarded-for", b"203.0.113.9, unknown, 10.0.0.1")]),
+            Err(UnreadableChain)
+        );
+    }
 
-        assert_eq!(client.ip, ip("10.0.0.2"));
-        assert!(client.is_trusted_proxy);
+    #[test]
+    fn client_bytes_outside_ascii_do_not_hide_the_hop_a_proxy_appended() {
+        for value in [&b"\xff, 203.0.113.9"[..], b"caf\xc3\xa9, 203.0.113.9"] {
+            let client = resolve_raw(&[("x-forwarded-for", value)]).expect("readable chain");
+            assert_eq!(client.ip, ip("203.0.113.9"));
+            assert!(!client.is_trusted_proxy);
+        }
+    }
+
+    #[test]
+    fn garbage_left_of_the_client_is_never_read() {
+        let client =
+            resolve_raw(&[("x-forwarded-for", b"unknown, 203.0.113.9")]).expect("readable chain");
+        assert_eq!(client.ip, ip("203.0.113.9"));
     }
 
     #[test]
@@ -373,18 +411,17 @@ mod tests {
     }
 
     #[test]
-    fn an_xff_header_nominated_as_hop_by_hop_is_ignored() {
-        let client = resolve(
-            &["10.0.0.0/8"],
-            ClientIpHeader::XForwardedFor,
-            "10.0.0.2",
-            &[
-                ("x-forwarded-for", "203.0.113.9"),
-                ("connection", "x-forwarded-for"),
-            ],
+    fn an_xff_header_nominated_as_hop_by_hop_is_refused() {
+        assert_eq!(
+            resolve_raw(&[
+                ("x-forwarded-for", b"203.0.113.9"),
+                ("connection", b"x-forwarded-for"),
+            ]),
+            Err(UnreadableChain)
         );
-
+        let client = resolve_raw(&[("connection", b"x-forwarded-for")]).expect("no chain");
         assert_eq!(client.ip, ip("10.0.0.2"));
+        assert!(client.is_trusted_proxy);
     }
 
     #[test]
@@ -394,12 +431,16 @@ mod tests {
         let resolver = ClientResolver::default();
         let config = config(&["10.0.0.0/8"], ClientIpHeader::XForwardedFor);
 
-        let direct = resolver.resolve(&connection, &HeaderMap::new(), &config);
-        let forwarded = resolver.resolve(
-            &connection,
-            &headers(&[("x-forwarded-for", "203.0.113.9")]),
-            &config,
-        );
+        let direct = resolver
+            .resolve(&connection, &HeaderMap::new(), &config)
+            .expect("no chain");
+        let forwarded = resolver
+            .resolve(
+                &connection,
+                &headers(&[("x-forwarded-for", "203.0.113.9")]),
+                &config,
+            )
+            .expect("readable chain");
 
         assert_eq!(direct.ip, ip("10.0.0.9"));
         assert_eq!(direct.proxy, Some(ip("10.0.0.2")));

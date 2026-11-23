@@ -301,7 +301,12 @@ fn load_templates(
     let mut templates = HashMap::with_capacity(paths.len());
     let mut report = ErrorPagesReloadReport::default();
     for path in paths {
-        let resolved = templates_dir.join(path);
+        let Some(name) = path.to_str().filter(|name| template_name_is_safe(name)) else {
+            warn!(path = %path.display(), "Refusing a custom error page outside the templates directory");
+            report.failed += 1;
+            continue;
+        };
+        let resolved = templates_dir.join(name);
         match read_template(&resolved) {
             Ok(template) => {
                 templates.insert(path.clone(), template);
@@ -326,6 +331,10 @@ fn load_templates(
         );
     }
     (templates, report)
+}
+
+pub(crate) fn template_name_is_safe(name: &str) -> bool {
+    crate::cluster::FileKind::Template.accepts_name(name)
 }
 
 fn read_template(path: &Path) -> Result<Template, TemplateLoadError> {
@@ -575,17 +584,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn relative_paths_resolve_against_the_templates_dir_and_absolute_ones_are_kept() {
-        let templates = TempDir::new().expect("templates");
-        let elsewhere = TempDir::new().expect("elsewhere");
-        let absolute = elsewhere.path().join("page.html");
-        fs::write(templates.path().join("403.html"), "relative {{status}}").expect("write");
-        fs::write(&absolute, "absolute {{status}}").expect("write");
+    async fn only_names_under_the_templates_dir_are_loaded() {
+        let base = TempDir::new().expect("base");
+        let templates = base.path().join("templates/errors");
+        fs::create_dir_all(&templates).expect("templates");
+        let absolute = base.path().join("secret.html");
+        fs::write(templates.join("403.html"), "relative {{status}}").expect("write");
+        fs::write(&absolute, "secret {{status}}").expect("write");
         let config = config(custom(&[
             (403, "403.html"),
             (429, absolute.to_str().expect("utf-8 path")),
+            (502, "../../secret.html"),
         ]));
-        let pages = ErrorPages::new(templates.path());
+        let pages = ErrorPages::new(&templates);
 
         let report = pages.reload(Arc::clone(&config)).await;
         let request = page_request(&config, Method::GET, Version::HTTP_11);
@@ -593,18 +604,18 @@ mod tests {
         assert_eq!(
             report,
             ErrorPagesReloadReport {
-                loaded: 2,
-                failed: 0
+                loaded: 1,
+                failed: 2
             }
         );
         assert_eq!(
             body_text(pages.apply(rejected(StatusCode::FORBIDDEN), &request)).await,
             "relative 403"
         );
-        assert_eq!(
-            body_text(pages.apply(rejected(StatusCode::TOO_MANY_REQUESTS), &request)).await,
-            "absolute 429"
-        );
+        for status in [StatusCode::TOO_MANY_REQUESTS, StatusCode::BAD_GATEWAY] {
+            let body = body_text(pages.apply(rejected(status), &request)).await;
+            assert!(!body.contains("secret"), "{status}: {body}");
+        }
     }
 
     #[tokio::test]

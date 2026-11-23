@@ -60,7 +60,7 @@ pub struct PanelOptions {
     pub channels: crate::notify::Channels,
     pub ipinfo_origin: Option<String>,
 }
-pub(crate) use access::{check_allowed_networks, own_network};
+pub(crate) use access::{check_allowed_networks, network_allows, own_network};
 pub(crate) use api::CONTENT_POLICY;
 pub use tls::{PanelCertResolver, PanelCertificates, binds_overlap, effective_tls, fingerprint};
 
@@ -149,6 +149,8 @@ pub(crate) struct Panel {
     sessions: Sessions,
     throttle: LoginThrottle,
     hashing: Semaphore,
+    /// Password checks of a signed-in administrator, which sign-in traffic must not starve.
+    step_up_hashing: Semaphore,
     /// Held across read, change and save, so that two edits cannot lose one another.
     config_edits: Mutex<()>,
     stats: Stats,
@@ -239,6 +241,7 @@ impl PanelServer {
             addr: requested,
             source,
         })?;
+        crate::net::register_admin_listener(addr);
 
         ensure_password(&context).await?;
 
@@ -280,6 +283,7 @@ impl PanelServer {
             sessions: Sessions::default(),
             throttle: LoginThrottle::default(),
             hashing: Semaphore::new(MAX_CONCURRENT_HASHES),
+            step_up_hashing: Semaphore::new(1),
             config_edits: Mutex::new(()),
             secure_cookies: acceptor.is_some(),
             notifier,
