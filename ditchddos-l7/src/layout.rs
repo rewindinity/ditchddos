@@ -374,6 +374,12 @@ impl DirectoryLayout {
         self.state_dir.join("reports")
     }
 
+    /// Packet captures as pcapng, kept as long as the reports.
+    #[must_use]
+    pub fn captures_dir(&self) -> PathBuf {
+        self.state_dir.join("captures")
+    }
+
     pub fn ipinfo_cache_file(&self) -> PathBuf {
         self.state_dir.join("ipinfo-cache.json")
     }
@@ -392,6 +398,12 @@ impl DirectoryLayout {
     #[must_use]
     pub fn detector_baselines_file(&self) -> PathBuf {
         self.state_dir.join("detector-baselines.json")
+    }
+
+    /// What this edge took from another edge's pushes, and a push that waits for its operator.
+    #[must_use]
+    pub fn cluster_sync_file(&self) -> PathBuf {
+        self.state_dir.join("cluster-sync.json")
     }
 
     /// The Under Attack switches the notifier has announced, so a restart does not repeat them.

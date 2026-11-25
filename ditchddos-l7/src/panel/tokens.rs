@@ -167,7 +167,8 @@ pub(super) fn requirement(method: &Method, parts: &[&str], uri: &Uri) -> Require
             ["domains"] | ["domains", _] | ["domains", _, "error-pages", _] | ["upstreams"],
         )
         | ("POST", ["edge", "check"]) => Needs(Domains, Read),
-        ("POST", ["domains"]) | ("PUT" | "DELETE", ["domains", _]) => Needs(Domains, Write),
+        ("POST", ["domains"] | ["domains", _, "api", "openapi" | "keys"])
+        | ("PUT" | "DELETE", ["domains", _]) => Needs(Domains, Write),
 
         ("GET", ["domains", _, "cache"]) | ("POST", ["domains", _, "cache", "test"]) => {
             Needs(Cache, Read)
@@ -180,7 +181,10 @@ pub(super) fn requirement(method: &Method, parts: &[&str], uri: &Uri) -> Require
         ("PUT", ["domains", _, "certificate" | "tls"])
         | ("POST", ["domains", _, "certificate", "renew"]) => Needs(Certificates, Write),
 
-        ("GET", ["under-attack"]) => Needs(UnderAttack, Read),
+        ("GET", ["under-attack"] | ["signatures"]) => Needs(UnderAttack, Read),
+        ("POST", ["signatures", _, _, "enforce"]) | ("DELETE", ["signatures", _, _]) => {
+            Needs(UnderAttack, Write)
+        }
         ("POST", ["under-attack"] | ["domains", _, "under-attack"])
         | ("PUT", ["under-attack", "settings"]) => Needs(UnderAttack, Write),
 
@@ -195,14 +199,22 @@ pub(super) fn requirement(method: &Method, parts: &[&str], uri: &Uri) -> Require
             Needs(Threats, Write)
         }
 
-        ("GET", ["xdp"] | ["xdp", "drops"]) => Needs(Xdp, Read),
+        ("GET", ["xdp"] | ["xdp", "drops" | "firewall"]) => Needs(Xdp, Read),
+        ("GET", ["xdp", "captures", ..]) => Needs(Captures, Read),
+        ("GET", ["simulation"]) => Needs(Simulation, Read),
+        ("POST", ["simulation"] | ["simulation", "abort"]) => Needs(Simulation, Write),
+        ("POST", ["xdp", "captures"]) | ("DELETE", ["xdp", "captures", _]) => {
+            Needs(Captures, Write)
+        }
         (
             "PUT",
             [
                 "xdp",
-                "limits" | "node-limits" | "synproxy" | "quic" | "trusted",
+                "limits" | "node-limits" | "synproxy" | "quic" | "trusted" | "firewall"
+                | "protocols",
             ],
         )
+        | ("POST", ["xdp", "firewall", "confirm"])
         | ("PUT", ["settings", "xdp"]) => Needs(Xdp, Write),
 
         (
@@ -234,7 +246,10 @@ pub(super) fn requirement(method: &Method, parts: &[&str], uri: &Uri) -> Require
             | ["templates", ..],
         ) => Needs(Settings, Write),
         ("PUT", ["settings", "panel" | "cluster"])
-        | ("POST", ["settings", "cluster", "rotate-key"]) => Needs(System, Write),
+        | ("POST", ["settings", "cluster", "rotate-key"])
+        | ("POST", ["cluster", "sync", "promote" | "demote" | "held"])
+        | ("DELETE", ["cluster", "sync", "held"]) => Needs(System, Write),
+        ("GET", ["cluster", "sync" | "preview"]) => Needs(System, Read),
 
         // Restore points and unredacted exports carry every secret of the node.
         ("GET", ["backup", "config" | "archive"]) if unredacted() => Needs(Backup, Write),
@@ -762,6 +777,14 @@ mod tests {
             (Method::POST, "domains/a/cache/test"),
             (Method::POST, "domains/a/under-attack"),
             (Method::GET, "under-attack"),
+            (Method::GET, "signatures"),
+            (Method::GET, "simulation"),
+            (Method::POST, "simulation"),
+            (Method::POST, "simulation/abort"),
+            (Method::POST, "domains/a/api/openapi"),
+            (Method::POST, "domains/a/api/keys"),
+            (Method::POST, "signatures/a/s/enforce"),
+            (Method::DELETE, "signatures/a/s"),
             (Method::POST, "under-attack"),
             (Method::PUT, "under-attack/settings"),
             (Method::GET, "domains/a/certificate"),
@@ -804,6 +827,20 @@ mod tests {
             (Method::PUT, "xdp/quic"),
             (Method::PUT, "xdp/trusted"),
             (Method::GET, "xdp/drops"),
+            (Method::GET, "xdp/captures"),
+            (Method::POST, "xdp/captures"),
+            (Method::GET, "xdp/captures/c"),
+            (Method::DELETE, "xdp/captures/c"),
+            (Method::GET, "cluster/sync"),
+            (Method::POST, "cluster/sync/promote"),
+            (Method::POST, "cluster/sync/demote"),
+            (Method::POST, "cluster/sync/held"),
+            (Method::DELETE, "cluster/sync/held"),
+            (Method::GET, "cluster/preview"),
+            (Method::GET, "xdp/firewall"),
+            (Method::PUT, "xdp/firewall"),
+            (Method::POST, "xdp/firewall/confirm"),
+            (Method::PUT, "xdp/protocols"),
             (Method::GET, "feeds"),
             (Method::PUT, "feeds"),
             (Method::POST, "feeds/schedule-preview"),

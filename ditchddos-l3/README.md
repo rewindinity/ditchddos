@@ -19,9 +19,11 @@ see [`ditchddos-l7`](../ditchddos-l7/README.md).
 1. Frames and IP headers that are not sane, including TCP or UDP headers cut short.
 2. Sources whose longest matching CIDR entry is a drop list (geoblock, malicious, ASN, manual
    block); `trust` and `pass` entries exempt them.
-3. Banned addresses and, for IPv6, banned prefixes.
-4. Stateless anomalies: reflection ports, impossible TCP flags, bad fragments, TLS and QUIC shapes.
-5. The SYN proxy on protected ports, then per-source buckets for SYNs, ICMP, fragments and bytes.
+3. Stateless anomalies: reflection ports, impossible TCP flags, bad fragments, TLS and QUIC shapes.
+4. The protocol filters of declared services, then the host firewall (see [Host firewall](#host-firewall)
+   and [Protocol filters](#protocol-filters)).
+5. Banned addresses and, for IPv6, banned prefixes.
+6. The SYN proxy on protected ports, then per-source buckets for SYNs, ICMP, fragments and bytes.
 
 ## Build
 
@@ -127,6 +129,8 @@ other commands only open the map pins, which root and members of the pin group c
 | `cidr load KIND SET_ID FILE` | Loads a `.cidr` file, one prefix per line, under a set id. |
 | `synproxy on\|off\|auto\|status`, `budget PPS [BURST]`, `validated PPS [BURST]`, `port add\|del PORT` | See [SYN proxy](#syn-proxy). |
 | `quic on\|off\|status`, `ports PORT…`, `initial PPS [BURST]`, `unknown PPS [BURST]`, `cid PPS [BURST]` | See [QUIC validation](#quic-validation). |
+| `capture -w FILE\|- [-s SECONDS] [-d drop\|pass\|both] [-P preset] [-p port] [-r proto] [-n one_in] [-m max_pps]` | Writes a pcap of the first 128 bytes of chosen packets from the `xdp_capture` ring, 10 s of dropped packets at most 2000 a second by default. One reader at a time: not while L7 captures. |
+| `firewall status\|list\|confirm`, `mode MODE`, `ssh PORT [-f]`, `icmp allow\|limit\|deny`, `allow\|deny\|del PROTO PORTS [SOURCE]`, `admin add\|del PREFIX` | See [Host firewall](#host-firewall). |
 
 Limits for `limit`, with their defaults:
 
@@ -160,7 +164,10 @@ Pins are created `0600` for root, and opening one needs read and write permissio
 `ditchddos` group exists (the L7 `make install` creates it), `attach` gives that group the pin
 directory (`0750`) and every map pin (`0660`), and adds search permission for others to the bpffs root,
 which systemd mounts `0700`. The `link_*` and `tc_*` pins stay `0600`, because opening a link is
-enough to detach it. `-g GROUP` names another group. Created the group after attaching? Attach
+enough to detach it. `prog_xdp_filter`, the attached program, is a group pin like the maps: it
+cannot attach or detach anything without `CAP_NET_ADMIN`, and L7's protection check runs crafted
+packets through it with `BPF_PROG_TEST_RUN`, which only moves the counters and buckets the group
+can already write. `-g GROUP` names another group. Created the group after attaching? Attach
 again, or `systemctl reload ditchddos-xdp@IFACE`.
 
 ## Filters
@@ -239,6 +246,71 @@ bits (64, written by L7 from `ipv6.client_prefix`); after the exact lookup misse
 to that length is looked up too. `0` or `128` turns this off. `amp_ephemeral` starts at the kernel's `ip_local_port_range`, and must follow it if that sysctl
 changes. Set it to `0` to drop on the source port alone, which is right only on a host whose DNS and NTP
 servers are all whitelisted with `cidr add pass`. It also turns off the SYN-ACK check.
+
+## Host firewall
+
+A port firewall in XDP for hosts that run more than the web stack. It has three modes:
+
+| Mode | Inbound TCP and UDP |
+| --- | --- |
+| `no_block` (default) | everything passes |
+| `allow_selected` | only the listed ports pass; other protocols than TCP, UDP and ICMP drop too |
+| `deny_selected` | everything passes except the listed ports |
+
+A rule names `tcp`, `udp` or `tcp_udp`, one port or a range, and optionally a source prefix: a rule
+with a source applies to that source alone ("3306 only from 10.8.0.0/24"). Drops count as
+`drop_firewall`. Sources with `trust` or `pass` in the CIDR tries, and prefixes added with
+`firewall admin add`, pass every rule in every mode. `icmp deny` drops echo requests only; ICMP
+errors always pass, since dropping them breaks path MTU discovery.
+
+**Lock-out guard.** Nothing is enforced until an SSH port is set: `firewall status` shows
+`pending (no SSH port configured)`. `firewall ssh PORT` refuses a port without a TCP listener in
+`/proc/net/tcp` or `tcp6` unless `-f` is given. The SSH port stays open in every mode and cannot be
+closed by a `deny` rule. While the firewall is enforced, every change made with the CLI is undone
+after 120 seconds (`DITCHDDOS_FIREWALL_CONFIRM_SECS` changes this) unless `firewall confirm` runs
+first, by a detached timer that survives a lost SSH session. The previous state is kept in
+`/run/ditchddos-xdp/firewall-rollback`.
+
+**Replies to the host's own connections.** XDP sees only ingress. The TC egress program records each
+flow the host opens from a closed port (protocol, local port, remote address and port) in the LRU
+map `xdp_fw_flows`, and in `allow_selected` an inbound packet that is not a bare SYN passes when it
+matches a recorded flow; UDP flows expire `flow_ttl_secs` (300) after their last packet out. Flows
+from open ports, such as web responses, are never recorded, so the busiest path pays no map update.
+Where TC could not attach, `status` says `replies by the ephemeral range`: TCP without SYN, and UDP
+from ports 53 and 123, then pass into `ip_local_port_range`.
+
+Traffic DNAT-ed onward, for example into a WireGuard tunnel to another site, is matched on its
+original destination port, because XDP runs before routing.
+
+```sh
+ditchddos-xdp firewall mode allow_selected
+ditchddos-xdp firewall ssh 22                       # enforces, then confirm within 120 s
+ditchddos-xdp firewall allow tcp_udp 51820
+ditchddos-xdp firewall allow tcp 3306 10.8.0.0/24
+ditchddos-xdp firewall admin add 203.0.113.7
+ditchddos-xdp firewall confirm
+```
+
+While L7 runs with `xdp.firewall` or `xdp.protocols` in `config.json`, it owns these maps and puts its
+own rules back within 30 seconds; L7 also keeps its own listeners and the declared services open.
+
+## Protocol filters
+
+Services besides the web stack, on this host or forwarded onward, can be filtered by protocol. L7
+declares them from `xdp.protocols`, and each one opens its ports in the firewall. The filters run in a
+global BPF function entered only for a declared port, so web traffic pays nothing but the port
+lookup the firewall makes anyway. Drops count as `drop_protocol`, and per filter and reason in
+`xdp_proto_stats`.
+
+| Service | What the filter checks |
+| --- | --- |
+| WireGuard (UDP) | Only the four message types with zero reserved bytes and their exact sizes (initiation 148, response 92, cookie reply 64, data at least 32 with `(len - 16) % 16 == 0`); initiations metered per source (10/s, burst 20) and optionally only from the known peers |
+| DNS (UDP) | At least 12 bytes, QR = 0 (a response to a server port is reflection), opcode QUERY, one question and no answers; a per-source query bucket; optionally no `ANY`; a `resolver` answers only its `clients`. TCP keeps the existing SYN limits. Response rate limiting is outbound and is left to the DNS server. |
+| FTP control (TCP) | New connections per source, with an automatic ban after a sustained excess; the passive range is opened in the firewall |
+| SSH and SFTP (TCP) | New connections per source (12 a minute, burst 20), banned after 5 excess within a minute; no payload is read |
+
+A declared DNS port receives queries from ephemeral ports, which the anti-amplification preset
+leaves alone, so the two do not conflict.
 
 ## SYN proxy
 
@@ -346,6 +418,17 @@ drop counter in `xdp_stats`.
 | `xdp_synack_budget`                | array         | `0`             | `struct synack_budget` |
 | `xdp_quic_config`                  | array         | `0`             | `struct xdp_quic_config` |
 | `xdp_quic_keys`                    | array         | slot `0`, `1`   | `struct siphash_key` |
+| `xdp_fw_config`                    | array         | `0`             | `struct xdp_fw_config` |
+| `xdp_fw_ports`                     | array         | port            | firewall bits and service kinds |
+| `xdp_fw_src_rules`                 | LPM trie      | kind, port, address | `1`             |
+| `xdp_fw_flows`                     | LRU hash      | `struct fw_flow_key` | last packet out (ns) |
+| `xdp_proto_config`                 | array         | service kind    | `struct xdp_proto_config` |
+| `xdp_proto_stats`                  | per-CPU array | kind × reason   | packets             |
+| `xdp_bucket_proto`                 | LRU hash      | source, kind    | `struct bucket`     |
+| `xdp_capture_config`               | array         | `0`             | `struct xdp_capture_config` |
+| `xdp_capture`                      | ring buffer   | —               | `struct capture_record`, 4 MB |
+| `xdp_capture_budget`               | array         | `0`             | records per second, as `synack_budget` |
+| `xdp_capture_scratch`              | per-CPU array | `0`, `1`        | the last counter a verdict went to on this CPU; the sampling count |
 
 The TC programs are pinned as `tc_in_IFACE` and `tc_eg_IFACE` next to `link_IFACE`. Pins from
 before the SYN proxy lack its maps: `attach` creates and seeds them, and L7 reports them missing

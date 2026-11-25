@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Boots the host kernel in a throwaway KVM guest: bpf() and XDP need no sudo there, and nothing can
 # touch this machine's interfaces or /sys/fs/bpf. Needs /dev/kvm and a readable kernel image.
+# VM_ONLY=name,... runs only those scenarios of vm-guest.sh (scenario_ left out).
 set -euo pipefail
 
 tests=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -87,6 +88,6 @@ chmod +x "$root/init"
 
 timeout "${VM_TIMEOUT:-600}" qemu-system-x86_64 -enable-kvm -cpu host -smp "${VM_SMP:-2}" -m "${VM_MEM:-4096}" -no-reboot \
 	-nographic -kernel "$kernel" -initrd "$work/initramfs.zst" \
-	-append "console=ttyS0 quiet panic=-1 rdinit=/init" | tr -d '\r' | tee "$work/console.log"
+	-append "console=ttyS0 quiet panic=-1 rdinit=/init ditchddos.only=${VM_ONLY:-all}" | tr -d '\r' | tee "$work/console.log"
 
 grep -q '^VM_RESULT=0$' "$work/console.log"

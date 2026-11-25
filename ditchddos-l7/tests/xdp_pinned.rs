@@ -1474,3 +1474,142 @@ async fn a_bitwire_sized_list_syncs_within_budget() {
         first.written - update.removed + update.written
     );
 }
+
+#[test]
+#[ignore = "needs pinned XDP maps"]
+fn the_firewall_plan_lands_in_the_maps_and_keeps_what_attach_detected() {
+    use ditchddos_l7::config::{
+        DitchConfig, FirewallConfig, FirewallMode, FirewallProto, FirewallRule, PortRange,
+        ProtocolsConfig, SshService,
+    };
+
+    let maps = maps();
+    let before = maps.firewall_status().expect("firewall maps");
+    let mut config = DitchConfig::default();
+    config.listeners.http_bind = "0.0.0.0:80".into();
+    config.xdp.firewall = Some(FirewallConfig {
+        mode: FirewallMode::AllowSelected,
+        ssh_port: Some(2222),
+        rules: vec![FirewallRule {
+            proto: FirewallProto::Tcp,
+            ports: PortRange::parse("3306").expect("range"),
+            sources: vec!["10.8.0.0/24".into()],
+            comment: String::new(),
+        }],
+        ..FirewallConfig::default()
+    });
+    config.xdp.protocols = Some(ProtocolsConfig {
+        ssh: Some(SshService {
+            port: 2222,
+            ..SshService::default()
+        }),
+        ..ProtocolsConfig::default()
+    });
+    let plan = ditchddos_l7::xdp::firewall_plan(&config, OperatingMode::All);
+    assert!(maps.apply_firewall(&plan).expect("apply") > 0);
+    assert_eq!(
+        maps.apply_firewall(&plan).expect("again"),
+        0,
+        "a second pass changes nothing"
+    );
+    let status = maps.firewall_status().expect("status");
+    assert_eq!(status.mode, FirewallMode::AllowSelected);
+    assert_eq!(status.state, "enforced");
+    assert_eq!(status.ssh_port, Some(2222));
+    assert_eq!(status.flows_ready, before.flows_ready);
+
+    let plan = ditchddos_l7::xdp::firewall_plan(&DitchConfig::default(), OperatingMode::All);
+    maps.apply_firewall(&plan).expect("reset");
+    assert_eq!(maps.firewall_status().expect("status").state, "off");
+}
+
+#[tokio::test]
+#[ignore = "needs pinned XDP maps and the client namespace of vm-guest.sh"]
+async fn a_capture_reads_dropped_packets_from_the_ring() {
+    use ditchddos_l7::xdp::capture::{CaptureRequest, Captures};
+
+    let maps = Arc::new(maps());
+    let tmp = TempDir::new().expect("tempdir");
+    let layout = DirectoryLayout::new(tmp.path());
+    layout.ensure_directories().expect("layout");
+    let captures = Captures::new(Some(Arc::clone(&maps)), &layout, None);
+    assert!(captures.available(), "the capture maps are pinned");
+    ban(&maps, "10.99.0.2", LIVE, BanPreset::Manual);
+    let running = captures
+        .start(
+            CaptureRequest {
+                seconds: 3,
+                ..CaptureRequest::default()
+            },
+            "test",
+        )
+        .expect("start");
+    assert!(
+        captures.start(CaptureRequest::default(), "second").is_err(),
+        "one at a time"
+    );
+    let pinged = std::process::Command::new("ip")
+        .args([
+            "netns",
+            "exec",
+            "client",
+            "ping",
+            "-c",
+            "3",
+            "-i",
+            "0.2",
+            "-W",
+            "1",
+            "10.99.0.1",
+        ])
+        .output();
+    if pinged.is_err() {
+        maps.unban(ip("10.99.0.2"));
+        return;
+    }
+    for _ in 0..100 {
+        if captures.running().is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    maps.unban(ip("10.99.0.2"));
+    let path = captures.path(&running.name).expect("file");
+    let bytes = fs::read(&path).expect("read");
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(text.contains("dropped manual"), "{} bytes", bytes.len());
+    assert!(bytes.len() > 200);
+}
+
+#[test]
+#[ignore = "needs CAP_BPF and the program pinned by ditchddos-xdp attach"]
+fn the_self_test_runs_crafted_packets_through_the_live_program() {
+    use ditchddos_l7::xdp::selftest::{self, Targets};
+
+    let dir = pin_dir();
+    assert!(
+        selftest::available(&dir),
+        "the program and its scratch map are pinned"
+    );
+    let results = selftest::run(&dir, Targets::default()).expect("self-test");
+    for case in &results {
+        eprintln!("{case:?}");
+    }
+    let by_name = |name: &str| {
+        results
+            .iter()
+            .find(|case| case.name == name)
+            .expect(name)
+            .clone()
+    };
+    assert_eq!(results.len(), 8);
+    assert!(results.iter().all(|case| case.verdict != "aborted"));
+    let xmas = by_name("xmas");
+    assert_eq!(
+        (xmas.verdict.as_str(), xmas.counter.as_str()),
+        ("drop", "l4_anomaly"),
+        "{xmas:?}"
+    );
+    let syn = by_name("syn_flood");
+    assert!(matches!(syn.verdict.as_str(), "drop" | "tx"), "{syn:?}");
+}

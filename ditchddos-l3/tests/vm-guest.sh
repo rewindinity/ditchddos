@@ -115,7 +115,9 @@ scenario_standalone() {
 		xdp_limits xdp_amp_ports xdp_synproxy_config xdp_synproxy_keys xdp_synproxy_ports \
 		xdp_synproxy_stats xdp_syn_validated xdp_syn_validated_v4 xdp_syn_validated_nets \
 		xdp_autoban_v4 xdp_autoban_v6 xdp_bucket_synproxy xdp_quic_config xdp_quic_keys \
-		xdp_icmp_budget; do
+		xdp_icmp_budget xdp_fw_config xdp_fw_ports xdp_fw_src_rules xdp_fw_flows \
+		xdp_proto_config xdp_proto_stats xdp_bucket_proto xdp_capture_config xdp_capture \
+		xdp_capture_budget xdp_capture_scratch prog_xdp_filter; do
 		check "$map is pinned" test -e "$PINS/$map"
 	done
 	check "first attach seeds the default presets" output_has 'preset malicious     on' xdp status
@@ -902,6 +904,66 @@ scenario_planted_pin_dir() {
 	rm -f "$PINS/evil" /etc/group
 }
 
+serves() { [ "$(client curl -s --max-time 2 "http://10.99.0.1:$1/")" = ok ]; }
+refused() { ! serves "$1"; }
+fails() { ! "$@"; }
+reaches_client() { [ "$(curl -s --max-time 2 "http://10.99.0.2:$1/")" = ok ]; }
+
+scenario_firewall() {
+	xdp attach -B -o "$OBJECT" v0 >/dev/null 2>&1
+	"$BIN/synproxy_peer" serve 2222 >/dev/null 2>&1 &
+	local ssh=$!
+	"$BIN/synproxy_peer" serve 9000 >/dev/null 2>&1 &
+	local other=$!
+	client "$BIN/synproxy_peer" serve 7000 >/dev/null 2>&1 &
+	local outside=$!
+	sleep 0.5
+	check "attach finds the TC programs to record flows" output_has 'replies by recorded flows' \
+		xdp firewall status
+	xdp firewall mode allow_selected >/dev/null
+	check "allow_selected waits for an SSH port" output_has 'pending (no SSH port configured)' \
+		xdp firewall status
+	check "and filters nothing meanwhile" serves 9000
+	check "an SSH port nobody listens on is refused" fails xdp firewall ssh 2223
+	DITCHDDOS_FIREWALL_CONFIRM_SECS=600 xdp firewall ssh 2222 >/tmp/fw.log 2>&1
+	check "a listening SSH port enforces the firewall" output_has 'enforced, ssh port 2222' \
+		xdp firewall status
+	check "and asks for a confirmation" output_has 'confirm within 600 s' cat /tmp/fw.log
+	check "the SSH port stays open" serves 2222
+	check "a port without a rule is closed" refused 9000
+	check "the drops count under the firewall" output_has 'drop_firewall *[1-9]' xdp status
+	check "ping still passes under icmp allow" reachable
+	check "replies to the host's own connections pass" reaches_client 7000
+	xdp firewall confirm >/dev/null
+	check "a confirmed change has nothing waiting" fails output_has 'waits for' xdp firewall status
+	xdp firewall allow tcp 9000 >/dev/null
+	check "an allow rule opens its port" serves 9000
+	xdp firewall confirm >/dev/null
+
+	DITCHDDOS_FIREWALL_CONFIRM_SECS=3 xdp firewall icmp deny >/dev/null
+	check "icmp deny drops echo requests" unreachable
+	sleep 4
+	check "an unconfirmed change is rolled back" eventually reachable
+	check "and leaves the rules that were confirmed" serves 9000
+
+	xdp firewall mode no_block >/dev/null
+	check "no_block passes everything again" serves 9000
+
+	xdp ban 10.99.0.2 >/dev/null
+	xdp capture -s 2 -w /tmp/capture.pcap 2>/tmp/capture.log &
+	local capture=$!
+	sleep 0.3
+	client ping -c 3 -i 0.2 -W 1 -q 10.99.0.1 >/dev/null 2>&1
+	wait "$capture"
+	check "the CLI captures dropped packets" output_has 'captured [1-9]' cat /tmp/capture.log
+	check "into a pcap file" test "$(stat -c %s /tmp/capture.pcap)" -gt 100
+	xdp unban 10.99.0.2 >/dev/null
+	kill "$ssh" "$other" "$outside" 2>/dev/null
+	wait "$ssh" "$other" "$outside" 2>/dev/null
+	xdp firewall del tcp 9000 >/dev/null
+	rm -rf /run/ditchddos-xdp
+}
+
 # An upgrade attaches over the pins a previous release created, with their bans in them. Runs when
 # vm-test.sh was given PREVIOUS_L3 (a build of the previous release's ditchddos-l3).
 scenario_upgrade() {
@@ -923,20 +985,28 @@ scenario_upgrade() {
 	rm -rf "$PINS"
 }
 
+only=$(sed -n 's/.*ditchddos\.only=\([^ ]*\).*/\1/p' /proc/cmdline)
+run() {
+	case ",${only:-all}," in
+	*,all,* | *,"$1",*) "scenario_$1" ;;
+	esac
+}
+
 setup_network
-scenario_upgrade
-scenario_datapath
-scenario_standalone
-scenario_rust_maps
-scenario_synproxy
-scenario_quic_rust
-scenario_l7
-scenario_set_sync
-scenario_presets_from_l7
-scenario_manual_bans
-scenario_l7_synproxy_and_quic
-scenario_xdp_only_feed
-scenario_planted_pin_dir
+run upgrade
+run datapath
+run standalone
+run firewall
+run rust_maps
+run synproxy
+run quic_rust
+run l7
+run set_sync
+run presets_from_l7
+run manual_bans
+run l7_synproxy_and_quic
+run xdp_only_feed
+run planted_pin_dir
 
 echo "failures: $failures"
 [ "$failures" -eq 0 ]

@@ -25,6 +25,13 @@ macro_rules! family {
 
 pub const CATALOG: &[Family] = &[
     family!(
+        "ditchddos_export_events_total",
+        "counter",
+        ["sink", "outcome"],
+        CLUSTER,
+        "Events per export sink, sent or dropped because its queue was full or it failed."
+    ),
+    family!(
         "ditchddos_requests_total",
         "counter",
         ["domain", "action", "rule"],

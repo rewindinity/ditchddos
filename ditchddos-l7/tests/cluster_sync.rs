@@ -2305,3 +2305,169 @@ async fn a_gzipped_upload_is_decoded_and_one_that_inflates_past_the_limit_is_ref
     assert_eq!(code, StatusCode::BAD_REQUEST);
     assert_eq!(fs::read(&written).expect("kept"), b"45.10.0.1\n");
 }
+
+fn proxied(name: &str, backend: &str) -> DomainConfig {
+    DomainConfig {
+        mode: DomainMode::proxy(backend),
+        ..static_domain(name, Path::new("/nonexistent"))
+    }
+}
+
+fn backend_of(config: &DitchConfig, name: &str) -> String {
+    match &config.find_domain(name).expect("domain").mode {
+        DomainMode::Proxy(proxy) => proxy.backend_url.clone(),
+        DomainMode::Static { .. } => String::new(),
+    }
+}
+
+async fn edge_pair(
+    accept: &[ditchddos_l7::config::SyncScope],
+    offered: &[ditchddos_l7::config::SyncScope],
+) -> (Worker, Panel) {
+    let accept = accept.to_vec();
+    let de = Worker::start_with(
+        "edge-de",
+        move |config, _| {
+            config.cluster.accept = Some(accept);
+            config.cluster.local_paths = vec!["domains[\"shop.example\"].limits".to_string()];
+            config.domains = vec![
+                proxied("shop.example", "http://10.9.0.2:8080"),
+                proxied("de-only.example", "http://10.9.0.9:8080"),
+            ];
+            config.domains[0].limits.max_request_body_size = 7_777;
+        },
+        "http",
+    )
+    .await;
+    let pl = Panel::new(&[&de]);
+    let offered = offered.to_vec();
+    let url = de.url.clone();
+    pl.edit(move |config| {
+        config.node_id = "edge-pl".to_string();
+        config.cluster.peer_scopes.insert(url, offered);
+        config.domains = vec![
+            proxied("shop.example", "http://10.8.0.2:8080"),
+            proxied("blog.example", "http://10.8.0.3:8080"),
+        ];
+        config.domains[0].waf.full_drop_ban_secs = 4_321;
+    });
+    (de, pl)
+}
+
+#[tokio::test]
+async fn an_edge_takes_domains_and_waf_but_keeps_its_backends_and_own_domains() {
+    use ditchddos_l7::config::SyncScope::{Certificates, DomainBackends, Domains, Waf};
+    let (de, pl) = edge_pair(
+        &[Domains, Waf],
+        &[Domains, Waf, Certificates, DomainBackends],
+    )
+    .await;
+
+    let statuses = pl.sync().await;
+    let status = status_of(&statuses, &de);
+    assert!(status.in_sync, "{status:?}");
+    let states: Vec<(String, &str)> = status
+        .scopes
+        .iter()
+        .map(|entry| (entry.scope.to_string(), entry.state))
+        .collect();
+    assert!(
+        states.contains(&("certificates".to_string(), "excluded")),
+        "{states:?}"
+    );
+    assert!(
+        states.contains(&("domains".to_string(), "in_sync")),
+        "{states:?}"
+    );
+
+    let after = de.engine.snapshot();
+    assert_eq!(after.node_id, "edge-de");
+    assert_eq!(backend_of(&after, "shop.example"), "http://10.9.0.2:8080");
+    assert_eq!(backend_of(&after, "blog.example"), "http://10.8.0.3:8080");
+    assert_eq!(
+        backend_of(&after, "de-only.example"),
+        "http://10.9.0.9:8080"
+    );
+    let shop = after.find_domain("shop.example").expect("shop");
+    assert_eq!(shop.waf.full_drop_ban_secs, 4_321);
+    assert_eq!(
+        shop.limits.max_request_body_size, 7_777,
+        "a local path stays"
+    );
+
+    let again = pl.sync().await;
+    assert!(status_of(&again, &de).in_sync);
+}
+
+#[tokio::test]
+async fn a_scope_changed_on_the_receiving_edge_is_held_for_its_operator() {
+    use ditchddos_l7::config::SyncScope::{Domains, Waf};
+    let (de, pl) = edge_pair(&[Domains, Waf], &[Domains, Waf]).await;
+    assert!(status_of(&pl.sync().await, &de).in_sync);
+
+    let mut local = (*de.engine.snapshot()).clone();
+    local
+        .domains
+        .iter_mut()
+        .find(|domain| domain.domain == "shop.example")
+        .expect("shop")
+        .waf
+        .full_drop_ban_secs = 99;
+    de.engine.save_local(local).expect("save");
+    pl.edit(|config| config.domains[0].waf.full_drop_ban_secs = 1_000);
+
+    let statuses = pl.sync().await;
+    let status = status_of(&statuses, &de);
+    assert!(!status.in_sync, "{status:?}");
+    assert!(
+        status
+            .scopes
+            .iter()
+            .any(|entry| entry.scope == Waf && entry.state == "held"),
+        "{status:?}"
+    );
+    let kept = de.engine.snapshot();
+    assert_eq!(
+        kept.find_domain("shop.example")
+            .expect("shop")
+            .waf
+            .full_drop_ban_secs,
+        99
+    );
+    assert_eq!(de.state().await.held, vec![Waf]);
+}
+
+#[tokio::test]
+async fn a_promoted_edge_holds_every_push() {
+    use ditchddos_l7::cluster::scopes::SyncState;
+    use ditchddos_l7::config::SyncScope::{Domains, Waf};
+    let (de, pl) = edge_pair(&[Domains, Waf], &[Domains, Waf]).await;
+    assert!(status_of(&pl.sync().await, &de).in_sync);
+
+    let file = de.layout.cluster_sync_file();
+    let mut state = SyncState::load(&file);
+    assert_eq!(state.source.as_deref(), Some("edge-pl"));
+    assert_eq!(
+        state.origins.get("blog.example").map(String::as_str),
+        Some("edge-pl")
+    );
+    state.promoted = true;
+    state.save(&file).expect("save");
+
+    pl.edit(|config| {
+        config
+            .domains
+            .retain(|domain| domain.domain != "blog.example")
+    });
+    let status = pl.sync().await;
+    assert!(
+        status_of(&status, &de)
+            .warnings
+            .iter()
+            .any(|line| line.contains("promoted")),
+        "{status:?}"
+    );
+    assert!(de.engine.snapshot().find_domain("blog.example").is_some());
+    let held = SyncState::load(&file).held.expect("held");
+    assert_eq!(held.scopes, vec![Domains, Waf]);
+}

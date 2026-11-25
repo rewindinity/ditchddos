@@ -6,6 +6,8 @@
 
 #define DITCHDDOS_PIN_DIR "/sys/fs/bpf/ditchddos"
 #define DITCHDDOS_LINK_PREFIX "link_"
+/* The attached program, which L7 runs crafted packets through with BPF_PROG_TEST_RUN. */
+#define DITCHDDOS_PROGRAM_PIN "prog_xdp_filter"
 
 /* A preset id is its cell in xdp_presets_config and its drop counter in xdp_stats. */
 #define PRESET_NONE 0
@@ -28,6 +30,10 @@
 #define PRESET_ASN 21
 /* Budget drops and bad cookies of the SYN proxy. Its mode decides, so this cell is no toggle. */
 #define PRESET_SYNPROXY 22
+/* Ports the host firewall closes. Its mode decides, so this cell is no toggle either. */
+#define PRESET_FIREWALL 23
+/* Packets the protocol filters of declared services refuse. */
+#define PRESET_PROTOCOL 24
 
 /* Spare cells let later presets ship without a map change, which would invalidate the pins. */
 #define PRESET_SLOTS 32
@@ -301,6 +307,152 @@ struct xdp_quic_config {
 	__u64 reserved[7];
 };
 
+#define FW_MODE_NO_BLOCK 0
+#define FW_MODE_ALLOW_SELECTED 1
+#define FW_MODE_DENY_SELECTED 2
+
+/* Nothing is enforced until L7 has an SSH port to keep open. */
+#define FW_STATE_PENDING 0
+#define FW_STATE_ENFORCED 1
+
+#define FW_ICMP_ALLOW 0
+#define FW_ICMP_LIMIT 1
+#define FW_ICMP_DENY 2 /* echo requests only: errors about the host's own traffic always pass */
+
+/*
+ * A cell of xdp_fw_ports, indexed by destination port. The low byte is the firewall's, the next
+ * two bytes name the protocol filter of a declared TCP and UDP service on that port.
+ */
+#define FW_PORT_TCP 0x1 /* listed in the rules */
+#define FW_PORT_UDP 0x2
+#define FW_PORT_TCP_SCOPED 0x4 /* listed for the sources in xdp_fw_src_rules only */
+#define FW_PORT_UDP_SCOPED 0x8
+#define FW_PORT_TCP_ALWAYS 0x10 /* SSH, L7's binds and declared services: open in every mode */
+#define FW_PORT_UDP_ALWAYS 0x20
+#define FW_PORT_TCP_KIND_SHIFT 8
+#define FW_PORT_UDP_KIND_SHIFT 16
+
+/* fw_src_key.kind besides IPPROTO_TCP and IPPROTO_UDP, whose port field is 0 unless named. */
+#define FW_SRC_ADMIN 255 /* passes every rule and mode */
+#define FW_SRC_WG_PEER 254
+#define FW_SRC_DNS_CLIENT 253
+#define FW_SRC_MAX_ENTRIES 16384
+#define FW_FLOW_MAX_ENTRIES 65536
+
+struct xdp_fw_config {
+	__u32 mode;
+	__u32 state;
+	__u32 icmp;
+	/* Written by attach: TC egress records the host's own flows, so replies are matched exactly. */
+	__u32 flows_ready;
+	/* Without flows: TCP replies, and UDP from ports 53 and 123, pass into this range. */
+	__u16 ephemeral_low;
+	__u16 ephemeral_high;
+	/* Any protocol filter is declared, so packets pay the port lookup in no_block as well. */
+	__u32 protocols;
+	__u64 flow_ttl_secs; /* how long a UDP flow's replies pass after its last packet out */
+	/* Kept open in every mode; the state stays pending while it is 0. */
+	__u16 ssh_port;
+	__u16 reserved0;
+	__u32 reserved1;
+	__u64 reserved[3];
+};
+
+/* The kind, pad and port are always whole in the prefix, so a lookup matches them exactly. */
+struct fw_src_key {
+	__u32 prefixlen;
+	__u8 kind;
+	__u8 pad;
+	__u16 port;
+	__u8 addr[16]; /* IPv4 as ::ffff:a.b.c.d */
+};
+
+#define FW_SRC_KEY_FIXED_BITS 32
+
+struct fw_flow_key {
+	__u8 remote[16];
+	__u16 remote_port;
+	__u16 local_port;
+	__u8 proto;
+	__u8 pad[3];
+};
+
+#define PROTO_NONE 0
+#define PROTO_WIREGUARD 1
+#define PROTO_DNS 2
+#define PROTO_DNS_RESOLVER 3 /* queries only from FW_SRC_DNS_CLIENT sources */
+#define PROTO_FTP 4
+#define PROTO_SSH 5
+#define PROTO_KINDS 8
+
+#define PROTO_FLAG_PEERS 0x1 /* WireGuard initiations only from FW_SRC_WG_PEER sources */
+#define PROTO_FLAG_DROP_ANY 0x2 /* DNS queries of type ANY */
+
+/* Rates in thousandths of a packet per second, so that SSH can meter per minute. */
+struct xdp_proto_config {
+	__u64 rate_milli;
+	__u64 burst;
+	__u64 ban_after; /* excess packets within ban_window_secs, 0 = never ban */
+	__u64 ban_window_secs;
+	__u64 ban_secs;
+	__u64 flags;
+	__u64 reserved[2];
+};
+
+/* Cells of xdp_proto_stats: PROTO_STAT(kind, reason). */
+#define PROTO_REASON_SHAPE 0
+#define PROTO_REASON_RATE 1
+#define PROTO_REASON_SOURCE 2
+#define PROTO_REASON_REFLECTION 3
+#define PROTO_REASONS 4
+#define PROTO_STAT(kind, reason) ((kind) * PROTO_REASONS + (reason))
+#define PROTO_STAT_SLOTS (PROTO_KINDS * PROTO_REASONS)
+
+struct proto_bucket_key {
+	__u8 addr[16];
+	__u32 kind; /* PROTO_*, with PROTO_STRIKE for the strike bucket */
+};
+
+#define PROTO_STRIKE 0x100
+
+#define CAPTURE_DROPPED 0x1
+#define CAPTURE_PASSED 0x2
+#define CAPTURE_BYTES 128
+#define CAPTURE_RING_BYTES (1 << 22)
+
+/* What XDP copies into xdp_capture while enabled and before until_ns. Zero filters take all. */
+struct xdp_capture_config {
+	__u32 enabled;
+	__u32 which; /* CAPTURE_DROPPED, CAPTURE_PASSED or both */
+	__u32 preset; /* the drop counter's slot, 0 = any */
+	__u16 port; /* destination port, 0 = any */
+	__u8 proto; /* IPPROTO_*, 0 = any */
+	__u8 reserved0;
+	__u32 sample_one_in;
+	__u32 reserved1;
+	__u64 max_pps; /* records per second from every CPU together */
+	__u64 until_ns; /* bpf_ktime_get_ns clock */
+	__u64 reserved[3];
+};
+
+struct capture_record {
+	__u64 ts_ns; /* bpf_ktime_get_ns */
+	__u32 len; /* of the frame */
+	__u32 caplen; /* bytes in data */
+	__u32 ifindex;
+	__u16 slot; /* the counter the verdict went to */
+	__u8 dropped;
+	__u8 reserved;
+	__u8 data[CAPTURE_BYTES];
+};
+
+_Static_assert(sizeof(struct xdp_capture_config) == 64, "xdp_capture_config ABI");
+_Static_assert(sizeof(struct capture_record) == 152, "capture_record ABI");
+_Static_assert(sizeof(struct xdp_fw_config) == 64, "xdp_fw_config ABI");
+_Static_assert(sizeof(struct fw_src_key) == 24, "fw_src_key ABI");
+_Static_assert(sizeof(struct fw_flow_key) == 24, "fw_flow_key ABI");
+_Static_assert(sizeof(struct xdp_proto_config) == 64, "xdp_proto_config ABI");
+_Static_assert(sizeof(struct proto_bucket_key) == 20, "proto_bucket_key ABI");
 _Static_assert(sizeof(struct ban_entry) == 24, "ban_entry ABI");
 _Static_assert(sizeof(struct cidr_rule) == 4, "cidr_rule ABI");
 _Static_assert(sizeof(struct cidr_key_v4) == 8, "cidr_key_v4 ABI");

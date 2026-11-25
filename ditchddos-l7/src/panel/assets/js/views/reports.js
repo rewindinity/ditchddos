@@ -1,4 +1,5 @@
 import { api } from "../api.js";
+import { captureLink } from "./xdpfirewall.js";
 import { ACTION_COLORS, bars, drawLines, legend, seriesTable } from "../charts.js";
 import { el } from "../dom.js";
 import { compact, count, dateTime, duration, layerName, percent } from "../format.js";
@@ -249,6 +250,9 @@ async function renderReport(root, id) {
         })),
       ),
       clientsSection(report),
+      (detail.captures ?? []).length
+        ? panel(t("Packet captures"), t("Taken on this node while the attack went on."), el("ul", detail.captures.map((file) => el("li", captureLink(file)))))
+        : "",
       el(
         "div.table-tools",
         button(t("Reload"), reload, { name: "bx-refresh" }),

@@ -1,5 +1,6 @@
 mod captcha;
 mod clearance;
+mod managed;
 mod pow;
 mod web;
 
@@ -51,7 +52,16 @@ pub(crate) fn challenge_response(
         }
         let challenge = &ctx.domain()?.challenge;
         let kind = demand.unwrap_or(challenge.active_type);
-        if kind == ChallengeType::JsPow || challenge.pow_first_tier {
+        if kind == ChallengeType::Managed && wants_fallback(req) {
+            return captcha::challenge_page(
+                key,
+                req.headers(),
+                ctx,
+                web::return_path(req),
+                challenge.managed_fallback,
+            );
+        }
+        if matches!(kind, ChallengeType::JsPow | ChallengeType::Managed) || challenge.pow_first_tier {
             pow::challenge_page(key, req, ctx, kind)
         } else {
             captcha::challenge_page(key, req.headers(), ctx, web::return_path(req), kind)
@@ -62,6 +72,13 @@ pub(crate) fn challenge_response(
         resp.headers_mut().insert(CACHE_CONTROL, NO_STORE);
         resp
     })
+}
+
+/// A managed page's `<noscript>` link, for a browser that cannot run the check.
+fn wants_fallback(req: &Request<ReqBody>) -> bool {
+    req.uri()
+        .query()
+        .is_some_and(|query| query.split('&').any(|pair| pair == pow::CAPTCHA_QUERY))
 }
 
 fn cookies_required() -> Response<RespBody> {

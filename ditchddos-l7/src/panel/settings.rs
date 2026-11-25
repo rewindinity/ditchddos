@@ -21,6 +21,9 @@ struct ClusterView {
     sync_interval_secs: u64,
     tls: Option<ClusterTlsConfig>,
     statuses: Vec<NodeStatus>,
+    peer_scopes: std::collections::BTreeMap<String, Vec<crate::config::SyncScope>>,
+    accept: Option<Vec<crate::config::SyncScope>>,
+    local_paths: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -79,6 +82,12 @@ pub(super) struct ClusterSettings {
     api_bind: String,
     sync_interval_secs: u64,
     tls: Option<ClusterTlsConfig>,
+    #[serde(default)]
+    peer_scopes: std::collections::BTreeMap<String, Vec<crate::config::SyncScope>>,
+    #[serde(default)]
+    accept: Option<Vec<crate::config::SyncScope>>,
+    #[serde(default)]
+    local_paths: Vec<String>,
 }
 
 /// Settings this process reads only when it starts. The panel lists those that changed since.
@@ -141,6 +150,9 @@ impl Panel {
                 sync_interval_secs: config.cluster.sync_interval_secs,
                 tls: config.cluster.tls.clone(),
                 statuses: self.context.manager.statuses(),
+                peer_scopes: config.cluster.peer_scopes.clone(),
+                accept: config.cluster.accept.clone(),
+                local_paths: config.cluster.local_paths.clone(),
             },
             "listeners": listeners,
             "max_connections_effective": crate::server::effective_max_connections(listeners),
@@ -350,6 +362,18 @@ impl Panel {
                 config.cluster.api_bind = cluster.api_bind.trim().to_owned();
                 config.cluster.sync_interval_secs = cluster.sync_interval_secs.max(1);
                 config.cluster.tls = cluster.tls;
+                config.cluster.peer_scopes = cluster
+                    .peer_scopes
+                    .into_iter()
+                    .filter(|(url, _)| config.cluster.worker_nodes.contains(url))
+                    .collect();
+                config.cluster.accept = cluster.accept;
+                config.cluster.local_paths = cluster
+                    .local_paths
+                    .into_iter()
+                    .map(|path| path.trim().to_owned())
+                    .filter(|path| !path.is_empty())
+                    .collect();
                 Ok(())
             })
             .await?;

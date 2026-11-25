@@ -11,6 +11,7 @@ const BPF_MAP_UPDATE_ELEM: libc::c_int = 2;
 const BPF_MAP_DELETE_ELEM: libc::c_int = 3;
 const BPF_MAP_GET_NEXT_KEY: libc::c_int = 4;
 const BPF_OBJ_GET: libc::c_int = 7;
+const BPF_PROG_TEST_RUN: libc::c_int = 10;
 const BPF_OBJ_GET_INFO_BY_FD: libc::c_int = 15;
 const BPF_MAP_LOOKUP_BATCH: libc::c_int = 24;
 
@@ -19,6 +20,10 @@ pub(super) const BPF_MAP_TYPE_PERCPU_ARRAY: u32 = 6;
 pub(super) const BPF_MAP_TYPE_LRU_HASH: u32 = 9;
 pub(super) const BPF_MAP_TYPE_LPM_TRIE: u32 = 11;
 pub(super) const BPF_MAP_TYPE_ARRAY_OF_MAPS: u32 = 12;
+pub(super) const BPF_MAP_TYPE_RINGBUF: u32 = 27;
+const RINGBUF_BUSY: u32 = 1 << 31;
+const RINGBUF_DISCARD: u32 = 1 << 30;
+const RINGBUF_HEADER: usize = 8;
 
 const BATCH_ENTRIES: usize = 4096;
 
@@ -105,6 +110,87 @@ pub(super) fn open_pinned(path: &Path) -> io::Result<OwnedFd> {
     let fd = i32::try_from(fd).map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
     // SAFETY: the kernel just returned this descriptor and nothing else owns it.
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+#[repr(C)]
+struct TestRunAttr {
+    prog_fd: u32,
+    retval: u32,
+    data_size_in: u32,
+    data_size_out: u32,
+    data_in: u64,
+    data_out: u64,
+    repeat: u32,
+    duration: u32,
+    ctx_size_in: u32,
+    ctx_size_out: u32,
+    ctx_in: u64,
+    ctx_out: u64,
+    flags: u32,
+    cpu: u32,
+    batch_size: u32,
+    pad: u32,
+}
+
+/// Runs `frame` through the program `repeat` times on this CPU and returns the last verdict.
+pub(super) fn test_run(program: &OwnedFd, frame: &[u8], repeat: u32) -> io::Result<u32> {
+    let mut attr = TestRunAttr {
+        prog_fd: program.as_raw_fd().cast_unsigned(),
+        retval: 0,
+        data_size_in: u32::try_from(frame.len())
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?,
+        data_size_out: 0,
+        data_in: pointer(frame.as_ptr()),
+        data_out: 0,
+        repeat,
+        duration: 0,
+        ctx_size_in: 0,
+        ctx_size_out: 0,
+        ctx_in: 0,
+        ctx_out: 0,
+        flags: 0,
+        cpu: 0,
+        batch_size: 0,
+        pad: 0,
+    };
+    // SAFETY: `frame` outlives the call and no output buffer is given.
+    unsafe { bpf(BPF_PROG_TEST_RUN, &mut attr)? };
+    Ok(attr.retval)
+}
+
+/// The CPU this thread runs on, and a guard that keeps it there until dropped.
+pub(super) struct CpuPin {
+    previous: libc::cpu_set_t,
+    pub(super) cpu: usize,
+}
+
+impl CpuPin {
+    pub(super) fn here() -> io::Result<Self> {
+        // SAFETY: plain libc calls on this thread with buffers of the right size.
+        unsafe {
+            let mut previous: libc::cpu_set_t = zeroed();
+            if libc::sched_getaffinity(0, size_of::<libc::cpu_set_t>(), &raw mut previous) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let cpu =
+                usize::try_from(libc::sched_getcpu()).map_err(|_| io::Error::last_os_error())?;
+            let mut only: libc::cpu_set_t = zeroed();
+            libc::CPU_SET(cpu, &mut only);
+            if libc::sched_setaffinity(0, size_of::<libc::cpu_set_t>(), &raw const only) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self { previous, cpu })
+        }
+    }
+}
+
+impl Drop for CpuPin {
+    fn drop(&mut self) {
+        // SAFETY: restores the mask read in `here` for this same thread.
+        unsafe {
+            libc::sched_setaffinity(0, size_of::<libc::cpu_set_t>(), &raw const self.previous);
+        }
+    }
 }
 
 fn object_info<T>(fd: &OwnedFd, info: &mut T) -> io::Result<()> {
@@ -323,6 +409,116 @@ impl Map {
         std::ptr::NonNull::new(start.cast())
             .map(|start| MappedWords { start, len })
             .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))
+    }
+}
+
+/// The consumer side of a `BPF_MAP_TYPE_RINGBUF`: its position page, writable, and the producer
+/// page with the data mapped twice in a row, so that a record across the end reads in one piece.
+#[derive(Debug)]
+pub(super) struct RingReader {
+    consumer: std::ptr::NonNull<u8>,
+    producer: std::ptr::NonNull<u8>,
+    page: usize,
+    size: usize,
+}
+
+// SAFETY: the mappings are shared memory reached through atomics and reads of committed records.
+unsafe impl Send for RingReader {}
+
+impl RingReader {
+    fn position(&self, base: std::ptr::NonNull<u8>) -> &AtomicU64 {
+        // SAFETY: both pages start with the kernel's 64-bit, page-aligned position word.
+        unsafe { &*base.as_ptr().cast::<AtomicU64>() }
+    }
+
+    /// Hands every committed record to `visit` and releases it. Stops at one still being written.
+    pub(super) fn drain(&self, mut visit: impl FnMut(&[u8])) -> usize {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let consumer = self.position(self.consumer);
+        let producer = self.position(self.producer);
+        let mut position = consumer.load(Ordering::Acquire);
+        let end = producer.load(Ordering::Acquire);
+        let mask = (self.size - 1) as u64;
+        let mut seen = 0;
+        while position < end {
+            let offset = (position & mask) as usize;
+            // SAFETY: the data area is mapped twice from `page`, so `offset` plus a record of at
+            // most `size` bytes stays inside the mapping.
+            let header = unsafe { self.producer.as_ptr().add(self.page + offset) };
+            // SAFETY: a record header is a 32-bit length the kernel writes atomically.
+            let length = unsafe { &*header.cast::<AtomicU32>() }.load(Ordering::Acquire);
+            if length & RINGBUF_BUSY != 0 {
+                break;
+            }
+            let len = (length & !(RINGBUF_BUSY | RINGBUF_DISCARD)) as usize;
+            if len > self.size {
+                break;
+            }
+            if length & RINGBUF_DISCARD == 0 {
+                // SAFETY: committed, so these `len` bytes after the header are final.
+                visit(unsafe { std::slice::from_raw_parts(header.add(RINGBUF_HEADER), len) });
+                seen += 1;
+            }
+            position += (len + RINGBUF_HEADER).next_multiple_of(8) as u64;
+            consumer.store(position, Ordering::Release);
+        }
+        seen
+    }
+}
+
+impl Drop for RingReader {
+    fn drop(&mut self) {
+        // SAFETY: the two mappings `Map::ring_reader` made, each unmapped once.
+        unsafe {
+            libc::munmap(self.consumer.as_ptr().cast(), self.page);
+            libc::munmap(self.producer.as_ptr().cast(), self.page + 2 * self.size);
+        }
+    }
+}
+
+impl Map {
+    pub(super) fn ring_reader(&self) -> io::Result<RingReader> {
+        if self.info.map_type != BPF_MAP_TYPE_RINGBUF {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
+        // SAFETY: sysconf has no preconditions.
+        let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
+        let size = self.info.max_entries as usize;
+        let map = |length: usize, protection: libc::c_int, offset: usize| {
+            // SAFETY: a new shared mapping of the ring buffer's own pages, as the kernel lays
+            // them out: the consumer page at 0, the producer page and data from `page`.
+            let start = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    length,
+                    protection,
+                    libc::MAP_SHARED,
+                    self.fd.as_raw_fd(),
+                    libc::off_t::try_from(offset).unwrap_or(0),
+                )
+            };
+            if start == libc::MAP_FAILED {
+                return Err(io::Error::last_os_error());
+            }
+            std::ptr::NonNull::new(start.cast::<u8>())
+                .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))
+        };
+        let consumer = map(page, libc::PROT_READ | libc::PROT_WRITE, 0)?;
+        let producer = match map(page + 2 * size, libc::PROT_READ, page) {
+            Ok(producer) => producer,
+            Err(err) => {
+                // SAFETY: the consumer mapping made just above.
+                unsafe { libc::munmap(consumer.as_ptr().cast(), page) };
+                return Err(err);
+            }
+        };
+        Ok(RingReader {
+            consumer,
+            producer,
+            page,
+            size,
+        })
     }
 }
 

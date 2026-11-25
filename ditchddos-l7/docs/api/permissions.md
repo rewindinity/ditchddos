@@ -31,6 +31,8 @@ a route missing there is closed to every token.
 | `settings` | Settings | Telemetry, JA4, scan protection, page language, node settings, templates |
 | `system` | Panel access and cluster | Panel host, TLS and allow list; cluster settings; cluster key rotation. **Write only**: `read` grants nothing more, since these settings are read through `settings` |
 | `backup` | Backup | Exports, restore points, imports, the backup schedule |
+| `captures` | Packet captures | Starting, listing, downloading and deleting packet captures, which hold the first 128 bytes of other people's packets |
+| `simulation` | Attack simulation | Running the protection checks. Never granted by a "full access" token; it must be chosen by name |
 
 ### Areas that amount to full control
 
@@ -155,6 +157,9 @@ own domains ([authentication.md](authentication.md#domains)).
 | PUT | `/api/xdp/synproxy` | write |
 | PUT | `/api/xdp/quic` | write |
 | PUT | `/api/xdp/trusted` | write |
+| GET | `/api/xdp/firewall` | read |
+| PUT | `/api/xdp/firewall`, `/api/xdp/protocols` | write |
+| POST | `/api/xdp/firewall/confirm` | write |
 
 ### `datasets`
 
@@ -249,3 +254,12 @@ own domains ([authentication.md](authentication.md#domains)).
 
 Session only: `/api/login*`, `/api/logout`, `/api/session`, `/api/password`, `/api/account` and
 everything under `/api/account/`, token management included.
+
+### `captures`
+
+| Method | Route | Access |
+|---|---|---|
+| GET | `/api/xdp/captures` | read |
+| GET | `/api/xdp/captures/{name}` | read |
+| POST | `/api/xdp/captures` | write |
+| DELETE | `/api/xdp/captures/{name}` | write |

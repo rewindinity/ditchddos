@@ -1,6 +1,9 @@
+pub mod capture;
+mod firewall;
 mod manager;
 mod maps;
 mod offload;
+pub mod selftest;
 pub mod quic;
 mod synproxy;
 mod sys;
@@ -14,17 +17,21 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 
+pub use firewall::{
+    FIREWALL_MAPS, FirewallController, FirewallPlan, FirewallStatus, ProtocolDrop, always_open,
+    firewall_warnings, plan as firewall_plan, session_survives, tcp_listening,
+};
 pub(crate) use manager::monitors_pass_by_address;
 pub use manager::{SyncReport, XdpManager};
 pub use maps::{
     ATTACH_GENERIC, BAN_FLAG_AUTO, BAN_FLAG_L7, BAN_FLAG_PREFIX, BAN_FLAG_STORED, CIDR_ACTION_DROP,
     CIDR_ACTION_PASS, CIDR_ACTION_TRUST, CIDR_SET_LOCAL, CIDR_SET_MANAGED, CidrRule, CidrWriter,
     DROP_SLOTS, GUARD_MAP, PASSED_SLOTS, PRESET_ANTI_AMP, PRESET_ASN, PRESET_BYTE_RATE,
-    PRESET_DITCHDDOS, PRESET_FRAGMENT, PRESET_GEOBLOCK, PRESET_ICMP, PRESET_L4_ANOMALY,
-    PRESET_MALICIOUS, PRESET_MANUAL, PRESET_MANUAL_BLOCK, PRESET_NONE, PRESET_QUIC_ANOMALY,
-    PRESET_RATELIMIT, PRESET_SLOTS, PRESET_SYNFLOOD, PRESET_SYNPROXY, PRESET_TLS_ANOMALY,
-    PROXY_MAPS, QuicCell, STAT_MALFORMED, STAT_NON_IP, STAT_PASSED, STAT_WHITELISTED, SynProxyCell,
-    XdpError, XdpMaps,
+    PRESET_DITCHDDOS, PRESET_FIREWALL, PRESET_FRAGMENT, PRESET_GEOBLOCK, PRESET_ICMP,
+    PRESET_L4_ANOMALY, PRESET_MALICIOUS, PRESET_MANUAL, PRESET_MANUAL_BLOCK, PRESET_NONE,
+    PRESET_PROTOCOL, PRESET_QUIC_ANOMALY, PRESET_RATELIMIT, PRESET_SLOTS, PRESET_SYNFLOOD,
+    PRESET_SYNPROXY, PRESET_TLS_ANOMALY, PROXY_MAPS, QuicCell, STAT_MALFORMED, STAT_NON_IP,
+    STAT_PASSED, STAT_WHITELISTED, SynProxyCell, XdpError, XdpMaps,
 };
 use maps::{LIMIT_MAX_BURST, LIMIT_MAX_PPS, LIMIT_MAX_RATE_BYTES};
 pub use offload::{spawn_offload, xdp_only_sets};
@@ -300,6 +307,8 @@ pub struct XdpStatus {
     /// Maps of the SYN proxy and QUIC validation that an older `ditchddos-l3` object lacks.
     #[serde(default)]
     pub missing_maps: Vec<String>,
+    #[serde(default)]
+    pub firewall: Option<FirewallStatus>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -590,6 +599,12 @@ impl BanBackend {
 
 impl BanSink for BanBackend {
     fn ban(&self, request: BanRequest) {
+        crate::export::ban(
+            request.ip,
+            request.preset.as_str(),
+            request.duration.as_secs(),
+            None,
+        );
         match self {
             Self::Memory(table) => table.ban(request),
             Self::Xdp(maps) => maps.ban(request),
@@ -597,6 +612,12 @@ impl BanSink for BanBackend {
     }
 
     fn ban_for_rule(&self, request: BanRequest, rule: &str) {
+        crate::export::ban(
+            request.ip,
+            request.preset.as_str(),
+            request.duration.as_secs(),
+            Some(rule),
+        );
         match self {
             Self::Memory(table) => table.ban_for_rule(request, rule),
             Self::Xdp(maps) => maps.ban_for_rule(request, rule),
@@ -633,7 +654,11 @@ impl XdpControl for BanBackend {
     }
 
     fn unban(&self, ip: IpAddr) -> bool {
-        self.control().unban(ip)
+        let removed = self.control().unban(ip);
+        if removed {
+            crate::export::unban(ip);
+        }
+        removed
     }
 
     fn flush_preset(&self, preset: BanPreset) -> u64 {

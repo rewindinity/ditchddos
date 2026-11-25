@@ -1,6 +1,7 @@
 mod client;
 pub(crate) mod files;
 mod manager;
+pub mod scopes;
 mod tls;
 mod wire;
 mod worker;
@@ -10,7 +11,7 @@ use std::path::PathBuf;
 use thiserror::Error;
 
 pub use files::{FileKind, SyncedFileError, SyncedFiles};
-pub use manager::{ClusterManager, ClusterService, NodeReply, NodeStatus};
+pub use manager::{ClusterManager, ClusterService, NodeReply, NodeStatus, ScopeStatus};
 pub(crate) use wire::sha256_hex;
 pub use wire::{
     ConfigReply, FileDigest, FlushReply, NodeState, UnbanReply, XdpDrops, XdpNodeStatus,
@@ -106,7 +107,7 @@ pub(crate) fn check_cluster_config(
     {
         return Err(ClusterError::InvalidAllowedNetwork(entry.clone()));
     }
-    if mode == OperatingMode::WafOnly {
+    if mode == OperatingMode::WafOnly || (mode.runs_waf() && cluster.accept.is_some()) {
         let requested: SocketAddr =
             cluster
                 .api_bind

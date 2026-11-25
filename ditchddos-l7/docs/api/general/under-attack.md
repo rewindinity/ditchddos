@@ -125,3 +125,30 @@ A domain switch overrides the global one for that domain.
 
 Every field of `settings` is optional and falls back to its default. Reply: the body of
 `GET /api/under-attack`. Errors: `400` an unknown field; `422` a value out of range.
+
+## Attack signatures
+
+| Route | Permission |
+|---|---|
+| `GET /api/signatures` | `under_attack: read` |
+| `POST /api/signatures/{domain}/{id}/enforce` | `under_attack: write` |
+| `DELETE /api/signatures/{domain}/{id}` | `under_attack: write` |
+
+While a domain is under attack, each node samples its requests (one in four) and compares them
+with a sample of the domain's normal traffic (one in sixteen requests while calm). A signature is
+the smallest combination of JA4, User-Agent, header order, method and query parameter names that
+matches at least 80 % of the attack and at most 1 % of normal traffic. A domain's
+`waf.auto_signatures.mode` decides what happens: `suggest` (default) lists it here until enforced,
+`enforce` applies it at once, `off` samples nothing. `waf.auto_signatures.action` is `challenge` or
+`drop`. A signature never stops a client with a valid clearance, a domain has at most five, and
+each ends ten minutes after the attack or as soon as more than 5 % of the cleared clients' requests
+match it. Signatures live on the node that found them and are not synced.
+
+```json
+[ { "domain": "shop.example", "attacking": true, "signatures": [
+  { "id": "5c1e09ab", "parts": [["header_order", "host,user-agent,accept"]], "coverage": 0.93,
+    "normal_rate": 0.0, "created": 1763290800, "action": "challenge", "expires": 1763291400,
+    "enforced": false, "hits": 0, "cleared_hits": 0 } ] } ]
+```
+
+A stopped request names its rule as `auto-signature:<id>`.

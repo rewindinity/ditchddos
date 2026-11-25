@@ -67,6 +67,17 @@ impl UnderAttackGate {
                 }),
             }
         }
+        // An API client cannot solve a challenge page: its paths are answered as Under Attack's
+        // own API paths are.
+        if domain.waf.api.mode != crate::config::ApiMode::Off {
+            for prefix in &domain.waf.api.paths {
+                if let Ok(matcher) =
+                    PathMatcher::compile(&crate::config::PathMatchType::Prefix, prefix)
+                {
+                    bypass_paths.push(matcher);
+                }
+            }
+        }
         let (bypass_ips, bypass_sets) = parse_sources(&settings.bypass_sets);
         Self {
             require_fresh: settings.require_fresh,

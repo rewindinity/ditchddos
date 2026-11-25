@@ -48,8 +48,11 @@ static int failures, checks;
 		if (!(condition)) {                                                        \
 			failures++;                                                        \
 			fprintf(stderr, "FAIL %s:%d: %s\n", __func__, __LINE__, #condition); \
+			report_counters();                                                 \
 		}                                                                          \
 	} while (0)
+
+static void report_counters(void);
 
 static int map_fd(struct bpf_object *object, const char *name)
 {
@@ -339,6 +342,21 @@ static void list_port(__u32 port, __u8 listed)
 {
 	if (bpf_map_update_elem(synproxy_ports, &port, &listed, BPF_ANY))
 		abort();
+}
+
+/* Which drop counters moved since the last check, so that a failure says what dropped. */
+static void report_counters(void)
+{
+	static __u64 seen[PRESET_SLOTS];
+
+	for (__u32 slot = 0; slot < PRESET_SLOTS; slot++) {
+		__u64 total = stat_total(slot);
+
+		if (total != seen[slot])
+			fprintf(stderr, "     counter %u: %llu -> %llu\n", slot,
+				(unsigned long long)seen[slot], (unsigned long long)total);
+		seen[slot] = total;
+	}
 }
 
 static void test_a_real_hello_passes(void)
@@ -2704,6 +2722,513 @@ static void test_the_egress_budget_meters_the_kernels_syn_acks(void)
 	reset_synproxy();
 }
 
+static int fw_config_map, fw_ports_map, fw_src_map, fw_flows_map, proto_config_map, proto_stats_map;
+static int bucket_proto;
+static struct xdp_fw_config firewall;
+
+#define SSH_PORT 22
+#define HOST_PORT 40001
+
+static void push_firewall(void)
+{
+	__u32 zero = 0;
+
+	if (bpf_map_update_elem(fw_config_map, &zero, &firewall, BPF_ANY))
+		abort();
+}
+
+static void set_port(__u32 port, __u32 cell)
+{
+	if (bpf_map_update_elem(fw_ports_map, &port, &cell, BPF_ANY))
+		abort();
+}
+
+static void clear_map(int fd, __u32 key_size)
+{
+	__u8 key[64], next[64];
+	void *previous = NULL;
+
+	while (!bpf_map_get_next_key(fd, previous, next)) {
+		memcpy(key, next, key_size);
+		bpf_map_delete_elem(fd, key);
+		previous = NULL;
+	}
+}
+
+static void reset_firewall(void)
+{
+	memset(&firewall, 0, sizeof(firewall));
+	push_firewall();
+	for (__u32 port = 0; port < PORT_SLOTS; port++) {
+		__u32 cell = 0;
+
+		bpf_map_update_elem(fw_ports_map, &port, &cell, BPF_ANY);
+	}
+	clear_map(fw_src_map, sizeof(struct fw_src_key));
+	clear_map(fw_flows_map, sizeof(struct fw_flow_key));
+	clear_map(bucket_proto, sizeof(struct proto_bucket_key));
+	for (__u32 kind = 0; kind < PROTO_KINDS; kind++) {
+		struct xdp_proto_config off = { 0 };
+
+		bpf_map_update_elem(proto_config_map, &kind, &off, BPF_ANY);
+	}
+}
+
+static void enforce(__u32 mode)
+{
+	firewall.mode = mode;
+	firewall.state = FW_STATE_ENFORCED;
+	push_firewall();
+	set_port(SSH_PORT, FW_PORT_TCP_ALWAYS);
+}
+
+static void put_fw_source(const char *addr, __u32 prefixlen, __u8 kind, __u16 port)
+{
+	struct fw_src_key key = { .prefixlen = FW_SRC_KEY_FIXED_BITS + 96 + prefixlen, .kind = kind,
+				  .port = port };
+	__u32 address = v4(addr);
+	__u8 one = 1;
+
+	key.addr[10] = key.addr[11] = 0xff;
+	memcpy(&key.addr[12], &address, 4);
+	if (bpf_map_update_elem(fw_src_map, &key, &one, BPF_ANY))
+		abort();
+}
+
+static int tcp_ports_v4(__u32 source, __u16 sport, __u16 dport, __u8 flags)
+{
+	__u8 l4[64];
+	__u32 size = l4_tcp(l4, dport, flags, NULL, 0);
+
+	l4[0] = (__u8)(sport >> 8);
+	l4[1] = (__u8)sport;
+	return send_v4(source, 6, l4, size, NO_FRAGMENT);
+}
+
+static void test_the_firewall_filters_nothing_while_pending(void)
+{
+	reset_firewall();
+	firewall.mode = FW_MODE_ALLOW_SELECTED;
+	push_firewall();
+	CHECK(tcp_v4(v4("192.0.2.150"), SERVICE_PORT, TCP_SYN, NULL, 0) == XDP_PASS_RESULT);
+	CHECK(udp_v4(v4("192.0.2.150"), CLIENT_PORT, 5353, "x", 1) == XDP_PASS_RESULT);
+	reset_firewall();
+}
+
+static void test_allow_selected_opens_only_listed_ports(void)
+{
+	__u64 drops = stat_total(PRESET_FIREWALL);
+	__u32 source = v4("192.0.2.151");
+	__u8 gre[8] = { 0 };
+
+	reset_firewall();
+	enforce(FW_MODE_ALLOW_SELECTED);
+	set_port(8080, FW_PORT_TCP);
+	CHECK(tcp_v4(source, SSH_PORT, TCP_SYN, NULL, 0) == XDP_PASS_RESULT);
+	CHECK(tcp_v4(source, 8080, TCP_SYN, NULL, 0) == XDP_PASS_RESULT);
+	CHECK(tcp_v4(source, SERVICE_PORT, TCP_SYN, NULL, 0) == XDP_DROP_RESULT);
+	CHECK(tcp_v4(source, SERVICE_PORT, TCP_RST, NULL, 0) == XDP_DROP_RESULT);
+	CHECK(udp_v4(source, CLIENT_PORT, 8080, "x", 1) == XDP_DROP_RESULT);
+	CHECK(send_v4(source, 47, gre, sizeof(gre), NO_FRAGMENT) == XDP_DROP_RESULT);
+	CHECK(stat_total(PRESET_FIREWALL) == drops + 4);
+
+	CHECK(icmp_v4(source, 8, 0, 0) == XDP_PASS_RESULT);
+	firewall.icmp = FW_ICMP_DENY;
+	push_firewall();
+	CHECK(icmp_v4(source, 8, 0, 0) == XDP_DROP_RESULT);
+	CHECK(icmp_v4(source, 3, 1, 0) == XDP_PASS_RESULT);
+	CHECK(icmp_v6(v6("2001:db8:7::1"), 128, 0) == XDP_DROP_RESULT);
+	reset_firewall();
+}
+
+static void test_deny_selected_closes_only_listed_ports(void)
+{
+	__u32 source = v4("192.0.2.152");
+
+	reset_firewall();
+	enforce(FW_MODE_DENY_SELECTED);
+	set_port(53, FW_PORT_UDP);
+	CHECK(udp_v4(source, CLIENT_PORT, 53, "x", 1) == XDP_DROP_RESULT);
+	CHECK(tcp_v4(source, 53, TCP_SYN, NULL, 0) == XDP_PASS_RESULT);
+	CHECK(tcp_v4(source, SERVICE_PORT, TCP_SYN, NULL, 0) == XDP_PASS_RESULT);
+	/* The SSH port is never closed, whatever the list says. */
+	set_port(SSH_PORT, FW_PORT_TCP | FW_PORT_TCP_ALWAYS);
+	CHECK(tcp_v4(source, SSH_PORT, TCP_SYN, NULL, 0) == XDP_PASS_RESULT);
+	reset_firewall();
+}
+
+static void test_a_scoped_rule_opens_a_port_to_its_sources_only(void)
+{
+	reset_firewall();
+	enforce(FW_MODE_ALLOW_SELECTED);
+	set_port(3306, FW_PORT_TCP_SCOPED);
+	put_fw_source("10.8.0.0", 24, IPPROTO_TCP, 3306);
+	CHECK(tcp_v4(v4("10.8.0.7"), 3306, TCP_SYN, NULL, 0) == XDP_PASS_RESULT);
+	CHECK(tcp_v4(v4("10.9.0.7"), 3306, TCP_SYN, NULL, 0) == XDP_DROP_RESULT);
+	CHECK(udp_v4(v4("10.8.0.7"), CLIENT_PORT, 3306, "x", 1) == XDP_DROP_RESULT);
+
+	/* In deny_selected the same rule closes the port to those sources only. */
+	enforce(FW_MODE_DENY_SELECTED);
+	CHECK(tcp_v4(v4("10.8.0.7"), 3306, TCP_SYN, NULL, 0) == XDP_DROP_RESULT);
+	CHECK(tcp_v4(v4("10.9.0.7"), 3306, TCP_SYN, NULL, 0) == XDP_PASS_RESULT);
+	reset_firewall();
+}
+
+static void test_admin_and_trusted_sources_pass_every_rule(void)
+{
+	__u8 gre[8] = { 0 };
+
+	reset_firewall();
+	enforce(FW_MODE_ALLOW_SELECTED);
+	put_fw_source("192.0.2.208", 28, FW_SRC_ADMIN, 0);
+	CHECK(tcp_v4(v4("192.0.2.209"), SERVICE_PORT, TCP_SYN, NULL, 0) == XDP_PASS_RESULT);
+	CHECK(send_v4(v4("192.0.2.209"), 47, gre, sizeof(gre), NO_FRAGMENT) == XDP_PASS_RESULT);
+	CHECK(tcp_v4(v4("192.0.2.230"), SERVICE_PORT, TCP_SYN, NULL, 0) == XDP_DROP_RESULT);
+
+	put_cidr4("198.18.0.0", 16, CIDR_ACTION_TRUST, 0);
+	CHECK(tcp_v4(v4("198.18.4.4"), SERVICE_PORT, TCP_SYN, NULL, 0) == XDP_PASS_RESULT);
+	del_cidr4("198.18.0.0", 16);
+	CHECK(tcp_v4(v4("198.18.4.4"), SERVICE_PORT, TCP_SYN, NULL, 0) == XDP_DROP_RESULT);
+	reset_firewall();
+}
+
+static void build_outbound(struct frame *f, __u32 remote, __u8 proto, __u16 local, __u16 port)
+{
+	struct iphdr ip = { .version = 4, .ihl = 5, .ttl = 64, .protocol = proto };
+	__u8 l4[64];
+	__u32 size;
+
+	if (proto == IPPROTO_TCP) {
+		size = l4_tcp(l4, port, TCP_SYN, NULL, 0);
+		l4[0] = (__u8)(local >> 8);
+		l4[1] = (__u8)local;
+	} else {
+		size = l4_udp(l4, local, port, "q", 1);
+	}
+	frame_ether(f, ETH_P_IP);
+	ip.tot_len = htons((__u16)(sizeof(ip) + size));
+	ip.saddr = v4("198.51.100.1");
+	ip.daddr = remote;
+	frame_put(f, &ip, sizeof(ip));
+	frame_put(f, l4, size);
+}
+
+static void test_replies_pass_only_for_flows_the_host_opened(void)
+{
+	struct frame f;
+	__u32 mirror = v4("192.0.2.240"), resolver = v4("192.0.2.253");
+
+	reset_firewall();
+	firewall.flows_ready = 1;
+	enforce(FW_MODE_ALLOW_SELECTED);
+	set_port(443, FW_PORT_TCP_ALWAYS | FW_PORT_UDP_ALWAYS);
+	CHECK(tcp_ports_v4(mirror, 443, HOST_PORT, TCP_SYN | TCP_ACK) == XDP_DROP_RESULT);
+
+	build_outbound(&f, mirror, IPPROTO_TCP, HOST_PORT, 443);
+	CHECK(run_tc(tc_egress, &f) == TC_OK_RESULT);
+	CHECK(tcp_ports_v4(mirror, 443, HOST_PORT, TCP_SYN | TCP_ACK) == XDP_PASS_RESULT);
+	CHECK(tcp_ports_v4(mirror, 443, HOST_PORT, TCP_ACK) == XDP_PASS_RESULT);
+	CHECK(tcp_ports_v4(mirror, 443, HOST_PORT, TCP_SYN) == XDP_DROP_RESULT);
+	CHECK(tcp_ports_v4(v4("192.0.2.241"), 443, HOST_PORT, TCP_ACK) == XDP_DROP_RESULT);
+	CHECK(tcp_ports_v4(mirror, 80, HOST_PORT, TCP_ACK) == XDP_DROP_RESULT);
+
+	build_outbound(&f, resolver, IPPROTO_UDP, 41000, 53);
+	CHECK(run_tc(tc_egress, &f) == TC_OK_RESULT);
+	CHECK(udp_v4(resolver, 53, 41000, "a", 1) == XDP_PASS_RESULT);
+	CHECK(udp_v4(resolver, 53, 41001, "a", 1) == XDP_DROP_RESULT);
+
+	/* Responses from an open port record nothing, so they open no way in. */
+	build_outbound(&f, v4("192.0.2.242"), IPPROTO_TCP, 443, CLIENT_PORT);
+	CHECK(run_tc(tc_egress, &f) == TC_OK_RESULT);
+	CHECK(tcp_ports_v4(v4("192.0.2.242"), CLIENT_PORT, 443, TCP_ACK) == XDP_PASS_RESULT);
+	{
+		struct fw_flow_key key = { .remote_port = CLIENT_PORT, .local_port = 443,
+					   .proto = IPPROTO_TCP };
+		__u32 remote = v4("192.0.2.242");
+		__u64 seen;
+
+		key.remote[10] = key.remote[11] = 0xff;
+		memcpy(&key.remote[12], &remote, 4);
+		CHECK(bpf_map_lookup_elem(fw_flows_map, &key, &seen) != 0);
+	}
+	reset_firewall();
+}
+
+static void test_without_flows_replies_pass_into_the_ephemeral_range(void)
+{
+	__u32 remote = v4("192.0.2.244");
+
+	reset_firewall();
+	firewall.ephemeral_low = 32768;
+	firewall.ephemeral_high = 60999;
+	enforce(FW_MODE_ALLOW_SELECTED);
+	CHECK(tcp_ports_v4(remote, 443, HOST_PORT, TCP_ACK) == XDP_PASS_RESULT);
+	CHECK(tcp_ports_v4(remote, 443, HOST_PORT, TCP_SYN) == XDP_DROP_RESULT);
+	CHECK(tcp_ports_v4(remote, 443, 5000, TCP_ACK) == XDP_DROP_RESULT);
+	CHECK(udp_v4(remote, 53, 41000, "a", 1) == XDP_PASS_RESULT);
+	CHECK(udp_v4(remote, 123, 41000, "a", 1) == XDP_PASS_RESULT);
+	CHECK(udp_v4(remote, 1900, 41000, "a", 1) == XDP_DROP_RESULT);
+	reset_firewall();
+}
+
+static __u64 proto_total(__u32 kind, __u32 reason)
+{
+	__u32 slot = PROTO_STAT(kind, reason);
+	int cpus = libbpf_num_possible_cpus();
+	__u64 values[cpus > 0 ? cpus : 1], total = 0;
+
+	if (bpf_map_lookup_elem(proto_stats_map, &slot, values))
+		abort();
+	for (int i = 0; i < cpus; i++)
+		total += values[i];
+	return total;
+}
+
+static void declare(__u32 port, __u32 kind, int udp, const struct xdp_proto_config *config)
+{
+	__u32 cell = udp ? (FW_PORT_UDP_ALWAYS | (kind << FW_PORT_UDP_KIND_SHIFT)) :
+			   (FW_PORT_TCP_ALWAYS | (kind << FW_PORT_TCP_KIND_SHIFT));
+
+	if (bpf_map_update_elem(proto_config_map, &kind, config, BPF_ANY))
+		abort();
+	set_port(port, cell);
+	firewall.protocols = 1;
+	push_firewall();
+}
+
+static void wireguard_message(__u8 *out, __u8 type, __u32 size)
+{
+	memset(out, 0, size);
+	out[0] = type;
+}
+
+static void test_wireguard_takes_only_its_own_messages(void)
+{
+	struct xdp_proto_config config = { .rate_milli = 2 * 1000, .burst = 2 };
+	__u8 message[256];
+	__u32 peer = v4("192.0.2.160");
+
+	reset_firewall();
+	declare(51820, PROTO_WIREGUARD, 1, &config);
+	wireguard_message(message, 2, 92);
+	CHECK(udp_v4(peer, CLIENT_PORT, 51820, message, 92) == XDP_PASS_RESULT);
+	CHECK(udp_v4(peer, CLIENT_PORT, 51820, message, 93) == XDP_DROP_RESULT);
+	wireguard_message(message, 4, 48);
+	CHECK(udp_v4(peer, CLIENT_PORT, 51820, message, 48) == XDP_PASS_RESULT);
+	CHECK(udp_v4(peer, CLIENT_PORT, 51820, message, 40) == XDP_DROP_RESULT);
+	message[1] = 1;
+	CHECK(udp_v4(peer, CLIENT_PORT, 51820, message, 48) == XDP_DROP_RESULT);
+	wireguard_message(message, 9, 64);
+	CHECK(udp_v4(peer, CLIENT_PORT, 51820, message, 64) == XDP_DROP_RESULT);
+	CHECK(proto_total(PROTO_WIREGUARD, PROTO_REASON_SHAPE) >= 4);
+
+	wireguard_message(message, 1, 148);
+	CHECK(udp_v4(peer, CLIENT_PORT, 51820, message, 148) == XDP_PASS_RESULT);
+	CHECK(udp_v4(peer, CLIENT_PORT, 51820, message, 148) == XDP_PASS_RESULT);
+	CHECK(udp_v4(peer, CLIENT_PORT, 51820, message, 148) == XDP_DROP_RESULT);
+	CHECK(proto_total(PROTO_WIREGUARD, PROTO_REASON_RATE) >= 1);
+	/* Transport data is no initiation and is never metered here. */
+	wireguard_message(message, 4, 48);
+	for (int i = 0; i < 5; i++)
+		CHECK(udp_v4(peer, CLIENT_PORT, 51820, message, 48) == XDP_PASS_RESULT);
+	/* A port without a declared service is not judged as WireGuard. */
+	CHECK(udp_v4(peer, CLIENT_PORT, 51821, message, 3) == XDP_PASS_RESULT);
+
+	config.flags = PROTO_FLAG_PEERS;
+	declare(51820, PROTO_WIREGUARD, 1, &config);
+	put_fw_source("198.18.7.0", 24, FW_SRC_WG_PEER, 51820);
+	wireguard_message(message, 1, 148);
+	CHECK(udp_v4(v4("198.18.7.3"), CLIENT_PORT, 51820, message, 148) == XDP_PASS_RESULT);
+	CHECK(udp_v4(v4("198.18.8.3"), CLIENT_PORT, 51820, message, 148) == XDP_DROP_RESULT);
+	reset_firewall();
+}
+
+static __u32 dns_query(__u8 *out, __u8 flags_high, __u16 qdcount, __u16 qtype)
+{
+	static const __u8 name[] = { 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 3, 'c', 'o', 'm', 0 };
+	__u32 size = 12;
+
+	memset(out, 0, 64);
+	out[0] = 0x12;
+	out[2] = flags_high;
+	out[4] = (__u8)(qdcount >> 8);
+	out[5] = (__u8)qdcount;
+	memcpy(out + size, name, sizeof(name));
+	size += sizeof(name);
+	out[size++] = (__u8)(qtype >> 8);
+	out[size++] = (__u8)qtype;
+	out[size++] = 0;
+	out[size++] = 1;
+	return size;
+}
+
+static void test_dns_takes_queries_and_refuses_reflection(void)
+{
+	struct xdp_proto_config config = { .rate_milli = 3 * 1000, .burst = 3,
+					   .flags = PROTO_FLAG_DROP_ANY };
+	__u8 query[64];
+	__u32 client = v4("192.0.2.170"), size;
+
+	reset_firewall();
+	set_preset(PRESET_ANTI_AMP, 1);
+	declare(53, PROTO_DNS, 1, &config);
+	size = dns_query(query, 0x01, 1, 1);
+	CHECK(udp_v4(client, CLIENT_PORT, 53, query, size) == XDP_PASS_RESULT);
+	size = dns_query(query, 0x81, 1, 1);
+	CHECK(udp_v4(client, CLIENT_PORT, 53, query, size) == XDP_DROP_RESULT);
+	CHECK(proto_total(PROTO_DNS, PROTO_REASON_REFLECTION) >= 1);
+	size = dns_query(query, 0x01, 2, 1);
+	CHECK(udp_v4(client, CLIENT_PORT, 53, query, size) == XDP_DROP_RESULT);
+	size = dns_query(query, 0x01 | (2 << 3), 1, 1);
+	CHECK(udp_v4(client, CLIENT_PORT, 53, query, size) == XDP_DROP_RESULT);
+	CHECK(udp_v4(client, CLIENT_PORT, 53, query, 6) == XDP_DROP_RESULT);
+	size = dns_query(query, 0x01, 1, 255);
+	CHECK(udp_v4(client, CLIENT_PORT, 53, query, size) == XDP_DROP_RESULT);
+	size = dns_query(query, 0x01, 1, 28);
+	CHECK(udp_v4(client, CLIENT_PORT, 53, query, size) == XDP_PASS_RESULT);
+	CHECK(udp_v4(client, CLIENT_PORT, 53, query, size) == XDP_PASS_RESULT);
+	CHECK(udp_v4(client, CLIENT_PORT, 53, query, size) == XDP_DROP_RESULT);
+	CHECK(proto_total(PROTO_DNS, PROTO_REASON_RATE) >= 1);
+	/* Queries come from ephemeral ports, which anti-amplification leaves alone, and a reply from
+	 * port 53 into the declared port is refused by both. */
+	size = dns_query(query, 0x81, 1, 28);
+	CHECK(udp_v4(v4("192.0.2.171"), 53, 53, query, size) == XDP_DROP_RESULT);
+	size = dns_query(query, 0x01, 1, 28);
+
+	config.flags = 0;
+	declare(53, PROTO_DNS_RESOLVER, 1, &config);
+	put_fw_source("10.20.0.0", 16, FW_SRC_DNS_CLIENT, 53);
+	CHECK(udp_v4(v4("10.20.1.1"), CLIENT_PORT, 53, query, size) == XDP_PASS_RESULT);
+	CHECK(udp_v4(v4("10.21.1.1"), CLIENT_PORT, 53, query, size) == XDP_DROP_RESULT);
+	CHECK(proto_total(PROTO_DNS_RESOLVER, PROTO_REASON_SOURCE) >= 1);
+	reset_firewall();
+}
+
+static void test_ssh_meters_new_connections_and_bans_a_lasting_excess(void)
+{
+	struct xdp_proto_config config = { .rate_milli = 12 * 1000 / 60, .burst = 2, .ban_after = 3,
+					   .ban_window_secs = 60, .ban_secs = 600 };
+	__u32 attacker = v4("192.0.2.180");
+	struct ban_entry ban;
+	__u32 key = attacker;
+
+	reset_firewall();
+	declare(SSH_PORT, PROTO_SSH, 0, &config);
+	CHECK(tcp_v4(attacker, SSH_PORT, TCP_SYN, NULL, 0) == XDP_PASS_RESULT);
+	CHECK(tcp_v4(attacker, SSH_PORT, TCP_SYN, NULL, 0) == XDP_PASS_RESULT);
+	CHECK(tcp_v4(attacker, SSH_PORT, TCP_SYN, NULL, 0) == XDP_DROP_RESULT);
+	/* Segments of an open session are not new connections. */
+	CHECK(tcp_v4(attacker, SSH_PORT, TCP_ACK, NULL, 0) == XDP_PASS_RESULT);
+	CHECK(bpf_map_lookup_elem(auto4, &key, &ban) != 0);
+	for (int i = 0; i < 4; i++)
+		tcp_v4(attacker, SSH_PORT, TCP_SYN, NULL, 0);
+	CHECK(bpf_map_lookup_elem(auto4, &key, &ban) == 0 && ban.cause == PRESET_PROTOCOL &&
+	      (ban.flags & BAN_FLAG_AUTO));
+	CHECK(tcp_v4(attacker, 443, TCP_ACK, NULL, 0) == XDP_DROP_RESULT);
+	bpf_map_delete_elem(auto4, &key);
+
+	put_cidr4("192.0.2.181", 32, CIDR_ACTION_TRUST, 0);
+	for (int i = 0; i < 6; i++)
+		CHECK(tcp_v4(v4("192.0.2.181"), SSH_PORT, TCP_SYN, NULL, 0) == XDP_PASS_RESULT);
+	del_cidr4("192.0.2.181", 32);
+	reset_firewall();
+}
+
+static int capture_config_map, capture_ring;
+
+struct captured {
+	int count;
+	struct capture_record last;
+};
+
+static int on_record(void *ctx, void *data, size_t size)
+{
+	struct captured *seen = ctx;
+
+	if (size >= sizeof(seen->last))
+		memcpy(&seen->last, data, sizeof(seen->last));
+	seen->count++;
+	return 0;
+}
+
+static void set_capture(__u32 which, __u32 preset, __u8 proto, __u16 port, __u32 sample, __u64 max_pps)
+{
+	struct xdp_capture_config config = { .enabled = 1, .which = which, .preset = preset,
+					     .proto = proto, .port = port, .sample_one_in = sample,
+					     .max_pps = max_pps };
+	__u32 zero = 0;
+
+	if (bpf_map_update_elem(capture_config_map, &zero, &config, BPF_ANY))
+		abort();
+}
+
+static void stop_capture(void)
+{
+	struct xdp_capture_config off = { 0 };
+	__u32 zero = 0;
+
+	bpf_map_update_elem(capture_config_map, &zero, &off, BPF_ANY);
+}
+
+static void test_a_capture_takes_what_its_filters_name(void)
+{
+	struct captured seen = { 0 };
+	struct ring_buffer *ring = ring_buffer__new(capture_ring, on_record, &seen, NULL);
+	__u32 banned = v4("192.0.2.190"), clean = v4("192.0.2.191");
+	__u64 expires = monotonic_ns() + 60 * 1000000000ULL;
+
+	if (!ring)
+		abort();
+	put_ban4(banned, expires, PRESET_MANUAL);
+
+	stop_capture();
+	packet_v4(banned);
+	ring_buffer__consume(ring);
+	CHECK(seen.count == 0);
+
+	set_capture(CAPTURE_DROPPED, 0, 0, 0, 0, 0);
+	CHECK(packet_v4(banned) == XDP_DROP_RESULT);
+	CHECK(packet_v4(clean) == XDP_PASS_RESULT);
+	ring_buffer__consume(ring);
+	CHECK(seen.count == 1);
+	CHECK(seen.last.dropped == 1 && seen.last.slot == PRESET_MANUAL);
+	CHECK(seen.last.caplen > 34 && seen.last.caplen <= CAPTURE_BYTES && seen.last.len == seen.last.caplen);
+	CHECK(!memcmp(&seen.last.data[26], &banned, 4));
+
+	seen.count = 0;
+	set_capture(CAPTURE_PASSED, 0, IPPROTO_UDP, SERVICE_PORT, 0, 0);
+	packet_v4(clean);
+	packet_v4(banned);
+	CHECK(tcp_v4(clean, SERVICE_PORT, TCP_ACK, NULL, 0) == XDP_PASS_RESULT);
+	ring_buffer__consume(ring);
+	CHECK(seen.count == 1 && seen.last.dropped == 0 && seen.last.slot == STAT_PASSED);
+
+	seen.count = 0;
+	set_capture(CAPTURE_DROPPED | CAPTURE_PASSED, PRESET_GEOBLOCK, 0, 0, 0, 0);
+	packet_v4(banned);
+	packet_v4(clean);
+	ring_buffer__consume(ring);
+	CHECK(seen.count == 0);
+
+	seen.count = 0;
+	set_capture(CAPTURE_DROPPED, 0, 0, 0, 3, 0);
+	for (int i = 0; i < 9; i++)
+		packet_v4(banned);
+	ring_buffer__consume(ring);
+	CHECK(seen.count == 3);
+
+	seen.count = 0;
+	set_capture(CAPTURE_DROPPED, 0, 0, 0, 0, 2);
+	for (int i = 0; i < 20; i++)
+		packet_v4(banned);
+	ring_buffer__consume(ring);
+	CHECK(seen.count >= 1 && seen.count <= 3);
+
+	stop_capture();
+	bpf_map_delete_elem(ban4, &banned);
+	ring_buffer__free(ring);
+}
+
 /* The vector both implementations are held to: see quic_cid_matches_the_datapath in quic.rs. */
 static const __u8 quic_vector_cid[QUIC_CID_LEN] = { 0x81, 0x22, 0x33, 0x44, 0x76, 0xa9, 0xe9, 0x1f };
 
@@ -3016,6 +3541,15 @@ int main(int argc, char **argv)
 	bucket_quic_cid = map_fd(object, "xdp_bucket_quic_cid");
 	guard_map = map_fd(object, "xdp_source_guard");
 	strikes = map_fd(object, "xdp_strikes");
+	fw_config_map = map_fd(object, "xdp_fw_config");
+	fw_ports_map = map_fd(object, "xdp_fw_ports");
+	fw_src_map = map_fd(object, "xdp_fw_src_rules");
+	fw_flows_map = map_fd(object, "xdp_fw_flows");
+	proto_config_map = map_fd(object, "xdp_proto_config");
+	proto_stats_map = map_fd(object, "xdp_proto_stats");
+	bucket_proto = map_fd(object, "xdp_bucket_proto");
+	capture_config_map = map_fd(object, "xdp_capture_config");
+	capture_ring = map_fd(object, "xdp_capture");
 	hint_words = mmap(NULL, CIDR_V4_HINT_WORDS * sizeof(__u64), PROT_READ | PROT_WRITE, MAP_SHARED,
 			  map_fd(object, "xdp_cidr_v4_hint"), 0);
 	if (hint_words == MAP_FAILED) {
@@ -3106,6 +3640,17 @@ int main(int argc, char **argv)
 	else
 		puts("skip test_only_valid_cookies_complete_a_handshake (needs 6.9)");
 	test_the_egress_budget_meters_the_kernels_syn_acks();
+	test_the_firewall_filters_nothing_while_pending();
+	test_allow_selected_opens_only_listed_ports();
+	test_deny_selected_closes_only_listed_ports();
+	test_a_scoped_rule_opens_a_port_to_its_sources_only();
+	test_admin_and_trusted_sources_pass_every_rule();
+	test_replies_pass_only_for_flows_the_host_opened();
+	test_without_flows_replies_pass_into_the_ephemeral_range();
+	test_wireguard_takes_only_its_own_messages();
+	test_dns_takes_queries_and_refuses_reflection();
+	test_ssh_meters_new_connections_and_bans_a_lasting_excess();
+	test_a_capture_takes_what_its_filters_name();
 	test_quic_tags_match_the_shared_vector();
 	test_short_headers_need_a_connection_id_we_issued();
 	test_long_headers_are_checked_by_type();

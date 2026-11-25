@@ -570,6 +570,47 @@ function scanSection(waf, touch, global) {
   );
 }
 
+function crsSection(waf, touch) {
+  waf.crs ??= {};
+  const crs = waf.crs;
+  crs.mode ??= "off";
+  crs.paranoia ??= 1;
+  crs.inbound_threshold ??= 5;
+  crs.exclusions ??= [];
+  crs.body_bytes ??= 131072;
+  const set = (key) => (value) => {
+    crs[key] = value;
+    touch();
+  };
+  const exclusions = (crs.exclusions ?? []).map((exclusion) =>
+    exclusion.path ? `${exclusion.rules} ${exclusion.path}` : exclusion.rules);
+  return section(
+    t("OWASP CRS rules"),
+    t("A subset of the OWASP Core Rule Set with anomaly scoring: each matching rule adds to a score, and a request that reaches the threshold is refused."),
+    el(
+      "div.field-grid",
+      field(t("Mode"), select(crs.mode, [
+        ["off", t("Off")],
+        ["log", t("Log only")],
+        ["enforce", t("Enforce")],
+      ], set("mode"))),
+      field(t("Paranoia level"), select(String(crs.paranoia), [
+        ["1", t("1: few false positives")],
+        ["2", t("2: stricter")],
+      ], (value) => set("paranoia")(Number(value)))),
+      field(t("Score threshold"), numberInput(crs.inbound_threshold, set("inbound_threshold"), { min: 1 }), t("A critical rule scores 5, so 5 refuses on the first one.")),
+      field(t("Body bytes inspected"), numberInput(crs.body_bytes, set("body_bytes"), { min: 0 })),
+    ),
+    field(t("Exclusions"), linesInput(exclusions, (lines) => {
+      crs.exclusions = lines.map((line) => {
+        const [rules, path] = line.split(/\s+/, 2);
+        return path ? { rules, path } : { rules };
+      });
+      touch();
+    }, { placeholder: "942100\n941000-941999 /editor/" }), t("One per line: a rule id or a range, then optionally a path prefix it applies under.")),
+  );
+}
+
 function rateGroup(waf, touch, scan) {
   const limit = waf.rate_limit;
   const set = (key) => (value) => {
@@ -642,6 +683,7 @@ export async function render(root, { domain: name }) {
           : null,
         networkAndBots(waf, sets, touch, shared),
         ...inspectionGroup(view, touch),
+        crsSection(waf, touch),
         ...rateGroup(waf, touch, shared.scan_protection),
       ];
     },

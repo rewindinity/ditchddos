@@ -62,14 +62,26 @@ export async function render(root, { domain: name }) {
       ),
     );
 
+    const fallback = field(
+      t("When the browser check is in doubt"),
+      select(challenge.managed_fallback ?? "balloons", TYPES.filter(([value]) => !["js_pow", "managed"].includes(value)), (value) => {
+        turnstile.hidden = value !== "turnstile";
+        set("managed_fallback")(value);
+      }),
+      t("Most visitors pass the managed check without doing anything; the doubtful get this puzzle, and plainly automated clients nothing."),
+    );
+    fallback.hidden = challenge.active_type !== "managed";
+
     clear(body).append(
       section(
         t("Challenge"),
         null,
         field(t("Show visitors"), select(challenge.active_type, TYPES, (value) => {
-          turnstile.hidden = value !== "turnstile";
+          turnstile.hidden = value !== "turnstile" && !(value === "managed" && challenge.managed_fallback === "turnstile");
+          fallback.hidden = value !== "managed";
           set("active_type")(value);
         })),
+        fallback,
         toggle(challenge.pow_first_tier, set("pow_first_tier"), t("Require proof of work before the Captcha")),
         turnstile,
       ),

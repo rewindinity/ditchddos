@@ -130,6 +130,46 @@ and without either the node runs `--all` with XDP.
 | 9443 | TCP      | cluster API on workers; loopback unless `cluster.tls` is set |
 | 9100 | TCP      | Prometheus metrics; loopback unless `metrics.tls` is set     |
 
+### Edges that sync each other
+
+Two `--all` edges, such as a primary and a standby that both send clean traffic to the same homelab
+over WireGuard, can share domains, WAF settings and certificates while each keeps its own backend
+addresses. The pushing edge lists the other in `cluster.worker_nodes` and names what it sends in
+`cluster.peer_scopes`; the receiving edge sets `cluster.accept` (which starts its cluster API, with
+the same mutual TLS a worker uses) and may keep any path with `cluster.local_paths`:
+
+```json
+"cluster": { "worker_nodes": ["https://de.edge:9443"],
+             "peer_scopes": { "https://de.edge:9443": ["domains", "waf", "certificates", "alerts"] } }
+```
+
+```json
+"cluster": { "api_bind": "0.0.0.0:9443", "tls": { "…": "…" },
+             "accept": ["domains", "waf", "under_attack", "certificates", "sets_custom", "alerts"],
+             "local_paths": ["domains.*.mode.backends", "domains[\"homelab.example\"].limits"] }
+```
+
+| Scope | What it carries |
+| --- | --- |
+| `domains` | the domain list and everything about each domain no other scope claims, error page templates, the cookie secret |
+| `domain_backends` | backends, their TLS and health settings, static roots, uptime monitors |
+| `waf` | each domain's `waf` block, scan protection, User-Agent sets, the JA4 tool list, `ipv6` |
+| `under_attack` | Under Attack settings, never the current switches |
+| `certificates` | custom and ACME certificates and keys (over TLS only), `acme`; the receiver runs no ACME for those domains |
+| `sets_custom`, `sets_feeds`, `sets_geo_asn` | own lists, feed definitions, country and ASN selections and files |
+| `bans`, `alerts`, `xdp`, `telemetry` | manual bans and threat reporting; notification channels and reports; XDP settings; the statistics database |
+
+The node's own settings (`node_id`, listeners, panel, cluster, metrics) are never synced. Domains are
+merged by name: one that exists only on the receiver stays, and one the source deletes is deleted
+on the receiver only if it came from that source (`state/cluster-sync.json` records the origin). A
+scope edited on the receiver since its last push is held, not overwritten; the panel's Settings page
+shows the held push with a diff per scope to take or discard. While a scope is taken from a source,
+the receiver's panel refuses edits to it. When the source is gone, promote the receiver in the panel
+or with `ditchddos cluster promote`: everything becomes editable, ACME runs there again, and pushes
+from the old source wait for review when it comes back. A worker that predates scopes still receives
+the whole configuration, as before. With `cluster.tls` used both ways, the certificate needs both
+the server and the client usage.
+
 ## Setup
 
 A first start without `config.json` runs the setup before anything else binds:
@@ -331,7 +371,7 @@ Each entry of `domains`:
 | `limits`          | Request body (2 MiB), backend timeouts, WebSocket limits, streams per connection. `write_timeout_ms` (30 s) also closes a connection, or resets an HTTP/3 stream, whose client takes nothing of a response for that long, and `max_response_secs` bounds a whole response (unlimited). A request body must keep `body_min_rate_bytes` (512 B/s) on average after `body_grace_secs` (10 s), or it gets a 408 and the connection is closed, since `read_timeout_ms` alone only bounds the gap between two pieces. A client must also take a response at `send_min_rate_bytes` (1 KiB/s) on average, measured over each 30 seconds spent waiting on it after the same grace, or its connection is reset (the HTTP/3 stream reset); waiting on the backend does not count.                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | `optimization`    | Gzip (on, from 1 KiB), `brotli_enabled` and `zstd_enabled` for cached text (on; `gzip_enabled: false` turns all compression off), and the cache: ordered `cache.rules`, or the legacy extension list (on, 1 h), below.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | `waf`             | IP lists, malicious, ASN and GeoIP set rules, anti-bot and JA4 actions with `custom_user_agents` and `unverified_crawler_action`, path filter with `lfi`, `sqli` and `xss`, rate limits (100 requests in 10 s, then a challenge; 300, then a one-hour ban), per-path rate limits, `under_attack` overrides, and `paused`, which forwards everything without rules, challenges or Under Attack mode (bans still apply).                                                                                                                                                                                                                                                                                                                                     |
-| `challenge`       | `active_type` (`js_pow`, `total_basic`, `math`, `color`, `balloons`, `turnstile`), tiers, clearance lifetime (30 min), proof-of-work difficulty (each solved puzzle buys one clearance), and `page_language`, which overrides the global one for this domain's challenge and error pages.                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `challenge`       | `active_type` (`js_pow`, `managed`, `total_basic`, `math`, `color`, `balloons`, `turnstile`; `managed` scores browser signals and serves `managed_fallback` only when in doubt), tiers, clearance lifetime (30 min), proof-of-work difficulty (each solved puzzle buys one clearance), and `page_language`, which overrides the global one for this domain's challenge and error pages.                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `uptime_monitor`  | Lets uptime monitors through without challenges, verified by IP (default), user agent or both. A user agent alone lets anyone who copies it read the health answer without WAF rules or rate limits.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | `error_pages`     | `empty_body`, `default_template` or `custom_html` with templates in `templates/errors/`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | `cors`, `headers` | CORS answered at the edge, and request and response header rules with a security preset.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
@@ -656,6 +696,88 @@ second for `auto_after_secs`) and off again (`auto_off_after_secs`), the SYN-ACK
 (`synack_max_pps`, `synack_burst`) and how long a source that completed a handshake skips cookies
 (`validated_ttl_secs`). `xdp.quic` sets `enabled` and the per-source rates of Initial packets and of
 unknown versions. The L3 README explains both.
+
+### Attack signatures
+
+A botnet that keeps every address under the limits still tends to share a TLS stack, a header
+order or a query shape. While a domain is under attack, the node looks for the smallest combination
+of JA4, User-Agent, header order, method and query parameter names that covers 80 % of the attack
+and at most 1 % of normal traffic, and offers it in the panel's Under Attack view
+(`waf.auto_signatures.mode` `suggest`, the default) or applies it at once (`enforce`), as a
+challenge or a block (`waf.auto_signatures.action`). Clients with a clearance are never stopped by
+one; see `docs/api/general/under-attack.md`.
+
+### API protection
+
+`waf.api` on a domain names its API paths, which Under Attack mode never challenges, and can hold
+a contract imported from an OpenAPI 3 JSON document (unknown endpoints 404, wrong methods 405,
+bodies that break the schema 400), API keys or JWT authentication (HS256, or RS256 and ES256 from a
+JWKS URL) and a limit per key or token subject. `mode` `log`, the default, only records what
+`enforce` would refuse. See `docs/api/domain/api-protection.md`.
+
+### OWASP CRS subset
+
+`waf.crs` on a domain runs rules in OWASP CRS format with anomaly scoring at paranoia level 1 or
+2, per-domain thresholds and exclusions by rule id or range and path, in `log` or `enforce` mode.
+A rule set covering the main CRS attack families is bundled; `crs_feed.url` fetches newer rules.
+Rules are compiled into regex and phrase sets per transformation chain (`cargo bench --bench
+crs_rules`: about 10 µs for a typical request at PL1). See `docs/api/domain/WAF.md`.
+
+### Checking protection
+
+The panel's "Check protection" view (token permission `simulation`, never part of full access)
+runs the L3 self-test, which sends crafted floods, amplification, fragments and firewall and
+protocol cases through the live XDP program with `BPF_PROG_TEST_RUN`, and short L7 attacks
+(slowloris, slow body, HTTP/2 rapid reset, a scripted bot) against this node over loopback, or from
+a worker against another node over the network. Each part is capped at 30 seconds, 500 requests a
+second and 200 connections, and a watchdog stops the run when the node stops answering. See
+`docs/api/general/simulation.md`.
+
+### Host firewall and services
+
+`xdp.firewall` sets the XDP port firewall: `mode` (`no_block`, `allow_selected`, `deny_selected`),
+`ssh_port`, `rules` (`proto` `tcp`, `udp` or `tcp_udp`, `ports` as `22` or `"1000-2000"`, optional
+`sources` and `comment`), `admin_networks`, `icmp` (`allow`, `limit`, `deny`), `confirm_secs` (120)
+and `flow_ttl_secs` (300). Nothing is filtered until `ssh_port` is set, and `check-config` warns
+when nothing listens on it. This node's listeners, HTTP/3, the SSH port and declared services stay
+open in every mode; the trusted networks, `panel.allowed_networks` and `admin_networks` pass every
+rule. A stricter change from the panel is undone after `confirm_secs` unless it is confirmed.
+
+`xdp.protocols` declares services filtered by protocol: `wireguard` (`port`, `peers`), `dns`
+(`port`, `role` `authoritative` or `resolver`, `clients`), `ftp` (`control_port`, `passive_ports`)
+and `ssh` (`port`, `new_per_min`, `burst`, `ban_after`, `ban_window_secs`, `ban_secs`), with shared
+rates `wireguard_handshake_pps`, `dns_query_pps` and `dns_drop_any`. With either section set, L7
+owns the firewall maps; without both, `ditchddos-xdp firewall` keeps them. The L3 README explains
+the datapath, the lock-out guard and how replies to the host's own connections pass.
+
+### Event export
+
+`event_export.sinks` sends events beyond the panel: requests (every one, or only those the WAF
+stopped, optionally one in `sample_one_in`), bans and unbans, incidents, Under Attack switches, and
+configuration changes and other panel activity. Each sink names its `events`, `domains`,
+`min_severity` (`debug` … `error`) and a `queue`; emitting never waits on a sink, and what does not
+fit is dropped and counted in `ditchddos_export_events_total{outcome="dropped"}`.
+
+| `target.type` | Sends |
+| --- | --- |
+| `syslog` | RFC 5424 to `address` over `udp` (one event per datagram), `tcp` or `tls` (octet counted), `facility` 16 by default |
+| `file` | JSON lines to `path` (relative to the base directory), renamed to `.1` … `.keep` past `max_bytes` |
+| `stdout` | JSON lines, for the journal |
+| `loki` | Loki's push API with `labels`, an optional `tenant` and Basic auth |
+| `otlp` | OpenTelemetry logs over OTLP/HTTP (JSON) with optional `headers` |
+
+```json
+"event_export": { "sinks": [
+  { "name": "siem", "target": { "type": "syslog", "address": "10.0.0.5:6514", "transport": "tls" },
+    "events": ["ban", "incident", "under_attack", "activity"] },
+  { "name": "loki", "target": { "type": "loki", "url": "https://loki.example", "labels": { "env": "prod" } },
+    "requests": "stopped", "sample_one_in": 10 }
+] }
+```
+
+Request paths are exported without their query. Like the notification channels, sinks are node
+settings that a cluster push never carries, except to an edge that takes the `alerts` scope. Grafana
+dashboards for both the metrics and the Loki events are in `docs/grafana/`.
 
 ### The base directory
 

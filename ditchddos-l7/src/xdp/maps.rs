@@ -43,6 +43,8 @@ pub const PRESET_BYTE_RATE: u8 = 19;
 pub const PRESET_MANUAL_BLOCK: u8 = 20;
 pub const PRESET_ASN: u8 = 21;
 pub const PRESET_SYNPROXY: u8 = 22;
+pub const PRESET_FIREWALL: u8 = 23;
+pub const PRESET_PROTOCOL: u8 = 24;
 pub const PRESET_SLOTS: u32 = 32;
 
 pub const BAN_FLAG_STORED: u8 = 0x1;
@@ -67,7 +69,7 @@ pub const PASSED_SLOTS: [(u32, &str); 3] = [
     (STAT_WHITELISTED, "whitelisted"),
     (STAT_NON_IP, "non_ip"),
 ];
-pub const DROP_SLOTS: [(u8, &str); 17] = [
+pub const DROP_SLOTS: [(u8, &str); 19] = [
     (STAT_MALFORMED as u8, "malformed"),
     (PRESET_DITCHDDOS, "ditchddos"),
     (PRESET_RATELIMIT, "ratelimit"),
@@ -85,6 +87,8 @@ pub const DROP_SLOTS: [(u8, &str); 17] = [
     (PRESET_MANUAL_BLOCK, "manual_block"),
     (PRESET_ASN, "asn"),
     (PRESET_SYNPROXY, "synproxy"),
+    (PRESET_FIREWALL, "firewall"),
+    (PRESET_PROTOCOL, "protocol"),
 ];
 
 const BAN_ENTRY_SIZE: usize = 24;
@@ -1211,16 +1215,16 @@ fn network_from_key(key: &[u8]) -> Option<IpNetwork> {
     IpNetwork::new(address, u8::try_from(prefix).ok()?).ok()
 }
 
-struct Expected {
-    name: &'static str,
-    map_type: u32,
-    key_size: usize,
-    value_size: usize,
-    min_entries: u32,
+pub(super) struct Expected {
+    pub(super) name: &'static str,
+    pub(super) map_type: u32,
+    pub(super) key_size: usize,
+    pub(super) value_size: usize,
+    pub(super) min_entries: u32,
 }
 
 /// `None` for a map that pins from an older `ditchddos-l3` lack.
-fn open_if_pinned(pin_dir: &Path, expected: &Expected) -> Result<Option<Map>, XdpError> {
+pub(super) fn open_if_pinned(pin_dir: &Path, expected: &Expected) -> Result<Option<Map>, XdpError> {
     if pin_dir.join(expected.name).exists() {
         open_checked(pin_dir, expected).map(Some)
     } else {
@@ -1228,7 +1232,7 @@ fn open_if_pinned(pin_dir: &Path, expected: &Expected) -> Result<Option<Map>, Xd
     }
 }
 
-fn open_checked(pin_dir: &Path, expected: &Expected) -> Result<Map, XdpError> {
+pub(super) fn open_checked(pin_dir: &Path, expected: &Expected) -> Result<Map, XdpError> {
     let path = pin_dir.join(expected.name);
     let map = Map::open(&path).map_err(|source| XdpError::Open {
         path: path.clone(),
@@ -1275,6 +1279,10 @@ pub struct XdpMaps {
     guard: Option<Map>,
     /// `None` when the loaded `ditchddos-l3` predates the SYN proxy and QUIC validation.
     proxy: Option<ProxyMaps>,
+    /// `None` when the loaded `ditchddos-l3` predates the firewall and the protocol filters.
+    firewall: Option<super::firewall::FirewallMaps>,
+    /// `None` when the loaded `ditchddos-l3` predates packet captures.
+    capture: Option<super::capture::CaptureMaps>,
     cidr_hint: Option<CidrHint>,
     /// When L7 last wrote a QUIC key, in Unix seconds.
     quic_key_written_at: AtomicU64,
@@ -1374,6 +1382,8 @@ impl XdpMaps {
                 None
             },
             proxy: ProxyMaps::open(pin_dir)?,
+            firewall: super::firewall::FirewallMaps::open(pin_dir)?,
+            capture: super::capture::CaptureMaps::open(pin_dir)?,
             cidr_hint: CidrHint::open(pin_dir),
             quic_key_written_at: AtomicU64::new(0),
             opened_at: Instant::now(),
@@ -1548,6 +1558,15 @@ impl XdpMaps {
             .filter(|name| !self.pin_dir.join(name).exists())
             .map(|name| (*name).to_string())
             .collect()
+    }
+
+    #[must_use]
+    pub const fn firewall_maps(&self) -> Option<&super::firewall::FirewallMaps> {
+        self.firewall.as_ref()
+    }
+
+    pub(super) const fn capture_maps(&self) -> Option<&super::capture::CaptureMaps> {
+        self.capture.as_ref()
     }
 
     #[must_use]
@@ -2643,6 +2662,7 @@ impl XdpControl for XdpMaps {
             Ok(guard) => status.guard = guard,
             Err(err) => status.error = Some(err.to_string()),
         }
+        status.firewall = self.firewall_status();
         status.missing_maps = self.missing_proxy_maps();
         if self.guard.is_none() {
             status.missing_maps.push(GUARD_MAP.to_string());

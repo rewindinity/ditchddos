@@ -246,11 +246,14 @@ const AREAS = [
   ["settings", () => t("Settings"), () => t("Node settings, telemetry, JA4, scan protection, pages and templates.")],
   ["system", () => t("Panel access and cluster"), () => t("Panel host, TLS and allow list, cluster settings and key rotation. Write only.")],
   ["backup", () => t("Backup"), () => t("Exports and restore points. Write restores whole configurations and exports secrets, so it equals full access.")],
+  ["captures", () => t("Packet captures"), () => t("Starting, downloading and deleting captures, which hold the first bytes of every captured packet.")],
+  ["simulation", () => t("Attack simulation"), () => t("Running the protection checks against this node or a peer. Never part of full access.")],
 ];
+const OPT_IN = new Set(["simulation"]);
 const WRITE_ONLY = new Set(["system"]);
 
 function everything(access) {
-  return Object.fromEntries(AREAS.map(([area]) => [area, WRITE_ONLY.has(area) && access === "read" ? "" : access]));
+  return Object.fromEntries(AREAS.filter(([area]) => !OPT_IN.has(area)).map(([area]) => [area, WRITE_ONLY.has(area) && access === "read" ? "" : access]));
 }
 
 function permissionMatrix(draft) {

@@ -477,12 +477,105 @@ struct {
 	__uint(pinning, LIBBPF_PIN_BY_NAME);
 } xdp_quic_keys SEC(".maps");
 
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct xdp_fw_config);
+	__uint(pinning, LIBBPF_PIN_BY_NAME);
+} xdp_fw_config SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, PORT_SLOTS);
+	__type(key, __u32);
+	__type(value, __u32);
+	__uint(pinning, LIBBPF_PIN_BY_NAME);
+} xdp_fw_ports SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LPM_TRIE);
+	__uint(max_entries, FW_SRC_MAX_ENTRIES);
+	__type(key, struct fw_src_key);
+	__type(value, __u8);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__uint(pinning, LIBBPF_PIN_BY_NAME);
+} xdp_fw_src_rules SEC(".maps");
+
+/* Written by TC egress for the host's own outbound flows, read by XDP for their replies. */
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, FW_FLOW_MAX_ENTRIES);
+	__type(key, struct fw_flow_key);
+	__type(value, __u64);
+	__uint(pinning, LIBBPF_PIN_BY_NAME);
+} xdp_fw_flows SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, PROTO_KINDS);
+	__type(key, __u32);
+	__type(value, struct xdp_proto_config);
+	__uint(pinning, LIBBPF_PIN_BY_NAME);
+} xdp_proto_config SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, PROTO_STAT_SLOTS);
+	__type(key, __u32);
+	__type(value, __u64);
+	__uint(pinning, LIBBPF_PIN_BY_NAME);
+} xdp_proto_stats SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, BUCKET_MAX_ENTRIES);
+	__type(key, struct proto_bucket_key);
+	__type(value, struct bucket);
+	__uint(map_flags, BPF_F_NO_COMMON_LRU);
+	__uint(pinning, LIBBPF_PIN_BY_NAME);
+} xdp_bucket_proto SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct xdp_capture_config);
+	__uint(pinning, LIBBPF_PIN_BY_NAME);
+} xdp_capture_config SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_RINGBUF);
+	__uint(max_entries, CAPTURE_RING_BYTES);
+	__uint(pinning, LIBBPF_PIN_BY_NAME);
+} xdp_capture SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct synack_budget);
+	__uint(pinning, LIBBPF_PIN_BY_NAME);
+} xdp_capture_budget SEC(".maps");
+
+/* The last counter a verdict went to on this CPU, which the capture labels a packet with. */
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 2);
+	__type(key, __u32);
+	__type(value, __u32);
+	__uint(pinning, LIBBPF_PIN_BY_NAME);
+} xdp_capture_scratch SEC(".maps");
+
 static __always_inline void count(__u32 slot)
 {
 	__u64 *counter = bpf_map_lookup_elem(&xdp_stats, &slot);
+	__u32 zero = 0, *last = bpf_map_lookup_elem(&xdp_capture_scratch, &zero);
 
 	if (counter)
 		(*counter)++;
+	if (last)
+		*last = slot;
 }
 
 static __always_inline void synproxy_count(__u32 slot)
@@ -1960,6 +2053,339 @@ __noinline int synproxy_ack(struct xdp_md *ctx, __u32 l3_offset, __u32 l4_offset
 	return XDP_DROP;
 }
 
+#define FW_META_V4 0x100
+#define FW_META_SYN 0x200
+#define FW_META_KIND_SHIFT 16
+#define DNS_HEADER 12
+#define DNS_MAX_LABELS 64
+#define DNS_TYPE_ANY 255
+#define WG_HEADER 4
+
+static __always_inline void proto_count(__u32 kind, __u32 reason)
+{
+	__u32 slot = PROTO_STAT(kind & (PROTO_KINDS - 1), reason);
+	__u64 *counter = bpf_map_lookup_elem(&xdp_proto_stats, &slot);
+
+	if (counter)
+		(*counter)++;
+}
+
+/* Fills addr with the source as bucket keys hold it; -1 when the header is cut short. */
+static __always_inline int packet_source(__u8 *addr, void *data, void *data_end, __u32 l3_offset,
+					 int is_v4)
+{
+	__u8 *l3 = data + (l3_offset & 63);
+
+	__builtin_memset(addr, 0, 16);
+	if (is_v4) {
+		struct iphdr *ip = (void *)l3;
+
+		if ((void *)(ip + 1) > data_end)
+			return -1;
+		addr[10] = addr[11] = 0xff;
+		__builtin_memcpy(addr + 12, &ip->saddr, 4);
+	} else {
+		struct ipv6hdr *ip = (void *)l3;
+
+		if ((void *)(ip + 1) > data_end)
+			return -1;
+		__builtin_memcpy(addr, &ip->saddr, 16);
+	}
+	return 0;
+}
+
+static __always_inline int fw_source_listed(const __u8 *addr, __u8 kind, __u16 port)
+{
+	struct fw_src_key key = { .prefixlen = FW_SRC_KEY_FIXED_BITS + 128, .kind = kind,
+				  .port = port };
+
+	__builtin_memcpy(key.addr, addr, 16);
+	return bpf_map_lookup_elem(&xdp_fw_src_rules, &key) != NULL;
+}
+
+/* The source broke a protocol's rate ban_after times within the window: banned like escalate does. */
+static __always_inline void proto_strike(const struct xdp_proto_config *config,
+					 struct proto_bucket_key *key, int is_v4, __u32 kind,
+					 __u64 now)
+{
+	struct ban_entry ban = {};
+	__u64 after = config->ban_after, window = config->ban_window_secs ?: 1;
+	__u64 ban_secs = config->ban_secs;
+
+	if (!after || !ban_secs)
+		return;
+	if (after > LIMIT_MAX_PPS)
+		after = LIMIT_MAX_PPS;
+	if (ban_secs > GUARD_MAX_BAN_SECS)
+		ban_secs = GUARD_MAX_BAN_SECS;
+	key->kind = kind | PROTO_STRIKE;
+	if (!over_limit(&xdp_bucket_proto, key, after * MILLI_TOKENS / window ?: 1,
+			after * MILLI_TOKENS, MILLI_TOKENS, now))
+		return;
+	ban.expires_at_ns = now + ban_secs * NSEC_PER_SEC;
+	ban.preset_id = PRESET_DITCHDDOS;
+	ban.flags = BAN_FLAG_AUTO;
+	ban.cause = PRESET_PROTOCOL;
+	if (is_v4)
+		put_auto_ban(&xdp_autoban_v4, &key->addr[12], &ban, now);
+	else
+		put_auto_ban(&xdp_autoban_v6, key->addr, &ban, now);
+	bpf_map_delete_elem(&xdp_bucket_proto, key);
+}
+
+static __always_inline int proto_over_rate(const struct xdp_proto_config *config,
+					   struct proto_bucket_key *key, __u32 kind, __u64 now)
+{
+	__u64 burst = config->burst;
+
+	if (!config->rate_milli)
+		return 0;
+	if (burst > LIMIT_MAX_BURST / MILLI_TOKENS)
+		burst = LIMIT_MAX_BURST / MILLI_TOKENS;
+	key->kind = kind;
+	return over_limit(&xdp_bucket_proto, key, config->rate_milli, burst * MILLI_TOKENS,
+			  MILLI_TOKENS, now);
+}
+
+static __always_inline int wireguard_shape_ok(const __u8 *payload, __u32 length, void *data_end)
+{
+	if (length < WG_HEADER || (void *)(payload + WG_HEADER) > data_end)
+		return 0;
+	if (payload[1] || payload[2] || payload[3])
+		return 0;
+	switch (payload[0]) {
+	case 1:
+		return length == 148;
+	case 2:
+		return length == 92;
+	case 3:
+		return length == 64;
+	case 4:
+		return length >= 32 && !((length - 16) & 15);
+	default:
+		return 0;
+	}
+}
+
+/* 0 for a query of another type, 1 for ANY, -1 for a name that does not parse. */
+static __always_inline int dns_query_any(const __u8 *dns, void *data_end)
+{
+	__u32 offset = DNS_HEADER;
+
+#pragma clang loop unroll(disable)
+	for (int i = 0; i < DNS_MAX_LABELS; i++) {
+		const __u8 *label = dns + (offset & 511);
+		__u8 length;
+
+		if ((void *)(label + 1) > data_end)
+			return -1;
+		length = *label;
+		if (!length)
+			break;
+		if (length & 0xc0)
+			return -1;
+		offset += length + 1;
+		if (offset > DNS_HEADER + 255)
+			return -1;
+	}
+	offset = (offset + 1) & 511;
+	if ((void *)(dns + offset + 2) > data_end)
+		return -1;
+	return dns[offset] == 0 && dns[offset + 1] == DNS_TYPE_ANY;
+}
+
+/*
+ * The filters of services declared on a port. Global, so that they are verified once and cost the
+ * web path nothing but the port lookup that the firewall pays anyway.
+ */
+__noinline int judge_protocol(struct xdp_md *ctx, __u32 l3_offset, __u32 l4_offset, __u32 meta)
+{
+	void *data = (void *)(long)ctx->data;
+	void *data_end = (void *)(long)ctx->data_end;
+	__u8 *l4 = data + (l4_offset & L4_OFFSET_MASK);
+	__u32 kind = (meta >> FW_META_KIND_SHIFT) & (PROTO_KINDS - 1);
+	struct xdp_proto_config *config;
+	struct proto_bucket_key key = {};
+	int is_v4 = !!(meta & FW_META_V4);
+	__u64 now = bpf_ktime_get_coarse_ns();
+	__u16 port;
+
+	config = bpf_map_lookup_elem(&xdp_proto_config, &kind);
+	if (!config || (void *)(l4 + 8) > data_end)
+		return NOT_DROPPED;
+	if (packet_source(key.addr, data, data_end, l3_offset, is_v4))
+		return NOT_DROPPED;
+	port = ((__u16)l4[2] << 8) | l4[3];
+
+	if (kind == PROTO_WIREGUARD) {
+		__u32 length = (((__u32)l4[4] << 8) | l4[5]);
+		__u8 *payload = l4 + 8;
+
+		length = length >= 8 ? length - 8 : 0;
+		if (!wireguard_shape_ok(payload, length, data_end)) {
+			proto_count(kind, PROTO_REASON_SHAPE);
+			return PRESET_PROTOCOL;
+		}
+		if (payload[0] != 1)
+			return NOT_DROPPED;
+		if ((config->flags & PROTO_FLAG_PEERS) &&
+		    !fw_source_listed(key.addr, FW_SRC_WG_PEER, port)) {
+			proto_count(kind, PROTO_REASON_SOURCE);
+			return PRESET_PROTOCOL;
+		}
+		if (proto_over_rate(config, &key, kind, now)) {
+			proto_count(kind, PROTO_REASON_RATE);
+			return PRESET_PROTOCOL;
+		}
+		return NOT_DROPPED;
+	}
+
+	if (kind == PROTO_DNS || kind == PROTO_DNS_RESOLVER) {
+		__u8 *dns = l4 + 8;
+
+		if ((void *)(dns + DNS_HEADER) > data_end) {
+			proto_count(kind, PROTO_REASON_SHAPE);
+			return PRESET_PROTOCOL;
+		}
+		/* A response at a server port answers nobody here: reflection. */
+		if (dns[2] & 0x80) {
+			proto_count(kind, PROTO_REASON_REFLECTION);
+			return PRESET_PROTOCOL;
+		}
+		if (((dns[2] >> 3) & 0xf) || dns[4] || dns[5] != 1 || dns[6] || dns[7]) {
+			proto_count(kind, PROTO_REASON_SHAPE);
+			return PRESET_PROTOCOL;
+		}
+		if (kind == PROTO_DNS_RESOLVER &&
+		    !fw_source_listed(key.addr, FW_SRC_DNS_CLIENT, port)) {
+			proto_count(kind, PROTO_REASON_SOURCE);
+			return PRESET_PROTOCOL;
+		}
+		if ((config->flags & PROTO_FLAG_DROP_ANY) && dns_query_any(dns, data_end)) {
+			proto_count(kind, PROTO_REASON_SHAPE);
+			return PRESET_PROTOCOL;
+		}
+		if (proto_over_rate(config, &key, kind, now)) {
+			proto_count(kind, PROTO_REASON_RATE);
+			return PRESET_PROTOCOL;
+		}
+		return NOT_DROPPED;
+	}
+
+	/* FTP control and SSH: only new connections are metered, and a lasting excess bans. */
+	if (!(meta & FW_META_SYN))
+		return NOT_DROPPED;
+	if (proto_over_rate(config, &key, kind, now)) {
+		proto_count(kind, PROTO_REASON_RATE);
+		proto_strike(config, &key, is_v4, kind, now);
+		return PRESET_PROTOCOL;
+	}
+	return NOT_DROPPED;
+}
+
+static __always_inline int fw_enforced(const struct xdp_fw_config *config)
+{
+	return config->state == FW_STATE_ENFORCED && config->mode != FW_MODE_NO_BLOCK;
+}
+
+/* A reply to a flow this host opened, which TC egress recorded. */
+static __always_inline int fw_reply(const struct xdp_fw_config *config, const __u8 *addr,
+				    __u8 proto, __u16 sport, __u16 dport, __u64 now)
+{
+	struct fw_flow_key key = { .remote_port = sport, .local_port = dport, .proto = proto };
+	__u64 *seen, ttl = config->flow_ttl_secs ?: 300;
+
+	if (!config->flows_ready) {
+		if (dport < config->ephemeral_low || dport > config->ephemeral_high)
+			return 0;
+		return proto == IPPROTO_TCP || sport == 53 || sport == 123;
+	}
+	__builtin_memcpy(key.remote, addr, 16);
+	seen = bpf_map_lookup_elem(&xdp_fw_flows, &key);
+	if (!seen)
+		return 0;
+	return proto == IPPROTO_TCP || now - *seen < ttl * NSEC_PER_SEC;
+}
+
+/*
+ * The host firewall and the protocol filters behind it. Global like judge_quic; trusted sources
+ * and later fragments, which carry no ports, never get here.
+ */
+__noinline int judge_ports(struct xdp_md *ctx, __u32 l3_offset, __u32 l4_offset, __u32 meta)
+{
+	void *data = (void *)(long)ctx->data;
+	void *data_end = (void *)(long)ctx->data_end;
+	__u8 *l4 = data + (l4_offset & L4_OFFSET_MASK);
+	__u8 proto = meta & 0xff, addr[16];
+	struct xdp_fw_config *config;
+	__u32 zero = 0, port, cell = 0, kind, *found;
+	__u16 sport;
+	int is_v4 = !!(meta & FW_META_V4), listed;
+
+	config = bpf_map_lookup_elem(&xdp_fw_config, &zero);
+	if (!config || (!fw_enforced(config) && !config->protocols))
+		return NOT_DROPPED;
+
+	if (proto == IPPROTO_ICMP || proto == IPPROTO_ICMPV6_) {
+		if (!fw_enforced(config) || config->icmp != FW_ICMP_DENY || (void *)(l4 + 1) > data_end)
+			return NOT_DROPPED;
+		if (!(is_v4 ? l4[0] == ICMP_ECHO : l4[0] == ICMPV6_ECHO_REQUEST))
+			return NOT_DROPPED;
+		goto refuse;
+	}
+	if (proto != IPPROTO_TCP && proto != IPPROTO_UDP) {
+		if (!fw_enforced(config) || config->mode != FW_MODE_ALLOW_SELECTED)
+			return NOT_DROPPED;
+		goto refuse;
+	}
+	if ((void *)(l4 + 4) > data_end)
+		return NOT_DROPPED;
+	sport = ((__u16)l4[0] << 8) | l4[1];
+	port = ((__u32)l4[2] << 8) | l4[3];
+	found = bpf_map_lookup_elem(&xdp_fw_ports, &port);
+	if (found)
+		cell = *found;
+
+	kind = (cell >> (proto == IPPROTO_TCP ? FW_PORT_TCP_KIND_SHIFT : FW_PORT_UDP_KIND_SHIFT)) &
+	       0xff;
+	if (kind) {
+		int slot = judge_protocol(ctx, l3_offset, l4_offset,
+					  (meta & 0xffff) | (kind << FW_META_KIND_SHIFT));
+
+		if (slot != NOT_DROPPED)
+			return slot;
+	}
+	if (!fw_enforced(config))
+		return NOT_DROPPED;
+	if (proto == IPPROTO_UDP)
+		cell >>= 1;
+	if (cell & FW_PORT_TCP_ALWAYS)
+		return NOT_DROPPED;
+	if (packet_source(addr, data, data_end, l3_offset, is_v4))
+		return NOT_DROPPED;
+
+	listed = (cell & FW_PORT_TCP) ||
+		 ((cell & FW_PORT_TCP_SCOPED) && fw_source_listed(addr, proto, (__u16)port));
+	if (config->mode == FW_MODE_ALLOW_SELECTED) {
+		if (listed)
+			return NOT_DROPPED;
+		if (!(meta & FW_META_SYN) &&
+		    fw_reply(config, addr, proto, sport, (__u16)port, bpf_ktime_get_coarse_ns()))
+			return NOT_DROPPED;
+	} else if (!listed) {
+		return NOT_DROPPED;
+	}
+	if (fw_source_listed(addr, FW_SRC_ADMIN, 0))
+		return NOT_DROPPED;
+	return PRESET_FIREWALL;
+
+refuse:
+	if (!packet_source(addr, data, data_end, l3_offset, is_v4) &&
+	    fw_source_listed(addr, FW_SRC_ADMIN, 0))
+		return NOT_DROPPED;
+	return PRESET_FIREWALL;
+}
+
 /* Everything stateless runs first, so that a dropped packet costs no bucket insert. */
 static __always_inline int filter_transport(struct xdp_md *ctx, struct parsed *p, void *data_end,
 					    int is_v4, __u64 now)
@@ -1999,6 +2425,9 @@ static __always_inline int filter_transport(struct xdp_md *ctx, struct parsed *p
 		}
 	}
 
+	if (slot == NOT_DROPPED && !p->trusted && p->fragment != FRAGMENT_LATER)
+		slot = judge_ports(ctx, p->l3_offset, p->l4_offset,
+				   p->proto | (is_v4 ? FW_META_V4 : 0) | (p->bare_syn ? FW_META_SYN : 0));
 	if (slot != NOT_DROPPED)
 		goto drop;
 	if (source_banned(p, limits, is_v4, now))
@@ -2244,8 +2673,106 @@ static __noinline int filter_v6(struct xdp_md *ctx, struct ipv6hdr *ip, void *da
 	return filter_transport(ctx, &p, data_end, 0, now);
 }
 
-SEC("xdp")
-int xdp_filter(struct xdp_md *ctx)
+/* Only the first header of each layer: enough to pick packets for a capture. */
+static __always_inline int capture_matches(void *data, void *data_end,
+					   const struct xdp_capture_config *config)
+{
+	struct ethhdr *eth = data;
+	__u8 *l4, proto;
+	__u16 type;
+
+	if ((void *)(eth + 1) > data_end)
+		return 0;
+	type = eth->h_proto;
+	if (type == bpf_htons(ETH_P_IP)) {
+		struct iphdr *ip = (void *)(eth + 1);
+
+		if ((void *)(ip + 1) > data_end)
+			return 0;
+		proto = ip->protocol;
+		l4 = (__u8 *)ip + (((__u32)ip->ihl * 4) & 63);
+	} else if (type == bpf_htons(ETH_P_IPV6)) {
+		struct ipv6hdr *ip = (void *)(eth + 1);
+
+		if ((void *)(ip + 1) > data_end)
+			return 0;
+		proto = ip->nexthdr;
+		l4 = (__u8 *)(ip + 1);
+	} else {
+		return !config->proto && !config->port;
+	}
+	if (config->proto && proto != config->proto)
+		return 0;
+	if (!config->port)
+		return 1;
+	if ((proto != IPPROTO_TCP && proto != IPPROTO_UDP) || (void *)(l4 + 4) > data_end)
+		return 0;
+	return (((__u16)l4[2] << 8) | l4[3]) == config->port;
+}
+
+/* Global, so that a node without a capture running pays one array lookup per packet for it. */
+__noinline int capture_packet(struct xdp_md *ctx, int verdict)
+{
+	void *data = (void *)(long)ctx->data;
+	void *data_end = (void *)(long)ctx->data_end;
+	__u32 zero = 0, one = 1, slot = 0, len, caplen, *last, *seen;
+	struct xdp_capture_config *config = bpf_map_lookup_elem(&xdp_capture_config, &zero);
+	struct capture_record *record;
+	struct synack_budget *budget;
+	int dropped = verdict == XDP_DROP;
+	__u64 now = bpf_ktime_get_ns();
+
+	if (!config || !config->enabled || (config->until_ns && now >= config->until_ns))
+		return 0;
+	if ((verdict != XDP_DROP && verdict != XDP_PASS) ||
+	    !(config->which & (dropped ? CAPTURE_DROPPED : CAPTURE_PASSED)))
+		return 0;
+	last = bpf_map_lookup_elem(&xdp_capture_scratch, &zero);
+	if (last)
+		slot = *last;
+	if (config->preset && config->preset != slot)
+		return 0;
+	if ((config->proto || config->port) && !capture_matches(data, data_end, config))
+		return 0;
+	if (config->sample_one_in > 1) {
+		seen = bpf_map_lookup_elem(&xdp_capture_scratch, &one);
+		if (!seen)
+			return 0;
+		*seen += 1;
+		if (*seen % config->sample_one_in)
+			return 0;
+	}
+	if (config->max_pps) {
+		budget = bpf_map_lookup_elem(&xdp_capture_budget, &zero);
+		if (!budget || !host_budget_take(budget, config->max_pps, config->max_pps, now))
+			return 0;
+	}
+
+	len = (__u32)(data_end - data);
+	if (!len)
+		return 0;
+	/* 1 to CAPTURE_BYTES in a form 6.1's verifier can bound from below as well. */
+	caplen = ((len < CAPTURE_BYTES ? len : CAPTURE_BYTES) - 1) & (CAPTURE_BYTES - 1);
+	caplen += 1;
+	record = bpf_ringbuf_reserve(&xdp_capture, sizeof(*record), 0);
+	if (!record)
+		return 0;
+	record->ts_ns = now;
+	record->len = len;
+	record->caplen = caplen;
+	record->ifindex = ctx->ingress_ifindex;
+	record->slot = (__u16)slot;
+	record->dropped = (__u8)dropped;
+	record->reserved = 0;
+	if (bpf_xdp_load_bytes(ctx, 0, record->data, caplen)) {
+		bpf_ringbuf_discard(record, 0);
+		return 0;
+	}
+	bpf_ringbuf_submit(record, 0);
+	return 1;
+}
+
+static __always_inline int filter_frame(struct xdp_md *ctx)
 {
 	void *data = (void *)(long)ctx->data;
 	void *data_end = (void *)(long)ctx->data_end;
@@ -2292,6 +2819,18 @@ int xdp_filter(struct xdp_md *ctx)
 		count(STAT_NON_IP);
 		return XDP_PASS;
 	}
+}
+
+SEC("xdp")
+int xdp_filter(struct xdp_md *ctx)
+{
+	int verdict = filter_frame(ctx);
+	__u32 zero = 0;
+	struct xdp_capture_config *capture = bpf_map_lookup_elem(&xdp_capture_config, &zero);
+
+	if (capture && capture->enabled)
+		capture_packet(ctx, verdict);
+	return verdict;
 }
 
 struct tc_tcp {
@@ -2578,10 +3117,72 @@ int tc_synproxy_ingress(struct __sk_buff *skb)
 	return TC_ACT_OK;
 }
 
+#define FW_FLOW_REFRESH_NS NSEC_PER_SEC
+
+/*
+ * Records a flow the host opens from a port the firewall keeps closed, so that allow_selected lets
+ * its replies in. Flows from open ports, such as every web response, are left out: they need no
+ * entry, and writing one per packet would cost the busiest path a map update.
+ */
+static __noinline void fw_record(struct __sk_buff *skb)
+{
+	void *data = (void *)(long)skb->data;
+	void *data_end = (void *)(long)skb->data_end;
+	struct ethhdr *eth = data;
+	struct fw_flow_key key = {};
+	struct xdp_fw_config *config;
+	__u32 zero = 0, port, *cell, open_bits;
+	__u8 *l4, *dest_port;
+	__u64 now, *seen;
+	__u16 proto;
+
+	config = bpf_map_lookup_elem(&xdp_fw_config, &zero);
+	if (!config || config->mode != FW_MODE_ALLOW_SELECTED || (void *)(eth + 1) > data_end)
+		return;
+	proto = eth->h_proto;
+	if (proto == bpf_htons(ETH_P_IP)) {
+		struct iphdr *ip = (void *)(eth + 1);
+
+		if ((void *)(ip + 1) > data_end || ip->ihl < 5 || (ip->frag_off & bpf_htons(0x1fff)))
+			return;
+		key.proto = ip->protocol;
+		key.remote[10] = key.remote[11] = 0xff;
+		__builtin_memcpy(&key.remote[12], &ip->daddr, 4);
+		l4 = (__u8 *)ip + (((__u32)ip->ihl * 4) & 63);
+	} else if (proto == bpf_htons(ETH_P_IPV6)) {
+		struct ipv6hdr *ip = (void *)(eth + 1);
+
+		if ((void *)(ip + 1) > data_end)
+			return;
+		key.proto = ip->nexthdr;
+		__builtin_memcpy(key.remote, &ip->daddr, 16);
+		l4 = (__u8 *)(ip + 1);
+	} else {
+		return;
+	}
+	if ((key.proto != IPPROTO_TCP && key.proto != IPPROTO_UDP) || (void *)(l4 + 4) > data_end)
+		return;
+	dest_port = l4 + 2;
+	port = ((__u32)l4[0] << 8) | l4[1];
+	cell = bpf_map_lookup_elem(&xdp_fw_ports, &port);
+	open_bits = key.proto == IPPROTO_TCP ? FW_PORT_TCP | FW_PORT_TCP_ALWAYS :
+					    FW_PORT_UDP | FW_PORT_UDP_ALWAYS;
+	if (cell && (*cell & open_bits))
+		return;
+	key.local_port = (__u16)port;
+	key.remote_port = ((__u16)dest_port[0] << 8) | dest_port[1];
+	now = bpf_ktime_get_coarse_ns();
+	seen = bpf_map_lookup_elem(&xdp_fw_flows, &key);
+	if (seen && now - *seen < FW_FLOW_REFRESH_NS)
+		return;
+	bpf_map_update_elem(&xdp_fw_flows, &key, &now, BPF_ANY);
+}
+
 /* Meters the kernel's own SYN-ACKs, which XDP never sees: in mode off, budget_only and auto idle. */
 SEC("tc")
 int tc_synproxy_egress(struct __sk_buff *skb)
 {
+	fw_record(skb);
 	struct xdp_synproxy_config *config;
 	struct bucket_key key;
 	struct tc_tcp t;

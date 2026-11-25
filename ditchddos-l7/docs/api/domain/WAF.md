@@ -181,6 +181,37 @@ honest input.
 | `inspect_cookies` | `false` |
 | `inspect_form_body_bytes` | `0` |
 
+## OWASP CRS subset
+
+`waf.crs` scores a request against rules in the OWASP CRS `SecRule` format, as CRS's anomaly mode
+does: each rule that matches adds its severity (critical 5, error 4, warning 3, notice 2), and a
+request whose score reaches `inbound_threshold` is refused with 403 (`crs:<first rule id>` in the
+logs). A form or JSON body is read up to `body_bytes` and scored with the request line and headers.
+
+| Field | Default | Meaning |
+|---|---|---|
+| `mode` | `off` | `off`, `log` (records requests over the threshold and passes them) or `enforce` |
+| `paranoia` | 1 | 1 or 2; rules tagged `paranoia-level/2` run only at 2 |
+| `inbound_threshold` | 5 | The score that refuses |
+| `exclusions` | `[]` | `{"rules": "942100"}` or `{"rules": "941000-941999", "path": "/editor/"}` |
+| `body_bytes` | 131072 | How much of a form or JSON body is read; at most 1 MiB |
+
+The bundled rules cover scanners (913), protocol (920, 921), LFI (930), RFI (931), command
+execution (932), PHP (933), Node.js, prototype pollution and template injection (934), XSS (941),
+SQLi (942) and Java and Log4Shell (944). `crs_feed` (`url`, `refresh_hours` 24, `allow_insecure`)
+at the top of the configuration fetches newer rules in the same format, for example a CRS release's
+`rules/*.conf` joined into one file; they replace the bundled set only when at least one rule
+compiles, and are kept in the state directory across restarts.
+
+The engine takes the operators `@rx`, `@pm`, `@streq`, `@beginsWith`, `@endsWith`, `@contains`,
+`@within`, `@detectSQLi` and `@detectXSS` (the SQLi and XSS filters of this WAF), the variables
+`ARGS`, `ARGS_NAMES`, `REQUEST_HEADERS`, `REQUEST_URI`, `REQUEST_FILENAME` and `REQUEST_BODY`
+(with `:name` and `!…:name`), the transformations `lowercase`, `urlDecode`, `urlDecodeUni`,
+`htmlEntityDecode`, `compressWhitespace`, `removeWhitespace`, `removeNulls`, `replaceComments`,
+`normalizePath`, `cmdLine` and `trim`, and `chain`. A rule that uses anything else, including a
+regex the Rust engine cannot run (look-around, back-references), is left out whole, never
+half-applied. `ctl`, macros, Lua and counting variables are not supported.
+
 ## Rate limit
 
 Counts requests per client (an IPv4 address or an IPv6 client prefix) over a sliding window of

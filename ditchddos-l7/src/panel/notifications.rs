@@ -1,11 +1,12 @@
 use super::Panel;
 use crate::config::{
-    AttackDetectionConfig, DiscordWebhookConfig, EmailConfig, Mention, NotificationEvent,
-    NtfyConfig, NtfyPriority, SmtpTls,
+    AttackDetectionConfig, DiscordWebhookConfig, EmailConfig, GenericWebhookConfig, MatrixConfig,
+    Mention, NotificationEvent, NtfyConfig, NtfyPriority, SlackConfig, SmtpTls, WebhookMethod,
 };
 use crate::notify::{ChannelKind, ClusterIncident, TestDelivery};
 use crate::server::admin::Refusal;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// The URL is write-only: it is the webhook's only credential.
 #[derive(Debug, Serialize)]
@@ -50,10 +51,48 @@ pub(super) struct EmailView {
 }
 
 #[derive(Debug, Serialize)]
+pub(super) struct SlackView {
+    name: String,
+    url_set: bool,
+    mentions: Vec<String>,
+    events: Vec<NotificationEvent>,
+    domains: Vec<String>,
+    language: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct MatrixView {
+    name: String,
+    homeserver_url: String,
+    room_id: String,
+    token_set: bool,
+    mentions: Vec<String>,
+    events: Vec<NotificationEvent>,
+    domains: Vec<String>,
+    language: Option<String>,
+}
+
+/// The URL and header values may hold credentials, so only their presence is shown.
+#[derive(Debug, Serialize)]
+pub(super) struct GenericWebhookView {
+    name: String,
+    url_set: bool,
+    method: WebhookMethod,
+    header_names: Vec<String>,
+    secret_set: bool,
+    events: Vec<NotificationEvent>,
+    domains: Vec<String>,
+    language: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
 pub(super) struct NotificationsView {
     webhooks: Vec<WebhookView>,
     ntfy: Vec<NtfyView>,
     email: Vec<EmailView>,
+    slack: Vec<SlackView>,
+    matrix: Vec<MatrixView>,
+    generic_webhooks: Vec<GenericWebhookView>,
     attack_detection: AttackDetectionConfig,
     language: String,
     incidents: Vec<ClusterIncident>,
@@ -140,6 +179,68 @@ pub(super) struct EmailUpdate {
     language: Option<String>,
 }
 
+/// A left-out or empty `webhook_url` keeps the stored one.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SlackUpdate {
+    name: String,
+    #[serde(default)]
+    previous_name: Option<String>,
+    #[serde(default)]
+    webhook_url: Option<String>,
+    #[serde(default)]
+    mentions: Vec<String>,
+    events: Vec<NotificationEvent>,
+    #[serde(default)]
+    domains: Vec<String>,
+    #[serde(default)]
+    language: Option<String>,
+}
+
+/// A left-out or empty `access_token` keeps the stored one for the same homeserver.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct MatrixUpdate {
+    name: String,
+    #[serde(default)]
+    previous_name: Option<String>,
+    homeserver_url: String,
+    #[serde(default)]
+    access_token: Option<String>,
+    room_id: String,
+    #[serde(default)]
+    mentions: Vec<String>,
+    events: Vec<NotificationEvent>,
+    #[serde(default)]
+    domains: Vec<String>,
+    #[serde(default)]
+    language: Option<String>,
+}
+
+/// A left-out `url`, `secret` or `headers` keeps the stored value; `clear_secret` removes it.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct GenericWebhookUpdate {
+    name: String,
+    #[serde(default)]
+    previous_name: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    method: WebhookMethod,
+    #[serde(default)]
+    headers: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    secret: Option<String>,
+    #[serde(default)]
+    clear_secret: bool,
+    events: Vec<NotificationEvent>,
+    #[serde(default)]
+    domains: Vec<String>,
+    #[serde(default)]
+    language: Option<String>,
+}
+
 /// A channel list left out stays as it is.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -149,6 +250,12 @@ pub(super) struct NotificationsUpdate {
     ntfy: Option<Vec<NtfyUpdate>>,
     #[serde(default)]
     email: Option<Vec<EmailUpdate>>,
+    #[serde(default)]
+    slack: Option<Vec<SlackUpdate>>,
+    #[serde(default)]
+    matrix: Option<Vec<MatrixUpdate>>,
+    #[serde(default)]
+    generic_webhooks: Option<Vec<GenericWebhookUpdate>>,
     #[serde(default)]
     attack_detection: Option<AttackDetectionConfig>,
     #[serde(default)]
@@ -294,6 +401,121 @@ fn email_config(update: EmailUpdate, stored_list: &[EmailConfig]) -> Result<Emai
     })
 }
 
+fn slack_config(update: SlackUpdate, stored_list: &[SlackConfig]) -> Result<SlackConfig, Refusal> {
+    let name = update.name.trim().to_owned();
+    let webhook_url = given(update.webhook_url)
+        .or_else(|| {
+            stored(stored_list, &name, update.previous_name.as_deref(), |old| {
+                &old.name
+            })
+            .map(|old| old.webhook_url.clone())
+        })
+        .ok_or_else(|| Refusal::unprocessable(format!("`{name}` needs a webhook URL")))?;
+    Ok(SlackConfig {
+        name,
+        webhook_url,
+        mentions: update
+            .mentions
+            .into_iter()
+            .map(|mention| mention.trim().to_owned())
+            .filter(|mention| !mention.is_empty())
+            .collect(),
+        events: update.events,
+        domains: update.domains,
+        language: given(update.language),
+    })
+}
+
+fn matrix_config(
+    update: MatrixUpdate,
+    stored_list: &[MatrixConfig],
+) -> Result<MatrixConfig, Refusal> {
+    let name = update.name.trim().to_owned();
+    let homeserver_url = update
+        .homeserver_url
+        .trim()
+        .trim_end_matches('/')
+        .to_owned();
+    // A stored token only goes back to the homeserver it was entered for.
+    let access_token = given(update.access_token)
+        .or_else(|| {
+            stored(stored_list, &name, update.previous_name.as_deref(), |old| {
+                &old.name
+            })
+            .filter(|old| old.homeserver_url == homeserver_url)
+            .map(|old| old.access_token.clone())
+        })
+        .ok_or_else(|| Refusal::unprocessable(format!("`{name}` needs an access token")))?;
+    Ok(MatrixConfig {
+        name,
+        homeserver_url,
+        access_token,
+        room_id: update.room_id.trim().to_owned(),
+        mentions: update
+            .mentions
+            .into_iter()
+            .map(|mention| mention.trim().to_owned())
+            .filter(|mention| !mention.is_empty())
+            .collect(),
+        events: update.events,
+        domains: update.domains,
+        language: given(update.language),
+    })
+}
+
+fn generic_webhook_config(
+    update: GenericWebhookUpdate,
+    stored_list: &[GenericWebhookConfig],
+) -> Result<GenericWebhookConfig, Refusal> {
+    let name = update.name.trim().to_owned();
+    let old = stored(stored_list, &name, update.previous_name.as_deref(), |old| {
+        &old.name
+    });
+    let url = given(update.url)
+        .or_else(|| old.map(|old| old.url.clone()))
+        .ok_or_else(|| Refusal::unprocessable(format!("`{name}` needs a URL")))?;
+    // Stored credentials only go back to the address they were entered for.
+    let same_target = old.filter(|old| old.url == url);
+    let secret = if update.clear_secret {
+        None
+    } else {
+        given(update.secret).or_else(|| same_target.and_then(|old| old.secret.clone()))
+    };
+    let headers = match update.headers {
+        Some(headers) => {
+            let mut kept = BTreeMap::new();
+            for (header, value) in headers {
+                let header = header.trim().to_owned();
+                if header.is_empty() {
+                    continue;
+                }
+                let value = if value.is_empty() {
+                    same_target
+                        .and_then(|old| old.headers.get(&header).cloned())
+                        .unwrap_or_default()
+                } else {
+                    value
+                };
+                kept.insert(header, value);
+            }
+            kept
+        }
+        None => same_target
+            .map(|old| old.headers.clone())
+            .unwrap_or_default(),
+    };
+    Ok(GenericWebhookConfig {
+        name,
+        url,
+        method: update.method,
+        headers,
+        secret,
+        events: update.events,
+        domains: update.domains,
+        language: given(update.language),
+    })
+}
+
 impl Panel {
     pub(super) fn notifications(&self) -> NotificationsView {
         let config = self.context.engine.load();
@@ -350,6 +572,46 @@ impl Panel {
                     language: email.language.clone(),
                 })
                 .collect(),
+            slack: notifications
+                .slack
+                .iter()
+                .map(|slack| SlackView {
+                    name: slack.name.clone(),
+                    url_set: !slack.webhook_url.is_empty(),
+                    mentions: slack.mentions.clone(),
+                    events: slack.events.clone(),
+                    domains: slack.domains.clone(),
+                    language: slack.language.clone(),
+                })
+                .collect(),
+            matrix: notifications
+                .matrix
+                .iter()
+                .map(|matrix| MatrixView {
+                    name: matrix.name.clone(),
+                    homeserver_url: matrix.homeserver_url.clone(),
+                    room_id: matrix.room_id.clone(),
+                    token_set: !matrix.access_token.is_empty(),
+                    mentions: matrix.mentions.clone(),
+                    events: matrix.events.clone(),
+                    domains: matrix.domains.clone(),
+                    language: matrix.language.clone(),
+                })
+                .collect(),
+            generic_webhooks: notifications
+                .generic_webhooks
+                .iter()
+                .map(|hook| GenericWebhookView {
+                    name: hook.name.clone(),
+                    url_set: !hook.url.is_empty(),
+                    method: hook.method,
+                    header_names: hook.headers.keys().cloned().collect(),
+                    secret_set: hook.secret.is_some(),
+                    events: hook.events.clone(),
+                    domains: hook.domains.clone(),
+                    language: hook.language.clone(),
+                })
+                .collect(),
             attack_detection: notifications.attack_detection.clone(),
             language: notifications.language.clone(),
             incidents: self.notifier.incidents(),
@@ -402,6 +664,30 @@ impl Panel {
                 }
                 notifications.email = email;
             }
+            if let Some(updates) = update.slack {
+                let mut list = Vec::with_capacity(updates.len());
+                for channel in updates {
+                    list.push(slack_config(channel, &notifications.slack)?);
+                }
+                notifications.slack = list;
+            }
+            if let Some(updates) = update.matrix {
+                let mut list = Vec::with_capacity(updates.len());
+                for channel in updates {
+                    list.push(matrix_config(channel, &notifications.matrix)?);
+                }
+                notifications.matrix = list;
+            }
+            if let Some(updates) = update.generic_webhooks {
+                let mut list = Vec::with_capacity(updates.len());
+                for channel in updates {
+                    list.push(generic_webhook_config(
+                        channel,
+                        &notifications.generic_webhooks,
+                    )?);
+                }
+                notifications.generic_webhooks = list;
+            }
             notifications.discord = webhooks;
             if let Some(detection) = update.attack_detection {
                 notifications.attack_detection = detection;
@@ -436,6 +722,24 @@ impl Panel {
                     .email
                     .iter()
                     .map(|email| (ChannelKind::Email, email.name.as_str())),
+            )
+            .chain(
+                notifications
+                    .slack
+                    .iter()
+                    .map(|slack| (ChannelKind::Slack, slack.name.as_str())),
+            )
+            .chain(
+                notifications
+                    .matrix
+                    .iter()
+                    .map(|matrix| (ChannelKind::Matrix, matrix.name.as_str())),
+            )
+            .chain(
+                notifications
+                    .generic_webhooks
+                    .iter()
+                    .map(|hook| (ChannelKind::Webhook, hook.name.as_str())),
             )
             .filter(|(kind, _)| request.channel.is_none_or(|wanted| wanted == *kind))
             .collect();

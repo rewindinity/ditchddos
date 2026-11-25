@@ -25,6 +25,7 @@ import {
   toggle,
 } from "../ui.js";
 import { limitsSection } from "./xdplimits.js";
+import { captureSection, hostFirewallSection, servicesSection } from "./xdpfirewall.js";
 import { t, tn } from "../i18n.js";
 
 const REFRESH_MS = 15_000;
@@ -461,6 +462,9 @@ export async function render(root) {
   const synProxy = synProxySection();
   const quic = quicSection();
   const trusted = trustedSection();
+  const hostFirewall = hostFirewallSection();
+  const services = servicesSection();
+  const captures = captureSection();
 
   const manualByTarget = () => new Map(manual.bans.map((ban) => [ban.target, ban]));
 
@@ -657,6 +661,11 @@ export async function render(root) {
       synProxy.update(xdp);
       quic.update(xdp);
       trusted.update(xdp);
+      const firewall = await api.firewall();
+      if (stale) return;
+      hostFirewall.update(firewall);
+      services.update(firewall);
+      await captures.load().catch(() => {});
       sets.replaceChildren(setsTable(xdp));
       interfaces.replaceChildren(interfacesTable(xdp));
     } catch (err) {
@@ -719,6 +728,10 @@ export async function render(root) {
   }
 
   root.append(
+    groupTitle(t("Host firewall and services"), t("Which inbound ports are open, and the filters of services besides the web stack.")),
+    hostFirewall.node,
+    services.node,
+    captures.node,
     groupTitle(t("Thresholds and SYN flood protection")),
     trusted.node,
     limits.node,
@@ -759,5 +772,6 @@ export async function render(root) {
   return () => {
     stale = true;
     clearTimeout(timer);
+    hostFirewall.stop();
   };
 }

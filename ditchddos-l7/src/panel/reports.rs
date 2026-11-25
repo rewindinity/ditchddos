@@ -37,6 +37,8 @@ pub(super) struct ReportDetail {
     live: bool,
     countries: Vec<Share>,
     networks: Vec<Share>,
+    /// Packet captures on this node taken while the attack went on.
+    captures: Vec<crate::xdp::capture::CaptureFile>,
 }
 
 /// Requests for L7 and dropped packets for L3, with what of them did not reach the backend.
@@ -130,11 +132,18 @@ impl Panel {
             |client| client.asn.clone().map(|asn| (asn, client.as_name.clone())),
             &top.asns,
         );
+        let started = report.incident.started_at;
+        let ended = report
+            .incident
+            .ended_at
+            .unwrap_or_else(crate::challenge::unix_now);
+        let captures = self.captures().between(started, ended);
         Ok(ReportDetail {
             report,
             live,
             countries,
             networks,
+            captures,
         })
     }
 

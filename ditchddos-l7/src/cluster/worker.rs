@@ -8,7 +8,8 @@ use super::wire::{
 use crate::RuntimeContext;
 use crate::bans::ManualBans;
 use crate::config::{
-    ConfigEngine, DitchConfig, MIN_CLUSTER_API_KEY_BYTES, TlsCertConfig, XdpLimitsOverride,
+    ConfigEngine, DitchConfig, MIN_CLUSTER_API_KEY_BYTES, SyncScope, TlsCertConfig,
+    XdpLimitsOverride,
 };
 use crate::config::{DomainConfig, normalize_domain};
 use crate::config_check::validate_config;
@@ -29,6 +30,7 @@ use http::{Method, Request, StatusCode};
 use hyper::body::Incoming;
 use ring::hmac;
 use serde::Serialize;
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -276,6 +278,11 @@ impl WorkerApi {
         if api_key.len() < MIN_CLUSTER_API_KEY_BYTES {
             return Err(ClusterError::WeakApiKey);
         }
+        let sync = super::scopes::SyncState::load(&context.layout.cluster_sync_file());
+        super::scopes::set_certificate_handover(super::scopes::handover_domains(
+            &sync,
+            &super::scopes::accepted(&config),
+        ));
 
         let requested: SocketAddr =
             cluster
@@ -435,7 +442,10 @@ impl ApiState {
 
         match (&method, segments.as_slice()) {
             (&Method::GET, ["state"]) => reply(self.state().await),
-            (&Method::PUT, ["config"]) => reply(self.put_config(req.into_body()).await),
+            (&Method::PUT, ["config"]) => {
+                let query = req.uri().query().map(str::to_owned);
+                reply(self.put_config(req.into_body(), query.as_deref()).await)
+            }
             (&Method::POST, ["reload"]) => reply(self.reload().await),
             (&Method::PUT, ["files", kind, name]) => reply(self.put_file(kind, name, req).await),
             (&Method::DELETE, ["files", kind, name]) => reply(self.delete_file(kind, name).await),
@@ -497,6 +507,13 @@ impl ApiState {
             (&Method::POST, ["certificates", domain, "renew"]) => {
                 reply(self.renew_certificate(domain).await)
             }
+            (&Method::GET, ["simulation"]) => reply(Ok::<_, Refusal>(crate::simulation::status(
+                &self.context.engine.snapshot(),
+            ))),
+            (&Method::POST, ["simulation"]) => reply(self.start_simulation(req.into_body()).await),
+            (&Method::POST, ["simulation", "abort"]) => {
+                reply(Ok::<_, Refusal>(crate::simulation::abort()))
+            }
             _ => reply(Err::<(), _>(Refusal::not_found("unknown route"))),
         }
     }
@@ -521,6 +538,7 @@ impl ApiState {
             .filter(|file| !own_feeds.contains(&(file.kind, file.name.clone())))
             .collect();
 
+        let sync = super::scopes::SyncState::load(&self.context.layout.cluster_sync_file());
         Ok(NodeState {
             node_id: config.node_id.clone(),
             config_sha256: config_fingerprint(&config).map_err(Refusal::internal)?,
@@ -529,10 +547,26 @@ impl ApiState {
             reload_pending: self.reload_pending.load(Ordering::SeqCst),
             missing_certificates: missing_certificates(&config, &self.context.certs),
             xdp_active: self.context.xdp_active,
+            accept: config.cluster.accept.clone(),
+            applied: sync
+                .applied
+                .iter()
+                .map(|(scope, mark)| (*scope, mark.source.clone()))
+                .collect(),
+            promoted: sync.promoted,
+            held: sync
+                .held
+                .as_ref()
+                .map(|held| held.scopes.clone())
+                .unwrap_or_default(),
         })
     }
 
-    async fn put_config(&self, body: Incoming) -> Result<ConfigReply, Refusal> {
+    async fn put_config(
+        &self,
+        body: Incoming,
+        query: Option<&str>,
+    ) -> Result<ConfigReply, Refusal> {
         let bytes = read_body(body, MAX_CONFIG_BYTES).await?;
         // A panel newer than this worker may send keys it does not know yet.
         let (pushed, unknown): (DitchConfig, _) =
@@ -546,13 +580,33 @@ impl ApiState {
 
         let _serialized = self.mutations.lock().await;
         let current = self.context.engine.snapshot();
+        let param = |name: &str| {
+            query?.split('&').find_map(|pair| {
+                pair.strip_prefix(name)
+                    .and_then(|rest| rest.strip_prefix('='))
+                    .map(|value| {
+                        percent_encoding::percent_decode_str(value)
+                            .decode_utf8_lossy()
+                            .into_owned()
+                    })
+            })
+        };
+        let offered = param("scopes").map(|raw| super::scopes::parse_scopes(&raw));
+        if offered.is_some() || current.cluster.accept.is_some() {
+            let offered = offered.unwrap_or_else(|| SyncScope::ALL.into_iter().collect());
+            let source = param("source").unwrap_or_else(|| "unnamed".to_string());
+            return self.put_scoped(pushed, &current, &offered, &source).await;
+        }
         let merged = pushed.for_node(&current);
         validate_config(&merged).map_err(Refusal::unprocessable)?;
 
         // A swap recompiles every WAF policy, which the periodic sync must not cause for nothing.
         let wanted = config_fingerprint(&merged).map_err(Refusal::internal)?;
         if wanted == config_fingerprint(&current).map_err(Refusal::internal)? {
-            return Ok(ConfigReply { changed: false });
+            return Ok(ConfigReply {
+                changed: false,
+                held: Vec::new(),
+            });
         }
 
         let applied = self
@@ -565,7 +619,79 @@ impl ApiState {
         self.context.refresh().refresh(applied).await;
 
         info!("Applied configuration pushed by the panel");
-        Ok(ConfigReply { changed: true })
+        Ok(ConfigReply {
+            changed: true,
+            held: Vec::new(),
+        })
+    }
+
+    /// Merges the scopes this edge accepts. A scope changed here since its last push, or every
+    /// scope of a promoted node, is held for the operator instead of overwritten.
+    async fn put_scoped(
+        &self,
+        pushed: DitchConfig,
+        current: &Arc<DitchConfig>,
+        offered: &BTreeSet<SyncScope>,
+        source: &str,
+    ) -> Result<ConfigReply, Refusal> {
+        use super::scopes::{HeldPush, SyncState};
+
+        let accepted = super::scopes::accepted(current);
+        let effective: BTreeSet<SyncScope> = offered.intersection(&accepted).copied().collect();
+        let path = self.context.layout.cluster_sync_file();
+        let mut state = SyncState::load(&path);
+        let local_paths = current.cluster.local_paths.clone();
+        let held: BTreeSet<SyncScope> = if state.promoted {
+            effective.clone()
+        } else {
+            state.changed_locally(current, &effective, &local_paths)
+        };
+        let apply: BTreeSet<SyncScope> = effective.difference(&held).copied().collect();
+
+        let mut changed = false;
+        if !apply.is_empty() {
+            let merged = super::scopes::apply(current, &pushed, &apply, &mut state, source)
+                .map_err(Refusal::unprocessable)?;
+            if config_fingerprint(&merged).map_err(Refusal::internal)?
+                != config_fingerprint(current).map_err(Refusal::internal)?
+                || merged.notifications != current.notifications
+                || merged.event_export != current.event_export
+            {
+                let applied = self
+                    .context
+                    .engine
+                    .save(merged)
+                    .await
+                    .map_err(Refusal::internal)?;
+                self.context.refresh().refresh(applied).await;
+                changed = true;
+            }
+        }
+        state.source = Some(source.to_string());
+        state.last_push_unix = crate::challenge::unix_now();
+        state.held = (!held.is_empty()).then(|| HeldPush {
+            received_unix: state.last_push_unix,
+            source: source.to_string(),
+            scopes: held.iter().copied().collect(),
+            config: pushed,
+        });
+        let saved = state.clone();
+        let target = path.clone();
+        tokio::task::spawn_blocking(move || saved.save(&target))
+            .await
+            .map_err(Refusal::internal)?
+            .map_err(Refusal::internal)?;
+        super::scopes::set_certificate_handover(super::scopes::handover_domains(&state, &accepted));
+        if changed {
+            info!(source, scopes = %super::scopes::join_scopes(&apply), "Applied scopes pushed by another edge");
+        }
+        if !held.is_empty() {
+            warn!(source, scopes = %super::scopes::join_scopes(&held), "Held scopes of a push for the operator");
+        }
+        Ok(ConfigReply {
+            changed,
+            held: held.into_iter().collect(),
+        })
     }
 
     async fn put_file(
@@ -575,6 +701,15 @@ impl ApiState {
         req: Request<Incoming>,
     ) -> Result<Done, Refusal> {
         let (kind, name) = file_target(kind, name)?;
+        let config = self.context.engine.snapshot();
+        if config.cluster.accept.is_some()
+            && !super::scopes::file_kinds(&super::scopes::accepted(&config)).contains(&kind)
+        {
+            return Err(Refusal::new(
+                StatusCode::FORBIDDEN,
+                format!("this node does not take {} files", kind.as_str()),
+            ));
+        }
         let gzipped = req
             .headers()
             .get(CONTENT_ENCODING)
@@ -804,6 +939,17 @@ impl ApiState {
             .start_asns((!numbers.is_empty()).then_some(numbers))
             .map_err(|err| Refusal::new(StatusCode::CONFLICT, err))?;
         Ok(feeds.asns_report())
+    }
+
+    /// Only checks against another node; the L3 self-test and loopback checks start from the
+    /// node's own panel.
+    async fn start_simulation(&self, body: Incoming) -> Result<(), Refusal> {
+        let bytes = read_body(body, 16 * 1024).await?;
+        let request: crate::simulation::RemoteRequest =
+            serde_json::from_slice(&bytes).map_err(Refusal::bad_request)?;
+        request
+            .start()
+            .map_err(|err| Refusal::new(StatusCode::CONFLICT, err))
     }
 
     async fn apply_held_asn(&self, name: &str) -> Result<crate::feeds::RunRecord, Refusal> {

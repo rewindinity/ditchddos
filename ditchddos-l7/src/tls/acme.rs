@@ -512,7 +512,8 @@ impl AcmeManager {
             .filter(|_| !self.panel_only)
             .filter_map(|domain| {
                 let policy = cfg.acme.policy_for(&domain.tls)?;
-                Some((normalize_domain(&domain.domain).into_owned(), policy))
+                let name = normalize_domain(&domain.domain).into_owned();
+                (!crate::cluster::scopes::certificate_handed_over(&name)).then_some((name, policy))
             });
         let panel = self.panel_domain(cfg).map(|domain| {
             (

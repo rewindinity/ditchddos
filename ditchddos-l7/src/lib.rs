@@ -1,6 +1,8 @@
 //! DitchDDoS L7 WAF, Reverse Proxy, XDP Integration, and Control Plane.
 
 pub mod agents;
+pub mod apiguard;
+pub mod simulation;
 pub mod bans;
 pub mod challenge;
 pub mod cli;
@@ -11,6 +13,7 @@ pub mod config_check;
 pub mod control;
 pub mod edge;
 pub mod error_pages;
+pub mod export;
 pub mod feeds;
 pub mod i18n;
 pub mod ipset;
@@ -212,6 +215,8 @@ impl RuntimeContext {
                 .await?;
                 xdp::SynProxyController::new(Arc::clone(&maps), config_engine.clone(), mode)
                     .with_under_attack(under_attack.clone())
+                    .start();
+                xdp::FirewallController::new(Arc::clone(&maps), config_engine.clone(), mode)
                     .start();
                 xdp::spawn_offload(Arc::clone(&maps), config_engine.clone(), ip_sets.clone());
                 BanBackend::Xdp(maps)

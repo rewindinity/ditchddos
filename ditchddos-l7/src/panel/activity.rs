@@ -56,6 +56,7 @@ pub(super) enum ActivityKind {
     Feed,
     UnderAttack,
     Account,
+    Simulation,
 }
 
 impl ActivityKind {
@@ -74,6 +75,7 @@ impl ActivityKind {
             Self::Feed => "feed",
             Self::UnderAttack => "under_attack",
             Self::Account => "account",
+            Self::Simulation => "simulation",
         }
     }
 }
@@ -303,6 +305,18 @@ impl Activity {
             summary,
             changes,
         };
+        let mut fields = serde_json::Map::new();
+        if let Ok(serde_json::Value::Object(map)) = serde_json::to_value(&entry) {
+            fields = map;
+        }
+        fields.remove("summary");
+        crate::export::emit(
+            crate::config::ExportEventKind::Activity,
+            crate::config::ExportSeverity::Notice,
+            None,
+            entry.summary.clone(),
+            fields,
+        );
         let activity = self.clone();
         tokio::spawn(async move { activity.store(entry).await });
     }

@@ -112,6 +112,22 @@ pub enum Command {
         #[command(subcommand)]
         action: AdminCommand,
     },
+    /// Shows or changes how this edge takes pushes from another edge, in `state/cluster-sync.json`.
+    Cluster {
+        #[command(subcommand)]
+        action: ClusterCommand,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum ClusterCommand {
+    /// Which edge pushes here, when it last did, and what waits for a review.
+    Status,
+    /// Takes over from a source that is gone: synced settings become editable here, ACME runs
+    /// here again, and later pushes are held for review in the panel.
+    Promote,
+    /// Gives the node back to its source.
+    Demote,
 }
 
 fn role_mode(raw: &str) -> Result<crate::config::RoleMode, String> {

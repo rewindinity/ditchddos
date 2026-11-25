@@ -796,6 +796,24 @@ impl Metrics {
             &[],
             self.telemetry_dropped.load(Ordering::Relaxed),
         );
+
+        let export = crate::export::counters();
+        if !export.is_empty() {
+            out.header(
+                "ditchddos_export_events_total",
+                "counter",
+                "Events per export sink, sent or dropped because its queue was full or it failed.",
+            );
+            for (sink, sent, dropped) in &export {
+                for (outcome, value) in [("sent", *sent), ("dropped", *dropped)] {
+                    out.sample(
+                        "ditchddos_export_events_total",
+                        &[("sink", sink.as_str()), ("outcome", outcome)],
+                        value,
+                    );
+                }
+            }
+        }
     }
 
     pub(crate) fn render_acme(&self, out: &mut Exposition, domains: &[(&str, &str)]) {

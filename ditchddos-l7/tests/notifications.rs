@@ -38,6 +38,8 @@ struct Received {
     path: String,
     host: String,
     authorization: Option<String>,
+    headers: http::HeaderMap,
+    raw: Bytes,
     body: Value,
 }
 
@@ -46,6 +48,8 @@ struct MockDiscord {
     addr: SocketAddr,
     received: Arc<Mutex<Vec<Received>>>,
     throttle_next: Arc<AtomicBool>,
+    /// Every request path, throttled ones too.
+    attempted: Arc<Mutex<Vec<String>>>,
 }
 
 impl MockDiscord {
@@ -54,19 +58,36 @@ impl MockDiscord {
         let addr = listener.local_addr().expect("addr");
         let received: Arc<Mutex<Vec<Received>>> = Arc::default();
         let throttle_next = Arc::new(AtomicBool::new(false));
+        let attempted: Arc<Mutex<Vec<String>>> = Arc::default();
         let posted = Arc::new(AtomicUsize::new(0));
         let (log, throttle) = (Arc::clone(&received), Arc::clone(&throttle_next));
+        let tried = Arc::clone(&attempted);
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
-                let (log, throttle, posted) =
-                    (Arc::clone(&log), Arc::clone(&throttle), Arc::clone(&posted));
+                let (log, throttle, posted, tried) = (
+                    Arc::clone(&log),
+                    Arc::clone(&throttle),
+                    Arc::clone(&posted),
+                    Arc::clone(&tried),
+                );
                 tokio::spawn(async move {
                     let service = service_fn(move |req: Request<Incoming>| {
-                        let (log, throttle, posted) =
-                            (Arc::clone(&log), Arc::clone(&throttle), Arc::clone(&posted));
+                        let (log, throttle, posted, tried) = (
+                            Arc::clone(&log),
+                            Arc::clone(&throttle),
+                            Arc::clone(&posted),
+                            Arc::clone(&tried),
+                        );
                         async move {
                             let (parts, body) = req.into_parts();
                             let bytes = body.collect().await.expect("body").to_bytes();
+                            tried.lock().expect("tried").push(
+                                parts
+                                    .uri
+                                    .path_and_query()
+                                    .map(ToString::to_string)
+                                    .unwrap_or_default(),
+                            );
                             if throttle.swap(false, Ordering::SeqCst) {
                                 let limited = Response::builder()
                                     .status(StatusCode::TOO_MANY_REQUESTS)
@@ -95,6 +116,8 @@ impl MockDiscord {
                                     .get(http::header::AUTHORIZATION)
                                     .and_then(|value| value.to_str().ok())
                                     .map(str::to_owned),
+                                headers: parts.headers.clone(),
+                                raw: bytes.clone(),
                                 body: serde_json::from_slice(&bytes).unwrap_or(Value::Null),
                             });
                             let reply = if parts.method == Method::POST {
@@ -119,6 +142,7 @@ impl MockDiscord {
             addr,
             received,
             throttle_next,
+            attempted,
         }
     }
 
@@ -849,5 +873,116 @@ async fn ntfy_and_email_channels_keep_their_secrets_and_send_tests() {
     );
     assert!(pushed.notifications.ntfy.is_empty() && pushed.notifications.email.is_empty());
 
+    panel.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn matrix_and_generic_webhooks_post_signed_localized_and_once() {
+    use ditchddos_l7::notify::webhook_signature;
+
+    let mock = MockDiscord::spawn().await;
+    let tmp = TempDir::new().expect("tempdir");
+    let panel = Panel::start(&tmp, Discord::default()).await;
+    let update = json!({
+        "webhooks": [],
+        "language": "de",
+        "matrix": [{
+            "name": "room",
+            "homeserver_url": format!("http://{}", mock.addr),
+            "access_token": "mx_secret",
+            "room_id": "!ops:example.org",
+            "mentions": ["@admin:example.org"],
+            "events": ["attack_l7"],
+        }],
+        "generic_webhooks": [{
+            "name": "siem",
+            "url": format!("http://{}/hook?source=ditch", mock.addr),
+            "method": "PUT",
+            "headers": { "Authorization": "Bearer siem_secret" },
+            "secret": "hmac_secret",
+            "events": ["attack_l7", "node_down"],
+        }],
+    });
+    let (status, _, body) = panel
+        .send(Method::PUT, "/api/notifications", update.to_string())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for secret in ["mx_secret", "siem_secret", "hmac_secret"] {
+        assert!(!body.contains(secret), "{secret} in {body}");
+    }
+    let view: Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(view["generic_webhooks"][0]["secret_set"], true);
+    assert_eq!(
+        view["generic_webhooks"][0]["header_names"],
+        json!(["Authorization"])
+    );
+    assert_eq!(view["matrix"][0]["token_set"], true);
+
+    let (status, _, body) = panel
+        .send(
+            Method::POST,
+            "/api/notifications/test",
+            json!({ "channel": "webhook", "name": "siem" }).to_string(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let hook = mock.wait_for(1).await[0].clone();
+    assert_eq!(hook.method, Method::PUT);
+    assert_eq!(hook.path, "/hook?source=ditch");
+    assert_eq!(hook.authorization.as_deref(), Some("Bearer siem_secret"));
+    assert_eq!(hook.body["version"], 1);
+    assert_eq!(hook.body["node"], "panel");
+    assert_eq!(hook.body["title"], "DitchDDoS-Testnachricht");
+    let timestamp: u64 = hook.headers["x-ditch-timestamp"]
+        .to_str()
+        .expect("text")
+        .parse()
+        .expect("number");
+    assert_eq!(
+        hook.headers["x-ditch-signature"].to_str().expect("text"),
+        webhook_signature("hmac_secret", timestamp, &hook.raw)
+    );
+
+    mock.throttle_next.store(true, Ordering::SeqCst);
+    let (status, _, body) = panel
+        .send(
+            Method::POST,
+            "/api/notifications/test",
+            json!({ "channel": "matrix", "name": "room" }).to_string(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).expect("json"),
+        json!([{ "channel": "matrix", "name": "room", "error": null }])
+    );
+    let room = mock.wait_for(2).await[1].clone();
+    assert_eq!(room.method, Method::PUT);
+    assert!(
+        room.path.starts_with(
+            "/_matrix/client/v3/rooms/%21ops%3Aexample%2Eorg/send/m.room.message/ditch-"
+        ),
+        "{}",
+        room.path
+    );
+    assert_eq!(room.authorization.as_deref(), Some("Bearer mx_secret"));
+    assert_eq!(
+        room.body["m.mentions"]["user_ids"],
+        json!(["@admin:example.org"])
+    );
+    let attempts: Vec<String> = mock
+        .attempted
+        .lock()
+        .expect("attempts")
+        .iter()
+        .filter(|path| path.starts_with("/_matrix"))
+        .cloned()
+        .collect();
+    assert_eq!(attempts.len(), 2, "one throttled attempt and its retry");
+    assert_eq!(attempts[0], attempts[1], "a retry keeps its transaction id");
+    server_down(panel).await;
+}
+
+async fn server_down(panel: Panel) {
     panel.server.shutdown().await;
 }

@@ -23,6 +23,12 @@ pub struct NotificationsConfig {
     pub discord: Vec<DiscordWebhookConfig>,
     pub ntfy: Vec<NtfyConfig>,
     pub email: Vec<EmailConfig>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub slack: Vec<SlackConfig>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub matrix: Vec<MatrixConfig>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub generic_webhooks: Vec<GenericWebhookConfig>,
     pub attack_detection: AttackDetectionConfig,
     /// Of every message, unless a channel names its own.
     pub language: String,
@@ -34,6 +40,9 @@ impl Default for NotificationsConfig {
             discord: Vec::new(),
             ntfy: Vec::new(),
             email: Vec::new(),
+            slack: Vec::new(),
+            matrix: Vec::new(),
+            generic_webhooks: Vec::new(),
             attack_detection: AttackDetectionConfig::default(),
             language: crate::i18n::SOURCE.to_owned(),
         }
@@ -328,6 +337,265 @@ impl NtfyConfig {
     pub fn wants(&self, event: NotificationEvent, domain: Option<&str>) -> bool {
         wants(&self.events, &self.domains, event, domain)
     }
+}
+
+/// A Slack incoming webhook. The URL is its only credential.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SlackConfig {
+    pub name: String,
+    pub webhook_url: String,
+    /// `<@U…>`, `<!subteam^S…>` or `<!here>`, pinged with attacks and alerts.
+    #[serde(default)]
+    pub mentions: Vec<String>,
+    #[serde(default = "all_events")]
+    pub events: Vec<NotificationEvent>,
+    #[serde(default)]
+    pub domains: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+}
+
+impl fmt::Debug for SlackConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SlackConfig")
+            .field("name", &self.name)
+            .field("webhook_url", &"<redacted>")
+            .field("mentions", &self.mentions)
+            .field("events", &self.events)
+            .field("domains", &self.domains)
+            .field("language", &self.language)
+            .finish()
+    }
+}
+
+impl SlackConfig {
+    #[must_use]
+    pub fn wants(&self, event: NotificationEvent, domain: Option<&str>) -> bool {
+        wants(&self.events, &self.domains, event, domain)
+    }
+}
+
+/// A Matrix room, posted to as the account that owns `access_token`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MatrixConfig {
+    pub name: String,
+    pub homeserver_url: String,
+    pub access_token: String,
+    /// `!opaque:server`.
+    pub room_id: String,
+    /// User ids such as `@admin:example.org`, mentioned with attacks and alerts.
+    #[serde(default)]
+    pub mentions: Vec<String>,
+    #[serde(default = "all_events")]
+    pub events: Vec<NotificationEvent>,
+    #[serde(default)]
+    pub domains: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+}
+
+impl fmt::Debug for MatrixConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MatrixConfig")
+            .field("name", &self.name)
+            .field("homeserver_url", &self.homeserver_url)
+            .field("access_token", &"<redacted>")
+            .field("room_id", &self.room_id)
+            .field("mentions", &self.mentions)
+            .field("events", &self.events)
+            .field("domains", &self.domains)
+            .field("language", &self.language)
+            .finish()
+    }
+}
+
+impl MatrixConfig {
+    #[must_use]
+    pub fn wants(&self, event: NotificationEvent, domain: Option<&str>) -> bool {
+        wants(&self.events, &self.domains, event, domain)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum WebhookMethod {
+    #[default]
+    Post,
+    Put,
+}
+
+/// Any HTTP endpoint, sent a documented JSON document. With `secret`, every request carries
+/// `X-Ditch-Timestamp` and `X-Ditch-Signature: sha256=HMAC(secret, timestamp + "." + body)`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GenericWebhookConfig {
+    pub name: String,
+    pub url: String,
+    #[serde(default)]
+    pub method: WebhookMethod,
+    /// Sent as given, such as an `Authorization` header the receiver expects.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret: Option<String>,
+    #[serde(default = "all_events")]
+    pub events: Vec<NotificationEvent>,
+    #[serde(default)]
+    pub domains: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+}
+
+impl fmt::Debug for GenericWebhookConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GenericWebhookConfig")
+            .field("name", &self.name)
+            .field("url", &"<redacted>")
+            .field("method", &self.method)
+            .field("headers", &self.headers.keys().collect::<Vec<_>>())
+            .field("secret", &self.secret.as_ref().map(|_| "<redacted>"))
+            .field("events", &self.events)
+            .field("domains", &self.domains)
+            .field("language", &self.language)
+            .finish()
+    }
+}
+
+impl GenericWebhookConfig {
+    #[must_use]
+    pub fn wants(&self, event: NotificationEvent, domain: Option<&str>) -> bool {
+        wants(&self.events, &self.domains, event, domain)
+    }
+}
+
+const MAX_HEADERS: usize = 10;
+
+/// Slack's own hooks only, so that a configuration cannot make the panel post incident data
+/// elsewhere through this channel; the generic webhook is the way to any other address.
+#[must_use]
+pub fn is_slack_webhook_url(url: &str) -> bool {
+    url.strip_prefix("https://hooks.slack.com/services/")
+        .is_some_and(|rest| {
+            let parts: Vec<&str> = rest.split('/').collect();
+            parts.len() == 3
+                && parts
+                    .iter()
+                    .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric()))
+        })
+}
+
+fn is_slack_mention(raw: &str) -> bool {
+    let Some(inner) = raw
+        .strip_prefix('<')
+        .and_then(|rest| rest.strip_suffix('>'))
+    else {
+        return false;
+    };
+    let id_ok = |id: &str| {
+        !id.is_empty() && id.len() <= 32 && id.bytes().all(|b| b.is_ascii_alphanumeric())
+    };
+    matches!(inner, "!here" | "!channel")
+        || inner.strip_prefix('@').is_some_and(id_ok)
+        || inner.strip_prefix("!subteam^").is_some_and(id_ok)
+}
+
+fn is_matrix_id(raw: &str, sigil: char) -> bool {
+    raw.strip_prefix(sigil)
+        .and_then(|rest| rest.split_once(':'))
+        .is_some_and(|(local, server)| {
+            !local.is_empty()
+                && !server.is_empty()
+                && raw.len() <= 255
+                && !raw.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+        })
+}
+
+fn validate_hooks(config: &NotificationsConfig) -> Result<(), String> {
+    for slack in &config.slack {
+        let name = slack.name.trim();
+        if slack.webhook_url.len() > MAX_WEBHOOK_URL_BYTES
+            || !is_slack_webhook_url(&slack.webhook_url)
+        {
+            return Err(format!(
+                "notifications.slack `{name}`: webhook_url must be https://hooks.slack.com/services/…"
+            ));
+        }
+        if slack.mentions.len() > MAX_MENTIONS
+            || !slack.mentions.iter().all(|m| is_slack_mention(m))
+        {
+            return Err(format!(
+                "notifications.slack `{name}`: mentions are at most {MAX_MENTIONS} of <@U…>, <!subteam^S…> or <!here>"
+            ));
+        }
+    }
+    for matrix in &config.matrix {
+        let name = matrix.name.trim();
+        if matrix.homeserver_url.len() > MAX_WEBHOOK_URL_BYTES
+            || !is_ntfy_server_url(&matrix.homeserver_url)
+        {
+            return Err(format!(
+                "notifications.matrix `{name}`: homeserver_url must be an http:// or https:// address without credentials"
+            ));
+        }
+        check_secret("matrix", name, "access_token", Some(&matrix.access_token))?;
+        if !is_matrix_id(&matrix.room_id, '!') {
+            return Err(format!(
+                "notifications.matrix `{name}`: room_id must look like !room:server"
+            ));
+        }
+        if matrix.mentions.len() > MAX_MENTIONS
+            || !matrix.mentions.iter().all(|m| is_matrix_id(m, '@'))
+        {
+            return Err(format!(
+                "notifications.matrix `{name}`: mentions are at most {MAX_MENTIONS} user ids such as @admin:example.org"
+            ));
+        }
+    }
+    for hook in &config.generic_webhooks {
+        let name = hook.name.trim();
+        let valid_url = hook.url.len() <= MAX_WEBHOOK_URL_BYTES
+            && (hook.url.starts_with("https://") || hook.url.starts_with("http://"))
+            && hook
+                .url
+                .parse::<http::Uri>()
+                .is_ok_and(|uri| uri.host().is_some_and(|host| !host.is_empty()))
+            && !hook.url.split('/').nth(2).unwrap_or_default().contains('@')
+            && !hook.url.contains('#');
+        if !valid_url {
+            return Err(format!(
+                "notifications.generic_webhooks `{name}`: url must be an http:// or https:// address without credentials or a fragment"
+            ));
+        }
+        check_secret("generic_webhooks", name, "secret", hook.secret.as_deref())?;
+        if hook.headers.len() > MAX_HEADERS {
+            return Err(format!(
+                "notifications.generic_webhooks `{name}`: at most {MAX_HEADERS} headers"
+            ));
+        }
+        for (header, value) in &hook.headers {
+            let reserved = [
+                "host",
+                "content-length",
+                "content-type",
+                "x-ditch-signature",
+                "x-ditch-timestamp",
+                "transfer-encoding",
+                "connection",
+            ];
+            if http::HeaderName::from_bytes(header.as_bytes()).is_err()
+                || reserved.contains(&header.to_ascii_lowercase().as_str())
+                || http::HeaderValue::from_str(value).is_err()
+                || value.len() > MAX_SECRET_BYTES
+            {
+                return Err(format!(
+                    "notifications.generic_webhooks `{name}`: header `{header}` is reserved or not a valid header"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -807,6 +1075,24 @@ pub fn validate_notifications(config: &NotificationsConfig) -> Result<(), String
                 .email
                 .iter()
                 .map(|email| ("email", &email.name, &email.language)),
+        )
+        .chain(
+            config
+                .slack
+                .iter()
+                .map(|slack| ("slack", &slack.name, &slack.language)),
+        )
+        .chain(
+            config
+                .matrix
+                .iter()
+                .map(|matrix| ("matrix", &matrix.name, &matrix.language)),
+        )
+        .chain(
+            config
+                .generic_webhooks
+                .iter()
+                .map(|hook| ("generic_webhooks", &hook.name, &hook.language)),
         );
     for (kind, name, language) in channels {
         if let Some(language) = language {
@@ -837,6 +1123,28 @@ pub fn validate_notifications(config: &NotificationsConfig) -> Result<(), String
             .iter()
             .map(|email| (email.name.as_str(), email.events.as_slice())),
     )?;
+    check_channels(
+        "slack",
+        config
+            .slack
+            .iter()
+            .map(|slack| (slack.name.as_str(), slack.events.as_slice())),
+    )?;
+    check_channels(
+        "matrix",
+        config
+            .matrix
+            .iter()
+            .map(|matrix| (matrix.name.as_str(), matrix.events.as_slice())),
+    )?;
+    check_channels(
+        "generic_webhooks",
+        config
+            .generic_webhooks
+            .iter()
+            .map(|hook| (hook.name.as_str(), hook.events.as_slice())),
+    )?;
+    validate_hooks(config)?;
     for webhook in &config.discord {
         let name = webhook.name.trim();
         // The URL itself stays out of the message.

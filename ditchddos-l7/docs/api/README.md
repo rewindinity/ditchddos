@@ -26,10 +26,12 @@ per area, so a bot that only reports statistics can hold a token that can do not
 | [general/notifications.md](general/notifications.md) | Discord, ntfy and email channels, attack detection |
 | [general/certificates.md](general/certificates.md) | Certificate and TLS overviews across nodes |
 | [general/backup.md](general/backup.md) | Exports, restore points, imports and the backup schedule |
+| [general/simulation.md](general/simulation.md) | Protection checks: the L3 self-test and short L7 attacks |
 | **Domains** | |
 | [domain/domains.md](domain/domains.md) | Listing, reading, creating, changing and deleting domains; proxy, limits, protocols |
 | [domain/WAF.md](domain/WAF.md) | The WAF of one domain: IP, country, ASN, bot, path, injection and rate rules |
 | [domain/challenge.md](domain/challenge.md) | Challenge types, tiers, proof of work, Turnstile |
+| [domain/api-protection.md](domain/api-protection.md) | API paths, OpenAPI contract, API keys, JWT and limits per caller |
 | [domain/cache.md](domain/cache.md) | Cache rules, compression, cache listing, rule tests and purges |
 | [domain/certificate.md](domain/certificate.md) | The TLS certificate of one domain: ACME, upload, renewal, policy |
 | [domain/edge.md](domain/edge.md) | CORS, header rules and checking them |

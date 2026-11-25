@@ -25,7 +25,7 @@ const MAX_AGENTS_BYTES: usize = 16 * 1024 * 1024;
 const MAX_NAME_COMPONENT_BYTES: usize = 128;
 const MAX_TEMPLATE_DEPTH: usize = 4;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FileKind {
     Geoip,
@@ -44,10 +44,13 @@ pub enum FileKind {
     Certificate,
     /// User-Agent sets, `<category>/<name>.txt` under `agents/`.
     Agents,
+    /// ACME certificates and keys in `certs/acme/`, pushed only to edges that take the
+    /// `certificates` scope.
+    AcmeCertificate,
 }
 
 impl FileKind {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Geoip,
         Self::Malicious,
         Self::Uptime,
@@ -59,6 +62,7 @@ impl FileKind {
         Self::UnderAttack,
         Self::Certificate,
         Self::Agents,
+        Self::AcmeCertificate,
     ];
 
     #[must_use]
@@ -75,6 +79,7 @@ impl FileKind {
             Self::UnderAttack => "under_attack",
             Self::Certificate => "certificate",
             Self::Agents => "agents",
+            Self::AcmeCertificate => "acme_certificate",
         }
     }
 
@@ -91,7 +96,7 @@ impl FileKind {
             Self::Template => MAX_TEMPLATE_BYTES as usize,
             Self::Bans => MAX_BANS_BYTES,
             Self::UnderAttack => MAX_UNDER_ATTACK_BYTES,
-            Self::Certificate => MAX_CERT_BYTES,
+            Self::Certificate | Self::AcmeCertificate => MAX_CERT_BYTES,
             Self::Agents => MAX_AGENTS_BYTES,
         }
     }
@@ -107,6 +112,7 @@ impl FileKind {
             Self::Template => layout.templates_errors_dir(),
             Self::Bans | Self::UnderAttack => layout.state_dir(),
             Self::Certificate => layout.certs_custom_dir(),
+            Self::AcmeCertificate => layout.certs_acme_dir(),
             Self::Agents => layout.agents_dir(),
         }
     }
@@ -143,6 +149,7 @@ impl FileKind {
                 1,
                 has_suffix("pem") || has_suffix("key") || has_suffix("crt"),
             ),
+            Self::AcmeCertificate => (1, has_suffix("pem") || has_suffix("key")),
             Self::Agents => {
                 let mut parts = name.split('/');
                 let category = parts.next().unwrap_or_default();
@@ -185,7 +192,9 @@ impl FileKind {
             Self::Template => true,
             Self::Bans => parse_ban_list(bytes).is_ok(),
             Self::UnderAttack => crate::under_attack::parse_entries(bytes).is_ok(),
-            Self::Certificate => bytes.windows(11).any(|window| window == b"-----BEGIN "),
+            Self::Certificate | Self::AcmeCertificate => {
+                bytes.windows(11).any(|window| window == b"-----BEGIN ")
+            }
             Self::Agents => String::from_utf8_lossy(bytes)
                 .lines()
                 .any(|line| matches!(crate::agents::Pattern::parse(line), Ok(Some(_)))),
@@ -510,6 +519,11 @@ pub(crate) fn atomic_write_private(path: &Path, bytes: &[u8]) -> io::Result<()> 
 
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     write_then_rename(path, bytes, false)
+}
+
+/// A private file replaced in one step, for state that other edges' pushes write.
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_then_rename(path, bytes, true)
 }
 
 fn write_then_rename(path: &Path, bytes: &[u8], private: bool) -> io::Result<()> {

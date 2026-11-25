@@ -72,6 +72,9 @@ fn redact_with(value: &mut Value, marker: &dyn Fn(&Value) -> String) {
     for (list, fields) in [
         ("/notifications/ntfy", &["access_token", "password"][..]),
         ("/notifications/email", &["password"][..]),
+        ("/notifications/slack", &["webhook_url"][..]),
+        ("/notifications/matrix", &["access_token"][..]),
+        ("/notifications/generic_webhooks", &["url", "secret"][..]),
     ] {
         for channel in value
             .pointer_mut(list)
@@ -82,6 +85,25 @@ fn redact_with(value: &mut Value, marker: &dyn Fn(&Value) -> String) {
             for field in fields {
                 redact_at(channel, &[field], marker);
             }
+        }
+    }
+    for hook in value
+        .pointer_mut("/notifications/generic_webhooks")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        redact_header_values(hook.get_mut("headers"), marker);
+    }
+    for sink in value
+        .pointer_mut("/event_export/sinks")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(target) = sink.get_mut("target") {
+            redact_at(target, &["password"], marker);
+            redact_header_values(target.get_mut("headers"), marker);
         }
     }
     for token in value
@@ -99,6 +121,7 @@ fn redact_with(value: &mut Value, marker: &dyn Fn(&Value) -> String) {
         .flatten()
     {
         redact_at(domain, &["challenge", "turnstile_secret_key"], marker);
+        redact_at(domain, &["waf", "api", "auth", "hs256_secret"], marker);
     }
     for source in value
         .pointer_mut("/feeds/sources")
@@ -114,6 +137,36 @@ fn redact_with(value: &mut Value, marker: &dyn Fn(&Value) -> String) {
             redact_at(source, &["url"], marker);
         }
     }
+}
+
+fn redact_header_values(headers: Option<&mut Value>, marker: &dyn Fn(&Value) -> String) {
+    for value in headers
+        .and_then(Value::as_object_mut)
+        .into_iter()
+        .flat_map(|headers| headers.values_mut())
+    {
+        if !value.as_str().is_some_and(str::is_empty) {
+            *value = Value::String(marker(value));
+        }
+    }
+}
+
+fn restore_headers(
+    imported: &mut std::collections::BTreeMap<String, String>,
+    current: Option<&std::collections::BTreeMap<String, String>>,
+) {
+    imported.retain(|name, value| {
+        if value != REDACTED {
+            return true;
+        }
+        match current.and_then(|old| old.get(name)) {
+            Some(old) => {
+                value.clone_from(old);
+                true
+            }
+            None => false,
+        }
+    });
 }
 
 fn is_redacted(value: Option<&str>) -> bool {
@@ -204,6 +257,70 @@ pub(super) fn restore(imported: &mut DitchConfig, current: &DitchConfig) {
                 .and_then(|old| old.password.clone());
         }
     }
+    for slack in &mut imported.notifications.slack {
+        if slack.webhook_url == REDACTED {
+            slack.webhook_url = current
+                .notifications
+                .slack
+                .iter()
+                .find(|old| old.name == slack.name)
+                .map(|old| old.webhook_url.clone())
+                .unwrap_or_default();
+        }
+    }
+    for matrix in &mut imported.notifications.matrix {
+        if matrix.access_token == REDACTED {
+            matrix.access_token = current
+                .notifications
+                .matrix
+                .iter()
+                .find(|old| old.name == matrix.name)
+                .map(|old| old.access_token.clone())
+                .unwrap_or_default();
+        }
+    }
+    for hook in &mut imported.notifications.generic_webhooks {
+        let old = current
+            .notifications
+            .generic_webhooks
+            .iter()
+            .find(|old| old.name == hook.name);
+        if hook.url == REDACTED {
+            hook.url = old.map(|old| old.url.clone()).unwrap_or_default();
+        }
+        if is_redacted(hook.secret.as_deref()) {
+            hook.secret = old.and_then(|old| old.secret.clone());
+        }
+        restore_headers(&mut hook.headers, old.map(|old| &old.headers));
+    }
+    for sink in &mut imported.event_export.sinks {
+        let old = current
+            .event_export
+            .sinks
+            .iter()
+            .find(|old| old.name == sink.name)
+            .map(|old| &old.target);
+        match &mut sink.target {
+            crate::config::ExportTarget::Loki { password, .. } => {
+                if is_redacted(password.as_deref()) {
+                    *password = match old {
+                        Some(crate::config::ExportTarget::Loki { password, .. }) => {
+                            password.clone()
+                        }
+                        _ => None,
+                    };
+                }
+            }
+            crate::config::ExportTarget::Otlp { headers, .. } => {
+                let old = match old {
+                    Some(crate::config::ExportTarget::Otlp { headers, .. }) => Some(headers),
+                    _ => None,
+                };
+                restore_headers(headers, old);
+            }
+            _ => {}
+        }
+    }
     // A token whose digest is gone could never be presented again, so it is dropped.
     imported.panel.api_tokens.retain_mut(|token| {
         if token.digest != REDACTED {
@@ -233,6 +350,19 @@ pub(super) fn restore(imported: &mut DitchConfig, current: &DitchConfig) {
         }
     }
     for domain in &mut imported.domains {
+        let name = normalize_domain(&domain.domain).into_owned();
+        if let Some(crate::config::ApiAuth::Jwt { hs256_secret, .. }) = &mut domain.waf.api.auth
+            && is_redacted(hs256_secret.as_deref())
+        {
+            *hs256_secret = current
+                .domains
+                .iter()
+                .find(|old| normalize_domain(&old.domain) == name)
+                .and_then(|old| match &old.waf.api.auth {
+                    Some(crate::config::ApiAuth::Jwt { hs256_secret, .. }) => hs256_secret.clone(),
+                    _ => None,
+                });
+        }
         let secret = &mut domain.challenge.turnstile_secret_key;
         if is_redacted(secret.as_deref()) {
             let name = normalize_domain(&domain.domain);

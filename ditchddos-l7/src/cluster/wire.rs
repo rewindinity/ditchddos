@@ -1,8 +1,9 @@
 use super::files::FileKind;
-use crate::config::{DitchConfig, XdpLimitsOverride};
+use crate::config::{DitchConfig, SyncScope, XdpLimitsOverride};
 use crate::xdp::{PresetCount, XdpStatus};
 use ring::digest;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 pub(super) const API_PREFIX: &str = "/cluster/v1";
@@ -27,11 +28,24 @@ pub struct NodeState {
     /// and templates are synchronized.
     pub missing_certificates: Vec<String>,
     pub xdp_active: bool,
+    /// What an edge takes from a push; `None` from a node that predates scopes.
+    #[serde(default)]
+    pub accept: Option<Vec<SyncScope>>,
+    /// The source's fingerprint of each scope as this edge last applied it.
+    #[serde(default)]
+    pub applied: BTreeMap<SyncScope, String>,
+    #[serde(default)]
+    pub promoted: bool,
+    /// Scopes of a push that wait for the operator of this edge.
+    #[serde(default)]
+    pub held: Vec<SyncScope>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigReply {
     pub changed: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held: Vec<SyncScope>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

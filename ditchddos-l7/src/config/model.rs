@@ -76,6 +76,12 @@ pub struct DitchConfig {
     pub xdp: XdpConfig,
     pub acme: AcmeConfig,
     pub notifications: super::NotificationsConfig,
+    /// Where events go besides the panel and the notification channels.
+    #[serde(skip_serializing_if = "super::EventExportConfig::is_empty")]
+    pub event_export: super::EventExportConfig,
+    /// Newer OWASP CRS rules than the bundled ones.
+    #[serde(skip_serializing_if = "super::CrsFeedConfig::is_default")]
+    pub crs_feed: super::CrsFeedConfig,
     pub feeds: super::FeedsConfig,
     #[serde(default, skip_serializing_if = "super::AgentsConfig::is_empty")]
     pub agents: super::AgentsConfig,
@@ -134,6 +140,7 @@ impl DitchConfig {
                 ..self.ipv6
             },
             reports: local.reports.clone(),
+            event_export: local.event_export.clone(),
             xdp: XdpConfig {
                 bpf_pin_dir: local.xdp.bpf_pin_dir.clone(),
                 node_limits: local.xdp.node_limits.clone(),
@@ -143,6 +150,9 @@ impl DitchConfig {
                 discord: local.notifications.discord.clone(),
                 ntfy: local.notifications.ntfy.clone(),
                 email: local.notifications.email.clone(),
+                slack: local.notifications.slack.clone(),
+                matrix: local.notifications.matrix.clone(),
+                generic_webhooks: local.notifications.generic_webhooks.clone(),
                 language: local.notifications.language.clone(),
                 ..self.notifications
             },
@@ -204,6 +214,8 @@ impl Default for DitchConfig {
             xdp: XdpConfig::default(),
             acme: AcmeConfig::default(),
             notifications: super::NotificationsConfig::default(),
+            event_export: super::EventExportConfig::default(),
+            crs_feed: super::CrsFeedConfig::default(),
             feeds: super::FeedsConfig::default(),
             agents: super::AgentsConfig::default(),
             under_attack: super::UnderAttackConfig::default(),
@@ -558,8 +570,17 @@ pub struct DomainConfig {
 impl DomainConfig {
     /// Answers to a type the domain no longer demands are refused, so switching types retires the
     /// tokens still in circulation.
+    /// Whether a client may be served `kind` here, which with the managed challenge includes the
+    /// captcha it falls back to.
     #[must_use]
     pub fn offers_challenge(&self, kind: ChallengeType) -> bool {
+        self.offers_exactly(kind)
+            || (kind == self.challenge.managed_fallback
+                && kind != ChallengeType::Managed
+                && self.offers_exactly(ChallengeType::Managed))
+    }
+
+    fn offers_exactly(&self, kind: ChallengeType) -> bool {
         self.challenge.active_type == kind
             || self
                 .waf
@@ -1108,6 +1129,47 @@ pub struct DomainWafConfig {
     /// Forwards everything without WAF rules, challenges or Under Attack. Bans still apply.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub paused: bool,
+    /// What happens to the signatures found for an attack on this domain.
+    #[serde(skip_serializing_if = "AutoSignatureConfig::is_default")]
+    pub auto_signatures: AutoSignatureConfig,
+    /// API paths, their contract, authentication and limits per caller.
+    #[serde(skip_serializing_if = "super::ApiConfig::is_default")]
+    pub api: super::ApiConfig,
+    /// The OWASP CRS subset with anomaly scoring.
+    #[serde(skip_serializing_if = "super::CrsConfig::is_default")]
+    pub crs: super::CrsConfig,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignatureMode {
+    Off,
+    /// Shown in the panel with their expected hit rate, applied only once enabled there.
+    #[default]
+    Suggest,
+    Enforce,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignatureAction {
+    #[default]
+    Challenge,
+    Drop,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AutoSignatureConfig {
+    pub mode: SignatureMode,
+    pub action: SignatureAction,
+}
+
+impl AutoSignatureConfig {
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// When the mode turned on for a domain, what turned it on, and what it demands.
@@ -1175,6 +1237,9 @@ impl Default for DomainWafConfig {
             under_attack: super::UnderAttackOverride::default(),
             active_under_attack: None,
             paused: false,
+            auto_signatures: AutoSignatureConfig::default(),
+            api: super::ApiConfig::default(),
+            crs: super::CrsConfig::default(),
         }
     }
 }
@@ -1510,16 +1575,20 @@ pub enum ChallengeType {
     Color,
     Balloons,
     Turnstile,
+    /// Browser signals scored by the server with a light proof of work: most people pass without
+    /// any action, a doubtful result gets `managed_fallback`.
+    Managed,
 }
 
 impl ChallengeType {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::JsPow,
         Self::TotalBasic,
         Self::Math,
         Self::Color,
         Self::Balloons,
         Self::Turnstile,
+        Self::Managed,
     ];
 
     #[must_use]
@@ -1531,6 +1600,7 @@ impl ChallengeType {
             Self::Color => "color",
             Self::Balloons => "balloons",
             Self::Turnstile => "turnstile",
+            Self::Managed => "managed",
         }
     }
 
@@ -1544,6 +1614,7 @@ impl ChallengeType {
             Self::Color => 3,
             Self::Balloons => 4,
             Self::Turnstile => 5,
+            Self::Managed => 6,
         }
     }
 
@@ -1571,10 +1642,10 @@ impl ChallengeTiers {
 
 impl Default for ChallengeTiers {
     fn default() -> Self {
-        use ChallengeType::{Balloons, Color, JsPow, Math, TotalBasic, Turnstile};
+        use ChallengeType::{Balloons, Color, JsPow, Managed, Math, TotalBasic, Turnstile};
         Self(vec![
             vec![JsPow],
-            vec![TotalBasic],
+            vec![Managed, TotalBasic],
             vec![Math, Color],
             vec![Balloons, Turnstile],
         ])
@@ -1585,7 +1656,19 @@ impl Default for ChallengeTiers {
 impl TryFrom<Vec<Vec<ChallengeType>>> for ChallengeTiers {
     type Error = String;
 
-    fn try_from(levels: Vec<Vec<ChallengeType>>) -> Result<Self, String> {
+    fn try_from(mut levels: Vec<Vec<ChallengeType>>) -> Result<Self, String> {
+        // Tiers written before the managed challenge existed rank it beside the proof of work's
+        // next level, as the default does.
+        if !levels
+            .iter()
+            .flatten()
+            .any(|kind| *kind == ChallengeType::Managed)
+        {
+            let at = usize::from(levels.len() > 1);
+            if let Some(level) = levels.get_mut(at) {
+                level.insert(0, ChallengeType::Managed);
+            }
+        }
         if levels.iter().any(Vec::is_empty) {
             return Err("a challenge tier must name at least one type".to_string());
         }
@@ -1631,6 +1714,8 @@ pub struct ChallengeConfig {
     /// Of this domain's challenge and error pages; `None` follows the global `page_language`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub page_language: Option<String>,
+    /// The interactive challenge a doubtful managed check falls back to.
+    pub managed_fallback: ChallengeType,
 }
 
 impl ChallengeConfig {
@@ -1663,6 +1748,7 @@ impl Default for ChallengeConfig {
             turnstile_site_key: None,
             turnstile_secret_key: None,
             page_language: None,
+            managed_fallback: ChallengeType::Balloons,
         }
     }
 }
@@ -1908,6 +1994,17 @@ pub struct ClusterConfig {
     /// On a worker, the only networks besides loopback that may connect to `api_bind`. Empty lets
     /// anyone connect, and only a peer that recently presented the key gets the reserved slots.
     pub allowed_networks: Vec<String>,
+    /// What this node pushes to each of `worker_nodes` that is another edge, by its URL. A node
+    /// not named here gets the whole shared configuration, as a `--waf-only` worker always has.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub peer_scopes: std::collections::BTreeMap<String, Vec<super::SyncScope>>,
+    /// On a receiving node, the scopes it takes from a push. A `--waf-only` node without it takes
+    /// everything; an `--all` node accepts pushes only with it set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accept: Option<Vec<super::SyncScope>>,
+    /// Config paths always taken from this node, such as `domains.*.mode.backends`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub local_paths: Vec<String>,
 }
 
 impl Default for ClusterConfig {
@@ -1919,6 +2016,9 @@ impl Default for ClusterConfig {
             sync_interval_secs: 60,
             tls: None,
             allowed_networks: Vec::new(),
+            peer_scopes: std::collections::BTreeMap::new(),
+            accept: None,
+            local_paths: Vec::new(),
         }
     }
 }
@@ -1980,6 +2080,12 @@ pub struct XdpConfig {
     pub synproxy: super::SynProxyConfig,
     pub quic: super::XdpQuicConfig,
     pub under_attack: super::XdpUnderAttackConfig,
+    /// With this or `protocols` set, L7 owns the firewall maps and overwrites what
+    /// `ditchddos-xdp firewall` wrote; without both, the CLI keeps them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub firewall: Option<super::FirewallConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub protocols: Option<super::ProtocolsConfig>,
 }
 
 impl XdpConfig {
@@ -2019,6 +2125,8 @@ impl Default for XdpConfig {
             synproxy: super::SynProxyConfig::default(),
             quic: super::XdpQuicConfig::default(),
             under_attack: super::XdpUnderAttackConfig::default(),
+            firewall: None,
+            protocols: None,
         }
     }
 }
@@ -2118,6 +2226,10 @@ mod tests {
         assert!(reordered.satisfies(ChallengeType::Balloons, ChallengeType::Turnstile));
         assert!(reordered.satisfies(ChallengeType::JsPow, ChallengeType::TotalBasic));
         assert!(!reordered.satisfies(ChallengeType::Turnstile, ChallengeType::Math));
+        assert!(
+            reordered.satisfies(ChallengeType::Managed, ChallengeType::Turnstile),
+            "tiers from before the managed challenge rank it on their second level"
+        );
 
         for broken in [
             r#"{ "tiers": [["js_pow"], ["total_basic"], ["math", "color"], ["balloons"]] }"#,
@@ -2134,7 +2246,7 @@ mod tests {
     #[test]
     fn challenge_type_ids_are_stable_and_round_trip() {
         let ids: Vec<u8> = ChallengeType::ALL.iter().map(|kind| kind.id()).collect();
-        assert_eq!(ids, [0, 1, 2, 3, 4, 5]);
+        assert_eq!(ids, [0, 1, 2, 3, 4, 5, 6]);
         for kind in ChallengeType::ALL {
             assert_eq!(ChallengeType::from_id(kind.id()), Some(kind));
             assert_eq!(
@@ -2142,7 +2254,7 @@ mod tests {
                 format!("\"{}\"", kind.as_str())
             );
         }
-        assert_eq!(ChallengeType::from_id(6), None);
+        assert_eq!(ChallengeType::from_id(7), None);
     }
 
     #[test]

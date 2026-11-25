@@ -106,6 +106,12 @@ struct DomainView {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApiKeyRequest {
+    name: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct DomainUpdate {
     domain: DomainConfig,
     revision: Option<String>,
@@ -312,6 +318,9 @@ fn domain_view(
 ) -> Result<DomainView, Refusal> {
     let mut redacted = domain.clone();
     redacted.challenge.turnstile_secret_key = None;
+    if let Some(crate::config::ApiAuth::Jwt { hs256_secret, .. }) = &mut redacted.waf.api.auth {
+        *hs256_secret = None;
+    }
     let counters = counters.unwrap_or_else(|| crate::notify::DomainCounters::local(&domain.domain));
     Ok(DomainView {
         revision: domain_revision(domain)?,
@@ -490,6 +499,7 @@ fn xdp_list(config: &mut DitchConfig, kind: FileKind) -> Option<&mut Vec<String>
         | FileKind::Bans
         | FileKind::UnderAttack
         | FileKind::Certificate
+        | FileKind::AcmeCertificate
         | FileKind::Agents => None,
     }
 }
@@ -810,26 +820,53 @@ impl Panel {
             (_, ["logout" | "password" | "account", ..]) => {
                 Box::pin(self.account_route(method, parts, req, peer)).await
             }
-
-            (&Method::GET, ["metrics", "guide"]) => reply(Ok::<_, Refusal>(self.metrics_guide())),
-            (&Method::GET, ["reports"]) => reply(Ok::<_, Refusal>(self.reports())),
-            (&Method::PUT, ["reports", "settings"]) => match json_body(req).await {
-                Ok(settings) => reply(self.update_report_settings(settings).await),
-                Err(refused) => reply(Err::<(), _>(refused)),
-            },
-            (&Method::GET, ["reports", id]) => reply(self.report(id).await),
-            (&Method::DELETE, ["reports", id]) => reply(self.delete_report(id)),
-
-            (&Method::GET, ["overview"]) => reply(Ok(self.overview(req.uri()).await)),
-            (&Method::GET, ["logs"]) => reply(self.logs(req.uri()).await),
-            (&Method::GET, ["analytics"]) => {
-                let node_wide = grant.is_none_or(|grant| !grant.is_limited());
-                reply(Ok::<_, Refusal>(self.analytics(req.uri(), node_wide).await))
+            (
+                _,
+                ["simulation" | "signatures", ..]
+                | ["domains", _, "api", ..]
+                | ["cluster", "sync" | "preview", ..],
+            )
+            | (_, ["xdp", "captures" | "firewall" | "protocols", ..]) => {
+                Box::pin(self.capability_route(method, parts, req, peer, grant)).await
             }
-            (&Method::GET, ["traffic", "domains"]) => {
-                reply(Ok::<_, Refusal>(self.traffic_by_domain().await))
-            }
+            (
+                _,
+                [
+                    "certificates" | "domains" | "tls" | "under-attack" | "upstreams",
+                    ..,
+                ],
+            ) => Box::pin(self.domain_route(method, parts, req, peer, grant)).await,
+            (
+                _,
+                [
+                    "agents" | "asns" | "bans" | "countries" | "feeds" | "ipsets" | "presets"
+                    | "threats" | "xdp",
+                    ..,
+                ],
+            ) => Box::pin(self.network_route(method, parts, req, peer, grant)).await,
+            (
+                _,
+                ["metrics", "guide"]
+                | [
+                    "activity" | "analytics" | "backup" | "edge" | "logs" | "notifications"
+                    | "overview" | "reports" | "settings" | "templates" | "traffic",
+                    ..,
+                ],
+            ) => Box::pin(self.admin_route(method, parts, req, peer, grant)).await,
+            _ => reply(Err::<(), _>(Refusal::not_found("unknown route"))),
+        }
+    }
 
+    /// Boxed apart from `signed_in_route` for the same reason as `account_route`.
+    async fn domain_route(
+        &self,
+        method: &Method,
+        parts: &[&str],
+        req: Request<Incoming>,
+        _peer: SocketAddr,
+        grant: Option<&TokenGrant>,
+    ) -> ApiResponse {
+        match (method, parts) {
             (&Method::GET, ["domains"]) => reply(self.domains(grant)),
             (&Method::GET, ["domains", name]) => reply(self.domain(name)),
             (&Method::POST, ["domains"]) => reply(self.create_domain(req, grant).await),
@@ -872,91 +909,26 @@ impl Panel {
                 reply(self.domain_certificate(name))
             }
 
-            (&Method::GET, ["settings"]) => reply(Ok(self.settings())),
-            (&Method::PUT, ["settings", "telemetry"]) => {
-                reply(self.update_telemetry(req, grant).await)
-            }
-            (&Method::PUT, ["settings", "xdp"]) => reply(self.update_presets(req).await),
-
             (&Method::GET, ["upstreams"]) => reply(Ok::<_, Refusal>(self.upstreams().await)),
-            (&Method::POST, ["edge", "check"]) => match json_body(req).await {
-                Ok(check) => reply(Self::check_edge(check)),
-                Err(refused) => reply(Err::<(), _>(refused)),
-            },
-            (&Method::PUT, ["settings", "ja4"]) => match json_body(req).await {
-                Ok(update) => reply(self.update_ja4(update).await),
-                Err(refused) => reply(Err::<(), _>(refused)),
-            },
-
-            (&Method::GET, ["settings", "node"]) => reply(Ok::<_, Refusal>(self.node_settings())),
-            (&Method::PUT, ["settings", section]) if NODE_SECTIONS.contains(section) => {
-                self.update_node_section(section, req, peer).await
-            }
-            (&Method::POST, ["settings", "cluster", "rotate-key"]) => {
-                reply(self.rotate_api_key().await)
-            }
             (&Method::GET, ["tls"]) => reply(Ok::<_, Refusal>(self.certificate_overview().await)),
             (&Method::PUT, ["domains", name, "tls"]) => match json_body(req).await {
                 Ok(update) => reply(self.update_tls_policy(name, update).await),
                 Err(refused) => reply(Err::<(), _>(refused)),
             },
-            (&Method::GET, ["activity"]) => reply(self.activity_page(req.uri()).await),
-            (&Method::GET, ["backup", "config"]) => {
-                let redacted = query_param(req.uri(), "redact").as_deref() != Some("false");
-                match self.export_config(redacted) {
-                    Ok(bytes) => download(bytes, "application/json", "ditchddos-config.json"),
-                    Err(refused) => reply(Err::<(), _>(refused)),
-                }
-            }
-            (&Method::GET, ["backup", "archive"]) => {
-                let flag = |name| query_param(req.uri(), name).as_deref() != Some("false");
-                let (redacted, sets, templates) = (flag("redact"), flag("sets"), flag("templates"));
-                match self.export_archive(redacted, sets, templates).await {
-                    Ok(bytes) => download(bytes, "application/gzip", "ditchddos-backup.tar.gz"),
-                    Err(refused) => reply(Err::<(), _>(refused)),
-                }
-            }
-            (&Method::GET, ["backup", "points"]) => reply(Ok::<_, Refusal>(self.restore_points())),
-            (&Method::POST, ["backup", "points"]) => reply(
-                self.create_restore_point(super::restore_points::Origin::Manual)
-                    .await
-                    .map(|_| self.restore_points()),
-            ),
-            (&Method::PUT, ["backup", "schedule"]) => match json_body(req).await {
-                Ok(schedule) => reply(self.save_backup_schedule(schedule).await),
-                Err(refused) => reply(Err::<(), _>(refused)),
-            },
-            (&Method::GET, ["backup", "points", name]) => match self.read_restore_point(name).await
-            {
-                Ok(bytes) => download(bytes, "application/gzip", "ditchddos-restore-point.tar.gz"),
-                Err(refused) => reply(Err::<(), _>(refused)),
-            },
-            (&Method::DELETE, ["backup", "points", name]) => {
-                reply(self.delete_restore_point(name).await)
-            }
-            (&Method::POST, ["backup", "points", name, action @ ("preview" | "apply")]) => {
-                let keep_node = query_param(req.uri(), "keep_node").as_deref() != Some("false");
-                match self.read_restore_point(name).await {
-                    Ok(body) if *action == "preview" => {
-                        reply(self.preview_import(body.into(), keep_node).await)
-                    }
-                    Ok(body) => reply(self.apply_import(body.into(), keep_node).await),
-                    Err(refused) => reply(Err::<(), _>(refused)),
-                }
-            }
-            (&Method::POST, ["backup", action @ ("preview" | "apply")]) => {
-                let keep_node = query_param(req.uri(), "keep_node").as_deref() != Some("false");
-                let body = match read_body(req.into_body(), super::backup::MAX_IMPORT_BYTES).await {
-                    Ok(body) => body,
-                    Err(refused) => return reply(Err::<(), _>(refused)),
-                };
-                if *action == "preview" {
-                    reply(self.preview_import(body, keep_node).await)
-                } else {
-                    reply(self.apply_import(body, keep_node).await)
-                }
-            }
+            _ => reply(Err::<(), _>(Refusal::not_found("unknown route"))),
+        }
+    }
 
+    /// Boxed apart from `signed_in_route` for the same reason as `account_route`.
+    async fn network_route(
+        &self,
+        method: &Method,
+        parts: &[&str],
+        req: Request<Incoming>,
+        peer: SocketAddr,
+        _grant: Option<&TokenGrant>,
+    ) -> ApiResponse {
+        match (method, parts) {
             (&Method::GET, ["xdp"]) => reply(self.xdp().await),
             (&Method::PUT, ["xdp", "limits"]) => match json_body(req).await {
                 Ok(update) => reply(self.update_limits(update).await),
@@ -1065,20 +1037,6 @@ impl Panel {
                 Ok(selection) => reply(self.forget_threats(&selection)),
                 Err(refused) => reply(Err::<(), _>(refused)),
             },
-            (&Method::PUT, ["settings", "scan"]) => {
-                match json_body::<crate::config::ScanProtectionConfig>(req).await {
-                    Ok(update) => reply(self.update_scan_protection(update).await),
-                    Err(refused) => reply(Err::<(), _>(refused)),
-                }
-            }
-            (&Method::PUT, ["settings", "pages"]) => match json_body::<PagesSettings>(req).await {
-                Ok(update) => reply(self.update_pages(update).await),
-                Err(refused) => reply(Err::<(), _>(refused)),
-            },
-            (&Method::PUT, ["settings", "threats"]) => match json_body(req).await {
-                Ok(update) => reply(self.update_threat_settings(update).await),
-                Err(refused) => reply(Err::<(), _>(refused)),
-            },
             (&Method::GET, ["agents"]) => reply(Ok(self.agents_view())),
             (&Method::PUT, ["agents", "sources"]) => match json_body(req).await {
                 Ok(settings) => reply(self.save_agent_sources(settings).await),
@@ -1107,9 +1065,6 @@ impl Panel {
                 reply(self.set_ip_set_xdp(category, &file, req).await)
             }
 
-            (&Method::GET, ["templates", name @ ..]) => reply(self.read_template(name).await),
-            (&Method::PUT, ["templates", name @ ..]) => reply(self.write_template(name, req).await),
-
             (&Method::GET, ["bans"]) => reply(Ok(self.bans(req.uri()).await)),
             (&Method::GET, ["bans", "manual"]) => reply(Ok(self.manual_bans())),
             (&Method::POST, ["bans"]) => match json_body(req).await {
@@ -1127,6 +1082,138 @@ impl Panel {
             (&Method::DELETE, ["bans", target @ ..]) if matches!(target.len(), 1 | 2) => {
                 reply(self.remove_ban(&target.join("/")).await)
             }
+            (&Method::DELETE, ["presets", "manual"]) => reply(self.flush_manual().await),
+            (&Method::DELETE, ["presets", preset]) => reply(self.flush_preset(preset).await),
+
+            _ => reply(Err::<(), _>(Refusal::not_found("unknown route"))),
+        }
+    }
+
+    /// Boxed apart from `signed_in_route` for the same reason as `account_route`.
+    async fn admin_route(
+        &self,
+        method: &Method,
+        parts: &[&str],
+        req: Request<Incoming>,
+        peer: SocketAddr,
+        grant: Option<&TokenGrant>,
+    ) -> ApiResponse {
+        match (method, parts) {
+            (&Method::GET, ["metrics", "guide"]) => reply(Ok::<_, Refusal>(self.metrics_guide())),
+            (&Method::GET, ["reports"]) => reply(Ok::<_, Refusal>(self.reports())),
+            (&Method::PUT, ["reports", "settings"]) => match json_body(req).await {
+                Ok(settings) => reply(self.update_report_settings(settings).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::GET, ["reports", id]) => reply(self.report(id).await),
+            (&Method::DELETE, ["reports", id]) => reply(self.delete_report(id)),
+
+            (&Method::GET, ["overview"]) => reply(Ok(self.overview(req.uri()).await)),
+            (&Method::GET, ["logs"]) => reply(self.logs(req.uri()).await),
+            (&Method::GET, ["analytics"]) => {
+                let node_wide = grant.is_none_or(|grant| !grant.is_limited());
+                reply(Ok::<_, Refusal>(self.analytics(req.uri(), node_wide).await))
+            }
+            (&Method::GET, ["traffic", "domains"]) => {
+                reply(Ok::<_, Refusal>(self.traffic_by_domain().await))
+            }
+
+            (&Method::GET, ["settings"]) => reply(Ok(self.settings())),
+            (&Method::PUT, ["settings", "telemetry"]) => {
+                reply(self.update_telemetry(req, grant).await)
+            }
+            (&Method::PUT, ["settings", "xdp"]) => reply(self.update_presets(req).await),
+
+            (&Method::POST, ["edge", "check"]) => match json_body(req).await {
+                Ok(check) => reply(Self::check_edge(check)),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::PUT, ["settings", "ja4"]) => match json_body(req).await {
+                Ok(update) => reply(self.update_ja4(update).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+
+            (&Method::GET, ["settings", "node"]) => reply(Ok::<_, Refusal>(self.node_settings())),
+            (&Method::PUT, ["settings", section]) if NODE_SECTIONS.contains(section) => {
+                self.update_node_section(section, req, peer).await
+            }
+            (&Method::POST, ["settings", "cluster", "rotate-key"]) => {
+                reply(self.rotate_api_key().await)
+            }
+            (&Method::GET, ["activity"]) => reply(self.activity_page(req.uri()).await),
+            (&Method::GET, ["backup", "config"]) => {
+                let redacted = query_param(req.uri(), "redact").as_deref() != Some("false");
+                match self.export_config(redacted) {
+                    Ok(bytes) => download(bytes, "application/json", "ditchddos-config.json"),
+                    Err(refused) => reply(Err::<(), _>(refused)),
+                }
+            }
+            (&Method::GET, ["backup", "archive"]) => {
+                let flag = |name| query_param(req.uri(), name).as_deref() != Some("false");
+                let (redacted, sets, templates) = (flag("redact"), flag("sets"), flag("templates"));
+                match self.export_archive(redacted, sets, templates).await {
+                    Ok(bytes) => download(bytes, "application/gzip", "ditchddos-backup.tar.gz"),
+                    Err(refused) => reply(Err::<(), _>(refused)),
+                }
+            }
+            (&Method::GET, ["backup", "points"]) => reply(Ok::<_, Refusal>(self.restore_points())),
+            (&Method::POST, ["backup", "points"]) => reply(
+                self.create_restore_point(super::restore_points::Origin::Manual)
+                    .await
+                    .map(|_| self.restore_points()),
+            ),
+            (&Method::PUT, ["backup", "schedule"]) => match json_body(req).await {
+                Ok(schedule) => reply(self.save_backup_schedule(schedule).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::GET, ["backup", "points", name]) => match self.read_restore_point(name).await
+            {
+                Ok(bytes) => download(bytes, "application/gzip", "ditchddos-restore-point.tar.gz"),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::DELETE, ["backup", "points", name]) => {
+                reply(self.delete_restore_point(name).await)
+            }
+            (&Method::POST, ["backup", "points", name, action @ ("preview" | "apply")]) => {
+                let keep_node = query_param(req.uri(), "keep_node").as_deref() != Some("false");
+                match self.read_restore_point(name).await {
+                    Ok(body) if *action == "preview" => {
+                        reply(self.preview_import(body.into(), keep_node).await)
+                    }
+                    Ok(body) => reply(self.apply_import(body.into(), keep_node).await),
+                    Err(refused) => reply(Err::<(), _>(refused)),
+                }
+            }
+            (&Method::POST, ["backup", action @ ("preview" | "apply")]) => {
+                let keep_node = query_param(req.uri(), "keep_node").as_deref() != Some("false");
+                let body = match read_body(req.into_body(), super::backup::MAX_IMPORT_BYTES).await {
+                    Ok(body) => body,
+                    Err(refused) => return reply(Err::<(), _>(refused)),
+                };
+                if *action == "preview" {
+                    reply(self.preview_import(body, keep_node).await)
+                } else {
+                    reply(self.apply_import(body, keep_node).await)
+                }
+            }
+
+            (&Method::PUT, ["settings", "scan"]) => {
+                match json_body::<crate::config::ScanProtectionConfig>(req).await {
+                    Ok(update) => reply(self.update_scan_protection(update).await),
+                    Err(refused) => reply(Err::<(), _>(refused)),
+                }
+            }
+            (&Method::PUT, ["settings", "pages"]) => match json_body::<PagesSettings>(req).await {
+                Ok(update) => reply(self.update_pages(update).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::PUT, ["settings", "threats"]) => match json_body(req).await {
+                Ok(update) => reply(self.update_threat_settings(update).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::GET, ["templates", name @ ..]) => reply(self.read_template(name).await),
+            (&Method::PUT, ["templates", name @ ..]) => reply(self.write_template(name, req).await),
+
             (&Method::GET, ["notifications"]) => reply(Ok(self.notifications())),
             (&Method::PUT, ["notifications"]) => match json_body(req).await {
                 Ok(update) => reply(self.update_notifications(update).await),
@@ -1146,9 +1233,90 @@ impl Panel {
                 }
             }
 
-            (&Method::DELETE, ["presets", "manual"]) => reply(self.flush_manual().await),
-            (&Method::DELETE, ["presets", preset]) => reply(self.flush_preset(preset).await),
+            _ => reply(Err::<(), _>(Refusal::not_found("unknown route"))),
+        }
+    }
 
+    /// Boxed apart from `signed_in_route` for the same reason as `account_route`.
+    async fn capability_route(
+        &self,
+        method: &Method,
+        parts: &[&str],
+        req: Request<Incoming>,
+        peer: SocketAddr,
+        grant: Option<&TokenGrant>,
+    ) -> ApiResponse {
+        match (method, parts) {
+            (&Method::POST, ["domains", name, "api", "openapi"]) => {
+                match json_body::<serde_json::Value>(req).await {
+                    Ok(document) => reply(self.import_openapi(name, &document, grant).await),
+                    Err(refused) => reply(Err::<(), _>(refused)),
+                }
+            }
+            (&Method::POST, ["domains", name, "api", "keys"]) => match json_body(req).await {
+                Ok(request) => reply(self.create_api_key(name, request, grant).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::GET, ["simulation"]) => reply(self.simulation_view(req.uri()).await),
+            (&Method::POST, ["simulation"]) => match json_body(req).await {
+                Ok(start) => reply(self.start_simulation(start).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::POST, ["simulation", "abort"]) => match json_body(req).await {
+                Ok(abort) => reply(self.abort_simulation(abort).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::GET, ["signatures"]) => reply(Ok::<_, Refusal>(
+                crate::waf::signatures::global()
+                    .list()
+                    .into_iter()
+                    .filter(|entry| grant.is_none_or(|grant| grant.covers(&entry.domain)))
+                    .collect::<Vec<_>>(),
+            )),
+            (&Method::POST, ["signatures", domain, id, "enforce"]) => reply(self.signature_change(
+                grant,
+                domain,
+                id,
+                crate::waf::signatures::Signatures::enforce,
+            )),
+            (&Method::DELETE, ["signatures", domain, id]) => reply(self.signature_change(
+                grant,
+                domain,
+                id,
+                crate::waf::signatures::Signatures::remove,
+            )),
+            (&Method::GET, ["cluster", "sync"]) => reply(self.sync_view().await),
+            (&Method::POST, ["cluster", "sync", "promote"]) => reply(self.promote(true).await),
+            (&Method::POST, ["cluster", "sync", "demote"]) => reply(self.promote(false).await),
+            (&Method::POST, ["cluster", "sync", "held"]) => match json_body(req).await {
+                Ok(accept) => reply(self.accept_held(accept).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::DELETE, ["cluster", "sync", "held"]) => reply(self.discard_held().await),
+            (&Method::GET, ["cluster", "preview"]) => {
+                let node = query_param(req.uri(), "node").unwrap_or_default();
+                reply(self.sync_preview(&node))
+            }
+            (&Method::GET, ["xdp", "captures"]) => reply(Ok::<_, Refusal>(self.capture_view())),
+            (&Method::POST, ["xdp", "captures"]) => match json_body(req).await {
+                Ok(request) => reply(self.start_capture(request)),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::GET, ["xdp", "captures", name]) => match self.capture_file(name).await {
+                Ok(bytes) => download(bytes, "application/vnd.tcpdump.pcap", name),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::DELETE, ["xdp", "captures", name]) => reply(self.delete_capture(name)),
+            (&Method::GET, ["xdp", "firewall"]) => reply(self.firewall_view().await),
+            (&Method::PUT, ["xdp", "firewall"]) => match json_body(req).await {
+                Ok(update) => reply(self.update_firewall(update, peer.ip()).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::POST, ["xdp", "firewall", "confirm"]) => reply(self.confirm_firewall().await),
+            (&Method::PUT, ["xdp", "protocols"]) => match json_body(req).await {
+                Ok(update) => reply(self.update_protocols(update).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
             _ => reply(Err::<(), _>(Refusal::not_found("unknown route"))),
         }
     }
@@ -1603,6 +1771,113 @@ impl Panel {
         Ok(json!({}))
     }
 
+    async fn import_openapi(
+        &self,
+        name: &str,
+        document: &serde_json::Value,
+        grant: Option<&TokenGrant>,
+    ) -> Result<serde_json::Value, Refusal> {
+        if grant.is_some_and(|grant| !grant.covers(name)) {
+            return Err(Refusal::new(
+                StatusCode::FORBIDDEN,
+                "this token does not cover the domain",
+            ));
+        }
+        let bytes = serde_json::to_vec(document).map_err(Refusal::internal)?;
+        let endpoints = crate::apiguard::openapi::import(&bytes).map_err(Refusal::unprocessable)?;
+        let count = endpoints.len();
+        let name = name.to_owned();
+        self.edit_config_noted(
+            Some(format!("Imported {count} API operations for {name}")),
+            move |config| {
+                let index = find_domain_index(config, &name)?;
+                config.domains[index].waf.api.endpoints = endpoints;
+                Ok(())
+            },
+        )
+        .await?;
+        Ok(json!({ "endpoints": count }))
+    }
+
+    /// Makes a key, stores only its digest, and shows it this once.
+    async fn create_api_key(
+        &self,
+        name: &str,
+        request: ApiKeyRequest,
+        grant: Option<&TokenGrant>,
+    ) -> Result<serde_json::Value, Refusal> {
+        if grant.is_some_and(|grant| !grant.covers(name)) {
+            return Err(Refusal::new(
+                StatusCode::FORBIDDEN,
+                "this token does not cover the domain",
+            ));
+        }
+        let label = request.name.trim().to_owned();
+        if label.is_empty() || label.len() > 64 {
+            return Err(Refusal::unprocessable(
+                "a key needs a name of 1 to 64 characters",
+            ));
+        }
+        let mut raw = [0u8; 32];
+        ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut raw)
+            .map_err(|_| Refusal::internal("no randomness"))?;
+        let key = format!(
+            "dk_{}",
+            base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, raw)
+        );
+        let entry = crate::config::ApiKeyEntry {
+            name: label.clone(),
+            sha256: crate::cluster::sha256_hex(key.as_bytes()),
+        };
+        let domain = name.to_owned();
+        self.edit_config_noted(
+            Some(format!("Created API key {label} for {domain}")),
+            move |config| {
+                let index = find_domain_index(config, &domain)?;
+                let auth = &mut config.domains[index].waf.api.auth;
+                match auth {
+                    Some(crate::config::ApiAuth::ApiKey { keys, .. }) => {
+                        keys.retain(|existing| existing.name != entry.name);
+                        keys.push(entry);
+                    }
+                    _ => {
+                        *auth = Some(crate::config::ApiAuth::ApiKey {
+                            header: "x-api-key".to_string(),
+                            keys: vec![entry],
+                        });
+                    }
+                }
+                Ok(())
+            },
+        )
+        .await?;
+        Ok(json!({ "name": label, "key": key }))
+    }
+
+    fn signature_change(
+        &self,
+        grant: Option<&TokenGrant>,
+        domain: &str,
+        id: &str,
+        change: fn(&crate::waf::signatures::Signatures, &str, &str) -> bool,
+    ) -> Result<serde_json::Value, Refusal> {
+        if grant.is_some_and(|grant| !grant.covers(domain)) {
+            return Err(Refusal::new(
+                StatusCode::FORBIDDEN,
+                "this token does not cover the domain",
+            ));
+        }
+        if !change(crate::waf::signatures::global(), domain, id) {
+            return Err(Refusal::not_found("no such signature"));
+        }
+        self.activity.record(
+            super::activity::ActivityKind::Config,
+            format!("Changed attack signature {id} of {domain}"),
+            Vec::new(),
+        );
+        Ok(serde_json::json!({ "domain": domain, "id": id }))
+    }
+
     pub(super) async fn edit_config(
         &self,
         change: impl FnOnce(&mut DitchConfig) -> Result<(), Refusal>,
@@ -1622,6 +1897,7 @@ impl Panel {
         let mut next = (*before).clone();
         change(&mut next)?;
         validate_config(&next).map_err(Refusal::unprocessable)?;
+        self.check_managed(&before, &next)?;
         self.activity.record_config(&before, &next, note);
 
         let applied = self
@@ -1723,6 +1999,21 @@ impl Panel {
                     Some(key) if key.is_empty() => None,
                     some => some,
                 };
+
+            if let (
+                Some(crate::config::ApiAuth::Jwt { hs256_secret, .. }),
+                Some(crate::config::ApiAuth::Jwt {
+                    hs256_secret: stored,
+                    ..
+                }),
+            ) = (&mut replacement.waf.api.auth, &current.waf.api.auth)
+            {
+                match hs256_secret.as_deref() {
+                    None => hs256_secret.clone_from(stored),
+                    Some("") => *hs256_secret = None,
+                    Some(_) => {}
+                }
+            }
 
             check_domain(&replacement, config, Some(index))?;
             let trusted_before = crate::xdp::monitors_pass_by_address(config);
@@ -2159,6 +2450,7 @@ impl Panel {
                     | FileKind::Bans
                     | FileKind::UnderAttack
                     | FileKind::Certificate
+                    | FileKind::AcmeCertificate
                     | FileKind::Agents => (None, None),
                 };
                 let file = set

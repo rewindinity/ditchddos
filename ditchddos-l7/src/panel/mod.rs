@@ -19,7 +19,9 @@ mod reports;
 mod restore_points;
 mod secrets;
 mod settings;
+mod simulation;
 mod stats;
+mod sync;
 mod threats;
 pub(crate) mod tls;
 mod tokens;
@@ -168,6 +170,7 @@ pub(crate) struct Panel {
     panel_cert: Option<Arc<tls::PanelCertResolver>>,
     under_attack: crate::under_attack::UnderAttack,
     token_use: tokens::TokenUse,
+    firewall_confirmation: xdp::FirewallConfirmation,
 }
 
 pub struct PanelServer {
@@ -176,6 +179,7 @@ pub struct PanelServer {
     task: JoinHandle<()>,
     sampler: JoinHandle<()>,
     restore_points: JoinHandle<()>,
+    firewall_watch: JoinHandle<()>,
     notifier: NotifierService,
     tls: Option<tls::TlsRefresh>,
 }
@@ -298,6 +302,7 @@ impl PanelServer {
             panel_cert: panel_tls.as_ref().map(|panel_tls| panel_tls.resolver()),
             under_attack,
             token_use: tokens::TokenUse::default(),
+            firewall_confirmation: xdp::FirewallConfirmation::default(),
         });
 
         let limits = AdminLimits {
@@ -309,6 +314,7 @@ impl PanelServer {
         let admission: Arc<dyn Admission> = Arc::clone(&panel) as Arc<dyn Admission>;
         let restore_points =
             restore_points::spawn_schedule(Arc::clone(&panel), shutdown_rx.clone());
+        let firewall_watch = xdp::spawn_firewall_watch(Arc::clone(&panel), shutdown_rx.clone());
         let task = tokio::spawn(run_admin_listener(
             listener,
             acceptor,
@@ -328,6 +334,7 @@ impl PanelServer {
             task,
             sampler,
             restore_points,
+            firewall_watch,
             notifier: notifier_service,
             tls: panel_tls.map(|panel_tls| panel_tls.spawn(context_engine)),
         })
@@ -343,6 +350,7 @@ impl PanelServer {
         let _ = self.task.await;
         let _ = self.sampler.await;
         let _ = self.restore_points.await;
+        let _ = self.firewall_watch.await;
         self.notifier.shutdown().await;
         if let Some(tls) = self.tls {
             tls.shutdown().await;

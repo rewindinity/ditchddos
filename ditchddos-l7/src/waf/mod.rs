@@ -1,5 +1,6 @@
 mod antibot;
 mod body;
+pub mod crs;
 mod decode;
 mod expression;
 mod induced;
@@ -10,6 +11,7 @@ mod path;
 mod policy;
 mod rate_limit;
 mod scan;
+pub mod signatures;
 mod trust;
 mod under_attack;
 mod unsolved;
@@ -228,6 +230,8 @@ impl WafEngine {
             .with_ip_sets(ip_sets)
             .with_rule(ExpressionFilter)
             .with_rule(NetworkFilter)
+            .with_rule(crate::apiguard::ApiFilter)
+            .with_rule(crs::CrsFilter)
             .with_rule(AntiBotFilter::new())
             .with_rule(PathFilter)
             .with_rule(RateLimitFilter::new())
@@ -468,6 +472,7 @@ impl WafEngine {
         };
         let decision = self
             .evaluate(&request)
+            .or_else(|| signatures::global().evaluate(&request))
             .or_else(|| {
                 request.policy.and_then(|policy| {
                     policy
@@ -633,6 +638,29 @@ impl WafEngine {
             Some(response) => Err(Box::new((response, decision))),
             None => Ok(req),
         }
+    }
+}
+
+impl WafEngine {
+    /// The OWASP CRS subset over a form or JSON body, which [`crs::CrsFilter`] left for here.
+    pub(crate) async fn inspect_crs_body(
+        &self,
+        req: Request<ReqBody>,
+        ctx: &RequestContext,
+        earlier: Option<&WafDecision>,
+    ) -> Result<Request<ReqBody>, Box<(Response<RespBody>, WafDecision)>> {
+        let (req, decision) = match crs::inspect_body(req, ctx, earlier).await {
+            Ok(req) => return Ok(req),
+            Err(refused) => *refused,
+        };
+        let compiled = self.policies.for_config(ctx.config_arc());
+        let response = self.respond(&decision, &req, ctx, &compiled).unwrap_or_else(|| {
+            let mut response =
+                Response::new(crate::server::handler::full_response_body("Forbidden\n"));
+            *response.status_mut() = StatusCode::FORBIDDEN;
+            response
+        });
+        Err(Box::new((response, decision)))
     }
 }
 

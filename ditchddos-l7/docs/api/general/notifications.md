@@ -1,6 +1,7 @@
 # Notifications
 
-The panel sends alerts to Discord webhooks, ntfy topics and email. The channels stay on the panel
+The panel sends alerts to Discord webhooks, Slack, Matrix rooms, ntfy topics, email and generic
+JSON webhooks. The channels stay on the panel
 node, so a cluster push never carries a webhook URL, token or SMTP password. `attack_detection` is
 shared with every node, since each WAF node detects attacks for itself.
 
@@ -58,6 +59,9 @@ Replaces the channel lists and, optionally, the detection settings and alert lan
 | `webhooks` | array | Required; the Discord webhooks |
 | `ntfy` | array | Optional; left out keeps the stored list |
 | `email` | array | Optional; left out keeps the stored list |
+| `slack` | array | Optional; left out keeps the stored list |
+| `matrix` | array | Optional; left out keeps the stored list |
+| `generic_webhooks` | array | Optional; left out keeps the stored list |
 | `attack_detection` | object | Optional |
 | `language` | string | Optional; default alert language |
 
@@ -101,6 +105,64 @@ without it.
 | `from` | Sender address |
 | `to` | Recipients |
 
+### Slack
+
+| Field | Meaning |
+|---|---|
+| `name`, `previous_name`, `events`, `domains`, `language` | As for Discord |
+| `webhook_url` | `https://hooks.slack.com/services/…`, write-only (`url_set` in the reply) |
+| `mentions` | `<@U…>`, `<!subteam^S…>`, `<!here>` or `<!channel>`, pinged with attacks and alerts |
+
+Messages use Block Kit: a header, the text, the fields and the mentions.
+
+### Matrix
+
+| Field | Meaning |
+|---|---|
+| `name`, `previous_name`, `events`, `domains`, `language` | As for Discord |
+| `homeserver_url` | Such as `https://matrix.org`; private addresses as for ntfy |
+| `access_token` | Of an account that joined the room; write-only (`token_set`), kept only for the same homeserver |
+| `room_id` | `!opaque:server` |
+| `mentions` | User ids such as `@admin:example.org`, sent in `m.mentions` |
+
+Each message is a `m.room.message` with a plain `body` and an HTML `formatted_body`. Its
+transaction id is fixed when the message is queued, so a retry never posts it twice.
+
+### Generic webhook
+
+| Field | Meaning |
+|---|---|
+| `name`, `previous_name`, `events`, `domains`, `language` | As for Discord |
+| `url` | Any `http://` or `https://` address without credentials; write-only (`url_set`) |
+| `method` | `POST` (default) or `PUT` |
+| `headers` | Extra headers, such as `Authorization`; values are write-only (`header_names` in the reply), and an empty value keeps the stored one |
+| `secret` | Signs each request; `clear_secret: true` removes it |
+
+The body is JSON:
+
+```json
+{
+  "version": 1,
+  "event": "attack_l7",
+  "domain": "shop.example",
+  "node": "edge-pl",
+  "severity": "alert",
+  "title": "Attack on shop.example",
+  "text": "Started 2025-11-11 11:00 UTC.\nRequests/s: 1 200",
+  "fields": [ { "name": "Requests/s", "value": "1 200" } ],
+  "sent_at": 1762858800
+}
+```
+
+`event` and `domain` are `null` for a test message; `severity` is `alert`, `warning`, `resolved` or
+`info`. With a `secret`, every request carries `X-Ditch-Timestamp` (Unix seconds) and
+`X-Ditch-Signature: sha256=<hex>`, the HMAC-SHA256 under the secret of the timestamp, a dot and the
+raw body. A receiver recomputes it and rejects a timestamp older than a few minutes against replay:
+
+```python
+expected = "sha256=" + hmac.new(secret, f"{ts}.".encode() + body, hashlib.sha256).hexdigest()
+```
+
 Reply: the body of `GET /api/notifications`. Errors: `422` a channel without its URL or secret, a
 duplicate name, or an unknown event.
 
@@ -124,7 +186,7 @@ Sends a test message. With no body, to every channel.
 
 | Field | Meaning |
 |---|---|
-| `channel` | Optional: `discord`, `ntfy` or `email` |
+| `channel` | Optional: `discord`, `ntfy`, `email`, `slack`, `matrix` or `webhook` |
 | `name` | Optional: one channel by name |
 
 ```json

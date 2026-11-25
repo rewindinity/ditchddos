@@ -3,6 +3,7 @@ import { el } from "../dom.js";
 import { ago, bytes } from "../format.js";
 import { ACCENTS, THEMES, WIDTHS, choose, chooseLanguage, current } from "../theme.js";
 import { telemetrySection } from "./logs.js";
+import { receiverSection, workerScopes } from "./edgesync.js";
 import {
   button,
   confirmDialog,
@@ -119,6 +120,8 @@ function clusterSection(settings, reload) {
     api_bind: cluster.api_bind,
     sync_interval_secs: cluster.sync_interval_secs,
     tls: cluster.tls ? { ...cluster.tls } : { cert_path: null, key_path: null, ca_path: null },
+    peer_scopes: structuredClone(cluster.peer_scopes ?? {}),
+    redraw: () => drawWorkers(),
   };
   const workers = el("div");
   let adding = "";
@@ -133,7 +136,8 @@ function clusterSection(settings, reload) {
               { title: t("Node"), cell: (url) => statuses.get(url)?.node_id ?? "" },
               { title: t("State"), cell: (url) => nodeState(statuses.get(url)) },
               { title: t("Last in sync"), cell: (url) => ago(statuses.get(url)?.last_success_unix_secs) },
-              { title: t("Details"), cell: (url) => statuses.get(url)?.error ?? "" },
+              { title: t("Details"), cell: (url) => [statuses.get(url)?.error ?? "", ...(statuses.get(url)?.warnings ?? []).map((line) => el("p.hint", line))] },
+              { title: t("What it gets"), cell: (url) => workerScopes(cluster, draft, url) },
               {
                 title: "",
                 cell: (url) => button("", async () => {
@@ -196,7 +200,8 @@ function clusterSection(settings, reload) {
     el("div.field-grid", tlsPath("cert_path", t("Certificate")), tlsPath("key_path", t("Private key")), tlsPath("ca_path", t("CA that signs the other side"))),
     saveButton(t("Save cluster settings"), async () => {
       const tls = Object.values(draft.tls).some(Boolean) ? draft.tls : null;
-      await api.updateNodeSection("cluster", { ...draft, tls });
+      const { redraw, ...body } = draft;
+      await api.updateNodeSection("cluster", { ...body, tls, accept: cluster.accept ?? null, local_paths: cluster.local_paths ?? [] });
       toast(t("Cluster settings saved"));
       await reload();
     }),
@@ -596,6 +601,7 @@ export async function render(root) {
       scanSection(shared.scan_protection, reload),
       threatsSection(shared.threats, reload),
       clusterSection(settings, reload),
+      settings.mode === "All" || settings.mode === "WafOnly" ? receiverSection(settings.cluster, reload) : "",
       listenersSection(settings, reload),
       ipv6Section(settings, reload),
       panelSection(settings, reload),

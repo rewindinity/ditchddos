@@ -50,10 +50,14 @@ pub enum ApiArea {
     Settings,
     System,
     Backup,
+    /// Packet captures, which hold the first bytes of other people's packets.
+    Captures,
+    /// Starting attack simulations against this node or a peer.
+    Simulation,
 }
 
 impl ApiArea {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 17] = [
         Self::Stats,
         Self::Reports,
         Self::Activity,
@@ -69,6 +73,8 @@ impl ApiArea {
         Self::Settings,
         Self::System,
         Self::Backup,
+        Self::Captures,
+        Self::Simulation,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -88,6 +94,8 @@ impl ApiArea {
             Self::Settings => "settings",
             Self::System => "system",
             Self::Backup => "backup",
+            Self::Captures => "captures",
+            Self::Simulation => "simulation",
         }
     }
 }

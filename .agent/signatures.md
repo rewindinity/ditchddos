@@ -72,6 +72,31 @@ L27 impl Pattern
   L115 fn line(&self) -> String
   L128 fn regex_source(&self) -> Option<String>
 
+### ditchddos-l7/src/apiguard/jwt.rs
+L19 enum PublicKey
+L56 fn parse_jwks(bytes: &[u8]) -> Vec<(Option<String>, PublicKey)>
+L94 fn store_jwks(url: &str, keys: Vec<(Option<String>, PublicKey)>)
+L105 async fn refresh(url: &str) -> Result<usize, String>
+L175 struct Expect<'a>
+L192 fn verify(token: &str, expect: &Expect<'_>, now: u64) -> Result<String, String>
+
+### ditchddos-l7/src/apiguard/mod.rs
+L17 const RULE_PREFIX: &str
+L21 enum Refusal
+L29 impl Refusal
+  L31 const fn status(&self) -> StatusCode
+L265 struct ApiFilter
+L267 impl WafRule for ApiFilter
+L303 async fn inspect_body(req: Request<ReqBody>, ctx: &RequestContext) -> Result<Request<ReqBody>, Box<(Response<RespBody>, WafDecision)>>
+L367 fn spawn_jwks_refresh(engine: crate::config::ConfigEngine) -> tokio::task::JoinHandle<()>
+
+### ditchddos-l7/src/apiguard/openapi.rs
+L14 fn import(document: &[u8]) -> Result<Vec<ApiEndpoint>, String>
+
+### ditchddos-l7/src/apiguard/schema.rs
+L7 const MAX_DEPTH: usize
+L31 fn validate(value: &Value, schema: &BodySchema) -> Result<(), String>
+
 ### ditchddos-l7/src/bans/mod.rs
 L26 const MAX_NOTE_CHARS: usize
 L27 const MAX_MANUAL_BANS: usize
@@ -165,15 +190,15 @@ L498 impl<'a> ClearanceCheck<'a>
   L568 fn refresh(&self) -> Option<HeaderValue>
 
 ### ditchddos-l7/src/challenge/mod.rs
-L25 fn is_verify_path(path: &str) -> bool
-L34 (crate) fn challenge_response(key: Option<&ClearanceKey>, req: &Request<ReqBody>, ctx: &RequestContext, demand: Option<ChallengeType>) -> Response<RespBody>
+L26 fn is_verify_path(path: &str) -> bool
+L35 (crate) fn challenge_response(key: Option<&ClearanceKey>, req: &Request<ReqBody>, ctx: &RequestContext, demand: Option<ChallengeType>) -> Response<RespBody>
 
 ### ditchddos-l7/src/challenge/pow.rs
 L22 const VERIFY_POW_PATH: &str
-L109 impl ClearanceKey
-  L113 fn mint_salt(&self, binding: &ClientBinding<'_>, zeros: u8, target: ChallengeType, now: u64) -> Option<String>
-  L142 fn verify_proof(&self, salt: &str, nonce: &str, binding: &ClientBinding<'_>, required_zeros: u8, now: u64) -> Option<ChallengeType>
-L274 (crate) async fn verify_pow(key: Option<&ClearanceKey>, req: Request<ReqBody>, ctx: &RequestContext) -> Response<RespBody>
+L149 impl ClearanceKey
+  L153 fn mint_salt(&self, binding: &ClientBinding<'_>, zeros: u8, target: ChallengeType, now: u64) -> Option<String>
+  L182 fn verify_proof(&self, salt: &str, nonce: &str, binding: &ClientBinding<'_>, required_zeros: u8, now: u64) -> Option<ChallengeType>
+L318 (crate) async fn verify_pow(key: Option<&ClearanceKey>, req: Request<ReqBody>, ctx: &RequestContext) -> Response<RespBody>
 
 ### ditchddos-l7/src/challenge/web.rs
 L33 (crate) struct WithoutAltSvc
@@ -187,116 +212,151 @@ L14 impl OperatingMode
   L21 const fn runs_panel(self) -> bool
 L37 struct CliArgs
 L77 enum Command
-L138 struct SetupArgs
-L210 enum UnderAttackAction
-L240 enum AdminCommand
-L256 enum FeedsCommand
-L263 enum CertCommand
-L269 impl From<crate::config::RoleMode> for OperatingMode
-L290 impl CliArgs
-  L292 const fn names_a_mode(&self) -> bool
-  L297 fn adopt_role(&mut self, role: Option<crate::config::RoleConfig>)
-  L312 const fn operating_mode(&self) -> OperatingMode
-  L324 const fn requires_xdp(&self) -> bool
-  L332 fn base_dir(&self) -> &Path
-  L337 fn config_path(&self) -> PathBuf
+L123 enum ClusterCommand
+L154 struct SetupArgs
+L226 enum UnderAttackAction
+L256 enum AdminCommand
+L272 enum FeedsCommand
+L279 enum CertCommand
+L285 impl From<crate::config::RoleMode> for OperatingMode
+L306 impl CliArgs
+  L308 const fn names_a_mode(&self) -> bool
+  L313 fn adopt_role(&mut self, role: Option<crate::config::RoleConfig>)
+  L328 const fn operating_mode(&self) -> OperatingMode
+  L340 const fn requires_xdp(&self) -> bool
+  L348 fn base_dir(&self) -> &Path
+  L353 fn config_path(&self) -> PathBuf
 
 ### ditchddos-l7/src/cluster/files.rs
 L20 (crate) const GZIP_ABOVE_BYTES: usize
 L30 enum FileKind
-L49 impl FileKind
-  L50 const ALL: [Self; 11]
-  L65 const fn as_str(self) -> &'static str
-  L82 fn parse(raw: &str) -> Option<Self>
-  L87 const fn max_bytes(self) -> usize
-  L99 (crate) fn dir(self, layout: &DirectoryLayout) -> &Path
-  L117 fn accepts_name(self, name: &str) -> bool
-L203 enum SyncedFileError
-L266 struct SyncedFiles
-L271 impl SyncedFiles
-  L273 fn new(layout: DirectoryLayout) -> Self
-  L304 fn names(&self, kind: FileKind) -> Result<Vec<String>, SyncedFileError>
-  L312 fn manifest(&self) -> Result<Vec<FileDigest>, SyncedFileError>
-  L362 fn read(&self, kind: FileKind, name: &str) -> Result<Vec<u8>, SyncedFileError>
-  L367 fn write(&self, kind: FileKind, name: &str, bytes: &[u8]) -> Result<(), SyncedFileError>
-  L421 fn remove(&self, kind: FileKind, name: &str) -> Result<bool, SyncedFileError>
-L473 (crate) async fn gzip(bytes: Vec<u8>) -> io::Result<Vec<u8>>
-L489 (crate) async fn gunzip(bytes: bytes::Bytes, limit: usize) -> io::Result<Option<Vec<u8>>>
-L507 (crate) fn atomic_write_private(path: &Path, bytes: &[u8]) -> io::Result<()>
-L511 (crate) fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()>
+L52 impl FileKind
+  L53 const ALL: [Self; 12]
+  L69 const fn as_str(self) -> &'static str
+  L87 fn parse(raw: &str) -> Option<Self>
+  L92 const fn max_bytes(self) -> usize
+  L104 (crate) fn dir(self, layout: &DirectoryLayout) -> &Path
+  L123 fn accepts_name(self, name: &str) -> bool
+L212 enum SyncedFileError
+L275 struct SyncedFiles
+L280 impl SyncedFiles
+  L282 fn new(layout: DirectoryLayout) -> Self
+  L313 fn names(&self, kind: FileKind) -> Result<Vec<String>, SyncedFileError>
+  L321 fn manifest(&self) -> Result<Vec<FileDigest>, SyncedFileError>
+  L371 fn read(&self, kind: FileKind, name: &str) -> Result<Vec<u8>, SyncedFileError>
+  L376 fn write(&self, kind: FileKind, name: &str, bytes: &[u8]) -> Result<(), SyncedFileError>
+  L430 fn remove(&self, kind: FileKind, name: &str) -> Result<bool, SyncedFileError>
+L482 (crate) async fn gzip(bytes: Vec<u8>) -> io::Result<Vec<u8>>
+L498 (crate) async fn gunzip(bytes: bytes::Bytes, limit: usize) -> io::Result<Option<Vec<u8>>>
+L516 (crate) fn atomic_write_private(path: &Path, bytes: &[u8]) -> io::Result<()>
+L520 (crate) fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()>
+L525 (crate) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()>
 
 ### ditchddos-l7/src/cluster/manager.rs
-L29 struct NodeStatus
-L42 struct NodeReply<T>
-L135 struct ClusterManager
-L144 impl ClusterManager
-  L146 fn new(engine: ConfigEngine, layout: DirectoryLayout) -> Self
-  L190 fn request_sync(&self)
-  L195 fn statuses(&self) -> Vec<NodeStatus>
-  L203 fn spawn(&self) -> ClusterService
-  L237 async fn sync_now(&self) -> Vec<NodeStatus>
-  L480 async fn bans(&self, limit: usize) -> Vec<NodeReply<BanList>>
-  L486 async fn unban(&self, ip: IpAddr) -> Vec<NodeReply<UnbanReply>>
-  L491 async fn purge_cache(&self, domain: &str) -> Vec<NodeReply<()>>
-  L496 async fn purge_cache_matching(&self, domain: &str, target: &crate::optimization::PurgeRequest) -> Vec<NodeReply<()>>
-  L511 async fn cache_entries(&self, domain: &str, search: &str) -> Vec<NodeReply<crate::optimization::CacheListing>>
-  L526 async fn certificates(&self) -> Vec<NodeReply<Vec<RenewalStatus>>>
-  L531 async fn reports(&self) -> Vec<NodeReply<crate::notify::NodeReport>>
-  L537 async fn renew_certificate(&self, domain: &str) -> Vec<NodeReply<RenewalStatus>>
-  L546 async fn xdp_statuses(&self) -> Vec<NodeReply<XdpNodeStatus>>
-  L551 async fn upstreams(&self) -> Vec<NodeReply<Vec<crate::proxy::DomainUpstreams>>>
-  L559 async fn rotate_api_key(&self, new_key: &str) -> (Vec<NodeReply<()>>, bool)
-  L599 async fn xdp_drops(&self) -> Vec<NodeReply<XdpDrops>>
-  L605 async fn set_node_limits(&self, url: &str, limits: Option<&XdpLimitsOverride>) -> Option<Result<XdpNodeStatus, String>>
-  L626 async fn feeds(&self) -> Vec<NodeReply<crate::feeds::FeedsReport>>
-  L631 async fn update_feed(&self, name: &str) -> Vec<NodeReply<Vec<crate::feeds::RunSummary>>>
-  L640 async fn countries(&self) -> Vec<NodeReply<crate::feeds::CountriesReport>>
-  L646 async fn update_countries(&self, codes: &[String]) -> Vec<NodeReply<crate::feeds::CountriesReport>>
-  L658 async fn apply_held_country(&self, iso: &str) -> Vec<NodeReply<crate::feeds::RunRecord>>
-  L667 async fn asns(&self) -> Vec<NodeReply<crate::feeds::AsnsReport>>
-  L673 async fn update_asns(&self, numbers: &[String]) -> Vec<NodeReply<crate::feeds::AsnsReport>>
-  L685 async fn apply_held_asn(&self, name: &str) -> Vec<NodeReply<crate::feeds::RunRecord>>
-  L694 async fn apply_held_feed(&self, name: &str) -> Vec<NodeReply<crate::feeds::RunRecord>>
-  L704 async fn feed_history(&self, url: &str, name: &str) -> Option<Result<Vec<crate::feeds::RunRecord>, String>>
-  L724 async fn flush_preset(&self, preset: BanPreset) -> Vec<NodeReply<FlushReply>>
-L756 struct ClusterService
-L761 impl ClusterService
-  L762 async fn shutdown(self)
+L30 struct NodeStatus
+L45 struct ScopeStatus
+L52 struct NodeReply<T>
+L152 struct ClusterManager
+L161 impl ClusterManager
+  L163 fn new(engine: ConfigEngine, layout: DirectoryLayout) -> Self
+  L207 fn request_sync(&self)
+  L212 fn statuses(&self) -> Vec<NodeStatus>
+  L220 fn spawn(&self) -> ClusterService
+  L254 async fn sync_now(&self) -> Vec<NodeStatus>
+  L612 fn preview(&self, url: &str) -> Option<BTreeMap<SyncScope, serde_json::Value>>
+  L672 async fn simulation(&self, url: &str) -> Result<crate::simulation::Status, String>
+  L680 async fn start_simulation(&self, url: &str, request: &crate::simulation::RemoteRequest) -> Result<(), String>
+  L692 async fn abort_simulation(&self, url: &str) -> Result<bool, String>
+  L699 async fn bans(&self, limit: usize) -> Vec<NodeReply<BanList>>
+  L705 async fn unban(&self, ip: IpAddr) -> Vec<NodeReply<UnbanReply>>
+  L710 async fn purge_cache(&self, domain: &str) -> Vec<NodeReply<()>>
+  L715 async fn purge_cache_matching(&self, domain: &str, target: &crate::optimization::PurgeRequest) -> Vec<NodeReply<()>>
+  L730 async fn cache_entries(&self, domain: &str, search: &str) -> Vec<NodeReply<crate::optimization::CacheListing>>
+  L745 async fn certificates(&self) -> Vec<NodeReply<Vec<RenewalStatus>>>
+  L750 async fn reports(&self) -> Vec<NodeReply<crate::notify::NodeReport>>
+  L756 async fn renew_certificate(&self, domain: &str) -> Vec<NodeReply<RenewalStatus>>
+  L765 async fn xdp_statuses(&self) -> Vec<NodeReply<XdpNodeStatus>>
+  L770 async fn upstreams(&self) -> Vec<NodeReply<Vec<crate::proxy::DomainUpstreams>>>
+  L778 async fn rotate_api_key(&self, new_key: &str) -> (Vec<NodeReply<()>>, bool)
+  L818 async fn xdp_drops(&self) -> Vec<NodeReply<XdpDrops>>
+  L824 async fn set_node_limits(&self, url: &str, limits: Option<&XdpLimitsOverride>) -> Option<Result<XdpNodeStatus, String>>
+  L845 async fn feeds(&self) -> Vec<NodeReply<crate::feeds::FeedsReport>>
+  L850 async fn update_feed(&self, name: &str) -> Vec<NodeReply<Vec<crate::feeds::RunSummary>>>
+  L859 async fn countries(&self) -> Vec<NodeReply<crate::feeds::CountriesReport>>
+  L865 async fn update_countries(&self, codes: &[String]) -> Vec<NodeReply<crate::feeds::CountriesReport>>
+  L877 async fn apply_held_country(&self, iso: &str) -> Vec<NodeReply<crate::feeds::RunRecord>>
+  L886 async fn asns(&self) -> Vec<NodeReply<crate::feeds::AsnsReport>>
+  L892 async fn update_asns(&self, numbers: &[String]) -> Vec<NodeReply<crate::feeds::AsnsReport>>
+  L904 async fn apply_held_asn(&self, name: &str) -> Vec<NodeReply<crate::feeds::RunRecord>>
+  L913 async fn apply_held_feed(&self, name: &str) -> Vec<NodeReply<crate::feeds::RunRecord>>
+  L923 async fn feed_history(&self, url: &str, name: &str) -> Option<Result<Vec<crate::feeds::RunRecord>, String>>
+  L943 async fn flush_preset(&self, preset: BanPreset) -> Vec<NodeReply<FlushReply>>
+L976 struct ClusterService
+L981 impl ClusterService
+  L982 async fn shutdown(self)
 
 ### ditchddos-l7/src/cluster/mod.rs
-L23 enum ClusterError
-L88 (crate) fn check_node_url(url: &str) -> Result<(), String>
-L95 (crate) fn check_cluster_config(config: &crate::config::DitchConfig, base_dir: &std::path::Path, mode: crate::cli::OperatingMode) -> Result<(), ClusterError>
+L24 enum ClusterError
+L89 (crate) fn check_node_url(url: &str) -> Result<(), String>
+L96 (crate) fn check_cluster_config(config: &crate::config::DitchConfig, base_dir: &std::path::Path, mode: crate::cli::OperatingMode) -> Result<(), ClusterError>
+
+### ditchddos-l7/src/cluster/scopes.rs
+L113 fn file_kinds(scopes: &BTreeSet<SyncScope>) -> BTreeSet<FileKind>
+L181 fn projection(config: &Value, scope: SyncScope) -> Value
+L230 fn fingerprint(config: &Value, scope: SyncScope) -> String
+L235 fn fingerprints(config: &DitchConfig, scopes: &BTreeSet<SyncScope>) -> BTreeMap<SyncScope, String>
+L249 fn masked(config: &DitchConfig, local_paths: &[String]) -> Value
+L362 struct ScopeMark
+L371 struct HeldPush
+L381 struct SyncState
+L391 impl SyncState
+  L394 fn load(path: &Path) -> Self
+  L403 fn save(&self, path: &Path) -> std::io::Result<()>
+  L411 fn changed_locally(&self, current: &DitchConfig, scopes: &BTreeSet<SyncScope>, local_paths: &[String]) -> BTreeSet<SyncScope>
+L434 fn merge(local: &DitchConfig, incoming: &DitchConfig, scopes: &BTreeSet<SyncScope>, local_paths: &[String], state: &mut SyncState, source: &str) -> Value
+L533 fn apply(current: &DitchConfig, pushed: &DitchConfig, apply: &BTreeSet<SyncScope>, state: &mut SyncState, source: &str) -> Result<DitchConfig, String>
+L572 fn managed_change(before: &DitchConfig, next: &DitchConfig, state: &SyncState) -> Option<SyncScope>
+L591 struct Change
+L667 fn diff(before: &Value, after: &Value, scope: SyncScope) -> Vec<Change>
+L680 fn redacted_projection(config: &DitchConfig, scope: SyncScope) -> Value
+L691 fn set_certificate_handover(domains: BTreeSet<String>)
+L699 fn certificate_handed_over(domain: &str) -> bool
+L709 fn handover_domains(state: &SyncState, accept: &BTreeSet<SyncScope>) -> BTreeSet<String>
+L718 fn accepted(config: &DitchConfig) -> BTreeSet<SyncScope>
+L726 const SCOPES_HEADER: &str
+L728 const SOURCE_HEADER: &str
+L731 fn parse_scopes(raw: &str) -> BTreeSet<SyncScope>
+L736 fn join_scopes(scopes: &BTreeSet<SyncScope>) -> String
 
 ### ditchddos-l7/src/cluster/wire.rs
-L11 struct FileDigest
-L18 struct NodeState
-L33 struct ConfigReply
-L38 struct UnbanReply
-L43 struct FlushReply
-L48 struct XdpNodeStatus
-L57 impl XdpNodeStatus
-  L59 fn new(config: &DitchConfig, status: XdpStatus) -> Self
-L70 struct ApiKeyChange
-L76 struct XdpDrops
-L80 (crate) fn sha256_hex(bytes: &[u8]) -> String
-L93 fn shared_config(config: &DitchConfig) -> DitchConfig
-L127 fn config_fingerprint(config: &DitchConfig) -> Result<String, serde_json::Error>
+L12 struct FileDigest
+L19 struct NodeState
+L45 struct ConfigReply
+L52 struct UnbanReply
+L57 struct FlushReply
+L62 struct XdpNodeStatus
+L71 impl XdpNodeStatus
+  L73 fn new(config: &DitchConfig, status: XdpStatus) -> Self
+L84 struct ApiKeyChange
+L90 struct XdpDrops
+L94 (crate) fn sha256_hex(bytes: &[u8]) -> String
+L107 fn shared_config(config: &DitchConfig) -> DitchConfig
+L141 fn config_fingerprint(config: &DitchConfig) -> Result<String, serde_json::Error>
 
 ### ditchddos-l7/src/cluster/worker.rs
-L146 impl Admission for WorkerAdmission
-L175 struct WorkerApiContext
-L192 struct NodeRefresh
-L199 impl NodeRefresh
-  L200 async fn refresh(&self, applied: Arc<DitchConfig>)
-L211 impl WorkerApiContext
-  L213 fn from_runtime(runtime: &RuntimeContext, server: &L7Server) -> Self
-L259 struct WorkerApi
-L265 impl WorkerApi
-  L269 async fn start(context: WorkerApiContext) -> Result<Option<Self>, ClusterError>
-  L366 const fn local_addr(&self) -> SocketAddr
-  L370 async fn shutdown(self)
-L377 (crate) fn key_matches(expected: &str, presented: &[u8]) -> bool
+L148 impl Admission for WorkerAdmission
+L177 struct WorkerApiContext
+L194 struct NodeRefresh
+L201 impl NodeRefresh
+  L202 async fn refresh(&self, applied: Arc<DitchConfig>)
+L213 impl WorkerApiContext
+  L215 fn from_runtime(runtime: &RuntimeContext, server: &L7Server) -> Self
+L261 struct WorkerApi
+L267 impl WorkerApi
+  L271 async fn start(context: WorkerApiContext) -> Result<Option<Self>, ClusterError>
+  L373 const fn local_addr(&self) -> SocketAddr
+  L377 async fn shutdown(self)
+L384 (crate) fn key_matches(expected: &str, presented: &[u8]) -> bool
 
 ### ditchddos-l7/src/config/agents.rs
 L9 struct AgentsConfig
@@ -305,6 +365,23 @@ L47 impl AgentsConfig
   L49 fn is_empty(&self) -> bool
 L54 impl AgentSourceConfig
   L56 fn from_preset(name: &str, preset: &str) -> Self
+
+### ditchddos-l7/src/config/api.rs
+L4 const MAX_API_ENDPOINTS: usize
+L5 const MAX_API_KEYS: usize
+L6 const MAX_API_PATHS: usize
+L7 const DEFAULT_API_BODY_BYTES: u64
+L11 enum ApiMode
+L22 struct BodySchema
+L50 struct ApiEndpoint
+L65 struct ApiKeyEntry
+L80 enum ApiAuth
+L139 struct SubjectLimit
+L154 struct ApiConfig
+L182 impl ApiConfig
+  L184 fn is_default(&self) -> bool
+  L189 fn covers(&self, path: &str) -> bool
+L201 fn validate_api(config: &ApiConfig, domain: &str) -> Result<(), String>
 
 ### ditchddos-l7/src/config/cache.rs
 L5 const DEFAULT_MAX_OBJECT_BYTES: u64
@@ -337,6 +414,23 @@ L310 const DEFAULT_RAM_MAX_OBJECT_BYTES: u64
 L317 fn validate_node_cache(cache: &NodeCacheConfig) -> Result<(), String>
 L338 fn validate_cache(optimization: &OptimizationConfig, domain: &str) -> Result<(), String>
 
+### ditchddos-l7/src/config/crs.rs
+L3 const MAX_CRS_EXCLUSIONS: usize
+L4 const MAX_CRS_BODY_BYTES: usize
+L8 enum CrsMode
+L19 struct CrsExclusion
+L26 impl CrsExclusion
+  L29 fn range(&self) -> Option<(u32, u32)>
+  L43 fn covers(&self, id: u32, path: &str) -> bool
+L56 struct CrsConfig
+L79 impl CrsConfig
+  L81 fn is_default(&self) -> bool
+L89 struct CrsFeedConfig
+L105 impl CrsFeedConfig
+  L107 fn is_default(&self) -> bool
+L115 fn validate_crs(config: &CrsConfig, domain: &str) -> Result<(), String>
+L148 fn validate_crs_feed(config: &CrsFeedConfig) -> Result<(), String>
+
 ### ditchddos-l7/src/config/db_watch.rs
 L17 fn spawn_database_watch<F, Fut>(engine: ConfigEngine, check: Arc<ConfigCheck>, applied: F) -> JoinHandle<()> where F: Fn(Arc<DitchConfig>) -> Fut + Send + Sync + 'static, Fut: Future<Output = ()> + Send,
 
@@ -362,6 +456,23 @@ L136 struct HeadersConfig
 L150 struct StatusRange
 L155 impl StatusRange
   L157 const fn contains(self, status: u16) -> bool
+
+### ditchddos-l7/src/config/export.rs
+L6 const MAX_SINKS: usize
+L7 const DEFAULT_QUEUE: usize
+L8 const MAX_QUEUE: usize
+L14 enum ExportEventKind
+L24 impl ExportEventKind
+  L25 const ALL: [Self; 6]
+L40 enum ExportSeverity
+L52 enum RequestExport
+L61 enum SyslogTransport
+L70 enum ExportTarget
+L183 struct ExportSinkConfig
+L207 struct EventExportConfig
+L211 impl EventExportConfig
+  L213 fn is_empty(&self) -> bool
+L229 fn validate_export(config: &EventExportConfig) -> Result<(), String>
 
 ### ditchddos-l7/src/config/expr.rs
 L3 const MAX_EXPRESSION_RULES: usize
@@ -408,212 +519,273 @@ L224 impl FeedSourceConfig
 L255 enum CronZone
 L264 enum FeedSchedule
 
+### ditchddos-l7/src/config/firewall.rs
+L7 const DEFAULT_CONFIRM_SECS: u64
+L8 const MAX_CONFIRM_SECS: u64
+L9 const DEFAULT_FLOW_TTL_SECS: u64
+L10 const MAX_FIREWALL_RULES: usize
+L12 const MAX_SCOPED_PORTS: u32
+L13 const MAX_SOURCE_ENTRIES: usize
+L14 const MAX_SERVICES: usize
+L18 enum FirewallMode
+L30 enum FirewallProto
+L36 impl FirewallProto
+  L38 const fn tcp(self) -> bool
+  L43 const fn udp(self) -> bool
+L51 enum IcmpPolicy
+L61 struct PortRange
+L66 impl PortRange
+  L68 const fn single(port: u16) -> Self
+  L76 const fn contains(self, port: u16) -> bool
+  L81 const fn len(self) -> u32
+  L86 const fn is_empty(self) -> bool
+  L90 fn ports(self) -> impl Iterator<Item = u16>
+  L96 fn parse(text: &str) -> Result<Self, String>
+L159 struct FirewallRule
+L173 struct FirewallConfig
+L203 impl FirewallConfig
+  L206 fn enforced(&self) -> bool
+  L211 fn pending(&self) -> bool
+  L218 fn is_stricter(&self, next: &Self) -> bool
+L260 struct AlwaysOpen
+L286 fn would_pass(firewall: &FirewallConfig, open: &AlwaysOpen, source: IpAddr, port: u16, tcp: bool) -> bool
+L330 fn validate_firewall(config: &FirewallConfig, open: &AlwaysOpen) -> Result<(), String>
+L404 enum DnsRole
+L413 struct WireguardService
+L422 struct DnsService
+L437 struct FtpService
+L451 struct ConnectionMeter
+L490 struct SshService
+L513 impl SshService
+  L515 const fn meter(&self) -> ConnectionMeter
+L530 struct ProtocolsConfig
+L566 impl ProtocolsConfig
+  L568 fn is_empty(&self) -> bool
+  L577 fn open_ports(&self) -> (Vec<u16>, Vec<u16>)
+L634 fn validate_protocols(config: &ProtocolsConfig) -> Result<(), String>
+
 ### ditchddos-l7/src/config/mod.rs
-L48 enum ConfigError
-L104 type ConfigCheck
-L108 const RETIRED_KEYS: &[&str]
-L125 fn parse_reporting_unknown<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<(T, Vec<String>), serde_json::Error>
-L140 fn warn_unknown_keys(unknown: &[String], origin: &str)
-L146 (crate) fn generate_server_secret() -> Result<String, ConfigError>
-L161 struct ConfigEngine
-L168 impl ConfigEngine
-  L170 async fn load_or_init(config_path: impl Into<PathBuf>) -> Result<Self, ConfigError>
-  L193 fn load_or_init_local(config_path: impl Into<PathBuf>) -> Result<Self, ConfigError>
-  L226 fn subscribe(&self) -> watch::Receiver<()>
-  L233 fn load(&self) -> Guard<Arc<DitchConfig>>
-  L239 fn snapshot(&self) -> Arc<DitchConfig>
-  L245 fn find_domain<'a>(&self, config: &'a Arc<DitchConfig>, host: &str) -> Option<&'a DomainConfig>
-  L254 fn config_path(&self) -> &Path
-  L259 fn save_local(&self, new_config: DitchConfig) -> Result<Arc<DitchConfig>, ConfigError>
-  L270 async fn save(&self, new_config: DitchConfig) -> Result<Arc<DitchConfig>, ConfigError>
-  L291 async fn reload(&self, check: &ConfigCheck) -> Result<Arc<DitchConfig>, ConfigError>
-  L353 async fn refresh_from_database(&self, check: &ConfigCheck) -> Result<Option<Arc<DitchConfig>>, ConfigError>
-  L388 fn read_file(path: &Path) -> Result<DitchConfig, ConfigError>
-  L393 fn write_file(path: &Path, config: &DitchConfig) -> Result<(), ConfigError>
-  L416 async fn sync_with_postgres_if_configured(&self) -> Result<(), ConfigError>
-  L450 fn read_file_reporting(path: &Path) -> Result<(DitchConfig, Vec<String>), ConfigError>
+L58 enum ConfigError
+L114 type ConfigCheck
+L118 const RETIRED_KEYS: &[&str]
+L135 fn parse_reporting_unknown<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<(T, Vec<String>), serde_json::Error>
+L150 fn warn_unknown_keys(unknown: &[String], origin: &str)
+L156 (crate) fn generate_server_secret() -> Result<String, ConfigError>
+L171 struct ConfigEngine
+L178 impl ConfigEngine
+  L180 async fn load_or_init(config_path: impl Into<PathBuf>) -> Result<Self, ConfigError>
+  L203 fn load_or_init_local(config_path: impl Into<PathBuf>) -> Result<Self, ConfigError>
+  L236 fn subscribe(&self) -> watch::Receiver<()>
+  L243 fn load(&self) -> Guard<Arc<DitchConfig>>
+  L249 fn snapshot(&self) -> Arc<DitchConfig>
+  L255 fn find_domain<'a>(&self, config: &'a Arc<DitchConfig>, host: &str) -> Option<&'a DomainConfig>
+  L264 fn config_path(&self) -> &Path
+  L269 fn save_local(&self, new_config: DitchConfig) -> Result<Arc<DitchConfig>, ConfigError>
+  L280 async fn save(&self, new_config: DitchConfig) -> Result<Arc<DitchConfig>, ConfigError>
+  L301 async fn reload(&self, check: &ConfigCheck) -> Result<Arc<DitchConfig>, ConfigError>
+  L363 async fn refresh_from_database(&self, check: &ConfigCheck) -> Result<Option<Arc<DitchConfig>>, ConfigError>
+  L398 fn read_file(path: &Path) -> Result<DitchConfig, ConfigError>
+  L403 fn write_file(path: &Path, config: &DitchConfig) -> Result<(), ConfigError>
+  L426 async fn sync_with_postgres_if_configured(&self) -> Result<(), ConfigError>
+  L460 fn read_file_reporting(path: &Path) -> Result<(DitchConfig, Vec<String>), ConfigError>
 
 ### ditchddos-l7/src/config/model.rs
 L9 fn normalize_domain(input: &str) -> Cow<'_, str>
 L20 fn matches_domain_pattern(pattern: &str, host: &str) -> bool
 L48 const MIN_SERVER_SECRET_BYTES: usize
 L53 struct DitchConfig
-L96 impl DitchConfig
-  L98 fn has_strong_server_secret(&self) -> bool
-  L104 fn telemetry_postgres_url(&self) -> Option<&str>
-  L114 fn for_node(self, local: &Self) -> Self
-  L156 fn for_node_from_database(self, local: &Self) -> Self
-  L167 fn find_domain(&self, host: &str) -> Option<&DomainConfig>
-L222 enum RoleMode
-L230 struct RoleConfig
-L243 struct ListenerConfig
-L287 struct Ipv6Config
-L314 impl Ipv6Config
-  L315 fn validate(&self) -> Result<(), String>
-L334 struct ReportsConfig
-L362 impl ReportsConfig
-  L363 fn validate(&self) -> Result<(), String>
-L385 enum ClientIpHeader
-L394 enum ProxyProtocolMode
-L406 struct ProxyProtocolConfig
-L439 struct ConnectionFloodBan
-L444 const CONNECTION_FLOOD_WINDOW_SECS: u64
-L458 struct Http1Limits
-L479 struct Http2Limits
-L511 struct QuicLimits
-L533 struct DomainConfig
-L558 impl DomainConfig
-  L562 fn offers_challenge(&self, kind: ChallengeType) -> bool
-L578 enum DomainMode
-L583 impl DomainMode
-  L585 fn proxy(backend_url: impl Into<String>) -> Self
-L595 enum Balancing
-L605 struct BackendConfig
-L620 struct ProxyConfig
-L677 impl ProxyConfig
-  L679 fn members(&self) -> impl Iterator<Item = (&str, u32, bool)>
-L692 struct ProtocolConfig
-L714 enum TlsCertConfig
-L732 impl TlsCertConfig
-  L735 fn synced_files(&self) -> Option<[String; 2]>
-  L747 fn custom_files(&self) -> Option<[String; 2]>
-L778 const MAX_RENEW_BEFORE_DAYS: u32
-L783 struct AcmeConfig
-L802 struct RenewalPolicy
-L807 impl AcmeConfig
-  L810 fn policy_for(&self, tls: &TlsCertConfig) -> Option<RenewalPolicy>
-L826 struct DomainLimits
-L876 impl DomainLimits
-  L877 fn validate(&self, domain: &str) -> Result<(), String>
-L899 struct OptimizationConfig
-L940 enum MonitorVerifyMode
-L949 struct UptimeMonitorConfig
-L970 enum WafAction
-L978 impl WafAction
-  L980 const fn as_str(self) -> &'static str
-L996 struct RuleAction
-L1012 impl RuleAction
-  L1014 const fn challenge(challenge: ChallengeType) -> Self
-L1079 struct DomainWafConfig
-L1115 struct ActiveUnderAttack
-L1121 impl DomainWafConfig
-  L1122 fn rule_actions(&self) -> impl Iterator<Item = &RuleAction>
-L1184 struct AntiBotConfig
-L1208 const AGENT_CATEGORIES_WITH_FIELDS: [&str; 5]
-L1211 impl AntiBotConfig
-  L1212 fn validate(&self, scope: &str) -> Result<(), String>
-L1228 struct CustomUserAgentRule
-L1238 enum UserAgentMatch
-L1266 enum PathMatchType
-L1273 struct CustomPathRule
-L1284 struct PathFilterConfig
-L1297 struct InjectionConfig
-L1334 const MAX_LFI_BODY_BYTES: u64
-L1338 struct LfiConfig
-L1365 struct ScanProtectionConfig
-L1386 struct ScanProtectionOverride
-L1397 impl ScanProtectionOverride
-  L1399 fn resolve(&self, global: &ScanProtectionConfig) -> ScanProtectionConfig
-  L1409 fn is_empty(&self) -> bool
-L1414 impl ScanProtectionConfig
-  L1415 fn validate(&self, scope: &str) -> Result<(), String>
-L1427 struct RateLimitConfig
-L1438 struct PathRateLimitRule
-L1465 enum ErrorPageConfig
-L1505 enum ChallengeType
-L1515 impl ChallengeType
-  L1516 const ALL: [Self; 6]
-  L1526 const fn as_str(self) -> &'static str
-  L1539 const fn id(self) -> u8
-  L1551 fn from_id(id: u8) -> Option<Self>
-L1560 struct ChallengeTiers(Vec<Vec<ChallengeType>>)
-L1562 impl ChallengeTiers
-  L1564 fn rank(&self, kind: ChallengeType) -> usize
-L1617 struct ChallengeConfig
-L1636 impl ChallengeConfig
-  L1638 fn satisfies(&self, solved: ChallengeType, demanded: ChallengeType) -> bool
-  L1644 fn usable_turnstile_keys<'a>(&'a self) -> Option<(&'a str, &'a str)>
-L1672 enum TelemetryMode
-L1681 struct TelemetryConfig
-L1705 const DEFAULT_ADMIN_USERNAME: &str
-L1711 struct PanelConfig
-L1777 struct CertPairConfig
-L1797 enum PanelTlsConfig
-L1857 const MIN_METRICS_TOKEN_BYTES: usize
-L1863 struct MetricsConfig
-L1883 enum LogFormat
-L1892 struct LoggingConfig
-L1896 const MIN_CLUSTER_API_KEY_BYTES: usize
-L1900 struct ClusterConfig
-L1931 struct ClusterTlsConfig
-L1940 struct XdpConfig
-L1985 impl XdpConfig
-  L1987 fn effective_limits(&self) -> Option<super::XdpLimitsConfig>
+L102 impl DitchConfig
+  L104 fn has_strong_server_secret(&self) -> bool
+  L110 fn telemetry_postgres_url(&self) -> Option<&str>
+  L120 fn for_node(self, local: &Self) -> Self
+  L166 fn for_node_from_database(self, local: &Self) -> Self
+  L177 fn find_domain(&self, host: &str) -> Option<&DomainConfig>
+L234 enum RoleMode
+L242 struct RoleConfig
+L255 struct ListenerConfig
+L299 struct Ipv6Config
+L326 impl Ipv6Config
+  L327 fn validate(&self) -> Result<(), String>
+L346 struct ReportsConfig
+L374 impl ReportsConfig
+  L375 fn validate(&self) -> Result<(), String>
+L397 enum ClientIpHeader
+L406 enum ProxyProtocolMode
+L418 struct ProxyProtocolConfig
+L451 struct ConnectionFloodBan
+L456 const CONNECTION_FLOOD_WINDOW_SECS: u64
+L470 struct Http1Limits
+L491 struct Http2Limits
+L523 struct QuicLimits
+L545 struct DomainConfig
+L570 impl DomainConfig
+  L576 fn offers_challenge(&self, kind: ChallengeType) -> bool
+L599 enum DomainMode
+L604 impl DomainMode
+  L606 fn proxy(backend_url: impl Into<String>) -> Self
+L616 enum Balancing
+L626 struct BackendConfig
+L641 struct ProxyConfig
+L698 impl ProxyConfig
+  L700 fn members(&self) -> impl Iterator<Item = (&str, u32, bool)>
+L713 struct ProtocolConfig
+L735 enum TlsCertConfig
+L753 impl TlsCertConfig
+  L756 fn synced_files(&self) -> Option<[String; 2]>
+  L768 fn custom_files(&self) -> Option<[String; 2]>
+L799 const MAX_RENEW_BEFORE_DAYS: u32
+L804 struct AcmeConfig
+L823 struct RenewalPolicy
+L828 impl AcmeConfig
+  L831 fn policy_for(&self, tls: &TlsCertConfig) -> Option<RenewalPolicy>
+L847 struct DomainLimits
+L897 impl DomainLimits
+  L898 fn validate(&self, domain: &str) -> Result<(), String>
+L920 struct OptimizationConfig
+L961 enum MonitorVerifyMode
+L970 struct UptimeMonitorConfig
+L991 enum WafAction
+L999 impl WafAction
+  L1001 const fn as_str(self) -> &'static str
+L1017 struct RuleAction
+L1033 impl RuleAction
+  L1035 const fn challenge(challenge: ChallengeType) -> Self
+L1100 struct DomainWafConfig
+L1145 enum SignatureMode
+L1155 enum SignatureAction
+L1163 struct AutoSignatureConfig
+L1168 impl AutoSignatureConfig
+  L1170 fn is_default(&self) -> bool
+L1177 struct ActiveUnderAttack
+L1183 impl DomainWafConfig
+  L1184 fn rule_actions(&self) -> impl Iterator<Item = &RuleAction>
+L1249 struct AntiBotConfig
+L1273 const AGENT_CATEGORIES_WITH_FIELDS: [&str; 5]
+L1276 impl AntiBotConfig
+  L1277 fn validate(&self, scope: &str) -> Result<(), String>
+L1293 struct CustomUserAgentRule
+L1303 enum UserAgentMatch
+L1331 enum PathMatchType
+L1338 struct CustomPathRule
+L1349 struct PathFilterConfig
+L1362 struct InjectionConfig
+L1399 const MAX_LFI_BODY_BYTES: u64
+L1403 struct LfiConfig
+L1430 struct ScanProtectionConfig
+L1451 struct ScanProtectionOverride
+L1462 impl ScanProtectionOverride
+  L1464 fn resolve(&self, global: &ScanProtectionConfig) -> ScanProtectionConfig
+  L1474 fn is_empty(&self) -> bool
+L1479 impl ScanProtectionConfig
+  L1480 fn validate(&self, scope: &str) -> Result<(), String>
+L1492 struct RateLimitConfig
+L1503 struct PathRateLimitRule
+L1530 enum ErrorPageConfig
+L1570 enum ChallengeType
+L1583 impl ChallengeType
+  L1584 const ALL: [Self; 7]
+  L1595 const fn as_str(self) -> &'static str
+  L1609 const fn id(self) -> u8
+  L1622 fn from_id(id: u8) -> Option<Self>
+L1631 struct ChallengeTiers(Vec<Vec<ChallengeType>>)
+L1633 impl ChallengeTiers
+  L1635 fn rank(&self, kind: ChallengeType) -> usize
+L1700 struct ChallengeConfig
+L1721 impl ChallengeConfig
+  L1723 fn satisfies(&self, solved: ChallengeType, demanded: ChallengeType) -> bool
+  L1729 fn usable_turnstile_keys<'a>(&'a self) -> Option<(&'a str, &'a str)>
+L1758 enum TelemetryMode
+L1767 struct TelemetryConfig
+L1791 const DEFAULT_ADMIN_USERNAME: &str
+L1797 struct PanelConfig
+L1863 struct CertPairConfig
+L1883 enum PanelTlsConfig
+L1943 const MIN_METRICS_TOKEN_BYTES: usize
+L1949 struct MetricsConfig
+L1969 enum LogFormat
+L1978 struct LoggingConfig
+L1982 const MIN_CLUSTER_API_KEY_BYTES: usize
+L1986 struct ClusterConfig
+L2031 struct ClusterTlsConfig
+L2040 struct XdpConfig
+L2091 impl XdpConfig
+  L2093 fn effective_limits(&self) -> Option<super::XdpLimitsConfig>
 
 ### ditchddos-l7/src/config/notify.rs
 L22 struct NotificationsConfig
-L43 impl NotificationsConfig
-  L45 fn locale_of(&self, channel: Option<&str>) -> &'static crate::i18n::Locale
-L52 enum NotificationEvent
-L68 impl NotificationEvent
-  L69 const ALL: [Self; 11]
-  L85 const fn is_per_domain(self) -> bool
-L121 enum Mention
-L130 impl Mention
-  L132 fn id(&self) -> &str
-L215 struct DiscordWebhookConfig
-L249 impl DiscordWebhookConfig
-  L251 fn wants(&self, event: NotificationEvent, domain: Option<&str>) -> bool
-L258 enum NtfyPriority
-L267 impl NtfyPriority
-  L269 const fn level(self) -> u8
-L280 struct NtfyConfig
-L326 impl NtfyConfig
-  L328 fn wants(&self, event: NotificationEvent, domain: Option<&str>) -> bool
-L335 enum SmtpTls
-L351 struct EmailConfig
-L391 impl EmailConfig
-  L393 fn wants(&self, event: NotificationEvent, domain: Option<&str>) -> bool
-  L399 fn sender(&self) -> (Option<&str>, &str)
-L406 fn split_mailbox(raw: &str) -> (Option<&str>, &str)
-L419 fn is_email_address(address: &str) -> bool
-L456 fn is_ntfy_server_url(url: &str) -> bool
-L485 fn is_discord_webhook_url(url: &str) -> bool
-L526 enum DetectionMode
-L537 struct Ratio
-L541 impl Ratio
-  L543 const fn from_milli(milli: u32) -> Self
-  L548 const fn milli(self) -> u32
-  L553 fn get(self) -> f64
-L581 struct AttackDetectionConfig
-L614 struct DetectionOverride
-L622 struct DomainThresholds
-L629 impl AttackDetectionConfig
-  L631 fn thresholds_for(&self, domain: &str) -> DomainThresholds
-L793 fn validate_notifications(config: &NotificationsConfig) -> Result<(), String>
+L52 impl NotificationsConfig
+  L54 fn locale_of(&self, channel: Option<&str>) -> &'static crate::i18n::Locale
+L61 enum NotificationEvent
+L77 impl NotificationEvent
+  L78 const ALL: [Self; 11]
+  L94 const fn is_per_domain(self) -> bool
+L130 enum Mention
+L139 impl Mention
+  L141 fn id(&self) -> &str
+L224 struct DiscordWebhookConfig
+L258 impl DiscordWebhookConfig
+  L260 fn wants(&self, event: NotificationEvent, domain: Option<&str>) -> bool
+L267 enum NtfyPriority
+L276 impl NtfyPriority
+  L278 const fn level(self) -> u8
+L289 struct NtfyConfig
+L335 impl NtfyConfig
+  L337 fn wants(&self, event: NotificationEvent, domain: Option<&str>) -> bool
+L345 struct SlackConfig
+L372 impl SlackConfig
+  L374 fn wants(&self, event: NotificationEvent, domain: Option<&str>) -> bool
+L382 struct MatrixConfig
+L414 impl MatrixConfig
+  L416 fn wants(&self, event: NotificationEvent, domain: Option<&str>) -> bool
+L423 enum WebhookMethod
+L433 struct GenericWebhookConfig
+L466 impl GenericWebhookConfig
+  L468 fn wants(&self, event: NotificationEvent, domain: Option<&str>) -> bool
+L478 fn is_slack_webhook_url(url: &str) -> bool
+L603 enum SmtpTls
+L619 struct EmailConfig
+L659 impl EmailConfig
+  L661 fn wants(&self, event: NotificationEvent, domain: Option<&str>) -> bool
+  L667 fn sender(&self) -> (Option<&str>, &str)
+L674 fn split_mailbox(raw: &str) -> (Option<&str>, &str)
+L687 fn is_email_address(address: &str) -> bool
+L724 fn is_ntfy_server_url(url: &str) -> bool
+L753 fn is_discord_webhook_url(url: &str) -> bool
+L794 enum DetectionMode
+L805 struct Ratio
+L809 impl Ratio
+  L811 const fn from_milli(milli: u32) -> Self
+  L816 const fn milli(self) -> u32
+  L821 fn get(self) -> f64
+L849 struct AttackDetectionConfig
+L882 struct DetectionOverride
+L890 struct DomainThresholds
+L897 impl AttackDetectionConfig
+  L899 fn thresholds_for(&self, domain: &str) -> DomainThresholds
+L1061 fn validate_notifications(config: &NotificationsConfig) -> Result<(), String>
 
 ### ditchddos-l7/src/config/panel.rs
 L6 enum PanelTheme
 L14 enum PanelAccent
 L26 struct PanelAppearance
 L37 enum ApiArea
-L55 impl ApiArea
-  L56 const ALL: [Self; 15]
-  L74 fn as_str(self) -> &'static str
-L98 enum ApiAccess
-L103 type ApiPermissions
-L105 const MAX_TOKEN_DOMAINS: usize
-L106 const MAX_TOKEN_NETWORKS: usize
-L111 struct ApiTokenConfig
-L128 impl ApiTokenConfig
-  L129 fn allows(&self, area: ApiArea, access: ApiAccess) -> bool
-  L135 fn everything(access: ApiAccess) -> ApiPermissions
-  L143 fn check_limits(domains: &[String], networks: &[String]) -> Result<(), String>
-L213 struct PasskeyConfig
-L234 const MAX_PASSKEYS: usize
-L239 struct BackupScheduleConfig
-L259 const MAX_BACKUP_KEEP: u32
-L260 const MAX_API_TOKENS: usize
+L59 impl ApiArea
+  L60 const ALL: [Self; 17]
+  L80 fn as_str(self) -> &'static str
+L106 enum ApiAccess
+L111 type ApiPermissions
+L113 const MAX_TOKEN_DOMAINS: usize
+L114 const MAX_TOKEN_NETWORKS: usize
+L119 struct ApiTokenConfig
+L136 impl ApiTokenConfig
+  L137 fn allows(&self, area: ApiArea, access: ApiAccess) -> bool
+  L143 fn everything(access: ApiAccess) -> ApiPermissions
+  L151 fn check_limits(domains: &[String], networks: &[String]) -> Result<(), String>
+L221 struct PasskeyConfig
+L242 const MAX_PASSKEYS: usize
+L247 struct BackupScheduleConfig
+L267 const MAX_BACKUP_KEEP: u32
+L268 const MAX_API_TOKENS: usize
 
 ### ditchddos-l7/src/config/postgres.rs
 L11 enum PostgresConfigError
@@ -624,6 +796,16 @@ L71 impl PostgresConfigStore
   L80 fn connection_url(&self) -> &str
   L132 async fn fetch_config(&self, node_id: &str) -> Result<Option<DitchConfig>, PostgresConfigError>
   L171 async fn save_config(&self, config: &DitchConfig) -> Result<(), PostgresConfigError>
+
+### ditchddos-l7/src/config/sync.rs
+L8 enum SyncScope
+L27 impl SyncScope
+  L28 const ALL: [Self; 12]
+  L44 const fn as_str(self) -> &'static str
+  L62 fn parse(raw: &str) -> Option<Self>
+L80 fn parse_local_path(raw: &str) -> Result<Vec<PathSegment>, String>
+L118 enum PathSegment
+L127 fn validate_sync(cluster: &super::ClusterConfig) -> Result<(), String>
 
 ### ditchddos-l7/src/config/threats.rs
 L4 const MAX_API_KEY_BYTES: usize
@@ -665,9 +847,9 @@ L352 fn validate_quic(config: &XdpQuicConfig) -> Result<(), String>
 
 ### ditchddos-l7/src/config_check.rs
 L19 fn validate_config(config: &DitchConfig) -> Result<(), String>
-L128 (crate) fn check_trusted_networks(entries: &[String]) -> Result<(), String>
-L279 fn check_config(config: &DitchConfig, layout: &DirectoryLayout, mode: OperatingMode) -> Result<(), String>
-L315 fn missing_xdp_maps(pin_dir: &std::path::Path) -> Option<String>
+L151 (crate) fn check_trusted_networks(entries: &[String]) -> Result<(), String>
+L302 fn check_config(config: &DitchConfig, layout: &DirectoryLayout, mode: OperatingMode) -> Result<(), String>
+L338 fn missing_xdp_maps(pin_dir: &std::path::Path) -> Option<String>
 
 ### ditchddos-l7/src/control.rs
 L22 const REPLY_TIMEOUT: Duration
@@ -737,6 +919,23 @@ L14 impl RayId
 ### ditchddos-l7/src/error_pages/template.rs
 L49 (crate) fn preview(source: Option<&str>, show_client_ip: bool, status: StatusCode) -> String
 L64 (crate) fn seed_template(status: StatusCode) -> String
+
+### ditchddos-l7/src/export/mod.rs
+L25 struct ExportEvent
+L101 struct SinkCounters
+L128 fn wants_requests() -> bool
+L172 fn emit(kind: ExportEventKind, severity: ExportSeverity, domain: Option<&str>, message: impl Into<String>, fields: Map<String, Value>)
+L197 fn ban(ip: IpAddr, preset: &str, duration_secs: u64, rule: Option<&str>)
+L217 fn unban(ip: IpAddr)
+L234 struct RequestRecord
+L243 impl RequestRecord
+  L245 fn capture<B>(req: &http::Request<B>, client: IpAddr, domain: Option<&str>) -> Self
+  L264 fn finish(self, status: u16, action: &str, rule: Option<&str>, elapsed_ms: u64)
+L298 fn counters() -> Vec<(String, u64, u64)>
+L329 struct ExportService
+L333 impl ExportService
+  L335 fn start(engine: ConfigEngine, layout: DirectoryLayout) -> Self
+  L357 async fn shutdown(self)
 
 ### ditchddos-l7/src/feeds/agents.rs
 L27 struct AgentPreset
@@ -1118,35 +1317,37 @@ L187 impl DirectoryLayout
   L364 fn cluster_peers_file(&self) -> PathBuf
   L369 fn threats_file(&self) -> PathBuf
   L373 fn reports_dir(&self) -> PathBuf
-  L377 fn ipinfo_cache_file(&self) -> PathBuf
-  L382 fn under_attack_file(&self) -> PathBuf
-  L387 fn under_attack_local_file(&self) -> PathBuf
-  L393 fn detector_baselines_file(&self) -> PathBuf
-  L399 fn under_attack_announced_file(&self) -> PathBuf
-  L405 fn control_socket(&self) -> PathBuf
-  L410 fn feeds_state_file(&self) -> PathBuf
-  L416 fn feeds_held_dir(&self) -> PathBuf
-  L421 fn ban_snapshot_file(&self) -> PathBuf
-  L426 fn ipsets_dir(&self) -> &Path
-  L431 fn ipsets_geoip_dir(&self) -> &Path
-  L436 fn ipsets_malicious_dir(&self) -> &Path
-  L441 fn ipsets_uptime_dir(&self) -> &Path
-  L446 fn ipsets_bots_dir(&self) -> &Path
-  L452 fn agents_dir(&self) -> &Path
-  L458 fn ipsets_proxies_dir(&self) -> &Path
-  L463 fn ipsets_asn_dir(&self) -> &Path
-  L468 fn certs_dir(&self) -> &Path
-  L473 fn certs_acme_dir(&self) -> &Path
-  L478 fn certs_custom_dir(&self) -> &Path
-  L483 fn templates_dir(&self) -> &Path
-  L488 fn templates_errors_dir(&self) -> &Path
+  L379 fn captures_dir(&self) -> PathBuf
+  L383 fn ipinfo_cache_file(&self) -> PathBuf
+  L388 fn under_attack_file(&self) -> PathBuf
+  L393 fn under_attack_local_file(&self) -> PathBuf
+  L399 fn detector_baselines_file(&self) -> PathBuf
+  L405 fn cluster_sync_file(&self) -> PathBuf
+  L411 fn under_attack_announced_file(&self) -> PathBuf
+  L417 fn control_socket(&self) -> PathBuf
+  L422 fn feeds_state_file(&self) -> PathBuf
+  L428 fn feeds_held_dir(&self) -> PathBuf
+  L433 fn ban_snapshot_file(&self) -> PathBuf
+  L438 fn ipsets_dir(&self) -> &Path
+  L443 fn ipsets_geoip_dir(&self) -> &Path
+  L448 fn ipsets_malicious_dir(&self) -> &Path
+  L453 fn ipsets_uptime_dir(&self) -> &Path
+  L458 fn ipsets_bots_dir(&self) -> &Path
+  L464 fn agents_dir(&self) -> &Path
+  L470 fn ipsets_proxies_dir(&self) -> &Path
+  L475 fn ipsets_asn_dir(&self) -> &Path
+  L480 fn certs_dir(&self) -> &Path
+  L485 fn certs_acme_dir(&self) -> &Path
+  L490 fn certs_custom_dir(&self) -> &Path
+  L495 fn templates_dir(&self) -> &Path
+  L500 fn templates_errors_dir(&self) -> &Path
 
 ### ditchddos-l7/src/lib.rs
-L86 enum BootstrapError
-L107 struct RuntimeContext
-L125 impl RuntimeContext
-  L127 async fn bootstrap(args: &CliArgs) -> Result<Self, BootstrapError>
-  L251 async fn save_ban_snapshot(&self)
+L89 enum BootstrapError
+L110 struct RuntimeContext
+L128 impl RuntimeContext
+  L130 async fn bootstrap(args: &CliArgs) -> Result<Self, BootstrapError>
+  L256 async fn save_ban_snapshot(&self)
 
 ### ditchddos-l7/src/metrics/catalog.rs
 L5 struct Family
@@ -1201,10 +1402,10 @@ L419 impl Metrics
   L591 fn acme_schedule(&self, domain: &str, next_attempt_unix_secs: Option<u64>, failures: u32)
   L602 fn open_connection(&'static self, protocol: Protocol) -> OpenConnection
   L619 (crate) fn render(&self, out: &mut Exposition, domains: &[&str])
-  L801 (crate) fn render_acme(&self, out: &mut Exposition, domains: &[(&str, &str)])
-L870 struct OpenConnection
-L875 impl OpenConnection
-  L876 fn switch_to(&mut self, protocol: Protocol)
+  L819 (crate) fn render_acme(&self, out: &mut Exposition, domains: &[(&str, &str)])
+L888 struct OpenConnection
+L893 impl OpenConnection
+  L894 fn switch_to(&mut self, protocol: Protocol)
 
 ### ditchddos-l7/src/metrics/server.rs
 L28 enum MetricsError
@@ -1310,51 +1511,69 @@ L217 impl Discord
   L254 fn edit(&self, webhook: &DiscordWebhookConfig, slot: &MessageSlot, message: &Message)
   L265 async fn send_and_wait(&self, webhook: &DiscordWebhookConfig, message: &Message) -> Result<(), String>
 
+### ditchddos-l7/src/notify/hooks.rs
+L31 const WEBHOOK_PAYLOAD_VERSION: u32
+L35 (crate) struct Delivery
+L60 (crate) async fn deliver(pool: &UpstreamPool, delivery: &Delivery) -> Attempt
+L262 fn webhook_payload(node: &str, event: Option<NotificationEvent>, domain: Option<&str>, message: &Message, sent_at: u64) -> Value
+L290 fn webhook_signature(secret: &str, timestamp: u64, body: &[u8]) -> String
+L304 struct Hooks
+L336 impl Hooks
+  L337 fn set_node(&self, node: &str)
+  L348 fn node(&self) -> String
+  L355 fn retain(&self, config: &crate::config::NotificationsConfig)
+  L432 fn send_slack(&self, config: &SlackConfig, message: &Message) -> bool
+  L437 fn send_matrix(&self, config: &MatrixConfig, message: &Message) -> bool
+  L442 fn send_webhook(&self, config: &GenericWebhookConfig, payload: &Value) -> bool
+  L449 async fn test_slack(&self, config: &SlackConfig, message: &Message) -> Result<(), String>
+  L455 async fn test_matrix(&self, config: &MatrixConfig, message: &Message) -> Result<(), String>
+  L465 async fn test_webhook(&self, config: &GenericWebhookConfig, payload: &Value) -> Result<(), String>
+
 ### ditchddos-l7/src/notify/mod.rs
-L35 struct Channels
-L41 impl Channels
-  L43 fn with_discord(discord: Discord) -> Self
-L110 (crate) fn unix_now() -> u64
-L118 struct NodeReport
-L140 struct DomainCounters
-L147 const LFI_RULE_IDS: [&str; 4]
-L149 impl DomainCounters
-  L151 fn local(domain: &str) -> Self
-  L163 fn add(&mut self, other: &Self)
-L184 struct UnderAttackReport
-L193 struct CertificateExpiry
-L199 struct NodeWatch
-L208 impl NodeWatch
-  L210 fn report(&self, config: &DitchConfig, acme: Option<&AcmeManager>, certs: Option<&CertRegistry>, xdp_active: bool) -> NodeReport
-L333 struct DetectorService
-L338 impl DetectorService
-  L339 async fn shutdown(self)
-L345 impl AttackDetector
-  L348 fn spawn(&self, engine: ConfigEngine, bans: Option<BanBackend>, under_attack: UnderAttack, baselines_file: Option<std::path::PathBuf>) -> DetectorService
+L37 struct Channels
+L44 impl Channels
+  L46 fn with_discord(discord: Discord) -> Self
+L147 (crate) fn unix_now() -> u64
+L155 struct NodeReport
+L177 struct DomainCounters
+L184 const LFI_RULE_IDS: [&str; 4]
+L186 impl DomainCounters
+  L188 fn local(domain: &str) -> Self
+  L200 fn add(&mut self, other: &Self)
+L221 struct UnderAttackReport
+L230 struct CertificateExpiry
+L236 struct NodeWatch
+L245 impl NodeWatch
+  L247 fn report(&self, config: &DitchConfig, acme: Option<&AcmeManager>, certs: Option<&CertRegistry>, xdp_active: bool) -> NodeReport
+L370 struct DetectorService
+L375 impl DetectorService
+  L376 async fn shutdown(self)
+L382 impl AttackDetector
+  L385 fn spawn(&self, engine: ConfigEngine, bans: Option<BanBackend>, under_attack: UnderAttack, baselines_file: Option<std::path::PathBuf>) -> DetectorService
 
 ### ditchddos-l7/src/notify/notifier.rs
 L39 struct ClusterIncident
 L60 enum ChannelKind
-L67 struct TestDelivery
-L74 struct LocalSource
-L130 struct UnderAttackEvent
-L206 struct Notifier
-L212 struct NotifierService
-L217 impl NotifierService
-  L218 async fn shutdown(self)
-L224 impl Notifier
-  L226 fn new(engine: ConfigEngine, manager: ClusterManager, local: Option<LocalSource>, channels: Channels) -> Self
-  L248 fn with_under_attack(self, under_attack: UnderAttack) -> Self
-  L255 fn with_reports(self, store: ReportStore) -> Self
-  L263 fn with_announced_file(self, path: std::path::PathBuf) -> Self
-  L281 fn live_report(&self, id: &str) -> Option<AttackReport>
-  L290 fn spawn(&self) -> NotifierService
-  L312 fn incidents(&self) -> Vec<ClusterIncident>
-  L325 fn under_attack_history(&self) -> Vec<UnderAttackEvent>
-  L334 fn under_attack_nodes(&self) -> BTreeMap<String, Vec<String>>
-  L346 fn domain_counters(&self, domain: &str) -> Option<crate::notify::DomainCounters>
-  L367 async fn send_test(&self, kind: Option<ChannelKind>, name: Option<&str>) -> Vec<TestDelivery>
-  L454 async fn poll(&self)
+L70 struct TestDelivery
+L77 struct LocalSource
+L133 struct UnderAttackEvent
+L209 struct Notifier
+L215 struct NotifierService
+L220 impl NotifierService
+  L221 async fn shutdown(self)
+L227 impl Notifier
+  L229 fn new(engine: ConfigEngine, manager: ClusterManager, local: Option<LocalSource>, channels: Channels) -> Self
+  L251 fn with_under_attack(self, under_attack: UnderAttack) -> Self
+  L258 fn with_reports(self, store: ReportStore) -> Self
+  L266 fn with_announced_file(self, path: std::path::PathBuf) -> Self
+  L284 fn live_report(&self, id: &str) -> Option<AttackReport>
+  L293 fn spawn(&self) -> NotifierService
+  L315 fn incidents(&self) -> Vec<ClusterIncident>
+  L328 fn under_attack_history(&self) -> Vec<UnderAttackEvent>
+  L337 fn under_attack_nodes(&self) -> BTreeMap<String, Vec<String>>
+  L349 fn domain_counters(&self, domain: &str) -> Option<crate::notify::DomainCounters>
+  L370 async fn send_test(&self, kind: Option<ChannelKind>, name: Option<&str>) -> Vec<TestDelivery>
+  L519 async fn poll(&self)
 
 ### ditchddos-l7/src/notify/ntfy.rs
 L19 (crate) const DEFAULT_SPACING: Duration
@@ -1583,7 +1802,7 @@ L48 (crate) const CONTENT_POLICY: &str
 
 ### ditchddos-l7/src/panel/assets.rs
 L6 (crate) struct Asset
-L116 (crate) fn find(path: &str) -> Option<&'static Asset>
+L120 (crate) fn find(path: &str) -> Option<&'static Asset>
 
 ### ditchddos-l7/src/panel/auth.rs
 L17 (crate) const MIN_PASSWORD_CHARS: usize
@@ -1597,23 +1816,23 @@ L309 impl LoginThrottle
   L363 (crate) fn clear(&self, client: IpAddr)
 
 ### ditchddos-l7/src/panel/mod.rs
-L59 struct PanelOptions
-L69 (crate) const MAX_CONNECTIONS_PER_ADDRESS: usize
-L70 (crate) const INITIAL_PASSWORD_FILE: &str
-L75 enum PanelError
-L119 struct LocalNode
-L130 struct PanelContext
-L146 (crate) struct Panel
-L173 struct PanelServer
-L183 impl PanelServer
-  L184 async fn start(context: PanelContext) -> Result<Self, PanelError>
-  L189 async fn start_with_discord(context: PanelContext, discord: Discord) -> Result<Self, PanelError>
-  L196 async fn start_with_channels(context: PanelContext, channels: crate::notify::Channels) -> Result<Self, PanelError>
-  L210 async fn start_with_options(context: PanelContext, options: PanelOptions) -> Result<Self, PanelError>
-  L337 const fn local_addr(&self) -> SocketAddr
-  L341 async fn shutdown(self)
-L388 (crate) fn check_panel_config(config: &DitchConfig, base_dir: &Path, mode: OperatingMode) -> Result<(), PanelError>
-L404 (crate) fn single_cert_acceptor(tls: &CertPairConfig, base_dir: &Path) -> Result<TlsAcceptor, String>
+L61 struct PanelOptions
+L71 (crate) const MAX_CONNECTIONS_PER_ADDRESS: usize
+L72 (crate) const INITIAL_PASSWORD_FILE: &str
+L77 enum PanelError
+L121 struct LocalNode
+L132 struct PanelContext
+L148 (crate) struct Panel
+L176 struct PanelServer
+L187 impl PanelServer
+  L188 async fn start(context: PanelContext) -> Result<Self, PanelError>
+  L193 async fn start_with_discord(context: PanelContext, discord: Discord) -> Result<Self, PanelError>
+  L200 async fn start_with_channels(context: PanelContext, channels: crate::notify::Channels) -> Result<Self, PanelError>
+  L214 async fn start_with_options(context: PanelContext, options: PanelOptions) -> Result<Self, PanelError>
+  L344 const fn local_addr(&self) -> SocketAddr
+  L348 async fn shutdown(self)
+L396 (crate) fn check_panel_config(config: &DitchConfig, base_dir: &Path, mode: OperatingMode) -> Result<(), PanelError>
+L412 (crate) fn single_cert_acceptor(tls: &CertPairConfig, base_dir: &Path) -> Result<TlsAcceptor, String>
 
 ### ditchddos-l7/src/panel/passkeys.rs
 L83 (crate) fn validate_passkeys(panel: &PanelConfig) -> Result<(), String>
@@ -1934,8 +2153,8 @@ L175 impl DefaultL7Handler
   L251 const fn static_host(&self) -> &StaticFileServer
   L256 const fn cache(&self) -> &ResponseCache
 L261 impl RequestHandler for DefaultL7Handler
-L534 (crate) async fn dispatch_request(req: Request<ReqBody>, connection: Arc<ConnectionMetadata>, shared: &crate::server::tcp::Listening) -> (Response<RespBody>, SendLimits)
-L877 (crate) fn plain_status_response(status: StatusCode, message: &'static str) -> Response<RespBody>
+L575 (crate) async fn dispatch_request(req: Request<ReqBody>, connection: Arc<ConnectionMetadata>, shared: &crate::server::tcp::Listening) -> (Response<RespBody>, SendLimits)
+L918 (crate) fn plain_status_response(status: StatusCode, message: &'static str) -> Response<RespBody>
 
 ### ditchddos-l7/src/server/limits.rs
 L25 (crate) struct Pressure
@@ -2144,6 +2363,32 @@ L96 impl SetupServer
   L189 const fn local_addr(&self) -> SocketAddr
   L194 async fn finished(self) -> Option<Applied>
 
+### ditchddos-l7/src/simulation/l7.rs
+L12 const MAX_SECS: u64
+L13 const MAX_RATE: u32
+L14 const MAX_CONNECTIONS: usize
+L18 enum Check
+L25 impl Check
+  L26 const ALL: [Self; 4]
+L45 enum Outcome
+L55 struct CheckResult
+L65 struct Target
+L382 async fn run(target: &Target, checks: &[Check], stop: watch::Receiver<bool>, progress: impl Fn(CheckResult))
+L418 fn spawn_watchdog(target: Target, stop: watch::Sender<bool>) -> tokio::task::JoinHandle<()>
+
+### ditchddos-l7/src/simulation/mod.rs
+L17 struct StartRequest
+L26 struct Report
+L54 struct Status
+L61 fn status(config: &DitchConfig) -> Status
+L71 fn abort() -> bool
+L101 fn l3_targets(config: &DitchConfig) -> Targets
+L134 fn start_local(config: &Arc<DitchConfig>, request: StartRequest) -> Result<(), String>
+L158 struct RemoteRequest
+L166 impl RemoteRequest
+  L169 fn start(self) -> Result<(), String>
+L189 fn start_remote(target: l7::Target, checks: Vec<l7::Check>) -> Result<(), String>
+
 ### ditchddos-l7/src/static_host/mime.rs
 L5 fn detect_mime_str(path: &Path) -> &'static str
 L59 fn detect_mime_type(path: &Path) -> HeaderValue
@@ -2291,9 +2536,9 @@ L375 impl AcmeManager
   L397 const fn check_interval(&self) -> Duration
   L401 fn trigger_reconcile(&self)
   L405 async fn reconcile_once(&self) -> AcmeReconcileReport
-  L697 async fn renew_now(&self, raw_domain: &str) -> Result<RenewalStatus, AcmeError>
-  L717 fn renewal_statuses(&self) -> Vec<RenewalStatus>
-  L749 async fn run_renewal_worker(self: Arc<Self>, mut shutdown_rx: watch::Receiver<bool>)
+  L698 async fn renew_now(&self, raw_domain: &str) -> Result<RenewalStatus, AcmeError>
+  L718 fn renewal_statuses(&self) -> Vec<RenewalStatus>
+  L750 async fn run_renewal_worker(self: Arc<Self>, mut shutdown_rx: watch::Receiver<bool>)
 
 ### ditchddos-l7/src/tls/cert.rs
 L18 enum TlsError
@@ -2466,6 +2711,44 @@ L243 impl AntiBotFilter
   L245 const fn new() -> Self
 L250 impl WafRule for AntiBotFilter
 
+### ditchddos-l7/src/waf/crs/mod.rs
+L23 const BUNDLED: &str
+L24 const BUNDLED_VERSION: &str
+L54 struct Ruleset
+L85 impl Ruleset
+  L87 fn compile(text: &str, source: impl Into<String>) -> Self
+  L190 fn len(&self) -> usize
+  L195 fn is_empty(&self) -> bool
+  L201 fn evaluate(&self, values: &[Value<'_>], config: &CrsConfig, path: &str) -> Outcome
+L330 struct Outcome
+L338 struct Value<'a>
+L409 fn head_values<B>(req: &Request<B>) -> Vec<Value<'_>>
+L482 fn rules() -> Arc<Ruleset>
+L486 fn install(ruleset: Ruleset)
+L540 struct CrsFilter
+L542 impl WafRule for CrsFilter
+L558 (crate) async fn inspect_body(req: Request<ReqBody>, ctx: &RequestContext, earlier: Option<&WafDecision>) -> Result<Request<ReqBody>, Box<(Request<ReqBody>, WafDecision)>>
+L604 fn stored_path(state_dir: &Path) -> PathBuf
+L609 fn load_stored(state_dir: &Path)
+L628 fn spawn_feed(engine: crate::config::ConfigEngine, state_dir: PathBuf) -> tokio::task::JoinHandle<()>
+
+### ditchddos-l7/src/waf/crs/parse.rs
+L7 enum Variable
+L18 struct Target
+L25 enum Operator
+L38 struct Condition
+L47 struct Rule
+L57 struct Parsed
+L250 fn parse(text: &str) -> Parsed
+
+### ditchddos-l7/src/waf/crs/transform.rs
+L4 struct Unsupported
+L7 enum Transform
+L21 impl Transform
+  L24 fn parse(name: &str) -> Result<Option<Self>, Unsupported>
+  L44 fn apply(self, input: &[u8]) -> Vec<u8>
+L89 fn apply_all<'a>(chain: &[Transform], input: &'a [u8]) -> std::borrow::Cow<'a, [u8]>
+
 ### ditchddos-l7/src/waf/decode.rs
 L5 (crate) const MAX_DECODE_PASSES: usize
 L11 (crate) enum Leniency
@@ -2515,52 +2798,54 @@ L429 fn multipart_boundaries(content_type: &str) -> Vec<&str>
 L489 (crate) fn find(haystack: &[u8], needle: &[u8]) -> Option<usize>
 
 ### ditchddos-l7/src/waf/mod.rs
-L51 struct BanRequest
-L58 trait BanSink: Send + Sync + 'static
-  L59 fn ban(&self, request: BanRequest)
-  L62 fn ban_for_rule(&self, request: BanRequest, _rule: &str)
-L69 trait BanLookup: Send + Sync + 'static
-  L70 fn live_ban(&self, ip: IpAddr) -> Option<BanPreset>
-  L73 fn live_ban_behind_proxy(&self, ip: IpAddr) -> Option<BanPreset>
-  L78 fn enforced_at_l3(&self) -> bool
-L83 struct NoopBanSink
-L85 impl BanSink for NoopBanSink
-L89 struct WafRequest<'a>
-L102 struct AgentCategories(std::cell::OnceCell<crate::agents::AgentMatch>)
-L104 impl<'a> WafRequest<'a>
-  L107 fn agent_sets(&self) -> &'a crate::agents::AgentSnapshot
-  L115 fn agent_match(&self) -> crate::agents::AgentMatch
-L127 impl WafRequest<'_>
-  L132 fn settle(&self, verdict: WafVerdict) -> WafVerdict
-L152 (crate) struct Enforcement
-L160 trait WafRule: Send + Sync + 'static
-  L161 fn evaluate(&self, request: &WafRequest<'_>) -> Option<WafDecision>
-  L166 fn counts_stopped_requests(&self) -> bool
-L171 impl<F> WafRule for F where F: Fn(&WafRequest<'_>) -> Option<WafDecision> + Send + Sync + 'static,
-L181 struct WafEngine
-L219 impl WafEngine
-  L221 fn new() -> Self
-  L226 fn standard(ip_sets: IpSetManager) -> Self
-  L237 fn validate(config: &DitchConfig) -> Result<(), WafConfigError>
-  L257 fn with_rule(mut self, rule: impl WafRule) -> Self
-  L263 fn with_ban_sink(mut self, ban_sink: Arc<dyn BanSink>) -> Self
-  L269 fn with_ban_lookup(mut self, ban_lookup: Arc<dyn BanLookup>) -> Self
-  L276 fn with_manual_bans(mut self, manual_bans: ManualBans) -> Self
-  L282 fn with_ip_sets(mut self, ip_sets: IpSetManager) -> Self
-  L288 fn evaluate(&self, request: &WafRequest<'_>) -> Option<WafDecision>
-  L313 fn issue_clearance(&self, req: &Request<ReqBody>, ctx: &RequestContext, tier: ChallengeType) -> Option<HeaderValue>
-  L325 (crate) async fn verify_pow(&self, req: Request<ReqBody>, ctx: &RequestContext) -> Response<RespBody>
-  L334 (crate) async fn verify_captcha(&self, turnstile: &TurnstileClient, req: Request<ReqBody>, ctx: &RequestContext) -> Response<RespBody>
-  L348 (crate) fn spares_induced(&self, foreign: bool, client: IpAddr) -> bool
-  L352 (crate) fn note_not_found(&self, ctx: &RequestContext)
-  L380 (crate) fn note_violation(&self, ctx: &RequestContext)
-  L392 (crate) fn ban_at_l7(&self, client: &crate::server::metadata::ClientAddress, config: &DitchConfig) -> Option<BanPreset>
-  L423 (crate) fn enforce_ban(&self, req: &Request<ReqBody>, ctx: &RequestContext) -> Option<(Response<RespBody>, WafDecision)>
-  L441 (crate) fn enforce(&self, req: &Request<ReqBody>, ctx: &RequestContext) -> Enforcement
-  L561 (crate) async fn inspect_form_body(&self, req: Request<ReqBody>, ctx: &RequestContext, earlier: Option<&WafDecision>) -> Result<Request<ReqBody>, Box<(Response<RespBody>, WafDecision)>>
-L725 (crate) fn rejection_response(status: StatusCode, req: &Request<ReqBody>, ray_id: RayId) -> Response<RespBody>
-L736 (crate) fn without_body_for_head(mut resp: Response<RespBody>, req: &Request<ReqBody>) -> Response<RespBody>
-L749 (crate) fn chosen_by_another_page(headers: &http::HeaderMap) -> bool
+L53 struct BanRequest
+L60 trait BanSink: Send + Sync + 'static
+  L61 fn ban(&self, request: BanRequest)
+  L64 fn ban_for_rule(&self, request: BanRequest, _rule: &str)
+L71 trait BanLookup: Send + Sync + 'static
+  L72 fn live_ban(&self, ip: IpAddr) -> Option<BanPreset>
+  L75 fn live_ban_behind_proxy(&self, ip: IpAddr) -> Option<BanPreset>
+  L80 fn enforced_at_l3(&self) -> bool
+L85 struct NoopBanSink
+L87 impl BanSink for NoopBanSink
+L91 struct WafRequest<'a>
+L104 struct AgentCategories(std::cell::OnceCell<crate::agents::AgentMatch>)
+L106 impl<'a> WafRequest<'a>
+  L109 fn agent_sets(&self) -> &'a crate::agents::AgentSnapshot
+  L117 fn agent_match(&self) -> crate::agents::AgentMatch
+L129 impl WafRequest<'_>
+  L134 fn settle(&self, verdict: WafVerdict) -> WafVerdict
+L154 (crate) struct Enforcement
+L162 trait WafRule: Send + Sync + 'static
+  L163 fn evaluate(&self, request: &WafRequest<'_>) -> Option<WafDecision>
+  L168 fn counts_stopped_requests(&self) -> bool
+L173 impl<F> WafRule for F where F: Fn(&WafRequest<'_>) -> Option<WafDecision> + Send + Sync + 'static,
+L183 struct WafEngine
+L221 impl WafEngine
+  L223 fn new() -> Self
+  L228 fn standard(ip_sets: IpSetManager) -> Self
+  L241 fn validate(config: &DitchConfig) -> Result<(), WafConfigError>
+  L261 fn with_rule(mut self, rule: impl WafRule) -> Self
+  L267 fn with_ban_sink(mut self, ban_sink: Arc<dyn BanSink>) -> Self
+  L273 fn with_ban_lookup(mut self, ban_lookup: Arc<dyn BanLookup>) -> Self
+  L280 fn with_manual_bans(mut self, manual_bans: ManualBans) -> Self
+  L286 fn with_ip_sets(mut self, ip_sets: IpSetManager) -> Self
+  L292 fn evaluate(&self, request: &WafRequest<'_>) -> Option<WafDecision>
+  L317 fn issue_clearance(&self, req: &Request<ReqBody>, ctx: &RequestContext, tier: ChallengeType) -> Option<HeaderValue>
+  L329 (crate) async fn verify_pow(&self, req: Request<ReqBody>, ctx: &RequestContext) -> Response<RespBody>
+  L338 (crate) async fn verify_captcha(&self, turnstile: &TurnstileClient, req: Request<ReqBody>, ctx: &RequestContext) -> Response<RespBody>
+  L352 (crate) fn spares_induced(&self, foreign: bool, client: IpAddr) -> bool
+  L356 (crate) fn note_not_found(&self, ctx: &RequestContext)
+  L384 (crate) fn note_violation(&self, ctx: &RequestContext)
+  L396 (crate) fn ban_at_l7(&self, client: &crate::server::metadata::ClientAddress, config: &DitchConfig) -> Option<BanPreset>
+  L427 (crate) fn enforce_ban(&self, req: &Request<ReqBody>, ctx: &RequestContext) -> Option<(Response<RespBody>, WafDecision)>
+  L445 (crate) fn enforce(&self, req: &Request<ReqBody>, ctx: &RequestContext) -> Enforcement
+  L566 (crate) async fn inspect_form_body(&self, req: Request<ReqBody>, ctx: &RequestContext, earlier: Option<&WafDecision>) -> Result<Request<ReqBody>, Box<(Response<RespBody>, WafDecision)>>
+L644 impl WafEngine
+  L646 (crate) async fn inspect_crs_body(&self, req: Request<ReqBody>, ctx: &RequestContext, earlier: Option<&WafDecision>) -> Result<Request<ReqBody>, Box<(Response<RespBody>, WafDecision)>>
+L753 (crate) fn rejection_response(status: StatusCode, req: &Request<ReqBody>, ray_id: RayId) -> Response<RespBody>
+L764 (crate) fn without_body_for_head(mut resp: Response<RespBody>, req: &Request<ReqBody>) -> Response<RespBody>
+L777 (crate) fn chosen_by_another_page(headers: &http::HeaderMap) -> bool
 
 ### ditchddos-l7/src/waf/network.rs
 L149 struct NetworkFilter
@@ -2599,6 +2884,26 @@ L53 (crate) struct ScanTracker
 L61 impl ScanTracker
   L62 (crate) fn note(self: &Arc<Self>, domain: &str, client: IpAddr, settings: &ScanProtectionConfig, now: Instant) -> ScanVerdict
 L186 (crate) fn ban(sink: &dyn BanSink, client: IpAddr, settings: &ScanProtectionConfig)
+
+### ditchddos-l7/src/waf/signatures.rs
+L15 const RULE_PREFIX: &str
+L16 const MAX_PER_DOMAIN: usize
+L18 const LINGER_SECS: u64
+L32 enum Feature
+L40 const FEATURES: [Feature; 5]
+L148 struct Signature
+L211 struct Signatures
+L218 fn global() -> &'static Signatures
+L224 type Found
+L229 fn find(incident: &[Vector], normal: &[Vector]) -> Option<Found>
+L293 struct DomainSignatures
+L299 impl Signatures
+  L343 fn evaluate(&self, request: &WafRequest<'_>) -> Option<WafDecision>
+  L392 fn tick(&self, config: &DitchConfig, attacked: &[String], now: u64) -> Vec<Arc<Signature>>
+  L490 fn list(&self) -> Vec<DomainSignatures>
+  L511 fn enforce(&self, domain: &str, id: &str) -> bool
+  L525 fn remove(&self, domain: &str, id: &str) -> bool
+L542 fn spawn(engine: crate::config::ConfigEngine, detector: crate::notify::AttackDetector) -> tokio::task::JoinHandle<()>
 
 ### ditchddos-l7/src/waf/trust.rs
 L36 (super) trait DomainClientKey
@@ -2644,6 +2949,71 @@ L243 struct WafDecision
 L248 impl WafDecision
   L250 fn new(rule_id: impl Into<RuleId>, verdict: WafVerdict) -> Self
 
+### ditchddos-l7/src/xdp/capture.rs
+L18 const CAPTURE_BYTES: u32
+L21 const MAX_CAPTURE_BYTES: u64
+L22 const MAX_TOTAL_BYTES: u64
+L23 const MAX_SECONDS: u64
+L24 const INCIDENT_SECONDS: u64
+L25 const DEFAULT_MAX_PPS: u64
+L102 enum CaptureWhich
+L112 struct CaptureRequest
+L207 struct CapturedPacket
+L216 impl CapturedPacket
+  L218 fn parse(bytes: &[u8]) -> Option<Self>
+L259 struct PcapngWriter<W: std::io::Write>
+L267 impl<W: std::io::Write> PcapngWriter<W>
+  L270 fn new(mut out: W, clock_offset_ns: i128) -> std::io::Result<Self>
+  L289 const fn written(&self) -> u64
+  L317 fn packet(&mut self, packet: &CapturedPacket) -> std::io::Result<()>
+  L343 fn finish(mut self) -> std::io::Result<W>
+L351 struct CaptureFile
+L390 struct RunningCapture
+L407 struct Captures
+L426 impl Captures
+  L428 fn new(maps: Option<Arc<XdpMaps>>, layout: &DirectoryLayout, engine: Option<ConfigEngine>) -> Self
+  L444 fn available(&self) -> bool
+  L452 fn running(&self) -> Option<RunningCapture>
+  L460 fn list(&self) -> Vec<CaptureFile>
+  L487 fn path(&self, name: &str) -> Option<PathBuf>
+  L493 fn delete(&self, name: &str) -> bool
+  L502 fn enforce_retention(&self, retention_days: u64)
+  L521 fn between(&self, from: u64, to: u64) -> Vec<CaptureFile>
+  L532 fn start(&self, request: CaptureRequest, reason: &str) -> Result<RunningCapture, String>
+  L637 fn spawn_incident_trigger(&self, detector: crate::notify::AttackDetector) -> Option<tokio::task::JoinHandle<()>>
+
+### ditchddos-l7/src/xdp/firewall.rs
+L20 const FIREWALL_MAPS: [&str; 5]
+L33 const PROTO_KINDS: usize
+L58 const PROTO_WIREGUARD: usize
+L59 const PROTO_DNS: usize
+L60 const PROTO_DNS_RESOLVER: usize
+L61 const PROTO_FTP: usize
+L62 const PROTO_SSH: usize
+L68 const PROTO_NAMES: [&str; PROTO_KINDS]
+L70 const PROTO_REASON_NAMES: [&str; PROTO_REASONS]
+L79 struct FirewallMaps
+L87 impl FirewallMaps
+  L135 fn cell(&self) -> Result<FirewallCell, XdpError>
+  L229 fn protocol_counters(&self) -> Result<[u64; PROTO_STAT_SLOTS], XdpError>
+L248 struct FirewallCell
+L293 struct ProtoCell
+L371 struct FirewallPlan
+L388 fn always_open(config: &DitchConfig, mode: OperatingMode) -> AlwaysOpen
+L507 fn plan(config: &DitchConfig, mode: OperatingMode) -> FirewallPlan
+L594 fn tcp_listening(port: u16) -> bool
+L614 fn firewall_warnings(config: &DitchConfig) -> Vec<String>
+L638 struct FirewallStatus
+L653 struct ProtocolDrop
+L667 impl XdpMaps
+  L671 fn firewall_status(&self) -> Option<FirewallStatus>
+  L713 fn apply_firewall(&self, plan: &FirewallPlan) -> Result<usize, XdpError>
+L729 struct FirewallController
+L735 impl FirewallController
+  L737 const fn new(maps: Arc<XdpMaps>, engine: ConfigEngine, mode: OperatingMode) -> Self
+  L741 fn start(self) -> Option<tokio::task::JoinHandle<()>>
+L811 fn session_survives(config: &DitchConfig, mode: OperatingMode, firewall: &FirewallConfig, source: IpAddr, port: u16) -> bool
+
 ### ditchddos-l7/src/xdp/manager.rs
 L36 struct SyncReport
 L60 struct XdpManager
@@ -2674,161 +3044,164 @@ L42 const PRESET_BYTE_RATE: u8
 L43 const PRESET_MANUAL_BLOCK: u8
 L44 const PRESET_ASN: u8
 L45 const PRESET_SYNPROXY: u8
-L46 const PRESET_SLOTS: u32
-L48 const BAN_FLAG_STORED: u8
-L49 const BAN_FLAG_L7: u8
-L50 const BAN_FLAG_PREFIX: u8
-L51 const BAN_FLAG_AUTO: u8
-L53 const CIDR_ACTION_PASS: u8
-L54 const CIDR_ACTION_DROP: u8
-L55 const CIDR_ACTION_TRUST: u8
-L56 const CIDR_SET_MANAGED: u16
-L57 const CIDR_SET_LOCAL: u16
-L59 const STAT_PASSED: u32
-L60 const STAT_WHITELISTED: u32
-L61 const STAT_MALFORMED: u32
-L62 const STAT_NON_IP: u32
-L65 const PASSED_SLOTS: [(u32, &str); 3]
-L70 const DROP_SLOTS: [(u8, &str); 17]
-L102 const GUARD_MAP: &str
-L115 const ATTACH_GENERIC: &str
-L127 const SYNPROXY_STAT_SLOTS: usize
-L132 const CIDR_HINT_MAPS: [&str; 2]
-L148 const PROXY_MAPS: [&str; 7]
-L158 const SYNPROXY_OFF: u32
-L159 const SYNPROXY_ON: u32
-L160 const SYNPROXY_AUTO: u32
-L163 const SYNPROXY_STAT_SYN: usize
-L164 const SYNPROXY_STAT_SYNACK_SENT: usize
-L165 const SYNPROXY_STAT_BUDGET_DROP: usize
-L166 const SYNPROXY_STAT_EGRESS_DROP: usize
-L167 const SYNPROXY_STAT_COOKIE_OK: usize
-L168 const SYNPROXY_STAT_COOKIE_BAD: usize
-L169 const SYNPROXY_STAT_VALIDATED_PASS: usize
-L170 const SYNPROXY_STAT_ASSIGN_FAILED: usize
-L171 const SYNPROXY_STAT_SHAPE_DROP: usize
-L172 const SYNPROXY_STAT_VALIDATED_CAPPED: usize
-L176 struct SynProxyCell
-L238 struct QuicCell
-L290 type SipKey
-L572 struct CidrWriter<'a>
-L580 impl CidrWriter<'_>
-  L593 fn insert(&self, network: IpNetwork, rule: CidrRule) -> Result<(), XdpError>
-  L609 fn remove(&self, network: IpNetwork) -> Result<bool, XdpError>
-  L615 fn entries(&self) -> Result<Vec<(IpNetwork, CidrRule)>, XdpError>
-  L626 fn can_replace(&self) -> bool
-  L631 fn stage(&mut self) -> Result<(), XdpError>
-  L646 fn switch(&mut self) -> Result<(), XdpError>
-L695 struct HintSnapshot
-L752 enum XdpError
-L776 struct BanEntry
-L1058 struct CidrRule
-L1064 impl CidrRule
-  L1067 const fn pass(set_id: u16) -> Self
-  L1078 const fn trust(set_id: u16) -> Self
-  L1088 const fn exempts(self) -> bool
-  L1093 const fn drop(preset_id: u8, set_id: u16) -> Self
-  L1102 const fn is_managed(self) -> bool
-L1263 struct XdpMaps
-L1300 impl XdpMaps
-  L1301 fn open(pin_dir: &Path) -> Result<Self, XdpError>
-  L1406 fn apply_presets(&self, config: &XdpConfig) -> Result<(), XdpError>
-  L1413 fn disable_presets(&self, config: &XdpConfig) -> Result<(), XdpError>
-  L1422 fn preset_enabled(&self, id: u8) -> Result<bool, XdpError>
-  L1430 fn dropped_packets(&self) -> Result<u64, XdpError>
-  L1442 fn stat_counters(&self) -> Result<[u64; PRESET_SLOTS as usize], XdpError>
-  L1465 fn limits(&self) -> Result<XdpLimitValues, XdpError>
-  L1470 fn write_limits(&self, values: &XdpLimitValues) -> Result<bool, XdpError>
-  L1484 fn guard(&self) -> Result<Option<XdpGuardValues>, XdpError>
-  L1494 fn write_guard(&self, values: &XdpGuardValues) -> Result<bool, XdpError>
-  L1509 fn amp_ports(&self) -> Result<Vec<u16>, XdpError>
-  L1524 fn write_amp_ports(&self, ports: &[u16]) -> Result<usize, XdpError>
-  L1542 fn missing_proxy_maps(&self) -> Vec<String>
-  L1554 const fn has_proxy_maps(&self) -> bool
-  L1575 fn synproxy(&self) -> Result<SynProxyCell, XdpError>
-  L1581 fn update_synproxy(&self, edit: impl FnOnce(&mut SynProxyCell)) -> Result<bool, XdpError>
-  L1600 fn synproxy_key(&self, slot: u32) -> Result<SipKey, XdpError>
-  L1608 fn write_synproxy_key(&self, slot: u32, key: SipKey) -> Result<(), XdpError>
-  L1616 fn synproxy_counters(&self) -> Result<[u64; SYNPROXY_STAT_SLOTS], XdpError>
-  L1634 fn validated_sources(&self) -> Result<u64, XdpError>
-  L1664 fn synproxy_ports(&self) -> Result<Vec<u16>, XdpError>
-  L1669 fn write_synproxy_ports(&self, ports: &[u16]) -> Result<usize, XdpError>
-  L1693 fn quic(&self) -> Result<QuicCell, XdpError>
-  L1698 fn write_quic(&self, cell: &QuicCell) -> Result<bool, XdpError>
-  L1711 fn quic_keys(&self) -> Result<[SipKey; 2], XdpError>
-  L1723 fn write_quic_key(&self, slot: u32, key: SipKey, now_unix: u64) -> Result<(), XdpError>
-  L1733 fn quic_key_written_at(&self) -> Option<u64>
-  L1738 fn record_sync(&self, status: SyncStatus)
-  L1743 fn sync_status(&self) -> Option<SyncStatus>
-  L1752 fn cidr_writer(&self) -> Result<CidrWriter<'_>, XdpError>
-  L1762 fn insert_network(&self, network: IpNetwork, rule: CidrRule) -> Result<(), XdpError>
-  L1767 fn cidr_hint_built(&self) -> Option<bool>
-  L1773 fn cidr_hint_snapshot(&self) -> Option<HintSnapshot>
-  L1785 fn rewrite_cidr_hint(&self, before: &HintSnapshot, networks: impl IntoIterator<Item = IpNetwork>) -> Result<bool, XdpError>
-  L1819 fn l3_whitelist(&self) -> Result<Arc<[IpNetwork]>, XdpError>
-  L1835 fn remember_l3_whitelist(&self, networks: Arc<[IpNetwork]>)
-  L1840 fn renew_cidr_hint(&self) -> Result<(), XdpError>
-  L1851 fn network_rule(&self, network: IpNetwork) -> Result<Option<CidrRule>, XdpError>
-  L1861 fn remove_network(&self, network: IpNetwork) -> Result<bool, XdpError>
-  L1916 fn cidr_entries(&self) -> Result<Vec<(IpNetwork, CidrRule)>, XdpError>
-  L2043 fn vouch_prefix_bans_only(&self) -> Result<(), XdpError>
-  L2145 fn put_stored_ban(&self, ip: IpAddr, expires_at_unix: Option<u64>, now_unix: u64) -> Result<bool, XdpError>
-  L2186 fn stored_ban_addresses(&self) -> Vec<IpAddr>
-  L2196 fn remove_ban(&self, ip: IpAddr) -> Result<bool, XdpError>
-  L2290 fn ban_summary(&self) -> Arc<BanSummary>
-  L2314 fn live_bans_by_preset(&self) -> [(BanPreset, u64); 3]
-  L2367 fn attached_interfaces(&self) -> Vec<u32>
-  L2376 fn attached(&self) -> Vec<(String, &'static str)>
-  L2392 fn pin_dir(&self) -> &Path
-  L2397 fn recheck_enforcement(&self) -> bool
-  L2437 fn is_enforcing(self: &Arc<Self>) -> bool
-  L2455 fn live_ban(&self, ip: IpAddr) -> Option<BanPreset>
-  L2465 fn live_ban_behind_proxy(&self, ip: IpAddr) -> Option<BanPreset>
-  L2480 fn seed_l7_bans(&self)
-L2554 impl BanSink for XdpMaps
-L2573 impl XdpControl for XdpMaps
+L46 const PRESET_FIREWALL: u8
+L47 const PRESET_PROTOCOL: u8
+L48 const PRESET_SLOTS: u32
+L50 const BAN_FLAG_STORED: u8
+L51 const BAN_FLAG_L7: u8
+L52 const BAN_FLAG_PREFIX: u8
+L53 const BAN_FLAG_AUTO: u8
+L55 const CIDR_ACTION_PASS: u8
+L56 const CIDR_ACTION_DROP: u8
+L57 const CIDR_ACTION_TRUST: u8
+L58 const CIDR_SET_MANAGED: u16
+L59 const CIDR_SET_LOCAL: u16
+L61 const STAT_PASSED: u32
+L62 const STAT_WHITELISTED: u32
+L63 const STAT_MALFORMED: u32
+L64 const STAT_NON_IP: u32
+L67 const PASSED_SLOTS: [(u32, &str); 3]
+L72 const DROP_SLOTS: [(u8, &str); 19]
+L106 const GUARD_MAP: &str
+L119 const ATTACH_GENERIC: &str
+L131 const SYNPROXY_STAT_SLOTS: usize
+L136 const CIDR_HINT_MAPS: [&str; 2]
+L152 const PROXY_MAPS: [&str; 7]
+L162 const SYNPROXY_OFF: u32
+L163 const SYNPROXY_ON: u32
+L164 const SYNPROXY_AUTO: u32
+L167 const SYNPROXY_STAT_SYN: usize
+L168 const SYNPROXY_STAT_SYNACK_SENT: usize
+L169 const SYNPROXY_STAT_BUDGET_DROP: usize
+L170 const SYNPROXY_STAT_EGRESS_DROP: usize
+L171 const SYNPROXY_STAT_COOKIE_OK: usize
+L172 const SYNPROXY_STAT_COOKIE_BAD: usize
+L173 const SYNPROXY_STAT_VALIDATED_PASS: usize
+L174 const SYNPROXY_STAT_ASSIGN_FAILED: usize
+L175 const SYNPROXY_STAT_SHAPE_DROP: usize
+L176 const SYNPROXY_STAT_VALIDATED_CAPPED: usize
+L180 struct SynProxyCell
+L242 struct QuicCell
+L294 type SipKey
+L576 struct CidrWriter<'a>
+L584 impl CidrWriter<'_>
+  L597 fn insert(&self, network: IpNetwork, rule: CidrRule) -> Result<(), XdpError>
+  L613 fn remove(&self, network: IpNetwork) -> Result<bool, XdpError>
+  L619 fn entries(&self) -> Result<Vec<(IpNetwork, CidrRule)>, XdpError>
+  L630 fn can_replace(&self) -> bool
+  L635 fn stage(&mut self) -> Result<(), XdpError>
+  L650 fn switch(&mut self) -> Result<(), XdpError>
+L699 struct HintSnapshot
+L756 enum XdpError
+L780 struct BanEntry
+L1062 struct CidrRule
+L1068 impl CidrRule
+  L1071 const fn pass(set_id: u16) -> Self
+  L1082 const fn trust(set_id: u16) -> Self
+  L1092 const fn exempts(self) -> bool
+  L1097 const fn drop(preset_id: u8, set_id: u16) -> Self
+  L1106 const fn is_managed(self) -> bool
+L1267 struct XdpMaps
+L1308 impl XdpMaps
+  L1309 fn open(pin_dir: &Path) -> Result<Self, XdpError>
+  L1416 fn apply_presets(&self, config: &XdpConfig) -> Result<(), XdpError>
+  L1423 fn disable_presets(&self, config: &XdpConfig) -> Result<(), XdpError>
+  L1432 fn preset_enabled(&self, id: u8) -> Result<bool, XdpError>
+  L1440 fn dropped_packets(&self) -> Result<u64, XdpError>
+  L1452 fn stat_counters(&self) -> Result<[u64; PRESET_SLOTS as usize], XdpError>
+  L1475 fn limits(&self) -> Result<XdpLimitValues, XdpError>
+  L1480 fn write_limits(&self, values: &XdpLimitValues) -> Result<bool, XdpError>
+  L1494 fn guard(&self) -> Result<Option<XdpGuardValues>, XdpError>
+  L1504 fn write_guard(&self, values: &XdpGuardValues) -> Result<bool, XdpError>
+  L1519 fn amp_ports(&self) -> Result<Vec<u16>, XdpError>
+  L1534 fn write_amp_ports(&self, ports: &[u16]) -> Result<usize, XdpError>
+  L1552 fn missing_proxy_maps(&self) -> Vec<String>
+  L1564 const fn firewall_maps(&self) -> Option<&super::firewall::FirewallMaps>
+  L1573 const fn has_proxy_maps(&self) -> bool
+  L1594 fn synproxy(&self) -> Result<SynProxyCell, XdpError>
+  L1600 fn update_synproxy(&self, edit: impl FnOnce(&mut SynProxyCell)) -> Result<bool, XdpError>
+  L1619 fn synproxy_key(&self, slot: u32) -> Result<SipKey, XdpError>
+  L1627 fn write_synproxy_key(&self, slot: u32, key: SipKey) -> Result<(), XdpError>
+  L1635 fn synproxy_counters(&self) -> Result<[u64; SYNPROXY_STAT_SLOTS], XdpError>
+  L1653 fn validated_sources(&self) -> Result<u64, XdpError>
+  L1683 fn synproxy_ports(&self) -> Result<Vec<u16>, XdpError>
+  L1688 fn write_synproxy_ports(&self, ports: &[u16]) -> Result<usize, XdpError>
+  L1712 fn quic(&self) -> Result<QuicCell, XdpError>
+  L1717 fn write_quic(&self, cell: &QuicCell) -> Result<bool, XdpError>
+  L1730 fn quic_keys(&self) -> Result<[SipKey; 2], XdpError>
+  L1742 fn write_quic_key(&self, slot: u32, key: SipKey, now_unix: u64) -> Result<(), XdpError>
+  L1752 fn quic_key_written_at(&self) -> Option<u64>
+  L1757 fn record_sync(&self, status: SyncStatus)
+  L1762 fn sync_status(&self) -> Option<SyncStatus>
+  L1771 fn cidr_writer(&self) -> Result<CidrWriter<'_>, XdpError>
+  L1781 fn insert_network(&self, network: IpNetwork, rule: CidrRule) -> Result<(), XdpError>
+  L1786 fn cidr_hint_built(&self) -> Option<bool>
+  L1792 fn cidr_hint_snapshot(&self) -> Option<HintSnapshot>
+  L1804 fn rewrite_cidr_hint(&self, before: &HintSnapshot, networks: impl IntoIterator<Item = IpNetwork>) -> Result<bool, XdpError>
+  L1838 fn l3_whitelist(&self) -> Result<Arc<[IpNetwork]>, XdpError>
+  L1854 fn remember_l3_whitelist(&self, networks: Arc<[IpNetwork]>)
+  L1859 fn renew_cidr_hint(&self) -> Result<(), XdpError>
+  L1870 fn network_rule(&self, network: IpNetwork) -> Result<Option<CidrRule>, XdpError>
+  L1880 fn remove_network(&self, network: IpNetwork) -> Result<bool, XdpError>
+  L1935 fn cidr_entries(&self) -> Result<Vec<(IpNetwork, CidrRule)>, XdpError>
+  L2062 fn vouch_prefix_bans_only(&self) -> Result<(), XdpError>
+  L2164 fn put_stored_ban(&self, ip: IpAddr, expires_at_unix: Option<u64>, now_unix: u64) -> Result<bool, XdpError>
+  L2205 fn stored_ban_addresses(&self) -> Vec<IpAddr>
+  L2215 fn remove_ban(&self, ip: IpAddr) -> Result<bool, XdpError>
+  L2309 fn ban_summary(&self) -> Arc<BanSummary>
+  L2333 fn live_bans_by_preset(&self) -> [(BanPreset, u64); 3]
+  L2386 fn attached_interfaces(&self) -> Vec<u32>
+  L2395 fn attached(&self) -> Vec<(String, &'static str)>
+  L2411 fn pin_dir(&self) -> &Path
+  L2416 fn recheck_enforcement(&self) -> bool
+  L2456 fn is_enforcing(self: &Arc<Self>) -> bool
+  L2474 fn live_ban(&self, ip: IpAddr) -> Option<BanPreset>
+  L2484 fn live_ban_behind_proxy(&self, ip: IpAddr) -> Option<BanPreset>
+  L2499 fn seed_l7_bans(&self)
+L2573 impl BanSink for XdpMaps
+L2592 impl XdpControl for XdpMaps
 
 ### ditchddos-l7/src/xdp/mod.rs
-L54 enum BanCreator
-L68 struct BanRecord
-L85 struct XdpGuardValues
-L93 impl XdpGuardValues
-  L95 fn from_config(limits: &crate::config::XdpLimitsConfig) -> Self
-L108 struct XdpLimitValues
-L130 impl XdpLimitValues
-  L133 fn from_config(limits: &crate::config::XdpLimitsConfig, ephemeral_floor: u64, v6_ban_prefix: u8) -> Self
-L159 struct PresetCount
-L164 impl PresetCount
-  L166 fn new(preset: &str, packets: u64) -> Self
-L176 fn named_drops(counts: &[u64]) -> Vec<PresetCount>
-L186 enum SetKind
-L203 struct SetSync
-L225 struct SyncStatus
-L234 struct SynProxyStatus
-L264 struct QuicXdpStatus
-L278 struct XdpStatus
-L306 struct BanList
-L320 struct BanSummary
-L327 const TOP_DROPPERS: usize
-L329 const L7_BAN_RESEED: std::time::Duration
-L343 trait XdpControl: Send + Sync + 'static
-  L344 fn bans(&self, limit: usize) -> BanList
-  L345 fn unban(&self, ip: IpAddr) -> bool
-  L346 fn flush_preset(&self, preset: BanPreset) -> u64
-  L347 fn status(&self) -> XdpStatus
-  L349 fn drops(&self) -> Option<Vec<u64>>
-L372 struct BanTable
-L382 impl BanTable
-  L384 fn with_capacity(capacity: usize) -> Self
-L481 impl BanSink for BanTable
-L491 impl XdpControl for BanTable
-L553 enum BanBackend
-L567 impl BanBackend
-  L569 fn live_bans_by_preset(&self) -> [(BanPreset, u64); 3]
-  L579 fn recent_ban_summary(&self) -> Option<Arc<BanSummary>>
-L591 impl BanSink for BanBackend
-L607 impl BanLookup for BanBackend
-L630 impl XdpControl for BanBackend
+L61 enum BanCreator
+L75 struct BanRecord
+L92 struct XdpGuardValues
+L100 impl XdpGuardValues
+  L102 fn from_config(limits: &crate::config::XdpLimitsConfig) -> Self
+L115 struct XdpLimitValues
+L137 impl XdpLimitValues
+  L140 fn from_config(limits: &crate::config::XdpLimitsConfig, ephemeral_floor: u64, v6_ban_prefix: u8) -> Self
+L166 struct PresetCount
+L171 impl PresetCount
+  L173 fn new(preset: &str, packets: u64) -> Self
+L183 fn named_drops(counts: &[u64]) -> Vec<PresetCount>
+L193 enum SetKind
+L210 struct SetSync
+L232 struct SyncStatus
+L241 struct SynProxyStatus
+L271 struct QuicXdpStatus
+L285 struct XdpStatus
+L315 struct BanList
+L329 struct BanSummary
+L336 const TOP_DROPPERS: usize
+L338 const L7_BAN_RESEED: std::time::Duration
+L352 trait XdpControl: Send + Sync + 'static
+  L353 fn bans(&self, limit: usize) -> BanList
+  L354 fn unban(&self, ip: IpAddr) -> bool
+  L355 fn flush_preset(&self, preset: BanPreset) -> u64
+  L356 fn status(&self) -> XdpStatus
+  L358 fn drops(&self) -> Option<Vec<u64>>
+L381 struct BanTable
+L391 impl BanTable
+  L393 fn with_capacity(capacity: usize) -> Self
+L490 impl BanSink for BanTable
+L500 impl XdpControl for BanTable
+L562 enum BanBackend
+L576 impl BanBackend
+  L578 fn live_bans_by_preset(&self) -> [(BanPreset, u64); 3]
+  L588 fn recent_ban_summary(&self) -> Option<Arc<BanSummary>>
+L600 impl BanSink for BanBackend
+L628 impl BanLookup for BanBackend
+L651 impl XdpControl for BanBackend
 
 ### ditchddos-l7/src/xdp/offload.rs
 L16 fn xdp_only_sets(config: &DitchConfig, enforcing: bool, status: Option<&SyncStatus>) -> BTreeSet<SetKey>
@@ -2847,6 +3220,13 @@ L98 impl QuicCidKeys
   L160 fn release(&self)
   L166 fn generator(&self) -> Box<dyn ConnectionIdGenerator>
 L198 impl ConnectionIdGenerator for TaggedCidGenerator
+
+### ditchddos-l7/src/xdp/selftest.rs
+L11 const PROGRAM_PIN: &str
+L19 struct CaseResult
+L31 struct Targets
+L218 fn available(pin_dir: &Path) -> bool
+L226 fn run(pin_dir: &Path, targets: Targets) -> Result<Vec<CaseResult>, XdpError>
 
 ### ditchddos-l7/src/xdp/synproxy.rs
 L28 struct AutoSwitch
@@ -2940,8 +3320,8 @@ L28 async function createPasskey(options)
 L43 async function getPasskey(options)
 
 ### ditchddos-l7/src/panel/assets/js/presets.js
-L23 const dropName(slot)
-L25 const PRESET_SWITCHES
+L25 const dropName(slot)
+L27 const PRESET_SWITCHES
 
 ### ditchddos-l7/src/panel/assets/js/theme.js
 L4 const THEMES
@@ -2975,31 +3355,31 @@ L269 function editor(onSave)
 L302 function actionOf(rule)
 L313 const actionName(value)
 L316 const CHALLENGE_TYPES
-L326 function challengeSelect(value, onChange, label)
-L334 function actionControl(rule, onChange, label, { defaultBanSecs, actions = ACTIONS } = {})
-L373 function ja4Stack(entry)
-L378 function statusDot(kind, label)
-L383 function pill(kind, label)
-L388 function panel(title, hint, ...content)
-L396 function groupTitle(title, hint)
-L400 function facts(pairs)
-L407 function skeleton(lines = 3)
-L411 function searchInput(value, onInput, placeholder = t("Search"))
-L426 function tabs(items, current, onSelect)
-L445 function downloadJson(fileName, value)
-L455 function copyButton(text, label = t("Copy"))
-L463 function typeToConfirm({ title, body, name, action })
-L503 const VERDICTS
-L521 function verdictControl(rule, onChange, label, { defaultBanSecs, allow = VERDICTS.map(([value]) => value) } = {})
-L582 function matrixRow(name, hint, control)
-L586 function infoDialog(title, ...content)
-L604 const pageLanguageOptions()
+L327 function challengeSelect(value, onChange, label)
+L335 function actionControl(rule, onChange, label, { defaultBanSecs, actions = ACTIONS } = {})
+L374 function ja4Stack(entry)
+L379 function statusDot(kind, label)
+L384 function pill(kind, label)
+L389 function panel(title, hint, ...content)
+L397 function groupTitle(title, hint)
+L401 function facts(pairs)
+L408 function skeleton(lines = 3)
+L412 function searchInput(value, onInput, placeholder = t("Search"))
+L427 function tabs(items, current, onSelect)
+L446 function downloadJson(fileName, value)
+L456 function copyButton(text, label = t("Copy"))
+L464 function typeToConfirm({ title, body, name, action })
+L504 const VERDICTS
+L522 function verdictControl(rule, onChange, label, { defaultBanSecs, allow = VERDICTS.map(([value]) => value) } = {})
+L583 function matrixRow(name, hint, control)
+L587 function infoDialog(title, ...content)
+L605 const pageLanguageOptions()
 
 ### ditchddos-l7/src/panel/assets/js/views/account.js
-L523 async function render(root)
+L526 async function render(root)
 
 ### ditchddos-l7/src/panel/assets/js/views/activity.js
-L47 async function render(root)
+L48 async function render(root)
 
 ### ditchddos-l7/src/panel/assets/js/views/agents.js
 L375 function agentsTab()
@@ -3016,6 +3396,9 @@ L48 function expiry(held)
 L59 function renewal(status)
 L73 function autoRenewControl(row, shared, reload)
 L179 async function render(root)
+
+### ditchddos-l7/src/panel/assets/js/views/domain/api.js
+L40 async function render(root, { domain: name })
 
 ### ditchddos-l7/src/panel/assets/js/views/domain/cache.js
 L105 async function render(root, { domain: name })
@@ -3073,14 +3456,23 @@ L105 async function render(root, { domain: name })
 
 ### ditchddos-l7/src/panel/assets/js/views/domain/waf.js
 L30 const AGENT_CATEGORY_NAMES
-L620 async function render(root, { domain: name })
+L661 async function render(root, { domain: name })
 
 ### ditchddos-l7/src/panel/assets/js/views/domains.js
 L47 function addDomain()
 L85 async function render(root, [action])
 
+### ditchddos-l7/src/panel/assets/js/views/edgesync.js
+L7 const SCOPES
+L23 const scopeName(scope)
+L26 function scopePicker(chosen, label)
+L59 function scopeStates(rows)
+L69 async function previewDialog(url)
+L127 function receiverSection(cluster, reload)
+L206 function workerScopes(cluster, draft, url)
+
 ### ditchddos-l7/src/panel/assets/js/views/firewall.js
-L443 async function render(root)
+L444 async function render(root)
 
 ### ditchddos-l7/src/panel/assets/js/views/ipsets.js
 L71 function scheduleControls(initial, onChange, of = "feed")
@@ -3094,17 +3486,20 @@ L35 function telemetrySection(telemetry)
 L241 function logViewer({ domain = null } = {})
 
 ### ditchddos-l7/src/panel/assets/js/views/notifications.js
-L370 async function render(root)
+L458 async function render(root)
 
 ### ditchddos-l7/src/panel/assets/js/views/overview.js
 L82 function sslState(row)
 L300 function render(root)
 
 ### ditchddos-l7/src/panel/assets/js/views/reports.js
-L277 async function render(root, params)
+L281 async function render(root, params)
 
 ### ditchddos-l7/src/panel/assets/js/views/settings.js
-L577 async function render(root)
+L582 async function render(root)
+
+### ditchddos-l7/src/panel/assets/js/views/simulation.js
+L67 async function render(root)
 
 ### ditchddos-l7/src/panel/assets/js/views/threats.js
 L62 async function render(root)
@@ -3119,8 +3514,14 @@ L84 function stateLabel(row)
 L100 function globalLabel(entry)
 L166 async function settingsDialog(view, onSaved)
 L202 function historyTable(history)
-L218 function overviewSection()
-L300 function domainSection(domain, touch)
+L279 function overviewSection()
+L363 function domainSection(domain, touch)
+
+### ditchddos-l7/src/panel/assets/js/views/xdpfirewall.js
+L65 function hostFirewallSection()
+L229 function servicesSection()
+L324 function captureLink(file)
+L329 function captureSection()
 
 ### ditchddos-l7/src/panel/assets/js/views/xdplimits.js
 L61 function parsePorts(text)
@@ -3130,219 +3531,262 @@ L262 function limitsSection()
 ## ditchddos-l3 (C, eBPF and loader)
 
 ### ditchddos-l3/src/ditchddos_kern.bpf.c
-L480 static __always_inline void count(__u32 slot)
-L488 static __always_inline void synproxy_count(__u32 slot)
-L496 static __always_inline int port_listed(void *map, __be16 port)
-L504 static __always_inline int key_is_set(const struct siphash_key *key)
-L509 static __always_inline int preset_on(__u32 id)
-L516 static __always_inline struct cidr_rule *cidr_lookup(void *active, const void *key)
-L524 static __always_inline int cidr_verdict(const struct cidr_rule *rule)
-L540 static __always_inline int hint_leased(__u64 now, int v6)
-L553 static __always_inline int cidr_v4_unlisted(__be32 saddr, __u64 now)
-L564 static __always_inline int cidr_v6_unlisted(const __u8 *addr, __u64 now)
-L581 static __always_inline int banned(struct ban_entry *ban, __u64 now)
-L597 static __always_inline __u64 refill(__u64 elapsed_ns, __u64 per_second)
-L613 static __always_inline int over_limit(void *map, const void *key, __u64 per_second, __u64 burst, __u64 cost, __u64 now)
-L652 static __always_inline int over_packet_limit(void *map, const void *key, __u64 pps, __u64 burst, __u64 now)
-L658 static __always_inline __s64 top_up(__s64 *slot, __s64 tokens, __s64 added, __s64 limit)
-L667 static __always_inline int take(__s64 *slot, __s64 tokens, __s64 price)
-L680 static __noinline int over_rate(const struct bucket_key *key, const struct xdp_limits *limits, const struct xdp_source_guard *guard, __u64 bytes, __u64 now)
-L729 static __always_inline void mask_address(__u8 *addr, __u64 prefix)
-L752 static __always_inline void mask_source(struct bucket_key *key, const struct xdp_limits *limits, int is_v4)
-L763 static __always_inline int source_banned(const struct parsed *p, const struct xdp_limits *limits, int is_v4, __u64 now)
-L782 static __always_inline int prefix_banned(const __u8 *source, const struct xdp_limits *limits, __u64 now)
-L806 static __always_inline int tls_anomaly(const struct tcphdr *th, const struct parsed *p, void *data_end)
-L829 static __always_inline int quic_anomaly(const struct udphdr *uh, void *data_end)
-L847 static __always_inline int quic_port(const struct xdp_quic_config *config, __u16 port)
-L861 static __always_inline int quic_keys(struct siphash_key **slot0, struct siphash_key **slot1)
-L870 static __always_inline int quic_cid_valid(const struct siphash_key *slot0, const struct siphash_key *slot1, const __u8 *cid, void *data_end)
-L893 __noinline int judge_quic(struct xdp_md *ctx, __u32 udp_offset)
-L963 static __always_inline int amp_anomaly(const struct udphdr *uh, __u64 ephemeral)
-L973 static __always_inline int tcp_flags_anomaly(const struct tcphdr *th)
-L986 static __always_inline __u32 judge_tcp(struct parsed *p, void *data_end, const struct xdp_limits *limits, enum bucket_kind *bucket)
-L1014 static __always_inline __u32 judge_udp(struct xdp_md *ctx, struct parsed *p, void *data_end, const struct xdp_limits *limits, enum bucket_kind *bucket)
-L1059 static __always_inline enum icmp_class icmp_class_v4(__u8 type)
-L1081 static __always_inline enum icmp_class icmp_class_v6(__u8 type)
-L1098 static __always_inline int bogus_pmtu(const __u8 *icmp, void *data_end, int is_v4)
-L1113 static __always_inline __u32 judge_icmp(const struct parsed *p, void *data_end, const struct xdp_limits *limits, int is_v4, enum bucket_kind *bucket)
-L1133 static __always_inline void parse_tcp_options(const struct tcphdr *th, void *data_end, struct tcp_options *options)
-L1184 __noinline int xdp_tcp_options(struct xdp_md *ctx, __u32 tcp_offset, struct tcp_options *options)
-L1199 __noinline int tc_tcp_options(struct __sk_buff *skb, __u32 tcp_offset, struct tcp_options *options)
-L1215 static __always_inline int address_key(struct bucket_key *key, const void *l3, int is_v4, int source, const void *data_end)
-L1237 static __always_inline __u32 mss_index(__u16 mss, int is_v4)
-L1244 static __always_inline __u16 mss_value(__u32 index, int is_v4)
-L1259 static __always_inline int flow_addresses(struct syn_flow *flow, const void *l3, int is_v4, const void *data_end)
-L1282 static __always_inline __u32 syn_cookie(const struct siphash_key *key, const struct syn_flow *flow, __u64 counter, __u32 low, __u64 *m)
-L1293 static __always_inline int cookie_valid(const struct syn_flow *flow, __u32 cookie, __u64 now)
-L1309 static __always_inline int is_mapped_v4(const struct bucket_key *key)
-L1314 static __always_inline int source_validated(const struct bucket_key *source, __u64 now)
-L1326 static __always_inline int validated_within_cap(const struct xdp_synproxy_config *config, const struct bucket_key *source, __u64 now)
-L1338 static __always_inline int host_budget_take(struct synack_budget *budget, __u64 pps, __u64 burst_pps, __u64 now)
-L1367 static __always_inline int budget_take(const struct xdp_synproxy_config *config, __u64 now)
-L1381 static __noinline int echo_budget_take(__u64 pps, __u64 now)
-L1396 static __always_inline int budget_short(const struct xdp_synproxy_config *config)
-L1411 static __always_inline __u32 csum_words(const void *buffer, __u32 bytes)
-L1423 static __always_inline __u16 csum_fold(__u32 sum)
-L1450 static __always_inline void put_be32(__u8 *at, __u32 value)
-L1459 static __always_inline __u32 build_synack(struct synack_tcp *reply, const struct tcphdr *syn, const struct tcp_options *options, __u32 cookie, __u16 mss, const struct xdp_synproxy_config *config, const struct siphash_key *key, __u64 now)
-L1523 static __always_inline int synproxy_answer(struct xdp_md *ctx, struct syn_at *p, int is_v4, const struct xdp_synproxy_config *config, __u64 now)
-L1690 static __always_inline int synproxy_refuse(struct xdp_md *ctx, __u32 l4_offset, __u32 shape)
-L1717 __noinline int synproxy_syn(struct xdp_md *ctx, __u32 l3_offset, __u32 l4_offset, __u32 shape, __u64 now)
-L1786 static __always_inline int quic_over_limit(enum bucket_kind bucket, const struct bucket_key *source, const struct quic_cid_key *cid, __u64 now)
-L1822 static __always_inline void put_auto_ban(void *map, const void *key, const struct ban_entry *ban, __u64 now)
-L1836 static __always_inline void escalate(const struct xdp_source_guard *guard, const struct xdp_limits *limits, const struct bucket_key *group, struct guard_scratch *scratch, int is_v4, __u32 slot, __u64 now)
-L1874 static __always_inline int mark_ack(struct xdp_md *ctx, __u32 mark)
-L1894 __noinline int synproxy_ack(struct xdp_md *ctx, __u32 l3_offset, __u32 l4_offset, __u32 is_v4, __u64 now)
-L1964 static __always_inline int filter_transport(struct xdp_md *ctx, struct parsed *p, void *data_end, int is_v4, __u64 now)
-L2076 static __noinline int filter_v4(struct xdp_md *ctx, struct iphdr *ip, void *data_end, __u32 l3_offset)
-L2133 static __always_inline int v6_is_extension(__u8 header)
-L2145 static __always_inline void walk_v6_chain(struct ipv6hdr *ip, void *data_end, __u64 max_ext, struct parsed *p)
-L2211 static __noinline int filter_v6(struct xdp_md *ctx, struct ipv6hdr *ip, void *data_end, __u32 l3_offset)
-L2247 SEC("xdp") SEC(" ") int xdp_filter(struct xdp_md *ctx)
-L2305 static __always_inline int tc_parse_tcp(struct __sk_buff *skb, struct tc_tcp *out)
-L2355 static __always_inline void validated_net_key(const struct bucket_key *source, struct bucket_key *key, __u8 prefix)
-L2368 static __always_inline int claim_validation(const struct bucket_key *key, __u64 cap, __u64 until, __u64 now)
-L2394 static __always_inline void release_validation(const struct bucket_key *key)
-L2403 static __always_inline int net_may_validate(const struct bucket_key *source, __u64 until, __u64 now)
-L2419 static __always_inline void mark_validated(const void *l3, int is_v4, const void *data_end, const struct xdp_synproxy_config *config, __u64 now)
-L2436 static __always_inline struct bpf_sock *lookup_tcp(struct __sk_buff *skb, const struct tc_tcp *t)
-L2459 static __always_inline void cookie_attrs(struct bpf_tcp_req_attrs *attrs, const struct tcp_options *options, __u32 cookie, int is_v4, const struct xdp_synproxy_config *config)
-L2480 static __always_inline __u32 xdp_ack_mark(struct __sk_buff *skb)
-L2493 SEC("tc") SEC(" ") int tc_synproxy_ingress(struct __sk_buff *skb)
-L2582 SEC("tc") SEC(" ") int tc_synproxy_egress(struct __sk_buff *skb)
+L570 static __always_inline void count(__u32 slot)
+L581 static __always_inline void synproxy_count(__u32 slot)
+L589 static __always_inline int port_listed(void *map, __be16 port)
+L597 static __always_inline int key_is_set(const struct siphash_key *key)
+L602 static __always_inline int preset_on(__u32 id)
+L609 static __always_inline struct cidr_rule *cidr_lookup(void *active, const void *key)
+L617 static __always_inline int cidr_verdict(const struct cidr_rule *rule)
+L633 static __always_inline int hint_leased(__u64 now, int v6)
+L646 static __always_inline int cidr_v4_unlisted(__be32 saddr, __u64 now)
+L657 static __always_inline int cidr_v6_unlisted(const __u8 *addr, __u64 now)
+L674 static __always_inline int banned(struct ban_entry *ban, __u64 now)
+L690 static __always_inline __u64 refill(__u64 elapsed_ns, __u64 per_second)
+L706 static __always_inline int over_limit(void *map, const void *key, __u64 per_second, __u64 burst, __u64 cost, __u64 now)
+L745 static __always_inline int over_packet_limit(void *map, const void *key, __u64 pps, __u64 burst, __u64 now)
+L751 static __always_inline __s64 top_up(__s64 *slot, __s64 tokens, __s64 added, __s64 limit)
+L760 static __always_inline int take(__s64 *slot, __s64 tokens, __s64 price)
+L773 static __noinline int over_rate(const struct bucket_key *key, const struct xdp_limits *limits, const struct xdp_source_guard *guard, __u64 bytes, __u64 now)
+L822 static __always_inline void mask_address(__u8 *addr, __u64 prefix)
+L845 static __always_inline void mask_source(struct bucket_key *key, const struct xdp_limits *limits, int is_v4)
+L856 static __always_inline int source_banned(const struct parsed *p, const struct xdp_limits *limits, int is_v4, __u64 now)
+L875 static __always_inline int prefix_banned(const __u8 *source, const struct xdp_limits *limits, __u64 now)
+L899 static __always_inline int tls_anomaly(const struct tcphdr *th, const struct parsed *p, void *data_end)
+L922 static __always_inline int quic_anomaly(const struct udphdr *uh, void *data_end)
+L940 static __always_inline int quic_port(const struct xdp_quic_config *config, __u16 port)
+L954 static __always_inline int quic_keys(struct siphash_key **slot0, struct siphash_key **slot1)
+L963 static __always_inline int quic_cid_valid(const struct siphash_key *slot0, const struct siphash_key *slot1, const __u8 *cid, void *data_end)
+L986 __noinline int judge_quic(struct xdp_md *ctx, __u32 udp_offset)
+L1056 static __always_inline int amp_anomaly(const struct udphdr *uh, __u64 ephemeral)
+L1066 static __always_inline int tcp_flags_anomaly(const struct tcphdr *th)
+L1079 static __always_inline __u32 judge_tcp(struct parsed *p, void *data_end, const struct xdp_limits *limits, enum bucket_kind *bucket)
+L1107 static __always_inline __u32 judge_udp(struct xdp_md *ctx, struct parsed *p, void *data_end, const struct xdp_limits *limits, enum bucket_kind *bucket)
+L1152 static __always_inline enum icmp_class icmp_class_v4(__u8 type)
+L1174 static __always_inline enum icmp_class icmp_class_v6(__u8 type)
+L1191 static __always_inline int bogus_pmtu(const __u8 *icmp, void *data_end, int is_v4)
+L1206 static __always_inline __u32 judge_icmp(const struct parsed *p, void *data_end, const struct xdp_limits *limits, int is_v4, enum bucket_kind *bucket)
+L1226 static __always_inline void parse_tcp_options(const struct tcphdr *th, void *data_end, struct tcp_options *options)
+L1277 __noinline int xdp_tcp_options(struct xdp_md *ctx, __u32 tcp_offset, struct tcp_options *options)
+L1292 __noinline int tc_tcp_options(struct __sk_buff *skb, __u32 tcp_offset, struct tcp_options *options)
+L1308 static __always_inline int address_key(struct bucket_key *key, const void *l3, int is_v4, int source, const void *data_end)
+L1330 static __always_inline __u32 mss_index(__u16 mss, int is_v4)
+L1337 static __always_inline __u16 mss_value(__u32 index, int is_v4)
+L1352 static __always_inline int flow_addresses(struct syn_flow *flow, const void *l3, int is_v4, const void *data_end)
+L1375 static __always_inline __u32 syn_cookie(const struct siphash_key *key, const struct syn_flow *flow, __u64 counter, __u32 low, __u64 *m)
+L1386 static __always_inline int cookie_valid(const struct syn_flow *flow, __u32 cookie, __u64 now)
+L1402 static __always_inline int is_mapped_v4(const struct bucket_key *key)
+L1407 static __always_inline int source_validated(const struct bucket_key *source, __u64 now)
+L1419 static __always_inline int validated_within_cap(const struct xdp_synproxy_config *config, const struct bucket_key *source, __u64 now)
+L1431 static __always_inline int host_budget_take(struct synack_budget *budget, __u64 pps, __u64 burst_pps, __u64 now)
+L1460 static __always_inline int budget_take(const struct xdp_synproxy_config *config, __u64 now)
+L1474 static __noinline int echo_budget_take(__u64 pps, __u64 now)
+L1489 static __always_inline int budget_short(const struct xdp_synproxy_config *config)
+L1504 static __always_inline __u32 csum_words(const void *buffer, __u32 bytes)
+L1516 static __always_inline __u16 csum_fold(__u32 sum)
+L1543 static __always_inline void put_be32(__u8 *at, __u32 value)
+L1552 static __always_inline __u32 build_synack(struct synack_tcp *reply, const struct tcphdr *syn, const struct tcp_options *options, __u32 cookie, __u16 mss, const struct xdp_synproxy_config *config, const struct siphash_key *key, __u64 now)
+L1616 static __always_inline int synproxy_answer(struct xdp_md *ctx, struct syn_at *p, int is_v4, const struct xdp_synproxy_config *config, __u64 now)
+L1783 static __always_inline int synproxy_refuse(struct xdp_md *ctx, __u32 l4_offset, __u32 shape)
+L1810 __noinline int synproxy_syn(struct xdp_md *ctx, __u32 l3_offset, __u32 l4_offset, __u32 shape, __u64 now)
+L1879 static __always_inline int quic_over_limit(enum bucket_kind bucket, const struct bucket_key *source, const struct quic_cid_key *cid, __u64 now)
+L1915 static __always_inline void put_auto_ban(void *map, const void *key, const struct ban_entry *ban, __u64 now)
+L1929 static __always_inline void escalate(const struct xdp_source_guard *guard, const struct xdp_limits *limits, const struct bucket_key *group, struct guard_scratch *scratch, int is_v4, __u32 slot, __u64 now)
+L1967 static __always_inline int mark_ack(struct xdp_md *ctx, __u32 mark)
+L1987 __noinline int synproxy_ack(struct xdp_md *ctx, __u32 l3_offset, __u32 l4_offset, __u32 is_v4, __u64 now)
+L2064 static __always_inline void proto_count(__u32 kind, __u32 reason)
+L2074 static __always_inline int packet_source(__u8 *addr, void *data, void *data_end, __u32 l3_offset, int is_v4)
+L2097 static __always_inline int fw_source_listed(const __u8 *addr, __u8 kind, __u16 port)
+L2107 static __always_inline void proto_strike(const struct xdp_proto_config *config, struct proto_bucket_key *key, int is_v4, __u32 kind, __u64 now)
+L2136 static __always_inline int proto_over_rate(const struct xdp_proto_config *config, struct proto_bucket_key *key, __u32 kind, __u64 now)
+L2150 static __always_inline int wireguard_shape_ok(const __u8 *payload, __u32 length, void *data_end)
+L2171 static __always_inline int dns_query_any(const __u8 *dns, void *data_end)
+L2201 __noinline int judge_protocol(struct xdp_md *ctx, __u32 l3_offset, __u32 l4_offset, __u32 meta)
+L2286 static __always_inline int fw_enforced(const struct xdp_fw_config *config)
+L2292 static __always_inline int fw_reply(const struct xdp_fw_config *config, const __u8 *addr, __u8 proto, __u16 sport, __u16 dport, __u64 now)
+L2314 __noinline int judge_ports(struct xdp_md *ctx, __u32 l3_offset, __u32 l4_offset, __u32 meta)
+L2390 static __always_inline int filter_transport(struct xdp_md *ctx, struct parsed *p, void *data_end, int is_v4, __u64 now)
+L2505 static __noinline int filter_v4(struct xdp_md *ctx, struct iphdr *ip, void *data_end, __u32 l3_offset)
+L2562 static __always_inline int v6_is_extension(__u8 header)
+L2574 static __always_inline void walk_v6_chain(struct ipv6hdr *ip, void *data_end, __u64 max_ext, struct parsed *p)
+L2640 static __noinline int filter_v6(struct xdp_md *ctx, struct ipv6hdr *ip, void *data_end, __u32 l3_offset)
+L2677 static __always_inline int capture_matches(void *data, void *data_end, const struct xdp_capture_config *config)
+L2714 __noinline int capture_packet(struct xdp_md *ctx, int verdict)
+L2775 static __always_inline int filter_frame(struct xdp_md *ctx)
+L2824 SEC("xdp") SEC(" ") int xdp_filter(struct xdp_md *ctx)
+L2844 static __always_inline int tc_parse_tcp(struct __sk_buff *skb, struct tc_tcp *out)
+L2894 static __always_inline void validated_net_key(const struct bucket_key *source, struct bucket_key *key, __u8 prefix)
+L2907 static __always_inline int claim_validation(const struct bucket_key *key, __u64 cap, __u64 until, __u64 now)
+L2933 static __always_inline void release_validation(const struct bucket_key *key)
+L2942 static __always_inline int net_may_validate(const struct bucket_key *source, __u64 until, __u64 now)
+L2958 static __always_inline void mark_validated(const void *l3, int is_v4, const void *data_end, const struct xdp_synproxy_config *config, __u64 now)
+L2975 static __always_inline struct bpf_sock *lookup_tcp(struct __sk_buff *skb, const struct tc_tcp *t)
+L2998 static __always_inline void cookie_attrs(struct bpf_tcp_req_attrs *attrs, const struct tcp_options *options, __u32 cookie, int is_v4, const struct xdp_synproxy_config *config)
+L3019 static __always_inline __u32 xdp_ack_mark(struct __sk_buff *skb)
+L3032 SEC("tc") SEC(" ") int tc_synproxy_ingress(struct __sk_buff *skb)
+L3127 static __noinline void fw_record(struct __sk_buff *skb)
+L3182 SEC("tc") SEC(" ") int tc_synproxy_egress(struct __sk_buff *skb)
 
 ### ditchddos-l3/src/ditchddos_xdp.c
-L228 static void fail(const char *format, ...)
-L240 static void usage(void)
-L274 static void pin_path(char *path, size_t size, const char *name)
-L280 static int open_map(const char *name)
-L293 static int open_map_if_pinned(const char *name)
-L305 static const struct preset *find_preset(const char *name)
-L313 static __u8 ban_preset_id(const char *name)
-L325 static const char *ban_preset_name(__u8 id)
-L339 static __u64 monotonic_ns(void)
-L347 static void mask_addr(__u8 *addr, __u32 prefixlen)
-L356 static int parse_network(const char *text, struct network *out)
-L393 static int network_contains(const struct network *outer, const struct network *inner)
-L404 static void parse_address(const char *text, struct network *out)
-L410 static void format_address(int family, const void *addr, char *text, size_t size)
-L416 static void seed_manual_block(int fd)
-L424 static void seed_presets(const char *list)
-L459 static __u64 *cidr_hint_words(int v6)
-L484 static __u32 cidr_hint_bits(const struct network *network, __u32 *first)
-L511 static void cidr_hint_mark(const struct network *network)
-L530 static int cidr_update(int fd_v4, int fd_v6, const struct network *network, const struct cidr_rule *rule, __u64 flags)
-L559 static int try_open_map(const char *name)
-L567 static __u32 map_id(int fd)
-L579 static void lock_cidr(void)
-L591 static int open_cidr(const char *name)
-L616 static void format_network(const struct network *network, char *text, size_t size)
-L623 static int cidr_covering(int fd_v4, int fd_v6, const struct network *network, struct cidr_rule *rule)
-L639 static int remove_if_rule(int fd_v4, int fd_v6, const struct network *network, const struct cidr_rule *expected)
-L656 static void parse_builtin(const char *text, struct network *out)
-L662 static int same_network(const struct network *a, const struct network *b)
-L668 static size_t add_network(struct network *list, size_t count, const struct network *network)
-L685 static __u32 mask_length(const void *mask, size_t bytes)
-L695 static size_t local_address_space(struct network *list)
-L744 static struct cidr_local_key local_key(const struct network *network)
-L757 static void seed_local_networks(int trust_local)
-L819 static __u64 ephemeral_port_floor(void)
-L832 static void seed_filters(void)
-L854 static int pin_exists(const char *name)
-L884 static void remove_retired_pins(void)
-L895 static unsigned int divisor_for_memory(void)
-L917 static unsigned int lru_spread(void)
-L929 static __u32 wanted_entries(struct bpf_map *map, unsigned int divisor, unsigned int spread)
-L943 static void size_maps(struct bpf_object *object, unsigned int divisor, int chosen)
-L1005 static unsigned long long proc_value(const char *path, int field, unsigned long long fallback)
-L1022 static __u32 synproxy_rcv_wscale(void)
-L1036 static __u32 synproxy_features(void)
-L1050 static int kernel_completes_cookies(void)
-L1062 static void read_synproxy(int fd, struct xdp_synproxy_config *config)
-L1070 static void write_synproxy(int fd, const struct xdp_synproxy_config *config)
-L1078 static void set_port(int fd, unsigned long port, __u8 listed)
-L1086 static void seed_synproxy(void)
-L1099 static void seed_synproxy_key(void)
-L1120 static void refresh_synproxy_kernel(int handshake_ready)
-L1133 static void seed_guard(void)
-L1143 static void seed_quic(void)
-L1153 static const char *attach_mode_name(int ifindex)
-L1171 static const char *report_mode(const char *ifname, int ifindex)
-L1185 static int attach_interface(struct bpf_program *program, const char *ifname)
-L1233 static void tc_pin_name(char *name, size_t size, const char *prefix, const char *ifname)
-L1238 static int quiet_print(enum libbpf_print_level level __attribute__((unused)), const char *format __attribute__((unused)), va_list args __attribute__((unused)))
-L1245 static int attach_tcx(struct bpf_program *program, int ifindex, const char *ifname, const char *prefix)
-L1279 static int attach_clsact(struct bpf_program *program, int ifindex, enum bpf_tc_attach_point point)
-L1294 static void detach_clsact(int ifindex)
-L1308 static int clsact_attached(int ifindex)
-L1323 static const char *attach_tc(struct bpf_program *ingress, struct bpf_program *egress, const char *ifname, int legacy)
-L1357 static void detach_tc(const char *ifname)
-L1377 static int open_pin_dir(void)
-L1399 static void grant_entry(int dir, const char *name, gid_t gid, mode_t mode)
-L1405 static int is_program_pin(const char *name)
-L1417 static void grant_group_access(gid_t gid)
-L1464 static int cmd_attach(int argc, char **argv)
-L1588 static int is_link_pin(const struct dirent *entry)
-L1593 static int cmd_detach(int argc, char **argv)
-L1647 static void print_links(void)
-L1688 static void print_presets(void)
-L1701 static void print_limits(void)
-L1715 static void print_guard(void)
-L1729 static void print_stats(void)
-L1753 static __u64 percpu_total(int fd, __u32 slot, __u64 *values, int cpus)
-L1763 static void print_ports(int fd, const char *label)
-L1775 static unsigned long count_validated(int fd)
-L1791 static void print_synproxy(void)
-L1839 static void read_quic(int fd, struct xdp_quic_config *config)
-L1847 static void print_quic(void)
-L1882 static void print_lru_share(void)
-L1896 static void print_cidr_hint(void)
-L1912 static int cmd_status(void)
-L1926 static unsigned long long parse_count(const char *text)
-L1938 static unsigned long parse_port(const char *text)
-L1948 static void parse_rate(int argc, char **argv, __u64 *rate, __u64 *burst)
-L1961 static void parse_cap(int argc, char **argv, __u64 *rate, __u64 *burst)
-L1968 static int cmd_synproxy(int argc, char **argv)
-L2018 static int cmd_quic(int argc, char **argv)
-L2055 static int cmd_limit(int argc, char **argv)
-L2098 static int cmd_guard(int argc, char **argv)
-L2135 static int cmd_amp(int argc, char **argv)
-L2159 static int cmd_preset(int argc, char **argv)
-L2179 static int open_banlist(int family)
-L2184 static int open_autobans(int family)
-L2189 static __u64 parse_seconds(const char *text)
-L2202 static void clear_prefix_bans_only(void)
-L2216 static int cmd_ban(int argc, char **argv)
-L2244 static int cmd_unban(int argc, char **argv)
-L2272 static int ban_is_live(const struct ban_entry *ban, __u64 now)
-L2277 static const char *stat_name_of(__u32 slot)
-L2285 static void list_map(int fd, int family)
-L2316 static void list_family(int family)
-L2329 static int cmd_bans(void)
-L2336 static unsigned long flush_map(int fd, __u8 preset_id)
-L2356 static unsigned long flush_family(int family, __u8 preset_id)
-L2370 static int cmd_flush(int argc, char **argv)
-L2381 static struct cidr_rule cidr_rule_for(const char *kind, __u16 set_id)
-L2402 static __u16 parse_set_id(const char *text)
-L2414 static char *trim_line(char *line)
-L2427 static int cidr_load(int fd_v4, int fd_v6, const struct cidr_rule *rule, const char *path)
-L2464 static int cmd_cidr(int argc, char **argv)
-L2498 int main(int argc, char **argv)
+L230 static void fail(const char *format, ...)
+L242 static void usage(void)
+L285 static void pin_path(char *path, size_t size, const char *name)
+L291 static int open_map(const char *name)
+L304 static int open_map_if_pinned(const char *name)
+L316 static const struct preset *find_preset(const char *name)
+L324 static __u8 ban_preset_id(const char *name)
+L336 static const char *ban_preset_name(__u8 id)
+L350 static __u64 monotonic_ns(void)
+L358 static void mask_addr(__u8 *addr, __u32 prefixlen)
+L367 static int parse_network(const char *text, struct network *out)
+L404 static int network_contains(const struct network *outer, const struct network *inner)
+L415 static void parse_address(const char *text, struct network *out)
+L421 static void format_address(int family, const void *addr, char *text, size_t size)
+L427 static void seed_manual_block(int fd)
+L435 static void seed_presets(const char *list)
+L470 static __u64 *cidr_hint_words(int v6)
+L495 static __u32 cidr_hint_bits(const struct network *network, __u32 *first)
+L522 static void cidr_hint_mark(const struct network *network)
+L541 static int cidr_update(int fd_v4, int fd_v6, const struct network *network, const struct cidr_rule *rule, __u64 flags)
+L570 static int try_open_map(const char *name)
+L578 static __u32 map_id(int fd)
+L590 static void lock_cidr(void)
+L602 static int open_cidr(const char *name)
+L627 static void format_network(const struct network *network, char *text, size_t size)
+L634 static int cidr_covering(int fd_v4, int fd_v6, const struct network *network, struct cidr_rule *rule)
+L650 static int remove_if_rule(int fd_v4, int fd_v6, const struct network *network, const struct cidr_rule *expected)
+L667 static void parse_builtin(const char *text, struct network *out)
+L673 static int same_network(const struct network *a, const struct network *b)
+L679 static size_t add_network(struct network *list, size_t count, const struct network *network)
+L696 static __u32 mask_length(const void *mask, size_t bytes)
+L706 static size_t local_address_space(struct network *list)
+L755 static struct cidr_local_key local_key(const struct network *network)
+L768 static void seed_local_networks(int trust_local)
+L830 static __u64 ephemeral_port_floor(void)
+L843 static void seed_filters(void)
+L865 static int pin_exists(const char *name)
+L895 static void remove_retired_pins(void)
+L906 static unsigned int divisor_for_memory(void)
+L928 static unsigned int lru_spread(void)
+L940 static __u32 wanted_entries(struct bpf_map *map, unsigned int divisor, unsigned int spread)
+L954 static void size_maps(struct bpf_object *object, unsigned int divisor, int chosen)
+L1016 static unsigned long long proc_value(const char *path, int field, unsigned long long fallback)
+L1033 static __u32 synproxy_rcv_wscale(void)
+L1047 static __u32 synproxy_features(void)
+L1061 static int kernel_completes_cookies(void)
+L1073 static void read_synproxy(int fd, struct xdp_synproxy_config *config)
+L1081 static void write_synproxy(int fd, const struct xdp_synproxy_config *config)
+L1089 static void set_port(int fd, unsigned long port, __u8 listed)
+L1097 static void seed_synproxy(void)
+L1110 static void seed_synproxy_key(void)
+L1131 static void refresh_synproxy_kernel(int handshake_ready)
+L1144 static void seed_guard(void)
+L1154 static void seed_quic(void)
+L1164 static const char *attach_mode_name(int ifindex)
+L1182 static const char *report_mode(const char *ifname, int ifindex)
+L1196 static int attach_interface(struct bpf_program *program, const char *ifname)
+L1244 static void tc_pin_name(char *name, size_t size, const char *prefix, const char *ifname)
+L1249 static int quiet_print(enum libbpf_print_level level __attribute__((unused)), const char *format __attribute__((unused)), va_list args __attribute__((unused)))
+L1256 static int attach_tcx(struct bpf_program *program, int ifindex, const char *ifname, const char *prefix)
+L1290 static int attach_clsact(struct bpf_program *program, int ifindex, enum bpf_tc_attach_point point)
+L1305 static void detach_clsact(int ifindex)
+L1319 static int clsact_attached(int ifindex)
+L1334 static const char *attach_tc(struct bpf_program *ingress, struct bpf_program *egress, const char *ifname, int legacy)
+L1368 static void detach_tc(const char *ifname)
+L1388 static int open_pin_dir(void)
+L1410 static void grant_entry(int dir, const char *name, gid_t gid, mode_t mode)
+L1416 static int is_program_pin(const char *name)
+L1428 static void grant_group_access(gid_t gid)
+L1477 static void pin_program(struct bpf_program *program)
+L1489 static int cmd_attach(int argc, char **argv)
+L1618 static int is_link_pin(const struct dirent *entry)
+L1623 static int cmd_detach(int argc, char **argv)
+L1679 static void print_links(void)
+L1720 static void print_presets(void)
+L1733 static void print_limits(void)
+L1747 static void print_guard(void)
+L1761 static void print_stats(void)
+L1785 static __u64 percpu_total(int fd, __u32 slot, __u64 *values, int cpus)
+L1795 static void print_ports(int fd, const char *label)
+L1807 static unsigned long count_validated(int fd)
+L1823 static void print_synproxy(void)
+L1871 static void read_quic(int fd, struct xdp_quic_config *config)
+L1879 static void print_quic(void)
+L1914 static void print_lru_share(void)
+L1928 static void print_cidr_hint(void)
+L1946 static int cmd_status(void)
+L1961 static unsigned long long parse_count(const char *text)
+L1973 static unsigned long parse_port(const char *text)
+L1983 static void parse_rate(int argc, char **argv, __u64 *rate, __u64 *burst)
+L1996 static void parse_cap(int argc, char **argv, __u64 *rate, __u64 *burst)
+L2003 static int cmd_synproxy(int argc, char **argv)
+L2053 static int cmd_quic(int argc, char **argv)
+L2094 static unsigned int firewall_confirm_secs(void)
+L2105 static void ephemeral_range(__u16 *low, __u16 *high)
+L2122 static void read_firewall(int fd, struct xdp_fw_config *config)
+L2128 static void write_firewall(int fd, const struct xdp_fw_config *config)
+L2135 static void refresh_firewall_kernel(int flows_ready)
+L2150 static int tcp_listening(unsigned long port)
+L2178 static void parse_port_range(const char *text, unsigned long *first, unsigned long *last)
+L2195 static __u32 firewall_proto_bits(const char *proto)
+L2207 static void firewall_source_key(struct fw_src_key *key, const struct network *network, __u8 kind, __u16 port)
+L2223 static void format_source_key(const struct fw_src_key *key, char *text, size_t size)
+L2242 static void save_rollback(unsigned long long token)
+L2294 static void delete_firewall_rules(int rules_fd)
+L2311 static int restore_rollback(unsigned long long token)
+L2381 static void undo_unarmed_rollback(void)
+L2387 static void prepare_rollback(void)
+L2396 static void start_rollback(unsigned int seconds)
+L2425 static void print_firewall(void)
+L2449 static void list_firewall(void)
+L2489 static void firewall_rule(const char *proto, const char *ports, const char *source, int add)
+L2539 static int cmd_firewall(int argc, char **argv)
+L2668 static long long clock_ns(clockid_t clock)
+L2677 static int write_record(void *ctx, void *data, size_t size)
+L2698 static __u32 capture_preset(const char *name)
+L2712 static int cmd_capture(int argc, char **argv)
+L2789 static int cmd_limit(int argc, char **argv)
+L2832 static int cmd_guard(int argc, char **argv)
+L2869 static int cmd_amp(int argc, char **argv)
+L2893 static int cmd_preset(int argc, char **argv)
+L2913 static int open_banlist(int family)
+L2918 static int open_autobans(int family)
+L2923 static __u64 parse_seconds(const char *text)
+L2936 static void clear_prefix_bans_only(void)
+L2950 static int cmd_ban(int argc, char **argv)
+L2978 static int cmd_unban(int argc, char **argv)
+L3006 static int ban_is_live(const struct ban_entry *ban, __u64 now)
+L3011 static const char *stat_name_of(__u32 slot)
+L3019 static void list_map(int fd, int family)
+L3050 static void list_family(int family)
+L3063 static int cmd_bans(void)
+L3070 static unsigned long flush_map(int fd, __u8 preset_id)
+L3090 static unsigned long flush_family(int family, __u8 preset_id)
+L3104 static int cmd_flush(int argc, char **argv)
+L3115 static struct cidr_rule cidr_rule_for(const char *kind, __u16 set_id)
+L3136 static __u16 parse_set_id(const char *text)
+L3148 static char *trim_line(char *line)
+L3161 static int cidr_load(int fd_v4, int fd_v6, const struct cidr_rule *rule, const char *path)
+L3198 static int cmd_cidr(int argc, char **argv)
+L3232 int main(int argc, char **argv)
 
 ## Integration tests (tests run, `#[ignore]`d)
 
 - ditchddos-l7/tests/acme_and_custom_certs.rs: 10
+- ditchddos-l7/tests/api_protection.rs: 2
 - ditchddos-l7/tests/cache_rules.rs: 7
 - ditchddos-l7/tests/captcha_challenge.rs: 34
 - ditchddos-l7/tests/clearance_cookie.rs: 23
 - ditchddos-l7/tests/client_address.rs: 11
 - ditchddos-l7/tests/cluster_nodes.rs: 5
-- ditchddos-l7/tests/cluster_sync.rs: 66
+- ditchddos-l7/tests/cluster_sync.rs: 69
 - ditchddos-l7/tests/config_database.rs: 1, 2 ignored
 - ditchddos-l7/tests/connection_limits.rs: 14
+- ditchddos-l7/tests/crs_rules.rs: 2
 - ditchddos-l7/tests/descriptor_budget.rs: 1
 - ditchddos-l7/tests/edge_cors_headers.rs: 8
 - ditchddos-l7/tests/error_pages.rs: 25
+- ditchddos-l7/tests/event_export.rs: 1
 - ditchddos-l7/tests/example_configs.rs: 5
 - ditchddos-l7/tests/feeds.rs: 23, 1 ignored
 - ditchddos-l7/tests/first_run_setup.rs: 2
@@ -3352,8 +3796,9 @@ L2498 int main(int argc, char **argv)
 - ditchddos-l7/tests/lfi_corpus.rs: 2
 - ditchddos-l7/tests/lfi_filter.rs: 17
 - ditchddos-l7/tests/metrics_endpoint.rs: 3
-- ditchddos-l7/tests/notifications.rs: 4
+- ditchddos-l7/tests/notifications.rs: 5
 - ditchddos-l7/tests/panel_api.rs: 77
+- ditchddos-l7/tests/panel_firewall.rs: 3
 - ditchddos-l7/tests/panel_passkeys.rs: 2
 - ditchddos-l7/tests/panel_postgres.rs: 7, 7 ignored
 - ditchddos-l7/tests/panel_reports.rs: 1
@@ -3363,6 +3808,7 @@ L2498 int main(int argc, char **argv)
 - ditchddos-l7/tests/quic_xdp.rs: 1, 2 ignored
 - ditchddos-l7/tests/reverse_proxy_limits_and_ws.rs: 11
 - ditchddos-l7/tests/sighup_reload.rs: 4
+- ditchddos-l7/tests/simulation.rs: 3
 - ditchddos-l7/tests/static_cache_and_gzip.rs: 4
 - ditchddos-l7/tests/telemetry.rs: 18
 - ditchddos-l7/tests/telemetry_postgres.rs: 14, 14 ignored
@@ -3371,7 +3817,7 @@ L2498 int main(int argc, char **argv)
 - ditchddos-l7/tests/uptime_fast_path.rs: 30
 - ditchddos-l7/tests/waf_layers.rs: 47
 - ditchddos-l7/tests/waf_pipeline.rs: 17
-- ditchddos-l7/tests/xdp_pinned.rs: 41, 42 ignored
+- ditchddos-l7/tests/xdp_pinned.rs: 44, 45 ignored
 - ditchddos-l3/tests/datapath_test.c
 - ditchddos-l3/tests/synproxy_peer.c
 - ditchddos-l3/tests/vm-guest.sh

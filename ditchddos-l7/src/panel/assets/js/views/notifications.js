@@ -14,6 +14,7 @@ import {
   select,
   statusDot,
   table,
+  textarea,
   toast,
   toggle,
 } from "../ui.js";
@@ -104,6 +105,56 @@ const KINDS = {
       language: email.language || null,
     }),
   },
+  slack: {
+    label: "Slack",
+    list: "slack",
+    fresh: (domains, events) => ({ name: "", url_set: false, mentions: [], events, domains }),
+    fields: slackFields,
+    payload: (slack) => ({
+      name: slack.name.trim(),
+      previous_name: slack.saved_name ?? undefined,
+      webhook_url: slack.webhook_url || undefined,
+      mentions: slack.mentions ?? [],
+      events: slack.events,
+      domains: slack.domains ?? [],
+      language: slack.language || null,
+    }),
+  },
+  matrix: {
+    label: "Matrix",
+    list: "matrix",
+    fresh: (domains, events) => ({ name: "", homeserver_url: "https://matrix.org", room_id: "", token_set: false, mentions: [], events, domains }),
+    fields: matrixFields,
+    payload: (matrix) => ({
+      name: matrix.name.trim(),
+      previous_name: matrix.saved_name ?? undefined,
+      homeserver_url: matrix.homeserver_url.trim(),
+      access_token: matrix.access_token || undefined,
+      room_id: matrix.room_id.trim(),
+      mentions: matrix.mentions ?? [],
+      events: matrix.events,
+      domains: matrix.domains ?? [],
+      language: matrix.language || null,
+    }),
+  },
+  webhook: {
+    label: t("Webhook"),
+    list: "generic_webhooks",
+    fresh: (domains, events) => ({ name: "", url_set: false, method: "POST", header_names: [], secret_set: false, events, domains }),
+    fields: webhookFields,
+    payload: (hook) => ({
+      name: hook.name.trim(),
+      previous_name: hook.saved_name ?? undefined,
+      url: hook.url || undefined,
+      method: hook.method,
+      headers: hook.headers ?? undefined,
+      secret: hook.secret || undefined,
+      clear_secret: hook.clear_secret || undefined,
+      events: hook.events,
+      domains: hook.domains ?? [],
+      language: hook.language || null,
+    }),
+  },
 };
 
 const secret = (isSet, placeholder) => ({
@@ -190,6 +241,43 @@ function emailFields(email, touch) {
     field(t("Password"), input("", (value) => { email.password = value; touch(); }, secret(email.password_set, t("Password")))),
     field(t("From"), input(email.from, (value) => { email.from = value; touch(); }, { placeholder: "DitchDDoS <alerts@example.com>" })),
     field(t("To"), input((email.to ?? []).join(", "), (value) => { email.to = parseList(value); touch(); }, { placeholder: "oncall@example.com, ops@example.com" })),
+  ];
+}
+
+function slackFields(slack, touch) {
+  return [
+    field(t("Webhook URL"), input("", (value) => { slack.webhook_url = value.trim(); touch(); }, { ...secret(slack.url_set, "https://hooks.slack.com/services/…"), class: "input mono" })),
+    field(t("Mentions"), input((slack.mentions ?? []).join(" "), (value) => { slack.mentions = parseList(value); touch(); }, { class: "input mono", placeholder: "<@U012AB3CD> <!subteam^S01> <!here>" }), t("Pinged with attacks and alerts.")),
+  ];
+}
+
+function matrixFields(matrix, touch) {
+  return [
+    field(t("Homeserver"), input(matrix.homeserver_url, (value) => { matrix.homeserver_url = value; touch(); }, { class: "input mono", placeholder: "https://matrix.org" })),
+    field(t("Room ID"), input(matrix.room_id, (value) => { matrix.room_id = value; touch(); }, { class: "input mono", placeholder: "!abcdef:matrix.org" })),
+    field(t("Access token"), input("", (value) => { matrix.access_token = value.trim(); touch(); }, { ...secret(matrix.token_set, "syt_…"), class: "input mono" }), t("Of an account that has joined the room.")),
+    field(t("Mentions"), input((matrix.mentions ?? []).join(" "), (value) => { matrix.mentions = parseList(value); touch(); }, { class: "input mono", placeholder: "@admin:matrix.org" })),
+  ];
+}
+
+const METHODS = [["POST", "POST"], ["PUT", "PUT"]];
+
+function webhookFields(hook, touch) {
+  const headerText = (hook.header_names ?? []).map((name) => `${name}: `).join("\n");
+  return [
+    field(t("URL"), input("", (value) => { hook.url = value.trim(); touch(); }, { ...secret(hook.url_set, "https://siem.example.com/ingest"), class: "input mono" })),
+    field(t("Method"), select(hook.method, METHODS, (value) => { hook.method = value; touch(); })),
+    field(t("Headers"), textarea(headerText, (value) => {
+      hook.headers = Object.fromEntries(
+        value.split("\n").map((line) => line.trim()).filter(Boolean).map((line) => {
+          const at = line.indexOf(":");
+          return at < 0 ? [line, ""] : [line.slice(0, at).trim(), line.slice(at + 1).trim()];
+        }),
+      );
+      touch();
+    }, { class: "input mono", rows: 2, placeholder: "Authorization: Bearer …" }), t("One per line. A header left without a value keeps the saved one.")),
+    field(t("Signing secret"), input("", (value) => { hook.secret = value; hook.clear_secret = false; touch(); }, secret(hook.secret_set, t("None"))),
+      t("Signs each request with X-Ditch-Signature, an HMAC-SHA256 of the X-Ditch-Timestamp and the body.")),
   ];
 }
 
@@ -427,7 +515,7 @@ export async function render(root) {
     clear(body).append(
       section(
         t("Alert language"),
-        t("What Discord, ntfy and email messages are written in. A channel can pick its own."),
+        t("What every channel's messages are written in. A channel can pick its own."),
         field(t("Language"), select(draft.language, LANGUAGES.map(({ code, name }) => [code, name]), (value) => {
           draft.language = value;
           form.touch();
@@ -450,6 +538,24 @@ export async function render(root) {
         t("Alerts by SMTP. An attack sends its start and its summary."),
         global.email,
         addButton("email", t("Add email channel")),
+      ),
+      section(
+        "Slack",
+        t("Messages with the same sections as Discord, through a Slack incoming webhook."),
+        global.slack,
+        addButton("slack", t("Add Slack webhook")),
+      ),
+      section(
+        "Matrix",
+        t("Messages to a Matrix room. A retry never posts the same message twice."),
+        global.matrix,
+        addButton("matrix", t("Add Matrix room")),
+      ),
+      section(
+        t("Webhooks"),
+        t("A JSON document to any address, for a SIEM or your own automation, optionally signed."),
+        global.webhook,
+        addButton("webhook", t("Add webhook")),
       ),
       section(
         t("Per-domain channels"),
@@ -482,6 +588,6 @@ export async function render(root) {
     draw();
   });
   draw();
-  root.append(header(t("Notifications"), t("Where attacks and failures are reported, by Discord, ntfy or email, for every domain or for one.")), body, form.bar);
+  root.append(header(t("Notifications"), t("Where attacks and failures are reported, by Discord, Slack, Matrix, ntfy, email or a webhook, for every domain or for one.")), body, form.bar);
   return () => form.clean();
 }

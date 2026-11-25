@@ -158,6 +158,8 @@ static const struct stat_name stat_names[] = {
 	{ "drop_manual_block", PRESET_MANUAL_BLOCK },
 	{ "drop_asn", PRESET_ASN },
 	{ "drop_synproxy", PRESET_SYNPROXY },
+	{ "drop_firewall", PRESET_FIREWALL },
+	{ "drop_protocol", PRESET_PROTOCOL },
 };
 
 static const struct stat_name synproxy_stat_names[] = {
@@ -263,6 +265,15 @@ static void usage(void)
 	      "  quic initial PPS [BURST]\n"
 	      "  quic unknown PPS [BURST]      (0 drops versions other than 1 and 2)\n"
 	      "  quic cid PPS [BURST]          (packets per connection ID we issued)\n"
+	      "  firewall status|list|confirm\n"
+	      "  firewall mode no_block|allow_selected|deny_selected\n"
+	      "  firewall ssh PORT [-f]        (enforces; -f without a listener on PORT)\n"
+	      "  firewall icmp allow|limit|deny\n"
+	      "  firewall allow|deny tcp|udp|tcp_udp PORT[-PORT] [SOURCE]\n"
+	      "  firewall del tcp|udp|tcp_udp PORT[-PORT] [SOURCE]\n"
+	      "  firewall admin add|del PREFIX (passes every rule)\n"
+	      "  capture -w FILE|- [-s SECONDS] [-d drop|pass|both] [-P preset] [-p port] [-r proto]\n"
+	      "          [-n one_in] [-m max_pps]   (pcap, the first 128 bytes of each packet)\n"
 	      "  -B: do not trust local address space, for untrusted private segments\n"
 	      "  -L: attach the TC programs through clsact even where tcx exists\n"
 	      "  -g: group that may open the pins (default: " SERVICE_GROUP " if it exists)\n"
@@ -868,7 +879,7 @@ static const char *const sized_maps[] = {
 	"xdp_bucket_rate",	"xdp_bucket_syn",	"xdp_bucket_icmp",	"xdp_bucket_frag",
 	"xdp_bucket_quic",	"xdp_bucket_quic_vn",	"xdp_bucket_validated", "xdp_bucket_quic_cid",
 	"xdp_bucket_synproxy",	"xdp_syn_validated",	"xdp_syn_validated_v4", "xdp_syn_validated_nets",
-	"xdp_strikes",
+	"xdp_strikes",		"xdp_bucket_proto",
 };
 
 /*
@@ -1461,6 +1472,20 @@ static void grant_group_access(gid_t gid)
 		fail("allowing search of %s: %s", parent, strerror(errno));
 }
 
+static void refresh_firewall_kernel(int flows_ready);
+
+static void pin_program(struct bpf_program *program)
+{
+	char path[PATH_MAX];
+
+	pin_path(path, sizeof(path), DITCHDDOS_PROGRAM_PIN);
+	if (unlink(path) && errno != ENOENT)
+		fprintf(stderr, "ditchddos-xdp: replacing %s: %s\n", path, strerror(errno));
+	if (bpf_program__pin(program, path))
+		fprintf(stderr, "ditchddos-xdp: pinning %s (the self-test needs it): %s\n", path,
+			strerror(errno));
+}
+
 static int cmd_attach(int argc, char **argv)
 {
 	const char *object_path = DEFAULT_OBJECT, *preset_list = NULL, *group_name = NULL;
@@ -1469,7 +1494,7 @@ static int cmd_attach(int argc, char **argv)
 	struct group *group;
 	char config_path[PATH_MAX];
 	int opt, fresh, fresh_synproxy, fresh_quic, fresh_guard, failed = 0, trust_local = 1, grant = 0;
-	int legacy_tc = 0, tc_ready = 1, divisor_chosen = 0;
+	int legacy_tc = 0, tc_ready = 1, divisor_chosen = 0, attached = 0;
 	unsigned int divisor = 0;
 	gid_t gid = 0;
 
@@ -1566,17 +1591,22 @@ static int cmd_attach(int argc, char **argv)
 			failed = 1;
 			continue;
 		}
+		attached = 1;
 		tc = attach_tc(ingress, egress, argv[i], legacy_tc);
 		if (tc)
 			printf("%s: tc %s\n", argv[i], tc);
 		else
 			tc_ready = 0;
 	}
+	if (pin_exists("xdp_fw_config"))
+		refresh_firewall_kernel(tc_ready && !failed);
 	tc_ready = tc_ready && !failed && kernel_completes_cookies();
 	refresh_synproxy_kernel(tc_ready);
 	printf("synproxy: %s\n", tc_ready ? "cookies" :
 	       "budget_only (needs " REQSK_KFUNC ", tcp_syncookies and the TC programs)");
 
+	if (attached)
+		pin_program(program);
 	bpf_object__close(object);
 	if (!failed)
 		remove_retired_pins();
@@ -1641,6 +1671,8 @@ static int cmd_detach(int argc, char **argv)
 		}
 	}
 	free(names);
+	pin_path(path, sizeof(path), DITCHDDOS_PROGRAM_PIN);
+	unlink(path);
 	return failed;
 }
 
@@ -1909,6 +1941,8 @@ static void print_cidr_hint(void)
 					 "idle, every source is looked up in the trie (L7 keeps it in use)");
 }
 
+static void print_firewall(void);
+
 static int cmd_status(void)
 {
 	print_links();
@@ -1920,6 +1954,7 @@ static int cmd_status(void)
 	print_stats();
 	print_synproxy();
 	print_quic();
+	print_firewall();
 	return 0;
 }
 
@@ -2049,6 +2084,705 @@ static int cmd_quic(int argc, char **argv)
 	if (bpf_map_update_elem(fd, &(__u32){ 0 }, &config, BPF_ANY))
 		fail("writing the QUIC configuration: %s", strerror(errno));
 	close(fd);
+	return 0;
+}
+
+#define FIREWALL_ROLLBACK_DIR "/run/ditchddos-xdp"
+#define FIREWALL_ROLLBACK FIREWALL_ROLLBACK_DIR "/firewall-rollback"
+#define FIREWALL_CONFIRM_SECS 120
+
+static unsigned int firewall_confirm_secs(void)
+{
+	const char *text = getenv("DITCHDDOS_FIREWALL_CONFIRM_SECS");
+	unsigned long seconds = text ? strtoul(text, NULL, 10) : 0;
+
+	return seconds && seconds <= 3600 ? (unsigned int)seconds : FIREWALL_CONFIRM_SECS;
+}
+
+static const char *const firewall_modes[] = { "no_block", "allow_selected", "deny_selected" };
+static const char *const firewall_icmp[] = { "allow", "limit", "deny" };
+
+static void ephemeral_range(__u16 *low, __u16 *high)
+{
+	FILE *file = fopen("/proc/sys/net/ipv4/ip_local_port_range", "r");
+	unsigned int first = 32768, last = 60999;
+
+	if (file) {
+		if (fscanf(file, "%u %u", &first, &last) != 2 || !first || first > last ||
+		    last > 65535) {
+			first = 32768;
+			last = 60999;
+		}
+		fclose(file);
+	}
+	*low = (__u16)first;
+	*high = (__u16)last;
+}
+
+static void read_firewall(int fd, struct xdp_fw_config *config)
+{
+	if (bpf_map_lookup_elem(fd, &(__u32){ 0 }, config))
+		fail("reading the firewall: %s", strerror(errno));
+}
+
+static void write_firewall(int fd, const struct xdp_fw_config *config)
+{
+	if (bpf_map_update_elem(fd, &(__u32){ 0 }, config, BPF_ANY))
+		fail("writing the firewall: %s", strerror(errno));
+}
+
+/* What attach knows and L7 does not: whether TC egress records flows, and the ephemeral range. */
+static void refresh_firewall_kernel(int flows_ready)
+{
+	struct xdp_fw_config config;
+	int fd = open_map("xdp_fw_config");
+
+	read_firewall(fd, &config);
+	config.flows_ready = (__u32)flows_ready;
+	ephemeral_range(&config.ephemeral_low, &config.ephemeral_high);
+	if (!config.flow_ttl_secs)
+		config.flow_ttl_secs = 300;
+	write_firewall(fd, &config);
+	close(fd);
+}
+
+/* A listener on the port in /proc/net/tcp or tcp6, state 0A. */
+static int tcp_listening(unsigned long port)
+{
+	static const char *const tables[] = { "/proc/net/tcp", "/proc/net/tcp6" };
+	char line[512];
+
+	for (size_t i = 0; i < ARRAY_SIZE(tables); i++) {
+		FILE *file = fopen(tables[i], "r");
+
+		if (!file)
+			continue;
+		while (fgets(line, sizeof(line), file)) {
+			char local[64];
+			unsigned int state;
+			char *colon;
+
+			if (sscanf(line, " %*s %63s %*s %x", local, &state) != 2 || state != 0x0a)
+				continue;
+			colon = strrchr(local, ':');
+			if (colon && strtoul(colon + 1, NULL, 16) == port) {
+				fclose(file);
+				return 1;
+			}
+		}
+		fclose(file);
+	}
+	return 0;
+}
+
+static void parse_port_range(const char *text, unsigned long *first, unsigned long *last)
+{
+	char copy[32];
+	char *dash;
+
+	if (strlen(text) >= sizeof(copy))
+		fail("invalid port range: %s", text);
+	strcpy(copy, text);
+	dash = strchr(copy, '-');
+	if (dash)
+		*dash = '\0';
+	*first = parse_port(copy);
+	*last = dash ? parse_port(dash + 1) : *first;
+	if (*last < *first)
+		fail("invalid port range: %s", text);
+}
+
+static __u32 firewall_proto_bits(const char *proto)
+{
+	if (!strcmp(proto, "tcp"))
+		return FW_PORT_TCP;
+	if (!strcmp(proto, "udp"))
+		return FW_PORT_UDP;
+	if (!strcmp(proto, "tcp_udp"))
+		return FW_PORT_TCP | FW_PORT_UDP;
+	fail("unknown protocol %s (tcp, udp or tcp_udp)", proto);
+	return 0;
+}
+
+static void firewall_source_key(struct fw_src_key *key, const struct network *network, __u8 kind,
+				__u16 port)
+{
+	memset(key, 0, sizeof(*key));
+	key->kind = kind;
+	key->port = port;
+	if (network->family == AF_INET) {
+		key->addr[10] = key->addr[11] = 0xff;
+		memcpy(&key->addr[12], network->addr, 4);
+		key->prefixlen = FW_SRC_KEY_FIXED_BITS + 96 + network->prefixlen;
+	} else {
+		memcpy(key->addr, network->addr, 16);
+		key->prefixlen = FW_SRC_KEY_FIXED_BITS + network->prefixlen;
+	}
+}
+
+static void format_source_key(const struct fw_src_key *key, char *text, size_t size)
+{
+	static const __u8 mapped[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff };
+	char address[INET6_ADDRSTRLEN];
+	__u32 bits = key->prefixlen - FW_SRC_KEY_FIXED_BITS;
+
+	if (bits >= 96 && !memcmp(key->addr, mapped, sizeof(mapped))) {
+		format_address(AF_INET, &key->addr[12], address, sizeof(address));
+		snprintf(text, size, "%s/%u", address, bits - 96);
+	} else {
+		format_address(AF_INET6, key->addr, address, sizeof(address));
+		snprintf(text, size, "%s/%u", address, bits);
+	}
+}
+
+/*
+ * The state before a stricter change, restored by a timer unless `firewall confirm` comes first.
+ * The first line holds the token of the timer that may restore it, so a later change re-arms it.
+ */
+static void save_rollback(unsigned long long token)
+{
+	struct xdp_fw_config config;
+	struct fw_src_key key, next;
+	FILE *old = fopen(FIREWALL_ROLLBACK, "r"), *file;
+	char path[] = FIREWALL_ROLLBACK ".XXXXXX", line[256];
+	int config_fd, ports_fd, rules_fd, temp;
+	void *previous = NULL;
+
+	if (mkdir(FIREWALL_ROLLBACK_DIR, 0700) && errno != EEXIST)
+		fail("creating %s: %s", FIREWALL_ROLLBACK_DIR, strerror(errno));
+	temp = mkstemp(path);
+	if (temp < 0 || !(file = fdopen(temp, "w")))
+		fail("writing %s: %s", path, strerror(errno));
+	fprintf(file, "token %llu\n", token);
+	if (old) {
+		if (fgets(line, sizeof(line), old))
+			while (fgets(line, sizeof(line), old))
+				fputs(line, file);
+		fclose(old);
+	} else {
+		config_fd = open_map("xdp_fw_config");
+		ports_fd = open_map("xdp_fw_ports");
+		rules_fd = open_map("xdp_fw_src_rules");
+		read_firewall(config_fd, &config);
+		fprintf(file, "config %u %u %u %u\n", config.mode, config.state, config.icmp,
+			config.ssh_port);
+		for (__u32 port = 0; port < PORT_SLOTS; port++) {
+			__u32 cell = 0;
+
+			if (!bpf_map_lookup_elem(ports_fd, &port, &cell) && (cell & 0xff))
+				fprintf(file, "port %u %u\n", port, cell & 0xff);
+		}
+		while (!bpf_map_get_next_key(rules_fd, previous, &next)) {
+			key = next;
+			previous = &key;
+			if (key.kind != IPPROTO_TCP && key.kind != IPPROTO_UDP &&
+			    key.kind != FW_SRC_ADMIN)
+				continue;
+			fprintf(file, "rule %u %u %u", key.prefixlen, key.kind, key.port);
+			for (int i = 0; i < 16; i++)
+				fprintf(file, " %u", key.addr[i]);
+			fputc('\n', file);
+		}
+		close(config_fd);
+		close(ports_fd);
+		close(rules_fd);
+	}
+	if (fclose(file) || rename(path, FIREWALL_ROLLBACK))
+		fail("writing %s: %s", FIREWALL_ROLLBACK, strerror(errno));
+}
+
+static void delete_firewall_rules(int rules_fd)
+{
+	struct fw_src_key key, next;
+	void *previous = NULL;
+
+	while (!bpf_map_get_next_key(rules_fd, previous, &next)) {
+		key = next;
+		if ((key.kind == IPPROTO_TCP || key.kind == IPPROTO_UDP || key.kind == FW_SRC_ADMIN) &&
+		    !bpf_map_delete_elem(rules_fd, &key)) {
+			previous = NULL;
+			continue;
+		}
+		previous = &key;
+	}
+}
+
+/* Restores the saved state if `token` still owns it. Returns whether it did. */
+static int restore_rollback(unsigned long long token)
+{
+	FILE *file = fopen(FIREWALL_ROLLBACK, "r");
+	unsigned long long owner;
+	char line[256];
+	int config_fd, ports_fd, rules_fd;
+	struct xdp_fw_config config;
+
+	if (!file)
+		return 0;
+	if (!fgets(line, sizeof(line), file) || sscanf(line, "token %llu", &owner) != 1 ||
+	    owner != token) {
+		fclose(file);
+		return 0;
+	}
+	config_fd = open_map("xdp_fw_config");
+	ports_fd = open_map("xdp_fw_ports");
+	rules_fd = open_map("xdp_fw_src_rules");
+	read_firewall(config_fd, &config);
+	for (__u32 port = 0; port < PORT_SLOTS; port++) {
+		__u32 cell;
+
+		if (!bpf_map_lookup_elem(ports_fd, &port, &cell) && (cell & 0xff)) {
+			cell &= ~0xffU;
+			bpf_map_update_elem(ports_fd, &port, &cell, BPF_ANY);
+		}
+	}
+	delete_firewall_rules(rules_fd);
+	while (fgets(line, sizeof(line), file)) {
+		unsigned int a, b, c, d, addr[16];
+		struct fw_src_key key = { 0 };
+		__u8 one = 1;
+
+		if (sscanf(line, "config %u %u %u %u", &a, &b, &c, &d) == 4) {
+			config.mode = a;
+			config.state = b;
+			config.icmp = c;
+			config.ssh_port = (__u16)d;
+		} else if (sscanf(line, "port %u %u", &a, &b) == 2 && a < PORT_SLOTS) {
+			__u32 cell = 0;
+
+			bpf_map_lookup_elem(ports_fd, &a, &cell);
+			cell = (cell & ~0xffU) | (b & 0xff);
+			bpf_map_update_elem(ports_fd, &a, &cell, BPF_ANY);
+		} else if (sscanf(line,
+				  "rule %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u",
+				  &a, &b, &c, &addr[0], &addr[1], &addr[2], &addr[3], &addr[4],
+				  &addr[5], &addr[6], &addr[7], &addr[8], &addr[9], &addr[10],
+				  &addr[11], &addr[12], &addr[13], &addr[14], &addr[15]) == 19) {
+			key.prefixlen = a;
+			key.kind = (__u8)b;
+			key.port = (__u16)c;
+			for (int i = 0; i < 16; i++)
+				key.addr[i] = (__u8)addr[i];
+			bpf_map_update_elem(rules_fd, &key, &one, BPF_ANY);
+		}
+	}
+	write_firewall(config_fd, &config);
+	fclose(file);
+	unlink(FIREWALL_ROLLBACK);
+	close(config_fd);
+	close(ports_fd);
+	close(rules_fd);
+	return 1;
+}
+
+static unsigned long long rollback_token;
+static int rollback_started;
+
+/* A change that failed half way is undone at exit, as a timer would undo it. */
+static void undo_unarmed_rollback(void)
+{
+	if (rollback_token && !rollback_started)
+		restore_rollback(rollback_token);
+}
+
+static void prepare_rollback(void)
+{
+	if (getrandom(&rollback_token, sizeof(rollback_token), 0) != sizeof(rollback_token))
+		rollback_token = (unsigned long long)time(NULL) ^ (unsigned long long)getpid();
+	save_rollback(rollback_token);
+	atexit(undo_unarmed_rollback);
+}
+
+/* Detached, so that the shell that made the change may go away, which is the case it guards. */
+static void start_rollback(unsigned int seconds)
+{
+	pid_t child;
+
+	rollback_started = 1;
+	child = fork();
+	if (child < 0)
+		fail("starting the rollback timer: %s", strerror(errno));
+	if (child) {
+		printf("firewall: confirm within %u s with `ditchddos-xdp firewall confirm`, or the "
+		       "previous rules come back\n",
+		       seconds);
+		return;
+	}
+	setsid();
+	if (fork())
+		_exit(0);
+	for (int fd = 0; fd < 3; fd++) {
+		int null = open("/dev/null", O_RDWR);
+
+		if (null >= 0 && null != fd) {
+			dup2(null, fd);
+			close(null);
+		}
+	}
+	sleep(seconds);
+	_exit(restore_rollback(rollback_token) ? 0 : 1);
+}
+
+static void print_firewall(void)
+{
+	struct xdp_fw_config config;
+	struct stat st;
+	int fd = open_map_if_pinned("xdp_fw_config");
+
+	if (fd < 0) {
+		puts("firewall: unavailable (pins from an older ditchddos-l3; attach again)");
+		return;
+	}
+	read_firewall(fd, &config);
+	close(fd);
+	printf("firewall: %s, %s", firewall_modes[config.mode < 3 ? config.mode : 0],
+	       config.mode == FW_MODE_NO_BLOCK ? "nothing filtered" :
+	       config.state == FW_STATE_ENFORCED ? "enforced" :
+	       "pending (no SSH port configured)");
+	if (config.ssh_port)
+		printf(", ssh port %u", config.ssh_port);
+	printf(", icmp %s, replies by %s\n", firewall_icmp[config.icmp < 3 ? config.icmp : 0],
+	       config.flows_ready ? "recorded flows" : "the ephemeral range");
+	if (!stat(FIREWALL_ROLLBACK, &st))
+		printf("firewall: a change waits for `ditchddos-xdp firewall confirm`\n");
+}
+
+static void list_firewall(void)
+{
+	struct fw_src_key key, next;
+	void *previous = NULL;
+	int ports_fd = open_map("xdp_fw_ports"), rules_fd = open_map("xdp_fw_src_rules");
+	char source[INET6_ADDRSTRLEN + 24];
+
+	print_firewall();
+	for (__u32 port = 0; port < PORT_SLOTS; port++) {
+		__u32 cell = 0;
+
+		if (bpf_map_lookup_elem(ports_fd, &port, &cell) || !cell)
+			continue;
+		printf("port %u:%s%s%s%s%s%s", port, cell & FW_PORT_TCP ? " tcp" : "",
+		       cell & FW_PORT_UDP ? " udp" : "", cell & FW_PORT_TCP_SCOPED ? " tcp-scoped" : "",
+		       cell & FW_PORT_UDP_SCOPED ? " udp-scoped" : "",
+		       cell & FW_PORT_TCP_ALWAYS ? " tcp-always" : "",
+		       cell & FW_PORT_UDP_ALWAYS ? " udp-always" : "");
+		if ((cell >> FW_PORT_TCP_KIND_SHIFT) & 0xff)
+			printf(" tcp-service %u", (cell >> FW_PORT_TCP_KIND_SHIFT) & 0xff);
+		if ((cell >> FW_PORT_UDP_KIND_SHIFT) & 0xff)
+			printf(" udp-service %u", (cell >> FW_PORT_UDP_KIND_SHIFT) & 0xff);
+		putchar('\n');
+	}
+	while (!bpf_map_get_next_key(rules_fd, previous, &next)) {
+		key = next;
+		previous = &key;
+		format_source_key(&key, source, sizeof(source));
+		if (key.kind == FW_SRC_ADMIN)
+			printf("admin %s\n", source);
+		else if (key.kind == IPPROTO_TCP || key.kind == IPPROTO_UDP)
+			printf("rule %s %u from %s\n", key.kind == IPPROTO_TCP ? "tcp" : "udp",
+			       key.port, source);
+		else
+			printf("service source kind %u port %u from %s\n", key.kind, key.port, source);
+	}
+	close(ports_fd);
+	close(rules_fd);
+}
+
+static void firewall_rule(const char *proto, const char *ports, const char *source, int add)
+{
+	unsigned long first, last;
+	__u32 bits = firewall_proto_bits(proto);
+	int ports_fd = open_map("xdp_fw_ports"), rules_fd = -1;
+	struct network network;
+	__u8 one = 1;
+
+	parse_port_range(ports, &first, &last);
+	if (source) {
+		if (parse_network(source, &network))
+			fail("not a network: %s", source);
+		if (last - first >= 1024)
+			fail("a rule with sources covers at most 1024 ports");
+		rules_fd = open_map("xdp_fw_src_rules");
+		bits = (bits & FW_PORT_TCP ? FW_PORT_TCP_SCOPED : 0) |
+		       (bits & FW_PORT_UDP ? FW_PORT_UDP_SCOPED : 0);
+	}
+	for (unsigned long port = first; port <= last; port++) {
+		__u32 key = (__u32)port, cell = 0;
+
+		bpf_map_lookup_elem(ports_fd, &key, &cell);
+		cell = add ? cell | bits : cell & ~bits;
+		if (source) {
+			struct fw_src_key rule;
+
+			for (int udp = 0; udp < 2; udp++) {
+				__u32 scoped = udp ? FW_PORT_UDP_SCOPED : FW_PORT_TCP_SCOPED;
+
+				if (!(bits & scoped))
+					continue;
+				firewall_source_key(&rule, &network, udp ? IPPROTO_UDP : IPPROTO_TCP,
+						    (__u16)port);
+				if (add && bpf_map_update_elem(rules_fd, &rule, &one, BPF_ANY))
+					fail("adding the rule: %s", strerror(errno));
+				if (!add)
+					bpf_map_delete_elem(rules_fd, &rule);
+			}
+			/* Another source may still hold the port. */
+			if (!add)
+				cell |= bits;
+		}
+		if (bpf_map_update_elem(ports_fd, &key, &cell, BPF_ANY))
+			fail("writing port %lu: %s", port, strerror(errno));
+	}
+	close(ports_fd);
+	if (rules_fd >= 0)
+		close(rules_fd);
+}
+
+static int cmd_firewall(int argc, char **argv)
+{
+	struct xdp_fw_config config, before;
+	int fd, force = 0;
+
+	if (argc < 2)
+		usage();
+	if (!strcmp(argv[1], "status") && argc == 2) {
+		print_firewall();
+		return 0;
+	}
+	if (!strcmp(argv[1], "list") && argc == 2) {
+		list_firewall();
+		return 0;
+	}
+	if (!strcmp(argv[1], "confirm") && argc == 2) {
+		if (unlink(FIREWALL_ROLLBACK) && errno != ENOENT)
+			fail("removing %s: %s", FIREWALL_ROLLBACK, strerror(errno));
+		puts("firewall: confirmed");
+		return 0;
+	}
+	if (argc > 2 && !strcmp(argv[argc - 1], "-f")) {
+		force = 1;
+		argc--;
+	}
+
+	fd = open_map("xdp_fw_config");
+	read_firewall(fd, &before);
+	config = before;
+	if (before.state == FW_STATE_ENFORCED || !strcmp(argv[1], "ssh"))
+		prepare_rollback();
+
+	if (!strcmp(argv[1], "mode") && argc == 3) {
+		unsigned int mode;
+
+		for (mode = 0; mode < ARRAY_SIZE(firewall_modes); mode++)
+			if (!strcmp(argv[2], firewall_modes[mode]))
+				break;
+		if (mode == ARRAY_SIZE(firewall_modes))
+			usage();
+		config.mode = mode;
+	} else if (!strcmp(argv[1], "ssh") && argc == 3) {
+		unsigned long port = parse_port(argv[2]);
+		int ports_fd = open_map("xdp_fw_ports");
+		__u32 key, cell = 0;
+
+		if (!tcp_listening(port) && !force)
+			fail("nothing listens on TCP port %lu; add -f to set it anyway", port);
+		if (config.ssh_port && config.ssh_port != port) {
+			key = config.ssh_port;
+			bpf_map_lookup_elem(ports_fd, &key, &cell);
+			cell &= ~(__u32)FW_PORT_TCP_ALWAYS;
+			bpf_map_update_elem(ports_fd, &key, &cell, BPF_ANY);
+		}
+		key = (__u32)port;
+		cell = 0;
+		bpf_map_lookup_elem(ports_fd, &key, &cell);
+		cell |= FW_PORT_TCP_ALWAYS;
+		if (bpf_map_update_elem(ports_fd, &key, &cell, BPF_ANY))
+			fail("writing port %lu: %s", port, strerror(errno));
+		close(ports_fd);
+		config.ssh_port = (__u16)port;
+		config.state = FW_STATE_ENFORCED;
+	} else if (!strcmp(argv[1], "icmp") && argc == 3) {
+		unsigned int mode;
+
+		for (mode = 0; mode < ARRAY_SIZE(firewall_icmp); mode++)
+			if (!strcmp(argv[2], firewall_icmp[mode]))
+				break;
+		if (mode == ARRAY_SIZE(firewall_icmp))
+			usage();
+		config.icmp = mode;
+	} else if ((!strcmp(argv[1], "allow") || !strcmp(argv[1], "deny")) &&
+		   (argc == 4 || argc == 5)) {
+		__u32 wanted = !strcmp(argv[1], "allow") ? FW_MODE_ALLOW_SELECTED :
+							    FW_MODE_DENY_SELECTED;
+
+		if (config.mode != FW_MODE_NO_BLOCK && config.mode != wanted)
+			fail("the firewall is in %s; switch the mode first", firewall_modes[config.mode]);
+		if (wanted == FW_MODE_DENY_SELECTED && config.ssh_port && strcmp(argv[2], "udp")) {
+			unsigned long first, last;
+
+			parse_port_range(argv[3], &first, &last);
+			if (config.ssh_port >= first && config.ssh_port <= last)
+				fail("the SSH port %u cannot be closed", config.ssh_port);
+		}
+		firewall_rule(argv[2], argv[3], argc == 5 ? argv[4] : NULL, 1);
+		config.mode = wanted;
+	} else if (!strcmp(argv[1], "del") && (argc == 4 || argc == 5)) {
+		firewall_rule(argv[2], argv[3], argc == 5 ? argv[4] : NULL, 0);
+	} else if (!strcmp(argv[1], "admin") && argc == 4 &&
+		   (!strcmp(argv[2], "add") || !strcmp(argv[2], "del"))) {
+		struct network network;
+		struct fw_src_key key;
+		int rules_fd = open_map("xdp_fw_src_rules");
+		__u8 one = 1;
+
+		if (parse_network(argv[3], &network))
+			fail("not a network: %s", argv[3]);
+		firewall_source_key(&key, &network, FW_SRC_ADMIN, 0);
+		if (!strcmp(argv[2], "add") ? bpf_map_update_elem(rules_fd, &key, &one, BPF_ANY) :
+					      bpf_map_delete_elem(rules_fd, &key))
+			fail("writing the admin list: %s", strerror(errno));
+		close(rules_fd);
+	} else {
+		usage();
+	}
+	if (!config.ssh_port)
+		config.state = FW_STATE_PENDING;
+	write_firewall(fd, &config);
+	close(fd);
+	if (rollback_token) {
+		if (config.state == FW_STATE_ENFORCED && config.mode != FW_MODE_NO_BLOCK)
+			start_rollback(firewall_confirm_secs());
+		else {
+			rollback_started = 1;
+			unlink(FIREWALL_ROLLBACK);
+		}
+	}
+	print_firewall();
+	return 0;
+}
+
+struct capture_session {
+	FILE *out;
+	long long offset_ns; /* realtime minus monotonic */
+	unsigned long long packets;
+};
+
+static long long clock_ns(clockid_t clock)
+{
+	struct timespec now;
+
+	clock_gettime(clock, &now);
+	return (long long)now.tv_sec * 1000000000LL + now.tv_nsec;
+}
+
+/* Classic pcap with nanosecond timestamps, which tcpdump and Wireshark both read. */
+static int write_record(void *ctx, void *data, size_t size)
+{
+	struct capture_session *session = ctx;
+	const struct capture_record *record = data;
+	unsigned long long wall;
+	__u32 header[4];
+
+	if (size < sizeof(*record))
+		return 0;
+	wall = (unsigned long long)((long long)record->ts_ns + session->offset_ns);
+	header[0] = (__u32)(wall / 1000000000ULL);
+	header[1] = (__u32)(wall % 1000000000ULL);
+	header[2] = record->caplen > CAPTURE_BYTES ? CAPTURE_BYTES : record->caplen;
+	header[3] = record->len;
+	if (fwrite(header, sizeof(header), 1, session->out) != 1 ||
+	    fwrite(record->data, header[2], 1, session->out) != 1)
+		return -1;
+	session->packets++;
+	return 0;
+}
+
+static __u32 capture_preset(const char *name)
+{
+	for (size_t i = 0; i < ARRAY_SIZE(stat_names); i++) {
+		const char *stat = stat_names[i].name;
+
+		if (!strncmp(stat, "drop_", 5))
+			stat += 5;
+		if (!strcmp(stat, name))
+			return stat_names[i].slot;
+	}
+	fail("unknown drop counter: %s", name);
+	return 0;
+}
+
+static int cmd_capture(int argc, char **argv)
+{
+	struct xdp_capture_config config = { .enabled = 1, .which = CAPTURE_DROPPED,
+					     .sample_one_in = 1, .max_pps = 2000 };
+	struct capture_session session = { 0 };
+	const struct { __u32 magic; __u16 major, minor; __s32 zone; __u32 sigfigs, snaplen, link; }
+		header = { 0xa1b23c4d, 2, 4, 0, 0, CAPTURE_BYTES, 1 };
+	const char *path = NULL;
+	unsigned long long seconds = 10;
+	struct ring_buffer *ring;
+	long long deadline;
+	int opt, config_fd, ring_fd;
+
+	optind = 1;
+	while ((opt = getopt(argc, argv, "s:w:d:P:p:r:n:m:")) != -1) {
+		if (opt == 's')
+			seconds = parse_count(optarg);
+		else if (opt == 'w')
+			path = optarg;
+		else if (opt == 'd')
+			config.which = !strcmp(optarg, "pass") ? CAPTURE_PASSED :
+				       !strcmp(optarg, "both") ? CAPTURE_DROPPED | CAPTURE_PASSED :
+				       !strcmp(optarg, "drop") ? CAPTURE_DROPPED :
+								 (fail("-d takes drop, pass or both"), 0);
+		else if (opt == 'P')
+			config.preset = capture_preset(optarg);
+		else if (opt == 'p')
+			config.port = (__u16)parse_port(optarg);
+		else if (opt == 'r')
+			config.proto = !strcmp(optarg, "tcp") ? IPPROTO_TCP :
+				       !strcmp(optarg, "udp") ? IPPROTO_UDP :
+				       !strcmp(optarg, "icmp") ? IPPROTO_ICMP :
+								 (__u8)parse_count(optarg);
+		else if (opt == 'n')
+			config.sample_one_in = (__u32)parse_count(optarg);
+		else if (opt == 'm')
+			config.max_pps = parse_count(optarg);
+		else
+			usage();
+	}
+	if (!path || !seconds || seconds > 3600 || !config.sample_one_in || !config.max_pps)
+		usage();
+
+	config_fd = open_map("xdp_capture_config");
+	ring_fd = open_map("xdp_capture");
+	session.out = !strcmp(path, "-") ? stdout : fopen(path, "wb");
+	if (!session.out)
+		fail("opening %s: %s", path, strerror(errno));
+	if (fwrite(&header, sizeof(header), 1, session.out) != 1)
+		fail("writing %s: %s", path, strerror(errno));
+	ring = ring_buffer__new(ring_fd, write_record, &session, NULL);
+	if (!ring)
+		fail("reading the capture ring: %s", strerror(errno));
+	ring_buffer__consume(ring);
+	session.packets = 0;
+
+	session.offset_ns = clock_ns(CLOCK_REALTIME) - clock_ns(CLOCK_MONOTONIC);
+	config.until_ns = (__u64)clock_ns(CLOCK_MONOTONIC) + seconds * 1000000000ULL;
+	if (bpf_map_update_elem(config_fd, &(__u32){ 0 }, &config, BPF_ANY))
+		fail("starting the capture: %s", strerror(errno));
+	deadline = clock_ns(CLOCK_MONOTONIC) + (long long)seconds * 1000000000LL;
+	while (clock_ns(CLOCK_MONOTONIC) < deadline) {
+		if (ring_buffer__poll(ring, 100) < 0 && errno != EINTR)
+			break;
+	}
+	memset(&config, 0, sizeof(config));
+	bpf_map_update_elem(config_fd, &(__u32){ 0 }, &config, BPF_ANY);
+	ring_buffer__consume(ring);
+	ring_buffer__free(ring);
+	if (session.out != stdout && fclose(session.out))
+		fail("writing %s: %s", path, strerror(errno));
+	fprintf(stderr, "captured %llu packets\n", session.packets);
+	close(config_fd);
+	close(ring_fd);
 	return 0;
 }
 
@@ -2541,6 +3275,10 @@ int main(int argc, char **argv)
 		return cmd_synproxy(argc, argv);
 	if (!strcmp(command, "quic"))
 		return cmd_quic(argc, argv);
+	if (!strcmp(command, "firewall"))
+		return cmd_firewall(argc, argv);
+	if (!strcmp(command, "capture"))
+		return cmd_capture(argc, argv);
 	usage();
 	return 2;
 }

@@ -17,6 +17,7 @@ const KINDS = {
   api_key: t("API key"),
   feed: t("Feed"),
   account: t("Account"),
+  simulation: t("Protection check"),
 };
 
 const FILTERS = [

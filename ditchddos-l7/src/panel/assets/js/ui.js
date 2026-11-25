@@ -320,6 +320,7 @@ export const CHALLENGE_TYPES = [
   ["color", t("Pick a color")],
   ["balloons", t("Pop the balloons")],
   ["turnstile", t("Cloudflare Turnstile")],
+  ["managed", t("Managed: browser check, a puzzle only when in doubt")],
 ];
 
 // A rule's challenge type, where "" means the domain's own.
@@ -498,7 +499,7 @@ export function typeToConfirm({ title, body, name, action }) {
   });
 }
 
-const CAPTCHAS = CHALLENGE_TYPES.filter(([value]) => value !== "js_pow");
+const CAPTCHAS = CHALLENGE_TYPES.filter(([value]) => value !== "js_pow" && value !== "managed");
 
 export const VERDICTS = [
   ["pass", t("Allow")],

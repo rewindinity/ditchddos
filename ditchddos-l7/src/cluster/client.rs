@@ -323,12 +323,21 @@ impl ClusterClient {
             .map(drop)
     }
 
+    /// `scoped` names the offered scopes and this node, for an edge that merges them into its own.
     pub(super) async fn put_config(
         &self,
         node: &NodeAddress,
         config: Bytes,
+        scoped: Option<(&str, &str)>,
     ) -> Result<ConfigReply, ClusterError> {
-        self.json(node, Method::PUT, "config", config, QUERY_TIMEOUT)
+        let path = match scoped {
+            Some((scopes, source)) => format!(
+                "config?scopes={scopes}&source={}",
+                percent_encoding::utf8_percent_encode(source, percent_encoding::NON_ALPHANUMERIC)
+            ),
+            None => "config".to_string(),
+        };
+        self.json(node, Method::PUT, &path, config, QUERY_TIMEOUT)
             .await
     }
 
@@ -549,6 +558,34 @@ impl ClusterClient {
         let path = format!("asns/{name}/apply-held");
         self.json(node, Method::POST, &path, Bytes::new(), UPLOAD_TIMEOUT)
             .await
+    }
+
+    pub(super) async fn simulation(
+        &self,
+        node: &NodeAddress,
+    ) -> Result<crate::simulation::Status, ClusterError> {
+        self.json(node, Method::GET, "simulation", Bytes::new(), QUERY_TIMEOUT)
+            .await
+    }
+
+    pub(super) async fn start_simulation(
+        &self,
+        node: &NodeAddress,
+        body: Bytes,
+    ) -> Result<(), ClusterError> {
+        self.json(node, Method::POST, "simulation", body, QUERY_TIMEOUT)
+            .await
+    }
+
+    pub(super) async fn abort_simulation(&self, node: &NodeAddress) -> Result<bool, ClusterError> {
+        self.json(
+            node,
+            Method::POST,
+            "simulation/abort",
+            Bytes::new(),
+            QUERY_TIMEOUT,
+        )
+        .await
     }
 
     pub(super) async fn renew_certificate(

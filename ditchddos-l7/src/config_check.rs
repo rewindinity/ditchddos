@@ -21,7 +21,10 @@ pub fn validate_config(config: &DitchConfig) -> Result<(), String> {
     Edge::validate(config).map_err(|err| err.to_string())?;
     check_renewal_windows(config)?;
     check_xdp_limits(config)?;
+    crate::config::validate_sync(&config.cluster)?;
     crate::config::validate_notifications(&config.notifications)?;
+    crate::config::validate_export(&config.event_export)?;
+    crate::config::validate_crs_feed(&config.crs_feed)?;
     config.ipv6.validate()?;
     config.reports.validate()?;
     crate::config::validate_threats(&config.threats)?;
@@ -41,6 +44,17 @@ pub fn validate_config(config: &DitchConfig) -> Result<(), String> {
                 &format!("{}: challenge.page_language", domain.domain),
             )?;
         }
+        if matches!(
+            domain.challenge.managed_fallback,
+            crate::config::ChallengeType::JsPow | crate::config::ChallengeType::Managed
+        ) {
+            return Err(format!(
+                "{}: challenge.managed_fallback must be an interactive challenge",
+                domain.domain
+            ));
+        }
+        crate::config::validate_api(&domain.waf.api, &domain.domain)?;
+        crate::config::validate_crs(&domain.waf.crs, &domain.domain)?;
         crate::config::validate_expressions(&domain.waf.expression_rules, &domain.domain)?;
         domain.waf.anti_bot.validate(&domain.domain)?;
         domain
@@ -120,6 +134,15 @@ fn check_xdp_limits(config: &DitchConfig) -> Result<(), String> {
     }
     validate_synproxy(&config.xdp.synproxy)?;
     validate_quic(&config.xdp.quic)?;
+    if let Some(protocols) = &config.xdp.protocols {
+        crate::config::validate_protocols(protocols)?;
+    }
+    if let Some(firewall) = &config.xdp.firewall {
+        crate::config::validate_firewall(
+            firewall,
+            &crate::xdp::always_open(config, OperatingMode::All),
+        )?;
+    }
     check_trusted_networks(&config.xdp.trusted_networks)
 }
 

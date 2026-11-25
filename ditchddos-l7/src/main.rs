@@ -28,7 +28,7 @@ fn main() -> Result<ExitCode> {
     init_logging(&args);
     if matches!(
         args.command,
-        Some(Command::Setup(_) | Command::Admin { .. })
+        Some(Command::Setup(_) | Command::Admin { .. } | Command::Cluster { .. })
     ) && !act_as_base_owner(&args)
     {
         return Ok(ExitCode::FAILURE);
@@ -53,6 +53,7 @@ fn main() -> Result<ExitCode> {
             *for_secs,
         )),
         Some(Command::Admin { action }) => Ok(run_admin(&args, action)),
+        Some(Command::Cluster { action }) => Ok(run_cluster(&args, action)),
         Some(Command::Setup(setup)) => {
             let outcome = tokio::runtime::Runtime::new()
                 .context("failed to start the async runtime")?
@@ -144,15 +145,18 @@ fn run_check_config(args: &CliArgs, allow_unknown: bool) -> ExitCode {
             let mut args = args.clone();
             args.adopt_role(config.role);
             check_config(&config, &layout, args.operating_mode())?;
-            let warning = args
+            let mut warnings: Vec<String> = args
                 .requires_xdp()
                 .then(|| ditchddos_l7::config_check::missing_xdp_maps(&config.xdp.bpf_pin_dir))
-                .flatten();
-            Ok((warning, config.listeners))
+                .flatten()
+                .into_iter()
+                .collect();
+            warnings.extend(ditchddos_l7::xdp::firewall_warnings(&config));
+            Ok((warnings, config.listeners))
         });
     match checked {
-        Ok((warning, listeners)) => {
-            if let Some(warning) = warning {
+        Ok((warnings, listeners)) => {
+            for warning in warnings {
                 eprintln!("{}: warning: {warning}", path.display());
             }
             ditchddos_l7::server::raise_nofile_limit();
@@ -171,6 +175,52 @@ fn run_check_config(args: &CliArgs, allow_unknown: bool) -> ExitCode {
         }
         Err(err) => {
             eprintln!("{}: {err}", path.display());
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_cluster(args: &CliArgs, action: &ditchddos_l7::cli::ClusterCommand) -> ExitCode {
+    use ditchddos_l7::cli::ClusterCommand;
+    use ditchddos_l7::cluster::scopes::SyncState;
+
+    let path = args.config_path();
+    let layout = DirectoryLayout::with_config_path(args.base_dir(), &path);
+    let file = layout.cluster_sync_file();
+    let mut state = SyncState::load(&file);
+    let promoted = match action {
+        ClusterCommand::Status => {
+            match &state.source {
+                Some(source) => println!(
+                    "source {source}, last push {} s ago{}",
+                    ditchddos_l7::challenge::unix_now().saturating_sub(state.last_push_unix),
+                    if state.promoted { ", promoted" } else { "" }
+                ),
+                None => println!("no edge has pushed to this node"),
+            }
+            for scope in state.applied.keys() {
+                println!("managed: {scope}");
+            }
+            if let Some(held) = &state.held {
+                let scopes: Vec<&str> = held.scopes.iter().map(|scope| scope.as_str()).collect();
+                println!("held for review: {}", scopes.join(", "));
+            }
+            return ExitCode::SUCCESS;
+        }
+        ClusterCommand::Promote => true,
+        ClusterCommand::Demote => false,
+    };
+    state.promoted = promoted;
+    match state.save(&file) {
+        Ok(()) => {
+            println!(
+                "{}; a running node applies it with its next push or restart",
+                if promoted { "promoted" } else { "demoted" }
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{}: {err}", file.display());
             ExitCode::FAILURE
         }
     }
@@ -534,6 +584,10 @@ async fn run(mut args: CliArgs) -> Result<()> {
         runtime.feeds.attach_cluster(manager.clone());
     }
     let feeds = runtime.feeds.spawn();
+    let export = ditchddos_l7::export::ExportService::start(
+        runtime.config_engine.clone(),
+        runtime.layout.clone(),
+    );
 
     let late_refresh: LateRefresh = Arc::default();
     #[cfg(unix)]
@@ -554,7 +608,27 @@ async fn run(mut args: CliArgs) -> Result<()> {
             error_pages: runtime.error_pages.clone(),
         });
 
-        let worker_api = if runtime.mode == OperatingMode::WafOnly {
+        let captures = ditchddos_l7::xdp::capture::Captures::new(
+            match &runtime.bans {
+                BanBackend::Xdp(maps) => Some(Arc::clone(maps)),
+                BanBackend::Memory(_) => None,
+            },
+            &runtime.layout,
+            Some(runtime.config_engine.clone()),
+        );
+        let capture_trigger = captures.spawn_incident_trigger(server.detector().clone());
+        let jwks_task = ditchddos_l7::apiguard::spawn_jwks_refresh(runtime.config_engine.clone());
+        let crs_task = ditchddos_l7::waf::crs::spawn_feed(
+            runtime.config_engine.clone(),
+            runtime.layout.state_dir().to_path_buf(),
+        );
+        let signature_task = ditchddos_l7::waf::signatures::spawn(
+            runtime.config_engine.clone(),
+            server.detector().clone(),
+        );
+        let takes_pushes = runtime.mode == OperatingMode::WafOnly
+            || runtime.config_engine.load().cluster.accept.is_some();
+        let worker_api = if takes_pushes {
             WorkerApi::start(WorkerApiContext::from_runtime(&runtime, &server))
                 .await
                 .context("failed to start the cluster API")?
@@ -607,6 +681,12 @@ async fn run(mut args: CliArgs) -> Result<()> {
 
         wait_for_shutdown_signal().await;
         info!("Shutdown signal received; draining DitchDDoS L7 listeners");
+        if let Some(trigger) = capture_trigger {
+            trigger.abort();
+        }
+        signature_task.abort();
+        jwks_task.abort();
+        crs_task.abort();
         if let Some(panel) = panel {
             panel.shutdown().await;
         }
@@ -654,6 +734,7 @@ async fn run(mut args: CliArgs) -> Result<()> {
     }
 
     feeds.shutdown().await;
+    export.shutdown().await;
     if let Some(cluster_sync) = cluster_sync {
         cluster_sync.shutdown().await;
     }

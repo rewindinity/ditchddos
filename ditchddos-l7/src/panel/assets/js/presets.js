@@ -18,6 +18,8 @@ const DROP_NAMES = {
   byte_rate: t("Bandwidth limit"),
   asn: t("Networks by AS"),
   synproxy: t("SYN proxy: budget and bad cookies"),
+  firewall: t("Host firewall"),
+  protocol: t("Service filters"),
 };
 
 export const dropName = (slot) => DROP_NAMES[slot] ?? slot;

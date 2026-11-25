@@ -31,6 +31,10 @@ const MAX_NONCE_DIGITS: usize = 20;
 const PAGE_SOURCE: &str = include_str!("pow.html");
 const PAGE_SCRIPT: &str = include_str!("pow_page.js");
 const WORKER_SCRIPT: &str = include_str!("pow_worker.js");
+const SIGNALS_SCRIPT: &str = include_str!("managed_page.js");
+/// The query that asks a managed page for its interactive fallback, for a browser without
+/// JavaScript.
+pub(super) const CAPTCHA_QUERY: &str = "__ditch_captcha=1";
 
 /// Pre-split because rendering is a cost an attacker can trigger at will.
 struct Page {
@@ -42,9 +46,36 @@ struct Page {
     content_security_policy: HeaderValue,
 }
 
-static PAGES: LazyLock<PerLocale<Page>> = LazyLock::new(|| PerLocale::new(page));
+static PAGES: LazyLock<PerLocale<Page>> = LazyLock::new(|| PerLocale::new(|l| page(l, false)));
+static MANAGED_PAGES: LazyLock<PerLocale<Page>> =
+    LazyLock::new(|| PerLocale::new(|l| page(l, true)));
 
-fn page(l: &Locale) -> Page {
+/// The managed page waits for its signals before it submits the proof.
+fn managed_script() -> String {
+    format!(
+        "{SIGNALS_SCRIPT}\n{}",
+        PAGE_SCRIPT.replace(
+            "function submit(nonce) {\n    form.elements.nonce.value = nonce;\n    form.submit();\n}",
+            "function submit(nonce) {\n    form.elements.nonce.value = nonce;\n    signalsReady.then((signals) => {\n        form.elements.signals.value = signals;\n        form.submit();\n    });\n}",
+        )
+    )
+}
+
+fn page(l: &Locale, managed: bool) -> Page {
+    let script = if managed {
+        managed_script()
+    } else {
+        PAGE_SCRIPT.to_owned()
+    };
+    let noscript = if managed {
+        format!(
+            "<noscript><p>{} <a href=\"?{CAPTCHA_QUERY}\">{}</a></p></noscript>",
+            super::web::html(l, "Without JavaScript this check needs a puzzle instead."),
+            super::web::html(l, "Solve a puzzle")
+        )
+    } else {
+        super::web::noscript(l)
+    };
     let source = PAGE_SOURCE
         .replace("{{lang}}", l.code())
         .replace("{{title}}", &super::web::html(l, "Checking your browser"))
@@ -52,10 +83,19 @@ fn page(l: &Locale) -> Page {
             "{{lead}}",
             &super::web::html(l, "This only takes a moment and needs no action from you."),
         )
-        .replace("{{noscript}}", &super::web::noscript(l))
+        .replace("{{noscript}}", &noscript)
         .replace("{{verify_path}}", VERIFY_POW_PATH)
+        .replace(
+            r#"<input type="hidden" name="nonce">"#,
+            if managed {
+                r#"<input type="hidden" name="nonce">
+        <input type="hidden" name="signals">"#
+            } else {
+                r#"<input type="hidden" name="nonce">"#
+            },
+        )
         .replace("{{worker_script}}", WORKER_SCRIPT)
-        .replace("{{page_script}}", PAGE_SCRIPT);
+        .replace("{{page_script}}", &script);
 
     let (before_notice, rest) = source.split_once("{{notice}}").expect("notice slot");
     let (before_zeros, rest) = rest.split_once("{{zeros}}").expect("zeros slot");
@@ -64,7 +104,7 @@ fn page(l: &Locale) -> Page {
 
     // The worker runs from a blob so that it is not one more request a challenged client has to
     // get past the WAF.
-    let script_hash = STANDARD.encode(Sha256::digest(PAGE_SCRIPT));
+    let script_hash = STANDARD.encode(Sha256::digest(&script));
     let solver_hash = STANDARD.encode(Sha256::digest(WORKER_SCRIPT));
     let policy = format!(
         "default-src 'none'; script-src 'sha256-{script_hash}' 'sha256-{solver_hash}'; \
@@ -254,7 +294,11 @@ pub(super) fn challenge_page(
     let salt = key.mint_salt(&binding, zeros, target, unix_now())?;
 
     let locale = super::web::page_locale(ctx, req.headers());
-    let page = PAGES.get(locale);
+    let page = if target == ChallengeType::Managed {
+        MANAGED_PAGES.get(locale)
+    } else {
+        PAGES.get(locale)
+    };
     let html = [
         page.before_notice.as_str(),
         super::web::notice(ctx, locale),
@@ -277,7 +321,9 @@ pub(crate) async fn verify_pow(
     ctx: &RequestContext,
 ) -> Response<RespBody> {
     let domain = ctx.domain().filter(|domain| {
-        domain.offers_challenge(ChallengeType::JsPow) || domain.challenge.pow_first_tier
+        domain.offers_challenge(ChallengeType::JsPow)
+            || domain.offers_challenge(ChallengeType::Managed)
+            || domain.challenge.pow_first_tier
     });
     let (key, domain) = match (key, domain) {
         (Some(key), Some(domain)) => (key, domain),
@@ -311,6 +357,26 @@ pub(crate) async fn verify_pow(
     };
     if target == ChallengeType::JsPow {
         return back_to_page(&return_to, key.issue(&headers, ctx, target, now), &headers);
+    }
+    if target == ChallengeType::Managed {
+        let signals = form.decoded_field("signals");
+        let verdict = super::managed::score(signals.as_deref(), &headers);
+        tracing::debug!(?verdict, "Scored a managed challenge");
+        return match verdict {
+            super::managed::Verdict::Pass => {
+                back_to_page(&return_to, key.issue(&headers, ctx, target, now), &headers)
+            }
+            // No clearance: the client is challenged again, which the unsolved-challenge bans count.
+            super::managed::Verdict::Automated => back_to_page(&return_to, None, &headers),
+            super::managed::Verdict::Doubtful => captcha::challenge_page(
+                key,
+                &headers,
+                ctx,
+                &return_to,
+                domain.challenge.managed_fallback,
+            )
+            .unwrap_or_else(|| back_to_page(&return_to, None, &headers)),
+        };
     }
 
     // Captcha tokens only ever exist on this response, so the first tier cannot be skipped.
@@ -682,6 +748,37 @@ mod tests {
             policy.contains(&format!("script-src 'sha256-{expected}'")),
             "{policy}"
         );
+    }
+
+    #[tokio::test]
+    async fn the_managed_page_sends_its_signals_under_the_same_policy() {
+        let req = Request::builder()
+            .uri("/")
+            .body(empty_response_body())
+            .expect("request");
+        let resp = challenge_page(&key(), &req, &context(1), ChallengeType::Managed).expect("page");
+        let policy = resp.headers()[CONTENT_SECURITY_POLICY]
+            .to_str()
+            .expect("ascii")
+            .to_owned();
+        let html = String::from_utf8(
+            resp.into_body()
+                .collect()
+                .await
+                .expect("body")
+                .to_bytes()
+                .to_vec(),
+        )
+        .expect("utf8");
+        assert!(html.contains(r#"name="signals""#));
+        assert!(
+            html.contains(&format!("?{CAPTCHA_QUERY}")),
+            "a path without JavaScript"
+        );
+        let script = between(&html, "<script>", "</script>");
+        assert!(script.contains("signalsReady.then"));
+        let expected = STANDARD.encode(Sha256::digest(script));
+        assert!(policy.contains(&format!("'sha256-{expected}'")), "{policy}");
     }
 
     #[tokio::test]

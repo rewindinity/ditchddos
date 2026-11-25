@@ -13,6 +13,10 @@ tokens that really need it.
 | `PUT /api/settings/panel` | `system: write` |
 | `PUT /api/settings/cluster` | `system: write` |
 | `POST /api/settings/cluster/rotate-key` | `system: write` |
+| `GET /api/cluster/sync` | `system: read` |
+| `POST /api/cluster/sync/promote`, `POST /api/cluster/sync/demote` | `system: write` |
+| `POST /api/cluster/sync/held`, `DELETE /api/cluster/sync/held` | `system: write` |
+| `GET /api/cluster/preview?node=URL` | `system: read` |
 
 Both `PUT` routes reply with the body of `GET /api/settings/node`.
 
@@ -48,8 +52,13 @@ first, so that the change cannot lock you out.
 | `api_bind` | string | Where this node listens for a panel, when it is a worker |
 | `sync_interval_secs` | integer | How often the panel pushes configuration and reads worker state |
 | `tls` | object or `null` | `{ "cert_path": …, "key_path": …, "ca_path": … }` for the cluster connections; any field may be `null` |
+| `peer_scopes` | object | Optional. Worker URL → scopes pushed to that edge; a worker not named gets everything |
+| `accept` | string[] or `null` | Optional. Scopes this node takes from another edge; `null` takes none on `--all` and everything on `--waf-only` |
+| `local_paths` | string[] | Optional. Config paths this node always keeps, such as `domains.*.mode.backends` |
 
-The cluster API key is not set here; see below. Errors: `422` a worker URL that does not parse.
+Scopes: `domains`, `domain_backends`, `waf`, `under_attack`, `certificates`, `sets_custom`,
+`sets_feeds`, `sets_geo_asn`, `bans`, `alerts`, `xdp`, `telemetry` (see the README, "Edges that
+sync each other"). The cluster API key is not set here; see below. Errors: `422` a worker URL that does not parse.
 
 A worker's API keeps half of its 32 connections for known peers: loopback, addresses that presented
 the cluster key within the last hour, and `cluster.allowed_networks` or `xdp.trusted_networks`.
@@ -72,3 +81,52 @@ Generates a new cluster API key and hands it to every worker. No body.
 ```
 
 `switched: false` means the old key is still in force; `nodes` says which worker failed.
+
+## `GET /api/cluster/sync`
+
+This node as the receiver of another edge's pushes.
+
+```json
+{
+  "receiving": true,
+  "source": "edge-pl",
+  "last_push_unix": 1763290800,
+  "silent_secs": 42,
+  "promoted": false,
+  "accept": ["domains", "waf", "certificates"],
+  "local_paths": ["domains.*.mode.backends"],
+  "peer_scopes": {},
+  "scopes": [ { "scope": "domains", "state": "managed" }, { "scope": "waf", "state": "held" } ],
+  "held": {
+    "received_unix": 1763290800, "source": "edge-pl", "scopes": ["waf"],
+    "diff": [ { "scope": "waf", "changes": [ { "path": "domains.shop.example.waf.full_drop_ban_secs", "before": 99, "after": 1000 } ] } ]
+  },
+  "origins": 4
+}
+```
+
+A scope's `state` is `managed` (taken from the source), `changed_here` (edited here since, so the
+next push of it is held), `held`, `waiting` (accepted, never pushed) or `local`. Secrets in the diff
+read `(redacted)`. While a node takes a scope from its source, panel edits that change it are
+refused with `409` until the node is promoted.
+
+## `POST /api/cluster/sync/promote` and `/demote`
+
+Promotion makes the synced settings editable here, runs ACME here again for the domains whose
+certificates came from the source, and holds every later push for review. No body. Reply: the body
+of `GET /api/cluster/sync`.
+
+## `POST /api/cluster/sync/held`
+
+```json
+{ "scopes": ["waf"] }
+```
+
+Applies the chosen scopes of the held push (all of them without `scopes`); the rest stay held.
+`DELETE` discards the push. Errors: `404` when nothing is held.
+
+## `GET /api/cluster/preview?node=URL`
+
+What this node would push to the edge at `URL`, per scope, secrets redacted, with that edge's last
+known state of each scope (`in_sync`, `differs`, `held`, `excluded`). Errors: `404` for a worker that
+takes the whole configuration.

@@ -11,6 +11,7 @@ import * as backup from "./views/backup.js";
 import * as certificates from "./views/certificates.js";
 import * as domainCache from "./views/domain/cache.js";
 import * as domainChallenge from "./views/domain/challenge.js";
+import * as domainApi from "./views/domain/api.js";
 import { domainHref } from "./views/domain/common.js";
 import * as domainEdge from "./views/domain/edge.js";
 import * as domainEndpoint from "./views/domain/endpoint.js";
@@ -28,6 +29,7 @@ import * as reports from "./views/reports.js";
 import * as settings from "./views/settings.js";
 import * as threats from "./views/threats.js";
 import { isActive } from "./views/underattack.js";
+import * as simulation from "./views/simulation.js";
 
 const BADGE_REFRESH_MS = 30_000;
 
@@ -42,6 +44,7 @@ const GLOBAL_NAV = [
     ["threats", t("Threat database"), "bx-shield-x", threats],
     ["xdp", t("XDP filtering"), "bx-chip", firewall],
     ["certificates", t("SSL certificates"), "bx-lock-alt", certificates],
+    ["check", t("Check protection"), "bx-test-tube", simulation],
   ]],
   [t("Insights"), [
     ["analytics", t("Analytics & logs"), "bx-line-chart", analytics],
@@ -68,6 +71,7 @@ const DOMAIN_NAV = [
   [t("Security"), [
     ["waf", t("WAF rules"), "bx-shield-quarter", domainWaf],
     ["challenge", t("Captcha & PoW"), "bx-key", domainChallenge],
+    ["api", t("API protection"), "bx-code-curly", domainApi],
     ["edge", t("CORS & headers"), "bx-transfer-alt", domainEdge],
   ]],
   [t("Insights"), [

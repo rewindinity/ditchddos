@@ -61,6 +61,9 @@ pub enum ChannelKind {
     Discord,
     Ntfy,
     Email,
+    Slack,
+    Matrix,
+    Webhook,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -441,13 +444,75 @@ impl Notifier {
                         .err(),
                 }
             });
-        let (mut sent, ntfy, email) = futures_util::join!(
+        let slack = notifications
+            .slack
+            .iter()
+            .filter(|slack| chosen(ChannelKind::Slack, &slack.name))
+            .map(|slack| async move {
+                TestDelivery {
+                    channel: ChannelKind::Slack,
+                    name: slack.name.clone(),
+                    error: channels
+                        .hooks
+                        .test_slack(
+                            slack,
+                            &message(notifications.locale_of(slack.language.as_deref())),
+                        )
+                        .await
+                        .err(),
+                }
+            });
+        let matrix = notifications
+            .matrix
+            .iter()
+            .filter(|matrix| chosen(ChannelKind::Matrix, &matrix.name))
+            .map(|matrix| async move {
+                TestDelivery {
+                    channel: ChannelKind::Matrix,
+                    name: matrix.name.clone(),
+                    error: channels
+                        .hooks
+                        .test_matrix(
+                            matrix,
+                            &message(notifications.locale_of(matrix.language.as_deref())),
+                        )
+                        .await
+                        .err(),
+                }
+            });
+        let node_id = config.node_id.clone();
+        let node_id = &node_id;
+        let webhooks = notifications
+            .generic_webhooks
+            .iter()
+            .filter(|hook| chosen(ChannelKind::Webhook, &hook.name))
+            .map(|hook| async move {
+                let payload = crate::notify::webhook_payload(
+                    node_id,
+                    None,
+                    None,
+                    &message(notifications.locale_of(hook.language.as_deref())),
+                    unix_now(),
+                );
+                TestDelivery {
+                    channel: ChannelKind::Webhook,
+                    name: hook.name.clone(),
+                    error: channels.hooks.test_webhook(hook, &payload).await.err(),
+                }
+            });
+        let (mut sent, ntfy, email, slack, matrix, webhooks) = futures_util::join!(
             futures_util::future::join_all(discord),
             futures_util::future::join_all(ntfy),
             futures_util::future::join_all(email),
+            futures_util::future::join_all(slack),
+            futures_util::future::join_all(matrix),
+            futures_util::future::join_all(webhooks),
         );
         sent.extend(ntfy);
         sent.extend(email);
+        sent.extend(slack);
+        sent.extend(matrix);
+        sent.extend(webhooks);
         sent
     }
 
@@ -524,6 +589,7 @@ impl Notifier {
     ) {
         let channels = &self.inner.channels;
         channels.retain(&config.notifications);
+        channels.hooks.set_node(&config.node_id);
         let Ok(mut book) = self.inner.book.lock() else {
             return;
         };
@@ -598,6 +664,39 @@ impl Notifier {
             );
         }
     }
+}
+
+fn export_incident(view: &ClusterIncident, started: bool) {
+    let mut fields = serde_json::Map::new();
+    fields.insert("id".into(), serde_json::Value::from(view.id));
+    fields.insert(
+        "layer".into(),
+        serde_json::Value::String(view.layer.clone()),
+    );
+    fields.insert("nodes".into(), serde_json::json!(view.nodes));
+    fields.insert("threshold".into(), serde_json::Value::from(view.threshold));
+    if let Ok(peak) = serde_json::to_value(view.peak) {
+        fields.insert("peak".into(), peak);
+    }
+    if let Ok(totals) = serde_json::to_value(view.totals) {
+        fields.insert("totals".into(), totals);
+    }
+    let what = view.domain.as_deref().unwrap_or("the node");
+    crate::export::emit(
+        crate::config::ExportEventKind::Incident,
+        if started {
+            crate::config::ExportSeverity::Warning
+        } else {
+            crate::config::ExportSeverity::Notice
+        },
+        view.domain.as_deref(),
+        if started {
+            format!("Attack on {what} started")
+        } else {
+            format!("Attack on {what} ended")
+        },
+        fields,
+    );
 }
 
 fn thousands(value: u64) -> String {
@@ -1079,8 +1178,10 @@ impl Book {
                 channels.send_unedited(notifications, event, domain.as_deref(), &|l| {
                     view.start_message(l)
                 });
+                export_incident(view, true);
             } else if ended {
                 let view = &tracked.view;
+                export_incident(view, false);
                 edit_all(&channels.discord, notifications, &tracked.messages, &|l| {
                     view.ended_message(l)
                 });
@@ -1463,14 +1564,33 @@ impl Book {
             if self.under_attack_history.len() >= HISTORY_KEPT {
                 self.under_attack_history.pop_front();
             }
-            self.under_attack_history.push_back(UnderAttackEvent {
+            let event = UnderAttackEvent {
                 domain: domain.to_owned(),
                 on,
                 at: now,
                 source: seen.source,
                 incident: seen.incident.clone(),
                 nodes: seen.nodes.iter().cloned().collect(),
-            });
+            };
+            let mut fields = serde_json::Map::new();
+            if let Ok(serde_json::Value::Object(map)) = serde_json::to_value(&event) {
+                fields = map;
+            }
+            crate::export::emit(
+                crate::config::ExportEventKind::UnderAttack,
+                if on {
+                    crate::config::ExportSeverity::Warning
+                } else {
+                    crate::config::ExportSeverity::Notice
+                },
+                Some(domain),
+                format!(
+                    "Under Attack mode {} on {domain}",
+                    if on { "on" } else { "off" }
+                ),
+                fields,
+            );
+            self.under_attack_history.push_back(event);
         };
         for (domain, seen) in &now_active {
             if self.under_attack.contains_key(domain) {
@@ -2085,6 +2205,7 @@ mod tests {
             last_success_unix_secs: Some(1000),
             error: Some("config: refused".to_string()),
             warnings: Vec::new(),
+            scopes: Vec::new(),
         };
 
         assert!(

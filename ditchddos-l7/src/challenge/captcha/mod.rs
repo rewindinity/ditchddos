@@ -171,7 +171,7 @@ pub(super) fn challenge_page(
         ChallengeType::Color => color::puzzle(&mut rng, locale),
         ChallengeType::Balloons => balloons::puzzle(&mut rng, locale),
         ChallengeType::Turnstile => turnstile::puzzle(challenge.usable_turnstile_keys()?.0, locale),
-        ChallengeType::JsPow => return None,
+        ChallengeType::JsPow | ChallengeType::Managed => return None,
     };
 
     let issued_at_ms = unix_now_ms();
@@ -343,7 +343,10 @@ pub(crate) async fn verify_captcha(
     let offers_captcha = |domain: &&DomainConfig| {
         ChallengeType::ALL
             .into_iter()
-            .any(|kind| kind != ChallengeType::JsPow && domain.offers_challenge(kind))
+            .any(|kind| {
+                !matches!(kind, ChallengeType::JsPow | ChallengeType::Managed)
+                    && domain.offers_challenge(kind)
+            })
     };
     let (key, domain) = match (key, ctx.domain().filter(offers_captcha)) {
         (Some(key), Some(domain)) => (key, domain),

@@ -3187,3 +3187,40 @@ input[type="file"]::file-selector-button {
 .import-preview:empty {
   display: none;
 }
+
+.scope-picker {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  margin: 10px 0;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.scope-picker legend {
+  padding: 0 4px;
+  color: var(--muted);
+}
+
+label.checkbox {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+
+.scope-states {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 4px 12px;
+  margin: 8px 0;
+}
+
+details pre.mono {
+  max-height: 320px;
+  overflow: auto;
+  padding: 8px;
+  background: var(--sunken);
+  border-radius: var(--radius);
+}

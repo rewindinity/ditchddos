@@ -1,8 +1,9 @@
 mod detect;
 mod discord;
+pub(crate) mod hooks;
 mod notifier;
 mod ntfy;
-mod outbox;
+pub(crate) mod outbox;
 mod plain;
 mod reports;
 mod smtp;
@@ -14,6 +15,7 @@ pub use detect::{
     Second, TopLists, Totals, Trigger,
 };
 pub use discord::{Discord, Message, MessageSlot, escape_markdown};
+pub use hooks::{Hooks, WEBHOOK_PAYLOAD_VERSION, webhook_payload, webhook_signature};
 pub use notifier::{
     ChannelKind, ClusterIncident, LocalSource, Notifier, NotifierService, TestDelivery,
     UnderAttackEvent,
@@ -36,6 +38,7 @@ pub struct Channels {
     pub discord: Discord,
     pub ntfy: Ntfy,
     pub email: Mailer,
+    pub hooks: Hooks,
 }
 
 impl Channels {
@@ -51,6 +54,7 @@ impl Channels {
         self.discord.retain(&config.discord);
         self.ntfy.retain(&config.ntfy);
         self.email.retain(&config.email);
+        self.hooks.retain(config);
     }
 
     /// Discord is left out: its messages are posted with a slot so later updates can edit them.
@@ -72,6 +76,39 @@ impl Channels {
         {
             self.email
                 .send(email, &message(config.locale_of(email.language.as_deref())));
+        }
+        for slack in config
+            .slack
+            .iter()
+            .filter(|slack| slack.wants(event, domain))
+        {
+            self.hooks
+                .send_slack(slack, &message(config.locale_of(slack.language.as_deref())));
+        }
+        for matrix in config
+            .matrix
+            .iter()
+            .filter(|matrix| matrix.wants(event, domain))
+        {
+            self.hooks.send_matrix(
+                matrix,
+                &message(config.locale_of(matrix.language.as_deref())),
+            );
+        }
+        let node = self.hooks.node();
+        for hook in config
+            .generic_webhooks
+            .iter()
+            .filter(|hook| hook.wants(event, domain))
+        {
+            let payload = webhook_payload(
+                &node,
+                Some(event),
+                domain,
+                &message(config.locale_of(hook.language.as_deref())),
+                unix_now(),
+            );
+            self.hooks.send_webhook(hook, &payload);
         }
     }
 

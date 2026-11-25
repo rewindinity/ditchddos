@@ -215,8 +215,70 @@ export function historyTable(history) {
 }
 
 // For the overview: refreshed with the page, while edits happen in dialogs.
+const FEATURE_NAMES = {
+  ja4: "JA4",
+  user_agent: "User-Agent",
+  header_order: t("Header order"),
+  method: t("Method"),
+  query_shape: t("Query parameters"),
+};
+
+const percent = (share) => `${(share * 100).toFixed(1)} %`;
+
+/** Signatures found for attacks in progress or just ended, with their hits. */
+function signaturesBox() {
+  const box = el("div");
+  async function load() {
+    let list;
+    try {
+      list = await api.signatures();
+    } catch {
+      return;
+    }
+    const rows = list.flatMap((entry) => entry.signatures.map((signature) => ({ ...signature, domain: entry.domain })));
+    box.replaceChildren(
+      rows.length === 0
+        ? el("p.hint", t("None. While a domain is attacked, the requests the attack shares and normal traffic lacks become a signature here."))
+        : table(
+            [
+              { title: t("Domain"), cell: (row) => row.domain },
+              {
+                title: t("Matches"),
+                mono: true,
+                cell: (row) => row.parts.map(([feature, value]) => `${FEATURE_NAMES[feature] ?? feature} = ${value || "∅"}`).join("\n"),
+              },
+              { title: t("Of the attack"), cell: (row) => percent(row.coverage) },
+              { title: t("Of normal traffic"), cell: (row) => percent(row.normal_rate) },
+              { title: t("Hits"), cell: (row) => String(row.hits) },
+              {
+                title: "",
+                cell: (row) => el(
+                  "div.row-actions",
+                  row.enforced
+                    ? statusDot("good", row.action === "drop" ? t("Blocking") : t("Challenging"))
+                    : button(t("Enforce"), async () => {
+                        await api.enforceSignature(row.domain, row.id);
+                        await load();
+                      }, { kind: "primary", name: "bx-shield" }),
+                  button(t("Remove"), async () => {
+                    await api.removeSignature(row.domain, row.id);
+                    await load();
+                  }, { name: "bx-x" }),
+                ),
+              },
+            ],
+            rows,
+            { rowKey: (row) => `${row.domain} ${row.id}` },
+          ),
+    );
+  }
+  load();
+  return el("div", el("h3.subhead", t("Attack signatures")), box);
+}
+
 export function overviewSection() {
   const body = el("div");
+  const signatures = signaturesBox();
   let view = null;
 
   function draw() {
@@ -249,6 +311,7 @@ export function overviewSection() {
           ),
       el("h3.subhead", t("Recent activations")),
       historyTable(view.history),
+      signatures,
     );
   }
 
@@ -357,6 +420,21 @@ export function domainSection(domain, touch) {
         if (value === INHERIT) delete override.api_paths_action;
         else override.api_paths_action = value;
       }))),
+      field(t("Attack signatures"), select(domain.waf.auto_signatures?.mode ?? "suggest", [
+        ["suggest", t("Suggest them")],
+        ["enforce", t("Enforce them at once")],
+        ["off", t("Off")],
+      ], (value) => {
+        domain.waf.auto_signatures = { ...(domain.waf.auto_signatures ?? { action: "challenge" }), mode: value };
+        touch();
+      }), t("Never applied to clients with a clearance, at most five per domain, and ended ten minutes after the attack.")),
+      field(t("A request that matches one"), select(domain.waf.auto_signatures?.action ?? "challenge", [
+        ["challenge", t("Is challenged")],
+        ["drop", t("Is blocked")],
+      ], (value) => {
+        domain.waf.auto_signatures = { ...(domain.waf.auto_signatures ?? { mode: "suggest" }), action: value };
+        touch();
+      })),
       watch(field(
         t("Sources never challenged"),
         linesInput(override.bypass_sets ?? [], (lines) => {

@@ -18,158 +18,183 @@ Matched as `(method, path segments)` tuples; `{x}` is a captured segment, `-> na
 ### Panel API, `/api/` (ditchddos-l7/src/panel/api.rs; login, passkey sign-in and session are
 reachable signed out, the rest need a session or an API token, see panel/tokens.rs)
 
-POST    /api/login -> login (L773)
-POST    /api/login/passkey/options -> passkey_sign_in_options (L774)
-POST    /api/login/passkey -> login_with_passkey (L777)
-GET     /api/session -> session (L780)
-GET     /api/token -> token_self (L809)
-GET     /api/metrics/guide -> metrics_guide (L814)
-GET     /api/reports -> reports (L815)
-PUT     /api/reports/settings -> update_report_settings (L816)
-GET     /api/reports/{id} -> report (L820)
-DELETE  /api/reports/{id} -> delete_report (L821)
-GET     /api/overview -> overview (L823)
-GET     /api/logs -> logs (L824)
-GET     /api/analytics -> analytics (L825)
-GET     /api/traffic/domains -> traffic_by_domain (L829)
-GET     /api/domains -> domains (L833)
-GET     /api/domains/{name} -> domain (L834)
-POST    /api/domains -> create_domain (L835)
-PUT     /api/domains/{name} -> update_domain (L836)
-DELETE  /api/domains/{name} -> delete_domain (L837)
-POST    /api/domains/{name}/purge -> purge (L838)
-GET     /api/domains/{name}/cache -> cache_entries (L841)
-GET     /api/domains/{name}/error-pages/{status} -> error_page_preview (L844)
-POST    /api/domains/{name}/cache/test -> test_cache_rule (L847)
-POST    /api/domains/{name}/under-attack -> switch_under_attack (L851)
-GET     /api/under-attack -> under_attack_view (L855)
-POST    /api/under-attack -> switch_under_attack (L856)
-PUT     /api/under-attack/settings -> save_under_attack_settings (L860)
-PUT     /api/domains/{name}/certificate -> upload_certificate (L864)
-POST    /api/domains/{name}/certificate/renew -> renew_certificate (L867)
-GET     /api/certificates -> certificates (L870)
-GET     /api/domains/{name}/certificate -> domain_certificate (L871)
-GET     /api/settings -> settings (L875)
-PUT     /api/settings/telemetry -> update_telemetry (L876)
-PUT     /api/settings/xdp -> update_presets (L879)
-GET     /api/upstreams -> upstreams (L881)
-POST    /api/edge/check -> check_edge (L882)
-PUT     /api/settings/ja4 -> update_ja4 (L886)
-GET     /api/settings/node -> node_settings (L891)
-POST    /api/settings/cluster/rotate-key -> rotate_api_key (L895)
-GET     /api/tls -> certificate_overview (L898)
-PUT     /api/domains/{name}/tls -> update_tls_policy (L899)
-GET     /api/activity -> activity_page (L903)
-GET     /api/backup/config -> export_config (L904)
-GET     /api/backup/archive -> export_archive (L911)
-GET     /api/backup/points -> restore_points (L919)
-POST    /api/backup/points -> create_restore_point (L920)
-PUT     /api/backup/schedule -> save_backup_schedule (L925)
-GET     /api/backup/points/{name} -> read_restore_point (L929)
-DELETE  /api/backup/points/{name} -> delete_restore_point (L934)
-POST    /api/backup/points/{name}/{action} -> read_restore_point (L937)
-POST    /api/backup/{action} -> preview_import (L947)
-GET     /api/xdp -> xdp (L960)
-PUT     /api/xdp/limits -> update_limits (L961)
-PUT     /api/xdp/node-limits -> update_node_limits (L965)
-PUT     /api/xdp/synproxy -> update_synproxy (L969)
-PUT     /api/xdp/quic -> update_quic (L973)
-PUT     /api/xdp/trusted -> update_trusted (L977)
-GET     /api/xdp/drops -> drop_series (L981)
-GET     /api/feeds -> feeds_view (L983)
-PUT     /api/feeds -> save_feeds (L984)
-POST    /api/feeds/schedule-preview -> schedule_preview (L988)
-POST    /api/feeds/{name}/update -> update_feed (L992)
-POST    /api/feeds/{name}/apply-held -> apply_held_feed (L993)
-GET     /api/feeds/{name}/history -> feed_history (L996)
-GET     /api/countries -> countries_view (L1000)
-PUT     /api/countries -> save_countries (L1001)
-POST    /api/countries/update -> is_empty (L1005)
-POST    /api/countries/import -> import_countries (L1020)
-POST    /api/countries/{iso}/apply-held -> apply_held_country (L1027)
-GET     /api/countries/{iso}/history -> country_history (L1030)
-GET     /api/asns -> asns_view (L1032)
-PUT     /api/asns -> save_asns (L1033)
-POST    /api/asns -> add_asn (L1037)
-POST    /api/asns/update -> is_empty (L1041)
-GET     /api/asns/lookup -> asn_lookup (L1056)
-POST    /api/asns/{name}/apply-held -> apply_held_asn (L1057)
-GET     /api/asns/{name}/history -> asn_history (L1058)
-GET     /api/threats -> threats (L1059)
-POST    /api/threats/promote -> promote_threats (L1060)
-POST    /api/threats/forget -> forget_threats (L1064)
-PUT     /api/settings/scan -> update_scan_protection (L1068)
-PUT     /api/settings/pages -> update_pages (L1074)
-PUT     /api/settings/threats -> update_threat_settings (L1078)
-GET     /api/agents -> agents_view (L1082)
-PUT     /api/agents/sources -> save_agent_sources (L1083)
-POST    /api/agents/test -> test_agent (L1087)
-PUT     /api/agents/{category}/{file} -> upload_agent_set (L1091)
-DELETE  /api/agents/{category}/{file} -> delete_agent_set (L1094)
-GET     /api/ipsets -> ip_sets (L1097)
-PUT     /api/ipsets/{category}/{file} -> upload_ip_set (L1098)
-DELETE  /api/ipsets/{category}/{file} -> delete_ip_set (L1101)
-PUT     /api/ipsets/{category}/{file}/xdp -> set_ip_set_xdp (L1105)
-GET     /api/templates/{name} -> read_template (L1110)
-PUT     /api/templates/{name} -> write_template (L1111)
-GET     /api/bans -> bans (L1113)
-GET     /api/bans/manual -> manual_bans (L1114)
-POST    /api/bans -> add_ban (L1115)
-GET     /api/notifications -> notifications (L1130)
-PUT     /api/notifications -> update_notifications (L1131)
-POST    /api/notifications/test -> is_empty (L1135)
-DELETE  /api/presets/manual -> flush_manual (L1149)
-DELETE  /api/presets/{preset} -> flush_preset (L1150)
-POST    /api/logout -> logout (L1166)
-POST    /api/password -> change_password (L1167)
-GET     /api/account -> account (L1168)
-PUT     /api/account/username -> change_username (L1169)
-GET     /api/account/tokens -> api_tokens (L1173)
-POST    /api/account/tokens -> create_api_token (L1174)
-PUT     /api/account/tokens/{id} -> change_api_token (L1178)
-DELETE  /api/account/tokens/{id} -> revoke_api_token (L1182)
-PUT     /api/account/appearance -> save_appearance (L1183)
-POST    /api/account/totp/setup -> begin_totp (L1187)
-POST    /api/account/totp/enable -> enable_totp (L1191)
-POST    /api/account/totp/disable -> disable_totp (L1195)
-POST    /api/account/totp/recovery-codes -> regenerate_recovery_codes (L1199)
-POST    /api/account/passkeys/options -> passkey_creation_options (L1203)
-POST    /api/account/passkeys -> register_passkey (L1217)
-POST    /api/account/passkeys/{id}/remove -> remove_passkey (L1226)
-GET     /api/account/sessions -> account_sessions (L1233)
-DELETE  /api/account/sessions/{id} -> end_session (L1237)
-POST    /api/account/sessions/end-all -> end_all_sessions (L1238)
+POST    /api/login -> login (L783)
+POST    /api/login/passkey/options -> passkey_sign_in_options (L784)
+POST    /api/login/passkey -> login_with_passkey (L787)
+GET     /api/session -> session (L790)
+GET     /api/token -> token_self (L819)
+GET     /api/domains -> domains (L870)
+GET     /api/domains/{name} -> domain (L871)
+POST    /api/domains -> create_domain (L872)
+PUT     /api/domains/{name} -> update_domain (L873)
+DELETE  /api/domains/{name} -> delete_domain (L874)
+POST    /api/domains/{name}/purge -> purge (L875)
+GET     /api/domains/{name}/cache -> cache_entries (L878)
+GET     /api/domains/{name}/error-pages/{status} -> error_page_preview (L881)
+POST    /api/domains/{name}/cache/test -> test_cache_rule (L884)
+POST    /api/domains/{name}/under-attack -> switch_under_attack (L888)
+GET     /api/under-attack -> under_attack_view (L892)
+POST    /api/under-attack -> switch_under_attack (L893)
+PUT     /api/under-attack/settings -> save_under_attack_settings (L897)
+PUT     /api/domains/{name}/certificate -> upload_certificate (L901)
+POST    /api/domains/{name}/certificate/renew -> renew_certificate (L904)
+GET     /api/certificates -> certificates (L907)
+GET     /api/domains/{name}/certificate -> domain_certificate (L908)
+GET     /api/upstreams -> upstreams (L912)
+GET     /api/tls -> certificate_overview (L913)
+PUT     /api/domains/{name}/tls -> update_tls_policy (L914)
+GET     /api/xdp -> xdp (L932)
+PUT     /api/xdp/limits -> update_limits (L933)
+PUT     /api/xdp/node-limits -> update_node_limits (L937)
+PUT     /api/xdp/synproxy -> update_synproxy (L941)
+PUT     /api/xdp/quic -> update_quic (L945)
+PUT     /api/xdp/trusted -> update_trusted (L949)
+GET     /api/xdp/drops -> drop_series (L953)
+GET     /api/feeds -> feeds_view (L955)
+PUT     /api/feeds -> save_feeds (L956)
+POST    /api/feeds/schedule-preview -> schedule_preview (L960)
+POST    /api/feeds/{name}/update -> update_feed (L964)
+POST    /api/feeds/{name}/apply-held -> apply_held_feed (L965)
+GET     /api/feeds/{name}/history -> feed_history (L968)
+GET     /api/countries -> countries_view (L972)
+PUT     /api/countries -> save_countries (L973)
+POST    /api/countries/update -> is_empty (L977)
+POST    /api/countries/import -> import_countries (L992)
+POST    /api/countries/{iso}/apply-held -> apply_held_country (L999)
+GET     /api/countries/{iso}/history -> country_history (L1002)
+GET     /api/asns -> asns_view (L1004)
+PUT     /api/asns -> save_asns (L1005)
+POST    /api/asns -> add_asn (L1009)
+POST    /api/asns/update -> is_empty (L1013)
+GET     /api/asns/lookup -> asn_lookup (L1028)
+POST    /api/asns/{name}/apply-held -> apply_held_asn (L1029)
+GET     /api/asns/{name}/history -> asn_history (L1030)
+GET     /api/threats -> threats (L1031)
+POST    /api/threats/promote -> promote_threats (L1032)
+POST    /api/threats/forget -> forget_threats (L1036)
+GET     /api/agents -> agents_view (L1040)
+PUT     /api/agents/sources -> save_agent_sources (L1041)
+POST    /api/agents/test -> test_agent (L1045)
+PUT     /api/agents/{category}/{file} -> upload_agent_set (L1049)
+DELETE  /api/agents/{category}/{file} -> delete_agent_set (L1052)
+GET     /api/ipsets -> ip_sets (L1055)
+PUT     /api/ipsets/{category}/{file} -> upload_ip_set (L1056)
+DELETE  /api/ipsets/{category}/{file} -> delete_ip_set (L1059)
+PUT     /api/ipsets/{category}/{file}/xdp -> set_ip_set_xdp (L1063)
+GET     /api/bans -> bans (L1068)
+GET     /api/bans/manual -> manual_bans (L1069)
+POST    /api/bans -> add_ban (L1070)
+DELETE  /api/presets/manual -> flush_manual (L1085)
+DELETE  /api/presets/{preset} -> flush_preset (L1086)
+GET     /api/metrics/guide -> metrics_guide (L1102)
+GET     /api/reports -> reports (L1103)
+PUT     /api/reports/settings -> update_report_settings (L1104)
+GET     /api/reports/{id} -> report (L1108)
+DELETE  /api/reports/{id} -> delete_report (L1109)
+GET     /api/overview -> overview (L1111)
+GET     /api/logs -> logs (L1112)
+GET     /api/analytics -> analytics (L1113)
+GET     /api/traffic/domains -> traffic_by_domain (L1117)
+GET     /api/settings -> settings (L1121)
+PUT     /api/settings/telemetry -> update_telemetry (L1122)
+PUT     /api/settings/xdp -> update_presets (L1125)
+POST    /api/edge/check -> check_edge (L1127)
+PUT     /api/settings/ja4 -> update_ja4 (L1131)
+GET     /api/settings/node -> node_settings (L1136)
+POST    /api/settings/cluster/rotate-key -> rotate_api_key (L1140)
+GET     /api/activity -> activity_page (L1143)
+GET     /api/backup/config -> export_config (L1144)
+GET     /api/backup/archive -> export_archive (L1151)
+GET     /api/backup/points -> restore_points (L1159)
+POST    /api/backup/points -> create_restore_point (L1160)
+PUT     /api/backup/schedule -> save_backup_schedule (L1165)
+GET     /api/backup/points/{name} -> read_restore_point (L1169)
+DELETE  /api/backup/points/{name} -> delete_restore_point (L1174)
+POST    /api/backup/points/{name}/{action} -> read_restore_point (L1177)
+POST    /api/backup/{action} -> preview_import (L1187)
+PUT     /api/settings/scan -> update_scan_protection (L1200)
+PUT     /api/settings/pages -> update_pages (L1206)
+PUT     /api/settings/threats -> update_threat_settings (L1210)
+GET     /api/templates/{name} -> read_template (L1214)
+PUT     /api/templates/{name} -> write_template (L1215)
+GET     /api/notifications -> notifications (L1217)
+PUT     /api/notifications -> update_notifications (L1218)
+POST    /api/notifications/test -> is_empty (L1222)
+POST    /api/domains/{name}/api/openapi -> import_openapi (L1250)
+POST    /api/domains/{name}/api/keys -> create_api_key (L1256)
+GET     /api/simulation -> simulation_view (L1260)
+POST    /api/simulation -> start_simulation (L1261)
+POST    /api/simulation/abort -> abort_simulation (L1265)
+GET     /api/signatures -> global (L1269)
+POST    /api/signatures/{domain}/{id}/enforce -> signature_change (L1276)
+DELETE  /api/signatures/{domain}/{id} -> signature_change (L1282)
+GET     /api/cluster/sync -> sync_view (L1288)
+POST    /api/cluster/sync/promote -> promote (L1289)
+POST    /api/cluster/sync/demote -> promote (L1290)
+POST    /api/cluster/sync/held -> accept_held (L1291)
+DELETE  /api/cluster/sync/held -> discard_held (L1295)
+GET     /api/cluster/preview -> sync_preview (L1296)
+GET     /api/xdp/captures -> capture_view (L1300)
+POST    /api/xdp/captures -> start_capture (L1301)
+GET     /api/xdp/captures/{name} -> capture_file (L1305)
+DELETE  /api/xdp/captures/{name} -> delete_capture (L1309)
+GET     /api/xdp/firewall -> firewall_view (L1310)
+PUT     /api/xdp/firewall -> update_firewall (L1311)
+POST    /api/xdp/firewall/confirm -> confirm_firewall (L1315)
+PUT     /api/xdp/protocols -> update_protocols (L1316)
+POST    /api/logout -> logout (L1334)
+POST    /api/password -> change_password (L1335)
+GET     /api/account -> account (L1336)
+PUT     /api/account/username -> change_username (L1337)
+GET     /api/account/tokens -> api_tokens (L1341)
+POST    /api/account/tokens -> create_api_token (L1342)
+PUT     /api/account/tokens/{id} -> change_api_token (L1346)
+DELETE  /api/account/tokens/{id} -> revoke_api_token (L1350)
+PUT     /api/account/appearance -> save_appearance (L1351)
+POST    /api/account/totp/setup -> begin_totp (L1355)
+POST    /api/account/totp/enable -> enable_totp (L1359)
+POST    /api/account/totp/disable -> disable_totp (L1363)
+POST    /api/account/totp/recovery-codes -> regenerate_recovery_codes (L1367)
+POST    /api/account/passkeys/options -> passkey_creation_options (L1371)
+POST    /api/account/passkeys -> register_passkey (L1385)
+POST    /api/account/passkeys/{id}/remove -> remove_passkey (L1394)
+GET     /api/account/sessions -> account_sessions (L1401)
+DELETE  /api/account/sessions/{id} -> end_session (L1405)
+POST    /api/account/sessions/end-all -> end_all_sessions (L1406)
 
 ### Cluster worker API, `/cluster/v1/` (ditchddos-l7/src/cluster/worker.rs, client in cluster/client.rs)
 
-GET     /cluster/v1/state -> state (L437)
-PUT     /cluster/v1/config -> put_config (L438)
-POST    /cluster/v1/reload -> reload (L439)
-PUT     /cluster/v1/files/{kind}/{name} -> put_file (L440)
-DELETE  /cluster/v1/files/{kind}/{name} -> delete_file (L441)
-GET     /cluster/v1/xdp/bans -> bans (L442)
-GET     /cluster/v1/xdp/status -> xdp_status (L443)
-GET     /cluster/v1/xdp/drops -> xdp_drops (L444)
-GET     /cluster/v1/upstreams ->  (L445)
-PUT     /cluster/v1/api-key -> put_api_key (L448)
-PUT     /cluster/v1/xdp/limits -> put_node_limits (L449)
-GET     /cluster/v1/cache/{domain} -> percent_decode_str (L450)
-DELETE|POST /cluster/v1/cache/{domain} -> purge_cache (L472)
-DELETE  /cluster/v1/xdp/bans/{ip} -> unban (L475)
-DELETE  /cluster/v1/xdp/presets/{preset} -> flush_preset (L476)
-GET     /cluster/v1/certificates -> certificates (L477)
-GET     /cluster/v1/report -> report (L478)
-GET     /cluster/v1/feeds -> feeds (L479)
-POST    /cluster/v1/feeds/{name}/update -> update_feed (L480)
-POST    /cluster/v1/feeds/{name}/apply-held -> apply_held_feed (L481)
-GET     /cluster/v1/feeds/{name}/history -> feed_history (L484)
-GET     /cluster/v1/countries -> feeds (L485)
-POST    /cluster/v1/countries/update -> update_countries (L488)
-POST    /cluster/v1/countries/{iso}/apply-held -> apply_held_country (L491)
-GET     /cluster/v1/asns -> feeds (L494)
-POST    /cluster/v1/asns/update -> update_asns (L495)
-POST    /cluster/v1/asns/{name}/apply-held -> apply_held_asn (L496)
-POST    /cluster/v1/certificates/{domain}/renew -> renew_certificate (L497)
+GET     /cluster/v1/state -> state (L444)
+PUT     /cluster/v1/config -> put_config (L445)
+POST    /cluster/v1/reload -> reload (L449)
+PUT     /cluster/v1/files/{kind}/{name} -> put_file (L450)
+DELETE  /cluster/v1/files/{kind}/{name} -> delete_file (L451)
+GET     /cluster/v1/xdp/bans -> bans (L452)
+GET     /cluster/v1/xdp/status -> xdp_status (L453)
+GET     /cluster/v1/xdp/drops -> xdp_drops (L454)
+GET     /cluster/v1/upstreams ->  (L455)
+PUT     /cluster/v1/api-key -> put_api_key (L458)
+PUT     /cluster/v1/xdp/limits -> put_node_limits (L459)
+GET     /cluster/v1/cache/{domain} -> percent_decode_str (L460)
+DELETE|POST /cluster/v1/cache/{domain} -> purge_cache (L482)
+DELETE  /cluster/v1/xdp/bans/{ip} -> unban (L485)
+DELETE  /cluster/v1/xdp/presets/{preset} -> flush_preset (L486)
+GET     /cluster/v1/certificates -> certificates (L487)
+GET     /cluster/v1/report -> report (L488)
+GET     /cluster/v1/feeds -> feeds (L489)
+POST    /cluster/v1/feeds/{name}/update -> update_feed (L490)
+POST    /cluster/v1/feeds/{name}/apply-held -> apply_held_feed (L491)
+GET     /cluster/v1/feeds/{name}/history -> feed_history (L494)
+GET     /cluster/v1/countries -> feeds (L495)
+POST    /cluster/v1/countries/update -> update_countries (L498)
+POST    /cluster/v1/countries/{iso}/apply-held -> apply_held_country (L501)
+GET     /cluster/v1/asns -> feeds (L504)
+POST    /cluster/v1/asns/update -> update_asns (L505)
+POST    /cluster/v1/asns/{name}/apply-held -> apply_held_asn (L506)
+POST    /cluster/v1/certificates/{domain}/renew -> renew_certificate (L507)
+GET     /cluster/v1/simulation -> status (L510)
+POST    /cluster/v1/simulation -> start_simulation (L513)
+POST    /cluster/v1/simulation/abort -> abort (L514)
 
 ### First-run setup, `/api/setup/` (ditchddos-l7/src/setup/web.rs)
 
@@ -201,6 +226,15 @@ Root is `DitchConfig`. Fields are `name: Type`; `[rename_all=...]` etc. are serd
 - struct AgentsConfig (L7): {sources: Vec<AgentSourceConfig>}
 - struct AgentSourceConfig (L15): {name: String, preset: Option<String>, category: Option<String>, url: Option<String>, format: Option<AgentFormat>, syntax: Option<AgentSyntax>, column: Option<String>, keep: Option<KeepWhere>, schedule: Option<FeedSchedule>, allow_insecure: bool, max_bytes: Option<u64>, min_entries: Option<u64>, max_shrink_ratio: Option<Ratio>}
 
+### ditchddos-l7/src/config/api.rs
+- enum ApiMode [rename_all=snake_case] (L9): Off | Log | Enforce
+- struct BodySchema (L20): {kind: Option<String>, required: Vec<String>, properties: std::collections::BTreeMap<String, BodySchema>, additional_properties: Option<bool>, items: Option<Box<BodySchema>>, enumeration: Vec<serde_json::Value>, min_length: Option<u64>, max_length: Option<u64>, minimum: Option<serde_json::Number>, maximum: Option<serde_json::Number>, max_items: Option<u64>}
+- struct ApiEndpoint (L48): {path: String, methods: Vec<String>, required_query: Vec<String>, body: Option<BodySchema>}
+- struct ApiKeyEntry (L63): {name: String, sha256: String}
+- enum ApiAuth [rename_all=snake_case] [tag=type] (L78): ApiKey | Jwt
+- struct SubjectLimit (L137): {requests: u64, window_secs: u64, max_subjects: usize}
+- struct ApiConfig (L152): {mode: ApiMode, paths: Vec<String>, endpoints: Vec<ApiEndpoint>, auth: Option<ApiAuth>, limit: Option<SubjectLimit>, max_body_bytes: u64}
+
 ### ditchddos-l7/src/config/cache.rs
 - struct CacheConfig (L17): {rules: Option<Vec<CacheRule>>, serve_stale: ServeStale, collapse_misses: bool, max_object_bytes: u64, collapse_max_bytes: u64, collapse_wait_ms: u64, under_attack: Option<UnderAttackCaching>}
 - struct ServeStale (L52): {while_revalidate_secs: u64, if_error_secs: u64}
@@ -216,6 +250,12 @@ Root is `DitchConfig`. Fields are `name: Type`; `[rename_all=...]` etc. are serd
 - struct NodeCacheConfig (L293): {disk: Option<DiskCacheConfig>}
 - struct DiskCacheConfig (L301): {path: std::path::PathBuf, max_bytes: u64, ram_max_object_bytes: u64}
 
+### ditchddos-l7/src/config/crs.rs
+- enum CrsMode [rename_all=snake_case] (L6): Off | Log | Enforce
+- struct CrsExclusion (L17): {rules: String, path: Option<String>}
+- struct CrsConfig (L54): {mode: CrsMode, paranoia: u8, inbound_threshold: u32, exclusions: Vec<CrsExclusion>, body_bytes: usize}
+- struct CrsFeedConfig (L87): {url: Option<String>, refresh_hours: u64, allow_insecure: bool}
+
 ### ditchddos-l7/src/config/edge.rs
 - enum CorsMode [rename_all=snake_case] (L5): Off | Edge
 - enum RejectedOrigin [rename_all=snake_case] (L15): OmitHeaders | Forbid
@@ -226,6 +266,15 @@ Root is `DitchConfig`. Fields are `name: Type`; `[rename_all=...]` etc. are serd
 - struct HeaderRule (L109): {op: HeaderOp, name: String, value: Option<String>, when: Option<HeaderCondition>}
 - struct HeaderCondition (L120): {match_type: Option<PathMatchType>, pattern: Option<String>, methods: Vec<String>, status: Option<StatusRange>}
 - struct HeadersConfig (L134): {security_preset: SecurityPreset, apply_to_errors: bool, request: Vec<HeaderRule>, response: Vec<HeaderRule>}
+
+### ditchddos-l7/src/config/export.rs
+- enum ExportEventKind [rename_all=snake_case] (L12): Request | Ban | Unban | Incident | UnderAttack | Activity
+- enum ExportSeverity [rename_all=snake_case] (L36): Debug | Info | Notice | Warning | Error
+- enum RequestExport [rename_all=snake_case] (L50): None | Stopped | All
+- enum SyslogTransport [rename_all=snake_case] (L59): Udp | Tcp | Tls
+- enum ExportTarget [rename_all=snake_case] [tag=type] (L68): Syslog | File | Stdout | Loki | Otlp
+- struct ExportSinkConfig (L181): {name: String, target: ExportTarget, events: Vec<ExportEventKind>, requests: RequestExport, sample_one_in: u32, domains: Vec<String>, min_severity: ExportSeverity, queue: usize}
+- struct EventExportConfig (L205): {sinks: Vec<ExportSinkConfig>}
 
 ### ditchddos-l7/src/config/expr.rs
 - enum WafMode [rename_all=snake_case] (L10): Basic | Advanced
@@ -249,83 +298,107 @@ Root is `DitchConfig`. Fields are `name: Type`; `[rename_all=...]` etc. are serd
 - struct FeedSourceConfig (L191): {name: String, preset: Option<String>, category: Option<FeedCategory>, url: Option<String>, format: Option<FeedFormat>, schedule: Option<FeedSchedule>, allow_insecure: bool, max_bytes: Option<u64>, min_prefix_v4: Option<u8>, min_prefix_v6: Option<u8>, min_entries: Option<u64>, max_shrink_ratio: Option<Ratio>, layers: Option<Vec<FeedLayer>>, csv: Option<CsvOptions>}
 - enum CronZone [rename_all=snake_case] (L253): Utc | Local
 
+### ditchddos-l7/src/config/firewall.rs
+- enum FirewallMode [rename_all=snake_case] (L16): NoBlock | AllowSelected | DenySelected
+- enum FirewallProto [rename_all=snake_case] (L28): Tcp | Udp | TcpUdp
+- enum IcmpPolicy [rename_all=snake_case] (L49): Allow | Limit | Deny
+- struct FirewallRule (L157): {proto: FirewallProto, ports: PortRange, sources: Vec<String>, comment: String}
+- struct FirewallConfig (L171): {mode: FirewallMode, ssh_port: Option<u16>, rules: Vec<FirewallRule>, admin_networks: Vec<String>, icmp: IcmpPolicy, confirm_secs: u64, flow_ttl_secs: u64}
+- enum DnsRole [rename_all=snake_case] (L402): Authoritative | Resolver
+- struct WireguardService (L411): {port: u16, peers: Vec<String>}
+- struct DnsService (L420): {port: u16, role: DnsRole, clients: Vec<String>}
+- struct FtpService (L435): {control_port: u16, passive_ports: Option<PortRange>}
+- struct ConnectionMeter (L449): {new_per_min: u64, burst: u64, ban_after: u64, ban_window_secs: u64, ban_secs: u64}
+- struct SshService (L488): {port: u16, new_per_min: u64, burst: u64, ban_after: u64, ban_window_secs: u64, ban_secs: u64}
+- struct ProtocolsConfig (L528): {wireguard: Vec<WireguardService>, wireguard_handshake_pps: u64, wireguard_handshake_burst: u64, dns: Vec<DnsService>, dns_query_pps: u64, dns_query_burst: u64, dns_drop_any: bool, ftp: Vec<FtpService>, ftp_meter: ConnectionMeter, ssh: Option<SshService>}
+
 ### ditchddos-l7/src/config/model.rs
-- struct DitchConfig (L51): {setup_completed: bool, role: Option<RoleConfig>, database_config_url: Option<String>, config_poll_secs: u64, node_id: String, server_secret_key: String, listeners: ListenerConfig, ipv6: Ipv6Config, reports: ReportsConfig, global_cache_max_bytes: u64, cache: super::NodeCacheConfig, telemetry: TelemetryConfig, cluster: ClusterConfig, panel: PanelConfig, metrics: MetricsConfig, logging: LoggingConfig, xdp: XdpConfig, acme: AcmeConfig, notifications: super::NotificationsConfig, feeds: super::FeedsConfig, agents: super::AgentsConfig, under_attack: super::UnderAttackConfig, threats: super::ThreatsConfig, scan_protection: ScanProtectionConfig, page_language: String, ja4_tool_fingerprints: Vec<String>, allow_private_outbound: bool, domains: Vec<DomainConfig>}
-- enum RoleMode [rename_all=kebab-case] (L220): All | WafOnly | PanelOnly
-- struct RoleConfig (L228): {mode: RoleMode, xdp: bool}
-- struct ListenerConfig (L241): {http_bind: String, https_bind: String, panel_bind: String, acme_contact_email: Option<String>, acme_staging: bool, max_connections: Option<usize>, max_connections_per_ip: usize, connection_flood_ban: ConnectionFloodBan, http1: Http1Limits, http2: Http2Limits, quic: QuicLimits, trusted_proxies: Vec<String>, client_ip_header: ClientIpHeader, proxy_protocol: ProxyProtocolConfig}
-- struct Ipv6Config (L285): {client_prefix: u8, network_prefix: u8, network_factor: u64, prefer: bool}
-- struct ReportsConfig (L332): {retention_days: u32, ipinfo_token: Option<String>}
-- enum ClientIpHeader [rename_all=kebab-case] (L383): XForwardedFor | Forwarded | None
-- enum ProxyProtocolMode [rename_all=lowercase] (L392): Off | V1 | V2 | Any
-- struct ProxyProtocolConfig (L404): {http: ProxyProtocolMode, https: ProxyProtocolMode}
-- struct ConnectionFloodBan (L437): {factor: u32, ban_secs: u64}
-- struct Http1Limits (L456): {header_read_timeout_secs: u64, keep_alive_timeout_secs: u64, max_requests_per_connection: u64}
-- struct Http2Limits (L477): {max_concurrent_streams: u32, max_pending_accept_reset_streams: usize, max_local_error_reset_streams: usize, max_header_list_size: u32, idle_timeout_secs: u64, max_settings_per_sec: u32, max_pings_per_sec: u32, max_resets_per_sec: u32}
-- struct QuicLimits (L509): {max_concurrent_bidi_streams: u32, max_concurrent_uni_streams: u32, idle_timeout_secs: u64, retry_above_handshakes: usize}
-- struct DomainConfig (L532): {domain: String, mode: DomainMode, protocols: ProtocolConfig, tls: TlsCertConfig, limits: DomainLimits, optimization: OptimizationConfig, uptime_monitor: UptimeMonitorConfig, waf: DomainWafConfig, error_pages: ErrorPageConfig, challenge: ChallengeConfig, cors: CorsConfig, headers: HeadersConfig}
-- enum DomainMode [rename_all=snake_case] [tag=type] (L576): Proxy | Static
-- enum Balancing [rename_all=snake_case] (L593): RoundRobin | LeastConnections | IpHash
-- struct BackendConfig (L604): {url: String, weight: u32, backup: bool}
-- struct ProxyConfig (L618): {backend_url: String, backends: Vec<BackendConfig>, balancing: Balancing, max_fails: u32, fail_cooldown_secs: u64, health_path: Option<String>, health_interval_secs: u64, verify_tls: bool, ca_path: Option<PathBuf>, sni: Option<String>, http2: bool, keepalive_connections: usize, pass_client_headers: Vec<String>, max_requests_per_backend: u32, max_requests_per_client: u32}
-- struct ProtocolConfig (L690): {http1: bool, http2: bool, http3: bool, tls12: bool, tls13: bool}
-- enum TlsCertConfig [rename_all=snake_case] [tag=mode] (L712): Acme | Custom
-- struct AcmeConfig (L781): {auto_renew: bool, renew_before_days: u32}
-- struct DomainLimits (L824): {max_request_body_size: u64, connect_timeout_ms: u64, read_timeout_ms: u64, write_timeout_ms: u64, max_response_secs: u64, body_min_rate_bytes: u64, body_grace_secs: u64, send_min_rate_bytes: u64, max_ws_connections_per_ip: u32, max_ws_frames_per_sec: u32, max_ws_frame_size: usize, max_concurrent_streams: Option<u32>}
-- struct OptimizationConfig (L897): {cache_enabled: bool, cache_ttl_secs: u64, override_cache_control: bool, cached_extensions: Vec<String>, gzip_enabled: bool, gzip_min_bytes: usize, brotli_enabled: bool, zstd_enabled: bool, cache: super::CacheConfig}
-- enum MonitorVerifyMode [rename_all=snake_case] (L938): IpOnly | UaOnly | IpAndUa
-- struct UptimeMonitorConfig (L947): {enabled: bool, verify_mode: MonitorVerifyMode, healthcheck_path: String, cache_ttl_secs: u64}
-- enum WafAction [rename_all=kebab-case] (L968): Pass | Drop | FullDrop | Challenge
-- struct RuleAction (L994): {action: WafAction, ban_secs: Option<u64>, challenge: Option<ChallengeType>}
-- struct DomainWafConfig (L1077): {mode: super::WafMode, expression_rules: Vec<super::ExpressionRule>, ip_whitelist: Vec<String>, ip_blacklist: Vec<String>, malicious_ipset_action: RuleAction, malicious_rules: HashMap<String, RuleAction>, full_drop_ban_secs: u64, geoip_rules: HashMap<String, RuleAction>, geoip_default_action: RuleAction, asn_rules: HashMap<String, RuleAction>, anti_bot: AntiBotConfig, path_filter: PathFilterConfig, rate_limit: RateLimitConfig, scan_protection: ScanProtectionOverride, under_attack: super::UnderAttackOverride, active_under_attack: Option<ActiveUnderAttack>, paused: bool}
-- struct AntiBotConfig (L1182): {crawlers_action: RuleAction, scanners_action: RuleAction, seo_action: RuleAction, ai_scrapers_action: RuleAction, cli_tools_action: RuleAction, ja4_mismatch_action: RuleAction, ja4_tool_fingerprints: Vec<String>, custom_user_agents: Vec<CustomUserAgentRule>, unverified_crawler_action: RuleAction, agent_rules: std::collections::BTreeMap<String, RuleAction>}
-- struct CustomUserAgentRule (L1227): {id: String, pattern: String, match_type: UserAgentMatch, action: RuleAction}
-- enum UserAgentMatch [rename_all=snake_case] (L1236): Contains | Exact | Regex
-- enum PathMatchType [rename_all=snake_case] (L1264): Exact | Prefix | Regex
-- struct CustomPathRule (L1272): {id: String, match_type: PathMatchType, pattern: String, allowed_sources: Vec<String>, action: RuleAction}
-- struct PathFilterConfig (L1282): {builtin_security_filters: bool, builtin_action: RuleAction, custom_rules: Vec<CustomPathRule>, lfi: LfiConfig, sqli: InjectionConfig, xss: InjectionConfig}
-- struct InjectionConfig (L1295): {enabled: bool, action: RuleAction, inspect_path: bool, inspect_query: bool, inspect_cookies: bool, inspect_form_body_bytes: u64}
-- struct LfiConfig (L1336): {enabled: bool, action: RuleAction, inspect_query: bool, inspect_form_body_bytes: u64, inspect_cookies: bool, extra_targets: Vec<String>}
-- struct ScanProtectionConfig (L1363): {enabled: bool, threshold: u64, window_secs: u64, ban_secs: u64}
-- struct ScanProtectionOverride (L1384): {enabled: Option<bool>, threshold: Option<u64>, window_secs: Option<u64>, ban_secs: Option<u64>}
-- struct RateLimitConfig (L1425): {enabled: bool, window_secs: u64, soft_limit_requests: u64, soft_limit_action: RuleAction, hard_limit_requests: u64, hard_limit_ban_secs: u64, path_rules: Vec<PathRateLimitRule>}
-- struct PathRateLimitRule (L1437): {id: String, match_type: PathMatchType, pattern: String, window_secs: u64, soft_limit_requests: u64, soft_limit_action: RuleAction, hard_limit_requests: u64, hard_limit_ban_secs: u64}
-- enum ErrorPageConfig [rename_all=snake_case] [tag=mode] (L1463): EmptyBody | DefaultTemplate | CustomHtml
-- enum ChallengeType [rename_all=snake_case] (L1503): JsPow | TotalBasic | Math | Color | Balloons | Turnstile
+- struct DitchConfig (L51): {setup_completed: bool, role: Option<RoleConfig>, database_config_url: Option<String>, config_poll_secs: u64, node_id: String, server_secret_key: String, listeners: ListenerConfig, ipv6: Ipv6Config, reports: ReportsConfig, global_cache_max_bytes: u64, cache: super::NodeCacheConfig, telemetry: TelemetryConfig, cluster: ClusterConfig, panel: PanelConfig, metrics: MetricsConfig, logging: LoggingConfig, xdp: XdpConfig, acme: AcmeConfig, notifications: super::NotificationsConfig, event_export: super::EventExportConfig, crs_feed: super::CrsFeedConfig, feeds: super::FeedsConfig, agents: super::AgentsConfig, under_attack: super::UnderAttackConfig, threats: super::ThreatsConfig, scan_protection: ScanProtectionConfig, page_language: String, ja4_tool_fingerprints: Vec<String>, allow_private_outbound: bool, domains: Vec<DomainConfig>}
+- enum RoleMode [rename_all=kebab-case] (L232): All | WafOnly | PanelOnly
+- struct RoleConfig (L240): {mode: RoleMode, xdp: bool}
+- struct ListenerConfig (L253): {http_bind: String, https_bind: String, panel_bind: String, acme_contact_email: Option<String>, acme_staging: bool, max_connections: Option<usize>, max_connections_per_ip: usize, connection_flood_ban: ConnectionFloodBan, http1: Http1Limits, http2: Http2Limits, quic: QuicLimits, trusted_proxies: Vec<String>, client_ip_header: ClientIpHeader, proxy_protocol: ProxyProtocolConfig}
+- struct Ipv6Config (L297): {client_prefix: u8, network_prefix: u8, network_factor: u64, prefer: bool}
+- struct ReportsConfig (L344): {retention_days: u32, ipinfo_token: Option<String>}
+- enum ClientIpHeader [rename_all=kebab-case] (L395): XForwardedFor | Forwarded | None
+- enum ProxyProtocolMode [rename_all=lowercase] (L404): Off | V1 | V2 | Any
+- struct ProxyProtocolConfig (L416): {http: ProxyProtocolMode, https: ProxyProtocolMode}
+- struct ConnectionFloodBan (L449): {factor: u32, ban_secs: u64}
+- struct Http1Limits (L468): {header_read_timeout_secs: u64, keep_alive_timeout_secs: u64, max_requests_per_connection: u64}
+- struct Http2Limits (L489): {max_concurrent_streams: u32, max_pending_accept_reset_streams: usize, max_local_error_reset_streams: usize, max_header_list_size: u32, idle_timeout_secs: u64, max_settings_per_sec: u32, max_pings_per_sec: u32, max_resets_per_sec: u32}
+- struct QuicLimits (L521): {max_concurrent_bidi_streams: u32, max_concurrent_uni_streams: u32, idle_timeout_secs: u64, retry_above_handshakes: usize}
+- struct DomainConfig (L544): {domain: String, mode: DomainMode, protocols: ProtocolConfig, tls: TlsCertConfig, limits: DomainLimits, optimization: OptimizationConfig, uptime_monitor: UptimeMonitorConfig, waf: DomainWafConfig, error_pages: ErrorPageConfig, challenge: ChallengeConfig, cors: CorsConfig, headers: HeadersConfig}
+- enum DomainMode [rename_all=snake_case] [tag=type] (L597): Proxy | Static
+- enum Balancing [rename_all=snake_case] (L614): RoundRobin | LeastConnections | IpHash
+- struct BackendConfig (L625): {url: String, weight: u32, backup: bool}
+- struct ProxyConfig (L639): {backend_url: String, backends: Vec<BackendConfig>, balancing: Balancing, max_fails: u32, fail_cooldown_secs: u64, health_path: Option<String>, health_interval_secs: u64, verify_tls: bool, ca_path: Option<PathBuf>, sni: Option<String>, http2: bool, keepalive_connections: usize, pass_client_headers: Vec<String>, max_requests_per_backend: u32, max_requests_per_client: u32}
+- struct ProtocolConfig (L711): {http1: bool, http2: bool, http3: bool, tls12: bool, tls13: bool}
+- enum TlsCertConfig [rename_all=snake_case] [tag=mode] (L733): Acme | Custom
+- struct AcmeConfig (L802): {auto_renew: bool, renew_before_days: u32}
+- struct DomainLimits (L845): {max_request_body_size: u64, connect_timeout_ms: u64, read_timeout_ms: u64, write_timeout_ms: u64, max_response_secs: u64, body_min_rate_bytes: u64, body_grace_secs: u64, send_min_rate_bytes: u64, max_ws_connections_per_ip: u32, max_ws_frames_per_sec: u32, max_ws_frame_size: usize, max_concurrent_streams: Option<u32>}
+- struct OptimizationConfig (L918): {cache_enabled: bool, cache_ttl_secs: u64, override_cache_control: bool, cached_extensions: Vec<String>, gzip_enabled: bool, gzip_min_bytes: usize, brotli_enabled: bool, zstd_enabled: bool, cache: super::CacheConfig}
+- enum MonitorVerifyMode [rename_all=snake_case] (L959): IpOnly | UaOnly | IpAndUa
+- struct UptimeMonitorConfig (L968): {enabled: bool, verify_mode: MonitorVerifyMode, healthcheck_path: String, cache_ttl_secs: u64}
+- enum WafAction [rename_all=kebab-case] (L989): Pass | Drop | FullDrop | Challenge
+- struct RuleAction (L1015): {action: WafAction, ban_secs: Option<u64>, challenge: Option<ChallengeType>}
+- struct DomainWafConfig (L1098): {mode: super::WafMode, expression_rules: Vec<super::ExpressionRule>, ip_whitelist: Vec<String>, ip_blacklist: Vec<String>, malicious_ipset_action: RuleAction, malicious_rules: HashMap<String, RuleAction>, full_drop_ban_secs: u64, geoip_rules: HashMap<String, RuleAction>, geoip_default_action: RuleAction, asn_rules: HashMap<String, RuleAction>, anti_bot: AntiBotConfig, path_filter: PathFilterConfig, rate_limit: RateLimitConfig, scan_protection: ScanProtectionOverride, under_attack: super::UnderAttackOverride, active_under_attack: Option<ActiveUnderAttack>, paused: bool, auto_signatures: AutoSignatureConfig, api: super::ApiConfig, crs: super::CrsConfig}
+- enum SignatureMode [rename_all=snake_case] (L1143): Off | Suggest | Enforce
+- enum SignatureAction [rename_all=snake_case] (L1153): Challenge | Drop
+- struct AutoSignatureConfig (L1161): {mode: SignatureMode, action: SignatureAction}
+- struct AntiBotConfig (L1247): {crawlers_action: RuleAction, scanners_action: RuleAction, seo_action: RuleAction, ai_scrapers_action: RuleAction, cli_tools_action: RuleAction, ja4_mismatch_action: RuleAction, ja4_tool_fingerprints: Vec<String>, custom_user_agents: Vec<CustomUserAgentRule>, unverified_crawler_action: RuleAction, agent_rules: std::collections::BTreeMap<String, RuleAction>}
+- struct CustomUserAgentRule (L1292): {id: String, pattern: String, match_type: UserAgentMatch, action: RuleAction}
+- enum UserAgentMatch [rename_all=snake_case] (L1301): Contains | Exact | Regex
+- enum PathMatchType [rename_all=snake_case] (L1329): Exact | Prefix | Regex
+- struct CustomPathRule (L1337): {id: String, match_type: PathMatchType, pattern: String, allowed_sources: Vec<String>, action: RuleAction}
+- struct PathFilterConfig (L1347): {builtin_security_filters: bool, builtin_action: RuleAction, custom_rules: Vec<CustomPathRule>, lfi: LfiConfig, sqli: InjectionConfig, xss: InjectionConfig}
+- struct InjectionConfig (L1360): {enabled: bool, action: RuleAction, inspect_path: bool, inspect_query: bool, inspect_cookies: bool, inspect_form_body_bytes: u64}
+- struct LfiConfig (L1401): {enabled: bool, action: RuleAction, inspect_query: bool, inspect_form_body_bytes: u64, inspect_cookies: bool, extra_targets: Vec<String>}
+- struct ScanProtectionConfig (L1428): {enabled: bool, threshold: u64, window_secs: u64, ban_secs: u64}
+- struct ScanProtectionOverride (L1449): {enabled: Option<bool>, threshold: Option<u64>, window_secs: Option<u64>, ban_secs: Option<u64>}
+- struct RateLimitConfig (L1490): {enabled: bool, window_secs: u64, soft_limit_requests: u64, soft_limit_action: RuleAction, hard_limit_requests: u64, hard_limit_ban_secs: u64, path_rules: Vec<PathRateLimitRule>}
+- struct PathRateLimitRule (L1502): {id: String, match_type: PathMatchType, pattern: String, window_secs: u64, soft_limit_requests: u64, soft_limit_action: RuleAction, hard_limit_requests: u64, hard_limit_ban_secs: u64}
+- enum ErrorPageConfig [rename_all=snake_case] [tag=mode] (L1528): EmptyBody | DefaultTemplate | CustomHtml
+- enum ChallengeType [rename_all=snake_case] (L1568): JsPow | TotalBasic | Math | Color | Balloons | Turnstile | Managed
 - struct ChallengeTiers: (tuple)
-- struct ChallengeConfig (L1615): {active_type: ChallengeType, pow_first_tier: bool, tiers: ChallengeTiers, clearance_strict_transport: bool, clearance_cookie_ttl_secs: u64, pow_difficulty_zeros: u8, min_solve_time_ms: u64, turnstile_site_key: Option<String>, turnstile_secret_key: Option<String>, page_language: Option<String>}
-- enum TelemetryMode [rename_all=snake_case] (L1670): Off | Overall | Full
-- struct TelemetryConfig (L1679): {mode: TelemetryMode, postgres_url: Option<String>, overall_retention_hours: u32, full_retention_hours: u32, channel_capacity: usize}
-- struct PanelConfig (L1709): {admin_username: String, password_hash: Option<String>, totp_secret: Option<String>, totp_recovery_codes: Vec<String>, session_ttl_secs: u64, host: Option<String>, tls: Option<PanelTlsConfig>, appearance: super::PanelAppearance, api_tokens: Vec<super::ApiTokenConfig>, backups: super::BackupScheduleConfig, passkeys: Vec<super::PasskeyConfig>, allowed_networks: Vec<String>}
-- struct CertPairConfig (L1776): {cert_path: PathBuf, key_path: PathBuf}
-- struct MetricsConfig (L1861): {enabled: bool, bind: String, bearer_token: Option<String>, tls: Option<CertPairConfig>}
-- enum LogFormat [rename_all=lowercase] (L1881): Text | Json
-- struct LoggingConfig (L1890): {format: LogFormat}
-- struct ClusterConfig (L1898): {api_key: Option<String>, worker_nodes: Vec<String>, api_bind: String, sync_interval_secs: u64, tls: Option<ClusterTlsConfig>, allowed_networks: Vec<String>}
-- struct ClusterTlsConfig (L1929): {cert_path: Option<PathBuf>, key_path: Option<PathBuf>, ca_path: Option<PathBuf>}
-- struct XdpConfig (L1938): {bpf_pin_dir: PathBuf, preset_ditchddos: bool, preset_ratelimit: bool, preset_geoblock: bool, preset_malicious: bool, preset_anti_amp: bool, preset_tls_anomaly: bool, preset_quic_anomaly: bool, preset_synflood: bool, preset_icmp: bool, preset_fragment: bool, preset_l4_anomaly: bool, preset_byte_rate: bool, xdp_geoblock_sets: Vec<String>, xdp_geoblock_pass_sets: Vec<String>, xdp_malicious_sets: Vec<String>, xdp_malicious_pass_sets: Vec<String>, preset_asn: bool, xdp_asn_sets: Vec<String>, xdp_asn_pass_sets: Vec<String>, trusted_networks: Vec<String>, persist_bans_longer_than_secs: u64, limits: Option<super::XdpLimitsConfig>, node_limits: Option<super::XdpLimitsOverride>, synproxy: super::SynProxyConfig, quic: super::XdpQuicConfig, under_attack: super::XdpUnderAttackConfig}
+- struct ChallengeConfig (L1698): {active_type: ChallengeType, pow_first_tier: bool, tiers: ChallengeTiers, clearance_strict_transport: bool, clearance_cookie_ttl_secs: u64, pow_difficulty_zeros: u8, min_solve_time_ms: u64, turnstile_site_key: Option<String>, turnstile_secret_key: Option<String>, page_language: Option<String>, managed_fallback: ChallengeType}
+- enum TelemetryMode [rename_all=snake_case] (L1756): Off | Overall | Full
+- struct TelemetryConfig (L1765): {mode: TelemetryMode, postgres_url: Option<String>, overall_retention_hours: u32, full_retention_hours: u32, channel_capacity: usize}
+- struct PanelConfig (L1795): {admin_username: String, password_hash: Option<String>, totp_secret: Option<String>, totp_recovery_codes: Vec<String>, session_ttl_secs: u64, host: Option<String>, tls: Option<PanelTlsConfig>, appearance: super::PanelAppearance, api_tokens: Vec<super::ApiTokenConfig>, backups: super::BackupScheduleConfig, passkeys: Vec<super::PasskeyConfig>, allowed_networks: Vec<String>}
+- struct CertPairConfig (L1862): {cert_path: PathBuf, key_path: PathBuf}
+- struct MetricsConfig (L1947): {enabled: bool, bind: String, bearer_token: Option<String>, tls: Option<CertPairConfig>}
+- enum LogFormat [rename_all=lowercase] (L1967): Text | Json
+- struct LoggingConfig (L1976): {format: LogFormat}
+- struct ClusterConfig (L1984): {api_key: Option<String>, worker_nodes: Vec<String>, api_bind: String, sync_interval_secs: u64, tls: Option<ClusterTlsConfig>, allowed_networks: Vec<String>, peer_scopes: std::collections::BTreeMap<String, Vec<super::SyncScope>>, accept: Option<Vec<super::SyncScope>>, local_paths: Vec<String>}
+- struct ClusterTlsConfig (L2029): {cert_path: Option<PathBuf>, key_path: Option<PathBuf>, ca_path: Option<PathBuf>}
+- struct XdpConfig (L2038): {bpf_pin_dir: PathBuf, preset_ditchddos: bool, preset_ratelimit: bool, preset_geoblock: bool, preset_malicious: bool, preset_anti_amp: bool, preset_tls_anomaly: bool, preset_quic_anomaly: bool, preset_synflood: bool, preset_icmp: bool, preset_fragment: bool, preset_l4_anomaly: bool, preset_byte_rate: bool, xdp_geoblock_sets: Vec<String>, xdp_geoblock_pass_sets: Vec<String>, xdp_malicious_sets: Vec<String>, xdp_malicious_pass_sets: Vec<String>, preset_asn: bool, xdp_asn_sets: Vec<String>, xdp_asn_pass_sets: Vec<String>, trusted_networks: Vec<String>, persist_bans_longer_than_secs: u64, limits: Option<super::XdpLimitsConfig>, node_limits: Option<super::XdpLimitsOverride>, synproxy: super::SynProxyConfig, quic: super::XdpQuicConfig, under_attack: super::XdpUnderAttackConfig, firewall: Option<super::FirewallConfig>, protocols: Option<super::ProtocolsConfig>}
 
 ### ditchddos-l7/src/config/notify.rs
-- struct NotificationsConfig (L20): {discord: Vec<DiscordWebhookConfig>, ntfy: Vec<NtfyConfig>, email: Vec<EmailConfig>, attack_detection: AttackDetectionConfig, language: String}
-- enum NotificationEvent [rename_all=snake_case] (L50): AttackL7 | AttackL3 | CertRenewalFailed | CertExpiring | NodeDown | XdpNotEnforced | TelemetryDown | FeedUpdateFailed | FeedHeld | UnderAttackOn | UnderAttackOff
-- struct DiscordWebhookConfig (L213): {name: String, webhook_url: String, events: Vec<NotificationEvent>, domains: Vec<String>, mentions: Vec<Mention>, language: Option<String>}
-- enum NtfyPriority [rename_all=snake_case] (L256): Min | Low | Default | High | Urgent
-- struct NtfyConfig (L278): {name: String, server_url: String, topic: String, access_token: Option<String>, username: Option<String>, password: Option<String>, priority: NtfyPriority, tags: Vec<String>, events: Vec<NotificationEvent>, domains: Vec<String>, language: Option<String>}
-- enum SmtpTls [rename_all=snake_case] (L333): Tls | Starttls | None
-- struct EmailConfig (L349): {name: String, smtp_host: String, smtp_port: u16, tls: SmtpTls, username: Option<String>, password: Option<String>, from: String, to: Vec<String>, events: Vec<NotificationEvent>, domains: Vec<String>, language: Option<String>}
-- enum DetectionMode [rename_all=snake_case] (L524): Baseline | Fixed
-- struct AttackDetectionConfig (L579): {mode: DetectionMode, min_rps: u64, baseline_multiplier: Ratio, blocked_ratio: Ratio, xdp_min_pps: u64, start_after_secs: u32, end_after_secs: u32, update_every_secs: u32, overrides: BTreeMap<String, DetectionOverride>}
-- struct DetectionOverride (L612): {mode: Option<DetectionMode>, min_rps: Option<u64>, baseline_multiplier: Option<Ratio>, blocked_ratio: Option<Ratio>}
+- struct NotificationsConfig (L20): {discord: Vec<DiscordWebhookConfig>, ntfy: Vec<NtfyConfig>, email: Vec<EmailConfig>, slack: Vec<SlackConfig>, matrix: Vec<MatrixConfig>, generic_webhooks: Vec<GenericWebhookConfig>, attack_detection: AttackDetectionConfig, language: String}
+- enum NotificationEvent [rename_all=snake_case] (L59): AttackL7 | AttackL3 | CertRenewalFailed | CertExpiring | NodeDown | XdpNotEnforced | TelemetryDown | FeedUpdateFailed | FeedHeld | UnderAttackOn | UnderAttackOff
+- struct DiscordWebhookConfig (L222): {name: String, webhook_url: String, events: Vec<NotificationEvent>, domains: Vec<String>, mentions: Vec<Mention>, language: Option<String>}
+- enum NtfyPriority [rename_all=snake_case] (L265): Min | Low | Default | High | Urgent
+- struct NtfyConfig (L287): {name: String, server_url: String, topic: String, access_token: Option<String>, username: Option<String>, password: Option<String>, priority: NtfyPriority, tags: Vec<String>, events: Vec<NotificationEvent>, domains: Vec<String>, language: Option<String>}
+- struct SlackConfig (L343): {name: String, webhook_url: String, mentions: Vec<String>, events: Vec<NotificationEvent>, domains: Vec<String>, language: Option<String>}
+- struct MatrixConfig (L380): {name: String, homeserver_url: String, access_token: String, room_id: String, mentions: Vec<String>, events: Vec<NotificationEvent>, domains: Vec<String>, language: Option<String>}
+- enum WebhookMethod [rename_all=UPPERCASE] (L421): Post | Put
+- struct GenericWebhookConfig (L431): {name: String, url: String, method: WebhookMethod, headers: BTreeMap<String, String>, secret: Option<String>, events: Vec<NotificationEvent>, domains: Vec<String>, language: Option<String>}
+- enum SmtpTls [rename_all=snake_case] (L601): Tls | Starttls | None
+- struct EmailConfig (L617): {name: String, smtp_host: String, smtp_port: u16, tls: SmtpTls, username: Option<String>, password: Option<String>, from: String, to: Vec<String>, events: Vec<NotificationEvent>, domains: Vec<String>, language: Option<String>}
+- enum DetectionMode [rename_all=snake_case] (L792): Baseline | Fixed
+- struct AttackDetectionConfig (L847): {mode: DetectionMode, min_rps: u64, baseline_multiplier: Ratio, blocked_ratio: Ratio, xdp_min_pps: u64, start_after_secs: u32, end_after_secs: u32, update_every_secs: u32, overrides: BTreeMap<String, DetectionOverride>}
+- struct DetectionOverride (L880): {mode: Option<DetectionMode>, min_rps: Option<u64>, baseline_multiplier: Option<Ratio>, blocked_ratio: Option<Ratio>}
 
 ### ditchddos-l7/src/config/panel.rs
 - enum PanelTheme [rename_all=snake_case] (L4): Dark | Light
 - enum PanelAccent [rename_all=snake_case] (L12): Orange | Red | Blue | Green | Purple | Yellow
 - struct PanelAppearance (L24): {theme: PanelTheme, accent: PanelAccent, language: Option<String>}
-- enum ApiArea [rename_all=snake_case] (L35): Stats | Reports | Activity | Domains | Cache | Certificates | UnderAttack | Bans | Threats | Xdp | Datasets | Notifications | Settings | System | Backup
-- enum ApiAccess [rename_all=snake_case] (L96): Read | Write
-- struct ApiTokenConfig (L109): {id: String, name: String, digest: String, permissions: ApiPermissions, domains: Vec<String>, networks: Vec<String>, created: u64, expires: Option<u64>}
-- struct PasskeyConfig (L211): {id: String, name: String, rp_id: String, algorithm: i64, public_key: String, sign_count: u32, user_verified: bool, created: u64, last_used: Option<u64>}
-- struct BackupScheduleConfig (L237): {every_hours: u32, keep: u32, include_sets: bool, include_templates: bool}
+- enum ApiArea [rename_all=snake_case] (L35): Stats | Reports | Activity | Domains | Cache | Certificates | UnderAttack | Bans | Threats | Xdp | Datasets | Notifications | Settings | System | Backup | Captures | Simulation
+- enum ApiAccess [rename_all=snake_case] (L104): Read | Write
+- struct ApiTokenConfig (L117): {id: String, name: String, digest: String, permissions: ApiPermissions, domains: Vec<String>, networks: Vec<String>, created: u64, expires: Option<u64>}
+- struct PasskeyConfig (L219): {id: String, name: String, rp_id: String, algorithm: i64, public_key: String, sign_count: u32, user_verified: bool, created: u64, last_used: Option<u64>}
+- struct BackupScheduleConfig (L245): {every_hours: u32, keep: u32, include_sets: bool, include_templates: bool}
+
+### ditchddos-l7/src/config/sync.rs
+- enum SyncScope [rename_all=snake_case] (L6): Domains | DomainBackends | Waf | UnderAttack | Certificates | SetsCustom | SetsFeeds | SetsGeoAsn | Bans | Alerts | Xdp | Telemetry
 
 ### ditchddos-l7/src/config/threats.rs
 - struct ThreatsConfig (L12): {report_enabled: bool, report_threshold: u32, report_cooldown_secs: u64, abuseipdb_api_key: Option<String>, sniffcat_api_key: Option<String>}
@@ -349,22 +422,22 @@ Root is `DitchConfig`. Fields are `name: Type`; `[rename_all=...]` etc. are serd
 
 ## Cluster wire types (ditchddos-l7/src/cluster/wire.rs)
 
-- struct FileDigest (L10): {kind: FileKind, name: String, sha256: String}
-- struct NodeState (L17): {node_id: String, config_sha256: String, domains: usize, files: Vec<FileDigest>, reload_pending: bool, missing_certificates: Vec<String>, xdp_active: bool}
-- struct ConfigReply (L32): {changed: bool}
-- struct UnbanReply (L37): {removed: bool}
-- struct FlushReply (L42): {removed: u64}
-- struct XdpNodeStatus (L47): {node_id: String, status: XdpStatus, limits_managed: bool, node_limits: Option<XdpLimitsOverride>}
-- struct ApiKeyChange (L69): {api_key: String}
-- struct XdpDrops (L75): {dropped: Option<Vec<PresetCount>>}
+- struct FileDigest (L11): {kind: FileKind, name: String, sha256: String}
+- struct NodeState (L18): {node_id: String, config_sha256: String, domains: usize, files: Vec<FileDigest>, reload_pending: bool, missing_certificates: Vec<String>, xdp_active: bool, accept: Option<Vec<SyncScope>>, applied: BTreeMap<SyncScope, String>, promoted: bool, held: Vec<SyncScope>}
+- struct ConfigReply (L44): {changed: bool, held: Vec<SyncScope>}
+- struct UnbanReply (L51): {removed: bool}
+- struct FlushReply (L56): {removed: u64}
+- struct XdpNodeStatus (L61): {node_id: String, status: XdpStatus, limits_managed: bool, node_limits: Option<XdpLimitsOverride>}
+- struct ApiKeyChange (L83): {api_key: String}
+- struct XdpDrops (L89): {dropped: Option<Vec<PresetCount>>}
 
 ## On-disk layout (ditchddos-l7/src/layout.rs, `DirectoryLayout`)
 
-Default base dir /etc/ditchddos. agents_dir = base_dir/agents; ban_snapshot_file = base_dir/state/ban-snapshot.json; bans_file = base_dir/state/bans.json; base_dir = base_dir; certs_acme_dir = base_dir/certs/acme; certs_custom_dir = base_dir/certs/custom; certs_dir = base_dir/certs; cluster_peers_file = base_dir/state/cluster-peers.json; config_file = base_dir/config.json; control_socket = base_dir/state/control.sock; detector_baselines_file = base_dir/state/detector-baselines.json; feeds_held_dir = base_dir/state/feeds; feeds_state_file = base_dir/state/feeds.json; ipinfo_cache_file = base_dir/state/ipinfo-cache.json; ipsets_asn_dir = base_dir/ipsets/asn; ipsets_bots_dir = base_dir/ipsets/bots; ipsets_dir = base_dir/ipsets; ipsets_geoip_dir = base_dir/ipsets/geoip; ipsets_malicious_dir = base_dir/ipsets/malicious; ipsets_proxies_dir = base_dir/ipsets/proxies; ipsets_uptime_dir = base_dir/ipsets/uptime; reports_dir = base_dir/state/reports; state_dir = base_dir/state; templates_dir = base_dir/templates; templates_errors_dir = base_dir/templates/errors; threats_file = base_dir/state/threats.json; under_attack_announced_file = base_dir/state/under-attack-announced.json; under_attack_file = base_dir/state/under_attack.json; under_attack_local_file = base_dir/state/under_attack-local.json
+Default base dir /etc/ditchddos. agents_dir = base_dir/agents; ban_snapshot_file = base_dir/state/ban-snapshot.json; bans_file = base_dir/state/bans.json; base_dir = base_dir; captures_dir = base_dir/state/captures; certs_acme_dir = base_dir/certs/acme; certs_custom_dir = base_dir/certs/custom; certs_dir = base_dir/certs; cluster_peers_file = base_dir/state/cluster-peers.json; cluster_sync_file = base_dir/state/cluster-sync.json; config_file = base_dir/config.json; control_socket = base_dir/state/control.sock; detector_baselines_file = base_dir/state/detector-baselines.json; feeds_held_dir = base_dir/state/feeds; feeds_state_file = base_dir/state/feeds.json; ipinfo_cache_file = base_dir/state/ipinfo-cache.json; ipsets_asn_dir = base_dir/ipsets/asn; ipsets_bots_dir = base_dir/ipsets/bots; ipsets_dir = base_dir/ipsets; ipsets_geoip_dir = base_dir/ipsets/geoip; ipsets_malicious_dir = base_dir/ipsets/malicious; ipsets_proxies_dir = base_dir/ipsets/proxies; ipsets_uptime_dir = base_dir/ipsets/uptime; reports_dir = base_dir/state/reports; state_dir = base_dir/state; templates_dir = base_dir/templates; templates_errors_dir = base_dir/templates/errors; threats_file = base_dir/state/threats.json; under_attack_announced_file = base_dir/state/under-attack-announced.json; under_attack_file = base_dir/state/under_attack.json; under_attack_local_file = base_dir/state/under_attack-local.json
 
 ## XDP / eBPF (ditchddos-l3; pinned under /sys/fs/bpf/ditchddos, read by ditchddos-l7/src/xdp/maps.rs)
 
-Presets: PRESET_NONE=0, PRESET_DITCHDDOS=1, PRESET_RATELIMIT=2, PRESET_MANUAL=3, PRESET_GEOBLOCK=10, PRESET_MALICIOUS=11, PRESET_ANTI_AMP=12, PRESET_TLS_ANOMALY=13, PRESET_QUIC_ANOMALY=14, PRESET_SYNFLOOD=15, PRESET_ICMP=16, PRESET_FRAGMENT=17, PRESET_L4_ANOMALY=18, PRESET_BYTE_RATE=19, PRESET_MANUAL_BLOCK=20, PRESET_ASN=21, PRESET_SYNPROXY=22, PRESET_SLOTS=32
+Presets: PRESET_NONE=0, PRESET_DITCHDDOS=1, PRESET_RATELIMIT=2, PRESET_MANUAL=3, PRESET_GEOBLOCK=10, PRESET_MALICIOUS=11, PRESET_ANTI_AMP=12, PRESET_TLS_ANOMALY=13, PRESET_QUIC_ANOMALY=14, PRESET_SYNFLOOD=15, PRESET_ICMP=16, PRESET_FRAGMENT=17, PRESET_L4_ANOMALY=18, PRESET_BYTE_RATE=19, PRESET_MANUAL_BLOCK=20, PRESET_ASN=21, PRESET_SYNPROXY=22, PRESET_FIREWALL=23, PRESET_PROTOCOL=24, PRESET_SLOTS=32
 
 CIDR actions and ban flags: CIDR_ACTION_PASS=0, CIDR_ACTION_DROP=1, CIDR_ACTION_TRUST=2, BAN_FLAG_STORED=0x1, BAN_FLAG_L7=0x2, BAN_FLAG_PREFIX=0x4, BAN_FLAG_AUTO=0x8, SYNPROXY_OFF=0, SYNPROXY_ON=1, SYNPROXY_AUTO=2, SYNPROXY_NO_WSCALE=0x1, SYNPROXY_NO_SACK=0x2, SYNPROXY_NO_TIMESTAMPS=0x4, SYNPROXY_STAT_SYN=0, SYNPROXY_STAT_SYNACK_SENT=1, SYNPROXY_STAT_BUDGET_DROP=2, SYNPROXY_STAT_EGRESS_DROP=3, SYNPROXY_STAT_COOKIE_OK=4, SYNPROXY_STAT_COOKIE_BAD=5, SYNPROXY_STAT_VALIDATED_PASS=6, SYNPROXY_STAT_ASSIGN_FAILED=7, SYNPROXY_STAT_SHAPE_DROP=8, SYNPROXY_STAT_VALIDATED_CAPPED=9, SYNPROXY_STAT_SLOTS=16, SYNPROXY_ACK_GRACE_NS=(130ULL * 1000000000ULL), SYNPROXY_VALIDATED_SYN_PPS=100, SYNPROXY_VALIDATED_SYN_BURST=200
 
@@ -397,6 +470,17 @@ CIDR actions and ban flags: CIDR_ACTION_PASS=0, CIDR_ACTION_DROP=1, CIDR_ACTION_
 - xdp_icmp_budget: ARRAY key=__u32 value=struct synack_budget max=1
 - xdp_quic_config: ARRAY key=__u32 value=struct xdp_quic_config max=1
 - xdp_quic_keys: ARRAY key=__u32 value=struct siphash_key max=2
+- xdp_fw_config: ARRAY key=__u32 value=struct xdp_fw_config max=1
+- xdp_fw_ports: ARRAY key=__u32 value=__u32 max=PORT_SLOTS
+- xdp_fw_src_rules: LPM_TRIE key=struct fw_src_key value=__u8 max=FW_SRC_MAX_ENTRIES
+- xdp_fw_flows: LRU_HASH key=struct fw_flow_key value=__u64 max=FW_FLOW_MAX_ENTRIES
+- xdp_proto_config: ARRAY key=__u32 value=struct xdp_proto_config max=PROTO_KINDS
+- xdp_proto_stats: PERCPU_ARRAY key=__u32 value=__u64 max=PROTO_STAT_SLOTS
+- xdp_bucket_proto: LRU_HASH key=struct proto_bucket_key value=struct bucket max=BUCKET_MAX_ENTRIES
+- xdp_capture_config: ARRAY key=__u32 value=struct xdp_capture_config max=1
+- xdp_capture: RINGBUF key=- value=- max=CAPTURE_RING_BYTES
+- xdp_capture_budget: ARRAY key=__u32 value=struct synack_budget max=1
+- xdp_capture_scratch: PERCPU_ARRAY key=__u32 value=__u32 max=2
 - xdp_synproxy_scratch: PERCPU_ARRAY key=__u32 value=struct synproxy_scratch max=1
 - xdp_guard_scratch: PERCPU_ARRAY key=__u32 value=struct guard_scratch max=1
 - xdp_strikes: LRU_HASH key=struct bucket_key value=struct bucket max=BUCKET_MAX_ENTRIES
@@ -425,4 +509,11 @@ CIDR actions and ban flags: CIDR_ACTION_PASS=0, CIDR_ACTION_DROP=1, CIDR_ACTION_
 - struct quic_cid_key {__u8 cid[QUIC_CID_LEN]}
 - struct synack_budget {__s64 tokens; __u64 last_refill_ns}
 - struct xdp_quic_config {__u32 enabled; __u32 reserved0; __u16 ports[QUIC_PORTS]; __u64 initial_pps; __u64 initial_burst; __u64 unknown_version_pps; __u64 unknown_version_burst; __u64 cid_pps; __u64 cid_burst; __u64 reserved[7]}
+- struct xdp_fw_config {__u32 mode; __u32 state; __u32 icmp; __u32 flows_ready; __u16 ephemeral_low; __u16 ephemeral_high; __u32 protocols; __u64 flow_ttl_secs; __u16 ssh_port; __u16 reserved0; __u32 reserved1; __u64 reserved[3]}
+- struct fw_src_key {__u32 prefixlen; __u8 kind; __u8 pad; __u16 port; __u8 addr[16]}
+- struct fw_flow_key {__u8 remote[16]; __u16 remote_port; __u16 local_port; __u8 proto; __u8 pad[3]}
+- struct xdp_proto_config {__u64 rate_milli; __u64 burst; __u64 ban_after; __u64 ban_window_secs; __u64 ban_secs; __u64 flags; __u64 reserved[2]}
+- struct proto_bucket_key {__u8 addr[16]; __u32 kind}
+- struct xdp_capture_config {__u32 enabled; __u32 which; __u32 preset; __u16 port; __u8 proto; __u8 reserved0; __u32 sample_one_in; __u32 reserved1; __u64 max_pps; __u64 until_ns; __u64 reserved[3]}
+- struct capture_record {__u64 ts_ns; __u32 len; __u32 caplen; __u32 ifindex; __u16 slot; __u8 dropped; __u8 reserved; __u8 data[CAPTURE_BYTES]}
 

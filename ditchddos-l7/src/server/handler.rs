@@ -271,6 +271,13 @@ impl RequestHandler for DefaultL7Handler {
 
             let started = Instant::now();
             let observation = self.detector.begin(&req, &ctx);
+            let exported = crate::export::wants_requests().then(|| {
+                crate::export::RequestRecord::capture(
+                    &req,
+                    ctx.client_ip(),
+                    ctx.domain().map(|domain| domain.domain.as_str()),
+                )
+            });
 
             // A banned client is answered before anything is built for a request that will run.
             let (response, decision, source, edge, probe) =
@@ -308,6 +315,19 @@ impl RequestHandler for DefaultL7Handler {
                 decision.as_ref(),
                 Some(started.elapsed()),
             );
+            if let Some(exported) = exported {
+                let (action, rule) = decision
+                    .as_ref()
+                    .map_or((crate::config::WafAction::Pass, None), |decision| {
+                        (decision.verdict.action(), Some(decision.rule_id.as_ref()))
+                    });
+                exported.finish(
+                    response.status().as_u16(),
+                    action.as_str(),
+                    rule,
+                    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                );
+            }
             if let Some(observation) = observation {
                 self.detector.finish(observation, decision.as_ref());
             }
@@ -468,7 +488,7 @@ impl DefaultL7Handler {
             _ => {}
         }
 
-        let mut req = match self
+        let req = match self
             .waf
             .inspect_form_body(req, &ctx, enforcement.decision.as_ref())
             .await
@@ -477,6 +497,27 @@ impl DefaultL7Handler {
             Err(refused) => {
                 let (response, decision) = *refused;
                 self.waf.note_violation(&ctx);
+                return (response, Some(decision), Source::Error);
+            }
+        };
+
+        let req = match self
+            .waf
+            .inspect_crs_body(req, &ctx, enforcement.decision.as_ref())
+            .await
+        {
+            Ok(req) => req,
+            Err(refused) => {
+                let (response, decision) = *refused;
+                self.waf.note_violation(&ctx);
+                return (response, Some(decision), Source::Error);
+            }
+        };
+
+        let mut req = match crate::apiguard::inspect_body(req, &ctx).await {
+            Ok(req) => req,
+            Err(refused) => {
+                let (response, decision) = *refused;
                 return (response, Some(decision), Source::Error);
             }
         };
