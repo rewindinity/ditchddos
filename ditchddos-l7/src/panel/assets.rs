@@ -18,6 +18,7 @@ macro_rules! assets {
 pub(super) const FILES: &[(&str, &[u8])] = assets![
     "index.html",
     "css/panel.css",
+    "img/logo.svg",
     "js/api.js",
     "js/bans.js",
     "js/boot.js",
@@ -76,6 +77,7 @@ fn content_type(path: &str) -> &'static str {
         Some("css") => "text/css; charset=utf-8",
         Some("js") => "text/javascript; charset=utf-8",
         Some("json") => "application/json; charset=utf-8",
+        Some("svg") => "image/svg+xml",
         _ => "font/woff2",
     }
 }

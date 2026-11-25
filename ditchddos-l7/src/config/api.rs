@@ -96,6 +96,9 @@ pub enum ApiAuth {
         audience: Option<String>,
         #[serde(default = "default_leeway")]
         leeway_secs: u64,
+        /// Refuses tokens without `exp`, which would otherwise stay valid for ever.
+        #[serde(default = "default_require_exp")]
+        require_exp: bool,
     },
 }
 
@@ -105,6 +108,10 @@ fn default_key_header() -> String {
 
 const fn default_leeway() -> u64 {
     60
+}
+
+const fn default_require_exp() -> bool {
+    true
 }
 
 impl fmt::Debug for ApiAuth {
@@ -121,6 +128,7 @@ impl fmt::Debug for ApiAuth {
                 issuer,
                 audience,
                 leeway_secs,
+                require_exp,
             } => f
                 .debug_struct("Jwt")
                 .field("hs256_secret", &hs256_secret.as_ref().map(|_| "<redacted>"))
@@ -128,6 +136,7 @@ impl fmt::Debug for ApiAuth {
                 .field("issuer", issuer)
                 .field("audience", audience)
                 .field("leeway_secs", leeway_secs)
+                .field("require_exp", require_exp)
                 .finish(),
         }
     }

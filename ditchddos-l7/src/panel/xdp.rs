@@ -390,7 +390,7 @@ pub(super) fn spawn_firewall_watch(
     panel: Arc<Panel>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
+    crate::supervise::spawn_critical("firewall confirmation watch", async move {
         loop {
             tokio::select! {
                 () = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}

@@ -68,7 +68,7 @@ pub fn xdp_only_sets(
 pub fn spawn_offload(maps: Arc<XdpMaps>, engine: ConfigEngine, ip_sets: IpSetManager) {
     let pins_changed = Arc::new(tokio::sync::Notify::new());
     watch_pins(maps.pin_dir().to_path_buf(), Arc::clone(&pins_changed));
-    tokio::spawn(async move {
+    crate::supervise::spawn_critical("XDP offload sync", async move {
         let mut ticks = tokio::time::interval(RECHECK);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {

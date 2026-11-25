@@ -519,7 +519,7 @@ function askForToken(message) {
       await start();
     },
   },
-  el("h1", t("DitchDDoS setup")),
+  el("h1.setup-title", el("img.brand-mark", { src: "/img/logo.svg", alt: "", width: 38, height: 23 }), t("DitchDDoS setup")),
   el("p", t("Paste the token from the setup-token file in the node's directory, such as /etc/ditchddos/setup-token.")),
   field(t("Setup token"), box),
   error,

@@ -11,6 +11,7 @@ import {
   section,
   select,
   toast,
+  toggle,
 } from "../../ui.js";
 import { loadDomain, missing } from "./common.js";
 import { t, tn } from "../../i18n.js";
@@ -123,6 +124,10 @@ export async function render(root, { domain: name }) {
           auth.leeway_secs = value;
           form.touch();
         })),
+        toggle(auth.require_exp ?? true, (value) => {
+          auth.require_exp = value;
+          form.touch();
+        }, t("Require an expiry"), t("Tokens without an exp claim are refused, since they would never expire.")),
       );
     }
     return section(
@@ -131,7 +136,7 @@ export async function render(root, { domain: name }) {
       field(t("Method"), select(kind, AUTH(), (value) => {
         config.auth = value === "none" ? null
           : value === "api_key" ? { type: "api_key", header: "x-api-key", keys: [] }
-            : { type: "jwt", leeway_secs: 60 };
+            : { type: "jwt", leeway_secs: 60, require_exp: true };
         form.touch();
         draw();
       })),

@@ -2,7 +2,6 @@
 
 pub mod agents;
 pub mod apiguard;
-pub mod simulation;
 pub mod bans;
 pub mod challenge;
 pub mod cli;
@@ -27,8 +26,10 @@ pub mod postgres_tls;
 pub mod proxy;
 pub mod server;
 pub mod setup;
+pub mod simulation;
 pub mod static_host;
 pub(crate) mod striped;
+pub mod supervise;
 pub mod telemetry;
 pub mod threats;
 pub mod tls;
@@ -142,7 +143,7 @@ impl RuntimeContext {
 
             let maps = Arc::new(XdpMaps::open(&bpf_pin_dir)?);
             let seeding = Arc::downgrade(&maps);
-            tokio::spawn(async move {
+            crate::supervise::spawn_critical("L7 ban reseed", async move {
                 let mut every = tokio::time::interval(xdp::L7_BAN_RESEED);
                 loop {
                     every.tick().await;

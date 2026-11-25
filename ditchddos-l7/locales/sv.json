@@ -2619,6 +2619,8 @@
     "HS256 secret": "HS256-hemlighet",
     "Audience": "Målgrupp (aud)",
     "Clock leeway (seconds)": "Klocktolerans (sekunder)",
+    "Require an expiry": "Kräv utgångstid",
+    "Tokens without an exp claim are refused, since they would never expire.": "Token utan exp-claim avvisas, eftersom de aldrig skulle löpa ut.",
     "Authentication": "Autentisering",
     "Callers prove who they are at the edge, so a request without a valid key or token never reaches the backend.": "Anropare visar vilka de är vid kanten, så en begäran utan giltig nyckel eller token når aldrig backend.",
     "Callers tracked at once": "Anropare som följs samtidigt",

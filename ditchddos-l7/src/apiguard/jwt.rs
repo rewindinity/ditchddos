@@ -178,6 +178,7 @@ pub struct Expect<'a> {
     pub issuer: Option<&'a str>,
     pub audience: Option<&'a str>,
     pub leeway_secs: u64,
+    pub require_exp: bool,
 }
 
 fn claim_secs(claims: &Value, name: &str) -> Option<u64> {
@@ -240,8 +241,12 @@ pub fn verify(token: &str, expect: &Expect<'_>, now: u64) -> Result<String, Stri
     let claims: Value = decode(payload)
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .ok_or("bad claims")?;
-    if claim_secs(&claims, "exp").is_some_and(|exp| exp.saturating_add(expect.leeway_secs) < now) {
-        return Err("expired".to_string());
+    match claim_secs(&claims, "exp") {
+        Some(exp) if exp.saturating_add(expect.leeway_secs) < now => {
+            return Err("expired".to_string());
+        }
+        None if expect.require_exp => return Err("no expiry".to_string()),
+        _ => {}
     }
     if claim_secs(&claims, "nbf").is_some_and(|nbf| nbf > now.saturating_add(expect.leeway_secs)) {
         return Err("not yet valid".to_string());
@@ -293,6 +298,7 @@ mod tests {
             issuer: Some("https://issuer.example"),
             audience: Some("shop"),
             leeway_secs: 60,
+            require_exp: true,
         }
     }
 
@@ -383,7 +389,15 @@ mod tests {
             signed.as_bytes(),
         );
         let token = format!("{signed}.{}", b64(tag.as_ref()));
-        assert_eq!(verify(&token, &expect(None, Some(secret)), 1).unwrap(), "k");
+        assert_eq!(
+            verify(&token, &expect(None, Some(secret)), 1).unwrap_err(),
+            "no expiry"
+        );
+        let lenient = Expect {
+            require_exp: false,
+            ..expect(None, Some(secret))
+        };
+        assert_eq!(verify(&token, &lenient, 1).unwrap(), "k");
         assert!(
             verify(
                 &token,
@@ -397,6 +411,6 @@ mod tests {
             "HS256 without a secret"
         );
         let none = format!("{}.{payload}.", b64(br#"{"alg":"none"}"#));
-        assert!(verify(&none, &expect(None, Some(secret)), 1).is_err());
+        assert!(verify(&none, &lenient, 1).is_err());
     }
 }

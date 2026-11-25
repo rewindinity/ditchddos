@@ -135,6 +135,7 @@ fn authenticate(auth: &ApiAuth, headers: &HeaderMap, now: u64) -> Result<Option<
             issuer,
             audience,
             leeway_secs,
+            require_exp,
         } => {
             let token = headers
                 .get(http::header::AUTHORIZATION)
@@ -149,6 +150,7 @@ fn authenticate(auth: &ApiAuth, headers: &HeaderMap, now: u64) -> Result<Option<
                     issuer: issuer.as_deref(),
                     audience: audience.as_deref(),
                     leeway_secs: *leeway_secs,
+                    require_exp: *require_exp,
                 },
                 now,
             )

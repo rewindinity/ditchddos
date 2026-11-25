@@ -391,7 +391,7 @@ impl AttackDetector {
     ) -> DetectorService {
         let (stop, mut stopped) = oneshot::channel();
         let detector = self.clone();
-        let task = tokio::spawn(async move {
+        let task = crate::supervise::spawn_critical("attack detector", async move {
             if let Some(path) = baselines_file.clone() {
                 let saved = tokio::task::spawn_blocking(move || SavedBaselines::read(&path))
                     .await

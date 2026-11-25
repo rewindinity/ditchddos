@@ -23,7 +23,7 @@ where
     F: Fn(Arc<DitchConfig>) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = ()> + Send,
 {
-    tokio::spawn(async move {
+    crate::supervise::spawn_critical("database config watch", async move {
         let mut changes = engine.subscribe();
         loop {
             let config = engine.snapshot();

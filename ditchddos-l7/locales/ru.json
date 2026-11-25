@@ -2619,6 +2619,8 @@
     "HS256 secret": "Секрет HS256",
     "Audience": "Аудитория (aud)",
     "Clock leeway (seconds)": "Допуск часов (секунды)",
+    "Require an expiry": "Требовать срок действия",
+    "Tokens without an exp claim are refused, since they would never expire.": "Токены без claim exp отклоняются, так как они никогда не истекли бы.",
     "Authentication": "Аутентификация",
     "Callers prove who they are at the edge, so a request without a valid key or token never reaches the backend.": "Клиенты подтверждают личность на границе, поэтому запрос без действительного ключа или токена не доходит до бэкенда.",
     "Callers tracked at once": "Одновременно отслеживаемые клиенты",

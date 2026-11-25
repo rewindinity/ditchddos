@@ -219,7 +219,7 @@ impl ClusterManager {
     #[must_use]
     pub fn spawn(&self) -> ClusterService {
         let (stop, stopped) = oneshot::channel();
-        let task = tokio::spawn(self.clone().run(stopped));
+        let task = crate::supervise::spawn_critical("cluster sync", self.clone().run(stopped));
         ClusterService { stop, task }
     }
 

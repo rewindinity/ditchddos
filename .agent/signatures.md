@@ -78,17 +78,17 @@ L56 fn parse_jwks(bytes: &[u8]) -> Vec<(Option<String>, PublicKey)>
 L94 fn store_jwks(url: &str, keys: Vec<(Option<String>, PublicKey)>)
 L105 async fn refresh(url: &str) -> Result<usize, String>
 L175 struct Expect<'a>
-L192 fn verify(token: &str, expect: &Expect<'_>, now: u64) -> Result<String, String>
+L193 fn verify(token: &str, expect: &Expect<'_>, now: u64) -> Result<String, String>
 
 ### ditchddos-l7/src/apiguard/mod.rs
 L17 const RULE_PREFIX: &str
 L21 enum Refusal
 L29 impl Refusal
   L31 const fn status(&self) -> StatusCode
-L265 struct ApiFilter
-L267 impl WafRule for ApiFilter
-L303 async fn inspect_body(req: Request<ReqBody>, ctx: &RequestContext) -> Result<Request<ReqBody>, Box<(Response<RespBody>, WafDecision)>>
-L367 fn spawn_jwks_refresh(engine: crate::config::ConfigEngine) -> tokio::task::JoinHandle<()>
+L267 struct ApiFilter
+L269 impl WafRule for ApiFilter
+L305 async fn inspect_body(req: Request<ReqBody>, ctx: &RequestContext) -> Result<Request<ReqBody>, Box<(Response<RespBody>, WafDecision)>>
+L369 fn spawn_jwks_refresh(engine: crate::config::ConfigEngine) -> tokio::task::JoinHandle<()>
 
 ### ditchddos-l7/src/apiguard/openapi.rs
 L14 fn import(document: &[u8]) -> Result<Vec<ApiEndpoint>, String>
@@ -376,12 +376,12 @@ L22 struct BodySchema
 L50 struct ApiEndpoint
 L65 struct ApiKeyEntry
 L80 enum ApiAuth
-L139 struct SubjectLimit
-L154 struct ApiConfig
-L182 impl ApiConfig
-  L184 fn is_default(&self) -> bool
-  L189 fn covers(&self, path: &str) -> bool
-L201 fn validate_api(config: &ApiConfig, domain: &str) -> Result<(), String>
+L148 struct SubjectLimit
+L163 struct ApiConfig
+L191 impl ApiConfig
+  L193 fn is_default(&self) -> bool
+  L198 fn covers(&self, path: &str) -> bool
+L210 fn validate_api(config: &ApiConfig, domain: &str) -> Result<(), String>
 
 ### ditchddos-l7/src/config/cache.rs
 L5 const DEFAULT_MAX_OBJECT_BYTES: u64
@@ -1343,11 +1343,11 @@ L187 impl DirectoryLayout
   L500 fn templates_errors_dir(&self) -> &Path
 
 ### ditchddos-l7/src/lib.rs
-L89 enum BootstrapError
-L110 struct RuntimeContext
-L128 impl RuntimeContext
-  L130 async fn bootstrap(args: &CliArgs) -> Result<Self, BootstrapError>
-  L256 async fn save_ban_snapshot(&self)
+L90 enum BootstrapError
+L111 struct RuntimeContext
+L129 impl RuntimeContext
+  L131 async fn bootstrap(args: &CliArgs) -> Result<Self, BootstrapError>
+  L257 async fn save_ban_snapshot(&self)
 
 ### ditchddos-l7/src/metrics/catalog.rs
 L5 struct Family
@@ -1402,10 +1402,10 @@ L419 impl Metrics
   L591 fn acme_schedule(&self, domain: &str, next_attempt_unix_secs: Option<u64>, failures: u32)
   L602 fn open_connection(&'static self, protocol: Protocol) -> OpenConnection
   L619 (crate) fn render(&self, out: &mut Exposition, domains: &[&str])
-  L819 (crate) fn render_acme(&self, out: &mut Exposition, domains: &[(&str, &str)])
-L888 struct OpenConnection
-L893 impl OpenConnection
-  L894 fn switch_to(&mut self, protocol: Protocol)
+  L826 (crate) fn render_acme(&self, out: &mut Exposition, domains: &[(&str, &str)])
+L895 struct OpenConnection
+L900 impl OpenConnection
+  L901 fn switch_to(&mut self, protocol: Protocol)
 
 ### ditchddos-l7/src/metrics/server.rs
 L28 enum MetricsError
@@ -1802,7 +1802,7 @@ L48 (crate) const CONTENT_POLICY: &str
 
 ### ditchddos-l7/src/panel/assets.rs
 L6 (crate) struct Asset
-L120 (crate) fn find(path: &str) -> Option<&'static Asset>
+L122 (crate) fn find(path: &str) -> Option<&'static Asset>
 
 ### ditchddos-l7/src/panel/auth.rs
 L17 (crate) const MIN_PASSWORD_CHARS: usize
@@ -2245,23 +2245,23 @@ L99 impl L7ServerBuilder
   L293 const fn http_bind(mut self, addr: SocketAddr) -> Self
   L299 const fn https_bind(mut self, addr: SocketAddr) -> Self
   L304 async fn bind_and_spawn(mut self) -> Result<L7Server, ServerError>
-L465 struct L7Server
-L488 impl L7Server
-  L490 fn builder(config_engine: ConfigEngine) -> L7ServerBuilder
-  L494 fn from_runtime(runtime: &RuntimeContext) -> Result<L7ServerBuilder, ServerError>
-  L499 const fn http_addr(&self) -> SocketAddr
-  L504 const fn https_tcp_addr(&self) -> SocketAddr
-  L509 const fn https_udp_addr(&self) -> SocketAddr
-  L514 const fn cert_registry(&self) -> &Arc<CertRegistry>
-  L519 const fn acme_challenges(&self) -> &Arc<AcmeChallengeStore>
-  L524 const fn acme_manager(&self) -> Option<&Arc<AcmeManager>>
-  L529 const fn response_cache(&self) -> &ResponseCache
-  L534 const fn upstream_health(&self) -> &UpstreamHealth
-  L539 const fn detector(&self) -> &AttackDetector
-  L544 const fn under_attack(&self) -> &UnderAttack
-  L549 const fn telemetry(&self) -> &Telemetry
-  L553 fn initiate_shutdown(&self)
-  L557 async fn shutdown(self)
+L468 struct L7Server
+L491 impl L7Server
+  L493 fn builder(config_engine: ConfigEngine) -> L7ServerBuilder
+  L497 fn from_runtime(runtime: &RuntimeContext) -> Result<L7ServerBuilder, ServerError>
+  L502 const fn http_addr(&self) -> SocketAddr
+  L507 const fn https_tcp_addr(&self) -> SocketAddr
+  L512 const fn https_udp_addr(&self) -> SocketAddr
+  L517 const fn cert_registry(&self) -> &Arc<CertRegistry>
+  L522 const fn acme_challenges(&self) -> &Arc<AcmeChallengeStore>
+  L527 const fn acme_manager(&self) -> Option<&Arc<AcmeManager>>
+  L532 const fn response_cache(&self) -> &ResponseCache
+  L537 const fn upstream_health(&self) -> &UpstreamHealth
+  L542 const fn detector(&self) -> &AttackDetector
+  L547 const fn under_attack(&self) -> &UnderAttack
+  L552 const fn telemetry(&self) -> &Telemetry
+  L556 fn initiate_shutdown(&self)
+  L560 async fn shutdown(self)
 
 ### ditchddos-l7/src/server/proxy_protocol.rs
 L19 (crate) enum ProxyHeaderError
@@ -2356,12 +2356,12 @@ L114 async fn command(args: &CliArgs, setup: &SetupArgs) -> Result<(), String>
 
 ### ditchddos-l7/src/setup/web.rs
 L35 const TOKEN_FILE: &str
-L50 enum SetupServerError
-L88 struct SetupServer
-L96 impl SetupServer
-  L97 async fn start(layout: &DirectoryLayout, bind: SocketAddr, base: DitchConfig, mode_hint: Option<OperatingMode>, discord: Discord) -> Result<Self, SetupServerError>
-  L189 const fn local_addr(&self) -> SocketAddr
-  L194 async fn finished(self) -> Option<Applied>
+L56 enum SetupServerError
+L94 struct SetupServer
+L102 impl SetupServer
+  L103 async fn start(layout: &DirectoryLayout, bind: SocketAddr, base: DitchConfig, mode_hint: Option<OperatingMode>, discord: Discord) -> Result<Self, SetupServerError>
+  L195 const fn local_addr(&self) -> SocketAddr
+  L200 async fn finished(self) -> Option<Applied>
 
 ### ditchddos-l7/src/simulation/l7.rs
 L12 const MAX_SECS: u64
@@ -2410,6 +2410,17 @@ L49 impl<const N: usize> Striped<N>
   L66 (crate) fn get(&self, field: usize) -> u64
   L73 (crate) fn take(&self, field: usize) -> u64
 
+### ditchddos-l7/src/supervise.rs
+L25 fn install_panic_hook()
+L53 fn panics() -> u64
+L59 fn spawn_critical<F>(task: &'static str, future: F) -> JoinHandle<F::Output> where F: Future + Send + 'static, F::Output: Send + 'static,
+L76 fn fail(task: &'static str)
+L88 fn failed_task() -> Option<&'static str>
+L93 async fn failed() -> &'static str
+L105 fn ready(status: &str)
+L110 fn stopping()
+L117 fn spawn_watchdog() -> Option<JoinHandle<()>>
+
 ### ditchddos-l7/src/telemetry/aggregate.rs
 L18 struct Counters
 L36 (crate) struct DomainTally(Striped<5>)
@@ -2445,9 +2456,9 @@ L71 impl Telemetry
   L108 fn begin(&self, req: &Request<ReqBody>, ctx: &RequestContext) -> Option<RequestProbe>
   L117 fn begin_counting(&self, ctx: &RequestContext) -> Option<RequestProbe>
   L137 fn start(&self, engine: ConfigEngine, ip_sets: Option<IpSetManager>) -> Option<TelemetryService>
-L152 struct TelemetryService
-L157 impl TelemetryService
-  L159 async fn shutdown(self)
+L155 struct TelemetryService
+L160 impl TelemetryService
+  L162 async fn shutdown(self)
 
 ### ditchddos-l7/src/telemetry/store.rs
 L172 (crate) async fn ensure_schema(client: &Client, url: &str) -> Result<(), tokio_postgres::Error>
@@ -3398,7 +3409,7 @@ L73 function autoRenewControl(row, shared, reload)
 L179 async function render(root)
 
 ### ditchddos-l7/src/panel/assets/js/views/domain/api.js
-L40 async function render(root, { domain: name })
+L41 async function render(root, { domain: name })
 
 ### ditchddos-l7/src/panel/assets/js/views/domain/cache.js
 L105 async function render(root, { domain: name })

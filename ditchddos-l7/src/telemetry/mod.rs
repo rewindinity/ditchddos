@@ -142,7 +142,10 @@ impl Telemetry {
         self.shared.opener.as_ref()?;
 
         let (stop, stopped) = oneshot::channel();
-        let task = tokio::spawn(supervise(self.clone(), engine, ip_sets, stopped));
+        let task = crate::supervise::spawn_critical(
+            "telemetry",
+            supervise(self.clone(), engine, ip_sets, stopped),
+        );
         Some(TelemetryService { stop, task })
     }
 }

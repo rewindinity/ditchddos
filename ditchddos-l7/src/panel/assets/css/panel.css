@@ -235,20 +235,14 @@ main:focus {
 
 .brand-mark {
   flex: none;
-  width: 26px;
-  height: 26px;
+  width: 38px;
+  height: 23px;
 }
 
-.brand-mark rect {
-  fill: var(--accent);
-}
-
-.brand-mark path {
-  fill: none;
-  stroke: var(--accent-ink);
-  stroke-width: 2.4;
-  stroke-linecap: round;
-  stroke-linejoin: round;
+.setup-title {
+  display: flex;
+  gap: 10px;
+  align-items: center;
 }
 
 .icon-button.sidebar-close {

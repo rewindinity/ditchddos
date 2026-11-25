@@ -6,7 +6,12 @@ After=network-online.target
 # nothing is added.
 
 [Service]
-Type=exec
+# The node reports READY once its listeners are bound, and pings the watchdog from its async runtime:
+# a runtime that stops scheduling, or a critical task that panics, ends in a restart.
+Type=notify
+WatchdogSec=30s
+# Loading large feeds and IP sets at start can take a while on a small host.
+TimeoutStartSec=5min
 User=ditchddos
 Group=ditchddos
 ExecStart=@BINDIR@/ditchddos --base-dir @CONFDIR@

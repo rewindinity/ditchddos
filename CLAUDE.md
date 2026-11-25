@@ -36,6 +36,8 @@ L7 opens L3's pinned maps under `/sys/fs/bpf/ditchddos` and writes bans/presets 
 | L3 build | `make -C ditchddos-l3` (repo root) |
 | L3 real kernel | `ditchddos-l3/tests/vm-test.sh` (KVM, no sudo, ~40 s; runs datapath, CLI, `tests/xdp_pinned.rs`) |
 | Regenerate maps | `make map` (repo root) |
+| Release package | `make package VERSION=vX.Y.Z TAG=linux` (repo root); CI does it on a pushed tag |
+| Install / update a server | `sudo bash install.sh` (latest release; `--version`, `--l7-only`, `--check`) |
 
 ## Domain routing (paths under `ditchddos-l7/src/` unless noted)
 
@@ -69,7 +71,8 @@ L7 opens L3's pinned maps under `/sys/fs/bpf/ditchddos` and writes bans/presets 
 | Control socket (local CLI → daemon) | `control.rs` | |
 | i18n | `i18n.rs`, `ditchddos-l7/locales/*.json` (en source + cs da de es fr it nl pl ru sk sv) | |
 | L3 datapath | `ditchddos-l3/src/ditchddos_kern.bpf.c`, shared ABI `ditchddos-l3/include/ditchddos_maps.h` | loader/CLI `ditchddos-l3/src/ditchddos_xdp.c` |
-| Deploy | `ditchddos-l7/systemd/`, `ditchddos-l3/systemd/`, `ditchddos-l7/tests/deploy/` (KVM systemd + load tests) | examples `ditchddos-l7/examples/configs/` |
+| Deploy | `ditchddos-l7/systemd/`, `ditchddos-l3/systemd/`, `ditchddos-l7/tests/deploy/` (KVM systemd + load tests) | examples `ditchddos-l7/examples/configs/`; `install.sh`, `.github/workflows/release.yml` |
+| Process supervision | `supervise.rs` (`spawn_critical`, panic hook, systemd READY/watchdog) | |
 
 ## Golden-path templates
 
@@ -100,6 +103,42 @@ L7 opens L3's pinned maps under `/sys/fs/bpf/ditchddos` and writes bans/presets 
 - Panel JS: plain ES modules, no build step, no framework, no HTML from strings (strict CSP), DOM via `dom.js` `el`.
 - Comments: only reasons and constraints, never restatements. Prose style: full sentences, plain words.
 - Never commit unless asked; branch work happens on `major-changes`.
+
+## Releases and upgrades between versions
+
+Releases are SemVer tags `vMAJOR.MINOR.PATCH`; pushing one runs `.github/workflows/release.yml`
+(tests, then the x86_64 package on Ubuntu 22.04). Set `version` in `ditchddos-l7/Cargo.toml` to the
+tag first, since `--version` prints it. `install.sh` (repo root) installs or updates a server from a
+release: it checks `config.json` with the new binary (`check-config`), reloads `ditchddos-xdp@*`,
+restarts `ditchddos`, and restores the old binaries if the check or the start fails.
+
+Every change must upgrade in place from **any** earlier release of the same major version in one
+step: a node on v1.0.0 that installs v1.2.6 skips every release in between, so a migration may never
+assume the previous release was installed, and it has to be cumulative and idempotent. Concretely:
+
+- **config.json** (`deny_unknown_fields` everywhere): a new key gets `#[serde(default)]` with a
+  default that keeps the old behaviour. A renamed or reshaped key keeps accepting the old form
+  (`#[serde(alias)]` or a legacy deserializer, as `mentions_or_legacy_role` in `config/notify.rs` or
+  the `legacy` cache rule in `config/cache.rs`) and saves the new one. A removed key is still
+  accepted and ignored or translated, never refused. Never change what an existing value means
+  without translating old values on load. Migration happens when the file is loaded, so
+  `check-config` passes on an old file; add a test that parses the old shape.
+- **State files** under `state/` and other persisted JSON: read old formats or start fresh with a
+  warning; a stale or unreadable state file must never stop the node.
+- **PostgreSQL**: additive only (`CREATE … IF NOT EXISTS`, `ALTER TABLE … ADD COLUMN IF NOT EXISTS`,
+  as `telemetry/store.rs`); data moves must be idempotent and safe to run again on every start.
+- **BPF ABI** (`ditchddos_maps.h` ↔ `xdp/maps.rs`): append fields or take `reserved` slots, never
+  reorder; open maps newer than the oldest supported L3 object with `open_if_pinned`. L7 must start
+  against the previous release's pinned maps, since a node may update L7 before reloading L3.
+- **Cluster wire and panel API**: a panel and its workers run mixed versions during a rollout. New
+  fields are optional, new behaviour is negotiated (as scoped pushes keep the legacy path in
+  `cluster/scopes.rs`), and existing routes and token permissions keep working.
+- **Upgrade notes**: anything an operator must do or check goes under `## Upgrade notes` in
+  `ditchddos-l7/README.md` as `To vX.Y.Z: …`. Downgrades are not supported once a newer binary has
+  written new keys; the notes tell people to take a restore point first.
+
+A breaking change that cannot follow these rules needs a new major version and a migration path in
+the upgrade notes; ask the user before making one.
 
 ## Forbidden / high-token zones (do not read unless the user asks)
 

@@ -406,10 +406,10 @@ impl L7ServerBuilder {
             under_attack: under_attack.clone(),
             runtimes: Arc::default(),
         });
-        let http_task = spawn_all(http_listeners.into_iter().map(|listener| {
+        let http_task = spawn_all("HTTP listener", http_listeners.into_iter().map(|listener| {
             tcp::run_http_tcp_listener(listener, shared.clone(), shutdown_rx.clone())
         }));
-        let https_task = spawn_all(https_listeners.into_iter().map(|listener| {
+        let https_task = spawn_all("HTTPS listener", https_listeners.into_iter().map(|listener| {
             tcp::run_https_tcp_listener(
                 listener,
                 policy_matrix.clone(),
@@ -417,17 +417,20 @@ impl L7ServerBuilder {
                 shutdown_rx.clone(),
             )
         }));
-        let h3_task = tokio::spawn(quic::run_h3_udp_listener(
-            quic_endpoint,
-            quic_base,
-            shared,
-            shutdown_rx.clone(),
-        ));
+        let h3_task = crate::supervise::spawn_critical(
+            "HTTP/3 listener",
+            quic::run_h3_udp_listener(quic_endpoint, quic_base, shared, shutdown_rx.clone()),
+        );
 
         let acme_task = self
             .acme_manager
             .as_ref()
-            .map(|mgr| tokio::spawn(Arc::clone(mgr).run_renewal_worker(shutdown_rx)));
+            .map(|mgr| {
+                crate::supervise::spawn_critical(
+                    "ACME renewal",
+                    Arc::clone(mgr).run_renewal_worker(shutdown_rx),
+                )
+            });
 
         info!(
             %http_addr,
@@ -571,11 +574,13 @@ impl L7Server {
 }
 
 /// Ends when every one of `tasks` has.
-fn spawn_all<F>(tasks: impl Iterator<Item = F>) -> JoinHandle<()>
+fn spawn_all<F>(name: &'static str, tasks: impl Iterator<Item = F>) -> JoinHandle<()>
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    let tasks: Vec<_> = tasks.map(tokio::spawn).collect();
+    let tasks: Vec<_> = tasks
+        .map(|task| crate::supervise::spawn_critical(name, task))
+        .collect();
     tokio::spawn(async move {
         futures_util::future::join_all(tasks).await;
     })

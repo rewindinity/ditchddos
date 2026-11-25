@@ -145,7 +145,7 @@ impl QuicCidKeys {
 
     pub fn spawn_rotation(&self) -> tokio::task::JoinHandle<()> {
         let keys = self.clone();
-        tokio::spawn(async move {
+        crate::supervise::spawn_critical("QUIC key rotation", async move {
             let mut ticks = tokio::time::interval(KEY_ROTATION);
             ticks.tick().await;
             loop {

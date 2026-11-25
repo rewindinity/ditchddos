@@ -1,5 +1,5 @@
 import { ApiError, api } from "./api.js";
-import { clear, el, icon, svg } from "./dom.js";
+import { clear, el, icon } from "./dom.js";
 import { getPasskey, passkeyError, passkeysAvailable } from "./passkey.js";
 import { language, LANGUAGES, t, tn } from "./i18n.js";
 import { adopt, choose, chooseLanguage, current } from "./theme.js";
@@ -117,13 +117,7 @@ function parseHash() {
 }
 
 function brandMark() {
-  return svg(
-    "svg",
-    { class: "brand-mark", viewBox: "0 0 26 26", "aria-hidden": "true" },
-    svg("rect", { width: 26, height: 26, rx: 7 }),
-    svg("path", { d: "M6 9 L13 18 L20 9" }),
-    svg("path", { d: "M5 21 H21" }),
-  );
+  return el("img.brand-mark", { src: "/img/logo.svg", alt: "", width: 38, height: 23 });
 }
 
 function brand() {

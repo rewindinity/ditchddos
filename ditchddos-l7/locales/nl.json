@@ -2619,6 +2619,8 @@
     "HS256 secret": "HS256-geheim",
     "Audience": "Doelgroep (aud)",
     "Clock leeway (seconds)": "Kloktolerantie (seconden)",
+    "Require an expiry": "Vervaldatum vereisen",
+    "Tokens without an exp claim are refused, since they would never expire.": "Tokens zonder exp-claim worden geweigerd, omdat ze nooit zouden verlopen.",
     "Authentication": "Authenticatie",
     "Callers prove who they are at the edge, so a request without a valid key or token never reaches the backend.": "Aanroepers bewijzen aan de rand wie ze zijn, dus een verzoek zonder geldige sleutel of token bereikt nooit de backend.",
     "Callers tracked at once": "Gelijktijdig gevolgde aanroepers",

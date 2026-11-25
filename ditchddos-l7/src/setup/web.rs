@@ -44,7 +44,13 @@ const CLOSE_DELAY: Duration = Duration::from_millis(500);
 const PAGE: &[u8] = include_bytes!("assets/setup.html");
 const SCRIPT: &[u8] = include_bytes!("assets/setup.js");
 /// Shared with the panel; nothing else of it is served here.
-const PANEL_ASSETS: &[&str] = &["css/panel.css", "js/dom.js", "js/i18n.js", "js/ui.js"];
+const PANEL_ASSETS: &[&str] = &[
+    "css/panel.css",
+    "img/logo.svg",
+    "js/dom.js",
+    "js/i18n.js",
+    "js/ui.js",
+];
 
 #[derive(Debug, Error)]
 pub enum SetupServerError {

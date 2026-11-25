@@ -175,7 +175,7 @@ impl SynProxyController {
             return None;
         }
         let controller = Arc::new(self);
-        Some(tokio::spawn(async move {
+        Some(crate::supervise::spawn_critical("SYN proxy key rotation", async move {
             let rng = SystemRandom::new();
             let mut observed = Observed {
                 switch: AutoSwitch::new(controller.maps.synproxy().is_ok_and(|cell| cell.active)),

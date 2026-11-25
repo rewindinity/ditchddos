@@ -198,13 +198,13 @@ POST    /cluster/v1/simulation/abort -> abort (L514)
 
 ### First-run setup, `/api/setup/` (ditchddos-l7/src/setup/web.rs)
 
-POST    /api/setup/session -> exchange (L341)
-GET     /api/setup/state -> is_empty (L351)
-POST    /api/setup/check-host -> check_host (L367)
-POST    /api/setup/test-postgres -> probe (L375)
-POST    /api/setup/test-discord -> probe (L379)
-POST    /api/setup/totp -> totp_setup (L383)
-POST    /api/setup/apply -> apply (L384)
+POST    /api/setup/session -> exchange (L347)
+GET     /api/setup/state -> is_empty (L357)
+POST    /api/setup/check-host -> check_host (L373)
+POST    /api/setup/test-postgres -> probe (L381)
+POST    /api/setup/test-discord -> probe (L385)
+POST    /api/setup/totp -> totp_setup (L389)
+POST    /api/setup/apply -> apply (L390)
 
 ### Fixed paths and prefixes
 
@@ -232,8 +232,8 @@ Root is `DitchConfig`. Fields are `name: Type`; `[rename_all=...]` etc. are serd
 - struct ApiEndpoint (L48): {path: String, methods: Vec<String>, required_query: Vec<String>, body: Option<BodySchema>}
 - struct ApiKeyEntry (L63): {name: String, sha256: String}
 - enum ApiAuth [rename_all=snake_case] [tag=type] (L78): ApiKey | Jwt
-- struct SubjectLimit (L137): {requests: u64, window_secs: u64, max_subjects: usize}
-- struct ApiConfig (L152): {mode: ApiMode, paths: Vec<String>, endpoints: Vec<ApiEndpoint>, auth: Option<ApiAuth>, limit: Option<SubjectLimit>, max_body_bytes: u64}
+- struct SubjectLimit (L146): {requests: u64, window_secs: u64, max_subjects: usize}
+- struct ApiConfig (L161): {mode: ApiMode, paths: Vec<String>, endpoints: Vec<ApiEndpoint>, auth: Option<ApiAuth>, limit: Option<SubjectLimit>, max_body_bytes: u64}
 
 ### ditchddos-l7/src/config/cache.rs
 - struct CacheConfig (L17): {rules: Option<Vec<CacheRule>>, serve_stale: ServeStale, collapse_misses: bool, max_object_bytes: u64, collapse_max_bytes: u64, collapse_wait_ms: u64, under_attack: Option<UnderAttackCaching>}

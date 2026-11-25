@@ -797,6 +797,13 @@ impl Metrics {
             self.telemetry_dropped.load(Ordering::Relaxed),
         );
 
+        out.header(
+            "ditchddos_panics_total",
+            "counter",
+            "Panics since the process started; one in a critical task also restarts the node.",
+        );
+        out.sample("ditchddos_panics_total", &[], crate::supervise::panics());
+
         let export = crate::export::counters();
         if !export.is_empty() {
             out.header(

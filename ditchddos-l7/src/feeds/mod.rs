@@ -431,7 +431,7 @@ impl Feeds {
     pub fn spawn(&self) -> FeedsService {
         let (stop, mut stopped) = oneshot::channel();
         let feeds = self.clone();
-        let task = tokio::spawn(async move {
+        let task = crate::supervise::spawn_critical("feeds", async move {
             let mut changes = feeds.inner.engine.subscribe();
             loop {
                 let config = feeds.inner.engine.snapshot();

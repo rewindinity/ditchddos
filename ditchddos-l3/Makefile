@@ -21,7 +21,9 @@ LIBBPF ?= $(shell pkg-config --atleast-version=1.3 libbpf 2>/dev/null && echo sy
 
 ifeq ($(LIBBPF),bundled)
 LIBBPF_DEP    := $(LIBBPF_DIR)/libbpf.a
-LIBBPF_CFLAGS := -I$(LIBBPF_DIR)/include
+# libbpf's copy of the kernel UAPI headers comes first, since older distributions ship headers
+# without the tcx attach types (Linux 6.6) that the loader names.
+LIBBPF_CFLAGS := -I$(LIBBPF_DIR)/include -I$(LIBBPF_DIR)/source/include/uapi
 LIBBPF_LIBS   := $(LIBBPF_DIR)/libbpf.a -lelf -lz
 else
 LIBBPF_DEP    :=

@@ -749,7 +749,7 @@ impl FirewallController {
             return None;
         }
         let controller = Arc::new(self);
-        Some(tokio::spawn(async move {
+        Some(crate::supervise::spawn_critical("XDP firewall sync", async move {
             let mut last: Option<(Instant, FirewallPlan)> = None;
             let mut managed = false;
             let mut ticks = tokio::time::interval(TICK);

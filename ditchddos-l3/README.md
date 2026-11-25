@@ -9,6 +9,10 @@ This is the detailed reference for the filter. For an overview of the project an
 see the [top-level README](../README.md); for the L7 backend and its `xdp` configuration section,
 see [`ditchddos-l7`](../ditchddos-l7/README.md).
 
+XDP only sees packets that have reached the host, so it cannot help against a flood larger than the
+uplink, and its packet rate depends on the CPU, the NIC and whether the driver runs XDP natively. See
+[What it can and cannot stop](../README.md#what-it-can-and-cannot-stop).
+
 **Contents:** [Build](#build) · [Use](#use) · [CLI reference](#cli-reference) ·
 [Access for the L7 service](#access-for-the-l7-service) · [Filters](#filters) ·
 [SYN proxy](#syn-proxy) · [QUIC validation](#quic-validation) · [Reloading](#reloading) ·

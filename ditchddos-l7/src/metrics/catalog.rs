@@ -269,6 +269,13 @@ pub const CATALOG: &[Family] = &[
         CLUSTER,
         "Telemetry events dropped because the channel to the writer was full."
     ),
+    family!(
+        "ditchddos_panics_total",
+        "counter",
+        [],
+        CLUSTER,
+        "Panics since the process started; one in a critical task also restarts the node."
+    ),
 ];
 
 #[cfg(test)]

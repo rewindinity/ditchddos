@@ -118,7 +118,7 @@ impl XdpManager {
             .map_err(std::io::Error::other)??;
 
         let vouching = Arc::clone(&manager);
-        tokio::spawn(async move {
+        crate::supervise::spawn_critical("XDP CIDR hint renewal", async move {
             let mut ticks = tokio::time::interval(HINT_RENEW_INTERVAL);
             ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
@@ -134,7 +134,7 @@ impl XdpManager {
             }
         });
 
-        tokio::spawn(async move {
+        crate::supervise::spawn_critical("XDP set and ban sync", async move {
             let mut ticks = tokio::time::interval(MANUAL_CHECK_INTERVAL);
             ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             ticks.tick().await;

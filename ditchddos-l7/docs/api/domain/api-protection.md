@@ -47,8 +47,8 @@ A JWT comes as `Authorization: Bearer`. `HS256` needs `hs256_secret` (at least 3
 returned by the API: send it empty to remove it, leave it out to keep it); `RS256` and `ES256` (P-256)
 need `jwks_url`. The key set is fetched through the outbound guard, kept for ten minutes, and fetched
 again when a token names a key it does not hold, at most every 30 seconds, so a rotation needs no
-restart. `exp` and `nbf` are checked with `leeway_secs`, `iss` and `aud` when set. The limit counts
-`sub`.
+restart. `exp` and `nbf` are checked with `leeway_secs`, `iss` and `aud` when set. A token without
+`exp` is refused unless `require_exp` is `false`. The limit counts `sub`.
 
 ## OpenAPI import
 

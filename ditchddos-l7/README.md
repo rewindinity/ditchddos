@@ -98,6 +98,13 @@ For static sites and custom certificates this means:
 and error pages, and keeps the running configuration when the new one fails the checks. Bind
 addresses and the role need a restart.
 
+The unit is `Type=notify`: the node reports ready once its listeners are bound (or while the
+first-run setup waits), and pings `WatchdogSec=30s` from its async runtime. A runtime that stops
+scheduling, or a panic in a task the node cannot work without (a listener, the XDP and ban sync,
+ACME renewal, feeds, the attack detector, the firewall confirmation), shuts it down with a failure,
+and `Restart=on-failure` starts it again. Other panics, such as one in a single connection, are
+logged and counted in `ditchddos_panics_total`.
+
 Enabling `ditchddos-xdp@IFACE` adds `Requires=` and `After=` on that instance to `ditchddos.service`,
 so L7 starts once the filter is attached, and stops when the instance is stopped explicitly. Use
 `systemctl reload ditchddos-xdp@IFACE` to load a new BPF object without detaching. With no instance
@@ -914,6 +921,7 @@ node with the filter attached, ACME ones only for ACME domains, cluster ones onl
 | `ditchddos_cluster_node_in_sync`                              | gauge     | `node`                     | On a panel: 1 if the worker ended the last sync round in sync.                                                                                                                                                                                      |
 | `ditchddos_cluster_node_last_success_timestamp_seconds`       | gauge     | `node`                     | On a panel: when the worker was last fully in sync.                                                                                                                                                                                                 |
 | `ditchddos_telemetry_events_dropped_total`                    | counter   |                            | Telemetry events dropped because the writer fell behind.                                                                                                                                                                                            |
+| `ditchddos_panics_total`                                      | counter   |                            | Panics since the process started; one in a critical task also restarts the node.                                                                                                                                                                    |
 
 Both histograms use the buckets 1, 5, 10, 25, 50, 100, 250, 500 ms and 1, 2.5, 5, 10 s, and expose
 the usual `_bucket`, `_sum` and `_count` series. Only configured domains appear in `domain`, so a
@@ -969,6 +977,10 @@ groups:
       expr: max by (instance, domain) (ditchddos_under_attack) == 1
       annotations:
        summary: "{{ $labels.domain }} is in Under Attack mode on {{ $labels.instance }}"
+    - alert: DitchDDoSPanicked
+      expr: increase(ditchddos_panics_total[15m]) > 0
+      annotations:
+       summary: "DitchDDoS panicked on {{ $labels.instance }}; the journal names the place"
 ```
 
 Attack detection itself is built in, with DDoS reports in the panel and the notification channels;

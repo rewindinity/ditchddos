@@ -26,6 +26,7 @@ type LateRefresh = Arc<OnceLock<NodeRefresh>>;
 fn main() -> Result<ExitCode> {
     let args = CliArgs::parse();
     init_logging(&args);
+    ditchddos_l7::supervise::install_panic_hook();
     if matches!(
         args.command,
         Some(Command::Setup(_) | Command::Admin { .. } | Command::Cluster { .. })
@@ -549,9 +550,12 @@ fn run_cert_renew(_args: &CliArgs, domain: &str) -> ExitCode {
 
 async fn run(mut args: CliArgs) -> Result<()> {
     ditchddos_l7::server::raise_nofile_limit();
+    let _watchdog = ditchddos_l7::supervise::spawn_watchdog();
     let config_path = args.config_path();
     // Nothing binds or touches XDP before the setup has finished.
     if ditchddos_l7::setup::needs_setup(&config_path).map_err(anyhow::Error::msg)? {
+        // The setup waits on a person, which no start timeout should cut short.
+        ditchddos_l7::supervise::ready("waiting for the first-run setup");
         ditchddos_l7::setup::first_run(&args, args.setup_bind)
             .await
             .map_err(anyhow::Error::msg)
@@ -679,6 +683,7 @@ async fn run(mut args: CliArgs) -> Result<()> {
             None => None,
         };
 
+        ditchddos_l7::supervise::ready("serving");
         wait_for_shutdown_signal().await;
         info!("Shutdown signal received; draining DitchDDoS L7 listeners");
         if let Some(trigger) = capture_trigger {
@@ -718,6 +723,7 @@ async fn run(mut args: CliArgs) -> Result<()> {
             }
             None => None,
         };
+        ditchddos_l7::supervise::ready("serving the panel");
         wait_for_shutdown_signal().await;
         if let Some(panel) = panel {
             panel.shutdown().await;
@@ -739,7 +745,10 @@ async fn run(mut args: CliArgs) -> Result<()> {
         cluster_sync.shutdown().await;
     }
 
-    Ok(())
+    match ditchddos_l7::supervise::failed_task() {
+        Some(task) => Err(anyhow::anyhow!("the {task} task panicked")),
+        None => Ok(()),
+    }
 }
 
 #[cfg(unix)]
@@ -817,7 +826,10 @@ fn panel_only_acme(
     }
     let acme = Arc::new(builder.build());
     let (stop, stopped) = tokio::sync::watch::channel(false);
-    let task = tokio::spawn(Arc::clone(&acme).run_renewal_worker(stopped));
+    let task = ditchddos_l7::supervise::spawn_critical(
+        "ACME renewal",
+        Arc::clone(&acme).run_renewal_worker(stopped),
+    );
     (acme, stop, task)
 }
 
@@ -927,7 +939,18 @@ fn spawn_database_follower(
     });
 }
 
+/// Waits for SIGTERM or Ctrl-C, or for a critical task to fail.
 async fn wait_for_shutdown_signal() {
+    tokio::select! {
+        () = shutdown_signal() => {}
+        task = ditchddos_l7::supervise::failed() => {
+            tracing::error!(task, "Shutting down after a critical task failed");
+        }
+    }
+    ditchddos_l7::supervise::stopping();
+}
+
+async fn shutdown_signal() {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};

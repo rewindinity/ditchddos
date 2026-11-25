@@ -2619,6 +2619,8 @@
     "HS256 secret": "Tajomstvo HS256",
     "Audience": "Publikum (aud)",
     "Clock leeway (seconds)": "Tolerancia hodín (sekundy)",
+    "Require an expiry": "Vyžadovať expiráciu",
+    "Tokens without an exp claim are refused, since they would never expire.": "Tokeny bez claimu exp sú odmietnuté, pretože by nikdy nevypršali.",
     "Authentication": "Overenie",
     "Callers prove who they are at the edge, so a request without a valid key or token never reaches the backend.": "Volajúci preukazujú svoju identitu už na okraji, takže požiadavka bez platného kľúča alebo tokenu sa k backendu nedostane.",
     "Callers tracked at once": "Súčasne sledovaní volajúci",

@@ -2619,6 +2619,8 @@
     "HS256 secret": "Secret HS256",
     "Audience": "Audience (aud)",
     "Clock leeway (seconds)": "Tolérance d'horloge (secondes)",
+    "Require an expiry": "Exiger une expiration",
+    "Tokens without an exp claim are refused, since they would never expire.": "Les jetons sans claim exp sont refusés, car ils n'expireraient jamais.",
     "Authentication": "Authentification",
     "Callers prove who they are at the edge, so a request without a valid key or token never reaches the backend.": "Les appelants prouvent leur identité en bordure : une requête sans clé ni jeton valide n'atteint jamais le backend.",
     "Callers tracked at once": "Appelants suivis à la fois",
