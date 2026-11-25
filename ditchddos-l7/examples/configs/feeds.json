@@ -86,7 +86,7 @@
           "lfi": {
             "enabled": true,
             "action": { "action": "full-drop", "ban_secs": 86400 },
-            "check_query": true
+            "inspect_query": true
           }
         }
       }

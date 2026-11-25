@@ -92,7 +92,7 @@ async fn served_certificate(addr: SocketAddr) -> Vec<u8> {
 
 fn pem_der(path: &std::path::Path) -> Vec<u8> {
     let pem = fs::read(path).expect("pem");
-    rustls_pemfile::certs(&mut pem.as_slice())
+    <rustls::pki_types::CertificateDer as rustls::pki_types::pem::PemObject>::pem_slice_iter(&pem)
         .next()
         .expect("one certificate")
         .expect("valid")

@@ -2,11 +2,11 @@ use crate::config::{DitchConfig, TlsCertConfig, normalize_domain};
 use crate::layout::DirectoryLayout;
 use crate::tls::ring_crypto_provider;
 use arc_swap::ArcSwap;
-use rustls::pki_types::CertificateDer;
+use rustls::pki_types::pem::{self, PemObject};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::sign::CertifiedKey;
 use std::collections::HashMap;
 use std::fs;
-use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -27,7 +27,7 @@ pub enum TlsError {
     ParseCertPem {
         path: PathBuf,
         #[source]
-        source: std::io::Error,
+        source: rustls::pki_types::pem::Error,
     },
 
     #[error("certificate PEM `{path}` did not contain any X.509 certificates")]
@@ -40,7 +40,7 @@ pub enum TlsError {
     ParseKeyPem {
         path: PathBuf,
         #[source]
-        source: std::io::Error,
+        source: rustls::pki_types::pem::Error,
     },
 
     #[error(
@@ -193,8 +193,7 @@ pub fn load_certified_key_from_pem_bytes(
     key_pem: &[u8],
     label: &str,
 ) -> Result<Arc<CertifiedKey>, TlsError> {
-    let mut cert_reader = BufReader::new(cert_pem);
-    let certs: Vec<_> = rustls_pemfile::certs(&mut cert_reader)
+    let certs: Vec<_> = CertificateDer::pem_slice_iter(cert_pem)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|source| TlsError::ParseCertPem {
             path: PathBuf::from(label),
@@ -207,15 +206,20 @@ pub fn load_certified_key_from_pem_bytes(
         });
     }
 
-    let mut key_reader = BufReader::new(key_pem);
-    let private_key = rustls_pemfile::private_key(&mut key_reader)
-        .map_err(|source| TlsError::ParseKeyPem {
-            path: PathBuf::from(label),
-            source,
-        })?
-        .ok_or_else(|| TlsError::MissingPrivateKey {
-            path: PathBuf::from(label),
-        })?;
+    let private_key = match PrivateKeyDer::from_pem_slice(key_pem) {
+        Ok(key) => key,
+        Err(pem::Error::NoItemsFound) => {
+            return Err(TlsError::MissingPrivateKey {
+                path: PathBuf::from(label),
+            });
+        }
+        Err(source) => {
+            return Err(TlsError::ParseKeyPem {
+                path: PathBuf::from(label),
+                source,
+            });
+        }
+    };
 
     let provider = ring_crypto_provider();
     let signing_key = provider

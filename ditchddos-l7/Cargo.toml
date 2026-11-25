@@ -70,11 +70,11 @@ regex-syntax = "0.8"
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
 rustls-native-certs = "0.8"
-rustls-pemfile = "2.2"
 rustls-pki-types = "1.10"
 webpki-root-certs = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+serde_ignored = "0.1"
 sha2 = "0.11"
 socket2 = { version = "0.6", features = ["all"] }
 thiserror = "2.0"

@@ -2,6 +2,14 @@
   "language": "ru",
   "name": "Русский",
   "panel": {
+    "Echo requests from all sources, per second": "Эхо-запросы со всех источников в секунду",
+    "Now {count}. Empty derives it from the open file limit and memory. Past three quarters of it, idle and header timeouts are halved.": "Сейчас {count}. Пустое значение выводится из лимита открытых файлов и памяти. Выше трёх четвертей тайм-ауты простоя и заголовков сокращаются вдвое.",
+    "Also before the response rate below applies.": "Также до того, как начинает действовать скорость ответа ниже.",
+    "Slowest response (bytes/s)": "Самый медленный ответ (Б/с)",
+    "A client taking a response slower than this, over 30 seconds of waiting on it, has its connection reset. Waiting on the backend does not count. 0 is unlimited.": "Клиенту, принимающему ответ медленнее, если мерить по 30 секундам ожидания его, соединение сбрасывается. Ожидание бэкенда не учитывается. 0 — без ограничений.",
+    "Slowest request body (bytes/s)": "Самое медленное тело запроса (Б/с)",
+    "The average a request body must keep after its grace, or it gets a 408 and the connection is closed. 0 is unlimited.": "Средняя скорость, которую тело запроса должно держать после отсрочки, иначе ответ 408 и соединение закрывается. 0 — без ограничений.",
+    "Request body grace (seconds)": "Отсрочка для тела запроса (секунды)",
     " Sampling started {since}, when the panel did.": " Сбор данных начался {since}, вместе с панелью.",
     " Still growing.": " Ещё растёт.",
     " from RIPEstat": " из RIPEstat",
@@ -2423,6 +2431,10 @@
     "{n} networks": {"one": "{n} сеть", "few": "{n} сети", "many": "{n} сетей", "other": "{n} сети"}
   },
   "server": {
+    "L3 flood passing XDP": "L3-флуд, проходящий через XDP",
+    "packets passed/s": "пропущено пакетов/с",
+    "Peak packets passed/s": "Пик пропущенных пакетов/с",
+    "Stopped share": "Доля остановленных",
     "**{domain}** challenges every visitor without a clearance, {trigger}, on {nodes}.": "**{domain}** проверяет каждого посетителя без допуска, {trigger}, на {nodes}.",
     "**{domain}** is back to its usual protection on every node.": "**{domain}** снова под обычной защитой на всех узлах.",
     "**{name}** on {place} updated successfully.": "**{name}** на {place} успешно обновлён.",

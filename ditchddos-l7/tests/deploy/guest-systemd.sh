@@ -64,7 +64,7 @@ client ip link set v1 up
 client ip link set lo up
 
 check "L3 installs with make install" make -s -C "$SRC/ditchddos-l3" install
-check "L7 installs with make install" make -s -C "$SRC/ditchddos-l7" install
+check "L7 installs with make install" make -s -C "$SRC/ditchddos-l7" PROFILE=release install
 check "the service account exists" getent passwd ditchddos
 check "the base directory belongs to it" owned_by ditchddos:ditchddos:750 "$BASE"
 check "the BPF object stays outside the writable base directory" \
@@ -79,7 +79,9 @@ check "status lists both interfaces" \
 check "status lists the uplink" output_has "attached: $uplink" ditchddos-xdp status
 check "the pin directory opens to the group" owned_by root:ditchddos:750 "$PINS"
 check "map pins open to the group" owned_by root:ditchddos:660 "$PINS/xdp_banlist_v4"
-check "link pins open to the group" owned_by root:ditchddos:660 "$PINS/link_v0"
+# A link fd can detach the program, so its pin stays root's alone (L3-7).
+link_pin_is_root_only() { [ "$(stat -c '%U:%a' "$1")" = "root:600" ]; }
+check "link pins stay root's alone" link_pin_is_root_only "$PINS/link_v0"
 check "the bpffs root becomes searchable" output_has '^1701$' stat -c '%a' /sys/fs/bpf
 check "enabling makes L7 require each instance" \
 	output_has "ditchddos-xdp@v0.service" systemctl show -p Requires --value ditchddos

@@ -128,3 +128,78 @@ fn legacy_cache_translation_round_trips_existing_example_configurations() {
         }
     }
 }
+
+fn example_files() -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = fs::read_dir(example(""))
+        .expect("examples")
+        .map(|entry| entry.expect("entry").path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .collect();
+    files.sort();
+    assert!(!files.is_empty());
+    files
+}
+
+#[test]
+fn every_example_and_every_written_config_has_only_known_keys() {
+    use ditchddos_l7::config::{DitchConfig, parse_reporting_unknown};
+    let mut written = vec![serde_json::to_vec(&DitchConfig::default()).expect("json")];
+    for path in example_files() {
+        let (config, unknown): (DitchConfig, _) =
+            parse_reporting_unknown(&fs::read(&path).expect("read")).expect("parse");
+        assert!(unknown.is_empty(), "{}: {unknown:?}", path.display());
+        written.push(serde_json::to_vec(&config).expect("json"));
+    }
+    // What the node writes back, and what the panel shows, must read back without loss.
+    for bytes in written {
+        let (_, unknown): (DitchConfig, _) = parse_reporting_unknown(&bytes).expect("parse");
+        assert!(unknown.is_empty(), "{unknown:?}");
+    }
+}
+
+#[test]
+fn check_config_names_every_unknown_key_and_fails_unless_allowed() {
+    let tmp = TempDir::new().expect("tempdir");
+    fs::write(
+        tmp.path().join("config.json"),
+        r#"{
+            "listenerz": {},
+            "wafx": 1,
+            "domains": [{
+                "domain": "a.example",
+                "mode": { "type": "proxy", "backend_url": "http://127.0.0.1:9" },
+                "limits": { "read_timout_ms": 5 },
+                "under_attack": { "auto": true }
+            }]
+        }"#,
+    )
+    .expect("write");
+    let run = |extra: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_ditchddos"))
+            .args(["--all", "--base-dir"])
+            .arg(tmp.path())
+            .arg("check-config")
+            .args(extra)
+            .output()
+            .expect("run check-config")
+    };
+
+    let refused = run(&[]);
+    assert_eq!(refused.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    for key in [
+        "`listenerz`",
+        "`wafx`",
+        "`domains.0.limits.read_timout_ms`",
+        "`domains.0.under_attack`",
+    ] {
+        assert!(stderr.contains(key), "{key} missing from: {stderr}");
+    }
+
+    let allowed = run(&["--allow-unknown"]);
+    assert!(
+        allowed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&allowed.stderr)
+    );
+}

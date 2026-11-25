@@ -281,6 +281,9 @@ export function limitsSection(domain, touch) {
       field(t("Read timeout (ms)"), numberInput(limits.read_timeout_ms, set("read_timeout_ms"))),
       field(t("Write timeout (ms)"), numberInput(limits.write_timeout_ms, set("write_timeout_ms")), t("Also how long a client may take nothing of a response before its connection is closed.")),
       field(t("Longest response (seconds)"), numberInput(limits.max_response_secs ?? 0, set("max_response_secs"), { min: 0 }), t("However steadily it moves. 0 is unlimited.")),
+      field(t("Slowest request body (bytes/s)"), numberInput(limits.body_min_rate_bytes ?? 512, set("body_min_rate_bytes"), { min: 0 }), t("The average a request body must keep after its grace, or it gets a 408 and the connection is closed. 0 is unlimited.")),
+      field(t("Request body grace (seconds)"), numberInput(limits.body_grace_secs ?? 10, set("body_grace_secs"), { min: 0 }), t("Also before the response rate below applies.")),
+      field(t("Slowest response (bytes/s)"), numberInput(limits.send_min_rate_bytes ?? 1024, set("send_min_rate_bytes"), { min: 0 }), t("A client taking a response slower than this, over 30 seconds of waiting on it, has its connection reset. Waiting on the backend does not count. 0 is unlimited.")),
     ),
   );
 }

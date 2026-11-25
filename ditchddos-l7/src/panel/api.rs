@@ -598,6 +598,25 @@ async fn json_body<T: DeserializeOwned>(req: Request<Incoming>) -> Result<T, Ref
     serde_json::from_slice(&bytes).map_err(Refusal::bad_request)
 }
 
+/// For bodies that are configuration, where a misspelt key would otherwise be dropped unseen.
+async fn config_body<T: DeserializeOwned>(req: Request<Incoming>) -> Result<T, Refusal> {
+    let bytes = read_body(req.into_body(), MAX_JSON_BYTES).await?;
+    let (body, unknown) =
+        crate::config::parse_reporting_unknown(&bytes).map_err(Refusal::bad_request)?;
+    refuse_unknown_keys(&unknown)?;
+    Ok(body)
+}
+
+pub(super) fn refuse_unknown_keys(unknown: &[String]) -> Result<(), Refusal> {
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    Err(Refusal::unprocessable(format!(
+        "unknown configuration keys: {}",
+        unknown.join(", ")
+    )))
+}
+
 const NODE_SECTIONS: [&str; 7] = [
     "listeners",
     "panel",
@@ -1231,7 +1250,7 @@ impl Panel {
     ) -> ApiResponse {
         macro_rules! apply {
             ($method:ident) => {
-                match json_body(req).await {
+                match config_body(req).await {
                     Ok(body) => reply(self.$method(body).await),
                     Err(refused) => reply(Err::<(), _>(refused)),
                 }
@@ -1239,7 +1258,7 @@ impl Panel {
         }
         match section {
             "listeners" => apply!(update_listeners),
-            "panel" => match json_body(req).await {
+            "panel" => match config_body(req).await {
                 Ok(body) => reply(self.update_panel_settings(body, peer.ip()).await),
                 Err(refused) => reply(Err::<(), _>(refused)),
             },
@@ -1639,7 +1658,7 @@ impl Panel {
         req: Request<Incoming>,
         grant: Option<&TokenGrant>,
     ) -> Result<DomainView, Refusal> {
-        let update: DomainUpdate = json_body(req).await?;
+        let update: DomainUpdate = config_body(req).await?;
         let mut domain = update.domain;
         domain.domain = normalize_domain(&domain.domain).into_owned();
         outside_token(grant, &domain.domain)?;
@@ -1672,7 +1691,7 @@ impl Panel {
         req: Request<Incoming>,
         grant: Option<&TokenGrant>,
     ) -> Result<DomainView, Refusal> {
-        let update: DomainUpdate = json_body(req).await?;
+        let update: DomainUpdate = config_body(req).await?;
         let mut replacement = update.domain;
         replacement.domain = normalize_domain(&replacement.domain).into_owned();
         outside_token(grant, &replacement.domain)?;

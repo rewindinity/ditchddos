@@ -2,6 +2,14 @@
   "language": "pl",
   "name": "Polski",
   "panel": {
+    "Echo requests from all sources, per second": "Żądania echo ze wszystkich źródeł na sekundę",
+    "Now {count}. Empty derives it from the open file limit and memory. Past three quarters of it, idle and header timeouts are halved.": "Obecnie {count}. Puste wylicza to z limitu otwartych plików i z pamięci. Powyżej trzech czwartych limity czasu bezczynności i nagłówków są skracane o połowę.",
+    "Also before the response rate below applies.": "Także zanim zacznie obowiązywać tempo odpowiedzi poniżej.",
+    "Slowest response (bytes/s)": "Najwolniejsza odpowiedź (B/s)",
+    "A client taking a response slower than this, over 30 seconds of waiting on it, has its connection reset. Waiting on the backend does not count. 0 is unlimited.": "Klient odbierający odpowiedź wolniej, mierzone w ciągu 30 sekund czekania na niego, ma resetowane połączenie. Czekanie na backend się nie liczy. 0 to bez limitu.",
+    "Slowest request body (bytes/s)": "Najwolniejsze ciało żądania (B/s)",
+    "The average a request body must keep after its grace, or it gets a 408 and the connection is closed. 0 is unlimited.": "Średnia, którą ciało żądania musi utrzymać po okresie karencji, inaczej dostaje 408, a połączenie zostaje zamknięte. 0 to bez limitu.",
+    "Request body grace (seconds)": "Karencja ciała żądania (sekundy)",
     " Sampling started {since}, when the panel did.": " Próbkowanie zaczęło się {since}, razem z panelem.",
     " Still growing.": " Nadal rośnie.",
     " from RIPEstat": " z RIPEstat",
@@ -2609,6 +2617,10 @@
     "{n} networks": {"one": "{n} sieć", "few": "{n} sieci", "many": "{n} sieci", "other": "{n} sieci"}
   },
   "server": {
+    "L3 flood passing XDP": "Zalew L3 przechodzący przez XDP",
+    "packets passed/s": "przepuszczone pakiety/s",
+    "Peak packets passed/s": "Szczyt przepuszczonych pakietów/s",
+    "Stopped share": "Udział zatrzymanych",
     "**{domain}** challenges every visitor without a clearance, {trigger}, on {nodes}.": "**{domain}** poddaje wyzwaniu każdego odwiedzającego bez przepustki — {trigger}, na: {nodes}.",
     "**{domain}** is back to its usual protection on every node.": "**{domain}** wraca do zwykłej ochrony na każdym węźle.",
     "**{name}** on {place} updated successfully.": "**{name}** na {place} zaktualizowało się pomyślnie.",

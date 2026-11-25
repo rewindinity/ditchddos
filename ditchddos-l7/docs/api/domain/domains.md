@@ -170,6 +170,9 @@ version must stay on, and HTTP/3 needs TLS 1.3.
 | `read_timeout_ms` | `30000` | Waiting for a backend |
 | `write_timeout_ms` | `30000` | Waiting for the client to take the next part of a response; `0` unlimited |
 | `max_response_secs` | `0` | Longest a response may take to send; `0` unlimited |
+| `body_min_rate_bytes` | `512` | Average bytes a second a request body must keep after `body_grace_secs`, or 408 and the connection closes; `0` unlimited |
+| `body_grace_secs` | `10` | Seconds a request body may take before `body_min_rate_bytes` applies |
+| `send_min_rate_bytes` | `1024` | Average bytes a second a client must take of a response, over each 30 s spent waiting on it after `body_grace_secs`, or its connection is reset; waiting on the backend does not count; `0` unlimited |
 | `max_ws_connections_per_ip` | `15` | WebSocket connections per client |
 | `max_ws_frames_per_sec` | `60` | |
 | `max_ws_frame_size` | `65536` | Bytes |

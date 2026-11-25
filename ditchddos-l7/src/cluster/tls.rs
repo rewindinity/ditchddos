@@ -2,6 +2,7 @@ use super::ClusterError;
 use crate::config::ClusterTlsConfig;
 use crate::tls::ring_crypto_provider;
 use rustls::RootCertStore;
+use rustls::pki_types::pem::{self, PemObject};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::WebPkiClientVerifier;
 use std::fs::File;
@@ -27,7 +28,7 @@ fn open(path: &Path) -> Result<BufReader<File>, ClusterError> {
 }
 
 fn load_chain(path: &Path) -> Result<Vec<CertificateDer<'static>>, ClusterError> {
-    let certs = rustls_pemfile::certs(&mut open(path)?)
+    let certs = CertificateDer::pem_reader_iter(open(path)?)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|err| file_error(path, err))?;
     if certs.is_empty() {
@@ -37,9 +38,11 @@ fn load_chain(path: &Path) -> Result<Vec<CertificateDer<'static>>, ClusterError>
 }
 
 fn load_key(path: &Path) -> Result<PrivateKeyDer<'static>, ClusterError> {
-    rustls_pemfile::private_key(&mut open(path)?)
-        .map_err(|err| file_error(path, err))?
-        .ok_or_else(|| file_error(path, "no private key found"))
+    match PrivateKeyDer::from_pem_reader(open(path)?) {
+        Ok(key) => Ok(key),
+        Err(pem::Error::NoItemsFound) => Err(file_error(path, "no private key found")),
+        Err(err) => Err(file_error(path, err)),
+    }
 }
 
 fn load_roots(path: &Path) -> Result<RootCertStore, ClusterError> {

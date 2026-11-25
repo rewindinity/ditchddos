@@ -2,6 +2,14 @@
   "language": "nl",
   "name": "Nederlands",
   "panel": {
+    "Echo requests from all sources, per second": "Echoverzoeken van alle bronnen per seconde",
+    "Now {count}. Empty derives it from the open file limit and memory. Past three quarters of it, idle and header timeouts are halved.": "Nu {count}. Leeg leidt het af van de limiet voor open bestanden en het geheugen. Boven driekwart worden de time-outs voor inactiviteit en headers gehalveerd.",
+    "Also before the response rate below applies.": "Ook voordat de antwoordsnelheid hieronder geldt.",
+    "Slowest response (bytes/s)": "Traagste antwoord (B/s)",
+    "A client taking a response slower than this, over 30 seconds of waiting on it, has its connection reset. Waiting on the backend does not count. 0 is unlimited.": "Een client die een antwoord trager afneemt, gemeten over 30 seconden wachten op hem, krijgt een reset van zijn verbinding. Wachten op de backend telt niet. 0 is onbeperkt.",
+    "Slowest request body (bytes/s)": "Traagste request-body (B/s)",
+    "The average a request body must keep after its grace, or it gets a 408 and the connection is closed. 0 is unlimited.": "Het gemiddelde dat een request-body na de respijttijd moet halen, anders volgt een 408 en wordt de verbinding gesloten. 0 is onbeperkt.",
+    "Request body grace (seconds)": "Respijttijd request-body (seconden)",
     " Sampling started {since}, when the panel did.": " De meting begon {since}, samen met het paneel.",
     " Still growing.": " Groeit nog.",
     " from RIPEstat": " van RIPEstat",
@@ -2423,6 +2431,10 @@
     "{n} networks": {"one": "{n} netwerk", "other": "{n} netwerken"}
   },
   "server": {
+    "L3 flood passing XDP": "L3-vloed die XDP passeert",
+    "packets passed/s": "doorgelaten pakketten/s",
+    "Peak packets passed/s": "Piek doorgelaten pakketten/s",
+    "Stopped share": "Tegengehouden aandeel",
     "**{domain}** challenges every visitor without a clearance, {trigger}, on {nodes}.": "**{domain}** daagt elke bezoeker zonder toegangsbewijs uit, {trigger}, op {nodes}.",
     "**{domain}** is back to its usual protection on every node.": "**{domain}** heeft op elke node weer zijn gebruikelijke bescherming.",
     "**{name}** on {place} updated successfully.": "**{name}** op {place} succesvol bijgewerkt.",

@@ -26,6 +26,9 @@ pub struct XdpLimitsConfig {
     pub icmp_pps: u64,
     pub icmp_burst: u64,
     pub icmp_errors: bool,
+    /// Echo requests answered per second from all sources together, so that a random-source
+    /// flood, which no per-source bucket catches, is not answered one reply per packet. `0` is off.
+    pub icmp_echo_total_pps: u64,
     pub frag_pps: u64,
     pub frag_burst: u64,
     /// `None` follows the kernel's `ip_local_port_range`, read at every sync.
@@ -53,6 +56,7 @@ impl Default for XdpLimitsConfig {
             icmp_pps: 100,
             icmp_burst: 200,
             icmp_errors: false,
+            icmp_echo_total_pps: 2000,
             frag_pps: 100,
             frag_burst: 200,
             amp_ephemeral: None,
@@ -87,6 +91,8 @@ pub struct XdpLimitsOverride {
     pub icmp_burst: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub icmp_errors: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icmp_echo_total_pps: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub frag_pps: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -130,6 +136,7 @@ impl XdpLimitsOverride {
             icmp_pps: self.icmp_pps.unwrap_or(base.icmp_pps),
             icmp_burst: self.icmp_burst.unwrap_or(base.icmp_burst),
             icmp_errors: self.icmp_errors.unwrap_or(base.icmp_errors),
+            icmp_echo_total_pps: self.icmp_echo_total_pps.unwrap_or(base.icmp_echo_total_pps),
             frag_pps: self.frag_pps.unwrap_or(base.frag_pps),
             frag_burst: self.frag_burst.unwrap_or(base.frag_burst),
             amp_ephemeral: self.amp_ephemeral.or(base.amp_ephemeral),
@@ -186,6 +193,9 @@ pub fn validate_limits(limits: &XdpLimitsConfig, name: &str) -> Result<(), Strin
                 "{name}.{burst_name} must be at least {name}.{rate_name} ({rate})"
             ));
         }
+    }
+    if limits.icmp_echo_total_pps > MAX_PPS {
+        return Err(format!("{name}.icmp_echo_total_pps is at most {MAX_PPS}"));
     }
     if limits.pps > MAX_PPS || limits.auto_ban_after > MAX_PPS {
         return Err(format!(
@@ -450,6 +460,7 @@ mod tests {
             ("syn_burst", defaults.syn_burst),
             ("icmp_pps", defaults.icmp_pps),
             ("icmp_burst", defaults.icmp_burst),
+            ("icmp_echo_total_pps", defaults.icmp_echo_total_pps),
             ("frag_pps", defaults.frag_pps),
             ("frag_burst", defaults.frag_burst),
             ("v4_prefix", defaults.v4_prefix),

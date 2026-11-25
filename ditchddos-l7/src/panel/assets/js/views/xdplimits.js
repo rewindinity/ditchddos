@@ -42,6 +42,7 @@ const GROUPS = [
   [t("Pings per source"), t("Used while ICMP floods is on."), [
     ["icmp_pps", t("Rate, per second")],
     ["icmp_burst", t("Burst")],
+    ["icmp_echo_total_pps", t("Echo requests from all sources, per second")],
   ]],
   [t("Fragments per source"), t("Used while Fragment attacks is on."), [
     ["frag_pps", t("Rate, per second")],

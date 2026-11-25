@@ -10,7 +10,8 @@ use hyper::client::conn::http1::SendRequest;
 use hyper::client::conn::http2::SendRequest as H2SendRequest;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use rustls::RootCertStore;
-use rustls::pki_types::ServerName;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, ServerName};
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
@@ -1067,7 +1068,7 @@ fn build_upstream_tls_config(tls: &UpstreamTls) -> Result<rustls::ClientConfig, 
         let mut roots = RootCertStore::empty();
         if let Some(path) = &tls.ca_path {
             let pem = read_ca_file(path)?;
-            for cert in rustls_pemfile::certs(&mut pem.as_slice()) {
+            for cert in CertificateDer::pem_slice_iter(&pem) {
                 roots
                     .add(cert.map_err(|err| format!("{}: {err}", path.display()))?)
                     .map_err(|err| format!("{}: {err}", path.display()))?;

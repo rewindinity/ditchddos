@@ -80,6 +80,7 @@ static const struct limit limits[] = {
 	LIMIT(frag_burst, LIMIT_MAX_BURST),	 LIMIT(amp_ephemeral, 0),
 	LIMIT(v4_prefix, 0),			 LIMIT(v6_prefix, 0),
 	LIMIT(v6_max_ext, 0),			 LIMIT(v6_ban_prefix, 0),
+	LIMIT(icmp_echo_total_pps, LIMIT_MAX_PPS),
 };
 
 /* 400 Mbit/s per source. TCP backs off under drops, while a flood does not. */
@@ -90,6 +91,7 @@ static const struct xdp_limits default_limits = {
 	.syn_burst = 400,
 	.icmp_pps = 100,
 	.icmp_burst = 200,
+	.icmp_echo_total_pps = 2000,
 	.frag_pps = 100,
 	.frag_burst = 200,
 	.amp_ephemeral = 32768,
@@ -1233,11 +1235,19 @@ static void tc_pin_name(char *name, size_t size, const char *prefix, const char 
 	snprintf(name, size, "%s%s", prefix, ifname);
 }
 
+static int quiet_print(enum libbpf_print_level level __attribute__((unused)),
+		       const char *format __attribute__((unused)),
+		       va_list args __attribute__((unused)))
+{
+	return 0;
+}
+
 static int attach_tcx(struct bpf_program *program, int ifindex, const char *ifname,
 		      const char *prefix)
 {
 	char name[IF_NAMESIZE + 16], path[PATH_MAX];
 	struct bpf_link *link = NULL;
+	libbpf_print_fn_t previous;
 	int err;
 
 	tc_pin_name(name, sizeof(name), prefix, ifname);
@@ -1254,19 +1264,16 @@ static int attach_tcx(struct bpf_program *program, int ifindex, const char *ifna
 		unlink(path);
 	}
 
+	/* A kernel before 6.6 refuses tcx, which libbpf would report as an error; attach_tc says so. */
+	previous = libbpf_set_print(quiet_print);
 	link = bpf_program__attach_tcx(program, ifindex, NULL);
+	err = link ? 0 : -errno;
+	libbpf_set_print(previous);
 	if (!link)
-		return -errno;
+		return err;
 	err = bpf_link__pin(link, path);
 	bpf_link__destroy(link);
 	return err;
-}
-
-static int quiet_print(enum libbpf_print_level level __attribute__((unused)),
-		       const char *format __attribute__((unused)),
-		       va_list args __attribute__((unused)))
-{
-	return 0;
 }
 
 static int attach_clsact(struct bpf_program *program, int ifindex, enum bpf_tc_attach_point point)
@@ -1329,8 +1336,7 @@ static const char *attach_tc(struct bpf_program *ingress, struct bpf_program *eg
 			detach_clsact(ifindex);
 			return "tcx";
 		}
-		fprintf(stderr, "ditchddos-xdp: tcx on %s: %s, trying clsact\n", ifname,
-			strerror(-err));
+		printf("%s: tcx unavailable (%s), using clsact\n", ifname, strerror(-err));
 	}
 
 	tc_pin_name(name, sizeof(name), TC_INGRESS_PREFIX, ifname);

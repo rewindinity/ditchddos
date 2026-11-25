@@ -6,7 +6,7 @@ use ditchddos_l7::ipset::IpSetManager;
 use ditchddos_l7::layout::DirectoryLayout;
 use ditchddos_l7::notify::{
     AttackReport, ClientTally, ClusterIncident, IncidentKind, Mitigation, Rates, ReportStore,
-    Second, TopLists, Totals,
+    Second, TopLists, Totals, Trigger,
 };
 use ditchddos_l7::{OperatingMode, PanelContext, PanelOptions, PanelServer};
 use http::header::{AUTHORIZATION, CONTENT_TYPE, COOKIE, HOST, SET_COOKIE};
@@ -88,6 +88,8 @@ fn report() -> AttackReport {
             started_at: 1_762_858_800,
             ended_at: Some(1_762_858_860),
             threshold: 200,
+            trigger: Trigger::Requests,
+            stopped_pct: 0,
             current: Rates::default(),
             peak: Rates {
                 rps: 900,

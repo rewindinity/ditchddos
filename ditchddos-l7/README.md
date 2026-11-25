@@ -236,9 +236,23 @@ the bind addresses and the notification channels stay as config.json has them.
 | `domains`                | One entry per protected domain or `*.wildcard`, below.                                                                                                                              |
 
 `listeners` defaults: `http_bind` `0.0.0.0:80`, `https_bind` `0.0.0.0:443`, `panel_bind`
-`0.0.0.0:8998`, `max_connections` from `RLIMIT_NOFILE` (the unit raises it to 1048576),
-`max_connections_per_ip` 256, `http1` header timeout 10 s, keep-alive 30 s and 1000 requests per
-connection, `http2` 128 streams, `quic` 128 streams and a `Retry` above 256 handshakes in progress.
+`0.0.0.0:8998`, `max_connections_per_ip` 256, `http1` header timeout 10 s, keep-alive 30 s and
+1000 requests per connection, `http2` 128 streams, `quic` 128 streams and a `Retry` above 256
+handshakes in progress.
+
+`max_connections` left out is derived at start: half of what `RLIMIT_NOFILE` leaves after 256
+reserved descriptors (the unit raises the limit to 1048576), since a proxied connection also holds a
+backend socket, and no more than half of the memory (the cgroup's `memory.max` where one is set) at
+64 KiB a connection. An idle TLS connection measured about 50 KiB over HTTP/1.1 and 37 KiB over
+HTTP/2, so a 1 GB VPS gets about 8000. `check-config` and the panel show the number in force. Past
+three quarters of it, the HTTP/1.1 header and keep-alive timeouts and the HTTP/2 idle timeout are
+halved, as nginx does under load, until open connections fall under seven tenths.
+
+L7 keeps the memory a flood made it take: after a flood of HTTP/2 requests at several hundred
+thousand a second, RSS stayed near 300 MB with no connections left, against about 80 MB before,
+and the next flood reuses it rather than adding to it. On a host with 1 or 2 GB, give the unit a
+drop-in with `MemoryHigh=` at about 70 % of the RAM, so that the kernel reclaims from L7 first.
+Never set `MemoryMax=`, which kills the node in the middle of the attack it is filtering.
 
 A listener on `[::]` always takes IPv4 too, whatever `net.ipv6.bindv6only` says, and IPv4 clients
 show as plain IPv4 everywhere. The public HTTP, HTTPS and QUIC listeners on `0.0.0.0` always become
@@ -314,7 +328,7 @@ Each entry of `domains`:
 | `mode`            | `{ "type": "static", "root_dir": … }` (dot-files other than `/.well-known` are never served) or `{ "type": "proxy", "backend_url": … }`, or `backends` with `url`, `weight`, `backup`, plus `balancing` (`round_robin`, `least_connections`, `ip_hash`), `health_path`, `max_fails`, `verify_tls`, `ca_path`, `sni`, `http2` (HTTP/2 to HTTPS backends that offer it, on by default), `keepalive_connections` (idle HTTP/1.1 connections kept per backend, 64), `pass_client_headers` (below), `max_requests_per_backend` (requests in flight to one backend; more wait up to the connect timeout, then get `503`; unlimited by default) and `max_requests_per_client` (requests in flight from one client to the domain's backends, 256; more get `503`). |
 | `tls`             | `{ "mode": "acme" }` (default) or `{ "mode": "custom", "cert_path", "key_path", "sync_to_workers" }`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | `protocols`       | `http1`, `http2`, `http3`, `tls12`, `tls13`, all on.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| `limits`          | Request body (2 MiB), backend timeouts, WebSocket limits, streams per connection. `write_timeout_ms` (30 s) also closes a connection, or resets an HTTP/3 stream, whose client takes nothing of a response for that long, and `max_response_secs` bounds a whole response (unlimited).                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `limits`          | Request body (2 MiB), backend timeouts, WebSocket limits, streams per connection. `write_timeout_ms` (30 s) also closes a connection, or resets an HTTP/3 stream, whose client takes nothing of a response for that long, and `max_response_secs` bounds a whole response (unlimited). A request body must keep `body_min_rate_bytes` (512 B/s) on average after `body_grace_secs` (10 s), or it gets a 408 and the connection is closed, since `read_timeout_ms` alone only bounds the gap between two pieces. A client must also take a response at `send_min_rate_bytes` (1 KiB/s) on average, measured over each 30 seconds spent waiting on it after the same grace, or its connection is reset (the HTTP/3 stream reset); waiting on the backend does not count.                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | `optimization`    | Gzip (on, from 1 KiB), `brotli_enabled` and `zstd_enabled` for cached text (on; `gzip_enabled: false` turns all compression off), and the cache: ordered `cache.rules`, or the legacy extension list (on, 1 h), below.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | `waf`             | IP lists, malicious, ASN and GeoIP set rules, anti-bot and JA4 actions with `custom_user_agents` and `unverified_crawler_action`, path filter with `lfi`, `sqli` and `xss`, rate limits (100 requests in 10 s, then a challenge; 300, then a one-hour ban), per-path rate limits, `under_attack` overrides, and `paused`, which forwards everything without rules, challenges or Under Attack mode (bans still apply).                                                                                                                                                                                                                                                                                                                                     |
 | `challenge`       | `active_type` (`js_pow`, `total_basic`, `math`, `color`, `balloons`, `turnstile`), tiers, clearance lifetime (30 min), proof-of-work difficulty (each solved puzzle buys one clearance), and `page_language`, which overrides the global one for this domain's challenge and error pages.                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
@@ -936,6 +950,63 @@ by a private virtual link: a target installed with `make install` and run by sys
 the link, and an attacker. It needs `/dev/kvm` and `hping3`, and no root. `tests/deploy/vm-systemd.sh`
 uses the same guests to check the installation itself: the units, the account, its capabilities and
 its access to the maps.
+
+`tests/deploy/stress-test.sh` is the acceptance run for a release: the same two guests, with
+`stresskit` (`examples/stresskit.rs`: slow attacks, HTTP/2 frame abuse, QUIC and HTTP/3 floods, a
+browser-like botnet) and hping3 on the attacker, and a legitimate visitor probing over HTTP/1.1,
+HTTPS and HTTP/3, each from an address of its own. About 30 phases run in about 35 minutes, each
+from no bans and no Under Attack switch; `START_AT=<phase>` resumes at a phase, and `KERNEL=` and
+`MODULES=` boot a distro kernel. `stress-summary.py` prints the table and fails the run when a
+probe falls under 99 % in an L7 phase, a slow or idle connection outlives its limit by more than 5
+seconds, the botnet phase does not switch Under Attack on within `start_after_secs` + 5 seconds, an
+ICMP or XMAS flood is not dropped above 95 %, the target restarts or panics, or RSS does not come
+back within twice its idle level a minute after the HTTP/2 and HTTP/3 floods.
+`tests/deploy/xdp-pps.sh` measures XDP alone, with pktgen over a four-queue veth inside one guest.
+
+The private link between the guests carries about 260k packets a second, so a flood at full rate
+measures the link, not the target: XDP's own rate is what `xdp-pps.sh` reports (about 4.5 Mpps
+dropped on 4 vCPUs).
+
+### Stress acceptance, 2026-11-24
+
+`stress-test.sh` on an AMD Ryzen 9 7900X host, kernel 7.3, QEMU 11.1 and a release build; the target
+has 4 vCPUs and 4 GiB. 29 of its 31 criteria passed. The two that did not: RSS stayed at 401 MB a
+minute after the HTTP/2 and HTTP/3 floods, against 106 MB idle (plan.md S8), and fresh HTTPS
+connections failed for about 15 seconds after the restart in `reload-under-load`, while the SYN
+proxy answered no SYNs (plan.md S13). The packet floods are capped by the link, about 260k packets a
+second, and the probes suffer where a flood fills it. In `syn-closed-port` the kernel also answers
+every SYN with a reset, which the port firewall (plan.md N1) is to drop; `multi-vector` sends four
+floods at once.
+
+| Phase | Packets in/s | XDP drops/s | L7 CPU | L7 RSS | Probes OK (HTTP / HTTPS / HTTP/3) |
+| --- | --- | --- | --- | --- | --- |
+| idle | 95 | 0 | 1% | 106 MB | 124/124 / 124/124 / 124/124 |
+| slowloris | 2,617 | 0 | 2% | 227 MB | 125/125 / 124/124 / 125/125 |
+| idle-tls | 3,407 | 0 | 8% | 252 MB | 124/124 / 119/119 / 125/125 |
+| idle-tcp-one-source | 2,170 | 2,075 | 1% | 229 MB | 125/125 / 124/124 / 125/125 |
+| slow-body | 3,136 | 0 | 3% | 226 MB | 125/125 / 124/124 / 125/125 |
+| slow-read | 334 | 0 | 1% | 370 MB | 298/298 / 298/298 / 298/298 |
+| h2-rapid-reset | 34,130 | 919 | 30% | 195 MB | 124/124 / 119/119 / 124/124 |
+| h2-continuation | 148,092 | 0 | 89% | 213 MB | 96/96 / 88/89 / 123/123 |
+| h2-ping | 135,572 | 0 | 106% | 240 MB | 102/102 / 89/89 / 123/123 |
+| h2-settings | 130,070 | 0 | 106% | 271 MB | 106/106 / 89/89 / 123/123 |
+| h2-capacity | 75,404 | 0 | 341% | 300 MB | 120/120 / 103/103 / 119/119 |
+| h3-capacity | 92,189 | 0 | 322% | 330 MB | 118/118 / 122/122 / 122/122 |
+| quic-handshake-flood | 29,778 | 164 | 141% | 393 MB | 124/124 / 124/124 / 123/123 |
+| ack-flood | 263,352 | 263,297 | 1% | 398 MB | 67/68 / 59/60 / 93/93 |
+| rst-flood | 270,055 | 0 | 1% | 401 MB | 51/54 / 40/42 / 54/56 |
+| xmas-flood | 264,523 | 264,484 | 1% | 411 MB | 49/50 / 59/59 / 81/82 |
+| icmp-flood | 257,202 | 255,182 | 1% | 420 MB | 57/58 / 62/62 / 82/82 |
+| fragment-flood | 269,162 | 1 | 1% | 427 MB | 44/45 / 29/32 / 63/66 |
+| syn-closed-port | 136,900 | 0 | 0% | 437 MB | 1/13 / 1/13 / 1/13 |
+| udp-one-source-ports | 263,553 | 263,508 | 1% | 436 MB | 48/48 / 44/45 / 75/77 |
+| ack-one-source | 267,254 | 267,197 | 1% | 440 MB | 64/67 / 74/74 / 114/114 |
+| multi-vector | 159,247 | 81,681 | 1% | 430 MB | 1/13 / 1/13 / 1/13 |
+| botnet-cache-bust | 138,043 | 0 | 128% | 422 MB | 452/452 / 436/436 / 493/493 |
+| botnet-https | 115,443 | 0 | 193% | 442 MB | 293/293 / 301/303 / 368/368 |
+| origin-down | 88,156 | 0 | 155% | 434 MB | 124/124 / 123/123 / 124/124 |
+| reload-under-load | 91,532 | 0 | restart | 436 MB | 108/108 / 110/238 / 124/125 |
+| soak | 8,706 | 0 | 25% | 203 MB | 1491/1491 / 1488/1488 / 1491/1491 |
 
 ### 6.18
 

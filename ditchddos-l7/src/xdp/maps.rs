@@ -91,6 +91,8 @@ const BAN_ENTRY_SIZE: usize = 24;
 const XDP_LIMITS_SIZE: usize = 128;
 /// `xdp_limits.v6_prefix_bans_only`, after the fields of [`XdpLimitValues`].
 const PREFIX_BANS_ONLY_OFFSET: usize = 14 * 8;
+/// `xdp_limits.icmp_echo_total_pps`, after the flag.
+const ICMP_ECHO_TOTAL_OFFSET: usize = 15 * 8;
 /// How often the IPv6 ban map is walked to vouch that it holds prefix bans only.
 const PREFIX_VOUCH_INTERVAL: Duration = Duration::from_secs(60);
 const LIMIT_FIELDS: usize = 14;
@@ -866,14 +868,17 @@ impl XdpLimitValues {
             v6_prefix: fields[11],
             v6_max_ext: fields[12],
             v6_ban_prefix: fields[13],
+            icmp_echo_total_pps: 0,
         }
     }
 
-    /// Leaves the spare fields after the known ones as they were.
+    /// Leaves `v6_prefix_bans_only` as it was.
     fn write_into(&self, bytes: &mut [u8; XDP_LIMITS_SIZE]) {
         for (cell, value) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(self.fields()) {
             *cell = value.to_ne_bytes();
         }
+        bytes[ICMP_ECHO_TOTAL_OFFSET..ICMP_ECHO_TOTAL_OFFSET + 8]
+            .copy_from_slice(&self.icmp_echo_total_pps.to_ne_bytes());
     }
 
     fn from_bytes(bytes: &[u8; XDP_LIMITS_SIZE]) -> Self {
@@ -881,7 +886,12 @@ impl XdpLimitValues {
         for (field, cell) in fields.iter_mut().zip(bytes.as_chunks::<8>().0) {
             *field = u64::from_ne_bytes(*cell);
         }
-        Self::from_fields(fields)
+        let mut echo = [0; 8];
+        echo.copy_from_slice(&bytes[ICMP_ECHO_TOTAL_OFFSET..ICMP_ECHO_TOTAL_OFFSET + 8]);
+        Self {
+            icmp_echo_total_pps: u64::from_ne_bytes(echo),
+            ..Self::from_fields(fields)
+        }
     }
 }
 
@@ -2905,6 +2915,12 @@ mod tests {
             .collect();
         assert_eq!(
             fields.pop(),
+            Some("icmp_echo_total_pps"),
+            "the budget L7 writes by offset follows the flag"
+        );
+        assert_eq!(ICMP_ECHO_TOTAL_OFFSET, (fields.len()) * 8);
+        assert_eq!(
+            fields.pop(),
             Some("v6_prefix_bans_only"),
             "the flag L7 writes by offset follows the limits"
         );
@@ -2919,6 +2935,7 @@ mod tests {
 
         assert_eq!(fields.len(), LIMIT_FIELDS);
         let mut sorted_fields = fields.clone();
+        sorted_fields.push("icmp_echo_total_pps");
         sorted_fields.sort_unstable();
         assert_eq!(names, sorted_fields, "serde_json sorts the keys");
 
@@ -2971,11 +2988,12 @@ mod tests {
     }
 
     #[test]
-    fn writing_limits_keeps_the_spare_fields() {
+    fn writing_limits_keeps_the_prefix_flag_and_sets_the_echo_budget() {
         let mut bytes = [0xAB; XDP_LIMITS_SIZE];
         let values = XdpLimitValues {
             syn_pps: 500,
             v6_max_ext: 3,
+            icmp_echo_total_pps: 2000,
             ..XdpLimitValues::default()
         };
 
@@ -2983,9 +3001,10 @@ mod tests {
 
         assert_eq!(XdpLimitValues::from_bytes(&bytes), values);
         assert_eq!(
-            bytes[LIMIT_FIELDS * 8..],
-            [0xAB; XDP_LIMITS_SIZE - LIMIT_FIELDS * 8]
+            bytes[PREFIX_BANS_ONLY_OFFSET..ICMP_ECHO_TOTAL_OFFSET],
+            [0xAB; 8]
         );
+        assert_eq!(ICMP_ECHO_TOTAL_OFFSET + 8, XDP_LIMITS_SIZE);
     }
 
     #[test]

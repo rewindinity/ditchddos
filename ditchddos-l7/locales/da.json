@@ -2,6 +2,14 @@
   "language": "da",
   "name": "Dansk",
   "panel": {
+    "Echo requests from all sources, per second": "Ekkoanmodninger fra alle kilder pr. sekund",
+    "Now {count}. Empty derives it from the open file limit and memory. Past three quarters of it, idle and header timeouts are halved.": "Nu {count}. Tomt udleder det fra grænsen for åbne filer og hukommelsen. Over tre fjerdedele halveres tidsgrænserne for inaktivitet og headere.",
+    "Also before the response rate below applies.": "Gælder også, før svarhastigheden nedenfor træder i kraft.",
+    "Slowest response (bytes/s)": "Langsomste svar (B/s)",
+    "A client taking a response slower than this, over 30 seconds of waiting on it, has its connection reset. Waiting on the backend does not count. 0 is unlimited.": "En klient, der tager et svar langsommere end dette, målt over 30 sekunders venten på den, får sin forbindelse nulstillet. Venten på backenden tæller ikke. 0 er ubegrænset.",
+    "Slowest request body (bytes/s)": "Langsomste forespørgselskrop (B/s)",
+    "The average a request body must keep after its grace, or it gets a 408 and the connection is closed. 0 is unlimited.": "Det gennemsnit, en forespørgselskrop skal holde efter sin henstand, ellers får den 408, og forbindelsen lukkes. 0 er ubegrænset.",
+    "Request body grace (seconds)": "Henstand for forespørgselskrop (sekunder)",
     " Sampling started {since}, when the panel did.": " Målingen begyndte {since}, samtidig med panelet.",
     " Still growing.": " Vokser stadig.",
     " from RIPEstat": " fra RIPEstat",
@@ -2423,6 +2431,10 @@
     "{n} networks": {"one": "{n} netværk", "other": "{n} netværk"}
   },
   "server": {
+    "L3 flood passing XDP": "L3-flod, der passerer XDP",
+    "packets passed/s": "pakker sluppet igennem/s",
+    "Peak packets passed/s": "Højeste antal pakker sluppet igennem/s",
+    "Stopped share": "Andel stoppet",
     "**{domain}** challenges every visitor without a clearance, {trigger}, on {nodes}.": "**{domain}** udfordrer alle besøgende uden adgangsbevis, {trigger}, på {nodes}.",
     "**{domain}** is back to its usual protection on every node.": "**{domain}** er tilbage til sin sædvanlige beskyttelse på alle noder.",
     "**{name}** on {place} updated successfully.": "**{name}** på {place} blev opdateret.",

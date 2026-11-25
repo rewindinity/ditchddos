@@ -152,7 +152,9 @@ impl PostgresConfigStore {
         match row {
             Some(r) => {
                 let raw_json: String = r.try_get(0)?;
-                let mut parsed: DitchConfig = serde_json::from_str(&raw_json)?;
+                let (mut parsed, unknown): (DitchConfig, _) =
+                    super::parse_reporting_unknown(raw_json.as_bytes())?;
+                super::warn_unknown_keys(&unknown, "ditch_configs");
                 if parsed.database_config_url.is_none() {
                     parsed.database_config_url = Some(self.connection_url.clone());
                 }

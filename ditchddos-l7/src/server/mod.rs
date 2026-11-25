@@ -38,7 +38,7 @@ pub use handler::{
     BodyError, DefaultL7Handler, FnRequestHandler, ReqBody, RequestHandler, RespBody,
     empty_response_body, full_response_body,
 };
-pub use limits::raise_nofile_limit;
+pub use limits::{effective_max_connections, raise_nofile_limit};
 pub use metadata::{ClientAddress, ConnectionMetadata, RequestContext, TransportSecurity};
 
 pub const DEFAULT_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -93,6 +93,7 @@ pub struct L7ServerBuilder {
     https_bind_override: Option<SocketAddr>,
     quic_cids: Option<QuicCidKeys>,
     under_attack: Option<UnderAttack>,
+    detector_baselines: Option<std::path::PathBuf>,
 }
 
 impl L7ServerBuilder {
@@ -118,6 +119,7 @@ impl L7ServerBuilder {
             https_bind_override: None,
             quic_cids: None,
             under_attack: None,
+            detector_baselines: None,
         }
     }
 
@@ -166,7 +168,15 @@ impl L7ServerBuilder {
             .error_pages(runtime.error_pages.clone())
             .telemetry(Telemetry::postgres())
             .quic_cids(runtime.quic_cids.clone())
-            .under_attack(runtime.under_attack.clone()))
+            .under_attack(runtime.under_attack.clone())
+            .detector_baselines(runtime.layout.detector_baselines_file()))
+    }
+
+    /// Where the attack detector keeps what it learnt across restarts.
+    #[must_use]
+    pub fn detector_baselines(mut self, path: std::path::PathBuf) -> Self {
+        self.detector_baselines = Some(path);
+        self
     }
 
     #[must_use]
@@ -377,6 +387,7 @@ impl L7ServerBuilder {
             self.config_engine.clone(),
             self.detection_bans,
             under_attack.clone(),
+            self.detector_baselines,
         );
 
         let quic_port = https_udp_addr.port();

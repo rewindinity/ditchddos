@@ -223,7 +223,8 @@ function listenersSection(settings, reload) {
       "div.field-grid",
       field(t("Open connections in all"), input(draft.max_connections ?? "", (value) => {
         draft.max_connections = value.trim() === "" ? null : Number(value);
-      }, { type: "number", min: 1, placeholder: t("From the open file limit") })),
+      }, { type: "number", min: 1, placeholder: t("From the open file limit") }),
+      t("Now {count}. Empty derives it from the open file limit and memory. Past three quarters of it, idle and header timeouts are halved.", { count: settings.max_connections_effective })),
       number(draft, "max_connections_per_ip", t("Per address or IPv6 /{client_prefix}", { client_prefix: settings.ipv6.client_prefix }), t("0 is unlimited. Trusted proxies are exempt.")),
       number(draft.connection_flood_ban, "factor", t("Ban after refusals of"), t("Times the per-address limit within 10 seconds. 0 is off.")),
       number(draft.connection_flood_ban, "ban_secs", t("Flood ban length (seconds)")),

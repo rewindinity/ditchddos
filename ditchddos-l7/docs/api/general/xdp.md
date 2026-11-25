@@ -94,6 +94,7 @@ values.
 | `syn_pps`, `syn_burst` | `200`, `400` | SYNs per source (`preset_synflood`) |
 | `icmp_pps`, `icmp_burst` | `100`, `200` | ICMP per source (`preset_icmp`) |
 | `icmp_errors` | `false` | Count ICMP error messages too |
+| `icmp_echo_total_pps` | `2000` | Echo requests per second from all sources together (`preset_icmp`); `0` off |
 | `frag_pps`, `frag_burst` | `100`, `200` | Fragments per source (`preset_fragment`) |
 | `amp_ports` | built-in list | UDP source ports treated as reflectors (`preset_anti_amp`) |
 | `amp_ephemeral` | `null` | First ephemeral port; `null` reads `ip_local_port_range` |

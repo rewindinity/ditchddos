@@ -933,10 +933,32 @@ async fn an_interrupted_sync_is_finished_by_the_next_round() {
     assert_eq!(worker.country_of("192.0.2.1").as_deref(), Some("PL"));
 }
 
+/// A free port below `ip_local_port_range`, which no connection is given as its source port. A
+/// port the kernel picked would be free for the next outgoing connection of any test in this
+/// binary to take while the worker that owned it is down, and its restart would then fail to bind.
+fn port_outside_the_ephemeral_range() -> u16 {
+    let floor = fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+        .ok()
+        .and_then(|range| range.split_whitespace().next()?.parse::<u16>().ok())
+        .unwrap_or(32768);
+    let span = floor.saturating_sub(10_000).max(1);
+    let start = 10_000 + (std::process::id() as u16 % span);
+    (0..span)
+        .map(|offset| 10_000 + (start - 10_000 + offset) % span)
+        .find(|port| std::net::TcpListener::bind(("127.0.0.1", *port)).is_ok())
+        .expect("a free port below the ephemeral range")
+}
+
 #[tokio::test]
 async fn a_node_that_was_down_catches_up_and_does_not_hold_back_the_others() {
     let healthy = Worker::start("edge-1").await;
-    let late = Worker::start("edge-2").await;
+    let port = port_outside_the_ephemeral_range();
+    let late = Worker::start_with(
+        "edge-2",
+        |config, _| config.cluster.api_bind = format!("127.0.0.1:{port}"),
+        "http",
+    )
+    .await;
     let late_url = late.url.clone();
     let late_bind = late.api.local_addr();
     let panel = Panel::new(&[&healthy, &late]);
@@ -1618,10 +1640,12 @@ async fn tls_12_is_not_offered_on_the_cluster_channel() {
 
     let mut roots = rustls::RootCertStore::empty();
     let ca: rustls::pki_types::CertificateDer<'static> =
-        rustls_pemfile::certs(&mut authority.pem.as_bytes())
-            .next()
-            .expect("ca")
-            .expect("pem");
+        <rustls::pki_types::CertificateDer as rustls::pki_types::pem::PemObject>::pem_slice_iter(
+            authority.pem.as_bytes(),
+        )
+        .next()
+        .expect("ca")
+        .expect("pem");
     roots.add(ca).expect("root");
     let client = rustls::ClientConfig::builder_with_provider(ring_crypto_provider())
         .with_protocol_versions(&[&rustls::version::TLS12])

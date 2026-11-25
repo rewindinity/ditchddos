@@ -146,7 +146,11 @@ struct xdp_limits {
 	 * while v6_ban_prefix is 0 or 128, when the flag is not obeyed.
 	 */
 	__u64 v6_prefix_bans_only;
-	__u64 reserved[1];
+	/*
+	 * Echo requests from every source together, so that a random-source flood is not answered
+	 * one reply per packet. Was spare before, so an older writer leaves it at 0, which is off.
+	 */
+	__u64 icmp_echo_total_pps;
 };
 
 /*
@@ -277,6 +281,7 @@ struct quic_cid_key {
 	__u8 cid[QUIC_CID_LEN];
 };
 
+/* One host-wide budget: the SYN-ACKs of the SYN proxy, or the echo requests answered. */
 struct synack_budget {
 	__s64 tokens;
 	__u64 last_refill_ns;

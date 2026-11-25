@@ -49,6 +49,7 @@ pub fn validate_config(config: &DitchConfig) -> Result<(), String> {
             .resolve(&config.scan_protection)
             .validate(&format!("{}: scan_protection", domain.domain))?;
         crate::config::validate_cache(&domain.optimization, &domain.domain)?;
+        domain.limits.validate(&domain.domain)?;
         if let crate::config::ErrorPageConfig::CustomHtml { templates } = &domain.error_pages {
             for (status, path) in templates {
                 if !path

@@ -209,8 +209,10 @@ impl Panel {
             (body, Vec::new())
         };
 
-        let mut config: DitchConfig = serde_json::from_slice(&config_bytes)
-            .map_err(|err| Refusal::unprocessable(format!("config.json: {err}")))?;
+        let (mut config, unknown): (DitchConfig, _) =
+            crate::config::parse_reporting_unknown(&config_bytes)
+                .map_err(|err| Refusal::unprocessable(format!("config.json: {err}")))?;
+        super::api::refuse_unknown_keys(&unknown)?;
         let current = self.context.engine.snapshot();
         restore(&mut config, &current);
         if keep_node {

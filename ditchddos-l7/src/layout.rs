@@ -388,6 +388,18 @@ impl DirectoryLayout {
         self.state_dir.join(UNDER_ATTACK_LOCAL_FILE)
     }
 
+    /// The attack detector's learnt normal rates, node-local and never synced.
+    #[must_use]
+    pub fn detector_baselines_file(&self) -> PathBuf {
+        self.state_dir.join("detector-baselines.json")
+    }
+
+    /// The Under Attack switches the notifier has announced, so a restart does not repeat them.
+    #[must_use]
+    pub fn under_attack_announced_file(&self) -> PathBuf {
+        self.state_dir.join("under-attack-announced.json")
+    }
+
     /// The `0700` state directory is what keeps it to the account running DitchDDoS.
     #[must_use]
     pub fn control_socket(&self) -> PathBuf {

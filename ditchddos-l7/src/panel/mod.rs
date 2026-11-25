@@ -261,7 +261,8 @@ impl PanelServer {
             channels,
         )
         .with_under_attack(under_attack.clone())
-        .with_reports(report_store.clone());
+        .with_reports(report_store.clone())
+        .with_announced_file(context.layout.under_attack_announced_file());
         let notifier_service = notifier.spawn();
 
         let context_engine = context.engine.clone();

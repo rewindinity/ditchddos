@@ -1,7 +1,7 @@
 use bytes::Bytes;
 use http::header::{CONTENT_TYPE, HeaderValue};
 use http::{Request, Response, StatusCode};
-use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
+use http_body_util::Full;
 use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
@@ -90,15 +90,15 @@ pub(crate) fn reply(outcome: Result<impl Serialize, Refusal>) -> ApiResponse {
 }
 
 pub(crate) async fn read_body(body: Incoming, limit: usize) -> Result<Bytes, Refusal> {
-    let collect = Limited::new(body, limit).collect();
-    match tokio::time::timeout(BODY_TIMEOUT, collect).await {
-        Ok(Ok(collected)) => Ok(collected.to_bytes()),
-        Ok(Err(err)) if err.downcast_ref::<LengthLimitError>().is_some() => Err(Refusal::new(
+    use crate::proxy::body_limit::{BodyPace, CollectError, collect_paced};
+    match collect_paced(body, limit, BodyPace::DEFAULT, BODY_TIMEOUT).await {
+        Ok(bytes) => Ok(bytes),
+        Err(CollectError::TooLarge) => Err(Refusal::new(
             StatusCode::PAYLOAD_TOO_LARGE,
             format!("body exceeds {limit} bytes"),
         )),
-        Ok(Err(err)) => Err(Refusal::bad_request(err)),
-        Err(_) => Err(Refusal::new(
+        Err(CollectError::Stream) => Err(Refusal::bad_request("the body could not be read")),
+        Err(CollectError::TimedOut) => Err(Refusal::new(
             StatusCode::REQUEST_TIMEOUT,
             "timed out reading the body",
         )),

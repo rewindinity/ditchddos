@@ -2,7 +2,7 @@ use crate::config::{CONNECTION_FLOOD_WINDOW_SECS, ListenerConfig};
 use crate::waf::{BanPreset, BanRequest, BanSink, NoopBanSink, rate_bucket};
 use dashmap::DashMap;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
@@ -11,6 +11,60 @@ use tracing::{info, warn};
 /// Kept free for files, IP sets, the panel and the cluster API.
 const RESERVED_DESCRIPTORS: usize = 256;
 const MIN_DERIVED_CONNECTIONS: usize = 64;
+/// Measured with 2000 idle TLS connections: about 50 KiB each over HTTP/1.1 and 37 KiB over
+/// HTTP/2, before any response buffers.
+const CONNECTION_BYTES: u64 = 64 * 1024;
+/// Open connections may take this share of the node's memory, the cgroup's limit where one is set.
+const CONNECTION_MEMORY_SHARE: u64 = 2;
+/// Past this share of the budget, idle and header timeouts are halved; below the second, restored.
+const PRESSURE_ON: (usize, usize) = (3, 4);
+const PRESSURE_OFF: (usize, usize) = (7, 10);
+
+/// Whether open connections fill most of the budget, so idle ones should make room sooner.
+#[derive(Default)]
+pub(crate) struct Pressure {
+    on: AtomicBool,
+    /// Wakes idle connections so that they pick up the new timeouts.
+    pub(crate) changed: tokio::sync::Notify,
+}
+
+impl Pressure {
+    pub(crate) fn is_on(&self) -> bool {
+        self.on.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn force(&self, on: bool) {
+        self.set(on, 0, 0);
+    }
+
+    fn set(&self, on: bool, open: usize, max: usize) {
+        if self.on.swap(on, Ordering::AcqRel) == on {
+            return;
+        }
+        if on {
+            warn!(
+                open,
+                max, "Open connections near the budget; halving idle and header timeouts"
+            );
+        } else {
+            info!(
+                open,
+                max, "Open connections back under the budget; usual timeouts"
+            );
+        }
+        self.changed.notify_waiters();
+    }
+}
+
+/// The connection budget in force: `listeners.max_connections`, or what the open file limit and
+/// memory allow.
+#[must_use]
+pub fn effective_max_connections(listeners: &ListenerConfig) -> usize {
+    listeners
+        .max_connections
+        .unwrap_or_else(derived_max_connections)
+}
 
 /// One permit for every static file a request streams and every backend socket opened for one.
 /// HTTP/2 and HTTP/3 streams multiply these past what counting connections bounds, so they get
@@ -112,6 +166,9 @@ pub(crate) struct ConnectionLimiter {
     per_ip: DashMap<IpAddr, PerIp>,
     handshakes: AtomicUsize,
     derived_max: usize,
+    /// The budget the last admission was held to, for leaving pressure as connections close.
+    max: AtomicUsize,
+    pressure: Arc<Pressure>,
     bans: Arc<dyn BanSink>,
 }
 
@@ -128,6 +185,8 @@ impl ConnectionLimiter {
             per_ip: DashMap::new(),
             handshakes: AtomicUsize::new(0),
             derived_max: derived_max_connections(),
+            max: AtomicUsize::new(usize::MAX),
+            pressure: Arc::default(),
             bans,
         }
     }
@@ -140,9 +199,16 @@ impl ConnectionLimiter {
         trusted_proxy: bool,
     ) -> Result<ConnectionSlot, Refusal> {
         let max = limits.max_connections.unwrap_or(self.derived_max);
-        if self.tcp_open.fetch_add(1, Ordering::AcqRel) >= max {
+        self.max.store(max, Ordering::Relaxed);
+        let open = self.tcp_open.fetch_add(1, Ordering::AcqRel);
+        if open >= max {
             self.tcp_open.fetch_sub(1, Ordering::AcqRel);
             return Err(Refusal::Total);
+        }
+        if !self.pressure.is_on()
+            && (open + 1).saturating_mul(PRESSURE_ON.1) >= max.saturating_mul(PRESSURE_ON.0)
+        {
+            self.pressure.set(true, open + 1, max);
         }
 
         let taken = if trusted_proxy {
@@ -262,6 +328,10 @@ pub(crate) struct ConnectionSlot {
 }
 
 impl ConnectionSlot {
+    pub(crate) fn pressure(&self) -> Arc<Pressure> {
+        Arc::clone(&self.limiter.pressure)
+    }
+
     /// Counts the connection toward the client a PROXY protocol header named.
     pub(crate) fn claim_client(
         &mut self,
@@ -278,7 +348,12 @@ impl ConnectionSlot {
 impl Drop for ConnectionSlot {
     fn drop(&mut self) {
         if self.tcp {
-            self.limiter.tcp_open.fetch_sub(1, Ordering::AcqRel);
+            let open = self.limiter.tcp_open.fetch_sub(1, Ordering::AcqRel) - 1;
+            let max = self.limiter.max.load(Ordering::Relaxed);
+            let pressure = &self.limiter.pressure;
+            if pressure.is_on() && open * PRESSURE_OFF.1 < max.saturating_mul(PRESSURE_OFF.0) {
+                pressure.set(false, open, max);
+            }
         }
         if let Some(bucket) = self.bucket {
             self.limiter.per_ip.remove_if_mut(&bucket, |_, entry| {
@@ -306,9 +381,31 @@ fn nofile_limit() -> Option<libc::rlimit> {
     (unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) } == 0).then_some(limit)
 }
 
-/// A proxied connection also holds a backend socket, so half of what the reserve leaves.
+/// A proxied connection also holds a backend socket, so half of what the reserve leaves, and no
+/// more than memory holds.
 fn derived_max_connections() -> usize {
-    (soft_nofile().saturating_sub(RESERVED_DESCRIPTORS) / 2).max(MIN_DERIVED_CONNECTIONS)
+    let by_files = soft_nofile().saturating_sub(RESERVED_DESCRIPTORS) / 2;
+    let by_memory = memory_bytes().map_or(usize::MAX, |bytes| {
+        usize::try_from(bytes / CONNECTION_MEMORY_SHARE / CONNECTION_BYTES).unwrap_or(usize::MAX)
+    });
+    by_files.min(by_memory).max(MIN_DERIVED_CONNECTIONS)
+}
+
+/// The cgroup's `memory.max` when set, else the host's memory.
+fn memory_bytes() -> Option<u64> {
+    let cgroup = std::fs::read_to_string("/proc/self/cgroup")
+        .ok()
+        .and_then(|groups| {
+            let path = groups.lines().find_map(|line| line.strip_prefix("0::"))?;
+            std::fs::read_to_string(format!("/sys/fs/cgroup{}/memory.max", path.trim())).ok()
+        })
+        .and_then(|max| max.trim().parse::<u64>().ok());
+    cgroup.or_else(|| {
+        let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+        let line = meminfo.lines().find(|line| line.starts_with("MemTotal:"))?;
+        let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+        Some(kib * 1024)
+    })
 }
 
 /// Raises the soft `RLIMIT_NOFILE` to the hard limit. The default soft limit of 1024 would cap the
@@ -392,6 +489,47 @@ mod tests {
 
         drop(first);
         assert!(limiter.admit_tcp(ip("192.0.2.3"), &limits, false).is_ok());
+    }
+
+    #[test]
+    fn three_quarters_of_the_budget_turns_pressure_on_and_seven_tenths_off() {
+        let limiter = Arc::new(ConnectionLimiter::default());
+        let limits = limits(20, 0);
+        let mut held: Vec<ConnectionSlot> = (0..14)
+            .map(|n| {
+                limiter
+                    .admit_tcp(ip(&format!("192.0.2.{n}")), &limits, false)
+                    .expect("admitted")
+            })
+            .collect();
+        assert!(!limiter.pressure.is_on());
+        held.push(
+            limiter
+                .admit_tcp(ip("192.0.2.200"), &limits, false)
+                .expect("fifteenth"),
+        );
+        assert!(limiter.pressure.is_on());
+
+        held.truncate(14);
+        assert!(limiter.pressure.is_on(), "held until well under");
+        held.truncate(13);
+        assert!(!limiter.pressure.is_on());
+    }
+
+    #[test]
+    fn the_derived_budget_is_bounded_by_memory_and_files() {
+        let derived = derived_max_connections();
+        assert!(derived >= MIN_DERIVED_CONNECTIONS);
+        assert!(derived <= soft_nofile().max(MIN_DERIVED_CONNECTIONS));
+        if let Some(bytes) = memory_bytes() {
+            let by_memory = bytes / CONNECTION_MEMORY_SHARE / CONNECTION_BYTES;
+            assert!(derived as u64 <= by_memory.max(MIN_DERIVED_CONNECTIONS as u64));
+        }
+        assert_eq!(effective_max_connections(&limits(7, 0)), 7);
+        assert_eq!(
+            effective_max_connections(&ListenerConfig::default()),
+            derived
+        );
     }
 
     #[test]

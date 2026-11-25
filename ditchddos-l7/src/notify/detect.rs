@@ -11,8 +11,9 @@ use crate::waf::{WafDecision, WafVerdict};
 use dashmap::DashMap;
 use http::Request;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::IpAddr;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -28,6 +29,9 @@ const SAMPLES_PER_SEC: u64 = 1000;
 const MAX_SAMPLED_PATH_BYTES: usize = 256;
 /// The moving average follows normal traffic over about ten minutes.
 const BASELINE_SECS: f64 = 600.0;
+/// A young average counts this many quiet seconds as already seen, so a ramp cannot pull it up at
+/// half its own speed and hide under the multiplier.
+const WARMUP_SECS: f64 = 60.0;
 const BAN_WINDOW_SECS: usize = 60;
 const ENDED_KEPT: usize = 32;
 /// Long enough for a panel that was briefly unreachable to still see how an incident ended.
@@ -49,7 +53,10 @@ pub struct Rates {
     pub blocked_rps: u64,
     pub challenged_rps: u64,
     pub bans_per_min: u64,
+    /// Packets XDP dropped.
     pub pps: u64,
+    /// Packets XDP let through.
+    pub passed_pps: u64,
 }
 
 impl Rates {
@@ -60,6 +67,7 @@ impl Rates {
             challenged_rps: self.challenged_rps.max(other.challenged_rps),
             bans_per_min: self.bans_per_min.max(other.bans_per_min),
             pps: self.pps.max(other.pps),
+            passed_pps: self.passed_pps.max(other.passed_pps),
         }
     }
 
@@ -70,8 +78,24 @@ impl Rates {
             challenged_rps: self.challenged_rps.saturating_add(other.challenged_rps),
             bans_per_min: self.bans_per_min.saturating_add(other.bans_per_min),
             pps: self.pps.saturating_add(other.pps),
+            passed_pps: self.passed_pps.saturating_add(other.passed_pps),
         }
     }
+}
+
+/// Which measure first went over its threshold, so that a notice names what it shows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Trigger {
+    /// Requests a second over the threshold.
+    #[default]
+    Requests,
+    /// The share the WAF dropped or challenged, over `blocked_ratio`.
+    Stopped,
+    /// Packets XDP dropped a second.
+    Dropped,
+    /// Packets XDP let through a second, over the learnt level.
+    Passed,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,8 +162,13 @@ pub struct Incident {
     pub started_at: u64,
     pub ended_at: Option<u64>,
     pub updated_at: u64,
-    /// Requests a second for L7, dropped packets a second for L3.
+    /// In the unit of `trigger`: requests or packets a second; for `stopped`, `stopped_pct`.
     pub threshold: u64,
+    #[serde(default)]
+    pub trigger: Trigger,
+    /// For a `stopped` trigger, the share in percent that counts as an attack.
+    #[serde(default)]
+    pub stopped_pct: u64,
     pub current: Rates,
     pub peak: Rates,
     pub totals: Totals,
@@ -352,6 +381,8 @@ struct Accumulated {
     recent: VecDeque<Second>,
     /// Frozen when the rate first went over it, so the attack does not raise its own bar.
     threshold: f64,
+    trigger: Trigger,
+    stopped_pct: u64,
 }
 
 struct DomainTrack {
@@ -377,6 +408,8 @@ struct L3Track {
 
 struct TickState {
     domains: HashMap<String, DomainTrack>,
+    /// Baselines read from disk, taken by each track when it starts.
+    restored: HashMap<String, SavedBaseline>,
     l3: L3Track,
     ended: VecDeque<Incident>,
     sequence: u64,
@@ -447,6 +480,7 @@ impl AttackDetector {
                 ip_sets,
                 state: Mutex::new(TickState {
                     domains: HashMap::new(),
+                    restored: HashMap::new(),
                     l3: L3Track {
                         last: None,
                         baseline: 0.0,
@@ -578,18 +612,25 @@ impl AttackDetector {
         };
         let detection = &config.notifications.attack_detection;
         let state = &mut *state;
+        // A domain learns from its quiet seconds too, so its first request is not its first sample.
+        for domain in &config.domains {
+            if !self.inner.domains.contains_key(&domain.domain) {
+                self.counters(&domain.domain);
+            }
+        }
 
         for entry in &self.inner.domains {
             let counters = entry.value();
             // What arrived before the first tick spans an unknown time, so it is no rate.
             let Some(track) = state.domains.get_mut(entry.key()) else {
+                let restored = state.restored.remove(entry.key()).unwrap_or_default();
                 state.domains.insert(
                     entry.key().clone(),
                     DomainTrack {
                         counters: Arc::clone(counters),
                         last: counters.read(),
-                        baseline: 0.0,
-                        samples: 0,
+                        baseline: restored.baseline,
+                        samples: restored.samples,
                         bans: [0; BAN_WINDOW_SECS],
                         ban_cell: 0,
                         lifecycle: Lifecycle::default(),
@@ -639,6 +680,70 @@ impl AttackDetector {
         }
     }
 
+    /// Entries older than the average's own memory, or for domains no longer configured, are
+    /// left out.
+    pub fn restore(&self, saved: SavedBaselines, config: &DitchConfig, now: u64) {
+        let Ok(mut state) = self.inner.state.lock() else {
+            return;
+        };
+        let fresh = |entry: &SavedBaseline| {
+            entry.saved_at <= now
+                && as_f64(now - entry.saved_at) <= BASELINE_SECS
+                && entry.baseline.is_finite()
+                && entry.baseline >= 0.0
+        };
+        for (name, entry) in saved.domains {
+            if !fresh(&entry) || !config.domains.iter().any(|d| d.domain == name) {
+                continue;
+            }
+            match state.domains.get_mut(&name) {
+                Some(track) if !track.lifecycle.is_active() && track.samples < entry.samples => {
+                    track.baseline = entry.baseline;
+                    track.samples = entry.samples;
+                }
+                Some(_) => {}
+                None => {
+                    state.restored.insert(name, entry);
+                }
+            }
+        }
+        if let Some(entry) = saved.l3.filter(|entry| fresh(entry))
+            && !state.l3.lifecycle.is_active()
+            && state.l3.samples < entry.samples
+        {
+            state.l3.baseline = entry.baseline;
+            state.l3.samples = entry.samples;
+        }
+    }
+
+    /// Learning stops while an incident is open, so this is the level from before an attack.
+    #[must_use]
+    pub fn baselines(&self, now: u64) -> SavedBaselines {
+        let Ok(state) = self.inner.state.lock() else {
+            return SavedBaselines::default();
+        };
+        let entry = |baseline: f64, samples: u64| SavedBaseline {
+            baseline,
+            samples,
+            saved_at: now,
+        };
+        SavedBaselines {
+            domains: state
+                .domains
+                .iter()
+                .filter(|(_, track)| track.samples > 0)
+                .map(|(name, track)| (name.clone(), entry(track.baseline, track.samples)))
+                .chain(
+                    state
+                        .restored
+                        .iter()
+                        .map(|(name, saved)| (name.clone(), saved.clone())),
+                )
+                .collect(),
+            l3: (state.l3.samples > 0).then(|| entry(state.l3.baseline, state.l3.samples)),
+        }
+    }
+
     /// The country and network of an address, from the loaded sets.
     #[must_use]
     pub fn locate(&self, ip: IpAddr) -> (Option<String>, Option<String>) {
@@ -670,6 +775,46 @@ impl AttackDetector {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SavedBaseline {
+    pub baseline: f64,
+    pub samples: u64,
+    pub saved_at: u64,
+}
+
+/// What `state/detector-baselines.json` holds, so a restart during an attack does not learn the
+/// attack as normal.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SavedBaselines {
+    #[serde(default)]
+    pub domains: BTreeMap<String, SavedBaseline>,
+    #[serde(default)]
+    pub l3: Option<SavedBaseline>,
+}
+
+impl SavedBaselines {
+    /// A missing or unreadable file is an empty one: the detector then learns from zero.
+    #[must_use]
+    pub fn read(path: &Path) -> Self {
+        match std::fs::read(path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|err| {
+                tracing::warn!(path = %path.display(), %err, "Ignoring unreadable detector baselines");
+                Self::default()
+            }),
+            Err(_) => Self::default(),
+        }
+    }
+
+    pub fn write(&self, path: &Path) -> std::io::Result<()> {
+        let bytes = serde_json::to_vec(self).map_err(std::io::Error::other)?;
+        crate::cluster::files::atomic_write(path, &bytes)
+    }
+}
+
+fn learn_weight(samples: u64) -> f64 {
+    (1.0 / (as_f64(samples) + WARMUP_SECS)).max(1.0 - (-1.0 / BASELINE_SECS).exp())
+}
+
 fn next_id(sequence: &mut u64, started_at: u64) -> String {
     *sequence += 1;
     format!("{started_at}-{sequence}")
@@ -695,16 +840,25 @@ impl DomainTrack {
         }
     }
 
-    fn pressure(&self, rates: &Rates, threshold: f64, thresholds: &DomainThresholds) -> f64 {
+    fn pressure(
+        &self,
+        rates: &Rates,
+        threshold: f64,
+        thresholds: &DomainThresholds,
+    ) -> (f64, Trigger) {
         let rps = as_f64(rates.rps);
         let by_rate = rps / threshold.max(1.0);
         if thresholds.mode == DetectionMode::Fixed || rates.rps == 0 {
-            return by_rate;
+            return (by_rate, Trigger::Requests);
         }
         let stopped = as_f64(rates.blocked_rps + rates.challenged_rps) / rps;
         let by_share = (rps / as_f64(thresholds.min_rps.max(1)))
             .min(stopped / thresholds.blocked_ratio.get().max(0.001));
-        by_rate.max(by_share)
+        if by_share > by_rate {
+            (by_share, Trigger::Stopped)
+        } else {
+            (by_rate, Trigger::Requests)
+        }
     }
 
     fn step(
@@ -731,7 +885,7 @@ impl DomainTrack {
             blocked_rps: delta.blocked,
             challenged_rps: delta.challenged,
             bans_per_min: self.bans.iter().sum(),
-            pps: 0,
+            ..Rates::default()
         };
         self.counters
             .sampling
@@ -742,19 +896,16 @@ impl DomainTrack {
         let threshold = if learning {
             self.threshold(thresholds)
         } else {
-            self.acc.threshold
+            // A raised `min_rps` can still end an incident opened under the old one.
+            self.acc.threshold.max(as_f64(thresholds.min_rps))
         };
-        let pressure = if self.samples == 0 && thresholds.mode == DetectionMode::Baseline {
-            0.0
-        } else {
-            self.pressure(&rates, threshold, thresholds)
-        };
+        // With nothing learnt the bar is `min_rps`, so a flood that is a domain's first traffic
+        // still counts.
+        let (pressure, trigger) = self.pressure(&rates, threshold, thresholds);
 
         if learning && pressure < 1.0 {
             self.samples += 1;
-            // A plain mean until the average has seen enough seconds to stand on.
-            let weight = (1.0 / as_f64(self.samples)).max(1.0 - (-1.0 / BASELINE_SECS).exp());
-            self.baseline += weight * (as_f64(rates.rps) - self.baseline);
+            self.baseline += learn_weight(self.samples) * (as_f64(rates.rps) - self.baseline);
         }
 
         let was_active = self.lifecycle.is_active();
@@ -767,6 +918,8 @@ impl DomainTrack {
         if !was_active && self.lifecycle.is_active() {
             self.acc = Accumulated {
                 threshold,
+                trigger,
+                stopped_pct: as_u64(thresholds.blocked_ratio.get() * 100.0),
                 ..Accumulated::default()
             };
             self.counters.sampling.hot.store(true, Ordering::Relaxed);
@@ -827,12 +980,18 @@ impl DomainTrack {
             .lock()
             .map(|hitters| (hitters.lists(), hitters.clients.top(CLIENTS_LISTED)))
             .unwrap_or_default();
-        let stopped = self.acc.totals.blocked + self.acc.totals.challenged;
+        let totals = &self.acc.totals;
+        // The heaviest sampled rule names the layer; without one, the largest of what was done.
         let layer = match top.rules.first() {
-            Some(rule) if stopped.saturating_mul(10) >= self.acc.totals.requests => {
-                layer_of(&rule.key).to_string()
+            Some(rule) => layer_of(&rule.key).to_string(),
+            None if totals.blocked + totals.challenged + totals.bans == 0 => {
+                "none: requests reached the backend".to_string()
             }
-            _ => "none: requests reached the backend".to_string(),
+            None if totals.bans >= totals.blocked && totals.bans >= totals.challenged => {
+                "bans".to_string()
+            }
+            None if totals.challenged >= totals.blocked => "challenges".to_string(),
+            None => "WAF rules".to_string(),
         };
         Some(Incident {
             id: open.id.clone(),
@@ -843,6 +1002,8 @@ impl DomainTrack {
             ended_at: None,
             updated_at: now,
             threshold: as_u64(self.acc.threshold),
+            trigger: self.acc.trigger,
+            stopped_pct: self.acc.stopped_pct,
             current: self.acc.current,
             peak: self.acc.peak,
             totals: self.acc.totals,
@@ -881,22 +1042,24 @@ impl L3Track {
             .saturating_sub(last.get(passed_slot).copied().unwrap_or_default());
         let rates = Rates {
             pps,
+            passed_pps: passed,
             ..Rates::default()
         };
         let threshold = as_f64(detection.xdp_min_pps);
         // A flood the filter lets through, such as one spread thinly over many sources, shows only
         // as passed packets. Fixed mode keeps to drops, as it has no baseline.
-        let passing = detection.mode == DetectionMode::Baseline && self.samples > 0;
+        let passing = detection.mode == DetectionMode::Baseline;
         let passed_threshold = threshold.max(self.baseline * detection.baseline_multiplier.get());
-        let pressure = (as_f64(pps) / threshold.max(1.0)).max(if passing {
+        let by_drops = as_f64(pps) / threshold.max(1.0);
+        let by_passed = if passing {
             as_f64(passed) / passed_threshold.max(1.0)
         } else {
             0.0
-        });
+        };
+        let pressure = by_drops.max(by_passed);
         if !self.lifecycle.is_active() && pressure < 1.0 {
             self.samples += 1;
-            let weight = (1.0 / as_f64(self.samples)).max(1.0 - (-1.0 / BASELINE_SECS).exp());
-            self.baseline += weight * (as_f64(passed) - self.baseline);
+            self.baseline += learn_weight(self.samples) * (as_f64(passed) - self.baseline);
         }
 
         let was_active = self.lifecycle.is_active();
@@ -907,8 +1070,14 @@ impl L3Track {
             detection.end_after_secs,
         );
         if !was_active && self.lifecycle.is_active() {
+            let (threshold, trigger) = if by_passed > by_drops {
+                (passed_threshold, Trigger::Passed)
+            } else {
+                (threshold, Trigger::Dropped)
+            };
             self.acc = Accumulated {
                 threshold,
+                trigger,
                 ..Accumulated::default()
             };
             self.presets.clear();
@@ -979,6 +1148,8 @@ impl L3Track {
             ended_at: None,
             updated_at: now,
             threshold: as_u64(self.acc.threshold),
+            trigger: self.acc.trigger,
+            stopped_pct: 0,
             current: self.acc.current,
             peak: self.acc.peak,
             totals: self.acc.totals,
@@ -1039,6 +1210,23 @@ mod tests {
                 preset: crate::waf::BanPreset::DitchDdos,
             },
         }
+    }
+
+    /// A node that already learnt `rps` before the test starts.
+    fn warm(detector: &AttackDetector, config: &DitchConfig, rps: f64, pps: Option<f64>, now: u64) {
+        let entry = |baseline| SavedBaseline {
+            baseline,
+            samples: 600,
+            saved_at: now,
+        };
+        detector.restore(
+            SavedBaselines {
+                domains: BTreeMap::from([("a.example".to_owned(), entry(rps))]),
+                l3: pps.map(entry),
+            },
+            config,
+            now,
+        );
     }
 
     fn send(
@@ -1162,6 +1350,7 @@ mod tests {
         let detector = AttackDetector::default();
         let passed = crate::xdp::STAT_PASSED as usize;
         let mut counters = vec![0u64; 32];
+        warm(&detector, &config, 0.0, Some(3000.0), 0);
 
         detector.tick(&config, 0, Some(&counters));
         for second in 1..=30 {
@@ -1187,6 +1376,7 @@ mod tests {
             "start_after_secs": 2, "end_after_secs": 2
         }));
         let detector = AttackDetector::default();
+        warm(&detector, &config, 100.0, None, 0);
 
         detector.tick(&config, 0, None);
         for second in 1..=30 {
@@ -1219,6 +1409,25 @@ mod tests {
     }
 
     #[test]
+    fn a_challenged_flood_is_caught_by_challenges_even_without_a_sampled_rule() {
+        let config = config(json!({ "mode": "fixed", "min_rps": 10, "start_after_secs": 1 }));
+        let detector = AttackDetector::default();
+        let challenge = WafDecision {
+            rule_id: "challenge-required".into(),
+            verdict: WafVerdict::Challenge(None),
+        };
+        detector.tick(&config, 0, None);
+        for second in 1..=2 {
+            send(&detector, &config, 1, "198.51.100.1:1", None);
+            send(&detector, &config, 40, "203.0.113.9:1", Some(&challenge));
+            detector.tick(&config, second, None);
+        }
+        let open = detector.incidents(2);
+        assert_eq!(open[0].layer, "challenges");
+        assert_eq!(open[0].trigger, Trigger::Requests);
+    }
+
+    #[test]
     fn a_mostly_blocked_flood_counts_below_the_baseline() {
         let config = config(json!({
             "mode": "baseline", "min_rps": 10, "baseline_multiplier": 4.0, "blocked_ratio": 0.5,
@@ -1226,6 +1435,7 @@ mod tests {
         }));
         let detector = AttackDetector::default();
         let decision = drop_decision();
+        warm(&detector, &config, 100.0, None, 0);
 
         detector.tick(&config, 0, None);
         for second in 1..=20 {
@@ -1237,6 +1447,117 @@ mod tests {
         detector.tick(&config, 21, None);
 
         assert_eq!(detector.incidents(21).len(), 1);
+    }
+
+    #[test]
+    fn a_cold_domain_flooded_from_its_first_second_opens_an_incident() {
+        let config = config(json!({ "mode": "baseline", "start_after_secs": 10 }));
+        let detector = AttackDetector::default();
+
+        detector.tick(&config, 0, None);
+        for second in 1..=10 {
+            send(&detector, &config, 1_400, "203.0.113.9:1", None);
+            detector.tick(&config, second, None);
+        }
+
+        let open = detector.incidents(10);
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].threshold, 200);
+        assert_eq!(open[0].layer, "none: requests reached the backend");
+    }
+
+    #[test]
+    fn a_ramp_from_ten_to_ten_thousand_in_a_minute_is_caught() {
+        let config = config(json!({ "mode": "baseline", "start_after_secs": 10 }));
+        let detector = AttackDetector::default();
+
+        detector.tick(&config, 0, None);
+        for second in 1..=60u64 {
+            send(
+                &detector,
+                &config,
+                10 + second * 9_990 / 60,
+                "203.0.113.9:1",
+                None,
+            );
+            detector.tick(&config, second, None);
+        }
+        assert_eq!(detector.incidents(60).len(), 1);
+
+        // Even warm, a minute's ramp from the learnt level outruns a ten-minute average.
+        let config = config_with_floor(10);
+        let detector = AttackDetector::default();
+        warm(&detector, &config, 10.0, None, 0);
+        detector.tick(&config, 0, None);
+        for second in 1..=60u64 {
+            send(
+                &detector,
+                &config,
+                10 + second * 9_990 / 60,
+                "203.0.113.9:1",
+                None,
+            );
+            detector.tick(&config, second, None);
+        }
+        assert_eq!(detector.incidents(60).len(), 1);
+    }
+
+    fn config_with_floor(min_rps: u64) -> Arc<DitchConfig> {
+        config(json!({ "mode": "baseline", "min_rps": min_rps, "start_after_secs": 10 }))
+    }
+
+    #[test]
+    fn a_restored_baseline_survives_a_restart() {
+        let config = config_with_floor(10);
+        let before = AttackDetector::default();
+        warm(&before, &config, 50.0, None, 0);
+        before.tick(&config, 0, None);
+        for second in 1..=30 {
+            send(&before, &config, 50, "198.51.100.1:1", None);
+            before.tick(&config, second, None);
+        }
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let path = tmp.path().join("detector-baselines.json");
+        before.baselines(30).write(&path).expect("write");
+
+        // The restarted node meets the attack at once and still measures it against 50 req/s.
+        let after = AttackDetector::default();
+        after.restore(SavedBaselines::read(&path), &config, 40);
+        after.tick(&config, 40, None);
+        for second in 41..=50 {
+            send(&after, &config, 1_000, "203.0.113.9:1", None);
+            after.tick(&config, second, None);
+        }
+        let open = after.incidents(50);
+        assert_eq!(open.len(), 1);
+        assert!(
+            (190..=210).contains(&open[0].threshold),
+            "{}",
+            open[0].threshold
+        );
+
+        // Older than the average's memory, or for a domain no longer here, it is ignored.
+        let stale = AttackDetector::default();
+        stale.restore(SavedBaselines::read(&path), &config, 30 + 601);
+        assert!(stale.baselines(631).domains.is_empty());
+        let mut other = (*config).clone();
+        other.domains.clear();
+        let gone = AttackDetector::default();
+        gone.restore(SavedBaselines::read(&path), &other, 40);
+        assert!(gone.baselines(40).domains.is_empty());
+    }
+
+    #[test]
+    fn a_second_with_no_requests_opens_nothing() {
+        let config = config(json!({ "mode": "baseline", "start_after_secs": 1 }));
+        let detector = AttackDetector::default();
+        for second in 0..=30 {
+            detector.tick(&config, second, None);
+        }
+        assert!(detector.incidents(30).is_empty());
+        let saved = detector.baselines(30);
+        assert_eq!(saved.domains["a.example"].baseline, 0.0);
+        assert_eq!(saved.domains["a.example"].samples, 30);
     }
 
     #[test]
@@ -1295,9 +1616,10 @@ mod tests {
 
         let counters = detector.counters("a.example");
         assert_eq!(counters.sampling.stride.load(Ordering::Relaxed), 20);
+        // The two seconds after the first, which made the domain hot.
         let open = detector.incidents(3);
         let sampled = open[0].top.ips[0].count;
-        assert!((19_000..=21_000).contains(&sampled), "{sampled}");
+        assert!((38_000..=42_000).contains(&sampled), "{sampled}");
     }
 
     #[test]

@@ -34,7 +34,7 @@
 
 static int program, ban4, ban6, cidr4, cidr6, config, stats, amp_ports;
 static int tc_ingress, tc_egress, synproxy_map, synproxy_keys, synproxy_ports, synproxy_stats;
-static int syn_validated, syn_validated_v6, synack_budget, quic_map, quic_keys;
+static int syn_validated, syn_validated_v6, synack_budget, quic_map, quic_keys, icmp_budget;
 static int auto4, auto6, bucket_synproxy;
 #define AUTOBAN_TEST_ENTRIES 256
 static int hint_state, bucket_syn, bucket_bytes, bucket_quic_cid, guard_map, strikes;
@@ -973,6 +973,35 @@ static void test_echo_is_metered_and_routing_tricks_drop(void)
 	CHECK(icmp_v4(src, 8, 0, 0) == XDP_PASS_RESULT);
 	CHECK(icmp_v4(src, 8, 0, 0) == XDP_DROP_RESULT);
 	reset_limits();
+}
+
+static void test_echo_from_many_sources_shares_one_budget(void)
+{
+	struct synack_budget empty = { 0 };
+	__u32 zero = 0;
+	int passed = 0;
+
+	limits.icmp_pps = 100;
+	limits.icmp_burst = 100;
+	limits.icmp_echo_total_pps = 3;
+	push_limits();
+	if (bpf_map_update_elem(icmp_budget, &zero, &empty, BPF_ANY))
+		abort();
+	/* Every packet from its own source, so no per-source bucket ever fills. */
+	for (__u32 i = 0; i < 10; i++)
+		passed += icmp_v4(v4("198.18.0.1") + htonl(i), 8, 0, 0) == XDP_PASS_RESULT;
+	CHECK(passed == 3);
+	CHECK(icmp_v6(v6("2001:db8:77::1"), 128, 0) == XDP_DROP_RESULT);
+	/* Errors and replies are not echo requests, which the budget is for. */
+	CHECK(icmp_v4(v4("198.18.1.1"), 3, 4, 1400) == XDP_PASS_RESULT);
+	CHECK(icmp_v4(v4("198.18.1.2"), 0, 0, 0) == XDP_PASS_RESULT);
+
+	limits.icmp_echo_total_pps = 0;
+	push_limits();
+	CHECK(icmp_v4(v4("198.18.2.1"), 8, 0, 0) == XDP_PASS_RESULT);
+	reset_limits();
+	if (bpf_map_update_elem(icmp_budget, &zero, &empty, BPF_ANY))
+		abort();
 }
 
 static void test_path_mtu_and_neighbour_discovery_survive_a_tight_budget(void)
@@ -2978,6 +3007,7 @@ int main(int argc, char **argv)
 	auto6 = map_fd(object, "xdp_autoban_v6");
 	bucket_synproxy = map_fd(object, "xdp_bucket_synproxy");
 	synack_budget = map_fd(object, "xdp_synack_budget");
+	icmp_budget = map_fd(object, "xdp_icmp_budget");
 	quic_map = map_fd(object, "xdp_quic_config");
 	quic_keys = map_fd(object, "xdp_quic_keys");
 	hint_state = map_fd(object, "xdp_cidr_hint_state");
@@ -3049,6 +3079,7 @@ int main(int argc, char **argv)
 	test_an_ipv6_flood_is_banned_by_its_client_prefix();
 	test_a_full_auto_ban_table_never_evicts_an_operator_ban();
 	test_echo_is_metered_and_routing_tricks_drop();
+	test_echo_from_many_sources_shares_one_budget();
 	test_path_mtu_and_neighbour_discovery_survive_a_tight_budget();
 	test_path_mtu_messages_below_the_floor_drop();
 	test_fragment_attacks_drop_and_real_fragments_pass();

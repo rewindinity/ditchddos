@@ -109,6 +109,7 @@ sv`. Reply: the new object.
     "statuses": [ { "url": "https://10.0.0.12:9443", "node_id": "edge-2", "in_sync": true, "…": "…" } ]
   },
   "listeners": { "…": "see below" },
+  "max_connections_effective": 8192,
   "ipv6": { "client_prefix": 64, "network_prefix": 48, "network_factor": 16, "prefer": false },
   "panel": { "panel_bind": "0.0.0.0:8998", "host": "panel.example.com", "tls": { "mode": "acme", "domain": "panel.example.com" }, "session_ttl_secs": 43200, "allowed_networks": [] },
   "acme": { "contact_email": "ops@example.com", "staging": false, "auto_renew": true, "renew_before_days": 7 },
@@ -133,7 +134,7 @@ The `listeners` object as `GET /api/settings/node` returns it. `panel_bind`, `ac
 |---|---|---|
 | `http_bind` | `0.0.0.0:80` | Restart needed |
 | `https_bind` | `0.0.0.0:443` | TCP and QUIC. Restart needed |
-| `max_connections` | `null` | Across both listeners; `null` derives it from the open-file limit |
+| `max_connections` | `null` | Across both listeners; `null` derives it from the open-file limit and memory, and the reply's `max_connections_effective` shows the number in force |
 | `max_connections_per_ip` | `256` | Per address or IPv6 client prefix; `0` unlimited |
 | `connection_flood_ban` | `{ "factor": 0, "ban_secs": 600 }` | Bans an address under the `ratelimit` preset once its refused connections reach `factor` times `max_connections_per_ip`; `factor: 0` is off |
 | `http1` | | `header_read_timeout_secs`, `keep_alive_timeout_secs`, `max_requests_per_connection` |

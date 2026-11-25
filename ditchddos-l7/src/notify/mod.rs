@@ -10,7 +10,8 @@ mod topk;
 
 pub(crate) use detect::DetectorSlot;
 pub use detect::{
-    AttackDetector, Incident, IncidentKind, Observation, Rates, Second, TopLists, Totals,
+    AttackDetector, Incident, IncidentKind, Observation, Rates, SavedBaseline, SavedBaselines,
+    Second, TopLists, Totals, Trigger,
 };
 pub use discord::{Discord, Message, MessageSlot, escape_markdown};
 pub use notifier::{
@@ -104,6 +105,7 @@ use tokio::task::JoinHandle;
 use tracing::warn;
 
 const TICK: Duration = Duration::from_secs(1);
+const BASELINES_SAVED_EVERY: u64 = 60;
 
 pub(crate) fn unix_now() -> u64 {
     SystemTime::now()
@@ -348,18 +350,30 @@ impl AttackDetector {
         engine: ConfigEngine,
         bans: Option<BanBackend>,
         under_attack: UnderAttack,
+        baselines_file: Option<std::path::PathBuf>,
     ) -> DetectorService {
         let (stop, mut stopped) = oneshot::channel();
         let detector = self.clone();
         let task = tokio::spawn(async move {
+            if let Some(path) = baselines_file.clone() {
+                let saved = tokio::task::spawn_blocking(move || SavedBaselines::read(&path))
+                    .await
+                    .unwrap_or_default();
+                detector.restore(saved, &engine.snapshot(), unix_now());
+            }
             let mut clock = tokio::time::interval(TICK);
             clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut warned = false;
             let mut warned_under_attack = false;
+            let mut ticks: u64 = 0;
             loop {
                 tokio::select! {
                     _ = &mut stopped => break,
                     _ = clock.tick() => {}
+                }
+                ticks += 1;
+                if ticks.is_multiple_of(BASELINES_SAVED_EVERY) {
+                    save_baselines(&detector, baselines_file.as_deref()).await;
                 }
                 let xdp = match &bans {
                     Some(BanBackend::Xdp(maps)) => match maps.stat_counters() {
@@ -405,7 +419,19 @@ impl AttackDetector {
                     warn!(%err, "Cannot save automatic Under Attack activations");
                 }
             }
+            save_baselines(&detector, baselines_file.as_deref()).await;
         });
         DetectorService { stop, task }
+    }
+}
+
+async fn save_baselines(detector: &AttackDetector, path: Option<&std::path::Path>) {
+    let Some(path) = path.map(std::path::Path::to_path_buf) else {
+        return;
+    };
+    let saved = detector.baselines(unix_now());
+    let written = tokio::task::spawn_blocking(move || saved.write(&path)).await;
+    if let Ok(Err(err)) = written {
+        warn!(%err, "Cannot save the attack detector's baselines");
     }
 }

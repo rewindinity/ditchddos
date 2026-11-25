@@ -832,6 +832,16 @@ pub struct DomainLimits {
     pub write_timeout_ms: u64,
     /// How long one response may take to send, however steadily it moves. `0` is unlimited.
     pub max_response_secs: u64,
+    /// A request body must arrive at this average rate once `body_grace_secs` have passed, or it
+    /// gets a 408 and the connection is closed. `read_timeout_ms` alone only bounds the gap
+    /// between two pieces, which a byte a second never reaches. `0` is unlimited.
+    pub body_min_rate_bytes: u64,
+    /// Also how long a response may be taken at any pace before `send_min_rate_bytes` applies.
+    pub body_grace_secs: u64,
+    /// A client must take a response at this average rate, measured over each 30 seconds spent
+    /// waiting on it; below it the connection is closed, or the HTTP/3 stream reset. Time spent
+    /// waiting on the backend does not count. `0` is unlimited.
+    pub send_min_rate_bytes: u64,
     pub max_ws_connections_per_ip: u32,
     pub max_ws_frames_per_sec: u32,
     pub max_ws_frame_size: usize,
@@ -848,11 +858,39 @@ impl Default for DomainLimits {
             read_timeout_ms: 30_000,
             write_timeout_ms: 30_000,
             max_response_secs: 0,
+            body_min_rate_bytes: 512,
+            body_grace_secs: 10,
+            send_min_rate_bytes: 1024,
             max_ws_connections_per_ip: 15,
             max_ws_frames_per_sec: 60,
             max_ws_frame_size: 64 * 1024,
             max_concurrent_streams: None,
         }
+    }
+}
+
+/// A minimum rate above this would refuse ordinary uploads and downloads over a slow link.
+const MAX_MIN_RATE_BYTES: u64 = 100 * 1024 * 1024;
+const MAX_GRACE_SECS: u64 = 3600;
+
+impl DomainLimits {
+    pub fn validate(&self, domain: &str) -> Result<(), String> {
+        if self.body_min_rate_bytes > MAX_MIN_RATE_BYTES {
+            return Err(format!(
+                "{domain}: limits.body_min_rate_bytes must be at most {MAX_MIN_RATE_BYTES}, or 0 for unlimited"
+            ));
+        }
+        if self.send_min_rate_bytes > MAX_MIN_RATE_BYTES {
+            return Err(format!(
+                "{domain}: limits.send_min_rate_bytes must be at most {MAX_MIN_RATE_BYTES}, or 0 for unlimited"
+            ));
+        }
+        if self.body_grace_secs > MAX_GRACE_SECS {
+            return Err(format!(
+                "{domain}: limits.body_grace_secs must be at most {MAX_GRACE_SECS}"
+            ));
+        }
+        Ok(())
     }
 }
 

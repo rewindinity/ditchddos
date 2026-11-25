@@ -103,6 +103,7 @@ enum bucket_kind {
 	BUCKET_NONE,
 	BUCKET_SYN,
 	BUCKET_ICMP,
+	BUCKET_ICMP_ECHO, /* metered per source, then against xdp_icmp_budget */
 	BUCKET_QUIC_INITIAL,
 	BUCKET_QUIC_VN,
 	BUCKET_QUIC_CID_SHORT, /* from judge_quic: our tagged CID, in a short header */
@@ -451,6 +452,14 @@ struct {
 	__type(value, struct synack_budget);
 	__uint(pinning, LIBBPF_PIN_BY_NAME);
 } xdp_synack_budget SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct synack_budget);
+	__uint(pinning, LIBBPF_PIN_BY_NAME);
+} xdp_icmp_budget SEC(".maps");
 
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
@@ -1116,6 +1125,8 @@ static __always_inline __u32 judge_icmp(const struct parsed *p, void *data_end,
 		return PRESET_ICMP;
 	if (class == ICMP_LIMIT || limits->icmp_errors)
 		*bucket = BUCKET_ICMP;
+	if ((is_v4 && icmp[0] == ICMP_ECHO) || (!is_v4 && icmp[0] == ICMPV6_ECHO_REQUEST))
+		*bucket = BUCKET_ICMP_ECHO;
 	return NOT_DROPPED;
 }
 
@@ -1324,26 +1335,19 @@ static __always_inline int validated_within_cap(const struct xdp_synproxy_config
  * One bucket for the whole host, since backscatter fills one uplink. Under a flood the hot path only
  * reads it: the line is written at the budget's rate, not the flood's.
  */
-static __always_inline int budget_take(const struct xdp_synproxy_config *config, __u64 now)
+static __always_inline int host_budget_take(struct synack_budget *budget, __u64 pps, __u64 burst_pps,
+					    __u64 now)
 {
-	__u32 zero = 0;
-	struct synack_budget *budget;
 	__u64 last;
 	__s64 burst, tokens;
-
-	if (!config->synack_max_pps)
-		return 1;
-	budget = bpf_map_lookup_elem(&xdp_synack_budget, &zero);
-	if (!budget)
-		return 1;
 
 	last = *(volatile __u64 *)&budget->last_refill_ns;
 	/* Signed: behind a clock that another CPU just advanced, no time has passed. */
 	if ((__s64)(now - last) >= (__s64)BUDGET_REFILL_NS &&
 	    __sync_val_compare_and_swap(&budget->last_refill_ns, last, now) == last) {
-		__s64 added = (__s64)refill(now - last, config->synack_max_pps * MILLI_TOKENS);
+		__s64 added = (__s64)refill(now - last, pps * MILLI_TOKENS);
 
-		burst = (__s64)(config->synack_burst * MILLI_TOKENS);
+		burst = (__s64)(burst_pps * MILLI_TOKENS);
 		if (!last)
 			added = burst;
 		tokens = *(volatile __s64 *)&budget->tokens;
@@ -1358,6 +1362,30 @@ static __always_inline int budget_take(const struct xdp_synproxy_config *config,
 	if (*(volatile __s64 *)&budget->tokens < MILLI_TOKENS)
 		return 0;
 	return __sync_fetch_and_add(&budget->tokens, -MILLI_TOKENS) >= MILLI_TOKENS;
+}
+
+static __always_inline int budget_take(const struct xdp_synproxy_config *config, __u64 now)
+{
+	__u32 zero = 0;
+	struct synack_budget *budget;
+
+	if (!config->synack_max_pps)
+		return 1;
+	budget = bpf_map_lookup_elem(&xdp_synack_budget, &zero);
+	if (!budget)
+		return 1;
+	return host_budget_take(budget, config->synack_max_pps, config->synack_burst, now);
+}
+
+/* A second's worth of burst: echo is no traffic that needs more. */
+static __noinline int echo_budget_take(__u64 pps, __u64 now)
+{
+	__u32 zero = 0;
+	struct synack_budget *budget = bpf_map_lookup_elem(&xdp_icmp_budget, &zero);
+
+	if (!budget)
+		return 1;
+	return host_budget_take(budget, pps, pps, now);
 }
 
 /*
@@ -2016,9 +2044,12 @@ static __always_inline int filter_transport(struct xdp_md *ctx, struct parsed *p
 		   over_packet_limit(&xdp_bucket_syn, &p->source, limits->syn_pps,
 				     limits->syn_burst, now)) {
 		slot = PRESET_SYNFLOOD;
-	} else if (bucket == BUCKET_ICMP && limits->icmp_pps &&
+	} else if ((bucket == BUCKET_ICMP || bucket == BUCKET_ICMP_ECHO) && limits->icmp_pps &&
 		   over_packet_limit(&xdp_bucket_icmp, &p->source, limits->icmp_pps,
 				     limits->icmp_burst, now)) {
+		slot = PRESET_ICMP;
+	} else if (bucket == BUCKET_ICMP_ECHO && limits->icmp_echo_total_pps &&
+		   !echo_budget_take(limits->icmp_echo_total_pps, now)) {
 		slot = PRESET_ICMP;
 	} else if ((bucket == BUCKET_QUIC_INITIAL || bucket == BUCKET_QUIC_VN ||
 		    bucket == BUCKET_QUIC_CID) &&

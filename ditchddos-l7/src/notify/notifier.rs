@@ -1,5 +1,7 @@
 use super::Channels;
-use super::detect::{Incident, IncidentKind, Rates, TOP_LISTED, TopLists, Totals, layer_of};
+use super::detect::{
+    Incident, IncidentKind, Rates, TOP_LISTED, TopLists, Totals, Trigger, layer_of,
+};
 use super::discord::{
     COLOR_ALERT, COLOR_INFO, COLOR_RESOLVED, COLOR_WARNING, Discord, MAX_FIELD_CHARS, Message,
     MessageSlot, escape_markdown,
@@ -43,6 +45,10 @@ pub struct ClusterIncident {
     pub started_at: u64,
     pub ended_at: Option<u64>,
     pub threshold: u64,
+    #[serde(default)]
+    pub trigger: Trigger,
+    #[serde(default)]
+    pub stopped_pct: u64,
     pub current: Rates,
     pub peak: Rates,
     pub totals: Totals,
@@ -130,6 +136,7 @@ pub struct UnderAttackEvent {
     pub nodes: Vec<String>,
 }
 
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct AttackSeen {
     nodes: BTreeSet<String>,
     source: Source,
@@ -183,6 +190,15 @@ struct Inner {
     book: Mutex<Book>,
     under_attack: Mutex<Option<UnderAttack>>,
     reports: Mutex<Option<ReportStore>>,
+    announced: Mutex<Option<Announced>>,
+}
+
+/// The newest write wins, whichever blocking task finishes first.
+#[derive(Clone)]
+struct Announced {
+    path: std::path::PathBuf,
+    version: Arc<Mutex<u64>>,
+    next: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// Runs in the panel process only, so webhook URLs never leave the panel node.
@@ -222,6 +238,7 @@ impl Notifier {
                 book: Mutex::default(),
                 under_attack: Mutex::new(None),
                 reports: Mutex::new(None),
+                announced: Mutex::new(None),
             }),
         }
     }
@@ -237,6 +254,25 @@ impl Notifier {
     #[must_use]
     pub fn with_reports(self, store: ReportStore) -> Self {
         *self.inner.reports.lock().expect("reports lock") = Some(store);
+        self
+    }
+
+    /// Where announced Under Attack switches are kept. Those read back count as announced, so a
+    /// restart does not send them again.
+    #[must_use]
+    pub fn with_announced_file(self, path: std::path::PathBuf) -> Self {
+        let restored: BTreeMap<String, AttackSeen> = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        if let Ok(mut book) = self.inner.book.lock() {
+            book.under_attack = restored;
+        }
+        *self.inner.announced.lock().expect("announced lock") = Some(Announced {
+            path,
+            version: Arc::default(),
+            next: Arc::default(),
+        });
         self
     }
 
@@ -501,9 +537,37 @@ impl Notifier {
         outgoing.extend(book.node_alerts(config, reports, statuses, now));
         outgoing.extend(book.certificate_alerts(reports, now));
         outgoing.extend(book.feed_alerts(reports));
+        let announced_before = book.under_attack.clone();
         outgoing.extend(book.under_attack_alerts(reports, now));
+        let announced = (book.under_attack != announced_before)
+            .then(|| serde_json::to_vec(&book.under_attack).ok())
+            .flatten();
         let due = book.due_reports(now);
         drop(book);
+
+        if let Some(bytes) = announced
+            && let Some(target) = self.inner.announced.lock().ok().and_then(|a| a.clone())
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            let mine = target
+                .next
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                + 1;
+            runtime.spawn_blocking(move || {
+                let Ok(mut written) = target.version.lock() else {
+                    return;
+                };
+                if *written >= mine {
+                    return;
+                }
+                match crate::cluster::files::atomic_write(&target.path, &bytes) {
+                    Ok(()) => *written = mine,
+                    Err(err) => {
+                        tracing::warn!(%err, "Cannot save the announced Under Attack switches");
+                    }
+                }
+            });
+        }
 
         let store = self
             .inner
@@ -601,6 +665,8 @@ impl ClusterIncident {
             started_at,
             ended_at,
             threshold: 200,
+            trigger: Trigger::Requests,
+            stopped_pct: 0,
             current: Rates::default(),
             peak: Rates::default(),
             totals: Totals::default(),
@@ -621,7 +687,26 @@ impl ClusterIncident {
                 "Attack on {domain}",
                 &[("domain", &escape_markdown(domain, 200))],
             ),
+            _ if self.trigger == Trigger::Passed => l.tr("L3 flood passing XDP").to_owned(),
             _ => l.tr("L3 flood dropped by XDP").to_owned(),
+        }
+    }
+
+    /// The measure that went over its threshold, as it stands now, and that threshold.
+    fn with_trigger(&self, message: Message, l: &Locale) -> Message {
+        match self.trigger {
+            Trigger::Stopped => {
+                let stopped = self.current.blocked_rps + self.current.challenged_rps;
+                let share = (stopped * 100).checked_div(self.current.rps).unwrap_or(0);
+                message
+                    .field(l.tr("Stopped share"), format!("{share}\u{202F}%"), true)
+                    .field(
+                        l.tr("Threshold"),
+                        format!("{}\u{202F}%", self.stopped_pct),
+                        true,
+                    )
+            }
+            _ => message.field(l.tr("Threshold"), thousands(self.threshold), true),
         }
     }
 
@@ -645,9 +730,19 @@ impl ClusterIncident {
                     true,
                 )
                 .field(l.tr("Peak bans/min"), thousands(rates.bans_per_min), true),
+            (IncidentKind::L3, false) if self.trigger == Trigger::Passed => message
+                .field(l.tr("packets passed/s"), thousands(rates.passed_pps), true)
+                .field(l.tr("packets dropped/s"), thousands(rates.pps), true),
             (IncidentKind::L3, false) => {
                 message.field(l.tr("packets dropped/s"), thousands(rates.pps), true)
             }
+            (IncidentKind::L3, true) if self.trigger == Trigger::Passed => message
+                .field(
+                    l.tr("Peak packets passed/s"),
+                    thousands(rates.passed_pps),
+                    true,
+                )
+                .field(l.tr("Peak packets dropped/s"), thousands(rates.pps), true),
             (IncidentKind::L3, true) => {
                 message.field(l.tr("Peak packets dropped/s"), thousands(rates.pps), true)
             }
@@ -666,11 +761,8 @@ impl ClusterIncident {
             ..Message::default()
         }
         .field(l.tr("Nodes"), nodes_line(&self.nodes), false);
-        self.with_rates(message, &self.current, false, l).field(
-            l.tr("Threshold"),
-            thousands(self.threshold),
-            true,
-        )
+        let message = self.with_rates(message, &self.current, false, l);
+        self.with_trigger(message, l)
     }
 
     fn update_message(&self, now: u64, l: &Locale) -> Message {
@@ -915,8 +1007,12 @@ impl Book {
                     );
                     continue;
                 }
-                // One that began and ended unseen happened while this panel was down.
-                if incident.ended_at.is_some() {
+                // One that began and ended unseen happened while this panel was down. One that
+                // shows no requests yet is left until it does, so a node that has just restarted
+                // cannot announce a flood of nothing.
+                if incident.ended_at.is_some()
+                    || (incident.kind == IncidentKind::L7 && incident.current.rps == 0)
+                {
                     continue;
                 }
                 let member = Member {
@@ -941,6 +1037,8 @@ impl Book {
                         started_at: incident.started_at,
                         ended_at: None,
                         threshold: incident.threshold,
+                        trigger: incident.trigger,
+                        stopped_pct: incident.stopped_pct,
                         current: Rates::default(),
                         peak: Rates::default(),
                         totals: Totals::default(),
@@ -1597,6 +1695,8 @@ mod tests {
             ended_at,
             updated_at: 1000,
             threshold: 200,
+            trigger: Trigger::Requests,
+            stopped_pct: 0,
             current: Rates {
                 rps,
                 blocked_rps: rps / 2,
@@ -1833,6 +1933,53 @@ mod tests {
         assert_eq!(book.node_alerts(&config, &up, &[], 1010).len(), 1);
         assert!(book.node_alerts(&config, &up, &[], 1015).is_empty());
         drop(notifier);
+    }
+
+    #[tokio::test]
+    async fn a_switch_announced_before_a_restart_is_not_announced_again() {
+        use crate::notify::UnderAttackReport;
+        let tmp = TempDir::new().expect("tempdir");
+        let path = tmp.path().join("under-attack-announced.json");
+        let seen = AttackSeen {
+            nodes: BTreeSet::from(["a".to_string()]),
+            source: Source::Auto,
+            incident: Some("1-1".to_string()),
+        };
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&BTreeMap::from([("shop.example".to_string(), seen)]))
+                .expect("json"),
+        )
+        .expect("write");
+
+        let notifier = notifier(&tmp).with_announced_file(path);
+        let mut reported = report("a", Vec::new());
+        if let Ok(report) = &mut reported.1 {
+            report.under_attack = vec![UnderAttackReport {
+                domain: "shop.example".to_string(),
+                source: Source::Auto,
+                since: 1,
+                incident: Some("1-1".to_string()),
+            }];
+        }
+        let mut book = notifier.inner.book.lock().expect("book");
+        assert!(book.under_attack_alerts(&[reported], 10).is_empty());
+        let off = book.under_attack_alerts(&[report("a", Vec::new())], 20);
+        assert_eq!(off.len(), 1);
+        assert_eq!(off[0].event, NotificationEvent::UnderAttackOff);
+    }
+
+    #[test]
+    fn an_incident_first_seen_without_requests_is_not_announced_yet() {
+        let config = config();
+        let mut book = Book::default();
+        let quiet = report("edge-1", vec![incident("1", "a.example", 0, None)]);
+        let channels = Channels::default();
+        book.track_incidents(&config, std::slice::from_ref(&quiet), 1000, &channels);
+        assert!(book.open.is_empty());
+        let busy = report("edge-1", vec![incident("1", "a.example", 300, None)]);
+        book.track_incidents(&config, &[busy], 1005, &channels);
+        assert_eq!(book.open.len(), 1);
     }
 
     #[test]
@@ -2094,6 +2241,53 @@ mod tests {
     }
 
     #[test]
+    fn a_start_notice_names_the_measure_that_crossed_its_threshold() {
+        let english = crate::i18n::source();
+        let field = |message: &Message, name: &str| {
+            message
+                .fields
+                .iter()
+                .find(|(field, _, _)| field == name)
+                .map(|(_, value, _)| value.clone())
+        };
+
+        let mut passing = ClusterIncident::empty_for_tests(1000, None);
+        passing.kind = IncidentKind::L3;
+        passing.domain = None;
+        passing.trigger = Trigger::Passed;
+        passing.threshold = 12_000;
+        passing.current = Rates {
+            passed_pps: 90_000,
+            ..Rates::default()
+        };
+        let message = passing.start_message(english);
+        assert_eq!(message.title, "L3 flood passing XDP");
+        assert_eq!(
+            field(&message, "packets passed/s").as_deref(),
+            Some("90\u{202F}000")
+        );
+        assert_eq!(
+            field(&message, "Threshold").as_deref(),
+            Some("12\u{202F}000")
+        );
+
+        let mut stopped = ClusterIncident::empty_for_tests(1000, None);
+        stopped.trigger = Trigger::Stopped;
+        stopped.stopped_pct = 50;
+        stopped.current = Rates {
+            rps: 41,
+            challenged_rps: 40,
+            ..Rates::default()
+        };
+        let message = stopped.start_message(english);
+        assert_eq!(
+            field(&message, "Stopped share").as_deref(),
+            Some("97\u{202F}%")
+        );
+        assert_eq!(field(&message, "Threshold").as_deref(), Some("50\u{202F}%"));
+    }
+
+    #[test]
     fn summaries_list_the_heavy_hitters_escaped() {
         let mut view = ClusterIncident {
             id: 1,
@@ -2104,6 +2298,8 @@ mod tests {
             started_at: 1000,
             ended_at: Some(1754),
             threshold: 200,
+            trigger: Trigger::Requests,
+            stopped_pct: 0,
             current: Rates::default(),
             peak: Rates {
                 rps: 12_345,

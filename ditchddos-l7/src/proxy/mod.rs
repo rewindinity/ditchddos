@@ -353,6 +353,7 @@ impl ReverseProxy {
             declared_len,
             limits.max_request_body_size,
             write_timeout,
+            crate::proxy::body_limit::BodyPace::of(limits),
         )
         .await
         {

@@ -6,6 +6,7 @@ use crate::uptime::{BackendHealth, HealthTracker};
 use crate::waf::rate_bucket;
 use dashmap::DashMap;
 use dashmap::mapref::entry::Entry;
+use rustls::pki_types::pem::PemObject as _;
 use serde::{Deserialize, Serialize};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::net::IpAddr;
@@ -71,7 +72,7 @@ pub fn validate_upstream(config: &ProxyConfig) -> Result<(), String> {
     }
     if let Some(path) = &config.ca_path {
         let pem = super::pool::read_ca_file(path).map_err(|err| format!("`ca_path` {err}"))?;
-        if !rustls_pemfile::certs(&mut pem.as_slice()).any(|cert| cert.is_ok()) {
+        if !rustls::pki_types::CertificateDer::pem_slice_iter(&pem).any(|cert| cert.is_ok()) {
             return Err(format!("`ca_path` {} holds no certificate", path.display()));
         }
     }

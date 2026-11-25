@@ -14,6 +14,8 @@ ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=5s
 LimitNOFILE=1048576
+# On a small host, a drop-in with MemoryHigh= (about 70 % of RAM) makes the kernel reclaim from L7
+# before the rest of the system suffers. Never MemoryMax=: under attack it would kill the node.
 
 AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_BPF
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_BPF

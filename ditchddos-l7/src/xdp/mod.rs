@@ -122,6 +122,9 @@ pub struct XdpLimitValues {
     /// L7's IPv6 client prefix, which automatic bans cover. Not part of `xdp.limits`.
     #[serde(default)]
     pub v6_ban_prefix: u64,
+    /// After `v6_prefix_bans_only` in the C struct, where an older object keeps a spare field.
+    #[serde(default)]
+    pub icmp_echo_total_pps: u64,
 }
 
 impl XdpLimitValues {
@@ -147,6 +150,7 @@ impl XdpLimitValues {
             v6_prefix: limits.v6_prefix,
             v6_max_ext: limits.v6_max_ext,
             v6_ban_prefix: u64::from(v6_ban_prefix),
+            icmp_echo_total_pps: limits.icmp_echo_total_pps.min(LIMIT_MAX_PPS),
         }
     }
 }

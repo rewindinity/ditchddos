@@ -103,6 +103,46 @@ pub enum ConfigError {
 
 pub type ConfigCheck = dyn Fn(&DitchConfig) -> Result<(), String> + Send + Sync;
 
+/// Keys that an older release wrote and this one no longer reads, accepted without a word, as
+/// dotted paths where `*` stands for any one segment.
+pub const RETIRED_KEYS: &[&str] = &[];
+
+fn is_retired(path: &str) -> bool {
+    RETIRED_KEYS.iter().any(|pattern| {
+        let (mut wanted, mut got) = (pattern.split('.'), path.split('.'));
+        loop {
+            match (wanted.next(), got.next()) {
+                (None, None) => return true,
+                (Some(w), Some(g)) if w == "*" || w == g => {}
+                _ => return false,
+            }
+        }
+    })
+}
+
+/// Parses like `serde_json` and lists the dotted path of every key that no field took, such as
+/// `domains.0.limits.read_timout_ms`.
+pub fn parse_reporting_unknown<T: serde::de::DeserializeOwned>(
+    bytes: &[u8],
+) -> Result<(T, Vec<String>), serde_json::Error> {
+    let mut unknown = Vec::new();
+    let mut deserializer = serde_json::Deserializer::from_slice(bytes);
+    let value: T = serde_ignored::deserialize(&mut deserializer, |path| {
+        let path = path.to_string();
+        if !is_retired(&path) {
+            unknown.push(path);
+        }
+    })?;
+    deserializer.end()?;
+    Ok((value, unknown))
+}
+
+pub fn warn_unknown_keys(unknown: &[String], origin: &str) {
+    for key in unknown {
+        warn!(origin, key = %key, "Ignoring an unknown configuration key");
+    }
+}
+
 pub(crate) fn generate_server_secret() -> Result<String, ConfigError> {
     let mut bytes = [0u8; MIN_SERVER_SECRET_BYTES];
     SystemRandom::new()
@@ -406,16 +446,22 @@ impl ConfigEngine {
         Ok(())
     }
 
-    fn read_from_disk(path: &Path) -> Result<DitchConfig, ConfigError> {
-        let content = fs::read_to_string(path).map_err(|source| ConfigError::ReadFile {
+    /// Also returns the dotted paths of keys that nothing reads, which `check-config` refuses.
+    pub fn read_file_reporting(path: &Path) -> Result<(DitchConfig, Vec<String>), ConfigError> {
+        let content = fs::read(path).map_err(|source| ConfigError::ReadFile {
             path: path.to_path_buf(),
             source,
         })?;
-        let cfg: DitchConfig =
-            serde_json::from_str(&content).map_err(|source| ConfigError::ParseJson {
-                path: path.to_path_buf(),
-                source,
-            })?;
+        parse_reporting_unknown(&content).map_err(|source| ConfigError::ParseJson {
+            path: path.to_path_buf(),
+            source,
+        })
+    }
+
+    /// A node still starts with unknown keys, so an upgrade that drops one cannot keep it down.
+    fn read_from_disk(path: &Path) -> Result<DitchConfig, ConfigError> {
+        let (cfg, unknown) = Self::read_file_reporting(path)?;
+        warn_unknown_keys(&unknown, &path.display().to_string());
         Ok(cfg)
     }
 

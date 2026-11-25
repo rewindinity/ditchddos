@@ -35,7 +35,7 @@ fn main() -> Result<ExitCode> {
     }
 
     match &args.command {
-        Some(Command::CheckConfig) => Ok(run_check_config(&args)),
+        Some(Command::CheckConfig { allow_unknown }) => Ok(run_check_config(&args, *allow_unknown)),
         Some(Command::Cert {
             action: CertCommand::Renew { domain },
         }) => Ok(run_cert_renew(&args, domain)),
@@ -126,25 +126,46 @@ fn init_logging(args: &CliArgs) {
     }
 }
 
-fn run_check_config(args: &CliArgs) -> ExitCode {
+fn run_check_config(args: &CliArgs, allow_unknown: bool) -> ExitCode {
     let path = args.config_path();
     let layout = DirectoryLayout::with_config_path(args.base_dir(), &path);
-    let checked = ConfigEngine::read_file(&path)
+    let checked = ConfigEngine::read_file_reporting(&path)
         .map_err(|err| err.to_string())
-        .and_then(|config| {
+        .and_then(|(config, unknown)| {
+            for key in &unknown {
+                eprintln!("{}: unknown key `{key}`", path.display());
+            }
+            if !unknown.is_empty() && !allow_unknown {
+                return Err(format!(
+                    "{} unknown key(s); fix them or pass --allow-unknown",
+                    unknown.len()
+                ));
+            }
             let mut args = args.clone();
             args.adopt_role(config.role);
             check_config(&config, &layout, args.operating_mode())?;
-            Ok(args
+            let warning = args
                 .requires_xdp()
                 .then(|| ditchddos_l7::config_check::missing_xdp_maps(&config.xdp.bpf_pin_dir))
-                .flatten())
+                .flatten();
+            Ok((warning, config.listeners))
         });
     match checked {
-        Ok(warning) => {
+        Ok((warning, listeners)) => {
             if let Some(warning) = warning {
                 eprintln!("{}: warning: {warning}", path.display());
             }
+            ditchddos_l7::server::raise_nofile_limit();
+            let budget = ditchddos_l7::server::effective_max_connections(&listeners);
+            let source = if listeners.max_connections.is_some() {
+                "listeners.max_connections"
+            } else {
+                "derived from the open file limit and memory"
+            };
+            println!(
+                "{}: open connections in all: {budget} ({source})",
+                path.display()
+            );
             println!("{}: configuration is valid", path.display());
             ExitCode::SUCCESS
         }

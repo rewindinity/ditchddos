@@ -114,7 +114,8 @@ scenario_standalone() {
 		xdp_cidr_v4_active xdp_cidr_v6_active xdp_presets_config xdp_stats \
 		xdp_limits xdp_amp_ports xdp_synproxy_config xdp_synproxy_keys xdp_synproxy_ports \
 		xdp_synproxy_stats xdp_syn_validated xdp_syn_validated_v4 xdp_syn_validated_nets \
-		xdp_autoban_v4 xdp_autoban_v6 xdp_bucket_synproxy xdp_quic_config xdp_quic_keys; do
+		xdp_autoban_v4 xdp_autoban_v6 xdp_bucket_synproxy xdp_quic_config xdp_quic_keys \
+		xdp_icmp_budget; do
 		check "$map is pinned" test -e "$PINS/$map"
 	done
 	check "first attach seeds the default presets" output_has 'preset malicious     on' xdp status

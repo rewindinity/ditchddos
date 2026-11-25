@@ -25,6 +25,7 @@ use tokio_rustls::TlsConnector;
 
 const LIMITED: &str = "limited.example.com";
 const OPEN: &str = "open.example.com";
+const PACED: &str = "paced.example.com";
 const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 const SETTINGS_MAX_CONCURRENT_STREAMS: u16 = 0x3;
 const SETTINGS_MAX_HEADER_LIST_SIZE: u16 = 0x6;
@@ -58,6 +59,12 @@ fn site(tmp: &TempDir, name: &str) -> DomainConfig {
     if name == LIMITED {
         domain.limits.max_concurrent_streams = Some(2);
     }
+    if name == PACED {
+        fs::write(root.join("big.bin"), vec![b'x'; 32 * 1024 * 1024]).expect("big file");
+        domain.limits.write_timeout_ms = 0;
+        domain.limits.send_min_rate_bytes = 256 * 1024;
+        domain.limits.body_grace_secs = 1;
+    }
     domain
 }
 
@@ -66,7 +73,7 @@ async fn start(listeners: impl FnOnce(&mut ListenerConfig)) -> Edge {
     let layout = DirectoryLayout::new(tmp.path());
     layout.ensure_directories().expect("dirs");
     let mut config = DitchConfig {
-        domains: vec![site(&tmp, LIMITED), site(&tmp, OPEN)],
+        domains: vec![site(&tmp, LIMITED), site(&tmp, OPEN), site(&tmp, PACED)],
         ..DitchConfig::default()
     };
     listeners(&mut config.listeners);
@@ -312,6 +319,49 @@ async fn time_until_closed(stream: &mut TcpStream) -> Duration {
             Ok(Ok(_)) => {}
             Err(_) => panic!("still open after 5 s"),
         }
+    }
+}
+
+#[tokio::test]
+async fn a_client_reading_below_the_rate_is_reset_and_a_fast_one_is_not() {
+    let edge = start(|_| {}).await;
+    let get = format!("GET /big.bin HTTP/1.1\r\nHost: {PACED}\r\n\r\n");
+
+    let socket = TcpSocket::new_v4().expect("socket");
+    socket.set_recv_buffer_size(4096).expect("rcvbuf");
+    socket
+        .bind("127.0.0.31:0".parse().expect("addr"))
+        .expect("bind");
+    let mut slow = socket
+        .connect(edge.server.http_addr())
+        .await
+        .expect("connect");
+    slow.write_all(get.as_bytes()).await.expect("write");
+    let started = Instant::now();
+    let mut chunk = [0; 1024];
+    let ended = loop {
+        match slow.read(&mut chunk).await {
+            Ok(0) => break Ok(()),
+            Ok(_) => tokio::time::sleep(Duration::from_millis(500)).await,
+            Err(err) => break Err(err.kind()),
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(45),
+            "a slow reader was kept"
+        );
+    };
+    // A reset, so that the kernel does not go on feeding it what was buffered.
+    assert_eq!(ended, Err(std::io::ErrorKind::ConnectionReset));
+    assert!(started.elapsed() >= Duration::from_secs(30));
+
+    let mut fast = connect_from("127.0.0.32", edge.server.http_addr()).await;
+    fast.write_all(get.as_bytes()).await.expect("write");
+    let mut total = 0usize;
+    let mut buf = vec![0; 1 << 16];
+    while total < 32 * 1024 * 1024 {
+        let read = fast.read(&mut buf).await.expect("read");
+        assert_ne!(read, 0);
+        total += read;
     }
 }
 

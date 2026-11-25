@@ -143,6 +143,7 @@ impl Panel {
                 statuses: self.context.manager.statuses(),
             },
             "listeners": listeners,
+            "max_connections_effective": crate::server::effective_max_connections(listeners),
             "ipv6": config.ipv6,
             "panel": PanelSettings {
                 panel_bind: listeners.panel_bind.clone(),

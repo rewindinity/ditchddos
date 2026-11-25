@@ -2,6 +2,14 @@
   "language": "sk",
   "name": "Slovenčina",
   "panel": {
+    "Echo requests from all sources, per second": "Požiadavky echo zo všetkých zdrojov za sekundu",
+    "Now {count}. Empty derives it from the open file limit and memory. Past three quarters of it, idle and header timeouts are halved.": "Teraz {count}. Prázdne pole ho odvodí z limitu otvorených súborov a z pamäte. Nad tri štvrtiny sa časové limity nečinnosti a hlavičiek skrátia na polovicu.",
+    "Also before the response rate below applies.": "Platí aj pred uplatnením rýchlosti odpovede nižšie.",
+    "Slowest response (bytes/s)": "Najpomalšia odpoveď (B/s)",
+    "A client taking a response slower than this, over 30 seconds of waiting on it, has its connection reset. Waiting on the backend does not count. 0 is unlimited.": "Klient, ktorý preberá odpoveď pomalšie, merané za 30 sekúnd čakania naň, má spojenie resetované. Čakanie na backend sa nepočíta. 0 je bez obmedzenia.",
+    "Slowest request body (bytes/s)": "Najpomalšie telo požiadavky (B/s)",
+    "The average a request body must keep after its grace, or it gets a 408 and the connection is closed. 0 is unlimited.": "Priemer, ktorý musí telo požiadavky po uplynutí lehoty udržať, inak dostane 408 a spojenie sa zatvorí. 0 je bez obmedzenia.",
+    "Request body grace (seconds)": "Lehota pre telo požiadavky (sekundy)",
     " Sampling started {since}, when the panel did.": " Vzorkovanie začalo {since}, spolu s panelom.",
     " Still growing.": " Stále rastie.",
     " from RIPEstat": " z RIPEstat",
@@ -2423,6 +2431,10 @@
     "{n} networks": {"one": "{n} sieť", "few": "{n} siete", "other": "{n} sietí"}
   },
   "server": {
+    "L3 flood passing XDP": "L3 záplava prechádzajúca cez XDP",
+    "packets passed/s": "prepustené pakety/s",
+    "Peak packets passed/s": "Špička prepustených paketov/s",
+    "Stopped share": "Podiel zastavených",
     "**{domain}** challenges every visitor without a clearance, {trigger}, on {nodes}.": "**{domain}** vyzýva každého návštevníka bez priepustky, {trigger}, na {nodes}.",
     "**{domain}** is back to its usual protection on every node.": "**{domain}** má na každom uzle opäť svoju bežnú ochranu.",
     "**{name}** on {place} updated successfully.": "**{name}** na {place} úspešne aktualizované.",

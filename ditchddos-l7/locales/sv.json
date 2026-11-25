@@ -2,6 +2,14 @@
   "language": "sv",
   "name": "Svenska",
   "panel": {
+    "Echo requests from all sources, per second": "Ekoförfrågningar från alla källor per sekund",
+    "Now {count}. Empty derives it from the open file limit and memory. Past three quarters of it, idle and header timeouts are halved.": "Nu {count}. Tomt härleder det från gränsen för öppna filer och minnet. Över tre fjärdedelar halveras tidsgränserna för inaktivitet och huvuden.",
+    "Also before the response rate below applies.": "Gäller också innan svarshastigheten nedan börjar gälla.",
+    "Slowest response (bytes/s)": "Långsammaste svar (B/s)",
+    "A client taking a response slower than this, over 30 seconds of waiting on it, has its connection reset. Waiting on the backend does not count. 0 is unlimited.": "En klient som tar emot ett svar långsammare, mätt över 30 sekunders väntan på den, får sin anslutning återställd. Väntan på backend räknas inte. 0 är obegränsat.",
+    "Slowest request body (bytes/s)": "Långsammaste förfrågningskropp (B/s)",
+    "The average a request body must keep after its grace, or it gets a 408 and the connection is closed. 0 is unlimited.": "Det genomsnitt en förfrågningskropp måste hålla efter sin frist, annars blir det 408 och anslutningen stängs. 0 är obegränsat.",
+    "Request body grace (seconds)": "Frist för förfrågningskropp (sekunder)",
     " Sampling started {since}, when the panel did.": " Mätningen började {since}, samtidigt som panelen.",
     " Still growing.": " Växer fortfarande.",
     " from RIPEstat": " från RIPEstat",
@@ -2423,6 +2431,10 @@
     "{n} networks": {"one": "{n} nätverk", "other": "{n} nätverk"}
   },
   "server": {
+    "L3 flood passing XDP": "L3-flod som passerar XDP",
+    "packets passed/s": "släppta paket/s",
+    "Peak packets passed/s": "Topp släppta paket/s",
+    "Stopped share": "Andel stoppade",
     "**{domain}** challenges every visitor without a clearance, {trigger}, on {nodes}.": "**{domain}** utmanar varje besökare utan behörighet, {trigger}, på {nodes}.",
     "**{domain}** is back to its usual protection on every node.": "**{domain}** har återgått till sitt vanliga skydd på varje nod.",
     "**{name}** on {place} updated successfully.": "**{name}** på {place} uppdaterades.",

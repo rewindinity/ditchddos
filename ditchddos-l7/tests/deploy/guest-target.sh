@@ -16,7 +16,7 @@ ip neigh add 192.0.2.254 lladdr 52:54:00:00:00:99 dev "$nic" nud permanent
 ip route add default via 192.0.2.254
 
 make -s -C "$SRC/ditchddos-l3" install >/dev/null
-make -s -C "$SRC/ditchddos-l7" install >/dev/null
+make -s -C "$SRC/ditchddos-l7" PROFILE=release install >/dev/null
 systemctl enable --now "ditchddos-xdp@$nic" 2>/dev/null
 
 mkdir -p /srv/site /srv/ua "$BASE/certs/custom"

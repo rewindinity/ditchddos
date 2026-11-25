@@ -12,9 +12,92 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::sync::Notify;
-use tokio::time::Sleep;
+use tokio::time::{Instant, Sleep};
 
 const INLINE_PREFETCH_CAP: usize = 64 * 1024;
+
+/// The slowest a whole body may arrive: after `grace`, at least `min_rate_bytes` a second on
+/// average, so trickling a byte at a time cannot hold a connection for weeks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BodyPace {
+    pub(crate) min_rate_bytes: u64,
+    pub(crate) grace: Duration,
+}
+
+impl BodyPace {
+    /// What the ports outside any domain hold their clients to.
+    pub(crate) const DEFAULT: Self = Self {
+        min_rate_bytes: 512,
+        grace: Duration::from_secs(10),
+    };
+
+    #[must_use]
+    pub(crate) fn of(limits: &crate::config::DomainLimits) -> Option<Self> {
+        (limits.body_min_rate_bytes > 0).then(|| Self {
+            min_rate_bytes: limits.body_min_rate_bytes,
+            grace: Duration::from_secs(limits.body_grace_secs),
+        })
+    }
+
+    #[must_use]
+    pub(crate) fn deadline(self, started: Instant, received: u64) -> Instant {
+        let earned = received.saturating_mul(1000) / self.min_rate_bytes.max(1);
+        started + self.grace + Duration::from_millis(earned)
+    }
+}
+
+/// The sooner of the next gap's end and the body's pace deadline.
+fn next_deadline(
+    gap: Option<Duration>,
+    pace: Option<BodyPace>,
+    started: Instant,
+    received: u64,
+) -> Option<Instant> {
+    let gap = gap.map(|gap| Instant::now() + gap);
+    let paced = pace.map(|pace| pace.deadline(started, received));
+    match (gap, paced) {
+        (Some(gap), Some(paced)) => Some(gap.min(paced)),
+        (gap, paced) => gap.or(paced),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CollectError {
+    TooLarge,
+    TimedOut,
+    Stream,
+}
+
+/// Reads a whole body the edge answers itself, within `limit` bytes, `pace` and `cap`.
+pub(crate) async fn collect_paced<B>(
+    mut body: B,
+    limit: usize,
+    pace: BodyPace,
+    cap: Duration,
+) -> Result<Bytes, CollectError>
+where
+    B: Body<Data = Bytes> + Unpin,
+{
+    let started = Instant::now();
+    let mut collected = BytesMut::new();
+    loop {
+        let deadline = pace
+            .deadline(started, collected.len() as u64)
+            .min(started + cap);
+        let frame = match tokio::time::timeout_at(deadline, body.frame()).await {
+            Err(_) => return Err(CollectError::TimedOut),
+            Ok(None) => return Ok(collected.freeze()),
+            Ok(Some(Err(_))) => return Err(CollectError::Stream),
+            Ok(Some(Ok(frame))) => frame,
+        };
+        if let Ok(data) = frame.into_data() {
+            if collected.len().saturating_add(data.len()) > limit {
+                return Err(CollectError::TooLarge);
+            }
+            collected.extend_from_slice(&data);
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContentLengthVerdict {
@@ -199,19 +282,21 @@ pub(crate) async fn prepare_request_body(
     declared_len: Option<u64>,
     max_bytes: u64,
     frame_timeout: Option<Duration>,
+    pace: Option<BodyPace>,
 ) -> Result<PreparedRequestBody, BodyAbortReason> {
     if body.is_end_stream() {
         return Ok(PreparedRequestBody::Empty);
     }
 
+    let started = Instant::now();
     let prefetch_budget = max_bytes.min(INLINE_PREFETCH_CAP as u64) as usize;
     let mut prefetched_frames: VecDeque<Frame<Bytes>> = VecDeque::new();
     let mut total_bytes: u64 = 0;
     let mut saw_trailers = false;
 
     loop {
-        let next_frame = match frame_timeout {
-            Some(timeout) => match tokio::time::timeout(timeout, body.frame()).await {
+        let next_frame = match next_deadline(frame_timeout, pace, started, total_bytes) {
+            Some(deadline) => match tokio::time::timeout_at(deadline, body.frame()).await {
                 Ok(res) => res,
                 Err(_) => return Err(BodyAbortReason::ClientReadTimeout),
             },
@@ -255,6 +340,8 @@ pub(crate) async fn prepare_request_body(
                 max_bytes,
                 declared_len,
                 frame_timeout,
+                pace,
+                started,
                 frame_sleep: None,
                 signal: Arc::clone(&signal),
                 aborted: false,
@@ -306,6 +393,8 @@ fn coalesce_completed_prefetch(
         max_bytes: total_data_len as u64,
         declared_len: None,
         frame_timeout: None,
+        pace: None,
+        started: Instant::now(),
         frame_sleep: None,
         signal: Arc::clone(&signal),
         aborted: false,
@@ -326,6 +415,8 @@ struct LimitedRequestBody {
     max_bytes: u64,
     declared_len: Option<u64>,
     frame_timeout: Option<Duration>,
+    pace: Option<BodyPace>,
+    started: Instant,
     frame_sleep: Option<Pin<Box<Sleep>>>,
     signal: Arc<BodyAbortSignal>,
     aborted: bool,
@@ -372,16 +463,19 @@ impl Body for LimitedRequestBody {
                 Poll::Ready(Some(Err(err)))
             }
             Poll::Pending => {
-                if let Some(timeout) = this.frame_timeout {
-                    let sleep = this
-                        .frame_sleep
-                        .get_or_insert_with(|| Box::pin(tokio::time::sleep(timeout)));
-                    if sleep.as_mut().poll(cx).is_ready() {
-                        this.frame_sleep = None;
-                        this.aborted = true;
-                        this.signal.trigger(BodyAbortReason::ClientReadTimeout);
-                        return Poll::Ready(Some(Err(BodyError::ClientReadTimeout)));
-                    }
+                if this.frame_sleep.is_none()
+                    && let Some(deadline) =
+                        next_deadline(this.frame_timeout, this.pace, this.started, this.bytes_read)
+                {
+                    this.frame_sleep = Some(Box::pin(tokio::time::sleep_until(deadline)));
+                }
+                if let Some(sleep) = this.frame_sleep.as_mut()
+                    && sleep.as_mut().poll(cx).is_ready()
+                {
+                    this.frame_sleep = None;
+                    this.aborted = true;
+                    this.signal.trigger(BodyAbortReason::ClientReadTimeout);
+                    return Poll::Ready(Some(Err(BodyError::ClientReadTimeout)));
                 }
                 Poll::Pending
             }
@@ -402,5 +496,146 @@ impl Body for LimitedRequestBody {
             hint.set_upper(self.max_bytes);
             hint
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::StreamExt as _;
+    use http_body_util::StreamBody;
+
+    /// `count` pieces of `piece` bytes, one every `every`.
+    fn trickle(count: usize, piece: usize, every: Duration) -> ReqBody {
+        let stream = futures_util::stream::iter(0..count).then(move |_| async move {
+            tokio::time::sleep(every).await;
+            Ok::<_, BodyError>(Frame::data(Bytes::from(vec![b'x'; piece])))
+        });
+        BodyExt::boxed(StreamBody::new(stream))
+    }
+
+    const PACE: BodyPace = BodyPace {
+        min_rate_bytes: 512,
+        grace: Duration::from_secs(10),
+    };
+
+    async fn drain(prepared: PreparedRequestBody) -> Result<u64, BodyError> {
+        let (mut body, ..) = prepared.into_parts();
+        let mut total = 0;
+        while let Some(frame) = body.frame().await {
+            total += frame?.into_data().map_or(0, |data| data.len() as u64);
+        }
+        Ok(total)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_body_that_trickles_a_byte_a_second_times_out_at_its_deadline() {
+        let started = Instant::now();
+        let refused = prepare_request_body(
+            trickle(3600, 1, Duration::from_secs(1)),
+            None,
+            2 * 1024 * 1024,
+            Some(Duration::from_secs(30)),
+            Some(PACE),
+        )
+        .await;
+        assert!(matches!(refused, Err(BodyAbortReason::ClientReadTimeout)));
+        // Ten seconds of grace, and each byte earns two milliseconds more.
+        let took = started.elapsed();
+        assert!(took >= Duration::from_secs(10), "{took:?}");
+        assert!(took < Duration::from_secs(11), "{took:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_streamed_body_that_slows_down_is_cut_off() {
+        // Fast enough to be streamed, then a byte a second.
+        let fast = trickle(2, INLINE_PREFETCH_CAP, Duration::from_millis(10));
+        let slow = trickle(3600, 1, Duration::from_secs(1));
+        let body = BodyExt::boxed(StreamBody::new(
+            fast.into_data_stream()
+                .chain(slow.into_data_stream())
+                .map(|piece| piece.map(Frame::data)),
+        ));
+        let started = Instant::now();
+        let prepared = prepare_request_body(
+            body,
+            None,
+            2 * 1024 * 1024,
+            Some(Duration::from_secs(30)),
+            Some(PACE),
+        )
+        .await
+        .expect("prepared");
+        assert!(matches!(prepared, PreparedRequestBody::Streaming { .. }));
+        assert!(matches!(
+            drain(prepared).await,
+            Err(BodyError::ClientReadTimeout)
+        ));
+        // 128 KiB earned 256 s on top of the grace.
+        let took = started.elapsed();
+        assert!(took >= Duration::from_secs(266), "{took:?}");
+        assert!(took < Duration::from_secs(268), "{took:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_fast_two_mebibyte_body_is_unaffected() {
+        let body = trickle(32, 64 * 1024, Duration::from_millis(50));
+        let prepared = prepare_request_body(
+            body,
+            Some(2 * 1024 * 1024),
+            2 * 1024 * 1024,
+            Some(Duration::from_secs(30)),
+            Some(PACE),
+        )
+        .await
+        .expect("prepared");
+        assert_eq!(drain(prepared).await.expect("body"), 2 * 1024 * 1024);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn without_a_pace_only_the_gap_counts() {
+        let body = trickle(40, 1, Duration::from_secs(1));
+        let prepared = prepare_request_body(
+            body,
+            None,
+            2 * 1024 * 1024,
+            Some(Duration::from_secs(30)),
+            None,
+        )
+        .await
+        .expect("prepared");
+        assert_eq!(drain(prepared).await.expect("body"), 40);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_body_the_edge_reads_itself_is_held_to_the_pace_and_its_cap() {
+        let started = Instant::now();
+        let slow = collect_paced(
+            trickle(3600, 1, Duration::from_secs(1)),
+            16 * 1024,
+            PACE,
+            Duration::from_secs(120),
+        )
+        .await;
+        assert_eq!(slow, Err(CollectError::TimedOut));
+        assert!(started.elapsed() < Duration::from_secs(11));
+
+        let large = collect_paced(
+            trickle(3, 8 * 1024, Duration::from_millis(1)),
+            16 * 1024,
+            PACE,
+            Duration::from_secs(120),
+        )
+        .await;
+        assert_eq!(large, Err(CollectError::TooLarge));
+
+        let fine = collect_paced(
+            trickle(2, 100, Duration::from_millis(1)),
+            16 * 1024,
+            PACE,
+            Duration::from_secs(120),
+        )
+        .await;
+        assert_eq!(fine.expect("body").len(), 200);
     }
 }

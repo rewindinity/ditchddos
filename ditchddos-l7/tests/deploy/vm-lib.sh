@@ -9,9 +9,12 @@ l3=$(dirname "$l7")/ditchddos-l3
 kernel=${KERNEL:-/boot/vmlinuz-linux}
 modules=${MODULES:-/usr/lib/modules/$(uname -r)}
 
+# The guests install with PROFILE=release, since the L7 Makefile would pick `lowmem` on a guest of
+# 4 GiB, whose MemTotal reads a little under 4000000 kB.
 build_sources() {
 	make -s -C "$l3" all
 	cargo build --quiet --release --locked --manifest-path "$l7/Cargo.toml" --bin ditchddos
+	echo "built L7 with the release profile: $l7/target/release/ditchddos"
 }
 
 # Usage: stage_sources STAGE. The guest runs the real install targets from this copy.
@@ -65,9 +68,33 @@ build_initramfs() {
 			[ -e "$root/usr/lib/${library##*/}" ] || cp -L "$library" "$root/usr/lib/"
 		done
 	done
-	local module
-	for module in fs/netfs/netfs net/9p/9pnet net/9p/9pnet_virtio fs/9p/9p fs/overlayfs/overlay; do
-		zstd -dqc "$modules/kernel/$module.ko.zst" >"$root/modules/${module##*/}.ko"
+	# What 9p, overlayfs, the NIC and clsact need, dependencies first. They are loaded here because
+	# the guest's root is the host's, whose /usr/lib/modules has nothing for a distro kernel booted
+	# with KERNEL=. A module built into the kernel is skipped. Arch compresses with zstd, Ubuntu
+	# with zstd or xz, Debian not at all (run `depmod -b` on its tree for modules.dep).
+	local module wanted=() ordered=() path dep
+	for module in drivers/virtio/virtio_pci fs/netfs/netfs net/9p/9pnet net/9p/9pnet_virtio fs/9p/9p \
+		fs/overlayfs/overlay drivers/net/virtio_net net/sched/sch_ingress net/sched/cls_bpf; do
+		path=$(grep -oE "^kernel/$module\.ko(\.zst|\.xz)?" "$modules/modules.dep" || true)
+		[ -n "$path" ] || continue
+		for dep in $(grep -E "^$path:" "$modules/modules.dep" | cut -d: -f2 | tr ' ' '\n' | tac) "$path"; do
+			wanted+=("$dep")
+		done
+	done
+	for path in "${wanted[@]}"; do
+		[[ " ${ordered[*]} " == *" $path "* ]] || ordered+=("$path")
+	done
+	: >"$root/modules/order"
+	for path in "${ordered[@]}"; do
+		local name=${path##*/}
+		name=${name%.zst}
+		name=${name%.xz}
+		case $path in
+			*.zst) zstd -dqc "$modules/$path" >"$root/modules/$name" ;;
+			*.xz) xz -dc "$modules/$path" >"$root/modules/$name" ;;
+			*) cp "$modules/$path" "$root/modules/$name" ;;
+		esac
+		echo "$name" >>"$root/modules/order"
 	done
 	cp -a "$stage" "$root/stage"
 	cat >"$root/init" <<'INIT'
@@ -77,7 +104,7 @@ mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs dev /dev
 mount -t tmpfs -o mode=755 tmpfs /run
-for module in netfs 9pnet 9pnet_virtio 9p overlay; do insmod /modules/$module.ko; done
+while read -r module; do insmod "/modules/$module"; done </modules/order
 mount -t 9p -o ro,trans=virtio,version=9p2000.L,msize=1048576,cache=loose hostroot /lower
 mount -t tmpfs -o mode=755 tmpfs /upper
 mkdir -p /upper/data /upper/work

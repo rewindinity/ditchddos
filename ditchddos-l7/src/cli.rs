@@ -77,7 +77,12 @@ pub struct CliArgs {
 pub enum Command {
     /// Runs every check a node applies to its configuration, for the role chosen with `--all`,
     /// `--waf-only` or `--panel-only`, and exits non-zero with the first error. Nothing is written.
-    CheckConfig,
+    /// Keys that nothing reads are listed and fail the check too.
+    CheckConfig {
+        /// Only warn about unknown keys, as the node itself does at start-up.
+        #[arg(long)]
+        allow_unknown: bool,
+    },
     /// Asks the node running from the same base directory about its certificates.
     Cert {
         #[command(subcommand)]
@@ -359,7 +364,12 @@ mod tests {
             ],
         ] {
             let args = CliArgs::try_parse_from(argv).expect("valid args");
-            assert_eq!(args.command, Some(Command::CheckConfig));
+            assert_eq!(
+                args.command,
+                Some(Command::CheckConfig {
+                    allow_unknown: false
+                })
+            );
             assert_eq!(args.operating_mode(), OperatingMode::WafOnly);
             assert_eq!(args.config_path(), PathBuf::from("/tmp/c.json"));
         }

@@ -95,7 +95,7 @@ macro_rules! limit_http2 {
 /// Header and idle deadlines come from [`Activity`], so hyper's own header timer, which also runs
 /// while a connection idles, stays off.
 macro_rules! drive {
-    ($conn:expr, $activity:expr, $limits:expr, $shutdown:expr, $peer:expr) => {{
+    ($conn:expr, $activity:expr, $limits:expr, $shutdown:expr, $peer:expr, $fd:expr) => {{
         let conn = $conn;
         tokio::pin!(conn);
         tokio::select! {
@@ -106,6 +106,9 @@ macro_rules! drive {
             }
             reason = $activity.expired($limits.http1, $limits.http2) => {
                 trace!(peer = %$peer, reason, "Closing a connection");
+                if crate::server::connection::resets_on_close(reason) {
+                    crate::server::connection::reset_on_close($fd);
+                }
                 conn.as_mut().graceful_shutdown();
                 let _ = tokio::time::timeout(GRACEFUL_CLOSE, conn).await;
             }
@@ -229,6 +232,7 @@ pub(crate) async fn run_http_tcp_listener(
                 let mut conn_shutdown = shutdown_rx.clone();
 
                 tokio::spawn(async move {
+                    let fd = std::os::fd::AsRawFd::as_raw_fd(&stream);
                     let deadline = Instant::now() + shared.handshake_timeout;
                     let Some((stream, client)) =
                         accept_proxy_header(stream, &mut admitted, peer_addr, &config.listeners, deadline).await
@@ -241,7 +245,7 @@ pub(crate) async fn run_http_tcp_listener(
                     let conn_meta = Arc::new(
                         ConnectionMetadata::plaintext(peer_addr, local_addr).with_proxied_client(client),
                     );
-                    let activity = Activity::new(false);
+                    let activity = Activity::watching(false, Some(slot.pressure()));
                     let io = ConnIo::new(stream, peer_addr, Arc::clone(&activity), true, &limits.http2, slot);
                     let max_requests = limits.http1.max_requests_per_connection;
                     let svc_activity = Arc::clone(&activity);
@@ -262,7 +266,8 @@ pub(crate) async fn run_http_tcp_listener(
                         activity,
                         limits,
                         &mut conn_shutdown,
-                        peer_addr
+                        peer_addr,
+                        fd
                     );
                 });
             }
@@ -345,6 +350,7 @@ async fn serve_https_connection(
     shared: Arc<Listening>,
     conn_shutdown: &mut watch::Receiver<bool>,
 ) {
+    let fd = std::os::fd::AsRawFd::as_raw_fd(&stream);
     let deadline = Instant::now() + shared.handshake_timeout;
     let config = shared.config_engine.snapshot();
     let Some((stream, client)) = accept_proxy_header(
@@ -440,7 +446,7 @@ async fn serve_https_connection(
             return;
         }
     };
-    let activity = Activity::new(http2);
+    let activity = Activity::watching(http2, Some(slot.pressure()));
     let io = TokioIo::new(ConnIo::new(
         tls_stream,
         peer_addr,
@@ -471,7 +477,8 @@ async fn serve_https_connection(
             activity,
             limits,
             conn_shutdown,
-            peer_addr
+            peer_addr,
+            fd
         );
     } else {
         drop(config);
@@ -487,7 +494,8 @@ async fn serve_https_connection(
             activity,
             limits,
             conn_shutdown,
-            peer_addr
+            peer_addr,
+            fd
         );
     }
 }

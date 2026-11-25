@@ -241,11 +241,7 @@ impl UnderAttackGate {
         ) {
             return decision;
         }
-        tracing::warn!(
-            client = %request.client_ip,
-            host = %domain.domain,
-            "Banning a client that keeps ignoring challenges under attack"
-        );
+        BAN_LOG.note(request.client_ip, &domain.domain, unix_now());
         WafDecision::new(
             UNDER_ATTACK_UNSOLVED_RULE_ID,
             WafVerdict::FullDrop {
@@ -254,6 +250,92 @@ impl UnderAttackGate {
                 preset: BanPreset::DitchDdos,
             },
         )
+    }
+}
+
+const BAN_LINES_PER_MIN: u32 = 20;
+const BAN_SUMMARY_PREFIXES: usize = 5;
+
+/// A botnet of 32k addresses would otherwise write 32k lines: one line a client up to
+/// [`BAN_LINES_PER_MIN`] a minute, then one line a minute with the count and the busiest prefixes.
+static BAN_LOG: BanLog = BanLog {
+    state: std::sync::Mutex::new(BanLogState {
+        minute: 0,
+        logged: 0,
+        held: Vec::new(),
+    }),
+};
+
+struct BanLog {
+    state: std::sync::Mutex<BanLogState>,
+}
+
+struct BanLogState {
+    minute: u64,
+    logged: u32,
+    /// Prefix and count of the bans left out this minute.
+    held: Vec<(String, u64)>,
+}
+
+fn ban_prefix(ip: std::net::IpAddr) -> String {
+    match ip.to_canonical() {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            format!("{a}.{b}.{c}.0/24")
+        }
+        std::net::IpAddr::V6(v6) => {
+            let s = v6.segments();
+            format!("{:x}:{:x}:{:x}::/48", s[0], s[1], s[2])
+        }
+    }
+}
+
+impl BanLog {
+    fn note(&self, client: std::net::IpAddr, host: &str, now: u64) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        let minute = now / 60;
+        if minute != state.minute {
+            Self::summarize(&mut state);
+            state.minute = minute;
+            state.logged = 0;
+        }
+        if state.logged < BAN_LINES_PER_MIN {
+            state.logged += 1;
+            drop(state);
+            tracing::warn!(
+                %client,
+                host,
+                "Banning a client that keeps ignoring challenges under attack"
+            );
+            return;
+        }
+        let prefix = ban_prefix(client);
+        match state.held.iter_mut().find(|(held, _)| *held == prefix) {
+            Some((_, count)) => *count += 1,
+            None => state.held.push((prefix, 1)),
+        }
+    }
+
+    fn summarize(state: &mut BanLogState) {
+        if state.held.is_empty() {
+            return;
+        }
+        let mut held = std::mem::take(&mut state.held);
+        let banned: u64 = held.iter().map(|(_, count)| count).sum();
+        held.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let top: Vec<String> = held
+            .iter()
+            .take(BAN_SUMMARY_PREFIXES)
+            .map(|(prefix, count)| format!("{prefix} ({count})"))
+            .collect();
+        tracing::warn!(
+            banned,
+            prefixes = held.len(),
+            top = %top.join(", "),
+            "Banned more clients that kept ignoring challenges under attack than were logged one by one"
+        );
     }
 }
 
@@ -282,5 +364,37 @@ fn is_violation(decision: &WafDecision) -> bool {
         WafVerdict::Drop { .. } | WafVerdict::FullDrop { .. } => true,
         WafVerdict::Challenge(_) => decision.rule_id.starts_with("rate-limit"),
         WafVerdict::Pass | WafVerdict::Bypass => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bans_past_the_first_twenty_a_minute_are_counted_by_prefix() {
+        let log = BanLog {
+            state: std::sync::Mutex::new(BanLogState {
+                minute: 0,
+                logged: 0,
+                held: Vec::new(),
+            }),
+        };
+        for host in 0..25u8 {
+            log.note(
+                std::net::IpAddr::from([198, 18, host / 10, host]),
+                "a.example",
+                600,
+            );
+        }
+        {
+            let state = log.state.lock().expect("lock");
+            assert_eq!(state.logged, BAN_LINES_PER_MIN);
+            assert_eq!(state.held, [("198.18.2.0/24".to_owned(), 5)]);
+        }
+        log.note("2001:db8:1:2::9".parse().expect("ip"), "a.example", 661);
+        let state = log.state.lock().expect("lock");
+        assert_eq!((state.minute, state.logged), (11, 1));
+        assert!(state.held.is_empty());
     }
 }

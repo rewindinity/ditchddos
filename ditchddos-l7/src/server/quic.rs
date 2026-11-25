@@ -1,7 +1,7 @@
 use super::h3_limit::{LimitedConnection, LimitedRecv};
 use crate::config::{ConfigEngine, DitchConfig, QuicLimits};
 use crate::metrics::{Protocol, metrics};
-use crate::server::connection::MAX_SEND_PIECE;
+use crate::server::connection::{MAX_SEND_PIECE, PaceMeter, SendLimits};
 use crate::server::handler::{BodyError, ReqBody, dispatch_request};
 use crate::server::limits::HandshakeGuard;
 use crate::server::metadata::ConnectionMetadata;
@@ -283,7 +283,7 @@ async fn handle_h3_request(
     resp_parts.version = Version::HTTP_3;
     strip_forbidden_h3_headers(&mut resp_parts.headers);
 
-    let send = send_response(&mut send_stream, resp_parts, resp_body, limits.stall);
+    let send = send_response(&mut send_stream, resp_parts, resp_body, limits);
     let sent = match limits.lifetime {
         Some(lifetime) => tokio::time::timeout(lifetime, send).await.ok(),
         None => Some(send.await),
@@ -317,8 +317,19 @@ async fn send_response(
     stream: &mut RequestStream<h3_quinn::SendStream<Bytes>, Bytes>,
     parts: http::response::Parts,
     mut body: crate::server::handler::RespBody,
-    stall: Option<Duration>,
+    limits: SendLimits,
 ) -> Result<Sent, h3::error::StreamError> {
+    let stall = limits.stall;
+    let mut meter = limits.pace.map(PaceMeter::new);
+    let mut within_paced = async |piece: Bytes, stream: &mut RequestStream<_, Bytes>| {
+        let (started, len) = (tokio::time::Instant::now(), piece.len() as u64);
+        let written = within(stall, stream.send_data(piece)).await;
+        let too_slow = matches!(written, Some(Ok(())))
+            && meter
+                .as_mut()
+                .is_some_and(|meter| !meter.record(started, len));
+        if too_slow { None } else { written }
+    };
     async fn within<T>(
         stall: Option<Duration>,
         write: impl Future<Output = Result<T, h3::error::StreamError>>,
@@ -342,12 +353,12 @@ async fn send_response(
                 Ok(mut data) => {
                     while data.len() > MAX_SEND_PIECE {
                         let piece = data.split_to(MAX_SEND_PIECE);
-                        let Some(written) = within(stall, stream.send_data(piece)).await else {
+                        let Some(written) = within_paced(piece, stream).await else {
                             return Ok(Sent::Stalled);
                         };
                         written?;
                     }
-                    within(stall, stream.send_data(data)).await
+                    within_paced(data, stream).await
                 }
                 Err(other_frame) => match other_frame.into_trailers() {
                     Ok(trailers) => within(stall, stream.send_trailers(trailers)).await,

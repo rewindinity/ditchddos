@@ -741,6 +741,44 @@ async fn invalid_domains_are_refused_with_a_reason_and_nothing_is_saved() {
 }
 
 #[tokio::test]
+async fn a_save_with_an_unknown_key_is_refused_and_names_it() {
+    let harness = start(|_| {}).await;
+    let call = harness.login().await;
+    let created = with_domain(&harness, &call, "a.example.com").await;
+
+    let mut body = new_domain("b.example.com");
+    body["domain"]["limits"] = json!({ "read_timout_ms": 5 });
+    let reply = harness
+        .post_json(Method::POST, "/api/domains", &body, &call)
+        .await;
+    assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        reply.error().contains("domain.limits.read_timout_ms"),
+        "{}",
+        reply.error()
+    );
+
+    // What the panel was shown goes back unchanged, so it must hold no key a save refuses.
+    let mut shown = json!({ "domain": created["domain"], "revision": created["revision"] });
+    let saved = harness
+        .post_json(Method::PUT, "/api/domains/a.example.com", &shown, &call)
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{:?}", saved.body);
+    shown["domain"]["wafx"] = json!({});
+    shown["revision"] = saved.json()["revision"].clone();
+    let refused = harness
+        .post_json(Method::PUT, "/api/domains/a.example.com", &shown, &call)
+        .await;
+    assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        refused.error().contains("domain.wafx"),
+        "{}",
+        refused.error()
+    );
+    assert_eq!(harness.engine.load().domains.len(), 1);
+}
+
+#[tokio::test]
 async fn a_domain_name_can_only_be_used_once() {
     let harness = start(|_| {}).await;
     let call = harness.login().await;

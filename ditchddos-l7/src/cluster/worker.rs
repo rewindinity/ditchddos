@@ -534,7 +534,10 @@ impl ApiState {
 
     async fn put_config(&self, body: Incoming) -> Result<ConfigReply, Refusal> {
         let bytes = read_body(body, MAX_CONFIG_BYTES).await?;
-        let pushed: DitchConfig = serde_json::from_slice(&bytes).map_err(Refusal::bad_request)?;
+        // A panel newer than this worker may send keys it does not know yet.
+        let (pushed, unknown): (DitchConfig, _) =
+            crate::config::parse_reporting_unknown(&bytes).map_err(Refusal::bad_request)?;
+        crate::config::warn_unknown_keys(&unknown, "cluster push");
         if !pushed.has_strong_server_secret() {
             return Err(Refusal::unprocessable(
                 "refusing a config with a weak `server_secret_key`",

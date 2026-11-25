@@ -34,11 +34,98 @@ pub(crate) const MAX_SEND_PIECE: usize = 64 * 1024;
 /// otherwise make each of them hold a piece and a source chunk until the write stall.
 const SEND_BUDGET_PIECES: usize = 32;
 
+/// How much time spent waiting on the client one measure of its reading rate covers.
+pub(crate) const SEND_RATE_WINDOW: Duration = Duration::from_secs(30);
+
+const STALLED: &str = "a client stopped taking a response";
+const TOO_SLOW: &str = "a client took a response too slowly";
+const OUTLIVED: &str = "a response outlived max_response_secs";
+
+/// A connection closed while a response is cut off has to discard what the kernel still holds
+/// of it: an orphaned socket would go on feeding the slow reader from kernel memory.
+pub(crate) fn resets_on_close(reason: &str) -> bool {
+    matches!(reason, STALLED | TOO_SLOW | OUTLIVED)
+}
+
+/// Makes closing `fd` send a reset and drop unsent data.
+#[cfg(unix)]
+pub(crate) fn reset_on_close(fd: std::os::fd::RawFd) {
+    let linger = libc::linger {
+        l_onoff: 1,
+        l_linger: 0,
+    };
+    // SAFETY: `fd` belongs to a connection that is still open, and `setsockopt` only reads the
+    // struct it is given.
+    unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_LINGER,
+            (&raw const linger).cast(),
+            std::mem::size_of::<libc::linger>() as libc::socklen_t,
+        );
+    }
+}
+
 /// How long a response may wait on its client, from its domain's limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SendLimits {
     pub(crate) stall: Option<Duration>,
     pub(crate) lifetime: Option<Duration>,
+    pub(crate) pace: Option<SendPace>,
+}
+
+/// The slowest a client may take a response once `grace` has passed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SendPace {
+    pub(crate) min_rate_bytes: u64,
+    pub(crate) grace: Duration,
+}
+
+impl SendPace {
+    /// What a client must take in one window spent waiting on it.
+    pub(crate) fn per_window(self) -> u64 {
+        self.min_rate_bytes
+            .saturating_mul(SEND_RATE_WINDOW.as_secs())
+    }
+}
+
+/// For HTTP/3, where each write waits on the client's flow control and so is a wait on the client.
+pub(crate) struct PaceMeter {
+    pace: SendPace,
+    from: Instant,
+    waited: Duration,
+    taken: u64,
+}
+
+impl PaceMeter {
+    pub(crate) fn new(pace: SendPace) -> Self {
+        Self {
+            pace,
+            from: Instant::now() + pace.grace,
+            waited: Duration::ZERO,
+            taken: 0,
+        }
+    }
+
+    /// After a write of `bytes` that began at `started`. False once a full window of waiting
+    /// took less than the pace allows.
+    pub(crate) fn record(&mut self, started: Instant, bytes: u64) -> bool {
+        let now = Instant::now();
+        self.waited += now.saturating_duration_since(started.max(self.from));
+        self.taken = self.taken.saturating_add(bytes);
+        if self.waited < SEND_RATE_WINDOW {
+            return true;
+        }
+        let kept_up = self.taken >= self.pace.per_window();
+        *self = Self {
+            pace: self.pace,
+            from: now,
+            waited: Duration::ZERO,
+            taken: 0,
+        };
+        kept_up
+    }
 }
 
 impl SendLimits {
@@ -48,6 +135,10 @@ impl SendLimits {
                 .then(|| Duration::from_millis(limits.write_timeout_ms)),
             lifetime: (limits.max_response_secs > 0)
                 .then(|| Duration::from_secs(limits.max_response_secs)),
+            pace: (limits.send_min_rate_bytes > 0).then(|| SendPace {
+                min_rate_bytes: limits.send_min_rate_bytes,
+                grace: Duration::from_secs(limits.body_grace_secs),
+            }),
         }
     }
 }
@@ -66,6 +157,23 @@ struct Sending {
     waiting_since: AtomicU64,
     stall: Option<Duration>,
     expires: Option<Instant>,
+    pace: Option<SendPace>,
+    window: Mutex<RateWindow>,
+}
+
+/// Kernel and TLS buffers take a slow reader's response in pieces, so the stall timer sees
+/// progress; what the connection wrote while the response waited on its client tells instead.
+/// Time spent waiting on the source never counts against the client.
+struct RateWindow {
+    /// Waiting before this counts for nothing: the grace, or the start of the last window.
+    from: Instant,
+    /// Spent waiting on the client in this window, before the current wait.
+    waited: Duration,
+    /// [`Activity::written`] when this window began.
+    written: u64,
+    /// Whether `written` was read once the grace ended; what buffers took before then is no
+    /// measure of the client.
+    anchored: bool,
 }
 
 struct State {
@@ -87,19 +195,43 @@ struct IdleLimits {
     http2_secs: u64,
 }
 
+impl IdleLimits {
+    /// As nginx does near its connection limit, so that idle clients make room for new ones.
+    fn under_pressure(self) -> Self {
+        let half = |secs: u64| if secs > 1 { secs / 2 } else { secs };
+        Self {
+            header_read_secs: half(self.header_read_secs),
+            keep_alive_secs: half(self.keep_alive_secs),
+            http2_secs: half(self.http2_secs),
+        }
+    }
+}
+
 /// What the connection is doing, for timers hyper cannot express: its HTTP/1.1 header timer also
 /// runs while the connection is idle, so one value could not bound both.
 pub(crate) struct Activity {
     state: Mutex<State>,
     changed: Notify,
     requests: AtomicU64,
+    /// Bytes the connection handed to its socket, or to TLS, so far.
+    written: AtomicU64,
     http2: AtomicBool,
     epoch: Instant,
     send_budget: Arc<Semaphore>,
+    pressure: Option<Arc<super::limits::Pressure>>,
 }
 
 impl Activity {
+    #[cfg(test)]
     pub(crate) fn new(http2: bool) -> Arc<Self> {
+        Self::watching(http2, None)
+    }
+
+    /// One whose idle timeouts halve while its listener's connections are near the budget.
+    pub(crate) fn watching(
+        http2: bool,
+        pressure: Option<Arc<super::limits::Pressure>>,
+    ) -> Arc<Self> {
         let now = Instant::now();
         Arc::new(Self {
             state: Mutex::new(State {
@@ -112,9 +244,11 @@ impl Activity {
             }),
             changed: Notify::new(),
             requests: AtomicU64::new(0),
+            written: AtomicU64::new(0),
             http2: AtomicBool::new(http2),
             epoch: now,
             send_budget: Arc::new(Semaphore::new(SEND_BUDGET_PIECES)),
+            pressure,
         })
     }
 
@@ -122,11 +256,23 @@ impl Activity {
         u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX - 1) + 1
     }
 
+    fn instant_of(&self, mark: u64) -> Instant {
+        self.epoch + Duration::from_millis(mark.saturating_sub(1))
+    }
+
     fn start_sending(&self, limits: SendLimits) -> Arc<Sending> {
+        let now = Instant::now();
         let sending = Arc::new(Sending {
             waiting_since: AtomicU64::new(self.mark()),
             stall: limits.stall,
-            expires: limits.lifetime.map(|lifetime| Instant::now() + lifetime),
+            expires: limits.lifetime.map(|lifetime| now + lifetime),
+            pace: limits.pace,
+            window: Mutex::new(RateWindow {
+                from: now + limits.pace.map_or(Duration::ZERO, |pace| pace.grace),
+                waited: Duration::ZERO,
+                written: self.written.load(Ordering::Acquire),
+                anchored: false,
+            }),
         });
         let mut state = self.state();
         state.sending.push(Arc::clone(&sending));
@@ -152,19 +298,75 @@ impl Activity {
             .sending
             .iter()
             .flat_map(|sending| {
+                let waiting = sending.waiting_since.load(Ordering::Acquire);
                 let stalled = sending.stall.map(|stall| {
-                    let since = match sending.waiting_since.load(Ordering::Acquire) {
+                    let since = match waiting {
                         0 => now,
-                        mark => self.epoch + Duration::from_millis(mark - 1),
+                        mark => self.instant_of(mark),
                     };
-                    (since + stall, "a client stopped taking a response")
+                    (since + stall, STALLED)
                 });
-                let expired = sending
-                    .expires
-                    .map(|expires| (expires, "a response outlived max_response_secs"));
-                stalled.into_iter().chain(expired)
+                let expired = sending.expires.map(|expires| (expires, OUTLIVED));
+                let slow = self.pace_deadline(sending, waiting, now);
+                stalled.into_iter().chain(expired).chain(slow)
             })
             .min_by_key(|(deadline, _)| *deadline)
+    }
+
+    /// When the window of time spent waiting on the client fills, it is judged: too few bytes
+    /// written closes the connection at once, enough starts the next window. One waiting on its
+    /// source is looked at again when the window could fill at the soonest.
+    fn pace_deadline(
+        &self,
+        sending: &Sending,
+        waiting: u64,
+        now: Instant,
+    ) -> Option<(Instant, &'static str)> {
+        let pace = sending.pace?;
+        let mut window = sending
+            .window
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !window.anchored {
+            if now < window.from {
+                return Some((window.from, TOO_SLOW));
+            }
+            window.anchored = true;
+            window.written = self.written.load(Ordering::Acquire);
+        }
+        if waiting == 0 {
+            let left = SEND_RATE_WINDOW.saturating_sub(window.waited);
+            return Some((now.max(window.from) + left, TOO_SLOW));
+        }
+        let origin = self.instant_of(waiting).max(window.from);
+        let full = origin + SEND_RATE_WINDOW.saturating_sub(window.waited);
+        if full > now {
+            return Some((full, TOO_SLOW));
+        }
+        let written = self.written.load(Ordering::Acquire);
+        if written.saturating_sub(window.written) < pace.per_window() {
+            return Some((now, TOO_SLOW));
+        }
+        *window = RateWindow {
+            from: now,
+            waited: Duration::ZERO,
+            written,
+            anchored: true,
+        };
+        Some((now + SEND_RATE_WINDOW, TOO_SLOW))
+    }
+
+    /// Adds a finished wait on the client to its window.
+    fn waited(&self, sending: &Sending, since_mark: u64) {
+        if sending.pace.is_none() || since_mark == 0 {
+            return;
+        }
+        let mut window = sending
+            .window
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let origin = self.instant_of(since_mark).max(window.from);
+        window.waited += Instant::now().saturating_duration_since(origin);
     }
 
     fn deadline(&self, state: &State, now: Instant) -> Option<(Instant, &'static str)> {
@@ -238,24 +440,41 @@ impl Activity {
             let notified = self.changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
+            let pressure = async {
+                match &self.pressure {
+                    Some(pressure) => pressure.changed.notified().await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::pin!(pressure);
 
             let now = Instant::now();
             let deadline = {
                 let mut state = self.state();
-                state.idle = idle;
+                state.idle = if self.pressure.as_ref().is_some_and(|p| p.is_on()) {
+                    idle.under_pressure()
+                } else {
+                    idle
+                };
                 let deadline = self.deadline(&state, now);
                 state.armed = deadline.map(|(deadline, _)| deadline);
                 deadline
             };
 
             match deadline {
-                None => notified.await,
+                None => {
+                    tokio::select! {
+                        () = notified => {}
+                        () = pressure => {}
+                    }
+                }
                 Some((deadline, reason)) if deadline <= now => return reason,
                 Some((deadline, _)) => {
                     sleep.as_mut().reset(deadline);
                     tokio::select! {
                         () = &mut sleep => {}
                         () = notified => {}
+                        () = pressure => {}
                     }
                 }
             }
@@ -281,7 +500,7 @@ pub(crate) fn track(
     in_flight: InFlight,
     limits: SendLimits,
 ) -> Response<RespBody> {
-    if limits.stall.is_none() && limits.lifetime.is_none() {
+    if limits.stall.is_none() && limits.lifetime.is_none() && limits.pace.is_none() {
         return response.map(|body| guard_body(body, in_flight));
     }
     let activity = Arc::clone(&in_flight.0);
@@ -340,7 +559,8 @@ impl Body for WatchedBody {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, BodyError>>> {
-        self.sending.waiting_since.store(0, Ordering::Release);
+        let waited = self.sending.waiting_since.swap(0, Ordering::AcqRel);
+        self.activity.waited(&self.sending, waited);
         let this = &mut *self;
         let frame = if this.rest.is_empty() {
             this.held = None;
@@ -446,6 +666,15 @@ pub(crate) struct ConnIo<IO> {
 }
 
 impl<IO> ConnIo<IO> {
+    fn count_written(&self, written: io::Result<usize>) -> io::Result<usize> {
+        if let Ok(count) = written {
+            self.activity
+                .written
+                .fetch_add(count as u64, Ordering::Release);
+        }
+        written
+    }
+
     /// `may_be_http2` starts by looking for the HTTP/2 preface, which an HTTP/1.1 request fails on
     /// its first byte.
     pub(crate) fn new(
@@ -553,7 +782,8 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for ConnIo<IO> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write(cx, buf)
+        let written = ready!(Pin::new(&mut self.inner).poll_write(cx, buf));
+        Poll::Ready(self.count_written(written))
     }
 
     fn poll_write_vectored(
@@ -561,7 +791,8 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for ConnIo<IO> {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+        let written = ready!(Pin::new(&mut self.inner).poll_write_vectored(cx, bufs));
+        Poll::Ready(self.count_written(written))
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -797,6 +1028,7 @@ mod tests {
     const STALL: SendLimits = SendLimits {
         stall: Some(Duration::from_secs(5)),
         lifetime: None,
+        pace: None,
     };
 
     #[tokio::test(start_paused = true)]
@@ -831,6 +1063,90 @@ mod tests {
         drop(body);
         assert!(!expires_within(&activity, http1(5, 30), 29).await);
         assert!(expires_within(&activity, http1(5, 30), 1).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_connections_get_half_their_time_while_the_budget_is_nearly_full() {
+        let pressure = Arc::new(super::super::limits::Pressure::default());
+        let activity = Activity::watching(false, Some(Arc::clone(&pressure)));
+        let (_, in_flight) = activity.begin_request();
+        drop(in_flight);
+        let waiting = {
+            let activity = Arc::clone(&activity);
+            tokio::spawn(
+                async move { activity.expired(http1(5, 30), Http2Limits::default()).await },
+            )
+        };
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert!(!waiting.is_finished());
+        // The waiter slept toward 30 seconds; turning pressure on wakes it into 15.
+        pressure.force(true);
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert!(waiting.is_finished());
+    }
+
+    const PACED: SendLimits = SendLimits {
+        stall: Some(Duration::from_secs(5)),
+        lifetime: None,
+        pace: Some(SendPace {
+            min_rate_bytes: 1024,
+            grace: Duration::from_secs(10),
+        }),
+    };
+
+    /// A client that makes room every `every` seconds while the connection writes `bytes`.
+    async fn take_pieces(
+        activity: &Arc<Activity>,
+        body: &mut RespBody,
+        feed: &tokio::sync::mpsc::UnboundedSender<Bytes>,
+        pieces: usize,
+        every: u64,
+        bytes: u64,
+    ) -> bool {
+        for _ in 0..pieces {
+            feed.send(Bytes::from_static(b"part")).expect("feed");
+            body.frame().await.expect("frame").expect("data");
+            if expires_within(activity, http1(5, 30), every).await {
+                return true;
+            }
+            activity.written.fetch_add(bytes, Ordering::Release);
+        }
+        false
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_client_reading_below_the_rate_is_closed_after_the_grace_and_one_window() {
+        let activity = Activity::new(false);
+        let (mut body, feed) = sending(&activity, PACED);
+        // Never still for the stall, yet 32 bytes a second.
+        let closed = take_pieces(&activity, &mut body, &feed, 20, 2, 64).await;
+        assert!(closed);
+        let started = activity.epoch;
+        let at = Instant::now().duration_since(started);
+        assert!(
+            at >= Duration::from_secs(38) && at <= Duration::from_secs(42),
+            "{at:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_client_reading_above_the_rate_or_a_slow_source_is_not_closed() {
+        let activity = Activity::new(false);
+        let (mut body, feed) = sending(&activity, PACED);
+        assert!(!take_pieces(&activity, &mut body, &feed, 60, 2, 4096).await);
+
+        // A backend that sends a little now and then, to a client that takes it at once.
+        for _ in 0..10 {
+            feed.send(Bytes::from_static(b"tick")).expect("feed");
+            body.frame().await.expect("frame").expect("data");
+            activity.written.fetch_add(4, Ordering::Release);
+            assert!(
+                tokio::time::timeout(Duration::from_secs(20), body.frame())
+                    .await
+                    .is_err()
+            );
+            assert!(!expires_within(&activity, http1(5, 30), 25).await);
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -910,6 +1226,7 @@ mod tests {
         let unlimited = SendLimits {
             stall: None,
             lifetime: None,
+            pace: None,
         };
         let (mut body, feed) = sending(&activity, unlimited);
         feed.send(Bytes::from_static(b"part")).expect("feed");

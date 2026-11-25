@@ -136,6 +136,7 @@ Limits for `limit`, with their defaults:
 | `syn_pps`, `syn_burst` | 200, 400 | SYNs per second per source, preset `synflood` |
 | `icmp_pps`, `icmp_burst` | 100, 200 | ICMP echo per second per source, preset `icmp` |
 | `icmp_errors` | 0 | Non-zero meters ICMP error messages in the ICMP bucket too, not only echo |
+| `icmp_echo_total_pps` | 2000 | Echo requests per second from all sources together, preset `icmp`; 0 is off |
 | `frag_pps`, `frag_burst` | 100, 200 | Fragments per second per source, preset `fragment` |
 | `amp_ephemeral` | `ip_local_port_range` start (32768) | First ephemeral port; `0` drops reflector ports whatever the destination |
 | `v4_prefix`, `v6_prefix` | 32, 64 | Prefix length a bucket counts as one source |
@@ -203,10 +204,26 @@ a bucket that another CPU created in the meantime, so neither hands out a second
 | `tls_anomaly`  | On the SYN proxy's ports, a ClientHello with an impossible version or length |
 | `quic_anomaly` | On the QUIC ports, packets whose connection ID this server never issued (below) |
 | `synflood`     | SYNs over `syn_pps`, and SYN-ACKs aimed at a port below the ephemeral range |
-| `icmp`         | Echo over `icmp_pps`, routing tricks, Path MTU messages below the minimum  |
+| `icmp`         | Echo over `icmp_pps` or `icmp_echo_total_pps`, routing tricks, Path MTU messages below the minimum |
 | `fragment`     | RFC 1858 tiny and overlapping fragments, and fragments over `frag_pps`     |
 | `l4_anomaly`   | Impossible TCP flags, malformed headers, abusive IPv6 extension chains     |
 | `byte_rate`    | Bytes over `rate_bytes` from one source                                    |
+
+A flood of echo requests from random sources fills no per-source bucket, and the kernel answers
+each one, which doubles the load on the uplink. `icmp_echo_total_pps` holds the echo requests of
+every source together to one host-wide budget, as the SYN proxy does for its SYN-ACKs; ICMP errors
+and echo replies are not counted in it.
+
+On a host without XDP, the kernel can hold back the replies itself. Add echo reply (type 0) to
+`net.ipv4.icmp_ratemask` and set the rate, in milliseconds between replies to one destination:
+
+```sh
+sysctl -w net.ipv4.icmp_ratemask=6169      # the default 6168 plus echo reply
+sysctl -w net.ipv4.icmp_ratelimit=100
+sysctl -w net.ipv4.icmp_msgs_per_sec=1000  # every destination together
+```
+
+These sysctls do not hold back the RSTs the kernel sends for SYNs to closed ports.
 
 Path MTU discovery and IPv6 neighbour discovery are never dropped for being what they are, because
 losing them looks like random hangs. Tune the limits live, and see them with `ditchddos-xdp status`:

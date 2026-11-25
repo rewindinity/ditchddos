@@ -504,6 +504,80 @@ async fn the_control_socket_switches_and_reports_the_mode() {
     control.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cold_domain_flooded_by_many_sources_switches_under_attack_on() {
+    let edge = Edge::start(|config| {
+        config.notifications.attack_detection = serde_json::from_value(serde_json::json!({
+            "mode": "baseline",
+            "min_rps": 50,
+            "start_after_secs": 2,
+        }))
+        .expect("detection");
+        config.under_attack.auto = true;
+    })
+    .await;
+
+    // Every source stays far under any per-client limit; only the domain's total is a flood.
+    let stop = Arc::new(AtomicBool::new(false));
+    let addr = edge.server.http_addr();
+    let passed = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let floods: Vec<_> = (10..110)
+        .map(|host| {
+            let passed = Arc::clone(&passed);
+            let flooding = Arc::clone(&stop);
+            tokio::spawn(async move {
+                let from: IpAddr = format!("127.0.1.{host}").parse().expect("ip");
+                while !flooding.load(Ordering::SeqCst) {
+                    let socket = TcpSocket::new_v4().expect("socket");
+                    socket.bind(SocketAddr::new(from, 0)).expect("bind");
+                    let Ok(stream) = socket.connect(addr).await else {
+                        continue;
+                    };
+                    let Ok((mut sender, connection)) =
+                        hyper::client::conn::http1::handshake(TokioIo::new(stream)).await
+                    else {
+                        continue;
+                    };
+                    tokio::spawn(connection);
+                    for _ in 0..20 {
+                        let req = Request::builder()
+                            .uri("/")
+                            .header(HOST, HOST_NAME)
+                            .header(USER_AGENT, BROWSER)
+                            .body(Empty::<Bytes>::new())
+                            .expect("request");
+                        let Ok(reply) = sender.send_request(req).await else {
+                            break;
+                        };
+                        if reply.status() == StatusCode::OK {
+                            passed.fetch_add(1, Ordering::Relaxed);
+                        }
+                        let _ = reply.into_body().collect().await;
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                }
+            })
+        })
+        .collect();
+
+    let state = edge.server.under_attack().clone();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !state.node_active() {
+        assert!(Instant::now() < deadline, "the flood was learnt as normal");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    stop.store(true, Ordering::SeqCst);
+    for flood in floods {
+        flood.await.expect("flood");
+    }
+    let (active, _) = state.resolve(HOST_NAME, now());
+    assert_eq!(active.expect("on").source, Source::Auto);
+    assert!(
+        passed.load(Ordering::Relaxed) > 500,
+        "the flood looked like visitors"
+    );
+}
+
 #[tokio::test]
 async fn auto_mode_follows_an_incident_and_holds_after_it() {
     let edge = Edge::start(|config| {

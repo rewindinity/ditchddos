@@ -1,6 +1,7 @@
 use crate::tls::{AcceptAnyServerCert, ring_crypto_provider, system_root_store};
 use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{CertificateError, DigitallySignedStruct, RootCertStore, SignatureScheme};
 use std::future::Future;
@@ -208,7 +209,7 @@ fn load_roots(path: &Path) -> Result<RootCertStore, PostgresUrlError> {
     };
     let pem = std::fs::read(path).map_err(|err| fail(err.to_string()))?;
     let mut roots = RootCertStore::empty();
-    for cert in rustls_pemfile::certs(&mut pem.as_slice()) {
+    for cert in CertificateDer::pem_slice_iter(&pem) {
         roots
             .add(cert.map_err(|err| fail(err.to_string()))?)
             .map_err(|err| fail(err.to_string()))?;
