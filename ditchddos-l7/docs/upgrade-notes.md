@@ -7,7 +7,7 @@ Back to the [ditchddos-l7 README](../README.md).
 Take a restore point or a backup before any upgrade: unknown keys in `config.json` are refused, so
 once a newer binary writes a new key, an older one no longer starts on that file.
 
-To v0.9.0-beta.1: `ditchddos.service` is now `Type=notify` with `WatchdogSec=30s`; reinstall the unit
+To v0.0.1 (from builds made before the first release): `ditchddos.service` is now `Type=notify` with `WatchdogSec=30s`; reinstall the unit
 with the binary (`install.sh` and `make install` do), since the older unit does not expect the
 readiness message and a newer binary under it works but is not watched. API protection with JWT
 refuses tokens without `exp` unless `require_exp` is `false`. L7 now uses the system allocator
