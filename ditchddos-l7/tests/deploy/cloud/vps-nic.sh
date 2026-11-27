@@ -73,7 +73,7 @@ log "offloads before attach:"
 g "ethtool -k $IF | grep -E 'generic-receive|large-receive|rx-gro-hw|rx-checksum|tcp-segmentation'" | sed 's/^/     /'
 
 scp -q -i $W/key -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
-	"/cloud/release/$PKG" /cloud/release/SHA256SUMS /cloud/release/SHA256SUMS.sig /cloud/release/install.sh audit@198.51.100.15:
+	"/cloud/release/$PKG" /cloud/release/SHA256SUMS /cloud/release/install.sh audit@198.51.100.15:
 g "bash /home/audit/install.sh install --yes --interface $IF --package /home/audit/$PKG" >$W/install.log 2>&1
 check "install.sh attaches on the VPS-like NIC" test $? = 0
 grep -iE "refused native|attached|warning" $W/install.log | sed 's/^/     /'

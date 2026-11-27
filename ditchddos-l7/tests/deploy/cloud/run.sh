@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Production checks on real distributions under KVM: the cloud images of Debian 12 and 13 and Ubuntu
-# 22.04 and 24.04 with systemd and cloud-init, the release package built as CI builds it, signed with
-# a throwaway key, and install.sh driving it. Nothing touches this host's network: guests sit on QEMU
+# 22.04 and 24.04 with systemd and cloud-init, the release package built as CI builds it, and
+# install.sh driving it. Nothing touches this host's network: guests sit on QEMU
 # user networks, and the VPS-like NIC test runs QEMU inside a privileged container's own namespace.
 #
 #   run.sh all                          prepare, every scenario, a summary (about 25 minutes)
@@ -63,11 +63,8 @@ prepare_release() {
 	tag=$(tar -xzOf "$package" --wildcards '*/VERSION')
 	cp "$package" "$rel/ditchddos-$tag-linux-x86_64.tar.gz"
 	echo "ditchddos-$tag-linux-x86_64.tar.gz" >"$rel/package-name"
-	[ -f "$WORK/release-key" ] || ssh-keygen -q -t ed25519 -N '' -C ditchddos-cloud-release -f "$WORK/release-key"
-	sed "s|^RELEASE_SIGNERS=\".*\"|RELEASE_SIGNERS=\"$(cut -d' ' -f1,2 "$WORK/release-key.pub")\"|" \
-		"$repo/install.sh" >"$rel/install.sh"
-	(cd "$rel" && sha256sum "ditchddos-$tag-linux-x86_64.tar.gz" >SHA256SUMS && rm -f SHA256SUMS.sig &&
-		ssh-keygen -q -Y sign -n ditchddos-release -f "$WORK/release-key" SHA256SUMS)
+	cp "$repo/install.sh" "$rel/install.sh"
+	(cd "$rel" && sha256sum "ditchddos-$tag-linux-x86_64.tar.gz" >SHA256SUMS)
 	rm -rf "$WORK/release-bad"
 	say "release $tag ready in $rel"
 }

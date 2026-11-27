@@ -30,10 +30,6 @@ MIN_KERNEL=6.1
 HEALTH_SECS="${DITCHDDOS_HEALTH_SECS:-20}"
 BACKUPS_KEPT=5
 
-# The public half of the key release.yml signs SHA256SUMS with (RELEASE_SIGNING_KEY), as one
-# "ssh-ed25519 AAAA..." line. While it is set, a package whose checksums it did not sign is refused.
-RELEASE_SIGNERS=""
-
 action=""
 version=""
 l7_only=0
@@ -41,7 +37,7 @@ force=0
 prerelease=0
 assume_yes=0
 purge=0
-verify_signature=1
+no_checksum=0
 package_file=""
 interface=""
 
@@ -68,13 +64,12 @@ Options:
   --version TAG   use this release instead of the newest one (e.g. v1.2.0)
   --prerelease    take the newest release even when it is a pre-release (beta, rc)
   --package FILE  install from a local package (ditchddos-<tag>-linux-x86_64.tar.gz) instead of
-                  downloading; its SHA256SUMS and SHA256SUMS.sig are used when they lie beside it
+                  downloading; the SHA256SUMS beside it is checked
   --l7-only       on a new installation, install only the L7 backend, without the XDP filter
   --interface IF  on a new installation, attach the XDP filter to IF and start everything
   --purge         with uninstall: also remove $CONFDIR, the cache, the backups and the account
   --force         update or install even when the installed release is the requested one
-  --no-verify-signature
-                  accept a package whose checksums are not signed (a test build); not for production
+  --no-checksum   with --package: accept a package that has no SHA256SUMS beside it (a test build)
   -y, --yes       answer every question with its default, and allow uninstall without asking
   --check         the same as status (older name)
   -h, --help      this help
@@ -110,7 +105,7 @@ while [ $# -gt 0 ]; do
 	--check) action=status; shift ;;
 	--prerelease) prerelease=1; shift ;;
 	--purge) purge=1; shift ;;
-	--no-verify-signature) verify_signature=0; shift ;;
+	--no-checksum) no_checksum=1; shift ;;
 	-y | --yes) assume_yes=1; shift ;;
 	-h | --help) usage; exit 0 ;;
 	*) die "unknown option $1 (see --help)" ;;
@@ -339,16 +334,6 @@ ensure_dependencies() {
 			install_packages elfutils-libelf
 		fi || die "could not install libelf; install it, then run this again"
 	fi
-	if [ "$verify_signature" = 1 ] && [ -n "$RELEASE_SIGNERS" ] && ! command -v ssh-keygen >/dev/null; then
-		say "Installing ssh-keygen to check the release signature"
-		if command -v apt-get >/dev/null; then
-			install_packages openssh-client
-		elif command -v dnf >/dev/null; then
-			install_packages openssh-clients
-		else
-			install_packages openssh
-		fi || die "could not install ssh-keygen (OpenSSH), which checks the release signature"
-	fi
 }
 
 # --- download and verify ------------------------------------------------------------------------------
@@ -383,23 +368,9 @@ download() {
 verify_checksums() {
 	local pkg=$1
 	if [ ! -f "$work/SHA256SUMS" ]; then
-		[ "$verify_signature" = 0 ] || die "no SHA256SUMS for $pkg.tar.gz"
-		warn "no SHA256SUMS for $pkg.tar.gz; installing it unchecked (--no-verify-signature)"
+		[ "$no_checksum" = 1 ] || die "no SHA256SUMS for $pkg.tar.gz"
+		warn "no SHA256SUMS for $pkg.tar.gz; installing it unchecked (--no-checksum)"
 		return
-	fi
-	if [ "$verify_signature" = 1 ]; then
-		if [ -n "$RELEASE_SIGNERS" ]; then
-			[ -f "$work/SHA256SUMS.sig" ] || die "the release has no SHA256SUMS.sig, so its origin cannot be checked"
-			printf 'ditchddos-release %s\n' "$RELEASE_SIGNERS" >"$work/allowed_signers"
-			ssh-keygen -Y verify -f "$work/allowed_signers" -I ditchddos-release -n ditchddos-release \
-				-s "$work/SHA256SUMS.sig" <"$work/SHA256SUMS" >/dev/null 2>&1 ||
-				die "SHA256SUMS is not signed by the DitchDDoS release key; refusing the package"
-			say "The release signature is valid"
-		else
-			warn "this install.sh has no release key (RELEASE_SIGNERS), so only the checksum is checked"
-		fi
-	else
-		warn "not checking the release signature (--no-verify-signature)"
 	fi
 	(cd "$work" && grep " $pkg.tar.gz\$" SHA256SUMS | sha256sum -c --quiet -) ||
 		die "the package does not match SHA256SUMS"
@@ -418,7 +389,6 @@ fetch_package() {
 		local dir
 		dir="$(dirname "$package_file")"
 		[ -f "$dir/SHA256SUMS" ] && cp "$dir/SHA256SUMS" "$work/"
-		[ -f "$dir/SHA256SUMS.sig" ] && cp "$dir/SHA256SUMS.sig" "$work/"
 		target="${pkg#ditchddos-}"
 		target="${target%-linux-x86_64}"
 		say "Using the local package $package_file ($target)"
@@ -427,7 +397,6 @@ fetch_package() {
 		say "Downloading DitchDDoS $target"
 		download "$target" "$pkg.tar.gz" || die "could not download $pkg.tar.gz of $target"
 		download "$target" SHA256SUMS || die "could not download the checksums of $target"
-		download "$target" SHA256SUMS.sig 2>/dev/null || rm -f "$work/SHA256SUMS.sig"
 	fi
 	verify_checksums "$pkg"
 	# The archive's owner is the build runner, whose id means nothing here.

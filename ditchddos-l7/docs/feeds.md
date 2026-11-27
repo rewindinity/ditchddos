@@ -1,0 +1,78 @@
+# Feeds, country and ASN sets
+
+Lists that update themselves, country sets from RIPEstat or your own files, and ASN sets.
+
+Back to the [ditchddos-l7 README](../README.md).
+
+`feeds.sources` downloads lists on a schedule (`"manual"`, `{ "every": "12h" }` or
+`{ "cron": "15 */6 * * *" }`) into `ipsets/<category>/<name>.cidr`, through guards that drop prefixes
+broader than `/8` or `/16`, non-global addresses and protected ones from drop lists, refuse a result
+under `min_entries` and hold one that shrank under `max_shrink_ratio` until "Apply anyway". Presets:
+`hetrixtools`, `uptimerobot`, `betterstack` (uptime monitors), `bitwire_inbound` (bad networks,
+every 6 h, up to 128 MiB), `googlebot` and `bingbot` (known bots, daily, in the `json` format,
+which takes every quoted address or prefix), and from
+[awesome-lists](https://github.com/mthcht/awesome-lists) `tor_exit` (every 6 h), `open_proxies`
+(every 12 h, with a looser shrink guard since public proxies come and go by the hour) and `nordvpn`
+(daily). Those three are bad networks only in that a domain may want to treat them apart: until its
+`malicious_rules` names one, the default action for listed networks applies, so add a rule such as
+`"tor_exit": "challenge"` before adding the preset if blocking is not what you want. The `columns`
+format takes the first address on each line, with fields split by whitespace, commas, semicolons or
+`|`, so it reads CSV lists; a line without digits is taken for a header.
+
+An uploaded list (IP sets in the panel, `PUT /api/ipsets/{category}/{file}`) named `.txt`, `.csv`,
+`.tsv`, `.json` or `.list`, or sent with `?format=txt|csv|json`, is rewritten as `<name>.cidr`: each
+line is read as `.cidr` first and then as a table, JSON gives every quoted address, and prefixes
+broader than `/8` or `/16` are left out. A `.cidr` upload is stored as it is. `"layers": ["xdp"]` on a malicious or GeoIP source keeps the list out of
+L7's table while XDP enforces it whole; L7 loads it again within a second when XDP stops, and keeps
+it on nodes with `trusted_proxies`, since XDP sees only the proxy there. XDP counts as enforcing only
+while it is attached to every up interface that holds an address: one left out would let its traffic
+past both layers, so L7 then keeps every set and checks bans itself, and logs the interfaces missing.
+
+`feeds.countries` fills `ipsets/geoip/<ISO>.cidr`:
+
+```json
+"countries": {
+  "provider": "ripe",
+  "codes": ["CN", "RU", "PL", "DE"],
+  "overrides": { "PL": "upload", "DE": "dbip" },
+  "schedule": { "every": "24h" }
+}
+```
+
+- `ripe` asks RIPEstat's `country-resource-list` one country at a time, 300 ms apart, at most every
+  6 hours. It lists what the RIRs **registered** to a country, not where addresses are used: complete
+  and free of upkeep, but it includes unannounced space and space used abroad.
+- `upload` leaves the country to you: the IP sets upload (`<ISO>.cidr` or `<ISO>.txt`, ranges
+  allowed) or `POST /api/countries/import` with a `.tar.gz` or `.zip` of country files, or a CSV with
+  every country (`layout` `dbip_country_lite`, `maxmind_geolite2` from the vendor's zip, or `custom`
+  columns). Countries RIPEstat or a feed fills are skipped.
+- A feed name: a source with `"format": "csv"` or `"archive"` and `"category": "geoip"` fills the
+  countries assigned to it from a vendor download. Its URL is treated as a secret.
+
+`feeds.asns` fills `ipsets/asn/AS<n>.cidr` with what each AS announces in BGP (RIPEstat
+`announced-prefixes`, through the same pacing and guards as the countries), and
+`ipsets/asn/group-<name>.cidr` with the union of each group. Every AS a group names gets its own set
+too, so the longest prefix can say which AS an address belongs to:
+
+```json
+"asns": {
+  "numbers": ["AS13335"],
+  "groups": { "hosting": ["AS16509", "AS14061", "AS24940"] },
+  "schedule": { "every": "24h" }
+}
+```
+
+A domain's `waf.asn_rules` (`{ "AS16509": "challenge", "group:hosting": "drop" }`) runs after the
+malicious sets and before GeoIP. When an address is in several ASN sets, the AS announcing the
+longest prefix decides: its own rule first, else the rules of the groups it belongs to. Path rules
+can name `AS<n>` or `group:<name>` in `allowed_sources`. In XDP, `xdp.xdp_asn_sets` drops under the
+`asn` preset (`preset_asn`), and `xdp.xdp_asn_pass_sets` whitelists, which also subtracts those
+networks from every other drop list a feed writes. Like every pass set, it is a `trust` entry in XDP:
+it exempts the networks from lists and bans, not from the SYN proxy or the per-source limits. Request logs and incidents name the AS. On a log
+row, "Which AS is this address?" asks RIPEstat `network-info` from the panel, cached for a day, and
+offers to add the AS. The routes are `GET /api/asns`, `POST /api/asns` (`{ "number", "group" }`),
+`POST /api/asns/update`, `GET /api/asns/lookup?ip=`, `POST /api/asns/{AS<n>|group-<name>}/apply-held`
+and `GET /api/asns/{name}/history`.
+
+`ditchddos feeds update countries` and `ditchddos feeds update asns` run the RIPEstat jobs now;
+`ditchddos feeds update` runs every feed and both jobs.

@@ -40,7 +40,7 @@ fi
 in_vm 'cp /etc/ditchddos/config.json /root/config.before'
 
 log "== install.sh update to $TAG"
-vm_scp "$NAME" "$REL/$PKG" "$REL/SHA256SUMS" "$REL/SHA256SUMS.sig" "$REL/install.sh" /home/audit/
+vm_scp "$NAME" "$REL/$PKG" "$REL/SHA256SUMS" "$REL/install.sh" /home/audit/
 in_vm "bash /home/audit/install.sh update --yes --package /home/audit/$PKG" >"$VMS/$NAME/update.log" 2>&1
 code=$?
 check "update exits 0" test "$code" = 0

@@ -78,7 +78,7 @@ L7 opens L3's pinned maps under `/sys/fs/bpf/ditchddos` and writes bans/presets 
 | Deploy | `ditchddos-l7/systemd/`, `ditchddos-l3/systemd/`, `ditchddos-l7/tests/deploy/` (KVM systemd + load tests) | examples `ditchddos-l7/examples/configs/`; `install.sh`, `.github/workflows/release.yml` |
 | Process supervision | `supervise.rs` (`spawn_critical`, panic hook, systemd READY/watchdog) | |
 | Emergency bypass | `emergency.rs` (`bypassed()`, marker `<base>/emergency-off`), console switch `scripts/ditchddos-emergency` | checked in `WafEngine` entry points, `apiguard::inspect_body`, `server/limits.rs`; L7 starts without XDP maps and notes `state/xdp-unavailable` |
-| Installer | `install.sh` (repo root: install/update/repair/uninstall/status, signature check) | CI `.github/workflows/ci.yml`, release `release.yml` (calls ci.yml, signs `SHA256SUMS`) |
+| Installer | `install.sh` (repo root: install/update/repair/uninstall/status, SHA256 check) | CI `.github/workflows/ci.yml` (only via release or by hand), release `release.yml` (calls ci.yml, publishes `SHA256SUMS`) |
 
 ## Golden-path templates
 
@@ -109,12 +109,15 @@ L7 opens L3's pinned maps under `/sys/fs/bpf/ditchddos` and writes bans/presets 
 - Panel JS: plain ES modules, no build step, no framework, no HTML from strings (strict CSP), DOM via `dom.js` `el`.
 - Comments: only reasons and constraints, never restatements. Prose style: full sentences, plain words.
 - Never commit unless asked; branch work happens on `major-changes`.
+- Docs: the three README.md files stay short (what it does, install, basic use); the full reference
+  lives in `ditchddos-l7/docs/` (config, WAF, cache, feeds, monitoring, upgrade notes, load tests,
+  panel API in `docs/api/`) and `ditchddos-l3/docs/` (CLI, filters, firewall, SYN proxy, maps, tests).
 
 ## Releases and upgrades between versions
 
 Releases are SemVer tags `vMAJOR.MINOR.PATCH`; pushing one runs `.github/workflows/release.yml`
-(the `ci.yml` checks, then the x86_64 package on Ubuntu 22.04, `SHA256SUMS` signed with the
-`RELEASE_SIGNING_KEY` secret, whose public half is `RELEASE_SIGNERS` in `install.sh`). Set `version`
+(the `ci.yml` checks, then the x86_64 package on Ubuntu 22.04 and its `SHA256SUMS`; releases are
+not signed). CI does not run on plain pushes, only for a tag or by hand. Set `version`
 in `ditchddos-l7/Cargo.toml` to the tag first: the release job refuses a mismatch. `install.sh` (repo root) installs or updates a server from a
 release: it checks `config.json` with the new binary (`check-config`), reloads `ditchddos-xdp@*`,
 restarts `ditchddos`, and restores the old binaries if the check or the start fails.
@@ -141,7 +144,7 @@ assume the previous release was installed, and it has to be cumulative and idemp
   fields are optional, new behaviour is negotiated (as scoped pushes keep the legacy path in
   `cluster/scopes.rs`), and existing routes and token permissions keep working.
 - **Upgrade notes**: anything an operator must do or check goes under `## Upgrade notes` in
-  `ditchddos-l7/README.md` as `To vX.Y.Z: …`. Downgrades are not supported once a newer binary has
+  `ditchddos-l7/docs/upgrade-notes.md` as `To vX.Y.Z: …`. Downgrades are not supported once a newer binary has
   written new keys; the notes tell people to take a restore point first.
 
 A breaking change that cannot follow these rules needs a new major version and a migration path in

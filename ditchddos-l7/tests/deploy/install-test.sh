@@ -2,13 +2,13 @@
 # Tests install.sh as root would run it, without root and without touching this machine: a user and
 # mount namespace (`unshare -rm`) puts overlays and tmpfs over /etc, /usr/local and /var, systemctl
 # and the account tools are stubs, and three packages built from the debug binary stand in for
-# releases, signed with a throwaway key. Covers signature and checksum refusals, install, update
+# releases. Covers checksum refusals, install, update
 # with a configuration backup, rollback after a crash or a refused configuration, repair,
 # uninstall with and without --purge, and the menu through a terminal (`script`).
 #
 #   ditchddos-l7/tests/deploy/install-test.sh       (about a minute after the debug build)
 #
-# Needs unprivileged user namespaces with overlayfs (kernel 5.11 or newer), ssh-keygen and script.
+# Needs unprivileged user namespaces with overlayfs (kernel 5.11 or newer) and script.
 set -u
 
 if [ "${1:-}" != --inside ]; then
@@ -108,47 +108,32 @@ chmod +x "$R/stubs/"*
 export PATH="$R/stubs:$PATH"
 export DITCHDDOS_HEALTH_SECS=2
 
-# The installer with a test release key.
-rm -f "$R/key" "$R/key.pub" "$R/other" "$R/other.pub"
-ssh-keygen -q -t ed25519 -N '' -C test -f "$R/key"
-ssh-keygen -q -t ed25519 -N '' -C other -f "$R/other"
-sed "s|^RELEASE_SIGNERS=\".*\"|RELEASE_SIGNERS=\"$(cut -d' ' -f1,2 "$R/key.pub")\"|" "$REPO/install.sh" >"$R/install.sh"
-inst() { bash "$R/install.sh" "$@" </dev/null; }
+inst() { bash "$REPO/install.sh" "$@" </dev/null; }
 
-sign() { # dir key
-	rm -f "$1/SHA256SUMS.sig"
-	(cd "$1" && sha256sum ./*.tar.gz | sed 's| \./| |' >SHA256SUMS &&
-		ssh-keygen -q -Y sign -n ditchddos-release -f "$2" SHA256SUMS)
+sums() { # dir
+	(cd "$1" && sha256sum ./*.tar.gz | sed 's| \./| |' >SHA256SUMS)
 }
 
 echo "--- status and refusals"
 inst status --package "$PKGS/beta1/ditchddos-v0.9.0-beta.1-linux-x86_64.tar.gz" >"$R/out" 2>&1
 check "status: nothing installed" has 'installed: none' "$R/out"
 check "uninstall with nothing installed exits 0" inst uninstall
-sign "$PKGS/beta1" "$R/other"
-check "a package signed by another key is refused" fails inst install --l7-only --yes \
-	--package "$PKGS/beta1/ditchddos-v0.9.0-beta.1-linux-x86_64.tar.gz"
-check "and nothing was installed" test ! -e /usr/local/bin/ditchddos
-sign "$PKGS/beta1" "$R/key"
-cp "$PKGS/beta1/SHA256SUMS" "$R/sums"
+sums "$PKGS/beta1"
 # A hash of zeros, so the change never depends on what the real one starts with.
 sed -i 's/^[0-9a-f]\{64\}/0000000000000000000000000000000000000000000000000000000000000000/' "$PKGS/beta1/SHA256SUMS"
-rm -f "$PKGS/beta1/SHA256SUMS.sig"
-ssh-keygen -q -Y sign -n ditchddos-release -f "$R/key" "$PKGS/beta1/SHA256SUMS"
-check "a signed but wrong checksum is refused" fails inst install --l7-only --yes \
+check "a wrong checksum is refused" fails inst install --l7-only --yes \
 	--package "$PKGS/beta1/ditchddos-v0.9.0-beta.1-linux-x86_64.tar.gz"
-sign "$PKGS/beta1" "$R/key"
-rm -f "$PKGS/beta1/SHA256SUMS.sig"
-check "a missing signature is refused" fails inst install --l7-only --yes \
+check "and nothing was installed" test ! -e /usr/local/bin/ditchddos
+rm -f "$PKGS/beta1/SHA256SUMS"
+check "a package without SHA256SUMS is refused" fails inst install --l7-only --yes \
 	--package "$PKGS/beta1/ditchddos-v0.9.0-beta.1-linux-x86_64.tar.gz"
-sign "$PKGS/beta1" "$R/key"
-sign "$PKGS/beta2" "$R/key"
-sign "$PKGS/beta3" "$R/key"
+sums "$PKGS/beta1"
+sums "$PKGS/beta2"
+sums "$PKGS/beta3"
 
 echo "--- install L7 only"
 inst install --l7-only --yes --package "$PKGS/beta1/ditchddos-v0.9.0-beta.1-linux-x86_64.tar.gz" >"$R/out" 2>&1
 check "install exits 0" has 'Installed DitchDDoS v0.9.0-beta.1' "$R/out"
-check "says the signature is valid" has 'release signature is valid' "$R/out"
 check "L7 binary installed" test -x /usr/local/bin/ditchddos
 check "no XDP loader with --l7-only" test ! -e /usr/local/bin/ditchddos-xdp
 check "release recorded" has 'v0.9.0-beta.1' /usr/local/lib/ditchddos/release
@@ -232,7 +217,7 @@ check "loader removed" test ! -e /usr/local/bin/ditchddos-xdp
 
 echo "--- the menu, in a terminal"
 (sleep 2; printf '1\n'; sleep 1; printf '2\n'; sleep 1; printf 'n\n'; sleep 15) |
-	script -qec "bash $R/install.sh --package $PKGS/beta1/ditchddos-v0.9.0-beta.1-linux-x86_64.tar.gz" /dev/null \
+	script -qec "bash $REPO/install.sh --package $PKGS/beta1/ditchddos-v0.9.0-beta.1-linux-x86_64.tar.gz" /dev/null \
 	>"$R/out" 2>&1
 check "the menu offers an installation" has 'Not installed.' "$R/out"
 check "it asks what to install" has 'only L7, without XDP' "$R/out"
@@ -240,7 +225,7 @@ check "it asks whether to start" has 'Start DitchDDoS when the installation is d
 check "and installs what was chosen" test -x /usr/local/bin/ditchddos
 check "without the layer left out" test ! -e /usr/local/bin/ditchddos-xdp
 (sleep 2; printf '4\n'; sleep 1; printf 'y\n'; sleep 1; printf 'n\n'; sleep 8) |
-	script -qec "bash $R/install.sh" /dev/null >"$R/out" 2>&1
+	script -qec "bash $REPO/install.sh" /dev/null >"$R/out" 2>&1
 check "the menu offers an uninstall" has 'uninstall' "$R/out"
 check "which asks before deleting the configuration" has 'Also remove /etc/ditchddos' "$R/out"
 check "and removes the binary" test ! -e /usr/local/bin/ditchddos

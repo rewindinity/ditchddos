@@ -10,7 +10,6 @@ IMAGES=$WORK/images
 VMS=$WORK/vms
 REL=$WORK/release
 # Used by the scenarios that source this file.
-export RELEASE_KEY=$WORK/release-key
 export RESULTS=$WORK/results.txt
 KEY=$WORK/id_ssh
 PKG=ditchddos-v0.9.0-beta.1-linux-x86_64.tar.gz

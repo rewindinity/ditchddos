@@ -18,7 +18,7 @@ vm_start "$NAME" "$IMAGE" "$BASE"
 check "$NAME boots" vm_wait_ssh "$NAME" 120
 IF=$(in_vm "ip -o route get 1.1.1.1 | sed -n 's/.* dev \([^ ]*\).*/\1/p'")
 log "interface $IF, kernel $(in_vm 'uname -r'), $(in_vm 'ldd --version | head -1')"
-vm_scp "$NAME" "$REL/$PKG" "$REL/SHA256SUMS" "$REL/SHA256SUMS.sig" "$REL/install.sh" /home/audit/
+vm_scp "$NAME" "$REL/$PKG" "$REL/SHA256SUMS" "$REL/install.sh" /home/audit/
 start=$(date +%s)
 in_vm "bash /home/audit/install.sh install --yes --interface $IF --package /home/audit/$PKG" >"$VMS/$NAME/install.log" 2>&1
 code=$?

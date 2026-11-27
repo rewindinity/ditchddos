@@ -15,7 +15,7 @@ vm_stop "$NAME"
 vm_start "$NAME" "$IMAGE" "$BASE"
 check "$NAME boots" vm_wait_ssh "$NAME" 120
 IF=$(in_vm "ip -o route get 1.1.1.1 | sed -n 's/.* dev \([^ ]*\).*/\1/p'")
-vm_scp "$NAME" "$REL/$PKG" "$REL/SHA256SUMS" "$REL/SHA256SUMS.sig" "$REL/install.sh" /home/audit/
+vm_scp "$NAME" "$REL/$PKG" "$REL/SHA256SUMS" "$REL/install.sh" /home/audit/
 in_vm 'mkdir -p /srv/site && echo hello >/srv/site/index.html && printf "[Service]\nExecStart=/usr/bin/python3 -m http.server 8080 --bind 127.0.0.1 --directory /srv/site\n[Install]\nWantedBy=multi-user.target\n" >/etc/systemd/system/audit-backend.service && systemctl enable --now audit-backend >/dev/null 2>&1'
 in_vm "bash /home/audit/install.sh install --yes --interface $IF --package /home/audit/$PKG" >"$VMS/$NAME/install.log" 2>&1
 check "install exits 0" test $? = 0

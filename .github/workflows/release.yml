@@ -2,9 +2,6 @@ name: Release
 
 # Pushing a tag such as v1.2.0 runs the CI checks on it, builds x86_64 Linux binaries and publishes
 # them as the tag's GitHub release. A tag with a hyphen (v1.2.0-rc.1) becomes a pre-release.
-#
-# SHA256SUMS is signed with the SSH key in the RELEASE_SIGNING_KEY secret; install.sh carries the
-# public key and refuses a package whose checksums that key did not sign. See README.md, Releases.
 on:
   push:
     tags: ["v*"]
@@ -36,7 +33,7 @@ jobs:
       contents: read
 
   release:
-    name: Build, sign and publish
+    name: Build and publish
     needs: [checks]
     # The oldest supported runner, so the binaries need only glibc 2.35: Debian 12, Ubuntu 22.04,
     # RHEL 9 and later run them.
@@ -48,15 +45,6 @@ jobs:
         with:
           ref: ${{ env.TAG }}
           persist-credentials: false
-
-      - name: Check the signing key before building
-        env:
-          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
-        run: |
-          if [ -z "$RELEASE_SIGNING_KEY" ]; then
-            echo "::error::the RELEASE_SIGNING_KEY secret is not set; see README.md, Releases"
-            exit 1
-          fi
 
       - name: Install build dependencies
         run: |
@@ -105,30 +93,11 @@ jobs:
           ldd "dist/ditchddos-l7-$TAG-linux-x86_64" ditchddos-l3/build/pkg-linux/ditchddos-xdp
           "dist/ditchddos-l7-$TAG-linux-x86_64" --version
 
-      # An SSH signature, so that a server can check it with ssh-keygen and nothing else.
-      - name: Sign the checksums
-        env:
-          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
-        run: |
-          key="$RUNNER_TEMP/release-key"
-          ( umask 077; printf '%s\n' "$RELEASE_SIGNING_KEY" > "$key" )
-          ssh-keygen -Y sign -q -f "$key" -n ditchddos-release dist/SHA256SUMS
-          rm -f "$key"
-          public=$(sed -n 's/^RELEASE_SIGNERS="\(.*\)"$/\1/p' install.sh)
-          if [ -n "$public" ]; then
-            printf 'ditchddos-release %s\n' "$public" > "$RUNNER_TEMP/allowed_signers"
-            ssh-keygen -Y verify -f "$RUNNER_TEMP/allowed_signers" -I ditchddos-release \
-              -n ditchddos-release -s dist/SHA256SUMS.sig < dist/SHA256SUMS
-          else
-            echo "::warning::install.sh has no RELEASE_SIGNERS key, so it cannot check this signature"
-          fi
-
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          files=(dist/*.tar.gz "dist/ditchddos-l7-$TAG-linux-x86_64" dist/install.sh \
-            dist/SHA256SUMS dist/SHA256SUMS.sig)
+          files=(dist/*.tar.gz "dist/ditchddos-l7-$TAG-linux-x86_64" dist/install.sh dist/SHA256SUMS)
           prerelease=()
           case "$TAG" in *-*) prerelease=(--prerelease) ;; esac
           if gh release view "$TAG" >/dev/null 2>&1; then

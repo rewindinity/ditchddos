@@ -25,13 +25,12 @@ log "interface $IF, kernel $KERNEL"
 in_vm "ethtool -k $IF 2>/dev/null | grep -E 'generic-receive|rx-checksum|tx-checksum-ip-generic'" | sed 's/^/     /'
 
 log "== install.sh install --yes --interface $IF"
-vm_scp "$NAME" "$REL/$PKG" "$REL/SHA256SUMS" "$REL/SHA256SUMS.sig" "$REL/install.sh" /home/audit/
+vm_scp "$NAME" "$REL/$PKG" "$REL/SHA256SUMS" "$REL/install.sh" /home/audit/
 start=$(date +%s)
 in_vm "bash /home/audit/install.sh install --yes --interface $IF --package /home/audit/$PKG" >"$VMS/$NAME/install.log" 2>&1
 code=$?
 log "install took $(($(date +%s) - start)) s, exit $code"
 check "install exits 0" test "$code" = 0
-check "the signature is checked" grep -q 'release signature is valid' "$VMS/$NAME/install.log"
 check "SSH survives attaching XDP to the only NIC" vm_reachable "$NAME"
 check "ditchddos-xdp@$IF is active" out_has '^active' in_vm "systemctl is-active ditchddos-xdp@$IF"
 in_vm "ditchddos-xdp status" >"$VMS/$NAME/xdp-status.log" 2>&1
@@ -126,18 +125,18 @@ check "starting it again hands bans back to XDP" eventually metric_is ditchddos_
 
 log "== update to a release whose binary fails check-config"
 BAD=$WORK/release-bad
-if [ ! -f "$BAD/SHA256SUMS.sig" ]; then
+if [ ! -f "$BAD/SHA256SUMS" ]; then
 	rm -rf "$BAD" && mkdir -p "$BAD/x" && tar -xzf "$REL/$PKG" -C "$BAD/x"
 	d=$(ls "$BAD/x")
 	mv "$BAD/x/$d" "$BAD/x/ditchddos-v0.9.0-beta.9-linux-x86_64"
 	printf '#!/bin/sh\necho "this release refuses every configuration" >&2\nexit 3\n' >"$BAD/x/ditchddos-v0.9.0-beta.9-linux-x86_64/ditchddos-l7/ditchddos"
 	echo v0.9.0-beta.9 >"$BAD/x/ditchddos-v0.9.0-beta.9-linux-x86_64/VERSION"
 	tar -C "$BAD/x" -czf "$BAD/ditchddos-v0.9.0-beta.9-linux-x86_64.tar.gz" ditchddos-v0.9.0-beta.9-linux-x86_64
-	(cd "$BAD" && sha256sum ditchddos-v0.9.0-beta.9-linux-x86_64.tar.gz >SHA256SUMS && ssh-keygen -q -Y sign -n ditchddos-release -f "$RELEASE_KEY" SHA256SUMS)
+	(cd "$BAD" && sha256sum ditchddos-v0.9.0-beta.9-linux-x86_64.tar.gz >SHA256SUMS)
 fi
 vm_scp "$NAME" "$BAD/ditchddos-v0.9.0-beta.9-linux-x86_64.tar.gz" /home/audit/
 in_vm 'install -d -o audit -g audit /home/audit/bad && mv /home/audit/ditchddos-v0.9.0-beta.9-linux-x86_64.tar.gz /home/audit/bad/'
-vm_scp "$NAME" "$BAD/SHA256SUMS" "$BAD/SHA256SUMS.sig" /home/audit/bad/
+vm_scp "$NAME" "$BAD/SHA256SUMS" /home/audit/bad/
 before=$(in_vm 'systemctl show -p MainPID --value ditchddos')
 in_vm 'bash /home/audit/install.sh update --yes --package /home/audit/bad/ditchddos-v0.9.0-beta.9-linux-x86_64.tar.gz' >"$VMS/$NAME/update-bad.log" 2>&1
 check "the update is refused" test $? != 0

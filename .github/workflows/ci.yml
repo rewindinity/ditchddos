@@ -1,25 +1,23 @@
 name: CI
 
-# Every push to a branch and every pull request runs the same checks a release runs, so a tag never
-# meets a failure for the first time. release.yml calls this workflow for the tag it publishes.
+# Runs only for a release: release.yml calls it for the tag it publishes. Run it by hand (Actions →
+# CI → Run workflow) to check a branch before tagging; a run on the default branch also fills the
+# Rust cache that tag runs restore, since a tag's own cache is never shared.
 on:
-  push:
-    branches: ["**"]
-  pull_request:
   workflow_call:
     inputs:
       ref:
         description: "Commit, branch or tag to check out"
         type: string
         required: true
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ inputs.ref || github.event.pull_request.number || github.ref }}
-  # A newer push to the same branch replaces the run; a release's run always finishes.
-  cancel-in-progress: ${{ inputs.ref == '' }}
+  group: ci-${{ inputs.ref || github.ref }}
+  cancel-in-progress: false
 
 env:
   # The toolchain the code is tested with locally; a new stable can bring lints that fail the gate.

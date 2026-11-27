@@ -57,8 +57,8 @@ first, so that the change cannot lock you out.
 | `local_paths` | string[] | Optional. Config paths this node always keeps, such as `domains.*.mode.backends` |
 
 Scopes: `domains`, `domain_backends`, `waf`, `under_attack`, `certificates`, `sets_custom`,
-`sets_feeds`, `sets_geo_asn`, `bans`, `alerts`, `xdp`, `telemetry` (see the README, "Edges that
-sync each other"). The cluster API key is not set here; see below. Errors: `422` a worker URL that does not parse.
+`sets_feeds`, `sets_geo_asn`, `bans`, `alerts`, `xdp`, `telemetry` (see [edges that sync each
+other](../../cluster.md#edges-that-sync-each-other)). The cluster API key is not set here; see below. Errors: `422` a worker URL that does not parse.
 
 A worker's API keeps half of its 32 connections for known peers: loopback, addresses that presented
 the cluster key within the last hour, and `cluster.allowed_networks` or `xdp.trusted_networks`.
