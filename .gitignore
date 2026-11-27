@@ -27,3 +27,8 @@ rustc-ice-*.txt
 /packages/
 .cloud-packages/
 __pycache__/
+
+tmp
+tmp/
+.agents/
+.claude/
