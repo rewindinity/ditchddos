@@ -91,13 +91,12 @@ sudo systemctl enable --now ditchddos-xdp@eth0 ditchddos
 
 ### Release builds
 
-`.github/workflows/ci.yml` holds the checks: the XDP datapath checks (`datapath_test` through
-`BPF_PROG_TEST_RUN` in the runner's kernel), shellcheck over `install.sh` and the emergency switch,
-the L7 tests with clippy, the PostgreSQL tests and `make audit`. They run only for a release, not
-on every push; to check a branch before tagging, start CI by hand (Actions → CI → Run workflow).
-Pushing a tag such as `v1.2.0` runs `.github/workflows/release.yml`, which runs those checks on the
-tag and, when all of them pass, builds on Ubuntu 22.04 and attaches the result to the tag's GitHub
-release. The tag must match `version` in `ditchddos-l7/Cargo.toml`. The binaries need
+`.github/workflows/ci.yml` runs the basic checks: the L3 build and its datapath tests
+(`BPF_PROG_TEST_RUN` in the runner's kernel), and L7 clippy, tests and PostgreSQL tests.
+It runs only for a release, not on every push; to check a branch before tagging, start it by hand
+(Actions → CI → Run workflow). Pushing a tag such as `v1.2.0` runs `.github/workflows/release.yml`,
+which runs those checks on the tag and, when they pass, builds on Ubuntu 22.04 and attaches the
+result to the tag's GitHub release. The tag must match `version` in `ditchddos-l7/Cargo.toml`. The binaries need
 glibc 2.35 or newer: Debian 12, Ubuntu 22.04, RHEL 9 and later.
 
 - `ditchddos-<tag>-linux-x86_64.tar.gz`, the package above with both layers, installed with
@@ -107,7 +106,17 @@ glibc 2.35 or newer: Debian 12, Ubuntu 22.04, RHEL 9 and later.
 - `SHA256SUMS`, the checksums of the files above.
 
 A tag with a hyphen (`v1.2.0-rc.1`) makes a pre-release. Other architectures build from source.
-The real-kernel tests in `ditchddos-l3/tests/vm-test.sh` and the stress run need KVM and stay local.
+Everything else runs locally before tagging, on the commit that gets the tag:
+
+```sh
+ditchddos-l3/tests/fetch-kernels.sh ~/.cache/ditchddos-kernels   # Debian 12 and Ubuntu 24.04 kernels
+KERNEL=… MODULES=… OBJECT=ditchddos-l3/build/ditchddos_kern.o ditchddos-l3/tests/vm-test.sh
+ditchddos-l7/tests/deploy/install-test.sh
+shellcheck install.sh scripts/* && make -C ditchddos-l7 audit
+```
+
+The BPF object is reproducible, so the one the release builds with the same clang has the same
+SHA-256 (printed in the release log) as the one `vm-test.sh` loaded.
 
 Releases are not signed: what a server trusts is the GitHub repository and its HTTPS, so keep the
 account behind two-factor sign-in and let only maintainers push `v*` tags. A release can be checked

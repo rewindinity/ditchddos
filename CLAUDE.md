@@ -117,7 +117,9 @@ L7 opens L3's pinned maps under `/sys/fs/bpf/ditchddos` and writes bans/presets 
 
 Releases are SemVer tags `vMAJOR.MINOR.PATCH`; pushing one runs `.github/workflows/release.yml`
 (the `ci.yml` checks, then the x86_64 package on Ubuntu 22.04 and its `SHA256SUMS`; releases are
-not signed). CI does not run on plain pushes, only for a tag or by hand. Set `version`
+not signed). CI does not run on plain pushes, only for a tag or by hand, and holds only the basic checks: L3 build
++ `datapath_test`, L7 clippy + tests (with PostgreSQL); KVM kernels, install-test, shellcheck and the
+audit run locally before tagging. Set `version`
 in `ditchddos-l7/Cargo.toml` to the tag first: the release job refuses a mismatch. `install.sh` (repo root) installs or updates a server from a
 release: it checks `config.json` with the new binary (`check-config`), reloads `ditchddos-xdp@*`,
 restarts `ditchddos`, and restores the old binaries if the check or the start fails.

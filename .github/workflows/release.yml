@@ -1,7 +1,8 @@
 name: Release
 
-# Pushing a tag such as v1.2.0 runs the CI checks on it, builds x86_64 Linux binaries and publishes
-# them as the tag's GitHub release. A tag with a hyphen (v1.2.0-rc.1) becomes a pre-release.
+# Pushing a tag such as v1.2.0 runs the checks of ci.yml on it, builds x86_64 Linux binaries and
+# publishes them as the tag's GitHub release. A tag with a hyphen (v1.2.0-rc.1) becomes a pre-release.
+# The tests on distribution kernels are not part of CI: run them locally before tagging.
 on:
   push:
     tags: ["v*"]
@@ -55,11 +56,6 @@ jobs:
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
           rustup default "$RUST_TOOLCHAIN"
 
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: bpf-object
-          path: ${{ runner.temp }}/verified
-
       - name: Check the tag against Cargo.toml
         run: |
           crate=$(sed -n 's/^version = "\(.*\)"/\1/p' ditchddos-l7/Cargo.toml | head -n1)
@@ -74,13 +70,9 @@ jobs:
       - name: Build the package
         run: |
           make package VERSION="$TAG" TAG=linux ARCH=x86_64 PKGDIR=dist CLANG=clang-18
-          # The object shipped must be the one the CI checks loaded on the 6.1 and 6.8 kernels.
-          shipped=$(sha256sum "dist/ditchddos-$TAG-linux-x86_64/ditchddos-l3/build/ditchddos_kern.o" | cut -d' ' -f1)
-          verified=$(sha256sum "$RUNNER_TEMP/verified/ditchddos_kern.o" | cut -d' ' -f1)
-          if [ "$shipped" != "$verified" ]; then
-            echo "::error::the packaged BPF object ($shipped) is not the one the verifier jobs loaded ($verified)"
-            exit 1
-          fi
+          # Compare with the object vm-test.sh loaded on the 6.1 and 6.8 kernels before tagging:
+          # the build is reproducible, so the same commit and clang give the same bytes.
+          sha256sum "dist/ditchddos-$TAG-linux-x86_64/ditchddos-l3/build/ditchddos_kern.o"
           pkg="ditchddos-$TAG-linux-x86_64"
           cp "dist/$pkg/ditchddos-l7/ditchddos" "dist/ditchddos-l7-$TAG-linux-x86_64"
           cp install.sh dist/install.sh

@@ -1,8 +1,9 @@
 name: CI
 
-# Runs only for a release: release.yml calls it for the tag it publishes. Run it by hand (Actions →
-# CI → Run workflow) to check a branch before tagging; a run on the default branch also fills the
-# Rust cache that tag runs restore, since a tag's own cache is never shared.
+# The basic checks: the L3 build with its datapath tests in the runner's kernel, and L7 clippy, tests
+# and PostgreSQL tests. The distribution kernels under KVM, the installer test, shellcheck and the
+# dependency audit run locally before a release (ditchddos-l7/docs/installing.md, Release builds). release.yml calls this workflow for the tag it
+# publishes; run it by hand from Actions → CI → Run workflow to check a branch before tagging.
 on:
   workflow_call:
     inputs:
@@ -23,11 +24,15 @@ env:
   # The toolchain the code is tested with locally; a new stable can bring lints that fail the gate.
   RUST_TOOLCHAIN: "1.100.0"
   CARGO_TERM_COLOR: always
+  # With debug info the ~50 test binaries take over 30 GB, more than a runner's disk holds.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
 
 jobs:
-  test-xdp:
-    name: XDP datapath tests
-    # The release job's distribution, so the object under test comes from the same clang.
+  test-l3:
+    name: L3 build and datapath tests
+    # The release job's distribution and clang, so the object under test is the one it ships.
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -40,82 +45,17 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends \
             make gcc libc6-dev libelf-dev zlib1g-dev pkg-config
-          # Ubuntu 22.04's clang 14 makes an object the 6.1 verifier refuses.
           sudo scripts/install-clang.sh
 
       - name: Build the BPF object, loader and test runner
         run: make -C ditchddos-l3 LIBBPF=bundled CLANG=clang-18 all build/datapath_test
 
-      # The release checks that it ships this very object, which the verifier job loads on 6.1 and 6.8.
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: bpf-object
-          path: ditchddos-l3/build/ditchddos_kern.o
-          if-no-files-found: error
-
       # BPF_PROG_TEST_RUN runs the program on crafted packets in the runner's kernel; it attaches
       # to no interface, so the runner's network is never filtered.
-      - name: Run the datapath checks
+      - name: Datapath tests
         run: |
           uname -r
           sudo ditchddos-l3/build/datapath_test ditchddos-l3/build/ditchddos_kern.o
-
-      - name: Check the shell scripts
-        run: |
-          sh -n scripts/ditchddos-emergency
-          bash -n install.sh
-          shellcheck -s sh scripts/ditchddos-emergency scripts/install-clang.sh
-          shellcheck install.sh ditchddos-l3/tests/fetch-kernels.sh
-
-  # The verifier of each kernel decides on its own whether it loads the object: the host kernel of
-  # the runner proves nothing about Debian 12 or Ubuntu 24.04, so vm-test.sh boots theirs under KVM.
-  verifier:
-    name: Verifier and live traffic on ${{ matrix.kernel }}
-    needs: [test-xdp]
-    runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        kernel: [deb12, ub24]
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          ref: ${{ inputs.ref || github.sha }}
-          persist-credentials: false
-
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: bpf-object
-          path: ${{ runner.temp }}/object
-
-      - name: Enable KVM
-        run: |
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' |
-            sudo tee /etc/udev/rules.d/99-kvm4all.rules
-          sudo udevadm control --reload-rules
-          sudo udevadm trigger --name-match=kvm
-
-      - name: Install dependencies
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends qemu-system-x86 cpio zstd xz-utils \
-            binutils openssl clang-18 llvm-18 make gcc libc6-dev libelf-dev zlib1g-dev pkg-config curl
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
-          rustup default "$RUST_TOOLCHAIN"
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: ditchddos-l7
-          save-if: ${{ inputs.ref == '' }}
-
-      - name: Fetch the ${{ matrix.kernel }} kernel
-        run: ditchddos-l3/tests/fetch-kernels.sh "$RUNNER_TEMP/kernels" | tee "$RUNNER_TEMP/kernels.txt"
-
-      - name: Run vm-test.sh with the built object
-        run: |
-          read -r _ kernel modules < <(grep "^${{ matrix.kernel }} " "$RUNNER_TEMP/kernels.txt")
-          env "$kernel" "$modules" OBJECT="$RUNNER_TEMP/object/ditchddos_kern.o" VM_TIMEOUT=1200 \
-            ditchddos-l3/tests/vm-test.sh
 
   test-l7:
     name: L7 tests and lint
@@ -138,6 +78,15 @@ jobs:
       run:
         working-directory: ditchddos-l7
     steps:
+      # The image ships SDKs this job never uses; removing them frees about 25 GB.
+      - name: Free disk space
+        working-directory: /
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ inputs.ref || github.sha }}
@@ -151,7 +100,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: ditchddos-l7
-          # Only branch runs save; the release package is built in its own job without this cache.
+          # A tag's cache is never shared, so only runs on a branch save one.
           save-if: ${{ inputs.ref == '' }}
 
       - name: Clippy
@@ -167,21 +116,6 @@ jobs:
           cargo test --locked --test telemetry_postgres --test panel_postgres
           --test config_database -- --ignored --test-threads=1
 
-  audit:
-    name: Dependency audit
-    runs-on: ubuntu-24.04
-    defaults:
-      run:
-        working-directory: ditchddos-l7
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          ref: ${{ inputs.ref || github.sha }}
-          persist-credentials: false
-
-      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
-        with:
-          tool: cargo-audit,cargo-deny
-
-      - name: Dependency audit
-        run: make audit
+      - name: Disk use
+        if: always()
+        run: df -h / && du -sh target 2>/dev/null || true

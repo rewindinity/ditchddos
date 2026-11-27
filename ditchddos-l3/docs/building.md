@@ -13,7 +13,7 @@ the newest `clang-NN` it finds and stops with a message when it is older than 18
 (`ALLOW_OLD_CLANG=1` overrides that). `sudo scripts/install-clang.sh` installs clang 18 from the
 distribution where it has one (Ubuntu 24.04, Debian 13) and from apt.llvm.org otherwise, after
 checking the key's fingerprint. The object is reproducible: the same source and clang give the same
-bytes in any directory, which the release uses to ship the object CI loaded on 6.1 and 6.8. `make` links the system libbpf when it is 1.3 or newer, and otherwise downloads
+bytes in any directory, so the object a release builds can be compared with the one tested on 6.1 and 6.8. `make` links the system libbpf when it is 1.3 or newer, and otherwise downloads
 libbpf 1.5.0 once, checks its SHA-256 and links it statically; `LIBBPF=system` or `LIBBPF=bundled`
 overrides the choice.
 
