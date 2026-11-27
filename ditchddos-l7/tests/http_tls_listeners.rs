@@ -1,8 +1,8 @@
 use bytes::{Buf, Bytes};
 use ditchddos_l7::config::{
-    ChallengeConfig, ConfigEngine, DitchConfig, DomainConfig, DomainLimits, DomainMode,
-    DomainWafConfig, ErrorPageConfig, OptimizationConfig, ProtocolConfig, TlsCertConfig,
-    UptimeMonitorConfig,
+    ChallengeConfig, ConfigEngine, CorsConfig, DitchConfig, DomainConfig, DomainLimits, DomainMode,
+    DomainWafConfig, ErrorPageConfig, HeadersConfig, OptimizationConfig, ProtocolConfig,
+    TlsCertConfig, UptimeMonitorConfig,
 };
 use ditchddos_l7::layout::DirectoryLayout;
 use ditchddos_l7::server::{
@@ -54,9 +54,7 @@ fn generate_test_cert(san_names: &[&str]) -> (String, String, CertificateDer<'st
 fn make_domain_config(domain: &str, protocols: ProtocolConfig, tls: TlsCertConfig) -> DomainConfig {
     DomainConfig {
         domain: domain.to_string(),
-        mode: DomainMode::Proxy {
-            backend_url: "http://127.0.0.1:9999".to_string(),
-        },
+        mode: DomainMode::proxy("http://127.0.0.1:9999".to_string()),
         protocols,
         tls,
         limits: DomainLimits::default(),
@@ -65,6 +63,8 @@ fn make_domain_config(domain: &str, protocols: ProtocolConfig, tls: TlsCertConfi
         waf: DomainWafConfig::default(),
         error_pages: ErrorPageConfig::default(),
         challenge: ChallengeConfig::default(),
+        cors: CorsConfig::default(),
+        headers: HeadersConfig::default(),
     }
 }
 
@@ -138,6 +138,7 @@ async fn end_to_end_http1_http2_http3_alt_svc_and_ja4_fingerprinting() {
         TlsCertConfig::Custom {
             cert_path: cert_file,
             key_path: key_file,
+            sync_to_workers: false,
         },
     ));
     config_engine.save_local(cfg).expect("save config");
@@ -429,7 +430,7 @@ async fn per_domain_tls_policy_sni_selection_domain_fronting_and_hot_reload() {
             tls12: false,
             tls13: true,
         },
-        TlsCertConfig::Acme,
+        TlsCertConfig::default(),
     ));
 
     cfg.domains.push(make_domain_config(
@@ -441,7 +442,7 @@ async fn per_domain_tls_policy_sni_selection_domain_fronting_and_hot_reload() {
             tls12: true,
             tls13: false,
         },
-        TlsCertConfig::Acme,
+        TlsCertConfig::default(),
     ));
 
     cfg.domains.push(make_domain_config(
@@ -453,7 +454,7 @@ async fn per_domain_tls_policy_sni_selection_domain_fronting_and_hot_reload() {
             tls12: true,
             tls13: true,
         },
-        TlsCertConfig::Acme,
+        TlsCertConfig::default(),
     ));
 
     config_engine.save_local(cfg).expect("save config");
@@ -623,7 +624,7 @@ async fn per_domain_tls_policy_sni_selection_domain_fronting_and_hot_reload() {
         updated_cfg.domains.push(make_domain_config(
             "hot.example.com",
             ProtocolConfig::default(),
-            TlsCertConfig::Acme,
+            TlsCertConfig::default(),
         ));
         config_engine.save_local(updated_cfg).expect("hot save");
 
@@ -639,6 +640,171 @@ async fn per_domain_tls_policy_sni_selection_domain_fronting_and_hot_reload() {
             tls_after.get_ref().1.alpn_protocol(),
             Some(b"h2".as_slice())
         );
+    }
+
+    server.shutdown().await;
+}
+
+async fn raw_http1_status(addr: SocketAddr, request: &str) -> u16 {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut tcp = TcpStream::connect(addr).await.expect("connect HTTP");
+    tcp.write_all(request.as_bytes()).await.expect("write");
+    let mut reply = Vec::new();
+    tcp.read_to_end(&mut reply).await.expect("read");
+    String::from_utf8_lossy(&reply)
+        .split_whitespace()
+        .nth(1)
+        .and_then(|status| status.parse().ok())
+        .expect("status line")
+}
+
+/// The policy follows the request target, and a backend may route on `Host`: one request must
+/// not name a lenient domain in the first and a strict one in the second.
+#[tokio::test]
+async fn a_host_header_that_contradicts_the_request_target_is_refused() {
+    let tmp = TempDir::new().expect("tempdir");
+    let layout = DirectoryLayout::new(tmp.path());
+    layout.ensure_directories().expect("dirs");
+
+    let (cert_pem, key_pem, cert_der) = generate_test_cert(&["a.example.com", "b.example.com"]);
+    let cert_file = layout.certs_custom_dir().join("ab.pem");
+    let key_file = layout.certs_custom_dir().join("ab.key");
+    fs::write(&cert_file, &cert_pem).expect("write cert");
+    fs::write(&key_file, &key_pem).expect("write key");
+
+    let config_engine = ConfigEngine::load_or_init_local(layout.config_file()).expect("config");
+    let mut cfg = DitchConfig::default();
+    for domain in ["a.example.com", "b.example.com"] {
+        cfg.domains.push(make_domain_config(
+            domain,
+            ProtocolConfig::default(),
+            TlsCertConfig::Custom {
+                cert_path: cert_file.clone(),
+                key_path: key_file.clone(),
+                sync_to_workers: false,
+            },
+        ));
+    }
+    config_engine.save_local(cfg).expect("save config");
+
+    let registry =
+        CertRegistry::from_config_and_layout(&config_engine.load(), &layout).expect("load certs");
+    let server = L7Server::builder(config_engine.clone())
+        .cert_registry(Arc::new(registry))
+        .handler(FnRequestHandler::new(echo_metadata_handler))
+        .http_bind("127.0.0.1:0".parse().expect("addr"))
+        .https_bind("127.0.0.1:0".parse().expect("addr"))
+        .bind_and_spawn()
+        .await
+        .expect("bind L7Server");
+
+    let http = server.http_addr();
+    for (request, status) in [
+        (
+            "GET http://a.example.com/x HTTP/1.1\r\nHost: b.example.com\r\nConnection: close\r\n\r\n",
+            400,
+        ),
+        (
+            "GET /x HTTP/1.1\r\nHost: a.example.com\r\nHost: b.example.com\r\nConnection: close\r\n\r\n",
+            400,
+        ),
+        (
+            "GET http://a.example.com/x HTTP/1.1\r\nHost: a.example.com:8080\r\nConnection: close\r\n\r\n",
+            400,
+        ),
+        (
+            "GET http://a.example.com/x HTTP/1.1\r\nHost: A.Example.com.:80\r\nConnection: close\r\n\r\n",
+            200,
+        ),
+        (
+            "GET /x HTTP/1.1\r\nHost: a.example.com\r\nConnection: close\r\n\r\n",
+            200,
+        ),
+    ] {
+        assert_eq!(raw_http1_status(http, request).await, status, "{request}");
+    }
+
+    static VERSIONS_13_ONLY: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
+    {
+        let tls_cfg =
+            build_rustls_client_config(std::slice::from_ref(&cert_der), VERSIONS_13_ONLY, &[b"h2"]);
+        let tcp = TcpStream::connect(server.https_tcp_addr())
+            .await
+            .expect("connect HTTPS");
+        let sni = ServerName::try_from("a.example.com").expect("sni");
+        let tls_stream = TlsConnector::from(tls_cfg)
+            .connect(sni, tcp)
+            .await
+            .expect("TLS handshake");
+        let (mut sender, conn) =
+            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls_stream))
+                .await
+                .expect("h2 handshake");
+        tokio::spawn(conn);
+
+        for (host, status) in [
+            ("b.example.com", StatusCode::BAD_REQUEST),
+            ("a.example.com", StatusCode::OK),
+        ] {
+            let req = Request::builder()
+                .uri("https://a.example.com/x")
+                .version(Version::HTTP_2)
+                .header(HOST, host)
+                .body(Empty::<Bytes>::new())
+                .expect("req");
+            let resp = sender.send_request(req).await.expect("send h2");
+            assert_eq!(resp.status(), status, "h2 with host {host}");
+        }
+    }
+
+    {
+        let quic_rustls_client =
+            build_rustls_client_config(std::slice::from_ref(&cert_der), VERSIONS_13_ONLY, &[b"h3"]);
+        let quic_crypto =
+            QuicClientConfig::try_from((*quic_rustls_client).clone()).expect("QuicClientConfig");
+        let mut endpoint =
+            quinn::Endpoint::client("127.0.0.1:0".parse::<SocketAddr>().expect("addr"))
+                .expect("quinn client endpoint");
+        endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(quic_crypto)));
+        let quic_conn = endpoint
+            .connect(server.https_udp_addr(), "a.example.com")
+            .expect("start connect")
+            .await
+            .expect("QUIC handshake");
+        let (mut driver, mut send_request) = h3::client::new(h3_quinn::Connection::new(quic_conn))
+            .await
+            .expect("h3 client init");
+        let driver_handle = tokio::spawn(async move {
+            let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+        });
+
+        // The h3 crate refuses a first `Host` that differs from `:authority` on both ends, and
+        // looks no further.
+        for (hosts, status) in [
+            (
+                &["a.example.com", "b.example.com"][..],
+                StatusCode::BAD_REQUEST,
+            ),
+            (&["a.example.com"][..], StatusCode::OK),
+        ] {
+            let mut req = Request::builder()
+                .uri("https://a.example.com/x")
+                .body(())
+                .expect("h3 req");
+            for host in hosts {
+                req.headers_mut()
+                    .append(HOST, http::HeaderValue::from_static(host));
+            }
+            let mut stream = send_request.send_request(req).await.expect("send h3 req");
+            stream.finish().await.expect("finish h3 request");
+            let resp = stream.recv_response().await.expect("recv h3 response");
+            assert_eq!(resp.status(), status, "h3 with hosts {hosts:?}");
+        }
+
+        drop(send_request);
+        driver_handle.abort();
+        endpoint.wait_idle().await;
     }
 
     server.shutdown().await;

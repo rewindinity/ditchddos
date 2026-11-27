@@ -1,0 +1,32 @@
+{
+  "role": { "mode": "all", "xdp": true },
+  "node_id": "edge-1",
+  "listeners": {
+    "http_bind": "0.0.0.0:80",
+    "https_bind": "0.0.0.0:443",
+    "panel_bind": "0.0.0.0:8998",
+    "acme_contact_email": "ops@example.com"
+  },
+  "panel": {
+    "admin_username": "admin",
+    "host": "panel.example.com",
+    "tls": { "mode": "acme", "domain": "panel.example.com" }
+  },
+  "acme": { "auto_renew": true, "renew_before_days": 7 },
+  "domains": [
+    {
+      "domain": "example.com",
+      "mode": { "type": "proxy", "backend_url": "http://127.0.0.1:8080" },
+      "tls": { "mode": "acme" }
+    },
+    {
+      "domain": "static.example.com",
+      "mode": { "type": "static", "root_dir": "/srv/www/static.example.com" },
+      "tls": {
+        "mode": "custom",
+        "cert_path": "certs/custom/static.example.com.pem",
+        "key_path": "certs/custom/static.example.com.key"
+      }
+    }
+  ]
+}

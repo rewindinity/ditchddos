@@ -1,6 +1,8 @@
 use super::super::clearance::push_hex;
+use super::super::web::{html, noscript};
 use super::session::Answer;
 use super::{Entropy, Puzzle, View, script_policy};
+use crate::i18n::Locale;
 use http::header::HeaderValue;
 use std::sync::LazyLock;
 
@@ -9,18 +11,18 @@ const SCRIPT: &str = include_str!("basic_page.js");
 
 static POLICY: LazyLock<HeaderValue> = LazyLock::new(|| script_policy(Some(SCRIPT), None));
 
-pub(super) fn puzzle() -> Puzzle {
+pub(super) fn puzzle(l: &Locale) -> Puzzle {
     Puzzle {
         answer: Answer::Click,
         ttl_ms: TTL_MS,
         view: View {
-            heading: "Security check".to_string(),
+            heading: l.tr("Security check").to_owned(),
             style: "label { display: flex; gap: 0.75rem; justify-content: center; align-items: center; cursor: pointer; } input[type=checkbox] { width: 1.4rem; height: 1.4rem; }".to_string(),
-            fields: concat!(
-                r#"<label><input type="checkbox" id="robot"> I'm not a robot</label>"#,
-                "<noscript><p>Please enable JavaScript to continue.</p></noscript>",
-            )
-            .to_string(),
+            fields: format!(
+                r#"<label><input type="checkbox" id="robot"> {}</label>{}"#,
+                html(l, "I'm not a robot"),
+                noscript(l)
+            ),
             script: Some(SCRIPT),
             policy: POLICY.clone(),
         },

@@ -75,6 +75,7 @@ impl Ja4Transport {
 pub struct Ja4Fingerprint {
     value: String,
     client_stack: String,
+    resumed_from: Vec<String>,
 }
 
 impl Ja4Fingerprint {
@@ -105,6 +106,21 @@ impl Ja4Fingerprint {
     pub fn client_stack(&self) -> &str {
         &self.client_stack
     }
+
+    /// Every `{b}_{c}` under which this client may be listed: the one it sent, the
+    /// [`Self::client_stack`], and for a resumed hello the stacks of the full handshakes it may
+    /// follow. Published fingerprints come from full handshakes, which lack `pre_shared_key` and
+    /// `early_data` but may carry `padding` or `session_ticket`, depending on the hello's length and
+    /// on the client dropping the ticket extension when it resumes TLS 1.3.
+    pub fn listed_stacks(&self) -> impl Iterator<Item = &str> {
+        let sent = self
+            .value
+            .split_once('_')
+            .map_or(self.value.as_str(), |(_, stack)| stack);
+        [sent, self.client_stack.as_str()]
+            .into_iter()
+            .chain(self.resumed_from.iter().map(String::as_str))
+    }
 }
 
 impl From<String> for Ja4Fingerprint {
@@ -116,6 +132,7 @@ impl From<String> for Ja4Fingerprint {
         Self {
             value,
             client_stack,
+            resumed_from: Vec::new(),
         }
     }
 }
@@ -231,6 +248,24 @@ impl ParsedClientHello {
         });
         let stable_c = hash_extensions(&filtered_extensions, &non_grease_sig_algs);
 
+        let resumed_from = if self.extensions.contains(&EXT_PRE_SHARED_KEY) {
+            [
+                &[EXT_SESSION_TICKET][..],
+                &[EXT_PADDING],
+                &[EXT_PADDING, EXT_SESSION_TICKET],
+            ]
+            .into_iter()
+            .map(|added| {
+                let mut extensions = [filtered_extensions.as_slice(), added].concat();
+                extensions.sort_unstable();
+                let c = hash_extensions(&extensions, &non_grease_sig_algs);
+                format!("{ja4_b}_{c}")
+            })
+            .collect()
+        } else {
+            Vec::new()
+        };
+
         Ja4Fingerprint {
             value: format!(
                 "{}{version_code}{sni_code}{cipher_count:02}{extension_count:02}{}{}_{ja4_b}_{ja4_c}",
@@ -239,6 +274,7 @@ impl ParsedClientHello {
                 alpn_code[1],
             ),
             client_stack: format!("{ja4_b}_{stable_c}"),
+            resumed_from,
         }
     }
 }
@@ -975,6 +1011,45 @@ mod tests {
             assert_ne!(fresh.as_str(), resumed.as_str());
             assert_eq!(fresh.client_stack(), resumed.client_stack());
         }
+    }
+
+    #[test]
+    fn a_resumed_hello_is_listed_under_the_stack_of_its_full_handshake() {
+        let fresh = canonical_hello();
+        let without = |hello: &ParsedClientHello, dropped: u16| ParsedClientHello {
+            extensions: hello
+                .extensions
+                .iter()
+                .copied()
+                .filter(|&ext| ext != dropped)
+                .collect(),
+            ..hello.clone()
+        };
+        let with = |hello: &ParsedClientHello, added: &[u16]| ParsedClientHello {
+            extensions: [hello.extensions.as_slice(), added].concat(),
+            ..hello.clone()
+        };
+
+        let openssl = with(&fresh, &[EXT_PRE_SHARED_KEY]);
+        let firefox = with(&without(&fresh, EXT_SESSION_TICKET), &[EXT_PRE_SHARED_KEY]);
+        let boringssl = with(
+            &without(&fresh, EXT_PADDING),
+            &[EXT_EARLY_DATA, EXT_PRE_SHARED_KEY],
+        );
+        let full = fresh.compute_ja4(Ja4Transport::Tcp);
+        let published = full.as_str().split_once('_').expect("sections").1;
+
+        for resumed in [openssl, firefox, boringssl] {
+            let resumed = resumed.compute_ja4(Ja4Transport::Tcp);
+
+            assert!(!resumed.as_str().ends_with(published), "{resumed}");
+            assert!(resumed.listed_stacks().any(|stack| stack == published));
+        }
+        assert_eq!(
+            full.listed_stacks().count(),
+            2,
+            "a full handshake sent its own"
+        );
     }
 
     #[test]

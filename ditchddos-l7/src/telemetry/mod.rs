@@ -11,7 +11,7 @@ use arc_swap::ArcSwapOption;
 use http::Request;
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -22,9 +22,12 @@ pub use event::RequestProbe;
 pub use store::{PostgresTelemetryStore, RetentionCutoffs, TelemetryStore, TelemetryStoreError};
 
 pub(crate) use event::ByteMeter;
-pub(crate) use store::SCHEMA;
+pub(crate) use store::ensure_schema;
 
+use aggregate::{DomainTally, Tallies};
 use event::TelemetryEvent;
+
+pub(crate) type TallySlot = crate::server::runtime::Slot<Shared, Arc<DomainTally>>;
 use worker::Pipeline;
 
 /// Bounds shutdown against a database that stopped answering. The thread ends on its own once its
@@ -36,10 +39,13 @@ pub type StoreOpener =
     Arc<dyn Fn(&str, &str) -> Result<Box<dyn TelemetryStore>, TelemetryStoreError> + Send + Sync>;
 
 #[derive(Default)]
-struct Shared {
+pub(crate) struct Shared {
     /// Empty whenever no pipeline runs, which is the only state `off` ever sees.
     sender: ArcSwapOption<mpsc::Sender<TelemetryEvent>>,
+    tallies: Arc<Tallies>,
     lost: Arc<AtomicU64>,
+    /// The store could not be opened, or its last write failed.
+    failing: Arc<AtomicBool>,
     opener: Option<StoreOpener>,
 }
 
@@ -86,6 +92,11 @@ impl Telemetry {
         self.shared.sender.load().is_some()
     }
 
+    #[must_use]
+    pub fn is_failing(&self) -> bool {
+        self.shared.failing.load(Ordering::Relaxed)
+    }
+
     /// Events dropped so far to a full channel or buffer, or to a failed write.
     #[must_use]
     pub fn lost_events(&self) -> u64 {
@@ -95,15 +106,28 @@ impl Telemetry {
     /// `None` when the request needs no telemetry, which is the whole cost of `off`.
     #[must_use]
     pub fn begin(&self, req: &Request<ReqBody>, ctx: &RequestContext) -> Option<RequestProbe> {
-        RequestProbe::begin(self, req, ctx)
+        let mut probe = RequestProbe::begin(self, ctx)?;
+        probe.describe(req, ctx);
+        Some(probe)
+    }
+
+    /// As [`Self::begin`], but in `full` mode the request is only counted until
+    /// [`RequestProbe::describe`] is called, so one that gets no log row allocates nothing for it.
+    #[must_use]
+    pub fn begin_counting(&self, ctx: &RequestContext) -> Option<RequestProbe> {
+        RequestProbe::begin(self, ctx)
     }
 
     fn send(&self, event: TelemetryEvent) {
         let sender = self.shared.sender.load();
-        if let Some(sender) = sender.as_ref()
-            && sender.try_send(event).is_err()
-        {
+        let Some(sender) = sender.as_ref() else {
+            return;
+        };
+        if let Err(err) = sender.try_send(event) {
             add_lost(&self.shared.lost, 1);
+            if matches!(err, mpsc::error::TrySendError::Full(_)) {
+                crate::metrics::metrics().telemetry_dropped();
+            }
         }
     }
 
@@ -118,7 +142,10 @@ impl Telemetry {
         self.shared.opener.as_ref()?;
 
         let (stop, stopped) = oneshot::channel();
-        let task = tokio::spawn(supervise(self.clone(), engine, ip_sets, stopped));
+        let task = crate::supervise::spawn_critical(
+            "telemetry",
+            supervise(self.clone(), engine, ip_sets, stopped),
+        );
         Some(TelemetryService { stop, task })
     }
 }
@@ -187,16 +214,22 @@ impl Telemetry {
         let store = match opener(&settings.postgres_url, &settings.node_id) {
             Ok(store) => store,
             Err(err) => {
+                self.shared.failing.store(true, Ordering::Relaxed);
                 error!(%err, "Telemetry stays off: the store could not be opened");
                 return None;
             }
         };
+        self.shared.failing.store(false, Ordering::Relaxed);
 
+        // Counts from before this pipeline belong to no window it writes.
+        drop(self.shared.tallies.take());
         let (sender, events) = mpsc::channel(settings.channel_capacity);
         let done = worker::spawn_thread(Pipeline {
             events,
+            tallies: Arc::clone(&self.shared.tallies),
             store,
             lost: Arc::clone(&self.shared.lost),
+            failing: Arc::clone(&self.shared.failing),
             engine: engine.clone(),
             ip_sets,
             max_buffered_logs: settings.channel_capacity,
@@ -217,6 +250,7 @@ impl Telemetry {
     /// Dropping the sender closes the channel, which makes the pipeline flush and exit.
     async fn halt(&self, pipeline: RunningPipeline) {
         self.shared.sender.store(None);
+        self.shared.failing.store(false, Ordering::Relaxed);
         if tokio::time::timeout(PIPELINE_STOP_TIMEOUT, pipeline.done)
             .await
             .is_err()
@@ -237,6 +271,9 @@ async fn supervise(
 
     loop {
         let wanted = PipelineSettings::wanted_by(&engine.load());
+        if wanted.is_none() {
+            telemetry.shared.failing.store(false, Ordering::Relaxed);
+        }
         if running.as_ref().map(|pipeline| &pipeline.settings) != wanted.as_ref() {
             if let Some(pipeline) = running.take() {
                 telemetry.halt(pipeline).await;
@@ -280,6 +317,27 @@ pub(crate) mod test_support {
         let (sender, events) = mpsc::channel(capacity);
         telemetry.shared.sender.store(Some(Arc::new(sender)));
         Connected { telemetry, events }
+    }
+
+    /// How many requests were counted, and how many were queued with their detail.
+    pub(crate) fn drain_requests(connected: &mut Connected) -> (usize, usize) {
+        let mut detailed = 0;
+        while connected.events.try_recv().is_ok() {
+            detailed += 1;
+        }
+        (
+            counted(&connected.telemetry).total_requests as usize,
+            detailed,
+        )
+    }
+
+    /// Takes every domain's counts, summed.
+    pub(crate) fn counted(telemetry: &Telemetry) -> Counters {
+        let mut sum = Counters::default();
+        for (_, counters) in telemetry.shared.tallies.take() {
+            sum.merge(counters);
+        }
+        sum
     }
 
     fn config_with_domain(name: &str, mode: TelemetryMode) -> Arc<DitchConfig> {

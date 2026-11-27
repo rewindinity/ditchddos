@@ -1,0 +1,95 @@
+{
+  "role": { "mode": "all", "xdp": true },
+  "node_id": "edge-feeds-1",
+  "listeners": {
+    "http_bind": "0.0.0.0:80",
+    "https_bind": "0.0.0.0:443",
+    "panel_bind": "0.0.0.0:8998",
+    "acme_contact_email": "ops@example.com"
+  },
+  "panel": {
+    "admin_username": "admin",
+    "host": "panel.example.com",
+    "tls": { "mode": "acme", "domain": "panel.example.com" }
+  },
+  "xdp": {
+    "preset_malicious": true,
+    "preset_geoblock": true,
+    "preset_asn": true,
+    "xdp_malicious_sets": ["bitwire_inbound", "spamhaus_drop"],
+    "xdp_geoblock_sets": ["CN", "RU"],
+    "xdp_asn_sets": ["group:bulletproof"],
+    "xdp_asn_pass_sets": ["AS13335"],
+    "synproxy": {
+      "mode": "auto",
+      "synack_max_pps": 100000
+    },
+    "quic": {
+      "enabled": true
+    }
+  },
+  "feeds": {
+    "fetch_on": "panel",
+    "sources": [
+      { "name": "hetrixtools", "preset": "hetrixtools" },
+      { "name": "uptimerobot", "preset": "uptimerobot" },
+      {
+        "name": "bitwire_inbound",
+        "preset": "bitwire_inbound",
+        "layers": ["xdp"]
+      },
+      {
+        "name": "spamhaus_drop",
+        "category": "malicious",
+        "url": "https://www.spamhaus.org/drop/drop.txt",
+        "format": "columns",
+        "schedule": { "cron": "15 */6 * * *" },
+        "min_entries": 500
+      }
+    ],
+    "countries": {
+      "provider": "ripe",
+      "codes": ["CN", "RU", "PL", "DE"],
+      "overrides": { "PL": "upload" },
+      "schedule": { "every": "24h" }
+    },
+    "asns": {
+      "provider": "ripe",
+      "numbers": ["AS13335"],
+      "groups": {
+        "hosting": ["AS16509", "AS14061", "AS24940"],
+        "bulletproof": ["AS202425"]
+      },
+      "schedule": { "every": "24h" }
+    }
+  },
+  "domains": [
+    {
+      "domain": "example.com",
+      "mode": { "type": "proxy", "backend_url": "http://127.0.0.1:8080" },
+      "tls": { "mode": "acme" },
+      "uptime_monitor": {
+        "enabled": true,
+        "verify_mode": "ip_and_ua",
+        "healthcheck_path": "/healthz"
+      },
+      "waf": {
+        "asn_rules": {
+          "group:hosting": "challenge",
+          "group:bulletproof": "full-drop"
+        },
+        "geoip_rules": {
+          "PL": "pass",
+          "DE": "pass"
+        },
+        "path_filter": {
+          "lfi": {
+            "enabled": true,
+            "action": { "action": "full-drop", "ban_secs": 86400 },
+            "inspect_query": true
+          }
+        }
+      }
+    }
+  ]
+}

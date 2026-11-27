@@ -1,7 +1,9 @@
+import { t } from "./i18n.js";
 export class ApiError extends Error {
-  constructor(status, message) {
+  constructor(status, message, payload) {
     super(message);
     this.status = status;
+    this.payload = payload;
   }
 }
 
@@ -18,28 +20,58 @@ async function request(method, path, { json, body, headers } = {}) {
   try {
     response = await fetch(`/api/${path}`, options);
   } catch {
-    throw new ApiError(0, "The panel did not respond. Check that it is still running.");
+    throw new ApiError(0, t("The panel did not respond. Check that it is still running."));
   }
 
   const payload = await response.json().catch(() => null);
   if (response.ok) return payload;
 
-  if (response.status === 401 && path !== "login") {
+  if (response.status === 401 && !path.startsWith("login")) {
     window.dispatchEvent(new CustomEvent("signed-out"));
   }
-  throw new ApiError(response.status, payload?.error ?? `The panel answered ${response.status}.`);
+  throw new ApiError(
+    response.status,
+    payload?.error ?? t("The panel answered {status}.", { status: response.status }),
+    payload,
+  );
 }
 
 const segment = encodeURIComponent;
 
 export const api = {
   session: () => request("GET", "session"),
-  login: (password) => request("POST", "login", { json: { password } }),
+  login: (username, password, code, passkey) =>
+    request("POST", "login", { json: { username, password, code: code || undefined, passkey } }),
+  passkeySignInOptions: () => request("POST", "login/passkey/options", { json: {} }),
+  loginWithPasskey: (assertion) => request("POST", "login/passkey", { json: assertion }),
+  passkeyCreationOptions: (password) => request("POST", "account/passkeys/options", { json: { password } }),
+  registerPasskey: (registration) => request("POST", "account/passkeys", { json: registration }),
+  removePasskey: (id, password) => request("POST", `account/passkeys/${segment(id)}/remove`, { json: { password } }),
+  regenerateRecoveryCodes: (password, code) =>
+    request("POST", "account/totp/recovery-codes", { json: { password, code } }),
   logout: () => request("POST", "logout"),
-  changePassword: (current, next) =>
-    request("POST", "password", { json: { current, new: next } }),
+  changePassword: (current, next, endPasskeys, endTokens) =>
+    request("POST", "password", {
+      json: { current, new: next, end_passkeys: endPasskeys, end_tokens: endTokens },
+    }),
+  account: () => request("GET", "account"),
+  changeUsername: (username, password) =>
+    request("PUT", "account/username", { json: { username, password } }),
+  saveAppearance: (appearance) => request("PUT", "account/appearance", { json: appearance }),
+  apiTokens: () => request("GET", "account/tokens"),
+  createApiToken: (token) => request("POST", "account/tokens", { json: token }),
+  changeApiToken: (id, token) => request("PUT", `account/tokens/${segment(id)}`, { json: token }),
+  revokeApiToken: (id) => request("DELETE", `account/tokens/${segment(id)}`),
+  totpSetup: (password) => request("POST", "account/totp/setup", { json: { password } }),
+  totpEnable: (code) => request("POST", "account/totp/enable", { json: { code } }),
+  totpDisable: (password, code) =>
+    request("POST", "account/totp/disable", { json: { password, code } }),
 
-  overview: (hours) => request("GET", `overview?hours=${hours}`),
+  overview: (hours, domain) =>
+    request("GET", `overview?${new URLSearchParams(domain ? { hours, domain } : { hours })}`),
+  analytics: (hours, domain) =>
+    request("GET", `analytics?${new URLSearchParams(domain ? { hours, domain } : { hours })}`),
+  trafficByDomain: () => request("GET", "traffic/domains"),
   logs: (filters) => request("GET", `logs?${new URLSearchParams(filters)}`),
 
   domains: () => request("GET", "domains"),
@@ -47,7 +79,18 @@ export const api = {
   updateDomain: (name, domain, revision) =>
     request("PUT", `domains/${segment(name)}`, { json: { domain, revision } }),
   deleteDomain: (name) => request("DELETE", `domains/${segment(name)}`),
-  purgeCache: (name) => request("POST", `domains/${segment(name)}/purge`),
+  purgeCache: (name, target) =>
+    request("POST", `domains/${segment(name)}/purge`, target ? { json: target } : {}),
+  cacheEntries: (name, search) =>
+    request("GET", `domains/${segment(name)}/cache${search ? `?${new URLSearchParams({ search })}` : ""}`),
+  testCacheRule: (name, test) =>
+    request("POST", `domains/${segment(name)}/cache/test`, { json: test }),
+  underAttack: () => request("GET", "under-attack"),
+  switchUnderAttack: (switchReq) => request("POST", "under-attack", { json: switchReq }),
+  switchDomainUnderAttack: (name, switchReq) =>
+    request("POST", `domains/${segment(name)}/under-attack`, { json: switchReq }),
+  saveUnderAttackSettings: (settings) =>
+    request("PUT", "under-attack/settings", { json: settings }),
   uploadCertificate: (name, certificate_pem, private_key_pem) =>
     request("PUT", `domains/${segment(name)}/certificate`, {
       json: { certificate_pem, private_key_pem },
@@ -58,11 +101,48 @@ export const api = {
   updatePresets: (presets) => request("PUT", "settings/xdp", { json: presets }),
 
   ipSets: () => request("GET", "ipsets"),
-  uploadIpSet: (category, file, content, xdp) =>
-    request("PUT", `ipsets/${category}/${segment(file)}?xdp=${xdp}`, { body: content }),
+  agents: () => request("GET", "agents"),
+  saveAgentSources: (settings) => request("PUT", "agents/sources", { json: settings }),
+  testAgent: (userAgent) => request("POST", "agents/test", { json: { user_agent: userAgent } }),
+  uploadAgentSet: (category, file, content, options = {}) => {
+    const query = new URLSearchParams(Object.entries(options).filter(([, value]) => value !== "" && value !== undefined && value !== null));
+    return request("PUT", `agents/${segment(category)}/${segment(file)}?${query}`, { body: content });
+  },
+  deleteAgentSet: (category, file) => request("DELETE", `agents/${segment(category)}/${segment(file)}`),
+  feeds: () => request("GET", "feeds"),
+  saveFeeds: (body) => request("PUT", "feeds", { json: body }),
+  updateFeed: (name) => request("POST", `feeds/${segment(name)}/update`),
+  schedulePreview: (schedule, of = "feed") => request("POST", "feeds/schedule-preview", { json: { schedule, of } }),
+  applyHeldFeed: (name) => request("POST", `feeds/${segment(name)}/apply-held`),
+  feedHistory: (name, node) =>
+    request("GET", `feeds/${segment(name)}/history${node ? `?node=${encodeURIComponent(node)}` : ""}`),
+  countries: () => request("GET", "countries"),
+  saveCountries: (settings) => request("PUT", "countries", { json: settings }),
+  updateCountries: (codes) =>
+    request("POST", "countries/update", codes?.length ? { json: { codes } } : {}),
+  importCountries: (query, content) =>
+    request("POST", `countries/import?${new URLSearchParams(query)}`, { body: content }),
+  applyHeldCountry: (iso) => request("POST", `countries/${segment(iso)}/apply-held`),
+  countryHistory: (iso) => request("GET", `countries/${segment(iso)}/history`),
+  uploadIpSet: (category, file, content, xdp, format = "") =>
+    request("PUT", `ipsets/${category}/${segment(file)}?xdp=${xdp}${format ? `&format=${encodeURIComponent(format)}` : ""}`, { body: content }),
   deleteIpSet: (category, file) => request("DELETE", `ipsets/${category}/${segment(file)}`),
-  setIpSetXdp: (category, file, enabled) =>
-    request("PUT", `ipsets/${category}/${segment(file)}/xdp`, { json: { enabled } }),
+  setIpSetXdp: (category, file, action) =>
+    request("PUT", `ipsets/${category}/${segment(file)}/xdp`, { json: { action } }),
+  threats: (limit = 1000) => request("GET", `threats?limit=${limit}`),
+  promoteThreats: (selection) => request("POST", "threats/promote", { json: selection }),
+  forgetThreats: (selection) => request("POST", "threats/forget", { json: selection }),
+  saveScanProtection: (settings) => request("PUT", "settings/scan", { json: settings }),
+  savePages: (pages) => request("PUT", "settings/pages", { json: pages }),
+  saveThreatSettings: (settings) => request("PUT", "settings/threats", { json: settings }),
+  asns: () => request("GET", "asns"),
+  saveAsns: (settings) => request("PUT", "asns", { json: settings }),
+  addAsn: (number, group) => request("POST", "asns", { json: { number, group } }),
+  updateAsns: (numbers) =>
+    request("POST", "asns/update", numbers?.length ? { json: { numbers } } : {}),
+  applyHeldAsn: (name) => request("POST", `asns/${segment(name)}/apply-held`),
+  asnHistory: (name) => request("GET", `asns/${segment(name)}/history`),
+  lookupAsn: (ip) => request("GET", `asns/lookup?ip=${encodeURIComponent(ip)}`),
 
   template: (name) => request("GET", `templates/${name}`),
   saveTemplate: (name, html) => request("PUT", `templates/${name}`, { body: html }),
@@ -70,4 +150,72 @@ export const api = {
   bans: () => request("GET", "bans"),
   unban: (ip) => request("DELETE", `bans/${segment(ip)}`),
   flushPreset: (preset) => request("DELETE", `presets/${preset}`),
+  manualBans: () => request("GET", "bans/manual"),
+  addBan: (ban) => request("POST", "bans", { json: ban }),
+  changeBan: (target, change) => request("PATCH", `bans/${segment(target)}`, { json: change }),
+  removeBan: (target) => request("DELETE", `bans/${segment(target)}`),
+
+  xdp: () => request("GET", "xdp"),
+  updateLimits: (limits) => request("PUT", "xdp/limits", { json: { limits } }),
+  updateNodeLimits: (node, limits) =>
+    request("PUT", "xdp/node-limits", { json: { node, limits } }),
+  updateSynProxy: (synproxy) => request("PUT", "xdp/synproxy", { json: synproxy }),
+  updateQuicXdp: (quic) => request("PUT", "xdp/quic", { json: quic }),
+  updateTrustedNetworks: (networks) => request("PUT", "xdp/trusted", { json: { trusted_networks: networks } }),
+  drops: (hours) => request("GET", `xdp/drops?hours=${hours}`),
+  firewall: () => request("GET", "xdp/firewall"),
+  captures: () => request("GET", "xdp/captures"),
+  signatures: () => request("GET", "signatures"),
+  simulation: (node) => request("GET", node ? `simulation?node=${encodeURIComponent(node)}` : "simulation"),
+  startSimulation: (start) => request("POST", "simulation", { json: start }),
+  abortSimulation: (from) => request("POST", "simulation/abort", { json: from ? { from } : {} }),
+  importOpenApi: (domain, document) => request("POST", `domains/${segment(domain)}/api/openapi`, { json: document }),
+  createApiKey: (domain, name) => request("POST", `domains/${segment(domain)}/api/keys`, { json: { name } }),
+  enforceSignature: (domain, id) => request("POST", `signatures/${segment(domain)}/${segment(id)}/enforce`),
+  removeSignature: (domain, id) => request("DELETE", `signatures/${segment(domain)}/${segment(id)}`),
+  startCapture: (capture) => request("POST", "xdp/captures", { json: capture }),
+  deleteCapture: (name) => request("DELETE", `xdp/captures/${segment(name)}`),
+  updateFirewall: (firewall, confirmNoListener = false) =>
+    request("PUT", "xdp/firewall", { json: { firewall, confirm_no_listener: confirmNoListener } }),
+  confirmFirewall: () => request("POST", "xdp/firewall/confirm"),
+  updateProtocols: (protocols) => request("PUT", "xdp/protocols", { json: { protocols } }),
+
+  upstreams: () => request("GET", "upstreams"),
+  edgeCheck: (domain, preview) => request("POST", "edge/check", { json: { domain, preview } }),
+  updateJa4: (fingerprints) => request("PUT", "settings/ja4", { json: { fingerprints } }),
+
+  nodeSettings: () => request("GET", "settings/node"),
+  syncState: () => request("GET", "cluster/sync"),
+  promoteNode: (promoted) => request("POST", `cluster/sync/${promoted ? "promote" : "demote"}`),
+  acceptHeldPush: (scopes) => request("POST", "cluster/sync/held", { json: { scopes } }),
+  discardHeldPush: () => request("DELETE", "cluster/sync/held"),
+  syncPreview: (node) => request("GET", `cluster/preview?node=${encodeURIComponent(node)}`),
+  updateNodeSection: (section, body) => request("PUT", `settings/${section}`, { json: body }),
+  rotateApiKey: () => request("POST", "settings/cluster/rotate-key"),
+  tls: () => request("GET", "tls"),
+  updateTlsPolicy: (name, policy) => request("PUT", `domains/${segment(name)}/tls`, { json: policy }),
+  renewCertificate: (name) => request("POST", `domains/${segment(name)}/certificate/renew`),
+  notifications: () => request("GET", "notifications"),
+  updateNotifications: (update) => request("PUT", "notifications", { json: update }),
+  testNotifications: (channel, name) => request("POST", "notifications/test", { json: { channel, name } }),
+  metricsGuide: () => request("GET", "metrics/guide"),
+  reports: () => request("GET", "reports"),
+  report: (id) => request("GET", `reports/${segment(id)}`),
+  deleteReport: (id) => request("DELETE", `reports/${segment(id)}`),
+  saveReportSettings: (settings) => request("PUT", "reports/settings", { json: settings }),
+  sessions: () => request("GET", "account/sessions"),
+  endSession: (id) => request("DELETE", `account/sessions/${segment(id)}`),
+  endAllSessions: () => request("POST", "account/sessions/end-all"),
+  activity: (before) => request("GET", `activity?limit=100${before ? `&before=${before}` : ""}`),
+  restorePoints: () => request("GET", "backup/points"),
+  createRestorePoint: () => request("POST", "backup/points"),
+  deleteRestorePoint: (name) => request("DELETE", `backup/points/${segment(name)}`),
+  previewRestorePoint: (name, keepNode) =>
+    request("POST", `backup/points/${segment(name)}/preview?keep_node=${keepNode}`),
+  applyRestorePoint: (name, keepNode) =>
+    request("POST", `backup/points/${segment(name)}/apply?keep_node=${keepNode}`),
+  saveBackupSchedule: (schedule) => request("PUT", "backup/schedule", { json: schedule }),
+  previewImport: (body, keepNode) =>
+    request("POST", `backup/preview?keep_node=${keepNode}`, { body }),
+  applyImport: (body, keepNode) => request("POST", `backup/apply?keep_node=${keepNode}`, { body }),
 };

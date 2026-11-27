@@ -1,0 +1,88 @@
+{
+  "role": { "mode": "all", "xdp": true },
+  "node_id": "edge-cache-1",
+  "listeners": {
+    "http_bind": "0.0.0.0:80",
+    "https_bind": "0.0.0.0:443",
+    "panel_bind": "0.0.0.0:8998",
+    "acme_contact_email": "ops@example.com"
+  },
+  "panel": {
+    "admin_username": "admin",
+    "host": "panel.example.com",
+    "tls": { "mode": "acme", "domain": "panel.example.com" }
+  },
+  "under_attack": {
+    "auto": true,
+    "auto_on_l3": true,
+    "min_active_secs": 900,
+    "auto_off_after_secs": 600,
+    "challenge": "js_pow",
+    "pow_extra_zeros": 1,
+    "rate_limit_factor": 0.5,
+    "cache_anonymous_html_secs": 30,
+    "bypass_paths": [
+      { "match_type": "prefix", "pattern": "/api/webhooks/" }
+    ]
+  },
+  "cache": {
+    "disk": { "path": "/var/cache/ditchddos", "max_bytes": 10737418240, "ram_max_object_bytes": 1048576 }
+  },
+  "domains": [
+    {
+      "domain": "shop.example.com",
+      "mode": { "type": "proxy", "backend_url": "http://127.0.0.1:8080" },
+      "tls": { "mode": "acme" },
+      "optimization": {
+        "cache_enabled": true,
+        "gzip_enabled": true,
+        "cache": {
+          "serve_stale": {
+            "while_revalidate_secs": 60,
+            "if_error_secs": 86400
+          },
+          "collapse_misses": true,
+          "max_object_bytes": 67108864,
+          "rules": [
+            {
+              "id": "bypass-api-and-cart",
+              "when": {
+                "match_type": "prefix",
+                "pattern": "/api/"
+              },
+              "action": "bypass"
+            },
+            {
+              "id": "static-assets",
+              "when": {
+                "extensions": ["css", "js", "woff2", "png", "webp", "svg"]
+              },
+              "action": "cache",
+              "edge_ttl": { "mode": "override", "secs": 604800 },
+              "browser_ttl": { "mode": "override", "secs": 86400 },
+              "key": { "query": "include" },
+              "strip_set_cookie": true,
+              "ignore_vary": true
+            },
+            {
+              "id": "catalog-pages",
+              "when": {
+                "match_type": "prefix",
+                "pattern": "/catalog/"
+              },
+              "action": "cache",
+              "edge_ttl": { "mode": "respect_origin", "default_secs": 300 },
+              "browser_ttl": { "mode": "respect" },
+              "status_ttl": { "200": 300, "404": 60, "5xx": 0 },
+              "key": {
+                "query": { "except": ["utm_source", "utm_medium", "utm_campaign", "fbclid"] },
+                "headers": ["accept-language"]
+              },
+              "bypass_on_cookies": ["session_id", "cart_*"]
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

@@ -1,6 +1,8 @@
+use super::cache::CacheVariant;
+use crate::config::OptimizationConfig;
 use crate::server::handler::{BodyError, RespBody, empty_response_body, full_response_body};
+use async_compression::Level;
 use async_compression::tokio::bufread::GzipEncoder as BufReadGzipEncoder;
-use async_compression::tokio::write::GzipEncoder as WriteGzipEncoder;
 use bytes::{Buf, Bytes, BytesMut};
 use http::header::{
     ACCEPT_ENCODING, ACCEPT_RANGES, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE,
@@ -10,18 +12,73 @@ use http::{Method, Response, StatusCode};
 use http_body::{Body, Frame};
 use http_body_util::BodyExt;
 use std::collections::VecDeque;
-use std::io;
+use std::io::{self, Write};
 use std::pin::Pin;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
-use tokio::io::{AsyncBufRead, AsyncRead, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncBufRead, AsyncRead, ReadBuf};
+use tokio::sync::Semaphore;
 
 const GZIP_STREAM_CHUNK_BYTES: usize = 16 * 1024;
+/// Responses compressed as they pass are compressed again for every request, so they trade a
+/// little size for CPU. Cached variants are compressed once and can afford more.
+const GZIP_DYNAMIC_LEVEL: u32 = 4;
+const GZIP_STORED_LEVEL: u32 = 6;
+const BROTLI_STORED_QUALITY: u32 = 5;
+const BROTLI_WINDOW_BITS: u32 = 22;
+const ZSTD_STORED_LEVEL: i32 = 9;
+/// Larger inputs are compressed on the blocking pool.
+const INLINE_COMPRESS_MAX_BYTES: usize = 16 * 1024;
 
-/// Parses `Accept-Encoding` quality values per RFC 9110 §12.5.3, honoring explicit `q=0` rejections.
 #[must_use]
 pub fn client_accepts_gzip(headers: &HeaderMap) -> bool {
-    let mut explicit_gzip: Option<bool> = None;
+    AcceptedEncodings::of(headers).gzip
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct AcceptedEncodings {
+    pub(crate) gzip: bool,
+    pub(crate) brotli: bool,
+    pub(crate) zstd: bool,
+}
+
+impl AcceptedEncodings {
+    /// Parses `Accept-Encoding` quality values per RFC 9110 §12.5.3, honoring explicit `q=0`
+    /// rejections.
+    pub(crate) fn of(headers: &HeaderMap) -> Self {
+        let [gzip, brotli, zstd] = accepted_codings(headers);
+        Self { gzip, brotli, zstd }
+    }
+
+    pub(crate) const fn allows(self, variant: CacheVariant) -> bool {
+        match variant {
+            CacheVariant::Identity => true,
+            CacheVariant::Gzip => self.gzip,
+            CacheVariant::Brotli => self.brotli,
+            CacheVariant::Zstd => self.zstd,
+        }
+    }
+
+    /// The densest coding the client takes and the domain offers, for a response stored in the
+    /// cache. `gzip_enabled` switches all compression.
+    pub(crate) const fn stored_variant(self, opt: &OptimizationConfig) -> Option<CacheVariant> {
+        if !opt.gzip_enabled {
+            None
+        } else if self.zstd && opt.zstd_enabled {
+            Some(CacheVariant::Zstd)
+        } else if self.brotli && opt.brotli_enabled {
+            Some(CacheVariant::Brotli)
+        } else if self.gzip {
+            Some(CacheVariant::Gzip)
+        } else {
+            None
+        }
+    }
+}
+
+/// Whether gzip, br and zstd are acceptable, in that order.
+fn accepted_codings(headers: &HeaderMap) -> [bool; 3] {
+    let mut explicit: [Option<bool>; 3] = [None; 3];
     let mut wildcard: Option<bool> = None;
 
     for val in headers.get_all(ACCEPT_ENCODING) {
@@ -64,14 +121,18 @@ pub fn client_accepts_gzip(headers: &HeaderMap) -> bool {
             }
 
             if coding.eq_ignore_ascii_case("gzip") || coding.eq_ignore_ascii_case("x-gzip") {
-                explicit_gzip = Some(q_positive);
+                explicit[0] = Some(q_positive);
+            } else if coding.eq_ignore_ascii_case("br") {
+                explicit[1] = Some(q_positive);
+            } else if coding.eq_ignore_ascii_case("zstd") {
+                explicit[2] = Some(q_positive);
             } else if coding == "*" {
                 wildcard = Some(q_positive);
             }
         }
     }
 
-    explicit_gzip.or(wildcard).unwrap_or(false)
+    explicit.map(|coding| coding.or(wildcard).unwrap_or(false))
 }
 
 fn parse_qvalue_positive(raw: &str) -> Option<bool> {
@@ -196,13 +257,21 @@ pub(crate) fn ensure_vary_accept_encoding(headers: &mut HeaderMap) {
     headers.insert(VARY, HeaderValue::from_static("Accept-Encoding"));
 }
 
-/// Applies `Content-Encoding: gzip`, updates `Vary`, strips `Accept-Ranges`, and converts strong
-/// `ETag` validators to weak (`W/...`) per RFC 9110 §8.8.3.2 because payload octets changed.
 pub(crate) fn apply_gzip_response_headers(
     headers: &mut HeaderMap,
     exact_compressed_len: Option<usize>,
 ) {
-    headers.insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    apply_encoded_response_headers(headers, CacheVariant::Gzip, exact_compressed_len);
+}
+
+/// Applies `Content-Encoding`, updates `Vary`, strips `Accept-Ranges`, and converts strong
+/// `ETag` validators to weak (`W/...`) per RFC 9110 §8.8.3.2 because payload octets changed.
+pub(crate) fn apply_encoded_response_headers(
+    headers: &mut HeaderMap,
+    variant: CacheVariant,
+    exact_compressed_len: Option<usize>,
+) {
+    headers.insert(CONTENT_ENCODING, HeaderValue::from_static(variant.label()));
     ensure_vary_accept_encoding(headers);
     headers.remove(ACCEPT_RANGES);
     headers.remove(TRANSFER_ENCODING);
@@ -227,11 +296,74 @@ pub(crate) fn apply_gzip_response_headers(
     }
 }
 
-pub(crate) async fn compress_bytes_gzip(input: &[u8]) -> io::Result<Bytes> {
-    let mut encoder = WriteGzipEncoder::new(Vec::with_capacity(input.len() / 2 + 32));
-    encoder.write_all(input).await?;
-    encoder.shutdown().await?;
-    Ok(Bytes::from(encoder.into_inner()))
+/// Compresses a whole body for the cache. Fails with `WouldBlock` while the node already runs
+/// as many stored-level compressions as half its cores, so a miss flood cannot fill the
+/// blocking pool; the caller then serves what it already has.
+pub(crate) async fn compress_bytes(variant: CacheVariant, input: Bytes) -> io::Result<Bytes> {
+    if input.len() <= INLINE_COMPRESS_MAX_BYTES {
+        return compress_stored(variant, &input);
+    }
+    let permit = stored_compressions()
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| io::Error::from(io::ErrorKind::WouldBlock))?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        compress_stored(variant, &input)
+    })
+    .await
+    .map_err(io::Error::other)?
+}
+
+fn stored_compressions() -> &'static Arc<Semaphore> {
+    static PERMITS: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    PERMITS.get_or_init(|| {
+        let cores = std::thread::available_parallelism().map_or(2, std::num::NonZero::get);
+        Arc::new(Semaphore::new((cores / 2).max(1)))
+    })
+}
+
+async fn compress_gzip_dynamic(input: Bytes) -> io::Result<Bytes> {
+    compress_off_reactor(input, |input| gzip(input, GZIP_DYNAMIC_LEVEL)).await
+}
+
+async fn compress_off_reactor(
+    input: Bytes,
+    work: impl FnOnce(&Bytes) -> io::Result<Bytes> + Send + 'static,
+) -> io::Result<Bytes> {
+    if input.len() <= INLINE_COMPRESS_MAX_BYTES {
+        return work(&input);
+    }
+    tokio::task::spawn_blocking(move || work(&input))
+        .await
+        .map_err(io::Error::other)?
+}
+
+fn compress_stored(variant: CacheVariant, input: &Bytes) -> io::Result<Bytes> {
+    match variant {
+        CacheVariant::Identity => Ok(input.clone()),
+        CacheVariant::Gzip => gzip(input, GZIP_STORED_LEVEL),
+        CacheVariant::Brotli => {
+            let mut encoder = brotli::CompressorWriter::new(
+                Vec::with_capacity(input.len() / 2 + 32),
+                4096,
+                BROTLI_STORED_QUALITY,
+                BROTLI_WINDOW_BITS,
+            );
+            encoder.write_all(input)?;
+            Ok(Bytes::from(encoder.into_inner()))
+        }
+        CacheVariant::Zstd => zstd::bulk::compress(input, ZSTD_STORED_LEVEL).map(Bytes::from),
+    }
+}
+
+fn gzip(input: &[u8], level: u32) -> io::Result<Bytes> {
+    let mut encoder = flate2::write::GzEncoder::new(
+        Vec::with_capacity(input.len() / 2 + 32),
+        flate2::Compression::new(level),
+    );
+    encoder.write_all(input)?;
+    encoder.finish().map(Bytes::from)
 }
 
 pub(crate) fn parse_single_content_length(headers: &HeaderMap) -> Option<u64> {
@@ -317,7 +449,7 @@ pub(crate) async fn maybe_gzip_response_stream(
                 if data_bytes > gzip_min_bytes {
                     if body.is_end_stream() && !saw_trailers {
                         let raw = merge_data_frames(prefetched, data_bytes);
-                        return match compress_bytes_gzip(&raw).await {
+                        return match compress_gzip_dynamic(raw.clone()).await {
                             Ok(compressed) => {
                                 apply_gzip_response_headers(
                                     &mut parts.headers,
@@ -581,7 +713,10 @@ impl GzipStreamBody {
 
         Self {
             state: Mutex::new(GzipStreamState {
-                encoder: BufReadGzipEncoder::new(reader),
+                encoder: BufReadGzipEncoder::with_quality(
+                    reader,
+                    Level::Precise(GZIP_DYNAMIC_LEVEL as i32),
+                ),
                 scratch: vec![0u8; GZIP_STREAM_CHUNK_BYTES],
                 done: false,
             }),

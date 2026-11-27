@@ -1,10 +1,10 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="{{lang}}">
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="robots" content="noindex">
-    <title>Checking your browser | DitchDDoS</title>
+    <title>{{title}} | DitchDDoS</title>
     <style>
         body { background: #0b0e14; color: #e2e8f0; font-family: system-ui, -apple-system, sans-serif; display: flex; align-items: center; justify-content: center; height: 100vh; margin: 0; }
         .card { background: #131722; border: 1px solid #1e293b; border-radius: 12px; padding: 2.5rem; max-width: 480px; text-align: center; box-shadow: 0 10px 30px rgba(0,0,0,0.5); }
@@ -12,21 +12,23 @@
         @keyframes spin { to { transform: rotate(360deg); } }
         h1 { font-size: 1.25rem; margin: 0 0 1rem; }
         p { color: #94a3b8; font-size: 0.95rem; line-height: 1.5; margin: 0; }
+        p.notice { color: #fbbf24; margin-top: 1rem; }
     </style>
 </head>
 <body>
     <div class="card">
         <div class="spinner"></div>
-        <h1>Checking your browser</h1>
-        <p>This only takes a moment and needs no action from you.</p>
-        <noscript><p>Please enable JavaScript to continue.</p></noscript>
+        <h1>{{title}}</h1>
+        <p>{{lead}}</p>
+        {{notice}}
+        {{noscript}}
     </div>
     <form id="pow" method="post" action="{{verify_path}}" data-zeros="{{zeros}}">
         <input type="hidden" name="challenge_salt" value="{{salt}}">
         <input type="hidden" name="nonce">
         <input type="hidden" name="return_to" value="{{return_to}}">
     </form>
-    <script id="pow-worker" type="text/plain">{{worker_script}}</script>
+    <script id="pow-solver">{{worker_script}}</script>
     <script>{{page_script}}</script>
 </body>
 </html>

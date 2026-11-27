@@ -1,9 +1,8 @@
 use super::super::clearance::{ClearanceKey, ClientBinding};
-use crate::config::{ChallengeConfig, ChallengeType};
+use crate::config::{ChallengeType, DomainConfig};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ring::aead::{Aad, MAX_TAG_LEN, NONCE_LEN, Nonce};
-use ring::rand::{SecureRandom, SystemRandom};
 
 const SEALING_CONTEXT: &[u8] = b"ditchddos-captcha-v1\0";
 const HEADER_BYTES: usize = 1 + 8 + 8;
@@ -76,10 +75,10 @@ pub(super) struct Session {
 }
 
 impl Session {
-    pub(super) fn accepts_submission(&self, challenge: &ChallengeConfig, now_ms: u64) -> bool {
-        self.answer.kind() == challenge.active_type
+    pub(super) fn accepts_submission(&self, domain: &DomainConfig, now_ms: u64) -> bool {
+        domain.offers_challenge(self.answer.kind())
             && now_ms < self.expires_at_ms
-            && now_ms.saturating_sub(self.issued_at_ms) >= challenge.min_solve_time_ms
+            && now_ms.saturating_sub(self.issued_at_ms) >= domain.challenge.min_solve_time_ms
     }
 
     fn encode(&self) -> Vec<u8> {
@@ -106,10 +105,13 @@ impl Session {
 impl ClearanceKey {
     /// The client's IP, domain, User-Agent and TLS stack go in as associated data rather than into
     /// the ciphertext, which is what makes a token impossible to open for any other client.
-    pub(super) fn seal(&self, binding: &ClientBinding<'_>, session: &Session) -> Option<String> {
-        let mut nonce = [0; NONCE_LEN];
-        SystemRandom::new().fill(&mut nonce).ok()?;
-
+    /// `nonce` must be fresh randomness, used for no other token.
+    pub(super) fn seal(
+        &self,
+        nonce: [u8; NONCE_LEN],
+        binding: &ClientBinding<'_>,
+        session: &Session,
+    ) -> Option<String> {
         let aad = binding.signed_message(SEALING_CONTEXT, &[]);
         let mut sealed = session.encode();
         self.sealing_key()
@@ -183,9 +185,16 @@ mod tests {
         }
     }
 
+    fn nonce() -> [u8; NONCE_LEN] {
+        let mut nonce = [0; NONCE_LEN];
+        ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut nonce)
+            .expect("random");
+        nonce
+    }
+
     fn token() -> String {
         key()
-            .seal(&binding(), &session(Answer::Number(-7)))
+            .seal(nonce(), &binding(), &session(Answer::Number(-7)))
             .expect("sealed")
     }
 
@@ -202,7 +211,9 @@ mod tests {
             },
             Answer::Widget,
         ] {
-            let token = key().seal(&binding(), &session(answer)).expect("sealed");
+            let token = key()
+                .seal(nonce(), &binding(), &session(answer))
+                .expect("sealed");
 
             assert_eq!(key().open(&token, &binding()), Some(session(answer)));
             assert!(token.len() <= MAX_TOKEN_CHARS, "{}", token.len());
@@ -298,12 +309,15 @@ mod tests {
         }
     }
 
-    fn challenge(active_type: ChallengeType) -> ChallengeConfig {
-        ChallengeConfig {
-            active_type,
-            min_solve_time_ms: 400,
-            ..ChallengeConfig::default()
-        }
+    fn challenge(active_type: ChallengeType) -> DomainConfig {
+        let mut domain: DomainConfig = serde_json::from_value(serde_json::json!({
+            "domain": "example.com",
+            "mode": { "type": "proxy", "backend_url": "http://127.0.0.1:1" }
+        }))
+        .expect("domain config");
+        domain.challenge.active_type = active_type;
+        domain.challenge.min_solve_time_ms = 400;
+        domain
     }
 
     #[test]
@@ -339,5 +353,21 @@ mod tests {
             assert!(!basic.accepts_submission(&challenge(active_type), NOW_MS + 500));
         }
         assert!(basic.accepts_submission(&challenge(ChallengeType::TotalBasic), NOW_MS + 500));
+    }
+
+    #[test]
+    fn a_type_that_only_a_rule_demands_is_answerable_too() {
+        let mut domain = challenge(ChallengeType::JsPow);
+        domain.waf.path_filter.custom_rules = vec![crate::config::CustomPathRule {
+            id: "login".to_string(),
+            match_type: crate::config::PathMatchType::Exact,
+            pattern: "/login".to_string(),
+            allowed_sources: Vec::new(),
+            action: crate::config::RuleAction::challenge(ChallengeType::Balloons),
+        }];
+        let balloons = session(Answer::Balloons { seed: 1, count: 3 });
+
+        assert!(balloons.accepts_submission(&domain, NOW_MS + 500));
+        assert!(!session(Answer::Click).accepts_submission(&domain, NOW_MS + 500));
     }
 }

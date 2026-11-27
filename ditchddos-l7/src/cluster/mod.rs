@@ -1,6 +1,7 @@
 mod client;
 pub(crate) mod files;
 mod manager;
+pub mod scopes;
 mod tls;
 mod wire;
 mod worker;
@@ -10,11 +11,13 @@ use std::path::PathBuf;
 use thiserror::Error;
 
 pub use files::{FileKind, SyncedFileError, SyncedFiles};
-pub use manager::{ClusterManager, ClusterService, NodeReply, NodeStatus};
+pub use manager::{ClusterManager, ClusterService, NodeReply, NodeStatus, ScopeStatus};
 pub(crate) use wire::sha256_hex;
 pub use wire::{
-    ConfigReply, FileDigest, FlushReply, NodeState, UnbanReply, config_fingerprint, shared_config,
+    ConfigReply, FileDigest, FlushReply, NodeState, UnbanReply, XdpDrops, XdpNodeStatus,
+    config_fingerprint, shared_config,
 };
+pub(crate) use worker::key_matches;
 pub use worker::{NodeRefresh, WorkerApi, WorkerApiContext};
 
 #[derive(Debug, Error)]
@@ -24,6 +27,9 @@ pub enum ClusterError {
 
     #[error("`cluster.api_key` must be at least 32 bytes of header-safe text")]
     WeakApiKey,
+
+    #[error("`cluster.allowed_networks` entry `{0}` is not an address or CIDR")]
+    InvalidAllowedNetwork(String),
 
     #[error("invalid `cluster.api_bind` address `{address}`: {source}")]
     InvalidBindAddress {
@@ -77,4 +83,51 @@ pub enum ClusterError {
 
     #[error("refusing to replace {domains} domains on the node with a config that has none")]
     EmptyConfigRefused { domains: usize },
+}
+
+/// Whether the panel could reach a worker at this URL.
+pub(crate) fn check_node_url(url: &str) -> Result<(), String> {
+    client::NodeAddress::parse(url)
+        .map(drop)
+        .map_err(|err| err.to_string())
+}
+
+/// What a node would refuse at startup in its cluster role, short of binding the port.
+pub(crate) fn check_cluster_config(
+    config: &crate::config::DitchConfig,
+    base_dir: &std::path::Path,
+    mode: crate::cli::OperatingMode,
+) -> Result<(), ClusterError> {
+    use crate::cli::OperatingMode;
+    let cluster = &config.cluster;
+    if let Some(entry) = cluster
+        .allowed_networks
+        .iter()
+        .find(|entry| crate::ipset::parse_cidr_entry(entry.trim()).is_none())
+    {
+        return Err(ClusterError::InvalidAllowedNetwork(entry.clone()));
+    }
+    if mode == OperatingMode::WafOnly || (mode.runs_waf() && cluster.accept.is_some()) {
+        let requested: SocketAddr =
+            cluster
+                .api_bind
+                .parse()
+                .map_err(|source| ClusterError::InvalidBindAddress {
+                    address: cluster.api_bind.clone(),
+                    source,
+                })?;
+        match &cluster.tls {
+            Some(tls) => {
+                tls::server_config(tls, base_dir)?;
+            }
+            None if !requested.ip().is_loopback() => {
+                return Err(ClusterError::PlaintextBind { addr: requested });
+            }
+            None => {}
+        }
+    }
+    if mode.runs_panel() && !cluster.worker_nodes.is_empty() {
+        client::ClusterClient::from_config(config, base_dir)?;
+    }
+    Ok(())
 }

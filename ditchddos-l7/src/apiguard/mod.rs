@@ -1,0 +1,515 @@
+//! API protection: the contract of each API path, who may call it, and how often per caller.
+
+pub mod jwt;
+pub mod openapi;
+pub mod schema;
+
+use crate::config::{ApiAuth, ApiConfig, ApiEndpoint, ApiMode, DomainConfig, SubjectLimit};
+use crate::server::handler::{ReqBody, RespBody, full_response_body};
+use crate::server::metadata::RequestContext;
+use crate::waf::{WafDecision, WafRequest, WafRule, WafVerdict};
+use dashmap::DashMap;
+use http::{HeaderMap, Method, Request, Response, StatusCode};
+use http_body_util::{BodyExt, Full, Limited};
+use std::sync::LazyLock;
+use std::time::Duration;
+
+pub const RULE_PREFIX: &str = "api";
+const BODY_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    UnknownEndpoint,
+    MethodNotAllowed,
+    BadRequest(String),
+    Unauthorized(String),
+    TooManyRequests,
+}
+
+impl Refusal {
+    #[must_use]
+    pub const fn status(&self) -> StatusCode {
+        match self {
+            Self::UnknownEndpoint => StatusCode::NOT_FOUND,
+            Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
+            Self::BadRequest(_) => StatusCode::BAD_REQUEST,
+            Self::Unauthorized(_) => StatusCode::UNAUTHORIZED,
+            Self::TooManyRequests => StatusCode::TOO_MANY_REQUESTS,
+        }
+    }
+
+    const fn rule(&self) -> &'static str {
+        match self {
+            Self::UnknownEndpoint => "api-unknown-endpoint",
+            Self::MethodNotAllowed => "api-method",
+            Self::BadRequest(_) => "api-invalid",
+            Self::Unauthorized(_) => "api-auth",
+            Self::TooManyRequests => "api-limit",
+        }
+    }
+
+    fn reason(&self) -> String {
+        match self {
+            Self::UnknownEndpoint => "no such endpoint".to_string(),
+            Self::MethodNotAllowed => "method not allowed".to_string(),
+            Self::BadRequest(why) | Self::Unauthorized(why) => why.clone(),
+            Self::TooManyRequests => "over the limit of this caller".to_string(),
+        }
+    }
+}
+
+fn template_matches(template: &str, path: &str) -> bool {
+    let mut wanted = template.trim_end_matches('/').split('/');
+    let mut given = path.trim_end_matches('/').split('/');
+    loop {
+        match (wanted.next(), given.next()) {
+            (None, None) => return true,
+            (Some(want), Some(have)) => {
+                let param = want.starts_with('{') && want.ends_with('}');
+                if !(param && !have.is_empty()) && want != have {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// The endpoint `path` and `method` name. `Err` when the path is unknown or only takes other
+/// methods; `Ok(None)` when the domain lists no endpoints.
+fn endpoint<'a>(
+    api: &'a ApiConfig,
+    method: &Method,
+    path: &str,
+) -> Result<Option<&'a ApiEndpoint>, Refusal> {
+    if api.endpoints.is_empty() {
+        return Ok(None);
+    }
+    let mut path_known = false;
+    for endpoint in &api.endpoints {
+        if !template_matches(&endpoint.path, path) {
+            continue;
+        }
+        path_known = true;
+        if endpoint
+            .methods
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(method.as_str()))
+        {
+            return Ok(Some(endpoint));
+        }
+    }
+    Err(if path_known {
+        Refusal::MethodNotAllowed
+    } else {
+        Refusal::UnknownEndpoint
+    })
+}
+
+fn query_names(query: Option<&str>) -> Vec<&str> {
+    query
+        .unwrap_or_default()
+        .split('&')
+        .filter_map(|pair| pair.split('=').next())
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
+/// The caller as the auth setting identifies it, or `None` without one.
+fn authenticate(auth: &ApiAuth, headers: &HeaderMap, now: u64) -> Result<Option<String>, Refusal> {
+    match auth {
+        ApiAuth::ApiKey { header, keys } => {
+            let given = headers
+                .get(header.as_str())
+                .and_then(|value| value.to_str().ok())
+                .ok_or_else(|| Refusal::Unauthorized("no API key".to_string()))?;
+            let digest = crate::cluster::sha256_hex(given.as_bytes());
+            keys.iter()
+                .find(|key| key.sha256.eq_ignore_ascii_case(&digest))
+                .map(|key| Some(format!("key:{}", key.name)))
+                .ok_or_else(|| Refusal::Unauthorized("unknown API key".to_string()))
+        }
+        ApiAuth::Jwt {
+            hs256_secret,
+            jwks_url,
+            issuer,
+            audience,
+            leeway_secs,
+            require_exp,
+        } => {
+            let token = headers
+                .get(http::header::AUTHORIZATION)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.strip_prefix("Bearer "))
+                .ok_or_else(|| Refusal::Unauthorized("no bearer token".to_string()))?;
+            let subject = jwt::verify(
+                token.trim(),
+                &jwt::Expect {
+                    hs256_secret: hs256_secret.as_deref(),
+                    jwks_url: jwks_url.as_deref(),
+                    issuer: issuer.as_deref(),
+                    audience: audience.as_deref(),
+                    leeway_secs: *leeway_secs,
+                    require_exp: *require_exp,
+                },
+                now,
+            )
+            .map_err(Refusal::Unauthorized)?;
+            Ok(Some(format!("jwt:{subject}")))
+        }
+    }
+}
+
+/// Fixed windows per caller and domain. A full table forgets the callers whose window ended,
+/// then counts every new caller under one shared key, so a flood of identities cannot grow it.
+#[derive(Default)]
+struct Limiter {
+    windows: DashMap<(String, String), (u64, u64)>,
+}
+
+static LIMITER: LazyLock<Limiter> = LazyLock::new(Limiter::default);
+
+impl Limiter {
+    fn over(&self, domain: &str, subject: &str, limit: SubjectLimit, now: u64) -> bool {
+        let window = now / limit.window_secs.max(1);
+        let mut key = (domain.to_owned(), subject.to_owned());
+        if !self.windows.contains_key(&key) && self.windows.len() >= limit.max_subjects {
+            self.windows.retain(|_, (start, _)| *start == window);
+            if self.windows.len() >= limit.max_subjects {
+                key.1 = "(overflow)".to_string();
+            }
+        }
+        let mut entry = self.windows.entry(key).or_insert((window, 0));
+        if entry.0 != window {
+            *entry = (window, 0);
+        }
+        entry.1 += 1;
+        entry.1 > limit.requests
+    }
+}
+
+/// Everything but the body: endpoint, method, query, caller and limit.
+fn check_head(
+    domain: &DomainConfig,
+    req: &Request<ReqBody>,
+    client: std::net::IpAddr,
+    now: u64,
+) -> Result<(), Refusal> {
+    let api = &domain.waf.api;
+    if let Some(endpoint) = endpoint(api, req.method(), req.uri().path())? {
+        let names = query_names(req.uri().query());
+        if let Some(missing) = endpoint
+            .required_query
+            .iter()
+            .find(|name| !names.contains(&name.as_str()))
+        {
+            return Err(Refusal::BadRequest(format!(
+                "query parameter `{missing}` is required"
+            )));
+        }
+    }
+    let subject = match &api.auth {
+        Some(auth) => authenticate(auth, req.headers(), now)?,
+        None => None,
+    };
+    if let Some(limit) = api.limit {
+        let caller = subject.unwrap_or_else(|| format!("ip:{client}"));
+        if LIMITER.over(&domain.domain, &caller, limit, now) {
+            return Err(Refusal::TooManyRequests);
+        }
+    }
+    Ok(())
+}
+
+fn report(domain: &str, refusal: &Refusal, enforced: bool, path: &str) {
+    let mut fields = serde_json::Map::new();
+    fields.insert(
+        "rule".into(),
+        serde_json::Value::String(refusal.rule().into()),
+    );
+    fields.insert(
+        "path".into(),
+        serde_json::Value::String(path.chars().take(512).collect()),
+    );
+    fields.insert("enforced".into(), serde_json::Value::Bool(enforced));
+    crate::export::emit(
+        crate::config::ExportEventKind::Request,
+        crate::config::ExportSeverity::Notice,
+        Some(domain),
+        format!("API: {}", refusal.reason()),
+        fields,
+    );
+    if !enforced {
+        tracing::info!(domain, path, reason = %refusal.reason(), "API protection would refuse a request (log mode)");
+    }
+}
+
+fn refusal_response(refusal: &Refusal) -> Response<RespBody> {
+    let mut response = Response::new(full_response_body(format!("{}\n", refusal.reason())));
+    *response.status_mut() = refusal.status();
+    response.headers_mut().insert(
+        http::header::CONTENT_TYPE,
+        http::HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    response
+}
+
+fn decision(refusal: &Refusal) -> WafDecision {
+    WafDecision::new(
+        format!("{RULE_PREFIX}:{}", refusal.rule()),
+        WafVerdict::Drop {
+            status: refusal.status(),
+        },
+    )
+}
+
+/// The WAF layer, which runs before any body is read.
+pub struct ApiFilter;
+
+impl WafRule for ApiFilter {
+    fn evaluate(&self, request: &WafRequest<'_>) -> Option<WafDecision> {
+        let domain = request.ctx.domain()?;
+        let api = &domain.waf.api;
+        let path = request.req.uri().path();
+        if !api.covers(path) {
+            return None;
+        }
+        let refusal = check_head(
+            domain,
+            request.req,
+            request.client_ip,
+            crate::challenge::unix_now(),
+        )
+        .err()?;
+        let enforced = api.mode == ApiMode::Enforce;
+        report(&domain.domain, &refusal, enforced, path);
+        enforced.then(|| decision(&refusal))
+    }
+}
+
+fn is_json(headers: &HeaderMap) -> bool {
+    headers
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            let mime = value.split(';').next().unwrap_or_default().trim();
+            mime.eq_ignore_ascii_case("application/json") || mime.ends_with("+json")
+        })
+}
+
+/// Reads and checks the JSON body of an endpoint with a schema, then hands the request on with
+/// the same bytes. Other requests pass untouched and unread.
+///
+/// # Errors
+/// In `enforce` mode, a body that is not JSON, too large, too slow or breaks the schema.
+pub async fn inspect_body(
+    req: Request<ReqBody>,
+    ctx: &RequestContext,
+) -> Result<Request<ReqBody>, Box<(Response<RespBody>, WafDecision)>> {
+    if crate::emergency::bypassed() {
+        return Ok(req);
+    }
+    let Some(domain) = ctx.domain() else {
+        return Ok(req);
+    };
+    let api = &domain.waf.api;
+    if !api.covers(req.uri().path()) {
+        return Ok(req);
+    }
+    let Ok(Some(schema)) = endpoint(api, req.method(), req.uri().path())
+        .map(|found| found.and_then(|endpoint| endpoint.body.clone()))
+    else {
+        return Ok(req);
+    };
+    let enforced = api.mode == ApiMode::Enforce;
+    let path = req.uri().path().to_owned();
+    let (parts, body) = req.into_parts();
+    let refuse = |refusal: Refusal, parts: http::request::Parts, bytes: bytes::Bytes| {
+        report(&domain.domain, &refusal, enforced, &path);
+        if enforced {
+            let response = refusal_response(&refusal);
+            Err(Box::new((response, decision(&refusal))))
+        } else {
+            Ok(Request::from_parts(
+                parts,
+                Full::new(bytes).map_err(|never| match never {}).boxed(),
+            ))
+        }
+    };
+    let limit = usize::try_from(api.max_body_bytes).unwrap_or(usize::MAX);
+    let collected = tokio::time::timeout(BODY_TIMEOUT, Limited::new(body, limit).collect()).await;
+    let bytes = match collected {
+        Ok(Ok(collected)) => collected.to_bytes(),
+        _ => {
+            // The body is gone, so even log mode cannot pass the request on whole.
+            let refusal = Refusal::BadRequest("the body is too large or too slow".to_string());
+            report(&domain.domain, &refusal, true, &path);
+            let response = refusal_response(&refusal);
+            return Err(Box::new((response, decision(&refusal))));
+        }
+    };
+    if !is_json(&parts.headers) && !bytes.is_empty() {
+        return refuse(
+            Refusal::BadRequest("the body must be JSON".to_string()),
+            parts,
+            bytes,
+        );
+    }
+    let checked = serde_json::from_slice::<serde_json::Value>(&bytes)
+        .map_err(|err| format!("not JSON: {err}"))
+        .and_then(|value| schema::validate(&value, &schema));
+    match checked {
+        Ok(()) => Ok(Request::from_parts(
+            parts,
+            Full::new(bytes).map_err(|never| match never {}).boxed(),
+        )),
+        Err(why) => refuse(Refusal::BadRequest(why), parts, bytes),
+    }
+}
+
+/// Fetches the JWKS of every API that names one, and again every ten minutes, so that the first
+/// token after a start does not wait on it.
+pub fn spawn_jwks_refresh(engine: crate::config::ConfigEngine) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticks = tokio::time::interval(Duration::from_secs(600));
+        loop {
+            ticks.tick().await;
+            let urls: std::collections::BTreeSet<String> = engine
+                .snapshot()
+                .domains
+                .iter()
+                .filter(|domain| domain.waf.api.mode != ApiMode::Off)
+                .filter_map(|domain| match &domain.waf.api.auth {
+                    Some(ApiAuth::Jwt {
+                        jwks_url: Some(url),
+                        ..
+                    }) => Some(url.clone()),
+                    _ => None,
+                })
+                .collect();
+            for url in urls {
+                if let Err(err) = jwt::refresh(&url).await {
+                    tracing::warn!(url, %err, "Could not fetch the JWKS of an API");
+                }
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ApiKeyEntry;
+
+    fn api(value: serde_json::Value) -> DomainConfig {
+        serde_json::from_value(serde_json::json!({
+            "domain": "shop.example",
+            "mode": { "type": "proxy", "backend_url": "http://127.0.0.1:1" },
+            "waf": { "api": value },
+        }))
+        .expect("domain")
+    }
+
+    fn get(method: &str, uri: &str, headers: &[(&str, &str)]) -> Request<ReqBody> {
+        let mut builder = Request::builder().method(method).uri(uri);
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        builder
+            .body(crate::server::handler::empty_response_body())
+            .expect("request")
+    }
+
+    #[test]
+    fn endpoints_methods_and_query_follow_the_contract() {
+        let domain = api(serde_json::json!({
+            "mode": "enforce", "paths": ["/api/"],
+            "endpoints": [
+                { "path": "/api/orders", "methods": ["GET"], "required_query": ["page"] },
+                { "path": "/api/orders/{id}", "methods": ["GET", "DELETE"] },
+            ],
+        }));
+        let ip = "198.51.100.1".parse().unwrap();
+        let check = |method, uri| check_head(&domain, &get(method, uri, &[]), ip, 0);
+        assert_eq!(check("GET", "/api/orders?page=2"), Ok(()));
+        assert_eq!(check("GET", "/api/orders/17"), Ok(()));
+        assert_eq!(check("DELETE", "/api/orders/17/"), Ok(()));
+        assert_eq!(
+            check("POST", "/api/orders/17"),
+            Err(Refusal::MethodNotAllowed)
+        );
+        assert_eq!(check("GET", "/api/users"), Err(Refusal::UnknownEndpoint));
+        assert_eq!(
+            check("GET", "/api/orders/"),
+            Err(Refusal::BadRequest(
+                "query parameter `page` is required".into()
+            ))
+        );
+        assert_eq!(
+            check("GET", "/api/orders//"),
+            Err(Refusal::BadRequest(
+                "query parameter `page` is required".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn keys_identify_callers_and_limits_follow_them_across_addresses() {
+        let key = "secret-key-1";
+        let domain = api(serde_json::json!({
+            "mode": "enforce", "paths": ["/api/"],
+            "auth": { "type": "api_key", "keys": [ApiKeyEntry { name: "mobile".into(), sha256: crate::cluster::sha256_hex(key.as_bytes()) }] },
+            "limit": { "requests": 3, "window_secs": 60 },
+        }));
+        assert!(matches!(
+            check_head(
+                &domain,
+                &get("GET", "/api/x", &[]),
+                "198.51.100.1".parse().unwrap(),
+                6_000
+            ),
+            Err(Refusal::Unauthorized(_))
+        ));
+        assert!(matches!(
+            check_head(
+                &domain,
+                &get("GET", "/api/x", &[("x-api-key", "wrong")]),
+                "198.51.100.1".parse().unwrap(),
+                6_000
+            ),
+            Err(Refusal::Unauthorized(_))
+        ));
+        let results: Vec<Result<(), Refusal>> = (1..=5u8)
+            .map(|n| {
+                let ip = format!("203.0.113.{n}").parse().unwrap();
+                check_head(
+                    &domain,
+                    &get("GET", "/api/x", &[("x-api-key", key)]),
+                    ip,
+                    6_000,
+                )
+            })
+            .collect();
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 3);
+        assert_eq!(results[3], Err(Refusal::TooManyRequests));
+        assert_eq!(
+            check_head(
+                &domain,
+                &get("GET", "/api/x", &[("x-api-key", key)]),
+                "203.0.113.9".parse().unwrap(),
+                6_060
+            ),
+            Ok(()),
+            "a new window"
+        );
+    }
+
+    #[test]
+    fn only_api_paths_are_covered_and_off_covers_nothing() {
+        let domain = api(serde_json::json!({ "paths": ["/api/"] }));
+        assert!(domain.waf.api.covers("/api/v1"));
+        assert!(!domain.waf.api.covers("/index.html"));
+        let off = api(serde_json::json!({ "mode": "off", "paths": ["/api/"] }));
+        assert!(!off.waf.api.covers("/api/v1"));
+    }
+}

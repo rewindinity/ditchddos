@@ -1,14 +1,13 @@
+use super::decode::{Leniency, fully_decoded, percent_decoded_once};
+use super::inject::{self, InjectionKind};
+use super::lfi::{self, LfiRule, LfiTargets, Placement};
 use super::policy::{IpList, WafConfigError};
 use super::{WafDecision, WafRequest, WafRule, WafVerdict};
-use crate::config::{DomainConfig, PathMatchType};
+use crate::config::{DomainConfig, InjectionConfig, MAX_LFI_BODY_BYTES, PathMatchType, RuleAction};
 use crate::ipset::parse_cidr_entry;
 use http::Uri;
 use regex::{Regex, RegexBuilder};
 use std::borrow::Cow;
-
-/// Bounded because a path of nested `%25` would otherwise cost quadratic time to decode. Anything
-/// encoded deeper is reported as [`RequestPath::over_encoded`], since no legitimate URL is.
-const MAX_DECODE_PASSES: usize = 3;
 
 /// The start of an NTFS alternate data stream, which reads the file named before it.
 const NTFS_STREAM: &str = "::$";
@@ -26,7 +25,10 @@ const SENSITIVE_NAMES: &[&str] = &[
 /// `/%61dmin`, `//admin`, `/public/../admin`, and `/admin%00` slip past a rule on `/admin`.
 pub struct RequestPath<'a> {
     pub normalized: Cow<'a, str>,
+    /// In the path or in the query.
     pub traversal: bool,
+    pub path_traversal: bool,
+    pub query_traversal: bool,
     pub over_encoded: bool,
 }
 
@@ -34,25 +36,28 @@ impl<'a> RequestPath<'a> {
     #[must_use]
     pub fn parse(uri: &'a Uri) -> Self {
         let raw = uri.path();
+        let query_traversal = uri.query().is_some_and(query_has_traversal);
         if is_canonical(raw) || !raw.starts_with('/') {
             return Self {
                 normalized: Cow::Borrowed(raw),
-                traversal: uri.query().is_some_and(query_has_traversal),
+                traversal: query_traversal,
+                path_traversal: false,
+                query_traversal,
                 over_encoded: false,
             };
         }
 
-        let decoded = fully_decoded(raw.as_bytes());
-        let over_encoded = percent_decoded_once(&decoded).is_some();
+        let decoded = fully_decoded(raw.as_bytes(), Leniency::Strict);
+        let over_encoded = percent_decoded_once(&decoded, Leniency::Strict).is_some();
         let decoded = String::from_utf8_lossy(&decoded).replace('\\', "/");
 
-        let mut traversal = uri.query().is_some_and(query_has_traversal);
+        let mut path_traversal = false;
         let mut segments: Vec<&str> = Vec::new();
         for segment in decoded.split('/') {
             match canonical_segment(segment) {
                 "" | "." => {}
                 ".." => {
-                    traversal = true;
+                    path_traversal = true;
                     segments.pop();
                 }
                 segment => segments.push(segment),
@@ -70,7 +75,9 @@ impl<'a> RequestPath<'a> {
 
         Self {
             normalized: Cow::Owned(normalized),
-            traversal,
+            traversal: path_traversal || query_traversal,
+            path_traversal,
+            query_traversal,
             over_encoded,
         }
     }
@@ -102,76 +109,14 @@ fn canonical_segment(segment: &str) -> &str {
 }
 
 fn query_has_traversal(query: &str) -> bool {
-    let decoded = fully_decoded(query.as_bytes());
+    let decoded = fully_decoded(query.as_bytes(), Leniency::Strict);
     decoded
         .windows(3)
         .any(|window| matches!(window, b"../" | b"..\\"))
 }
 
-fn fully_decoded(raw: &[u8]) -> Cow<'_, [u8]> {
-    let mut decoded = Cow::Borrowed(raw);
-    for _ in 0..MAX_DECODE_PASSES {
-        match percent_decoded_once(&decoded) {
-            Some(next) => decoded = Cow::Owned(collapse_overlong(&next)),
-            None => break,
-        }
-    }
-    decoded
-}
-
-/// Returns `None` when there is nothing to decode. Invalid escapes stay as they are.
-fn percent_decoded_once(raw: &[u8]) -> Option<Vec<u8>> {
-    let hex = |byte: u8| char::from(byte).to_digit(16).map(|digit| digit as u8);
-
-    let mut decoded = Vec::with_capacity(raw.len());
-    let mut changed = false;
-    let mut index = 0;
-    while index < raw.len() {
-        if raw[index] == b'%'
-            && let (Some(&high), Some(&low)) = (raw.get(index + 1), raw.get(index + 2))
-            && let (Some(high), Some(low)) = (hex(high), hex(low))
-        {
-            decoded.push((high << 4) | low);
-            changed = true;
-            index += 3;
-        } else {
-            decoded.push(raw[index]);
-            index += 1;
-        }
-    }
-    changed.then_some(decoded)
-}
-
-/// Overlong UTF-8 forms of ASCII, such as `%c0%ae` for `.`, are invalid but some decoders accept
-/// them. The lead bytes used here start no valid sequence, so real text is left unchanged.
-fn collapse_overlong(bytes: &[u8]) -> Vec<u8> {
-    let continuation = |index: usize| {
-        bytes
-            .get(index)
-            .filter(|&&byte| byte & 0xc0 == 0x80)
-            .map(|&byte| byte & 0x3f)
-    };
-
-    let mut collapsed = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        let (byte, width) = match (
-            bytes[index],
-            continuation(index + 1),
-            continuation(index + 2),
-        ) {
-            (lead @ (0xc0 | 0xc1), Some(low), _) => (((lead & 0x01) << 6) | low, 2),
-            (0xe0, Some(high @ 0..=1), Some(low)) => ((high << 6) | low, 3),
-            (byte, ..) => (byte, 1),
-        };
-        collapsed.push(byte);
-        index += width;
-    }
-    collapsed
-}
-
 /// Also catches backups such as `.env.local`, `wp-config.php.bak`, and the editor's `.env~`.
-fn is_sensitive_segment(segment: &str) -> bool {
+pub(super) fn is_sensitive_segment(segment: &str) -> bool {
     let segment = segment.as_bytes();
     SENSITIVE_NAMES.iter().any(|name| {
         let name = name.as_bytes();
@@ -183,14 +128,14 @@ fn is_sensitive_segment(segment: &str) -> bool {
     })
 }
 
-pub(super) enum PathMatcher {
+pub(crate) enum PathMatcher {
     Exact(String),
     Prefix(String),
     Regex(Regex),
 }
 
 impl PathMatcher {
-    pub(super) fn compile(match_type: &PathMatchType, pattern: &str) -> Result<Self, regex::Error> {
+    pub(crate) fn compile(match_type: &PathMatchType, pattern: &str) -> Result<Self, regex::Error> {
         Ok(match match_type {
             PathMatchType::Exact => Self::Exact(pattern.to_owned()),
             PathMatchType::Prefix => Self::Prefix(pattern.trim_end_matches('*').to_owned()),
@@ -202,7 +147,7 @@ impl PathMatcher {
 
     /// Ignores case, because Express, ASP.NET, and Windows file systems serve `/ADMIN` as `/admin`.
     /// `/admin/*` must cover `/admin` too, or the page it protects stays reachable without the slash.
-    pub(super) fn matches(&self, path: &str) -> bool {
+    pub(crate) fn matches(&self, path: &str) -> bool {
         match self {
             Self::Exact(exact) => {
                 path.eq_ignore_ascii_case(exact)
@@ -220,7 +165,7 @@ impl PathMatcher {
 }
 
 struct CustomRule {
-    rule_id: String,
+    rule_id: super::RuleId,
     matcher: PathMatcher,
     allowed_ips: IpList,
     allowed_sets: Vec<String>,
@@ -238,7 +183,140 @@ impl CustomRule {
 
 pub(super) struct PathPolicy {
     builtin: Option<WafVerdict>,
+    lfi: Option<LfiPolicy>,
+    injections: Vec<InjectionPolicy>,
     custom_rules: Vec<CustomRule>,
+}
+
+pub(super) struct InjectionPolicy {
+    pub(super) kind: InjectionKind,
+    pub(super) verdict: WafVerdict,
+    inspect_path: bool,
+    inspect_query: bool,
+    inspect_cookies: bool,
+    pub(super) body_bytes: usize,
+}
+
+impl InjectionPolicy {
+    fn compile(
+        kind: InjectionKind,
+        config: &InjectionConfig,
+        domain: &DomainConfig,
+        verdict: impl Fn(RuleAction) -> WafVerdict,
+        errors: &mut Vec<WafConfigError>,
+    ) -> Option<Self> {
+        if !config.enabled {
+            return None;
+        }
+        if config.inspect_form_body_bytes > MAX_LFI_BODY_BYTES {
+            errors.push(WafConfigError::InjectionBodyTooLarge {
+                domain: domain.domain.clone(),
+                filter: kind.config_name(),
+                bytes: config.inspect_form_body_bytes,
+                max: MAX_LFI_BODY_BYTES,
+            });
+        }
+        let body_limit = config
+            .inspect_form_body_bytes
+            .min(MAX_LFI_BODY_BYTES)
+            .min(domain.limits.max_request_body_size);
+        Some(Self {
+            kind,
+            verdict: verdict(config.action),
+            inspect_path: config.inspect_path,
+            inspect_query: config.inspect_query,
+            inspect_cookies: config.inspect_cookies,
+            body_bytes: usize::try_from(body_limit).unwrap_or(usize::MAX),
+        })
+        .filter(|policy| policy.verdict.stops_pipeline())
+    }
+
+    fn inspect(&self, request: &WafRequest<'_>) -> Option<&'static str> {
+        let uri = request.req.uri();
+        let path = self
+            .inspect_path
+            .then(|| inject::scan(uri.path().as_bytes(), self.kind))
+            .flatten();
+        path.or_else(|| {
+            uri.query()
+                .filter(|_| self.inspect_query)
+                .and_then(|query| {
+                    lfi::query_fields(query.as_bytes())
+                        .find_map(|value| inject::scan(value, self.kind))
+                })
+        })
+        .or_else(|| {
+            self.inspect_cookies
+                .then(|| {
+                    lfi::cookie_fields(request.req.headers())
+                        .find_map(|value| inject::scan(value, self.kind))
+                })
+                .flatten()
+        })
+    }
+}
+
+pub(super) struct LfiPolicy {
+    pub(super) verdict: WafVerdict,
+    inspect_query: bool,
+    inspect_cookies: bool,
+    pub(super) body_bytes: usize,
+    pub(super) targets: LfiTargets,
+}
+
+impl LfiPolicy {
+    fn inspect(&self, request: &WafRequest<'_>) -> Option<LfiRule> {
+        inspect_request_line(request.req.uri(), &self.targets, self.inspect_query).or_else(|| {
+            self.inspect_cookies
+                .then(|| lfi::scan_cookies(request.req.headers(), &self.targets))
+                .flatten()
+        })
+    }
+}
+
+impl PathPolicy {
+    pub(super) fn lfi(&self) -> Option<&LfiPolicy> {
+        self.lfi.as_ref()
+    }
+
+    pub(super) fn injections(&self) -> &[InjectionPolicy] {
+        &self.injections
+    }
+}
+
+/// What the LFI filter finds in a request line: the path, and with `inspect_query` each query value.
+#[must_use]
+pub fn inspect_request_line(
+    uri: &Uri,
+    targets: &LfiTargets,
+    inspect_query: bool,
+) -> Option<LfiRule> {
+    lfi::scan(uri.path().as_bytes(), Placement::Path, targets).or_else(|| {
+        uri.query()
+            .filter(|_| inspect_query)
+            .and_then(|query| lfi::scan_query(query.as_bytes(), targets))
+    })
+}
+
+/// The built-in filter's verdict on a parsed path: traversal, deeper encoding than any client
+/// needs, or a sensitive file. With `lfi_covers_query`, traversal that is only in the query is left
+/// to the LFI filter, which reports it per value.
+#[must_use]
+pub fn builtin_rule(path: &RequestPath<'_>, lfi_covers_query: bool) -> Option<&'static str> {
+    let traversal = if lfi_covers_query {
+        path.path_traversal
+    } else {
+        path.traversal
+    };
+    if traversal {
+        Some("path:traversal")
+    } else if path.over_encoded {
+        Some("path:over-encoded")
+    } else if path.normalized.split('/').any(is_sensitive_segment) {
+        Some("path:sensitive-file")
+    } else {
+        None
+    }
 }
 
 impl PathPolicy {
@@ -261,19 +339,10 @@ impl PathPolicy {
                 }
             };
 
-            // An entry that is not a valid network is taken for a set name, which fails closed:
-            // a typo matches nobody rather than everybody.
-            let mut allowed_ips = IpList::new();
-            let mut allowed_sets = Vec::new();
-            for source in &rule.allowed_sources {
-                match parse_cidr_entry(source.trim()) {
-                    Some(network) => allowed_ips.insert(network),
-                    None => allowed_sets.push(source.trim().to_owned()),
-                }
-            }
+            let (allowed_ips, allowed_sets) = parse_sources(&rule.allowed_sources);
 
             custom_rules.push(CustomRule {
-                rule_id: format!("path:{}", rule.id),
+                rule_id: format!("path:{}", rule.id).into(),
                 matcher,
                 allowed_ips,
                 allowed_sets,
@@ -281,14 +350,66 @@ impl PathPolicy {
             });
         }
 
+        let lfi = &filter.lfi;
+        if lfi.inspect_form_body_bytes > MAX_LFI_BODY_BYTES {
+            errors.push(WafConfigError::LfiBodyTooLarge {
+                domain: domain.domain.clone(),
+                bytes: lfi.inspect_form_body_bytes,
+                max: MAX_LFI_BODY_BYTES,
+            });
+        }
+        let body_limit = lfi
+            .inspect_form_body_bytes
+            .min(MAX_LFI_BODY_BYTES)
+            .min(domain.limits.max_request_body_size);
+
+        let injections = [
+            (InjectionKind::Sqli, &filter.sqli),
+            (InjectionKind::Xss, &filter.xss),
+        ]
+        .into_iter()
+        .filter_map(|(kind, config)| {
+            InjectionPolicy::compile(kind, config, domain, verdict, errors)
+        })
+        .collect();
+
         Self {
+            injections,
             builtin: filter
                 .builtin_security_filters
                 .then(|| verdict(filter.builtin_action))
                 .filter(|verdict| verdict.stops_pipeline()),
+            lfi: lfi
+                .enabled
+                .then(|| LfiPolicy {
+                    verdict: verdict(lfi.action),
+                    inspect_query: lfi.inspect_query,
+                    inspect_cookies: lfi.inspect_cookies,
+                    body_bytes: usize::try_from(body_limit).unwrap_or(usize::MAX),
+                    targets: LfiTargets::with_extra(lfi.extra_targets.iter().map(String::as_str)),
+                })
+                .filter(|policy| policy.verdict.stops_pipeline()),
             custom_rules,
         }
     }
+}
+
+/// An entry that is not a valid network is taken for a set name, which fails closed: a typo
+/// matches nobody rather than everybody.
+pub(super) fn parse_sources(sources: &[String]) -> (IpList, Vec<String>) {
+    let mut ips = IpList::new();
+    let mut sets = Vec::new();
+    for source in sources {
+        let source = source.trim();
+        match parse_cidr_entry(source) {
+            Some(network) => ips.insert(network),
+            None if source.starts_with("group:") || source.starts_with("AS") => {
+                sets.push(crate::ipset::asn_set_name(source).unwrap_or_else(|| source.to_owned()));
+            }
+            None => sets.push(source.to_owned()),
+        }
+    }
+    (ips, sets)
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -299,21 +420,26 @@ impl WafRule for PathFilter {
         let policy = &request.policy?.path;
         let path = &request.path;
 
-        if let Some(verdict) = policy.builtin {
-            let rule_id = if path.traversal {
-                Some("path:traversal")
-            } else if path.over_encoded {
-                Some("path:over-encoded")
-            } else if path.normalized.split('/').any(is_sensitive_segment) {
-                Some("path:sensitive-file")
-            } else {
-                None
-            };
+        let lfi_covers_query = policy.lfi.as_ref().is_some_and(|lfi| lfi.inspect_query);
+        if let Some(verdict) = policy.builtin
+            && let Some(rule_id) = builtin_rule(path, lfi_covers_query)
+            && request.settle(verdict).stops_pipeline()
+        {
+            return Some(WafDecision::new(rule_id, verdict));
+        }
 
-            if let Some(rule_id) = rule_id
-                && request.settle(verdict).stops_pipeline()
+        if let Some(lfi) = &policy.lfi
+            && let Some(rule) = lfi.inspect(request)
+            && request.settle(lfi.verdict).stops_pipeline()
+        {
+            return Some(WafDecision::new(rule.rule_id(), lfi.verdict));
+        }
+
+        for injection in &policy.injections {
+            if let Some(rule_id) = injection.inspect(request)
+                && request.settle(injection.verdict).stops_pipeline()
             {
-                return Some(WafDecision::new(rule_id, verdict));
+                return Some(WafDecision::new(rule_id, injection.verdict));
             }
         }
 
@@ -471,18 +597,6 @@ mod tests {
         ] {
             assert!(parse(raw).1, "{raw}");
         }
-    }
-
-    #[test]
-    fn overlong_collapsing_leaves_valid_utf8_alone() {
-        for text in ["/żółć", "/日本語", "/हिन्दी", "/ไทย", "/🙂", "/\u{e000}"]
-        {
-            assert_eq!(collapse_overlong(text.as_bytes()), text.as_bytes());
-        }
-        assert_eq!(collapse_overlong(&[0xc0]), [0xc0]);
-        assert_eq!(collapse_overlong(&[0xc0, 0x41]), [0xc0, 0x41]);
-        assert_eq!(collapse_overlong(&[0xe0, 0x80]), [0xe0, 0x80]);
-        assert_eq!(collapse_overlong(&[0xc0, 0xae, 0xc1, 0x9c]), *b".\\");
     }
 
     #[test]

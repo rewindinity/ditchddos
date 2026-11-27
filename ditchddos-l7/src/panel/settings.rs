@@ -1,0 +1,442 @@
+use super::access::{check_allowed_networks, network_allows};
+use super::activity::ActivityKind;
+use super::auth::random_hex;
+use super::{Panel, check_panel_config};
+use crate::cluster::{NodeStatus, check_cluster_config};
+use crate::config::{
+    CertPairConfig, ClusterTlsConfig, DitchConfig, Ipv6Config, ListenerConfig, LoggingConfig,
+    PanelTlsConfig,
+};
+use crate::metrics::check_metrics_config;
+use crate::server::admin::Refusal;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::net::IpAddr;
+
+#[derive(Debug, Serialize)]
+struct ClusterView {
+    api_key_set: bool,
+    api_bind: String,
+    worker_nodes: Vec<String>,
+    sync_interval_secs: u64,
+    tls: Option<ClusterTlsConfig>,
+    statuses: Vec<NodeStatus>,
+    peer_scopes: std::collections::BTreeMap<String, Vec<crate::config::SyncScope>>,
+    accept: Option<Vec<crate::config::SyncScope>>,
+    local_paths: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PanelSettings {
+    panel_bind: String,
+    host: Option<String>,
+    tls: Option<PanelTlsConfig>,
+    session_ttl_secs: u64,
+    #[serde(default)]
+    allowed_networks: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct AcmeSettings {
+    contact_email: Option<String>,
+    staging: bool,
+    auto_renew: bool,
+    renew_before_days: u32,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) struct DomainGzip {
+    domain: String,
+    gzip_min_bytes: usize,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CacheSettings {
+    global_cache_max_bytes: u64,
+    /// Set on every domain when present.
+    #[serde(default)]
+    gzip_min_bytes: Option<usize>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ObservabilitySettings {
+    metrics_enabled: bool,
+    metrics_bind: String,
+    metrics_tls: Option<CertPairConfig>,
+    /// Write-only: `None` keeps it, an empty string removes it.
+    #[serde(default, skip_serializing)]
+    metrics_bearer_token: Option<String>,
+    #[serde(default)]
+    metrics_token_set: bool,
+    logging: LoggingConfig,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ClusterSettings {
+    worker_nodes: Vec<String>,
+    api_bind: String,
+    sync_interval_secs: u64,
+    tls: Option<ClusterTlsConfig>,
+    #[serde(default)]
+    peer_scopes: std::collections::BTreeMap<String, Vec<crate::config::SyncScope>>,
+    #[serde(default)]
+    accept: Option<Vec<crate::config::SyncScope>>,
+    #[serde(default)]
+    local_paths: Vec<String>,
+}
+
+/// Settings this process reads only when it starts. The panel lists those that changed since.
+fn restart_fields(boot: &DitchConfig, now: &DitchConfig) -> Vec<&'static str> {
+    let mut fields = Vec::new();
+    let mut check = |name, changed: bool| {
+        if changed {
+            fields.push(name);
+        }
+    };
+    check(
+        "listeners.http_bind",
+        boot.listeners.http_bind != now.listeners.http_bind,
+    );
+    check(
+        "listeners.https_bind",
+        boot.listeners.https_bind != now.listeners.https_bind,
+    );
+    check(
+        "listeners.panel_bind",
+        boot.listeners.panel_bind != now.listeners.panel_bind,
+    );
+    check("ipv6.prefer", boot.ipv6.prefer != now.ipv6.prefer);
+    check(
+        "panel.tls",
+        boot.panel.tls.is_some() != now.panel.tls.is_some(),
+    );
+    check(
+        "cluster.api_bind",
+        boot.cluster.api_bind != now.cluster.api_bind,
+    );
+    check("cluster.tls", boot.cluster.tls != now.cluster.tls);
+    check(
+        "metrics",
+        boot.metrics.enabled != now.metrics.enabled
+            || boot.metrics.bind != now.metrics.bind
+            || boot.metrics.tls != now.metrics.tls,
+    );
+    check("logging", boot.logging != now.logging);
+    fields
+}
+
+fn trimmed(value: Option<String>) -> Option<String> {
+    value
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+impl Panel {
+    pub(super) fn node_settings(&self) -> serde_json::Value {
+        let config = self.context.engine.load();
+        let listeners = &config.listeners;
+        json!({
+            "node_id": config.node_id,
+            "mode": self.context.mode,
+            "cluster": ClusterView {
+                api_key_set: config.cluster.api_key.is_some(),
+                api_bind: config.cluster.api_bind.clone(),
+                worker_nodes: config.cluster.worker_nodes.clone(),
+                sync_interval_secs: config.cluster.sync_interval_secs,
+                tls: config.cluster.tls.clone(),
+                statuses: self.context.manager.statuses(),
+                peer_scopes: config.cluster.peer_scopes.clone(),
+                accept: config.cluster.accept.clone(),
+                local_paths: config.cluster.local_paths.clone(),
+            },
+            "listeners": listeners,
+            "max_connections_effective": crate::server::effective_max_connections(listeners),
+            "ipv6": config.ipv6,
+            "panel": PanelSettings {
+                panel_bind: listeners.panel_bind.clone(),
+                host: config.panel.host.clone(),
+                tls: config.panel.tls.clone(),
+                session_ttl_secs: config.panel.session_ttl_secs,
+                allowed_networks: config.panel.allowed_networks.clone(),
+            },
+            "acme": AcmeSettings {
+                contact_email: listeners.acme_contact_email.clone(),
+                staging: listeners.acme_staging,
+                auto_renew: config.acme.auto_renew,
+                renew_before_days: config.acme.renew_before_days,
+            },
+            "cache": {
+                "global_cache_max_bytes": config.global_cache_max_bytes,
+                "domains": config.domains.iter().map(|domain| DomainGzip {
+                    domain: domain.domain.clone(),
+                    gzip_min_bytes: domain.optimization.gzip_min_bytes,
+                }).collect::<Vec<_>>(),
+            },
+            "observability": ObservabilitySettings {
+                metrics_enabled: config.metrics.enabled,
+                metrics_bind: config.metrics.bind.clone(),
+                metrics_tls: config.metrics.tls.clone(),
+                metrics_bearer_token: None,
+                metrics_token_set: config.metrics.bearer_token.is_some(),
+                logging: config.logging,
+            },
+            "restart_required": restart_fields(&self.boot, &config),
+        })
+    }
+
+    /// The checks startup runs that read local files, short of binding ports.
+    pub(super) fn check_node(&self, config: &DitchConfig) -> Result<(), Refusal> {
+        let base = self.context.layout.base_dir();
+        check_panel_config(config, base, self.context.mode).map_err(Refusal::unprocessable)?;
+        check_cluster_config(config, base, self.context.mode).map_err(Refusal::unprocessable)?;
+        check_metrics_config(config, base).map_err(Refusal::unprocessable)
+    }
+
+    async fn edit_node(
+        &self,
+        change: impl FnOnce(&mut DitchConfig) -> Result<(), Refusal>,
+    ) -> Result<serde_json::Value, Refusal> {
+        self.edit_config(|config| {
+            change(config)?;
+            self.check_node(config)
+        })
+        .await?;
+        Ok(self.node_settings())
+    }
+
+    pub(super) async fn update_listeners(
+        &self,
+        listeners: ListenerConfig,
+    ) -> Result<serde_json::Value, Refusal> {
+        self.edit_node(move |config| {
+            let kept = &config.listeners;
+            config.listeners = ListenerConfig {
+                panel_bind: kept.panel_bind.clone(),
+                acme_contact_email: kept.acme_contact_email.clone(),
+                acme_staging: kept.acme_staging,
+                ..listeners
+            };
+            Ok(())
+        })
+        .await
+    }
+
+    /// What the Prometheus guide needs: every metric family and how this node serves them.
+    pub(super) fn metrics_guide(&self) -> serde_json::Value {
+        let config = self.context.engine.load();
+        let metrics = &config.metrics;
+        json!({
+            "families": crate::metrics::catalog::CATALOG,
+            "node_id": config.node_id,
+            "enabled": metrics.enabled,
+            "bind": metrics.bind,
+            "tls": metrics.tls.is_some(),
+            "token_set": metrics.bearer_token.is_some(),
+            "workers": config.cluster.worker_nodes,
+        })
+    }
+
+    /// `client_prefix` reaches every worker; `prefer` stays on this node.
+    pub(super) async fn update_ipv6(&self, ipv6: Ipv6Config) -> Result<serde_json::Value, Refusal> {
+        ipv6.validate().map_err(Refusal::unprocessable)?;
+        self.edit_node(move |config| {
+            config.ipv6 = ipv6;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Refuses an allow list that would shut out the address saving it.
+    pub(super) async fn update_panel_settings(
+        &self,
+        panel: PanelSettings,
+        editor: IpAddr,
+    ) -> Result<serde_json::Value, Refusal> {
+        if panel.session_ttl_secs < 60 {
+            return Err(Refusal::unprocessable(
+                "a session lasts at least 60 seconds",
+            ));
+        }
+        let allowed: Vec<String> = panel
+            .allowed_networks
+            .iter()
+            .map(|entry| entry.trim().to_owned())
+            .filter(|entry| !entry.is_empty())
+            .collect();
+        check_allowed_networks(&allowed).map_err(Refusal::unprocessable)?;
+        if !network_allows(&allowed, editor) {
+            return Err(Refusal::unprocessable(format!(
+                "the list leaves out {}, the address this change comes from; add it first",
+                editor.to_canonical()
+            )));
+        }
+        self.edit_node(move |config| {
+            config.listeners.panel_bind = panel.panel_bind.trim().to_owned();
+            config.panel.host = trimmed(panel.host);
+            config.panel.tls = panel.tls;
+            config.panel.session_ttl_secs = panel.session_ttl_secs;
+            config.panel.allowed_networks = allowed;
+            Ok(())
+        })
+        .await
+    }
+
+    pub(super) async fn update_acme(
+        &self,
+        acme: AcmeSettings,
+    ) -> Result<serde_json::Value, Refusal> {
+        let email = trimmed(acme.contact_email);
+        if let Some(email) = &email
+            && (!email.contains('@') || email.contains(char::is_whitespace))
+        {
+            return Err(Refusal::unprocessable(format!(
+                "`{email}` is not an email address"
+            )));
+        }
+        self.edit_node(move |config| {
+            config.listeners.acme_contact_email = email;
+            config.listeners.acme_staging = acme.staging;
+            config.acme.auto_renew = acme.auto_renew;
+            config.acme.renew_before_days = acme.renew_before_days;
+            Ok(())
+        })
+        .await
+    }
+
+    pub(super) async fn update_cache(
+        &self,
+        cache: CacheSettings,
+    ) -> Result<serde_json::Value, Refusal> {
+        self.edit_node(move |config| {
+            config.global_cache_max_bytes = cache.global_cache_max_bytes;
+            if let Some(threshold) = cache.gzip_min_bytes {
+                for domain in &mut config.domains {
+                    domain.optimization.gzip_min_bytes = threshold;
+                }
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    pub(super) async fn update_observability(
+        &self,
+        settings: ObservabilitySettings,
+    ) -> Result<serde_json::Value, Refusal> {
+        self.edit_node(move |config| {
+            config.metrics.enabled = settings.metrics_enabled;
+            config.metrics.bind = settings.metrics_bind.trim().to_owned();
+            config.metrics.tls = settings.metrics_tls;
+            match settings.metrics_bearer_token {
+                Some(token) if token.trim().is_empty() => config.metrics.bearer_token = None,
+                Some(token) => config.metrics.bearer_token = Some(token.trim().to_owned()),
+                None => {}
+            }
+            config.logging = settings.logging;
+            Ok(())
+        })
+        .await
+    }
+
+    pub(super) async fn update_cluster(
+        &self,
+        cluster: ClusterSettings,
+    ) -> Result<serde_json::Value, Refusal> {
+        let mut workers: Vec<String> = Vec::new();
+        for url in cluster.worker_nodes {
+            let url = url.trim().trim_end_matches('/').to_owned();
+            if url.is_empty() || workers.contains(&url) {
+                continue;
+            }
+            crate::cluster::check_node_url(&url).map_err(Refusal::unprocessable)?;
+            workers.push(url);
+        }
+        let applied = self
+            .edit_node(move |config| {
+                config.cluster.worker_nodes = workers;
+                config.cluster.api_bind = cluster.api_bind.trim().to_owned();
+                config.cluster.sync_interval_secs = cluster.sync_interval_secs.max(1);
+                config.cluster.tls = cluster.tls;
+                config.cluster.peer_scopes = cluster
+                    .peer_scopes
+                    .into_iter()
+                    .filter(|(url, _)| config.cluster.worker_nodes.contains(url))
+                    .collect();
+                config.cluster.accept = cluster.accept;
+                config.cluster.local_paths = cluster
+                    .local_paths
+                    .into_iter()
+                    .map(|path| path.trim().to_owned())
+                    .filter(|path| !path.is_empty())
+                    .collect();
+                Ok(())
+            })
+            .await?;
+        self.context.manager.request_sync();
+        Ok(applied)
+    }
+
+    /// Without a key there are no workers to tell, so one is simply generated.
+    pub(super) async fn rotate_api_key(&self) -> Result<serde_json::Value, Refusal> {
+        let new_key = random_hex(32).ok_or_else(|| Refusal::internal("no randomness available"))?;
+        let _serialized = self.config_edits.lock().await;
+        if self.context.engine.load().cluster.api_key.is_none() {
+            let mut next = (*self.context.engine.snapshot()).clone();
+            next.cluster.api_key = Some(new_key);
+            self.context
+                .engine
+                .save(next)
+                .await
+                .map_err(Refusal::internal)?;
+            self.activity.record(
+                ActivityKind::ApiKey,
+                "Generated a cluster API key",
+                Vec::new(),
+            );
+            return Ok(json!({ "switched": true, "nodes": [] }));
+        }
+
+        let (replies, switched) = self.context.manager.rotate_api_key(&new_key).await;
+        drop(_serialized);
+        let nodes: Vec<serde_json::Value> = replies
+            .into_iter()
+            .map(|reply| json!({ "node": reply.url, "error": reply.result.err() }))
+            .collect();
+        self.activity.record(
+            ActivityKind::ApiKey,
+            if switched {
+                "Rotated the cluster API key"
+            } else {
+                "A cluster API key rotation was rolled back"
+            },
+            Vec::new(),
+        );
+        Ok(json!({ "switched": switched, "nodes": nodes }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_settings_read_at_start_ask_for_a_restart() {
+        let boot = DitchConfig::default();
+        let mut now = boot.clone();
+        now.global_cache_max_bytes = 1;
+        now.listeners.max_connections_per_ip = 3;
+        assert!(restart_fields(&boot, &now).is_empty());
+
+        now.listeners.https_bind = "0.0.0.0:8443".to_string();
+        now.logging.format = crate::config::LogFormat::Json;
+        assert_eq!(
+            restart_fields(&boot, &now),
+            ["listeners.https_bind", "logging"]
+        );
+    }
+}

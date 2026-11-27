@@ -226,18 +226,27 @@ fn a_panel_process_serves_the_panel_and_stays_up() {
 }
 
 #[test]
-fn a_public_panel_without_tls_does_not_start() {
+fn a_public_panel_without_tls_starts_with_a_self_signed_certificate() {
     let base_dir = TempDir::new().expect("tempdir");
     fs::write(
         base_dir.path().join("config.json"),
-        r#"{ "listeners": { "panel_bind": "0.0.0.0:0" } }"#,
+        r#"{ "listeners": { "panel_bind": "0.0.0.0:0" }, "metrics": { "enabled": false } }"#,
     )
     .expect("write");
 
     let mut panel = Node::spawn("--panel-only", base_dir.path());
 
-    let status = panel.child.wait().expect("exit");
-    assert!(!status.success());
+    panel.wait_for_log("serving a self-signed certificate");
+    panel.wait_for_log("Panel certificate SHA-256 fingerprint");
+    panel.wait_for_log("Management panel listening");
+    assert!(
+        base_dir
+            .path()
+            .join("state/panel-tls/self-signed.key")
+            .is_file()
+    );
+    panel.signal("TERM");
+    panel.wait_for_clean_exit();
 }
 
 #[test]

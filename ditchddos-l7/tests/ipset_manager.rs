@@ -228,6 +228,43 @@ async fn reload_applies_additions_changes_and_removals_without_a_restart() {
     assert!(snapshot.lookup(ip("2001:db8::1")).is_uptime_monitor());
 }
 
+fn backdate(dir: &Path) {
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    for entry in fs::read_dir(dir).expect("read dir") {
+        let path = entry.expect("entry").path();
+        if path.is_dir() {
+            backdate(&path);
+        } else {
+            fs::File::options()
+                .append(true)
+                .open(&path)
+                .and_then(|file| file.set_modified(old))
+                .expect("backdate");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_reload_with_no_changed_file_keeps_the_snapshot() {
+    let fixture = Fixture::new();
+    fixture.geoip("PL.cidr", "192.0.2.0/24\n");
+    backdate(fixture.layout.base_dir());
+    let manager = fixture.manager().await;
+    let held = manager.snapshot();
+
+    let report = manager.reload().await.expect("reload");
+    assert_eq!(report.generation, 1);
+    assert!(Arc::ptr_eq(&held, &manager.snapshot()));
+
+    fixture.geoip("PL.cidr", "198.51.100.0/24\n");
+    backdate(fixture.layout.base_dir());
+    assert_eq!(manager.reload().await.expect("reload").generation, 2);
+    assert_eq!(
+        manager.load().lookup(ip("198.51.100.1")).country(),
+        Some("PL")
+    );
+}
+
 #[tokio::test]
 async fn clones_share_reloaded_state() {
     let fixture = Fixture::new();

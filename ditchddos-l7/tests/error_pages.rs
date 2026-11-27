@@ -93,10 +93,15 @@ impl Backend {
     }
 }
 
+/// Bound without `SO_REUSEADDR` and never listening, so connections are refused and no parallel
+/// test can take the port. The socket is leaked to hold the port for the rest of the run.
 async fn dead_backend_url() -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let addr = listener.local_addr().expect("addr");
-    drop(listener);
+    let socket = TcpSocket::new_v4().expect("socket");
+    socket
+        .bind("127.0.0.1:0".parse().expect("addr"))
+        .expect("bind");
+    let addr = socket.local_addr().expect("addr");
+    std::mem::forget(socket);
     format!("http://{addr}")
 }
 
@@ -365,7 +370,7 @@ impl Trigger {
 
         let rate_limit = &mut domain.waf.rate_limit;
         rate_limit.window_secs = 60;
-        rate_limit.soft_limit_action = WafAction::Drop;
+        rate_limit.soft_limit_action = WafAction::Drop.into();
         rate_limit.soft_limit_requests = 1;
         rate_limit.hard_limit_requests = 2;
 
@@ -777,7 +782,7 @@ async fn challenges_and_unrelated_static_errors_stay_plain() {
             format!("http://{}", backend.addr),
             ErrorPageConfig::EmptyBody,
         )],
-        reject_all(WafVerdict::Challenge),
+        reject_all(WafVerdict::Challenge(None)),
     )
     .await;
 

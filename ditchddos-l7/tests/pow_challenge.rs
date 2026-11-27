@@ -478,6 +478,23 @@ async fn a_wrong_nonce_goes_back_to_the_challenge_without_a_clearance() {
 }
 
 #[tokio::test]
+async fn a_solved_salt_buys_one_clearance() {
+    let backend = Backend::spawn().await;
+    let edge = Edge::protecting(&backend).await;
+    let client = Client::browser(&edge);
+    let puzzle = client.get(&edge, "/account", None).await.puzzle();
+
+    let first = client.post(&edge, puzzle.solved_form()).await;
+    let replayed = client.post(&edge, puzzle.solved_form()).await;
+
+    assert_eq!(first.status, StatusCode::SEE_OTHER);
+    assert!(!first.cookie_pair().is_empty());
+    assert_eq!(replayed.status, StatusCode::SEE_OTHER);
+    assert_eq!(replayed.header(LOCATION), "/account");
+    replayed.assert_no_clearance();
+}
+
+#[tokio::test]
 async fn a_solution_is_worthless_to_any_other_client() {
     let backend = Backend::spawn().await;
     let edge = Edge::start(
@@ -701,7 +718,8 @@ async fn the_verify_endpoint_counts_towards_the_rate_limit() {
     let sink = Arc::new(RecordingSink::default());
     let mut protected = domain(HOST_NAME, &backend);
     protected.waf.rate_limit.soft_limit_requests = 0;
-    protected.waf.rate_limit.hard_limit_requests = 2;
+    // The challenge page is a challenged request, which counts as well.
+    protected.waf.rate_limit.hard_limit_requests = 3;
     protected.waf.rate_limit.window_secs = 60;
     let edge = Edge::start(
         vec![protected],
@@ -737,7 +755,7 @@ async fn a_client_held_at_the_soft_rate_limit_can_solve_its_way_through() {
     let mut protected = domain(HOST_NAME, &backend);
     protected.waf.geoip_default_action = WafAction::Pass.into();
     protected.waf.rate_limit.soft_limit_requests = 1;
-    protected.waf.rate_limit.soft_limit_action = WafAction::Challenge;
+    protected.waf.rate_limit.soft_limit_action = WafAction::Challenge.into();
     protected.waf.rate_limit.hard_limit_requests = 50;
     protected.waf.rate_limit.window_secs = 60;
     let edge = Edge::start(vec![protected], Options::default()).await;
@@ -995,7 +1013,7 @@ async fn a_browser_that_moves_to_http3_while_solving_recovers_on_the_next_page()
 
 fn served_worker(page: &str) -> &str {
     let (_, rest) = page
-        .split_once(r#"<script id="pow-worker" type="text/plain">"#)
+        .split_once(r#"<script id="pow-solver">"#)
         .expect("worker block");
     rest.split_once("</script>").expect("end of worker").0
 }
@@ -1004,7 +1022,8 @@ fn served_worker(page: &str) -> &str {
 fn run_worker(worker: &str, salt: &str, zeros: usize) -> Option<String> {
     const HARNESS: &str = r"
         const vm = require('node:vm');
-        const scope = { onmessage: null, postMessage: (nonce) => console.log(nonce) };
+        class WorkerGlobalScope {}
+        const scope = { WorkerGlobalScope, self: new WorkerGlobalScope(), onmessage: null, postMessage: (nonce) => console.log(nonce) };
         vm.createContext(scope);
         vm.runInContext(process.env.WORKER, scope);
         scope.onmessage({ data: { salt: process.env.SALT, zeros: Number(process.env.ZEROS) } });

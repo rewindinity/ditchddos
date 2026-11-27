@@ -1,17 +1,20 @@
 use super::ClusterError;
 use super::client::{ClusterClient, NodeAddress};
 use super::files::{FileKind, SyncedFiles};
+use super::scopes;
 use super::wire::{
-    FileDigest, FlushReply, NodeState, UnbanReply, config_fingerprint, shared_config,
+    ApiKeyChange, FileDigest, FlushReply, NodeState, UnbanReply, XdpDrops, XdpNodeStatus,
+    config_fingerprint, shared_config,
 };
-use crate::config::{ConfigEngine, DitchConfig};
+use crate::config::{ConfigEngine, DitchConfig, SyncScope, XdpLimitsOverride};
 use crate::layout::DirectoryLayout;
+use crate::tls::RenewalStatus;
 use crate::waf::BanPreset;
 use crate::xdp::BanList;
 use bytes::Bytes;
 use futures_util::future::join_all;
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
@@ -34,6 +37,15 @@ pub struct NodeStatus {
     pub last_success_unix_secs: Option<u64>,
     pub error: Option<String>,
     pub warnings: Vec<String>,
+    /// For an edge that takes scopes: each offered scope and where it stands there.
+    pub scopes: Vec<ScopeStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ScopeStatus {
+    pub scope: SyncScope,
+    /// `in_sync`, `differs`, `held` (waits for that node's operator) or `excluded` (refused there).
+    pub state: &'static str,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -45,9 +57,17 @@ pub struct NodeReply<T> {
 /// What one round pushes, so that all nodes get the same snapshot.
 struct RoundTarget {
     manifest: Vec<FileDigest>,
+    /// Feed files each node writes for itself: never sent, and never removed from a worker that
+    /// has not yet learned that it fetches them.
+    own_feeds: HashSet<(FileKind, String)>,
     config_json: Bytes,
     fingerprint: String,
     domains: usize,
+    /// What a scoped push sends: the shared config, with the alert channels it otherwise leaves out.
+    scoped_config: Arc<DitchConfig>,
+    scoped_json: Bytes,
+    peer_scopes: BTreeMap<String, BTreeSet<SyncScope>>,
+    node_id: String,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -83,7 +103,11 @@ impl FilePlan {
         let surplus = node
             .iter()
             .filter(|file| !wanted.contains(&(file.kind, file.name.as_str())));
+        // A worker may hold certificates of its own, which the panel never sends and must not remove.
         let (remove, kept): (Vec<_>, Vec<_>) = surplus
+            .filter(|file| {
+                file.kind != FileKind::Certificate && file.kind != FileKind::AcmeCertificate
+            })
             .cloned()
             .partition(|file| kinds_on_panel.contains(&file.kind));
 
@@ -108,7 +132,18 @@ struct Inner {
     files: SyncedFiles,
     statuses: Mutex<HashMap<String, NodeStatus>>,
     wake: Notify,
+    /// Rebuilt when the cluster section changes, and now and then for certificate files replaced
+    /// under the same path.
+    client: Mutex<
+        Option<(
+            crate::config::ClusterConfig,
+            std::time::Instant,
+            Arc<ClusterClient>,
+        )>,
+    >,
 }
+
+const CLIENT_REFRESH: Duration = Duration::from_secs(600);
 
 /// The panel's side of the cluster. Runs wherever the panel does, and treats what is on this node
 /// as the truth: each round compares every worker against it and sends only the difference, so a
@@ -133,8 +168,39 @@ impl ClusterManager {
                 layout,
                 statuses: Mutex::default(),
                 wake: Notify::new(),
+                client: Mutex::default(),
             }),
         }
+    }
+
+    async fn client(&self, config: &Arc<DitchConfig>) -> Result<Arc<ClusterClient>, ClusterError> {
+        let cached = || {
+            self.inner
+                .client
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        if let Some((cluster, built, client)) = cached().as_ref()
+            && *cluster == config.cluster
+            && built.elapsed() < CLIENT_REFRESH
+        {
+            return Ok(Arc::clone(client));
+        }
+        let (owned, base_dir) = (
+            Arc::clone(config),
+            self.inner.layout.base_dir().to_path_buf(),
+        );
+        let client = tokio::task::spawn_blocking(move || {
+            ClusterClient::from_config(&owned, &base_dir).map(Arc::new)
+        })
+        .await
+        .map_err(|err| ClusterError::Protocol(err.to_string()))??;
+        *cached() = Some((
+            config.cluster.clone(),
+            std::time::Instant::now(),
+            Arc::clone(&client),
+        ));
+        Ok(client)
     }
 
     /// For changes the configuration pointer does not show, such as an uploaded `.cidr` file.
@@ -153,7 +219,7 @@ impl ClusterManager {
     #[must_use]
     pub fn spawn(&self) -> ClusterService {
         let (stop, stopped) = oneshot::channel();
-        let task = tokio::spawn(self.clone().run(stopped));
+        let task = crate::supervise::spawn_critical("cluster sync", self.clone().run(stopped));
         ClusterService { stop, task }
     }
 
@@ -193,7 +259,7 @@ impl ClusterManager {
         }
 
         let attempted = async {
-            let client = ClusterClient::from_config(&config, self.inner.layout.base_dir())?;
+            let client = self.client(&config).await?;
             Ok::<_, ClusterError>((client, self.round_target(&config).await?))
         }
         .await;
@@ -232,19 +298,51 @@ impl ClusterManager {
             .await
             .map_err(|err| ClusterError::Protocol(err.to_string()))??;
 
+        let synced: HashSet<String> = config
+            .domains
+            .iter()
+            .filter_map(|domain| domain.tls.synced_files())
+            .flatten()
+            .collect();
+        let own_feeds = crate::feeds::sync_exclusions(config);
+        let manifest = manifest
+            .into_iter()
+            .filter(|file| file.kind != FileKind::Certificate || synced.contains(&file.name))
+            .filter(|file| !own_feeds.contains(&(file.kind, file.name.clone())))
+            .collect();
+
+        let mut scoped = shared_config(config);
+        scoped.notifications.clone_from(&config.notifications);
+        scoped.reports.clone_from(&config.reports);
+        scoped.event_export.clone_from(&config.event_export);
         Ok(RoundTarget {
             manifest,
+            own_feeds,
             config_json: serde_json::to_vec(&shared_config(config))
                 .map_err(ClusterError::Serialize)?
                 .into(),
             fingerprint: config_fingerprint(config).map_err(ClusterError::Serialize)?,
             domains: config.domains.len(),
+            scoped_json: serde_json::to_vec(&scoped)
+                .map_err(ClusterError::Serialize)?
+                .into(),
+            scoped_config: Arc::new(scoped),
+            peer_scopes: config
+                .cluster
+                .peer_scopes
+                .iter()
+                .map(|(url, list)| (url.clone(), list.iter().copied().collect()))
+                .collect(),
+            node_id: config.node_id.clone(),
         })
     }
 
     async fn sync_and_record(&self, client: &ClusterClient, url: &str, target: &RoundTarget) {
         let outcome = match NodeAddress::parse(url) {
-            Ok(node) => self.sync_node(client, &node, target).await,
+            Ok(node) => match target.peer_scopes.get(url) {
+                Some(offered) => self.sync_edge(client, &node, target, offered).await,
+                None => self.sync_node(client, &node, target).await,
+            },
             Err(err) => Err(err),
         };
         if let Err(err) = &outcome {
@@ -271,6 +369,7 @@ impl ClusterManager {
                 },
                 error: (!synced.refused.is_empty()).then(|| synced.refused.join("; ")),
                 warnings: synced.warnings.clone(),
+                scopes: synced.scopes.clone(),
             },
             Err(err) => NodeStatus {
                 url: url.to_owned(),
@@ -281,6 +380,9 @@ impl ClusterManager {
                 last_success_unix_secs: previous.and_then(|status| status.last_success_unix_secs),
                 error: Some(err.to_string()),
                 warnings: Vec::new(),
+                scopes: previous
+                    .map(|status| status.scopes.clone())
+                    .unwrap_or_default(),
             },
         };
 
@@ -302,8 +404,22 @@ impl ClusterManager {
         node: &NodeAddress,
         target: &RoundTarget,
     ) -> Result<Synced, ClusterError> {
+        // Private keys never cross a plaintext connection.
+        let manifest: Vec<FileDigest> = target
+            .manifest
+            .iter()
+            .filter(|file| node.is_tls() || file.kind != FileKind::Certificate)
+            .filter(|file| file.kind != FileKind::AcmeCertificate)
+            .cloned()
+            .collect();
         let before = client.state(node).await?;
-        let plan = FilePlan::between(&target.manifest, &before.files);
+        let plan_for = |files: &[FileDigest]| {
+            let mut plan = FilePlan::between(&manifest, files);
+            plan.remove
+                .retain(|file| !target.own_feeds.contains(&(file.kind, file.name.clone())));
+            plan
+        };
+        let plan = plan_for(&before.files);
         let mut refused = Refusals::default();
 
         for file in &plan.upload {
@@ -331,7 +447,9 @@ impl ClusterManager {
                     .to_string(),
                 );
             } else {
-                let pushed = client.put_config(node, target.config_json.clone()).await;
+                let pushed = client
+                    .put_config(node, target.config_json.clone(), None)
+                    .await;
                 refused.note("config", pushed.map(drop))?;
             }
         }
@@ -362,13 +480,148 @@ impl ClusterManager {
         let in_sync = refused.0.is_empty()
             && state.config_sha256 == target.fingerprint
             && !state.reload_pending
-            && FilePlan::between(&target.manifest, &state.files).is_applied();
+            && plan_for(&state.files).is_applied();
         Ok(Synced {
             state,
             in_sync,
             warnings,
             refused: refused.0,
+            scopes: Vec::new(),
         })
+    }
+
+    /// A round against another edge that takes the `offered` scopes it also accepts: only their
+    /// files, and the config whenever one of their fingerprints differs from what it applied.
+    async fn sync_edge(
+        &self,
+        client: &ClusterClient,
+        node: &NodeAddress,
+        target: &RoundTarget,
+        offered: &BTreeSet<SyncScope>,
+    ) -> Result<Synced, ClusterError> {
+        let before = client.state(node).await?;
+        let accepted: BTreeSet<SyncScope> = before.accept.as_ref().map_or_else(
+            || SyncScope::ALL.into_iter().collect(),
+            |list| list.iter().copied().collect(),
+        );
+        let effective: BTreeSet<SyncScope> = offered.intersection(&accepted).copied().collect();
+        let kinds = scopes::file_kinds(&effective);
+        let manifest: Vec<FileDigest> = target
+            .manifest
+            .iter()
+            .filter(|file| kinds.contains(&file.kind))
+            .filter(|file| {
+                node.is_tls()
+                    || !matches!(file.kind, FileKind::Certificate | FileKind::AcmeCertificate)
+            })
+            .cloned()
+            .collect();
+        let plan_for = |files: &[FileDigest]| {
+            let theirs: Vec<FileDigest> = files
+                .iter()
+                .filter(|file| kinds.contains(&file.kind))
+                .cloned()
+                .collect();
+            let mut plan = FilePlan::between(&manifest, &theirs);
+            plan.remove
+                .retain(|file| !target.own_feeds.contains(&(file.kind, file.name.clone())));
+            plan
+        };
+        let plan = plan_for(&before.files);
+        let mut refused = Refusals::default();
+        for file in &plan.upload {
+            let (files, kind, name) = (self.inner.files.clone(), file.kind, file.name.clone());
+            let bytes = tokio::task::spawn_blocking(move || files.read(kind, &name))
+                .await
+                .map_err(|err| ClusterError::Protocol(err.to_string()))??;
+            refused.note(&file.name, client.put_file(node, file, bytes).await)?;
+        }
+        for file in &plan.remove {
+            refused.note(&file.name, client.delete_file(node, file).await)?;
+        }
+        if !plan.is_applied() || before.reload_pending {
+            refused.note("reload", client.reload(node).await)?;
+        }
+
+        let ours = scopes::fingerprints(&target.scoped_config, &effective);
+        let differs = |state: &NodeState| {
+            ours.iter()
+                .any(|(scope, print)| state.applied.get(scope) != Some(print))
+        };
+        let mut pushed = false;
+        if differs(&before) && !effective.is_empty() {
+            let offer = scopes::join_scopes(offered);
+            let reply = client
+                .put_config(
+                    node,
+                    target.scoped_json.clone(),
+                    Some((&offer, &target.node_id)),
+                )
+                .await;
+            refused.note("config", reply.map(drop))?;
+            pushed = true;
+        }
+        let state = if pushed || !plan.is_applied() || before.reload_pending {
+            client.state(node).await?
+        } else {
+            before
+        };
+
+        let held: BTreeSet<SyncScope> = state.held.iter().copied().collect();
+        let scope_states: Vec<ScopeStatus> = offered
+            .iter()
+            .map(|scope| ScopeStatus {
+                scope: *scope,
+                state: if !accepted.contains(scope) {
+                    "excluded"
+                } else if held.contains(scope) {
+                    "held"
+                } else if state.applied.get(scope) == ours.get(scope) {
+                    "in_sync"
+                } else {
+                    "differs"
+                },
+            })
+            .collect();
+        let mut warnings = Vec::new();
+        if state.promoted {
+            warnings.push("the node was promoted: its operator must accept each push".to_string());
+        } else if !held.is_empty() {
+            warnings.push(format!(
+                "changed on the node itself, waiting for its operator: {}",
+                scopes::join_scopes(&held)
+            ));
+        }
+        let in_sync = refused.0.is_empty()
+            && !state.reload_pending
+            && plan_for(&state.files).is_applied()
+            && scope_states
+                .iter()
+                .all(|status| matches!(status.state, "in_sync" | "excluded"));
+        Ok(Synced {
+            state,
+            in_sync,
+            warnings,
+            refused: refused.0,
+            scopes: scope_states,
+        })
+    }
+
+    /// What `url` would receive in each scope this node offers it, secrets redacted.
+    #[must_use]
+    pub fn preview(&self, url: &str) -> Option<BTreeMap<SyncScope, serde_json::Value>> {
+        let config = self.inner.engine.snapshot();
+        let offered = config.cluster.peer_scopes.get(url)?;
+        let mut shared = shared_config(&config);
+        shared.notifications.clone_from(&config.notifications);
+        shared.reports.clone_from(&config.reports);
+        shared.event_export.clone_from(&config.event_export);
+        Some(
+            offered
+                .iter()
+                .map(|scope| (*scope, scopes::redacted_projection(&shared, *scope)))
+                .collect(),
+        )
     }
 
     async fn on_every_node<T, F, Fut>(&self, operation: F) -> Vec<NodeReply<T>>
@@ -377,8 +630,10 @@ impl ClusterManager {
         Fut: Future<Output = Result<T, ClusterError>>,
     {
         let config = self.inner.engine.snapshot();
-        let client =
-            ClusterClient::from_config(&config, self.inner.layout.base_dir()).map(Arc::new);
+        if config.cluster.worker_nodes.is_empty() {
+            return Vec::new();
+        }
+        let client = self.client(&config).await;
 
         let calls = config.cluster.worker_nodes.iter().map(|url| {
             let (client, operation) = (&client, &operation);
@@ -399,6 +654,48 @@ impl ClusterManager {
         join_all(calls).await
     }
 
+    /// One worker of this cluster, named by its URL as `worker_nodes` lists it.
+    async fn on_node<T, F, Fut>(&self, url: &str, operation: F) -> Result<T, String>
+    where
+        F: FnOnce(Arc<ClusterClient>, NodeAddress) -> Fut,
+        Fut: Future<Output = Result<T, ClusterError>>,
+    {
+        let config = self.inner.engine.snapshot();
+        if !config.cluster.worker_nodes.iter().any(|node| node == url) {
+            return Err("no such worker".to_string());
+        }
+        let client = self.client(&config).await.map_err(|err| err.to_string())?;
+        let node = NodeAddress::parse(url).map_err(|err| err.to_string())?;
+        operation(client, node).await.map_err(|err| err.to_string())
+    }
+
+    pub async fn simulation(&self, url: &str) -> Result<crate::simulation::Status, String> {
+        self.on_node(
+            url,
+            |client, node| async move { client.simulation(&node).await },
+        )
+        .await
+    }
+
+    pub async fn start_simulation(
+        &self,
+        url: &str,
+        request: &crate::simulation::RemoteRequest,
+    ) -> Result<(), String> {
+        let body = Bytes::from(serde_json::to_vec(request).map_err(|err| err.to_string())?);
+        self.on_node(url, |client, node| async move {
+            client.start_simulation(&node, body).await
+        })
+        .await
+    }
+
+    pub async fn abort_simulation(&self, url: &str) -> Result<bool, String> {
+        self.on_node(url, |client, node| async move {
+            client.abort_simulation(&node).await
+        })
+        .await
+    }
+
     pub async fn bans(&self, limit: usize) -> Vec<NodeReply<BanList>> {
         self.on_every_node(move |client, node| async move { client.bans(&node, limit).await })
             .await
@@ -411,12 +708,236 @@ impl ClusterManager {
     }
 
     pub async fn purge_cache(&self, domain: &str) -> Vec<NodeReply<()>> {
+        self.purge_cache_matching(domain, &crate::optimization::PurgeRequest::default())
+            .await
+    }
+
+    pub async fn purge_cache_matching(
+        &self,
+        domain: &str,
+        target: &crate::optimization::PurgeRequest,
+    ) -> Vec<NodeReply<()>> {
+        let domain = Arc::new(domain.to_owned());
+        let target = Arc::new(target.clone());
+        self.on_every_node(move |client, node| {
+            let domain = Arc::clone(&domain);
+            let target = Arc::clone(&target);
+            async move { client.purge_cache(&node, &domain, &target).await }
+        })
+        .await
+    }
+
+    pub async fn cache_entries(
+        &self,
+        domain: &str,
+        search: &str,
+    ) -> Vec<NodeReply<crate::optimization::CacheListing>> {
+        let domain = Arc::new(domain.to_owned());
+        let search = Arc::new(search.to_owned());
+        self.on_every_node(move |client, node| {
+            let domain = Arc::clone(&domain);
+            let search = Arc::clone(&search);
+            async move { client.cache_entries(&node, &domain, &search).await }
+        })
+        .await
+    }
+
+    pub async fn certificates(&self) -> Vec<NodeReply<Vec<RenewalStatus>>> {
+        self.on_every_node(|client, node| async move { client.certificates(&node).await })
+            .await
+    }
+
+    pub async fn reports(&self) -> Vec<NodeReply<crate::notify::NodeReport>> {
+        self.on_every_node(|client, node| async move { client.report(&node).await })
+            .await
+    }
+
+    /// Every node orders its own certificate, as each answers its own HTTP-01 challenges.
+    pub async fn renew_certificate(&self, domain: &str) -> Vec<NodeReply<RenewalStatus>> {
         let domain = Arc::new(domain.to_owned());
         self.on_every_node(move |client, node| {
             let domain = Arc::clone(&domain);
-            async move { client.purge_cache(&node, &domain).await }
+            async move { client.renew_certificate(&node, &domain).await }
         })
         .await
+    }
+
+    pub async fn xdp_statuses(&self) -> Vec<NodeReply<XdpNodeStatus>> {
+        self.on_every_node(|client, node| async move { client.xdp_status(&node).await })
+            .await
+    }
+
+    pub async fn upstreams(&self) -> Vec<NodeReply<Vec<crate::proxy::DomainUpstreams>>> {
+        self.on_every_node(|client, node| async move { client.upstreams(&node).await })
+            .await
+    }
+
+    /// Workers first, then this node: if any refuses, those that took the new key get the old one
+    /// back, authenticated with the new one. Returns the outcome per worker and whether this node
+    /// switched.
+    pub async fn rotate_api_key(&self, new_key: &str) -> (Vec<NodeReply<()>>, bool) {
+        let config = self.inner.engine.snapshot();
+        let Some(old_key) = config.cluster.api_key.clone() else {
+            return (Vec::new(), false);
+        };
+        let pushed = {
+            let change = Arc::new(ApiKeyChange {
+                api_key: new_key.to_owned(),
+            });
+            self.on_every_node(move |client, node| {
+                let change = Arc::clone(&change);
+                async move { client.put_api_key(&node, &change).await }
+            })
+            .await
+        };
+        if pushed.iter().all(|reply| reply.result.is_ok()) {
+            let mut next = (*config).clone();
+            next.cluster.api_key = Some(new_key.to_owned());
+            let switched = self.inner.engine.save(next).await.is_ok();
+            return (pushed, switched);
+        }
+
+        let mut with_new_key = (*config).clone();
+        with_new_key.cluster.api_key = Some(new_key.to_owned());
+        let back = ApiKeyChange { api_key: old_key };
+        if let Ok(client) = ClusterClient::from_config(&with_new_key, self.inner.layout.base_dir())
+        {
+            for reply in pushed.iter().filter(|reply| reply.result.is_ok()) {
+                let restored = match NodeAddress::parse(&reply.url) {
+                    Ok(node) => client.put_api_key(&node, &back).await,
+                    Err(err) => Err(err),
+                };
+                if let Err(err) = restored {
+                    warn!(url = reply.url, %err, "A worker kept the new API key after an aborted rotation");
+                }
+            }
+        }
+        (pushed, false)
+    }
+
+    pub async fn xdp_drops(&self) -> Vec<NodeReply<XdpDrops>> {
+        self.on_every_node(|client, node| async move { client.xdp_drops(&node).await })
+            .await
+    }
+
+    /// `None` when `url` is not one of the configured workers.
+    pub async fn set_node_limits(
+        &self,
+        url: &str,
+        limits: Option<&XdpLimitsOverride>,
+    ) -> Option<Result<XdpNodeStatus, String>> {
+        let config = self.inner.engine.snapshot();
+        if !config.cluster.worker_nodes.iter().any(|node| node == url) {
+            return None;
+        }
+        let result = async {
+            let body = serde_json::to_vec(&limits).map_err(|err| err.to_string())?;
+            let client = self.client(&config).await.map_err(|err| err.to_string())?;
+            let node = NodeAddress::parse(url).map_err(|err| err.to_string())?;
+            client
+                .put_node_limits(&node, body.into())
+                .await
+                .map_err(|err| err.to_string())
+        };
+        Some(result.await)
+    }
+
+    pub async fn feeds(&self) -> Vec<NodeReply<crate::feeds::FeedsReport>> {
+        self.on_every_node(|client, node| async move { client.feeds(&node).await })
+            .await
+    }
+
+    pub async fn update_feed(&self, name: &str) -> Vec<NodeReply<Vec<crate::feeds::RunSummary>>> {
+        let name = Arc::new(name.to_owned());
+        self.on_every_node(move |client, node| {
+            let name = Arc::clone(&name);
+            async move { client.update_feed(&node, &name).await }
+        })
+        .await
+    }
+
+    pub async fn countries(&self) -> Vec<NodeReply<crate::feeds::CountriesReport>> {
+        self.on_every_node(|client, node| async move { client.countries(&node).await })
+            .await
+    }
+
+    /// Starts the job on every worker and returns at once.
+    pub async fn update_countries(
+        &self,
+        codes: &[String],
+    ) -> Vec<NodeReply<crate::feeds::CountriesReport>> {
+        let body = Bytes::from(serde_json::to_vec(&codes).unwrap_or_default());
+        self.on_every_node(move |client, node| {
+            let body = body.clone();
+            async move { client.update_countries(&node, body).await }
+        })
+        .await
+    }
+
+    pub async fn apply_held_country(&self, iso: &str) -> Vec<NodeReply<crate::feeds::RunRecord>> {
+        let iso = Arc::new(iso.to_owned());
+        self.on_every_node(move |client, node| {
+            let iso = Arc::clone(&iso);
+            async move { client.apply_held_country(&node, &iso).await }
+        })
+        .await
+    }
+
+    pub async fn asns(&self) -> Vec<NodeReply<crate::feeds::AsnsReport>> {
+        self.on_every_node(|client, node| async move { client.asns(&node).await })
+            .await
+    }
+
+    /// Starts the job on every worker and returns at once.
+    pub async fn update_asns(
+        &self,
+        numbers: &[String],
+    ) -> Vec<NodeReply<crate::feeds::AsnsReport>> {
+        let body = Bytes::from(serde_json::to_vec(&numbers).unwrap_or_default());
+        self.on_every_node(move |client, node| {
+            let body = body.clone();
+            async move { client.update_asns(&node, body).await }
+        })
+        .await
+    }
+
+    pub async fn apply_held_asn(&self, name: &str) -> Vec<NodeReply<crate::feeds::RunRecord>> {
+        let name = Arc::new(name.to_owned());
+        self.on_every_node(move |client, node| {
+            let name = Arc::clone(&name);
+            async move { client.apply_held_asn(&node, &name).await }
+        })
+        .await
+    }
+
+    pub async fn apply_held_feed(&self, name: &str) -> Vec<NodeReply<crate::feeds::RunRecord>> {
+        let name = Arc::new(name.to_owned());
+        self.on_every_node(move |client, node| {
+            let name = Arc::clone(&name);
+            async move { client.apply_held_feed(&node, &name).await }
+        })
+        .await
+    }
+
+    /// `None` when `url` is not one of the configured workers.
+    pub async fn feed_history(
+        &self,
+        url: &str,
+        name: &str,
+    ) -> Option<Result<Vec<crate::feeds::RunRecord>, String>> {
+        let config = self.inner.engine.snapshot();
+        if !config.cluster.worker_nodes.iter().any(|node| node == url) {
+            return None;
+        }
+        let result = async {
+            let client = self.client(&config).await.map_err(|err| err.to_string())?;
+            let node = NodeAddress::parse(url).map_err(|err| err.to_string())?;
+            client
+                .feed_history(&node, name)
+                .await
+                .map_err(|err| err.to_string())
+        };
+        Some(result.await)
     }
 
     pub async fn flush_preset(&self, preset: BanPreset) -> Vec<NodeReply<FlushReply>> {
@@ -432,6 +953,7 @@ struct Synced {
     in_sync: bool,
     warnings: Vec<String>,
     refused: Vec<String>,
+    scopes: Vec<ScopeStatus>,
 }
 
 #[derive(Default)]

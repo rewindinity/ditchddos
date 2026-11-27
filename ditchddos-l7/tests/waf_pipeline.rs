@@ -1,8 +1,8 @@
 use bytes::{Buf, Bytes};
 use ditchddos_l7::config::{
-    ChallengeConfig, ConfigEngine, DitchConfig, DomainConfig, DomainLimits, DomainMode,
-    DomainWafConfig, ErrorPageConfig, MonitorVerifyMode, OptimizationConfig, ProtocolConfig,
-    TlsCertConfig, UptimeMonitorConfig, WafAction,
+    ChallengeConfig, ConfigEngine, CorsConfig, DitchConfig, DomainConfig, DomainLimits, DomainMode,
+    DomainWafConfig, ErrorPageConfig, HeadersConfig, MonitorVerifyMode, OptimizationConfig,
+    ProtocolConfig, TlsCertConfig, UptimeMonitorConfig, WafAction,
 };
 use ditchddos_l7::ipset::IpSetManager;
 use ditchddos_l7::layout::DirectoryLayout;
@@ -85,22 +85,22 @@ fn domain_config(name: &str, mode: DomainMode) -> DomainConfig {
         domain: name.to_string(),
         mode,
         protocols: ProtocolConfig::default(),
-        tls: TlsCertConfig::Acme,
+        tls: TlsCertConfig::default(),
         limits: DomainLimits::default(),
         optimization: OptimizationConfig::default(),
         uptime_monitor: UptimeMonitorConfig::default(),
         waf: DomainWafConfig::default(),
         error_pages: ErrorPageConfig::default(),
         challenge: ChallengeConfig::default(),
+        cors: CorsConfig::default(),
+        headers: HeadersConfig::default(),
     }
 }
 
 fn proxied(backend: &Backend) -> DomainConfig {
     domain_config(
         HOST_NAME,
-        DomainMode::Proxy {
-            backend_url: format!("http://{}", backend.addr),
-        },
+        DomainMode::proxy(format!("http://{}", backend.addr)),
     )
 }
 
@@ -293,12 +293,42 @@ async fn full_drop_rejects_and_hands_the_client_ip_to_the_ban_sink() {
 }
 
 #[tokio::test]
+async fn full_drop_refuses_an_administrator_address_without_banning_it() {
+    let backend = Backend::spawn().await;
+    let sink = Arc::new(RecordingSink::default());
+    let waf = WafEngine::new()
+        .with_ban_sink(sink.clone())
+        .with_rule(when_attacker(WafVerdict::from_action(
+            WafAction::FullDrop,
+            3600,
+        )));
+    let (tmp, layout) = prepare_layout();
+    let engine = save_config(&layout, vec![proxied(&backend)]);
+    let mut config = (**engine.load()).clone();
+    config.xdp.trusted_networks = vec![format!("{ATTACKER_IP}/32")];
+    engine.save_local(config).expect("save config");
+    let server = L7Server::builder(engine)
+        .waf_engine(waf)
+        .http_bind("127.0.0.1:0".parse().expect("addr"))
+        .https_bind("127.0.0.1:0".parse().expect("addr"))
+        .bind_and_spawn()
+        .await
+        .expect("bind edge");
+    let edge = Edge { _tmp: tmp, server };
+
+    let reply = send(&edge, ATTACKER_IP, get("/")).await;
+
+    assert_eq!(reply.status, StatusCode::FORBIDDEN);
+    assert!(sink.bans().is_empty(), "{:?}", sink.bans());
+}
+
+#[tokio::test]
 async fn challenge_halts_forwarding_without_banning() {
     let backend = Backend::spawn().await;
     let sink = Arc::new(RecordingSink::default());
     let waf = WafEngine::new()
         .with_ban_sink(sink.clone())
-        .with_rule(when_attacker(WafVerdict::Challenge));
+        .with_rule(when_attacker(WafVerdict::Challenge(None)));
     let edge = start_edge(vec![proxied(&backend)], waf).await;
 
     let reply = send(&edge, ATTACKER_IP, get("/")).await;

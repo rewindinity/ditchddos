@@ -1,7 +1,16 @@
+use super::algebra::{range_cover_len, range_to_networks};
 use ip_network::IpNetwork;
 use std::net::IpAddr;
 
 const MAX_INVALID_TEXT_CHARS: usize = 64;
+
+/// Prefixes one IP set file or feed may expand to. A range line costs up to 254 of them, so the
+/// byte caps alone would let a small file take gigabytes once expanded.
+pub const MAX_SET_PREFIXES: usize = 2_000_000;
+
+/// Prefixes all IP sets of a node may hold in the L7 table together, about 160 MB of networks and
+/// trie nodes: the per-set cap alone does not bound how many sets a dataset token uploads.
+pub const MAX_NODE_PREFIXES: usize = 8_000_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InvalidCidrLine {
@@ -16,45 +25,131 @@ pub struct ParsedCidrList {
     pub networks: Vec<IpNetwork>,
     pub invalid_lines: usize,
     pub first_invalid: Option<InvalidCidrLine>,
+    /// Set when the file expands past [`MAX_SET_PREFIXES`]; parsing stopped there.
+    pub too_many_prefixes: bool,
 }
 
-/// One IP address or CIDR subnet per line. `#` and `;` start a comment anywhere on a line, as in
-/// Spamhaus DROP (`1.10.16.0/20 ; SBL256894`).
+/// One IP address, CIDR subnet or dashed range (`a.b.c.d-e.f.g.h`) per line. `#` and `;` start a
+/// comment anywhere on a line, as in Spamhaus DROP (`1.10.16.0/20 ; SBL256894`).
 #[must_use]
 pub fn parse_cidr_list(content: &str) -> ParsedCidrList {
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     let mut parsed = ParsedCidrList::default();
 
     for (index, line) in content.lines().enumerate() {
-        let entry = line
-            .find(['#', ';'])
-            .map_or(line, |comment_start| &line[..comment_start])
-            .trim();
-        if entry.is_empty() {
-            continue;
+        let classified = classify_cidr_line(line);
+        if parsed.networks.len() + classified.cost() > MAX_SET_PREFIXES {
+            parsed.too_many_prefixes = true;
+            return parsed;
         }
-
-        if let Some(network) = parse_cidr_entry(entry) {
-            parsed.networks.push(network);
-        } else {
-            parsed.invalid_lines += 1;
-            parsed.first_invalid.get_or_insert_with(|| InvalidCidrLine {
-                line: index + 1,
-                text: entry.chars().take(MAX_INVALID_TEXT_CHARS).collect(),
-            });
+        match classified {
+            CidrLine::Blank => {}
+            CidrLine::Network(network) => parsed.networks.push(network),
+            CidrLine::Range(start, end) => parsed
+                .networks
+                .extend(range_to_networks(start, end).unwrap_or_default()),
+            CidrLine::Invalid(entry) => {
+                parsed.invalid_lines += 1;
+                parsed.first_invalid.get_or_insert_with(|| InvalidCidrLine {
+                    line: index + 1,
+                    text: entry.chars().take(MAX_INVALID_TEXT_CHARS).collect(),
+                });
+            }
         }
     }
 
     parsed
 }
 
+/// Whether an uploaded list may replace a file: within [`MAX_SET_PREFIXES`] once expanded, and
+/// with a valid entry unless every line is valid. Builds no networks.
+#[must_use]
+pub fn cidr_list_acceptable(content: &str) -> bool {
+    cidr_list_prefixes(content).is_some()
+}
+
+/// The prefixes an acceptable list expands to, or `None` for one [`cidr_list_acceptable`] refuses.
+#[must_use]
+pub fn cidr_list_prefixes(content: &str) -> Option<usize> {
+    let (mut prefixes, mut valid, mut invalid) = (0usize, false, false);
+    for line in content.strip_prefix('\u{feff}').unwrap_or(content).lines() {
+        match classify_cidr_line(line) {
+            CidrLine::Blank => {}
+            CidrLine::Network(_) => {
+                valid = true;
+                prefixes += 1;
+            }
+            CidrLine::Range(start, end) => {
+                valid = true;
+                prefixes += range_cover_len(start, end).unwrap_or(0);
+            }
+            CidrLine::Invalid(_) => invalid = true,
+        }
+        if prefixes > MAX_SET_PREFIXES {
+            return None;
+        }
+    }
+    (valid || !invalid).then_some(prefixes)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CidrLine<'a> {
+    Blank,
+    Network(IpNetwork),
+    Range(IpAddr, IpAddr),
+    Invalid(&'a str),
+}
+
+impl CidrLine<'_> {
+    /// The prefixes this line expands to.
+    pub(crate) fn cost(&self) -> usize {
+        match self {
+            Self::Network(_) => 1,
+            Self::Range(start, end) => range_cover_len(*start, *end).unwrap_or(0),
+            Self::Blank | Self::Invalid(_) => 0,
+        }
+    }
+}
+
+pub(crate) fn classify_cidr_line(line: &str) -> CidrLine<'_> {
+    let entry = line
+        .find(['#', ';'])
+        .map_or(line, |comment_start| &line[..comment_start])
+        .trim();
+    if entry.is_empty() {
+        return CidrLine::Blank;
+    }
+    if let Some(network) = parse_cidr_entry(entry) {
+        return CidrLine::Network(network);
+    }
+    match parse_range_entry(entry) {
+        Some((start, end)) => CidrLine::Range(start, end),
+        None => CidrLine::Invalid(entry),
+    }
+}
+
+/// Both ends in one family and in order. IPv4-mapped ends become IPv4, as single entries do.
+#[must_use]
+pub fn parse_range_entry(entry: &str) -> Option<(IpAddr, IpAddr)> {
+    let (start, end) = entry.split_once('-')?;
+    let start = start.trim().parse::<IpAddr>().ok()?.to_canonical();
+    let end = end.trim().parse::<IpAddr>().ok()?.to_canonical();
+    let ordered = match (start, end) {
+        (IpAddr::V4(a), IpAddr::V4(b)) => a <= b,
+        (IpAddr::V6(a), IpAddr::V6(b)) => a <= b,
+        _ => false,
+    };
+    ordered.then_some((start, end))
+}
+
 /// Host bits are truncated, matching `ipset`. IPv4-mapped entries become IPv4 because lookups
-/// canonicalize mapped client addresses, so an entry kept as IPv6 could never match.
+/// canonicalize mapped client addresses, so an entry kept as IPv6 could never match. IPv6 may be
+/// bracketed, as in URLs and logs.
 #[must_use]
 pub fn parse_cidr_entry(entry: &str) -> Option<IpNetwork> {
     let (address, prefix) = match entry.split_once('/') {
-        Some((address, prefix)) => (address.parse().ok()?, Some(parse_prefix_len(prefix)?)),
-        None => (entry.parse().ok()?, None),
+        Some((address, prefix)) => (parse_address(address)?, Some(parse_prefix_len(prefix)?)),
+        None => (parse_address(entry)?, None),
     };
 
     let (address, prefix) = match address {
@@ -71,6 +166,16 @@ pub fn parse_cidr_entry(entry: &str) -> Option<IpNetwork> {
     IpNetwork::new_truncate(address, prefix).ok()
 }
 
+fn parse_address(raw: &str) -> Option<IpAddr> {
+    match raw
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+    {
+        Some(inner) => inner.parse::<std::net::Ipv6Addr>().ok().map(IpAddr::V6),
+        None => raw.parse().ok(),
+    }
+}
+
 /// `u8::from_str` alone would also accept a leading `+`.
 fn parse_prefix_len(raw: &str) -> Option<u8> {
     if !raw.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -83,6 +188,25 @@ fn parse_prefix_len(raw: &str) -> Option<u8> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_file_that_expands_past_the_prefix_cap_is_refused_before_it_is_built() {
+        // 254 prefixes a line, so this many lines are over the cap in well under a megabyte.
+        let line = "::1-ffff:ffff:ffff:ffff:ffff:ffff:ffff:fffe\n";
+        let lines = MAX_SET_PREFIXES / 254 + 1;
+        let content = line.repeat(lines);
+        assert!(content.len() < 2 * 1024 * 1024);
+
+        let parsed = parse_cidr_list(&content);
+        assert!(parsed.too_many_prefixes);
+        assert!(parsed.networks.len() <= MAX_SET_PREFIXES);
+        assert!(!cidr_list_acceptable(&content));
+
+        assert!(cidr_list_acceptable(&line.repeat(10)));
+        assert!(cidr_list_acceptable("# only a comment\n"));
+        assert!(cidr_list_acceptable("192.0.2.0/24\nnot an address\n"));
+        assert!(!cidr_list_acceptable("<html>\n"));
+    }
+
     fn network(raw: &str) -> IpNetwork {
         let (address, prefix) = raw.split_once('/').expect("test network has a prefix");
         IpNetwork::new(
@@ -90,6 +214,20 @@ mod tests {
             prefix.parse().expect("test prefix"),
         )
         .expect("test network has no host bits")
+    }
+
+    #[test]
+    fn bracketed_ipv6_is_read_as_in_a_url() {
+        assert_eq!(
+            parse_cidr_entry("[2001:db8::1]"),
+            Some(network("2001:db8::1/128"))
+        );
+        assert_eq!(
+            parse_cidr_entry("[2001:DB8:0:0:1::]/48"),
+            Some(network("2001:db8::/48"))
+        );
+        assert_eq!(parse_cidr_entry("[192.0.2.1]"), None);
+        assert_eq!(parse_cidr_entry("[2001:db8::1"), None);
     }
 
     #[test]
@@ -240,6 +378,43 @@ mod tests {
 
         let first_invalid = parsed.first_invalid.expect("line is invalid");
         assert_eq!(first_invalid.text, "ż".repeat(MAX_INVALID_TEXT_CHARS));
+    }
+
+    #[test]
+    fn dashed_ranges_become_their_minimal_cidr_cover() {
+        let parsed = parse_cidr_list(
+            "198.51.100.0-198.51.100.255\n\
+             203.0.113.4 - 203.0.113.11 # spaced\n\
+             2001:db8::-2001:db8::1\n\
+             ::ffff:192.0.2.0-::ffff:192.0.2.1\n",
+        );
+
+        assert_eq!(
+            parsed.networks,
+            vec![
+                network("198.51.100.0/24"),
+                network("203.0.113.4/30"),
+                network("203.0.113.8/30"),
+                network("2001:db8::/127"),
+                network("192.0.2.0/31"),
+            ]
+        );
+        assert_eq!(parsed.invalid_lines, 0);
+    }
+
+    #[test]
+    fn reversed_mixed_and_partial_ranges_are_invalid() {
+        for entry in [
+            "10.0.0.2-10.0.0.1",
+            "10.0.0.1-::1",
+            "10.0.0.1-",
+            "-10.0.0.1",
+            "10.0.0.0/24-10.0.1.0/24",
+            "10.0.0.1-10.0.0.2-10.0.0.3",
+        ] {
+            assert_eq!(parse_range_entry(entry), None, "accepted `{entry}`");
+            assert_eq!(parse_cidr_list(entry).invalid_lines, 1, "{entry}");
+        }
     }
 
     #[test]

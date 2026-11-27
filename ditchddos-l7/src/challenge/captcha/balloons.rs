@@ -1,6 +1,8 @@
 use super::super::clearance::parse_digits;
+use super::super::web::noscript;
 use super::session::Answer;
 use super::{Entropy, Puzzle, View, script_policy};
+use crate::i18n::Locale;
 use http::header::HeaderValue;
 use std::sync::LazyLock;
 
@@ -71,7 +73,7 @@ impl Balloon {
     }
 }
 
-pub(super) fn puzzle(rng: &mut Entropy) -> Puzzle {
+pub(super) fn puzzle(rng: &mut Entropy, l: &Locale) -> Puzzle {
     let seed = u32::from_be_bytes(rng.bytes());
     let count = MIN_BALLOONS + rng.below(MAX_BALLOONS - MIN_BALLOONS + 1);
 
@@ -82,10 +84,11 @@ pub(super) fn puzzle(rng: &mut Entropy) -> Puzzle {
         },
         ttl_ms: TIME_LIMIT_MS.unsigned_abs() + TOKEN_GRACE_MS,
         view: View {
-            heading: "Pop every balloon in 15 seconds".to_string(),
+            heading: l.tr("Pop every balloon in 15 seconds").to_owned(),
             style: "canvas{width:100%;max-width:480px;background:#0b0e14;border-radius:8px;touch-action:none;cursor:pointer}".to_string(),
             fields: format!(
-                r#"<input type="hidden" name="hits"><canvas id="balloons" width="{WIDTH}" height="{HEIGHT}" data-seed="{seed}" data-count="{count}"></canvas><noscript><p>Please enable JavaScript to continue.</p></noscript>"#
+                r#"<input type="hidden" name="hits"><canvas id="balloons" width="{WIDTH}" height="{HEIGHT}" data-seed="{seed}" data-count="{count}"></canvas>{noscript}"#,
+                noscript = noscript(l),
             ),
             script: Some(&SCRIPT),
             policy: POLICY.clone(),
@@ -294,7 +297,7 @@ mod tests {
     fn a_page_shows_between_four_and_six_balloons() {
         let mut seen = [false; MAX_BALLOONS + 1];
         for _ in 0..100 {
-            match puzzle(&mut entropy()).answer {
+            match puzzle(&mut entropy(), crate::i18n::source()).answer {
                 Answer::Balloons { count, .. } => seen[usize::from(count)] = true,
                 other => panic!("not balloons: {other:?}"),
             }

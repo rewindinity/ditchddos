@@ -1,5 +1,5 @@
 use super::add_lost;
-use super::aggregate::{Aggregator, LogRecord, OverallRow, UnsavedOverall};
+use super::aggregate::{Aggregator, LogBatch, LogsInFlight, OverallRow, Tallies, UnsavedOverall};
 use super::event::TelemetryEvent;
 use super::store::{RetentionCutoffs, TelemetryStore, TelemetryStoreError};
 use crate::config::{ConfigEngine, DitchConfig};
@@ -7,7 +7,7 @@ use crate::ipset::IpSetManager;
 use std::future::Future;
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, SystemTime};
 use tokio::runtime;
@@ -29,8 +29,10 @@ const SECS_PER_HOUR: u64 = 3600;
 
 pub(super) struct Pipeline {
     pub(super) events: mpsc::Receiver<TelemetryEvent>,
+    pub(super) tallies: Arc<Tallies>,
     pub(super) store: Box<dyn TelemetryStore>,
     pub(super) lost: Arc<AtomicU64>,
+    pub(super) failing: Arc<AtomicBool>,
     pub(super) engine: ConfigEngine,
     pub(super) ip_sets: Option<IpSetManager>,
     pub(super) max_buffered_logs: usize,
@@ -38,7 +40,7 @@ pub(super) struct Pipeline {
 
 enum WriteJob {
     Overall(Vec<OverallRow>),
-    Logs(Vec<LogRecord>),
+    Logs(LogBatch),
 }
 
 /// Runs off the proxy's runtime, so that database work never competes with request handling.
@@ -68,23 +70,29 @@ impl Pipeline {
         let (jobs_tx, jobs_rx) = mpsc::channel(WRITE_QUEUE_BATCHES);
         let Self {
             events,
+            tallies,
             store,
             lost,
+            failing,
             engine,
             ip_sets,
             max_buffered_logs,
         } = self;
 
+        let aggregator = Aggregator::new(ip_sets, max_buffered_logs, tallies);
+        let in_flight = aggregator.in_flight();
         // Separate from the writer so that a slow database backs up the bounded job queue and never
         // the event channel, which keeps counting through an outage.
         tokio::join!(
-            aggregate(
-                events,
-                jobs_tx,
-                Aggregator::new(ip_sets, max_buffered_logs),
-                &lost
+            aggregate(events, jobs_tx, aggregator, &lost),
+            write(
+                jobs_rx,
+                store,
+                &lost,
+                &in_flight,
+                StoreHealth::reporting_to(failing),
+                engine
             ),
-            write(jobs_rx, store, &lost, engine),
         );
     }
 }
@@ -133,14 +141,19 @@ async fn aggregate(
             aggregator.take_overall(SystemTime::now()),
         ))
         .await;
-    let logs = aggregator.take_logs();
-    if !logs.is_empty() {
-        let _ = jobs.send(WriteJob::Logs(logs)).await;
+    while aggregator.buffered_logs() > 0 {
+        if jobs
+            .send(WriteJob::Logs(aggregator.take_log_batch()))
+            .await
+            .is_err()
+        {
+            break;
+        }
     }
 }
 
 /// A full queue leaves the data in the aggregator: counters keep growing in place, and logs are
-/// bounded there by `max_buffered_logs`. An idle window still ships, because that is what retries
+/// bounded by `max_buffered_logs` rows and a byte budget, counting the rows already shipped. An idle window still ships, because that is what retries
 /// counters left over from an outage.
 fn ship_overall(jobs: &mpsc::Sender<WriteJob>, aggregator: &mut Aggregator) {
     if let Ok(slot) = jobs.try_reserve() {
@@ -151,11 +164,11 @@ fn ship_overall(jobs: &mpsc::Sender<WriteJob>, aggregator: &mut Aggregator) {
 }
 
 fn ship_logs(jobs: &mpsc::Sender<WriteJob>, aggregator: &mut Aggregator) {
-    if aggregator.buffered_logs() == 0 {
-        return;
-    }
-    if let Ok(slot) = jobs.try_reserve() {
-        slot.send(WriteJob::Logs(aggregator.take_logs()));
+    while aggregator.buffered_logs() > 0 {
+        let Ok(slot) = jobs.try_reserve() else {
+            return;
+        };
+        slot.send(WriteJob::Logs(aggregator.take_log_batch()));
     }
 }
 
@@ -174,22 +187,31 @@ fn retention_cutoffs(config: &DitchConfig, now: SystemTime) -> RetentionCutoffs 
 }
 
 /// Logs a store outage once, not on every flush while it lasts.
-#[derive(Default)]
 struct StoreHealth {
     failing: bool,
+    shared: Arc<AtomicBool>,
 }
 
 impl StoreHealth {
+    fn reporting_to(shared: Arc<AtomicBool>) -> Self {
+        Self {
+            failing: false,
+            shared,
+        }
+    }
+
     fn note<T>(&mut self, outcome: Result<T, TelemetryStoreError>) -> Option<T> {
         match outcome {
             Ok(value) => {
                 if std::mem::take(&mut self.failing) {
+                    self.shared.store(false, Ordering::Relaxed);
                     info!("Telemetry store recovered");
                 }
                 Some(value)
             }
             Err(err) => {
                 if !std::mem::replace(&mut self.failing, true) {
+                    self.shared.store(true, Ordering::Relaxed);
                     warn!(%err, "Telemetry store failed; requests are unaffected");
                 }
                 None
@@ -214,9 +236,10 @@ async fn write(
     mut jobs: mpsc::Receiver<WriteJob>,
     mut store: Box<dyn TelemetryStore>,
     lost: &AtomicU64,
+    in_flight: &LogsInFlight,
+    mut health: StoreHealth,
     engine: ConfigEngine,
 ) {
-    let mut health = StoreHealth::default();
     let mut unsaved = UnsavedOverall::default();
     let mut retention_tick = time::interval(RETENTION_INTERVAL);
     retention_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -236,13 +259,17 @@ async fn write(
                         unsaved.clear();
                     }
                 }
-                Some(WriteJob::Logs(rows)) => {
-                    if health.note(with_timeout(store.save_logs(&rows)).await).is_none() {
-                        add_lost(lost, rows.len() as u64);
+                Some(WriteJob::Logs(batch)) => {
+                    if health.note(with_timeout(store.save_logs(&batch.rows)).await).is_none() {
+                        add_lost(lost, batch.rows.len() as u64);
                     }
+                    in_flight.release(batch.rows.len(), batch.bytes);
                 }
             },
             _ = retention_tick.tick() => {
+                if health.note(with_timeout(store.maintain()).await) == Some(true) {
+                    retention_tick.reset_immediately();
+                }
                 let cutoffs = retention_cutoffs(&engine.load(), SystemTime::now());
                 if cutoffs.overall_before.is_none() && cutoffs.logs_before.is_none() {
                     continue;
@@ -270,6 +297,7 @@ mod tests {
 
     struct Harness {
         events: mpsc::Sender<TelemetryEvent>,
+        tallies: Arc<Tallies>,
         store: FakeStore,
         lost: Arc<AtomicU64>,
         engine: ConfigEngine,
@@ -289,11 +317,14 @@ mod tests {
 
         let (events, receiver) = mpsc::channel(max_logs.max(1));
         let lost = Arc::new(AtomicU64::new(0));
+        let tallies = Arc::new(Tallies::default());
         let task = tokio::spawn(
             Pipeline {
                 events: receiver,
+                tallies: Arc::clone(&tallies),
                 store: Box::new(store.clone()),
                 lost: Arc::clone(&lost),
+                failing: Arc::default(),
                 engine: engine.clone(),
                 ip_sets: None,
                 max_buffered_logs: max_logs,
@@ -303,6 +334,7 @@ mod tests {
 
         Harness {
             events,
+            tallies,
             store,
             lost,
             engine,
@@ -315,32 +347,36 @@ mod tests {
         start_with(store, TelemetryConfig::default(), 256)
     }
 
-    fn request_event(detail: bool) -> TelemetryEvent {
+    fn request_event() -> TelemetryEvent {
         let peer = "198.51.100.1:1000".parse().expect("peer");
         let local = "127.0.0.1:443".parse().expect("local");
         TelemetryEvent::Request(RequestEvent {
             domain: domain_ref("a.example"),
             action: WafAction::Pass,
             status: 200,
-            detail: detail.then(|| {
-                Box::new(RequestDetail {
-                    timestamp: SystemTime::now(),
-                    connection: Arc::new(ConnectionMetadata::plaintext(peer, local)),
-                    method: "GET".to_string(),
-                    url_path: "/".to_string(),
-                    user_agent: None,
-                    matched_rule_id: None,
-                })
+            detail: Box::new(RequestDetail {
+                timestamp: SystemTime::now(),
+                connection: Arc::new(ConnectionMetadata::plaintext(peer, local)),
+                client_ip: peer.ip(),
+                proxy_ip: None,
+                method: "GET".to_string(),
+                url_path: "/".to_string(),
+                user_agent: None,
+                matched_rule_id: None,
             }),
         })
     }
 
     impl Harness {
+        /// Counts a request, and queues its log row when `detail` is set.
         async fn send(&self, detail: bool) {
-            self.events
-                .send(request_event(detail))
-                .await
-                .expect("pipeline alive");
+            self.tallies.domain("a.example").count(WafAction::Pass);
+            if detail {
+                self.events
+                    .send(request_event())
+                    .await
+                    .expect("pipeline alive");
+            }
         }
 
         async fn finish(self) -> FakeStore {
@@ -663,8 +699,10 @@ mod tests {
         let (events, receiver) = mpsc::channel(1);
         let done = spawn_thread(Pipeline {
             events: receiver,
+            tallies: Arc::default(),
             store: Box::new(FakeStore::default()),
             lost: Arc::default(),
+            failing: Arc::default(),
             engine,
             ip_sets: None,
             max_buffered_logs: 1,

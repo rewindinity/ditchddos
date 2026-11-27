@@ -1,4 +1,4 @@
-use clap::{ArgGroup, Parser};
+use clap::{ArgGroup, Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -36,35 +36,294 @@ impl OperatingMode {
 )]
 pub struct CliArgs {
     /// Launches the L7 WAF/Proxy engine, XDP integration, and the Management Panel server (default).
-    #[arg(long = "all")]
+    #[arg(long = "all", global = true, conflicts_with_all = ["waf_only", "panel_only"])]
     pub all: bool,
 
     /// Launches exclusively the L7 WAF/Proxy engine and XDP integration (worker node).
-    #[arg(long = "waf-only")]
+    #[arg(long = "waf-only", global = true, conflicts_with = "panel_only")]
     pub waf_only: bool,
 
     /// Launches exclusively the Management Panel and cluster API (disables XDP requirement).
-    #[arg(long = "panel-only")]
+    #[arg(long = "panel-only", global = true)]
     pub panel_only: bool,
 
     /// Runs exclusively at the L7 layer without loading eBPF or requiring `/sys/fs/bpf`.
-    #[arg(long = "no-xdp")]
+    #[arg(long = "no-xdp", global = true)]
     pub no_xdp: bool,
 
-    /// Base directory for DitchDDoS configuration, ipsets, certs, templates, and xdp objects.
+    /// Base directory for DitchDDoS configuration, ipsets, certs, templates and state.
     #[arg(
         long = "base-dir",
         env = "DITCHDDOS_BASE_DIR",
-        default_value = DEFAULT_BASE_DIR
+        default_value = DEFAULT_BASE_DIR,
+        global = true
     )]
     pub base_dir: PathBuf,
 
     /// Optional explicit path to `config.json` (defaults to `<base-dir>/config.json`).
-    #[arg(long = "config", env = "DITCHDDOS_CONFIG")]
+    #[arg(long = "config", env = "DITCHDDOS_CONFIG", global = true)]
     pub config: Option<PathBuf>,
+
+    /// Where the browser setup listens when the first start finds no configuration and no
+    /// terminal.
+    #[arg(long = "setup-bind", default_value = "0.0.0.0:8998", global = true)]
+    pub setup_bind: std::net::SocketAddr,
+
+    #[command(subcommand)]
+    pub command: Option<Command>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum Command {
+    /// Runs every check a node applies to its configuration, for the role chosen with `--all`,
+    /// `--waf-only` or `--panel-only`, and exits non-zero with the first error. Nothing is written.
+    /// Keys that nothing reads are listed and fail the check too.
+    CheckConfig {
+        /// Only warn about unknown keys, as the node itself does at start-up.
+        #[arg(long)]
+        allow_unknown: bool,
+    },
+    /// Asks the node running from the same base directory about its certificates.
+    Cert {
+        #[command(subcommand)]
+        action: CertCommand,
+    },
+    /// Asks the node running from the same base directory to update its IP set feeds now.
+    Feeds {
+        #[command(subcommand)]
+        action: FeedsCommand,
+    },
+    /// Asks the node running from the same base directory to switch Under Attack mode, or reports
+    /// it. Without a domain, `on`, `off` and `auto` switch every domain at once.
+    UnderAttack {
+        #[arg(value_enum)]
+        action: UnderAttackAction,
+        domain: Option<String>,
+        /// How long `on` or `off` lasts, such as `15m`, `1h` or `6h`; without it, until changed.
+        #[arg(long = "for", value_parser = parse_duration)]
+        for_secs: Option<u64>,
+    },
+    /// Walks through the setup in the console, or with `--non-interactive` takes it from flags,
+    /// then writes `config.json` and exits. An existing configuration is edited, keeping secrets
+    /// that are not replaced.
+    Setup(Box<SetupArgs>),
+    /// Recovers the panel's admin account by editing `config.json` directly.
+    Admin {
+        #[command(subcommand)]
+        action: AdminCommand,
+    },
+    /// Shows or changes how this edge takes pushes from another edge, in `state/cluster-sync.json`.
+    Cluster {
+        #[command(subcommand)]
+        action: ClusterCommand,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum ClusterCommand {
+    /// Which edge pushes here, when it last did, and what waits for a review.
+    Status,
+    /// Takes over from a source that is gone: synced settings become editable here, ACME runs
+    /// here again, and later pushes are held for review in the panel.
+    Promote,
+    /// Gives the node back to its source.
+    Demote,
+}
+
+fn role_mode(raw: &str) -> Result<crate::config::RoleMode, String> {
+    serde_json::from_value(serde_json::Value::String(raw.to_string()))
+        .map_err(|_| "all, waf-only or panel-only".to_string())
+}
+
+fn panel_tls(raw: &str) -> Result<crate::setup::PanelTlsChoice, String> {
+    match raw {
+        "acme" | "letsencrypt" => Ok(crate::setup::PanelTlsChoice::Acme),
+        "self-signed" => Ok(crate::setup::PanelTlsChoice::SelfSigned),
+        "custom" => Ok(crate::setup::PanelTlsChoice::Custom),
+        _ => Err("acme, self-signed or custom".to_string()),
+    }
+}
+
+fn telemetry_mode(raw: &str) -> Result<crate::config::TelemetryMode, String> {
+    serde_json::from_value(serde_json::Value::String(raw.to_string()))
+        .map_err(|_| "off, overall or full".to_string())
+}
+
+/// Secrets come from files, so that they stay out of the process list and shell history.
+#[derive(Debug, Clone, PartialEq, Eq, Default, clap::Args)]
+pub struct SetupArgs {
+    /// Takes every answer from these flags; what they leave out keeps its current value.
+    #[arg(long)]
+    pub non_interactive: bool,
+    #[arg(long, value_parser = role_mode)]
+    pub role: Option<crate::config::RoleMode>,
+    /// The panel's domain name or IP address.
+    #[arg(long)]
+    pub panel_host: Option<String>,
+    #[arg(long)]
+    pub panel_bind: Option<String>,
+    /// An address or CIDR that may connect to the panel; repeat for several. None lets anyone.
+    #[arg(long = "panel-allow", value_name = "CIDR")]
+    pub panel_allow: Vec<String>,
+    /// `acme`, `self-signed` or `custom`.
+    #[arg(long, value_parser = panel_tls)]
+    pub panel_tls: Option<crate::setup::PanelTlsChoice>,
+    #[arg(long)]
+    pub panel_cert: Option<PathBuf>,
+    #[arg(long)]
+    pub panel_key: Option<PathBuf>,
+    #[arg(long)]
+    pub acme_email: Option<String>,
+    #[arg(long)]
+    pub acme_staging: bool,
+    #[arg(long)]
+    pub admin_user: Option<String>,
+    #[arg(long, conflicts_with = "generate_admin_password")]
+    pub admin_password_file: Option<PathBuf>,
+    /// Prints the generated password once.
+    #[arg(long)]
+    pub generate_admin_password: bool,
+    #[arg(long)]
+    pub auto_renew: Option<bool>,
+    #[arg(long)]
+    pub renew_before_days: Option<u32>,
+    /// `off`, `overall` or `full`.
+    #[arg(long, value_parser = telemetry_mode)]
+    pub statistics: Option<crate::config::TelemetryMode>,
+    #[arg(long)]
+    pub postgres_url_file: Option<PathBuf>,
+    #[arg(long)]
+    pub retention_hours: Option<u32>,
+    /// A worker's cluster API URL; repeat for several.
+    #[arg(long)]
+    pub worker: Vec<String>,
+    #[arg(long)]
+    pub cluster_api_key_file: Option<PathBuf>,
+    #[arg(long)]
+    pub cluster_api_bind: Option<String>,
+    #[arg(long)]
+    pub generate_cluster_ca: bool,
+    #[arg(long)]
+    pub discord_webhook_file: Option<PathBuf>,
+    /// A first protected domain, with `--backend` or `--static-root`.
+    #[arg(long)]
+    pub domain: Option<String>,
+    #[arg(long, conflicts_with = "static_root")]
+    pub backend: Option<String>,
+    #[arg(long)]
+    pub static_root: Option<PathBuf>,
+    #[arg(long, requires = "domain_key")]
+    pub domain_cert: Option<PathBuf>,
+    #[arg(long, requires = "domain_cert")]
+    pub domain_key: Option<PathBuf>,
+    /// Answers the domain's uptime monitors directly, with their addresses from these lists:
+    /// `hetrixtools`, `uptimerobot`, `betterstack`, comma-separated or repeated.
+    #[arg(long, value_delimiter = ',', requires = "domain")]
+    pub monitor_feeds: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum UnderAttackAction {
+    On,
+    Off,
+    Auto,
+    Status,
+}
+
+/// Seconds, or a number followed by `s`, `m`, `h` or `d`.
+fn parse_duration(raw: &str) -> Result<u64, String> {
+    let raw = raw.trim();
+    let (digits, unit) = match raw.char_indices().find(|(_, c)| !c.is_ascii_digit()) {
+        Some((at, _)) => raw.split_at(at),
+        None => (raw, "s"),
+    };
+    let multiplier = match unit {
+        "s" => 1,
+        "m" | "min" => 60,
+        "h" => 3600,
+        "d" => 86_400,
+        _ => return Err("a duration such as 90s, 15m, 1h or 2d".to_string()),
+    };
+    digits
+        .parse::<u64>()
+        .ok()
+        .filter(|value| *value > 0)
+        .and_then(|value| value.checked_mul(multiplier))
+        .ok_or_else(|| "a duration such as 90s, 15m, 1h or 2d".to_string())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum AdminCommand {
+    /// Sets a new panel password, asked for twice on a terminal or read as one line from stdin,
+    /// and signs out every session once the node reloads its configuration.
+    ResetPassword {
+        /// Reads the password from the first line of this file.
+        #[arg(long, conflicts_with = "generate")]
+        password_file: Option<PathBuf>,
+        /// Generates a password and prints it once.
+        #[arg(long)]
+        generate: bool,
+    },
+    /// Turns two-factor sign-in off: discards the TOTP secret, the recovery codes and every passkey.
+    DisableTotp,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum FeedsCommand {
+    /// Downloads one feed, or every feed without a name, through its guards, and waits for the
+    /// result.
+    Update { name: Option<String> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum CertCommand {
+    /// Orders a new ACME certificate for the domain now, whatever its schedule or auto-renew
+    /// setting say, and waits for the result.
+    Renew { domain: String },
+}
+
+impl From<crate::config::RoleMode> for OperatingMode {
+    fn from(mode: crate::config::RoleMode) -> Self {
+        use crate::config::RoleMode;
+        match mode {
+            RoleMode::All => Self::All,
+            RoleMode::WafOnly => Self::WafOnly,
+            RoleMode::PanelOnly => Self::PanelOnly,
+        }
+    }
+}
+
+impl From<OperatingMode> for crate::config::RoleMode {
+    fn from(mode: OperatingMode) -> Self {
+        match mode {
+            OperatingMode::All => Self::All,
+            OperatingMode::WafOnly => Self::WafOnly,
+            OperatingMode::PanelOnly => Self::PanelOnly,
+        }
+    }
 }
 
 impl CliArgs {
+    #[must_use]
+    pub const fn names_a_mode(&self) -> bool {
+        self.all || self.waf_only || self.panel_only
+    }
+
+    /// Takes the configured role where the command line names none; a flag always wins.
+    pub fn adopt_role(&mut self, role: Option<crate::config::RoleConfig>) {
+        let Some(role) = role else {
+            return;
+        };
+        if !self.names_a_mode() {
+            match OperatingMode::from(role.mode) {
+                OperatingMode::All => self.all = true,
+                OperatingMode::WafOnly => self.waf_only = true,
+                OperatingMode::PanelOnly => self.panel_only = true,
+            }
+            self.no_xdp |= !role.xdp;
+        }
+    }
+
     #[must_use]
     pub const fn operating_mode(&self) -> OperatingMode {
         if self.waf_only {
@@ -101,6 +360,123 @@ impl CliArgs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn check_config_takes_the_role_and_paths_before_or_after_it() {
+        for argv in [
+            [
+                "ditchddos",
+                "check-config",
+                "--waf-only",
+                "--config",
+                "/tmp/c.json",
+            ],
+            [
+                "ditchddos",
+                "--waf-only",
+                "--config",
+                "/tmp/c.json",
+                "check-config",
+            ],
+        ] {
+            let args = CliArgs::try_parse_from(argv).expect("valid args");
+            assert_eq!(
+                args.command,
+                Some(Command::CheckConfig {
+                    allow_unknown: false
+                })
+            );
+            assert_eq!(args.operating_mode(), OperatingMode::WafOnly);
+            assert_eq!(args.config_path(), PathBuf::from("/tmp/c.json"));
+        }
+        assert!(
+            CliArgs::try_parse_from(["ditchddos", "check-config", "--all", "--panel-only"])
+                .is_err()
+        );
+        assert_eq!(
+            CliArgs::try_parse_from(["ditchddos"])
+                .expect("args")
+                .command,
+            None
+        );
+    }
+
+    #[test]
+    fn admin_recovery_commands_parse() {
+        let args = CliArgs::try_parse_from(["ditchddos", "admin", "reset-password", "--generate"])
+            .expect("reset");
+        assert_eq!(
+            args.command,
+            Some(Command::Admin {
+                action: AdminCommand::ResetPassword {
+                    password_file: None,
+                    generate: true,
+                }
+            })
+        );
+        assert!(
+            CliArgs::try_parse_from([
+                "ditchddos",
+                "admin",
+                "reset-password",
+                "--generate",
+                "--password-file",
+                "p"
+            ])
+            .is_err()
+        );
+        let args = CliArgs::try_parse_from(["ditchddos", "admin", "disable-totp"]).expect("totp");
+        assert_eq!(
+            args.command,
+            Some(Command::Admin {
+                action: AdminCommand::DisableTotp
+            })
+        );
+    }
+
+    #[test]
+    fn feeds_update_takes_an_optional_name() {
+        for (argv, name) in [
+            (vec!["ditchddos", "feeds", "update"], None),
+            (
+                vec!["ditchddos", "feeds", "update", "bitwire"],
+                Some("bitwire"),
+            ),
+        ] {
+            let args = CliArgs::try_parse_from(argv).expect("valid args");
+            assert_eq!(
+                args.command,
+                Some(Command::Feeds {
+                    action: FeedsCommand::Update {
+                        name: name.map(str::to_owned)
+                    }
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn monitor_feeds_need_a_domain_and_split_on_commas() {
+        let args = CliArgs::try_parse_from([
+            "ditchddos",
+            "setup",
+            "--domain",
+            "shop.example.com",
+            "--backend",
+            "http://127.0.0.1:8080",
+            "--monitor-feeds",
+            "hetrixtools,uptimerobot",
+        ])
+        .expect("valid args");
+        let Some(Command::Setup(setup)) = args.command else {
+            panic!("not a setup");
+        };
+        assert_eq!(setup.monitor_feeds, ["hetrixtools", "uptimerobot"]);
+        assert!(
+            CliArgs::try_parse_from(["ditchddos", "setup", "--monitor-feeds", "hetrixtools"])
+                .is_err()
+        );
+    }
 
     #[test]
     fn default_flags_select_all_mode_with_xdp_required() {

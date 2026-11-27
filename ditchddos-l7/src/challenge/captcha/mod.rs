@@ -9,17 +9,20 @@ use super::clearance::{ClearanceKey, ClientBinding, unix_now, unix_now_ms};
 use super::web::{
     Form, PostForm, back_to_page, bad_form, escape_html, html_response, not_found, read_post_form,
 };
-use crate::config::{ChallengeConfig, ChallengeType};
+use crate::config::{ChallengeType, DomainConfig};
+use crate::i18n::{Locale, PerLocale};
 use crate::server::handler::{ReqBody, RespBody};
 use crate::server::metadata::RequestContext;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use http::header::{HeaderMap, HeaderValue};
 use http::{Request, Response};
+use ring::aead::NONCE_LEN;
 use ring::rand::{SecureRandom, SystemRandom};
 use session::{Answer, Session};
 use sha2::{Digest, Sha256};
-use std::sync::LazyLock;
+use std::collections::HashSet;
+use std::sync::{LazyLock, Mutex};
 
 pub use turnstile::TurnstileClient;
 
@@ -48,13 +51,20 @@ struct View {
 struct Entropy {
     bytes: [u8; ENTROPY_BYTES],
     position: usize,
+    /// Kept apart from `bytes`, which may wrap, so that the token's nonce is never drawn twice.
+    nonce: [u8; NONCE_LEN],
 }
 
 impl Entropy {
     fn new() -> Option<Self> {
-        let mut bytes = [0; ENTROPY_BYTES];
-        SystemRandom::new().fill(&mut bytes).ok()?;
-        Some(Self { bytes, position: 0 })
+        let mut read = [0; ENTROPY_BYTES + NONCE_LEN];
+        SystemRandom::new().fill(&mut read).ok()?;
+        let (bytes, nonce) = read.split_at(ENTROPY_BYTES);
+        Some(Self {
+            bytes: bytes.try_into().ok()?,
+            position: 0,
+            nonce: nonce.try_into().ok()?,
+        })
     }
 
     fn byte(&mut self) -> u8 {
@@ -104,6 +114,7 @@ fn script_policy(script: Option<&str>, remote_origin: Option<&str>) -> HeaderVal
 struct PageParts {
     before_style: String,
     before_heading: String,
+    before_notice: String,
     before_token: String,
     before_return_to: String,
     before_fields: String,
@@ -111,8 +122,13 @@ struct PageParts {
     tail: String,
 }
 
-static PAGE: LazyLock<PageParts> = LazyLock::new(|| {
-    let source = PAGE_SOURCE.replace("{{verify_path}}", VERIFY_CAPTCHA_PATH);
+static PAGES: LazyLock<PerLocale<PageParts>> = LazyLock::new(|| PerLocale::new(page_parts));
+
+fn page_parts(l: &Locale) -> PageParts {
+    let source = PAGE_SOURCE
+        .replace("{{lang}}", l.code())
+        .replace("{{title}}", &super::web::html(l, "Security check"))
+        .replace("{{verify_path}}", VERIFY_CAPTCHA_PATH);
     let split = |source: &str, slot: &str| {
         let (head, rest) = source.split_once(slot).expect("page slot");
         (head.to_owned(), rest.to_owned())
@@ -120,6 +136,7 @@ static PAGE: LazyLock<PageParts> = LazyLock::new(|| {
 
     let (before_style, rest) = split(&source, "{{style}}");
     let (before_heading, rest) = split(&rest, "{{heading}}");
+    let (before_notice, rest) = split(&rest, "{{notice}}");
     let (before_token, rest) = split(&rest, "{{token}}");
     let (before_return_to, rest) = split(&rest, "{{return_to}}");
     let (before_fields, rest) = split(&rest, "{{fields}}");
@@ -127,35 +144,39 @@ static PAGE: LazyLock<PageParts> = LazyLock::new(|| {
     PageParts {
         before_style,
         before_heading,
+        before_notice,
         before_token,
         before_return_to,
         before_fields,
         before_script,
         tail,
     }
-});
+}
 
 pub(super) fn challenge_page(
     key: &ClearanceKey,
     headers: &HeaderMap,
     ctx: &RequestContext,
     return_to: &str,
+    kind: ChallengeType,
 ) -> Option<Response<RespBody>> {
     let challenge = &ctx.domain()?.challenge;
     let binding = ClientBinding::capture(headers, ctx)?;
     let mut rng = Entropy::new()?;
+    let locale = super::web::page_locale(ctx, headers);
 
-    let puzzle = match challenge.active_type {
-        ChallengeType::TotalBasic => basic::puzzle(),
-        ChallengeType::Math => math::puzzle(&mut rng),
-        ChallengeType::Color => color::puzzle(&mut rng),
-        ChallengeType::Balloons => balloons::puzzle(&mut rng),
-        ChallengeType::Turnstile => turnstile::puzzle(challenge.usable_turnstile_keys()?.0),
-        ChallengeType::JsPow => return None,
+    let puzzle = match kind {
+        ChallengeType::TotalBasic => basic::puzzle(locale),
+        ChallengeType::Math => math::puzzle(&mut rng, locale),
+        ChallengeType::Color => color::puzzle(&mut rng, locale),
+        ChallengeType::Balloons => balloons::puzzle(&mut rng, locale),
+        ChallengeType::Turnstile => turnstile::puzzle(challenge.usable_turnstile_keys()?.0, locale),
+        ChallengeType::JsPow | ChallengeType::Managed => return None,
     };
 
     let issued_at_ms = unix_now_ms();
     let token = key.seal(
+        rng.nonce,
         &binding,
         &Session {
             answer: puzzle.answer,
@@ -177,12 +198,14 @@ pub(super) fn challenge_page(
     } = puzzle.view;
     let script_tag = script.map_or_else(String::new, |script| format!("<script>{script}</script>"));
 
-    let page = &*PAGE;
+    let page = PAGES.get(locale);
     let html = [
         page.before_style.as_str(),
         &style,
         &page.before_heading,
-        &heading,
+        &escape_html(&heading),
+        &page.before_notice,
+        super::web::notice(ctx, locale),
         &page.before_token,
         &token_field,
         &page.before_return_to,
@@ -199,35 +222,91 @@ pub(super) fn challenge_page(
 }
 
 struct Submission<'a> {
-    challenge: &'a ChallengeConfig,
+    domain: &'a DomainConfig,
     form: &'a Form,
     token: &'a str,
 }
 
-async fn is_solved(
+/// Turnstile's TTL, the longest a token lives.
+const SPENT_WINDOW_MS: u64 = 300_000;
+const MAX_SPENT_PER_GENERATION: usize = 1 << 18;
+
+/// A token takes one answer. Without this, one page (and with `pow_first_tier`, one proof of work)
+/// buys every answer in a puzzle's range.
+struct SpentTokens(Mutex<SpentGenerations>);
+
+#[derive(Default)]
+struct SpentGenerations {
+    current: HashSet<u128>,
+    previous: HashSet<u128>,
+    rotated_at_ms: u64,
+}
+
+static SPENT_TOKENS: LazyLock<SpentTokens> =
+    LazyLock::new(|| SpentTokens(Mutex::new(SpentGenerations::default())));
+
+impl SpentTokens {
+    /// `false` for a token that was already answered. A full generation rotates early instead of
+    /// refusing, since refusing would lock every solver out; reuse then needs its sender to push
+    /// two full generations of fresh tokens through first.
+    fn spend(&self, token: &str, now_ms: u64) -> bool {
+        let digest = Sha256::digest(token.as_bytes());
+        let mut id = [0; 16];
+        id.copy_from_slice(&digest[..16]);
+        let id = u128::from_le_bytes(id);
+
+        let mut spent = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if now_ms >= spent.rotated_at_ms.saturating_add(SPENT_WINDOW_MS) {
+            spent.rotate(now_ms);
+        }
+        if spent.current.contains(&id) || spent.previous.contains(&id) {
+            return false;
+        }
+        if spent.current.len() >= MAX_SPENT_PER_GENERATION {
+            spent.rotate(now_ms);
+        }
+        spent.current.insert(id)
+    }
+}
+
+impl SpentGenerations {
+    fn rotate(&mut self, now_ms: u64) {
+        let current = std::mem::take(&mut self.current);
+        self.previous = if now_ms >= self.rotated_at_ms.saturating_add(2 * SPENT_WINDOW_MS) {
+            HashSet::new()
+        } else {
+            current
+        };
+        self.rotated_at_ms = now_ms;
+    }
+}
+
+async fn solved(
     submission: &Submission<'_>,
     key: &ClearanceKey,
     turnstile: &TurnstileClient,
     headers: &HeaderMap,
     ctx: &RequestContext,
-) -> bool {
+) -> Option<ChallengeType> {
     let Submission {
-        challenge,
+        domain,
         form,
         token,
     } = submission;
+    let challenge = &domain.challenge;
 
-    let opened = ClientBinding::capture(headers, ctx).and_then(|binding| key.open(token, &binding));
-    let Some(session) = opened else {
-        return false;
-    };
+    let session =
+        ClientBinding::capture(headers, ctx).and_then(|binding| key.open(token, &binding))?;
 
     let now_ms = unix_now_ms();
-    if !session.accepts_submission(challenge, now_ms) {
-        return false;
+    if !session.accepts_submission(domain, now_ms) || !SPENT_TOKENS.spend(token, now_ms) {
+        return None;
     }
 
-    match session.answer {
+    let correct = match session.answer {
         Answer::Click => true,
         Answer::Number(expected) => form
             .decoded_field("answer")
@@ -240,18 +319,19 @@ async fn is_solved(
             balloons::is_solved(hits, seed, count, elapsed_ms)
         }),
         Answer::Widget => {
-            let client_ip = ctx.connection().peer_addr.ip().to_canonical();
+            let client_ip = ctx.client_ip();
             match (
                 challenge.usable_turnstile_keys(),
                 form.decoded_field("cf-turnstile-response"),
             ) {
                 (Some((_, secret)), Some(response)) => {
-                    turnstile.verify(secret, &response, client_ip).await
+                    turnstile.verify(secret, &response, client_ip, token).await
                 }
                 _ => false,
             }
         }
-    }
+    };
+    correct.then(|| session.answer.kind())
 }
 
 pub(crate) async fn verify_captcha(
@@ -260,10 +340,15 @@ pub(crate) async fn verify_captcha(
     req: Request<ReqBody>,
     ctx: &RequestContext,
 ) -> Response<RespBody> {
-    let domain = ctx
-        .domain()
-        .filter(|domain| domain.challenge.active_type != ChallengeType::JsPow);
-    let (key, domain) = match (key, domain) {
+    let offers_captcha = |domain: &&DomainConfig| {
+        ChallengeType::ALL
+            .into_iter()
+            .any(|kind| {
+                !matches!(kind, ChallengeType::JsPow | ChallengeType::Managed)
+                    && domain.offers_challenge(kind)
+            })
+    };
+    let (key, domain) = match (key, ctx.domain().filter(offers_captcha)) {
         (Some(key), Some(domain)) => (key, domain),
         _ => return not_found(&req),
     };
@@ -281,22 +366,36 @@ pub(crate) async fn verify_captcha(
     };
 
     let submission = Submission {
-        challenge: &domain.challenge,
+        domain,
         form: &form,
         token,
     };
-    let solved = is_solved(&submission, key, turnstile, &headers, ctx).await;
-
-    let clearance = solved
-        .then(|| key.issue(&headers, ctx, unix_now()))
-        .flatten();
-    back_to_page(&return_to, clearance)
+    let clearance = solved(&submission, key, turnstile, &headers, ctx)
+        .await
+        .and_then(|tier| key.issue(&headers, ctx, tier, unix_now()));
+    back_to_page(&return_to, clearance, &headers)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{DitchConfig, DomainConfig};
+
+    #[test]
+    fn a_token_is_spent_once_and_a_full_generation_rotates_early() {
+        let spent = SpentTokens(Mutex::new(SpentGenerations::default()));
+        assert!(spent.spend("a", 1_000));
+        assert!(!spent.spend("a", 1_000 + SPENT_WINDOW_MS));
+        assert!(spent.spend("a", 1_000 + 3 * SPENT_WINDOW_MS));
+
+        let full = SpentTokens(Mutex::new(SpentGenerations::default()));
+        for n in 0..MAX_SPENT_PER_GENERATION {
+            assert!(full.spend(&n.to_string(), 1));
+        }
+        assert!(full.spend("next", 1));
+        assert!(!full.spend("0", 1));
+        assert!(!full.spend("next", 1));
+    }
+    use crate::config::{ChallengeConfig, DitchConfig};
     use crate::server::metadata::ConnectionMetadata;
     use crate::tls::{Ja4Fingerprint, TlsProtocolVersion};
     use http::StatusCode;
@@ -355,7 +454,8 @@ mod tests {
         let ctx = context(challenge(active_type));
         let key = ClearanceKey::from_config(ctx.config()).expect("strong secret");
 
-        let resp = challenge_page(&key, &HeaderMap::new(), &ctx, return_to).expect("page");
+        let resp =
+            challenge_page(&key, &HeaderMap::new(), &ctx, return_to, active_type).expect("page");
 
         let (parts, body) = resp.into_parts();
         let html = body.collect().await.expect("body").to_bytes();
@@ -445,7 +545,8 @@ mod tests {
             });
             let key = ClearanceKey::from_config(ctx.config()).expect("strong secret");
 
-            assert!(challenge_page(&key, &HeaderMap::new(), &ctx, "/").is_none());
+            let page = challenge_page(&key, &HeaderMap::new(), &ctx, "/", ChallengeType::Turnstile);
+            assert!(page.is_none());
         }
     }
 
@@ -454,7 +555,8 @@ mod tests {
         let ctx = context(challenge(ChallengeType::JsPow));
         let key = ClearanceKey::from_config(ctx.config()).expect("strong secret");
 
-        assert!(challenge_page(&key, &HeaderMap::new(), &ctx, "/").is_none());
+        let page = challenge_page(&key, &HeaderMap::new(), &ctx, "/", ChallengeType::JsPow);
+        assert!(page.is_none());
     }
 
     #[test]
@@ -486,11 +588,11 @@ mod tests {
     fn the_buffer_outlasts_the_largest_page() {
         let mut rng = entropy();
 
-        let _ = color::puzzle(&mut rng);
+        let _ = color::puzzle(&mut rng, crate::i18n::source());
         assert!(rng.position * 3 < ENTROPY_BYTES, "{}", rng.position);
 
         let mut rng = entropy();
-        let _ = math::puzzle(&mut rng);
+        let _ = math::puzzle(&mut rng, crate::i18n::source());
         let _ = basic::locked_token(&"t".repeat(66), &mut rng);
         assert!(rng.position < ENTROPY_BYTES, "{}", rng.position);
     }

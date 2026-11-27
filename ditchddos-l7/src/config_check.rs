@@ -1,0 +1,640 @@
+use crate::cli::OperatingMode;
+use crate::cluster::check_cluster_config;
+use crate::config::{
+    DitchConfig, MAX_RENEW_BEFORE_DAYS, PanelTlsConfig, TlsCertConfig, normalize_domain,
+    validate_limits, validate_quic, validate_synproxy,
+};
+use crate::edge::Edge;
+use crate::layout::DirectoryLayout;
+use crate::metrics::{MetricsError, check_metrics_config, has_usable_token};
+use crate::panel::{check_panel_config, validate_panel_secrets};
+use crate::postgres_tls::PostgresUrl;
+use crate::tls::{CertRegistry, is_valid_dns_domain_or_wildcard};
+use crate::waf::WafEngine;
+use std::net::{IpAddr, SocketAddr};
+
+/// What every node checks before taking a configuration from anywhere: the panel, a cluster push,
+/// a `ditch_configs` row, or `config.json` itself. It reads no files, because a pushed
+/// configuration may name certificates that only other nodes hold.
+pub fn validate_config(config: &DitchConfig) -> Result<(), String> {
+    WafEngine::validate(config).map_err(|err| err.to_string())?;
+    Edge::validate(config).map_err(|err| err.to_string())?;
+    check_renewal_windows(config)?;
+    check_xdp_limits(config)?;
+    crate::config::validate_sync(&config.cluster)?;
+    crate::config::validate_notifications(&config.notifications)?;
+    crate::config::validate_export(&config.event_export)?;
+    crate::config::validate_crs_feed(&config.crs_feed)?;
+    config.ipv6.validate()?;
+    config.reports.validate()?;
+    crate::config::validate_threats(&config.threats)?;
+    config.scan_protection.validate("scan_protection")?;
+    crate::feeds::validate_feeds(&config.feeds)?;
+    crate::feeds::validate_agent_sources(&config.agents, &config.feeds)?;
+    crate::config::validate_under_attack(&config.under_attack, "under_attack")?;
+    crate::config::validate_node_cache(&config.cache)?;
+    crate::i18n::check_page_language(&config.page_language, "page_language")?;
+    if let Some(language) = &config.panel.appearance.language {
+        crate::i18n::check_code(language, "panel.appearance.language")?;
+    }
+    for domain in &config.domains {
+        if let Some(language) = &domain.challenge.page_language {
+            crate::i18n::check_page_language(
+                language,
+                &format!("{}: challenge.page_language", domain.domain),
+            )?;
+        }
+        if matches!(
+            domain.challenge.managed_fallback,
+            crate::config::ChallengeType::JsPow | crate::config::ChallengeType::Managed
+        ) {
+            return Err(format!(
+                "{}: challenge.managed_fallback must be an interactive challenge",
+                domain.domain
+            ));
+        }
+        crate::config::validate_api(&domain.waf.api, &domain.domain)?;
+        crate::config::validate_crs(&domain.waf.crs, &domain.domain)?;
+        crate::config::validate_expressions(&domain.waf.expression_rules, &domain.domain)?;
+        domain.waf.anti_bot.validate(&domain.domain)?;
+        domain
+            .waf
+            .scan_protection
+            .resolve(&config.scan_protection)
+            .validate(&format!("{}: scan_protection", domain.domain))?;
+        crate::config::validate_cache(&domain.optimization, &domain.domain)?;
+        domain.limits.validate(&domain.domain)?;
+        if let crate::config::ErrorPageConfig::CustomHtml { templates } = &domain.error_pages {
+            for (status, path) in templates {
+                if !path
+                    .to_str()
+                    .is_some_and(crate::error_pages::template_name_is_safe)
+                {
+                    return Err(format!(
+                        "{}: error_pages.templates.{status} must name a page under templates/errors, such as `403.html`",
+                        domain.domain
+                    ));
+                }
+            }
+        }
+        if let crate::config::DomainMode::Proxy(proxy) = &domain.mode {
+            crate::proxy::check_passed_headers(&proxy.pass_client_headers)
+                .map_err(|err| format!("{}: mode.pass_client_headers: {err}", domain.domain))?;
+        }
+    }
+    check_panel(config)?;
+
+    let listeners = &config.listeners;
+    for (name, address) in [
+        ("listeners.http_bind", &listeners.http_bind),
+        ("listeners.https_bind", &listeners.https_bind),
+        ("listeners.panel_bind", &listeners.panel_bind),
+        ("cluster.api_bind", &config.cluster.api_bind),
+    ] {
+        address
+            .parse::<SocketAddr>()
+            .map_err(|err| format!("{name} `{address}`: {err}"))?;
+    }
+    if config.metrics.enabled {
+        let address = &config.metrics.bind;
+        address
+            .parse::<SocketAddr>()
+            .map_err(|err| format!("metrics.bind `{address}`: {err}"))?;
+    }
+    if !has_usable_token(config) {
+        return Err(MetricsError::WeakToken.to_string());
+    }
+
+    for (name, url) in [
+        ("database_config_url", config.database_config_url.as_deref()),
+        (
+            "telemetry.postgres_url",
+            config.telemetry.postgres_url.as_deref(),
+        ),
+    ] {
+        if let Some(url) = url.filter(|url| !url.trim().is_empty()) {
+            PostgresUrl::parse(url).map_err(|err| format!("{name}: {err}"))?;
+        }
+    }
+    Ok(())
+}
+
+fn check_xdp_limits(config: &DitchConfig) -> Result<(), String> {
+    if let Some(limits) = &config.xdp.limits {
+        validate_limits(limits, "xdp.limits")?;
+    }
+    if config.xdp.node_limits.is_some()
+        && let Some(limits) = config.xdp.effective_limits()
+    {
+        validate_limits(&limits, "xdp.node_limits")?;
+    }
+    if let Some(tighter) = &config.xdp.under_attack.limits {
+        let base = config.xdp.effective_limits().unwrap_or_default();
+        validate_limits(&tighter.apply(&base), "xdp.under_attack.limits")?;
+    }
+    validate_synproxy(&config.xdp.synproxy)?;
+    validate_quic(&config.xdp.quic)?;
+    if let Some(protocols) = &config.xdp.protocols {
+        crate::config::validate_protocols(protocols)?;
+    }
+    if let Some(firewall) = &config.xdp.firewall {
+        crate::config::validate_firewall(
+            firewall,
+            &crate::xdp::always_open(config, OperatingMode::All),
+        )?;
+    }
+    check_trusted_networks(&config.xdp.trusted_networks)
+}
+
+/// A trusted entry skips every drop list and ban, so one as broad as `0.0.0.0/0` would switch them
+/// off for everyone.
+pub(crate) fn check_trusted_networks(entries: &[String]) -> Result<(), String> {
+    const MAX_TRUSTED_NETWORKS: usize = 1024;
+    if entries.len() > MAX_TRUSTED_NETWORKS {
+        return Err(format!(
+            "`xdp.trusted_networks` holds more than {MAX_TRUSTED_NETWORKS} entries"
+        ));
+    }
+    for entry in entries {
+        let network = crate::ipset::parse_cidr_entry(entry.trim()).ok_or_else(|| {
+            format!("`xdp.trusted_networks` entry `{entry}` is not an address or a CIDR")
+        })?;
+        if crate::bans::is_too_broad(&network) {
+            return Err(format!(
+                "`xdp.trusted_networks` entry `{entry}` is too broad: use at least /{} for IPv4 or /{} for IPv6",
+                crate::bans::MIN_PREFIX_V4,
+                crate::bans::MIN_PREFIX_V6
+            ));
+        }
+    }
+    Ok(())
+}
+
+const MAX_USERNAME_CHARS: usize = 64;
+
+fn check_panel_extras(panel: &crate::config::PanelConfig) -> Result<(), String> {
+    use crate::config::{MAX_API_TOKENS, MAX_BACKUP_KEEP};
+    let backups = &panel.backups;
+    if backups.every_hours > 24 * 365 {
+        return Err("panel.backups.every_hours must be at most a year".to_string());
+    }
+    if !(1..=MAX_BACKUP_KEEP).contains(&backups.keep) {
+        return Err(format!("panel.backups.keep must be 1 to {MAX_BACKUP_KEEP}"));
+    }
+    let tokens = &panel.api_tokens;
+    if tokens.len() > MAX_API_TOKENS {
+        return Err(format!(
+            "panel.api_tokens holds at most {MAX_API_TOKENS} tokens"
+        ));
+    }
+    let mut ids = std::collections::HashSet::new();
+    for token in tokens {
+        let hex = |text: &str, len: usize| {
+            text.len() == len && text.bytes().all(|byte| byte.is_ascii_hexdigit())
+        };
+        if !hex(&token.id, 12) || !hex(&token.digest, 64) {
+            return Err(format!(
+                "panel.api_tokens `{}` needs a 12-digit hex id and a SHA-256 digest",
+                token.name
+            ));
+        }
+        if !ids.insert(token.id.as_str()) {
+            return Err(format!("panel.api_tokens id `{}` appears twice", token.id));
+        }
+        crate::config::ApiTokenConfig::check_limits(&token.domains, &token.networks)
+            .map_err(|reason| format!("panel.api_tokens `{}`: {reason}", token.name))?;
+    }
+    Ok(())
+}
+
+fn check_panel(config: &DitchConfig) -> Result<(), String> {
+    let panel = &config.panel;
+    let username = &panel.admin_username;
+    if username.is_empty()
+        || username.chars().count() > MAX_USERNAME_CHARS
+        || username
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err(format!(
+            "panel.admin_username must be 1 to {MAX_USERNAME_CHARS} characters without spaces"
+        ));
+    }
+    validate_panel_secrets(panel)?;
+    check_panel_extras(panel)?;
+
+    let host = panel
+        .host
+        .as_deref()
+        .map(str::trim)
+        .filter(|host| !host.is_empty());
+    let host_ip = host.and_then(|host| host.parse::<IpAddr>().ok());
+    if let Some(host) = host
+        && host_ip.is_none()
+        && (!is_valid_dns_domain_or_wildcard(host) || host.starts_with("*."))
+    {
+        return Err(format!(
+            "panel.host `{host}` is neither a domain name nor an IP address"
+        ));
+    }
+    if let Some(PanelTlsConfig::Acme { domain }) = &panel.tls {
+        let domain = normalize_domain(domain);
+        if domain.parse::<IpAddr>().is_ok()
+            || domain.starts_with("*.")
+            || !is_valid_dns_domain_or_wildcard(&domain)
+        {
+            return Err(format!(
+                "panel.tls.domain `{domain}` must be a domain name; an IP-addressed panel takes                  `self_signed` or `custom`"
+            ));
+        }
+        if host_ip.is_some() {
+            return Err(
+                "panel.host is an IP address, which takes `self_signed` or `custom` panel TLS"
+                    .to_string(),
+            );
+        }
+        if let Some(host) = host
+            && normalize_domain(host) != domain
+        {
+            return Err(format!(
+                "panel.host `{host}` differs from panel.tls.domain `{domain}`"
+            ));
+        }
+        if config
+            .domains
+            .iter()
+            .any(|protected| normalize_domain(&protected.domain) == domain)
+        {
+            return Err(format!(
+                "panel.tls.domain `{domain}` is also a protected domain; give the panel a name of                  its own"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_renewal_windows(config: &DitchConfig) -> Result<(), String> {
+    let domains = config.domains.iter().filter_map(|domain| match domain.tls {
+        TlsCertConfig::Acme {
+            renew_before_days: Some(days),
+            ..
+        } => Some((
+            format!("domain `{}`: tls.renew_before_days", domain.domain),
+            days,
+        )),
+        _ => None,
+    });
+    std::iter::once((
+        "acme.renew_before_days".to_string(),
+        config.acme.renew_before_days,
+    ))
+    .chain(domains)
+    .find(|(_, days)| !(1..=MAX_RENEW_BEFORE_DAYS).contains(days))
+    .map_or(Ok(()), |(name, days)| {
+        Err(format!(
+            "{name} must be between 1 and {MAX_RENEW_BEFORE_DAYS}, not {days}"
+        ))
+    })
+}
+
+/// [`validate_config`] plus what this node would load or refuse at startup in `mode`: TLS files,
+/// `sslrootcert` files, `state/bans.json`, and plaintext listeners on public addresses.
+pub fn check_config(
+    config: &DitchConfig,
+    layout: &DirectoryLayout,
+    mode: OperatingMode,
+) -> Result<(), String> {
+    validate_config(config)?;
+
+    if mode.runs_waf() {
+        CertRegistry::from_config_and_layout(config, layout).map_err(|err| err.to_string())?;
+    }
+    if mode.runs_panel() {
+        check_panel_config(config, layout.base_dir(), mode).map_err(|err| err.to_string())?;
+    }
+    check_cluster_config(config, layout.base_dir(), mode).map_err(|err| err.to_string())?;
+    check_metrics_config(config, layout.base_dir()).map_err(|err| err.to_string())?;
+    crate::bans::ManualBans::load(layout.bans_file()).map_err(|err| err.to_string())?;
+
+    for (name, url) in [
+        ("database_config_url", config.database_config_url.as_deref()),
+        (
+            "telemetry.postgres_url",
+            config.telemetry.postgres_url.as_deref(),
+        ),
+    ] {
+        if let Some(url) = url.filter(|url| !url.trim().is_empty()) {
+            PostgresUrl::parse(url)
+                .and_then(|url| url.connector().map(|_| ()))
+                .map_err(|err| format!("{name}: {err}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// An attached `ditchddos-l3` older than the SYN proxy and QUIC validation: L7 still runs, without
+/// either, so this is a warning rather than an error.
+#[must_use]
+pub fn missing_xdp_maps(pin_dir: &std::path::Path) -> Option<String> {
+    if !pin_dir.join("xdp_banlist_v4").exists() {
+        return None;
+    }
+    let missing: Vec<&str> = crate::xdp::PROXY_MAPS
+        .iter()
+        .copied()
+        .chain([crate::xdp::GUARD_MAP])
+        .filter(|name| !pin_dir.join(name).exists())
+        .collect();
+    (!missing.is_empty()).then(|| {
+        format!(
+            "the ditchddos-l3 attached at `{}` has no {}: the features they hold (SYN proxy, QUIC validation, per-source packet limit and automatic bans) stay off until it is reinstalled and attached again",
+            pin_dir.display(),
+            missing.join(", ")
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{CertPairConfig, DomainConfig, PathMatchType};
+    use tempfile::TempDir;
+
+    fn layout() -> (TempDir, DirectoryLayout) {
+        let tmp = TempDir::new().expect("tempdir");
+        let layout = DirectoryLayout::new(tmp.path());
+        layout.ensure_directories().expect("dirs");
+        (tmp, layout)
+    }
+
+    fn domain() -> DomainConfig {
+        serde_json::from_value(serde_json::json!({
+            "domain": "example.com",
+            "mode": { "type": "proxy", "backend_url": "http://127.0.0.1:8080" }
+        }))
+        .expect("domain")
+    }
+
+    fn with_domain(change: impl FnOnce(&mut DomainConfig)) -> DitchConfig {
+        let mut domain = domain();
+        change(&mut domain);
+        DitchConfig {
+            domains: vec![domain],
+            ..DitchConfig::default()
+        }
+    }
+
+    #[test]
+    fn a_default_config_passes_every_check() {
+        let (_tmp, layout) = layout();
+        let config = with_domain(|_| {});
+
+        assert_eq!(validate_config(&config), Ok(()));
+        for mode in [
+            OperatingMode::All,
+            OperatingMode::WafOnly,
+            OperatingMode::PanelOnly,
+        ] {
+            assert_eq!(check_config(&config, &layout, mode), Ok(()), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn trusted_networks_must_parse_and_stay_narrow_enough() {
+        let mut config = DitchConfig::default();
+        config.xdp.trusted_networks = vec!["198.51.100.7".into(), "2001:db8::/32".into()];
+        assert_eq!(validate_config(&config), Ok(()));
+        for bad in ["0.0.0.0/0", "2000::/3", "not-an-address"] {
+            config.xdp.trusted_networks = vec![bad.into()];
+            let err = validate_config(&config).expect_err(bad);
+            assert!(err.contains("xdp.trusted_networks"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn panel_settings_are_checked() {
+        fn acme(domain: &str) -> Option<PanelTlsConfig> {
+            Some(PanelTlsConfig::Acme {
+                domain: domain.to_string(),
+            })
+        }
+        type Case = (fn(&mut DitchConfig), &'static str);
+        let cases: [Case; 7] = [
+            (
+                |config| config.panel.admin_username = "two words".into(),
+                "admin_username",
+            ),
+            (
+                |config| config.panel.totp_secret = Some("short".into()),
+                "totp_secret",
+            ),
+            (
+                |config| config.panel.host = Some("not a host!".into()),
+                "panel.host",
+            ),
+            (
+                |config| config.panel.tls = acme("192.0.2.1"),
+                "IP-addressed",
+            ),
+            (
+                |config| {
+                    config.panel.host = Some("192.0.2.1".into());
+                    config.panel.tls = acme("panel.example.com");
+                },
+                "IP address",
+            ),
+            (
+                |config| {
+                    config.panel.host = Some("other.example.com".into());
+                    config.panel.tls = acme("panel.example.com");
+                },
+                "differs",
+            ),
+            (
+                |config| config.panel.tls = acme("example.com"),
+                "protected domain",
+            ),
+        ];
+        for (change, needle) in cases {
+            let mut config = with_domain(|_| {});
+            change(&mut config);
+            let err = validate_config(&config).expect_err(needle);
+            assert!(err.contains(needle), "{needle}: {err}");
+        }
+
+        let mut config = with_domain(|_| {});
+        config.panel.host = Some("Panel.Example.com".into());
+        config.panel.tls = acme("panel.example.com");
+        assert_eq!(validate_config(&config), Ok(()));
+    }
+
+    #[test]
+    fn the_first_error_names_what_is_wrong() {
+        let cases: Vec<(DitchConfig, &str)> = vec![
+            (
+                with_domain(|domain| {
+                    domain.waf.path_filter.custom_rules = vec![crate::config::CustomPathRule {
+                        id: "broken".to_string(),
+                        match_type: PathMatchType::Regex,
+                        pattern: "(".to_string(),
+                        allowed_sources: Vec::new(),
+                        action: crate::config::WafAction::Drop.into(),
+                    }];
+                }),
+                "broken",
+            ),
+            (
+                with_domain(|domain| domain.mode = crate::config::DomainMode::proxy("ftp://x")),
+                "upstream",
+            ),
+            (
+                {
+                    let mut config = with_domain(|_| {});
+                    config.listeners.https_bind = "0.0.0.0".to_string();
+                    config
+                },
+                "listeners.https_bind",
+            ),
+            (
+                DitchConfig {
+                    database_config_url: Some("postgres://u@db/d?sslmode=sometimes".to_string()),
+                    ..DitchConfig::default()
+                },
+                "database_config_url",
+            ),
+            (
+                with_domain(|domain| {
+                    domain.waf.geoip_default_action = crate::config::RuleAction::challenge(
+                        crate::config::ChallengeType::Turnstile,
+                    );
+                }),
+                "Turnstile",
+            ),
+            (
+                {
+                    let mut config = with_domain(|_| {});
+                    config.metrics.bind = "9100".to_string();
+                    config
+                },
+                "metrics.bind",
+            ),
+            (
+                {
+                    let mut config = with_domain(|_| {});
+                    config.acme.renew_before_days = 0;
+                    config
+                },
+                "acme.renew_before_days",
+            ),
+            (
+                with_domain(|domain| {
+                    domain.tls = TlsCertConfig::Acme {
+                        auto_renew: None,
+                        renew_before_days: Some(400),
+                    };
+                }),
+                "tls.renew_before_days must be between 1 and 365, not 400",
+            ),
+            (
+                {
+                    let mut config = with_domain(|_| {});
+                    config.metrics.bearer_token = Some("guess".to_string());
+                    config
+                },
+                "metrics.bearer_token",
+            ),
+            (
+                with_domain(|domain| {
+                    if let crate::config::DomainMode::Proxy(proxy) = &mut domain.mode {
+                        proxy.pass_client_headers = vec!["X-Forwarded-For".to_string()];
+                    }
+                }),
+                "mode.pass_client_headers: `X-Forwarded-For` is not one of",
+            ),
+            (
+                {
+                    let mut config = with_domain(|_| {});
+                    config.ipv6.network_factor = u64::MAX;
+                    config
+                },
+                "ipv6.network_factor",
+            ),
+        ];
+
+        for (config, needle) in cases {
+            let err = validate_config(&config).expect_err(needle);
+            assert!(err.contains(needle), "{err}");
+        }
+    }
+
+    #[test]
+    fn files_and_role_rules_are_checked_only_locally() {
+        let (_tmp, layout) = layout();
+        let missing_cert = with_domain(|domain| {
+            domain.tls = TlsCertConfig::Custom {
+                cert_path: "nope.pem".into(),
+                key_path: "nope.key".into(),
+                sync_to_workers: false,
+            };
+        });
+        let mut public_panel = with_domain(|_| {});
+        public_panel.listeners.panel_bind = "0.0.0.0:8998".to_string();
+        let mut missing_panel_cert = public_panel.clone();
+        missing_panel_cert.panel.tls = Some(PanelTlsConfig::Custom(CertPairConfig {
+            cert_path: "panel.pem".into(),
+            key_path: "panel.key".into(),
+        }));
+        let mut clashing_panel = with_domain(|_| {});
+        clashing_panel.listeners.panel_bind = "127.0.0.1:443".to_string();
+        let mut public_worker = with_domain(|_| {});
+        public_worker.cluster.api_bind = "0.0.0.0:9443".to_string();
+        let mut public_metrics = with_domain(|_| {});
+        public_metrics.metrics.bind = "0.0.0.0:9100".to_string();
+        let mut missing_root = with_domain(|_| {});
+        missing_root.telemetry.postgres_url =
+            Some("host=db.example.com sslrootcert=/no/such/ca.pem".to_string());
+
+        for (config, mode, needle) in [
+            (&missing_cert, OperatingMode::WafOnly, "nope.pem"),
+            (&clashing_panel, OperatingMode::All, "listeners.https_bind"),
+            (&missing_panel_cert, OperatingMode::All, "panel"),
+            (&public_worker, OperatingMode::WafOnly, "cluster.tls"),
+            (&public_metrics, OperatingMode::WafOnly, "metrics.tls"),
+            (&public_metrics, OperatingMode::PanelOnly, "metrics.tls"),
+            (&missing_root, OperatingMode::All, "sslrootcert"),
+        ] {
+            assert_eq!(
+                validate_config(config),
+                Ok(()),
+                "{needle}: pushes do not read files"
+            );
+            let err = check_config(config, &layout, mode).expect_err(needle);
+            assert!(err.contains(needle), "{err}");
+        }
+
+        std::fs::write(layout.bans_file(), "{ not json").expect("corrupt bans");
+        let err = check_config(&with_domain(|_| {}), &layout, OperatingMode::WafOnly)
+            .expect_err("a broken ban list");
+        assert!(err.contains("bans.json"), "{err}");
+        std::fs::remove_file(layout.bans_file()).expect("remove");
+
+        assert_eq!(
+            check_config(&public_panel, &layout, OperatingMode::PanelOnly),
+            Ok(()),
+            "a public panel without TLS gets a self-signed certificate"
+        );
+        assert_eq!(
+            check_config(&clashing_panel, &layout, OperatingMode::PanelOnly),
+            Ok(()),
+            "no L7 listener runs beside a panel-only node"
+        );
+        assert_eq!(
+            check_config(&public_worker, &layout, OperatingMode::All),
+            Ok(())
+        );
+        assert_eq!(
+            check_config(&missing_cert, &layout, OperatingMode::PanelOnly),
+            Ok(())
+        );
+    }
+}

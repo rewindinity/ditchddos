@@ -1,0 +1,36 @@
+{
+  "role": { "mode": "panel-only", "xdp": false },
+  "node_id": "panel",
+  "listeners": {
+    "panel_bind": "0.0.0.0:8998",
+    "acme_contact_email": "ops@example.com"
+  },
+  "panel": {
+    "admin_username": "admin",
+    "host": "panel.example.com",
+    "tls": { "mode": "acme", "domain": "panel.example.com" }
+  },
+  "cluster": {
+    "api_key": "REPLACE-with-the-output-of-openssl-rand-hex-32",
+    "worker_nodes": ["https://10.0.0.11:9443", "https://10.0.0.12:9443"],
+    "tls": {
+      "cert_path": "certs/cluster/panel-client.pem",
+      "key_path": "certs/cluster/panel-client.key",
+      "ca_path": "certs/cluster/ca.pem"
+    }
+  },
+  "domains": [
+    {
+      "domain": "example.com",
+      "mode": {
+        "type": "proxy",
+        "backends": [
+          { "url": "http://10.0.1.21:8080" },
+          { "url": "http://10.0.1.22:8080" }
+        ],
+        "health_path": "/healthz"
+      },
+      "tls": { "mode": "acme" }
+    }
+  ]
+}

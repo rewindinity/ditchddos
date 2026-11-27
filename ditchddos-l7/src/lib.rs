@@ -1,32 +1,53 @@
 //! DitchDDoS L7 WAF, Reverse Proxy, XDP Integration, and Control Plane.
 
+pub mod agents;
+pub mod apiguard;
+pub mod bans;
 pub mod challenge;
 pub mod cli;
 pub mod cluster;
 pub mod config;
+pub mod config_check;
+#[cfg(unix)]
+pub mod control;
+pub mod edge;
+pub mod emergency;
 pub mod error_pages;
+pub mod export;
+pub mod feeds;
+pub mod i18n;
 pub mod ipset;
 pub mod layout;
+pub mod metrics;
+pub mod net;
+pub mod notify;
 pub mod optimization;
 pub mod panel;
+pub mod postgres_tls;
 pub mod proxy;
 pub mod server;
+pub mod setup;
+pub mod simulation;
 pub mod static_host;
+pub(crate) mod striped;
+pub mod supervise;
 pub mod telemetry;
+pub mod threats;
 pub mod tls;
+pub mod under_attack;
 pub mod uptime;
 pub mod waf;
 pub mod xdp;
 
 use std::sync::Arc;
 use thiserror::Error;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 pub use challenge::{
     CLEARANCE_COOKIE, ClearanceKey, ClientBinding, TurnstileClient, VERIFY_CAPTCHA_PATH,
     VERIFY_POW_PATH,
 };
-pub use cli::{CliArgs, OperatingMode};
+pub use cli::{CliArgs, Command, OperatingMode};
 pub use cluster::{
     ClusterError, ClusterManager, ClusterService, NodeRefresh, NodeReply, NodeStatus, WorkerApi,
     WorkerApiContext,
@@ -38,11 +59,13 @@ pub use ipset::{
     IpSetSnapshot,
 };
 pub use layout::{DirectoryLayout, LayoutError};
+pub use metrics::{MetricsError, MetricsServer, MetricsSources};
 pub use optimization::{
-    CacheKey, CacheVariant, CachedResponse, ResponseCache, X_CACHE, client_accepts_gzip,
+    CACHE_TAG, CacheKey, CacheTestRequest, CacheTestResult, CacheVariant, CachedResponse,
+    PurgeRequest, ResponseCache, X_CACHE, client_accepts_gzip, evaluate_request_for_test,
     is_compressible_content_type,
 };
-pub use panel::{LocalNode, PanelContext, PanelError, PanelServer};
+pub use panel::{LocalNode, PanelContext, PanelError, PanelOptions, PanelServer};
 pub use proxy::{
     ActiveWsGuard, ActiveWsTracker, BackendOrigin, BackendPool, BackendScheme, ProxyError,
     ReverseProxy, ReverseProxyBuilder, WebSocketFrameViolation, WsFrameInspector,
@@ -56,7 +79,7 @@ pub use telemetry::{
 pub use tls::{AcmeChallengeStore, AcmeError, AcmeManager, CertRegistry, Ja4Fingerprint, TlsError};
 pub use uptime::{BackendHealth, HealthTracker, UptimeFastPath};
 pub use waf::{
-    BanPreset, BanRequest, BanSink, NoopBanSink, WafConfigError, WafDecision, WafEngine,
+    BanLookup, BanPreset, BanRequest, BanSink, NoopBanSink, WafConfigError, WafDecision, WafEngine,
     WafRequest, WafRule, WafVerdict,
 };
 pub use xdp::{
@@ -77,6 +100,12 @@ pub enum BootstrapError {
 
     #[error(transparent)]
     Xdp(#[from] XdpError),
+
+    #[error(transparent)]
+    ManualBans(#[from] bans::ManualBanError),
+
+    #[error(transparent)]
+    UnderAttack(#[from] under_attack::UnderAttackError),
 }
 
 #[derive(Debug, Clone)]
@@ -88,6 +117,14 @@ pub struct RuntimeContext {
     pub ip_sets: IpSetManager,
     pub error_pages: ErrorPages,
     pub bans: BanBackend,
+    pub manual_bans: bans::ManualBans,
+    pub threats: threats::ThreatStore,
+    pub under_attack: under_attack::UnderAttack,
+    /// The panel's ACME certificate, kept apart from those of protected domains.
+    pub panel_certs: Arc<tls::CertRegistry>,
+    /// Written to XDP before the QUIC listener issues its first connection ID.
+    pub quic_cids: xdp::quic::QuicCidKeys,
+    pub feeds: feeds::Feeds,
 }
 
 impl RuntimeContext {
@@ -103,22 +140,27 @@ impl RuntimeContext {
 
         let maps = if xdp_active {
             let bpf_pin_dir = config_engine.load().xdp.bpf_pin_dir.clone();
-            layout.verify_xdp_environment(&bpf_pin_dir)?;
-
-            let maps = Arc::new(XdpMaps::open(&bpf_pin_dir)?);
-            let interfaces = maps.attached_interfaces();
-            if interfaces.is_empty() {
-                warn!(
-                    bpf_pin_dir = %bpf_pin_dir.display(),
-                    "The eBPF maps are pinned but the XDP program is not attached to any interface, so packets are not being filtered"
-                );
+            // A kernel whose verifier refuses the object, or an emergency detach followed by a
+            // reboot, leaves no maps. The sites stay up with L7 enforcing bans itself, which the
+            // `xdp_enforced` alert and metric report; the XDP unit restarts L7 once it attaches.
+            let opened = open_xdp_maps(&layout, &bpf_pin_dir);
+            note_xdp_unavailable(&layout, opened.as_ref().err());
+            match opened {
+                Ok(maps) => Some(maps),
+                Err(err) => {
+                    let marker = layout.emergency_marker();
+                    if marker.exists() {
+                        warn!(%err, "Starting without XDP while the emergency bypass is on");
+                    } else {
+                        error!(
+                            %err,
+                            bpf_pin_dir = %bpf_pin_dir.display(),
+                            "XDP is not available, so L7 starts without it: L7 rejects banned clients itself and the XDP features are off until ditchddos-xdp attaches (journalctl -u 'ditchddos-xdp@*')"
+                        );
+                    }
+                    None
+                }
             }
-            info!(
-                bpf_pin_dir = %bpf_pin_dir.display(),
-                ?interfaces,
-                "Opened the pinned eBPF maps"
-            );
-            Some(maps)
         } else {
             info!(
                 ?mode,
@@ -126,18 +168,83 @@ impl RuntimeContext {
             );
             None
         };
+        if let Some(maps) = &maps {
+            let seeding = Arc::downgrade(maps);
+            crate::supervise::spawn_critical("L7 ban reseed", async move {
+                let mut every = tokio::time::interval(xdp::L7_BAN_RESEED);
+                loop {
+                    every.tick().await;
+                    let Some(maps) = seeding.upgrade() else {
+                        return;
+                    };
+                    let _ = tokio::task::spawn_blocking(move || maps.seed_l7_bans()).await;
+                }
+            });
+            let interfaces = maps.attached();
+            for (interface, _) in interfaces
+                .iter()
+                .filter(|(_, mode)| *mode == xdp::ATTACH_GENERIC)
+            {
+                warn!(
+                    interface,
+                    "XDP runs in generic mode here, because the driver has no native support: each packet costs several times more and is dropped only after the kernel has allocated a buffer for it"
+                );
+            }
+            if interfaces.is_empty() {
+                warn!(
+                    bpf_pin_dir = %maps.pin_dir().display(),
+                    "The eBPF maps are pinned but the XDP program is not attached to any interface, so packets are not being filtered"
+                );
+            }
+            info!(
+                bpf_pin_dir = %maps.pin_dir().display(),
+                ?interfaces,
+                "Opened the pinned eBPF maps"
+            );
+        }
 
         let ip_sets = IpSetManager::load_from_layout(&layout).await?;
+        let manual_bans = bans::ManualBans::load(layout.bans_file())?;
+        let threats = threats::ThreatStore::load(layout.threats_file());
+        if mode.runs_waf() {
+            threats.spawn_worker(config_engine.clone());
+        }
+        let under_attack = under_attack::UnderAttack::load(
+            layout.under_attack_file(),
+            layout.under_attack_local_file(),
+        )?;
+        under_attack.refresh(&config_engine.snapshot(), challenge::unix_now());
 
+        let quic_cids = xdp::quic::QuicCidKeys::new(maps.clone());
+        let feeds = feeds::Feeds::new(
+            config_engine.clone(),
+            layout.clone(),
+            ip_sets.clone(),
+            mode,
+            maps.clone(),
+        );
         let bans = match maps {
             Some(maps) => {
-                XdpManager::new(Arc::clone(&maps), config_engine.clone(), ip_sets.clone())
-                    .start()
-                    .await?;
+                XdpManager::new(
+                    Arc::clone(&maps),
+                    config_engine.clone(),
+                    ip_sets.clone(),
+                    manual_bans.clone(),
+                )
+                .with_under_attack(under_attack.clone())
+                .start()
+                .await?;
+                xdp::SynProxyController::new(Arc::clone(&maps), config_engine.clone(), mode)
+                    .with_under_attack(under_attack.clone())
+                    .start();
+                xdp::FirewallController::new(Arc::clone(&maps), config_engine.clone(), mode)
+                    .start();
+                xdp::spawn_offload(Arc::clone(&maps), config_engine.clone(), ip_sets.clone());
                 BanBackend::Xdp(maps)
             }
             None => BanBackend::Memory(BanTable::default()),
         };
+        restore_ban_snapshot(&layout, &bans).await;
         let error_pages = ErrorPages::new(layout.templates_errors_dir());
 
         info!(
@@ -156,7 +263,73 @@ impl RuntimeContext {
             ip_sets,
             error_pages,
             bans,
+            manual_bans,
+            threats,
+            under_attack,
+            panel_certs: Arc::default(),
+            quic_cids,
+            feeds,
         })
+    }
+
+    /// Keeps the long WAF and rate-limit bans for the next start, if
+    /// `xdp.persist_bans_longer_than_secs` asks for it.
+    pub async fn save_ban_snapshot(&self) {
+        let threats = self.threats.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            threats.flush_after_queue(std::time::Duration::from_secs(2));
+        })
+        .await;
+        let longer_than = self.config_engine.load().xdp.persist_bans_longer_than_secs;
+        if longer_than == 0 || !self.mode.runs_waf() {
+            return;
+        }
+        let (path, bans) = (self.layout.ban_snapshot_file(), self.bans.clone());
+        let saved = tokio::task::spawn_blocking(move || {
+            bans::snapshot::save(&path, &bans, longer_than, challenge::unix_now())
+        })
+        .await;
+        match saved {
+            Ok(Ok(count)) => info!(count, "Saved the long bans for the next start"),
+            Ok(Err(err)) => warn!(%err, "Failed to save the long bans"),
+            Err(err) => warn!(%err, "The ban snapshot task failed"),
+        }
+    }
+}
+
+fn open_xdp_maps(
+    layout: &DirectoryLayout,
+    bpf_pin_dir: &std::path::Path,
+) -> Result<Arc<XdpMaps>, BootstrapError> {
+    layout.verify_xdp_environment(bpf_pin_dir)?;
+    Ok(Arc::new(XdpMaps::open(bpf_pin_dir)?))
+}
+
+fn note_xdp_unavailable(layout: &DirectoryLayout, err: Option<&BootstrapError>) {
+    let path = layout.xdp_unavailable_file();
+    let written = match err {
+        Some(err) => std::fs::write(&path, format!("{err}\n")),
+        None => match std::fs::remove_file(&path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            other => other,
+        },
+    };
+    if let Err(err) = written {
+        warn!(%err, path = %path.display(), "Could not update the XDP availability note");
+    }
+}
+
+async fn restore_ban_snapshot(layout: &DirectoryLayout, bans: &BanBackend) {
+    let (path, bans) = (layout.ban_snapshot_file(), bans.clone());
+    let restored = tokio::task::spawn_blocking(move || {
+        bans::snapshot::restore(&path, &bans, &bans, challenge::unix_now())
+    })
+    .await;
+    match restored {
+        Ok(Ok(0)) => {}
+        Ok(Ok(count)) => info!(count, "Restored the bans saved at the last shutdown"),
+        Ok(Err(err)) => warn!(%err, "Failed to restore the bans saved at the last shutdown"),
+        Err(err) => warn!(%err, "The ban restore task failed"),
     }
 }
 
@@ -189,7 +362,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bootstrap_fails_when_xdp_required_and_maps_missing() {
+    async fn bootstrap_runs_without_xdp_when_the_maps_are_missing() {
         let tmp = TempDir::new().expect("tempdir");
         let args = CliArgs::try_parse_from([
             "ditchddos",
@@ -206,11 +379,16 @@ mod tests {
         cfg.xdp.bpf_pin_dir = tmp.path().join("missing_bpf");
         engine.save_local(cfg).expect("save");
 
-        let err = RuntimeContext::bootstrap(&args).await.unwrap_err();
-        assert!(matches!(
-            err,
-            BootstrapError::Layout(LayoutError::MissingBpfPinDir { .. })
-        ));
+        let ctx = RuntimeContext::bootstrap(&args)
+            .await
+            .expect("a node without XDP still serves");
+        assert!(
+            ctx.xdp_active,
+            "the node still expects XDP, so it reports it as not enforcing"
+        );
+        assert!(matches!(ctx.bans, BanBackend::Memory(_)));
+        assert!(!ctx.bans.enforced_at_l3());
+        assert!(ctx.layout.xdp_unavailable_file().is_file());
     }
 
     fn no_xdp_args(tmp: &TempDir) -> CliArgs {

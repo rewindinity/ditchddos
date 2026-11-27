@@ -14,13 +14,17 @@ const PBKDF2_ITERATIONS: u32 = 600_000;
 const SALT_BYTES: usize = 16;
 const HASH_BYTES: usize = 32;
 
-pub(super) const MIN_PASSWORD_CHARS: usize = 12;
+pub(crate) const MIN_PASSWORD_CHARS: usize = 12;
 pub(super) const SESSION_COOKIE: &str = "ditch_panel";
 
 /// Evicting the oldest keeps a stolen password from growing this without limit.
 const MAX_SESSIONS: usize = 64;
 const THROTTLE_WINDOW: Duration = Duration::from_secs(60);
+/// Per IPv4 address or IPv6 client prefix.
 const MAX_FAILED_LOGINS: u32 = 5;
+/// From everyone together. Past it sign-in pauses for all but loopback, which also caps how much
+/// hashing strangers can cause.
+const MAX_FAILED_LOGINS_IN_ALL: u32 = 30;
 const MAX_THROTTLED_ADDRESSES: usize = 4096;
 
 fn to_hex(bytes: &[u8]) -> String {
@@ -41,14 +45,14 @@ fn from_hex(hex: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-pub(super) fn random_hex(bytes: usize) -> Option<String> {
+pub(crate) fn random_hex(bytes: usize) -> Option<String> {
     let mut buffer = vec![0u8; bytes];
     SystemRandom::new().fill(&mut buffer).ok()?;
     Some(to_hex(&buffer))
 }
 
 /// Takes around 100 ms on purpose, so it belongs off the async runtime.
-pub(super) fn hash_password(password: &str) -> Option<String> {
+pub(crate) fn hash_password(password: &str) -> Option<String> {
     let iterations = NonZeroU32::new(PBKDF2_ITERATIONS)?;
     let mut salt = [0u8; SALT_BYTES];
     SystemRandom::new().fill(&mut salt).ok()?;
@@ -68,7 +72,7 @@ pub(super) fn hash_password(password: &str) -> Option<String> {
     ))
 }
 
-pub(super) fn verify_password(stored: &str, password: &str) -> bool {
+pub(crate) fn verify_password(stored: &str, password: &str) -> bool {
     let mut parts = stored.split('$');
     let (Some("pbkdf2-sha256"), Some(iterations), Some(salt), Some(hash), None) = (
         parts.next(),
@@ -91,10 +95,61 @@ pub(super) fn verify_password(stored: &str, password: &str) -> bool {
 }
 
 /// Only digests are kept, so a memory dump holds no usable cookie. A restart signs everyone out,
-/// which is a fair price for logout taking effect at once.
+/// which is a fair price for logout taking effect at once. Each session is bound to the
+/// credentials it signed in with, so a new username or password, even one set from the console,
+/// ends every session.
 #[derive(Default)]
 pub(super) struct Sessions {
-    expiries: Mutex<HashMap<Vec<u8>, Instant>>,
+    expiries: Mutex<HashMap<Vec<u8>, Session>>,
+}
+
+const MAX_USER_AGENT_CHARS: usize = 200;
+
+struct Session {
+    expiry: Instant,
+    /// The credential digest it signed in with.
+    credential: Vec<u8>,
+    created_at: u64,
+    last_seen: u64,
+    address: Option<IpAddr>,
+    user_agent: String,
+}
+
+/// A session as the Account view lists it. `id` is a prefix of the token's digest, which names it
+/// without giving anyone the token.
+#[derive(Debug, Clone, serde::Serialize)]
+pub(super) struct SessionView {
+    pub(super) id: String,
+    pub(super) created_at: u64,
+    pub(super) last_seen: u64,
+    pub(super) expires_in_secs: u64,
+    pub(super) address: Option<IpAddr>,
+    pub(super) user_agent: String,
+    pub(super) current: bool,
+}
+
+fn session_id(digest: &[u8]) -> String {
+    digest[..8].iter().fold(String::new(), |mut id, byte| {
+        let _ = write!(id, "{byte:02x}");
+        id
+    })
+}
+
+pub(super) fn credential(panel: &crate::config::PanelConfig) -> Vec<u8> {
+    let mut bound = panel.admin_username.as_bytes().to_vec();
+    bound.push(0);
+    bound.extend_from_slice(
+        panel
+            .password_hash
+            .as_deref()
+            .unwrap_or_default()
+            .as_bytes(),
+    );
+    digest(&SHA256, &bound).as_ref().to_vec()
+}
+
+pub(super) fn same_text(presented: &str, expected: &str) -> bool {
+    crate::cluster::key_matches(expected, presented.as_bytes())
 }
 
 fn token_digest(token: &str) -> Vec<u8> {
@@ -102,29 +157,100 @@ fn token_digest(token: &str) -> Vec<u8> {
 }
 
 impl Sessions {
-    pub(super) fn create(&self, ttl: Duration) -> Option<String> {
+    #[cfg(test)]
+    pub(super) fn create(&self, ttl: Duration, credential: &[u8]) -> Option<String> {
+        self.create_for(ttl, credential, None, "")
+    }
+
+    pub(super) fn create_for(
+        &self,
+        ttl: Duration,
+        credential: &[u8],
+        address: Option<IpAddr>,
+        user_agent: &str,
+    ) -> Option<String> {
         let token = random_hex(32)?;
         let now = Instant::now();
+        let wall = crate::challenge::unix_now();
 
         let mut expiries = self.expiries.lock().expect("session lock");
-        expiries.retain(|_, expiry| *expiry > now);
+        expiries.retain(|_, session| session.expiry > now);
         if expiries.len() >= MAX_SESSIONS
             && let Some(oldest) = expiries
                 .iter()
-                .min_by_key(|(_, expiry)| **expiry)
+                .min_by_key(|(_, session)| session.expiry)
                 .map(|(key, _)| key.clone())
         {
             expiries.remove(&oldest);
         }
-        expiries.insert(token_digest(&token), now + ttl);
+        expiries.insert(
+            token_digest(&token),
+            Session {
+                expiry: now + ttl,
+                credential: credential.to_vec(),
+                created_at: wall,
+                last_seen: wall,
+                address,
+                user_agent: user_agent.chars().take(MAX_USER_AGENT_CHARS).collect(),
+            },
+        );
         Some(token)
     }
 
-    pub(super) fn is_valid(&self, token: &str) -> bool {
+    /// Whether a live session was started from `peer`'s client network.
+    pub(super) fn held_from(&self, peer: IpAddr, credential: &[u8]) -> bool {
+        let network = crate::net::client_bucket(peer);
+        let now = Instant::now();
         let expiries = self.expiries.lock().expect("session lock");
-        expiries
-            .get(&token_digest(token))
-            .is_some_and(|expiry| *expiry > Instant::now())
+        expiries.values().any(|session| {
+            session.expiry > now
+                && session.credential == credential
+                && session
+                    .address
+                    .is_some_and(|address| crate::net::client_bucket(address) == network)
+        })
+    }
+
+    pub(super) fn is_valid(&self, token: &str, credential: &[u8]) -> bool {
+        let mut expiries = self.expiries.lock().expect("session lock");
+        match expiries.get_mut(&token_digest(token)) {
+            Some(session)
+                if session.expiry > Instant::now() && session.credential == credential =>
+            {
+                session.last_seen = crate::challenge::unix_now();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Only sessions that the current credential still accepts.
+    pub(super) fn list(&self, current: Option<&str>, credential: &[u8]) -> Vec<SessionView> {
+        let now = Instant::now();
+        let current = current.map(token_digest);
+        let expiries = self.expiries.lock().expect("session lock");
+        let mut sessions: Vec<SessionView> = expiries
+            .iter()
+            .filter(|(_, session)| session.expiry > now && session.credential == credential)
+            .map(|(digest, session)| SessionView {
+                id: session_id(digest),
+                created_at: session.created_at,
+                last_seen: session.last_seen,
+                expires_in_secs: session.expiry.duration_since(now).as_secs(),
+                address: session.address,
+                user_agent: session.user_agent.clone(),
+                current: current.as_deref() == Some(digest.as_slice()),
+            })
+            .collect();
+        sessions.sort_by_key(|session| std::cmp::Reverse(session.last_seen));
+        sessions
+    }
+
+    pub(super) fn end_by_id(&self, id: &str) -> bool {
+        let mut expiries = self.expiries.lock().expect("session lock");
+        let before = expiries.len();
+        expiries.retain(|digest, _| session_id(digest) != id);
+        expiries.len() != before
     }
 
     pub(super) fn end(&self, token: &str) {
@@ -143,43 +269,100 @@ struct Failures {
     window_start: Instant,
 }
 
-#[derive(Default)]
-pub(super) struct LoginThrottle {
+impl Failures {
+    const fn new(now: Instant) -> Self {
+        Self {
+            count: 0,
+            window_start: now,
+        }
+    }
+
+    fn live(&self, now: Instant) -> bool {
+        now.duration_since(self.window_start) < THROTTLE_WINDOW
+    }
+
+    fn count(&mut self, now: Instant) -> u32 {
+        if !self.live(now) {
+            *self = Self::new(now);
+        }
+        self.count += 1;
+        self.count
+    }
+}
+
+/// Counted per client network, so rotating through an IPv6 prefix gains nothing, and once the
+/// table is full new networks are refused rather than left uncounted.
+pub(crate) struct LoginThrottle {
     failures: DashMap<IpAddr, Failures>,
+    all: Mutex<Failures>,
+}
+
+impl Default for LoginThrottle {
+    fn default() -> Self {
+        Self {
+            failures: DashMap::new(),
+            all: Mutex::new(Failures::new(Instant::now())),
+        }
+    }
 }
 
 impl LoginThrottle {
-    pub(super) fn is_blocked(&self, client: IpAddr, now: Instant) -> bool {
-        self.failures.get(&client).is_some_and(|failures| {
-            now.duration_since(failures.window_start) < THROTTLE_WINDOW
-                && failures.count >= MAX_FAILED_LOGINS
-        })
+    /// Checked before any password is hashed.
+    pub(crate) fn is_blocked(&self, client: IpAddr, now: Instant) -> bool {
+        let client = client.to_canonical();
+        let network = crate::net::client_bucket(client);
+        if self
+            .failures
+            .get(&network)
+            .is_some_and(|failures| failures.live(now) && failures.count >= MAX_FAILED_LOGINS)
+        {
+            return true;
+        }
+        if client.is_loopback() {
+            return false;
+        }
+        if self
+            .all
+            .lock()
+            .is_ok_and(|all| all.live(now) && all.count >= MAX_FAILED_LOGINS_IN_ALL)
+        {
+            return true;
+        }
+        !self.failures.contains_key(&network) && !self.has_room(now)
     }
 
-    pub(super) fn record_failure(&self, client: IpAddr, now: Instant) {
-        if self.failures.len() >= MAX_THROTTLED_ADDRESSES {
-            self.failures
-                .retain(|_, failures| now.duration_since(failures.window_start) < THROTTLE_WINDOW);
+    fn has_room(&self, now: Instant) -> bool {
+        if self.failures.len() < MAX_THROTTLED_ADDRESSES {
+            return true;
         }
-        if self.failures.len() >= MAX_THROTTLED_ADDRESSES {
+        self.failures.retain(|_, failures| failures.live(now));
+        self.failures.len() < MAX_THROTTLED_ADDRESSES
+    }
+
+    pub(crate) fn record_failure(&self, client: IpAddr, now: Instant) {
+        let client = client.to_canonical();
+        let network = crate::net::client_bucket(client);
+        if !client.is_loopback()
+            && let Ok(mut all) = self.all.lock()
+            && all.count(now) == MAX_FAILED_LOGINS_IN_ALL
+        {
+            tracing::warn!(
+                failures = MAX_FAILED_LOGINS_IN_ALL,
+                "Sign-in is paused for a minute after many failed attempts; loopback still works"
+            );
+        }
+        if !self.failures.contains_key(&network) && !self.has_room(now) {
             return;
         }
-
-        let mut failures = self.failures.entry(client).or_insert(Failures {
-            count: 0,
-            window_start: now,
-        });
-        if now.duration_since(failures.window_start) >= THROTTLE_WINDOW {
-            *failures = Failures {
-                count: 0,
-                window_start: now,
-            };
-        }
-        failures.count += 1;
+        self.failures
+            .entry(network)
+            .or_insert_with(|| Failures::new(now))
+            .count(now);
     }
 
-    pub(super) fn clear(&self, client: IpAddr) {
-        self.failures.remove(&client);
+    pub(crate) fn clear(&self, client: IpAddr) {
+        self.failures
+            .remove(&crate::net::client_bucket(client.to_canonical()));
     }
 }
 
@@ -224,35 +407,58 @@ mod tests {
     #[test]
     fn sessions_last_until_they_are_ended() {
         let sessions = Sessions::default();
-        let token = sessions.create(TTL).expect("token");
+        let token = sessions.create(TTL, b"c").expect("token");
 
-        assert!(sessions.is_valid(&token));
-        assert!(!sessions.is_valid("forged"));
+        assert!(sessions.is_valid(&token, b"c"));
+        assert!(!sessions.is_valid("forged", b"c"));
 
         sessions.end(&token);
-        assert!(!sessions.is_valid(&token));
+        assert!(!sessions.is_valid(&token, b"c"));
+    }
+
+    #[test]
+    fn new_credentials_end_the_sessions_of_the_old_ones() {
+        let sessions = Sessions::default();
+        let mut panel = crate::config::PanelConfig {
+            password_hash: Some("old".to_string()),
+            ..crate::config::PanelConfig::default()
+        };
+        let token = sessions.create(TTL, &credential(&panel)).expect("token");
+        assert!(sessions.is_valid(&token, &credential(&panel)));
+
+        panel.totp_secret = Some("JBSWY3DPEHPK3PXP".to_string());
+        assert!(sessions.is_valid(&token, &credential(&panel)));
+        panel.password_hash = Some("reset from the console".to_string());
+        assert!(!sessions.is_valid(&token, &credential(&panel)));
+    }
+
+    #[test]
+    fn text_comparison_needs_an_exact_match() {
+        assert!(same_text("admin", "admin"));
+        assert!(!same_text("admin", "Admin"));
+        assert!(!same_text("admin", "admin "));
     }
 
     #[test]
     fn expired_sessions_are_refused() {
         let sessions = Sessions::default();
-        let token = sessions.create(Duration::ZERO).expect("token");
+        let token = sessions.create(Duration::ZERO, b"c").expect("token");
 
-        assert!(!sessions.is_valid(&token));
+        assert!(!sessions.is_valid(&token, b"c"));
     }
 
     #[test]
     fn ending_all_sessions_signs_everyone_out() {
         let sessions = Sessions::default();
         let (first, second) = (
-            sessions.create(TTL).expect("first"),
-            sessions.create(TTL).expect("second"),
+            sessions.create(TTL, b"c").expect("first"),
+            sessions.create(TTL, b"c").expect("second"),
         );
 
         sessions.end_all();
 
-        assert!(!sessions.is_valid(&first));
-        assert!(!sessions.is_valid(&second));
+        assert!(!sessions.is_valid(&first, b"c"));
+        assert!(!sessions.is_valid(&second, b"c"));
     }
 
     #[test]
@@ -261,7 +467,7 @@ mod tests {
 
         for offset in 0..(MAX_SESSIONS as u64 * 2) {
             sessions
-                .create(TTL + Duration::from_secs(offset))
+                .create(TTL + Duration::from_secs(offset), b"c")
                 .expect("token");
         }
 
@@ -301,6 +507,55 @@ mod tests {
         throttle.clear(client);
 
         assert!(!throttle.is_blocked(client, now));
+    }
+
+    #[test]
+    fn addresses_of_one_ipv6_prefix_share_a_count() {
+        let throttle = LoginThrottle::default();
+        let now = Instant::now();
+        for host in 1..=MAX_FAILED_LOGINS {
+            throttle.record_failure(format!("2001:db8::{host}").parse().expect("ip"), now);
+        }
+
+        assert!(throttle.is_blocked("2001:db8::ffff".parse().expect("ip"), now));
+        assert!(!throttle.is_blocked("2001:db8:1::1".parse().expect("ip"), now));
+    }
+
+    #[test]
+    fn many_failures_from_everyone_pause_sign_in_except_over_loopback() {
+        let throttle = LoginThrottle::default();
+        let now = Instant::now();
+        for host in 0..MAX_FAILED_LOGINS_IN_ALL {
+            let client: IpAddr = format!("198.51.100.{host}").parse().expect("ip");
+            assert!(!throttle.is_blocked(client, now));
+            throttle.record_failure(client, now);
+        }
+
+        assert!(throttle.is_blocked("203.0.113.1".parse().expect("ip"), now));
+        assert!(!throttle.is_blocked("127.0.0.1".parse().expect("ip"), now));
+        assert!(!throttle.is_blocked("203.0.113.1".parse().expect("ip"), now + THROTTLE_WINDOW));
+    }
+
+    #[test]
+    fn a_full_table_refuses_new_networks_instead_of_forgetting_them() {
+        let throttle = LoginThrottle::default();
+        let now = Instant::now();
+        for index in 0..MAX_THROTTLED_ADDRESSES {
+            let network = u32::try_from(index).expect("index") << 16;
+            throttle.failures.insert(
+                IpAddr::from(std::net::Ipv4Addr::from(network)),
+                Failures {
+                    count: 1,
+                    window_start: now,
+                },
+            );
+        }
+        let held = IpAddr::from(std::net::Ipv4Addr::from(0));
+
+        assert!(throttle.is_blocked("203.0.113.1".parse().expect("ip"), now));
+        assert!(!throttle.is_blocked(held, now));
+        assert!(!throttle.is_blocked("127.0.0.1".parse().expect("ip"), now));
+        assert!(!throttle.is_blocked("203.0.113.1".parse().expect("ip"), now + THROTTLE_WINDOW));
     }
 
     #[test]

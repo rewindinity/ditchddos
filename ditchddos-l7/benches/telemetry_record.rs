@@ -7,9 +7,10 @@ use ditchddos_l7::server::{
 use ditchddos_l7::telemetry::{
     LogRecord, OverallRow, RetentionCutoffs, Telemetry, TelemetryStore, TelemetryStoreError,
 };
+use ditchddos_l7::waf::{WafDecision, WafVerdict};
 use futures_util::future::BoxFuture;
 use http::header::USER_AGENT;
-use http::{Request, Response};
+use http::{Request, Response, StatusCode};
 use http_body_util::BodyExt;
 use std::hint::black_box;
 use std::sync::Arc;
@@ -86,6 +87,28 @@ fn one_request(telemetry: &Telemetry, ctx: &RequestContext) -> Response<RespBody
     }
 }
 
+/// A request refused during a flood: `logged` is the one in a stride that still gets a log row.
+fn one_blocked(telemetry: &Telemetry, ctx: &RequestContext, logged: bool) -> Response<RespBody> {
+    let probe = if logged {
+        let req = Request::builder()
+            .uri("/wp-login.php")
+            .header(USER_AGENT, AGENT)
+            .body(empty_response_body())
+            .expect("request");
+        telemetry.begin(&req, ctx)
+    } else {
+        telemetry.begin_counting(ctx)
+    };
+    let status = StatusCode::FORBIDDEN;
+    let mut response = Response::new(empty_response_body());
+    *response.status_mut() = status;
+    let decision = WafDecision::new("ban:ratelimit", WafVerdict::Drop { status });
+    match probe {
+        Some(probe) => probe.finish(response, Some(decision)),
+        None => response,
+    }
+}
+
 fn record(c: &mut Criterion) {
     let runtime = Runtime::new().expect("runtime");
     let _entered = runtime.enter();
@@ -117,6 +140,11 @@ fn record(c: &mut Criterion) {
                 BatchSize::SmallInput,
             );
         });
+        for (case, logged) in [("blocked_logged", true), ("blocked_counted", false)] {
+            c.bench_function(&format!("telemetry_record_{case}/{name}"), |b| {
+                b.iter(|| black_box(one_blocked(&telemetry, &ctx, logged)));
+            });
+        }
         c.bench_function(&format!("telemetry_record_and_body/{name}"), |b| {
             b.iter(|| {
                 let (_, body) = one_request(&telemetry, &ctx).into_parts();

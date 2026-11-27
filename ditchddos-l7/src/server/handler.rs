@@ -1,21 +1,25 @@
 use crate::challenge::{TurnstileClient, VERIFY_CAPTCHA_PATH, VERIFY_POW_PATH, WithoutAltSvc};
-use crate::config::{
-    ConfigEngine, DitchConfig, DomainMode, ErrorPageConfig, ProtocolConfig, matches_domain_pattern,
-    normalize_domain,
-};
+use crate::config::{DomainMode, ErrorPageConfig, ProtocolConfig, normalize_domain};
+use crate::edge::{Answer, Edge, EdgeRequest, Source};
 use crate::error_pages::{ErrorPages, PageRequest, is_rejection};
 use crate::ipset::IpSetManager;
+use crate::metrics::DomainMetrics;
+use crate::notify::{AttackDetector, Observation};
 use crate::optimization::{ResponseCache, execute_optimized_request};
-use crate::proxy::body_limit::{ContentLengthVerdict, inspect_content_length};
-use crate::proxy::{ReverseProxy, is_ws_upgrade_request};
+use crate::proxy::body_limit::{
+    CheckedContentLength, ContentLengthVerdict, inspect_content_length,
+};
+use crate::proxy::{ReverseProxy, is_ws_upgrade_request, strip_host_port};
+use crate::server::connection::SendLimits;
 use crate::server::metadata::{ConnectionMetadata, RequestContext, TransportSecurity};
+use crate::server::runtime::ConfigRuntime;
 use crate::static_host::StaticFileServer;
-use crate::telemetry::Telemetry;
+use crate::telemetry::{RequestProbe, Telemetry};
 use crate::tls::{ACME_CHALLENGE_PREFIX, AcmeChallengeStore};
 use crate::uptime::UptimeFastPath;
 use crate::waf::{WafDecision, WafEngine, WafVerdict};
 use bytes::Bytes;
-use http::header::{ALT_SVC, CACHE_CONTROL, CONTENT_TYPE, HOST, HeaderValue};
+use http::header::{ALT_SVC, CACHE_CONTROL, CONTENT_TYPE, HOST, HeaderValue, SET_COOKIE};
 use http::{Method, Request, Response, StatusCode, Version};
 use http_body::Body;
 use http_body_util::combinators::BoxBody;
@@ -23,6 +27,7 @@ use http_body_util::{BodyExt, Empty, Full};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 
 const UPTIME_RULE_ID: &str = "uptime-monitor";
@@ -66,6 +71,40 @@ pub fn empty_response_body() -> RespBody {
     Empty::<Bytes>::new()
         .map_err(|never| match never {})
         .boxed()
+}
+
+struct GuardedBody<G> {
+    body: RespBody,
+    _guard: G,
+}
+
+impl<G: Unpin> Body for GuardedBody<G> {
+    type Data = Bytes;
+    type Error = BodyError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Bytes>, BodyError>>> {
+        Pin::new(&mut self.body).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.body.size_hint()
+    }
+}
+
+/// Keeps `guard` alive until the body is dropped, which hyper does once it has sent the last byte.
+pub(crate) fn guard_body<G: Send + Sync + Unpin + 'static>(body: RespBody, guard: G) -> RespBody {
+    GuardedBody {
+        body,
+        _guard: guard,
+    }
+    .boxed()
 }
 
 #[must_use]
@@ -129,6 +168,8 @@ pub struct DefaultL7Handler {
     error_pages: ErrorPages,
     turnstile: TurnstileClient,
     telemetry: Telemetry,
+    edge: Edge,
+    detector: AttackDetector,
 }
 
 impl DefaultL7Handler {
@@ -166,6 +207,7 @@ impl DefaultL7Handler {
     /// Without IP sets, `ip_only` and `ip_and_ua` domains verify nobody.
     #[must_use]
     pub fn with_ip_sets(mut self, ip_sets: IpSetManager) -> Self {
+        self.edge = self.edge.with_ip_sets(ip_sets.clone());
         self.uptime = UptimeFastPath::new(ip_sets);
         self
     }
@@ -191,6 +233,12 @@ impl DefaultL7Handler {
     #[must_use]
     pub fn with_telemetry(mut self, telemetry: Telemetry) -> Self {
         self.telemetry = telemetry;
+        self
+    }
+
+    #[must_use]
+    pub fn with_detector(mut self, detector: AttackDetector) -> Self {
+        self.detector = detector;
         self
     }
 
@@ -221,14 +269,68 @@ impl RequestHandler for DefaultL7Handler {
                 return plain_status_response(StatusCode::NOT_FOUND, "Domain not configured\n");
             };
 
-            let probe = self.telemetry.begin(&req, &ctx);
-            let req = match &probe {
-                Some(probe) => probe.meter_request(req),
-                None => req,
-            };
+            let started = Instant::now();
+            let observation = self.detector.begin(&req, &ctx);
+            let exported = crate::export::wants_requests().then(|| {
+                crate::export::RequestRecord::capture(
+                    &req,
+                    ctx.client_ip(),
+                    ctx.domain().map(|domain| domain.domain.as_str()),
+                )
+            });
 
-            let (response, decision) = self.route(req, ctx).await;
+            // A banned client is answered before anything is built for a request that will run.
+            let (response, decision, source, edge, probe) =
+                if let Some((response, ban)) = self.waf.enforce_ban(&req, &ctx) {
+                    self.waf.note_violation(&ctx);
+                    let edge = self.edge.begin_refused(&req, &ctx);
+                    let probe = self.refused_probe(&req, &ctx, observation.as_ref());
+                    (response, Some(ban), Source::Error, edge, probe)
+                } else {
+                    let logging = Logging::of(observation.as_ref());
+                    let mut probe = match logging {
+                        Logging::Every => self.telemetry.begin(&req, &ctx),
+                        Logging::Skipped | Logging::Sampled => self.telemetry.begin_counting(&ctx),
+                    };
+                    let req = match &probe {
+                        Some(probe) => probe.meter_request(req),
+                        None => req,
+                    };
+                    let edge = self.edge.begin(&req, &ctx);
+                    let detail = Detail {
+                        probe: probe.as_mut().filter(|_| logging != Logging::Skipped),
+                    };
+                    let (response, decision, source) =
+                        self.route(req, ctx, edge.as_ref(), detail).await;
+                    (response, decision, source, edge, probe)
+                };
+
             let response = self.error_pages.apply(response, &page_request);
+            let response = match &edge {
+                Some(edge) => edge.finish(response, source),
+                None => response,
+            };
+            record_request(
+                page_request.metrics(),
+                decision.as_ref(),
+                Some(started.elapsed()),
+            );
+            if let Some(exported) = exported {
+                let (action, rule) = decision
+                    .as_ref()
+                    .map_or((crate::config::WafAction::Pass, None), |decision| {
+                        (decision.verdict.action(), Some(decision.rule_id.as_ref()))
+                    });
+                exported.finish(
+                    response.status().as_u16(),
+                    action.as_str(),
+                    rule,
+                    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                );
+            }
+            if let Some(observation) = observation {
+                self.detector.finish(observation, decision.as_ref());
+            }
 
             match probe {
                 Some(probe) => probe.finish(response, decision),
@@ -244,72 +346,257 @@ impl RequestHandler for DefaultL7Handler {
         rule_id: &'static str,
         response: Response<RespBody>,
     ) -> Response<RespBody> {
-        let Some(probe) = self.telemetry.begin(req, ctx) else {
-            return response;
+        let decision = WafDecision::new(
+            rule_id,
+            WafVerdict::Drop {
+                status: response.status(),
+            },
+        );
+        let response = match self.edge.begin_refused(req, ctx) {
+            Some(edge) => edge.finish(response, Source::Error),
+            None => response,
         };
-        let status = response.status();
-        probe.finish(
-            response,
-            Some(WafDecision::new(rule_id, WafVerdict::Drop { status })),
-        )
+        record_request(ctx.domain_metrics(), Some(&decision), None);
+        let observation = self.detector.begin(req, ctx);
+        let probe = self.refused_probe(req, ctx, observation.as_ref());
+        if let Some(observation) = observation {
+            self.detector.finish(observation, Some(&decision));
+        }
+        match probe {
+            Some(probe) => probe.finish(response, Some(decision)),
+            None => response,
+        }
+    }
+}
+
+/// Refusals answered before routing leave the latency histogram out, as they never waited on
+/// anything.
+fn record_request(
+    metrics: Option<&DomainMetrics>,
+    decision: Option<&WafDecision>,
+    elapsed: Option<Duration>,
+) {
+    let (action, rule) = decision.map_or((crate::config::WafAction::Pass, None), |decision| {
+        (decision.verdict.action(), Some(decision.rule_id.as_ref()))
+    });
+    if let Some(metrics) = metrics {
+        metrics.record_request(action, rule, elapsed);
+    }
+}
+
+/// Which requests get a row in `full` telemetry. Every request is counted whatever this says.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Logging {
+    Every,
+    /// A domain under attack logs one request in a stride, passed or stopped, so a flood costs
+    /// no allocation for each request it sends; the rows still show what the flood looked like.
+    Skipped,
+    Sampled,
+}
+
+impl Logging {
+    fn of(observation: Option<&Observation>) -> Self {
+        match observation {
+            Some(observation) if observation.is_hot() => {
+                if observation.is_sampled() {
+                    Self::Sampled
+                } else {
+                    Self::Skipped
+                }
+            }
+            _ => Self::Every,
+        }
+    }
+}
+
+/// `None` when this request gets no log row.
+struct Detail<'a> {
+    probe: Option<&'a mut RequestProbe>,
+}
+
+impl Detail<'_> {
+    fn describe(&mut self, req: &Request<ReqBody>, ctx: &RequestContext) {
+        if let Some(probe) = &mut self.probe {
+            probe.describe(req, ctx);
+        }
     }
 }
 
 impl DefaultL7Handler {
-    /// Also returns what decided the request, for telemetry.
+    fn refused_probe(
+        &self,
+        req: &Request<ReqBody>,
+        ctx: &RequestContext,
+        observation: Option<&Observation>,
+    ) -> Option<RequestProbe> {
+        if Logging::of(observation) == Logging::Skipped {
+            self.telemetry.begin_counting(ctx)
+        } else {
+            self.telemetry.begin(req, ctx)
+        }
+    }
+
+    /// Also returns what decided the request, for telemetry, and where the response came from.
     async fn route(
         &self,
         req: Request<ReqBody>,
         ctx: RequestContext,
-    ) -> (Response<RespBody>, Option<WafDecision>) {
+        edge: Option<&Arc<EdgeRequest>>,
+        mut detail: Detail<'_>,
+    ) -> (Response<RespBody>, Option<WafDecision>, Source) {
         if let Some(response) = self
             .uptime
             .respond_to_monitor(&req, &ctx, &self.proxy)
             .await
         {
+            detail.describe(&req, &ctx);
             let monitor = WafDecision::new(UPTIME_RULE_ID, WafVerdict::Bypass);
-            return (response, Some(monitor));
+            return (response, Some(monitor), Source::Untouched);
         }
 
         // Ahead of the cache as well as the backend, so a cached page cannot outrun a rule.
         let enforcement = self.waf.enforce(&req, &ctx);
+        detail.describe(&req, &ctx);
         if let Some(response) = enforcement.response {
-            return (response, enforcement.decision);
+            let challenged = enforcement
+                .decision
+                .as_ref()
+                .is_some_and(|decision| matches!(decision.verdict, WafVerdict::Challenge(_)));
+            if !challenged {
+                return (response, enforcement.decision, Source::Error);
+            }
+            // A preflight cannot solve a challenge, and the request it clears will meet one.
+            if let Some(edge) = edge.filter(|edge| edge.is_preflight())
+                && let Some(answer) = edge.answer(&req)
+            {
+                return edge_answer(answer, enforcement.decision);
+            }
+            return (response, enforcement.decision, Source::Challenge);
         }
 
         // Answers to challenges never reach the backend, so they do not count as allowed traffic.
-        let verifying = WafDecision::new(CHALLENGE_VERIFY_RULE_ID, WafVerdict::Challenge);
+        let verifying = WafDecision::new(CHALLENGE_VERIFY_RULE_ID, WafVerdict::Challenge(None));
         match req.uri().path() {
-            VERIFY_POW_PATH => return (self.waf.verify_pow(req, &ctx).await, Some(verifying)),
+            VERIFY_POW_PATH => {
+                let response = self.waf.verify_pow(req, &ctx).await;
+                return (response, Some(verifying), Source::Challenge);
+            }
             VERIFY_CAPTCHA_PATH => {
                 let response = self.waf.verify_captcha(&self.turnstile, req, &ctx).await;
-                return (response, Some(verifying));
+                return (response, Some(verifying), Source::Challenge);
             }
             _ => {}
         }
 
+        let req = match self
+            .waf
+            .inspect_form_body(req, &ctx, enforcement.decision.as_ref())
+            .await
+        {
+            Ok(req) => req,
+            Err(refused) => {
+                let (response, decision) = *refused;
+                self.waf.note_violation(&ctx);
+                return (response, Some(decision), Source::Error);
+            }
+        };
+
+        let req = match self
+            .waf
+            .inspect_crs_body(req, &ctx, enforcement.decision.as_ref())
+            .await
+        {
+            Ok(req) => req,
+            Err(refused) => {
+                let (response, decision) = *refused;
+                self.waf.note_violation(&ctx);
+                return (response, Some(decision), Source::Error);
+            }
+        };
+
+        let mut req = match crate::apiguard::inspect_body(req, &ctx).await {
+            Ok(req) => req,
+            Err(refused) => {
+                let (response, decision) = *refused;
+                return (response, Some(decision), Source::Error);
+            }
+        };
+
+        if let Some(edge) = edge {
+            if let Some(answer) = edge.answer(&req) {
+                return edge_answer(answer, enforcement.decision);
+            }
+            edge.attach(&mut req);
+        }
+
+        let scan_ctx = ctx.clone();
+        let foreign = crate::waf::chosen_by_another_page(req.headers());
         let proxied = ctx
             .domain()
-            .is_some_and(|domain| matches!(domain.mode, DomainMode::Proxy { .. }));
-        let response = if proxied && is_ws_upgrade_request(&req) {
+            .is_some_and(|domain| matches!(domain.mode, DomainMode::Proxy(_)));
+        let mut response = if proxied && is_ws_upgrade_request(&req) {
+            if let Some(live) = req.extensions_mut().remove::<LiveConfig>() {
+                let check = self.tunnel_check(live, &ctx);
+                req.extensions_mut().insert(check);
+            }
             self.proxy.forward(req, ctx).await
         } else {
             execute_optimized_request(req, ctx, &self.proxy, &self.static_host, &self.cache).await
         };
-        (response, enforcement.decision)
+        if let Some(refresh) = enforcement.refresh {
+            response.headers_mut().append(SET_COOKIE, refresh);
+        }
+        let source = if is_rejection(&response) {
+            Source::Error
+        } else {
+            Source::Content
+        };
+        if response.status() == StatusCode::NOT_FOUND
+            && source == Source::Content
+            && !self.waf.spares_induced(foreign, scan_ctx.client_ip())
+        {
+            self.waf.note_not_found(&scan_ctx);
+        }
+        (response, enforcement.decision, source)
     }
 }
 
+fn edge_answer(
+    answer: Answer,
+    decision: Option<WafDecision>,
+) -> (Response<RespBody>, Option<WafDecision>, Source) {
+    match answer {
+        Answer::Preflight(response) => (response, decision, Source::Untouched),
+        Answer::Refused(response, refusal) => (response, Some(refusal), Source::Error),
+    }
+}
+
+/// Also returns how long the response may wait on its client.
 pub(crate) async fn dispatch_request(
     req: Request<ReqBody>,
     connection: Arc<ConnectionMetadata>,
-    config_engine: &ConfigEngine,
-    acme_challenges: &AcmeChallengeStore,
-    handler: &dyn RequestHandler,
-    quic_port: u16,
+    shared: &crate::server::tcp::Listening,
+) -> (Response<RespBody>, SendLimits) {
+    let mut limits = SendLimits::default();
+    let response = dispatch(req, connection, shared, &mut limits).await;
+    (response, limits)
+}
+
+async fn dispatch(
+    mut req: Request<ReqBody>,
+    connection: Arc<ConnectionMetadata>,
+    shared: &crate::server::tcp::Listening,
+    limits: &mut SendLimits,
 ) -> Response<RespBody> {
-    let Some(raw_host) = extract_request_host(&req) else {
-        return plain_status_response(StatusCode::BAD_REQUEST, "Missing Host or :authority\n");
+    let config_engine = &shared.config_engine;
+    let acme_challenges = shared.acme_challenges.as_ref();
+    let handler = shared.handler.as_ref();
+    let quic_port = shared.quic_port;
+    let resolver = shared.resolver.as_ref();
+    let under_attack = &shared.under_attack;
+    let raw_host = match extract_request_host(&req, connection.is_encrypted()) {
+        Ok(raw_host) => raw_host,
+        Err(reason) => return plain_status_response(StatusCode::BAD_REQUEST, reason),
     };
 
     let host = normalize_domain(raw_host).into_owned();
@@ -321,17 +608,25 @@ pub(crate) async fn dispatch_request(
         return acme_response;
     }
 
-    let config = config_engine.snapshot();
-    let domain_index = find_domain_index(&config, &host);
+    let base = config_engine.snapshot();
+    let config = under_attack.derive(&base);
+    let runtime = shared.runtimes.for_config(&config);
+    let domain_index = runtime.domain_index(&host);
+    // Under Attack never changes the listeners, and the resolver caches by the base snapshot.
+    let Ok(client) = resolver.resolve(&connection, req.headers(), &base) else {
+        return plain_status_response(StatusCode::BAD_REQUEST, "Unreadable forwarding header\n");
+    };
 
     if let Some(idx) = domain_index {
-        let ctx = RequestContext::new(connection, config, host, Some(idx));
+        let ctx =
+            RequestContext::with_runtime(connection, runtime, host, Some(idx)).with_client(client);
         let domain_cfg = &ctx.config().domains[idx];
+        *limits = SendLimits::of(&domain_cfg.limits);
 
         if let Some(rejection_status) = validate_transport_and_protocol_policy(
             &req,
             ctx.connection(),
-            ctx.config(),
+            ctx.runtime(),
             idx,
             ctx.host(),
         ) {
@@ -350,7 +645,9 @@ pub(crate) async fn dispatch_request(
             req.body(),
             domain_cfg.limits.max_request_body_size,
         ) {
-            ContentLengthVerdict::Valid(_) => {}
+            ContentLengthVerdict::Valid(len) => {
+                req.extensions_mut().insert(CheckedContentLength(len));
+            }
             ContentLengthVerdict::TooLarge { .. } => {
                 let mut rejected = crate::proxy::early_rejection_response(
                     StatusCode::PAYLOAD_TOO_LARGE,
@@ -377,6 +674,12 @@ pub(crate) async fn dispatch_request(
             }
         }
 
+        if is_ws_upgrade_request(&req) {
+            req.extensions_mut().insert(LiveConfig {
+                engine: config_engine.clone(),
+                under_attack: under_attack.clone(),
+            });
+        }
         let mut response = handler.handle(req, ctx).await;
 
         let bare_rejection = bare_rejections && is_rejection(&response);
@@ -398,8 +701,57 @@ pub(crate) async fn dispatch_request(
             );
         }
 
-        let ctx = RequestContext::new(connection, config, host, None);
+        let ctx = RequestContext::with_runtime(connection, runtime, host, None).with_client(client);
         handler.handle(req, ctx).await
+    }
+}
+
+/// The configuration as it changes, for checks that outlive the request.
+#[derive(Clone)]
+struct LiveConfig {
+    engine: crate::config::ConfigEngine,
+    under_attack: crate::under_attack::UnderAttack,
+}
+
+/// What a tunnel was admitted under, to compare with what holds now.
+fn backends(domain: &crate::config::DomainConfig) -> Vec<(String, u32, bool)> {
+    match &domain.mode {
+        DomainMode::Proxy(proxy) => proxy
+            .members()
+            .map(|(url, weight, backup)| (url.to_owned(), weight, backup))
+            .collect(),
+        DomainMode::Static { .. } => Vec::new(),
+    }
+}
+
+impl DefaultL7Handler {
+    /// A tunnel closes once its client is banned, its domain is gone, paused or has other
+    /// backends, or Under Attack came on after it opened: the client then reconnects through the
+    /// checks that apply now.
+    fn tunnel_check(
+        &self,
+        live: LiveConfig,
+        ctx: &RequestContext,
+    ) -> crate::proxy::websocket::TunnelCheck {
+        let waf = self.waf.clone();
+        let client = ctx.client().clone();
+        let host = ctx.host().to_owned();
+        let admitted = ctx
+            .domain()
+            .map(|domain| (backends(domain), domain.waf.active_under_attack.is_some()));
+        crate::proxy::websocket::TunnelCheck(Arc::new(move || {
+            let Some((admitted_backends, admitted_under_attack)) = &admitted else {
+                return false;
+            };
+            let config = live.under_attack.derive(&live.engine.snapshot());
+            let Some(domain) = config.find_domain(&host) else {
+                return false;
+            };
+            !domain.waf.paused
+                && backends(domain) == *admitted_backends
+                && (*admitted_under_attack || domain.waf.active_under_attack.is_none())
+                && waf.ban_at_l7(&client, &config).is_none()
+        }))
     }
 }
 
@@ -446,11 +798,11 @@ fn try_handle_acme_challenge(
 fn validate_transport_and_protocol_policy(
     req: &Request<ReqBody>,
     connection: &ConnectionMetadata,
-    config: &DitchConfig,
+    config: &ConfigRuntime,
     domain_idx: usize,
     host: &str,
 ) -> Option<StatusCode> {
-    let domain_cfg = &config.domains[domain_idx];
+    let domain_cfg = &config.config().domains[domain_idx];
     let protocols = &domain_cfg.protocols;
 
     match &connection.security {
@@ -490,14 +842,14 @@ fn validate_transport_and_protocol_policy(
 fn sni_matches_target_domain(
     sni_host: &str,
     request_host: &str,
-    config: &DitchConfig,
+    config: &ConfigRuntime,
     target_domain_idx: usize,
 ) -> bool {
     let canonical_sni = normalize_domain(sni_host);
     if canonical_sni == request_host {
         return true;
     }
-    find_domain_index(config, &canonical_sni) == Some(target_domain_idx)
+    config.domain_index(&canonical_sni) == Some(target_domain_idx)
 }
 
 const fn http_version_allowed(version: Version, protocols: &ProtocolConfig) -> bool {
@@ -509,45 +861,43 @@ const fn http_version_allowed(version: Version, protocols: &ProtocolConfig) -> b
     }
 }
 
-fn find_domain_index(config: &DitchConfig, canonical_host: &str) -> Option<usize> {
-    config
-        .domains
-        .iter()
-        .position(|d| normalize_domain(&d.domain) == canonical_host)
-        .or_else(|| {
-            config.domains.iter().position(|d| {
-                d.domain.trim().starts_with("*.")
-                    && matches_domain_pattern(&d.domain, canonical_host)
-            })
-        })
-}
+const MISSING_HOST: &str = "Missing Host or :authority\n";
+const CONFLICTING_HOST: &str = "Host does not match the request target\n";
 
-fn extract_request_host<B>(req: &Request<B>) -> Option<&str> {
-    if let Some(authority) = req.uri().authority() {
-        return Some(authority.host());
+/// A request names its target in the URI (`:authority`, or an absolute-form target), in `Host`, or
+/// in both. The policy is chosen from one and a backend may route on the other, so two that
+/// disagree are refused, as is a second `Host`.
+fn extract_request_host<B>(req: &Request<B>, encrypted: bool) -> Result<&str, &'static str> {
+    let mut headers = req.headers().get_all(HOST).iter();
+    let header = match headers.next() {
+        Some(value) => Some(value.to_str().map_err(|_| CONFLICTING_HOST)?.trim()),
+        None => None,
+    };
+    if headers.next().is_some() {
+        return Err(CONFLICTING_HOST);
     }
+    let header = header.filter(|raw| !raw.is_empty());
 
-    let raw_header = req.headers().get(HOST)?.to_str().ok()?.trim();
-    if raw_header.is_empty() {
-        return None;
-    }
-
-    strip_host_port(raw_header)
-}
-
-fn strip_host_port(raw: &str) -> Option<&str> {
-    if let Some(rest) = raw.strip_prefix('[') {
-        let end_bracket = rest.find(']')?;
-        return Some(&raw[..=end_bracket + 1]);
-    }
-
-    match raw.rsplit_once(':') {
-        Some((host_part, port_part))
-            if !host_part.contains(':') && port_part.bytes().all(|b| b.is_ascii_digit()) =>
+    let Some(authority) = req.uri().authority() else {
+        return header.and_then(strip_host_port).ok_or(MISSING_HOST);
+    };
+    if let Some(header) = header {
+        let default_port = if encrypted { 443 } else { 80 };
+        let (host, port) = split_host_port(header).ok_or(CONFLICTING_HOST)?;
+        if normalize_domain(host) != normalize_domain(authority.host())
+            || port.unwrap_or(default_port) != authority.port_u16().unwrap_or(default_port)
         {
-            Some(host_part)
+            return Err(CONFLICTING_HOST);
         }
-        _ => Some(raw),
+    }
+    Ok(authority.host())
+}
+
+fn split_host_port(raw: &str) -> Option<(&str, Option<u16>)> {
+    let host = strip_host_port(raw)?;
+    match raw[host.len()..].strip_prefix(':') {
+        Some(port) => Some((host, Some(port.parse().ok()?))),
+        None => (host.len() == raw.len()).then_some((host, None)),
     }
 }
 
@@ -581,11 +931,54 @@ pub(crate) fn plain_status_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::ConfigEngine;
     use crate::config::{
-        ChallengeConfig, DomainConfig, DomainLimits, DomainMode, DomainWafConfig,
-        OptimizationConfig, TlsCertConfig, UptimeMonitorConfig,
+        ChallengeConfig, CorsConfig, DomainConfig, DomainLimits, DomainMode, DomainWafConfig,
+        HeadersConfig, OptimizationConfig, TlsCertConfig, UptimeMonitorConfig,
     };
+    use crate::server::forwarded::ClientResolver;
     use tempfile::TempDir;
+
+    #[test]
+    fn a_flood_of_refusals_is_counted_in_full_and_logged_one_per_stride() {
+        use crate::config::TelemetryMode;
+        use crate::telemetry::test_support::{connected_telemetry, context_for, drain_requests};
+
+        let mut connected = connected_telemetry(8192);
+        let detector = AttackDetector::default();
+        let handler = DefaultL7Handler::new()
+            .with_telemetry(connected.telemetry.clone())
+            .with_detector(detector.clone());
+        let ctx = context_for(TelemetryMode::Full);
+        let mut config = ctx.config().clone();
+        config.notifications.attack_detection = serde_json::from_value(serde_json::json!({
+            "mode": "fixed", "min_rps": 10, "start_after_secs": 1
+        }))
+        .expect("detection");
+        let refuse = |count: usize| {
+            for _ in 0..count {
+                let req = Request::builder()
+                    .uri("/")
+                    .body(empty_response_body())
+                    .expect("request");
+                let refused = plain_status_response(StatusCode::BAD_REQUEST, "refused\n");
+                drop(handler.refused_early(&req, &ctx, BODY_LIMIT_RULE_ID, refused));
+            }
+        };
+        let mut logged = || drain_requests(&mut connected);
+
+        refuse(50);
+        assert_eq!(logged(), (50, 50));
+
+        detector.tick(&config, 0, None);
+        for second in 1..=3 {
+            refuse(2000);
+            logged();
+            detector.tick(&config, second, None);
+        }
+        refuse(2000);
+        assert_eq!(logged(), (2000, 1000));
+    }
 
     #[tokio::test]
     async fn attaches_exact_port_443_alt_svc_header_only_when_http3_enabled() {
@@ -595,9 +988,7 @@ mod tests {
         let mut cfg = (**engine.load()).clone();
         cfg.domains.push(DomainConfig {
             domain: "h3.example.com".to_string(),
-            mode: DomainMode::Proxy {
-                backend_url: "http://127.0.0.1:9000".to_string(),
-            },
+            mode: DomainMode::proxy("http://127.0.0.1:9000".to_string()),
             protocols: ProtocolConfig {
                 http1: true,
                 http2: true,
@@ -605,19 +996,19 @@ mod tests {
                 tls12: true,
                 tls13: true,
             },
-            tls: TlsCertConfig::Acme,
+            tls: TlsCertConfig::default(),
             limits: DomainLimits::default(),
             optimization: OptimizationConfig::default(),
             uptime_monitor: UptimeMonitorConfig::default(),
             waf: DomainWafConfig::default(),
             error_pages: ErrorPageConfig::default(),
             challenge: ChallengeConfig::default(),
+            cors: CorsConfig::default(),
+            headers: HeadersConfig::default(),
         });
         cfg.domains.push(DomainConfig {
             domain: "noh3.example.com".to_string(),
-            mode: DomainMode::Proxy {
-                backend_url: "http://127.0.0.1:9000".to_string(),
-            },
+            mode: DomainMode::proxy("http://127.0.0.1:9000".to_string()),
             protocols: ProtocolConfig {
                 http1: true,
                 http2: true,
@@ -625,13 +1016,15 @@ mod tests {
                 tls12: true,
                 tls13: true,
             },
-            tls: TlsCertConfig::Acme,
+            tls: TlsCertConfig::default(),
             limits: DomainLimits::default(),
             optimization: OptimizationConfig::default(),
             uptime_monitor: UptimeMonitorConfig::default(),
             waf: DomainWafConfig::default(),
             error_pages: ErrorPageConfig::default(),
             challenge: ChallengeConfig::default(),
+            cors: CorsConfig::default(),
+            headers: HeadersConfig::default(),
         });
         engine.save_local(cfg).expect("save");
 
@@ -642,21 +1035,25 @@ mod tests {
         let ok_handler = FnRequestHandler::new(|_req, _ctx| async {
             plain_status_response(StatusCode::OK, "DitchDDoS L7 OK\n")
         });
-        let acme_store = AcmeChallengeStore::new();
+        let shared = crate::server::tcp::Listening {
+            config_engine: engine,
+            acme_challenges: Arc::new(AcmeChallengeStore::new()),
+            handler: Arc::new(ok_handler),
+            limiter: Arc::new(crate::server::limits::ConnectionLimiter::new(Arc::new(
+                crate::waf::NoopBanSink,
+            ))),
+            resolver: Arc::new(ClientResolver::default()),
+            quic_port: 443,
+            handshake_timeout: Duration::from_secs(10),
+            under_attack: crate::under_attack::UnderAttack::default(),
+            runtimes: Arc::default(),
+        };
         let req_h3 = Request::builder()
             .uri("/")
             .header(HOST, "h3.example.com")
             .body(Empty::<Bytes>::new().map_err(|e| match e {}).boxed())
             .expect("req");
-        let resp_h3 = dispatch_request(
-            req_h3,
-            Arc::clone(&conn),
-            &engine,
-            &acme_store,
-            &ok_handler,
-            443,
-        )
-        .await;
+        let (resp_h3, _) = dispatch_request(req_h3, Arc::clone(&conn), &shared).await;
         assert_eq!(resp_h3.status(), StatusCode::OK);
         assert_eq!(
             resp_h3.headers().get(ALT_SVC).and_then(|v| v.to_str().ok()),
@@ -668,8 +1065,7 @@ mod tests {
             .header(HOST, "noh3.example.com")
             .body(Empty::<Bytes>::new().map_err(|e| match e {}).boxed())
             .expect("req");
-        let resp_noh3 =
-            dispatch_request(req_noh3, conn, &engine, &acme_store, &ok_handler, 443).await;
+        let (resp_noh3, _) = dispatch_request(req_noh3, conn, &shared).await;
         assert_eq!(resp_noh3.status(), StatusCode::OK);
         assert!(resp_noh3.headers().get(ALT_SVC).is_none());
     }

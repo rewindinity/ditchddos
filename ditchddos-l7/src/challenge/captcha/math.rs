@@ -1,5 +1,7 @@
+use super::super::web::html;
 use super::session::Answer;
 use super::{Entropy, Puzzle, View, script_policy};
+use crate::i18n::Locale;
 use http::header::HeaderValue;
 use std::fmt::Write as _;
 use std::sync::LazyLock;
@@ -14,27 +16,34 @@ static POLICY: LazyLock<HeaderValue> = LazyLock::new(|| script_policy(None, None
 /// Splits the equation into shuffled characters that only one-time CSS puts back in order, among
 /// decoys that it hides, so the source alone does not read as an equation.
 fn split_equation(equation: &str, rng: &mut Entropy) -> (String, String) {
-    let visible = equation.chars().filter(|ch| *ch != ' ').count();
-    let mut spans = Vec::with_capacity(visible + DECOYS);
+    let shown: String = equation.chars().filter(|ch| *ch != ' ').collect();
+    let mut spans = Vec::with_capacity(shown.len() + DECOYS);
     let mut style = String::new();
 
-    for (order, ch) in equation.chars().filter(|ch| *ch != ' ').enumerate() {
+    for (order, ch) in shown.chars().enumerate() {
         let class = rng.class_name();
         let _ = write!(style, ".{class}{{order:{order}}}");
-        spans.push(format!(r#"<i class="{class}">{ch}</i>"#));
+        spans.push((ch, format!(r#"<i class="{class}">{ch}</i>"#)));
     }
     for _ in 0..DECOYS {
         let class = rng.class_name();
         let ch = char::from(DECOY_CHARS[rng.below(DECOY_CHARS.len())]);
         let _ = write!(style, ".{class}{{display:none}}");
-        spans.push(format!(r#"<i class="{class}">{ch}</i>"#));
+        spans.push((ch, format!(r#"<i class="{class}">{ch}</i>"#)));
     }
 
-    rng.shuffle(&mut spans);
-    (spans.concat(), style)
+    // A shuffle that leaves the equation's characters in a row would let the source alone be read.
+    for _ in 0..16 {
+        rng.shuffle(&mut spans);
+        let source: String = spans.iter().map(|(ch, _)| *ch).collect();
+        if !source.contains(&shown) {
+            break;
+        }
+    }
+    (spans.into_iter().map(|(_, span)| span).collect(), style)
 }
 
-pub(super) fn puzzle(rng: &mut Entropy) -> Puzzle {
+pub(super) fn puzzle(rng: &mut Entropy, l: &Locale) -> Puzzle {
     let mut operand = || 1 + rng.below(MAX_OPERAND as usize) as i16;
     let (a, b) = (operand(), operand());
     let (operator, result) = if rng.below(2) == 0 {
@@ -49,12 +58,13 @@ pub(super) fn puzzle(rng: &mut Entropy) -> Puzzle {
         answer,
         ttl_ms: TTL_MS,
         view: View {
-            heading: "Solve to continue".to_string(),
+            heading: l.tr("Solve to continue").to_owned(),
             style: format!(
                 ".equation{{display:flex;justify-content:center;gap:.2em;font-size:2rem;margin:0 0 1.5rem}}.equation i{{font-style:normal}}{split_style}"
             ),
             fields: format!(
-                r#"<div class="equation">{spans}</div><div class="row"><input type="text" name="answer" inputmode="text" autocomplete="off" required autofocus pattern="-?[0-9]{{1,3}}"><button type="submit">Verify</button></div>"#
+                r#"<div class="equation">{spans}</div><div class="row"><input type="text" name="answer" inputmode="text" autocomplete="off" required autofocus pattern="-?[0-9]{{1,3}}"><button type="submit">{verify}</button></div>"#,
+                verify = html(l, "Verify"),
             ),
             script: None,
             policy: POLICY.clone(),
@@ -106,7 +116,7 @@ mod tests {
     #[test]
     fn what_the_visitor_sees_always_matches_the_sealed_answer() {
         for _ in 0..500 {
-            let puzzle = puzzle(&mut entropy());
+            let puzzle = puzzle(&mut entropy(), crate::i18n::source());
             let Answer::Number(expected) = puzzle.answer else {
                 panic!("not a number: {:?}", puzzle.answer);
             };
@@ -122,10 +132,12 @@ mod tests {
     #[test]
     fn negative_results_occur_and_both_operators_are_used() {
         let results: Vec<i8> = (0..300)
-            .map(|_| match puzzle(&mut entropy()).answer {
-                Answer::Number(number) => number,
-                other => panic!("not a number: {other:?}"),
-            })
+            .map(
+                |_| match puzzle(&mut entropy(), crate::i18n::source()).answer {
+                    Answer::Number(number) => number,
+                    other => panic!("not a number: {other:?}"),
+                },
+            )
             .collect();
 
         assert!(results.iter().any(|result| *result < 0));
@@ -142,7 +154,7 @@ mod tests {
     fn the_source_order_does_not_spell_the_equation() {
         let unchanged = (0..50)
             .filter(|_| {
-                let puzzle = puzzle(&mut entropy());
+                let puzzle = puzzle(&mut entropy(), crate::i18n::source());
                 let source: String = puzzle
                     .view
                     .fields
@@ -169,7 +181,7 @@ mod tests {
 
     #[test]
     fn the_answer_is_nowhere_in_the_form_fields_as_a_value() {
-        let puzzle = puzzle(&mut entropy());
+        let puzzle = puzzle(&mut entropy(), crate::i18n::source());
 
         assert!(!puzzle.view.fields.contains("value="));
     }

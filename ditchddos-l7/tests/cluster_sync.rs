@@ -1,17 +1,19 @@
 use bytes::Bytes;
+use ditchddos_l7::bans::{BanScope, ManualBan, ManualBans};
 use ditchddos_l7::cluster::{
     ClusterError, ClusterManager, NodeState, NodeStatus, WorkerApi, WorkerApiContext,
 };
 use ditchddos_l7::config::{
-    ChallengeConfig, ClusterConfig, ClusterTlsConfig, ConfigEngine, DitchConfig, DomainConfig,
-    DomainLimits, DomainMode, DomainWafConfig, ErrorPageConfig, OptimizationConfig, PathMatchType,
-    ProtocolConfig, TlsCertConfig, UptimeMonitorConfig, WafAction,
+    ChallengeConfig, ClusterConfig, ClusterTlsConfig, ConfigEngine, CorsConfig, DitchConfig,
+    DomainConfig, DomainLimits, DomainMode, DomainWafConfig, ErrorPageConfig, HeadersConfig,
+    OptimizationConfig, PathMatchType, ProtocolConfig, TlsCertConfig, UptimeMonitorConfig,
+    WafAction,
 };
 use ditchddos_l7::error_pages::ErrorPages;
 use ditchddos_l7::ipset::IpSetManager;
 use ditchddos_l7::layout::DirectoryLayout;
 use ditchddos_l7::server::L7Server;
-use ditchddos_l7::tls::ring_crypto_provider;
+use ditchddos_l7::tls::{AcmeChallengeStore, AcmeManager, ring_crypto_provider};
 use ditchddos_l7::waf::{BanPreset, BanRequest, BanSink, WafEngine};
 use ditchddos_l7::xdp::{BanTable, XdpControl};
 use http::header::{AUTHORIZATION, CONTENT_LENGTH, HOST, USER_AGENT};
@@ -42,13 +44,15 @@ fn static_domain(name: &str, root: &Path) -> DomainConfig {
             root_dir: root.to_path_buf(),
         },
         protocols: ProtocolConfig::default(),
-        tls: TlsCertConfig::Acme,
+        tls: TlsCertConfig::default(),
         limits: DomainLimits::default(),
         optimization: OptimizationConfig::default(),
         uptime_monitor: UptimeMonitorConfig::default(),
         waf: DomainWafConfig::default(),
         error_pages: ErrorPageConfig::default(),
         challenge: ChallengeConfig::default(),
+        cors: CorsConfig::default(),
+        headers: HeadersConfig::default(),
     }
 }
 
@@ -64,6 +68,7 @@ struct Worker {
     engine: ConfigEngine,
     ip_sets: IpSetManager,
     bans: BanTable,
+    manual: ManualBans,
     server: L7Server,
     api: WorkerApi,
     url: String,
@@ -98,16 +103,41 @@ impl Worker {
 
         let ip_sets = IpSetManager::load_from_layout(&layout).await.expect("sets");
         let bans = BanTable::default();
+        let manual = ManualBans::load(layout.bans_file()).expect("manual bans");
         let error_pages = ErrorPages::new(layout.templates_errors_dir());
+        let under_attack = ditchddos_l7::under_attack::UnderAttack::load(
+            layout.under_attack_file(),
+            layout.under_attack_local_file(),
+        )
+        .expect("under attack state");
         let server = L7Server::builder(engine.clone())
             .ip_sets(ip_sets.clone())
             .error_pages(error_pages.clone())
-            .waf_engine(WafEngine::standard(ip_sets.clone()).with_ban_sink(Arc::new(bans.clone())))
+            .under_attack(under_attack.clone())
+            .waf_engine(
+                WafEngine::standard(ip_sets.clone())
+                    .with_ban_sink(Arc::new(bans.clone()))
+                    .with_manual_bans(manual.clone()),
+            )
             .http_bind("127.0.0.1:0".parse().expect("addr"))
             .https_bind("127.0.0.1:0".parse().expect("addr"))
             .bind_and_spawn()
             .await
             .expect("bind edge");
+
+        // No CA listens there, so every order fails at once.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .expect("free port");
+        let acme = AcmeManager::builder(
+            engine.clone(),
+            layout.clone(),
+            Arc::clone(server.cert_registry()),
+            Arc::new(AcmeChallengeStore::new()),
+        )
+        .directory_url(format!("http://{closed}/directory"))
+        .allow_plain_http_client()
+        .build();
 
         let api = WorkerApi::start(WorkerApiContext {
             engine: engine.clone(),
@@ -115,10 +145,16 @@ impl Worker {
             ip_sets: ip_sets.clone(),
             error_pages,
             certs: Arc::clone(server.cert_registry()),
-            acme: None,
+            acme: Some(Arc::new(acme)),
             cache: server.response_cache().clone(),
             xdp: Arc::new(bans.clone()),
             xdp_active: false,
+            manual_bans: manual.clone(),
+            watch: ditchddos_l7::notify::NodeWatch {
+                upstreams: server.upstream_health().clone(),
+                under_attack,
+                ..Default::default()
+            },
         })
         .await
         .expect("start API")
@@ -131,6 +167,7 @@ impl Worker {
             engine,
             ip_sets,
             bans,
+            manual,
             server,
             api,
             url,
@@ -175,6 +212,17 @@ impl Worker {
         key: Option<&str>,
         body: Vec<u8>,
     ) -> (StatusCode, Bytes) {
+        self.call_encoded(method, path, key, body, None).await
+    }
+
+    async fn call_encoded(
+        &self,
+        method: Method,
+        path: &str,
+        key: Option<&str>,
+        body: Vec<u8>,
+        encoding: Option<&str>,
+    ) -> (StatusCode, Bytes) {
         let stream = TcpStream::connect(self.api.local_addr())
             .await
             .expect("connect");
@@ -190,6 +238,9 @@ impl Worker {
             .header(CONTENT_LENGTH, body.len());
         if let Some(key) = key {
             req = req.header(AUTHORIZATION, format!("Bearer {key}"));
+        }
+        if let Some(encoding) = encoding {
+            req = req.header(http::header::CONTENT_ENCODING, encoding);
         }
         let req = req.body(Full::new(Bytes::from(body))).expect("request");
 
@@ -279,6 +330,146 @@ async fn eventually(what: &str, check: impl AsyncFn() -> bool) {
     panic!("timed out waiting until {what}");
 }
 
+fn ban_by_hand(list: &ManualBans, target: &str, scope: BanScope) {
+    list.edit(|bans| {
+        bans.push(ManualBan {
+            target: target.parse().expect("target"),
+            expires_at: None,
+            note: "pushed".to_string(),
+            scope,
+            created_at: 1,
+            created_by: None,
+        });
+        Ok::<_, String>(())
+    })
+    .expect("edit");
+}
+
+#[tokio::test]
+async fn manual_bans_reach_the_workers_they_name_and_leave_with_the_list() {
+    let named = Worker::start("edge-1").await;
+    let other = Worker::start("edge-2").await;
+    let panel = Panel::new(&[&named, &other]);
+    panel.sync().await;
+    assert_eq!(named.get(SITE, "/index.html").await.0, StatusCode::OK);
+
+    let list = ManualBans::load(panel.layout.bans_file()).expect("panel list");
+    ban_by_hand(
+        &list,
+        "127.0.0.0/24",
+        BanScope::Nodes(vec!["edge-1".to_string()]),
+    );
+    let statuses = panel.sync().await;
+
+    assert!(statuses.iter().all(|status| status.in_sync), "{statuses:?}");
+    assert_eq!(named.manual.snapshot().len(), 1);
+    assert_eq!(
+        other.manual.snapshot().len(),
+        1,
+        "every node holds the whole list"
+    );
+    assert_eq!(
+        named.get(SITE, "/index.html").await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(other.get(SITE, "/index.html").await.0, StatusCode::OK);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(named.layout.bans_file())
+            .expect("pushed")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    list.edit(|bans| {
+        bans.clear();
+        Ok::<_, String>(())
+    })
+    .expect("clear");
+    panel.sync().await;
+    assert!(named.manual.snapshot().is_empty());
+    assert_eq!(named.get(SITE, "/index.html").await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn under_attack_switches_reach_every_worker_and_leave_again() {
+    use ditchddos_l7::under_attack::{Scope, Switch, UnderAttack};
+    let worker = Worker::start("edge-1").await;
+    let panel = Panel::new(&[&worker]);
+    panel.sync().await;
+
+    let switches = UnderAttack::load(
+        panel.layout.under_attack_file(),
+        panel.layout.under_attack_local_file(),
+    )
+    .expect("panel state");
+    let now = ditchddos_l7::challenge::unix_now();
+    switches
+        .set_manual(Scope::Shared, SITE, Switch::On, None, None, now)
+        .expect("on");
+    let statuses = panel.sync().await;
+    assert!(statuses.iter().all(|status| status.in_sync), "{statuses:?}");
+    assert_ne!(
+        worker.get(SITE, "/index.html").await.0,
+        StatusCode::OK,
+        "challenged, which plain HTTP turns into a redirect"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(worker.layout.under_attack_file())
+            .expect("pushed")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    switches
+        .set_manual(Scope::Shared, SITE, Switch::Auto, None, None, now)
+        .expect("auto");
+    panel.sync().await;
+    assert_eq!(worker.get(SITE, "/index.html").await.0, StatusCode::OK);
+
+    let (status, _) = worker
+        .call(
+            Method::PUT,
+            "/cluster/v1/files/under_attack/under_attack.json",
+            Some(API_KEY),
+            br#"{ "entries": [{ "domain": "*", "mode": "on", "source": "auto", "since": 1 }] }"#
+                .to_vec(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
+async fn a_worker_refuses_a_broken_ban_list() {
+    let worker = Worker::start("edge-1").await;
+
+    let (status, _) = worker
+        .call(
+            Method::PUT,
+            "/cluster/v1/files/bans/bans.json",
+            Some(API_KEY),
+            br#"{ "bans": [{ "target": "10.0.0.0/4", "expires_at": null, "created_at": 1 }] }"#
+                .to_vec(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (status, _) = worker
+        .call(
+            Method::PUT,
+            "/cluster/v1/files/bans/other.json",
+            Some(API_KEY),
+            b"{}".to_vec(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(!worker.layout.bans_file().exists());
+}
+
 #[tokio::test]
 async fn a_pushed_domain_serves_traffic_on_the_worker() {
     let worker = Worker::start("edge-1").await;
@@ -323,6 +514,70 @@ async fn a_worker_keeps_its_identity_and_adopts_the_shared_secret() {
             .expect("json");
     assert_eq!(on_disk.node_id, "edge-1");
     assert_eq!(on_disk.domains.len(), 1);
+}
+
+#[tokio::test]
+async fn a_worker_keeps_the_limits_the_panel_set_for_it_through_later_pushes() {
+    let worker = Worker::start("edge-1").await;
+    let panel = Panel::new(&[&worker]);
+    panel.edit(|config| {
+        config.xdp.limits = Some(ditchddos_l7::config::XdpLimitsConfig {
+            syn_pps: 300,
+            syn_burst: 600,
+            ..Default::default()
+        });
+    });
+    panel.sync().await;
+
+    let override_ = ditchddos_l7::config::XdpLimitsOverride {
+        syn_burst: Some(900),
+        ..Default::default()
+    };
+    let status = panel
+        .manager
+        .set_node_limits(&worker.url, Some(&override_))
+        .await
+        .expect("a configured worker")
+        .expect("accepted");
+    assert_eq!(status.node_id, "edge-1");
+    assert!(status.limits_managed);
+    assert_eq!(status.node_limits.as_ref(), Some(&override_));
+    assert!(!status.status.loaded, "no XDP in this test");
+
+    panel.edit(|config| config.xdp.preset_icmp = false);
+    let statuses = panel.sync().await;
+    assert!(status_of(&statuses, &worker).in_sync, "{statuses:?}");
+
+    let applied = worker.engine.snapshot();
+    assert!(!applied.xdp.preset_icmp);
+    let limits = applied.xdp.effective_limits().expect("limits");
+    assert_eq!((limits.syn_pps, limits.syn_burst), (300, 900));
+
+    let refused = panel
+        .manager
+        .set_node_limits(
+            &worker.url,
+            Some(&ditchddos_l7::config::XdpLimitsOverride {
+                syn_burst: Some(1),
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect("a configured worker");
+    assert!(refused.is_err_and(|err| err.contains("syn_burst")));
+    assert_eq!(
+        panel
+            .manager
+            .set_node_limits("http://elsewhere:1", None)
+            .await,
+        None
+    );
+
+    let drops = panel.manager.xdp_drops().await;
+    assert_eq!(
+        drops[0].result.as_ref().map(|d| d.dropped.is_none()),
+        Ok(true)
+    );
 }
 
 #[tokio::test]
@@ -396,6 +651,42 @@ async fn cidr_files_reach_the_live_waf_and_their_removal_does_too() {
     assert_eq!(worker.country_of("127.0.0.1"), None);
     assert!(!worker.set_path("LO.cidr").exists());
     assert_eq!(worker.get(SITE, "/index.html").await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn asn_sets_reach_the_worker_and_its_asn_rules() {
+    let worker = Worker::start("edge-1").await;
+    let panel = Panel::new(&[&worker]);
+    fs::write(
+        panel.layout.ipsets_asn_dir().join("AS64500.cidr"),
+        "127.0.0.0/8\n",
+    )
+    .expect("write set");
+    panel.edit(|config| {
+        config.domains[0].waf.asn_rules =
+            HashMap::from([("as64500".to_string(), WafAction::Drop.into())]);
+        config.domains[0].waf.rate_limit.enabled = false;
+    });
+
+    assert!(status_of(&panel.sync().await, &worker).in_sync);
+    let asn = worker
+        .ip_sets
+        .load()
+        .lookup("127.0.0.1".parse().expect("ip"))
+        .asn()
+        .map(str::to_owned);
+    assert_eq!(asn.as_deref(), Some("AS64500"));
+    assert!(
+        worker
+            .layout
+            .ipsets_asn_dir()
+            .join("AS64500.cidr")
+            .is_file()
+    );
+    assert_eq!(
+        worker.get(SITE, "/index.html").await.0,
+        StatusCode::FORBIDDEN
+    );
 }
 
 #[tokio::test]
@@ -594,7 +885,7 @@ async fn an_oversized_template_is_refused() {
 }
 
 #[tokio::test]
-async fn a_failed_reload_stays_visible_until_it_succeeds() {
+async fn a_second_spelling_of_a_set_is_refused_and_stays_visible_until_it_is_gone() {
     let worker = Worker::start("edge-1").await;
     let panel = Panel::new(&[&worker]);
     panel.write_set("PL.cidr", "192.0.2.0/24\n");
@@ -605,7 +896,11 @@ async fn a_failed_reload_stays_visible_until_it_succeeds() {
     let status = status_of(&statuses, &worker);
     assert!(!status.in_sync);
     assert!(status.error.is_some());
-    assert!(worker.state().await.reload_pending);
+    assert!(
+        !worker.state().await.reload_pending,
+        "refused before it was written, so nothing waits to load"
+    );
+    assert!(!worker.layout.ipsets_geoip_dir().join("pl.cidr").exists());
     assert_eq!(worker.country_of("192.0.2.1").as_deref(), Some("PL"));
 
     fs::remove_file(panel.layout.ipsets_geoip_dir().join("pl.cidr")).expect("remove");
@@ -638,10 +933,32 @@ async fn an_interrupted_sync_is_finished_by_the_next_round() {
     assert_eq!(worker.country_of("192.0.2.1").as_deref(), Some("PL"));
 }
 
+/// A free port below `ip_local_port_range`, which no connection is given as its source port. A
+/// port the kernel picked would be free for the next outgoing connection of any test in this
+/// binary to take while the worker that owned it is down, and its restart would then fail to bind.
+fn port_outside_the_ephemeral_range() -> u16 {
+    let floor = fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+        .ok()
+        .and_then(|range| range.split_whitespace().next()?.parse::<u16>().ok())
+        .unwrap_or(32768);
+    let span = floor.saturating_sub(10_000).max(1);
+    let start = 10_000 + (std::process::id() as u16 % span);
+    (0..span)
+        .map(|offset| 10_000 + (start - 10_000 + offset) % span)
+        .find(|port| std::net::TcpListener::bind(("127.0.0.1", *port)).is_ok())
+        .expect("a free port below the ephemeral range")
+}
+
 #[tokio::test]
 async fn a_node_that_was_down_catches_up_and_does_not_hold_back_the_others() {
     let healthy = Worker::start("edge-1").await;
-    let late = Worker::start("edge-2").await;
+    let port = port_outside_the_ephemeral_range();
+    let late = Worker::start_with(
+        "edge-2",
+        |config, _| config.cluster.api_bind = format!("127.0.0.1:{port}"),
+        "http",
+    )
+    .await;
     let late_url = late.url.clone();
     let late_bind = late.api.local_addr();
     let panel = Panel::new(&[&healthy, &late]);
@@ -656,6 +973,8 @@ async fn a_node_that_was_down_catches_up_and_does_not_hold_back_the_others() {
         cache: late.server.response_cache().clone(),
         xdp: Arc::new(late.bans.clone()),
         xdp_active: false,
+        manual_bans: late.manual.clone(),
+        watch: ditchddos_l7::notify::NodeWatch::default(),
     };
     let mut config = (**late.engine.load()).clone();
     config.cluster.api_bind = late_bind.to_string();
@@ -757,6 +1076,7 @@ async fn a_domain_whose_certificate_is_not_on_the_node_is_reported() {
         config.domains[0].tls = TlsCertConfig::Custom {
             cert_path: PathBuf::from("site.pem"),
             key_path: PathBuf::from("site.key"),
+            sync_to_workers: false,
         };
     });
 
@@ -786,6 +1106,7 @@ async fn a_certificate_arriving_with_a_pushed_domain_starts_serving_without_a_re
         config.domains[0].tls = TlsCertConfig::Custom {
             cert_path: PathBuf::from("site.pem"),
             key_path: PathBuf::from("site.key"),
+            sync_to_workers: false,
         };
     });
 
@@ -874,6 +1195,11 @@ async fn every_route_requires_the_exact_key() {
         (Method::GET, "/cluster/v1/xdp/bans"),
         (Method::DELETE, "/cluster/v1/xdp/bans/192.0.2.1"),
         (Method::DELETE, "/cluster/v1/xdp/presets/ratelimit"),
+        (Method::GET, "/cluster/v1/xdp/status"),
+        (Method::GET, "/cluster/v1/upstreams"),
+        (Method::PUT, "/cluster/v1/api-key"),
+        (Method::GET, "/cluster/v1/xdp/drops"),
+        (Method::PUT, "/cluster/v1/xdp/limits"),
         (Method::GET, "/anything/else"),
     ];
     let shorter = &API_KEY[..API_KEY.len() - 1];
@@ -954,6 +1280,8 @@ fn start_context(
         cache: ditchddos_l7::ResponseCache::new(1024 * 1024),
         xdp: Arc::new(BanTable::default()),
         xdp_active: false,
+        manual_bans: ManualBans::load(layout.bans_file()).expect("manual bans"),
+        watch: ditchddos_l7::notify::NodeWatch::default(),
     }
 }
 
@@ -1312,10 +1640,12 @@ async fn tls_12_is_not_offered_on_the_cluster_channel() {
 
     let mut roots = rustls::RootCertStore::empty();
     let ca: rustls::pki_types::CertificateDer<'static> =
-        rustls_pemfile::certs(&mut authority.pem.as_bytes())
-            .next()
-            .expect("ca")
-            .expect("pem");
+        <rustls::pki_types::CertificateDer as rustls::pki_types::pem::PemObject>::pem_slice_iter(
+            authority.pem.as_bytes(),
+        )
+        .next()
+        .expect("ca")
+        .expect("pem");
     roots.add(ca).expect("root");
     let client = rustls::ClientConfig::builder_with_provider(ring_crypto_provider())
         .with_protocol_versions(&[&rustls::version::TLS12])
@@ -1575,12 +1905,17 @@ async fn the_panel_drives_a_worker_it_does_not_run_on() {
         .await
         .expect("sets");
     let server = ditchddos_l7::PanelServer::start(ditchddos_l7::PanelContext {
+        threats: ditchddos_l7::threats::ThreatStore::load(panel.layout.threats_file()),
         engine: panel.engine.clone(),
         layout: panel.layout.clone(),
         ip_sets,
         manager: panel.manager.clone(),
         mode: ditchddos_l7::OperatingMode::PanelOnly,
         local: None,
+        manual_bans: ManualBans::load(panel.layout.bans_file()).expect("manual bans"),
+        certificates: Default::default(),
+        feeds: None,
+        under_attack: Default::default(),
     })
     .await
     .expect("panel");
@@ -1588,7 +1923,7 @@ async fn the_panel_drives_a_worker_it_does_not_run_on() {
 
     let password =
         fs::read_to_string(panel.tmp.path().join("panel-initial-password")).expect("password");
-    let login = serde_json::json!({ "password": password.trim() })
+    let login = serde_json::json!({ "username": "admin", "password": password.trim() })
         .to_string()
         .into_bytes();
     let (status, cookie, _) = panel_call(addr, Method::POST, "/api/login", "", login).await;
@@ -1649,4 +1984,490 @@ async fn the_panel_drives_a_worker_it_does_not_run_on() {
 
     server.shutdown().await;
     sync.shutdown().await;
+}
+
+#[tokio::test]
+async fn certificate_state_and_renewals_reach_every_node() {
+    let worker = Worker::start("edge-1").await;
+    let panel = Panel::new(&[&worker]);
+    panel.sync().await;
+
+    let listed = panel.manager.certificates().await;
+    let statuses = listed[0].result.as_ref().expect("certificates");
+    assert_eq!(statuses.len(), 1);
+    assert_eq!(statuses[0].domain, SITE);
+    assert_eq!(statuses[0].consecutive_failures, 0);
+
+    let renewed = panel.manager.renew_certificate(SITE).await;
+    assert!(renewed[0].result.is_err(), "no CA answers: {renewed:?}");
+    let listed = panel.manager.certificates().await;
+    let failed = &listed[0].result.as_ref().expect("certificates")[0];
+    assert_eq!(failed.consecutive_failures, 1);
+    assert!(failed.last_error.is_some());
+
+    let unknown = panel.manager.renew_certificate("other.example.com").await;
+    let error = unknown[0].result.as_ref().expect_err("unknown domain");
+    assert!(error.contains("not a configured domain"), "{error}");
+}
+
+fn write_site_certificate(dir: &Path) {
+    let certified = rcgen::generate_simple_self_signed(vec![SITE.to_string()]).expect("cert");
+    fs::write(dir.join("site.pem"), certified.cert.pem()).expect("cert");
+    fs::write(dir.join("site.key"), certified.signing_key.serialize_pem()).expect("key");
+}
+
+fn serve_custom(panel: &Panel, sync_to_workers: bool) {
+    write_site_certificate(panel.layout.certs_custom_dir());
+    panel.edit(|config| {
+        config.domains[0].tls = TlsCertConfig::Custom {
+            cert_path: PathBuf::from("site.pem"),
+            key_path: PathBuf::from("site.key"),
+            sync_to_workers,
+        };
+    });
+}
+
+#[tokio::test]
+async fn a_custom_certificate_reaches_a_tls_worker_only_when_asked() {
+    let authority = Authority::new("cluster ca");
+    let worker = tls_worker(&authority, None).await;
+    let panel = Panel::new(&[&worker]);
+    let ca_path = authority.write_to(panel.tmp.path(), "ca");
+    panel.edit(|config| {
+        config.cluster.tls = Some(ClusterTlsConfig {
+            ca_path: Some(ca_path),
+            ..ClusterTlsConfig::default()
+        });
+    });
+    let custom = worker.layout.certs_custom_dir();
+
+    serve_custom(&panel, false);
+    panel.sync().await;
+    assert!(!custom.join("site.key").exists(), "not opted in");
+
+    serve_custom(&panel, true);
+    let statuses = panel.sync().await;
+
+    let status = status_of(&statuses, &worker);
+    assert!(status.in_sync, "{status:?}");
+    assert!(status.warnings.is_empty(), "{status:?}");
+    assert!(worker.server.cert_registry().get_exact(SITE).is_some());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(custom.join("site.key"))
+            .expect("key")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+}
+
+#[tokio::test]
+async fn a_private_key_never_crosses_a_plaintext_connection() {
+    let worker = Worker::start("edge-1").await;
+    let panel = Panel::new(&[&worker]);
+    serve_custom(&panel, true);
+
+    let statuses = panel.sync().await;
+
+    assert!(!worker.layout.certs_custom_dir().join("site.key").exists());
+    let status = status_of(&statuses, &worker);
+    assert!(
+        status.in_sync,
+        "the certificate is the only thing held back"
+    );
+    assert!(status.warnings.iter().any(|warning| warning.contains(SITE)));
+}
+
+#[tokio::test]
+async fn a_workers_own_certificates_are_left_alone() {
+    let authority = Authority::new("cluster ca");
+    let worker = tls_worker(&authority, None).await;
+    fs::write(
+        worker.layout.certs_custom_dir().join("own.pem"),
+        "-----BEGIN CERTIFICATE-----\n",
+    )
+    .expect("own");
+    let panel = Panel::new(&[&worker]);
+    let ca_path = authority.write_to(panel.tmp.path(), "ca");
+    panel.edit(|config| {
+        config.cluster.tls = Some(ClusterTlsConfig {
+            ca_path: Some(ca_path),
+            ..ClusterTlsConfig::default()
+        });
+    });
+    serve_custom(&panel, true);
+
+    let statuses = panel.sync().await;
+
+    assert!(status_of(&statuses, &worker).in_sync);
+    assert!(worker.layout.certs_custom_dir().join("own.pem").exists());
+}
+
+const NEW_KEY: &str = "rotated-cluster-api-key-0123456789abcdef";
+
+#[tokio::test]
+async fn rotating_the_api_key_switches_every_node() {
+    let worker = Worker::start("edge-1").await;
+    let panel = Panel::new(&[&worker]);
+
+    let (replies, switched) = panel.manager.rotate_api_key(NEW_KEY).await;
+
+    assert!(switched, "{replies:?}");
+    assert_eq!(
+        worker.engine.load().cluster.api_key.as_deref(),
+        Some(NEW_KEY)
+    );
+    assert_eq!(
+        panel.engine.load().cluster.api_key.as_deref(),
+        Some(NEW_KEY)
+    );
+    let (old, _) = worker
+        .call(Method::GET, "/cluster/v1/state", Some(API_KEY), Vec::new())
+        .await;
+    assert_eq!(old, StatusCode::UNAUTHORIZED);
+    assert!(status_of(&panel.sync().await, &worker).in_sync);
+}
+
+#[tokio::test]
+async fn a_refused_rotation_puts_the_old_key_back() {
+    let worker = Worker::start("edge-1").await;
+    let unreachable = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|listener| listener.local_addr())
+        .expect("free port");
+    let panel = Panel::new(&[&worker]);
+    panel.edit(|config| {
+        config
+            .cluster
+            .worker_nodes
+            .push(format!("http://localhost:{}", unreachable.port()));
+    });
+
+    let (replies, switched) = panel.manager.rotate_api_key(NEW_KEY).await;
+
+    assert!(!switched);
+    assert!(replies.iter().any(|reply| reply.result.is_err()));
+    assert_eq!(
+        worker.engine.load().cluster.api_key.as_deref(),
+        Some(API_KEY)
+    );
+    assert_eq!(
+        panel.engine.load().cluster.api_key.as_deref(),
+        Some(API_KEY)
+    );
+}
+
+#[tokio::test]
+async fn upstream_health_is_reported_once_a_domain_has_traffic() {
+    let worker = Worker::start("edge-1").await;
+    let panel = Panel::new(&[&worker]);
+    panel.edit(|config| {
+        config.domains[0].mode = DomainMode::proxy("http://127.0.0.1:9");
+    });
+    panel.sync().await;
+    let before = panel.manager.upstreams().await;
+    assert_eq!(before[0].result.as_ref().map(Vec::len), Ok(0));
+
+    let _ = worker.get(SITE, "/").await;
+
+    let after = panel.manager.upstreams().await;
+    let domains = after[0].result.as_ref().expect("reply");
+    assert_eq!(domains[0].domain, SITE);
+    assert_eq!(domains[0].backends[0].url, "http://127.0.0.1:9");
+}
+
+#[tokio::test]
+async fn a_fifty_megabyte_set_reaches_the_worker_compressed() {
+    use std::fmt::Write as _;
+    let worker = Worker::start("edge-1").await;
+    let panel = Panel::new(&[&worker]);
+    let mut list = String::with_capacity(52 * 1024 * 1024);
+    let mut entry = 0u32;
+    while list.len() < 50 * 1024 * 1024 {
+        let _ = writeln!(
+            list,
+            "45.{}.{}.{}/32 # {:0>80}",
+            entry >> 16,
+            (entry >> 8) & 255,
+            entry & 255,
+            entry
+        );
+        entry += 1;
+    }
+    fs::write(
+        panel.layout.ipsets_malicious_dir().join("bitwire.cidr"),
+        &list,
+    )
+    .expect("write set");
+
+    let status = panel.sync().await;
+    assert!(status_of(&status, &worker).in_sync, "{status:?}");
+    let synced = worker.layout.ipsets_malicious_dir().join("bitwire.cidr");
+    assert_eq!(
+        fs::metadata(&synced).expect("synced").len(),
+        list.len() as u64
+    );
+    assert_eq!(fs::read(&synced).expect("read"), list.as_bytes());
+    let last = format!(
+        "45.{}.{}.{}",
+        (entry - 1) >> 16,
+        ((entry - 1) >> 8) & 255,
+        (entry - 1) & 255
+    );
+    assert!(
+        worker
+            .ip_sets
+            .load()
+            .lookup(last.parse().expect("ip"))
+            .is_malicious()
+    );
+}
+
+#[tokio::test]
+async fn files_each_node_fetches_for_itself_are_neither_sent_nor_removed() {
+    let worker = Worker::start("edge-1").await;
+    let panel = Panel::new(&[&worker]);
+    let feeds = serde_json::json!({ "fetch_on": "each_node", "sources": [{
+        "name": "monitors", "preset": "hetrixtools",
+    }] });
+    panel.edit(|config| {
+        config.feeds = serde_json::from_value(feeds.clone()).expect("feeds");
+    });
+    let uptime = |layout: &DirectoryLayout| layout.ipsets_uptime_dir().to_path_buf();
+    fs::write(uptime(&panel.layout).join("monitors.cidr"), "45.9.9.1\n").expect("panel copy");
+    fs::write(uptime(&panel.layout).join("shared.cidr"), "45.9.9.3\n").expect("shared");
+    fs::write(uptime(&worker.layout).join("monitors.cidr"), "45.9.9.2\n").expect("worker copy");
+
+    for _ in 0..2 {
+        let status = panel.sync().await;
+        assert!(status_of(&status, &worker).in_sync, "{status:?}");
+        assert_eq!(
+            fs::read_to_string(uptime(&worker.layout).join("monitors.cidr")).expect("kept"),
+            "45.9.9.2\n"
+        );
+    }
+    assert!(uptime(&worker.layout).join("shared.cidr").is_file());
+
+    panel.edit(|config| config.feeds.fetch_on = ditchddos_l7::config::FetchOn::Panel);
+    assert!(status_of(&panel.sync().await, &worker).in_sync);
+    assert_eq!(
+        fs::read_to_string(uptime(&worker.layout).join("monitors.cidr")).expect("sent"),
+        "45.9.9.1\n"
+    );
+}
+
+#[tokio::test]
+async fn a_gzipped_upload_is_decoded_and_one_that_inflates_past_the_limit_is_refused() {
+    use tokio::io::AsyncWriteExt;
+    async fn gzip(raw: &[u8]) -> Vec<u8> {
+        let mut encoder = async_compression::tokio::write::GzipEncoder::new(Vec::new());
+        encoder.write_all(raw).await.expect("write");
+        encoder.shutdown().await.expect("finish");
+        encoder.into_inner()
+    }
+    let worker = Worker::start("edge-1").await;
+    let path = "/cluster/v1/files/uptime/monitors.cidr";
+    let (code, body) = worker
+        .call_encoded(
+            Method::PUT,
+            path,
+            Some(API_KEY),
+            gzip(b"45.10.0.1\n").await,
+            Some("gzip"),
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK, "{body:?}");
+    let written = worker.layout.ipsets_uptime_dir().join("monitors.cidr");
+    assert_eq!(fs::read(&written).expect("written"), b"45.10.0.1\n");
+
+    let mut bomb = b"45.10.0.2\n".to_vec();
+    bomb.resize(64 * 1024 * 1024 + 1, b'#');
+    let (code, _) = worker
+        .call_encoded(
+            Method::PUT,
+            path,
+            Some(API_KEY),
+            gzip(&bomb).await,
+            Some("gzip"),
+        )
+        .await;
+    assert_eq!(code, StatusCode::PAYLOAD_TOO_LARGE);
+    let (code, _) = worker
+        .call_encoded(
+            Method::PUT,
+            path,
+            Some(API_KEY),
+            b"not gzip".to_vec(),
+            Some("gzip"),
+        )
+        .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    assert_eq!(fs::read(&written).expect("kept"), b"45.10.0.1\n");
+}
+
+fn proxied(name: &str, backend: &str) -> DomainConfig {
+    DomainConfig {
+        mode: DomainMode::proxy(backend),
+        ..static_domain(name, Path::new("/nonexistent"))
+    }
+}
+
+fn backend_of(config: &DitchConfig, name: &str) -> String {
+    match &config.find_domain(name).expect("domain").mode {
+        DomainMode::Proxy(proxy) => proxy.backend_url.clone(),
+        DomainMode::Static { .. } => String::new(),
+    }
+}
+
+async fn edge_pair(
+    accept: &[ditchddos_l7::config::SyncScope],
+    offered: &[ditchddos_l7::config::SyncScope],
+) -> (Worker, Panel) {
+    let accept = accept.to_vec();
+    let de = Worker::start_with(
+        "edge-de",
+        move |config, _| {
+            config.cluster.accept = Some(accept);
+            config.cluster.local_paths = vec!["domains[\"shop.example\"].limits".to_string()];
+            config.domains = vec![
+                proxied("shop.example", "http://10.9.0.2:8080"),
+                proxied("de-only.example", "http://10.9.0.9:8080"),
+            ];
+            config.domains[0].limits.max_request_body_size = 7_777;
+        },
+        "http",
+    )
+    .await;
+    let pl = Panel::new(&[&de]);
+    let offered = offered.to_vec();
+    let url = de.url.clone();
+    pl.edit(move |config| {
+        config.node_id = "edge-pl".to_string();
+        config.cluster.peer_scopes.insert(url, offered);
+        config.domains = vec![
+            proxied("shop.example", "http://10.8.0.2:8080"),
+            proxied("blog.example", "http://10.8.0.3:8080"),
+        ];
+        config.domains[0].waf.full_drop_ban_secs = 4_321;
+    });
+    (de, pl)
+}
+
+#[tokio::test]
+async fn an_edge_takes_domains_and_waf_but_keeps_its_backends_and_own_domains() {
+    use ditchddos_l7::config::SyncScope::{Certificates, DomainBackends, Domains, Waf};
+    let (de, pl) = edge_pair(
+        &[Domains, Waf],
+        &[Domains, Waf, Certificates, DomainBackends],
+    )
+    .await;
+
+    let statuses = pl.sync().await;
+    let status = status_of(&statuses, &de);
+    assert!(status.in_sync, "{status:?}");
+    let states: Vec<(String, &str)> = status
+        .scopes
+        .iter()
+        .map(|entry| (entry.scope.to_string(), entry.state))
+        .collect();
+    assert!(
+        states.contains(&("certificates".to_string(), "excluded")),
+        "{states:?}"
+    );
+    assert!(
+        states.contains(&("domains".to_string(), "in_sync")),
+        "{states:?}"
+    );
+
+    let after = de.engine.snapshot();
+    assert_eq!(after.node_id, "edge-de");
+    assert_eq!(backend_of(&after, "shop.example"), "http://10.9.0.2:8080");
+    assert_eq!(backend_of(&after, "blog.example"), "http://10.8.0.3:8080");
+    assert_eq!(
+        backend_of(&after, "de-only.example"),
+        "http://10.9.0.9:8080"
+    );
+    let shop = after.find_domain("shop.example").expect("shop");
+    assert_eq!(shop.waf.full_drop_ban_secs, 4_321);
+    assert_eq!(
+        shop.limits.max_request_body_size, 7_777,
+        "a local path stays"
+    );
+
+    let again = pl.sync().await;
+    assert!(status_of(&again, &de).in_sync);
+}
+
+#[tokio::test]
+async fn a_scope_changed_on_the_receiving_edge_is_held_for_its_operator() {
+    use ditchddos_l7::config::SyncScope::{Domains, Waf};
+    let (de, pl) = edge_pair(&[Domains, Waf], &[Domains, Waf]).await;
+    assert!(status_of(&pl.sync().await, &de).in_sync);
+
+    let mut local = (*de.engine.snapshot()).clone();
+    local
+        .domains
+        .iter_mut()
+        .find(|domain| domain.domain == "shop.example")
+        .expect("shop")
+        .waf
+        .full_drop_ban_secs = 99;
+    de.engine.save_local(local).expect("save");
+    pl.edit(|config| config.domains[0].waf.full_drop_ban_secs = 1_000);
+
+    let statuses = pl.sync().await;
+    let status = status_of(&statuses, &de);
+    assert!(!status.in_sync, "{status:?}");
+    assert!(
+        status
+            .scopes
+            .iter()
+            .any(|entry| entry.scope == Waf && entry.state == "held"),
+        "{status:?}"
+    );
+    let kept = de.engine.snapshot();
+    assert_eq!(
+        kept.find_domain("shop.example")
+            .expect("shop")
+            .waf
+            .full_drop_ban_secs,
+        99
+    );
+    assert_eq!(de.state().await.held, vec![Waf]);
+}
+
+#[tokio::test]
+async fn a_promoted_edge_holds_every_push() {
+    use ditchddos_l7::cluster::scopes::SyncState;
+    use ditchddos_l7::config::SyncScope::{Domains, Waf};
+    let (de, pl) = edge_pair(&[Domains, Waf], &[Domains, Waf]).await;
+    assert!(status_of(&pl.sync().await, &de).in_sync);
+
+    let file = de.layout.cluster_sync_file();
+    let mut state = SyncState::load(&file);
+    assert_eq!(state.source.as_deref(), Some("edge-pl"));
+    assert_eq!(
+        state.origins.get("blog.example").map(String::as_str),
+        Some("edge-pl")
+    );
+    state.promoted = true;
+    state.save(&file).expect("save");
+
+    pl.edit(|config| {
+        config
+            .domains
+            .retain(|domain| domain.domain != "blog.example")
+    });
+    let status = pl.sync().await;
+    assert!(
+        status_of(&status, &de)
+            .warnings
+            .iter()
+            .any(|line| line.contains("promoted")),
+        "{status:?}"
+    );
+    assert!(de.engine.snapshot().find_domain("blog.example").is_some());
+    let held = SyncState::load(&file).held.expect("held");
+    assert_eq!(held.scopes, vec![Domains, Waf]);
 }

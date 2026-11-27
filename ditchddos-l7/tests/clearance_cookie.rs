@@ -1,6 +1,7 @@
 use bytes::{Buf, Bytes};
 use ditchddos_l7::config::{
-    ConfigEngine, CustomPathRule, DitchConfig, DomainConfig, DomainMode, PathMatchType, WafAction,
+    ChallengeType, ConfigEngine, CustomPathRule, DitchConfig, DomainConfig, DomainMode,
+    PathMatchType, RuleAction, WafAction,
 };
 use ditchddos_l7::ipset::IpSetManager;
 use ditchddos_l7::layout::DirectoryLayout;
@@ -99,7 +100,7 @@ impl RequestHandler for SolvingHandler {
             match req.uri().path() {
                 SOLVE_PATH => {
                     let mut resp = fingerprint_response(&ctx);
-                    if let Some(cookie) = self.waf.issue_clearance(&req, &ctx) {
+                    if let Some(cookie) = self.waf.issue_clearance(&req, &ctx, solved_tier(&req)) {
                         resp.headers_mut().insert(SET_COOKIE, cookie);
                     }
                     resp
@@ -109,6 +110,16 @@ impl RequestHandler for SolvingHandler {
             }
         })
     }
+}
+
+/// `/solve?tier=balloons` earns that tier, and a bare `/solve` the lowest.
+fn solved_tier(req: &Request<ReqBody>) -> ChallengeType {
+    req.uri()
+        .query()
+        .and_then(|query| query.strip_prefix("tier="))
+        .map_or(ChallengeType::JsPow, |tier| {
+            serde_json::from_value(serde_json::Value::String(tier.to_string())).expect("tier")
+        })
 }
 
 fn fingerprint_response(ctx: &RequestContext) -> Response<RespBody> {
@@ -140,9 +151,7 @@ fn domain(name: &str, backend: &Backend) -> DomainConfig {
         "mode": { "type": "proxy", "backend_url": "http://127.0.0.1:1" }
     }))
     .expect("domain config");
-    domain.mode = DomainMode::Proxy {
-        backend_url: format!("http://{}", backend.addr),
-    };
+    domain.mode = DomainMode::proxy(format!("http://{}", backend.addr));
     domain
 }
 
@@ -297,6 +306,17 @@ impl Reply {
         assert!(self.is_challenge_page(), "{self:?}");
     }
 
+    fn assert_served_captcha(&self) {
+        assert_eq!(self.status, StatusCode::FORBIDDEN, "{self:?}");
+        let needle: &[u8] = b"name=\"challenge_token\"";
+        assert!(
+            self.body
+                .windows(needle.len())
+                .any(|window| window == needle),
+            "{self:?}"
+        );
+    }
+
     fn assert_rejected(&self) {
         assert_eq!(self.status, StatusCode::FORBIDDEN, "{self:?}");
         assert!(!self.is_challenge_page(), "{self:?}");
@@ -370,7 +390,12 @@ impl Client {
     }
 
     async fn solve(&self, edge: &Edge) -> String {
-        let reply = self.get(edge, SOLVE_PATH, None).await;
+        self.solve_tier(edge, ChallengeType::JsPow).await
+    }
+
+    async fn solve_tier(&self, edge: &Edge, tier: ChallengeType) -> String {
+        let path = format!("{SOLVE_PATH}?tier={}", tier.as_str());
+        let reply = self.get(edge, &path, None).await;
         assert_eq!(reply.status, StatusCode::OK);
         reply.cookie_pair()
     }
@@ -415,9 +440,18 @@ async fn the_cookie_carries_the_required_attributes_and_is_set_only_on_solving()
         "Path=/; Max-Age=600; HttpOnly; Secure; SameSite=Lax"
     );
     let value = pair.strip_prefix("__ditch_clearance=").expect("name");
-    let (expires_at, signature) = value.split_once('.').expect("format");
-    assert!(expires_at.parse::<u64>().is_ok());
-    assert_eq!(signature.len(), 64);
+    let fields: Vec<&str> = value.split('.').collect();
+    assert_eq!(fields.len(), 5, "{value}");
+    let (expires_at, issued_at) = fields[0].split_once('-').expect("expiry and issue time");
+    let (expires_at, issued_at) = (
+        expires_at.parse::<u64>().expect("expiry"),
+        issued_at.parse::<u64>().expect("issue time"),
+    );
+    assert_eq!(expires_at - issued_at, 600);
+    assert_eq!(fields[1], ChallengeType::JsPow.id().to_string());
+    assert_ne!(fields[2], "-", "bound to the TCP stack it was earned on");
+    assert_eq!(fields[3], "-");
+    assert_eq!(fields[4].len(), 64);
 
     assert!(client.get(&edge, "/", None).await.set_cookie.is_none());
 }
@@ -529,12 +563,15 @@ async fn forged_tampered_and_expired_cookies_are_challenged() {
     edge.update_config(|config| config.domains[0].challenge.clearance_cookie_ttl_secs = 600);
     let valid = client.solve(&edge).await;
     let (name_and_expiry, signature) = valid.split_once('.').expect("format");
-    let later = name_and_expiry
+    let (expiry, issued) = name_and_expiry
         .strip_prefix("__ditch_clearance=")
         .expect("name")
-        .parse::<u64>()
-        .expect("expiry")
-        + 86_400;
+        .split_once('-')
+        .expect("expiry and issue time");
+    let later = format!(
+        "{}-{issued}",
+        expiry.parse::<u64>().expect("expiry") + 86_400
+    );
 
     let flipped = if signature.starts_with('0') { '1' } else { '0' };
     for cookie in [
@@ -677,8 +714,8 @@ async fn h3_get(
     cookie: Option<&str>,
 ) -> (StatusCode, Option<String>, Vec<u8>) {
     let crypto = QuicClientConfig::try_from((**tls).clone()).expect("quic config");
-    let mut endpoint =
-        quinn::Endpoint::client("127.0.0.1:0".parse().expect("addr")).expect("endpoint");
+    let source = SocketAddr::new(CLIENT_IP.parse().expect("ip"), 0);
+    let mut endpoint = quinn::Endpoint::client(source).expect("endpoint");
     endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(crypto)));
     let quic = endpoint
         .connect(edge.server.https_udp_addr(), HOST_NAME)
@@ -738,9 +775,13 @@ async fn http3_clients_can_earn_and_use_a_clearance() {
     assert_eq!(body, PAGE.as_bytes());
 }
 
-/// JA4 fingerprints the transport as well, so a browser moving to HTTP/3 solves once more.
+fn cookie_of(set_cookie: &str) -> &str {
+    set_cookie.split(';').next().expect("pair")
+}
+
+/// JA4 fingerprints the transport as well, so the stack of HTTP/3 is one the cookie has not seen.
 #[tokio::test]
-async fn a_clearance_is_bound_to_the_transport_it_was_earned_on() {
+async fn a_clearance_follows_a_browser_to_http3_and_then_holds_both_stacks() {
     let backend = Backend::spawn().await;
     let edge = start_edge(
         vec![challenge_everyone(domain(HOST_NAME, &backend))],
@@ -748,15 +789,171 @@ async fn a_clearance_is_bound_to_the_transport_it_was_earned_on() {
     )
     .await;
     let client = Client::browser(&edge);
+    let h3 = browser_tls(&edge.root, b"h3");
     let cookie = client.solve(&edge).await;
+
+    let (status, refreshed, body) = h3_get(&edge, &h3, "/", Some(&cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, PAGE.as_bytes());
+    let refreshed = refreshed.expect("the cookie is refreshed for both transports");
+    let both = cookie_of(&refreshed).to_string();
+    let stacks: Vec<&str> = both.split('.').skip(2).take(2).collect();
+    assert!(stacks.iter().all(|stack| *stack != "-"), "{both}");
+
+    let (status, again, _) = h3_get(&edge, &h3, "/", Some(&both)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(again, None, "nothing left to refresh");
+    let back = client.get(&edge, "/", Some(&both)).await;
+    back.assert_reached_backend();
+    assert_eq!(back.set_cookie, None);
+    assert_eq!(backend.hits(), 3);
+}
+
+#[tokio::test]
+async fn crossing_transports_still_needs_the_same_agent() {
+    let backend = Backend::spawn().await;
+    let edge = start_edge(
+        vec![challenge_everyone(domain(HOST_NAME, &backend))],
+        EdgeOptions::default(),
+    )
+    .await;
+    let impostor = Client {
+        user_agent: "Mozilla/5.0 (Windows NT 10.0) Firefox/131.0",
+        ..Client::browser(&edge)
+    };
+    let cookie = impostor.solve(&edge).await;
 
     let (status, _, body) =
         h3_get(&edge, &browser_tls(&edge.root, b"h3"), "/", Some(&cookie)).await;
 
     assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(String::from_utf8_lossy(&body).contains("name=\"challenge_salt\""));
+    assert_eq!(backend.hits(), 0);
+}
+
+#[tokio::test]
+async fn a_strict_domain_keeps_a_clearance_on_the_transport_it_was_earned_on() {
+    let backend = Backend::spawn().await;
+    let mut strict = challenge_everyone(domain(HOST_NAME, &backend));
+    strict.challenge.clearance_strict_transport = true;
+    let edge = start_edge(vec![strict], EdgeOptions::default()).await;
+    let cookie = Client::browser(&edge).solve(&edge).await;
+
+    let (status, refreshed, body) =
+        h3_get(&edge, &browser_tls(&edge.root, b"h3"), "/", Some(&cookie)).await;
+
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(refreshed, None);
     assert_eq!(backend.hits(), 0);
     let page = String::from_utf8(body).expect("utf8");
     assert!(page.contains("name=\"challenge_salt\""), "{page}");
+}
+
+#[tokio::test]
+async fn a_tool_stack_on_the_other_transport_cannot_borrow_a_clearance() {
+    let backend = Backend::spawn().await;
+    let mut protected = challenge_everyone(domain(HOST_NAME, &backend));
+    // Only the clearance may refuse it here, not the anti-bot rules that also read the stack.
+    protected.waf.anti_bot.cli_tools_action = WafAction::Pass.into();
+    protected.waf.anti_bot.ja4_mismatch_action = WafAction::Pass.into();
+    let edge = start_edge(vec![protected], EdgeOptions::default()).await;
+    let h3 = browser_tls(&edge.root, b"h3");
+    let (_, _, fingerprint) = h3_get(&edge, &h3, FINGERPRINT_PATH, None).await;
+    let quic_stack = String::from_utf8(fingerprint)
+        .expect("utf8")
+        .rsplit(' ')
+        .next()
+        .expect("stack")
+        .to_string();
+    edge.update_config(|config| config.ja4_tool_fingerprints = vec![quic_stack]);
+    let cookie = Client::browser(&edge).solve(&edge).await;
+
+    let (status, refreshed, body) = h3_get(&edge, &h3, "/", Some(&cookie)).await;
+
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(String::from_utf8_lossy(&body).contains("name=\"challenge_salt\""));
+    assert_eq!(refreshed, None);
+    assert_eq!(backend.hits(), 0);
+}
+
+fn demanding(mut domain: DomainConfig, path: &str, kind: ChallengeType) -> DomainConfig {
+    domain.waf.path_filter.custom_rules.push(CustomPathRule {
+        id: format!("{}-only", kind.as_str()),
+        match_type: PathMatchType::Exact,
+        pattern: path.to_string(),
+        allowed_sources: Vec::new(),
+        action: RuleAction::challenge(kind),
+    });
+    domain
+}
+
+#[tokio::test]
+async fn an_easier_clearance_does_not_open_a_rule_that_demands_a_harder_challenge() {
+    let backend = Backend::spawn().await;
+    let protected = demanding(
+        challenge_everyone(domain(HOST_NAME, &backend)),
+        "/vault",
+        ChallengeType::Balloons,
+    );
+    let edge = start_edge(vec![protected], EdgeOptions::default()).await;
+    let client = Client::browser(&edge);
+
+    let easy = client.solve(&edge).await;
+    client
+        .get(&edge, "/", Some(&easy))
+        .await
+        .assert_reached_backend();
+    client
+        .get(&edge, "/vault", Some(&easy))
+        .await
+        .assert_served_captcha();
+    let same_level = client.solve_tier(&edge, ChallengeType::Math).await;
+    client
+        .get(&edge, "/vault", Some(&same_level))
+        .await
+        .assert_served_captcha();
+
+    let hard = client.solve_tier(&edge, ChallengeType::Turnstile).await;
+    client
+        .get(&edge, "/vault", Some(&hard))
+        .await
+        .assert_reached_backend();
+    client
+        .get(&edge, "/", Some(&hard))
+        .await
+        .assert_reached_backend();
+    assert_eq!(backend.hits(), 3);
+}
+
+#[tokio::test]
+async fn reordering_the_tiers_applies_to_cookies_already_issued() {
+    let backend = Backend::spawn().await;
+    let protected = demanding(
+        challenge_everyone(domain(HOST_NAME, &backend)),
+        "/vault",
+        ChallengeType::Balloons,
+    );
+    let edge = start_edge(vec![protected], EdgeOptions::default()).await;
+    let client = Client::browser(&edge);
+    let easy = client.solve(&edge).await;
+    client
+        .get(&edge, "/vault", Some(&easy))
+        .await
+        .assert_served_captcha();
+
+    edge.update_config(|config| {
+        config.domains[0].challenge.tiers = serde_json::from_value(serde_json::json!([
+            ["js_pow", "balloons"],
+            ["total_basic"],
+            ["math", "color", "turnstile"],
+        ]))
+        .expect("tiers");
+    });
+
+    client
+        .get(&edge, "/vault", Some(&easy))
+        .await
+        .assert_reached_backend();
 }
 
 #[tokio::test]
@@ -788,7 +985,7 @@ async fn a_clearance_lifts_the_soft_rate_limit_but_not_the_hard_one() {
     let sink = Arc::new(RecordingSink::default());
     let mut protected = domain(HOST_NAME, &backend);
     protected.waf.rate_limit.soft_limit_requests = 1;
-    protected.waf.rate_limit.soft_limit_action = WafAction::Challenge;
+    protected.waf.rate_limit.soft_limit_action = WafAction::Challenge.into();
     protected.waf.rate_limit.hard_limit_requests = 4;
     protected.waf.rate_limit.window_secs = 60;
     let edge = start_edge(

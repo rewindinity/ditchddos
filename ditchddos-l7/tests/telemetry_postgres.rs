@@ -3,9 +3,9 @@
 
 use bytes::Bytes;
 use ditchddos_l7::config::{
-    ChallengeConfig, ConfigEngine, DitchConfig, DomainConfig, DomainLimits, DomainMode,
-    DomainWafConfig, ErrorPageConfig, OptimizationConfig, ProtocolConfig, TelemetryConfig,
-    TelemetryMode, TlsCertConfig, UptimeMonitorConfig, WafAction,
+    ChallengeConfig, ConfigEngine, CorsConfig, DitchConfig, DomainConfig, DomainLimits, DomainMode,
+    DomainWafConfig, ErrorPageConfig, HeadersConfig, OptimizationConfig, ProtocolConfig,
+    TelemetryConfig, TelemetryMode, TlsCertConfig, UptimeMonitorConfig, WafAction,
 };
 use ditchddos_l7::layout::DirectoryLayout;
 use ditchddos_l7::server::L7Server;
@@ -128,7 +128,9 @@ fn log(timestamp: SystemTime, client_ip: &str) -> LogRecord {
         timestamp,
         domain: HOST_NAME.to_string(),
         client_ip: client_ip.parse().expect("ip"),
+        proxy_ip: None,
         country_code: Some("PL".to_string()),
+        asn: Some("AS3333".to_string()),
         method: "GET".to_string(),
         url_path: "/index.html".to_string(),
         user_agent: Some(BROWSER.to_string()),
@@ -244,6 +246,7 @@ async fn logs_are_copied_with_every_column_type() {
 
     let sparse = LogRecord {
         country_code: None,
+        asn: None,
         user_agent: None,
         ja4_hash: None,
         matched_rule_id: None,
@@ -255,6 +258,7 @@ async fn logs_are_copied_with_every_column_type() {
         url_path: "/\u{17c}\u{f3}\u{142}\u{107}'; DROP TABLE stats_full_logs; --".to_string(),
         user_agent: Some("agent \u{fffd} \"quoted\"\ttabbed".to_string()),
         status_code: 499,
+        proxy_ip: Some("10.0.0.2".parse().expect("ip")),
         ..log(timestamp, "192.0.2.1")
     };
     store
@@ -266,7 +270,7 @@ async fn logs_are_copied_with_every_column_type() {
         .client
         .query(
             "SELECT \"timestamp\", node_id, domain, client_ip, country_code, method, url_path, \
-             user_agent, ja4_hash, action_taken, matched_rule_id, status_code \
+             user_agent, ja4_hash, action_taken, matched_rule_id, status_code, proxy_ip, asn \
              FROM stats_full_logs ORDER BY id",
             &[],
         )
@@ -311,6 +315,144 @@ async fn logs_are_copied_with_every_column_type() {
         hostile.user_agent.as_deref()
     );
     assert_eq!(rows[2].get::<_, i16>(11), 499);
+    assert_eq!(rows[0].get::<_, Option<IpAddr>>(12), None);
+    assert_eq!(rows[2].get::<_, Option<IpAddr>>(12), hostile.proxy_ip);
+    assert_eq!(rows[0].get::<_, Option<&str>>(13), Some("AS3333"));
+    assert_eq!(rows[1].get::<_, Option<&str>>(13), None);
+    database.drop_schema().await;
+}
+
+#[tokio::test]
+#[ignore = "needs DITCHDDOS_TEST_POSTGRES_URL"]
+async fn a_log_table_from_before_the_asn_column_gains_it() {
+    let database = Database::new().await;
+    database
+        .client
+        .batch_execute(
+            "CREATE TABLE stats_full_logs (
+                id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+                \"timestamp\" TIMESTAMPTZ NOT NULL, node_id TEXT NOT NULL, domain TEXT NOT NULL,
+                client_ip INET NOT NULL, country_code TEXT, method TEXT NOT NULL,
+                url_path TEXT NOT NULL, user_agent TEXT, ja4_hash TEXT,
+                action_taken TEXT NOT NULL, matched_rule_id TEXT, status_code SMALLINT NOT NULL
+            );
+            INSERT INTO stats_full_logs (\"timestamp\", node_id, domain, client_ip, method,
+                url_path, action_taken, status_code)
+            VALUES (to_timestamp(100), 'n', 'd', '192.0.2.1', 'GET', '/', 'pass', 200);",
+        )
+        .await
+        .expect("old table");
+    let mut store = database.store("edge-1");
+    store
+        .save_logs(&[log(at(200), "192.0.2.2")])
+        .await
+        .expect("copy into the old table");
+    let rows = database
+        .client
+        .query("SELECT asn FROM stats_full_logs ORDER BY id", &[])
+        .await
+        .expect("rows");
+    let asns: Vec<Option<&str>> = rows.iter().map(|row| row.get(0)).collect();
+    assert_eq!(asns, [None, Some("AS3333")]);
+    database.drop_schema().await;
+}
+
+#[tokio::test]
+#[ignore = "needs DITCHDDOS_TEST_POSTGRES_URL"]
+async fn logs_live_in_daily_partitions_and_an_older_table_moves_over_in_chunks() {
+    let database = Database::new().await;
+    let mut store = database.store("edge-1");
+    let now = SystemTime::now();
+    store
+        .save_logs(&[log(now, "192.0.2.1")])
+        .await
+        .expect("create tables");
+
+    let partitions: Vec<String> = database
+        .client
+        .query(
+            "SELECT c.relname::TEXT FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid \
+             WHERE i.inhparent = 'stats_full_logs'::regclass ORDER BY 1",
+            &[],
+        )
+        .await
+        .expect("partitions")
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(partitions.len(), 6, "{partitions:?}");
+    assert!(partitions.contains(&"stats_full_logs_default".to_string()));
+    let in_default = database.count("stats_full_logs_default").await;
+    assert_eq!(in_default, 0, "today's row went to today's partition");
+
+    database
+        .client
+        .batch_execute(
+            "CREATE TABLE stats_full_logs_legacy (LIKE stats_full_logs INCLUDING DEFAULTS);
+             INSERT INTO stats_full_logs_legacy (id, \"timestamp\", node_id, domain, client_ip,
+                 method, url_path, action_taken, status_code)
+             SELECT -n, now() - (n % 10) * interval '1 day', 'n', 'd', '192.0.2.9', 'GET', '/',
+                 'pass', 200
+             FROM generate_series(1, 120000) AS n;
+             CREATE INDEX ON stats_full_logs_legacy (\"timestamp\")",
+        )
+        .await
+        .expect("legacy rows");
+    let mut passes = 0;
+    while store.maintain().await.expect("maintain") {
+        passes += 1;
+        assert!(passes < 10, "never drained");
+    }
+    assert_eq!(passes, 2, "50 000 rows a pass");
+    assert_eq!(database.count("stats_full_logs").await, 120_001);
+    let legacy: Option<String> = database
+        .client
+        .query_one("SELECT to_regclass('stats_full_logs_legacy')::TEXT", &[])
+        .await
+        .expect("legacy")
+        .get(0);
+    assert_eq!(legacy, None, "dropped once empty");
+    assert_eq!(
+        database.count("stats_full_logs_default").await,
+        0,
+        "older legacy days got partitions of their own"
+    );
+
+    let tomorrow = now + Duration::from_secs(2 * 86_400);
+    store
+        .delete_expired(RetentionCutoffs {
+            overall_before: None,
+            logs_before: Some(tomorrow),
+        })
+        .await
+        .expect("retention");
+    let left: i64 = database
+        .client
+        .query_one(
+            "SELECT count(*) FROM pg_inherits WHERE inhparent = 'stats_full_logs'::regclass",
+            &[],
+        )
+        .await
+        .expect("partitions")
+        .get(0);
+    assert!(left < 6, "whole expired days were dropped");
+
+    let trigram = database
+        .client
+        .query_opt("SELECT 1 FROM pg_extension WHERE extname = 'pg_trgm'", &[])
+        .await
+        .expect("extension")
+        .is_some();
+    let indexed = database
+        .client
+        .query_opt(
+            "SELECT 1 FROM pg_class WHERE oid = to_regclass('stats_full_logs_url_path_trgm_idx')",
+            &[],
+        )
+        .await
+        .expect("index")
+        .is_some();
+    assert_eq!(trigram, indexed);
     database.drop_schema().await;
 }
 
@@ -470,9 +612,11 @@ async fn a_failed_batch_leaves_the_store_usable() {
 #[tokio::test]
 #[ignore = "needs DITCHDDOS_TEST_POSTGRES_URL"]
 async fn an_unreachable_server_is_an_error_and_not_a_hang() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let port = listener.local_addr().expect("addr").port();
-    drop(listener);
+    let socket = tokio::net::TcpSocket::new_v4().expect("socket");
+    socket
+        .bind("127.0.0.1:0".parse().expect("addr"))
+        .expect("bind");
+    let port = socket.local_addr().expect("addr").port();
     let url = format!("postgres://ditch@127.0.0.1:{port}/postgres");
     let mut store = PostgresTelemetryStore::open(&url, "edge-1").expect("open is lazy");
 
@@ -566,6 +710,13 @@ fn postgres_addr(url: &str) -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], port))
 }
 
+/// The same URL with its host and port replaced, whether or not it named a port.
+fn through(url: &str, addr: SocketAddr) -> String {
+    let (user, rest) = url.split_once('@').expect("a postgres:// URL with a user");
+    let tail = rest.find(['/', '?']).map_or("", |at| &rest[at..]);
+    format!("{user}@{addr}{tail}")
+}
+
 struct Edge {
     _tmp: TempDir,
     server: L7Server,
@@ -577,17 +728,17 @@ fn proxied(backend: SocketAddr) -> DomainConfig {
     waf.rate_limit.enabled = false;
     DomainConfig {
         domain: HOST_NAME.to_string(),
-        mode: DomainMode::Proxy {
-            backend_url: format!("http://{backend}"),
-        },
+        mode: DomainMode::proxy(format!("http://{backend}")),
         protocols: ProtocolConfig::default(),
-        tls: TlsCertConfig::Acme,
+        tls: TlsCertConfig::default(),
         limits: DomainLimits::default(),
         optimization: OptimizationConfig::default(),
         uptime_monitor: UptimeMonitorConfig::default(),
         waf,
         error_pages: ErrorPageConfig::EmptyBody,
         challenge: ChallengeConfig::default(),
+        cors: CorsConfig::default(),
+        headers: HeadersConfig::default(),
     }
 }
 
@@ -698,10 +849,7 @@ async fn a_database_outage_costs_logs_but_neither_requests_nor_counters() {
     let database = Database::new().await;
     let backend = spawn_backend().await;
     let tunnel = Tunnel::spawn(postgres_addr(&server_url())).await;
-    let through_tunnel = database.url.replace(
-        &postgres_addr(&server_url()).to_string(),
-        &tunnel.addr.to_string(),
-    );
+    let through_tunnel = through(&database.url, tunnel.addr);
     assert_ne!(through_tunnel, database.url);
     let edge = start_edge(&through_tunnel, backend).await;
 

@@ -1,9 +1,9 @@
 use async_compression::tokio::write::GzipDecoder;
 use bytes::{Buf, Bytes};
 use ditchddos_l7::config::{
-    ChallengeConfig, ConfigEngine, DitchConfig, DomainConfig, DomainLimits, DomainMode,
-    DomainWafConfig, ErrorPageConfig, OptimizationConfig, ProtocolConfig, TlsCertConfig,
-    UptimeMonitorConfig,
+    ChallengeConfig, ConfigEngine, CorsConfig, DitchConfig, DomainConfig, DomainLimits, DomainMode,
+    DomainWafConfig, ErrorPageConfig, HeadersConfig, OptimizationConfig, ProtocolConfig,
+    TlsCertConfig, UptimeMonitorConfig,
 };
 use ditchddos_l7::layout::DirectoryLayout;
 use ditchddos_l7::optimization::X_CACHE;
@@ -84,13 +84,15 @@ fn make_domain(domain: &str, mode: DomainMode, optimization: OptimizationConfig)
         domain: domain.to_string(),
         mode,
         protocols: ProtocolConfig::default(),
-        tls: TlsCertConfig::Acme,
+        tls: TlsCertConfig::default(),
         limits: DomainLimits::default(),
         optimization,
         uptime_monitor: UptimeMonitorConfig::default(),
         waf: DomainWafConfig::default(),
         error_pages: ErrorPageConfig::default(),
         challenge: ChallengeConfig::default(),
+        cors: CorsConfig::default(),
+        headers: HeadersConfig::default(),
     }
 }
 
@@ -209,6 +211,51 @@ async fn static_hosting_serves_index_mimes_streams_and_blocks_all_traversal_vect
     );
     let decompressed = gunzip_bytes(&body).await;
     assert_eq!(decompressed, root_html.as_bytes());
+
+    // 1b. Files carry validators, and a matching conditional request is answered with 304.
+    let (status, headers, _) =
+        send_h1_request(addr, Method::GET, "static.example.com", "/docs/", &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    let etag = headers
+        .get(ETAG)
+        .and_then(|v| v.to_str().ok())
+        .expect("etag")
+        .to_owned();
+    let modified = headers
+        .get(http::header::LAST_MODIFIED)
+        .and_then(|v| v.to_str().ok())
+        .expect("last-modified")
+        .to_owned();
+    for condition in [
+        ("if-none-match", etag.as_str()),
+        ("if-modified-since", modified.as_str()),
+    ] {
+        let (status, headers, body) = send_h1_request(
+            addr,
+            Method::GET,
+            "static.example.com",
+            "/docs/",
+            &[condition],
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_MODIFIED, "{condition:?}");
+        assert!(body.is_empty());
+        assert_eq!(
+            headers.get(ETAG).and_then(|v| v.to_str().ok()),
+            Some(etag.as_str())
+        );
+        assert!(headers.get(CONTENT_LENGTH).is_none());
+    }
+    let (status, _, body) = send_h1_request(
+        addr,
+        Method::GET,
+        "static.example.com",
+        "/docs/",
+        &[("if-none-match", "\"stale\"")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_ref(), b"<h1>Docs Home</h1>");
 
     // 2. Subdirectory `index.html` resolution with and without trailing slash.
     for path in ["/docs/", "/docs"] {
@@ -396,8 +443,16 @@ async fn moka_ram_cache_enforces_extensions_ttl_cache_control_override_and_memor
                                 Response::builder()
                                     .status(StatusCode::OK)
                                     .header(CONTENT_TYPE, "text/css")
-                                    .header(CACHE_CONTROL, "private, no-store, max-age=0")
+                                    .header(CACHE_CONTROL, "no-store, max-age=0")
                                     .body(Full::new(Bytes::from("h1 { color: red; }")))
+                                    .expect("resp"),
+                            ),
+                            "/private.css" => Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(CONTENT_TYPE, "text/css")
+                                    .header(CACHE_CONTROL, "private, max-age=60")
+                                    .body(Full::new(Bytes::from("h1 { color: blue; }")))
                                     .expect("resp"),
                             ),
                             "/short-max-age.css" => Ok::<_, Infallible>(
@@ -461,9 +516,7 @@ async fn moka_ram_cache_enforces_extensions_ttl_cache_control_override_and_memor
 
     cfg.domains.push(make_domain(
         "respect.example.com",
-        DomainMode::Proxy {
-            backend_url: format!("http://{upstream_addr}"),
-        },
+        DomainMode::proxy(format!("http://{upstream_addr}")),
         OptimizationConfig {
             cache_enabled: true,
             cache_ttl_secs: 60,
@@ -474,9 +527,7 @@ async fn moka_ram_cache_enforces_extensions_ttl_cache_control_override_and_memor
 
     cfg.domains.push(make_domain(
         "override.example.com",
-        DomainMode::Proxy {
-            backend_url: format!("http://{upstream_addr}"),
-        },
+        DomainMode::proxy(format!("http://{upstream_addr}")),
         OptimizationConfig {
             cache_enabled: true,
             cache_ttl_secs: 120,
@@ -541,13 +592,15 @@ async fn moka_ram_cache_enforces_extensions_ttl_cache_control_override_and_memor
     assert_eq!(b1, b2);
     assert_eq!(count_for("/app.js"), 1);
 
-    // Client WITHOUT `Accept-Encoding: gzip` must NOT receive gzipped bytes.
+    // Client WITHOUT `Accept-Encoding: gzip` must NOT receive gzipped bytes; the miss stored
+    // the identity body it is served from.
     let (st3, h3, b3) =
         send_h1_request(addr, Method::GET, "respect.example.com", "/app.js", &[]).await;
     assert_eq!(st3, StatusCode::OK);
+    assert_eq!(h3.get(&X_CACHE).and_then(|v| v.to_str().ok()), Some("HIT"));
     assert!(h3.get(CONTENT_ENCODING).is_none());
     assert_eq!(&b3[..], &unzipped[..]);
-    assert_eq!(count_for("/app.js"), 2);
+    assert_eq!(count_for("/app.js"), 1);
 
     // 2. Binary `.png` shares single Identity cache entry across gzip and non-gzip clients.
     let (_, h_png1, _) = send_h1_request(
@@ -642,6 +695,23 @@ async fn moka_ram_cache_enforces_extensions_ttl_cache_control_override_and_memor
         Some("HIT")
     );
     assert_eq!(count_for("/no-store.css"), 3);
+
+    // `private` stays binding under the override.
+    for _ in 0..2 {
+        let (_, h_private, _) = send_h1_request(
+            addr,
+            Method::GET,
+            "override.example.com",
+            "/private.css",
+            &[],
+        )
+        .await;
+        assert_eq!(
+            h_private.get(&X_CACHE).and_then(|v| v.to_str().ok()),
+            Some("MISS")
+        );
+    }
+    assert_eq!(count_for("/private.css"), 2);
 
     // 5. Domain-selective cache purge (`invalidate_domain`).
     server
@@ -830,9 +900,7 @@ async fn streaming_gzip_compresses_text_above_1kb_across_h1_h2_and_h3_without_do
     let mut cfg = DitchConfig::default();
     cfg.domains.push(make_domain(
         "gzip.example.com",
-        DomainMode::Proxy {
-            backend_url: format!("http://{upstream_addr}"),
-        },
+        DomainMode::proxy(format!("http://{upstream_addr}")),
         OptimizationConfig::default(),
     ));
     config_engine.save_local(cfg).expect("save");
@@ -1010,6 +1078,153 @@ async fn streaming_gzip_compresses_text_above_1kb_across_h1_h2_and_h3_without_do
         );
         endpoint.close(0u32.into(), b"done");
     }
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn cached_text_is_kept_once_per_coding_and_served_in_the_densest_one_accepted() {
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let upstream_addr = upstream_listener.local_addr().expect("addr");
+    let origin_hits = Arc::new(Mutex::new(0usize));
+    let hits_bg = Arc::clone(&origin_hits);
+    let page: Bytes = "<p>The quick brown fox jumps over the lazy dog.</p>\n"
+        .repeat(400)
+        .into();
+    let page_bg = page.clone();
+
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = upstream_listener.accept().await {
+            let hits = Arc::clone(&hits_bg);
+            let page = page_bg.clone();
+            tokio::spawn(async move {
+                let svc = service_fn(move |_req: Request<Incoming>| {
+                    let hits = Arc::clone(&hits);
+                    let page = page.clone();
+                    async move {
+                        *hits.lock().expect("lock") += 1;
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .header(CONTENT_TYPE, "text/css")
+                                .header(CACHE_CONTROL, "public, max-age=60")
+                                .body(Full::new(page))
+                                .expect("resp"),
+                        )
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let tmp = TempDir::new().expect("tempdir");
+    let layout = DirectoryLayout::new(tmp.path());
+    layout.ensure_directories().expect("dirs");
+    let config_engine = ConfigEngine::load_or_init_local(layout.config_file()).expect("cfg");
+    let mut cfg = DitchConfig::default();
+    cfg.domains.push(make_domain(
+        "dense.example.com",
+        DomainMode::proxy(format!("http://{upstream_addr}")),
+        OptimizationConfig::default(),
+    ));
+    cfg.domains.push(make_domain(
+        "gzip-only.example.com",
+        DomainMode::proxy(format!("http://{upstream_addr}")),
+        OptimizationConfig {
+            brotli_enabled: false,
+            zstd_enabled: false,
+            ..OptimizationConfig::default()
+        },
+    ));
+    config_engine.save_local(cfg).expect("save");
+
+    let server = L7Server::builder(config_engine)
+        .http_bind("127.0.0.1:0".parse().expect("addr"))
+        .https_bind("127.0.0.1:0".parse().expect("addr"))
+        .bind_and_spawn()
+        .await
+        .expect("spawn server");
+    let addr = server.http_addr();
+
+    let get = |host: &'static str, accept: &'static str| async move {
+        let headers: &[(&str, &str)] = if accept.is_empty() {
+            &[]
+        } else {
+            &[("accept-encoding", accept)]
+        };
+        let (status, headers, body) =
+            send_h1_request(addr, Method::GET, host, "/site.css", headers).await;
+        assert_eq!(status, StatusCode::OK);
+        let coding = headers
+            .get(CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("identity")
+            .to_owned();
+        let cache = headers
+            .get(&X_CACHE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        assert_eq!(
+            headers.get(VARY).and_then(|v| v.to_str().ok()),
+            Some("Accept-Encoding")
+        );
+        (coding, cache, body)
+    };
+    let unbrotli = |body: &[u8]| {
+        let mut out = Vec::new();
+        brotli::BrotliDecompress(&mut &body[..], &mut out).expect("valid brotli");
+        out
+    };
+
+    // A miss answers with the cheap dynamic gzip and stores identity only; the first hit
+    // derives the stored coding.
+    let (coding, cache, body) = get("dense.example.com", "gzip, deflate, br, zstd").await;
+    assert_eq!((coding.as_str(), cache.as_str()), ("gzip", "MISS"));
+    assert_eq!(gunzip_bytes(&body).await, page);
+
+    let (coding, cache, body) = get("dense.example.com", "gzip, deflate, br, zstd").await;
+    assert_eq!((coding.as_str(), cache.as_str()), ("zstd", "HIT"));
+    assert_eq!(zstd::decode_all(&body[..]).expect("valid zstd"), page);
+    assert!(body.len() < page.len() / 4);
+
+    let (coding, cache, again) = get("dense.example.com", "zstd").await;
+    assert_eq!((coding.as_str(), cache.as_str()), ("zstd", "HIT"));
+    assert_eq!(again, body, "the stored variant is served, not a new one");
+
+    let (coding, cache, body) = get("dense.example.com", "gzip, br").await;
+    assert_eq!((coding.as_str(), cache.as_str()), ("br", "HIT"));
+    assert_eq!(unbrotli(&body), page);
+
+    let (coding, cache, body) = get("dense.example.com", "gzip, zstd;q=0").await;
+    assert_eq!((coding.as_str(), cache.as_str()), ("gzip", "HIT"));
+    assert_eq!(gunzip_bytes(&body).await, page);
+
+    let (coding, cache, body) = get("dense.example.com", "").await;
+    assert_eq!((coding.as_str(), cache.as_str()), ("identity", "HIT"));
+    assert_eq!(body, page);
+
+    let (status, headers, body) = send_h1_request(
+        addr,
+        Method::GET,
+        "dense.example.com",
+        "/site.css",
+        &[("accept-encoding", "zstd"), ("range", "bytes=3-9")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+    assert!(headers.get(CONTENT_ENCODING).is_none());
+    assert_eq!(body, page.slice(3..=9));
+    assert_eq!(*origin_hits.lock().expect("lock"), 1);
+
+    let (coding, cache, body) = get("gzip-only.example.com", "gzip, br, zstd").await;
+    assert_eq!((coding.as_str(), cache.as_str()), ("gzip", "MISS"));
+    assert_eq!(gunzip_bytes(&body).await, page);
+    let (coding, _, body) = get("gzip-only.example.com", "br").await;
+    assert_eq!(coding, "identity");
+    assert_eq!(body, page);
 
     server.shutdown().await;
 }

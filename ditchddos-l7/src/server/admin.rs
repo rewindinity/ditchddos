@@ -1,19 +1,20 @@
 use bytes::Bytes;
 use http::header::{CONTENT_TYPE, HeaderValue};
 use http::{Request, Response, StatusCode};
-use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
+use http_body_util::Full;
 use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::future::Future;
-use std::net::SocketAddr;
-use std::sync::Arc;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::watch;
 use tokio_rustls::TlsAcceptor;
 use tracing::debug;
 
@@ -60,7 +61,10 @@ impl From<crate::cluster::SyncedFileError> for Refusal {
 
         let status = match err {
             Error::InvalidName { .. } | Error::SymlinkInPath { .. } => StatusCode::BAD_REQUEST,
-            Error::InvalidContent { .. } => StatusCode::UNPROCESSABLE_ENTITY,
+            Error::SameSet { .. } => StatusCode::CONFLICT,
+            Error::InvalidContent { .. } | Error::NodeBudget { .. } => {
+                StatusCode::UNPROCESSABLE_ENTITY
+            }
             Error::TooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
             Error::Io { .. } => StatusCode::INTERNAL_SERVER_ERROR,
         };
@@ -86,15 +90,15 @@ pub(crate) fn reply(outcome: Result<impl Serialize, Refusal>) -> ApiResponse {
 }
 
 pub(crate) async fn read_body(body: Incoming, limit: usize) -> Result<Bytes, Refusal> {
-    let collect = Limited::new(body, limit).collect();
-    match tokio::time::timeout(BODY_TIMEOUT, collect).await {
-        Ok(Ok(collected)) => Ok(collected.to_bytes()),
-        Ok(Err(err)) if err.downcast_ref::<LengthLimitError>().is_some() => Err(Refusal::new(
+    use crate::proxy::body_limit::{BodyPace, CollectError, collect_paced};
+    match collect_paced(body, limit, BodyPace::DEFAULT, BODY_TIMEOUT).await {
+        Ok(bytes) => Ok(bytes),
+        Err(CollectError::TooLarge) => Err(Refusal::new(
             StatusCode::PAYLOAD_TOO_LARGE,
             format!("body exceeds {limit} bytes"),
         )),
-        Ok(Err(err)) => Err(Refusal::bad_request(err)),
-        Err(_) => Err(Refusal::new(
+        Err(CollectError::Stream) => Err(Refusal::bad_request("the body could not be read")),
+        Err(CollectError::TimedOut) => Err(Refusal::new(
             StatusCode::REQUEST_TIMEOUT,
             "timed out reading the body",
         )),
@@ -105,19 +109,110 @@ pub(crate) async fn read_body(body: Incoming, limit: usize) -> Result<Bytes, Ref
 pub(crate) struct AdminLimits {
     pub(crate) max_connections: usize,
     pub(crate) keep_alive: bool,
+    /// Per IPv4 address or IPv6 client prefix. Known peers are not held to it. `0` is unlimited.
+    pub(crate) per_address: usize,
+    /// Of `max_connections`, how many only known peers may take, so that holding every other
+    /// slot cannot keep them out.
+    pub(crate) reserved: usize,
+}
+
+impl AdminLimits {
+    pub(crate) const fn shared(max_connections: usize, keep_alive: bool) -> Self {
+        Self {
+            max_connections,
+            keep_alive,
+            per_address: 0,
+            reserved: 0,
+        }
+    }
+}
+
+/// Who may connect, decided at accept before any TLS work.
+pub(crate) trait Admission: Send + Sync + 'static {
+    fn allows(&self, peer: IpAddr) -> bool;
+    /// May use the reserved slots and is not held to the per-address cap.
+    fn is_known(&self, peer: IpAddr) -> bool;
+}
+
+struct Slots {
+    limits: AdminLimits,
+    state: Mutex<SlotState>,
+}
+
+#[derive(Default)]
+struct SlotState {
+    open: usize,
+    by_address: HashMap<IpAddr, usize>,
+}
+
+struct Slot {
+    slots: Arc<Slots>,
+    address: Option<IpAddr>,
+}
+
+impl Slots {
+    fn take(self: &Arc<Self>, peer: IpAddr, known: bool) -> Option<Slot> {
+        let limits = self.limits;
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let ceiling = if known {
+            limits.max_connections
+        } else {
+            limits.max_connections.saturating_sub(limits.reserved)
+        };
+        if state.open >= ceiling {
+            return None;
+        }
+        let address = (!known && limits.per_address > 0).then(|| crate::net::client_bucket(peer));
+        if let Some(address) = address {
+            let held = state.by_address.entry(address).or_default();
+            if *held >= limits.per_address {
+                return None;
+            }
+            *held += 1;
+        }
+        state.open += 1;
+        Some(Slot {
+            slots: Arc::clone(self),
+            address,
+        })
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut state = self
+            .slots
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        state.open -= 1;
+        if let Some(address) = self.address
+            && let Some(held) = state.by_address.get_mut(&address)
+        {
+            *held -= 1;
+            if *held == 0 {
+                state.by_address.remove(&address);
+            }
+        }
+    }
 }
 
 pub(crate) async fn run_admin_listener<H, F>(
     listener: TcpListener,
     acceptor: Option<TlsAcceptor>,
     limits: AdminLimits,
+    admission: Option<Arc<dyn Admission>>,
     mut shutdown: watch::Receiver<bool>,
     handler: H,
 ) where
     H: Fn(Request<Incoming>, SocketAddr) -> F + Clone + Send + Sync + 'static,
     F: Future<Output = ApiResponse> + Send + 'static,
 {
-    let permits = Arc::new(Semaphore::new(limits.max_connections));
+    let slots = Arc::new(Slots {
+        limits,
+        state: Mutex::default(),
+    });
+    let mut accept_errors = crate::net::AcceptErrors::default();
 
     loop {
         let (stream, peer) = tokio::select! {
@@ -126,18 +221,29 @@ pub(crate) async fn run_admin_listener<H, F>(
             accepted = listener.accept() => match accepted {
                 Ok(accepted) => accepted,
                 Err(err) => {
-                    debug!(%err, "Failed to accept an admin connection");
+                    accept_errors.handle(&err, "admin").await;
                     continue;
                 }
             },
         };
-        let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
+        let ip = peer.ip().to_canonical();
+        if admission
+            .as_ref()
+            .is_some_and(|admission| !admission.allows(ip))
+        {
+            continue;
+        }
+        let known = ip.is_loopback()
+            || admission
+                .as_ref()
+                .is_some_and(|admission| admission.is_known(ip));
+        let Some(slot) = slots.take(ip, known) else {
             continue;
         };
 
         let (acceptor, shutdown, handler) = (acceptor.clone(), shutdown.clone(), handler.clone());
         tokio::spawn(async move {
-            let _permit = permit;
+            let _slot = slot;
             serve_stream(stream, peer, acceptor, limits, shutdown, handler).await;
         });
     }
@@ -194,5 +300,60 @@ async fn serve_http<I, H, F>(
             connection.as_mut().graceful_shutdown();
             let _ = connection.await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn slots(max_connections: usize, per_address: usize, reserved: usize) -> Arc<Slots> {
+        Arc::new(Slots {
+            limits: AdminLimits {
+                max_connections,
+                keep_alive: true,
+                per_address,
+                reserved,
+            },
+            state: Mutex::default(),
+        })
+    }
+
+    fn ip(raw: &str) -> IpAddr {
+        raw.parse().expect("ip")
+    }
+
+    #[test]
+    fn one_address_holds_at_most_its_share() {
+        let slots = slots(100, 2, 0);
+        let held = [
+            slots.take(ip("2001:db8::1"), false).expect("first"),
+            slots.take(ip("2001:db8::2"), false).expect("same /64"),
+        ];
+
+        assert!(slots.take(ip("2001:db8::3"), false).is_none());
+        assert!(slots.take(ip("192.0.2.1"), false).is_some());
+        drop(held);
+        assert!(slots.take(ip("2001:db8::3"), false).is_some());
+    }
+
+    #[test]
+    fn strangers_filling_every_open_slot_leave_the_reserve_to_known_peers() {
+        let slots = slots(4, 1, 2);
+        let _strangers: Vec<_> = ["192.0.2.1", "192.0.2.2"]
+            .into_iter()
+            .map(|peer| slots.take(ip(peer), false).expect("open slot"))
+            .collect();
+
+        assert!(slots.take(ip("192.0.2.3"), false).is_none());
+        let known = [
+            slots.take(ip("198.51.100.1"), true).expect("reserved"),
+            slots
+                .take(ip("198.51.100.1"), true)
+                .expect("no per-address cap"),
+        ];
+        assert!(slots.take(ip("198.51.100.1"), true).is_none());
+        drop(known);
+        assert_eq!(slots.state.lock().expect("lock").open, 2);
     }
 }

@@ -1,9 +1,9 @@
 use bytes::{Buf, Bytes};
 use clap::Parser;
 use ditchddos_l7::config::{
-    ChallengeConfig, ConfigEngine, DitchConfig, DomainConfig, DomainLimits, DomainMode,
-    DomainWafConfig, ErrorPageConfig, MonitorVerifyMode, OptimizationConfig, ProtocolConfig,
-    TlsCertConfig, UptimeMonitorConfig,
+    ChallengeConfig, ConfigEngine, CorsConfig, DitchConfig, DomainConfig, DomainLimits, DomainMode,
+    DomainWafConfig, ErrorPageConfig, HeadersConfig, MonitorVerifyMode, OptimizationConfig,
+    ProtocolConfig, TlsCertConfig, UptimeMonitorConfig,
 };
 use ditchddos_l7::ipset::IpSetManager;
 use ditchddos_l7::layout::DirectoryLayout;
@@ -147,7 +147,7 @@ fn domain_config(name: &str, mode: DomainMode, verify_mode: MonitorVerifyMode) -
         domain: name.to_string(),
         mode,
         protocols: ProtocolConfig::default(),
-        tls: TlsCertConfig::Acme,
+        tls: TlsCertConfig::default(),
         limits: DomainLimits::default(),
         optimization: OptimizationConfig::default(),
         uptime_monitor: UptimeMonitorConfig {
@@ -159,15 +159,13 @@ fn domain_config(name: &str, mode: DomainMode, verify_mode: MonitorVerifyMode) -
         waf: DomainWafConfig::default(),
         error_pages: ErrorPageConfig::default(),
         challenge: ChallengeConfig::default(),
+        cors: CorsConfig::default(),
+        headers: HeadersConfig::default(),
     }
 }
 
 fn proxied_url(url: String, verify_mode: MonitorVerifyMode) -> DomainConfig {
-    domain_config(
-        HOST_NAME,
-        DomainMode::Proxy { backend_url: url },
-        verify_mode,
-    )
+    domain_config(HOST_NAME, DomainMode::proxy(url), verify_mode)
 }
 
 fn proxied(backend: &Backend, verify_mode: MonitorVerifyMode) -> DomainConfig {
@@ -608,9 +606,7 @@ async fn subdomains_of_a_wildcard_share_one_health_state() {
     let backend = Backend::healthy().await;
     let domain = domain_config(
         "*.example.com",
-        DomainMode::Proxy {
-            backend_url: backend.url(),
-        },
+        DomainMode::proxy(backend.url()),
         MonitorVerifyMode::UaOnly,
     );
     let edge = start_edge(vec![domain]).await;

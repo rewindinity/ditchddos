@@ -1,15 +1,16 @@
-use crate::config::{DomainConfig, normalize_domain};
+use crate::config::{DomainConfig, DomainMode, normalize_domain};
 use crate::error_pages::{RayId, mark_rejected};
 use crate::proxy::pool::{IoTimeoutBudget, ParsedBackendTarget, TimeoutIo, UpstreamPool};
+use crate::proxy::upstream::ActiveRequest;
 use crate::proxy::{
     ProxyError, apply_forwarding_headers, extract_client_host, headers_contain_token,
-    map_proxy_error_response, strip_hop_by_hop_headers_preserving_upgrade,
+    map_proxy_error_response, set_upstream_host, strip_hop_by_hop_headers_preserving_upgrade,
 };
 use crate::server::handler::{ReqBody, RespBody, empty_response_body, plain_status_response};
 use crate::server::metadata::RequestContext;
 use crate::telemetry::ByteMeter;
 use bytes::Bytes;
-use http::header::{CONNECTION, HOST, HeaderValue, UPGRADE};
+use http::header::{CONNECTION, HeaderValue, UPGRADE};
 use http::{Method, Request, Response, StatusCode, Version};
 use http_body_util::{BodyExt, Empty};
 use hyper::upgrade::OnUpgrade;
@@ -73,7 +74,10 @@ impl WsConnectionTracker {
             return None;
         }
 
-        let key = (normalize_domain(domain).into_owned(), client_ip);
+        let key = (
+            normalize_domain(domain).into_owned(),
+            crate::net::client_bucket(client_ip),
+        );
         let mut map = self.per_ip.lock().ok()?;
         let current = map.get(&key).copied().unwrap_or(0);
         if current >= max_per_ip {
@@ -93,7 +97,10 @@ impl WsConnectionTracker {
 
     #[must_use]
     pub fn active_for_ip(&self, domain: &str, client_ip: IpAddr) -> u32 {
-        let key = (normalize_domain(domain).into_owned(), client_ip);
+        let key = (
+            normalize_domain(domain).into_owned(),
+            crate::net::client_bucket(client_ip),
+        );
         self.per_ip
             .lock()
             .ok()
@@ -249,6 +256,13 @@ impl ClientWsFrameInspector {
         now: Instant,
         out: &mut Vec<u8>,
     ) -> Result<(), WsFrameViolation> {
+        self.inspect(chunk, now)?;
+        out.extend_from_slice(chunk);
+        Ok(())
+    }
+
+    /// Validates a chunk without changing it, so the caller forwards the bytes it read.
+    pub fn inspect(&mut self, chunk: &[u8], now: Instant) -> Result<(), WsFrameViolation> {
         let mut cursor = 0usize;
 
         while cursor < chunk.len() {
@@ -308,7 +322,6 @@ impl ClientWsFrameInspector {
                     }
 
                     self.rate_limiter.check_and_record(now)?;
-                    out.extend_from_slice(&buf[..expected_header_len]);
 
                     let mask_len = if (buf[1] & 0x80) != 0 { 4u64 } else { 0u64 };
                     let remaining = mask_len.saturating_add(payload_len);
@@ -324,7 +337,6 @@ impl ClientWsFrameInspector {
                 FrameParseState::Payload { remaining } => {
                     let avail = (chunk.len() - cursor) as u64;
                     let take = (*remaining).min(avail) as usize;
-                    out.extend_from_slice(&chunk[cursor..cursor + take]);
                     cursor += take;
                     *remaining -= take as u64;
                     if *remaining == 0 {
@@ -348,6 +360,7 @@ pub(crate) async fn handle_websocket_upgrade(
     target: &ParsedBackendTarget,
     pool: &UpstreamPool,
     ws_tracker: &WsConnectionTracker,
+    active: ActiveRequest,
 ) -> Response<RespBody> {
     if req.version() != Version::HTTP_11 {
         return plain_status_response(
@@ -357,7 +370,7 @@ pub(crate) async fn handle_websocket_upgrade(
     }
 
     let limits = &domain_cfg.limits;
-    let client_ip = ctx.connection().peer_addr.ip();
+    let client_ip = ctx.client_ip();
 
     let Some(ws_guard) = ws_tracker.try_acquire(
         &domain_cfg.domain,
@@ -375,6 +388,7 @@ pub(crate) async fn handle_websocket_upgrade(
 
     let client_on_upgrade = hyper::upgrade::on(&mut req);
     let meter = req.extensions_mut().remove::<ByteMeter>();
+    let still_allowed = req.extensions_mut().remove::<TunnelCheck>();
     let target_uri = match target.build_origin_form_uri(req.uri()) {
         Ok(uri) => uri,
         Err(err) => return map_proxy_error_response(&err),
@@ -424,7 +438,6 @@ pub(crate) async fn handle_websocket_upgrade(
     parts.uri = target_uri;
     parts.version = Version::HTTP_11;
 
-    let prior_xff = crate::proxy::collect_untrusted_free_xff(&parts.headers);
     strip_hop_by_hop_headers_preserving_upgrade(&mut parts.headers);
     parts
         .headers
@@ -432,18 +445,20 @@ pub(crate) async fn handle_websocket_upgrade(
     parts
         .headers
         .insert(UPGRADE, HeaderValue::from_static("websocket"));
-    if !parts.headers.contains_key(HOST)
-        && let Ok(hv) = HeaderValue::from_str(&client_host)
-    {
-        parts.headers.insert(HOST, hv);
-    }
+    let client_host = HeaderValue::from_str(&client_host).ok();
+    let passed_headers = match &domain_cfg.mode {
+        DomainMode::Proxy(proxy) => proxy.pass_client_headers.as_slice(),
+        DomainMode::Static { .. } => &[],
+    };
+    set_upstream_host(&mut parts.headers, client_host.as_ref());
     apply_forwarding_headers(
         &mut parts.headers,
-        prior_xff.as_deref(),
-        client_ip,
+        ctx.client(),
         ctx.connection().is_encrypted(),
-        &client_host,
+        client_host,
+        passed_headers,
     );
+    crate::edge::rewrite_request(&mut parts);
 
     let upstream_req = Request::from_parts(parts, Empty::<Bytes>::new());
     let send_res = match read_timeout {
@@ -487,18 +502,21 @@ pub(crate) async fn handle_websocket_upgrade(
     let (resp_parts, _) = upstream_resp.into_parts();
     let response = Response::from_parts(resp_parts, empty_response_body());
 
-    let max_frame_size = limits.max_ws_frame_size;
-    let max_frames_per_sec = limits.max_ws_frames_per_sec;
+    let tunnel = TunnelLimits {
+        max_frame_size: limits.max_ws_frame_size,
+        max_frames_per_sec: limits.max_ws_frames_per_sec,
+        write_timeout,
+    };
 
     tokio::spawn(async move {
+        let _active = active;
         run_guarded_ws_tunnel(
             client_on_upgrade,
             backend_on_upgrade,
             ws_guard,
-            max_frame_size,
-            max_frames_per_sec,
-            write_timeout,
+            tunnel,
             meter,
+            still_allowed,
         )
         .await;
     });
@@ -533,15 +551,26 @@ async fn collect_non_upgraded_body(
     ))
 }
 
+#[derive(Clone, Copy)]
+struct TunnelLimits {
+    max_frame_size: usize,
+    max_frames_per_sec: u32,
+    write_timeout: Option<Duration>,
+}
+
 async fn run_guarded_ws_tunnel(
     client_upgrade: OnUpgrade,
     backend_upgrade: OnUpgrade,
     _ws_guard: WsConnectionGuard,
-    max_frame_size: usize,
-    max_frames_per_sec: u32,
-    write_timeout: Option<Duration>,
+    limits: TunnelLimits,
     meter: Option<ByteMeter>,
+    still_allowed: Option<TunnelCheck>,
 ) {
+    let TunnelLimits {
+        max_frame_size,
+        max_frames_per_sec,
+        write_timeout,
+    } = limits;
     let Ok(Ok(client_upgraded)) =
         tokio::time::timeout(UPGRADE_RESOLVE_TIMEOUT, client_upgrade).await
     else {
@@ -567,6 +596,21 @@ async fn run_guarded_ws_tunnel(
     let b2c = pump_backend_to_client(&mut backend_rd, &mut client_wr, write_timeout, meter);
     tokio::pin!(c2b);
     tokio::pin!(b2c);
+    let revoked = async {
+        let Some(still_allowed) = still_allowed else {
+            return std::future::pending().await;
+        };
+        let mut every = tokio::time::interval(TUNNEL_RECHECK);
+        every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        every.tick().await;
+        loop {
+            every.tick().await;
+            if !(still_allowed.0)() {
+                return;
+            }
+        }
+    };
+    tokio::pin!(revoked);
 
     tokio::select! {
         res = &mut c2b => {
@@ -579,8 +623,17 @@ async fn run_guarded_ws_tunnel(
                 let _ = tokio::time::timeout(HALF_CLOSE_DRAIN_TIMEOUT, &mut c2b).await;
             }
         }
+        () = &mut revoked => {}
     }
 }
+
+/// How often an open tunnel asks whether its client may still have it.
+const TUNNEL_RECHECK: Duration = Duration::from_secs(5);
+
+/// Whether a tunnel admitted earlier may stay open: the request path checks a client once, and a
+/// tunnel lives for hours. Put on the upgrade request by the handler.
+#[derive(Clone)]
+pub(crate) struct TunnelCheck(pub(crate) Arc<dyn Fn() -> bool + Send + Sync>);
 
 async fn pump_client_to_backend<R, W>(
     client_rd: &mut R,
@@ -596,7 +649,6 @@ where
 {
     let mut inspector = ClientWsFrameInspector::new(max_frame_size, max_frames_per_sec);
     let mut read_buf = vec![0u8; TUNNEL_IO_BUF_SIZE];
-    let mut forward_buf = Vec::with_capacity(TUNNEL_IO_BUF_SIZE);
 
     loop {
         let n = client_rd.read(&mut read_buf).await?;
@@ -608,17 +660,11 @@ where
             meter.add(n);
         }
 
-        forward_buf.clear();
-        if let Err(violation) =
-            inspector.inspect_and_emit(&read_buf[..n], Instant::now(), &mut forward_buf)
-        {
+        if let Err(violation) = inspector.inspect(&read_buf[..n], Instant::now()) {
             debug!(%violation, "Closing WebSocket tunnel due to client frame policy violation");
             return Err(io::Error::new(io::ErrorKind::InvalidData, violation));
         }
-
-        if !forward_buf.is_empty() {
-            write_and_flush_bounded(backend_wr, &forward_buf, write_timeout).await?;
-        }
+        write_and_flush_bounded(backend_wr, &read_buf[..n], write_timeout).await?;
     }
 }
 
@@ -676,6 +722,19 @@ const fn duration_from_ms(ms: u64) -> Option<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ws_cap_counts_one_ipv6_client_prefix() {
+        let tracker = WsConnectionTracker::new();
+        let first: IpAddr = "2001:db8:1:2::1".parse().unwrap();
+        let second: IpAddr = "2001:db8:1:2::2".parse().unwrap();
+        let other: IpAddr = "2001:db8:1:3::1".parse().unwrap();
+        let _a = tracker.try_acquire("site.test", first, 2).unwrap();
+        let _b = tracker.try_acquire("site.test", second, 2).unwrap();
+        assert!(tracker.try_acquire("site.test", second, 2).is_none());
+        assert_eq!(tracker.active_for_ip("site.test", first), 2);
+        assert!(tracker.try_acquire("site.test", other, 2).is_some());
+    }
 
     fn encode_masked_ws_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
         let mask = [0x37, 0xfa, 0x21, 0x3d];

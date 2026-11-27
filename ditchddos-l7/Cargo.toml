@@ -1,7 +1,9 @@
 [package]
 name = "ditchddos-l7"
-version = "0.1.0"
+version = "0.9.0-beta.1"
 edition = "2024"
+# AtomicU64::try_update is stable since 1.95; checked by building in rust:1.95 (1.94 fails).
+rust-version = "1.95"
 license = "MIT"
 authors = ["DitchDDoS Contributors"]
 description = "DitchDDoS L7 WAF, Reverse Proxy, and Control Plane"
@@ -26,14 +28,30 @@ harness = false
 name = "telemetry_record"
 harness = false
 
+[[bench]]
+name = "lfi_filter"
+harness = false
+
+[[bench]]
+name = "cache_rules"
+harness = false
+
+[[bench]]
+name = "crs_rules"
+harness = false
+
 [dependencies]
+aho-corasick = "1.1"
 anyhow = "1.0"
 arc-swap = "1.7"
 async-compression = { version = "0.4", features = ["tokio", "gzip"] }
 base64 = "0.22"
+brotli = "9.1"
 bytes = "1.10"
 clap = { version = "4.5", features = ["derive", "env"] }
 dashmap = "6"
+flate2 = "1.1"
+foldhash = "0.2"
 futures-util = "0.3"
 h3 = "0.0.8"
 h3-quinn = "0.0.10"
@@ -48,29 +66,44 @@ ip_network_table = "0.2"
 libc = "0.2"
 moka = { version = "0.12", features = ["sync"] }
 percent-encoding = "2"
+qrcodegen = "1.8"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log", "bloom"] }
 quinn-proto = { version = "0.11", default-features = false, features = ["rustls-ring"] }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring", "x509-parser"] }
 regex = "1"
+regex-syntax = "0.8"
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
 rustls-native-certs = "0.8"
-rustls-pemfile = "2.2"
 rustls-pki-types = "1.10"
 webpki-root-certs = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+serde_ignored = "0.1"
 sha2 = "0.11"
+socket2 = { version = "0.6", features = ["all"] }
 thiserror = "2.0"
+time = { version = "0.3", default-features = false, features = ["std"] }
 tokio = { version = "1.40", features = ["full"] }
 tokio-postgres = "0.7"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 x509-parser = { version = "0.18", default-features = false }
+zstd = "0.14"
 
 [dev-dependencies]
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
-rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring", "x509-parser"] }
 tempfile = "3.12"
-time = { version = "0.3", default-features = false, features = ["std"] }
 tokio = { version = "1.40", features = ["test-util"] }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = "debuginfo"
+
+# Fat LTO over one codegen unit needs several GB of RAM, more than a small VPS has.
+[profile.lowmem]
+inherits = "release"
+lto = "thin"
+codegen-units = 16

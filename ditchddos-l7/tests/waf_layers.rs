@@ -1,17 +1,17 @@
 use bytes::Bytes;
 use clap::Parser;
 use ditchddos_l7::config::{
-    ChallengeConfig, ConfigEngine, CustomPathRule, DitchConfig, DomainConfig, DomainLimits,
-    DomainMode, DomainWafConfig, ErrorPageConfig, MonitorVerifyMode, OptimizationConfig,
-    PathMatchType, PathRateLimitRule, ProtocolConfig, RuleAction, TlsCertConfig,
-    UptimeMonitorConfig, WafAction,
+    ChallengeConfig, ConfigEngine, CorsConfig, CustomPathRule, DitchConfig, DomainConfig,
+    DomainLimits, DomainMode, DomainWafConfig, ErrorPageConfig, HeadersConfig, MonitorVerifyMode,
+    OptimizationConfig, PathMatchType, PathRateLimitRule, ProtocolConfig, RuleAction,
+    TlsCertConfig, UptimeMonitorConfig, WafAction,
 };
 use ditchddos_l7::ipset::IpSetManager;
 use ditchddos_l7::layout::DirectoryLayout;
 use ditchddos_l7::server::{L7Server, ServerError};
 use ditchddos_l7::tls::{CertRegistry, load_certified_key_from_pem_bytes, ring_crypto_provider};
 use ditchddos_l7::waf::{BanPreset, BanRequest, BanSink, WafConfigError, WafEngine, WafRequest};
-use ditchddos_l7::{CliArgs, RuntimeContext};
+use ditchddos_l7::{CliArgs, RuntimeContext, XdpControl};
 use http::header::{HOST, USER_AGENT};
 use http::{HeaderMap, Request, Response, StatusCode, Version};
 use http_body_util::{BodyExt, Empty, Full};
@@ -85,17 +85,17 @@ impl Backend {
 fn domain_named(name: &str, backend: &Backend) -> DomainConfig {
     DomainConfig {
         domain: name.to_string(),
-        mode: DomainMode::Proxy {
-            backend_url: format!("http://{}", backend.addr),
-        },
+        mode: DomainMode::proxy(format!("http://{}", backend.addr)),
         protocols: ProtocolConfig::default(),
-        tls: TlsCertConfig::Acme,
+        tls: TlsCertConfig::default(),
         limits: DomainLimits::default(),
         optimization: OptimizationConfig::default(),
         uptime_monitor: UptimeMonitorConfig::default(),
         waf: DomainWafConfig::default(),
         error_pages: ErrorPageConfig::default(),
         challenge: ChallengeConfig::default(),
+        cors: CorsConfig::default(),
+        headers: HeadersConfig::default(),
     }
 }
 
@@ -134,6 +134,20 @@ fn prepare_layout() -> (TempDir, DirectoryLayout) {
         "127.0.3.0/24\n",
     );
     write(layout.ipsets_uptime_dir(), "monitors.cidr", "127.0.5.1\n");
+    write(layout.ipsets_asn_dir(), "AS64500.cidr", "127.0.6.0/23\n");
+    write(layout.ipsets_asn_dir(), "AS64501.cidr", "127.0.7.0/24\n");
+    write(
+        layout.ipsets_asn_dir(),
+        "group-hosting.cidr",
+        "127.0.6.0/23\n",
+    );
+    write(layout.ipsets_asn_dir(), "AS64502.cidr", "127.0.1.0/25\n");
+    fs::create_dir_all(layout.agents_dir().join("partners")).expect("agents dir");
+    write(
+        &layout.agents_dir().join("partners"),
+        "acme.txt",
+        "# partner crawlers\n*AcmePartnerBot*\n",
+    );
     (tmp, layout)
 }
 
@@ -223,11 +237,13 @@ async fn send_to(
         .expect("handshake");
     tokio::spawn(connection);
 
-    let mut builder = Request::builder().uri(path).header(HOST, host);
-    if let Some(agent) = agent {
-        builder = builder.header(USER_AGENT, agent);
-    }
-    let req = builder.body(Empty::<Bytes>::new()).expect("request");
+    // Without an agent of its own a request would be judged as a command-line tool.
+    let req = Request::builder()
+        .uri(path)
+        .header(HOST, host)
+        .header(USER_AGENT, agent.unwrap_or("layer-test/1.0"))
+        .body(Empty::<Bytes>::new())
+        .expect("request");
 
     let (parts, body) = sender.send_request(req).await.expect("send").into_parts();
     Reply {
@@ -288,7 +304,7 @@ async fn whitelist_skips_every_later_layer() {
     domain.waf.ip_whitelist = vec!["127.0.3.0/24".to_string()];
     domain.waf.ip_blacklist = vec![MALICIOUS_IP.to_string()];
     domain.waf.rate_limit.soft_limit_requests = 1;
-    domain.waf.rate_limit.soft_limit_action = WafAction::Drop;
+    domain.waf.rate_limit.soft_limit_action = WafAction::Drop.into();
     let edge = Edge::start(vec![domain]).await;
 
     for _ in 0..3 {
@@ -351,6 +367,7 @@ fn timed(action: WafAction, ban_secs: u64) -> RuleAction {
     RuleAction {
         action,
         ban_secs: Some(ban_secs),
+        challenge: None,
     }
 }
 
@@ -383,6 +400,46 @@ async fn a_domain_can_limit_itself_to_the_malicious_sets_it_names() {
     let edge = Edge::start(vec![other]).await;
 
     edge.get(MALICIOUS_IP, "/").await.assert_allowed();
+}
+
+#[tokio::test]
+async fn a_custom_user_agent_category_works_in_both_waf_modes() {
+    let backend = Backend::spawn().await;
+    let agent = Some("Mozilla/5.0 (compatible; AcmePartnerBot/3.1)");
+    let mut basic = domain(&backend);
+    basic
+        .waf
+        .anti_bot
+        .agent_rules
+        .insert("partners".to_string(), WafAction::Drop.into());
+    let edge = Edge::start(vec![basic]).await;
+    edge.send(OTHER_IP, HOST_NAME, "/", agent)
+        .await
+        .assert_rejected();
+    edge.send(OTHER_IP, HOST_NAME, "/", Some("AcmeOtherBot/1"))
+        .await
+        .assert_allowed();
+
+    let mut advanced = domain(&backend);
+    advanced.waf = serde_json::from_value(serde_json::json!({
+        "mode": "advanced",
+        "expression_rules": [{
+            "name": "partners only on /partner",
+            "when": { "type": "all", "of": [
+                { "type": "match", "field": "agent_set", "op": "eq", "value": "partners" },
+                { "type": "match", "field": "uri_path", "op": "ne", "value": "/partner" }
+            ] },
+            "then": "block"
+        }]
+    }))
+    .expect("waf");
+    let edge = Edge::start(vec![advanced]).await;
+    edge.send(OTHER_IP, HOST_NAME, "/", agent)
+        .await
+        .assert_rejected();
+    edge.send(OTHER_IP, HOST_NAME, "/partner", agent)
+        .await
+        .assert_allowed();
 }
 
 #[tokio::test]
@@ -533,6 +590,117 @@ async fn geoip_pass_does_not_skip_later_layers() {
     assert_eq!(edge.sink.bans().len(), 1);
 }
 
+const AS64500_IP: &str = "127.0.6.5";
+const AS64501_IP: &str = "127.0.7.5";
+const PL_AS64502_IP: &str = "127.0.1.5";
+
+async fn asn_edge(domain: DomainConfig, hosting: &[&str]) -> Edge {
+    let edge = Edge::start(vec![domain.clone()]).await;
+    let mut config = config_with(vec![domain]);
+    config.feeds = serde_json::from_value(serde_json::json!({
+        "asns": { "groups": { "hosting": hosting }, "schedule": "manual" },
+    }))
+    .expect("feeds");
+    edge.engine.save_local(config).expect("save config");
+    edge
+}
+
+#[tokio::test]
+async fn an_as_rule_wins_over_its_group_and_the_longest_prefix_picks_the_as() {
+    let backend = Backend::spawn().await;
+    let mut domain = domain(&backend);
+    domain.waf.asn_rules = HashMap::from([
+        ("group:hosting".to_string(), timed(WafAction::FullDrop, 222)),
+        ("AS64501".to_string(), WafAction::Pass.into()),
+    ]);
+    let edge = asn_edge(domain, &["AS64500", "AS64501"]).await;
+
+    edge.get(AS64501_IP, "/").await.assert_allowed();
+    edge.get(OTHER_IP, "/").await.assert_allowed();
+    edge.get(AS64500_IP, "/").await.assert_rejected();
+    let bans = edge.sink.bans();
+    assert_eq!(bans.len(), 1);
+    assert_eq!(bans[0].duration, Duration::from_secs(222));
+}
+
+#[tokio::test]
+async fn a_group_rule_follows_the_as_that_announces_the_longest_prefix() {
+    let backend = Backend::spawn().await;
+    let mut domain = domain(&backend);
+    domain.waf.asn_rules = HashMap::from([("group:Hosting".to_string(), WafAction::Drop.into())]);
+    let edge = asn_edge(domain.clone(), &["AS64500"]).await;
+
+    edge.get(AS64500_IP, "/").await.assert_rejected();
+    edge.get(AS64501_IP, "/").await.assert_allowed();
+
+    let both = asn_edge(domain, &["AS64500", "AS64501"]).await;
+    both.get(AS64501_IP, "/").await.assert_rejected();
+}
+
+#[tokio::test]
+async fn asn_rules_come_after_malicious_sets_and_before_countries() {
+    let backend = Backend::spawn().await;
+    let mut domain = domain(&backend);
+    domain.waf.asn_rules = HashMap::from([("as64502".to_string(), WafAction::Challenge.into())]);
+    domain.waf.geoip_rules = HashMap::from([("PL".to_string(), WafAction::Drop.into())]);
+    let edge = Edge::start(vec![domain]).await;
+
+    edge.get(PL_AS64502_IP, "/").await.assert_challenged();
+    edge.get("127.0.1.200", "/").await.assert_rejected();
+}
+
+#[tokio::test]
+async fn path_rules_can_allow_an_as_or_a_group() {
+    let backend = Backend::spawn().await;
+    let mut domain = domain(&backend);
+    domain.waf.path_filter.custom_rules = vec![
+        custom_rule(
+            PathMatchType::Prefix,
+            "/admin",
+            &["AS64501"],
+            WafAction::Drop,
+        ),
+        custom_rule(
+            PathMatchType::Prefix,
+            "/staff",
+            &["group:hosting"],
+            WafAction::Drop,
+        ),
+    ];
+    let edge = Edge::start(vec![domain]).await;
+
+    edge.get(AS64501_IP, "/admin").await.assert_allowed();
+    edge.get(AS64500_IP, "/admin").await.assert_rejected();
+    edge.get(AS64500_IP, "/staff").await.assert_allowed();
+    edge.get(OTHER_IP, "/staff").await.assert_rejected();
+}
+
+#[test]
+fn an_asn_rule_must_name_an_as_or_a_group() {
+    let backend_free = DomainConfig {
+        domain: HOST_NAME.to_string(),
+        mode: DomainMode::proxy("http://127.0.0.1:1".to_string()),
+        protocols: ProtocolConfig::default(),
+        tls: TlsCertConfig::default(),
+        limits: DomainLimits::default(),
+        optimization: OptimizationConfig::default(),
+        uptime_monitor: UptimeMonitorConfig::default(),
+        waf: DomainWafConfig {
+            asn_rules: HashMap::from([("amazon".to_string(), WafAction::Drop.into())]),
+            ..DomainWafConfig::default()
+        },
+        error_pages: ErrorPageConfig::default(),
+        challenge: ChallengeConfig::default(),
+        cors: CorsConfig::default(),
+        headers: HeadersConfig::default(),
+    };
+    let err = WafEngine::validate(&config_with(vec![backend_free])).expect_err("refused");
+    assert!(
+        matches!(err, WafConfigError::InvalidAsnRule { ref key, .. } if key == "amazon"),
+        "{err}"
+    );
+}
+
 #[tokio::test]
 async fn bot_categories_apply_their_configured_actions() {
     let backend = Backend::spawn().await;
@@ -606,76 +774,190 @@ async fn send_over_tls(
     sender.send_request(req).await.expect("send").status()
 }
 
+struct TlsEdge {
+    _tmp: TempDir,
+    engine: ConfigEngine,
+    server: L7Server,
+    root: CertificateDer<'static>,
+    observed: Arc<Mutex<Option<String>>>,
+}
+
+impl TlsEdge {
+    async fn start(backend: &Backend) -> Self {
+        let (tmp, layout) = prepare_layout();
+        let certified = rcgen::generate_simple_self_signed(vec![HOST_NAME.to_string()])
+            .expect("self-signed cert");
+        let key = load_certified_key_from_pem_bytes(
+            certified.cert.pem().as_bytes(),
+            certified.signing_key.serialize_pem().as_bytes(),
+            HOST_NAME,
+        )
+        .expect("load key");
+        let registry = Arc::new(CertRegistry::new());
+        registry.upsert(HOST_NAME, key);
+
+        let engine = ConfigEngine::load_or_init_local(layout.config_file()).expect("config");
+        engine
+            .save_local(config_with(vec![domain(backend)]))
+            .expect("save config");
+        let ip_sets = IpSetManager::load_from_layout(&layout)
+            .await
+            .expect("load IP sets");
+
+        let observed = Arc::new(Mutex::new(None));
+        let observed_by_rule = Arc::clone(&observed);
+        let waf = WafEngine::standard(ip_sets).with_rule(move |request: &WafRequest<'_>| {
+            let fingerprint = request.ctx.connection().ja4().map(ToString::to_string);
+            *observed_by_rule.lock().expect("lock") = fingerprint;
+            None
+        });
+        let server = L7Server::builder(engine.clone())
+            .cert_registry(registry)
+            .waf_engine(waf)
+            .http_bind("127.0.0.1:0".parse().expect("addr"))
+            .https_bind("127.0.0.1:0".parse().expect("addr"))
+            .bind_and_spawn()
+            .await
+            .expect("bind edge");
+
+        Self {
+            _tmp: tmp,
+            engine,
+            server,
+            root: certified.cert.der().clone(),
+            observed,
+        }
+    }
+
+    /// Only requests that pass every standard layer reach the observing rule.
+    fn last_fingerprint(&self) -> String {
+        self.observed
+            .lock()
+            .expect("lock")
+            .take()
+            .expect("the handshake produced a JA4")
+    }
+
+    fn list_tool(&self, fingerprint: String) {
+        let mut config = (**self.engine.load()).clone();
+        config.domains[0].waf.anti_bot.ja4_tool_fingerprints = vec![fingerprint];
+        self.engine.save_local(config).expect("save config");
+    }
+}
+
 #[tokio::test]
 async fn browser_claim_over_a_tool_tls_stack_is_rejected() {
     let backend = Backend::spawn().await;
-    let (tmp, layout) = prepare_layout();
-    let certified =
-        rcgen::generate_simple_self_signed(vec![HOST_NAME.to_string()]).expect("self-signed cert");
-    let key = load_certified_key_from_pem_bytes(
-        certified.cert.pem().as_bytes(),
-        certified.signing_key.serialize_pem().as_bytes(),
-        HOST_NAME,
-    )
-    .expect("load key");
-    let registry = Arc::new(CertRegistry::new());
-    registry.upsert(HOST_NAME, key);
-    let root = certified.cert.der().clone();
-
-    let engine = ConfigEngine::load_or_init_local(layout.config_file()).expect("config");
-    engine
-        .save_local(config_with(vec![domain(&backend)]))
-        .expect("save config");
-    let ip_sets = IpSetManager::load_from_layout(&layout)
-        .await
-        .expect("load IP sets");
-
-    let observed = Arc::new(Mutex::new(None));
-    let observed_by_rule = Arc::clone(&observed);
-    let waf = WafEngine::standard(ip_sets).with_rule(move |request: &WafRequest<'_>| {
-        let fingerprint = request.ctx.connection().ja4().map(ToString::to_string);
-        *observed_by_rule.lock().expect("lock") = fingerprint;
-        None
-    });
-    let server = L7Server::builder(engine.clone())
-        .cert_registry(registry)
-        .waf_engine(waf)
-        .http_bind("127.0.0.1:0".parse().expect("addr"))
-        .https_bind("127.0.0.1:0".parse().expect("addr"))
-        .bind_and_spawn()
-        .await
-        .expect("bind edge");
-    let tls_addr = server.https_tcp_addr();
+    let edge = TlsEdge::start(&backend).await;
+    let tls_addr = edge.server.https_tcp_addr();
+    let root = &edge.root;
 
     assert_eq!(
-        send_over_tls(tls_addr, &root, CHROME).await,
+        send_over_tls(tls_addr, root, CHROME).await,
         StatusCode::OK,
         "this client's fingerprint is not listed yet"
     );
-    let fingerprint = observed
-        .lock()
-        .expect("lock")
-        .clone()
-        .expect("the handshake produced a JA4");
-
-    let mut config = (**engine.load()).clone();
-    config.domains[0].waf.anti_bot.ja4_tool_fingerprints = vec![fingerprint];
-    engine.save_local(config).expect("save config");
+    edge.list_tool(edge.last_fingerprint());
 
     assert_eq!(
-        send_over_tls(tls_addr, &root, CHROME).await,
+        send_over_tls(tls_addr, root, CHROME).await,
         StatusCode::FORBIDDEN
     );
     assert_eq!(
-        send_over_tls(tls_addr, &root, "InternalService/2.0").await,
-        StatusCode::OK,
-        "an honest agent contradicts nothing"
+        send_over_tls(tls_addr, root, "InternalService/2.0").await,
+        StatusCode::FORBIDDEN,
+        "a listed stack is a command-line tool under any agent"
     );
-    send_to(server.http_addr(), OTHER_IP, HOST_NAME, "/", Some(CHROME))
-        .await
-        .assert_allowed();
+    send_to(
+        edge.server.http_addr(),
+        OTHER_IP,
+        HOST_NAME,
+        "/",
+        Some(CHROME),
+    )
+    .await
+    .assert_allowed();
+}
 
-    drop(tmp);
+/// TLS 1.2 support makes rustls send `session_ticket` on a full handshake and swap it for
+/// `pre_shared_key` when it resumes TLS 1.3, as Firefox does.
+fn resuming_tls_config(root: &CertificateDer<'static>) -> Arc<rustls::ClientConfig> {
+    let mut roots = RootCertStore::empty();
+    roots.add(root.clone()).expect("add root");
+    let mut config = rustls::ClientConfig::builder_with_provider(ring_crypto_provider())
+        .with_safe_default_protocol_versions()
+        .expect("versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Arc::new(config)
+}
+
+async fn send_with_session(
+    tls: &Arc<rustls::ClientConfig>,
+    addr: SocketAddr,
+    agent: &str,
+) -> StatusCode {
+    let tcp = TcpStream::connect(addr).await.expect("connect");
+    let stream = TlsConnector::from(Arc::clone(tls))
+        .connect(ServerName::try_from(HOST_NAME).expect("sni"), tcp)
+        .await
+        .expect("tls");
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .expect("http1 handshake");
+    tokio::spawn(connection);
+
+    let req = Request::builder()
+        .uri("/")
+        .header(HOST, HOST_NAME)
+        .header(USER_AGENT, agent)
+        .body(Empty::<Bytes>::new())
+        .expect("request");
+    let resp = sender.send_request(req).await.expect("send");
+    let status = resp.status();
+    resp.into_body().collect().await.expect("body");
+    status
+}
+
+/// A listed tool once got a fresh 403 and then a 200 by resuming its TLS session, because
+/// resumption changes the JA4 `c` section.
+#[tokio::test]
+async fn a_listed_tool_stays_rejected_when_it_resumes_its_session() {
+    let backend = Backend::spawn().await;
+    let edge = TlsEdge::start(&backend).await;
+    let tls_addr = edge.server.https_tcp_addr();
+    let tool = resuming_tls_config(&edge.root);
+    let honest = "InternalService/2.0";
+
+    assert_eq!(
+        send_with_session(&tool, tls_addr, CHROME).await,
+        StatusCode::OK
+    );
+    let full = edge.last_fingerprint();
+    assert_eq!(
+        send_with_session(&tool, tls_addr, honest).await,
+        StatusCode::OK
+    );
+    let resumed = edge.last_fingerprint();
+    assert_ne!(full, resumed, "the second handshake must resume");
+
+    edge.list_tool(full);
+
+    assert_eq!(
+        send_with_session(&tool, tls_addr, CHROME).await,
+        StatusCode::FORBIDDEN,
+        "resumed"
+    );
+    assert_eq!(
+        send_with_session(&resuming_tls_config(&edge.root), tls_addr, CHROME).await,
+        StatusCode::FORBIDDEN,
+        "fresh"
+    );
+    assert_eq!(
+        send_with_session(&tool, tls_addr, honest).await,
+        StatusCode::FORBIDDEN
+    );
 }
 
 #[tokio::test]
@@ -806,7 +1088,7 @@ async fn misspelled_custom_rule_source_fails_closed() {
 fn limited(domain: &mut DomainConfig, soft: u64, action: WafAction, hard: u64, ban_secs: u64) {
     let limit = &mut domain.waf.rate_limit;
     limit.soft_limit_requests = soft;
-    limit.soft_limit_action = action;
+    limit.soft_limit_action = action.into();
     limit.hard_limit_requests = hard;
     limit.hard_limit_ban_secs = ban_secs;
 }
@@ -840,7 +1122,7 @@ async fn soft_then_hard_rate_limits_escalate() {
 }
 
 #[tokio::test]
-async fn requests_rejected_by_a_path_rule_do_not_use_up_the_rate_budget() {
+async fn requests_rejected_by_a_path_rule_still_use_up_the_rate_budget() {
     let backend = Backend::spawn().await;
     let mut domain = domain(&backend);
     domain.waf.path_filter.custom_rules = vec![custom_rule(
@@ -849,14 +1131,64 @@ async fn requests_rejected_by_a_path_rule_do_not_use_up_the_rate_budget() {
         &[],
         WafAction::Drop,
     )];
-    limited(&mut domain, 2, WafAction::Drop, 0, 0);
+    limited(&mut domain, 2, WafAction::Drop, 4, 30);
     let edge = Edge::start(vec![domain]).await;
 
-    for _ in 0..5 {
+    for _ in 0..4 {
         edge.get(OTHER_IP, "/private").await.assert_rejected();
     }
+    assert!(
+        edge.sink.bans().is_empty(),
+        "a drop is not relaxed or escalated"
+    );
 
-    edge.get(OTHER_IP, "/").await.assert_allowed();
+    edge.get(OTHER_IP, "/private").await.assert_limited();
+    assert_eq!(
+        edge.sink.bans().len(),
+        1,
+        "the hard limit escalates to a ban"
+    );
+    assert_eq!(edge.sink.bans()[0].preset, BanPreset::RateLimit);
+    assert_eq!(backend.hits(), 0);
+}
+
+#[tokio::test]
+async fn a_challenged_flood_reaches_the_hard_limit_and_its_ban() {
+    let backend = Backend::spawn().await;
+    let mut domain = domain(&backend);
+    domain.waf.geoip_default_action = WafAction::Challenge.into();
+    limited(&mut domain, 2, WafAction::Drop, 3, 60);
+    let edge = Edge::start(vec![domain]).await;
+
+    edge.get(OTHER_IP, "/").await.assert_challenged();
+    edge.get(OTHER_IP, "/").await.assert_challenged();
+    edge.get(OTHER_IP, "/").await.assert_limited();
+    assert!(edge.sink.bans().is_empty());
+
+    edge.get(OTHER_IP, "/").await.assert_limited();
+
+    assert_eq!(
+        edge.sink.bans(),
+        [BanRequest {
+            ip: OTHER_IP.parse().expect("ip"),
+            duration: Duration::from_secs(60),
+            preset: BanPreset::RateLimit,
+        }]
+    );
+    assert_eq!(backend.hits(), 0);
+}
+
+#[tokio::test]
+async fn a_challenge_is_not_relaxed_by_a_soft_limit_of_pass() {
+    let backend = Backend::spawn().await;
+    let mut domain = domain(&backend);
+    domain.waf.anti_bot.cli_tools_action = WafAction::Challenge.into();
+    limited(&mut domain, 1, WafAction::Pass, 0, 0);
+    let edge = Edge::start(vec![domain]).await;
+
+    for _ in 0..3 {
+        edge.agent(OTHER_IP, "curl/8.5.0").await.assert_challenged();
+    }
 }
 
 #[tokio::test]
@@ -917,7 +1249,7 @@ async fn path_rules_are_limited_separately_from_the_domain() {
         pattern: "/login".to_string(),
         window_secs: 10,
         soft_limit_requests: 2,
-        soft_limit_action: WafAction::Drop,
+        soft_limit_action: WafAction::Drop.into(),
         hard_limit_requests: 3,
         hard_limit_ban_secs: 45,
     }];
@@ -949,7 +1281,7 @@ async fn disabling_rate_limiting_also_disables_path_limits() {
         pattern: "/".to_string(),
         window_secs: 10,
         soft_limit_requests: 1,
-        soft_limit_action: WafAction::Drop,
+        soft_limit_action: WafAction::Drop.into(),
         hard_limit_requests: 0,
         hard_limit_ban_secs: 0,
     }];
@@ -1099,6 +1431,55 @@ async fn production_startup_enables_the_standard_layers() {
 }
 
 #[tokio::test]
+async fn without_xdp_a_banned_client_is_rejected_at_l7_until_unbanned() {
+    let backend = Backend::spawn().await;
+    let (tmp, layout) = prepare_layout();
+    save_runtime_config(&layout, domain(&backend));
+    let runtime = bootstrap(&tmp).await;
+    let server = L7Server::from_runtime(&runtime)
+        .expect("server builder")
+        .http_bind("127.0.0.1:0".parse().expect("addr"))
+        .https_bind("127.0.0.1:0".parse().expect("addr"))
+        .bind_and_spawn()
+        .await
+        .expect("bind edge");
+    let get = |path: &'static str, source_ip: &'static str| {
+        send_to(server.http_addr(), source_ip, HOST_NAME, path, Some(CHROME))
+    };
+
+    get("/", OTHER_IP).await.assert_allowed();
+    get("/.env", OTHER_IP).await.assert_rejected();
+
+    let banned = get("/", OTHER_IP).await;
+    banned.assert_rejected();
+    assert!(
+        String::from_utf8_lossy(&banned.body).contains("Ray ID"),
+        "the domain's error page: {banned:?}"
+    );
+    get("/", PL_IP).await.assert_allowed();
+    assert_eq!(backend.hits(), 2);
+
+    let mut config = (**runtime.config_engine.load()).clone();
+    config.xdp.preset_ditchddos = false;
+    runtime
+        .config_engine
+        .save_local(config)
+        .expect("save config");
+    get("/", OTHER_IP).await.assert_allowed();
+
+    let mut config = (**runtime.config_engine.load()).clone();
+    config.xdp.preset_ditchddos = true;
+    runtime
+        .config_engine
+        .save_local(config)
+        .expect("save config");
+    get("/", OTHER_IP).await.assert_rejected();
+
+    assert!(runtime.bans.unban(OTHER_IP.parse().expect("ip")));
+    get("/", OTHER_IP).await.assert_allowed();
+}
+
+#[tokio::test]
 async fn production_startup_refuses_an_invalid_regex() {
     let backend = Backend::spawn().await;
     let (tmp, layout) = prepare_layout();
@@ -1117,6 +1498,22 @@ async fn production_startup_refuses_an_invalid_regex() {
         ServerError::Waf(WafConfigError::InvalidRegex { .. })
     ));
     assert!(err.to_string().contains(HOST_NAME));
+}
+
+#[tokio::test]
+async fn one_domains_missing_certificate_does_not_stop_the_node() {
+    let backend = Backend::spawn().await;
+    let (tmp, layout) = prepare_layout();
+    let mut domain = domain(&backend);
+    domain.tls = ditchddos_l7::config::TlsCertConfig::Custom {
+        cert_path: "missing.pem".into(),
+        key_path: "missing.key".into(),
+        sync_to_workers: false,
+    };
+    save_runtime_config(&layout, domain);
+    let runtime = bootstrap(&tmp).await;
+
+    assert!(L7Server::from_runtime(&runtime).is_ok());
 }
 
 #[tokio::test]

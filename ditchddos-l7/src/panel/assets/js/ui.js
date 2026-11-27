@@ -1,4 +1,5 @@
 import { clear, el, icon } from "./dom.js";
+import { LANGUAGES, t } from "./i18n.js";
 
 const MAX_TOASTS = 3;
 let toastRegion = null;
@@ -7,11 +8,11 @@ export function toast(message, kind = "good") {
   toastRegion ??= document.body.appendChild(
     el("div.toasts", { role: "status", "aria-live": "polite" }),
   );
-  const names = { good: "bx-check", bad: "bx-error" };
+  const names = { good: "bx-check", warn: "bx-error", bad: "bx-error" };
   const note = el(`div.toast.toast-${kind}`, icon(names[kind]), el("span", message));
   toastRegion.append(note);
   while (toastRegion.childElementCount > MAX_TOASTS) toastRegion.firstElementChild.remove();
-  setTimeout(() => note.remove(), kind === "bad" ? 8000 : 3500);
+  setTimeout(() => note.remove(), kind === "good" ? 3500 : 8000);
 }
 
 export function failure(err) {
@@ -53,7 +54,7 @@ export function confirmDialog({ title, body, action, danger = true }) {
       el("p", body),
       el(
         "div.dialog-actions",
-        el("button.button.button-plain", { type: "button", onclick: () => finish(false) }, "Keep it"),
+        el("button.button.button-plain", { type: "button", onclick: () => finish(false) }, t("Keep it")),
         el(
           `button.button.${danger ? "button-danger" : "button-primary"}`,
           { type: "button", onclick: () => finish(true) },
@@ -99,7 +100,7 @@ export function formDialog({ title, intro, fields, submit, onSubmit }) {
             dialog.remove();
           },
         },
-        "Cancel",
+        t("Cancel"),
       ),
       el("button.button.button-primary", { type: "submit" }, submit),
     ),
@@ -244,7 +245,7 @@ export function header(title, intro, ...tools) {
 export function table(columns, rows, { rowKey } = {}) {
   return el(
     "div.table-frame",
-    { tabindex: "0", role: "region", "aria-label": "Scrollable table" },
+    { tabindex: "0", role: "region", "aria-label": t("Scrollable table") },
     el(
       "table.table",
       el("thead", el("tr", columns.map((column) => el("th", { scope: "col" }, column.title)))),
@@ -271,9 +272,9 @@ export function editor(onSave) {
   const bar = el(
     "div.save-bar",
     { hidden: true },
-    el("span", "Unsaved changes"),
-    button("Discard", () => onDiscard?.(), { kind: "plain" }),
-    button("Save changes", async () => {
+    el("span", t("Unsaved changes")),
+    button(t("Discard"), () => onDiscard?.(), { kind: "plain" }),
+    button(t("Save changes"), async () => {
       await onSave();
       setDirty(false);
     }, { kind: "primary" }),
@@ -303,43 +304,305 @@ export function actionOf(rule) {
 }
 
 const ACTIONS = [
-  ["pass", "Allow"],
-  ["challenge", "Challenge"],
-  ["drop", "Block"],
-  ["full-drop", "Block and ban"],
+  ["pass", t("Allow")],
+  ["challenge", t("Challenge")],
+  ["drop", t("Block")],
+  ["full-drop", t("Block and ban")],
 ];
 
 export const actionName = (value) =>
   ACTIONS.find(([action]) => action === value)?.[1] ?? value;
 
-// Edits a rule action, plus its ban length when the action bans.
-export function actionControl(rule, onChange, label, { defaultBanSecs } = {}) {
+export const CHALLENGE_TYPES = [
+  ["js_pow", t("Invisible proof of work")],
+  ["total_basic", t("I'm not a robot")],
+  ["math", t("Math problem")],
+  ["color", t("Pick a color")],
+  ["balloons", t("Pop the balloons")],
+  ["turnstile", t("Cloudflare Turnstile")],
+  ["managed", t("Managed: browser check, a puzzle only when in doubt")],
+];
+
+// A rule's challenge type, where "" means the domain's own.
+export function challengeSelect(value, onChange, label) {
+  return select(value ?? "", [["", t("Domain's challenge")], ...CHALLENGE_TYPES], onChange, {
+    "aria-label": t("{label}: challenge type", { label }),
+    title: t("The challenge this rule serves. A cookie for an easier one does not pass it."),
+  });
+}
+
+// Edits a rule action, plus its ban length when it bans or its challenge type when it challenges.
+export function actionControl(rule, onChange, label, { defaultBanSecs, actions = ACTIONS } = {}) {
   const current = actionOf(rule);
   const seconds = el("input.input.input-number", {
     type: "number",
     min: 0,
     placeholder: defaultBanSecs ? String(defaultBanSecs) : "",
     value: current.ban_secs ?? "",
-    title: "Ban length in seconds. Leave empty for the domain default.",
-    "aria-label": `${label}: ban length in seconds`,
+    title: t("Ban length in seconds. Leave empty for the domain default."),
+    "aria-label": t("{label}: ban length in seconds", { label }),
     hidden: current.action !== "full-drop",
     oninput: emit,
   });
-  const choice = select(current.action, ACTIONS, () => {
+  let challenge = current.challenge ?? "";
+  const kind = challengeSelect(challenge, (value) => {
+    challenge = value;
+    emit();
+  }, label);
+  kind.hidden = current.action !== "challenge";
+  const choice = select(current.action, actions, () => {
     seconds.hidden = choice.value !== "full-drop";
+    kind.hidden = choice.value !== "challenge";
     emit();
   }, { "aria-label": label });
 
   function emit() {
     const banSecs = seconds.value === "" ? null : Number(seconds.value);
-    const banning = choice.value === "full-drop" && banSecs !== null;
-    onChange(banning ? { action: choice.value, ban_secs: banSecs } : choice.value);
+    if (choice.value === "full-drop" && banSecs !== null) {
+      onChange({ action: choice.value, ban_secs: banSecs });
+    } else if (choice.value === "challenge" && challenge) {
+      onChange({ action: choice.value, challenge });
+    } else {
+      onChange(choice.value);
+    }
   }
 
-  return el("div.action-control", choice, seconds);
+  return el("div.action-control", choice, seconds, kind);
+}
+
+// One stable place for the TLS stack of a JA4 entry: its last two sections.
+export function ja4Stack(entry) {
+  const parts = entry.trim().split("_");
+  return parts.length >= 2 ? parts.slice(-2).join("_") : entry;
 }
 
 export function statusDot(kind, label) {
   const names = { good: "bx-check", warn: "bx-error", bad: "bx-x", idle: "bx-minus" };
   return el(`span.status.status-${kind}`, icon(names[kind]), label);
 }
+
+export function pill(kind, label) {
+  const names = { good: "bx-check-circle", warn: "bx-error", bad: "bx-error-circle", idle: "bx-minus-circle" };
+  return el(`span.pill.pill-${kind}`, icon(names[kind]), label);
+}
+
+export function panel(title, hint, ...content) {
+  return el(
+    "section.panel",
+    (title || hint) && el("div.panel-head", title && el("h2", title), hint && el("p.hint", hint)),
+    content,
+  );
+}
+
+export function groupTitle(title, hint) {
+  return el("div.group-title", el("h2", title), hint && el("p", hint));
+}
+
+export function facts(pairs) {
+  return el(
+    "dl.facts",
+    pairs.filter(Boolean).map(([term, value]) => el("div", el("dt", term), el("dd", value))),
+  );
+}
+
+export function skeleton(lines = 3) {
+  return el("div.skeleton", { "aria-hidden": "true" }, Array.from({ length: lines }, () => el("span")));
+}
+
+export function searchInput(value, onInput, placeholder = t("Search")) {
+  return el(
+    "label.search",
+    icon("bx-search"),
+    el("span.screen-reader", placeholder),
+    el("input.input", {
+      type: "search",
+      value: value ?? "",
+      placeholder,
+      oninput: (event) => onInput(event.target.value),
+    }),
+  );
+}
+
+// Tabs drawn as links keep the browser's history; `onSelect` tabs stay on one address.
+export function tabs(items, current, onSelect) {
+  return el(
+    "div.tabs",
+    { role: "tablist" },
+    items.map(([value, label, extra]) => {
+      const selected = value === current;
+      const props = {
+        role: "tab",
+        "aria-selected": selected ? "true" : "false",
+        tabindex: selected ? "0" : "-1",
+      };
+      const content = [label, extra !== undefined && extra !== null && el("span.tab-count", String(extra))];
+      return onSelect
+        ? el("button", { type: "button", ...props, onclick: () => onSelect(value) }, content)
+        : el("a", { href: value, ...props }, content);
+    }),
+  );
+}
+
+export function downloadJson(fileName, value) {
+  const blob = new Blob([`${JSON.stringify(value, null, 2)}\n`], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const link = el("a", { href: url, download: fileName, hidden: true });
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+export function copyButton(text, label = t("Copy")) {
+  return button(label, async () => {
+    await navigator.clipboard.writeText(text);
+    toast(t("Copied"));
+  }, { name: "bx-copy" });
+}
+
+// Asks for the exact name before an action that cannot be undone.
+export function typeToConfirm({ title, body, name, action }) {
+  return new Promise((resolve) => {
+    let typed = "";
+    const go = el("button.button.button-danger", { type: "submit", disabled: true }, action);
+    const finish = (answer) => {
+      dialog.close();
+      dialog.remove();
+      resolve(answer);
+    };
+    const dialog = el(
+      "dialog.dialog",
+      { oncancel: () => resolve(false) },
+      el(
+        "form.dialog-form",
+        {
+          onsubmit: (event) => {
+            event.preventDefault();
+            if (typed === name) finish(true);
+          },
+        },
+        el("h2", title),
+        el("p", body),
+        field(t("Type {name} to confirm", { name }), input("", (value) => {
+          typed = value.trim();
+          go.disabled = typed !== name;
+        }, { autocomplete: "off", spellcheck: "false" })),
+        el(
+          "div.dialog-actions",
+          el("button.button.button-plain", { type: "button", onclick: () => finish(false) }, t("Keep it")),
+          go,
+        ),
+      ),
+    );
+    document.body.append(dialog);
+    dialog.showModal();
+  });
+}
+
+const CAPTCHAS = CHALLENGE_TYPES.filter(([value]) => value !== "js_pow" && value !== "managed");
+
+export const VERDICTS = [
+  ["pass", t("Allow")],
+  ["challenge", t("Challenge")],
+  ["js", t("JS challenge")],
+  ["captcha", t("Captcha")],
+  ["drop", t("Block")],
+  ["full-drop", t("Block + ban")],
+];
+
+function verdictOf(rule) {
+  const { action, challenge } = actionOf(rule);
+  if (action !== "challenge") return action;
+  if (!challenge) return "challenge";
+  return challenge === "js_pow" ? "js" : "captcha";
+}
+
+// The rule matrix's action: one row of choices instead of a menu, plus the ban length or the captcha
+// kind where those apply. Emits the same shapes as `actionControl`.
+export function verdictControl(rule, onChange, label, { defaultBanSecs, allow = VERDICTS.map(([value]) => value) } = {}) {
+  const current = actionOf(rule);
+  let verdict = verdictOf(rule);
+  let banSecs = current.ban_secs ?? null;
+  let captcha = current.challenge && current.challenge !== "js_pow" ? current.challenge : "total_basic";
+
+  const seconds = el("input.input.input-number", {
+    type: "number",
+    min: 0,
+    placeholder: defaultBanSecs ? `${defaultBanSecs}s` : t("seconds"),
+    value: banSecs ?? "",
+    title: t("Ban length in seconds. Leave empty for the domain default."),
+    "aria-label": t("{label}: ban length in seconds", { label }),
+    oninput: (event) => {
+      banSecs = event.target.value === "" ? null : Number(event.target.value);
+      emit();
+    },
+  });
+  const kind = select(captcha, CAPTCHAS, (value) => {
+    captcha = value;
+    emit();
+  }, { "aria-label": t("{label}: captcha kind", { label }) });
+  const extra = el("div.verdict-extra");
+  const group = el("div.verdicts", { role: "radiogroup", "aria-label": label });
+
+  function emit() {
+    if (verdict === "full-drop" && banSecs !== null) onChange({ action: "full-drop", ban_secs: banSecs });
+    else if (verdict === "js") onChange({ action: "challenge", challenge: "js_pow" });
+    else if (verdict === "captcha") onChange({ action: "challenge", challenge: captcha });
+    else onChange(verdict);
+  }
+
+  function draw() {
+    group.replaceChildren(
+      ...VERDICTS.filter(([value]) => allow.includes(value)).map(([value, text]) =>
+        el(
+          "button",
+          {
+            type: "button",
+            role: "radio",
+            "data-verdict": value,
+            "aria-checked": value === verdict ? "true" : "false",
+            onclick: () => {
+              verdict = value;
+              draw();
+              emit();
+            },
+          },
+          text,
+        ),
+      ),
+    );
+    extra.replaceChildren(
+      ...(verdict === "full-drop" ? [seconds] : []),
+      ...(verdict === "captcha" ? [kind] : []),
+    );
+  }
+  draw();
+  return el("div.matrix-controls", group, extra);
+}
+
+export function matrixRow(name, hint, control) {
+  return el("div.matrix-row", el("div.matrix-name", el("strong", name), hint && el("span.hint", hint)), control);
+}
+
+export function infoDialog(title, ...content) {
+  const close = () => {
+    dialog.close();
+    dialog.remove();
+  };
+  const dialog = el(
+    "dialog.dialog",
+    { oncancel: () => dialog.remove() },
+    el("h2", title),
+    content,
+    el("div.dialog-actions", el("button.button", { type: "button", onclick: close }, t("Close"))),
+  );
+  document.body.append(dialog);
+  dialog.showModal();
+  return dialog;
+}
+
+// For challenge and error pages: "auto" follows the visitor's Accept-Language.
+export const pageLanguageOptions = () => [
+  ["auto", t("The visitor's browser language")],
+  ...LANGUAGES.map(({ code, name }) => [code, name]),
+];

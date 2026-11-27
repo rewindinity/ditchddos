@@ -10,23 +10,31 @@ pub enum IpSetCategory {
     GeoIp,
     Malicious,
     Uptime,
+    Proxies,
+    /// `AS<n>` sets and `group-<name>` unions of them.
+    Asn,
+    /// Networks that search crawlers really crawl from, which their User-Agents are checked against.
+    Bots,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IpSetInfo {
     pub category: IpSetCategory,
-    /// Upper-cased for GeoIP sets so that it doubles as the country code.
+    /// Upper-cased for GeoIP sets so that it doubles as the country code, and `AS<n>` or
+    /// `group-<name>` for ASN sets.
     pub name: String,
     pub path: PathBuf,
     pub ipv4_prefixes: usize,
     pub ipv6_prefixes: usize,
     pub invalid_lines: usize,
+    /// `false` for a set left to XDP: it is listed, but never matches at L7.
+    pub in_l7: bool,
 }
 
 #[derive(Debug)]
 pub(super) struct LoadedSet {
     pub(super) info: IpSetInfo,
-    pub(super) networks: Vec<IpNetwork>,
+    pub(super) networks: std::sync::Arc<[IpNetwork]>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
@@ -34,8 +42,12 @@ struct Membership {
     country: Option<usize>,
     malicious: bool,
     uptime_monitor: bool,
+    verified_bot: bool,
     /// Sorted indices into [`IpSetSnapshot::sets`].
     sets: Vec<usize>,
+    /// The ASN sets holding the most specific ASN prefix of the chain, which decide when a
+    /// more-specific announcement of one AS sits inside another's.
+    asn_sets: Vec<usize>,
 }
 
 impl Membership {
@@ -47,6 +59,8 @@ impl Membership {
             IpSetCategory::GeoIp => {}
             IpSetCategory::Malicious => self.malicious = true,
             IpSetCategory::Uptime => self.uptime_monitor = true,
+            IpSetCategory::Bots => self.verified_bot = true,
+            IpSetCategory::Proxies | IpSetCategory::Asn => {}
         }
     }
 }
@@ -62,6 +76,9 @@ pub struct IpSetSnapshot {
     /// Interned: nearly all entries of a GeoIP list share one membership.
     memberships: Vec<Membership>,
     sets: Vec<IpSetInfo>,
+    has_bots: bool,
+    /// Loaded and swapped together with the networks, so one reload path serves both.
+    agents: std::sync::Arc<crate::agents::AgentSnapshot>,
 }
 
 impl IpSetSnapshot {
@@ -76,20 +93,36 @@ impl IpSetSnapshot {
         let mut entries: Vec<(IpNetwork, usize)> = Vec::with_capacity(total);
         let mut sets = Vec::with_capacity(loaded.len());
         for (index, set) in loaded.into_iter().enumerate() {
-            entries.extend(set.networks.into_iter().map(|network| (network, index)));
+            entries.extend(set.networks.iter().map(|network| (*network, index)));
             sets.push(set.info);
         }
         entries.sort_unstable();
         entries.dedup();
 
+        let has_bots = sets
+            .iter()
+            .any(|set| set.category == IpSetCategory::Bots && set.in_l7);
         let mut snapshot = Self {
             generation,
             table: IpNetworkTable::new(),
             memberships: Vec::new(),
             sets,
+            has_bots,
+            agents: crate::agents::AgentSnapshot::builtin(),
         };
         snapshot.insert_sorted_entries(&entries);
         snapshot
+    }
+
+    #[must_use]
+    pub fn with_agents(mut self, agents: std::sync::Arc<crate::agents::AgentSnapshot>) -> Self {
+        self.agents = agents;
+        self
+    }
+
+    #[must_use]
+    pub fn agents(&self) -> &crate::agents::AgentSnapshot {
+        &self.agents
     }
 
     fn insert_sorted_entries(&mut self, entries: &[(IpNetwork, usize)]) {
@@ -112,6 +145,7 @@ impl IpSetSnapshot {
                 .unwrap_or_default();
 
             let mut own_country = None;
+            let mut own_asn = Vec::new();
             for &(_, set) in group {
                 let info = &mut self.sets[set];
                 if network.is_ipv4() {
@@ -119,13 +153,22 @@ impl IpSetSnapshot {
                 } else {
                     info.ipv6_prefixes += 1;
                 }
-                if info.category == IpSetCategory::GeoIp {
-                    own_country.get_or_insert(set);
+                match info.category {
+                    IpSetCategory::GeoIp => {
+                        own_country.get_or_insert(set);
+                    }
+                    IpSetCategory::Asn => own_asn.push(set),
+                    _ => {}
                 }
                 membership.add(set, info.category);
             }
             if own_country.is_some() {
                 membership.country = own_country;
+            }
+            if !own_asn.is_empty() {
+                own_asn.sort_unstable();
+                own_asn.dedup();
+                membership.asn_sets = own_asn;
             }
 
             let index = if let Some(&index) = interned.get(&membership) {
@@ -200,6 +243,25 @@ impl<'a> IpSetLookup<'a> {
         Some(&self.snapshot.sets[country].name)
     }
 
+    /// The AS whose prefix is the most specific one holding the address; equal prefixes go to the
+    /// alphabetically first. Group sets never answer this.
+    #[inline]
+    #[must_use]
+    pub fn asn(&self) -> Option<&'a str> {
+        self.asn_sets()
+            .map(|set| set.name.as_str())
+            .find(|name| super::asn_number(name).is_some())
+    }
+
+    /// The ASN sets, groups included, that hold the most specific ASN prefix for the address.
+    pub fn asn_sets(&self) -> impl Iterator<Item = &'a IpSetInfo> + use<'a> {
+        let snapshot = self.snapshot;
+        self.membership
+            .into_iter()
+            .flat_map(|m| m.asn_sets.iter())
+            .map(move |&set| &snapshot.sets[set])
+    }
+
     #[inline]
     #[must_use]
     pub fn is_malicious(&self) -> bool {
@@ -210,6 +272,24 @@ impl<'a> IpSetLookup<'a> {
     #[must_use]
     pub fn is_uptime_monitor(&self) -> bool {
         self.membership.is_some_and(|m| m.uptime_monitor)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_verified_bot(&self) -> bool {
+        self.membership.is_some_and(|m| m.verified_bot)
+    }
+
+    /// Whether any `bots` set is loaded, without which no crawler can be told from an impostor.
+    #[inline]
+    #[must_use]
+    pub const fn bots_known(&self) -> bool {
+        self.snapshot.has_bots
+    }
+
+    #[must_use]
+    pub fn agents(&self) -> &'a crate::agents::AgentSnapshot {
+        &self.snapshot.agents
     }
 
     pub fn sets(&self) -> impl Iterator<Item = &'a IpSetInfo> + use<'a> {
@@ -254,16 +334,41 @@ mod tests {
                 ipv4_prefixes: 0,
                 ipv6_prefixes: 0,
                 invalid_lines: 0,
+                in_l7: true,
             },
             networks: entries
                 .iter()
                 .map(|entry| parse_cidr_entry(entry).expect("valid test entry"))
-                .collect(),
+                .collect::<Vec<_>>()
+                .into(),
         }
     }
 
     fn geoip(name: &str, entries: &[&str]) -> LoadedSet {
         loaded(IpSetCategory::GeoIp, name, entries)
+    }
+
+    #[test]
+    fn crawler_networks_mark_verified_bots_and_say_they_are_known() {
+        let without = IpSetSnapshot::build(1, vec![geoip("US", &["66.0.0.0/8"])]);
+        assert!(
+            !without
+                .lookup("66.249.66.1".parse().expect("ip"))
+                .bots_known()
+        );
+
+        let with = IpSetSnapshot::build(
+            2,
+            vec![
+                geoip("US", &["66.0.0.0/8"]),
+                loaded(IpSetCategory::Bots, "googlebot", &["66.249.64.0/19"]),
+            ],
+        );
+        let crawler = with.lookup("66.249.66.1".parse().expect("ip"));
+        let impostor = with.lookup("66.1.2.3".parse().expect("ip"));
+        assert!(crawler.bots_known() && crawler.is_verified_bot());
+        assert_eq!(crawler.country(), Some("US"));
+        assert!(impostor.bots_known() && !impostor.is_verified_bot());
     }
 
     fn malicious(name: &str, entries: &[&str]) -> LoadedSet {
@@ -272,6 +377,55 @@ mod tests {
 
     fn uptime(name: &str, entries: &[&str]) -> LoadedSet {
         loaded(IpSetCategory::Uptime, name, entries)
+    }
+
+    fn asn(name: &str, entries: &[&str]) -> LoadedSet {
+        loaded(IpSetCategory::Asn, name, entries)
+    }
+
+    #[test]
+    fn the_longest_asn_prefix_names_the_as_and_groups_never_do() {
+        let snapshot = IpSetSnapshot::build(
+            1,
+            vec![
+                asn("AS100", &["198.18.0.0/15", "2001:db8::/32"]),
+                asn("AS200", &["198.18.4.0/24"]),
+                asn("AS300", &["198.18.4.0/24"]),
+                asn("group-hosting", &["198.18.0.0/15"]),
+                asn("group-only", &["203.0.113.0/24"]),
+                malicious("bad", &["198.18.4.7"]),
+            ],
+        );
+        let names = |raw: &str| -> Vec<String> {
+            snapshot
+                .lookup(ip(raw))
+                .asn_sets()
+                .map(|set| set.name.clone())
+                .collect()
+        };
+
+        assert_eq!(snapshot.lookup(ip("198.18.9.9")).asn(), Some("AS100"));
+        assert_eq!(names("198.18.9.9"), ["AS100", "group-hosting"]);
+        assert_eq!(
+            snapshot.lookup(ip("198.18.4.9")).asn(),
+            Some("AS200"),
+            "a more-specific announcement wins; equal prefixes go alphabetically"
+        );
+        assert_eq!(names("198.18.4.9"), ["AS200", "AS300"]);
+        assert_eq!(
+            names("198.18.4.7"),
+            ["AS200", "AS300"],
+            "a longer prefix of another category does not hide the ASN chain"
+        );
+        assert!(snapshot.lookup(ip("198.18.4.9")).contains("group-hosting"));
+        assert_eq!(snapshot.lookup(ip("203.0.113.5")).asn(), None);
+        assert_eq!(names("203.0.113.5"), ["group-only"]);
+        assert_eq!(
+            snapshot.lookup(ip("::ffff:198.18.9.9")).asn(),
+            Some("AS100")
+        );
+        assert_eq!(snapshot.lookup(ip("2001:db8::1")).asn(), Some("AS100"));
+        assert_eq!(snapshot.lookup(ip("192.0.2.1")).asn(), None);
     }
 
     fn ip(raw: &str) -> IpAddr {
@@ -596,8 +750,9 @@ mod tests {
                         ipv4_prefixes: 0,
                         ipv6_prefixes: 0,
                         invalid_lines: 0,
+                        in_l7: true,
                     },
-                    networks: networks.clone(),
+                    networks: networks.clone().into(),
                 })
                 .collect(),
         );

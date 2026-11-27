@@ -3,10 +3,10 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::LazyLock;
 
-pub(super) struct Asset {
-    pub(super) bytes: &'static [u8],
-    pub(super) content_type: &'static str,
-    pub(super) etag: String,
+pub(crate) struct Asset {
+    pub(crate) bytes: &'static [u8],
+    pub(crate) content_type: &'static str,
+    pub(crate) etag: String,
 }
 
 macro_rules! assets {
@@ -18,20 +18,53 @@ macro_rules! assets {
 pub(super) const FILES: &[(&str, &[u8])] = assets![
     "index.html",
     "css/panel.css",
+    "img/logo.svg",
     "js/api.js",
+    "js/bans.js",
+    "js/boot.js",
     "js/charts.js",
+    "js/countries.js",
     "js/dom.js",
     "js/format.js",
+    "js/i18n.js",
     "js/main.js",
+    "js/passkey.js",
+    "js/presets.js",
+    "js/theme.js",
     "js/ui.js",
-    "js/views/challenge.js",
+    "js/views/account.js",
+    "js/views/agents.js",
+    "js/views/activity.js",
+    "js/views/analytics.js",
+    "js/views/backup.js",
+    "js/views/certificates.js",
+    "js/views/domain/cache.js",
+    "js/views/domain/challenge.js",
+    "js/views/domain/api.js",
+    "js/views/simulation.js",
+    "js/views/domain/common.js",
+    "js/views/domain/edge.js",
+    "js/views/domain/endpoint.js",
+    "js/views/domain/expressions.js",
+    "js/views/domain/logs.js",
+    "js/views/domain/overview.js",
+    "js/views/domain/sections.js",
+    "js/views/domain/settings.js",
+    "js/views/domain/ssl.js",
+    "js/views/domain/waf.js",
     "js/views/domains.js",
     "js/views/firewall.js",
     "js/views/ipsets.js",
     "js/views/logs.js",
+    "js/views/notifications.js",
     "js/views/overview.js",
-    "js/views/picker.js",
-    "js/views/waf.js",
+    "js/views/reports.js",
+    "js/views/settings.js",
+    "js/views/threats.js",
+    "js/views/underattack.js",
+    "js/views/xdplimits.js",
+    "js/views/xdpfirewall.js",
+    "js/views/edgesync.js",
     "vendor/boxicons.min.css",
     "vendor/boxicons.woff2",
     "vendor/atkinson-next.woff2",
@@ -43,33 +76,51 @@ fn content_type(path: &str) -> &'static str {
         Some("html") => "text/html; charset=utf-8",
         Some("css") => "text/css; charset=utf-8",
         Some("js") => "text/javascript; charset=utf-8",
+        Some("json") => "application/json; charset=utf-8",
+        Some("svg") => "image/svg+xml",
         _ => "font/woff2",
+    }
+}
+
+fn asset(path: &str, bytes: &'static [u8]) -> Asset {
+    let mut etag = String::from("\"");
+    for byte in &digest(&SHA256, bytes).as_ref()[..12] {
+        let _ = write!(etag, "{byte:02x}");
+    }
+    etag.push('"');
+    Asset {
+        bytes,
+        content_type: content_type(path),
+        etag,
     }
 }
 
 static ASSETS: LazyLock<HashMap<&'static str, Asset>> = LazyLock::new(|| {
     FILES
         .iter()
-        .map(|(path, bytes)| {
-            let mut etag = String::from("\"");
-            for byte in &digest(&SHA256, bytes).as_ref()[..12] {
-                let _ = write!(etag, "{byte:02x}");
-            }
-            etag.push('"');
-            (
-                *path,
-                Asset {
-                    bytes,
-                    content_type: content_type(path),
-                    etag,
-                },
-            )
-        })
+        .map(|(path, bytes)| (*path, asset(path, bytes)))
         .collect()
 });
 
-pub(super) fn find(path: &str) -> Option<&'static Asset> {
-    ASSETS.get(path)
+static LOCALES: LazyLock<HashMap<String, Asset>> = LazyLock::new(|| {
+    let mut locales: HashMap<String, Asset> = crate::i18n::locales()
+        .iter()
+        .map(|locale| {
+            let path = format!("locales/{}.json", locale.code());
+            let served = asset(&path, locale.source().as_bytes());
+            (path, served)
+        })
+        .collect();
+    let index = "locales/index.json";
+    locales.insert(
+        index.to_owned(),
+        asset(index, crate::i18n::index_json().as_bytes()),
+    );
+    locales
+});
+
+pub(crate) fn find(path: &str) -> Option<&'static Asset> {
+    ASSETS.get(path).or_else(|| LOCALES.get(path))
 }
 
 #[cfg(test)]
@@ -145,6 +196,10 @@ mod tests {
         assert_eq!(content_type("js/main.js"), "text/javascript; charset=utf-8");
         assert_eq!(content_type("css/panel.css"), "text/css; charset=utf-8");
         assert_eq!(content_type("vendor/boxicons.woff2"), "font/woff2");
+        assert_eq!(
+            content_type("locales/pl.json"),
+            "application/json; charset=utf-8"
+        );
     }
 
     #[test]
@@ -153,6 +208,9 @@ mod tests {
 
         assert_eq!(asset.etag.len(), 26);
         assert!(find("index.htm").is_none());
+        assert!(find("locales/index.json").is_some());
+        assert!(find("locales/pl.json").is_some());
+        assert!(find("locales/xx.json").is_none());
         assert!(find("../Cargo.toml").is_none());
     }
 }

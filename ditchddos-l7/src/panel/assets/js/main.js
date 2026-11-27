@@ -1,50 +1,197 @@
-import { api } from "./api.js";
+import { ApiError, api } from "./api.js";
 import { clear, el, icon } from "./dom.js";
-import { button, confirmDialog, field, formDialog, input, toast } from "./ui.js";
-import * as challenge from "./views/challenge.js";
+import { getPasskey, passkeyError, passkeysAvailable } from "./passkey.js";
+import { language, LANGUAGES, t, tn } from "./i18n.js";
+import { adopt, choose, chooseLanguage, current } from "./theme.js";
+import { confirmDialog, failure, field, input, pill, select } from "./ui.js";
+import * as account from "./views/account.js";
+import * as activity from "./views/activity.js";
+import * as analytics from "./views/analytics.js";
+import * as backup from "./views/backup.js";
+import * as certificates from "./views/certificates.js";
+import * as domainCache from "./views/domain/cache.js";
+import * as domainChallenge from "./views/domain/challenge.js";
+import * as domainApi from "./views/domain/api.js";
+import { domainHref } from "./views/domain/common.js";
+import * as domainEdge from "./views/domain/edge.js";
+import * as domainEndpoint from "./views/domain/endpoint.js";
+import * as domainLogs from "./views/domain/logs.js";
+import * as domainOverview from "./views/domain/overview.js";
+import * as domainSettings from "./views/domain/settings.js";
+import * as domainSsl from "./views/domain/ssl.js";
+import * as domainWaf from "./views/domain/waf.js";
 import * as domains from "./views/domains.js";
 import * as firewall from "./views/firewall.js";
 import * as ipsets from "./views/ipsets.js";
-import * as logs from "./views/logs.js";
+import * as notifications from "./views/notifications.js";
 import * as overview from "./views/overview.js";
-import * as waf from "./views/waf.js";
+import * as reports from "./views/reports.js";
+import * as settings from "./views/settings.js";
+import * as threats from "./views/threats.js";
+import { isActive } from "./views/underattack.js";
+import * as simulation from "./views/simulation.js";
 
-const VIEWS = [
-  ["overview", "Overview", "bx-pulse", overview],
-  ["domains", "Domains", "bx-globe", domains],
-  ["waf", "WAF rules", "bx-shield-quarter", waf],
-  ["challenge", "Captcha & PoW", "bx-key", challenge],
-  ["ipsets", "IP sets", "bx-network-chart", ipsets],
-  ["firewall", "L3/L4 firewall", "bx-block", firewall],
-  ["logs", "Statistics & logs", "bx-list-ul", logs],
+const BADGE_REFRESH_MS = 30_000;
+
+// [route, label, icon, module]
+const GLOBAL_NAV = [
+  [null, [
+    ["overview", t("Overview"), "bx-grid-alt", overview],
+    ["domains", t("Domains"), "bx-globe", domains],
+  ]],
+  [t("Protection"), [
+    ["ipsets", t("IP sets"), "bx-network-chart", ipsets],
+    ["threats", t("Threat database"), "bx-shield-x", threats],
+    ["xdp", t("XDP filtering"), "bx-chip", firewall],
+    ["certificates", t("SSL certificates"), "bx-lock-alt", certificates],
+    ["check", t("Check protection"), "bx-test-tube", simulation],
+  ]],
+  [t("Insights"), [
+    ["analytics", t("Analytics & logs"), "bx-line-chart", analytics],
+    ["reports", t("DDoS reports"), "bx-target-lock", reports],
+    ["activity", t("Activity"), "bx-history", activity],
+  ]],
+  [t("Administration"), [
+    ["notifications", t("Notifications"), "bx-bell", notifications],
+    ["backup", t("Backup"), "bx-archive", backup],
+    ["settings", t("Settings"), "bx-cog", settings],
+    ["account", t("Account"), "bx-user", account],
+  ]],
 ];
+
+const DOMAIN_NAV = [
+  [null, [
+    ["overview", t("Overview"), "bx-grid-alt", domainOverview],
+  ]],
+  [t("Traffic"), [
+    ["endpoint", t("Endpoint"), "bx-server", domainEndpoint],
+    ["ssl", "SSL/TLS", "bx-lock-alt", domainSsl],
+    ["cache", t("Cache & uptime"), "bx-layer", domainCache],
+  ]],
+  [t("Security"), [
+    ["waf", t("WAF rules"), "bx-shield-quarter", domainWaf],
+    ["challenge", t("Captcha & PoW"), "bx-key", domainChallenge],
+    ["api", t("API protection"), "bx-code-curly", domainApi],
+    ["edge", t("CORS & headers"), "bx-transfer-alt", domainEdge],
+  ]],
+  [t("Insights"), [
+    ["logs", t("Logs"), "bx-list-ul", domainLogs],
+  ]],
+  [t("Domain"), [
+    ["settings", t("Settings"), "bx-cog", domainSettings],
+  ]],
+];
+
+const flat = (nav) => nav.flatMap(([, items]) => items);
+const GLOBAL_VIEWS = flat(GLOBAL_NAV);
+const DOMAIN_VIEWS = flat(DOMAIN_NAV);
+
+// Addresses from before the domain context existed still land where they meant.
+const LEGACY = {
+  waf: (name) => (name ? domainHref(name, "waf") : "#/domains"),
+  challenge: (name) => (name ? domainHref(name, "challenge") : "#/domains"),
+  edge: (name) => (name ? domainHref(name, "edge") : "#/domains"),
+  domains: (name) => (name && name !== "new" ? domainHref(name) : null),
+  firewall: () => "#/xdp",
+  logs: () => "#/analytics",
+};
 
 const app = document.getElementById("app");
 let leaveView = null;
 let unsaved = false;
 let currentHash = "";
+let frame = null;
+let domainNames = [];
 
 window.addEventListener("dirty", (event) => {
   unsaved = event.detail;
 });
 
 function parseHash() {
-  const [name = "overview", ...rest] = location.hash.replace(/^#\/?/, "").split("/");
-  return { name: name || "overview", params: rest.map(decodeURIComponent) };
+  const [first = "", ...rest] = location.hash.replace(/^#\/?/, "").split("/");
+  const parts = rest.map(decodeURIComponent);
+  if (first === "d" && parts[0]) {
+    return { context: "domain", domain: parts[0], name: parts[1] || "overview", params: parts.slice(2) };
+  }
+  return { context: "global", name: first || "overview", params: parts };
+}
+
+function brandMark() {
+  return el("img.brand-mark", { src: "/img/logo.svg", alt: "", width: 38, height: 23 });
+}
+
+function brand() {
+  return el("a.brand", { href: "#/overview" }, brandMark(), el("span.brand-name", "DitchDDoS"));
+}
+
+function languagePicker({ save }) {
+  if (LANGUAGES.length < 2) return null;
+  const choice = select(
+    language,
+    LANGUAGES.map(({ code, name }) => [code, name]),
+    (code) => chooseLanguage(code, { save }).catch((err) => {
+      choice.value = language;
+      failure(err);
+    }),
+    { "aria-label": t("Language"), title: t("Language") },
+  );
+  return el("label.language-picker", icon("bx-globe"), choice);
 }
 
 function showLogin(message) {
   leaveView?.();
   leaveView = null;
-  let password = "";
+  frame = null;
+  const values = { username: "", password: "", code: "" };
   const error = el("p.form-error", { role: "alert", hidden: !message }, message ?? "");
-  const box = input("", (value) => { password = value; }, {
+  const user = input("", (value) => { values.username = value; }, {
+    autocomplete: "username",
+    autocapitalize: "none",
+    spellcheck: "false",
+    required: true,
+  });
+  const box = input("", (value) => { values.password = value; }, {
     type: "password",
     autocomplete: "current-password",
     required: true,
-    autofocus: true,
   });
+  const code = input("", (value) => { values.code = value; }, {
+    autocomplete: "one-time-code",
+    inputmode: "text",
+    spellcheck: "false",
+  });
+  const codeField = field(t("Authenticator or recovery code"), code);
+  codeField.hidden = true;
+  const fail = (message) => {
+    error.textContent = message;
+    error.hidden = false;
+  };
+  const withPasskey = async (sign) => {
+    error.hidden = true;
+    try {
+      const assertion = await getPasskey(await api.passkeySignInOptions());
+      await sign(assertion);
+      await start();
+    } catch (err) {
+      fail(err instanceof ApiError ? err.message : passkeyError(err));
+    }
+  };
+  const secondPasskey = el(
+    "button.button.button-plain",
+    {
+      type: "button",
+      hidden: true,
+      onclick: () => withPasskey((assertion) => api.login(values.username, values.password, undefined, assertion)),
+    },
+    t("Use a passkey"),
+  );
+  const passkeyOnly = passkeysAvailable() && el(
+    "button.button.button-plain",
+    { type: "button", onclick: () => withPasskey((assertion) => api.loginWithPasskey(assertion)) },
+    t("Sign in with a passkey"),
+  );
 
+  document.title = t("Sign in - DitchDDoS");
   clear(app).append(
     el(
       "main.login",
@@ -55,109 +202,328 @@ function showLogin(message) {
             event.preventDefault();
             error.hidden = true;
             try {
-              await api.login(password);
+              await api.login(values.username, values.password, values.code);
               await start();
             } catch (err) {
               error.textContent = err.message;
               error.hidden = false;
-              box.select();
+              if (err.payload?.totp_required) {
+                codeField.hidden = err.payload.totp === false;
+                secondPasskey.hidden = !(err.payload.passkey && passkeysAvailable());
+                if (passkeyOnly) passkeyOnly.hidden = true;
+                code.value = "";
+                values.code = "";
+                if (!codeField.hidden) code.focus();
+              } else {
+                box.select();
+              }
             }
           },
         },
-        el("h1", "DitchDDoS"),
-        field("Panel password", box),
+        brand(),
+        el("h1", t("Sign in")),
+        field(t("Username"), user),
+        field(t("Password"), box),
+        codeField,
         error,
-        el("button.button.button-primary", { type: "submit" }, "Sign in"),
+        el("button.button.button-primary", { type: "submit" }, t("Sign in")),
+        secondPasskey,
+        passkeyOnly,
       ),
+      languagePicker({ save: false }),
     ),
   );
-  box.focus();
+  user.focus();
 }
 
-function changePassword() {
-  const values = { current: "", next: "" };
-  formDialog({
-    title: "Change password",
-    intro: "This signs out every session, including this one.",
-    fields: [
-      field("Current password", input("", (value) => { values.current = value; }, {
-        type: "password",
-        autocomplete: "current-password",
-        required: true,
-      })),
-      field("New password", input("", (value) => { values.next = value; }, {
-        type: "password",
-        autocomplete: "new-password",
-        required: true,
-        minlength: 12,
-      }), "Use at least 12 characters."),
-    ],
-    submit: "Change password",
-    onSubmit: async () => {
-      await api.changePassword(values.current, values.next);
-      showLogin();
-      toast("Password changed. Sign in with the new one.");
-    },
-  });
+function navLinks(nav, href) {
+  const links = [];
+  const groups = nav.map(([label, items]) =>
+    el(
+      "div.nav-group",
+      label && el("p.nav-label", label),
+      items.map(([key, text, iconName]) => {
+        const link = el(
+          "a.nav-link",
+          { href: href(key), "data-view": key, title: text, "aria-label": text },
+          icon(iconName),
+          el("span", text),
+        );
+        links.push(link);
+        return link;
+      }),
+    ),
+  );
+  return { groups, links };
 }
 
 function shell(session) {
-  const links = VIEWS.map(([name, label, iconName]) =>
-    el("a", { href: `#/${name}`, "data-view": name }, icon(iconName), el("span", label)),
-  );
+  const sidebar = el("aside.sidebar", { id: "sidebar", "aria-label": t("Navigation") });
+  const scrim = el("div.scrim", { onclick: () => setDrawer(false) });
+  const crumbs = el("nav.crumbs", { "aria-label": t("Breadcrumb") });
   const content = el("main.content", { id: "content", tabindex: "-1" });
+  const page = el("div.page");
+  content.append(page);
+  const uaChip = el(
+    "a.ua-chip",
+    { href: "#/overview", hidden: true, title: t("Under Attack mode is on") },
+    icon("bx-error"),
+    el("span", t("Under Attack")),
+  );
+  const themeButton = el("button.icon-button", {
+    type: "button",
+    onclick: async () => {
+      try {
+        await choose({ theme: current().theme === "dark" ? "light" : "dark" });
+      } catch (err) {
+        failure(err);
+      }
+    },
+  });
+  const drawThemeButton = () => {
+    const dark = current().theme === "dark";
+    const label = dark ? t("Switch to light mode") : t("Switch to dark mode");
+    themeButton.replaceChildren(icon(dark ? "bx-sun" : "bx-moon"));
+    themeButton.title = label;
+    themeButton.setAttribute("aria-label", label);
+  };
+  drawThemeButton();
+  window.addEventListener("appearance-changed", drawThemeButton);
 
-  clear(app).append(
+  const menuButton = el(
+    "button.icon-button.menu-button",
+    { type: "button", "aria-label": t("Open navigation"), "aria-controls": "sidebar", "aria-expanded": "false", onclick: () => setDrawer(true) },
+    icon("bx-menu"),
+  );
+  const root = el(
+    "div.shell",
+    sidebar,
+    scrim,
     el(
-      "div.shell",
+      "div.main",
       el(
-        "nav.rail",
-        { "aria-label": "Sections" },
-        el("a.brand", { href: "#/overview" }, "DitchDDoS"),
-        el("div.rail-links", links),
+        "header.topbar",
+        menuButton,
+        crumbs,
         el(
-          "div.rail-foot",
-          el("p.rail-node", session.node_id),
-          button("Change password", async () => changePassword(), { name: "bx-lock-alt" }),
-          button("Sign out", async () => {
-            await api.logout();
-            showLogin();
-          }, { name: "bx-log-out" }),
+          "div.topbar-end",
+          uaChip,
+          languagePicker({ save: true }),
+          themeButton,
+          el("a.icon-button", { href: "#/account", title: t("Account"), "aria-label": t("Account") }, icon("bx-user-circle")),
+          el("button.icon-button", {
+            type: "button",
+            title: t("Sign out"),
+            "aria-label": t("Sign out"),
+            onclick: async () => {
+              await api.logout().catch(() => {});
+              showLogin();
+            },
+          }, icon("bx-log-out")),
         ),
       ),
       content,
     ),
   );
-  return { content, links };
+
+  function setDrawer(open) {
+    root.classList.toggle("nav-open", open);
+    menuButton.setAttribute("aria-expanded", String(open));
+    if (open) sidebar.querySelector("a, button, select")?.focus();
+  }
+
+  root.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && root.classList.contains("nav-open")) {
+      setDrawer(false);
+      menuButton.focus();
+    }
+  });
+
+  clear(app).append(root);
+  return { root, sidebar, crumbs, page, uaChip, session, setDrawer, links: [], context: null, domain: null };
 }
 
-async function route(frame) {
-  const { name, params } = parseHash();
-  const view = VIEWS.find(([key]) => key === name) ?? VIEWS[0];
+function closeButton(frame) {
+  return el(
+    "button.icon-button.sidebar-close",
+    { type: "button", "aria-label": t("Close navigation"), onclick: () => frame.setDrawer(false) },
+    icon("bx-x"),
+  );
+}
+
+function drawGlobalSidebar(frame) {
+  const { groups, links } = navLinks(GLOBAL_NAV, (key) => `#/${key}`);
+  frame.sidebar.replaceChildren(
+    el("div.sidebar-head", brand(), closeButton(frame)),
+    el("nav.side-nav", groups),
+    el("div.sidebar-foot", el("span", t("Node")), el("strong", frame.session.node_id ?? "")),
+  );
+  frame.links = links;
+}
+
+function drawDomainSidebar(frame, name) {
+  const { groups, links } = navLinks(DOMAIN_NAV, (key) => domainHref(name, key));
+  const names = domainNames.includes(name) ? domainNames : [name, ...domainNames];
+  const switcher = select(name, names.map((entry) => [entry, entry]), (value) => {
+    const view = parseHash().name;
+    location.hash = domainHref(value, view);
+  }, { "aria-label": t("Switch domain") });
+  frame.domainState = el("div.context-state");
+  frame.sidebar.replaceChildren(
+    el("div.sidebar-head", brand(), closeButton(frame)),
+    el(
+      "div.context",
+      el("a.context-back", { href: "#/domains" }, icon("bx-arrow-back"), t("All domains")),
+      el("label.context-switch", el("span.screen-reader", t("Domain")), switcher),
+      frame.domainState,
+    ),
+    el("nav.side-nav", groups),
+    el("div.sidebar-foot", el("span", t("Node")), el("strong", frame.session.node_id ?? "")),
+  );
+  frame.links = links;
+}
+
+async function loadDomainNames() {
+  try {
+    domainNames = (await api.domains()).map(({ domain }) => domain.domain).sort();
+  } catch {
+    // The sidebar still works with the domain in the address.
+  }
+}
+
+function drawCrumbs(frame, route, label) {
+  const sep = () => icon("bx-chevron-right");
+  if (route.context === "domain") {
+    frame.crumbs.replaceChildren(
+      el("a", { href: "#/domains" }, t("Domains")),
+      sep(),
+      el("a.crumb-domain", { href: domainHref(route.domain) }, route.domain),
+      sep(),
+      el("span", { "aria-current": "page" }, label),
+    );
+  } else {
+    frame.crumbs.replaceChildren(el("span", { "aria-current": "page" }, label));
+  }
+}
+
+let underAttack = null;
+
+async function refreshUnderAttack() {
+  if (!frame) return;
+  try {
+    underAttack = await api.underAttack();
+  } catch {
+    underAttack = null;
+  }
+  drawUnderAttack();
+}
+
+function drawUnderAttack() {
+  if (!frame) return;
+  const rows = underAttack?.domains ?? [];
+  const active = rows.filter(isActive);
+  frame.uaChip.hidden = active.length === 0;
+  frame.uaChip.querySelector("span").textContent = active.length === 1
+    ? t("Under Attack: {domain}", { domain: active[0].domain })
+    : tn(active.length, "Under Attack: {n} domain", "Under Attack: {n} domains");
+  frame.root.classList.toggle("under-attack", active.length > 0);
+  if (frame.context === "domain" && frame.domainState) {
+    const row = rows.find((entry) => entry.domain === frame.domain);
+    const attacked = Boolean(row && isActive(row));
+    frame.domainState.replaceChildren(
+      attacked ? pill("bad", t("Under Attack")) : frame.paused ? pill("warn", t("Protection paused")) : pill("good", t("Protected")),
+    );
+  }
+}
+
+async function drawDomainState(frame, name) {
+  try {
+    const view = (await api.domains()).find(({ domain }) => domain.domain === name);
+    frame.paused = Boolean(view?.domain.waf?.paused);
+  } catch {
+    frame.paused = false;
+  }
+  drawUnderAttack();
+}
+
+window.addEventListener("under-attack-changed", refreshUnderAttack);
+window.addEventListener("domains-changed", async () => {
+  if (!frame) return;
+  await loadDomainNames();
+  if (frame.context === "domain") {
+    const route = parseHash();
+    drawDomainSidebar(frame, route.domain);
+    markCurrent(frame, route.name);
+    drawDomainState(frame, route.domain);
+  }
+});
+// Automatic activations happen without anyone here, so the badge looks again on its own.
+setInterval(refreshUnderAttack, BADGE_REFRESH_MS);
+
+function markCurrent(frame, name) {
+  for (const link of frame.links) {
+    if (link.dataset.view === name) link.setAttribute("aria-current", "page");
+    else link.removeAttribute("aria-current");
+  }
+}
+
+async function route() {
+  let parsed = parseHash();
+  const legacy = parsed.context === "global" ? LEGACY[parsed.name] : null;
+  const redirect = legacy?.(parsed.params[0]);
+  if (redirect) {
+    history.replaceState(null, "", redirect);
+    currentHash = location.hash;
+    parsed = parseHash();
+  }
+
+  const views = parsed.context === "domain" ? DOMAIN_VIEWS : GLOBAL_VIEWS;
+  const view = views.find(([key]) => key === parsed.name) ?? views[0];
 
   leaveView?.();
   leaveView = null;
-  for (const link of frame.links) {
-    if (link.dataset.view === view[0]) link.setAttribute("aria-current", "page");
-    else link.removeAttribute("aria-current");
-  }
+  frame.setDrawer(false);
 
-  clear(frame.content);
-  document.title = `${view[1]} - DitchDDoS`;
-  leaveView = (await view[3].render(frame.content, params)) ?? null;
-  frame.content.focus({ preventScroll: true });
+  if (frame.context !== parsed.context || frame.domain !== parsed.domain) {
+    if (parsed.context === "domain") {
+      if (domainNames.length === 0) await loadDomainNames();
+      drawDomainSidebar(frame, parsed.domain);
+      drawDomainState(frame, parsed.domain);
+    } else {
+      drawGlobalSidebar(frame);
+    }
+    frame.context = parsed.context;
+    frame.domain = parsed.domain;
+    frame.root.dataset.context = parsed.context;
+  }
+  markCurrent(frame, view[0]);
+  drawCrumbs(frame, parsed, view[1]);
+  drawUnderAttack();
+
+  const page = frame.page;
+  clear(page);
+  document.title = parsed.context === "domain"
+    ? `${view[1]} - ${parsed.domain} - DitchDDoS`
+    : `${view[1]} - DitchDDoS`;
+  const argument = parsed.context === "domain"
+    ? { domain: parsed.domain, params: parsed.params }
+    : parsed.params;
+  try {
+    leaveView = (await view[3].render(page, argument)) ?? null;
+  } catch (err) {
+    failure(err);
+  }
+  document.getElementById("content")?.focus({ preventScroll: true });
   window.scrollTo(0, 0);
 }
-
-let frame = null;
 
 async function onHashChange() {
   if (!frame || location.hash === currentHash) return;
   if (unsaved) {
     const leave = await confirmDialog({
-      title: "Discard unsaved changes?",
-      body: "Your edits on this page have not been saved.",
-      action: "Discard changes",
+      title: t("Discard unsaved changes?"),
+      body: t("Your edits on this page have not been saved."),
+      action: t("Discard changes"),
     });
     if (!leave) {
       history.replaceState(null, "", currentHash);
@@ -166,29 +532,30 @@ async function onHashChange() {
     unsaved = false;
   }
   currentHash = location.hash;
-  await route(frame);
+  await route();
 }
 
 async function start() {
   const session = await api.session();
   if (!session.signed_in) {
-    frame = null;
     showLogin();
     return;
   }
   frame = shell(session);
   currentHash = location.hash;
-  await route(frame);
+  api.account().then((info) => adopt(info.appearance)).catch(() => {});
+  await loadDomainNames();
+  refreshUnderAttack();
+  await route();
 }
 
 window.addEventListener("hashchange", onHashChange);
 window.addEventListener("beforeunload", (event) => {
   if (unsaved) event.preventDefault();
 });
-window.addEventListener("signed-out", () => {
-  frame = null;
+window.addEventListener("signed-out", (event) => {
   unsaved = false;
-  showLogin("Your session ended. Sign in again.");
+  showLogin(event.detail ?? t("Your session ended. Sign in again."));
 });
 
 start().catch((err) => {

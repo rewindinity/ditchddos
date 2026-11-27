@@ -1,35 +1,209 @@
-use crate::config::ConfigEngine;
-use crate::server::handler::{BodyError, ReqBody, RequestHandler, dispatch_request};
+use crate::config::{
+    ConfigEngine, DitchConfig, Http1Limits, Http2Limits, ListenerConfig, ProxyProtocolMode,
+};
+use crate::server::connection::{Activity, ConnIo, track};
+use crate::server::forwarded::ClientResolver;
+use crate::server::handler::{BodyError, ReqBody, RequestHandler, RespBody, dispatch_request};
+use crate::server::limits::{ConnectionLimiter, ConnectionSlot};
 use crate::server::metadata::ConnectionMetadata;
+use crate::server::proxy_protocol::{Rewind, read_header};
 use crate::tls::{
     AcmeChallengeStore, Ja4Transport, NegotiatedAlpn, RecordingStream, TlsPolicyMatrix,
     TlsProtocolVersion, parse_client_hello_records,
 };
-use http::Request;
+use http::header::{CONNECTION, HeaderValue};
+use http::{Request, Response, StatusCode, Version};
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as AutoConnBuilder;
 use std::convert::Infallible;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::time::Instant;
 use tokio_rustls::LazyConfigAcceptor;
-use tracing::{debug, trace, warn};
+use tracing::{debug, trace};
+
+/// How long a connection closed for idling or a stalled head may take to send a GOAWAY.
+const GRACEFUL_CLOSE: Duration = Duration::from_secs(1);
+
+#[derive(Clone)]
+pub(crate) struct Listening {
+    pub(crate) config_engine: ConfigEngine,
+    pub(crate) acme_challenges: Arc<AcmeChallengeStore>,
+    pub(crate) handler: Arc<dyn RequestHandler>,
+    pub(crate) limiter: Arc<ConnectionLimiter>,
+    pub(crate) resolver: Arc<ClientResolver>,
+    pub(crate) quic_port: u16,
+    pub(crate) handshake_timeout: Duration,
+    pub(crate) under_attack: crate::under_attack::UnderAttack,
+    pub(crate) runtimes: Arc<crate::server::runtime::RuntimeCache>,
+}
+
+pub(crate) async fn serve_request(
+    shared: Arc<Listening>,
+    meta: Arc<ConnectionMetadata>,
+    activity: Arc<Activity>,
+    max_requests: u64,
+    req: Request<Incoming>,
+) -> Result<Response<RespBody>, Infallible> {
+    let (number, in_flight) = activity.begin_request();
+    let http1 = req.version() <= Version::HTTP_11;
+    let req: Request<ReqBody> = req.map(|incoming| incoming.map_err(BodyError::Hyper).boxed());
+    let (mut resp, limits) = dispatch_request(req, meta, &shared).await;
+
+    if http1
+        && max_requests > 0
+        && number >= max_requests
+        && resp.status() != StatusCode::SWITCHING_PROTOCOLS
+    {
+        resp.headers_mut()
+            .insert(CONNECTION, HeaderValue::from_static("close"));
+    }
+    Ok(track(resp, in_flight, limits))
+}
+
+/// Room for the longest URI `http` accepts (64 KiB) and ordinary headers. hyper's default of about
+/// 400 KiB lets a client make the server parse that much per request head.
+const H1_MAX_HEAD_BYTES: usize = 80 * 1024;
+
+/// What one HTTP/2 connection may stage for a client that stops reading, split across its
+/// streams; hyper's default is 400 KiB for each stream.
+const H2_CONNECTION_SEND_BUDGET: usize = 2 * 1024 * 1024;
+const H2_MIN_STREAM_SEND_BUF: usize = 16 * 1024;
+
+fn h2_stream_send_buf(streams: u32) -> usize {
+    (H2_CONNECTION_SEND_BUDGET / streams.max(1) as usize).max(H2_MIN_STREAM_SEND_BUF)
+}
+
+macro_rules! limit_http2 {
+    ($builder:expr, $limits:expr, $streams:expr) => {
+        $builder
+            .timer(TokioTimer::new())
+            .max_concurrent_streams($streams)
+            .max_send_buf_size(h2_stream_send_buf($streams))
+            .max_pending_accept_reset_streams($limits.max_pending_accept_reset_streams)
+            .max_local_error_reset_streams($limits.max_local_error_reset_streams)
+            .max_header_list_size($limits.max_header_list_size)
+    };
+}
+
+/// Header and idle deadlines come from [`Activity`], so hyper's own header timer, which also runs
+/// while a connection idles, stays off.
+macro_rules! drive {
+    ($conn:expr, $activity:expr, $limits:expr, $shutdown:expr, $peer:expr, $fd:expr) => {{
+        let conn = $conn;
+        tokio::pin!(conn);
+        tokio::select! {
+            res = conn.as_mut() => {
+                if let Err(err) = res {
+                    trace!(peer = %$peer, error = %err, "Connection closed with error");
+                }
+            }
+            reason = $activity.expired($limits.http1, $limits.http2) => {
+                trace!(peer = %$peer, reason, "Closing a connection");
+                if crate::server::connection::resets_on_close(reason) {
+                    crate::server::connection::reset_on_close($fd);
+                }
+                conn.as_mut().graceful_shutdown();
+                let _ = tokio::time::timeout(GRACEFUL_CLOSE, conn).await;
+            }
+            () = wait_for_shutdown($shutdown) => {
+                conn.as_mut().graceful_shutdown();
+                let _ = conn.await;
+            }
+        }
+    }};
+}
+
+/// The limits a connection keeps for its lifetime, copied so that it holds no configuration.
+#[derive(Clone, Copy)]
+struct HttpLimits {
+    http1: Http1Limits,
+    http2: Http2Limits,
+}
+
+impl HttpLimits {
+    const fn of(listeners: &ListenerConfig) -> Self {
+        Self {
+            http1: listeners.http1,
+            http2: listeners.http2,
+        }
+    }
+}
+
+/// A connection admitted under the limits, with the client a PROXY header may name still to read.
+struct Admitted {
+    slot: ConnectionSlot,
+    expects_proxy_header: Option<ProxyProtocolMode>,
+}
+
+/// Refused sockets are reset rather than closed, so that a flood leaves no `TIME_WAIT` behind.
+fn admit(
+    shared: &Listening,
+    stream: &TcpStream,
+    peer_addr: SocketAddr,
+    config: &Arc<DitchConfig>,
+    proxy_protocol: ProxyProtocolMode,
+) -> Option<Admitted> {
+    let trusted = shared.resolver.is_trusted(config, peer_addr.ip());
+    match shared
+        .limiter
+        .admit_tcp(peer_addr.ip(), &config.listeners, trusted)
+    {
+        Ok(slot) => Some(Admitted {
+            slot,
+            expects_proxy_header: (trusted && proxy_protocol != ProxyProtocolMode::Off)
+                .then_some(proxy_protocol),
+        }),
+        Err(refusal) => {
+            trace!(%peer_addr, ?refusal, "Refusing a TCP connection over the connection limits");
+            let _ = stream.set_zero_linger();
+            None
+        }
+    }
+}
+
+/// Reads the PROXY header a trusted proxy must send before anything else. It comes before TLS, so
+/// JA4 is still computed from the client's own ClientHello.
+async fn accept_proxy_header(
+    mut stream: TcpStream,
+    admitted: &mut Admitted,
+    peer_addr: SocketAddr,
+    limits: &ListenerConfig,
+    deadline: Instant,
+) -> Option<(Rewind<TcpStream>, Option<SocketAddr>)> {
+    let Some(mode) = admitted.expects_proxy_header else {
+        return Some((Rewind::new(stream, Vec::new()), None));
+    };
+    match read_header(&mut stream, mode, deadline).await {
+        Ok((client, rest)) => {
+            if let Some(client) = client
+                && let Err(refusal) = admitted.slot.claim_client(client.ip(), limits)
+            {
+                trace!(%peer_addr, %client, ?refusal, "Refusing a proxied client over the per-IP limit");
+                return None;
+            }
+            Some((Rewind::new(stream, rest), client))
+        }
+        Err(err) => {
+            debug!(%peer_addr, %err, "Closing a connection from a trusted proxy without a valid PROXY header");
+            None
+        }
+    }
+}
 
 pub(crate) async fn run_http_tcp_listener(
     listener: TcpListener,
-    config_engine: ConfigEngine,
-    acme_challenges: Arc<AcmeChallengeStore>,
-    handler: Arc<dyn RequestHandler>,
-    quic_port: u16,
-    header_read_timeout: Duration,
+    shared: Arc<Listening>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let local_fallback = listener.local_addr().ok();
+    let mut accept_errors = crate::net::AcceptErrors::default();
 
     loop {
         tokio::select! {
@@ -40,63 +214,61 @@ pub(crate) async fn run_http_tcp_listener(
             }
             accepted = listener.accept() => {
                 let (stream, peer_addr) = match accepted {
-                    Ok(pair) => pair,
+                    Ok((stream, peer)) => (stream, crate::net::canonical(peer)),
                     Err(err) => {
-                        warn!(error = %err, "Transient error accepting plaintext HTTP TCP connection");
+                        accept_errors.handle(&err, "http").await;
                         continue;
                     }
                 };
+                let config = shared.config_engine.snapshot();
+                let mode = config.listeners.proxy_protocol.http;
+                let Some(mut admitted) = admit(&shared, &stream, peer_addr, &config, mode) else {
+                    continue;
+                };
 
                 let _ = stream.set_nodelay(true);
-                let local_addr = stream.local_addr().ok().or(local_fallback).unwrap_or(peer_addr);
-                let conn_meta = Arc::new(ConnectionMetadata::plaintext(peer_addr, local_addr));
-                let cfg_engine = config_engine.clone();
-                let challenges = Arc::clone(&acme_challenges);
-                let req_handler = Arc::clone(&handler);
+                let local_addr = stream.local_addr().ok().map(crate::net::canonical).or(local_fallback).unwrap_or(peer_addr);
+                let shared = shared.clone();
                 let mut conn_shutdown = shutdown_rx.clone();
 
                 tokio::spawn(async move {
-                    let svc = service_fn(move |req: Request<Incoming>| {
-                        let meta = Arc::clone(&conn_meta);
-                        let cfg = cfg_engine.clone();
-                        let acme = Arc::clone(&challenges);
-                        let h = Arc::clone(&req_handler);
-                        async move {
-                            let mapped_req: Request<ReqBody> =
-                                req.map(|incoming| incoming.map_err(BodyError::Hyper).boxed());
-                            let resp = dispatch_request(
-                                mapped_req,
-                                meta,
-                                &cfg,
-                                acme.as_ref(),
-                                h.as_ref(),
-                                quic_port,
-                            )
-                            .await;
-                            Ok::<_, Infallible>(resp)
-                        }
+                    let fd = std::os::fd::AsRawFd::as_raw_fd(&stream);
+                    let deadline = Instant::now() + shared.handshake_timeout;
+                    let Some((stream, client)) =
+                        accept_proxy_header(stream, &mut admitted, peer_addr, &config.listeners, deadline).await
+                    else {
+                        return;
+                    };
+                    let limits = HttpLimits::of(&config.listeners);
+                    drop(config);
+                    let slot = admitted.slot;
+                    let conn_meta = Arc::new(
+                        ConnectionMetadata::plaintext(peer_addr, local_addr).with_proxied_client(client),
+                    );
+                    let activity = Activity::watching(false, Some(slot.pressure()));
+                    let io = ConnIo::new(stream, peer_addr, Arc::clone(&activity), true, &limits.http2, slot);
+                    let max_requests = limits.http1.max_requests_per_connection;
+                    let svc_activity = Arc::clone(&activity);
+                    let svc = service_fn(move |req| {
+                        serve_request(shared.clone(), Arc::clone(&conn_meta), Arc::clone(&svc_activity), max_requests, req)
                     });
 
                     let mut builder = AutoConnBuilder::new(TokioExecutor::new());
                     builder
                         .http1()
                         .timer(TokioTimer::new())
-                        .header_read_timeout(header_read_timeout)
+                        .header_read_timeout(None)
+                        .max_buf_size(H1_MAX_HEAD_BYTES)
                         .preserve_header_case(true);
-                    let conn = builder.serve_connection_with_upgrades(TokioIo::new(stream), svc);
-                    tokio::pin!(conn);
-
-                    tokio::select! {
-                        res = conn.as_mut() => {
-                            if let Err(err) = res {
-                                trace!(%peer_addr, error = %err, "Plaintext HTTP connection closed with error");
-                            }
-                        }
-                        _ = wait_for_shutdown(&mut conn_shutdown) => {
-                            conn.as_mut().graceful_shutdown();
-                            let _ = conn.await;
-                        }
-                    }
+                    limit_http2!(builder.http2(), limits.http2, limits.http2.max_concurrent_streams);
+                    drive!(
+                        builder.serve_connection_with_upgrades(TokioIo::new(io), svc),
+                        activity,
+                        limits,
+                        &mut conn_shutdown,
+                        peer_addr,
+                        fd
+                    );
                 });
             }
         }
@@ -106,13 +278,11 @@ pub(crate) async fn run_http_tcp_listener(
 pub(crate) async fn run_https_tcp_listener(
     listener: TcpListener,
     policy_matrix: TlsPolicyMatrix,
-    acme_challenges: Arc<AcmeChallengeStore>,
-    handler: Arc<dyn RequestHandler>,
-    quic_port: u16,
-    handshake_timeout: Duration,
+    shared: Arc<Listening>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let local_fallback = listener.local_addr().ok();
+    let mut accept_errors = crate::net::AcceptErrors::default();
 
     loop {
         tokio::select! {
@@ -123,30 +293,33 @@ pub(crate) async fn run_https_tcp_listener(
             }
             accepted = listener.accept() => {
                 let (stream, peer_addr) = match accepted {
-                    Ok(pair) => pair,
+                    Ok((stream, peer)) => (stream, crate::net::canonical(peer)),
                     Err(err) => {
-                        warn!(error = %err, "Transient error accepting HTTPS TCP connection");
+                        accept_errors.handle(&err, "https").await;
                         continue;
                     }
                 };
+                let config = shared.config_engine.snapshot();
+                let mode = config.listeners.proxy_protocol.https;
+                let Some(admitted) = admit(&shared, &stream, peer_addr, &config, mode) else {
+                    continue;
+                };
+                drop(config);
 
                 let _ = stream.set_nodelay(true);
-                let local_addr = stream.local_addr().ok().or(local_fallback).unwrap_or(peer_addr);
+                let local_addr = stream.local_addr().ok().map(crate::net::canonical).or(local_fallback).unwrap_or(peer_addr);
                 let matrix = policy_matrix.clone();
-                let challenges = Arc::clone(&acme_challenges);
-                let req_handler = Arc::clone(&handler);
+                let shared = shared.clone();
                 let mut conn_shutdown = shutdown_rx.clone();
 
                 tokio::spawn(async move {
                     serve_https_connection(
                         stream,
+                        admitted,
                         peer_addr,
                         local_addr,
                         matrix,
-                        challenges,
-                        req_handler,
-                        quic_port,
-                        handshake_timeout,
+                        shared,
                         &mut conn_shutdown,
                     )
                     .await;
@@ -156,19 +329,43 @@ pub(crate) async fn run_https_tcp_listener(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+fn stream_limit(
+    limits: &Http2Limits,
+    engine: &crate::config::ConfigEngine,
+    config: &Arc<crate::config::DitchConfig>,
+    domain: &str,
+) -> u32 {
+    engine
+        .find_domain(config, domain)
+        .and_then(|domain| domain.limits.max_concurrent_streams)
+        .unwrap_or(limits.max_concurrent_streams)
+}
+
 async fn serve_https_connection(
     stream: TcpStream,
-    peer_addr: std::net::SocketAddr,
-    local_addr: std::net::SocketAddr,
+    mut admitted: Admitted,
+    peer_addr: SocketAddr,
+    local_addr: SocketAddr,
     policy_matrix: TlsPolicyMatrix,
-    acme_challenges: Arc<AcmeChallengeStore>,
-    handler: Arc<dyn RequestHandler>,
-    quic_port: u16,
-    handshake_timeout: Duration,
+    shared: Arc<Listening>,
     conn_shutdown: &mut watch::Receiver<bool>,
 ) {
-    let deadline = Instant::now() + handshake_timeout;
+    let fd = std::os::fd::AsRawFd::as_raw_fd(&stream);
+    let deadline = Instant::now() + shared.handshake_timeout;
+    let config = shared.config_engine.snapshot();
+    let Some((stream, client)) = accept_proxy_header(
+        stream,
+        &mut admitted,
+        peer_addr,
+        &config.listeners,
+        deadline,
+    )
+    .await
+    else {
+        return;
+    };
+    drop(config);
+    let slot = admitted.slot;
     let recording_io = RecordingStream::new(stream);
     let lazy_acceptor = LazyConfigAcceptor::new(rustls::server::Acceptor::default(), recording_io);
 
@@ -196,10 +393,10 @@ async fn serve_https_connection(
         .map(str::to_owned)
         .or_else(|| parsed_hello.as_ref().and_then(|h| h.sni.clone()));
 
-    let selected_cfg = match policy_matrix
+    let (selected_cfg, domain) = match policy_matrix
         .select_tcp_server_config(sni.as_deref(), parsed_hello.as_ref())
     {
-        Ok((cfg, _domain)) => cfg,
+        Ok(selected) => selected,
         Err(rejection) => {
             debug!(%peer_addr, ?rejection, "Rejecting TLS ClientHello due to per-domain policy");
             let _ = tokio::time::timeout_at(
@@ -234,76 +431,72 @@ async fn serve_https_connection(
     };
 
     let alpn = tls_session.alpn_protocol().map(NegotiatedAlpn::from_bytes);
-    let conn_meta = Arc::new(ConnectionMetadata::tls(
-        peer_addr,
-        local_addr,
-        tls_version,
-        sni,
-        alpn.clone(),
-        ja4,
-    ));
+    let conn_meta = Arc::new(
+        ConnectionMetadata::tls(peer_addr, local_addr, tls_version, sni, alpn.clone(), ja4)
+            .with_proxied_client(client),
+    );
 
-    let cfg_engine = policy_matrix.config_engine().clone();
-    let svc = service_fn(move |req: Request<Incoming>| {
-        let meta = Arc::clone(&conn_meta);
-        let cfg = cfg_engine.clone();
-        let acme = Arc::clone(&acme_challenges);
-        let h = Arc::clone(&handler);
-        async move {
-            let mapped_req: Request<ReqBody> =
-                req.map(|incoming| incoming.map_err(BodyError::Hyper).boxed());
-            let resp =
-                dispatch_request(mapped_req, meta, &cfg, acme.as_ref(), h.as_ref(), quic_port)
-                    .await;
-            Ok::<_, Infallible>(resp)
-        }
-    });
-
-    match alpn {
-        Some(NegotiatedAlpn::Http2) => {
-            let builder = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
-            let conn = builder.serve_connection(TokioIo::new(tls_stream), svc);
-            tokio::pin!(conn);
-
-            tokio::select! {
-                res = conn.as_mut() => {
-                    if let Err(err) = res {
-                        trace!(%peer_addr, error = %err, "HTTPS H2 connection closed with error");
-                    }
-                }
-                _ = wait_for_shutdown(conn_shutdown) => {
-                    conn.as_mut().graceful_shutdown();
-                    let _ = conn.await;
-                }
-            }
-        }
-        Some(NegotiatedAlpn::Http11) | None => {
-            let mut builder = hyper::server::conn::http1::Builder::new();
-            builder
-                .timer(TokioTimer::new())
-                .header_read_timeout(handshake_timeout)
-                .keep_alive(true)
-                .preserve_header_case(true);
-            let conn = builder
-                .serve_connection(TokioIo::new(tls_stream), svc)
-                .with_upgrades();
-            tokio::pin!(conn);
-
-            tokio::select! {
-                res = conn.as_mut() => {
-                    if let Err(err) = res {
-                        trace!(%peer_addr, error = %err, "HTTPS H1 connection closed with error");
-                    }
-                }
-                _ = wait_for_shutdown(conn_shutdown) => {
-                    conn.as_mut().graceful_shutdown();
-                    let _ = conn.await;
-                }
-            }
-        }
+    let config = shared.config_engine.snapshot();
+    let limits = HttpLimits::of(&config.listeners);
+    let http2 = match alpn {
+        Some(NegotiatedAlpn::Http2) => true,
+        Some(NegotiatedAlpn::Http11) | None => false,
         Some(NegotiatedAlpn::Http3 | NegotiatedAlpn::Other(_)) => {
             debug!(%peer_addr, "Closing TCP TLS connection with unsupported negotiated ALPN");
+            return;
         }
+    };
+    let activity = Activity::watching(http2, Some(slot.pressure()));
+    let io = TokioIo::new(ConnIo::new(
+        tls_stream,
+        peer_addr,
+        Arc::clone(&activity),
+        http2,
+        &limits.http2,
+        slot,
+    ));
+    let max_requests = limits.http1.max_requests_per_connection;
+    let streams = stream_limit(&limits.http2, &shared.config_engine, &config, &domain);
+    let svc_activity = Arc::clone(&activity);
+    let svc = service_fn(move |req| {
+        serve_request(
+            shared.clone(),
+            Arc::clone(&conn_meta),
+            Arc::clone(&svc_activity),
+            max_requests,
+            req,
+        )
+    });
+
+    if http2 {
+        drop(config);
+        let mut builder = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
+        limit_http2!(builder, limits.http2, streams);
+        drive!(
+            builder.serve_connection(io, svc),
+            activity,
+            limits,
+            conn_shutdown,
+            peer_addr,
+            fd
+        );
+    } else {
+        drop(config);
+        let mut builder = hyper::server::conn::http1::Builder::new();
+        builder
+            .timer(TokioTimer::new())
+            .header_read_timeout(None)
+            .keep_alive(true)
+            .max_buf_size(H1_MAX_HEAD_BYTES)
+            .preserve_header_case(true);
+        drive!(
+            builder.serve_connection(io, svc).with_upgrades(),
+            activity,
+            limits,
+            conn_shutdown,
+            peer_addr,
+            fd
+        );
     }
 }
 

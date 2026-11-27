@@ -1,8 +1,8 @@
 use bytes::{Buf, Bytes};
 use ditchddos_l7::config::{
-    ChallengeConfig, ConfigEngine, DitchConfig, DomainConfig, DomainLimits, DomainMode,
-    DomainWafConfig, ErrorPageConfig, MonitorVerifyMode, OptimizationConfig, ProtocolConfig,
-    TelemetryConfig, TelemetryMode, TlsCertConfig, UptimeMonitorConfig, WafAction,
+    ChallengeConfig, ConfigEngine, CorsConfig, DitchConfig, DomainConfig, DomainLimits, DomainMode,
+    DomainWafConfig, ErrorPageConfig, HeadersConfig, MonitorVerifyMode, OptimizationConfig,
+    ProtocolConfig, TelemetryConfig, TelemetryMode, TlsCertConfig, UptimeMonitorConfig, WafAction,
 };
 use ditchddos_l7::ipset::IpSetManager;
 use ditchddos_l7::layout::DirectoryLayout;
@@ -216,11 +216,9 @@ async fn spawn_echo_ws_backend() -> SocketAddr {
 fn domain(name: &str, backend: SocketAddr) -> DomainConfig {
     DomainConfig {
         domain: name.to_string(),
-        mode: DomainMode::Proxy {
-            backend_url: format!("http://{backend}"),
-        },
+        mode: DomainMode::proxy(format!("http://{backend}")),
         protocols: ProtocolConfig::default(),
-        tls: TlsCertConfig::Acme,
+        tls: TlsCertConfig::default(),
         limits: DomainLimits::default(),
         optimization: OptimizationConfig::default(),
         uptime_monitor: UptimeMonitorConfig::default(),
@@ -230,6 +228,8 @@ fn domain(name: &str, backend: SocketAddr) -> DomainConfig {
         },
         error_pages: ErrorPageConfig::EmptyBody,
         challenge: ChallengeConfig::default(),
+        cors: CorsConfig::default(),
+        headers: HeadersConfig::default(),
     }
 }
 

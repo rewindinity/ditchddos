@@ -1,10 +1,28 @@
+pub mod agents;
+pub mod api;
+pub mod crs;
+pub mod cache;
+mod db_watch;
+mod domain_index;
+pub mod edge;
+pub mod export;
+pub mod expr;
+pub mod feeds;
+pub mod firewall;
 pub mod model;
+pub mod notify;
+pub mod panel;
 pub mod postgres;
+pub mod sync;
+pub mod threats;
+pub mod under_attack;
+pub mod xdp;
 
+use crate::layout::create_temp_beside;
 use arc_swap::{ArcSwap, Guard};
 use ring::rand::{SecureRandom, SystemRandom};
 use std::fmt::Write as _;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -12,8 +30,29 @@ use thiserror::Error;
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
+pub use agents::*;
+pub use api::*;
+pub use crs::*;
+pub use cache::*;
+pub use db_watch::spawn_database_watch;
+pub use domain_index::DomainIndex;
+pub use edge::*;
+pub use export::*;
+pub use expr::*;
+pub use feeds::*;
+pub use firewall::*;
 pub use model::*;
+pub use notify::*;
+pub use panel::*;
 pub use postgres::{PostgresConfigError, PostgresConfigStore};
+pub use sync::{PathSegment, SyncScope, parse_local_path, validate_sync};
+pub use threats::*;
+pub use under_attack::*;
+pub use xdp::{
+    DEFAULT_AMP_PORTS, MAX_AUTO_BAN_SECS, SynProxyConfig, SynProxyMode, XdpLimitsConfig,
+    XdpLimitsOverride, XdpQuicConfig, effective_limits, validate_limits, validate_quic,
+    validate_synproxy,
+};
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -59,11 +98,62 @@ pub enum ConfigError {
     #[error("PostgreSQL configuration synchronization failed: {0}")]
     Postgres(#[from] PostgresConfigError),
 
+    #[error("the configuration file task failed: {0}")]
+    FileTask(String),
+
     #[error("the system random number generator failed while generating `server_secret_key`")]
     GenerateSecret,
+
+    #[error("refusing the configuration from {origin}: {message}")]
+    Invalid {
+        origin: &'static str,
+        message: String,
+    },
 }
 
-fn generate_server_secret() -> Result<String, ConfigError> {
+pub type ConfigCheck = dyn Fn(&DitchConfig) -> Result<(), String> + Send + Sync;
+
+/// Keys that an older release wrote and this one no longer reads, accepted without a word, as
+/// dotted paths where `*` stands for any one segment.
+pub const RETIRED_KEYS: &[&str] = &[];
+
+fn is_retired(path: &str) -> bool {
+    RETIRED_KEYS.iter().any(|pattern| {
+        let (mut wanted, mut got) = (pattern.split('.'), path.split('.'));
+        loop {
+            match (wanted.next(), got.next()) {
+                (None, None) => return true,
+                (Some(w), Some(g)) if w == "*" || w == g => {}
+                _ => return false,
+            }
+        }
+    })
+}
+
+/// Parses like `serde_json` and lists the dotted path of every key that no field took, such as
+/// `domains.0.limits.read_timout_ms`.
+pub fn parse_reporting_unknown<T: serde::de::DeserializeOwned>(
+    bytes: &[u8],
+) -> Result<(T, Vec<String>), serde_json::Error> {
+    let mut unknown = Vec::new();
+    let mut deserializer = serde_json::Deserializer::from_slice(bytes);
+    let value: T = serde_ignored::deserialize(&mut deserializer, |path| {
+        let path = path.to_string();
+        if !is_retired(&path) {
+            unknown.push(path);
+        }
+    })?;
+    deserializer.end()?;
+    Ok((value, unknown))
+}
+
+pub fn warn_unknown_keys(unknown: &[String], origin: &str) {
+    for key in unknown {
+        warn!(origin, key = %key, "Ignoring an unknown configuration key");
+    }
+}
+
+pub(crate) fn generate_server_secret() -> Result<String, ConfigError> {
     let mut bytes = [0u8; MIN_SERVER_SECRET_BYTES];
     SystemRandom::new()
         .fill(&mut bytes)
@@ -79,8 +169,9 @@ fn generate_server_secret() -> Result<String, ConfigError> {
 /// Lock-free configuration engine backed by [`ArcSwap`] and atomic file replacement.
 #[derive(Debug, Clone)]
 pub struct ConfigEngine {
-    config_path: PathBuf,
+    config_path: Arc<Path>,
     current: Arc<ArcSwap<DitchConfig>>,
+    domains: Arc<domain_index::DomainIndexCache>,
     changes: watch::Sender<()>,
 }
 
@@ -124,14 +215,17 @@ impl ConfigEngine {
     }
 
     fn new(config_path: PathBuf, initial_config: DitchConfig) -> Self {
+        crate::net::apply(&initial_config);
         Self {
-            config_path,
+            config_path: config_path.into(),
             current: Arc::new(ArcSwap::from_pointee(initial_config)),
+            domains: Arc::default(),
             changes: watch::Sender::new(()),
         }
     }
 
     fn publish(&self, config: Arc<DitchConfig>) {
+        crate::net::apply(&config);
         self.current.store(config);
         self.changes.send_replace(());
     }
@@ -154,6 +248,16 @@ impl ConfigEngine {
     #[must_use]
     pub fn snapshot(&self) -> Arc<DitchConfig> {
         self.current.load_full()
+    }
+
+    /// [`DitchConfig::find_domain`] through an index built once per snapshot.
+    #[must_use]
+    pub fn find_domain<'a>(
+        &self,
+        config: &'a Arc<DitchConfig>,
+        host: &str,
+    ) -> Option<&'a DomainConfig> {
+        self.domains.find(config, host)
     }
 
     #[must_use]
@@ -183,14 +287,121 @@ impl ConfigEngine {
             store.save_config(&new_config).await?;
         }
 
-        self.save_local(new_config)
+        let shared = Arc::new(new_config);
+        self.write_off_runtime(&shared).await?;
+        self.publish(Arc::clone(&shared));
+        info!(path = %self.config_path.display(), "Saved and applied the configuration");
+        Ok(shared)
     }
 
-    pub async fn reload(&self) -> Result<Arc<DitchConfig>, ConfigError> {
-        let disk_config = Self::read_from_disk(&self.config_path)?;
-        self.publish(Arc::new(disk_config));
-        self.sync_with_postgres_if_configured().await?;
-        Ok(self.snapshot())
+    /// Rereads `config.json`, and the node's `ditch_configs` row where one is configured, and keeps
+    /// the active configuration unless what was read passes `check`.
+    /// Publishes nothing when what was read equals the active configuration, so that unchanged
+    /// state derived from it is not rebuilt.
+    pub async fn reload(&self, check: &ConfigCheck) -> Result<Arc<DitchConfig>, ConfigError> {
+        let path = self.config_path.clone();
+        let disk = Arc::new(Self::off_runtime(move || Self::read_from_disk(&path)).await?);
+        check(&disk).map_err(|message| ConfigError::Invalid {
+            origin: "config.json",
+            message,
+        })?;
+
+        let next = match disk
+            .database_config_url
+            .as_deref()
+            .filter(|url| !url.trim().is_empty())
+        {
+            Some(url) => {
+                let store = PostgresConfigStore::new(url);
+                match store.fetch_config(&disk.node_id).await? {
+                    Some(remote) => {
+                        let remote = remote.for_node_from_database(&disk);
+                        check(&remote).map_err(|message| ConfigError::Invalid {
+                            origin: "ditch_configs",
+                            message,
+                        })?;
+                        let remote = Arc::new(remote);
+                        if remote != disk {
+                            self.write_off_runtime(&remote).await?;
+                        }
+                        remote
+                    }
+                    None => {
+                        store.save_config(&disk).await?;
+                        disk
+                    }
+                }
+            }
+            None => disk,
+        };
+
+        let current = self.snapshot();
+        if *current == *next {
+            return Ok(current);
+        }
+        self.publish(Arc::clone(&next));
+        Ok(next)
+    }
+
+    async fn off_runtime<T: Send + 'static>(
+        task: impl FnOnce() -> Result<T, ConfigError> + Send + 'static,
+    ) -> Result<T, ConfigError> {
+        tokio::task::spawn_blocking(task)
+            .await
+            .map_err(|err| ConfigError::FileTask(err.to_string()))?
+    }
+
+    async fn write_off_runtime(&self, config: &Arc<DitchConfig>) -> Result<(), ConfigError> {
+        let (path, config) = (self.config_path.clone(), Arc::clone(config));
+        Self::off_runtime(move || Self::atomic_write_to_disk(&path, &config)).await
+    }
+
+    /// Applies this node's `ditch_configs` row if it differs from the active configuration and
+    /// passes `check`. Returns the applied configuration. Like a cluster push, a row never replaces
+    /// what [`DitchConfig::for_node`] keeps local, such as the panel credentials and the cluster key,
+    /// since every node that follows the table holds a role that can write any node's row.
+    pub async fn refresh_from_database(
+        &self,
+        check: &ConfigCheck,
+    ) -> Result<Option<Arc<DitchConfig>>, ConfigError> {
+        let current = self.snapshot();
+        let Some(url) = current
+            .database_config_url
+            .as_deref()
+            .filter(|url| !url.trim().is_empty())
+        else {
+            return Ok(None);
+        };
+        let Some(remote) = PostgresConfigStore::new(url)
+            .fetch_config(&current.node_id)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let remote = remote.for_node_from_database(&current);
+        if remote == *current {
+            return Ok(None);
+        }
+        check(&remote).map_err(|message| ConfigError::Invalid {
+            origin: "ditch_configs",
+            message,
+        })?;
+
+        let shared = Arc::new(remote);
+        self.write_off_runtime(&shared).await?;
+        self.publish(Arc::clone(&shared));
+        info!(node_id = %shared.node_id, "Applied a changed `ditch_configs` row");
+        Ok(Some(shared))
+    }
+
+    /// Reads a configuration file without creating, rewriting or synchronizing anything.
+    pub fn read_file(path: &Path) -> Result<DitchConfig, ConfigError> {
+        Self::read_from_disk(path)
+    }
+
+    /// Atomic and owner-only, as every write of the engine is.
+    pub fn write_file(path: &Path, config: &DitchConfig) -> Result<(), ConfigError> {
+        Self::atomic_write_to_disk(path, config)
     }
 
     /// Runs after the PostgreSQL sync, so nodes sharing that table adopt one key instead of each
@@ -225,8 +436,9 @@ impl ConfigEngine {
         let store = PostgresConfigStore::new(db_url);
         match store.fetch_config(&current_snapshot.node_id).await? {
             Some(remote_cfg) => {
-                Self::atomic_write_to_disk(&self.config_path, &remote_cfg)?;
-                self.publish(Arc::new(remote_cfg));
+                let remote_cfg = Arc::new(remote_cfg.for_node_from_database(&current_snapshot));
+                self.write_off_runtime(&remote_cfg).await?;
+                self.publish(remote_cfg);
                 info!(
                     node_id = %current_snapshot.node_id,
                     "Synchronized local config.json and ArcSwap from PostgreSQL `ditch_configs`"
@@ -244,20 +456,26 @@ impl ConfigEngine {
         Ok(())
     }
 
-    fn read_from_disk(path: &Path) -> Result<DitchConfig, ConfigError> {
-        let content = fs::read_to_string(path).map_err(|source| ConfigError::ReadFile {
+    /// Also returns the dotted paths of keys that nothing reads, which `check-config` refuses.
+    pub fn read_file_reporting(path: &Path) -> Result<(DitchConfig, Vec<String>), ConfigError> {
+        let content = fs::read(path).map_err(|source| ConfigError::ReadFile {
             path: path.to_path_buf(),
             source,
         })?;
-        let cfg: DitchConfig =
-            serde_json::from_str(&content).map_err(|source| ConfigError::ParseJson {
-                path: path.to_path_buf(),
-                source,
-            })?;
+        parse_reporting_unknown(&content).map_err(|source| ConfigError::ParseJson {
+            path: path.to_path_buf(),
+            source,
+        })
+    }
+
+    /// A node still starts with unknown keys, so an upgrade that drops one cannot keep it down.
+    fn read_from_disk(path: &Path) -> Result<DitchConfig, ConfigError> {
+        let (cfg, unknown) = Self::read_file_reporting(path)?;
+        warn_unknown_keys(&unknown, &path.display().to_string());
         Ok(cfg)
     }
 
-    /// Writes `config.json.tmp`, calls `fsync()`, and atomically renames over `target_path`.
+    /// Writes a private temporary file, calls `fsync()`, and atomically renames it over `target_path`.
     fn atomic_write_to_disk(target_path: &Path, config: &DitchConfig) -> Result<(), ConfigError> {
         if let Some(parent) = target_path.parent()
             && !parent.exists()
@@ -268,46 +486,40 @@ impl ConfigEngine {
             })?;
         }
 
-        let tmp_path = Self::temp_path_for(target_path);
         let serialized = serde_json::to_vec_pretty(config)?;
-
-        {
-            let mut tmp_file = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&tmp_path)
-                .map_err(|source| ConfigError::WriteTempFile {
-                    tmp_path: tmp_path.clone(),
-                    source,
-                })?;
-
-            tmp_file
-                .write_all(&serialized)
-                .map_err(|source| ConfigError::WriteTempFile {
-                    tmp_path: tmp_path.clone(),
-                    source,
-                })?;
-
-            tmp_file
-                .flush()
-                .map_err(|source| ConfigError::WriteTempFile {
-                    tmp_path: tmp_path.clone(),
-                    source,
-                })?;
-
-            tmp_file
-                .sync_all()
-                .map_err(|source| ConfigError::FsyncTempFile {
-                    tmp_path: tmp_path.clone(),
-                    source,
-                })?;
+        // It holds password hashes, API keys and webhook URLs.
+        let (tmp_path, mut tmp_file) =
+            create_temp_beside(target_path, true).map_err(|source| ConfigError::WriteTempFile {
+                tmp_path: target_path.to_path_buf(),
+                source,
+            })?;
+        let written = tmp_file
+            .write_all(&serialized)
+            .map_err(|source| ConfigError::WriteTempFile {
+                tmp_path: tmp_path.clone(),
+                source,
+            })
+            .and_then(|()| {
+                tmp_file
+                    .sync_all()
+                    .map_err(|source| ConfigError::FsyncTempFile {
+                        tmp_path: tmp_path.clone(),
+                        source,
+                    })
+            });
+        drop(tmp_file);
+        if let Err(err) = written {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
         }
 
-        fs::rename(&tmp_path, target_path).map_err(|source| ConfigError::AtomicRename {
-            tmp_path: tmp_path.clone(),
-            target_path: target_path.to_path_buf(),
-            source,
+        fs::rename(&tmp_path, target_path).map_err(|source| {
+            let _ = fs::remove_file(&tmp_path);
+            ConfigError::AtomicRename {
+                tmp_path: tmp_path.clone(),
+                target_path: target_path.to_path_buf(),
+                source,
+            }
         })?;
 
         if let Some(parent) = target_path.parent()
@@ -322,13 +534,6 @@ impl ConfigEngine {
         );
 
         Ok(())
-    }
-
-    #[must_use]
-    pub fn temp_path_for(target_path: &Path) -> PathBuf {
-        let mut os_str = target_path.as_os_str().to_os_string();
-        os_str.push(".tmp");
-        PathBuf::from(os_str)
     }
 }
 
@@ -347,7 +552,11 @@ mod tests {
             .expect("load_or_init succeeds");
 
         assert!(cfg_path.is_file());
-        assert!(!ConfigEngine::temp_path_for(&cfg_path).exists());
+        assert_eq!(
+            fs::read_dir(tmp.path()).expect("dir").count(),
+            1,
+            "only config.json is left"
+        );
 
         let initial = engine.load();
         assert_eq!(initial.node_id, "default");
@@ -357,17 +566,17 @@ mod tests {
         updated.node_id = "edge-eu-central-1".to_string();
         updated.domains.push(DomainConfig {
             domain: "example.com".to_string(),
-            mode: DomainMode::Proxy {
-                backend_url: "http://127.0.0.1:8000".to_string(),
-            },
+            mode: DomainMode::proxy("http://127.0.0.1:8000".to_string()),
             protocols: ProtocolConfig::default(),
-            tls: TlsCertConfig::Acme,
+            tls: TlsCertConfig::default(),
             limits: DomainLimits::default(),
             optimization: OptimizationConfig::default(),
             uptime_monitor: UptimeMonitorConfig::default(),
             waf: DomainWafConfig::default(),
             error_pages: ErrorPageConfig::default(),
             challenge: ChallengeConfig::default(),
+            cors: CorsConfig::default(),
+            headers: HeadersConfig::default(),
         });
 
         engine.save(updated).await.expect("atomic save succeeds");
@@ -466,8 +675,22 @@ mod tests {
         assert!(changes.has_changed().expect("sender alive"));
         changes.mark_unchanged();
 
-        engine.reload().await.expect("reload");
+        let held = engine.snapshot();
+        let reloaded = engine.reload(&|_| Ok(())).await.expect("reload");
+        assert!(Arc::ptr_eq(&held, &reloaded));
+        assert!(
+            !changes.has_changed().expect("sender alive"),
+            "an unchanged file publishes nothing"
+        );
+
+        let edited = DitchConfig {
+            node_id: "edited".to_string(),
+            ..DitchConfig::default()
+        };
+        ConfigEngine::write_file(&cfg_path, &edited).expect("edit");
+        engine.reload(&|_| Ok(())).await.expect("reload");
         assert!(changes.has_changed().expect("sender alive"));
+        assert_eq!(engine.load().node_id, "edited");
     }
 
     #[test]

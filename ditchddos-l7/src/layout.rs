@@ -14,6 +14,8 @@ pub const EXPECTED_BPF_MAPS: &[&str] = &[
     "xdp_cidr_v6",
     "xdp_presets_config",
     "xdp_stats",
+    "xdp_limits",
+    "xdp_amp_ports",
 ];
 
 #[derive(Debug, Error)]
@@ -41,9 +43,127 @@ pub enum LayoutError {
         "active XDP is required (pass `--no-xdp` to run L7-only), but pinned eBPF map `{map_path}` was not found"
     )]
     MissingBpfMap { map_path: PathBuf },
+
+    #[error(
+        "active XDP is required, but this account may not open `{path}`; `ditchddos-xdp attach` grants access to the `ditchddos` group, so attach again once that group exists, or pass `--no-xdp` to run L7-only"
+    )]
+    BpfPinDenied { path: PathBuf },
 }
 
-/// Manages the `/etc/ditchddos` disk directory hierarchy for config, ipsets, certs, templates, and XDP objects.
+pub const BANS_FILE: &str = "bans.json";
+pub const THREATS_FILE: &str = "threats.json";
+pub const UNDER_ATTACK_FILE: &str = "under_attack.json";
+pub const UNDER_ATTACK_LOCAL_FILE: &str = "under_attack-local.json";
+
+#[cfg(unix)]
+static BASE_OWNER: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+
+/// Switches a root-run command to the account that owns the base directory, so that what it
+/// writes stays readable by the service running as that account. Returns the name of that account.
+/// Changing ownership afterwards instead would follow symlinks that account can plant. Only the
+/// effective ids change, so that [`read_as_invoker`] can still read files only root may read.
+#[cfg(unix)]
+pub fn act_as_base_owner(base_dir: &Path) -> std::io::Result<Option<String>> {
+    use std::os::unix::fs::MetadataExt;
+
+    // SAFETY: `geteuid` has no preconditions.
+    if unsafe { libc::geteuid() } != 0 {
+        return Ok(None);
+    }
+    let Ok(meta) = fs::metadata(base_dir) else {
+        return Ok(None);
+    };
+    if meta.uid() == 0 {
+        return Ok(None);
+    }
+    // SAFETY: the process is still single-threaded, so the static entry is not overwritten while
+    // the name is copied out of it.
+    let name = unsafe {
+        let entry = libc::getpwuid(meta.uid());
+        (!entry.is_null()).then(|| {
+            std::ffi::CStr::from_ptr((*entry).pw_name)
+                .to_string_lossy()
+                .into_owned()
+        })
+    }
+    .unwrap_or_else(|| format!("uid {}", meta.uid()));
+    // SAFETY: plain system calls on integers; groups go first, while still root.
+    let switched = unsafe {
+        libc::setgroups(0, std::ptr::null()) == 0
+            && libc::setegid(meta.gid()) == 0
+            && libc::seteuid(meta.uid()) == 0
+    };
+    if !switched {
+        return Err(std::io::Error::last_os_error());
+    }
+    let _ = BASE_OWNER.set(meta.uid());
+    Ok(Some(name))
+}
+
+#[cfg(not(unix))]
+pub fn act_as_base_owner(_base_dir: &Path) -> std::io::Result<Option<String>> {
+    Ok(None)
+}
+
+/// Reads a file named on the command line with the rights of whoever ran the command, such as a
+/// password file only root may read, even after [`act_as_base_owner`].
+pub fn read_as_invoker(path: &Path) -> std::io::Result<String> {
+    #[cfg(unix)]
+    if let Some(&owner) = BASE_OWNER.get() {
+        // SAFETY: the saved set-user-ID is still root, so both calls only move the effective ID.
+        if unsafe { libc::seteuid(0) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let read = fs::read_to_string(path);
+        // SAFETY: as above.
+        if unsafe { libc::seteuid(owner) } != 0 {
+            // Carrying on as root would write files the service cannot read.
+            std::process::abort();
+        }
+        return read;
+    }
+    fs::read_to_string(path)
+}
+
+/// A new hidden file beside `path` that no other writer shares, so that concurrent atomic saves of
+/// one path never write into one inode. Hidden, so that a reload never mistakes it for a list.
+pub(crate) fn create_temp_beside(
+    path: &Path,
+    private: bool,
+) -> std::io::Result<(PathBuf, fs::File)> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    let parent = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    let name = path.file_name().ok_or(std::io::ErrorKind::InvalidInput)?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+    loop {
+        let mut tmp_name = std::ffi::OsString::from(".");
+        tmp_name.push(name);
+        tmp_name.push(format!(
+            ".{}.{}.tmp",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let tmp_path = parent.join(tmp_name);
+        match options.open(&tmp_path) {
+            Ok(file) => return Ok((tmp_path, file)),
+            // Left behind by an earlier process that had the same PID.
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Manages the `/etc/ditchddos` disk directory hierarchy for config, ipsets, certs, and templates.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirectoryLayout {
     base_dir: PathBuf,
@@ -52,13 +172,16 @@ pub struct DirectoryLayout {
     ipsets_geoip_dir: PathBuf,
     ipsets_malicious_dir: PathBuf,
     ipsets_uptime_dir: PathBuf,
+    ipsets_proxies_dir: PathBuf,
+    ipsets_asn_dir: PathBuf,
+    ipsets_bots_dir: PathBuf,
+    agents_dir: PathBuf,
     certs_dir: PathBuf,
     certs_acme_dir: PathBuf,
     certs_custom_dir: PathBuf,
     templates_dir: PathBuf,
     templates_errors_dir: PathBuf,
-    xdp_dir: PathBuf,
-    xdp_kern_obj: PathBuf,
+    state_dir: PathBuf,
 }
 
 impl DirectoryLayout {
@@ -78,6 +201,10 @@ impl DirectoryLayout {
         let ipsets_geoip_dir = ipsets_dir.join("geoip");
         let ipsets_malicious_dir = ipsets_dir.join("malicious");
         let ipsets_uptime_dir = ipsets_dir.join("uptime");
+        let ipsets_proxies_dir = ipsets_dir.join("proxies");
+        let ipsets_asn_dir = ipsets_dir.join("asn");
+        let ipsets_bots_dir = ipsets_dir.join("bots");
+        let agents_dir = base_dir.join("agents");
 
         let certs_dir = base_dir.join("certs");
         let certs_acme_dir = certs_dir.join("acme");
@@ -86,8 +213,7 @@ impl DirectoryLayout {
         let templates_dir = base_dir.join("templates");
         let templates_errors_dir = templates_dir.join("errors");
 
-        let xdp_dir = base_dir.join("xdp");
-        let xdp_kern_obj = xdp_dir.join("ditchddos_kern.o");
+        let state_dir = base_dir.join("state");
 
         Self {
             base_dir,
@@ -96,13 +222,16 @@ impl DirectoryLayout {
             ipsets_geoip_dir,
             ipsets_malicious_dir,
             ipsets_uptime_dir,
+            ipsets_proxies_dir,
+            ipsets_asn_dir,
+            ipsets_bots_dir,
+            agents_dir,
             certs_dir,
             certs_acme_dir,
             certs_custom_dir,
             templates_dir,
             templates_errors_dir,
-            xdp_dir,
-            xdp_kern_obj,
+            state_dir,
         }
     }
 
@@ -114,12 +243,16 @@ impl DirectoryLayout {
             &self.ipsets_geoip_dir,
             &self.ipsets_malicious_dir,
             &self.ipsets_uptime_dir,
+            &self.ipsets_proxies_dir,
+            &self.ipsets_asn_dir,
+            &self.ipsets_bots_dir,
+            &self.agents_dir,
             &self.certs_dir,
             &self.certs_acme_dir,
             &self.certs_custom_dir,
             &self.templates_dir,
             &self.templates_errors_dir,
-            &self.xdp_dir,
+            &self.state_dir,
         ];
 
         for dir in dirs {
@@ -130,6 +263,18 @@ impl DirectoryLayout {
                     source,
                 })?;
             }
+        }
+
+        // Ban notes and snapshots name addresses and say why, which is nobody else's business.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&self.state_dir, fs::Permissions::from_mode(0o700)).map_err(
+                |source| LayoutError::CreateDir {
+                    path: self.state_dir.clone(),
+                    source,
+                },
+            )?;
         }
 
         if let Some(parent) = self.config_file.parent()
@@ -167,16 +312,27 @@ impl DirectoryLayout {
 
     /// Verifies that all expected eBPF maps are pinned under `pin_dir`.
     pub fn verify_xdp_environment(&self, pin_dir: &Path) -> Result<(), LayoutError> {
-        if !pin_dir.is_dir() {
-            return Err(LayoutError::MissingBpfPinDir {
-                pin_dir: pin_dir.to_path_buf(),
-            });
+        let denied = |path: &Path| LayoutError::BpfPinDenied {
+            path: path.to_path_buf(),
+        };
+        match fs::metadata(pin_dir) {
+            Ok(meta) if meta.is_dir() => {}
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                return Err(denied(pin_dir));
+            }
+            _ => {
+                return Err(LayoutError::MissingBpfPinDir {
+                    pin_dir: pin_dir.to_path_buf(),
+                });
+            }
         }
 
         for map_name in EXPECTED_BPF_MAPS {
             let map_path = pin_dir.join(map_name);
-            if !map_path.exists() {
-                return Err(LayoutError::MissingBpfMap { map_path });
+            match map_path.try_exists() {
+                Ok(true) => {}
+                Ok(false) => return Err(LayoutError::MissingBpfMap { map_path }),
+                Err(_) => return Err(denied(&map_path)),
             }
         }
 
@@ -191,6 +347,104 @@ impl DirectoryLayout {
     #[must_use]
     pub fn config_file(&self) -> &Path {
         &self.config_file
+    }
+
+    #[must_use]
+    pub fn state_dir(&self) -> &Path {
+        &self.state_dir
+    }
+
+    /// Written by `ditchddos-emergency off` as root; see [`crate::emergency`].
+    #[must_use]
+    pub fn emergency_marker(&self) -> PathBuf {
+        self.base_dir.join(crate::emergency::MARKER)
+    }
+
+    /// Present while L7 runs without the XDP maps it expects. The XDP unit restarts L7 after it
+    /// attaches only while this exists, as a running L7 that holds the maps needs no restart.
+    #[must_use]
+    pub fn xdp_unavailable_file(&self) -> PathBuf {
+        self.state_dir.join("xdp-unavailable")
+    }
+
+    #[must_use]
+    pub fn bans_file(&self) -> PathBuf {
+        self.state_dir.join(BANS_FILE)
+    }
+
+    /// The peers that last passed this worker's cluster key check, kept across a restart.
+    #[must_use]
+    pub fn cluster_peers_file(&self) -> PathBuf {
+        self.state_dir.join("cluster-peers.json")
+    }
+
+    #[must_use]
+    pub fn threats_file(&self) -> PathBuf {
+        self.state_dir.join(THREATS_FILE)
+    }
+
+    pub fn reports_dir(&self) -> PathBuf {
+        self.state_dir.join("reports")
+    }
+
+    /// Packet captures as pcapng, kept as long as the reports.
+    #[must_use]
+    pub fn captures_dir(&self) -> PathBuf {
+        self.state_dir.join("captures")
+    }
+
+    pub fn ipinfo_cache_file(&self) -> PathBuf {
+        self.state_dir.join("ipinfo-cache.json")
+    }
+
+    #[must_use]
+    pub fn under_attack_file(&self) -> PathBuf {
+        self.state_dir.join(UNDER_ATTACK_FILE)
+    }
+
+    #[must_use]
+    pub fn under_attack_local_file(&self) -> PathBuf {
+        self.state_dir.join(UNDER_ATTACK_LOCAL_FILE)
+    }
+
+    /// The attack detector's learnt normal rates, node-local and never synced.
+    #[must_use]
+    pub fn detector_baselines_file(&self) -> PathBuf {
+        self.state_dir.join("detector-baselines.json")
+    }
+
+    /// What this edge took from another edge's pushes, and a push that waits for its operator.
+    #[must_use]
+    pub fn cluster_sync_file(&self) -> PathBuf {
+        self.state_dir.join("cluster-sync.json")
+    }
+
+    /// The Under Attack switches the notifier has announced, so a restart does not repeat them.
+    #[must_use]
+    pub fn under_attack_announced_file(&self) -> PathBuf {
+        self.state_dir.join("under-attack-announced.json")
+    }
+
+    /// The `0700` state directory is what keeps it to the account running DitchDDoS.
+    #[must_use]
+    pub fn control_socket(&self) -> PathBuf {
+        self.state_dir.join("control.sock")
+    }
+
+    #[must_use]
+    pub fn feeds_state_file(&self) -> PathBuf {
+        self.state_dir.join("feeds.json")
+    }
+
+    /// Results the shrink guard held back, one `<name>.held.cidr` each.
+    #[must_use]
+    pub fn feeds_held_dir(&self) -> PathBuf {
+        self.state_dir.join("feeds")
+    }
+
+    #[must_use]
+    pub fn ban_snapshot_file(&self) -> PathBuf {
+        self.state_dir.join("ban-snapshot.json")
     }
 
     #[must_use]
@@ -211,6 +465,28 @@ impl DirectoryLayout {
     #[must_use]
     pub fn ipsets_uptime_dir(&self) -> &Path {
         &self.ipsets_uptime_dir
+    }
+
+    #[must_use]
+    pub fn ipsets_bots_dir(&self) -> &Path {
+        &self.ipsets_bots_dir
+    }
+
+    /// User-Agent sets, `<category>/<name>.txt`.
+    #[must_use]
+    pub fn agents_dir(&self) -> &Path {
+        &self.agents_dir
+    }
+
+    /// Ranges of the proxies and load balancers `listeners.trusted_proxies` may name.
+    #[must_use]
+    pub fn ipsets_proxies_dir(&self) -> &Path {
+        &self.ipsets_proxies_dir
+    }
+
+    #[must_use]
+    pub fn ipsets_asn_dir(&self) -> &Path {
+        &self.ipsets_asn_dir
     }
 
     #[must_use]
@@ -237,16 +513,6 @@ impl DirectoryLayout {
     pub fn templates_errors_dir(&self) -> &Path {
         &self.templates_errors_dir
     }
-
-    #[must_use]
-    pub fn xdp_dir(&self) -> &Path {
-        &self.xdp_dir
-    }
-
-    #[must_use]
-    pub fn xdp_kern_obj(&self) -> &Path {
-        &self.xdp_kern_obj
-    }
 }
 
 #[cfg(test)]
@@ -268,11 +534,6 @@ mod tests {
         assert!(layout.certs_acme_dir().is_dir());
         assert!(layout.certs_custom_dir().is_dir());
         assert!(layout.templates_errors_dir().is_dir());
-        assert!(layout.xdp_dir().is_dir());
-        assert_eq!(
-            layout.xdp_kern_obj(),
-            tmp.path().join("xdp").join("ditchddos_kern.o")
-        );
 
         assert!(layout.templates_errors_dir().join("403.html").is_file());
         assert!(layout.templates_errors_dir().join("429.html").is_file());

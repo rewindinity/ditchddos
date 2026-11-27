@@ -2,10 +2,14 @@ mod ray;
 mod template;
 
 use crate::config::{DitchConfig, ErrorPageConfig};
+use crate::metrics::DomainMetrics;
 use crate::server::handler::{ReqBody, RespBody, empty_response_body, full_response_body};
 use crate::server::metadata::RequestContext;
+use crate::server::runtime::ConfigRuntime;
 use arc_swap::ArcSwapOption;
-use http::header::{CACHE_CONTROL, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HeaderValue};
+use http::header::{
+    ACCEPT_LANGUAGE, CACHE_CONTROL, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HeaderValue,
+};
 use http::response::Parts;
 use http::{Method, Request, Response, Version};
 use std::collections::{HashMap, HashSet};
@@ -19,7 +23,7 @@ use tokio::sync::Mutex;
 use tracing::{error, info, warn};
 
 pub use ray::RayId;
-pub(crate) use template::seed_template;
+pub(crate) use template::{preview, seed_template};
 
 use template::{PageValues, Template, default_page};
 
@@ -40,24 +44,56 @@ pub(crate) fn is_rejection(resp: &Response<RespBody>) -> bool {
     resp.extensions().get::<Rejection>().is_some()
 }
 
+pub(crate) fn rejection_ray_id(resp: &Response<RespBody>) -> Option<RayId> {
+    resp.extensions()
+        .get::<Rejection>()
+        .map(|rejection| rejection.0)
+}
+
 /// What rendering needs after the proxy has consumed the request and its context.
 pub(crate) struct PageRequest {
-    config: Arc<DitchConfig>,
+    runtime: Arc<ConfigRuntime>,
     domain_index: usize,
     client_ip: IpAddr,
     version: Version,
     is_head: bool,
+    /// Kept raw: only a rejection needs the locale it names.
+    accept_language: Option<HeaderValue>,
 }
 
 impl PageRequest {
     pub(crate) fn capture(req: &Request<ReqBody>, ctx: &RequestContext) -> Option<Self> {
         Some(Self {
-            config: Arc::clone(ctx.config_arc()),
+            runtime: Arc::clone(ctx.runtime()),
             domain_index: ctx.domain_index()?,
-            client_ip: ctx.connection().peer_addr.ip().to_canonical(),
+            client_ip: ctx.client_ip(),
             version: req.version(),
             is_head: req.method() == Method::HEAD,
+            accept_language: req.headers().get(ACCEPT_LANGUAGE).cloned(),
         })
+    }
+
+    pub(crate) fn metrics(&self) -> Option<&DomainMetrics> {
+        let (domain, runtime) = self.runtime.domain(self.domain_index)?;
+        Some(runtime.metrics(domain))
+    }
+
+    fn config(&self) -> &Arc<DitchConfig> {
+        self.runtime.config()
+    }
+
+    fn locale(&self) -> &'static crate::i18n::Locale {
+        let config = self.config();
+        let chosen = config
+            .domains
+            .get(self.domain_index)
+            .and_then(|domain| domain.challenge.page_language.as_deref())
+            .unwrap_or(&config.page_language);
+        let accept = self
+            .accept_language
+            .as_ref()
+            .and_then(|value| value.to_str().ok());
+        crate::i18n::page_locale(chosen, accept)
     }
 
     const fn is_http1(&self) -> bool {
@@ -149,7 +185,7 @@ impl ErrorPages {
         let Some(&Rejection(ray_id)) = resp.extensions().get::<Rejection>() else {
             return resp;
         };
-        let Some(domain) = request.config.domains.get(request.domain_index) else {
+        let Some(domain) = request.config().domains.get(request.domain_index) else {
             return resp;
         };
 
@@ -163,12 +199,13 @@ impl ErrorPages {
             status: parts.status,
             ray_id,
             client_ip: request.client_ip,
+            locale: request.locale(),
         };
         let html = match &domain.error_pages {
             ErrorPageConfig::EmptyBody => return empty_rejection(parts, request),
             _ if request.is_head => None,
             ErrorPageConfig::DefaultTemplate { show_client_ip } => {
-                Some(default_page(*show_client_ip).render(&values))
+                Some(default_page(*show_client_ip, values.locale).render(&values))
             }
             ErrorPageConfig::CustomHtml { templates } => {
                 Some(self.render_custom(templates, request, &values))
@@ -207,16 +244,16 @@ impl ErrorPages {
         let loaded = self.inner.current.load();
         let is_current = loaded
             .as_ref()
-            .is_some_and(|loaded| Arc::ptr_eq(&loaded.config, &request.config));
+            .is_some_and(|loaded| Arc::ptr_eq(&loaded.config, request.config()));
         if !is_current {
-            self.refresh_in_background(&request.config);
+            self.refresh_in_background(request.config());
         }
 
         paths
             .get(&values.status.as_u16())
             .and_then(|path| loaded.as_ref()?.templates.get(path))
             .map_or_else(
-                || default_page(false).render(values),
+                || default_page(false, values.locale).render(values),
                 |template| template.render(values),
             )
     }
@@ -264,7 +301,12 @@ fn load_templates(
     let mut templates = HashMap::with_capacity(paths.len());
     let mut report = ErrorPagesReloadReport::default();
     for path in paths {
-        let resolved = templates_dir.join(path);
+        let Some(name) = path.to_str().filter(|name| template_name_is_safe(name)) else {
+            warn!(path = %path.display(), "Refusing a custom error page outside the templates directory");
+            report.failed += 1;
+            continue;
+        };
+        let resolved = templates_dir.join(name);
         match read_template(&resolved) {
             Ok(template) => {
                 templates.insert(path.clone(), template);
@@ -289,6 +331,10 @@ fn load_templates(
         );
     }
     (templates, report)
+}
+
+pub(crate) fn template_name_is_safe(name: &str) -> bool {
+    crate::cluster::FileKind::Template.accepts_name(name)
 }
 
 fn read_template(path: &Path) -> Result<Template, TemplateLoadError> {
@@ -371,6 +417,21 @@ mod tests {
     async fn body_text(resp: Response<RespBody>) -> String {
         let bytes = resp.into_body().collect().await.expect("body").to_bytes();
         String::from_utf8(bytes.to_vec()).expect("utf-8 body")
+    }
+
+    #[tokio::test]
+    async fn the_default_page_follows_the_page_language() {
+        let mut polish = (*config(ErrorPageConfig::default())).clone();
+        polish.page_language = "pl".to_string();
+        let polish = Arc::new(polish);
+        let request = page_request(&polish, Method::GET, Version::HTTP_11);
+
+        let html =
+            body_text(ErrorPages::default().apply(rejected(StatusCode::FORBIDDEN), &request)).await;
+
+        assert!(html.contains(r#"<html lang="pl">"#), "{html}");
+        assert!(html.contains("<h1>403 Dostęp zabroniony</h1>"));
+        assert!(html.contains("zablokowany przez WAF DitchDDoS"));
     }
 
     #[test]
@@ -523,17 +584,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn relative_paths_resolve_against_the_templates_dir_and_absolute_ones_are_kept() {
-        let templates = TempDir::new().expect("templates");
-        let elsewhere = TempDir::new().expect("elsewhere");
-        let absolute = elsewhere.path().join("page.html");
-        fs::write(templates.path().join("403.html"), "relative {{status}}").expect("write");
-        fs::write(&absolute, "absolute {{status}}").expect("write");
+    async fn only_names_under_the_templates_dir_are_loaded() {
+        let base = TempDir::new().expect("base");
+        let templates = base.path().join("templates/errors");
+        fs::create_dir_all(&templates).expect("templates");
+        let absolute = base.path().join("secret.html");
+        fs::write(templates.join("403.html"), "relative {{status}}").expect("write");
+        fs::write(&absolute, "secret {{status}}").expect("write");
         let config = config(custom(&[
             (403, "403.html"),
             (429, absolute.to_str().expect("utf-8 path")),
+            (502, "../../secret.html"),
         ]));
-        let pages = ErrorPages::new(templates.path());
+        let pages = ErrorPages::new(&templates);
 
         let report = pages.reload(Arc::clone(&config)).await;
         let request = page_request(&config, Method::GET, Version::HTTP_11);
@@ -541,18 +604,18 @@ mod tests {
         assert_eq!(
             report,
             ErrorPagesReloadReport {
-                loaded: 2,
-                failed: 0
+                loaded: 1,
+                failed: 2
             }
         );
         assert_eq!(
             body_text(pages.apply(rejected(StatusCode::FORBIDDEN), &request)).await,
             "relative 403"
         );
-        assert_eq!(
-            body_text(pages.apply(rejected(StatusCode::TOO_MANY_REQUESTS), &request)).await,
-            "absolute 429"
-        );
+        for status in [StatusCode::TOO_MANY_REQUESTS, StatusCode::BAD_GATEWAY] {
+            let body = body_text(pages.apply(rejected(status), &request)).await;
+            assert!(!body.contains("secret"), "{status}: {body}");
+        }
     }
 
     #[tokio::test]

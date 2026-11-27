@@ -1,6 +1,6 @@
 use criterion::{Criterion, criterion_group, criterion_main};
 use ditchddos_l7::challenge::{ClearanceKey, ClientBinding};
-use ditchddos_l7::config::DitchConfig;
+use ditchddos_l7::config::{ChallengeType, DitchConfig};
 use sha2::{Digest, Sha256};
 use std::hint::black_box;
 
@@ -36,12 +36,17 @@ fn pow(c: &mut Criterion) {
     };
 
     c.bench_function("pow_mint_salt", |b| {
-        b.iter(|| key.mint_salt(black_box(&binding), ZEROS, NOW));
+        b.iter(|| key.mint_salt(black_box(&binding), ZEROS, ChallengeType::JsPow, NOW));
     });
 
-    let salt = key.mint_salt(&binding, ZEROS, NOW).expect("salt");
+    let salt = key
+        .mint_salt(&binding, ZEROS, ChallengeType::JsPow, NOW)
+        .expect("salt");
     let nonce = solve(&salt);
-    assert!(key.verify_proof(&salt, &nonce, &binding, ZEROS, NOW));
+    assert!(
+        key.verify_proof(&salt, &nonce, &binding, ZEROS, NOW)
+            .is_some()
+    );
     c.bench_function("pow_verify_proof", |b| {
         b.iter(|| key.verify_proof(black_box(&salt), black_box(&nonce), &binding, ZEROS, NOW));
     });
