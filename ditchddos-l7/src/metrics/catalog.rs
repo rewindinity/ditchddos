@@ -270,6 +270,13 @@ pub const CATALOG: &[Family] = &[
         "Telemetry events dropped because the channel to the writer was full."
     ),
     family!(
+        "ditchddos_emergency_bypass",
+        "gauge",
+        [],
+        CLUSTER,
+        "1 while the emergency bypass is on and L7 filters nothing, 0 otherwise."
+    ),
+    family!(
         "ditchddos_panics_total",
         "counter",
         [],

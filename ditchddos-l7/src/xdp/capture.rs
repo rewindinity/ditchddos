@@ -401,6 +401,9 @@ struct Inner {
 
 /// Process-wide, as the ring has one reader whichever handle started it.
 static RUNNING: Mutex<Option<RunningCapture>> = Mutex::new(None);
+/// Set on shutdown: a running capture ends early and no new one starts, since the process cannot
+/// exit, and so no new node can bind the ports, while a capture's blocking loop runs.
+static STOPPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Starts, lists and removes captures. One runs at a time, since the ring has one reader.
 #[derive(Clone)]
@@ -525,11 +528,19 @@ impl Captures {
             .collect()
     }
 
+    /// Ends a running capture within one poll, keeping what it wrote, and refuses new ones.
+    pub fn stop_for_shutdown(&self) {
+        STOPPING.store(true, std::sync::atomic::Ordering::Release);
+    }
+
     /// Starts a capture of `request.seconds`.
     ///
     /// # Errors
     /// No capture maps, one running already, a bad filter, or the file or map refused.
     pub fn start(&self, request: CaptureRequest, reason: &str) -> Result<RunningCapture, String> {
+        if STOPPING.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("the node is shutting down".to_string());
+        }
         let maps = self
             .inner
             .maps
@@ -584,7 +595,10 @@ impl Captures {
         tokio::task::spawn_blocking(move || {
             let mut writer = writer;
             let mut failed = None;
-            while tokio::time::Instant::now() < deadline && writer.written() < MAX_CAPTURE_BYTES {
+            while tokio::time::Instant::now() < deadline
+                && writer.written() < MAX_CAPTURE_BYTES
+                && !STOPPING.load(std::sync::atomic::Ordering::Acquire)
+            {
                 reader.drain(|bytes| {
                     if failed.is_none()
                         && let Some(packet) = CapturedPacket::parse(bytes)

@@ -234,6 +234,7 @@ impl ConnectionLimiter {
     pub(crate) fn has_room(&self, ip: IpAddr, limits: &ListenerConfig) -> bool {
         let limit = limits.max_connections_per_ip;
         limit == 0
+            || crate::emergency::bypassed()
             || self
                 .per_ip
                 .get(&rate_bucket(ip.to_canonical()))
@@ -261,7 +262,7 @@ impl ConnectionLimiter {
 
     fn take_ip(&self, ip: IpAddr, limits: &ListenerConfig) -> Result<Option<IpAddr>, Refusal> {
         let limit = limits.max_connections_per_ip;
-        if limit == 0 {
+        if limit == 0 || crate::emergency::bypassed() {
             return Ok(None);
         }
 

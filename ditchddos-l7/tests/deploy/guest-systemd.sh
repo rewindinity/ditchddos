@@ -83,8 +83,11 @@ check "map pins open to the group" owned_by root:ditchddos:660 "$PINS/xdp_banlis
 link_pin_is_root_only() { [ "$(stat -c '%U:%a' "$1")" = "root:600" ]; }
 check "link pins stay root's alone" link_pin_is_root_only "$PINS/link_v0"
 check "the bpffs root becomes searchable" output_has '^1701$' stat -c '%a' /sys/fs/bpf
-check "enabling makes L7 require each instance" \
-	output_has "ditchddos-xdp@v0.service" systemctl show -p Requires --value ditchddos
+# Wanted, not required: L7 also starts, and serves, when a filter cannot attach.
+check "enabling makes L7 want each instance" \
+	output_has "ditchddos-xdp@v0.service" systemctl show -p Wants --value ditchddos
+check "and no longer require it" \
+	bash -c "! systemctl show -p Requires --value ditchddos | grep -q ditchddos-xdp"
 check "and start after it" output_has "ditchddos-xdp@$uplink.service" \
 	systemctl show -p After --value ditchddos
 
@@ -164,14 +167,15 @@ check "the service reloads the reset configuration" eventually test \
 check "no reload failed" bash -c "! journalctl -b -u ditchddos --no-pager -o cat | grep -q 'reload failed'"
 
 systemctl stop ditchddos-xdp@v0
-check "stopping a required XDP instance stops L7 with it" inactive ditchddos
-systemctl start ditchddos
-check "starting L7 brings the instance back" active ditchddos-xdp@v0
-check "and L7 with it" eventually status_is 200 /
+check "stopping an XDP instance leaves L7 running" active ditchddos
+check "and serving" eventually status_is 200 /
+systemctl start ditchddos-xdp@v0
+check "the instance starts again on its own" active ditchddos-xdp@v0
+check "with L7 still serving" eventually status_is 200 /
 
 systemctl disable --now ditchddos-xdp@v0 "ditchddos-xdp@$uplink" 2>/dev/null
-check "disabling the instances drops the requirement" \
-	bash -c "! systemctl show -p Requires --value ditchddos | grep -q ditchddos-xdp"
+check "disabling the instances drops the dependency" \
+	bash -c "! systemctl show -p Wants --value ditchddos | grep -q ditchddos-xdp"
 python3 - <<'PY'
 import json
 path = "/etc/ditchddos/config.json"

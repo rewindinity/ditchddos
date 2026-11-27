@@ -1,7 +1,9 @@
 [package]
 name = "ditchddos-l7"
-version = "0.1.0"
+version = "0.9.0-beta.1"
 edition = "2024"
+# AtomicU64::try_update is stable since 1.95; checked by building in rust:1.95 (1.94 fails).
+rust-version = "1.95"
 license = "MIT"
 authors = ["DitchDDoS Contributors"]
 description = "DitchDDoS L7 WAF, Reverse Proxy, and Control Plane"
@@ -62,7 +64,6 @@ instant-acme = { version = "0.8", default-features = false, features = ["ring", 
 ip_network = "0.4"
 ip_network_table = "0.2"
 libc = "0.2"
-mimalloc = { version = "0.1", default-features = false }
 moka = { version = "0.12", features = ["sync"] }
 percent-encoding = "2"
 qrcodegen = "1.8"

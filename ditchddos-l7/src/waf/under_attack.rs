@@ -266,37 +266,75 @@ impl UnderAttackGate {
 
 const BAN_LINES_PER_MIN: u32 = 20;
 const BAN_SUMMARY_PREFIXES: usize = 5;
+/// Bans from more networks than this in one minute are counted without their network, so a botnet
+/// spread wide cannot make the table, or the work under its lock, grow without end.
+const BAN_HELD_PREFIXES: usize = 4096;
+/// How soon after its minute ends a summary is written, when no later ban writes it first.
+const BAN_FLUSH_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// A botnet of 32k addresses would otherwise write 32k lines: one line a client up to
-/// [`BAN_LINES_PER_MIN`] a minute, then one line a minute with the count and the busiest prefixes.
-static BAN_LOG: BanLog = BanLog {
-    state: std::sync::Mutex::new(BanLogState {
-        minute: 0,
-        logged: 0,
-        held: Vec::new(),
-    }),
-};
+/// [`BAN_LINES_PER_MIN`] a minute, then one line a minute with the count and the busiest networks.
+static BAN_LOG: std::sync::LazyLock<BanLog> = std::sync::LazyLock::new(BanLog::default);
 
+/// Writes the summary of a minute once it has ended, also when the attack has stopped and no later
+/// ban would write it.
+pub fn spawn_ban_log_flush() -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async {
+        let mut every = tokio::time::interval(BAN_FLUSH_EVERY);
+        loop {
+            every.tick().await;
+            BAN_LOG.flush(unix_now());
+        }
+    })
+}
+
+/// Writes what is held now, for a node that is stopping.
+pub fn flush_ban_log() {
+    BAN_LOG.flush(u64::MAX);
+}
+
+#[derive(Default)]
 struct BanLog {
     state: std::sync::Mutex<BanLogState>,
 }
 
+#[derive(Default)]
 struct BanLogState {
     minute: u64,
     logged: u32,
-    /// Prefix and count of the bans left out this minute.
-    held: Vec<(String, u64)>,
+    /// Bans left out this minute, by network.
+    held: std::collections::HashMap<BanPrefix, u64>,
+    /// Bans left out past [`BAN_HELD_PREFIXES`] networks.
+    other: u64,
 }
 
-fn ban_prefix(ip: std::net::IpAddr) -> String {
-    match ip.to_canonical() {
-        std::net::IpAddr::V4(v4) => {
-            let [a, b, c, _] = v4.octets();
-            format!("{a}.{b}.{c}.0/24")
+/// The /24 or /48 a banned address belongs to, kept as bytes so that a ban allocates nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum BanPrefix {
+    V4([u8; 3]),
+    V6([u16; 3]),
+}
+
+impl BanPrefix {
+    fn of(ip: std::net::IpAddr) -> Self {
+        match ip.to_canonical() {
+            std::net::IpAddr::V4(v4) => {
+                let [a, b, c, _] = v4.octets();
+                Self::V4([a, b, c])
+            }
+            std::net::IpAddr::V6(v6) => {
+                let s = v6.segments();
+                Self::V6([s[0], s[1], s[2]])
+            }
         }
-        std::net::IpAddr::V6(v6) => {
-            let s = v6.segments();
-            format!("{:x}:{:x}:{:x}::/48", s[0], s[1], s[2])
+    }
+}
+
+impl std::fmt::Display for BanPrefix {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::V4([a, b, c]) => write!(f, "{a}.{b}.{c}.0/24"),
+            Self::V6([a, b, c]) => write!(f, "{a:x}:{b:x}:{c:x}::/48"),
         }
     }
 }
@@ -322,21 +360,40 @@ impl BanLog {
             );
             return;
         }
-        let prefix = ban_prefix(client);
-        match state.held.iter_mut().find(|(held, _)| *held == prefix) {
-            Some((_, count)) => *count += 1,
-            None => state.held.push((prefix, 1)),
+        let prefix = BanPrefix::of(client);
+        let room = state.held.len() < BAN_HELD_PREFIXES;
+        match state.held.get_mut(&prefix) {
+            Some(count) => *count += 1,
+            None if room => {
+                state.held.insert(prefix, 1);
+            }
+            None => state.other += 1,
+        }
+    }
+
+    /// Summarizes a minute that has ended; `u64::MAX` summarizes the current one too.
+    fn flush(&self, now: u64) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        let minute = now / 60;
+        if minute != state.minute {
+            Self::summarize(&mut state);
+            state.minute = minute;
+            state.logged = 0;
         }
     }
 
     fn summarize(state: &mut BanLogState) {
-        if state.held.is_empty() {
+        if state.held.is_empty() && state.other == 0 {
             return;
         }
-        let mut held = std::mem::take(&mut state.held);
-        let banned: u64 = held.iter().map(|(_, count)| count).sum();
-        held.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        let top: Vec<String> = held
+        let held = std::mem::take(&mut state.held);
+        let other = std::mem::take(&mut state.other);
+        let banned: u64 = held.values().sum::<u64>() + other;
+        let mut busiest: Vec<(BanPrefix, u64)> = held.iter().map(|(p, c)| (*p, *c)).collect();
+        busiest.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let top: Vec<String> = busiest
             .iter()
             .take(BAN_SUMMARY_PREFIXES)
             .map(|(prefix, count)| format!("{prefix} ({count})"))
@@ -344,6 +401,7 @@ impl BanLog {
         tracing::warn!(
             banned,
             prefixes = held.len(),
+            in_more_prefixes = other,
             top = %top.join(", "),
             "Banned more clients that kept ignoring challenges under attack than were logged one by one"
         );
@@ -384,13 +442,7 @@ mod tests {
 
     #[test]
     fn bans_past_the_first_twenty_a_minute_are_counted_by_prefix() {
-        let log = BanLog {
-            state: std::sync::Mutex::new(BanLogState {
-                minute: 0,
-                logged: 0,
-                held: Vec::new(),
-            }),
-        };
+        let log = BanLog::default();
         for host in 0..25u8 {
             log.note(
                 std::net::IpAddr::from([198, 18, host / 10, host]),
@@ -401,11 +453,52 @@ mod tests {
         {
             let state = log.state.lock().expect("lock");
             assert_eq!(state.logged, BAN_LINES_PER_MIN);
-            assert_eq!(state.held, [("198.18.2.0/24".to_owned(), 5)]);
+            assert_eq!(state.held.len(), 1);
+            assert_eq!(state.held[&BanPrefix::V4([198, 18, 2])], 5);
         }
         log.note("2001:db8:1:2::9".parse().expect("ip"), "a.example", 661);
         let state = log.state.lock().expect("lock");
         assert_eq!((state.minute, state.logged), (11, 1));
         assert!(state.held.is_empty());
+    }
+
+    #[test]
+    fn a_minute_is_summarized_without_a_later_ban() {
+        let log = BanLog::default();
+        for host in 0..30u8 {
+            log.note(
+                std::net::IpAddr::from([203, 0, 113, host]),
+                "a.example",
+                600,
+            );
+        }
+        log.flush(659);
+        assert_eq!(log.state.lock().expect("lock").held.len(), 1);
+        log.flush(660);
+        let state = log.state.lock().expect("lock");
+        assert!(state.held.is_empty());
+        assert_eq!((state.minute, state.logged), (11, 0));
+    }
+
+    #[test]
+    fn networks_past_the_cap_are_only_counted() {
+        let log = BanLog::default();
+        let mut sent = 0u64;
+        for network in 0..(BAN_HELD_PREFIXES as u32 + BAN_LINES_PER_MIN + 100) {
+            let [_, a, b, c] = network.to_be_bytes();
+            log.note(std::net::IpAddr::from([10 + a, b, c, 1]), "a.example", 600);
+            sent += 1;
+        }
+        let state = log.state.lock().expect("lock");
+        assert_eq!(state.held.len(), BAN_HELD_PREFIXES);
+        assert_eq!(state.other, 100);
+        assert_eq!(
+            state.held.values().sum::<u64>() + state.other + u64::from(state.logged),
+            sent
+        );
+        assert_eq!(
+            BanPrefix::V6([0x2001, 0xdb8, 1]).to_string(),
+            "2001:db8:1::/48"
+        );
     }
 }

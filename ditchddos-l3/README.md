@@ -31,8 +31,14 @@ uplink, and its packet rate depends on the CPU, the NIC and whether the driver r
 
 ## Build
 
-Needs clang, make, the libelf and zlib headers (`libelf-dev zlib1g-dev` on Debian and Ubuntu) and
-Linux 6.1 or newer. `make` links the system libbpf when it is 1.3 or newer, and otherwise downloads
+Needs clang 18 or newer, make, the libelf and zlib headers (`libelf-dev zlib1g-dev` on Debian and
+Ubuntu) and Linux 6.1 or newer. clang 14 to 17, the default on Debian 12 and Ubuntu 22.04, make an
+object whose call chain needs 544 bytes of stack, which the 6.1 verifier refuses, so `make` picks
+the newest `clang-NN` it finds and stops with a message when it is older than 18
+(`ALLOW_OLD_CLANG=1` overrides that). `sudo scripts/install-clang.sh` installs clang 18 from the
+distribution where it has one (Ubuntu 24.04, Debian 13) and from apt.llvm.org otherwise, after
+checking the key's fingerprint. The object is reproducible: the same source and clang give the same
+bytes in any directory, which the release uses to ship the object CI loaded on 6.1 and 6.8. `make` links the system libbpf when it is 1.3 or newer, and otherwise downloads
 libbpf 1.5.0 once, checks its SHA-256 and links it statically; `LIBBPF=system` or `LIBBPF=bundled`
 overrides the choice.
 
@@ -90,6 +96,10 @@ ditchddos-xdp cidr del 203.0.113.0/24
 
 ditchddos-xdp detach                       # stops filtering, keeps the maps and their contents
 ```
+
+In an emergency, `ditchddos-off` (installed with either layer) detaches every interface even when
+the loader cannot run, by removing the link pins, and keeps the filter off across reboots until
+`ditchddos-on`; see the [emergency switch](../README.md#emergency-switch).
 
 A CIDR entry decides by its longest prefix. `pass` skips every check, including the SYN proxy and
 the per-source buckets, so keep it for sources that cannot be spoofed and need no limit, such as a
@@ -158,9 +168,15 @@ While L7 runs with an `xdp.limits` or `xdp.node_limits` section, it puts its own
 
 `attach` and `status` name the mode the kernel chose for each interface. `native` runs in the driver,
 before a packet buffer exists, and is what the filter is built for. `generic` means the driver has no
-XDP support: the kernel runs the program after it has allocated the buffer, each packet costs several
-times more, and a flood is dropped too late to save the host. Both commands then print a warning,
-and the L7 log and the panel repeat it. `offload` runs on the NIC itself.
+XDP support, or refused it: the kernel runs the program after it has allocated the buffer, each packet
+costs several times more, and a flood is dropped too late to save the host. Both commands then print a
+warning, and the L7 log and the panel repeat it. `offload` runs on the NIC itself.
+
+A driver with native XDP can still refuse it, and `attach` then falls back to generic mode and says
+why. `virtio_net`, the NIC of most KVM servers, refuses native XDP above the MTU it can run it at, and
+while the host keeps GRO or checksum offload on without letting the guest turn it off; `ethtool -K
+<iface> gro off` or a smaller MTU may let it run natively. `tests/vm-test.sh` attaches to two
+`virtio_net` devices on an isolated QEMU network, natively and through the MTU fallback.
 
 ## Access for the L7 service
 
@@ -498,7 +514,8 @@ start when the maps are created, so they survive a re-attach and an L7 restart, 
 
 `sudo make test` runs packet checks through `BPF_PROG_TEST_RUN`. `tests/vm-test.sh` needs no root: it
 boots the host kernel under KVM with its own throwaway network and runs those checks, the CLI, the
-Rust map tests and the real L7 binary against live traffic.
+Rust map tests, the real L7 binary against live traffic, the emergency switch, and attaches to two
+`virtio_net` devices on QEMU user networks isolated with `restrict=on`.
 
 To test a distribution kernel, unpack its packages and point the harness at them. Ubuntu needs
 `linux-image-unsigned-*` and `linux-modules-*`, Debian `linux-image-*-amd64`. Checks a kernel cannot

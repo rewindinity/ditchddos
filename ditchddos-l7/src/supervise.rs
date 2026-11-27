@@ -135,6 +135,33 @@ pub fn spawn_watchdog() -> Option<JoinHandle<()>> {
     }))
 }
 
+/// Hands memory freed after a flood back to the system. glibc keeps it in its arenas, so without
+/// this a node would hold its peak until it restarts. Trimming walks every arena under its lock,
+/// so it runs only when a good amount is free, which steady traffic does not leave behind.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub fn spawn_memory_trim() {
+    const EVERY: Duration = Duration::from_secs(30);
+    const FREE_ABOVE: usize = 16 << 20;
+    let spawned = std::thread::Builder::new()
+        .name("memory-trim".to_owned())
+        .spawn(|| {
+            loop {
+                std::thread::sleep(EVERY);
+                // SAFETY: both only read the allocator's statistics or release its free pages.
+                let free = unsafe { libc::mallinfo2() }.fordblks;
+                if free > FREE_ABOVE {
+                    unsafe { libc::malloc_trim(0) };
+                }
+            }
+        });
+    if let Err(err) = spawned {
+        warn!(%err, "Could not start the memory trim thread");
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+pub fn spawn_memory_trim() {}
+
 #[cfg(unix)]
 fn notify(state: &str) {
     if let Some(path) = std::env::var_os("NOTIFY_SOCKET") {

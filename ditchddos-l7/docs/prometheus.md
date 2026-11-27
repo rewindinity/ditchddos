@@ -111,6 +111,11 @@ groups:
         for: 2m
         annotations:
           summary: "XDP is not dropping banned addresses on {{ $labels.instance }}"
+      - alert: DitchDDoSEmergencyBypass
+        expr: ditchddos_emergency_bypass == 1
+        for: 30m
+        annotations:
+          summary: "{{ $labels.instance }} has filtered nothing for 30 minutes (ditchddos-emergency off)"
       - alert: DitchDDoSCertificateExpiring
         expr: (ditchddos_certificate_expiry_timestamp_seconds - time()) < 7 * 86400
         annotations:
@@ -199,4 +204,5 @@ with XDP, the ACME ones only for ACME domains.
 | `ditchddos_cluster_node_last_success_timestamp_seconds` | gauge | `node` | When the worker last ended a sync round fully in sync. |
 | `ditchddos_telemetry_events_dropped_total` | counter | — | Telemetry events dropped because the channel to the writer was full. |
 | `ditchddos_panics_total` | counter | — | Panics since the process started; one in a critical task also restarts the node. |
+| `ditchddos_emergency_bypass` | gauge | — | 1 while the emergency bypass is on and L7 filters nothing, 0 otherwise. |
 | `ditchddos_export_events_total` | counter | `sink`, `outcome` | Events per export sink, sent or dropped because its queue was full or it failed. |

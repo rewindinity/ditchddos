@@ -3,8 +3,8 @@ pub mod snapshot;
 
 pub(crate) use protect::url_host_ip;
 pub use protect::{
-    ProtectedNetworks, admin_networks, guard_exempt_networks, known_resolvers, local_addresses,
-    system_resolvers,
+    ProtectedNetworks, admin_networks, guard_exempt_networks, is_admin_address, known_resolvers,
+    local_addresses, system_resolvers,
 };
 
 use crate::cluster::files::atomic_write_private;

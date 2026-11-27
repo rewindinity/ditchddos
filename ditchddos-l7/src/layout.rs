@@ -354,6 +354,19 @@ impl DirectoryLayout {
         &self.state_dir
     }
 
+    /// Written by `ditchddos-emergency off` as root; see [`crate::emergency`].
+    #[must_use]
+    pub fn emergency_marker(&self) -> PathBuf {
+        self.base_dir.join(crate::emergency::MARKER)
+    }
+
+    /// Present while L7 runs without the XDP maps it expects. The XDP unit restarts L7 after it
+    /// attaches only while this exists, as a running L7 that holds the maps needs no restart.
+    #[must_use]
+    pub fn xdp_unavailable_file(&self) -> PathBuf {
+        self.state_dir.join("xdp-unavailable")
+    }
+
     #[must_use]
     pub fn bans_file(&self) -> PathBuf {
         self.state_dir.join(BANS_FILE)

@@ -804,6 +804,17 @@ impl Metrics {
         );
         out.sample("ditchddos_panics_total", &[], crate::supervise::panics());
 
+        out.header(
+            "ditchddos_emergency_bypass",
+            "gauge",
+            "1 while the emergency bypass is on and L7 filters nothing, 0 otherwise.",
+        );
+        out.sample(
+            "ditchddos_emergency_bypass",
+            &[],
+            u64::from(crate::emergency::bypassed()),
+        );
+
         let export = crate::export::counters();
         if !export.is_empty() {
             out.header(

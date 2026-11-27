@@ -7,15 +7,23 @@ Wants=network-pre.target
 Before=network-pre.target ditchddos.service shutdown.target
 Conflicts=shutdown.target
 DefaultDependencies=no
+# `ditchddos-emergency off` writes this file; the filter then stays off across reboots until
+# `ditchddos-emergency on` removes it.
+ConditionPathExists=!@CONFDIR@/emergency-off
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=@BINDIR@/ditchddos-xdp attach %i
+# An L7 that started while XDP was missing (a kernel that refused the object, or the emergency
+# bypass across a reboot) serves without the maps; restarting it lets it take them. An L7 that
+# already holds the maps keeps running.
+ExecStartPost=-/bin/sh -c 'if [ -e @CONFDIR@/state/xdp-unavailable ]; then systemctl --no-block try-restart ditchddos.service; fi'
 # Attaching again swaps the program in place; a restart would detach first and leave a gap.
 ExecReload=@BINDIR@/ditchddos-xdp attach %i
 ExecStop=@BINDIR@/ditchddos-xdp detach %i
 
 [Install]
 WantedBy=multi-user.target
-RequiredBy=ditchddos.service
+# Wanted rather than required: L7 also starts, and serves, when the filter cannot load.
+WantedBy=ditchddos.service

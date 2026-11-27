@@ -44,7 +44,10 @@ pub use path::{PathFilter, RequestPath, builtin_rule, inspect_request_line};
 pub use policy::{DomainPolicy, WafConfigError};
 pub use rate_limit::RateLimitFilter;
 pub(crate) use rate_limit::rate_bucket;
-pub use under_attack::{UNDER_ATTACK_API_RULE_ID, UNDER_ATTACK_NEW_RULE_ID, UNDER_ATTACK_RULE_ID};
+pub use under_attack::{
+    UNDER_ATTACK_API_RULE_ID, UNDER_ATTACK_NEW_RULE_ID, UNDER_ATTACK_RULE_ID, flush_ban_log,
+    spawn_ban_log_flush,
+};
 pub use verdict::{BanPreset, RuleId, WafDecision, WafVerdict};
 
 use policy::{CompiledConfig, PolicyCache};
@@ -354,12 +357,19 @@ impl WafEngine {
     }
 
     pub(crate) fn note_not_found(&self, ctx: &RequestContext) {
+        if crate::emergency::bypassed() {
+            return;
+        }
         let Some(domain) = ctx.domain() else { return };
         let settings = domain
             .waf
             .scan_protection
             .resolve(&ctx.config().scan_protection);
-        if !settings.enabled || domain.waf.paused || ctx.client().is_trusted_proxy {
+        if !settings.enabled
+            || domain.waf.paused
+            || ctx.client().is_trusted_proxy
+            || crate::bans::is_admin_address(ctx.config(), ctx.client_ip())
+        {
             return;
         }
         let client = ctx.client_ip();
@@ -382,6 +392,9 @@ impl WafEngine {
 
     /// A refused form body counts against the client's standing like any other violation.
     pub(crate) fn note_violation(&self, ctx: &RequestContext) {
+        if crate::emergency::bypassed() {
+            return;
+        }
         let Some(domain) = ctx.domain() else { return };
         let config = ctx.config();
         let window = crate::under_attack::settings_for(config, domain).trusted_window_secs;
@@ -398,6 +411,9 @@ impl WafEngine {
         client: &crate::server::metadata::ClientAddress,
         config: &DitchConfig,
     ) -> Option<BanPreset> {
+        if crate::emergency::bypassed() {
+            return None;
+        }
         let at_l3 = self
             .ban_lookup
             .as_ref()
@@ -443,7 +459,10 @@ impl WafEngine {
     }
 
     pub(crate) fn enforce(&self, req: &Request<ReqBody>, ctx: &RequestContext) -> Enforcement {
-        if self.rules.is_empty() || ctx.domain().is_some_and(|domain| domain.waf.paused) {
+        if self.rules.is_empty()
+            || ctx.domain().is_some_and(|domain| domain.waf.paused)
+            || crate::emergency::bypassed()
+        {
             return Enforcement {
                 decision: None,
                 response: None,
@@ -538,6 +557,7 @@ impl WafEngine {
                 // a browser sent on another page's behalf would ban whoever that page chose.
                 if ban_secs > 0
                     && !ctx.client().is_trusted_proxy
+                    && !crate::bans::is_admin_address(ctx.config(), client_ip)
                     && (preset == BanPreset::RateLimit
                         || !self.spares_induced(chosen_by_another_page(req.headers()), client_ip))
                 {
@@ -571,6 +591,7 @@ impl WafEngine {
     ) -> Result<Request<ReqBody>, Box<(Response<RespBody>, WafDecision)>> {
         if self.rules.is_empty()
             || earlier.is_some_and(|decision| decision.verdict == WafVerdict::Bypass)
+            || crate::emergency::bypassed()
         {
             return Ok(req);
         }
@@ -649,6 +670,9 @@ impl WafEngine {
         ctx: &RequestContext,
         earlier: Option<&WafDecision>,
     ) -> Result<Request<ReqBody>, Box<(Response<RespBody>, WafDecision)>> {
+        if crate::emergency::bypassed() {
+            return Ok(req);
+        }
         let (req, decision) = match crs::inspect_body(req, ctx, earlier).await {
             Ok(req) => return Ok(req),
             Err(refused) => *refused,

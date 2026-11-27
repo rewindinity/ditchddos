@@ -116,6 +116,17 @@ pub fn admin_networks(config: &DitchConfig) -> Vec<IpNetwork> {
     networks
 }
 
+/// Whether `ip` lies in an administrator network, which no automatic ban may cover. XDP skips such
+/// a ban while the network is trusted, so it looks harmless, but it drops the administrator from
+/// every port as soon as the allow list changes, and L7 enforces it whenever XDP does not.
+#[must_use]
+pub fn is_admin_address(config: &DitchConfig, ip: IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    admin_networks(config)
+        .iter()
+        .any(|network| network.contains(ip))
+}
+
 /// What the in-kernel source guard must never ban, written as L3 trust: the administrator
 /// networks, and the trusted proxies, cluster peers, IP-literal backends and resolvers a manual ban
 /// needs `force` for. A forged source would otherwise get any of them banned. Trust keeps the

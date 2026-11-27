@@ -2,8 +2,8 @@
 Description=DitchDDoS L7 WAF, reverse proxy and management panel
 Wants=network-online.target
 After=network-online.target
-# `systemctl enable ditchddos-xdp@IFACE` adds Requires= and After= on that instance; without XDP
-# nothing is added.
+# `systemctl enable ditchddos-xdp@IFACE` adds Wants= and After= on that instance; without XDP
+# nothing is added. L7 starts also when the filter cannot load, and then rejects bans itself.
 
 [Service]
 # The node reports READY once its listeners are bound, and pings the watchdog from its async runtime:

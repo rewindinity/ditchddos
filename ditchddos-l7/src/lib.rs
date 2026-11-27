@@ -11,6 +11,7 @@ pub mod config_check;
 #[cfg(unix)]
 pub mod control;
 pub mod edge;
+pub mod emergency;
 pub mod error_pages;
 pub mod export;
 pub mod feeds;
@@ -40,7 +41,7 @@ pub mod xdp;
 
 use std::sync::Arc;
 use thiserror::Error;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 pub use challenge::{
     CLEARANCE_COOKIE, ClearanceKey, ClientBinding, TurnstileClient, VERIFY_CAPTCHA_PATH,
@@ -139,10 +140,36 @@ impl RuntimeContext {
 
         let maps = if xdp_active {
             let bpf_pin_dir = config_engine.load().xdp.bpf_pin_dir.clone();
-            layout.verify_xdp_environment(&bpf_pin_dir)?;
-
-            let maps = Arc::new(XdpMaps::open(&bpf_pin_dir)?);
-            let seeding = Arc::downgrade(&maps);
+            // A kernel whose verifier refuses the object, or an emergency detach followed by a
+            // reboot, leaves no maps. The sites stay up with L7 enforcing bans itself, which the
+            // `xdp_enforced` alert and metric report; the XDP unit restarts L7 once it attaches.
+            let opened = open_xdp_maps(&layout, &bpf_pin_dir);
+            note_xdp_unavailable(&layout, opened.as_ref().err());
+            match opened {
+                Ok(maps) => Some(maps),
+                Err(err) => {
+                    let marker = layout.emergency_marker();
+                    if marker.exists() {
+                        warn!(%err, "Starting without XDP while the emergency bypass is on");
+                    } else {
+                        error!(
+                            %err,
+                            bpf_pin_dir = %bpf_pin_dir.display(),
+                            "XDP is not available, so L7 starts without it: L7 rejects banned clients itself and the XDP features are off until ditchddos-xdp attaches (journalctl -u 'ditchddos-xdp@*')"
+                        );
+                    }
+                    None
+                }
+            }
+        } else {
+            info!(
+                ?mode,
+                "Running without XDP requirement (--no-xdp or --panel-only)"
+            );
+            None
+        };
+        if let Some(maps) = &maps {
+            let seeding = Arc::downgrade(maps);
             crate::supervise::spawn_critical("L7 ban reseed", async move {
                 let mut every = tokio::time::interval(xdp::L7_BAN_RESEED);
                 loop {
@@ -165,23 +192,16 @@ impl RuntimeContext {
             }
             if interfaces.is_empty() {
                 warn!(
-                    bpf_pin_dir = %bpf_pin_dir.display(),
+                    bpf_pin_dir = %maps.pin_dir().display(),
                     "The eBPF maps are pinned but the XDP program is not attached to any interface, so packets are not being filtered"
                 );
             }
             info!(
-                bpf_pin_dir = %bpf_pin_dir.display(),
+                bpf_pin_dir = %maps.pin_dir().display(),
                 ?interfaces,
                 "Opened the pinned eBPF maps"
             );
-            Some(maps)
-        } else {
-            info!(
-                ?mode,
-                "Running without XDP requirement (--no-xdp or --panel-only)"
-            );
-            None
-        };
+        }
 
         let ip_sets = IpSetManager::load_from_layout(&layout).await?;
         let manual_bans = bans::ManualBans::load(layout.bans_file())?;
@@ -277,6 +297,28 @@ impl RuntimeContext {
     }
 }
 
+fn open_xdp_maps(
+    layout: &DirectoryLayout,
+    bpf_pin_dir: &std::path::Path,
+) -> Result<Arc<XdpMaps>, BootstrapError> {
+    layout.verify_xdp_environment(bpf_pin_dir)?;
+    Ok(Arc::new(XdpMaps::open(bpf_pin_dir)?))
+}
+
+fn note_xdp_unavailable(layout: &DirectoryLayout, err: Option<&BootstrapError>) {
+    let path = layout.xdp_unavailable_file();
+    let written = match err {
+        Some(err) => std::fs::write(&path, format!("{err}\n")),
+        None => match std::fs::remove_file(&path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            other => other,
+        },
+    };
+    if let Err(err) = written {
+        warn!(%err, path = %path.display(), "Could not update the XDP availability note");
+    }
+}
+
 async fn restore_ban_snapshot(layout: &DirectoryLayout, bans: &BanBackend) {
     let (path, bans) = (layout.ban_snapshot_file(), bans.clone());
     let restored = tokio::task::spawn_blocking(move || {
@@ -320,7 +362,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bootstrap_fails_when_xdp_required_and_maps_missing() {
+    async fn bootstrap_runs_without_xdp_when_the_maps_are_missing() {
         let tmp = TempDir::new().expect("tempdir");
         let args = CliArgs::try_parse_from([
             "ditchddos",
@@ -337,11 +379,16 @@ mod tests {
         cfg.xdp.bpf_pin_dir = tmp.path().join("missing_bpf");
         engine.save_local(cfg).expect("save");
 
-        let err = RuntimeContext::bootstrap(&args).await.unwrap_err();
-        assert!(matches!(
-            err,
-            BootstrapError::Layout(LayoutError::MissingBpfPinDir { .. })
-        ));
+        let ctx = RuntimeContext::bootstrap(&args)
+            .await
+            .expect("a node without XDP still serves");
+        assert!(
+            ctx.xdp_active,
+            "the node still expects XDP, so it reports it as not enforcing"
+        );
+        assert!(matches!(ctx.bans, BanBackend::Memory(_)));
+        assert!(!ctx.bans.enforced_at_l3());
+        assert!(ctx.layout.xdp_unavailable_file().is_file());
     }
 
     fn no_xdp_args(tmp: &TempDir) -> CliArgs {

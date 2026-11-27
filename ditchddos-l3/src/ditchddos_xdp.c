@@ -1186,10 +1186,38 @@ static const char *report_mode(const char *ifname, int ifindex)
 	if (!strcmp(mode, "generic"))
 		fprintf(stderr,
 			"ditchddos-xdp: warning: %s runs the filter in generic mode, because its driver "
-			"has no native XDP: every packet costs several times more and is dropped only "
+			"has no native XDP or refused it: every packet costs several times more and is dropped only "
 			"after the kernel has allocated a buffer for it\n",
 			ifname);
 	return mode;
+}
+
+/*
+ * A driver with native XDP can still refuse it, as virtio_net does while the host keeps GRO or
+ * checksum offload on, or above the MTU it can run XDP at. Filtering in generic mode costs more
+ * per packet but still protects, where failing would leave the interface open. The kernel refuses
+ * generic mode too while another program holds native mode, so this never runs beside one.
+ */
+static int attach_generic(struct bpf_program *program, const char *ifname, int ifindex,
+			  const char *path, int native_err)
+{
+	LIBBPF_OPTS(bpf_link_create_opts, opts, .flags = XDP_FLAGS_SKB_MODE);
+	int fd = bpf_link_create(bpf_program__fd(program), ifindex, BPF_XDP, &opts);
+
+	if (fd < 0) {
+		fprintf(stderr, "ditchddos-xdp: attaching to %s: %s (generic mode: %s)\n", ifname,
+			strerror(native_err), strerror(errno));
+		return -1;
+	}
+	if (bpf_obj_pin(fd, path)) {
+		fprintf(stderr, "ditchddos-xdp: pinning %s: %s\n", path, strerror(errno));
+		close(fd);
+		return -1;
+	}
+	close(fd);
+	fprintf(stderr, "ditchddos-xdp: %s refused native XDP (%s)\n", ifname, strerror(native_err));
+	printf("%s: attached (%s)\n", ifname, report_mode(ifname, ifindex));
+	return 0;
 }
 
 /* A pinned link outlives this process and swaps programs atomically, so a reload never unprotects. */
@@ -1227,10 +1255,8 @@ static int attach_interface(struct bpf_program *program, const char *ifname)
 	}
 
 	link = bpf_program__attach_xdp(program, ifindex);
-	if (!link) {
-		fprintf(stderr, "ditchddos-xdp: attaching to %s: %s\n", ifname, strerror(errno));
-		return -1;
-	}
+	if (!link)
+		return attach_generic(program, ifname, ifindex, path, errno);
 	if (bpf_link__pin(link, path)) {
 		fprintf(stderr, "ditchddos-xdp: pinning %s: %s\n", path, strerror(errno));
 		bpf_link__destroy(link);

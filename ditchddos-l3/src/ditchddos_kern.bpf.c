@@ -2188,10 +2188,16 @@ static __always_inline int dns_query_any(const __u8 *dns, void *data_end)
 		if (offset > DNS_HEADER + 255)
 			return -1;
 	}
-	offset = (offset + 1) & 511;
-	if ((void *)(dns + offset + 2) > data_end)
+	/*
+	 * Both bytes are read through the pointer whose bound was checked: clang 14 (Ubuntu 22.04, which
+	 * builds the release) recomputed dns + offset + 1 in another register, and the 6.1 verifier then
+	 * refused the read as outside the packet.
+	 */
+	const __u8 *qtype = dns + ((offset + 1) & 511);
+
+	if ((void *)(qtype + 2) > data_end)
 		return -1;
-	return dns[offset] == 0 && dns[offset + 1] == DNS_TYPE_ANY;
+	return qtype[0] == 0 && qtype[1] == DNS_TYPE_ANY;
 }
 
 /*

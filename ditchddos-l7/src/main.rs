@@ -17,11 +17,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
-#[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
-
 /// Set once the L7 listeners exist; reloads before that have nothing of theirs to refresh.
 type LateRefresh = Arc<OnceLock<NodeRefresh>>;
+
+/// How long blocking tasks get to finish once the node has drained, before the process exits.
+const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
 
 fn main() -> Result<ExitCode> {
     let args = CliArgs::parse();
@@ -68,9 +68,13 @@ fn main() -> Result<ExitCode> {
             })
         }
         None => {
-            tokio::runtime::Runtime::new()
-                .context("failed to start the async runtime")?
-                .block_on(run(args))?;
+            let runtime =
+                tokio::runtime::Runtime::new().context("failed to start the async runtime")?;
+            let outcome = runtime.block_on(run(args));
+            // Dropping the runtime would wait for every blocking task, however long it runs, while
+            // the ports stay unbound for the node systemd starts next.
+            runtime.shutdown_timeout(SHUTDOWN_GRACE);
+            outcome?;
             Ok(ExitCode::SUCCESS)
         }
     }
@@ -153,6 +157,12 @@ fn run_check_config(args: &CliArgs, allow_unknown: bool) -> ExitCode {
                 .into_iter()
                 .collect();
             warnings.extend(ditchddos_l7::xdp::firewall_warnings(&config));
+            if layout.emergency_marker().exists() {
+                warnings.push(format!(
+                    "the emergency bypass is on ({}), so nothing is filtered; `ditchddos-emergency on` ends it",
+                    layout.emergency_marker().display()
+                ));
+            }
             Ok((warnings, config.listeners))
         });
     match checked {
@@ -551,6 +561,7 @@ fn run_cert_renew(_args: &CliArgs, domain: &str) -> ExitCode {
 async fn run(mut args: CliArgs) -> Result<()> {
     ditchddos_l7::server::raise_nofile_limit();
     let _watchdog = ditchddos_l7::supervise::spawn_watchdog();
+    ditchddos_l7::supervise::spawn_memory_trim();
     let config_path = args.config_path();
     // Nothing binds or touches XDP before the setup has finished.
     if ditchddos_l7::setup::needs_setup(&config_path).map_err(anyhow::Error::msg)? {
@@ -568,6 +579,7 @@ async fn run(mut args: CliArgs) -> Result<()> {
     let runtime = RuntimeContext::bootstrap(&args)
         .await
         .context("failed to bootstrap DitchDDoS runtime")?;
+    let emergency = ditchddos_l7::emergency::watch(runtime.layout.emergency_marker()).await;
 
     let cfg = runtime.config_engine.load();
     info!(
@@ -630,6 +642,7 @@ async fn run(mut args: CliArgs) -> Result<()> {
             runtime.config_engine.clone(),
             server.detector().clone(),
         );
+        let ban_log_task = ditchddos_l7::waf::spawn_ban_log_flush();
         let takes_pushes = runtime.mode == OperatingMode::WafOnly
             || runtime.config_engine.load().cluster.accept.is_some();
         let worker_api = if takes_pushes {
@@ -689,7 +702,10 @@ async fn run(mut args: CliArgs) -> Result<()> {
         if let Some(trigger) = capture_trigger {
             trigger.abort();
         }
+        captures.stop_for_shutdown();
         signature_task.abort();
+        ban_log_task.abort();
+        ditchddos_l7::waf::flush_ban_log();
         jwks_task.abort();
         crs_task.abort();
         if let Some(panel) = panel {
@@ -744,6 +760,7 @@ async fn run(mut args: CliArgs) -> Result<()> {
     if let Some(cluster_sync) = cluster_sync {
         cluster_sync.shutdown().await;
     }
+    emergency.abort();
 
     match ditchddos_l7::supervise::failed_task() {
         Some(task) => Err(anyhow::anyhow!("the {task} task panicked")),

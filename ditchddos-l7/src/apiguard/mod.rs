@@ -306,6 +306,9 @@ pub async fn inspect_body(
     req: Request<ReqBody>,
     ctx: &RequestContext,
 ) -> Result<Request<ReqBody>, Box<(Response<RespBody>, WafDecision)>> {
+    if crate::emergency::bypassed() {
+        return Ok(req);
+    }
     let Some(domain) = ctx.domain() else {
         return Ok(req);
     };

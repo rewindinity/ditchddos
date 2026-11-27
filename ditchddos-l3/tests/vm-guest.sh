@@ -985,6 +985,117 @@ scenario_upgrade() {
 	rm -rf "$PINS"
 }
 
+em_status() {
+	client curl -s -o /dev/null -w '%{http_code}' --max-time 2 -H 'Host: e2e.test' \
+		http://10.99.0.1:8082/
+}
+em_status_is() { [ "$(em_status)" = "$1" ]; }
+
+# The console switch, as root on a real kernel. The guest has no systemd, so it goes the way that
+# does not need it: the loader's detach, then the pins, then L7 through the marker.
+scenario_emergency() {
+	local base=/tmp/em switch=/tmp/em/ditchddos-emergency broken=/tmp/em/emergency-no-loader node
+	mkdir -p "$base/site"
+	echo hello >"$base/site/index.html"
+	sed -e "s|@BINDIR@|$BIN|g" -e "s|@CONFDIR@|$base|g" "$BIN/ditchddos-emergency" >"$switch"
+	sed -e "s|@BINDIR@|/nonexistent|g" -e "s|@CONFDIR@|$base|g" "$BIN/ditchddos-emergency" >"$broken"
+	chmod +x "$switch" "$broken"
+	cat >"$base/config.json" <<JSON
+{
+  "listeners": { "http_bind": "0.0.0.0:8082", "https_bind": "127.0.0.1:8444" },
+  "domains": [{
+    "domain": "e2e.test",
+    "mode": { "type": "static", "root_dir": "$base/site" },
+    "optimization": { "cache_enabled": false },
+    "waf": { "ip_blacklist": ["10.99.0.0/24"], "anti_bot": { "cli_tools_action": "pass" } }
+  }]
+}
+JSON
+	xdp attach -B -o "$OBJECT" v0 >/dev/null
+	NO_COLOR=1 RUST_LOG=warn,ditchddos_l7=info "$BIN/ditchddos" --waf-only --base-dir "$base" \
+		>"$base/log" 2>&1 &
+	node=$!
+	check "L7 refuses the blacklisted client" eventually em_status_is 403
+	xdp ban 10.99.0.2 >/dev/null
+	check "XDP drops the banned client" unreachable
+
+	"$switch" off >"$base/off.log" 2>&1
+	check "off finds no filtered interface afterwards" \
+		output_has 'XDP: no interface is filtered' cat "$base/off.log"
+	check "off detaches XDP" reachable
+	check "status sees no program on v0" output_has 'XDP attached on: none' "$switch" status
+	check "off makes L7 serve the blacklisted client" eventually em_status_is 200
+	check "status reports the bypass" output_has 'Emergency bypass: ON' "$switch" status
+	check "L7 logs the bypass" output_has 'Emergency bypass is on' cat "$base/log"
+
+	"$switch" on >"$base/on.log" 2>&1
+	check "on ends the L7 bypass" eventually em_status_is 403
+	check "status reports it off" output_has 'Emergency bypass: off' "$switch" status
+	xdp attach -B -o "$OBJECT" v0 >/dev/null
+	check "XDP drops again with the ban it kept" unreachable
+
+	"$broken" off >"$base/off-broken.log" 2>&1
+	check "off detaches through the pins without the loader" reachable
+	check "and says what it removed" output_has 'removed link_v0' cat "$base/off-broken.log"
+	"$broken" on >/dev/null 2>&1
+
+	kill -9 "$node"
+	wait "$node" 2>/dev/null
+	xdp unban 10.99.0.2 >/dev/null
+	xdp detach >/dev/null 2>&1
+}
+
+# A VPS NIC: virtio_net on QEMU's user network, isolated with restrict=on. The first device has
+# QEMU's defaults; the second cannot have its offloads switched off by the guest, as some hosts set.
+scenario_virtio() {
+	local devices=() dev module
+	# In dependency order, three times over for whatever an earlier pass could not load yet.
+	for _ in 1 2 3; do
+		for module in virtio virtio_ring virtio_pci_legacy_dev virtio_pci_modern_dev virtio_pci \
+			failover net_failover virtio_net; do
+			[ -e "$BIN/$module.ko" ] && insmod "$BIN/$module.ko" 2>/dev/null
+		done
+	done
+	for _ in $(seq 1 30); do
+		devices=()
+		for dev in /sys/class/net/*; do
+			[ "$(basename "$(readlink -f "$dev/device/driver" 2>/dev/null)")" = virtio_net ] &&
+				devices+=("$(basename "$dev")")
+		done
+		[ "${#devices[@]}" -ge 2 ] && break
+		sleep 0.1
+	done
+	if [ "${#devices[@]}" -eq 0 ]; then
+		echo "skip virtio (no virtio_net driver in this kernel)"
+		return 0
+	fi
+	check "two virtio_net devices appear" test "${#devices[@]}" -ge 2
+	for dev in "${devices[@]}"; do
+		ip link set "$dev" up
+		xdp attach -B -o "$OBJECT" "$dev" >"/tmp/virtio-$dev.log" 2>&1
+		echo "     $dev: $(head -n 3 "/tmp/virtio-$dev.log" | tr '\n' ' ')"
+		check "$dev (virtio_net) takes the filter" output_has "$dev: attached" cat "/tmp/virtio-$dev.log"
+		xdp detach "$dev" >/dev/null 2>&1
+	done
+	[ "${#devices[@]}" -ge 1 ] || return 0
+	dev=${devices[0]}
+	check "$dev with QEMU's defaults runs it natively" \
+		output_has "$dev: attached (native)" cat "/tmp/virtio-$dev.log"
+	# virtio_net refuses native XDP above the MTU it can run it at, as it does with host offloads.
+	ip link set "$dev" mtu 9000
+	xdp attach -B -o "$OBJECT" "$dev" >"/tmp/virtio-$dev-mtu.log" 2>&1
+	check "a refused native attach falls back to generic mode" \
+		output_has "$dev: attached (generic)" cat "/tmp/virtio-$dev-mtu.log"
+	check "and says why" output_has "refused native XDP" cat "/tmp/virtio-$dev-mtu.log"
+	check "the kernel runs it there" output_has 'prog/xdp' ip -d link show dev "$dev"
+	xdp attach -B -o "$OBJECT" "$dev" >"/tmp/virtio-$dev-reload.log" 2>&1
+	check "a reload swaps the generic program in place" \
+		output_has "$dev: reloaded (generic)" cat "/tmp/virtio-$dev-reload.log"
+	xdp detach "$dev" >/dev/null 2>&1
+	check "detach removes it" fails output_has 'prog/xdp' ip -d link show dev "$dev"
+	ip link set "$dev" mtu 1500
+}
+
 only=$(sed -n 's/.*ditchddos\.only=\([^ ]*\).*/\1/p' /proc/cmdline)
 run() {
 	case ",${only:-all}," in
@@ -1007,6 +1118,8 @@ run manual_bans
 run l7_synproxy_and_quic
 run xdp_only_feed
 run planted_pin_dir
+run emergency
+run virtio
 
 echo "failures: $failures"
 [ "$failures" -eq 0 ]

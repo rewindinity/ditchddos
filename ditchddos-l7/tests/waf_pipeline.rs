@@ -293,6 +293,36 @@ async fn full_drop_rejects_and_hands_the_client_ip_to_the_ban_sink() {
 }
 
 #[tokio::test]
+async fn full_drop_refuses_an_administrator_address_without_banning_it() {
+    let backend = Backend::spawn().await;
+    let sink = Arc::new(RecordingSink::default());
+    let waf = WafEngine::new()
+        .with_ban_sink(sink.clone())
+        .with_rule(when_attacker(WafVerdict::from_action(
+            WafAction::FullDrop,
+            3600,
+        )));
+    let (tmp, layout) = prepare_layout();
+    let engine = save_config(&layout, vec![proxied(&backend)]);
+    let mut config = (**engine.load()).clone();
+    config.xdp.trusted_networks = vec![format!("{ATTACKER_IP}/32")];
+    engine.save_local(config).expect("save config");
+    let server = L7Server::builder(engine)
+        .waf_engine(waf)
+        .http_bind("127.0.0.1:0".parse().expect("addr"))
+        .https_bind("127.0.0.1:0".parse().expect("addr"))
+        .bind_and_spawn()
+        .await
+        .expect("bind edge");
+    let edge = Edge { _tmp: tmp, server };
+
+    let reply = send(&edge, ATTACKER_IP, get("/")).await;
+
+    assert_eq!(reply.status, StatusCode::FORBIDDEN);
+    assert!(sink.bans().is_empty(), "{:?}", sink.bans());
+}
+
+#[tokio::test]
 async fn challenge_halts_forwarding_without_banning() {
     let backend = Backend::spawn().await;
     let sink = Arc::new(RecordingSink::default());

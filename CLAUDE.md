@@ -34,10 +34,14 @@ L7 opens L3's pinned maps under `/sys/fs/bpf/ditchddos` and writes bans/presets 
 | Validate config | `cargo run -- --base-dir ./dev-base check-config` |
 | Release / audit | `make` ; `make audit` (cargo-audit + cargo-deny) |
 | L3 build | `make -C ditchddos-l3` (repo root) |
-| L3 real kernel | `ditchddos-l3/tests/vm-test.sh` (KVM, no sudo, ~40 s; runs datapath, CLI, `tests/xdp_pinned.rs`) |
+| L3 real kernel | `ditchddos-l3/tests/vm-test.sh` (KVM, no sudo, ~3 min; datapath, CLI, `tests/xdp_pinned.rs`, L7, emergency switch, virtio_net) |
+| Installer test | `ditchddos-l7/tests/deploy/install-test.sh` (no root: `unshare -rm` + overlays + systemd stubs, ~1 min) |
+| Real distros | `ditchddos-l7/tests/deploy/cloud/run.sh all` (cloud images of Debian 12/13, Ubuntu 22.04/24.04 in KVM, browser, VPS NIC in docker; ~30 min) |
+| BPF object on distro kernels | `ditchddos-l3/tests/fetch-kernels.sh DIR`, then `OBJECT=… KERNEL=… MODULES=… ditchddos-l3/tests/vm-test.sh` |
 | Regenerate maps | `make map` (repo root) |
 | Release package | `make package VERSION=vX.Y.Z TAG=linux` (repo root); CI does it on a pushed tag |
-| Install / update a server | `sudo bash install.sh` (latest release; `--version`, `--l7-only`, `--check`) |
+| Install / update a server | `sudo bash install.sh` (menu; `install`/`update`/`repair`/`uninstall`/`status`, `--yes`, `--package FILE`) |
+| Emergency off/on (server) | `sudo ditchddos-off` / `sudo ditchddos-on` (`scripts/ditchddos-emergency`) |
 
 ## Domain routing (paths under `ditchddos-l7/src/` unless noted)
 
@@ -73,6 +77,8 @@ L7 opens L3's pinned maps under `/sys/fs/bpf/ditchddos` and writes bans/presets 
 | L3 datapath | `ditchddos-l3/src/ditchddos_kern.bpf.c`, shared ABI `ditchddos-l3/include/ditchddos_maps.h` | loader/CLI `ditchddos-l3/src/ditchddos_xdp.c` |
 | Deploy | `ditchddos-l7/systemd/`, `ditchddos-l3/systemd/`, `ditchddos-l7/tests/deploy/` (KVM systemd + load tests) | examples `ditchddos-l7/examples/configs/`; `install.sh`, `.github/workflows/release.yml` |
 | Process supervision | `supervise.rs` (`spawn_critical`, panic hook, systemd READY/watchdog) | |
+| Emergency bypass | `emergency.rs` (`bypassed()`, marker `<base>/emergency-off`), console switch `scripts/ditchddos-emergency` | checked in `WafEngine` entry points, `apiguard::inspect_body`, `server/limits.rs`; L7 starts without XDP maps and notes `state/xdp-unavailable` |
+| Installer | `install.sh` (repo root: install/update/repair/uninstall/status, signature check) | CI `.github/workflows/ci.yml`, release `release.yml` (calls ci.yml, signs `SHA256SUMS`) |
 
 ## Golden-path templates
 
@@ -107,8 +113,9 @@ L7 opens L3's pinned maps under `/sys/fs/bpf/ditchddos` and writes bans/presets 
 ## Releases and upgrades between versions
 
 Releases are SemVer tags `vMAJOR.MINOR.PATCH`; pushing one runs `.github/workflows/release.yml`
-(tests, then the x86_64 package on Ubuntu 22.04). Set `version` in `ditchddos-l7/Cargo.toml` to the
-tag first, since `--version` prints it. `install.sh` (repo root) installs or updates a server from a
+(the `ci.yml` checks, then the x86_64 package on Ubuntu 22.04, `SHA256SUMS` signed with the
+`RELEASE_SIGNING_KEY` secret, whose public half is `RELEASE_SIGNERS` in `install.sh`). Set `version`
+in `ditchddos-l7/Cargo.toml` to the tag first: the release job refuses a mismatch. `install.sh` (repo root) installs or updates a server from a
 release: it checks `config.json` with the new binary (`check-config`), reloads `ditchddos-xdp@*`,
 restarts `ditchddos`, and restores the old binaries if the check or the start fails.
 

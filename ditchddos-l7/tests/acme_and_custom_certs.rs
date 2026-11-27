@@ -1811,9 +1811,17 @@ async fn a_panel_only_node_orders_the_panel_certificate_through_a_temporary_resp
         .map(|status| status.domain)
         .collect();
     assert_eq!(statuses, ["panel.example.com"]);
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Polled rather than one fixed sleep, which a loaded CI runner can outlast.
+    let mut released = false;
+    for _ in 0..100 {
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            released = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     assert!(
-        std::net::TcpListener::bind(("127.0.0.1", port)).is_ok(),
+        released,
         "the responder lets go of port 80 once the order is done"
     );
 

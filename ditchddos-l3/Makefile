@@ -1,11 +1,20 @@
-CLANG      ?= clang
+# The object needs clang 18 or newer: what clang 14 to 17 make of xdp_filter -> filter_v6 ->
+# synproxy_syn takes 544 bytes of stack, and the 6.1 verifier refuses a chain over 512. The newest
+# clang-NN found wins over plain clang, which is 14 on Debian 12 and Ubuntu 22.04.
+CLANG      ?= $(shell for c in clang-23 clang-22 clang-21 clang-20 clang-19 clang-18 clang; do \
+		command -v $$c >/dev/null 2>&1 && { echo $$c; break; }; done)
+CLANG_MIN  := 18
+# ALLOW_OLD_CLANG=1 builds with an older clang anyway, for kernels whose verifier allows more.
+ALLOW_OLD_CLANG ?=
 CC         ?= cc
 CFLAGS     ?= -O2 -g -Wall -Wextra -Werror
 PREFIX     ?= /usr/local
 BINDIR     ?= $(PREFIX)/bin
 LIBDIR     ?= $(PREFIX)/lib/ditchddos
 UNITDIR    ?= /etc/systemd/system
-HEADER     := include/ditchddos_maps.h
+# L7's base directory: the unit checks the emergency marker and L7's state there.
+CONFDIR    ?= /etc/ditchddos
+HEADER    := include/ditchddos_maps.h
 BUILD      ?= build
 # NOBUILD=1 installs what is already in $(BUILD) and never compiles, for binaries built elsewhere.
 NOBUILD    ?=
@@ -35,7 +44,10 @@ endif
 # gnu/stubs.h then wants gnu/stubs-32.h, which only multilib installs ship. It only lists functions
 # glibc lacks, so an empty one stands in, searched after the system's own.
 BPF_STUBS  := $(BUILD)/bpf-include/gnu/stubs-32.h
+# The prefix maps keep the build and checkout directories out of the debug info, so that the same
+# source and clang give the same object anywhere: the release checks it ships the object CI loaded.
 BPF_CFLAGS := -O2 -g -target bpf -mcpu=v3 -Wall -Wextra -Werror -Iinclude $(LIBBPF_CFLAGS) \
+              -gno-record-command-line -ffile-prefix-map=$(CURDIR)=. -ffile-prefix-map=$(BUILD)/=build/ \
               -idirafter $(BUILD)/bpf-include \
               -I/usr/include/$(shell uname -m)-linux-gnu
 
@@ -58,6 +70,13 @@ $(BPF_STUBS): | $(BUILD)
 
 $(BUILD)/ditchddos_kern.o: src/ditchddos_kern.bpf.c $(HEADER) include/ditchddos_siphash.h $(LIBBPF_DEP) \
 		| $(BUILD) $(BPF_STUBS)
+	@major=$$($(CLANG) -dumpversion 2>/dev/null | cut -d. -f1); \
+	if [ -z "$(ALLOW_OLD_CLANG)" ] && ! [ "$${major:-0}" -ge $(CLANG_MIN) ] 2>/dev/null; then \
+		echo "$(or $(CLANG),clang) is version $${major:-missing}; the BPF object needs clang $(CLANG_MIN) or newer,"; \
+		echo "or the 6.1 kernel's verifier refuses it. Install clang-$(CLANG_MIN) (Ubuntu 24.04 and Debian 13 ship it;"; \
+		echo "on Debian 12 and Ubuntu 22.04 use apt.llvm.org) and pass CLANG=clang-$(CLANG_MIN) if it is not found."; \
+		exit 1; \
+	fi
 	$(CLANG) $(BPF_CFLAGS) -c $< -o $@
 
 # Relinks the CLI when the libbpf choice changes, so a package never keeps a system-linked binary.
@@ -83,7 +102,7 @@ $(BUILD)/xdp_pass.o: tests/xdp_pass.bpf.c $(LIBBPF_DEP) | $(BUILD) $(BPF_STUBS)
 	$(CLANG) $(BPF_CFLAGS) -c $< -o $@
 
 $(BUILD)/ditchddos-xdp@.service: systemd/ditchddos-xdp@.service FORCE | $(BUILD)
-	sed 's|@BINDIR@|$(BINDIR)|g' $< >$@
+	sed -e 's|@BINDIR@|$(BINDIR)|g' -e 's|@CONFDIR@|$(CONFDIR)|g' $< >$@
 
 test: $(BUILD)/ditchddos_kern.o $(BUILD)/datapath_test
 	$(BUILD)/datapath_test $(BUILD)/ditchddos_kern.o
@@ -117,6 +136,19 @@ install: $(if $(NOBUILD),check-prebuilt,all) $(BUILD)/ditchddos-xdp@.service
 	rm -f $(DESTDIR)/etc/ditchddos/xdp/ditchddos_kern.o
 	-rmdir $(DESTDIR)/etc/ditchddos/xdp 2>/dev/null
 	@if [ -z "$(DESTDIR)" ] && command -v systemctl >/dev/null; then systemctl daemon-reload; fi
+	@# Instances enabled while the unit said RequiredBy= are linked from ditchddos.service.requires,
+	@# which would still stop L7 with the filter; enabling them again links them the new way.
+	@if [ -z "$(DESTDIR)" ] && command -v systemctl >/dev/null; then \
+		for link in $(UNITDIR)/ditchddos.service.requires/ditchddos-xdp@*.service; do \
+			[ -L "$$link" ] || continue; \
+			unit=$$(basename "$$link"); \
+			if systemctl reenable "$$unit" >/dev/null 2>&1; then \
+				echo "Relinked $$unit: L7 now only wants it"; \
+			else \
+				echo "Could not relink $$unit: run systemctl reenable $$unit"; \
+			fi; \
+		done; \
+	fi
 	@if [ -e $(DESTDIR)$(UNITDIR)/ditchddos-xdp.service ]; then \
 		echo "The old ditchddos-xdp.service is still installed: run"; \
 		echo "  systemctl disable --now ditchddos-xdp && rm $(UNITDIR)/ditchddos-xdp.service"; \

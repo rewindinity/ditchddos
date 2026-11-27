@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Boots the host kernel in a throwaway KVM guest: bpf() and XDP need no sudo there, and nothing can
 # touch this machine's interfaces or /sys/fs/bpf. Needs /dev/kvm and a readable kernel image.
-# VM_ONLY=name,... runs only those scenarios of vm-guest.sh (scenario_ left out).
+# VM_ONLY=name,... runs only those scenarios of vm-guest.sh (scenario_ left out). OBJECT=path tests
+# that BPF object instead of the one this checkout builds.
 set -euo pipefail
 
 tests=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -36,7 +37,7 @@ install_with_libraries() {
 }
 
 for tool in bash ip mount ping curl sleep cat grep rm seq insmod mkdir sed env sysctl tc ls cp head tail stat chmod \
-	setpriv ln; do
+	setpriv ln sh awk sort basename date id mv timeout tr readlink; do
 	install_with_libraries "$(command -v "$tool")" "$root/usr/bin/$tool"
 done
 install_with_libraries "$l3/build/ditchddos-xdp" "$root/ditchddos/ditchddos-xdp"
@@ -49,13 +50,16 @@ cp "$l3/build/xdp_pass.o" "$root/ditchddos/"
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 7 -subj /CN=e2e.test \
 	-addext subjectAltName=DNS:e2e.test -keyout "$root/ditchddos/e2e.key" \
 	-out "$root/ditchddos/e2e.crt" 2>/dev/null
-cp "$l3/build/ditchddos_kern.o" "$root/ditchddos/"
+# OBJECT= tests a BPF object built elsewhere, such as the one a release package carries, since
+# the verifier of an older kernel can refuse what another clang made of the same source.
+cp "${OBJECT:-$l3/build/ditchddos_kern.o}" "$root/ditchddos/ditchddos_kern.o"
 if [ -n "${PREVIOUS_L3:-}" ]; then
 	mkdir -p "$root/ditchddos/previous"
 	install_with_libraries "$PREVIOUS_L3/build/ditchddos-xdp" "$root/ditchddos/previous/ditchddos-xdp"
 	cp "$PREVIOUS_L3/build/ditchddos_kern.o" "$root/ditchddos/previous/"
 fi
 cp "$tests/vm-guest.sh" "$root/ditchddos/guest.sh"
+cp "$(dirname "$l3")/scripts/ditchddos-emergency" "$root/ditchddos/"
 for module in drivers/net/veth net/sched/sch_ingress net/sched/cls_bpf; do
 	source=$modules/kernel/$module.ko
 	if [ -e "$source.zst" ]; then
@@ -63,6 +67,19 @@ for module in drivers/net/veth net/sched/sch_ingress net/sched/cls_bpf; do
 	elif [ -e "$source.xz" ]; then
 		xz -dc "$source.xz" >"$root/ditchddos/${module##*/}.ko"
 	else
+		cp "$source" "$root/ditchddos/${module##*/}.ko"
+	fi
+done
+# Optional, for scenario_virtio: whichever of these a kernel builds as modules rather than in.
+for module in drivers/virtio/virtio drivers/virtio/virtio_ring drivers/virtio/virtio_pci_legacy_dev \
+	drivers/virtio/virtio_pci_modern_dev drivers/virtio/virtio_pci net/core/failover \
+	drivers/net/net_failover drivers/net/virtio_net; do
+	source=$modules/kernel/$module.ko
+	if [ -e "$source.zst" ]; then
+		zstd -dqc "$source.zst" >"$root/ditchddos/${module##*/}.ko"
+	elif [ -e "$source.xz" ]; then
+		xz -dc "$source.xz" >"$root/ditchddos/${module##*/}.ko"
+	elif [ -e "$source" ]; then
 		cp "$source" "$root/ditchddos/${module##*/}.ko"
 	fi
 done
@@ -88,6 +105,8 @@ chmod +x "$root/init"
 
 timeout "${VM_TIMEOUT:-600}" qemu-system-x86_64 -enable-kvm -cpu host -smp "${VM_SMP:-2}" -m "${VM_MEM:-4096}" -no-reboot \
 	-nographic -kernel "$kernel" -initrd "$work/initramfs.zst" \
+	-netdev user,id=n0,restrict=on -device virtio-net-pci,netdev=n0 \
+	-netdev user,id=n1,restrict=on -device virtio-net-pci,netdev=n1,ctrl_guest_offloads=off \
 	-append "console=ttyS0 quiet panic=-1 rdinit=/init ditchddos.only=${VM_ONLY:-all}" | tr -d '\r' | tee "$work/console.log"
 
 grep -q '^VM_RESULT=0$' "$work/console.log"

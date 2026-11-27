@@ -23,7 +23,7 @@ Configuration reference subsections: [Staying reachable](#staying-reachable) · 
 
 ## Build
 
-Needs Rust 1.88 or newer (edition 2024 with `let` chains; developed on 1.99) and a C toolchain for
+Needs Rust 1.95 or newer (`rust-version`; CI and releases build with 1.100.0) and a C toolchain for
 `ring`.
 
 ```sh
@@ -105,10 +105,15 @@ ACME renewal, feeds, the attack detector, the firewall confirmation), shuts it d
 and `Restart=on-failure` starts it again. Other panics, such as one in a single connection, are
 logged and counted in `ditchddos_panics_total`.
 
-Enabling `ditchddos-xdp@IFACE` adds `Requires=` and `After=` on that instance to `ditchddos.service`,
-so L7 starts once the filter is attached, and stops when the instance is stopped explicitly. Use
-`systemctl reload ditchddos-xdp@IFACE` to load a new BPF object without detaching. With no instance
-enabled there is no dependency, which is what an L7-only node wants.
+Enabling `ditchddos-xdp@IFACE` adds `Wants=` and `After=` on that instance to `ditchddos.service`, so
+L7 starts once the filter is attached. It also starts, and serves, when the filter cannot attach (a
+kernel whose verifier refuses the object, a driver that refuses XDP in every mode, or the emergency
+switch across a reboot): L7 then logs an error, rejects banned clients itself, leaves the XDP
+features off, and reports `ditchddos_xdp_enforced 0`, which raises the "XDP is not filtering" alert.
+Once the instance attaches, it restarts L7 so that L7 takes the maps; an L7 that already holds them
+keeps running. Stopping an instance detaches the filter and leaves L7 running. Use `systemctl reload
+ditchddos-xdp@IFACE` to load a new BPF object without detaching. With no instance enabled there is no
+dependency, which is what an L7-only node wants.
 
 ### Commands run as root
 
@@ -295,10 +300,11 @@ HTTP/2, so a 1 GB VPS gets about 8000. `check-config` and the panel show the num
 three quarters of it, the HTTP/1.1 header and keep-alive timeouts and the HTTP/2 idle timeout are
 halved, as nginx does under load, until open connections fall under seven tenths.
 
-L7 keeps the memory a flood made it take: after a flood of HTTP/2 requests at several hundred
-thousand a second, RSS stayed near 300 MB with no connections left, against about 80 MB before,
-and the next flood reuses it rather than adding to it. On a host with 1 or 2 GB, give the unit a
-drop-in with `MemoryHigh=` at about 70 % of the RAM, so that the kernel reclaims from L7 first.
+L7 uses the system allocator and hands memory a flood left free back to the system every 30
+seconds. Measured locally after HTTP/2 and HTTP/3 floods of 100 000 to 180 000 requests a second,
+RSS peaked near 100 MB and settled at 85 to 90 MB a minute later, against 43 MB idle. On a host with
+1 or 2 GB, give the unit a drop-in with `MemoryHigh=` at about 70 % of the RAM, so that the kernel
+reclaims from L7 first.
 Never set `MemoryMax=`, which kills the node in the middle of the attack it is filtering.
 
 A listener on `[::]` always takes IPv4 too, whatever `net.ipv6.bindv6only` says, and IPv4 clients
@@ -365,7 +371,9 @@ per-source buckets, the stateless checks and the SYN proxy still apply. Bans tha
 refused without `force`, and feeds, country and ASN lists leave them out. Entries broader than `/8`
 or `/12` are refused in `trusted_networks` and ignored in the allow list, so an allow list of
 `0.0.0.0/0` trusts nobody. Add your address there before turning on geoblocks or feeds, and make
-sure the provider's VNC or serial console works, so that `ditchddos-xdp detach` stays in reach.
+sure the provider's VNC or serial console works, so that `ditchddos-off` stays in reach: it turns XDP
+and every L7 filter off at once and keeps them off across reboots until `ditchddos-on` (see the
+[emergency switch](../README.md#emergency-switch)).
 
 Each entry of `domains`:
 
@@ -956,6 +964,11 @@ groups:
       for: 2m
       annotations:
        summary: "XDP is not dropping banned addresses on {{ $labels.instance }}"
+    - alert: DitchDDoSEmergencyBypass
+      expr: ditchddos_emergency_bypass == 1
+      for: 30m
+      annotations:
+       summary: "{{ $labels.instance }} has filtered nothing for 30 minutes (ditchddos-emergency off)"
     - alert: DitchDDoSCertificateExpiring
       expr: (ditchddos_certificate_expiry_timestamp_seconds - time()) < 7 * 86400
       annotations:
@@ -990,6 +1003,24 @@ these rules cover what a node cannot report about itself, such as being down.
 
 Take a restore point or a backup before any upgrade: unknown keys in `config.json` are refused, so
 once a newer binary writes a new key, an older one no longer starts on that file.
+
+To v0.9.0-beta.1: `ditchddos.service` is now `Type=notify` with `WatchdogSec=30s`; reinstall the unit
+with the binary (`install.sh` and `make install` do), since the older unit does not expect the
+readiness message and a newer binary under it works but is not watched. API protection with JWT
+refuses tokens without `exp` unless `require_exp` is `false`. L7 now uses the system allocator
+instead of mimalloc, which takes much less memory after a flood. `ditchddos-xdp@.service` is now
+`WantedBy=ditchddos.service` instead of `RequiredBy=`: L7 starts without the filter when it cannot
+attach, and stopping the filter no longer stops L7. `make install-l3` (and so `install.sh`) enables
+each instance again so that its link moves from `ditchddos.service.requires` to `.wants`; after a
+manual install, run `systemctl reenable ditchddos-xdp@IFACE`. The loader falls back to generic mode
+when the driver refuses native XDP, where it used to fail. The emergency switch `ditchddos-off` /
+`ditchddos-on` is new, and `install.sh` takes actions (install, update, repair, uninstall, status)
+and checks a signature on the release; an older `install.sh` still installs this release. Releases
+before this one shipped a BPF object built with clang 14, which the verifiers of 6.1 and 6.8 refuse:
+on Debian 12 and Ubuntu 24.04 the filter never attached, and under the old `Requires=` link L7 did
+not start either. The update starts both again. Building from source now needs clang 18 or newer
+(`scripts/install-clang.sh`). WAF, scan and Under Attack bans skip addresses in
+`xdp.trusted_networks` and `panel.allowed_networks`, which such a ban could only lock out later.
 
 To the User-Agent sets release: update every node together. `agents` files are a new synced kind,
 and `agents`, `waf.anti_bot.agent_rules` and the `agent_set` expression field are new keys that older
@@ -1083,7 +1114,21 @@ From the releases before packaging (6.18):
 by a private virtual link: a target installed with `make install` and run by systemd, with XDP on
 the link, and an attacker. It needs `/dev/kvm` and `hping3`, and no root. `tests/deploy/vm-systemd.sh`
 uses the same guests to check the installation itself: the units, the account, its capabilities and
-its access to the maps.
+its access to the maps. `tests/deploy/install-test.sh` checks `install.sh` without root or KVM, in a
+user and mount namespace with stubs for systemd: signature and checksum refusals, install, update
+with its backup, rollback after a crash (over a binary that still runs) or a refused configuration,
+repair, uninstall and the menu.
+
+`tests/deploy/cloud/run.sh all` runs the release package on the cloud images of Debian 12 and 13 and
+Ubuntu 22.04 and 24.04 under KVM, with systemd, cloud-init and a virtio NIC whose network looks
+public, so nothing trusts this host as private space: `install.sh` with a signed package, the
+unattended and the browser setup (Chromium and Firefox through Playwright, every panel view, CSP
+violations and failed requests counted), XDP on the only NIC with SSH over it, a lock-out by a WAF
+ban rescued with `ditchddos-off` on the serial console, a reboot during the bypass, a BPF object the
+kernel refuses, an update from `OLD_PACKAGE` or `OLD_REF`, a refused update, repair and uninstall.
+`run.sh vps-nic on|off` runs QEMU in a privileged docker container on a tap NIC with vhost-net,
+where the host's offloads reach the guest as on a VPS; `off` is a host the guest cannot turn them off
+on, where virtio_net refuses native XDP and the loader falls back to generic mode.
 
 `tests/deploy/stress-test.sh` is the acceptance run for a release: the same two guests, with
 `stresskit` (`examples/stresskit.rs`: slow attacks, HTTP/2 frame abuse, QUIC and HTTP/3 floods, a
@@ -1107,10 +1152,15 @@ dropped on 4 vCPUs).
 has 4 vCPUs and 4 GiB. 29 of its 31 criteria passed. The two that did not: RSS stayed at 401 MB a
 minute after the HTTP/2 and HTTP/3 floods, against 106 MB idle (plan.md S8), and fresh HTTPS
 connections failed for about 15 seconds after the restart in `reload-under-load`, while the SYN
-proxy answered no SYNs (plan.md S13). The packet floods are capped by the link, about 260k packets a
-second, and the probes suffer where a flood fills it. In `syn-closed-port` the kernel also answers
-every SYN with a reset, which the port firewall (plan.md N1) is to drop; `multi-vector` sends four
-floods at once.
+proxy answered no SYNs (plan.md S13). Both are fixed since. The stopping process waited for its
+blocking tasks before it exited, so for that time no node listened; in a re-run on 2026-11-25 an
+incident's packet capture held it for almost a minute. Captures now stop on shutdown and the process
+exits 3 seconds after draining, which leaves about one second with no listener in
+`reload-under-load`. Memory stayed because mimalloc kept it (see the memory note under
+[Configuration reference](#configuration-reference)). The packet floods are capped by the link,
+about 260k packets a second, and the probes suffer where a flood fills it. In `syn-closed-port` the
+kernel also answers every SYN with a reset, which the port firewall (plan.md N1) is to drop;
+`multi-vector` sends four floods at once.
 
 | Phase | Packets in/s | XDP drops/s | L7 CPU | L7 RSS | Probes OK (HTTP / HTTPS / HTTP/3) |
 | --- | --- | --- | --- | --- | --- |

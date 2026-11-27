@@ -1,4 +1,6 @@
-PREFIX ?= /usr/local
+PREFIX  ?= /usr/local
+SBINDIR ?= $(PREFIX)/sbin
+CONFDIR ?= /etc/ditchddos
 
 # Empty in a source checkout; 1 inside an archive produced by `make package`.
 PREBUILT        := $(if $(wildcard ditchddos-l3/src),,1)
@@ -29,14 +31,27 @@ endif
 install: install-l3 install-l7
 
 install-l3:
-	$(MAKE) -C ditchddos-l3 install PREFIX=$(PREFIX) $(L3_INSTALL_ARGS)
+	$(MAKE) -C ditchddos-l3 install PREFIX=$(PREFIX) CONFDIR=$(CONFDIR) $(L3_INSTALL_ARGS)
+	$(MAKE) install-emergency
 
 install-l7:
-	$(MAKE) -C ditchddos-l7 install PREFIX=$(PREFIX) $(L7_INSTALL_ARGS)
+	$(MAKE) -C ditchddos-l7 install PREFIX=$(PREFIX) CONFDIR=$(CONFDIR) $(L7_INSTALL_ARGS)
+	$(MAKE) install-emergency
+
+# The console switch that turns all filtering off; see scripts/ditchddos-emergency.
+install-emergency:
+	install -d $(DESTDIR)$(SBINDIR)
+	sed -e 's|@BINDIR@|$(PREFIX)/bin|g' -e 's|@CONFDIR@|$(CONFDIR)|g' scripts/ditchddos-emergency \
+		>$(DESTDIR)$(SBINDIR)/ditchddos-emergency
+	chmod 755 $(DESTDIR)$(SBINDIR)/ditchddos-emergency
+	ln -sf ditchddos-emergency $(DESTDIR)$(SBINDIR)/ditchddos-off
+	ln -sf ditchddos-emergency $(DESTDIR)$(SBINDIR)/ditchddos-on
 
 uninstall:
 	$(MAKE) -C ditchddos-l7 uninstall PREFIX=$(PREFIX)
 	$(MAKE) -C ditchddos-l3 uninstall PREFIX=$(PREFIX)
+	rm -f $(DESTDIR)$(SBINDIR)/ditchddos-emergency $(DESTDIR)$(SBINDIR)/ditchddos-off \
+		$(DESTDIR)$(SBINDIR)/ditchddos-on
 
 ifeq ($(PREBUILT),)
 PYTHON ?= python3
@@ -70,8 +85,10 @@ package:
 	$(MAKE) -C ditchddos-l3 BUILD=$(L3_BUILD) LIBBPF=bundled PREFIX=$(PREFIX) all
 	$(MAKE) -C ditchddos-l7 TARGET_DIR=$(L7_TARGET) all
 	rm -rf $(STAGE)
-	mkdir -p $(STAGE)/ditchddos-l3/build $(STAGE)/ditchddos-l3/systemd $(STAGE)/ditchddos-l7/systemd
+	mkdir -p $(STAGE)/ditchddos-l3/build $(STAGE)/ditchddos-l3/systemd $(STAGE)/ditchddos-l7/systemd \
+		$(STAGE)/scripts
 	cp Makefile $(STAGE)/Makefile
+	cp scripts/ditchddos-emergency $(STAGE)/scripts/
 	echo '$(VERSION)' >$(STAGE)/VERSION
 	cp ditchddos-l3/Makefile $(STAGE)/ditchddos-l3/
 	cp ditchddos-l3/systemd/ditchddos-xdp@.service $(STAGE)/ditchddos-l3/systemd/
@@ -90,6 +107,8 @@ package:
 # Builds the package inside a container of the server's distribution, so its glibc matches.
 # DISTRO is any Debian or Ubuntu image, such as debian:12, debian:13 or ubuntu:24.04.
 CONTAINER ?= $(shell command -v podman || command -v docker)
+# The toolchain release.yml builds with, so that a package built here matches a release.
+RUST_TOOLCHAIN ?= 1.100.0
 DISTRO    ?= debian:12
 DISTRO_TAG = $(subst :,-,$(DISTRO))
 
@@ -99,13 +118,15 @@ package-container:
 		-v ditchddos-cargo:/root/.cargo -v ditchddos-rustup:/root/.rustup \
 		-e DEBIAN_FRONTEND=noninteractive $(DISTRO) sh -euc '\
 		apt-get update -qq; \
-		apt-get install -y -qq --no-install-recommends clang llvm make gcc libc6-dev libelf-dev \
+		apt-get install -y -qq --no-install-recommends make gcc libc6-dev libelf-dev \
 			zlib1g-dev pkg-config curl ca-certificates >/dev/null; \
-		[ -x /root/.cargo/bin/cargo ] || curl -sSf https://sh.rustup.rs | \
-			sh -s -- -y -q --profile minimal; \
+		sh scripts/install-clang.sh; \
+		[ -x /root/.cargo/bin/rustup ] || curl -sSf https://sh.rustup.rs | \
+			sh -s -- -y -q --profile minimal --default-toolchain none; \
 		export PATH=/root/.cargo/bin:$$PATH; \
+		rustup toolchain install -q --profile minimal $(RUST_TOOLCHAIN) && rustup default $(RUST_TOOLCHAIN); \
 		trap "chown -R $(shell id -u):$(shell id -g) ditchddos-l3/build ditchddos-l7/target $(PKGDIR) 2>/dev/null || true" EXIT; \
 		make package VERSION=$(VERSION) TAG=$(DISTRO_TAG) PREFIX=$(PREFIX) ARCH=$(ARCH) PKGDIR=$(PKGDIR)'
 endif
 
-.PHONY: all build-l3 build-l7 install install-l3 install-l7 uninstall clean map dist package package-container
+.PHONY: all build-l3 build-l7 install install-l3 install-l7 install-emergency uninstall clean map dist package package-container

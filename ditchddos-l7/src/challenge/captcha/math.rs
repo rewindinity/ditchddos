@@ -16,24 +16,31 @@ static POLICY: LazyLock<HeaderValue> = LazyLock::new(|| script_policy(None, None
 /// Splits the equation into shuffled characters that only one-time CSS puts back in order, among
 /// decoys that it hides, so the source alone does not read as an equation.
 fn split_equation(equation: &str, rng: &mut Entropy) -> (String, String) {
-    let visible = equation.chars().filter(|ch| *ch != ' ').count();
-    let mut spans = Vec::with_capacity(visible + DECOYS);
+    let shown: String = equation.chars().filter(|ch| *ch != ' ').collect();
+    let mut spans = Vec::with_capacity(shown.len() + DECOYS);
     let mut style = String::new();
 
-    for (order, ch) in equation.chars().filter(|ch| *ch != ' ').enumerate() {
+    for (order, ch) in shown.chars().enumerate() {
         let class = rng.class_name();
         let _ = write!(style, ".{class}{{order:{order}}}");
-        spans.push(format!(r#"<i class="{class}">{ch}</i>"#));
+        spans.push((ch, format!(r#"<i class="{class}">{ch}</i>"#)));
     }
     for _ in 0..DECOYS {
         let class = rng.class_name();
         let ch = char::from(DECOY_CHARS[rng.below(DECOY_CHARS.len())]);
         let _ = write!(style, ".{class}{{display:none}}");
-        spans.push(format!(r#"<i class="{class}">{ch}</i>"#));
+        spans.push((ch, format!(r#"<i class="{class}">{ch}</i>"#)));
     }
 
-    rng.shuffle(&mut spans);
-    (spans.concat(), style)
+    // A shuffle that leaves the equation's characters in a row would let the source alone be read.
+    for _ in 0..16 {
+        rng.shuffle(&mut spans);
+        let source: String = spans.iter().map(|(ch, _)| *ch).collect();
+        if !source.contains(&shown) {
+            break;
+        }
+    }
+    (spans.into_iter().map(|(_, span)| span).collect(), style)
 }
 
 pub(super) fn puzzle(rng: &mut Entropy, l: &Locale) -> Puzzle {
