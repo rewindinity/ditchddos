@@ -1,0 +1,209 @@
+#!/bin/sh
+# Emergency switch for the provider's console (VNC, serial): turns every DitchDDoS filter off at
+# once, or back on. It needs no network, no running L7 and no panel.
+#
+#   ditchddos-emergency off      detach XDP from every interface and make L7 filter nothing
+#   ditchddos-emergency on       attach XDP again and let L7 filter again
+#   ditchddos-emergency status   show what filters now
+#
+# `ditchddos-off` and `ditchddos-on` are short names for the first two.
+#
+# Off lasts across restarts and reboots: the marker file keeps the XDP units from starting and
+# tells L7 to bypass its filters, until `on` removes it.
+
+set -u
+
+BINDIR="@BINDIR@"
+CONFDIR="@CONFDIR@"
+PIN_DIR="/sys/fs/bpf/ditchddos"
+MARKER="$CONFDIR/emergency-off"
+UNITDIR="/etc/systemd/system"
+
+say() { printf '%s\n' "$*"; }
+warn() { printf 'warning: %s\n' "$*" >&2; }
+die() {
+	printf 'error: %s\n' "$*" >&2
+	exit 1
+}
+
+need_root() {
+	[ "$(id -u)" -eq 0 ] || die "run as root (sudo $0 $*)"
+}
+
+usage() {
+	cat <<EOF
+Usage: ditchddos-emergency off | on | status
+
+  off     stop all filtering now: XDP is detached from every interface, and L7 keeps serving
+          but applies no WAF rule, challenge, ban or per-address limit. Stays off after reboots.
+  on      undo off: start the XDP filter on the interfaces it ran on, and filter in L7 again.
+  status  show whether the bypass is on and where XDP is attached.
+EOF
+}
+
+# Bounded, so that a stuck systemd or loader cannot hang the console.
+run() {
+	if command -v timeout >/dev/null 2>&1; then
+		timeout 20 "$@"
+	else
+		"$@"
+	fi
+}
+
+xdp_units_active() {
+	command -v systemctl >/dev/null 2>&1 || return 0
+	systemctl list-units --type=service --state=active,activating,reloading --plain --no-legend \
+		'ditchddos-xdp@*' 2>/dev/null | awk '{print $1}'
+}
+
+xdp_units_enabled() {
+	for link in "$UNITDIR"/*.wants/ditchddos-xdp@*.service "$UNITDIR"/*.requires/ditchddos-xdp@*.service; do
+		[ -L "$link" ] && basename "$link"
+	done | sort -u
+}
+
+# Interfaces that run a DitchDDoS program now, as the kernel reports it.
+interfaces_filtered() {
+	command -v ip >/dev/null 2>&1 || return 0
+	ip -d -o link show 2>/dev/null | awk '
+		/prog\/xdp/ && (/name xdp_filter/ || !/ name /) {
+			name = $2; sub(/:$/, "", name); sub(/@.*/, "", name); print name
+		}'
+}
+
+# Pre-6.6 kernels run the SYN proxy helpers as clsact filters; ditchddos-xdp detach removes them,
+# and this removes what is left when the loader itself is missing or broken.
+remove_tc_filters() {
+	command -v tc >/dev/null 2>&1 || return 0
+	for dev in $(ip -o link show 2>/dev/null | awk -F': ' '{sub(/@.*/, "", $2); print $2}'); do
+		for hook in ingress egress; do
+			tc filter show dev "$dev" "$hook" 2>/dev/null | awk '
+				/tc_synproxy_(ingress|egress)/ {
+					for (i = 1; i < NF; i++) if ($i == "pref") print $(i + 1)
+				}' | sort -u | while read -r pref; do
+				tc filter del dev "$dev" "$hook" pref "$pref" 2>/dev/null &&
+					say "removed the leftover $hook filter on $dev"
+			done
+		done
+	done
+}
+
+cmd_off() {
+	need_root off
+	# Written first, so that a reboot in the middle still comes back unfiltered.
+	units="$(xdp_units_active)"
+	previous=""
+	[ -f "$MARKER" ] && previous="$(sed -n 's/^unit=//p' "$MARKER")"
+	mkdir -p "$CONFDIR" 2>/dev/null
+	if {
+		say "# Written by ditchddos-emergency off; ditchddos-emergency on removes it."
+		say "since=$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+		say "by=${SUDO_USER:-$(id -un)}"
+		printf '%s\n%s\n' "$previous" "$units" | sed '/^$/d' | sort -u | sed 's/^/unit=/'
+	} >"$MARKER.tmp" && mv -f "$MARKER.tmp" "$MARKER"; then
+		chmod 0644 "$MARKER" 2>/dev/null
+		say "L7: filtering bypassed within a second (marker $MARKER)"
+	else
+		warn "could not write $MARKER: L7 keeps filtering, and XDP comes back after a reboot"
+	fi
+
+	for unit in $units; do
+		if run systemctl stop "$unit"; then
+			say "XDP: stopped $unit"
+		else
+			warn "systemctl stop $unit failed; detaching directly"
+		fi
+	done
+	if [ -x "$BINDIR/ditchddos-xdp" ] && [ -d "$PIN_DIR" ]; then
+		run "$BINDIR/ditchddos-xdp" detach >/dev/null 2>&1 || warn "ditchddos-xdp detach reported an error"
+	fi
+	# A link exists for as long as its pin, so removing the pins detaches even without the loader.
+	if [ -d "$PIN_DIR" ]; then
+		for pin in "$PIN_DIR"/link_* "$PIN_DIR"/tc_in_* "$PIN_DIR"/tc_eg_*; do
+			[ -e "$pin" ] && rm -f "$pin" && say "XDP: removed $(basename "$pin")"
+		done
+	fi
+	remove_tc_filters
+
+	left="$(interfaces_filtered)"
+	if [ -n "$left" ]; then
+		for dev in $left; do
+			ip link set dev "$dev" xdp off 2>/dev/null && say "XDP: forced off on $dev"
+		done
+		left="$(interfaces_filtered)"
+	fi
+	if [ -n "$left" ]; then
+		warn "XDP still runs on: $left (try: ip link set dev <iface> xdpgeneric off; or reboot)"
+		exit 1
+	fi
+	say "XDP: no interface is filtered"
+	say ""
+	say "All filtering is off and stays off after a reboot. Undo with: ditchddos-emergency on"
+	say "If a site still fails, restart L7 (systemctl restart ditchddos); it comes back unfiltered."
+	say "Bans are kept, and on enforces them again: if one locked you out, lift it before on with"
+	say "  ditchddos-xdp unban <your-address>"
+}
+
+cmd_on() {
+	need_root on
+	units=""
+	[ -f "$MARKER" ] && units="$(sed -n 's/^unit=//p' "$MARKER")"
+	units="$(printf '%s\n%s\n' "$units" "$(xdp_units_enabled)" | sed '/^$/d' | sort -u)"
+	if [ -f "$MARKER" ]; then
+		rm -f "$MARKER" || die "could not remove $MARKER"
+		say "L7: filtering again within a second"
+	else
+		say "L7: the bypass was not on"
+	fi
+	for unit in $units; do
+		if run systemctl start "$unit"; then
+			say "XDP: started $unit"
+		else
+			warn "$unit did not start; see journalctl -u $unit"
+		fi
+	done
+	[ -n "$units" ] || say "XDP: no instance to start (none was running or enabled)"
+	cmd_status
+	say ""
+	say "Bans apply again, including one that may have locked you out. From this console:"
+	say "  ditchddos-xdp bans                    what is banned"
+	say "  ditchddos-xdp unban <your-address>    let yourself in"
+	say "Then add your address to the trusted networks (panel: Firewall, Trusted networks), which"
+	say "no ban, list or feed can cover."
+}
+
+cmd_status() {
+	if [ -f "$MARKER" ]; then
+		say "Emergency bypass: ON since $(sed -n 's/^since=//p' "$MARKER") (by $(sed -n 's/^by=//p' "$MARKER"))"
+	else
+		say "Emergency bypass: off"
+	fi
+	filtered="$(interfaces_filtered)"
+	say "XDP attached on: ${filtered:-none}"
+	for unit in $(xdp_units_enabled); do
+		state="$(systemctl is-active "$unit" 2>/dev/null)"
+		say "  $unit: ${state:-unknown}"
+	done
+	if command -v systemctl >/dev/null 2>&1; then
+		say "L7 (ditchddos.service): $(systemctl is-active ditchddos.service 2>/dev/null)"
+	fi
+	if [ -f "$CONFDIR/state/xdp-unavailable" ]; then
+		say "L7 started without the XDP maps: $(head -n1 "$CONFDIR/state/xdp-unavailable")"
+	fi
+}
+
+case "$(basename "$0")" in
+ditchddos-off) set -- off ;;
+ditchddos-on) set -- on ;;
+esac
+
+case "${1:-}" in
+off) cmd_off ;;
+on) cmd_on ;;
+status) cmd_status ;;
+-h | --help | help) usage ;;
+*)
+	usage >&2
+	exit 2
+	;;
+esac
