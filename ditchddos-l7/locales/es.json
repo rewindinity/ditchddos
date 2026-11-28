@@ -2836,6 +2836,8 @@
     "{subject} (ended)": "{subject} (terminado)",
     "{subject} (ongoing)": "{subject} (en curso)",
     "Without JavaScript this check needs a puzzle instead.": "Sin JavaScript, esta comprobación necesita en su lugar un rompecabezas.",
-    "Solve a puzzle": "Resolver un rompecabezas"
+    "Solve a puzzle": "Resolver un rompecabezas",
+    "XDP does not cover every interface on {node}": "XDP no cubre todas las interfaces de {node}",
+    "XDP filters, but {interfaces} has an address and no XDP program, so L7 also checks bans for traffic arriving there. Attach XDP to it, or list it under Internal interfaces on the XDP filtering page if no outside traffic arrives on it.": "XDP filtra, pero {interfaces} tiene una dirección y ningún programa XDP, así que L7 también comprueba los bloqueos del tráfico que llega allí. Conecte XDP a ella o añádala en Interfaces internas en la página de filtrado XDP si no le llega tráfico exterior."
   }
 }

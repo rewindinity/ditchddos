@@ -1286,12 +1286,23 @@ impl Book {
                     if health.xdp_polls >= FAILING_POLLS && !health.xdp_alerted {
                         health.xdp_alerted = true;
                         let name = name.clone();
-                        outgoing.push(alert(NotificationEvent::XdpNotEnforced, None, COLOR_ALERT, true, move |l| {
-                            (
-                                l.trf("XDP is not filtering on {node}", &[("node", &name)]),
-                                l.tr("No XDP program is attached, or it no longer reads the pinned maps. L7 rejects banned clients itself until it is attached again.").to_owned(),
-                            )
-                        }));
+                        if report.xdp_uncovered.is_empty() {
+                            outgoing.push(alert(NotificationEvent::XdpNotEnforced, None, COLOR_ALERT, true, move |l| {
+                                (
+                                    l.trf("XDP is not filtering on {node}", &[("node", &name)]),
+                                    l.tr("No XDP program is attached, or it no longer reads the pinned maps. L7 rejects banned clients itself until it is attached again.").to_owned(),
+                                )
+                            }));
+                        } else {
+                            // XDP filters there, so this is no outage and mentions nobody.
+                            let interfaces = report.xdp_uncovered.join(", ");
+                            outgoing.push(alert(NotificationEvent::XdpNotEnforced, None, COLOR_WARNING, false, move |l| {
+                                (
+                                    l.trf("XDP does not cover every interface on {node}", &[("node", &name)]),
+                                    l.trf("XDP filters, but {interfaces} has an address and no XDP program, so L7 also checks bans for traffic arriving there. Attach XDP to it, or list it under Internal interfaces on the XDP filtering page if no outside traffic arrives on it.", &[("interfaces", &interfaces)]),
+                                )
+                            }));
+                        }
                     } else if report.xdp_enforced == Some(true)
                         && std::mem::take(&mut health.xdp_alerted)
                     {
@@ -1925,6 +1936,7 @@ mod tests {
                 incidents,
                 xdp_active: false,
                 xdp_enforced: None,
+                xdp_uncovered: Vec::new(),
                 telemetry_failing: false,
                 certificates: Vec::new(),
                 custom_certificates: Vec::new(),
@@ -2189,6 +2201,37 @@ mod tests {
             ]
         );
         assert!(book.node_alerts(&config, &[failing], &[], 3).is_empty());
+    }
+
+    #[test]
+    fn xdp_missing_one_interface_warns_without_calling_it_an_outage() {
+        let mut book = Book::default();
+        let config = config();
+        let mut partial = report("edge-1", Vec::new());
+        if let Ok(report) = &mut partial.1 {
+            report.xdp_active = true;
+            report.xdp_enforced = Some(false);
+            report.xdp_uncovered = vec!["wg0".to_string()];
+        }
+
+        assert!(
+            book.node_alerts(&config, &[partial.clone()], &[], 1)
+                .is_empty()
+        );
+        let fired = book.node_alerts(&config, &[partial], &[], 2);
+        assert_eq!(fired.len(), 1);
+        let message = (fired[0].message)(crate::i18n::source());
+        assert_eq!(
+            message.title,
+            "XDP does not cover every interface on edge\\-1"
+        );
+        assert!(
+            message.description.contains("wg0"),
+            "{}",
+            message.description
+        );
+        assert_eq!(message.color, COLOR_WARNING);
+        assert!(!message.mention);
     }
 
     #[test]

@@ -2836,6 +2836,8 @@
     "{subject} (ended)": "{subject} (завершено)",
     "{subject} (ongoing)": "{subject} (продолжается)",
     "Without JavaScript this check needs a puzzle instead.": "Без JavaScript для этой проверки нужна головоломка.",
-    "Solve a puzzle": "Решить головоломку"
+    "Solve a puzzle": "Решить головоломку",
+    "XDP does not cover every interface on {node}": "XDP покрывает не все интерфейсы на {node}",
+    "XDP filters, but {interfaces} has an address and no XDP program, so L7 also checks bans for traffic arriving there. Attach XDP to it, or list it under Internal interfaces on the XDP filtering page if no outside traffic arrives on it.": "XDP фильтрует, но у {interfaces} есть адрес и нет программы XDP, поэтому L7 также проверяет баны для трафика, приходящего туда. Подключите к нему XDP или добавьте его во внутренние интерфейсы на странице фильтрации XDP, если внешний трафик туда не приходит."
   }
 }
