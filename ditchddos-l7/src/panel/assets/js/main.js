@@ -2,7 +2,7 @@ import { ApiError, api } from "./api.js";
 import { clear, el, icon } from "./dom.js";
 import { getPasskey, passkeyError, passkeysAvailable } from "./passkey.js";
 import { language, LANGUAGES, t, tn } from "./i18n.js";
-import { adopt, choose, chooseLanguage, current } from "./theme.js";
+import { adopt, choose, chooseLanguage, current, darkVariant } from "./theme.js";
 import { confirmDialog, failure, field, input, pill, select } from "./ui.js";
 import * as account from "./views/account.js";
 import * as activity from "./views/activity.js";
@@ -274,14 +274,14 @@ function shell(session) {
     type: "button",
     onclick: async () => {
       try {
-        await choose({ theme: current().theme === "dark" ? "light" : "dark" });
+        await choose({ theme: current().theme === "light" ? darkVariant() : "light" });
       } catch (err) {
         failure(err);
       }
     },
   });
   const drawThemeButton = () => {
-    const dark = current().theme === "dark";
+    const dark = current().theme !== "light";
     const label = dark ? t("Switch to light mode") : t("Switch to dark mode");
     themeButton.replaceChildren(icon(dark ? "bx-sun" : "bx-moon"));
     themeButton.title = label;

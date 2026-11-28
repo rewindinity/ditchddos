@@ -144,6 +144,7 @@ impl DitchConfig {
             xdp: XdpConfig {
                 bpf_pin_dir: local.xdp.bpf_pin_dir.clone(),
                 node_limits: local.xdp.node_limits.clone(),
+                internal_interfaces: local.xdp.internal_interfaces.clone(),
                 ..self.xdp
             },
             notifications: super::NotificationsConfig {
@@ -306,9 +307,9 @@ pub struct Ipv6Config {
     pub network_prefix: u8,
     /// `0` turns the wider count off.
     pub network_factor: u64,
-    /// Node setting: the panel, metrics and cluster listeners on `0.0.0.0` also take IPv6 on one
-    /// dual-stack socket, and upstreams, feeds and notifications dial IPv6 first. The public HTTP,
-    /// HTTPS and QUIC listeners take IPv6 either way. Listeners need a restart.
+    /// Node setting: the metrics and cluster listeners on `0.0.0.0` also take IPv6 on one
+    /// dual-stack socket, and upstreams, feeds and notifications dial IPv6 first. The panel and the
+    /// public HTTP, HTTPS and QUIC listeners take IPv6 either way. Listeners need a restart.
     pub prefer: bool,
 }
 
@@ -1817,6 +1818,10 @@ pub struct PanelConfig {
     /// so an SSH tunnel still reaches a panel this shuts out.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub allowed_networks: Vec<String>,
+    /// HTTP/3 on UDP at the panel's port, announced with `Alt-Svc`. Only for a TLS panel. A node
+    /// setting that needs a restart.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub http3: bool,
 }
 
 impl Default for PanelConfig {
@@ -1834,6 +1839,7 @@ impl Default for PanelConfig {
             backups: super::BackupScheduleConfig::default(),
             passkeys: Vec::new(),
             allowed_networks: Vec::new(),
+            http3: false,
         }
     }
 }
@@ -1854,6 +1860,7 @@ impl std::fmt::Debug for PanelConfig {
             .field("backups", &self.backups)
             .field("passkeys", &self.passkeys.len())
             .field("allowed_networks", &self.allowed_networks)
+            .field("http3", &self.http3)
             .finish()
     }
 }
@@ -2086,6 +2093,62 @@ pub struct XdpConfig {
     pub firewall: Option<super::FirewallConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub protocols: Option<super::ProtocolsConfig>,
+    /// Interfaces that carry no traffic from outside, such as container bridges. XDP need not run
+    /// on them for L7 to leave bans and XDP-only lists to it. A trailing `*` matches any rest of
+    /// the name. A node setting.
+    pub internal_interfaces: Vec<String>,
+}
+
+/// Container and VM bridges and their veth ends: what arrives there was already filtered on the
+/// interface that brought it to the host, or comes from the host's own containers.
+#[must_use]
+pub fn default_internal_interfaces() -> Vec<String> {
+    [
+        "docker0", "br-*", "veth*", "virbr*", "cni*", "cali*", "flannel*", "cilium_*", "lxcbr*",
+        "lxdbr*", "podman*", "kube-*",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
+}
+
+/// Trimmed and deduplicated; refuses what no interface name could match.
+pub fn clean_interface_patterns(patterns: Vec<String>) -> Result<Vec<String>, String> {
+    let mut cleaned: Vec<String> = Vec::with_capacity(patterns.len());
+    for pattern in patterns {
+        let pattern = pattern.trim();
+        if pattern.is_empty() {
+            continue;
+        }
+        let name = pattern.strip_suffix('*').unwrap_or(pattern);
+        // IFNAMSIZ is 16 with the NUL.
+        if name.len() > 15
+            || !name.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'@')
+            })
+        {
+            return Err(format!(
+                "`{pattern}` is not an interface name or a name ending in *"
+            ));
+        }
+        if !cleaned.iter().any(|known| known == pattern) {
+            cleaned.push(pattern.to_owned());
+        }
+    }
+    if cleaned.len() > 64 {
+        return Err("at most 64 internal interface names".into());
+    }
+    Ok(cleaned)
+}
+
+#[must_use]
+pub fn interface_matches(patterns: &[String], name: &str) -> bool {
+    patterns
+        .iter()
+        .any(|pattern| match pattern.strip_suffix('*') {
+            Some(prefix) => name.starts_with(prefix),
+            None => pattern == name,
+        })
 }
 
 impl XdpConfig {
@@ -2127,6 +2190,7 @@ impl Default for XdpConfig {
             under_attack: super::XdpUnderAttackConfig::default(),
             firewall: None,
             protocols: None,
+            internal_interfaces: default_internal_interfaces(),
         }
     }
 }
@@ -2646,5 +2710,44 @@ mod tests {
 
         assert!(parse_error_pages(r#"{ "mode": "custom_html" }"#).is_err());
         assert!(parse_error_pages(r#"{ "mode": "nope" }"#).is_err());
+    }
+
+    #[test]
+    fn a_config_from_before_internal_interfaces_and_panel_http3_keeps_its_behaviour() {
+        let config: DitchConfig = serde_json::from_str(
+            r#"{ "node_id": "edge-1", "xdp": { "preset_geoblock": true }, "panel": { "session_ttl_secs": 600 } }"#,
+        )
+        .expect("old shape");
+        assert_eq!(
+            config.xdp.internal_interfaces,
+            default_internal_interfaces()
+        );
+        assert!(!config.panel.http3);
+        let saved = serde_json::to_value(&config).expect("serialize");
+        assert!(saved["panel"].get("http3").is_none());
+    }
+
+    #[test]
+    fn internal_interface_patterns_match_whole_names_or_a_prefix() {
+        let patterns = default_internal_interfaces();
+        for internal in ["docker0", "br-3f2a9c1d", "veth12ab", "virbr0", "cni0"] {
+            assert!(interface_matches(&patterns, internal), "{internal}");
+        }
+        for outside in ["eth0", "ens3", "wg0", "docker1", "enp1s0", "bond0"] {
+            assert!(!interface_matches(&patterns, outside), "{outside}");
+        }
+
+        assert_eq!(
+            clean_interface_patterns(vec![
+                " wg0 ".into(),
+                String::new(),
+                "wg0".into(),
+                "tap*".into()
+            ]),
+            Ok(vec!["wg0".to_string(), "tap*".to_string()])
+        );
+        assert!(clean_interface_patterns(vec!["eth 0".into()]).is_err());
+        assert!(clean_interface_patterns(vec!["a-name-far-too-long".into()]).is_err());
+        assert!(clean_interface_patterns(vec!["*eth".into()]).is_err());
     }
 }

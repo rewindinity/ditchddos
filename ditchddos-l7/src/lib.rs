@@ -146,7 +146,10 @@ impl RuntimeContext {
             let opened = open_xdp_maps(&layout, &bpf_pin_dir);
             note_xdp_unavailable(&layout, opened.as_ref().err());
             match opened {
-                Ok(maps) => Some(maps),
+                Ok(maps) => {
+                    maps.set_internal_interfaces(&config_engine.load().xdp.internal_interfaces);
+                    Some(maps)
+                }
                 Err(err) => {
                     let marker = layout.emergency_marker();
                     if marker.exists() {

@@ -180,6 +180,8 @@ pub struct PanelServer {
     sampler: JoinHandle<()>,
     restore_points: JoinHandle<()>,
     firewall_watch: JoinHandle<()>,
+    /// HTTP/3 on the panel's UDP port, when `panel.http3` is on for a TLS panel.
+    h3: Option<JoinHandle<()>>,
     notifier: NotifierService,
     tls: Option<tls::TlsRefresh>,
 }
@@ -235,7 +237,9 @@ impl PanelServer {
             None => None,
         };
 
-        let listener = crate::net::listen(requested, config.ipv6.prefer)
+        // On 0.0.0.0 the panel takes IPv6 too, as the public listeners do; `allowed_networks`
+        // covers both families.
+        let listener = crate::net::listen(requested, true)
             .await
             .map_err(|source| PanelError::Bind {
                 addr: requested,
@@ -315,19 +319,50 @@ impl PanelServer {
         let restore_points =
             restore_points::spawn_schedule(Arc::clone(&panel), shutdown_rx.clone());
         let firewall_watch = xdp::spawn_firewall_watch(Arc::clone(&panel), shutdown_rx.clone());
+        let quic = match &panel_tls {
+            Some(panel_tls) if config.panel.http3 => panel_quic_endpoint(panel_tls, addr),
+            _ => None,
+        };
+        let alt_svc = quic.as_ref().and_then(|_| {
+            http::HeaderValue::from_str(&format!("h3=\":{}\"; ma=86400", addr.port())).ok()
+        });
+        let handler = move |req, peer| {
+            let panel = Arc::clone(&panel);
+            let alt_svc = alt_svc.clone();
+            async move {
+                let mut response = panel.handle(req, peer).await;
+                if let Some(alt_svc) = alt_svc {
+                    response
+                        .headers_mut()
+                        .insert(http::header::ALT_SVC, alt_svc);
+                }
+                response
+            }
+        };
+        let h3 = quic.map(|endpoint| {
+            tokio::spawn(crate::server::admin_h3::run_admin_h3_listener(
+                endpoint,
+                limits,
+                Some(Arc::clone(&admission)),
+                shutdown_rx.clone(),
+                handler.clone(),
+            ))
+        });
         let task = tokio::spawn(run_admin_listener(
             listener,
             acceptor,
             limits,
             Some(admission),
             shutdown_rx,
-            move |req, peer| {
-                let panel = Arc::clone(&panel);
-                async move { panel.handle(req, peer).await }
-            },
+            handler,
         ));
 
-        info!(%addr, tls = acceptor_label(panel_tls.is_some()), "Management panel listening");
+        info!(
+            %addr,
+            tls = acceptor_label(panel_tls.is_some()),
+            http3 = h3.is_some(),
+            "Management panel listening"
+        );
         Ok(Self {
             addr,
             shutdown,
@@ -335,6 +370,7 @@ impl PanelServer {
             sampler,
             restore_points,
             firewall_watch,
+            h3,
             notifier: notifier_service,
             tls: panel_tls.map(|panel_tls| panel_tls.spawn(context_engine)),
         })
@@ -351,9 +387,35 @@ impl PanelServer {
         let _ = self.sampler.await;
         let _ = self.restore_points.await;
         let _ = self.firewall_watch.await;
+        if let Some(h3) = self.h3 {
+            let _ = h3.await;
+        }
         self.notifier.shutdown().await;
         if let Some(tls) = self.tls {
             tls.shutdown().await;
+        }
+    }
+}
+
+/// A port taken on UDP leaves the panel on TCP alone, as a busy metrics port does.
+fn panel_quic_endpoint(panel_tls: &tls::PanelTls, addr: SocketAddr) -> Option<quinn::Endpoint> {
+    let opened = panel_tls
+        .quic_config()
+        .map_err(std::io::Error::other)
+        .and_then(|config| {
+            let socket = crate::net::bind_udp(addr, true)?;
+            quinn::Endpoint::new(
+                quinn::EndpointConfig::default(),
+                Some(config),
+                socket,
+                Arc::new(quinn::TokioRuntime),
+            )
+        });
+    match opened {
+        Ok(endpoint) => Some(endpoint),
+        Err(err) => {
+            warn!(%addr, %err, "The panel could not open its HTTP/3 port, so it serves HTTP/1.1 and HTTP/2 only");
+            None
         }
     }
 }

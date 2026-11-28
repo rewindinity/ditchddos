@@ -3,6 +3,7 @@ import { chosenLanguage, language, LANGUAGES, rememberLanguage, t } from "./i18n
 
 export const THEMES = [
   ["dark", t("Dark")],
+  ["oled", t("Dark OLED")],
   ["light", t("Light")],
 ];
 export const ACCENTS = [
@@ -36,10 +37,20 @@ export function current() {
   };
 }
 
+// Which dark theme the light/dark switch in the top bar returns to.
+export function darkVariant() {
+  try {
+    return localStorage.getItem("ditch.dark") === "oled" ? "oled" : "dark";
+  } catch {
+    return root.dataset.theme === "oled" ? "oled" : "dark";
+  }
+}
+
 function apply({ theme, accent, width }) {
   if (theme && THEMES.some(([value]) => value === theme)) {
     root.dataset.theme = theme;
     store("theme", theme);
+    if (theme !== "light") store("dark", theme);
   }
   if (accent && ACCENTS.some(([value]) => value === accent)) {
     root.dataset.accent = accent;

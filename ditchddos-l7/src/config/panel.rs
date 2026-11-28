@@ -6,6 +6,8 @@ use std::collections::BTreeMap;
 pub enum PanelTheme {
     #[default]
     Dark,
+    /// Black backgrounds for OLED screens.
+    Oled,
     Light,
 }
 

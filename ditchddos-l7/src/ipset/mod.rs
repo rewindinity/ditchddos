@@ -18,8 +18,8 @@ use ip_network::IpNetwork;
 pub use algebra::{RangeSet, range_to_networks};
 pub(crate) use parser::{CidrLine, classify_cidr_line};
 pub use parser::{
-    InvalidCidrLine, MAX_NODE_PREFIXES, MAX_SET_PREFIXES, ParsedCidrList, cidr_list_acceptable,
-    cidr_list_prefixes, parse_cidr_entry, parse_cidr_list, parse_range_entry,
+    InvalidCidrLine, MAX_FEED_PREFIXES, MAX_NODE_PREFIXES, MAX_SET_PREFIXES, ParsedCidrList,
+    cidr_list_acceptable, cidr_list_prefixes, parse_cidr_entry, parse_cidr_list, parse_range_entry,
 };
 pub use snapshot::{IpSetCategory, IpSetInfo, IpSetLookup, IpSetSnapshot};
 
@@ -564,7 +564,7 @@ fn parse_file(path: &Path) -> Result<ParsedCidrList, IpSetError> {
     if parsed.too_many_prefixes {
         return Err(IpSetError::TooManyPrefixes {
             path: path.to_path_buf(),
-            limit: MAX_SET_PREFIXES,
+            limit: MAX_FEED_PREFIXES,
         });
     }
 
@@ -609,10 +609,10 @@ pub(crate) fn read_networks_with(
             &text
         };
         let classified = classify_cidr_line(text);
-        if count + classified.cost() > MAX_SET_PREFIXES {
+        if count + classified.cost() > MAX_FEED_PREFIXES {
             return Err(IpSetError::TooManyPrefixes {
                 path: path.to_path_buf(),
-                limit: MAX_SET_PREFIXES,
+                limit: MAX_FEED_PREFIXES,
             });
         }
         match classified {

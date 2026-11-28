@@ -287,6 +287,14 @@ pub struct XdpStatus {
     pub loaded: bool,
     pub enforced: bool,
     pub interfaces: Vec<String>,
+    /// Interfaces with an address that the program is not attached to, apart from
+    /// `xdp.internal_interfaces`. Any of them leaves `enforced` off while `interfaces` is not empty.
+    #[serde(default)]
+    pub uncovered: Vec<String>,
+    /// The maps L7 opened are no longer the pinned ones: `ditchddos-xdp` was reloaded and L7
+    /// needs a restart to follow it.
+    #[serde(default)]
+    pub stale_maps: bool,
     /// How the kernel runs the program on each of `interfaces`, in the same order: `native` in the
     /// driver, `generic` after the kernel has built its packet buffer, `offload` on the NIC.
     #[serde(default)]
@@ -318,9 +326,16 @@ pub struct BanList {
     /// Every packet XDP dropped, including those of presets that keep no ban.
     #[serde(default)]
     pub dropped_total: u64,
-    /// `false` when no packets are being dropped for these bans, because they only exist in memory
-    /// or the XDP program is not attached to any interface. L7 then rejects their requests itself.
+    /// `false` when L7 rejects these bans itself: they only exist in memory, the XDP program is
+    /// not attached to any interface, or it misses one of `uncovered`.
     pub enforced: bool,
+    /// Where the program is attached; XDP drops the bans there whatever `enforced` says.
+    #[serde(default)]
+    pub interfaces: Vec<String>,
+    #[serde(default)]
+    pub uncovered: Vec<String>,
+    #[serde(default)]
+    pub stale_maps: bool,
     pub bans: Vec<BanRecord>,
 }
 
@@ -524,6 +539,9 @@ impl XdpControl for BanTable {
         BanList {
             total: self.inner.entries.len() as u64,
             enforced: false,
+            interfaces: Vec::new(),
+            uncovered: Vec::new(),
+            stale_maps: false,
             dropped_total: 0,
             bans,
         }

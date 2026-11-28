@@ -25,8 +25,14 @@ line is read as `.cidr` first and then as a table, JSON gives every quoted addre
 broader than `/8` or `/16` are left out. A `.cidr` upload is stored as it is. `"layers": ["xdp"]` on a malicious or GeoIP source keeps the list out of
 L7's table while XDP enforces it whole; L7 loads it again within a second when XDP stops, and keeps
 it on nodes with `trusted_proxies`, since XDP sees only the proxy there. XDP counts as enforcing only
-while it is attached to every up interface that holds an address: one left out would let its traffic
-past both layers, so L7 then keeps every set and checks bans itself, and logs the interfaces missing.
+while it is attached to every up interface that holds an address, apart from
+`xdp.internal_interfaces` (container bridges by default, see [xdp.md](xdp.md)): one left out would
+let its traffic past both layers, so L7 then keeps every set and checks bans itself, and logs the
+interfaces missing.
+
+A feed may hold up to 6,000,000 prefixes once aggregated (bitwire's list held about 3.9 to 4.7
+million in 2026); an uploaded or pushed set up to 2,000,000. All sets of a node together stay under
+8,000,000 in L7's table.
 
 `feeds.countries` fills `ipsets/geoip/<ISO>.cidr`:
 

@@ -104,18 +104,14 @@ impl XdpManager {
         self
     }
 
-    /// Returns after the first sync, so that a node filters before it serves.
+    /// Returns at once: the first sync runs in the background, while the pinned maps keep what the
+    /// last run wrote.
     pub async fn start(self) -> Result<(), XdpError> {
         let manager = Arc::new(self);
         let mut config_changes = manager.engine.subscribe();
         let mut set_changes = manager.ip_sets.subscribe();
         let mut manual_changes = manager.manual.subscribe();
         let mut attack_changes = manager.under_attack.subscribe();
-
-        let first = Arc::clone(&manager);
-        tokio::task::spawn_blocking(move || first.sync_and_log())
-            .await
-            .map_err(std::io::Error::other)??;
 
         let vouching = Arc::clone(&manager);
         crate::supervise::spawn_critical("XDP CIDR hint renewal", async move {
@@ -134,7 +130,16 @@ impl XdpManager {
             }
         });
 
+        // The pinned maps keep filtering with what the last run wrote, so the listeners need not
+        // wait for this: with millions of prefixes the trie walk alone takes tens of seconds.
         crate::supervise::spawn_critical("XDP set and ban sync", async move {
+            info!("Syncing the XDP sets with this node's lists");
+            let first = Arc::clone(&manager);
+            match tokio::task::spawn_blocking(move || first.sync_and_log()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => error!(%err, "Failed to sync the XDP sets"),
+                Err(err) => error!(%err, "The XDP sync task failed"),
+            }
             let mut ticks = tokio::time::interval(MANUAL_CHECK_INTERVAL);
             ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             ticks.tick().await;
@@ -164,6 +169,8 @@ impl XdpManager {
 
     fn sync_and_log(&self) -> Result<(), XdpError> {
         let started = Instant::now();
+        self.maps
+            .set_internal_interfaces(&self.engine.load().xdp.internal_interfaces);
         if let Err(err) = self.sync_limits() {
             error!(%err, "Failed to write the XDP limits");
         }

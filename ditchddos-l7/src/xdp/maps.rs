@@ -1291,6 +1291,8 @@ pub struct XdpMaps {
     enforcement_checked_ms: AtomicU64,
     /// The uncovered interfaces last warned about, so a lasting gap is logged once.
     uncovered_warned: Mutex<Vec<String>>,
+    /// `xdp.internal_interfaces`, set by [`super::XdpManager`] on every config change.
+    internal_interfaces: Mutex<Vec<String>>,
     origins: BanOrigins,
     l7_ban_keys: L7BanKeys,
     /// Written by [`super::XdpManager`] after every sync.
@@ -1389,6 +1391,7 @@ impl XdpMaps {
             opened_at: Instant::now(),
             enforcing: AtomicBool::new(false),
             uncovered_warned: Mutex::new(Vec::new()),
+            internal_interfaces: Mutex::new(crate::config::default_internal_interfaces()),
             enforcement_checked_ms: AtomicU64::new(0),
             prefix_bans: Mutex::new(()),
             prefix_vouched_ns: AtomicU64::new(0),
@@ -2407,6 +2410,21 @@ impl XdpMaps {
             .collect()
     }
 
+    /// The attached interfaces by name, and those with an address that XDP does not cover.
+    #[must_use]
+    pub fn coverage(&self) -> (Vec<String>, Vec<String>) {
+        let attached = self.attached_interfaces();
+        let uncovered = if attached.is_empty() {
+            Vec::new()
+        } else {
+            self.uncovered_interfaces(&attached)
+        };
+        (
+            attached.into_iter().map(sys::interface_name).collect(),
+            uncovered,
+        )
+    }
+
     #[must_use]
     pub fn pin_dir(&self) -> &Path {
         &self.pin_dir
@@ -2421,15 +2439,10 @@ impl XdpMaps {
     /// otherwise L7 keeps its own ban checks and the sets it would leave to XDP, for everyone.
     fn check_enforcement(&self) -> bool {
         let attached = self.attached_interfaces();
-        let uncovered: Vec<String> = if attached.is_empty() {
+        let uncovered = if attached.is_empty() {
             Vec::new()
         } else {
-            sys::addressed_interfaces()
-                .into_iter()
-                .filter(|name| {
-                    sys::interface_index(name).is_none_or(|index| !attached.contains(&index))
-                })
-                .collect()
+            self.uncovered_interfaces(&attached)
         };
         let enforcing =
             self.opened_maps_are_current() && !attached.is_empty() && uncovered.is_empty();
@@ -2449,6 +2462,33 @@ impl XdpMaps {
         drop(warned);
         self.enforcing.store(enforcing, Ordering::Relaxed);
         enforcing
+    }
+
+    pub fn set_internal_interfaces(&self, patterns: &[String]) {
+        let mut held = self
+            .internal_interfaces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if held.as_slice() != patterns {
+            *held = patterns.to_vec();
+        }
+    }
+
+    /// Interfaces with an address that the program is not attached to, leaving out the internal
+    /// ones; traffic arriving there would pass unfiltered.
+    fn uncovered_interfaces(&self, attached: &[u32]) -> Vec<String> {
+        let internal = self
+            .internal_interfaces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        sys::addressed_interfaces()
+            .into_iter()
+            .filter(|name| !crate::config::interface_matches(&internal, name))
+            .filter(|name| {
+                sys::interface_index(name).is_none_or(|index| !attached.contains(&index))
+            })
+            .collect()
     }
 
     /// The check opens pins and walks the pin directory, so it is refreshed off the request path and
@@ -2591,10 +2631,14 @@ impl BanSink for XdpMaps {
 
 impl XdpControl for XdpMaps {
     fn bans(&self, limit: usize) -> BanList {
+        let (interfaces, uncovered) = self.coverage();
         if limit == 0 {
             return BanList {
                 total: self.ban_summary().total,
                 enforced: self.check_enforcement(),
+                interfaces,
+                uncovered,
+                stale_maps: !self.opened_maps_are_current(),
                 dropped_total: self.dropped_packets().unwrap_or_else(|err| {
                     warn!(%err, "Failed to read the XDP drop counters");
                     0
@@ -2625,6 +2669,9 @@ impl XdpControl for XdpMaps {
         BanList {
             total,
             enforced: self.check_enforcement(),
+            interfaces,
+            uncovered,
+            stale_maps: !self.opened_maps_are_current(),
             dropped_total,
             bans,
         }
@@ -2632,9 +2679,16 @@ impl XdpControl for XdpMaps {
 
     fn status(&self) -> XdpStatus {
         let attached = self.attached();
+        let attached_indexes = self.attached_interfaces();
         let mut status = XdpStatus {
             loaded: true,
             enforced: self.check_enforcement(),
+            uncovered: if attached_indexes.is_empty() {
+                Vec::new()
+            } else {
+                self.uncovered_interfaces(&attached_indexes)
+            },
+            stale_maps: !self.opened_maps_are_current(),
             attach_modes: attached.iter().map(|(_, mode)| mode.to_string()).collect(),
             interfaces: attached.into_iter().map(|(name, _)| name).collect(),
             sync: self.sync_status(),

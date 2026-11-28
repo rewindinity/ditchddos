@@ -28,8 +28,13 @@ Ban lists are in [bans.md](bans.md); which IP sets XDP drops is set per set in
 
 ### `PUT /api/settings/xdp`
 
-Switches the XDP presets. Every field is required except `preset_asn`, which defaults to `true`.
-The current values are `xdp` in `GET /api/settings`.
+Switches the XDP presets. Every field is required except `preset_asn`, which defaults to `true`,
+and `internal_interfaces`, which is left as it is when absent. The current values are `xdp` in
+`GET /api/settings`.
+
+`internal_interfaces` (string[]) is this node's `xdp.internal_interfaces`: interface names, or
+prefixes ending in `*`, that need no XDP for the node to count as covered. `422` for a name with
+characters an interface name cannot hold, or for more than 64 entries.
 
 | Field | Drops |
 |---|---|
@@ -66,7 +71,7 @@ Reply: the body of `GET /api/settings`.
       "status": {
         "node_id": "edge-1",
         "status": {
-          "loaded": true, "enforced": true, "interfaces": ["eth0"], "attach_modes": ["native"],
+          "loaded": true, "enforced": true, "interfaces": ["eth0"], "attach_modes": ["native"], "uncovered": [], "stale_maps": false,
           "passed": [ { "…": "per preset" } ], "dropped": [ { "…": "per preset" } ],
           "limits": { "…": "values in force" }, "guard": { "…": "…" }, "amp_ports": [19, 53, 123],
           "sync": { "…": "per IP set" }, "synproxy": { "…": "…" }, "quic": { "…": "…" },
@@ -85,8 +90,9 @@ Reply: the body of `GET /api/settings`.
   `defaults` shows those values.
 - `trusted_effective` adds the panel and cluster addresses that are always trusted to
   `trusted_networks`.
-- Per node, `status.enforced` is `false` without an attached program, and `missing_maps` lists maps
-  an older L3 build lacks.
+- Per node, `status.enforced` is `false` without an attached program or while `uncovered` names an
+  interface with an address that has none (apart from `xdp.internal_interfaces`); XDP still drops
+  on `interfaces` then. `missing_maps` lists maps an older L3 build lacks.
 
 ## `PUT /api/xdp/limits`
 

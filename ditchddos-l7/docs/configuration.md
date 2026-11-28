@@ -95,11 +95,23 @@ DitchDDoS, never a client's `Forwarded`. `X-Forwarded-Port`, `X-Forwarded-Scheme
 pass only from a trusted proxy, and `X-Original-URL`, `X-Rewrite-URL` and `X-Original-Host` never,
 since proxies relay them as the client wrote them. A proxy domain's `pass_client_headers` lets named
 ones through from anyone. A request with a body that a reused backend connection drops is sent again
-on a new connection only for idempotent methods, or when none of it was written.
+on a new connection only for idempotent methods, or when none of it was written. The panel on
+`0.0.0.0` does the same, and `panel.allowed_networks` covers both families; `ipv6.prefer` only
+decides it for the metrics and cluster listeners.
 
 `panel.tls` is `{ "mode": "self_signed" }`, `{ "mode": "acme", "domain": … }` or
 `{ "mode": "custom", "cert_path": …, "key_path": … }`. A panel on an IP address takes `self_signed` or
-`custom`; a non-loopback panel without `tls` gets `self_signed`.
+`custom`; a non-loopback panel without `tls` gets `self_signed`. A TLS panel offers HTTP/2 and
+HTTP/1.1 through ALPN. `panel.http3` (off by default, needs a restart) also serves it over HTTP/3 on
+the same port number over UDP and announces that with `Alt-Svc`; the node's XDP firewall opens that
+UDP port, but any other firewall needs it opened by hand. QUIC clients must answer a `Retry` before
+the handshake, the allow list and connection caps apply as on TCP, and there is no 0-RTT. Browsers
+only switch to HTTP/3 for a certificate they trust, such as `acme`.
+
+`node_id` (default `default`) names the node in the panel, statistics, metrics, alerts and its
+`ditch_configs` row. Rename it under Settings, Node name (`PUT /api/settings/identity`): 1 to 64
+letters, digits, `-`, `_` or `.`. Rows already stored keep the old name, and a node configured from
+PostgreSQL gets a row under the new one. Restart the node so every part uses the new name.
 
 The panel guards itself, since no WAF stands in front of it. `panel.allowed_networks` (empty lets
 anyone) is checked before the TLS handshake. One address or IPv6 `client_prefix` network holds at
@@ -174,7 +186,7 @@ restore points to `state/backups/` (`0600`, secrets kept). The routes are `GET /
 `POST /api/backup/points`, `PUT /api/backup/schedule`, `GET` and `DELETE /api/backup/points/{name}`,
 and `POST /api/backup/points/{name}/preview|apply`.
 
-`panel.appearance` is `{ "theme": "dark" | "light", "accent": "orange" | "red" | "blue" | "green" |
+`panel.appearance` is `{ "theme": "dark" | "oled" | "light", "accent": "orange" | "red" | "blue" | "green" |
 "purple" | "yellow", "language": "en" | "pl" }`, which the panel also keeps in the browser so it applies
 before the first paint. Without `language` each browser gets the first of its languages there is a
 translation for.
