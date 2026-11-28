@@ -314,17 +314,23 @@ impl Map {
         let value_size = self.info.value_size as usize;
         let mut keys = vec![0u8; BATCH_ENTRIES * key_size];
         let mut values = vec![0u8; BATCH_ENTRIES * value_size];
-        let (mut position, mut next_position) = (0u64, 0u64);
+        // Hash maps keep a 4-byte bucket here, but arrays and LPM tries keep the last key, which
+        // is 20 bytes in an IPv6 trie: a cursor any shorter overflows, and a cut key sends the walk
+        // back to the first entry for ever.
+        let cursor = key_size.max(size_of::<u64>());
+        let (mut position, mut next_position) = (vec![0u8; cursor], vec![0u8; cursor]);
         let mut started = false;
+        let most = (self.info.max_entries as usize).saturating_add(BATCH_ENTRIES);
+        let mut seen = 0usize;
 
         loop {
             let mut attr = BatchAttr {
                 in_batch: if started {
-                    pointer(&raw const position)
+                    pointer(position.as_ptr())
                 } else {
                     0
                 },
-                out_batch: pointer(&raw mut next_position),
+                out_batch: pointer(next_position.as_mut_ptr()),
                 keys: pointer(keys.as_mut_ptr()),
                 values: pointer(values.as_mut_ptr()),
                 count: BATCH_ENTRIES as u32,
@@ -332,8 +338,8 @@ impl Map {
                 elem_flags: 0,
                 flags: 0,
             };
-            // SAFETY: `keys` and `values` hold `count` entries of the map's sizes, and the position
-            // buffers are wider than the kernel's bucket cursor.
+            // SAFETY: `keys` and `values` hold `count` entries of the map's sizes, and both cursor
+            // buffers hold a whole key as well as a bucket number.
             let finished = match unsafe { bpf(BPF_MAP_LOOKUP_BATCH, &mut attr) } {
                 Ok(_) => false,
                 Err(err) if err.raw_os_error() == Some(libc::ENOENT) => true,
@@ -341,6 +347,12 @@ impl Map {
             };
 
             let filled = (attr.count as usize).min(BATCH_ENTRIES);
+            seen = seen.saturating_add(filled);
+            if seen > most {
+                return Err(io::Error::other(
+                    "a batched map walk returned more entries than the map holds",
+                ));
+            }
             for (key, value) in keys
                 .chunks_exact(key_size)
                 .zip(values.chunks_exact(value_size))
@@ -352,7 +364,7 @@ impl Map {
             if finished {
                 return Ok(());
             }
-            position = next_position;
+            position.copy_from_slice(&next_position);
             started = true;
         }
     }

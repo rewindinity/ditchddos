@@ -1291,6 +1291,9 @@ pub struct XdpMaps {
     enforcement_checked_ms: AtomicU64,
     /// The uncovered interfaces last warned about, so a lasting gap is logged once.
     uncovered_warned: Mutex<Vec<String>>,
+    /// What the last enforcement check found, for reports that must not wait on syscalls.
+    attached_any: AtomicBool,
+    maps_current: AtomicBool,
     /// `xdp.internal_interfaces`, set by [`super::XdpManager`] on every config change.
     internal_interfaces: Mutex<Vec<String>>,
     origins: BanOrigins,
@@ -1392,6 +1395,8 @@ impl XdpMaps {
             enforcing: AtomicBool::new(false),
             uncovered_warned: Mutex::new(Vec::new()),
             internal_interfaces: Mutex::new(crate::config::default_internal_interfaces()),
+            attached_any: AtomicBool::new(false),
+            maps_current: AtomicBool::new(true),
             enforcement_checked_ms: AtomicU64::new(0),
             prefix_bans: Mutex::new(()),
             prefix_vouched_ns: AtomicU64::new(0),
@@ -2444,8 +2449,11 @@ impl XdpMaps {
         } else {
             self.uncovered_interfaces(&attached)
         };
-        let enforcing =
-            self.opened_maps_are_current() && !attached.is_empty() && uncovered.is_empty();
+        let current = self.opened_maps_are_current();
+        let enforcing = current && !attached.is_empty() && uncovered.is_empty();
+        self.attached_any
+            .store(!attached.is_empty(), Ordering::Relaxed);
+        self.maps_current.store(current, Ordering::Relaxed);
         let mut warned = self
             .uncovered_warned
             .lock()
@@ -2462,6 +2470,26 @@ impl XdpMaps {
         drop(warned);
         self.enforcing.store(enforcing, Ordering::Relaxed);
         enforcing
+    }
+
+    /// Why XDP does not enforce for the whole node, as of the last check.
+    #[must_use]
+    pub fn enforcement_gap(&self) -> super::EnforcementGap {
+        if self.enforcing.load(Ordering::Relaxed) {
+            return super::EnforcementGap::None;
+        }
+        if !self.maps_current.load(Ordering::Relaxed) {
+            return super::EnforcementGap::StaleMaps;
+        }
+        if !self.attached_any.load(Ordering::Relaxed) {
+            return super::EnforcementGap::Detached;
+        }
+        super::EnforcementGap::Uncovered(
+            self.uncovered_warned
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+        )
     }
 
     pub fn set_internal_interfaces(&self, patterns: &[String]) {
