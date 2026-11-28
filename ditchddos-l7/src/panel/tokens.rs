@@ -245,7 +245,7 @@ pub(super) fn requirement(method: &Method, parts: &[&str], uri: &Uri) -> Require
             ]
             | ["templates", ..],
         ) => Needs(Settings, Write),
-        ("PUT", ["settings", "panel" | "cluster"])
+        ("PUT", ["settings", "panel" | "cluster" | "identity"])
         | ("POST", ["settings", "cluster", "rotate-key"])
         | ("POST", ["cluster", "sync", "promote" | "demote" | "held"])
         | ("DELETE", ["cluster", "sync", "held"]) => Needs(System, Write),
@@ -805,6 +805,7 @@ mod tests {
             (Method::PUT, "settings/observability"),
             (Method::PUT, "settings/cluster"),
             (Method::PUT, "settings/ipv6"),
+            (Method::PUT, "settings/identity"),
             (Method::POST, "settings/cluster/rotate-key"),
             (Method::GET, "tls"),
             (Method::PUT, "domains/a/tls"),

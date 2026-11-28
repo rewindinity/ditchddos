@@ -1082,11 +1082,11 @@ impl Feeds {
         attempt.entries_after = guarded.entries;
         attempt.removed = guarded.removed;
         let prefixes = guarded.prefixes_v4 + guarded.prefixes_v6;
-        if prefixes > crate::ipset::MAX_SET_PREFIXES as u64 {
+        if prefixes > crate::ipset::MAX_FEED_PREFIXES as u64 {
             attempt.outcome = Outcome::Rejected;
             attempt.error = Some(format!(
-                "{prefixes} prefixes, more than the {} one IP set may hold",
-                crate::ipset::MAX_SET_PREFIXES
+                "{prefixes} prefixes, more than the {} one feed may hold",
+                crate::ipset::MAX_FEED_PREFIXES
             ));
             return false;
         }

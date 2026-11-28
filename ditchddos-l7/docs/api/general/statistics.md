@@ -37,6 +37,9 @@ Domain-limited tokens cannot use this route, since `xdp` and `nodes` describe th
   "xdp": {
     "enforced": true,
     "active": true,
+    "interfaces": ["eth0"],
+    "uncovered": [],
+    "stale_maps": false,
     "banned": 42,
     "dropped_packets": 1830021,
     "drops": { "…": "see GET /api/xdp/drops" }

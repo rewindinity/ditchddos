@@ -4,7 +4,7 @@ use http::{Request, Response, StatusCode};
 use http_body_util::Full;
 use hyper::body::Incoming;
 use hyper::service::service_fn;
-use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -22,6 +22,11 @@ use tracing::debug;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 const BODY_TIMEOUT: Duration = Duration::from_secs(120);
+/// One browser tab rarely has more than a dozen requests in flight; the rest only hold memory.
+pub(crate) const H2_MAX_STREAMS: u32 = 64;
+pub(crate) const MAX_HEADER_LIST_BYTES: u32 = 64 * 1024;
+const H2_PING_INTERVAL: Duration = Duration::from_secs(30);
+const H2_PING_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub(crate) type ApiResponse = Response<Full<Bytes>>;
 
@@ -134,7 +139,7 @@ pub(crate) trait Admission: Send + Sync + 'static {
     fn is_known(&self, peer: IpAddr) -> bool;
 }
 
-struct Slots {
+pub(super) struct Slots {
     limits: AdminLimits,
     state: Mutex<SlotState>,
 }
@@ -145,13 +150,20 @@ struct SlotState {
     by_address: HashMap<IpAddr, usize>,
 }
 
-struct Slot {
+pub(super) struct Slot {
     slots: Arc<Slots>,
     address: Option<IpAddr>,
 }
 
 impl Slots {
-    fn take(self: &Arc<Self>, peer: IpAddr, known: bool) -> Option<Slot> {
+    pub(super) fn new(limits: AdminLimits) -> Self {
+        Self {
+            limits,
+            state: Mutex::default(),
+        }
+    }
+
+    pub(super) fn take(self: &Arc<Self>, peer: IpAddr, known: bool) -> Option<Slot> {
         let limits = self.limits;
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let ceiling = if known {
@@ -208,10 +220,7 @@ pub(crate) async fn run_admin_listener<H, F>(
     H: Fn(Request<Incoming>, SocketAddr) -> F + Clone + Send + Sync + 'static,
     F: Future<Output = ApiResponse> + Send + 'static,
 {
-    let slots = Arc::new(Slots {
-        limits,
-        state: Mutex::default(),
-    });
+    let slots = Arc::new(Slots::new(limits));
     let mut accept_errors = crate::net::AcceptErrors::default();
 
     loop {
@@ -262,20 +271,25 @@ async fn serve_stream<H, F>(
 {
     let _ = stream.set_nodelay(true);
     let Some(acceptor) = acceptor else {
-        return serve_http(stream, peer, limits, shutdown, handler).await;
+        return serve_http(stream, peer, limits, false, shutdown, handler).await;
     };
 
     match tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
-        Ok(Ok(tls)) => serve_http(tls, peer, limits, shutdown, handler).await,
+        Ok(Ok(tls)) => {
+            // Only listeners whose acceptor offers `h2` can end up here with it.
+            let h2 = tls.get_ref().1.alpn_protocol() == Some(b"h2");
+            serve_http(tls, peer, limits, h2, shutdown, handler).await;
+        }
         Ok(Err(err)) => debug!(%err, "Admin TLS handshake failed"),
         Err(_) => debug!("Admin TLS handshake timed out"),
     }
 }
 
-async fn serve_http<I, H, F>(
+pub(crate) async fn serve_http<I, H, F>(
     io: I,
     peer: SocketAddr,
     limits: AdminLimits,
+    h2: bool,
     mut shutdown: watch::Receiver<bool>,
     handler: H,
 ) where
@@ -287,19 +301,38 @@ async fn serve_http<I, H, F>(
         let response = handler(req, peer);
         async move { Ok::<_, Infallible>(response.await) }
     });
-    let connection = hyper::server::conn::http1::Builder::new()
-        .timer(TokioTimer::new())
-        .header_read_timeout(HEADER_TIMEOUT)
-        .keep_alive(limits.keep_alive)
-        .serve_connection(TokioIo::new(io), service);
-    tokio::pin!(connection);
-
-    tokio::select! {
-        _ = connection.as_mut() => {}
-        _ = shutdown.changed() => {
-            connection.as_mut().graceful_shutdown();
-            let _ = connection.await;
-        }
+    macro_rules! drive {
+        ($connection:expr) => {{
+            let connection = $connection;
+            tokio::pin!(connection);
+            tokio::select! {
+                _ = connection.as_mut() => {}
+                _ = shutdown.changed() => {
+                    connection.as_mut().graceful_shutdown();
+                    let _ = connection.await;
+                }
+            }
+        }};
+    }
+    if h2 {
+        drive!(
+            hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                .timer(TokioTimer::new())
+                .max_concurrent_streams(H2_MAX_STREAMS)
+                .max_header_list_size(MAX_HEADER_LIST_BYTES)
+                .max_pending_accept_reset_streams(Some(20))
+                .keep_alive_interval(Some(H2_PING_INTERVAL))
+                .keep_alive_timeout(H2_PING_TIMEOUT)
+                .serve_connection(TokioIo::new(io), service)
+        );
+    } else {
+        drive!(
+            hyper::server::conn::http1::Builder::new()
+                .timer(TokioTimer::new())
+                .header_read_timeout(HEADER_TIMEOUT)
+                .keep_alive(limits.keep_alive)
+                .serve_connection(TokioIo::new(io), service)
+        );
     }
 }
 

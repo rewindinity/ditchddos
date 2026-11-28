@@ -67,6 +67,19 @@
   --accent-soft: color-mix(in srgb, var(--accent) 12%, transparent);
 }
 
+/* For OLED screens: black where dark is near-black, so unlit pixels stay off; borders separate. */
+:root[data-theme="oled"] {
+  --bg: #000000;
+  --surface: #000000;
+  --raised: #0b0c0e;
+  --sunken: #000000;
+  --border: #1e2127;
+  --border-strong: #2c3038;
+  --scrim: rgb(0 0 0 / 0.8);
+  --shadow: 0 0 0 1px #1e2127;
+  --accent-ink: #000000;
+}
+
 :root[data-accent="red"] {
   --accent: #ef4444;
   --accent-hover: #dc2626;
@@ -2898,6 +2911,11 @@ input[type="file"]::file-selector-button {
 .swatch-theme-dark {
   background: #0d0f12;
   box-shadow: inset 0 0 0 1px #353b45;
+}
+
+.swatch-theme-oled {
+  background: #000000;
+  box-shadow: inset 0 0 0 1px #2c3038;
 }
 
 .swatch-theme-light {

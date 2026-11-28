@@ -35,6 +35,9 @@ pub(super) struct PanelSettings {
     session_ttl_secs: u64,
     #[serde(default)]
     allowed_networks: Vec<String>,
+    /// Left as is when absent, so older clients keep working.
+    #[serde(default)]
+    http3: Option<bool>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -90,6 +93,31 @@ pub(super) struct ClusterSettings {
     local_paths: Vec<String>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct NodeIdentity {
+    node_id: String,
+}
+
+pub(crate) const MAX_NODE_ID_CHARS: usize = 64;
+
+/// Names a node in telemetry rows, its `ditch_configs` row, metrics and alerts, so it stays short
+/// and free of anything a URL, a label or a log line would need to escape.
+pub(crate) fn check_node_id(node_id: &str) -> Result<(), String> {
+    let valid = !node_id.is_empty()
+        && node_id.len() <= MAX_NODE_ID_CHARS
+        && node_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'));
+    if valid {
+        Ok(())
+    } else {
+        Err(format!(
+            "a node name is 1 to {MAX_NODE_ID_CHARS} letters, digits, `-`, `_` or `.`"
+        ))
+    }
+}
+
 /// Settings this process reads only when it starts. The panel lists those that changed since.
 fn restart_fields(boot: &DitchConfig, now: &DitchConfig) -> Vec<&'static str> {
     let mut fields = Vec::new();
@@ -98,6 +126,7 @@ fn restart_fields(boot: &DitchConfig, now: &DitchConfig) -> Vec<&'static str> {
             fields.push(name);
         }
     };
+    check("node_id", boot.node_id != now.node_id);
     check(
         "listeners.http_bind",
         boot.listeners.http_bind != now.listeners.http_bind,
@@ -115,6 +144,7 @@ fn restart_fields(boot: &DitchConfig, now: &DitchConfig) -> Vec<&'static str> {
         "panel.tls",
         boot.panel.tls.is_some() != now.panel.tls.is_some(),
     );
+    check("panel.http3", boot.panel.http3 != now.panel.http3);
     check(
         "cluster.api_bind",
         boot.cluster.api_bind != now.cluster.api_bind,
@@ -163,6 +193,7 @@ impl Panel {
                 tls: config.panel.tls.clone(),
                 session_ttl_secs: config.panel.session_ttl_secs,
                 allowed_networks: config.panel.allowed_networks.clone(),
+                http3: Some(config.panel.http3),
             },
             "acme": AcmeSettings {
                 contact_email: listeners.acme_contact_email.clone(),
@@ -241,6 +272,39 @@ impl Panel {
         })
     }
 
+    /// Telemetry already stored keeps the old name, and a node configured from PostgreSQL gets a
+    /// `ditch_configs` row under the new one.
+    pub(super) async fn update_identity(
+        &self,
+        identity: NodeIdentity,
+    ) -> Result<serde_json::Value, Refusal> {
+        let node_id = identity.node_id.trim().to_owned();
+        check_node_id(&node_id).map_err(Refusal::unprocessable)?;
+        if self
+            .context
+            .manager
+            .statuses()
+            .iter()
+            .any(|status| status.node_id.as_deref() == Some(node_id.as_str()))
+        {
+            return Err(Refusal::new(
+                http::StatusCode::CONFLICT,
+                format!("a worker of this panel is already named {node_id}"),
+            ));
+        }
+        let previous = self.context.engine.load().node_id.clone();
+        if previous == node_id {
+            return Ok(self.node_settings());
+        }
+        let note = format!("Renamed this node from {previous} to {node_id}");
+        self.edit_config_noted(Some(note), move |config| {
+            config.node_id = node_id;
+            Ok(())
+        })
+        .await?;
+        Ok(self.node_settings())
+    }
+
     /// `client_prefix` reaches every worker; `prefer` stays on this node.
     pub(super) async fn update_ipv6(&self, ipv6: Ipv6Config) -> Result<serde_json::Value, Refusal> {
         ipv6.validate().map_err(Refusal::unprocessable)?;
@@ -281,6 +345,9 @@ impl Panel {
             config.panel.tls = panel.tls;
             config.panel.session_ttl_secs = panel.session_ttl_secs;
             config.panel.allowed_networks = allowed;
+            if let Some(http3) = panel.http3 {
+                config.panel.http3 = http3;
+            }
             Ok(())
         })
         .await
@@ -423,6 +490,37 @@ impl Panel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_node_name_is_short_and_needs_no_escaping() {
+        for good in [
+            "default",
+            "edge-pl-1",
+            "node_2.waw",
+            &"a".repeat(MAX_NODE_ID_CHARS),
+        ] {
+            assert!(check_node_id(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "",
+            "edge pl",
+            "edge/1",
+            "zażółć",
+            "a\nb",
+            &"a".repeat(MAX_NODE_ID_CHARS + 1),
+        ] {
+            assert!(check_node_id(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_new_node_name_and_panel_http3_ask_for_a_restart() {
+        let boot = DitchConfig::default();
+        let mut now = boot.clone();
+        now.node_id = "edge-1".into();
+        now.panel.http3 = true;
+        assert_eq!(restart_fields(&boot, &now), ["node_id", "panel.http3"]);
+    }
 
     #[test]
     fn only_settings_read_at_start_ask_for_a_restart() {

@@ -226,6 +226,7 @@ own domains ([authentication.md](authentication.md#domains)).
 |---|---|---|
 | PUT | `/api/settings/panel` | write |
 | PUT | `/api/settings/cluster` | write |
+| PUT | `/api/settings/identity` | write |
 | POST | `/api/settings/cluster/rotate-key` | write |
 
 ### `backup`

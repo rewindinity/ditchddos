@@ -13,6 +13,20 @@ second for `auto_after_secs`) and off again (`auto_off_after_secs`), the SYN-ACK
 unknown versions. [SYN proxy and QUIC validation](../../ditchddos-l3/docs/synproxy-quic.md) in the L3
 docs explains both.
 
+## Interfaces XDP must cover
+
+L7 leaves bans and XDP-only lists (`layers: ["xdp"]`) to the filter only while it runs on every
+interface that has an address; traffic arriving on any other would pass unfiltered, so L7 keeps
+checking bans itself and the panel shows the node as covering only part of its interfaces, naming
+the rest. XDP still drops on the interfaces it is attached to. `xdp.internal_interfaces` lists
+interfaces that carry no traffic from outside and so need no filter: what arrives there was already
+filtered on the interface that brought it to the host, or comes from the host's own containers. A
+trailing `*` matches the rest of a name. The default is `docker0`, `br-*`, `veth*`, `virbr*`,
+`cni*`, `cali*`, `flannel*`, `cilium_*`, `lxcbr*`, `lxdbr*`, `podman*` and `kube-*`. It is a node
+setting, edited under Firewall, Interfaces. Attach the filter to any other interface with outside
+traffic, such as a WireGuard tunnel that brings in public traffic
+(`systemctl enable --now ditchddos-xdp@wg0`).
+
 ## Host firewall and services
 
 `xdp.firewall` sets the XDP port firewall: `mode` (`no_block`, `allow_selected`, `deny_selected`),

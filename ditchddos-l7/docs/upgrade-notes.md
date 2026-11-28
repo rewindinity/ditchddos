@@ -25,6 +25,18 @@ not start either. The update starts both again. Building from source now needs c
 (`scripts/install-clang.sh`). WAF, scan and Under Attack bans skip addresses in
 `xdp.trusted_networks` and `panel.allowed_networks`, which such a ban could only lock out later.
 
+To the release after v0.0.1 (panel protocols): the panel on `0.0.0.0` now also takes IPv6, as the
+public listeners do, without `ipv6.prefer`; `panel.allowed_networks` applies to both families, but a
+host firewall with rules for IPv4 only leaves the panel open over IPv6, so add the IPv6 rules or bind
+the panel to an IPv4 address. A TLS panel now offers HTTP/2; `panel.http3` turns on HTTP/3 over UDP
+on the panel's port (off by default). `xdp.internal_interfaces` is new and by default leaves
+container bridges and veth interfaces out of the check that XDP covers every interface, so on a host
+with Docker, L7 may now leave bans and XDP-only lists to XDP where it kept them before. A feed may
+hold up to 6,000,000 prefixes (it was 2,000,000, which refused `bitwire_inbound`). L7 no longer
+waits for the first XDP sync before it serves: the pinned maps keep what the last run wrote while it
+runs. `node_id` can be renamed in the panel; statistics already stored keep the old name. The new
+`oled` panel theme is refused by older binaries, so pick another theme before a downgrade.
+
 To the User-Agent sets release: update every node together. `agents` files are a new synced kind,
 and `agents`, `waf.anti_bot.agent_rules` and the `agent_set` expression field are new keys that older
 nodes refuse. The built-in bot lists are much longer, so check the `seo_action`, `ai_scrapers_action`

@@ -37,6 +37,9 @@ The XDP ban maps of every node.
       "total": 3,
       "dropped_total": 1830021,
       "enforced": true,
+      "interfaces": ["eth0"],
+      "uncovered": [],
+      "stale_maps": false,
       "bans": [
         { "ip": "198.51.100.7", "preset": "ratelimit", "remaining_secs": 3410, "dropped_packets": 9102,
           "creator": { "kind": "rule", "rule": "rate-limit" } },
@@ -53,7 +56,10 @@ The XDP ban maps of every node.
 
 | Field | Meaning |
 |---|---|
-| `enforced` | `false` when the bans live only in memory (no XDP on the node); L7 then refuses their requests itself |
+| `enforced` | `false` when the bans live only in memory (no XDP on the node), or XDP misses an interface in `uncovered`; L7 then refuses their requests itself |
+| `interfaces` | Where XDP is attached and drops these bans, whatever `enforced` says. Absent from older nodes |
+| `uncovered` | Interfaces with an address and no XDP, apart from `xdp.internal_interfaces` |
+| `stale_maps` | `ditchddos-xdp` was reloaded after L7 started, so L7 writes into maps the filter no longer reads; restart `ditchddos` |
 | `dropped_total` | Every packet XDP dropped on the node, including presets that keep no ban |
 | `preset` | `ditchddos` (WAF `full-drop`), `ratelimit` (rate and connection limits), `manual` |
 | `remaining_secs` | `null` is permanent |

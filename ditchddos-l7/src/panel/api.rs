@@ -79,10 +79,15 @@ fn user_agent_of(req: &Request<Incoming>) -> String {
 }
 
 fn host_of(req: &Request<Incoming>) -> Option<String> {
+    request_host(req).map(str::to_owned)
+}
+
+/// HTTP/2 and HTTP/3 carry the host as `:authority`, which hyper keeps in the URI, not in `Host`.
+fn request_host<B>(req: &Request<B>) -> Option<&str> {
     req.headers()
         .get(HOST)
         .and_then(|host| host.to_str().ok())
-        .map(str::to_owned)
+        .or_else(|| req.uri().authority().map(http::uri::Authority::as_str))
 }
 
 #[derive(Debug, Deserialize)]
@@ -157,6 +162,9 @@ struct XdpPresets {
     preset_byte_rate: bool,
     #[serde(default = "default_true")]
     preset_asn: bool,
+    /// Left as is when absent, so older clients keep working.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    internal_interfaces: Option<Vec<String>>,
 }
 
 const fn default_true() -> bool {
@@ -296,7 +304,7 @@ fn is_same_origin(req: &Request<Incoming>) -> bool {
     let Some(origin) = req.headers().get(ORIGIN) else {
         return true;
     };
-    let host = req.headers().get(HOST).and_then(|host| host.to_str().ok());
+    let host = request_host(req);
     let origin_host = origin
         .to_str()
         .ok()
@@ -627,7 +635,7 @@ pub(super) fn refuse_unknown_keys(unknown: &[String]) -> Result<(), Refusal> {
     )))
 }
 
-const NODE_SECTIONS: [&str; 7] = [
+const NODE_SECTIONS: [&str; 8] = [
     "listeners",
     "panel",
     "acme",
@@ -635,6 +643,7 @@ const NODE_SECTIONS: [&str; 7] = [
     "observability",
     "cluster",
     "ipv6",
+    "identity",
 ];
 
 fn download(bytes: Vec<u8>, content_type: &'static str, file: &str) -> ApiResponse {
@@ -1434,6 +1443,7 @@ impl Panel {
             "cache" => apply!(update_cache),
             "observability" => apply!(update_observability),
             "ipv6" => apply!(update_ipv6),
+            "identity" => apply!(update_identity),
             _ => apply!(update_cluster),
         }
     }
@@ -2319,6 +2329,7 @@ impl Panel {
                 preset_l4_anomaly: xdp.preset_l4_anomaly,
                 preset_byte_rate: xdp.preset_byte_rate,
                 preset_asn: xdp.preset_asn,
+                internal_interfaces: Some(xdp.internal_interfaces.clone()),
             },
             "trusted_proxies": !config.listeners.trusted_proxies.is_empty(),
             "ja4_tool_fingerprints": config.ja4_tool_fingerprints,
@@ -2394,6 +2405,10 @@ impl Panel {
             xdp.preset_l4_anomaly = update.preset_l4_anomaly;
             xdp.preset_byte_rate = update.preset_byte_rate;
             xdp.preset_asn = update.preset_asn;
+            if let Some(internal) = update.internal_interfaces {
+                xdp.internal_interfaces = crate::config::clean_interface_patterns(internal)
+                    .map_err(Refusal::unprocessable)?;
+            }
             Ok(())
         })
         .await?;
@@ -2882,6 +2897,9 @@ impl Panel {
             "xdp": {
                 "enforced": lists().any(|list| list.enforced),
                 "active": self.context.local.as_ref().map(|local| local.xdp_active),
+                "interfaces": lists().flat_map(|list| list.interfaces.iter()).collect::<std::collections::BTreeSet<_>>(),
+                "uncovered": lists().flat_map(|list| list.uncovered.iter()).collect::<std::collections::BTreeSet<_>>(),
+                "stale_maps": lists().any(|list| list.stale_maps),
                 "banned": lists().map(|list| list.total).sum::<u64>(),
                 "dropped_packets": dropped_packets,
                 "drops": self.drop_series(hours),

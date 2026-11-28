@@ -90,11 +90,13 @@ function pagesSection(pages, reload) {
 const PROXY_PROTOCOL = [["off", t("Off")], ["v1", "v1"], ["v2", "v2"], ["any", t("v1 or v2")]];
 const CLIENT_IP_HEADERS = [["x-forwarded-for", "X-Forwarded-For"], ["forwarded", "Forwarded"], ["none", t("None")]];
 const RESTART_NAMES = {
+  node_id: t("the node name in statistics, metrics and drop history"),
   "listeners.http_bind": t("the HTTP listener address"),
   "listeners.https_bind": t("the HTTPS listener address"),
   "listeners.panel_bind": t("the panel address"),
-  "ipv6.prefer": t("preferring IPv6 on the panel and cluster listeners"),
+  "ipv6.prefer": t("preferring IPv6 on the metrics and cluster listeners"),
   "panel.tls": t("switching the panel between plaintext and TLS"),
+  "panel.http3": t("HTTP/3 on the panel"),
   "cluster.api_bind": t("the cluster API address"),
   "cluster.tls": t("cluster TLS"),
   metrics: t("the metrics listener"),
@@ -111,6 +113,25 @@ function nodeState(status) {
   if (!status) return statusDot("idle", t("Not synced yet"));
   if (status.error) return statusDot("bad", t("Not syncing"));
   return status.in_sync ? statusDot("good", t("In sync")) : statusDot("warn", t("Out of sync"));
+}
+
+function identitySection(settings, reload) {
+  let name = settings.node_id;
+  return section(
+    t("Node name"),
+    t("How this node appears in the panel, statistics, metrics and alerts. Statistics already stored keep the old name."),
+    el(
+      "div.field-grid",
+      field(t("Name"), input(name, (value) => { name = value.trim(); }, { class: "input mono", maxlength: 64, placeholder: "edge-pl-1" }),
+        t("Letters, digits, -, _ and . only, up to 64 characters.")),
+    ),
+    saveButton(t("Save the name"), async () => {
+      if (!name || name === settings.node_id) return;
+      await api.updateNodeSection("identity", { node_id: name });
+      toast(t("This node is now {node_id}", { node_id: name }));
+      await reload();
+    }),
+  );
 }
 
 function clusterSection(settings, reload) {
@@ -289,7 +310,7 @@ function ipv6Section(settings, reload) {
         t("0 turns the wider count off.")),
     ),
     toggle(draft.prefer, (value) => { draft.prefer = value; }, t("Prefer IPv6 on this node"),
-      t("The panel, metrics and cluster listeners on 0.0.0.0 also take IPv6 (after a restart), and backends, feeds and notifications are dialled over IPv6 first, falling back to IPv4 within a quarter second. The public HTTP, HTTPS and QUIC listeners always take both.")),
+      t("The metrics and cluster listeners on 0.0.0.0 also take IPv6 (after a restart), and backends, feeds and notifications are dialled over IPv6 first, falling back to IPv4 within a quarter second. The panel and the public HTTP, HTTPS and QUIC listeners always take both.")),
     saveButton(t("Save IPv6 settings"), async () => {
       await api.updateNodeSection("ipv6", draft);
       toast(t("IPv6 settings saved"));
@@ -332,6 +353,8 @@ function panelSection(settings, reload) {
       drawExtra();
     }, t("Panel TLS")), t("Automatic is plaintext on loopback and self-signed anywhere else.")),
     extra,
+    toggle(Boolean(draft.http3), (value) => { draft.http3 = value; }, t("HTTP/3 (QUIC)"),
+      t("Also serve the panel over QUIC on the same port number, over UDP. HTTP/2 needs nothing: browsers pick it over TLS by themselves. Needs TLS and a restart; open the UDP port in any firewall in front of the node. Browsers use HTTP/3 only with a certificate they trust, such as one from Let's Encrypt.")),
     saveButton(t("Save panel settings"), async () => {
       const chosen = {
         auto: null,
@@ -600,6 +623,7 @@ export async function render(root) {
       pagesSection(shared.pages, reload),
       scanSection(shared.scan_protection, reload),
       threatsSection(shared.threats, reload),
+      identitySection(settings, reload),
       clusterSection(settings, reload),
       settings.mode === "All" || settings.mode === "WafOnly" ? receiverSection(settings.cluster, reload) : "",
       listenersSection(settings, reload),

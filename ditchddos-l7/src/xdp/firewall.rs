@@ -391,6 +391,13 @@ pub fn always_open(config: &DitchConfig, mode: OperatingMode) -> AlwaysOpen {
     if mode.runs_waf() {
         udp.push(https_port(config));
     }
+    if mode.runs_panel()
+        && config.panel.http3
+        && let Ok(panel) = config.listeners.panel_bind.parse::<std::net::SocketAddr>()
+        && !panel.ip().is_loopback()
+    {
+        udp.push(panel.port());
+    }
     if let Some(protocols) = &config.xdp.protocols {
         let (service_tcp, service_udp) = protocols.open_ports();
         tcp.extend(service_tcp);

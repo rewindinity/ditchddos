@@ -4,9 +4,14 @@ use std::net::IpAddr;
 
 const MAX_INVALID_TEXT_CHARS: usize = 64;
 
-/// Prefixes one IP set file or feed may expand to. A range line costs up to 254 of them, so the
-/// byte caps alone would let a small file take gigabytes once expanded.
+/// Prefixes one uploaded or pushed IP set may expand to. A range line costs up to 254 of them, so
+/// the byte caps alone would let a small file take gigabytes once expanded.
 pub const MAX_SET_PREFIXES: usize = 2_000_000;
+
+/// Prefixes one feed, and so one set file on disk, may hold. Aggregated public block lists such as
+/// bitwire's run to 4 or 5 million; the XDP map takes 8 million IPv4 prefixes, and
+/// [`MAX_NODE_PREFIXES`] still bounds what L7 loads in all.
+pub const MAX_FEED_PREFIXES: usize = 6_000_000;
 
 /// Prefixes all IP sets of a node may hold in the L7 table together, about 160 MB of networks and
 /// trie nodes: the per-set cap alone does not bound how many sets a dataset token uploads.
@@ -25,7 +30,7 @@ pub struct ParsedCidrList {
     pub networks: Vec<IpNetwork>,
     pub invalid_lines: usize,
     pub first_invalid: Option<InvalidCidrLine>,
-    /// Set when the file expands past [`MAX_SET_PREFIXES`]; parsing stopped there.
+    /// Set when the file expands past [`MAX_FEED_PREFIXES`]; parsing stopped there.
     pub too_many_prefixes: bool,
 }
 
@@ -38,7 +43,7 @@ pub fn parse_cidr_list(content: &str) -> ParsedCidrList {
 
     for (index, line) in content.lines().enumerate() {
         let classified = classify_cidr_line(line);
-        if parsed.networks.len() + classified.cost() > MAX_SET_PREFIXES {
+        if parsed.networks.len() + classified.cost() > MAX_FEED_PREFIXES {
             parsed.too_many_prefixes = true;
             return parsed;
         }
@@ -192,14 +197,17 @@ mod tests {
     fn a_file_that_expands_past_the_prefix_cap_is_refused_before_it_is_built() {
         // 254 prefixes a line, so this many lines are over the cap in well under a megabyte.
         let line = "::1-ffff:ffff:ffff:ffff:ffff:ffff:ffff:fffe\n";
-        let lines = MAX_SET_PREFIXES / 254 + 1;
+        let lines = MAX_FEED_PREFIXES / 254 + 1;
         let content = line.repeat(lines);
         assert!(content.len() < 2 * 1024 * 1024);
 
         let parsed = parse_cidr_list(&content);
         assert!(parsed.too_many_prefixes);
-        assert!(parsed.networks.len() <= MAX_SET_PREFIXES);
+        assert!(parsed.networks.len() <= MAX_FEED_PREFIXES);
         assert!(!cidr_list_acceptable(&content));
+        assert!(!cidr_list_acceptable(
+            &line.repeat(MAX_SET_PREFIXES / 254 + 1)
+        ));
 
         assert!(cidr_list_acceptable(&line.repeat(10)));
         assert!(cidr_list_acceptable("# only a comment\n"));

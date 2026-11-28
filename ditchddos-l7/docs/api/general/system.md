@@ -1,7 +1,7 @@
 # Panel access and cluster
 
-The settings that decide who can reach the panel and how the panel talks to its workers. All three
-routes need **`system: write`**. There is no `system` read route: the values are part of
+The settings that decide who can reach the panel, what this node is called and how the panel talks
+to its workers. The `PUT` and `POST` routes need **`system: write`**. There is no `system` read route: the values are part of
 `GET /api/settings/node` ([settings.md](settings.md#get-apisettingsnode)), which needs
 `settings: read`.
 
@@ -12,13 +12,14 @@ tokens that really need it.
 |---|---|
 | `PUT /api/settings/panel` | `system: write` |
 | `PUT /api/settings/cluster` | `system: write` |
+| `PUT /api/settings/identity` | `system: write` |
 | `POST /api/settings/cluster/rotate-key` | `system: write` |
 | `GET /api/cluster/sync` | `system: read` |
 | `POST /api/cluster/sync/promote`, `POST /api/cluster/sync/demote` | `system: write` |
 | `POST /api/cluster/sync/held`, `DELETE /api/cluster/sync/held` | `system: write` |
 | `GET /api/cluster/preview?node=URL` | `system: read` |
 
-Both `PUT` routes reply with the body of `GET /api/settings/node`.
+The `PUT` routes reply with the body of `GET /api/settings/node`.
 
 ## `PUT /api/settings/panel`
 
@@ -29,6 +30,7 @@ Both `PUT` routes reply with the body of `GET /api/settings/node`.
 | `tls` | object or `null` | See below |
 | `session_ttl_secs` | integer | At least 60. Browser sessions only; tokens do not expire with it |
 | `allowed_networks` | string[] | Addresses and CIDRs allowed to reach the panel at all. Empty allows any. Loopback is always allowed |
+| `http3` | boolean, optional | HTTP/3 over UDP on the panel's port, for a TLS panel. Left as it is when absent. Restart needed |
 
 `tls` is one of:
 
@@ -43,6 +45,14 @@ Both `PUT` routes reply with the body of `GET /api/settings/node`.
 Errors: `422` a session under 60 seconds, an entry in `allowed_networks` that is not an address or
 CIDR, or an allow list that leaves out the address the request comes from. Add your own address
 first, so that the change cannot lock you out.
+
+## `PUT /api/settings/identity`
+
+Renames this node: `{ "node_id": "edge-pl-1" }`, 1 to 64 letters, digits, `-`, `_` or `.`. Telemetry
+already stored keeps the old name, and a node configured from PostgreSQL gets a `ditch_configs` row
+under the new one. `restart_required` lists `node_id` until the node restarts.
+
+Errors: `422` a name outside those rules; `409` a name one of this panel's workers already reports.
 
 ## `PUT /api/settings/cluster`
 

@@ -90,6 +90,28 @@ function presetsSection(settings) {
   );
 }
 
+function internalInterfaces(settings) {
+  let draft = [...(settings.internal_interfaces ?? [])];
+  return el(
+    "div",
+    el("h3.subhead", t("Internal interfaces")),
+    field(
+      t("Interfaces without outside traffic"),
+      linesInput(draft, (values) => { draft = values; }, { class: "input mono", rows: 4 }),
+      t("Container bridges and the like, one per line; a trailing * matches the rest of the name. Traffic arriving on these was already filtered on the interface that brought it in, so XDP need not run on them for this node to count as fully covered. Applies to this node only."),
+    ),
+    button(t("Save internal interfaces"), async () => {
+      try {
+        const saved = await api.updatePresets({ ...settings, internal_interfaces: draft });
+        settings.internal_interfaces = saved.xdp.internal_interfaces;
+        toast(t("Internal interfaces saved"));
+      } catch (err) {
+        failure(err);
+      }
+    }, { kind: "primary" }),
+  );
+}
+
 function dropsTable(series) {
   const nodes = series.by_node.map((node) => node.node);
   const rows = series.by_preset.map((preset) => ({
@@ -393,11 +415,14 @@ function interfaceList(status) {
   const names = status?.interfaces ?? [];
   if (names.length === 0) return el("span.hint", t("None attached"));
   const modes = status.attach_modes ?? [];
-  return names
+  const attached = names
     .map((name, index) => (modes[index] === "generic"
       ? t("{interface} (generic mode)", { interface: name })
       : modes[index] ? `${name} (${modes[index]})` : name))
     .join(", ");
+  const uncovered = status.uncovered ?? [];
+  if (uncovered.length === 0) return attached;
+  return el("span", attached, el("br"), el("span.hint", t("Not on {interfaces}", { interfaces: uncovered.join(", ") })));
 }
 
 function interfacesTable(xdp) {
@@ -539,18 +564,36 @@ export async function render(root) {
     );
     const total = nodes.reduce((sum, node) => sum + (node.list?.total ?? 0), 0);
     const enforced = nodes.some((node) => node.list?.enforced);
+    const partial = nodes.filter((node) => !node.list?.enforced && node.list?.uncovered?.length);
+    const stale = nodes.filter((node) => !node.list?.enforced && node.list?.stale_maps);
     const shown = rows.filter((row) => row.target.includes(filter.trim()));
 
     state.replaceChildren(
-      ...(enforced
+      ...stale.map((node) =>
+        notice(
+          "warn",
+          t("{node} holds the maps of an earlier filter", { node: node.node }),
+          t("ditchddos-xdp was reloaded after L7 started, so bans written now do not reach the running filter. Restart ditchddos on that node."),
+        )),
+      ...(enforced || stale.length
         ? []
-        : [
-            notice(
-              "warn",
-              t("XDP is not dropping packets"),
-              t("Banned addresses are rejected with 403 at L7 instead, after their connections are accepted. Packets are only dropped while the XDP program is attached to an interface."),
-            ),
-          ]),
+        : partial.length
+          ? partial.map((node) =>
+              notice(
+                "warn",
+                t("XDP does not cover every interface of {node}", { node: node.node }),
+                t("XDP drops banned packets on {attached}, but {uncovered} has an address and no XDP program, so L7 also rejects banned clients there. Attach XDP to it as well (systemctl enable --now ditchddos-xdp@NAME), or list it under Internal interfaces if no outside traffic arrives on it.", {
+                  attached: node.list.interfaces.join(", "),
+                  uncovered: (node.list.uncovered ?? []).join(", "),
+                }),
+              ))
+          : [
+              notice(
+                "warn",
+                t("XDP is not dropping packets"),
+                t("Banned addresses are rejected with 403 at L7 instead, after their connections are accepted. Packets are only dropped while the XDP program is attached to an interface."),
+              ),
+            ]),
       ...failed.map((node) => notice("bad", t("{node} did not answer", { node: node.node }), node.error)),
     );
 
@@ -644,6 +687,7 @@ export async function render(root) {
   }
 
   let xdp = null;
+  const internalSlot = el("div");
 
   async function loadDrops() {
     try {
@@ -692,12 +736,13 @@ export async function render(root) {
     header(t("XDP filtering"), t("Packet filtering in the network driver, before traffic reaches the WAF: interfaces, drop policies, SYN flood protection, thresholds and bans.")),
     state,
     groupTitle(t("Interfaces and maps")),
-    section(t("Interfaces"), t("Where each node's XDP program is attached. Attach it with ditchddos-xdp attach, or the templated systemd unit."), interfaces),
+    section(t("Interfaces"), t("Where each node's XDP program is attached. Attach it with ditchddos-xdp attach, or the templated systemd unit."), interfaces, internalSlot),
     section(t("Sets at L3"), t("What the last sync loaded on each node, and why any prefixes stayed out."), sets),
   );
 
   try {
     const settings = await api.settings();
+    internalSlot.replaceChildren(internalInterfaces(settings.xdp));
     if (settings.trusted_proxies) {
       root.append(
         notice(

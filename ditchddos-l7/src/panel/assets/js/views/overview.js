@@ -71,6 +71,13 @@ function storeStatus(telemetry) {
 
 function xdpStatus(xdp) {
   if (xdp.enforced) return statusDot("good", t("Dropping packets"));
+  if (xdp.active && xdp.stale_maps) return statusDot("warn", t("The filter was reloaded; restart ditchddos so L7 uses its new maps"));
+  if (xdp.active && xdp.interfaces?.length && xdp.uncovered?.length) {
+    return statusDot("warn", t("Dropping packets on {attached}; {uncovered} is not covered, so L7 also checks bans", {
+      attached: xdp.interfaces.join(", "),
+      uncovered: (xdp.uncovered ?? []).join(", "),
+    }));
+  }
   if (xdp.active) return statusDot("warn", t("No interface attached, bans enforced at L7 only"));
   return statusDot("idle", t("Not attached"));
 }
@@ -364,7 +371,17 @@ export function render(root) {
       metric(t("Packets dropped"), compact(data.xdp.drops.packets ?? 0), rangeName(hours)),
       metric(t("Dropping now"), now === null ? "–" : `${rate(now)}/s`),
       metric(t("Active bans"), compact(data.xdp.banned)),
-      metric("XDP", data.xdp.enforced ? t("Enforcing") : data.xdp.active ? t("Loaded") : t("Off"), data.xdp.enforced ? t("attached to an interface") : t("bans enforced at L7")),
+      metric(
+        "XDP",
+        data.xdp.enforced ? t("Enforcing") : data.xdp.uncovered?.length ? t("Partial") : data.xdp.active ? t("Loaded") : t("Off"),
+        data.xdp.enforced
+          ? t("attached to an interface")
+          : data.xdp.stale_maps
+            ? t("restart ditchddos")
+            : data.xdp.uncovered?.length
+              ? t("not on {uncovered}", { uncovered: data.xdp.uncovered.join(", ") })
+              : t("bans enforced at L7"),
+      ),
     );
   }
 
