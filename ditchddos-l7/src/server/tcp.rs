@@ -383,9 +383,6 @@ async fn serve_https_connection(
 
     let raw_hello_bytes = start.io.stop_recording_and_take();
     let parsed_hello = parse_client_hello_records(&raw_hello_bytes).ok();
-    let ja4 = parsed_hello
-        .as_ref()
-        .map(|hello| hello.compute_ja4(Ja4Transport::Tcp));
 
     let sni = start
         .client_hello()
@@ -431,6 +428,10 @@ async fn serve_https_connection(
     };
 
     let alpn = tls_session.alpn_protocol().map(NegotiatedAlpn::from_bytes);
+    // Only a completed handshake keeps its fingerprint, so a rejected or failed one never pays for it.
+    let ja4 = parsed_hello
+        .as_ref()
+        .map(|hello| hello.compute_ja4(Ja4Transport::Tcp));
     let conn_meta = Arc::new(
         ConnectionMetadata::tls(peer_addr, local_addr, tls_version, sni, alpn.clone(), ja4)
             .with_proxied_client(client),

@@ -2322,7 +2322,7 @@ L35 (crate) struct Listening
 L47 (crate) async fn serve_request(shared: Arc<Listening>, meta: Arc<ConnectionMetadata>, activity: Arc<Activity>, max_requests: u64, req: Request<Incoming>) -> Result<Response<RespBody>, Infallible>
 L200 (crate) async fn run_http_tcp_listener(listener: TcpListener, shared: Arc<Listening>, mut shutdown_rx: watch::Receiver<bool>)
 L278 (crate) async fn run_https_tcp_listener(listener: TcpListener, policy_matrix: TlsPolicyMatrix, shared: Arc<Listening>, mut shutdown_rx: watch::Receiver<bool>)
-L503 (crate) async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>)
+L504 (crate) async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>)
 
 ### ditchddos-l7/src/setup/answers.rs
 L17 const DEFAULT_PANEL_BIND: &str
@@ -2621,32 +2621,32 @@ L55 enum Ja4Transport
 L61 impl Ja4Transport
   L63 const fn code(self) -> char
 L75 struct Ja4Fingerprint
-L81 impl Ja4Fingerprint
-  L83 fn as_str(&self) -> &str
-  L88 fn section_a(&self) -> &str
-  L93 fn section_b(&self) -> Option<&str>
-  L98 fn section_c(&self) -> Option<&str>
-  L106 fn client_stack(&self) -> &str
-  L115 fn listed_stacks(&self) -> impl Iterator<Item = &str>
-L161 const fn is_grease_u16(value: u16) -> bool
-L166 struct ParsedClientHello
-L177 impl ParsedClientHello
-  L179 fn offers_tls12(&self) -> bool
-  L188 fn offers_tls13(&self) -> bool
-  L193 fn compute_ja4(&self, transport: Ja4Transport) -> Ja4Fingerprint
-L297 fn parse_client_hello_records(record_bytes: &[u8]) -> Result<ParsedClientHello, Ja4Error>
-L347 fn parse_client_hello_handshake(handshake_bytes: &[u8]) -> Result<ParsedClientHello, Ja4Error>
-L619 struct RecordingStream<IO>
-L625 impl<IO> RecordingStream<IO>
-  L627 fn new(inner: IO) -> Self
-  L635 fn stop_recording_and_take(&mut self) -> Vec<u8>
-  L641 fn get_ref(&self) -> &IO
-L705 struct QuicHandshakeMetadata
-L713 struct Ja4QuicServerConfig
-L717 impl Ja4QuicServerConfig
-  L719 fn new(inner: Arc<QuicServerConfig>) -> Self
-L724 impl crypto::ServerConfig for Ja4QuicServerConfig
-L761 impl crypto::Session for Ja4QuicSession
+L124 impl Ja4Fingerprint
+  L126 fn as_str(&self) -> &str
+  L131 fn section_a(&self) -> &str
+  L136 fn section_b(&self) -> Option<&str>
+  L141 fn section_c(&self) -> Option<&str>
+  L149 fn client_stack(&self) -> &str
+  L158 fn listed_stacks(&self) -> impl Iterator<Item = &str>
+L213 const fn is_grease_u16(value: u16) -> bool
+L218 struct ParsedClientHello
+L229 impl ParsedClientHello
+  L231 fn offers_tls12(&self) -> bool
+  L240 fn offers_tls13(&self) -> bool
+  L245 fn compute_ja4(&self, transport: Ja4Transport) -> Ja4Fingerprint
+L329 fn parse_client_hello_records(record_bytes: &[u8]) -> Result<ParsedClientHello, Ja4Error>
+L379 fn parse_client_hello_handshake(handshake_bytes: &[u8]) -> Result<ParsedClientHello, Ja4Error>
+L658 struct RecordingStream<IO>
+L664 impl<IO> RecordingStream<IO>
+  L666 fn new(inner: IO) -> Self
+  L674 fn stop_recording_and_take(&mut self) -> Vec<u8>
+  L680 fn get_ref(&self) -> &IO
+L744 struct QuicHandshakeMetadata
+L752 struct Ja4QuicServerConfig
+L756 impl Ja4QuicServerConfig
+  L758 fn new(inner: Arc<QuicServerConfig>) -> Self
+L763 impl crypto::ServerConfig for Ja4QuicServerConfig
+L800 impl crypto::Session for Ja4QuicSession
 
 ### ditchddos-l7/src/tls/mod.rs
 L40 fn ring_crypto_provider() -> Arc<CryptoProvider>
