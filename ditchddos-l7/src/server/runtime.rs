@@ -2,7 +2,9 @@ use crate::config::{DitchConfig, DomainConfig, DomainIndex};
 use crate::metrics::{DomainMetrics, metrics};
 use crate::optimization::CacheRules;
 use arc_swap::ArcSwapOption;
+use ip_network::IpNetwork;
 use std::fmt;
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 /// A per-domain handle that one component keeps here, so a request reaches it without a lookup by
@@ -38,6 +40,7 @@ impl<O, T> Slot<O, T> {
 pub(crate) struct DomainRuntime {
     metrics: OnceLock<Arc<DomainMetrics>>,
     cache_rules: OnceLock<CacheRules>,
+    api: OnceLock<crate::apiguard::CompiledApi>,
     pub(crate) detector: crate::notify::DetectorSlot,
     pub(crate) telemetry: crate::telemetry::TallySlot,
     pub(crate) upstreams: crate::proxy::UpstreamSlot,
@@ -52,12 +55,18 @@ impl DomainRuntime {
     pub(crate) fn cache_rules(&self, domain: &DomainConfig) -> &CacheRules {
         self.cache_rules.get_or_init(|| CacheRules::compile(domain))
     }
+
+    pub(crate) fn api(&self, domain: &DomainConfig) -> &crate::apiguard::CompiledApi {
+        self.api
+            .get_or_init(|| crate::apiguard::CompiledApi::new(&domain.waf.api))
+    }
 }
 
 pub(crate) struct ConfigRuntime {
     config: Arc<DitchConfig>,
     index: DomainIndex,
     domains: Box<[DomainRuntime]>,
+    admin_networks: OnceLock<Box<[IpNetwork]>>,
 }
 
 impl fmt::Debug for ConfigRuntime {
@@ -76,7 +85,17 @@ impl ConfigRuntime {
                 .iter()
                 .map(|_| DomainRuntime::default())
                 .collect(),
+            admin_networks: OnceLock::new(),
         }
+    }
+
+    /// [`crate::bans::is_admin_address`] for this snapshot, parsed once.
+    pub(crate) fn is_admin(&self, ip: IpAddr) -> bool {
+        let ip = ip.to_canonical();
+        self.admin_networks
+            .get_or_init(|| crate::bans::admin_networks(&self.config).into())
+            .iter()
+            .any(|network| network.contains(ip))
     }
 
     pub(crate) const fn config(&self) -> &Arc<DitchConfig> {
@@ -126,6 +145,48 @@ impl RuntimeCache {
 mod tests {
     use super::*;
     use crate::config::DomainMode;
+
+    #[test]
+    fn administrators_are_the_ones_the_bans_module_names() {
+        let mut configs = Vec::new();
+        for (trusted, allowed) in [
+            (vec![], vec![]),
+            (
+                vec![" 198.51.100.0/24 ", "2001:db8::/64", "bogus"],
+                vec!["192.0.2.7", "198.51.100.0/24"],
+            ),
+            (vec!["0.0.0.0/0"], vec!["::/0", "192.0.2.7/32"]),
+            (vec!["10.0.0.0/8"], vec![]),
+        ] {
+            let mut config = DitchConfig::default();
+            config.xdp.trusted_networks = trusted.into_iter().map(str::to_owned).collect();
+            config.panel.allowed_networks = allowed.into_iter().map(str::to_owned).collect();
+            configs.push(Arc::new(config));
+        }
+        let ips = [
+            "198.51.100.9",
+            "198.51.101.9",
+            "192.0.2.7",
+            "192.0.2.8",
+            "2001:db8::1",
+            "2001:db8:0:1::1",
+            "::ffff:198.51.100.9",
+            "::ffff:192.0.2.7",
+            "10.1.2.3",
+            "::1",
+        ];
+        let mut admins = 0;
+        for config in &configs {
+            let runtime = ConfigRuntime::new(config);
+            for ip in ips {
+                let ip: std::net::IpAddr = ip.parse().expect("ip");
+                let expected = crate::bans::is_admin_address(config, ip);
+                admins += usize::from(expected);
+                assert_eq!(runtime.is_admin(ip), expected, "{ip}");
+            }
+        }
+        assert!(admins > 0);
+    }
 
     fn config(names: &[&str]) -> Arc<DitchConfig> {
         let mut config = DitchConfig::default();

@@ -368,7 +368,7 @@ impl WafEngine {
         if !settings.enabled
             || domain.waf.paused
             || ctx.client().is_trusted_proxy
-            || crate::bans::is_admin_address(ctx.config(), ctx.client_ip())
+            || ctx.runtime().is_admin(ctx.client_ip())
         {
             return;
         }
@@ -557,7 +557,7 @@ impl WafEngine {
                 // a browser sent on another page's behalf would ban whoever that page chose.
                 if ban_secs > 0
                     && !ctx.client().is_trusted_proxy
-                    && !crate::bans::is_admin_address(ctx.config(), client_ip)
+                    && !ctx.runtime().is_admin(client_ip)
                     && (preset == BanPreset::RateLimit
                         || !self.spares_induced(chosen_by_another_page(req.headers()), client_ip))
                 {

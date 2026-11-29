@@ -208,16 +208,26 @@ impl Ruleset {
     /// Scores `values` with the rules `config` keeps for `path`.
     #[must_use]
     pub fn evaluate(&self, values: &[Value<'_>], config: &CrsConfig, path: &str) -> Outcome {
+        let excluded: Vec<(u32, u32)> = config
+            .exclusions
+            .iter()
+            .filter(|exclusion| {
+                exclusion
+                    .path
+                    .as_deref()
+                    .is_none_or(|prefix| path.starts_with(prefix))
+            })
+            .filter_map(crate::config::CrsExclusion::range)
+            .collect();
         let active: Vec<bool> = self
             .rules
             .iter()
             .map(|rule| {
                 rule.paranoia <= config.paranoia
                     && rule.score > 0
-                    && !config
-                        .exclusions
+                    && !excluded
                         .iter()
-                        .any(|exclusion| exclusion.covers(rule.id, path))
+                        .any(|&(low, high)| (low..=high).contains(&rule.id))
             })
             .collect();
         let mut held = vec![false; self.offsets.last().copied().unwrap_or_default()];

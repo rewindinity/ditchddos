@@ -291,3 +291,52 @@ fn values_keep_their_decoding_and_lossy_names() {
         ]
     );
 }
+
+#[test]
+fn exclusions_remove_exactly_the_rules_they_cover() {
+    let rules = Ruleset::compile(BUNDLED, BUNDLED_VERSION);
+    let exclusion = |rules: &str, path: Option<&str>| crate::config::CrsExclusion {
+        rules: rules.into(),
+        path: path.map(Into::into),
+    };
+    let exclusions = vec![
+        exclusion("930120", None),
+        exclusion(" 932100 - 932199 ", None),
+        exclusion("941000-941999", Some("/s")),
+        exclusion("942100-942999", Some("/nowhere")),
+        exclusion("9-1", None),
+        exclusion("bogus", None),
+        exclusion("933100-933100", Some("/c")),
+    ];
+    let mut removed = 0;
+    for uri in [
+        "/view?file=%2fetc%2fpasswd",
+        "/ping?host=127.0.0.1%3Bcat%20/etc/hosts",
+        "/run?cmd=%24(id)",
+        "/s?q=%22onmouseover=x",
+        "/s?q=%3Cscript%3Ealert(1)%3C/script%3E",
+        "/c?x=%3C%3Fphp%20echo%201%3B",
+        "/q?id=1%27%20union%20select%201,2--",
+    ] {
+        let req = request("GET", uri, &[]);
+        let values = head_values(&req);
+        let path = req.uri().path();
+        let mut config = CrsConfig {
+            mode: CrsMode::Enforce,
+            paranoia: 2,
+            ..CrsConfig::default()
+        };
+        let all = rules.evaluate(&values, &config, path);
+        config.exclusions.clone_from(&exclusions);
+        let kept = rules.evaluate(&values, &config, path);
+        let expected: Vec<u32> = all
+            .rules
+            .iter()
+            .copied()
+            .filter(|id| !exclusions.iter().any(|e| e.covers(*id, path)))
+            .collect();
+        assert_eq!(kept.rules, expected, "{uri}");
+        removed += all.rules.len() - kept.rules.len();
+    }
+    assert!(removed > 0);
+}

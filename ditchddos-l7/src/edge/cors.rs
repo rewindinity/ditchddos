@@ -274,6 +274,10 @@ impl CorsPolicy {
             .map_or(&self.base, |(_, set)| set)
     }
 
+    pub(super) fn needs_path(&self) -> bool {
+        !self.paths.is_empty()
+    }
+
     pub(super) fn classify<B>(&self, req: &Request<B>, host: &str, path: &str) -> CorsRequest {
         let headers = req.headers();
         let Some(raw) = headers.get(ORIGIN) else {

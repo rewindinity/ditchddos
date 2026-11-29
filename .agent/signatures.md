@@ -81,14 +81,17 @@ L175 struct Expect<'a>
 L193 fn verify(token: &str, expect: &Expect<'_>, now: u64) -> Result<String, String>
 
 ### ditchddos-l7/src/apiguard/mod.rs
-L17 const RULE_PREFIX: &str
-L21 enum Refusal
-L29 impl Refusal
-  L31 const fn status(&self) -> StatusCode
-L267 struct ApiFilter
-L269 impl WafRule for ApiFilter
-L305 async fn inspect_body(req: Request<ReqBody>, ctx: &RequestContext) -> Result<Request<ReqBody>, Box<(Response<RespBody>, WafDecision)>>
-L372 fn spawn_jwks_refresh(engine: crate::config::ConfigEngine) -> tokio::task::JoinHandle<()>
+L19 const RULE_PREFIX: &str
+L23 enum Refusal
+L31 impl Refusal
+  L33 const fn status(&self) -> StatusCode
+L67 (crate) struct CompiledApi
+L74 impl CompiledApi
+  L75 (crate) fn new(api: &ApiConfig) -> Self
+L345 struct ApiFilter
+L347 impl WafRule for ApiFilter
+L386 async fn inspect_body(req: Request<ReqBody>, ctx: &RequestContext) -> Result<Request<ReqBody>, Box<(Response<RespBody>, WafDecision)>>
+L454 fn spawn_jwks_refresh(engine: crate::config::ConfigEngine) -> tokio::task::JoinHandle<()>
 
 ### ditchddos-l7/src/apiguard/openapi.rs
 L14 fn import(document: &[u8]) -> Result<Vec<ApiEndpoint>, String>
@@ -870,27 +873,27 @@ L107 impl ControlServer
 L285 async fn send(path: &Path, request: &ControlRequest) -> Result<ControlReply, ControlError>
 
 ### ditchddos-l7/src/edge/headers.rs
-L86 (super) trait Vars
-  L87 fn get(&self, var: Var) -> &str
+L90 (super) trait Vars
+  L91 fn get(&self, var: Var) -> &str
 
 ### ditchddos-l7/src/edge/mod.rs
 L28 struct EdgeConfigError
-L82 struct Edge
-L93 impl Edge
-  L96 fn with_ip_sets(mut self, ip_sets: IpSetManager) -> Self
-  L101 fn validate(config: &DitchConfig) -> Result<(), EdgeConfigError>
-  L130 (crate) fn begin(&self, req: &Request<ReqBody>, ctx: &RequestContext) -> Option<Arc<EdgeRequest>>
-  L139 (crate) fn begin_refused(&self, req: &Request<ReqBody>, ctx: &RequestContext) -> Option<Arc<EdgeRequest>>
-L241 impl Vars for ValuesFor<'_>
-L265 (crate) enum Source
-L275 (crate) enum Answer
-L280 (crate) struct EdgeRequest
-L292 impl EdgeRequest
-  L308 (crate) const fn is_preflight(&self) -> bool
-  L324 (crate) fn answer(&self, req: &Request<ReqBody>) -> Option<Answer>
-  L359 (crate) fn attach(self: &Arc<Self>, req: &mut Request<ReqBody>)
-  L366 (crate) fn finish(&self, mut resp: Response<RespBody>, source: Source) -> Response<RespBody>
-L413 (crate) fn rewrite_request(parts: &mut http::request::Parts)
+L86 struct Edge
+L97 impl Edge
+  L100 fn with_ip_sets(mut self, ip_sets: IpSetManager) -> Self
+  L105 fn validate(config: &DitchConfig) -> Result<(), EdgeConfigError>
+  L134 (crate) fn begin(&self, req: &Request<ReqBody>, ctx: &RequestContext) -> Option<Arc<EdgeRequest>>
+  L143 (crate) fn begin_refused(&self, req: &Request<ReqBody>, ctx: &RequestContext) -> Option<Arc<EdgeRequest>>
+L246 impl Vars for ValuesFor<'_>
+L270 (crate) enum Source
+L280 (crate) enum Answer
+L285 (crate) struct EdgeRequest
+L297 impl EdgeRequest
+  L313 (crate) const fn is_preflight(&self) -> bool
+  L329 (crate) fn answer(&self, req: &Request<ReqBody>) -> Option<Answer>
+  L364 (crate) fn attach(self: &Arc<Self>, req: &mut Request<ReqBody>)
+  L371 (crate) fn finish(&self, mut resp: Response<RespBody>, source: Source) -> Response<RespBody>
+L423 (crate) fn rewrite_request(parts: &mut http::request::Parts)
 
 ### ditchddos-l7/src/edge/preview.rs
 L15 enum PreflightOutcome
@@ -2299,23 +2302,25 @@ L66 (crate) fn server_config(mut base: quinn::ServerConfig, config: &DitchConfig
 L77 (crate) async fn run_h3_udp_listener(endpoint: quinn::Endpoint, base_config: quinn::ServerConfig, shared: Arc<Listening>, mut shutdown_rx: watch::Receiver<bool>)
 
 ### ditchddos-l7/src/server/runtime.rs
-L11 (crate) struct Slot<O, T>
-L23 impl<O, T> Slot<O, T>
-  L24 (crate) fn get(&self, owner: &Arc<O>) -> Option<&T>
-  L31 (crate) fn set(&self, owner: &Arc<O>, value: T)
-L38 (crate) struct DomainRuntime
-L46 impl DomainRuntime
-  L47 (crate) fn metrics(&self, domain: &DomainConfig) -> &DomainMetrics
-  L52 (crate) fn cache_rules(&self, domain: &DomainConfig) -> &CacheRules
-L57 (crate) struct ConfigRuntime
-L69 impl ConfigRuntime
-  L70 (crate) fn new(config: &Arc<DitchConfig>) -> Self
-  L82 (crate) const fn config(&self) -> &Arc<DitchConfig>
-  L86 (crate) fn domain_index(&self, canonical_host: &str) -> Option<usize>
-  L90 (crate) fn domain(&self, index: usize) -> Option<(&DomainConfig, &DomainRuntime)>
-L97 (crate) struct RuntimeCache
-L102 impl RuntimeCache
-  L103 (crate) fn for_config(&self, config: &Arc<DitchConfig>) -> Arc<ConfigRuntime>
+L13 (crate) struct Slot<O, T>
+L25 impl<O, T> Slot<O, T>
+  L26 (crate) fn get(&self, owner: &Arc<O>) -> Option<&T>
+  L33 (crate) fn set(&self, owner: &Arc<O>, value: T)
+L40 (crate) struct DomainRuntime
+L49 impl DomainRuntime
+  L50 (crate) fn metrics(&self, domain: &DomainConfig) -> &DomainMetrics
+  L55 (crate) fn cache_rules(&self, domain: &DomainConfig) -> &CacheRules
+  L59 (crate) fn api(&self, domain: &DomainConfig) -> &crate::apiguard::CompiledApi
+L65 (crate) struct ConfigRuntime
+L78 impl ConfigRuntime
+  L79 (crate) fn new(config: &Arc<DitchConfig>) -> Self
+  L93 (crate) fn is_admin(&self, ip: IpAddr) -> bool
+  L101 (crate) const fn config(&self) -> &Arc<DitchConfig>
+  L105 (crate) fn domain_index(&self, canonical_host: &str) -> Option<usize>
+  L109 (crate) fn domain(&self, index: usize) -> Option<(&DomainConfig, &DomainRuntime)>
+L116 (crate) struct RuntimeCache
+L121 impl RuntimeCache
+  L122 (crate) fn for_config(&self, config: &Arc<DitchConfig>) -> Arc<ConfigRuntime>
 
 ### ditchddos-l7/src/server/tcp.rs
 L35 (crate) struct Listening
@@ -2757,17 +2762,17 @@ L87 impl Ruleset
   L199 fn len(&self) -> usize
   L204 fn is_empty(&self) -> bool
   L210 fn evaluate(&self, values: &[Value<'_>], config: &CrsConfig, path: &str) -> Outcome
-L337 struct Outcome
-L345 struct Value<'a>
-L423 fn head_values<B>(req: &Request<B>) -> Vec<Value<'_>>
-L496 fn rules() -> Arc<Ruleset>
-L500 fn install(ruleset: Ruleset)
-L554 struct CrsFilter
-L556 impl WafRule for CrsFilter
-L584 (crate) async fn inspect_body(req: Request<ReqBody>, ctx: &RequestContext, earlier: Option<&WafDecision>) -> Result<Request<ReqBody>, Box<(Request<ReqBody>, WafDecision)>>
-L625 fn stored_path(state_dir: &Path) -> PathBuf
-L630 fn load_stored(state_dir: &Path)
-L649 fn spawn_feed(engine: crate::config::ConfigEngine, state_dir: PathBuf) -> tokio::task::JoinHandle<()>
+L347 struct Outcome
+L355 struct Value<'a>
+L433 fn head_values<B>(req: &Request<B>) -> Vec<Value<'_>>
+L506 fn rules() -> Arc<Ruleset>
+L510 fn install(ruleset: Ruleset)
+L564 struct CrsFilter
+L566 impl WafRule for CrsFilter
+L594 (crate) async fn inspect_body(req: Request<ReqBody>, ctx: &RequestContext, earlier: Option<&WafDecision>) -> Result<Request<ReqBody>, Box<(Request<ReqBody>, WafDecision)>>
+L635 fn stored_path(state_dir: &Path) -> PathBuf
+L640 fn load_stored(state_dir: &Path)
+L659 fn spawn_feed(engine: crate::config::ConfigEngine, state_dir: PathBuf) -> tokio::task::JoinHandle<()>
 
 ### ditchddos-l7/src/waf/crs/parse.rs
 L7 enum Variable
@@ -3832,7 +3837,7 @@ L3258 int main(int argc, char **argv)
 - ditchddos-l7/tests/connection_limits.rs: 14
 - ditchddos-l7/tests/crs_rules.rs: 2
 - ditchddos-l7/tests/descriptor_budget.rs: 1
-- ditchddos-l7/tests/edge_cors_headers.rs: 8
+- ditchddos-l7/tests/edge_cors_headers.rs: 9
 - ditchddos-l7/tests/emergency_bypass.rs: 3
 - ditchddos-l7/tests/error_pages.rs: 25
 - ditchddos-l7/tests/event_export.rs: 1

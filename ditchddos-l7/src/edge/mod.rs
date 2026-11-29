@@ -34,6 +34,8 @@ struct DomainEdge {
     name: String,
     cors: Option<CorsPolicy>,
     headers: HeaderPolicy,
+    /// Whether a CORS path set or a header rule condition reads the request path.
+    needs_path: bool,
 }
 
 impl DomainEdge {
@@ -45,10 +47,12 @@ impl DomainEdge {
                 .map_err(|err| errors.push(err))
                 .ok(),
         };
+        let needs_path = cors.as_ref().is_some_and(CorsPolicy::needs_path) || headers.needs_path();
         let edge = Self {
             name: domain.domain.clone(),
             cors,
             headers,
+            needs_path,
         };
         (edge, errors)
     }
@@ -159,15 +163,16 @@ impl Edge {
             return None;
         }
 
-        let path = RequestPath::parse(req.uri()).normalized.into_owned();
+        let path = if domain.needs_path {
+            RequestPath::parse(req.uri()).normalized.into_owned()
+        } else {
+            String::new()
+        };
         let cors = domain
             .cors
             .as_ref()
             .map(|cors| cors.classify(req, ctx.host(), &path));
-        let values = Var::ALL
-            .iter()
-            .any(|var| domain.headers.uses(*var))
-            .then(|| self.values(&domain, ctx));
+        let values = domain.headers.uses_any().then(|| self.values(&domain, ctx));
         Some(Arc::new(EdgeRequest {
             domain,
             method: req.method().clone(),
@@ -375,7 +380,12 @@ impl EdgeRequest {
         };
         if rules_apply {
             let status = resp.status();
-            let ray_id = rejection_ray_id(&resp).map(|ray_id| ray_id.to_string());
+            let ray_id = self
+                .domain
+                .headers
+                .uses(Var::RayId)
+                .then(|| rejection_ray_id(&resp).map(|ray_id| ray_id.to_string()))
+                .flatten();
             let skipped = self.domain.headers.apply_response(
                 resp.headers_mut(),
                 &self.matched(),
