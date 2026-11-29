@@ -1073,6 +1073,23 @@ mod tests {
     }
 
     #[test]
+    fn a_simple_path_matches_targets_in_any_case() {
+        for raw in [
+            "/ETC/PASSWD",
+            "/Etc/Passwd/",
+            "/PROC/SELF/ENVIRON",
+            "/proc/1234/Cmdline",
+            "/TMP/sess_ABC-123",
+            "/var/lib/php/Sessions/SESS_abc",
+        ] {
+            assert_eq!(path(raw), Some(LfiRule::Target), "{raw}");
+        }
+        for raw in ["/Static/App.js", "/Blog/Etc/Passwd", "/API/v1/Users/42"] {
+            assert_eq!(path(raw), None, "{raw}");
+        }
+    }
+
+    #[test]
     fn targets_normalize_like_the_values_they_match() {
         assert_eq!(
             normalize_target("../../etc/passwd").as_deref(),

@@ -229,3 +229,65 @@ fn paranoia_exclusions_and_thresholds_decide() {
         "log mode refuses nothing"
     );
 }
+
+#[test]
+fn values_keep_their_decoding_and_lossy_names() {
+    let flat = |values: &[Value<'_>]| -> Vec<(Variable, Option<String>, Vec<u8>)> {
+        values
+            .iter()
+            .map(|v| {
+                (
+                    v.variable,
+                    v.key.as_deref().map(str::to_owned),
+                    v.bytes.to_vec(),
+                )
+            })
+            .collect()
+    };
+    let req = request(
+        "GET",
+        "/a%2Fb+c?n%FFame=v+1&plain=x&=e&k&%41=%zz",
+        &[("x-h", "1")],
+    );
+    let mut values = head_values(&req);
+    push_body(&mut values, Some(BodyKind::Form), b"f%20=1+2&g");
+    let names = |name: &str| {
+        (
+            Variable::ArgsNames,
+            Some(name.to_owned()),
+            name.as_bytes().to_vec(),
+        )
+    };
+    let arg = |name: &str, value: &[u8]| (Variable::Args, Some(name.to_owned()), value.to_vec());
+    assert_eq!(
+        flat(&values),
+        vec![
+            (
+                Variable::RequestUri,
+                None,
+                b"/a%2Fb+c?n%FFame=v+1&plain=x&=e&k&%41=%zz".to_vec()
+            ),
+            (Variable::RequestFilename, None, b"/a/b c".to_vec()),
+            names("n\u{FFFD}ame"),
+            arg("n\u{FFFD}ame", b"v 1"),
+            names("plain"),
+            arg("plain", b"x"),
+            names(""),
+            arg("", b"e"),
+            names("k"),
+            arg("k", b""),
+            names("A"),
+            arg("A", b"%zz"),
+            (
+                Variable::RequestHeaders,
+                Some("x-h".to_owned()),
+                b"1".to_vec()
+            ),
+            names("f "),
+            arg("f ", b"1 2"),
+            names("g"),
+            arg("g", b""),
+            (Variable::RequestBody, None, b"f%20=1+2&g".to_vec()),
+        ]
+    );
+}

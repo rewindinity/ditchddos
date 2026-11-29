@@ -545,6 +545,76 @@ async fn sql_injection_is_caught_in_the_path_query_and_form_body() {
 }
 
 #[tokio::test]
+async fn sqli_is_checked_everywhere_before_xss_when_both_are_on() {
+    let edge = Edge::start(|domain| {
+        domain.waf.path_filter.sqli = injection(true, WafAction::FullDrop, 0);
+        domain.waf.path_filter.sqli.inspect_cookies = true;
+        domain.waf.path_filter.xss = injection(true, WafAction::Drop, 0);
+        domain.waf.path_filter.xss.inspect_cookies = true;
+    })
+    .await;
+    let with_cookie = |target: &str, cookie: &str| {
+        request(Method::GET, target)
+            .header(COOKIE, cookie)
+            .body(Full::default())
+            .expect("request")
+    };
+    let cases = [
+        (
+            with_cookie(
+                "/%3Cscript%3Ealert(1)%3C/script%3E?id=1%27%20OR%20%271%27=%271",
+                "a=b",
+            ),
+            true,
+        ),
+        (
+            with_cookie(
+                "/s?q=%3Cscript%3Ealert(1)%3C/script%3E",
+                "id=1'%20OR%20'1'='1",
+            ),
+            true,
+        ),
+        (
+            with_cookie(
+                "/s?q=%3Cscript%3Ealert(1)%3C/script%3E&id=-1+UNION+SELECT+1",
+                "a=b",
+            ),
+            true,
+        ),
+        (
+            with_cookie("/s?q=%3Cimg%20src=x%20onerror=alert(1)%3E&x=y", "a=b"),
+            false,
+        ),
+        (
+            with_cookie(
+                "/s?q=o%27reilly%20books",
+                "s=%3Cscript%3Ealert(1)%3C/script%3E",
+            ),
+            false,
+        ),
+        (
+            with_cookie("/s?q=o%27reilly%20books&n=red+shoes", "theme=dark"),
+            false,
+        ),
+    ];
+    let mut bans = 0;
+    for (index, (req, sqli)) in cases.into_iter().enumerate() {
+        let clean = index == 5;
+        let status = edge.send(req).await;
+        let expected = if clean {
+            StatusCode::OK
+        } else {
+            StatusCode::FORBIDDEN
+        };
+        assert_eq!(status, expected, "case {index}");
+        bans += usize::from(sqli);
+        assert_eq!(edge.bans().len(), bans, "case {index}");
+    }
+    let rules: Vec<String> = edge.bans().into_iter().map(|(_, rule)| rule).collect();
+    assert_eq!(rules, ["sqli-tautology", "sqli-tautology", "sqli-union"]);
+}
+
+#[tokio::test]
 async fn xss_is_caught_with_its_own_action() {
     let edge = Edge::start(|domain| {
         domain.waf.path_filter.xss = injection(true, WafAction::Drop, 0);

@@ -231,29 +231,65 @@ impl InjectionPolicy {
         .filter(|policy| policy.verdict.stops_pipeline())
     }
 
-    fn inspect(&self, request: &WafRequest<'_>) -> Option<&'static str> {
+    fn inspect<'a>(
+        &self,
+        request: &WafRequest<'a>,
+        shared: &mut SharedValues<'a>,
+    ) -> Option<&'static str> {
         let uri = request.req.uri();
+        let kind = self.kind;
+        let keep = shared.keep;
         let path = self
             .inspect_path
-            .then(|| inject::scan(uri.path().as_bytes(), self.kind))
+            .then(|| scan_at(&mut shared.path, keep, 0, uri.path().as_bytes(), kind))
             .flatten();
         path.or_else(|| {
             uri.query()
                 .filter(|_| self.inspect_query)
                 .and_then(|query| {
                     lfi::query_fields(query.as_bytes())
-                        .find_map(|value| inject::scan(value, self.kind))
+                        .enumerate()
+                        .find_map(|(at, value)| scan_at(&mut shared.query, keep, at, value, kind))
                 })
         })
         .or_else(|| {
             self.inspect_cookies
                 .then(|| {
                     lfi::cookie_fields(request.req.headers())
-                        .find_map(|value| inject::scan(value, self.kind))
+                        .enumerate()
+                        .find_map(|(at, value)| scan_at(&mut shared.cookies, keep, at, value, kind))
                 })
                 .flatten()
         })
     }
+}
+
+/// The request's values as the injection policies prepare them, so that SQLi and XSS decode and
+/// normalize each value once. Policies walk the values in the same order, so each list only grows.
+struct SharedValues<'a> {
+    keep: bool,
+    path: Vec<Option<inject::Prepared<'a>>>,
+    query: Vec<Option<inject::Prepared<'a>>>,
+    cookies: Vec<Option<inject::Prepared<'a>>>,
+}
+
+fn scan_at<'a>(
+    prepared: &mut Vec<Option<inject::Prepared<'a>>>,
+    keep: bool,
+    at: usize,
+    value: &'a [u8],
+    kind: InjectionKind,
+) -> Option<&'static str> {
+    if !keep {
+        return inject::scan(value, kind);
+    }
+    if let Some(value) = prepared.get(at) {
+        return value.as_ref()?.first(kind);
+    }
+    let value = inject::prepare(value);
+    let rule = value.as_ref().and_then(|value| value.first(kind));
+    prepared.push(value);
+    rule
 }
 
 pub(super) struct LfiPolicy {
@@ -435,8 +471,14 @@ impl WafRule for PathFilter {
             return Some(WafDecision::new(rule.rule_id(), lfi.verdict));
         }
 
+        let mut shared = SharedValues {
+            keep: policy.injections.len() > 1,
+            path: Vec::new(),
+            query: Vec::new(),
+            cookies: Vec::new(),
+        };
         for injection in &policy.injections {
-            if let Some(rule_id) = injection.inspect(request)
+            if let Some(rule_id) = injection.inspect(request, &mut shared)
                 && request.settle(injection.verdict).stops_pipeline()
             {
                 return Some(WafDecision::new(rule_id, injection.verdict));

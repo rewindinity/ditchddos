@@ -2752,22 +2752,22 @@ L250 impl WafRule for AntiBotFilter
 L23 const BUNDLED: &str
 L24 const BUNDLED_VERSION: &str
 L54 struct Ruleset
-L85 impl Ruleset
-  L87 fn compile(text: &str, source: impl Into<String>) -> Self
-  L190 fn len(&self) -> usize
-  L195 fn is_empty(&self) -> bool
-  L201 fn evaluate(&self, values: &[Value<'_>], config: &CrsConfig, path: &str) -> Outcome
-L330 struct Outcome
-L338 struct Value<'a>
-L409 fn head_values<B>(req: &Request<B>) -> Vec<Value<'_>>
-L482 fn rules() -> Arc<Ruleset>
-L486 fn install(ruleset: Ruleset)
-L540 struct CrsFilter
-L542 impl WafRule for CrsFilter
-L558 (crate) async fn inspect_body(req: Request<ReqBody>, ctx: &RequestContext, earlier: Option<&WafDecision>) -> Result<Request<ReqBody>, Box<(Request<ReqBody>, WafDecision)>>
-L604 fn stored_path(state_dir: &Path) -> PathBuf
-L609 fn load_stored(state_dir: &Path)
-L628 fn spawn_feed(engine: crate::config::ConfigEngine, state_dir: PathBuf) -> tokio::task::JoinHandle<()>
+L87 impl Ruleset
+  L89 fn compile(text: &str, source: impl Into<String>) -> Self
+  L199 fn len(&self) -> usize
+  L204 fn is_empty(&self) -> bool
+  L210 fn evaluate(&self, values: &[Value<'_>], config: &CrsConfig, path: &str) -> Outcome
+L337 struct Outcome
+L345 struct Value<'a>
+L423 fn head_values<B>(req: &Request<B>) -> Vec<Value<'_>>
+L496 fn rules() -> Arc<Ruleset>
+L500 fn install(ruleset: Ruleset)
+L554 struct CrsFilter
+L556 impl WafRule for CrsFilter
+L584 (crate) async fn inspect_body(req: Request<ReqBody>, ctx: &RequestContext, earlier: Option<&WafDecision>) -> Result<Request<ReqBody>, Box<(Request<ReqBody>, WafDecision)>>
+L625 fn stored_path(state_dir: &Path) -> PathBuf
+L630 fn load_stored(state_dir: &Path)
+L649 fn spawn_feed(engine: crate::config::ConfigEngine, state_dir: PathBuf) -> tokio::task::JoinHandle<()>
 
 ### ditchddos-l7/src/waf/crs/parse.rs
 L7 enum Variable
@@ -2794,8 +2794,8 @@ L20 (crate) struct Decoded<'a>
 L29 impl<'a> Decoded<'a>
   L30 (crate) fn new(raw: &'a [u8], leniency: Leniency) -> Self
 L59 (crate) fn percent_decoded_once(raw: &[u8], leniency: Leniency) -> Option<Vec<u8>>
-L125 (crate) struct Lookalikes
-L134 (crate) fn collapse_lookalikes(bytes: &[u8], leniency: Leniency, found: &mut Lookalikes) -> Vec<u8>
+L128 (crate) struct Lookalikes
+L137 (crate) fn collapse_lookalikes(bytes: &[u8], leniency: Leniency, found: &mut Lookalikes) -> Vec<u8>
 
 ### ditchddos-l7/src/waf/expression.rs
 L428 struct ExpressionFilter
@@ -2807,10 +2807,14 @@ L29 impl InducedTracker
   L32 (crate) fn spare(self: &Arc<Self>, client: IpAddr, now: u64) -> bool
 
 ### ditchddos-l7/src/waf/inject.rs
-L6 enum InjectionKind
-L11 impl InjectionKind
-  L13 const fn config_name(self) -> &'static str
-L193 fn scan(raw: &[u8], kind: InjectionKind) -> Option<&'static str>
+L7 enum InjectionKind
+L12 impl InjectionKind
+  L14 const fn config_name(self) -> &'static str
+L194 fn scan(raw: &[u8], kind: InjectionKind) -> Option<&'static str>
+L199 (crate) struct Prepared<'a>
+L205 (crate) fn prepare(raw: &[u8]) -> Option<Prepared<'_>>
+L217 impl Prepared<'_>
+  L218 (crate) fn first(&self, kind: InjectionKind) -> Option<&'static str>
 
 ### ditchddos-l7/src/waf/lfi.rs
 L42 enum LfiRule
@@ -2896,10 +2900,10 @@ L131 (crate) enum PathMatcher
 L137 impl PathMatcher
   L138 (crate) fn compile(match_type: &PathMatchType, pattern: &str) -> Result<Self, regex::Error>
   L150 (crate) fn matches(&self, path: &str) -> bool
-L289 fn inspect_request_line(uri: &Uri, targets: &LfiTargets, inspect_query: bool) -> Option<LfiRule>
-L305 fn builtin_rule(path: &RequestPath<'_>, lfi_covers_query: bool) -> Option<&'static str>
-L416 struct PathFilter
-L418 impl WafRule for PathFilter
+L325 fn inspect_request_line(uri: &Uri, targets: &LfiTargets, inspect_query: bool) -> Option<LfiRule>
+L341 fn builtin_rule(path: &RequestPath<'_>, lfi_covers_query: bool) -> Option<&'static str>
+L452 struct PathFilter
+L454 impl WafRule for PathFilter
 
 ### ditchddos-l7/src/waf/policy.rs
 L16 enum WafConfigError
@@ -2929,18 +2933,18 @@ L18 const LINGER_SECS: u64
 L32 enum Feature
 L40 const FEATURES: [Feature; 5]
 L148 struct Signature
-L211 struct Signatures
-L218 fn global() -> &'static Signatures
-L224 type Found
-L229 fn find(incident: &[Vector], normal: &[Vector]) -> Option<Found>
-L293 struct DomainSignatures
-L299 impl Signatures
-  L343 fn evaluate(&self, request: &WafRequest<'_>) -> Option<WafDecision>
-  L392 fn tick(&self, config: &DitchConfig, attacked: &[String], now: u64) -> Vec<Arc<Signature>>
-  L490 fn list(&self) -> Vec<DomainSignatures>
-  L511 fn enforce(&self, domain: &str, id: &str) -> bool
-  L525 fn remove(&self, domain: &str, id: &str) -> bool
-L542 fn spawn(engine: crate::config::ConfigEngine, detector: crate::notify::AttackDetector) -> tokio::task::JoinHandle<()>
+L213 struct Signatures
+L220 fn global() -> &'static Signatures
+L226 type Found
+L231 fn find(incident: &[Vector], normal: &[Vector]) -> Option<Found>
+L295 struct DomainSignatures
+L301 impl Signatures
+  L347 fn evaluate(&self, request: &WafRequest<'_>) -> Option<WafDecision>
+  L394 fn tick(&self, config: &DitchConfig, attacked: &[String], now: u64) -> Vec<Arc<Signature>>
+  L493 fn list(&self) -> Vec<DomainSignatures>
+  L514 fn enforce(&self, domain: &str, id: &str) -> bool
+  L528 fn remove(&self, domain: &str, id: &str) -> bool
+L545 fn spawn(engine: crate::config::ConfigEngine, detector: crate::notify::AttackDetector) -> tokio::task::JoinHandle<()>
 
 ### ditchddos-l7/src/waf/trust.rs
 L36 (super) trait DomainClientKey
@@ -3222,28 +3226,28 @@ L232 struct SyncStatus
 L241 struct SynProxyStatus
 L271 struct QuicXdpStatus
 L285 struct XdpStatus
-L319 struct BanList
-L338 struct BanSummary
-L345 const TOP_DROPPERS: usize
-L347 const L7_BAN_RESEED: std::time::Duration
-L361 trait XdpControl: Send + Sync + 'static
-  L362 fn bans(&self, limit: usize) -> BanList
-  L363 fn unban(&self, ip: IpAddr) -> bool
-  L364 fn flush_preset(&self, preset: BanPreset) -> u64
-  L365 fn status(&self) -> XdpStatus
-  L367 fn drops(&self) -> Option<Vec<u64>>
-L390 struct BanTable
-L400 impl BanTable
-  L402 fn with_capacity(capacity: usize) -> Self
-L499 impl BanSink for BanTable
-L509 impl XdpControl for BanTable
-L573 enum BanBackend
-L587 impl BanBackend
-  L589 fn live_bans_by_preset(&self) -> [(BanPreset, u64); 3]
-  L599 fn recent_ban_summary(&self) -> Option<Arc<BanSummary>>
-L611 impl BanSink for BanBackend
-L639 impl BanLookup for BanBackend
-L662 impl XdpControl for BanBackend
+L323 struct BanList
+L344 struct BanSummary
+L351 const TOP_DROPPERS: usize
+L353 const L7_BAN_RESEED: std::time::Duration
+L367 trait XdpControl: Send + Sync + 'static
+  L368 fn bans(&self, limit: usize) -> BanList
+  L369 fn unban(&self, ip: IpAddr) -> bool
+  L370 fn flush_preset(&self, preset: BanPreset) -> u64
+  L371 fn status(&self) -> XdpStatus
+  L373 fn drops(&self) -> Option<Vec<u64>>
+L396 struct BanTable
+L406 impl BanTable
+  L408 fn with_capacity(capacity: usize) -> Self
+L505 impl BanSink for BanTable
+L515 impl XdpControl for BanTable
+L580 enum BanBackend
+L594 impl BanBackend
+  L596 fn live_bans_by_preset(&self) -> [(BanPreset, u64); 3]
+  L606 fn recent_ban_summary(&self) -> Option<Arc<BanSummary>>
+L618 impl BanSink for BanBackend
+L646 impl BanLookup for BanBackend
+L669 impl XdpControl for BanBackend
 
 ### ditchddos-l7/src/xdp/offload.rs
 L16 fn xdp_only_sets(config: &DitchConfig, enforcing: bool, status: Option<&SyncStatus>) -> BTreeSet<SetKey>
@@ -3532,8 +3536,8 @@ L241 function logViewer({ domain = null } = {})
 L458 async function render(root)
 
 ### ditchddos-l7/src/panel/assets/js/views/overview.js
-L88 function sslState(row)
-L306 function render(root)
+L89 function sslState(row)
+L307 function render(root)
 
 ### ditchddos-l7/src/panel/assets/js/views/reports.js
 L281 async function render(root, params)
@@ -3839,7 +3843,7 @@ L3258 int main(int argc, char **argv)
 - ditchddos-l7/tests/http_tls_listeners.rs: 3
 - ditchddos-l7/tests/ipset_manager.rs: 19
 - ditchddos-l7/tests/lfi_corpus.rs: 2
-- ditchddos-l7/tests/lfi_filter.rs: 17
+- ditchddos-l7/tests/lfi_filter.rs: 18
 - ditchddos-l7/tests/metrics_endpoint.rs: 3
 - ditchddos-l7/tests/notifications.rs: 5
 - ditchddos-l7/tests/panel_api.rs: 77

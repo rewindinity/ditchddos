@@ -1,5 +1,6 @@
 use super::decode::{Leniency, fully_decoded};
 use regex::bytes::{RegexSet, RegexSetBuilder};
+use std::borrow::Cow;
 use std::sync::LazyLock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -191,24 +192,44 @@ fn normalize(decoded: &[u8]) -> Vec<u8> {
 /// The rule a value breaks, if any. `raw` is still percent-encoded, as it came off the wire.
 #[must_use]
 pub fn scan(raw: &[u8], kind: InjectionKind) -> Option<&'static str> {
+    prepare(raw)?.first(kind)
+}
+
+/// A value decoded and normalized once, for scanning it with both kinds.
+pub(crate) struct Prepared<'a> {
+    decoded: Cow<'a, [u8]>,
+    normalized: Vec<u8>,
+}
+
+/// `None` for a value no rule can match.
+pub(crate) fn prepare(raw: &[u8]) -> Option<Prepared<'_>> {
     if raw.is_empty() || is_plain(raw) {
         return None;
     }
     let decoded = fully_decoded(raw, Leniency::Lenient);
-    let matcher = match kind {
-        InjectionKind::Sqli => &*SQLI,
-        InjectionKind::Xss => &*XSS,
-    };
     let normalized = normalize(&decoded);
-    if let Some(rule) = matcher.first(&normalized) {
-        return Some(rule);
+    Some(Prepared {
+        decoded,
+        normalized,
+    })
+}
+
+impl Prepared<'_> {
+    pub(crate) fn first(&self, kind: InjectionKind) -> Option<&'static str> {
+        let matcher = match kind {
+            InjectionKind::Sqli => &*SQLI,
+            InjectionKind::Xss => &*XSS,
+        };
+        if let Some(rule) = matcher.first(&self.normalized) {
+            return Some(rule);
+        }
+        if kind == InjectionKind::Xss
+            && let Some(entities) = decode_numeric_entities(&self.decoded)
+        {
+            return matcher.first(&normalize(&entities));
+        }
+        None
     }
-    if kind == InjectionKind::Xss
-        && let Some(entities) = decode_numeric_entities(&decoded)
-    {
-        return matcher.first(&normalize(&entities));
-    }
-    None
 }
 
 #[cfg(test)]

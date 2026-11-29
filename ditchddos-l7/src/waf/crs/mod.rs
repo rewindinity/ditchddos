@@ -54,6 +54,8 @@ struct Group {
 pub struct Ruleset {
     rules: Vec<Rule>,
     conditions: Vec<Vec<Compiled>>,
+    /// Where each rule's conditions start in the flat `held` of [`Ruleset::evaluate`].
+    offsets: Vec<usize>,
     groups: Vec<Group>,
     pub skipped: Vec<String>,
     pub source: String,
@@ -177,9 +179,16 @@ impl Ruleset {
                 }
             })
             .collect();
+        let offsets = std::iter::once(0)
+            .chain(conditions.iter().scan(0, |end, list| {
+                *end += list.len();
+                Some(*end)
+            }))
+            .collect();
         Self {
             rules,
             conditions,
+            offsets,
             groups,
             skipped,
             source: source.into(),
@@ -211,11 +220,8 @@ impl Ruleset {
                         .any(|exclusion| exclusion.covers(rule.id, path))
             })
             .collect();
-        let mut held: Vec<Vec<bool>> = self
-            .conditions
-            .iter()
-            .map(|list| vec![false; list.len()])
-            .collect();
+        let mut held = vec![false; self.offsets.last().copied().unwrap_or_default()];
+        let slot = |rule: usize, index: usize| self.offsets[rule] + index;
         let mut transformed: Vec<Option<Cow<'_, [u8]>>> = Vec::with_capacity(values.len());
         for group in &self.groups {
             let wanted = |&(rule, _): &(usize, usize)| active[rule];
@@ -239,7 +245,7 @@ impl Ruleset {
                 };
                 let mut mark = |(rule, index): (usize, usize)| {
                     if active[rule] && applies(&self.conditions[rule][index].condition, value) {
-                        held[rule][index] = true;
+                        held[slot(rule, index)] = true;
                     }
                 };
                 if !group.regex_owner.is_empty() && group.regexes.is_match(bytes) {
@@ -253,20 +259,21 @@ impl Ruleset {
                     }
                 }
                 for &(rule, index) in &group.direct {
-                    if !active[rule] || held[rule][index] {
+                    if !active[rule] || held[slot(rule, index)] {
                         continue;
                     }
                     let compiled = &self.conditions[rule][index];
                     if applies(&compiled.condition, value)
                         && matches(compiled, bytes) != compiled.condition.negated
                     {
-                        held[rule][index] = true;
+                        held[slot(rule, index)] = true;
                     }
                 }
             }
         }
         let mut outcome = Outcome::default();
-        for (rule, conditions) in self.rules.iter().zip(&held) {
+        for (rule, span) in self.rules.iter().zip(self.offsets.windows(2)) {
+            let conditions = &held[span[0]..span[1]];
             if !conditions.is_empty() && conditions.iter().all(|held| *held) {
                 outcome.score += rule.score;
                 outcome.rules.push(rule.id);
@@ -341,15 +348,15 @@ pub struct Value<'a> {
     pub bytes: Cow<'a, [u8]>,
 }
 
-fn decoded(raw: &[u8]) -> Vec<u8> {
-    Transform::UrlDecode.apply(raw)
+fn decoded(raw: &[u8]) -> Cow<'_, [u8]> {
+    transform::apply_all(&[Transform::UrlDecode], raw)
 }
 
 fn capped(bytes: &[u8]) -> &[u8] {
     &bytes[..bytes.len().min(MAX_VALUE_BYTES)]
 }
 
-fn push_form(values: &mut Vec<Value<'_>>, form: &[u8]) {
+fn push_form<'a>(values: &mut Vec<Value<'a>>, form: &'a [u8]) {
     for pair in form.split(|b| *b == b'&').filter(|pair| !pair.is_empty()) {
         if values.len() >= MAX_VALUES {
             return;
@@ -358,16 +365,23 @@ fn push_form(values: &mut Vec<Value<'_>>, form: &[u8]) {
             Some(at) => (&pair[..at], &pair[at + 1..]),
             None => (pair, &b""[..]),
         };
-        let name = String::from_utf8_lossy(&decoded(capped(name))).into_owned();
+        let name = match decoded(capped(name)) {
+            Cow::Borrowed(bytes) => String::from_utf8_lossy(bytes),
+            Cow::Owned(bytes) => Cow::Owned(String::from_utf8_lossy(&bytes).into_owned()),
+        };
+        let name_bytes = match &name {
+            Cow::Borrowed(text) => Cow::Borrowed(text.as_bytes()),
+            Cow::Owned(text) => Cow::Owned(text.clone().into_bytes()),
+        };
         values.push(Value {
             variable: Variable::ArgsNames,
-            key: Some(Cow::Owned(name.clone())),
-            bytes: Cow::Owned(name.clone().into_bytes()),
+            key: Some(name.clone()),
+            bytes: name_bytes,
         });
         values.push(Value {
             variable: Variable::Args,
-            key: Some(Cow::Owned(name)),
-            bytes: Cow::Owned(decoded(capped(value))),
+            key: Some(name),
+            bytes: decoded(capped(value)),
         });
     }
 }
@@ -420,7 +434,7 @@ pub fn head_values<B>(req: &Request<B>) -> Vec<Value<'_>> {
     values.push(Value {
         variable: Variable::RequestFilename,
         key: None,
-        bytes: Cow::Owned(decoded(capped(req.uri().path().as_bytes()))),
+        bytes: decoded(capped(req.uri().path().as_bytes())),
     });
     if let Some(query) = req.uri().query() {
         push_form(&mut values, query.as_bytes());
@@ -457,7 +471,7 @@ fn body_kind<B>(req: &Request<B>) -> Option<BodyKind> {
     }
 }
 
-fn push_body(values: &mut Vec<Value<'_>>, kind: Option<BodyKind>, body: &[u8]) {
+fn push_body<'a>(values: &mut Vec<Value<'a>>, kind: Option<BodyKind>, body: &'a [u8]) {
     match kind {
         Some(BodyKind::Form) => push_form(values, body),
         Some(BodyKind::Json) => {
@@ -470,7 +484,7 @@ fn push_body(values: &mut Vec<Value<'_>>, kind: Option<BodyKind>, body: &[u8]) {
     values.push(Value {
         variable: Variable::RequestBody,
         key: None,
-        bytes: Cow::Owned(body.to_vec()),
+        bytes: Cow::Borrowed(body),
     });
 }
 
@@ -554,6 +568,18 @@ impl WafRule for CrsFilter {
     }
 }
 
+fn score_with_body<B>(
+    rules: &Ruleset,
+    config: &CrsConfig,
+    head: &Request<B>,
+    kind: Option<BodyKind>,
+    body: &[u8],
+) -> Outcome {
+    let mut values = head_values(head);
+    push_body(&mut values, kind, body);
+    rules.evaluate(&values, config, head.uri().path())
+}
+
 /// Scores a request with its form or JSON body, then hands it on with the body whole.
 pub(crate) async fn inspect_body(
     req: Request<ReqBody>,
@@ -576,22 +602,17 @@ pub(crate) async fn inspect_body(
     let (parts, body) = req.into_parts();
     let (prefix, body) = super::body::buffer_prefix(body, config.body_bytes, timeout).await;
     let req = Request::from_parts(parts, body);
-    let mut head = Request::new(());
-    *head.uri_mut() = req.uri().clone();
-    *head.headers_mut() = req.headers().clone();
-    let score = move |rules: &Ruleset, config: &CrsConfig| {
-        let mut values = head_values(&head);
-        push_body(&mut values, kind, &prefix);
-        rules.evaluate(&values, config, head.uri().path())
-    };
     // A large body is scored off the async workers, which every other request needs.
     let outcome = if config.body_bytes > 64 * 1024 {
+        let mut head = Request::new(());
+        *head.uri_mut() = req.uri().clone();
+        *head.headers_mut() = req.headers().clone();
         let (rules, owned) = (rules(), config.clone());
-        tokio::task::spawn_blocking(move || score(&rules, &owned))
+        tokio::task::spawn_blocking(move || score_with_body(&rules, &owned, &head, kind, &prefix))
             .await
             .unwrap_or_default()
     } else {
-        score(&rules(), config)
+        score_with_body(&rules(), config, &req, kind, &prefix)
     };
     if judge(&domain.domain, config, &outcome, req.uri().path()) {
         return Err(Box::new((req, decision(&outcome))));

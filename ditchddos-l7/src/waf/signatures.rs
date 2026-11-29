@@ -1,7 +1,7 @@
 //! Signatures of a botnet that keeps every source under the limits: the smallest combination of
 //! request features that most of an attack shares and normal traffic almost never has.
 
-use super::{WafDecision, WafRequest, WafVerdict};
+use super::{RuleId, WafDecision, WafRequest, WafVerdict};
 use crate::config::{DitchConfig, SignatureAction, SignatureMode};
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
@@ -147,6 +147,8 @@ impl Reservoir {
 #[derive(Debug, Serialize)]
 pub struct Signature {
     pub id: String,
+    #[serde(skip)]
+    rule: RuleId,
     pub parts: Vec<(Feature, String)>,
     #[serde(skip)]
     keys: Vec<(usize, u64)>,
@@ -310,7 +312,8 @@ impl Signatures {
         )
     }
 
-    fn sample(state: &DomainState, request: &WafRequest<'_>) {
+    /// Returns the request's vector when it was sampled.
+    fn sample(state: &DomainState, request: &WafRequest<'_>) -> Option<Vector> {
         let hot = state.hot.load(Ordering::Relaxed);
         let stride = if hot { INCIDENT_STRIDE } else { NORMAL_STRIDE };
         if !state
@@ -318,11 +321,11 @@ impl Signatures {
             .fetch_add(1, Ordering::Relaxed)
             .is_multiple_of(stride)
         {
-            return;
+            return None;
         }
         let reservoir = if hot { &state.incident } else { &state.normal };
         let Ok(mut reservoir) = reservoir.try_lock() else {
-            return;
+            return None;
         };
         let texts = describe(request);
         let item = vector(&texts);
@@ -336,6 +339,7 @@ impl Signatures {
                 labels.entry((index, item[index])).or_insert(text);
             }
         }
+        Some(item)
     }
 
     /// Samples the request, then stops it if an enforced signature matches and the client holds
@@ -348,16 +352,13 @@ impl Signatures {
             return None;
         }
         let state = self.state(&domain.domain);
-        Self::sample(&state, request);
+        let sampled = Self::sample(&state, request);
         let signatures = state.signatures.load();
-        let enforced: Vec<&Arc<Signature>> = signatures
-            .iter()
-            .filter(|signature| signature.enforced.load(Ordering::Relaxed))
-            .collect();
-        if enforced.is_empty() {
+        let enforced = |signature: &&Arc<Signature>| signature.enforced.load(Ordering::Relaxed);
+        if !signatures.iter().any(|signature| enforced(&signature)) {
             return None;
         }
-        let item = vector(&describe(request));
+        let item = sampled.unwrap_or_else(|| vector(&describe(request)));
         let cleared = request.clearance.passes_since(
             request.req.headers(),
             request.ctx,
@@ -368,8 +369,9 @@ impl Signatures {
         if cleared {
             state.cleared.fetch_add(1, Ordering::Relaxed);
         }
-        let signature = enforced
-            .into_iter()
+        let signature = signatures
+            .iter()
+            .filter(enforced)
             .find(|signature| signature.matches(&item))?;
         if cleared {
             signature.cleared_hits.fetch_add(1, Ordering::Relaxed);
@@ -377,7 +379,7 @@ impl Signatures {
         }
         signature.hits.fetch_add(1, Ordering::Relaxed);
         Some(WafDecision::new(
-            format!("{RULE_PREFIX}:{}", signature.id),
+            &signature.rule,
             match signature.action {
                 SignatureAction::Challenge => WafVerdict::Challenge(None),
                 SignatureAction::Drop => WafVerdict::Drop {
@@ -472,6 +474,7 @@ impl Signatures {
         drop(labels);
         let id = format!("{:08x}", hash(&format!("{keys:?}")) as u32);
         Some(Arc::new(Signature {
+            rule: format!("{RULE_PREFIX}:{id}").into(),
             id,
             parts,
             keys,
@@ -588,6 +591,137 @@ pub fn spawn(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::DomainConfig;
+    use crate::server::handler::empty_response_body;
+    use crate::server::metadata::{ConnectionMetadata, RequestContext};
+    use crate::waf::RequestPath;
+
+    fn signature(
+        id: &str,
+        keys: Vec<(usize, u64)>,
+        action: SignatureAction,
+        on: bool,
+    ) -> Arc<Signature> {
+        Arc::new(Signature {
+            rule: format!("{RULE_PREFIX}:{id}").into(),
+            id: id.to_owned(),
+            parts: Vec::new(),
+            keys,
+            coverage: 1.0,
+            normal_rate: 0.0,
+            created: 0,
+            action,
+            expires: AtomicU64::new(u64::MAX),
+            enforced: AtomicBool::new(on),
+            hits: AtomicU64::new(0),
+            cleared_hits: AtomicU64::new(0),
+        })
+    }
+
+    fn run(signatures: &Signatures, method: &str, uri: &str) -> Option<WafDecision> {
+        let mut domain: DomainConfig = serde_json::from_value(serde_json::json!({
+            "domain": "example.com",
+            "mode": { "type": "proxy", "backend_url": "http://127.0.0.1:1" }
+        }))
+        .expect("domain config");
+        domain.waf.auto_signatures.mode = SignatureMode::Enforce;
+        let config = Arc::new(DitchConfig {
+            domains: vec![domain],
+            ..DitchConfig::default()
+        });
+        let req = http::Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("user-agent", "bot/1.0")
+            .header("accept", "*/*")
+            .body(empty_response_body())
+            .expect("request");
+        let peer = "192.0.2.1:1000".parse().expect("peer");
+        let local = "127.0.0.1:443".parse().expect("local");
+        let ctx = RequestContext::new(
+            Arc::new(ConnectionMetadata::plaintext(peer, local)),
+            config,
+            "example.com".to_string(),
+            Some(0),
+        );
+        signatures.evaluate(&WafRequest {
+            req: &req,
+            ctx: &ctx,
+            client_ip: peer.ip(),
+            ip_sets: None,
+            policy: None,
+            path: RequestPath::parse(req.uri()),
+            clearance: crate::challenge::ClearanceCheck::default(),
+            agent: crate::waf::AgentCategories::default(),
+        })
+    }
+
+    #[test]
+    fn the_first_enforced_matching_signature_decides() {
+        let signatures = Signatures::default();
+        assert!(run(&signatures, "GET", "/").is_none());
+        let state = signatures.state("example.com");
+        let get = (3, hash("GET"));
+        state.signatures.store(Arc::new(vec![
+            signature("off", vec![get], SignatureAction::Drop, false),
+            signature("post", vec![(3, hash("POST"))], SignatureAction::Drop, true),
+            signature(
+                "first",
+                vec![get, (4, hash("a&b"))],
+                SignatureAction::Challenge,
+                true,
+            ),
+            signature("second", vec![get], SignatureAction::Drop, true),
+        ]));
+        let first = run(&signatures, "GET", "/x?b=1&a=2&a=3").expect("matched");
+        assert_eq!(first.rule_id, "auto-signature:first");
+        assert_eq!(first.verdict, WafVerdict::Challenge(None));
+        let second = run(&signatures, "GET", "/x?c=1").expect("matched");
+        assert_eq!(second.rule_id, "auto-signature:second");
+        assert_eq!(
+            second.verdict,
+            WafVerdict::Drop {
+                status: StatusCode::FORBIDDEN
+            }
+        );
+        assert!(run(&signatures, "PUT", "/").is_none());
+        let hits: Vec<u64> = state
+            .signatures
+            .load()
+            .iter()
+            .map(|signature| signature.hits.load(Ordering::Relaxed))
+            .collect();
+        assert_eq!(hits, [0, 0, 1, 1]);
+    }
+
+    #[test]
+    fn sampling_while_hot_keeps_each_feature_text() {
+        let signatures = Signatures::default();
+        let state = signatures.state("example.com");
+        state.hot.store(true, Ordering::Relaxed);
+        state.signatures.store(Arc::new(vec![signature(
+            "s",
+            vec![(3, hash("GET"))],
+            SignatureAction::Drop,
+            true,
+        )]));
+        for _ in 0..INCIDENT_STRIDE {
+            assert!(run(&signatures, "GET", "/x?b=1&a=2&a=3").is_some());
+        }
+        let expected = ["", "bot/1.0", "user-agent,accept", "GET", "a&b"];
+        let labels = state.labels.lock().expect("labels");
+        for (index, text) in expected.iter().enumerate() {
+            assert_eq!(
+                labels.get(&(index, hash(text))).map(String::as_str),
+                Some(*text)
+            );
+        }
+        assert_eq!(labels.len(), expected.len());
+        assert_eq!(
+            state.incident.lock().expect("incident").items,
+            [vector(&expected.map(String::from))]
+        );
+    }
 
     fn item(ja4: u64, agent: u64, order: u64, method: u64, query: u64) -> Vector {
         [ja4, agent, order, method, query]
