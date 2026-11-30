@@ -569,29 +569,29 @@ L566 impl ProtocolsConfig
 L634 fn validate_protocols(config: &ProtocolsConfig) -> Result<(), String>
 
 ### ditchddos-l7/src/config/mod.rs
-L58 enum ConfigError
-L114 type ConfigCheck
-L118 const RETIRED_KEYS: &[&str]
-L135 fn parse_reporting_unknown<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<(T, Vec<String>), serde_json::Error>
-L150 fn warn_unknown_keys(unknown: &[String], origin: &str)
-L156 (crate) fn generate_server_secret() -> Result<String, ConfigError>
-L171 struct ConfigEngine
-L178 impl ConfigEngine
-  L180 async fn load_or_init(config_path: impl Into<PathBuf>) -> Result<Self, ConfigError>
-  L203 fn load_or_init_local(config_path: impl Into<PathBuf>) -> Result<Self, ConfigError>
-  L236 fn subscribe(&self) -> watch::Receiver<()>
-  L243 fn load(&self) -> Guard<Arc<DitchConfig>>
-  L249 fn snapshot(&self) -> Arc<DitchConfig>
-  L255 fn find_domain<'a>(&self, config: &'a Arc<DitchConfig>, host: &str) -> Option<&'a DomainConfig>
-  L264 fn config_path(&self) -> &Path
-  L269 fn save_local(&self, new_config: DitchConfig) -> Result<Arc<DitchConfig>, ConfigError>
-  L280 async fn save(&self, new_config: DitchConfig) -> Result<Arc<DitchConfig>, ConfigError>
-  L301 async fn reload(&self, check: &ConfigCheck) -> Result<Arc<DitchConfig>, ConfigError>
-  L363 async fn refresh_from_database(&self, check: &ConfigCheck) -> Result<Option<Arc<DitchConfig>>, ConfigError>
-  L398 fn read_file(path: &Path) -> Result<DitchConfig, ConfigError>
-  L403 fn write_file(path: &Path, config: &DitchConfig) -> Result<(), ConfigError>
-  L426 async fn sync_with_postgres_if_configured(&self) -> Result<(), ConfigError>
-  L460 fn read_file_reporting(path: &Path) -> Result<(DitchConfig, Vec<String>), ConfigError>
+L57 enum ConfigError
+L113 type ConfigCheck
+L117 const RETIRED_KEYS: &[&str]
+L134 fn parse_reporting_unknown<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<(T, Vec<String>), serde_json::Error>
+L149 fn warn_unknown_keys(unknown: &[String], origin: &str)
+L155 (crate) fn generate_server_secret() -> Result<String, ConfigError>
+L170 struct ConfigEngine
+L177 impl ConfigEngine
+  L179 async fn load_or_init(config_path: impl Into<PathBuf>) -> Result<Self, ConfigError>
+  L202 fn load_or_init_local(config_path: impl Into<PathBuf>) -> Result<Self, ConfigError>
+  L235 fn subscribe(&self) -> watch::Receiver<()>
+  L242 fn load(&self) -> Guard<Arc<DitchConfig>>
+  L248 fn snapshot(&self) -> Arc<DitchConfig>
+  L254 fn find_domain<'a>(&self, config: &'a Arc<DitchConfig>, host: &str) -> Option<&'a DomainConfig>
+  L263 fn config_path(&self) -> &Path
+  L268 fn save_local(&self, new_config: DitchConfig) -> Result<Arc<DitchConfig>, ConfigError>
+  L279 async fn save(&self, new_config: DitchConfig) -> Result<Arc<DitchConfig>, ConfigError>
+  L300 async fn reload(&self, check: &ConfigCheck) -> Result<Arc<DitchConfig>, ConfigError>
+  L362 async fn refresh_from_database(&self, check: &ConfigCheck) -> Result<Option<Arc<DitchConfig>>, ConfigError>
+  L397 fn read_file(path: &Path) -> Result<DitchConfig, ConfigError>
+  L402 fn write_file(path: &Path, config: &DitchConfig) -> Result<(), ConfigError>
+  L425 async fn sync_with_postgres_if_configured(&self) -> Result<(), ConfigError>
+  L459 fn read_file_reporting(path: &Path) -> Result<(DitchConfig, Vec<String>), ConfigError>
 
 ### ditchddos-l7/src/config/model.rs
 L9 fn normalize_domain(input: &str) -> Cow<'_, str>
@@ -1317,45 +1317,48 @@ L66 fn act_as_base_owner(base_dir: &Path) -> std::io::Result<Option<String>>
 L104 fn act_as_base_owner(_base_dir: &Path) -> std::io::Result<Option<String>>
 L110 fn read_as_invoker(path: &Path) -> std::io::Result<String>
 L130 (crate) fn create_temp_beside(path: &Path, private: bool) -> std::io::Result<(PathBuf, fs::File)>
-L168 struct DirectoryLayout
-L187 impl DirectoryLayout
-  L189 fn new(base_dir: impl Into<PathBuf>) -> Self
-  L196 fn with_config_path(base_dir: impl Into<PathBuf>, config_file: impl Into<PathBuf>) -> Self
-  L239 fn ensure_directories(&self) -> Result<(), LayoutError>
-  L314 fn verify_xdp_environment(&self, pin_dir: &Path) -> Result<(), LayoutError>
-  L343 fn base_dir(&self) -> &Path
-  L348 fn config_file(&self) -> &Path
-  L353 fn state_dir(&self) -> &Path
-  L359 fn emergency_marker(&self) -> PathBuf
-  L366 fn xdp_unavailable_file(&self) -> PathBuf
-  L371 fn bans_file(&self) -> PathBuf
-  L377 fn cluster_peers_file(&self) -> PathBuf
-  L382 fn threats_file(&self) -> PathBuf
-  L386 fn reports_dir(&self) -> PathBuf
-  L392 fn captures_dir(&self) -> PathBuf
-  L396 fn ipinfo_cache_file(&self) -> PathBuf
-  L401 fn under_attack_file(&self) -> PathBuf
-  L406 fn under_attack_local_file(&self) -> PathBuf
-  L412 fn detector_baselines_file(&self) -> PathBuf
-  L418 fn cluster_sync_file(&self) -> PathBuf
-  L424 fn under_attack_announced_file(&self) -> PathBuf
-  L430 fn control_socket(&self) -> PathBuf
-  L435 fn feeds_state_file(&self) -> PathBuf
-  L441 fn feeds_held_dir(&self) -> PathBuf
-  L446 fn ban_snapshot_file(&self) -> PathBuf
-  L451 fn ipsets_dir(&self) -> &Path
-  L456 fn ipsets_geoip_dir(&self) -> &Path
-  L461 fn ipsets_malicious_dir(&self) -> &Path
-  L466 fn ipsets_uptime_dir(&self) -> &Path
-  L471 fn ipsets_bots_dir(&self) -> &Path
-  L477 fn agents_dir(&self) -> &Path
-  L483 fn ipsets_proxies_dir(&self) -> &Path
-  L488 fn ipsets_asn_dir(&self) -> &Path
-  L493 fn certs_dir(&self) -> &Path
-  L498 fn certs_acme_dir(&self) -> &Path
-  L503 fn certs_custom_dir(&self) -> &Path
-  L508 fn templates_dir(&self) -> &Path
-  L513 fn templates_errors_dir(&self) -> &Path
+L167 (crate) enum AtomicWriteStage
+L177 (crate) struct AtomicWriteError
+L185 (crate) fn write_atomic(path: &Path, bytes: &[u8], private: bool) -> Result<(), AtomicWriteError>
+L224 struct DirectoryLayout
+L243 impl DirectoryLayout
+  L245 fn new(base_dir: impl Into<PathBuf>) -> Self
+  L252 fn with_config_path(base_dir: impl Into<PathBuf>, config_file: impl Into<PathBuf>) -> Self
+  L295 fn ensure_directories(&self) -> Result<(), LayoutError>
+  L370 fn verify_xdp_environment(&self, pin_dir: &Path) -> Result<(), LayoutError>
+  L399 fn base_dir(&self) -> &Path
+  L404 fn config_file(&self) -> &Path
+  L409 fn state_dir(&self) -> &Path
+  L415 fn emergency_marker(&self) -> PathBuf
+  L422 fn xdp_unavailable_file(&self) -> PathBuf
+  L427 fn bans_file(&self) -> PathBuf
+  L433 fn cluster_peers_file(&self) -> PathBuf
+  L438 fn threats_file(&self) -> PathBuf
+  L442 fn reports_dir(&self) -> PathBuf
+  L448 fn captures_dir(&self) -> PathBuf
+  L452 fn ipinfo_cache_file(&self) -> PathBuf
+  L457 fn under_attack_file(&self) -> PathBuf
+  L462 fn under_attack_local_file(&self) -> PathBuf
+  L468 fn detector_baselines_file(&self) -> PathBuf
+  L474 fn cluster_sync_file(&self) -> PathBuf
+  L480 fn under_attack_announced_file(&self) -> PathBuf
+  L486 fn control_socket(&self) -> PathBuf
+  L491 fn feeds_state_file(&self) -> PathBuf
+  L497 fn feeds_held_dir(&self) -> PathBuf
+  L502 fn ban_snapshot_file(&self) -> PathBuf
+  L507 fn ipsets_dir(&self) -> &Path
+  L512 fn ipsets_geoip_dir(&self) -> &Path
+  L517 fn ipsets_malicious_dir(&self) -> &Path
+  L522 fn ipsets_uptime_dir(&self) -> &Path
+  L527 fn ipsets_bots_dir(&self) -> &Path
+  L533 fn agents_dir(&self) -> &Path
+  L539 fn ipsets_proxies_dir(&self) -> &Path
+  L544 fn ipsets_asn_dir(&self) -> &Path
+  L549 fn certs_dir(&self) -> &Path
+  L554 fn certs_acme_dir(&self) -> &Path
+  L559 fn certs_custom_dir(&self) -> &Path
+  L564 fn templates_dir(&self) -> &Path
+  L569 fn templates_errors_dir(&self) -> &Path
 
 ### ditchddos-l7/src/lib.rs
 L91 enum BootstrapError

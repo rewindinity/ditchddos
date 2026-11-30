@@ -163,6 +163,62 @@ pub(crate) fn create_temp_beside(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AtomicWriteStage {
+    CreateDir,
+    CreateTemp,
+    Write,
+    Fsync,
+    Rename,
+}
+
+/// `path` is the directory for `CreateDir`, the target for `CreateTemp` and the temporary file after.
+#[derive(Debug)]
+pub(crate) struct AtomicWriteError {
+    pub(crate) stage: AtomicWriteStage,
+    pub(crate) path: PathBuf,
+    pub(crate) source: std::io::Error,
+}
+
+/// Replaces `path` in one step through a temporary file that is fsynced before the rename and
+/// removed on failure. Syncing the directory afterwards is left to the caller. Blocking.
+pub(crate) fn write_atomic(
+    path: &Path,
+    bytes: &[u8],
+    private: bool,
+) -> Result<(), AtomicWriteError> {
+    use std::io::Write;
+    let fail = |stage, path: &Path, source| AtomicWriteError {
+        stage,
+        path: path.to_path_buf(),
+        source,
+    };
+    if let Some(parent) = path.parent()
+        && !parent.exists()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|source| fail(AtomicWriteStage::CreateDir, parent, source))?;
+    }
+    let (tmp_path, mut file) = create_temp_beside(path, private)
+        .map_err(|source| fail(AtomicWriteStage::CreateTemp, path, source))?;
+    let written = file
+        .write_all(bytes)
+        .map_err(|source| fail(AtomicWriteStage::Write, &tmp_path, source))
+        .and_then(|()| {
+            file.sync_all()
+                .map_err(|source| fail(AtomicWriteStage::Fsync, &tmp_path, source))
+        });
+    drop(file);
+    let renamed = written.and_then(|()| {
+        fs::rename(&tmp_path, path)
+            .map_err(|source| fail(AtomicWriteStage::Rename, &tmp_path, source))
+    });
+    if renamed.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    renamed
+}
+
 /// Manages the `/etc/ditchddos` disk directory hierarchy for config, ipsets, certs, and templates.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirectoryLayout {

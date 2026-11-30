@@ -18,12 +18,11 @@ pub mod threats;
 pub mod under_attack;
 pub mod xdp;
 
-use crate::layout::create_temp_beside;
+use crate::layout::{AtomicWriteStage, write_atomic};
 use arc_swap::{ArcSwap, Guard};
 use ring::rand::{SecureRandom, SystemRandom};
 use std::fmt::Write as _;
 use std::fs::{self, File};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use thiserror::Error;
@@ -477,49 +476,24 @@ impl ConfigEngine {
 
     /// Writes a private temporary file, calls `fsync()`, and atomically renames it over `target_path`.
     fn atomic_write_to_disk(target_path: &Path, config: &DitchConfig) -> Result<(), ConfigError> {
-        if let Some(parent) = target_path.parent()
-            && !parent.exists()
-        {
-            fs::create_dir_all(parent).map_err(|source| ConfigError::WriteTempFile {
-                tmp_path: parent.to_path_buf(),
-                source,
-            })?;
-        }
-
         let serialized = serde_json::to_vec_pretty(config)?;
         // It holds password hashes, API keys and webhook URLs.
-        let (tmp_path, mut tmp_file) =
-            create_temp_beside(target_path, true).map_err(|source| ConfigError::WriteTempFile {
-                tmp_path: target_path.to_path_buf(),
-                source,
-            })?;
-        let written = tmp_file
-            .write_all(&serialized)
-            .map_err(|source| ConfigError::WriteTempFile {
-                tmp_path: tmp_path.clone(),
-                source,
-            })
-            .and_then(|()| {
-                tmp_file
-                    .sync_all()
-                    .map_err(|source| ConfigError::FsyncTempFile {
-                        tmp_path: tmp_path.clone(),
-                        source,
-                    })
-            });
-        drop(tmp_file);
-        if let Err(err) = written {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err);
-        }
-
-        fs::rename(&tmp_path, target_path).map_err(|source| {
-            let _ = fs::remove_file(&tmp_path);
-            ConfigError::AtomicRename {
-                tmp_path: tmp_path.clone(),
+        write_atomic(target_path, &serialized, true).map_err(|err| match err.stage {
+            AtomicWriteStage::Fsync => ConfigError::FsyncTempFile {
+                tmp_path: err.path,
+                source: err.source,
+            },
+            AtomicWriteStage::Rename => ConfigError::AtomicRename {
+                tmp_path: err.path,
                 target_path: target_path.to_path_buf(),
-                source,
-            }
+                source: err.source,
+            },
+            AtomicWriteStage::CreateDir
+            | AtomicWriteStage::CreateTemp
+            | AtomicWriteStage::Write => ConfigError::WriteTempFile {
+                tmp_path: err.path,
+                source: err.source,
+            },
         })?;
 
         if let Some(parent) = target_path.parent()
@@ -541,6 +515,52 @@ impl ConfigEngine {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    fn hidden_leftovers(dir: &std::path::Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .expect("read dir")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .filter(|name| name.starts_with('.'))
+            .collect()
+    }
+
+    fn mode(path: &std::path::Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777
+    }
+
+    #[test]
+    fn an_atomic_write_creates_its_directory_and_cleans_up_when_the_rename_fails() {
+        let tmp = TempDir::new().expect("tempdir");
+        let target = tmp.path().join("nested").join("config.json");
+        ConfigEngine::atomic_write_to_disk(&target, &DitchConfig::default()).expect("write");
+        let saved: DitchConfig =
+            serde_json::from_slice(&std::fs::read(&target).expect("read")).expect("parse");
+        assert_eq!(saved, DitchConfig::default());
+        assert_eq!(mode(&target), 0o600);
+
+        let blocked = tmp.path().join("blocked");
+        std::fs::create_dir_all(blocked.join("inside")).expect("dir");
+        let err = ConfigEngine::atomic_write_to_disk(&blocked, &DitchConfig::default())
+            .expect_err("a directory is in the way");
+        assert!(
+            matches!(&err, ConfigError::AtomicRename { tmp_path, target_path, .. }
+                if target_path == &blocked && tmp_path.parent() == Some(tmp.path())),
+            "{err}"
+        );
+        assert!(hidden_leftovers(tmp.path()).is_empty());
+        assert!(hidden_leftovers(&tmp.path().join("nested")).is_empty());
+    }
 
     #[tokio::test]
     async fn load_or_init_creates_default_config_and_swaps_lock_free() {

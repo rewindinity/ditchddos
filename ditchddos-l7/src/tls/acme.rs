@@ -1072,34 +1072,17 @@ async fn atomic_write_file(
     contents: &[u8],
     restrict_permissions: bool,
 ) -> Result<(), AcmeError> {
-    if let Some(parent) = target_path.parent()
-        && !parent.exists()
-    {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|source| AcmeError::PersistFile {
-                path: parent.to_path_buf(),
-                source,
-            })?;
-    }
-
     let target = target_path.to_path_buf();
     let contents = contents.to_vec();
     tokio::task::spawn_blocking(move || {
-        let (tmp_path, mut file) = crate::layout::create_temp_beside(&target, restrict_permissions)
-            .map_err(|source| AcmeError::PersistFile {
-                path: target.clone(),
-                source,
-            })?;
-        let written = std::io::Write::write_all(&mut file, &contents)
-            .and_then(|()| file.sync_all())
-            .map(|()| drop(file))
-            .and_then(|()| std::fs::rename(&tmp_path, &target));
-        written.map_err(|source| {
-            let _ = std::fs::remove_file(&tmp_path);
+        crate::layout::write_atomic(&target, &contents, restrict_permissions).map_err(|err| {
             AcmeError::PersistFile {
-                path: target.clone(),
-                source,
+                path: if err.stage == crate::layout::AtomicWriteStage::CreateDir {
+                    err.path
+                } else {
+                    target.clone()
+                },
+                source: err.source,
             }
         })
     })
@@ -1124,6 +1107,59 @@ async fn wait_for_shutdown_signal(rx: &mut watch::Receiver<bool>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn hidden_leftovers(dir: &std::path::Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .expect("read dir")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .filter(|name| name.starts_with('.'))
+            .collect()
+    }
+
+    fn mode(path: &std::path::Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777
+    }
+
+    #[tokio::test]
+    async fn persisted_files_create_their_directory_restrict_keys_and_clean_up_after_a_failure() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let dir = tmp.path().join("certs").join("example.com");
+        atomic_write_file(&dir.join("cert.pem"), b"chain", false)
+            .await
+            .expect("cert");
+        atomic_write_file(&dir.join("key.pem"), b"key", true)
+            .await
+            .expect("key");
+        assert_eq!(std::fs::read(dir.join("cert.pem")).expect("cert"), b"chain");
+        assert_eq!(std::fs::read(dir.join("key.pem")).expect("key"), b"key");
+        assert_eq!(mode(&dir.join("key.pem")), 0o600);
+        atomic_write_file(&dir.join("key.pem"), b"rotated", true)
+            .await
+            .expect("replace");
+        assert_eq!(std::fs::read(dir.join("key.pem")).expect("key"), b"rotated");
+
+        let blocked = dir.join("blocked");
+        std::fs::create_dir_all(blocked.join("inside")).expect("dir");
+        let err = atomic_write_file(&blocked, b"x", true)
+            .await
+            .expect_err("a directory is in the way");
+        assert!(
+            matches!(&err, AcmeError::PersistFile { path, .. } if path == &blocked),
+            "{err}"
+        );
+        assert!(hidden_leftovers(&dir).is_empty());
+    }
 
     #[test]
     fn token_guard_cleans_up_ram_store_on_drop_and_validates_base64url() {

@@ -2,11 +2,11 @@ use super::wire::{FileDigest, sha256_hex};
 use crate::bans::parse_ban_list;
 use crate::error_pages::MAX_TEMPLATE_BYTES;
 use crate::ipset::cidr_list_acceptable;
-use crate::layout::{BANS_FILE, DirectoryLayout, UNDER_ATTACK_FILE, create_temp_beside};
+use crate::layout::{BANS_FILE, DirectoryLayout, UNDER_ATTACK_FILE, write_atomic};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
@@ -528,19 +528,7 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 fn write_then_rename(path: &Path, bytes: &[u8], private: bool) -> io::Result<()> {
     let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    fs::create_dir_all(parent)?;
-
-    let (tmp_path, tmp) = create_temp_beside(path, private)?;
-    let written = (|mut tmp: File| {
-        tmp.write_all(bytes)?;
-        tmp.sync_all()?;
-        drop(tmp);
-        fs::rename(&tmp_path, path)
-    })(tmp);
-    if let Err(err) = written {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
+    write_atomic(path, bytes, private).map_err(|err| err.source)?;
     File::open(parent)?.sync_all()
 }
 
@@ -548,6 +536,48 @@ fn write_then_rename(path: &Path, bytes: &[u8], private: bool) -> io::Result<()>
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    fn hidden_leftovers(dir: &std::path::Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .expect("read dir")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .filter(|name| name.starts_with('.'))
+            .collect()
+    }
+
+    fn mode(path: &std::path::Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777
+    }
+
+    #[test]
+    fn replaced_files_create_their_directory_and_clean_up_after_a_failure() {
+        let tmp = TempDir::new().expect("tempdir");
+        let dir = tmp.path().join("state").join("nested");
+        atomic_write(&dir.join("open.json"), b"open").expect("open");
+        atomic_write_private(&dir.join("secret.json"), b"secret").expect("secret");
+        write_private(&dir.join("bans.json"), b"[]").expect("bans");
+        assert_eq!(fs::read(dir.join("open.json")).expect("read"), b"open");
+        assert_eq!(fs::read(dir.join("secret.json")).expect("read"), b"secret");
+        assert_eq!(mode(&dir.join("secret.json")), 0o600);
+        assert_eq!(mode(&dir.join("bans.json")), 0o600);
+
+        let blocked = dir.join("blocked");
+        fs::create_dir_all(blocked.join("inside")).expect("dir");
+        let err = atomic_write(&blocked, b"x").expect_err("a directory is in the way");
+        assert_eq!(err.kind(), io::ErrorKind::IsADirectory, "{err}");
+        assert!(hidden_leftovers(&dir).is_empty());
+    }
 
     fn files() -> (TempDir, SyncedFiles) {
         let tmp = TempDir::new().expect("tempdir");
