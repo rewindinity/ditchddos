@@ -90,9 +90,24 @@ impl Entropy {
     }
 
     /// Starts with a letter so that it is a valid CSS identifier.
-    fn class_name(&mut self) -> String {
-        let [a, b, c] = self.bytes();
-        format!("k{a:02x}{b:02x}{c:02x}")
+    fn class_name(&mut self) -> ClassName {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut name = [b'k'; 7];
+        for (index, byte) in self.bytes::<3>().into_iter().enumerate() {
+            name[1 + index * 2] = HEX[usize::from(byte >> 4)];
+            name[2 + index * 2] = HEX[usize::from(byte & 0x0f)];
+        }
+        ClassName(name)
+    }
+}
+
+/// `k` and six hex digits, so it never needs its own allocation.
+#[derive(Clone, Copy)]
+struct ClassName([u8; 7]);
+
+impl std::fmt::Display for ClassName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(std::str::from_utf8(&self.0).map_err(|_| std::fmt::Error)?)
     }
 }
 
@@ -473,6 +488,24 @@ mod tests {
     fn between<'a>(text: &'a str, start: &str, end: &str) -> Option<&'a str> {
         let (_, rest) = text.split_once(start)?;
         Some(rest.split_once(end)?.0)
+    }
+
+    #[test]
+    fn class_names_are_a_k_and_six_lowercase_hex_digits_of_the_draw() {
+        let mut rng = Entropy::new().expect("entropy");
+        for a in 0..=255u8 {
+            for b in 0..=255u8 {
+                for c in [0x00, 0x09, 0x0a, 0x7f, 0xa0, 0xff] {
+                    rng.bytes = [0; ENTROPY_BYTES];
+                    rng.bytes[..3].copy_from_slice(&[a, b, c]);
+                    rng.position = 0;
+                    assert_eq!(
+                        rng.class_name().to_string(),
+                        format!("k{a:02x}{b:02x}{c:02x}")
+                    );
+                }
+            }
+        }
     }
 
     #[tokio::test]

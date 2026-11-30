@@ -153,7 +153,7 @@ L60 fn restore(path: &Path, sink: &dyn BanSink, lookup: &dyn BanLookup, now: u64
 
 ### ditchddos-l7/src/challenge/captcha/mod.rs
 L29 const VERIFY_CAPTCHA_PATH: &str
-L337 (crate) async fn verify_captcha(key: Option<&ClearanceKey>, turnstile: &TurnstileClient, req: Request<ReqBody>, ctx: &RequestContext) -> Response<RespBody>
+L352 (crate) async fn verify_captcha(key: Option<&ClearanceKey>, turnstile: &TurnstileClient, req: Request<ReqBody>, ctx: &RequestContext) -> Response<RespBody>
 
 ### ditchddos-l7/src/challenge/captcha/turnstile.rs
 L70 struct TurnstileClient

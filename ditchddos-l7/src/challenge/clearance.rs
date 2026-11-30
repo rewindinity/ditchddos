@@ -674,6 +674,60 @@ mod tests {
         assert_eq!(signature_of(&minted()), expected);
     }
 
+    fn golden_shapes() -> [(ClientBinding<'static>, Clearance<'static>); 4] {
+        let v6 = ClientBinding {
+            ip: "2001:db8:1:2:aaaa:bbbb:cccc:dddd".parse().expect("ip"),
+            ..binding()
+        };
+        [
+            (binding(), earned()),
+            (
+                binding(),
+                Clearance::earned(Transport::Quic, QUIC_STACK, TIER, EXPIRES),
+            ),
+            (
+                binding(),
+                Clearance {
+                    expires_at: EXPIRES,
+                    issued_at: Some(EXPIRES - 600),
+                    tier: ChallengeType::JsPow,
+                    tcp_stack: Some(STACK),
+                    quic_stack: Some(QUIC_STACK),
+                },
+            ),
+            (v6, earned()),
+        ]
+    }
+
+    #[test]
+    fn minted_cookies_keep_their_exact_signatures_and_verify() {
+        let expected = [
+            "1800001800.2.8daaf6152771_02713d6af862.-.2e5698afc6e64902d83d27a6566251f68f5205ed4bbdbdb0df77bf32428b2003",
+            "1800001800.2.-.55b375c5d22e_06cda9e17597.52fb1c22b7f2026a55fd69656991a651c23cc88d788efd6753915bcc71966d85",
+            "1800001800-1800001200.0.8daaf6152771_02713d6af862.55b375c5d22e_06cda9e17597.8e425436e33bb61eb51a896b65b56b56dc1477fb2fcf677aabff35dfffcd232e",
+            "1800001800.2.8daaf6152771_02713d6af862.-.6853e8caf4c115189eff0ae27d103ca0f0ab7bf5b6a6310a5218a8560baf7f74",
+        ];
+        for ((binding, clearance), expected) in golden_shapes().into_iter().zip(expected) {
+            let cookie = key().mint(&binding, &clearance);
+            assert_eq!(cookie, expected);
+            let transport = if clearance.tcp_stack.is_some() {
+                Transport::Tcp
+            } else {
+                Transport::Quic
+            };
+            let binding = ClientBinding {
+                tls_stack: clearance.stack(transport).expect("stack"),
+                ..binding
+            };
+            assert!(
+                key()
+                    .verify(&cookie, &binding, transport, false, EXPIRES - 1)
+                    .is_some(),
+                "{expected}"
+            );
+        }
+    }
+
     #[test]
     fn a_cookie_verifies_for_the_client_it_was_minted_for() {
         let cookie = minted();
