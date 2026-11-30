@@ -310,6 +310,37 @@ fn accept_language_picks_the_best_language_there_is() {
 }
 
 #[test]
+fn a_domain_language_wins_over_the_global_one_and_auto_reads_the_header() {
+    let mut config = crate::config::DitchConfig {
+        page_language: "de".to_string(),
+        ..crate::config::DitchConfig::default()
+    };
+    let mut domain: crate::config::DomainConfig = serde_json::from_value(serde_json::json!({
+        "domain": "example.com",
+        "mode": { "type": "proxy", "backend_url": "http://127.0.0.1:1" }
+    }))
+    .expect("domain");
+    let polish = http::HeaderValue::from_static("pl-PL,pl;q=0.9");
+    let unreadable = http::HeaderValue::from_bytes(b"pl\xff").expect("value");
+    let code = |config: &crate::config::DitchConfig,
+                domain: Option<&crate::config::DomainConfig>,
+                accept: Option<&http::HeaderValue>| {
+        domain_page_locale(config, domain, accept).code()
+    };
+
+    assert_eq!(code(&config, None, Some(&polish)), "de");
+    assert_eq!(code(&config, Some(&domain), Some(&polish)), "de");
+    domain.challenge.page_language = Some("fr".to_string());
+    assert_eq!(code(&config, Some(&domain), Some(&polish)), "fr");
+    domain.challenge.page_language = Some(AUTO.to_string());
+    assert_eq!(code(&config, Some(&domain), Some(&polish)), "pl");
+    assert_eq!(code(&config, Some(&domain), Some(&unreadable)), "en");
+    assert_eq!(code(&config, Some(&domain), None), "en");
+    config.page_language = AUTO.to_string();
+    assert_eq!(code(&config, None, Some(&polish)), "pl");
+}
+
+#[test]
 fn polish_counts_take_three_forms() {
     let forms: Vec<&str> = [1, 2, 4, 5, 11, 12, 14, 21, 22, 25, 101, 102, 112]
         .into_iter()

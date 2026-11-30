@@ -206,7 +206,7 @@ L318 (crate) async fn verify_pow(key: Option<&ClearanceKey>, req: Request<ReqBod
 
 ### ditchddos-l7/src/challenge/web.rs
 L33 (crate) struct WithoutAltSvc
-L208 (crate) fn page_locale(ctx: &RequestContext, headers: &HeaderMap) -> &'static Locale
+L207 (crate) fn page_locale(ctx: &RequestContext, headers: &HeaderMap) -> &'static Locale
 
 ### ditchddos-l7/src/cli.rs
 L5 const DEFAULT_BASE_DIR: &str
@@ -915,13 +915,13 @@ L54 (crate) struct PageRequest
 L64 impl PageRequest
   L65 (crate) fn capture(req: &Request<ReqBody>, ctx: &RequestContext) -> Option<Self>
   L76 (crate) fn metrics(&self) -> Option<&DomainMetrics>
-L117 struct ErrorPagesReloadReport
-L141 struct ErrorPages
-L145 impl ErrorPages
-  L148 fn new(templates_dir: impl Into<PathBuf>) -> Self
-  L158 async fn reload(&self, config: Arc<DitchConfig>) -> ErrorPagesReloadReport
-  L180 (crate) fn apply(&self, resp: Response<RespBody>, request: &PageRequest) -> Response<RespBody>
-L336 (crate) fn template_name_is_safe(name: &str) -> bool
+L112 struct ErrorPagesReloadReport
+L142 struct ErrorPages
+L146 impl ErrorPages
+  L149 fn new(templates_dir: impl Into<PathBuf>) -> Self
+  L159 async fn reload(&self, config: Arc<DitchConfig>) -> ErrorPagesReloadReport
+  L187 (crate) fn apply(&self, resp: Response<RespBody>, request: &PageRequest) -> Response<RespBody>
+L369 (crate) fn template_name_is_safe(name: &str) -> bool
 
 ### ditchddos-l7/src/error_pages/ray.rs
 L12 struct RayId(u64)
@@ -1199,14 +1199,15 @@ L215 impl<T> PerLocale<T>
   L216 fn new(build: impl Fn(&'static Locale) -> T) -> Self
   L223 fn get(&self, locale: &Locale) -> &T
 L234 fn page_locale(chosen: &str, accept_language: Option<&str>) -> &'static Locale
-L244 fn grouped(value: u64) -> String
-L283 impl Locale
-  L285 fn code(&self) -> &str
-  L290 fn name(&self) -> &str
-  L296 fn source(&self) -> &'static str
-  L302 fn tr<'a>(&'a self, english: &'a str) -> &'a str
-  L311 fn trf(&self, english: &str, args: &[(&str, &dyn Display)]) -> String
-  L317 fn trn(&self, n: u64, one: &str, other: &str, args: &[(&str, &dyn Display)]) -> String
+L244 fn domain_page_locale(config: &crate::config::DitchConfig, domain: Option<&crate::config::DomainConfig>, accept_language: Option<&http::HeaderValue>) -> &'static Locale
+L260 fn grouped(value: u64) -> String
+L299 impl Locale
+  L301 fn code(&self) -> &str
+  L306 fn name(&self) -> &str
+  L312 fn source(&self) -> &'static str
+  L318 fn tr<'a>(&'a self, english: &'a str) -> &'a str
+  L327 fn trf(&self, english: &str, args: &[(&str, &dyn Display)]) -> String
+  L333 fn trn(&self, n: u64, one: &str, other: &str, args: &[(&str, &dyn Display)]) -> String
 
 ### ditchddos-l7/src/ipset/algebra.rs
 L4 (crate) trait Word: Copy + Ord + std::fmt::Debug

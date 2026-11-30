@@ -239,6 +239,22 @@ pub fn page_locale(chosen: &str, accept_language: Option<&str>) -> &'static Loca
     }
 }
 
+/// The domain's page language, else the global one; `auto` follows `Accept-Language`.
+#[must_use]
+pub fn domain_page_locale(
+    config: &crate::config::DitchConfig,
+    domain: Option<&crate::config::DomainConfig>,
+    accept_language: Option<&http::HeaderValue>,
+) -> &'static Locale {
+    let chosen = domain
+        .and_then(|domain| domain.challenge.page_language.as_deref())
+        .unwrap_or(&config.page_language);
+    page_locale(
+        chosen,
+        accept_language.and_then(|value| value.to_str().ok()),
+    )
+}
+
 /// Digits in threes, split by a narrow no-break space, which reads right in every language here.
 #[must_use]
 pub fn grouped(value: u64) -> String {
