@@ -402,7 +402,7 @@ impl L7ServerBuilder {
                 self.ban_sink.unwrap_or_else(|| Arc::new(NoopBanSink)),
             )),
             resolver: Arc::new(forwarded::ClientResolver::new(self.ip_sets.clone())),
-            quic_port,
+            alt_svc: handler::alt_svc_value(quic_port),
             handshake_timeout: self.handshake_timeout,
             under_attack: under_attack.clone(),
             runtimes: Arc::default(),

@@ -251,7 +251,7 @@ impl ReverseProxy {
         &self.ws_tracker
     }
 
-    pub async fn forward(&self, req: Request<ReqBody>, ctx: RequestContext) -> Response<RespBody> {
+    pub async fn forward(&self, req: Request<ReqBody>, ctx: &RequestContext) -> Response<RespBody> {
         let Some((domain_cfg, runtime)) = ctx.domain().zip(ctx.domain_runtime()) else {
             return plain_status_response(StatusCode::NOT_FOUND, "Domain not configured\n");
         };
@@ -290,7 +290,7 @@ impl ReverseProxy {
         if is_websocket_upgrade(&req) {
             return handle_websocket_upgrade(
                 req,
-                &ctx,
+                ctx,
                 domain_cfg,
                 &group.member(first).target,
                 &self.pool,
@@ -603,7 +603,7 @@ impl RequestHandler for ReverseProxy {
         req: Request<ReqBody>,
         ctx: RequestContext,
     ) -> Pin<Box<dyn Future<Output = Response<RespBody>> + Send + 'a>> {
-        Box::pin(self.forward(req, ctx))
+        Box::pin(async move { self.forward(req, &ctx).await })
     }
 }
 

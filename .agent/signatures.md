@@ -1801,7 +1801,7 @@ L515 impl ReplayResponseBody
 L612 impl AsyncBufRead for BodyBufReader
 
 ### ditchddos-l7/src/optimization/mod.rs
-L45 (crate) async fn execute_optimized_request(mut req: Request<ReqBody>, ctx: RequestContext, proxy: &ReverseProxy, static_host: &StaticFileServer, cache: &ResponseCache) -> Response<RespBody>
+L45 (crate) async fn execute_optimized_request(mut req: Request<ReqBody>, ctx: &RequestContext, proxy: &ReverseProxy, static_host: &StaticFileServer, cache: &ResponseCache) -> Response<RespBody>
 
 ### ditchddos-l7/src/panel/access.rs
 L8 (crate) fn check_allowed_networks(entries: &[String]) -> Result<(), String>
@@ -1961,7 +1961,7 @@ L233 impl ReverseProxy
   L240 fn builder() -> ReverseProxyBuilder
   L245 const fn pool(&self) -> &UpstreamPool
   L250 const fn ws_tracker(&self) -> &WsConnectionTracker
-  L254 async fn forward(&self, req: Request<ReqBody>, ctx: RequestContext) -> Response<RespBody>
+  L254 async fn forward(&self, req: Request<ReqBody>, ctx: &RequestContext) -> Response<RespBody>
   L531 (crate) async fn probe_backend(&self, target: &ParsedBackendTarget, probe: &BackendProbe) -> Result<StatusCode, ProxyError>
   L539 (crate) fn targets(&self, domain: &str, config: &ProxyConfig) -> Result<Vec<ParsedBackendTarget>, ProxyError>
 L552 (crate) async fn probe_target(pool: &UpstreamPool, target: &ParsedBackendTarget, probe: &BackendProbe) -> Result<StatusCode, ProxyError>
@@ -2129,9 +2129,9 @@ L668 impl<IO> ConnIo<IO>
 L48 (crate) struct ClientResolver
 L55 impl ClientResolver
   L56 (crate) fn new(ip_sets: Option<IpSetManager>) -> Self
-  L107 (crate) fn is_trusted(&self, config: &Arc<DitchConfig>, ip: IpAddr) -> bool
-  L116 (crate) fn resolve(&self, connection: &ConnectionMetadata, headers: &HeaderMap, config: &Arc<DitchConfig>) -> Result<ClientAddress, UnreadableChain>
-L162 (crate) struct UnreadableChain
+  L120 (crate) fn is_trusted(&self, config: &Arc<DitchConfig>, ip: IpAddr) -> bool
+  L130 (crate) fn resolve(&self, connection: &ConnectionMetadata, headers: &HeaderMap, config: &Arc<DitchConfig>) -> Result<ClientAddress, UnreadableChain>
+L187 (crate) struct UnreadableChain
 
 ### ditchddos-l7/src/server/h3_limit.rs
 L15 (crate) struct LimitedConnection
@@ -2180,8 +2180,9 @@ L175 impl DefaultL7Handler
   L251 const fn static_host(&self) -> &StaticFileServer
   L256 const fn cache(&self) -> &ResponseCache
 L261 impl RequestHandler for DefaultL7Handler
-L575 (crate) async fn dispatch_request(req: Request<ReqBody>, connection: Arc<ConnectionMetadata>, shared: &crate::server::tcp::Listening) -> (Response<RespBody>, SendLimits)
-L918 (crate) fn plain_status_response(status: StatusCode, message: &'static str) -> Response<RespBody>
+L574 (crate) async fn dispatch_request(req: Request<ReqBody>, connection: Arc<ConnectionMetadata>, shared: &crate::server::tcp::Listening) -> (Response<RespBody>, SendLimits)
+L895 (crate) fn alt_svc_value(quic_port: u16) -> HeaderValue
+L906 (crate) fn plain_status_response(status: StatusCode, message: &'static str) -> Response<RespBody>
 
 ### ditchddos-l7/src/server/limits.rs
 L25 (crate) struct Pressure
@@ -2325,9 +2326,9 @@ L121 impl RuntimeCache
 ### ditchddos-l7/src/server/tcp.rs
 L35 (crate) struct Listening
 L47 (crate) async fn serve_request(shared: Arc<Listening>, meta: Arc<ConnectionMetadata>, activity: Arc<Activity>, max_requests: u64, req: Request<Incoming>) -> Result<Response<RespBody>, Infallible>
-L200 (crate) async fn run_http_tcp_listener(listener: TcpListener, shared: Arc<Listening>, mut shutdown_rx: watch::Receiver<bool>)
-L278 (crate) async fn run_https_tcp_listener(listener: TcpListener, policy_matrix: TlsPolicyMatrix, shared: Arc<Listening>, mut shutdown_rx: watch::Receiver<bool>)
-L504 (crate) async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>)
+L211 (crate) async fn run_http_tcp_listener(listener: TcpListener, shared: Arc<Listening>, mut shutdown_rx: watch::Receiver<bool>)
+L284 (crate) async fn run_https_tcp_listener(listener: TcpListener, policy_matrix: TlsPolicyMatrix, shared: Arc<Listening>, mut shutdown_rx: watch::Receiver<bool>)
+L505 (crate) async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>)
 
 ### ditchddos-l7/src/setup/answers.rs
 L17 const DEFAULT_PANEL_BIND: &str
@@ -3871,7 +3872,7 @@ L3258 int main(int argc, char **argv)
 - ditchddos-l7/tests/upstream_groups.rs: 11
 - ditchddos-l7/tests/uptime_fast_path.rs: 30
 - ditchddos-l7/tests/waf_layers.rs: 47
-- ditchddos-l7/tests/waf_pipeline.rs: 18
+- ditchddos-l7/tests/waf_pipeline.rs: 21
 - ditchddos-l7/tests/xdp_pinned.rs: 44, 45 ignored
 - ditchddos-l3/tests/datapath_test.c
 - ditchddos-l3/tests/fetch-kernels.sh

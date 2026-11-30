@@ -666,3 +666,99 @@ async fn http3_clients_are_rejected_and_head_receives_no_body() {
     drop(sender);
     driver.abort();
 }
+
+async fn spawn_missing_backend() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let service = service_fn(|_: Request<Incoming>| async {
+                    let mut response = Response::new(Full::new(Bytes::from_static(b"missing")));
+                    *response.status_mut() = StatusCode::NOT_FOUND;
+                    Ok::<_, Infallible>(response)
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+    addr
+}
+
+fn scanned(mut domain: DomainConfig) -> DomainConfig {
+    domain.waf.scan_protection.threshold = Some(3);
+    domain.waf.scan_protection.ban_secs = Some(120);
+    domain
+}
+
+async fn probe(edge: &Edge, count: usize, cross_site_image: bool) {
+    for n in 0..count {
+        let mut req = get(&format!("/missing-{n}"));
+        if cross_site_image {
+            let headers = req.headers_mut();
+            headers.insert("sec-fetch-site", "cross-site".parse().expect("value"));
+            headers.insert("sec-fetch-mode", "no-cors".parse().expect("value"));
+            headers.insert("sec-fetch-dest", "image".parse().expect("value"));
+        }
+        let reply = send(edge, ATTACKER_IP, req).await;
+        assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    }
+}
+
+fn scan_ban() -> BanRequest {
+    BanRequest {
+        ip: ATTACKER_IP.parse().expect("ip"),
+        duration: Duration::from_secs(120),
+        preset: BanPreset::DitchDdos,
+    }
+}
+
+#[tokio::test]
+async fn static_not_found_answers_count_towards_a_scan_ban() {
+    let root = TempDir::new().expect("root");
+    let domain = scanned(domain_config(
+        HOST_NAME,
+        DomainMode::Static {
+            root_dir: root.path().to_path_buf(),
+        },
+    ));
+    let sink = Arc::new(RecordingSink::default());
+    let edge = start_edge(vec![domain], WafEngine::new().with_ban_sink(sink.clone())).await;
+
+    probe(&edge, 2, false).await;
+    assert!(sink.bans().is_empty());
+    probe(&edge, 1, false).await;
+    assert_eq!(sink.bans(), [scan_ban()]);
+}
+
+#[tokio::test]
+async fn proxied_not_found_answers_count_towards_a_scan_ban() {
+    let backend = spawn_missing_backend().await;
+    let domain = scanned(domain_config(
+        HOST_NAME,
+        DomainMode::proxy(format!("http://{backend}")),
+    ));
+    let sink = Arc::new(RecordingSink::default());
+    let edge = start_edge(vec![domain], WafEngine::new().with_ban_sink(sink.clone())).await;
+
+    probe(&edge, 2, false).await;
+    assert!(sink.bans().is_empty());
+    probe(&edge, 1, false).await;
+    assert_eq!(sink.bans(), [scan_ban()]);
+}
+
+#[tokio::test]
+async fn not_found_answers_another_page_asked_for_are_spared() {
+    let backend = spawn_missing_backend().await;
+    let domain = scanned(domain_config(
+        HOST_NAME,
+        DomainMode::proxy(format!("http://{backend}")),
+    ));
+    let sink = Arc::new(RecordingSink::default());
+    let edge = start_edge(vec![domain], WafEngine::new().with_ban_sink(sink.clone())).await;
+
+    probe(&edge, 5, true).await;
+    assert!(sink.bans().is_empty());
+}

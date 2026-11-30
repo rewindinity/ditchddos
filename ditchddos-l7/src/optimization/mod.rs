@@ -44,7 +44,7 @@ pub use gzip::{client_accepts_gzip, is_compressible_content_type};
 
 pub(crate) async fn execute_optimized_request(
     mut req: Request<ReqBody>,
-    ctx: RequestContext,
+    ctx: &RequestContext,
     proxy: &ReverseProxy,
     static_host: &StaticFileServer,
     cache: &ResponseCache,
@@ -52,7 +52,7 @@ pub(crate) async fn execute_optimized_request(
     let Some(domain_idx) = ctx.domain_index() else {
         return plain_status_response(StatusCode::NOT_FOUND, "Domain not configured\n");
     };
-    let config_snapshot = Arc::clone(ctx.config_arc());
+    let config_snapshot = ctx.config();
     let Some(domain_cfg) = config_snapshot.domains.get(domain_idx) else {
         return plain_status_response(StatusCode::NOT_FOUND, "Domain not configured\n");
     };
@@ -505,7 +505,7 @@ pub(crate) async fn execute_optimized_request(
 
 async fn forward_to_origin(
     req: Request<ReqBody>,
-    ctx: RequestContext,
+    ctx: &RequestContext,
     domain_cfg: &DomainConfig,
     proxy: &ReverseProxy,
     static_host: &StaticFileServer,
@@ -885,8 +885,14 @@ fn spawn_background_refresh(task: BackgroundRefresh) {
             bg_req.headers_mut().insert(IF_MODIFIED_SINCE, lm.clone());
         }
 
-        let mut resp =
-            forward_to_origin(bg_req, task.ctx, domain_cfg, &task.proxy, &task.static_host).await;
+        let mut resp = forward_to_origin(
+            bg_req,
+            &task.ctx,
+            domain_cfg,
+            &task.proxy,
+            &task.static_host,
+        )
+        .await;
         let tags = extract_and_strip_cache_tags(resp.headers_mut());
         let now = Instant::now();
 

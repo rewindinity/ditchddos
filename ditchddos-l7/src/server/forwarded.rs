@@ -69,10 +69,23 @@ impl ClientResolver {
             .map(Arc::clone)
     }
 
-    fn trusted(&self, config: &Arc<DitchConfig>) -> Arc<TrustedProxies> {
-        if let Some(compiled) = self.cached(config) {
-            return compiled;
+    fn with_trusted<R>(
+        &self,
+        config: &Arc<DitchConfig>,
+        f: impl FnOnce(&TrustedProxies) -> R,
+    ) -> R {
+        let cached = self.cache.load();
+        if let Some(compiled) = cached
+            .as_ref()
+            .filter(|compiled| Arc::ptr_eq(&compiled.config, config))
+        {
+            return f(compiled);
         }
+        drop(cached);
+        f(&self.compile(config))
+    }
+
+    fn compile(&self, config: &Arc<DitchConfig>) -> Arc<TrustedProxies> {
         let _compiling = self
             .compiling
             .lock()
@@ -105,8 +118,9 @@ impl ClientResolver {
     }
 
     pub(crate) fn is_trusted(&self, config: &Arc<DitchConfig>, ip: IpAddr) -> bool {
-        let trusted = self.trusted(config);
-        !trusted.is_empty() && self.contains(&trusted, ip)
+        self.with_trusted(config, |trusted| {
+            !trusted.is_empty() && self.contains(trusted, ip)
+        })
     }
 
     /// Walks from the TCP peer towards the client and stops at the first hop that is not a
@@ -119,9 +133,20 @@ impl ClientResolver {
         headers: &HeaderMap,
         config: &Arc<DitchConfig>,
     ) -> Result<ClientAddress, UnreadableChain> {
+        self.with_trusted(config, |trusted| {
+            self.resolve_with(trusted, connection, headers, config)
+        })
+    }
+
+    fn resolve_with(
+        &self,
+        trusted: &TrustedProxies,
+        connection: &ConnectionMetadata,
+        headers: &HeaderMap,
+        config: &DitchConfig,
+    ) -> Result<ClientAddress, UnreadableChain> {
         let mut client = ClientAddress::direct(connection);
-        let trusted = self.trusted(config);
-        if trusted.is_empty() || !self.contains(&trusted, client.ip) {
+        if trusted.is_empty() || !self.contains(trusted, client.ip) {
             return Ok(client);
         }
 
@@ -139,7 +164,7 @@ impl ClientResolver {
                 return Err(UnreadableChain);
             };
             outer.push(hop);
-            if !self.contains(&trusted, hop) {
+            if !self.contains(trusted, hop) {
                 trusted_to_the_end = false;
                 break;
             }
@@ -276,6 +301,28 @@ mod tests {
             &map,
             &config(&["10.0.0.0/8"], ClientIpHeader::XForwardedFor),
         )
+    }
+
+    #[test]
+    fn one_resolver_follows_each_new_snapshot() {
+        let resolver = ClientResolver::default();
+        let peer = connection("10.0.0.2");
+        let claim = headers(&[("x-forwarded-for", "203.0.113.9")]);
+        let trusting = config(&["10.0.0.0/8"], ClientIpHeader::XForwardedFor);
+        let distrusting = config(&["192.0.2.0/24"], ClientIpHeader::XForwardedFor);
+        let resolve = |config: &Arc<DitchConfig>| resolver.resolve(&peer, &claim, config);
+
+        for _ in 0..2 {
+            let client = resolve(&trusting).expect("readable");
+            assert_eq!(client.ip, ip("203.0.113.9"));
+            assert_eq!(client.hops, [ip("203.0.113.9"), ip("10.0.0.2")]);
+            assert!(resolver.is_trusted(&trusting, ip("10.1.2.3")));
+        }
+        let client = resolve(&distrusting).expect("readable");
+        assert_eq!(client.ip, ip("10.0.0.2"));
+        assert!(client.hops.is_empty());
+        assert!(!resolver.is_trusted(&distrusting, ip("10.1.2.3")));
+        assert_eq!(resolve(&trusting).expect("readable").ip, ip("203.0.113.9"));
     }
 
     #[test]
