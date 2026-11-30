@@ -12,6 +12,7 @@ mod policy;
 mod rate_limit;
 mod scan;
 pub mod signatures;
+mod sweep;
 mod trust;
 mod under_attack;
 mod unsolved;
@@ -323,10 +324,12 @@ impl WafEngine {
         ctx: &RequestContext,
         tier: ChallengeType,
     ) -> Option<HeaderValue> {
-        self.policies
-            .for_config(ctx.config_arc())
-            .clearance()?
-            .issue(req.headers(), ctx, tier, unix_now())
+        self.policies.load(ctx.config_arc()).clearance()?.issue(
+            req.headers(),
+            ctx,
+            tier,
+            unix_now(),
+        )
     }
 
     pub(crate) async fn verify_pow(
@@ -472,7 +475,7 @@ impl WafEngine {
 
         let client_ip = ctx.client_ip();
         let ip_sets = self.ip_sets.as_ref().map(IpSetManager::load);
-        let compiled = self.policies.for_config(ctx.config_arc());
+        let compiled = self.policies.load(ctx.config_arc());
         let request = WafRequest {
             req,
             ctx,

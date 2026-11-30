@@ -152,6 +152,11 @@ pub fn check_category(name: &str) -> Result<(), String> {
 pub struct AgentMatch(u64);
 
 impl AgentMatch {
+    #[cfg(test)]
+    pub(crate) const fn from_bits(bits: u64) -> Self {
+        Self(bits)
+    }
+
     #[must_use]
     pub const fn has(self, bit: usize) -> bool {
         bit < MAX_CATEGORIES && self.0 & (1 << bit) != 0

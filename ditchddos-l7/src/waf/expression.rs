@@ -1,4 +1,4 @@
-use super::antibot::claimed_sources;
+use super::antibot::SOURCE_CATEGORIES;
 use super::inject::{self, InjectionKind};
 use super::lfi::{self, LfiTargets};
 use super::path::{builtin_rule, inspect_request_line};
@@ -30,7 +30,7 @@ enum Check {
     Sets(Vec<String>),
     Asns(Vec<String>),
     Countries(Vec<String>),
-    Sources(Vec<String>),
+    Sources(Vec<Source>),
     Agents(Vec<String>),
     Suspects(Vec<Suspect>),
     Equals(Text, Vec<String>),
@@ -38,6 +38,32 @@ enum Check {
     Prefix(Text, String),
     Suffix(Text, String),
     Pattern(Text, Regex),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Source {
+    BadNetwork,
+    UptimeMonitor,
+    VerifiedBot,
+    KnownBot,
+    Agent(usize),
+}
+
+impl Source {
+    fn named(name: &str) -> Option<Self> {
+        Some(match name {
+            "bad_network" => Self::BadNetwork,
+            "uptime_monitor" => Self::UptimeMonitor,
+            "verified_bot" => Self::VerifiedBot,
+            "known_bot" => Self::KnownBot,
+            _ => Self::Agent(
+                SOURCE_CATEGORIES
+                    .iter()
+                    .find(|(_, category)| *category == name)?
+                    .0,
+            ),
+        })
+    }
 }
 
 enum Node {
@@ -234,7 +260,8 @@ fn compile_predicate(predicate: &Predicate) -> Result<Node, String> {
                     let name = item.to_ascii_lowercase();
                     crate::config::SOURCES
                         .contains(&name.as_str())
-                        .then_some(name)
+                        .then(|| Source::named(&name))
+                        .flatten()
                         .ok_or_else(|| format!("`{item}` is not a known source"))
                 })
                 .collect::<Result<_, _>>()?,
@@ -330,15 +357,16 @@ impl Check {
                 let (sets, found) = (request.agent_sets(), request.agent_match());
                 names.iter().any(|name| sets.has(found, name))
             }
-            Self::Sources(wanted) => {
-                let claimed = claimed_sources(request.agent_match());
-                wanted.iter().any(|source| match source.as_str() {
-                    "bad_network" => lookup.is_some_and(|lookup| lookup.is_malicious()),
-                    "uptime_monitor" => lookup.is_some_and(|lookup| lookup.is_uptime_monitor()),
-                    "verified_bot" => lookup.is_some_and(|lookup| lookup.is_verified_bot()),
-                    claim => claimed.contains(&claim),
-                })
-            }
+            Self::Sources(wanted) => wanted.iter().any(|source| match *source {
+                Source::BadNetwork => lookup.is_some_and(|lookup| lookup.is_malicious()),
+                Source::UptimeMonitor => lookup.is_some_and(|lookup| lookup.is_uptime_monitor()),
+                Source::VerifiedBot => lookup.is_some_and(|lookup| lookup.is_verified_bot()),
+                Source::KnownBot => {
+                    let found = request.agent_match();
+                    SOURCE_CATEGORIES.iter().any(|&(bit, _)| found.has(bit))
+                }
+                Source::Agent(bit) => request.agent_match().has(bit),
+            }),
             Self::Suspects(kinds) => kinds.iter().any(|kind| suspect(*kind, request, lfi)),
             Self::Equals(text, items) => {
                 let value = text_of(text, request);
@@ -523,6 +551,72 @@ mod tests {
                 m("uri_path", "eq", json!("/admin")),
             ] }, "then": "pass", "else": "block" },
         ])
+    }
+
+    #[test]
+    fn sources_hold_exactly_for_the_categories_they_name() {
+        fn claimed(found: crate::agents::AgentMatch) -> Vec<&'static str> {
+            use crate::agents::{AI_CRAWLER, MALICIOUS, OTHER_BOT, SEARCH_CRAWLER, SEO, TOOL};
+            let mut claimed: Vec<&'static str> = [
+                (SEARCH_CRAWLER, "search_crawler"),
+                (MALICIOUS, "scanner"),
+                (SEO, "seo_bot"),
+                (AI_CRAWLER, "ai_scraper"),
+                (TOOL, "cli_tool"),
+                (OTHER_BOT, "other_bot"),
+            ]
+            .into_iter()
+            .filter(|(bit, _)| found.has(*bit))
+            .map(|(_, name)| name)
+            .collect();
+            if !claimed.is_empty() {
+                claimed.push("known_bot");
+            }
+            claimed
+        }
+        let config = Arc::new(DitchConfig::default());
+        let req = Request::builder()
+            .uri("/")
+            .body(empty_response_body())
+            .expect("request");
+        let peer: std::net::SocketAddr = "198.51.100.1:1".parse().expect("peer");
+        let ctx = RequestContext::new(
+            Arc::new(ConnectionMetadata::plaintext(
+                peer,
+                "127.0.0.1:443".parse().expect("local"),
+            )),
+            config,
+            "example.com".to_string(),
+            None,
+        );
+        let lfi = LfiTargets::with_extra([]);
+        for name in crate::config::SOURCES {
+            for op in ["eq", "ne"] {
+                let predicate = serde_json::from_value(m("source", op, json!(name))).expect("rule");
+                let Condition::Match(predicate) = predicate else {
+                    panic!("a match");
+                };
+                let node = compile_predicate(&predicate).expect("compiles");
+                for bits in 0..1u64 << 9 {
+                    let found = crate::agents::AgentMatch::from_bits(bits);
+                    let request = WafRequest {
+                        req: &req,
+                        ctx: &ctx,
+                        client_ip: peer.ip(),
+                        ip_sets: None,
+                        policy: None,
+                        path: RequestPath::parse(req.uri()),
+                        clearance: crate::challenge::ClearanceCheck::default(),
+                        agent: crate::waf::AgentCategories(std::cell::OnceCell::from(found)),
+                    };
+                    assert_eq!(
+                        node.holds(&request, &lfi),
+                        claimed(found).contains(&name) != (op == "ne"),
+                        "{name} {op} {bits:#b}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

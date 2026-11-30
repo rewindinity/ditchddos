@@ -1,7 +1,7 @@
 use dashmap::DashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Refusals and 404s a client may collect in a window on requests marked as made for another page
 /// before the marks stop sparing it. A page can make a visitor's browser send that many, but a
@@ -23,7 +23,7 @@ struct Count {
 pub(crate) struct InducedTracker {
     counts: DashMap<IpAddr, Count>,
     len: AtomicUsize,
-    last_sweep: AtomicU64,
+    last_sweep: super::sweep::SweepClock,
 }
 
 impl InducedTracker {
@@ -60,21 +60,8 @@ impl InducedTracker {
 
     /// Off the request path, since `retain` walks every shard.
     fn sweep_if_due(self: &Arc<Self>, now: u64) {
-        let last = self.last_sweep.load(Ordering::Relaxed);
-        if now < last.saturating_add(SWEEP_INTERVAL_SECS)
-            || self
-                .last_sweep
-                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
-                .is_err()
-        {
-            return;
-        }
-        match tokio::runtime::Handle::try_current() {
-            Ok(runtime) => {
-                let tracker = Arc::clone(self);
-                runtime.spawn_blocking(move || tracker.sweep(now));
-            }
-            Err(_) => self.sweep(now),
+        if self.last_sweep.claim(now, SWEEP_INTERVAL_SECS) {
+            super::sweep::off_request(self, move |tracker| tracker.sweep(now));
         }
     }
 

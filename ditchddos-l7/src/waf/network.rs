@@ -1,4 +1,4 @@
-use super::policy::{IpList, WafConfigError};
+use super::policy::{IpList, SourceList, WafConfigError};
 use super::{RuleId, WafDecision, WafRequest, WafRule, WafVerdict};
 use crate::config::{DomainConfig, FeedsConfig};
 use crate::ipset::{IpSetCategory, asn_set_name, parse_cidr_entry, strip_cidr_suffix};
@@ -6,11 +6,9 @@ use http::StatusCode;
 use std::collections::HashMap;
 
 pub(super) struct NetworkPolicy {
-    whitelist: IpList,
-    blacklist: IpList,
+    whitelist: SourceList,
+    blacklist: SourceList,
     /// Lists may also hold `set:<name>`, naming a loaded IP set of any category.
-    whitelist_sets: Vec<String>,
-    blacklist_sets: Vec<String>,
     malicious_default: WafVerdict,
     /// Scanned rather than hashed, so that traffic from listed networks allocates no lowered name.
     malicious_rules: Vec<(String, WafVerdict)>,
@@ -84,10 +82,14 @@ impl NetworkPolicy {
         };
 
         Self {
-            whitelist: compile_list(&waf.ip_whitelist, "whitelist"),
-            blacklist: compile_list(&waf.ip_blacklist, "blacklist"),
-            whitelist_sets: set_references(&waf.ip_whitelist),
-            blacklist_sets: set_references(&waf.ip_blacklist),
+            whitelist: SourceList {
+                ips: compile_list(&waf.ip_whitelist, "whitelist"),
+                sets: set_references(&waf.ip_whitelist),
+            },
+            blacklist: SourceList {
+                ips: compile_list(&waf.ip_blacklist, "blacklist"),
+                sets: set_references(&waf.ip_blacklist),
+            },
             malicious_default: verdict(waf.malicious_ipset_action),
             malicious_rules: waf
                 .malicious_rules
@@ -156,14 +158,10 @@ impl WafRule for NetworkFilter {
         let policy = &request.policy?.network;
 
         let lookup = request.ip_sets.as_ref();
-        let in_sets = |names: &[String]| {
-            lookup.is_some_and(|lookup| names.iter().any(|name| lookup.contains(name)))
-        };
-
-        if policy.whitelist.contains(request.client_ip) || in_sets(&policy.whitelist_sets) {
+        if policy.whitelist.contains(request.client_ip, lookup) {
             return Some(WafDecision::new("ip-whitelist", WafVerdict::Bypass));
         }
-        if policy.blacklist.contains(request.client_ip) || in_sets(&policy.blacklist_sets) {
+        if policy.blacklist.contains(request.client_ip, lookup) {
             let verdict = WafVerdict::Drop {
                 status: StatusCode::FORBIDDEN,
             };

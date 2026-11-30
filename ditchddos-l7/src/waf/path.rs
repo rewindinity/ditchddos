@@ -1,7 +1,7 @@
 use super::decode::{Leniency, fully_decoded, percent_decoded_once};
 use super::inject::{self, InjectionKind};
 use super::lfi::{self, LfiRule, LfiTargets, Placement};
-use super::policy::{IpList, WafConfigError};
+use super::policy::{IpList, SourceList, WafConfigError};
 use super::{WafDecision, WafRequest, WafRule, WafVerdict};
 use crate::config::{DomainConfig, InjectionConfig, MAX_LFI_BODY_BYTES, PathMatchType, RuleAction};
 use crate::ipset::parse_cidr_entry;
@@ -49,11 +49,11 @@ impl<'a> RequestPath<'a> {
 
         let decoded = fully_decoded(raw.as_bytes(), Leniency::Strict);
         let over_encoded = percent_decoded_once(&decoded, Leniency::Strict).is_some();
-        let decoded = String::from_utf8_lossy(&decoded).replace('\\', "/");
+        let decoded = String::from_utf8_lossy(&decoded);
 
         let mut path_traversal = false;
         let mut segments: Vec<&str> = Vec::new();
-        for segment in decoded.split('/') {
+        for segment in decoded.split(['/', '\\']) {
             match canonical_segment(segment) {
                 "" | "." => {}
                 ".." => {
@@ -69,7 +69,7 @@ impl<'a> RequestPath<'a> {
             normalized.push('/');
             normalized.push_str(segment);
         }
-        if normalized.is_empty() || decoded.ends_with('/') {
+        if normalized.is_empty() || decoded.ends_with(['/', '\\']) {
             normalized.push('/');
         }
 
@@ -167,17 +167,14 @@ impl PathMatcher {
 struct CustomRule {
     rule_id: super::RuleId,
     matcher: PathMatcher,
-    allowed_ips: IpList,
-    allowed_sets: Vec<String>,
+    allowed: SourceList,
     verdict: WafVerdict,
 }
 
 impl CustomRule {
     fn allows(&self, request: &WafRequest<'_>) -> bool {
-        self.allowed_ips.contains(request.client_ip)
-            || request
-                .ip_sets
-                .is_some_and(|lookup| self.allowed_sets.iter().any(|set| lookup.contains(set)))
+        self.allowed
+            .contains(request.client_ip, request.ip_sets.as_ref())
     }
 }
 
@@ -375,13 +372,10 @@ impl PathPolicy {
                 }
             };
 
-            let (allowed_ips, allowed_sets) = parse_sources(&rule.allowed_sources);
-
             custom_rules.push(CustomRule {
                 rule_id: format!("path:{}", rule.id).into(),
                 matcher,
-                allowed_ips,
-                allowed_sets,
+                allowed: parse_sources(&rule.allowed_sources),
                 verdict: verdict(rule.action),
             });
         }
@@ -432,7 +426,7 @@ impl PathPolicy {
 
 /// An entry that is not a valid network is taken for a set name, which fails closed: a typo
 /// matches nobody rather than everybody.
-pub(super) fn parse_sources(sources: &[String]) -> (IpList, Vec<String>) {
+pub(super) fn parse_sources(sources: &[String]) -> SourceList {
     let mut ips = IpList::new();
     let mut sets = Vec::new();
     for source in sources {
@@ -445,7 +439,7 @@ pub(super) fn parse_sources(sources: &[String]) -> (IpList, Vec<String>) {
             None => sets.push(source.to_owned()),
         }
     }
-    (ips, sets)
+    SourceList { ips, sets }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -638,6 +632,33 @@ mod tests {
             "/download?file=%c0%ae%c0%ae%c0%afetc",
         ] {
             assert!(parse(raw).1, "{raw}");
+        }
+    }
+
+    #[test]
+    fn backslashes_separate_segments_like_slashes() {
+        for (raw, normalized, traversal, over_encoded) in [
+            ("/a%5cb", "/a/b", false, false),
+            ("/a%5c", "/a/", false, false),
+            ("/a%5c..%5cb", "/b", true, false),
+            ("/x/%5c%5c/y", "/x/y", false, false),
+            ("/a%5c%2e%2e%5cetc%5cpasswd", "/etc/passwd", true, false),
+            ("/dir%5c%2f", "/dir/", false, false),
+            ("/%u005cadmin%u005c", "/admin/", false, false),
+            ("/a%255cb", "/a/b", false, false),
+            ("/%ff/x%5c", "/\u{FFFD}/x/", false, false),
+            ("/a;b%5c/.", "/a", false, false),
+            ("/%5c", "/", false, false),
+            ("/a//b%5c%5c", "/a/b/", false, false),
+            ("/a%25%5c", "/a%/", false, false),
+        ] {
+            let uri: Uri = raw.parse().expect("uri");
+            let path = RequestPath::parse(&uri);
+            assert_eq!(
+                (path.normalized.as_ref(), path.traversal, path.over_encoded),
+                (normalized, traversal, over_encoded),
+                "{raw}"
+            );
         }
     }
 

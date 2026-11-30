@@ -1,5 +1,5 @@
 use super::path::{PathMatcher, parse_sources};
-use super::policy::{IpList, WafConfigError};
+use super::policy::{SourceList, WafConfigError};
 use super::trust::TrustTracker;
 use super::unsolved::UnsolvedTracker;
 use super::{BanPreset, WafDecision, WafRequest, WafVerdict};
@@ -21,8 +21,7 @@ pub const UNDER_ATTACK_UNSOLVED_RULE_ID: &str = "under-attack:unsolved";
 pub(super) struct UnderAttackGate {
     require_fresh: bool,
     bypass_paths: Vec<PathMatcher>,
-    bypass_ips: IpList,
-    bypass_sets: Vec<String>,
+    bypass: SourceList,
     api_paths_action: ApiPathsAction,
     trusted_window_secs: u64,
     trusted_min_age_secs: u64,
@@ -78,12 +77,10 @@ impl UnderAttackGate {
                 }
             }
         }
-        let (bypass_ips, bypass_sets) = parse_sources(&settings.bypass_sets);
         Self {
             require_fresh: settings.require_fresh,
             bypass_paths,
-            bypass_ips,
-            bypass_sets,
+            bypass: parse_sources(&settings.bypass_sets),
             api_paths_action: settings.api_paths_action,
             trusted_window_secs: settings.trusted_window_secs,
             trusted_min_age_secs: settings.trusted_min_age_secs,
@@ -165,10 +162,10 @@ impl UnderAttackGate {
                 )
             });
         }
-        let bypassed_set = request
-            .ip_sets
-            .is_some_and(|lookup| self.bypass_sets.iter().any(|set| lookup.contains(set)));
-        if bypassed_set || self.bypass_ips.contains(request.client_ip) {
+        if self
+            .bypass
+            .contains(request.client_ip, request.ip_sets.as_ref())
+        {
             return None;
         }
 

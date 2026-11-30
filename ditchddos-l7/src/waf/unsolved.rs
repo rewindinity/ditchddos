@@ -4,7 +4,7 @@ use dashmap::DashMap;
 use dashmap::mapref::entry::Entry;
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const MAX_ENTRIES: usize = 262_144;
 const SWEEP_INTERVAL_SECS: u64 = 5;
@@ -26,7 +26,7 @@ struct Count {
 pub(crate) struct UnsolvedTracker {
     counts: DashMap<DomainClient, Count>,
     len: AtomicUsize,
-    last_sweep: AtomicU64,
+    last_sweep: super::sweep::SweepClock,
 }
 
 impl UnsolvedTracker {
@@ -121,21 +121,8 @@ impl UnsolvedTracker {
     /// Off the request path, since `retain` walks every shard; the request that finds the table
     /// full is not counted.
     fn sweep_if_due(self: &Arc<Self>, now: u64) {
-        let last = self.last_sweep.load(Ordering::Relaxed);
-        if now < last.saturating_add(SWEEP_INTERVAL_SECS)
-            || self
-                .last_sweep
-                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
-                .is_err()
-        {
-            return;
-        }
-        match tokio::runtime::Handle::try_current() {
-            Ok(runtime) => {
-                let tracker = Arc::clone(self);
-                runtime.spawn_blocking(move || tracker.sweep(now));
-            }
-            Err(_) => self.sweep(now),
+        if self.last_sweep.claim(now, SWEEP_INTERVAL_SECS) {
+            super::sweep::off_request(self, move |tracker| tracker.sweep(now));
         }
     }
 

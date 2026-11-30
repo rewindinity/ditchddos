@@ -217,25 +217,16 @@ static BROWSER_CLAIM: LazyLock<Regex> = LazyLock::new(|| {
         .expect("built-in browser pattern is valid")
 });
 
-/// The names under `config::SOURCES` that the agent's categories stand for.
-pub(super) fn claimed_sources(found: AgentMatch) -> Vec<&'static str> {
-    let mut claimed: Vec<&'static str> = [
-        (SEARCH_CRAWLER, "search_crawler"),
-        (MALICIOUS, "scanner"),
-        (SEO, "seo_bot"),
-        (AI_CRAWLER, "ai_scraper"),
-        (TOOL, "cli_tool"),
-        (OTHER_BOT, "other_bot"),
-    ]
-    .into_iter()
-    .filter(|(bit, _)| found.has(*bit))
-    .map(|(_, name)| name)
-    .collect();
-    if !claimed.is_empty() {
-        claimed.push("known_bot");
-    }
-    claimed
-}
+/// The names under `config::SOURCES` that stand for one agent category each; any of them is also
+/// `known_bot`.
+pub(super) const SOURCE_CATEGORIES: [(usize, &str); 6] = [
+    (SEARCH_CRAWLER, "search_crawler"),
+    (MALICIOUS, "scanner"),
+    (SEO, "seo_bot"),
+    (AI_CRAWLER, "ai_scraper"),
+    (TOOL, "cli_tool"),
+    (OTHER_BOT, "other_bot"),
+];
 
 #[derive(Default)]
 pub struct AntiBotFilter;

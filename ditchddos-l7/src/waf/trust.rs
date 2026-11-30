@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const MAX_ENTRIES: usize = 262_144;
 const SWEEP_AT: usize = 65_536;
@@ -83,7 +83,7 @@ impl PartialEq for DomainClient {
 
 impl Eq for DomainClient {}
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Standing {
     /// Start of the current clean run; zero when never seen clean, or after a violation.
     first_clean: u64,
@@ -100,7 +100,7 @@ struct Standing {
 pub(crate) struct TrustTracker {
     standing: DashMap<DomainClient, Standing>,
     len: AtomicUsize,
-    last_sweep: AtomicU64,
+    last_sweep: super::sweep::SweepClock,
 }
 
 impl TrustTracker {
@@ -116,7 +116,7 @@ impl TrustTracker {
         if self.len.load(Ordering::Relaxed) >= SWEEP_AT {
             self.sweep_if_due(now, attacked);
         }
-        self.update(domain, client, |entry| {
+        let mark = |entry: &mut Standing| {
             if entry.tainted_until <= now {
                 if entry.first_clean == 0 || entry.clean_until < now {
                     entry.first_clean = now;
@@ -124,7 +124,20 @@ impl TrustTracker {
                 entry.last_clean = now;
                 entry.clean_until = now.saturating_add(window_secs);
             }
-        });
+        };
+        // A busy client repeats the same note within a second, which then needs no write lock.
+        let key = (domain, super::rate_bucket(client));
+        let unchanged = self
+            .standing
+            .get(&key as &dyn DomainClientKey)
+            .is_some_and(|entry| {
+                let mut marked = *entry;
+                mark(&mut marked);
+                marked == *entry
+            });
+        if !unchanged {
+            self.update(domain, client, mark);
+        }
     }
 
     pub(crate) fn note_violation(&self, domain: &str, client: IpAddr, window_secs: u64, now: u64) {
@@ -181,23 +194,11 @@ impl TrustTracker {
     /// At most once per interval and off the request path, so a table full of live entries is not
     /// walked on every request.
     fn sweep_if_due(self: &Arc<Self>, now: u64, attacked: impl FnOnce() -> HashSet<String>) {
-        let last = self.last_sweep.load(Ordering::Relaxed);
-        if now < last.saturating_add(SWEEP_INTERVAL_SECS)
-            || self
-                .last_sweep
-                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
-                .is_err()
-        {
+        if !self.last_sweep.claim(now, SWEEP_INTERVAL_SECS) {
             return;
         }
         let attacked = attacked();
-        match tokio::runtime::Handle::try_current() {
-            Ok(runtime) => {
-                let tracker = Arc::clone(self);
-                runtime.spawn_blocking(move || tracker.sweep(now, &attacked));
-            }
-            Err(_) => self.sweep(now, &attacked),
-        }
+        super::sweep::off_request(self, move |tracker| tracker.sweep(now, &attacked));
     }
 
     fn sweep(&self, now: u64, attacked: &HashSet<String>) {
@@ -261,6 +262,44 @@ mod tests {
         assert!(!tracker.is_trusted("a.test", ip(), 1_300, 0));
         tracker.note_clean("a.test", ip(), 300, 1_401, HashSet::new);
         assert!(tracker.is_trusted("a.test", ip(), 1_500, 0));
+    }
+
+    #[test]
+    fn repeated_notes_keep_the_standing_a_single_note_would_leave() {
+        let tracker = Arc::new(TrustTracker::default());
+        let standing = |tracker: &TrustTracker| {
+            let key = ("a.test", super::super::rate_bucket(ip()));
+            let entry = *tracker
+                .standing
+                .get(&key as &dyn DomainClientKey)
+                .expect("entry");
+            (
+                entry.first_clean,
+                entry.last_clean,
+                entry.clean_until,
+                entry.tainted_until,
+            )
+        };
+        for _ in 0..3 {
+            tracker.note_clean("a.test", ip(), 300, 1_000, HashSet::new);
+        }
+        assert_eq!(standing(&tracker), (1_000, 1_000, 1_300, 0));
+        tracker.note_clean("a.test", ip(), 600, 1_000, HashSet::new);
+        assert_eq!(standing(&tracker), (1_000, 1_000, 1_600, 0));
+        tracker.note_clean("a.test", ip(), 300, 1_001, HashSet::new);
+        tracker.note_clean("a.test", ip(), 300, 1_001, HashSet::new);
+        assert_eq!(standing(&tracker), (1_000, 1_001, 1_301, 0));
+
+        tracker.note_violation("a.test", ip(), 300, 1_002);
+        for now in [1_002, 1_002, 1_200, 1_301] {
+            tracker.note_clean("a.test", ip(), 300, now, HashSet::new);
+        }
+        assert_eq!(standing(&tracker), (0, 0, 0, 1_302));
+        tracker.note_clean("a.test", ip(), 300, 1_303, HashSet::new);
+        tracker.note_clean("a.test", ip(), 300, 1_303, HashSet::new);
+        assert_eq!(standing(&tracker), (1_303, 1_303, 1_603, 1_302));
+        tracker.note_clean("a.test", ip(), 300, 1_700, HashSet::new);
+        assert_eq!(standing(&tracker), (1_700, 1_700, 2_000, 1_302));
     }
 
     #[test]
