@@ -149,6 +149,10 @@ impl Group {
     /// Backups serve only while no primary is up. With every backend down, the primaries are tried
     /// anyway, since refusing outright would turn a brief outage into a longer one.
     pub(crate) fn pick(&self, client: IpAddr, exclude: Option<usize>) -> Option<usize> {
+        // Every pass below ends at the only member unless it is excluded.
+        if self.members.len() == 1 {
+            return (exclude != Some(0)).then_some(0);
+        }
         let now = self.now_ms();
         let eligible = |backup: bool, healthy: bool| -> Vec<usize> {
             self.members
@@ -210,20 +214,18 @@ impl Group {
     /// Weighted rendezvous hashing: losing a backend moves only the clients that were on it.
     fn rendezvous(&self, candidates: &[usize], client: IpAddr) -> usize {
         let client = rate_bucket(client.to_canonical());
+        let score = |index: usize| {
+            let member = &self.members[index];
+            let mut hasher = DefaultHasher::new();
+            (client, &member.url).hash(&mut hasher);
+            let unit = ((hasher.finish() >> 11) as f64 + 1.0) / (1u64 << 53) as f64;
+            -unit.ln() / f64::from(member.weight)
+        };
         candidates
             .iter()
-            .copied()
-            .min_by(|&a, &b| {
-                let score = |index: usize| {
-                    let member = &self.members[index];
-                    let mut hasher = DefaultHasher::new();
-                    (client, &member.url).hash(&mut hasher);
-                    let unit = ((hasher.finish() >> 11) as f64 + 1.0) / (1u64 << 53) as f64;
-                    -unit.ln() / f64::from(member.weight)
-                };
-                score(a).total_cmp(&score(b))
-            })
-            .unwrap_or(candidates[0])
+            .map(|&index| (score(index), index))
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map_or(candidates[0], |(_, index)| index)
     }
 
     pub(crate) fn report(&self, index: usize, ok: bool) {
@@ -636,6 +638,96 @@ mod tests {
             counts[group.pick(ip(client), None).expect("pick")] += 1;
         }
         counts
+    }
+
+    fn reference_pick(group: &Group, client: IpAddr, exclude: Option<usize>) -> Option<usize> {
+        let now = group.now_ms();
+        let candidates = [(false, true), (true, true), (false, false), (true, false)]
+            .into_iter()
+            .map(|(backup, healthy)| -> Vec<usize> {
+                group
+                    .members
+                    .iter()
+                    .enumerate()
+                    .filter(|&(index, member)| {
+                        Some(index) != exclude
+                            && member.backup == backup
+                            && (!healthy || group.is_up(member, now))
+                    })
+                    .map(|(index, _)| index)
+                    .collect()
+            })
+            .find(|candidates| !candidates.is_empty())?;
+        let turn = group.next.fetch_add(1, Ordering::Relaxed);
+        Some(match group.config.balancing {
+            Balancing::RoundRobin => group.weighted_turn(&candidates, turn),
+            Balancing::LeastConnections => group.least_connections(&candidates, turn),
+            Balancing::IpHash => {
+                let client = rate_bucket(client.to_canonical());
+                let score = |index: usize| {
+                    let member = &group.members[index];
+                    let mut hasher = DefaultHasher::new();
+                    (client, &member.url).hash(&mut hasher);
+                    let unit = ((hasher.finish() >> 11) as f64 + 1.0) / (1u64 << 53) as f64;
+                    -unit.ln() / f64::from(member.weight)
+                };
+                candidates
+                    .iter()
+                    .copied()
+                    .min_by(|&a, &b| score(a).total_cmp(&score(b)))
+                    .unwrap_or(candidates[0])
+            }
+        })
+    }
+
+    #[test]
+    fn picks_match_the_reference_for_every_balancer_and_health_state() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = |bound: u64| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % bound
+        };
+        let urls = ["http://a", "http://b", "http://c", "http://d", "http://e"];
+        for balancing in [
+            Balancing::RoundRobin,
+            Balancing::LeastConnections,
+            Balancing::IpHash,
+        ] {
+            for round in 0..200 {
+                let size = 1 + round % urls.len();
+                let backends: Vec<_> = urls[..size]
+                    .iter()
+                    .map(|&url| (url, 1 + next(4) as u32, next(3) == 0))
+                    .collect();
+                let (subject, reference) =
+                    (group(balancing, &backends), group(balancing, &backends));
+                for index in 0..size {
+                    let fails = next(4);
+                    let load = next(5) as usize;
+                    for group in [&subject, &reference] {
+                        for _ in 0..fails {
+                            group.report(index, false);
+                        }
+                        group.members[index].active.store(load, Ordering::Relaxed);
+                    }
+                }
+                for _ in 0..20 {
+                    let client = if next(2) == 0 {
+                        IpAddr::from([198, 51, 100, next(256) as u8])
+                    } else {
+                        IpAddr::from([0x2001, 0xdb8, next(16) as u16, 0, 0, 0, 0, 1])
+                    };
+                    let exclude = (next(3) == 0).then(|| next(size as u64) as usize);
+                    assert_eq!(
+                        subject.pick(client, exclude),
+                        reference_pick(&reference, client, exclude),
+                        "{balancing:?} {backends:?} {client} {exclude:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

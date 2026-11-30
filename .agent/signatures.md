@@ -1916,27 +1916,31 @@ L426 struct PgTlsStream<S>(Box<tokio_rustls::client::TlsStream<S>>)
 L458 impl<S: AsyncRead + AsyncWrite + Unpin> TlsStream for PgTlsStream<S>
 
 ### ditchddos-l7/src/proxy/body_limit.rs
-L22 (crate) struct BodyPace
-L27 impl BodyPace
-  L29 (crate) const DEFAULT: Self
-  L35 (crate) fn of(limits: &crate::config::DomainLimits) -> Option<Self>
-  L43 (crate) fn deadline(self, started: Instant, received: u64) -> Instant
-L65 (crate) enum CollectError
-L72 (crate) async fn collect_paced<B>(mut body: B, limit: usize, pace: BodyPace, cap: Duration) -> Result<Bytes, CollectError> where B: Body<Data = Bytes> + Unpin,
-L103 enum ContentLengthVerdict
-L112 fn inspect_content_length(headers: &HeaderMap, body: &ReqBody, max_bytes: u64) -> ContentLengthVerdict
-L162 (crate) struct CheckedContentLength((crate) Option<u64>)
-L165 (crate) enum BodyAbortReason
-L192 (crate) struct BodyAbortSignal
-L197 impl BodyAbortSignal
-  L199 (crate) fn new() -> Self
-  L203 (crate) fn trigger(&self, reason: BodyAbortReason)
-  L214 (crate) fn reason(&self) -> Option<BodyAbortReason>
-  L218 (crate) async fn wait(&self) -> BodyAbortReason
-L232 (crate) enum PreparedRequestBody
-L242 impl PreparedRequestBody
-  L244 (crate) fn into_parts(self) -> (ReqBody, Option<u64>, Option<Arc<BodyAbortSignal>>, Option<Bytes>)
-L280 (crate) async fn prepare_request_body(mut body: ReqBody, declared_len: Option<u64>, max_bytes: u64, frame_timeout: Option<Duration>, pace: Option<BodyPace>) -> Result<PreparedRequestBody, BodyAbortReason>
+L17 (crate) const BODY_LIMIT_RULE_ID: &str
+L18 (crate) const INVALID_LENGTH_RULE_ID: &str
+L25 (crate) struct BodyPace
+L30 impl BodyPace
+  L32 (crate) const DEFAULT: Self
+  L38 (crate) fn of(limits: &crate::config::DomainLimits) -> Option<Self>
+  L46 (crate) fn deadline(self, started: Instant, received: u64) -> Instant
+L68 (crate) enum CollectError
+L75 (crate) async fn collect_paced<B>(mut body: B, limit: usize, pace: BodyPace, cap: Duration) -> Result<Bytes, CollectError> where B: Body<Data = Bytes> + Unpin,
+L106 enum ContentLengthVerdict
+L112 impl ContentLengthVerdict
+  L114 (crate) const fn length_or_refusal(self) -> Result<Option<u64>, (http::StatusCode, &'static str, &'static str)>
+L136 fn inspect_content_length(headers: &HeaderMap, body: &ReqBody, max_bytes: u64) -> ContentLengthVerdict
+L186 (crate) struct CheckedContentLength((crate) Option<u64>)
+L189 (crate) enum BodyAbortReason
+L216 (crate) struct BodyAbortSignal
+L221 impl BodyAbortSignal
+  L223 (crate) fn new() -> Self
+  L227 (crate) fn trigger(&self, reason: BodyAbortReason)
+  L238 (crate) fn reason(&self) -> Option<BodyAbortReason>
+  L242 (crate) async fn wait(&self) -> BodyAbortReason
+L256 (crate) enum PreparedRequestBody
+L266 impl PreparedRequestBody
+  L268 (crate) fn into_parts(self) -> (ReqBody, Option<u64>, Option<Arc<BodyAbortSignal>>, Option<Bytes>)
+L304 (crate) async fn prepare_request_body(mut body: ReqBody, declared_len: Option<u64>, max_bytes: u64, frame_timeout: Option<Duration>, pace: Option<BodyPace>) -> Result<PreparedRequestBody, BodyAbortReason>
 
 ### ditchddos-l7/src/proxy/mod.rs
 L54 const X_FORWARDED_FOR: HeaderName
@@ -1962,20 +1966,20 @@ L233 impl ReverseProxy
   L245 const fn pool(&self) -> &UpstreamPool
   L250 const fn ws_tracker(&self) -> &WsConnectionTracker
   L254 async fn forward(&self, req: Request<ReqBody>, ctx: &RequestContext) -> Response<RespBody>
-  L531 (crate) async fn probe_backend(&self, target: &ParsedBackendTarget, probe: &BackendProbe) -> Result<StatusCode, ProxyError>
-  L539 (crate) fn targets(&self, domain: &str, config: &ProxyConfig) -> Result<Vec<ParsedBackendTarget>, ProxyError>
-L552 (crate) async fn probe_target(pool: &UpstreamPool, target: &ParsedBackendTarget, probe: &BackendProbe) -> Result<StatusCode, ProxyError>
-L600 impl RequestHandler for ReverseProxy
-L704 (crate) fn apply_forwarding_headers(headers: &mut HeaderMap, client: &ClientAddress, is_encrypted: bool, client_host: Option<HeaderValue>, passed: &[String])
-L755 (crate) fn client_host_value<B>(req: &Request<B>, routed_host: &str) -> Option<HeaderValue>
-L768 (crate) fn set_upstream_host(headers: &mut HeaderMap, host: Option<&HeaderValue>)
-L775 (crate) fn strip_host_port(raw: &str) -> Option<&str>
-L823 (crate) fn extract_client_host<'a, B>(req: &'a Request<B>, routed_host: &'a str) -> Cow<'a, str>
-L850 (crate) fn strip_hop_by_hop_headers(headers: &mut HeaderMap)
-L863 (crate) fn strip_hop_by_hop_headers_preserving_upgrade(headers: &mut HeaderMap)
-L912 (crate) fn headers_contain_token(headers: &HeaderMap, header_name: &HeaderName, expected_ascii_token: &str) -> bool
-L925 (crate) fn early_rejection_response(status: StatusCode, message: &'static str, req_version: Version, close_http1_stream: bool) -> Response<RespBody>
-L984 (crate) fn map_proxy_error_response(err: &ProxyError) -> Response<RespBody>
+  L518 (crate) async fn probe_backend(&self, target: &ParsedBackendTarget, probe: &BackendProbe) -> Result<StatusCode, ProxyError>
+  L526 (crate) fn targets(&self, domain: &str, config: &ProxyConfig) -> Result<Vec<ParsedBackendTarget>, ProxyError>
+L539 (crate) async fn probe_target(pool: &UpstreamPool, target: &ParsedBackendTarget, probe: &BackendProbe) -> Result<StatusCode, ProxyError>
+L587 impl RequestHandler for ReverseProxy
+L691 (crate) fn apply_forwarding_headers(headers: &mut HeaderMap, client: &ClientAddress, is_encrypted: bool, client_host: Option<HeaderValue>, passed: &[String])
+L742 (crate) fn client_host_value<B>(req: &Request<B>, routed_host: &str) -> Option<HeaderValue>
+L755 (crate) fn set_upstream_host(headers: &mut HeaderMap, host: Option<&HeaderValue>)
+L762 (crate) fn strip_host_port(raw: &str) -> Option<&str>
+L810 (crate) fn extract_client_host<'a, B>(req: &'a Request<B>, routed_host: &'a str) -> Cow<'a, str>
+L837 (crate) fn strip_hop_by_hop_headers(headers: &mut HeaderMap)
+L850 (crate) fn strip_hop_by_hop_headers_preserving_upgrade(headers: &mut HeaderMap)
+L899 (crate) fn headers_contain_token(headers: &HeaderMap, header_name: &HeaderName, expected_ascii_token: &str) -> bool
+L912 (crate) fn early_rejection_response(status: StatusCode, message: &'static str, req_version: Version, close_http1_stream: bool) -> Response<RespBody>
+L971 (crate) fn map_proxy_error_response(err: &ProxyError) -> Response<RespBody>
 
 ### ditchddos-l7/src/proxy/pool.rs
 L32 const DEFAULT_POOL_MAX_IDLE_PER_ORIGIN: usize
@@ -2035,22 +2039,22 @@ L82 impl Group
   L117 (crate) fn member(&self, index: usize) -> &Member
   L121 (crate) fn members(&self) -> impl Iterator<Item = &Member>
   L151 (crate) fn pick(&self, client: IpAddr, exclude: Option<usize>) -> Option<usize>
-  L229 (crate) fn report(&self, index: usize, ok: bool)
-  L256 (crate) fn begin(self: &Arc<Self>, index: usize) -> ActiveRequest
-  L266 (crate) async fn acquire(self: &Arc<Self>, index: usize, wait: Duration) -> Option<ActiveRequest>
-  L298 (crate) fn admit_client(self: &Arc<Self>, client: IpAddr) -> Option<ClientShare>
-L333 (crate) struct ActiveRequest
-L349 (crate) struct ClientShare
-L371 struct BackendState
-L385 struct DomainUpstreams
-L428 struct UpstreamHealth((crate) Arc<Upstreams>)
-L436 impl UpstreamHealth
-  L438 fn snapshot(&self) -> Vec<DomainUpstreams>
-L450 (crate) type UpstreamSlot
-L454 (crate) struct Upstreams
-L459 impl Upstreams
-  L460 (crate) fn group(&self, domain: &str, config: &ProxyConfig) -> Result<Arc<Group>, ProxyError>
-  L477 (crate) fn check_health(&self, group: &Arc<Group>, pool: &UpstreamPool, host: &str, limits: &DomainLimits)
+  L231 (crate) fn report(&self, index: usize, ok: bool)
+  L258 (crate) fn begin(self: &Arc<Self>, index: usize) -> ActiveRequest
+  L268 (crate) async fn acquire(self: &Arc<Self>, index: usize, wait: Duration) -> Option<ActiveRequest>
+  L300 (crate) fn admit_client(self: &Arc<Self>, client: IpAddr) -> Option<ClientShare>
+L335 (crate) struct ActiveRequest
+L351 (crate) struct ClientShare
+L373 struct BackendState
+L387 struct DomainUpstreams
+L430 struct UpstreamHealth((crate) Arc<Upstreams>)
+L438 impl UpstreamHealth
+  L440 fn snapshot(&self) -> Vec<DomainUpstreams>
+L452 (crate) type UpstreamSlot
+L456 (crate) struct Upstreams
+L461 impl Upstreams
+  L462 (crate) fn group(&self, domain: &str, config: &ProxyConfig) -> Result<Arc<Group>, ProxyError>
+  L479 (crate) fn check_health(&self, group: &Arc<Group>, pool: &UpstreamPool, host: &str, limits: &DomainLimits)
 
 ### ditchddos-l7/src/proxy/websocket.rs
 L36 enum WsFrameViolation
@@ -2151,38 +2155,38 @@ L223 (crate) struct LimitedUni
 L228 impl quic::RecvStream for LimitedUni
 
 ### ditchddos-l7/src/server/handler.rs
-L40 enum BodyError
-L66 type ReqBody
-L67 type RespBody
-L70 fn empty_response_body() -> RespBody
-L102 (crate) fn guard_body<G: Send + Sync + Unpin + 'static>(body: RespBody, guard: G) -> RespBody
-L111 fn full_response_body(bytes: impl Into<Bytes>) -> RespBody
-L117 trait RequestHandler: Send + Sync + 'static
-  L118 fn handle<'a>(&'a self, req: Request<ReqBody>, ctx: RequestContext) -> Pin<Box<dyn Future<Output = Response<RespBody>> + Send + 'a>>
-  L125 fn refused_early(&self, _req: &Request<ReqBody>, _ctx: &RequestContext, _rule_id: &'static str, response: Response<RespBody>) -> Response<RespBody>
-L136 struct FnRequestHandler<F>
-L140 impl<F> FnRequestHandler<F>
-  L142 const fn new(func: F) -> Self
-L147 impl<F, Fut> RequestHandler for FnRequestHandler<F> where F: Fn(Request<ReqBody>, RequestContext) -> Fut + Send + Sync + 'static, Fut: Future<Output = Response<RespBody>> + Send + 'static,
-L162 struct DefaultL7Handler
-L175 impl DefaultL7Handler
-  L177 fn new() -> Self
-  L182 fn with_proxy(proxy: ReverseProxy) -> Self
-  L191 fn with_cache(cache: ResponseCache) -> Self
-  L199 fn with_proxy_and_cache(proxy: ReverseProxy, cache: ResponseCache) -> Self
-  L209 fn with_ip_sets(mut self, ip_sets: IpSetManager) -> Self
-  L216 fn with_waf(mut self, waf: WafEngine) -> Self
-  L222 fn with_error_pages(mut self, error_pages: ErrorPages) -> Self
-  L228 fn with_turnstile(mut self, turnstile: TurnstileClient) -> Self
-  L234 fn with_telemetry(mut self, telemetry: Telemetry) -> Self
-  L240 fn with_detector(mut self, detector: AttackDetector) -> Self
-  L246 const fn proxy(&self) -> &ReverseProxy
-  L251 const fn static_host(&self) -> &StaticFileServer
-  L256 const fn cache(&self) -> &ResponseCache
-L261 impl RequestHandler for DefaultL7Handler
-L574 (crate) async fn dispatch_request(req: Request<ReqBody>, connection: Arc<ConnectionMetadata>, shared: &crate::server::tcp::Listening) -> (Response<RespBody>, SendLimits)
-L895 (crate) fn alt_svc_value(quic_port: u16) -> HeaderValue
-L906 (crate) fn plain_status_response(status: StatusCode, message: &'static str) -> Response<RespBody>
+L36 enum BodyError
+L62 type ReqBody
+L63 type RespBody
+L66 fn empty_response_body() -> RespBody
+L98 (crate) fn guard_body<G: Send + Sync + Unpin + 'static>(body: RespBody, guard: G) -> RespBody
+L107 fn full_response_body(bytes: impl Into<Bytes>) -> RespBody
+L113 trait RequestHandler: Send + Sync + 'static
+  L114 fn handle<'a>(&'a self, req: Request<ReqBody>, ctx: RequestContext) -> Pin<Box<dyn Future<Output = Response<RespBody>> + Send + 'a>>
+  L121 fn refused_early(&self, _req: &Request<ReqBody>, _ctx: &RequestContext, _rule_id: &'static str, response: Response<RespBody>) -> Response<RespBody>
+L132 struct FnRequestHandler<F>
+L136 impl<F> FnRequestHandler<F>
+  L138 const fn new(func: F) -> Self
+L143 impl<F, Fut> RequestHandler for FnRequestHandler<F> where F: Fn(Request<ReqBody>, RequestContext) -> Fut + Send + Sync + 'static, Fut: Future<Output = Response<RespBody>> + Send + 'static,
+L158 struct DefaultL7Handler
+L171 impl DefaultL7Handler
+  L173 fn new() -> Self
+  L178 fn with_proxy(proxy: ReverseProxy) -> Self
+  L187 fn with_cache(cache: ResponseCache) -> Self
+  L195 fn with_proxy_and_cache(proxy: ReverseProxy, cache: ResponseCache) -> Self
+  L205 fn with_ip_sets(mut self, ip_sets: IpSetManager) -> Self
+  L212 fn with_waf(mut self, waf: WafEngine) -> Self
+  L218 fn with_error_pages(mut self, error_pages: ErrorPages) -> Self
+  L224 fn with_turnstile(mut self, turnstile: TurnstileClient) -> Self
+  L230 fn with_telemetry(mut self, telemetry: Telemetry) -> Self
+  L236 fn with_detector(mut self, detector: AttackDetector) -> Self
+  L242 const fn proxy(&self) -> &ReverseProxy
+  L247 const fn static_host(&self) -> &StaticFileServer
+  L252 const fn cache(&self) -> &ResponseCache
+L257 impl RequestHandler for DefaultL7Handler
+L570 (crate) async fn dispatch_request(req: Request<ReqBody>, connection: Arc<ConnectionMetadata>, shared: &crate::server::tcp::Listening) -> (Response<RespBody>, SendLimits)
+L904 (crate) fn alt_svc_value(quic_port: u16) -> HeaderValue
+L915 (crate) fn plain_status_response(status: StatusCode, message: &'static str) -> Response<RespBody>
 
 ### ditchddos-l7/src/server/limits.rs
 L25 (crate) struct Pressure

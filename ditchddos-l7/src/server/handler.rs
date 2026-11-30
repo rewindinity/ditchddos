@@ -6,9 +6,7 @@ use crate::ipset::IpSetManager;
 use crate::metrics::DomainMetrics;
 use crate::notify::{AttackDetector, Observation};
 use crate::optimization::{ResponseCache, execute_optimized_request};
-use crate::proxy::body_limit::{
-    CheckedContentLength, ContentLengthVerdict, inspect_content_length,
-};
+use crate::proxy::body_limit::{CheckedContentLength, inspect_content_length};
 use crate::proxy::{ReverseProxy, is_ws_upgrade_request, strip_host_port};
 use crate::server::connection::SendLimits;
 use crate::server::metadata::{ConnectionMetadata, RequestContext, TransportSecurity};
@@ -33,8 +31,6 @@ use thiserror::Error;
 const UPTIME_RULE_ID: &str = "uptime-monitor";
 const CHALLENGE_VERIFY_RULE_ID: &str = "challenge-verify";
 const PROTOCOL_POLICY_RULE_ID: &str = "protocol-policy";
-const BODY_LIMIT_RULE_ID: &str = "body-size-limit";
-const INVALID_LENGTH_RULE_ID: &str = "invalid-content-length";
 
 #[derive(Debug, Error)]
 pub enum BodyError {
@@ -633,37 +629,28 @@ async fn dispatch(
         let http3_enabled = domain_cfg.protocols.http3;
         let bare_rejections = matches!(domain_cfg.error_pages, ErrorPageConfig::EmptyBody);
 
-        let refusal = match inspect_content_length(
+        let checked = inspect_content_length(
             req.headers(),
             req.body(),
             domain_cfg.limits.max_request_body_size,
-        ) {
-            ContentLengthVerdict::Valid(len) => {
+        )
+        .length_or_refusal();
+        match checked {
+            Ok(len) => {
                 req.extensions_mut().insert(CheckedContentLength(len));
-                None
             }
-            ContentLengthVerdict::TooLarge { .. } => Some((
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "Payload Too Large\n",
-                BODY_LIMIT_RULE_ID,
-            )),
-            ContentLengthVerdict::Invalid => Some((
-                StatusCode::BAD_REQUEST,
-                "Invalid Content-Length header\n",
-                INVALID_LENGTH_RULE_ID,
-            )),
-        };
-        if let Some((status, message, rule_id)) = refusal {
-            let mut rejected = crate::proxy::early_rejection_response(
-                status,
-                message,
-                req.version(),
-                !req.body().is_end_stream(),
-            );
-            if http3_enabled {
-                attach_alt_svc_header(&mut rejected, alt_svc);
+            Err((status, message, rule_id)) => {
+                let mut rejected = crate::proxy::early_rejection_response(
+                    status,
+                    message,
+                    req.version(),
+                    !req.body().is_end_stream(),
+                );
+                if http3_enabled {
+                    attach_alt_svc_header(&mut rejected, alt_svc);
+                }
+                return handler.refused_early(&req, &ctx, rule_id, rejected);
             }
-            return handler.refused_early(&req, &ctx, rule_id, rejected);
         }
 
         if is_ws_upgrade_request(&req) {
@@ -716,6 +703,16 @@ fn backends(domain: &crate::config::DomainConfig) -> Vec<(String, u32, bool)> {
     }
 }
 
+fn same_backends(domain: &crate::config::DomainConfig, admitted: &[(String, u32, bool)]) -> bool {
+    let admitted = admitted
+        .iter()
+        .map(|(url, weight, backup)| (url.as_str(), *weight, *backup));
+    match &domain.mode {
+        DomainMode::Proxy(proxy) => proxy.members().eq(admitted),
+        DomainMode::Static { .. } => admitted.len() == 0,
+    }
+}
+
 impl DefaultL7Handler {
     /// A tunnel closes once its client is banned, its domain is gone, paused or has other
     /// backends, or Under Attack came on after it opened: the client then reconnects through the
@@ -731,18 +728,30 @@ impl DefaultL7Handler {
         let admitted = ctx
             .domain()
             .map(|domain| (backends(domain), domain.waf.active_under_attack.is_some()));
+        // The domain's verdict depends on the snapshot alone; held, its `Arc` cannot be reused.
+        let last = std::sync::Mutex::new(None::<(Arc<crate::config::DitchConfig>, bool)>);
         crate::proxy::websocket::TunnelCheck(Arc::new(move || {
             let Some((admitted_backends, admitted_under_attack)) = &admitted else {
                 return false;
             };
             let config = live.under_attack.derive(&live.engine.snapshot());
-            let Some(domain) = config.find_domain(&host) else {
-                return false;
+            let mut last = last
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let domain_allows = match &*last {
+                Some((seen, allows)) if Arc::ptr_eq(seen, &config) => *allows,
+                _ => {
+                    let allows = config.find_domain(&host).is_some_and(|domain| {
+                        !domain.waf.paused
+                            && same_backends(domain, admitted_backends)
+                            && (*admitted_under_attack || domain.waf.active_under_attack.is_none())
+                    });
+                    *last = Some((Arc::clone(&config), allows));
+                    allows
+                }
             };
-            !domain.waf.paused
-                && backends(domain) == *admitted_backends
-                && (*admitted_under_attack || domain.waf.active_under_attack.is_none())
-                && waf.ban_at_l7(&client, &config).is_none()
+            drop(last);
+            domain_allows && waf.ban_at_l7(&client, &config).is_none()
         }))
     }
 }
@@ -924,6 +933,7 @@ mod tests {
         ChallengeConfig, CorsConfig, DomainConfig, DomainLimits, DomainMode, DomainWafConfig,
         HeadersConfig, OptimizationConfig, TlsCertConfig, UptimeMonitorConfig,
     };
+    use crate::proxy::body_limit::{BODY_LIMIT_RULE_ID, INVALID_LENGTH_RULE_ID};
     use crate::server::forwarded::ClientResolver;
     use tempfile::TempDir;
 
@@ -1119,6 +1129,103 @@ mod tests {
         let (resp, _) = send("h3.example.com", "4", b"data").await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(handler.0.lock().expect("lock").len(), 4);
+    }
+
+    struct SwitchedBan(std::sync::atomic::AtomicBool);
+
+    impl crate::waf::BanLookup for SwitchedBan {
+        fn live_ban(&self, _ip: std::net::IpAddr) -> Option<crate::waf::BanPreset> {
+            self.0
+                .load(std::sync::atomic::Ordering::SeqCst)
+                .then_some(crate::waf::BanPreset::RateLimit)
+        }
+
+        fn enforced_at_l3(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn an_open_tunnel_closes_on_a_ban_a_pause_new_backends_or_under_attack() {
+        use crate::under_attack::{Scope, Switch, UnderAttack};
+        use std::sync::atomic::Ordering;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let engine = ConfigEngine::load_or_init_local(tmp.path().join("config.json")).expect("cfg");
+        let mut cfg = (**engine.load()).clone();
+        cfg.domains.push(DomainConfig {
+            domain: "ws.example.com".to_string(),
+            mode: DomainMode::proxy("http://127.0.0.1:9000".to_string()),
+            protocols: ProtocolConfig::default(),
+            tls: TlsCertConfig::default(),
+            limits: DomainLimits::default(),
+            optimization: OptimizationConfig::default(),
+            uptime_monitor: UptimeMonitorConfig::default(),
+            waf: DomainWafConfig::default(),
+            error_pages: ErrorPageConfig::default(),
+            challenge: ChallengeConfig::default(),
+            cors: CorsConfig::default(),
+            headers: HeadersConfig::default(),
+        });
+        engine.save_local(cfg.clone()).expect("save");
+        let banned = Arc::new(SwitchedBan(std::sync::atomic::AtomicBool::new(false)));
+        let handler =
+            DefaultL7Handler::new().with_waf(WafEngine::new().with_ban_lookup(banned.clone()));
+        let under_attack = UnderAttack::in_memory();
+        let conn = Arc::new(ConnectionMetadata::plaintext(
+            "198.51.100.10:54321".parse().expect("addr"),
+            "0.0.0.0:80".parse().expect("addr"),
+        ));
+        let ctx = RequestContext::new(conn, engine.snapshot(), "ws.example.com".into(), Some(0));
+        let check = handler.tunnel_check(
+            LiveConfig {
+                engine: engine.clone(),
+                under_attack: under_attack.clone(),
+            },
+            &ctx,
+        );
+        let allowed = || (check.0)();
+        let save = |change: &dyn Fn(&mut DomainConfig)| {
+            let mut next = cfg.clone();
+            change(&mut next.domains[0]);
+            engine.save_local(next).expect("save");
+        };
+
+        assert!(allowed() && allowed());
+        banned.0.store(true, Ordering::SeqCst);
+        assert!(
+            !allowed(),
+            "a ban closes the tunnel without a config change"
+        );
+        banned.0.store(false, Ordering::SeqCst);
+        assert!(allowed());
+
+        save(&|domain| domain.waf.paused = true);
+        assert!(!allowed());
+        save(&|_| {});
+        assert!(allowed());
+
+        save(&|domain| domain.mode = DomainMode::proxy("http://127.0.0.1:9001".to_string()));
+        assert!(!allowed());
+        save(&|_| {});
+        assert!(allowed());
+
+        let now = crate::challenge::unix_now();
+        under_attack
+            .set_manual(Scope::Local, "ws.example.com", Switch::On, None, None, now)
+            .expect("on");
+        under_attack.refresh(&engine.snapshot(), now);
+        assert!(!allowed());
+        under_attack
+            .set_manual(Scope::Local, "ws.example.com", Switch::Off, None, None, now)
+            .expect("off");
+        under_attack.refresh(&engine.snapshot(), now);
+        assert!(allowed());
+
+        engine
+            .save_local(crate::config::DitchConfig::default())
+            .expect("save");
+        assert!(!allowed(), "the domain is gone");
     }
 
     #[test]
