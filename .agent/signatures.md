@@ -2431,13 +2431,13 @@ L5 fn detect_mime_str(path: &Path) -> &'static str
 L59 fn detect_mime_type(path: &Path) -> HeaderValue
 
 ### ditchddos-l7/src/static_host/mod.rs
-L37 enum StaticHostError
-L58 struct SanitizedPath
-L65 fn sanitize_static_path(raw_path: &str) -> Result<SanitizedPath, StaticHostError>
-L139 struct StaticFileServer
-L141 impl StaticFileServer
-  L143 const fn new() -> Self
-  L147 async fn serve(&self, req: &Request<ReqBody>, domain_cfg: &DomainConfig, root_dir: &Path, client: std::net::IpAddr) -> Response<RespBody>
+L38 enum StaticHostError
+L59 struct SanitizedPath
+L66 fn sanitize_static_path(raw_path: &str) -> Result<SanitizedPath, StaticHostError>
+L145 struct StaticFileServer
+L147 impl StaticFileServer
+  L149 const fn new() -> Self
+  L153 async fn serve(&self, req: &Request<ReqBody>, domain_cfg: &DomainConfig, root_dir: &Path, client: std::net::IpAddr) -> Response<RespBody>
 
 ### ditchddos-l7/src/striped.rs
 L27 (crate) struct Striped<const N: usize>

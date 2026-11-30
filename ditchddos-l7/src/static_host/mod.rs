@@ -13,15 +13,16 @@ use http::header::{
 use http::{Method, Request, Response, StatusCode};
 use http_body::{Body, Frame, SizeHint};
 use http_body_util::BodyExt;
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::future::Future;
 use std::io::{self, Read};
 use std::os::unix::fs::FileExt;
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::task::{Context, Poll};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::task::JoinHandle;
 
@@ -103,7 +104,10 @@ pub fn sanitize_static_path(raw_path: &str) -> Result<SanitizedPath, StaticHostE
     })
 }
 
-fn percent_decode_utf8(raw: &str) -> Result<String, StaticHostError> {
+fn percent_decode_utf8(raw: &str) -> Result<std::borrow::Cow<'_, str>, StaticHostError> {
+    if !raw.contains('%') {
+        return Ok(std::borrow::Cow::Borrowed(raw));
+    }
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut idx = 0;
@@ -123,7 +127,9 @@ fn percent_decode_utf8(raw: &str) -> Result<String, StaticHostError> {
         }
     }
 
-    String::from_utf8(out).map_err(|_| StaticHostError::MalformedPath)
+    String::from_utf8(out)
+        .map(std::borrow::Cow::Owned)
+        .map_err(|_| StaticHostError::MalformedPath)
 }
 
 const fn decode_hex(byte: u8) -> Option<u8> {
@@ -226,8 +232,10 @@ impl StaticFileServer {
             && opt.cache_ttl_secs > 0
             && let Some(file_name) = meta.name.to_str()
             && path_matches_extensions(file_name, &opt.cached_extensions)
-            && let Ok(cc) =
-                HeaderValue::from_str(&format!("public, max-age={}", opt.cache_ttl_secs))
+            && let Ok(cc) = HeaderValue::from_maybe_shared(Bytes::from(format!(
+                "public, max-age={}",
+                opt.cache_ttl_secs
+            )))
         {
             headers.insert(CACHE_CONTROL, cc);
         }
@@ -236,8 +244,8 @@ impl StaticFileServer {
             *resp.status_mut() = StatusCode::NOT_MODIFIED;
             return resp;
         }
-        headers.insert(CONTENT_TYPE, detect_mime_type(Path::new(&meta.name)));
-        headers.insert(CONTENT_LENGTH, HeaderValue::from(meta.len));
+        headers.insert(CONTENT_TYPE, meta.content_type.clone());
+        headers.insert(CONTENT_LENGTH, meta.content_length.clone());
         resp
     }
 }
@@ -275,6 +283,8 @@ struct FileMeta {
     len: u64,
     etag: Option<HeaderValue>,
     last_modified: Option<HeaderValue>,
+    content_type: HeaderValue,
+    content_length: HeaderValue,
 }
 
 struct Found {
@@ -324,6 +334,8 @@ fn lookup(root: &Path, sanitized: &SanitizedPath) -> Result<Found, StaticHostErr
 
     Ok(Found {
         meta: Arc::new(FileMeta {
+            content_type: detect_mime_type(Path::new(&name)),
+            content_length: HeaderValue::from(len),
             name,
             len,
             etag,
@@ -454,33 +466,17 @@ fn open_beneath(root: &Path, sanitized: &SanitizedPath) -> Result<Option<Opened>
 /// behind a swapped symlink follows the swap.
 #[cfg(target_os = "linux")]
 fn root_descriptor(root: &Path) -> io::Result<Arc<std::fs::File>> {
-    use std::collections::HashMap;
     use std::os::unix::fs::OpenOptionsExt;
-    use std::sync::Mutex;
-    use std::time::Instant;
 
-    type Roots = Mutex<HashMap<PathBuf, (Arc<std::fs::File>, Instant)>>;
-    static ROOTS: OnceLock<Roots> = OnceLock::new();
-    let roots = ROOTS.get_or_init(Roots::default);
-    if let Some((fd, opened)) = roots
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(root)
-        && opened.elapsed() < RECHECK_EVERY
-    {
-        return Ok(Arc::clone(fd));
-    }
-    let fd = Arc::new(
-        std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
-            .open(root)?,
-    );
-    roots
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(root.to_path_buf(), (Arc::clone(&fd), Instant::now()));
-    Ok(fd)
+    static ROOTS: RootCache<std::fs::File> = RootCache::new();
+    ROOTS.get_or_load(root, || {
+        Ok(Arc::new(
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
+                .open(root)?,
+        ))
+    })
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -562,34 +558,50 @@ fn open_without_links(
 
 /// Resolved once per [`RECHECK_EVERY`], so that a root behind a swapped symlink follows the swap.
 fn canonical_root(root: &Path) -> Result<Arc<Path>, StaticHostError> {
-    use std::collections::HashMap;
-    use std::sync::Mutex;
-    use std::time::Instant;
+    static ROOTS: RootCache<Path> = RootCache::new();
+    ROOTS.get_or_load(root, || {
+        let canonical = std::fs::canonicalize(root).map_err(map_io_error)?;
+        if !std::fs::metadata(&canonical)
+            .map_err(map_io_error)?
+            .is_dir()
+        {
+            return Err(StaticHostError::NotFound);
+        }
+        Ok(canonical.into())
+    })
+}
 
-    type Roots = Mutex<HashMap<PathBuf, (Arc<Path>, Instant)>>;
-    static ROOTS: OnceLock<Roots> = OnceLock::new();
-    let roots = ROOTS.get_or_init(Roots::default);
-    if let Some((canonical, resolved)) = roots
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(root)
-        && resolved.elapsed() < RECHECK_EVERY
-    {
-        return Ok(Arc::clone(canonical));
+/// One value per document root, loaded again after [`RECHECK_EVERY`].
+struct RootCache<T: ?Sized>(OnceLock<RwLock<Roots<T>>>);
+
+type Roots<T> = HashMap<PathBuf, (Arc<T>, Instant)>;
+
+impl<T: ?Sized> RootCache<T> {
+    const fn new() -> Self {
+        Self(OnceLock::new())
     }
-    let canonical = std::fs::canonicalize(root).map_err(map_io_error)?;
-    if !std::fs::metadata(&canonical)
-        .map_err(map_io_error)?
-        .is_dir()
-    {
-        return Err(StaticHostError::NotFound);
+
+    fn get_or_load<E>(
+        &self,
+        root: &Path,
+        load: impl FnOnce() -> Result<Arc<T>, E>,
+    ) -> Result<Arc<T>, E> {
+        let roots = self.0.get_or_init(RwLock::default);
+        if let Some((value, loaded)) = roots
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(root)
+            && loaded.elapsed() < RECHECK_EVERY
+        {
+            return Ok(Arc::clone(value));
+        }
+        let value = load()?;
+        roots
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(root.to_path_buf(), (Arc::clone(&value), Instant::now()));
+        Ok(value)
     }
-    let canonical: Arc<Path> = canonical.into();
-    roots
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(root.to_path_buf(), (Arc::clone(&canonical), Instant::now()));
-    Ok(canonical)
 }
 
 fn map_io_error(err: io::Error) -> StaticHostError {
@@ -824,6 +836,105 @@ mod tests {
             !not_modified(&changed, &[(IF_NONE_MATCH, etag)]),
             "a new size is a new validator"
         );
+    }
+
+    #[tokio::test]
+    async fn served_files_carry_the_same_headers_from_disk_and_from_ram() {
+        use crate::config::{DomainMode, OptimizationConfig};
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("site.css"), b"body{}").expect("write");
+        std::fs::write(dir.path().join("logo.svg"), b"<svg/>").expect("write");
+        let domain = DomainConfig {
+            domain: "static.example".to_string(),
+            mode: DomainMode::Static {
+                root_dir: dir.path().to_path_buf(),
+            },
+            protocols: Default::default(),
+            tls: Default::default(),
+            limits: Default::default(),
+            optimization: OptimizationConfig {
+                cache_enabled: true,
+                cache_ttl_secs: 600,
+                cached_extensions: vec!["css".to_string()],
+                ..OptimizationConfig::default()
+            },
+            uptime_monitor: Default::default(),
+            waf: Default::default(),
+            error_pages: Default::default(),
+            challenge: Default::default(),
+            cors: Default::default(),
+            headers: Default::default(),
+        };
+        let client: std::net::IpAddr = "198.51.100.7".parse().expect("ip");
+        let serve = |method: Method, path: &str, condition: Option<(http::HeaderName, String)>| {
+            let mut req = Request::builder().method(method).uri(path);
+            if let Some((name, value)) = condition {
+                req = req.header(name, value);
+            }
+            let req = req
+                .body(crate::server::handler::empty_response_body())
+                .expect("request");
+            let domain = &domain;
+            let root = dir.path().to_path_buf();
+            async move {
+                let resp = StaticFileServer::new()
+                    .serve(&req, domain, &root, client)
+                    .await;
+                let (parts, body) = resp.into_parts();
+                let body = body.collect().await.expect("body").to_bytes();
+                (parts.status, parts.headers, body)
+            }
+        };
+
+        let (status, first, body) = serve(Method::GET, "/site.css", None).await;
+        assert_eq!((status, &body[..]), (StatusCode::OK, &b"body{}"[..]));
+        let etag = first[ETAG].to_str().expect("etag").to_owned();
+        let names: Vec<_> = first.keys().map(http::HeaderName::as_str).collect();
+        assert_eq!(
+            names,
+            [
+                "etag",
+                "last-modified",
+                "cache-control",
+                "content-type",
+                "content-length"
+            ]
+        );
+        assert_eq!(first[CACHE_CONTROL], "public, max-age=600");
+        assert_eq!(first[CONTENT_TYPE], "text/css; charset=utf-8");
+        assert_eq!(first[CONTENT_LENGTH], "6");
+
+        let (status, again, body) = serve(Method::GET, "/site.css", None).await;
+        assert_eq!(
+            (status, &body[..], &again),
+            (StatusCode::OK, &b"body{}"[..], &first)
+        );
+
+        let (status, head, body) = serve(Method::HEAD, "/site.css", None).await;
+        assert_eq!(
+            (status, body.is_empty(), &head),
+            (StatusCode::OK, true, &first)
+        );
+
+        let (status, cached, body) = serve(
+            Method::GET,
+            "/site.css",
+            Some((http::header::IF_NONE_MATCH, etag)),
+        )
+        .await;
+        assert_eq!((status, body.is_empty()), (StatusCode::NOT_MODIFIED, true));
+        let names: Vec<_> = cached.keys().map(http::HeaderName::as_str).collect();
+        assert_eq!(names, ["etag", "last-modified", "cache-control"]);
+
+        let (status, svg, _) = serve(Method::GET, "/logo.svg", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(svg.get(CACHE_CONTROL).is_none());
+        assert_eq!(svg[CONTENT_TYPE], "image/svg+xml");
+
+        for _ in 0..2 {
+            let (status, _, _) = serve(Method::GET, "/missing.css", None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+        }
     }
 
     #[test]
