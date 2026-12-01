@@ -1,4 +1,4 @@
-use super::cors::{CorsPolicy, CorsRequest};
+use super::cors::{ACCESS_CONTROL_REQUEST_PRIVATE_NETWORK, CorsPolicy, CorsRequest};
 use super::{DomainEdge, ensure_vary_origin};
 use crate::config::{CorsMode, DomainConfig, normalize_domain};
 use http::header::{
@@ -7,8 +7,6 @@ use http::header::{
 };
 use http::{Method, Request, StatusCode};
 use serde::Serialize;
-
-const ACCESS_CONTROL_REQUEST_PRIVATE_NETWORK: &str = "access-control-request-private-network";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -72,7 +70,7 @@ pub fn preview_preflight(
             request_headers.trim(),
         ),
         (
-            ACCESS_CONTROL_REQUEST_PRIVATE_NETWORK,
+            ACCESS_CONTROL_REQUEST_PRIVATE_NETWORK.as_str(),
             if private_network { "true" } else { "" },
         ),
     ] {
@@ -93,7 +91,6 @@ pub fn preview_preflight(
             preflight: Some(private_network),
         } => {
             policy.write_preflight(set, &allow_origin, private_network, &mut headers);
-            ensure_vary_origin(&mut headers);
             (PreflightOutcome::Allowed, Some(StatusCode::NO_CONTENT))
         }
         CorsRequest::Allowed { .. } => (PreflightOutcome::Allowed, None),

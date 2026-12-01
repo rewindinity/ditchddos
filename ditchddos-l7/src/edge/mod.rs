@@ -343,7 +343,6 @@ impl EdgeRequest {
             } => {
                 let mut resp = no_content();
                 cors.write_preflight(*set, allow_origin, *private_network, resp.headers_mut());
-                ensure_vary_origin(resp.headers_mut());
                 Some(Answer::Preflight(resp))
             }
             CorsRequest::Refused { forbid: true, .. } => Some(refused()),

@@ -8,7 +8,7 @@ use http::header::{
 use http::{Method, Request};
 use std::borrow::Cow;
 
-const ACCESS_CONTROL_REQUEST_PRIVATE_NETWORK: HeaderName =
+pub(super) const ACCESS_CONTROL_REQUEST_PRIVATE_NETWORK: HeaderName =
     HeaderName::from_static("access-control-request-private-network");
 const ACCESS_CONTROL_ALLOW_PRIVATE_NETWORK: HeaderName =
     HeaderName::from_static("access-control-allow-private-network");
@@ -347,6 +347,7 @@ impl CorsPolicy {
         }
     }
 
+    /// The whole answer, `Vary: Origin` included, for the edge and the panel's preview alike.
     pub(super) fn write_preflight(
         &self,
         set: usize,
@@ -369,6 +370,7 @@ impl CorsPolicy {
         if compiled.private_network && private_network.0 {
             out.insert(ACCESS_CONTROL_ALLOW_PRIVATE_NETWORK, TRUE);
         }
+        super::ensure_vary_origin(out);
     }
 }
 
@@ -547,6 +549,7 @@ mod tests {
         assert_eq!(out[ACCESS_CONTROL_ALLOW_METHODS], "GET, HEAD, POST");
         assert_eq!(out[ACCESS_CONTROL_MAX_AGE], "600");
         assert_eq!(out[ACCESS_CONTROL_ALLOW_PRIVATE_NETWORK], "true");
+        assert_eq!(out[http::header::VARY], "Origin");
         assert!(!out.contains_key(ACCESS_CONTROL_ALLOW_HEADERS));
 
         let options = request(Method::OPTIONS, Some("https://elsewhere.test"), &[]);
