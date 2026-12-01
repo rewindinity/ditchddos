@@ -38,7 +38,7 @@ pub(super) struct LoadedSet {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
-struct Membership {
+struct Chain {
     country: Option<usize>,
     malicious: bool,
     uptime_monitor: bool,
@@ -48,9 +48,11 @@ struct Membership {
     /// The ASN sets holding the most specific ASN prefix of the chain, which decide when a
     /// more-specific announcement of one AS sits inside another's.
     asn_sets: Vec<usize>,
+    /// The first of `asn_sets` named for an AS rather than a group.
+    asn: Option<usize>,
 }
 
-impl Membership {
+impl Chain {
     fn add(&mut self, set: usize, category: IpSetCategory) {
         if let Err(position) = self.sets.binary_search(&set) {
             self.sets.insert(position, set);
@@ -65,6 +67,33 @@ impl Membership {
     }
 }
 
+/// [`Chain`] as stored: `u32` indices and exact-size slices keep the lookup's working set small.
+#[derive(Debug)]
+struct Membership {
+    country: Option<u32>,
+    malicious: bool,
+    uptime_monitor: bool,
+    verified_bot: bool,
+    sets: Box<[u32]>,
+    asn_sets: Box<[u32]>,
+    asn: Option<u32>,
+}
+
+impl From<&Chain> for Membership {
+    fn from(chain: &Chain) -> Self {
+        let narrow = |index: usize| index as u32;
+        Self {
+            country: chain.country.map(narrow),
+            malicious: chain.malicious,
+            uptime_monitor: chain.uptime_monitor,
+            verified_bot: chain.verified_bot,
+            sets: chain.sets.iter().copied().map(narrow).collect(),
+            asn_sets: chain.asn_sets.iter().copied().map(narrow).collect(),
+            asn: chain.asn.map(narrow),
+        }
+    }
+}
+
 /// A plain longest-prefix match only names the single most specific prefix, which would hide every
 /// other set the address belongs to: with `10.0.0.0/8` in `spamhaus` and `10.1.0.0/16` in `tor_exit`,
 /// `10.1.2.3` would appear to be outside `spamhaus`. All prefixes containing an address form a chain
@@ -72,7 +101,7 @@ impl Membership {
 /// the one longest match then answers every question at once.
 pub struct IpSetSnapshot {
     generation: u64,
-    table: IpNetworkTable<usize>,
+    table: IpNetworkTable<u32>,
     /// Interned: nearly all entries of a GeoIP list share one membership.
     memberships: Vec<Membership>,
     sets: Vec<IpSetInfo>,
@@ -126,9 +155,14 @@ impl IpSetSnapshot {
     }
 
     fn insert_sorted_entries(&mut self, entries: &[(IpNetwork, usize)]) {
-        let mut interned: HashMap<Membership, usize> = HashMap::new();
+        let names_as: Vec<bool> = self
+            .sets
+            .iter()
+            .map(|set| super::asn_number(&set.name).is_some())
+            .collect();
+        let mut interned: HashMap<Chain, u32> = HashMap::new();
         // At most one open prefix per length: 33 for IPv4 and 129 for IPv6.
-        let mut ancestors: Vec<(IpNetwork, Membership)> = Vec::with_capacity(129);
+        let mut ancestors: Vec<(IpNetwork, Chain)> = Vec::with_capacity(129);
 
         for group in entries.chunk_by(|a, b| a.0 == b.0) {
             let network = group[0].0;
@@ -168,15 +202,17 @@ impl IpSetSnapshot {
             if !own_asn.is_empty() {
                 own_asn.sort_unstable();
                 own_asn.dedup();
+                membership.asn = own_asn.iter().copied().find(|&set| names_as[set]);
                 membership.asn_sets = own_asn;
             }
 
             let index = if let Some(&index) = interned.get(&membership) {
                 index
             } else {
-                let index = self.memberships.len();
+                // Bounded by the number of prefixes, far below `u32::MAX`.
+                let index = self.memberships.len() as u32;
                 interned.insert(membership.clone(), index);
-                self.memberships.push(membership.clone());
+                self.memberships.push(Membership::from(&membership));
                 index
             };
 
@@ -196,7 +232,7 @@ impl IpSetSnapshot {
 
         IpSetLookup {
             snapshot: self,
-            membership: index.map(|index| &self.memberships[index]),
+            membership: index.map(|index| &self.memberships[index as usize]),
         }
     }
 
@@ -240,7 +276,7 @@ impl<'a> IpSetLookup<'a> {
     #[must_use]
     pub fn country(&self) -> Option<&'a str> {
         let country = self.membership?.country?;
-        Some(&self.snapshot.sets[country].name)
+        Some(&self.snapshot.sets[country as usize].name)
     }
 
     /// The AS whose prefix is the most specific one holding the address; equal prefixes go to the
@@ -248,9 +284,8 @@ impl<'a> IpSetLookup<'a> {
     #[inline]
     #[must_use]
     pub fn asn(&self) -> Option<&'a str> {
-        self.asn_sets()
-            .map(|set| set.name.as_str())
-            .find(|name| super::asn_number(name).is_some())
+        let asn = self.membership?.asn?;
+        Some(&self.snapshot.sets[asn as usize].name)
     }
 
     /// The ASN sets, groups included, that hold the most specific ASN prefix for the address.
@@ -259,7 +294,7 @@ impl<'a> IpSetLookup<'a> {
         self.membership
             .into_iter()
             .flat_map(|m| m.asn_sets.iter())
-            .map(move |&set| &snapshot.sets[set])
+            .map(move |&set| &snapshot.sets[set as usize])
     }
 
     #[inline]
@@ -297,7 +332,7 @@ impl<'a> IpSetLookup<'a> {
         self.membership
             .into_iter()
             .flat_map(|m| m.sets.iter())
-            .map(move |&set| &snapshot.sets[set])
+            .map(move |&set| &snapshot.sets[set as usize])
     }
 
     /// Ignores case and an optional `.cidr` suffix. A name used in several categories matches any.
@@ -426,6 +461,23 @@ mod tests {
         );
         assert_eq!(snapshot.lookup(ip("2001:db8::1")).asn(), Some("AS100"));
         assert_eq!(snapshot.lookup(ip("192.0.2.1")).asn(), None);
+    }
+
+    #[test]
+    fn a_name_that_is_no_as_number_is_passed_over_for_the_next_one() {
+        let snapshot = IpSetSnapshot::build(
+            1,
+            vec![
+                asn("AS0", &["198.18.0.0/16"]),
+                asn("AS7", &["198.18.0.0/16"]),
+                asn("as5.cidr", &["198.18.1.0/24"]),
+                asn("AS0", &["198.18.2.0/24"]),
+            ],
+        );
+
+        assert_eq!(snapshot.lookup(ip("198.18.9.9")).asn(), Some("AS7"));
+        assert_eq!(snapshot.lookup(ip("198.18.1.1")).asn(), Some("as5.cidr"));
+        assert_eq!(snapshot.lookup(ip("198.18.2.2")).asn(), None);
     }
 
     fn ip(raw: &str) -> IpAddr {

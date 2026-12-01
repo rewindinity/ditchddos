@@ -1470,9 +1470,7 @@ impl XdpMaps {
     }
 
     fn read_limit_bytes(&self) -> Result<[u8; XDP_LIMITS_SIZE], XdpError> {
-        let mut bytes = [0; XDP_LIMITS_SIZE];
-        self.limits.lookup(&0u32.to_ne_bytes(), &mut bytes)?;
-        Ok(bytes)
+        Ok(self.limits.read_slot()?)
     }
 
     pub fn limits(&self) -> Result<XdpLimitValues, XdpError> {
@@ -1489,7 +1487,7 @@ impl XdpMaps {
         }
         // A new ban prefix changes which keys are single addresses, so the next vouch decides.
         wanted[PREFIX_BANS_ONLY_OFFSET..PREFIX_BANS_ONLY_OFFSET + 8].fill(0);
-        self.limits.update(&0u32.to_ne_bytes(), &wanted)?;
+        self.limits.write_slot(&wanted)?;
         Ok(true)
     }
 
@@ -1498,9 +1496,7 @@ impl XdpMaps {
         let Some(map) = &self.guard else {
             return Ok(None);
         };
-        let mut bytes = [0; GUARD_SIZE];
-        map.lookup(&0u32.to_ne_bytes(), &mut bytes)?;
-        Ok(Some(XdpGuardValues::from_bytes(&bytes)))
+        Ok(Some(XdpGuardValues::from_bytes(&map.read_slot()?)))
     }
 
     /// Returns `false` when the map already held these values or does not exist.
@@ -1508,15 +1504,7 @@ impl XdpMaps {
         let Some(map) = &self.guard else {
             return Ok(false);
         };
-        let mut current = [0; GUARD_SIZE];
-        map.lookup(&0u32.to_ne_bytes(), &mut current)?;
-        let mut wanted = current;
-        values.write_into(&mut wanted);
-        if wanted == current {
-            return Ok(false);
-        }
-        map.update(&0u32.to_ne_bytes(), &wanted)?;
-        Ok(true)
+        Ok(map.edit_slot(|bytes| values.write_into(bytes))?)
     }
 
     pub fn amp_ports(&self) -> Result<Vec<u16>, XdpError> {
@@ -1586,37 +1574,24 @@ impl XdpMaps {
         })
     }
 
-    fn read_synproxy_bytes(&self) -> Result<[u8; SYNPROXY_CONFIG_SIZE], XdpError> {
-        let mut bytes = [0; SYNPROXY_CONFIG_SIZE];
-        self.proxy_maps()?
-            .synproxy_config
-            .lookup(&0u32.to_ne_bytes(), &mut bytes)?;
-        Ok(bytes)
-    }
-
     pub fn synproxy(&self) -> Result<SynProxyCell, XdpError> {
-        Ok(SynProxyCell::from_bytes(&self.read_synproxy_bytes()?))
+        Ok(SynProxyCell::from_bytes(
+            &self.proxy_maps()?.synproxy_config.read_slot()?,
+        ))
     }
 
     /// Changes the fields `edit` touches and returns `false` when nothing changed. Switching the
     /// proxy off keeps TC completing the handshakes it already answered.
     pub fn update_synproxy(&self, edit: impl FnOnce(&mut SynProxyCell)) -> Result<bool, XdpError> {
-        let current = self.read_synproxy_bytes()?;
-        let before = SynProxyCell::from_bytes(&current);
-        let mut cell = before;
-        edit(&mut cell);
-        if before.active && !cell.active {
-            cell.ack_until_ns = sys::monotonic_ns().saturating_add(SYNPROXY_ACK_GRACE_NS);
-        }
-        let mut wanted = current;
-        cell.write_into(&mut wanted);
-        if wanted == current {
-            return Ok(false);
-        }
-        self.proxy_maps()?
-            .synproxy_config
-            .update(&0u32.to_ne_bytes(), &wanted)?;
-        Ok(true)
+        Ok(self.proxy_maps()?.synproxy_config.edit_slot(|bytes| {
+            let before = SynProxyCell::from_bytes(bytes);
+            let mut cell = before;
+            edit(&mut cell);
+            if before.active && !cell.active {
+                cell.ack_until_ns = sys::monotonic_ns().saturating_add(SYNPROXY_ACK_GRACE_NS);
+            }
+            cell.write_into(bytes);
+        })?)
     }
 
     pub fn synproxy_key(&self, slot: u32) -> Result<SipKey, XdpError> {
@@ -1704,30 +1679,18 @@ impl XdpMaps {
         Ok(changed)
     }
 
-    fn read_quic_bytes(&self) -> Result<[u8; QUIC_CONFIG_SIZE], XdpError> {
-        let mut bytes = [0; QUIC_CONFIG_SIZE];
-        self.proxy_maps()?
-            .quic_config
-            .lookup(&0u32.to_ne_bytes(), &mut bytes)?;
-        Ok(bytes)
-    }
-
     pub fn quic(&self) -> Result<QuicCell, XdpError> {
-        Ok(QuicCell::from_bytes(&self.read_quic_bytes()?))
+        Ok(QuicCell::from_bytes(
+            &self.proxy_maps()?.quic_config.read_slot()?,
+        ))
     }
 
     /// Returns `false` when the map already held these values.
     pub fn write_quic(&self, cell: &QuicCell) -> Result<bool, XdpError> {
-        let current = self.read_quic_bytes()?;
-        let mut wanted = current;
-        cell.write_into(&mut wanted);
-        if wanted == current {
-            return Ok(false);
-        }
-        self.proxy_maps()?
+        Ok(self
+            .proxy_maps()?
             .quic_config
-            .update(&0u32.to_ne_bytes(), &wanted)?;
-        Ok(true)
+            .edit_slot(|bytes| cell.write_into(bytes))?)
     }
 
     pub fn quic_keys(&self) -> Result<[SipKey; 2], XdpError> {
@@ -2023,15 +1986,12 @@ impl XdpMaps {
     }
 
     fn set_prefix_bans_only(&self, on: bool) -> io::Result<()> {
-        let mut bytes = [0; XDP_LIMITS_SIZE];
-        self.limits.lookup(&0u32.to_ne_bytes(), &mut bytes)?;
-        let cell = &mut bytes[PREFIX_BANS_ONLY_OFFSET..PREFIX_BANS_ONLY_OFFSET + 8];
-        let wanted = u64::from(on).to_ne_bytes();
-        if *cell == wanted {
-            return Ok(());
-        }
-        cell.copy_from_slice(&wanted);
-        self.limits.update(&0u32.to_ne_bytes(), &bytes)
+        self.limits
+            .edit_slot(|bytes: &mut [u8; XDP_LIMITS_SIZE]| {
+                bytes[PREFIX_BANS_ONLY_OFFSET..PREFIX_BANS_ONLY_OFFSET + 8]
+                    .copy_from_slice(&u64::from(on).to_ne_bytes());
+            })
+            .map(drop)
     }
 
     fn live_single_v6_ban(&self) -> io::Result<bool> {
