@@ -16,7 +16,7 @@ use cache::{
     extract_and_strip_cache_tags, match_cache_rule, parse_byte_range, should_bypass_on_cookies,
     strip_unkeyed_poison_headers,
 };
-use disk::DiskProbe;
+use disk::LazyProbe;
 use gzip::{
     AcceptedEncodings, ReplayResponseBody, apply_encoded_response_headers, compress_bytes,
     ensure_vary_accept_encoding, has_no_transform_directive, has_non_identity_encoding,
@@ -145,7 +145,7 @@ pub(crate) async fn execute_optimized_request(
             is_range,
             opt.gzip_min_bytes,
             global_max_bytes,
-            cache.disk_probe(&method, req.headers()).as_ref(),
+            &LazyProbe::new(&method, req.headers()),
             now,
         )
         .await
@@ -574,7 +574,7 @@ async fn lookup_cached_entry(
     is_range: bool,
     gzip_min_bytes: usize,
     global_max_bytes: u64,
-    probe: Option<&DiskProbe>,
+    probe: &LazyProbe<'_>,
     now: Instant,
 ) -> LookupOutcome {
     let mut expired_candidate: Option<Arc<CachedResponse>> = None;

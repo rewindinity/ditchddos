@@ -22,7 +22,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock, Weak};
+use std::sync::{Arc, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Semaphore;
 use tracing::{info, warn};
@@ -226,6 +226,29 @@ impl DiskProbe {
             }
         }
         (head || !headers.is_empty()).then_some(Self { head, headers })
+    }
+}
+
+/// Builds the `DiskProbe` only when a lookup reaches the disk, at most once per request.
+pub(crate) struct LazyProbe<'a> {
+    method: &'a Method,
+    req_headers: &'a HeaderMap,
+    built: OnceLock<Option<DiskProbe>>,
+}
+
+impl<'a> LazyProbe<'a> {
+    pub(crate) fn new(method: &'a Method, req_headers: &'a HeaderMap) -> Self {
+        Self {
+            method,
+            req_headers,
+            built: OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn get(&self) -> Option<&DiskProbe> {
+        self.built
+            .get_or_init(|| DiskProbe::of(self.method, self.req_headers))
+            .as_ref()
     }
 }
 

@@ -624,27 +624,17 @@ impl ResponseCache {
         }
     }
 
-    pub(crate) fn disk_probe(
-        &self,
-        method: &Method,
-        req_headers: &HeaderMap,
-    ) -> Option<super::disk::DiskProbe> {
-        self.disk
-            .as_ref()
-            .and_then(|_| super::disk::DiskProbe::of(method, req_headers))
-    }
-
     pub(crate) async fn lookup(
         &self,
         key: &CacheKey,
         configured_max_bytes: u64,
-        probe: Option<&super::disk::DiskProbe>,
+        probe: &super::disk::LazyProbe<'_>,
     ) -> Option<Arc<CachedResponse>> {
         if let Some(hit) = self.get(key, configured_max_bytes) {
             return Some(hit);
         }
         match &self.disk {
-            Some(disk) if configured_max_bytes > 0 => disk.get(key, probe).await,
+            Some(disk) if configured_max_bytes > 0 => disk.get(key, probe.get()).await,
             _ => None,
         }
     }
