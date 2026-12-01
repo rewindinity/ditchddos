@@ -96,6 +96,15 @@ enum Piece {
     Var(Var),
 }
 
+impl Piece {
+    fn text<'a>(&'a self, vars: &'a dyn Vars) -> &'a str {
+        match self {
+            Self::Text(text) => text,
+            Self::Var(var) => vars.get(*var),
+        }
+    }
+}
+
 enum Template {
     Fixed(HeaderValue),
     Filled(Vec<Piece>),
@@ -156,13 +165,14 @@ impl Template {
     fn render(&self, vars: &dyn Vars) -> Option<HeaderValue> {
         match self {
             Self::Fixed(value) => Some(value.clone()),
+            Self::Filled(pieces) if pieces.len() == 1 => {
+                HeaderValue::from_str(pieces[0].text(vars)).ok()
+            }
             Self::Filled(pieces) => {
-                let mut out = String::new();
+                let len = pieces.iter().map(|piece| piece.text(vars).len()).sum();
+                let mut out = String::with_capacity(len);
                 for piece in pieces {
-                    match piece {
-                        Piece::Text(text) => out.push_str(text),
-                        Piece::Var(var) => out.push_str(vars.get(*var)),
-                    }
+                    out.push_str(piece.text(vars));
                 }
                 HeaderValue::from_str(&out).ok()
             }
