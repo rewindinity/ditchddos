@@ -11,7 +11,7 @@ use http::header::{
     HeaderValue, IF_MODIFIED_SINCE, IF_NONE_MATCH, IF_RANGE, RANGE,
 };
 use http::{Method, StatusCode};
-use ring::digest::{SHA256, digest};
+use ring::digest::{Context, SHA256, digest};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -63,6 +63,20 @@ impl From<&CacheKey> for StoredKey {
                 .then(|| key.variant.label().to_owned()),
             extra: key.extra.clone(),
         }
+    }
+}
+
+impl StoredKey {
+    /// The same as comparing with `StoredKey::from(key)`, without copying the key.
+    fn matches(&self, key: &CacheKey) -> bool {
+        self.domain == *key.domain
+            && self.host == key.host
+            && self.uri == key.uri
+            && self.gzip == (key.variant == CacheVariant::Gzip)
+            && self.coding.as_deref()
+                == matches!(key.variant, CacheVariant::Brotli | CacheVariant::Zstd)
+                    .then(|| key.variant.label())
+            && self.extra == key.extra
     }
 }
 
@@ -373,7 +387,7 @@ impl DiskTier {
         }
 
         if let Some(probe) = probe {
-            let (path, wanted, probe) = (file.clone(), StoredKey::from(key), probe.clone());
+            let (path, wanted, probe) = (file.clone(), key.clone(), probe.clone());
             match tokio::task::spawn_blocking(move || read_partial(&path, &wanted, &probe)).await {
                 Ok(Ok(Some(partial))) => return Some(Arc::new(partial)),
                 Ok(Ok(None)) => {}
@@ -394,7 +408,7 @@ impl DiskTier {
         if let Some(shared) = self.shared(key, &file) {
             return Some(shared);
         }
-        let wanted = StoredKey::from(key);
+        let wanted = key.clone();
         let path = file.clone();
         let read = tokio::task::spawn_blocking(move || read_object(&path, Some(&wanted)))
             .await
@@ -458,7 +472,7 @@ impl DiskTier {
         }
         let name = format!(
             "{}{}{}{OBJECT_SUFFIX}",
-            hex(&digest(&SHA256, display(&key).as_bytes()).as_ref()[..16]),
+            object_hash(&key),
             self.own_mark,
             hex(&suffix)
         );
@@ -675,8 +689,20 @@ impl DiskTier {
     }
 }
 
-fn display(key: &CacheKey) -> String {
-    format!("{}|{}", key.display_key(), key.variant.label())
+/// Object files are named after it, so a change orphans every cached object on disk.
+fn object_hash(key: &CacheKey) -> String {
+    let mut context = Context::new(&SHA256);
+    for part in [&*key.domain, ":", &key.host, &key.uri] {
+        context.update(part.as_bytes());
+    }
+    for (k, v) in &key.extra {
+        for part in ["|", k, "=", v] {
+            context.update(part.as_bytes());
+        }
+    }
+    context.update(b"|");
+    context.update(key.variant.label().as_bytes());
+    hex(&context.finish().as_ref()[..16])
 }
 
 fn object_files(dir: &Path) -> Vec<PathBuf> {
@@ -780,10 +806,10 @@ fn invalid(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, what.to_string())
 }
 
-fn open_object(file: &Path, wanted: Option<&StoredKey>) -> io::Result<(File, Header, usize)> {
+fn open_object(file: &Path, wanted: Option<&CacheKey>) -> io::Result<(File, Header, usize)> {
     let mut input = File::open(file)?;
     let (header, header_bytes) = read_header_from(&mut input)?;
-    if wanted.is_some_and(|wanted| *wanted != header.key) {
+    if wanted.is_some_and(|wanted| !header.key.matches(wanted)) {
         return Err(invalid("the file holds another key"));
     }
     if input.metadata()?.len() != header.file_len(header_bytes) {
@@ -792,7 +818,7 @@ fn open_object(file: &Path, wanted: Option<&StoredKey>) -> io::Result<(File, Hea
     Ok((input, header, header_bytes))
 }
 
-fn read_object(file: &Path, wanted: Option<&StoredKey>) -> io::Result<CachedResponse> {
+fn read_object(file: &Path, wanted: Option<&CacheKey>) -> io::Result<CachedResponse> {
     let (mut input, header, _) = open_object(file, wanted)?;
     let mut body = vec![0u8; usize::try_from(header.body_len).map_err(io::Error::other)?];
     input.read_exact(&mut body)?;
@@ -812,7 +838,7 @@ fn read_object(file: &Path, wanted: Option<&StoredKey>) -> io::Result<CachedResp
 /// needed.
 fn read_partial(
     file: &Path,
-    wanted: &StoredKey,
+    wanted: &CacheKey,
     probe: &DiskProbe,
 ) -> io::Result<Option<CachedResponse>> {
     let (input, header, header_bytes) = open_object(file, Some(wanted))?;
@@ -947,6 +973,78 @@ mod tests {
             vec![("h:accept-language".to_string(), "pl".to_string())],
             CacheVariant::Identity,
         )
+    }
+
+    #[test]
+    fn a_stored_key_matches_exactly_the_keys_it_was_made_from() {
+        let variants = [
+            CacheVariant::Identity,
+            CacheVariant::Gzip,
+            CacheVariant::Brotli,
+            CacheVariant::Zstd,
+        ];
+        let mut keys = Vec::new();
+        for variant in variants {
+            for (uri, extra) in [
+                ("/a", vec![]),
+                ("/a", vec![("h:x".to_owned(), "1".to_owned())]),
+                ("/a", vec![("h:x".to_owned(), "2".to_owned())]),
+                ("/b", vec![]),
+            ] {
+                keys.push(CacheKey::new(
+                    "example.com".into(),
+                    "example.com".to_owned(),
+                    uri.to_owned(),
+                    extra,
+                    variant,
+                ));
+            }
+        }
+        keys.push(CacheKey::new(
+            "other.example".into(),
+            "example.com".to_owned(),
+            "/a".to_owned(),
+            Vec::new(),
+            CacheVariant::Identity,
+        ));
+        for stored in &keys {
+            let stored_key = StoredKey::from(stored);
+            for key in &keys {
+                assert_eq!(
+                    stored_key.matches(key),
+                    stored_key == StoredKey::from(key),
+                    "{stored:?} against {key:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn object_names_keep_their_golden_hash() {
+        let origin = CacheKey::new(
+            "site.example".into(),
+            "site.example".to_owned(),
+            "/p?a=1".to_owned(),
+            vec![
+                ("scheme".to_owned(), "http".to_owned()),
+                ("authority".to_owned(), "site.example:8080".to_owned()),
+                ("c:lang".to_owned(), String::new()),
+            ],
+            CacheVariant::Brotli,
+        );
+        let bare = CacheKey::new(
+            "site.example".into(),
+            "site.example".to_owned(),
+            "/".to_owned(),
+            Vec::new(),
+            CacheVariant::Gzip,
+        );
+        assert_eq!(
+            object_hash(&key("/a.mp4")),
+            "0cf1f7fa7d459d5119b989eb5b57e99f"
+        );
+        assert_eq!(object_hash(&origin), "29cae1b6870ebe95d884680ff4a116db");
+        assert_eq!(object_hash(&bare), "da9dffc28318c1473b4a6cf5677ecff1");
     }
 
     fn object(len: usize, tag: &str) -> Arc<CachedResponse> {

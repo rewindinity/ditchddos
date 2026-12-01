@@ -657,10 +657,17 @@ impl ResponseCache {
         if configured_max_bytes == 0 || value.ttl.is_zero() {
             return;
         }
-        let state = self.load_with_capacity(configured_max_bytes);
+        let current = self.inner.load();
+        let resized;
+        let cache = if current.max_bytes == configured_max_bytes {
+            &current.cache
+        } else {
+            resized = self.load_with_capacity(configured_max_bytes);
+            &resized.cache
+        };
         if let Some(disk) = &self.disk {
             if value.body.len() as u64 > disk.ram_max_object_bytes() {
-                state.cache.invalidate(&key);
+                cache.invalidate(&key);
                 if disk.admit(&key) {
                     disk.insert(key, value);
                 }
@@ -668,7 +675,7 @@ impl ResponseCache {
             }
             disk.remove(&key);
         }
-        state.cache.insert(key, value);
+        cache.insert(key, value);
     }
 
     pub(crate) fn begin_collapse(&self, key: CacheKey) -> CollapseRole {
@@ -826,7 +833,7 @@ impl ResponseCache {
         let search = search.trim().to_ascii_lowercase();
         let wanted = |key: &CacheKey| {
             (*key.domain == *target || key.host == target)
-                && (search.is_empty() || key.uri.to_ascii_lowercase().contains(&search))
+                && (search.is_empty() || contains_ignore_ascii_case(&key.uri, &search))
         };
         let now = Instant::now();
         let mut entries: Vec<CacheEntryInfo> = self
@@ -914,6 +921,14 @@ impl ResponseCache {
         self.inner.store(Arc::clone(&rebuilt));
         rebuilt
     }
+}
+
+/// `haystack.to_ascii_lowercase().contains(lower_needle)` without the copy.
+fn contains_ignore_ascii_case(haystack: &str, lower_needle: &str) -> bool {
+    haystack
+        .as_bytes()
+        .windows(lower_needle.len())
+        .any(|window| window.eq_ignore_ascii_case(lower_needle.as_bytes()))
 }
 
 fn split_url_target(raw: &str) -> (Option<String>, String) {
@@ -2361,6 +2376,25 @@ mod tests {
 
         domain.optimization.cache_enabled = false;
         assert_eq!(matched(&CacheRules::compile(&domain), "/", None), None);
+    }
+
+    #[test]
+    fn inspector_search_ignores_ascii_case() {
+        for (uri, search, found) in [
+            ("/Media/Photo.JPG", "photo.jpg", true),
+            ("/media/photo.jpg", "media/p", true),
+            ("/media/photo.jpg", "png", false),
+            ("/a", "/abc", false),
+            ("/Zażółć.txt", "zażółć", true),
+            ("/ZAŻÓŁĆ.txt", "zażółć", false),
+        ] {
+            assert_eq!(
+                contains_ignore_ascii_case(uri, search),
+                uri.to_ascii_lowercase().contains(search),
+                "{uri} {search}"
+            );
+            assert_eq!(contains_ignore_ascii_case(uri, search), found);
+        }
     }
 
     #[test]
