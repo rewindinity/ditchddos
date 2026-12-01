@@ -118,31 +118,59 @@ impl CacheKey {
         key_cfg: &CacheKeyConfig,
         variant: CacheVariant,
     ) -> Self {
-        let query = normalize_query(raw_query, &key_cfg.query);
-        let uri = if query.is_empty() {
-            path.to_string()
-        } else {
-            format!("{path}?{query}")
-        };
-        let mut extra = Vec::new();
+        Self::build_with_origin(
+            domain, host, path, raw_query, headers, key_cfg, true, host, variant,
+        )
+    }
+
+    /// `build` followed by `with_origin`, with one allocation and one hash of the base.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_with_origin(
+        domain: Arc<str>,
+        host: &str,
+        path: &str,
+        raw_query: Option<&str>,
+        headers: &HeaderMap,
+        key_cfg: &CacheKeyConfig,
+        encrypted: bool,
+        authority: &str,
+        variant: CacheVariant,
+    ) -> Self {
+        let mut uri = String::with_capacity(path.len() + raw_query.map_or(0, |q| q.len() + 1));
+        uri.push_str(path);
+        push_normalized_query(&mut uri, Some('?'), raw_query, &key_cfg.query);
+        let mut extra = Vec::with_capacity(2 + key_cfg.headers.len() + key_cfg.cookies.len());
+        if !encrypted {
+            extra.push(("scheme".to_owned(), "http".to_owned()));
+        }
+        if authority != host {
+            extra.push(("authority".to_owned(), authority.to_owned()));
+        }
         for header_name in &key_cfg.headers {
-            let lower = header_name.to_ascii_lowercase();
-            let val = headers
+            let mut label = String::with_capacity(2 + header_name.len());
+            label.push_str("h:");
+            label.extend(header_name.chars().map(|c| c.to_ascii_lowercase()));
+            let mut val = String::new();
+            let values = headers
                 .get_all(header_name.as_str())
                 .iter()
-                .filter_map(|v| v.to_str().ok())
-                .map(str::trim)
-                .collect::<Vec<_>>()
-                .join(",");
-            extra.push((format!("h:{lower}"), val));
+                .filter_map(|v| v.to_str().ok());
+            for (idx, value) in values.enumerate() {
+                if idx > 0 {
+                    val.push(',');
+                }
+                val.push_str(value.trim());
+            }
+            extra.push((label, val));
         }
         for cookie_name in &key_cfg.cookies {
             let val = request_cookies(headers)
                 .find(|(name, _)| name == cookie_name)
                 .map_or("", |(_, value)| value);
-            extra.push((format!("c:{cookie_name}"), val.to_string()));
+            extra.push((format!("c:{cookie_name}"), val.to_owned()));
         }
-        Self::new(domain, host.to_string(), uri, extra, variant)
+        Self::new(domain, host.to_owned(), uri, extra, variant)
     }
 
     #[must_use]
@@ -931,11 +959,23 @@ fn split_url_target(raw: &str) -> (Option<String>, String) {
 
 #[must_use]
 pub fn normalize_query(raw_query: Option<&str>, key: &QueryKey) -> String {
+    let mut out = String::new();
+    push_normalized_query(&mut out, None, raw_query, key);
+    out
+}
+
+/// Appends `lead` and the normalized query, or nothing when the query is empty.
+fn push_normalized_query(
+    out: &mut String,
+    lead: Option<char>,
+    raw_query: Option<&str>,
+    key: &QueryKey,
+) {
     let Some(raw) = raw_query.filter(|q| !q.is_empty()) else {
-        return String::new();
+        return;
     };
     if *key == QueryKey::Ignore {
-        return String::new();
+        return;
     }
     let mut pairs: Vec<(&str, Option<&str>)> = raw
         .split('&')
@@ -951,8 +991,13 @@ pub fn normalize_query(raw_query: Option<&str>, key: &QueryKey) -> String {
             QueryKey::Except(except) => !except.iter().any(|skipped| skipped == k),
         })
         .collect();
+    if pairs.is_empty() {
+        return;
+    }
+    if let Some(lead) = lead {
+        out.push(lead);
+    }
     pairs.sort_unstable();
-    let mut out = String::new();
     for (idx, (k, v)) in pairs.into_iter().enumerate() {
         if idx > 0 {
             out.push('&');
@@ -963,7 +1008,6 @@ pub fn normalize_query(raw_query: Option<&str>, key: &QueryKey) -> String {
             out.push_str(v);
         }
     }
-    out
 }
 
 /// Name and value of each request cookie, borrowed from the headers.
@@ -1996,6 +2040,71 @@ mod tests {
                 plain,
                 "{spelling} shares the entry"
             );
+        }
+    }
+
+    /// Pinned strings: `display_key` is hashed into disk object names.
+    #[test]
+    fn cache_keys_keep_their_golden_form() {
+        let key_cfg = CacheKeyConfig {
+            query: QueryKey::Except(vec!["utm".to_owned()]),
+            headers: vec!["Accept-Language".to_owned(), "X-Ver".to_owned()],
+            cookies: vec!["lang".to_owned(), "missing".to_owned()],
+        };
+        let mut headers = HeaderMap::new();
+        headers.append("accept-language", HeaderValue::from_static(" pl "));
+        headers.append("accept-language", HeaderValue::from_static("en"));
+        headers.append(COOKIE, HeaderValue::from_static("a=1; lang=cs"));
+        let key = |raw_query: Option<&str>, cfg: &CacheKeyConfig, encrypted, authority: &str| {
+            let two_step = CacheKey::build(
+                "site.example".into(),
+                "site.example",
+                "/p/a.js",
+                raw_query,
+                &headers,
+                cfg,
+                CacheVariant::Identity,
+            )
+            .with_origin(encrypted, authority);
+            let key = CacheKey::build_with_origin(
+                "site.example".into(),
+                "site.example",
+                "/p/a.js",
+                raw_query,
+                &headers,
+                cfg,
+                encrypted,
+                authority,
+                CacheVariant::Identity,
+            );
+            assert_eq!(key, two_step);
+            key
+        };
+        let cases = [
+            (
+                key(Some("z=1&utm=x&a&a=0"), &key_cfg, true, "site.example"),
+                "site.example:site.example/p/a.js?a&a=0&z=1|h:accept-language=pl,en|h:x-ver=|c:lang=cs|c:missing=",
+            ),
+            (
+                key(None, &key_cfg, false, "site.example:8080"),
+                "site.example:site.example/p/a.js|scheme=http|authority=site.example:8080|h:accept-language=pl,en|h:x-ver=|c:lang=cs|c:missing=",
+            ),
+            (
+                key(
+                    Some("b=2"),
+                    &CacheKeyConfig::default(),
+                    false,
+                    "site.example",
+                ),
+                "site.example:site.example/p/a.js?b=2|scheme=http",
+            ),
+            (
+                key(Some("utm=x"), &key_cfg, true, "Site.example"),
+                "site.example:site.example/p/a.js|authority=Site.example|h:accept-language=pl,en|h:x-ver=|c:lang=cs|c:missing=",
+            ),
+        ];
+        for (key, golden) in cases {
+            assert_eq!(key.display_key(), golden);
         }
     }
 

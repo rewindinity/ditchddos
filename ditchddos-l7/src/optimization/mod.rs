@@ -114,20 +114,21 @@ pub(crate) async fn execute_optimized_request(
         .await;
     }
 
-    let id_key = CacheKey::build(
+    let client_host = crate::proxy::client_host_value(&req, host);
+    let authority = client_host
+        .as_ref()
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or(host);
+    let id_key = CacheKey::build_with_origin(
         rule.key_domain(),
         host,
         uri_path,
         raw_query,
         req.headers(),
         &rule.key,
-        CacheVariant::Identity,
-    )
-    .with_origin(
         ctx.connection().is_encrypted(),
-        &crate::proxy::client_host_value(&req, host)
-            .and_then(|value| value.to_str().ok().map(str::to_owned))
-            .unwrap_or_else(|| host.to_owned()),
+        authority,
+        CacheVariant::Identity,
     );
     let gzip_key = id_key.with_variant(CacheVariant::Gzip);
     let req_has_auth = req.headers().contains_key(AUTHORIZATION);
