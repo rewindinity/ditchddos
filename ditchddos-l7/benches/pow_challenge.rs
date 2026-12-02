@@ -1,6 +1,8 @@
 use criterion::{Criterion, criterion_group, criterion_main};
 use ditchddos_l7::challenge::{ClearanceKey, ClientBinding};
-use ditchddos_l7::config::{ChallengeType, DitchConfig};
+use ditchddos_l7::config::{
+    ChallengeType, DitchConfig, DomainConfig, DomainMode, RuleAction, WafAction,
+};
 use sha2::{Digest, Sha256};
 use std::hint::black_box;
 
@@ -52,5 +54,44 @@ fn pow(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, pow);
+/// A domain whose rules all challenge with Math, asked about a type it never serves: the full walk.
+fn offers(c: &mut Criterion) {
+    let mut domain: DomainConfig = serde_json::from_value(serde_json::json!({
+        "domain": "www.example.com",
+        "mode": DomainMode::proxy("http://127.0.0.1:9".to_string()),
+    }))
+    .expect("domain");
+    assert!(!domain.offers_challenge(ChallengeType::Turnstile));
+    c.bench_function("challenge_offers_default_domain", |b| {
+        b.iter(|| black_box(&domain).offers_challenge(black_box(ChallengeType::Turnstile)));
+    });
+
+    let math = RuleAction {
+        action: WafAction::Challenge,
+        ban_secs: None,
+        challenge: Some(ChallengeType::Math),
+    };
+    for index in 0..250 {
+        domain.waf.geoip_rules.insert(format!("C{index:03}"), math);
+    }
+    for index in 0..200 {
+        domain.waf.asn_rules.insert(format!("AS{index}"), math);
+    }
+    assert!(domain.offers_challenge(ChallengeType::Math));
+    assert!(!domain.offers_challenge(ChallengeType::Turnstile));
+    c.bench_function("challenge_offers_450_rules", |b| {
+        b.iter(|| black_box(&domain).offers_challenge(black_box(ChallengeType::Turnstile)));
+    });
+
+    // Built once per domain and configuration; verification then tests a bit.
+    c.bench_function("challenge_offered_set_build_450_rules", |b| {
+        b.iter(|| black_box(&domain).offered_challenges());
+    });
+    let offered = domain.offered_challenges();
+    c.bench_function("challenge_offered_set_contains", |b| {
+        b.iter(|| black_box(offered).contains(black_box(ChallengeType::Turnstile)));
+    });
+}
+
+criterion_group!(benches, pow, offers);
 criterion_main!(benches);

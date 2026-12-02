@@ -317,7 +317,9 @@ async fn solved(
         ClientBinding::capture(headers, ctx).and_then(|binding| key.open(token, &binding))?;
 
     let now_ms = unix_now_ms();
-    if !session.accepts_submission(domain, now_ms) || !SPENT_TOKENS.spend(token, now_ms) {
+    if !session.accepts_submission(domain, ctx.offered_challenges(), now_ms)
+        || !SPENT_TOKENS.spend(token, now_ms)
+    {
         return None;
     }
 
@@ -355,15 +357,11 @@ pub(crate) async fn verify_captcha(
     req: Request<ReqBody>,
     ctx: &RequestContext,
 ) -> Response<RespBody> {
-    let offers_captcha = |domain: &&DomainConfig| {
-        ChallengeType::ALL
-            .into_iter()
-            .any(|kind| {
-                !matches!(kind, ChallengeType::JsPow | ChallengeType::Managed)
-                    && domain.offers_challenge(kind)
-            })
-    };
-    let (key, domain) = match (key, ctx.domain().filter(offers_captcha)) {
+    let offered = ctx.offered_challenges();
+    let offers_captcha = ChallengeType::ALL.into_iter().any(|kind| {
+        !matches!(kind, ChallengeType::JsPow | ChallengeType::Managed) && offered.contains(kind)
+    });
+    let (key, domain) = match (key, ctx.domain().filter(|_| offers_captcha)) {
         (Some(key), Some(domain)) => (key, domain),
         _ => return not_found(&req),
     };

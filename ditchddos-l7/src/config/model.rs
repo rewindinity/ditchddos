@@ -581,6 +581,17 @@ impl DomainConfig {
                 && self.offers_exactly(ChallengeType::Managed))
     }
 
+    /// [`Self::offers_challenge`] for every type at once.
+    #[must_use]
+    pub fn offered_challenges(&self) -> OfferedChallenges {
+        OfferedChallenges(
+            ChallengeType::ALL
+                .into_iter()
+                .filter(|kind| self.offers_challenge(*kind))
+                .fold(0, |bits, kind| bits | 1 << kind.id()),
+        )
+    }
+
     fn offers_exactly(&self, kind: ChallengeType) -> bool {
         self.challenge.active_type == kind
             || self
@@ -592,6 +603,17 @@ impl DomainConfig {
                 .waf
                 .rule_actions()
                 .any(|rule| rule.action == WafAction::Challenge && rule.challenge == Some(kind))
+    }
+}
+
+/// The challenge types a domain offers, from [`DomainConfig::offered_challenges`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct OfferedChallenges(u8);
+
+impl OfferedChallenges {
+    #[must_use]
+    pub const fn contains(self, kind: ChallengeType) -> bool {
+        self.0 & 1 << kind.id() != 0
     }
 }
 
@@ -2344,6 +2366,53 @@ mod tests {
         assert!(!domain.offers_challenge(ChallengeType::JsPow));
         domain.waf.geoip_rules.clear();
         assert!(!domain.offers_challenge(ChallengeType::Turnstile));
+    }
+
+    #[test]
+    fn the_offered_set_agrees_with_asking_for_each_type() {
+        let domain = |challenge: serde_json::Value, waf: serde_json::Value| -> DomainConfig {
+            serde_json::from_value(serde_json::json!({
+                "domain": "example.com",
+                "mode": { "type": "proxy", "backend_url": "http://127.0.0.1:1" },
+                "challenge": challenge,
+                "waf": waf,
+            }))
+            .expect("domain")
+        };
+        let mut domains = vec![
+            domain(serde_json::json!({}), serde_json::json!({})),
+            domain(
+                serde_json::json!({ "active_type": "math" }),
+                serde_json::json!({
+                    "geoip_rules": { "DE": { "action": "challenge", "challenge": "turnstile" } },
+                    "asn_rules": { "AS64500": { "action": "challenge", "challenge": "color" } },
+                }),
+            ),
+            domain(
+                serde_json::json!({ "active_type": "managed", "managed_fallback": "balloons" }),
+                serde_json::json!({}),
+            ),
+            domain(
+                serde_json::json!({ "active_type": "turnstile", "managed_fallback": "math" }),
+                serde_json::json!({
+                    "rate_limit": { "soft_limit_action": { "action": "challenge", "challenge": "managed" } },
+                }),
+            ),
+        ];
+        let mut attacked = domains[1].clone();
+        attacked.waf.active_under_attack = Some(ActiveUnderAttack {
+            since: 1,
+            manual: true,
+            challenge: ChallengeType::JsPow,
+        });
+        domains.push(attacked);
+
+        for domain in &domains {
+            let offered = domain.offered_challenges();
+            for kind in ChallengeType::ALL {
+                assert_eq!(offered.contains(kind), domain.offers_challenge(kind), "{kind:?}");
+            }
+        }
     }
 
     #[test]

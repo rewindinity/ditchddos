@@ -1,5 +1,5 @@
 use super::super::clearance::{ClearanceKey, ClientBinding};
-use crate::config::{ChallengeType, DomainConfig};
+use crate::config::{ChallengeType, DomainConfig, OfferedChallenges};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ring::aead::{Aad, MAX_TAG_LEN, NONCE_LEN, Nonce};
@@ -75,8 +75,13 @@ pub(super) struct Session {
 }
 
 impl Session {
-    pub(super) fn accepts_submission(&self, domain: &DomainConfig, now_ms: u64) -> bool {
-        domain.offers_challenge(self.answer.kind())
+    pub(super) fn accepts_submission(
+        &self,
+        domain: &DomainConfig,
+        offered: OfferedChallenges,
+        now_ms: u64,
+    ) -> bool {
+        offered.contains(self.answer.kind())
             && now_ms < self.expires_at_ms
             && now_ms.saturating_sub(self.issued_at_ms) >= domain.challenge.min_solve_time_ms
     }
@@ -325,18 +330,22 @@ mod tests {
         let session = session(Answer::Number(1));
         let math = challenge(ChallengeType::Math);
 
-        assert!(!session.accepts_submission(&math, NOW_MS));
-        assert!(!session.accepts_submission(&math, NOW_MS + 399));
-        assert!(session.accepts_submission(&math, NOW_MS + 400));
-        assert!(session.accepts_submission(&math, NOW_MS + 59_999));
-        assert!(!session.accepts_submission(&math, NOW_MS + 60_000));
+        assert!(!session.accepts_submission(&math, math.offered_challenges(), NOW_MS));
+        assert!(!session.accepts_submission(&math, math.offered_challenges(), NOW_MS + 399));
+        assert!(session.accepts_submission(&math, math.offered_challenges(), NOW_MS + 400));
+        assert!(session.accepts_submission(&math, math.offered_challenges(), NOW_MS + 59_999));
+        assert!(!session.accepts_submission(&math, math.offered_challenges(), NOW_MS + 60_000));
     }
 
     #[test]
     fn a_clock_that_moved_backwards_counts_as_too_fast() {
         let math = challenge(ChallengeType::Math);
 
-        assert!(!session(Answer::Number(1)).accepts_submission(&math, NOW_MS - 1_000));
+        assert!(!session(Answer::Number(1)).accepts_submission(
+            &math,
+            math.offered_challenges(),
+            NOW_MS - 1_000
+        ));
     }
 
     #[test]
@@ -350,9 +359,11 @@ mod tests {
             ChallengeType::Balloons,
             ChallengeType::Turnstile,
         ] {
-            assert!(!basic.accepts_submission(&challenge(active_type), NOW_MS + 500));
+            let domain = challenge(active_type);
+            assert!(!basic.accepts_submission(&domain, domain.offered_challenges(), NOW_MS + 500));
         }
-        assert!(basic.accepts_submission(&challenge(ChallengeType::TotalBasic), NOW_MS + 500));
+        let domain = challenge(ChallengeType::TotalBasic);
+        assert!(basic.accepts_submission(&domain, domain.offered_challenges(), NOW_MS + 500));
     }
 
     #[test]
@@ -367,7 +378,11 @@ mod tests {
         }];
         let balloons = session(Answer::Balloons { seed: 1, count: 3 });
 
-        assert!(balloons.accepts_submission(&domain, NOW_MS + 500));
-        assert!(!session(Answer::Click).accepts_submission(&domain, NOW_MS + 500));
+        assert!(balloons.accepts_submission(&domain, domain.offered_challenges(), NOW_MS + 500));
+        assert!(!session(Answer::Click).accepts_submission(
+            &domain,
+            domain.offered_challenges(),
+            NOW_MS + 500
+        ));
     }
 }

@@ -153,7 +153,7 @@ L60 fn restore(path: &Path, sink: &dyn BanSink, lookup: &dyn BanLookup, now: u64
 
 ### ditchddos-l7/src/challenge/captcha/mod.rs
 L29 const VERIFY_CAPTCHA_PATH: &str
-L352 (crate) async fn verify_captcha(key: Option<&ClearanceKey>, turnstile: &TurnstileClient, req: Request<ReqBody>, ctx: &RequestContext) -> Response<RespBody>
+L354 (crate) async fn verify_captcha(key: Option<&ClearanceKey>, turnstile: &TurnstileClient, req: Request<ReqBody>, ctx: &RequestContext) -> Response<RespBody>
 
 ### ditchddos-l7/src/challenge/captcha/turnstile.rs
 L70 struct TurnstileClient
@@ -626,99 +626,103 @@ L524 struct QuicLimits
 L546 struct DomainConfig
 L571 impl DomainConfig
   L577 fn offers_challenge(&self, kind: ChallengeType) -> bool
-L600 enum DomainMode
-L605 impl DomainMode
-  L607 fn proxy(backend_url: impl Into<String>) -> Self
-L617 enum Balancing
-L627 struct BackendConfig
-L642 struct ProxyConfig
-L699 impl ProxyConfig
-  L701 fn members(&self) -> impl Iterator<Item = (&str, u32, bool)>
-L714 struct ProtocolConfig
-L736 enum TlsCertConfig
-L754 impl TlsCertConfig
-  L757 fn synced_files(&self) -> Option<[String; 2]>
-  L769 fn custom_files(&self) -> Option<[String; 2]>
-L800 const MAX_RENEW_BEFORE_DAYS: u32
-L805 struct AcmeConfig
-L824 struct RenewalPolicy
-L829 impl AcmeConfig
-  L832 fn policy_for(&self, tls: &TlsCertConfig) -> Option<RenewalPolicy>
-L848 struct DomainLimits
-L898 impl DomainLimits
-  L899 fn validate(&self, domain: &str) -> Result<(), String>
-L921 struct OptimizationConfig
-L962 enum MonitorVerifyMode
-L971 struct UptimeMonitorConfig
-L992 enum WafAction
-L1000 impl WafAction
-  L1002 const fn as_str(self) -> &'static str
-L1018 struct RuleAction
-L1034 impl RuleAction
-  L1036 const fn challenge(challenge: ChallengeType) -> Self
-L1101 struct DomainWafConfig
-L1146 enum SignatureMode
-L1156 enum SignatureAction
-L1164 struct AutoSignatureConfig
-L1169 impl AutoSignatureConfig
-  L1171 fn is_default(&self) -> bool
-L1178 struct ActiveUnderAttack
-L1184 impl DomainWafConfig
-  L1185 fn rule_actions(&self) -> impl Iterator<Item = &RuleAction>
-L1250 struct AntiBotConfig
-L1274 const AGENT_CATEGORIES_WITH_FIELDS: [&str; 5]
-L1277 impl AntiBotConfig
-  L1278 fn validate(&self, scope: &str) -> Result<(), String>
-L1294 struct CustomUserAgentRule
-L1304 enum UserAgentMatch
-L1332 enum PathMatchType
-L1339 struct CustomPathRule
-L1350 struct PathFilterConfig
-L1363 struct InjectionConfig
-L1400 const MAX_LFI_BODY_BYTES: u64
-L1404 struct LfiConfig
-L1431 struct ScanProtectionConfig
-L1452 struct ScanProtectionOverride
-L1463 impl ScanProtectionOverride
-  L1465 fn resolve(&self, global: &ScanProtectionConfig) -> ScanProtectionConfig
-  L1475 fn is_empty(&self) -> bool
-L1480 impl ScanProtectionConfig
-  L1481 fn validate(&self, scope: &str) -> Result<(), String>
-L1493 struct RateLimitConfig
-L1504 struct PathRateLimitRule
-L1531 enum ErrorPageConfig
-L1571 enum ChallengeType
-L1584 impl ChallengeType
-  L1585 const ALL: [Self; 7]
-  L1596 const fn as_str(self) -> &'static str
-  L1610 const fn id(self) -> u8
-  L1623 fn from_id(id: u8) -> Option<Self>
-L1632 struct ChallengeTiers(Vec<Vec<ChallengeType>>)
-L1634 impl ChallengeTiers
-  L1636 fn rank(&self, kind: ChallengeType) -> usize
-L1701 struct ChallengeConfig
-L1722 impl ChallengeConfig
-  L1724 fn satisfies(&self, solved: ChallengeType, demanded: ChallengeType) -> bool
-  L1730 fn usable_turnstile_keys<'a>(&'a self) -> Option<(&'a str, &'a str)>
-L1759 enum TelemetryMode
-L1768 struct TelemetryConfig
-L1792 const DEFAULT_ADMIN_USERNAME: &str
-L1798 struct PanelConfig
-L1870 struct CertPairConfig
-L1890 enum PanelTlsConfig
-L1950 const MIN_METRICS_TOKEN_BYTES: usize
-L1956 struct MetricsConfig
-L1976 enum LogFormat
-L1985 struct LoggingConfig
-L1989 const MIN_CLUSTER_API_KEY_BYTES: usize
-L1993 struct ClusterConfig
-L2038 struct ClusterTlsConfig
-L2047 struct XdpConfig
-L2105 fn default_internal_interfaces() -> Vec<String>
-L2116 fn clean_interface_patterns(patterns: Vec<String>) -> Result<Vec<String>, String>
-L2145 fn interface_matches(patterns: &[String], name: &str) -> bool
-L2154 impl XdpConfig
-  L2156 fn effective_limits(&self) -> Option<super::XdpLimitsConfig>
+  L586 fn offered_challenges(&self) -> OfferedChallenges
+L611 struct OfferedChallenges(u8)
+L613 impl OfferedChallenges
+  L615 const fn contains(self, kind: ChallengeType) -> bool
+L622 enum DomainMode
+L627 impl DomainMode
+  L629 fn proxy(backend_url: impl Into<String>) -> Self
+L639 enum Balancing
+L649 struct BackendConfig
+L664 struct ProxyConfig
+L721 impl ProxyConfig
+  L723 fn members(&self) -> impl Iterator<Item = (&str, u32, bool)>
+L736 struct ProtocolConfig
+L758 enum TlsCertConfig
+L776 impl TlsCertConfig
+  L779 fn synced_files(&self) -> Option<[String; 2]>
+  L791 fn custom_files(&self) -> Option<[String; 2]>
+L822 const MAX_RENEW_BEFORE_DAYS: u32
+L827 struct AcmeConfig
+L846 struct RenewalPolicy
+L851 impl AcmeConfig
+  L854 fn policy_for(&self, tls: &TlsCertConfig) -> Option<RenewalPolicy>
+L870 struct DomainLimits
+L920 impl DomainLimits
+  L921 fn validate(&self, domain: &str) -> Result<(), String>
+L943 struct OptimizationConfig
+L984 enum MonitorVerifyMode
+L993 struct UptimeMonitorConfig
+L1014 enum WafAction
+L1022 impl WafAction
+  L1024 const fn as_str(self) -> &'static str
+L1040 struct RuleAction
+L1056 impl RuleAction
+  L1058 const fn challenge(challenge: ChallengeType) -> Self
+L1123 struct DomainWafConfig
+L1168 enum SignatureMode
+L1178 enum SignatureAction
+L1186 struct AutoSignatureConfig
+L1191 impl AutoSignatureConfig
+  L1193 fn is_default(&self) -> bool
+L1200 struct ActiveUnderAttack
+L1206 impl DomainWafConfig
+  L1207 fn rule_actions(&self) -> impl Iterator<Item = &RuleAction>
+L1272 struct AntiBotConfig
+L1296 const AGENT_CATEGORIES_WITH_FIELDS: [&str; 5]
+L1299 impl AntiBotConfig
+  L1300 fn validate(&self, scope: &str) -> Result<(), String>
+L1316 struct CustomUserAgentRule
+L1326 enum UserAgentMatch
+L1354 enum PathMatchType
+L1361 struct CustomPathRule
+L1372 struct PathFilterConfig
+L1385 struct InjectionConfig
+L1422 const MAX_LFI_BODY_BYTES: u64
+L1426 struct LfiConfig
+L1453 struct ScanProtectionConfig
+L1474 struct ScanProtectionOverride
+L1485 impl ScanProtectionOverride
+  L1487 fn resolve(&self, global: &ScanProtectionConfig) -> ScanProtectionConfig
+  L1497 fn is_empty(&self) -> bool
+L1502 impl ScanProtectionConfig
+  L1503 fn validate(&self, scope: &str) -> Result<(), String>
+L1515 struct RateLimitConfig
+L1526 struct PathRateLimitRule
+L1553 enum ErrorPageConfig
+L1593 enum ChallengeType
+L1606 impl ChallengeType
+  L1607 const ALL: [Self; 7]
+  L1618 const fn as_str(self) -> &'static str
+  L1632 const fn id(self) -> u8
+  L1645 fn from_id(id: u8) -> Option<Self>
+L1654 struct ChallengeTiers(Vec<Vec<ChallengeType>>)
+L1656 impl ChallengeTiers
+  L1658 fn rank(&self, kind: ChallengeType) -> usize
+L1723 struct ChallengeConfig
+L1744 impl ChallengeConfig
+  L1746 fn satisfies(&self, solved: ChallengeType, demanded: ChallengeType) -> bool
+  L1752 fn usable_turnstile_keys<'a>(&'a self) -> Option<(&'a str, &'a str)>
+L1781 enum TelemetryMode
+L1790 struct TelemetryConfig
+L1814 const DEFAULT_ADMIN_USERNAME: &str
+L1820 struct PanelConfig
+L1892 struct CertPairConfig
+L1912 enum PanelTlsConfig
+L1972 const MIN_METRICS_TOKEN_BYTES: usize
+L1978 struct MetricsConfig
+L1998 enum LogFormat
+L2007 struct LoggingConfig
+L2011 const MIN_CLUSTER_API_KEY_BYTES: usize
+L2015 struct ClusterConfig
+L2060 struct ClusterTlsConfig
+L2069 struct XdpConfig
+L2127 fn default_internal_interfaces() -> Vec<String>
+L2138 fn clean_interface_patterns(patterns: Vec<String>) -> Result<Vec<String>, String>
+L2167 fn interface_matches(patterns: &[String], name: &str) -> bool
+L2176 impl XdpConfig
+  L2178 fn effective_limits(&self) -> Option<super::XdpLimitsConfig>
 
 ### ditchddos-l7/src/config/notify.rs
 L22 struct NotificationsConfig
@@ -2253,10 +2257,11 @@ L196 impl RequestContext
   L263 (crate) const fn runtime(&self) -> &Arc<ConfigRuntime>
   L267 (crate) fn domain_runtime(&self) -> Option<&DomainRuntime>
   L271 (crate) fn domain_metrics(&self) -> Option<&DomainMetrics>
-  L276 (crate) fn cache_rules(&self) -> Option<&CacheRules>
-  L282 const fn domain_index(&self) -> Option<usize>
-  L287 fn host(&self) -> &str
-  L292 fn domain(&self) -> Option<&DomainConfig>
+  L277 (crate) fn offered_challenges(&self) -> OfferedChallenges
+  L284 (crate) fn cache_rules(&self) -> Option<&CacheRules>
+  L290 const fn domain_index(&self) -> Option<usize>
+  L295 fn host(&self) -> &str
+  L300 fn domain(&self) -> Option<&DomainConfig>
 
 ### ditchddos-l7/src/server/mod.rs
 L45 const DEFAULT_TLS_HANDSHAKE_TIMEOUT: Duration
@@ -2321,21 +2326,22 @@ L25 impl<O, T> Slot<O, T>
   L26 (crate) fn get(&self, owner: &Arc<O>) -> Option<&T>
   L33 (crate) fn set(&self, owner: &Arc<O>, value: T)
 L40 (crate) struct DomainRuntime
-L49 impl DomainRuntime
-  L50 (crate) fn metrics(&self, domain: &DomainConfig) -> &DomainMetrics
-  L55 (crate) fn cache_rules(&self, domain: &DomainConfig) -> &CacheRules
-  L59 (crate) fn api(&self, domain: &DomainConfig) -> &crate::apiguard::CompiledApi
-L65 (crate) struct ConfigRuntime
-L78 impl ConfigRuntime
-  L79 (crate) fn new(config: &Arc<DitchConfig>) -> Self
-  L84 (crate) fn with_index(config: &Arc<DitchConfig>, index: Arc<DomainIndex>) -> Self
-  L98 (crate) fn is_admin(&self, ip: IpAddr) -> bool
-  L106 (crate) const fn config(&self) -> &Arc<DitchConfig>
-  L110 (crate) fn domain_index(&self, canonical_host: &str) -> Option<usize>
-  L114 (crate) fn domain(&self, index: usize) -> Option<(&DomainConfig, &DomainRuntime)>
-L121 (crate) struct RuntimeCache
-L126 impl RuntimeCache
-  L127 (crate) fn for_config(&self, config: &Arc<DitchConfig>, index: impl FnOnce() -> Arc<DomainIndex>) -> Arc<ConfigRuntime>
+L50 impl DomainRuntime
+  L51 (crate) fn metrics(&self, domain: &DomainConfig) -> &DomainMetrics
+  L56 (crate) fn cache_rules(&self, domain: &DomainConfig) -> &CacheRules
+  L60 (crate) fn api(&self, domain: &DomainConfig) -> &crate::apiguard::CompiledApi
+  L65 (crate) fn offered_challenges(&self, domain: &DomainConfig) -> OfferedChallenges
+L72 (crate) struct ConfigRuntime
+L85 impl ConfigRuntime
+  L86 (crate) fn new(config: &Arc<DitchConfig>) -> Self
+  L91 (crate) fn with_index(config: &Arc<DitchConfig>, index: Arc<DomainIndex>) -> Self
+  L105 (crate) fn is_admin(&self, ip: IpAddr) -> bool
+  L113 (crate) const fn config(&self) -> &Arc<DitchConfig>
+  L117 (crate) fn domain_index(&self, canonical_host: &str) -> Option<usize>
+  L121 (crate) fn domain(&self, index: usize) -> Option<(&DomainConfig, &DomainRuntime)>
+L128 (crate) struct RuntimeCache
+L133 impl RuntimeCache
+  L134 (crate) fn for_config(&self, config: &Arc<DitchConfig>, index: impl FnOnce() -> Arc<DomainIndex>) -> Arc<ConfigRuntime>
 
 ### ditchddos-l7/src/server/tcp.rs
 L35 (crate) struct Listening

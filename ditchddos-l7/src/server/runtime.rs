@@ -1,4 +1,4 @@
-use crate::config::{DitchConfig, DomainConfig, DomainIndex};
+use crate::config::{DitchConfig, DomainConfig, DomainIndex, OfferedChallenges};
 use crate::metrics::{DomainMetrics, metrics};
 use crate::optimization::CacheRules;
 use arc_swap::ArcSwapOption;
@@ -41,6 +41,7 @@ pub(crate) struct DomainRuntime {
     metrics: OnceLock<Arc<DomainMetrics>>,
     cache_rules: OnceLock<CacheRules>,
     api: OnceLock<crate::apiguard::CompiledApi>,
+    offered_challenges: OnceLock<OfferedChallenges>,
     pub(crate) detector: crate::notify::DetectorSlot,
     pub(crate) telemetry: crate::telemetry::TallySlot,
     pub(crate) upstreams: crate::proxy::UpstreamSlot,
@@ -59,6 +60,12 @@ impl DomainRuntime {
     pub(crate) fn api(&self, domain: &DomainConfig) -> &crate::apiguard::CompiledApi {
         self.api
             .get_or_init(|| crate::apiguard::CompiledApi::new(&domain.waf.api))
+    }
+
+    pub(crate) fn offered_challenges(&self, domain: &DomainConfig) -> OfferedChallenges {
+        *self
+            .offered_challenges
+            .get_or_init(|| domain.offered_challenges())
     }
 }
 
