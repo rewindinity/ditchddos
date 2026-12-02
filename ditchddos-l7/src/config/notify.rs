@@ -241,26 +241,15 @@ pub struct DiscordWebhookConfig {
     pub language: Option<String>,
 }
 
-/// The URL is the webhook's only credential, and configurations end up in error messages.
-impl fmt::Debug for DiscordWebhookConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("DiscordWebhookConfig")
-            .field("name", &self.name)
-            .field("webhook_url", &"<redacted>")
-            .field("events", &self.events)
-            .field("domains", &self.domains)
-            .field("mentions", &self.mentions)
-            .field("language", &self.language)
-            .finish()
-    }
-}
-
-impl DiscordWebhookConfig {
-    #[must_use]
-    pub fn wants(&self, event: NotificationEvent, domain: Option<&str>) -> bool {
-        wants(&self.events, &self.domains, event, domain)
-    }
-}
+// The URL is the webhook's only credential, and configurations end up in error messages.
+redacted_debug!(DiscordWebhookConfig {
+    name,
+    webhook_url: "<redacted>",
+    events,
+    domains,
+    mentions,
+    language,
+});
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -311,33 +300,19 @@ pub struct NtfyConfig {
     pub language: Option<String>,
 }
 
-impl fmt::Debug for NtfyConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("NtfyConfig")
-            .field("name", &self.name)
-            .field("server_url", &self.server_url)
-            .field("topic", &self.topic)
-            .field(
-                "access_token",
-                &self.access_token.as_ref().map(|_| "<redacted>"),
-            )
-            .field("username", &self.username)
-            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
-            .field("priority", &self.priority)
-            .field("tags", &self.tags)
-            .field("events", &self.events)
-            .field("domains", &self.domains)
-            .field("language", &self.language)
-            .finish()
-    }
-}
-
-impl NtfyConfig {
-    #[must_use]
-    pub fn wants(&self, event: NotificationEvent, domain: Option<&str>) -> bool {
-        wants(&self.events, &self.domains, event, domain)
-    }
-}
+redacted_debug!(NtfyConfig {
+    name,
+    server_url,
+    topic,
+    access_token: access_token.as_ref().map(|_| "<redacted>"),
+    username,
+    password: password.as_ref().map(|_| "<redacted>"),
+    priority,
+    tags,
+    events,
+    domains,
+    language,
+});
 
 /// A Slack incoming webhook. The URL is its only credential.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -356,25 +331,14 @@ pub struct SlackConfig {
     pub language: Option<String>,
 }
 
-impl fmt::Debug for SlackConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SlackConfig")
-            .field("name", &self.name)
-            .field("webhook_url", &"<redacted>")
-            .field("mentions", &self.mentions)
-            .field("events", &self.events)
-            .field("domains", &self.domains)
-            .field("language", &self.language)
-            .finish()
-    }
-}
-
-impl SlackConfig {
-    #[must_use]
-    pub fn wants(&self, event: NotificationEvent, domain: Option<&str>) -> bool {
-        wants(&self.events, &self.domains, event, domain)
-    }
-}
+redacted_debug!(SlackConfig {
+    name,
+    webhook_url: "<redacted>",
+    mentions,
+    events,
+    domains,
+    language,
+});
 
 /// A Matrix room, posted to as the account that owns `access_token`.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -396,27 +360,16 @@ pub struct MatrixConfig {
     pub language: Option<String>,
 }
 
-impl fmt::Debug for MatrixConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("MatrixConfig")
-            .field("name", &self.name)
-            .field("homeserver_url", &self.homeserver_url)
-            .field("access_token", &"<redacted>")
-            .field("room_id", &self.room_id)
-            .field("mentions", &self.mentions)
-            .field("events", &self.events)
-            .field("domains", &self.domains)
-            .field("language", &self.language)
-            .finish()
-    }
-}
-
-impl MatrixConfig {
-    #[must_use]
-    pub fn wants(&self, event: NotificationEvent, domain: Option<&str>) -> bool {
-        wants(&self.events, &self.domains, event, domain)
-    }
-}
+redacted_debug!(MatrixConfig {
+    name,
+    homeserver_url,
+    access_token: "<redacted>",
+    room_id,
+    mentions,
+    events,
+    domains,
+    language,
+});
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "UPPERCASE")]
@@ -448,27 +401,16 @@ pub struct GenericWebhookConfig {
     pub language: Option<String>,
 }
 
-impl fmt::Debug for GenericWebhookConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("GenericWebhookConfig")
-            .field("name", &self.name)
-            .field("url", &"<redacted>")
-            .field("method", &self.method)
-            .field("headers", &self.headers.keys().collect::<Vec<_>>())
-            .field("secret", &self.secret.as_ref().map(|_| "<redacted>"))
-            .field("events", &self.events)
-            .field("domains", &self.domains)
-            .field("language", &self.language)
-            .finish()
-    }
-}
-
-impl GenericWebhookConfig {
-    #[must_use]
-    pub fn wants(&self, event: NotificationEvent, domain: Option<&str>) -> bool {
-        wants(&self.events, &self.domains, event, domain)
-    }
-}
+redacted_debug!(GenericWebhookConfig {
+    name,
+    url: "<redacted>",
+    method,
+    headers: headers.keys().collect::<Vec<_>>(),
+    secret: secret.as_ref().map(|_| "<redacted>"),
+    events,
+    domains,
+    language,
+});
 
 const MAX_HEADERS: usize = 10;
 
@@ -638,30 +580,21 @@ pub struct EmailConfig {
     pub language: Option<String>,
 }
 
-impl fmt::Debug for EmailConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("EmailConfig")
-            .field("name", &self.name)
-            .field("smtp_host", &self.smtp_host)
-            .field("smtp_port", &self.smtp_port)
-            .field("tls", &self.tls)
-            .field("username", &self.username)
-            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
-            .field("from", &self.from)
-            .field("to", &self.to)
-            .field("events", &self.events)
-            .field("domains", &self.domains)
-            .field("language", &self.language)
-            .finish()
-    }
-}
+redacted_debug!(EmailConfig {
+    name,
+    smtp_host,
+    smtp_port,
+    tls,
+    username,
+    password: password.as_ref().map(|_| "<redacted>"),
+    from,
+    to,
+    events,
+    domains,
+    language,
+});
 
 impl EmailConfig {
-    #[must_use]
-    pub fn wants(&self, event: NotificationEvent, domain: Option<&str>) -> bool {
-        wants(&self.events, &self.domains, event, domain)
-    }
-
     /// The display name, if any, and the address of `from`.
     #[must_use]
     pub fn sender(&self) -> (Option<&str>, &str) {
@@ -914,19 +847,68 @@ impl AttackDetectionConfig {
     }
 }
 
+trait Channel {
+    fn name(&self) -> &str;
+    fn events(&self) -> &[NotificationEvent];
+    fn language(&self) -> Option<&str>;
+}
+
+macro_rules! channels {
+    ($($kind:ty),*) => {$(
+        impl Channel for $kind {
+            fn name(&self) -> &str {
+                &self.name
+            }
+
+            fn events(&self) -> &[NotificationEvent] {
+                &self.events
+            }
+
+            fn language(&self) -> Option<&str> {
+                self.language.as_deref()
+            }
+        }
+
+        impl $kind {
+            #[must_use]
+            pub fn wants(&self, event: NotificationEvent, domain: Option<&str>) -> bool {
+                wants(&self.events, &self.domains, event, domain)
+            }
+        }
+    )*};
+}
+
+channels!(
+    DiscordWebhookConfig,
+    NtfyConfig,
+    EmailConfig,
+    SlackConfig,
+    MatrixConfig,
+    GenericWebhookConfig
+);
+
+fn check_languages<C: Channel>(kind: &str, channels: &[C]) -> Result<(), String> {
+    for channel in channels {
+        if let Some(language) = channel.language() {
+            crate::i18n::check_code(
+                language,
+                &format!("notifications.{kind} `{}`: language", channel.name().trim()),
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// What every channel has: a unique name and at least one event.
-fn check_channels<'a>(
-    kind: &str,
-    channels: impl ExactSizeIterator<Item = (&'a str, &'a [NotificationEvent])>,
-) -> Result<(), String> {
+fn check_channels<C: Channel>(kind: &str, channels: &[C]) -> Result<(), String> {
     if channels.len() > MAX_WEBHOOKS {
         return Err(format!(
             "notifications.{kind} holds at most {MAX_WEBHOOKS} channels"
         ));
     }
     let mut seen: Vec<&str> = Vec::new();
-    for (index, (name, events)) in channels.enumerate() {
-        let name = name.trim();
+    for (index, channel) in channels.iter().enumerate() {
+        let name = channel.name().trim();
         if name.is_empty() || name.chars().count() > MAX_WEBHOOK_NAME_CHARS {
             return Err(format!(
                 "notifications.{kind}[{index}].name must be 1 to {MAX_WEBHOOK_NAME_CHARS} characters"
@@ -941,7 +923,7 @@ fn check_channels<'a>(
             return Err(format!("notifications.{kind}: `{name}` is named twice"));
         }
         seen.push(name);
-        if events.is_empty() {
+        if channel.events().is_empty() {
             return Err(format!(
                 "notifications.{kind} `{name}`: events must name at least one event"
             ));
@@ -1060,90 +1042,18 @@ fn validate_email(email: &EmailConfig) -> Result<(), String> {
 
 pub fn validate_notifications(config: &NotificationsConfig) -> Result<(), String> {
     crate::i18n::check_code(&config.language, "notifications.language")?;
-    let channels = config
-        .discord
-        .iter()
-        .map(|hook| ("discord", &hook.name, &hook.language))
-        .chain(
-            config
-                .ntfy
-                .iter()
-                .map(|ntfy| ("ntfy", &ntfy.name, &ntfy.language)),
-        )
-        .chain(
-            config
-                .email
-                .iter()
-                .map(|email| ("email", &email.name, &email.language)),
-        )
-        .chain(
-            config
-                .slack
-                .iter()
-                .map(|slack| ("slack", &slack.name, &slack.language)),
-        )
-        .chain(
-            config
-                .matrix
-                .iter()
-                .map(|matrix| ("matrix", &matrix.name, &matrix.language)),
-        )
-        .chain(
-            config
-                .generic_webhooks
-                .iter()
-                .map(|hook| ("generic_webhooks", &hook.name, &hook.language)),
-        );
-    for (kind, name, language) in channels {
-        if let Some(language) = language {
-            crate::i18n::check_code(
-                language,
-                &format!("notifications.{kind} `{}`: language", name.trim()),
-            )?;
-        }
-    }
-    check_channels(
-        "discord",
-        config
-            .discord
-            .iter()
-            .map(|hook| (hook.name.as_str(), hook.events.as_slice())),
-    )?;
-    check_channels(
-        "ntfy",
-        config
-            .ntfy
-            .iter()
-            .map(|ntfy| (ntfy.name.as_str(), ntfy.events.as_slice())),
-    )?;
-    check_channels(
-        "email",
-        config
-            .email
-            .iter()
-            .map(|email| (email.name.as_str(), email.events.as_slice())),
-    )?;
-    check_channels(
-        "slack",
-        config
-            .slack
-            .iter()
-            .map(|slack| (slack.name.as_str(), slack.events.as_slice())),
-    )?;
-    check_channels(
-        "matrix",
-        config
-            .matrix
-            .iter()
-            .map(|matrix| (matrix.name.as_str(), matrix.events.as_slice())),
-    )?;
-    check_channels(
-        "generic_webhooks",
-        config
-            .generic_webhooks
-            .iter()
-            .map(|hook| (hook.name.as_str(), hook.events.as_slice())),
-    )?;
+    check_languages("discord", &config.discord)?;
+    check_languages("ntfy", &config.ntfy)?;
+    check_languages("email", &config.email)?;
+    check_languages("slack", &config.slack)?;
+    check_languages("matrix", &config.matrix)?;
+    check_languages("generic_webhooks", &config.generic_webhooks)?;
+    check_channels("discord", &config.discord)?;
+    check_channels("ntfy", &config.ntfy)?;
+    check_channels("email", &config.email)?;
+    check_channels("slack", &config.slack)?;
+    check_channels("matrix", &config.matrix)?;
+    check_channels("generic_webhooks", &config.generic_webhooks)?;
     validate_hooks(config)?;
     for webhook in &config.discord {
         let name = webhook.name.trim();
@@ -1504,6 +1414,144 @@ mod tests {
         assert_eq!(api.min_rps, 5000);
         assert_eq!(api.baseline_multiplier, Ratio::from_milli(4000));
         assert_eq!(detection.thresholds_for("other.example").min_rps, 200);
+    }
+
+    fn every_channel() -> NotificationsConfig {
+        serde_json::from_value(json!({
+            "discord": [{ "name": "ops", "webhook_url": URL, "events": ["attack_l7"],
+                          "domains": ["shop.example"], "mentions": ["<@&123456789012345678>"] }],
+            "ntfy": [{ "name": "phone", "topic": "ditch-alerts", "access_token": "tk-secret",
+                       "username": "u", "password": "ntfy-secret", "tags": ["warning"],
+                       "events": ["attack_l7"], "domains": ["shop.example"], "language": "pl" }],
+            "email": [{ "name": "ops-mail", "smtp_host": "smtp.example.com", "username": "alerts",
+                        "password": "smtp-secret", "from": "DitchDDoS <alerts@example.com>",
+                        "to": ["oncall@example.com"], "events": ["attack_l7"],
+                        "domains": ["shop.example"] }],
+            "slack": [{ "name": "chat", "webhook_url": "https://hooks.slack.com/services/T0/B0/SlackSecret1",
+                        "mentions": ["<!here>"], "events": ["attack_l7"], "domains": ["shop.example"] }],
+            "matrix": [{ "name": "room", "homeserver_url": "https://matrix.example.org",
+                         "access_token": "matrix-secret", "room_id": "!abc:example.org",
+                         "mentions": ["@admin:example.org"], "events": ["attack_l7"],
+                         "domains": ["shop.example"] }],
+            "generic_webhooks": [{ "name": "hook", "url": "https://hook.example/generic-secret",
+                                   "method": "PUT", "headers": { "Authorization": "header-secret" },
+                                   "secret": "hmac-secret", "events": ["attack_l7"],
+                                   "domains": ["shop.example"] }],
+        }))
+        .expect("channels")
+    }
+
+    #[test]
+    fn every_channel_prints_the_same_debug_output_without_secrets() {
+        let config = every_channel();
+        let printed = [
+            format!("{:?}", config.discord[0]),
+            format!("{:?}", config.ntfy[0]),
+            format!("{:?}", config.email[0]),
+            format!("{:?}", config.slack[0]),
+            format!("{:?}", config.matrix[0]),
+            format!("{:?}", config.generic_webhooks[0]),
+        ];
+        for line in &printed {
+            for secret in ["-secret", "SlackSecret", "abc-DEF_123"] {
+                assert!(!line.contains(secret), "{line}");
+            }
+        }
+        assert_eq!(
+            printed,
+            [
+                r#"DiscordWebhookConfig { name: "ops", webhook_url: "<redacted>", events: [AttackL7], domains: ["shop.example"], mentions: [Role("123456789012345678")], language: None }"#,
+                r#"NtfyConfig { name: "phone", server_url: "https://ntfy.sh", topic: "ditch-alerts", access_token: Some("<redacted>"), username: Some("u"), password: Some("<redacted>"), priority: High, tags: ["warning"], events: [AttackL7], domains: ["shop.example"], language: Some("pl") }"#,
+                r#"EmailConfig { name: "ops-mail", smtp_host: "smtp.example.com", smtp_port: 587, tls: Starttls, username: Some("alerts"), password: Some("<redacted>"), from: "DitchDDoS <alerts@example.com>", to: ["oncall@example.com"], events: [AttackL7], domains: ["shop.example"], language: None }"#,
+                r#"SlackConfig { name: "chat", webhook_url: "<redacted>", mentions: ["<!here>"], events: [AttackL7], domains: ["shop.example"], language: None }"#,
+                r#"MatrixConfig { name: "room", homeserver_url: "https://matrix.example.org", access_token: "<redacted>", room_id: "!abc:example.org", mentions: ["@admin:example.org"], events: [AttackL7], domains: ["shop.example"], language: None }"#,
+                r#"GenericWebhookConfig { name: "hook", url: "<redacted>", method: Put, headers: ["Authorization"], secret: Some("<redacted>"), events: [AttackL7], domains: ["shop.example"], language: None }"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn every_channel_filters_by_event_and_domain() {
+        let config = every_channel();
+        let check = |wants: &dyn Fn(NotificationEvent, Option<&str>) -> bool| {
+            assert!(wants(NotificationEvent::AttackL7, Some("SHOP.example.")));
+            assert!(wants(NotificationEvent::AttackL7, None));
+            assert!(!wants(NotificationEvent::AttackL7, Some("other.example")));
+            assert!(!wants(NotificationEvent::NodeDown, None));
+        };
+        check(&|event, domain| config.discord[0].wants(event, domain));
+        check(&|event, domain| config.ntfy[0].wants(event, domain));
+        check(&|event, domain| config.email[0].wants(event, domain));
+        check(&|event, domain| config.slack[0].wants(event, domain));
+        check(&|event, domain| config.matrix[0].wants(event, domain));
+        check(&|event, domain| config.generic_webhooks[0].wants(event, domain));
+    }
+
+    #[test]
+    fn languages_of_every_channel_are_checked_before_any_channel_list() {
+        let mut config = every_channel();
+        assert_eq!(validate_notifications(&config), Ok(()));
+
+        let kinds = [
+            "discord",
+            "ntfy",
+            "email",
+            "slack",
+            "matrix",
+            "generic_webhooks",
+        ];
+        for (index, kind) in kinds.iter().enumerate() {
+            let mut broken = config.clone();
+            let language = Some("xx".to_string());
+            match index {
+                0 => broken.discord[0].language = language,
+                1 => broken.ntfy[0].language = language,
+                2 => broken.email[0].language = language,
+                3 => broken.slack[0].language = language,
+                4 => broken.matrix[0].language = language,
+                _ => broken.generic_webhooks[0].language = language,
+            }
+            broken.discord.push(broken.discord[0].clone());
+            broken.discord[1].language = None;
+            let refused = validate_notifications(&broken).expect_err("language");
+            assert!(
+                refused.starts_with(&format!("notifications.{kind} `"))
+                    && refused.contains("`: language: `xx`"),
+                "{refused}"
+            );
+        }
+
+        config.discord[0].events.clear();
+        config.ntfy[0].name = String::new();
+        assert_eq!(
+            validate_notifications(&config),
+            Err("notifications.discord `ops`: events must name at least one event".to_string())
+        );
+        config.discord[0].events = all_events();
+        assert_eq!(
+            validate_notifications(&config),
+            Err("notifications.ntfy[0].name must be 1 to 64 characters".to_string())
+        );
+        config.ntfy[0].name = "phone".to_string();
+        for (index, kind) in kinds.iter().enumerate() {
+            let mut broken = config.clone();
+            match index {
+                0 => broken.discord.push(broken.discord[0].clone()),
+                1 => broken.ntfy.push(broken.ntfy[0].clone()),
+                2 => broken.email.push(broken.email[0].clone()),
+                3 => broken.slack.push(broken.slack[0].clone()),
+                4 => broken.matrix.push(broken.matrix[0].clone()),
+                _ => broken
+                    .generic_webhooks
+                    .push(broken.generic_webhooks[0].clone()),
+            }
+            let refused = validate_notifications(&broken).expect_err("twice");
+            assert!(
+                refused.starts_with(&format!("notifications.{kind}: `"))
+                    && refused.ends_with("is named twice"),
+                "{refused}"
+            );
+        }
     }
 
     #[test]

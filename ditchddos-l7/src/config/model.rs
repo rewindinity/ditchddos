@@ -360,17 +360,10 @@ impl Default for ReportsConfig {
     }
 }
 
-impl std::fmt::Debug for ReportsConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ReportsConfig")
-            .field("retention_days", &self.retention_days)
-            .field(
-                "ipinfo_token",
-                &self.ipinfo_token.as_ref().map(|_| "<redacted>"),
-            )
-            .finish()
-    }
-}
+redacted_debug!(ReportsConfig {
+    retention_days,
+    ipinfo_token: ipinfo_token.as_ref().map(|_| "<redacted>"),
+});
 
 impl ReportsConfig {
     pub fn validate(&self) -> Result<(), String> {
@@ -1829,26 +1822,21 @@ impl Default for PanelConfig {
     }
 }
 
-impl std::fmt::Debug for PanelConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let set = |secret: bool| if secret { "<set>" } else { "<unset>" };
-        f.debug_struct("PanelConfig")
-            .field("admin_username", &self.admin_username)
-            .field("password_hash", &set(self.password_hash.is_some()))
-            .field("totp_secret", &set(self.totp_secret.is_some()))
-            .field("totp_recovery_codes", &self.totp_recovery_codes.len())
-            .field("session_ttl_secs", &self.session_ttl_secs)
-            .field("host", &self.host)
-            .field("tls", &self.tls)
-            .field("appearance", &self.appearance)
-            .field("api_tokens", &self.api_tokens.len())
-            .field("backups", &self.backups)
-            .field("passkeys", &self.passkeys.len())
-            .field("allowed_networks", &self.allowed_networks)
-            .field("http3", &self.http3)
-            .finish()
-    }
-}
+redacted_debug!(PanelConfig {
+    admin_username,
+    password_hash: password_hash.as_ref().map_or("<unset>", |_| "<set>"),
+    totp_secret: totp_secret.as_ref().map_or("<unset>", |_| "<set>"),
+    totp_recovery_codes: totp_recovery_codes.len(),
+    session_ttl_secs,
+    host,
+    tls,
+    appearance,
+    api_tokens: api_tokens.len(),
+    backups,
+    passkeys: passkeys.len(),
+    allowed_networks,
+    http3,
+});
 
 /// Relative paths resolve against the base directory.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2501,6 +2489,42 @@ mod tests {
         ] {
             assert!(parse(broken.clone()).is_err(), "{broken}");
         }
+    }
+
+    #[test]
+    fn panel_and_reports_print_the_same_debug_output() {
+        let panel = PanelConfig {
+            password_hash: Some("pbkdf2-sha256$1$aa$bb".into()),
+            totp_secret: Some("JBSWY3DPEHPK3PXP".into()),
+            totp_recovery_codes: vec!["code".into(); 3],
+            ..PanelConfig::default()
+        };
+        let reports = ReportsConfig {
+            ipinfo_token: Some("ipinfo-secret".into()),
+            ..ReportsConfig::default()
+        };
+
+        let printed = [
+            format!("{panel:?}"),
+            format!("{:?}", PanelConfig::default()),
+            format!("{reports:?}"),
+            format!("{:?}", ReportsConfig::default()),
+        ];
+        let panel_tail = r#"session_ttl_secs: 43200, host: None, tls: None, appearance: PanelAppearance { theme: Dark, accent: Orange, language: None }, api_tokens: 0, backups: BackupScheduleConfig { every_hours: 0, keep: 14, include_sets: true, include_templates: true }, passkeys: 0, allowed_networks: [], http3: false }"#;
+        assert_eq!(
+            printed,
+            [
+                format!(
+                    r#"PanelConfig {{ admin_username: "admin", password_hash: "<set>", totp_secret: "<set>", totp_recovery_codes: 3, {panel_tail}"#
+                ),
+                format!(
+                    r#"PanelConfig {{ admin_username: "admin", password_hash: "<unset>", totp_secret: "<unset>", totp_recovery_codes: 0, {panel_tail}"#
+                ),
+                r#"ReportsConfig { retention_days: 90, ipinfo_token: Some("<redacted>") }"#
+                    .to_string(),
+                "ReportsConfig { retention_days: 90, ipinfo_token: None }".to_string(),
+            ]
+        );
     }
 
     #[test]

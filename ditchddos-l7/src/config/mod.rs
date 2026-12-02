@@ -63,6 +63,28 @@ macro_rules! settings_with_override {
     };
 }
 
+/// Writes a `Debug` that names every field, so that a new one, possibly a secret, cannot be added
+/// without deciding how it prints. `field: expr` prints the expression instead of the value.
+macro_rules! redacted_debug {
+    (@shown $field:ident) => {
+        $field
+    };
+    (@shown $field:ident, $shown:expr) => {
+        $shown
+    };
+    ($kind:ident { $($field:ident $(: $shown:expr)?),* $(,)? }) => {
+        impl std::fmt::Debug for $kind {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                let Self { $($field),* } = self;
+                $(let _ = $field;)*
+                f.debug_struct(stringify!($kind))
+                    $(.field(stringify!($field), &redacted_debug!(@shown $field $(, $shown)?)))*
+                    .finish()
+            }
+        }
+    };
+}
+
 pub mod agents;
 pub mod api;
 pub mod crs;

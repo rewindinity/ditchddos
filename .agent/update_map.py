@@ -194,6 +194,13 @@ def rust_items(text):
                 stack.append("skip")
                 i = sm.end()
                 continue
+            elif ctx == "mod" and (cm := re.compile(r"channels!\(([\w\s,]*)\);").match(clean, i)):
+                line = line_of(text, i)
+                for name in re.findall(r"\w+", cm.group(1)):
+                    out.append((line, f"impl {name} (channels!)"))
+                    out.append((line, "  fn wants(&self, event: NotificationEvent, domain: Option<&str>) -> bool"))
+                i = cm.end()
+                continue
             elif clean.startswith("#[", i) or clean.startswith("#![", i):
                 pass
             elif ctx in ("mod", "impl", "trait") and clean[i:i + 1] not in ("", "\n"):
