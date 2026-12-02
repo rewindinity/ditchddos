@@ -525,75 +525,75 @@ L255 enum CronZone
 L264 enum FeedSchedule
 
 ### ditchddos-l7/src/config/firewall.rs
-L7 const DEFAULT_CONFIRM_SECS: u64
-L8 const MAX_CONFIRM_SECS: u64
-L9 const DEFAULT_FLOW_TTL_SECS: u64
-L10 const MAX_FIREWALL_RULES: usize
-L12 const MAX_SCOPED_PORTS: u32
-L13 const MAX_SOURCE_ENTRIES: usize
-L14 const MAX_SERVICES: usize
-L18 enum FirewallMode
-L30 enum FirewallProto
-L36 impl FirewallProto
-  L38 const fn tcp(self) -> bool
-  L43 const fn udp(self) -> bool
-L51 enum IcmpPolicy
-L61 struct PortRange
-L66 impl PortRange
-  L68 const fn single(port: u16) -> Self
-  L76 const fn contains(self, port: u16) -> bool
-  L81 const fn len(self) -> u32
-  L86 const fn is_empty(self) -> bool
-  L90 fn ports(self) -> impl Iterator<Item = u16>
-  L96 fn parse(text: &str) -> Result<Self, String>
-L159 struct FirewallRule
-L173 struct FirewallConfig
-L203 impl FirewallConfig
-  L206 fn enforced(&self) -> bool
-  L211 fn pending(&self) -> bool
-  L218 fn is_stricter(&self, next: &Self) -> bool
-L260 struct AlwaysOpen
-L286 fn would_pass(firewall: &FirewallConfig, open: &AlwaysOpen, source: IpAddr, port: u16, tcp: bool) -> bool
-L330 fn validate_firewall(config: &FirewallConfig, open: &AlwaysOpen) -> Result<(), String>
-L404 enum DnsRole
-L413 struct WireguardService
-L422 struct DnsService
-L437 struct FtpService
-L451 struct ConnectionMeter
-L490 struct SshService
-L513 impl SshService
-  L515 const fn meter(&self) -> ConnectionMeter
-L530 struct ProtocolsConfig
-L566 impl ProtocolsConfig
-  L568 fn is_empty(&self) -> bool
-  L577 fn open_ports(&self) -> (Vec<u16>, Vec<u16>)
-L634 fn validate_protocols(config: &ProtocolsConfig) -> Result<(), String>
+L8 const DEFAULT_CONFIRM_SECS: u64
+L9 const MAX_CONFIRM_SECS: u64
+L10 const DEFAULT_FLOW_TTL_SECS: u64
+L11 const MAX_FIREWALL_RULES: usize
+L13 const MAX_SCOPED_PORTS: u32
+L14 const MAX_SOURCE_ENTRIES: usize
+L15 const MAX_SERVICES: usize
+L19 enum FirewallMode
+L31 enum FirewallProto
+L37 impl FirewallProto
+  L39 const fn tcp(self) -> bool
+  L44 const fn udp(self) -> bool
+L52 enum IcmpPolicy
+L62 struct PortRange
+L67 impl PortRange
+  L69 const fn single(port: u16) -> Self
+  L77 const fn contains(self, port: u16) -> bool
+  L82 const fn len(self) -> u32
+  L87 const fn is_empty(self) -> bool
+  L91 fn ports(self) -> impl Iterator<Item = u16>
+  L97 fn parse(text: &str) -> Result<Self, String>
+L160 struct FirewallRule
+L174 struct FirewallConfig
+L217 impl FirewallConfig
+  L220 fn enforced(&self) -> bool
+  L225 fn pending(&self) -> bool
+  L232 fn is_stricter(&self, next: &Self) -> bool
+L267 struct AlwaysOpen
+L292 fn would_pass(firewall: &FirewallConfig, open: &AlwaysOpen, source: IpAddr, port: u16, tcp: bool) -> bool
+L333 fn validate_firewall(config: &FirewallConfig, open: &AlwaysOpen) -> Result<(), String>
+L407 enum DnsRole
+L416 struct WireguardService
+L425 struct DnsService
+L440 struct FtpService
+L454 struct ConnectionMeter
+L493 struct SshService
+L516 impl SshService
+  L518 const fn meter(&self) -> ConnectionMeter
+L533 struct ProtocolsConfig
+L569 impl ProtocolsConfig
+  L571 fn is_empty(&self) -> bool
+  L580 fn open_ports(&self) -> (Vec<u16>, Vec<u16>)
+L637 fn validate_protocols(config: &ProtocolsConfig) -> Result<(), String>
 
 ### ditchddos-l7/src/config/mod.rs
-L57 enum ConfigError
-L113 type ConfigCheck
-L117 const RETIRED_KEYS: &[&str]
-L134 fn parse_reporting_unknown<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<(T, Vec<String>), serde_json::Error>
-L149 fn warn_unknown_keys(unknown: &[String], origin: &str)
-L155 (crate) fn generate_server_secret() -> Result<String, ConfigError>
-L170 struct ConfigEngine
-L177 impl ConfigEngine
-  L179 async fn load_or_init(config_path: impl Into<PathBuf>) -> Result<Self, ConfigError>
-  L202 fn load_or_init_local(config_path: impl Into<PathBuf>) -> Result<Self, ConfigError>
-  L235 fn subscribe(&self) -> watch::Receiver<()>
-  L242 fn load(&self) -> Guard<Arc<DitchConfig>>
-  L248 fn snapshot(&self) -> Arc<DitchConfig>
-  L254 fn find_domain<'a>(&self, config: &'a Arc<DitchConfig>, host: &str) -> Option<&'a DomainConfig>
-  L263 (crate) fn domain_index(&self, config: &Arc<DitchConfig>) -> Arc<DomainIndex>
-  L268 fn config_path(&self) -> &Path
-  L273 fn save_local(&self, new_config: DitchConfig) -> Result<Arc<DitchConfig>, ConfigError>
-  L284 async fn save(&self, new_config: DitchConfig) -> Result<Arc<DitchConfig>, ConfigError>
-  L305 async fn reload(&self, check: &ConfigCheck) -> Result<Arc<DitchConfig>, ConfigError>
-  L367 async fn refresh_from_database(&self, check: &ConfigCheck) -> Result<Option<Arc<DitchConfig>>, ConfigError>
-  L402 fn read_file(path: &Path) -> Result<DitchConfig, ConfigError>
-  L407 fn write_file(path: &Path, config: &DitchConfig) -> Result<(), ConfigError>
-  L430 async fn sync_with_postgres_if_configured(&self) -> Result<(), ConfigError>
-  L464 fn read_file_reporting(path: &Path) -> Result<(DitchConfig, Vec<String>), ConfigError>
+L122 enum ConfigError
+L178 type ConfigCheck
+L182 const RETIRED_KEYS: &[&str]
+L199 fn parse_reporting_unknown<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<(T, Vec<String>), serde_json::Error>
+L214 fn warn_unknown_keys(unknown: &[String], origin: &str)
+L220 (crate) fn generate_server_secret() -> Result<String, ConfigError>
+L235 struct ConfigEngine
+L242 impl ConfigEngine
+  L244 async fn load_or_init(config_path: impl Into<PathBuf>) -> Result<Self, ConfigError>
+  L267 fn load_or_init_local(config_path: impl Into<PathBuf>) -> Result<Self, ConfigError>
+  L300 fn subscribe(&self) -> watch::Receiver<()>
+  L307 fn load(&self) -> Guard<Arc<DitchConfig>>
+  L313 fn snapshot(&self) -> Arc<DitchConfig>
+  L319 fn find_domain<'a>(&self, config: &'a Arc<DitchConfig>, host: &str) -> Option<&'a DomainConfig>
+  L328 (crate) fn domain_index(&self, config: &Arc<DitchConfig>) -> Arc<DomainIndex>
+  L333 fn config_path(&self) -> &Path
+  L338 fn save_local(&self, new_config: DitchConfig) -> Result<Arc<DitchConfig>, ConfigError>
+  L349 async fn save(&self, new_config: DitchConfig) -> Result<Arc<DitchConfig>, ConfigError>
+  L370 async fn reload(&self, check: &ConfigCheck) -> Result<Arc<DitchConfig>, ConfigError>
+  L432 async fn refresh_from_database(&self, check: &ConfigCheck) -> Result<Option<Arc<DitchConfig>>, ConfigError>
+  L467 fn read_file(path: &Path) -> Result<DitchConfig, ConfigError>
+  L472 fn write_file(path: &Path, config: &DitchConfig) -> Result<(), ConfigError>
+  L495 async fn sync_with_postgres_if_configured(&self) -> Result<(), ConfigError>
+  L529 fn read_file_reporting(path: &Path) -> Result<(DitchConfig, Vec<String>), ConfigError>
 
 ### ditchddos-l7/src/config/model.rs
 L9 fn normalize_domain(input: &str) -> Cow<'_, str>
@@ -681,48 +681,48 @@ L1372 struct PathFilterConfig
 L1385 struct InjectionConfig
 L1422 const MAX_LFI_BODY_BYTES: u64
 L1426 struct LfiConfig
-L1453 struct ScanProtectionConfig
-L1474 struct ScanProtectionOverride
-L1485 impl ScanProtectionOverride
-  L1487 fn resolve(&self, global: &ScanProtectionConfig) -> ScanProtectionConfig
-  L1497 fn is_empty(&self) -> bool
-L1502 impl ScanProtectionConfig
-  L1503 fn validate(&self, scope: &str) -> Result<(), String>
-L1515 struct RateLimitConfig
-L1526 struct PathRateLimitRule
-L1553 enum ErrorPageConfig
-L1593 enum ChallengeType
-L1606 impl ChallengeType
-  L1607 const ALL: [Self; 7]
-  L1618 const fn as_str(self) -> &'static str
-  L1632 const fn id(self) -> u8
-  L1645 fn from_id(id: u8) -> Option<Self>
-L1654 struct ChallengeTiers(Vec<Vec<ChallengeType>>)
-L1656 impl ChallengeTiers
-  L1658 fn rank(&self, kind: ChallengeType) -> usize
-L1723 struct ChallengeConfig
-L1744 impl ChallengeConfig
-  L1746 fn satisfies(&self, solved: ChallengeType, demanded: ChallengeType) -> bool
-  L1752 fn usable_turnstile_keys<'a>(&'a self) -> Option<(&'a str, &'a str)>
-L1781 enum TelemetryMode
-L1790 struct TelemetryConfig
-L1814 const DEFAULT_ADMIN_USERNAME: &str
-L1820 struct PanelConfig
-L1892 struct CertPairConfig
-L1912 enum PanelTlsConfig
-L1972 const MIN_METRICS_TOKEN_BYTES: usize
-L1978 struct MetricsConfig
-L1998 enum LogFormat
-L2007 struct LoggingConfig
-L2011 const MIN_CLUSTER_API_KEY_BYTES: usize
-L2015 struct ClusterConfig
-L2060 struct ClusterTlsConfig
-L2069 struct XdpConfig
-L2127 fn default_internal_interfaces() -> Vec<String>
-L2138 fn clean_interface_patterns(patterns: Vec<String>) -> Result<Vec<String>, String>
-L2167 fn interface_matches(patterns: &[String], name: &str) -> bool
-L2176 impl XdpConfig
-  L2178 fn effective_limits(&self) -> Option<super::XdpLimitsConfig>
+L1450 struct ScanProtectionConfig (settings_with_override!)
+L1450 struct ScanProtectionOverride (settings_with_override!)
+L1450 impl ScanProtectionOverride
+  L1450 fn resolve(&self, base: &ScanProtectionConfig) -> ScanProtectionConfig
+  L1450 fn is_empty(&self) -> bool
+L1465 impl ScanProtectionConfig
+  L1466 fn validate(&self, scope: &str) -> Result<(), String>
+L1478 struct RateLimitConfig
+L1489 struct PathRateLimitRule
+L1516 enum ErrorPageConfig
+L1556 enum ChallengeType
+L1569 impl ChallengeType
+  L1570 const ALL: [Self; 7]
+  L1581 const fn as_str(self) -> &'static str
+  L1595 const fn id(self) -> u8
+  L1608 fn from_id(id: u8) -> Option<Self>
+L1617 struct ChallengeTiers(Vec<Vec<ChallengeType>>)
+L1619 impl ChallengeTiers
+  L1621 fn rank(&self, kind: ChallengeType) -> usize
+L1686 struct ChallengeConfig
+L1707 impl ChallengeConfig
+  L1709 fn satisfies(&self, solved: ChallengeType, demanded: ChallengeType) -> bool
+  L1715 fn usable_turnstile_keys<'a>(&'a self) -> Option<(&'a str, &'a str)>
+L1744 enum TelemetryMode
+L1753 struct TelemetryConfig
+L1777 const DEFAULT_ADMIN_USERNAME: &str
+L1783 struct PanelConfig
+L1855 struct CertPairConfig
+L1875 enum PanelTlsConfig
+L1935 const MIN_METRICS_TOKEN_BYTES: usize
+L1941 struct MetricsConfig
+L1961 enum LogFormat
+L1970 struct LoggingConfig
+L1974 const MIN_CLUSTER_API_KEY_BYTES: usize
+L1978 struct ClusterConfig
+L2023 struct ClusterTlsConfig
+L2032 struct XdpConfig
+L2090 fn default_internal_interfaces() -> Vec<String>
+L2101 fn clean_interface_patterns(patterns: Vec<String>) -> Result<Vec<String>, String>
+L2130 fn interface_matches(patterns: &[String], name: &str) -> bool
+L2139 impl XdpConfig
+  L2141 fn effective_limits(&self) -> Option<super::XdpLimitsConfig>
 
 ### ditchddos-l7/src/config/notify.rs
 L22 struct NotificationsConfig
@@ -837,26 +837,31 @@ L17 impl Factor
 L36 enum ApiPathsAction
 L46 enum NewClientPolicy
 L53 struct BypassPath
-L138 enum UnderAttackSynProxy
-L148 struct XdpUnderAttackConfig
-L157 fn validate_under_attack(settings: &UnderAttackConfig, name: &str) -> Result<(), String>
+L58 struct UnderAttackConfig (settings_with_override!)
+L58 struct UnderAttackOverride (settings_with_override!)
+L58 impl UnderAttackOverride
+  L58 fn resolve(&self, base: &UnderAttackConfig) -> UnderAttackConfig
+  L58 fn is_empty(&self) -> bool
+L105 enum UnderAttackSynProxy
+L115 struct XdpUnderAttackConfig
+L124 fn validate_under_attack(settings: &UnderAttackConfig, name: &str) -> Result<(), String>
 
 ### ditchddos-l7/src/config/xdp.rs
 L4 const DEFAULT_AMP_PORTS: [u16; 31]
 L10 const MAX_V6_EXTENSIONS: u64
 L12 const MAX_AUTO_BAN_SECS: u64
-L21 struct XdpLimitsConfig
-L79 struct XdpLimitsOverride
-L123 impl XdpLimitsOverride
-  L125 fn is_empty(&self) -> bool
-  L130 fn apply(&self, base: &XdpLimitsConfig) -> XdpLimitsConfig
-L164 fn effective_limits(shared: Option<&XdpLimitsConfig>, node: Option<&XdpLimitsOverride>) -> Option<XdpLimitsConfig>
-L178 fn validate_limits(limits: &XdpLimitsConfig, name: &str) -> Result<(), String>
-L244 enum SynProxyMode
-L254 struct SynProxyConfig
-L291 struct XdpQuicConfig
-L323 fn validate_synproxy(config: &SynProxyConfig) -> Result<(), String>
-L352 fn validate_quic(config: &XdpQuicConfig) -> Result<(), String>
+L18 struct XdpLimitsConfig (settings_with_override!)
+L18 struct XdpLimitsOverride (settings_with_override!)
+L18 impl XdpLimitsOverride
+  L18 fn apply(&self, base: &XdpLimitsConfig) -> XdpLimitsConfig
+  L18 fn is_empty(&self) -> bool
+L57 fn effective_limits(shared: Option<&XdpLimitsConfig>, node: Option<&XdpLimitsOverride>) -> Option<XdpLimitsConfig>
+L71 fn validate_limits(limits: &XdpLimitsConfig, name: &str) -> Result<(), String>
+L137 enum SynProxyMode
+L147 struct SynProxyConfig
+L184 struct XdpQuicConfig
+L216 fn validate_synproxy(config: &SynProxyConfig) -> Result<(), String>
+L245 fn validate_quic(config: &XdpQuicConfig) -> Result<(), String>
 
 ### ditchddos-l7/src/config_check.rs
 L19 fn validate_config(config: &DitchConfig) -> Result<(), String>

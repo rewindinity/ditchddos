@@ -55,46 +55,13 @@ pub struct BypassPath {
     pub pattern: String,
 }
 
-/// Writes the global block and the per-domain override from one field list, so that the two
-/// cannot drift apart.
-macro_rules! under_attack_settings {
-    ($($(#[$doc:meta])* $field:ident: $kind:ty = $default:expr,)*) => {
-        #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-        #[serde(default, deny_unknown_fields)]
-        pub struct UnderAttackConfig {
-            $($(#[$doc])* pub $field: $kind,)*
-        }
-
-        impl Default for UnderAttackConfig {
-            fn default() -> Self {
-                Self { $($field: $default,)* }
-            }
-        }
-
-        /// A domain's departures from the global `under_attack` block, field by field.
-        #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-        #[serde(default, deny_unknown_fields)]
-        pub struct UnderAttackOverride {
-            $(#[serde(skip_serializing_if = "Option::is_none")] pub $field: Option<$kind>,)*
-        }
-
-        impl UnderAttackOverride {
-            #[must_use]
-            pub fn resolve(&self, global: &UnderAttackConfig) -> UnderAttackConfig {
-                UnderAttackConfig {
-                    $($field: self.$field.clone().unwrap_or_else(|| global.$field.clone()),)*
-                }
-            }
-
-            #[must_use]
-            pub fn is_empty(&self) -> bool {
-                true $(&& self.$field.is_none())*
-            }
-        }
-    };
-}
-
-under_attack_settings! {
+settings_with_override! {
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct UnderAttackConfig;
+    /// A domain's departures from the global `under_attack` block, field by field.
+    #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct UnderAttackOverride;
+    pub fn resolve;
     /// Turns the mode on when the attack detector opens an L7 incident for the domain.
     auto: bool = true,
     /// Also when it opens an L3 incident on the node.
@@ -243,6 +210,34 @@ mod tests {
         assert_eq!(resolved.rate_limit_factor, Factor(0.25));
         assert!(UnderAttackOverride::default().is_empty());
         assert!(serde_json::from_str::<UnderAttackOverride>(r#"{ "autto": true }"#).is_err());
+    }
+
+    #[test]
+    fn an_override_carrying_every_field_resolves_to_exactly_those_values() {
+        let wanted = UnderAttackConfig {
+            auto: false,
+            bypass_sets: vec!["office".to_owned()],
+            ..UnderAttackConfig::default()
+        };
+        let domain: UnderAttackOverride =
+            serde_json::from_value(serde_json::to_value(&wanted).expect("json")).expect("json");
+        let global = UnderAttackConfig {
+            auto: true,
+            min_active_secs: 1,
+            bypass_sets: Vec::new(),
+            ..UnderAttackConfig::default()
+        };
+
+        assert_eq!(domain.resolve(&global), wanted);
+        assert!(!domain.is_empty());
+        assert_eq!(
+            serde_json::to_value(&domain).expect("json"),
+            serde_json::to_value(&wanted).expect("json")
+        );
+        assert_eq!(
+            serde_json::to_string(&UnderAttackOverride::default()).expect("json"),
+            "{}"
+        );
     }
 
     #[test]

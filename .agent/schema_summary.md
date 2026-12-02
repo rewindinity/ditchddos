@@ -299,18 +299,18 @@ Root is `DitchConfig`. Fields are `name: Type`; `[rename_all=...]` etc. are serd
 - enum CronZone [rename_all=snake_case] (L253): Utc | Local
 
 ### ditchddos-l7/src/config/firewall.rs
-- enum FirewallMode [rename_all=snake_case] (L16): NoBlock | AllowSelected | DenySelected
-- enum FirewallProto [rename_all=snake_case] (L28): Tcp | Udp | TcpUdp
-- enum IcmpPolicy [rename_all=snake_case] (L49): Allow | Limit | Deny
-- struct FirewallRule (L157): {proto: FirewallProto, ports: PortRange, sources: Vec<String>, comment: String}
-- struct FirewallConfig (L171): {mode: FirewallMode, ssh_port: Option<u16>, rules: Vec<FirewallRule>, admin_networks: Vec<String>, icmp: IcmpPolicy, confirm_secs: u64, flow_ttl_secs: u64}
-- enum DnsRole [rename_all=snake_case] (L402): Authoritative | Resolver
-- struct WireguardService (L411): {port: u16, peers: Vec<String>}
-- struct DnsService (L420): {port: u16, role: DnsRole, clients: Vec<String>}
-- struct FtpService (L435): {control_port: u16, passive_ports: Option<PortRange>}
-- struct ConnectionMeter (L449): {new_per_min: u64, burst: u64, ban_after: u64, ban_window_secs: u64, ban_secs: u64}
-- struct SshService (L488): {port: u16, new_per_min: u64, burst: u64, ban_after: u64, ban_window_secs: u64, ban_secs: u64}
-- struct ProtocolsConfig (L528): {wireguard: Vec<WireguardService>, wireguard_handshake_pps: u64, wireguard_handshake_burst: u64, dns: Vec<DnsService>, dns_query_pps: u64, dns_query_burst: u64, dns_drop_any: bool, ftp: Vec<FtpService>, ftp_meter: ConnectionMeter, ssh: Option<SshService>}
+- enum FirewallMode [rename_all=snake_case] (L17): NoBlock | AllowSelected | DenySelected
+- enum FirewallProto [rename_all=snake_case] (L29): Tcp | Udp | TcpUdp
+- enum IcmpPolicy [rename_all=snake_case] (L50): Allow | Limit | Deny
+- struct FirewallRule (L158): {proto: FirewallProto, ports: PortRange, sources: Vec<String>, comment: String}
+- struct FirewallConfig (L172): {mode: FirewallMode, ssh_port: Option<u16>, rules: Vec<FirewallRule>, admin_networks: Vec<String>, icmp: IcmpPolicy, confirm_secs: u64, flow_ttl_secs: u64}
+- enum DnsRole [rename_all=snake_case] (L405): Authoritative | Resolver
+- struct WireguardService (L414): {port: u16, peers: Vec<String>}
+- struct DnsService (L423): {port: u16, role: DnsRole, clients: Vec<String>}
+- struct FtpService (L438): {control_port: u16, passive_ports: Option<PortRange>}
+- struct ConnectionMeter (L452): {new_per_min: u64, burst: u64, ban_after: u64, ban_window_secs: u64, ban_secs: u64}
+- struct SshService (L491): {port: u16, new_per_min: u64, burst: u64, ban_after: u64, ban_window_secs: u64, ban_secs: u64}
+- struct ProtocolsConfig (L531): {wireguard: Vec<WireguardService>, wireguard_handshake_pps: u64, wireguard_handshake_burst: u64, dns: Vec<DnsService>, dns_query_pps: u64, dns_query_burst: u64, dns_drop_any: bool, ftp: Vec<FtpService>, ftp_meter: ConnectionMeter, ssh: Option<SshService>}
 
 ### ditchddos-l7/src/config/model.rs
 - struct DitchConfig (L51): {setup_completed: bool, role: Option<RoleConfig>, database_config_url: Option<String>, config_poll_secs: u64, node_id: String, server_secret_key: String, listeners: ListenerConfig, ipv6: Ipv6Config, reports: ReportsConfig, global_cache_max_bytes: u64, cache: super::NodeCacheConfig, telemetry: TelemetryConfig, cluster: ClusterConfig, panel: PanelConfig, metrics: MetricsConfig, logging: LoggingConfig, xdp: XdpConfig, acme: AcmeConfig, notifications: super::NotificationsConfig, event_export: super::EventExportConfig, crs_feed: super::CrsFeedConfig, feeds: super::FeedsConfig, agents: super::AgentsConfig, under_attack: super::UnderAttackConfig, threats: super::ThreatsConfig, scan_protection: ScanProtectionConfig, page_language: String, ja4_tool_fingerprints: Vec<String>, allow_private_outbound: bool, domains: Vec<DomainConfig>}
@@ -352,24 +352,24 @@ Root is `DitchConfig`. Fields are `name: Type`; `[rename_all=...]` etc. are serd
 - struct PathFilterConfig (L1370): {builtin_security_filters: bool, builtin_action: RuleAction, custom_rules: Vec<CustomPathRule>, lfi: LfiConfig, sqli: InjectionConfig, xss: InjectionConfig}
 - struct InjectionConfig (L1383): {enabled: bool, action: RuleAction, inspect_path: bool, inspect_query: bool, inspect_cookies: bool, inspect_form_body_bytes: u64}
 - struct LfiConfig (L1424): {enabled: bool, action: RuleAction, inspect_query: bool, inspect_form_body_bytes: u64, inspect_cookies: bool, extra_targets: Vec<String>}
-- struct ScanProtectionConfig (L1451): {enabled: bool, threshold: u64, window_secs: u64, ban_secs: u64}
-- struct ScanProtectionOverride (L1472): {enabled: Option<bool>, threshold: Option<u64>, window_secs: Option<u64>, ban_secs: Option<u64>}
-- struct RateLimitConfig (L1513): {enabled: bool, window_secs: u64, soft_limit_requests: u64, soft_limit_action: RuleAction, hard_limit_requests: u64, hard_limit_ban_secs: u64, path_rules: Vec<PathRateLimitRule>}
-- struct PathRateLimitRule (L1525): {id: String, match_type: PathMatchType, pattern: String, window_secs: u64, soft_limit_requests: u64, soft_limit_action: RuleAction, hard_limit_requests: u64, hard_limit_ban_secs: u64}
-- enum ErrorPageConfig [rename_all=snake_case] [tag=mode] (L1551): EmptyBody | DefaultTemplate | CustomHtml
-- enum ChallengeType [rename_all=snake_case] (L1591): JsPow | TotalBasic | Math | Color | Balloons | Turnstile | Managed
+- struct ScanProtectionConfig (settings_with_override!, L1453): {enabled: bool, threshold: u64, window_secs: u64, ban_secs: u64}
+- struct ScanProtectionOverride (settings_with_override!, L1456): {enabled: Option<bool>, threshold: Option<u64>, window_secs: Option<u64>, ban_secs: Option<u64>}
+- struct RateLimitConfig (L1476): {enabled: bool, window_secs: u64, soft_limit_requests: u64, soft_limit_action: RuleAction, hard_limit_requests: u64, hard_limit_ban_secs: u64, path_rules: Vec<PathRateLimitRule>}
+- struct PathRateLimitRule (L1488): {id: String, match_type: PathMatchType, pattern: String, window_secs: u64, soft_limit_requests: u64, soft_limit_action: RuleAction, hard_limit_requests: u64, hard_limit_ban_secs: u64}
+- enum ErrorPageConfig [rename_all=snake_case] [tag=mode] (L1514): EmptyBody | DefaultTemplate | CustomHtml
+- enum ChallengeType [rename_all=snake_case] (L1554): JsPow | TotalBasic | Math | Color | Balloons | Turnstile | Managed
 - struct ChallengeTiers: (tuple)
-- struct ChallengeConfig (L1721): {active_type: ChallengeType, pow_first_tier: bool, tiers: ChallengeTiers, clearance_strict_transport: bool, clearance_cookie_ttl_secs: u64, pow_difficulty_zeros: u8, min_solve_time_ms: u64, turnstile_site_key: Option<String>, turnstile_secret_key: Option<String>, page_language: Option<String>, managed_fallback: ChallengeType}
-- enum TelemetryMode [rename_all=snake_case] (L1779): Off | Overall | Full
-- struct TelemetryConfig (L1788): {mode: TelemetryMode, postgres_url: Option<String>, overall_retention_hours: u32, full_retention_hours: u32, channel_capacity: usize}
-- struct PanelConfig (L1818): {admin_username: String, password_hash: Option<String>, totp_secret: Option<String>, totp_recovery_codes: Vec<String>, session_ttl_secs: u64, host: Option<String>, tls: Option<PanelTlsConfig>, appearance: super::PanelAppearance, api_tokens: Vec<super::ApiTokenConfig>, backups: super::BackupScheduleConfig, passkeys: Vec<super::PasskeyConfig>, allowed_networks: Vec<String>, http3: bool}
-- struct CertPairConfig (L1891): {cert_path: PathBuf, key_path: PathBuf}
-- struct MetricsConfig (L1976): {enabled: bool, bind: String, bearer_token: Option<String>, tls: Option<CertPairConfig>}
-- enum LogFormat [rename_all=lowercase] (L1996): Text | Json
-- struct LoggingConfig (L2005): {format: LogFormat}
-- struct ClusterConfig (L2013): {api_key: Option<String>, worker_nodes: Vec<String>, api_bind: String, sync_interval_secs: u64, tls: Option<ClusterTlsConfig>, allowed_networks: Vec<String>, peer_scopes: std::collections::BTreeMap<String, Vec<super::SyncScope>>, accept: Option<Vec<super::SyncScope>>, local_paths: Vec<String>}
-- struct ClusterTlsConfig (L2058): {cert_path: Option<PathBuf>, key_path: Option<PathBuf>, ca_path: Option<PathBuf>}
-- struct XdpConfig (L2067): {bpf_pin_dir: PathBuf, preset_ditchddos: bool, preset_ratelimit: bool, preset_geoblock: bool, preset_malicious: bool, preset_anti_amp: bool, preset_tls_anomaly: bool, preset_quic_anomaly: bool, preset_synflood: bool, preset_icmp: bool, preset_fragment: bool, preset_l4_anomaly: bool, preset_byte_rate: bool, xdp_geoblock_sets: Vec<String>, xdp_geoblock_pass_sets: Vec<String>, xdp_malicious_sets: Vec<String>, xdp_malicious_pass_sets: Vec<String>, preset_asn: bool, xdp_asn_sets: Vec<String>, xdp_asn_pass_sets: Vec<String>, trusted_networks: Vec<String>, persist_bans_longer_than_secs: u64, limits: Option<super::XdpLimitsConfig>, node_limits: Option<super::XdpLimitsOverride>, synproxy: super::SynProxyConfig, quic: super::XdpQuicConfig, under_attack: super::XdpUnderAttackConfig, firewall: Option<super::FirewallConfig>, protocols: Option<super::ProtocolsConfig>, internal_interfaces: Vec<String>}
+- struct ChallengeConfig (L1684): {active_type: ChallengeType, pow_first_tier: bool, tiers: ChallengeTiers, clearance_strict_transport: bool, clearance_cookie_ttl_secs: u64, pow_difficulty_zeros: u8, min_solve_time_ms: u64, turnstile_site_key: Option<String>, turnstile_secret_key: Option<String>, page_language: Option<String>, managed_fallback: ChallengeType}
+- enum TelemetryMode [rename_all=snake_case] (L1742): Off | Overall | Full
+- struct TelemetryConfig (L1751): {mode: TelemetryMode, postgres_url: Option<String>, overall_retention_hours: u32, full_retention_hours: u32, channel_capacity: usize}
+- struct PanelConfig (L1781): {admin_username: String, password_hash: Option<String>, totp_secret: Option<String>, totp_recovery_codes: Vec<String>, session_ttl_secs: u64, host: Option<String>, tls: Option<PanelTlsConfig>, appearance: super::PanelAppearance, api_tokens: Vec<super::ApiTokenConfig>, backups: super::BackupScheduleConfig, passkeys: Vec<super::PasskeyConfig>, allowed_networks: Vec<String>, http3: bool}
+- struct CertPairConfig (L1854): {cert_path: PathBuf, key_path: PathBuf}
+- struct MetricsConfig (L1939): {enabled: bool, bind: String, bearer_token: Option<String>, tls: Option<CertPairConfig>}
+- enum LogFormat [rename_all=lowercase] (L1959): Text | Json
+- struct LoggingConfig (L1968): {format: LogFormat}
+- struct ClusterConfig (L1976): {api_key: Option<String>, worker_nodes: Vec<String>, api_bind: String, sync_interval_secs: u64, tls: Option<ClusterTlsConfig>, allowed_networks: Vec<String>, peer_scopes: std::collections::BTreeMap<String, Vec<super::SyncScope>>, accept: Option<Vec<super::SyncScope>>, local_paths: Vec<String>}
+- struct ClusterTlsConfig (L2021): {cert_path: Option<PathBuf>, key_path: Option<PathBuf>, ca_path: Option<PathBuf>}
+- struct XdpConfig (L2030): {bpf_pin_dir: PathBuf, preset_ditchddos: bool, preset_ratelimit: bool, preset_geoblock: bool, preset_malicious: bool, preset_anti_amp: bool, preset_tls_anomaly: bool, preset_quic_anomaly: bool, preset_synflood: bool, preset_icmp: bool, preset_fragment: bool, preset_l4_anomaly: bool, preset_byte_rate: bool, xdp_geoblock_sets: Vec<String>, xdp_geoblock_pass_sets: Vec<String>, xdp_malicious_sets: Vec<String>, xdp_malicious_pass_sets: Vec<String>, preset_asn: bool, xdp_asn_sets: Vec<String>, xdp_asn_pass_sets: Vec<String>, trusted_networks: Vec<String>, persist_bans_longer_than_secs: u64, limits: Option<super::XdpLimitsConfig>, node_limits: Option<super::XdpLimitsOverride>, synproxy: super::SynProxyConfig, quic: super::XdpQuicConfig, under_attack: super::XdpUnderAttackConfig, firewall: Option<super::FirewallConfig>, protocols: Option<super::ProtocolsConfig>, internal_interfaces: Vec<String>}
 
 ### ditchddos-l7/src/config/notify.rs
 - struct NotificationsConfig (L20): {discord: Vec<DiscordWebhookConfig>, ntfy: Vec<NtfyConfig>, email: Vec<EmailConfig>, slack: Vec<SlackConfig>, matrix: Vec<MatrixConfig>, generic_webhooks: Vec<GenericWebhookConfig>, attack_detection: AttackDetectionConfig, language: String}
@@ -408,17 +408,17 @@ Root is `DitchConfig`. Fields are `name: Type`; `[rename_all=...]` etc. are serd
 - enum ApiPathsAction [rename_all=snake_case] (L34): Pass | Drop
 - enum NewClientPolicy [rename_all=snake_case] (L44): Challenge | Drop
 - struct BypassPath (L52): {match_type: PathMatchType, pattern: String}
-- struct UnderAttackConfig (L62): {}
-- struct UnderAttackOverride (L75): {}
-- enum UnderAttackSynProxy [rename_all=snake_case] (L136): On | Off
-- struct XdpUnderAttackConfig (L146): {synproxy: UnderAttackSynProxy, limits: Option<XdpLimitsOverride>}
+- struct UnderAttackConfig (settings_with_override!, L59): {auto: bool, auto_on_l3: bool, cluster_wide: bool, min_active_secs: u64, auto_off_after_secs: u64, challenge: ChallengeType, pow_extra_zeros: u8, require_fresh: bool, clearance_ttl_secs: u64, rate_limit_factor: Factor, cache_anonymous_html_secs: u64, bypass_paths: Vec<BypassPath>, bypass_sets: Vec<String>, api_paths_action: ApiPathsAction, trusted_window_secs: u64, trusted_min_age_secs: u64, new_client_policy: NewClientPolicy, unsolved_challenges: u64, unsolved_window_secs: u64, unsolved_ban_secs: u64}
+- struct UnderAttackOverride (settings_with_override!, L62): {auto: Option<bool>, auto_on_l3: Option<bool>, cluster_wide: Option<bool>, min_active_secs: Option<u64>, auto_off_after_secs: Option<u64>, challenge: Option<ChallengeType>, pow_extra_zeros: Option<u8>, require_fresh: Option<bool>, clearance_ttl_secs: Option<u64>, rate_limit_factor: Option<Factor>, cache_anonymous_html_secs: Option<u64>, bypass_paths: Option<Vec<BypassPath>>, bypass_sets: Option<Vec<String>>, api_paths_action: Option<ApiPathsAction>, trusted_window_secs: Option<u64>, trusted_min_age_secs: Option<u64>, new_client_policy: Option<NewClientPolicy>, unsolved_challenges: Option<u64>, unsolved_window_secs: Option<u64>, unsolved_ban_secs: Option<u64>}
+- enum UnderAttackSynProxy [rename_all=snake_case] (L103): On | Off
+- struct XdpUnderAttackConfig (L113): {synproxy: UnderAttackSynProxy, limits: Option<XdpLimitsOverride>}
 
 ### ditchddos-l7/src/config/xdp.rs
-- struct XdpLimitsConfig (L19): {rate_bytes: u64, rate_burst: u64, syn_pps: u64, syn_burst: u64, icmp_pps: u64, icmp_burst: u64, icmp_errors: bool, icmp_echo_total_pps: u64, frag_pps: u64, frag_burst: u64, amp_ephemeral: Option<u64>, v4_prefix: u64, v6_prefix: u64, v6_max_ext: u64, amp_ports: Vec<u16>, pps: u64, pps_burst: u64, auto_ban_after: u64, auto_ban_window_secs: u64, auto_ban_secs: u64}
-- struct XdpLimitsOverride (L77): {rate_bytes: Option<u64>, rate_burst: Option<u64>, syn_pps: Option<u64>, syn_burst: Option<u64>, icmp_pps: Option<u64>, icmp_burst: Option<u64>, icmp_errors: Option<bool>, icmp_echo_total_pps: Option<u64>, frag_pps: Option<u64>, frag_burst: Option<u64>, amp_ephemeral: Option<u64>, v4_prefix: Option<u64>, v6_prefix: Option<u64>, v6_max_ext: Option<u64>, amp_ports: Option<Vec<u16>>, pps: Option<u64>, pps_burst: Option<u64>, auto_ban_after: Option<u64>, auto_ban_window_secs: Option<u64>, auto_ban_secs: Option<u64>}
-- enum SynProxyMode [rename_all=snake_case] (L242): Off | On | Auto
-- struct SynProxyConfig (L252): {mode: SynProxyMode, auto_above_pps: u64, auto_after_secs: u64, auto_off_after_secs: u64, synack_max_pps: u64, synack_burst: u64, validated_ttl_secs: u64, validated_syn_pps: u64, validated_syn_burst: u64}
-- struct XdpQuicConfig (L289): {enabled: bool, initial_pps: u64, initial_burst: u64, unknown_version_pps: u64, unknown_version_burst: u64, cid_pps: u64, cid_burst: u64}
+- struct XdpLimitsConfig (settings_with_override!, L20): {rate_bytes: u64, rate_burst: u64, syn_pps: u64, syn_burst: u64, icmp_pps: u64, icmp_burst: u64, icmp_errors: bool, icmp_echo_total_pps: u64, frag_pps: u64, frag_burst: u64, amp_ephemeral: Option<u64>, v4_prefix: u64, v6_prefix: u64, v6_max_ext: u64, amp_ports: Vec<u16>, pps: u64, pps_burst: u64, auto_ban_after: u64, auto_ban_window_secs: u64, auto_ban_secs: u64}
+- struct XdpLimitsOverride (settings_with_override!, L23): {rate_bytes: Option<u64>, rate_burst: Option<u64>, syn_pps: Option<u64>, syn_burst: Option<u64>, icmp_pps: Option<u64>, icmp_burst: Option<u64>, icmp_errors: Option<bool>, icmp_echo_total_pps: Option<u64>, frag_pps: Option<u64>, frag_burst: Option<u64>, amp_ephemeral: Option<u64>, v4_prefix: Option<u64>, v6_prefix: Option<u64>, v6_max_ext: Option<u64>, amp_ports: Option<Vec<u16>>, pps: Option<u64>, pps_burst: Option<u64>, auto_ban_after: Option<u64>, auto_ban_window_secs: Option<u64>, auto_ban_secs: Option<u64>}
+- enum SynProxyMode [rename_all=snake_case] (L135): Off | On | Auto
+- struct SynProxyConfig (L145): {mode: SynProxyMode, auto_above_pps: u64, auto_after_secs: u64, auto_off_after_secs: u64, synack_max_pps: u64, synack_burst: u64, validated_ttl_secs: u64, validated_syn_pps: u64, validated_syn_burst: u64}
+- struct XdpQuicConfig (L182): {enabled: bool, initial_pps: u64, initial_burst: u64, unknown_version_pps: u64, unknown_version_burst: u64, cid_pps: u64, cid_burst: u64}
 
 ## Cluster wire types (ditchddos-l7/src/cluster/wire.rs)
 

@@ -1447,56 +1447,19 @@ impl Default for LfiConfig {
     }
 }
 
-/// Bans a client that collects too many `404 Not Found` answers, which is what a path scanner does.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct ScanProtectionConfig {
-    pub enabled: bool,
-    pub threshold: u64,
-    pub window_secs: u64,
-    pub ban_secs: u64,
-}
-
-impl Default for ScanProtectionConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            threshold: 50,
-            window_secs: 60,
-            ban_secs: 3600,
-        }
-    }
-}
-
-/// A domain's departures from the global `scan_protection`, field by field.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct ScanProtectionOverride {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub enabled: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub threshold: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub window_secs: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ban_secs: Option<u64>,
-}
-
-impl ScanProtectionOverride {
-    #[must_use]
-    pub fn resolve(&self, global: &ScanProtectionConfig) -> ScanProtectionConfig {
-        ScanProtectionConfig {
-            enabled: self.enabled.unwrap_or(global.enabled),
-            threshold: self.threshold.unwrap_or(global.threshold),
-            window_secs: self.window_secs.unwrap_or(global.window_secs),
-            ban_secs: self.ban_secs.unwrap_or(global.ban_secs),
-        }
-    }
-
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        *self == Self::default()
-    }
+settings_with_override! {
+    /// Bans a client that collects too many `404 Not Found` answers, which is what a path scanner
+    /// does.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct ScanProtectionConfig;
+    /// A domain's departures from the global `scan_protection`, field by field.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct ScanProtectionOverride;
+    pub fn resolve;
+    enabled: bool = true,
+    threshold: u64 = 50,
+    window_secs: u64 = 60,
+    ban_secs: u64 = 3600,
 }
 
 impl ScanProtectionConfig {
@@ -2220,6 +2183,44 @@ impl Default for XdpConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_scan_protection_override_replaces_only_the_fields_it_sets() {
+        fn copy<T: Copy>(value: T) -> (T, T) {
+            (value, value)
+        }
+        let global = ScanProtectionConfig {
+            threshold: 7,
+            ..ScanProtectionConfig::default()
+        };
+        let domain: ScanProtectionOverride =
+            serde_json::from_str(r#"{ "enabled": false, "ban_secs": 5 }"#).expect("json");
+
+        let (resolved, _) = copy(domain.resolve(&global));
+        let _ = copy(domain);
+
+        assert_eq!(
+            resolved,
+            ScanProtectionConfig {
+                enabled: false,
+                threshold: 7,
+                window_secs: 60,
+                ban_secs: 5,
+            }
+        );
+        assert!(!domain.is_empty());
+        assert!(ScanProtectionOverride::default().is_empty());
+        assert_eq!(
+            serde_json::to_string(&domain).expect("json"),
+            r#"{"enabled":false,"ban_secs":5}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&ScanProtectionConfig::default()).expect("json"),
+            r#"{"enabled":true,"threshold":50,"window_secs":60,"ban_secs":3600}"#
+        );
+        assert!(serde_json::from_str::<ScanProtectionOverride>(r#"{ "treshold": 1 }"#).is_err());
+        assert!(serde_json::from_str::<ScanProtectionConfig>(r#"{ "treshold": 1 }"#).is_err());
+    }
 
     #[test]
     fn normalize_domain_borrows_canonical_and_lowercases_uppercase() {

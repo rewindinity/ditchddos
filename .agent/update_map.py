@@ -179,6 +179,21 @@ def rust_items(text):
                     continue
                 i = end + 1 if closer == ";" else end
                 continue
+            elif ctx == "mod" and (sm := re.compile(r"settings_with_override!\s*\{").match(clean, i)):
+                body_end = clean.find("\n}", sm.end())
+                names = re.findall(r"pub struct (\w+);", clean[sm.end():body_end])
+                merge = re.search(r"pub fn (\w+);", clean[sm.end():body_end])
+                if len(names) == 2 and merge:
+                    config, over = names
+                    line = line_of(text, i)
+                    out.append((line, f"struct {config} (settings_with_override!)"))
+                    out.append((line, f"struct {over} (settings_with_override!)"))
+                    out.append((line, f"impl {over}"))
+                    out.append((line, f"  fn {merge.group(1)}(&self, base: &{config}) -> {config}"))
+                    out.append((line, "  fn is_empty(&self) -> bool"))
+                stack.append("skip")
+                i = sm.end()
+                continue
             elif clean.startswith("#[", i) or clean.startswith("#![", i):
                 pass
             elif ctx in ("mod", "impl", "trait") and clean[i:i + 1] not in ("", "\n"):
@@ -354,6 +369,40 @@ def sql_tables():
     return out
 
 
+def settings_fields(clean, pos, name):
+    """Fields of a struct declared by `settings_with_override!`, or None outside one."""
+    start = clean.rfind("settings_with_override!", 0, pos)
+    if start < 0:
+        return None
+    end = clean.find("\n}", start)
+    if end < pos:
+        return None
+    block = clean[start:end]
+    structs = re.findall(r"pub struct (\w+);", block)
+    merge = list(re.finditer(r"pub fn \w+;", block))
+    if len(structs) != 2 or not merge:
+        return None
+    rows, depth, cur = [], 0, ""
+    for ch in block[merge[-1].end():]:
+        if ch in "(<[":
+            depth += 1
+        elif ch in ")>]":
+            depth -= 1
+        if ch == "," and depth == 0:
+            rows.append(cur)
+            cur = ""
+        else:
+            cur += ch
+    over = name == structs[1]
+    fields = []
+    for row in rows:
+        f = re.match(r"\s*(@opt\s+)?(\w+)\s*:\s*([^=]+?)\s*=", re.sub(r"#\[[^\]]*\]", "", row), re.S)
+        if f:
+            ty = squash(f.group(3))
+            fields.append(f"{f.group(2)}: {f'Option<{ty}>' if over and not f.group(1) else ty}")
+    return fields
+
+
 def serde_types(path):
     """Types deriving Serialize/Deserialize, with their fields or variants."""
     text = path.read_text(encoding="utf-8")
@@ -369,6 +418,9 @@ def serde_types(path):
             am = re.search(rf'\b{key}\b(?:\s*=\s*"([^"]+)")?', attrs)
             if am:
                 tag += f" [{key}{'=' + am.group(1) if am.group(1) else ''}]"
+        if m.group(5) == ";" and (fields := settings_fields(clean, m.start(), name)) is not None:
+            out.append(f"- struct {name} (settings_with_override!, L{line_of(text, m.start())}): {{{', '.join(fields)}}}")
+            continue
         if m.group(5) != "{":
             out.append(f"- {kind} {name}{tag}: (tuple)")
             continue

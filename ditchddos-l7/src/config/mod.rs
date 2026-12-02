@@ -1,3 +1,68 @@
+/// Writes a settings block and its field-by-field override from one field list, so that the two
+/// cannot drift apart. `@opt` marks a field that is already an `Option`, whose override keeps the
+/// same type and falls back to the base when unset.
+macro_rules! settings_with_override {
+    (@merge plain, $over:expr, $base:expr) => {
+        $over.clone().unwrap_or_else(|| $base.clone())
+    };
+    (@merge opt, $over:expr, $base:expr) => {
+        $over.clone().or_else(|| $base.clone())
+    };
+    (@munch $head:tt [$($done:tt)*]
+        $(#[$doc:meta])* @opt $field:ident: $kind:ty = $default:expr, $($rest:tt)*) => {
+        settings_with_override!(@munch $head
+            [$($done)* {[$(#[$doc])*] $field: $kind; $kind; $default; opt}] $($rest)*);
+    };
+    (@munch $head:tt [$($done:tt)*]
+        $(#[$doc:meta])* $field:ident: $kind:ty = $default:expr, $($rest:tt)*) => {
+        settings_with_override!(@munch $head
+            [$($done)* {[$(#[$doc])*] $field: $kind; Option<$kind>; $default; plain}] $($rest)*);
+    };
+    (@munch [[$($config_attr:tt)*] $config:ident [$($over_attr:tt)*] $over:ident $merge:ident]
+        [$({[$($doc:tt)*] $field:ident: $kind:ty; $over_kind:ty; $default:expr; $how:ident})*]) => {
+        $($config_attr)*
+        #[serde(default, deny_unknown_fields)]
+        pub struct $config {
+            $($($doc)* pub $field: $kind,)*
+        }
+
+        impl Default for $config {
+            fn default() -> Self {
+                Self { $($field: $default,)* }
+            }
+        }
+
+        $($over_attr)*
+        #[serde(default, deny_unknown_fields)]
+        pub struct $over {
+            $(#[serde(skip_serializing_if = "Option::is_none")] pub $field: $over_kind,)*
+        }
+
+        impl $over {
+            #[must_use]
+            pub fn $merge(&self, base: &$config) -> $config {
+                $config {
+                    $($field: settings_with_override!(@merge $how, self.$field, base.$field),)*
+                }
+            }
+
+            #[must_use]
+            pub fn is_empty(&self) -> bool {
+                true $(&& self.$field.is_none())*
+            }
+        }
+    };
+    (
+        $(#[$config_attr:meta])* pub struct $config:ident;
+        $(#[$over_attr:meta])* pub struct $over:ident;
+        pub fn $merge:ident;
+        $($fields:tt)*
+    ) => {
+        settings_with_override!(@munch
+            [[$(#[$config_attr])*] $config [$(#[$over_attr])*] $over $merge] [] $($fields)*);
+    };
+}
+
 pub mod agents;
 pub mod api;
 pub mod crs;
