@@ -575,7 +575,7 @@ def build_schema():
         "Root is `DitchConfig`. Fields are `name: Type`; `[rename_all=...]` etc. are serde attributes.",
         "",
     ]
-    for path in tracked(L7 / "src" / "config", "*.rs"):
+    for path in tracked(L7 / "src" / "config", "**/*.rs"):
         types = serde_types(path)
         if types:
             lines += [f"### {rel(path)}", *types, ""]

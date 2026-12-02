@@ -12,7 +12,7 @@ L7 opens L3's pinned maps under `/sys/fs/bpf/ditchddos` and writes bans/presets 
    (every pub item with `Lnn` line numbers) or `.agent/schema_summary.md` (SQL tables, all HTTP
    routes with handler names, config.json serde tree, disk layout, BPF maps/structs/presets). Then
    read only that line range of the source with `Read offset/limit`. Never read a whole 1000+ line
-   file (model.rs, api.rs, notifier.rs, cache.rs, panel_api.rs, the BPF .c files).
+   file (api.rs, notifier.rs, cache.rs, panel_api.rs, the BPF .c files).
 3. **Golden path cloning.** Before adding a feature, read only the golden-path file for that layer.
 4. **Self-maintenance.** After adding or renaming modules, pub items, routes, config fields, tables
    or BPF maps, run `make map` (= `python3 .agent/update_map.py`) before finishing.
@@ -49,7 +49,7 @@ L7 opens L3's pinned maps under `/sys/fs/bpf/ditchddos` and writes bans/presets 
 |---|---|---|
 | Startup, runtime wiring | `main.rs`, `lib.rs` (`RuntimeContext::bootstrap`) | lib.rs re-exports the public API |
 | CLI flags, subcommands | `cli.rs` | `Command`, `OperatingMode` |
-| Config model / engine | `config/model.rs` (`DitchConfig`), `config/mod.rs` (`ConfigEngine`: `load`/`snapshot`/`save_local`) | sections in `config/{cache,edge,expr,feeds,notify,panel,threats,under_attack,xdp}.rs`; PG-backed config `config/postgres.rs`, `db_watch.rs` |
+| Config model / engine | `config/model/mod.rs` (`DitchConfig`; sections in `model/{listeners,domain,waf,challenge,admin,xdp}.rs`), `config/mod.rs` (`ConfigEngine`: `load`/`snapshot`/`save_local`) | sections in `config/{cache,edge,expr,feeds,notify,panel,threats,under_attack,xdp}.rs`; PG-backed config `config/postgres.rs`, `db_watch.rs` |
 | Config validation | `config_check.rs` (`validate_config`) | |
 | Disk layout | `layout.rs` (`DirectoryLayout`, `EXPECTED_BPF_MAPS`) | |
 | Listeners, connections | `server/{mod,tcp,quic,connection,handler}.rs` | limits `server/limits.rs`, client IP `forwarded.rs`, PROXY proto `proxy_protocol.rs` |

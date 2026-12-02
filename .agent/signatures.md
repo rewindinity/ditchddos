@@ -595,134 +595,146 @@ L264 impl ConfigEngine
   L517 async fn sync_with_postgres_if_configured(&self) -> Result<(), ConfigError>
   L551 fn read_file_reporting(path: &Path) -> Result<(DitchConfig, Vec<String>), ConfigError>
 
-### ditchddos-l7/src/config/model.rs
-L9 fn normalize_domain(input: &str) -> Cow<'_, str>
-L20 fn matches_domain_pattern(pattern: &str, host: &str) -> bool
-L48 const MIN_SERVER_SECRET_BYTES: usize
-L53 struct DitchConfig
-L102 impl DitchConfig
-  L104 fn has_strong_server_secret(&self) -> bool
-  L110 fn telemetry_postgres_url(&self) -> Option<&str>
-  L120 fn for_node(self, local: &Self) -> Self
-  L167 fn for_node_from_database(self, local: &Self) -> Self
-  L178 fn find_domain(&self, host: &str) -> Option<&DomainConfig>
-L235 enum RoleMode
-L243 struct RoleConfig
-L256 struct ListenerConfig
-L300 struct Ipv6Config
-L327 impl Ipv6Config
-  L328 fn validate(&self) -> Result<(), String>
-L347 struct ReportsConfig
-L368 impl ReportsConfig
-  L369 fn validate(&self) -> Result<(), String>
-L391 enum ClientIpHeader
-L400 enum ProxyProtocolMode
-L412 struct ProxyProtocolConfig
-L445 struct ConnectionFloodBan
-L450 const CONNECTION_FLOOD_WINDOW_SECS: u64
-L464 struct Http1Limits
-L485 struct Http2Limits
-L517 struct QuicLimits
-L539 struct DomainConfig
-L564 impl DomainConfig
-  L570 fn offers_challenge(&self, kind: ChallengeType) -> bool
-  L579 fn offered_challenges(&self) -> OfferedChallenges
-L604 struct OfferedChallenges(u8)
-L606 impl OfferedChallenges
-  L608 const fn contains(self, kind: ChallengeType) -> bool
-L615 enum DomainMode
-L620 impl DomainMode
-  L622 fn proxy(backend_url: impl Into<String>) -> Self
-L632 enum Balancing
-L642 struct BackendConfig
-L657 struct ProxyConfig
-L714 impl ProxyConfig
-  L716 fn members(&self) -> impl Iterator<Item = (&str, u32, bool)>
-L729 struct ProtocolConfig
-L751 enum TlsCertConfig
-L769 impl TlsCertConfig
-  L772 fn synced_files(&self) -> Option<[String; 2]>
-  L784 fn custom_files(&self) -> Option<[String; 2]>
-L815 const MAX_RENEW_BEFORE_DAYS: u32
-L820 struct AcmeConfig
-L839 struct RenewalPolicy
-L844 impl AcmeConfig
-  L847 fn policy_for(&self, tls: &TlsCertConfig) -> Option<RenewalPolicy>
-L863 struct DomainLimits
-L913 impl DomainLimits
-  L914 fn validate(&self, domain: &str) -> Result<(), String>
-L936 struct OptimizationConfig
-L977 enum MonitorVerifyMode
-L986 struct UptimeMonitorConfig
-L1007 enum WafAction
-L1015 impl WafAction
-  L1017 const fn as_str(self) -> &'static str
-L1033 struct RuleAction
-L1049 impl RuleAction
-  L1051 const fn challenge(challenge: ChallengeType) -> Self
-L1116 struct DomainWafConfig
-L1161 enum SignatureMode
-L1171 enum SignatureAction
-L1179 struct AutoSignatureConfig
-L1184 impl AutoSignatureConfig
-  L1186 fn is_default(&self) -> bool
-L1193 struct ActiveUnderAttack
-L1199 impl DomainWafConfig
-  L1200 fn rule_actions(&self) -> impl Iterator<Item = &RuleAction>
-L1265 struct AntiBotConfig
-L1289 const AGENT_CATEGORIES_WITH_FIELDS: [&str; 5]
-L1292 impl AntiBotConfig
-  L1293 fn validate(&self, scope: &str) -> Result<(), String>
-L1309 struct CustomUserAgentRule
-L1319 enum UserAgentMatch
-L1347 enum PathMatchType
-L1354 struct CustomPathRule
-L1365 struct PathFilterConfig
-L1378 struct InjectionConfig
-L1415 const MAX_LFI_BODY_BYTES: u64
-L1419 struct LfiConfig
-L1443 struct ScanProtectionConfig (settings_with_override!)
-L1443 struct ScanProtectionOverride (settings_with_override!)
-L1443 impl ScanProtectionOverride
-  L1443 fn resolve(&self, base: &ScanProtectionConfig) -> ScanProtectionConfig
-  L1443 fn is_empty(&self) -> bool
-L1458 impl ScanProtectionConfig
-  L1459 fn validate(&self, scope: &str) -> Result<(), String>
-L1471 struct RateLimitConfig
-L1482 struct PathRateLimitRule
-L1509 enum ErrorPageConfig
-L1549 enum ChallengeType
-L1562 impl ChallengeType
-  L1563 const ALL: [Self; 7]
-  L1574 const fn as_str(self) -> &'static str
-  L1588 const fn id(self) -> u8
-  L1601 fn from_id(id: u8) -> Option<Self>
-L1610 struct ChallengeTiers(Vec<Vec<ChallengeType>>)
-L1612 impl ChallengeTiers
-  L1614 fn rank(&self, kind: ChallengeType) -> usize
-L1679 struct ChallengeConfig
-L1700 impl ChallengeConfig
-  L1702 fn satisfies(&self, solved: ChallengeType, demanded: ChallengeType) -> bool
-  L1708 fn usable_turnstile_keys<'a>(&'a self) -> Option<(&'a str, &'a str)>
-L1737 enum TelemetryMode
-L1746 struct TelemetryConfig
-L1770 const DEFAULT_ADMIN_USERNAME: &str
-L1776 struct PanelConfig
-L1843 struct CertPairConfig
-L1863 enum PanelTlsConfig
-L1923 const MIN_METRICS_TOKEN_BYTES: usize
-L1929 struct MetricsConfig
-L1949 enum LogFormat
-L1958 struct LoggingConfig
-L1962 const MIN_CLUSTER_API_KEY_BYTES: usize
-L1966 struct ClusterConfig
-L2011 struct ClusterTlsConfig
-L2020 struct XdpConfig
-L2078 fn default_internal_interfaces() -> Vec<String>
-L2089 fn clean_interface_patterns(patterns: Vec<String>) -> Result<Vec<String>, String>
-L2118 fn interface_matches(patterns: &[String], name: &str) -> bool
-L2127 impl XdpConfig
-  L2129 fn effective_limits(&self) -> Option<super::XdpLimitsConfig>
+### ditchddos-l7/src/config/model/admin.rs
+L5 enum RoleMode
+L13 struct RoleConfig
+L27 struct ReportsConfig
+L48 impl ReportsConfig
+  L49 fn validate(&self) -> Result<(), String>
+L69 enum TelemetryMode
+L78 struct TelemetryConfig
+L102 const DEFAULT_ADMIN_USERNAME: &str
+L108 struct PanelConfig
+L175 struct CertPairConfig
+L195 enum PanelTlsConfig
+L255 const MIN_METRICS_TOKEN_BYTES: usize
+L261 struct MetricsConfig
+L281 enum LogFormat
+L290 struct LoggingConfig
+L294 const MIN_CLUSTER_API_KEY_BYTES: usize
+L298 struct ClusterConfig
+L343 struct ClusterTlsConfig
+
+### ditchddos-l7/src/config/model/challenge.rs
+L5 enum ChallengeType
+L18 impl ChallengeType
+  L19 const ALL: [Self; 7]
+  L30 const fn as_str(self) -> &'static str
+  L44 const fn id(self) -> u8
+  L57 fn from_id(id: u8) -> Option<Self>
+L66 struct ChallengeTiers(Vec<Vec<ChallengeType>>)
+L68 impl ChallengeTiers
+  L70 fn rank(&self, kind: ChallengeType) -> usize
+L135 struct ChallengeConfig
+L156 impl ChallengeConfig
+  L158 fn satisfies(&self, solved: ChallengeType, demanded: ChallengeType) -> bool
+  L164 fn usable_turnstile_keys<'a>(&'a self) -> Option<(&'a str, &'a str)>
+
+### ditchddos-l7/src/config/model/domain.rs
+L4 struct DomainConfig
+L29 impl DomainConfig
+  L35 fn offers_challenge(&self, kind: ChallengeType) -> bool
+  L44 fn offered_challenges(&self) -> OfferedChallenges
+L69 struct OfferedChallenges(u8)
+L71 impl OfferedChallenges
+  L73 const fn contains(self, kind: ChallengeType) -> bool
+L80 enum DomainMode
+L85 impl DomainMode
+  L87 fn proxy(backend_url: impl Into<String>) -> Self
+L97 enum Balancing
+L107 struct BackendConfig
+L122 struct ProxyConfig
+L179 impl ProxyConfig
+  L181 fn members(&self) -> impl Iterator<Item = (&str, u32, bool)>
+L194 struct ProtocolConfig
+L216 enum TlsCertConfig
+L234 impl TlsCertConfig
+  L237 fn synced_files(&self) -> Option<[String; 2]>
+  L249 fn custom_files(&self) -> Option<[String; 2]>
+L280 const MAX_RENEW_BEFORE_DAYS: u32
+L285 struct AcmeConfig
+L304 struct RenewalPolicy
+L309 impl AcmeConfig
+  L312 fn policy_for(&self, tls: &TlsCertConfig) -> Option<RenewalPolicy>
+L328 struct DomainLimits
+L378 impl DomainLimits
+  L379 fn validate(&self, domain: &str) -> Result<(), String>
+L401 struct OptimizationConfig
+L442 enum MonitorVerifyMode
+L451 struct UptimeMonitorConfig
+L471 enum ErrorPageConfig
+
+### ditchddos-l7/src/config/model/listeners.rs
+L5 struct ListenerConfig
+L49 struct Ipv6Config
+L76 impl Ipv6Config
+  L77 fn validate(&self) -> Result<(), String>
+L97 enum ClientIpHeader
+L106 enum ProxyProtocolMode
+L118 struct ProxyProtocolConfig
+L151 struct ConnectionFloodBan
+L156 const CONNECTION_FLOOD_WINDOW_SECS: u64
+L170 struct Http1Limits
+L191 struct Http2Limits
+L223 struct QuicLimits
+
+### ditchddos-l7/src/config/model/mod.rs
+L23 fn normalize_domain(input: &str) -> Cow<'_, str>
+L34 fn matches_domain_pattern(pattern: &str, host: &str) -> bool
+L62 const MIN_SERVER_SECRET_BYTES: usize
+L67 struct DitchConfig
+L116 impl DitchConfig
+  L118 fn has_strong_server_secret(&self) -> bool
+  L124 fn telemetry_postgres_url(&self) -> Option<&str>
+  L134 fn for_node(self, local: &Self) -> Self
+  L181 fn for_node_from_database(self, local: &Self) -> Self
+  L192 fn find_domain(&self, host: &str) -> Option<&DomainConfig>
+
+### ditchddos-l7/src/config/model/waf.rs
+L6 enum WafAction
+L14 impl WafAction
+  L16 const fn as_str(self) -> &'static str
+L32 struct RuleAction
+L48 impl RuleAction
+  L50 const fn challenge(challenge: ChallengeType) -> Self
+L115 struct DomainWafConfig
+L160 enum SignatureMode
+L170 enum SignatureAction
+L178 struct AutoSignatureConfig
+L183 impl AutoSignatureConfig
+  L185 fn is_default(&self) -> bool
+L192 struct ActiveUnderAttack
+L198 impl DomainWafConfig
+  L199 fn rule_actions(&self) -> impl Iterator<Item = &RuleAction>
+L264 struct AntiBotConfig
+L288 const AGENT_CATEGORIES_WITH_FIELDS: [&str; 5]
+L291 impl AntiBotConfig
+  L292 fn validate(&self, scope: &str) -> Result<(), String>
+L308 struct CustomUserAgentRule
+L318 enum UserAgentMatch
+L346 enum PathMatchType
+L353 struct CustomPathRule
+L364 struct PathFilterConfig
+L377 struct InjectionConfig
+L414 const MAX_LFI_BODY_BYTES: u64
+L418 struct LfiConfig
+L442 struct ScanProtectionConfig (settings_with_override!)
+L442 struct ScanProtectionOverride (settings_with_override!)
+L442 impl ScanProtectionOverride
+  L442 fn resolve(&self, base: &ScanProtectionConfig) -> ScanProtectionConfig
+  L442 fn is_empty(&self) -> bool
+L457 impl ScanProtectionConfig
+  L458 fn validate(&self, scope: &str) -> Result<(), String>
+L470 struct RateLimitConfig
+L481 struct PathRateLimitRule
+
+### ditchddos-l7/src/config/model/xdp.rs
+L6 struct XdpConfig
+L64 fn default_internal_interfaces() -> Vec<String>
+L75 fn clean_interface_patterns(patterns: Vec<String>) -> Result<Vec<String>, String>
+L104 fn interface_matches(patterns: &[String], name: &str) -> bool
+L113 impl XdpConfig
+  L115 fn effective_limits(&self) -> Option<crate::config::XdpLimitsConfig>
 
 ### ditchddos-l7/src/config/notify.rs
 L22 struct NotificationsConfig
