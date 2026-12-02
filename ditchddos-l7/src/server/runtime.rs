@@ -64,7 +64,7 @@ impl DomainRuntime {
 
 pub(crate) struct ConfigRuntime {
     config: Arc<DitchConfig>,
-    index: DomainIndex,
+    index: Arc<DomainIndex>,
     domains: Box<[DomainRuntime]>,
     admin_networks: OnceLock<Box<[IpNetwork]>>,
 }
@@ -77,9 +77,14 @@ impl fmt::Debug for ConfigRuntime {
 
 impl ConfigRuntime {
     pub(crate) fn new(config: &Arc<DitchConfig>) -> Self {
+        Self::with_index(config, Arc::new(DomainIndex::new(config)))
+    }
+
+    /// `index` must come from a configuration with the same domain names in the same order.
+    pub(crate) fn with_index(config: &Arc<DitchConfig>, index: Arc<DomainIndex>) -> Self {
         Self {
             config: Arc::clone(config),
-            index: DomainIndex::new(config),
+            index,
             domains: config
                 .domains
                 .iter()
@@ -119,7 +124,11 @@ pub(crate) struct RuntimeCache {
 }
 
 impl RuntimeCache {
-    pub(crate) fn for_config(&self, config: &Arc<DitchConfig>) -> Arc<ConfigRuntime> {
+    pub(crate) fn for_config(
+        &self,
+        config: &Arc<DitchConfig>,
+        index: impl FnOnce() -> Arc<DomainIndex>,
+    ) -> Arc<ConfigRuntime> {
         let fresh = |runtime: &Arc<ConfigRuntime>| Arc::ptr_eq(&runtime.config, config);
         if let Some(runtime) = &*self.current.load()
             && fresh(runtime)
@@ -135,7 +144,7 @@ impl RuntimeCache {
         {
             return Arc::clone(runtime);
         }
-        let runtime = Arc::new(ConfigRuntime::new(config));
+        let runtime = Arc::new(ConfigRuntime::with_index(config, index()));
         self.current.store(Some(Arc::clone(&runtime)));
         runtime
     }
@@ -240,11 +249,17 @@ mod tests {
     fn a_configuration_is_compiled_once_and_replaced_by_the_next() {
         let cache = RuntimeCache::default();
         let first = config(&["a.example"]);
-        let runtime = cache.for_config(&first);
-        assert!(Arc::ptr_eq(&runtime, &cache.for_config(&first)));
+        let runtime = cache.for_config(&first, || Arc::new(DomainIndex::new(&first)));
+        assert!(Arc::ptr_eq(
+            &runtime,
+            &cache.for_config(&first, || Arc::new(DomainIndex::new(&first)))
+        ));
 
         let second = config(&["a.example"]);
-        assert!(!Arc::ptr_eq(&runtime, &cache.for_config(&second)));
+        assert!(!Arc::ptr_eq(
+            &runtime,
+            &cache.for_config(&second, || Arc::new(DomainIndex::new(&second)))
+        ));
     }
 
     #[test]

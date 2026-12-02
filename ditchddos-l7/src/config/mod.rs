@@ -259,6 +259,11 @@ impl ConfigEngine {
         self.domains.find(config, host)
     }
 
+    /// The index behind [`Self::find_domain`] for `config`, shared rather than built twice.
+    pub(crate) fn domain_index(&self, config: &Arc<DitchConfig>) -> Arc<DomainIndex> {
+        self.domains.index(config)
+    }
+
     #[must_use]
     pub fn config_path(&self) -> &Path {
         &self.config_path

@@ -439,13 +439,14 @@ L148 fn validate_crs_feed(config: &CrsFeedConfig) -> Result<(), String>
 L17 fn spawn_database_watch<F, Fut>(engine: ConfigEngine, check: Arc<ConfigCheck>, applied: F) -> JoinHandle<()> where F: Fn(Arc<DitchConfig>) -> Fut + Send + Sync + 'static, Fut: Future<Output = ()> + Send,
 
 ### ditchddos-l7/src/config/domain_index.rs
-L8 struct DomainIndex
-L14 impl DomainIndex
-  L16 fn new(config: &DitchConfig) -> Self
-  L34 fn get(&self, canonical_host: &str) -> Option<usize>
-L54 (crate) struct DomainIndexCache
-L59 impl DomainIndexCache
-  L60 (crate) fn find<'a>(&self, config: &'a Arc<DitchConfig>, host: &str) -> Option<&'a DomainConfig>
+L10 struct DomainIndex
+L16 impl DomainIndex
+  L18 fn new(config: &DitchConfig) -> Self
+  L36 fn get(&self, canonical_host: &str) -> Option<usize>
+L56 (crate) struct DomainIndexCache
+L61 impl DomainIndexCache
+  L62 (crate) fn find<'a>(&self, config: &'a Arc<DitchConfig>, host: &str) -> Option<&'a DomainConfig>
+  L80 (crate) fn index(&self, config: &Arc<DitchConfig>) -> Arc<DomainIndex>
 
 ### ditchddos-l7/src/config/edge.rs
 L7 enum CorsMode
@@ -583,15 +584,16 @@ L177 impl ConfigEngine
   L242 fn load(&self) -> Guard<Arc<DitchConfig>>
   L248 fn snapshot(&self) -> Arc<DitchConfig>
   L254 fn find_domain<'a>(&self, config: &'a Arc<DitchConfig>, host: &str) -> Option<&'a DomainConfig>
-  L263 fn config_path(&self) -> &Path
-  L268 fn save_local(&self, new_config: DitchConfig) -> Result<Arc<DitchConfig>, ConfigError>
-  L279 async fn save(&self, new_config: DitchConfig) -> Result<Arc<DitchConfig>, ConfigError>
-  L300 async fn reload(&self, check: &ConfigCheck) -> Result<Arc<DitchConfig>, ConfigError>
-  L362 async fn refresh_from_database(&self, check: &ConfigCheck) -> Result<Option<Arc<DitchConfig>>, ConfigError>
-  L397 fn read_file(path: &Path) -> Result<DitchConfig, ConfigError>
-  L402 fn write_file(path: &Path, config: &DitchConfig) -> Result<(), ConfigError>
-  L425 async fn sync_with_postgres_if_configured(&self) -> Result<(), ConfigError>
-  L459 fn read_file_reporting(path: &Path) -> Result<(DitchConfig, Vec<String>), ConfigError>
+  L263 (crate) fn domain_index(&self, config: &Arc<DitchConfig>) -> Arc<DomainIndex>
+  L268 fn config_path(&self) -> &Path
+  L273 fn save_local(&self, new_config: DitchConfig) -> Result<Arc<DitchConfig>, ConfigError>
+  L284 async fn save(&self, new_config: DitchConfig) -> Result<Arc<DitchConfig>, ConfigError>
+  L305 async fn reload(&self, check: &ConfigCheck) -> Result<Arc<DitchConfig>, ConfigError>
+  L367 async fn refresh_from_database(&self, check: &ConfigCheck) -> Result<Option<Arc<DitchConfig>>, ConfigError>
+  L402 fn read_file(path: &Path) -> Result<DitchConfig, ConfigError>
+  L407 fn write_file(path: &Path, config: &DitchConfig) -> Result<(), ConfigError>
+  L430 async fn sync_with_postgres_if_configured(&self) -> Result<(), ConfigError>
+  L464 fn read_file_reporting(path: &Path) -> Result<(DitchConfig, Vec<String>), ConfigError>
 
 ### ditchddos-l7/src/config/model.rs
 L9 fn normalize_domain(input: &str) -> Cow<'_, str>
@@ -2192,8 +2194,8 @@ L171 impl DefaultL7Handler
   L252 const fn cache(&self) -> &ResponseCache
 L257 impl RequestHandler for DefaultL7Handler
 L570 (crate) async fn dispatch_request(req: Request<ReqBody>, connection: Arc<ConnectionMetadata>, shared: &crate::server::tcp::Listening) -> (Response<RespBody>, SendLimits)
-L904 (crate) fn alt_svc_value(quic_port: u16) -> HeaderValue
-L915 (crate) fn plain_status_response(status: StatusCode, message: &'static str) -> Response<RespBody>
+L907 (crate) fn alt_svc_value(quic_port: u16) -> HeaderValue
+L918 (crate) fn plain_status_response(status: StatusCode, message: &'static str) -> Response<RespBody>
 
 ### ditchddos-l7/src/server/limits.rs
 L25 (crate) struct Pressure
@@ -2326,13 +2328,14 @@ L49 impl DomainRuntime
 L65 (crate) struct ConfigRuntime
 L78 impl ConfigRuntime
   L79 (crate) fn new(config: &Arc<DitchConfig>) -> Self
-  L93 (crate) fn is_admin(&self, ip: IpAddr) -> bool
-  L101 (crate) const fn config(&self) -> &Arc<DitchConfig>
-  L105 (crate) fn domain_index(&self, canonical_host: &str) -> Option<usize>
-  L109 (crate) fn domain(&self, index: usize) -> Option<(&DomainConfig, &DomainRuntime)>
-L116 (crate) struct RuntimeCache
-L121 impl RuntimeCache
-  L122 (crate) fn for_config(&self, config: &Arc<DitchConfig>) -> Arc<ConfigRuntime>
+  L84 (crate) fn with_index(config: &Arc<DitchConfig>, index: Arc<DomainIndex>) -> Self
+  L98 (crate) fn is_admin(&self, ip: IpAddr) -> bool
+  L106 (crate) const fn config(&self) -> &Arc<DitchConfig>
+  L110 (crate) fn domain_index(&self, canonical_host: &str) -> Option<usize>
+  L114 (crate) fn domain(&self, index: usize) -> Option<(&DomainConfig, &DomainRuntime)>
+L121 (crate) struct RuntimeCache
+L126 impl RuntimeCache
+  L127 (crate) fn for_config(&self, config: &Arc<DitchConfig>, index: impl FnOnce() -> Arc<DomainIndex>) -> Arc<ConfigRuntime>
 
 ### ditchddos-l7/src/server/tcp.rs
 L35 (crate) struct Listening

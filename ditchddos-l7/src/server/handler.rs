@@ -605,7 +605,10 @@ async fn dispatch(
 
     let base = config_engine.snapshot();
     let config = under_attack.derive(&base);
-    let runtime = shared.runtimes.for_config(&config);
+    // Under Attack only tightens domains, so the base snapshot's index fits the derived one.
+    let runtime = shared
+        .runtimes
+        .for_config(&config, || config_engine.domain_index(&base));
     let domain_index = runtime.domain_index(&host);
     // Under Attack never changes the listeners, and the resolver caches by the base snapshot.
     let Ok(client) = resolver.resolve(&connection, req.headers(), &base) else {
