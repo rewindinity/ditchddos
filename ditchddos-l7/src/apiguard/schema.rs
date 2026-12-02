@@ -32,10 +32,27 @@ pub fn validate(value: &Value, schema: &BodySchema) -> Result<(), String> {
     if depth(value) > MAX_DEPTH {
         return Err(format!("nested deeper than {MAX_DEPTH}"));
     }
-    check(value, schema, "$")
+    check(value, schema, &At::Root)
 }
 
-fn check(value: &Value, schema: &BodySchema, at: &str) -> Result<(), String> {
+/// Where a value sits in the body, written out only for an error.
+enum At<'a> {
+    Root,
+    Property(&'a At<'a>, &'a str),
+    Index(&'a At<'a>, usize),
+}
+
+impl std::fmt::Display for At<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Root => f.write_str("$"),
+            Self::Property(parent, name) => write!(f, "{parent}.{name}"),
+            Self::Index(parent, index) => write!(f, "{parent}[{index}]"),
+        }
+    }
+}
+
+fn check(value: &Value, schema: &BodySchema, at: &At<'_>) -> Result<(), String> {
     if let Some(kind) = &schema.kind {
         let actual = kind_of(value);
         let fits = actual == kind || (kind == "number" && actual == "integer");
@@ -77,7 +94,7 @@ fn check(value: &Value, schema: &BodySchema, at: &str) -> Result<(), String> {
             }
             if let Some(item) = &schema.items {
                 for (index, value) in items.iter().enumerate() {
-                    check(value, item, &format!("{at}[{index}]"))?;
+                    check(value, item, &At::Index(at, index))?;
                 }
             }
         }
@@ -87,7 +104,7 @@ fn check(value: &Value, schema: &BodySchema, at: &str) -> Result<(), String> {
             }
             for (name, value) in map {
                 match schema.properties.get(name) {
-                    Some(property) => check(value, property, &format!("{at}.{name}"))?,
+                    Some(property) => check(value, property, &At::Property(at, name))?,
                     None if schema.additional_properties == Some(false) => {
                         return Err(format!("{at}: `{name}` is not allowed"));
                     }
@@ -156,5 +173,223 @@ mod tests {
             value = json!([value]);
         }
         assert!(validate(&value, &BodySchema::default()).is_err());
+    }
+
+    fn oracle_validate(value: &Value, schema: &BodySchema) -> Result<(), String> {
+        if depth(value) > MAX_DEPTH {
+            return Err(format!("nested deeper than {MAX_DEPTH}"));
+        }
+        oracle_check(value, schema, "$")
+    }
+
+    fn oracle_check(value: &Value, schema: &BodySchema, at: &str) -> Result<(), String> {
+        if let Some(kind) = &schema.kind {
+            let actual = kind_of(value);
+            let fits = actual == kind || (kind == "number" && actual == "integer");
+            if !fits {
+                return Err(format!("{at}: {actual} where {kind} is expected"));
+            }
+        }
+        if !schema.enumeration.is_empty() && !schema.enumeration.contains(value) {
+            return Err(format!("{at}: not one of the allowed values"));
+        }
+        match value {
+            Value::String(text) => {
+                let length = text.chars().count() as u64;
+                if schema.min_length.is_some_and(|min| length < min)
+                    || schema.max_length.is_some_and(|max| length > max)
+                {
+                    return Err(format!("{at}: length {length} out of range"));
+                }
+            }
+            Value::Number(number) => {
+                let value = number.as_f64().unwrap_or(f64::NAN);
+                let below = schema
+                    .minimum
+                    .as_ref()
+                    .and_then(serde_json::Number::as_f64)
+                    .is_some_and(|min| value < min);
+                let above = schema
+                    .maximum
+                    .as_ref()
+                    .and_then(serde_json::Number::as_f64)
+                    .is_some_and(|max| value > max);
+                if below || above || value.is_nan() {
+                    return Err(format!("{at}: {number} out of range"));
+                }
+            }
+            Value::Array(items) => {
+                if schema.max_items.is_some_and(|max| items.len() as u64 > max) {
+                    return Err(format!("{at}: more than the allowed items"));
+                }
+                if let Some(item) = &schema.items {
+                    for (index, value) in items.iter().enumerate() {
+                        oracle_check(value, item, &format!("{at}[{index}]"))?;
+                    }
+                }
+            }
+            Value::Object(map) => {
+                if let Some(missing) = schema.required.iter().find(|name| !map.contains_key(*name))
+                {
+                    return Err(format!("{at}: `{missing}` is required"));
+                }
+                for (name, value) in map {
+                    match schema.properties.get(name) {
+                        Some(property) => oracle_check(value, property, &format!("{at}.{name}"))?,
+                        None if schema.additional_properties == Some(false) => {
+                            return Err(format!("{at}: `{name}` is not allowed"));
+                        }
+                        None => {}
+                    }
+                }
+            }
+            Value::Null | Value::Bool(_) => {}
+        }
+        Ok(())
+    }
+
+    struct Gen(u64);
+
+    impl Gen {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+
+        fn name(&mut self) -> String {
+            ["a", "b", "id", "a.b", "x[0]", "ünï", "", "$"][self.below(8) as usize].to_string()
+        }
+
+        fn scalar(&mut self) -> Value {
+            match self.below(8) {
+                0 => Value::Null,
+                1 => json!(self.below(2) == 0),
+                2 => json!(self.below(200) as i64 - 100),
+                3 => json!(u64::MAX - self.below(3)),
+                4 => json!((self.below(400) as f64) / 7.0 - 20.0),
+                5 => json!("x".repeat(self.below(6) as usize)),
+                6 => json!("é".repeat(self.below(4) as usize)),
+                _ => json!(["admin", "user", "root"][self.below(3) as usize]),
+            }
+        }
+
+        fn schema(&mut self, depth: u32) -> BodySchema {
+            let mut schema = BodySchema::default();
+            let kind = [
+                "object", "array", "string", "integer", "number", "boolean", "null",
+            ];
+            let pick = self.below(if depth > 3 { 6 } else { 9 }) as usize;
+            if pick < kind.len() && (depth <= 3 || pick >= 2) {
+                schema.kind = Some(kind[pick].to_string());
+            }
+            if self.below(6) == 0 {
+                schema.enumeration = (0..1 + self.below(3)).map(|_| self.scalar()).collect();
+            }
+            if self.below(3) == 0 {
+                schema.min_length = Some(self.below(3));
+                schema.max_length = Some(1 + self.below(5));
+            }
+            if self.below(3) == 0 {
+                schema.minimum = Some((self.below(50) as i64 - 30).into());
+                schema.maximum = serde_json::Number::from_f64(self.below(80) as f64 / 3.0);
+            }
+            if depth < 4 && self.below(2) == 0 {
+                schema.items = Some(Box::new(self.schema(depth + 1)));
+                let max_items = self.below(5);
+                schema.max_items = (self.below(2) == 0).then_some(max_items);
+            }
+            if depth < 4 && self.below(2) == 0 {
+                for _ in 0..self.below(4) {
+                    let name = self.name();
+                    let property = self.schema(depth + 1);
+                    schema.properties.insert(name, property);
+                }
+                schema.required = (0..self.below(3)).map(|_| self.name()).collect();
+                schema.additional_properties =
+                    [None, Some(false), Some(true)][self.below(3) as usize];
+            }
+            schema
+        }
+
+        fn value(&mut self, schema: &BodySchema, depth: u32) -> Value {
+            if depth > 6 || self.below(10) == 0 {
+                return if depth < 4 && self.below(3) == 0 {
+                    let child = self.schema(depth + 1);
+                    json!([self.value(&child, depth + 1)])
+                } else {
+                    self.scalar()
+                };
+            }
+            if !schema.enumeration.is_empty() && self.below(2) == 0 {
+                return schema.enumeration[self.below(schema.enumeration.len() as u64) as usize]
+                    .clone();
+            }
+            match schema.kind.as_deref() {
+                Some("object") | None if !schema.properties.is_empty() || schema.kind.is_some() => {
+                    let mut map = serde_json::Map::new();
+                    for (name, property) in &schema.properties {
+                        if self.below(5) != 0 {
+                            map.insert(name.clone(), self.value(property, depth + 1));
+                        }
+                    }
+                    if self.below(4) == 0 {
+                        map.insert(self.name(), self.scalar());
+                    }
+                    Value::Object(map)
+                }
+                Some("array") | None => {
+                    let item = schema.items.as_deref().cloned().unwrap_or_default();
+                    Value::Array(
+                        (0..self.below(5))
+                            .map(|_| self.value(&item, depth + 1))
+                            .collect(),
+                    )
+                }
+                _ => self.scalar(),
+            }
+        }
+    }
+
+    #[test]
+    fn validation_answers_with_the_same_message_as_a_walk_that_builds_every_path() {
+        let mut random = Gen(0x9e37_79b9_7f4a_7c15);
+        let (mut valid, mut nested) = (0, 0);
+        for round in 0..20_000 {
+            let schema = random.schema(0);
+            let value = random.value(&schema, 0);
+            let expected = oracle_validate(&value, &schema);
+            assert_eq!(
+                validate(&value, &schema),
+                expected,
+                "round {round}: {value}"
+            );
+            valid += usize::from(expected.is_ok());
+            nested += usize::from(
+                expected
+                    .as_ref()
+                    .is_err_and(|error| error.starts_with("$.") || error.starts_with("$[")),
+            );
+        }
+        assert!(
+            valid > 1000 && nested > 1000,
+            "valid {valid}, nested errors {nested}"
+        );
+
+        let mut deep = json!({ "a": "wrong" });
+        for _ in 0..MAX_DEPTH {
+            deep = json!([deep]);
+        }
+        let strict = schema(json!({ "type": "object" }));
+        assert_eq!(validate(&deep, &strict), oracle_validate(&deep, &strict));
+        assert_eq!(
+            validate(&deep, &strict).unwrap_err(),
+            "nested deeper than 32"
+        );
     }
 }

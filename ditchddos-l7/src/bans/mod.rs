@@ -435,28 +435,33 @@ impl ManualBans {
             return false;
         }
         let generation = self.generation();
-        let current = || {
-            self.inner
-                .compiled
-                .load_full()
-                .filter(|compiled| compiled.generation == generation && compiled.node_id == node_id)
+        let fresh =
+            |compiled: &Compiled| compiled.generation == generation && compiled.node_id == node_id;
+        let hit = |compiled: &Compiled| {
+            compiled
+                .table
+                .matches(ip.to_canonical())
+                .any(|(_, expires_at)| expires_at.is_none_or(|expires_at| expires_at > now))
         };
-        let compiled = current().unwrap_or_else(|| {
-            let _compiling = self
-                .inner
-                .compiling
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            current().unwrap_or_else(|| {
-                let fresh = Arc::new(self.compile(generation, node_id));
-                self.inner.compiled.store(Some(Arc::clone(&fresh)));
-                fresh
-            })
-        });
-        compiled
-            .table
-            .matches(ip.to_canonical())
-            .any(|(_, expires_at)| expires_at.is_none_or(|expires_at| expires_at > now))
+        if let Some(compiled) = &*self.inner.compiled.load()
+            && fresh(compiled)
+        {
+            return hit(compiled);
+        }
+        let _compiling = self
+            .inner
+            .compiling
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(compiled) = &*self.inner.compiled.load()
+            && fresh(compiled)
+        {
+            return hit(compiled);
+        }
+        let compiled = self.compile(generation, node_id);
+        let blocked = hit(&compiled);
+        self.inner.compiled.store(Some(Arc::new(compiled)));
+        blocked
     }
 
     fn compile(&self, generation: u64, node_id: &str) -> Compiled {
@@ -684,5 +689,47 @@ mod tests {
             .expect("edit");
 
         assert!(store.blocks("198.51.100.7".parse().expect("ip"), "n", NOW));
+    }
+
+    #[test]
+    fn the_request_path_follows_every_edit_and_each_node_its_own_scope() {
+        let store = ManualBans::in_memory();
+        let ip = |raw: &str| raw.parse::<IpAddr>().expect("ip");
+        let edit = |change: &dyn Fn(&mut Vec<ManualBan>)| {
+            store
+                .edit(|bans| {
+                    change(bans);
+                    Ok::<_, String>(())
+                })
+                .expect("edit");
+        };
+        assert!(!store.blocks(ip("192.0.2.1"), "edge-1", NOW));
+
+        edit(&|bans| {
+            bans.push(ban(
+                "192.0.2.1",
+                None,
+                BanScope::Nodes(vec!["edge-1".into()]),
+            ))
+        });
+        for _ in 0..3 {
+            assert!(store.blocks(ip("192.0.2.1"), "edge-1", NOW));
+            assert!(!store.blocks(ip("192.0.2.1"), "edge-2", NOW));
+        }
+
+        edit(&|bans| bans.push(ban("192.0.2.9", None, BanScope::All)));
+        assert!(store.blocks(ip("192.0.2.9"), "edge-2", NOW));
+        assert!(store.blocks(ip("192.0.2.9"), "edge-1", NOW));
+        assert!(store.blocks(ip("192.0.2.1"), "edge-1", NOW));
+
+        edit(&|bans| bans.retain(|ban| ban.target.to_string() != "192.0.2.1"));
+        assert!(!store.blocks(ip("192.0.2.1"), "edge-1", NOW));
+        assert!(store.blocks(ip("192.0.2.9"), "edge-1", NOW));
+
+        edit(&|bans| bans.clear());
+        assert!(!store.blocks(ip("192.0.2.9"), "edge-1", NOW));
+        edit(&|bans| bans.push(ban("192.0.2.9", Some(NOW + 5), BanScope::All)));
+        assert!(store.blocks(ip("192.0.2.9"), "edge-1", NOW));
+        assert!(!store.blocks(ip("192.0.2.9"), "edge-1", NOW + 5));
     }
 }

@@ -44,7 +44,7 @@ pub(crate) use path::PathMatcher;
 pub use path::{PathFilter, RequestPath, builtin_rule, inspect_request_line};
 pub use policy::{DomainPolicy, WafConfigError};
 pub use rate_limit::RateLimitFilter;
-pub(crate) use rate_limit::rate_bucket;
+pub(crate) use rate_limit::{rate_bucket, scope_id};
 pub use under_attack::{
     UNDER_ATTACK_API_RULE_ID, UNDER_ATTACK_NEW_RULE_ID, UNDER_ATTACK_RULE_ID, flush_ban_log,
     spawn_ban_log_flush,

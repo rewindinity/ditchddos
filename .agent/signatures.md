@@ -86,12 +86,12 @@ L23 enum Refusal
 L31 impl Refusal
   L33 const fn status(&self) -> StatusCode
 L67 (crate) struct CompiledApi
-L74 impl CompiledApi
-  L75 (crate) fn new(api: &ApiConfig) -> Self
-L345 struct ApiFilter
-L347 impl WafRule for ApiFilter
-L386 async fn inspect_body(req: Request<ReqBody>, ctx: &RequestContext) -> Result<Request<ReqBody>, Box<(Response<RespBody>, WafDecision)>>
-L454 fn spawn_jwks_refresh(engine: crate::config::ConfigEngine) -> tokio::task::JoinHandle<()>
+L76 impl CompiledApi
+  L77 (crate) fn new(domain: &DomainConfig) -> Self
+L363 struct ApiFilter
+L365 impl WafRule for ApiFilter
+L404 async fn inspect_body(req: Request<ReqBody>, ctx: &RequestContext) -> Result<Request<ReqBody>, Box<(Response<RespBody>, WafDecision)>>
+L472 fn spawn_jwks_refresh(engine: crate::config::ConfigEngine) -> tokio::task::JoinHandle<()>
 
 ### ditchddos-l7/src/apiguard/openapi.rs
 L14 fn import(document: &[u8]) -> Result<Vec<ApiEndpoint>, String>
@@ -2738,41 +2738,41 @@ L26 struct SuggestedWindow
 L33 struct RenewalStatus
 
 ### ditchddos-l7/src/under_attack/mod.rs
-L17 const ALL_DOMAINS: &str
-L18 const MAX_ENTRIES: usize
-L24 enum Mode
-L32 enum Source
-L37 impl Source
-  L39 const fn as_str(self) -> &'static str
-L49 struct Entry
-L62 impl Entry
-  L64 fn is_live(&self, now: u64) -> bool
-L76 fn parse_entries(bytes: &[u8]) -> Result<Vec<Entry>, String>
-L105 enum UnderAttackError
-L130 enum Scope
-L137 enum Switch
-L146 struct Activation
-L157 struct AutoHold
-L162 struct DomainStatus
-L171 struct OpenIncident
-L177 struct Transition
-L288 struct UnderAttack
-L306 impl UnderAttack
-  L308 fn load(shared: PathBuf, local: PathBuf) -> Result<Self, UnderAttackError>
-  L313 fn in_memory() -> Self
-  L338 fn subscribe(&self) -> watch::Receiver<u64>
-  L343 fn reload_shared(&self) -> Result<(), UnderAttackError>
-  L354 fn entries(&self, scope: Scope) -> Vec<Entry>
-  L367 fn set_manual(&self, scope: Scope, domain: &str, switch: Switch, for_secs: Option<u64>, by: Option<String>, now: u64) -> Result<(), UnderAttackError>
-  L403 fn observe(&self, scope: Scope, config: &DitchConfig, incidents: &[OpenIncident], now: u64, wants: impl Fn(&UnderAttackConfig) -> bool) -> Result<(), UnderAttackError>
-  L482 fn resolve(&self, domain: &str, now: u64) -> (Option<Activation>, Option<AutoHold>)
-  L518 fn status(&self, config: &DitchConfig, now: u64) -> Vec<DomainStatus>
-  L536 fn refresh(&self, config: &DitchConfig, now: u64) -> Vec<Transition>
-  L582 fn active(&self) -> Arc<HashMap<String, Activation>>
-  L589 fn node_active(&self) -> bool
-  L594 fn set_l3_incident(&self, open: bool)
-  L604 fn derive(&self, base: &Arc<DitchConfig>) -> Arc<DitchConfig>
-L649 fn settings_for(config: &DitchConfig, domain: &DomainConfig) -> UnderAttackConfig
+L18 const ALL_DOMAINS: &str
+L19 const MAX_ENTRIES: usize
+L25 enum Mode
+L33 enum Source
+L38 impl Source
+  L40 const fn as_str(self) -> &'static str
+L50 struct Entry
+L63 impl Entry
+  L65 fn is_live(&self, now: u64) -> bool
+L82 fn parse_entries(bytes: &[u8]) -> Result<Vec<Entry>, String>
+L111 enum UnderAttackError
+L136 enum Scope
+L143 enum Switch
+L152 struct Activation
+L163 struct AutoHold
+L168 struct DomainStatus
+L177 struct OpenIncident
+L183 struct Transition
+L359 struct UnderAttack
+L377 impl UnderAttack
+  L379 fn load(shared: PathBuf, local: PathBuf) -> Result<Self, UnderAttackError>
+  L384 fn in_memory() -> Self
+  L409 fn subscribe(&self) -> watch::Receiver<u64>
+  L414 fn reload_shared(&self) -> Result<(), UnderAttackError>
+  L425 fn entries(&self, scope: Scope) -> Vec<Entry>
+  L438 fn set_manual(&self, scope: Scope, domain: &str, switch: Switch, for_secs: Option<u64>, by: Option<String>, now: u64) -> Result<(), UnderAttackError>
+  L474 fn observe(&self, scope: Scope, config: &DitchConfig, incidents: &[OpenIncident], now: u64, wants: impl Fn(&UnderAttackConfig) -> bool) -> Result<(), UnderAttackError>
+  L557 fn resolve(&self, domain: &str, now: u64) -> (Option<Activation>, Option<AutoHold>)
+  L569 fn status(&self, config: &DitchConfig, now: u64) -> Vec<DomainStatus>
+  L589 fn refresh(&self, config: &DitchConfig, now: u64) -> Vec<Transition>
+  L639 fn active(&self) -> Arc<HashMap<String, Activation>>
+  L646 fn node_active(&self) -> bool
+  L651 fn set_l3_incident(&self, open: bool)
+  L661 fn derive(&self, base: &Arc<DitchConfig>) -> Arc<DitchConfig>
+L706 fn settings_for(config: &DitchConfig, domain: &DomainConfig) -> UnderAttackConfig
 
 ### ditchddos-l7/src/uptime/health.rs
 L8 enum BackendHealth
@@ -2955,6 +2955,7 @@ L101 struct DomainPolicy
 
 ### ditchddos-l7/src/waf/rate_limit.rs
 L23 (crate) fn rate_bucket(ip: IpAddr) -> IpAddr
+L31 (crate) fn scope_id(name: String) -> u32
 L328 struct RateLimitFilter
 L333 impl RateLimitFilter
   L335 fn new() -> Self

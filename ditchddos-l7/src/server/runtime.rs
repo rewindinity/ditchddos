@@ -59,7 +59,7 @@ impl DomainRuntime {
 
     pub(crate) fn api(&self, domain: &DomainConfig) -> &crate::apiguard::CompiledApi {
         self.api
-            .get_or_init(|| crate::apiguard::CompiledApi::new(&domain.waf.api))
+            .get_or_init(|| crate::apiguard::CompiledApi::new(domain))
     }
 
     pub(crate) fn offered_challenges(&self, domain: &DomainConfig) -> OfferedChallenges {

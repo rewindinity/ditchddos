@@ -69,10 +69,13 @@ pub(crate) struct CompiledApi {
     key_header: Option<HeaderName>,
     /// Configured key digests to the caller they name. The first entry of a digest wins.
     keys: HashMap<[u8; 32], String>,
+    /// The domain's id in the rate limiter, the same across configurations.
+    scope: u32,
 }
 
 impl CompiledApi {
-    pub(crate) fn new(api: &ApiConfig) -> Self {
+    pub(crate) fn new(domain: &DomainConfig) -> Self {
+        let api = &domain.waf.api;
         let templates = api
             .endpoints
             .iter()
@@ -103,6 +106,7 @@ impl CompiledApi {
             templates,
             key_header,
             keys,
+            scope: crate::waf::scope_id(domain.domain.clone()),
         }
     }
 
@@ -219,31 +223,45 @@ fn authenticate(
     }
 }
 
+/// Who a request is counted for: the authenticated subject, else the address.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Caller {
+    Ip(std::net::IpAddr),
+    Named(String),
+    /// Every caller that found the table full.
+    Overflow,
+}
+
 /// Fixed windows per caller and domain. A full table forgets the callers whose window ended,
 /// then counts every new caller under one shared key, so a flood of identities cannot grow it.
 #[derive(Default)]
 struct Limiter {
-    windows: DashMap<(String, String), (u64, u64)>,
+    windows: DashMap<(u32, Caller), (u64, u64), foldhash::fast::RandomState>,
 }
 
 static LIMITER: LazyLock<Limiter> = LazyLock::new(Limiter::default);
 
 impl Limiter {
-    fn over(&self, domain: &str, subject: &str, limit: SubjectLimit, now: u64) -> bool {
+    fn over(&self, scope: u32, caller: Caller, limit: SubjectLimit, now: u64) -> bool {
         let window = now / limit.window_secs.max(1);
-        let mut key = (domain.to_owned(), subject.to_owned());
-        if !self.windows.contains_key(&key) && self.windows.len() >= limit.max_subjects {
+        let count = |entry: &mut (u64, u64)| {
+            if entry.0 != window {
+                *entry = (window, 0);
+            }
+            entry.1 += 1;
+            entry.1 > limit.requests
+        };
+        let mut key = (scope, caller);
+        if let Some(mut entry) = self.windows.get_mut(&key) {
+            return count(&mut entry);
+        }
+        if self.windows.len() >= limit.max_subjects {
             self.windows.retain(|_, (start, _)| *start == window);
             if self.windows.len() >= limit.max_subjects {
-                key.1 = "(overflow)".to_string();
+                key.1 = Caller::Overflow;
             }
         }
-        let mut entry = self.windows.entry(key).or_insert((window, 0));
-        if entry.0 != window {
-            *entry = (window, 0);
-        }
-        entry.1 += 1;
-        entry.1 > limit.requests
+        count(&mut self.windows.entry(key).or_insert((window, 0)))
     }
 }
 
@@ -278,8 +296,8 @@ fn check_head(
         None => None,
     };
     if let Some(limit) = api.limit {
-        let caller = subject.unwrap_or_else(|| format!("ip:{client}"));
-        if LIMITER.over(&domain.domain, &caller, limit, now) {
+        let caller = subject.map_or(Caller::Ip(client), Caller::Named);
+        if LIMITER.over(compiled.scope, caller, limit, now) {
             return Err(Refusal::TooManyRequests);
         }
     }
@@ -337,7 +355,7 @@ fn with_compiled<R>(
 ) -> R {
     match ctx.domain_runtime() {
         Some(runtime) => f(runtime.api(domain)),
-        None => f(&CompiledApi::new(&domain.waf.api)),
+        None => f(&CompiledApi::new(domain)),
     }
 }
 
@@ -515,7 +533,7 @@ mod tests {
         let check = |method, uri| {
             check_head(
                 &domain,
-                &CompiledApi::new(&domain.waf.api),
+                &CompiledApi::new(&domain),
                 &get(method, uri, &[]),
                 ip,
                 0,
@@ -543,6 +561,117 @@ mod tests {
         );
     }
 
+    #[derive(Clone, Copy)]
+    enum Who {
+        Ip(std::net::IpAddr),
+        Named(&'static str),
+    }
+
+    fn limiter_over(
+        limiter: &Limiter,
+        scope: u32,
+        who: Who,
+        limit: SubjectLimit,
+        now: u64,
+    ) -> bool {
+        let caller = match who {
+            Who::Ip(ip) => Caller::Ip(ip),
+            Who::Named(name) => Caller::Named(name.to_string()),
+        };
+        limiter.over(scope, caller, limit, now)
+    }
+
+    #[derive(Default)]
+    struct OracleLimiter {
+        windows: DashMap<(String, String), (u64, u64)>,
+    }
+
+    impl OracleLimiter {
+        fn over(&self, domain: &str, subject: &str, limit: SubjectLimit, now: u64) -> bool {
+            let window = now / limit.window_secs.max(1);
+            let mut key = (domain.to_owned(), subject.to_owned());
+            if !self.windows.contains_key(&key) && self.windows.len() >= limit.max_subjects {
+                self.windows.retain(|_, (start, _)| *start == window);
+                if self.windows.len() >= limit.max_subjects {
+                    key.1 = "(overflow)".to_string();
+                }
+            }
+            let mut entry = self.windows.entry(key).or_insert((window, 0));
+            if entry.0 != window {
+                *entry = (window, 0);
+            }
+            entry.1 += 1;
+            entry.1 > limit.requests
+        }
+    }
+
+    #[test]
+    fn the_limiter_counts_like_one_table_of_domain_and_caller_strings() {
+        let domains = ["a.example", "b.example", "c.example"];
+        let callers = [
+            Who::Ip("198.51.100.1".parse().unwrap()),
+            Who::Ip("198.51.100.2".parse().unwrap()),
+            Who::Ip("::ffff:198.51.100.1".parse().unwrap()),
+            Who::Ip("2001:db8::1".parse().unwrap()),
+            Who::Named("key:mobile"),
+            Who::Named("key:web"),
+            Who::Named("jwt:alice"),
+            Who::Named("jwt:ip:198.51.100.1"),
+        ];
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let scopes = domains.map(|domain| crate::waf::scope_id(domain.to_string()));
+        let (mut overs, mut overflowed) = (0, false);
+        for run in 0..40 {
+            let limiter = Limiter::default();
+            let oracle = OracleLimiter::default();
+            let limits: Vec<SubjectLimit> = domains
+                .iter()
+                .map(|_| SubjectLimit {
+                    requests: 1 + next() % 4,
+                    window_secs: [1, 10, 60][(next() % 3) as usize],
+                    max_subjects: [2, 5, 100][(next() % 3) as usize],
+                })
+                .collect();
+            let mut now = 1_000_000;
+            for step in 0..300 {
+                now += next() % 4;
+                let index = (next() % domains.len() as u64) as usize;
+                let who = callers[(next() % callers.len() as u64) as usize];
+                let caller = match who {
+                    Who::Ip(ip) => format!("ip:{ip}"),
+                    Who::Named(name) => name.to_string(),
+                };
+                let expected = oracle.over(domains[index], &caller, limits[index], now);
+                assert_eq!(
+                    limiter_over(&limiter, scopes[index], who, limits[index], now),
+                    expected,
+                    "run {run}, step {step}: {} {caller}",
+                    domains[index]
+                );
+                assert_eq!(
+                    limiter.windows.len(),
+                    oracle.windows.len(),
+                    "run {run}, step {step}"
+                );
+                overs += usize::from(expected);
+                overflowed |= oracle
+                    .windows
+                    .iter()
+                    .any(|entry| entry.key().1 == "(overflow)");
+            }
+        }
+        assert!(
+            overs > 100 && overflowed,
+            "the sequence reaches the limits and the shared bucket"
+        );
+    }
+
     #[test]
     fn keys_identify_callers_and_limits_follow_them_across_addresses() {
         let key = "secret-key-1";
@@ -554,7 +683,7 @@ mod tests {
         assert!(matches!(
             check_head(
                 &domain,
-                &CompiledApi::new(&domain.waf.api),
+                &CompiledApi::new(&domain),
                 &get("GET", "/api/x", &[]),
                 "198.51.100.1".parse().unwrap(),
                 6_000
@@ -564,7 +693,7 @@ mod tests {
         assert!(matches!(
             check_head(
                 &domain,
-                &CompiledApi::new(&domain.waf.api),
+                &CompiledApi::new(&domain),
                 &get("GET", "/api/x", &[("x-api-key", "wrong")]),
                 "198.51.100.1".parse().unwrap(),
                 6_000
@@ -576,7 +705,7 @@ mod tests {
                 let ip = format!("203.0.113.{n}").parse().unwrap();
                 check_head(
                     &domain,
-                    &CompiledApi::new(&domain.waf.api),
+                    &CompiledApi::new(&domain),
                     &get("GET", "/api/x", &[("x-api-key", key)]),
                     ip,
                     6_000,
@@ -588,7 +717,7 @@ mod tests {
         assert_eq!(
             check_head(
                 &domain,
-                &CompiledApi::new(&domain.waf.api),
+                &CompiledApi::new(&domain),
                 &get("GET", "/api/x", &[("x-api-key", key)]),
                 "203.0.113.9".parse().unwrap(),
                 6_060
@@ -734,7 +863,7 @@ mod tests {
             let domain = api(
                 serde_json::json!({ "mode": "enforce", "paths": ["/"], "endpoints": endpoints }),
             );
-            let compiled = CompiledApi::new(&domain.waf.api);
+            let compiled = CompiledApi::new(&domain);
             for path in paths {
                 for method in &methods {
                     let old = head::endpoint(&domain.waf.api, method, path)
@@ -773,7 +902,7 @@ mod tests {
                     });
                 let new = check_head(
                     &domain,
-                    &CompiledApi::new(&domain.waf.api),
+                    &CompiledApi::new(&domain),
                     &req,
                     "198.51.100.1".parse().unwrap(),
                     0,
@@ -811,7 +940,7 @@ mod tests {
                 let domain = api(
                     serde_json::json!({ "mode": "enforce", "paths": ["/"], "auth": { "type": "api_key", "header": header, "keys": keys } }),
                 );
-                let compiled = CompiledApi::new(&domain.waf.api);
+                let compiled = CompiledApi::new(&domain);
                 let auth = domain.waf.api.auth.as_ref().unwrap();
                 for (name, value) in [
                     ("x-api-key", "alpha"),
