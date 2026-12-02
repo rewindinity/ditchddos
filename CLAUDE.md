@@ -12,7 +12,7 @@ L7 opens L3's pinned maps under `/sys/fs/bpf/ditchddos` and writes bans/presets 
    (every pub item with `Lnn` line numbers) or `.agent/schema_summary.md` (SQL tables, all HTTP
    routes with handler names, config.json serde tree, disk layout, BPF maps/structs/presets). Then
    read only that line range of the source with `Read offset/limit`. Never read a whole 1000+ line
-   file (model.rs, maps.rs, api.rs, notifier.rs, cache.rs, panel_api.rs, the BPF .c files).
+   file (model.rs, api.rs, notifier.rs, cache.rs, panel_api.rs, the BPF .c files).
 3. **Golden path cloning.** Before adding a feature, read only the golden-path file for that layer.
 4. **Self-maintenance.** After adding or renaming modules, pub items, routes, config fields, tables
    or BPF maps, run `make map` (= `python3 .agent/update_map.py`) before finishing.
@@ -64,7 +64,7 @@ L7 opens L3's pinned maps under `/sys/fs/bpf/ditchddos` and writes bans/presets 
 | IP sets, feeds (countries, ASNs) | `ipset/`, `feeds/{mod,fetch,countries,asn,cron}.rs` | |
 | User-Agent sets (bot categories) | `agents/{mod,pattern,normalize}.rs`, sources `feeds/agents.rs`, panel `panel/agents.rs` + `js/views/agents.js` | built-in data `agents/builtin/*.txt` from `tools/agent_sets.py`; loaded inside the IP set snapshot |
 | Under Attack mode | `under_attack/mod.rs` | |
-| XDP control from L7 | `xdp/{mod,maps,manager,synproxy,quic,offload,sys}.rs` | raw bpf() in `sys.rs` |
+| XDP control from L7 | `xdp/{mod,manager,synproxy,quic,offload,sys}.rs`, `xdp/maps/` | raw bpf() in `sys.rs`; `maps/`: `abi` (ABI mirrors, constants), `bans`, `cidr`, `limits` (presets, limits, guard), `proxy` (SYN proxy, QUIC), `stats`, `control` (`XdpControl`); `XdpMaps` in `maps/mod.rs` |
 | Telemetry (PostgreSQL) | `telemetry/{mod,worker,store,aggregate,event}.rs` | |
 | Notifications | `notify/{mod,notifier,detect}.rs` | channels `discord, ntfy, smtp, plain`; `reports.rs` |
 | Metrics (Prometheus) | `metrics/{mod,server,catalog}.rs` | |
@@ -95,7 +95,7 @@ L7 opens L3's pinned maps under `/sys/fs/bpf/ditchddos` and writes bans/presets 
 | Unit test | in-file `#[cfg(test)] mod tests` (e.g. bottom of `src/config/threats.rs`) |
 | Integration test (spawns binary) | `tests/sighup_reload.rs` ; panel API test: `tests/panel_reports.rs` |
 | Benchmark | `benches/ipset_lookup.rs` + `[[bench]]` entry in `Cargo.toml` |
-| BPF map | define in `ditchddos_kern.bpf.c`, ABI struct in `ditchddos_maps.h`, mirror in `src/xdp/maps.rs`, add to `EXPECTED_BPF_MAPS` only if L7 cannot run without it (a map newer than the L3 object L7 may meet is opened with `open_if_pinned`, as `xdp_autoban_*`), list preallocated maps in `sized_maps` (`ditchddos_xdp.c`) and in the pin check of `tests/vm-guest.sh` |
+| BPF map | define in `ditchddos_kern.bpf.c`, ABI struct in `ditchddos_maps.h`, mirror in `src/xdp/maps/abi.rs`, add to `EXPECTED_BPF_MAPS` only if L7 cannot run without it (a map newer than the L3 object L7 may meet is opened with `open_if_pinned`, as `xdp_autoban_*`), list preallocated maps in `sized_maps` (`ditchddos_xdp.c`) and in the pin check of `tests/vm-guest.sh` |
 
 ## Conventions
 
@@ -139,7 +139,7 @@ assume the previous release was installed, and it has to be cumulative and idemp
   warning; a stale or unreadable state file must never stop the node.
 - **PostgreSQL**: additive only (`CREATE … IF NOT EXISTS`, `ALTER TABLE … ADD COLUMN IF NOT EXISTS`,
   as `telemetry/store.rs`); data moves must be idempotent and safe to run again on every start.
-- **BPF ABI** (`ditchddos_maps.h` ↔ `xdp/maps.rs`): append fields or take `reserved` slots, never
+- **BPF ABI** (`ditchddos_maps.h` ↔ `xdp/maps/abi.rs`): append fields or take `reserved` slots, never
   reorder; open maps newer than the oldest supported L3 object with `open_if_pinned`. L7 must start
   against the previous release's pinned maps, since a node may update L7 before reloading L3.
 - **Cluster wire and panel API**: a panel and its workers run mixed versions during a rollout. New

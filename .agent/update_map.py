@@ -526,7 +526,7 @@ def build_schema():
         "",
         "Default base dir /etc/ditchddos. " + "; ".join(layout_paths()),
         "",
-        "## XDP / eBPF (ditchddos-l3; pinned under /sys/fs/bpf/ditchddos, read by ditchddos-l7/src/xdp/maps.rs)",
+        "## XDP / eBPF (ditchddos-l3; pinned under /sys/fs/bpf/ditchddos, read by ditchddos-l7/src/xdp/maps/)",
         "",
         "Presets: " + ", ".join(c_defines(L3 / "include" / "ditchddos_maps.h", ["PRESET_"])),
         "",

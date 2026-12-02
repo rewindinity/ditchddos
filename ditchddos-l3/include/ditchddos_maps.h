@@ -1,4 +1,4 @@
-/* Binary contract with ditchddos-l7/src/xdp/maps.rs. */
+/* Binary contract with ditchddos-l7/src/xdp/maps/abi.rs. */
 #ifndef DITCHDDOS_MAPS_H
 #define DITCHDDOS_MAPS_H
 

@@ -3087,142 +3087,161 @@ L81 impl XdpManager
   L283 fn sync_stored_bans(&self) -> Result<SyncReport, XdpError>
 L605 (crate) fn monitors_pass_by_address(config: &DitchConfig) -> bool
 
-### ditchddos-l7/src/xdp/maps.rs
-L29 const PRESET_NONE: u8
-L30 const PRESET_DITCHDDOS: u8
-L31 const PRESET_RATELIMIT: u8
-L32 const PRESET_MANUAL: u8
-L33 const PRESET_GEOBLOCK: u8
-L34 const PRESET_MALICIOUS: u8
-L35 const PRESET_ANTI_AMP: u8
-L36 const PRESET_TLS_ANOMALY: u8
-L37 const PRESET_QUIC_ANOMALY: u8
-L38 const PRESET_SYNFLOOD: u8
-L39 const PRESET_ICMP: u8
-L40 const PRESET_FRAGMENT: u8
-L41 const PRESET_L4_ANOMALY: u8
-L42 const PRESET_BYTE_RATE: u8
-L43 const PRESET_MANUAL_BLOCK: u8
-L44 const PRESET_ASN: u8
-L45 const PRESET_SYNPROXY: u8
-L46 const PRESET_FIREWALL: u8
-L47 const PRESET_PROTOCOL: u8
-L48 const PRESET_SLOTS: u32
-L50 const BAN_FLAG_STORED: u8
-L51 const BAN_FLAG_L7: u8
-L52 const BAN_FLAG_PREFIX: u8
-L53 const BAN_FLAG_AUTO: u8
-L55 const CIDR_ACTION_PASS: u8
-L56 const CIDR_ACTION_DROP: u8
-L57 const CIDR_ACTION_TRUST: u8
-L58 const CIDR_SET_MANAGED: u16
-L59 const CIDR_SET_LOCAL: u16
-L61 const STAT_PASSED: u32
-L62 const STAT_WHITELISTED: u32
-L63 const STAT_MALFORMED: u32
-L64 const STAT_NON_IP: u32
-L67 const PASSED_SLOTS: [(u32, &str); 3]
-L72 const DROP_SLOTS: [(u8, &str); 19]
-L106 const GUARD_MAP: &str
-L119 const ATTACH_GENERIC: &str
-L131 const SYNPROXY_STAT_SLOTS: usize
-L136 const CIDR_HINT_MAPS: [&str; 2]
-L152 const PROXY_MAPS: [&str; 7]
-L162 const SYNPROXY_OFF: u32
-L163 const SYNPROXY_ON: u32
-L164 const SYNPROXY_AUTO: u32
-L167 const SYNPROXY_STAT_SYN: usize
-L168 const SYNPROXY_STAT_SYNACK_SENT: usize
-L169 const SYNPROXY_STAT_BUDGET_DROP: usize
-L170 const SYNPROXY_STAT_EGRESS_DROP: usize
-L171 const SYNPROXY_STAT_COOKIE_OK: usize
-L172 const SYNPROXY_STAT_COOKIE_BAD: usize
-L173 const SYNPROXY_STAT_VALIDATED_PASS: usize
-L174 const SYNPROXY_STAT_ASSIGN_FAILED: usize
-L175 const SYNPROXY_STAT_SHAPE_DROP: usize
-L176 const SYNPROXY_STAT_VALIDATED_CAPPED: usize
-L180 struct SynProxyCell
-L242 struct QuicCell
-L294 type SipKey
-L576 struct CidrWriter<'a>
-L584 impl CidrWriter<'_>
-  L597 fn insert(&self, network: IpNetwork, rule: CidrRule) -> Result<(), XdpError>
-  L613 fn remove(&self, network: IpNetwork) -> Result<bool, XdpError>
-  L619 fn entries(&self) -> Result<Vec<(IpNetwork, CidrRule)>, XdpError>
-  L630 fn can_replace(&self) -> bool
-  L635 fn stage(&mut self) -> Result<(), XdpError>
-  L650 fn switch(&mut self) -> Result<(), XdpError>
-L699 struct HintSnapshot
-L756 enum XdpError
-L780 struct BanEntry
-L1062 struct CidrRule
-L1068 impl CidrRule
-  L1071 const fn pass(set_id: u16) -> Self
-  L1082 const fn trust(set_id: u16) -> Self
-  L1092 const fn exempts(self) -> bool
-  L1097 const fn drop(preset_id: u8, set_id: u16) -> Self
-  L1106 const fn is_managed(self) -> bool
-L1267 struct XdpMaps
-L1310 impl XdpMaps
-  L1311 fn open(pin_dir: &Path) -> Result<Self, XdpError>
-  L1419 fn apply_presets(&self, config: &XdpConfig) -> Result<(), XdpError>
-  L1426 fn disable_presets(&self, config: &XdpConfig) -> Result<(), XdpError>
-  L1435 fn preset_enabled(&self, id: u8) -> Result<bool, XdpError>
-  L1443 fn dropped_packets(&self) -> Result<u64, XdpError>
-  L1455 fn stat_counters(&self) -> Result<[u64; PRESET_SLOTS as usize], XdpError>
-  L1476 fn limits(&self) -> Result<XdpLimitValues, XdpError>
-  L1481 fn write_limits(&self, values: &XdpLimitValues) -> Result<bool, XdpError>
-  L1495 fn guard(&self) -> Result<Option<XdpGuardValues>, XdpError>
-  L1503 fn write_guard(&self, values: &XdpGuardValues) -> Result<bool, XdpError>
-  L1510 fn amp_ports(&self) -> Result<Vec<u16>, XdpError>
-  L1525 fn write_amp_ports(&self, ports: &[u16]) -> Result<usize, XdpError>
-  L1543 fn missing_proxy_maps(&self) -> Vec<String>
-  L1555 const fn firewall_maps(&self) -> Option<&super::firewall::FirewallMaps>
-  L1564 const fn has_proxy_maps(&self) -> bool
-  L1577 fn synproxy(&self) -> Result<SynProxyCell, XdpError>
-  L1585 fn update_synproxy(&self, edit: impl FnOnce(&mut SynProxyCell)) -> Result<bool, XdpError>
-  L1597 fn synproxy_key(&self, slot: u32) -> Result<SipKey, XdpError>
-  L1605 fn write_synproxy_key(&self, slot: u32, key: SipKey) -> Result<(), XdpError>
-  L1613 fn synproxy_counters(&self) -> Result<[u64; SYNPROXY_STAT_SLOTS], XdpError>
-  L1631 fn validated_sources(&self) -> Result<u64, XdpError>
-  L1661 fn synproxy_ports(&self) -> Result<Vec<u16>, XdpError>
-  L1666 fn write_synproxy_ports(&self, ports: &[u16]) -> Result<usize, XdpError>
-  L1682 fn quic(&self) -> Result<QuicCell, XdpError>
-  L1689 fn write_quic(&self, cell: &QuicCell) -> Result<bool, XdpError>
-  L1696 fn quic_keys(&self) -> Result<[SipKey; 2], XdpError>
-  L1708 fn write_quic_key(&self, slot: u32, key: SipKey, now_unix: u64) -> Result<(), XdpError>
-  L1718 fn quic_key_written_at(&self) -> Option<u64>
-  L1723 fn record_sync(&self, status: SyncStatus)
-  L1728 fn sync_status(&self) -> Option<SyncStatus>
-  L1737 fn cidr_writer(&self) -> Result<CidrWriter<'_>, XdpError>
-  L1747 fn insert_network(&self, network: IpNetwork, rule: CidrRule) -> Result<(), XdpError>
-  L1752 fn cidr_hint_built(&self) -> Option<bool>
-  L1758 fn cidr_hint_snapshot(&self) -> Option<HintSnapshot>
-  L1770 fn rewrite_cidr_hint(&self, before: &HintSnapshot, networks: impl IntoIterator<Item = IpNetwork>) -> Result<bool, XdpError>
-  L1804 fn l3_whitelist(&self) -> Result<Arc<[IpNetwork]>, XdpError>
-  L1820 fn remember_l3_whitelist(&self, networks: Arc<[IpNetwork]>)
-  L1825 fn renew_cidr_hint(&self) -> Result<(), XdpError>
-  L1836 fn network_rule(&self, network: IpNetwork) -> Result<Option<CidrRule>, XdpError>
-  L1846 fn remove_network(&self, network: IpNetwork) -> Result<bool, XdpError>
-  L1901 fn cidr_entries(&self) -> Result<Vec<(IpNetwork, CidrRule)>, XdpError>
-  L2025 fn vouch_prefix_bans_only(&self) -> Result<(), XdpError>
-  L2127 fn put_stored_ban(&self, ip: IpAddr, expires_at_unix: Option<u64>, now_unix: u64) -> Result<bool, XdpError>
-  L2168 fn stored_ban_addresses(&self) -> Vec<IpAddr>
-  L2178 fn remove_ban(&self, ip: IpAddr) -> Result<bool, XdpError>
-  L2272 fn ban_summary(&self) -> Arc<BanSummary>
-  L2296 fn live_bans_by_preset(&self) -> [(BanPreset, u64); 3]
-  L2349 fn attached_interfaces(&self) -> Vec<u32>
-  L2358 fn attached(&self) -> Vec<(String, &'static str)>
-  L2375 fn coverage(&self) -> (Vec<String>, Vec<String>)
-  L2389 fn pin_dir(&self) -> &Path
-  L2394 fn recheck_enforcement(&self) -> bool
-  L2427 fn set_internal_interfaces(&self, patterns: &[String])
-  L2456 fn is_enforcing(self: &Arc<Self>) -> bool
-  L2474 fn live_ban(&self, ip: IpAddr) -> Option<BanPreset>
-  L2484 fn live_ban_behind_proxy(&self, ip: IpAddr) -> Option<BanPreset>
-  L2499 fn seed_l7_bans(&self)
-L2573 impl BanSink for XdpMaps
-L2592 impl XdpControl for XdpMaps
+### ditchddos-l7/src/xdp/maps/abi.rs
+L6 const PRESET_NONE: u8
+L7 const PRESET_DITCHDDOS: u8
+L8 const PRESET_RATELIMIT: u8
+L9 const PRESET_MANUAL: u8
+L10 const PRESET_GEOBLOCK: u8
+L11 const PRESET_MALICIOUS: u8
+L12 const PRESET_ANTI_AMP: u8
+L13 const PRESET_TLS_ANOMALY: u8
+L14 const PRESET_QUIC_ANOMALY: u8
+L15 const PRESET_SYNFLOOD: u8
+L16 const PRESET_ICMP: u8
+L17 const PRESET_FRAGMENT: u8
+L18 const PRESET_L4_ANOMALY: u8
+L19 const PRESET_BYTE_RATE: u8
+L20 const PRESET_MANUAL_BLOCK: u8
+L21 const PRESET_ASN: u8
+L22 const PRESET_SYNPROXY: u8
+L23 const PRESET_FIREWALL: u8
+L24 const PRESET_PROTOCOL: u8
+L25 const PRESET_SLOTS: u32
+L27 const BAN_FLAG_STORED: u8
+L28 const BAN_FLAG_L7: u8
+L29 const BAN_FLAG_PREFIX: u8
+L30 const BAN_FLAG_AUTO: u8
+L32 const CIDR_ACTION_PASS: u8
+L33 const CIDR_ACTION_DROP: u8
+L34 const CIDR_ACTION_TRUST: u8
+L35 const CIDR_SET_MANAGED: u16
+L36 const CIDR_SET_LOCAL: u16
+L38 const STAT_PASSED: u32
+L39 const STAT_WHITELISTED: u32
+L40 const STAT_MALFORMED: u32
+L41 const STAT_NON_IP: u32
+L44 const PASSED_SLOTS: [(u32, &str); 3]
+L49 const DROP_SLOTS: [(u8, &str); 19]
+L82 const GUARD_MAP: &str
+L100 const SYNPROXY_STAT_SLOTS: usize
+L105 const CIDR_HINT_MAPS: [&str; 2]
+L113 const PROXY_MAPS: [&str; 7]
+L123 const SYNPROXY_OFF: u32
+L124 const SYNPROXY_ON: u32
+L125 const SYNPROXY_AUTO: u32
+L128 const SYNPROXY_STAT_SYN: usize
+L129 const SYNPROXY_STAT_SYNACK_SENT: usize
+L130 const SYNPROXY_STAT_BUDGET_DROP: usize
+L131 const SYNPROXY_STAT_EGRESS_DROP: usize
+L132 const SYNPROXY_STAT_COOKIE_OK: usize
+L133 const SYNPROXY_STAT_COOKIE_BAD: usize
+L134 const SYNPROXY_STAT_VALIDATED_PASS: usize
+L135 const SYNPROXY_STAT_ASSIGN_FAILED: usize
+L136 const SYNPROXY_STAT_SHAPE_DROP: usize
+L137 const SYNPROXY_STAT_VALIDATED_CAPPED: usize
+L141 struct SynProxyCell
+L203 struct QuicCell
+L255 type SipKey
+L272 struct BanEntry
+L401 struct CidrRule
+L407 impl CidrRule
+  L410 const fn pass(set_id: u16) -> Self
+  L421 const fn trust(set_id: u16) -> Self
+  L431 const fn exempts(self) -> bool
+  L436 const fn drop(preset_id: u8, set_id: u16) -> Self
+  L445 const fn is_managed(self) -> bool
+
+### ditchddos-l7/src/xdp/maps/bans.rs
+L185 impl XdpMaps
+  L293 fn vouch_prefix_bans_only(&self) -> Result<(), XdpError>
+  L395 fn put_stored_ban(&self, ip: IpAddr, expires_at_unix: Option<u64>, now_unix: u64) -> Result<bool, XdpError>
+  L436 fn stored_ban_addresses(&self) -> Vec<IpAddr>
+  L446 fn remove_ban(&self, ip: IpAddr) -> Result<bool, XdpError>
+  L540 fn ban_summary(&self) -> Arc<BanSummary>
+  L564 fn live_bans_by_preset(&self) -> [(BanPreset, u64); 3]
+  L599 fn live_ban(&self, ip: IpAddr) -> Option<BanPreset>
+  L609 fn live_ban_behind_proxy(&self, ip: IpAddr) -> Option<BanPreset>
+  L624 fn seed_l7_bans(&self)
+L638 impl BanSink for XdpMaps
+
+### ditchddos-l7/src/xdp/maps/cidr.rs
+L227 struct CidrWriter<'a>
+L235 impl CidrWriter<'_>
+  L248 fn insert(&self, network: IpNetwork, rule: CidrRule) -> Result<(), XdpError>
+  L264 fn remove(&self, network: IpNetwork) -> Result<bool, XdpError>
+  L270 fn entries(&self) -> Result<Vec<(IpNetwork, CidrRule)>, XdpError>
+  L281 fn can_replace(&self) -> bool
+  L286 fn stage(&mut self) -> Result<(), XdpError>
+  L301 fn switch(&mut self) -> Result<(), XdpError>
+L350 struct HintSnapshot
+L406 impl XdpMaps
+  L412 fn cidr_writer(&self) -> Result<CidrWriter<'_>, XdpError>
+  L422 fn insert_network(&self, network: IpNetwork, rule: CidrRule) -> Result<(), XdpError>
+  L427 fn cidr_hint_built(&self) -> Option<bool>
+  L433 fn cidr_hint_snapshot(&self) -> Option<HintSnapshot>
+  L445 fn rewrite_cidr_hint(&self, before: &HintSnapshot, networks: impl IntoIterator<Item = IpNetwork>) -> Result<bool, XdpError>
+  L479 fn l3_whitelist(&self) -> Result<Arc<[IpNetwork]>, XdpError>
+  L495 fn remember_l3_whitelist(&self, networks: Arc<[IpNetwork]>)
+  L500 fn renew_cidr_hint(&self) -> Result<(), XdpError>
+  L511 fn network_rule(&self, network: IpNetwork) -> Result<Option<CidrRule>, XdpError>
+  L521 fn remove_network(&self, network: IpNetwork) -> Result<bool, XdpError>
+  L576 fn cidr_entries(&self) -> Result<Vec<(IpNetwork, CidrRule)>, XdpError>
+
+### ditchddos-l7/src/xdp/maps/control.rs
+L7 impl XdpControl for XdpMaps
+
+### ditchddos-l7/src/xdp/maps/limits.rs
+L30 impl XdpMaps
+  L39 fn apply_presets(&self, config: &XdpConfig) -> Result<(), XdpError>
+  L46 fn disable_presets(&self, config: &XdpConfig) -> Result<(), XdpError>
+  L55 fn preset_enabled(&self, id: u8) -> Result<bool, XdpError>
+  L66 fn limits(&self) -> Result<XdpLimitValues, XdpError>
+  L71 fn write_limits(&self, values: &XdpLimitValues) -> Result<bool, XdpError>
+  L85 fn guard(&self) -> Result<Option<XdpGuardValues>, XdpError>
+  L93 fn write_guard(&self, values: &XdpGuardValues) -> Result<bool, XdpError>
+  L100 fn amp_ports(&self) -> Result<Vec<u16>, XdpError>
+  L115 fn write_amp_ports(&self, ports: &[u16]) -> Result<usize, XdpError>
+
+### ditchddos-l7/src/xdp/maps/mod.rs
+L35 const ATTACH_GENERIC: &str
+L38 enum XdpError
+L110 struct XdpMaps
+L153 impl XdpMaps
+  L154 fn open(pin_dir: &Path) -> Result<Self, XdpError>
+  L256 fn missing_proxy_maps(&self) -> Vec<String>
+  L268 const fn firewall_maps(&self) -> Option<&super::firewall::FirewallMaps>
+  L277 const fn has_proxy_maps(&self) -> bool
+  L281 fn record_sync(&self, status: SyncStatus)
+  L286 fn sync_status(&self) -> Option<SyncStatus>
+  L309 fn attached_interfaces(&self) -> Vec<u32>
+  L318 fn attached(&self) -> Vec<(String, &'static str)>
+  L335 fn coverage(&self) -> (Vec<String>, Vec<String>)
+  L349 fn pin_dir(&self) -> &Path
+  L354 fn recheck_enforcement(&self) -> bool
+  L387 fn set_internal_interfaces(&self, patterns: &[String])
+  L416 fn is_enforcing(self: &Arc<Self>) -> bool
+
+### ditchddos-l7/src/xdp/maps/proxy.rs
+L85 impl XdpMaps
+  L95 fn synproxy(&self) -> Result<SynProxyCell, XdpError>
+  L103 fn update_synproxy(&self, edit: impl FnOnce(&mut SynProxyCell)) -> Result<bool, XdpError>
+  L115 fn synproxy_key(&self, slot: u32) -> Result<SipKey, XdpError>
+  L123 fn write_synproxy_key(&self, slot: u32, key: SipKey) -> Result<(), XdpError>
+  L131 fn synproxy_counters(&self) -> Result<[u64; SYNPROXY_STAT_SLOTS], XdpError>
+  L149 fn validated_sources(&self) -> Result<u64, XdpError>
+  L179 fn synproxy_ports(&self) -> Result<Vec<u16>, XdpError>
+  L184 fn write_synproxy_ports(&self, ports: &[u16]) -> Result<usize, XdpError>
+  L200 fn quic(&self) -> Result<QuicCell, XdpError>
+  L207 fn write_quic(&self, cell: &QuicCell) -> Result<bool, XdpError>
+  L214 fn quic_keys(&self) -> Result<[SipKey; 2], XdpError>
+  L226 fn write_quic_key(&self, slot: u32, key: SipKey, now_unix: u64) -> Result<(), XdpError>
+  L236 fn quic_key_written_at(&self) -> Option<u64>
+
+### ditchddos-l7/src/xdp/maps/stats.rs
+L4 impl XdpMaps
+  L6 fn dropped_packets(&self) -> Result<u64, XdpError>
+  L18 fn stat_counters(&self) -> Result<[u64; PRESET_SLOTS as usize], XdpError>
 
 ### ditchddos-l7/src/xdp/mod.rs
 L61 enum BanCreator

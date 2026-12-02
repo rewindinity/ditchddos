@@ -7,7 +7,7 @@ Back to the [ditchddos-l3 README](../README.md).
 ## Shared maps
 
 Everything lives in `/sys/fs/bpf/ditchddos`, and `include/ditchddos_maps.h` defines the binary layout
-that `ditchddos-l7/src/xdp/maps.rs` mirrors. A preset id is its cell in `xdp_presets_config` and its
+that `ditchddos-l7/src/xdp/maps/abi.rs` mirrors. A preset id is its cell in `xdp_presets_config` and its
 drop counter in `xdp_stats`.
 
 | Map                                | Type          | Key             | Value               |
