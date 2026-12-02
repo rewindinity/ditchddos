@@ -3,8 +3,9 @@ use crate::config::{
     ActiveUnderAttack, ChallengeType, DitchConfig, DomainConfig, UnderAttackConfig,
 };
 use arc_swap::{ArcSwap, ArcSwapOption};
+use foldhash::fast::RandomState;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -70,6 +71,11 @@ impl Entry {
 struct StateFile {
     #[serde(default)]
     entries: Vec<Entry>,
+}
+
+#[derive(Serialize)]
+struct StateFileRef<'a> {
+    entries: &'a [Entry],
 }
 
 /// What a pushed or loaded file must satisfy, on the panel and on every worker alike.
@@ -213,13 +219,12 @@ impl Store {
         let mut entries = guard.clone();
         let outcome = change(&mut entries)?;
         entries.retain(|entry| entry.is_live(now));
-        check_entries(&entries).map_err(UnderAttackError::Refused)?;
+        // What is stored passed this check when it was loaded or edited.
         if entries != *guard {
+            check_entries(&entries).map_err(UnderAttackError::Refused)?;
             if !self.path.as_os_str().is_empty() {
-                let mut bytes = serde_json::to_vec_pretty(&StateFile {
-                    entries: entries.clone(),
-                })
-                .unwrap_or_default();
+                let mut bytes = serde_json::to_vec_pretty(&StateFileRef { entries: &entries })
+                    .unwrap_or_default();
                 bytes.push(b'\n');
                 atomic_write_private(&self.path, &bytes).map_err(|source| {
                     UnderAttackError::Write {
@@ -231,6 +236,72 @@ impl Store {
             *guard = entries;
         }
         Ok(outcome)
+    }
+}
+
+/// Both files as one search: local entries before shared ones, live entries only.
+struct Lookup<'a> {
+    shared: &'a [Entry],
+    local: &'a [Entry],
+    now: u64,
+    all_domains: Option<&'a Entry>,
+}
+
+impl<'a> Lookup<'a> {
+    fn new(shared: &'a [Entry], local: &'a [Entry], now: u64) -> Self {
+        let mut lookup = Self {
+            shared,
+            local,
+            now,
+            all_domains: None,
+        };
+        lookup.all_domains = lookup
+            .live()
+            .find(|entry| entry.source == Source::Manual && entry.domain == ALL_DOMAINS);
+        lookup
+    }
+
+    fn live(&self) -> impl Iterator<Item = &'a Entry> + use<'a> {
+        let now = self.now;
+        self.local
+            .iter()
+            .chain(self.shared)
+            .filter(move |entry| entry.is_live(now))
+    }
+
+    fn resolve(&self, domain: &str) -> (Option<Activation>, Option<AutoHold>) {
+        // Stored names are matched against the lowercased domain, as written by `set_manual` and
+        // `observe`; a pushed entry in another case matches nothing.
+        let named = |entry: &Entry| {
+            entry.domain.len() == domain.len()
+                && entry
+                    .domain
+                    .bytes()
+                    .zip(domain.bytes())
+                    .all(|(stored, asked)| stored == asked.to_ascii_lowercase())
+        };
+        let manual = self
+            .live()
+            .find(|entry| entry.source == Source::Manual && named(entry))
+            .or(self.all_domains);
+        let activation = |entry: &Entry| Activation {
+            source: entry.source,
+            since: entry.since,
+            until: entry.until,
+            incident: entry.incident.clone(),
+            all_domains: entry.domain == ALL_DOMAINS,
+        };
+        match manual {
+            Some(entry) if entry.mode == Mode::On => (Some(activation(entry)), None),
+            Some(entry) => (None, Some(AutoHold { until: entry.until })),
+            None => (
+                self.live()
+                    .filter(|entry| entry.source == Source::Auto && named(entry))
+                    .min_by_key(|entry| entry.since)
+                    .map(activation),
+                None,
+            ),
+        }
     }
 }
 
@@ -409,67 +480,71 @@ impl UnderAttack {
         wants: impl Fn(&UnderAttackConfig) -> bool,
     ) -> Result<(), UnderAttackError> {
         let l3 = incidents.iter().find(|incident| incident.domain.is_none());
-        let suppressed: Vec<Entry> = self
-            .inner
-            .shared
-            .snapshot()
-            .into_iter()
-            .chain(self.inner.local.snapshot())
-            .filter(|entry| entry.source == Source::Manual && entry.is_live(now))
-            .collect();
+        let mut by_domain: HashMap<&str, &OpenIncident, RandomState> = HashMap::default();
+        for incident in incidents {
+            if let Some(domain) = incident.domain.as_deref() {
+                by_domain.entry(domain).or_insert(incident);
+            }
+        }
+        let mut suppressed: HashSet<String, RandomState> = HashSet::default();
+        for store in [&self.inner.shared, &self.inner.local] {
+            let stored = store.entries.lock().expect("under attack lock");
+            suppressed.extend(
+                stored
+                    .iter()
+                    .filter(|entry| entry.source == Source::Manual && entry.is_live(now))
+                    .map(|entry| entry.domain.clone()),
+            );
+        }
 
         self.store(scope).edit(now, |entries| {
+            let mut configured: HashSet<String, RandomState> =
+                HashSet::with_capacity_and_hasher(config.domains.len(), RandomState::default());
             for domain in &config.domains {
-                let settings = settings_for(config, domain);
-                if !settings.auto || !wants(&settings) {
-                    continue;
-                }
                 let name = domain.domain.to_ascii_lowercase();
-                let trigger = incidents
-                    .iter()
-                    .find(|incident| incident.domain.as_deref() == Some(domain.domain.as_str()))
-                    .or(l3.filter(|_| settings.auto_on_l3));
-                let existing = entries
-                    .iter_mut()
-                    .find(|entry| entry.domain == name && entry.source == Source::Auto);
+                let settings = settings_for(config, domain);
+                if settings.auto && wants(&settings) {
+                    let trigger = by_domain
+                        .get(domain.domain.as_str())
+                        .copied()
+                        .or(l3.filter(|_| settings.auto_on_l3));
+                    let existing = entries
+                        .iter_mut()
+                        .find(|entry| entry.domain == name && entry.source == Source::Auto);
 
-                match (trigger, existing) {
-                    (Some(incident), Some(entry)) => {
-                        entry.until = None;
-                        entry.incident = Some(incident.id.clone());
-                    }
-                    (Some(incident), None) => {
-                        let held_back = suppressed
-                            .iter()
-                            .any(|entry| entry.domain == name || entry.domain == ALL_DOMAINS);
-                        if !held_back {
-                            entries.push(Entry {
-                                domain: name,
-                                mode: Mode::On,
-                                source: Source::Auto,
-                                since: now,
-                                until: None,
-                                incident: Some(incident.id.clone()),
-                                by: None,
-                            });
+                    match (trigger, existing) {
+                        (Some(incident), Some(entry)) => {
+                            entry.until = None;
+                            entry.incident = Some(incident.id.clone());
                         }
+                        (Some(incident), None) => {
+                            let held_back =
+                                suppressed.contains(&name) || suppressed.contains(ALL_DOMAINS);
+                            if !held_back {
+                                entries.push(Entry {
+                                    domain: name.clone(),
+                                    mode: Mode::On,
+                                    source: Source::Auto,
+                                    since: now,
+                                    until: None,
+                                    incident: Some(incident.id.clone()),
+                                    by: None,
+                                });
+                            }
+                        }
+                        (None, Some(entry)) if entry.until.is_none() => {
+                            entry.until = Some(
+                                entry
+                                    .since
+                                    .saturating_add(settings.min_active_secs)
+                                    .max(now.saturating_add(settings.auto_off_after_secs)),
+                            );
+                        }
+                        (None, _) => {}
                     }
-                    (None, Some(entry)) if entry.until.is_none() => {
-                        entry.until = Some(
-                            entry
-                                .since
-                                .saturating_add(settings.min_active_secs)
-                                .max(now.saturating_add(settings.auto_off_after_secs)),
-                        );
-                    }
-                    (None, _) => {}
                 }
+                configured.insert(name);
             }
-            let configured: Vec<String> = config
-                .domains
-                .iter()
-                .map(|domain| domain.domain.to_ascii_lowercase())
-                .collect();
             entries
                 .retain(|entry| entry.source != Source::Auto || configured.contains(&entry.domain));
             Ok(())
@@ -480,55 +555,33 @@ impl UnderAttack {
     /// automatic activation from either file.
     #[must_use]
     pub fn resolve(&self, domain: &str, now: u64) -> (Option<Activation>, Option<AutoHold>) {
-        let name = domain.to_ascii_lowercase();
+        self.with_lookup(now, |lookup| lookup.resolve(domain))
+    }
+
+    /// Locks `shared` before `local`, the one order used everywhere both are held.
+    fn with_lookup<T>(&self, now: u64, read: impl FnOnce(&Lookup<'_>) -> T) -> T {
         let shared = self.inner.shared.entries.lock().expect("under attack lock");
         let local = self.inner.local.entries.lock().expect("under attack lock");
-        let live = || {
-            local
-                .iter()
-                .chain(shared.iter())
-                .filter(|entry| entry.is_live(now))
-        };
-        let manual = live()
-            .find(|entry| entry.source == Source::Manual && entry.domain == name)
-            .or_else(|| {
-                live().find(|entry| entry.source == Source::Manual && entry.domain == ALL_DOMAINS)
-            });
-        let activation = |entry: &Entry| Activation {
-            source: entry.source,
-            since: entry.since,
-            until: entry.until,
-            incident: entry.incident.clone(),
-            all_domains: entry.domain == ALL_DOMAINS,
-        };
-        match manual {
-            Some(entry) if entry.mode == Mode::On => (Some(activation(entry)), None),
-            Some(entry) => (None, Some(AutoHold { until: entry.until })),
-            None => (
-                live()
-                    .filter(|entry| entry.source == Source::Auto && entry.domain == name)
-                    .min_by_key(|entry| entry.since)
-                    .map(activation),
-                None,
-            ),
-        }
+        read(&Lookup::new(&shared, &local, now))
     }
 
     #[must_use]
     pub fn status(&self, config: &DitchConfig, now: u64) -> Vec<DomainStatus> {
-        config
-            .domains
-            .iter()
-            .map(|domain| {
-                let (active, auto_suppressed) = self.resolve(&domain.domain, now);
-                DomainStatus {
-                    domain: domain.domain.clone(),
-                    active,
-                    auto_suppressed,
-                    auto: settings_for(config, domain).auto,
-                }
-            })
-            .collect()
+        self.with_lookup(now, |lookup| {
+            config
+                .domains
+                .iter()
+                .map(|domain| {
+                    let (active, auto_suppressed) = lookup.resolve(&domain.domain);
+                    DomainStatus {
+                        domain: domain.domain.clone(),
+                        active,
+                        auto_suppressed,
+                        auto: settings_for(config, domain).auto,
+                    }
+                })
+                .collect()
+        })
     }
 
     /// Recomputes which domains are under attack, for the request path and the XDP controllers.
@@ -539,12 +592,16 @@ impl UnderAttack {
             .refreshing
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut active = HashMap::new();
-        for domain in &config.domains {
-            if let (Some(activation), _) = self.resolve(&domain.domain, now) {
-                active.insert(domain.domain.clone(), activation);
-            }
-        }
+        let active: HashMap<String, Activation> = self.with_lookup(now, |lookup| {
+            config
+                .domains
+                .iter()
+                .filter_map(|domain| {
+                    let (activation, _) = lookup.resolve(&domain.domain);
+                    Some((domain.domain.clone(), activation?))
+                })
+                .collect()
+        });
         let previous = self.inner.active.load_full();
         if *previous == active {
             return Vec::new();
