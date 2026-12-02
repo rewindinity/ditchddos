@@ -1,6 +1,6 @@
 use super::add_lost;
 use super::aggregate::{Aggregator, LogBatch, LogsInFlight, OverallRow, Tallies, UnsavedOverall};
-use super::event::TelemetryEvent;
+use super::event::RequestEvent;
 use super::store::{RetentionCutoffs, TelemetryStore, TelemetryStoreError};
 use crate::config::{ConfigEngine, DitchConfig};
 use crate::ipset::IpSetManager;
@@ -28,7 +28,7 @@ const EVENT_BURST: usize = 1024;
 const SECS_PER_HOUR: u64 = 3600;
 
 pub(super) struct Pipeline {
-    pub(super) events: mpsc::Receiver<TelemetryEvent>,
+    pub(super) events: mpsc::Receiver<RequestEvent>,
     pub(super) tallies: Arc<Tallies>,
     pub(super) store: Box<dyn TelemetryStore>,
     pub(super) lost: Arc<AtomicU64>,
@@ -98,7 +98,7 @@ impl Pipeline {
 }
 
 async fn aggregate(
-    mut events: mpsc::Receiver<TelemetryEvent>,
+    mut events: mpsc::Receiver<RequestEvent>,
     jobs: mpsc::Sender<WriteJob>,
     mut aggregator: Aggregator,
     lost: &AtomicU64,
@@ -249,11 +249,15 @@ async fn write(
             biased;
             job = jobs.recv() => match job {
                 None => break,
+                Some(WriteJob::Overall(rows)) if unsaved.is_empty() => {
+                    if !rows.is_empty()
+                        && health.note(with_timeout(store.save_overall(&rows)).await).is_none()
+                    {
+                        unsaved.merge(rows);
+                    }
+                }
                 Some(WriteJob::Overall(rows)) => {
                     unsaved.merge(rows);
-                    if unsaved.is_empty() {
-                        continue;
-                    }
                     let rows = unsaved.rows();
                     if health.note(with_timeout(store.save_overall(&rows)).await).is_some() {
                         unsaved.clear();
@@ -296,7 +300,7 @@ mod tests {
     use tokio::time::sleep;
 
     struct Harness {
-        events: mpsc::Sender<TelemetryEvent>,
+        events: mpsc::Sender<RequestEvent>,
         tallies: Arc<Tallies>,
         store: FakeStore,
         lost: Arc<AtomicU64>,
@@ -347,10 +351,10 @@ mod tests {
         start_with(store, TelemetryConfig::default(), 256)
     }
 
-    fn request_event() -> TelemetryEvent {
+    fn request_event() -> RequestEvent {
         let peer = "198.51.100.1:1000".parse().expect("peer");
         let local = "127.0.0.1:443".parse().expect("local");
-        TelemetryEvent::Request(RequestEvent {
+        RequestEvent {
             domain: domain_ref("a.example"),
             action: WafAction::Pass,
             status: 200,
@@ -359,12 +363,12 @@ mod tests {
                 connection: Arc::new(ConnectionMetadata::plaintext(peer, local)),
                 client_ip: peer.ip(),
                 proxy_ip: None,
-                method: "GET".to_string(),
+                method: http::Method::GET,
                 url_path: "/".to_string(),
                 user_agent: None,
                 matched_rule_id: None,
             }),
-        })
+        }
     }
 
     impl Harness {

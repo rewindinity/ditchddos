@@ -2493,24 +2493,22 @@ L163 fn spawn_memory_trim()
 
 ### ditchddos-l7/src/telemetry/aggregate.rs
 L18 struct Counters
-L36 (crate) struct DomainTally(Striped<5>)
-L74 (crate) struct Tallies(DashMap<String, Arc<DomainTally>>)
-L105 struct OverallRow
-L113 struct LogRecord
+L36 (crate) struct DomainTally
+L90 (crate) struct Tallies(DashMap<String, Arc<DomainTally>>)
+L128 struct OverallRow
+L136 struct LogRecord
 
 ### ditchddos-l7/src/telemetry/event.rs
-L33 (crate) struct DomainRef
-L49 (crate) struct RequestDetail
-L61 (crate) struct RequestEvent
-L68 (crate) enum TelemetryEvent
-L82 struct RequestProbe
-L90 impl RequestProbe
-  L124 fn describe(&mut self, req: &Request<ReqBody>, ctx: &RequestContext)
-  L144 fn meter_request(&self, req: Request<ReqBody>) -> Request<ReqBody>
-  L158 fn finish(mut self, response: Response<RespBody>, decision: Option<WafDecision>) -> Response<RespBody>
-L214 (crate) struct ByteMeter
-L219 impl ByteMeter
-  L220 (crate) fn add(&mut self, bytes: usize)
+L31 (crate) struct RequestDetail
+L43 (crate) struct RequestEvent
+L68 struct RequestProbe
+L76 impl RequestProbe
+  L101 fn describe(&mut self, req: &Request<ReqBody>, ctx: &RequestContext)
+  L121 fn meter_request(&self, req: Request<ReqBody>) -> Request<ReqBody>
+  L135 fn finish(mut self, response: Response<RespBody>, decision: Option<WafDecision>) -> Response<RespBody>
+L189 (crate) struct ByteMeter
+L194 impl ByteMeter
+  L195 (crate) fn add(&mut self, bytes: usize)
 
 ### ditchddos-l7/src/telemetry/mod.rs
 L30 (crate) type TallySlot

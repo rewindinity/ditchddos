@@ -25,7 +25,7 @@ pub(crate) use event::ByteMeter;
 pub(crate) use store::ensure_schema;
 
 use aggregate::{DomainTally, Tallies};
-use event::TelemetryEvent;
+use event::RequestEvent;
 
 pub(crate) type TallySlot = crate::server::runtime::Slot<Shared, Arc<DomainTally>>;
 use worker::Pipeline;
@@ -41,7 +41,7 @@ pub type StoreOpener =
 #[derive(Default)]
 pub(crate) struct Shared {
     /// Empty whenever no pipeline runs, which is the only state `off` ever sees.
-    sender: ArcSwapOption<mpsc::Sender<TelemetryEvent>>,
+    sender: ArcSwapOption<mpsc::Sender<RequestEvent>>,
     tallies: Arc<Tallies>,
     lost: Arc<AtomicU64>,
     /// The store could not be opened, or its last write failed.
@@ -118,7 +118,7 @@ impl Telemetry {
         RequestProbe::begin(self, ctx)
     }
 
-    fn send(&self, event: TelemetryEvent) {
+    fn send(&self, event: RequestEvent) {
         let sender = self.shared.sender.load();
         let Some(sender) = sender.as_ref() else {
             return;
@@ -299,7 +299,6 @@ async fn supervise(
 
 #[cfg(test)]
 pub(crate) mod test_support {
-    use super::event::DomainRef;
     use super::*;
     use crate::config::DomainConfig;
     use crate::server::metadata::ConnectionMetadata;
@@ -309,7 +308,7 @@ pub(crate) mod test_support {
 
     pub(crate) struct Connected {
         pub(crate) telemetry: Telemetry,
-        pub(crate) events: Receiver<TelemetryEvent>,
+        pub(crate) events: Receiver<RequestEvent>,
     }
 
     pub(crate) fn connected_telemetry(capacity: usize) -> Connected {
@@ -355,11 +354,8 @@ pub(crate) mod test_support {
         Arc::new(config)
     }
 
-    pub(crate) fn domain_ref(name: &str) -> DomainRef {
-        DomainRef {
-            config: config_with_domain(name, TelemetryMode::Full),
-            index: 0,
-        }
+    pub(crate) fn domain_ref(name: &str) -> Arc<super::aggregate::DomainTally> {
+        Arc::new(super::aggregate::DomainTally::new(name))
     }
 
     pub(crate) fn context_for(mode: TelemetryMode) -> RequestContext {
