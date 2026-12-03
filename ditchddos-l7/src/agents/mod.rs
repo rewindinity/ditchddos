@@ -211,7 +211,8 @@ enum Anchor {
 
 #[derive(Debug, Default)]
 struct Matcher {
-    exact: HashMap<Vec<u8>, Vec<usize>>,
+    exact: HashMap<Box<[u8]>, Vec<usize>, foldhash::fast::RandomState>,
+    max_exact_len: usize,
     literals: Option<AhoCorasick>,
     literal_entries: Vec<(usize, Anchor)>,
     regexes: Option<RegexSet>,
@@ -227,9 +228,10 @@ impl Matcher {
         for (index, entry) in entries.iter().enumerate() {
             let (needle, anchor) = match &entry.pattern {
                 Pattern::Exact(text) => {
+                    matcher.max_exact_len = matcher.max_exact_len.max(text.len());
                     matcher
                         .exact
-                        .entry(text.as_bytes().to_vec())
+                        .entry(text.as_bytes().into())
                         .or_default()
                         .push(index);
                     continue;
@@ -288,7 +290,7 @@ impl Matcher {
     /// Calls `each` with every entry that matches.
     fn each_match(&self, agent: &[u8], mut each: impl FnMut(usize)) {
         let agent = &agent[..agent.len().min(MAX_AGENT_BYTES)];
-        if !self.exact.is_empty() {
+        if agent.len() <= self.max_exact_len {
             let mut lower = [0u8; MAX_AGENT_BYTES];
             let lower = &mut lower[..agent.len()];
             lower.copy_from_slice(agent);
@@ -563,7 +565,7 @@ impl AgentSnapshot {
 
     #[must_use]
     pub fn has(&self, found: AgentMatch, category: &str) -> bool {
-        self.bit(category).is_some_and(|bit| found.has(bit))
+        !found.is_empty() && self.bit(category).is_some_and(|bit| found.has(bit))
     }
 
     pub fn names(&self, found: AgentMatch) -> impl Iterator<Item = &str> {
@@ -782,6 +784,48 @@ mod tests {
         assert_eq!((mine.patterns, mine.browser_matches), (1, 2));
         assert_eq!(names(&snapshot, "EvilBot"), vec!["mine"]);
         assert!(names(&snapshot, BROWSER_AGENTS[0]).is_empty());
+    }
+
+    #[test]
+    fn cached_results_match_uncached_ones_across_slot_reuse_and_snapshots() {
+        let plain = AgentSnapshot::builtin();
+        let custom =
+            AgentSnapshot::build(vec![set("mine", &["*evilbot*", "exactbot"])]).expect("snapshot");
+        let agents: Vec<String> = (0..4 * CACHE_SLOTS)
+            .flat_map(|n| {
+                [
+                    format!("Mozilla/5.0 (X11; Linux x86_64) Chrome/{n}.0"),
+                    format!("EvilBot/{n}"),
+                    format!("curl/{n}"),
+                ]
+            })
+            .chain(["exactbot".into(), "ExactBot".into(), "x".repeat(2000)])
+            .collect();
+        for _ in 0..2 {
+            for agent in &agents {
+                for snapshot in [&plain, &custom] {
+                    let expected: Vec<String> =
+                        snapshot.explain(agent.as_bytes()).into_keys().collect();
+                    let mut found = names(snapshot, agent);
+                    found.sort();
+                    assert_eq!(found, expected, "{agent}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn has_answers_for_known_unknown_and_empty_matches() {
+        let snapshot = AgentSnapshot::builtin();
+        let none = snapshot.classify(BROWSER_AGENTS[0].as_bytes());
+        let curl = snapshot.classify(b"curl/8.5.0");
+        assert!(none.is_empty());
+        for category in BUILTIN.iter().copied().chain(["unknown", ""]) {
+            assert!(!snapshot.has(none, category), "{category}");
+        }
+        assert!(snapshot.has(curl, "tool"));
+        assert!(!snapshot.has(curl, "malicious"));
+        assert!(!snapshot.has(curl, "unknown"));
     }
 
     #[test]
