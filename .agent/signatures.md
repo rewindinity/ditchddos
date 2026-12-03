@@ -269,37 +269,37 @@ L161 impl ClusterManager
   L212 fn statuses(&self) -> Vec<NodeStatus>
   L220 fn spawn(&self) -> ClusterService
   L254 async fn sync_now(&self) -> Vec<NodeStatus>
-  L612 fn preview(&self, url: &str) -> Option<BTreeMap<SyncScope, serde_json::Value>>
-  L672 async fn simulation(&self, url: &str) -> Result<crate::simulation::Status, String>
-  L680 async fn start_simulation(&self, url: &str, request: &crate::simulation::RemoteRequest) -> Result<(), String>
-  L692 async fn abort_simulation(&self, url: &str) -> Result<bool, String>
-  L699 async fn bans(&self, limit: usize) -> Vec<NodeReply<BanList>>
-  L705 async fn unban(&self, ip: IpAddr) -> Vec<NodeReply<UnbanReply>>
-  L710 async fn purge_cache(&self, domain: &str) -> Vec<NodeReply<()>>
-  L715 async fn purge_cache_matching(&self, domain: &str, target: &crate::optimization::PurgeRequest) -> Vec<NodeReply<()>>
-  L730 async fn cache_entries(&self, domain: &str, search: &str) -> Vec<NodeReply<crate::optimization::CacheListing>>
-  L745 async fn certificates(&self) -> Vec<NodeReply<Vec<RenewalStatus>>>
-  L750 async fn reports(&self) -> Vec<NodeReply<crate::notify::NodeReport>>
-  L756 async fn renew_certificate(&self, domain: &str) -> Vec<NodeReply<RenewalStatus>>
-  L765 async fn xdp_statuses(&self) -> Vec<NodeReply<XdpNodeStatus>>
-  L770 async fn upstreams(&self) -> Vec<NodeReply<Vec<crate::proxy::DomainUpstreams>>>
-  L778 async fn rotate_api_key(&self, new_key: &str) -> (Vec<NodeReply<()>>, bool)
-  L818 async fn xdp_drops(&self) -> Vec<NodeReply<XdpDrops>>
-  L824 async fn set_node_limits(&self, url: &str, limits: Option<&XdpLimitsOverride>) -> Option<Result<XdpNodeStatus, String>>
-  L845 async fn feeds(&self) -> Vec<NodeReply<crate::feeds::FeedsReport>>
-  L850 async fn update_feed(&self, name: &str) -> Vec<NodeReply<Vec<crate::feeds::RunSummary>>>
-  L859 async fn countries(&self) -> Vec<NodeReply<crate::feeds::CountriesReport>>
-  L865 async fn update_countries(&self, codes: &[String]) -> Vec<NodeReply<crate::feeds::CountriesReport>>
-  L877 async fn apply_held_country(&self, iso: &str) -> Vec<NodeReply<crate::feeds::RunRecord>>
-  L886 async fn asns(&self) -> Vec<NodeReply<crate::feeds::AsnsReport>>
-  L892 async fn update_asns(&self, numbers: &[String]) -> Vec<NodeReply<crate::feeds::AsnsReport>>
-  L904 async fn apply_held_asn(&self, name: &str) -> Vec<NodeReply<crate::feeds::RunRecord>>
-  L913 async fn apply_held_feed(&self, name: &str) -> Vec<NodeReply<crate::feeds::RunRecord>>
-  L923 async fn feed_history(&self, url: &str, name: &str) -> Option<Result<Vec<crate::feeds::RunRecord>, String>>
-  L943 async fn flush_preset(&self, preset: BanPreset) -> Vec<NodeReply<FlushReply>>
-L976 struct ClusterService
-L981 impl ClusterService
-  L982 async fn shutdown(self)
+  L615 fn preview(&self, url: &str) -> Option<BTreeMap<SyncScope, serde_json::Value>>
+  L694 async fn simulation(&self, url: &str) -> Result<crate::simulation::Status, String>
+  L702 async fn start_simulation(&self, url: &str, request: &crate::simulation::RemoteRequest) -> Result<(), String>
+  L714 async fn abort_simulation(&self, url: &str) -> Result<bool, String>
+  L721 async fn bans(&self, limit: usize) -> Vec<NodeReply<BanList>>
+  L727 async fn unban(&self, ip: IpAddr) -> Vec<NodeReply<UnbanReply>>
+  L732 async fn purge_cache(&self, domain: &str) -> Vec<NodeReply<()>>
+  L737 async fn purge_cache_matching(&self, domain: &str, target: &crate::optimization::PurgeRequest) -> Vec<NodeReply<()>>
+  L752 async fn cache_entries(&self, domain: &str, search: &str) -> Vec<NodeReply<crate::optimization::CacheListing>>
+  L767 async fn certificates(&self) -> Vec<NodeReply<Vec<RenewalStatus>>>
+  L772 async fn reports(&self) -> Vec<NodeReply<crate::notify::NodeReport>>
+  L778 async fn renew_certificate(&self, domain: &str) -> Vec<NodeReply<RenewalStatus>>
+  L787 async fn xdp_statuses(&self) -> Vec<NodeReply<XdpNodeStatus>>
+  L792 async fn upstreams(&self) -> Vec<NodeReply<Vec<crate::proxy::DomainUpstreams>>>
+  L800 async fn rotate_api_key(&self, new_key: &str) -> (Vec<NodeReply<()>>, bool)
+  L840 async fn xdp_drops(&self) -> Vec<NodeReply<XdpDrops>>
+  L846 async fn set_node_limits(&self, url: &str, limits: Option<&XdpLimitsOverride>) -> Option<Result<XdpNodeStatus, String>>
+  L861 async fn feeds(&self) -> Vec<NodeReply<crate::feeds::FeedsReport>>
+  L866 async fn update_feed(&self, name: &str) -> Vec<NodeReply<Vec<crate::feeds::RunSummary>>>
+  L875 async fn countries(&self) -> Vec<NodeReply<crate::feeds::CountriesReport>>
+  L881 async fn update_countries(&self, codes: &[String]) -> Vec<NodeReply<crate::feeds::CountriesReport>>
+  L893 async fn apply_held_country(&self, iso: &str) -> Vec<NodeReply<crate::feeds::RunRecord>>
+  L902 async fn asns(&self) -> Vec<NodeReply<crate::feeds::AsnsReport>>
+  L908 async fn update_asns(&self, numbers: &[String]) -> Vec<NodeReply<crate::feeds::AsnsReport>>
+  L920 async fn apply_held_asn(&self, name: &str) -> Vec<NodeReply<crate::feeds::RunRecord>>
+  L929 async fn apply_held_feed(&self, name: &str) -> Vec<NodeReply<crate::feeds::RunRecord>>
+  L939 async fn feed_history(&self, url: &str, name: &str) -> Option<Result<Vec<crate::feeds::RunRecord>, String>>
+  L950 async fn flush_preset(&self, preset: BanPreset) -> Vec<NodeReply<FlushReply>>
+L983 struct ClusterService
+L988 impl ClusterService
+  L989 async fn shutdown(self)
 
 ### ditchddos-l7/src/cluster/mod.rs
 L24 enum ClusterError
@@ -348,6 +348,7 @@ L90 struct XdpDrops
 L94 (crate) fn sha256_hex(bytes: &[u8]) -> String
 L107 fn shared_config(config: &DitchConfig) -> DitchConfig
 L141 fn config_fingerprint(config: &DitchConfig) -> Result<String, serde_json::Error>
+L146 (crate) fn shared_fingerprint(shared: &DitchConfig) -> Result<String, serde_json::Error>
 
 ### ditchddos-l7/src/cluster/worker.rs
 L148 impl Admission for WorkerAdmission

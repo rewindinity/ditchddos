@@ -139,7 +139,12 @@ fn same_database_login(a: &str, b: &str) -> bool {
 /// Equal for two nodes that differ only in node settings. Goes through [`serde_json::Value`] for its
 /// sorted keys: `HashMap` fields serialize in a different order in every process.
 pub fn config_fingerprint(config: &DitchConfig) -> Result<String, serde_json::Error> {
-    let canonical = serde_json::to_value(shared_config(config))?;
+    shared_fingerprint(&shared_config(config))
+}
+
+/// [`config_fingerprint`] of a config that [`shared_config`] already made.
+pub(crate) fn shared_fingerprint(shared: &DitchConfig) -> Result<String, serde_json::Error> {
+    let canonical = serde_json::to_value(shared)?;
     Ok(sha256_hex(&serde_json::to_vec(&canonical)?))
 }
 

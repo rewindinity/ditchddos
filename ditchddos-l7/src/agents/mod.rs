@@ -282,7 +282,7 @@ impl Matcher {
     /// Entries that do not compile are returned, so that the caller can leave them out.
     fn build(entries: &[Entry]) -> Result<Self, Vec<usize>> {
         let mut matcher = Self::default();
-        let mut needles = Vec::new();
+        let mut needles: Vec<&[u8]> = Vec::new();
         let mut sources = Vec::new();
         for (index, entry) in entries.iter().enumerate() {
             let (needle, anchor) = match &entry.pattern {
@@ -304,7 +304,7 @@ impl Matcher {
                     continue;
                 }
             };
-            needles.push(needle.as_bytes().to_vec());
+            needles.push(needle.as_bytes());
             matcher.literal_entries.push((index, anchor));
         }
         if !needles.is_empty() {

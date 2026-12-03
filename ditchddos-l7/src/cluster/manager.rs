@@ -4,7 +4,7 @@ use super::files::{FileKind, SyncedFiles};
 use super::scopes;
 use super::wire::{
     ApiKeyChange, FileDigest, FlushReply, NodeState, UnbanReply, XdpDrops, XdpNodeStatus,
-    config_fingerprint, shared_config,
+    shared_config, shared_fingerprint,
 };
 use crate::config::{ConfigEngine, DitchConfig, SyncScope, XdpLimitsOverride};
 use crate::layout::DirectoryLayout;
@@ -311,17 +311,20 @@ impl ClusterManager {
             .filter(|file| !own_feeds.contains(&(file.kind, file.name.clone())))
             .collect();
 
-        let mut scoped = shared_config(config);
+        let shared = shared_config(config);
+        let config_json = serde_json::to_vec(&shared)
+            .map_err(ClusterError::Serialize)?
+            .into();
+        let fingerprint = shared_fingerprint(&shared).map_err(ClusterError::Serialize)?;
+        let mut scoped = shared;
         scoped.notifications.clone_from(&config.notifications);
         scoped.reports.clone_from(&config.reports);
         scoped.event_export.clone_from(&config.event_export);
         Ok(RoundTarget {
             manifest,
             own_feeds,
-            config_json: serde_json::to_vec(&shared_config(config))
-                .map_err(ClusterError::Serialize)?
-                .into(),
-            fingerprint: config_fingerprint(config).map_err(ClusterError::Serialize)?,
+            config_json,
+            fingerprint,
             domains: config.domains.len(),
             scoped_json: serde_json::to_vec(&scoped)
                 .map_err(ClusterError::Serialize)?
@@ -660,13 +663,32 @@ impl ClusterManager {
         F: FnOnce(Arc<ClusterClient>, NodeAddress) -> Fut,
         Fut: Future<Output = Result<T, ClusterError>>,
     {
+        self.on_known_node(url, operation)
+            .await
+            .unwrap_or_else(|| Err("no such worker".to_string()))
+    }
+
+    /// [`Self::on_node`], with `None` when `url` is not one of the configured workers.
+    async fn on_known_node<T, E, F, Fut>(
+        &self,
+        url: &str,
+        operation: F,
+    ) -> Option<Result<T, String>>
+    where
+        F: FnOnce(Arc<ClusterClient>, NodeAddress) -> Fut,
+        Fut: Future<Output = Result<T, E>>,
+        E: std::fmt::Display,
+    {
         let config = self.inner.engine.snapshot();
         if !config.cluster.worker_nodes.iter().any(|node| node == url) {
-            return Err("no such worker".to_string());
+            return None;
         }
-        let client = self.client(&config).await.map_err(|err| err.to_string())?;
-        let node = NodeAddress::parse(url).map_err(|err| err.to_string())?;
-        operation(client, node).await.map_err(|err| err.to_string())
+        let result = async {
+            let client = self.client(&config).await.map_err(|err| err.to_string())?;
+            let node = NodeAddress::parse(url).map_err(|err| err.to_string())?;
+            operation(client, node).await.map_err(|err| err.to_string())
+        };
+        Some(result.await)
     }
 
     pub async fn simulation(&self, url: &str) -> Result<crate::simulation::Status, String> {
@@ -826,20 +848,14 @@ impl ClusterManager {
         url: &str,
         limits: Option<&XdpLimitsOverride>,
     ) -> Option<Result<XdpNodeStatus, String>> {
-        let config = self.inner.engine.snapshot();
-        if !config.cluster.worker_nodes.iter().any(|node| node == url) {
-            return None;
-        }
-        let result = async {
-            let body = serde_json::to_vec(&limits).map_err(|err| err.to_string())?;
-            let client = self.client(&config).await.map_err(|err| err.to_string())?;
-            let node = NodeAddress::parse(url).map_err(|err| err.to_string())?;
+        let body = serde_json::to_vec(&limits).map_err(|err| err.to_string());
+        self.on_known_node(url, |client, node| async move {
             client
-                .put_node_limits(&node, body.into())
+                .put_node_limits(&node, body?.into())
                 .await
                 .map_err(|err| err.to_string())
-        };
-        Some(result.await)
+        })
+        .await
     }
 
     pub async fn feeds(&self) -> Vec<NodeReply<crate::feeds::FeedsReport>> {
@@ -925,19 +941,10 @@ impl ClusterManager {
         url: &str,
         name: &str,
     ) -> Option<Result<Vec<crate::feeds::RunRecord>, String>> {
-        let config = self.inner.engine.snapshot();
-        if !config.cluster.worker_nodes.iter().any(|node| node == url) {
-            return None;
-        }
-        let result = async {
-            let client = self.client(&config).await.map_err(|err| err.to_string())?;
-            let node = NodeAddress::parse(url).map_err(|err| err.to_string())?;
-            client
-                .feed_history(&node, name)
-                .await
-                .map_err(|err| err.to_string())
-        };
-        Some(result.await)
+        self.on_known_node(url, |client, node| async move {
+            client.feed_history(&node, name).await
+        })
+        .await
     }
 
     pub async fn flush_preset(&self, preset: BanPreset) -> Vec<NodeReply<FlushReply>> {
@@ -988,6 +995,85 @@ impl ClusterService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn single_worker_calls_tell_unknown_workers_from_failed_calls() {
+        let base = tempfile::TempDir::new().expect("tempdir");
+        let layout = DirectoryLayout::new(base.path());
+        layout.ensure_directories().expect("directories");
+        let engine = ConfigEngine::load_or_init_local(layout.config_file()).expect("config");
+        let mut config = DitchConfig::default();
+        config.cluster.api_key = Some("k".repeat(32));
+        config.cluster.worker_nodes = vec!["http://127.0.0.1:1".into()];
+        engine.save_local(config).expect("save");
+        let manager = ClusterManager::new(engine, layout);
+        let unknown = "http://127.0.0.2:1";
+
+        assert_eq!(
+            manager.simulation(unknown).await.err().as_deref(),
+            Some("no such worker")
+        );
+        assert!(manager.set_node_limits(unknown, None).await.is_none());
+        assert!(manager.feed_history(unknown, "tor").await.is_none());
+
+        let known = "http://127.0.0.1:1";
+        let simulation = manager.simulation(known).await.expect_err("unreachable");
+        let limits = manager
+            .set_node_limits(known, None)
+            .await
+            .expect("a configured worker")
+            .expect_err("unreachable");
+        let history = manager
+            .feed_history(known, "tor")
+            .await
+            .expect("a configured worker")
+            .expect_err("unreachable");
+        assert!(
+            simulation.starts_with("could not connect to the node: "),
+            "{simulation}"
+        );
+        assert_eq!((&limits, &history), (&simulation, &simulation));
+    }
+
+    #[tokio::test]
+    async fn a_round_sends_the_shared_config_and_scoped_pushes_add_the_alert_channels() {
+        let base = tempfile::TempDir::new().expect("tempdir");
+        let layout = DirectoryLayout::new(base.path());
+        layout.ensure_directories().expect("directories");
+        let engine = ConfigEngine::load_or_init_local(layout.config_file()).expect("config");
+        let manager = ClusterManager::new(engine, layout);
+        let database = "postgres://ditch:secret@db.internal/ditch".to_string();
+        let mut config = DitchConfig {
+            database_config_url: Some(database.clone()),
+            node_id: "panel-1".into(),
+            ..DitchConfig::default()
+        };
+        config.telemetry.postgres_url = Some(database);
+        config.notifications.language = "pl".into();
+        config.reports.ipinfo_token = Some("token".into());
+        config.reports.retention_days = 3;
+
+        let target = manager.round_target(&config).await.expect("target");
+
+        let json = |bytes: &[u8]| serde_json::from_slice::<serde_json::Value>(bytes).expect("json");
+        let value = |config: &DitchConfig| serde_json::to_value(config).expect("value");
+        let shared = shared_config(&config);
+        assert_eq!(shared.telemetry.postgres_url, None);
+        assert_ne!(shared.notifications.language, "pl");
+        assert_eq!(json(&target.config_json), value(&shared));
+        assert_eq!(
+            target.fingerprint,
+            super::super::wire::config_fingerprint(&config).expect("fingerprint")
+        );
+        let mut scoped = shared;
+        scoped.notifications.clone_from(&config.notifications);
+        scoped.reports.clone_from(&config.reports);
+        scoped.event_export.clone_from(&config.event_export);
+        assert_eq!(json(&target.scoped_json), value(&scoped));
+        assert_eq!(value(&target.scoped_config), value(&scoped));
+        assert_eq!(target.scoped_config.notifications.language, "pl");
+        assert_eq!((target.domains, target.node_id.as_str()), (0, "panel-1"));
+    }
 
     fn digest(kind: FileKind, name: &str, sha256: &str) -> FileDigest {
         FileDigest {

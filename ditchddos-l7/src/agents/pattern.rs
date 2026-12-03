@@ -172,6 +172,37 @@ mod tests {
     }
 
     #[test]
+    fn globs_turn_into_anchored_expressions_with_escaped_literals() {
+        for (glob, source) in [
+            ("a*b", r"(?s)^a.*b$"),
+            ("*a*b*", r"(?s)^.*a.*b.*$"),
+            ("*a*b", r"(?s)^.*a.*b$"),
+            (
+                "x.y*[z]+(q)|{1}?*^$\\",
+                r"(?s)^x\.y.*\[z\]\+\(q\)\|\{1\}\?.*\^\$\\$",
+            ),
+            ("zażółć*#~&-", r"(?s)^zażółć.*\#\~\&\-$"),
+        ] {
+            let pattern = Pattern::Glob(glob.into());
+            assert_eq!(pattern.regex_source().as_deref(), Some(source), "{glob}");
+        }
+        assert_eq!(
+            Pattern::Regex("^a(b)".into()).regex_source().as_deref(),
+            Some("^a(b)")
+        );
+        for literal in ["exact", "prefix", "suffix", "contains"] {
+            for pattern in [
+                Pattern::Exact(literal.into()),
+                Pattern::Prefix(literal.into()),
+                Pattern::Suffix(literal.into()),
+                Pattern::Contains(literal.into()),
+            ] {
+                assert_eq!(pattern.regex_source(), None);
+            }
+        }
+    }
+
+    #[test]
     fn a_pattern_that_matches_everything_or_does_not_compile_is_refused() {
         assert!(Pattern::parse("*").is_err());
         assert!(Pattern::parse("***").is_err());
