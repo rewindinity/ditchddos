@@ -68,7 +68,7 @@ L7 opens L3's pinned maps under `/sys/fs/bpf/ditchddos` and writes bans/presets 
 | Telemetry (PostgreSQL) | `telemetry/{mod,worker,store,aggregate,event}.rs` | |
 | Notifications | `notify/{mod,notifier,detect}.rs` | channels `discord, ntfy, smtp, plain`; `reports.rs` |
 | Metrics (Prometheus) | `metrics/{mod,server,catalog}.rs` | |
-| Cluster (panel ↔ workers) | `cluster/{manager,client,worker,wire,files}.rs` | `/cluster/v1/` |
+| Cluster (panel ↔ workers) | `cluster/{client,wire,files}.rs`, `cluster/manager/{mod,sync,calls}.rs`, `cluster/worker/` (`router.rs` + one file per area) | `/cluster/v1/` |
 | Panel backend | `panel/mod.rs` (`PanelServer`), `panel/api.rs` (router `signed_in_route`) | one module per area: `auth, account, tokens, totp, passkeys, webauthn, bans, feeds, xdp, …` |
 | Panel frontend | `panel/assets/js/main.js` (router), `api.js` (client), `ui.js`/`dom.js` (widgets) | views in `js/views/`, domain pages in `js/views/domain/`; embedded via `panel/assets.rs` `FILES` |
 | First-run setup | `setup/{mod,web,console,answers}.rs`, `setup/assets/` | |
@@ -87,7 +87,7 @@ L7 opens L3's pinned maps under `/sys/fs/bpf/ditchddos` and writes bans/presets 
 | Panel API endpoint | handler `src/panel/under_attack.rs` (`impl Panel`, `#[serde(deny_unknown_fields)]` bodies, `Refusal` errors, activity log) + one arm in `signed_in_route` in `src/panel/api.rs` |
 | Config section | `src/config/threats.rs` (`#[serde(default, deny_unknown_fields)]`, explicit `Default`, secrets redacted in `Debug`), field on `DitchConfig`, checks in `config_check.rs` |
 | WAF layer | `src/waf/network.rs` (`impl WafRule`), registered in `waf/mod.rs` |
-| Cluster worker call | arm in `src/cluster/worker.rs`, type in `cluster/wire.rs`, caller in `cluster/client.rs` |
+| Cluster worker call | arm in `src/cluster/worker/router.rs`, handler in its area file under `cluster/worker/`, type in `cluster/wire.rs`, caller in `cluster/client.rs` |
 | Notification channel | `src/notify/ntfy.rs`, wired in `notify/mod.rs` |
 | PostgreSQL store | `src/panel/activity.rs` (`SCHEMA` const with `IF NOT EXISTS`, query timeouts, row caps) |
 | Panel view | `src/panel/assets/js/views/activity.js`; register in `main.js` and `panel/assets.rs`; strings via `t()`/`tn()` + an entry in every non-English `locales/*.json` |

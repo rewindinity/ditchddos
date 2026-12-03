@@ -1,0 +1,149 @@
+mod calls;
+mod sync;
+
+use crate::cluster::ClusterError;
+use crate::cluster::client::ClusterClient;
+use crate::cluster::files::SyncedFiles;
+use crate::config::{ConfigEngine, DitchConfig, SyncScope};
+use crate::layout::DirectoryLayout;
+use serde::Serialize;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::{Notify, oneshot};
+use tokio::task::JoinHandle;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NodeStatus {
+    pub url: String,
+    pub node_id: Option<String>,
+    pub in_sync: bool,
+    pub xdp_active: Option<bool>,
+    pub last_attempt_unix_secs: u64,
+    /// When the node last ended a round fully in sync.
+    pub last_success_unix_secs: Option<u64>,
+    pub error: Option<String>,
+    pub warnings: Vec<String>,
+    /// For an edge that takes scopes: each offered scope and where it stands there.
+    pub scopes: Vec<ScopeStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ScopeStatus {
+    pub scope: SyncScope,
+    /// `in_sync`, `differs`, `held` (waits for that node's operator) or `excluded` (refused there).
+    pub state: &'static str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NodeReply<T> {
+    pub url: String,
+    pub result: Result<T, String>,
+}
+
+struct Inner {
+    engine: ConfigEngine,
+    layout: DirectoryLayout,
+    files: SyncedFiles,
+    statuses: Mutex<HashMap<String, NodeStatus>>,
+    wake: Notify,
+    /// Rebuilt when the cluster section changes, and now and then for certificate files replaced
+    /// under the same path.
+    client: Mutex<
+        Option<(
+            crate::config::ClusterConfig,
+            std::time::Instant,
+            Arc<ClusterClient>,
+        )>,
+    >,
+}
+
+const CLIENT_REFRESH: Duration = Duration::from_secs(600);
+
+/// The panel's side of the cluster. Runs wherever the panel does, and treats what is on this node
+/// as the truth: each round compares every worker against it and sends only the difference, so a
+/// worker that was down simply catches up on the next one.
+#[derive(Clone)]
+pub struct ClusterManager {
+    inner: Arc<Inner>,
+}
+
+impl ClusterManager {
+    #[must_use]
+    pub fn new(engine: ConfigEngine, layout: DirectoryLayout) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                engine,
+                files: SyncedFiles::new(layout.clone()),
+                layout,
+                statuses: Mutex::default(),
+                wake: Notify::new(),
+                client: Mutex::default(),
+            }),
+        }
+    }
+
+    async fn client(&self, config: &Arc<DitchConfig>) -> Result<Arc<ClusterClient>, ClusterError> {
+        let cached = || {
+            self.inner
+                .client
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        if let Some((cluster, built, client)) = cached().as_ref()
+            && *cluster == config.cluster
+            && built.elapsed() < CLIENT_REFRESH
+        {
+            return Ok(Arc::clone(client));
+        }
+        let (owned, base_dir) = (
+            Arc::clone(config),
+            self.inner.layout.base_dir().to_path_buf(),
+        );
+        let client = tokio::task::spawn_blocking(move || {
+            ClusterClient::from_config(&owned, &base_dir).map(Arc::new)
+        })
+        .await
+        .map_err(|err| ClusterError::Protocol(err.to_string()))??;
+        *cached() = Some((
+            config.cluster.clone(),
+            std::time::Instant::now(),
+            Arc::clone(&client),
+        ));
+        Ok(client)
+    }
+
+    /// For changes the configuration pointer does not show, such as an uploaded `.cidr` file.
+    pub fn request_sync(&self) {
+        self.inner.wake.notify_one();
+    }
+
+    #[must_use]
+    pub fn statuses(&self) -> Vec<NodeStatus> {
+        let statuses = self.inner.statuses.lock().expect("status lock");
+        let mut statuses: Vec<_> = statuses.values().cloned().collect();
+        statuses.sort_by(|left, right| left.url.cmp(&right.url));
+        statuses
+    }
+
+    #[must_use]
+    pub fn spawn(&self) -> ClusterService {
+        let (stop, stopped) = oneshot::channel();
+        let task = crate::supervise::spawn_critical("cluster sync", self.clone().run(stopped));
+        ClusterService { stop, task }
+    }
+}
+
+/// Dropping it also stops the sync.
+#[derive(Debug)]
+pub struct ClusterService {
+    stop: oneshot::Sender<()>,
+    task: JoinHandle<()>,
+}
+
+impl ClusterService {
+    pub async fn shutdown(self) {
+        let _ = self.stop.send(());
+        let _ = self.task.await;
+    }
+}

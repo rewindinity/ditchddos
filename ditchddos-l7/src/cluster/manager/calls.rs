@@ -1,0 +1,389 @@
+use super::{ClusterManager, NodeReply};
+use crate::cluster::ClusterError;
+use crate::cluster::client::{ClusterClient, NodeAddress};
+use crate::cluster::wire::{ApiKeyChange, FlushReply, UnbanReply, XdpDrops, XdpNodeStatus};
+use crate::config::XdpLimitsOverride;
+use crate::tls::RenewalStatus;
+use crate::waf::BanPreset;
+use crate::xdp::BanList;
+use bytes::Bytes;
+use futures_util::future::join_all;
+use std::future::Future;
+use std::net::IpAddr;
+use std::sync::Arc;
+use tracing::warn;
+
+impl ClusterManager {
+    async fn on_every_node<T, F, Fut>(&self, operation: F) -> Vec<NodeReply<T>>
+    where
+        F: Fn(Arc<ClusterClient>, NodeAddress) -> Fut,
+        Fut: Future<Output = Result<T, ClusterError>>,
+    {
+        let config = self.inner.engine.snapshot();
+        if config.cluster.worker_nodes.is_empty() {
+            return Vec::new();
+        }
+        let client = self.client(&config).await;
+
+        let calls = config.cluster.worker_nodes.iter().map(|url| {
+            let (client, operation) = (&client, &operation);
+            async move {
+                let result = match (client, NodeAddress::parse(url)) {
+                    (Ok(client), Ok(node)) => operation(Arc::clone(client), node)
+                        .await
+                        .map_err(|err| err.to_string()),
+                    (Err(err), _) => Err(err.to_string()),
+                    (_, Err(err)) => Err(err.to_string()),
+                };
+                NodeReply {
+                    url: url.clone(),
+                    result,
+                }
+            }
+        });
+        join_all(calls).await
+    }
+
+    /// One worker of this cluster, named by its URL as `worker_nodes` lists it.
+    async fn on_node<T, F, Fut>(&self, url: &str, operation: F) -> Result<T, String>
+    where
+        F: FnOnce(Arc<ClusterClient>, NodeAddress) -> Fut,
+        Fut: Future<Output = Result<T, ClusterError>>,
+    {
+        self.on_known_node(url, operation)
+            .await
+            .unwrap_or_else(|| Err("no such worker".to_string()))
+    }
+
+    /// [`Self::on_node`], with `None` when `url` is not one of the configured workers.
+    async fn on_known_node<T, E, F, Fut>(
+        &self,
+        url: &str,
+        operation: F,
+    ) -> Option<Result<T, String>>
+    where
+        F: FnOnce(Arc<ClusterClient>, NodeAddress) -> Fut,
+        Fut: Future<Output = Result<T, E>>,
+        E: std::fmt::Display,
+    {
+        let config = self.inner.engine.snapshot();
+        if !config.cluster.worker_nodes.iter().any(|node| node == url) {
+            return None;
+        }
+        let result = async {
+            let client = self.client(&config).await.map_err(|err| err.to_string())?;
+            let node = NodeAddress::parse(url).map_err(|err| err.to_string())?;
+            operation(client, node).await.map_err(|err| err.to_string())
+        };
+        Some(result.await)
+    }
+
+    pub async fn simulation(&self, url: &str) -> Result<crate::simulation::Status, String> {
+        self.on_node(
+            url,
+            |client, node| async move { client.simulation(&node).await },
+        )
+        .await
+    }
+
+    pub async fn start_simulation(
+        &self,
+        url: &str,
+        request: &crate::simulation::RemoteRequest,
+    ) -> Result<(), String> {
+        let body = Bytes::from(serde_json::to_vec(request).map_err(|err| err.to_string())?);
+        self.on_node(url, |client, node| async move {
+            client.start_simulation(&node, body).await
+        })
+        .await
+    }
+
+    pub async fn abort_simulation(&self, url: &str) -> Result<bool, String> {
+        self.on_node(url, |client, node| async move {
+            client.abort_simulation(&node).await
+        })
+        .await
+    }
+
+    pub async fn bans(&self, limit: usize) -> Vec<NodeReply<BanList>> {
+        self.on_every_node(move |client, node| async move { client.bans(&node, limit).await })
+            .await
+    }
+
+    /// A panel that shows one table has no reason to leave an address banned on the other nodes.
+    pub async fn unban(&self, ip: IpAddr) -> Vec<NodeReply<UnbanReply>> {
+        self.on_every_node(move |client, node| async move { client.unban(&node, ip).await })
+            .await
+    }
+
+    pub async fn purge_cache(&self, domain: &str) -> Vec<NodeReply<()>> {
+        self.purge_cache_matching(domain, &crate::optimization::PurgeRequest::default())
+            .await
+    }
+
+    pub async fn purge_cache_matching(
+        &self,
+        domain: &str,
+        target: &crate::optimization::PurgeRequest,
+    ) -> Vec<NodeReply<()>> {
+        let domain = Arc::new(domain.to_owned());
+        let target = Arc::new(target.clone());
+        self.on_every_node(move |client, node| {
+            let domain = Arc::clone(&domain);
+            let target = Arc::clone(&target);
+            async move { client.purge_cache(&node, &domain, &target).await }
+        })
+        .await
+    }
+
+    pub async fn cache_entries(
+        &self,
+        domain: &str,
+        search: &str,
+    ) -> Vec<NodeReply<crate::optimization::CacheListing>> {
+        let domain = Arc::new(domain.to_owned());
+        let search = Arc::new(search.to_owned());
+        self.on_every_node(move |client, node| {
+            let domain = Arc::clone(&domain);
+            let search = Arc::clone(&search);
+            async move { client.cache_entries(&node, &domain, &search).await }
+        })
+        .await
+    }
+
+    pub async fn certificates(&self) -> Vec<NodeReply<Vec<RenewalStatus>>> {
+        self.on_every_node(|client, node| async move { client.certificates(&node).await })
+            .await
+    }
+
+    pub async fn reports(&self) -> Vec<NodeReply<crate::notify::NodeReport>> {
+        self.on_every_node(|client, node| async move { client.report(&node).await })
+            .await
+    }
+
+    /// Every node orders its own certificate, as each answers its own HTTP-01 challenges.
+    pub async fn renew_certificate(&self, domain: &str) -> Vec<NodeReply<RenewalStatus>> {
+        let domain = Arc::new(domain.to_owned());
+        self.on_every_node(move |client, node| {
+            let domain = Arc::clone(&domain);
+            async move { client.renew_certificate(&node, &domain).await }
+        })
+        .await
+    }
+
+    pub async fn xdp_statuses(&self) -> Vec<NodeReply<XdpNodeStatus>> {
+        self.on_every_node(|client, node| async move { client.xdp_status(&node).await })
+            .await
+    }
+
+    pub async fn upstreams(&self) -> Vec<NodeReply<Vec<crate::proxy::DomainUpstreams>>> {
+        self.on_every_node(|client, node| async move { client.upstreams(&node).await })
+            .await
+    }
+
+    /// Workers first, then this node: if any refuses, those that took the new key get the old one
+    /// back, authenticated with the new one. Returns the outcome per worker and whether this node
+    /// switched.
+    pub async fn rotate_api_key(&self, new_key: &str) -> (Vec<NodeReply<()>>, bool) {
+        let config = self.inner.engine.snapshot();
+        let Some(old_key) = config.cluster.api_key.clone() else {
+            return (Vec::new(), false);
+        };
+        let pushed = {
+            let change = Arc::new(ApiKeyChange {
+                api_key: new_key.to_owned(),
+            });
+            self.on_every_node(move |client, node| {
+                let change = Arc::clone(&change);
+                async move { client.put_api_key(&node, &change).await }
+            })
+            .await
+        };
+        if pushed.iter().all(|reply| reply.result.is_ok()) {
+            let mut next = (*config).clone();
+            next.cluster.api_key = Some(new_key.to_owned());
+            let switched = self.inner.engine.save(next).await.is_ok();
+            return (pushed, switched);
+        }
+
+        let mut with_new_key = (*config).clone();
+        with_new_key.cluster.api_key = Some(new_key.to_owned());
+        let back = ApiKeyChange { api_key: old_key };
+        if let Ok(client) = ClusterClient::from_config(&with_new_key, self.inner.layout.base_dir())
+        {
+            for reply in pushed.iter().filter(|reply| reply.result.is_ok()) {
+                let restored = match NodeAddress::parse(&reply.url) {
+                    Ok(node) => client.put_api_key(&node, &back).await,
+                    Err(err) => Err(err),
+                };
+                if let Err(err) = restored {
+                    warn!(url = reply.url, %err, "A worker kept the new API key after an aborted rotation");
+                }
+            }
+        }
+        (pushed, false)
+    }
+
+    pub async fn xdp_drops(&self) -> Vec<NodeReply<XdpDrops>> {
+        self.on_every_node(|client, node| async move { client.xdp_drops(&node).await })
+            .await
+    }
+
+    /// `None` when `url` is not one of the configured workers.
+    pub async fn set_node_limits(
+        &self,
+        url: &str,
+        limits: Option<&XdpLimitsOverride>,
+    ) -> Option<Result<XdpNodeStatus, String>> {
+        let body = serde_json::to_vec(&limits).map_err(|err| err.to_string());
+        self.on_known_node(url, |client, node| async move {
+            client
+                .put_node_limits(&node, body?.into())
+                .await
+                .map_err(|err| err.to_string())
+        })
+        .await
+    }
+
+    pub async fn feeds(&self) -> Vec<NodeReply<crate::feeds::FeedsReport>> {
+        self.on_every_node(|client, node| async move { client.feeds(&node).await })
+            .await
+    }
+
+    pub async fn update_feed(&self, name: &str) -> Vec<NodeReply<Vec<crate::feeds::RunSummary>>> {
+        let name = Arc::new(name.to_owned());
+        self.on_every_node(move |client, node| {
+            let name = Arc::clone(&name);
+            async move { client.update_feed(&node, &name).await }
+        })
+        .await
+    }
+
+    pub async fn countries(&self) -> Vec<NodeReply<crate::feeds::CountriesReport>> {
+        self.on_every_node(|client, node| async move { client.countries(&node).await })
+            .await
+    }
+
+    /// Starts the job on every worker and returns at once.
+    pub async fn update_countries(
+        &self,
+        codes: &[String],
+    ) -> Vec<NodeReply<crate::feeds::CountriesReport>> {
+        let body = Bytes::from(serde_json::to_vec(&codes).unwrap_or_default());
+        self.on_every_node(move |client, node| {
+            let body = body.clone();
+            async move { client.update_countries(&node, body).await }
+        })
+        .await
+    }
+
+    pub async fn apply_held_country(&self, iso: &str) -> Vec<NodeReply<crate::feeds::RunRecord>> {
+        let iso = Arc::new(iso.to_owned());
+        self.on_every_node(move |client, node| {
+            let iso = Arc::clone(&iso);
+            async move { client.apply_held_country(&node, &iso).await }
+        })
+        .await
+    }
+
+    pub async fn asns(&self) -> Vec<NodeReply<crate::feeds::AsnsReport>> {
+        self.on_every_node(|client, node| async move { client.asns(&node).await })
+            .await
+    }
+
+    /// Starts the job on every worker and returns at once.
+    pub async fn update_asns(
+        &self,
+        numbers: &[String],
+    ) -> Vec<NodeReply<crate::feeds::AsnsReport>> {
+        let body = Bytes::from(serde_json::to_vec(&numbers).unwrap_or_default());
+        self.on_every_node(move |client, node| {
+            let body = body.clone();
+            async move { client.update_asns(&node, body).await }
+        })
+        .await
+    }
+
+    pub async fn apply_held_asn(&self, name: &str) -> Vec<NodeReply<crate::feeds::RunRecord>> {
+        let name = Arc::new(name.to_owned());
+        self.on_every_node(move |client, node| {
+            let name = Arc::clone(&name);
+            async move { client.apply_held_asn(&node, &name).await }
+        })
+        .await
+    }
+
+    pub async fn apply_held_feed(&self, name: &str) -> Vec<NodeReply<crate::feeds::RunRecord>> {
+        let name = Arc::new(name.to_owned());
+        self.on_every_node(move |client, node| {
+            let name = Arc::clone(&name);
+            async move { client.apply_held_feed(&node, &name).await }
+        })
+        .await
+    }
+
+    /// `None` when `url` is not one of the configured workers.
+    pub async fn feed_history(
+        &self,
+        url: &str,
+        name: &str,
+    ) -> Option<Result<Vec<crate::feeds::RunRecord>, String>> {
+        self.on_known_node(url, |client, node| async move {
+            client.feed_history(&node, name).await
+        })
+        .await
+    }
+
+    pub async fn flush_preset(&self, preset: BanPreset) -> Vec<NodeReply<FlushReply>> {
+        self.on_every_node(
+            move |client, node| async move { client.flush_preset(&node, preset).await },
+        )
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{ConfigEngine, DitchConfig};
+    use crate::layout::DirectoryLayout;
+
+    #[tokio::test]
+    async fn single_worker_calls_tell_unknown_workers_from_failed_calls() {
+        let base = tempfile::TempDir::new().expect("tempdir");
+        let layout = DirectoryLayout::new(base.path());
+        layout.ensure_directories().expect("directories");
+        let engine = ConfigEngine::load_or_init_local(layout.config_file()).expect("config");
+        let mut config = DitchConfig::default();
+        config.cluster.api_key = Some("k".repeat(32));
+        config.cluster.worker_nodes = vec!["http://127.0.0.1:1".into()];
+        engine.save_local(config).expect("save");
+        let manager = ClusterManager::new(engine, layout);
+        let unknown = "http://127.0.0.2:1";
+
+        assert_eq!(
+            manager.simulation(unknown).await.err().as_deref(),
+            Some("no such worker")
+        );
+        assert!(manager.set_node_limits(unknown, None).await.is_none());
+        assert!(manager.feed_history(unknown, "tor").await.is_none());
+
+        let known = "http://127.0.0.1:1";
+        let simulation = manager.simulation(known).await.expect_err("unreachable");
+        let limits = manager
+            .set_node_limits(known, None)
+            .await
+            .expect("a configured worker")
+            .expect_err("unreachable");
+        let history = manager
+            .feed_history(known, "tor")
+            .await
+            .expect("a configured worker")
+            .expect_err("unreachable");
+        assert!(
+            simulation.starts_with("could not connect to the node: "),
+            "{simulation}"
+        );
+        assert_eq!((&limits, &history), (&simulation, &simulation));
+    }
+}
