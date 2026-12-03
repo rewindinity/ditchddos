@@ -307,6 +307,40 @@ fn accept_language_picks_the_best_language_there_is() {
     assert_eq!(page_locale(AUTO, None).code(), "en");
     assert_eq!(page_locale("pl", Some("en")).code(), "pl");
     assert_eq!(page_locale("xx", None).code(), "en");
+    assert_eq!(code("xx;q=1, pl;q=0.5"), Some("pl"));
+    assert_eq!(code("pl;q=0.5, de;q=0.5"), Some("pl"));
+}
+
+#[test]
+fn quality_values_parse_as_http_defines_them() {
+    let cases = [
+        ("0", Some(0)),
+        ("0.", Some(0)),
+        ("0.5", Some(500)),
+        ("0.05", Some(50)),
+        ("0.123", Some(123)),
+        ("0.999", Some(999)),
+        ("1", Some(1000)),
+        ("1.", Some(1000)),
+        ("1.000", Some(1000)),
+        ("0.1234", None),
+        ("1.001", None),
+        ("1.5", None),
+        ("2", None),
+        ("00.5", None),
+        (".5", None),
+        ("", None),
+        ("0.a", None),
+        ("0.-1", None),
+        ("0.+1", None),
+        ("-0", None),
+        ("+1", None),
+        ("0.5 ", None),
+        ("0. 5", None),
+    ];
+    for (raw, expected) in cases {
+        assert_eq!(parse_weight(raw), expected, "{raw:?}");
+    }
 }
 
 #[test]

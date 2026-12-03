@@ -165,10 +165,14 @@ fn parse_weight(raw: &str) -> Option<u16> {
     if fraction.len() > 3 || !fraction.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
-    let digits = format!("{fraction:0<3}");
+    let thousandths = fraction
+        .bytes()
+        .chain(std::iter::repeat(b'0'))
+        .take(3)
+        .fold(0, |value, digit| value * 10 + u16::from(digit - b'0'));
     match whole {
-        "0" => digits.parse().ok(),
-        "1" if digits.bytes().all(|byte| byte == b'0') => Some(1000),
+        "0" => Some(thousandths),
+        "1" if thousandths == 0 => Some(1000),
         _ => None,
     }
 }
