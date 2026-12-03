@@ -22,29 +22,30 @@ L49 const MAX_AGENT_BYTES: usize
 L50 const SET_SUFFIX: &str
 L65 const BROWSER_AGENTS: &[&str]
 L94 fn matches_a_browser(pattern: &Pattern) -> bool
-L110 enum AgentSetError
-L126 fn builtin_index(name: &str) -> Option<usize>
-L131 fn check_category(name: &str) -> Result<(), String>
-L152 struct AgentMatch(u64)
-L154 impl AgentMatch
-  L161 const fn has(self, bit: usize) -> bool
-  L166 const fn is_empty(self) -> bool
-  L170 fn bits(self) -> impl Iterator<Item = usize>
-L177 struct AgentSetInfo
-L193 struct LoadedAgentSet
-L392 struct AgentSnapshot
-L458 impl AgentSnapshot
-  L461 fn builtin() -> Arc<Self>
-  L466 fn builtin_ref() -> &'static Self
-  L472 fn build(files: Vec<LoadedAgentSet>) -> Result<Self, AgentSetError>
-  L518 fn classify(&self, agent: &[u8]) -> AgentMatch
-  L545 fn explain(&self, agent: &[u8]) -> BTreeMap<String, String>
-  L560 fn bit(&self, category: &str) -> Option<usize>
-  L565 fn has(&self, found: AgentMatch, category: &str) -> bool
-  L569 fn names(&self, found: AgentMatch) -> impl Iterator<Item = &str>
-  L576 fn categories(&self) -> &[String]
-  L581 fn sets(&self) -> &[AgentSetInfo]
-L587 fn load_dir(dir: &Path) -> Result<Vec<LoadedAgentSet>, AgentSetError>
+L112 fn browser_matching_patterns(patterns: &[Pattern]) -> Vec<&Pattern>
+L169 enum AgentSetError
+L185 fn builtin_index(name: &str) -> Option<usize>
+L190 fn check_category(name: &str) -> Result<(), String>
+L211 struct AgentMatch(u64)
+L213 impl AgentMatch
+  L220 const fn has(self, bit: usize) -> bool
+  L225 const fn is_empty(self) -> bool
+  L229 fn bits(self) -> impl Iterator<Item = usize>
+L236 struct AgentSetInfo
+L252 struct LoadedAgentSet
+L448 struct AgentSnapshot
+L514 impl AgentSnapshot
+  L517 fn builtin() -> Arc<Self>
+  L522 fn builtin_ref() -> &'static Self
+  L528 fn build(files: Vec<LoadedAgentSet>) -> Result<Self, AgentSetError>
+  L574 fn classify(&self, agent: &[u8]) -> AgentMatch
+  L601 fn explain(&self, agent: &[u8]) -> BTreeMap<String, String>
+  L616 fn bit(&self, category: &str) -> Option<usize>
+  L621 fn has(&self, found: AgentMatch, category: &str) -> bool
+  L625 fn names(&self, found: AgentMatch) -> impl Iterator<Item = &str>
+  L632 fn categories(&self) -> &[String]
+  L637 fn sets(&self) -> &[AgentSetInfo]
+L643 fn load_dir(dir: &Path) -> Result<Vec<LoadedAgentSet>, AgentSetError>
 
 ### ditchddos-l7/src/agents/normalize.rs
 L8 const MAX_PATTERNS_PER_SET: usize

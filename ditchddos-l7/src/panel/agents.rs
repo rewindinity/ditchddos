@@ -283,12 +283,11 @@ impl Panel {
             .map_err(Refusal::internal)?
             .map_err(Refusal::unprocessable)?;
         if dry_run {
-            let browser_patterns: Vec<String> = normalized
-                .patterns
-                .iter()
-                .filter(|pattern| crate::agents::matches_a_browser(pattern))
-                .map(crate::agents::Pattern::line)
-                .collect();
+            let browser_patterns: Vec<String> =
+                crate::agents::browser_matching_patterns(&normalized.patterns)
+                    .into_iter()
+                    .map(crate::agents::Pattern::line)
+                    .collect();
             let sample = normalized
                 .patterns
                 .iter()

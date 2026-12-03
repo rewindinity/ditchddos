@@ -15,7 +15,7 @@ use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use regex::bytes::{RegexSet, RegexSetBuilder};
 use serde::Serialize;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::hash::BuildHasher;
 use std::path::{Path, PathBuf};
@@ -104,6 +104,65 @@ pub fn matches_a_browser(pattern: &Pattern) -> bool {
             hit
         })
     })
+}
+
+/// The patterns that [`matches_a_browser`] holds for, in their order, from one matcher over all of
+/// them. Patterns that the batch cannot compile are checked one at a time, as the single check does.
+#[must_use]
+pub fn browser_matching_patterns(patterns: &[Pattern]) -> Vec<&Pattern> {
+    let mut entries: Vec<Entry> = patterns
+        .iter()
+        .enumerate()
+        .map(|(index, pattern)| Entry {
+            category: 0,
+            set: index,
+            pattern: pattern.clone(),
+        })
+        .collect();
+    let mut alone = Vec::new();
+    let matcher = loop {
+        match Matcher::build(&entries) {
+            Ok(matcher) => break matcher,
+            Err(failed) => {
+                let failed: std::collections::HashSet<usize> = failed.into_iter().collect();
+                alone.extend(failed.iter().map(|&index| entries[index].set));
+                entries = entries
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(index, _)| !failed.contains(index))
+                    .map(|(_, entry)| entry)
+                    .collect();
+            }
+        }
+    };
+    if matcher.literals.is_none() {
+        alone.extend(
+            matcher
+                .literal_entries
+                .iter()
+                .map(|&(entry, _)| entries[entry].set),
+        );
+    }
+    let mut hits: BTreeSet<usize> = browser_hits(&matcher)
+        .into_iter()
+        .map(|entry| entries[entry].set)
+        .collect();
+    hits.extend(
+        alone
+            .into_iter()
+            .filter(|&index| matches_a_browser(&patterns[index])),
+    );
+    hits.into_iter().map(|index| &patterns[index]).collect()
+}
+
+fn browser_hits(matcher: &Matcher) -> BTreeSet<usize> {
+    let mut hits = BTreeSet::new();
+    for browser in BROWSER_AGENTS {
+        matcher.each_match(browser.as_bytes(), |entry| {
+            hits.insert(entry);
+        });
+    }
+    hits
 }
 
 #[derive(Debug, Error)]
@@ -356,12 +415,7 @@ impl Compiled {
     }
 
     fn drop_browser_matches(&mut self, sets: &mut [AgentSetInfo]) {
-        let mut hits = std::collections::BTreeSet::new();
-        for browser in BROWSER_AGENTS {
-            self.matcher.each_match(browser.as_bytes(), |entry| {
-                hits.insert(entry);
-            });
-        }
+        let hits = browser_hits(&self.matcher);
         if hits.is_empty() {
             return;
         }
@@ -847,6 +901,44 @@ mod tests {
         assert!(check("*chrome*"));
         assert!(check("re:Mozilla/5"));
         assert!(!check("*gptbot*"));
+    }
+
+    #[test]
+    fn the_batch_browser_check_agrees_with_the_single_one() {
+        let lines: Vec<String> = (0..300)
+            .map(|n| match n % 5 {
+                0 => format!("*bot{n}*"),
+                1 => format!("lib{n}/*"),
+                2 => format!("re:^crawler-{n}[0-9]+$"),
+                3 => format!("tool{n}"),
+                _ => format!("*spider{n}/*x*"),
+            })
+            .chain(
+                [
+                    "*chrome*",
+                    "*chrome*",
+                    "re:Mozilla/5",
+                    "mozilla/*",
+                    "*safari/537.36",
+                    "*like gecko*",
+                    "*gptbot*",
+                    "mozilla/5.0 (windows nt 10.0; wow64; trident/7.0; rv:11.0) like gecko",
+                    "*windows*nt*",
+                ]
+                .map(str::to_owned),
+            )
+            .collect();
+        let patterns: Vec<Pattern> = lines
+            .iter()
+            .filter_map(|line| Pattern::parse(line).expect("valid"))
+            .collect();
+        let single: Vec<&Pattern> = patterns
+            .iter()
+            .filter(|pattern| matches_a_browser(pattern))
+            .collect();
+        assert_eq!(single.len(), 8);
+        assert_eq!(browser_matching_patterns(&patterns), single);
+        assert!(browser_matching_patterns(&[]).is_empty());
     }
 
     #[test]
