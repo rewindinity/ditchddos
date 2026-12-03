@@ -48,17 +48,17 @@ L514 impl AgentSnapshot
 L643 fn load_dir(dir: &Path) -> Result<Vec<LoadedAgentSet>, AgentSetError>
 
 ### ditchddos-l7/src/agents/normalize.rs
-L8 const MAX_PATTERNS_PER_SET: usize
-L30 enum AgentFormat
-L40 impl AgentFormat
-  L43 fn guess(file_name: &str, bytes: &[u8]) -> Self
-L64 enum AgentSyntax
-L77 struct KeepWhere
-L83 struct NormalizeOptions
-L92 struct Normalized
-L105 impl Normalized
-  L131 fn render(&self, header: &[String]) -> String
-L168 fn normalize(bytes: &[u8], options: &NormalizeOptions) -> Result<Normalized, String>
+L9 const MAX_PATTERNS_PER_SET: usize
+L31 enum AgentFormat
+L41 impl AgentFormat
+  L44 fn guess(file_name: &str, bytes: &[u8]) -> Self
+L65 enum AgentSyntax
+L78 struct KeepWhere
+L84 struct NormalizeOptions
+L93 struct Normalized
+L106 impl Normalized
+  L132 fn render(&self, header: &[String]) -> String
+L203 fn normalize(bytes: &[u8], options: &NormalizeOptions) -> Result<Normalized, String>
 
 ### ditchddos-l7/src/agents/pattern.rs
 L11 const MAX_PATTERN_BYTES: usize
@@ -71,7 +71,8 @@ L27 impl Pattern
   L91 fn contains(literal: &str) -> Result<Self, String>
   L102 fn exact(literal: &str) -> Result<Self, String>
   L115 fn line(&self) -> String
-  L128 fn regex_source(&self) -> Option<String>
+  L120 (crate) fn line_parts(&self) -> [&str; 3]
+  L132 fn regex_source(&self) -> Option<String>
 
 ### ditchddos-l7/src/apiguard/jwt.rs
 L19 enum PublicKey

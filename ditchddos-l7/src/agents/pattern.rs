@@ -113,13 +113,17 @@ impl Pattern {
     /// The line that parses back into this pattern.
     #[must_use]
     pub fn line(&self) -> String {
+        self.line_parts().concat()
+    }
+
+    /// [`Self::line`] in pieces, to compare lines without building them.
+    pub(crate) fn line_parts(&self) -> [&str; 3] {
         match self {
-            Self::Exact(text) => text.clone(),
-            Self::Prefix(text) => format!("{text}*"),
-            Self::Suffix(text) => format!("*{text}"),
-            Self::Contains(text) => format!("*{text}*"),
-            Self::Glob(glob) => glob.clone(),
-            Self::Regex(source) => format!("{REGEX_PREFIX}{source}"),
+            Self::Exact(text) | Self::Glob(text) => ["", text, ""],
+            Self::Prefix(text) => ["", text, "*"],
+            Self::Suffix(text) => ["*", text, ""],
+            Self::Contains(text) => ["*", text, "*"],
+            Self::Regex(source) => [REGEX_PREFIX, source, ""],
         }
     }
 
