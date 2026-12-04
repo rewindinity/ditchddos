@@ -30,6 +30,19 @@ impl ExportEventKind {
         Self::UnderAttack,
         Self::Activity,
     ];
+
+    /// The serialized name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Request => "request",
+            Self::Ban => "ban",
+            Self::Unban => "unban",
+            Self::Incident => "incident",
+            Self::UnderAttack => "under_attack",
+            Self::Activity => "activity",
+        }
+    }
 }
 
 /// Syslog's order: a sink takes its minimum and everything more severe.
@@ -362,6 +375,13 @@ pub fn validate_export(config: &EventExportConfig) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn event_kind_names_match_their_serialized_form() {
+        for kind in ExportEventKind::ALL {
+            assert_eq!(serde_json::to_value(kind).unwrap(), kind.as_str());
+        }
+    }
 
     #[test]
     fn sinks_read_with_their_defaults_and_bad_ones_are_refused() {

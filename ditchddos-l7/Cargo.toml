@@ -52,6 +52,10 @@ harness = false
 name = "uptime_health"
 harness = false
 
+[[bench]]
+name = "request_export"
+harness = false
+
 [dependencies]
 aho-corasick = "1.1"
 anyhow = "1.0"

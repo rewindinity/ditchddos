@@ -73,10 +73,27 @@ impl Filter {
     }
 
     fn takes(&self, event: &ExportEvent, stopped: bool, sample: u64) -> bool {
-        if !self.kinds.contains(&event.kind) || event.severity < self.min_severity {
+        self.takes_parts(
+            event.kind,
+            event.severity,
+            event.domain.as_deref(),
+            stopped,
+            sample,
+        )
+    }
+
+    fn takes_parts(
+        &self,
+        kind: ExportEventKind,
+        severity: ExportSeverity,
+        domain: Option<&str>,
+        stopped: bool,
+        sample: u64,
+    ) -> bool {
+        if !self.kinds.contains(&kind) || severity < self.min_severity {
             return false;
         }
-        if event.kind == ExportEventKind::Request {
+        if kind == ExportEventKind::Request {
             let wanted = match self.requests {
                 RequestExport::None => false,
                 RequestExport::Stopped => stopped,
@@ -86,7 +103,7 @@ impl Filter {
                 return false;
             }
         }
-        match &event.domain {
+        match domain {
             Some(domain) if !self.domains.is_empty() => {
                 let domain = crate::config::normalize_domain(domain);
                 self.domains.iter().any(|wanted| *wanted == *domain)
@@ -116,6 +133,31 @@ struct Exporter {
     sample: AtomicU64,
 }
 
+impl Exporter {
+    fn dispatch(&self, event: ExportEvent, stopped: bool, sample: u64) {
+        let mut taker: Option<&Sink> = None;
+        for sink in &self.sinks {
+            if sink.filter.takes(&event, stopped, sample)
+                && let Some(previous) = taker.replace(sink)
+            {
+                self.send(previous, event.clone());
+            }
+        }
+        if let Some(last) = taker {
+            self.send(last, event);
+        }
+    }
+
+    fn send(&self, sink: &Sink, mut item: ExportEvent) {
+        if item.node.is_empty() {
+            item.node = Arc::clone(&self.node);
+        }
+        if sink.queue.try_send(item).is_err() {
+            sink.counters.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 static EXPORTER: LazyLock<ArcSwapOption<Exporter>> = LazyLock::new(ArcSwapOption::empty);
 static WANTS_REQUESTS: AtomicBool = AtomicBool::new(false);
 type NamedCounters = Vec<(String, Arc<SinkCounters>)>;
@@ -139,33 +181,7 @@ fn emit_with(event: ExportEvent, stopped: bool) {
     } else {
         0
     };
-    let mut event = Some(event);
-    let takers: Vec<&Sink> = exporter
-        .sinks
-        .iter()
-        .filter(|sink| {
-            event
-                .as_ref()
-                .is_some_and(|event| sink.filter.takes(event, stopped, sample))
-        })
-        .collect();
-    let last = takers.len().saturating_sub(1);
-    for (index, sink) in takers.into_iter().enumerate() {
-        let item = if index == last {
-            event.take()
-        } else {
-            event.clone()
-        };
-        let Some(mut item) = item else {
-            break;
-        };
-        if item.node.is_empty() {
-            item.node = Arc::clone(&exporter.node);
-        }
-        if sink.queue.try_send(item).is_err() {
-            sink.counters.dropped.fetch_add(1, Ordering::Relaxed);
-        }
-    }
+    exporter.dispatch(event, stopped, sample);
 }
 
 /// Sends `event` to every sink that takes it. Never waits.
@@ -233,7 +249,7 @@ pub fn unban(ip: IpAddr) {
 #[derive(Debug, Clone)]
 pub struct RequestRecord {
     pub client: IpAddr,
-    pub method: String,
+    pub method: http::Method,
     pub host: String,
     /// Without the query, which may hold credentials.
     pub path: String,
@@ -245,27 +261,47 @@ impl RequestRecord {
     pub fn capture<B>(req: &http::Request<B>, client: IpAddr, domain: Option<&str>) -> Self {
         Self {
             client,
-            method: req.method().as_str().to_owned(),
-            host: req
-                .headers()
-                .get(http::header::HOST)
-                .and_then(|host| host.to_str().ok())
-                .or_else(|| req.uri().host())
-                .unwrap_or_default()
-                .chars()
-                .take(255)
-                .collect(),
-            path: req.uri().path().chars().take(1_024).collect(),
+            method: req.method().clone(),
+            host: char_prefix(
+                req.headers()
+                    .get(http::header::HOST)
+                    .and_then(|host| host.to_str().ok())
+                    .or_else(|| req.uri().host())
+                    .unwrap_or_default(),
+                255,
+            ),
+            path: char_prefix(req.uri().path(), 1_024),
             domain: domain.map(str::to_owned),
         }
     }
 
     /// `action` is the WAF's (`pass`, `drop`, `challenge`, …); anything but `pass` is stopped.
     pub fn finish(self, status: u16, action: &str, rule: Option<&str>, elapsed_ms: u64) {
+        let guard = EXPORTER.load();
+        let Some(exporter) = guard.as_ref() else {
+            return;
+        };
         let stopped = !matches!(action, "pass" | "bypass");
+        let severity = if stopped {
+            ExportSeverity::Notice
+        } else {
+            ExportSeverity::Info
+        };
+        let sample = exporter.sample.fetch_add(1, Ordering::Relaxed);
+        let domain = self.domain.as_deref();
+        if !exporter.sinks.iter().any(|sink| {
+            sink.filter
+                .takes_parts(ExportEventKind::Request, severity, domain, stopped, sample)
+        }) {
+            return;
+        }
+
         let mut fields = Map::new();
         fields.insert("client".into(), Value::String(self.client.to_string()));
-        fields.insert("method".into(), Value::String(self.method.clone()));
+        fields.insert(
+            "method".into(),
+            Value::String(self.method.as_str().to_owned()),
+        );
         fields.insert("host".into(), Value::String(self.host));
         fields.insert("path".into(), Value::String(self.path.clone()));
         fields.insert("status".into(), Value::from(status));
@@ -274,22 +310,28 @@ impl RequestRecord {
             fields.insert("rule".into(), Value::String(rule.to_owned()));
         }
         fields.insert("duration_ms".into(), Value::from(elapsed_ms));
-        emit_with(
+        exporter.dispatch(
             ExportEvent {
                 at: now_ms(),
                 kind: ExportEventKind::Request,
-                severity: if stopped {
-                    ExportSeverity::Notice
-                } else {
-                    ExportSeverity::Info
-                },
+                severity,
                 node: Arc::from(""),
                 domain: self.domain,
                 message: format!("{} {} {status} {action}", self.method, self.path),
                 fields,
             },
             stopped,
+            sample,
         );
+    }
+}
+
+/// Byte length bounds the char count, so short values skip the char walk.
+fn char_prefix(value: &str, chars: usize) -> String {
+    if value.len() <= chars {
+        value.to_owned()
+    } else {
+        value.chars().take(chars).collect()
     }
 }
 
