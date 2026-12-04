@@ -16,6 +16,8 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+type FastDashMap<K, V> = DashMap<K, V, foldhash::fast::RandomState>;
+
 static METRICS: LazyLock<Metrics> = LazyLock::new(Metrics::default);
 
 /// Every label value is a domain or rule ID from the configuration, or a fixed name. Nothing a
@@ -250,16 +252,24 @@ struct LastRuleCounter {
     counter: Arc<AtomicU64>,
 }
 
+const RULE_MEMO_SLOTS: usize = 4;
+
+/// The counters a thread used last, replaced in turn.
+#[derive(Default)]
+struct RuleMemo {
+    slots: [Option<LastRuleCounter>; RULE_MEMO_SLOTS],
+    next: usize,
+}
+
 thread_local! {
-    static LAST_RULE_COUNTER: std::cell::RefCell<Option<LastRuleCounter>> =
-        const { std::cell::RefCell::new(None) };
+    static RULE_MEMO: std::cell::RefCell<RuleMemo> = std::cell::RefCell::default();
 }
 
 #[derive(Default)]
 pub(crate) struct DomainMetrics {
     id: MetricsId,
     /// By action, then rule ID.
-    requests: [DashMap<String, Arc<AtomicU64>>; ACTIONS.len()],
+    requests: [FastDashMap<String, Arc<AtomicU64>>; ACTIONS.len()],
     /// Requests no rule decided, which is most of them, kept out of the map.
     unruled: Striped<{ ACTIONS.len() }>,
     request_duration: Histogram,
@@ -267,7 +277,7 @@ pub(crate) struct DomainMetrics {
     backend_errors: [AtomicU64; BackendErrorKind::ALL.len()],
     cache_hits: AtomicU64,
     cache_misses: AtomicU64,
-    cache_rules: DashMap<String, Arc<RuleCacheMetrics>>,
+    cache_rules: FastDashMap<String, Arc<RuleCacheMetrics>>,
     header_rules_skipped: AtomicU64,
 }
 
@@ -291,9 +301,11 @@ impl DomainMetrics {
     }
 
     fn count_rule(&self, cell: usize, rule: &str) {
-        let counted = LAST_RULE_COUNTER.with_borrow(|last| {
-            last.as_ref()
-                .filter(|last| last.domain == self.id.0 && last.cell == cell && *last.rule == *rule)
+        let counted = RULE_MEMO.with_borrow(|memo| {
+            memo.slots
+                .iter()
+                .flatten()
+                .find(|last| last.domain == self.id.0 && last.cell == cell && *last.rule == *rule)
                 .map(|last| last.counter.fetch_add(1, Ordering::Relaxed))
                 .is_some()
         });
@@ -306,21 +318,25 @@ impl DomainMetrics {
             None => Arc::clone(&by_rule.entry(rule.to_owned()).or_default()),
         };
         counter.fetch_add(1, Ordering::Relaxed);
-        LAST_RULE_COUNTER.with_borrow_mut(|last| match last {
-            Some(last) => {
-                last.domain = self.id.0;
-                last.cell = cell;
-                last.rule.clear();
-                last.rule.push_str(rule);
-                last.counter = counter;
-            }
-            None => {
-                *last = Some(LastRuleCounter {
-                    domain: self.id.0,
-                    cell,
-                    rule: rule.to_owned(),
-                    counter,
-                });
+        RULE_MEMO.with_borrow_mut(|memo| {
+            let next = memo.next;
+            memo.next = (next + 1) % RULE_MEMO_SLOTS;
+            match &mut memo.slots[next] {
+                Some(last) => {
+                    last.domain = self.id.0;
+                    last.cell = cell;
+                    last.rule.clear();
+                    last.rule.push_str(rule);
+                    last.counter = counter;
+                }
+                slot => {
+                    *slot = Some(LastRuleCounter {
+                        domain: self.id.0,
+                        cell,
+                        rule: rule.to_owned(),
+                        counter,
+                    });
+                }
             }
         });
     }
@@ -330,11 +346,7 @@ impl DomainMetrics {
     }
 
     pub(crate) fn backend_error(&self, kind: BackendErrorKind) {
-        let cell = BackendErrorKind::ALL
-            .iter()
-            .position(|known| *known == kind)
-            .unwrap_or_default();
-        self.backend_errors[cell].fetch_add(1, Ordering::Relaxed);
+        self.backend_errors[kind as usize].fetch_add(1, Ordering::Relaxed);
     }
 
     pub(crate) fn header_rules_skipped(&self, rules: u64) {
@@ -405,13 +417,13 @@ struct AcmeAttempt {
 #[derive(Default)]
 pub struct Metrics {
     /// Keyed by the configured name, never the `Host` header, so a wildcard domain stays one series.
-    domains: DashMap<String, Arc<DomainMetrics>>,
+    domains: FastDashMap<String, Arc<DomainMetrics>>,
     connections: [AtomicI64; Protocol::ALL.len()],
     telemetry_dropped: AtomicU64,
     tables_full: [AtomicU64; ClientTable::ALL.len()],
-    acme: DashMap<String, AcmeAttempt>,
-    acme_schedule: DashMap<String, AcmeSchedule>,
-    feeds: DashMap<String, FeedSample>,
+    acme: FastDashMap<String, AcmeAttempt>,
+    acme_schedule: FastDashMap<String, AcmeSchedule>,
+    feeds: FastDashMap<String, FeedSample>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -620,11 +632,8 @@ impl Metrics {
         }
     }
 
-    fn connection_gauge(&self, protocol: Protocol) -> &AtomicI64 {
-        &self.connections[Protocol::ALL
-            .iter()
-            .position(|known| *known == protocol)
-            .unwrap_or_default()]
+    const fn connection_gauge(&self, protocol: Protocol) -> &AtomicI64 {
+        &self.connections[protocol as usize]
     }
 
     /// Series of domains no longer configured are kept but not shown.
@@ -966,6 +975,40 @@ mod tests {
         assert_eq!(b.requests_by_rule(drop), [("bot".to_string(), 3)]);
     }
 
+    #[test]
+    fn counts_stay_exact_when_more_rules_rotate_than_the_memo_holds() {
+        let (a, b) = (DomainMetrics::default(), DomainMetrics::default());
+        let rules = ["r1", "r2", "r3", "r4", "r5", "r6"];
+        for round in 0..10 {
+            for (index, rule) in rules.iter().enumerate() {
+                let action = if index % 2 == 0 {
+                    WafAction::Drop
+                } else {
+                    WafAction::Challenge
+                };
+                a.record_request(action, Some(rule), None);
+                if round % 2 == 0 {
+                    b.record_request(action, Some(rule), None);
+                }
+            }
+        }
+        let count = |domain: &DomainMetrics, action, total: u64| {
+            assert_eq!(
+                domain.requests_by_rule(action_cell(action)),
+                rules
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| (index % 2 == 0) == (action == WafAction::Drop))
+                    .map(|(_, rule)| (rule.to_string(), total))
+                    .collect::<Vec<_>>()
+            );
+        };
+        count(&a, WafAction::Drop, 10);
+        count(&a, WafAction::Challenge, 10);
+        count(&b, WafAction::Drop, 5);
+        count(&b, WafAction::Challenge, 5);
+    }
+
     fn leaked() -> &'static Metrics {
         Box::leak(Box::default())
     }
@@ -1083,6 +1126,57 @@ mod tests {
             "ditchddos_backend_errors_total{domain=\"a.example\",kind=\"unavailable\"} 2\n"
         ));
         assert!(!text.contains("kind=\"connect\""));
+    }
+
+    #[test]
+    fn every_backend_error_kind_counts_under_its_own_label() {
+        assert!(
+            BackendErrorKind::ALL
+                .iter()
+                .enumerate()
+                .all(|(index, kind)| *kind as usize == index)
+        );
+        let metrics = leaked();
+        for (index, kind) in BackendErrorKind::ALL.iter().enumerate() {
+            for _ in 0..=index {
+                metrics.backend_error("a.example", *kind);
+            }
+        }
+
+        let text = rendered(metrics, &["a.example"]);
+
+        for (index, kind) in BackendErrorKind::ALL.iter().enumerate() {
+            let line = format!(
+                "ditchddos_backend_errors_total{{domain=\"a.example\",kind=\"{}\"}} {}\n",
+                kind.as_str(),
+                index + 1
+            );
+            assert!(text.contains(&line), "{line} missing from {text}");
+        }
+    }
+
+    #[test]
+    fn every_protocol_has_its_own_connection_gauge() {
+        assert!(
+            Protocol::ALL
+                .iter()
+                .enumerate()
+                .all(|(index, protocol)| *protocol as usize == index)
+        );
+        let metrics = leaked();
+        let open: Vec<_> = Protocol::ALL
+            .iter()
+            .enumerate()
+            .flat_map(|(index, protocol)| (0..=index).map(|_| metrics.open_connection(*protocol)))
+            .collect();
+        for (index, protocol) in Protocol::ALL.iter().enumerate() {
+            let expected = i64::try_from(index + 1).unwrap();
+            assert_eq!(
+                metrics.connection_gauge(*protocol).load(Ordering::Relaxed),
+                expected
+            );
+        }
+        drop(open);
     }
 
     #[test]
