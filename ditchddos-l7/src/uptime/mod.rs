@@ -79,7 +79,7 @@ impl UptimeFastPath {
         let health = self
             .health
             .status(&domain.domain, ttl, || {
-                probe_domain(domain, req, ctx, proxy.clone())
+                probe_domain(domain, req, ctx, proxy)
             })
             .await;
 
@@ -120,7 +120,7 @@ fn probe_domain(
     domain: &DomainConfig,
     req: &Request<ReqBody>,
     ctx: &RequestContext,
-    proxy: ReverseProxy,
+    proxy: &ReverseProxy,
 ) -> impl Future<Output = BackendHealth> + Send + 'static {
     let name = domain.domain.clone();
     let mode = domain.mode.clone();
@@ -131,8 +131,9 @@ fn probe_domain(
         client_encrypted: ctx.connection().is_encrypted(),
         limits: domain.limits.clone(),
     };
+    let proxy = proxy.clone();
 
-    async move { bounded_probe(is_domain_healthy(&name, mode, &probe, &proxy)).await }
+    async move { bounded_probe(is_domain_healthy(&name, &mode, &probe, &proxy)).await }
 }
 
 async fn bounded_probe(check: impl Future<Output = bool>) -> BackendHealth {
@@ -146,13 +147,13 @@ async fn bounded_probe(check: impl Future<Output = bool>) -> BackendHealth {
 /// A group is healthy while any one backend answers, as it can still serve.
 async fn is_domain_healthy(
     name: &str,
-    mode: DomainMode,
+    mode: &DomainMode,
     probe: &BackendProbe,
     proxy: &ReverseProxy,
 ) -> bool {
     match mode {
         DomainMode::Proxy(config) => {
-            let targets = match proxy.targets(name, &config) {
+            let targets = match proxy.targets(name, config) {
                 Ok(targets) => targets,
                 Err(err) => {
                     debug!(%err, "Uptime healthcheck has no usable backend");
@@ -236,6 +237,48 @@ mod tests {
             "Uptime",
         ] {
             assert!(!is_known_monitor_agent(&agent(value)), "{value}");
+        }
+    }
+
+    #[test]
+    fn matches_the_lowercase_substring_rule_for_every_known_agent() {
+        let oracle = |value: &str| {
+            let lower = value.to_ascii_lowercase();
+            KNOWN_MONITOR_AGENTS
+                .iter()
+                .any(|known| lower.contains(known))
+        };
+        let mut values = vec![String::new(), "x".repeat(MAX_MONITOR_AGENT_LEN)];
+        for known in KNOWN_MONITOR_AGENTS {
+            let upper = known.to_ascii_uppercase();
+            let mixed: String = known
+                .chars()
+                .enumerate()
+                .map(|(i, c)| {
+                    if i % 2 == 0 {
+                        c.to_ascii_uppercase()
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+            values.push(format!("Mozilla/5.0 ({mixed}/1.0)"));
+            values.push(upper.clone());
+            values.push(format!(
+                "{}{}",
+                "a".repeat(MAX_MONITOR_AGENT_LEN - known.len()),
+                known
+            ));
+            values.push(known[..known.len() - 1].to_owned());
+            values.push(format!("{} {}", &known[..1], &known[1..]));
+            values.push(upper.replace(' ', "\t"));
+        }
+        for value in &values {
+            assert_eq!(
+                is_known_monitor_agent(&agent(value)),
+                oracle(value),
+                "{value}"
+            );
         }
     }
 
