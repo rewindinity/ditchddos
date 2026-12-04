@@ -25,12 +25,27 @@ pub fn metrics() -> &'static Metrics {
     &METRICS
 }
 
-const LATENCY_BUCKETS_SECS: [f64; 12] = [
-    0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
+const LATENCY_BUCKETS_NANOS: [u128; 12] = [
+    1_000_000,
+    5_000_000,
+    10_000_000,
+    25_000_000,
+    50_000_000,
+    100_000_000,
+    250_000_000,
+    500_000_000,
+    1_000_000_000,
+    2_500_000_000,
+    5_000_000_000,
+    10_000_000_000,
+];
+/// The `le` values of `LATENCY_BUCKETS_NANOS` in seconds, then the overflow bucket.
+const LATENCY_BUCKET_LABELS: [&str; LATENCY_BUCKETS_NANOS.len() + 1] = [
+    "0.001", "0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "2.5", "5", "10", "+Inf",
 ];
 const NO_RULE: &str = "none";
 
-const HISTOGRAM_CELLS: usize = LATENCY_BUCKETS_SECS.len() + 2;
+const HISTOGRAM_CELLS: usize = LATENCY_BUCKETS_NANOS.len() + 2;
 const SUM_CELL: usize = HISTOGRAM_CELLS - 1;
 
 /// Per bucket, not cumulative: the cell after the buckets holds what exceeds every bucket, and the
@@ -42,11 +57,8 @@ pub(crate) struct Histogram {
 
 impl Histogram {
     fn observe(&self, elapsed: Duration) {
-        let secs = elapsed.as_secs_f64();
-        let cell = LATENCY_BUCKETS_SECS
-            .iter()
-            .position(|bound| secs <= *bound)
-            .unwrap_or(LATENCY_BUCKETS_SECS.len());
+        let nanos = elapsed.as_nanos();
+        let cell = LATENCY_BUCKETS_NANOS.partition_point(|&bound| nanos > bound);
         self.cells.add(cell, 1);
         let micros = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
         self.cells.add(SUM_CELL, micros);

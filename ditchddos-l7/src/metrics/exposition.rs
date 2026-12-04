@@ -1,4 +1,4 @@
-use super::{Histogram, LATENCY_BUCKETS_SECS};
+use super::{Histogram, LATENCY_BUCKET_LABELS};
 use std::fmt::{Display, Write};
 
 /// Prometheus text format 0.0.4.
@@ -21,17 +21,28 @@ impl Exposition {
 
     pub(crate) fn histogram(&mut self, name: &str, labels: &[(&str, &str)], histogram: &Histogram) {
         let mut cumulative = 0u64;
-        let bounds = LATENCY_BUCKETS_SECS.iter().map(ToString::to_string);
-        for (count, bound) in histogram.counts().zip(bounds.chain(["+Inf".to_string()])) {
+        for (count, bound) in histogram.counts().zip(LATENCY_BUCKET_LABELS) {
             cumulative += count;
-            let _ = write!(self.out, "{name}_bucket");
-            self.labels(labels, Some(&bound));
-            let _ = writeln!(self.out, " {cumulative}");
+            self.sample_suffixed(name, "_bucket", labels, Some(bound), cumulative);
         }
 
         let sum = histogram.sum_micros() as f64 / 1e6;
-        self.sample(&format!("{name}_sum"), labels, sum);
-        self.sample(&format!("{name}_count"), labels, cumulative);
+        self.sample_suffixed(name, "_sum", labels, None, sum);
+        self.sample_suffixed(name, "_count", labels, None, cumulative);
+    }
+
+    fn sample_suffixed(
+        &mut self,
+        name: &str,
+        suffix: &str,
+        labels: &[(&str, &str)],
+        le: Option<&str>,
+        value: impl Display,
+    ) {
+        self.out.push_str(name);
+        self.out.push_str(suffix);
+        self.labels(labels, le);
+        let _ = writeln!(self.out, " {value}");
     }
 
     fn labels(&mut self, labels: &[(&str, &str)], le: Option<&str>) {
@@ -67,6 +78,7 @@ impl Exposition {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn label_values_are_escaped() {
@@ -83,5 +95,34 @@ mod tests {
         out.sample("m", &[], 7);
 
         assert_eq!(out.finish(), "# HELP m Help.\n# TYPE m counter\nm 7\n");
+    }
+
+    #[test]
+    fn a_histogram_puts_each_bound_in_its_own_bucket_and_one_nanosecond_more_in_the_next() {
+        let histogram = Histogram::default();
+        histogram.observe(Duration::ZERO);
+        for ms in [1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10_000] {
+            let bound = Duration::from_millis(ms);
+            histogram.observe(bound);
+            histogram.observe(bound + Duration::from_nanos(1));
+        }
+        histogram.observe(Duration::from_secs(60));
+
+        let mut out = Exposition::default();
+        out.histogram("h", &[("domain", "a")], &histogram);
+
+        let mut expected = String::new();
+        let labels = [
+            "0.001", "0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "2.5", "5", "10",
+            "+Inf",
+        ];
+        for (index, le) in labels.iter().enumerate() {
+            let cumulative = 2 * (index + 1);
+            expected.push_str(&format!(
+                "h_bucket{{domain=\"a\",le=\"{le}\"}} {cumulative}\n"
+            ));
+        }
+        expected.push_str("h_sum{domain=\"a\"} 98.882\nh_count{domain=\"a\"} 26\n");
+        assert_eq!(out.finish(), expected);
     }
 }
