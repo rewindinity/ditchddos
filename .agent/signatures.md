@@ -1229,20 +1229,20 @@ L101 fn source() -> &'static Locale
 L105 fn check_code(code: &str, field: &str) -> Result<(), String>
 L121 fn check_page_language(code: &str, field: &str) -> Result<(), String>
 L132 fn negotiate(accept_language: &str) -> Option<&'static Locale>
-L211 struct PerLocale<T>
-L215 impl<T> PerLocale<T>
-  L216 fn new(build: impl Fn(&'static Locale) -> T) -> Self
-  L223 fn get(&self, locale: &Locale) -> &T
-L234 fn page_locale(chosen: &str, accept_language: Option<&str>) -> &'static Locale
-L244 fn domain_page_locale(config: &crate::config::DitchConfig, domain: Option<&crate::config::DomainConfig>, accept_language: Option<&http::HeaderValue>) -> &'static Locale
-L260 fn grouped(value: u64) -> String
-L299 impl Locale
-  L301 fn code(&self) -> &str
-  L306 fn name(&self) -> &str
-  L312 fn source(&self) -> &'static str
-  L318 fn tr<'a>(&'a self, english: &'a str) -> &'a str
-  L327 fn trf(&self, english: &str, args: &[(&str, &dyn Display)]) -> String
-  L333 fn trn(&self, n: u64, one: &str, other: &str, args: &[(&str, &dyn Display)]) -> String
+L215 struct PerLocale<T>
+L219 impl<T> PerLocale<T>
+  L220 fn new(build: impl Fn(&'static Locale) -> T) -> Self
+  L227 fn get(&self, locale: &Locale) -> &T
+L238 fn page_locale(chosen: &str, accept_language: Option<&str>) -> &'static Locale
+L248 fn domain_page_locale(config: &crate::config::DitchConfig, domain: Option<&crate::config::DomainConfig>, accept_language: Option<&http::HeaderValue>) -> &'static Locale
+L264 fn grouped(value: u64) -> String
+L303 impl Locale
+  L305 fn code(&self) -> &str
+  L310 fn name(&self) -> &str
+  L316 fn source(&self) -> &'static str
+  L322 fn tr<'a>(&'a self, english: &'a str) -> &'a str
+  L331 fn trf(&self, english: &str, args: &[(&str, &dyn Display)]) -> String
+  L337 fn trn(&self, n: u64, one: &str, other: &str, args: &[(&str, &dyn Display)]) -> String
 
 ### ditchddos-l7/src/ipset/algebra.rs
 L4 (crate) trait Word: Copy + Ord + std::fmt::Debug
@@ -1404,61 +1404,60 @@ L130 impl RuntimeContext
 
 ### ditchddos-l7/src/metrics/catalog.rs
 L5 struct Family
-L26 const CATALOG: &[Family]
 
 ### ditchddos-l7/src/metrics/exposition.rs
-L6 (crate) struct Exposition
-L10 impl Exposition
-  L11 (crate) fn header(&mut self, name: &str, kind: &str, help: &str)
-  L16 (crate) fn sample(&mut self, name: &str, labels: &[(&str, &str)], value: impl Display)
-  L22 (crate) fn histogram(&mut self, name: &str, labels: &[(&str, &str)], histogram: &Histogram)
-  L62 (crate) fn finish(self) -> String
+L7 (crate) struct Exposition
+L11 impl Exposition
+  L12 (crate) fn family(&mut self, family: &Family)
+  L21 (crate) fn sample(&mut self, name: &str, labels: &[(&str, &str)], value: impl Display)
+  L27 (crate) fn histogram(&mut self, name: &str, labels: &[(&str, &str)], histogram: &Histogram)
+  L78 (crate) fn finish(self) -> String
 
 ### ditchddos-l7/src/metrics/mod.rs
-L24 fn metrics() -> &'static Metrics
-L39 (crate) struct Histogram
-L43 impl Histogram
-  L55 (crate) fn counts(&self) -> impl Iterator<Item = u64> + '_
-  L59 (crate) fn sum_micros(&self) -> u64
-L69 enum Protocol
-L89 enum ClientTable
-L124 enum BackendErrorKind
-L140 impl BackendErrorKind
-  L170 const fn of(err: &ProxyError) -> Self
-L205 (crate) struct RuleCacheMetrics
-L214 struct CacheRuleStats
-L247 (crate) struct DomainMetrics
-L262 impl DomainMetrics
-  L263 (crate) fn record_request(&self, action: WafAction, rule: Option<&str>, elapsed: Option<Duration>)
-  L316 (crate) fn observe_backend(&self, elapsed: Duration)
-  L320 (crate) fn backend_error(&self, kind: BackendErrorKind)
-  L328 (crate) fn header_rules_skipped(&self, rules: u64)
-L358 (crate) struct CacheSeries
-L363 impl CacheSeries
-  L364 (crate) fn record(&self, hit: bool, stale: bool, bytes_served: u64)
-  L382 (crate) fn collapsed(&self)
-L394 struct Metrics
-L419 impl Metrics
-  L422 (crate) fn domain(&self, domain: &str) -> Arc<DomainMetrics>
-  L430 (crate) fn cache_series(&self, domain: &str, rule: &str) -> CacheSeries
-  L436 fn record_request(&self, domain: &str, action: WafAction, rule: Option<&str>, elapsed: Option<Duration>)
-  L446 fn backend_error(&self, domain: &str, kind: BackendErrorKind)
-  L450 fn record_cache(&self, domain: &str, rule: &str, hit: bool, stale: bool, bytes_served: u64)
-  L463 fn cache_rule_stats(&self, domain: &str) -> Vec<CacheRuleStats>
-  L484 fn rule_hits(&self, domain: &str, rule: &str) -> u64
-  L503 fn telemetry_dropped(&self)
-  L507 fn client_table_full(&self, table: ClientTable)
-  L512 fn clients_left_out(&self, table: ClientTable) -> u64
-  L516 fn acme_attempt(&self, domain: &str, succeeded: bool)
-  L530 fn record_feed(&self, feed: &str, last_success_unix_secs: Option<u64>, prefixes: (u64, u64), failed: bool)
-  L544 (crate) fn render_feeds(&self, out: &mut Exposition, names: &[&str])
-  L591 fn acme_schedule(&self, domain: &str, next_attempt_unix_secs: Option<u64>, failures: u32)
-  L602 fn open_connection(&'static self, protocol: Protocol) -> OpenConnection
-  L619 (crate) fn render(&self, out: &mut Exposition, domains: &[&str])
-  L837 (crate) fn render_acme(&self, out: &mut Exposition, domains: &[(&str, &str)])
-L906 struct OpenConnection
-L911 impl OpenConnection
-  L912 fn switch_to(&mut self, protocol: Protocol)
+L26 fn metrics() -> &'static Metrics
+L56 (crate) struct Histogram
+L60 impl Histogram
+  L69 (crate) fn counts(&self) -> impl Iterator<Item = u64> + '_
+  L73 (crate) fn sum_micros(&self) -> u64
+L83 enum Protocol
+L103 enum ClientTable
+L138 enum BackendErrorKind
+L154 impl BackendErrorKind
+  L184 const fn of(err: &ProxyError) -> Self
+L219 (crate) struct RuleCacheMetrics
+L228 struct CacheRuleStats
+L269 (crate) struct DomainMetrics
+L284 impl DomainMetrics
+  L285 (crate) fn record_request(&self, action: WafAction, rule: Option<&str>, elapsed: Option<Duration>)
+  L344 (crate) fn observe_backend(&self, elapsed: Duration)
+  L348 (crate) fn backend_error(&self, kind: BackendErrorKind)
+  L352 (crate) fn header_rules_skipped(&self, rules: u64)
+L399 (crate) struct CacheSeries
+L404 impl CacheSeries
+  L405 (crate) fn record(&self, hit: bool, stale: bool, bytes_served: u64)
+  L423 (crate) fn collapsed(&self)
+L435 struct Metrics
+L460 impl Metrics
+  L463 (crate) fn domain(&self, domain: &str) -> Arc<DomainMetrics>
+  L471 (crate) fn cache_series(&self, domain: &str, rule: &str) -> CacheSeries
+  L477 fn record_request(&self, domain: &str, action: WafAction, rule: Option<&str>, elapsed: Option<Duration>)
+  L487 fn backend_error(&self, domain: &str, kind: BackendErrorKind)
+  L491 fn record_cache(&self, domain: &str, rule: &str, hit: bool, stale: bool, bytes_served: u64)
+  L504 fn cache_rule_stats(&self, domain: &str) -> Vec<CacheRuleStats>
+  L512 fn rule_hits(&self, domain: &str, rule: &str) -> u64
+  L531 fn telemetry_dropped(&self)
+  L535 fn client_table_full(&self, table: ClientTable)
+  L540 fn clients_left_out(&self, table: ClientTable) -> u64
+  L544 fn acme_attempt(&self, domain: &str, succeeded: bool)
+  L558 fn record_feed(&self, feed: &str, last_success_unix_secs: Option<u64>, prefixes: (u64, u64), failed: bool)
+  L572 (crate) fn render_feeds(&self, out: &mut Exposition, names: &[&str])
+  L607 fn acme_schedule(&self, domain: &str, next_attempt_unix_secs: Option<u64>, failures: u32)
+  L618 fn open_connection(&'static self, protocol: Protocol) -> OpenConnection
+  L632 (crate) fn render(&self, out: &mut Exposition, domains: &[&str])
+  L804 (crate) fn render_acme(&self, out: &mut Exposition, domains: &[(&str, &str)])
+L857 struct OpenConnection
+L862 impl OpenConnection
+  L863 fn switch_to(&mut self, protocol: Protocol)
 
 ### ditchddos-l7/src/metrics/server.rs
 L28 enum MetricsError
@@ -2558,26 +2557,26 @@ L24 struct ReportMark
 L31 struct ThreatRecord
 L45 struct ThreatSummary
 L91 struct ThreatStore
-L105 impl ThreatStore
-  L107 fn in_memory() -> Self
-  L126 fn load(path: PathBuf) -> Self
-  L159 fn record(&self, ip: IpAddr, reason: &str, now: u64)
-  L189 fn top(&self, limit: usize) -> ThreatSummary
-  L217 fn all(&self) -> Vec<ThreatRecord>
-  L222 fn get(&self, ip: IpAddr) -> Option<ThreatRecord>
-  L229 fn forget_unbanned(ip: IpAddr)
-  L242 fn remove(&self, ips: &[IpAddr]) -> usize
-  L252 fn clear(&self) -> usize
-  L260 fn mark_promoted(&self, ips: &[IpAddr])
-  L274 fn mark_reported(&self, ip: IpAddr, service: Service, now: u64)
-  L294 fn due(&self, service: Service, threshold: u32, cooldown: u64, now: u64, limit: usize) -> Vec<ThreatRecord>
-  L339 fn flush_after_queue(&self, wait: std::time::Duration)
-  L349 fn flush(&self)
-  L377 fn spawn_worker(&self, config: ConfigEngine)
-L419 struct RecordingSink
-L425 impl RecordingSink
-  L427 fn new(inner: Arc<dyn BanSink>, store: ThreatStore) -> Self
-L466 impl BanSink for RecordingSink
+L101 impl ThreatStore
+  L103 fn in_memory() -> Self
+  L122 fn load(path: PathBuf) -> Self
+  L155 fn record(&self, ip: IpAddr, reason: &str, now: u64)
+  L190 fn top(&self, limit: usize) -> ThreatSummary
+  L218 fn all(&self) -> Vec<ThreatRecord>
+  L223 fn get(&self, ip: IpAddr) -> Option<ThreatRecord>
+  L230 fn forget_unbanned(ip: IpAddr)
+  L243 fn remove(&self, ips: &[IpAddr]) -> usize
+  L253 fn clear(&self) -> usize
+  L261 fn mark_promoted(&self, ips: &[IpAddr])
+  L275 fn mark_reported(&self, ip: IpAddr, service: Service, now: u64)
+  L295 fn due(&self, service: Service, threshold: u32, cooldown: u64, now: u64, limit: usize) -> Vec<ThreatRecord>
+  L340 fn flush_after_queue(&self, wait: std::time::Duration)
+  L350 fn flush(&self)
+  L378 fn spawn_worker(&self, config: ConfigEngine)
+L420 struct RecordingSink
+L426 impl RecordingSink
+  L428 fn new(inner: Arc<dyn BanSink>, store: ThreatStore) -> Self
+L467 impl BanSink for RecordingSink
 
 ### ditchddos-l7/src/threats/report.rs
 L21 enum Service

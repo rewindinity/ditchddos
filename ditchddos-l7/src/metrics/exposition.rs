@@ -1,3 +1,4 @@
+use super::catalog::Family;
 use super::{Histogram, LATENCY_BUCKET_LABELS};
 use std::fmt::{Display, Write};
 
@@ -8,7 +9,11 @@ pub(crate) struct Exposition {
 }
 
 impl Exposition {
-    pub(crate) fn header(&mut self, name: &str, kind: &str, help: &str) {
+    pub(crate) fn family(&mut self, family: &Family) {
+        self.header(family.name, family.kind, family.help);
+    }
+
+    fn header(&mut self, name: &str, kind: &str, help: &str) {
         let _ = writeln!(self.out, "# HELP {name} {help}");
         let _ = writeln!(self.out, "# TYPE {name} {kind}");
     }

@@ -361,6 +361,23 @@ impl DomainMetrics {
         Arc::clone(&self.cache_rules.entry(rule.to_owned()).or_default())
     }
 
+    fn cache_rule_stats(&self) -> Vec<CacheRuleStats> {
+        let mut out: Vec<CacheRuleStats> = self
+            .cache_rules
+            .iter()
+            .map(|entry| CacheRuleStats {
+                rule: entry.key().clone(),
+                hits: entry.value().hits.load(Ordering::Relaxed),
+                misses: entry.value().misses.load(Ordering::Relaxed),
+                stale: entry.value().stale.load(Ordering::Relaxed),
+                collapsed: entry.value().collapsed.load(Ordering::Relaxed),
+                bytes_served: entry.value().bytes_served.load(Ordering::Relaxed),
+            })
+            .collect();
+        out.sort_by(|a, b| a.rule.cmp(&b.rule));
+        out
+    }
+
     fn requests_by_rule(&self, cell: usize) -> Vec<(String, u64)> {
         let mut rules: Vec<_> = self.requests[cell]
             .iter()
@@ -485,23 +502,10 @@ impl Metrics {
 
     #[must_use]
     pub fn cache_rule_stats(&self, domain: &str) -> Vec<CacheRuleStats> {
-        let Some(metrics) = self.domains.get(domain) else {
-            return Vec::new();
-        };
-        let mut out: Vec<CacheRuleStats> = metrics
-            .cache_rules
-            .iter()
-            .map(|entry| CacheRuleStats {
-                rule: entry.key().clone(),
-                hits: entry.value().hits.load(Ordering::Relaxed),
-                misses: entry.value().misses.load(Ordering::Relaxed),
-                stale: entry.value().stale.load(Ordering::Relaxed),
-                collapsed: entry.value().collapsed.load(Ordering::Relaxed),
-                bytes_served: entry.value().bytes_served.load(Ordering::Relaxed),
-            })
-            .collect();
-        out.sort_by(|a, b| a.rule.cmp(&b.rule));
-        out
+        self.domains
+            .get(domain)
+            .map(|metrics| metrics.cache_rule_stats())
+            .unwrap_or_default()
     }
 
     #[must_use]
@@ -570,42 +574,30 @@ impl Metrics {
             .iter()
             .filter_map(|name| self.feeds.get(*name).map(|sample| (*name, *sample)))
             .collect();
-        out.header(
-            "ditchddos_feed_last_success_timestamp_seconds",
-            "gauge",
-            "When the feed last fetched a usable list, unchanged or not.",
-        );
+        out.family(&catalog::FEED_LAST_SUCCESS_TIMESTAMP_SECONDS);
         for (feed, sample) in &samples {
             if let Some(at) = sample.last_success_unix_secs {
                 out.sample(
-                    "ditchddos_feed_last_success_timestamp_seconds",
+                    catalog::FEED_LAST_SUCCESS_TIMESTAMP_SECONDS.name,
                     &[("feed", feed)],
                     at,
                 );
             }
         }
-        out.header(
-            "ditchddos_feed_entries",
-            "gauge",
-            "Prefixes in the feed's set after aggregation, by address family.",
-        );
+        out.family(&catalog::FEED_ENTRIES);
         for (feed, sample) in &samples {
             for (family, value) in [("ipv4", sample.prefixes_v4), ("ipv6", sample.prefixes_v6)] {
                 out.sample(
-                    "ditchddos_feed_entries",
+                    catalog::FEED_ENTRIES.name,
                     &[("feed", feed), ("family", family)],
                     value,
                 );
             }
         }
-        out.header(
-            "ditchddos_feed_failures_total",
-            "counter",
-            "Feed runs that failed or were rejected by a guard.",
-        );
+        out.family(&catalog::FEED_FAILURES_TOTAL);
         for (feed, sample) in &samples {
             out.sample(
-                "ditchddos_feed_failures_total",
+                catalog::FEED_FAILURES_TOTAL.name,
                 &[("feed", feed)],
                 sample.failures,
             );
@@ -638,22 +630,20 @@ impl Metrics {
 
     /// Series of domains no longer configured are kept but not shown.
     pub(crate) fn render(&self, out: &mut Exposition, domains: &[&str]) {
-        let shown = || {
-            domains
-                .iter()
-                .filter_map(|domain| self.domains.get(*domain).map(|metrics| (*domain, metrics)))
-        };
+        let shown: Vec<(&str, Arc<DomainMetrics>)> = domains
+            .iter()
+            .filter_map(|domain| {
+                let metrics = self.domains.get(*domain)?;
+                Some((*domain, Arc::clone(&metrics)))
+            })
+            .collect();
 
-        out.header(
-            "ditchddos_requests_total",
-            "counter",
-            "Requests by domain, WAF action and the rule that decided them.",
-        );
-        for (domain, metrics) in shown() {
+        out.family(&catalog::REQUESTS_TOTAL);
+        for (domain, metrics) in &shown {
             for (cell, action) in ACTIONS.iter().enumerate() {
                 for (rule, count) in metrics.requests_by_rule(cell) {
                     out.sample(
-                        "ditchddos_requests_total",
+                        catalog::REQUESTS_TOTAL.name,
                         &[
                             ("domain", domain),
                             ("action", action.as_str()),
@@ -665,39 +655,33 @@ impl Metrics {
             }
         }
 
-        for (name, help, pick) in [
+        for (family, pick) in [
             (
-                "ditchddos_request_duration_seconds",
-                "Time from a request's arrival until its response head was ready.",
+                &catalog::REQUEST_DURATION_SECONDS,
                 (|metrics: &DomainMetrics| &metrics.request_duration)
                     as fn(&DomainMetrics) -> &Histogram,
             ),
             (
-                "ditchddos_backend_duration_seconds",
-                "Time from picking a backend until its response head arrived.",
+                &catalog::BACKEND_DURATION_SECONDS,
                 |metrics: &DomainMetrics| &metrics.backend_duration,
             ),
         ] {
-            out.header(name, "histogram", help);
-            for (domain, metrics) in shown() {
-                let histogram = pick(&metrics);
+            out.family(family);
+            for (domain, metrics) in &shown {
+                let histogram = pick(metrics);
                 if !histogram.is_empty() {
-                    out.histogram(name, &[("domain", domain)], histogram);
+                    out.histogram(family.name, &[("domain", domain)], histogram);
                 }
             }
         }
 
-        out.header(
-            "ditchddos_backend_errors_total",
-            "counter",
-            "Failed backend attempts by kind, including those a failover recovered from.",
-        );
-        for (domain, metrics) in shown() {
+        out.family(&catalog::BACKEND_ERRORS_TOTAL);
+        for (domain, metrics) in &shown {
             for (kind, count) in BackendErrorKind::ALL.iter().zip(&metrics.backend_errors) {
                 let count = count.load(Ordering::Relaxed);
                 if count > 0 {
                     out.sample(
-                        "ditchddos_backend_errors_total",
+                        catalog::BACKEND_ERRORS_TOTAL.name,
                         &[("domain", domain), ("kind", kind.as_str())],
                         count,
                     );
@@ -705,148 +689,110 @@ impl Metrics {
             }
         }
 
-        out.header(
-            "ditchddos_cache_requests_total",
-            "counter",
-            "Cacheable requests by whether the response cache answered them.",
-        );
-        for (domain, metrics) in shown() {
+        out.family(&catalog::CACHE_REQUESTS_TOTAL);
+        for (domain, metrics) in &shown {
             for (result, count) in [
                 ("hit", &metrics.cache_hits),
                 ("miss", &metrics.cache_misses),
             ] {
                 out.sample(
-                    "ditchddos_cache_requests_total",
+                    catalog::CACHE_REQUESTS_TOTAL.name,
                     &[("domain", domain), ("result", result)],
                     count.load(Ordering::Relaxed),
                 );
             }
         }
 
-        for (name, help, pick) in [
+        let cache_rules: Vec<_> = shown
+            .iter()
+            .map(|(domain, metrics)| (*domain, metrics.cache_rule_stats()))
+            .collect();
+        for (family, pick) in [
             (
-                "ditchddos_cache_hits_total",
-                "Cache hits by domain and cache rule.",
-                (|m: &RuleCacheMetrics| m.hits.load(Ordering::Relaxed))
-                    as fn(&RuleCacheMetrics) -> u64,
+                &catalog::CACHE_HITS_TOTAL,
+                (|stats: &CacheRuleStats| stats.hits) as fn(&CacheRuleStats) -> u64,
+            ),
+            (&catalog::CACHE_MISSES_TOTAL, |stats: &CacheRuleStats| {
+                stats.misses
+            }),
+            (&catalog::CACHE_STALE_TOTAL, |stats: &CacheRuleStats| {
+                stats.stale
+            }),
+            (
+                &catalog::CACHE_COLLAPSED_WAITERS_TOTAL,
+                |stats: &CacheRuleStats| stats.collapsed,
             ),
             (
-                "ditchddos_cache_misses_total",
-                "Cache misses by domain and cache rule.",
-                |m: &RuleCacheMetrics| m.misses.load(Ordering::Relaxed),
-            ),
-            (
-                "ditchddos_cache_stale_total",
-                "Stale cache responses served during revalidation or backend failure.",
-                |m: &RuleCacheMetrics| m.stale.load(Ordering::Relaxed),
-            ),
-            (
-                "ditchddos_cache_collapsed_waiters_total",
-                "Concurrent cache misses that waited on an in-flight origin request.",
-                |m: &RuleCacheMetrics| m.collapsed.load(Ordering::Relaxed),
-            ),
-            (
-                "ditchddos_cache_bytes_served_total",
-                "Response body bytes served from the cache by domain and rule.",
-                |m: &RuleCacheMetrics| m.bytes_served.load(Ordering::Relaxed),
+                &catalog::CACHE_BYTES_SERVED_TOTAL,
+                |stats: &CacheRuleStats| stats.bytes_served,
             ),
         ] {
-            out.header(name, "counter", help);
-            for (domain, metrics) in shown() {
-                let mut rules: Vec<_> = metrics
-                    .cache_rules
-                    .iter()
-                    .map(|entry| (entry.key().clone(), pick(entry.value())))
-                    .collect();
-                rules.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-                for (rule, count) in rules {
-                    out.sample(name, &[("domain", domain), ("rule", &rule)], count);
+            out.family(family);
+            for (domain, rules) in &cache_rules {
+                for stats in rules {
+                    out.sample(
+                        family.name,
+                        &[("domain", domain), ("rule", &stats.rule)],
+                        pick(stats),
+                    );
                 }
             }
         }
 
-        out.header(
-            "ditchddos_header_rules_skipped_total",
-            "counter",
-            "Header rules left out because a variable made their value invalid.",
-        );
-        for (domain, metrics) in shown() {
+        out.family(&catalog::HEADER_RULES_SKIPPED_TOTAL);
+        for (domain, metrics) in &shown {
             let count = metrics.header_rules_skipped.load(Ordering::Relaxed);
             if count > 0 {
                 out.sample(
-                    "ditchddos_header_rules_skipped_total",
+                    catalog::HEADER_RULES_SKIPPED_TOTAL.name,
                     &[("domain", domain)],
                     count,
                 );
             }
         }
 
-        out.header(
-            "ditchddos_active_connections",
-            "gauge",
-            "Open client connections by protocol.",
-        );
+        out.family(&catalog::ACTIVE_CONNECTIONS);
         for protocol in Protocol::ALL {
             out.sample(
-                "ditchddos_active_connections",
+                catalog::ACTIVE_CONNECTIONS.name,
                 &[("protocol", protocol.as_str())],
                 self.connection_gauge(protocol).load(Ordering::Relaxed),
             );
         }
 
-        out.header(
-            "ditchddos_client_tables_full_total",
-            "counter",
-            "New clients a full per-client table left out, so only wider limits judged them.",
-        );
+        out.family(&catalog::CLIENT_TABLES_FULL_TOTAL);
         for table in ClientTable::ALL {
             out.sample(
-                "ditchddos_client_tables_full_total",
+                catalog::CLIENT_TABLES_FULL_TOTAL.name,
                 &[("table", table.as_str())],
                 self.clients_left_out(table),
             );
         }
 
-        out.header(
-            "ditchddos_telemetry_events_dropped_total",
-            "counter",
-            "Telemetry events dropped because the channel to the writer was full.",
-        );
+        out.family(&catalog::TELEMETRY_EVENTS_DROPPED_TOTAL);
         out.sample(
-            "ditchddos_telemetry_events_dropped_total",
+            catalog::TELEMETRY_EVENTS_DROPPED_TOTAL.name,
             &[],
             self.telemetry_dropped.load(Ordering::Relaxed),
         );
 
-        out.header(
-            "ditchddos_panics_total",
-            "counter",
-            "Panics since the process started; one in a critical task also restarts the node.",
-        );
-        out.sample("ditchddos_panics_total", &[], crate::supervise::panics());
+        out.family(&catalog::PANICS_TOTAL);
+        out.sample(catalog::PANICS_TOTAL.name, &[], crate::supervise::panics());
 
-        out.header(
-            "ditchddos_emergency_bypass",
-            "gauge",
-            "1 while the emergency bypass is on and L7 filters nothing, 0 otherwise.",
-        );
+        out.family(&catalog::EMERGENCY_BYPASS);
         out.sample(
-            "ditchddos_emergency_bypass",
+            catalog::EMERGENCY_BYPASS.name,
             &[],
             u64::from(crate::emergency::bypassed()),
         );
 
         let export = crate::export::counters();
         if !export.is_empty() {
-            out.header(
-                "ditchddos_export_events_total",
-                "counter",
-                "Events per export sink, sent or dropped because its queue was full or it failed.",
-            );
+            out.family(&catalog::EXPORT_EVENTS_TOTAL);
             for (sink, sent, dropped) in &export {
                 for (outcome, value) in [("sent", *sent), ("dropped", *dropped)] {
                     out.sample(
-                        "ditchddos_export_events_total",
+                        catalog::EXPORT_EVENTS_TOTAL.name,
                         &[("sink", sink.as_str()), ("outcome", outcome)],
                         value,
                     );
@@ -861,26 +807,18 @@ impl Metrics {
             .filter_map(|(label, key)| self.acme.get(*key).map(|attempt| (*label, *attempt)))
             .collect();
 
-        out.header(
-            "ditchddos_acme_last_renewal_success",
-            "gauge",
-            "1 if the last ACME order for the domain succeeded, 0 if it failed.",
-        );
+        out.family(&catalog::ACME_LAST_RENEWAL_SUCCESS);
         for (domain, attempt) in &attempts {
             out.sample(
-                "ditchddos_acme_last_renewal_success",
+                catalog::ACME_LAST_RENEWAL_SUCCESS.name,
                 &[("domain", domain)],
                 u8::from(attempt.succeeded),
             );
         }
-        out.header(
-            "ditchddos_acme_last_renewal_timestamp_seconds",
-            "gauge",
-            "When the last ACME order for the domain ended.",
-        );
+        out.family(&catalog::ACME_LAST_RENEWAL_TIMESTAMP_SECONDS);
         for (domain, attempt) in &attempts {
             out.sample(
-                "ditchddos_acme_last_renewal_timestamp_seconds",
+                catalog::ACME_LAST_RENEWAL_TIMESTAMP_SECONDS.name,
                 &[("domain", domain)],
                 attempt.at_unix_secs,
             );
@@ -894,28 +832,20 @@ impl Metrics {
                     .map(|schedule| (*label, *schedule))
             })
             .collect();
-        out.header(
-            "ditchddos_acme_next_renewal_timestamp_seconds",
-            "gauge",
-            "When the next ACME order for the domain is due. Absent while auto-renew is off.",
-        );
+        out.family(&catalog::ACME_NEXT_RENEWAL_TIMESTAMP_SECONDS);
         for (domain, schedule) in &schedules {
             if let Some(next) = schedule.next_attempt_unix_secs {
                 out.sample(
-                    "ditchddos_acme_next_renewal_timestamp_seconds",
+                    catalog::ACME_NEXT_RENEWAL_TIMESTAMP_SECONDS.name,
                     &[("domain", domain)],
                     next,
                 );
             }
         }
-        out.header(
-            "ditchddos_acme_renewal_failures",
-            "gauge",
-            "ACME orders for the domain that failed in a row.",
-        );
+        out.family(&catalog::ACME_RENEWAL_FAILURES);
         for (domain, schedule) in &schedules {
             out.sample(
-                "ditchddos_acme_renewal_failures",
+                catalog::ACME_RENEWAL_FAILURES.name,
                 &[("domain", domain)],
                 schedule.failures,
             );
@@ -1007,6 +937,35 @@ mod tests {
         count(&a, WafAction::Challenge, 10);
         count(&b, WafAction::Drop, 5);
         count(&b, WafAction::Challenge, 5);
+    }
+
+    #[test]
+    fn the_domain_series_match_the_golden_exposition() {
+        let metrics = leaked();
+        metrics.record_request("a.example", WafAction::Pass, None, None);
+        metrics.record_request("a.example", WafAction::Pass, None, None);
+        metrics.record_request(
+            "a.example",
+            WafAction::Drop,
+            Some("path:x"),
+            Some(Duration::from_millis(3)),
+        );
+        metrics
+            .domain("a.example")
+            .observe_backend(Duration::from_secs(60));
+        metrics.backend_error("a.example", BackendErrorKind::ReadTimeout);
+        metrics.record_cache("a.example", "zeta", true, false, 100);
+        metrics.record_cache("a.example", "alpha", false, false, 0);
+        metrics.cache_series("a.example", "alpha").collapsed();
+        metrics.domain("a.example").header_rules_skipped(2);
+        metrics.record_request("b.example", WafAction::Challenge, Some("antibot"), None);
+        metrics.record_cache("b.example", "legacy", true, true, 50);
+        metrics.record_request("gone.example", WafAction::Pass, None, None);
+
+        let text = rendered(metrics, &["b.example", "a.example", "never.example"]);
+
+        let end = text.find("# HELP ditchddos_active_connections").unwrap();
+        assert_eq!(&text[..end], include_str!("testdata/domains.prom"));
     }
 
     fn leaked() -> &'static Metrics {
