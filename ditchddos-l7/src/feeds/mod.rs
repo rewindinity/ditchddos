@@ -8,6 +8,7 @@ mod fetch;
 mod guards;
 pub use guards::{NormalizedList, is_global, normalize_ip_upload};
 mod iso;
+mod job;
 mod presets;
 mod ripe;
 mod schedule;
@@ -244,11 +245,9 @@ struct Inner {
     started_at: u64,
     boot_delay: Duration,
     ripe: RipeClient,
-    countries_lock: tokio::sync::Mutex<()>,
-    progress: Mutex<Option<CountriesProgress>>,
+    countries_job: job::JobSlot<CountriesProgress>,
     planned_countries: Mutex<Option<ResolvedCountries>>,
-    asns_lock: tokio::sync::Mutex<()>,
-    asn_progress: Mutex<Option<AsnsProgress>>,
+    asns_job: job::JobSlot<AsnsProgress>,
     planned_asns: Mutex<Option<ResolvedAsns>>,
     lookups: Mutex<HashMap<std::net::IpAddr, NetworkLookup>>,
 }
@@ -398,11 +397,9 @@ impl Feeds {
                 started_at: unix_now(),
                 boot_delay,
                 ripe,
-                countries_lock: tokio::sync::Mutex::new(()),
-                progress: Mutex::new(None),
+                countries_job: job::JobSlot::default(),
                 planned_countries: Mutex::new(None),
-                asns_lock: tokio::sync::Mutex::new(()),
-                asn_progress: Mutex::new(None),
+                asns_job: job::JobSlot::default(),
                 planned_asns: Mutex::new(None),
                 lookups: Mutex::default(),
             }),

@@ -1012,8 +1012,8 @@ L66 fn tar_entry_ranges(archive: &[u8]) -> Result<Vec<(String, std::ops::Range<u
 L108 fn zip_entries(archive: &[u8], limit: u64) -> Result<Vec<(String, Vec<u8>)>, String>
 
 ### ditchddos-l7/src/feeds/asn.rs
-L20 const JOB: &str
-L25 const MAX_ASNS: usize
+L21 const JOB: &str
+L26 const MAX_ASNS: usize
 L34 struct ResolvedAsns
 L43 impl ResolvedAsns
   L46 fn set_names(&self) -> Vec<String>
@@ -1027,19 +1027,19 @@ L174 struct AsnResult
 L183 struct AsnsProgress
 L194 struct AsnView
 L209 struct AsnsReport
-L263 impl Feeds
-  L312 fn asns_running(&self) -> bool
-  L317 fn start_asns(&self, only: Option<Vec<String>>) -> Result<(), String>
-  L367 async fn update_asns(&self, only: Option<Vec<String>>, trigger: Trigger) -> Result<RunRecord, String>
-  L669 async fn apply_held_asn(&self, raw: &str) -> Result<RunRecord, String>
-  L711 fn asns_report(&self) -> AsnsReport
-  L788 fn asn_history(&self, raw: &str) -> Option<Vec<RunRecord>>
-L824 impl Feeds
-  L827 async fn lookup_network(&self, ip: IpAddr) -> Result<NetworkLookup, String>
+L247 impl Feeds
+  L291 fn asns_running(&self) -> bool
+  L296 fn start_asns(&self, only: Option<Vec<String>>) -> Result<(), String>
+  L346 async fn update_asns(&self, only: Option<Vec<String>>, trigger: Trigger) -> Result<RunRecord, String>
+  L652 async fn apply_held_asn(&self, raw: &str) -> Result<RunRecord, String>
+  L694 fn asns_report(&self) -> AsnsReport
+  L766 fn asn_history(&self, raw: &str) -> Option<Vec<RunRecord>>
+L802 impl Feeds
+  L805 async fn lookup_network(&self, ip: IpAddr) -> Result<NetworkLookup, String>
 
 ### ditchddos-l7/src/feeds/countries.rs
-L26 const JOB: &str
-L28 const MIN_RIPE_INTERVAL_SECS: u64
+L27 const JOB: &str
+L29 const MIN_RIPE_INTERVAL_SECS: u64
 L38 enum Provider
 L56 struct ResolvedCountries
 L64 impl ResolvedCountries
@@ -1055,14 +1055,14 @@ L237 struct CountriesReport
 L251 struct ImportRequest
 L263 struct SkippedCountry
 L269 struct ImportReport
-L334 impl Feeds
-  L391 fn countries_running(&self) -> bool
-  L396 fn start_countries(&self, codes: Option<Vec<String>>) -> Result<(), String>
-  L449 async fn update_countries(&self, codes: Option<Vec<String>>, trigger: Trigger) -> Result<RunRecord, String>
-  L824 async fn import_countries(&self, body: Vec<u8>, request: ImportRequest) -> Result<ImportReport, String>
-  L948 async fn apply_held_country(&self, raw: &str) -> Result<RunRecord, String>
-  L996 fn countries_report(&self) -> CountriesReport
-  L1052 fn country_history(&self, raw: &str) -> Option<Vec<RunRecord>>
+L317 impl Feeds
+  L369 fn countries_running(&self) -> bool
+  L374 fn start_countries(&self, codes: Option<Vec<String>>) -> Result<(), String>
+  L427 async fn update_countries(&self, codes: Option<Vec<String>>, trigger: Trigger) -> Result<RunRecord, String>
+  L804 async fn import_countries(&self, body: Vec<u8>, request: ImportRequest) -> Result<ImportReport, String>
+  L928 async fn apply_held_country(&self, raw: &str) -> Result<RunRecord, String>
+  L976 fn countries_report(&self) -> CountriesReport
+  L1032 fn country_history(&self, raw: &str) -> Option<Vec<RunRecord>>
 
 ### ditchddos-l7/src/feeds/cron.rs
 L7 struct Cron
@@ -1126,34 +1126,34 @@ L18 fn country_code(raw: &str) -> Option<String>
 L23 fn all_codes() -> impl Iterator<Item = &'static str>
 
 ### ditchddos-l7/src/feeds/mod.rs
-L80 fn fetches_here(config: &DitchConfig, mode: OperatingMode) -> bool
-L88 const fn file_kind(category: FeedCategory) -> FileKind
-L94 fn owner_of(config: &FeedsConfig, kind: FileKind, file: &str) -> Option<String>
-L115 fn sync_exclusions(config: &DitchConfig) -> HashSet<(FileKind, String)>
-L152 enum FeedStatus
-L182 struct FeedView
-L201 struct FeedsReport
-L213 struct FeedHealth
-L223 struct RunSummary
-L259 struct Feeds
-L273 struct FeedsService
-L278 impl FeedsService
-  L279 async fn shutdown(self)
-L348 impl Feeds
-  L350 fn new(engine: ConfigEngine, layout: DirectoryLayout, ip_sets: IpSetManager, mode: OperatingMode, maps: Option<Arc<XdpMaps>>) -> Self
-  L372 fn with_fetcher(engine: ConfigEngine, layout: DirectoryLayout, ip_sets: IpSetManager, mode: OperatingMode, maps: Option<Arc<XdpMaps>>, fetcher: Fetcher, boot_delay: Duration) -> Self
-  L414 fn with_ripe(mut self, base: &str, pacing: Pacing) -> Self
-  L421 fn attach_cluster(&self, manager: ClusterManager)
-  L426 fn fetches_here(&self) -> bool
-  L431 fn spawn(&self) -> FeedsService
-  L704 async fn update_now(&self, name: Option<&str>) -> Result<Vec<RunSummary>, String>
-  L766 async fn run(&self, name: &str, trigger: Trigger) -> Result<RunRecord, String>
-  L1230 async fn apply_held(&self, name: &str) -> Result<RunRecord, String>
-  L1302 fn report(&self) -> FeedsReport
-  L1346 fn history(&self, name: &str) -> Option<Vec<RunRecord>>
-  L1362 fn health(&self) -> Vec<FeedHealth>
-L1440 fn initial_run(schedule: &Schedule, last_success: Option<u64>, now: u64, earliest: u64, jitter: u64) -> Option<u64>
-L1513 fn rfc3339(unix: u64) -> String
+L81 fn fetches_here(config: &DitchConfig, mode: OperatingMode) -> bool
+L89 const fn file_kind(category: FeedCategory) -> FileKind
+L95 fn owner_of(config: &FeedsConfig, kind: FileKind, file: &str) -> Option<String>
+L116 fn sync_exclusions(config: &DitchConfig) -> HashSet<(FileKind, String)>
+L153 enum FeedStatus
+L183 struct FeedView
+L202 struct FeedsReport
+L214 struct FeedHealth
+L224 struct RunSummary
+L258 struct Feeds
+L272 struct FeedsService
+L277 impl FeedsService
+  L278 async fn shutdown(self)
+L347 impl Feeds
+  L349 fn new(engine: ConfigEngine, layout: DirectoryLayout, ip_sets: IpSetManager, mode: OperatingMode, maps: Option<Arc<XdpMaps>>) -> Self
+  L371 fn with_fetcher(engine: ConfigEngine, layout: DirectoryLayout, ip_sets: IpSetManager, mode: OperatingMode, maps: Option<Arc<XdpMaps>>, fetcher: Fetcher, boot_delay: Duration) -> Self
+  L411 fn with_ripe(mut self, base: &str, pacing: Pacing) -> Self
+  L418 fn attach_cluster(&self, manager: ClusterManager)
+  L423 fn fetches_here(&self) -> bool
+  L428 fn spawn(&self) -> FeedsService
+  L701 async fn update_now(&self, name: Option<&str>) -> Result<Vec<RunSummary>, String>
+  L763 async fn run(&self, name: &str, trigger: Trigger) -> Result<RunRecord, String>
+  L1227 async fn apply_held(&self, name: &str) -> Result<RunRecord, String>
+  L1299 fn report(&self) -> FeedsReport
+  L1343 fn history(&self, name: &str) -> Option<Vec<RunRecord>>
+  L1359 fn health(&self) -> Vec<FeedHealth>
+L1437 fn initial_run(schedule: &Schedule, last_success: Option<u64>, now: u64, earliest: u64, jitter: u64) -> Option<u64>
+L1510 fn rfc3339(unix: u64) -> String
 
 ### ditchddos-l7/src/feeds/presets.rs
 L17 struct Preset

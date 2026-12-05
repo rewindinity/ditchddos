@@ -1,5 +1,6 @@
 use super::fetch::Validators;
 use super::guards::{self, ListParser};
+use super::job;
 use super::schedule::Schedule;
 use super::state::{HeldResult, Outcome, Removed, RunRecord, SourceState, Trigger};
 use super::{Attempt, Feeds, Header, StateKey, Target, initial_run, unix_now};
@@ -24,7 +25,6 @@ const DEFAULT_SHRINK_MILLI: u32 = 500;
 /// At RIPEstat's pace of one request at a time, about ten minutes.
 pub const MAX_ASNS: usize = 1000;
 const MAX_GROUPS: usize = 64;
-const MAX_ERRORS_SHOWN: usize = 5;
 const LOOKUP_TTL_SECS: u64 = 24 * 3600;
 const MAX_LOOKUPS_CACHED: usize = 4096;
 
@@ -235,23 +235,7 @@ fn job_outcome(results: &[AsnResult]) -> Outcome {
 }
 
 fn summarize_errors(results: &[AsnResult]) -> Option<String> {
-    let failed: Vec<String> = results
-        .iter()
-        .filter_map(|result| Some(format!("{}: {}", result.name, result.error.as_ref()?)))
-        .collect();
-    if failed.is_empty() {
-        return None;
-    }
-    let mut text = failed
-        .iter()
-        .take(MAX_ERRORS_SHOWN)
-        .cloned()
-        .collect::<Vec<_>>()
-        .join("; ");
-    if failed.len() > MAX_ERRORS_SHOWN {
-        text.push_str(&format!("; and {} more", failed.len() - MAX_ERRORS_SHOWN));
-    }
-    Some(text)
+    job::summarize_errors(results, |result| (&result.name, result.error.as_deref()))
 }
 
 fn add_removed(total: &mut Removed, more: Removed) {
@@ -303,14 +287,9 @@ impl Feeds {
         });
     }
 
-    fn set_asn_progress(&self, change: impl FnOnce(&mut AsnsProgress)) {
-        let mut progress = self.inner.asn_progress.lock().expect("progress lock");
-        change(progress.get_or_insert_with(AsnsProgress::default));
-    }
-
     #[must_use]
     pub fn asns_running(&self) -> bool {
-        self.inner.asns_lock.try_lock().is_err()
+        self.inner.asns_job.running()
     }
 
     /// Starts the job in the background, for the panel; its progress shows in the report.
@@ -372,10 +351,10 @@ impl Feeds {
         self.require_fetching()?;
         let config = self.inner.engine.snapshot();
         let (resolved, numbers, groups) = self.asns_to_run(&config, only.as_deref())?;
-        let _running = self.inner.asns_lock.lock().await;
+        let _running = self.inner.asns_job.hold().await;
         let started_at = unix_now();
         let clock = Instant::now();
-        *self.inner.asn_progress.lock().expect("progress lock") = Some(AsnsProgress {
+        self.inner.asns_job.begin(AsnsProgress {
             trigger: Some(trigger),
             started_at,
             total: numbers.len() + groups.len(),
@@ -412,7 +391,7 @@ impl Feeds {
                 entries: record.entries_after,
                 error: record.error,
             };
-            feeds.set_asn_progress(|progress| {
+            feeds.inner.asns_job.update(|progress| {
                 progress.done += 1;
                 progress.results.push(result.clone());
             });
@@ -421,7 +400,9 @@ impl Feeds {
 
         for number in &numbers {
             let name = format!("AS{number}");
-            self.set_asn_progress(|progress| progress.current = Some(name.clone()));
+            self.inner
+                .asns_job
+                .update(|progress| progress.current = Some(name.clone()));
             let before = self.state_of(&StateKey::Asn(name.clone()));
             let url = self.inner.ripe.announced_url(*number);
             let iso_started = unix_now();
@@ -490,7 +471,9 @@ impl Feeds {
 
         for group in &groups {
             let name = format!("group-{group}");
-            self.set_asn_progress(|progress| progress.current = Some(name.clone()));
+            self.inner
+                .asns_job
+                .update(|progress| progress.current = Some(name.clone()));
             let members = resolved.groups.get(group).cloned().unwrap_or_default();
             let before = self.state_of(&StateKey::Asn(name.clone()));
             let group_started = unix_now();
@@ -590,7 +573,7 @@ impl Feeds {
             &resolved.schedule,
             &record,
         );
-        self.set_asn_progress(|progress| {
+        self.inner.asns_job.update(|progress| {
             progress.current = None;
             progress.finished_at = Some(unix_now());
         });
@@ -672,7 +655,7 @@ impl Feeds {
         let config = self.inner.engine.snapshot();
         let resolved = resolve_asns(&config.feeds)?
             .ok_or_else(|| "feeds.asns is not configured".to_string())?;
-        let _running = self.inner.asns_lock.lock().await;
+        let _running = self.inner.asns_job.hold().await;
         let key = StateKey::Asn(name.clone());
         let before = self.state_of(&key);
         let held: HeldResult = before
@@ -774,12 +757,7 @@ impl Feeds {
             schedule: resolved.map(|resolved| resolved.schedule_config),
             running: self.asns_running(),
             job,
-            progress: self
-                .inner
-                .asn_progress
-                .lock()
-                .expect("progress lock")
-                .clone(),
+            progress: self.inner.asns_job.progress(),
             asns,
         }
     }
@@ -974,6 +952,33 @@ mod tests {
             resolve_asns(&upload)
                 .expect_err("provider")
                 .contains("ripe")
+        );
+    }
+
+    #[test]
+    fn error_summaries_name_each_set_and_stop_after_five() {
+        let result = |name: &str, error: Option<&str>| AsnResult {
+            name: name.to_string(),
+            outcome: Outcome::Failed,
+            entries: 0,
+            error: error.map(str::to_string),
+        };
+        assert_eq!(summarize_errors(&[result("AS1", None)]), None);
+        assert_eq!(
+            summarize_errors(&[
+                result("AS1", Some("timed out")),
+                result("AS2", None),
+                result("AS3", Some("bad: reply")),
+            ])
+            .as_deref(),
+            Some("AS1: timed out; AS3: bad: reply")
+        );
+        let many: Vec<AsnResult> = (1..=7)
+            .map(|n| result(&format!("AS{n}"), Some("why")))
+            .collect();
+        assert_eq!(
+            summarize_errors(&many).as_deref(),
+            Some("AS1: why; AS2: why; AS3: why; AS4: why; AS5: why; and 2 more")
         );
     }
 }
