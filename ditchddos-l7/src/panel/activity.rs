@@ -1,12 +1,20 @@
+use super::Panel;
+use super::api::query_param;
 use super::secrets::{REDACTED, redact_for_diff};
+use super::tokens::TokenGrant;
 use crate::cluster::files::atomic_write_private;
 use crate::config::{ConfigEngine, DitchConfig};
 use crate::postgres_tls::PostgresUrl;
+use crate::server::admin::{ApiResponse, Refusal, reply};
+use http::{Method, Request, StatusCode, Uri};
+use hyper::body::Incoming;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use serde_json::json;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::net::IpAddr;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -528,6 +536,35 @@ impl Activity {
                 })
             })
             .collect())
+    }
+}
+
+impl Panel {
+    pub(super) async fn activity_route(
+        &self,
+        method: &Method,
+        parts: &[&str],
+        req: Request<Incoming>,
+        _peer: SocketAddr,
+        _grant: Option<&TokenGrant>,
+    ) -> ApiResponse {
+        match (method, parts) {
+            (&Method::GET, ["activity"]) => reply(self.activity_page(req.uri()).await),
+            _ => reply(Err::<(), _>(Refusal::not_found("unknown route"))),
+        }
+    }
+
+    async fn activity_page(&self, uri: &Uri) -> Result<serde_json::Value, Refusal> {
+        let before = query_param(uri, "before").and_then(|id| id.parse().ok());
+        let limit = query_param(uri, "limit")
+            .and_then(|limit| limit.parse().ok())
+            .unwrap_or(100);
+        let entries = self
+            .activity
+            .list(before, limit)
+            .await
+            .map_err(|err| Refusal::new(StatusCode::BAD_GATEWAY, err))?;
+        Ok(json!({ "entries": entries }))
     }
 }
 

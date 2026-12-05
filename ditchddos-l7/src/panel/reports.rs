@@ -1,8 +1,14 @@
 use super::Panel;
+use super::api::json_body;
+use super::tokens::TokenGrant;
 use crate::notify::{AttackReport, ClientTally, Hitter, ReportSummary};
 use crate::server::admin::Refusal;
+use crate::server::admin::{ApiResponse, reply};
+use http::{Method, Request};
+use hyper::body::Incoming;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::net::SocketAddr;
 
 const SHARES_LISTED: usize = 12;
 
@@ -175,6 +181,28 @@ impl Panel {
         })
         .await?;
         Ok(self.reports())
+    }
+}
+
+impl Panel {
+    pub(super) async fn reports_route(
+        &self,
+        method: &Method,
+        parts: &[&str],
+        req: Request<Incoming>,
+        _peer: SocketAddr,
+        _grant: Option<&TokenGrant>,
+    ) -> ApiResponse {
+        match (method, parts) {
+            (&Method::GET, ["reports"]) => reply(Ok::<_, Refusal>(self.reports())),
+            (&Method::PUT, ["reports", "settings"]) => match json_body(req).await {
+                Ok(settings) => reply(self.update_report_settings(settings).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::GET, ["reports", id]) => reply(self.report(id).await),
+            (&Method::DELETE, ["reports", id]) => reply(self.delete_report(id)),
+            _ => reply(Err::<(), _>(Refusal::not_found("unknown route"))),
+        }
     }
 }
 

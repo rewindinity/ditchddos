@@ -1,16 +1,21 @@
 use super::Panel;
 use super::activity::ActivityKind;
+use super::api::json_body;
 use super::api::query_param;
+use super::tokens::TokenGrant;
 use crate::agents::{
     AgentFormat, AgentSyntax, BUILTIN, KeepWhere, NormalizeOptions, check_category, normalize,
 };
 use crate::cluster::FileKind;
 use crate::config::{AGENT_CATEGORIES_WITH_FIELDS, AgentsConfig, Condition, ExprField};
+use crate::server::admin::{ApiResponse, reply};
 use crate::server::admin::{Refusal, read_body};
+use http::Method;
 use http::{Request, StatusCode, Uri};
 use hyper::body::Incoming;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::SocketAddr;
 
 /// Lines of the normalized result a preview shows.
 const PREVIEW_LINES: usize = 20;
@@ -379,6 +384,36 @@ impl Panel {
         })
         .await?;
         Ok(self.agents_view())
+    }
+}
+
+impl Panel {
+    pub(super) async fn agents_route(
+        &self,
+        method: &Method,
+        parts: &[&str],
+        req: Request<Incoming>,
+        _peer: SocketAddr,
+        _grant: Option<&TokenGrant>,
+    ) -> ApiResponse {
+        match (method, parts) {
+            (&Method::GET, ["agents"]) => reply(Ok(self.agents_view())),
+            (&Method::PUT, ["agents", "sources"]) => match json_body(req).await {
+                Ok(settings) => reply(self.save_agent_sources(settings).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::POST, ["agents", "test"]) => match json_body(req).await {
+                Ok(test) => reply(self.test_agent(&test)),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::PUT, ["agents", category, file]) => {
+                reply(self.upload_agent_set(category, file, req).await)
+            }
+            (&Method::DELETE, ["agents", category, file]) => {
+                reply(self.delete_agent_set(category, file).await)
+            }
+            _ => reply(Err::<(), _>(Refusal::not_found("unknown route"))),
+        }
     }
 }
 

@@ -1865,10 +1865,10 @@ L33 (crate) fn own_network(peer: IpAddr) -> String
 L40 impl Admission for Panel
 
 ### ditchddos-l7/src/panel/account.rs
-L17 (crate) fn validate_panel_secrets(panel: &PanelConfig) -> Result<(), String>
+L26 (crate) fn validate_panel_secrets(panel: &PanelConfig) -> Result<(), String>
 
 ### ditchddos-l7/src/panel/api.rs
-L48 (crate) const CONTENT_POLICY: &str
+L31 (crate) const CONTENT_POLICY: &str
 
 ### ditchddos-l7/src/panel/assets.rs
 L6 (crate) struct Asset
@@ -1886,23 +1886,23 @@ L309 impl LoginThrottle
   L363 (crate) fn clear(&self, client: IpAddr)
 
 ### ditchddos-l7/src/panel/mod.rs
-L61 struct PanelOptions
-L71 (crate) const MAX_CONNECTIONS_PER_ADDRESS: usize
-L72 (crate) const INITIAL_PASSWORD_FILE: &str
-L77 enum PanelError
-L121 struct LocalNode
-L132 struct PanelContext
-L148 (crate) struct Panel
-L176 struct PanelServer
-L189 impl PanelServer
-  L190 async fn start(context: PanelContext) -> Result<Self, PanelError>
-  L195 async fn start_with_discord(context: PanelContext, discord: Discord) -> Result<Self, PanelError>
-  L202 async fn start_with_channels(context: PanelContext, channels: crate::notify::Channels) -> Result<Self, PanelError>
-  L216 async fn start_with_options(context: PanelContext, options: PanelOptions) -> Result<Self, PanelError>
-  L380 const fn local_addr(&self) -> SocketAddr
-  L384 async fn shutdown(self)
-L458 (crate) fn check_panel_config(config: &DitchConfig, base_dir: &Path, mode: OperatingMode) -> Result<(), PanelError>
-L474 (crate) fn single_cert_acceptor(tls: &CertPairConfig, base_dir: &Path) -> Result<TlsAcceptor, String>
+L66 struct PanelOptions
+L76 (crate) const MAX_CONNECTIONS_PER_ADDRESS: usize
+L77 (crate) const INITIAL_PASSWORD_FILE: &str
+L82 enum PanelError
+L126 struct LocalNode
+L137 struct PanelContext
+L153 (crate) struct Panel
+L181 struct PanelServer
+L194 impl PanelServer
+  L195 async fn start(context: PanelContext) -> Result<Self, PanelError>
+  L200 async fn start_with_discord(context: PanelContext, discord: Discord) -> Result<Self, PanelError>
+  L207 async fn start_with_channels(context: PanelContext, channels: crate::notify::Channels) -> Result<Self, PanelError>
+  L221 async fn start_with_options(context: PanelContext, options: PanelOptions) -> Result<Self, PanelError>
+  L385 const fn local_addr(&self) -> SocketAddr
+  L389 async fn shutdown(self)
+L463 (crate) fn check_panel_config(config: &DitchConfig, base_dir: &Path, mode: OperatingMode) -> Result<(), PanelError>
+L479 (crate) fn single_cert_acceptor(tls: &CertPairConfig, base_dir: &Path) -> Result<TlsAcceptor, String>
 
 ### ditchddos-l7/src/panel/passkeys.rs
 L83 (crate) fn validate_passkeys(panel: &PanelConfig) -> Result<(), String>
@@ -1913,8 +1913,8 @@ L34 async fn reset_password(config_path: &Path, password: &str) -> Result<String
 L58 async fn disable_totp(config_path: &Path) -> Result<bool, String>
 
 ### ditchddos-l7/src/panel/settings.rs
-L102 (crate) const MAX_NODE_ID_CHARS: usize
-L106 (crate) fn check_node_id(node_id: &str) -> Result<(), String>
+L109 (crate) const MAX_NODE_ID_CHARS: usize
+L113 (crate) fn check_node_id(node_id: &str) -> Result<(), String>
 
 ### ditchddos-l7/src/panel/tls.rs
 L33 struct PanelCertResolver
@@ -3933,7 +3933,7 @@ L3258 int main(int argc, char **argv)
 - ditchddos-l7/tests/lfi_filter.rs: 18
 - ditchddos-l7/tests/metrics_endpoint.rs: 3
 - ditchddos-l7/tests/notifications.rs: 5
-- ditchddos-l7/tests/panel_api.rs: 77
+- ditchddos-l7/tests/panel_api.rs: 78
 - ditchddos-l7/tests/panel_firewall.rs: 3
 - ditchddos-l7/tests/panel_passkeys.rs: 2
 - ditchddos-l7/tests/panel_postgres.rs: 7, 7 ignored

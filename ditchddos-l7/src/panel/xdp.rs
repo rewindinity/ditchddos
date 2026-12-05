@@ -1,12 +1,18 @@
 use super::Panel;
+use super::api::{hours_param, json_body};
 use super::drops::DropSeries;
+use super::tokens::TokenGrant;
 use crate::challenge::unix_now;
 use crate::cluster::XdpNodeStatus;
 use crate::config::{XdpLimitsConfig, XdpLimitsOverride};
 use crate::server::admin::Refusal;
+use crate::server::admin::{ApiResponse, reply};
 use http::StatusCode;
+use http::{Method, Request};
+use hyper::body::Incoming;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 #[derive(Debug, Deserialize)]
@@ -455,5 +461,42 @@ impl Panel {
             ));
         }
         Ok(self.capture_view())
+    }
+}
+
+impl Panel {
+    pub(super) async fn xdp_route(
+        &self,
+        method: &Method,
+        parts: &[&str],
+        req: Request<Incoming>,
+        _peer: SocketAddr,
+        _grant: Option<&TokenGrant>,
+    ) -> ApiResponse {
+        match (method, parts) {
+            (&Method::GET, ["xdp"]) => reply(self.xdp().await),
+            (&Method::PUT, ["xdp", "limits"]) => match json_body(req).await {
+                Ok(update) => reply(self.update_limits(update).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::PUT, ["xdp", "node-limits"]) => match json_body(req).await {
+                Ok(update) => reply(self.update_node_limits(update).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::PUT, ["xdp", "synproxy"]) => match json_body(req).await {
+                Ok(synproxy) => reply(self.update_synproxy(synproxy).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::PUT, ["xdp", "quic"]) => match json_body(req).await {
+                Ok(quic) => reply(self.update_quic(quic).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::PUT, ["xdp", "trusted"]) => match json_body(req).await {
+                Ok(update) => reply(self.update_trusted(update).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::GET, ["xdp", "drops"]) => reply(Ok(self.drop_series(hours_param(req.uri())))),
+            _ => reply(Err::<(), _>(Refusal::not_found("unknown route"))),
+        }
     }
 }

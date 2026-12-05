@@ -1,0 +1,378 @@
+use super::Panel;
+use super::api::{
+    DomainView, MAX_JSON_BYTES, NodeOutcome, check_domain, config_body, domain_revision,
+    domain_view, find_domain_index, json_body, outcomes, query_param,
+};
+use super::tokens::TokenGrant;
+use crate::cluster::FileKind;
+use crate::config::{DitchConfig, DomainConfig, normalize_domain};
+use crate::server::admin::{ApiResponse, Refusal, read_body, reply};
+use bytes::Bytes;
+use http::header::{CONTENT_SECURITY_POLICY, CONTENT_TYPE, HeaderValue, X_FRAME_OPTIONS};
+use http::{Method, Request, Response, StatusCode, Uri};
+use http_body_util::Full;
+use hyper::body::Incoming;
+use serde::Deserialize;
+use serde_json::json;
+use std::net::SocketAddr;
+
+/// A sandbox without scripts: a custom page is the administrator's HTML, shown inside the panel.
+const PREVIEW_POLICY: &str = "sandbox; default-src 'none'; style-src 'unsafe-inline'; \
+     img-src data:; font-src data:; frame-ancestors 'self'";
+
+#[derive(Debug, Deserialize)]
+struct DomainUpdate {
+    domain: DomainConfig,
+    revision: Option<String>,
+}
+
+/// A domain's address-checked uptime monitor makes every Uptime set pass XDP for the whole node,
+/// so switching that on takes the XDP area, not only the domain.
+fn may_trust_monitors(grant: Option<&TokenGrant>) -> bool {
+    grant.is_none_or(|grant| {
+        grant
+            .token
+            .allows(crate::config::ApiArea::Xdp, crate::config::ApiAccess::Write)
+    })
+}
+
+fn refuse_new_monitor_trust(
+    before: bool,
+    config: &DitchConfig,
+    may_trust: bool,
+) -> Result<(), Refusal> {
+    if before || may_trust || !crate::xdp::monitors_pass_by_address(config) {
+        return Ok(());
+    }
+    Err(Refusal::new(
+        StatusCode::FORBIDDEN,
+        "an uptime monitor checked by address lets the Uptime sets pass XDP on the whole node; \
+         that needs the xdp area with write access",
+    ))
+}
+
+/// A session, or a token with the certificates area: a domain's certificate files are read from
+/// the node's disk.
+fn may_set_certificate(grant: Option<&TokenGrant>) -> bool {
+    grant.is_none_or(|grant| {
+        grant.token.allows(
+            crate::config::ApiArea::Certificates,
+            crate::config::ApiAccess::Write,
+        )
+    })
+}
+
+/// A custom pair the panel sets must be files uploaded to `certs/custom/`, not any path on the
+/// node. A pair already stored as it is may stay.
+fn check_certificate_files(
+    tls: &crate::config::TlsCertConfig,
+    current: Option<&crate::config::TlsCertConfig>,
+) -> Result<(), Refusal> {
+    if current == Some(tls)
+        || !matches!(tls, crate::config::TlsCertConfig::Custom { .. })
+        || tls.custom_files().is_some()
+    {
+        return Ok(());
+    }
+    Err(Refusal::unprocessable(
+        "a custom certificate and key are file names in certs/custom/; upload them first",
+    ))
+}
+
+fn outside_token(grant: Option<&TokenGrant>, domain: &str) -> Result<(), Refusal> {
+    match grant {
+        Some(grant) if !grant.covers(domain) => Err(Refusal::new(
+            StatusCode::FORBIDDEN,
+            format!("this token does not cover {domain}"),
+        )),
+        _ => Ok(()),
+    }
+}
+
+impl Panel {
+    pub(super) async fn domains_route(
+        &self,
+        method: &Method,
+        parts: &[&str],
+        req: Request<Incoming>,
+        _peer: SocketAddr,
+        grant: Option<&TokenGrant>,
+    ) -> ApiResponse {
+        match (method, parts) {
+            (&Method::GET, ["domains"]) => reply(self.domains(grant)),
+            (&Method::GET, ["domains", name]) => reply(self.domain(name)),
+            (&Method::POST, ["domains"]) => reply(self.create_domain(req, grant).await),
+            (&Method::PUT, ["domains", name]) => reply(self.update_domain(name, req, grant).await),
+            (&Method::DELETE, ["domains", name]) => reply(self.delete_domain(name).await),
+            (&Method::POST, ["domains", name, "purge"]) => {
+                reply(self.purge(name, req.into_body()).await)
+            }
+            (&Method::GET, ["domains", name, "cache"]) => {
+                reply(self.cache_entries(name, req.uri()).await)
+            }
+            (&Method::GET, ["domains", name, "error-pages", status]) => {
+                self.error_page_preview(name, status).await
+            }
+            (&Method::POST, ["domains", name, "cache", "test"]) => match json_body(req).await {
+                Ok(test_req) => reply(self.test_cache_rule(name, &test_req)),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::POST, ["domains", name, "under-attack"]) => match json_body(req).await {
+                Ok(switch) => reply(self.switch_under_attack(Some(name), switch).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::PUT, ["domains", name, "certificate"]) => {
+                reply(self.upload_certificate(name, req).await)
+            }
+            (&Method::POST, ["domains", name, "certificate", "renew"]) => {
+                reply(self.renew_certificate(name).await)
+            }
+            (&Method::GET, ["domains", name, "certificate"]) => {
+                reply(self.domain_certificate(name))
+            }
+            (&Method::GET, ["upstreams"]) => reply(Ok::<_, Refusal>(self.upstreams().await)),
+            (&Method::PUT, ["domains", name, "tls"]) => match json_body(req).await {
+                Ok(update) => reply(self.update_tls_policy(name, update).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            _ => reply(Err::<(), _>(Refusal::not_found("unknown route"))),
+        }
+    }
+
+    fn domains(&self, grant: Option<&TokenGrant>) -> Result<Vec<DomainView>, Refusal> {
+        self.context
+            .engine
+            .load()
+            .domains
+            .iter()
+            .filter(|domain| grant.is_none_or(|grant| grant.covers(&domain.domain)))
+            .map(|domain| domain_view(domain, self.notifier.domain_counters(&domain.domain)))
+            .collect()
+    }
+
+    fn domain(&self, name: &str) -> Result<DomainView, Refusal> {
+        let config = self.context.engine.load();
+        let domain = &config.domains[find_domain_index(&config, name)?];
+        domain_view(domain, self.notifier.domain_counters(&domain.domain))
+    }
+
+    async fn create_domain(
+        &self,
+        req: Request<Incoming>,
+        grant: Option<&TokenGrant>,
+    ) -> Result<DomainView, Refusal> {
+        let update: DomainUpdate = config_body(req).await?;
+        let mut domain = update.domain;
+        domain.domain = normalize_domain(&domain.domain).into_owned();
+        outside_token(grant, &domain.domain)?;
+        domain.challenge.turnstile_secret_key = domain
+            .challenge
+            .turnstile_secret_key
+            .filter(|key| !key.is_empty());
+
+        if !may_set_certificate(grant) {
+            domain.tls = crate::config::TlsCertConfig::default();
+        }
+        check_certificate_files(&domain.tls, None)?;
+        let may_trust = may_trust_monitors(grant);
+
+        let created = domain.clone();
+        self.edit_config(move |config| {
+            check_domain(&domain, config, None)?;
+            let trusted_before = crate::xdp::monitors_pass_by_address(config);
+            config.domains.push(domain);
+            refuse_new_monitor_trust(trusted_before, config, may_trust)?;
+            Ok(())
+        })
+        .await?;
+        domain_view(&created, None)
+    }
+
+    async fn update_domain(
+        &self,
+        name: &str,
+        req: Request<Incoming>,
+        grant: Option<&TokenGrant>,
+    ) -> Result<DomainView, Refusal> {
+        let update: DomainUpdate = config_body(req).await?;
+        let mut replacement = update.domain;
+        replacement.domain = normalize_domain(&replacement.domain).into_owned();
+        outside_token(grant, &replacement.domain)?;
+
+        let may_set_certificate = may_set_certificate(grant);
+        let may_trust = may_trust_monitors(grant);
+        let mut stored = None;
+        let result = &mut stored;
+        self.edit_config(move |config| {
+            let index = find_domain_index(config, name)?;
+            let current = &config.domains[index];
+            if !may_set_certificate {
+                replacement.tls = current.tls.clone();
+            }
+            check_certificate_files(&replacement.tls, Some(&current.tls))?;
+            if let Some(revision) = &update.revision
+                && *revision != domain_revision(current)?
+            {
+                return Err(Refusal::new(
+                    StatusCode::CONFLICT,
+                    "someone else changed this domain; reload it and try again",
+                ));
+            }
+
+            // The secret never leaves the server, so a form cannot send it back.
+            replacement.challenge.turnstile_secret_key =
+                match replacement.challenge.turnstile_secret_key.take() {
+                    None => current.challenge.turnstile_secret_key.clone(),
+                    Some(key) if key.is_empty() => None,
+                    some => some,
+                };
+
+            if let (
+                Some(crate::config::ApiAuth::Jwt { hs256_secret, .. }),
+                Some(crate::config::ApiAuth::Jwt {
+                    hs256_secret: stored,
+                    ..
+                }),
+            ) = (&mut replacement.waf.api.auth, &current.waf.api.auth)
+            {
+                match hs256_secret.as_deref() {
+                    None => hs256_secret.clone_from(stored),
+                    Some("") => *hs256_secret = None,
+                    Some(_) => {}
+                }
+            }
+
+            check_domain(&replacement, config, Some(index))?;
+            let trusted_before = crate::xdp::monitors_pass_by_address(config);
+            config.domains[index] = replacement.clone();
+            refuse_new_monitor_trust(trusted_before, config, may_trust)?;
+            *result = Some(replacement);
+            Ok(())
+        })
+        .await?;
+
+        let stored = stored.ok_or_else(|| Refusal::internal("domain was not stored"))?;
+        let counters = self.notifier.domain_counters(&stored.domain);
+        domain_view(&stored, counters)
+    }
+
+    async fn delete_domain(&self, name: &str) -> Result<serde_json::Value, Refusal> {
+        self.edit_config(|config| {
+            let index = find_domain_index(config, name)?;
+            config.domains.remove(index);
+            Ok(())
+        })
+        .await?;
+        Ok(json!({}))
+    }
+
+    async fn purge(&self, name: &str, body: Incoming) -> Result<Vec<NodeOutcome>, Refusal> {
+        let bytes = read_body(body, MAX_JSON_BYTES).await?;
+        let target: crate::optimization::PurgeRequest = if bytes.is_empty() {
+            crate::optimization::PurgeRequest::default()
+        } else {
+            serde_json::from_slice(&bytes).map_err(Refusal::bad_request)?
+        };
+
+        let config = self.context.engine.snapshot();
+        let domain = &config.domains[find_domain_index(&config, name)?].domain;
+
+        if let Some(local) = &self.context.local {
+            local.cache.purge_off_reactor(domain, &target).await;
+        }
+        Ok(outcomes(
+            self.context
+                .manager
+                .purge_cache_matching(domain, &target)
+                .await,
+        ))
+    }
+
+    /// This node first, then every worker, each with what it holds for the domain.
+    async fn cache_entries(&self, name: &str, uri: &Uri) -> Result<serde_json::Value, Refusal> {
+        let config = self.context.engine.snapshot();
+        let domain = config.domains[find_domain_index(&config, name)?]
+            .domain
+            .clone();
+        let search = query_param(uri, "search").unwrap_or_default();
+        let mut nodes = Vec::new();
+        if let Some(local) = &self.context.local {
+            nodes.push(json!({
+                "node": config.node_id,
+                "listing": local
+                    .cache
+                    .entries_off_reactor(&domain, &search, crate::optimization::MAX_CACHE_LISTING)
+                    .await,
+            }));
+        }
+        for reply in self.context.manager.cache_entries(&domain, &search).await {
+            nodes.push(match reply.result {
+                Ok(listing) => json!({ "node": reply.url, "listing": listing }),
+                Err(error) => json!({ "node": reply.url, "error": error }),
+            });
+        }
+        Ok(json!({ "domain": domain, "nodes": nodes }))
+    }
+
+    async fn error_page_preview(&self, name: &str, status: &str) -> ApiResponse {
+        let page = async {
+            let status = status
+                .parse::<u16>()
+                .ok()
+                .and_then(|code| StatusCode::from_u16(code).ok())
+                .filter(|status| status.is_client_error() || status.is_server_error())
+                .ok_or_else(|| Refusal::not_found("no error page for that status"))?;
+            let config = self.context.engine.snapshot();
+            let domain = &config.domains[find_domain_index(&config, name)?];
+            let html = match &domain.error_pages {
+                crate::config::ErrorPageConfig::EmptyBody => String::new(),
+                crate::config::ErrorPageConfig::DefaultTemplate { show_client_ip } => {
+                    crate::error_pages::preview(None, *show_client_ip, status)
+                }
+                crate::config::ErrorPageConfig::CustomHtml { templates } => {
+                    let source = match templates.get(&status.as_u16()) {
+                        Some(path) => {
+                            let path = path.to_string_lossy().into_owned();
+                            self.on_files(move |files| files.read(FileKind::Template, &path))
+                                .await
+                                .ok()
+                                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                        }
+                        None => None,
+                    };
+                    crate::error_pages::preview(source.as_deref(), false, status)
+                }
+            };
+            Ok::<_, Refusal>(html)
+        };
+        match page.await {
+            Ok(html) => {
+                let mut response = Response::new(Full::new(Bytes::from(html)));
+                let headers = response.headers_mut();
+                headers.insert(
+                    CONTENT_TYPE,
+                    HeaderValue::from_static("text/html; charset=utf-8"),
+                );
+                headers.insert(
+                    CONTENT_SECURITY_POLICY,
+                    HeaderValue::from_static(PREVIEW_POLICY),
+                );
+                headers.insert(X_FRAME_OPTIONS, HeaderValue::from_static("SAMEORIGIN"));
+                response
+            }
+            Err(refused) => reply(Err::<(), _>(refused)),
+        }
+    }
+
+    fn test_cache_rule(
+        &self,
+        name: &str,
+        test_req: &crate::optimization::CacheTestRequest,
+    ) -> Result<crate::optimization::CacheTestResult, Refusal> {
+        let config = self.context.engine.snapshot();
+        let domain = &config.domains[find_domain_index(&config, name)?];
+        Ok(crate::optimization::evaluate_request_for_test(
+            domain, test_req,
+        ))
+    }
+}

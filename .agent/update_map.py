@@ -325,7 +325,7 @@ NOT_HANDLERS = {"reply", "json_body", "Ok", "Err", "Some", "match", "Box", "pin"
                 "headers", "get", "is_some", "unwrap_or", "parse", "to_string", "as_str", "snapshot"}
 
 
-def routes(path, prefix):
+def routes(path, prefix, where=""):
     text = path.read_text(encoding="utf-8")
     out = []
     for m in ROUTE_RE.finditer(text):
@@ -345,7 +345,19 @@ def routes(path, prefix):
                     break
             if handler:
                 break
-        out.append(f"{methods:<7} {prefix}{route} -> {handler} (L{line_of(text, m.start())})")
+        out.append(f"{methods:<7} {prefix}{route} -> {handler} ({where}L{line_of(text, m.start())})")
+    return out
+
+
+def panel_routes():
+    """The top-level router in api.rs first, then each area file with an `<area>_route`."""
+    panel = L7 / "src" / "panel"
+    files = [panel / "api.rs", panel / "signin.rs", panel / "account.rs", panel / "capabilities.rs"]
+    files += [f for f in tracked(panel, "*.rs") if f not in files and re.search(r"fn \w+_route\(", f.read_text(encoding="utf-8"))]
+    out = []
+    for f in files:
+        if f.exists():
+            out += routes(f, "/api/", f"{f.name} ")
     return out
 
 
@@ -553,10 +565,11 @@ def build_schema():
         "",
         "Matched as `(method, path segments)` tuples; `{x}` is a captured segment, `-> name` the handler.",
         "",
-        "### Panel API, `/api/` (ditchddos-l7/src/panel/api.rs; login, passkey sign-in and session are",
-        "reachable signed out, the rest need a session or an API token, see panel/tokens.rs)",
+        "### Panel API, `/api/` (ditchddos-l7/src/panel/: `api.rs` dispatches by prefix to `<area>_route` in",
+        "each area file; login, passkey sign-in and session are reachable signed out, the rest need a",
+        "session or an API token, see panel/tokens.rs)",
         "",
-        *routes(L7 / "src" / "panel" / "api.rs", "/api/"),
+        *panel_routes(),
         "",
         "### Cluster worker API, `/cluster/v1/` (ditchddos-l7/src/cluster/worker/router.rs, client in cluster/client.rs)",
         "",

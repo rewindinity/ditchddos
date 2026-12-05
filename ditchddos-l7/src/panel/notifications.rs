@@ -1,12 +1,18 @@
 use super::Panel;
+use super::api::{MAX_JSON_BYTES, json_body};
+use super::tokens::TokenGrant;
 use crate::config::{
     AttackDetectionConfig, DiscordWebhookConfig, EmailConfig, GenericWebhookConfig, MatrixConfig,
     Mention, NotificationEvent, NtfyConfig, NtfyPriority, SlackConfig, SmtpTls, WebhookMethod,
 };
 use crate::notify::{ChannelKind, ClusterIncident, TestDelivery};
 use crate::server::admin::Refusal;
+use crate::server::admin::{ApiResponse, read_body, reply};
+use http::{Method, Request};
+use hyper::body::Incoming;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 
 /// The URL is write-only: it is the webhook's only credential.
 #[derive(Debug, Serialize)]
@@ -757,6 +763,39 @@ impl Panel {
             .notifier
             .send_test(request.channel, request.name.as_deref())
             .await)
+    }
+}
+
+impl Panel {
+    pub(super) async fn notifications_route(
+        &self,
+        method: &Method,
+        parts: &[&str],
+        req: Request<Incoming>,
+        _peer: SocketAddr,
+        _grant: Option<&TokenGrant>,
+    ) -> ApiResponse {
+        match (method, parts) {
+            (&Method::GET, ["notifications"]) => reply(Ok(self.notifications())),
+            (&Method::PUT, ["notifications"]) => match json_body(req).await {
+                Ok(update) => reply(self.update_notifications(update).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::POST, ["notifications", "test"]) => {
+                let request = match read_body(req.into_body(), MAX_JSON_BYTES).await {
+                    Ok(bytes) if bytes.is_empty() => {
+                        Ok(super::notifications::TestRequest::default())
+                    }
+                    Ok(bytes) => serde_json::from_slice(&bytes).map_err(Refusal::bad_request),
+                    Err(refused) => Err(refused),
+                };
+                match request {
+                    Ok(request) => reply(self.test_notifications(request).await),
+                    Err(refused) => reply(Err::<(), _>(refused)),
+                }
+            }
+            _ => reply(Err::<(), _>(Refusal::not_found("unknown route"))),
+        }
     }
 }
 

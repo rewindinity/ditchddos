@@ -1,10 +1,16 @@
 use super::Panel;
+use super::api::json_body;
+use super::tokens::TokenGrant;
 use crate::config::DomainConfig;
 use crate::edge::{PreflightPreview, check_domain, preview_preflight};
 use crate::proxy::DomainUpstreams;
 use crate::server::admin::Refusal;
+use crate::server::admin::{ApiResponse, reply};
+use http::{Method, Request};
+use hyper::body::Incoming;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::net::SocketAddr;
 
 const MAX_JA4_ENTRIES: usize = 1000;
 
@@ -138,6 +144,25 @@ impl Panel {
         })
         .await?;
         Ok(self.settings())
+    }
+}
+
+impl Panel {
+    pub(super) async fn edge_route(
+        &self,
+        method: &Method,
+        parts: &[&str],
+        req: Request<Incoming>,
+        _peer: SocketAddr,
+        _grant: Option<&TokenGrant>,
+    ) -> ApiResponse {
+        match (method, parts) {
+            (&Method::POST, ["edge", "check"]) => match json_body(req).await {
+                Ok(check) => reply(Self::check_edge(check)),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            _ => reply(Err::<(), _>(Refusal::not_found("unknown route"))),
+        }
     }
 }
 

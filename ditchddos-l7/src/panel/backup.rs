@@ -4,19 +4,95 @@ use super::secrets::{redact, restore};
 use crate::cluster::{FileKind, SyncedFiles};
 use crate::config::DitchConfig;
 use crate::config_check::validate_config;
+impl Panel {
+    pub(super) async fn backup_route(
+        &self,
+        method: &Method,
+        parts: &[&str],
+        req: Request<Incoming>,
+        _peer: SocketAddr,
+        _grant: Option<&TokenGrant>,
+    ) -> ApiResponse {
+        match (method, parts) {
+            (&Method::GET, ["backup", "config"]) => {
+                let redacted = query_param(req.uri(), "redact").as_deref() != Some("false");
+                match self.export_config(redacted) {
+                    Ok(bytes) => download(bytes, "application/json", "ditchddos-config.json"),
+                    Err(refused) => reply(Err::<(), _>(refused)),
+                }
+            }
+            (&Method::GET, ["backup", "archive"]) => {
+                let flag = |name| query_param(req.uri(), name).as_deref() != Some("false");
+                let (redacted, sets, templates) = (flag("redact"), flag("sets"), flag("templates"));
+                match self.export_archive(redacted, sets, templates).await {
+                    Ok(bytes) => download(bytes, "application/gzip", "ditchddos-backup.tar.gz"),
+                    Err(refused) => reply(Err::<(), _>(refused)),
+                }
+            }
+            (&Method::GET, ["backup", "points"]) => reply(Ok::<_, Refusal>(self.restore_points())),
+            (&Method::POST, ["backup", "points"]) => reply(
+                self.create_restore_point(super::restore_points::Origin::Manual)
+                    .await
+                    .map(|_| self.restore_points()),
+            ),
+            (&Method::PUT, ["backup", "schedule"]) => match json_body(req).await {
+                Ok(schedule) => reply(self.save_backup_schedule(schedule).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::GET, ["backup", "points", name]) => match self.read_restore_point(name).await
+            {
+                Ok(bytes) => download(bytes, "application/gzip", "ditchddos-restore-point.tar.gz"),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::DELETE, ["backup", "points", name]) => {
+                reply(self.delete_restore_point(name).await)
+            }
+            (&Method::POST, ["backup", "points", name, action @ ("preview" | "apply")]) => {
+                let keep_node = query_param(req.uri(), "keep_node").as_deref() != Some("false");
+                match self.read_restore_point(name).await {
+                    Ok(body) if *action == "preview" => {
+                        reply(self.preview_import(body.into(), keep_node).await)
+                    }
+                    Ok(body) => reply(self.apply_import(body.into(), keep_node).await),
+                    Err(refused) => reply(Err::<(), _>(refused)),
+                }
+            }
+            (&Method::POST, ["backup", action @ ("preview" | "apply")]) => {
+                let keep_node = query_param(req.uri(), "keep_node").as_deref() != Some("false");
+                let body = match read_body(req.into_body(), super::backup::MAX_IMPORT_BYTES).await {
+                    Ok(body) => body,
+                    Err(refused) => return reply(Err::<(), _>(refused)),
+                };
+                if *action == "preview" {
+                    reply(self.preview_import(body, keep_node).await)
+                } else {
+                    reply(self.apply_import(body, keep_node).await)
+                }
+            }
+            _ => reply(Err::<(), _>(Refusal::not_found("unknown route"))),
+        }
+    }
+}
+
+use super::api::{download, json_body, query_param};
+use super::tokens::TokenGrant;
 #[cfg(test)]
 use crate::feeds::field_text;
 #[cfg(test)]
 use crate::feeds::tar_entries;
 use crate::feeds::tar_entry_ranges;
 use crate::server::admin::Refusal;
+use crate::server::admin::{ApiResponse, read_body, reply};
 use bytes::Bytes;
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
+use http::{Method, Request};
+use hyper::body::Incoming;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::io::{Read, Write};
+use std::net::SocketAddr;
 
 pub(super) const MAX_IMPORT_BYTES: usize = 128 * 1024 * 1024;
 const BLOCK: usize = 512;

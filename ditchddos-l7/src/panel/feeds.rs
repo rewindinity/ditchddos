@@ -1,5 +1,7 @@
 use super::Panel;
 use super::activity::ActivityKind;
+use super::api::{MAX_JSON_BYTES, json_body};
+use super::tokens::TokenGrant;
 use crate::config::{
     AsnsConfig, CountriesConfig, CsvLayout, CsvOptions, FeedCategory, FeedFormat, FeedSourceConfig,
     FetchOn,
@@ -10,9 +12,13 @@ use crate::feeds::{
 };
 use crate::ipset::{asn_group_name, asn_number, asn_set_name};
 use crate::server::admin::Refusal;
+use crate::server::admin::{ApiResponse, read_body, reply};
+use http::{Method, Request};
 use http::{StatusCode, Uri};
+use hyper::body::Incoming;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 
 #[derive(Debug, Serialize)]
 struct PresetView {
@@ -859,4 +865,93 @@ fn split_reply<T, E: ToString>(node: String, result: Result<T, E>) -> NodeRuns<T
 fn holds_licence_key(source: &crate::config::FeedSourceConfig) -> bool {
     source.url.is_some()
         && crate::feeds::resolve(source).is_ok_and(|resolved| resolved.secret_url())
+}
+
+impl Panel {
+    pub(super) async fn feeds_route(
+        &self,
+        method: &Method,
+        parts: &[&str],
+        req: Request<Incoming>,
+        _peer: SocketAddr,
+        _grant: Option<&TokenGrant>,
+    ) -> ApiResponse {
+        match (method, parts) {
+            (&Method::GET, ["feeds"]) => reply(Ok::<_, Refusal>(self.feeds_view().await)),
+            (&Method::PUT, ["feeds"]) => match json_body(req).await {
+                Ok(save) => reply(self.save_feeds(save).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::POST, ["feeds", "schedule-preview"]) => match json_body(req).await {
+                Ok(preview) => reply(super::feeds::schedule_preview(&preview)),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::POST, ["feeds", name, "update"]) => reply(self.update_feed(name).await),
+            (&Method::POST, ["feeds", name, "apply-held"]) => {
+                reply(self.apply_held_feed(name).await)
+            }
+            (&Method::GET, ["feeds", name, "history"]) => {
+                reply(self.feed_history(name, req.uri()).await)
+            }
+            (&Method::GET, ["countries"]) => reply(Ok::<_, Refusal>(self.countries_view().await)),
+            (&Method::PUT, ["countries"]) => match json_body(req).await {
+                Ok(settings) => reply(self.save_countries(settings).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::POST, ["countries", "update"]) => {
+                let body = match read_body(req.into_body(), MAX_JSON_BYTES).await {
+                    Ok(body) => body,
+                    Err(refused) => return reply(Err::<(), _>(refused)),
+                };
+                let update = if body.is_empty() {
+                    Ok(super::feeds::CountriesUpdate::default())
+                } else {
+                    serde_json::from_slice(&body).map_err(Refusal::bad_request)
+                };
+                match update {
+                    Ok(update) => reply(self.update_countries(update).await),
+                    Err(refused) => reply(Err::<(), _>(refused)),
+                }
+            }
+            (&Method::POST, ["countries", "import"]) => {
+                let uri = req.uri().clone();
+                match read_body(req.into_body(), super::backup::MAX_IMPORT_BYTES).await {
+                    Ok(body) => reply(self.import_countries(&uri, body.to_vec()).await),
+                    Err(refused) => reply(Err::<(), _>(refused)),
+                }
+            }
+            (&Method::POST, ["countries", iso, "apply-held"]) => {
+                reply(self.apply_held_country(iso).await)
+            }
+            (&Method::GET, ["countries", iso, "history"]) => reply(self.country_history(iso)),
+            (&Method::GET, ["asns"]) => reply(Ok::<_, Refusal>(self.asns_view().await)),
+            (&Method::PUT, ["asns"]) => match json_body(req).await {
+                Ok(settings) => reply(self.save_asns(settings).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::POST, ["asns"]) => match json_body(req).await {
+                Ok(add) => reply(self.add_asn(add).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::POST, ["asns", "update"]) => {
+                let body = match read_body(req.into_body(), MAX_JSON_BYTES).await {
+                    Ok(body) => body,
+                    Err(refused) => return reply(Err::<(), _>(refused)),
+                };
+                let update = if body.is_empty() {
+                    Ok(super::feeds::AsnsUpdate::default())
+                } else {
+                    serde_json::from_slice(&body).map_err(Refusal::bad_request)
+                };
+                match update {
+                    Ok(update) => reply(self.update_asns(update).await),
+                    Err(refused) => reply(Err::<(), _>(refused)),
+                }
+            }
+            (&Method::GET, ["asns", "lookup"]) => reply(self.asn_lookup(req.uri()).await),
+            (&Method::POST, ["asns", name, "apply-held"]) => reply(self.apply_held_asn(name).await),
+            (&Method::GET, ["asns", name, "history"]) => reply(self.asn_history(name)),
+            _ => reply(Err::<(), _>(Refusal::not_found("unknown route"))),
+        }
+    }
 }

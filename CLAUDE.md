@@ -69,7 +69,7 @@ L7 opens L3's pinned maps under `/sys/fs/bpf/ditchddos` and writes bans/presets 
 | Notifications | `notify/{mod,notifier,detect}.rs` | channels `discord, ntfy, smtp, plain`; `reports.rs` |
 | Metrics (Prometheus) | `metrics/{mod,server,catalog}.rs` | |
 | Cluster (panel ↔ workers) | `cluster/{client,wire,files}.rs`, `cluster/manager/{mod,sync,calls}.rs`, `cluster/worker/` (`router.rs` + one file per area) | `/cluster/v1/` |
-| Panel backend | `panel/mod.rs` (`PanelServer`), `panel/api.rs` (router `signed_in_route`) | one module per area: `auth, account, tokens, totp, passkeys, webauthn, bans, feeds, xdp, …` |
+| Panel backend | `panel/mod.rs` (`PanelServer`), `panel/api.rs` (router `signed_in_route` → `<area>_route` in each area file) | one module per area: `auth, signin, account, tokens, totp, passkeys, webauthn, capabilities, domains, ipsets, bans, feeds, xdp, …` |
 | Panel frontend | `panel/assets/js/main.js` (router), `api.js` (client), `ui.js`/`dom.js` (widgets) | views in `js/views/`, domain pages in `js/views/domain/`; embedded via `panel/assets.rs` `FILES` |
 | First-run setup | `setup/{mod,web,console,answers}.rs`, `setup/assets/` | |
 | Control socket (local CLI → daemon) | `control.rs` | |
@@ -84,7 +84,7 @@ L7 opens L3's pinned maps under `/sys/fs/bpf/ditchddos` and writes bans/presets 
 
 | New … | Copy the pattern from |
 |---|---|
-| Panel API endpoint | handler `src/panel/under_attack.rs` (`impl Panel`, `#[serde(deny_unknown_fields)]` bodies, `Refusal` errors, activity log) + one arm in `signed_in_route` in `src/panel/api.rs` |
+| Panel API endpoint | handler `src/panel/under_attack.rs` (`impl Panel`, `#[serde(deny_unknown_fields)]` bodies, `Refusal` errors, activity log) + one arm in the area's `<area>_route` (a new area also gets a prefix arm in `signed_in_route` in `src/panel/api.rs`) |
 | Config section | `src/config/threats.rs` (`#[serde(default, deny_unknown_fields)]`, explicit `Default`, secrets redacted in `Debug`), field on `DitchConfig`, checks in `config_check.rs` |
 | WAF layer | `src/waf/network.rs` (`impl WafRule`), registered in `waf/mod.rs` |
 | Cluster worker call | arm in `src/cluster/worker/router.rs`, handler in its area file under `cluster/worker/`, type in `cluster/wire.rs`, caller in `cluster/client.rs` |
