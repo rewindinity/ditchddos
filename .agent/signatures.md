@@ -1105,6 +1105,9 @@ L445 impl Lines
   L446 fn push(&mut self, mut chunk: &[u8], each: &mut impl FnMut(&[u8]))
   L482 fn finish(&mut self, each: &mut impl FnMut(&[u8]))
 
+### ditchddos-l7/src/feeds/files.rs
+L60 fn rfc3339(unix: u64) -> String
+
 ### ditchddos-l7/src/feeds/guards.rs
 L47 fn is_global(ip: std::net::IpAddr) -> bool
 L53 struct ListParser
@@ -1121,39 +1124,28 @@ L190 fn apply(parsed: ListParser, protected: Option<&RangeSet>) -> Guarded
 L228 struct NormalizedList
 L240 fn normalize_ip_upload(bytes: &[u8], json: bool) -> NormalizedList
 
+### ditchddos-l7/src/feeds/held.rs
+L8 impl Feeds
+  L10 async fn apply_held(&self, name: &str) -> Result<RunRecord, String>
+
 ### ditchddos-l7/src/feeds/iso.rs
 L18 fn country_code(raw: &str) -> Option<String>
 L23 fn all_codes() -> impl Iterator<Item = &'static str>
 
 ### ditchddos-l7/src/feeds/mod.rs
-L81 fn fetches_here(config: &DitchConfig, mode: OperatingMode) -> bool
-L89 const fn file_kind(category: FeedCategory) -> FileKind
-L95 fn owner_of(config: &FeedsConfig, kind: FileKind, file: &str) -> Option<String>
-L116 fn sync_exclusions(config: &DitchConfig) -> HashSet<(FileKind, String)>
-L153 enum FeedStatus
-L183 struct FeedView
-L202 struct FeedsReport
-L214 struct FeedHealth
-L224 struct RunSummary
-L258 struct Feeds
-L272 struct FeedsService
-L277 impl FeedsService
-  L278 async fn shutdown(self)
-L347 impl Feeds
-  L349 fn new(engine: ConfigEngine, layout: DirectoryLayout, ip_sets: IpSetManager, mode: OperatingMode, maps: Option<Arc<XdpMaps>>) -> Self
-  L371 fn with_fetcher(engine: ConfigEngine, layout: DirectoryLayout, ip_sets: IpSetManager, mode: OperatingMode, maps: Option<Arc<XdpMaps>>, fetcher: Fetcher, boot_delay: Duration) -> Self
-  L411 fn with_ripe(mut self, base: &str, pacing: Pacing) -> Self
-  L418 fn attach_cluster(&self, manager: ClusterManager)
-  L423 fn fetches_here(&self) -> bool
-  L428 fn spawn(&self) -> FeedsService
-  L701 async fn update_now(&self, name: Option<&str>) -> Result<Vec<RunSummary>, String>
-  L763 async fn run(&self, name: &str, trigger: Trigger) -> Result<RunRecord, String>
-  L1227 async fn apply_held(&self, name: &str) -> Result<RunRecord, String>
-  L1299 fn report(&self) -> FeedsReport
-  L1343 fn history(&self, name: &str) -> Option<Vec<RunRecord>>
-  L1359 fn health(&self) -> Vec<FeedHealth>
-L1437 fn initial_run(schedule: &Schedule, last_success: Option<u64>, now: u64, earliest: u64, jitter: u64) -> Option<u64>
-L1510 fn rfc3339(unix: u64) -> String
+L86 fn fetches_here(config: &DitchConfig, mode: OperatingMode) -> bool
+L94 const fn file_kind(category: FeedCategory) -> FileKind
+L100 fn owner_of(config: &FeedsConfig, kind: FileKind, file: &str) -> Option<String>
+L121 fn sync_exclusions(config: &DitchConfig) -> HashSet<(FileKind, String)>
+L158 enum FeedStatus
+L188 struct FeedView
+L207 struct FeedsReport
+L219 struct FeedHealth
+L229 struct RunSummary
+L263 struct Feeds
+L277 struct FeedsService
+L282 impl FeedsService
+  L283 async fn shutdown(self)
 
 ### ditchddos-l7/src/feeds/presets.rs
 L17 struct Preset
@@ -1174,6 +1166,12 @@ L406 fn preview_schedule(schedule: &FeedSchedule, now: i64, min_secs: u64, count
 L424 fn validate_feeds(config: &FeedsConfig) -> Result<(), String>
 L453 fn resolved_sources(config: &FeedsConfig) -> Vec<ResolvedSource>
 
+### ditchddos-l7/src/feeds/report.rs
+L7 impl Feeds
+  L9 fn report(&self) -> FeedsReport
+  L53 fn history(&self, name: &str) -> Option<Vec<RunRecord>>
+  L69 fn health(&self) -> Vec<FeedHealth>
+
 ### ditchddos-l7/src/feeds/ripe.rs
 L9 const RIPESTAT: &str
 L17 struct Pacing
@@ -1190,6 +1188,11 @@ L106 impl RipeClient
   L154 async fn holder(&self, asn: u32) -> Result<Option<String>, String>
   L163 async fn network_info(&self, ip: std::net::IpAddr) -> Result<NetworkInfo, String>
 
+### ditchddos-l7/src/feeds/run.rs
+L17 impl Feeds
+  L20 async fn update_now(&self, name: Option<&str>) -> Result<Vec<RunSummary>, String>
+  L82 async fn run(&self, name: &str, trigger: Trigger) -> Result<RunRecord, String>
+
 ### ditchddos-l7/src/feeds/schedule.rs
 L4 const MIN_INTERVAL_SECS: u64
 L10 enum Schedule
@@ -1200,6 +1203,16 @@ L16 impl Schedule
   L53 fn shortest_gap(&self, from: i64) -> Option<u64>
 L74 fn parse_interval(raw: &str) -> Result<u64, String>
 L100 fn jitter(node_id: &str, source: &str, interval: u64) -> u64
+
+### ditchddos-l7/src/feeds/service.rs
+L20 impl Feeds
+  L22 fn new(engine: ConfigEngine, layout: DirectoryLayout, ip_sets: IpSetManager, mode: OperatingMode, maps: Option<Arc<XdpMaps>>) -> Self
+  L44 fn with_fetcher(engine: ConfigEngine, layout: DirectoryLayout, ip_sets: IpSetManager, mode: OperatingMode, maps: Option<Arc<XdpMaps>>, fetcher: Fetcher, boot_delay: Duration) -> Self
+  L84 fn with_ripe(mut self, base: &str, pacing: Pacing) -> Self
+  L91 fn attach_cluster(&self, manager: ClusterManager)
+  L96 fn fetches_here(&self) -> bool
+  L101 fn spawn(&self) -> FeedsService
+L381 fn initial_run(schedule: &Schedule, last_success: Option<u64>, now: u64, earliest: u64, jitter: u64) -> Option<u64>
 
 ### ditchddos-l7/src/feeds/state.rs
 L5 const HISTORY_KEPT: usize
