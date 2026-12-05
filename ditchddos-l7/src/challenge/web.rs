@@ -50,7 +50,7 @@ pub(super) fn return_path(req: &Request<ReqBody>) -> &str {
         .unwrap_or("/")
 }
 
-pub(super) fn escape_html(raw: &str) -> Cow<'_, str> {
+pub(crate) fn escape_html(raw: &str) -> Cow<'_, str> {
     if !raw.contains(['&', '<', '>', '"', '\'']) {
         return Cow::Borrowed(raw);
     }

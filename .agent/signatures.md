@@ -208,6 +208,7 @@ L318 (crate) async fn verify_pow(key: Option<&ClearanceKey>, req: Request<ReqBod
 
 ### ditchddos-l7/src/challenge/web.rs
 L33 (crate) struct WithoutAltSvc
+L53 (crate) fn escape_html(raw: &str) -> Cow<'_, str>
 L207 (crate) fn page_locale(ctx: &RequestContext, headers: &HeaderMap) -> &'static Locale
 
 ### ditchddos-l7/src/cli.rs
@@ -965,8 +966,8 @@ L14 impl RayId
   L18 fn generate() -> Self
 
 ### ditchddos-l7/src/error_pages/template.rs
-L49 (crate) fn preview(source: Option<&str>, show_client_ip: bool, status: StatusCode) -> String
-L64 (crate) fn seed_template(status: StatusCode) -> String
+L45 (crate) fn preview(source: Option<&str>, show_client_ip: bool, status: StatusCode) -> String
+L60 (crate) fn seed_template(status: StatusCode) -> String
 
 ### ditchddos-l7/src/export/mod.rs
 L25 struct ExportEvent

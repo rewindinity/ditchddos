@@ -20,7 +20,7 @@ pub use clearance::{
 };
 pub use pow::VERIFY_POW_PATH;
 pub(crate) use pow::verify_pow;
-pub(crate) use web::WithoutAltSvc;
+pub(crate) use web::{WithoutAltSvc, escape_html};
 
 #[must_use]
 pub fn is_verify_path(path: &str) -> bool {
@@ -61,7 +61,8 @@ pub(crate) fn challenge_response(
                 challenge.managed_fallback,
             );
         }
-        if matches!(kind, ChallengeType::JsPow | ChallengeType::Managed) || challenge.pow_first_tier {
+        if matches!(kind, ChallengeType::JsPow | ChallengeType::Managed) || challenge.pow_first_tier
+        {
             pow::challenge_page(key, req, ctx, kind)
         } else {
             captcha::challenge_page(key, req.headers(), ctx, web::return_path(req), kind)

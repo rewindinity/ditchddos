@@ -23,20 +23,16 @@ static DEFAULT_PAGES: LazyLock<PerLocale<[Template; 2]>> = LazyLock::new(|| {
 
 fn page_source(l: &Locale, show_client_ip: bool) -> String {
     let meta = if show_client_ip {
-        format!(" &bull; {}: {{{{client_ip}}}}", escape(l.tr("Client IP")))
+        format!(
+            " &bull; {}: {{{{client_ip}}}}",
+            crate::challenge::escape_html(l.tr("Client IP"))
+        )
     } else {
         String::new()
     };
     DEFAULT_PAGE
         .replace("{{lang}}", l.code())
         .replace(CLIENT_IP_SLOT, &meta)
-}
-
-fn escape(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
 }
 
 pub(super) fn default_page(show_client_ip: bool, l: &Locale) -> &'static Template {
