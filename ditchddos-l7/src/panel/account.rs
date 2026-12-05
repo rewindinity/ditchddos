@@ -310,6 +310,7 @@ struct PasswordBody {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PasswordChange {
     current: String,
     new: String,

@@ -44,6 +44,7 @@ struct FeedFigures {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct XdpSync {
     #[serde(default)]
     enabled: bool,

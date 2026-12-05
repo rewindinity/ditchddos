@@ -248,6 +248,7 @@ impl Panel {
 const MAX_CERT_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CertificateUpload {
     certificate_pem: String,
     private_key_pem: String,

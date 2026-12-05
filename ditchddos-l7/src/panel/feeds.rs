@@ -297,6 +297,7 @@ pub(super) struct CountriesView {
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct CountriesUpdate {
     #[serde(default)]
     codes: Vec<String>,
@@ -517,6 +518,7 @@ pub(super) struct AsnsView {
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct AsnsUpdate {
     #[serde(default)]
     numbers: Vec<String>,
@@ -524,6 +526,7 @@ pub(super) struct AsnsUpdate {
 
 /// "Add this AS": to `feeds.asns.numbers`, or to a group, which is created when missing.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct AsnAdd {
     number: String,
     #[serde(default)]

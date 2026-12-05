@@ -591,7 +591,6 @@ impl Panel {
         change(&mut next)?;
         validate_config(&next).map_err(Refusal::unprocessable)?;
         self.check_managed(&before, &next)?;
-        self.activity.record_config(&before, &next, note);
 
         let applied = self
             .context
@@ -599,6 +598,7 @@ impl Panel {
             .save(next)
             .await
             .map_err(Refusal::internal)?;
+        self.activity.record_config(&before, &applied, note);
         if let Some(local) = &self.context.local {
             local.refresh.refresh(Arc::clone(&applied)).await;
         }

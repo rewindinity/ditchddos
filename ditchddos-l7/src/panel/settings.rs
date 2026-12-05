@@ -503,6 +503,7 @@ struct PagesSettings {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TelemetrySettings {
     mode: TelemetryMode,
     overall_retention_hours: u32,
@@ -515,6 +516,7 @@ struct TelemetrySettings {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct XdpPresets {
     preset_ditchddos: bool,
     preset_ratelimit: bool,

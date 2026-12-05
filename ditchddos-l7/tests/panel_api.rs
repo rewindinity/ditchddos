@@ -4287,3 +4287,124 @@ async fn every_route_answers_each_credential_as_recorded() {
     }
     harness.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_config_change_that_fails_to_save_leaves_no_activity_entry() {
+    let harness = start(|_| {}).await;
+    let call = harness.login().await;
+    let mentions = |name: &'static str| move |entry: &Value| entry.to_string().contains(name);
+
+    let config_file = harness.layout.config_file().to_path_buf();
+    fs::remove_file(&config_file).expect("remove config.json");
+    fs::create_dir(&config_file).expect("a directory where config.json was");
+    let refused = harness
+        .post_json(
+            Method::POST,
+            "/api/domains",
+            &new_domain("b.example"),
+            &call,
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::INTERNAL_SERVER_ERROR);
+
+    fs::remove_dir(&config_file).expect("remove the directory");
+    let saved = harness
+        .post_json(
+            Method::POST,
+            "/api/domains",
+            &new_domain("c.example"),
+            &call,
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{:?}", saved.body);
+    activity_has(&harness, &call, mentions("c.example")).await;
+    let entries = harness.get("/api/activity", &call).await.json()["entries"].clone();
+    assert!(
+        !entries
+            .as_array()
+            .expect("entries")
+            .iter()
+            .any(mentions("b.example")),
+        "{entries}"
+    );
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn request_bodies_refuse_unknown_fields() {
+    let harness = start(|_| {}).await;
+    let call = harness.login().await;
+    let created = harness
+        .post_json(
+            Method::POST,
+            "/api/domains",
+            &new_domain("a.example"),
+            &call,
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::OK, "{:?}", created.body);
+
+    let settings = harness.get("/api/settings", &call).await.json();
+    let mut telemetry = settings["telemetry"].clone();
+    let mut presets = settings["xdp"].clone();
+    for (method, path, body) in [
+        (Method::PUT, "/api/settings/telemetry", telemetry.clone()),
+        (Method::PUT, "/api/settings/xdp", presets.clone()),
+    ] {
+        let saved = harness.post_json(method, path, &body, &call).await;
+        assert_eq!(saved.status, StatusCode::OK, "{path}: {:?}", saved.body);
+    }
+    telemetry["retention"] = json!(1);
+    presets["preset_typo"] = json!(true);
+
+    let password = harness.password.clone();
+    for (method, path, body) in [
+        (
+            Method::POST,
+            "/api/password",
+            json!({ "current": password, "new": "another long password", "end_token": true }),
+        ),
+        (
+            Method::PUT,
+            "/api/domains/a.example/certificate",
+            json!({ "certificate_pem": "", "private_key_pem": "", "chain_pem": "" }),
+        ),
+        (Method::PUT, "/api/settings/telemetry", telemetry),
+        (Method::PUT, "/api/settings/xdp", presets),
+        (
+            Method::PUT,
+            "/api/ipsets/geoip/PL.cidr/xdp",
+            json!({ "action": "drop", "enable": true }),
+        ),
+        (
+            Method::POST,
+            "/api/countries/update",
+            json!({ "code": ["PL"] }),
+        ),
+        (
+            Method::POST,
+            "/api/asns/update",
+            json!({ "number": ["AS1"] }),
+        ),
+        (
+            Method::POST,
+            "/api/asns",
+            json!({ "number": "AS1", "grp": "x" }),
+        ),
+    ] {
+        let refused = harness.post_json(method, path, &body, &call).await;
+        assert_eq!(
+            refused.status,
+            StatusCode::BAD_REQUEST,
+            "{path}: {:?}",
+            refused.body
+        );
+        assert!(
+            refused.error().contains("unknown field"),
+            "{path}: {}",
+            refused.error()
+        );
+    }
+    harness.login().await;
+    harness.shutdown().await;
+}
