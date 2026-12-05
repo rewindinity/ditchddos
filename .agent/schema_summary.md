@@ -269,12 +269,12 @@ Root is `DitchConfig`. Fields are `name: Type`; `[rename_all=...]` etc. are serd
 
 ### ditchddos-l7/src/config/export.rs
 - enum ExportEventKind [rename_all=snake_case] (L12): Request | Ban | Unban | Incident | UnderAttack | Activity
-- enum ExportSeverity [rename_all=snake_case] (L36): Debug | Info | Notice | Warning | Error
-- enum RequestExport [rename_all=snake_case] (L50): None | Stopped | All
-- enum SyslogTransport [rename_all=snake_case] (L59): Udp | Tcp | Tls
-- enum ExportTarget [rename_all=snake_case] [tag=type] (L68): Syslog | File | Stdout | Loki | Otlp
-- struct ExportSinkConfig (L181): {name: String, target: ExportTarget, events: Vec<ExportEventKind>, requests: RequestExport, sample_one_in: u32, domains: Vec<String>, min_severity: ExportSeverity, queue: usize}
-- struct EventExportConfig (L205): {sinks: Vec<ExportSinkConfig>}
+- enum ExportSeverity [rename_all=snake_case] (L49): Debug | Info | Notice | Warning | Error
+- enum RequestExport [rename_all=snake_case] (L63): None | Stopped | All
+- enum SyslogTransport [rename_all=snake_case] (L72): Udp | Tcp | Tls
+- enum ExportTarget [rename_all=snake_case] [tag=type] (L81): Syslog | File | Stdout | Loki | Otlp
+- struct ExportSinkConfig (L194): {name: String, target: ExportTarget, events: Vec<ExportEventKind>, requests: RequestExport, sample_one_in: u32, domains: Vec<String>, min_severity: ExportSeverity, queue: usize}
+- struct EventExportConfig (L218): {sinks: Vec<ExportSinkConfig>}
 
 ### ditchddos-l7/src/config/expr.rs
 - enum WafMode [rename_all=snake_case] (L10): Basic | Advanced

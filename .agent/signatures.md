@@ -480,15 +480,16 @@ L8 const MAX_QUEUE: usize
 L14 enum ExportEventKind
 L24 impl ExportEventKind
   L25 const ALL: [Self; 6]
-L40 enum ExportSeverity
-L52 enum RequestExport
-L61 enum SyslogTransport
-L70 enum ExportTarget
-L183 struct ExportSinkConfig
-L207 struct EventExportConfig
-L211 impl EventExportConfig
-  L213 fn is_empty(&self) -> bool
-L229 fn validate_export(config: &EventExportConfig) -> Result<(), String>
+  L36 const fn as_str(self) -> &'static str
+L53 enum ExportSeverity
+L65 enum RequestExport
+L74 enum SyslogTransport
+L83 enum ExportTarget
+L196 struct ExportSinkConfig
+L220 struct EventExportConfig
+L224 impl EventExportConfig
+  L226 fn is_empty(&self) -> bool
+L242 fn validate_export(config: &EventExportConfig) -> Result<(), String>
 
 ### ditchddos-l7/src/config/expr.rs
 L3 const MAX_EXPRESSION_RULES: usize
@@ -969,20 +970,20 @@ L64 (crate) fn seed_template(status: StatusCode) -> String
 
 ### ditchddos-l7/src/export/mod.rs
 L25 struct ExportEvent
-L101 struct SinkCounters
-L128 fn wants_requests() -> bool
-L172 fn emit(kind: ExportEventKind, severity: ExportSeverity, domain: Option<&str>, message: impl Into<String>, fields: Map<String, Value>)
-L197 fn ban(ip: IpAddr, preset: &str, duration_secs: u64, rule: Option<&str>)
-L217 fn unban(ip: IpAddr)
-L234 struct RequestRecord
-L243 impl RequestRecord
-  L245 fn capture<B>(req: &http::Request<B>, client: IpAddr, domain: Option<&str>) -> Self
-  L264 fn finish(self, status: u16, action: &str, rule: Option<&str>, elapsed_ms: u64)
-L298 fn counters() -> Vec<(String, u64, u64)>
-L329 struct ExportService
-L333 impl ExportService
-  L335 fn start(engine: ConfigEngine, layout: DirectoryLayout) -> Self
-  L357 async fn shutdown(self)
+L118 struct SinkCounters
+L170 fn wants_requests() -> bool
+L188 fn emit(kind: ExportEventKind, severity: ExportSeverity, domain: Option<&str>, message: impl Into<String>, fields: Map<String, Value>)
+L213 fn ban(ip: IpAddr, preset: &str, duration_secs: u64, rule: Option<&str>)
+L233 fn unban(ip: IpAddr)
+L250 struct RequestRecord
+L259 impl RequestRecord
+  L261 fn capture<B>(req: &http::Request<B>, client: IpAddr, domain: Option<&str>) -> Self
+  L279 fn finish(self, status: u16, action: &str, rule: Option<&str>, elapsed_ms: u64)
+L340 fn counters() -> Vec<(String, u64, u64)>
+L371 struct ExportService
+L375 impl ExportService
+  L377 fn start(engine: ConfigEngine, layout: DirectoryLayout) -> Self
+  L399 async fn shutdown(self)
 
 ### ditchddos-l7/src/feeds/agents.rs
 L27 struct AgentPreset
@@ -1603,29 +1604,29 @@ L375 impl DetectorService
 L382 impl AttackDetector
   L385 fn spawn(&self, engine: ConfigEngine, bans: Option<BanBackend>, under_attack: UnderAttack, baselines_file: Option<std::path::PathBuf>) -> DetectorService
 
-### ditchddos-l7/src/notify/notifier.rs
-L39 struct ClusterIncident
-L60 enum ChannelKind
-L70 struct TestDelivery
-L77 struct LocalSource
-L133 struct UnderAttackEvent
-L209 struct Notifier
-L215 struct NotifierService
-L220 impl NotifierService
-  L221 async fn shutdown(self)
-L227 impl Notifier
-  L229 fn new(engine: ConfigEngine, manager: ClusterManager, local: Option<LocalSource>, channels: Channels) -> Self
-  L251 fn with_under_attack(self, under_attack: UnderAttack) -> Self
-  L258 fn with_reports(self, store: ReportStore) -> Self
-  L266 fn with_announced_file(self, path: std::path::PathBuf) -> Self
-  L284 fn live_report(&self, id: &str) -> Option<AttackReport>
-  L293 fn spawn(&self) -> NotifierService
-  L315 fn incidents(&self) -> Vec<ClusterIncident>
-  L328 fn under_attack_history(&self) -> Vec<UnderAttackEvent>
-  L337 fn under_attack_nodes(&self) -> BTreeMap<String, Vec<String>>
-  L349 fn domain_counters(&self, domain: &str) -> Option<crate::notify::DomainCounters>
-  L370 async fn send_test(&self, kind: Option<ChannelKind>, name: Option<&str>) -> Vec<TestDelivery>
-  L519 async fn poll(&self)
+### ditchddos-l7/src/notify/notifier/mod.rs
+L38 struct ClusterIncident
+L81 enum ChannelKind
+L91 struct TestDelivery
+L98 struct LocalSource
+L154 struct UnderAttackEvent
+L230 struct Notifier
+L236 struct NotifierService
+L241 impl NotifierService
+  L242 async fn shutdown(self)
+L248 impl Notifier
+  L250 fn new(engine: ConfigEngine, manager: ClusterManager, local: Option<LocalSource>, channels: Channels) -> Self
+  L272 fn with_under_attack(self, under_attack: UnderAttack) -> Self
+  L279 fn with_reports(self, store: ReportStore) -> Self
+  L287 fn with_announced_file(self, path: std::path::PathBuf) -> Self
+  L305 fn live_report(&self, id: &str) -> Option<AttackReport>
+  L314 fn spawn(&self) -> NotifierService
+  L336 fn incidents(&self) -> Vec<ClusterIncident>
+  L349 fn under_attack_history(&self) -> Vec<UnderAttackEvent>
+  L358 fn under_attack_nodes(&self) -> BTreeMap<String, Vec<String>>
+  L370 fn domain_counters(&self, domain: &str) -> Option<crate::notify::DomainCounters>
+  L391 async fn send_test(&self, kind: Option<ChannelKind>, name: Option<&str>) -> Vec<TestDelivery>
+  L540 async fn poll(&self)
 
 ### ditchddos-l7/src/notify/ntfy.rs
 L19 (crate) const DEFAULT_SPACING: Duration
@@ -3928,6 +3929,7 @@ L3258 int main(int argc, char **argv)
 - ditchddos-l7/tests/postgres_tls.rs: 3, 4 ignored
 - ditchddos-l7/tests/pow_challenge.rs: 25
 - ditchddos-l7/tests/quic_xdp.rs: 1, 2 ignored
+- ditchddos-l7/tests/request_export.rs: 1
 - ditchddos-l7/tests/reverse_proxy_limits_and_ws.rs: 11
 - ditchddos-l7/tests/sighup_reload.rs: 4
 - ditchddos-l7/tests/simulation.rs: 3
