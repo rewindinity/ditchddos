@@ -4,11 +4,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug, Default)]
-pub(super) struct SweepClock(AtomicU64);
+pub(crate) struct SweepClock(AtomicU64);
 
 impl SweepClock {
     /// Whether this caller won the sweep that is due at `now`, if one is.
-    pub(super) fn claim(&self, now: u64, interval_secs: u64) -> bool {
+    pub(crate) fn claim(&self, now: u64, interval_secs: u64) -> bool {
         let last = self.0.load(Ordering::Relaxed);
         now >= last.saturating_add(interval_secs)
             && self
@@ -19,7 +19,7 @@ impl SweepClock {
 }
 
 /// On the blocking pool inside a runtime, so a large table is not walked on a request worker.
-pub(super) fn off_request<T: Send + Sync + 'static>(
+pub(crate) fn off_request<T: Send + Sync + 'static>(
     tracker: &Arc<T>,
     sweep: impl FnOnce(&T) + Send + 'static,
 ) {

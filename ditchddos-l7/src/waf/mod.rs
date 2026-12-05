@@ -45,6 +45,7 @@ pub use path::{PathFilter, RequestPath, builtin_rule, inspect_request_line};
 pub use policy::{DomainPolicy, WafConfigError};
 pub use rate_limit::RateLimitFilter;
 pub(crate) use rate_limit::{rate_bucket, scope_id};
+pub(crate) use sweep::{SweepClock, off_request};
 pub use under_attack::{
     UNDER_ATTACK_API_RULE_ID, UNDER_ATTACK_NEW_RULE_ID, UNDER_ATTACK_RULE_ID, flush_ban_log,
     spawn_ban_log_flush,
@@ -681,12 +682,14 @@ impl WafEngine {
             Err(refused) => *refused,
         };
         let compiled = self.policies.for_config(ctx.config_arc());
-        let response = self.respond(&decision, &req, ctx, &compiled).unwrap_or_else(|| {
-            let mut response =
-                Response::new(crate::server::handler::full_response_body("Forbidden\n"));
-            *response.status_mut() = StatusCode::FORBIDDEN;
-            response
-        });
+        let response = self
+            .respond(&decision, &req, ctx, &compiled)
+            .unwrap_or_else(|| {
+                let mut response =
+                    Response::new(crate::server::handler::full_response_body("Forbidden\n"));
+                *response.status_mut() = StatusCode::FORBIDDEN;
+                response
+            });
         Err(Box::new((response, decision)))
     }
 }

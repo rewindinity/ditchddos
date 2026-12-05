@@ -232,22 +232,33 @@ enum Caller {
     Overflow,
 }
 
-/// Fixed windows per caller and domain. A full table forgets the callers whose window ended,
-/// then counts every new caller under one shared key, so a flood of identities cannot grow it.
+/// Fixed windows per caller and domain. A full table forgets the callers whose own window ended,
+/// at most once a second and off the request path, and meanwhile counts every new caller under
+/// one shared key, so a flood of identities cannot grow it.
 #[derive(Default)]
 struct Limiter {
-    windows: DashMap<(u32, Caller), (u64, u64), foldhash::fast::RandomState>,
+    /// `(window, count, window_secs)`: the length is kept so a sweep judges each entry by its own.
+    windows: DashMap<(u32, Caller), (u64, u64, u64), foldhash::fast::RandomState>,
+    last_sweep: crate::waf::SweepClock,
 }
 
-static LIMITER: LazyLock<Limiter> = LazyLock::new(Limiter::default);
+static LIMITER: LazyLock<std::sync::Arc<Limiter>> = LazyLock::new(Default::default);
 
 impl Limiter {
-    fn over(&self, scope: u32, caller: Caller, limit: SubjectLimit, now: u64) -> bool {
-        let window = now / limit.window_secs.max(1);
-        let count = |entry: &mut (u64, u64)| {
+    fn over(
+        self: &std::sync::Arc<Self>,
+        scope: u32,
+        caller: Caller,
+        limit: SubjectLimit,
+        now: u64,
+    ) -> bool {
+        let secs = limit.window_secs.max(1);
+        let window = now / secs;
+        let count = |entry: &mut (u64, u64, u64)| {
             if entry.0 != window {
-                *entry = (window, 0);
+                *entry = (window, 0, secs);
             }
+            entry.2 = secs;
             entry.1 += 1;
             entry.1 > limit.requests
         };
@@ -256,12 +267,19 @@ impl Limiter {
             return count(&mut entry);
         }
         if self.windows.len() >= limit.max_subjects {
-            self.windows.retain(|_, (start, _)| *start == window);
+            if self.last_sweep.claim(now, 1) {
+                crate::waf::off_request(self, move |limiter| limiter.sweep(now));
+            }
             if self.windows.len() >= limit.max_subjects {
                 key.1 = Caller::Overflow;
             }
         }
-        count(&mut self.windows.entry(key).or_insert((window, 0)))
+        count(&mut self.windows.entry(key).or_insert((window, 0, secs)))
+    }
+
+    fn sweep(&self, now: u64) {
+        self.windows
+            .retain(|_, (window, _, secs)| now / *secs == *window);
     }
 }
 
@@ -568,7 +586,7 @@ mod tests {
     }
 
     fn limiter_over(
-        limiter: &Limiter,
+        limiter: &std::sync::Arc<Limiter>,
         scope: u32,
         who: Who,
         limit: SubjectLimit,
@@ -581,25 +599,30 @@ mod tests {
         limiter.over(scope, caller, limit, now)
     }
 
+    /// The string-keyed limiter this one replaced, with the sweep judging each entry by its own
+    /// window length.
     #[derive(Default)]
     struct OracleLimiter {
-        windows: DashMap<(String, String), (u64, u64)>,
+        windows: DashMap<(String, String), (u64, u64, u64)>,
     }
 
     impl OracleLimiter {
         fn over(&self, domain: &str, subject: &str, limit: SubjectLimit, now: u64) -> bool {
-            let window = now / limit.window_secs.max(1);
+            let secs = limit.window_secs.max(1);
+            let window = now / secs;
             let mut key = (domain.to_owned(), subject.to_owned());
             if !self.windows.contains_key(&key) && self.windows.len() >= limit.max_subjects {
-                self.windows.retain(|_, (start, _)| *start == window);
+                self.windows
+                    .retain(|_, (start, _, secs)| now / *secs == *start);
                 if self.windows.len() >= limit.max_subjects {
                     key.1 = "(overflow)".to_string();
                 }
             }
-            let mut entry = self.windows.entry(key).or_insert((window, 0));
+            let mut entry = self.windows.entry(key).or_insert((window, 0, secs));
             if entry.0 != window {
-                *entry = (window, 0);
+                *entry = (window, 0, secs);
             }
+            entry.2 = secs;
             entry.1 += 1;
             entry.1 > limit.requests
         }
@@ -628,7 +651,7 @@ mod tests {
         let scopes = domains.map(|domain| crate::waf::scope_id(domain.to_string()));
         let (mut overs, mut overflowed) = (0, false);
         for run in 0..40 {
-            let limiter = Limiter::default();
+            let limiter = std::sync::Arc::new(Limiter::default());
             let oracle = OracleLimiter::default();
             let limits: Vec<SubjectLimit> = domains
                 .iter()
@@ -669,6 +692,105 @@ mod tests {
         assert!(
             overs > 100 && overflowed,
             "the sequence reaches the limits and the shared bucket"
+        );
+    }
+
+    #[test]
+    fn a_sweep_keeps_the_live_windows_of_a_domain_with_another_window_length() {
+        let limiter = std::sync::Arc::new(Limiter::default());
+        let (minute, second) = (
+            crate::waf::scope_id("minute.example".into()),
+            crate::waf::scope_id("second.example".into()),
+        );
+        let per_second = SubjectLimit {
+            requests: 1,
+            window_secs: 1,
+            max_subjects: 2,
+        };
+        let per_minute = SubjectLimit {
+            requests: 1,
+            window_secs: 60,
+            max_subjects: 2,
+        };
+        let caller = Who::Ip("198.51.100.1".parse().unwrap());
+        let now = 1_000_000;
+        assert!(!limiter_over(&limiter, second, caller, per_second, now));
+        assert!(limiter_over(&limiter, second, caller, per_second, now));
+        assert!(!limiter_over(
+            &limiter,
+            minute,
+            Who::Named("key:a"),
+            per_minute,
+            now
+        ));
+        assert!(!limiter_over(
+            &limiter,
+            minute,
+            Who::Named("key:b"),
+            per_minute,
+            now
+        ));
+        assert!(
+            limiter_over(&limiter, second, caller, per_second, now),
+            "still over its limit"
+        );
+        assert!(
+            !limiter_over(&limiter, second, caller, per_second, now + 1),
+            "a new window"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_full_table_is_swept_once_a_second_off_the_worker_meanwhile_new_callers_share_a_bucket()
+     {
+        let limiter = std::sync::Arc::new(Limiter::default());
+        let scope = crate::waf::scope_id("full.example".into());
+        let limit = SubjectLimit {
+            requests: 1,
+            window_secs: 1,
+            max_subjects: 2,
+        };
+        let now = 2_000_000;
+        assert!(!limiter_over(
+            &limiter,
+            scope,
+            Who::Named("key:a"),
+            limit,
+            now
+        ));
+        assert!(!limiter_over(
+            &limiter,
+            scope,
+            Who::Named("key:b"),
+            limit,
+            now
+        ));
+        assert!(!limiter_over(
+            &limiter,
+            scope,
+            Who::Named("key:c"),
+            limit,
+            now + 1
+        ));
+        assert!(
+            limiter_over(&limiter, scope, Who::Named("key:d"), limit, now + 1),
+            "the shared bucket"
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while limiter.windows.len() > 1 {
+            assert!(std::time::Instant::now() < deadline, "the sweep ran");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(limiter.windows.contains_key(&(scope, Caller::Overflow)));
+        assert!(!limiter.last_sweep.claim(now + 1, 1), "one sweep a second");
+        assert!(
+            !limiter_over(&limiter, scope, Who::Named("key:e"), limit, now + 1),
+            "room again"
+        );
+        assert!(
+            limiter
+                .windows
+                .contains_key(&(scope, Caller::Named("key:e".into())))
         );
     }
 
