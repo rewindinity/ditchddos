@@ -71,6 +71,7 @@ pub(crate) struct CompiledApi {
     keys: HashMap<[u8; 32], String>,
     /// The domain's id in the rate limiter, the same across configurations.
     scope: u32,
+    hs256_key: Option<ring::hmac::Key>,
 }
 
 impl CompiledApi {
@@ -107,6 +108,16 @@ impl CompiledApi {
             key_header,
             keys,
             scope: crate::waf::scope_id(domain.domain.clone()),
+            hs256_key: match &api.auth {
+                Some(ApiAuth::Jwt {
+                    hs256_secret: Some(secret),
+                    ..
+                }) => Some(ring::hmac::Key::new(
+                    ring::hmac::HMAC_SHA256,
+                    secret.as_bytes(),
+                )),
+                _ => None,
+            },
         }
     }
 
@@ -193,7 +204,7 @@ fn authenticate(
                 .ok_or_else(|| Refusal::Unauthorized("unknown API key".to_string()))
         }
         ApiAuth::Jwt {
-            hs256_secret,
+            hs256_secret: _,
             jwks_url,
             issuer,
             audience,
@@ -208,7 +219,7 @@ fn authenticate(
             let subject = jwt::verify(
                 token.trim(),
                 &jwt::Expect {
-                    hs256_secret: hs256_secret.as_deref(),
+                    hs256_key: compiled.hs256_key.as_ref(),
                     jwks_url: jwks_url.as_deref(),
                     issuer: issuer.as_deref(),
                     audience: audience.as_deref(),
@@ -536,6 +547,53 @@ mod tests {
         builder
             .body(crate::server::handler::empty_response_body())
             .expect("request")
+    }
+
+    fn hs256_token(secret: &str, payload: &str) -> String {
+        use base64::Engine as _;
+        let b64 = |bytes: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+        let signed = format!("{}.{}", b64(br#"{"alg":"HS256"}"#), b64(payload.as_bytes()));
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret.as_bytes());
+        let tag = ring::hmac::sign(&key, signed.as_bytes());
+        format!("{signed}.{}", b64(tag.as_ref()))
+    }
+
+    #[test]
+    fn bearer_tokens_are_checked_with_the_domains_hs256_secret() {
+        let secret = "an-hs256-secret-of-thirty-two-bytes!";
+        let with = |auth: serde_json::Value| {
+            let domain =
+                api(serde_json::json!({ "mode": "enforce", "paths": ["/api/"], "auth": auth }));
+            let compiled = CompiledApi::new(&domain);
+            move |token: &str| {
+                let bearer = format!("Bearer {token}");
+                let req = get("GET", "/api/x", &[("authorization", &bearer)]);
+                let auth = domain.waf.api.auth.as_ref().expect("auth");
+                authenticate(auth, &compiled, req.headers(), 1_000)
+            }
+        };
+        let payload = r#"{"sub":"k","exp":2000}"#;
+        let check = with(serde_json::json!({ "type": "jwt", "hs256_secret": secret }));
+        assert!(matches!(check(&hs256_token(secret, payload)), Ok(Some(name)) if name == "jwt:k"));
+        assert!(matches!(
+            check(&hs256_token("another-secret", payload)),
+            Err(Refusal::Unauthorized(_))
+        ));
+        assert!(matches!(
+            check(&hs256_token(secret, r#"{"sub":"k","exp":10}"#)),
+            Err(Refusal::Unauthorized(_))
+        ));
+        assert!(matches!(check(""), Err(Refusal::Unauthorized(_))));
+
+        let jwks_only =
+            with(serde_json::json!({ "type": "jwt", "jwks_url": "https://keys.example/jwks" }));
+        assert!(matches!(
+            jwks_only(&hs256_token(secret, payload)),
+            Err(Refusal::Unauthorized(message)) if message == "HS256 is not accepted here"
+        ));
+
+        let empty = with(serde_json::json!({ "type": "jwt", "hs256_secret": "" }));
+        assert!(matches!(empty(&hs256_token("", payload)), Ok(Some(name)) if name == "jwt:k"));
     }
 
     #[test]

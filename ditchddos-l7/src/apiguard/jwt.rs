@@ -173,7 +173,7 @@ struct Header {
 
 /// What a token is checked against.
 pub struct Expect<'a> {
-    pub hs256_secret: Option<&'a str>,
+    pub hs256_key: Option<&'a hmac::Key>,
     pub jwks_url: Option<&'a str>,
     pub issuer: Option<&'a str>,
     pub audience: Option<&'a str>,
@@ -208,9 +208,8 @@ pub fn verify(token: &str, expect: &Expect<'_>, now: u64) -> Result<String, Stri
 
     match header.alg.as_str() {
         "HS256" => {
-            let secret = expect.hs256_secret.ok_or("HS256 is not accepted here")?;
-            let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
-            hmac::verify(&key, signed.as_bytes(), &signature_bytes)
+            let key = expect.hs256_key.ok_or("HS256 is not accepted here")?;
+            hmac::verify(key, signed.as_bytes(), &signature_bytes)
                 .map_err(|_| "bad signature".to_string())?;
         }
         "RS256" | "ES256" => {
@@ -291,9 +290,9 @@ mod tests {
         URL_SAFE_NO_PAD.encode(bytes)
     }
 
-    fn expect<'a>(url: Option<&'a str>, secret: Option<&'a str>) -> Expect<'a> {
+    fn expect<'a>(url: Option<&'a str>, key: Option<&'a hmac::Key>) -> Expect<'a> {
         Expect {
-            hs256_secret: secret,
+            hs256_key: key,
             jwks_url: url,
             issuer: Some("https://issuer.example"),
             audience: Some("shop"),
@@ -389,23 +388,18 @@ mod tests {
             signed.as_bytes(),
         );
         let token = format!("{signed}.{}", b64(tag.as_ref()));
+        let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
+        let other = hmac::Key::new(hmac::HMAC_SHA256, b"another-secret-of-thirty-two-bytes");
         assert_eq!(
-            verify(&token, &expect(None, Some(secret)), 1).unwrap_err(),
+            verify(&token, &expect(None, Some(&key)), 1).unwrap_err(),
             "no expiry"
         );
         let lenient = Expect {
             require_exp: false,
-            ..expect(None, Some(secret))
+            ..expect(None, Some(&key))
         };
         assert_eq!(verify(&token, &lenient, 1).unwrap(), "k");
-        assert!(
-            verify(
-                &token,
-                &expect(None, Some("another-secret-of-thirty-two-bytes")),
-                1
-            )
-            .is_err()
-        );
+        assert!(verify(&token, &expect(None, Some(&other)), 1).is_err());
         assert!(
             verify(&token, &expect(Some("https://k"), None), 1).is_err(),
             "HS256 without a secret"

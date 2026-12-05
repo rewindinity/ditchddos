@@ -88,12 +88,12 @@ L23 enum Refusal
 L31 impl Refusal
   L33 const fn status(&self) -> StatusCode
 L67 (crate) struct CompiledApi
-L76 impl CompiledApi
-  L77 (crate) fn new(domain: &DomainConfig) -> Self
-L381 struct ApiFilter
-L383 impl WafRule for ApiFilter
-L422 async fn inspect_body(req: Request<ReqBody>, ctx: &RequestContext) -> Result<Request<ReqBody>, Box<(Response<RespBody>, WafDecision)>>
-L490 fn spawn_jwks_refresh(engine: crate::config::ConfigEngine) -> tokio::task::JoinHandle<()>
+L77 impl CompiledApi
+  L78 (crate) fn new(domain: &DomainConfig) -> Self
+L392 struct ApiFilter
+L394 impl WafRule for ApiFilter
+L433 async fn inspect_body(req: Request<ReqBody>, ctx: &RequestContext) -> Result<Request<ReqBody>, Box<(Response<RespBody>, WafDecision)>>
+L501 fn spawn_jwks_refresh(engine: crate::config::ConfigEngine) -> tokio::task::JoinHandle<()>
 
 ### ditchddos-l7/src/apiguard/openapi.rs
 L14 fn import(document: &[u8]) -> Result<Vec<ApiEndpoint>, String>
