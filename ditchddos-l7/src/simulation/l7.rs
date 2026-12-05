@@ -69,8 +69,8 @@ pub struct Target {
     pub loopback: bool,
 }
 
-fn source(target: &Target, check: Check, connection: usize) -> Option<IpAddr> {
-    if !target.loopback || !target.http.ip().is_loopback() {
+fn source(target: &Target, addr: SocketAddr, check: Check, connection: usize) -> Option<IpAddr> {
+    if !target.loopback || !addr.is_ipv4() || !addr.ip().is_loopback() {
         return None;
     }
     let low = u8::try_from(connection % 250 + 2).unwrap_or(2);
@@ -88,7 +88,7 @@ async fn connect(
     } else {
         TcpSocket::new_v6()?
     };
-    if let Some(ip) = source(target, check, connection) {
+    if let Some(ip) = source(target, addr, check, connection) {
         socket.bind(SocketAddr::new(ip, 0))?;
     }
     tokio::time::timeout(Duration::from_secs(5), socket.connect(addr))
@@ -205,6 +205,12 @@ fn frame(out: &mut Vec<u8>, kind: u8, flags: u8, stream: u32, payload: &[u8]) {
     out.extend_from_slice(payload);
 }
 
+fn reset_burst(out: &mut Vec<u8>, stream_id: u32, block: &[u8]) {
+    out.clear();
+    frame(out, 1, 0x05, stream_id, block);
+    frame(out, 3, 0, stream_id, &8u32.to_be_bytes());
+}
+
 /// `GET /` with a literal `:authority`, none of it indexed.
 fn request_block(host: &str) -> Vec<u8> {
     let mut out = vec![0x82, 0x87, 0x84, 0x01];
@@ -282,13 +288,12 @@ async fn rapid_reset(target: &Target, stop: &watch::Receiver<bool>) -> (Outcome,
     let mut sent = 0u32;
     let mut stream_id = 1u32;
     let pace = Duration::from_secs(1) / MAX_RATE;
+    let mut burst = Vec::with_capacity(2 * 9 + block.len() + 4);
     while start.elapsed() < Duration::from_secs(MAX_SECS - 10) && !stopped(stop) {
         if watcher.is_finished() {
             break;
         }
-        let mut burst = Vec::new();
-        frame(&mut burst, 1, 0x05, stream_id, &block);
-        frame(&mut burst, 3, 0, stream_id, &8u32.to_be_bytes());
+        reset_burst(&mut burst, stream_id, &block);
         if writer.write_all(&burst).await.is_err() {
             break;
         }
@@ -460,21 +465,52 @@ mod tests {
             host: "a.test".into(),
             loopback: true,
         };
+        let http = target.http;
         assert_eq!(
-            source(&target, Check::Bot, 3),
+            source(&target, http, Check::Bot, 3),
             Some("127.77.4.5".parse().unwrap())
         );
         assert_ne!(
-            source(&target, Check::Slowloris, 0),
-            source(&target, Check::SlowBody, 0)
+            source(&target, http, Check::Slowloris, 0),
+            source(&target, http, Check::SlowBody, 0)
         );
+        let v6 = "[::1]:443".parse().unwrap();
+        assert_eq!(source(&target, v6, Check::Bot, 3), None);
         let remote = Target {
             http: "192.0.2.1:80".parse().unwrap(),
             ..target
         };
-        assert_eq!(source(&remote, Check::Bot, 3), None);
+        assert_eq!(source(&remote, remote.http, Check::Bot, 3), None);
         let mut out = Vec::new();
         frame(&mut out, 3, 0, 5, &8u32.to_be_bytes());
         assert_eq!(out, [0, 0, 4, 3, 0, 0, 0, 0, 5, 0, 0, 0, 8]);
+    }
+
+    #[test]
+    fn a_reused_reset_burst_matches_a_fresh_one() {
+        let block = request_block("a.test");
+        let mut fresh = Vec::new();
+        frame(&mut fresh, 1, 0x05, 7, &block);
+        frame(&mut fresh, 3, 0, 7, &8u32.to_be_bytes());
+        let mut reused = Vec::new();
+        reset_burst(&mut reused, 5, &block);
+        reset_burst(&mut reused, 7, &block);
+        assert_eq!(reused, fresh);
+    }
+
+    #[tokio::test]
+    async fn an_ipv6_loopback_listener_is_reached() {
+        // Hosts without IPv6 loopback have nothing to check.
+        let Ok(listener) = tokio::net::TcpListener::bind("[::1]:0").await else {
+            return;
+        };
+        let addr = listener.local_addr().unwrap();
+        let target = Target {
+            http: addr,
+            https: None,
+            host: "a.test".into(),
+            loopback: true,
+        };
+        assert!(connect(&target, addr, Check::Bot, 0).await.is_ok());
     }
 }
