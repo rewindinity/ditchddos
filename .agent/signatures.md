@@ -2418,18 +2418,18 @@ L49 (crate) fn copied_worker_files(base: &Path) -> Option<ClusterTlsConfig>
 L80 (crate) fn generate(base: &Path, worker_hosts: &[String]) -> Result<ClusterFiles, String>
 
 ### ditchddos-l7/src/setup/console.rs
-L19 trait Console
-  L21 fn line(&mut self, prompt: &str) -> io::Result<Option<String>>
-  L23 fn secret(&mut self, prompt: &str) -> io::Result<Option<String>>
-  L24 fn say(&mut self, text: &str)
-L27 struct Terminal
-L29 impl Terminal
-  L31 fn is_interactive() -> bool
-L48 impl Console for Terminal
-L62 struct EchoOff
-L67 impl EchoOff
-  L69 fn new() -> Self
-L803 async fn run<C: Console>(console: &mut C, base: &DitchConfig, mode_hint: Option<OperatingMode>, layout: &DirectoryLayout, discord: &Discord) -> Step<Option<Applied>>
+L20 trait Console
+  L22 fn line(&mut self, prompt: &str) -> io::Result<Option<String>>
+  L24 fn secret(&mut self, prompt: &str) -> io::Result<Option<String>>
+  L25 fn say(&mut self, text: &str)
+L28 struct Terminal
+L30 impl Terminal
+  L32 fn is_interactive() -> bool
+L49 impl Console for Terminal
+L63 struct EchoOff
+L68 impl EchoOff
+  L70 fn new() -> Self
+L804 async fn run<C: Console>(console: &mut C, base: &DitchConfig, mode_hint: Option<OperatingMode>, layout: &DirectoryLayout, discord: &Discord) -> Step<Option<Applied>>
 
 ### ditchddos-l7/src/setup/detect.rs
 L12 struct Detected
@@ -2442,9 +2442,10 @@ L130 async fn test_postgres(url: &str) -> Result<PostgresCheck, String>
 
 ### ditchddos-l7/src/setup/mod.rs
 L21 fn needs_setup(config_path: &Path) -> Result<bool, String>
-L31 fn write_config(layout: &DirectoryLayout, config: &DitchConfig) -> Result<(), String>
-L82 async fn first_run(args: &CliArgs, setup_bind: SocketAddr) -> Result<(), String>
-L114 async fn command(args: &CliArgs, setup: &SetupArgs) -> Result<(), String>
+L31 (crate) async fn apply_off_runtime(answers: &SetupAnswers, base: &DitchConfig, layout: &DirectoryLayout) -> Result<Applied, String>
+L43 fn write_config(layout: &DirectoryLayout, config: &DitchConfig) -> Result<(), String>
+L94 async fn first_run(args: &CliArgs, setup_bind: SocketAddr) -> Result<(), String>
+L126 async fn command(args: &CliArgs, setup: &SetupArgs) -> Result<(), String>
 
 ### ditchddos-l7/src/setup/web.rs
 L35 const TOKEN_FILE: &str

@@ -27,6 +27,18 @@ pub fn needs_setup(config_path: &Path) -> Result<bool, String> {
         .map_err(|err| err.to_string())
 }
 
+/// `apply` may generate the cluster CA and write its key files.
+pub(crate) async fn apply_off_runtime(
+    answers: &SetupAnswers,
+    base: &DitchConfig,
+    layout: &DirectoryLayout,
+) -> Result<Applied, String> {
+    let (answers, base, layout) = (answers.clone(), base.clone(), layout.clone());
+    tokio::task::spawn_blocking(move || answers.apply(&base, &layout))
+        .await
+        .map_err(|err| err.to_string())?
+}
+
 /// Writes `config.json` (`0600`). A password set here replaces the generated first one.
 pub fn write_config(layout: &DirectoryLayout, config: &DitchConfig) -> Result<(), String> {
     ConfigEngine::write_file(layout.config_file(), config).map_err(|err| err.to_string())?;
@@ -266,6 +278,36 @@ mod tests {
         assert_eq!(needs_setup(&path), Ok(true));
         std::fs::write(&path, "{ broken").expect("write");
         assert!(needs_setup(&path).is_err());
+    }
+
+    #[tokio::test]
+    async fn applying_off_the_runtime_gives_what_apply_gives() {
+        let tmp = TempDir::new().expect("tempdir");
+        let layout = DirectoryLayout::new(tmp.path());
+        layout.ensure_directories().expect("dirs");
+        let base = DitchConfig::default();
+        let mut answers = SetupAnswers::from_config(&base, None);
+        answers.role = RoleMode::WafOnly;
+        let without_secret = |applied: Applied| DitchConfig {
+            server_secret_key: String::new(),
+            ..applied.config
+        };
+        let direct = answers.apply(&base, &layout).map(without_secret);
+        let off = apply_off_runtime(&answers, &base, &layout)
+            .await
+            .map(without_secret);
+        assert!(direct.is_ok(), "{direct:?}");
+        assert_eq!(off, direct);
+
+        let mut broken = answers.clone();
+        broken.panel.bind = "not an address".to_string();
+        broken.role = RoleMode::PanelOnly;
+        let direct = broken.apply(&base, &layout).map(drop);
+        assert!(direct.is_err());
+        assert_eq!(
+            apply_off_runtime(&broken, &base, &layout).await.map(drop),
+            direct
+        );
     }
 
     #[tokio::test]
