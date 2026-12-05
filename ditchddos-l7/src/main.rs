@@ -901,7 +901,7 @@ fn spawn_reload_on_sighup(
     let check: Arc<ConfigCheck> = Arc::new(move |config| check_config(config, &layout, mode));
     tokio::spawn(async move {
         while sighup.recv().await.is_some() {
-            match config_engine.reload(check.as_ref()).await {
+            match config_engine.reload(&check).await {
                 Ok(applied) => {
                     info!("Reloaded the configuration on SIGHUP");
                     if let Some(refresh) = late_refresh.get() {

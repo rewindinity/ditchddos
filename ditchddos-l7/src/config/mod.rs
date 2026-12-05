@@ -389,13 +389,10 @@ impl ConfigEngine {
     /// the active configuration unless what was read passes `check`.
     /// Publishes nothing when what was read equals the active configuration, so that unchanged
     /// state derived from it is not rebuilt.
-    pub async fn reload(&self, check: &ConfigCheck) -> Result<Arc<DitchConfig>, ConfigError> {
+    pub async fn reload(&self, check: &Arc<ConfigCheck>) -> Result<Arc<DitchConfig>, ConfigError> {
         let path = self.config_path.clone();
         let disk = Arc::new(Self::off_runtime(move || Self::read_from_disk(&path)).await?);
-        check(&disk).map_err(|message| ConfigError::Invalid {
-            origin: "config.json",
-            message,
-        })?;
+        Self::check_off_runtime(check, &disk, "config.json").await?;
 
         let next = match disk
             .database_config_url
@@ -406,12 +403,8 @@ impl ConfigEngine {
                 let store = PostgresConfigStore::new(url);
                 match store.fetch_config(&disk.node_id).await? {
                     Some(remote) => {
-                        let remote = remote.for_node_from_database(&disk);
-                        check(&remote).map_err(|message| ConfigError::Invalid {
-                            origin: "ditch_configs",
-                            message,
-                        })?;
-                        let remote = Arc::new(remote);
+                        let remote = Arc::new(remote.for_node_from_database(&disk));
+                        Self::check_off_runtime(check, &remote, "ditch_configs").await?;
                         if remote != disk {
                             self.write_off_runtime(&remote).await?;
                         }
@@ -442,6 +435,19 @@ impl ConfigEngine {
             .map_err(|err| ConfigError::FileTask(err.to_string()))?
     }
 
+    /// `check_config` reads TLS, IP set and ban files.
+    async fn check_off_runtime(
+        check: &Arc<ConfigCheck>,
+        config: &Arc<DitchConfig>,
+        origin: &'static str,
+    ) -> Result<(), ConfigError> {
+        let (check, config) = (Arc::clone(check), Arc::clone(config));
+        Self::off_runtime(move || {
+            check(&config).map_err(|message| ConfigError::Invalid { origin, message })
+        })
+        .await
+    }
+
     async fn write_off_runtime(&self, config: &Arc<DitchConfig>) -> Result<(), ConfigError> {
         let (path, config) = (self.config_path.clone(), Arc::clone(config));
         Self::off_runtime(move || Self::atomic_write_to_disk(&path, &config)).await
@@ -453,7 +459,7 @@ impl ConfigEngine {
     /// since every node that follows the table holds a role that can write any node's row.
     pub async fn refresh_from_database(
         &self,
-        check: &ConfigCheck,
+        check: &Arc<ConfigCheck>,
     ) -> Result<Option<Arc<DitchConfig>>, ConfigError> {
         let current = self.snapshot();
         let Some(url) = current
@@ -473,12 +479,9 @@ impl ConfigEngine {
         if remote == *current {
             return Ok(None);
         }
-        check(&remote).map_err(|message| ConfigError::Invalid {
-            origin: "ditch_configs",
-            message,
-        })?;
-
         let shared = Arc::new(remote);
+        Self::check_off_runtime(check, &shared, "ditch_configs").await?;
+
         self.write_off_runtime(&shared).await?;
         self.publish(Arc::clone(&shared));
         info!(node_id = %shared.node_id, "Applied a changed `ditch_configs` row");
@@ -788,7 +791,8 @@ mod tests {
         changes.mark_unchanged();
 
         let held = engine.snapshot();
-        let reloaded = engine.reload(&|_| Ok(())).await.expect("reload");
+        let pass: Arc<ConfigCheck> = Arc::new(|_| Ok(()));
+        let reloaded = engine.reload(&pass).await.expect("reload");
         assert!(Arc::ptr_eq(&held, &reloaded));
         assert!(
             !changes.has_changed().expect("sender alive"),
@@ -800,9 +804,31 @@ mod tests {
             ..DitchConfig::default()
         };
         ConfigEngine::write_file(&cfg_path, &edited).expect("edit");
-        engine.reload(&|_| Ok(())).await.expect("reload");
+        engine.reload(&pass).await.expect("reload");
         assert!(changes.has_changed().expect("sender alive"));
         assert_eq!(engine.load().node_id, "edited");
+    }
+
+    #[tokio::test]
+    async fn a_reload_the_check_refuses_keeps_the_active_config() {
+        let tmp = TempDir::new().expect("tempdir");
+        let cfg_path = tmp.path().join("config.json");
+        let engine = ConfigEngine::load_or_init_local(&cfg_path).expect("init local");
+        let held = engine.snapshot();
+        let edited = DitchConfig {
+            node_id: "edited".to_string(),
+            ..DitchConfig::default()
+        };
+        ConfigEngine::write_file(&cfg_path, &edited).expect("edit");
+
+        let refuse: Arc<ConfigCheck> =
+            Arc::new(|config: &DitchConfig| Err(format!("refused {}", config.node_id)));
+        let err = engine.reload(&refuse).await.expect_err("refused");
+        assert!(
+            matches!(&err, ConfigError::Invalid { origin: "config.json", message } if message == "refused edited"),
+            "{err:?}"
+        );
+        assert!(Arc::ptr_eq(&held, &engine.snapshot()));
     }
 
     #[test]

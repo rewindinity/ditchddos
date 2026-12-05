@@ -600,12 +600,12 @@ L264 impl ConfigEngine
   L355 fn config_path(&self) -> &Path
   L360 fn save_local(&self, new_config: DitchConfig) -> Result<Arc<DitchConfig>, ConfigError>
   L371 async fn save(&self, new_config: DitchConfig) -> Result<Arc<DitchConfig>, ConfigError>
-  L392 async fn reload(&self, check: &ConfigCheck) -> Result<Arc<DitchConfig>, ConfigError>
-  L454 async fn refresh_from_database(&self, check: &ConfigCheck) -> Result<Option<Arc<DitchConfig>>, ConfigError>
-  L489 fn read_file(path: &Path) -> Result<DitchConfig, ConfigError>
-  L494 fn write_file(path: &Path, config: &DitchConfig) -> Result<(), ConfigError>
-  L517 async fn sync_with_postgres_if_configured(&self) -> Result<(), ConfigError>
-  L551 fn read_file_reporting(path: &Path) -> Result<(DitchConfig, Vec<String>), ConfigError>
+  L392 async fn reload(&self, check: &Arc<ConfigCheck>) -> Result<Arc<DitchConfig>, ConfigError>
+  L460 async fn refresh_from_database(&self, check: &Arc<ConfigCheck>) -> Result<Option<Arc<DitchConfig>>, ConfigError>
+  L492 fn read_file(path: &Path) -> Result<DitchConfig, ConfigError>
+  L497 fn write_file(path: &Path, config: &DitchConfig) -> Result<(), ConfigError>
+  L520 async fn sync_with_postgres_if_configured(&self) -> Result<(), ConfigError>
+  L554 fn read_file_reporting(path: &Path) -> Result<(DitchConfig, Vec<String>), ConfigError>
 
 ### ditchddos-l7/src/config/model/admin.rs
 L5 enum RoleMode
