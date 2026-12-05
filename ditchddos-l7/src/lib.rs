@@ -138,85 +138,17 @@ impl RuntimeContext {
 
         let config_engine = ConfigEngine::load_or_init(layout.config_file()).await?;
 
-        let maps = if xdp_active {
-            let bpf_pin_dir = config_engine.load().xdp.bpf_pin_dir.clone();
-            // A kernel whose verifier refuses the object, or an emergency detach followed by a
-            // reboot, leaves no maps. The sites stay up with L7 enforcing bans itself, which the
-            // `xdp_enforced` alert and metric report; the XDP unit restarts L7 once it attaches.
-            let opened = open_xdp_maps(&layout, &bpf_pin_dir);
-            note_xdp_unavailable(&layout, opened.as_ref().err());
-            match opened {
-                Ok(maps) => {
-                    maps.set_internal_interfaces(&config_engine.load().xdp.internal_interfaces);
-                    Some(maps)
-                }
-                Err(err) => {
-                    let marker = layout.emergency_marker();
-                    if marker.exists() {
-                        warn!(%err, "Starting without XDP while the emergency bypass is on");
-                    } else {
-                        error!(
-                            %err,
-                            bpf_pin_dir = %bpf_pin_dir.display(),
-                            "XDP is not available, so L7 starts without it: L7 rejects banned clients itself and the XDP features are off until ditchddos-xdp attaches (journalctl -u 'ditchddos-xdp@*')"
-                        );
-                    }
-                    None
-                }
-            }
-        } else {
-            info!(
-                ?mode,
-                "Running without XDP requirement (--no-xdp or --panel-only)"
-            );
-            None
-        };
+        let maps = open_xdp(&layout, &config_engine, mode, xdp_active);
         if let Some(maps) = &maps {
-            let seeding = Arc::downgrade(maps);
-            crate::supervise::spawn_critical("L7 ban reseed", async move {
-                let mut every = tokio::time::interval(xdp::L7_BAN_RESEED);
-                loop {
-                    every.tick().await;
-                    let Some(maps) = seeding.upgrade() else {
-                        return;
-                    };
-                    let _ = tokio::task::spawn_blocking(move || maps.seed_l7_bans()).await;
-                }
-            });
-            let interfaces = maps.attached();
-            for (interface, _) in interfaces
-                .iter()
-                .filter(|(_, mode)| *mode == xdp::ATTACH_GENERIC)
-            {
-                warn!(
-                    interface,
-                    "XDP runs in generic mode here, because the driver has no native support: each packet costs several times more and is dropped only after the kernel has allocated a buffer for it"
-                );
-            }
-            if interfaces.is_empty() {
-                warn!(
-                    bpf_pin_dir = %maps.pin_dir().display(),
-                    "The eBPF maps are pinned but the XDP program is not attached to any interface, so packets are not being filtered"
-                );
-            }
-            info!(
-                bpf_pin_dir = %maps.pin_dir().display(),
-                ?interfaces,
-                "Opened the pinned eBPF maps"
-            );
+            start_xdp_upkeep(maps);
         }
 
         let ip_sets = IpSetManager::load_from_layout(&layout).await?;
-        let manual_bans = bans::ManualBans::load(layout.bans_file())?;
-        let threats = threats::ThreatStore::load(layout.threats_file());
-        if mode.runs_waf() {
-            threats.spawn_worker(config_engine.clone());
-        }
-        let under_attack = under_attack::UnderAttack::load(
-            layout.under_attack_file(),
-            layout.under_attack_local_file(),
-        )?;
-        under_attack.refresh(&config_engine.snapshot(), challenge::unix_now());
+        let Stores {
+            manual_bans,
+            threats,
+            under_attack,
+        } = open_stores(&layout, &config_engine, mode)?;
 
         let quic_cids = xdp::quic::QuicCidKeys::new(maps.clone());
         let feeds = feeds::Feeds::new(
@@ -226,27 +158,16 @@ impl RuntimeContext {
             mode,
             maps.clone(),
         );
-        let bans = match maps {
-            Some(maps) => {
-                XdpManager::new(
-                    Arc::clone(&maps),
-                    config_engine.clone(),
-                    ip_sets.clone(),
-                    manual_bans.clone(),
-                )
-                .with_under_attack(under_attack.clone())
-                .start()
-                .await?;
-                xdp::SynProxyController::new(Arc::clone(&maps), config_engine.clone(), mode)
-                    .with_under_attack(under_attack.clone())
-                    .start();
-                xdp::FirewallController::new(Arc::clone(&maps), config_engine.clone(), mode)
-                    .start();
-                xdp::spawn_offload(Arc::clone(&maps), config_engine.clone(), ip_sets.clone());
-                BanBackend::Xdp(maps)
-            }
-            None => BanBackend::Memory(BanTable::default()),
-        };
+        // Last: the XDP manager syncs the IP sets, manual bans and Under Attack state into the maps.
+        let bans = start_ban_backend(
+            maps,
+            &config_engine,
+            &ip_sets,
+            &manual_bans,
+            &under_attack,
+            mode,
+        )
+        .await?;
         restore_ban_snapshot(&layout, &bans).await;
         let error_pages = ErrorPages::new(layout.templates_errors_dir());
 
@@ -298,6 +219,140 @@ impl RuntimeContext {
             Err(err) => warn!(%err, "The ban snapshot task failed"),
         }
     }
+}
+
+fn open_xdp(
+    layout: &DirectoryLayout,
+    config_engine: &ConfigEngine,
+    mode: OperatingMode,
+    xdp_active: bool,
+) -> Option<Arc<XdpMaps>> {
+    if xdp_active {
+        let bpf_pin_dir = config_engine.load().xdp.bpf_pin_dir.clone();
+        // A kernel whose verifier refuses the object, or an emergency detach followed by a
+        // reboot, leaves no maps. The sites stay up with L7 enforcing bans itself, which the
+        // `xdp_enforced` alert and metric report; the XDP unit restarts L7 once it attaches.
+        let opened = open_xdp_maps(layout, &bpf_pin_dir);
+        note_xdp_unavailable(layout, opened.as_ref().err());
+        match opened {
+            Ok(maps) => {
+                maps.set_internal_interfaces(&config_engine.load().xdp.internal_interfaces);
+                Some(maps)
+            }
+            Err(err) => {
+                let marker = layout.emergency_marker();
+                if marker.exists() {
+                    warn!(%err, "Starting without XDP while the emergency bypass is on");
+                } else {
+                    error!(
+                        %err,
+                        bpf_pin_dir = %bpf_pin_dir.display(),
+                        "XDP is not available, so L7 starts without it: L7 rejects banned clients itself and the XDP features are off until ditchddos-xdp attaches (journalctl -u 'ditchddos-xdp@*')"
+                    );
+                }
+                None
+            }
+        }
+    } else {
+        info!(
+            ?mode,
+            "Running without XDP requirement (--no-xdp or --panel-only)"
+        );
+        None
+    }
+}
+
+fn start_xdp_upkeep(maps: &Arc<XdpMaps>) {
+    let seeding = Arc::downgrade(maps);
+    crate::supervise::spawn_critical("L7 ban reseed", async move {
+        let mut every = tokio::time::interval(xdp::L7_BAN_RESEED);
+        loop {
+            every.tick().await;
+            let Some(maps) = seeding.upgrade() else {
+                return;
+            };
+            let _ = tokio::task::spawn_blocking(move || maps.seed_l7_bans()).await;
+        }
+    });
+    let interfaces = maps.attached();
+    for (interface, _) in interfaces
+        .iter()
+        .filter(|(_, mode)| *mode == xdp::ATTACH_GENERIC)
+    {
+        warn!(
+            interface,
+            "XDP runs in generic mode here, because the driver has no native support: each packet costs several times more and is dropped only after the kernel has allocated a buffer for it"
+        );
+    }
+    if interfaces.is_empty() {
+        warn!(
+            bpf_pin_dir = %maps.pin_dir().display(),
+            "The eBPF maps are pinned but the XDP program is not attached to any interface, so packets are not being filtered"
+        );
+    }
+    info!(
+        bpf_pin_dir = %maps.pin_dir().display(),
+        ?interfaces,
+        "Opened the pinned eBPF maps"
+    );
+}
+
+struct Stores {
+    manual_bans: bans::ManualBans,
+    threats: threats::ThreatStore,
+    under_attack: under_attack::UnderAttack,
+}
+
+fn open_stores(
+    layout: &DirectoryLayout,
+    config_engine: &ConfigEngine,
+    mode: OperatingMode,
+) -> Result<Stores, BootstrapError> {
+    let manual_bans = bans::ManualBans::load(layout.bans_file())?;
+    let threats = threats::ThreatStore::load(layout.threats_file());
+    if mode.runs_waf() {
+        threats.spawn_worker(config_engine.clone());
+    }
+    let under_attack = under_attack::UnderAttack::load(
+        layout.under_attack_file(),
+        layout.under_attack_local_file(),
+    )?;
+    under_attack.refresh(&config_engine.snapshot(), challenge::unix_now());
+    Ok(Stores {
+        manual_bans,
+        threats,
+        under_attack,
+    })
+}
+
+async fn start_ban_backend(
+    maps: Option<Arc<XdpMaps>>,
+    config_engine: &ConfigEngine,
+    ip_sets: &IpSetManager,
+    manual_bans: &bans::ManualBans,
+    under_attack: &under_attack::UnderAttack,
+    mode: OperatingMode,
+) -> Result<BanBackend, BootstrapError> {
+    Ok(match maps {
+        Some(maps) => {
+            XdpManager::new(
+                Arc::clone(&maps),
+                config_engine.clone(),
+                ip_sets.clone(),
+                manual_bans.clone(),
+            )
+            .with_under_attack(under_attack.clone())
+            .start()
+            .await?;
+            xdp::SynProxyController::new(Arc::clone(&maps), config_engine.clone(), mode)
+                .with_under_attack(under_attack.clone())
+                .start();
+            xdp::FirewallController::new(Arc::clone(&maps), config_engine.clone(), mode).start();
+            xdp::spawn_offload(Arc::clone(&maps), config_engine.clone(), ip_sets.clone());
+            BanBackend::Xdp(maps)
+        }
+        None => BanBackend::Memory(BanTable::default()),
+    })
 }
 
 fn open_xdp_maps(

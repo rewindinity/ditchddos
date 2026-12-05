@@ -1414,7 +1414,7 @@ L91 enum BootstrapError
 L112 struct RuntimeContext
 L130 impl RuntimeContext
   L132 async fn bootstrap(args: &CliArgs) -> Result<Self, BootstrapError>
-  L280 async fn save_ban_snapshot(&self)
+  L201 async fn save_ban_snapshot(&self)
 
 ### ditchddos-l7/src/metrics/catalog.rs
 L5 struct Family
