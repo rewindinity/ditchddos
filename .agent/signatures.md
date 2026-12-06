@@ -1329,27 +1329,27 @@ L154 fn parse_cidr_entry(entry: &str) -> Option<IpNetwork>
 ### ditchddos-l7/src/ipset/snapshot.rs
 L9 enum IpSetCategory
 L21 struct IpSetInfo
-L102 struct IpSetSnapshot
-L113 impl IpSetSnapshot
-  L147 fn with_agents(mut self, agents: std::sync::Arc<crate::agents::AgentSnapshot>) -> Self
-  L153 fn agents(&self) -> &crate::agents::AgentSnapshot
-  L227 fn lookup(&self, ip: IpAddr) -> IpSetLookup<'_>
-  L240 const fn generation(&self) -> u64
-  L245 fn sets(&self) -> &[IpSetInfo]
-  L251 fn prefix_counts(&self) -> (usize, usize)
-L267 struct IpSetLookup<'a>
-L272 impl<'a> IpSetLookup<'a>
-  L277 fn country(&self) -> Option<&'a str>
-  L286 fn asn(&self) -> Option<&'a str>
-  L292 fn asn_sets(&self) -> impl Iterator<Item = &'a IpSetInfo> + use<'a>
-  L302 fn is_malicious(&self) -> bool
-  L308 fn is_uptime_monitor(&self) -> bool
-  L314 fn is_verified_bot(&self) -> bool
-  L321 const fn bots_known(&self) -> bool
-  L326 fn agents(&self) -> &'a crate::agents::AgentSnapshot
-  L330 fn sets(&self) -> impl Iterator<Item = &'a IpSetInfo> + use<'a>
-  L340 fn contains(&self, name: &str) -> bool
-L346 (crate) fn strip_cidr_suffix(name: &str) -> &str
+L135 struct IpSetSnapshot
+L146 impl IpSetSnapshot
+  L180 fn with_agents(mut self, agents: std::sync::Arc<crate::agents::AgentSnapshot>) -> Self
+  L186 fn agents(&self) -> &crate::agents::AgentSnapshot
+  L259 fn lookup(&self, ip: IpAddr) -> IpSetLookup<'_>
+  L272 const fn generation(&self) -> u64
+  L277 fn sets(&self) -> &[IpSetInfo]
+  L283 fn prefix_counts(&self) -> (usize, usize)
+L299 struct IpSetLookup<'a>
+L304 impl<'a> IpSetLookup<'a>
+  L309 fn country(&self) -> Option<&'a str>
+  L318 fn asn(&self) -> Option<&'a str>
+  L324 fn asn_sets(&self) -> impl Iterator<Item = &'a IpSetInfo> + use<'a>
+  L334 fn is_malicious(&self) -> bool
+  L340 fn is_uptime_monitor(&self) -> bool
+  L346 fn is_verified_bot(&self) -> bool
+  L353 const fn bots_known(&self) -> bool
+  L358 fn agents(&self) -> &'a crate::agents::AgentSnapshot
+  L362 fn sets(&self) -> impl Iterator<Item = &'a IpSetInfo> + use<'a>
+  L372 fn contains(&self, name: &str) -> bool
+L378 (crate) fn strip_cidr_suffix(name: &str) -> &str
 
 ### ditchddos-l7/src/layout.rs
 L8 const DEFAULT_BPF_PIN_DIR: &str
@@ -2485,6 +2485,7 @@ L145 struct StaticFileServer
 L147 impl StaticFileServer
   L149 const fn new() -> Self
   L153 async fn serve(&self, req: &Request<ReqBody>, domain_cfg: &DomainConfig, root_dir: &Path, client: std::net::IpAddr) -> Response<RespBody>
+  L166 (crate) async fn serve_encoded(&self, req: &Request<ReqBody>, domain_cfg: &DomainConfig, root_dir: &Path, client: std::net::IpAddr, gzip: bool) -> Response<RespBody>
 
 ### ditchddos-l7/src/striped.rs
 L27 (crate) struct Striped<const N: usize>
@@ -2504,8 +2505,10 @@ L93 async fn failed() -> &'static str
 L105 fn ready(status: &str)
 L110 fn stopping()
 L117 fn spawn_watchdog() -> Option<JoinHandle<()>>
-L142 fn spawn_memory_trim()
-L163 fn spawn_memory_trim()
+L143 fn limit_malloc_arenas()
+L156 fn limit_malloc_arenas()
+L162 fn spawn_memory_trim()
+L183 fn spawn_memory_trim()
 
 ### ditchddos-l7/src/telemetry/aggregate.rs
 L18 struct Counters

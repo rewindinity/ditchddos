@@ -21,3 +21,10 @@ the panel) before updating.
   callers.
 - To v0.0.4: includes the v0.0.3 fix for nodes with more IPv6 prefixes in XDP than one batch read
   returns (the walk restarted for ever: memory and CPU climbed until the node was restarted).
+- To v0.0.4: L7 limits glibc to one memory arena per CPU core it may use, so memory a flood left
+  behind goes back to the system; a node a minute after the stress run's floods holds about a
+  quarter less. Nothing needs doing. To choose another limit, set `MALLOC_ARENA_MAX` (or the
+  `glibc.malloc.arena_max` tunable) in a drop-in for `ditchddos.service`; L7 then leaves it alone.
+- To v0.0.4: a static file of up to 64 KiB is gzip-compressed once while it stays in memory instead
+  of for every response, at gzip level 6 instead of 4, so responses are a little smaller. Headers
+  (`Content-Encoding`, `Vary`, the weak `ETag`) are as before.

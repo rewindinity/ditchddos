@@ -131,7 +131,7 @@ pub(super) fn write_list(
     let mut failed = None;
     set.for_each_network(|network| {
         if failed.is_none()
-            && let Err(err) = writeln!(out, "{network}")
+            && let Err(err) = write_network(&mut out, network)
         {
             failed = Some(err);
         }
@@ -145,6 +145,41 @@ pub(super) fn write_list(
     commit(&part, path)
 }
 
+/// One line, as `Display` writes it. IPv4 skips the formatting machinery, which was most of the
+/// cost of writing a list of millions of addresses.
+fn write_network(out: &mut impl Write, network: ip_network::IpNetwork) -> io::Result<()> {
+    let ip_network::IpNetwork::V4(v4) = network else {
+        return writeln!(out, "{network}");
+    };
+    let mut line = [0u8; "255.255.255.255/32\n".len()];
+    let mut len = 0;
+    for (position, octet) in v4.network_address().octets().into_iter().enumerate() {
+        if position > 0 {
+            line[len] = b'.';
+            len += 1;
+        }
+        len += push_decimal(&mut line[len..], octet);
+    }
+    line[len] = b'/';
+    len += 1;
+    len += push_decimal(&mut line[len..], v4.netmask());
+    line[len] = b'\n';
+    out.write_all(&line[..=len])
+}
+
+fn push_decimal(into: &mut [u8], value: u8) -> usize {
+    let digits = [value / 100, value / 10 % 10, value % 10];
+    let skip = match value {
+        100.. => 0,
+        10.. => 1,
+        _ => 2,
+    };
+    for (slot, digit) in into.iter_mut().zip(&digits[skip..]) {
+        *slot = b'0' + digit;
+    }
+    3 - skip
+}
+
 pub(super) fn copy_into_place(from: &Path, to: &Path) -> io::Result<()> {
     let (part, mut file) = open_part(to, false)?;
     io::copy(&mut File::open(from)?, &mut file)?;
@@ -156,6 +191,41 @@ pub(super) fn copy_into_place(from: &Path, to: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lines_are_written_as_display_writes_them() {
+        let samples = [
+            "0.0.0.0/0",
+            "1.2.3.4/32",
+            "9.10.99.100/31",
+            "100.64.0.0/10",
+            "255.255.255.255/32",
+            "192.168.10.0/24",
+            "2001:db8::/32",
+            "::1/128",
+        ];
+        for sample in samples {
+            let network: ip_network::IpNetwork = sample.parse().expect("network");
+            let mut written = Vec::new();
+            write_network(&mut written, network).expect("write");
+            assert_eq!(
+                String::from_utf8(written).expect("utf-8"),
+                format!("{network}\n")
+            );
+        }
+        for octet in 0..=255u8 {
+            let network = ip_network::IpNetwork::V4(
+                ip_network::Ipv4Network::new(std::net::Ipv4Addr::new(octet, octet, 0, octet), 32)
+                    .expect("network"),
+            );
+            let mut written = Vec::new();
+            write_network(&mut written, network).expect("write");
+            assert_eq!(
+                String::from_utf8(written).expect("utf-8"),
+                format!("{network}\n")
+            );
+        }
+    }
 
     #[test]
     fn timestamps_format_as_rfc3339() {

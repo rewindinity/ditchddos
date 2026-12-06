@@ -108,7 +108,7 @@ pub(super) struct AntiBotPolicy {
     ai_scrapers: WafVerdict,
     cli_tools: WafVerdict,
     ja4_mismatch: WafVerdict,
-    tool_stacks: HashSet<String>,
+    tool_stacks: HashSet<String, foldhash::fast::RandomState>,
 }
 
 impl AntiBotPolicy {

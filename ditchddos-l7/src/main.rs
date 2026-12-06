@@ -24,6 +24,7 @@ type LateRefresh = Arc<OnceLock<NodeRefresh>>;
 const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
 
 fn main() -> Result<ExitCode> {
+    ditchddos_l7::supervise::limit_malloc_arenas();
     let args = CliArgs::parse();
     init_logging(&args);
     ditchddos_l7::supervise::install_panic_hook();

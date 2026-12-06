@@ -85,7 +85,8 @@ pub(crate) async fn execute_optimized_request(
     };
 
     let (Some(rule), Some(rule_path)) = (matched_rule, rule_path) else {
-        let mut resp = forward_to_origin(req, ctx, domain_cfg, proxy, static_host).await;
+        let mut resp =
+            forward_uncached(req, ctx, domain_cfg, proxy, static_host, client_wants_gzip).await;
         extract_and_strip_cache_tags(resp.headers_mut());
         return maybe_gzip_response_stream(
             resp,
@@ -100,7 +101,8 @@ pub(crate) async fn execute_optimized_request(
     if rule.action == CacheAction::Bypass
         || should_bypass_on_cookies(req.headers(), &rule.bypass_on_cookies)
     {
-        let mut resp = forward_to_origin(req, ctx, domain_cfg, proxy, static_host).await;
+        let mut resp =
+            forward_uncached(req, ctx, domain_cfg, proxy, static_host, client_wants_gzip).await;
         extract_and_strip_cache_tags(resp.headers_mut());
         resp.headers_mut()
             .insert(X_CACHE, HeaderValue::from_static("BYPASS"));
@@ -487,11 +489,24 @@ async fn forward_to_origin(
     proxy: &ReverseProxy,
     static_host: &StaticFileServer,
 ) -> Response<RespBody> {
+    forward_uncached(req, ctx, domain_cfg, proxy, static_host, false).await
+}
+
+/// `gzip` lets a static file arrive already encoded, which only a response that bypasses the
+/// cache may: the cache stores what the origin sent.
+async fn forward_uncached(
+    req: Request<ReqBody>,
+    ctx: &RequestContext,
+    domain_cfg: &DomainConfig,
+    proxy: &ReverseProxy,
+    static_host: &StaticFileServer,
+    gzip: bool,
+) -> Response<RespBody> {
     match &domain_cfg.mode {
         DomainMode::Proxy(_) => proxy.forward(req, ctx).await,
         DomainMode::Static { root_dir } => {
             static_host
-                .serve(&req, domain_cfg, root_dir, ctx.client_ip())
+                .serve_encoded(&req, domain_cfg, root_dir, ctx.client_ip(), gzip)
                 .await
         }
     }

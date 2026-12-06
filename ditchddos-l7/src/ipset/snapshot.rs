@@ -67,6 +67,39 @@ impl Chain {
     }
 }
 
+/// The membership of a prefix listed by `group` under `parent`.
+fn chain_of(
+    parent: Option<&Chain>,
+    group: &[(IpNetwork, usize)],
+    sets: &[IpSetInfo],
+    names_as: &[bool],
+) -> Chain {
+    let mut membership = parent.cloned().unwrap_or_default();
+    let mut own_country = None;
+    let mut own_asn = Vec::new();
+    for &(_, set) in group {
+        let category = sets[set].category;
+        match category {
+            IpSetCategory::GeoIp => {
+                own_country.get_or_insert(set);
+            }
+            IpSetCategory::Asn => own_asn.push(set),
+            _ => {}
+        }
+        membership.add(set, category);
+    }
+    if own_country.is_some() {
+        membership.country = own_country;
+    }
+    if !own_asn.is_empty() {
+        own_asn.sort_unstable();
+        own_asn.dedup();
+        membership.asn = own_asn.iter().copied().find(|&set| names_as[set]);
+        membership.asn_sets = own_asn;
+    }
+    membership
+}
+
 /// [`Chain`] as stored: `u32` indices and exact-size slices keep the lookup's working set small.
 #[derive(Debug)]
 struct Membership {
@@ -160,9 +193,15 @@ impl IpSetSnapshot {
             .iter()
             .map(|set| super::asn_number(&set.name).is_some())
             .collect();
-        let mut interned: HashMap<Chain, u32> = HashMap::new();
+        let mut interned: HashMap<Chain, u32, foldhash::fast::RandomState> = HashMap::default();
+        // Indexed like `memberships`, as the parents of the prefixes inside them.
+        let mut chains: Vec<Chain> = Vec::new();
+        // Nearly every prefix of a large list is listed by one set under a chain seen before, so
+        // its membership is known without being built.
+        let mut single: HashMap<(Option<u32>, usize), u32, foldhash::fast::RandomState> =
+            HashMap::default();
         // At most one open prefix per length: 33 for IPv4 and 129 for IPv6.
-        let mut ancestors: Vec<(IpNetwork, Chain)> = Vec::with_capacity(129);
+        let mut ancestors: Vec<(IpNetwork, u32)> = Vec::with_capacity(129);
 
         for group in entries.chunk_by(|a, b| a.0 == b.0) {
             let network = group[0].0;
@@ -172,14 +211,8 @@ impl IpSetSnapshot {
             {
                 ancestors.pop();
             }
+            let parent = ancestors.last().map(|(_, index)| *index);
 
-            let mut membership = ancestors
-                .last()
-                .map(|(_, parent)| parent.clone())
-                .unwrap_or_default();
-
-            let mut own_country = None;
-            let mut own_asn = Vec::new();
             for &(_, set) in group {
                 let info = &mut self.sets[set];
                 if network.is_ipv4() {
@@ -187,37 +220,36 @@ impl IpSetSnapshot {
                 } else {
                     info.ipv6_prefixes += 1;
                 }
-                match info.category {
-                    IpSetCategory::GeoIp => {
-                        own_country.get_or_insert(set);
-                    }
-                    IpSetCategory::Asn => own_asn.push(set),
-                    _ => {}
-                }
-                membership.add(set, info.category);
-            }
-            if own_country.is_some() {
-                membership.country = own_country;
-            }
-            if !own_asn.is_empty() {
-                own_asn.sort_unstable();
-                own_asn.dedup();
-                membership.asn = own_asn.iter().copied().find(|&set| names_as[set]);
-                membership.asn_sets = own_asn;
             }
 
-            let index = if let Some(&index) = interned.get(&membership) {
+            let only = match group {
+                [(_, set)] => Some(*set),
+                _ => None,
+            };
+            let known = only.and_then(|set| single.get(&(parent, set)).copied());
+            let index = if let Some(index) = known {
                 index
             } else {
-                // Bounded by the number of prefixes, far below `u32::MAX`.
-                let index = self.memberships.len() as u32;
-                interned.insert(membership.clone(), index);
-                self.memberships.push(Membership::from(&membership));
+                let parent_chain = parent.map(|index| &chains[index as usize]);
+                let membership = chain_of(parent_chain, group, &self.sets, &names_as);
+                let index = if let Some(&index) = interned.get(&membership) {
+                    index
+                } else {
+                    // Bounded by the number of prefixes, far below `u32::MAX`.
+                    let index = self.memberships.len() as u32;
+                    self.memberships.push(Membership::from(&membership));
+                    chains.push(membership.clone());
+                    interned.insert(membership, index);
+                    index
+                };
+                if let Some(set) = only {
+                    single.insert((parent, set), index);
+                }
                 index
             };
 
             self.table.insert(network, index);
-            ancestors.push((network, membership));
+            ancestors.push((network, index));
         }
     }
 

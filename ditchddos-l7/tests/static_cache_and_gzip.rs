@@ -556,7 +556,13 @@ async fn moka_ram_cache_enforces_extensions_ttl_cache_control_override_and_memor
     .await;
     assert_eq!(st2, StatusCode::OK);
     assert_eq!(h2.get(&X_CACHE).and_then(|v| v.to_str().ok()), Some("HIT"));
-    assert_eq!(b1, b2);
+    // The miss is compressed on the fly and the hit from the stored gzip variant, at their own
+    // levels, so only the decoded bodies are the same.
+    assert_eq!(
+        h2.get(CONTENT_ENCODING).and_then(|v| v.to_str().ok()),
+        Some("gzip")
+    );
+    assert_eq!(gunzip_bytes(&b2).await, unzipped);
     assert_eq!(count_for("/app.js"), 1);
 
     // Client WITHOUT `Accept-Encoding: gzip` must NOT receive gzipped bytes; the miss stored
