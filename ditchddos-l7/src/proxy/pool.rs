@@ -1052,20 +1052,8 @@ impl UpstreamPool {
 /// Only a regular file of bounded size, since the path comes from the configuration and a device
 /// or pipe there would block or never end.
 pub(crate) fn read_ca_file(path: &std::path::Path) -> Result<Vec<u8>, String> {
-    use std::io::Read;
-    let named = |err: &dyn std::fmt::Display| format!("{}: {err}", path.display());
-    let meta = std::fs::metadata(path).map_err(|err| named(&err))?;
-    if !meta.is_file() {
-        return Err(named(&"not a regular file"));
-    }
-    if meta.len() > MAX_CA_FILE_BYTES {
-        return Err(named(&format!("larger than {MAX_CA_FILE_BYTES} bytes")));
-    }
-    let mut pem = Vec::new();
-    std::fs::File::open(path)
-        .and_then(|file| file.take(MAX_CA_FILE_BYTES).read_to_end(&mut pem))
-        .map_err(|err| named(&err))?;
-    Ok(pem)
+    crate::cluster::files::read_regular_file(path, MAX_CA_FILE_BYTES)
+        .map_err(|err| format!("{}: {err}", path.display()))
 }
 
 /// A CA file is read once per process; changing it takes a restart.

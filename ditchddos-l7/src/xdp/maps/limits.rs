@@ -69,6 +69,12 @@ impl XdpMaps {
 
     /// Returns `false` when the map already held these values.
     pub fn write_limits(&self, values: &XdpLimitValues) -> Result<bool, XdpError> {
+        // The prefix-ban flag shares this cell: a vouch that read it before this write would
+        // otherwise write the old limits back.
+        let _held = self
+            .prefix_bans
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let current = self.read_limit_bytes()?;
         let mut wanted = current;
         values.write_into(&mut wanted);

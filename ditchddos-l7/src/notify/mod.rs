@@ -158,6 +158,10 @@ pub struct NodeReport {
     pub xdp_active: bool,
     /// `None` without XDP.
     pub xdp_enforced: Option<bool>,
+    /// While `xdp_enforced` is `false` only because XDP misses these interfaces. Older nodes leave
+    /// it out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub xdp_uncovered: Vec<String>,
     pub telemetry_failing: bool,
     pub certificates: Vec<RenewalStatus>,
     /// ACME certificates are in `certificates`.
@@ -271,6 +275,10 @@ impl NodeWatch {
             xdp_enforced: match &self.bans {
                 Some(bans) if xdp_active => Some(bans.enforced_at_l3()),
                 _ => None,
+            },
+            xdp_uncovered: match &self.bans {
+                Some(bans) if xdp_active => bans.uncovered_interfaces(),
+                _ => Vec::new(),
             },
             telemetry_failing: self.telemetry.is_failing(),
             certificates: acme.map(AcmeManager::renewal_statuses).unwrap_or_default(),

@@ -512,6 +512,48 @@ pub(crate) async fn gunzip(bytes: bytes::Bytes, limit: usize) -> io::Result<Opti
     .map_err(io::Error::other)?
 }
 
+/// Why [`read_regular_file`] read nothing.
+#[derive(Debug, Error)]
+pub(crate) enum UnfitFile {
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    #[error("not a regular file")]
+    NotRegular,
+    #[error("larger than {limit} bytes")]
+    TooLarge { bytes: u64, limit: u64 },
+}
+
+/// A regular file of at most `limit` bytes. The open does not wait on a FIFO's writer, and the
+/// checks look at the file that was opened, so a swap of the path after them changes nothing.
+pub(crate) fn read_regular_file(path: &Path, limit: u64) -> Result<Vec<u8>, UnfitFile> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(UnfitFile::NotRegular);
+    }
+    if meta.len() > limit {
+        return Err(UnfitFile::TooLarge {
+            bytes: meta.len(),
+            limit,
+        });
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+    // Grown since the check.
+    if bytes.len() as u64 > limit {
+        return Err(UnfitFile::TooLarge {
+            bytes: bytes.len() as u64,
+            limit,
+        });
+    }
+    Ok(bytes)
+}
+
 /// Only the owner can read the result, which is what a private key or a password needs.
 pub(crate) fn atomic_write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     write_then_rename(path, bytes, true)
@@ -536,6 +578,46 @@ fn write_then_rename(path: &Path, bytes: &[u8], private: bool) -> io::Result<()>
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn only_a_regular_file_within_the_limit_is_read() {
+        let dir = TempDir::new().expect("tempdir");
+        let fine = dir.path().join("fine.pem");
+        std::fs::write(&fine, b"12345").expect("write");
+        assert_eq!(read_regular_file(&fine, 5).expect("read"), b"12345");
+        assert!(matches!(
+            read_regular_file(&fine, 4),
+            Err(UnfitFile::TooLarge { bytes: 5, limit: 4 })
+        ));
+        assert!(matches!(
+            read_regular_file(dir.path(), 5),
+            Err(UnfitFile::NotRegular)
+        ));
+        assert!(matches!(
+            read_regular_file(&dir.path().join("missing"), 5),
+            Err(UnfitFile::Io(_))
+        ));
+
+        let fifo = dir.path().join("pipe");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("run mkfifo");
+        assert!(made.success());
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(matches!(
+                read_regular_file(&fifo, 5),
+                Err(UnfitFile::NotRegular)
+            ));
+        });
+        assert!(
+            receiver
+                .recv_timeout(Duration::from_secs(5))
+                .expect("a FIFO without a writer must not block"),
+            "a FIFO is refused"
+        );
+    }
 
     fn hidden_leftovers(dir: &std::path::Path) -> Vec<String> {
         std::fs::read_dir(dir)

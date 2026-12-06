@@ -259,6 +259,27 @@ pub struct ConfigEngine {
     current: Arc<ArcSwap<DitchConfig>>,
     domains: Arc<domain_index::DomainIndexCache>,
     changes: watch::Sender<()>,
+    /// Held from the snapshot an edit starts from until it is published, so that panel edits,
+    /// cluster pushes, reloads and database refreshes never publish over one another.
+    edits: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// One read-modify-write of the configuration: nothing else is saved while it is held.
+pub struct ConfigEdit<'a> {
+    engine: &'a ConfigEngine,
+    _held: tokio::sync::MutexGuard<'a, ()>,
+}
+
+impl ConfigEdit<'_> {
+    /// The configuration this edit starts from.
+    #[must_use]
+    pub fn current(&self) -> Arc<DitchConfig> {
+        self.engine.snapshot()
+    }
+
+    pub async fn save(&self, new_config: DitchConfig) -> Result<Arc<DitchConfig>, ConfigError> {
+        self.engine.save_held(new_config).await
+    }
 }
 
 impl ConfigEngine {
@@ -307,6 +328,7 @@ impl ConfigEngine {
             current: Arc::new(ArcSwap::from_pointee(initial_config)),
             domains: Arc::default(),
             changes: watch::Sender::new(()),
+            edits: Arc::default(),
         }
     }
 
@@ -368,7 +390,21 @@ impl ConfigEngine {
         Ok(shared)
     }
 
+    /// Waits for any other edit, reload or refresh to finish.
+    pub async fn edit(&self) -> ConfigEdit<'_> {
+        ConfigEdit {
+            engine: self,
+            _held: self.edits.lock().await,
+        }
+    }
+
+    /// A whole new configuration. A change derived from the current one belongs in [`Self::edit`],
+    /// which keeps that configuration current until the change is saved.
     pub async fn save(&self, new_config: DitchConfig) -> Result<Arc<DitchConfig>, ConfigError> {
+        self.edit().await.save(new_config).await
+    }
+
+    async fn save_held(&self, new_config: DitchConfig) -> Result<Arc<DitchConfig>, ConfigError> {
         if let Some(db_url) = new_config
             .database_config_url
             .as_deref()
@@ -390,6 +426,7 @@ impl ConfigEngine {
     /// Publishes nothing when what was read equals the active configuration, so that unchanged
     /// state derived from it is not rebuilt.
     pub async fn reload(&self, check: &Arc<ConfigCheck>) -> Result<Arc<DitchConfig>, ConfigError> {
+        let _held = self.edits.lock().await;
         let path = self.config_path.clone();
         let disk = Arc::new(Self::off_runtime(move || Self::read_from_disk(&path)).await?);
         Self::check_off_runtime(check, &disk, "config.json").await?;
@@ -461,6 +498,7 @@ impl ConfigEngine {
         &self,
         check: &Arc<ConfigCheck>,
     ) -> Result<Option<Arc<DitchConfig>>, ConfigError> {
+        let _held = self.edits.lock().await;
         let current = self.snapshot();
         let Some(url) = current
             .database_config_url
@@ -807,6 +845,39 @@ mod tests {
         engine.reload(&pass).await.expect("reload");
         assert!(changes.has_changed().expect("sender alive"));
         assert_eq!(engine.load().node_id, "edited");
+    }
+
+    #[tokio::test]
+    async fn a_reload_waits_for_an_edit_and_never_publishes_an_older_file() {
+        let tmp = TempDir::new().expect("tempdir");
+        let cfg_path = tmp.path().join("config.json");
+        let engine = ConfigEngine::load_or_init_local(&cfg_path).expect("init local");
+        let pass: Arc<ConfigCheck> = Arc::new(|_| Ok(()));
+
+        let edit = engine.edit().await;
+        let reload = tokio::spawn({
+            let (engine, pass) = (engine.clone(), Arc::clone(&pass));
+            async move {
+                engine
+                    .reload(&pass)
+                    .await
+                    .map(|config| config.node_id.clone())
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!reload.is_finished(), "the reload waits for the edit");
+
+        let mut next = (*edit.current()).clone();
+        next.node_id = "edited".to_string();
+        edit.save(next).await.expect("save");
+        drop(edit);
+
+        assert_eq!(reload.await.expect("join").expect("reload"), "edited");
+        assert_eq!(engine.load().node_id, "edited");
+        assert_eq!(
+            ConfigEngine::read_file(&cfg_path).expect("read").node_id,
+            "edited"
+        );
     }
 
     #[tokio::test]

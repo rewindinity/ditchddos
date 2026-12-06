@@ -1002,7 +1002,9 @@ fn push_normalized_query(
     if let Some(lead) = lead {
         out.push(lead);
     }
-    pairs.sort_unstable();
+    // By name only and stable: an origin may read the first or the last of a repeated name, so
+    // `a=1&a=2` and `a=2&a=1` must not share an entry.
+    pairs.sort_by(|left, right| left.0.cmp(right.0));
     for (idx, (k, v)) in pairs.into_iter().enumerate() {
         if idx > 0 {
             out.push('&');
@@ -2400,15 +2402,24 @@ mod tests {
     #[test]
     fn query_key_normalizes_and_filters_parameters() {
         let q = Some("b=2&a=1&utm=x&b=1");
-        assert_eq!(normalize_query(q, &QueryKey::Include), "a=1&b=1&b=2&utm=x");
+        assert_eq!(normalize_query(q, &QueryKey::Include), "a=1&b=2&b=1&utm=x");
         assert_eq!(normalize_query(q, &QueryKey::Ignore), "");
         assert_eq!(
             normalize_query(q, &QueryKey::Only(vec!["b".to_string()])),
-            "b=1&b=2"
+            "b=2&b=1"
         );
         assert_eq!(
             normalize_query(q, &QueryKey::Except(vec!["utm".to_string()])),
-            "a=1&b=1&b=2"
+            "a=1&b=2&b=1"
+        );
+        assert_ne!(
+            normalize_query(Some("b=1&b=2"), &QueryKey::Include),
+            normalize_query(Some("b=2&b=1"), &QueryKey::Include),
+            "repeated names keep their order"
+        );
+        assert_eq!(
+            normalize_query(Some("z&a=1&a"), &QueryKey::Include),
+            "a=1&a&z"
         );
     }
 

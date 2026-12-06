@@ -585,19 +585,16 @@ impl Panel {
         change: impl FnOnce(&mut DitchConfig) -> Result<(), Refusal>,
     ) -> Result<Arc<DitchConfig>, Refusal> {
         let _serialized = self.config_edits.lock().await;
+        let edit = self.context.engine.edit().await;
 
-        let before = self.context.engine.snapshot();
+        let before = edit.current();
         let mut next = (*before).clone();
         change(&mut next)?;
         validate_config(&next).map_err(Refusal::unprocessable)?;
         self.check_managed(&before, &next)?;
 
-        let applied = self
-            .context
-            .engine
-            .save(next)
-            .await
-            .map_err(Refusal::internal)?;
+        let applied = edit.save(next).await.map_err(Refusal::internal)?;
+        drop(edit);
         self.activity.record_config(&before, &applied, note);
         if let Some(local) = &self.context.local {
             local.refresh.refresh(Arc::clone(&applied)).await;

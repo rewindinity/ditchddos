@@ -459,14 +459,12 @@ impl Panel {
     pub(super) async fn rotate_api_key(&self) -> Result<serde_json::Value, Refusal> {
         let new_key = random_hex(32).ok_or_else(|| Refusal::internal("no randomness available"))?;
         let _serialized = self.config_edits.lock().await;
-        if self.context.engine.load().cluster.api_key.is_none() {
-            let mut next = (*self.context.engine.snapshot()).clone();
+        let edit = self.context.engine.edit().await;
+        if edit.current().cluster.api_key.is_none() {
+            let mut next = (*edit.current()).clone();
             next.cluster.api_key = Some(new_key);
-            self.context
-                .engine
-                .save(next)
-                .await
-                .map_err(Refusal::internal)?;
+            edit.save(next).await.map_err(Refusal::internal)?;
+            drop(edit);
             self.activity.record(
                 ActivityKind::ApiKey,
                 "Generated a cluster API key",
@@ -474,6 +472,8 @@ impl Panel {
             );
             return Ok(json!({ "switched": true, "nodes": [] }));
         }
+        // The rotation pushes to every worker first and takes the edit only to save.
+        drop(edit);
 
         let (replies, switched) = self.context.manager.rotate_api_key(&new_key).await;
         drop(_serialized);

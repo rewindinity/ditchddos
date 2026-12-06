@@ -2836,6 +2836,8 @@
     "{subject} (ended)": "{subject} (avslutad)",
     "{subject} (ongoing)": "{subject} (pågår)",
     "Without JavaScript this check needs a puzzle instead.": "Utan JavaScript behöver den här kontrollen ett pussel i stället.",
-    "Solve a puzzle": "Lös ett pussel"
+    "Solve a puzzle": "Lös ett pussel",
+    "XDP does not cover every interface on {node}": "XDP täcker inte alla gränssnitt på {node}",
+    "XDP filters, but {interfaces} has an address and no XDP program, so L7 also checks bans for traffic arriving there. Attach XDP to it, or list it under Internal interfaces on the XDP filtering page if no outside traffic arrives on it.": "XDP filtrerar, men {interfaces} har en adress och inget XDP-program, så L7 kontrollerar även avstängningar för trafik som kommer dit. Koppla XDP dit, eller lägg det under Interna gränssnitt på sidan XDP-filtrering om ingen trafik utifrån kommer dit."
   }
 }

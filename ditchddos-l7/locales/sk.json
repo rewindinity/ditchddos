@@ -2836,6 +2836,8 @@
     "{subject} (ended)": "{subject} (skončené)",
     "{subject} (ongoing)": "{subject} (prebieha)",
     "Without JavaScript this check needs a puzzle instead.": "Bez JavaScriptu táto kontrola namiesto toho potrebuje hádanku.",
-    "Solve a puzzle": "Vyriešiť hádanku"
+    "Solve a puzzle": "Vyriešiť hádanku",
+    "XDP does not cover every interface on {node}": "XDP nepokrýva všetky rozhrania na {node}",
+    "XDP filters, but {interfaces} has an address and no XDP program, so L7 also checks bans for traffic arriving there. Attach XDP to it, or list it under Internal interfaces on the XDP filtering page if no outside traffic arrives on it.": "XDP filtruje, ale {interfaces} má adresu a žiadny program XDP, takže L7 kontroluje zákazy aj pri prevádzke, ktorá tam prichádza. Pripojte k nemu XDP, alebo ho uveďte medzi vnútornými rozhraniami na stránke filtrovania XDP, ak naň neprichádza vonkajšia prevádzka."
   }
 }

@@ -137,6 +137,7 @@ fn report(node: &str, incidents: Vec<Incident>) -> (String, Result<NodeReport, S
             incidents,
             xdp_active: false,
             xdp_enforced: None,
+            xdp_uncovered: Vec::new(),
             telemetry_failing: false,
             certificates: Vec::new(),
             custom_certificates: Vec::new(),
@@ -400,6 +401,37 @@ fn xdp_and_telemetry_alerts_need_two_failing_polls() {
         ]
     );
     assert!(book.node_alerts(&config, &[failing], &[], 3).is_empty());
+}
+
+#[test]
+fn xdp_missing_one_interface_warns_without_calling_it_an_outage() {
+    let mut book = Book::default();
+    let config = config();
+    let mut partial = report("edge-1", Vec::new());
+    if let Ok(report) = &mut partial.1 {
+        report.xdp_active = true;
+        report.xdp_enforced = Some(false);
+        report.xdp_uncovered = vec!["wg0".to_string()];
+    }
+
+    assert!(
+        book.node_alerts(&config, &[partial.clone()], &[], 1)
+            .is_empty()
+    );
+    let fired = book.node_alerts(&config, &[partial], &[], 2);
+    assert_eq!(fired.len(), 1);
+    let message = (fired[0].message)(crate::i18n::source());
+    assert_eq!(
+        message.title,
+        "XDP does not cover every interface on edge\\-1"
+    );
+    assert!(
+        message.description.contains("wg0"),
+        "{}",
+        message.description
+    );
+    assert_eq!(message.color, crate::notify::discord::COLOR_WARNING);
+    assert!(!message.mention);
 }
 
 #[test]

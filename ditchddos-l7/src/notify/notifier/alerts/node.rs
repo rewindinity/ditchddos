@@ -71,12 +71,23 @@ impl Book {
                     if health.xdp_polls >= FAILING_POLLS && !health.xdp_alerted {
                         health.xdp_alerted = true;
                         let name = name.clone();
-                        outgoing.push(alert(NotificationEvent::XdpNotEnforced, None, COLOR_ALERT, true, move |l| {
-                            (
-                                l.trf("XDP is not filtering on {node}", &[("node", &name)]),
-                                l.tr("No XDP program is attached, or it no longer reads the pinned maps. L7 rejects banned clients itself until it is attached again.").to_owned(),
-                            )
-                        }));
+                        if report.xdp_uncovered.is_empty() {
+                            outgoing.push(alert(NotificationEvent::XdpNotEnforced, None, COLOR_ALERT, true, move |l| {
+                                (
+                                    l.trf("XDP is not filtering on {node}", &[("node", &name)]),
+                                    l.tr("No XDP program is attached, or it no longer reads the pinned maps. L7 rejects banned clients itself until it is attached again.").to_owned(),
+                                )
+                            }));
+                        } else {
+                            // XDP filters there, so this is no outage and mentions nobody.
+                            let interfaces = report.xdp_uncovered.join(", ");
+                            outgoing.push(alert(NotificationEvent::XdpNotEnforced, None, COLOR_WARNING, false, move |l| {
+                                (
+                                    l.trf("XDP does not cover every interface on {node}", &[("node", &name)]),
+                                    l.trf("XDP filters, but {interfaces} has an address and no XDP program, so L7 also checks bans for traffic arriving there. Attach XDP to it, or list it under Internal interfaces on the XDP filtering page if no outside traffic arrives on it.", &[("interfaces", &interfaces)]),
+                                )
+                            }));
+                        }
                     } else if report.xdp_enforced == Some(true)
                         && std::mem::take(&mut health.xdp_alerted)
                     {

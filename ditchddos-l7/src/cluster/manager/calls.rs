@@ -200,9 +200,11 @@ impl ClusterManager {
             .await
         };
         if pushed.iter().all(|reply| reply.result.is_ok()) {
-            let mut next = (*config).clone();
+            // From the configuration as it is now: other edits may have landed during the pushes.
+            let edit = self.inner.engine.edit().await;
+            let mut next = (*edit.current()).clone();
             next.cluster.api_key = Some(new_key.to_owned());
-            let switched = self.inner.engine.save(next).await.is_ok();
+            let switched = edit.save(next).await.is_ok();
             return (pushed, switched);
         }
 

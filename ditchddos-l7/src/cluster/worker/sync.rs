@@ -103,7 +103,8 @@ impl ApiState {
         }
 
         let _serialized = self.mutations.lock().await;
-        let current = self.context.engine.snapshot();
+        let edit = self.context.engine.edit().await;
+        let current = edit.current();
         let param = |name: &str| {
             query?.split('&').find_map(|pair| {
                 pair.strip_prefix(name)
@@ -119,7 +120,9 @@ impl ApiState {
         if offered.is_some() || current.cluster.accept.is_some() {
             let offered = offered.unwrap_or_else(|| SyncScope::ALL.into_iter().collect());
             let source = param("source").unwrap_or_else(|| "unnamed".to_string());
-            return self.put_scoped(pushed, &current, &offered, &source).await;
+            return self
+                .put_scoped(&edit, pushed, &current, &offered, &source)
+                .await;
         }
         let merged = pushed.for_node(&current);
         validate_config(&merged).map_err(Refusal::unprocessable)?;
@@ -133,12 +136,8 @@ impl ApiState {
             });
         }
 
-        let applied = self
-            .context
-            .engine
-            .save(merged)
-            .await
-            .map_err(Refusal::internal)?;
+        let applied = edit.save(merged).await.map_err(Refusal::internal)?;
+        drop(edit);
 
         self.context.refresh().refresh(applied).await;
 
@@ -153,6 +152,7 @@ impl ApiState {
     /// scope of a promoted node, is held for the operator instead of overwritten.
     async fn put_scoped(
         &self,
+        edit: &crate::config::ConfigEdit<'_>,
         pushed: DitchConfig,
         current: &Arc<DitchConfig>,
         offered: &BTreeSet<SyncScope>,
@@ -182,12 +182,7 @@ impl ApiState {
                 || merged.notifications != current.notifications
                 || merged.event_export != current.event_export
             {
-                let applied = self
-                    .context
-                    .engine
-                    .save(merged)
-                    .await
-                    .map_err(Refusal::internal)?;
+                let applied = edit.save(merged).await.map_err(Refusal::internal)?;
                 self.context.refresh().refresh(applied).await;
                 changed = true;
             }
@@ -323,13 +318,11 @@ impl ApiState {
         }
 
         let _serialized = self.mutations.lock().await;
-        let mut next = (*self.context.engine.snapshot()).clone();
+        let edit = self.context.engine.edit().await;
+        let mut next = (*edit.current()).clone();
         next.cluster.api_key = Some(change.api_key);
-        self.context
-            .engine
-            .save(next)
-            .await
-            .map_err(Refusal::internal)?;
+        edit.save(next).await.map_err(Refusal::internal)?;
+        drop(edit);
         info!("Switched to the cluster API key the panel sent");
         Ok(Done {})
     }

@@ -48,14 +48,12 @@ impl ApiState {
             serde_json::from_slice(&bytes).map_err(Refusal::bad_request)?;
 
         let _serialized = self.mutations.lock().await;
-        let mut next = (*self.context.engine.snapshot()).clone();
+        let edit = self.context.engine.edit().await;
+        let mut next = (*edit.current()).clone();
         next.xdp.node_limits = limits.filter(|limits| !limits.is_empty());
         validate_config(&next).map_err(Refusal::unprocessable)?;
-        self.context
-            .engine
-            .save(next)
-            .await
-            .map_err(Refusal::internal)?;
+        edit.save(next).await.map_err(Refusal::internal)?;
+        drop(edit);
         drop(_serialized);
 
         info!("Applied the XDP limits the panel set for this node");

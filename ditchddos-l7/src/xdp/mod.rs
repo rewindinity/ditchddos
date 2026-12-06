@@ -666,6 +666,32 @@ impl BanLookup for BanBackend {
     }
 }
 
+/// Why XDP does not enforce for a whole node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnforcementGap {
+    None,
+    /// No interface runs the program.
+    Detached,
+    /// `ditchddos-xdp` was reloaded after L7 opened the maps.
+    StaleMaps,
+    /// Attached, but these interfaces with an address run no program.
+    Uncovered(Vec<String>),
+}
+
+impl BanBackend {
+    /// The interfaces XDP misses while it runs on others; empty in every other case.
+    #[must_use]
+    pub fn uncovered_interfaces(&self) -> Vec<String> {
+        match self {
+            Self::Xdp(maps) => match maps.enforcement_gap() {
+                EnforcementGap::Uncovered(interfaces) => interfaces,
+                _ => Vec::new(),
+            },
+            Self::Memory(_) => Vec::new(),
+        }
+    }
+}
+
 impl XdpControl for BanBackend {
     fn bans(&self, limit: usize) -> BanList {
         self.control().bans(limit)

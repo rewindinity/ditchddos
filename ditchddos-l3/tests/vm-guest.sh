@@ -1098,14 +1098,20 @@ scenario_virtio() {
 
 # A node with a large list in XDP and advanced expression rules, as a production node had when
 # its start stalled before the listeners: the first XDP sync must not hold them back, and must end.
+# More IPv6 prefixes than one batch read returns, since a batch cursor too small for an IPv6 trie
+# key once restarted the walk forever.
+large_list() {
+	awk -v n="$1" 'BEGIN { for (i = 0; i < n; i++)
+		printf "30.%d.%d.%d/32\n", int(i / 65536) % 256, int(i / 256) % 256, i % 256
+		for (i = 0; i < 10000; i++) printf "2001:db8:%x:%x::/64\n", int(i / 256), i % 256 }'
+}
+
 scenario_large_startup() {
 	local dir=/tmp/l7b prefixes=${LARGE_PREFIXES:-1500000}
 	xdp attach -B -o "$OBJECT" v0 >/dev/null
 	mkdir -p "$dir/site" "$dir/ipsets/malicious"
 	echo hello >"$dir/site/index.html"
-	awk -v n="$prefixes" 'BEGIN { for (i = 0; i < n; i++)
-		printf "30.%d.%d.%d/32\n", int(i / 65536) % 256, int(i / 256) % 256, i % 256 }' \
-		>"$dir/ipsets/malicious/big.cidr"
+	large_list "$prefixes" >"$dir/ipsets/malicious/big.cidr"
 	cat >"$dir/config.json" <<JSON
 {
   "listeners": { "http_bind": "0.0.0.0:8080", "https_bind": "127.0.0.1:8443" },
@@ -1135,7 +1141,7 @@ JSON
 		node=$!
 		for _ in $(seq 1 3000); do api_answers && break; sleep 0.1; done
 		ready=$(($(date +%s) - started))
-		for _ in $(seq 1 3000); do grep -q 'Synced the XDP sets' "$dir/log-$label" && break; sleep 0.1; done
+		for _ in $(seq 1 900); do grep -q 'Synced the XDP sets' "$dir/log-$label" && break; sleep 0.1; done
 		synced=$(($(date +%s) - started))
 		echo "large_startup $label: answers after ${ready}s, XDP synced after ${synced}s"
 		check "$label: L7 answers within 20 s" [ "$ready" -le 20 ]
@@ -1147,9 +1153,7 @@ JSON
 	large_start unchanged
 	rm "$dir/ipsets/malicious/big.cidr"
 	large_start removed
-	awk -v n="$prefixes" 'BEGIN { for (i = 0; i < n; i++)
-		printf "30.%d.%d.%d/32\n", int(i / 65536) % 256, int(i / 256) % 256, i % 256 }' \
-		>"$dir/ipsets/malicious/big.cidr"
+	large_list "$prefixes" >"$dir/ipsets/malicious/big.cidr"
 	xdp detach
 	large_start detached
 }

@@ -243,17 +243,24 @@ enum Caller {
     Overflow,
 }
 
-/// Fixed windows per caller and domain. A full table forgets the callers whose own window ended,
-/// at most once a second and off the request path, and meanwhile counts every new caller under
-/// one shared key, so a flood of identities cannot grow it.
+/// Fixed windows per caller and domain. A domain whose callers fill its `max_subjects` forgets
+/// those whose own window ended, at most once a second and off the request path, and meanwhile
+/// counts every new caller of that domain under one shared key, so a flood of identities cannot
+/// grow the table, nor push another domain's callers into its shared key.
 #[derive(Default)]
 struct Limiter {
     /// `(window, count, window_secs)`: the length is kept so a sweep judges each entry by its own.
     windows: DashMap<(u32, Caller), (u64, u64, u64), foldhash::fast::RandomState>,
+    /// Entries in `windows` per domain, changed only while the entry's shard is held.
+    subjects: DashMap<u32, usize, foldhash::fast::RandomState>,
     last_sweep: crate::waf::SweepClock,
 }
 
 static LIMITER: LazyLock<std::sync::Arc<Limiter>> = LazyLock::new(Default::default);
+
+/// Past this many entries across all domains every new caller shares its domain's key, so that
+/// floods on many domains at once stay bounded too.
+const MAX_ENTRIES: usize = 1 << 20;
 
 impl Limiter {
     fn over(
@@ -277,20 +284,39 @@ impl Limiter {
         if let Some(mut entry) = self.windows.get_mut(&key) {
             return count(&mut entry);
         }
-        if self.windows.len() >= limit.max_subjects {
+        let full = |limiter: &Self| {
+            limiter.subjects(scope) >= limit.max_subjects || limiter.windows.len() >= MAX_ENTRIES
+        };
+        if full(self) {
             if self.last_sweep.claim(now, 1) {
                 crate::waf::off_request(self, move |limiter| limiter.sweep(now));
             }
-            if self.windows.len() >= limit.max_subjects {
+            if full(self) {
                 key.1 = Caller::Overflow;
             }
         }
-        count(&mut self.windows.entry(key).or_insert((window, 0, secs)))
+        match self.windows.entry(key) {
+            dashmap::Entry::Occupied(mut entry) => count(entry.get_mut()),
+            dashmap::Entry::Vacant(vacant) => {
+                *self.subjects.entry(scope).or_insert(0) += 1;
+                count(&mut vacant.insert((window, 0, secs)))
+            }
+        }
+    }
+
+    fn subjects(&self, scope: u32) -> usize {
+        self.subjects.get(&scope).map_or(0, |count| *count)
     }
 
     fn sweep(&self, now: u64) {
-        self.windows
-            .retain(|_, (window, _, secs)| now / *secs == *window);
+        self.windows.retain(|(scope, _), (window, _, secs)| {
+            let live = now / *secs == *window;
+            if !live && let Some(mut count) = self.subjects.get_mut(scope) {
+                *count = count.saturating_sub(1);
+            }
+            live
+        });
+        self.subjects.retain(|_, count| *count > 0);
     }
 }
 
@@ -658,21 +684,28 @@ mod tests {
     }
 
     /// The string-keyed limiter this one replaced, with the sweep judging each entry by its own
-    /// window length.
+    /// window length and each domain's `max_subjects` counting only that domain's callers.
     #[derive(Default)]
     struct OracleLimiter {
         windows: DashMap<(String, String), (u64, u64, u64)>,
     }
 
     impl OracleLimiter {
+        fn subjects(&self, domain: &str) -> usize {
+            self.windows
+                .iter()
+                .filter(|entry| entry.key().0 == domain)
+                .count()
+        }
+
         fn over(&self, domain: &str, subject: &str, limit: SubjectLimit, now: u64) -> bool {
             let secs = limit.window_secs.max(1);
             let window = now / secs;
             let mut key = (domain.to_owned(), subject.to_owned());
-            if !self.windows.contains_key(&key) && self.windows.len() >= limit.max_subjects {
+            if !self.windows.contains_key(&key) && self.subjects(domain) >= limit.max_subjects {
                 self.windows
                     .retain(|_, (start, _, secs)| now / *secs == *start);
-                if self.windows.len() >= limit.max_subjects {
+                if self.subjects(domain) >= limit.max_subjects {
                     key.1 = "(overflow)".to_string();
                 }
             }
@@ -740,6 +773,13 @@ mod tests {
                     oracle.windows.len(),
                     "run {run}, step {step}"
                 );
+                for (domain, scope) in domains.iter().zip(scopes) {
+                    assert_eq!(
+                        limiter.subjects(scope),
+                        oracle.subjects(domain),
+                        "run {run}, step {step}: {domain}"
+                    );
+                }
                 overs += usize::from(expected);
                 overflowed |= oracle
                     .windows
@@ -751,6 +791,51 @@ mod tests {
             overs > 100 && overflowed,
             "the sequence reaches the limits and the shared bucket"
         );
+    }
+
+    #[test]
+    fn a_domain_flooded_with_callers_leaves_another_domain_its_own_subjects() {
+        let limiter = std::sync::Arc::new(Limiter::default());
+        let (flooded, quiet) = (
+            crate::waf::scope_id("flooded.example".into()),
+            crate::waf::scope_id("quiet.example".into()),
+        );
+        let big = SubjectLimit {
+            requests: 1,
+            window_secs: 60,
+            max_subjects: 1_000,
+        };
+        let small = SubjectLimit {
+            requests: 1,
+            window_secs: 60,
+            max_subjects: 3,
+        };
+        let now = 3_000_000;
+        for n in 0..500 {
+            let caller = Caller::Named(format!("key:flood-{n}"));
+            assert!(!limiter.over(flooded, caller, big, now));
+        }
+        for caller in ["key:a", "key:b", "key:c"] {
+            assert!(
+                !limiter_over(&limiter, quiet, Who::Named(caller), small, now),
+                "{caller} keeps its own window"
+            );
+        }
+        assert!(
+            !limiter.windows.contains_key(&(quiet, Caller::Overflow)),
+            "nothing of the quiet domain shared a bucket"
+        );
+        assert_eq!(limiter.subjects(flooded), 500);
+        assert_eq!(limiter.subjects(quiet), 3);
+        assert!(
+            !limiter_over(&limiter, quiet, Who::Named("key:d"), small, now),
+            "a fourth caller goes to the shared bucket"
+        );
+        assert!(limiter.windows.contains_key(&(quiet, Caller::Overflow)));
+
+        limiter.sweep(now + 60);
+        assert!(limiter.windows.is_empty());
+        assert!(limiter.subjects.is_empty(), "the counts follow the sweep");
     }
 
     #[test]

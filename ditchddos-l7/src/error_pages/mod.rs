@@ -13,7 +13,6 @@ use http::header::{
 use http::response::Parts;
 use http::{Method, Request, Response, Version};
 use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -371,18 +370,15 @@ pub(crate) fn template_name_is_safe(name: &str) -> bool {
 }
 
 fn read_template(path: &Path) -> Result<Template, TemplateLoadError> {
-    let metadata = fs::metadata(path)?;
-    // Opening a FIFO would block the loader forever.
-    if !metadata.is_file() {
-        return Err(TemplateLoadError::NotARegularFile);
-    }
-    if metadata.len() > MAX_TEMPLATE_BYTES {
-        return Err(TemplateLoadError::TooLarge {
-            bytes: metadata.len(),
-        });
-    }
-
-    Ok(Template::parse(&fs::read_to_string(path)?))
+    use crate::cluster::files::{UnfitFile, read_regular_file};
+    let bytes = read_regular_file(path, MAX_TEMPLATE_BYTES).map_err(|err| match err {
+        UnfitFile::Io(err) => TemplateLoadError::Io(err),
+        UnfitFile::NotRegular => TemplateLoadError::NotARegularFile,
+        UnfitFile::TooLarge { bytes, .. } => TemplateLoadError::TooLarge { bytes },
+    })?;
+    let text = String::from_utf8(bytes)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    Ok(Template::parse(&text))
 }
 
 #[cfg(test)]
@@ -394,6 +390,7 @@ mod tests {
     use http::StatusCode;
     use http::header::{CONTENT_ENCODING, HOST, VARY};
     use http_body_util::BodyExt;
+    use std::fs;
     use std::time::Duration;
     use tempfile::TempDir;
 
