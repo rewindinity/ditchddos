@@ -20,5 +20,33 @@ services:
       timeout: 3s
       retries: 15
 
+  # tests/postgres_tls.rs; needs tests/postgres-tls-certs.sh first.
+  postgres-tls:
+    profiles: [tls]
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: ditch
+      POSTGRES_PASSWORD: ditch
+      POSTGRES_DB: ditch
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - ./target/postgres-tls:/certs:ro
+    # PostgreSQL refuses a key it does not own with mode 0600; the bind mount keeps the host's owner.
+    entrypoint:
+      - sh
+      - -c
+      - >-
+        cp /certs/server.pem /certs/server.key /tmp/ &&
+        chown postgres:postgres /tmp/server.pem /tmp/server.key &&
+        chmod 0600 /tmp/server.key &&
+        exec docker-entrypoint.sh postgres -c ssl=on
+        -c ssl_cert_file=/tmp/server.pem -c ssl_key_file=/tmp/server.key
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ditch -d ditch"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
 volumes:
   postgres:

@@ -745,28 +745,31 @@ impl FirewallController {
             return None;
         }
         let controller = Arc::new(self);
-        Some(crate::supervise::spawn_critical("XDP firewall sync", async move {
-            let mut last: Option<(Instant, FirewallPlan)> = None;
-            let mut managed = false;
-            let mut ticks = tokio::time::interval(TICK);
-            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                ticks.tick().await;
-                let tick = Arc::clone(&controller);
-                let previous = last.take();
-                match tokio::task::spawn_blocking(move || tick.tick(previous, managed)).await {
-                    Ok(Ok((next, now_managed))) => {
-                        last = next;
-                        managed = now_managed;
-                    }
-                    Ok(Err(err)) => warn!(%err, "Failed to update the XDP firewall"),
-                    Err(err) => {
-                        warn!(%err, "The XDP firewall task failed");
-                        return;
+        Some(crate::supervise::spawn_critical(
+            "XDP firewall sync",
+            async move {
+                let mut last: Option<(Instant, FirewallPlan)> = None;
+                let mut managed = false;
+                let mut ticks = tokio::time::interval(TICK);
+                ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    ticks.tick().await;
+                    let tick = Arc::clone(&controller);
+                    let previous = last.take();
+                    match tokio::task::spawn_blocking(move || tick.tick(previous, managed)).await {
+                        Ok(Ok((next, now_managed))) => {
+                            last = next;
+                            managed = now_managed;
+                        }
+                        Ok(Err(err)) => warn!(%err, "Failed to update the XDP firewall"),
+                        Err(err) => {
+                            warn!(%err, "The XDP firewall task failed");
+                            return;
+                        }
                     }
                 }
-            }
-        }))
+            },
+        ))
     }
 
     fn tick(

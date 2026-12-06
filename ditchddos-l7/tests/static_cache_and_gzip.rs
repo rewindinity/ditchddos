@@ -8,7 +8,7 @@ use ditchddos_l7::config::{
 use ditchddos_l7::layout::DirectoryLayout;
 use ditchddos_l7::optimization::X_CACHE;
 use ditchddos_l7::server::L7Server;
-use ditchddos_l7::tls::{CertRegistry, load_certified_key_from_pem_bytes, ring_crypto_provider};
+use ditchddos_l7::tls::{CertRegistry, load_certified_key_from_pem_bytes};
 use futures_util::stream;
 use http::header::{
     ACCEPT_ENCODING, ALLOW, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, ETAG,
@@ -21,8 +21,7 @@ use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use quinn::crypto::rustls::QuicClientConfig;
-use rustls::RootCertStore;
-use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::pki_types::ServerName;
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -34,40 +33,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsConnector;
 
-fn generate_test_cert(san_names: &[&str]) -> (String, String, CertificateDer<'static>) {
-    let certified = rcgen::generate_simple_self_signed(
-        san_names
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect::<Vec<_>>(),
-    )
-    .expect("rcgen cert");
-    let der = certified.cert.der().clone();
-    (
-        certified.cert.pem(),
-        certified.signing_key.serialize_pem(),
-        der,
-    )
-}
-
-fn build_rustls_client_config(
-    roots: &[CertificateDer<'static>],
-    alpn: &[&[u8]],
-) -> Arc<rustls::ClientConfig> {
-    let mut store = RootCertStore::empty();
-    for cert in roots {
-        store.add(cert.clone()).expect("add root");
-    }
-    static VERSIONS: &[&rustls::SupportedProtocolVersion] =
-        &[&rustls::version::TLS13, &rustls::version::TLS12];
-    let mut cfg = rustls::ClientConfig::builder_with_provider(ring_crypto_provider())
-        .with_protocol_versions(VERSIONS)
-        .expect("versions")
-        .with_root_certificates(store)
-        .with_no_client_auth();
-    cfg.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
-    Arc::new(cfg)
-}
+mod common;
+use common::{build_rustls_client_config, generate_test_cert};
 
 async fn gunzip_bytes(compressed: &[u8]) -> Vec<u8> {
     let mut decoder = GzipDecoder::new(Vec::new());

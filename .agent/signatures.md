@@ -1274,17 +1274,13 @@ L60 impl RangeSet
   L120 fn dedup_listed(&mut self) -> usize
   L134 fn listed_against(&self, other: &Self) -> (usize, usize)
   L142 fn subtract(&mut self, other: &Self) -> usize
-  L148 fn remove_network(&mut self, network: IpNetwork) -> usize
-  L163 fn is_empty(&self) -> bool
-  L167 fn v4_ranges(&mut self) -> &[(u32, u32)]
-  L172 fn v6_ranges(&mut self) -> &[(u128, u128)]
-  L178 fn for_each_network(&mut self, mut each: impl FnMut(IpNetwork))
-  L196 fn networks(&mut self) -> Vec<IpNetwork>
-  L203 fn prefix_counts(&mut self) -> (usize, usize)
-  L210 fn contains(&self, ip: IpAddr) -> bool
-  L219 fn digest(&mut self) -> String
-L385 fn range_cover_len(start: IpAddr, end: IpAddr) -> Option<usize>
-L399 fn range_to_networks(start: IpAddr, end: IpAddr) -> Option<Vec<IpNetwork>>
+  L182 fn for_each_network(&mut self, mut each: impl FnMut(IpNetwork))
+  L200 fn networks(&mut self) -> Vec<IpNetwork>
+  L207 fn prefix_counts(&mut self) -> (usize, usize)
+  L214 fn contains(&self, ip: IpAddr) -> bool
+  L223 fn digest(&mut self) -> String
+L389 fn range_cover_len(start: IpAddr, end: IpAddr) -> Option<usize>
+L403 fn range_to_networks(start: IpAddr, end: IpAddr) -> Option<Vec<IpNetwork>>
 
 ### ditchddos-l7/src/ipset/mod.rs
 L30 enum IpSetError
@@ -1448,24 +1444,21 @@ L435 struct Metrics
 L460 impl Metrics
   L463 (crate) fn domain(&self, domain: &str) -> Arc<DomainMetrics>
   L471 (crate) fn cache_series(&self, domain: &str, rule: &str) -> CacheSeries
-  L477 fn record_request(&self, domain: &str, action: WafAction, rule: Option<&str>, elapsed: Option<Duration>)
-  L487 fn backend_error(&self, domain: &str, kind: BackendErrorKind)
-  L491 fn record_cache(&self, domain: &str, rule: &str, hit: bool, stale: bool, bytes_served: u64)
-  L504 fn cache_rule_stats(&self, domain: &str) -> Vec<CacheRuleStats>
-  L512 fn rule_hits(&self, domain: &str, rule: &str) -> u64
-  L531 fn telemetry_dropped(&self)
-  L535 fn client_table_full(&self, table: ClientTable)
-  L540 fn clients_left_out(&self, table: ClientTable) -> u64
-  L544 fn acme_attempt(&self, domain: &str, succeeded: bool)
-  L558 fn record_feed(&self, feed: &str, last_success_unix_secs: Option<u64>, prefixes: (u64, u64), failed: bool)
-  L572 (crate) fn render_feeds(&self, out: &mut Exposition, names: &[&str])
-  L607 fn acme_schedule(&self, domain: &str, next_attempt_unix_secs: Option<u64>, failures: u32)
-  L618 fn open_connection(&'static self, protocol: Protocol) -> OpenConnection
-  L632 (crate) fn render(&self, out: &mut Exposition, domains: &[&str])
-  L804 (crate) fn render_acme(&self, out: &mut Exposition, domains: &[(&str, &str)])
-L857 struct OpenConnection
-L862 impl OpenConnection
-  L863 fn switch_to(&mut self, protocol: Protocol)
+  L507 fn cache_rule_stats(&self, domain: &str) -> Vec<CacheRuleStats>
+  L515 fn rule_hits(&self, domain: &str, rule: &str) -> u64
+  L534 fn telemetry_dropped(&self)
+  L538 fn client_table_full(&self, table: ClientTable)
+  L543 fn clients_left_out(&self, table: ClientTable) -> u64
+  L547 fn acme_attempt(&self, domain: &str, succeeded: bool)
+  L561 fn record_feed(&self, feed: &str, last_success_unix_secs: Option<u64>, prefixes: (u64, u64), failed: bool)
+  L575 (crate) fn render_feeds(&self, out: &mut Exposition, names: &[&str])
+  L610 fn acme_schedule(&self, domain: &str, next_attempt_unix_secs: Option<u64>, failures: u32)
+  L621 fn open_connection(&'static self, protocol: Protocol) -> OpenConnection
+  L635 (crate) fn render(&self, out: &mut Exposition, domains: &[&str])
+  L807 (crate) fn render_acme(&self, out: &mut Exposition, domains: &[(&str, &str)])
+L860 struct OpenConnection
+L865 impl OpenConnection
+  L866 fn switch_to(&mut self, protocol: Protocol)
 
 ### ditchddos-l7/src/metrics/server.rs
 L28 enum MetricsError
@@ -2886,10 +2879,9 @@ L301 (crate) fn cookie_fields(headers: &HeaderMap) -> impl Iterator<Item = &[u8]
 L317 (crate) fn multipart_fields<'a>(body: &'a [u8], boundary: &str) -> impl Iterator<Item = &'a [u8]> + 'a
 L399 fn scan_query(query: &[u8], targets: &LfiTargets) -> Option<LfiRule>
 L404 fn scan_cookies(headers: &HeaderMap, targets: &LfiTargets) -> Option<LfiRule>
-L409 fn scan_multipart(body: &[u8], boundary: &str, targets: &LfiTargets) -> Option<LfiRule>
-L415 const MAX_MULTIPART_BOUNDARIES: usize
-L422 fn multipart_boundaries(content_type: &str) -> Vec<&str>
-L482 (crate) fn find(haystack: &[u8], needle: &[u8]) -> Option<usize>
+L416 const MAX_MULTIPART_BOUNDARIES: usize
+L423 fn multipart_boundaries(content_type: &str) -> Vec<&str>
+L483 (crate) fn find(haystack: &[u8], needle: &[u8]) -> Option<usize>
 
 ### ditchddos-l7/src/waf/mod.rs
 L58 struct BanRequest

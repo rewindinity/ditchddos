@@ -31,6 +31,9 @@ use tempfile::TempDir;
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio_rustls::TlsConnector;
 
+mod common;
+use common::client_tls_config;
+
 const OTHER_IP: &str = "127.0.0.2";
 const PL_IP: &str = "127.0.1.1";
 const DK_IP: &str = "127.0.2.1";
@@ -735,25 +738,12 @@ async fn each_bot_category_can_be_reconfigured() {
     assert!(edge.sink.bans().is_empty());
 }
 
-fn client_tls_config(root: &CertificateDer<'static>) -> Arc<rustls::ClientConfig> {
-    let mut roots = RootCertStore::empty();
-    roots.add(root.clone()).expect("add root");
-    static VERSIONS: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
-    let mut config = rustls::ClientConfig::builder_with_provider(ring_crypto_provider())
-        .with_protocol_versions(VERSIONS)
-        .expect("versions")
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    config.alpn_protocols = vec![b"h2".to_vec()];
-    Arc::new(config)
-}
-
 async fn send_over_tls(
     addr: SocketAddr,
     root: &CertificateDer<'static>,
     agent: &str,
 ) -> StatusCode {
-    let connector = TlsConnector::from(client_tls_config(root));
+    let connector = TlsConnector::from(client_tls_config(root, b"h2"));
     let tcp = TcpStream::connect(addr).await.expect("connect");
     let tls = connector
         .connect(ServerName::try_from(HOST_NAME).expect("sni"), tcp)

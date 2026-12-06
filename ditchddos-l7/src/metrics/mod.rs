@@ -474,6 +474,7 @@ impl Metrics {
         CacheSeries { domain, rule }
     }
 
+    #[cfg(test)]
     pub fn record_request(
         &self,
         domain: &str,
@@ -484,10 +485,12 @@ impl Metrics {
         self.domain(domain).record_request(action, rule, elapsed);
     }
 
+    #[cfg(test)]
     pub fn backend_error(&self, domain: &str, kind: BackendErrorKind) {
         self.domain(domain).backend_error(kind);
     }
 
+    #[cfg(test)]
     pub fn record_cache(
         &self,
         domain: &str,

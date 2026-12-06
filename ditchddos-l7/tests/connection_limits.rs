@@ -15,13 +15,15 @@ use rustls::RootCertStore;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use std::fs;
-use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream};
 use tokio_rustls::TlsConnector;
+
+mod common;
+use common::{connect_from, eventually};
 
 const LIMITED: &str = "limited.example.com";
 const OPEN: &str = "open.example.com";
@@ -109,13 +111,6 @@ async fn start(listeners: impl FnOnce(&mut ListenerConfig)) -> Edge {
         root: certified.cert.der().clone(),
         sink,
     }
-}
-
-async fn connect_from(source: &str, addr: SocketAddr) -> TcpStream {
-    let socket = TcpSocket::new_v4().expect("socket");
-    let source: IpAddr = source.parse().expect("source ip");
-    socket.bind(SocketAddr::new(source, 0)).expect("bind");
-    socket.connect(addr).await.expect("connect")
 }
 
 fn request(host: &str) -> Vec<u8> {
@@ -233,9 +228,11 @@ async fn a_quic_connection_takes_a_slot_once_its_handshake_is_done() {
     let edge = start(|listeners| listeners.max_connections_per_ip = 1).await;
 
     let (_endpoint, quic) = quic_connect(&edge, OPEN).await.expect("first is admitted");
-    tokio::time::sleep(Duration::from_millis(50)).await;
 
-    assert!(is_refused(connect_from("127.0.0.1", edge.server.http_addr()).await).await);
+    eventually("the QUIC connection to take the slot", async || {
+        is_refused(connect_from("127.0.0.1", edge.server.http_addr()).await).await
+    })
+    .await;
     drop(quic);
 }
 

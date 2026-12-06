@@ -15,7 +15,9 @@ L7 opens L3's pinned maps under `/sys/fs/bpf/ditchddos` and writes bans/presets 
    file (api.rs, notifier.rs, cache.rs, panel_api.rs, the BPF .c files).
 3. **Golden path cloning.** Before adding a feature, read only the golden-path file for that layer.
 4. **Self-maintenance.** After adding or renaming modules, pub items, routes, config fields, tables
-   or BPF maps, run `make map` (= `python3 .agent/update_map.py`) before finishing.
+   or BPF maps, run `make map` (= `python3 .agent/update_map.py`) before finishing. The panel route
+   tests (`every_api_route_needs_a_session`, `every_route_of_the_router_has_a_requirement`) take their
+   route list from `.agent/schema_summary.md`, so a new route is tested only after `make map`.
 
 ## Commands (run from `ditchddos-l7/` unless noted)
 

@@ -3,8 +3,8 @@ mod firewall;
 mod manager;
 mod maps;
 mod offload;
-pub mod selftest;
 pub mod quic;
+pub mod selftest;
 mod synproxy;
 mod sys;
 

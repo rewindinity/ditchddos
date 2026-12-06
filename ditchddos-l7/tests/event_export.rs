@@ -18,6 +18,9 @@ use tempfile::TempDir;
 use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, UdpSocket};
 
+mod common;
+use common::eventually;
+
 type Log = Arc<Mutex<Vec<(String, Value)>>>;
 
 /// Records path and JSON body; answers after `delay`.
@@ -49,14 +52,6 @@ async fn http_receiver(delay: Duration) -> (SocketAddr, Log) {
         }
     });
     (addr, log)
-}
-
-async fn eventually(what: &str, check: impl Fn() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while !check() {
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
 }
 
 fn fields(status: u16) -> Map<String, Value> {
@@ -96,7 +91,7 @@ async fn every_sink_receives_events_and_a_slow_one_never_blocks() {
     ConfigEngine::write_file(layout.config_file(), &config).expect("write");
     let engine = ConfigEngine::load_or_init_local(layout.config_file()).expect("engine");
     let service = ExportService::start(engine, layout.clone());
-    eventually("the sinks to start", || counters().len() == 6).await;
+    eventually("the sinks to start", async || counters().len() == 6).await;
 
     let started = Instant::now();
     for index in 0..2_000u16 {
@@ -118,13 +113,13 @@ async fn every_sink_receives_events_and_a_slow_one_never_blocks() {
         started.elapsed()
     );
 
-    eventually("Loki to receive", || {
+    eventually("Loki to receive", async || {
         loki_log.lock().expect("log").iter().any(|(path, body)| {
             path == "/loki/api/v1/push" && body["streams"][0]["stream"]["env"] == "test"
         })
     })
     .await;
-    eventually("OTLP to receive", || {
+    eventually("OTLP to receive", async || {
         otlp_log.lock().expect("log").iter().any(|(path, body)| {
             path == "/v1/logs"
                 && body["resourceLogs"][0]["scopeLogs"][0]["logRecords"][0]["body"]["stringValue"]
@@ -164,7 +159,7 @@ async fn every_sink_receives_events_and_a_slow_one_never_blocks() {
     );
 
     let file = tmp.path().join("logs/events.jsonl");
-    eventually("the file sink", || {
+    eventually("the file sink", async || {
         std::fs::read_to_string(&file).is_ok_and(|text| text.lines().count() == 2_000)
     })
     .await;

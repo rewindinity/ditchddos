@@ -32,6 +32,9 @@ use tempfile::TempDir;
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsConnector;
 
+mod common;
+use common::eventually;
+
 const API_KEY: &str = "cluster-test-api-key-0123456789abcdef";
 const SECRET: &str = "shared-server-secret-0123456789abcdef";
 const SITE: &str = "site.example.com";
@@ -318,16 +321,6 @@ fn status_of<'a>(statuses: &'a [NodeStatus], worker: &Worker) -> &'a NodeStatus 
         .iter()
         .find(|status| status.url == worker.url)
         .expect("status")
-}
-
-async fn eventually(what: &str, check: impl AsyncFn() -> bool) {
-    for _ in 0..500 {
-        if check().await {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("timed out waiting until {what}");
 }
 
 fn ban_by_hand(list: &ManualBans, target: &str, scope: BanScope) {

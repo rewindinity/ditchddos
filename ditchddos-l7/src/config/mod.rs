@@ -87,8 +87,8 @@ macro_rules! redacted_debug {
 
 pub mod agents;
 pub mod api;
-pub mod crs;
 pub mod cache;
+pub mod crs;
 mod db_watch;
 mod domain_index;
 pub mod edge;
@@ -118,8 +118,8 @@ use tracing::{debug, info, warn};
 
 pub use agents::*;
 pub use api::*;
-pub use crs::*;
 pub use cache::*;
+pub use crs::*;
 pub use db_watch::spawn_database_watch;
 pub use domain_index::DomainIndex;
 pub use edge::*;

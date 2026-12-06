@@ -352,63 +352,74 @@ async fn every_response_forbids_framing_sniffing_and_foreign_scripts() {
     }
 }
 
+/// Every panel route `make map` lists in `.agent/schema_summary.md`, with each `{param}` filled in.
+fn mapped_api_routes() -> Vec<(Method, String)> {
+    let map = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../.agent/schema_summary.md"
+    ))
+    .expect("read .agent/schema_summary.md");
+    map.lines()
+        .skip_while(|line| !line.starts_with("### Panel API"))
+        .skip(1)
+        .take_while(|line| !line.starts_with("### "))
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            let method: Method = words.next()?.parse().ok()?;
+            let path = words.next()?.strip_prefix("/api/")?;
+            let filled: Vec<&str> = path
+                .split('/')
+                .map(|part| {
+                    if part.starts_with('{') {
+                        "a.example"
+                    } else {
+                        part
+                    }
+                })
+                .collect();
+            Some((method, format!("/api/{}", filled.join("/"))))
+        })
+        .collect()
+}
+
 #[tokio::test]
 async fn every_api_route_needs_a_session() {
+    const SIGNED_OUT: [(&str, &str); 4] = [
+        ("POST", "/api/login"),
+        ("POST", "/api/login/passkey/options"),
+        ("POST", "/api/login/passkey"),
+        ("GET", "/api/session"),
+    ];
     let harness = start(|_| {}).await;
+    let mapped = mapped_api_routes();
+    assert!(mapped.len() > 100, "the route map looks truncated");
+    for (method, path) in SIGNED_OUT {
+        assert!(
+            mapped.iter().any(|(m, p)| m == method && p == path),
+            "{method} {path} is missing from the map"
+        );
+    }
 
-    for (method, path) in [
-        (Method::GET, "/api/overview"),
-        (Method::GET, "/api/logs"),
-        (Method::GET, "/api/domains"),
-        (Method::POST, "/api/domains"),
-        (Method::PUT, "/api/domains/a.example"),
-        (Method::DELETE, "/api/domains/a.example"),
-        (Method::POST, "/api/domains/a.example/purge"),
-        (Method::PUT, "/api/domains/a.example/certificate"),
-        (Method::GET, "/api/settings"),
-        (Method::PUT, "/api/settings/telemetry"),
-        (Method::PUT, "/api/settings/xdp"),
-        (Method::GET, "/api/ipsets"),
-        (Method::PUT, "/api/ipsets/geoip/PL.cidr"),
-        (Method::DELETE, "/api/ipsets/geoip/PL.cidr"),
-        (Method::PUT, "/api/ipsets/geoip/PL.cidr/xdp"),
-        (Method::GET, "/api/feeds"),
-        (Method::POST, "/api/feeds/monitors/update"),
-        (Method::POST, "/api/feeds/monitors/apply-held"),
-        (Method::GET, "/api/feeds/monitors/history"),
-        (Method::GET, "/api/countries"),
-        (Method::POST, "/api/countries/update"),
-        (Method::POST, "/api/countries/import"),
-        (Method::POST, "/api/countries/PL/apply-held"),
-        (Method::GET, "/api/countries/PL/history"),
-        (Method::GET, "/api/asns"),
-        (Method::POST, "/api/asns"),
-        (Method::POST, "/api/asns/update"),
-        (Method::GET, "/api/asns/lookup?ip=192.0.2.1"),
-        (Method::POST, "/api/asns/AS1/apply-held"),
-        (Method::GET, "/api/asns/AS1/history"),
-        (Method::GET, "/api/templates/403.html"),
-        (Method::PUT, "/api/templates/403.html"),
-        (Method::GET, "/api/bans"),
-        (Method::GET, "/api/bans/manual"),
-        (Method::POST, "/api/bans"),
-        (Method::PATCH, "/api/bans/192.0.2.1"),
-        (Method::DELETE, "/api/bans/192.0.2.1"),
-        (Method::DELETE, "/api/presets/ratelimit"),
-        (Method::DELETE, "/api/presets/manual"),
-        (Method::GET, "/api/xdp"),
-        (Method::PUT, "/api/xdp/limits"),
-        (Method::PUT, "/api/xdp/node-limits"),
-        (Method::GET, "/api/xdp/drops"),
-        (Method::POST, "/api/password"),
-        (Method::POST, "/api/logout"),
-    ] {
+    // Rest and guard patterns that the map cannot list.
+    let unmapped = [
+        (Method::PATCH, "/api/bans/192.0.2.1".to_string()),
+        (Method::DELETE, "/api/bans/192.0.2.1".to_string()),
+        (Method::DELETE, "/api/bans/2001:db8::/64".to_string()),
+        (Method::PUT, "/api/settings/listeners".to_string()),
+        (Method::PUT, "/api/settings/panel".to_string()),
+        (Method::GET, "/api/templates/errors/502.html".to_string()),
+        (Method::PUT, "/api/templates/errors/502.html".to_string()),
+    ];
+    for (method, path) in mapped.into_iter().chain(unmapped) {
+        if SIGNED_OUT.contains(&(method.as_str(), path.as_str())) {
+            continue;
+        }
         for cookie in [None, Some("ditch_panel=forged".to_string())] {
             let call = Call {
                 cookie,
                 ..Call::default()
             };
-            let reply = harness.send(method.clone(), path, Vec::new(), &call).await;
+            let reply = harness.send(method.clone(), &path, Vec::new(), &call).await;
             assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{method} {path}");
         }
     }

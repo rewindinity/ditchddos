@@ -27,7 +27,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 use tempfile::TempDir;
 use tokio::net::{TcpListener, TcpStream};
-use tokio_postgres::{Client, NoTls};
+use tokio_postgres::Client;
+
+mod common;
+use common::{connect, eventually};
 
 const NEEDS_POSTGRES: &str = "set DITCHDDOS_TEST_POSTGRES_URL";
 const HOST_NAME: &str = "protected.example.com";
@@ -43,12 +46,6 @@ fn server_url() -> String {
 fn with_search_path(url: &str, schema: &str) -> String {
     let separator = if url.contains('?') { '&' } else { '?' };
     format!("{url}{separator}options=-csearch_path%3D{schema}&application_name={schema}")
-}
-
-async fn connect(url: &str) -> Client {
-    let (client, connection) = tokio_postgres::connect(url, NoTls).await.expect("connect");
-    tokio::spawn(connection);
-    client
 }
 
 struct Database {
@@ -89,6 +86,16 @@ impl Database {
             .await
             .expect("count")
             .get(0)
+    }
+
+    /// `None` until the edge has created the table.
+    async fn try_count(&self, table: &str) -> Option<i64> {
+        let sql = format!("SELECT count(*) FROM {table}");
+        self.client
+            .query_one(&sql, &[])
+            .await
+            .ok()
+            .map(|row| row.get(0))
     }
 
     async fn drop_schema(self) {
@@ -854,19 +861,26 @@ async fn a_database_outage_costs_logs_but_neither_requests_nor_counters() {
     let edge = start_edge(&through_tunnel, backend).await;
 
     assert_eq!(get(&edge, "/before").await, StatusCode::OK);
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-    assert_eq!(database.count("stats_full_logs").await, 1);
+    eventually("the first log row", async || {
+        database.try_count("stats_full_logs").await == Some(1)
+    })
+    .await;
 
     tunnel.cut();
     for _ in 0..50 {
         assert_eq!(get(&edge, "/during").await, StatusCode::OK);
     }
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-    assert!(edge.telemetry.lost_events() >= 50, "logs were dropped");
+    eventually("the logs to be dropped", async || {
+        edge.telemetry.lost_events() >= 50
+    })
+    .await;
 
     tunnel.restore();
     assert_eq!(get(&edge, "/after").await, StatusCode::OK);
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    eventually("the log row after the outage", async || {
+        database.try_count("stats_full_logs").await == Some(2)
+    })
+    .await;
     edge.server.shutdown().await;
 
     let paths: Vec<String> = database

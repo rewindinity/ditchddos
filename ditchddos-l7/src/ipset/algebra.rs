@@ -145,6 +145,7 @@ impl RangeSet {
         subtract(&mut self.v4, &other.v4) + subtract(&mut self.v6, &other.v6)
     }
 
+    #[cfg(test)]
     pub fn remove_network(&mut self, network: IpNetwork) -> usize {
         self.subtract(&Self::from_networks([network]))
     }
@@ -159,16 +160,19 @@ impl RangeSet {
         }
     }
 
+    #[cfg(test)]
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.v4.is_empty() && self.v6.is_empty()
     }
 
+    #[cfg(test)]
     pub fn v4_ranges(&mut self) -> &[(u32, u32)] {
         self.normalize();
         &self.v4
     }
 
+    #[cfg(test)]
     pub fn v6_ranges(&mut self) -> &[(u128, u128)] {
         self.normalize();
         &self.v6

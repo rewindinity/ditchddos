@@ -405,6 +405,7 @@ pub fn scan_cookies(headers: &HeaderMap, targets: &LfiTargets) -> Option<LfiRule
     cookie_fields(headers).find_map(|value| scan(value, Placement::Value, targets))
 }
 
+#[cfg(test)]
 #[must_use]
 pub fn scan_multipart(body: &[u8], boundary: &str, targets: &LfiTargets) -> Option<LfiRule> {
     multipart_fields(body, boundary).find_map(|value| scan(value, Placement::Value, targets))
