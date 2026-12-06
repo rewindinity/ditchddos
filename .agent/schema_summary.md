@@ -199,13 +199,13 @@ POST    /cluster/v1/simulation/abort -> abort (L108)
 
 ### First-run setup, `/api/setup/` (ditchddos-l7/src/setup/web.rs)
 
-POST    /api/setup/session -> exchange (L347)
-GET     /api/setup/state -> is_empty (L357)
-POST    /api/setup/check-host -> check_host (L373)
-POST    /api/setup/test-postgres -> probe (L381)
-POST    /api/setup/test-discord -> probe (L385)
-POST    /api/setup/totp -> totp_setup (L389)
-POST    /api/setup/apply -> apply (L390)
+POST    /api/setup/session -> exchange (L340)
+GET     /api/setup/state -> is_empty (L350)
+POST    /api/setup/check-host -> check_host (L366)
+POST    /api/setup/test-postgres -> probe (L374)
+POST    /api/setup/test-discord -> probe (L378)
+POST    /api/setup/totp -> totp_setup (L382)
+POST    /api/setup/apply -> apply (L383)
 
 ### Fixed paths and prefixes
 
@@ -282,9 +282,9 @@ Root is `DitchConfig`. Fields are `name: Type`; `[rename_all=...]` etc. are serd
 - enum ExprAction [rename_all=snake_case] (L25): Pass | Allow | Block | Challenge
 - enum ExprField [rename_all=snake_case] (L37): ClientIp | IpSet | Asn | Country | Source | AgentSet | UserAgent | UriPath | Suspect
 - enum ExprOp [rename_all=snake_case] (L55): Eq | Ne | In | NotIn | Contains | StartsWith | EndsWith | Matches
-- struct Predicate (L82): {field: ExprField, op: ExprOp, value: String, values: Vec<String>}
-- enum Condition [rename_all=snake_case] [tag=type] (L95): All | Any | Not | Match
-- struct ExpressionRule (L130): {name: String, enabled: bool, when: Condition, then: ExprAction, otherwise: Option<ExprAction>}
+- struct Predicate (L81): {field: ExprField, op: ExprOp, value: String, values: Vec<String>}
+- enum Condition [rename_all=snake_case] [tag=type] (L94): All | Any | Not | Match
+- struct ExpressionRule (L129): {name: String, enabled: bool, when: Condition, then: ExprAction, otherwise: Option<ExprAction>}
 
 ### ditchddos-l7/src/config/feeds.rs
 - struct FeedsConfig (L8): {fetch_on: FetchOn, sources: Vec<FeedSourceConfig>, countries: Option<CountriesConfig>, asns: Option<AsnsConfig>}

@@ -113,6 +113,10 @@ criterion = { version = "0.8", default-features = false, features = ["cargo_benc
 tempfile = "3.12"
 tokio = { version = "1.40", features = ["test-util"] }
 
+# PBKDF2 at 600,000 iterations takes ~1.6 s per hash unoptimized; panel tests sign in often.
+[profile.dev.package.ring]
+opt-level = 3
+
 [profile.release]
 lto = "fat"
 codegen-units = 1

@@ -175,23 +175,6 @@ impl DefaultL7Handler {
     }
 
     #[must_use]
-    pub fn with_proxy(proxy: ReverseProxy) -> Self {
-        Self {
-            proxy,
-            cache: ResponseCache::default(),
-            ..Self::default()
-        }
-    }
-
-    #[must_use]
-    pub fn with_cache(cache: ResponseCache) -> Self {
-        Self {
-            cache,
-            ..Self::default()
-        }
-    }
-
-    #[must_use]
     pub fn with_proxy_and_cache(proxy: ReverseProxy, cache: ResponseCache) -> Self {
         Self {
             proxy,
@@ -236,21 +219,6 @@ impl DefaultL7Handler {
     pub fn with_detector(mut self, detector: AttackDetector) -> Self {
         self.detector = detector;
         self
-    }
-
-    #[must_use]
-    pub const fn proxy(&self) -> &ReverseProxy {
-        &self.proxy
-    }
-
-    #[must_use]
-    pub const fn static_host(&self) -> &StaticFileServer {
-        &self.static_host
-    }
-
-    #[must_use]
-    pub const fn cache(&self) -> &ResponseCache {
-        &self.cache
     }
 }
 

@@ -47,8 +47,6 @@ pub enum LfiRule {
 }
 
 impl LfiRule {
-    pub const ALL: [Self; 4] = [Self::Traversal, Self::Target, Self::Wrapper, Self::Nul];
-
     #[must_use]
     pub const fn rule_id(self) -> &'static str {
         match self {
@@ -93,11 +91,6 @@ impl LfiTargets {
     fn contains(&self, target: &str) -> bool {
         target.len() <= self.max_len()
             && (BUILTIN_TARGETS.contains(target) || self.extra.contains(target))
-    }
-
-    #[must_use]
-    pub fn builtin_len() -> usize {
-        BUILTIN_TARGETS.len()
     }
 }
 

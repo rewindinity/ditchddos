@@ -327,7 +327,6 @@ pub enum TlsPolicyRejection {
     UnknownDomain { sni: String },
     TlsDisabledForDomain { sni: String },
     HttpOverTlsDisabledForDomain { sni: String },
-    ClientTlsVersionDisallowed { sni: String },
 }
 
 /// Pre-built `(TlsVersionPolicy x AlpnPolicy)` matrix of [`rustls::ServerConfig`]s plus QUIC TLS 1.3 config.
@@ -498,16 +497,6 @@ impl TlsPolicyMatrix {
     #[must_use]
     pub fn quic_server_config(&self) -> quinn::ServerConfig {
         self.quic_server_config.clone()
-    }
-
-    #[must_use]
-    pub fn cert_registry(&self) -> &Arc<CertRegistry> {
-        &self.cert_registry
-    }
-
-    #[must_use]
-    pub fn config_engine(&self) -> &ConfigEngine {
-        &self.config_engine
     }
 }
 

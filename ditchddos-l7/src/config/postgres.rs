@@ -76,11 +76,6 @@ impl PostgresConfigStore {
         }
     }
 
-    #[must_use]
-    pub fn connection_url(&self) -> &str {
-        &self.connection_url
-    }
-
     /// One client per URL serves every poll and save, and the schema is applied once per process,
     /// since its DDL takes catalog locks.
     pub(super) async fn connect(&self) -> Result<Arc<Client>, PostgresConfigError> {

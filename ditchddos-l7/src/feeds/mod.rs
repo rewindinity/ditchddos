@@ -90,11 +90,6 @@ pub fn fetches_here(config: &DitchConfig, mode: OperatingMode) -> bool {
     }
 }
 
-#[must_use]
-pub const fn file_kind(category: FeedCategory) -> FileKind {
-    presets::file_kind(category)
-}
-
 /// The feed that writes this set file, if any. Names compare without case, as set names do.
 #[must_use]
 pub fn owner_of(config: &FeedsConfig, kind: FileKind, file: &str) -> Option<String> {

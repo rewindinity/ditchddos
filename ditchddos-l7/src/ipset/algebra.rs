@@ -215,22 +215,6 @@ impl RangeSet {
         }
     }
 
-    /// Requires a normalized set.
-    #[must_use]
-    pub fn overlaps(&self, network: IpNetwork) -> bool {
-        debug_assert!(self.normalized);
-        match network {
-            IpNetwork::V4(network) => {
-                let (start, end) = v4_bounds(network);
-                covers(&self.v4, start, end)
-            }
-            IpNetwork::V6(network) => {
-                let (start, end) = v6_bounds(network);
-                covers(&self.v6, start, end)
-            }
-        }
-    }
-
     /// Identifies the set's content independently of how it was listed.
     pub fn digest(&mut self) -> String {
         use sha2::{Digest, Sha256};
@@ -701,16 +685,6 @@ mod tests {
         assert!(set.contains(ip("45.12.0.76")));
         assert!(set.contains(ip("45.12.0.78")));
         assert_eq!(set.prefix_counts(), (8, 0));
-    }
-
-    #[test]
-    fn overlaps_finds_any_intersection() {
-        let set = RangeSet::from_networks([net("10.1.0.0/16"), net("2001:db8::/32")]);
-        assert!(set.overlaps(net("10.0.0.0/8")));
-        assert!(set.overlaps(net("10.1.2.3")));
-        assert!(!set.overlaps(net("10.2.0.0/16")));
-        assert!(set.overlaps(net("2001:db8:1::/48")));
-        assert!(!set.overlaps(net("2001:db9::/32")));
     }
 
     #[test]

@@ -675,11 +675,6 @@ impl<IO> RecordingStream<IO> {
         self.recording = false;
         std::mem::take(&mut self.recorded)
     }
-
-    #[must_use]
-    pub fn get_ref(&self) -> &IO {
-        &self.inner
-    }
 }
 
 impl<IO> AsyncRead for RecordingStream<IO>
@@ -745,7 +740,6 @@ pub struct QuicHandshakeMetadata {
     pub protocol: Option<Vec<u8>>,
     pub server_name: Option<String>,
     pub ja4: Option<Ja4Fingerprint>,
-    pub client_hello: Option<ParsedClientHello>,
 }
 
 /// Intercepts QUIC `CRYPTO` frames prior to handshake completion to extract [`Ja4Fingerprint`].
@@ -783,7 +777,6 @@ impl crypto::ServerConfig for Ja4QuicServerConfig {
             inner: inner_session,
             hs_buf: Vec::with_capacity(1536),
             capturing: true,
-            parsed_hello: None,
             ja4: None,
         })
     }
@@ -793,7 +786,6 @@ struct Ja4QuicSession {
     inner: Box<dyn crypto::Session>,
     hs_buf: Vec<u8>,
     capturing: bool,
-    parsed_hello: Option<ParsedClientHello>,
     ja4: Option<Ja4Fingerprint>,
 }
 
@@ -812,7 +804,6 @@ impl crypto::Session for Ja4QuicSession {
             protocol,
             server_name,
             ja4: self.ja4.clone(),
-            client_hello: self.parsed_hello.clone(),
         }))
     }
 
@@ -845,7 +836,6 @@ impl crypto::Session for Ja4QuicSession {
                 {
                     if let Ok(parsed) = parse_client_hello_handshake(&self.hs_buf[..total]) {
                         self.ja4 = Some(parsed.compute_ja4(Ja4Transport::Quic));
-                        self.parsed_hello = Some(parsed);
                     }
                     self.capturing = false;
                     self.hs_buf = Vec::new();

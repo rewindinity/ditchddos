@@ -181,11 +181,6 @@ pub enum AgentSetError {
     TooManyCategories,
 }
 
-#[must_use]
-pub fn builtin_index(name: &str) -> Option<usize> {
-    BUILTIN.iter().position(|builtin| *builtin == name)
-}
-
 /// Lowercase letters, digits, `_` and `-`, starting with a letter or digit.
 pub fn check_category(name: &str) -> Result<(), String> {
     let valid = !name.is_empty()

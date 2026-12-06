@@ -24,28 +24,27 @@ L65 const BROWSER_AGENTS: &[&str]
 L94 fn matches_a_browser(pattern: &Pattern) -> bool
 L112 fn browser_matching_patterns(patterns: &[Pattern]) -> Vec<&Pattern>
 L169 enum AgentSetError
-L185 fn builtin_index(name: &str) -> Option<usize>
-L190 fn check_category(name: &str) -> Result<(), String>
-L211 struct AgentMatch(u64)
-L213 impl AgentMatch
-  L220 const fn has(self, bit: usize) -> bool
-  L225 const fn is_empty(self) -> bool
-  L229 fn bits(self) -> impl Iterator<Item = usize>
-L236 struct AgentSetInfo
-L252 struct LoadedAgentSet
-L448 struct AgentSnapshot
-L514 impl AgentSnapshot
-  L517 fn builtin() -> Arc<Self>
-  L522 fn builtin_ref() -> &'static Self
-  L528 fn build(files: Vec<LoadedAgentSet>) -> Result<Self, AgentSetError>
-  L574 fn classify(&self, agent: &[u8]) -> AgentMatch
-  L601 fn explain(&self, agent: &[u8]) -> BTreeMap<String, String>
-  L616 fn bit(&self, category: &str) -> Option<usize>
-  L621 fn has(&self, found: AgentMatch, category: &str) -> bool
-  L625 fn names(&self, found: AgentMatch) -> impl Iterator<Item = &str>
-  L632 fn categories(&self) -> &[String]
-  L637 fn sets(&self) -> &[AgentSetInfo]
-L643 fn load_dir(dir: &Path) -> Result<Vec<LoadedAgentSet>, AgentSetError>
+L185 fn check_category(name: &str) -> Result<(), String>
+L206 struct AgentMatch(u64)
+L208 impl AgentMatch
+  L215 const fn has(self, bit: usize) -> bool
+  L220 const fn is_empty(self) -> bool
+  L224 fn bits(self) -> impl Iterator<Item = usize>
+L231 struct AgentSetInfo
+L247 struct LoadedAgentSet
+L443 struct AgentSnapshot
+L509 impl AgentSnapshot
+  L512 fn builtin() -> Arc<Self>
+  L517 fn builtin_ref() -> &'static Self
+  L523 fn build(files: Vec<LoadedAgentSet>) -> Result<Self, AgentSetError>
+  L569 fn classify(&self, agent: &[u8]) -> AgentMatch
+  L596 fn explain(&self, agent: &[u8]) -> BTreeMap<String, String>
+  L611 fn bit(&self, category: &str) -> Option<usize>
+  L616 fn has(&self, found: AgentMatch, category: &str) -> bool
+  L620 fn names(&self, found: AgentMatch) -> impl Iterator<Item = &str>
+  L627 fn categories(&self) -> &[String]
+  L632 fn sets(&self) -> &[AgentSetInfo]
+L638 fn load_dir(dir: &Path) -> Result<Vec<LoadedAgentSet>, AgentSetError>
 
 ### ditchddos-l7/src/agents/normalize.rs
 L9 const MAX_PATTERNS_PER_SET: usize
@@ -336,10 +335,8 @@ L691 fn set_certificate_handover(domains: BTreeSet<String>)
 L699 fn certificate_handed_over(domain: &str) -> bool
 L709 fn handover_domains(state: &SyncState, accept: &BTreeSet<SyncScope>) -> BTreeSet<String>
 L718 fn accepted(config: &DitchConfig) -> BTreeSet<SyncScope>
-L726 const SCOPES_HEADER: &str
-L728 const SOURCE_HEADER: &str
-L731 fn parse_scopes(raw: &str) -> BTreeSet<SyncScope>
-L736 fn join_scopes(scopes: &BTreeSet<SyncScope>) -> String
+L726 fn parse_scopes(raw: &str) -> BTreeSet<SyncScope>
+L731 fn join_scopes(scopes: &BTreeSet<SyncScope>) -> String
 
 ### ditchddos-l7/src/cluster/wire.rs
 L12 struct FileDigest
@@ -504,14 +501,13 @@ L27 enum ExprAction
 L39 enum ExprField
 L57 enum ExprOp
 L68 const SOURCES: [&str; 10]
-L80 const SUSPECTS: [&str; 5]
-L84 struct Predicate
-L97 enum Condition
-L104 impl Condition
-  L106 fn size(&self) -> usize
-  L115 fn depth(&self) -> usize
-L132 struct ExpressionRule
-L143 fn validate_expressions(rules: &[ExpressionRule], scope: &str) -> Result<(), String>
+L83 struct Predicate
+L96 enum Condition
+L103 impl Condition
+  L105 fn size(&self) -> usize
+  L114 fn depth(&self) -> usize
+L131 struct ExpressionRule
+L142 fn validate_expressions(rules: &[ExpressionRule], scope: &str) -> Result<(), String>
 
 ### ditchddos-l7/src/config/feeds.rs
 L10 struct FeedsConfig
@@ -832,9 +828,8 @@ L63 const CONFIG_CHANNEL: &str
 L67 struct PostgresConfigStore
 L71 impl PostgresConfigStore
   L73 fn new(connection_url: impl Into<String>) -> Self
-  L80 fn connection_url(&self) -> &str
-  L132 async fn fetch_config(&self, node_id: &str) -> Result<Option<DitchConfig>, PostgresConfigError>
-  L171 async fn save_config(&self, config: &DitchConfig) -> Result<(), PostgresConfigError>
+  L127 async fn fetch_config(&self, node_id: &str) -> Result<Option<DitchConfig>, PostgresConfigError>
+  L166 async fn save_config(&self, config: &DitchConfig) -> Result<(), PostgresConfigError>
 
 ### ditchddos-l7/src/config/sync.rs
 L8 enum SyncScope
@@ -1135,18 +1130,17 @@ L23 fn all_codes() -> impl Iterator<Item = &'static str>
 
 ### ditchddos-l7/src/feeds/mod.rs
 L86 fn fetches_here(config: &DitchConfig, mode: OperatingMode) -> bool
-L94 const fn file_kind(category: FeedCategory) -> FileKind
-L100 fn owner_of(config: &FeedsConfig, kind: FileKind, file: &str) -> Option<String>
-L121 fn sync_exclusions(config: &DitchConfig) -> HashSet<(FileKind, String)>
-L158 enum FeedStatus
-L188 struct FeedView
-L207 struct FeedsReport
-L219 struct FeedHealth
-L229 struct RunSummary
-L263 struct Feeds
-L277 struct FeedsService
-L282 impl FeedsService
-  L283 async fn shutdown(self)
+L95 fn owner_of(config: &FeedsConfig, kind: FileKind, file: &str) -> Option<String>
+L116 fn sync_exclusions(config: &DitchConfig) -> HashSet<(FileKind, String)>
+L153 enum FeedStatus
+L183 struct FeedView
+L202 struct FeedsReport
+L214 struct FeedHealth
+L224 struct RunSummary
+L258 struct Feeds
+L272 struct FeedsService
+L277 impl FeedsService
+  L278 async fn shutdown(self)
 
 ### ditchddos-l7/src/feeds/presets.rs
 L17 struct Preset
@@ -1288,10 +1282,9 @@ L60 impl RangeSet
   L196 fn networks(&mut self) -> Vec<IpNetwork>
   L203 fn prefix_counts(&mut self) -> (usize, usize)
   L210 fn contains(&self, ip: IpAddr) -> bool
-  L220 fn overlaps(&self, network: IpNetwork) -> bool
-  L235 fn digest(&mut self) -> String
-L401 fn range_cover_len(start: IpAddr, end: IpAddr) -> Option<usize>
-L415 fn range_to_networks(start: IpAddr, end: IpAddr) -> Option<Vec<IpNetwork>>
+  L219 fn digest(&mut self) -> String
+L385 fn range_cover_len(start: IpAddr, end: IpAddr) -> Option<usize>
+L399 fn range_to_networks(start: IpAddr, end: IpAddr) -> Option<Vec<IpNetwork>>
 
 ### ditchddos-l7/src/ipset/mod.rs
 L30 enum IpSetError
@@ -1686,7 +1679,6 @@ L170 impl ReportStore
   L279 fn get(&self, id: &str) -> Option<AttackReport>
   L287 fn delete(&self, id: &str) -> bool
   L305 fn prune(&self, now: u64, retention_secs: u64)
-  L331 fn dir(&self) -> &Path
 
 ### ditchddos-l7/src/notify/smtp.rs
 L21 (crate) const DEFAULT_SPACING: Duration
@@ -2231,22 +2223,17 @@ L143 impl<F, Fut> RequestHandler for FnRequestHandler<F> where F: Fn(Request<Req
 L158 struct DefaultL7Handler
 L171 impl DefaultL7Handler
   L173 fn new() -> Self
-  L178 fn with_proxy(proxy: ReverseProxy) -> Self
-  L187 fn with_cache(cache: ResponseCache) -> Self
-  L195 fn with_proxy_and_cache(proxy: ReverseProxy, cache: ResponseCache) -> Self
-  L205 fn with_ip_sets(mut self, ip_sets: IpSetManager) -> Self
-  L212 fn with_waf(mut self, waf: WafEngine) -> Self
-  L218 fn with_error_pages(mut self, error_pages: ErrorPages) -> Self
-  L224 fn with_turnstile(mut self, turnstile: TurnstileClient) -> Self
-  L230 fn with_telemetry(mut self, telemetry: Telemetry) -> Self
-  L236 fn with_detector(mut self, detector: AttackDetector) -> Self
-  L242 const fn proxy(&self) -> &ReverseProxy
-  L247 const fn static_host(&self) -> &StaticFileServer
-  L252 const fn cache(&self) -> &ResponseCache
-L257 impl RequestHandler for DefaultL7Handler
-L570 (crate) async fn dispatch_request(req: Request<ReqBody>, connection: Arc<ConnectionMetadata>, shared: &crate::server::tcp::Listening) -> (Response<RespBody>, SendLimits)
-L907 (crate) fn alt_svc_value(quic_port: u16) -> HeaderValue
-L918 (crate) fn plain_status_response(status: StatusCode, message: &'static str) -> Response<RespBody>
+  L178 fn with_proxy_and_cache(proxy: ReverseProxy, cache: ResponseCache) -> Self
+  L188 fn with_ip_sets(mut self, ip_sets: IpSetManager) -> Self
+  L195 fn with_waf(mut self, waf: WafEngine) -> Self
+  L201 fn with_error_pages(mut self, error_pages: ErrorPages) -> Self
+  L207 fn with_turnstile(mut self, turnstile: TurnstileClient) -> Self
+  L213 fn with_telemetry(mut self, telemetry: Telemetry) -> Self
+  L219 fn with_detector(mut self, detector: AttackDetector) -> Self
+L225 impl RequestHandler for DefaultL7Handler
+L538 (crate) async fn dispatch_request(req: Request<ReqBody>, connection: Arc<ConnectionMetadata>, shared: &crate::server::tcp::Listening) -> (Response<RespBody>, SendLimits)
+L875 (crate) fn alt_svc_value(quic_port: u16) -> HeaderValue
+L886 (crate) fn plain_status_response(status: StatusCode, message: &'static str) -> Response<RespBody>
 
 ### ditchddos-l7/src/server/limits.rs
 L25 (crate) struct Pressure
@@ -2456,10 +2443,9 @@ L126 async fn command(args: &CliArgs, setup: &SetupArgs) -> Result<(), String>
 L35 const TOKEN_FILE: &str
 L56 enum SetupServerError
 L94 struct SetupServer
-L102 impl SetupServer
-  L103 async fn start(layout: &DirectoryLayout, bind: SocketAddr, base: DitchConfig, mode_hint: Option<OperatingMode>, discord: Discord) -> Result<Self, SetupServerError>
-  L195 const fn local_addr(&self) -> SocketAddr
-  L200 async fn finished(self) -> Option<Applied>
+L101 impl SetupServer
+  L102 async fn start(layout: &DirectoryLayout, bind: SocketAddr, base: DitchConfig, mode_hint: Option<OperatingMode>, discord: Discord) -> Result<Self, SetupServerError>
+  L193 async fn finished(self) -> Option<Applied>
 
 ### ditchddos-l7/src/simulation/l7.rs
 L12 const MAX_SECS: u64
@@ -2712,13 +2698,12 @@ L658 struct RecordingStream<IO>
 L664 impl<IO> RecordingStream<IO>
   L666 fn new(inner: IO) -> Self
   L674 fn stop_recording_and_take(&mut self) -> Vec<u8>
-  L680 fn get_ref(&self) -> &IO
-L744 struct QuicHandshakeMetadata
-L752 struct Ja4QuicServerConfig
-L756 impl Ja4QuicServerConfig
-  L758 fn new(inner: Arc<QuicServerConfig>) -> Self
-L763 impl crypto::ServerConfig for Ja4QuicServerConfig
-L800 impl crypto::Session for Ja4QuicSession
+L739 struct QuicHandshakeMetadata
+L746 struct Ja4QuicServerConfig
+L750 impl Ja4QuicServerConfig
+  L752 fn new(inner: Arc<QuicServerConfig>) -> Self
+L757 impl crypto::ServerConfig for Ja4QuicServerConfig
+L792 impl crypto::Session for Ja4QuicSession
 
 ### ditchddos-l7/src/tls/mod.rs
 L40 fn ring_crypto_provider() -> Arc<CryptoProvider>
@@ -2750,16 +2735,14 @@ L214 impl DynamicSniResolver
 L229 impl ResolvesServerCert for DynamicSniResolver
 L296 impl ResolvesServerCert for RejectAllCertResolver
 L325 enum TlsPolicyRejection
-L335 struct TlsPolicyMatrix
-L351 impl TlsPolicyMatrix
-  L352 fn build(config_engine: ConfigEngine, cert_registry: Arc<CertRegistry>) -> Result<Self, TlsError>
-  L439 fn select_tcp_server_config(&self, sni: Option<&str>, parsed_hello: Option<&ParsedClientHello>) -> Result<(Arc<rustls::ServerConfig>, String), TlsPolicyRejection>
-  L494 fn rejecting_tcp_config(&self) -> Arc<rustls::ServerConfig>
-  L499 fn quic_server_config(&self) -> quinn::ServerConfig
-  L504 fn cert_registry(&self) -> &Arc<CertRegistry>
-  L509 fn config_engine(&self) -> &ConfigEngine
-L555 impl ProducesTickets for GenerationTicketer
-L617 impl StoresServerSessions for GenerationSessionCache
+L334 struct TlsPolicyMatrix
+L350 impl TlsPolicyMatrix
+  L351 fn build(config_engine: ConfigEngine, cert_registry: Arc<CertRegistry>) -> Result<Self, TlsError>
+  L438 fn select_tcp_server_config(&self, sni: Option<&str>, parsed_hello: Option<&ParsedClientHello>) -> Result<(Arc<rustls::ServerConfig>, String), TlsPolicyRejection>
+  L493 fn rejecting_tcp_config(&self) -> Arc<rustls::ServerConfig>
+  L498 fn quic_server_config(&self) -> quinn::ServerConfig
+L544 impl ProducesTickets for GenerationTicketer
+L606 impl StoresServerSessions for GenerationSessionCache
 
 ### ditchddos-l7/src/tls/renewal.rs
 L26 struct SuggestedWindow
@@ -2891,24 +2874,22 @@ L217 impl Prepared<'_>
 ### ditchddos-l7/src/waf/lfi.rs
 L42 enum LfiRule
 L49 impl LfiRule
-  L50 const ALL: [Self; 4]
-  L53 const fn rule_id(self) -> &'static str
-L66 enum Placement
-L72 struct LfiTargets
-L77 impl LfiTargets
-  L80 fn with_extra<'a>(extra: impl IntoIterator<Item = &'a str>) -> Self
-  L99 fn builtin_len() -> usize
-L158 fn normalize_target(line: &str) -> Option<String>
-L257 fn scan(raw: &[u8], placement: Placement, targets: &LfiTargets) -> Option<LfiRule>
-L299 (crate) fn query_fields(query: &[u8]) -> impl Iterator<Item = &[u8]>
-L308 (crate) fn cookie_fields(headers: &HeaderMap) -> impl Iterator<Item = &[u8]>
-L324 (crate) fn multipart_fields<'a>(body: &'a [u8], boundary: &str) -> impl Iterator<Item = &'a [u8]> + 'a
-L406 fn scan_query(query: &[u8], targets: &LfiTargets) -> Option<LfiRule>
-L411 fn scan_cookies(headers: &HeaderMap, targets: &LfiTargets) -> Option<LfiRule>
-L416 fn scan_multipart(body: &[u8], boundary: &str, targets: &LfiTargets) -> Option<LfiRule>
-L422 const MAX_MULTIPART_BOUNDARIES: usize
-L429 fn multipart_boundaries(content_type: &str) -> Vec<&str>
-L489 (crate) fn find(haystack: &[u8], needle: &[u8]) -> Option<usize>
+  L51 const fn rule_id(self) -> &'static str
+L64 enum Placement
+L70 struct LfiTargets
+L75 impl LfiTargets
+  L78 fn with_extra<'a>(extra: impl IntoIterator<Item = &'a str>) -> Self
+L151 fn normalize_target(line: &str) -> Option<String>
+L250 fn scan(raw: &[u8], placement: Placement, targets: &LfiTargets) -> Option<LfiRule>
+L292 (crate) fn query_fields(query: &[u8]) -> impl Iterator<Item = &[u8]>
+L301 (crate) fn cookie_fields(headers: &HeaderMap) -> impl Iterator<Item = &[u8]>
+L317 (crate) fn multipart_fields<'a>(body: &'a [u8], boundary: &str) -> impl Iterator<Item = &'a [u8]> + 'a
+L399 fn scan_query(query: &[u8], targets: &LfiTargets) -> Option<LfiRule>
+L404 fn scan_cookies(headers: &HeaderMap, targets: &LfiTargets) -> Option<LfiRule>
+L409 fn scan_multipart(body: &[u8], boundary: &str, targets: &LfiTargets) -> Option<LfiRule>
+L415 const MAX_MULTIPART_BOUNDARIES: usize
+L422 fn multipart_boundaries(content_type: &str) -> Vec<&str>
+L482 (crate) fn find(haystack: &[u8], needle: &[u8]) -> Option<usize>
 
 ### ditchddos-l7/src/waf/mod.rs
 L58 struct BanRequest
