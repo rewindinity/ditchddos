@@ -2022,68 +2022,68 @@ L233 impl ReverseProxy
   L245 const fn pool(&self) -> &UpstreamPool
   L250 const fn ws_tracker(&self) -> &WsConnectionTracker
   L254 async fn forward(&self, req: Request<ReqBody>, ctx: &RequestContext) -> Response<RespBody>
-  L518 (crate) async fn probe_backend(&self, target: &ParsedBackendTarget, probe: &BackendProbe) -> Result<StatusCode, ProxyError>
-  L526 (crate) fn targets(&self, domain: &str, config: &ProxyConfig) -> Result<Vec<ParsedBackendTarget>, ProxyError>
-L539 (crate) async fn probe_target(pool: &UpstreamPool, target: &ParsedBackendTarget, probe: &BackendProbe) -> Result<StatusCode, ProxyError>
-L587 impl RequestHandler for ReverseProxy
-L691 (crate) fn apply_forwarding_headers(headers: &mut HeaderMap, client: &ClientAddress, is_encrypted: bool, client_host: Option<HeaderValue>, passed: &[String])
-L742 (crate) fn client_host_value<B>(req: &Request<B>, routed_host: &str) -> Option<HeaderValue>
-L755 (crate) fn set_upstream_host(headers: &mut HeaderMap, host: Option<&HeaderValue>)
-L762 (crate) fn strip_host_port(raw: &str) -> Option<&str>
-L810 (crate) fn extract_client_host<'a, B>(req: &'a Request<B>, routed_host: &'a str) -> Cow<'a, str>
-L837 (crate) fn strip_hop_by_hop_headers(headers: &mut HeaderMap)
-L850 (crate) fn strip_hop_by_hop_headers_preserving_upgrade(headers: &mut HeaderMap)
-L899 (crate) fn headers_contain_token(headers: &HeaderMap, header_name: &HeaderName, expected_ascii_token: &str) -> bool
-L912 (crate) fn early_rejection_response(status: StatusCode, message: &'static str, req_version: Version, close_http1_stream: bool) -> Response<RespBody>
-L971 (crate) fn map_proxy_error_response(err: &ProxyError) -> Response<RespBody>
+  L523 (crate) async fn probe_backend(&self, target: &ParsedBackendTarget, probe: &BackendProbe) -> Result<StatusCode, ProxyError>
+  L531 (crate) fn targets(&self, domain: &str, config: &ProxyConfig) -> Result<Vec<ParsedBackendTarget>, ProxyError>
+L544 (crate) async fn probe_target(pool: &UpstreamPool, target: &ParsedBackendTarget, probe: &BackendProbe) -> Result<StatusCode, ProxyError>
+L592 impl RequestHandler for ReverseProxy
+L696 (crate) fn apply_forwarding_headers(headers: &mut HeaderMap, client: &ClientAddress, is_encrypted: bool, client_host: Option<HeaderValue>, passed: &[String])
+L747 (crate) fn client_host_value<B>(req: &Request<B>, routed_host: &str) -> Option<HeaderValue>
+L760 (crate) fn set_upstream_host(headers: &mut HeaderMap, host: Option<&HeaderValue>)
+L767 (crate) fn strip_host_port(raw: &str) -> Option<&str>
+L815 (crate) fn extract_client_host<'a, B>(req: &'a Request<B>, routed_host: &'a str) -> Cow<'a, str>
+L842 (crate) fn strip_hop_by_hop_headers(headers: &mut HeaderMap)
+L855 (crate) fn strip_hop_by_hop_headers_preserving_upgrade(headers: &mut HeaderMap)
+L904 (crate) fn headers_contain_token(headers: &HeaderMap, header_name: &HeaderName, expected_ascii_token: &str) -> bool
+L917 (crate) fn early_rejection_response(status: StatusCode, message: &'static str, req_version: Version, close_http1_stream: bool) -> Response<RespBody>
+L976 (crate) fn map_proxy_error_response(err: &ProxyError) -> Response<RespBody>
 
 ### ditchddos-l7/src/proxy/pool.rs
-L32 const DEFAULT_POOL_MAX_IDLE_PER_ORIGIN: usize
-L33 const DEFAULT_POOL_IDLE_TIMEOUT: Duration
-L51 enum UpstreamScheme
-L56 impl UpstreamScheme
-  L58 const fn default_port(self) -> u16
-L68 struct UpstreamTls
-L85 struct UpstreamOrigin
-L93 (crate) struct ParsedBackendTarget
-L98 impl ParsedBackendTarget
-  L99 (crate) fn parse(backend_url: &str) -> Result<Self, ProxyError>
-  L163 (crate) fn with_tls(mut self, tls: UpstreamTls) -> Self
-  L170 (crate) fn build_origin_form_uri(&self, incoming_uri: &Uri) -> Result<Uri, ProxyError>
-L209 (crate) enum TimeoutPhase
-L234 (crate) struct IoTimeoutBudget
-L240 impl IoTimeoutBudget
-  L242 (crate) fn new() -> Self
-  L246 (crate) fn activate(&self, read_timeout_ms: u64, write_timeout_ms: u64)
-  L254 (crate) fn deactivate(&self)
-  L260 (crate) fn timed_out(&self) -> Option<TimeoutPhase>
-L288 (crate) struct UpstreamStream
-L342 (crate) struct TimeoutIo<S>
-L349 impl<S: Unpin> TimeoutIo<S>
-  L351 (crate) fn new(inner: S, budget: Arc<IoTimeoutBudget>) -> Self
-L529 struct OriginPool
-L652 (crate) struct Checkout
-L672 struct UpstreamPool
-L701 impl UpstreamPool
-  L703 fn new(max_idle_per_origin: usize, idle_timeout: Duration) -> Self
-  L717 fn with_outbound_policy(mut self) -> Self
-  L723 fn with_tls_config(mut self, tls_config: Arc<rustls::ClientConfig>) -> Self
-  L729 fn connections_created(&self) -> u64
-  L734 fn idle_count(&self, origin: &UpstreamOrigin) -> usize
-  L744 fn origin(&self, origin: &UpstreamOrigin) -> Arc<OriginPool>
-  L758 (crate) async fn checkout_or_connect(&self, origin: &UpstreamOrigin, connect_timeout: Option<Duration>) -> Result<(CheckedOutConn, bool), ProxyError>
-  L772 (crate) async fn checkout(&self, origin: &Arc<OriginPool>, checkout: Checkout) -> Result<(CheckedOutConn, bool), ProxyError>
-  L876 (crate) async fn connect_fresh_http1(&self, origin: &UpstreamOrigin, connect_timeout: Option<Duration>) -> Result<CheckedOutConn, ProxyError>
-  L889 (crate) async fn connect_h1(&self, origin: &Arc<OriginPool>, connect_timeout: Option<Duration>, max_idle: usize) -> Result<CheckedOutConn, ProxyError>
-  L940 (crate) async fn dial_stream(&self, origin: &UpstreamOrigin, connect_timeout: Option<Duration>) -> Result<UpstreamStream, ProxyError>
-L1045 (crate) fn read_ca_file(path: &std::path::Path) -> Result<Vec<u8>, String>
-L1113 (crate) struct CheckedOutConn
-L1121 impl CheckedOutConn
-  L1122 (crate) fn sender_mut(&mut self) -> Option<&mut SendRequest<ReqBody>>
-  L1129 (crate) const fn is_h2(&self) -> bool
-  L1134 (crate) async fn send(&mut self, req: http::Request<ReqBody>) -> Option<hyper::Result<http::Response<Incoming>>>
-  L1144 (crate) fn return_to_pool(mut self)
-L1200 (crate) fn wrap_upstream_response_body<G: Send + Sync + Unpin + 'static>(incoming: Incoming, conn: CheckedOutConn, allow_keepalive: bool, read_timeout: Option<Duration>, guard: G) -> RespBody
+L33 const DEFAULT_POOL_MAX_IDLE_PER_ORIGIN: usize
+L34 const DEFAULT_POOL_IDLE_TIMEOUT: Duration
+L52 enum UpstreamScheme
+L57 impl UpstreamScheme
+  L59 const fn default_port(self) -> u16
+L69 struct UpstreamTls
+L86 struct UpstreamOrigin
+L94 (crate) struct ParsedBackendTarget
+L99 impl ParsedBackendTarget
+  L100 (crate) fn parse(backend_url: &str) -> Result<Self, ProxyError>
+  L164 (crate) fn with_tls(mut self, tls: UpstreamTls) -> Self
+  L171 (crate) fn build_origin_form_uri(&self, incoming_uri: &Uri) -> Result<Uri, ProxyError>
+L210 (crate) enum TimeoutPhase
+L235 (crate) struct IoTimeoutBudget
+L241 impl IoTimeoutBudget
+  L243 (crate) fn new() -> Self
+  L247 (crate) fn activate(&self, read_timeout_ms: u64, write_timeout_ms: u64)
+  L255 (crate) fn deactivate(&self)
+  L261 (crate) fn timed_out(&self) -> Option<TimeoutPhase>
+L289 (crate) struct UpstreamStream
+L343 (crate) struct TimeoutIo<S>
+L350 impl<S: Unpin> TimeoutIo<S>
+  L352 (crate) fn new(inner: S, budget: Arc<IoTimeoutBudget>) -> Self
+L551 struct OriginPool
+L664 (crate) struct Checkout
+L684 struct UpstreamPool
+L713 impl UpstreamPool
+  L715 fn new(max_idle_per_origin: usize, idle_timeout: Duration) -> Self
+  L729 fn with_outbound_policy(mut self) -> Self
+  L735 fn with_tls_config(mut self, tls_config: Arc<rustls::ClientConfig>) -> Self
+  L741 fn connections_created(&self) -> u64
+  L746 fn idle_count(&self, origin: &UpstreamOrigin) -> usize
+  L756 fn origin(&self, origin: &UpstreamOrigin) -> Arc<OriginPool>
+  L770 (crate) async fn checkout_or_connect(&self, origin: &UpstreamOrigin, connect_timeout: Option<Duration>) -> Result<(CheckedOutConn, bool), ProxyError>
+  L784 (crate) async fn checkout(&self, origin: &Arc<OriginPool>, checkout: Checkout) -> Result<(CheckedOutConn, bool), ProxyError>
+  L885 (crate) async fn connect_fresh_http1(&self, origin: &UpstreamOrigin, connect_timeout: Option<Duration>) -> Result<CheckedOutConn, ProxyError>
+  L898 (crate) async fn connect_h1(&self, origin: &Arc<OriginPool>, connect_timeout: Option<Duration>, max_idle: usize) -> Result<CheckedOutConn, ProxyError>
+  L949 (crate) async fn dial_stream(&self, origin: &UpstreamOrigin, connect_timeout: Option<Duration>) -> Result<UpstreamStream, ProxyError>
+L1054 (crate) fn read_ca_file(path: &std::path::Path) -> Result<Vec<u8>, String>
+L1122 (crate) struct CheckedOutConn
+L1130 impl CheckedOutConn
+  L1131 (crate) fn sender_mut(&mut self) -> Option<&mut SendRequest<ReqBody>>
+  L1138 (crate) const fn is_h2(&self) -> bool
+  L1143 (crate) async fn send(&mut self, req: http::Request<ReqBody>) -> Option<hyper::Result<http::Response<Incoming>>>
+  L1153 (crate) fn return_to_pool(mut self)
+L1209 (crate) fn wrap_upstream_response_body<G: Send + Sync + Unpin + 'static>(incoming: Incoming, conn: CheckedOutConn, allow_keepalive: bool, read_timeout: Option<Duration>, guard: G) -> RespBody
 
 ### ditchddos-l7/src/proxy/upstream.rs
 L26 (crate) struct Member
@@ -2097,20 +2097,24 @@ L82 impl Group
   L151 (crate) fn pick(&self, client: IpAddr, exclude: Option<usize>) -> Option<usize>
   L231 (crate) fn report(&self, index: usize, ok: bool)
   L258 (crate) fn begin(self: &Arc<Self>, index: usize) -> ActiveRequest
-  L268 (crate) async fn acquire(self: &Arc<Self>, index: usize, wait: Duration) -> Option<ActiveRequest>
-  L300 (crate) fn admit_client(self: &Arc<Self>, client: IpAddr) -> Option<ClientShare>
-L335 (crate) struct ActiveRequest
+  L304 (crate) fn admit_client(self: &Arc<Self>, client: IpAddr) -> Option<ClientShare>
+L339 (crate) struct ActiveRequest
 L351 (crate) struct ClientShare
-L373 struct BackendState
-L387 struct DomainUpstreams
-L430 struct UpstreamHealth((crate) Arc<Upstreams>)
-L438 impl UpstreamHealth
-  L440 fn snapshot(&self) -> Vec<DomainUpstreams>
-L452 (crate) type UpstreamSlot
-L456 (crate) struct Upstreams
-L461 impl Upstreams
-  L462 (crate) fn group(&self, domain: &str, config: &ProxyConfig) -> Result<Arc<Group>, ProxyError>
-  L479 (crate) fn check_health(&self, group: &Arc<Group>, pool: &UpstreamPool, host: &str, limits: &DomainLimits)
+L356 impl ClientShare
+  L359 (crate) async fn acquire(self, index: usize, wait: Duration) -> Result<RequestSlot, Self>
+L388 (crate) struct RequestSlot
+L394 impl RequestSlot
+  L396 (crate) fn release(mut self) -> ClientShare
+L412 struct BackendState
+L426 struct DomainUpstreams
+L469 struct UpstreamHealth((crate) Arc<Upstreams>)
+L477 impl UpstreamHealth
+  L479 fn snapshot(&self) -> Vec<DomainUpstreams>
+L491 (crate) type UpstreamSlot
+L495 (crate) struct Upstreams
+L500 impl Upstreams
+  L501 (crate) fn group(&self, domain: &str, config: &ProxyConfig) -> Result<Arc<Group>, ProxyError>
+  L518 (crate) fn check_health(&self, group: &Arc<Group>, pool: &UpstreamPool, host: &str, limits: &DomainLimits)
 
 ### ditchddos-l7/src/proxy/websocket.rs
 L36 enum WsFrameViolation

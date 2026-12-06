@@ -300,7 +300,7 @@ impl ReverseProxy {
             .await;
         }
 
-        let Some(share) = group.admit_client(client_ip) else {
+        let Some(mut share) = group.admit_client(client_ip) else {
             stats.backend_error(BackendErrorKind::ClientLimit);
             return busy_response();
         };
@@ -384,14 +384,18 @@ impl ReverseProxy {
                 Ok(uri) => uri,
                 Err(err) => return backend_failed(stats, &err),
             };
-            let Some(active) = group.acquire(member, slot_wait).await else {
-                stats.backend_error(BackendErrorKind::Saturated);
-                if !passed_full && let Some(next) = group.pick(client_ip, Some(member)) {
-                    passed_full = true;
-                    member = next;
-                    continue;
+            let active = match share.acquire(member, slot_wait).await {
+                Ok(slot) => slot,
+                Err(back) => {
+                    share = back;
+                    stats.backend_error(BackendErrorKind::Saturated);
+                    if !passed_full && let Some(next) = group.pick(client_ip, Some(member)) {
+                        passed_full = true;
+                        member = next;
+                        continue;
+                    }
+                    return busy_response();
                 }
-                return busy_response();
             };
             match self
                 .pool
@@ -409,6 +413,7 @@ impl ReverseProxy {
                         debug!(%err, "Failing over to another backend");
                         failed_over = true;
                         member = next;
+                        share = active.release();
                         continue;
                     }
                     return map_proxy_error_response(&err);
@@ -508,7 +513,7 @@ impl ReverseProxy {
             active_conn,
             allow_keepalive,
             read_timeout,
-            (active, share),
+            active,
         );
         Response::from_parts(resp_parts, resp_body)
     }

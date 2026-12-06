@@ -264,17 +264,14 @@ impl Group {
     }
 
     /// Waits up to `wait` while the backend has `max_requests_per_backend` in flight, and returns
-    /// `None` if none ended in that time.
-    pub(crate) async fn acquire(
-        self: &Arc<Self>,
-        index: usize,
-        wait: Duration,
-    ) -> Option<ActiveRequest> {
+    /// `false` if none ended in that time.
+    async fn take_slot(&self, index: usize, wait: Duration) -> bool {
         let limit = self.config.max_requests_per_backend as usize;
-        if limit == 0 {
-            return Some(self.begin(index));
-        }
         let member = &self.members[index];
+        if limit == 0 {
+            member.active.fetch_add(1, Ordering::AcqRel);
+            return true;
+        }
         let deadline = tokio::time::Instant::now() + wait;
         loop {
             let freed = member.freed.notified();
@@ -287,12 +284,19 @@ impl Group {
                 })
                 .is_ok();
             if admitted {
-                return Some(ActiveRequest {
-                    group: Arc::clone(self),
-                    index,
-                });
+                return true;
             }
-            tokio::time::timeout_at(deadline, freed).await.ok()?;
+            if tokio::time::timeout_at(deadline, freed).await.is_err() {
+                return false;
+            }
+        }
+    }
+
+    fn end(&self, index: usize) {
+        let member = &self.members[index];
+        member.active.fetch_sub(1, Ordering::AcqRel);
+        if self.config.max_requests_per_backend > 0 {
+            member.freed.notify_one();
         }
     }
 
@@ -339,11 +343,7 @@ pub(crate) struct ActiveRequest {
 
 impl Drop for ActiveRequest {
     fn drop(&mut self) {
-        let member = &self.group.members[self.index];
-        member.active.fetch_sub(1, Ordering::AcqRel);
-        if self.group.config.max_requests_per_backend > 0 {
-            member.freed.notify_one();
-        }
+        self.group.end(self.index);
     }
 }
 
@@ -351,6 +351,21 @@ impl Drop for ActiveRequest {
 pub(crate) struct ClientShare {
     group: Arc<Group>,
     client: Option<IpAddr>,
+}
+
+impl ClientShare {
+    /// A slot on backend `index` that also holds this share; the share comes back if the backend
+    /// stayed full for `wait`.
+    pub(crate) async fn acquire(self, index: usize, wait: Duration) -> Result<RequestSlot, Self> {
+        if self.group.take_slot(index, wait).await {
+            Ok(RequestSlot {
+                share: Some(self),
+                index,
+            })
+        } else {
+            Err(self)
+        }
+    }
 }
 
 impl Drop for ClientShare {
@@ -365,6 +380,30 @@ impl Drop for ClientShare {
             } else {
                 *held.get_mut() -= 1;
             }
+        }
+    }
+}
+
+/// A request on one backend, with its client share: one guard, so one `Arc<Group>` per request.
+pub(crate) struct RequestSlot {
+    /// `None` only after `release`.
+    share: Option<ClientShare>,
+    index: usize,
+}
+
+impl RequestSlot {
+    /// Frees the backend slot and keeps the client share, to try another backend.
+    pub(crate) fn release(mut self) -> ClientShare {
+        let share = self.share.take().expect("held until released");
+        share.group.end(self.index);
+        share
+    }
+}
+
+impl Drop for RequestSlot {
+    fn drop(&mut self) {
+        if let Some(share) = &self.share {
+            share.group.end(self.index);
         }
     }
 }
@@ -575,16 +614,67 @@ mod tests {
         Arc::new(Group::build(&config).expect("group"))
     }
 
+    async fn acquire(group: &Arc<Group>, index: usize, wait: Duration) -> Option<RequestSlot> {
+        let share = group.admit_client(ip("192.0.2.200")).expect("share");
+        share.acquire(index, wait).await.ok()
+    }
+
+    #[tokio::test]
+    async fn a_slot_frees_its_backend_and_its_client_share_together() {
+        let group = capped(1, 1);
+        let client = ip("198.51.100.1");
+        let active = |group: &Group| group.members[0].active.load(Ordering::Acquire);
+
+        let slot = group
+            .admit_client(client)
+            .expect("share")
+            .acquire(0, Duration::ZERO)
+            .await
+            .ok()
+            .expect("slot");
+        assert_eq!(active(&group), 1);
+        assert!(group.admit_client(client).is_none());
+
+        let share = group
+            .admit_client(ip("198.51.100.2"))
+            .expect("another client");
+        let share = share
+            .acquire(0, Duration::ZERO)
+            .await
+            .err()
+            .expect("backend full");
+        assert_eq!(active(&group), 1, "a refused slot takes nothing");
+        drop(share);
+
+        let share = slot.release();
+        assert_eq!(active(&group), 0, "release frees the backend");
+        assert!(
+            group.admit_client(client).is_none(),
+            "and keeps the client's share"
+        );
+
+        let slot = share
+            .acquire(0, Duration::ZERO)
+            .await
+            .ok()
+            .expect("slot again");
+        drop(slot);
+        assert_eq!(active(&group), 0);
+        assert!(group.clients.is_empty());
+        assert_eq!(group.counted_clients.load(Ordering::Acquire), 0);
+        assert!(group.admit_client(client).is_some());
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_full_backend_hands_its_next_free_slot_to_a_waiting_request() {
         let group = capped(1, 0);
-        let first = group.acquire(0, Duration::ZERO).await.expect("free");
+        let first = acquire(&group, 0, Duration::ZERO).await.expect("free");
 
-        assert!(group.acquire(0, Duration::from_secs(1)).await.is_none());
+        assert!(acquire(&group, 0, Duration::from_secs(1)).await.is_none());
 
         let waiting = tokio::spawn({
             let group = Arc::clone(&group);
-            async move { group.acquire(0, Duration::from_secs(5)).await.is_some() }
+            async move { acquire(&group, 0, Duration::from_secs(5)).await.is_some() }
         });
         tokio::time::sleep(Duration::from_secs(2)).await;
         drop(first);
@@ -596,7 +686,7 @@ mod tests {
     async fn an_uncapped_backend_never_waits() {
         let group = capped(0, 0);
         let held: Vec<_> =
-            futures_util::future::join_all((0..100).map(|_| group.acquire(0, Duration::ZERO)))
+            futures_util::future::join_all((0..100).map(|_| acquire(&group, 0, Duration::ZERO)))
                 .await;
 
         assert!(held.iter().all(Option::is_some));
