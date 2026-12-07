@@ -6,6 +6,10 @@ the panel) before updating.
 
 ## Upgrade notes
 
+- To v0.0.4: a domain's WAF takes `decoys` (`bait_files`, `ai_labyrinth`), both off by default, which
+  answer probes for `.env`, `.git` and similar files with fake credentials and AI crawlers with
+  generated pages. A worker on an older release ignores the key with a warning and keeps refusing
+  those requests as before.
 - To v0.0.4: a domain's `tls` takes `{ "mode": "none" }`, a domain without a certificate that answers
   over plain HTTP, and the panel adds domains that way ("None (HTTP only)") or with a certificate
   uploaded in the same step (`certificate` next to `domain` in `POST /api/domains`). Before, a

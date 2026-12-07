@@ -2756,7 +2756,13 @@
     "Waiting for the first fetch": "Väntar på första hämtningen",
     "When AS sets are fetched": "När AS-uppsättningar hämtas",
     "Copy the rule, change its text and paste it back, or edit config.json. You can still reorder, switch off or delete it here.": "Kopiera regeln, ändra dess text och klistra in den igen, eller redigera config.json. Här kan du fortfarande flytta, stänga av eller ta bort den.",
-    "Referring host": "Hänvisande värd"
+    "Referring host": "Hänvisande värd",
+    "Decoys": "Lockbeten",
+    "Instead of a refusal, answer with made-up content that wastes the time of whoever asked. The content is generated and holds nothing real; the same path always gets the same answer.": "I stället för ett avslag svarar den med påhittat innehåll som slösar frågarens tid. Innehållet genereras och innehåller inget verkligt; samma sökväg får alltid samma svar.",
+    "Bait files": "Lockfiler",
+    "Probes for /.env, /.git, .htpasswd, wp-config.php, SQL dumps, .aws/credentials or SSH keys get a believable file full of fake passwords and keys. Bans, IP lists, rate limits and Under Attack still answer first.": "Försök att hämta /.env, /.git, .htpasswd, wp-config.php, SQL-dumpar, .aws/credentials eller SSH-nycklar får en trovärdig fil full av falska lösenord och nycklar. Avstängningar, IP-listor, hastighetsgränser och Under Attack svarar fortfarande först.",
+    "AI labyrinth": "AI-labyrint",
+    "AI crawlers that a bot rule stops get endless generated pages of nonsense that link to more of the same, instead of a refusal. Needs the AI scrapers action to block or challenge, or an expression rule on the ai_crawler set.": "AI-sökrobotar som en botregel stoppar får i stället för ett avslag oändliga genererade sidor med nonsens som länkar till mer av samma. Kräver att åtgärden för AI-skrapor är blockera eller utmana, eller en uttrycksregel på mängden ai_crawler."
   },
   "server": {
     "L3 flood passing XDP": "L3-flod som passerar XDP",

@@ -2756,7 +2756,13 @@
     "Waiting for the first fetch": "Wartet auf den ersten Abruf",
     "When AS sets are fetched": "Wann AS-Sets abgerufen werden",
     "Copy the rule, change its text and paste it back, or edit config.json. You can still reorder, switch off or delete it here.": "Kopieren Sie die Regel, ändern Sie ihren Text und fügen Sie sie wieder ein, oder bearbeiten Sie config.json. Hier können Sie sie weiterhin umsortieren, abschalten oder löschen.",
-    "Referring host": "Verweisender Host"
+    "Referring host": "Verweisender Host",
+    "Decoys": "Köder",
+    "Instead of a refusal, answer with made-up content that wastes the time of whoever asked. The content is generated and holds nothing real; the same path always gets the same answer.": "Statt einer Ablehnung wird mit erfundenen Inhalten geantwortet, die dem Anfragenden Zeit kosten. Die Inhalte werden erzeugt und enthalten nichts Echtes; derselbe Pfad erhält immer dieselbe Antwort.",
+    "Bait files": "Köderdateien",
+    "Probes for /.env, /.git, .htpasswd, wp-config.php, SQL dumps, .aws/credentials or SSH keys get a believable file full of fake passwords and keys. Bans, IP lists, rate limits and Under Attack still answer first.": "Zugriffe auf /.env, /.git, .htpasswd, wp-config.php, SQL-Dumps, .aws/credentials oder SSH-Schlüssel erhalten eine glaubwürdige Datei voller falscher Passwörter und Schlüssel. Sperren, IP-Listen, Ratenlimits und Under Attack antworten weiterhin zuerst.",
+    "AI labyrinth": "KI-Labyrinth",
+    "AI crawlers that a bot rule stops get endless generated pages of nonsense that link to more of the same, instead of a refusal. Needs the AI scrapers action to block or challenge, or an expression rule on the ai_crawler set.": "KI-Crawler, die eine Bot-Regel stoppt, erhalten statt einer Ablehnung endlose erzeugte Seiten voller Unsinn, die auf weitere solche Seiten verlinken. Erfordert, dass für KI-Scraper Blockieren oder Prüfen gewählt ist, oder eine Ausdrucksregel auf die Gruppe ai_crawler."
   },
   "server": {
     "L3 flood passing XDP": "L3-Flut passiert XDP",

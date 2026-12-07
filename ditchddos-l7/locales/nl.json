@@ -2756,7 +2756,13 @@
     "Waiting for the first fetch": "Wacht op de eerste keer ophalen",
     "When AS sets are fetched": "Wanneer AS-sets worden opgehaald",
     "Copy the rule, change its text and paste it back, or edit config.json. You can still reorder, switch off or delete it here.": "Kopieer de regel, wijzig de tekst en plak hem terug, of bewerk config.json. Hier kun je hem nog steeds verplaatsen, uitschakelen of verwijderen.",
-    "Referring host": "Verwijzende host"
+    "Referring host": "Verwijzende host",
+    "Decoys": "Lokmiddelen",
+    "Instead of a refusal, answer with made-up content that wastes the time of whoever asked. The content is generated and holds nothing real; the same path always gets the same answer.": "In plaats van een weigering wordt geantwoord met verzonnen inhoud die de vrager tijd kost. De inhoud wordt gegenereerd en bevat niets echts; hetzelfde pad krijgt altijd hetzelfde antwoord.",
+    "Bait files": "Lokbestanden",
+    "Probes for /.env, /.git, .htpasswd, wp-config.php, SQL dumps, .aws/credentials or SSH keys get a believable file full of fake passwords and keys. Bans, IP lists, rate limits and Under Attack still answer first.": "Pogingen naar /.env, /.git, .htpasswd, wp-config.php, SQL-dumps, .aws/credentials of SSH-sleutels krijgen een geloofwaardig bestand vol nepwachtwoorden en -sleutels. Bans, IP-lijsten, snelheidslimieten en Under Attack antwoorden nog steeds eerst.",
+    "AI labyrinth": "AI-labyrint",
+    "AI crawlers that a bot rule stops get endless generated pages of nonsense that link to more of the same, instead of a refusal. Needs the AI scrapers action to block or challenge, or an expression rule on the ai_crawler set.": "AI-crawlers die door een botregel worden tegengehouden krijgen in plaats van een weigering eindeloze gegenereerde pagina's onzin die naar meer van hetzelfde linken. Vereist dat de actie voor AI-scrapers blokkeren of uitdagen is, of een expressieregel op de set ai_crawler."
   },
   "server": {
     "L3 flood passing XDP": "L3-vloed die XDP passeert",

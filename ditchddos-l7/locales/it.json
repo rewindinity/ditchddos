@@ -2756,7 +2756,13 @@
     "Waiting for the first fetch": "In attesa del primo download",
     "When AS sets are fetched": "Quando vengono scaricati i set AS",
     "Copy the rule, change its text and paste it back, or edit config.json. You can still reorder, switch off or delete it here.": "Copia la regola, modificane il testo e incollala di nuovo, oppure modifica config.json. Qui puoi ancora riordinarla, disattivarla o eliminarla.",
-    "Referring host": "Host di provenienza"
+    "Referring host": "Host di provenienza",
+    "Decoys": "Esche",
+    "Instead of a refusal, answer with made-up content that wastes the time of whoever asked. The content is generated and holds nothing real; the same path always gets the same answer.": "Invece di un rifiuto, risponde con contenuti inventati che fanno perdere tempo a chi chiede. Il contenuto è generato e non contiene nulla di reale; lo stesso percorso riceve sempre la stessa risposta.",
+    "Bait files": "File esca",
+    "Probes for /.env, /.git, .htpasswd, wp-config.php, SQL dumps, .aws/credentials or SSH keys get a believable file full of fake passwords and keys. Bans, IP lists, rate limits and Under Attack still answer first.": "I tentativi su /.env, /.git, .htpasswd, wp-config.php, dump SQL, .aws/credentials o chiavi SSH ricevono un file credibile pieno di password e chiavi false. Ban, liste IP, limiti di richieste e Under Attack rispondono comunque per primi.",
+    "AI labyrinth": "Labirinto per IA",
+    "AI crawlers that a bot rule stops get endless generated pages of nonsense that link to more of the same, instead of a refusal. Needs the AI scrapers action to block or challenge, or an expression rule on the ai_crawler set.": "I crawler di IA fermati da una regola sui bot ricevono, invece di un rifiuto, pagine generate senza fine di nonsenso che rimandano ad altre simili. Richiede che l'azione per gli scraper IA sia bloccare o verificare, oppure una regola di espressione sull'insieme ai_crawler."
   },
   "server": {
     "L3 flood passing XDP": "Flood L3 che passa XDP",

@@ -570,6 +570,28 @@ function scanSection(waf, touch, global) {
   );
 }
 
+// Made-up answers in place of refusals. The server generates them; nothing real is served.
+function decoySection(waf, touch) {
+  waf.decoys ??= {};
+  const decoys = waf.decoys;
+  const set = (key) => (value) => {
+    if (value) decoys[key] = true;
+    else delete decoys[key];
+    touch();
+  };
+  return section(
+    t("Decoys"),
+    t("Instead of a refusal, answer with made-up content that wastes the time of whoever asked. The content is generated and holds nothing real; the same path always gets the same answer."),
+    el(
+      "div.toggle-list",
+      toggle(!!decoys.bait_files, set("bait_files"), t("Bait files"),
+        t("Probes for /.env, /.git, .htpasswd, wp-config.php, SQL dumps, .aws/credentials or SSH keys get a believable file full of fake passwords and keys. Bans, IP lists, rate limits and Under Attack still answer first.")),
+      toggle(!!decoys.ai_labyrinth, set("ai_labyrinth"), t("AI labyrinth"),
+        t("AI crawlers that a bot rule stops get endless generated pages of nonsense that link to more of the same, instead of a refusal. Needs the AI scrapers action to block or challenge, or an expression rule on the ai_crawler set.")),
+    ),
+  );
+}
+
 function crsSection(waf, touch) {
   waf.crs ??= {};
   const crs = waf.crs;
@@ -683,6 +705,7 @@ export async function render(root, { domain: name }) {
           : null,
         networkAndBots(waf, sets, touch, shared),
         ...inspectionGroup(view, touch),
+        decoySection(waf, touch),
         crsSection(waf, touch),
         ...rateGroup(waf, touch, shared.scan_protection),
       ];

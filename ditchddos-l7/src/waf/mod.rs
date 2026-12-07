@@ -2,6 +2,7 @@ mod antibot;
 mod body;
 pub mod crs;
 mod decode;
+mod decoy;
 mod expression;
 mod induced;
 pub mod inject;
@@ -38,6 +39,7 @@ use std::time::Duration;
 use tracing::debug;
 
 pub use antibot::AntiBotFilter;
+pub use decoy::{BAIT_RULE_ID, LABYRINTH_RULE_ID};
 pub use expression::ExpressionFilter;
 pub use network::NetworkFilter;
 pub(crate) use path::PathMatcher;
@@ -515,6 +517,28 @@ impl WafEngine {
                 .note(&request, decision.as_ref(), &self.trust);
         }
         let refresh = request.clearance.refresh();
+        if let Some(domain) = ctx.domain()
+            && let Some(decoy) = decoy::choose(
+                domain.waf.decoys,
+                &request.path.normalized,
+                decision.as_ref(),
+                || request.agent_match().has(crate::agents::AI_CRAWLER),
+            )
+        {
+            let (response, decoy_decision) = decoy::respond(decoy, req, ctx.host());
+            debug!(
+                rule_id = %decoy_decision.rule_id,
+                replaced = ?decision.as_ref().map(|decision| decision.rule_id.as_str()),
+                %client_ip,
+                host = ctx.host(),
+                "WAF answered with a decoy"
+            );
+            return Enforcement {
+                decision: Some(decoy_decision),
+                response: Some(response),
+                refresh,
+            };
+        }
         let Some(decision) = decision else {
             return Enforcement {
                 decision: None,

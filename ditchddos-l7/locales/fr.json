@@ -2756,7 +2756,13 @@
     "Waiting for the first fetch": "En attente de la première récupération",
     "When AS sets are fetched": "Quand les ensembles AS sont récupérés",
     "Copy the rule, change its text and paste it back, or edit config.json. You can still reorder, switch off or delete it here.": "Copiez la règle, modifiez son texte et recollez-la, ou modifiez config.json. Ici, vous pouvez toujours la déplacer, la désactiver ou la supprimer.",
-    "Referring host": "Hôte d'origine"
+    "Referring host": "Hôte d'origine",
+    "Decoys": "Leurres",
+    "Instead of a refusal, answer with made-up content that wastes the time of whoever asked. The content is generated and holds nothing real; the same path always gets the same answer.": "Au lieu d'un refus, répond par un contenu inventé qui fait perdre du temps au demandeur. Le contenu est généré et ne contient rien de réel ; un même chemin reçoit toujours la même réponse.",
+    "Bait files": "Fichiers appâts",
+    "Probes for /.env, /.git, .htpasswd, wp-config.php, SQL dumps, .aws/credentials or SSH keys get a believable file full of fake passwords and keys. Bans, IP lists, rate limits and Under Attack still answer first.": "Les tentatives sur /.env, /.git, .htpasswd, wp-config.php, des dumps SQL, .aws/credentials ou des clés SSH reçoivent un fichier crédible rempli de faux mots de passe et de fausses clés. Les bannissements, listes d'IP, limites de débit et Under Attack répondent toujours en premier.",
+    "AI labyrinth": "Labyrinthe pour IA",
+    "AI crawlers that a bot rule stops get endless generated pages of nonsense that link to more of the same, instead of a refusal. Needs the AI scrapers action to block or challenge, or an expression rule on the ai_crawler set.": "Les robots d'IA arrêtés par une règle de bots reçoivent, au lieu d'un refus, des pages générées sans fin de charabia qui renvoient vers d'autres pages semblables. Nécessite de bloquer ou de défier les robots d'IA, ou une règle d'expression sur l'ensemble ai_crawler."
   },
   "server": {
     "L3 flood passing XDP": "Inondation L3 laissée passer par XDP",

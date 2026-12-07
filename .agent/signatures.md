@@ -714,35 +714,38 @@ L32 struct RuleAction
 L48 impl RuleAction
   L50 const fn challenge(challenge: ChallengeType) -> Self
 L115 struct DomainWafConfig
-L160 enum SignatureMode
-L170 enum SignatureAction
-L178 struct AutoSignatureConfig
-L183 impl AutoSignatureConfig
-  L185 fn is_default(&self) -> bool
-L192 struct ActiveUnderAttack
-L198 impl DomainWafConfig
-  L199 fn rule_actions(&self) -> impl Iterator<Item = &RuleAction>
-L264 struct AntiBotConfig
-L288 const AGENT_CATEGORIES_WITH_FIELDS: [&str; 5]
-L291 impl AntiBotConfig
-  L292 fn validate(&self, scope: &str) -> Result<(), String>
-L308 struct CustomUserAgentRule
-L318 enum UserAgentMatch
-L346 enum PathMatchType
-L353 struct CustomPathRule
-L364 struct PathFilterConfig
-L377 struct InjectionConfig
-L414 const MAX_LFI_BODY_BYTES: u64
-L418 struct LfiConfig
-L442 struct ScanProtectionConfig (settings_with_override!)
-L442 struct ScanProtectionOverride (settings_with_override!)
-L442 impl ScanProtectionOverride
-  L442 fn resolve(&self, base: &ScanProtectionConfig) -> ScanProtectionConfig
-  L442 fn is_empty(&self) -> bool
-L457 impl ScanProtectionConfig
-  L458 fn validate(&self, scope: &str) -> Result<(), String>
-L470 struct RateLimitConfig
-L481 struct PathRateLimitRule
+L163 struct DecoyConfig
+L170 impl DecoyConfig
+  L172 fn is_default(&self) -> bool
+L179 enum SignatureMode
+L189 enum SignatureAction
+L197 struct AutoSignatureConfig
+L202 impl AutoSignatureConfig
+  L204 fn is_default(&self) -> bool
+L211 struct ActiveUnderAttack
+L217 impl DomainWafConfig
+  L218 fn rule_actions(&self) -> impl Iterator<Item = &RuleAction>
+L284 struct AntiBotConfig
+L308 const AGENT_CATEGORIES_WITH_FIELDS: [&str; 5]
+L311 impl AntiBotConfig
+  L312 fn validate(&self, scope: &str) -> Result<(), String>
+L328 struct CustomUserAgentRule
+L338 enum UserAgentMatch
+L366 enum PathMatchType
+L373 struct CustomPathRule
+L384 struct PathFilterConfig
+L397 struct InjectionConfig
+L434 const MAX_LFI_BODY_BYTES: u64
+L438 struct LfiConfig
+L462 struct ScanProtectionConfig (settings_with_override!)
+L462 struct ScanProtectionOverride (settings_with_override!)
+L462 impl ScanProtectionOverride
+  L462 fn resolve(&self, base: &ScanProtectionConfig) -> ScanProtectionConfig
+  L462 fn is_empty(&self) -> bool
+L477 impl ScanProtectionConfig
+  L478 fn validate(&self, scope: &str) -> Result<(), String>
+L490 struct RateLimitConfig
+L501 struct PathRateLimitRule
 
 ### ditchddos-l7/src/config/model/xdp.rs
 L6 struct XdpConfig
@@ -2857,6 +2860,17 @@ L59 (crate) fn percent_decoded_once(raw: &[u8], leniency: Leniency) -> Option<Ve
 L128 (crate) struct Lookalikes
 L137 (crate) fn collapse_lookalikes(bytes: &[u8], leniency: Leniency, found: &mut Lookalikes) -> Vec<u8>
 
+### ditchddos-l7/src/waf/decoy.rs
+L15 const BAIT_RULE_ID: &str
+L16 const LABYRINTH_RULE_ID: &str
+L25 enum Decoy
+L31 enum Bait
+L46 impl Decoy
+  L48 const fn rule_id(self) -> &'static str
+L61 fn choose(config: DecoyConfig, path: &str, decision: Option<&WafDecision>, ai_crawler: impl FnOnce() -> bool) -> Option<Decoy>
+L90 fn bait_for(path: &str) -> Option<Bait>
+L135 fn respond(decoy: Decoy, req: &Request<ReqBody>, host: &str) -> (Response<RespBody>, WafDecision)
+
 ### ditchddos-l7/src/waf/expression.rs
 L501 struct ExpressionFilter
 L503 impl WafRule for ExpressionFilter
@@ -2896,54 +2910,54 @@ L423 fn multipart_boundaries(content_type: &str) -> Vec<&str>
 L483 (crate) fn find(haystack: &[u8], needle: &[u8]) -> Option<usize>
 
 ### ditchddos-l7/src/waf/mod.rs
-L58 struct BanRequest
-L65 trait BanSink: Send + Sync + 'static
-  L66 fn ban(&self, request: BanRequest)
-  L69 fn ban_for_rule(&self, request: BanRequest, _rule: &str)
-L76 trait BanLookup: Send + Sync + 'static
-  L77 fn live_ban(&self, ip: IpAddr) -> Option<BanPreset>
-  L80 fn live_ban_behind_proxy(&self, ip: IpAddr) -> Option<BanPreset>
-  L85 fn enforced_at_l3(&self) -> bool
-L90 struct NoopBanSink
-L92 impl BanSink for NoopBanSink
-L96 struct WafRequest<'a>
-L109 struct AgentCategories(std::cell::OnceCell<crate::agents::AgentMatch>)
-L111 impl<'a> WafRequest<'a>
-  L114 fn agent_sets(&self) -> &'a crate::agents::AgentSnapshot
-  L122 fn agent_match(&self) -> crate::agents::AgentMatch
-L134 impl WafRequest<'_>
-  L139 fn settle(&self, verdict: WafVerdict) -> WafVerdict
-L159 (crate) struct Enforcement
-L167 trait WafRule: Send + Sync + 'static
-  L168 fn evaluate(&self, request: &WafRequest<'_>) -> Option<WafDecision>
-  L173 fn counts_stopped_requests(&self) -> bool
-L178 impl<F> WafRule for F where F: Fn(&WafRequest<'_>) -> Option<WafDecision> + Send + Sync + 'static,
-L188 struct WafEngine
-L226 impl WafEngine
-  L228 fn new() -> Self
-  L233 fn standard(ip_sets: IpSetManager) -> Self
-  L246 fn validate(config: &DitchConfig) -> Result<(), WafConfigError>
-  L266 fn with_rule(mut self, rule: impl WafRule) -> Self
-  L272 fn with_ban_sink(mut self, ban_sink: Arc<dyn BanSink>) -> Self
-  L278 fn with_ban_lookup(mut self, ban_lookup: Arc<dyn BanLookup>) -> Self
-  L285 fn with_manual_bans(mut self, manual_bans: ManualBans) -> Self
-  L291 fn with_ip_sets(mut self, ip_sets: IpSetManager) -> Self
-  L297 fn evaluate(&self, request: &WafRequest<'_>) -> Option<WafDecision>
-  L322 fn issue_clearance(&self, req: &Request<ReqBody>, ctx: &RequestContext, tier: ChallengeType) -> Option<HeaderValue>
-  L336 (crate) async fn verify_pow(&self, req: Request<ReqBody>, ctx: &RequestContext) -> Response<RespBody>
-  L345 (crate) async fn verify_captcha(&self, turnstile: &TurnstileClient, req: Request<ReqBody>, ctx: &RequestContext) -> Response<RespBody>
-  L359 (crate) fn spares_induced(&self, foreign: bool, client: IpAddr) -> bool
-  L363 (crate) fn note_not_found(&self, ctx: &RequestContext)
-  L398 (crate) fn note_violation(&self, ctx: &RequestContext)
-  L413 (crate) fn ban_at_l7(&self, client: &crate::server::metadata::ClientAddress, config: &DitchConfig) -> Option<BanPreset>
-  L447 (crate) fn enforce_ban(&self, req: &Request<ReqBody>, ctx: &RequestContext) -> Option<(Response<RespBody>, WafDecision)>
-  L465 (crate) fn enforce(&self, req: &Request<ReqBody>, ctx: &RequestContext) -> Enforcement
-  L590 (crate) async fn inspect_form_body(&self, req: Request<ReqBody>, ctx: &RequestContext, earlier: Option<&WafDecision>) -> Result<Request<ReqBody>, Box<(Response<RespBody>, WafDecision)>>
-L669 impl WafEngine
-  L671 (crate) async fn inspect_crs_body(&self, req: Request<ReqBody>, ctx: &RequestContext, earlier: Option<&WafDecision>) -> Result<Request<ReqBody>, Box<(Response<RespBody>, WafDecision)>>
-L783 (crate) fn rejection_response(status: StatusCode, req: &Request<ReqBody>, ray_id: RayId) -> Response<RespBody>
-L794 (crate) fn without_body_for_head(mut resp: Response<RespBody>, req: &Request<ReqBody>) -> Response<RespBody>
-L807 (crate) fn chosen_by_another_page(headers: &http::HeaderMap) -> bool
+L60 struct BanRequest
+L67 trait BanSink: Send + Sync + 'static
+  L68 fn ban(&self, request: BanRequest)
+  L71 fn ban_for_rule(&self, request: BanRequest, _rule: &str)
+L78 trait BanLookup: Send + Sync + 'static
+  L79 fn live_ban(&self, ip: IpAddr) -> Option<BanPreset>
+  L82 fn live_ban_behind_proxy(&self, ip: IpAddr) -> Option<BanPreset>
+  L87 fn enforced_at_l3(&self) -> bool
+L92 struct NoopBanSink
+L94 impl BanSink for NoopBanSink
+L98 struct WafRequest<'a>
+L111 struct AgentCategories(std::cell::OnceCell<crate::agents::AgentMatch>)
+L113 impl<'a> WafRequest<'a>
+  L116 fn agent_sets(&self) -> &'a crate::agents::AgentSnapshot
+  L124 fn agent_match(&self) -> crate::agents::AgentMatch
+L136 impl WafRequest<'_>
+  L141 fn settle(&self, verdict: WafVerdict) -> WafVerdict
+L161 (crate) struct Enforcement
+L169 trait WafRule: Send + Sync + 'static
+  L170 fn evaluate(&self, request: &WafRequest<'_>) -> Option<WafDecision>
+  L175 fn counts_stopped_requests(&self) -> bool
+L180 impl<F> WafRule for F where F: Fn(&WafRequest<'_>) -> Option<WafDecision> + Send + Sync + 'static,
+L190 struct WafEngine
+L228 impl WafEngine
+  L230 fn new() -> Self
+  L235 fn standard(ip_sets: IpSetManager) -> Self
+  L248 fn validate(config: &DitchConfig) -> Result<(), WafConfigError>
+  L268 fn with_rule(mut self, rule: impl WafRule) -> Self
+  L274 fn with_ban_sink(mut self, ban_sink: Arc<dyn BanSink>) -> Self
+  L280 fn with_ban_lookup(mut self, ban_lookup: Arc<dyn BanLookup>) -> Self
+  L287 fn with_manual_bans(mut self, manual_bans: ManualBans) -> Self
+  L293 fn with_ip_sets(mut self, ip_sets: IpSetManager) -> Self
+  L299 fn evaluate(&self, request: &WafRequest<'_>) -> Option<WafDecision>
+  L324 fn issue_clearance(&self, req: &Request<ReqBody>, ctx: &RequestContext, tier: ChallengeType) -> Option<HeaderValue>
+  L338 (crate) async fn verify_pow(&self, req: Request<ReqBody>, ctx: &RequestContext) -> Response<RespBody>
+  L347 (crate) async fn verify_captcha(&self, turnstile: &TurnstileClient, req: Request<ReqBody>, ctx: &RequestContext) -> Response<RespBody>
+  L361 (crate) fn spares_induced(&self, foreign: bool, client: IpAddr) -> bool
+  L365 (crate) fn note_not_found(&self, ctx: &RequestContext)
+  L400 (crate) fn note_violation(&self, ctx: &RequestContext)
+  L415 (crate) fn ban_at_l7(&self, client: &crate::server::metadata::ClientAddress, config: &DitchConfig) -> Option<BanPreset>
+  L449 (crate) fn enforce_ban(&self, req: &Request<ReqBody>, ctx: &RequestContext) -> Option<(Response<RespBody>, WafDecision)>
+  L467 (crate) fn enforce(&self, req: &Request<ReqBody>, ctx: &RequestContext) -> Enforcement
+  L614 (crate) async fn inspect_form_body(&self, req: Request<ReqBody>, ctx: &RequestContext, earlier: Option<&WafDecision>) -> Result<Request<ReqBody>, Box<(Response<RespBody>, WafDecision)>>
+L693 impl WafEngine
+  L695 (crate) async fn inspect_crs_body(&self, req: Request<ReqBody>, ctx: &RequestContext, earlier: Option<&WafDecision>) -> Result<Request<ReqBody>, Box<(Response<RespBody>, WafDecision)>>
+L807 (crate) fn rejection_response(status: StatusCode, req: &Request<ReqBody>, ray_id: RayId) -> Response<RespBody>
+L818 (crate) fn without_body_for_head(mut resp: Response<RespBody>, req: &Request<ReqBody>) -> Response<RespBody>
+L831 (crate) fn chosen_by_another_page(headers: &http::HeaderMap) -> bool
 
 ### ditchddos-l7/src/waf/network.rs
 L151 struct NetworkFilter
@@ -3599,7 +3613,7 @@ L105 async function render(root, { domain: name })
 
 ### ditchddos-l7/src/panel/assets/js/views/domain/waf.js
 L30 const AGENT_CATEGORY_NAMES
-L661 async function render(root, { domain: name })
+L683 async function render(root, { domain: name })
 
 ### ditchddos-l7/src/panel/assets/js/views/domains.js
 L53 function addDomain()

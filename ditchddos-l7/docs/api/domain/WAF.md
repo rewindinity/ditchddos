@@ -69,6 +69,7 @@ Most rules take an **action**, written in one of three forms:
 | `path_filter` | | See [Path filter](#path-filter) |
 | `rate_limit` | | See [Rate limit](#rate-limit) |
 | `scan_protection` | `{}` | See [Scan protection](#scan-protection) |
+| `decoys` | `{}` | See [Decoys](#decoys) |
 | `under_attack` | `{}` | Overrides of the global Under Attack settings ([under-attack.md](under-attack.md)) |
 
 Set names refer to IP sets ([datasets.md](../general/datasets.md#ip-sets)). A name that is not
@@ -247,6 +248,19 @@ field by field. A field left out follows the global value.
 ```json
 { "scan_protection": { "threshold": 20, "ban_secs": 86400 } }
 ```
+
+## Decoys
+
+Made-up answers in place of refusals, both off by default ([waf.md](../../waf.md#decoys)).
+
+```json
+{ "decoys": { "bait_files": true, "ai_labyrinth": true } }
+```
+
+| Field | Meaning |
+|---|---|
+| `bait_files` | Probes for `.env`, `.git`, `.htpasswd`, `.htaccess`, `wp-config.php`, `*.sql` dumps, `.aws/`, `.npmrc`, `.git-credentials` and SSH private keys get a generated file with fake credentials (`200`, rule `decoy:bait`) |
+| `ai_labyrinth` | A request the `ai_scrapers_action` stops, or an expression rule stops for a User-Agent in `ai_crawler`, gets a generated HTML page linking to more of them (`200`, rule `decoy:labyrinth`) |
 
 ## Expression rules
 

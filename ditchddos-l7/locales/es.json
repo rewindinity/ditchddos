@@ -2756,7 +2756,13 @@
     "Waiting for the first fetch": "Esperando la primera descarga",
     "When AS sets are fetched": "Cuándo se obtienen los conjuntos AS",
     "Copy the rule, change its text and paste it back, or edit config.json. You can still reorder, switch off or delete it here.": "Copia la regla, cambia su texto y vuelve a pegarla, o edita config.json. Aquí aún puedes reordenarla, desactivarla o borrarla.",
-    "Referring host": "Host de procedencia"
+    "Referring host": "Host de procedencia",
+    "Decoys": "Señuelos",
+    "Instead of a refusal, answer with made-up content that wastes the time of whoever asked. The content is generated and holds nothing real; the same path always gets the same answer.": "En lugar de un rechazo, responde con contenido inventado que hace perder el tiempo a quien pregunta. El contenido se genera y no contiene nada real; la misma ruta recibe siempre la misma respuesta.",
+    "Bait files": "Archivos cebo",
+    "Probes for /.env, /.git, .htpasswd, wp-config.php, SQL dumps, .aws/credentials or SSH keys get a believable file full of fake passwords and keys. Bans, IP lists, rate limits and Under Attack still answer first.": "Los intentos de obtener /.env, /.git, .htpasswd, wp-config.php, volcados SQL, .aws/credentials o claves SSH reciben un archivo creíble lleno de contraseñas y claves falsas. Los bloqueos, listas de IP, límites de peticiones y Under Attack siguen respondiendo primero.",
+    "AI labyrinth": "Laberinto para IA",
+    "AI crawlers that a bot rule stops get endless generated pages of nonsense that link to more of the same, instead of a refusal. Needs the AI scrapers action to block or challenge, or an expression rule on the ai_crawler set.": "Los rastreadores de IA que detiene una regla de bots reciben, en lugar de un rechazo, páginas generadas sin fin de palabrería que enlazan a otras iguales. Requiere que la acción para los scrapers de IA sea bloquear o desafiar, o una regla de expresión sobre el conjunto ai_crawler."
   },
   "server": {
     "L3 flood passing XDP": "Inundación L3 que pasa XDP",

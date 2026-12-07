@@ -2756,7 +2756,13 @@
     "Waiting for the first fetch": "Czeka na pierwsze pobranie",
     "When AS sets are fetched": "Kiedy pobierane są zestawy AS",
     "Copy the rule, change its text and paste it back, or edit config.json. You can still reorder, switch off or delete it here.": "Skopiuj regułę, zmień jej tekst i wklej z powrotem albo edytuj config.json. Tutaj nadal możesz zmieniać jej kolejność, wyłączyć ją lub usunąć.",
-    "Referring host": "Host odsyłający"
+    "Referring host": "Host odsyłający",
+    "Decoys": "Wabiki",
+    "Instead of a refusal, answer with made-up content that wastes the time of whoever asked. The content is generated and holds nothing real; the same path always gets the same answer.": "Zamiast odmowy odpowiada zmyśloną treścią, która marnuje czas pytającego. Treść jest generowana i nie zawiera nic prawdziwego; ta sama ścieżka zawsze dostaje tę samą odpowiedź.",
+    "Bait files": "Pliki-przynęty",
+    "Probes for /.env, /.git, .htpasswd, wp-config.php, SQL dumps, .aws/credentials or SSH keys get a believable file full of fake passwords and keys. Bans, IP lists, rate limits and Under Attack still answer first.": "Próby pobrania /.env, /.git, .htpasswd, wp-config.php, zrzutów SQL, .aws/credentials czy kluczy SSH dostają wiarygodny plik pełen fałszywych haseł i kluczy. Bany, listy IP, limity żądań i tryb Under Attack nadal mają pierwszeństwo.",
+    "AI labyrinth": "Labirynt dla AI",
+    "AI crawlers that a bot rule stops get endless generated pages of nonsense that link to more of the same, instead of a refusal. Needs the AI scrapers action to block or challenge, or an expression rule on the ai_crawler set.": "Crawlery AI zatrzymane przez regułę botów zamiast odmowy dostają niekończące się generowane strony bełkotu, linkujące do kolejnych takich stron. Wymaga, by akcją dla scraperów AI była blokada lub wyzwanie, albo reguły wyrażenia na zestawie ai_crawler."
   },
   "server": {
     "L3 flood passing XDP": "Zalew L3 przechodzący przez XDP",

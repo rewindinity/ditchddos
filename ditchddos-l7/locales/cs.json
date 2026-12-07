@@ -2756,7 +2756,13 @@
     "Waiting for the first fetch": "Čeká na první stažení",
     "When AS sets are fetched": "Kdy se stahují sady AS",
     "Copy the rule, change its text and paste it back, or edit config.json. You can still reorder, switch off or delete it here.": "Zkopírujte pravidlo, upravte jeho text a vložte ho zpět, nebo upravte config.json. Zde ho stále můžete přesunout, vypnout nebo smazat.",
-    "Referring host": "Odkazující host"
+    "Referring host": "Odkazující host",
+    "Decoys": "Návnady",
+    "Instead of a refusal, answer with made-up content that wastes the time of whoever asked. The content is generated and holds nothing real; the same path always gets the same answer.": "Místo odmítnutí odpoví vymyšleným obsahem, který tazateli plýtvá časem. Obsah je generovaný a neobsahuje nic skutečného; stejná cesta dostane vždy stejnou odpověď.",
+    "Bait files": "Návnadové soubory",
+    "Probes for /.env, /.git, .htpasswd, wp-config.php, SQL dumps, .aws/credentials or SSH keys get a believable file full of fake passwords and keys. Bans, IP lists, rate limits and Under Attack still answer first.": "Pokusy o /.env, /.git, .htpasswd, wp-config.php, výpisy SQL, .aws/credentials nebo klíče SSH dostanou věrohodný soubor plný falešných hesel a klíčů. Bany, seznamy IP, limity požadavků a Under Attack mají stále přednost.",
+    "AI labyrinth": "Labyrint pro AI",
+    "AI crawlers that a bot rule stops get endless generated pages of nonsense that link to more of the same, instead of a refusal. Needs the AI scrapers action to block or challenge, or an expression rule on the ai_crawler set.": "Crawleři AI zastavení pravidlem pro boty dostanou místo odmítnutí nekonečné generované stránky nesmyslů, které odkazují na další. Vyžaduje akci blokovat nebo ověřit pro AI scrapery, nebo pravidlo výrazu na sadě ai_crawler."
   },
   "server": {
     "L3 flood passing XDP": "L3 záplava procházející přes XDP",

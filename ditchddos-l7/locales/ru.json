@@ -2756,7 +2756,13 @@
     "Waiting for the first fetch": "Ожидает первой загрузки",
     "When AS sets are fetched": "Когда загружаются наборы AS",
     "Copy the rule, change its text and paste it back, or edit config.json. You can still reorder, switch off or delete it here.": "Скопируйте правило, измените его текст и вставьте обратно или отредактируйте config.json. Здесь его по-прежнему можно переместить, выключить или удалить.",
-    "Referring host": "Ссылающийся хост"
+    "Referring host": "Ссылающийся хост",
+    "Decoys": "Приманки",
+    "Instead of a refusal, answer with made-up content that wastes the time of whoever asked. The content is generated and holds nothing real; the same path always gets the same answer.": "Вместо отказа отвечает выдуманным содержимым, которое тратит время запрашивающего. Содержимое генерируется и не содержит ничего настоящего; один и тот же путь всегда получает один и тот же ответ.",
+    "Bait files": "Файлы-приманки",
+    "Probes for /.env, /.git, .htpasswd, wp-config.php, SQL dumps, .aws/credentials or SSH keys get a believable file full of fake passwords and keys. Bans, IP lists, rate limits and Under Attack still answer first.": "Запросы к /.env, /.git, .htpasswd, wp-config.php, дампам SQL, .aws/credentials или ключам SSH получают правдоподобный файл, полный поддельных паролей и ключей. Баны, списки IP, ограничения запросов и Under Attack по-прежнему отвечают первыми.",
+    "AI labyrinth": "Лабиринт для ИИ",
+    "AI crawlers that a bot rule stops get endless generated pages of nonsense that link to more of the same, instead of a refusal. Needs the AI scrapers action to block or challenge, or an expression rule on the ai_crawler set.": "ИИ-краулеры, остановленные правилом для ботов, вместо отказа получают бесконечные сгенерированные страницы бессмыслицы со ссылками на такие же. Нужно, чтобы для ИИ-скраперов было выбрано блокирование или проверка, или правило выражения по набору ai_crawler."
   },
   "server": {
     "L3 flood passing XDP": "L3-флуд, проходящий через XDP",

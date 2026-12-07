@@ -130,6 +130,36 @@ the next name. Fields and actions are those of the JSON form, operators are `==`
 `not in`, `contains`, `starts_with`, `ends_with` and `matches`, values are JSON strings (a plain
 word such as `PL` may go without quotes), and `AND`, `OR`, `NOT` and parentheses group conditions.
 
+## Decoys
+
+`waf.decoys` on a domain answers some requests with made-up content instead of a refusal, to waste
+the time of whoever sent them. Both parts are off by default. The content is generated from the
+host, the path and a key drawn when the node starts, so asking again returns the same "file" while
+nothing in it is real or survives a restart. Answers are `200` with `Cache-Control: no-store`, and
+logs and Analytics show them under `decoy:bait` and `decoy:labyrinth`.
+
+- `bait_files`: requests for `.env` and its variants, anything under `.git/`, `.git-credentials`,
+  `.htpasswd`, `.htaccess`, `wp-config.php` and its backups, a path ending in `.sql` (also `.sql.gz`,
+  `.sql.bak`, `.sql.zip`), anything under `.aws/`, `.npmrc` and SSH private keys (`id_rsa` and the
+  like, not `.pub`) get a believable file of that kind: a Laravel style `.env` with database, mail,
+  AWS and Stripe keys, a Git config with a token in the remote URL, a WordPress config, a MySQL dump
+  of users with bcrypt hashes, and so on. `.git` objects are random bytes behind a zlib header. Bait
+  replaces the answer of the path filter, the bot categories and custom User-Agent rules, and also
+  answers such a path when no rule stopped it. Bans, IP lists, country and AS rules, rate limits and
+  Under Attack keep their own answer, so bait never opens a way around them, and a whitelisted
+  client still reaches the backend. Since nothing is refused, scan protection does not count these
+  requests as 404 answers.
+- `ai_labyrinth`: a request that `anti_bot.ai_scrapers_action` blocks or challenges (in advanced mode,
+  an expression rule that stops a User-Agent in the `ai_crawler` set) gets a generated page of
+  plausible nonsense with 8 to 12 links to further pages under the same host. The crawler meets the
+  same rule on each of them, so the maze has no end. Pages carry `noindex, nofollow` in a meta tag
+  and in `X-Robots-Tag`. A crawler with an allowed User-Agent never sees it, and a person only does
+  when they send an AI crawler's User-Agent.
+
+The bait is fake but looks real: keys have the shape of AWS, Stripe, GitHub and npm tokens, so a
+secret scanner that reads your logs or a copy of the answer may flag them. None of them works
+anywhere.
+
 ## API protection
 
 `waf.api` on a domain names its API paths, which Under Attack mode never challenges, and can hold

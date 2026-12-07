@@ -2756,7 +2756,13 @@
     "Waiting for the first fetch": "Venter på første hentning",
     "When AS sets are fetched": "Hvornår AS-sæt hentes",
     "Copy the rule, change its text and paste it back, or edit config.json. You can still reorder, switch off or delete it here.": "Kopiér reglen, ret dens tekst, og indsæt den igen, eller redigér config.json. Her kan du stadig flytte, slå fra eller slette den.",
-    "Referring host": "Henvisende vært"
+    "Referring host": "Henvisende vært",
+    "Decoys": "Lokkemad",
+    "Instead of a refusal, answer with made-up content that wastes the time of whoever asked. The content is generated and holds nothing real; the same path always gets the same answer.": "I stedet for en afvisning svares der med opdigtet indhold, der spilder spørgerens tid. Indholdet genereres og rummer intet ægte; den samme sti får altid det samme svar.",
+    "Bait files": "Lokkefiler",
+    "Probes for /.env, /.git, .htpasswd, wp-config.php, SQL dumps, .aws/credentials or SSH keys get a believable file full of fake passwords and keys. Bans, IP lists, rate limits and Under Attack still answer first.": "Forsøg på /.env, /.git, .htpasswd, wp-config.php, SQL-dumps, .aws/credentials eller SSH-nøgler får en troværdig fil fuld af falske adgangskoder og nøgler. Udelukkelser, IP-lister, hastighedsgrænser og Under Attack svarer stadig først.",
+    "AI labyrinth": "AI-labyrint",
+    "AI crawlers that a bot rule stops get endless generated pages of nonsense that link to more of the same, instead of a refusal. Needs the AI scrapers action to block or challenge, or an expression rule on the ai_crawler set.": "AI-crawlere, som en botregel stopper, får i stedet for en afvisning uendelige genererede sider med vrøvl, der linker til mere af det samme. Kræver, at handlingen for AI-scrapere er bloker eller udfordring, eller en udtryksregel på sættet ai_crawler."
   },
   "server": {
     "L3 flood passing XDP": "L3-flod, der passerer XDP",
