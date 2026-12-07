@@ -69,6 +69,10 @@ impl Var {
         Self::Domain,
     ];
 
+    const fn bit(self) -> u8 {
+        1 << self as u8
+    }
+
     fn named(name: &str) -> Option<Self> {
         Some(match name {
             "client_ip" => Self::ClientIp,
@@ -90,6 +94,15 @@ pub(super) trait Vars {
 enum Piece {
     Text(String),
     Var(Var),
+}
+
+impl Piece {
+    fn text<'a>(&'a self, vars: &'a dyn Vars) -> &'a str {
+        match self {
+            Self::Text(text) => text,
+            Self::Var(var) => vars.get(*var),
+        }
+    }
 }
 
 enum Template {
@@ -152,13 +165,14 @@ impl Template {
     fn render(&self, vars: &dyn Vars) -> Option<HeaderValue> {
         match self {
             Self::Fixed(value) => Some(value.clone()),
+            Self::Filled(pieces) if pieces.len() == 1 => {
+                HeaderValue::from_str(pieces[0].text(vars)).ok()
+            }
             Self::Filled(pieces) => {
-                let mut out = String::new();
+                let len = pieces.iter().map(|piece| piece.text(vars).len()).sum();
+                let mut out = String::with_capacity(len);
                 for piece in pieces {
-                    match piece {
-                        Piece::Text(text) => out.push_str(text),
-                        Piece::Var(var) => out.push_str(vars.get(*var)),
-                    }
+                    out.push_str(piece.text(vars));
                 }
                 HeaderValue::from_str(&out).ok()
             }
@@ -416,6 +430,10 @@ pub(super) struct HeaderPolicy {
     preset: Vec<PresetHeader>,
     pub(super) apply_to_errors: bool,
     cors_edge: bool,
+    /// One bit per [`Var`] a rule's value names.
+    used: u8,
+    /// Whether a rule's condition names a path.
+    needs_path: bool,
 }
 
 pub(super) struct Matched<'a> {
@@ -452,6 +470,12 @@ impl HeaderPolicy {
 
         let mut preset = preset_headers(config.security_preset);
         preset.retain(|header| !response.iter().any(|rule| rule.name.matches(&header.name)));
+        let rules = || request.iter().chain(&response);
+        let used = Var::ALL
+            .into_iter()
+            .filter(|var| rules().any(|rule| rule.uses(*var)))
+            .fold(0, |used, var| used | var.bit());
+        let needs_path = rules().any(|rule| rule.when.path.is_some());
 
         (
             Self {
@@ -460,6 +484,8 @@ impl HeaderPolicy {
                 preset,
                 apply_to_errors: config.apply_to_errors,
                 cors_edge,
+                used,
+                needs_path,
             },
             errors,
         )
@@ -473,11 +499,16 @@ impl HeaderPolicy {
         !self.request.is_empty()
     }
 
-    pub(super) fn uses(&self, var: Var) -> bool {
-        self.request
-            .iter()
-            .chain(&self.response)
-            .any(|rule| rule.uses(var))
+    pub(super) const fn uses(&self, var: Var) -> bool {
+        self.used & var.bit() != 0
+    }
+
+    pub(super) const fn uses_any(&self) -> bool {
+        self.used != 0
+    }
+
+    pub(super) const fn needs_path(&self) -> bool {
+        self.needs_path
     }
 
     /// Returns how many rules were skipped.
@@ -841,5 +872,36 @@ mod tests {
             Vec::<String>::new(),
             "with CORS off the backend's own CORS headers may be edited"
         );
+    }
+
+    #[test]
+    fn what_a_policy_uses_is_what_its_rules_name() {
+        for headers in [
+            serde_json::json!({}),
+            serde_json::json!({ "security_preset": "strict" }),
+            serde_json::json!({ "request": [{ "op": "set", "name": "X-A", "value": "{client_ip} {country}" }] }),
+            serde_json::json!({ "response": [{ "op": "set", "name": "X-Ray", "value": "{ray_id}" }] }),
+            serde_json::json!({
+                "request": [{ "op": "set", "name": "X-B", "value": "{scheme}://{host}", "when": { "match_type": "prefix", "pattern": "/api/" } }],
+                "response": [{ "op": "set", "name": "X-C", "value": "{domain} {ja4}" }, { "op": "remove", "name": "Server" }],
+            }),
+            serde_json::json!({ "response": [{ "op": "set", "name": "X-D", "value": "plain", "when": { "status": "4xx" } }] }),
+            serde_json::json!({ "response": [{ "op": "remove", "name": "X-E", "when": { "match_type": "exact", "pattern": "/x" } }] }),
+        ] {
+            let policy = compiled(headers.clone());
+            let rules = || policy.request.iter().chain(&policy.response);
+            let mut any = false;
+            for var in Var::ALL {
+                let named = rules().any(|rule| rule.uses(var));
+                any |= named;
+                assert_eq!(policy.uses(var), named, "{var:?} {headers}");
+            }
+            assert_eq!(policy.uses_any(), any, "{headers}");
+            assert_eq!(
+                policy.needs_path(),
+                rules().any(|rule| rule.when.path.is_some()),
+                "{headers}"
+            );
+        }
     }
 }

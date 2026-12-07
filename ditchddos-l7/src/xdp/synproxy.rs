@@ -175,41 +175,46 @@ impl SynProxyController {
             return None;
         }
         let controller = Arc::new(self);
-        Some(crate::supervise::spawn_critical("SYN proxy key rotation", async move {
-            let rng = SystemRandom::new();
-            let mut observed = Observed {
-                switch: AutoSwitch::new(controller.maps.synproxy().is_ok_and(|cell| cell.active)),
-                last_syns: None,
-                last_pressure: None,
-                last_tick: Instant::now(),
-                ports_checked: None,
-                key_rotated: None,
-            };
-            let mut ticks = tokio::time::interval(TICK);
-            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                ticks.tick().await;
-                let tick_controller = Arc::clone(&controller);
-                let rng_copy = rng.clone();
-                let result = tokio::task::spawn_blocking(move || {
-                    let outcome = tick_controller.tick(&mut observed, &rng_copy);
-                    (observed, outcome)
-                })
-                .await;
-                match result {
-                    Ok((next, outcome)) => {
-                        observed = next;
-                        if let Err(err) = outcome {
-                            warn!(%err, "Failed to update the SYN proxy");
+        Some(crate::supervise::spawn_critical(
+            "SYN proxy key rotation",
+            async move {
+                let rng = SystemRandom::new();
+                let mut observed = Observed {
+                    switch: AutoSwitch::new(
+                        controller.maps.synproxy().is_ok_and(|cell| cell.active),
+                    ),
+                    last_syns: None,
+                    last_pressure: None,
+                    last_tick: Instant::now(),
+                    ports_checked: None,
+                    key_rotated: None,
+                };
+                let mut ticks = tokio::time::interval(TICK);
+                ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    ticks.tick().await;
+                    let tick_controller = Arc::clone(&controller);
+                    let rng_copy = rng.clone();
+                    let result = tokio::task::spawn_blocking(move || {
+                        let outcome = tick_controller.tick(&mut observed, &rng_copy);
+                        (observed, outcome)
+                    })
+                    .await;
+                    match result {
+                        Ok((next, outcome)) => {
+                            observed = next;
+                            if let Err(err) = outcome {
+                                warn!(%err, "Failed to update the SYN proxy");
+                            }
+                        }
+                        Err(err) => {
+                            warn!(%err, "The SYN proxy task failed");
+                            return;
                         }
                     }
-                    Err(err) => {
-                        warn!(%err, "The SYN proxy task failed");
-                        return;
-                    }
                 }
-            }
-        }))
+            },
+        ))
     }
 
     fn tick(&self, observed: &mut Observed, rng: &SystemRandom) -> Result<(), XdpError> {

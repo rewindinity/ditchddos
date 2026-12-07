@@ -320,9 +320,10 @@ pub(crate) async fn verify_pow(
     req: Request<ReqBody>,
     ctx: &RequestContext,
 ) -> Response<RespBody> {
+    let offered = ctx.offered_challenges();
     let domain = ctx.domain().filter(|domain| {
-        domain.offers_challenge(ChallengeType::JsPow)
-            || domain.offers_challenge(ChallengeType::Managed)
+        offered.contains(ChallengeType::JsPow)
+            || offered.contains(ChallengeType::Managed)
             || domain.challenge.pow_first_tier
     });
     let (key, domain) = match (key, domain) {
@@ -346,7 +347,7 @@ pub(crate) async fn verify_pow(
     let required_zeros = domain.challenge.pow_difficulty_zeros;
     let target = ClientBinding::capture(&headers, ctx)
         .and_then(|binding| key.verify_proof(salt, nonce, &binding, required_zeros, now))
-        .filter(|target| domain.offers_challenge(*target))
+        .filter(|target| offered.contains(*target))
         .filter(|_| SPENT.spend(salt, now));
 
     // A failed proof goes back through the challenge instead of being rejected: its usual causes

@@ -11,7 +11,7 @@ use ditchddos_l7::telemetry::{
     Counters, LogRecord, OverallRow, RetentionCutoffs, Telemetry, TelemetryStore,
     TelemetryStoreError,
 };
-use ditchddos_l7::tls::{CertRegistry, load_certified_key_from_pem_bytes, ring_crypto_provider};
+use ditchddos_l7::tls::{CertRegistry, load_certified_key_from_pem_bytes};
 use ditchddos_l7::waf::WafEngine;
 use futures_util::future::{BoxFuture, pending};
 use http::header::{CONTENT_LENGTH, HOST, USER_AGENT};
@@ -21,7 +21,6 @@ use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use quinn::crypto::rustls::QuicClientConfig;
-use rustls::RootCertStore;
 use rustls::pki_types::{CertificateDer, ServerName};
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -32,8 +31,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpSocket, TcpStream};
+use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsConnector;
+
+mod common;
+use common::{client_tls_config, connect_from};
 
 const PAGE: &str = "<html>backend page</html>";
 const HOST_NAME: &str = "protected.example.com";
@@ -352,15 +354,6 @@ impl Edge {
         self.server.shutdown().await;
         self.store
     }
-}
-
-async fn connect_from(source_ip: &str, addr: SocketAddr) -> TcpStream {
-    let socket = TcpSocket::new_v4().expect("socket");
-    let source: IpAddr = source_ip.parse().expect("source ip");
-    socket
-        .bind(SocketAddr::new(source, 0))
-        .expect("bind source");
-    socket.connect(addr).await.expect("connect")
 }
 
 fn browser_get(host: &str, path: &str) -> Request<Empty<Bytes>> {
@@ -739,19 +732,6 @@ async fn websocket_tunnels_count_their_traffic_in_both_directions() {
     let totals = store.totals();
     assert_eq!(totals[HOST_NAME].total_requests, 1);
     assert_eq!(totals[HOST_NAME].bytes_transferred, 2 * frame.len() as u64);
-}
-
-fn client_tls_config(root: &CertificateDer<'static>, alpn: &[u8]) -> Arc<rustls::ClientConfig> {
-    let mut roots = RootCertStore::empty();
-    roots.add(root.clone()).expect("add root");
-    static VERSIONS: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
-    let mut config = rustls::ClientConfig::builder_with_provider(ring_crypto_provider())
-        .with_protocol_versions(VERSIONS)
-        .expect("versions")
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    config.alpn_protocols = vec![alpn.to_vec()];
-    Arc::new(config)
 }
 
 #[tokio::test]

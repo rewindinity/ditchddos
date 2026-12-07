@@ -3,6 +3,7 @@ use super::database::{self, DatabaseSummary};
 use super::fetch::{FeedUrl, Fetched, Validators};
 use super::guards::{self, ListParser};
 use super::iso::country_code;
+use super::job;
 use super::presets::{ResolvedSource, resolve, resolved_sources};
 use super::schedule::Schedule;
 use super::state::{HeldResult, Outcome, Removed, RunRecord, SourceState, Trigger};
@@ -32,7 +33,6 @@ const DEFAULT_SHRINK_MILLI: u32 = 500;
 /// What an uploaded or downloaded database may unpack to.
 /// Real country databases unpack to tens of MB; the whole file is held while it is read.
 const MAX_UNPACKED_BYTES: u64 = 256 * 1024 * 1024;
-const MAX_ERRORS_SHOWN: usize = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Provider {
@@ -299,25 +299,8 @@ fn job_outcome(results: &[CountryResult]) -> Outcome {
     }
 }
 
-/// `PL: reason; DE: reason; and 3 more`.
 fn summarize_errors(results: &[CountryResult]) -> Option<String> {
-    let failed: Vec<String> = results
-        .iter()
-        .filter_map(|result| Some(format!("{}: {}", result.iso, result.error.as_ref()?)))
-        .collect();
-    if failed.is_empty() {
-        return None;
-    }
-    let mut text = failed
-        .iter()
-        .take(MAX_ERRORS_SHOWN)
-        .cloned()
-        .collect::<Vec<_>>()
-        .join("; ");
-    if failed.len() > MAX_ERRORS_SHOWN {
-        text.push_str(&format!("; and {} more", failed.len() - MAX_ERRORS_SHOWN));
-    }
-    Some(text)
+    job::summarize_errors(results, |result| (&result.iso, result.error.as_deref()))
 }
 
 fn parse_codes(raw: &[String]) -> Result<Vec<String>, String> {
@@ -382,14 +365,9 @@ impl Feeds {
         });
     }
 
-    fn set_progress(&self, change: impl FnOnce(&mut CountriesProgress)) {
-        let mut progress = self.inner.progress.lock().expect("progress lock");
-        change(progress.get_or_insert_with(CountriesProgress::default));
-    }
-
     #[must_use]
     pub fn countries_running(&self) -> bool {
-        self.inner.countries_lock.try_lock().is_err()
+        self.inner.countries_job.running()
     }
 
     /// Starts the job in the background, for the panel; its progress shows in the report.
@@ -454,10 +432,10 @@ impl Feeds {
         self.require_fetching()?;
         let config = self.inner.engine.snapshot();
         let (resolved, wanted) = self.countries_to_run(&config, codes.as_deref(), trigger)?;
-        let _running = self.inner.countries_lock.lock().await;
+        let _running = self.inner.countries_job.hold().await;
         let started_at = unix_now();
         let clock = Instant::now();
-        *self.inner.progress.lock().expect("progress lock") = Some(CountriesProgress {
+        self.inner.countries_job.begin(CountriesProgress {
             trigger: Some(trigger),
             started_at,
             total: wanted.len(),
@@ -479,7 +457,9 @@ impl Feeds {
         let (mut bytes, mut before_total, mut after_total) = (0, 0, 0);
         let mut removed = Removed::default();
         for iso in &wanted {
-            self.set_progress(|progress| progress.current = Some(iso.clone()));
+            self.inner
+                .countries_job
+                .update(|progress| progress.current = Some(iso.clone()));
             let before = self.state_of(&StateKey::Country(iso.clone()));
             let url = self.inner.ripe.country_url(iso);
             let iso_started = unix_now();
@@ -573,7 +553,7 @@ impl Feeds {
                 entries: record.entries_after,
                 error: record.error,
             };
-            self.set_progress(|progress| {
+            self.inner.countries_job.update(|progress| {
                 progress.done += 1;
                 progress.results.push(result.clone());
             });
@@ -606,7 +586,7 @@ impl Feeds {
             &resolved.schedule,
             &record,
         );
-        self.set_progress(|progress| {
+        self.inner.countries_job.update(|progress| {
             progress.current = None;
             progress.finished_at = Some(unix_now());
         });
@@ -953,7 +933,7 @@ impl Feeds {
         if writer.is_some() {
             self.require_fetching()?;
         }
-        let _running = self.inner.countries_lock.lock().await;
+        let _running = self.inner.countries_job.hold().await;
         let key = StateKey::Country(iso.clone());
         let before = self.state_of(&key);
         let held: HeldResult = before
@@ -1043,7 +1023,7 @@ impl Feeds {
             schedule: resolved.map(|resolved| resolved.schedule_config),
             running: self.countries_running(),
             job,
-            progress: self.inner.progress.lock().expect("progress lock").clone(),
+            progress: self.inner.countries_job.progress(),
             countries,
         }
     }

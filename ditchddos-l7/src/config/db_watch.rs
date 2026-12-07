@@ -94,7 +94,7 @@ where
     F: Fn(Arc<DitchConfig>) -> Fut,
     Fut: Future<Output = ()>,
 {
-    match engine.refresh_from_database(check.as_ref()).await {
+    match engine.refresh_from_database(check).await {
         Ok(Some(config)) => applied(config).await,
         Ok(None) => {}
         Err(err) => warn!(%err, "Keeping the active configuration"),

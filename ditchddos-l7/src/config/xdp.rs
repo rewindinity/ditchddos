@@ -15,147 +15,40 @@ const MAX_AUTO_BAN_WINDOW_SECS: u64 = 86_400;
 const MAX_PPS: u64 = 10_000_000;
 const MAX_BURST: u64 = 1 << 50;
 
-/// What L7 writes to `xdp_limits` and `xdp_amp_ports`. Defaults mirror `ditchddos-xdp attach`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct XdpLimitsConfig {
-    pub rate_bytes: u64,
-    pub rate_burst: u64,
-    pub syn_pps: u64,
-    pub syn_burst: u64,
-    pub icmp_pps: u64,
-    pub icmp_burst: u64,
-    pub icmp_errors: bool,
+settings_with_override! {
+    /// What L7 writes to `xdp_limits` and `xdp_amp_ports`. Defaults mirror `ditchddos-xdp attach`.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct XdpLimitsConfig;
+    /// One node's departures from `xdp.limits`, field by field.
+    #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct XdpLimitsOverride;
+    pub fn apply;
+    rate_bytes: u64 = 50_000_000,
+    rate_burst: u64 = 100_000_000,
+    syn_pps: u64 = 200,
+    syn_burst: u64 = 400,
+    icmp_pps: u64 = 100,
+    icmp_burst: u64 = 200,
+    icmp_errors: bool = false,
     /// Echo requests answered per second from all sources together, so that a random-source
     /// flood, which no per-source bucket catches, is not answered one reply per packet. `0` is off.
-    pub icmp_echo_total_pps: u64,
-    pub frag_pps: u64,
-    pub frag_burst: u64,
-    /// `None` follows the kernel's `ip_local_port_range`, read at every sync.
-    pub amp_ephemeral: Option<u64>,
-    pub v4_prefix: u64,
-    pub v6_prefix: u64,
-    pub v6_max_ext: u64,
-    pub amp_ports: Vec<u16>,
+    icmp_echo_total_pps: u64 = 2000,
+    frag_pps: u64 = 100,
+    frag_burst: u64 = 200,
+    /// `None` follows the kernel's `ip_local_port_range`, read at every sync. Once `xdp.limits`
+    /// names a port, a node override can no longer return to `ip_local_port_range`.
+    @opt amp_ephemeral: Option<u64> = None,
+    v4_prefix: u64 = 32,
+    v6_prefix: u64 = 64,
+    v6_max_ext: u64 = 0,
+    amp_ports: Vec<u16> = DEFAULT_AMP_PORTS.to_vec(),
     /// Packets per second of one source, any protocol, under the bandwidth preset. `0` is off.
-    pub pps: u64,
-    pub pps_burst: u64,
+    pps: u64 = 100_000,
+    pps_burst: u64 = 200_000,
     /// Bans a source whose limit drops pass this many within `auto_ban_window_secs`. `0` is off.
-    pub auto_ban_after: u64,
-    pub auto_ban_window_secs: u64,
-    pub auto_ban_secs: u64,
-}
-
-impl Default for XdpLimitsConfig {
-    fn default() -> Self {
-        Self {
-            rate_bytes: 50_000_000,
-            rate_burst: 100_000_000,
-            syn_pps: 200,
-            syn_burst: 400,
-            icmp_pps: 100,
-            icmp_burst: 200,
-            icmp_errors: false,
-            icmp_echo_total_pps: 2000,
-            frag_pps: 100,
-            frag_burst: 200,
-            amp_ephemeral: None,
-            v4_prefix: 32,
-            v6_prefix: 64,
-            v6_max_ext: 0,
-            amp_ports: DEFAULT_AMP_PORTS.to_vec(),
-            pps: 100_000,
-            pps_burst: 200_000,
-            auto_ban_after: 3000,
-            auto_ban_window_secs: 10,
-            auto_ban_secs: 600,
-        }
-    }
-}
-
-/// One node's departures from `xdp.limits`, field by field.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct XdpLimitsOverride {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub rate_bytes: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub rate_burst: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub syn_pps: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub syn_burst: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub icmp_pps: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub icmp_burst: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub icmp_errors: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub icmp_echo_total_pps: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub frag_pps: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub frag_burst: Option<u64>,
-    /// Once `xdp.limits` names a port, a node can no longer return to `ip_local_port_range`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub amp_ephemeral: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub v4_prefix: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub v6_prefix: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub v6_max_ext: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub amp_ports: Option<Vec<u16>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub pps: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub pps_burst: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub auto_ban_after: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub auto_ban_window_secs: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub auto_ban_secs: Option<u64>,
-}
-
-impl XdpLimitsOverride {
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        *self == Self::default()
-    }
-
-    #[must_use]
-    pub fn apply(&self, base: &XdpLimitsConfig) -> XdpLimitsConfig {
-        XdpLimitsConfig {
-            rate_bytes: self.rate_bytes.unwrap_or(base.rate_bytes),
-            rate_burst: self.rate_burst.unwrap_or(base.rate_burst),
-            syn_pps: self.syn_pps.unwrap_or(base.syn_pps),
-            syn_burst: self.syn_burst.unwrap_or(base.syn_burst),
-            icmp_pps: self.icmp_pps.unwrap_or(base.icmp_pps),
-            icmp_burst: self.icmp_burst.unwrap_or(base.icmp_burst),
-            icmp_errors: self.icmp_errors.unwrap_or(base.icmp_errors),
-            icmp_echo_total_pps: self.icmp_echo_total_pps.unwrap_or(base.icmp_echo_total_pps),
-            frag_pps: self.frag_pps.unwrap_or(base.frag_pps),
-            frag_burst: self.frag_burst.unwrap_or(base.frag_burst),
-            amp_ephemeral: self.amp_ephemeral.or(base.amp_ephemeral),
-            v4_prefix: self.v4_prefix.unwrap_or(base.v4_prefix),
-            v6_prefix: self.v6_prefix.unwrap_or(base.v6_prefix),
-            v6_max_ext: self.v6_max_ext.unwrap_or(base.v6_max_ext),
-            amp_ports: self
-                .amp_ports
-                .clone()
-                .unwrap_or_else(|| base.amp_ports.clone()),
-            pps: self.pps.unwrap_or(base.pps),
-            pps_burst: self.pps_burst.unwrap_or(base.pps_burst),
-            auto_ban_after: self.auto_ban_after.unwrap_or(base.auto_ban_after),
-            auto_ban_window_secs: self
-                .auto_ban_window_secs
-                .unwrap_or(base.auto_ban_window_secs),
-            auto_ban_secs: self.auto_ban_secs.unwrap_or(base.auto_ban_secs),
-        }
-    }
+    auto_ban_after: u64 = 3000,
+    auto_ban_window_secs: u64 = 10,
+    auto_ban_secs: u64 = 600,
 }
 
 /// `None` leaves the maps to `ditchddos-xdp limit` and `amp`. A node override without `xdp.limits`
@@ -625,6 +518,87 @@ mod tests {
     fn unknown_fields_are_refused_as_typos() {
         assert!(serde_json::from_str::<XdpLimitsConfig>(r#"{ "syn_ppps": 1 }"#).is_err());
         assert!(serde_json::from_str::<XdpLimitsOverride>(r#"{ "syn_ppps": 1 }"#).is_err());
+    }
+
+    #[test]
+    fn every_override_field_reaches_the_limits_and_the_port_range_stays_optional() {
+        let full = XdpLimitsConfig {
+            rate_bytes: 1,
+            rate_burst: 2,
+            syn_pps: 3,
+            syn_burst: 4,
+            icmp_pps: 5,
+            icmp_burst: 6,
+            icmp_errors: true,
+            icmp_echo_total_pps: 7,
+            frag_pps: 8,
+            frag_burst: 9,
+            amp_ephemeral: Some(10),
+            v4_prefix: 11,
+            v6_prefix: 12,
+            v6_max_ext: 13,
+            amp_ports: vec![14],
+            pps: 15,
+            pps_burst: 16,
+            auto_ban_after: 17,
+            auto_ban_window_secs: 18,
+            auto_ban_secs: 19,
+        };
+        let node: XdpLimitsOverride = serde_json::from_str(
+            r#"{ "rate_bytes": 1, "rate_burst": 2, "syn_pps": 3, "syn_burst": 4, "icmp_pps": 5,
+                 "icmp_burst": 6, "icmp_errors": true, "icmp_echo_total_pps": 7, "frag_pps": 8,
+                 "frag_burst": 9, "amp_ephemeral": 10, "v4_prefix": 11, "v6_prefix": 12,
+                 "v6_max_ext": 13, "amp_ports": [14], "pps": 15, "pps_burst": 16,
+                 "auto_ban_after": 17, "auto_ban_window_secs": 18, "auto_ban_secs": 19 }"#,
+        )
+        .expect("json");
+
+        assert_eq!(node.apply(&XdpLimitsConfig::default()), full);
+        assert!(!node.is_empty());
+        assert_eq!(
+            serde_json::to_value(&node).expect("json"),
+            serde_json::to_value(&full).expect("json")
+        );
+
+        let base = XdpLimitsConfig {
+            amp_ephemeral: Some(40_000),
+            ..XdpLimitsConfig::default()
+        };
+        let unset: XdpLimitsOverride =
+            serde_json::from_str(r#"{ "amp_ephemeral": null }"#).expect("json");
+        assert_eq!(unset.amp_ephemeral, None);
+        assert!(unset.is_empty());
+        assert_eq!(unset.apply(&base).amp_ephemeral, Some(40_000));
+        let set = XdpLimitsOverride {
+            amp_ephemeral: Some(50_000),
+            ..XdpLimitsOverride::default()
+        };
+        assert_eq!(set.apply(&base).amp_ephemeral, Some(50_000));
+        assert_eq!(
+            serde_json::to_string(&set).expect("json"),
+            r#"{"amp_ephemeral":50000}"#
+        );
+    }
+
+    #[test]
+    fn the_default_limits_keep_their_json_shape() {
+        let json = serde_json::to_value(XdpLimitsConfig::default()).expect("json");
+
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "rate_bytes": 50_000_000, "rate_burst": 100_000_000, "syn_pps": 200,
+                "syn_burst": 400, "icmp_pps": 100, "icmp_burst": 200, "icmp_errors": false,
+                "icmp_echo_total_pps": 2000, "frag_pps": 100, "frag_burst": 200,
+                "amp_ephemeral": null, "v4_prefix": 32, "v6_prefix": 64, "v6_max_ext": 0,
+                "amp_ports": DEFAULT_AMP_PORTS, "pps": 100_000, "pps_burst": 200_000,
+                "auto_ban_after": 3000, "auto_ban_window_secs": 10, "auto_ban_secs": 600,
+            })
+        );
+        assert_eq!(
+            serde_json::from_str::<XdpLimitsConfig>("{}").expect("json"),
+            XdpLimitsConfig::default()
+        );
     }
 
     #[test]

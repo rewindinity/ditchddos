@@ -1,6 +1,6 @@
-use std::collections::HashMap;
+use dashmap::DashMap;
 use std::future::Future;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
@@ -37,7 +37,7 @@ impl HealthSlot {
 /// Slots are keyed by configured domain, never by client input, so the map cannot be grown remotely.
 #[derive(Debug, Clone, Default)]
 pub struct HealthTracker {
-    slots: Arc<Mutex<HashMap<String, HealthSlot>>>,
+    slots: Arc<DashMap<String, HealthSlot, foldhash::fast::RandomState>>,
 }
 
 impl HealthTracker {
@@ -48,10 +48,14 @@ impl HealthTracker {
         F: FnOnce() -> Fut,
         Fut: Future<Output = BackendHealth> + Send + 'static,
     {
-        let mut result = {
-            let mut slots = self.lock();
-            let slot = slots.entry(domain.to_owned()).or_default();
+        if let Some(slot) = self.slots.get(domain)
+            && let Some(health) = slot.fresh(ttl)
+        {
+            return health;
+        }
 
+        let mut result = {
+            let mut slot = self.slots.entry(domain.to_owned()).or_default();
             if let Some(health) = slot.fresh(ttl) {
                 return health;
             }
@@ -82,20 +86,15 @@ impl HealthTracker {
         tokio::spawn(async move {
             let health = probe.await;
 
-            let mut slots = tracker.lock();
-            let slot = slots.entry(domain).or_default();
+            let mut slot = tracker.slots.entry(domain).or_default();
             slot.last = Some((health, Instant::now()));
             slot.in_flight = None;
-            drop(slots);
+            drop(slot);
 
             let _ = sender.send(Some(health));
         });
 
         result
-    }
-
-    fn lock(&self) -> MutexGuard<'_, HashMap<String, HealthSlot>> {
-        self.slots.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 

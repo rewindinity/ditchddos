@@ -172,6 +172,9 @@ pub fn parse_cidr_entry(entry: &str) -> Option<IpNetwork> {
 }
 
 fn parse_address(raw: &str) -> Option<IpAddr> {
+    if let Some(v4) = dotted_quad(raw.as_bytes()) {
+        return Some(IpAddr::V4(v4));
+    }
     match raw
         .strip_prefix('[')
         .and_then(|rest| rest.strip_suffix(']'))
@@ -179,6 +182,32 @@ fn parse_address(raw: &str) -> Option<IpAddr> {
         Some(inner) => inner.parse::<std::net::Ipv6Addr>().ok().map(IpAddr::V6),
         None => raw.parse().ok(),
     }
+}
+
+/// The plain IPv4 form that nearly every line of a large list has, read without the general
+/// parser. It accepts only what `Ipv4Addr::from_str` accepts; anything else, valid or not, gets
+/// `None` and goes to that parser.
+fn dotted_quad(raw: &[u8]) -> Option<std::net::Ipv4Addr> {
+    let mut octets = [0u8; 4];
+    let mut groups = raw.split(|byte| *byte == b'.');
+    for octet in &mut octets {
+        let group = groups.next()?;
+        if group.is_empty() || group.len() > 3 || (group.len() > 1 && group[0] == b'0') {
+            return None;
+        }
+        let mut value = 0u16;
+        for &byte in group {
+            if !byte.is_ascii_digit() {
+                return None;
+            }
+            value = value * 10 + u16::from(byte - b'0');
+        }
+        *octet = u8::try_from(value).ok()?;
+    }
+    if groups.next().is_some() {
+        return None;
+    }
+    Some(std::net::Ipv4Addr::from(octets))
 }
 
 /// `u8::from_str` alone would also accept a leading `+`.
@@ -192,6 +221,54 @@ fn parse_prefix_len(raw: &str) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_ipv4_shortcut_accepts_exactly_what_the_standard_parser_does() {
+        let mut samples: Vec<String> = [
+            "",
+            ".",
+            "1.2.3",
+            "1.2.3.4.",
+            ".1.2.3.4",
+            "1..2.3",
+            "1.2.3.4.5",
+            "256.1.1.1",
+            "255.255.255.255",
+            "0.0.0.0",
+            "01.2.3.4",
+            "1.2.3.04",
+            "1.2.3.0",
+            "00.1.1.1",
+            "1.2.3.4 ",
+            " 1.2.3.4",
+            "+1.2.3.4",
+            "1.2.3.-4",
+            "1.2.3.4a",
+            "1234.1.1.1",
+            "999.1.1.1",
+            "1.2.3.٣",
+            "::1",
+            "1.2.3.4/24",
+            "0x1.2.3.4",
+            "1e2.1.1.1",
+        ]
+        .iter()
+        .map(|sample| (*sample).to_owned())
+        .collect();
+        for a in [
+            0u16, 1, 9, 10, 99, 100, 199, 200, 249, 250, 255, 256, 300, 999,
+        ] {
+            samples.push(format!("{a}.{a}.0.{a}"));
+            samples.push(format!("0{a}.1.1.1"));
+        }
+        for sample in samples {
+            assert_eq!(
+                dotted_quad(sample.as_bytes()),
+                sample.parse::<std::net::Ipv4Addr>().ok(),
+                "{sample:?}"
+            );
+        }
+    }
 
     #[test]
     fn a_file_that_expands_past_the_prefix_cap_is_refused_before_it_is_built() {

@@ -63,6 +63,9 @@ pub(crate) fn percent_decoded_once(raw: &[u8], leniency: Leniency) -> Option<Vec
 /// Returns `None` when there is nothing to decode. Invalid escapes stay as they are. `%uXXXX` is
 /// IIS's escape for a UTF-16 unit; it is decoded to UTF-8, and lone surrogates are left encoded.
 fn percent_decode_pass(raw: &[u8], leniency: Leniency, sloppy: &mut bool) -> Option<Vec<u8>> {
+    if !raw.contains(&b'%') {
+        return None;
+    }
     let mut decoded = Vec::with_capacity(raw.len());
     let mut changed = false;
     let mut index = 0;
@@ -202,6 +205,33 @@ mod tests {
 
     fn strict(raw: &str) -> Vec<u8> {
         fully_decoded(raw.as_bytes(), Leniency::Strict).into_owned()
+    }
+
+    #[test]
+    fn a_pass_decodes_only_valid_escapes() {
+        let plain = ["", "v=1", "page=2&sort=asc", "/static/app.js", "żółć"];
+        let invalid = ["%", "a%zz", "%u12", "%ud800"];
+        for (leniency, raw) in [Leniency::Strict, Leniency::Lenient]
+            .into_iter()
+            .flat_map(|leniency| plain.map(|raw| (leniency, raw)))
+            .chain(invalid.map(|raw| (Leniency::Strict, raw)))
+        {
+            let mut sloppy = false;
+            assert_eq!(
+                percent_decode_pass(raw.as_bytes(), leniency, &mut sloppy),
+                None,
+                "{raw}"
+            );
+            assert!(!sloppy, "{raw}");
+        }
+        assert_eq!(
+            percent_decoded_once(b"a%2fb", Leniency::Strict),
+            Some(b"a/b".to_vec())
+        );
+        assert_eq!(
+            percent_decoded_once(b"x%u002Fy%", Leniency::Strict),
+            Some(b"x/y%".to_vec())
+        );
     }
 
     #[test]

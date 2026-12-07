@@ -113,13 +113,17 @@ impl Pattern {
     /// The line that parses back into this pattern.
     #[must_use]
     pub fn line(&self) -> String {
+        self.line_parts().concat()
+    }
+
+    /// [`Self::line`] in pieces, to compare lines without building them.
+    pub(crate) fn line_parts(&self) -> [&str; 3] {
         match self {
-            Self::Exact(text) => text.clone(),
-            Self::Prefix(text) => format!("{text}*"),
-            Self::Suffix(text) => format!("*{text}"),
-            Self::Contains(text) => format!("*{text}*"),
-            Self::Glob(glob) => glob.clone(),
-            Self::Regex(source) => format!("{REGEX_PREFIX}{source}"),
+            Self::Exact(text) | Self::Glob(text) => ["", text, ""],
+            Self::Prefix(text) => ["", text, "*"],
+            Self::Suffix(text) => ["*", text, ""],
+            Self::Contains(text) => ["*", text, "*"],
+            Self::Regex(source) => [REGEX_PREFIX, source, ""],
         }
     }
 
@@ -165,6 +169,37 @@ mod tests {
         );
         assert_eq!(Pattern::parse("# note").expect("comment"), None);
         assert_eq!(Pattern::parse("   ").expect("blank"), None);
+    }
+
+    #[test]
+    fn globs_turn_into_anchored_expressions_with_escaped_literals() {
+        for (glob, source) in [
+            ("a*b", r"(?s)^a.*b$"),
+            ("*a*b*", r"(?s)^.*a.*b.*$"),
+            ("*a*b", r"(?s)^.*a.*b$"),
+            (
+                "x.y*[z]+(q)|{1}?*^$\\",
+                r"(?s)^x\.y.*\[z\]\+\(q\)\|\{1\}\?.*\^\$\\$",
+            ),
+            ("zażółć*#~&-", r"(?s)^zażółć.*\#\~\&\-$"),
+        ] {
+            let pattern = Pattern::Glob(glob.into());
+            assert_eq!(pattern.regex_source().as_deref(), Some(source), "{glob}");
+        }
+        assert_eq!(
+            Pattern::Regex("^a(b)".into()).regex_source().as_deref(),
+            Some("^a(b)")
+        );
+        for literal in ["exact", "prefix", "suffix", "contains"] {
+            for pattern in [
+                Pattern::Exact(literal.into()),
+                Pattern::Prefix(literal.into()),
+                Pattern::Suffix(literal.into()),
+                Pattern::Contains(literal.into()),
+            ] {
+                assert_eq!(pattern.regex_source(), None);
+            }
+        }
     }
 
     #[test]

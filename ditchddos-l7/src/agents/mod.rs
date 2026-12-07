@@ -15,7 +15,7 @@ use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use regex::bytes::{RegexSet, RegexSetBuilder};
 use serde::Serialize;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::hash::BuildHasher;
 use std::path::{Path, PathBuf};
@@ -106,6 +106,65 @@ pub fn matches_a_browser(pattern: &Pattern) -> bool {
     })
 }
 
+/// The patterns that [`matches_a_browser`] holds for, in their order, from one matcher over all of
+/// them. Patterns that the batch cannot compile are checked one at a time, as the single check does.
+#[must_use]
+pub fn browser_matching_patterns(patterns: &[Pattern]) -> Vec<&Pattern> {
+    let mut entries: Vec<Entry> = patterns
+        .iter()
+        .enumerate()
+        .map(|(index, pattern)| Entry {
+            category: 0,
+            set: index,
+            pattern: pattern.clone(),
+        })
+        .collect();
+    let mut alone = Vec::new();
+    let matcher = loop {
+        match Matcher::build(&entries) {
+            Ok(matcher) => break matcher,
+            Err(failed) => {
+                let failed: std::collections::HashSet<usize> = failed.into_iter().collect();
+                alone.extend(failed.iter().map(|&index| entries[index].set));
+                entries = entries
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(index, _)| !failed.contains(index))
+                    .map(|(_, entry)| entry)
+                    .collect();
+            }
+        }
+    };
+    if matcher.literals.is_none() {
+        alone.extend(
+            matcher
+                .literal_entries
+                .iter()
+                .map(|&(entry, _)| entries[entry].set),
+        );
+    }
+    let mut hits: BTreeSet<usize> = browser_hits(&matcher)
+        .into_iter()
+        .map(|entry| entries[entry].set)
+        .collect();
+    hits.extend(
+        alone
+            .into_iter()
+            .filter(|&index| matches_a_browser(&patterns[index])),
+    );
+    hits.into_iter().map(|index| &patterns[index]).collect()
+}
+
+fn browser_hits(matcher: &Matcher) -> BTreeSet<usize> {
+    let mut hits = BTreeSet::new();
+    for browser in BROWSER_AGENTS {
+        matcher.each_match(browser.as_bytes(), |entry| {
+            hits.insert(entry);
+        });
+    }
+    hits
+}
+
 #[derive(Debug, Error)]
 pub enum AgentSetError {
     #[error("failed to read `{path}`: {source}")]
@@ -120,11 +179,6 @@ pub enum AgentSetError {
 
     #[error("more than {MAX_CATEGORIES} User-Agent categories")]
     TooManyCategories,
-}
-
-#[must_use]
-pub fn builtin_index(name: &str) -> Option<usize> {
-    BUILTIN.iter().position(|builtin| *builtin == name)
 }
 
 /// Lowercase letters, digits, `_` and `-`, starting with a letter or digit.
@@ -152,6 +206,11 @@ pub fn check_category(name: &str) -> Result<(), String> {
 pub struct AgentMatch(u64);
 
 impl AgentMatch {
+    #[cfg(test)]
+    pub(crate) const fn from_bits(bits: u64) -> Self {
+        Self(bits)
+    }
+
     #[must_use]
     pub const fn has(self, bit: usize) -> bool {
         bit < MAX_CATEGORIES && self.0 & (1 << bit) != 0
@@ -206,7 +265,8 @@ enum Anchor {
 
 #[derive(Debug, Default)]
 struct Matcher {
-    exact: HashMap<Vec<u8>, Vec<usize>>,
+    exact: HashMap<Box<[u8]>, Vec<usize>, foldhash::fast::RandomState>,
+    max_exact_len: usize,
     literals: Option<AhoCorasick>,
     literal_entries: Vec<(usize, Anchor)>,
     regexes: Option<RegexSet>,
@@ -217,14 +277,15 @@ impl Matcher {
     /// Entries that do not compile are returned, so that the caller can leave them out.
     fn build(entries: &[Entry]) -> Result<Self, Vec<usize>> {
         let mut matcher = Self::default();
-        let mut needles = Vec::new();
+        let mut needles: Vec<&[u8]> = Vec::new();
         let mut sources = Vec::new();
         for (index, entry) in entries.iter().enumerate() {
             let (needle, anchor) = match &entry.pattern {
                 Pattern::Exact(text) => {
+                    matcher.max_exact_len = matcher.max_exact_len.max(text.len());
                     matcher
                         .exact
-                        .entry(text.as_bytes().to_vec())
+                        .entry(text.as_bytes().into())
                         .or_default()
                         .push(index);
                     continue;
@@ -238,7 +299,7 @@ impl Matcher {
                     continue;
                 }
             };
-            needles.push(needle.as_bytes().to_vec());
+            needles.push(needle.as_bytes());
             matcher.literal_entries.push((index, anchor));
         }
         if !needles.is_empty() {
@@ -283,7 +344,7 @@ impl Matcher {
     /// Calls `each` with every entry that matches.
     fn each_match(&self, agent: &[u8], mut each: impl FnMut(usize)) {
         let agent = &agent[..agent.len().min(MAX_AGENT_BYTES)];
-        if !self.exact.is_empty() {
+        if agent.len() <= self.max_exact_len {
             let mut lower = [0u8; MAX_AGENT_BYTES];
             let lower = &mut lower[..agent.len()];
             lower.copy_from_slice(agent);
@@ -349,12 +410,7 @@ impl Compiled {
     }
 
     fn drop_browser_matches(&mut self, sets: &mut [AgentSetInfo]) {
-        let mut hits = std::collections::BTreeSet::new();
-        for browser in BROWSER_AGENTS {
-            self.matcher.each_match(browser.as_bytes(), |entry| {
-                hits.insert(entry);
-            });
-        }
+        let hits = browser_hits(&self.matcher);
         if hits.is_empty() {
             return;
         }
@@ -558,7 +614,7 @@ impl AgentSnapshot {
 
     #[must_use]
     pub fn has(&self, found: AgentMatch, category: &str) -> bool {
-        self.bit(category).is_some_and(|bit| found.has(bit))
+        !found.is_empty() && self.bit(category).is_some_and(|bit| found.has(bit))
     }
 
     pub fn names(&self, found: AgentMatch) -> impl Iterator<Item = &str> {
@@ -780,6 +836,48 @@ mod tests {
     }
 
     #[test]
+    fn cached_results_match_uncached_ones_across_slot_reuse_and_snapshots() {
+        let plain = AgentSnapshot::builtin();
+        let custom =
+            AgentSnapshot::build(vec![set("mine", &["*evilbot*", "exactbot"])]).expect("snapshot");
+        let agents: Vec<String> = (0..4 * CACHE_SLOTS)
+            .flat_map(|n| {
+                [
+                    format!("Mozilla/5.0 (X11; Linux x86_64) Chrome/{n}.0"),
+                    format!("EvilBot/{n}"),
+                    format!("curl/{n}"),
+                ]
+            })
+            .chain(["exactbot".into(), "ExactBot".into(), "x".repeat(2000)])
+            .collect();
+        for _ in 0..2 {
+            for agent in &agents {
+                for snapshot in [&plain, &custom] {
+                    let expected: Vec<String> =
+                        snapshot.explain(agent.as_bytes()).into_keys().collect();
+                    let mut found = names(snapshot, agent);
+                    found.sort();
+                    assert_eq!(found, expected, "{agent}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn has_answers_for_known_unknown_and_empty_matches() {
+        let snapshot = AgentSnapshot::builtin();
+        let none = snapshot.classify(BROWSER_AGENTS[0].as_bytes());
+        let curl = snapshot.classify(b"curl/8.5.0");
+        assert!(none.is_empty());
+        for category in BUILTIN.iter().copied().chain(["unknown", ""]) {
+            assert!(!snapshot.has(none, category), "{category}");
+        }
+        assert!(snapshot.has(curl, "tool"));
+        assert!(!snapshot.has(curl, "malicious"));
+        assert!(!snapshot.has(curl, "unknown"));
+    }
+
+    #[test]
     fn exact_prefix_and_suffix_patterns_hold_only_where_they_are_anchored() {
         let snapshot = AgentSnapshot::build(vec![set("x", &["exactbot", "lib/*", "*-probe"])])
             .expect("snapshot");
@@ -798,6 +896,44 @@ mod tests {
         assert!(check("*chrome*"));
         assert!(check("re:Mozilla/5"));
         assert!(!check("*gptbot*"));
+    }
+
+    #[test]
+    fn the_batch_browser_check_agrees_with_the_single_one() {
+        let lines: Vec<String> = (0..300)
+            .map(|n| match n % 5 {
+                0 => format!("*bot{n}*"),
+                1 => format!("lib{n}/*"),
+                2 => format!("re:^crawler-{n}[0-9]+$"),
+                3 => format!("tool{n}"),
+                _ => format!("*spider{n}/*x*"),
+            })
+            .chain(
+                [
+                    "*chrome*",
+                    "*chrome*",
+                    "re:Mozilla/5",
+                    "mozilla/*",
+                    "*safari/537.36",
+                    "*like gecko*",
+                    "*gptbot*",
+                    "mozilla/5.0 (windows nt 10.0; wow64; trident/7.0; rv:11.0) like gecko",
+                    "*windows*nt*",
+                ]
+                .map(str::to_owned),
+            )
+            .collect();
+        let patterns: Vec<Pattern> = lines
+            .iter()
+            .filter_map(|line| Pattern::parse(line).expect("valid"))
+            .collect();
+        let single: Vec<&Pattern> = patterns
+            .iter()
+            .filter(|pattern| matches_a_browser(pattern))
+            .collect();
+        assert_eq!(single.len(), 8);
+        assert_eq!(browser_matching_patterns(&patterns), single);
+        assert!(browser_matching_patterns(&[]).is_empty());
     }
 
     #[test]

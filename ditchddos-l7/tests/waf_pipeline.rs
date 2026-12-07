@@ -1,13 +1,13 @@
 use bytes::{Buf, Bytes};
 use ditchddos_l7::config::{
-    ChallengeConfig, ConfigEngine, CorsConfig, DitchConfig, DomainConfig, DomainLimits, DomainMode,
-    DomainWafConfig, ErrorPageConfig, HeadersConfig, MonitorVerifyMode, OptimizationConfig,
-    ProtocolConfig, TlsCertConfig, UptimeMonitorConfig, WafAction,
+    ChallengeConfig, CorsConfig, DomainConfig, DomainLimits, DomainMode, DomainWafConfig,
+    ErrorPageConfig, HeadersConfig, MonitorVerifyMode, OptimizationConfig, ProtocolConfig,
+    TlsCertConfig, UptimeMonitorConfig, WafAction,
 };
 use ditchddos_l7::ipset::IpSetManager;
 use ditchddos_l7::layout::DirectoryLayout;
 use ditchddos_l7::server::L7Server;
-use ditchddos_l7::tls::{CertRegistry, load_certified_key_from_pem_bytes, ring_crypto_provider};
+use ditchddos_l7::tls::{CertRegistry, load_certified_key_from_pem_bytes};
 use ditchddos_l7::waf::{
     BanPreset, BanRequest, BanSink, WafDecision, WafEngine, WafRequest, WafRule, WafVerdict,
 };
@@ -18,7 +18,6 @@ use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use quinn::crypto::rustls::QuicClientConfig;
-use rustls::RootCertStore;
 use rustls::pki_types::{CertificateDer, ServerName};
 use std::convert::Infallible;
 use std::fs;
@@ -27,8 +26,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tempfile::TempDir;
-use tokio::net::{TcpListener, TcpSocket, TcpStream};
+use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsConnector;
+
+mod common;
+use common::{client_tls_config, connect_from, save_config};
 
 const CLEAN_IP: &str = "127.0.0.2";
 const ATTACKER_IP: &str = "127.0.0.3";
@@ -131,16 +133,6 @@ struct Edge {
     server: L7Server,
 }
 
-fn save_config(layout: &DirectoryLayout, domains: Vec<DomainConfig>) -> ConfigEngine {
-    let engine = ConfigEngine::load_or_init_local(layout.config_file()).expect("config");
-    let config = DitchConfig {
-        domains,
-        ..DitchConfig::default()
-    };
-    engine.save_local(config).expect("save config");
-    engine
-}
-
 fn prepare_layout() -> (TempDir, DirectoryLayout) {
     let tmp = TempDir::new().expect("tempdir");
     let layout = DirectoryLayout::new(tmp.path());
@@ -186,15 +178,6 @@ impl Reply {
         assert_eq!(self.status, StatusCode::OK);
         assert_eq!(self.body, PAGE);
     }
-}
-
-async fn connect_from(source_ip: &str, addr: SocketAddr) -> TcpStream {
-    let socket = TcpSocket::new_v4().expect("socket");
-    let source: IpAddr = source_ip.parse().expect("source ip");
-    socket
-        .bind(SocketAddr::new(source, 0))
-        .expect("bind source");
-    socket.connect(addr).await.expect("connect")
 }
 
 async fn send<B>(edge: &Edge, source_ip: &str, req: Request<B>) -> Reply
@@ -532,19 +515,6 @@ async fn acme_challenges_are_answered_before_the_waf() {
     assert_eq!(reply.body, "key-auth-1");
 }
 
-fn client_tls_config(root: &CertificateDer<'static>, alpn: &[u8]) -> Arc<rustls::ClientConfig> {
-    let mut roots = RootCertStore::empty();
-    roots.add(root.clone()).expect("add root");
-    static VERSIONS: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
-    let mut config = rustls::ClientConfig::builder_with_provider(ring_crypto_provider())
-        .with_protocol_versions(VERSIONS)
-        .expect("versions")
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    config.alpn_protocols = vec![alpn.to_vec()];
-    Arc::new(config)
-}
-
 struct TlsEdge {
     _tmp: TempDir,
     server: L7Server,
@@ -665,4 +635,100 @@ async fn http3_clients_are_rejected_and_head_receives_no_body() {
     assert_eq!(backend.hits(), 0);
     drop(sender);
     driver.abort();
+}
+
+async fn spawn_missing_backend() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let service = service_fn(|_: Request<Incoming>| async {
+                    let mut response = Response::new(Full::new(Bytes::from_static(b"missing")));
+                    *response.status_mut() = StatusCode::NOT_FOUND;
+                    Ok::<_, Infallible>(response)
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+    addr
+}
+
+fn scanned(mut domain: DomainConfig) -> DomainConfig {
+    domain.waf.scan_protection.threshold = Some(3);
+    domain.waf.scan_protection.ban_secs = Some(120);
+    domain
+}
+
+async fn probe(edge: &Edge, count: usize, cross_site_image: bool) {
+    for n in 0..count {
+        let mut req = get(&format!("/missing-{n}"));
+        if cross_site_image {
+            let headers = req.headers_mut();
+            headers.insert("sec-fetch-site", "cross-site".parse().expect("value"));
+            headers.insert("sec-fetch-mode", "no-cors".parse().expect("value"));
+            headers.insert("sec-fetch-dest", "image".parse().expect("value"));
+        }
+        let reply = send(edge, ATTACKER_IP, req).await;
+        assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    }
+}
+
+fn scan_ban() -> BanRequest {
+    BanRequest {
+        ip: ATTACKER_IP.parse().expect("ip"),
+        duration: Duration::from_secs(120),
+        preset: BanPreset::DitchDdos,
+    }
+}
+
+#[tokio::test]
+async fn static_not_found_answers_count_towards_a_scan_ban() {
+    let root = TempDir::new().expect("root");
+    let domain = scanned(domain_config(
+        HOST_NAME,
+        DomainMode::Static {
+            root_dir: root.path().to_path_buf(),
+        },
+    ));
+    let sink = Arc::new(RecordingSink::default());
+    let edge = start_edge(vec![domain], WafEngine::new().with_ban_sink(sink.clone())).await;
+
+    probe(&edge, 2, false).await;
+    assert!(sink.bans().is_empty());
+    probe(&edge, 1, false).await;
+    assert_eq!(sink.bans(), [scan_ban()]);
+}
+
+#[tokio::test]
+async fn proxied_not_found_answers_count_towards_a_scan_ban() {
+    let backend = spawn_missing_backend().await;
+    let domain = scanned(domain_config(
+        HOST_NAME,
+        DomainMode::proxy(format!("http://{backend}")),
+    ));
+    let sink = Arc::new(RecordingSink::default());
+    let edge = start_edge(vec![domain], WafEngine::new().with_ban_sink(sink.clone())).await;
+
+    probe(&edge, 2, false).await;
+    assert!(sink.bans().is_empty());
+    probe(&edge, 1, false).await;
+    assert_eq!(sink.bans(), [scan_ban()]);
+}
+
+#[tokio::test]
+async fn not_found_answers_another_page_asked_for_are_spared() {
+    let backend = spawn_missing_backend().await;
+    let domain = scanned(domain_config(
+        HOST_NAME,
+        DomainMode::proxy(format!("http://{backend}")),
+    ));
+    let sink = Arc::new(RecordingSink::default());
+    let edge = start_edge(vec![domain], WafEngine::new().with_ban_sink(sink.clone())).await;
+
+    probe(&edge, 5, true).await;
+    assert!(sink.bans().is_empty());
 }

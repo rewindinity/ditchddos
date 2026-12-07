@@ -28,7 +28,7 @@ pub(crate) fn rate_bucket(ip: IpAddr) -> IpAddr {
 /// Names come from the configuration only.
 static SCOPES: LazyLock<Mutex<HashMap<String, u32>>> = LazyLock::new(Mutex::default);
 
-fn scope_id(name: String) -> u32 {
+pub(crate) fn scope_id(name: String) -> u32 {
     let mut scopes = SCOPES.lock().unwrap_or_else(PoisonError::into_inner);
     let next = u32::try_from(scopes.len()).unwrap_or(u32::MAX);
     *scopes.entry(name).or_insert(next)

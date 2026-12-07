@@ -19,7 +19,7 @@ challenge a client, because an API client cannot solve a challenge page.
 | `paths` | `[]` | Path prefixes such as `/api/`; at most 32. Under Attack mode never challenges them |
 | `endpoints` | `[]` | The contract; empty accepts every path and method under `paths` |
 | `auth` | none | `api_key` or `jwt`, below |
-| `limit` | none | `requests`, `window_secs`, `max_subjects` (100000) per API key or JWT subject |
+| `limit` | none | `requests` per `window_secs` for each API key, JWT subject or, without `auth`, client address; `max_subjects` (100000) callers of this domain are counted apart, and new callers past it share one window until old windows end |
 | `max_body_bytes` | 1048576 | The largest JSON body read for a schema check |
 
 An endpoint holds `path` (`/orders/{id}`: a `{name}` segment matches one segment), `methods`,

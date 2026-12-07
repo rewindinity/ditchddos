@@ -20,7 +20,6 @@ use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use quinn::crypto::rustls::QuicClientConfig;
-use rustls::RootCertStore;
 use rustls::pki_types::{CertificateDer, ServerName};
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
@@ -34,6 +33,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
+mod common;
+use common::{build_rustls_client_config, generate_test_cert};
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct UpstreamEcho {
     method: String,
@@ -46,41 +48,6 @@ struct UpstreamEcho {
     connection_header: Option<String>,
     body_len: usize,
     body_utf8: String,
-}
-
-fn generate_test_cert(san_names: &[&str]) -> (String, String, CertificateDer<'static>) {
-    let certified = rcgen::generate_simple_self_signed(
-        san_names
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect::<Vec<_>>(),
-    )
-    .expect("rcgen cert");
-    let der = certified.cert.der().clone();
-    (
-        certified.cert.pem(),
-        certified.signing_key.serialize_pem(),
-        der,
-    )
-}
-
-fn build_rustls_client_config(
-    roots: &[CertificateDer<'static>],
-    alpn: &[&[u8]],
-) -> Arc<rustls::ClientConfig> {
-    let mut store = RootCertStore::empty();
-    for cert in roots {
-        store.add(cert.clone()).expect("add root");
-    }
-    static VERSIONS: &[&rustls::SupportedProtocolVersion] =
-        &[&rustls::version::TLS13, &rustls::version::TLS12];
-    let mut cfg = rustls::ClientConfig::builder_with_provider(ring_crypto_provider())
-        .with_protocol_versions(VERSIONS)
-        .expect("versions")
-        .with_root_certificates(store)
-        .with_no_client_auth();
-    cfg.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
-    Arc::new(cfg)
 }
 
 fn make_proxy_domain(domain: &str, backend_url: String, limits: DomainLimits) -> DomainConfig {

@@ -1900,9 +1900,8 @@ fn rss_kib(field: &str) -> u64 {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the downloaded bitwire list"]
 async fn bitwire_scale() {
-    let Some(path) = std::env::var_os("DITCHDDOS_TEST_BITWIRE") else {
-        return;
-    };
+    let path = std::env::var_os("DITCHDDOS_TEST_BITWIRE")
+        .expect("set DITCHDDOS_TEST_BITWIRE to the downloaded bitwire inbound.txt");
     let list = std::fs::read(path).expect("list");
     let server = ListServer::start(None).await;
     server.serve(

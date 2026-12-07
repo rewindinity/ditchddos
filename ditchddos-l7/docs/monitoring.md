@@ -199,7 +199,9 @@ these rules cover what a node cannot report about itself, such as being down.
 stopped, optionally one in `sample_one_in`), bans and unbans, incidents, Under Attack switches, and
 configuration changes and other panel activity. Each sink names its `events`, `domains`,
 `min_severity` (`debug` … `error`) and a `queue`; emitting never waits on a sink, and what does not
-fit is dropped and counted in `ditchddos_export_events_total{outcome="dropped"}`.
+fit is dropped and counted in `ditchddos_export_events_total{outcome="dropped"}`. Loki and OTLP
+sinks send up to 500 events per request and wait 500 ms for a batch to fill, except when 500 events
+or a full `queue` are already waiting: those ship at once.
 
 | `target.type` | Sends |
 | --- | --- |

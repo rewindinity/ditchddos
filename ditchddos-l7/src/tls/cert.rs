@@ -6,7 +6,6 @@ use rustls::pki_types::pem::{self, PemObject};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::sign::CertifiedKey;
 use std::collections::HashMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -262,26 +261,13 @@ pub fn load_certified_key_from_pem_files(
 const MAX_PEM_FILE_BYTES: u64 = 1024 * 1024;
 
 /// A configured path may name a device, a FIFO or a huge file; only a regular file of a sane size
-/// is read, and the open does not wait on a FIFO's writer.
+/// is read.
 fn read_pem_file(path: &Path) -> std::io::Result<Vec<u8>> {
-    use std::io::Read;
-    use std::os::unix::fs::OpenOptionsExt;
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)?;
-    let meta = file.metadata()?;
-    if !meta.is_file() {
-        return Err(std::io::Error::other("not a regular file"));
-    }
-    if meta.len() > MAX_PEM_FILE_BYTES {
-        return Err(std::io::Error::other(format!(
-            "larger than {MAX_PEM_FILE_BYTES} bytes"
-        )));
-    }
-    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
-    file.take(MAX_PEM_FILE_BYTES + 1).read_to_end(&mut bytes)?;
-    Ok(bytes)
+    use crate::cluster::files::{UnfitFile, read_regular_file};
+    read_regular_file(path, MAX_PEM_FILE_BYTES).map_err(|err| match err {
+        UnfitFile::Io(err) => err,
+        unfit => std::io::Error::other(unfit.to_string()),
+    })
 }
 
 #[must_use]

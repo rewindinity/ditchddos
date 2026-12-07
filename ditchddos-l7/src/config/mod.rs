@@ -1,7 +1,94 @@
+/// Writes a settings block and its field-by-field override from one field list, so that the two
+/// cannot drift apart. `@opt` marks a field that is already an `Option`, whose override keeps the
+/// same type and falls back to the base when unset.
+macro_rules! settings_with_override {
+    (@merge plain, $over:expr, $base:expr) => {
+        $over.clone().unwrap_or_else(|| $base.clone())
+    };
+    (@merge opt, $over:expr, $base:expr) => {
+        $over.clone().or_else(|| $base.clone())
+    };
+    (@munch $head:tt [$($done:tt)*]
+        $(#[$doc:meta])* @opt $field:ident: $kind:ty = $default:expr, $($rest:tt)*) => {
+        settings_with_override!(@munch $head
+            [$($done)* {[$(#[$doc])*] $field: $kind; $kind; $default; opt}] $($rest)*);
+    };
+    (@munch $head:tt [$($done:tt)*]
+        $(#[$doc:meta])* $field:ident: $kind:ty = $default:expr, $($rest:tt)*) => {
+        settings_with_override!(@munch $head
+            [$($done)* {[$(#[$doc])*] $field: $kind; Option<$kind>; $default; plain}] $($rest)*);
+    };
+    (@munch [[$($config_attr:tt)*] $config:ident [$($over_attr:tt)*] $over:ident $merge:ident]
+        [$({[$($doc:tt)*] $field:ident: $kind:ty; $over_kind:ty; $default:expr; $how:ident})*]) => {
+        $($config_attr)*
+        #[serde(default, deny_unknown_fields)]
+        pub struct $config {
+            $($($doc)* pub $field: $kind,)*
+        }
+
+        impl Default for $config {
+            fn default() -> Self {
+                Self { $($field: $default,)* }
+            }
+        }
+
+        $($over_attr)*
+        #[serde(default, deny_unknown_fields)]
+        pub struct $over {
+            $(#[serde(skip_serializing_if = "Option::is_none")] pub $field: $over_kind,)*
+        }
+
+        impl $over {
+            #[must_use]
+            pub fn $merge(&self, base: &$config) -> $config {
+                $config {
+                    $($field: settings_with_override!(@merge $how, self.$field, base.$field),)*
+                }
+            }
+
+            #[must_use]
+            pub fn is_empty(&self) -> bool {
+                true $(&& self.$field.is_none())*
+            }
+        }
+    };
+    (
+        $(#[$config_attr:meta])* pub struct $config:ident;
+        $(#[$over_attr:meta])* pub struct $over:ident;
+        pub fn $merge:ident;
+        $($fields:tt)*
+    ) => {
+        settings_with_override!(@munch
+            [[$(#[$config_attr])*] $config [$(#[$over_attr])*] $over $merge] [] $($fields)*);
+    };
+}
+
+/// Writes a `Debug` that names every field, so that a new one, possibly a secret, cannot be added
+/// without deciding how it prints. `field: expr` prints the expression instead of the value.
+macro_rules! redacted_debug {
+    (@shown $field:ident) => {
+        $field
+    };
+    (@shown $field:ident, $shown:expr) => {
+        $shown
+    };
+    ($kind:ident { $($field:ident $(: $shown:expr)?),* $(,)? }) => {
+        impl std::fmt::Debug for $kind {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                let Self { $($field),* } = self;
+                $(let _ = $field;)*
+                f.debug_struct(stringify!($kind))
+                    $(.field(stringify!($field), &redacted_debug!(@shown $field $(, $shown)?)))*
+                    .finish()
+            }
+        }
+    };
+}
+
 pub mod agents;
 pub mod api;
-pub mod crs;
 pub mod cache;
+pub mod crs;
 mod db_watch;
 mod domain_index;
 pub mod edge;
@@ -18,12 +105,11 @@ pub mod threats;
 pub mod under_attack;
 pub mod xdp;
 
-use crate::layout::create_temp_beside;
+use crate::layout::{AtomicWriteStage, write_atomic};
 use arc_swap::{ArcSwap, Guard};
 use ring::rand::{SecureRandom, SystemRandom};
 use std::fmt::Write as _;
 use std::fs::{self, File};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use thiserror::Error;
@@ -32,8 +118,8 @@ use tracing::{debug, info, warn};
 
 pub use agents::*;
 pub use api::*;
-pub use crs::*;
 pub use cache::*;
+pub use crs::*;
 pub use db_watch::spawn_database_watch;
 pub use domain_index::DomainIndex;
 pub use edge::*;
@@ -173,6 +259,27 @@ pub struct ConfigEngine {
     current: Arc<ArcSwap<DitchConfig>>,
     domains: Arc<domain_index::DomainIndexCache>,
     changes: watch::Sender<()>,
+    /// Held from the snapshot an edit starts from until it is published, so that panel edits,
+    /// cluster pushes, reloads and database refreshes never publish over one another.
+    edits: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// One read-modify-write of the configuration: nothing else is saved while it is held.
+pub struct ConfigEdit<'a> {
+    engine: &'a ConfigEngine,
+    _held: tokio::sync::MutexGuard<'a, ()>,
+}
+
+impl ConfigEdit<'_> {
+    /// The configuration this edit starts from.
+    #[must_use]
+    pub fn current(&self) -> Arc<DitchConfig> {
+        self.engine.snapshot()
+    }
+
+    pub async fn save(&self, new_config: DitchConfig) -> Result<Arc<DitchConfig>, ConfigError> {
+        self.engine.save_held(new_config).await
+    }
 }
 
 impl ConfigEngine {
@@ -221,6 +328,7 @@ impl ConfigEngine {
             current: Arc::new(ArcSwap::from_pointee(initial_config)),
             domains: Arc::default(),
             changes: watch::Sender::new(()),
+            edits: Arc::default(),
         }
     }
 
@@ -260,6 +368,11 @@ impl ConfigEngine {
         self.domains.find(config, host)
     }
 
+    /// The index behind [`Self::find_domain`] for `config`, shared rather than built twice.
+    pub(crate) fn domain_index(&self, config: &Arc<DitchConfig>) -> Arc<DomainIndex> {
+        self.domains.index(config)
+    }
+
     #[must_use]
     pub fn config_path(&self) -> &Path {
         &self.config_path
@@ -277,7 +390,21 @@ impl ConfigEngine {
         Ok(shared)
     }
 
+    /// Waits for any other edit, reload or refresh to finish.
+    pub async fn edit(&self) -> ConfigEdit<'_> {
+        ConfigEdit {
+            engine: self,
+            _held: self.edits.lock().await,
+        }
+    }
+
+    /// A whole new configuration. A change derived from the current one belongs in [`Self::edit`],
+    /// which keeps that configuration current until the change is saved.
     pub async fn save(&self, new_config: DitchConfig) -> Result<Arc<DitchConfig>, ConfigError> {
+        self.edit().await.save(new_config).await
+    }
+
+    async fn save_held(&self, new_config: DitchConfig) -> Result<Arc<DitchConfig>, ConfigError> {
         if let Some(db_url) = new_config
             .database_config_url
             .as_deref()
@@ -298,13 +425,11 @@ impl ConfigEngine {
     /// the active configuration unless what was read passes `check`.
     /// Publishes nothing when what was read equals the active configuration, so that unchanged
     /// state derived from it is not rebuilt.
-    pub async fn reload(&self, check: &ConfigCheck) -> Result<Arc<DitchConfig>, ConfigError> {
+    pub async fn reload(&self, check: &Arc<ConfigCheck>) -> Result<Arc<DitchConfig>, ConfigError> {
+        let _held = self.edits.lock().await;
         let path = self.config_path.clone();
         let disk = Arc::new(Self::off_runtime(move || Self::read_from_disk(&path)).await?);
-        check(&disk).map_err(|message| ConfigError::Invalid {
-            origin: "config.json",
-            message,
-        })?;
+        Self::check_off_runtime(check, &disk, "config.json").await?;
 
         let next = match disk
             .database_config_url
@@ -315,12 +440,8 @@ impl ConfigEngine {
                 let store = PostgresConfigStore::new(url);
                 match store.fetch_config(&disk.node_id).await? {
                     Some(remote) => {
-                        let remote = remote.for_node_from_database(&disk);
-                        check(&remote).map_err(|message| ConfigError::Invalid {
-                            origin: "ditch_configs",
-                            message,
-                        })?;
-                        let remote = Arc::new(remote);
+                        let remote = Arc::new(remote.for_node_from_database(&disk));
+                        Self::check_off_runtime(check, &remote, "ditch_configs").await?;
                         if remote != disk {
                             self.write_off_runtime(&remote).await?;
                         }
@@ -351,6 +472,19 @@ impl ConfigEngine {
             .map_err(|err| ConfigError::FileTask(err.to_string()))?
     }
 
+    /// `check_config` reads TLS, IP set and ban files.
+    async fn check_off_runtime(
+        check: &Arc<ConfigCheck>,
+        config: &Arc<DitchConfig>,
+        origin: &'static str,
+    ) -> Result<(), ConfigError> {
+        let (check, config) = (Arc::clone(check), Arc::clone(config));
+        Self::off_runtime(move || {
+            check(&config).map_err(|message| ConfigError::Invalid { origin, message })
+        })
+        .await
+    }
+
     async fn write_off_runtime(&self, config: &Arc<DitchConfig>) -> Result<(), ConfigError> {
         let (path, config) = (self.config_path.clone(), Arc::clone(config));
         Self::off_runtime(move || Self::atomic_write_to_disk(&path, &config)).await
@@ -362,8 +496,9 @@ impl ConfigEngine {
     /// since every node that follows the table holds a role that can write any node's row.
     pub async fn refresh_from_database(
         &self,
-        check: &ConfigCheck,
+        check: &Arc<ConfigCheck>,
     ) -> Result<Option<Arc<DitchConfig>>, ConfigError> {
+        let _held = self.edits.lock().await;
         let current = self.snapshot();
         let Some(url) = current
             .database_config_url
@@ -382,12 +517,9 @@ impl ConfigEngine {
         if remote == *current {
             return Ok(None);
         }
-        check(&remote).map_err(|message| ConfigError::Invalid {
-            origin: "ditch_configs",
-            message,
-        })?;
-
         let shared = Arc::new(remote);
+        Self::check_off_runtime(check, &shared, "ditch_configs").await?;
+
         self.write_off_runtime(&shared).await?;
         self.publish(Arc::clone(&shared));
         info!(node_id = %shared.node_id, "Applied a changed `ditch_configs` row");
@@ -477,49 +609,24 @@ impl ConfigEngine {
 
     /// Writes a private temporary file, calls `fsync()`, and atomically renames it over `target_path`.
     fn atomic_write_to_disk(target_path: &Path, config: &DitchConfig) -> Result<(), ConfigError> {
-        if let Some(parent) = target_path.parent()
-            && !parent.exists()
-        {
-            fs::create_dir_all(parent).map_err(|source| ConfigError::WriteTempFile {
-                tmp_path: parent.to_path_buf(),
-                source,
-            })?;
-        }
-
         let serialized = serde_json::to_vec_pretty(config)?;
         // It holds password hashes, API keys and webhook URLs.
-        let (tmp_path, mut tmp_file) =
-            create_temp_beside(target_path, true).map_err(|source| ConfigError::WriteTempFile {
-                tmp_path: target_path.to_path_buf(),
-                source,
-            })?;
-        let written = tmp_file
-            .write_all(&serialized)
-            .map_err(|source| ConfigError::WriteTempFile {
-                tmp_path: tmp_path.clone(),
-                source,
-            })
-            .and_then(|()| {
-                tmp_file
-                    .sync_all()
-                    .map_err(|source| ConfigError::FsyncTempFile {
-                        tmp_path: tmp_path.clone(),
-                        source,
-                    })
-            });
-        drop(tmp_file);
-        if let Err(err) = written {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err);
-        }
-
-        fs::rename(&tmp_path, target_path).map_err(|source| {
-            let _ = fs::remove_file(&tmp_path);
-            ConfigError::AtomicRename {
-                tmp_path: tmp_path.clone(),
+        write_atomic(target_path, &serialized, true).map_err(|err| match err.stage {
+            AtomicWriteStage::Fsync => ConfigError::FsyncTempFile {
+                tmp_path: err.path,
+                source: err.source,
+            },
+            AtomicWriteStage::Rename => ConfigError::AtomicRename {
+                tmp_path: err.path,
                 target_path: target_path.to_path_buf(),
-                source,
-            }
+                source: err.source,
+            },
+            AtomicWriteStage::CreateDir
+            | AtomicWriteStage::CreateTemp
+            | AtomicWriteStage::Write => ConfigError::WriteTempFile {
+                tmp_path: err.path,
+                source: err.source,
+            },
         })?;
 
         if let Some(parent) = target_path.parent()
@@ -541,6 +648,52 @@ impl ConfigEngine {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    fn hidden_leftovers(dir: &std::path::Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .expect("read dir")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .filter(|name| name.starts_with('.'))
+            .collect()
+    }
+
+    fn mode(path: &std::path::Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777
+    }
+
+    #[test]
+    fn an_atomic_write_creates_its_directory_and_cleans_up_when_the_rename_fails() {
+        let tmp = TempDir::new().expect("tempdir");
+        let target = tmp.path().join("nested").join("config.json");
+        ConfigEngine::atomic_write_to_disk(&target, &DitchConfig::default()).expect("write");
+        let saved: DitchConfig =
+            serde_json::from_slice(&std::fs::read(&target).expect("read")).expect("parse");
+        assert_eq!(saved, DitchConfig::default());
+        assert_eq!(mode(&target), 0o600);
+
+        let blocked = tmp.path().join("blocked");
+        std::fs::create_dir_all(blocked.join("inside")).expect("dir");
+        let err = ConfigEngine::atomic_write_to_disk(&blocked, &DitchConfig::default())
+            .expect_err("a directory is in the way");
+        assert!(
+            matches!(&err, ConfigError::AtomicRename { tmp_path, target_path, .. }
+                if target_path == &blocked && tmp_path.parent() == Some(tmp.path())),
+            "{err}"
+        );
+        assert!(hidden_leftovers(tmp.path()).is_empty());
+        assert!(hidden_leftovers(&tmp.path().join("nested")).is_empty());
+    }
 
     #[tokio::test]
     async fn load_or_init_creates_default_config_and_swaps_lock_free() {
@@ -676,7 +829,8 @@ mod tests {
         changes.mark_unchanged();
 
         let held = engine.snapshot();
-        let reloaded = engine.reload(&|_| Ok(())).await.expect("reload");
+        let pass: Arc<ConfigCheck> = Arc::new(|_| Ok(()));
+        let reloaded = engine.reload(&pass).await.expect("reload");
         assert!(Arc::ptr_eq(&held, &reloaded));
         assert!(
             !changes.has_changed().expect("sender alive"),
@@ -688,9 +842,64 @@ mod tests {
             ..DitchConfig::default()
         };
         ConfigEngine::write_file(&cfg_path, &edited).expect("edit");
-        engine.reload(&|_| Ok(())).await.expect("reload");
+        engine.reload(&pass).await.expect("reload");
         assert!(changes.has_changed().expect("sender alive"));
         assert_eq!(engine.load().node_id, "edited");
+    }
+
+    #[tokio::test]
+    async fn a_reload_waits_for_an_edit_and_never_publishes_an_older_file() {
+        let tmp = TempDir::new().expect("tempdir");
+        let cfg_path = tmp.path().join("config.json");
+        let engine = ConfigEngine::load_or_init_local(&cfg_path).expect("init local");
+        let pass: Arc<ConfigCheck> = Arc::new(|_| Ok(()));
+
+        let edit = engine.edit().await;
+        let reload = tokio::spawn({
+            let (engine, pass) = (engine.clone(), Arc::clone(&pass));
+            async move {
+                engine
+                    .reload(&pass)
+                    .await
+                    .map(|config| config.node_id.clone())
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!reload.is_finished(), "the reload waits for the edit");
+
+        let mut next = (*edit.current()).clone();
+        next.node_id = "edited".to_string();
+        edit.save(next).await.expect("save");
+        drop(edit);
+
+        assert_eq!(reload.await.expect("join").expect("reload"), "edited");
+        assert_eq!(engine.load().node_id, "edited");
+        assert_eq!(
+            ConfigEngine::read_file(&cfg_path).expect("read").node_id,
+            "edited"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reload_the_check_refuses_keeps_the_active_config() {
+        let tmp = TempDir::new().expect("tempdir");
+        let cfg_path = tmp.path().join("config.json");
+        let engine = ConfigEngine::load_or_init_local(&cfg_path).expect("init local");
+        let held = engine.snapshot();
+        let edited = DitchConfig {
+            node_id: "edited".to_string(),
+            ..DitchConfig::default()
+        };
+        ConfigEngine::write_file(&cfg_path, &edited).expect("edit");
+
+        let refuse: Arc<ConfigCheck> =
+            Arc::new(|config: &DitchConfig| Err(format!("refused {}", config.node_id)));
+        let err = engine.reload(&refuse).await.expect_err("refused");
+        assert!(
+            matches!(&err, ConfigError::Invalid { origin: "config.json", message } if message == "refused edited"),
+            "{err:?}"
+        );
+        assert!(Arc::ptr_eq(&held, &engine.snapshot()));
     }
 
     #[test]

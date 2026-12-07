@@ -1,16 +1,15 @@
 use super::{ExportEvent, SinkCounters};
-use crate::config::{
-    ExportEventKind, ExportSeverity, ExportSinkConfig, ExportTarget, SyslogTransport,
-};
+use crate::config::{ExportSeverity, ExportSinkConfig, ExportTarget, SyslogTransport};
 use crate::layout::DirectoryLayout;
 use crate::notify::hooks::{Delivery, deliver};
 use crate::notify::outbox::Attempt;
 use crate::proxy::pool::UpstreamPool;
 use base64::Engine as _;
 use http::header::{AUTHORIZATION, HeaderName, HeaderValue};
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -22,7 +21,8 @@ use tokio::task::JoinHandle;
 use tracing::warn;
 
 const BATCH: usize = 500;
-/// HTTP sinks wait this long for more events, so that a burst becomes one request.
+/// HTTP sinks wait this long for more events, so that a burst becomes one request. They do not wait
+/// when a full batch is already queued or the queue is full: waiting would only cap throughput.
 const LINGER: Duration = Duration::from_millis(500);
 const HTTP_ATTEMPTS: u32 = 3;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -38,17 +38,7 @@ pub(super) fn spawn(
     let linger = writer.lingers();
     Ok(tokio::spawn(async move {
         let mut warned = false;
-        while let Some(first) = receiver.recv().await {
-            if linger {
-                tokio::time::sleep(LINGER).await;
-            }
-            let mut batch = vec![first];
-            while batch.len() < BATCH {
-                match receiver.try_recv() {
-                    Ok(event) => batch.push(event),
-                    Err(_) => break,
-                }
-            }
+        while let Some(batch) = next_batch(&mut receiver, linger).await {
             let count = batch.len() as u64;
             match writer.write(batch).await {
                 Ok(()) => {
@@ -65,6 +55,24 @@ pub(super) fn spawn(
             }
         }
     }))
+}
+
+async fn next_batch(
+    receiver: &mut mpsc::Receiver<ExportEvent>,
+    linger: bool,
+) -> Option<Vec<ExportEvent>> {
+    let first = receiver.recv().await?;
+    let waiting = receiver.len() + 1;
+    if linger && waiting < BATCH.min(receiver.max_capacity()) {
+        tokio::time::sleep(LINGER).await;
+    }
+    let mut batch = vec![first];
+    while batch.len() < BATCH
+        && let Ok(event) = receiver.try_recv()
+    {
+        batch.push(event);
+    }
+    Some(batch)
 }
 
 const fn syslog_severity(severity: ExportSeverity) -> u8 {
@@ -85,13 +93,6 @@ const fn otlp_severity(severity: ExportSeverity) -> (u8, &'static str) {
         ExportSeverity::Warning => (13, "WARN"),
         ExportSeverity::Error => (17, "ERROR"),
     }
-}
-
-fn kind_name(kind: ExportEventKind) -> String {
-    serde_json::to_value(kind)
-        .ok()
-        .and_then(|value| value.as_str().map(str::to_owned))
-        .unwrap_or_default()
 }
 
 /// RFC 3339 in UTC with milliseconds, from Unix milliseconds.
@@ -131,75 +132,178 @@ pub(super) fn syslog_line(event: &ExportEvent, facility: u8, host: &str) -> Stri
         rfc3339(event.at),
         if host.is_empty() { "-" } else { &host },
         std::process::id(),
-        kind_name(event.kind),
+        event.kind.as_str(),
         serde_json::to_string(event).unwrap_or_default()
     )
 }
 
-pub(super) fn loki_body(events: &[ExportEvent], labels: &BTreeMap<String, String>) -> Value {
-    let mut streams: BTreeMap<(String, String), Vec<Value>> = BTreeMap::new();
+/// Field order is alphabetical in every struct below: the bodies were once built from
+/// `serde_json::Value`, whose maps sort their keys, and receivers keep seeing the same bytes.
+#[derive(Serialize)]
+struct LokiBody<'a> {
+    streams: Vec<LokiStream<'a>>,
+}
+
+#[derive(Serialize)]
+struct LokiStream<'a> {
+    stream: BTreeMap<&'a str, &'a str>,
+    values: Vec<(String, String)>,
+}
+
+pub(super) fn loki_body(events: &[ExportEvent], labels: &BTreeMap<String, String>) -> Vec<u8> {
+    let mut streams: BTreeMap<(&str, &str), Vec<(String, String)>> = BTreeMap::new();
     for event in events {
-        let key = (event.node.to_string(), kind_name(event.kind));
-        streams.entry(key).or_default().push(json!([
-            (u128::from(event.at) * 1_000_000).to_string(),
-            serde_json::to_string(event).unwrap_or_default(),
-        ]));
+        streams
+            .entry((&event.node, event.kind.as_str()))
+            .or_default()
+            .push((
+                (u128::from(event.at) * 1_000_000).to_string(),
+                serde_json::to_string(event).unwrap_or_default(),
+            ));
     }
-    let streams: Vec<Value> = streams
+    let streams = streams
         .into_iter()
         .map(|((node, kind), values)| {
-            let mut stream: serde_json::Map<String, Value> = labels
+            let mut stream: BTreeMap<&str, &str> = labels
                 .iter()
-                .map(|(key, value)| (key.clone(), Value::String(value.clone())))
+                .map(|(key, value)| (key.as_str(), value.as_str()))
                 .collect();
-            stream.insert("job".into(), Value::String("ditchddos".into()));
-            stream.insert("node".into(), Value::String(node));
-            stream.insert("kind".into(), Value::String(kind));
-            json!({ "stream": stream, "values": values })
+            stream.insert("job", "ditchddos");
+            stream.insert("node", node);
+            stream.insert("kind", kind);
+            LokiStream { stream, values }
         })
         .collect();
-    json!({ "streams": streams })
+    serde_json::to_vec(&LokiBody { streams }).unwrap_or_default()
 }
 
-fn attribute(key: &str, value: &str) -> Value {
-    json!({ "key": key, "value": { "stringValue": value } })
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OtlpBody<'a> {
+    resource_logs: [ResourceLogs<'a>; 1],
 }
 
-pub(super) fn otlp_body(events: &[ExportEvent]) -> Value {
-    let node = events
-        .first()
-        .map(|event| event.node.to_string())
-        .unwrap_or_default();
-    let records: Vec<Value> = events
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ResourceLogs<'a> {
+    resource: Resource<'a>,
+    scope_logs: [ScopeLogs<'a>; 1],
+}
+
+#[derive(Serialize)]
+struct Resource<'a> {
+    attributes: [Attribute<'a>; 2],
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ScopeLogs<'a> {
+    log_records: Vec<LogRecord<'a>>,
+    scope: Scope,
+}
+
+#[derive(Serialize)]
+struct Scope {
+    name: &'static str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LogRecord<'a> {
+    attributes: Vec<Attribute<'a>>,
+    body: StringValue<'a>,
+    severity_number: u8,
+    severity_text: &'static str,
+    time_unix_nano: String,
+}
+
+#[derive(Serialize)]
+struct Attribute<'a> {
+    key: Cow<'a, str>,
+    value: StringValue<'a>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StringValue<'a> {
+    string_value: Cow<'a, str>,
+}
+
+fn attribute<'a>(key: impl Into<Cow<'a, str>>, value: impl Into<Cow<'a, str>>) -> Attribute<'a> {
+    Attribute {
+        key: key.into(),
+        value: StringValue {
+            string_value: value.into(),
+        },
+    }
+}
+
+pub(super) fn otlp_body(events: &[ExportEvent]) -> Vec<u8> {
+    let node = events.first().map_or("", |event| &*event.node);
+    let log_records = events
         .iter()
         .map(|event| {
-            let (number, text) = otlp_severity(event.severity);
-            let mut attributes = vec![attribute("ditchddos.kind", &kind_name(event.kind))];
+            let (severity_number, severity_text) = otlp_severity(event.severity);
+            let mut attributes = vec![attribute("ditchddos.kind", event.kind.as_str())];
             if let Some(domain) = &event.domain {
-                attributes.push(attribute("ditchddos.domain", domain));
+                attributes.push(attribute("ditchddos.domain", domain.as_str()));
             }
             for (key, value) in &event.fields {
                 let text = match value {
-                    Value::String(text) => text.clone(),
-                    other => other.to_string(),
+                    Value::String(text) => Cow::Borrowed(text.as_str()),
+                    other => Cow::Owned(other.to_string()),
                 };
-                attributes.push(attribute(&format!("ditchddos.{key}"), &text));
+                attributes.push(attribute(format!("ditchddos.{key}"), text));
             }
-            json!({
-                "timeUnixNano": (u128::from(event.at) * 1_000_000).to_string(),
-                "severityNumber": number,
-                "severityText": text,
-                "body": { "stringValue": event.message },
-                "attributes": attributes,
-            })
+            LogRecord {
+                attributes,
+                body: StringValue {
+                    string_value: Cow::Borrowed(&event.message),
+                },
+                severity_number,
+                severity_text,
+                time_unix_nano: (u128::from(event.at) * 1_000_000).to_string(),
+            }
         })
         .collect();
-    json!({
-        "resourceLogs": [{
-            "resource": { "attributes": [attribute("service.name", "ditchddos"), attribute("host.name", &node)] },
-            "scopeLogs": [{ "scope": { "name": "ditchddos" }, "logRecords": records }],
-        }]
+    serde_json::to_vec(&OtlpBody {
+        resource_logs: [ResourceLogs {
+            resource: Resource {
+                attributes: [
+                    attribute("service.name", "ditchddos"),
+                    attribute("host.name", node),
+                ],
+            },
+            scope_logs: [ScopeLogs {
+                log_records,
+                scope: Scope { name: "ditchddos" },
+            }],
+        }],
     })
+    .unwrap_or_default()
+}
+
+/// One line per event; an event that cannot be serialized leaves an empty line.
+fn json_lines(batch: &[ExportEvent]) -> Vec<u8> {
+    let mut lines = Vec::new();
+    for event in batch {
+        let start = lines.len();
+        if serde_json::to_writer(&mut lines, event).is_err() {
+            lines.truncate(start);
+        }
+        lines.push(b'\n');
+    }
+    lines
+}
+
+/// RFC 6587 octet counting: each line prefixed by its length in bytes and a space.
+fn octet_frames(lines: &[String]) -> Vec<u8> {
+    let mut framed = Vec::with_capacity(lines.iter().map(|line| line.len() + 6).sum());
+    for line in lines {
+        let _ = write!(framed, "{} ", line.len());
+        framed.extend_from_slice(line.as_bytes());
+    }
+    framed
 }
 
 enum Writer {
@@ -215,7 +319,7 @@ enum Writer {
         pool: UpstreamPool,
         url: String,
         headers: Vec<(HeaderName, HeaderValue)>,
-        body: fn(&[ExportEvent], &BTreeMap<String, String>) -> Value,
+        body: fn(&[ExportEvent], &BTreeMap<String, String>) -> Vec<u8>,
         labels: BTreeMap<String, String>,
         what: &'static str,
     },
@@ -283,11 +387,11 @@ fn header(name: &str, value: &str) -> Result<(HeaderName, HeaderValue), String> 
     ))
 }
 
-fn loki_body_of(events: &[ExportEvent], labels: &BTreeMap<String, String>) -> Value {
+fn loki_body_of(events: &[ExportEvent], labels: &BTreeMap<String, String>) -> Vec<u8> {
     loki_body(events, labels)
 }
 
-fn otlp_body_of(events: &[ExportEvent], _: &BTreeMap<String, String>) -> Value {
+fn otlp_body_of(events: &[ExportEvent], _: &BTreeMap<String, String>) -> Vec<u8> {
     otlp_body(events)
 }
 
@@ -366,18 +470,9 @@ impl Writer {
     async fn write(&mut self, batch: Vec<ExportEvent>) -> Result<(), String> {
         match self {
             Self::Stdout => {
-                let mut lines = String::new();
-                for event in &batch {
-                    let _ = writeln!(
-                        lines,
-                        "{}",
-                        serde_json::to_string(event).unwrap_or_default()
-                    );
-                }
+                let lines = json_lines(&batch);
                 let mut out = tokio::io::stdout();
-                out.write_all(lines.as_bytes())
-                    .await
-                    .map_err(|err| err.to_string())?;
+                out.write_all(&lines).await.map_err(|err| err.to_string())?;
                 out.flush().await.map_err(|err| err.to_string())
             }
             Self::File(slot) => {
@@ -431,7 +526,7 @@ impl Writer {
                     method: http::Method::POST,
                     url: url.clone(),
                     headers: headers.clone(),
-                    body: body(&batch, labels).to_string().into(),
+                    body: body(&batch, labels).into(),
                     what,
                 };
                 let mut last = String::new();
@@ -528,21 +623,12 @@ async fn send_syslog(stream: &mut SyslogStream, lines: &[String]) -> Result<(), 
             }
             Ok(())
         }
-        SyslogStream::Tcp(tcp) => {
-            let framed: String = lines
-                .iter()
-                .map(|line| format!("{} {line}", line.len()))
-                .collect();
-            tcp.write_all(framed.as_bytes())
-                .await
-                .map_err(|err| err.to_string())
-        }
+        SyslogStream::Tcp(tcp) => tcp
+            .write_all(&octet_frames(lines))
+            .await
+            .map_err(|err| err.to_string()),
         SyslogStream::Tls(tls) => {
-            let framed: String = lines
-                .iter()
-                .map(|line| format!("{} {line}", line.len()))
-                .collect();
-            tls.write_all(framed.as_bytes())
+            tls.write_all(&octet_frames(lines))
                 .await
                 .map_err(|err| err.to_string())?;
             tls.flush().await.map_err(|err| err.to_string())
@@ -553,7 +639,8 @@ async fn send_syslog(stream: &mut SyslogStream, lines: &[String]) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::Map;
+    use crate::config::ExportEventKind;
+    use serde_json::{Map, json};
 
     fn event() -> ExportEvent {
         let mut fields = Map::new();
@@ -585,11 +672,11 @@ mod tests {
     #[test]
     fn loki_and_otlp_bodies_carry_labels_and_attributes() {
         let labels = BTreeMap::from([("env".to_string(), "prod".to_string())]);
-        let loki = loki_body(&[event()], &labels);
+        let loki: Value = serde_json::from_slice(&loki_body(&[event()], &labels)).unwrap();
         assert_eq!(loki["streams"][0]["stream"]["env"], "prod");
         assert_eq!(loki["streams"][0]["stream"]["kind"], "request");
         assert_eq!(loki["streams"][0]["values"][0][0], "1762858800123000000");
-        let otlp = otlp_body(&[event()]);
+        let otlp: Value = serde_json::from_slice(&otlp_body(&[event()])).unwrap();
         let record = &otlp["resourceLogs"][0]["scopeLogs"][0]["logRecords"][0];
         assert_eq!(record["severityNumber"], 10);
         assert_eq!(record["body"]["stringValue"], "GET / 403 drop");
@@ -600,6 +687,166 @@ mod tests {
                 .iter()
                 .any(|attribute| attribute["key"] == "ditchddos.status")
         );
+    }
+
+    fn batch() -> Vec<ExportEvent> {
+        let mut fields = Map::new();
+        fields.insert("status".into(), Value::from(403));
+        fields.insert("rule".into(), Value::String("waf \"q\" ż".into()));
+        fields.insert("ok".into(), Value::Bool(true));
+        fields.insert("nested".into(), json!({ "b": 1, "a": [1, "x"] }));
+        let mut ban = Map::new();
+        ban.insert("client".into(), Value::String("192.0.2.1".into()));
+        vec![
+            ExportEvent {
+                at: 1_762_858_800_123,
+                kind: ExportEventKind::UnderAttack,
+                severity: ExportSeverity::Warning,
+                node: Arc::from("edge-pl"),
+                domain: Some("shop.example".into()),
+                message: "on".into(),
+                fields: Map::new(),
+            },
+            ExportEvent {
+                at: 1_762_858_800_124,
+                kind: ExportEventKind::Request,
+                severity: ExportSeverity::Notice,
+                node: Arc::from("edge-pl"),
+                domain: Some("shop.example".into()),
+                message: "GET / 403 drop".into(),
+                fields,
+            },
+            ExportEvent {
+                at: 5,
+                kind: ExportEventKind::Ban,
+                severity: ExportSeverity::Info,
+                node: Arc::from("edge-de"),
+                domain: None,
+                message: "Banned \u{1}".into(),
+                fields: ban,
+            },
+            ExportEvent {
+                at: 7,
+                kind: ExportEventKind::Activity,
+                severity: ExportSeverity::Error,
+                node: Arc::from("edge-pl"),
+                domain: None,
+                message: String::new(),
+                fields: Map::new(),
+            },
+        ]
+    }
+
+    #[test]
+    fn loki_and_otlp_bodies_are_byte_identical_to_the_recorded_ones() {
+        let labels = BTreeMap::from([
+            ("env".to_string(), "prod".to_string()),
+            ("job".to_string(), "custom".to_string()),
+            ("a b".to_string(), "\"x\"".to_string()),
+        ]);
+        assert_eq!(
+            String::from_utf8(loki_body(&batch(), &labels)).unwrap(),
+            r#"{"streams":[{"stream":{"a b":"\"x\"","env":"prod","job":"ditchddos","kind":"ban","node":"edge-de"},"values":[["5000000","{\"at\":5,\"kind\":\"ban\",\"severity\":\"info\",\"node\":\"edge-de\",\"message\":\"Banned \\u0001\",\"fields\":{\"client\":\"192.0.2.1\"}}"]]},{"stream":{"a b":"\"x\"","env":"prod","job":"ditchddos","kind":"activity","node":"edge-pl"},"values":[["7000000","{\"at\":7,\"kind\":\"activity\",\"severity\":\"error\",\"node\":\"edge-pl\",\"message\":\"\"}"]]},{"stream":{"a b":"\"x\"","env":"prod","job":"ditchddos","kind":"request","node":"edge-pl"},"values":[["1762858800124000000","{\"at\":1762858800124,\"kind\":\"request\",\"severity\":\"notice\",\"node\":\"edge-pl\",\"domain\":\"shop.example\",\"message\":\"GET / 403 drop\",\"fields\":{\"nested\":{\"a\":[1,\"x\"],\"b\":1},\"ok\":true,\"rule\":\"waf \\\"q\\\" ż\",\"status\":403}}"]]},{"stream":{"a b":"\"x\"","env":"prod","job":"ditchddos","kind":"under_attack","node":"edge-pl"},"values":[["1762858800123000000","{\"at\":1762858800123,\"kind\":\"under_attack\",\"severity\":\"warning\",\"node\":\"edge-pl\",\"domain\":\"shop.example\",\"message\":\"on\"}"]]}]}"#
+        );
+        assert_eq!(
+            String::from_utf8(otlp_body(&batch())).unwrap(),
+            r#"{"resourceLogs":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"ditchddos"}},{"key":"host.name","value":{"stringValue":"edge-pl"}}]},"scopeLogs":[{"logRecords":[{"attributes":[{"key":"ditchddos.kind","value":{"stringValue":"under_attack"}},{"key":"ditchddos.domain","value":{"stringValue":"shop.example"}}],"body":{"stringValue":"on"},"severityNumber":13,"severityText":"WARN","timeUnixNano":"1762858800123000000"},{"attributes":[{"key":"ditchddos.kind","value":{"stringValue":"request"}},{"key":"ditchddos.domain","value":{"stringValue":"shop.example"}},{"key":"ditchddos.nested","value":{"stringValue":"{\"a\":[1,\"x\"],\"b\":1}"}},{"key":"ditchddos.ok","value":{"stringValue":"true"}},{"key":"ditchddos.rule","value":{"stringValue":"waf \"q\" ż"}},{"key":"ditchddos.status","value":{"stringValue":"403"}}],"body":{"stringValue":"GET / 403 drop"},"severityNumber":10,"severityText":"INFO2","timeUnixNano":"1762858800124000000"},{"attributes":[{"key":"ditchddos.kind","value":{"stringValue":"ban"}},{"key":"ditchddos.client","value":{"stringValue":"192.0.2.1"}}],"body":{"stringValue":"Banned \u0001"},"severityNumber":9,"severityText":"INFO","timeUnixNano":"5000000"},{"attributes":[{"key":"ditchddos.kind","value":{"stringValue":"activity"}}],"body":{"stringValue":""},"severityNumber":17,"severityText":"ERROR","timeUnixNano":"7000000"}],"scope":{"name":"ditchddos"}}]}]}"#
+        );
+    }
+
+    #[test]
+    fn syslog_lines_are_identical_to_the_recorded_ones() {
+        let expected = [
+            r#"<132>1 2025-11-11T11:00:00.123Z edgepl ditchddos {pid} under_attack - {"at":1762858800123,"kind":"under_attack","severity":"warning","node":"edge-pl","domain":"shop.example","message":"on"}"#,
+            r#"<133>1 2025-11-11T11:00:00.124Z edgepl ditchddos {pid} request - {"at":1762858800124,"kind":"request","severity":"notice","node":"edge-pl","domain":"shop.example","message":"GET / 403 drop","fields":{"nested":{"a":[1,"x"],"b":1},"ok":true,"rule":"waf \"q\" ż","status":403}}"#,
+            r#"<134>1 1970-01-01T00:00:00.005Z edgepl ditchddos {pid} ban - {"at":5,"kind":"ban","severity":"info","node":"edge-de","message":"Banned \u0001","fields":{"client":"192.0.2.1"}}"#,
+            r#"<131>1 1970-01-01T00:00:00.007Z edgepl ditchddos {pid} activity - {"at":7,"kind":"activity","severity":"error","node":"edge-pl","message":""}"#,
+        ];
+        for (event, line) in batch().iter().zip(expected) {
+            let line = line.replace("{pid}", &std::process::id().to_string());
+            assert_eq!(syslog_line(event, 16, "edge pl\u{7f}"), line);
+        }
+    }
+
+    #[tokio::test]
+    async fn syslog_over_tcp_is_octet_counted_in_bytes() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let mut stream = connect_syslog(&address, SyslogTransport::Tcp)
+            .await
+            .unwrap();
+        let (mut accepted, _) = listener.accept().await.unwrap();
+        send_syslog(&mut stream, &["<1>1 a".to_string(), "ż".to_string()])
+            .await
+            .unwrap();
+        drop(stream);
+        let mut received = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut accepted, &mut received)
+            .await
+            .unwrap();
+        assert_eq!(received, "6 <1>1 a2 ż".as_bytes());
+    }
+
+    async fn batch_of(
+        receiver: &mut mpsc::Receiver<ExportEvent>,
+        linger: bool,
+    ) -> (usize, Duration) {
+        let started = tokio::time::Instant::now();
+        let batch = next_batch(receiver, linger).await.expect("batch");
+        (batch.len(), started.elapsed())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lingering_sink_waits_once_and_takes_what_arrived_meanwhile() {
+        let (sender, mut receiver) = mpsc::channel(10_000);
+        sender.try_send(event()).unwrap();
+        let late = sender.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(LINGER / 5).await;
+            for _ in 0..3 {
+                late.try_send(event()).unwrap();
+            }
+        });
+        assert_eq!(batch_of(&mut receiver, true).await, (4, LINGER));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_full_batch_ships_without_lingering_and_the_rest_still_lingers() {
+        let (sender, mut receiver) = mpsc::channel(10_000);
+        for _ in 0..BATCH * 2 + 100 {
+            sender.try_send(event()).unwrap();
+        }
+        assert_eq!(batch_of(&mut receiver, true).await, (BATCH, Duration::ZERO));
+        assert_eq!(batch_of(&mut receiver, true).await, (BATCH, Duration::ZERO));
+        assert_eq!(batch_of(&mut receiver, true).await, (100, LINGER));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_full_queue_ships_without_lingering() {
+        let (sender, mut receiver) = mpsc::channel(4);
+        for _ in 0..4 {
+            sender.try_send(event()).unwrap();
+        }
+        assert_eq!(batch_of(&mut receiver, true).await, (4, Duration::ZERO));
+        for _ in 0..3 {
+            sender.try_send(event()).unwrap();
+        }
+        assert_eq!(batch_of(&mut receiver, true).await, (3, LINGER));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_sink_that_does_not_linger_ships_what_is_queued_at_once() {
+        let (sender, mut receiver) = mpsc::channel(10_000);
+        for _ in 0..BATCH + 100 {
+            sender.try_send(event()).unwrap();
+        }
+        assert_eq!(
+            batch_of(&mut receiver, false).await,
+            (BATCH, Duration::ZERO)
+        );
+        assert_eq!(batch_of(&mut receiver, false).await, (100, Duration::ZERO));
+        drop(sender);
+        assert!(next_batch(&mut receiver, false).await.is_none());
     }
 
     #[test]

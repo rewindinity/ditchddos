@@ -3,7 +3,8 @@
 
 use super::pattern::{Pattern, REGEX_PREFIX};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::HashMap;
+use std::hash::BuildHasher;
 
 pub const MAX_PATTERNS_PER_SET: usize = 100_000;
 const MAX_SAMPLE_CHARS: usize = 120;
@@ -103,14 +104,14 @@ pub struct Normalized {
 }
 
 impl Normalized {
-    fn entry(&mut self, raw: &str, syntax: AgentSyntax, seen: &mut HashSet<String>) {
+    fn entry(&mut self, raw: &str, syntax: AgentSyntax, seen: &mut Seen) {
         let raw = raw.trim();
         if raw.is_empty() {
             return;
         }
         match convert(raw, syntax) {
             Ok(pattern) => {
-                if seen.insert(pattern.line()) {
+                if seen.insert(&self.patterns, &pattern) {
                     self.patterns.push(pattern);
                 } else {
                     self.duplicates += 1;
@@ -143,6 +144,40 @@ impl Normalized {
     }
 }
 
+/// The lines of the patterns taken so far, as hashes chained over indexes into those patterns, so
+/// that an entry builds no line of its own to be compared.
+#[derive(Default)]
+struct Seen {
+    heads: HashMap<u64, usize, foldhash::fast::RandomState>,
+    next: Vec<Option<usize>>,
+    line: String,
+}
+
+impl Seen {
+    /// False when `patterns` already holds one with the same line; true means the caller pushes it.
+    fn insert(&mut self, patterns: &[Pattern], pattern: &Pattern) -> bool {
+        self.line.clear();
+        for part in pattern.line_parts() {
+            self.line.push_str(part);
+        }
+        let hash = self.heads.hasher().hash_one(self.line.as_str());
+        let mut at = self.heads.get(&hash).copied();
+        while let Some(index) = at {
+            let same = patterns[index]
+                .line_parts()
+                .iter()
+                .flat_map(|part| part.bytes())
+                .eq(self.line.bytes());
+            if same {
+                return false;
+            }
+            at = self.next[index];
+        }
+        self.next.push(self.heads.insert(hash, patterns.len()));
+        true
+    }
+}
+
 fn convert(raw: &str, syntax: AgentSyntax) -> Result<Pattern, String> {
     match syntax {
         AgentSyntax::Auto => {
@@ -169,7 +204,7 @@ pub fn normalize(bytes: &[u8], options: &NormalizeOptions) -> Result<Normalized,
     let text = String::from_utf8_lossy(bytes);
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     let mut out = Normalized::default();
-    let mut seen = HashSet::new();
+    let mut seen = Seen::default();
     match options.format {
         AgentFormat::Txt => {
             if options.keep.is_some() {
@@ -203,7 +238,7 @@ fn csv_entries(
     text: &str,
     options: &NormalizeOptions,
     out: &mut Normalized,
-    seen: &mut HashSet<String>,
+    seen: &mut Seen,
 ) -> Result<(), String> {
     let first_line = text
         .lines()
@@ -214,10 +249,12 @@ fn csv_entries(
         .max_by_key(|delimiter| first_line.matches(*delimiter).count())
         .filter(|delimiter| first_line.contains(*delimiter))
         .unwrap_or(',');
-    let mut rows = csv_rows(text, delimiter).into_iter();
-    let Some(first) = rows.next() else {
+    let mut rows = CsvRows::new(text, delimiter);
+    let mut row = CsvRow::default();
+    if !rows.next_into(&mut row) {
         return Ok(());
-    };
+    }
+    let first = row.cells().to_vec();
     let named = |row: &[String], name: &str| {
         row.iter()
             .position(|cell| cell.trim().eq_ignore_ascii_case(name.trim()))
@@ -270,8 +307,7 @@ fn csv_entries(
         }
     };
 
-    let data = header.is_none().then_some(first).into_iter().chain(rows);
-    for row in data {
+    let mut take = |row: &[String]| {
         if let Some((index, values)) = keep {
             let cell = row.get(index).map_or("", |cell| cell.trim());
             if !values
@@ -279,7 +315,7 @@ fn csv_entries(
                 .any(|value| value.trim().eq_ignore_ascii_case(cell))
             {
                 out.skipped += 1;
-                continue;
+                return;
             }
         }
         match row.get(column) {
@@ -291,53 +327,95 @@ fn csv_entries(
                     .get_or_insert_with(|| format!("{}: too few columns", row.join(",")));
             }
         }
+    };
+    if header.is_none() {
+        take(&first);
+    }
+    while rows.next_into(&mut row) {
+        take(row.cells());
     }
     Ok(())
 }
 
+/// One row's cells, which keep their buffers from one row to the next.
+#[derive(Default)]
+struct CsvRow {
+    cells: Vec<String>,
+    len: usize,
+}
+
+impl CsvRow {
+    fn push(&mut self, field: &mut String) {
+        match self.cells.get_mut(self.len) {
+            Some(cell) => std::mem::swap(cell, field),
+            None => self.cells.push(std::mem::take(field)),
+        }
+        field.clear();
+        self.len += 1;
+    }
+
+    fn cells(&self) -> &[String] {
+        &self.cells[..self.len]
+    }
+}
+
 /// RFC 4180: quotes enclose a field, `""` inside them is one quote, and a quoted field may span
 /// lines.
-fn csv_rows(text: &str, delimiter: char) -> Vec<Vec<String>> {
-    let mut rows = Vec::new();
-    let mut row = Vec::new();
-    let mut field = String::new();
-    let mut quoted = false;
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        match (c, quoted) {
-            ('"', true) if chars.peek() == Some(&'"') => {
-                chars.next();
-                field.push('"');
-            }
-            ('"', true) => quoted = false,
-            ('"', false) if field.trim().is_empty() => {
-                field.clear();
-                quoted = true;
-            }
-            (c, false) if c == delimiter => row.push(std::mem::take(&mut field)),
-            ('\r', false) => {}
-            ('\n', false) => {
-                row.push(std::mem::take(&mut field));
-                if !(row.len() == 1 && row[0].trim().is_empty()) {
-                    rows.push(std::mem::take(&mut row));
-                }
-                row.clear();
-            }
-            (c, _) => field.push(c),
+struct CsvRows<'a> {
+    chars: std::iter::Peekable<std::str::Chars<'a>>,
+    delimiter: char,
+    field: String,
+}
+
+impl<'a> CsvRows<'a> {
+    fn new(text: &'a str, delimiter: char) -> Self {
+        Self {
+            chars: text.chars().peekable(),
+            delimiter,
+            field: String::new(),
         }
     }
-    if !field.is_empty() || !row.is_empty() {
-        row.push(field);
-        rows.push(row);
+
+    /// False once the text is used up. Blank lines are skipped, except a last one without `\n`.
+    fn next_into(&mut self, row: &mut CsvRow) -> bool {
+        row.len = 0;
+        let mut quoted = false;
+        while let Some(c) = self.chars.next() {
+            match (c, quoted) {
+                ('"', true) if self.chars.peek() == Some(&'"') => {
+                    self.chars.next();
+                    self.field.push('"');
+                }
+                ('"', true) => quoted = false,
+                ('"', false) if self.field.trim().is_empty() => {
+                    self.field.clear();
+                    quoted = true;
+                }
+                (c, false) if c == self.delimiter => row.push(&mut self.field),
+                ('\r', false) => {}
+                ('\n', false) => {
+                    row.push(&mut self.field);
+                    if !(row.len == 1 && row.cells[0].trim().is_empty()) {
+                        return true;
+                    }
+                    row.len = 0;
+                }
+                (c, _) => self.field.push(c),
+            }
+        }
+        if !self.field.is_empty() || row.len > 0 {
+            row.push(&mut self.field);
+            return true;
+        }
+        false
     }
-    rows
 }
 
 fn json_entries(
     value: &serde_json::Value,
     options: &NormalizeOptions,
     out: &mut Normalized,
-    seen: &mut HashSet<String>,
+    seen: &mut Seen,
     depth: usize,
 ) -> Result<(), String> {
     use serde_json::Value;
@@ -430,6 +508,16 @@ fn json_entries(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn csv_rows(text: &str, delimiter: char) -> Vec<Vec<String>> {
+        let mut rows = CsvRows::new(text, delimiter);
+        let mut row = CsvRow::default();
+        let mut all = Vec::new();
+        while rows.next_into(&mut row) {
+            all.push(row.cells().to_vec());
+        }
+        all
+    }
 
     fn lines(bytes: &str, options: &NormalizeOptions) -> Vec<String> {
         normalize(bytes.as_bytes(), options)
@@ -537,6 +625,95 @@ mod tests {
             vec!["*foobot*"]
         );
         assert!(normalize(b"{not json", &json).is_err());
+    }
+
+    #[test]
+    fn duplicates_are_patterns_that_write_the_same_line() {
+        let report = normalize(
+            b"RE:foo*\nre:foo*\n/foo*/\nre:foo*\nCURL/*\ncurl/*\nExact\n*exact*\n",
+            &NormalizeOptions::default(),
+        )
+        .expect("normalized");
+        assert_eq!(
+            report
+                .patterns
+                .iter()
+                .map(Pattern::line)
+                .collect::<Vec<_>>(),
+            vec!["re:foo*", "curl/*", "*exact*"]
+        );
+        assert_eq!(report.patterns[0], Pattern::Prefix("re:foo".into()));
+        assert_eq!((report.entries, report.duplicates), (3, 5));
+    }
+
+    #[test]
+    fn lines_that_share_a_hash_are_still_told_apart() {
+        let first = Pattern::Contains("a".into());
+        let second = Pattern::Regex("b".into());
+        let mut seen = Seen::default();
+        let mut patterns = Vec::new();
+        assert!(seen.insert(&patterns, &first));
+        patterns.push(first.clone());
+        let collide = seen.heads.hasher().hash_one(second.line().as_str());
+        seen.heads.insert(collide, 0);
+        assert!(seen.insert(&patterns, &second));
+        patterns.push(second.clone());
+        assert!(!seen.insert(&patterns, &second));
+        assert!(!seen.insert(&patterns, &first));
+        assert!(!seen.insert(&patterns, &Pattern::Regex("b".into())));
+    }
+
+    #[test]
+    fn csv_rows_keep_their_quoting_rules() {
+        let rows = csv_rows(
+            "a, \"b,c\" ,d\r\n\n  \r\nx\ry,\"q\"\"t\"z,\"multi\r\nline\"\n , \nlast,\"open",
+            ',',
+        );
+        assert_eq!(
+            rows,
+            vec![
+                vec!["a", "b,c ", "d"],
+                vec!["xy", "q\"tz", "multi\r\nline"],
+                vec![" ", " "],
+                vec!["last", "open"],
+            ]
+        );
+        assert!(csv_rows("", ',').is_empty());
+        assert_eq!(csv_rows("a;b", ';'), vec![vec!["a", "b"]]);
+        assert_eq!(csv_rows("a\tb\n", '\t'), vec![vec!["a", "b"]]);
+    }
+
+    #[test]
+    fn csv_rows_with_too_few_columns_are_reported() {
+        let options = NormalizeOptions {
+            format: AgentFormat::Csv,
+            syntax: AgentSyntax::Glob,
+            column: Some("ua".into()),
+            keep: None,
+        };
+        let report = normalize(
+            b"id;ua;risk\n1;FooBot;low\n2\n;;\n3;\"Bar;Bot\";high",
+            &options,
+        )
+        .expect("normalized");
+        assert_eq!(
+            report
+                .patterns
+                .iter()
+                .map(Pattern::line)
+                .collect::<Vec<_>>(),
+            vec!["foobot", "bar;bot"]
+        );
+        assert_eq!(report.column.as_deref(), Some("ua"));
+        assert_eq!(report.invalid, 1);
+        assert_eq!(report.first_invalid.as_deref(), Some("2: too few columns"));
+        let headerless = NormalizeOptions {
+            column: Some("2".into()),
+            ..options
+        };
+        let report = normalize(b"1,FooBot\n2\n", &headerless).expect("normalized");
+        assert_eq!(report.column.as_deref(), Some("2"));
+        assert_eq!(report.first_invalid.as_deref(), Some("2: too few columns"));
     }
 
     #[test]

@@ -408,7 +408,7 @@ mod tests {
     }
 
     #[test]
-    fn this_hosts_interfaces_include_loopback() {
+    fn interface_addresses_decode_in_host_byte_order() {
         assert!(local_addresses().iter().any(IpAddr::is_loopback));
     }
 

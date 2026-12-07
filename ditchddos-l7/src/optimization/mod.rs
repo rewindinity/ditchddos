@@ -2,7 +2,7 @@ pub mod cache;
 mod disk;
 pub mod gzip;
 
-use crate::config::{CacheAction, CacheRule, DomainConfig, DomainMode};
+use crate::config::{CacheAction, CacheRule, DomainConfig, DomainMode, OptimizationConfig};
 use crate::proxy::{ReverseProxy, strip_hop_by_hop_headers};
 use crate::server::handler::{
     ReqBody, RespBody, empty_response_body, full_response_body, guard_body, plain_status_response,
@@ -11,12 +11,12 @@ use crate::server::metadata::RequestContext;
 use crate::static_host::StaticFileServer;
 use bytes::{Bytes, BytesMut};
 use cache::{
-    ByteRangeSpec, CollapseOutcome, CollapseRole, CompiledCacheRule, FillPermit, RevalidationGuard,
-    cacheable_path, client_conditional_matches, compute_store_ttl, evaluate_rule_policy,
-    extract_and_strip_cache_tags, match_cache_rule, parse_byte_range, should_bypass_on_cookies,
-    strip_unkeyed_poison_headers,
+    ByteRangeSpec, CachePolicyDecision, CollapseOutcome, CollapseRole, CompiledCacheRule,
+    FillPermit, RevalidationGuard, cacheable_path, client_conditional_matches, compute_store_ttl,
+    evaluate_rule_policy, extract_and_strip_cache_tags, match_cache_rule, parse_byte_range,
+    should_bypass_on_cookies, strip_unkeyed_poison_headers,
 };
-use disk::DiskProbe;
+use disk::LazyProbe;
 use gzip::{
     AcceptedEncodings, ReplayResponseBody, apply_encoded_response_headers, compress_bytes,
     ensure_vary_accept_encoding, has_no_transform_directive, has_non_identity_encoding,
@@ -44,7 +44,7 @@ pub use gzip::{client_accepts_gzip, is_compressible_content_type};
 
 pub(crate) async fn execute_optimized_request(
     mut req: Request<ReqBody>,
-    ctx: RequestContext,
+    ctx: &RequestContext,
     proxy: &ReverseProxy,
     static_host: &StaticFileServer,
     cache: &ResponseCache,
@@ -52,7 +52,7 @@ pub(crate) async fn execute_optimized_request(
     let Some(domain_idx) = ctx.domain_index() else {
         return plain_status_response(StatusCode::NOT_FOUND, "Domain not configured\n");
     };
-    let config_snapshot = Arc::clone(ctx.config_arc());
+    let config_snapshot = ctx.config();
     let Some(domain_cfg) = config_snapshot.domains.get(domain_idx) else {
         return plain_status_response(StatusCode::NOT_FOUND, "Domain not configured\n");
     };
@@ -85,7 +85,8 @@ pub(crate) async fn execute_optimized_request(
     };
 
     let (Some(rule), Some(rule_path)) = (matched_rule, rule_path) else {
-        let mut resp = forward_to_origin(req, ctx, domain_cfg, proxy, static_host).await;
+        let mut resp =
+            forward_uncached(req, ctx, domain_cfg, proxy, static_host, client_wants_gzip).await;
         extract_and_strip_cache_tags(resp.headers_mut());
         return maybe_gzip_response_stream(
             resp,
@@ -100,7 +101,8 @@ pub(crate) async fn execute_optimized_request(
     if rule.action == CacheAction::Bypass
         || should_bypass_on_cookies(req.headers(), &rule.bypass_on_cookies)
     {
-        let mut resp = forward_to_origin(req, ctx, domain_cfg, proxy, static_host).await;
+        let mut resp =
+            forward_uncached(req, ctx, domain_cfg, proxy, static_host, client_wants_gzip).await;
         extract_and_strip_cache_tags(resp.headers_mut());
         resp.headers_mut()
             .insert(X_CACHE, HeaderValue::from_static("BYPASS"));
@@ -114,20 +116,21 @@ pub(crate) async fn execute_optimized_request(
         .await;
     }
 
-    let id_key = CacheKey::build(
+    let client_host = crate::proxy::client_host_value(&req, host);
+    let authority = client_host
+        .as_ref()
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or(host);
+    let id_key = CacheKey::build_with_origin(
         rule.key_domain(),
         host,
         uri_path,
         raw_query,
         req.headers(),
         &rule.key,
-        CacheVariant::Identity,
-    )
-    .with_origin(
         ctx.connection().is_encrypted(),
-        &crate::proxy::client_host_value(&req, host)
-            .and_then(|value| value.to_str().ok().map(str::to_owned))
-            .unwrap_or_else(|| host.to_owned()),
+        authority,
+        CacheVariant::Identity,
     );
     let gzip_key = id_key.with_variant(CacheVariant::Gzip);
     let req_has_auth = req.headers().contains_key(AUTHORIZATION);
@@ -144,7 +147,7 @@ pub(crate) async fn execute_optimized_request(
             is_range,
             opt.gzip_min_bytes,
             global_max_bytes,
-            cache.disk_probe(&method, req.headers()).as_ref(),
+            &LazyProbe::new(&method, req.headers()),
             now,
         )
         .await
@@ -350,44 +353,20 @@ pub(crate) async fn execute_optimized_request(
                     {
                         leader.release();
                     }
-                    strip_hop_by_hop_headers(&mut parts.headers);
-                    if policy.strip_set_cookie {
-                        parts.headers.remove(SET_COOKIE);
-                    }
-                    if let Some(override_cc) = policy.override_header {
-                        parts.headers.insert(CACHE_CONTROL, override_cc);
-                    }
-
-                    let can_compress = !has_non_identity_encoding(&parts.headers)
-                        && !has_no_transform_directive(&parts.headers)
-                        && !parts.headers.contains_key(CONTENT_RANGE)
-                        && is_compressible_content_type(&parts.headers);
-
-                    if can_compress && opt.gzip_enabled {
-                        ensure_vary_accept_encoding(&mut parts.headers);
-                    }
-                    parts
-                        .headers
-                        .insert(CONTENT_LENGTH, HeaderValue::from(raw_bytes.len()));
-
                     let now = Instant::now();
-                    let store_ttl = compute_store_ttl(
-                        policy.ttl,
-                        &parts.headers,
-                        opt.cache.serve_stale,
-                        opt.cache.rules.is_some(),
+                    let id_entry = new_cache_entry(
+                        parts.status,
+                        std::mem::take(&mut parts.headers),
+                        raw_bytes.clone(),
+                        policy,
+                        opt,
+                        opt.gzip_enabled,
+                        resp_tags,
+                        &rule.id,
+                        now,
                     );
-                    let id_entry = Arc::new(CachedResponse {
-                        status: parts.status,
-                        headers: parts.headers.clone(),
-                        body: raw_bytes.clone(),
-                        raw_body: None,
-                        ttl: policy.ttl,
-                        store_ttl,
-                        created_at: now,
-                        tags: resp_tags,
-                        rule_id: rule.id.clone(),
-                    });
+                    parts.headers = id_entry.headers.clone();
+                    let can_compress = can_compress_stored(&parts.headers);
 
                     // Stored codings are derived on the first hit, so that a flood of one-off
                     // keys costs only the cheap dynamic gzip below.
@@ -505,16 +484,29 @@ pub(crate) async fn execute_optimized_request(
 
 async fn forward_to_origin(
     req: Request<ReqBody>,
-    ctx: RequestContext,
+    ctx: &RequestContext,
     domain_cfg: &DomainConfig,
     proxy: &ReverseProxy,
     static_host: &StaticFileServer,
+) -> Response<RespBody> {
+    forward_uncached(req, ctx, domain_cfg, proxy, static_host, false).await
+}
+
+/// `gzip` lets a static file arrive already encoded, which only a response that bypasses the
+/// cache may: the cache stores what the origin sent.
+async fn forward_uncached(
+    req: Request<ReqBody>,
+    ctx: &RequestContext,
+    domain_cfg: &DomainConfig,
+    proxy: &ReverseProxy,
+    static_host: &StaticFileServer,
+    gzip: bool,
 ) -> Response<RespBody> {
     match &domain_cfg.mode {
         DomainMode::Proxy(_) => proxy.forward(req, ctx).await,
         DomainMode::Static { root_dir } => {
             static_host
-                .serve(&req, domain_cfg, root_dir, ctx.client_ip())
+                .serve_encoded(&req, domain_cfg, root_dir, ctx.client_ip(), gzip)
                 .await
         }
     }
@@ -573,7 +565,7 @@ async fn lookup_cached_entry(
     is_range: bool,
     gzip_min_bytes: usize,
     global_max_bytes: u64,
-    probe: Option<&DiskProbe>,
+    probe: &LazyProbe<'_>,
     now: Instant,
 ) -> LookupOutcome {
     let mut expired_candidate: Option<Arc<CachedResponse>> = None;
@@ -885,8 +877,14 @@ fn spawn_background_refresh(task: BackgroundRefresh) {
             bg_req.headers_mut().insert(IF_MODIFIED_SINCE, lm.clone());
         }
 
-        let mut resp =
-            forward_to_origin(bg_req, task.ctx, domain_cfg, &task.proxy, &task.static_host).await;
+        let mut resp = forward_to_origin(
+            bg_req,
+            &task.ctx,
+            domain_cfg,
+            &task.proxy,
+            &task.static_host,
+        )
+        .await;
         let tags = extract_and_strip_cache_tags(resp.headers_mut());
         let now = Instant::now();
 
@@ -923,42 +921,77 @@ fn spawn_background_refresh(task: BackgroundRefresh) {
                 .cache
                 .max_single_entry_bytes(task.global_max_bytes)
                 .min(opt.cache.max_object_bytes);
-            let (mut parts, body) = resp.into_parts();
+            let (parts, body) = resp.into_parts();
             let mut fill = task.cache.fill_permit(task.global_max_bytes);
             if let BoundedCollect::Complete(raw_bytes) =
                 collect_body_bounded(body, max_entry_bytes, &mut fill).await
             {
-                strip_hop_by_hop_headers(&mut parts.headers);
-                if policy.strip_set_cookie {
-                    parts.headers.remove(SET_COOKIE);
-                }
-                if let Some(override_cc) = policy.override_header {
-                    parts.headers.insert(CACHE_CONTROL, override_cc);
-                }
-                parts
-                    .headers
-                    .insert(CONTENT_LENGTH, HeaderValue::from(raw_bytes.len()));
-                let store_ttl = compute_store_ttl(
-                    policy.ttl,
-                    &parts.headers,
-                    opt.cache.serve_stale,
-                    opt.cache.rules.is_some(),
-                );
-                let entry = Arc::new(CachedResponse {
-                    status: parts.status,
-                    headers: parts.headers,
-                    body: raw_bytes,
-                    raw_body: None,
-                    ttl: policy.ttl,
-                    store_ttl,
-                    created_at: now,
+                let entry = new_cache_entry(
+                    parts.status,
+                    parts.headers,
+                    raw_bytes,
+                    policy,
+                    opt,
+                    false,
                     tags,
-                    rule_id: task.rule.id.clone(),
-                });
+                    &task.rule.id,
+                    now,
+                );
                 task.cache.insert(task.id_key, entry, task.global_max_bytes);
             }
         }
     });
+}
+
+fn can_compress_stored(headers: &HeaderMap) -> bool {
+    !has_non_identity_encoding(headers)
+        && !has_no_transform_directive(headers)
+        && !headers.contains_key(CONTENT_RANGE)
+        && is_compressible_content_type(headers)
+}
+
+/// Readies an origin response for the cache: the header steps run in this order so that the
+/// stored header order stays the same.
+#[allow(clippy::too_many_arguments)]
+fn new_cache_entry(
+    status: StatusCode,
+    mut headers: HeaderMap,
+    body: Bytes,
+    policy: CachePolicyDecision,
+    opt: &OptimizationConfig,
+    vary_when_compressible: bool,
+    tags: Vec<String>,
+    rule_id: &str,
+    now: Instant,
+) -> Arc<CachedResponse> {
+    strip_hop_by_hop_headers(&mut headers);
+    if policy.strip_set_cookie {
+        headers.remove(SET_COOKIE);
+    }
+    if let Some(override_cc) = policy.override_header {
+        headers.insert(CACHE_CONTROL, override_cc);
+    }
+    if vary_when_compressible && can_compress_stored(&headers) {
+        ensure_vary_accept_encoding(&mut headers);
+    }
+    headers.insert(CONTENT_LENGTH, HeaderValue::from(body.len()));
+    let store_ttl = compute_store_ttl(
+        policy.ttl,
+        &headers,
+        opt.cache.serve_stale,
+        opt.cache.rules.is_some(),
+    );
+    Arc::new(CachedResponse {
+        status,
+        headers,
+        body,
+        raw_body: None,
+        ttl: policy.ttl,
+        store_ttl,
+        created_at: now,
+        tags,
+        rule_id: rule_id.to_owned(),
+    })
 }
 
 /// The collected bytes stay in memory until a slow client has read them, so the fill's share of
@@ -1022,4 +1055,97 @@ async fn collect_body_bounded(
         }
     }
     BoundedCollect::Complete(merged.freeze())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stored_origin_response_is_sanitized_in_a_fixed_order() {
+        let mut origin = HeaderMap::new();
+        origin.insert(CONTENT_TYPE, HeaderValue::from_static("text/html"));
+        origin.insert(SET_COOKIE, HeaderValue::from_static("s=1"));
+        origin.insert(http::header::CONNECTION, HeaderValue::from_static("x-hop"));
+        origin.insert("x-hop", HeaderValue::from_static("1"));
+        origin.insert(
+            http::header::TRANSFER_ENCODING,
+            HeaderValue::from_static("chunked"),
+        );
+        origin.insert(CACHE_CONTROL, HeaderValue::from_static("private"));
+        origin.insert(ETAG, HeaderValue::from_static("\"v1\""));
+        let opt = OptimizationConfig::default();
+        let policy = |strip_set_cookie| CachePolicyDecision {
+            ttl: Duration::from_secs(60),
+            override_header: Some(HeaderValue::from_static("public, max-age=60")),
+            strip_set_cookie,
+        };
+        let entry = |headers, strip, vary| {
+            new_cache_entry(
+                StatusCode::OK,
+                headers,
+                Bytes::from_static(b"<p>hello</p>"),
+                policy(strip),
+                &opt,
+                vary,
+                vec!["t".to_owned()],
+                "rule",
+                Instant::now(),
+            )
+        };
+        let names = |entry: &CachedResponse| {
+            entry
+                .headers
+                .iter()
+                .map(|(name, value)| format!("{name}: {}", value.to_str().expect("text")))
+                .collect::<Vec<_>>()
+        };
+
+        let foreground = entry(origin.clone(), true, true);
+        assert_eq!(
+            names(&foreground),
+            [
+                "content-type: text/html",
+                "etag: \"v1\"",
+                "cache-control: public, max-age=60",
+                "vary: Accept-Encoding",
+                "content-length: 12",
+            ]
+        );
+        assert_eq!(foreground.ttl, Duration::from_secs(60));
+        assert_eq!(foreground.rule_id, "rule");
+        assert_eq!(foreground.tags, ["t"]);
+
+        let background = entry(origin.clone(), false, false);
+        assert_eq!(
+            names(&background),
+            [
+                "content-type: text/html",
+                "set-cookie: s=1",
+                "cache-control: public, max-age=60",
+                "etag: \"v1\"",
+                "content-length: 12",
+            ]
+        );
+
+        origin.insert(CACHE_CONTROL, HeaderValue::from_static("no-transform"));
+        let mut no_override = policy(true);
+        no_override.override_header = None;
+        let kept = new_cache_entry(
+            StatusCode::OK,
+            origin,
+            Bytes::from_static(b"<p>hello</p>"),
+            no_override,
+            &opt,
+            true,
+            Vec::new(),
+            "rule",
+            Instant::now(),
+        );
+        assert_eq!(kept.headers[CACHE_CONTROL], "no-transform");
+        assert!(
+            !kept.headers.contains_key(VARY),
+            "no-transform is never re-encoded"
+        );
+    }
 }

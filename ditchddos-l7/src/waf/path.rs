@@ -1,7 +1,7 @@
 use super::decode::{Leniency, fully_decoded, percent_decoded_once};
 use super::inject::{self, InjectionKind};
 use super::lfi::{self, LfiRule, LfiTargets, Placement};
-use super::policy::{IpList, WafConfigError};
+use super::policy::{IpList, SourceList, WafConfigError};
 use super::{WafDecision, WafRequest, WafRule, WafVerdict};
 use crate::config::{DomainConfig, InjectionConfig, MAX_LFI_BODY_BYTES, PathMatchType, RuleAction};
 use crate::ipset::parse_cidr_entry;
@@ -49,11 +49,11 @@ impl<'a> RequestPath<'a> {
 
         let decoded = fully_decoded(raw.as_bytes(), Leniency::Strict);
         let over_encoded = percent_decoded_once(&decoded, Leniency::Strict).is_some();
-        let decoded = String::from_utf8_lossy(&decoded).replace('\\', "/");
+        let decoded = String::from_utf8_lossy(&decoded);
 
         let mut path_traversal = false;
         let mut segments: Vec<&str> = Vec::new();
-        for segment in decoded.split('/') {
+        for segment in decoded.split(['/', '\\']) {
             match canonical_segment(segment) {
                 "" | "." => {}
                 ".." => {
@@ -69,7 +69,7 @@ impl<'a> RequestPath<'a> {
             normalized.push('/');
             normalized.push_str(segment);
         }
-        if normalized.is_empty() || decoded.ends_with('/') {
+        if normalized.is_empty() || decoded.ends_with(['/', '\\']) {
             normalized.push('/');
         }
 
@@ -167,17 +167,14 @@ impl PathMatcher {
 struct CustomRule {
     rule_id: super::RuleId,
     matcher: PathMatcher,
-    allowed_ips: IpList,
-    allowed_sets: Vec<String>,
+    allowed: SourceList,
     verdict: WafVerdict,
 }
 
 impl CustomRule {
     fn allows(&self, request: &WafRequest<'_>) -> bool {
-        self.allowed_ips.contains(request.client_ip)
-            || request
-                .ip_sets
-                .is_some_and(|lookup| self.allowed_sets.iter().any(|set| lookup.contains(set)))
+        self.allowed
+            .contains(request.client_ip, request.ip_sets.as_ref())
     }
 }
 
@@ -231,29 +228,65 @@ impl InjectionPolicy {
         .filter(|policy| policy.verdict.stops_pipeline())
     }
 
-    fn inspect(&self, request: &WafRequest<'_>) -> Option<&'static str> {
+    fn inspect<'a>(
+        &self,
+        request: &WafRequest<'a>,
+        shared: &mut SharedValues<'a>,
+    ) -> Option<&'static str> {
         let uri = request.req.uri();
+        let kind = self.kind;
+        let keep = shared.keep;
         let path = self
             .inspect_path
-            .then(|| inject::scan(uri.path().as_bytes(), self.kind))
+            .then(|| scan_at(&mut shared.path, keep, 0, uri.path().as_bytes(), kind))
             .flatten();
         path.or_else(|| {
             uri.query()
                 .filter(|_| self.inspect_query)
                 .and_then(|query| {
                     lfi::query_fields(query.as_bytes())
-                        .find_map(|value| inject::scan(value, self.kind))
+                        .enumerate()
+                        .find_map(|(at, value)| scan_at(&mut shared.query, keep, at, value, kind))
                 })
         })
         .or_else(|| {
             self.inspect_cookies
                 .then(|| {
                     lfi::cookie_fields(request.req.headers())
-                        .find_map(|value| inject::scan(value, self.kind))
+                        .enumerate()
+                        .find_map(|(at, value)| scan_at(&mut shared.cookies, keep, at, value, kind))
                 })
                 .flatten()
         })
     }
+}
+
+/// The request's values as the injection policies prepare them, so that SQLi and XSS decode and
+/// normalize each value once. Policies walk the values in the same order, so each list only grows.
+struct SharedValues<'a> {
+    keep: bool,
+    path: Vec<Option<inject::Prepared<'a>>>,
+    query: Vec<Option<inject::Prepared<'a>>>,
+    cookies: Vec<Option<inject::Prepared<'a>>>,
+}
+
+fn scan_at<'a>(
+    prepared: &mut Vec<Option<inject::Prepared<'a>>>,
+    keep: bool,
+    at: usize,
+    value: &'a [u8],
+    kind: InjectionKind,
+) -> Option<&'static str> {
+    if !keep {
+        return inject::scan(value, kind);
+    }
+    if let Some(value) = prepared.get(at) {
+        return value.as_ref()?.first(kind);
+    }
+    let value = inject::prepare(value);
+    let rule = value.as_ref().and_then(|value| value.first(kind));
+    prepared.push(value);
+    rule
 }
 
 pub(super) struct LfiPolicy {
@@ -339,13 +372,10 @@ impl PathPolicy {
                 }
             };
 
-            let (allowed_ips, allowed_sets) = parse_sources(&rule.allowed_sources);
-
             custom_rules.push(CustomRule {
                 rule_id: format!("path:{}", rule.id).into(),
                 matcher,
-                allowed_ips,
-                allowed_sets,
+                allowed: parse_sources(&rule.allowed_sources),
                 verdict: verdict(rule.action),
             });
         }
@@ -396,7 +426,7 @@ impl PathPolicy {
 
 /// An entry that is not a valid network is taken for a set name, which fails closed: a typo
 /// matches nobody rather than everybody.
-pub(super) fn parse_sources(sources: &[String]) -> (IpList, Vec<String>) {
+pub(super) fn parse_sources(sources: &[String]) -> SourceList {
     let mut ips = IpList::new();
     let mut sets = Vec::new();
     for source in sources {
@@ -409,7 +439,7 @@ pub(super) fn parse_sources(sources: &[String]) -> (IpList, Vec<String>) {
             None => sets.push(source.to_owned()),
         }
     }
-    (ips, sets)
+    SourceList { ips, sets }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -435,8 +465,14 @@ impl WafRule for PathFilter {
             return Some(WafDecision::new(rule.rule_id(), lfi.verdict));
         }
 
+        let mut shared = SharedValues {
+            keep: policy.injections.len() > 1,
+            path: Vec::new(),
+            query: Vec::new(),
+            cookies: Vec::new(),
+        };
         for injection in &policy.injections {
-            if let Some(rule_id) = injection.inspect(request)
+            if let Some(rule_id) = injection.inspect(request, &mut shared)
                 && request.settle(injection.verdict).stops_pipeline()
             {
                 return Some(WafDecision::new(rule_id, injection.verdict));
@@ -596,6 +632,33 @@ mod tests {
             "/download?file=%c0%ae%c0%ae%c0%afetc",
         ] {
             assert!(parse(raw).1, "{raw}");
+        }
+    }
+
+    #[test]
+    fn backslashes_separate_segments_like_slashes() {
+        for (raw, normalized, traversal, over_encoded) in [
+            ("/a%5cb", "/a/b", false, false),
+            ("/a%5c", "/a/", false, false),
+            ("/a%5c..%5cb", "/b", true, false),
+            ("/x/%5c%5c/y", "/x/y", false, false),
+            ("/a%5c%2e%2e%5cetc%5cpasswd", "/etc/passwd", true, false),
+            ("/dir%5c%2f", "/dir/", false, false),
+            ("/%u005cadmin%u005c", "/admin/", false, false),
+            ("/a%255cb", "/a/b", false, false),
+            ("/%ff/x%5c", "/\u{FFFD}/x/", false, false),
+            ("/a;b%5c/.", "/a", false, false),
+            ("/%5c", "/", false, false),
+            ("/a//b%5c%5c", "/a/b/", false, false),
+            ("/a%25%5c", "/a%/", false, false),
+        ] {
+            let uri: Uri = raw.parse().expect("uri");
+            let path = RequestPath::parse(&uri);
+            assert_eq!(
+                (path.normalized.as_ref(), path.traversal, path.over_encoded),
+                (normalized, traversal, over_encoded),
+                "{raw}"
+            );
         }
     }
 

@@ -1,4 +1,4 @@
-use super::event::{RequestEvent, TelemetryEvent};
+use super::event::RequestEvent;
 use super::worker::LOG_BATCH_ROWS;
 use crate::config::WafAction;
 use crate::ipset::IpSetManager;
@@ -32,10 +32,26 @@ const BYTES: usize = 4;
 
 /// One domain's counts since the last window. Requests count here on their own thread's stripe
 /// instead of queueing an event each, and the pipeline takes the sums once per window.
-#[derive(Debug, Default)]
-pub(crate) struct DomainTally(Striped<5>);
+#[derive(Debug)]
+pub(crate) struct DomainTally {
+    counts: Striped<5>,
+    /// The configured name and never the `Host` header: a wildcard domain would otherwise let a
+    /// client create a row per random subdomain.
+    name: Box<str>,
+}
 
 impl DomainTally {
+    pub(super) fn new(name: &str) -> Self {
+        Self {
+            counts: Striped::default(),
+            name: name.into(),
+        }
+    }
+
+    pub(super) fn name(&self) -> &str {
+        &self.name
+    }
+
     pub(super) fn count(&self, action: WafAction) {
         let cell = match action {
             WafAction::Pass => PASS,
@@ -43,11 +59,11 @@ impl DomainTally {
             WafAction::FullDrop => FULLDROP,
             WafAction::Challenge => CHALLENGE,
         };
-        self.0.add(cell, 1);
+        self.counts.add(cell, 1);
     }
 
     pub(super) fn add_bytes(&self, bytes: u64) {
-        self.0.add(BYTES, bytes);
+        self.counts.add(BYTES, bytes);
     }
 
     fn take(&self) -> Counters {
@@ -57,7 +73,7 @@ impl DomainTally {
             fulldrop_count,
             challenge_count,
             bytes_transferred,
-        ] = [PASS, DROP, FULLDROP, CHALLENGE, BYTES].map(|cell| self.0.take(cell));
+        ] = [PASS, DROP, FULLDROP, CHALLENGE, BYTES].map(|cell| self.counts.take(cell));
         Counters {
             total_requests: pass_count + drop_count + fulldrop_count + challenge_count,
             pass_count,
@@ -78,14 +94,21 @@ impl Tallies {
         if let Some(tally) = self.0.get(name) {
             return Arc::clone(&tally);
         }
-        Arc::clone(&self.0.entry(name.to_owned()).or_default())
+        Arc::clone(
+            &self
+                .0
+                .entry(name.to_owned())
+                .or_insert_with(|| Arc::new(DomainTally::new(name))),
+        )
     }
 
     pub(super) fn take(&self) -> Vec<(String, Counters)> {
         self.0
             .iter()
-            .map(|entry| (entry.key().clone(), entry.value().take()))
-            .filter(|(_, counters)| *counters != Counters::default())
+            .filter_map(|entry| {
+                let counters = entry.value().take();
+                (counters != Counters::default()).then(|| (entry.key().clone(), counters))
+            })
             .collect()
     }
 }
@@ -203,7 +226,8 @@ pub(super) struct Aggregator {
     ip_sets: Option<IpSetManager>,
     window_start: SystemTime,
     tallies: Arc<Tallies>,
-    logs: VecDeque<LogRecord>,
+    /// Each row with its [`LogRecord::weight`].
+    logs: VecDeque<(LogRecord, usize)>,
     buffered_bytes: usize,
     max_buffered_logs: usize,
     max_buffered_bytes: usize,
@@ -246,12 +270,7 @@ impl Aggregator {
                 >= self.max_buffered_bytes
     }
 
-    pub(super) fn apply(&mut self, event: TelemetryEvent) {
-        let TelemetryEvent::Request(event) = event;
-        self.buffer_log(event);
-    }
-
-    fn buffer_log(&mut self, event: RequestEvent) {
+    pub(super) fn apply(&mut self, event: RequestEvent) {
         let detail = event.detail;
         if self.over_budget() {
             self.overflowed_logs += 1;
@@ -275,7 +294,7 @@ impl Aggregator {
             proxy_ip: detail.proxy_ip,
             country_code,
             asn,
-            method: detail.method,
+            method: detail.method.as_str().to_owned(),
             url_path: detail.url_path,
             user_agent: detail.user_agent,
             ja4_hash: detail.connection.ja4().map(|ja4| ja4.as_str().to_owned()),
@@ -283,8 +302,9 @@ impl Aggregator {
             matched_rule_id: detail.matched_rule_id.map(|id| id.to_string()),
             status_code: event.status,
         };
-        self.buffered_bytes += record.weight();
-        self.logs.push_back(record);
+        let weight = record.weight();
+        self.buffered_bytes += weight;
+        self.logs.push_back((record, weight));
     }
 
     pub(super) fn buffered_logs(&self) -> usize {
@@ -294,8 +314,15 @@ impl Aggregator {
     /// The oldest rows, at most [`LOG_BATCH_ROWS`], now counted as in flight until released.
     pub(super) fn take_log_batch(&mut self) -> LogBatch {
         let count = self.logs.len().min(LOG_BATCH_ROWS);
-        let rows: Vec<LogRecord> = self.logs.drain(..count).collect();
-        let bytes = rows.iter().map(LogRecord::weight).sum();
+        let mut bytes = 0;
+        let rows: Vec<LogRecord> = self
+            .logs
+            .drain(..count)
+            .map(|(row, weight)| {
+                bytes += weight;
+                row
+            })
+            .collect();
         self.buffered_bytes -= bytes;
         self.in_flight.rows.fetch_add(rows.len(), Ordering::Relaxed);
         self.in_flight.bytes.fetch_add(bytes, Ordering::Relaxed);
@@ -332,8 +359,8 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    fn logged(connection: ConnectionMetadata) -> TelemetryEvent {
-        TelemetryEvent::Request(RequestEvent {
+    fn logged(connection: ConnectionMetadata) -> RequestEvent {
+        RequestEvent {
             domain: domain_ref("a.example"),
             action: WafAction::FullDrop,
             status: 403,
@@ -342,12 +369,12 @@ mod tests {
                 client_ip: connection.client_ip(),
                 proxy_ip: None,
                 connection: Arc::new(connection),
-                method: "GET".to_string(),
+                method: http::Method::GET,
                 url_path: "/x".to_string(),
                 user_agent: Some("agent".to_string()),
                 matched_rule_id: Some("scanner".into()),
             }),
-        })
+        }
     }
 
     fn peer(raw: &str) -> SocketAddr {

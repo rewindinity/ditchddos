@@ -1,13 +1,22 @@
+use super::INITIAL_PASSWORD_FILE;
 use super::Panel;
+use super::activity::ActivityKind;
+use super::api::{host_of, json_body, session_token, with_header};
+use super::auth::{MIN_PASSWORD_CHARS, credential, hash_password};
 use super::totp::{
     ISSUER, decode_secret, is_recovery_digest, new_secret, otpauth_uri, qr_path, recovery_codes,
     recovery_digest, verify,
 };
 use crate::config::{PanelAppearance, PanelConfig};
 use crate::server::admin::Refusal;
+use crate::server::admin::{ApiResponse, json_response, reply};
 use http::StatusCode;
+use http::header::{HeaderValue, SET_COOKIE};
+use http::{Method, Request};
+use hyper::body::Incoming;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::net::SocketAddr;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -291,5 +300,188 @@ impl Panel {
         })
         .await?;
         Ok(json!({}))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PasswordBody {
+    password: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PasswordChange {
+    current: String,
+    new: String,
+    /// Someone who had the old password may have registered a passkey, which signs in without it.
+    #[serde(default)]
+    end_passkeys: bool,
+    #[serde(default)]
+    end_tokens: bool,
+}
+
+impl Panel {
+    /// Boxed apart from `signed_in_route`: a debug build gives one `match` a poll frame holding every
+    /// arm's temporaries, and together they overflow the 2 MiB stack of a test thread.
+    pub(super) async fn account_route(
+        &self,
+        method: &Method,
+        parts: &[&str],
+        req: Request<Incoming>,
+        peer: SocketAddr,
+    ) -> ApiResponse {
+        match (method, parts) {
+            (&Method::POST, ["logout"]) => self.logout(&req),
+            (&Method::POST, ["password"]) => reply(self.change_password(req).await),
+            (&Method::GET, ["account"]) => reply(Ok(self.account())),
+            (&Method::PUT, ["account", "username"]) => match json_body(req).await {
+                Ok(change) => reply(self.change_username(change).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::GET, ["account", "tokens"]) => reply(Ok::<_, Refusal>(self.api_tokens())),
+            (&Method::POST, ["account", "tokens"]) => match json_body(req).await {
+                Ok(request) => reply(self.create_api_token(request).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::PUT, ["account", "tokens", id]) => match json_body(req).await {
+                Ok(change) => reply(self.change_api_token(id, change).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::DELETE, ["account", "tokens", id]) => reply(self.revoke_api_token(id).await),
+            (&Method::PUT, ["account", "appearance"]) => match json_body(req).await {
+                Ok(appearance) => reply(self.save_appearance(appearance).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::POST, ["account", "totp", "setup"]) => match json_body(req).await {
+                Ok(request) => reply(self.begin_totp(request).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::POST, ["account", "totp", "enable"]) => match json_body(req).await {
+                Ok(request) => reply(self.enable_totp(request).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::POST, ["account", "totp", "disable"]) => match json_body(req).await {
+                Ok(request) => reply(self.disable_totp(request).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::POST, ["account", "totp", "recovery-codes"]) => match json_body(req).await {
+                Ok(request) => reply(self.regenerate_recovery_codes(request).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::POST, ["account", "passkeys", "options"]) => {
+                let host = host_of(&req);
+                match json_body::<PasswordBody>(req).await {
+                    Ok(body) => reply(
+                        self.passkey_creation_options(
+                            body.password,
+                            host.as_deref(),
+                            peer.ip().to_canonical(),
+                        )
+                        .await,
+                    ),
+                    Err(refused) => reply(Err::<(), _>(refused)),
+                }
+            }
+            (&Method::POST, ["account", "passkeys"]) => {
+                let host = host_of(&req);
+                match json_body(req).await {
+                    Ok(registration) => {
+                        reply(self.register_passkey(registration, host.as_deref()).await)
+                    }
+                    Err(refused) => reply(Err::<(), _>(refused)),
+                }
+            }
+            (&Method::POST, ["account", "passkeys", id, "remove"]) => {
+                let id = (*id).to_owned();
+                match json_body::<PasswordBody>(req).await {
+                    Ok(body) => reply(self.remove_passkey(&id, body.password).await),
+                    Err(refused) => reply(Err::<(), _>(refused)),
+                }
+            }
+            (&Method::GET, ["account", "sessions"]) => {
+                let current = session_token(&req).map(str::to_owned);
+                reply(Ok::<_, Refusal>(self.account_sessions(current.as_deref())))
+            }
+            (&Method::DELETE, ["account", "sessions", id]) => reply(self.end_session(id)),
+            (&Method::POST, ["account", "sessions", "end-all"]) => {
+                reply(Ok::<_, Refusal>(self.end_all_sessions()))
+            }
+            _ => reply(Err::<(), _>(Refusal::not_found("unknown route"))),
+        }
+    }
+
+    fn logout(&self, req: &Request<Incoming>) -> ApiResponse {
+        if let Some(token) = session_token(req) {
+            self.sessions.end(token);
+        }
+        self.activity
+            .record(ActivityKind::SignOut, "Signed out", Vec::new());
+        with_header(
+            json_response(StatusCode::OK, &json!({})),
+            SET_COOKIE,
+            HeaderValue::from_static("ditch_panel=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"),
+        )
+    }
+
+    async fn change_password(&self, req: Request<Incoming>) -> Result<serde_json::Value, Refusal> {
+        let change: PasswordChange = json_body(req).await?;
+        if change.new.chars().count() < MIN_PASSWORD_CHARS {
+            return Err(Refusal::unprocessable(format!(
+                "use at least {MIN_PASSWORD_CHARS} characters"
+            )));
+        }
+        if !self.verify(change.current).await? {
+            return Err(Refusal::new(
+                StatusCode::FORBIDDEN,
+                "the current password is wrong",
+            ));
+        }
+
+        let (end_passkeys, end_tokens) = (change.end_passkeys, change.end_tokens);
+        let hash = tokio::task::spawn_blocking(move || hash_password(&change.new))
+            .await
+            .map_err(Refusal::internal)?
+            .ok_or_else(|| Refusal::internal("no randomness available"))?;
+        self.edit_config(move |config| {
+            config.panel.password_hash = Some(hash);
+            if end_passkeys {
+                config.panel.passkeys.clear();
+            }
+            if end_tokens {
+                config.panel.api_tokens.clear();
+            }
+            Ok(())
+        })
+        .await?;
+
+        // Anyone holding the old password may hold a session too.
+        self.sessions.end_all();
+        let _ = std::fs::remove_file(self.context.layout.base_dir().join(INITIAL_PASSWORD_FILE));
+        Ok(json!({}))
+    }
+
+    fn account_sessions(&self, current: Option<&str>) -> serde_json::Value {
+        let bound = credential(&self.context.engine.load().panel);
+        json!({ "sessions": self.sessions.list(current, &bound) })
+    }
+
+    fn end_session(&self, id: &str) -> Result<serde_json::Value, Refusal> {
+        if !self.sessions.end_by_id(id) {
+            return Err(Refusal::not_found("no such session"));
+        }
+        self.activity
+            .record(ActivityKind::Sessions, "Signed out one session", Vec::new());
+        Ok(json!({}))
+    }
+
+    fn end_all_sessions(&self) -> serde_json::Value {
+        self.sessions.end_all();
+        self.activity.record(
+            ActivityKind::Sessions,
+            "Signed out every session",
+            Vec::new(),
+        );
+        json!({})
     }
 }

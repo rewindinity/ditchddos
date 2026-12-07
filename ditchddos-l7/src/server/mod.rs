@@ -402,36 +402,39 @@ impl L7ServerBuilder {
                 self.ban_sink.unwrap_or_else(|| Arc::new(NoopBanSink)),
             )),
             resolver: Arc::new(forwarded::ClientResolver::new(self.ip_sets.clone())),
-            quic_port,
+            alt_svc: handler::alt_svc_value(quic_port),
             handshake_timeout: self.handshake_timeout,
             under_attack: under_attack.clone(),
             runtimes: Arc::default(),
         });
-        let http_task = spawn_all("HTTP listener", http_listeners.into_iter().map(|listener| {
-            tcp::run_http_tcp_listener(listener, shared.clone(), shutdown_rx.clone())
-        }));
-        let https_task = spawn_all("HTTPS listener", https_listeners.into_iter().map(|listener| {
-            tcp::run_https_tcp_listener(
-                listener,
-                policy_matrix.clone(),
-                shared.clone(),
-                shutdown_rx.clone(),
-            )
-        }));
+        let http_task = spawn_all(
+            "HTTP listener",
+            http_listeners.into_iter().map(|listener| {
+                tcp::run_http_tcp_listener(listener, shared.clone(), shutdown_rx.clone())
+            }),
+        );
+        let https_task = spawn_all(
+            "HTTPS listener",
+            https_listeners.into_iter().map(|listener| {
+                tcp::run_https_tcp_listener(
+                    listener,
+                    policy_matrix.clone(),
+                    shared.clone(),
+                    shutdown_rx.clone(),
+                )
+            }),
+        );
         let h3_task = crate::supervise::spawn_critical(
             "HTTP/3 listener",
             quic::run_h3_udp_listener(quic_endpoint, quic_base, shared, shutdown_rx.clone()),
         );
 
-        let acme_task = self
-            .acme_manager
-            .as_ref()
-            .map(|mgr| {
-                crate::supervise::spawn_critical(
-                    "ACME renewal",
-                    Arc::clone(mgr).run_renewal_worker(shutdown_rx),
-                )
-            });
+        let acme_task = self.acme_manager.as_ref().map(|mgr| {
+            crate::supervise::spawn_critical(
+                "ACME renewal",
+                Arc::clone(mgr).run_renewal_worker(shutdown_rx),
+            )
+        });
 
         info!(
             %http_addr,

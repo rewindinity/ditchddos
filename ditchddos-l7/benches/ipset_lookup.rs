@@ -181,5 +181,46 @@ fn lookups(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, lookups);
+/// `asn()` alone, on lookups taken up front: every probe sits in one AS and two groups.
+fn asn_names(c: &mut Criterion) {
+    let tmp = TempDir::new().expect("tempdir");
+    let layout = DirectoryLayout::new(tmp.path());
+    layout.ensure_directories().expect("dirs");
+
+    let mut lists = Vec::new();
+    let mut groups = [String::new(), String::new()];
+    for number in 1..=256u32 {
+        let network = format!("10.{}.0.0/16\n", number - 1);
+        groups[(number % 2) as usize].push_str(&network);
+        lists.push((format!("AS{}", 64_000 + number), network));
+    }
+    groups[0].push_str("10.0.0.0/8\n");
+    lists.push(("group-hosting".into(), groups[0].clone()));
+    lists.push(("group-transit".into(), groups[1].clone()));
+    write_lists(layout.ipsets_asn_dir(), &lists);
+
+    let runtime = Runtime::new().expect("tokio runtime");
+    let manager = runtime
+        .block_on(IpSetManager::load_from_layout(&layout))
+        .expect("load generated lists");
+    let snapshot = manager.snapshot();
+    let mut rng = XorShift(0x9E37_79B9_7F4A_7C15);
+    let lookups: Vec<_> = (0..4096)
+        .map(|_| {
+            let ip = Ipv4Addr::from(0x0A00_0000 | (rng.next() as u32 & 0x00FF_FFFF));
+            snapshot.lookup(IpAddr::V4(ip))
+        })
+        .collect();
+
+    let mut cursor = 0;
+    c.bench_function("ipset_lookup/asn", |b| {
+        b.iter(|| {
+            let lookup = &lookups[cursor & 4095];
+            cursor = cursor.wrapping_add(1);
+            black_box(black_box(lookup).asn())
+        });
+    });
+}
+
+criterion_group!(benches, lookups, asn_names);
 criterion_main!(benches);

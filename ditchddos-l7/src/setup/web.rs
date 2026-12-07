@@ -92,7 +92,6 @@ struct SetupState {
 
 /// The browser wizard: until it is finished, this is all the node serves.
 pub struct SetupServer {
-    addr: SocketAddr,
     shutdown: watch::Sender<bool>,
     task: tokio::task::JoinHandle<()>,
     applied: oneshot::Receiver<Applied>,
@@ -183,17 +182,11 @@ impl SetupServer {
             }
         });
         Ok(Self {
-            addr,
             shutdown,
             task,
             applied,
             token_file,
         })
-    }
-
-    #[must_use]
-    pub const fn local_addr(&self) -> SocketAddr {
-        self.addr
     }
 
     /// Resolves once the wizard wrote its configuration, then closes the listener for good.

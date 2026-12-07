@@ -47,8 +47,6 @@ pub enum LfiRule {
 }
 
 impl LfiRule {
-    pub const ALL: [Self; 4] = [Self::Traversal, Self::Target, Self::Wrapper, Self::Nul];
-
     #[must_use]
     pub const fn rule_id(self) -> &'static str {
         match self {
@@ -93,11 +91,6 @@ impl LfiTargets {
     fn contains(&self, target: &str) -> bool {
         target.len() <= self.max_len()
             && (BUILTIN_TARGETS.contains(target) || self.extra.contains(target))
-    }
-
-    #[must_use]
-    pub fn builtin_len() -> usize {
-        BUILTIN_TARGETS.len()
     }
 }
 
@@ -412,6 +405,7 @@ pub fn scan_cookies(headers: &HeaderMap, targets: &LfiTargets) -> Option<LfiRule
     cookie_fields(headers).find_map(|value| scan(value, Placement::Value, targets))
 }
 
+#[cfg(test)]
 #[must_use]
 pub fn scan_multipart(body: &[u8], boundary: &str, targets: &LfiTargets) -> Option<LfiRule> {
     multipart_fields(body, boundary).find_map(|value| scan(value, Placement::Value, targets))
@@ -1070,6 +1064,23 @@ mod tests {
         assert_eq!(path("/blog/etc/passwd"), None);
         assert_eq!(path("/docs/etc/guide"), None);
         assert_eq!(path("/static/app.js"), None);
+    }
+
+    #[test]
+    fn a_simple_path_matches_targets_in_any_case() {
+        for raw in [
+            "/ETC/PASSWD",
+            "/Etc/Passwd/",
+            "/PROC/SELF/ENVIRON",
+            "/proc/1234/Cmdline",
+            "/TMP/sess_ABC-123",
+            "/var/lib/php/Sessions/SESS_abc",
+        ] {
+            assert_eq!(path(raw), Some(LfiRule::Target), "{raw}");
+        }
+        for raw in ["/Static/App.js", "/Blog/Etc/Passwd", "/API/v1/Users/42"] {
+            assert_eq!(path(raw), None, "{raw}");
+        }
     }
 
     #[test]

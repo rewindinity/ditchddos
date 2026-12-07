@@ -307,6 +307,71 @@ fn accept_language_picks_the_best_language_there_is() {
     assert_eq!(page_locale(AUTO, None).code(), "en");
     assert_eq!(page_locale("pl", Some("en")).code(), "pl");
     assert_eq!(page_locale("xx", None).code(), "en");
+    assert_eq!(code("xx;q=1, pl;q=0.5"), Some("pl"));
+    assert_eq!(code("pl;q=0.5, de;q=0.5"), Some("pl"));
+}
+
+#[test]
+fn quality_values_parse_as_http_defines_them() {
+    let cases = [
+        ("0", Some(0)),
+        ("0.", Some(0)),
+        ("0.5", Some(500)),
+        ("0.05", Some(50)),
+        ("0.123", Some(123)),
+        ("0.999", Some(999)),
+        ("1", Some(1000)),
+        ("1.", Some(1000)),
+        ("1.000", Some(1000)),
+        ("0.1234", None),
+        ("1.001", None),
+        ("1.5", None),
+        ("2", None),
+        ("00.5", None),
+        (".5", None),
+        ("", None),
+        ("0.a", None),
+        ("0.-1", None),
+        ("0.+1", None),
+        ("-0", None),
+        ("+1", None),
+        ("0.5 ", None),
+        ("0. 5", None),
+    ];
+    for (raw, expected) in cases {
+        assert_eq!(parse_weight(raw), expected, "{raw:?}");
+    }
+}
+
+#[test]
+fn a_domain_language_wins_over_the_global_one_and_auto_reads_the_header() {
+    let mut config = crate::config::DitchConfig {
+        page_language: "de".to_string(),
+        ..crate::config::DitchConfig::default()
+    };
+    let mut domain: crate::config::DomainConfig = serde_json::from_value(serde_json::json!({
+        "domain": "example.com",
+        "mode": { "type": "proxy", "backend_url": "http://127.0.0.1:1" }
+    }))
+    .expect("domain");
+    let polish = http::HeaderValue::from_static("pl-PL,pl;q=0.9");
+    let unreadable = http::HeaderValue::from_bytes(b"pl\xff").expect("value");
+    let code = |config: &crate::config::DitchConfig,
+                domain: Option<&crate::config::DomainConfig>,
+                accept: Option<&http::HeaderValue>| {
+        domain_page_locale(config, domain, accept).code()
+    };
+
+    assert_eq!(code(&config, None, Some(&polish)), "de");
+    assert_eq!(code(&config, Some(&domain), Some(&polish)), "de");
+    domain.challenge.page_language = Some("fr".to_string());
+    assert_eq!(code(&config, Some(&domain), Some(&polish)), "fr");
+    domain.challenge.page_language = Some(AUTO.to_string());
+    assert_eq!(code(&config, Some(&domain), Some(&polish)), "pl");
+    assert_eq!(code(&config, Some(&domain), Some(&unreadable)), "en");
+    assert_eq!(code(&config, Some(&domain), None), "en");
+    config.page_language = AUTO.to_string();
+    assert_eq!(code(&config, None, Some(&polish)), "pl");
 }
 
 #[test]

@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::any::Any;
 use std::borrow::Cow;
-use std::fmt::{self, Write as _};
+use std::fmt;
 use std::io;
 use std::net::IpAddr;
 use std::pin::Pin;
@@ -75,7 +75,50 @@ impl Ja4Transport {
 pub struct Ja4Fingerprint {
     value: String,
     client_stack: String,
-    resumed_from: Vec<String>,
+    resumed: Option<Resumed>,
+}
+
+/// What the stacks of the full handshakes a resumed hello may follow are hashed from. Only tool
+/// fingerprint rules read them, so they are hashed on first use.
+#[derive(Debug, Clone)]
+struct Resumed {
+    stable_extensions: Vec<u16>,
+    signature_algorithms: Vec<u16>,
+    stacks: std::sync::OnceLock<[String; 3]>,
+}
+
+impl Resumed {
+    fn stacks(&self, ja4_b: &str) -> &[String; 3] {
+        self.stacks.get_or_init(|| {
+            [
+                &[EXT_SESSION_TICKET][..],
+                &[EXT_PADDING],
+                &[EXT_PADDING, EXT_SESSION_TICKET],
+            ]
+            .map(|added| {
+                let mut extensions = [self.stable_extensions.as_slice(), added].concat();
+                extensions.sort_unstable();
+                let c = hash_extensions(&extensions, &self.signature_algorithms);
+                format!("{ja4_b}_{c}")
+            })
+        })
+    }
+}
+
+impl PartialEq for Resumed {
+    fn eq(&self, other: &Self) -> bool {
+        self.stable_extensions == other.stable_extensions
+            && self.signature_algorithms == other.signature_algorithms
+    }
+}
+
+impl Eq for Resumed {}
+
+impl std::hash::Hash for Resumed {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.stable_extensions.hash(state);
+        self.signature_algorithms.hash(state);
+    }
 }
 
 impl Ja4Fingerprint {
@@ -117,9 +160,18 @@ impl Ja4Fingerprint {
             .value
             .split_once('_')
             .map_or(self.value.as_str(), |(_, stack)| stack);
+        let ja4_b = self
+            .client_stack
+            .split_once('_')
+            .map_or("", |(ja4_b, _)| ja4_b);
+        let resumed = self
+            .resumed
+            .iter()
+            .flat_map(move |resumed| resumed.stacks(ja4_b))
+            .map(String::as_str);
         [sent, self.client_stack.as_str()]
             .into_iter()
-            .chain(self.resumed_from.iter().map(String::as_str))
+            .chain(resumed)
     }
 }
 
@@ -132,7 +184,7 @@ impl From<String> for Ja4Fingerprint {
         Self {
             value,
             client_stack,
-            resumed_from: Vec::new(),
+            resumed: None,
         }
     }
 }
@@ -198,7 +250,7 @@ impl ParsedClientHello {
             .filter(|&c| !is_grease_u16(c))
             .collect();
 
-        let non_grease_extensions: Vec<u16> = self
+        let mut filtered_extensions: Vec<u16> = self
             .extensions
             .iter()
             .copied()
@@ -206,7 +258,7 @@ impl ParsedClientHello {
             .collect();
 
         let cipher_count = non_grease_ciphers.len().min(99);
-        let extension_count = non_grease_extensions.len().min(99);
+        let extension_count = filtered_extensions.len().min(99);
 
         let version_code = ja4_version_code(self.effective_version);
         let sni_code = match self.sni.as_deref() {
@@ -219,16 +271,12 @@ impl ParsedClientHello {
         let ja4_b = if non_grease_ciphers.is_empty() {
             "000000000000".to_string()
         } else {
-            let ciphers_csv = join_u16_hex(&non_grease_ciphers);
-            truncated_sha256_12(ciphers_csv.as_bytes())
+            hash_lists(&[&non_grease_ciphers])
         };
 
         // JA4_c excludes SNI (0x0000) and ALPN (0x0010), sorts remaining extensions,
         // and appends signature_algorithms in wire order.
-        let mut filtered_extensions: Vec<u16> = non_grease_extensions
-            .into_iter()
-            .filter(|&ext| ext != EXT_SERVER_NAME && ext != EXT_ALPN)
-            .collect();
+        filtered_extensions.retain(|&ext| ext != EXT_SERVER_NAME && ext != EXT_ALPN);
         filtered_extensions.sort_unstable();
 
         let non_grease_sig_algs: Vec<u16> = self
@@ -248,23 +296,14 @@ impl ParsedClientHello {
         });
         let stable_c = hash_extensions(&filtered_extensions, &non_grease_sig_algs);
 
-        let resumed_from = if self.extensions.contains(&EXT_PRE_SHARED_KEY) {
-            [
-                &[EXT_SESSION_TICKET][..],
-                &[EXT_PADDING],
-                &[EXT_PADDING, EXT_SESSION_TICKET],
-            ]
-            .into_iter()
-            .map(|added| {
-                let mut extensions = [filtered_extensions.as_slice(), added].concat();
-                extensions.sort_unstable();
-                let c = hash_extensions(&extensions, &non_grease_sig_algs);
-                format!("{ja4_b}_{c}")
-            })
-            .collect()
-        } else {
-            Vec::new()
-        };
+        let resumed = self
+            .extensions
+            .contains(&EXT_PRE_SHARED_KEY)
+            .then(|| Resumed {
+                stable_extensions: filtered_extensions,
+                signature_algorithms: non_grease_sig_algs,
+                stacks: std::sync::OnceLock::new(),
+            });
 
         Ja4Fingerprint {
             value: format!(
@@ -274,7 +313,7 @@ impl ParsedClientHello {
                 alpn_code[1],
             ),
             client_stack: format!("{ja4_b}_{stable_c}"),
-            resumed_from,
+            resumed,
         }
     }
 }
@@ -284,14 +323,7 @@ fn hash_extensions(extensions: &[u16], signature_algorithms: &[u16]) -> String {
         return "000000000000".to_string();
     }
 
-    let mut raw_c = join_u16_hex(extensions);
-    if !signature_algorithms.is_empty() {
-        if !raw_c.is_empty() {
-            raw_c.push('_');
-        }
-        raw_c.push_str(&join_u16_hex(signature_algorithms));
-    }
-    truncated_sha256_12(raw_c.as_bytes())
+    hash_lists(&[extensions, signature_algorithms])
 }
 
 pub fn parse_client_hello_records(record_bytes: &[u8]) -> Result<ParsedClientHello, Ja4Error> {
@@ -542,27 +574,34 @@ fn ja4_alpn_code(first_alpn: Option<&[u8]>) -> [char; 2] {
     }
 }
 
-fn join_u16_hex(values: &[u16]) -> String {
-    if values.is_empty() {
-        return String::new();
-    }
-    let mut out = String::with_capacity(values.len() * 5 - 1);
-    for (idx, val) in values.iter().enumerate() {
-        if idx > 0 {
-            out.push(',');
-        }
-        let _ = write!(out, "{val:04x}");
-    }
-    out
-}
+const HEX: &[u8; 16] = b"0123456789abcdef";
 
-fn truncated_sha256_12(input: &[u8]) -> String {
-    let digest = Sha256::digest(input);
-    let mut hex = String::with_capacity(12);
-    for byte in &digest[..6] {
-        let _ = write!(hex, "{byte:02x}");
+/// The first 12 hex digits of the SHA-256 of the lists as JA4 writes them: each value as four hex
+/// digits, `,` between values and `_` between the lists that are not empty.
+fn hash_lists(lists: &[&[u16]]) -> String {
+    let mut sha = Sha256::new();
+    for (index, list) in lists.iter().filter(|list| !list.is_empty()).enumerate() {
+        if index > 0 {
+            sha.update(b"_");
+        }
+        for (position, value) in list.iter().enumerate() {
+            if position > 0 {
+                sha.update(b",");
+            }
+            let [high, low] = value.to_be_bytes();
+            sha.update([
+                HEX[usize::from(high >> 4)],
+                HEX[usize::from(high & 0xf)],
+                HEX[usize::from(low >> 4)],
+                HEX[usize::from(low & 0xf)],
+            ]);
+        }
     }
-    hex
+    sha.finalize()[..6]
+        .iter()
+        .flat_map(|byte| [HEX[usize::from(byte >> 4)], HEX[usize::from(byte & 0xf)]])
+        .map(char::from)
+        .collect()
 }
 
 #[inline]
@@ -636,11 +675,6 @@ impl<IO> RecordingStream<IO> {
         self.recording = false;
         std::mem::take(&mut self.recorded)
     }
-
-    #[must_use]
-    pub fn get_ref(&self) -> &IO {
-        &self.inner
-    }
 }
 
 impl<IO> AsyncRead for RecordingStream<IO>
@@ -706,7 +740,6 @@ pub struct QuicHandshakeMetadata {
     pub protocol: Option<Vec<u8>>,
     pub server_name: Option<String>,
     pub ja4: Option<Ja4Fingerprint>,
-    pub client_hello: Option<ParsedClientHello>,
 }
 
 /// Intercepts QUIC `CRYPTO` frames prior to handshake completion to extract [`Ja4Fingerprint`].
@@ -744,7 +777,6 @@ impl crypto::ServerConfig for Ja4QuicServerConfig {
             inner: inner_session,
             hs_buf: Vec::with_capacity(1536),
             capturing: true,
-            parsed_hello: None,
             ja4: None,
         })
     }
@@ -754,7 +786,6 @@ struct Ja4QuicSession {
     inner: Box<dyn crypto::Session>,
     hs_buf: Vec<u8>,
     capturing: bool,
-    parsed_hello: Option<ParsedClientHello>,
     ja4: Option<Ja4Fingerprint>,
 }
 
@@ -773,7 +804,6 @@ impl crypto::Session for Ja4QuicSession {
             protocol,
             server_name,
             ja4: self.ja4.clone(),
-            client_hello: self.parsed_hello.clone(),
         }))
     }
 
@@ -806,7 +836,6 @@ impl crypto::Session for Ja4QuicSession {
                 {
                     if let Ok(parsed) = parse_client_hello_handshake(&self.hs_buf[..total]) {
                         self.ja4 = Some(parsed.compute_ja4(Ja4Transport::Quic));
-                        self.parsed_hello = Some(parsed);
                     }
                     self.capturing = false;
                     self.hs_buf = Vec::new();
@@ -1155,5 +1184,240 @@ mod tests {
             parse_client_hello_records(&[0x17, 0x03, 0x03, 0x00, 0x01, 0x00]),
             Err(Ja4Error::NotHandshakeRecord(0x17))
         );
+    }
+    fn golden_cases() -> Vec<(&'static str, ParsedClientHello, Ja4Transport)> {
+        let fresh = canonical_hello();
+        let with = |added: &[u16]| ParsedClientHello {
+            extensions: [fresh.extensions.as_slice(), added].concat(),
+            ..fresh.clone()
+        };
+        let without = |removed: u16| ParsedClientHello {
+            extensions: fresh
+                .extensions
+                .iter()
+                .copied()
+                .filter(|&e| e != removed)
+                .collect(),
+            ..fresh.clone()
+        };
+        let grease = ParsedClientHello {
+            cipher_suites: [&[0x0a0a][..], &fresh.cipher_suites, &[0xfafa]].concat(),
+            extensions: [
+                &[0x1a1a][..],
+                &fresh.extensions,
+                &[0x2a2a, EXT_PRE_SHARED_KEY],
+            ]
+            .concat(),
+            signature_algorithms: [&[0x3a3a][..], &fresh.signature_algorithms].concat(),
+            ..fresh.clone()
+        };
+        let empty = ParsedClientHello {
+            cipher_suites: Vec::new(),
+            extensions: Vec::new(),
+            signature_algorithms: Vec::new(),
+            alpn_protocols: Vec::new(),
+            sni: None,
+            ..fresh.clone()
+        };
+        let sig_only = ParsedClientHello {
+            extensions: vec![EXT_SERVER_NAME, EXT_ALPN],
+            ..fresh.clone()
+        };
+        let ext_only = ParsedClientHello {
+            signature_algorithms: Vec::new(),
+            extensions: [fresh.extensions.as_slice(), &[EXT_PRE_SHARED_KEY]].concat(),
+            ..fresh.clone()
+        };
+        let ip = ParsedClientHello {
+            sni: Some("192.0.2.1".into()),
+            alpn_protocols: vec![b"http/1.1".to_vec()],
+            ..fresh.clone()
+        };
+        let psk_only = ParsedClientHello {
+            extensions: vec![EXT_PRE_SHARED_KEY],
+            signature_algorithms: Vec::new(),
+            ..fresh.clone()
+        };
+        vec![
+            ("fresh", fresh.clone(), Ja4Transport::Tcp),
+            ("fresh quic", fresh.clone(), Ja4Transport::Quic),
+            (
+                "openssl resumed",
+                with(&[EXT_PRE_SHARED_KEY]),
+                Ja4Transport::Tcp,
+            ),
+            (
+                "firefox resumed",
+                ParsedClientHello {
+                    extensions: [
+                        without(EXT_SESSION_TICKET).extensions.as_slice(),
+                        &[EXT_PRE_SHARED_KEY],
+                    ]
+                    .concat(),
+                    ..fresh.clone()
+                },
+                Ja4Transport::Tcp,
+            ),
+            (
+                "boringssl resumed",
+                ParsedClientHello {
+                    extensions: [
+                        without(EXT_PADDING).extensions.as_slice(),
+                        &[EXT_EARLY_DATA, EXT_PRE_SHARED_KEY],
+                    ]
+                    .concat(),
+                    ..fresh.clone()
+                },
+                Ja4Transport::Tcp,
+            ),
+            ("grease resumed", grease, Ja4Transport::Tcp),
+            ("empty", empty, Ja4Transport::Tcp),
+            ("sig algs only", sig_only, Ja4Transport::Tcp),
+            ("extensions only resumed", ext_only, Ja4Transport::Quic),
+            ("ip sni http1", ip, Ja4Transport::Tcp),
+            ("psk only", psk_only, Ja4Transport::Tcp),
+        ]
+    }
+
+    fn golden_line(hello: &ParsedClientHello, transport: Ja4Transport) -> String {
+        let ja4 = hello.compute_ja4(transport);
+        let stacks: Vec<&str> = ja4.listed_stacks().collect();
+        format!(
+            "{} {} {}",
+            ja4.as_str(),
+            ja4.client_stack(),
+            stacks.join(" ")
+        )
+    }
+
+    /// Fingerprints are stored in telemetry, operator rules and clearance cookies, so they must
+    /// not change by a byte.
+    #[test]
+    fn fingerprints_and_listed_stacks_keep_their_exact_values() {
+        let expected: &[(&str, &str)] = &[
+            (
+                "fresh",
+                "t13d1516h2_8daaf6152771_e5627efa2ab1 8daaf6152771_59204b37da4c 8daaf6152771_e5627efa2ab1 8daaf6152771_59204b37da4c",
+            ),
+            (
+                "fresh quic",
+                "q13d1516h2_8daaf6152771_e5627efa2ab1 8daaf6152771_59204b37da4c 8daaf6152771_e5627efa2ab1 8daaf6152771_59204b37da4c",
+            ),
+            (
+                "openssl resumed",
+                "t13d1517h2_8daaf6152771_6cdcb247c39b 8daaf6152771_59204b37da4c 8daaf6152771_6cdcb247c39b 8daaf6152771_59204b37da4c 8daaf6152771_f37e75b10bcc 8daaf6152771_f0f44c5491a0 8daaf6152771_e5627efa2ab1",
+            ),
+            (
+                "firefox resumed",
+                "t13d1516h2_8daaf6152771_44962037cb13 8daaf6152771_59204b37da4c 8daaf6152771_44962037cb13 8daaf6152771_59204b37da4c 8daaf6152771_f37e75b10bcc 8daaf6152771_f0f44c5491a0 8daaf6152771_e5627efa2ab1",
+            ),
+            (
+                "boringssl resumed",
+                "t13d1517h2_8daaf6152771_e4c362a1b069 8daaf6152771_59204b37da4c 8daaf6152771_e4c362a1b069 8daaf6152771_59204b37da4c 8daaf6152771_f37e75b10bcc 8daaf6152771_f0f44c5491a0 8daaf6152771_e5627efa2ab1",
+            ),
+            (
+                "grease resumed",
+                "t13d1517h2_8daaf6152771_6cdcb247c39b 8daaf6152771_59204b37da4c 8daaf6152771_6cdcb247c39b 8daaf6152771_59204b37da4c 8daaf6152771_f37e75b10bcc 8daaf6152771_f0f44c5491a0 8daaf6152771_e5627efa2ab1",
+            ),
+            (
+                "empty",
+                "t13i000000_000000000000_000000000000 000000000000_000000000000 000000000000_000000000000 000000000000_000000000000",
+            ),
+            (
+                "sig algs only",
+                "t13d1502h2_8daaf6152771_0761a685b1fa 8daaf6152771_0761a685b1fa 8daaf6152771_0761a685b1fa 8daaf6152771_0761a685b1fa",
+            ),
+            (
+                "extensions only resumed",
+                "q13d1517h2_8daaf6152771_7123b0d0b2c3 8daaf6152771_c59976f09241 8daaf6152771_7123b0d0b2c3 8daaf6152771_c59976f09241 8daaf6152771_7c297624205a 8daaf6152771_fe059a4bc117 8daaf6152771_6d807ffa2a79",
+            ),
+            (
+                "ip sni http1",
+                "t13i1516h1_8daaf6152771_e5627efa2ab1 8daaf6152771_59204b37da4c 8daaf6152771_e5627efa2ab1 8daaf6152771_59204b37da4c",
+            ),
+            (
+                "psk only",
+                "t13d1501h2_8daaf6152771_d5d54e22bb3e 8daaf6152771_000000000000 8daaf6152771_d5d54e22bb3e 8daaf6152771_000000000000 8daaf6152771_e78b541c01a9 8daaf6152771_4298e3b3ed58 8daaf6152771_abe4a087cb22",
+            ),
+        ];
+        let cases = golden_cases();
+        assert_eq!(cases.len(), expected.len());
+        for ((name, hello, transport), (expected_name, line)) in cases.iter().zip(expected) {
+            assert_eq!(name, expected_name);
+            assert_eq!(golden_line(hello, *transport), *line, "{name}");
+        }
+    }
+
+    #[test]
+    fn fingerprints_are_equal_exactly_when_they_list_the_same_stacks() {
+        use std::hash::{BuildHasher, RandomState};
+        let state = RandomState::new();
+        let cases = golden_cases();
+        for (name, hello, transport) in &cases {
+            let (one, two) = (hello.compute_ja4(*transport), hello.compute_ja4(*transport));
+            assert_eq!(one, two, "{name}");
+            assert_eq!(one.clone(), two, "{name}");
+            assert_eq!(state.hash_one(&one), state.hash_one(&two), "{name}");
+            let parsed = Ja4Fingerprint::from(one.as_str().to_owned());
+            assert_eq!(
+                parsed == one,
+                one.listed_stacks().eq(parsed.listed_stacks()),
+                "{name}"
+            );
+        }
+        for (a, (name_a, hello_a, transport_a)) in cases.iter().enumerate() {
+            for (name_b, hello_b, transport_b) in &cases[a + 1..] {
+                let (x, y) = (
+                    hello_a.compute_ja4(*transport_a),
+                    hello_b.compute_ja4(*transport_b),
+                );
+                let same = x.as_str() == y.as_str() && x.listed_stacks().eq(y.listed_stacks());
+                assert_eq!(x == y, same, "{name_a} vs {name_b}");
+            }
+        }
+    }
+
+    #[test]
+    fn list_hashes_match_hashing_the_joined_hex_text() {
+        fn joined(values: &[u16]) -> String {
+            values
+                .iter()
+                .map(|value| format!("{value:04x}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        }
+        fn oracle(extensions: &[u16], signature_algorithms: &[u16]) -> String {
+            if extensions.is_empty() && signature_algorithms.is_empty() {
+                return "000000000000".to_string();
+            }
+            let text = [joined(extensions), joined(signature_algorithms)]
+                .into_iter()
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join("_");
+            Sha256::digest(text.as_bytes())[..6]
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect()
+        }
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..3000 {
+            let list = |next: &mut dyn FnMut() -> u64| -> Vec<u16> {
+                let len = usize::try_from(next() % 24).unwrap_or(0);
+                (0..len).map(|_| (next() & 0xffff) as u16).collect()
+            };
+            let (extensions, signature_algorithms) = (list(&mut next), list(&mut next));
+            assert_eq!(
+                hash_extensions(&extensions, &signature_algorithms),
+                oracle(&extensions, &signature_algorithms),
+                "{extensions:?} {signature_algorithms:?}"
+            );
+        }
     }
 }

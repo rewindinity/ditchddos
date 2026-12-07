@@ -1,6 +1,6 @@
 [package]
 name = "ditchddos-l7"
-version = "0.0.3"
+version = "0.0.4"
 edition = "2024"
 # AtomicU64::try_update is stable since 1.95; checked by building in rust:1.95 (1.94 fails).
 rust-version = "1.95"
@@ -40,6 +40,22 @@ harness = false
 name = "crs_rules"
 harness = false
 
+[[bench]]
+name = "domain_lookup"
+harness = false
+
+[[bench]]
+name = "agent_classify"
+harness = false
+
+[[bench]]
+name = "uptime_health"
+harness = false
+
+[[bench]]
+name = "request_export"
+harness = false
+
 [dependencies]
 aho-corasick = "1.1"
 anyhow = "1.0"
@@ -50,7 +66,7 @@ brotli = "9.1"
 bytes = "1.10"
 clap = { version = "4.5", features = ["derive", "env"] }
 dashmap = "6"
-flate2 = "1.1"
+flate2 = { version = "1.1", features = ["zlib-rs"] }
 foldhash = "0.2"
 futures-util = "0.3"
 h3 = "0.0.8"
@@ -96,6 +112,10 @@ zstd = "0.14"
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 tempfile = "3.12"
 tokio = { version = "1.40", features = ["test-util"] }
+
+# PBKDF2 at 600,000 iterations takes ~1.6 s per hash unoptimized; panel tests sign in often.
+[profile.dev.package.ring]
+opt-level = 3
 
 [profile.release]
 lto = "fat"

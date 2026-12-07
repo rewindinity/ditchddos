@@ -23,6 +23,18 @@ DITCHDDOS_TEST_POSTGRES_URL=postgres://ditch:ditch@127.0.0.1/ditch \
 docker compose down          # add -v to drop the data volume
 ```
 
+`tests/postgres_tls.rs` checks `sslmode` handling against a server with TLS. The `tls` profile runs one
+on `127.0.0.1:5433`, with a certificate that names only `pg.test`, signed by a throwaway CA the script
+writes to `target/postgres-tls/`:
+
+```sh
+tests/postgres-tls-certs.sh
+docker compose --profile tls up -d --wait postgres-tls
+DITCHDDOS_TEST_POSTGRES_TLS_PORT=5433 DITCHDDOS_TEST_POSTGRES_TLS_CA=$PWD/target/postgres-tls/ca.pem \
+    cargo test --test postgres_tls -- --ignored
+docker compose --profile tls down
+```
+
 The same URL works as `telemetry.postgres_url` or `database_config_url` for a local node. A panel does not push a
 `telemetry.postgres_url` that logs in with the same role and password as its `database_config_url`
 to its workers, since that role may rewrite any node's `ditch_configs` row; give workers a telemetry

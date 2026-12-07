@@ -5,7 +5,7 @@ use crate::cluster::files::atomic_write_private;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tracing::warn;
@@ -325,11 +325,6 @@ impl ReportStore {
         for id in doomed {
             self.delete(&id);
         }
-    }
-
-    #[must_use]
-    pub fn dir(&self) -> &Path {
-        &self.dir
     }
 }
 

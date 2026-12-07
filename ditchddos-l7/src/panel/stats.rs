@@ -1,7 +1,17 @@
+use super::Panel;
+use super::api::{hours_param, non_empty, query_param};
+use super::tokens::TokenGrant;
+use crate::cluster::NodeStatus;
 use crate::config::ConfigEngine;
+use crate::ipset::parse_cidr_entry;
 use crate::postgres_tls::{PostgresConnectError, PostgresUrl};
+use crate::server::admin::{ApiResponse, Refusal, reply};
 use crate::telemetry::ensure_schema;
+use http::{Method, Request, StatusCode, Uri};
+use hyper::body::Incoming;
 use serde::Serialize;
+use serde_json::json;
+use std::net::SocketAddr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::sync::Mutex;
@@ -515,6 +525,161 @@ impl Stats {
                 asn: row.get(14),
             })
             .collect())
+    }
+}
+
+const DEFAULT_LOG_ROWS: i64 = 100;
+
+impl Panel {
+    pub(super) async fn stats_route(
+        &self,
+        method: &Method,
+        parts: &[&str],
+        req: Request<Incoming>,
+        _peer: SocketAddr,
+        grant: Option<&TokenGrant>,
+    ) -> ApiResponse {
+        match (method, parts) {
+            (&Method::GET, ["metrics", "guide"]) => reply(Ok::<_, Refusal>(self.metrics_guide())),
+            (&Method::GET, ["overview"]) => reply(Ok(self.overview(req.uri()).await)),
+            (&Method::GET, ["logs"]) => reply(self.logs(req.uri()).await),
+            (&Method::GET, ["analytics"]) => {
+                let node_wide = grant.is_none_or(|grant| !grant.is_limited());
+                reply(Ok::<_, Refusal>(self.analytics(req.uri(), node_wide).await))
+            }
+            (&Method::GET, ["traffic", "domains"]) => {
+                reply(Ok::<_, Refusal>(self.traffic_by_domain().await))
+            }
+            _ => reply(Err::<(), _>(Refusal::not_found("unknown route"))),
+        }
+    }
+
+    fn node_statuses(&self) -> Vec<NodeStatus> {
+        self.context.manager.statuses()
+    }
+
+    async fn overview(&self, uri: &Uri) -> serde_json::Value {
+        let hours = hours_param(uri);
+
+        let bans = self.bans_listed(0).await;
+        let lists = || bans.iter().filter_map(|node| node.list.as_ref());
+        let dropped_packets: u64 = lists().map(|list| list.dropped_total).sum();
+
+        let (mode, database_configured) = {
+            let config = self.context.engine.load();
+            (
+                config.telemetry.mode,
+                config.telemetry_postgres_url().is_some(),
+            )
+        };
+        let domain = non_empty(query_param(uri, "domain"));
+        let (summary, series, store) = match self.stats.overview(hours, domain.as_deref()).await {
+            Ok((summary, series)) => (Some(summary), series, json!({ "state": "connected" })),
+            Err(StatsError::NoDatabase) => (None, Vec::new(), json!({ "state": "none" })),
+            Err(err) => (
+                None,
+                Vec::new(),
+                json!({ "state": "unreachable", "error": err.to_string() }),
+            ),
+        };
+
+        json!({
+            "hours": hours,
+            "bucket_secs": super::stats::BUCKET_SECS,
+            "telemetry": { "mode": mode, "database_configured": database_configured, "store": store },
+            "summary": summary,
+            "series": series,
+            "xdp": {
+                "enforced": lists().any(|list| list.enforced),
+                "active": self.context.local.as_ref().map(|local| local.xdp_active),
+                "interfaces": lists().flat_map(|list| list.interfaces.iter()).collect::<std::collections::BTreeSet<_>>(),
+                "uncovered": lists().flat_map(|list| list.uncovered.iter()).collect::<std::collections::BTreeSet<_>>(),
+                "stale_maps": lists().any(|list| list.stale_maps),
+                "banned": lists().map(|list| list.total).sum::<u64>(),
+                "dropped_packets": dropped_packets,
+                "drops": self.drop_series(hours),
+            },
+            "nodes": self.node_statuses(),
+            "local_node": self.context.local.is_some().then(|| self.context.engine.load().node_id.clone()),
+        })
+    }
+
+    fn store_state(err: &StatsError) -> serde_json::Value {
+        match err {
+            StatsError::NoDatabase => json!({ "state": "none" }),
+            err => json!({ "state": "unreachable", "error": err.to_string() }),
+        }
+    }
+
+    /// `drops` counts XDP on the whole node, so a domain-limited token is not shown it.
+    async fn analytics(&self, uri: &Uri, node_wide: bool) -> serde_json::Value {
+        let hours = hours_param(uri);
+        let domain = non_empty(query_param(uri, "domain"));
+        let mode = self.context.engine.load().telemetry.mode;
+        let (analytics, store) = match self.stats.analytics(hours, domain.as_deref()).await {
+            Ok(analytics) => (Some(analytics), json!({ "state": "connected" })),
+            Err(err) => (None, Self::store_state(&err)),
+        };
+        json!({
+            "hours": hours,
+            "domain": domain,
+            "telemetry": { "mode": mode, "store": store },
+            "analytics": analytics,
+            "drops": node_wide.then(|| self.drop_series(hours)),
+        })
+    }
+
+    async fn traffic_by_domain(&self) -> serde_json::Value {
+        match self.stats.domain_series().await {
+            Ok(domains) => json!({
+                "bucket_secs": super::stats::BUCKET_SECS,
+                "store": { "state": "connected" },
+                "domains": domains,
+            }),
+            Err(err) => json!({
+                "bucket_secs": super::stats::BUCKET_SECS,
+                "store": Self::store_state(&err),
+                "domains": [],
+            }),
+        }
+    }
+
+    async fn logs(&self, uri: &Uri) -> Result<serde_json::Value, Refusal> {
+        let client = non_empty(query_param(uri, "ip"));
+        if let Some(client) = &client
+            && parse_cidr_entry(client).is_none()
+        {
+            return Err(Refusal::unprocessable(
+                "enter an IP address or a subnet such as 192.0.2.0/24",
+            ));
+        }
+        let action = non_empty(query_param(uri, "action"));
+
+        let filter = LogFilter {
+            domain: non_empty(query_param(uri, "domain")),
+            client,
+            path: non_empty(query_param(uri, "path")),
+            country: non_empty(query_param(uri, "country")).map(|code| code.to_ascii_uppercase()),
+            asn: non_empty(query_param(uri, "asn")).map(|raw| {
+                crate::ipset::asn_number(&raw).map_or(raw, |number| format!("AS{number}"))
+            }),
+            action,
+            rule: non_empty(query_param(uri, "rule")),
+            before_id: query_param(uri, "before").and_then(|id| id.parse().ok()),
+            limit: query_param(uri, "limit")
+                .and_then(|limit| limit.parse().ok())
+                .unwrap_or(DEFAULT_LOG_ROWS)
+                .clamp(1, MAX_LOG_ROWS),
+        };
+
+        match self.stats.logs(&filter).await {
+            Ok(rows) => Ok(json!({ "rows": rows })),
+            Err(StatsError::NoDatabase) => Err(Refusal::new(
+                StatusCode::CONFLICT,
+                "no statistics database is configured",
+            )),
+            Err(err) => Err(Refusal::new(StatusCode::BAD_GATEWAY, err.to_string())),
+        }
     }
 }
 

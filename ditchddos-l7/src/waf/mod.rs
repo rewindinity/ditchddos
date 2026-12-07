@@ -12,6 +12,7 @@ mod policy;
 mod rate_limit;
 mod scan;
 pub mod signatures;
+mod sweep;
 mod trust;
 mod under_attack;
 mod unsolved;
@@ -43,7 +44,8 @@ pub(crate) use path::PathMatcher;
 pub use path::{PathFilter, RequestPath, builtin_rule, inspect_request_line};
 pub use policy::{DomainPolicy, WafConfigError};
 pub use rate_limit::RateLimitFilter;
-pub(crate) use rate_limit::rate_bucket;
+pub(crate) use rate_limit::{rate_bucket, scope_id};
+pub(crate) use sweep::{SweepClock, off_request};
 pub use under_attack::{
     UNDER_ATTACK_API_RULE_ID, UNDER_ATTACK_NEW_RULE_ID, UNDER_ATTACK_RULE_ID, flush_ban_log,
     spawn_ban_log_flush,
@@ -323,10 +325,12 @@ impl WafEngine {
         ctx: &RequestContext,
         tier: ChallengeType,
     ) -> Option<HeaderValue> {
-        self.policies
-            .for_config(ctx.config_arc())
-            .clearance()?
-            .issue(req.headers(), ctx, tier, unix_now())
+        self.policies.load(ctx.config_arc()).clearance()?.issue(
+            req.headers(),
+            ctx,
+            tier,
+            unix_now(),
+        )
     }
 
     pub(crate) async fn verify_pow(
@@ -368,7 +372,7 @@ impl WafEngine {
         if !settings.enabled
             || domain.waf.paused
             || ctx.client().is_trusted_proxy
-            || crate::bans::is_admin_address(ctx.config(), ctx.client_ip())
+            || ctx.runtime().is_admin(ctx.client_ip())
         {
             return;
         }
@@ -472,7 +476,7 @@ impl WafEngine {
 
         let client_ip = ctx.client_ip();
         let ip_sets = self.ip_sets.as_ref().map(IpSetManager::load);
-        let compiled = self.policies.for_config(ctx.config_arc());
+        let compiled = self.policies.load(ctx.config_arc());
         let request = WafRequest {
             req,
             ctx,
@@ -557,7 +561,7 @@ impl WafEngine {
                 // a browser sent on another page's behalf would ban whoever that page chose.
                 if ban_secs > 0
                     && !ctx.client().is_trusted_proxy
-                    && !crate::bans::is_admin_address(ctx.config(), client_ip)
+                    && !ctx.runtime().is_admin(client_ip)
                     && (preset == BanPreset::RateLimit
                         || !self.spares_induced(chosen_by_another_page(req.headers()), client_ip))
                 {
@@ -678,12 +682,14 @@ impl WafEngine {
             Err(refused) => *refused,
         };
         let compiled = self.policies.for_config(ctx.config_arc());
-        let response = self.respond(&decision, &req, ctx, &compiled).unwrap_or_else(|| {
-            let mut response =
-                Response::new(crate::server::handler::full_response_body("Forbidden\n"));
-            *response.status_mut() = StatusCode::FORBIDDEN;
-            response
-        });
+        let response = self
+            .respond(&decision, &req, ctx, &compiled)
+            .unwrap_or_else(|| {
+                let mut response =
+                    Response::new(crate::server::handler::full_response_body("Forbidden\n"));
+                *response.status_mut() = StatusCode::FORBIDDEN;
+                response
+            });
         Err(Box::new((response, decision)))
     }
 }
@@ -799,36 +805,26 @@ pub(crate) fn without_body_for_head(
 /// in combinations a browser can produce. A client that sets them itself is still refused, and is
 /// spared the ban only up to [`WafEngine::spares_induced`]'s limit.
 pub(crate) fn chosen_by_another_page(headers: &http::HeaderMap) -> bool {
-    let value = |name: &str| {
-        headers
-            .get(name)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_ascii_lowercase)
-    };
-    let (Some(site), Some(mode), Some(dest)) = (
-        value("sec-fetch-site"),
-        value("sec-fetch-mode"),
-        value("sec-fetch-dest"),
-    ) else {
+    const SITE: http::HeaderName = http::HeaderName::from_static("sec-fetch-site");
+    const MODE: http::HeaderName = http::HeaderName::from_static("sec-fetch-mode");
+    const DEST: http::HeaderName = http::HeaderName::from_static("sec-fetch-dest");
+    let value = |name: &http::HeaderName| headers.get(name).and_then(|value| value.to_str().ok());
+    let (Some(site), Some(mode), Some(dest)) = (value(&SITE), value(&MODE), value(&DEST)) else {
         return false;
     };
-    let site_known = matches!(
-        site.as_str(),
-        "cross-site" | "same-site" | "same-origin" | "none"
+    let one_of =
+        |value: &str, tokens: &[&str]| tokens.iter().any(|t| value.eq_ignore_ascii_case(t));
+    let site_known = one_of(site, &["cross-site", "same-site", "same-origin", "none"]);
+    let mode_known = one_of(
+        mode,
+        &["cors", "navigate", "no-cors", "same-origin", "websocket"],
     );
-    let mode_known = matches!(
-        mode.as_str(),
-        "cors" | "navigate" | "no-cors" | "same-origin" | "websocket"
-    );
-    let navigable = matches!(
-        dest.as_str(),
-        "document" | "iframe" | "frame" | "embed" | "object"
-    );
-    if !site_known || !mode_known || (mode == "navigate") != navigable {
+    let navigable = one_of(dest, &["document", "iframe", "frame", "embed", "object"]);
+    if !site_known || !mode_known || mode.eq_ignore_ascii_case("navigate") != navigable {
         return false;
     }
-    let cross = site == "cross-site" || site == "same-site";
-    let subresource = dest != "document" && dest != "empty";
+    let cross = one_of(site, &["cross-site", "same-site"]);
+    let subresource = !one_of(dest, &["document", "empty"]);
     cross || subresource
 }
 
@@ -1242,6 +1238,102 @@ mod tests {
                 preset: BanPreset::DitchDdos,
             }]
         );
+    }
+
+    #[test]
+    fn fetch_metadata_classification_matches_the_lowercasing_oracle() {
+        fn oracle(headers: &http::HeaderMap) -> bool {
+            let value = |name: &str| {
+                headers
+                    .get(name)
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_ascii_lowercase)
+            };
+            let (Some(site), Some(mode), Some(dest)) = (
+                value("sec-fetch-site"),
+                value("sec-fetch-mode"),
+                value("sec-fetch-dest"),
+            ) else {
+                return false;
+            };
+            let site_known = matches!(
+                site.as_str(),
+                "cross-site" | "same-site" | "same-origin" | "none"
+            );
+            let mode_known = matches!(
+                mode.as_str(),
+                "cors" | "navigate" | "no-cors" | "same-origin" | "websocket"
+            );
+            let navigable = matches!(
+                dest.as_str(),
+                "document" | "iframe" | "frame" | "embed" | "object"
+            );
+            if !site_known || !mode_known || (mode == "navigate") != navigable {
+                return false;
+            }
+            let cross = site == "cross-site" || site == "same-site";
+            let subresource = dest != "document" && dest != "empty";
+            cross || subresource
+        }
+        let sites: &[Option<&[u8]>] = &[
+            None,
+            Some(b"cross-site"),
+            Some(b"Same-Site"),
+            Some(b"same-origin"),
+            Some(b"NONE"),
+            Some(b"other"),
+            Some(b""),
+            Some(b"cross-site\xff"),
+        ];
+        let modes: &[Option<&[u8]>] = &[
+            None,
+            Some(b"cors"),
+            Some(b"NAVIGATE"),
+            Some(b"no-cors"),
+            Some(b"Same-Origin"),
+            Some(b"websocket"),
+            Some(b"navigatex"),
+            Some(b"nav\xe9"),
+        ];
+        let dests: &[Option<&[u8]>] = &[
+            None,
+            Some(b"document"),
+            Some(b"IFrame"),
+            Some(b"frame"),
+            Some(b"embed"),
+            Some(b"OBJECT"),
+            Some(b"empty"),
+            Some(b"Empty"),
+            Some(b"image"),
+            Some(b"script"),
+            Some(b"\xffdocument"),
+        ];
+        let mut matched = 0;
+        for site in sites {
+            for mode in modes {
+                for dest in dests {
+                    let mut headers = http::HeaderMap::new();
+                    for (name, value) in [
+                        ("sec-fetch-site", site),
+                        ("sec-fetch-mode", mode),
+                        ("sec-fetch-dest", dest),
+                    ] {
+                        if let Some(value) = value {
+                            headers
+                                .insert(name, http::HeaderValue::from_bytes(value).expect("value"));
+                        }
+                    }
+                    let expected = oracle(&headers);
+                    matched += usize::from(expected);
+                    assert_eq!(
+                        chosen_by_another_page(&headers),
+                        expected,
+                        "{site:?} {mode:?} {dest:?}"
+                    );
+                }
+            }
+        }
+        assert!(matched > 0);
     }
 
     #[test]

@@ -13,7 +13,6 @@ use http::header::{
 use http::response::Parts;
 use http::{Method, Request, Response, Version};
 use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -84,16 +83,11 @@ impl PageRequest {
 
     fn locale(&self) -> &'static crate::i18n::Locale {
         let config = self.config();
-        let chosen = config
-            .domains
-            .get(self.domain_index)
-            .and_then(|domain| domain.challenge.page_language.as_deref())
-            .unwrap_or(&config.page_language);
-        let accept = self
-            .accept_language
-            .as_ref()
-            .and_then(|value| value.to_str().ok());
-        crate::i18n::page_locale(chosen, accept)
+        crate::i18n::domain_page_locale(
+            config,
+            config.domains.get(self.domain_index),
+            self.accept_language.as_ref(),
+        )
     }
 
     const fn is_http1(&self) -> bool {
@@ -119,10 +113,16 @@ pub struct ErrorPagesReloadReport {
     pub failed: usize,
 }
 
+/// One domain's statuses and their loaded pages.
+type DomainPages = Box<[(u16, Arc<Template>)]>;
+
 #[derive(Debug)]
 struct LoadedTemplates {
     config: Arc<DitchConfig>,
-    templates: HashMap<PathBuf, Template>,
+    /// What a request of another snapshot is served from while that snapshot loads.
+    templates: HashMap<PathBuf, Arc<Template>>,
+    /// Indexed like `config.domains`.
+    by_domain: Box<[DomainPages]>,
 }
 
 #[derive(Debug, Default)]
@@ -160,14 +160,20 @@ impl ErrorPages {
 
         let templates_dir = self.inner.templates_dir.clone();
         let source = Arc::clone(&config);
-        let loaded =
-            tokio::task::spawn_blocking(move || load_templates(&source, &templates_dir)).await;
+        let loaded = tokio::task::spawn_blocking(move || {
+            let (templates, report) = load_templates(&source, &templates_dir);
+            let by_domain = index_by_domain(&source, &templates);
+            (templates, by_domain, report)
+        })
+        .await;
 
         match loaded {
-            Ok((templates, report)) => {
-                self.inner
-                    .current
-                    .store(Some(Arc::new(LoadedTemplates { config, templates })));
+            Ok((templates, by_domain, report)) => {
+                self.inner.current.store(Some(Arc::new(LoadedTemplates {
+                    config,
+                    templates,
+                    by_domain,
+                })));
                 report
             }
             Err(err) => {
@@ -249,13 +255,22 @@ impl ErrorPages {
             self.refresh_in_background(request.config());
         }
 
-        paths
-            .get(&values.status.as_u16())
-            .and_then(|path| loaded.as_ref()?.templates.get(path))
-            .map_or_else(
-                || default_page(false, values.locale).render(values),
-                |template| template.render(values),
-            )
+        let status = values.status.as_u16();
+        let template = if is_current {
+            loaded
+                .as_ref()
+                .and_then(|loaded| loaded.by_domain.get(request.domain_index))
+                .and_then(|pages| pages.iter().find(|(code, _)| *code == status))
+                .map(|(_, template)| template)
+        } else {
+            paths
+                .get(&status)
+                .and_then(|path| loaded.as_ref()?.templates.get(path))
+        };
+        template.map_or_else(
+            || default_page(false, values.locale).render(values),
+            |template| template.render(values),
+        )
     }
 
     fn refresh_in_background(&self, config: &Arc<DitchConfig>) {
@@ -284,10 +299,27 @@ fn empty_rejection(mut parts: Parts, request: &PageRequest) -> Response<RespBody
     Response::from_parts(parts, empty_response_body())
 }
 
+fn index_by_domain(
+    config: &DitchConfig,
+    templates: &HashMap<PathBuf, Arc<Template>>,
+) -> Box<[DomainPages]> {
+    config
+        .domains
+        .iter()
+        .map(|domain| match &domain.error_pages {
+            ErrorPageConfig::CustomHtml { templates: paths } => paths
+                .iter()
+                .filter_map(|(status, path)| Some((*status, Arc::clone(templates.get(path)?))))
+                .collect(),
+            ErrorPageConfig::EmptyBody | ErrorPageConfig::DefaultTemplate { .. } => Box::default(),
+        })
+        .collect()
+}
+
 fn load_templates(
     config: &DitchConfig,
     templates_dir: &Path,
-) -> (HashMap<PathBuf, Template>, ErrorPagesReloadReport) {
+) -> (HashMap<PathBuf, Arc<Template>>, ErrorPagesReloadReport) {
     let paths: HashSet<&PathBuf> = config
         .domains
         .iter()
@@ -309,7 +341,7 @@ fn load_templates(
         let resolved = templates_dir.join(name);
         match read_template(&resolved) {
             Ok(template) => {
-                templates.insert(path.clone(), template);
+                templates.insert(path.clone(), Arc::new(template));
                 report.loaded += 1;
             }
             Err(err) => {
@@ -338,18 +370,15 @@ pub(crate) fn template_name_is_safe(name: &str) -> bool {
 }
 
 fn read_template(path: &Path) -> Result<Template, TemplateLoadError> {
-    let metadata = fs::metadata(path)?;
-    // Opening a FIFO would block the loader forever.
-    if !metadata.is_file() {
-        return Err(TemplateLoadError::NotARegularFile);
-    }
-    if metadata.len() > MAX_TEMPLATE_BYTES {
-        return Err(TemplateLoadError::TooLarge {
-            bytes: metadata.len(),
-        });
-    }
-
-    Ok(Template::parse(&fs::read_to_string(path)?))
+    use crate::cluster::files::{UnfitFile, read_regular_file};
+    let bytes = read_regular_file(path, MAX_TEMPLATE_BYTES).map_err(|err| match err {
+        UnfitFile::Io(err) => TemplateLoadError::Io(err),
+        UnfitFile::NotRegular => TemplateLoadError::NotARegularFile,
+        UnfitFile::TooLarge { bytes, .. } => TemplateLoadError::TooLarge { bytes },
+    })?;
+    let text = String::from_utf8(bytes)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    Ok(Template::parse(&text))
 }
 
 #[cfg(test)]
@@ -361,6 +390,7 @@ mod tests {
     use http::StatusCode;
     use http::header::{CONTENT_ENCODING, HOST, VARY};
     use http_body_util::BodyExt;
+    use std::fs;
     use std::time::Duration;
     use tempfile::TempDir;
 
@@ -766,6 +796,33 @@ mod tests {
         })
         .await
         .expect("the new page was never loaded");
+    }
+
+    #[tokio::test]
+    async fn while_a_new_config_loads_a_file_both_name_keeps_serving() {
+        let templates = TempDir::new().expect("templates");
+        fs::write(templates.path().join("shared.html"), "shared").expect("write");
+        fs::write(templates.path().join("old.html"), "old").expect("write");
+        let pages = ErrorPages::new(templates.path());
+        pages
+            .reload(config(custom(&[(403, "shared.html"), (429, "old.html")])))
+            .await;
+        let new_config = config(custom(&[(403, "old.html"), (429, "shared.html")]));
+        let request = page_request(&new_config, Method::GET, Version::HTTP_11);
+
+        let held = pages.inner.reload_lock.lock().await;
+        for (status, expected) in [
+            (StatusCode::FORBIDDEN, "old"),
+            (StatusCode::TOO_MANY_REQUESTS, "shared"),
+        ] {
+            assert_eq!(
+                body_text(pages.apply(rejected(status), &request)).await,
+                expected
+            );
+        }
+        let missing = body_text(pages.apply(rejected(StatusCode::BAD_GATEWAY), &request)).await;
+        assert!(missing.contains("502 Bad Gateway"), "{missing}");
+        drop(held);
     }
 
     #[tokio::test]

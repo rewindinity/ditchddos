@@ -1,4 +1,4 @@
-use super::{Exposition, metrics};
+use super::{Exposition, catalog, metrics};
 use crate::cluster::{ClusterManager, key_matches};
 use crate::config::{ConfigEngine, DitchConfig, MIN_METRICS_TOKEN_BYTES, normalize_domain};
 use crate::panel::single_cert_acceptor;
@@ -271,18 +271,14 @@ fn render_under_attack(
 ) {
     use crate::under_attack::Source;
     let active = under_attack.active();
-    out.header(
-        "ditchddos_under_attack",
-        "gauge",
-        "1 while Under Attack mode is on for the domain, by what turned it on.",
-    );
+    out.family(&catalog::UNDER_ATTACK);
     for domain in &config.domains {
         let current = active
             .get(&domain.domain)
             .map(|activation| activation.source);
         for source in [Source::Manual, Source::Auto] {
             out.sample(
-                "ditchddos_under_attack",
+                catalog::UNDER_ATTACK.name,
                 &[("domain", &domain.domain), ("source", source.as_str())],
                 i64::from(current == Some(source)),
             );
@@ -300,11 +296,7 @@ fn render_certificates(out: &mut Exposition, config: &DitchConfig, certs: &CertR
         })
         .collect();
 
-    out.header(
-        "ditchddos_certificate_expiry_timestamp_seconds",
-        "gauge",
-        "When the certificate held for the domain expires.",
-    );
+    out.family(&catalog::CERTIFICATE_EXPIRY_TIMESTAMP_SECONDS);
     for (domain, key) in &keyed {
         let Some(cert) = certs.get_exact(key) else {
             continue;
@@ -317,7 +309,7 @@ fn render_certificates(out: &mut Exposition, config: &DitchConfig, certs: &CertR
             CertSource::Custom => "custom",
         };
         out.sample(
-            "ditchddos_certificate_expiry_timestamp_seconds",
+            catalog::CERTIFICATE_EXPIRY_TIMESTAMP_SECONDS.name,
             &[("domain", domain), ("source", source)],
             cert.not_after_unix_secs(),
         );
@@ -331,26 +323,18 @@ fn render_certificates(out: &mut Exposition, config: &DitchConfig, certs: &CertR
 }
 
 fn render_bans(out: &mut Exposition, bans: &BanBackend) {
-    out.header(
-        "ditchddos_bans_active",
-        "gauge",
-        "Live bans by the preset that issued them.",
-    );
+    out.family(&catalog::BANS_ACTIVE);
     for (preset, count) in bans.live_bans_by_preset() {
         out.sample(
-            "ditchddos_bans_active",
+            catalog::BANS_ACTIVE.name,
             &[("preset", preset.as_str())],
             count,
         );
     }
 
-    out.header(
-        "ditchddos_xdp_enforced",
-        "gauge",
-        "1 while an attached XDP program drops banned addresses, 0 while L7 rejects them itself.",
-    );
+    out.family(&catalog::XDP_ENFORCED);
     out.sample(
-        "ditchddos_xdp_enforced",
+        catalog::XDP_ENFORCED.name,
         &[],
         u8::from(bans.enforced_at_l3()),
     );
@@ -365,26 +349,18 @@ fn render_bans(out: &mut Exposition, bans: &BanBackend) {
             return;
         }
     };
-    out.header(
-        "ditchddos_xdp_packets_total",
-        "counter",
-        "Packets XDP let through, since its maps were created.",
-    );
+    out.family(&catalog::XDP_PACKETS_TOTAL);
     for (slot, verdict) in XDP_PASSED_SLOTS {
         out.sample(
-            "ditchddos_xdp_packets_total",
+            catalog::XDP_PACKETS_TOTAL.name,
             &[("verdict", verdict)],
             counters[slot as usize],
         );
     }
-    out.header(
-        "ditchddos_xdp_dropped_packets_total",
-        "counter",
-        "Packets XDP dropped by preset, since its maps were created.",
-    );
+    out.family(&catalog::XDP_DROPPED_PACKETS_TOTAL);
     for (slot, preset) in XDP_DROP_SLOTS {
         out.sample(
-            "ditchddos_xdp_dropped_packets_total",
+            catalog::XDP_DROPPED_PACKETS_TOTAL.name,
             &[("preset", preset)],
             counters[usize::from(slot)],
         );
@@ -424,39 +400,25 @@ fn render_synproxy(out: &mut Exposition, maps: &crate::xdp::XdpMaps) {
             return;
         }
     };
-    for (name, help, value) in [
+    for (family, value) in [
+        (&catalog::XDP_SYNPROXY_ACTIVE, u64::from(cell.active)),
         (
-            "ditchddos_xdp_synproxy_active",
-            "1 while XDP answers SYNs to protected ports with cookies.",
-            u64::from(cell.active),
-        ),
-        (
-            "ditchddos_xdp_synproxy_kernel_support",
-            "1 when attach found bpf_sk_assign_tcp_reqsk and TC ingress, 0 in budget_only.",
+            &catalog::XDP_SYNPROXY_KERNEL_SUPPORT,
             u64::from(cell.handshake_ready),
         ),
+        (&catalog::XDP_SYNPROXY_VALIDATED_SOURCES, validated),
         (
-            "ditchddos_xdp_synproxy_validated_sources",
-            "Sources that completed a cookie handshake and skip cookies until they expire.",
-            validated,
-        ),
-        (
-            "ditchddos_xdp_quic_keyed",
-            "1 while XDP checks QUIC connection IDs against a key from this node.",
+            &catalog::XDP_QUIC_KEYED,
             u64::from(keys.iter().any(|key| *key != (0, 0))),
         ),
     ] {
-        out.header(name, "gauge", help);
-        out.sample(name, &[], value);
+        out.family(family);
+        out.sample(family.name, &[], value);
     }
-    out.header(
-        "ditchddos_xdp_synproxy_events_total",
-        "counter",
-        "SYN proxy events by kind, since its maps were created.",
-    );
+    out.family(&catalog::XDP_SYNPROXY_EVENTS_TOTAL);
     for (slot, event) in SYNPROXY_EVENTS {
         out.sample(
-            "ditchddos_xdp_synproxy_events_total",
+            catalog::XDP_SYNPROXY_EVENTS_TOTAL.name,
             &[("event", event)],
             counters[slot],
         );
@@ -470,27 +432,19 @@ fn render_cluster(out: &mut Exposition, config: &DitchConfig, cluster: &ClusterM
         .filter(|status| config.cluster.worker_nodes.contains(&status.url))
         .collect();
 
-    out.header(
-        "ditchddos_cluster_node_in_sync",
-        "gauge",
-        "1 if the worker ended the last sync round in sync.",
-    );
+    out.family(&catalog::CLUSTER_NODE_IN_SYNC);
     for status in &statuses {
         out.sample(
-            "ditchddos_cluster_node_in_sync",
+            catalog::CLUSTER_NODE_IN_SYNC.name,
             &[("node", &status.url)],
             u8::from(status.in_sync),
         );
     }
-    out.header(
-        "ditchddos_cluster_node_last_success_timestamp_seconds",
-        "gauge",
-        "When the worker last ended a sync round fully in sync.",
-    );
+    out.family(&catalog::CLUSTER_NODE_LAST_SUCCESS_TIMESTAMP_SECONDS);
     for status in &statuses {
         if let Some(at) = status.last_success_unix_secs {
             out.sample(
-                "ditchddos_cluster_node_last_success_timestamp_seconds",
+                catalog::CLUSTER_NODE_LAST_SUCCESS_TIMESTAMP_SECONDS.name,
                 &[("node", &status.url)],
                 at,
             );
@@ -548,7 +502,7 @@ mod tests {
         assert!(text.contains("ditchddos_bans_active{preset=\"manual\"} 0\n"));
         assert!(text.contains("ditchddos_xdp_enforced 0\n"));
         assert!(!text.contains("ditchddos_xdp_dropped_packets_total{"));
-        assert!(!text.contains("ditchddos_certificate_expiry_timestamp_seconds"));
+        assert!(!text.contains(catalog::CERTIFICATE_EXPIRY_TIMESTAMP_SECONDS.name));
     }
 
     fn config(change: impl FnOnce(&mut DitchConfig)) -> DitchConfig {

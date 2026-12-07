@@ -13,15 +13,16 @@ use http::header::{
 use http::{Method, Request, Response, StatusCode};
 use http_body::{Body, Frame, SizeHint};
 use http_body_util::BodyExt;
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::future::Future;
 use std::io::{self, Read};
 use std::os::unix::fs::FileExt;
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::task::{Context, Poll};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::task::JoinHandle;
 
@@ -103,7 +104,10 @@ pub fn sanitize_static_path(raw_path: &str) -> Result<SanitizedPath, StaticHostE
     })
 }
 
-fn percent_decode_utf8(raw: &str) -> Result<String, StaticHostError> {
+fn percent_decode_utf8(raw: &str) -> Result<std::borrow::Cow<'_, str>, StaticHostError> {
+    if !raw.contains('%') {
+        return Ok(std::borrow::Cow::Borrowed(raw));
+    }
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut idx = 0;
@@ -123,7 +127,9 @@ fn percent_decode_utf8(raw: &str) -> Result<String, StaticHostError> {
         }
     }
 
-    String::from_utf8(out).map_err(|_| StaticHostError::MalformedPath)
+    String::from_utf8(out)
+        .map(std::borrow::Cow::Owned)
+        .map_err(|_| StaticHostError::MalformedPath)
 }
 
 const fn decode_hex(byte: u8) -> Option<u8> {
@@ -151,6 +157,20 @@ impl StaticFileServer {
         root_dir: &Path,
         client: std::net::IpAddr,
     ) -> Response<RespBody> {
+        self.serve_encoded(req, domain_cfg, root_dir, client, false)
+            .await
+    }
+
+    /// With `gzip`, a small file goes out gzip-encoded when it qualifies for compression, from a
+    /// copy compressed once per cached file instead of once per response.
+    pub(crate) async fn serve_encoded(
+        &self,
+        req: &Request<ReqBody>,
+        domain_cfg: &DomainConfig,
+        root_dir: &Path,
+        client: std::net::IpAddr,
+        gzip: bool,
+    ) -> Response<RespBody> {
         let is_head = match *req.method() {
             Method::GET => false,
             Method::HEAD => true,
@@ -164,9 +184,9 @@ impl StaticFileServer {
 
         let key = (root_dir.to_path_buf(), sanitized);
         let found = match small_files().get(&key) {
-            Some(Some((meta, bytes))) => Found {
+            Some(Some((meta, file))) => Found {
                 meta,
-                content: Content::Whole(bytes),
+                content: Content::Whole(file),
             },
             Some(None) => return map_static_error(&StaticHostError::NotFound),
             None => {
@@ -174,9 +194,9 @@ impl StaticFileServer {
                 let (root, sanitized) = key.clone();
                 match tokio::task::spawn_blocking(move || lookup(&root, &sanitized)).await {
                     Ok(Ok(found)) => {
-                        if let Content::Whole(bytes) = &found.content {
+                        if let Content::Whole(file) = &found.content {
                             small_files()
-                                .insert(key, Some((Arc::clone(&found.meta), bytes.clone())));
+                                .insert(key, Some((Arc::clone(&found.meta), Arc::clone(file))));
                         }
                         found
                     }
@@ -205,9 +225,18 @@ impl StaticFileServer {
         }
         let not_modified = client_conditional_matches(req.headers(), &validators);
 
+        let opt = &domain_cfg.optimization;
+        let compress = match &found.content {
+            Content::Whole(file)
+                if gzip && !is_head && !not_modified && meta.len > opt.gzip_min_bytes as u64 =>
+            {
+                Some(Arc::clone(file))
+            }
+            _ => None,
+        };
         let mut resp = Response::new(match found.content {
             _ if is_head || not_modified || meta.len == 0 => empty_response_body(),
-            Content::Whole(bytes) => full_response_body(bytes),
+            Content::Whole(file) => full_response_body(file.bytes.clone()),
             Content::Stream(file) => {
                 let Some(descriptor) = crate::server::client_descriptor(client) else {
                     return plain_status_response(
@@ -221,13 +250,14 @@ impl StaticFileServer {
         let headers = resp.headers_mut();
         *headers = validators;
 
-        let opt = &domain_cfg.optimization;
         if opt.cache_enabled
             && opt.cache_ttl_secs > 0
             && let Some(file_name) = meta.name.to_str()
             && path_matches_extensions(file_name, &opt.cached_extensions)
-            && let Ok(cc) =
-                HeaderValue::from_str(&format!("public, max-age={}", opt.cache_ttl_secs))
+            && let Ok(cc) = HeaderValue::from_maybe_shared(Bytes::from(format!(
+                "public, max-age={}",
+                opt.cache_ttl_secs
+            )))
         {
             headers.insert(CACHE_CONTROL, cc);
         }
@@ -236,14 +266,53 @@ impl StaticFileServer {
             *resp.status_mut() = StatusCode::NOT_MODIFIED;
             return resp;
         }
-        headers.insert(CONTENT_TYPE, detect_mime_type(Path::new(&meta.name)));
-        headers.insert(CONTENT_LENGTH, HeaderValue::from(meta.len));
+        headers.insert(CONTENT_TYPE, meta.content_type.clone());
+        headers.insert(CONTENT_LENGTH, meta.content_length.clone());
+        if let Some(file) = compress
+            && crate::optimization::is_compressible_content_type(resp.headers())
+            && let Some(gzipped) = file.gzipped().await
+        {
+            crate::optimization::gzip::apply_gzip_response_headers(
+                resp.headers_mut(),
+                Some(gzipped.len()),
+            );
+            *resp.body_mut() = full_response_body(gzipped);
+        }
         resp
     }
 }
 
 type SmallFileKey = (PathBuf, SanitizedPath);
-type SmallFile = Option<(Arc<FileMeta>, Bytes)>;
+type SmallFile = Option<(Arc<FileMeta>, Arc<WholeFile>)>;
+
+struct WholeFile {
+    bytes: Bytes,
+    gzip: OnceLock<Bytes>,
+}
+
+impl WholeFile {
+    fn new(bytes: Bytes) -> Arc<Self> {
+        Arc::new(Self {
+            bytes,
+            gzip: OnceLock::new(),
+        })
+    }
+
+    /// `None` while the node already compresses all it allows; the response then takes the
+    /// ordinary per-response path.
+    async fn gzipped(&self) -> Option<Bytes> {
+        if let Some(done) = self.gzip.get() {
+            return Some(done.clone());
+        }
+        let compressed = crate::optimization::gzip::compress_bytes(
+            crate::optimization::CacheVariant::Gzip,
+            self.bytes.clone(),
+        )
+        .await
+        .ok()?;
+        Some(self.gzip.get_or_init(|| compressed).clone())
+    }
+}
 
 /// Files of up to one read chunk, and paths that were not found, for [`RECHECK_EVERY`], so a
 /// flood on one page or one missing path costs no trip to the blocking pool.
@@ -252,10 +321,11 @@ fn small_files() -> &'static moka::sync::Cache<SmallFileKey, SmallFile> {
     CACHE.get_or_init(|| {
         moka::sync::Cache::builder()
             .max_capacity(SMALL_FILE_CACHE_BYTES)
+            // Twice the file, to leave room for its compressed copy.
             .weigher(|(root, path): &SmallFileKey, value: &SmallFile| {
                 let bytes = root.as_os_str().len()
                     + path.rel_path.as_os_str().len()
-                    + value.as_ref().map_or(0, |(_, bytes)| bytes.len())
+                    + value.as_ref().map_or(0, |(_, file)| file.bytes.len() * 2)
                     + 128;
                 u32::try_from(bytes).unwrap_or(u32::MAX)
             })
@@ -265,7 +335,7 @@ fn small_files() -> &'static moka::sync::Cache<SmallFileKey, SmallFile> {
 }
 
 enum Content {
-    Whole(Bytes),
+    Whole(Arc<WholeFile>),
     Stream(std::fs::File),
 }
 
@@ -275,6 +345,8 @@ struct FileMeta {
     len: u64,
     etag: Option<HeaderValue>,
     last_modified: Option<HeaderValue>,
+    content_type: HeaderValue,
+    content_length: HeaderValue,
 }
 
 struct Found {
@@ -317,13 +389,15 @@ fn lookup(root: &Path, sanitized: &SanitizedPath) -> Result<Found, StaticHostErr
     let content = if len <= STATIC_READ_CHUNK_BYTES as u64 {
         let mut bytes = BytesMut::zeroed(len as usize);
         file.read_exact(&mut bytes).map_err(map_io_error)?;
-        Content::Whole(bytes.freeze())
+        Content::Whole(WholeFile::new(bytes.freeze()))
     } else {
         Content::Stream(file)
     };
 
     Ok(Found {
         meta: Arc::new(FileMeta {
+            content_type: detect_mime_type(Path::new(&name)),
+            content_length: HeaderValue::from(len),
             name,
             len,
             etag,
@@ -454,33 +528,17 @@ fn open_beneath(root: &Path, sanitized: &SanitizedPath) -> Result<Option<Opened>
 /// behind a swapped symlink follows the swap.
 #[cfg(target_os = "linux")]
 fn root_descriptor(root: &Path) -> io::Result<Arc<std::fs::File>> {
-    use std::collections::HashMap;
     use std::os::unix::fs::OpenOptionsExt;
-    use std::sync::Mutex;
-    use std::time::Instant;
 
-    type Roots = Mutex<HashMap<PathBuf, (Arc<std::fs::File>, Instant)>>;
-    static ROOTS: OnceLock<Roots> = OnceLock::new();
-    let roots = ROOTS.get_or_init(Roots::default);
-    if let Some((fd, opened)) = roots
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(root)
-        && opened.elapsed() < RECHECK_EVERY
-    {
-        return Ok(Arc::clone(fd));
-    }
-    let fd = Arc::new(
-        std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
-            .open(root)?,
-    );
-    roots
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(root.to_path_buf(), (Arc::clone(&fd), Instant::now()));
-    Ok(fd)
+    static ROOTS: RootCache<std::fs::File> = RootCache::new();
+    ROOTS.get_or_load(root, || {
+        Ok(Arc::new(
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
+                .open(root)?,
+        ))
+    })
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -562,34 +620,50 @@ fn open_without_links(
 
 /// Resolved once per [`RECHECK_EVERY`], so that a root behind a swapped symlink follows the swap.
 fn canonical_root(root: &Path) -> Result<Arc<Path>, StaticHostError> {
-    use std::collections::HashMap;
-    use std::sync::Mutex;
-    use std::time::Instant;
+    static ROOTS: RootCache<Path> = RootCache::new();
+    ROOTS.get_or_load(root, || {
+        let canonical = std::fs::canonicalize(root).map_err(map_io_error)?;
+        if !std::fs::metadata(&canonical)
+            .map_err(map_io_error)?
+            .is_dir()
+        {
+            return Err(StaticHostError::NotFound);
+        }
+        Ok(canonical.into())
+    })
+}
 
-    type Roots = Mutex<HashMap<PathBuf, (Arc<Path>, Instant)>>;
-    static ROOTS: OnceLock<Roots> = OnceLock::new();
-    let roots = ROOTS.get_or_init(Roots::default);
-    if let Some((canonical, resolved)) = roots
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(root)
-        && resolved.elapsed() < RECHECK_EVERY
-    {
-        return Ok(Arc::clone(canonical));
+/// One value per document root, loaded again after [`RECHECK_EVERY`].
+struct RootCache<T: ?Sized>(OnceLock<RwLock<Roots<T>>>);
+
+type Roots<T> = HashMap<PathBuf, (Arc<T>, Instant)>;
+
+impl<T: ?Sized> RootCache<T> {
+    const fn new() -> Self {
+        Self(OnceLock::new())
     }
-    let canonical = std::fs::canonicalize(root).map_err(map_io_error)?;
-    if !std::fs::metadata(&canonical)
-        .map_err(map_io_error)?
-        .is_dir()
-    {
-        return Err(StaticHostError::NotFound);
+
+    fn get_or_load<E>(
+        &self,
+        root: &Path,
+        load: impl FnOnce() -> Result<Arc<T>, E>,
+    ) -> Result<Arc<T>, E> {
+        let roots = self.0.get_or_init(RwLock::default);
+        if let Some((value, loaded)) = roots
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(root)
+            && loaded.elapsed() < RECHECK_EVERY
+        {
+            return Ok(Arc::clone(value));
+        }
+        let value = load()?;
+        roots
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(root.to_path_buf(), (Arc::clone(&value), Instant::now()));
+        Ok(value)
     }
-    let canonical: Arc<Path> = canonical.into();
-    roots
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(root.to_path_buf(), (Arc::clone(&canonical), Instant::now()));
-    Ok(canonical)
 }
 
 fn map_io_error(err: io::Error) -> StaticHostError {
@@ -798,7 +872,7 @@ mod tests {
 
         let fresh = find(dir.path(), "/page.html", &[]).expect("found");
         assert!(
-            matches!(&fresh.content, Content::Whole(bytes) if bytes[..] == b"<p>hello</p>"[..])
+            matches!(&fresh.content, Content::Whole(file) if file.bytes[..] == b"<p>hello</p>"[..])
         );
         let etag = fresh.meta.etag.clone().expect("etag");
         let etag = etag.to_str().expect("etag text");
@@ -824,6 +898,189 @@ mod tests {
             !not_modified(&changed, &[(IF_NONE_MATCH, etag)]),
             "a new size is a new validator"
         );
+    }
+
+    #[tokio::test]
+    async fn served_files_carry_the_same_headers_from_disk_and_from_ram() {
+        use crate::config::{DomainMode, OptimizationConfig};
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("site.css"), b"body{}").expect("write");
+        std::fs::write(dir.path().join("logo.svg"), b"<svg/>").expect("write");
+        let domain = DomainConfig {
+            domain: "static.example".to_string(),
+            mode: DomainMode::Static {
+                root_dir: dir.path().to_path_buf(),
+            },
+            protocols: Default::default(),
+            tls: Default::default(),
+            limits: Default::default(),
+            optimization: OptimizationConfig {
+                cache_enabled: true,
+                cache_ttl_secs: 600,
+                cached_extensions: vec!["css".to_string()],
+                ..OptimizationConfig::default()
+            },
+            uptime_monitor: Default::default(),
+            waf: Default::default(),
+            error_pages: Default::default(),
+            challenge: Default::default(),
+            cors: Default::default(),
+            headers: Default::default(),
+        };
+        let client: std::net::IpAddr = "198.51.100.7".parse().expect("ip");
+        let serve = |method: Method, path: &str, condition: Option<(http::HeaderName, String)>| {
+            let mut req = Request::builder().method(method).uri(path);
+            if let Some((name, value)) = condition {
+                req = req.header(name, value);
+            }
+            let req = req
+                .body(crate::server::handler::empty_response_body())
+                .expect("request");
+            let domain = &domain;
+            let root = dir.path().to_path_buf();
+            async move {
+                let resp = StaticFileServer::new()
+                    .serve(&req, domain, &root, client)
+                    .await;
+                let (parts, body) = resp.into_parts();
+                let body = body.collect().await.expect("body").to_bytes();
+                (parts.status, parts.headers, body)
+            }
+        };
+
+        let (status, first, body) = serve(Method::GET, "/site.css", None).await;
+        assert_eq!((status, &body[..]), (StatusCode::OK, &b"body{}"[..]));
+        let etag = first[ETAG].to_str().expect("etag").to_owned();
+        let names: Vec<_> = first.keys().map(http::HeaderName::as_str).collect();
+        assert_eq!(
+            names,
+            [
+                "etag",
+                "last-modified",
+                "cache-control",
+                "content-type",
+                "content-length"
+            ]
+        );
+        assert_eq!(first[CACHE_CONTROL], "public, max-age=600");
+        assert_eq!(first[CONTENT_TYPE], "text/css; charset=utf-8");
+        assert_eq!(first[CONTENT_LENGTH], "6");
+
+        let (status, again, body) = serve(Method::GET, "/site.css", None).await;
+        assert_eq!(
+            (status, &body[..], &again),
+            (StatusCode::OK, &b"body{}"[..], &first)
+        );
+
+        let (status, head, body) = serve(Method::HEAD, "/site.css", None).await;
+        assert_eq!(
+            (status, body.is_empty(), &head),
+            (StatusCode::OK, true, &first)
+        );
+
+        let (status, cached, body) = serve(
+            Method::GET,
+            "/site.css",
+            Some((http::header::IF_NONE_MATCH, etag)),
+        )
+        .await;
+        assert_eq!((status, body.is_empty()), (StatusCode::NOT_MODIFIED, true));
+        let names: Vec<_> = cached.keys().map(http::HeaderName::as_str).collect();
+        assert_eq!(names, ["etag", "last-modified", "cache-control"]);
+
+        let (status, svg, _) = serve(Method::GET, "/logo.svg", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(svg.get(CACHE_CONTROL).is_none());
+        assert_eq!(svg[CONTENT_TYPE], "image/svg+xml");
+
+        for _ in 0..2 {
+            let (status, _, _) = serve(Method::GET, "/missing.css", None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_small_file_is_gzipped_once_for_the_clients_that_take_it() {
+        use crate::config::{DomainMode, OptimizationConfig};
+        use http::header::{CONTENT_ENCODING, VARY};
+        use std::io::Read as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let css = "body { color: black; margin: 0 }\n".repeat(64);
+        std::fs::write(dir.path().join("site.css"), &css).expect("write");
+        std::fs::write(dir.path().join("tiny.css"), b"a{}").expect("write");
+        std::fs::write(dir.path().join("logo.png"), css.as_bytes()).expect("write");
+        let domain = DomainConfig {
+            domain: "gzip.example".to_string(),
+            mode: DomainMode::Static {
+                root_dir: dir.path().to_path_buf(),
+            },
+            protocols: Default::default(),
+            tls: Default::default(),
+            limits: Default::default(),
+            optimization: OptimizationConfig::default(),
+            uptime_monitor: Default::default(),
+            waf: Default::default(),
+            error_pages: Default::default(),
+            challenge: Default::default(),
+            cors: Default::default(),
+            headers: Default::default(),
+        };
+        let client: std::net::IpAddr = "198.51.100.7".parse().expect("ip");
+        let serve = |method: Method, path: &str, gzip: bool, etag: Option<String>| {
+            let mut req = Request::builder().method(method).uri(path);
+            if let Some(etag) = etag {
+                req = req.header(http::header::IF_NONE_MATCH, etag);
+            }
+            let req = req
+                .body(crate::server::handler::empty_response_body())
+                .expect("request");
+            let domain = &domain;
+            let root = dir.path().to_path_buf();
+            async move {
+                let resp = StaticFileServer::new()
+                    .serve_encoded(&req, domain, &root, client, gzip)
+                    .await;
+                let (parts, body) = resp.into_parts();
+                let body = body.collect().await.expect("body").to_bytes();
+                (parts.status, parts.headers, body)
+            }
+        };
+
+        let (status, plain, body) = serve(Method::GET, "/site.css", false, None).await;
+        assert_eq!((status, &body[..]), (StatusCode::OK, css.as_bytes()));
+        assert!(plain.get(CONTENT_ENCODING).is_none());
+        let etag = plain[ETAG].to_str().expect("etag").to_owned();
+
+        let (status, encoded, first) = serve(Method::GET, "/site.css", true, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(encoded[CONTENT_ENCODING], "gzip");
+        assert_eq!(encoded[VARY], "Accept-Encoding");
+        assert_eq!(encoded[ETAG], format!("W/{etag}"));
+        assert_eq!(encoded[CONTENT_LENGTH], first.len().to_string());
+        assert!(first.len() < css.len());
+        let mut decoded = String::new();
+        flate2::read::GzDecoder::new(&first[..])
+            .read_to_string(&mut decoded)
+            .expect("gzip");
+        assert_eq!(decoded, css);
+
+        let (_, _, second) = serve(Method::GET, "/site.css", true, None).await;
+        assert_eq!(first.as_ptr(), second.as_ptr(), "compressed once");
+
+        let (status, head, body) = serve(Method::HEAD, "/site.css", true, None).await;
+        assert_eq!((status, body.is_empty()), (StatusCode::OK, true));
+        assert!(head.get(CONTENT_ENCODING).is_none());
+
+        let (status, unchanged, body) =
+            serve(Method::GET, "/site.css", true, Some(etag.clone())).await;
+        assert_eq!((status, body.is_empty()), (StatusCode::NOT_MODIFIED, true));
+        assert!(unchanged.get(CONTENT_ENCODING).is_none());
+
+        for path in ["/tiny.css", "/logo.png"] {
+            let (status, headers, _) = serve(Method::GET, path, true, None).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(headers.get(CONTENT_ENCODING).is_none(), "{path}");
+        }
     }
 
     #[test]
@@ -852,7 +1109,9 @@ mod tests {
         for path in ["/docs", "/docs/"] {
             let index = find(dir.path(), path, &[]).expect("found");
             assert_eq!(index.meta.name, "index.html");
-            assert!(matches!(&index.content, Content::Whole(bytes) if bytes[..] == b"index"[..]));
+            assert!(
+                matches!(&index.content, Content::Whole(file) if file.bytes[..] == b"index"[..])
+            );
         }
         assert!(matches!(
             find(dir.path(), "/docs/index.html/", &[]),
@@ -887,7 +1146,7 @@ mod tests {
         for path in ["/real.txt", "/relative.txt", "/absolute.txt"] {
             let found = find(&root, path, &[]).expect(path);
             assert!(
-                matches!(&found.content, Content::Whole(bytes) if bytes[..] == b"inside"[..]),
+                matches!(&found.content, Content::Whole(file) if file.bytes[..] == b"inside"[..]),
                 "{path}"
             );
         }
@@ -909,7 +1168,7 @@ mod tests {
         symlink(&root, &swapped).expect("link");
         let through_link = find(&swapped, "/real.txt", &[]).expect("root behind a symlink");
         assert!(
-            matches!(&through_link.content, Content::Whole(bytes) if bytes[..] == b"inside"[..])
+            matches!(&through_link.content, Content::Whole(file) if file.bytes[..] == b"inside"[..])
         );
     }
 
@@ -930,7 +1189,7 @@ mod tests {
         symlink(root.join("dir"), root.join("link")).expect("link");
 
         let found = find(&root, "/link/config.json", &[]).expect("absolute link inside the root");
-        assert!(matches!(&found.content, Content::Whole(bytes) if bytes[..] == b"decoy"[..]));
+        assert!(matches!(&found.content, Content::Whole(file) if file.bytes[..] == b"decoy"[..]));
 
         std::fs::rename(root.join("dir"), root.join("moved")).expect("rename");
         symlink(&outside, root.join("dir")).expect("link");

@@ -3,7 +3,7 @@ use ditchddos_l7::config::{ChallengeType, ConfigEngine, DitchConfig, DomainConfi
 use ditchddos_l7::ipset::IpSetManager;
 use ditchddos_l7::layout::DirectoryLayout;
 use ditchddos_l7::server::L7Server;
-use ditchddos_l7::tls::{CertRegistry, load_certified_key_from_pem_bytes, ring_crypto_provider};
+use ditchddos_l7::tls::{CertRegistry, load_certified_key_from_pem_bytes};
 use ditchddos_l7::waf::{BanPreset, BanRequest, BanSink, WafEngine};
 use ditchddos_l7::{VERIFY_CAPTCHA_PATH, VERIFY_POW_PATH};
 use http::header::{
@@ -17,18 +17,19 @@ use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use quinn::crypto::rustls::QuicClientConfig;
-use rustls::RootCertStore;
-use rustls::crypto::{CryptoProvider, ring};
+use rustls::crypto::ring;
 use rustls::pki_types::{CertificateDer, ServerName};
-use sha2::{Digest, Sha256};
 use std::convert::Infallible;
 use std::fs;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use tempfile::TempDir;
-use tokio::net::{TcpListener, TcpSocket, TcpStream};
+use tokio::net::TcpListener;
 use tokio_rustls::TlsConnector;
+
+mod common;
+use common::{browser_tls, connect_from, hex_zeros, tls_config};
 
 const CLIENT_IP: &str = "127.0.0.2";
 const OTHER_IP: &str = "127.0.0.3";
@@ -181,34 +182,6 @@ impl Edge {
     }
 }
 
-fn tls_config(
-    root: &CertificateDer<'static>,
-    provider: CryptoProvider,
-    alpn: &[u8],
-) -> Arc<rustls::ClientConfig> {
-    let mut roots = RootCertStore::empty();
-    roots.add(root.clone()).expect("add root");
-    static VERSIONS: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
-    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
-        .with_protocol_versions(VERSIONS)
-        .expect("versions")
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    config.alpn_protocols = vec![alpn.to_vec()];
-    Arc::new(config)
-}
-
-fn browser_tls(root: &CertificateDer<'static>, alpn: &[u8]) -> Arc<rustls::ClientConfig> {
-    tls_config(root, Arc::unwrap_or_clone(ring_crypto_provider()), alpn)
-}
-
-async fn connect_from(source_ip: &str, addr: SocketAddr) -> TcpStream {
-    let socket = TcpSocket::new_v4().expect("socket");
-    let source: IpAddr = source_ip.parse().expect("source ip");
-    socket.bind(SocketAddr::new(source, 0)).expect("bind");
-    socket.connect(addr).await.expect("connect")
-}
-
 #[derive(Debug)]
 struct Reply {
     status: StatusCode,
@@ -267,23 +240,6 @@ struct Puzzle {
     salt: String,
     zeros: usize,
     return_to: String,
-}
-
-fn hex_zeros(salt: &str, nonce: &str) -> usize {
-    let digest = Sha256::new()
-        .chain_update(salt)
-        .chain_update(nonce)
-        .finalize();
-    let mut zeros = 0;
-    for byte in digest {
-        for nibble in [byte >> 4, byte & 0x0f] {
-            if nibble != 0 {
-                return zeros;
-            }
-            zeros += 1;
-        }
-    }
-    zeros
 }
 
 impl Puzzle {

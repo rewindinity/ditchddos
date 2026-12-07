@@ -1,6 +1,7 @@
 use crate::proxy::ProxyError;
 use crate::server::handler::{BodyError, ReqBody, RespBody};
 use crate::tls::{AcceptAnyServerCert, ring_crypto_provider, system_root_store};
+use arc_swap::ArcSwapOption;
 use bytes::Bytes;
 use http::Uri;
 use http_body::{Body, Frame, SizeHint};
@@ -496,7 +497,28 @@ impl IdleConn {
 
 struct SharedH2 {
     sender: H2SendRequest<ReqBody>,
-    last_used: Instant,
+    /// Milliseconds since `EPOCH`, so requests can mark it without a lock.
+    last_used_ms: AtomicU64,
+}
+
+static EPOCH: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+
+fn millis(at: Instant) -> u64 {
+    u64::try_from(at.saturating_duration_since(*EPOCH).as_millis()).unwrap_or(u64::MAX)
+}
+
+impl SharedH2 {
+    fn new(sender: H2SendRequest<ReqBody>) -> Arc<Self> {
+        Arc::new(Self {
+            sender,
+            last_used_ms: AtomicU64::new(millis(Instant::now())),
+        })
+    }
+
+    fn alive(&self, now_ms: u64, idle_timeout: Duration) -> bool {
+        let idle_ms = now_ms.saturating_sub(self.last_used_ms.load(Ordering::Relaxed));
+        !self.sender.is_closed() && u128::from(idle_ms) < idle_timeout.as_millis()
+    }
 }
 
 /// One client's stream on the shared HTTP/2 connection, given back when the response ends.
@@ -529,7 +551,7 @@ struct H2Shares {
 pub struct OriginPool {
     origin: UpstreamOrigin,
     idle: Mutex<VecDeque<IdleConn>>,
-    h2: Mutex<Option<SharedH2>>,
+    h2: ArcSwapOption<SharedH2>,
     h2_shares: Mutex<H2Shares>,
     /// Held while dialing an origin known to speak HTTP/2, so a burst opens one connection.
     h2_dial: tokio::sync::Mutex<()>,
@@ -541,7 +563,7 @@ impl OriginPool {
         Self {
             origin,
             idle: Mutex::new(VecDeque::new()),
-            h2: Mutex::new(None),
+            h2: ArcSwapOption::empty(),
             h2_shares: Mutex::default(),
             h2_dial: tokio::sync::Mutex::new(()),
             speaks_h2: AtomicBool::new(false),
@@ -579,12 +601,6 @@ impl OriginPool {
         })
     }
 
-    fn h2(&self) -> std::sync::MutexGuard<'_, Option<SharedH2>> {
-        self.h2
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
     fn drop_stale_front(deque: &mut VecDeque<IdleConn>, now: Instant, idle_timeout: Duration) {
         while let Some(front) = deque.front() {
             if front.usable(now, idle_timeout) {
@@ -612,21 +628,16 @@ impl OriginPool {
     }
 
     fn shared_h2(&self, idle_timeout: Duration) -> Option<H2SendRequest<ReqBody>> {
-        let mut slot = self.h2();
-        let now = Instant::now();
-        match slot.as_mut() {
-            Some(shared)
-                if !shared.sender.is_closed()
-                    && now.duration_since(shared.last_used) < idle_timeout =>
-            {
-                shared.last_used = now;
-                Some(shared.sender.clone())
-            }
-            _ => {
-                *slot = None;
-                None
-            }
+        let current = self.h2.load();
+        let shared = current.as_ref()?;
+        let now = millis(Instant::now());
+        if shared.alive(now, idle_timeout) {
+            shared.last_used_ms.store(now, Ordering::Relaxed);
+            return Some(shared.sender.clone());
         }
+        // Only the connection judged here: one dialed meanwhile stays.
+        self.h2.compare_and_swap(&*current, None);
+        None
     }
 
     /// Whether anything still refers to this origin or it holds a live connection.
@@ -641,9 +652,10 @@ impl OriginPool {
     }
 
     fn shared_h2_alive(&self, now: Instant, idle_timeout: Duration) -> bool {
-        self.h2().as_ref().is_some_and(|shared| {
-            !shared.sender.is_closed() && now.duration_since(shared.last_used) < idle_timeout
-        })
+        self.h2
+            .load()
+            .as_ref()
+            .is_some_and(|shared| shared.alive(millis(now), idle_timeout))
     }
 }
 
@@ -848,10 +860,7 @@ impl UpstreamPool {
             let _ = conn.await;
         });
         origin.speaks_h2.store(true, Ordering::Relaxed);
-        *origin.h2() = Some(SharedH2 {
-            sender: sender.clone(),
-            last_used: Instant::now(),
-        });
+        origin.h2.store(Some(SharedH2::new(sender.clone())));
         Ok((self.checked_out_h2(origin, sender, share), false))
     }
 
@@ -1043,20 +1052,8 @@ impl UpstreamPool {
 /// Only a regular file of bounded size, since the path comes from the configuration and a device
 /// or pipe there would block or never end.
 pub(crate) fn read_ca_file(path: &std::path::Path) -> Result<Vec<u8>, String> {
-    use std::io::Read;
-    let named = |err: &dyn std::fmt::Display| format!("{}: {err}", path.display());
-    let meta = std::fs::metadata(path).map_err(|err| named(&err))?;
-    if !meta.is_file() {
-        return Err(named(&"not a regular file"));
-    }
-    if meta.len() > MAX_CA_FILE_BYTES {
-        return Err(named(&format!("larger than {MAX_CA_FILE_BYTES} bytes")));
-    }
-    let mut pem = Vec::new();
-    std::fs::File::open(path)
-        .and_then(|file| file.take(MAX_CA_FILE_BYTES).read_to_end(&mut pem))
-        .map_err(|err| named(&err))?;
-    Ok(pem)
+    crate::cluster::files::read_regular_file(path, MAX_CA_FILE_BYTES)
+        .map_err(|err| format!("{}: {err}", path.display()))
 }
 
 /// A CA file is read once per process; changing it takes a restart.
@@ -1307,6 +1304,68 @@ impl<G: Unpin> Body for TrackedUpstreamBody<G> {
 #[cfg(test)]
 mod share_tests {
     use super::*;
+
+    async fn h2_sender() -> H2SendRequest<ReqBody> {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(
+            hyper::server::conn::http2::Builder::new(TokioExecutor::new()).serve_connection(
+                TokioIo::new(server_io),
+                hyper::service::service_fn(|_req| async {
+                    Ok::<_, std::convert::Infallible>(http::Response::new(http_body_util::Empty::<
+                        Bytes,
+                    >::new(
+                    )))
+                }),
+            ),
+        );
+        let (sender, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+            .handshake(TokioIo::new(client_io))
+            .await
+            .expect("handshake");
+        tokio::spawn(conn);
+        sender
+    }
+
+    #[tokio::test]
+    async fn the_shared_connection_is_reused_until_idle_and_a_stale_judgement_keeps_a_newer_one() {
+        let origin = OriginPool::new(UpstreamOrigin {
+            scheme: UpstreamScheme::Https,
+            host: "backend.example".to_string(),
+            port: 443,
+            tls: UpstreamTls::default(),
+        });
+        let idle = Duration::from_secs(60);
+        assert!(origin.shared_h2(idle).is_none(), "nothing dialed yet");
+
+        origin.h2.store(Some(SharedH2::new(h2_sender().await)));
+        assert!(origin.shared_h2(idle).is_some());
+        assert!(origin.shared_h2_alive(Instant::now(), idle));
+
+        let old = origin.h2.load_full().expect("stored");
+        old.last_used_ms.store(0, Ordering::Relaxed);
+        let expired = Instant::now() + idle;
+        assert!(!origin.shared_h2_alive(expired, idle));
+        assert!(
+            origin.shared_h2(Duration::ZERO).is_none(),
+            "an idle connection is not reused"
+        );
+        assert!(origin.h2.load().is_none(), "and is forgotten");
+
+        origin.h2.store(Some(Arc::clone(&old)));
+        let seen = origin.h2.load();
+        let newer = SharedH2::new(h2_sender().await);
+        origin.h2.store(Some(Arc::clone(&newer)));
+        origin.h2.compare_and_swap(&*seen, None);
+        assert!(
+            origin
+                .h2
+                .load()
+                .as_ref()
+                .is_some_and(|now| Arc::ptr_eq(now, &newer)),
+            "clearing what was seen leaves a newer connection"
+        );
+        assert!(origin.shared_h2(idle).is_some());
+    }
 
     #[test]
     fn a_client_holds_a_bounded_share_of_a_shared_connection_until_its_streams_end() {

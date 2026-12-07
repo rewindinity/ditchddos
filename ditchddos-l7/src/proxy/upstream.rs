@@ -149,6 +149,10 @@ impl Group {
     /// Backups serve only while no primary is up. With every backend down, the primaries are tried
     /// anyway, since refusing outright would turn a brief outage into a longer one.
     pub(crate) fn pick(&self, client: IpAddr, exclude: Option<usize>) -> Option<usize> {
+        // Every pass below ends at the only member unless it is excluded.
+        if self.members.len() == 1 {
+            return (exclude != Some(0)).then_some(0);
+        }
         let now = self.now_ms();
         let eligible = |backup: bool, healthy: bool| -> Vec<usize> {
             self.members
@@ -210,20 +214,18 @@ impl Group {
     /// Weighted rendezvous hashing: losing a backend moves only the clients that were on it.
     fn rendezvous(&self, candidates: &[usize], client: IpAddr) -> usize {
         let client = rate_bucket(client.to_canonical());
+        let score = |index: usize| {
+            let member = &self.members[index];
+            let mut hasher = DefaultHasher::new();
+            (client, &member.url).hash(&mut hasher);
+            let unit = ((hasher.finish() >> 11) as f64 + 1.0) / (1u64 << 53) as f64;
+            -unit.ln() / f64::from(member.weight)
+        };
         candidates
             .iter()
-            .copied()
-            .min_by(|&a, &b| {
-                let score = |index: usize| {
-                    let member = &self.members[index];
-                    let mut hasher = DefaultHasher::new();
-                    (client, &member.url).hash(&mut hasher);
-                    let unit = ((hasher.finish() >> 11) as f64 + 1.0) / (1u64 << 53) as f64;
-                    -unit.ln() / f64::from(member.weight)
-                };
-                score(a).total_cmp(&score(b))
-            })
-            .unwrap_or(candidates[0])
+            .map(|&index| (score(index), index))
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map_or(candidates[0], |(_, index)| index)
     }
 
     pub(crate) fn report(&self, index: usize, ok: bool) {
@@ -262,17 +264,14 @@ impl Group {
     }
 
     /// Waits up to `wait` while the backend has `max_requests_per_backend` in flight, and returns
-    /// `None` if none ended in that time.
-    pub(crate) async fn acquire(
-        self: &Arc<Self>,
-        index: usize,
-        wait: Duration,
-    ) -> Option<ActiveRequest> {
+    /// `false` if none ended in that time.
+    async fn take_slot(&self, index: usize, wait: Duration) -> bool {
         let limit = self.config.max_requests_per_backend as usize;
-        if limit == 0 {
-            return Some(self.begin(index));
-        }
         let member = &self.members[index];
+        if limit == 0 {
+            member.active.fetch_add(1, Ordering::AcqRel);
+            return true;
+        }
         let deadline = tokio::time::Instant::now() + wait;
         loop {
             let freed = member.freed.notified();
@@ -285,12 +284,19 @@ impl Group {
                 })
                 .is_ok();
             if admitted {
-                return Some(ActiveRequest {
-                    group: Arc::clone(self),
-                    index,
-                });
+                return true;
             }
-            tokio::time::timeout_at(deadline, freed).await.ok()?;
+            if tokio::time::timeout_at(deadline, freed).await.is_err() {
+                return false;
+            }
+        }
+    }
+
+    fn end(&self, index: usize) {
+        let member = &self.members[index];
+        member.active.fetch_sub(1, Ordering::AcqRel);
+        if self.config.max_requests_per_backend > 0 {
+            member.freed.notify_one();
         }
     }
 
@@ -337,11 +343,7 @@ pub(crate) struct ActiveRequest {
 
 impl Drop for ActiveRequest {
     fn drop(&mut self) {
-        let member = &self.group.members[self.index];
-        member.active.fetch_sub(1, Ordering::AcqRel);
-        if self.group.config.max_requests_per_backend > 0 {
-            member.freed.notify_one();
-        }
+        self.group.end(self.index);
     }
 }
 
@@ -349,6 +351,21 @@ impl Drop for ActiveRequest {
 pub(crate) struct ClientShare {
     group: Arc<Group>,
     client: Option<IpAddr>,
+}
+
+impl ClientShare {
+    /// A slot on backend `index` that also holds this share; the share comes back if the backend
+    /// stayed full for `wait`.
+    pub(crate) async fn acquire(self, index: usize, wait: Duration) -> Result<RequestSlot, Self> {
+        if self.group.take_slot(index, wait).await {
+            Ok(RequestSlot {
+                share: Some(self),
+                index,
+            })
+        } else {
+            Err(self)
+        }
+    }
 }
 
 impl Drop for ClientShare {
@@ -363,6 +380,30 @@ impl Drop for ClientShare {
             } else {
                 *held.get_mut() -= 1;
             }
+        }
+    }
+}
+
+/// A request on one backend, with its client share: one guard, so one `Arc<Group>` per request.
+pub(crate) struct RequestSlot {
+    /// `None` only after `release`.
+    share: Option<ClientShare>,
+    index: usize,
+}
+
+impl RequestSlot {
+    /// Frees the backend slot and keeps the client share, to try another backend.
+    pub(crate) fn release(mut self) -> ClientShare {
+        let share = self.share.take().expect("held until released");
+        share.group.end(self.index);
+        share
+    }
+}
+
+impl Drop for RequestSlot {
+    fn drop(&mut self) {
+        if let Some(share) = &self.share {
+            share.group.end(self.index);
         }
     }
 }
@@ -573,16 +614,67 @@ mod tests {
         Arc::new(Group::build(&config).expect("group"))
     }
 
+    async fn acquire(group: &Arc<Group>, index: usize, wait: Duration) -> Option<RequestSlot> {
+        let share = group.admit_client(ip("192.0.2.200")).expect("share");
+        share.acquire(index, wait).await.ok()
+    }
+
+    #[tokio::test]
+    async fn a_slot_frees_its_backend_and_its_client_share_together() {
+        let group = capped(1, 1);
+        let client = ip("198.51.100.1");
+        let active = |group: &Group| group.members[0].active.load(Ordering::Acquire);
+
+        let slot = group
+            .admit_client(client)
+            .expect("share")
+            .acquire(0, Duration::ZERO)
+            .await
+            .ok()
+            .expect("slot");
+        assert_eq!(active(&group), 1);
+        assert!(group.admit_client(client).is_none());
+
+        let share = group
+            .admit_client(ip("198.51.100.2"))
+            .expect("another client");
+        let share = share
+            .acquire(0, Duration::ZERO)
+            .await
+            .err()
+            .expect("backend full");
+        assert_eq!(active(&group), 1, "a refused slot takes nothing");
+        drop(share);
+
+        let share = slot.release();
+        assert_eq!(active(&group), 0, "release frees the backend");
+        assert!(
+            group.admit_client(client).is_none(),
+            "and keeps the client's share"
+        );
+
+        let slot = share
+            .acquire(0, Duration::ZERO)
+            .await
+            .ok()
+            .expect("slot again");
+        drop(slot);
+        assert_eq!(active(&group), 0);
+        assert!(group.clients.is_empty());
+        assert_eq!(group.counted_clients.load(Ordering::Acquire), 0);
+        assert!(group.admit_client(client).is_some());
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_full_backend_hands_its_next_free_slot_to_a_waiting_request() {
         let group = capped(1, 0);
-        let first = group.acquire(0, Duration::ZERO).await.expect("free");
+        let first = acquire(&group, 0, Duration::ZERO).await.expect("free");
 
-        assert!(group.acquire(0, Duration::from_secs(1)).await.is_none());
+        assert!(acquire(&group, 0, Duration::from_secs(1)).await.is_none());
 
         let waiting = tokio::spawn({
             let group = Arc::clone(&group);
-            async move { group.acquire(0, Duration::from_secs(5)).await.is_some() }
+            async move { acquire(&group, 0, Duration::from_secs(5)).await.is_some() }
         });
         tokio::time::sleep(Duration::from_secs(2)).await;
         drop(first);
@@ -594,7 +686,7 @@ mod tests {
     async fn an_uncapped_backend_never_waits() {
         let group = capped(0, 0);
         let held: Vec<_> =
-            futures_util::future::join_all((0..100).map(|_| group.acquire(0, Duration::ZERO)))
+            futures_util::future::join_all((0..100).map(|_| acquire(&group, 0, Duration::ZERO)))
                 .await;
 
         assert!(held.iter().all(Option::is_some));
@@ -636,6 +728,96 @@ mod tests {
             counts[group.pick(ip(client), None).expect("pick")] += 1;
         }
         counts
+    }
+
+    fn reference_pick(group: &Group, client: IpAddr, exclude: Option<usize>) -> Option<usize> {
+        let now = group.now_ms();
+        let candidates = [(false, true), (true, true), (false, false), (true, false)]
+            .into_iter()
+            .map(|(backup, healthy)| -> Vec<usize> {
+                group
+                    .members
+                    .iter()
+                    .enumerate()
+                    .filter(|&(index, member)| {
+                        Some(index) != exclude
+                            && member.backup == backup
+                            && (!healthy || group.is_up(member, now))
+                    })
+                    .map(|(index, _)| index)
+                    .collect()
+            })
+            .find(|candidates| !candidates.is_empty())?;
+        let turn = group.next.fetch_add(1, Ordering::Relaxed);
+        Some(match group.config.balancing {
+            Balancing::RoundRobin => group.weighted_turn(&candidates, turn),
+            Balancing::LeastConnections => group.least_connections(&candidates, turn),
+            Balancing::IpHash => {
+                let client = rate_bucket(client.to_canonical());
+                let score = |index: usize| {
+                    let member = &group.members[index];
+                    let mut hasher = DefaultHasher::new();
+                    (client, &member.url).hash(&mut hasher);
+                    let unit = ((hasher.finish() >> 11) as f64 + 1.0) / (1u64 << 53) as f64;
+                    -unit.ln() / f64::from(member.weight)
+                };
+                candidates
+                    .iter()
+                    .copied()
+                    .min_by(|&a, &b| score(a).total_cmp(&score(b)))
+                    .unwrap_or(candidates[0])
+            }
+        })
+    }
+
+    #[test]
+    fn picks_match_the_reference_for_every_balancer_and_health_state() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = |bound: u64| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % bound
+        };
+        let urls = ["http://a", "http://b", "http://c", "http://d", "http://e"];
+        for balancing in [
+            Balancing::RoundRobin,
+            Balancing::LeastConnections,
+            Balancing::IpHash,
+        ] {
+            for round in 0..200 {
+                let size = 1 + round % urls.len();
+                let backends: Vec<_> = urls[..size]
+                    .iter()
+                    .map(|&url| (url, 1 + next(4) as u32, next(3) == 0))
+                    .collect();
+                let (subject, reference) =
+                    (group(balancing, &backends), group(balancing, &backends));
+                for index in 0..size {
+                    let fails = next(4);
+                    let load = next(5) as usize;
+                    for group in [&subject, &reference] {
+                        for _ in 0..fails {
+                            group.report(index, false);
+                        }
+                        group.members[index].active.store(load, Ordering::Relaxed);
+                    }
+                }
+                for _ in 0..20 {
+                    let client = if next(2) == 0 {
+                        IpAddr::from([198, 51, 100, next(256) as u8])
+                    } else {
+                        IpAddr::from([0x2001, 0xdb8, next(16) as u16, 0, 0, 0, 0, 1])
+                    };
+                    let exclude = (next(3) == 0).then(|| next(size as u64) as usize);
+                    assert_eq!(
+                        subject.pick(client, exclude),
+                        reference_pick(&reference, client, exclude),
+                        "{balancing:?} {backends:?} {client} {exclude:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

@@ -1,13 +1,23 @@
 use super::Panel;
 use super::api::find_domain_index;
+use super::api::split;
+use super::api::{DomainView, certificate_file_stem, domain_view};
+use super::tokens::TokenGrant;
+use crate::cluster::files::atomic_write_private;
 use crate::config::{
     DomainConfig, MAX_RENEW_BEFORE_DAYS, PanelTlsConfig, TlsCertConfig, normalize_domain,
 };
 use crate::server::admin::Refusal;
+use crate::server::admin::{ApiResponse, read_body, reply};
 use crate::tls::RenewalStatus;
+use crate::tls::load_certified_key_from_pem_bytes;
+use http::{Method, Request, StatusCode};
+use hyper::body::Incoming;
 use rustls::sign::CertifiedKey;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::net::SocketAddr;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Serialize)]
 pub(super) struct HeldCertificate {
@@ -232,5 +242,178 @@ impl Panel {
         .await?;
         self.context.manager.request_sync();
         Ok(self.certificate_overview().await)
+    }
+}
+
+const MAX_CERT_BYTES: usize = 256 * 1024;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CertificateUpload {
+    certificate_pem: String,
+    private_key_pem: String,
+}
+
+#[derive(Debug, Serialize)]
+struct NodeCertificates {
+    node: String,
+    certificates: Option<Vec<RenewalStatus>>,
+    error: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct NodeRenewal {
+    node: String,
+    status: Option<RenewalStatus>,
+    error: Option<String>,
+}
+
+impl Panel {
+    pub(super) async fn certificates_route(
+        &self,
+        method: &Method,
+        parts: &[&str],
+        _req: Request<Incoming>,
+        _peer: SocketAddr,
+        _grant: Option<&TokenGrant>,
+    ) -> ApiResponse {
+        match (method, parts) {
+            (&Method::GET, ["certificates"]) => reply(Ok(self.certificates().await)),
+            (&Method::GET, ["tls"]) => reply(Ok::<_, Refusal>(self.certificate_overview().await)),
+            _ => reply(Err::<(), _>(Refusal::not_found("unknown route"))),
+        }
+    }
+
+    fn local_acme(&self) -> Option<&Arc<crate::tls::AcmeManager>> {
+        self.context.local.as_ref()?.refresh.acme.as_ref()
+    }
+
+    /// This node first, where it orders certificates, then every worker.
+    async fn certificates(&self) -> Vec<NodeCertificates> {
+        let local = self.local_acme().map(|acme| NodeCertificates {
+            node: self.context.engine.load().node_id.clone(),
+            certificates: Some(acme.renewal_statuses()),
+            error: None,
+        });
+        let workers = self.context.manager.certificates().await;
+        local
+            .into_iter()
+            .chain(workers.into_iter().map(|reply| {
+                let (certificates, error) = split(reply.result);
+                NodeCertificates {
+                    node: reply.url,
+                    certificates,
+                    error,
+                }
+            }))
+            .collect()
+    }
+
+    pub(super) async fn renew_certificate(&self, name: &str) -> Result<Vec<NodeRenewal>, Refusal> {
+        let config = self.context.engine.snapshot();
+        let configured = &config.domains[find_domain_index(&config, name)?];
+        if config.acme.policy_for(&configured.tls).is_none() {
+            return Err(Refusal::unprocessable(format!(
+                "{} uses a custom certificate",
+                configured.domain
+            )));
+        }
+        let domain = normalize_domain(&configured.domain).into_owned();
+
+        let local = async {
+            match self.local_acme() {
+                Some(acme) => Some(acme.renew_now(&domain).await),
+                None => None,
+            }
+        };
+        let (local, workers) = tokio::join!(local, self.context.manager.renew_certificate(&domain));
+        let local = local.map(|renewed| {
+            let (status, error) = split(renewed.map_err(|err| err.to_string()));
+            NodeRenewal {
+                node: config.node_id.clone(),
+                status,
+                error,
+            }
+        });
+        Ok(local
+            .into_iter()
+            .chain(workers.into_iter().map(|reply| {
+                let (status, error) = split(reply.result);
+                NodeRenewal {
+                    node: reply.url,
+                    status,
+                    error,
+                }
+            }))
+            .collect())
+    }
+
+    pub(super) async fn upload_certificate(
+        &self,
+        name: &str,
+        req: Request<Incoming>,
+    ) -> Result<DomainView, Refusal> {
+        let bytes = read_body(req.into_body(), MAX_CERT_BYTES).await?;
+        let upload: CertificateUpload =
+            serde_json::from_slice(&bytes).map_err(Refusal::bad_request)?;
+        load_certified_key_from_pem_bytes(
+            upload.certificate_pem.as_bytes(),
+            upload.private_key_pem.as_bytes(),
+            name,
+        )
+        .map_err(Refusal::unprocessable)?;
+
+        let config = self.context.engine.snapshot();
+        let index = find_domain_index(&config, name)?;
+        let stem = certificate_file_stem(&config.domains[index].domain);
+        let (cert_file, key_file) = (format!("{stem}.pem"), format!("{stem}.key"));
+        let dir = self.context.layout.certs_custom_dir();
+        // Configs written before the stem changed may still point another domain at these names.
+        let targets = [dir.join(&cert_file), dir.join(&key_file)];
+        let shared = config.domains.iter().enumerate().any(|(other, domain)| {
+            let TlsCertConfig::Custom {
+                cert_path,
+                key_path,
+                ..
+            } = &domain.tls
+            else {
+                return false;
+            };
+            other != index
+                && [cert_path, key_path]
+                    .into_iter()
+                    .any(|path| targets.contains(&dir.join(path)))
+        });
+        if shared {
+            return Err(Refusal::new(
+                StatusCode::CONFLICT,
+                format!("{cert_file} belongs to another domain"),
+            ));
+        }
+        atomic_write_private(&dir.join(&cert_file), upload.certificate_pem.as_bytes())
+            .map_err(Refusal::internal)?;
+        atomic_write_private(&dir.join(&key_file), upload.private_key_pem.as_bytes())
+            .map_err(Refusal::internal)?;
+
+        let applied = self
+            .edit_config(|config| {
+                let index = find_domain_index(config, name)?;
+                let sync_to_workers = matches!(
+                    config.domains[index].tls,
+                    TlsCertConfig::Custom {
+                        sync_to_workers: true,
+                        ..
+                    }
+                );
+                config.domains[index].tls = TlsCertConfig::Custom {
+                    cert_path: cert_file.into(),
+                    key_path: key_file.into(),
+                    sync_to_workers,
+                };
+                Ok(())
+            })
+            .await?;
+        let domain = &applied.domains[find_domain_index(&applied, name)?];
+        domain_view(domain, self.notifier.domain_counters(&domain.domain))
     }
 }

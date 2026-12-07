@@ -126,33 +126,22 @@ impl FirewallMaps {
         }))
     }
 
-    fn read_cell(&self) -> Result<[u8; FW_CONFIG_SIZE], XdpError> {
-        let mut bytes = [0; FW_CONFIG_SIZE];
-        self.config.lookup(&0u32.to_ne_bytes(), &mut bytes)?;
-        Ok(bytes)
-    }
-
     pub fn cell(&self) -> Result<FirewallCell, XdpError> {
-        Ok(FirewallCell::from_bytes(&self.read_cell()?))
+        Ok(FirewallCell::from_bytes(&self.config.read_slot()?))
     }
 
     /// Writes what L7 owns and keeps what attach detected. Returns `false` when nothing changed.
     fn write_cell(&self, wanted: &FirewallCell) -> Result<bool, XdpError> {
-        let current = self.read_cell()?;
-        let before = FirewallCell::from_bytes(&current);
-        let mut cell = *wanted;
-        cell.flows_ready = before.flows_ready;
-        if before.ephemeral_low != 0 {
-            cell.ephemeral_low = before.ephemeral_low;
-            cell.ephemeral_high = before.ephemeral_high;
-        }
-        let mut bytes = current;
-        cell.write_into(&mut bytes);
-        if bytes == current {
-            return Ok(false);
-        }
-        self.config.update(&0u32.to_ne_bytes(), &bytes)?;
-        Ok(true)
+        Ok(self.config.edit_slot(|bytes| {
+            let before = FirewallCell::from_bytes(bytes);
+            let mut cell = *wanted;
+            cell.flows_ready = before.flows_ready;
+            if before.ephemeral_low != 0 {
+                cell.ephemeral_low = before.ephemeral_low;
+                cell.ephemeral_high = before.ephemeral_high;
+            }
+            cell.write_into(bytes);
+        })?)
     }
 
     fn port_cells(&self) -> Result<Vec<u32>, XdpError> {
@@ -756,28 +745,31 @@ impl FirewallController {
             return None;
         }
         let controller = Arc::new(self);
-        Some(crate::supervise::spawn_critical("XDP firewall sync", async move {
-            let mut last: Option<(Instant, FirewallPlan)> = None;
-            let mut managed = false;
-            let mut ticks = tokio::time::interval(TICK);
-            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                ticks.tick().await;
-                let tick = Arc::clone(&controller);
-                let previous = last.take();
-                match tokio::task::spawn_blocking(move || tick.tick(previous, managed)).await {
-                    Ok(Ok((next, now_managed))) => {
-                        last = next;
-                        managed = now_managed;
-                    }
-                    Ok(Err(err)) => warn!(%err, "Failed to update the XDP firewall"),
-                    Err(err) => {
-                        warn!(%err, "The XDP firewall task failed");
-                        return;
+        Some(crate::supervise::spawn_critical(
+            "XDP firewall sync",
+            async move {
+                let mut last: Option<(Instant, FirewallPlan)> = None;
+                let mut managed = false;
+                let mut ticks = tokio::time::interval(TICK);
+                ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    ticks.tick().await;
+                    let tick = Arc::clone(&controller);
+                    let previous = last.take();
+                    match tokio::task::spawn_blocking(move || tick.tick(previous, managed)).await {
+                        Ok(Ok((next, now_managed))) => {
+                            last = next;
+                            managed = now_managed;
+                        }
+                        Ok(Err(err)) => warn!(%err, "Failed to update the XDP firewall"),
+                        Err(err) => {
+                            warn!(%err, "The XDP firewall task failed");
+                            return;
+                        }
                     }
                 }
-            }
-        }))
+            },
+        ))
     }
 
     fn tick(

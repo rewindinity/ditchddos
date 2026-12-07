@@ -1,6 +1,7 @@
 use crate::ipset::parse_cidr_entry;
 use ip_network::IpNetwork;
 use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::HashSet;
 use std::fmt;
 use std::net::IpAddr;
 
@@ -200,6 +201,19 @@ impl Default for FirewallConfig {
     }
 }
 
+impl FirewallRule {
+    /// Every field but the comment, destructured so that a new field cannot be left out.
+    fn key(&self) -> (FirewallProto, PortRange, &[String]) {
+        let Self {
+            proto,
+            ports,
+            sources,
+            comment: _,
+        } = self;
+        (*proto, *ports, sources)
+    }
+}
+
 impl FirewallConfig {
     /// Filtering applies: a blocking mode with an SSH port to keep open.
     #[must_use]
@@ -235,20 +249,13 @@ impl FirewallConfig {
         {
             return true;
         }
-        let without_comments = |rules: &[FirewallRule]| -> Vec<FirewallRule> {
-            rules
-                .iter()
-                .map(|rule| FirewallRule {
-                    comment: String::new(),
-                    ..rule.clone()
-                })
-                .collect()
+        let missing_from = |kept: &[FirewallRule], from: &[FirewallRule]| {
+            let kept: HashSet<_> = kept.iter().map(FirewallRule::key).collect();
+            from.iter().any(|rule| !kept.contains(&rule.key()))
         };
-        let before = without_comments(&self.rules);
-        let after = without_comments(&next.rules);
         match next.mode {
-            FirewallMode::AllowSelected => before.iter().any(|rule| !after.contains(rule)),
-            FirewallMode::DenySelected => after.iter().any(|rule| !before.contains(rule)),
+            FirewallMode::AllowSelected => missing_from(&next.rules, &self.rules),
+            FirewallMode::DenySelected => missing_from(&self.rules, &next.rules),
             FirewallMode::NoBlock => false,
         }
     }
@@ -273,11 +280,10 @@ impl AlwaysOpen {
     }
 }
 
-fn parsed_sources(sources: &[String]) -> Vec<IpNetwork> {
+fn parsed_sources(sources: &[String]) -> impl Iterator<Item = IpNetwork> {
     sources
         .iter()
         .filter_map(|source| parse_cidr_entry(source.trim()))
-        .collect()
 }
 
 /// What the datapath decides for a new connection from `source` to `port`, with `open` as L7
@@ -297,12 +303,11 @@ pub fn would_pass(
     if always.contains(&port) || firewall.ssh_port == Some(port) && tcp {
         return true;
     }
-    let admin = parsed_sources(&firewall.admin_networks);
     let mapped = match source {
         IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(source, IpAddr::V4),
         IpAddr::V4(_) => source,
     };
-    if admin.iter().any(|network| network.contains(mapped)) {
+    if parsed_sources(&firewall.admin_networks).any(|network| network.contains(mapped)) {
         return true;
     }
     let listed = firewall.rules.iter().any(|rule| {
@@ -312,9 +317,7 @@ pub fn would_pass(
             rule.proto.udp()
         }) && rule.ports.contains(port)
             && (rule.sources.is_empty()
-                || parsed_sources(&rule.sources)
-                    .iter()
-                    .any(|network| network.contains(mapped)))
+                || parsed_sources(&rule.sources).any(|network| network.contains(mapped)))
     });
     match firewall.mode {
         FirewallMode::AllowSelected => listed,
@@ -869,6 +872,64 @@ mod tests {
         deny_more.rules.push(rule(FirewallProto::Udp, "53", &[]));
         assert!(deny.is_stricter(&deny_more));
         assert!(!deny_more.is_stricter(&deny));
+    }
+
+    #[test]
+    fn unparsable_sources_are_skipped_and_order_or_repeats_never_tighten() {
+        let open = AlwaysOpen::default();
+        let mut allow = enforced(
+            FirewallMode::AllowSelected,
+            vec![
+                rule(FirewallProto::Tcp, "3306", &["junk", " 10.9.0.0/16 "]),
+                rule(FirewallProto::Tcp, "5432", &["junk"]),
+            ],
+        );
+        allow.admin_networks = vec!["nowhere".into(), " 198.51.100.0/24 ".into()];
+        let pass = |firewall: &FirewallConfig, source: &str, port| {
+            would_pass(firewall, &open, source.parse().unwrap(), port, true)
+        };
+        assert!(pass(&allow, "198.51.100.4", 9));
+        assert!(pass(&allow, "::ffff:198.51.100.4", 9));
+        assert!(!pass(&allow, "198.51.101.4", 9));
+        assert!(pass(&allow, "10.9.1.1", 3306));
+        assert!(pass(&allow, "::ffff:10.9.1.1", 3306));
+        assert!(!pass(&allow, "10.10.0.1", 3306));
+        assert!(!pass(&allow, "10.9.1.1", 5432));
+        assert!(!would_pass(
+            &allow,
+            &open,
+            "10.9.1.1".parse().unwrap(),
+            3306,
+            false
+        ));
+
+        let (a, b) = (
+            rule(FirewallProto::Tcp, "80", &["10.0.0.0/8"]),
+            rule(FirewallProto::Udp, "53", &[]),
+        );
+        for mode in [FirewallMode::AllowSelected, FirewallMode::DenySelected] {
+            let first = enforced(mode, vec![a.clone(), b.clone()]);
+            let reordered = enforced(mode, vec![b.clone(), a.clone(), b.clone()]);
+            assert!(!first.is_stricter(&reordered), "{mode:?}");
+            assert!(!reordered.is_stricter(&first), "{mode:?}");
+        }
+        let allow = enforced(FirewallMode::AllowSelected, vec![a.clone()]);
+        let narrowed = enforced(
+            FirewallMode::AllowSelected,
+            vec![rule(FirewallProto::Tcp, "80", &["10.1.0.0/16"])],
+        );
+        assert!(allow.is_stricter(&narrowed));
+        let moved = enforced(
+            FirewallMode::AllowSelected,
+            vec![rule(FirewallProto::TcpUdp, "80", &["10.0.0.0/8"])],
+        );
+        assert!(allow.is_stricter(&moved));
+        let deny = enforced(FirewallMode::DenySelected, vec![a]);
+        let ported = enforced(
+            FirewallMode::DenySelected,
+            vec![rule(FirewallProto::Tcp, "81", &["10.0.0.0/8"])],
+        );
+        assert!(deny.is_stricter(&ported));
     }
 
     #[test]

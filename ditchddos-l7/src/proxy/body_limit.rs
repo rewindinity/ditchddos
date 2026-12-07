@@ -14,6 +14,9 @@ use std::time::Duration;
 use tokio::sync::Notify;
 use tokio::time::{Instant, Sleep};
 
+pub(crate) const BODY_LIMIT_RULE_ID: &str = "body-size-limit";
+pub(crate) const INVALID_LENGTH_RULE_ID: &str = "invalid-content-length";
+
 const INLINE_PREFETCH_CAP: usize = 64 * 1024;
 
 /// The slowest a whole body may arrive: after `grace`, at least `min_rate_bytes` a second on
@@ -104,6 +107,27 @@ pub enum ContentLengthVerdict {
     Valid(Option<u64>),
     TooLarge { declared: u64, limit: u64 },
     Invalid,
+}
+
+impl ContentLengthVerdict {
+    /// The checked length, or the status, body and rule id of the answer that refuses it.
+    pub(crate) const fn length_or_refusal(
+        self,
+    ) -> Result<Option<u64>, (http::StatusCode, &'static str, &'static str)> {
+        match self {
+            Self::Valid(len) => Ok(len),
+            Self::TooLarge { .. } => Err((
+                http::StatusCode::PAYLOAD_TOO_LARGE,
+                "Payload Too Large\n",
+                BODY_LIMIT_RULE_ID,
+            )),
+            Self::Invalid => Err((
+                http::StatusCode::BAD_REQUEST,
+                "Invalid Content-Length header\n",
+                INVALID_LENGTH_RULE_ID,
+            )),
+        }
+    }
 }
 
 /// Validates `Content-Length` headers (rejecting conflicting values to prevent CL.CL smuggling)

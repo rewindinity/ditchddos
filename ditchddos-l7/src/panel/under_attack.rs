@@ -1,10 +1,16 @@
 use super::Panel;
 use super::activity::ActivityKind;
+use super::api::json_body;
+use super::tokens::TokenGrant;
 use crate::challenge::unix_now;
 use crate::server::admin::Refusal;
+use crate::server::admin::{ApiResponse, reply};
 use crate::under_attack::{ALL_DOMAINS, Scope, Switch, settings_for};
+use http::{Method, Request};
+use hyper::body::Incoming;
 use serde::Deserialize;
 use serde_json::json;
+use std::net::SocketAddr;
 
 /// A month: past that, `null` (until turned off) says what is meant.
 const MAX_FOR_SECS: u64 = 30 * 86_400;
@@ -162,5 +168,29 @@ fn duration_words(secs: u64) -> String {
         s if s % 3600 == 0 => format!("{} h", s / 3600),
         s if s % 60 == 0 => format!("{} min", s / 60),
         s => format!("{s} s"),
+    }
+}
+
+impl Panel {
+    pub(super) async fn under_attack_route(
+        &self,
+        method: &Method,
+        parts: &[&str],
+        req: Request<Incoming>,
+        _peer: SocketAddr,
+        _grant: Option<&TokenGrant>,
+    ) -> ApiResponse {
+        match (method, parts) {
+            (&Method::GET, ["under-attack"]) => reply(Ok::<_, Refusal>(self.under_attack_view())),
+            (&Method::POST, ["under-attack"]) => match json_body(req).await {
+                Ok(switch) => reply(self.switch_under_attack(None, switch).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::PUT, ["under-attack", "settings"]) => match json_body(req).await {
+                Ok(settings) => reply(self.save_under_attack_settings(settings).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            _ => reply(Err::<(), _>(Refusal::not_found("unknown route"))),
+        }
     }
 }

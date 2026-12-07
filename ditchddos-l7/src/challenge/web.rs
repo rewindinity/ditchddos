@@ -50,7 +50,7 @@ pub(super) fn return_path(req: &Request<ReqBody>) -> &str {
         .unwrap_or("/")
 }
 
-pub(super) fn escape_html(raw: &str) -> Cow<'_, str> {
+pub(crate) fn escape_html(raw: &str) -> Cow<'_, str> {
     if !raw.contains(['&', '<', '>', '"', '\'']) {
         return Cow::Borrowed(raw);
     }
@@ -204,16 +204,8 @@ pub(super) async fn read_post_form(
     })
 }
 
-/// The domain's page language, else the global one; `auto` follows `Accept-Language`.
 pub(crate) fn page_locale(ctx: &RequestContext, headers: &HeaderMap) -> &'static Locale {
-    let chosen = ctx
-        .domain()
-        .and_then(|domain| domain.challenge.page_language.as_deref())
-        .unwrap_or(&ctx.config().page_language);
-    let accept = headers
-        .get(ACCEPT_LANGUAGE)
-        .and_then(|value| value.to_str().ok());
-    crate::i18n::page_locale(chosen, accept)
+    crate::i18n::domain_page_locale(ctx.config(), ctx.domain(), headers.get(ACCEPT_LANGUAGE))
 }
 
 /// A translation, ready to go between HTML tags; never into an attribute.

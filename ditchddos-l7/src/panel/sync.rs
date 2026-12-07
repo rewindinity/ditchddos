@@ -156,7 +156,8 @@ impl Panel {
                 "none of these scopes is held",
             ));
         }
-        let before = self.context.engine.snapshot();
+        let edit = self.context.engine.edit().await;
+        let before = edit.current();
         let merged = scopes::apply(&before, &held.config, &taking, &mut state, &held.source)
             .map_err(Refusal::unprocessable)?;
         let rest: Vec<SyncScope> = held
@@ -179,12 +180,8 @@ impl Panel {
                 scopes::join_scopes(&taking)
             )),
         );
-        let applied = self
-            .context
-            .engine
-            .save(merged)
-            .await
-            .map_err(Refusal::internal)?;
+        let applied = edit.save(merged).await.map_err(Refusal::internal)?;
+        drop(edit);
         if let Some(local) = &self.context.local {
             local.refresh.refresh(Arc::clone(&applied)).await;
         }

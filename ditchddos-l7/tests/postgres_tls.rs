@@ -1,6 +1,7 @@
 //! Needs a PostgreSQL with `ssl = on` whose certificate names only `pg.test`, reached on
-//! `127.0.0.1:$DITCHDDOS_TEST_POSTGRES_TLS_PORT` as user `ditch`, and the CA that signed it in
-//! `$DITCHDDOS_TEST_POSTGRES_TLS_CA`, so these are `#[ignore]`d.
+//! `127.0.0.1:$DITCHDDOS_TEST_POSTGRES_TLS_PORT` as user `ditch` with password `ditch`, and the CA
+//! that signed it in `$DITCHDDOS_TEST_POSTGRES_TLS_CA`, so these are `#[ignore]`d. The `tls` profile
+//! of `compose.yaml` provides one (`docs/building.md`).
 
 use ditchddos_l7::postgres_tls::{PgSslMode, PostgresUrl};
 use std::path::PathBuf;
@@ -37,13 +38,14 @@ async fn verify_full_checks_the_name_and_verify_ca_only_the_chain() {
     let ca = ca.display();
 
     let by_name = format!(
-        "host=pg.test hostaddr=127.0.0.1 port={port} user=ditch dbname=postgres sslmode=verify-full sslrootcert={ca}"
+        "host=pg.test hostaddr=127.0.0.1 port={port} user=ditch password=ditch dbname=postgres sslmode=verify-full sslrootcert={ca}"
     );
     let by_address = format!(
-        "host=127.0.0.1 port={port} user=ditch dbname=postgres sslmode=verify-full sslrootcert={ca}"
+        "host=127.0.0.1 port={port} user=ditch password=ditch dbname=postgres sslmode=verify-full sslrootcert={ca}"
     );
-    let chain_only =
-        format!("postgres://ditch@127.0.0.1:{port}/postgres?sslmode=verify-ca&sslrootcert={ca}");
+    let chain_only = format!(
+        "postgres://ditch:ditch@127.0.0.1:{port}/postgres?sslmode=verify-ca&sslrootcert={ca}"
+    );
 
     assert_eq!(encrypted(&by_name).await, Ok(true));
     assert!(
@@ -63,13 +65,13 @@ async fn an_untrusted_server_is_refused_unless_verification_is_waived() {
     std::fs::write(&wrong, other_ca.cert.pem()).expect("write");
 
     let system_roots = format!(
-        "host=pg.test hostaddr=127.0.0.1 port={port} user=ditch dbname=postgres sslmode=verify-full"
+        "host=pg.test hostaddr=127.0.0.1 port={port} user=ditch password=ditch dbname=postgres sslmode=verify-full"
     );
     let wrong_ca = format!(
-        "host=127.0.0.1 port={port} user=ditch dbname=postgres sslmode=verify-ca sslrootcert={}",
+        "host=127.0.0.1 port={port} user=ditch password=ditch dbname=postgres sslmode=verify-ca sslrootcert={}",
         wrong.display()
     );
-    let require = format!("postgres://ditch@127.0.0.1:{port}/postgres?sslmode=require");
+    let require = format!("postgres://ditch:ditch@127.0.0.1:{port}/postgres?sslmode=require");
 
     assert!(encrypted(&system_roots).await.is_err());
     assert!(encrypted(&wrong_ca).await.is_err());
@@ -80,8 +82,8 @@ async fn an_untrusted_server_is_refused_unless_verification_is_waived() {
 #[ignore = "needs DITCHDDOS_TEST_POSTGRES_TLS_PORT and DITCHDDOS_TEST_POSTGRES_TLS_CA"]
 async fn loopback_prefers_tls_and_only_an_explicit_disable_turns_it_off() {
     let (port, _) = server();
-    let default = format!("postgres://ditch@127.0.0.1:{port}/postgres");
-    let disabled = format!("postgres://ditch@127.0.0.1:{port}/postgres?sslmode=disable");
+    let default = format!("postgres://ditch:ditch@127.0.0.1:{port}/postgres");
+    let disabled = format!("postgres://ditch:ditch@127.0.0.1:{port}/postgres?sslmode=disable");
 
     assert_eq!(
         PostgresUrl::parse(&default).expect("url").ssl_mode(),

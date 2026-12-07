@@ -11,7 +11,6 @@ pub(crate) trait Word: Copy + Ord + std::fmt::Debug {
     fn diff(self, smaller: Self) -> Self;
     fn leading_zeros(self) -> u32;
     fn checked_add_pow2(self, bits: u32) -> Option<Self>;
-    fn to_be_bytes_vec(self) -> Vec<u8>;
 }
 
 macro_rules! word {
@@ -40,9 +39,6 @@ macro_rules! word {
                     return None;
                 }
                 self.checked_add(1 << bits)
-            }
-            fn to_be_bytes_vec(self) -> Vec<u8> {
-                self.to_be_bytes().to_vec()
             }
         }
     };
@@ -149,6 +145,7 @@ impl RangeSet {
         subtract(&mut self.v4, &other.v4) + subtract(&mut self.v6, &other.v6)
     }
 
+    #[cfg(test)]
     pub fn remove_network(&mut self, network: IpNetwork) -> usize {
         self.subtract(&Self::from_networks([network]))
     }
@@ -163,16 +160,19 @@ impl RangeSet {
         }
     }
 
+    #[cfg(test)]
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.v4.is_empty() && self.v6.is_empty()
     }
 
+    #[cfg(test)]
     pub fn v4_ranges(&mut self) -> &[(u32, u32)] {
         self.normalize();
         &self.v4
     }
 
+    #[cfg(test)]
     pub fn v6_ranges(&mut self) -> &[(u128, u128)] {
         self.normalize();
         &self.v6
@@ -219,41 +219,26 @@ impl RangeSet {
         }
     }
 
-    /// Requires a normalized set.
-    #[must_use]
-    pub fn overlaps(&self, network: IpNetwork) -> bool {
-        debug_assert!(self.normalized);
-        match network {
-            IpNetwork::V4(network) => {
-                let (start, end) = v4_bounds(network);
-                covers(&self.v4, start, end)
-            }
-            IpNetwork::V6(network) => {
-                let (start, end) = v6_bounds(network);
-                covers(&self.v6, start, end)
-            }
-        }
-    }
-
     /// Identifies the set's content independently of how it was listed.
     pub fn digest(&mut self) -> String {
         use sha2::{Digest, Sha256};
+        use std::fmt::Write as _;
         self.normalize();
         let mut hasher = Sha256::new();
         for &(start, end) in &self.v4 {
-            hasher.update(start.to_be_bytes_vec());
-            hasher.update(end.to_be_bytes_vec());
+            hasher.update(start.to_be_bytes());
+            hasher.update(end.to_be_bytes());
         }
         hasher.update(b"/");
         for &(start, end) in &self.v6 {
-            hasher.update(start.to_be_bytes_vec());
-            hasher.update(end.to_be_bytes_vec());
+            hasher.update(start.to_be_bytes());
+            hasher.update(end.to_be_bytes());
         }
-        hasher
-            .finalize()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect()
+        let mut hex = String::with_capacity(64);
+        for byte in hasher.finalize() {
+            let _ = write!(hex, "{byte:02x}");
+        }
+        hex
     }
 }
 
@@ -707,22 +692,30 @@ mod tests {
     }
 
     #[test]
-    fn overlaps_finds_any_intersection() {
-        let set = RangeSet::from_networks([net("10.1.0.0/16"), net("2001:db8::/32")]);
-        assert!(set.overlaps(net("10.0.0.0/8")));
-        assert!(set.overlaps(net("10.1.2.3")));
-        assert!(!set.overlaps(net("10.2.0.0/16")));
-        assert!(set.overlaps(net("2001:db8:1::/48")));
-        assert!(!set.overlaps(net("2001:db9::/32")));
-    }
-
-    #[test]
     fn digest_ignores_how_the_set_was_listed() {
         let mut listed = RangeSet::from_networks([net("10.0.0.0/9"), net("10.128.0.0/9")]);
         let mut merged = RangeSet::from_networks([net("10.0.0.0/8")]);
         assert_eq!(listed.digest(), merged.digest());
         let mut other = RangeSet::from_networks([net("10.0.0.0/7")]);
         assert_ne!(listed.digest(), other.digest());
+    }
+
+    #[test]
+    fn digests_stay_the_same_across_releases() {
+        let mut both = RangeSet::from_networks([
+            net("10.0.0.0/8"),
+            net("192.0.2.7"),
+            net("2001:db8::/32"),
+            net("::1"),
+        ]);
+        assert_eq!(
+            both.digest(),
+            "1f1dd9cadda5b72fa8a041185488d045eab0eba691fae03544ae0152e3739e3e"
+        );
+        assert_eq!(
+            RangeSet::new().digest(),
+            "8a5edab282632443219e051e4ade2d1d5bbc671c781051bf1437897cbdfea0f1"
+        );
     }
 
     #[test]

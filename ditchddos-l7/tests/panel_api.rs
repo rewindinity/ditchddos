@@ -352,63 +352,74 @@ async fn every_response_forbids_framing_sniffing_and_foreign_scripts() {
     }
 }
 
+/// Every panel route `make map` lists in `.agent/schema_summary.md`, with each `{param}` filled in.
+fn mapped_api_routes() -> Vec<(Method, String)> {
+    let map = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../.agent/schema_summary.md"
+    ))
+    .expect("read .agent/schema_summary.md");
+    map.lines()
+        .skip_while(|line| !line.starts_with("### Panel API"))
+        .skip(1)
+        .take_while(|line| !line.starts_with("### "))
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            let method: Method = words.next()?.parse().ok()?;
+            let path = words.next()?.strip_prefix("/api/")?;
+            let filled: Vec<&str> = path
+                .split('/')
+                .map(|part| {
+                    if part.starts_with('{') {
+                        "a.example"
+                    } else {
+                        part
+                    }
+                })
+                .collect();
+            Some((method, format!("/api/{}", filled.join("/"))))
+        })
+        .collect()
+}
+
 #[tokio::test]
 async fn every_api_route_needs_a_session() {
+    const SIGNED_OUT: [(&str, &str); 4] = [
+        ("POST", "/api/login"),
+        ("POST", "/api/login/passkey/options"),
+        ("POST", "/api/login/passkey"),
+        ("GET", "/api/session"),
+    ];
     let harness = start(|_| {}).await;
+    let mapped = mapped_api_routes();
+    assert!(mapped.len() > 100, "the route map looks truncated");
+    for (method, path) in SIGNED_OUT {
+        assert!(
+            mapped.iter().any(|(m, p)| m == method && p == path),
+            "{method} {path} is missing from the map"
+        );
+    }
 
-    for (method, path) in [
-        (Method::GET, "/api/overview"),
-        (Method::GET, "/api/logs"),
-        (Method::GET, "/api/domains"),
-        (Method::POST, "/api/domains"),
-        (Method::PUT, "/api/domains/a.example"),
-        (Method::DELETE, "/api/domains/a.example"),
-        (Method::POST, "/api/domains/a.example/purge"),
-        (Method::PUT, "/api/domains/a.example/certificate"),
-        (Method::GET, "/api/settings"),
-        (Method::PUT, "/api/settings/telemetry"),
-        (Method::PUT, "/api/settings/xdp"),
-        (Method::GET, "/api/ipsets"),
-        (Method::PUT, "/api/ipsets/geoip/PL.cidr"),
-        (Method::DELETE, "/api/ipsets/geoip/PL.cidr"),
-        (Method::PUT, "/api/ipsets/geoip/PL.cidr/xdp"),
-        (Method::GET, "/api/feeds"),
-        (Method::POST, "/api/feeds/monitors/update"),
-        (Method::POST, "/api/feeds/monitors/apply-held"),
-        (Method::GET, "/api/feeds/monitors/history"),
-        (Method::GET, "/api/countries"),
-        (Method::POST, "/api/countries/update"),
-        (Method::POST, "/api/countries/import"),
-        (Method::POST, "/api/countries/PL/apply-held"),
-        (Method::GET, "/api/countries/PL/history"),
-        (Method::GET, "/api/asns"),
-        (Method::POST, "/api/asns"),
-        (Method::POST, "/api/asns/update"),
-        (Method::GET, "/api/asns/lookup?ip=192.0.2.1"),
-        (Method::POST, "/api/asns/AS1/apply-held"),
-        (Method::GET, "/api/asns/AS1/history"),
-        (Method::GET, "/api/templates/403.html"),
-        (Method::PUT, "/api/templates/403.html"),
-        (Method::GET, "/api/bans"),
-        (Method::GET, "/api/bans/manual"),
-        (Method::POST, "/api/bans"),
-        (Method::PATCH, "/api/bans/192.0.2.1"),
-        (Method::DELETE, "/api/bans/192.0.2.1"),
-        (Method::DELETE, "/api/presets/ratelimit"),
-        (Method::DELETE, "/api/presets/manual"),
-        (Method::GET, "/api/xdp"),
-        (Method::PUT, "/api/xdp/limits"),
-        (Method::PUT, "/api/xdp/node-limits"),
-        (Method::GET, "/api/xdp/drops"),
-        (Method::POST, "/api/password"),
-        (Method::POST, "/api/logout"),
-    ] {
+    // Rest and guard patterns that the map cannot list.
+    let unmapped = [
+        (Method::PATCH, "/api/bans/192.0.2.1".to_string()),
+        (Method::DELETE, "/api/bans/192.0.2.1".to_string()),
+        (Method::DELETE, "/api/bans/2001:db8::/64".to_string()),
+        (Method::PUT, "/api/settings/listeners".to_string()),
+        (Method::PUT, "/api/settings/panel".to_string()),
+        (Method::GET, "/api/templates/errors/502.html".to_string()),
+        (Method::PUT, "/api/templates/errors/502.html".to_string()),
+    ];
+    for (method, path) in mapped.into_iter().chain(unmapped) {
+        if SIGNED_OUT.contains(&(method.as_str(), path.as_str())) {
+            continue;
+        }
         for cookie in [None, Some("ditch_panel=forged".to_string())] {
             let call = Call {
                 cookie,
                 ..Call::default()
             };
-            let reply = harness.send(method.clone(), path, Vec::new(), &call).await;
+            let reply = harness.send(method.clone(), &path, Vec::new(), &call).await;
             assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{method} {path}");
         }
     }
@@ -3983,5 +3994,428 @@ async fn the_cache_inspector_and_error_page_preview_answer_for_a_domain() {
             .status,
         StatusCode::UNAUTHORIZED
     );
+    harness.shutdown().await;
+}
+
+/// Every route the router knows, with one value for each captured segment, then unknown routes
+/// under each prefix. The two that end the session come last.
+const ROUTE_MATRIX: &[(Method, &str)] = &[
+    (Method::POST, "/api/login"),
+    (Method::POST, "/api/login/passkey/options"),
+    (Method::POST, "/api/login/passkey"),
+    (Method::GET, "/api/session"),
+    (Method::GET, "/api/token"),
+    (Method::GET, "/api/domains"),
+    (Method::GET, "/api/domains/a.example"),
+    (Method::POST, "/api/domains"),
+    (Method::PUT, "/api/domains/a.example"),
+    (Method::DELETE, "/api/domains/a.example"),
+    (Method::POST, "/api/domains/a.example/purge"),
+    (Method::GET, "/api/domains/a.example/cache"),
+    (Method::GET, "/api/domains/a.example/error-pages/403"),
+    (Method::POST, "/api/domains/a.example/cache/test"),
+    (Method::POST, "/api/domains/a.example/under-attack"),
+    (Method::GET, "/api/under-attack"),
+    (Method::POST, "/api/under-attack"),
+    (Method::PUT, "/api/under-attack/settings"),
+    (Method::PUT, "/api/domains/a.example/certificate"),
+    (Method::POST, "/api/domains/a.example/certificate/renew"),
+    (Method::GET, "/api/certificates"),
+    (Method::GET, "/api/domains/a.example/certificate"),
+    (Method::GET, "/api/upstreams"),
+    (Method::GET, "/api/tls"),
+    (Method::PUT, "/api/domains/a.example/tls"),
+    (Method::GET, "/api/xdp"),
+    (Method::PUT, "/api/xdp/limits"),
+    (Method::PUT, "/api/xdp/node-limits"),
+    (Method::PUT, "/api/xdp/synproxy"),
+    (Method::PUT, "/api/xdp/quic"),
+    (Method::PUT, "/api/xdp/trusted"),
+    (Method::GET, "/api/xdp/drops"),
+    (Method::GET, "/api/feeds"),
+    (Method::PUT, "/api/feeds"),
+    (Method::POST, "/api/feeds/schedule-preview"),
+    (Method::POST, "/api/feeds/monitors/update"),
+    (Method::POST, "/api/feeds/monitors/apply-held"),
+    (Method::GET, "/api/feeds/monitors/history"),
+    (Method::GET, "/api/countries"),
+    (Method::PUT, "/api/countries"),
+    (Method::POST, "/api/countries/update"),
+    (Method::POST, "/api/countries/import"),
+    (Method::POST, "/api/countries/PL/apply-held"),
+    (Method::GET, "/api/countries/PL/history"),
+    (Method::GET, "/api/asns"),
+    (Method::PUT, "/api/asns"),
+    (Method::POST, "/api/asns"),
+    (Method::POST, "/api/asns/update"),
+    (Method::GET, "/api/asns/lookup"),
+    (Method::POST, "/api/asns/AS1/apply-held"),
+    (Method::GET, "/api/asns/AS1/history"),
+    (Method::GET, "/api/threats"),
+    (Method::POST, "/api/threats/promote"),
+    (Method::POST, "/api/threats/forget"),
+    (Method::GET, "/api/agents"),
+    (Method::PUT, "/api/agents/sources"),
+    (Method::POST, "/api/agents/test"),
+    (Method::PUT, "/api/agents/bots/x.txt"),
+    (Method::DELETE, "/api/agents/bots/x.txt"),
+    (Method::GET, "/api/ipsets"),
+    (Method::PUT, "/api/ipsets/geoip/PL.cidr"),
+    (Method::DELETE, "/api/ipsets/geoip/PL.cidr"),
+    (Method::PUT, "/api/ipsets/geoip/PL.cidr/xdp"),
+    (Method::GET, "/api/bans"),
+    (Method::GET, "/api/bans/manual"),
+    (Method::POST, "/api/bans"),
+    (Method::PATCH, "/api/bans/192.0.2.1"),
+    (Method::DELETE, "/api/bans/192.0.2.1"),
+    (Method::DELETE, "/api/presets/manual"),
+    (Method::DELETE, "/api/presets/20"),
+    (Method::GET, "/api/metrics/guide"),
+    (Method::GET, "/api/reports"),
+    (Method::PUT, "/api/reports/settings"),
+    (Method::GET, "/api/reports/1-00000000"),
+    (Method::DELETE, "/api/reports/1-00000000"),
+    (Method::GET, "/api/overview"),
+    (Method::GET, "/api/logs"),
+    (Method::GET, "/api/analytics"),
+    (Method::GET, "/api/traffic/domains"),
+    (Method::GET, "/api/settings"),
+    (Method::PUT, "/api/settings/telemetry"),
+    (Method::PUT, "/api/settings/xdp"),
+    (Method::POST, "/api/edge/check"),
+    (Method::PUT, "/api/settings/ja4"),
+    (Method::GET, "/api/settings/node"),
+    (Method::PUT, "/api/settings/listeners"),
+    (Method::PUT, "/api/settings/panel"),
+    (Method::PUT, "/api/settings/acme"),
+    (Method::PUT, "/api/settings/cache"),
+    (Method::PUT, "/api/settings/observability"),
+    (Method::PUT, "/api/settings/cluster"),
+    (Method::PUT, "/api/settings/ipv6"),
+    (Method::PUT, "/api/settings/identity"),
+    (Method::POST, "/api/settings/cluster/rotate-key"),
+    (Method::GET, "/api/activity"),
+    (Method::GET, "/api/backup/config"),
+    (Method::GET, "/api/backup/archive"),
+    (Method::GET, "/api/backup/points"),
+    (Method::POST, "/api/backup/points"),
+    (Method::PUT, "/api/backup/schedule"),
+    (Method::GET, "/api/backup/points/none.tar.gz"),
+    (Method::DELETE, "/api/backup/points/none.tar.gz"),
+    (Method::POST, "/api/backup/points/none.tar.gz/preview"),
+    (Method::POST, "/api/backup/points/none.tar.gz/apply"),
+    (Method::POST, "/api/backup/preview"),
+    (Method::POST, "/api/backup/apply"),
+    (Method::PUT, "/api/settings/scan"),
+    (Method::PUT, "/api/settings/pages"),
+    (Method::PUT, "/api/settings/threats"),
+    (Method::GET, "/api/templates/403.html"),
+    (Method::PUT, "/api/templates/403.html"),
+    (Method::GET, "/api/notifications"),
+    (Method::PUT, "/api/notifications"),
+    (Method::POST, "/api/notifications/test"),
+    (Method::POST, "/api/domains/a.example/api/openapi"),
+    (Method::POST, "/api/domains/a.example/api/keys"),
+    (Method::GET, "/api/simulation"),
+    (Method::POST, "/api/simulation"),
+    (Method::POST, "/api/simulation/abort"),
+    (Method::GET, "/api/signatures"),
+    (Method::POST, "/api/signatures/a.example/sig1/enforce"),
+    (Method::DELETE, "/api/signatures/a.example/sig1"),
+    (Method::GET, "/api/cluster/sync"),
+    (Method::POST, "/api/cluster/sync/promote"),
+    (Method::POST, "/api/cluster/sync/demote"),
+    (Method::POST, "/api/cluster/sync/held"),
+    (Method::DELETE, "/api/cluster/sync/held"),
+    (Method::GET, "/api/cluster/preview"),
+    (Method::GET, "/api/xdp/captures"),
+    (Method::POST, "/api/xdp/captures"),
+    (Method::GET, "/api/xdp/captures/none.pcap"),
+    (Method::DELETE, "/api/xdp/captures/none.pcap"),
+    (Method::GET, "/api/xdp/firewall"),
+    (Method::PUT, "/api/xdp/firewall"),
+    (Method::POST, "/api/xdp/firewall/confirm"),
+    (Method::PUT, "/api/xdp/protocols"),
+    (Method::POST, "/api/password"),
+    (Method::GET, "/api/account"),
+    (Method::PUT, "/api/account/username"),
+    (Method::GET, "/api/account/tokens"),
+    (Method::POST, "/api/account/tokens"),
+    (Method::PUT, "/api/account/tokens/none"),
+    (Method::DELETE, "/api/account/tokens/none"),
+    (Method::PUT, "/api/account/appearance"),
+    (Method::POST, "/api/account/totp/setup"),
+    (Method::POST, "/api/account/totp/enable"),
+    (Method::POST, "/api/account/totp/disable"),
+    (Method::POST, "/api/account/totp/recovery-codes"),
+    (Method::POST, "/api/account/passkeys/options"),
+    (Method::POST, "/api/account/passkeys"),
+    (Method::POST, "/api/account/passkeys/none/remove"),
+    (Method::GET, "/api/account/sessions"),
+    (Method::DELETE, "/api/account/sessions/none"),
+    (Method::GET, "/api/nope"),
+    (Method::PATCH, "/api/domains"),
+    (Method::GET, "/api/domains/a.example/nope"),
+    (Method::POST, "/api/domains/a.example/api/nope"),
+    (Method::GET, "/api/under-attack/nope"),
+    (Method::GET, "/api/xdp/nope"),
+    (Method::GET, "/api/xdp/captures/a/b"),
+    (Method::GET, "/api/feeds/monitors/nope"),
+    (Method::PATCH, "/api/bans/192.0.2.1/24/x"),
+    (Method::DELETE, "/api/presets"),
+    (Method::GET, "/api/metrics"),
+    (Method::GET, "/api/settings/nope"),
+    (Method::PUT, "/api/settings/nope"),
+    (Method::POST, "/api/backup/nope"),
+    (Method::GET, "/api/cluster/nope"),
+    (Method::GET, "/api/signatures/a.example"),
+    (Method::GET, "/api/account/nope"),
+    (Method::GET, "/api/traffic"),
+    (Method::POST, "/api/logout"),
+    (Method::POST, "/api/account/sessions/end-all"),
+];
+
+const AREAS: [&str; 17] = [
+    "stats",
+    "reports",
+    "activity",
+    "domains",
+    "cache",
+    "certificates",
+    "under_attack",
+    "bans",
+    "threats",
+    "xdp",
+    "datasets",
+    "notifications",
+    "settings",
+    "system",
+    "backup",
+    "captures",
+    "simulation",
+];
+
+/// Puts back `a.example`, which a column with a write token or a session deletes.
+async fn matrix_column(harness: &Harness, session: &Call, call: &Call) -> Vec<u16> {
+    harness
+        .post_json(
+            Method::POST,
+            "/api/domains",
+            &new_domain("a.example"),
+            session,
+        )
+        .await;
+    let mut column = Vec::with_capacity(ROUTE_MATRIX.len());
+    for (method, path) in ROUTE_MATRIX {
+        let body = if *method == Method::GET {
+            Vec::new()
+        } else {
+            b"{}".to_vec()
+        };
+        let reply = harness.send(method.clone(), path, body, call).await;
+        column.push(reply.status.as_u16());
+    }
+    column
+}
+
+/// The status of every route signed out, with a session, with a read and a write token for each
+/// area, and with a token limited to another domain, against `tests/panel_route_matrix.txt`.
+/// `DITCHDDOS_BLESS_ROUTE_MATRIX=1` rewrites the file.
+#[tokio::test]
+async fn every_route_answers_each_credential_as_recorded() {
+    let harness = start(|_| {}).await;
+    let session = harness.login().await;
+
+    let mut names = Vec::new();
+    let mut columns = Vec::new();
+    for area in AREAS {
+        for access in ["read", "write"] {
+            let name = format!("{access}-{area}");
+            let (token, id) = create_token(
+                &harness,
+                &session,
+                &name,
+                json!({ "permissions": { area: access } }),
+            )
+            .await;
+            columns.push(matrix_column(&harness, &session, &bearer(&token)).await);
+            names.push(name);
+            let revoked = harness
+                .send(
+                    Method::DELETE,
+                    &format!("/api/account/tokens/{id}"),
+                    Vec::new(),
+                    &session,
+                )
+                .await;
+            assert_eq!(revoked.status, StatusCode::OK, "{:?}", revoked.body);
+        }
+    }
+    let everything: serde_json::Map<String, Value> = AREAS
+        .iter()
+        .map(|area| ((*area).to_string(), json!("write")))
+        .collect();
+    let (limited, _) = create_token(
+        &harness,
+        &session,
+        "limited",
+        json!({ "permissions": everything, "domains": ["other.example"] }),
+    )
+    .await;
+    columns.push(matrix_column(&harness, &session, &bearer(&limited)).await);
+    names.push("limited".to_string());
+    columns.push(matrix_column(&harness, &session, &Call::default()).await);
+    names.push("none".to_string());
+    columns.push(matrix_column(&harness, &session, &session).await);
+    names.push("session".to_string());
+
+    let mut table = format!(
+        "# route | {}
+",
+        names.join(" ")
+    );
+    for (row, (method, path)) in ROUTE_MATRIX.iter().enumerate() {
+        let statuses: Vec<String> = columns
+            .iter()
+            .map(|column| column[row].to_string())
+            .collect();
+        table.push_str(&format!(
+            "{method} {path} | {}
+",
+            statuses.join(" ")
+        ));
+    }
+    let recorded =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/panel_route_matrix.txt");
+    if std::env::var_os("DITCHDDOS_BLESS_ROUTE_MATRIX").is_some() {
+        fs::write(&recorded, &table).expect("write the matrix");
+    } else {
+        let expected = fs::read_to_string(&recorded).expect("tests/panel_route_matrix.txt");
+        for (want, got) in expected.lines().zip(table.lines()) {
+            assert_eq!(got, want, "a route answers differently than recorded");
+        }
+        assert_eq!(expected.lines().count(), table.lines().count());
+    }
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_config_change_that_fails_to_save_leaves_no_activity_entry() {
+    let harness = start(|_| {}).await;
+    let call = harness.login().await;
+    let mentions = |name: &'static str| move |entry: &Value| entry.to_string().contains(name);
+
+    let config_file = harness.layout.config_file().to_path_buf();
+    fs::remove_file(&config_file).expect("remove config.json");
+    fs::create_dir(&config_file).expect("a directory where config.json was");
+    let refused = harness
+        .post_json(
+            Method::POST,
+            "/api/domains",
+            &new_domain("b.example"),
+            &call,
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::INTERNAL_SERVER_ERROR);
+
+    fs::remove_dir(&config_file).expect("remove the directory");
+    let saved = harness
+        .post_json(
+            Method::POST,
+            "/api/domains",
+            &new_domain("c.example"),
+            &call,
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{:?}", saved.body);
+    activity_has(&harness, &call, mentions("c.example")).await;
+    let entries = harness.get("/api/activity", &call).await.json()["entries"].clone();
+    assert!(
+        !entries
+            .as_array()
+            .expect("entries")
+            .iter()
+            .any(mentions("b.example")),
+        "{entries}"
+    );
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn request_bodies_refuse_unknown_fields() {
+    let harness = start(|_| {}).await;
+    let call = harness.login().await;
+    let created = harness
+        .post_json(
+            Method::POST,
+            "/api/domains",
+            &new_domain("a.example"),
+            &call,
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::OK, "{:?}", created.body);
+
+    let settings = harness.get("/api/settings", &call).await.json();
+    let mut telemetry = settings["telemetry"].clone();
+    let mut presets = settings["xdp"].clone();
+    for (method, path, body) in [
+        (Method::PUT, "/api/settings/telemetry", telemetry.clone()),
+        (Method::PUT, "/api/settings/xdp", presets.clone()),
+    ] {
+        let saved = harness.post_json(method, path, &body, &call).await;
+        assert_eq!(saved.status, StatusCode::OK, "{path}: {:?}", saved.body);
+    }
+    telemetry["retention"] = json!(1);
+    presets["preset_typo"] = json!(true);
+
+    let password = harness.password.clone();
+    for (method, path, body) in [
+        (
+            Method::POST,
+            "/api/password",
+            json!({ "current": password, "new": "another long password", "end_token": true }),
+        ),
+        (
+            Method::PUT,
+            "/api/domains/a.example/certificate",
+            json!({ "certificate_pem": "", "private_key_pem": "", "chain_pem": "" }),
+        ),
+        (Method::PUT, "/api/settings/telemetry", telemetry),
+        (Method::PUT, "/api/settings/xdp", presets),
+        (
+            Method::PUT,
+            "/api/ipsets/geoip/PL.cidr/xdp",
+            json!({ "action": "drop", "enable": true }),
+        ),
+        (
+            Method::POST,
+            "/api/countries/update",
+            json!({ "code": ["PL"] }),
+        ),
+        (
+            Method::POST,
+            "/api/asns/update",
+            json!({ "number": ["AS1"] }),
+        ),
+        (
+            Method::POST,
+            "/api/asns",
+            json!({ "number": "AS1", "grp": "x" }),
+        ),
+    ] {
+        let refused = harness.post_json(method, path, &body, &call).await;
+        assert_eq!(
+            refused.status,
+            StatusCode::BAD_REQUEST,
+            "{path}: {:?}",
+            refused.body
+        );
+        assert!(
+            refused.error().contains("unknown field"),
+            "{path}: {}",
+            refused.error()
+        );
+    }
+    harness.login().await;
     harness.shutdown().await;
 }

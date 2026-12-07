@@ -179,6 +179,28 @@ def rust_items(text):
                     continue
                 i = end + 1 if closer == ";" else end
                 continue
+            elif ctx == "mod" and (sm := re.compile(r"settings_with_override!\s*\{").match(clean, i)):
+                body_end = clean.find("\n}", sm.end())
+                names = re.findall(r"pub struct (\w+);", clean[sm.end():body_end])
+                merge = re.search(r"pub fn (\w+);", clean[sm.end():body_end])
+                if len(names) == 2 and merge:
+                    config, over = names
+                    line = line_of(text, i)
+                    out.append((line, f"struct {config} (settings_with_override!)"))
+                    out.append((line, f"struct {over} (settings_with_override!)"))
+                    out.append((line, f"impl {over}"))
+                    out.append((line, f"  fn {merge.group(1)}(&self, base: &{config}) -> {config}"))
+                    out.append((line, "  fn is_empty(&self) -> bool"))
+                stack.append("skip")
+                i = sm.end()
+                continue
+            elif ctx == "mod" and (cm := re.compile(r"channels!\(([\w\s,]*)\);").match(clean, i)):
+                line = line_of(text, i)
+                for name in re.findall(r"\w+", cm.group(1)):
+                    out.append((line, f"impl {name} (channels!)"))
+                    out.append((line, "  fn wants(&self, event: NotificationEvent, domain: Option<&str>) -> bool"))
+                i = cm.end()
+                continue
             elif clean.startswith("#[", i) or clean.startswith("#![", i):
                 pass
             elif ctx in ("mod", "impl", "trait") and clean[i:i + 1] not in ("", "\n"):
@@ -303,7 +325,7 @@ NOT_HANDLERS = {"reply", "json_body", "Ok", "Err", "Some", "match", "Box", "pin"
                 "headers", "get", "is_some", "unwrap_or", "parse", "to_string", "as_str", "snapshot"}
 
 
-def routes(path, prefix):
+def routes(path, prefix, where=""):
     text = path.read_text(encoding="utf-8")
     out = []
     for m in ROUTE_RE.finditer(text):
@@ -323,7 +345,19 @@ def routes(path, prefix):
                     break
             if handler:
                 break
-        out.append(f"{methods:<7} {prefix}{route} -> {handler} (L{line_of(text, m.start())})")
+        out.append(f"{methods:<7} {prefix}{route} -> {handler} ({where}L{line_of(text, m.start())})")
+    return out
+
+
+def panel_routes():
+    """The top-level router in api.rs first, then each area file with an `<area>_route`."""
+    panel = L7 / "src" / "panel"
+    files = [panel / "api.rs", panel / "signin.rs", panel / "account.rs", panel / "capabilities.rs"]
+    files += [f for f in tracked(panel, "*.rs") if f not in files and re.search(r"fn \w+_route\(", f.read_text(encoding="utf-8"))]
+    out = []
+    for f in files:
+        if f.exists():
+            out += routes(f, "/api/", f"{f.name} ")
     return out
 
 
@@ -354,6 +388,40 @@ def sql_tables():
     return out
 
 
+def settings_fields(clean, pos, name):
+    """Fields of a struct declared by `settings_with_override!`, or None outside one."""
+    start = clean.rfind("settings_with_override!", 0, pos)
+    if start < 0:
+        return None
+    end = clean.find("\n}", start)
+    if end < pos:
+        return None
+    block = clean[start:end]
+    structs = re.findall(r"pub struct (\w+);", block)
+    merge = list(re.finditer(r"pub fn \w+;", block))
+    if len(structs) != 2 or not merge:
+        return None
+    rows, depth, cur = [], 0, ""
+    for ch in block[merge[-1].end():]:
+        if ch in "(<[":
+            depth += 1
+        elif ch in ")>]":
+            depth -= 1
+        if ch == "," and depth == 0:
+            rows.append(cur)
+            cur = ""
+        else:
+            cur += ch
+    over = name == structs[1]
+    fields = []
+    for row in rows:
+        f = re.match(r"\s*(@opt\s+)?(\w+)\s*:\s*([^=]+?)\s*=", re.sub(r"#\[[^\]]*\]", "", row), re.S)
+        if f:
+            ty = squash(f.group(3))
+            fields.append(f"{f.group(2)}: {f'Option<{ty}>' if over and not f.group(1) else ty}")
+    return fields
+
+
 def serde_types(path):
     """Types deriving Serialize/Deserialize, with their fields or variants."""
     text = path.read_text(encoding="utf-8")
@@ -369,6 +437,9 @@ def serde_types(path):
             am = re.search(rf'\b{key}\b(?:\s*=\s*"([^"]+)")?', attrs)
             if am:
                 tag += f" [{key}{'=' + am.group(1) if am.group(1) else ''}]"
+        if m.group(5) == ";" and (fields := settings_fields(clean, m.start(), name)) is not None:
+            out.append(f"- struct {name} (settings_with_override!, L{line_of(text, m.start())}): {{{', '.join(fields)}}}")
+            continue
         if m.group(5) != "{":
             out.append(f"- {kind} {name}{tag}: (tuple)")
             continue
@@ -494,14 +565,15 @@ def build_schema():
         "",
         "Matched as `(method, path segments)` tuples; `{x}` is a captured segment, `-> name` the handler.",
         "",
-        "### Panel API, `/api/` (ditchddos-l7/src/panel/api.rs; login, passkey sign-in and session are",
-        "reachable signed out, the rest need a session or an API token, see panel/tokens.rs)",
+        "### Panel API, `/api/` (ditchddos-l7/src/panel/: `api.rs` dispatches by prefix to `<area>_route` in",
+        "each area file; login, passkey sign-in and session are reachable signed out, the rest need a",
+        "session or an API token, see panel/tokens.rs)",
         "",
-        *routes(L7 / "src" / "panel" / "api.rs", "/api/"),
+        *panel_routes(),
         "",
-        "### Cluster worker API, `/cluster/v1/` (ditchddos-l7/src/cluster/worker.rs, client in cluster/client.rs)",
+        "### Cluster worker API, `/cluster/v1/` (ditchddos-l7/src/cluster/worker/router.rs, client in cluster/client.rs)",
         "",
-        *routes(L7 / "src" / "cluster" / "worker.rs", "/cluster/v1/"),
+        *routes(L7 / "src" / "cluster" / "worker" / "router.rs", "/cluster/v1/"),
         "",
         "### First-run setup, `/api/setup/` (ditchddos-l7/src/setup/web.rs)",
         "",
@@ -516,7 +588,7 @@ def build_schema():
         "Root is `DitchConfig`. Fields are `name: Type`; `[rename_all=...]` etc. are serde attributes.",
         "",
     ]
-    for path in tracked(L7 / "src" / "config", "*.rs"):
+    for path in tracked(L7 / "src" / "config", "**/*.rs"):
         types = serde_types(path)
         if types:
             lines += [f"### {rel(path)}", *types, ""]
@@ -526,7 +598,7 @@ def build_schema():
         "",
         "Default base dir /etc/ditchddos. " + "; ".join(layout_paths()),
         "",
-        "## XDP / eBPF (ditchddos-l3; pinned under /sys/fs/bpf/ditchddos, read by ditchddos-l7/src/xdp/maps.rs)",
+        "## XDP / eBPF (ditchddos-l3; pinned under /sys/fs/bpf/ditchddos, read by ditchddos-l7/src/xdp/maps/)",
         "",
         "Presets: " + ", ".join(c_defines(L3 / "include" / "ditchddos_maps.h", ["PRESET_"])),
         "",

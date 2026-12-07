@@ -23,7 +23,6 @@ use hyper_util::rt::TokioIo;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use rustls::RootCertStore;
 use rustls::pki_types::{CertificateDer, ServerName};
-use sha2::{Digest, Sha256};
 use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -32,6 +31,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tempfile::TempDir;
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio_rustls::TlsConnector;
+
+mod common;
+use common::hex_zeros;
 
 const HOST_NAME: &str = "attacked.example.com";
 const CLIENT_IP: &str = "127.0.0.2";
@@ -279,23 +281,6 @@ impl Reply {
         assert_eq!(self.status, StatusCode::OK, "{self:?}");
         assert_eq!(self.body, PAGE);
     }
-}
-
-fn hex_zeros(salt: &str, nonce: &str) -> usize {
-    let digest = Sha256::new()
-        .chain_update(salt)
-        .chain_update(nonce)
-        .finalize();
-    let mut zeros = 0;
-    for byte in digest {
-        for nibble in [byte >> 4, byte & 0x0f] {
-            if nibble != 0 {
-                return zeros;
-            }
-            zeros += 1;
-        }
-    }
-    zeros
 }
 
 #[tokio::test]

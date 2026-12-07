@@ -8,6 +8,9 @@ use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
+mod common;
+use common::http_addr;
+
 const LOG_TIMEOUT: Duration = Duration::from_secs(20);
 
 struct RunningNode {
@@ -149,17 +152,6 @@ fn write_blocking_config(base_dir: &TempDir) {
         serde_json::to_vec(&config).expect("serialize config"),
     )
     .expect("write config");
-}
-
-fn http_addr(listeners_line: &str) -> SocketAddr {
-    let (_, rest) = listeners_line
-        .split_once("http_addr=")
-        .expect("http_addr field");
-    rest.split_whitespace()
-        .next()
-        .expect("address")
-        .parse()
-        .expect("socket address")
 }
 
 fn fetch_rejection(addr: SocketAddr) -> String {

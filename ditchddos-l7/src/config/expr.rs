@@ -77,7 +77,6 @@ pub const SOURCES: [&str; 10] = [
     "cli_tool",
     "other_bot",
 ];
-pub const SUSPECTS: [&str; 5] = ["any", "suspect_path", "lfi", "sqli", "xss"];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

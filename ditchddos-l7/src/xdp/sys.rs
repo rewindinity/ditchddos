@@ -267,6 +267,32 @@ impl Map {
         Ok(())
     }
 
+    /// Cell 0 of an array map that holds one config struct.
+    pub(super) fn read_slot<const N: usize>(&self) -> io::Result<[u8; N]> {
+        let mut bytes = [0; N];
+        self.lookup(&0u32.to_ne_bytes(), &mut bytes)?;
+        Ok(bytes)
+    }
+
+    pub(super) fn write_slot(&self, bytes: &[u8]) -> io::Result<()> {
+        self.update(&0u32.to_ne_bytes(), bytes)
+    }
+
+    /// Writes cell 0 back only when `edit` changed it, and says whether it did.
+    pub(super) fn edit_slot<const N: usize>(
+        &self,
+        edit: impl FnOnce(&mut [u8; N]),
+    ) -> io::Result<bool> {
+        let current = self.read_slot::<N>()?;
+        let mut wanted = current;
+        edit(&mut wanted);
+        if wanted == current {
+            return Ok(false);
+        }
+        self.write_slot(&wanted)?;
+        Ok(true)
+    }
+
     /// Makes cell 0 of a map-in-map point at `inner`, which the kernel takes as a descriptor.
     pub(super) fn point_at(&self, inner: &Self) -> io::Result<()> {
         self.update(
@@ -535,8 +561,19 @@ impl Map {
 }
 
 /// Per-CPU map values are sized by this and not by the online count, which can be lower.
+/// Fixed at boot (`nr_cpu_ids`), so one read serves the whole process.
 pub(super) fn possible_cpus() -> io::Result<usize> {
-    let ranges = std::fs::read_to_string("/sys/devices/system/cpu/possible")?;
+    static CPUS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    if let Some(&cpus) = CPUS.get() {
+        return Ok(cpus);
+    }
+    let cpus = parse_possible_cpus(&std::fs::read_to_string(
+        "/sys/devices/system/cpu/possible",
+    )?)?;
+    Ok(*CPUS.get_or_init(|| cpus))
+}
+
+fn parse_possible_cpus(ranges: &str) -> io::Result<usize> {
     let invalid = || io::Error::from(io::ErrorKind::InvalidData);
 
     let mut cpus = 0;
@@ -787,6 +824,24 @@ mod tests {
         cut.truncate(cut.len() - 6);
         assert_eq!(xdp_attached(&cut), None);
         assert_eq!(xdp_attached(&[]), None);
+    }
+
+    #[test]
+    fn the_possible_cpu_count_is_one_past_the_highest_listed_cpu() {
+        assert_eq!(parse_possible_cpus("0\n").unwrap(), 1);
+        assert_eq!(parse_possible_cpus("0-7\n").unwrap(), 8);
+        assert_eq!(parse_possible_cpus("0-3,8-11").unwrap(), 12);
+        assert_eq!(parse_possible_cpus("5,0-1").unwrap(), 6);
+        for bad in ["", "x", "0-", "-3", "0-18446744073709551615"] {
+            assert!(parse_possible_cpus(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_possible_cpu_count_is_read_from_sysfs() {
+        let cpus = possible_cpus().unwrap();
+        assert!(cpus >= 1);
+        assert_eq!(possible_cpus().unwrap(), cpus);
     }
 
     #[test]

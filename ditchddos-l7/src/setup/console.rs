@@ -16,6 +16,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Blocking I/O: only for the setup wizard, which runs before the node serves anything.
 pub trait Console {
     /// `None` at the end of input.
     fn line(&mut self, prompt: &str) -> io::Result<Option<String>>;
@@ -822,7 +823,7 @@ pub async fn run<C: Console>(
             base_dir: layout.base_dir(),
         };
         wizard.run(&mut answers).await?;
-        match answers.apply(base, layout) {
+        match super::apply_off_runtime(&answers, base, layout).await {
             Ok(applied) => {
                 wizard.console.say(&summary(&applied, layout.config_file()));
                 if mode_hint.is_some_and(|mode| mode != answers.mode()) {

@@ -22,8 +22,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tempfile::TempDir;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpSocket, TcpStream};
+use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsConnector;
+
+mod common;
+use common::connect_from;
 
 const HOST_NAME: &str = "app.example.com";
 const PROXY_IP: &str = "127.0.0.2";
@@ -186,14 +189,6 @@ async fn start(options: Options) -> Edge {
         sink,
         ja4,
     }
-}
-
-async fn connect_from(source: &str, addr: SocketAddr) -> TcpStream {
-    let socket = TcpSocket::new_v4().expect("socket");
-    socket
-        .bind(SocketAddr::new(source.parse().expect("source"), 0))
-        .expect("bind");
-    socket.connect(addr).await.expect("connect")
 }
 
 #[derive(Debug)]

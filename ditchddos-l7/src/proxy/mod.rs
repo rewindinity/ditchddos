@@ -251,7 +251,7 @@ impl ReverseProxy {
         &self.ws_tracker
     }
 
-    pub async fn forward(&self, req: Request<ReqBody>, ctx: RequestContext) -> Response<RespBody> {
+    pub async fn forward(&self, req: Request<ReqBody>, ctx: &RequestContext) -> Response<RespBody> {
         let Some((domain_cfg, runtime)) = ctx.domain().zip(ctx.domain_runtime()) else {
             return plain_status_response(StatusCode::NOT_FOUND, "Domain not configured\n");
         };
@@ -290,7 +290,7 @@ impl ReverseProxy {
         if is_websocket_upgrade(&req) {
             return handle_websocket_upgrade(
                 req,
-                &ctx,
+                ctx,
                 domain_cfg,
                 &group.member(first).target,
                 &self.pool,
@@ -300,7 +300,7 @@ impl ReverseProxy {
             .await;
         }
 
-        let Some(share) = group.admit_client(client_ip) else {
+        let Some(mut share) = group.admit_client(client_ip) else {
             stats.backend_error(BackendErrorKind::ClientLimit);
             return busy_response();
         };
@@ -320,23 +320,10 @@ impl ReverseProxy {
             }
             _ => inspect_content_length(req.headers(), req.body(), limits.max_request_body_size),
         };
-        let declared_len = match verdict {
-            ContentLengthVerdict::Valid(len) => len,
-            ContentLengthVerdict::TooLarge { .. } => {
-                return early_rejection_response(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "Payload Too Large\n",
-                    req_version,
-                    has_unread_stream,
-                );
-            }
-            ContentLengthVerdict::Invalid => {
-                return early_rejection_response(
-                    StatusCode::BAD_REQUEST,
-                    "Invalid Content-Length header\n",
-                    req_version,
-                    has_unread_stream,
-                );
+        let declared_len = match verdict.length_or_refusal() {
+            Ok(len) => len,
+            Err((status, message, _)) => {
+                return early_rejection_response(status, message, req_version, has_unread_stream);
             }
         };
 
@@ -397,14 +384,18 @@ impl ReverseProxy {
                 Ok(uri) => uri,
                 Err(err) => return backend_failed(stats, &err),
             };
-            let Some(active) = group.acquire(member, slot_wait).await else {
-                stats.backend_error(BackendErrorKind::Saturated);
-                if !passed_full && let Some(next) = group.pick(client_ip, Some(member)) {
-                    passed_full = true;
-                    member = next;
-                    continue;
+            let active = match share.acquire(member, slot_wait).await {
+                Ok(slot) => slot,
+                Err(back) => {
+                    share = back;
+                    stats.backend_error(BackendErrorKind::Saturated);
+                    if !passed_full && let Some(next) = group.pick(client_ip, Some(member)) {
+                        passed_full = true;
+                        member = next;
+                        continue;
+                    }
+                    return busy_response();
                 }
-                return busy_response();
             };
             match self
                 .pool
@@ -422,6 +413,7 @@ impl ReverseProxy {
                         debug!(%err, "Failing over to another backend");
                         failed_over = true;
                         member = next;
+                        share = active.release();
                         continue;
                     }
                     return map_proxy_error_response(&err);
@@ -521,7 +513,7 @@ impl ReverseProxy {
             active_conn,
             allow_keepalive,
             read_timeout,
-            (active, share),
+            active,
         );
         Response::from_parts(resp_parts, resp_body)
     }
@@ -603,7 +595,7 @@ impl RequestHandler for ReverseProxy {
         req: Request<ReqBody>,
         ctx: RequestContext,
     ) -> Pin<Box<dyn Future<Output = Response<RespBody>> + Send + 'a>> {
-        Box::pin(self.forward(req, ctx))
+        Box::pin(async move { self.forward(req, &ctx).await })
     }
 }
 
@@ -1114,6 +1106,57 @@ mod tests {
     }
 
     #[test]
+    fn client_addresses_are_written_in_their_display_form() {
+        let written = |ip: &str, hops: &[&str]| {
+            let mut headers = HeaderMap::new();
+            let client = ClientAddress {
+                ip: ip.parse().expect("ip"),
+                proxy: None,
+                is_trusted_proxy: false,
+                sender_trusted: true,
+                hops: hops.iter().map(|hop| hop.parse().expect("hop")).collect(),
+            };
+            apply_forwarding_headers(&mut headers, &client, false, None, &[]);
+            let text = |name| {
+                headers
+                    .get(name)
+                    .map(|v: &HeaderValue| v.to_str().expect("ascii").to_owned())
+            };
+            (text(&X_REAL_IP), text(&X_FORWARDED_FOR))
+        };
+        let longest = "ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255";
+
+        for (ip, shown) in [
+            ("192.0.2.1", "192.0.2.1"),
+            ("2001:0db8:0000:0000:0000:0000:0000:0001", "2001:db8::1"),
+            ("::ffff:192.0.2.1", "::ffff:192.0.2.1"),
+            (longest, "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"),
+            ("::", "::"),
+        ] {
+            assert_eq!(
+                written(ip, &[]),
+                (Some(shown.to_owned()), Some(shown.to_owned()))
+            );
+        }
+        assert_eq!(
+            written(
+                "203.0.113.9",
+                &["203.0.113.9", "2001:db8::7", "198.51.100.77"]
+            ),
+            (
+                Some("203.0.113.9".to_owned()),
+                Some("203.0.113.9, 2001:db8::7, 198.51.100.77".to_owned())
+            )
+        );
+        assert_eq!(
+            written("2001:db8::9", &["2001:db8::9", longest])
+                .1
+                .as_deref(),
+            Some("2001:db8::9, ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff")
+        );
+    }
+
+    #[test]
     fn client_proxy_headers_pass_only_from_trusted_peers_or_when_a_domain_allows_them() {
         let sent = || {
             let mut headers = HeaderMap::new();
@@ -1165,6 +1208,109 @@ mod tests {
             Ok(())
         );
         assert!(check_passed_headers(&["x-real-ip".to_string()]).is_err());
+    }
+
+    #[tokio::test]
+    async fn forward_refuses_a_length_past_the_limit_or_unreadable() {
+        use crate::config::{
+            ChallengeConfig, CorsConfig, DitchConfig, DomainConfig, DomainWafConfig,
+            ErrorPageConfig, HeadersConfig, OptimizationConfig, ProtocolConfig, TlsCertConfig,
+            UptimeMonitorConfig,
+        };
+        let mut config = DitchConfig::default();
+        config.domains.push(DomainConfig {
+            domain: "app.example.com".to_string(),
+            mode: DomainMode::proxy("http://127.0.0.1:9".to_string()),
+            protocols: ProtocolConfig::default(),
+            tls: TlsCertConfig::default(),
+            limits: DomainLimits {
+                max_request_body_size: 10,
+                ..DomainLimits::default()
+            },
+            optimization: OptimizationConfig::default(),
+            uptime_monitor: UptimeMonitorConfig::default(),
+            waf: DomainWafConfig::default(),
+            error_pages: ErrorPageConfig::default(),
+            challenge: ChallengeConfig::default(),
+            cors: CorsConfig::default(),
+            headers: HeadersConfig::default(),
+        });
+        let ctx = RequestContext::new(
+            Arc::new(ConnectionMetadata::plaintext(
+                "198.51.100.7:4000".parse().expect("peer"),
+                "127.0.0.1:80".parse().expect("local"),
+            )),
+            Arc::new(config),
+            "app.example.com".to_string(),
+            Some(0),
+        );
+        let proxy = ReverseProxy::new();
+        let request = |length: Option<&str>, checked: Option<Option<u64>>, version| {
+            let mut req = Request::builder()
+                .method(Method::POST)
+                .uri("/")
+                .version(version);
+            if let Some(length) = length {
+                req = req.header(CONTENT_LENGTH, length);
+            }
+            let mut req = req
+                .body(
+                    Full::new(bytes::Bytes::from_static(b"0123456789abcdef"))
+                        .map_err(|e| match e {})
+                        .boxed(),
+                )
+                .expect("request");
+            if let Some(checked) = checked {
+                req.extensions_mut().insert(CheckedContentLength(checked));
+            }
+            req
+        };
+
+        let cases = [
+            (
+                Some("100"),
+                None,
+                Version::HTTP_11,
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Payload Too Large\n",
+                true,
+            ),
+            (
+                Some("abc"),
+                None,
+                Version::HTTP_11,
+                StatusCode::BAD_REQUEST,
+                "Invalid Content-Length header\n",
+                true,
+            ),
+            (
+                None,
+                Some(None),
+                Version::HTTP_11,
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Payload Too Large\n",
+                true,
+            ),
+            (
+                Some("16"),
+                Some(Some(16)),
+                Version::HTTP_2,
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Payload Too Large\n",
+                false,
+            ),
+        ];
+        for (length, checked, version, status, message, closes) in cases {
+            let resp = proxy.forward(request(length, checked, version), &ctx).await;
+            assert_eq!(resp.status(), status, "{length:?} {checked:?}");
+            assert_eq!(
+                resp.headers().get(CONNECTION).is_some_and(|v| v == "close"),
+                closes,
+                "{length:?} {checked:?}"
+            );
+            let body = resp.into_body().collect().await.expect("body").to_bytes();
+            assert_eq!(body, message.as_bytes());
+        }
     }
 
     #[test]

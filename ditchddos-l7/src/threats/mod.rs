@@ -16,7 +16,7 @@ use tracing::{info, warn};
 const MAX_RECORDS: usize = 100_000;
 const EVICT_BATCH: usize = MAX_RECORDS / 10;
 const MAX_REASONS_PER_IP: usize = 16;
-const MAX_REASON_BYTES: usize = 64;
+const MAX_REASON_CHARS: usize = 64;
 const FLUSH_EVERY: Duration = Duration::from_secs(15);
 const REPORT_EVERY: Duration = Duration::from_secs(30);
 
@@ -98,10 +98,6 @@ impl std::fmt::Debug for ThreatStore {
     }
 }
 
-fn canonical(ip: IpAddr) -> IpAddr {
-    ip.to_canonical()
-}
-
 impl ThreatStore {
     #[must_use]
     pub fn in_memory() -> Self {
@@ -128,7 +124,7 @@ impl ThreatStore {
             Ok(bytes) => match serde_json::from_slice::<Vec<ThreatRecord>>(&bytes) {
                 Ok(list) => list
                     .into_iter()
-                    .map(|record| (canonical(record.ip), record))
+                    .map(|record| (record.ip.to_canonical(), record))
                     .collect(),
                 Err(err) => {
                     warn!(%err, path = %path.display(), "The threat database is unreadable; starting empty");
@@ -157,8 +153,11 @@ impl ThreatStore {
     }
 
     pub fn record(&self, ip: IpAddr, reason: &str, now: u64) {
-        let ip = canonical(ip);
-        let reason: String = reason.chars().take(MAX_REASON_BYTES).collect();
+        let ip = ip.to_canonical();
+        let reason = reason
+            .char_indices()
+            .nth(MAX_REASON_CHARS)
+            .map_or(reason, |(cut, _)| &reason[..cut]);
         let mut state = self.state();
         if !state.records.contains_key(&ip) && state.records.len() >= MAX_RECORDS {
             evict_oldest(&mut state.records);
@@ -177,8 +176,10 @@ impl ThreatStore {
         });
         record.violations += 1;
         record.last_seen = now;
-        if record.reasons.contains_key(&reason) || record.reasons.len() < MAX_REASONS_PER_IP {
-            *record.reasons.entry(reason).or_insert(0) += 1;
+        if let Some(count) = record.reasons.get_mut(reason) {
+            *count += 1;
+        } else if record.reasons.len() < MAX_REASONS_PER_IP {
+            record.reasons.insert(reason.to_owned(), 1);
         }
         state.dirty = true;
     }
@@ -220,7 +221,7 @@ impl ThreatStore {
 
     #[must_use]
     pub fn get(&self, ip: IpAddr) -> Option<ThreatRecord> {
-        self.state().records.get(&canonical(ip)).cloned()
+        self.state().records.get(&ip.to_canonical()).cloned()
     }
 
     /// An unban is an operator saying the address is fine, so it is neither promoted nor reported
@@ -243,7 +244,7 @@ impl ThreatStore {
         let mut state = self.state();
         let removed = ips
             .iter()
-            .filter(|ip| state.records.remove(&canonical(**ip)).is_some())
+            .filter(|ip| state.records.remove(&ip.to_canonical()).is_some())
             .count();
         state.dirty |= removed > 0;
         removed
@@ -261,7 +262,7 @@ impl ThreatStore {
         let mut state = self.state();
         let mut changed = false;
         for ip in ips {
-            if let Some(record) = state.records.get_mut(&canonical(*ip))
+            if let Some(record) = state.records.get_mut(&ip.to_canonical())
                 && !record.promoted
             {
                 record.promoted = true;
@@ -273,7 +274,7 @@ impl ThreatStore {
 
     pub fn mark_reported(&self, ip: IpAddr, service: Service, now: u64) {
         let mut state = self.state();
-        if let Some(record) = state.records.get_mut(&canonical(ip)) {
+        if let Some(record) = state.records.get_mut(&ip.to_canonical()) {
             let violations = record.violations;
             record.reports.insert(
                 service.as_str().to_owned(),
@@ -498,6 +499,27 @@ mod tests {
         assert_eq!(record.violations, 3);
         assert_eq!((record.first_seen, record.last_seen), (10, 30));
         assert_eq!(record.reasons["ratelimit"], 2);
+    }
+
+    #[test]
+    fn reasons_are_cut_to_64_characters_and_capped_at_16_per_address() {
+        let store = ThreatStore::in_memory();
+        let long = "ż".repeat(70);
+        store.record(ip("203.0.113.9"), &long, 1);
+        store.record(ip("203.0.113.9"), &"ż".repeat(64), 2);
+        for n in 1..20 {
+            store.record(ip("203.0.113.9"), &format!("rule-{n}"), 3);
+        }
+        store.record(ip("203.0.113.9"), "rule-1", 4);
+        store.record(ip("203.0.113.9"), &long, 5);
+
+        let record = store.get(ip("203.0.113.9")).expect("record");
+        assert_eq!(record.violations, 23);
+        assert_eq!(record.reasons.len(), 16);
+        assert_eq!(record.reasons[&"ż".repeat(64)], 3);
+        assert_eq!(record.reasons["rule-1"], 2);
+        assert_eq!(record.reasons["rule-15"], 1);
+        assert!(!record.reasons.contains_key("rule-16"));
     }
 
     #[test]

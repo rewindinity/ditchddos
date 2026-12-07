@@ -676,3 +676,52 @@ async fn websocket_upgrades_carry_both_rule_sets_and_still_upgrade() {
         .await
         .expect("the upgrade survives the rules");
 }
+
+#[tokio::test]
+async fn a_path_rule_picks_the_cors_set_without_any_header_rules() {
+    let partner = "https://partner.example";
+    let edge = Edge::start(|backend| {
+        let mut domain = domain(backend);
+        domain.cors = edge_cors(|cors| {
+            cors.paths = vec![
+                serde_json::from_value(serde_json::json!({
+                    "match_type": "prefix",
+                    "pattern": "/public/",
+                    "allowed_origins": [partner],
+                    "allow_credentials": false,
+                }))
+                .expect("path rule"),
+            ];
+        });
+        domain
+    })
+    .await;
+
+    let under = edge
+        .send(CLIENT, Method::GET, "/public/feed", &[("origin", partner)])
+        .await;
+    assert_eq!(
+        under.header("access-control-allow-origin"),
+        Some(partner),
+        "{under:?}"
+    );
+    assert_eq!(under.header("access-control-allow-credentials"), None);
+
+    let elsewhere = edge
+        .send(CLIENT, Method::GET, "/private/feed", &[("origin", partner)])
+        .await;
+    assert_eq!(
+        elsewhere.header("access-control-allow-origin"),
+        None,
+        "{elsewhere:?}"
+    );
+
+    let base = edge
+        .send(CLIENT, Method::GET, "/private/feed", &[("origin", APP)])
+        .await;
+    assert_eq!(base.header("access-control-allow-origin"), Some(APP));
+    assert_eq!(
+        base.header("access-control-allow-credentials"),
+        Some("true")
+    );
+}

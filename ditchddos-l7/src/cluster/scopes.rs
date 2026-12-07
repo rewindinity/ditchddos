@@ -722,11 +722,6 @@ pub fn accepted(config: &DitchConfig) -> BTreeSet<SyncScope> {
     )
 }
 
-/// The header that carries the offered scopes, comma separated.
-pub const SCOPES_HEADER: &str = "x-ditch-sync-scopes";
-/// The header that names the pushing node.
-pub const SOURCE_HEADER: &str = "x-ditch-sync-source";
-
 #[must_use]
 pub fn parse_scopes(raw: &str) -> BTreeSet<SyncScope> {
     raw.split(',').filter_map(SyncScope::parse).collect()

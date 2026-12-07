@@ -1,15 +1,15 @@
 use bytes::{Buf, Bytes};
 use clap::Parser;
 use ditchddos_l7::config::{
-    ChallengeConfig, ConfigEngine, CorsConfig, DitchConfig, DomainConfig, DomainLimits, DomainMode,
-    DomainWafConfig, ErrorPageConfig, HeadersConfig, MonitorVerifyMode, OptimizationConfig,
-    ProtocolConfig, TlsCertConfig, UptimeMonitorConfig,
+    ChallengeConfig, CorsConfig, DomainConfig, DomainLimits, DomainMode, DomainWafConfig,
+    ErrorPageConfig, HeadersConfig, MonitorVerifyMode, OptimizationConfig, ProtocolConfig,
+    TlsCertConfig, UptimeMonitorConfig,
 };
 use ditchddos_l7::ipset::IpSetManager;
 use ditchddos_l7::layout::DirectoryLayout;
 use ditchddos_l7::proxy::{X_FORWARDED_FOR, X_FORWARDED_HOST, X_FORWARDED_PROTO, X_REAL_IP};
 use ditchddos_l7::server::L7Server;
-use ditchddos_l7::tls::{CertRegistry, load_certified_key_from_pem_bytes, ring_crypto_provider};
+use ditchddos_l7::tls::{CertRegistry, load_certified_key_from_pem_bytes};
 use ditchddos_l7::{CliArgs, RuntimeContext};
 use http::header::{
     CACHE_CONTROL, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, LOCATION, UPGRADE, USER_AGENT,
@@ -20,19 +20,21 @@ use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use quinn::crypto::rustls::QuicClientConfig;
-use rustls::RootCertStore;
 use rustls::pki_types::{CertificateDer, ServerName};
 use std::convert::Infallible;
 use std::fs;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use tokio::io::AsyncWriteExt;
-use tokio::net::{TcpListener, TcpSocket, TcpStream};
+use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsConnector;
+
+mod common;
+use common::{client_tls_config, connect_from, save_config};
 
 const MONITOR_IP: &str = "127.0.0.2";
 const VISITOR_IP: &str = "127.0.0.3";
@@ -191,16 +193,6 @@ async fn prepare_layout() -> (TempDir, DirectoryLayout) {
     (tmp, layout)
 }
 
-fn save_config(layout: &DirectoryLayout, domains: Vec<DomainConfig>) -> ConfigEngine {
-    let engine = ConfigEngine::load_or_init_local(layout.config_file()).expect("config");
-    let config = DitchConfig {
-        domains,
-        ..DitchConfig::default()
-    };
-    engine.save_local(config).expect("save config");
-    engine
-}
-
 async fn start_edge(domains: Vec<DomainConfig>) -> Edge {
     let (tmp, layout) = prepare_layout().await;
     let engine = save_config(&layout, domains);
@@ -256,15 +248,6 @@ impl Reply {
         assert_eq!(self.status, StatusCode::OK);
         assert_eq!(self.body, PAGE);
     }
-}
-
-async fn connect_from(source_ip: &str, addr: SocketAddr) -> TcpStream {
-    let socket = TcpSocket::new_v4().expect("socket");
-    let source: IpAddr = source_ip.parse().expect("source ip");
-    socket
-        .bind(SocketAddr::new(source, 0))
-        .expect("bind source");
-    socket.connect(addr).await.expect("connect")
 }
 
 async fn send_to(addr: SocketAddr, source_ip: &str, req: Request<Empty<Bytes>>) -> Reply {
@@ -813,19 +796,6 @@ async fn static_domain_health_follows_its_root_directory() {
     send(&edge, VISITOR_IP, get("/index.html", None))
         .await
         .assert_from_backend();
-}
-
-fn client_tls_config(root: &CertificateDer<'static>, alpn: &[u8]) -> Arc<rustls::ClientConfig> {
-    let mut roots = RootCertStore::empty();
-    roots.add(root.clone()).expect("add root");
-    static VERSIONS: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
-    let mut config = rustls::ClientConfig::builder_with_provider(ring_crypto_provider())
-        .with_protocol_versions(VERSIONS)
-        .expect("versions")
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    config.alpn_protocols = vec![alpn.to_vec()];
-    Arc::new(config)
 }
 
 struct TlsEdge {

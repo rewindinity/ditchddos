@@ -135,6 +135,26 @@ pub fn spawn_watchdog() -> Option<JoinHandle<()>> {
     }))
 }
 
+/// glibc gives each new thread an arena of its own, up to eight per core, and a flood brings
+/// many blocking-pool threads; what their arenas free stays scattered in them, out of reach of
+/// a trim. One arena per core measured no slower than the default. An operator's
+/// `MALLOC_ARENA_MAX` or `glibc.malloc.arena_max` tunable is left in charge.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub fn limit_malloc_arenas() {
+    let chosen = std::env::var_os("MALLOC_ARENA_MAX").is_some()
+        || std::env::var("GLIBC_TUNABLES").is_ok_and(|tunables| tunables.contains("arena_max"));
+    if chosen {
+        return;
+    }
+    let cores = std::thread::available_parallelism().map_or(2, std::num::NonZero::get);
+    let arenas = libc::c_int::try_from(cores.max(2)).unwrap_or(libc::c_int::MAX);
+    // SAFETY: mallopt only sets an allocator parameter, which glibc reads under its own lock.
+    unsafe { libc::mallopt(libc::M_ARENA_MAX, arenas) };
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+pub fn limit_malloc_arenas() {}
+
 /// Hands memory freed after a flood back to the system. glibc keeps it in its arenas, so without
 /// this a node would hold its peak until it restarts. Trimming walks every arena under its lock,
 /// so it runs only when a good amount is free, which steady traffic does not leave behind.

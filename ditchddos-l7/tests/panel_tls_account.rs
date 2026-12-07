@@ -1,7 +1,9 @@
 use bytes::Bytes;
 use ditchddos_l7::bans::ManualBans;
 use ditchddos_l7::cluster::ClusterManager;
-use ditchddos_l7::config::{CertPairConfig, ConfigEngine, DitchConfig, PanelTlsConfig};
+use ditchddos_l7::config::{
+    CertPairConfig, ConfigCheck, ConfigEngine, DitchConfig, PanelTlsConfig,
+};
 use ditchddos_l7::ipset::IpSetManager;
 use ditchddos_l7::layout::DirectoryLayout;
 use ditchddos_l7::{OperatingMode, PanelContext, PanelError, PanelServer};
@@ -584,10 +586,8 @@ async fn a_console_reset_ends_every_session_once_the_node_reloads() {
             .await
             .expect("reset");
     assert_eq!(username, "ops");
-    node.engine
-        .reload(&|_: &DitchConfig| Ok(()))
-        .await
-        .expect("reload");
+    let pass: Arc<ConfigCheck> = Arc::new(|_: &DitchConfig| Ok(()));
+    node.engine.reload(&pass).await.expect("reload");
 
     assert_eq!(
         client

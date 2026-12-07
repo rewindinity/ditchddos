@@ -24,6 +24,7 @@ type LateRefresh = Arc<OnceLock<NodeRefresh>>;
 const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
 
 fn main() -> Result<ExitCode> {
+    ditchddos_l7::supervise::limit_malloc_arenas();
     let args = CliArgs::parse();
     init_logging(&args);
     ditchddos_l7::supervise::install_panic_hook();
@@ -901,7 +902,7 @@ fn spawn_reload_on_sighup(
     let check: Arc<ConfigCheck> = Arc::new(move |config| check_config(config, &layout, mode));
     tokio::spawn(async move {
         while sighup.recv().await.is_some() {
-            match config_engine.reload(check.as_ref()).await {
+            match config_engine.reload(&check).await {
                 Ok(applied) => {
                     info!("Reloaded the configuration on SIGHUP");
                     if let Some(refresh) = late_refresh.get() {

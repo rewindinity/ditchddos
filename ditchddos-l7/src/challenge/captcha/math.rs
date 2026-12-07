@@ -8,6 +8,8 @@ use std::sync::LazyLock;
 
 const TTL_MS: u64 = 60_000;
 const MAX_OPERAND: i16 = 40;
+// The answer is sealed as `i8`.
+const _: () = assert!(1 - MAX_OPERAND >= i8::MIN as i16 && 2 * MAX_OPERAND <= i8::MAX as i16);
 const DECOYS: usize = 5;
 const DECOY_CHARS: &[u8] = b"0123456789+-";
 
@@ -142,12 +144,6 @@ mod tests {
 
         assert!(results.iter().any(|result| *result < 0));
         assert!(results.iter().any(|result| *result > 40));
-    }
-
-    #[test]
-    fn the_extremes_fit_the_sealed_type() {
-        assert_eq!((1 - 40) as i8, -39);
-        assert_eq!((40 + 40) as i8, 80);
     }
 
     #[test]

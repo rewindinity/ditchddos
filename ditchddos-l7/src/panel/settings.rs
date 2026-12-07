@@ -1,17 +1,24 @@
 use super::access::{check_allowed_networks, network_allows};
 use super::activity::ActivityKind;
+use super::api::{config_body, default_true, json_body, non_empty};
 use super::auth::random_hex;
+use super::tokens::TokenGrant;
 use super::{Panel, check_panel_config};
 use crate::cluster::{NodeStatus, check_cluster_config};
+use crate::config::TelemetryMode;
 use crate::config::{
     CertPairConfig, ClusterTlsConfig, DitchConfig, Ipv6Config, ListenerConfig, LoggingConfig,
     PanelTlsConfig,
 };
 use crate::metrics::check_metrics_config;
 use crate::server::admin::Refusal;
+use crate::server::admin::{ApiResponse, reply};
+use http::{Method, Request, StatusCode};
+use hyper::body::Incoming;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::net::IpAddr;
+use std::net::SocketAddr;
 
 #[derive(Debug, Serialize)]
 struct ClusterView {
@@ -452,14 +459,12 @@ impl Panel {
     pub(super) async fn rotate_api_key(&self) -> Result<serde_json::Value, Refusal> {
         let new_key = random_hex(32).ok_or_else(|| Refusal::internal("no randomness available"))?;
         let _serialized = self.config_edits.lock().await;
-        if self.context.engine.load().cluster.api_key.is_none() {
-            let mut next = (*self.context.engine.snapshot()).clone();
+        let edit = self.context.engine.edit().await;
+        if edit.current().cluster.api_key.is_none() {
+            let mut next = (*edit.current()).clone();
             next.cluster.api_key = Some(new_key);
-            self.context
-                .engine
-                .save(next)
-                .await
-                .map_err(Refusal::internal)?;
+            edit.save(next).await.map_err(Refusal::internal)?;
+            drop(edit);
             self.activity.record(
                 ActivityKind::ApiKey,
                 "Generated a cluster API key",
@@ -467,6 +472,8 @@ impl Panel {
             );
             return Ok(json!({ "switched": true, "nodes": [] }));
         }
+        // The rotation pushes to every worker first and takes the edit only to save.
+        drop(edit);
 
         let (replies, switched) = self.context.manager.rotate_api_key(&new_key).await;
         drop(_serialized);
@@ -484,6 +491,257 @@ impl Panel {
             Vec::new(),
         );
         Ok(json!({ "switched": switched, "nodes": nodes }))
+    }
+}
+
+const MAX_RETENTION_HOURS: u32 = 10 * 365 * 24;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PagesSettings {
+    language: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TelemetrySettings {
+    mode: TelemetryMode,
+    overall_retention_hours: u32,
+    full_retention_hours: u32,
+    /// Write-only: it can hold a password, so reads report `database_configured` instead.
+    #[serde(default, skip_serializing)]
+    postgres_url: Option<String>,
+    #[serde(default)]
+    database_configured: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct XdpPresets {
+    preset_ditchddos: bool,
+    preset_ratelimit: bool,
+    preset_geoblock: bool,
+    preset_malicious: bool,
+    preset_anti_amp: bool,
+    preset_tls_anomaly: bool,
+    preset_quic_anomaly: bool,
+    preset_synflood: bool,
+    preset_icmp: bool,
+    preset_fragment: bool,
+    preset_l4_anomaly: bool,
+    preset_byte_rate: bool,
+    #[serde(default = "default_true")]
+    preset_asn: bool,
+    /// Left as is when absent, so older clients keep working.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    internal_interfaces: Option<Vec<String>>,
+}
+
+const NODE_SECTIONS: [&str; 8] = [
+    "listeners",
+    "panel",
+    "acme",
+    "cache",
+    "observability",
+    "cluster",
+    "ipv6",
+    "identity",
+];
+
+impl Panel {
+    pub(super) async fn settings_route(
+        &self,
+        method: &Method,
+        parts: &[&str],
+        req: Request<Incoming>,
+        peer: SocketAddr,
+        grant: Option<&TokenGrant>,
+    ) -> ApiResponse {
+        match (method, parts) {
+            (&Method::GET, ["settings"]) => reply(Ok(self.settings())),
+            (&Method::PUT, ["settings", "telemetry"]) => {
+                reply(self.update_telemetry(req, grant).await)
+            }
+            (&Method::PUT, ["settings", "xdp"]) => reply(self.update_presets(req).await),
+            (&Method::PUT, ["settings", "ja4"]) => match json_body(req).await {
+                Ok(update) => reply(self.update_ja4(update).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::GET, ["settings", "node"]) => reply(Ok::<_, Refusal>(self.node_settings())),
+            (&Method::PUT, ["settings", section]) if NODE_SECTIONS.contains(section) => {
+                self.update_node_section(section, req, peer).await
+            }
+            (&Method::POST, ["settings", "cluster", "rotate-key"]) => {
+                reply(self.rotate_api_key().await)
+            }
+            (&Method::PUT, ["settings", "scan"]) => {
+                match json_body::<crate::config::ScanProtectionConfig>(req).await {
+                    Ok(update) => reply(self.update_scan_protection(update).await),
+                    Err(refused) => reply(Err::<(), _>(refused)),
+                }
+            }
+            (&Method::PUT, ["settings", "pages"]) => match json_body::<PagesSettings>(req).await {
+                Ok(update) => reply(self.update_pages(update).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::PUT, ["settings", "threats"]) => match json_body(req).await {
+                Ok(update) => reply(self.update_threat_settings(update).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            _ => reply(Err::<(), _>(Refusal::not_found("unknown route"))),
+        }
+    }
+
+    async fn update_node_section(
+        &self,
+        section: &str,
+        req: Request<Incoming>,
+        peer: SocketAddr,
+    ) -> ApiResponse {
+        macro_rules! apply {
+            ($method:ident) => {
+                match config_body(req).await {
+                    Ok(body) => reply(self.$method(body).await),
+                    Err(refused) => reply(Err::<(), _>(refused)),
+                }
+            };
+        }
+        match section {
+            "listeners" => apply!(update_listeners),
+            "panel" => match config_body(req).await {
+                Ok(body) => reply(self.update_panel_settings(body, peer.ip()).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            "acme" => apply!(update_acme),
+            "cache" => apply!(update_cache),
+            "observability" => apply!(update_observability),
+            "ipv6" => apply!(update_ipv6),
+            "identity" => apply!(update_identity),
+            _ => apply!(update_cluster),
+        }
+    }
+
+    async fn update_pages(&self, update: PagesSettings) -> Result<PagesSettings, Refusal> {
+        crate::i18n::check_page_language(&update.language, "language")
+            .map_err(Refusal::unprocessable)?;
+        let language = update.language.clone();
+        self.edit_config(move |config| {
+            config.page_language = language;
+            Ok(())
+        })
+        .await?;
+        Ok(update)
+    }
+
+    pub(super) fn settings(&self) -> serde_json::Value {
+        let config = self.context.engine.load();
+        let xdp = &config.xdp;
+        json!({
+            "telemetry": TelemetrySettings {
+                mode: config.telemetry.mode,
+                overall_retention_hours: config.telemetry.overall_retention_hours,
+                full_retention_hours: config.telemetry.full_retention_hours,
+                postgres_url: None,
+                database_configured: config.telemetry_postgres_url().is_some(),
+            },
+            "xdp": XdpPresets {
+                preset_ditchddos: xdp.preset_ditchddos,
+                preset_ratelimit: xdp.preset_ratelimit,
+                preset_geoblock: xdp.preset_geoblock,
+                preset_malicious: xdp.preset_malicious,
+                preset_anti_amp: xdp.preset_anti_amp,
+                preset_tls_anomaly: xdp.preset_tls_anomaly,
+                preset_quic_anomaly: xdp.preset_quic_anomaly,
+                preset_synflood: xdp.preset_synflood,
+                preset_icmp: xdp.preset_icmp,
+                preset_fragment: xdp.preset_fragment,
+                preset_l4_anomaly: xdp.preset_l4_anomaly,
+                preset_byte_rate: xdp.preset_byte_rate,
+                preset_asn: xdp.preset_asn,
+                internal_interfaces: Some(xdp.internal_interfaces.clone()),
+            },
+            "trusted_proxies": !config.listeners.trusted_proxies.is_empty(),
+            "ja4_tool_fingerprints": config.ja4_tool_fingerprints,
+            "threats": super::threats::settings_view(&config.threats),
+            "scan_protection": config.scan_protection,
+            "pages": PagesSettings { language: config.page_language.clone() },
+        })
+    }
+
+    async fn update_telemetry(
+        &self,
+        req: Request<Incoming>,
+        grant: Option<&TokenGrant>,
+    ) -> Result<serde_json::Value, Refusal> {
+        let update: TelemetrySettings = json_body(req).await?;
+        // The database receives every domain's request log and the panel's activity log, so
+        // choosing it is a system setting, not a statistics one.
+        let moves_database = update.postgres_url.as_deref().is_some_and(|url| {
+            !url.trim().is_empty()
+                && self.context.engine.load().telemetry.postgres_url.as_deref() != Some(url)
+        });
+        if moves_database
+            && grant.is_some_and(|grant| {
+                !grant.token.allows(
+                    crate::config::ApiArea::System,
+                    crate::config::ApiAccess::Write,
+                )
+            })
+        {
+            return Err(Refusal::new(
+                StatusCode::FORBIDDEN,
+                "changing the telemetry database needs the system area with write access",
+            ));
+        }
+        if update.overall_retention_hours > MAX_RETENTION_HOURS
+            || update.full_retention_hours > MAX_RETENTION_HOURS
+        {
+            return Err(Refusal::unprocessable("keep retention under ten years"));
+        }
+
+        self.edit_config(move |config| {
+            config.telemetry.mode = update.mode;
+            config.telemetry.overall_retention_hours = update.overall_retention_hours;
+            config.telemetry.full_retention_hours = update.full_retention_hours;
+            if let Some(url) = non_empty(update.postgres_url) {
+                config.telemetry.postgres_url = Some(url);
+            }
+            if update.mode != TelemetryMode::Off && config.telemetry_postgres_url().is_none() {
+                return Err(Refusal::unprocessable(
+                    "add a database address before turning statistics on",
+                ));
+            }
+            Ok(())
+        })
+        .await?;
+        Ok(self.settings())
+    }
+
+    async fn update_presets(&self, req: Request<Incoming>) -> Result<serde_json::Value, Refusal> {
+        let update: XdpPresets = json_body(req).await?;
+        self.edit_config(move |config| {
+            let xdp = &mut config.xdp;
+            xdp.preset_ditchddos = update.preset_ditchddos;
+            xdp.preset_ratelimit = update.preset_ratelimit;
+            xdp.preset_geoblock = update.preset_geoblock;
+            xdp.preset_malicious = update.preset_malicious;
+            xdp.preset_anti_amp = update.preset_anti_amp;
+            xdp.preset_tls_anomaly = update.preset_tls_anomaly;
+            xdp.preset_quic_anomaly = update.preset_quic_anomaly;
+            xdp.preset_synflood = update.preset_synflood;
+            xdp.preset_icmp = update.preset_icmp;
+            xdp.preset_fragment = update.preset_fragment;
+            xdp.preset_l4_anomaly = update.preset_l4_anomaly;
+            xdp.preset_byte_rate = update.preset_byte_rate;
+            xdp.preset_asn = update.preset_asn;
+            if let Some(internal) = update.internal_interfaces {
+                xdp.internal_interfaces = crate::config::clean_interface_patterns(internal)
+                    .map_err(Refusal::unprocessable)?;
+            }
+            Ok(())
+        })
+        .await?;
+        Ok(self.settings())
     }
 }
 

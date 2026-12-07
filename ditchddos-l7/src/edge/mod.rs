@@ -34,6 +34,8 @@ struct DomainEdge {
     name: String,
     cors: Option<CorsPolicy>,
     headers: HeaderPolicy,
+    /// Whether a CORS path set or a header rule condition reads the request path.
+    needs_path: bool,
 }
 
 impl DomainEdge {
@@ -45,10 +47,12 @@ impl DomainEdge {
                 .map_err(|err| errors.push(err))
                 .ok(),
         };
+        let needs_path = cors.as_ref().is_some_and(CorsPolicy::needs_path) || headers.needs_path();
         let edge = Self {
             name: domain.domain.clone(),
             cors,
             headers,
+            needs_path,
         };
         (edge, errors)
     }
@@ -64,16 +68,16 @@ struct Compiled {
 }
 
 impl Compiled {
-    fn domain(&self, index: usize) -> Option<Arc<DomainEdge>> {
+    fn domain(&self, index: usize) -> Option<&Arc<DomainEdge>> {
         let slot = self.domains.get(index)?;
         let domain = self.config.domains.get(index)?;
-        Some(Arc::clone(slot.get_or_init(|| {
+        Some(slot.get_or_init(|| {
             let (edge, errors) = DomainEdge::compile(domain);
             for err in errors {
                 error!(domain = %domain.domain, %err, "Skipping an invalid CORS or header rule");
             }
             Arc::new(edge)
-        })))
+        }))
     }
 }
 
@@ -112,18 +116,18 @@ impl Edge {
             .map_or(Ok(()), Err)
     }
 
-    fn compiled(&self, config: &Arc<DitchConfig>) -> Arc<Compiled> {
+    fn with_compiled<T>(&self, config: &Arc<DitchConfig>, f: impl FnOnce(&Compiled) -> T) -> T {
         if let Some(compiled) = &*self.current.load()
             && Arc::ptr_eq(&compiled.config, config)
         {
-            return Arc::clone(compiled);
+            return f(compiled);
         }
         let compiled = Arc::new(Compiled {
             config: Arc::clone(config),
             domains: config.domains.iter().map(|_| OnceLock::new()).collect(),
         });
         self.current.store(Some(Arc::clone(&compiled)));
-        compiled
+        f(&compiled)
     }
 
     /// `None` for a domain with neither CORS nor header rules, which then costs nothing more.
@@ -152,22 +156,24 @@ impl Edge {
         ctx: &RequestContext,
         wanted: impl FnOnce(&DomainEdge) -> bool,
     ) -> Option<Arc<EdgeRequest>> {
-        let domain = self
-            .compiled(ctx.config_arc())
-            .domain(ctx.domain_index()?)?;
-        if !wanted(&domain) {
-            return None;
-        }
+        let index = ctx.domain_index()?;
+        let domain = self.with_compiled(ctx.config_arc(), |compiled| {
+            compiled
+                .domain(index)
+                .filter(|domain| wanted(domain))
+                .map(Arc::clone)
+        })?;
 
-        let path = RequestPath::parse(req.uri()).normalized.into_owned();
+        let path = if domain.needs_path {
+            RequestPath::parse(req.uri()).normalized.into_owned()
+        } else {
+            String::new()
+        };
         let cors = domain
             .cors
             .as_ref()
             .map(|cors| cors.classify(req, ctx.host(), &path));
-        let values = Var::ALL
-            .iter()
-            .any(|var| domain.headers.uses(*var))
-            .then(|| self.values(&domain, ctx));
+        let values = domain.headers.uses_any().then(|| self.values(&domain, ctx));
         Some(Arc::new(EdgeRequest {
             domain,
             method: req.method().clone(),
@@ -338,7 +344,6 @@ impl EdgeRequest {
             } => {
                 let mut resp = no_content();
                 cors.write_preflight(*set, allow_origin, *private_network, resp.headers_mut());
-                ensure_vary_origin(resp.headers_mut());
                 Some(Answer::Preflight(resp))
             }
             CorsRequest::Refused { forbid: true, .. } => Some(refused()),
@@ -375,7 +380,12 @@ impl EdgeRequest {
         };
         if rules_apply {
             let status = resp.status();
-            let ray_id = rejection_ray_id(&resp).map(|ray_id| ray_id.to_string());
+            let ray_id = self
+                .domain
+                .headers
+                .uses(Var::RayId)
+                .then(|| rejection_ray_id(&resp).map(|ray_id| ray_id.to_string()))
+                .flatten();
             let skipped = self.domain.headers.apply_response(
                 resp.headers_mut(),
                 &self.matched(),
@@ -455,5 +465,93 @@ fn ensure_vary_origin(headers: &mut HeaderMap) {
         });
     if !varies {
         headers.append(VARY, HeaderValue::from_static("Origin"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::handler::empty_response_body;
+    use crate::server::metadata::ConnectionMetadata;
+
+    fn config() -> Arc<DitchConfig> {
+        let domain = |name: &str, extra: serde_json::Value| -> DomainConfig {
+            let mut value = serde_json::json!({
+                "domain": name,
+                "mode": { "type": "proxy", "backend_url": "http://127.0.0.1:9" },
+            });
+            value
+                .as_object_mut()
+                .expect("object")
+                .extend(extra.as_object().expect("object").clone());
+            serde_json::from_value(value).expect("domain")
+        };
+        Arc::new(DitchConfig {
+            domains: vec![
+                domain("inert.test", serde_json::json!({})),
+                domain(
+                    "cors.test",
+                    serde_json::json!({ "cors": {
+                        "mode": "edge",
+                        "allowed_origins": ["https://app.test"]
+                    }}),
+                ),
+                domain(
+                    "headers.test",
+                    serde_json::json!({ "headers": {
+                        "response": [{ "op": "set", "name": "X-A", "value": "1" }]
+                    }}),
+                ),
+            ],
+            ..DitchConfig::default()
+        })
+    }
+
+    fn context(config: &Arc<DitchConfig>, index: Option<usize>) -> RequestContext {
+        let connection = ConnectionMetadata::plaintext(
+            "203.0.113.7:1000".parse().expect("peer"),
+            "127.0.0.1:80".parse().expect("local"),
+        );
+        RequestContext::new(
+            Arc::new(connection),
+            Arc::clone(config),
+            "host.test".into(),
+            index,
+        )
+    }
+
+    fn request() -> Request<ReqBody> {
+        Request::builder()
+            .uri("/a")
+            .body(empty_response_body())
+            .expect("request")
+    }
+
+    #[test]
+    fn begin_skips_inert_domains_and_reuses_one_snapshots_compiled_domain() {
+        let edge = Edge::default();
+        let config = config();
+        let req = request();
+        let at = |index| context(&config, index);
+
+        assert!(edge.begin(&req, &at(Some(0))).is_none());
+        assert!(edge.begin_refused(&req, &at(Some(0))).is_none());
+        assert!(edge.begin(&req, &at(Some(1))).is_some());
+        assert!(edge.begin_refused(&req, &at(Some(1))).is_some());
+        assert!(edge.begin(&req, &at(Some(2))).is_some());
+        assert!(edge.begin_refused(&req, &at(Some(2))).is_none());
+        assert!(edge.begin(&req, &at(Some(9))).is_none());
+        assert!(edge.begin(&req, &at(None)).is_none());
+
+        let first = edge.begin(&req, &at(Some(1))).expect("cors");
+        let again = edge.begin(&req, &at(Some(1))).expect("cors");
+        assert!(Arc::ptr_eq(&first.domain, &again.domain));
+
+        let reloaded = Arc::new((*config).clone());
+        let fresh = edge
+            .begin(&req, &context(&reloaded, Some(1)))
+            .expect("cors");
+        assert!(!Arc::ptr_eq(&first.domain, &fresh.domain));
+        assert_eq!(fresh.domain.name, "cors.test");
     }
 }

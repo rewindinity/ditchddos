@@ -6,8 +6,9 @@ use http::header::{
     ACCESS_CONTROL_REQUEST_METHOD, HOST, HeaderMap, HeaderName, HeaderValue, ORIGIN,
 };
 use http::{Method, Request};
+use std::borrow::Cow;
 
-const ACCESS_CONTROL_REQUEST_PRIVATE_NETWORK: HeaderName =
+pub(super) const ACCESS_CONTROL_REQUEST_PRIVATE_NETWORK: HeaderName =
     HeaderName::from_static("access-control-request-private-network");
 const ACCESS_CONTROL_ALLOW_PRIVATE_NETWORK: HeaderName =
     HeaderName::from_static("access-control-allow-private-network");
@@ -15,9 +16,9 @@ const TRUE: HeaderValue = HeaderValue::from_static("true");
 const ANY: HeaderValue = HeaderValue::from_static("*");
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Origin {
-    scheme: String,
-    host: String,
+struct Origin<'a> {
+    scheme: Cow<'a, str>,
+    host: Cow<'a, str>,
     /// `None` for the scheme's default port, which browsers leave out.
     port: Option<u16>,
 }
@@ -30,8 +31,17 @@ const fn default_port(scheme: &str) -> Option<u16> {
     }
 }
 
-impl Origin {
-    fn parse(raw: &str) -> Result<Self, &'static str> {
+/// Browsers send origins in lowercase, so the copy is almost never made.
+fn ascii_lowercase(text: &str) -> Cow<'_, str> {
+    if text.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(text.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+impl<'a> Origin<'a> {
+    fn parse(raw: &'a str) -> Result<Self, &'static str> {
         let (scheme, authority) = raw.split_once("://").ok_or("an origin needs a scheme")?;
         let scheme_ok = scheme.starts_with(|c: char| c.is_ascii_alphabetic())
             && scheme
@@ -65,7 +75,7 @@ impl Origin {
             return Err("invalid host");
         }
 
-        let scheme = scheme.to_ascii_lowercase();
+        let scheme = ascii_lowercase(scheme);
         let port = match port {
             Some(port) => Some(port.parse::<u16>().map_err(|_| "invalid port")?),
             None => None,
@@ -73,9 +83,17 @@ impl Origin {
         .filter(|port| Some(*port) != default_port(&scheme));
         Ok(Self {
             scheme,
-            host: host.to_ascii_lowercase(),
+            host: ascii_lowercase(host),
             port,
         })
+    }
+
+    fn into_owned(self) -> Origin<'static> {
+        Origin {
+            scheme: Cow::Owned(self.scheme.into_owned()),
+            host: Cow::Owned(self.host.into_owned()),
+            port: self.port,
+        }
     }
 }
 
@@ -83,9 +101,9 @@ impl Origin {
 struct OriginList {
     any: bool,
     null: bool,
-    exact: Vec<Origin>,
+    exact: Vec<Origin<'static>>,
     /// Hosts of the form `*.example.com`.
-    wildcard: Vec<Origin>,
+    wildcard: Vec<Origin<'static>>,
 }
 
 impl OriginList {
@@ -97,7 +115,8 @@ impl OriginList {
                 "null" => list.null = true,
                 raw => {
                     let origin = Origin::parse(raw)
-                        .map_err(|why| format!("allowed origin `{raw}`: {why}"))?;
+                        .map_err(|why| format!("allowed origin `{raw}`: {why}"))?
+                        .into_owned();
                     if origin.host.starts_with("*.") {
                         list.wildcard.push(origin);
                     } else if origin.host.contains('*') {
@@ -113,9 +132,9 @@ impl OriginList {
         Ok(list)
     }
 
-    fn admits(&self, origin: &Origin) -> bool {
+    fn admits(&self, origin: &Origin<'_>) -> bool {
         let same_place =
-            |listed: &Origin| listed.scheme == origin.scheme && listed.port == origin.port;
+            |listed: &Origin<'_>| listed.scheme == origin.scheme && listed.port == origin.port;
         self.any
             || self
                 .exact
@@ -214,7 +233,7 @@ impl CorsSet {
         })
     }
 
-    fn allow_origin(&self, raw: &HeaderValue, origin: Option<&Origin>) -> Option<HeaderValue> {
+    fn allow_origin(&self, raw: &HeaderValue, origin: Option<&Origin<'_>>) -> Option<HeaderValue> {
         match origin {
             None if raw.as_bytes() == b"null" && self.origins.null => Some(raw.clone()),
             Some(origin) if self.origins.admits(origin) => {
@@ -274,6 +293,10 @@ impl CorsPolicy {
             .map_or(&self.base, |(_, set)| set)
     }
 
+    pub(super) fn needs_path(&self) -> bool {
+        !self.paths.is_empty()
+    }
+
     pub(super) fn classify<B>(&self, req: &Request<B>, host: &str, path: &str) -> CorsRequest {
         let headers = req.headers();
         let Some(raw) = headers.get(ORIGIN) else {
@@ -324,6 +347,7 @@ impl CorsPolicy {
         }
     }
 
+    /// The whole answer, `Vary: Origin` included, for the edge and the panel's preview alike.
     pub(super) fn write_preflight(
         &self,
         set: usize,
@@ -346,6 +370,7 @@ impl CorsPolicy {
         if compiled.private_network && private_network.0 {
             out.insert(ACCESS_CONTROL_ALLOW_PRIVATE_NETWORK, TRUE);
         }
+        super::ensure_vary_origin(out);
     }
 }
 
@@ -363,7 +388,7 @@ fn request_port<B>(req: &Request<B>) -> Option<u16> {
 
 /// Browsers send `Origin` on their own site's `POST` too, which `forbid` must not refuse. The
 /// scheme is not compared, because TLS may end in front of DitchDDoS.
-fn is_own_origin(origin: &Origin, host: &str, port: Option<u16>) -> bool {
+fn is_own_origin(origin: &Origin<'_>, host: &str, port: Option<u16>) -> bool {
     let default = default_port(&origin.scheme);
     let origin_host = origin.host.trim_start_matches('[').trim_end_matches(']');
     let host = host.trim_start_matches('[').trim_end_matches(']');
@@ -421,6 +446,8 @@ mod tests {
         for origin in [
             "https://app.example.com",
             "https://APP.example.com",
+            "HTTPS://app.example.com",
+            "https://CDN.Example.COM",
             "https://app.example.com:443",
             "https://cdn.example.com",
             "http://localhost:3000",
@@ -459,6 +486,7 @@ mod tests {
             "https://api.example.net",
             "http://api.example.net",
             "https://api.example.net:443",
+            "HTTPS://API.Example.net",
         ] {
             assert_eq!(
                 allowed(&cors, origin).as_deref(),
@@ -521,6 +549,7 @@ mod tests {
         assert_eq!(out[ACCESS_CONTROL_ALLOW_METHODS], "GET, HEAD, POST");
         assert_eq!(out[ACCESS_CONTROL_MAX_AGE], "600");
         assert_eq!(out[ACCESS_CONTROL_ALLOW_PRIVATE_NETWORK], "true");
+        assert_eq!(out[http::header::VARY], "Origin");
         assert!(!out.contains_key(ACCESS_CONTROL_ALLOW_HEADERS));
 
         let options = request(Method::OPTIONS, Some("https://elsewhere.test"), &[]);

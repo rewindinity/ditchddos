@@ -59,10 +59,13 @@ pub struct Status {
 
 #[must_use]
 pub fn status(config: &DitchConfig) -> Status {
-    let state = lock();
+    let (running, report) = {
+        let state = lock();
+        (state.running.is_some(), state.report.clone())
+    };
     Status {
-        running: state.running.is_some(),
-        report: state.report.clone(),
+        running,
+        report,
         l3_available: selftest::available(&config.xdp.bpf_pin_dir),
     }
 }
@@ -87,11 +90,14 @@ fn local(bind: &str) -> Option<SocketAddr> {
 
 fn domain_name(config: &DitchConfig, wanted: Option<&str>) -> Option<String> {
     match wanted {
-        Some(name) => config
-            .domains
-            .iter()
-            .find(|domain| domain.domain.eq_ignore_ascii_case(name))
-            .map(|domain| domain.domain.clone()),
+        Some(name) => {
+            let wanted = crate::config::normalize_domain(name);
+            config
+                .domains
+                .iter()
+                .find(|domain| crate::config::normalize_domain(&domain.domain) == wanted)
+                .map(|domain| domain.domain.clone())
+        }
         None => config.domains.first().map(|domain| domain.domain.clone()),
     }
 }
@@ -293,5 +299,28 @@ mod tests {
         assert_eq!(local("[::]:443"), Some("127.0.0.1:443".parse().unwrap()));
         assert_eq!(local("192.0.2.5:80"), Some("192.0.2.5:80".parse().unwrap()));
         assert_eq!(local("nonsense"), None);
+    }
+
+    #[test]
+    fn the_requested_domain_is_found_by_its_normalized_name() {
+        let mut config = DitchConfig::default();
+        for name in ["first.test", "Second.Test"] {
+            config.domains.push(
+                serde_json::from_value(serde_json::json!({
+                    "domain": name,
+                    "mode": crate::config::DomainMode::proxy("http://127.0.0.1:9"),
+                }))
+                .unwrap(),
+            );
+        }
+        assert_eq!(domain_name(&config, None).as_deref(), Some("first.test"));
+        for wanted in ["second.test", "SECOND.TEST", " second.test.", "Second.Test"] {
+            assert_eq!(
+                domain_name(&config, Some(wanted)).as_deref(),
+                Some("Second.Test"),
+                "{wanted}"
+            );
+        }
+        assert_eq!(domain_name(&config, Some("third.test")), None);
     }
 }

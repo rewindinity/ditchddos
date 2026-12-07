@@ -7,7 +7,7 @@ use ditchddos_l7::ipset::IpSetManager;
 use ditchddos_l7::layout::DirectoryLayout;
 use ditchddos_l7::server::handler::{DefaultL7Handler, RequestHandler, full_response_body};
 use ditchddos_l7::server::{L7Server, ReqBody, RequestContext, RespBody};
-use ditchddos_l7::tls::{CertRegistry, load_certified_key_from_pem_bytes, ring_crypto_provider};
+use ditchddos_l7::tls::{CertRegistry, load_certified_key_from_pem_bytes};
 use ditchddos_l7::waf::{BanPreset, BanRequest, BanSink, WafEngine};
 use http::header::{COOKIE, HOST, SET_COOKIE, USER_AGENT};
 use http::{HeaderValue, Request, Response, StatusCode, Version};
@@ -16,20 +16,22 @@ use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use quinn::crypto::rustls::QuicClientConfig;
-use rustls::RootCertStore;
-use rustls::crypto::{CryptoProvider, ring};
+use rustls::crypto::ring;
 use rustls::pki_types::{CertificateDer, ServerName};
 use std::convert::Infallible;
 use std::fs;
 use std::future::Future;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tempfile::TempDir;
-use tokio::net::{TcpListener, TcpSocket, TcpStream};
+use tokio::net::TcpListener;
 use tokio_rustls::TlsConnector;
+
+mod common;
+use common::{browser_tls, connect_from, tls_config};
 
 const CLIENT_IP: &str = "127.0.0.2";
 const OTHER_IP: &str = "127.0.0.3";
@@ -244,41 +246,11 @@ impl Edge {
     }
 }
 
-fn tls_config(
-    root: &CertificateDer<'static>,
-    provider: CryptoProvider,
-    alpn: &[u8],
-) -> Arc<rustls::ClientConfig> {
-    let mut roots = RootCertStore::empty();
-    roots.add(root.clone()).expect("add root");
-    static VERSIONS: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
-    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
-        .with_protocol_versions(VERSIONS)
-        .expect("versions")
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    config.alpn_protocols = vec![alpn.to_vec()];
-    Arc::new(config)
-}
-
-fn browser_tls(root: &CertificateDer<'static>, alpn: &[u8]) -> Arc<rustls::ClientConfig> {
-    tls_config(root, Arc::unwrap_or_clone(ring_crypto_provider()), alpn)
-}
-
 /// A different cipher list is the kind of change a bot's TLS library makes.
 fn bot_tls(root: &CertificateDer<'static>) -> Arc<rustls::ClientConfig> {
     let mut provider = ring::default_provider();
     provider.cipher_suites.truncate(1);
     tls_config(root, provider, b"http/1.1")
-}
-
-async fn connect_from(source_ip: &str, addr: SocketAddr) -> TcpStream {
-    let socket = TcpSocket::new_v4().expect("socket");
-    let source: IpAddr = source_ip.parse().expect("source ip");
-    socket
-        .bind(SocketAddr::new(source, 0))
-        .expect("bind source");
-    socket.connect(addr).await.expect("connect")
 }
 
 #[derive(Debug)]

@@ -30,7 +30,7 @@ named `legacy`.
 - **TTLs.** `edge_ttl` is `respect_origin` (Cache-Control and Expires, else `default_secs`) or
   `override`; `status_ttl` sets one per status or class (`"404": 60`, `"5xx": 0`); `browser_ttl` is
   `respect` or `override`.
-- **Key.** Domain, host, path and encoding always count. `key.query` is `include` (sorted),
+- **Key.** Domain, host, path and encoding always count. `key.query` is `include` (sorted by name; a repeated name keeps its order),
   `ignore`, `{ "only": [...] }` or `{ "except": [...] }`; `key.headers` and `key.cookies` add more.
   A `Vary` on anything else is not stored unless the rule has `ignore_vary`.
 - **Never stored:** answers that set cookies (unless `strip_set_cookie`, and never DitchDDoS's own),

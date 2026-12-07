@@ -1,4 +1,4 @@
-use crate::config::{DitchConfig, DomainConfig};
+use crate::config::{DitchConfig, DomainConfig, OfferedChallenges};
 use crate::metrics::DomainMetrics;
 use crate::optimization::CacheRules;
 use crate::server::runtime::{ConfigRuntime, DomainRuntime};
@@ -271,6 +271,14 @@ impl RequestContext {
     pub(crate) fn domain_metrics(&self) -> Option<&DomainMetrics> {
         let (domain, runtime) = self.runtime.domain(self.domain_index?)?;
         Some(runtime.metrics(domain))
+    }
+
+    /// Empty without a domain.
+    pub(crate) fn offered_challenges(&self) -> OfferedChallenges {
+        self.domain_index
+            .and_then(|index| self.runtime.domain(index))
+            .map(|(domain, runtime)| runtime.offered_challenges(domain))
+            .unwrap_or_default()
     }
 
     pub(crate) fn cache_rules(&self) -> Option<&CacheRules> {

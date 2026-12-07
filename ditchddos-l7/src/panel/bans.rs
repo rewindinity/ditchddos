@@ -1,16 +1,24 @@
 use super::Panel;
 use super::activity::{ActivityKind, Change};
+use super::api::{json_body, outcomes, query_param};
+use super::tokens::TokenGrant;
 use crate::bans::{
     BanScope, BanTarget, EditError, MAX_NOTE_CHARS, ManualBan, ProtectedNetworks, is_too_broad,
     local_addresses,
 };
 use crate::challenge::unix_now;
 use crate::server::admin::Refusal;
+use crate::server::admin::{ApiResponse, reply};
 use crate::waf::BanPreset;
+use crate::xdp::BanList;
 use http::StatusCode;
+use http::{Method, Request, Uri};
+use hyper::body::Incoming;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::net::IpAddr;
+use std::net::SocketAddr;
+use std::sync::Arc;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -311,6 +319,133 @@ impl Panel {
         let mut flushed = self.flush(BanPreset::Manual).await;
         flushed["listed"] = json!(listed);
         Ok(flushed)
+    }
+}
+
+const DEFAULT_BAN_ROWS: usize = 1000;
+
+#[derive(Debug, Serialize)]
+pub(super) struct NodeBans {
+    node: String,
+    pub(super) list: Option<BanList>,
+    error: Option<String>,
+}
+
+impl Panel {
+    pub(super) async fn bans_route(
+        &self,
+        method: &Method,
+        parts: &[&str],
+        req: Request<Incoming>,
+        peer: SocketAddr,
+        _grant: Option<&TokenGrant>,
+    ) -> ApiResponse {
+        match (method, parts) {
+            (&Method::GET, ["bans"]) => reply(Ok(self.bans(req.uri()).await)),
+            (&Method::GET, ["bans", "manual"]) => reply(Ok(self.manual_bans())),
+            (&Method::POST, ["bans"]) => match json_body(req).await {
+                Ok(ban) => reply(self.add_ban(ban, peer.ip().to_canonical()).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            // A subnet's slash may arrive encoded or as a separator.
+            (&Method::PATCH, ["bans", target @ ..]) if matches!(target.len(), 1 | 2) => {
+                let target = target.join("/");
+                match json_body(req).await {
+                    Ok(change) => reply(self.change_ban(&target, change).await),
+                    Err(refused) => reply(Err::<(), _>(refused)),
+                }
+            }
+            (&Method::DELETE, ["bans", target @ ..]) if matches!(target.len(), 1 | 2) => {
+                reply(self.remove_ban(&target.join("/")).await)
+            }
+            (&Method::DELETE, ["presets", "manual"]) => reply(self.flush_manual().await),
+            (&Method::DELETE, ["presets", preset]) => reply(self.flush_preset(preset).await),
+            _ => reply(Err::<(), _>(Refusal::not_found("unknown route"))),
+        }
+    }
+
+    async fn bans(&self, uri: &Uri) -> Vec<NodeBans> {
+        let limit = query_param(uri, "limit")
+            .and_then(|limit| limit.parse().ok())
+            .unwrap_or(DEFAULT_BAN_ROWS);
+        self.bans_listed(limit).await
+    }
+
+    /// A limit of 0 asks each node for counts only, which it serves from a cached walk.
+    pub(super) async fn bans_listed(&self, limit: usize) -> Vec<NodeBans> {
+        let mut nodes = Vec::new();
+        if let Some(local) = &self.context.local {
+            let xdp = Arc::clone(&local.xdp);
+            let (list, error) = match tokio::task::spawn_blocking(move || xdp.bans(limit)).await {
+                Ok(list) => (Some(list), None),
+                Err(err) => (None, Some(err.to_string())),
+            };
+            nodes.push(NodeBans {
+                node: self.context.engine.load().node_id.clone(),
+                list,
+                error,
+            });
+        }
+        for reply in self.context.manager.bans(limit).await {
+            let (list, error) = match reply.result {
+                Ok(list) => (Some(list), None),
+                Err(error) => (None, Some(error)),
+            };
+            nodes.push(NodeBans {
+                node: reply.url,
+                list,
+                error,
+            });
+        }
+        nodes
+    }
+
+    pub(super) async fn unban(&self, ip: IpAddr) -> serde_json::Value {
+        let ip = ip.to_canonical();
+
+        let removed_here = self
+            .context
+            .local
+            .as_ref()
+            .is_some_and(|local| local.xdp.unban(ip));
+        let replies = self.context.manager.unban(ip).await;
+        let removed_there = replies
+            .iter()
+            .any(|reply| reply.result.as_ref().is_ok_and(|reply| reply.removed));
+
+        self.activity
+            .record(ActivityKind::Unban, format!("Unbanned {ip}"), Vec::new());
+        json!({
+            "removed": removed_here || removed_there,
+            "nodes": outcomes(replies),
+        })
+    }
+
+    async fn flush_preset(&self, preset: &str) -> Result<serde_json::Value, Refusal> {
+        let preset: BanPreset = serde_json::from_value(preset.into())
+            .map_err(|_| Refusal::not_found("unknown preset"))?;
+        Ok(self.flush(preset).await)
+    }
+
+    pub(super) async fn flush(&self, preset: BanPreset) -> serde_json::Value {
+        let mut removed = self
+            .context
+            .local
+            .as_ref()
+            .map_or(0, |local| local.xdp.flush_preset(preset));
+        let replies = self.context.manager.flush_preset(preset).await;
+        removed += replies
+            .iter()
+            .filter_map(|reply| reply.result.as_ref().ok())
+            .map(|reply| reply.removed)
+            .sum::<u64>();
+
+        self.activity.record(
+            ActivityKind::Flush,
+            format!("Flushed {removed} {} bans", preset.as_str()),
+            Vec::new(),
+        );
+        json!({ "removed": removed, "nodes": outcomes(replies) })
     }
 }
 

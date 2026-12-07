@@ -1,14 +1,20 @@
 use super::Panel;
+use super::api::json_body;
 use super::api::{query_param, set_xdp};
+use super::tokens::TokenGrant;
 use crate::challenge::unix_now;
 use crate::cluster::FileKind;
 use crate::config::{ThreatsConfig, validate_threats};
 use crate::server::admin::Refusal;
+use crate::server::admin::{ApiResponse, reply};
 use crate::threats::ThreatRecord;
+use http::{Method, Request};
+use hyper::body::Incoming;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashSet;
 use std::net::IpAddr;
+use std::net::SocketAddr;
 
 /// Holds the addresses promoted to a permanent block.
 pub(super) const LOCAL_BLOCKLIST: &str = "local-blocklist";
@@ -265,5 +271,29 @@ impl Panel {
             serde_json::to_value(settings_view(&self.context.engine.load().threats))
                 .unwrap_or_default(),
         )
+    }
+}
+
+impl Panel {
+    pub(super) async fn threats_route(
+        &self,
+        method: &Method,
+        parts: &[&str],
+        req: Request<Incoming>,
+        _peer: SocketAddr,
+        _grant: Option<&TokenGrant>,
+    ) -> ApiResponse {
+        match (method, parts) {
+            (&Method::GET, ["threats"]) => reply(Ok::<_, Refusal>(self.threats(req.uri()))),
+            (&Method::POST, ["threats", "promote"]) => match json_body(req).await {
+                Ok(selection) => reply(self.promote_threats(selection).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            (&Method::POST, ["threats", "forget"]) => match json_body(req).await {
+                Ok(selection) => reply(self.forget_threats(&selection)),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
+            _ => reply(Err::<(), _>(Refusal::not_found("unknown route"))),
+        }
     }
 }

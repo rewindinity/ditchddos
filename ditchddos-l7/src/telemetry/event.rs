@@ -1,13 +1,13 @@
 use super::Telemetry;
 use super::aggregate::DomainTally;
-use crate::config::{DitchConfig, TelemetryMode, WafAction};
+use crate::config::{TelemetryMode, WafAction};
 use crate::proxy::is_ws_upgrade_request;
 use crate::server::handler::{BodyError, ReqBody, RespBody};
 use crate::server::metadata::{ConnectionMetadata, RequestContext};
 use crate::waf::WafDecision;
 use bytes::Bytes;
 use http::header::USER_AGENT;
-use http::{Request, Response};
+use http::{Method, Request, Response};
 use http_body::{Body, Frame, SizeHint};
 use http_body_util::BodyExt;
 use std::net::IpAddr;
@@ -28,30 +28,12 @@ const CLIENT_CLOSED_STATUS: u16 = 499;
 /// spike when they end.
 const BYTES_REPORT_THRESHOLD: u64 = 1024 * 1024;
 
-/// A snapshot and an index, so that counting a request allocates nothing on the request path.
-#[derive(Debug, Clone)]
-pub(crate) struct DomainRef {
-    pub(super) config: Arc<DitchConfig>,
-    pub(super) index: usize,
-}
-
-impl DomainRef {
-    /// Keyed by the configured name and never the `Host` header: a wildcard domain would otherwise
-    /// let a client create a row per random subdomain.
-    pub(super) fn name(&self) -> &str {
-        self.config
-            .domains
-            .get(self.index)
-            .map_or("", |domain| domain.domain.as_str())
-    }
-}
-
 pub(crate) struct RequestDetail {
     pub(super) timestamp: SystemTime,
     pub(super) connection: Arc<ConnectionMetadata>,
     pub(super) client_ip: IpAddr,
     pub(super) proxy_ip: Option<IpAddr>,
-    pub(super) method: String,
+    pub(super) method: Method,
     pub(super) url_path: String,
     pub(super) user_agent: Option<String>,
     pub(super) matched_rule_id: Option<crate::waf::RuleId>,
@@ -59,14 +41,18 @@ pub(crate) struct RequestDetail {
 
 /// Only requests that get a log row are queued; every request is counted in its [`DomainTally`].
 pub(crate) struct RequestEvent {
-    pub(super) domain: DomainRef,
+    pub(super) domain: Arc<DomainTally>,
     pub(super) action: WafAction,
     pub(super) status: u16,
     pub(super) detail: Box<RequestDetail>,
 }
 
-pub(crate) enum TelemetryEvent {
-    Request(RequestEvent),
+fn bounded_method(method: &Method) -> Method {
+    match method.as_str().as_bytes() {
+        bytes if bytes.len() > MAX_METHOD_BYTES => Method::from_bytes(&bytes[..MAX_METHOD_BYTES])
+            .expect("a prefix of a method is a method"),
+        _ => method.clone(),
+    }
 }
 
 fn bounded(value: &str, limit: usize) -> String {
@@ -82,7 +68,7 @@ fn bounded_lossy(value: &[u8], limit: usize) -> String {
 pub struct RequestProbe {
     tally: Arc<DomainTally>,
     /// In `full` mode, where a described request is queued for a log row.
-    logging: Option<(Telemetry, DomainRef)>,
+    logging: Option<Telemetry>,
     detail: Option<Box<RequestDetail>>,
     finished: bool,
 }
@@ -94,7 +80,6 @@ impl RequestProbe {
         if mode == TelemetryMode::Off || !telemetry.is_running() {
             return None;
         }
-        let index = ctx.domain_index()?;
         let slot = &ctx.domain_runtime()?.telemetry;
         let tally = match slot.get(&telemetry.shared) {
             Some(tally) => Arc::clone(tally),
@@ -107,15 +92,7 @@ impl RequestProbe {
 
         Some(Self {
             tally,
-            logging: (mode == TelemetryMode::Full).then(|| {
-                (
-                    telemetry.clone(),
-                    DomainRef {
-                        config: Arc::clone(ctx.config_arc()),
-                        index,
-                    },
-                )
-            }),
+            logging: (mode == TelemetryMode::Full).then(|| telemetry.clone()),
             detail: None,
             finished: false,
         })
@@ -130,7 +107,7 @@ impl RequestProbe {
             connection: Arc::clone(ctx.connection_arc()),
             client_ip: ctx.client_ip(),
             proxy_ip: ctx.client().proxy,
-            method: bounded(req.method().as_str(), MAX_METHOD_BYTES),
+            method: bounded_method(req.method()),
             url_path: bounded(req.uri().path(), MAX_URL_PATH_BYTES),
             user_agent: req
                 .headers()
@@ -187,16 +164,14 @@ impl RequestProbe {
     ) {
         self.finished = true;
         self.tally.count(action);
-        if let (Some(mut detail), Some((telemetry, domain))) =
-            (self.detail.take(), self.logging.take())
-        {
+        if let (Some(mut detail), Some(telemetry)) = (self.detail.take(), self.logging.take()) {
             detail.matched_rule_id = matched_rule_id;
-            telemetry.send(TelemetryEvent::Request(RequestEvent {
-                domain,
+            telemetry.send(RequestEvent {
+                domain: Arc::clone(&self.tally),
                 action,
                 status,
                 detail,
-            }));
+            });
         }
     }
 }
@@ -286,7 +261,7 @@ mod tests {
     use crate::server::handler::{empty_response_body, full_response_body};
     use crate::waf::WafVerdict;
     use futures_util::stream;
-    use http::{HeaderMap, Method, StatusCode};
+    use http::{HeaderMap, StatusCode};
     use http_body_util::StreamBody;
 
     fn request(path: &str) -> Request<ReqBody> {
@@ -313,7 +288,7 @@ mod tests {
 
     fn requests(connected: &mut Connected) -> Vec<RequestEvent> {
         let mut seen = Vec::new();
-        while let Ok(TelemetryEvent::Request(event)) = connected.events.try_recv() {
+        while let Ok(event) = connected.events.try_recv() {
             seen.push(event);
         }
         seen
@@ -453,7 +428,7 @@ mod tests {
 
         let events = requests(&mut connected);
         let detail = &events[0].detail;
-        assert_eq!(detail.method.len(), MAX_METHOD_BYTES);
+        assert_eq!(detail.method.as_str(), "M".repeat(MAX_METHOD_BYTES));
         assert_eq!(detail.url_path.len(), MAX_URL_PATH_BYTES);
         assert_eq!(
             detail.user_agent.as_ref().map(String::len),

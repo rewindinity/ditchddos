@@ -229,3 +229,114 @@ fn paranoia_exclusions_and_thresholds_decide() {
         "log mode refuses nothing"
     );
 }
+
+#[test]
+fn values_keep_their_decoding_and_lossy_names() {
+    let flat = |values: &[Value<'_>]| -> Vec<(Variable, Option<String>, Vec<u8>)> {
+        values
+            .iter()
+            .map(|v| {
+                (
+                    v.variable,
+                    v.key.as_deref().map(str::to_owned),
+                    v.bytes.to_vec(),
+                )
+            })
+            .collect()
+    };
+    let req = request(
+        "GET",
+        "/a%2Fb+c?n%FFame=v+1&plain=x&=e&k&%41=%zz",
+        &[("x-h", "1")],
+    );
+    let mut values = head_values(&req);
+    push_body(&mut values, Some(BodyKind::Form), b"f%20=1+2&g");
+    let names = |name: &str| {
+        (
+            Variable::ArgsNames,
+            Some(name.to_owned()),
+            name.as_bytes().to_vec(),
+        )
+    };
+    let arg = |name: &str, value: &[u8]| (Variable::Args, Some(name.to_owned()), value.to_vec());
+    assert_eq!(
+        flat(&values),
+        vec![
+            (
+                Variable::RequestUri,
+                None,
+                b"/a%2Fb+c?n%FFame=v+1&plain=x&=e&k&%41=%zz".to_vec()
+            ),
+            (Variable::RequestFilename, None, b"/a/b c".to_vec()),
+            names("n\u{FFFD}ame"),
+            arg("n\u{FFFD}ame", b"v 1"),
+            names("plain"),
+            arg("plain", b"x"),
+            names(""),
+            arg("", b"e"),
+            names("k"),
+            arg("k", b""),
+            names("A"),
+            arg("A", b"%zz"),
+            (
+                Variable::RequestHeaders,
+                Some("x-h".to_owned()),
+                b"1".to_vec()
+            ),
+            names("f "),
+            arg("f ", b"1 2"),
+            names("g"),
+            arg("g", b""),
+            (Variable::RequestBody, None, b"f%20=1+2&g".to_vec()),
+        ]
+    );
+}
+
+#[test]
+fn exclusions_remove_exactly_the_rules_they_cover() {
+    let rules = Ruleset::compile(BUNDLED, BUNDLED_VERSION);
+    let exclusion = |rules: &str, path: Option<&str>| crate::config::CrsExclusion {
+        rules: rules.into(),
+        path: path.map(Into::into),
+    };
+    let exclusions = vec![
+        exclusion("930120", None),
+        exclusion(" 932100 - 932199 ", None),
+        exclusion("941000-941999", Some("/s")),
+        exclusion("942100-942999", Some("/nowhere")),
+        exclusion("9-1", None),
+        exclusion("bogus", None),
+        exclusion("933100-933100", Some("/c")),
+    ];
+    let mut removed = 0;
+    for uri in [
+        "/view?file=%2fetc%2fpasswd",
+        "/ping?host=127.0.0.1%3Bcat%20/etc/hosts",
+        "/run?cmd=%24(id)",
+        "/s?q=%22onmouseover=x",
+        "/s?q=%3Cscript%3Ealert(1)%3C/script%3E",
+        "/c?x=%3C%3Fphp%20echo%201%3B",
+        "/q?id=1%27%20union%20select%201,2--",
+    ] {
+        let req = request("GET", uri, &[]);
+        let values = head_values(&req);
+        let path = req.uri().path();
+        let mut config = CrsConfig {
+            mode: CrsMode::Enforce,
+            paranoia: 2,
+            ..CrsConfig::default()
+        };
+        let all = rules.evaluate(&values, &config, path);
+        config.exclusions.clone_from(&exclusions);
+        let kept = rules.evaluate(&values, &config, path);
+        let expected: Vec<u32> = all
+            .rules
+            .iter()
+            .copied()
+            .filter(|id| !exclusions.iter().any(|e| e.covers(*id, path)))
+            .collect();
+        assert_eq!(kept.rules, expected, "{uri}");
+        removed += all.rules.len() - kept.rules.len();
+    }
+    assert!(removed > 0);
+}

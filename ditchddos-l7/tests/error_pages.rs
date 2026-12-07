@@ -6,7 +6,7 @@ use ditchddos_l7::config::{
 use ditchddos_l7::error_pages::ErrorPages;
 use ditchddos_l7::layout::DirectoryLayout;
 use ditchddos_l7::server::L7Server;
-use ditchddos_l7::tls::{CertRegistry, load_certified_key_from_pem_bytes, ring_crypto_provider};
+use ditchddos_l7::tls::{CertRegistry, load_certified_key_from_pem_bytes};
 use ditchddos_l7::waf::{
     BanPreset, BanRequest, BanSink, RateLimitFilter, WafDecision, WafEngine, WafRequest, WafRule,
     WafVerdict,
@@ -21,7 +21,6 @@ use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use quinn::crypto::rustls::QuicClientConfig;
-use rustls::RootCertStore;
 use rustls::pki_types::{CertificateDer, ServerName};
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
@@ -35,6 +34,9 @@ use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio_rustls::TlsConnector;
+
+mod common;
+use common::{client_tls_config, connect_from};
 
 const CLIENT_IP: &str = "127.0.0.2";
 const PAGE: &str = "<html>backend page</html>";
@@ -294,15 +296,6 @@ impl Reply {
         assert!(!self.text().contains("{{"), "{}", self.text());
         self.ray_id();
     }
-}
-
-async fn connect_from(source_ip: &str, addr: SocketAddr) -> TcpStream {
-    let socket = TcpSocket::new_v4().expect("socket");
-    let source: IpAddr = source_ip.parse().expect("source ip");
-    socket
-        .bind(SocketAddr::new(source, 0))
-        .expect("bind source");
-    socket.connect(addr).await.expect("connect")
 }
 
 async fn send<B>(edge: &Edge, req: Request<B>) -> Reply
@@ -984,19 +977,6 @@ async fn editing_a_page_takes_effect_on_reload_not_before() {
 
     assert_eq!(report.loaded, 1);
     assert_eq!(send(&edge, get("/")).await.body, "version two");
-}
-
-fn client_tls_config(root: &CertificateDer<'static>, alpn: &[u8]) -> Arc<rustls::ClientConfig> {
-    let mut roots = RootCertStore::empty();
-    roots.add(root.clone()).expect("add root");
-    static VERSIONS: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
-    let mut config = rustls::ClientConfig::builder_with_provider(ring_crypto_provider())
-        .with_protocol_versions(VERSIONS)
-        .expect("versions")
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    config.alpn_protocols = vec![alpn.to_vec()];
-    Arc::new(config)
 }
 
 struct TlsEdge {

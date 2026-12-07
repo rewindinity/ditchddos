@@ -754,148 +754,68 @@ mod tests {
         );
     }
 
+    /// Every route `make map` lists in `.agent/schema_summary.md`, without `/api/`, `{param}` filled.
+    fn mapped_routes() -> Vec<(Method, String)> {
+        let map = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../.agent/schema_summary.md"
+        ))
+        .expect("read .agent/schema_summary.md");
+        map.lines()
+            .skip_while(|line| !line.starts_with("### Panel API"))
+            .skip(1)
+            .take_while(|line| !line.starts_with("### "))
+            .filter_map(|line| {
+                let mut words = line.split_whitespace();
+                let method: Method = words.next()?.parse().ok()?;
+                let path = words.next()?.strip_prefix("/api/")?;
+                let filled: Vec<&str> = path
+                    .split('/')
+                    .map(|part| match part {
+                        // The router accepts only `preview` or `apply` here.
+                        "{action}" => "apply",
+                        _ if part.starts_with('{') => "a",
+                        _ => part,
+                    })
+                    .collect();
+                Some((method, filled.join("/")))
+            })
+            .collect()
+    }
+
     #[test]
     fn every_route_of_the_router_has_a_requirement() {
-        let routes: &[(Method, &str)] = &[
-            (Method::GET, "metrics/guide"),
-            (Method::GET, "reports"),
-            (Method::PUT, "reports/settings"),
-            (Method::GET, "reports/r1"),
-            (Method::DELETE, "reports/r1"),
-            (Method::GET, "overview"),
-            (Method::GET, "logs"),
-            (Method::GET, "analytics"),
-            (Method::GET, "traffic/domains"),
-            (Method::GET, "domains"),
-            (Method::POST, "domains"),
-            (Method::GET, "domains/a"),
-            (Method::PUT, "domains/a"),
-            (Method::DELETE, "domains/a"),
-            (Method::POST, "domains/a/purge"),
-            (Method::GET, "domains/a/cache"),
-            (Method::GET, "domains/a/error-pages/502"),
-            (Method::POST, "domains/a/cache/test"),
-            (Method::POST, "domains/a/under-attack"),
-            (Method::GET, "under-attack"),
-            (Method::GET, "signatures"),
-            (Method::GET, "simulation"),
-            (Method::POST, "simulation"),
-            (Method::POST, "simulation/abort"),
-            (Method::POST, "domains/a/api/openapi"),
-            (Method::POST, "domains/a/api/keys"),
-            (Method::POST, "signatures/a/s/enforce"),
-            (Method::DELETE, "signatures/a/s"),
-            (Method::POST, "under-attack"),
-            (Method::PUT, "under-attack/settings"),
-            (Method::GET, "domains/a/certificate"),
-            (Method::PUT, "domains/a/certificate"),
-            (Method::POST, "domains/a/certificate/renew"),
-            (Method::GET, "certificates"),
-            (Method::GET, "settings"),
-            (Method::PUT, "settings/telemetry"),
-            (Method::PUT, "settings/xdp"),
-            (Method::GET, "upstreams"),
-            (Method::POST, "edge/check"),
-            (Method::PUT, "settings/ja4"),
-            (Method::GET, "settings/node"),
-            (Method::PUT, "settings/listeners"),
-            (Method::PUT, "settings/panel"),
-            (Method::PUT, "settings/acme"),
-            (Method::PUT, "settings/cache"),
-            (Method::PUT, "settings/observability"),
-            (Method::PUT, "settings/cluster"),
-            (Method::PUT, "settings/ipv6"),
-            (Method::PUT, "settings/identity"),
-            (Method::POST, "settings/cluster/rotate-key"),
-            (Method::GET, "tls"),
-            (Method::PUT, "domains/a/tls"),
-            (Method::GET, "activity"),
-            (Method::GET, "backup/config"),
-            (Method::GET, "backup/archive"),
-            (Method::GET, "backup/points"),
-            (Method::POST, "backup/points"),
-            (Method::PUT, "backup/schedule"),
-            (Method::GET, "backup/points/p"),
-            (Method::DELETE, "backup/points/p"),
-            (Method::POST, "backup/points/p/preview"),
-            (Method::POST, "backup/points/p/apply"),
-            (Method::POST, "backup/preview"),
-            (Method::POST, "backup/apply"),
-            (Method::GET, "xdp"),
-            (Method::PUT, "xdp/limits"),
-            (Method::PUT, "xdp/node-limits"),
-            (Method::PUT, "xdp/synproxy"),
-            (Method::PUT, "xdp/quic"),
-            (Method::PUT, "xdp/trusted"),
-            (Method::GET, "xdp/drops"),
-            (Method::GET, "xdp/captures"),
-            (Method::POST, "xdp/captures"),
-            (Method::GET, "xdp/captures/c"),
-            (Method::DELETE, "xdp/captures/c"),
-            (Method::GET, "cluster/sync"),
-            (Method::POST, "cluster/sync/promote"),
-            (Method::POST, "cluster/sync/demote"),
-            (Method::POST, "cluster/sync/held"),
-            (Method::DELETE, "cluster/sync/held"),
-            (Method::GET, "cluster/preview"),
-            (Method::GET, "xdp/firewall"),
-            (Method::PUT, "xdp/firewall"),
-            (Method::POST, "xdp/firewall/confirm"),
-            (Method::PUT, "xdp/protocols"),
-            (Method::GET, "feeds"),
-            (Method::PUT, "feeds"),
-            (Method::POST, "feeds/schedule-preview"),
-            (Method::POST, "feeds/f/update"),
-            (Method::POST, "feeds/f/apply-held"),
-            (Method::GET, "feeds/f/history"),
-            (Method::GET, "countries"),
-            (Method::PUT, "countries"),
-            (Method::POST, "countries/update"),
-            (Method::POST, "countries/import"),
-            (Method::POST, "countries/de/apply-held"),
-            (Method::GET, "countries/de/history"),
-            (Method::GET, "asns"),
-            (Method::PUT, "asns"),
-            (Method::POST, "asns"),
-            (Method::POST, "asns/update"),
-            (Method::GET, "asns/lookup"),
-            (Method::POST, "asns/a/apply-held"),
-            (Method::GET, "asns/a/history"),
-            (Method::GET, "threats"),
-            (Method::POST, "threats/promote"),
-            (Method::POST, "threats/forget"),
-            (Method::PUT, "settings/scan"),
-            (Method::PUT, "settings/pages"),
-            (Method::PUT, "settings/threats"),
-            (Method::GET, "agents"),
-            (Method::PUT, "agents/sources"),
-            (Method::POST, "agents/test"),
-            (Method::PUT, "agents/bots/list.txt"),
-            (Method::DELETE, "agents/bots/list.txt"),
-            (Method::GET, "ipsets"),
-            (Method::PUT, "ipsets/malicious/list.txt"),
-            (Method::DELETE, "ipsets/malicious/list.txt"),
-            (Method::PUT, "ipsets/malicious/list.txt/xdp"),
-            (Method::GET, "templates/errors/502.html"),
-            (Method::PUT, "templates/errors/502.html"),
-            (Method::GET, "bans"),
-            (Method::GET, "bans/manual"),
-            (Method::POST, "bans"),
-            (Method::PATCH, "bans/203.0.113.0/24"),
-            (Method::DELETE, "bans/203.0.113.7"),
-            (Method::GET, "notifications"),
-            (Method::PUT, "notifications"),
-            (Method::POST, "notifications/test"),
-            (Method::DELETE, "presets/manual"),
-            (Method::DELETE, "presets/ratelimit"),
-        ];
+        let mapped = mapped_routes();
+        assert!(mapped.len() > 100, "the route map looks truncated");
+        // Rest and guard patterns that the map cannot list.
+        let unmapped = [
+            "PUT settings/listeners",
+            "PUT settings/panel",
+            "PUT settings/acme",
+            "PUT settings/cache",
+            "PUT settings/observability",
+            "PUT settings/cluster",
+            "PUT settings/ipv6",
+            "PUT settings/identity",
+            "GET templates/errors/502.html",
+            "PUT templates/errors/502.html",
+            "PATCH bans/203.0.113.0/24",
+            "DELETE bans/203.0.113.7",
+        ]
+        .map(|route| {
+            let (method, path) = route.split_once(' ').expect("route");
+            (method.parse().expect("method"), path.to_string())
+        });
         let blank = uri("/");
-        for (method, path) in routes {
+        for (method, path) in mapped.into_iter().chain(unmapped) {
             let parts: Vec<&str> = path.split('/').collect();
-            assert!(
-                matches!(requirement(method, &parts, &blank), Requirement::Needs(..)),
-                "{method} /api/{path}"
-            );
+            let owned_by_the_browser = ACCOUNT_ROUTES.contains(&parts[0]) || path == "token";
+            if !owned_by_the_browser {
+                assert!(
+                    matches!(requirement(&method, &parts, &blank), Requirement::Needs(..)),
+                    "{method} /api/{path}"
+                );
+            }
         }
     }
 

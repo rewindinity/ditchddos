@@ -1,0 +1,76 @@
+# HELP ditchddos_requests_total Requests by domain, WAF action and the rule that decided them.
+# TYPE ditchddos_requests_total counter
+ditchddos_requests_total{domain="b.example",action="challenge",rule="antibot"} 1
+ditchddos_requests_total{domain="a.example",action="pass",rule="none"} 2
+ditchddos_requests_total{domain="a.example",action="drop",rule="path:x"} 1
+# HELP ditchddos_request_duration_seconds Time from a request's arrival until its response head was ready.
+# TYPE ditchddos_request_duration_seconds histogram
+ditchddos_request_duration_seconds_bucket{domain="a.example",le="0.001"} 0
+ditchddos_request_duration_seconds_bucket{domain="a.example",le="0.005"} 1
+ditchddos_request_duration_seconds_bucket{domain="a.example",le="0.01"} 1
+ditchddos_request_duration_seconds_bucket{domain="a.example",le="0.025"} 1
+ditchddos_request_duration_seconds_bucket{domain="a.example",le="0.05"} 1
+ditchddos_request_duration_seconds_bucket{domain="a.example",le="0.1"} 1
+ditchddos_request_duration_seconds_bucket{domain="a.example",le="0.25"} 1
+ditchddos_request_duration_seconds_bucket{domain="a.example",le="0.5"} 1
+ditchddos_request_duration_seconds_bucket{domain="a.example",le="1"} 1
+ditchddos_request_duration_seconds_bucket{domain="a.example",le="2.5"} 1
+ditchddos_request_duration_seconds_bucket{domain="a.example",le="5"} 1
+ditchddos_request_duration_seconds_bucket{domain="a.example",le="10"} 1
+ditchddos_request_duration_seconds_bucket{domain="a.example",le="+Inf"} 1
+ditchddos_request_duration_seconds_sum{domain="a.example"} 0.003
+ditchddos_request_duration_seconds_count{domain="a.example"} 1
+# HELP ditchddos_backend_duration_seconds Time from picking a backend until its response head arrived.
+# TYPE ditchddos_backend_duration_seconds histogram
+ditchddos_backend_duration_seconds_bucket{domain="a.example",le="0.001"} 0
+ditchddos_backend_duration_seconds_bucket{domain="a.example",le="0.005"} 0
+ditchddos_backend_duration_seconds_bucket{domain="a.example",le="0.01"} 0
+ditchddos_backend_duration_seconds_bucket{domain="a.example",le="0.025"} 0
+ditchddos_backend_duration_seconds_bucket{domain="a.example",le="0.05"} 0
+ditchddos_backend_duration_seconds_bucket{domain="a.example",le="0.1"} 0
+ditchddos_backend_duration_seconds_bucket{domain="a.example",le="0.25"} 0
+ditchddos_backend_duration_seconds_bucket{domain="a.example",le="0.5"} 0
+ditchddos_backend_duration_seconds_bucket{domain="a.example",le="1"} 0
+ditchddos_backend_duration_seconds_bucket{domain="a.example",le="2.5"} 0
+ditchddos_backend_duration_seconds_bucket{domain="a.example",le="5"} 0
+ditchddos_backend_duration_seconds_bucket{domain="a.example",le="10"} 0
+ditchddos_backend_duration_seconds_bucket{domain="a.example",le="+Inf"} 1
+ditchddos_backend_duration_seconds_sum{domain="a.example"} 60
+ditchddos_backend_duration_seconds_count{domain="a.example"} 1
+# HELP ditchddos_backend_errors_total Failed backend attempts by kind, including those a failover recovered from.
+# TYPE ditchddos_backend_errors_total counter
+ditchddos_backend_errors_total{domain="a.example",kind="read_timeout"} 1
+# HELP ditchddos_cache_requests_total Cacheable requests by whether the response cache answered them.
+# TYPE ditchddos_cache_requests_total counter
+ditchddos_cache_requests_total{domain="b.example",result="hit"} 1
+ditchddos_cache_requests_total{domain="b.example",result="miss"} 0
+ditchddos_cache_requests_total{domain="a.example",result="hit"} 1
+ditchddos_cache_requests_total{domain="a.example",result="miss"} 1
+# HELP ditchddos_cache_hits_total Cache hits by domain and cache rule.
+# TYPE ditchddos_cache_hits_total counter
+ditchddos_cache_hits_total{domain="b.example",rule="legacy"} 1
+ditchddos_cache_hits_total{domain="a.example",rule="alpha"} 0
+ditchddos_cache_hits_total{domain="a.example",rule="zeta"} 1
+# HELP ditchddos_cache_misses_total Cache misses by domain and cache rule.
+# TYPE ditchddos_cache_misses_total counter
+ditchddos_cache_misses_total{domain="b.example",rule="legacy"} 0
+ditchddos_cache_misses_total{domain="a.example",rule="alpha"} 1
+ditchddos_cache_misses_total{domain="a.example",rule="zeta"} 0
+# HELP ditchddos_cache_stale_total Stale cache responses served during revalidation or backend failure.
+# TYPE ditchddos_cache_stale_total counter
+ditchddos_cache_stale_total{domain="b.example",rule="legacy"} 1
+ditchddos_cache_stale_total{domain="a.example",rule="alpha"} 0
+ditchddos_cache_stale_total{domain="a.example",rule="zeta"} 0
+# HELP ditchddos_cache_collapsed_waiters_total Concurrent cache misses that waited on an in-flight origin request.
+# TYPE ditchddos_cache_collapsed_waiters_total counter
+ditchddos_cache_collapsed_waiters_total{domain="b.example",rule="legacy"} 0
+ditchddos_cache_collapsed_waiters_total{domain="a.example",rule="alpha"} 1
+ditchddos_cache_collapsed_waiters_total{domain="a.example",rule="zeta"} 0
+# HELP ditchddos_cache_bytes_served_total Response body bytes served from the cache by domain and rule.
+# TYPE ditchddos_cache_bytes_served_total counter
+ditchddos_cache_bytes_served_total{domain="b.example",rule="legacy"} 50
+ditchddos_cache_bytes_served_total{domain="a.example",rule="alpha"} 0
+ditchddos_cache_bytes_served_total{domain="a.example",rule="zeta"} 100
+# HELP ditchddos_header_rules_skipped_total Header rules left out because a variable made their value invalid.
+# TYPE ditchddos_header_rules_skipped_total counter
+ditchddos_header_rules_skipped_total{domain="a.example"} 2

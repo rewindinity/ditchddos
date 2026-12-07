@@ -12,10 +12,12 @@ L7 opens L3's pinned maps under `/sys/fs/bpf/ditchddos` and writes bans/presets 
    (every pub item with `Lnn` line numbers) or `.agent/schema_summary.md` (SQL tables, all HTTP
    routes with handler names, config.json serde tree, disk layout, BPF maps/structs/presets). Then
    read only that line range of the source with `Read offset/limit`. Never read a whole 1000+ line
-   file (model.rs, maps.rs, api.rs, notifier.rs, cache.rs, panel_api.rs, the BPF .c files).
+   file (api.rs, notifier.rs, cache.rs, panel_api.rs, the BPF .c files).
 3. **Golden path cloning.** Before adding a feature, read only the golden-path file for that layer.
 4. **Self-maintenance.** After adding or renaming modules, pub items, routes, config fields, tables
-   or BPF maps, run `make map` (= `python3 .agent/update_map.py`) before finishing.
+   or BPF maps, run `make map` (= `python3 .agent/update_map.py`) before finishing. The panel route
+   tests (`every_api_route_needs_a_session`, `every_route_of_the_router_has_a_requirement`) take their
+   route list from `.agent/schema_summary.md`, so a new route is tested only after `make map`.
 
 ## Commands (run from `ditchddos-l7/` unless noted)
 
@@ -49,7 +51,7 @@ L7 opens L3's pinned maps under `/sys/fs/bpf/ditchddos` and writes bans/presets 
 |---|---|---|
 | Startup, runtime wiring | `main.rs`, `lib.rs` (`RuntimeContext::bootstrap`) | lib.rs re-exports the public API |
 | CLI flags, subcommands | `cli.rs` | `Command`, `OperatingMode` |
-| Config model / engine | `config/model.rs` (`DitchConfig`), `config/mod.rs` (`ConfigEngine`: `load`/`snapshot`/`save_local`) | sections in `config/{cache,edge,expr,feeds,notify,panel,threats,under_attack,xdp}.rs`; PG-backed config `config/postgres.rs`, `db_watch.rs` |
+| Config model / engine | `config/model/mod.rs` (`DitchConfig`; sections in `model/{listeners,domain,waf,challenge,admin,xdp}.rs`), `config/mod.rs` (`ConfigEngine`: `load`/`snapshot`/`save_local`) | sections in `config/{cache,edge,expr,feeds,notify,panel,threats,under_attack,xdp}.rs`; PG-backed config `config/postgres.rs`, `db_watch.rs` |
 | Config validation | `config_check.rs` (`validate_config`) | |
 | Disk layout | `layout.rs` (`DirectoryLayout`, `EXPECTED_BPF_MAPS`) | |
 | Listeners, connections | `server/{mod,tcp,quic,connection,handler}.rs` | limits `server/limits.rs`, client IP `forwarded.rs`, PROXY proto `proxy_protocol.rs` |
@@ -64,12 +66,12 @@ L7 opens L3's pinned maps under `/sys/fs/bpf/ditchddos` and writes bans/presets 
 | IP sets, feeds (countries, ASNs) | `ipset/`, `feeds/{mod,fetch,countries,asn,cron}.rs` | |
 | User-Agent sets (bot categories) | `agents/{mod,pattern,normalize}.rs`, sources `feeds/agents.rs`, panel `panel/agents.rs` + `js/views/agents.js` | built-in data `agents/builtin/*.txt` from `tools/agent_sets.py`; loaded inside the IP set snapshot |
 | Under Attack mode | `under_attack/mod.rs` | |
-| XDP control from L7 | `xdp/{mod,maps,manager,synproxy,quic,offload,sys}.rs` | raw bpf() in `sys.rs` |
+| XDP control from L7 | `xdp/{mod,manager,synproxy,quic,offload,sys}.rs`, `xdp/maps/` | raw bpf() in `sys.rs`; `maps/`: `abi` (ABI mirrors, constants), `bans`, `cidr`, `limits` (presets, limits, guard), `proxy` (SYN proxy, QUIC), `stats`, `control` (`XdpControl`); `XdpMaps` in `maps/mod.rs` |
 | Telemetry (PostgreSQL) | `telemetry/{mod,worker,store,aggregate,event}.rs` | |
 | Notifications | `notify/{mod,notifier,detect}.rs` | channels `discord, ntfy, smtp, plain`; `reports.rs` |
 | Metrics (Prometheus) | `metrics/{mod,server,catalog}.rs` | |
-| Cluster (panel ↔ workers) | `cluster/{manager,client,worker,wire,files}.rs` | `/cluster/v1/` |
-| Panel backend | `panel/mod.rs` (`PanelServer`), `panel/api.rs` (router `signed_in_route`) | one module per area: `auth, account, tokens, totp, passkeys, webauthn, bans, feeds, xdp, …` |
+| Cluster (panel ↔ workers) | `cluster/{client,wire,files}.rs`, `cluster/manager/{mod,sync,calls}.rs`, `cluster/worker/` (`router.rs` + one file per area) | `/cluster/v1/` |
+| Panel backend | `panel/mod.rs` (`PanelServer`), `panel/api.rs` (router `signed_in_route` → `<area>_route` in each area file) | one module per area: `auth, signin, account, tokens, totp, passkeys, webauthn, capabilities, domains, ipsets, bans, feeds, xdp, …` |
 | Panel frontend | `panel/assets/js/main.js` (router), `api.js` (client), `ui.js`/`dom.js` (widgets) | views in `js/views/`, domain pages in `js/views/domain/`; embedded via `panel/assets.rs` `FILES` |
 | First-run setup | `setup/{mod,web,console,answers}.rs`, `setup/assets/` | |
 | Control socket (local CLI → daemon) | `control.rs` | |
@@ -84,10 +86,10 @@ L7 opens L3's pinned maps under `/sys/fs/bpf/ditchddos` and writes bans/presets 
 
 | New … | Copy the pattern from |
 |---|---|
-| Panel API endpoint | handler `src/panel/under_attack.rs` (`impl Panel`, `#[serde(deny_unknown_fields)]` bodies, `Refusal` errors, activity log) + one arm in `signed_in_route` in `src/panel/api.rs` |
+| Panel API endpoint | handler `src/panel/under_attack.rs` (`impl Panel`, `#[serde(deny_unknown_fields)]` bodies, `Refusal` errors, activity log) + one arm in the area's `<area>_route` (a new area also gets a prefix arm in `signed_in_route` in `src/panel/api.rs`) |
 | Config section | `src/config/threats.rs` (`#[serde(default, deny_unknown_fields)]`, explicit `Default`, secrets redacted in `Debug`), field on `DitchConfig`, checks in `config_check.rs` |
 | WAF layer | `src/waf/network.rs` (`impl WafRule`), registered in `waf/mod.rs` |
-| Cluster worker call | arm in `src/cluster/worker.rs`, type in `cluster/wire.rs`, caller in `cluster/client.rs` |
+| Cluster worker call | arm in `src/cluster/worker/router.rs`, handler in its area file under `cluster/worker/`, type in `cluster/wire.rs`, caller in `cluster/client.rs` |
 | Notification channel | `src/notify/ntfy.rs`, wired in `notify/mod.rs` |
 | PostgreSQL store | `src/panel/activity.rs` (`SCHEMA` const with `IF NOT EXISTS`, query timeouts, row caps) |
 | Panel view | `src/panel/assets/js/views/activity.js`; register in `main.js` and `panel/assets.rs`; strings via `t()`/`tn()` + an entry in every non-English `locales/*.json` |
@@ -95,7 +97,7 @@ L7 opens L3's pinned maps under `/sys/fs/bpf/ditchddos` and writes bans/presets 
 | Unit test | in-file `#[cfg(test)] mod tests` (e.g. bottom of `src/config/threats.rs`) |
 | Integration test (spawns binary) | `tests/sighup_reload.rs` ; panel API test: `tests/panel_reports.rs` |
 | Benchmark | `benches/ipset_lookup.rs` + `[[bench]]` entry in `Cargo.toml` |
-| BPF map | define in `ditchddos_kern.bpf.c`, ABI struct in `ditchddos_maps.h`, mirror in `src/xdp/maps.rs`, add to `EXPECTED_BPF_MAPS` only if L7 cannot run without it (a map newer than the L3 object L7 may meet is opened with `open_if_pinned`, as `xdp_autoban_*`), list preallocated maps in `sized_maps` (`ditchddos_xdp.c`) and in the pin check of `tests/vm-guest.sh` |
+| BPF map | define in `ditchddos_kern.bpf.c`, ABI struct in `ditchddos_maps.h`, mirror in `src/xdp/maps/abi.rs`, add to `EXPECTED_BPF_MAPS` only if L7 cannot run without it (a map newer than the L3 object L7 may meet is opened with `open_if_pinned`, as `xdp_autoban_*`), list preallocated maps in `sized_maps` (`ditchddos_xdp.c`) and in the pin check of `tests/vm-guest.sh` |
 
 ## Conventions
 
@@ -139,7 +141,7 @@ assume the previous release was installed, and it has to be cumulative and idemp
   warning; a stale or unreadable state file must never stop the node.
 - **PostgreSQL**: additive only (`CREATE … IF NOT EXISTS`, `ALTER TABLE … ADD COLUMN IF NOT EXISTS`,
   as `telemetry/store.rs`); data moves must be idempotent and safe to run again on every start.
-- **BPF ABI** (`ditchddos_maps.h` ↔ `xdp/maps.rs`): append fields or take `reserved` slots, never
+- **BPF ABI** (`ditchddos_maps.h` ↔ `xdp/maps/abi.rs`): append fields or take `reserved` slots, never
   reorder; open maps newer than the oldest supported L3 object with `open_if_pinned`. L7 must start
   against the previous release's pinned maps, since a node may update L7 before reloading L3.
 - **Cluster wire and panel API**: a panel and its workers run mixed versions during a rollout. New

@@ -38,7 +38,7 @@ pub(crate) struct Listening {
     pub(crate) handler: Arc<dyn RequestHandler>,
     pub(crate) limiter: Arc<ConnectionLimiter>,
     pub(crate) resolver: Arc<ClientResolver>,
-    pub(crate) quic_port: u16,
+    pub(crate) alt_svc: HeaderValue,
     pub(crate) handshake_timeout: Duration,
     pub(crate) under_attack: crate::under_attack::UnderAttack,
     pub(crate) runtimes: Arc<crate::server::runtime::RuntimeCache>,
@@ -78,6 +78,17 @@ const H2_MIN_STREAM_SEND_BUF: usize = 16 * 1024;
 
 fn h2_stream_send_buf(streams: u32) -> usize {
     (H2_CONNECTION_SEND_BUDGET / streams.max(1) as usize).max(H2_MIN_STREAM_SEND_BUF)
+}
+
+macro_rules! limit_http1 {
+    ($builder:expr) => {
+        $builder
+            .timer(TokioTimer::new())
+            .header_read_timeout(None)
+            .keep_alive(true)
+            .max_buf_size(H1_MAX_HEAD_BYTES)
+            .preserve_header_case(true)
+    };
 }
 
 macro_rules! limit_http2 {
@@ -254,12 +265,7 @@ pub(crate) async fn run_http_tcp_listener(
                     });
 
                     let mut builder = AutoConnBuilder::new(TokioExecutor::new());
-                    builder
-                        .http1()
-                        .timer(TokioTimer::new())
-                        .header_read_timeout(None)
-                        .max_buf_size(H1_MAX_HEAD_BYTES)
-                        .preserve_header_case(true);
+                    limit_http1!(builder.http1());
                     limit_http2!(builder.http2(), limits.http2, limits.http2.max_concurrent_streams);
                     drive!(
                         builder.serve_connection_with_upgrades(TokioIo::new(io), svc),
@@ -383,9 +389,6 @@ async fn serve_https_connection(
 
     let raw_hello_bytes = start.io.stop_recording_and_take();
     let parsed_hello = parse_client_hello_records(&raw_hello_bytes).ok();
-    let ja4 = parsed_hello
-        .as_ref()
-        .map(|hello| hello.compute_ja4(Ja4Transport::Tcp));
 
     let sni = start
         .client_hello()
@@ -431,6 +434,10 @@ async fn serve_https_connection(
     };
 
     let alpn = tls_session.alpn_protocol().map(NegotiatedAlpn::from_bytes);
+    // Only a completed handshake keeps its fingerprint, so a rejected or failed one never pays for it.
+    let ja4 = parsed_hello
+        .as_ref()
+        .map(|hello| hello.compute_ja4(Ja4Transport::Tcp));
     let conn_meta = Arc::new(
         ConnectionMetadata::tls(peer_addr, local_addr, tls_version, sni, alpn.clone(), ja4)
             .with_proxied_client(client),
@@ -483,12 +490,7 @@ async fn serve_https_connection(
     } else {
         drop(config);
         let mut builder = hyper::server::conn::http1::Builder::new();
-        builder
-            .timer(TokioTimer::new())
-            .header_read_timeout(None)
-            .keep_alive(true)
-            .max_buf_size(H1_MAX_HEAD_BYTES)
-            .preserve_header_case(true);
+        limit_http1!(builder);
         drive!(
             builder.serve_connection(io, svc).with_upgrades(),
             activity,
