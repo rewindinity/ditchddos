@@ -3236,3 +3236,8 @@ details pre.mono {
   background: var(--sunken);
   border-radius: var(--radius);
 }
+
+.cert-source {
+  display: grid;
+  gap: 8px;
+}

@@ -85,43 +85,43 @@ GET     /api/bans/manual -> manual_bans (bans.rs L345)
 POST    /api/bans -> add_ban (bans.rs L346)
 DELETE  /api/presets/manual -> flush_manual (bans.rs L361)
 DELETE  /api/presets/{preset} -> flush_preset (bans.rs L362)
-GET     /api/certificates -> certificates (certificates.rs L281)
-GET     /api/tls -> certificate_overview (certificates.rs L282)
-GET     /api/domains -> domains (domains.rs L102)
-GET     /api/domains/{name} -> domain (domains.rs L103)
-POST    /api/domains -> create_domain (domains.rs L104)
-PUT     /api/domains/{name} -> update_domain (domains.rs L105)
-DELETE  /api/domains/{name} -> delete_domain (domains.rs L106)
-POST    /api/domains/{name}/purge -> purge (domains.rs L107)
-GET     /api/domains/{name}/cache -> cache_entries (domains.rs L110)
-GET     /api/domains/{name}/error-pages/{status} -> error_page_preview (domains.rs L113)
-POST    /api/domains/{name}/cache/test -> test_cache_rule (domains.rs L116)
-POST    /api/domains/{name}/under-attack -> switch_under_attack (domains.rs L120)
-PUT     /api/domains/{name}/certificate -> upload_certificate (domains.rs L124)
-POST    /api/domains/{name}/certificate/renew -> renew_certificate (domains.rs L127)
-GET     /api/domains/{name}/certificate -> domain_certificate (domains.rs L130)
-GET     /api/upstreams -> upstreams (domains.rs L133)
-PUT     /api/domains/{name}/tls -> update_tls_policy (domains.rs L134)
+GET     /api/certificates -> certificates (certificates.rs L289)
+GET     /api/tls -> certificate_overview (certificates.rs L290)
+GET     /api/domains -> domains (domains.rs L107)
+GET     /api/domains/{name} -> domain (domains.rs L108)
+POST    /api/domains -> create_domain (domains.rs L109)
+PUT     /api/domains/{name} -> update_domain (domains.rs L110)
+DELETE  /api/domains/{name} -> delete_domain (domains.rs L111)
+POST    /api/domains/{name}/purge -> purge (domains.rs L112)
+GET     /api/domains/{name}/cache -> cache_entries (domains.rs L115)
+GET     /api/domains/{name}/error-pages/{status} -> error_page_preview (domains.rs L118)
+POST    /api/domains/{name}/cache/test -> test_cache_rule (domains.rs L121)
+POST    /api/domains/{name}/under-attack -> switch_under_attack (domains.rs L125)
+PUT     /api/domains/{name}/certificate -> upload_certificate (domains.rs L129)
+POST    /api/domains/{name}/certificate/renew -> renew_certificate (domains.rs L132)
+GET     /api/domains/{name}/certificate -> domain_certificate (domains.rs L135)
+GET     /api/upstreams -> upstreams (domains.rs L138)
+PUT     /api/domains/{name}/tls -> update_tls_policy (domains.rs L139)
 POST    /api/edge/check -> check_edge (editors.rs L160)
-GET     /api/feeds -> feeds_view (feeds.rs L883)
-PUT     /api/feeds -> save_feeds (feeds.rs L884)
-POST    /api/feeds/schedule-preview -> schedule_preview (feeds.rs L888)
-POST    /api/feeds/{name}/update -> update_feed (feeds.rs L892)
-POST    /api/feeds/{name}/apply-held -> apply_held_feed (feeds.rs L893)
-GET     /api/feeds/{name}/history -> feed_history (feeds.rs L896)
-GET     /api/countries -> countries_view (feeds.rs L899)
-PUT     /api/countries -> save_countries (feeds.rs L900)
-POST    /api/countries/update -> is_empty (feeds.rs L904)
-POST    /api/countries/import -> import_countries (feeds.rs L919)
-POST    /api/countries/{iso}/apply-held -> apply_held_country (feeds.rs L926)
-GET     /api/countries/{iso}/history -> country_history (feeds.rs L929)
-GET     /api/asns -> asns_view (feeds.rs L930)
-PUT     /api/asns -> save_asns (feeds.rs L931)
-POST    /api/asns -> add_asn (feeds.rs L935)
-POST    /api/asns/update -> is_empty (feeds.rs L939)
-GET     /api/asns/lookup -> asn_lookup (feeds.rs L954)
-POST    /api/asns/{name}/apply-held -> apply_held_asn (feeds.rs L955)
-GET     /api/asns/{name}/history -> asn_history (feeds.rs L956)
+GET     /api/feeds -> feeds_view (feeds.rs L889)
+PUT     /api/feeds -> save_feeds (feeds.rs L890)
+POST    /api/feeds/schedule-preview -> schedule_preview (feeds.rs L894)
+POST    /api/feeds/{name}/update -> update_feed (feeds.rs L898)
+POST    /api/feeds/{name}/apply-held -> apply_held_feed (feeds.rs L899)
+GET     /api/feeds/{name}/history -> feed_history (feeds.rs L902)
+GET     /api/countries -> countries_view (feeds.rs L905)
+PUT     /api/countries -> save_countries (feeds.rs L906)
+POST    /api/countries/update -> is_empty (feeds.rs L910)
+POST    /api/countries/import -> import_countries (feeds.rs L925)
+POST    /api/countries/{iso}/apply-held -> apply_held_country (feeds.rs L932)
+GET     /api/countries/{iso}/history -> country_history (feeds.rs L935)
+GET     /api/asns -> asns_view (feeds.rs L936)
+PUT     /api/asns -> save_asns (feeds.rs L937)
+POST    /api/asns -> add_asn (feeds.rs L941)
+POST    /api/asns/update -> is_empty (feeds.rs L945)
+GET     /api/asns/lookup -> asn_lookup (feeds.rs L960)
+POST    /api/asns/{name}/apply-held -> apply_held_asn (feeds.rs L961)
+GET     /api/asns/{name}/history -> asn_history (feeds.rs L962)
 GET     /api/ipsets -> ip_sets (ipsets.rs L134)
 PUT     /api/ipsets/{category}/{file} -> upload_ip_set (ipsets.rs L135)
 DELETE  /api/ipsets/{category}/{file} -> delete_ip_set (ipsets.rs L138)
@@ -280,11 +280,11 @@ Root is `DitchConfig`. Fields are `name: Type`; `[rename_all=...]` etc. are serd
 ### ditchddos-l7/src/config/expr.rs
 - enum WafMode [rename_all=snake_case] (L10): Basic | Advanced
 - enum ExprAction [rename_all=snake_case] (L25): Pass | Allow | Block | Challenge
-- enum ExprField [rename_all=snake_case] (L37): ClientIp | IpSet | Asn | Country | Source | AgentSet | UserAgent | UriPath | Suspect
-- enum ExprOp [rename_all=snake_case] (L55): Eq | Ne | In | NotIn | Contains | StartsWith | EndsWith | Matches
-- struct Predicate (L81): {field: ExprField, op: ExprOp, value: String, values: Vec<String>}
-- enum Condition [rename_all=snake_case] [tag=type] (L94): All | Any | Not | Match
-- struct ExpressionRule (L129): {name: String, enabled: bool, when: Condition, then: ExprAction, otherwise: Option<ExprAction>}
+- enum ExprField [rename_all=snake_case] (L37): ClientIp | IpSet | Asn | Country | Source | AgentSet | UserAgent | UriPath | Referer | RefererHost | Suspect
+- enum ExprOp [rename_all=snake_case] (L60): Eq | Ne | In | NotIn | Contains | StartsWith | EndsWith | Matches
+- struct Predicate (L86): {field: ExprField, op: ExprOp, value: String, values: Vec<String>}
+- enum Condition [rename_all=snake_case] [tag=type] (L99): All | Any | Not | Match
+- struct ExpressionRule (L134): {name: String, enabled: bool, when: Condition, then: ExprAction, otherwise: Option<ExprAction>}
 
 ### ditchddos-l7/src/config/feeds.rs
 - struct FeedsConfig (L8): {fetch_on: FetchOn, sources: Vec<FeedSourceConfig>, countries: Option<CountriesConfig>, asns: Option<AsnsConfig>}
@@ -339,13 +339,13 @@ Root is `DitchConfig`. Fields are `name: Type`; `[rename_all=...]` etc. are serd
 - struct BackendConfig (L106): {url: String, weight: u32, backup: bool}
 - struct ProxyConfig (L120): {backend_url: String, backends: Vec<BackendConfig>, balancing: Balancing, max_fails: u32, fail_cooldown_secs: u64, health_path: Option<String>, health_interval_secs: u64, verify_tls: bool, ca_path: Option<PathBuf>, sni: Option<String>, http2: bool, keepalive_connections: usize, pass_client_headers: Vec<String>, max_requests_per_backend: u32, max_requests_per_client: u32}
 - struct ProtocolConfig (L192): {http1: bool, http2: bool, http3: bool, tls12: bool, tls13: bool}
-- enum TlsCertConfig [rename_all=snake_case] [tag=mode] (L214): Acme | Custom
-- struct AcmeConfig (L283): {auto_renew: bool, renew_before_days: u32}
-- struct DomainLimits (L326): {max_request_body_size: u64, connect_timeout_ms: u64, read_timeout_ms: u64, write_timeout_ms: u64, max_response_secs: u64, body_min_rate_bytes: u64, body_grace_secs: u64, send_min_rate_bytes: u64, max_ws_connections_per_ip: u32, max_ws_frames_per_sec: u32, max_ws_frame_size: usize, max_concurrent_streams: Option<u32>}
-- struct OptimizationConfig (L399): {cache_enabled: bool, cache_ttl_secs: u64, override_cache_control: bool, cached_extensions: Vec<String>, gzip_enabled: bool, gzip_min_bytes: usize, brotli_enabled: bool, zstd_enabled: bool, cache: crate::config::CacheConfig}
-- enum MonitorVerifyMode [rename_all=snake_case] (L440): IpOnly | UaOnly | IpAndUa
-- struct UptimeMonitorConfig (L449): {enabled: bool, verify_mode: MonitorVerifyMode, healthcheck_path: String, cache_ttl_secs: u64}
-- enum ErrorPageConfig [rename_all=snake_case] [tag=mode] (L469): EmptyBody | DefaultTemplate | CustomHtml
+- enum TlsCertConfig [rename_all=snake_case] [tag=mode] (L214): Acme | Custom | NoCertificate
+- struct AcmeConfig (L287): {auto_renew: bool, renew_before_days: u32}
+- struct DomainLimits (L330): {max_request_body_size: u64, connect_timeout_ms: u64, read_timeout_ms: u64, write_timeout_ms: u64, max_response_secs: u64, body_min_rate_bytes: u64, body_grace_secs: u64, send_min_rate_bytes: u64, max_ws_connections_per_ip: u32, max_ws_frames_per_sec: u32, max_ws_frame_size: usize, max_concurrent_streams: Option<u32>}
+- struct OptimizationConfig (L403): {cache_enabled: bool, cache_ttl_secs: u64, override_cache_control: bool, cached_extensions: Vec<String>, gzip_enabled: bool, gzip_min_bytes: usize, brotli_enabled: bool, zstd_enabled: bool, cache: crate::config::CacheConfig}
+- enum MonitorVerifyMode [rename_all=snake_case] (L444): IpOnly | UaOnly | IpAndUa
+- struct UptimeMonitorConfig (L453): {enabled: bool, verify_mode: MonitorVerifyMode, healthcheck_path: String, cache_ttl_secs: u64}
+- enum ErrorPageConfig [rename_all=snake_case] [tag=mode] (L473): EmptyBody | DefaultTemplate | CustomHtml
 
 ### ditchddos-l7/src/config/model/listeners.rs
 - struct ListenerConfig (L3): {http_bind: String, https_bind: String, panel_bind: String, acme_contact_email: Option<String>, acme_staging: bool, max_connections: Option<usize>, max_connections_per_ip: usize, connection_flood_ban: ConnectionFloodBan, http1: Http1Limits, http2: Http2Limits, quic: QuicLimits, trusted_proxies: Vec<String>, client_ip_header: ClientIpHeader, proxy_protocol: ProxyProtocolConfig}

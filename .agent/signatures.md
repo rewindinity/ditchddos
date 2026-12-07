@@ -501,15 +501,15 @@ L18 impl WafMode
   L20 const fn is_basic(&self) -> bool
 L27 enum ExprAction
 L39 enum ExprField
-L57 enum ExprOp
-L68 const SOURCES: [&str; 10]
-L83 struct Predicate
-L96 enum Condition
-L103 impl Condition
-  L105 fn size(&self) -> usize
-  L114 fn depth(&self) -> usize
-L131 struct ExpressionRule
-L142 fn validate_expressions(rules: &[ExpressionRule], scope: &str) -> Result<(), String>
+L62 enum ExprOp
+L73 const SOURCES: [&str; 10]
+L88 struct Predicate
+L101 enum Condition
+L108 impl Condition
+  L110 fn size(&self) -> usize
+  L119 fn depth(&self) -> usize
+L136 struct ExpressionRule
+L147 fn validate_expressions(rules: &[ExpressionRule], scope: &str) -> Result<(), String>
 
 ### ditchddos-l7/src/config/feeds.rs
 L10 struct FeedsConfig
@@ -664,21 +664,21 @@ L179 impl ProxyConfig
   L181 fn members(&self) -> impl Iterator<Item = (&str, u32, bool)>
 L194 struct ProtocolConfig
 L216 enum TlsCertConfig
-L234 impl TlsCertConfig
-  L237 fn synced_files(&self) -> Option<[String; 2]>
-  L249 fn custom_files(&self) -> Option<[String; 2]>
-L280 const MAX_RENEW_BEFORE_DAYS: u32
-L285 struct AcmeConfig
-L304 struct RenewalPolicy
-L309 impl AcmeConfig
-  L312 fn policy_for(&self, tls: &TlsCertConfig) -> Option<RenewalPolicy>
-L328 struct DomainLimits
-L378 impl DomainLimits
-  L379 fn validate(&self, domain: &str) -> Result<(), String>
-L401 struct OptimizationConfig
-L442 enum MonitorVerifyMode
-L451 struct UptimeMonitorConfig
-L471 enum ErrorPageConfig
+L238 impl TlsCertConfig
+  L241 fn synced_files(&self) -> Option<[String; 2]>
+  L253 fn custom_files(&self) -> Option<[String; 2]>
+L284 const MAX_RENEW_BEFORE_DAYS: u32
+L289 struct AcmeConfig
+L308 struct RenewalPolicy
+L313 impl AcmeConfig
+  L316 fn policy_for(&self, tls: &TlsCertConfig) -> Option<RenewalPolicy>
+L332 struct DomainLimits
+L382 impl DomainLimits
+  L383 fn validate(&self, domain: &str) -> Result<(), String>
+L405 struct OptimizationConfig
+L446 enum MonitorVerifyMode
+L455 struct UptimeMonitorConfig
+L475 enum ErrorPageConfig
 
 ### ditchddos-l7/src/config/model/listeners.rs
 L5 struct ListenerConfig
@@ -1024,21 +1024,23 @@ L43 impl ResolvedAsns
   L66 fn groups_of(&self, number: u32) -> Vec<&str>
 L75 fn resolve_asns(config: &FeedsConfig) -> Result<Option<ResolvedAsns>, String>
 L151 fn resolved_asns(config: &FeedsConfig) -> Option<ResolvedAsns>
-L157 struct NetworkLookup
-L165 struct LookupAsn
-L174 struct AsnResult
-L183 struct AsnsProgress
-L194 struct AsnView
-L209 struct AsnsReport
-L247 impl Feeds
-  L291 fn asns_running(&self) -> bool
-  L296 fn start_asns(&self, only: Option<Vec<String>>) -> Result<(), String>
-  L346 async fn update_asns(&self, only: Option<Vec<String>>, trigger: Trigger) -> Result<RunRecord, String>
-  L652 async fn apply_held_asn(&self, raw: &str) -> Result<RunRecord, String>
-  L694 fn asns_report(&self) -> AsnsReport
-  L766 fn asn_history(&self, raw: &str) -> Option<Vec<RunRecord>>
-L802 impl Feeds
-  L805 async fn lookup_network(&self, ip: IpAddr) -> Result<NetworkLookup, String>
+L157 struct AsnList
+L168 fn asn_lists() -> Vec<AsnList>
+L182 struct NetworkLookup
+L190 struct LookupAsn
+L199 struct AsnResult
+L208 struct AsnsProgress
+L219 struct AsnView
+L234 struct AsnsReport
+L272 impl Feeds
+  L316 fn asns_running(&self) -> bool
+  L321 fn start_asns(&self, only: Option<Vec<String>>) -> Result<(), String>
+  L371 async fn update_asns(&self, only: Option<Vec<String>>, trigger: Trigger) -> Result<RunRecord, String>
+  L677 async fn apply_held_asn(&self, raw: &str) -> Result<RunRecord, String>
+  L719 fn asns_report(&self) -> AsnsReport
+  L791 fn asn_history(&self, raw: &str) -> Option<Vec<RunRecord>>
+L827 impl Feeds
+  L830 async fn lookup_network(&self, ip: IpAddr) -> Result<NetworkLookup, String>
 
 ### ditchddos-l7/src/feeds/countries.rs
 L27 const JOB: &str
@@ -1151,22 +1153,22 @@ L277 impl FeedsService
 
 ### ditchddos-l7/src/feeds/presets.rs
 L17 struct Preset
-L30 const PRESETS: [Preset; 9]
-L142 fn preset(name: &str) -> Option<&'static Preset>
-L148 struct ResolvedSource
-L167 impl ResolvedSource
-  L170 const fn secret_url(&self) -> bool
-  L175 fn shown_url(&self) -> String
-  L184 fn file_name(&self) -> String
-  L189 const fn file_kind(&self) -> FileKind
-L195 const fn file_kind(category: FeedCategory) -> FileKind
-L205 fn resolve(source: &FeedSourceConfig) -> Result<ResolvedSource, String>
-L341 fn check_csv(csv: &CsvOptions) -> Result<(), String>
-L361 fn redacted_url(url: &str) -> String
-L375 fn check_schedule(schedule: &FeedSchedule, now: i64, min_secs: u64) -> Result<Schedule, String>
-L406 fn preview_schedule(schedule: &FeedSchedule, now: i64, min_secs: u64, count: usize) -> Result<Vec<i64>, String>
-L424 fn validate_feeds(config: &FeedsConfig) -> Result<(), String>
-L453 fn resolved_sources(config: &FeedsConfig) -> Vec<ResolvedSource>
+L34 const PRESETS: [Preset; 12]
+L192 fn preset(name: &str) -> Option<&'static Preset>
+L198 struct ResolvedSource
+L217 impl ResolvedSource
+  L220 const fn secret_url(&self) -> bool
+  L225 fn shown_url(&self) -> String
+  L234 fn file_name(&self) -> String
+  L239 const fn file_kind(&self) -> FileKind
+L245 const fn file_kind(category: FeedCategory) -> FileKind
+L255 fn resolve(source: &FeedSourceConfig) -> Result<ResolvedSource, String>
+L391 fn check_csv(csv: &CsvOptions) -> Result<(), String>
+L411 fn redacted_url(url: &str) -> String
+L425 fn check_schedule(schedule: &FeedSchedule, now: i64, min_secs: u64) -> Result<Schedule, String>
+L456 fn preview_schedule(schedule: &FeedSchedule, now: i64, min_secs: u64, count: usize) -> Result<Vec<i64>, String>
+L474 fn validate_feeds(config: &FeedsConfig) -> Result<(), String>
+L503 fn resolved_sources(config: &FeedsConfig) -> Vec<ResolvedSource>
 
 ### ditchddos-l7/src/feeds/report.rs
 L7 impl Feeds
@@ -1865,7 +1867,7 @@ L31 (crate) const CONTENT_POLICY: &str
 
 ### ditchddos-l7/src/panel/assets.rs
 L6 (crate) struct Asset
-L122 (crate) fn find(path: &str) -> Option<&'static Asset>
+L123 (crate) fn find(path: &str) -> Option<&'static Asset>
 
 ### ditchddos-l7/src/panel/auth.rs
 L17 (crate) const MIN_PASSWORD_CHARS: usize
@@ -2661,17 +2663,17 @@ L320 impl CertRegistry
   L322 fn new() -> Self
   L329 fn from_config_and_layout(config: &DitchConfig, layout: &DirectoryLayout) -> Result<Self, TlsError>
   L338 fn sync_from_config(&self, config: &DitchConfig, layout: &DirectoryLayout) -> Result<usize, TlsError>
-  L415 async fn reconcile_off_runtime(self: &Arc<Self>, config: Arc<DitchConfig>, layout: DirectoryLayout)
-  L430 fn reconcile_from_config_lenient(&self, config: &DitchConfig, layout: &DirectoryLayout)
-  L507 fn upsert(&self, domain: &str, certified_key: Arc<CertifiedKey>)
-  L523 fn upsert_registered(&self, domain: &str, cert: RegisteredCert)
-  L533 fn remove(&self, domain: &str) -> bool
-  L548 fn get_exact(&self, domain: &str) -> Option<RegisteredCert>
-  L558 fn resolve(&self, sni_host: &str) -> Option<Arc<CertifiedKey>>
-  L564 fn resolve_registered(&self, sni_host: &str) -> Option<RegisteredCert>
-  L589 fn generation(&self) -> u64
-  L594 fn len(&self) -> usize
-  L599 fn is_empty(&self) -> bool
+  L416 async fn reconcile_off_runtime(self: &Arc<Self>, config: Arc<DitchConfig>, layout: DirectoryLayout)
+  L431 fn reconcile_from_config_lenient(&self, config: &DitchConfig, layout: &DirectoryLayout)
+  L509 fn upsert(&self, domain: &str, certified_key: Arc<CertifiedKey>)
+  L525 fn upsert_registered(&self, domain: &str, cert: RegisteredCert)
+  L535 fn remove(&self, domain: &str) -> bool
+  L550 fn get_exact(&self, domain: &str) -> Option<RegisteredCert>
+  L560 fn resolve(&self, sni_host: &str) -> Option<Arc<CertifiedKey>>
+  L566 fn resolve_registered(&self, sni_host: &str) -> Option<RegisteredCert>
+  L591 fn generation(&self) -> u64
+  L596 fn len(&self) -> usize
+  L601 fn is_empty(&self) -> bool
 
 ### ditchddos-l7/src/tls/ja4.rs
 L22 const MAX_CLIENT_HELLO_CAPTURE_BYTES: usize
@@ -2856,8 +2858,8 @@ L128 (crate) struct Lookalikes
 L137 (crate) fn collapse_lookalikes(bytes: &[u8], leniency: Leniency, found: &mut Lookalikes) -> Vec<u8>
 
 ### ditchddos-l7/src/waf/expression.rs
-L456 struct ExpressionFilter
-L458 impl WafRule for ExpressionFilter
+L501 struct ExpressionFilter
+L503 impl WafRule for ExpressionFilter
 
 ### ditchddos-l7/src/waf/induced.rs
 L23 (crate) struct InducedTracker
@@ -3527,7 +3529,7 @@ L41 function health(held)
 L48 function expiry(held)
 L59 function renewal(status)
 L73 function autoRenewControl(row, shared, reload)
-L179 async function render(root)
+L183 async function render(root)
 
 ### ditchddos-l7/src/panel/assets/js/views/domain/api.js
 L41 async function render(root, { domain: name })
@@ -3552,11 +3554,9 @@ L294 async function render(root, { domain: name })
 L144 async function render(root, { domain: name })
 
 ### ditchddos-l7/src/panel/assets/js/views/domain/expressions.js
-L58 function useAgentCategories(names)
-L111 function describe(when)
-L125 function expression(rule)
-L295 function modeSwitch(waf, touch, redraw)
-L310 function expressionSection(waf, touch)
+L62 function useAgentCategories(names)
+L269 function modeSwitch(waf, touch, redraw)
+L284 function expressionSection(waf, touch)
 
 ### ditchddos-l7/src/panel/assets/js/views/domain/logs.js
 L5 async function render(root, { domain: name })
@@ -3564,21 +3564,32 @@ L5 async function render(root, { domain: name })
 ### ditchddos-l7/src/panel/assets/js/views/domain/overview.js
 L105 async function render(root, { domain: name })
 
+### ditchddos-l7/src/panel/assets/js/views/domain/ruletext.js
+L11 const RULE_FIELDS
+L14 const RULE_ACTIONS
+L36 function conditionText(when)
+L50 function ruleText(rule)
+L54 function rulesText(rules)
+L58 class RuleSyntaxError
+L219 function parseRules(text)
+L259 function uniqueNames(existing, pasted, fallback)
+
 ### ditchddos-l7/src/panel/assets/js/views/domain/sections.js
 L29 const HEALTH_REFRESH_MS
 L31 function backendHealth(state)
 L41 function upstreamEditor(domain, touch, health)
 L159 function modeSection(domain, touch, health)
 L191 function protocolsSection(domain, touch)
-L211 function uploadCertificate(name, onDone)
-L238 function certificateSection(view, touch, reload)
-L268 function limitsSection(domain, touch)
-L291 function websocketSection(domain, touch)
-L466 function purgeCacheDialog(domainName)
-L493 function cacheRuleTester(domainName)
-L530 function optimizationSection(view, touch)
-L719 function monitorSources(monitor)
-L775 function uptimeSection(domain, touch)
+L212 function certificateFields(pair)
+L238 function uploadCertificate(name, onDone)
+L254 function certificateSection(view, touch, reload)
+L293 function limitsSection(domain, touch)
+L316 function websocketSection(domain, touch)
+L491 function purgeCacheDialog(domainName)
+L518 function cacheRuleTester(domainName)
+L555 function optimizationSection(view, touch)
+L744 function monitorSources(monitor)
+L800 function uptimeSection(domain, touch)
 
 ### ditchddos-l7/src/panel/assets/js/views/domain/settings.js
 L18 async function render(root, { domain: name })
@@ -3591,8 +3602,8 @@ L30 const AGENT_CATEGORY_NAMES
 L661 async function render(root, { domain: name })
 
 ### ditchddos-l7/src/panel/assets/js/views/domains.js
-L47 function addDomain()
-L85 async function render(root, [action])
+L53 function addDomain()
+L112 async function render(root, [action])
 
 ### ditchddos-l7/src/panel/assets/js/views/edgesync.js
 L7 const SCOPES
@@ -3607,11 +3618,11 @@ L206 function workerScopes(cluster, draft, url)
 L469 async function render(root)
 
 ### ditchddos-l7/src/panel/assets/js/views/ipsets.js
-L71 function scheduleControls(initial, onChange, of = "feed")
-L144 function historyDialog(title, records)
-L183 function statusCell(status, state, running)
-L204 function pickReport(nodes)
-L1094 async function render(root, [requested])
+L72 function scheduleControls(initial, onChange, of = "feed")
+L145 function historyDialog(title, records)
+L184 function statusCell(status, state, running)
+L205 function pickReport(nodes)
+L1310 async function render(root, [requested])
 
 ### ditchddos-l7/src/panel/assets/js/views/logs.js
 L35 function telemetrySection(telemetry)
@@ -3931,7 +3942,7 @@ L3258 int main(int argc, char **argv)
 - ditchddos-l7/tests/lfi_filter.rs: 18
 - ditchddos-l7/tests/metrics_endpoint.rs: 3
 - ditchddos-l7/tests/notifications.rs: 5
-- ditchddos-l7/tests/panel_api.rs: 80
+- ditchddos-l7/tests/panel_api.rs: 81
 - ditchddos-l7/tests/panel_firewall.rs: 3
 - ditchddos-l7/tests/panel_passkeys.rs: 2
 - ditchddos-l7/tests/panel_postgres.rs: 7, 7 ignored

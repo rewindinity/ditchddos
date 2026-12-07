@@ -399,6 +399,7 @@ impl CertRegistry {
                         );
                     }
                 }
+                TlsCertConfig::NoCertificate => {}
             }
         }
 
@@ -495,6 +496,7 @@ impl CertRegistry {
                         }
                     }
                 }
+                TlsCertConfig::NoCertificate => {}
             }
         }
 

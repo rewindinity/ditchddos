@@ -1,6 +1,7 @@
 import { clear, el, icon } from "../../dom.js";
-import { button, empty, field, input, notice, section, segmented, select, toggle } from "../../ui.js";
-import { t } from "../../i18n.js";
+import { button, empty, field, formDialog, input, notice, section, segmented, select, textarea, toast, toggle } from "../../ui.js";
+import { t, tn } from "../../i18n.js";
+import { parseRules, ruleText, rulesText, uniqueNames } from "./ruletext.js";
 
 const FIELDS = [
   ["client_ip", t("Client IP")],
@@ -11,6 +12,8 @@ const FIELDS = [
   ["agent_set", t("User-Agent set")],
   ["user_agent", t("User-Agent")],
   ["uri_path", t("URI path")],
+  ["referer_host", t("Referring host")],
+  ["referer", t("Referer header")],
   ["suspect", t("Suspect request")],
 ];
 const MEMBERSHIP = [["eq", t("is")], ["ne", t("is not")], ["in", t("is one of")], ["not_in", t("is not one of")]];
@@ -42,7 +45,6 @@ const ACTIONS = [
   ["strict", t("Allow with fallback Block (strict exclusive rule)")],
 ];
 const ELSE = [["", t("Next rule decides")], ["allow", t("Allow")], ["pass", t("Pass")], ["block", t("Block")], ["challenge", t("Challenge")]];
-const LABEL = (list, key) => list.find(([value]) => value === key)?.[1] ?? key;
 const placeholders = {
   client_ip: t("203.0.113.10 or 198.51.100.0/24"),
   ip_set: "office-vpn",
@@ -51,6 +53,8 @@ const placeholders = {
   agent_set: "seo, ai_crawler, partners",
   user_agent: "curl/",
   uri_path: "/admin",
+  referer_host: "panel.example.com",
+  referer: "https://panel.example.com/",
 };
 
 // The User-Agent categories loaded on this cluster, offered as choices for `agent_set`.
@@ -59,7 +63,8 @@ export function useAgentCategories(names) {
   agentSets = names.map((name) => [name, name]);
 }
 
-const opsFor = (fieldName) => (fieldName === "user_agent" || fieldName === "uri_path" ? TEXT_OPS : MEMBERSHIP);
+const TEXT_FIELDS = new Set(["user_agent", "uri_path", "referer", "referer_host"]);
+const opsFor = (fieldName) => (TEXT_FIELDS.has(fieldName) ? TEXT_OPS : MEMBERSHIP);
 const isList = (op) => op === "in" || op === "not_in";
 
 function flat(when) {
@@ -76,55 +81,23 @@ function assemble(join, items) {
 
 const newMatch = () => ({ type: "match", field: "country", op: "ne", value: "" });
 
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast(t("Copied"));
+  } catch {
+    // The clipboard needs HTTPS or localhost; the text can still be selected by hand.
+    formDialog({
+      title: t("Copy all rules"),
+      fields: [textarea(text, () => {}, { class: "input mono", rows: 8, readonly: true })],
+      submit: t("Close"),
+      onSubmit: async () => {},
+    });
+  }
+}
+
 function valueText(item) {
   return isList(item.op) ? (item.values ?? []).join(", ") : item.value;
-}
-
-function describeMatch(item) {
-  const fieldLabel = LABEL(FIELDS, item.field);
-  const op = LABEL(opsFor(item.field), item.op);
-  const shown = (raw) => (item.field === "source" ? LABEL(SOURCES, raw) : item.field === "suspect" ? LABEL(SUSPECTS, raw) : raw);
-  const value = isList(item.op)
-    ? `[${(item.values ?? []).map(shown).join(", ")}]`
-    : `"${shown(item.value)}"`;
-  return `${fieldLabel} ${op} ${value}`;
-}
-
-// Mirrors merge_negations in waf/expression.rs: "is not A OR is not B" means "is none of A, B".
-function mergeNegations(parts) {
-  const negated = (part) => part.type === "match" && (part.op === "ne" || part.op === "not_in");
-  const values = (part) => (isList(part.op) ? part.values ?? [] : [part.value]);
-  const merged = [];
-  for (const part of parts) {
-    const first = negated(part) ? merged.find((earlier) => negated(earlier) && earlier.field === part.field) : null;
-    if (!first) {
-      merged.push(negated(part) ? { ...part } : part);
-      continue;
-    }
-    first.values = [...values(first), ...values(part)];
-    first.op = "not_in";
-    first.value = "";
-  }
-  return merged;
-}
-
-export function describe(when) {
-  switch (when.type) {
-    case "match":
-      return describeMatch(when);
-    case "not":
-      return `NOT (${describe(when.of)})`;
-    default: {
-      const parts = when.type === "any" ? mergeNegations(when.of) : when.of;
-      if (parts.length === 1) return describe(parts[0]);
-      return parts.map((part) => (part.type === "match" ? describe(part) : `(${describe(part)})`)).join(when.type === "all" ? " AND " : " OR ");
-    }
-  }
-}
-
-export function expression(rule) {
-  const action = (value) => LABEL(ACTIONS, value).split(" ")[0];
-  return `IF ${describe(rule.when)} THEN ${action(rule.then)}${rule.else ? ` ELSE ${action(rule.else)}` : ""}`;
 }
 
 function conditionRow(item, onChange, onRemove, removable) {
@@ -187,7 +160,7 @@ function conditionRow(item, onChange, onRemove, removable) {
 function ruleCard(rules, index, touch, redraw) {
   const rule = rules[index];
   const preview = el("code.expression-preview");
-  const showPreview = () => { preview.textContent = expression(rule); };
+  const showPreview = () => { preview.textContent = ruleText(rule); };
   const changed = () => {
     showPreview();
     touch();
@@ -198,7 +171,7 @@ function ruleCard(rules, index, touch, redraw) {
   const drawConditions = () => {
     clear(conditions);
     if (!parts) {
-      conditions.append(notice("info", t("A nested condition"), t("Edit it in config.json. You can still reorder, switch off or delete the rule.")));
+      conditions.append(notice("info", t("A nested condition"), t("Copy the rule, change its text and paste it back, or edit config.json. You can still reorder, switch off or delete it here.")));
       return;
     }
     const sync = () => {
@@ -246,6 +219,7 @@ function ruleCard(rules, index, touch, redraw) {
       el("span.expression-order", `${index + 1}`),
       input(rule.name, (value) => { rule.name = value; touch(); }, { "aria-label": t("Rule name"), placeholder: t("Rule name") }),
       toggle(rule.enabled, (value) => { rule.enabled = value; touch(); }, t("On"), null, { hideLabel: false }),
+      button("", () => copyText(rulesText([rule])), { name: "bx-copy", title: t("Copy rule"), kind: "quiet" }),
       button("", move(-1), { name: "bx-chevron-up", title: t("Move up"), kind: "quiet" }),
       button("", move(1), { name: "bx-chevron-down", title: t("Move down"), kind: "quiet" }),
       button("", async () => {
@@ -323,12 +297,62 @@ export function expressionSection(waf, touch) {
     t("Rules"),
     t("Checked from the top. The first rule with a result decides: Allow ends the rules and leaves the request to inspection, rate limits and Under Attack, Pass is a whitelist that also skips all of those, Block refuses, Challenge asks for proof unless the client already passed one. In this mode they replace the allow lists, network, country and bot rules."),
     list,
-    button(t("Add rule"), async () => {
-      let name = t("rule {number}", { number: rules.length + 1 });
-      while (rules.some((rule) => rule.name === name)) name += "'";
-      rules.push({ name, enabled: true, when: newMatch(), then: "block" });
-      touch();
-      draw();
-    }, { kind: "primary", name: "bx-plus" }),
+    el(
+      "div.table-tools",
+      button(t("Add rule"), async () => {
+        let name = t("rule {number}", { number: rules.length + 1 });
+        while (rules.some((rule) => rule.name === name)) name += "'";
+        rules.push({ name, enabled: true, when: newMatch(), then: "block" });
+        touch();
+        draw();
+      }, { kind: "primary", name: "bx-plus" }),
+      button(t("Paste rules"), () => pasteDialog(rules, () => {
+        touch();
+        draw();
+      }), { name: "bx-paste" }),
+      rules.length > 0 && button(t("Copy all rules"), () => copyText(rulesText(rules)), { name: "bx-copy" }),
+    ),
   );
+}
+
+function pasteDialog(rules, onAdded) {
+  let text = "";
+  let parsed = [];
+  const status = el("p.hint", { "aria-live": "polite" });
+  const check = () => {
+    parsed = [];
+    if (!text.trim()) {
+      status.textContent = "";
+      return;
+    }
+    try {
+      parsed = parseRules(text);
+      status.className = "hint";
+      status.textContent = tn(parsed.length, "{n} rule read", "{n} rules read");
+    } catch (err) {
+      status.className = "form-error";
+      status.textContent = err.message;
+    }
+  };
+  formDialog({
+    title: t("Paste rules"),
+    intro: t("Paste rules copied from another domain or panel, as text or as the JSON of config.json. They are added below the rules you have; save the domain to apply them."),
+    fields: [
+      textarea("", (value) => { text = value; check(); }, {
+        class: "input mono",
+        rows: 10,
+        placeholder: "# Frontend only\nIF uri_path starts_with \"/api\" AND referer_host not in [\"panel.example.com\"] THEN block",
+        "aria-label": t("Rules"),
+      }),
+      status,
+    ],
+    submit: t("Add rules"),
+    onSubmit: async () => {
+      parsed = parseRules(text);
+      const added = uniqueNames(rules, parsed, (number) => t("rule {number}", { number }));
+      rules.push(...added);
+      onAdded();
+      toast(tn(added.length, "Added {n} rule", "Added {n} rules"));
+    },
+  });
 }

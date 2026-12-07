@@ -48,6 +48,11 @@ pub enum ExprField {
     AgentSet,
     UserAgent,
     UriPath,
+    /// The whole `Referer` header, empty without one.
+    Referer,
+    /// The host of the `Origin` header, or of `Referer` where there is no `Origin` or it is
+    /// `null`; lowercase, without port or credentials, and empty without either header.
+    RefererHost,
     /// `suspect_path`, `lfi`, `sqli`, `xss` or `any`.
     Suspect,
 }

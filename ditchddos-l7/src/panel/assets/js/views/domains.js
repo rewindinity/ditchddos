@@ -15,9 +15,9 @@ import {
   skeleton,
   table,
   toast,
-  toggle,
 } from "../ui.js";
 import { domainHref, domainsChanged } from "./domain/common.js";
+import { certificateFields } from "./domain/sections.js";
 import { sslState } from "./overview.js";
 import { isActive } from "./underattack.js";
 import { t, tn } from "../i18n.js";
@@ -44,11 +44,28 @@ const sslProblem = (tls) => {
   return held.expires_at - Date.now() / 1000 < 14 * 86_400;
 };
 
+const CERTIFICATE_CHOICES = [
+  ["acme", t("Let's Encrypt")],
+  ["upload", t("Custom certificate")],
+  ["none", t("None (HTTP only)")],
+];
+
 export function addDomain() {
-  const draft = { domain: "", type: "proxy", target: "", acme: true };
+  const draft = { domain: "", type: "proxy", target: "", certificate: "acme" };
+  const pair = { cert: "", key: "" };
+  const uploadFields = el("div", certificateFields(pair));
+  const certificateHint = el("p.hint", { "aria-live": "polite" });
+  const showCertificate = () => {
+    uploadFields.hidden = draft.certificate !== "upload";
+    certificateHint.textContent = {
+      acme: t("Issued and renewed automatically. The domain must already point at this cluster."),
+      upload: t("Choose PEM files or paste their text. The chain goes first in the certificate file."),
+      none: t("No certificate: the domain answers over plain HTTP only."),
+    }[draft.certificate];
+  };
+  showCertificate();
   formDialog({
     title: t("Add domain"),
-    intro: t("Point the domain's DNS at this cluster first, so the certificate can be issued."),
     fields: [
       field(t("Domain"), input("", (value) => { draft.domain = value.trim(); }, {
         required: true,
@@ -65,19 +82,29 @@ export function addDomain() {
         class: "input mono",
         placeholder: "http://10.0.0.5:8080",
       })),
-      toggle(true, (on) => { draft.acme = on; }, t("Issue a Let's Encrypt certificate"), t("Turn off to upload your own certificate afterwards, under SSL/TLS.")),
+      field(t("Certificate"), segmented(draft.certificate, CERTIFICATE_CHOICES, (value) => {
+        draft.certificate = value;
+        showCertificate();
+      }, t("Certificate"))),
+      certificateHint,
+      uploadFields,
     ],
     submit: t("Add domain"),
     onSubmit: async () => {
+      if (draft.certificate === "upload" && (!pair.cert.trim() || !pair.key.trim())) {
+        throw new Error(t("Give both the certificate and its private key."));
+      }
       const mode = draft.type === "proxy"
         ? { type: "proxy", backend_url: draft.target }
         : { type: "static", root_dir: draft.target };
       const body = { domain: draft.domain, mode };
-      if (!draft.acme) body.tls = { mode: "custom", cert_path: "", key_path: "" };
-      const created = await api.createDomain(body);
-      toast(t("Added {domain}", { domain: created.domain.domain }));
+      if (draft.certificate === "none") body.tls = { mode: "none" };
+      const certificate = draft.certificate === "upload" ? { certificate_pem: pair.cert, private_key_pem: pair.key } : null;
+      const created = await api.createDomain(body, certificate);
+      const name = created.domain.domain;
+      toast(t("Added {domain}", { domain: name }));
       domainsChanged();
-      location.hash = domainHref(created.domain.domain);
+      location.hash = domainHref(name);
     },
   });
 }
@@ -175,7 +202,7 @@ export async function render(root, [action]) {
           cell: (row) => el(
             "div.domain-cell",
             sslState(row.tls),
-            el("span.hint", row.domain.tls.mode === "acme" ? t("Let's Encrypt") : t("Custom")),
+            el("span.hint", { acme: t("Let's Encrypt"), custom: t("Custom"), none: t("None (HTTP only)") }[row.domain.tls.mode] ?? row.domain.tls.mode),
           ),
         },
         {

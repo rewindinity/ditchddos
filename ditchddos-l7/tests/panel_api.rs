@@ -930,6 +930,107 @@ async fn certificates_are_validated_and_their_key_stays_private() {
 }
 
 #[tokio::test]
+async fn a_domain_is_added_without_a_certificate_or_with_one_in_the_same_request() {
+    let harness = start(|_| {}).await;
+    let call = harness.login().await;
+    let proxy = json!({ "type": "proxy", "backend_url": "http://127.0.0.1:1" });
+    let pair = |name: &str| {
+        let certified = rcgen::generate_simple_self_signed(vec![name.to_string()]).expect("cert");
+        json!({
+            "certificate_pem": certified.cert.pem(),
+            "private_key_pem": certified.signing_key.serialize_pem(),
+        })
+    };
+
+    let empty_custom = harness
+        .post_json(
+            Method::POST,
+            "/api/domains",
+            &json!({ "domain": { "domain": "c.example.com", "mode": proxy,
+                "tls": { "mode": "custom", "cert_path": "", "key_path": "" } } }),
+            &call,
+        )
+        .await;
+    assert_eq!(empty_custom.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let plain = harness
+        .post_json(
+            Method::POST,
+            "/api/domains",
+            &json!({ "domain": { "domain": "a.example.com", "mode": proxy, "tls": { "mode": "none" } } }),
+            &call,
+        )
+        .await;
+    assert_eq!(plain.status, StatusCode::OK, "{:?}", plain.body);
+    assert_eq!(plain.json()["domain"]["tls"]["mode"], "none");
+    let switched = harness
+        .post_json(
+            Method::PUT,
+            "/api/domains/a.example.com/certificate",
+            &pair("a.example.com"),
+            &call,
+        )
+        .await;
+    assert_eq!(switched.status, StatusCode::OK, "{:?}", switched.body);
+    assert_eq!(switched.json()["domain"]["tls"]["mode"], "custom");
+
+    let mismatched = {
+        let certified =
+            rcgen::generate_simple_self_signed(vec!["b.example.com".to_string()]).expect("cert");
+        let other =
+            rcgen::generate_simple_self_signed(vec!["b.example.com".to_string()]).expect("cert");
+        json!({
+            "certificate_pem": certified.cert.pem(),
+            "private_key_pem": other.signing_key.serialize_pem(),
+        })
+    };
+    let wrong_key = harness
+        .post_json(
+            Method::POST,
+            "/api/domains",
+            &json!({ "domain": { "domain": "b.example.com", "mode": proxy },
+                "certificate": mismatched }),
+            &call,
+        )
+        .await;
+    assert_eq!(wrong_key.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let missing = harness.get("/api/domains/b.example.com", &call).await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+
+    let created = harness
+        .post_json(
+            Method::POST,
+            "/api/domains",
+            &json!({ "domain": { "domain": "b.example.com", "mode": proxy },
+                "certificate": pair("b.example.com") }),
+            &call,
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::OK, "{:?}", created.body);
+    let tls = &created.json()["domain"]["tls"];
+    assert_eq!(tls["mode"], "custom");
+    assert_eq!(tls["cert_path"], "b.example.com.pem");
+    assert!(
+        harness
+            .layout
+            .certs_custom_dir()
+            .join("b.example.com.key")
+            .exists()
+    );
+
+    let again = harness
+        .post_json(
+            Method::POST,
+            "/api/domains",
+            &json!({ "domain": { "domain": "b.example.com", "mode": proxy },
+                "certificate": pair("b.example.com") }),
+            &call,
+        )
+        .await;
+    assert_eq!(again.status, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
 async fn a_certificate_upload_never_overwrites_another_domains_files() {
     let domain = |name: &str, tls: Value| {
         serde_json::from_value(json!({
@@ -2891,7 +2992,10 @@ async fn feeds_are_listed_updated_on_request_and_own_their_files() {
             "bingbot",
             "tor_exit",
             "open_proxies",
-            "nordvpn"
+            "nordvpn",
+            "x4b_vpn_v4",
+            "x4b_vpn_v6",
+            "x4b_datacenter_v4"
         ]
     );
     assert_eq!(view["nodes"][0]["node"], "edge-1");

@@ -3,11 +3,17 @@
 
 Usage: python3 -I tools/agent_sets.py <download-dir>
 
-<download-dir> must hold, as downloaded from GitHub (all three are MIT licensed):
+<download-dir> must hold, as downloaded from GitHub (isbot is released under the Unlicense, the
+others under the MIT License):
   Crawlers.txt   https://raw.githubusercontent.com/JayBizzle/Crawler-Detect/master/raw/Crawlers.txt
   robots.json    https://raw.githubusercontent.com/ai-robots-txt/ai.robots.txt/main/robots.json
   suspicious_http_user_agents_list.csv
                  https://raw.githubusercontent.com/mthcht/awesome-lists/main/Lists/suspicious_http_user_agents_list.csv
+  well-known-bots.json
+                 https://raw.githubusercontent.com/arcjet/well-known-bots/main/well-known-bots.json
+  bad-user-agents.list
+                 https://raw.githubusercontent.com/mitchellkrogza/nginx-ultimate-bad-bot-blocker/master/_generator_lists/bad-user-agents.list
+  patterns.json  https://raw.githubusercontent.com/omrilotan/isbot/main/src/patterns.json
 
 Lines use the set file grammar of src/agents/pattern.rs: a glob matched against the whole
 User-Agent without regard to case, where `*` stands for any run of characters, or `re:` and a
@@ -145,6 +151,91 @@ def has_any(text, words):
     return any(word.lower() in text for word in words)
 
 
+# well-known-bots categories, strictest first, since the first one an entry has decides its set.
+WELL_KNOWN = [
+    ("botnet", "malicious"),
+    ("ai", "ai_crawler"),
+    ("ai-agent", "ai_crawler"),
+    ("monitor", "uptime_monitor"),
+    ("optimizer", "seo"),
+    ("search-engine", "search_crawler"),
+    ("preview", "search_crawler"),
+    ("social", "search_crawler"),
+    ("tool", "tool"),
+    ("programmatic", "tool"),
+]
+# The strictest category an agent falls into wins, so a broad pattern in these sets must not catch a
+# crawler or monitor that a domain lets through.
+STRICT = ("malicious", "other_bot", "tool")
+LENIENT = ("search_crawler", "seo", "ai_crawler", "uptime_monitor")
+
+
+# Agents of lenient bots that must keep their category, in case well-known-bots holds no sample of
+# them. Keep in step with the antibot and agents tests.
+LENIENT_SAMPLES = [
+    "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
+    "Mozilla/5.0 (compatible; bingbot/2.0; +http://www.bing.com/bingbot.htm)",
+    "Mozilla/5.0 (compatible; YandexBot/3.0; +http://yandex.com/bots)",
+    "DuckDuckBot/1.1; (+http://duckduckgo.com/duckduckbot.html)",
+    "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
+    "Mozilla/5.0 (compatible; SemrushBot/7~bl; +http://www.semrush.com/bot.html)",
+    "Mozilla/5.0 (compatible; AhrefsBot/7.0; +http://ahrefs.com/robot/)",
+    "Mozilla/5.0 (compatible; MJ12bot/v1.4.8; http://mj12bot.com/)",
+    "Mozilla/5.0 (compatible; DotBot/1.2; +https://opensiteexplorer.org/dotbot; help@moz.com)",
+    "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; GPTBot/1.2; +https://openai.com/gptbot)",
+    "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; ClaudeBot/1.0; +claudebot@anthropic.com)",
+    "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; PerplexityBot/1.0; +https://perplexity.ai/perplexitybot)",
+    "Mozilla/5.0 (compatible; Bytespider; spider-feedback@bytedance.com)",
+    "Mozilla/5.0 (compatible; UptimeRobot/2.0; http://www.uptimerobot.com/)",
+    "Mozilla/5.0 (compatible; Pingdom.com_bot_version_1.4_(http://www.pingdom.com/))",
+]
+
+
+def related(literal, words):
+    """A name that holds one of the words, or is part of one, as `semrush` is of `semrushbot`."""
+    literal = literal.lower()
+    return any(word.lower() in literal or (len(literal) >= 5 and literal in word.lower()) for word in words)
+
+
+def has_lookaround(line):
+    return any(token in line for token in ("(?!", "(?=", "(?<=", "(?<!"))
+
+
+def well_known(source):
+    """Patterns by set, and sample agents of the bots that sit in a lenient set."""
+    bots = json.loads((source / "well-known-bots.json").read_text(encoding="utf-8"))
+    found = {}
+    lenient_agents = []
+    for bot in bots:
+        categories = bot.get("categories", [])
+        target = next((name for category, name in WELL_KNOWN if category in categories), "other_bot")
+        pattern = bot.get("pattern", {})
+        # A forbidden pattern carves exceptions out, which a set line cannot express.
+        if pattern.get("forbidden"):
+            continue
+        if target in LENIENT:
+            lenient_agents += bot.get("instances", {}).get("accepted", [])
+        for regex in pattern.get("accepted", []):
+            if not has_lookaround(regex):
+                found.setdefault(target, []).append("re:" + regex)
+    return found, lenient_agents
+
+
+def bad_bot_blocker(source):
+    """Escaped names that nginx matches between word boundaries."""
+    lines = []
+    for line in (source / "bad-user-agents.list").read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and len(re.sub(r"\\(.)", r"\1", line)) >= 4:
+            lines.append(r"re:(?:\b)" + line + r"(?:\b)")
+    return lines
+
+
+def isbot(source):
+    patterns = json.loads((source / "patterns.json").read_text(encoding="utf-8"))
+    return ["re:" + pattern for pattern in patterns if not has_lookaround(pattern)]
+
+
 def main(source):
     source = pathlib.Path(source)
     sets = {name: [] for name in ("search_crawler", "seo", "ai_crawler", "malicious", "uptime_monitor", "tool", "other_bot")}
@@ -154,6 +245,8 @@ def main(source):
     sets["uptime_monitor"] = [contains(word) for word in UPTIME]
     sets["tool"] = [prefix(word) for word in TOOL_PREFIXES] + [contains(word) for word in TOOL_ANYWHERE] + TOOL_WORDS
     sets["malicious"] = [contains(word) for word in SCANNERS]
+    # Chosen by hand, so they keep their place even where a lenient bot's sample agent matches them.
+    curated = {line.lower() for lines in sets.values() for line in lines}
 
     robots = json.loads((source / "robots.json").read_text(encoding="utf-8"))
     ai_names = [name for name in robots if not name.startswith("__") and "*" not in name and len(name) >= 3]
@@ -186,22 +279,40 @@ def main(source):
     for line in (source / "Crawlers.txt").read_text(encoding="utf-8").splitlines():
         line = line.strip()
         # The daemon's regex engine has no look-around.
-        lookaround = any(token in line for token in ("(?!", "(?=", "(?<=", "(?<!"))
-        if line and not lookaround and not has_any(line, known):
+        if line and not has_lookaround(line) and not has_any(line, known):
             sets["other_bot"].append("re:" + line)
+
+    found, lenient_agents = well_known(source)
+    lenient_agents += LENIENT_SAMPLES
+    added = {name: list(lines) for name, lines in found.items()}
+    for line in bad_bot_blocker(source):
+        literal = re.sub(r"\\(.)", r"\1", line[len("re:(?:\\b)"):-len("(?:\\b)")])
+        # A name that holds a known one decides first; only then a name that is part of one, SEO
+        # before AI, since ai.robots.txt lists SemrushBot-OCOB beside the SEO crawler SemrushBot.
+        if has_any(literal, ai_names + EXISTING_AI):
+            added.setdefault("ai_crawler", []).append(line)
+        elif has_any(literal, SEO) or related(literal, SEO):
+            added.setdefault("seo", []).append(line)
+        elif related(literal, ai_names + EXISTING_AI):
+            added.setdefault("ai_crawler", []).append(line)
+        elif not related(literal, SEARCH + UPTIME):
+            added.setdefault("malicious", []).append(line)
+    added.setdefault("other_bot", []).extend(isbot(source))
+    for name, lines in added.items():
+        sets[name] += [line for line in lines if matcher(line) is not None]
 
     stamp = datetime.date.today().isoformat()
     origin = {
-        "search_crawler": "curated; awesome-lists (mthcht, MIT)",
-        "seo": "curated; awesome-lists (mthcht, MIT)",
-        "ai_crawler": "ai.robots.txt (MIT); awesome-lists (mthcht, MIT)",
-        "malicious": "curated scanners; awesome-lists suspicious_http_user_agents_list (mthcht, MIT)",
-        "uptime_monitor": "curated",
-        "tool": "curated; awesome-lists (mthcht, MIT)",
-        "other_bot": "Crawler-Detect (Mark Beech, MIT); awesome-lists (mthcht, MIT)",
+        "search_crawler": "curated; awesome-lists (mthcht, MIT); well-known-bots (MIT)",
+        "seo": "curated; awesome-lists (mthcht, MIT); well-known-bots (MIT); nginx-ultimate-bad-bot-blocker (MIT)",
+        "ai_crawler": "ai.robots.txt (MIT); awesome-lists (mthcht, MIT); well-known-bots (MIT); nginx-ultimate-bad-bot-blocker (MIT)",
+        "malicious": "curated scanners; awesome-lists suspicious_http_user_agents_list (mthcht, MIT); well-known-bots (MIT); nginx-ultimate-bad-bot-blocker (MIT)",
+        "uptime_monitor": "curated; well-known-bots (MIT)",
+        "tool": "curated; awesome-lists (mthcht, MIT); well-known-bots (MIT)",
+        "other_bot": "Crawler-Detect (Mark Beech, MIT); awesome-lists (mthcht, MIT); well-known-bots (MIT); isbot (Unlicense)",
     }
     for name, lines in sets.items():
-        seen, kept, dropped = set(), [], 0
+        seen, kept, dropped, lenient = set(), [], 0, 0
         for line in lines:
             key = line.lower()
             if key in seen:
@@ -210,13 +321,16 @@ def main(source):
             if matches_browser(line):
                 dropped += 1
                 continue
+            if name in STRICT and key not in curated and any(matcher(line).search(agent) for agent in lenient_agents):
+                lenient += 1
+                continue
             kept.append(line)
         header = [
             f"# Built-in User-Agent set `{name}`, generated by tools/agent_sets.py on {stamp}.",
             f"# Sources: {origin[name]}. See NOTICE.md.",
         ]
         (OUT / f"{name}.txt").write_text("\n".join(header + kept) + "\n", encoding="utf-8")
-        print(f"{name}: {len(kept)} patterns, {dropped} matched a browser and were left out")
+        print(f"{name}: {len(kept)} patterns; left out {dropped} that matched a browser, {lenient} a lenient bot")
 
 
 if __name__ == "__main__":

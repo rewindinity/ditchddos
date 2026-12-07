@@ -4,7 +4,7 @@ mod managed;
 mod pow;
 mod web;
 
-use crate::config::ChallengeType;
+use crate::config::{ChallengeType, TlsCertConfig};
 use crate::server::handler::{ReqBody, RespBody, empty_response_body, plain_status_response};
 use crate::server::metadata::RequestContext;
 use http::header::{CACHE_CONTROL, HeaderValue, LOCATION};
@@ -40,8 +40,12 @@ pub(crate) fn challenge_response(
 ) -> Response<RespBody> {
     key.and_then(|key| {
         if !ctx.connection().is_encrypted() {
-            // A proxy that terminates TLS would send the redirect straight back to itself.
-            return if ctx.client().proxy.is_some() {
+            // A proxy that terminates TLS would send the redirect straight back to itself, and a
+            // domain without a certificate cannot finish a handshake.
+            let no_certificate = ctx
+                .domain()
+                .is_some_and(|domain| matches!(domain.tls, TlsCertConfig::NoCertificate));
+            return if ctx.client().proxy.is_some() || no_certificate {
                 None
             } else {
                 https_redirect(req, ctx)

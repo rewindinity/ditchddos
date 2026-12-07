@@ -306,6 +306,8 @@ A condition is `{ "type": "all", "of": [ … ] }`, `{ "type": "any", "of": [ …
 | `agent_set` | A User-Agent category, built-in or custom |
 | `user_agent` | The User-Agent text |
 | `uri_path` | The normalized path |
+| `referer` | The whole `Referer` header; empty without one |
+| `referer_host` | The host of `Origin`, or of `Referer` where `Origin` is missing or `null`: lowercase, without port, credentials or a trailing dot; empty without either header or for a URL without `scheme://` |
 | `suspect` | `any`, `suspect_path`, `lfi`, `sqli`, `xss` |
 
 | `op` | Takes |
@@ -314,6 +316,10 @@ A condition is `{ "type": "all", "of": [ … ] }`, `{ "type": "any", "of": [ …
 | `in`, `not_in` | `values` |
 | `contains`, `starts_with`, `ends_with` | `value` |
 | `matches` | `value`, a regular expression |
+
+`user_agent`, `uri_path`, `referer` and `referer_host` take every operator, compared without regard
+to case; the other fields take `eq`, `ne`, `in` and `not_in`. Text fields need a version that knows
+them on every worker: an older worker refuses a domain whose rules name `referer` or `referer_host`.
 
 ## Rule IDs in logs
 

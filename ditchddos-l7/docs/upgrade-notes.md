@@ -6,6 +6,18 @@ the panel) before updating.
 
 ## Upgrade notes
 
+- To v0.0.4: a domain's `tls` takes `{ "mode": "none" }`, a domain without a certificate that answers
+  over plain HTTP, and the panel adds domains that way ("None (HTTP only)") or with a certificate
+  uploaded in the same step (`certificate` next to `domain` in `POST /api/domains`). Before, a
+  domain without Let's Encrypt could not be added from the panel at all. Expression rules take two
+  new fields, `referer` and `referer_host`. A worker on an older release refuses a domain that uses
+  any of these, so update the workers before you use them; existing configs are unaffected.
+- To v0.0.4: the built-in User-Agent sets also draw on well-known-bots, nginx-ultimate-bad-bot-blocker
+  and isbot, and patterns that would put a search engine, SEO or AI crawler or uptime monitor into
+  `malicious`, `tool` or `other_bot` are left out (AhrefsBot, for one, was also in `other_bot`
+  before). Agents that a domain's bot actions block or challenge may change: check Analytics for
+  `bot:scanner` and `agents:other_bot` after the update. New feed presets `x4b_vpn_v4`,
+  `x4b_vpn_v6` and `x4b_datacenter_v4` and the bundled `bad_asn` AS list are only used once added.
 - To v0.0.4: eight panel API request bodies now refuse fields they do not know with `400 Bad Request`
   ("unknown field"), like the rest of the API already did: `POST /api/password`,
   `PUT /api/domains/{name}/certificate`, `PUT /api/settings/telemetry`, `PUT /api/settings/xdp`,

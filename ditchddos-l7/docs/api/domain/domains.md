@@ -72,10 +72,27 @@ Let's Encrypt certificate unless `tls` says otherwise. Reply: the domain view.
 
 `tls` is taken only from a session or a token with `certificates: write`; from any other token the
 stored setting stays (the default for a new domain). A custom pair the request changes must name
-files directly in `certs/custom/`, uploaded through the certificate routes.
+files directly in `certs/custom/`, uploaded through the certificate routes. `{ "mode": "none" }`
+adds the domain without a certificate: it answers over plain HTTP until one is uploaded or ACME is
+switched on.
 
-Errors: `409` the name is already configured; `422` not a valid domain name, an invalid backend,
-no HTTP or TLS version enabled, or another check the message names.
+To add a domain with its own certificate in one step, send the PEM pair next to it:
+
+```json
+{
+  "domain": { "domain": "shop.example", "mode": { "type": "proxy", "backend_url": "http://10.0.1.5:8080" } },
+  "certificate": { "certificate_pem": "-----BEGIN CERTIFICATE-----…", "private_key_pem": "-----BEGIN PRIVATE KEY-----…" }
+}
+```
+
+The pair is parsed, its key checked against the certificate, and stored as with
+`PUT /api/domains/{name}/certificate` before the domain is saved, which then uses it in `custom`
+mode; a pair that fails adds nothing. It needs a session or `certificates: write`. `PUT /api/domains/{name}` refuses
+`certificate` with `422`: an existing domain takes a new pair through the certificate route.
+
+Errors: `409` the name is already configured; `403` a `certificate` from a token without
+`certificates: write`; `422` not a valid domain name, an invalid backend, no HTTP or TLS version
+enabled, a certificate that does not parse or whose key does not match, or another check the message names.
 
 ## `PUT /api/domains/{name}`
 

@@ -805,6 +805,24 @@ mod tests {
     }
 
     #[test]
+    fn lenient_bots_stay_out_of_the_strict_categories() {
+        let snapshot = AgentSnapshot::builtin();
+        for agent in [
+            "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
+            "Mozilla/5.0 (compatible; bingbot/2.0; +http://www.bing.com/bingbot.htm)",
+            "Mozilla/5.0 (compatible; UptimeRobot/2.0; http://www.uptimerobot.com/)",
+            "Mozilla/5.0 (compatible; AhrefsBot/7.0; +http://ahrefs.com/robot/)",
+            "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; GPTBot/1.2; +https://openai.com/gptbot)",
+            "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
+        ] {
+            let found = names(&snapshot, agent);
+            for strict in ["malicious", "other_bot", "tool"] {
+                assert!(!found.contains(&strict.to_owned()), "{agent}: {found:?}");
+            }
+        }
+    }
+
+    #[test]
     fn files_extend_built_in_categories_and_add_their_own() {
         let snapshot = AgentSnapshot::build(vec![
             set("tool", &["mytool/*"]),

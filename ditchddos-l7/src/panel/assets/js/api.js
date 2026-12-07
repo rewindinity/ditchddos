@@ -75,7 +75,8 @@ export const api = {
   logs: (filters) => request("GET", `logs?${new URLSearchParams(filters)}`),
 
   domains: () => request("GET", "domains"),
-  createDomain: (domain) => request("POST", "domains", { json: { domain } }),
+  createDomain: (domain, certificate) =>
+    request("POST", "domains", { json: certificate ? { domain, certificate } : { domain } }),
   updateDomain: (name, domain, revision) =>
     request("PUT", `domains/${segment(name)}`, { json: { domain, revision } }),
   deleteDomain: (name) => request("DELETE", `domains/${segment(name)}`),

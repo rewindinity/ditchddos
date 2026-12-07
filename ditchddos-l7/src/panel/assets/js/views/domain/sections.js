@@ -208,26 +208,42 @@ export function protocolsSection(domain, touch) {
   );
 }
 
-export function uploadCertificate(name, onDone) {
-  const pair = { cert: "", key: "" };
-  const fileInto = (key) =>
-    el("input", {
+// Reads a PEM pair from files or pasted text; both are checked by the node before they are kept.
+export function certificateFields(pair) {
+  const source = (key, label, accept) => {
+    const pasted = el("textarea.input.mono", {
+      rows: 4,
+      placeholder: key === "cert" ? "-----BEGIN CERTIFICATE-----" : "-----BEGIN PRIVATE KEY-----",
+      "aria-label": label,
+      oninput: (event) => { pair[key] = event.target.value; },
+    });
+    const picker = el("input", {
       type: "file",
-      accept: ".pem,.crt,.key",
+      accept,
       onchange: async (event) => {
         const [file] = event.target.files;
-        if (file) pair[key] = await file.text();
+        if (!file) return;
+        pair[key] = await file.text();
+        pasted.value = pair[key];
       },
     });
+    return field(label, el("div.cert-source", picker, pasted));
+  };
+  return [
+    source("cert", t("Certificate"), ".pem,.crt,.cer"),
+    source("key", t("Private key"), ".pem,.key"),
+  ];
+}
+
+export function uploadCertificate(name, onDone) {
+  const pair = { cert: "", key: "" };
   formDialog({
     title: t("Upload certificate"),
-    intro: t("Use PEM files. The chain goes first in the certificate file."),
-    fields: [
-      field(t("Certificate"), fileInto("cert")),
-      field(t("Private key"), fileInto("key")),
-    ],
+    intro: t("Choose PEM files or paste their text. The chain goes first in the certificate file."),
+    fields: certificateFields(pair),
     submit: t("Upload certificate"),
     onSubmit: async () => {
+      if (!pair.cert.trim() || !pair.key.trim()) throw new Error(t("Give both the certificate and its private key."));
       const view = await api.uploadCertificate(name, pair.cert, pair.key);
       toast(t("Certificate uploaded"));
       onDone(view);
@@ -238,28 +254,37 @@ export function uploadCertificate(name, onDone) {
 export function certificateSection(view, touch, reload) {
   const { domain } = view;
   const holder = el("div");
+  // "Own certificate" changes nothing until a pair is uploaded, which switches the domain to it.
+  let choice = domain.tls.mode;
   const draw = () => {
-    holder.replaceChildren(
-      domain.tls.mode === "acme"
-        ? el("p.hint", t("Issued and renewed automatically. The domain must already point at this cluster."))
-        : el(
-            "div",
-            el("p.hint.mono", domain.tls.cert_path ?? t("No certificate uploaded")),
-            button(t("Upload certificate"), async () => uploadCertificate(domain.domain, reload), {
-              name: "bx-upload",
-            }),
-          ),
-    );
+    const upload = button(t("Upload certificate"), async () => uploadCertificate(domain.domain, reload), { name: "bx-upload" });
+    let body;
+    if (choice === "acme") {
+      body = el("p.hint", t("Issued and renewed automatically. The domain must already point at this cluster."));
+    } else if (choice === "none") {
+      body = notice("warn", t("No certificate yet"), t("The domain answers over plain HTTP only, and HTTPS visitors get a TLS error. Challenges need HTTPS, so a challenged client is refused. Upload a certificate or switch to Let's Encrypt when you can."), upload);
+    } else if (domain.tls.mode === "custom") {
+      body = el("div", el("p.hint.mono", domain.tls.cert_path), upload);
+    } else {
+      body = el("div", el("p.hint", t("Upload your certificate and key; the domain switches to them once they are checked and stored.")), upload);
+    }
+    holder.replaceChildren(body);
   };
   draw();
 
   return section(
     t("Certificate"),
     t("Uploaded certificates stay on this node. Workers report any they are missing on the Overview."),
-    segmented(domain.tls.mode, [["acme", t("Let's Encrypt")], ["custom", t("Custom certificate")]], (value) => {
-      domain.tls = value === "acme" ? { mode: "acme" } : { mode: "custom", cert_path: "", key_path: "" };
+    segmented(choice, [["acme", t("Let's Encrypt")], ["custom", t("Custom certificate")], ["none", t("None (HTTP only)")]], (value) => {
+      choice = value;
+      if (value === "acme" && domain.tls.mode !== "acme") {
+        domain.tls = { mode: "acme" };
+        touch();
+      } else if (value === "none" && domain.tls.mode !== "none") {
+        domain.tls = { mode: "none" };
+        touch();
+      }
       draw();
-      touch();
     }, t("Certificate source")),
     holder,
   );

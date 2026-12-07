@@ -19,6 +19,16 @@ which takes every quoted address or prefix), and from
 format takes the first address on each line, with fields split by whitespace, commas, semicolons or
 `|`, so it reads CSV lists; a line without digits is taken for a header.
 
+From [X4BNet lists_vpn](https://github.com/X4BNet/lists_vpn), daily: `x4b_vpn_v4` and `x4b_vpn_v6`
+(networks of VPN providers) and `x4b_datacenter_v4` (hosting and cloud networks, VPN ones among
+them, about 46,000 prefixes). They are bad networks in the same sense as `tor_exit`. X4BNet builds
+them from what companies hold, by AS and by hand, so they are neither complete nor exact: some
+VPN exits are missing, some addresses have since changed hands, and the datacenter list also holds
+crawlers, uptime monitors, company proxies, mail servers and every API client that runs in a cloud.
+Give them `challenge` in `malicious_rules`, or name them in an expression rule for a sign-in or
+sign-up path, rather than blocking a whole site by them; the panel says so on their cards. The
+repository states no licence, so the lists are fetched by each node and never bundled.
+
 An uploaded list (IP sets in the panel, `PUT /api/ipsets/{category}/{file}`) named `.txt`, `.csv`,
 `.tsv`, `.json` or `.list`, or sent with `?format=txt|csv|json`, is rewritten as `<name>.cidr`: each
 line is read as `.cidr` first and then as a table, JSON gives every quoted address, and prefixes
@@ -79,6 +89,16 @@ row, "Which AS is this address?" asks RIPEstat `network-info` from the panel, ca
 offers to add the AS. The routes are `GET /api/asns`, `POST /api/asns` (`{ "number", "group" }`),
 `POST /api/asns/update`, `GET /api/asns/lookup?ip=`, `POST /api/asns/{AS<n>|group-<name>}/apply-held`
 and `GET /api/asns/{name}/history`.
+
+The panel's "Networks by AS" lists groups apart from single AS sets, edits a group's members from
+any text (one per line, comma lists, rows pasted from a CSV file), removes an AS or a group, and
+fetches the members a save adds at once rather than at the next scheduled run. Its "Lists" button
+adds a group from a list bundled with the release: `bad_asn` holds the 723 AS of
+[bad-asn-list](https://github.com/brianhama/bad-asn-list) (MIT, `src/feeds/asn_lists/NOTICE.md`),
+hosting, VPN and proxy networks picked by its author. The first fetch of so many AS takes about
+eight minutes, and `feeds.asns` names at most 1,000 AS in all. An AS also serves ordinary customers
+and holders change, so such a list is neither complete nor exact: try a group with `challenge`
+before you ban by it. `GET /api/asns` lists the bundled lists under `lists`, with `max_asns`.
 
 `ditchddos feeds update countries` and `ditchddos feeds update asns` run the RIPEstat jobs now;
 `ditchddos feeds update` runs every feed and both jobs.

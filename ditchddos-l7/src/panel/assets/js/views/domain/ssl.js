@@ -85,7 +85,7 @@ function statusSection(row, shared, reload) {
   }
   return section(
     t("Certificate in use"),
-    row.source === "acme" ? t("Issued by Let's Encrypt and renewed automatically.") : t("Uploaded here; renew it by uploading a new one."),
+    { acme: t("Issued by Let's Encrypt and renewed automatically."), none: t("No certificate: the domain answers over plain HTTP only.") }[row.source] ?? t("Uploaded here; renew it by uploading a new one."),
     facts([
       [t("Issuer"), row.held?.self_signed ? t("Self-signed") : row.held?.issuer ?? t("Not issued yet")],
       [t("Expires"), expiry(row.held)],

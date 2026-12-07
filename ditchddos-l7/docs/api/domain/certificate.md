@@ -18,11 +18,12 @@ Overviews across every domain and node are in [general/certificates.md](../gener
 { "mode": "acme" }
 { "mode": "acme", "auto_renew": false, "renew_before_days": 20 }
 { "mode": "custom", "cert_path": "shop.example.pem", "key_path": "shop.example.key", "sync_to_workers": true }
+{ "mode": "none" }
 ```
 
 | Field | Meaning |
 |---|---|
-| `mode` | `acme` or `custom` |
+| `mode` | `acme`, `custom`, or `none`: no certificate yet. The domain answers over plain HTTP, a TLS handshake for it fails, and a client a rule would challenge is refused instead of being sent to HTTPS. Uploading a certificate switches it to `custom` |
 | `auto_renew`, `renew_before_days` | `acme` only; left out follows the global `acme` settings ([settings.md](../general/settings.md#put-apisettingsacme)) |
 | `cert_path`, `key_path` | `custom` only; PEM files, relative paths resolve against `certs/custom/` |
 | `sync_to_workers` | `custom` only; sends both files to workers, over TLS cluster connections only. Needs the files directly in `certs/custom/` |

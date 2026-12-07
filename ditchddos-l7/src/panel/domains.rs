@@ -24,6 +24,10 @@ const PREVIEW_POLICY: &str = "sandbox; default-src 'none'; style-src 'unsafe-inl
 struct DomainUpdate {
     domain: DomainConfig,
     revision: Option<String>,
+    /// On creation only: a PEM pair checked and stored before the domain is saved, which then
+    /// uses it, so a bad certificate never leaves a domain behind.
+    #[serde(default)]
+    certificate: Option<super::certificates::CertificateUpload>,
 }
 
 /// A domain's address-checked uptime monitor makes every Uptime set pass XDP for the whole node,
@@ -75,7 +79,8 @@ fn check_certificate_files(
         return Ok(());
     }
     Err(Refusal::unprocessable(
-        "a custom certificate and key are file names in certs/custom/; upload them first",
+        "a custom certificate is set by uploading it: send it as `certificate` with a new domain, \
+         or to PUT /api/domains/{name}/certificate; until then use tls mode `none` or `acme`",
     ))
 }
 
@@ -171,7 +176,29 @@ impl Panel {
             .filter(|key| !key.is_empty());
 
         if !may_set_certificate(grant) {
+            if update.certificate.is_some() {
+                return Err(Refusal::new(
+                    StatusCode::FORBIDDEN,
+                    "uploading a certificate needs the certificates area with write access",
+                ));
+            }
             domain.tls = crate::config::TlsCertConfig::default();
+        }
+        if let Some(upload) = &update.certificate {
+            let config = self.context.engine.snapshot();
+            if find_domain_index(&config, &domain.domain).is_ok() {
+                return Err(Refusal::new(
+                    StatusCode::CONFLICT,
+                    format!("{} exists already", domain.domain),
+                ));
+            }
+            let (cert_file, key_file) =
+                self.store_certificate(&config, &domain.domain, None, upload)?;
+            domain.tls = crate::config::TlsCertConfig::Custom {
+                cert_path: cert_file.into(),
+                key_path: key_file.into(),
+                sync_to_workers: false,
+            };
         }
         check_certificate_files(&domain.tls, None)?;
         let may_trust = may_trust_monitors(grant);
@@ -195,6 +222,11 @@ impl Panel {
         grant: Option<&TokenGrant>,
     ) -> Result<DomainView, Refusal> {
         let update: DomainUpdate = config_body(req).await?;
+        if update.certificate.is_some() {
+            return Err(Refusal::unprocessable(
+                "a certificate for an existing domain goes to PUT /api/domains/{name}/certificate",
+            ));
+        }
         let mut replacement = update.domain;
         replacement.domain = normalize_domain(&replacement.domain).into_owned();
         outside_token(grant, &replacement.domain)?;

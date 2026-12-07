@@ -229,6 +229,10 @@ pub enum TlsCertConfig {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         sync_to_workers: bool,
     },
+    /// No certificate yet: the domain answers over plain HTTP, and a TLS handshake for it fails
+    /// until a certificate is uploaded or ACME is switched on.
+    #[serde(rename = "none")]
+    NoCertificate,
 }
 
 impl TlsCertConfig {
@@ -318,7 +322,7 @@ impl AcmeConfig {
                 auto_renew: auto_renew.unwrap_or(self.auto_renew),
                 renew_before_days: renew_before_days.unwrap_or(self.renew_before_days),
             }),
-            TlsCertConfig::Custom { .. } => None,
+            TlsCertConfig::Custom { .. } | TlsCertConfig::NoCertificate => None,
         }
     }
 }

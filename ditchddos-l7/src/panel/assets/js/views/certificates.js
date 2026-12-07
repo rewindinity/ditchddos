@@ -24,7 +24,7 @@ import { domainHref } from "./domain/common.js";
 import { t, tn } from "../i18n.js";
 
 const DAY = 86_400;
-const SOURCES = { acme: t("Let's Encrypt"), custom: t("Custom") };
+const SOURCES = { acme: t("Let's Encrypt"), custom: t("Custom"), none: t("None (HTTP only)") };
 const PANEL_MODES = { plaintext: t("No TLS (loopback)"), self_signed: t("Self-signed"), acme: t("Let's Encrypt"), custom: t("Custom") };
 const SOON_DAYS = 14;
 const FILTERS = [
@@ -105,7 +105,7 @@ function details(row) {
       [t("Issuer"), row.held?.self_signed ? t("Self-signed") : row.held?.issuer ?? t("None")],
       [t("Expires"), row.held ? dateTime(row.held.expires_at) : t("Not held")],
       [t("Renewal"), renewal(row.renewal) || t("Not renewed here")],
-      [t("Sent to workers"), row.source === "custom" ? (row.sync_to_workers ? t("Yes, over TLS") : t("No")) : t("Each worker orders its own")],
+      [t("Sent to workers"), row.source === "custom" ? (row.sync_to_workers ? t("Yes, over TLS") : t("No")) : row.source === "none" ? t("No certificate yet") : t("Each worker orders its own")],
     ]),
   );
 }
@@ -119,12 +119,16 @@ function domainsTable(rows, data, reload) {
       { title: t("Expires"), cell: (row) => expiry(row.held) },
       {
         title: t("Auto-renew"),
-        cell: (row) => (row.source === "acme" ? autoRenewControl(row, data.acme.auto_renew, reload) : el("span.hint", t("Upload a new one to renew"))),
+        cell: (row) => (row.source === "acme"
+          ? autoRenewControl(row, data.acme.auto_renew, reload)
+          : el("span.hint", row.source === "none" ? t("No certificate yet") : t("Upload a new one to renew"))),
       },
       {
         title: t("Send to workers"),
         cell: (row) =>
-          row.source !== "custom"
+          row.source === "none"
+            ? el("span.hint", t("No certificate yet"))
+            : row.source !== "custom"
             ? el("span.hint", t("Each worker orders its own"))
             : !row.syncable
               ? el("span.hint", t("Upload it here to send it"))
