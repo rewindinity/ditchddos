@@ -62,6 +62,11 @@ export const api = {
   createApiToken: (token) => request("POST", "account/tokens", { json: token }),
   changeApiToken: (id, token) => request("PUT", `account/tokens/${segment(id)}`, { json: token }),
   revokeApiToken: (id) => request("DELETE", `account/tokens/${segment(id)}`),
+  panelUsers: () => request("GET", "account/users"),
+  createPanelUser: (user) => request("POST", "account/users", { json: user }),
+  changePanelUser: (id, user) => request("PUT", `account/users/${segment(id)}`, { json: user }),
+  deletePanelUser: (id) => request("DELETE", `account/users/${segment(id)}`),
+  changeOwnPassword: (current, next) => request("POST", "password", { json: { current, new: next } }),
   totpSetup: (password) => request("POST", "account/totp/setup", { json: { password } }),
   totpEnable: (code) => request("POST", "account/totp/enable", { json: { code } }),
   totpDisable: (password, code) =>
@@ -209,6 +214,8 @@ export const api = {
   endAllSessions: () => request("POST", "account/sessions/end-all"),
   activity: (before) => request("GET", `activity?limit=100${before ? `&before=${before}` : ""}`),
   restorePoints: () => request("GET", "backup/points"),
+  domainRestore: (name, action, { body, point } = {}) =>
+    request("POST", `domains/${segment(name)}/restore/${action}${point ? `?point=${segment(point)}` : ""}`, point ? {} : { body }),
   createRestorePoint: () => request("POST", "backup/points"),
   deleteRestorePoint: (name) => request("DELETE", `backup/points/${segment(name)}`),
   previewRestorePoint: (name, keepNode) =>

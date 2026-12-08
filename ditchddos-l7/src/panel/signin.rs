@@ -1,7 +1,7 @@
 use super::Panel;
 use super::activity::ActivityKind;
 use super::api::{host_of, json_body, with_header};
-use super::auth::{SESSION_COOKIE, credential, same_text, verify_password};
+use super::auth::{SESSION_COOKIE, credential, same_text, user_credential, verify_password};
 use crate::server::admin::{ApiResponse, Refusal, json_response, reply};
 use http::header::{HeaderValue, SET_COOKIE};
 use http::{Request, StatusCode};
@@ -33,12 +33,22 @@ fn user_agent_of(req: &Request<Incoming>) -> String {
 impl Panel {
     pub(super) fn session(&self, req: &Request<Incoming>) -> serde_json::Value {
         let config = self.context.engine.load();
-        let signed_in = self.is_signed_in(req);
+        let signed = self.signed(req);
+        let (username, user) = match &signed {
+            None => (None, None),
+            Some(super::api::Signed::Admin) => (Some(config.panel.admin_username.clone()), None),
+            Some(super::api::Signed::User(user)) => (
+                Some(user.username.clone()),
+                Some(json!({ "permissions": user.permissions, "domains": user.domains })),
+            ),
+        };
         json!({
-            "signed_in": signed_in,
+            "signed_in": signed.is_some(),
             "node_id": config.node_id,
             "mode": self.context.mode,
-            "username": signed_in.then(|| config.panel.admin_username.clone()),
+            "username": username,
+            // Present for a user, whose panel shows only what they may use.
+            "user": user,
         })
     }
 
@@ -48,7 +58,7 @@ impl Panel {
             .await
     }
 
-    async fn verify_against(
+    pub(super) async fn verify_against(
         &self,
         hashing: &tokio::sync::Semaphore,
         stored: Option<String>,
@@ -87,6 +97,16 @@ impl Panel {
         // One snapshot for the check and the session, so a credential change while the hash runs
         // leaves this sign-in bound to the credential it proved, which is then refused.
         let proved = self.context.engine.snapshot();
+        if let Some(user) = proved
+            .panel
+            .users
+            .iter()
+            .find(|user| same_text(login.username.trim(), &user.username))
+        {
+            return self
+                .login_user(user, login.password, client, now, &user_agent)
+                .await;
+        }
         let bound = credential(&proved.panel);
         // The password is checked whatever the username, so the time taken does not tell them apart.
         let username_matches = same_text(login.username.trim(), &proved.panel.admin_username);
@@ -176,7 +196,54 @@ impl Panel {
             client,
             &user_agent,
             &bound,
+            None,
             format!("Signed in as {username}"),
+        )
+    }
+
+    /// Users sign in with their password alone; the second factors belong to the admin account.
+    async fn login_user(
+        &self,
+        user: &crate::config::PanelUserConfig,
+        password: String,
+        client: IpAddr,
+        now: Instant,
+        user_agent: &str,
+    ) -> ApiResponse {
+        let bound = user_credential(user);
+        match self
+            .verify_against(&self.hashing, Some(user.password_hash.clone()), password)
+            .await
+        {
+            Ok(true) if !user.disabled => {}
+            Ok(_) => {
+                self.throttle.record_failure(client, now);
+                self.activity.record(
+                    ActivityKind::SignInFailed,
+                    "Wrong username or password",
+                    Vec::new(),
+                );
+                return reply(Err::<(), _>(Refusal::new(
+                    StatusCode::UNAUTHORIZED,
+                    "wrong username or password",
+                )));
+            }
+            Err(refusal) => return reply(Err::<(), _>(refusal)),
+        }
+        let grant = super::tokens::TokenGrant::for_user(user);
+        if !grant.admits(client) {
+            return reply(Err::<(), _>(Refusal::new(
+                StatusCode::FORBIDDEN,
+                "this user may not sign in from your address",
+            )));
+        }
+        self.throttle.clear(client);
+        self.begin_session(
+            client,
+            user_agent,
+            &bound,
+            Some(&user.id),
+            format!("Signed in as {} (user)", user.username),
         )
     }
 
@@ -237,6 +304,7 @@ impl Panel {
             client,
             &user_agent,
             &bound,
+            None,
             format!("Signed in as {username} with a passkey"),
         )
     }
@@ -247,10 +315,20 @@ impl Panel {
         client: IpAddr,
         user_agent: &str,
         bound: &[u8],
+        user: Option<&str>,
         summary: String,
     ) -> ApiResponse {
         let config = self.context.engine.load();
-        if credential(&config.panel) != bound {
+        let current = match user {
+            None => Some(credential(&config.panel)),
+            Some(id) => config
+                .panel
+                .users
+                .iter()
+                .find(|user| user.id == id && !user.disabled)
+                .map(user_credential),
+        };
+        if current.as_deref() != Some(bound) {
             return reply(Err::<(), _>(Refusal::new(
                 StatusCode::UNAUTHORIZED,
                 "the username or password changed while signing in",
@@ -259,10 +337,13 @@ impl Panel {
         self.activity
             .record(ActivityKind::SignIn, summary, Vec::new());
         let ttl = Duration::from_secs(config.panel.session_ttl_secs.max(60));
-        let Some(token) = self
-            .sessions
-            .create_for(ttl, bound, Some(client), user_agent)
-        else {
+        let Some(token) = self.sessions.create_for(
+            ttl,
+            bound,
+            Some(client),
+            user_agent,
+            user.map(str::to_owned),
+        ) else {
             return reply(Err::<(), _>(Refusal::internal("no randomness available")));
         };
 

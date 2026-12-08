@@ -452,6 +452,31 @@ impl DefaultL7Handler {
             _ => {}
         }
 
+        if let Some((domain, runtime)) = ctx.domain().zip(ctx.domain_runtime())
+            && !domain.redirects.is_empty()
+            && let Some(response) = runtime.redirects(domain).answer(&req, ctx.host())
+        {
+            return (response, enforcement.decision, Source::Content);
+        }
+
+        let whitelisted = enforcement
+            .decision
+            .as_ref()
+            .is_some_and(|decision| decision.verdict == WafVerdict::Bypass);
+        let mut room_pass = None;
+        if let Some(domain) = ctx.domain()
+            && !whitelisted
+            && crate::waiting_room::applies(domain, req.uri().path())
+            && !ctx.runtime().is_admin(ctx.client_ip())
+        {
+            match crate::waiting_room::check(&req, &ctx, domain) {
+                crate::waiting_room::Outcome::Enter(cookie) => room_pass = cookie,
+                crate::waiting_room::Outcome::Wait(response) => {
+                    return (response, enforcement.decision, Source::Error);
+                }
+            }
+        }
+
         let req = match self
             .waf
             .inspect_form_body(req, &ctx, enforcement.decision.as_ref())
@@ -508,6 +533,9 @@ impl DefaultL7Handler {
         };
         if let Some(refresh) = enforcement.refresh {
             response.headers_mut().append(SET_COOKIE, refresh);
+        }
+        if let Some(pass) = room_pass {
+            response.headers_mut().append(SET_COOKIE, pass);
         }
         let source = if is_rejection(&response) {
             Source::Error
@@ -1001,6 +1029,8 @@ mod tests {
                 challenge: ChallengeConfig::default(),
                 cors: CorsConfig::default(),
                 headers: HeadersConfig::default(),
+                redirects: Vec::new(),
+                waiting_room: Default::default(),
             });
         }
         engine.save_local(cfg).expect("save");
@@ -1137,6 +1167,8 @@ mod tests {
             challenge: ChallengeConfig::default(),
             cors: CorsConfig::default(),
             headers: HeadersConfig::default(),
+            redirects: Vec::new(),
+            waiting_room: Default::default(),
         });
         engine.save_local(cfg.clone()).expect("save");
         let banned = Arc::new(SwitchedBan(std::sync::atomic::AtomicBool::new(false)));
@@ -1231,6 +1263,8 @@ mod tests {
             challenge: ChallengeConfig::default(),
             cors: CorsConfig::default(),
             headers: HeadersConfig::default(),
+            redirects: Vec::new(),
+            waiting_room: Default::default(),
         });
         cfg.domains.push(DomainConfig {
             domain: "noh3.example.com".to_string(),
@@ -1251,6 +1285,8 @@ mod tests {
             challenge: ChallengeConfig::default(),
             cors: CorsConfig::default(),
             headers: HeadersConfig::default(),
+            redirects: Vec::new(),
+            waiting_room: Default::default(),
         });
         engine.save_local(cfg).expect("save");
 

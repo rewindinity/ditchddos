@@ -37,6 +37,7 @@ pub mod tls;
 pub mod under_attack;
 pub mod uptime;
 pub mod waf;
+pub mod waiting_room;
 pub mod xdp;
 
 use std::sync::Arc;

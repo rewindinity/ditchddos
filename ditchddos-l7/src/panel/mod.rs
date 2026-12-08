@@ -9,6 +9,7 @@ mod backup;
 mod bans;
 mod capabilities;
 mod certificates;
+mod domain_backup;
 mod domains;
 mod drops;
 mod editors;
@@ -32,6 +33,7 @@ pub(crate) mod tls;
 mod tokens;
 pub(crate) mod totp;
 mod under_attack;
+mod users;
 mod webauthn;
 mod xdp;
 

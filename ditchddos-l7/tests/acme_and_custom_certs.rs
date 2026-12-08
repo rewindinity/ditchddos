@@ -59,6 +59,8 @@ fn make_domain_config(domain: &str, tls: TlsCertConfig) -> DomainConfig {
         challenge: ChallengeConfig::default(),
         cors: CorsConfig::default(),
         headers: HeadersConfig::default(),
+        redirects: Vec::new(),
+        waiting_room: Default::default(),
     }
 }
 

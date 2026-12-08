@@ -5,7 +5,7 @@
 
 use super::{WafDecision, WafVerdict};
 use crate::config::DecoyConfig;
-use crate::server::handler::{ReqBody, RespBody, empty_response_body, full_response_body};
+use crate::server::handler::{ReqBody, RespBody, empty_response_body};
 use http::header::{CACHE_CONTROL, CONTENT_TYPE, HeaderName, HeaderValue};
 use http::{Method, Request, Response, StatusCode};
 use std::fmt::Write as _;
@@ -136,6 +136,7 @@ pub fn respond(
     decoy: Decoy,
     req: &Request<ReqBody>,
     host: &str,
+    tarpit_secs: u32,
 ) -> (Response<RespBody>, WafDecision) {
     let path = req.uri().path();
     let mut rng = Rng::for_request(host, path);
@@ -149,7 +150,7 @@ pub fn respond(
     let mut resp = Response::new(if *req.method() == Method::HEAD {
         empty_response_body()
     } else {
-        full_response_body(body)
+        tarpit::body(body, tarpit_secs)
     });
     *resp.status_mut() = StatusCode::OK;
     let headers = resp.headers_mut();
@@ -170,6 +171,93 @@ pub fn respond(
         },
     );
     (resp, decision)
+}
+
+mod tarpit {
+    use crate::config::MAX_TARPIT_SECS;
+    use crate::server::handler::{BodyError, RespBody, full_response_body};
+    use bytes::Bytes;
+    use http_body::{Body, Frame, SizeHint};
+    use http_body_util::BodyExt;
+    use std::pin::Pin;
+    use std::sync::{Arc, LazyLock};
+    use std::task::{Context, Poll};
+    use std::time::Duration;
+    use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+    use tokio::time::Sleep;
+
+    /// Each slow answer holds a connection and a timer, so past this many at once the rest are sent
+    /// whole: a flood of probes must not turn the tarpit against the node.
+    const MAX_HELD: usize = 512;
+    const PIECES_PER_SEC: u32 = 2;
+    const MIN_PIECE: usize = 8;
+
+    static HELD: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(MAX_HELD)));
+
+    pub(super) fn body(bytes: Vec<u8>, secs: u32) -> RespBody {
+        let secs = secs.min(MAX_TARPIT_SECS);
+        if secs == 0 || bytes.is_empty() {
+            return full_response_body(bytes);
+        }
+        let Ok(permit) = Arc::clone(&HELD).try_acquire_owned() else {
+            return full_response_body(bytes);
+        };
+        let pieces = (secs * PIECES_PER_SEC) as usize;
+        let piece = bytes.len().div_ceil(pieces).max(MIN_PIECE);
+        Drip {
+            rest: Bytes::from(bytes),
+            piece,
+            interval: Duration::from_millis(u64::from(1000 / PIECES_PER_SEC)),
+            sleep: None,
+            _permit: permit,
+        }
+        .boxed()
+    }
+
+    #[cfg(test)]
+    pub(super) fn held() -> usize {
+        MAX_HELD - HELD.available_permits()
+    }
+
+    struct Drip {
+        rest: Bytes,
+        piece: usize,
+        interval: Duration,
+        sleep: Option<Pin<Box<Sleep>>>,
+        _permit: OwnedSemaphorePermit,
+    }
+
+    impl Body for Drip {
+        type Data = Bytes;
+        type Error = BodyError;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, BodyError>>> {
+            if self.rest.is_empty() {
+                return Poll::Ready(None);
+            }
+            if let Some(sleep) = self.sleep.as_mut()
+                && sleep.as_mut().poll(cx).is_pending()
+            {
+                return Poll::Pending;
+            }
+            let interval = self.interval;
+            self.sleep = Some(Box::pin(tokio::time::sleep(interval)));
+            let take = self.piece.min(self.rest.len());
+            let piece = self.rest.split_to(take);
+            Poll::Ready(Some(Ok(Frame::data(piece))))
+        }
+
+        fn is_end_stream(&self) -> bool {
+            self.rest.is_empty()
+        }
+
+        fn size_hint(&self) -> SizeHint {
+            SizeHint::with_exact(self.rest.len() as u64)
+        }
+    }
 }
 
 /// SplitMix64: fast, and good enough to make text that only has to look varied.
@@ -754,6 +842,7 @@ mod tests {
         DecoyConfig {
             bait_files: true,
             ai_labyrinth: true,
+            tarpit_secs: 0,
         }
     }
 
@@ -878,6 +967,7 @@ mod tests {
         let bait_only = DecoyConfig {
             bait_files: true,
             ai_labyrinth: false,
+            tarpit_secs: 0,
         };
         assert_eq!(choose(bait_only, "/", Some(&stopped), || false), None);
     }
@@ -907,7 +997,7 @@ mod tests {
     #[tokio::test]
     async fn a_bait_file_is_the_same_on_every_ask_and_differs_by_site() {
         let req = request("/.env");
-        let (first, decision) = respond(Decoy::Bait(Bait::Dotenv), &req, "shop.example.com");
+        let (first, decision) = respond(Decoy::Bait(Bait::Dotenv), &req, "shop.example.com", 0);
         assert_eq!(first.status(), StatusCode::OK);
         assert_eq!(decision.rule_id.as_str(), BAIT_RULE_ID);
         assert_eq!(first.headers()[CACHE_CONTROL], "no-store");
@@ -917,9 +1007,11 @@ mod tests {
         assert!(first.contains("DB_PASSWORD="));
         assert!(first.contains("AWS_ACCESS_KEY_ID=AKIA"));
 
-        let again = body_of(respond(Decoy::Bait(Bait::Dotenv), &req, "shop.example.com").0).await;
+        let again =
+            body_of(respond(Decoy::Bait(Bait::Dotenv), &req, "shop.example.com", 0).0).await;
         assert_eq!(first, again);
-        let other = body_of(respond(Decoy::Bait(Bait::Dotenv), &req, "blog.example.com").0).await;
+        let other =
+            body_of(respond(Decoy::Bait(Bait::Dotenv), &req, "blog.example.com", 0).0).await;
         assert_ne!(first, other);
     }
 
@@ -939,7 +1031,7 @@ mod tests {
             "/.npmrc",
         ] {
             let bait = bait_for(path).expect(path);
-            let (resp, _) = respond(Decoy::Bait(bait), &request(path), "a-b.example.com");
+            let (resp, _) = respond(Decoy::Bait(bait), &request(path), "a-b.example.com", 0);
             assert!(body_of(resp).await.len() > 16, "{path}");
         }
     }
@@ -947,7 +1039,7 @@ mod tests {
     #[tokio::test]
     async fn the_labyrinth_links_only_to_more_of_itself() {
         let req = request("/research/latent-ledger-1a2b3c");
-        let (resp, decision) = respond(Decoy::Labyrinth, &req, "example.com");
+        let (resp, decision) = respond(Decoy::Labyrinth, &req, "example.com", 0);
         assert_eq!(decision.rule_id.as_str(), LABYRINTH_RULE_ID);
         assert_eq!(resp.headers()["x-robots-tag"], "noindex, nofollow");
         let page = body_of(resp).await;
@@ -968,13 +1060,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_tarpit_spreads_the_answer_over_time_and_keeps_it_whole() {
+        let req = request("/.env");
+        let whole = body_of(respond(Decoy::Bait(Bait::Dotenv), &req, "example.com", 0).0).await;
+        let started = std::time::Instant::now();
+        let (resp, _) = respond(Decoy::Bait(Bait::Dotenv), &req, "example.com", 1);
+        assert_eq!(
+            http_body::Body::size_hint(resp.body()).exact(),
+            Some(whole.len() as u64)
+        );
+        let slow = body_of(resp).await;
+        assert_eq!(slow, whole);
+        assert!(started.elapsed() >= std::time::Duration::from_millis(400));
+        assert_eq!(tarpit::held(), 0);
+    }
+
+    #[tokio::test]
     async fn head_requests_get_no_body() {
         let req = Request::builder()
             .method(Method::HEAD)
             .uri("/.env")
             .body(empty_response_body())
             .expect("request");
-        let (resp, _) = respond(Decoy::Bait(Bait::Dotenv), &req, "example.com");
+        let (resp, _) = respond(Decoy::Bait(Bait::Dotenv), &req, "example.com", 0);
         assert!(body_of(resp).await.is_empty());
     }
 }

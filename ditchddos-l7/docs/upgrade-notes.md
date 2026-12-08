@@ -6,6 +6,22 @@ the panel) before updating.
 
 ## Upgrade notes
 
+- To v0.0.4: a domain's proxy settings take `routes` (paths with their own backends, like nginx
+  `location`), and a domain takes `redirects` and `waiting_room`. All are empty or off by default.
+  A worker on an older release ignores these keys with a warning: it would send every path to the
+  domain's main backends, answer no redirect and queue nobody. Update every worker before you use
+  them. Decoys take `tarpit_secs` (off by default), which an older worker ignores the same way.
+- To v0.0.4: the panel holds other users (`panel.users`, managed under Account, routes under
+  `/api/account/users`), who sign in with their own password and see only the areas and domains given
+  to them. The key is absent until the first user is added. An older binary ignores it with a
+  warning, so after a downgrade those users can no longer sign in. A password reset with
+  `ditchddos admin` disables every user.
+- To v0.0.4: new panel routes `GET /api/domains/{name}/export` and
+  `POST /api/domains/{name}/restore/{preview,apply}`. The domain's Settings page now downloads its
+  export from the server (secrets hidden as before) and can restore it from a file or a restore
+  point. Existing token permissions are unchanged; the new
+  routes need `domains` access, and `backup` write access for an unredacted export or a restore point.
+
 - To v0.0.4: a domain's WAF takes `decoys` (`bait_files`, `ai_labyrinth`), both off by default, which
   answer probes for `.env`, `.git` and similar files with fake credentials and AI crawlers with
   generated pages. A worker on an older release ignores the key with a warning and keeps refusing

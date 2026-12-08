@@ -2,7 +2,7 @@ import { api } from "../../api.js";
 import { clear, el } from "../../dom.js";
 import { facts, field, section, segmented, textarea, toggle } from "../../ui.js";
 import { domainEditor } from "./common.js";
-import { HEALTH_REFRESH_MS, limitsSection, modeSection, websocketSection } from "./sections.js";
+import { HEALTH_REFRESH_MS, limitsSection, modeSection, redirectsSection, waitingRoomSection, websocketSection } from "./sections.js";
 import { t } from "../../i18n.js";
 
 const ERROR_STATUSES = [403, 429, 502];
@@ -168,6 +168,8 @@ export async function render(root, { domain: name }) {
       loadHealth();
       return [
         mode,
+        redirectsSection(view.domain, touch),
+        waitingRoomSection(view.domain, touch),
         protocolsSection(view.domain, touch),
         limitsSection(view.domain, touch),
         websocketSection(view.domain, touch),

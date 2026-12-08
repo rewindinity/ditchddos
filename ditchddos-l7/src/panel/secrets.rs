@@ -114,6 +114,14 @@ fn redact_with(value: &mut Value, marker: &dyn Fn(&Value) -> String) {
     {
         redact_at(token, &["digest"], marker);
     }
+    for user in value
+        .pointer_mut("/panel/users")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        redact_at(user, &["password_hash"], marker);
+    }
     for domain in value
         .get_mut("domains")
         .and_then(Value::as_array_mut)
@@ -321,6 +329,19 @@ pub(super) fn restore(imported: &mut DitchConfig, current: &DitchConfig) {
             _ => {}
         }
     }
+    // A user whose password is gone could never sign in, so they are dropped too.
+    imported.panel.users.retain_mut(|user| {
+        if user.password_hash != REDACTED {
+            return true;
+        }
+        match current.panel.users.iter().find(|old| old.id == user.id) {
+            Some(old) => {
+                user.password_hash.clone_from(&old.password_hash);
+                true
+            }
+            None => false,
+        }
+    });
     // A token whose digest is gone could never be presented again, so it is dropped.
     imported.panel.api_tokens.retain_mut(|token| {
         if token.digest != REDACTED {

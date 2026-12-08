@@ -1,8 +1,11 @@
 mod cors;
 mod headers;
 mod preview;
+mod redirect;
 
 pub use preview::{PreflightOutcome, PreflightPreview, check_domain, preview_preflight};
+pub(crate) use redirect::Redirects;
+pub use redirect::validate_redirects;
 
 use crate::config::{CorsMode, DitchConfig, DomainConfig};
 use crate::error_pages::rejection_ray_id;

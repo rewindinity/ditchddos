@@ -163,6 +163,8 @@ fn domain_config(name: &str, mode: DomainMode, verify_mode: MonitorVerifyMode) -
         challenge: ChallengeConfig::default(),
         cors: CorsConfig::default(),
         headers: HeadersConfig::default(),
+        redirects: Vec::new(),
+        waiting_room: Default::default(),
     }
 }
 

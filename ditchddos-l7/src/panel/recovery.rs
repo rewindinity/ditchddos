@@ -40,11 +40,15 @@ pub async fn reset_password(config_path: &Path, password: &str) -> Result<String
         .await
         .map_err(|err| err.to_string())?
         .ok_or("no randomness available")?;
-    // Whoever took the account may have left tokens or a passkey, which signs in alone, behind.
+    // Whoever took the account may have left tokens, a passkey, which signs in alone, or a user
+    // of their own behind. Users are switched off rather than removed, for the admin to look over.
     let config = edit(config_path, |config| {
         config.panel.password_hash = Some(hash);
         config.panel.api_tokens.clear();
         config.panel.passkeys.clear();
+        for user in &mut config.panel.users {
+            user.disabled = true;
+        }
     })
     .await?;
     if let Some(base_dir) = config_path.parent() {

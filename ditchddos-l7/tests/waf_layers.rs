@@ -99,6 +99,8 @@ fn domain_named(name: &str, backend: &Backend) -> DomainConfig {
         challenge: ChallengeConfig::default(),
         cors: CorsConfig::default(),
         headers: HeadersConfig::default(),
+        redirects: Vec::new(),
+        waiting_room: Default::default(),
     }
 }
 
@@ -696,6 +698,8 @@ fn an_asn_rule_must_name_an_as_or_a_group() {
         challenge: ChallengeConfig::default(),
         cors: CorsConfig::default(),
         headers: HeadersConfig::default(),
+        redirects: Vec::new(),
+        waiting_room: Default::default(),
     };
     let err = WafEngine::validate(&config_with(vec![backend_free])).expect_err("refused");
     assert!(

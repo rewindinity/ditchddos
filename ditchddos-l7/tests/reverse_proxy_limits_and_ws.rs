@@ -64,6 +64,8 @@ fn make_proxy_domain(domain: &str, backend_url: String, limits: DomainLimits) ->
         challenge: ChallengeConfig::default(),
         cors: CorsConfig::default(),
         headers: HeadersConfig::default(),
+        redirects: Vec::new(),
+        waiting_room: Default::default(),
     }
 }
 

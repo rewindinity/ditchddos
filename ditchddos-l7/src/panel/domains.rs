@@ -1,7 +1,7 @@
 use super::Panel;
 use super::api::{
     DomainView, MAX_JSON_BYTES, NodeOutcome, check_domain, config_body, domain_revision,
-    domain_view, find_domain_index, json_body, outcomes, query_param,
+    domain_view, download, find_domain_index, json_body, outcomes, query_param,
 };
 use super::tokens::TokenGrant;
 use crate::cluster::FileKind;
@@ -134,6 +134,30 @@ impl Panel {
             }
             (&Method::GET, ["domains", name, "certificate"]) => {
                 reply(self.domain_certificate(name))
+            }
+            (&Method::GET, ["domains", name, "export"]) => {
+                let redacted = query_param(req.uri(), "redact").as_deref() != Some("false");
+                match self.export_domain(name, redacted) {
+                    Ok(bytes) => download(
+                        bytes,
+                        "application/json",
+                        &format!("{}.json", normalize_domain(name)),
+                    ),
+                    Err(refused) => reply(Err::<(), _>(refused)),
+                }
+            }
+            (&Method::POST, ["domains", name, "restore", action @ ("preview" | "apply")]) => {
+                let source = match query_param(req.uri(), "point") {
+                    Some(point) => self.read_restore_point(&point).await.map(Bytes::from),
+                    None => read_body(req.into_body(), super::backup::MAX_IMPORT_BYTES).await,
+                };
+                match source {
+                    Ok(source) if *action == "preview" => {
+                        reply(self.preview_domain_restore(name, source).await)
+                    }
+                    Ok(source) => reply(self.apply_domain_restore(name, source).await),
+                    Err(refused) => reply(Err::<(), _>(refused)),
+                }
             }
             (&Method::GET, ["upstreams"]) => reply(Ok::<_, Refusal>(self.upstreams().await)),
             (&Method::PUT, ["domains", name, "tls"]) => match json_body(req).await {

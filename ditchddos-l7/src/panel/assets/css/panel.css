@@ -3241,3 +3241,17 @@ details pre.mono {
   display: grid;
   gap: 8px;
 }
+
+.route-card {
+  display: grid;
+  gap: 12px;
+  padding: 14px;
+  margin-bottom: 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+}
+
+.stack-tight {
+  display: grid;
+  gap: 6px;
+}

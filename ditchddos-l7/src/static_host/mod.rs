@@ -926,6 +926,8 @@ mod tests {
             challenge: Default::default(),
             cors: Default::default(),
             headers: Default::default(),
+            redirects: Vec::new(),
+            waiting_room: Default::default(),
         };
         let client: std::net::IpAddr = "198.51.100.7".parse().expect("ip");
         let serve = |method: Method, path: &str, condition: Option<(http::HeaderName, String)>| {
@@ -1024,6 +1026,8 @@ mod tests {
             challenge: Default::default(),
             cors: Default::default(),
             headers: Default::default(),
+            redirects: Vec::new(),
+            waiting_room: Default::default(),
         };
         let client: std::net::IpAddr = "198.51.100.7".parse().expect("ip");
         let serve = |method: Method, path: &str, gzip: bool, etag: Option<String>| {

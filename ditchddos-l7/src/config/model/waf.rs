@@ -165,6 +165,17 @@ pub struct DecoyConfig {
     pub bait_files: bool,
     /// AI crawlers the anti-bot rules stop get endless generated pages that link to each other.
     pub ai_labyrinth: bool,
+    /// Spreads each decoy over this many seconds, a few bytes at a time. `0` sends it at once.
+    /// Capped at [`MAX_TARPIT_SECS`].
+    #[serde(skip_serializing_if = "is_zero")]
+    pub tarpit_secs: u32,
+}
+
+pub const MAX_TARPIT_SECS: u32 = 300;
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 impl DecoyConfig {

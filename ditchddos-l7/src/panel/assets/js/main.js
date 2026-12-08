@@ -2,7 +2,7 @@ import { ApiError, api } from "./api.js";
 import { clear, el, icon } from "./dom.js";
 import { getPasskey, passkeyError, passkeysAvailable } from "./passkey.js";
 import { language, LANGUAGES, t, tn } from "./i18n.js";
-import { adopt, choose, chooseLanguage, current, darkVariant } from "./theme.js";
+import { adopt, keepInBrowser, choose, chooseLanguage, current, darkVariant } from "./theme.js";
 import { confirmDialog, failure, field, input, pill, select } from "./ui.js";
 import * as account from "./views/account.js";
 import * as activity from "./views/activity.js";
@@ -81,6 +81,29 @@ const DOMAIN_NAV = [
     ["settings", t("Settings"), "bx-cog", domainSettings],
   ]],
 ];
+
+// The API area each page reads; a panel user sees only the pages their permissions reach.
+const GLOBAL_AREAS = {
+  overview: "stats", domains: "domains", ipsets: "datasets", threats: "threats", xdp: "xdp",
+  certificates: "certificates", check: "simulation", analytics: "stats", reports: "reports",
+  activity: "activity", notifications: "notifications", backup: "backup", settings: "settings",
+};
+const DOMAIN_AREAS = { ssl: "certificates", cache: "cache", logs: "stats" };
+
+function reaches(context, key) {
+  const user = frame?.session.user;
+  if (!user) return true;
+  const area = context === "domain" ? DOMAIN_AREAS[key] ?? "domains" : GLOBAL_AREAS[key];
+  // Pages that span every domain refuse someone limited to some of them.
+  if (context === "global" && area && user.domains.length > 0 && key !== "domains") return false;
+  return !area || Boolean(user.permissions[area]);
+}
+
+function reachable(nav, context) {
+  return nav
+    .map(([label, items]) => [label, items.filter(([key]) => reaches(context, key))])
+    .filter(([, items]) => items.length > 0);
+}
 
 const flat = (nav) => nav.flatMap(([, items]) => items);
 const GLOBAL_VIEWS = flat(GLOBAL_NAV);
@@ -352,7 +375,7 @@ function closeButton(frame) {
 }
 
 function drawGlobalSidebar(frame) {
-  const { groups, links } = navLinks(GLOBAL_NAV, (key) => `#/${key}`);
+  const { groups, links } = navLinks(reachable(GLOBAL_NAV, "global"), (key) => `#/${key}`);
   frame.sidebar.replaceChildren(
     el("div.sidebar-head", brand(), closeButton(frame)),
     el("nav.side-nav", groups),
@@ -362,7 +385,7 @@ function drawGlobalSidebar(frame) {
 }
 
 function drawDomainSidebar(frame, name) {
-  const { groups, links } = navLinks(DOMAIN_NAV, (key) => domainHref(name, key));
+  const { groups, links } = navLinks(reachable(DOMAIN_NAV, "domain"), (key) => domainHref(name, key));
   const names = domainNames.includes(name) ? domainNames : [name, ...domainNames];
   const switcher = select(name, names.map((entry) => [entry, entry]), (value) => {
     const view = parseHash().name;
@@ -477,8 +500,15 @@ async function route() {
     parsed = parseHash();
   }
 
-  const views = parsed.context === "domain" ? DOMAIN_VIEWS : GLOBAL_VIEWS;
+  const views = (parsed.context === "domain" ? DOMAIN_VIEWS : GLOBAL_VIEWS)
+    .filter(([key]) => reaches(parsed.context, key));
   const view = views.find(([key]) => key === parsed.name) ?? views[0];
+  if (frame.session.user && view[0] !== parsed.name) {
+    const href = parsed.context === "domain" ? domainHref(parsed.domain, view[0]) : `#/${view[0]}`;
+    history.replaceState(null, "", href);
+    currentHash = location.hash;
+    parsed = parseHash();
+  }
 
   leaveView?.();
   leaveView = null;
@@ -543,7 +573,8 @@ async function start() {
   }
   frame = shell(session);
   currentHash = location.hash;
-  api.account().then((info) => adopt(info.appearance)).catch(() => {});
+  if (session.user) keepInBrowser();
+  else api.account().then((info) => adopt(info.appearance)).catch(() => {});
   await loadDomainNames();
   refreshUnderAttack();
   await route();

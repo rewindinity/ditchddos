@@ -589,6 +589,15 @@ function decoySection(waf, touch) {
       toggle(!!decoys.ai_labyrinth, set("ai_labyrinth"), t("AI labyrinth"),
         t("AI crawlers that a bot rule stops get endless generated pages of nonsense that link to more of the same, instead of a refusal. Needs the AI scrapers action to block or challenge, or an expression rule on the ai_crawler set.")),
     ),
+    field(t("Slow down decoys"), select(String(decoys.tarpit_secs ?? 0), [
+      ["0", t("Off: send at once")],
+      ...[10, 30, 60, 120, 300].map((secs) => [String(secs), t("Over {n} seconds", { n: secs })]),
+    ], (value) => {
+      const secs = Number(value);
+      if (secs > 0) decoys.tarpit_secs = secs;
+      else delete decoys.tarpit_secs;
+      touch();
+    }), t("Each decoy trickles out a few bytes at a time, holding the client that waits for it. At most 512 are slowed at once on a node; the rest are sent whole.")),
   );
 }
 

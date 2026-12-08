@@ -96,6 +96,8 @@ fn domain_config(name: &str, mode: DomainMode) -> DomainConfig {
         challenge: ChallengeConfig::default(),
         cors: CorsConfig::default(),
         headers: HeadersConfig::default(),
+        redirects: Vec::new(),
+        waiting_room: Default::default(),
     }
 }
 

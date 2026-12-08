@@ -621,15 +621,15 @@ L69 enum TelemetryMode
 L78 struct TelemetryConfig
 L102 const DEFAULT_ADMIN_USERNAME: &str
 L108 struct PanelConfig
-L175 struct CertPairConfig
-L195 enum PanelTlsConfig
-L255 const MIN_METRICS_TOKEN_BYTES: usize
-L261 struct MetricsConfig
-L281 enum LogFormat
-L290 struct LoggingConfig
-L294 const MIN_CLUSTER_API_KEY_BYTES: usize
-L298 struct ClusterConfig
-L343 struct ClusterTlsConfig
+L180 struct CertPairConfig
+L200 enum PanelTlsConfig
+L260 const MIN_METRICS_TOKEN_BYTES: usize
+L266 struct MetricsConfig
+L286 enum LogFormat
+L295 struct LoggingConfig
+L299 const MIN_CLUSTER_API_KEY_BYTES: usize
+L303 struct ClusterConfig
+L348 struct ClusterTlsConfig
 
 ### ditchddos-l7/src/config/model/challenge.rs
 L5 enum ChallengeType
@@ -648,37 +648,49 @@ L156 impl ChallengeConfig
 
 ### ditchddos-l7/src/config/model/domain.rs
 L4 struct DomainConfig
-L29 impl DomainConfig
-  L35 fn offers_challenge(&self, kind: ChallengeType) -> bool
-  L44 fn offered_challenges(&self) -> OfferedChallenges
-L69 struct OfferedChallenges(u8)
-L71 impl OfferedChallenges
-  L73 const fn contains(self, kind: ChallengeType) -> bool
-L80 enum DomainMode
-L85 impl DomainMode
-  L87 fn proxy(backend_url: impl Into<String>) -> Self
-L97 enum Balancing
-L107 struct BackendConfig
-L122 struct ProxyConfig
-L179 impl ProxyConfig
-  L181 fn members(&self) -> impl Iterator<Item = (&str, u32, bool)>
-L194 struct ProtocolConfig
-L216 enum TlsCertConfig
-L238 impl TlsCertConfig
-  L241 fn synced_files(&self) -> Option<[String; 2]>
-  L253 fn custom_files(&self) -> Option<[String; 2]>
-L284 const MAX_RENEW_BEFORE_DAYS: u32
-L289 struct AcmeConfig
-L308 struct RenewalPolicy
-L313 impl AcmeConfig
-  L316 fn policy_for(&self, tls: &TlsCertConfig) -> Option<RenewalPolicy>
-L332 struct DomainLimits
-L382 impl DomainLimits
-  L383 fn validate(&self, domain: &str) -> Result<(), String>
-L405 struct OptimizationConfig
-L446 enum MonitorVerifyMode
-L455 struct UptimeMonitorConfig
-L475 enum ErrorPageConfig
+L34 const MAX_REDIRECTS: usize
+L41 struct RedirectRule
+L71 struct WaitingRoomConfig
+L96 impl WaitingRoomConfig
+  L98 fn is_default(&self) -> bool
+L103 impl DomainConfig
+  L109 fn offers_challenge(&self, kind: ChallengeType) -> bool
+  L118 fn offered_challenges(&self) -> OfferedChallenges
+L143 struct OfferedChallenges(u8)
+L145 impl OfferedChallenges
+  L147 const fn contains(self, kind: ChallengeType) -> bool
+L154 enum DomainMode
+L159 impl DomainMode
+  L161 fn proxy(backend_url: impl Into<String>) -> Self
+L171 enum Balancing
+L181 struct BackendConfig
+L196 struct ProxyConfig
+L235 const MAX_PROXY_ROUTES: usize
+L240 struct ProxyRoute
+L263 enum RouteMatch
+L270 impl RouteMatch
+  L272 fn is_prefix(&self) -> bool
+L300 impl ProxyConfig
+  L303 fn for_route(&self, route: &ProxyRoute) -> Self
+  L320 fn without_routes(&self) -> Self
+  L328 fn members(&self) -> impl Iterator<Item = (&str, u32, bool)>
+L341 struct ProtocolConfig
+L363 enum TlsCertConfig
+L385 impl TlsCertConfig
+  L388 fn synced_files(&self) -> Option<[String; 2]>
+  L400 fn custom_files(&self) -> Option<[String; 2]>
+L431 const MAX_RENEW_BEFORE_DAYS: u32
+L436 struct AcmeConfig
+L455 struct RenewalPolicy
+L460 impl AcmeConfig
+  L463 fn policy_for(&self, tls: &TlsCertConfig) -> Option<RenewalPolicy>
+L479 struct DomainLimits
+L529 impl DomainLimits
+  L530 fn validate(&self, domain: &str) -> Result<(), String>
+L552 struct OptimizationConfig
+L593 enum MonitorVerifyMode
+L602 struct UptimeMonitorConfig
+L622 enum ErrorPageConfig
 
 ### ditchddos-l7/src/config/model/listeners.rs
 L5 struct ListenerConfig
@@ -715,37 +727,38 @@ L48 impl RuleAction
   L50 const fn challenge(challenge: ChallengeType) -> Self
 L115 struct DomainWafConfig
 L163 struct DecoyConfig
-L170 impl DecoyConfig
-  L172 fn is_default(&self) -> bool
-L179 enum SignatureMode
-L189 enum SignatureAction
-L197 struct AutoSignatureConfig
-L202 impl AutoSignatureConfig
-  L204 fn is_default(&self) -> bool
-L211 struct ActiveUnderAttack
-L217 impl DomainWafConfig
-  L218 fn rule_actions(&self) -> impl Iterator<Item = &RuleAction>
-L284 struct AntiBotConfig
-L308 const AGENT_CATEGORIES_WITH_FIELDS: [&str; 5]
-L311 impl AntiBotConfig
-  L312 fn validate(&self, scope: &str) -> Result<(), String>
-L328 struct CustomUserAgentRule
-L338 enum UserAgentMatch
-L366 enum PathMatchType
-L373 struct CustomPathRule
-L384 struct PathFilterConfig
-L397 struct InjectionConfig
-L434 const MAX_LFI_BODY_BYTES: u64
-L438 struct LfiConfig
-L462 struct ScanProtectionConfig (settings_with_override!)
-L462 struct ScanProtectionOverride (settings_with_override!)
-L462 impl ScanProtectionOverride
-  L462 fn resolve(&self, base: &ScanProtectionConfig) -> ScanProtectionConfig
-  L462 fn is_empty(&self) -> bool
-L477 impl ScanProtectionConfig
-  L478 fn validate(&self, scope: &str) -> Result<(), String>
-L490 struct RateLimitConfig
-L501 struct PathRateLimitRule
+L174 const MAX_TARPIT_SECS: u32
+L181 impl DecoyConfig
+  L183 fn is_default(&self) -> bool
+L190 enum SignatureMode
+L200 enum SignatureAction
+L208 struct AutoSignatureConfig
+L213 impl AutoSignatureConfig
+  L215 fn is_default(&self) -> bool
+L222 struct ActiveUnderAttack
+L228 impl DomainWafConfig
+  L229 fn rule_actions(&self) -> impl Iterator<Item = &RuleAction>
+L295 struct AntiBotConfig
+L319 const AGENT_CATEGORIES_WITH_FIELDS: [&str; 5]
+L322 impl AntiBotConfig
+  L323 fn validate(&self, scope: &str) -> Result<(), String>
+L339 struct CustomUserAgentRule
+L349 enum UserAgentMatch
+L377 enum PathMatchType
+L384 struct CustomPathRule
+L395 struct PathFilterConfig
+L408 struct InjectionConfig
+L445 const MAX_LFI_BODY_BYTES: u64
+L449 struct LfiConfig
+L473 struct ScanProtectionConfig (settings_with_override!)
+L473 struct ScanProtectionOverride (settings_with_override!)
+L473 impl ScanProtectionOverride
+  L473 fn resolve(&self, base: &ScanProtectionConfig) -> ScanProtectionConfig
+  L473 fn is_empty(&self) -> bool
+L488 impl ScanProtectionConfig
+  L489 fn validate(&self, scope: &str) -> Result<(), String>
+L501 struct RateLimitConfig
+L512 struct PathRateLimitRule
 
 ### ditchddos-l7/src/config/model/xdp.rs
 L6 struct XdpConfig
@@ -826,11 +839,17 @@ L138 impl ApiTokenConfig
   L139 fn allows(&self, area: ApiArea, access: ApiAccess) -> bool
   L145 fn everything(access: ApiAccess) -> ApiPermissions
   L153 fn check_limits(domains: &[String], networks: &[String]) -> Result<(), String>
-L223 struct PasskeyConfig
-L244 const MAX_PASSKEYS: usize
-L249 struct BackupScheduleConfig
-L269 const MAX_BACKUP_KEEP: u32
-L270 const MAX_API_TOKENS: usize
+L220 const MAX_PANEL_USERS: usize
+L221 const MAX_USERNAME_CHARS: usize
+L227 struct PanelUserConfig
+L260 impl PanelUserConfig
+  L262 fn check_username(username: &str) -> Result<(), String>
+  L281 fn as_token(&self) -> ApiTokenConfig
+L298 struct PasskeyConfig
+L319 const MAX_PASSKEYS: usize
+L324 struct BackupScheduleConfig
+L344 const MAX_BACKUP_KEEP: u32
+L345 const MAX_API_TOKENS: usize
 
 ### ditchddos-l7/src/config/postgres.rs
 L11 enum PostgresConfigError
@@ -896,9 +915,9 @@ L245 fn validate_quic(config: &XdpQuicConfig) -> Result<(), String>
 
 ### ditchddos-l7/src/config_check.rs
 L19 fn validate_config(config: &DitchConfig) -> Result<(), String>
-L151 (crate) fn check_trusted_networks(entries: &[String]) -> Result<(), String>
-L302 fn check_config(config: &DitchConfig, layout: &DirectoryLayout, mode: OperatingMode) -> Result<(), String>
-L338 fn missing_xdp_maps(pin_dir: &std::path::Path) -> Option<String>
+L153 (crate) fn check_trusted_networks(entries: &[String]) -> Result<(), String>
+L341 fn check_config(config: &DitchConfig, layout: &DirectoryLayout, mode: OperatingMode) -> Result<(), String>
+L377 fn missing_xdp_maps(pin_dir: &std::path::Path) -> Option<String>
 
 ### ditchddos-l7/src/control.rs
 L22 const REPLY_TIMEOUT: Duration
@@ -919,29 +938,36 @@ L90 (super) trait Vars
   L91 fn get(&self, var: Var) -> &str
 
 ### ditchddos-l7/src/edge/mod.rs
-L28 struct EdgeConfigError
-L86 struct Edge
-L97 impl Edge
-  L100 fn with_ip_sets(mut self, ip_sets: IpSetManager) -> Self
-  L105 fn validate(config: &DitchConfig) -> Result<(), EdgeConfigError>
-  L134 (crate) fn begin(&self, req: &Request<ReqBody>, ctx: &RequestContext) -> Option<Arc<EdgeRequest>>
-  L143 (crate) fn begin_refused(&self, req: &Request<ReqBody>, ctx: &RequestContext) -> Option<Arc<EdgeRequest>>
-L247 impl Vars for ValuesFor<'_>
-L271 (crate) enum Source
-L281 (crate) enum Answer
-L286 (crate) struct EdgeRequest
-L298 impl EdgeRequest
-  L314 (crate) const fn is_preflight(&self) -> bool
-  L330 (crate) fn answer(&self, req: &Request<ReqBody>) -> Option<Answer>
-  L364 (crate) fn attach(self: &Arc<Self>, req: &mut Request<ReqBody>)
-  L371 (crate) fn finish(&self, mut resp: Response<RespBody>, source: Source) -> Response<RespBody>
-L423 (crate) fn rewrite_request(parts: &mut http::request::Parts)
+L31 struct EdgeConfigError
+L89 struct Edge
+L100 impl Edge
+  L103 fn with_ip_sets(mut self, ip_sets: IpSetManager) -> Self
+  L108 fn validate(config: &DitchConfig) -> Result<(), EdgeConfigError>
+  L137 (crate) fn begin(&self, req: &Request<ReqBody>, ctx: &RequestContext) -> Option<Arc<EdgeRequest>>
+  L146 (crate) fn begin_refused(&self, req: &Request<ReqBody>, ctx: &RequestContext) -> Option<Arc<EdgeRequest>>
+L250 impl Vars for ValuesFor<'_>
+L274 (crate) enum Source
+L284 (crate) enum Answer
+L289 (crate) struct EdgeRequest
+L301 impl EdgeRequest
+  L317 (crate) const fn is_preflight(&self) -> bool
+  L333 (crate) fn answer(&self, req: &Request<ReqBody>) -> Option<Answer>
+  L367 (crate) fn attach(self: &Arc<Self>, req: &mut Request<ReqBody>)
+  L374 (crate) fn finish(&self, mut resp: Response<RespBody>, source: Source) -> Response<RespBody>
+L426 (crate) fn rewrite_request(parts: &mut http::request::Parts)
 
 ### ditchddos-l7/src/edge/preview.rs
 L13 enum PreflightOutcome
 L24 struct PreflightPreview
 L33 fn check_domain(domain: &DomainConfig) -> Vec<String>
 L38 fn preview_preflight(domain: &DomainConfig, origin: &str, method: &str, path: &str, request_headers: &str, private_network: bool) -> Result<PreflightPreview, String>
+
+### ditchddos-l7/src/edge/redirect.rs
+L45 (crate) struct Redirects
+L49 fn validate_redirects(rules: &[RedirectRule], domain: &str) -> Result<(), String>
+L69 impl Redirects
+  L71 (crate) fn compile(domain: &DomainConfig) -> Self
+  L90 (crate) fn answer(&self, req: &Request<ReqBody>, host: &str) -> Option<Response<RespBody>>
 
 ### ditchddos-l7/src/emergency.rs
 L19 const MARKER: &str
@@ -1412,11 +1438,11 @@ L243 impl DirectoryLayout
   L569 fn templates_errors_dir(&self) -> &Path
 
 ### ditchddos-l7/src/lib.rs
-L91 enum BootstrapError
-L112 struct RuntimeContext
-L130 impl RuntimeContext
-  L132 async fn bootstrap(args: &CliArgs) -> Result<Self, BootstrapError>
-  L201 async fn save_ban_snapshot(&self)
+L92 enum BootstrapError
+L113 struct RuntimeContext
+L131 impl RuntimeContext
+  L133 async fn bootstrap(args: &CliArgs) -> Result<Self, BootstrapError>
+  L202 async fn save_ban_snapshot(&self)
 
 ### ditchddos-l7/src/metrics/catalog.rs
 L5 struct Family
@@ -1877,30 +1903,30 @@ L17 (crate) const MIN_PASSWORD_CHARS: usize
 L48 (crate) fn random_hex(bytes: usize) -> Option<String>
 L55 (crate) fn hash_password(password: &str) -> Option<String>
 L75 (crate) fn verify_password(stored: &str, password: &str) -> bool
-L295 (crate) struct LoginThrottle
-L309 impl LoginThrottle
-  L311 (crate) fn is_blocked(&self, client: IpAddr, now: Instant) -> bool
-  L342 (crate) fn record_failure(&self, client: IpAddr, now: Instant)
-  L363 (crate) fn clear(&self, client: IpAddr)
+L323 (crate) struct LoginThrottle
+L337 impl LoginThrottle
+  L339 (crate) fn is_blocked(&self, client: IpAddr, now: Instant) -> bool
+  L370 (crate) fn record_failure(&self, client: IpAddr, now: Instant)
+  L391 (crate) fn clear(&self, client: IpAddr)
 
 ### ditchddos-l7/src/panel/mod.rs
-L66 struct PanelOptions
-L76 (crate) const MAX_CONNECTIONS_PER_ADDRESS: usize
-L77 (crate) const INITIAL_PASSWORD_FILE: &str
-L82 enum PanelError
-L126 struct LocalNode
-L137 struct PanelContext
-L153 (crate) struct Panel
-L181 struct PanelServer
-L194 impl PanelServer
-  L195 async fn start(context: PanelContext) -> Result<Self, PanelError>
-  L200 async fn start_with_discord(context: PanelContext, discord: Discord) -> Result<Self, PanelError>
-  L207 async fn start_with_channels(context: PanelContext, channels: crate::notify::Channels) -> Result<Self, PanelError>
-  L221 async fn start_with_options(context: PanelContext, options: PanelOptions) -> Result<Self, PanelError>
-  L385 const fn local_addr(&self) -> SocketAddr
-  L389 async fn shutdown(self)
-L463 (crate) fn check_panel_config(config: &DitchConfig, base_dir: &Path, mode: OperatingMode) -> Result<(), PanelError>
-L479 (crate) fn single_cert_acceptor(tls: &CertPairConfig, base_dir: &Path) -> Result<TlsAcceptor, String>
+L68 struct PanelOptions
+L78 (crate) const MAX_CONNECTIONS_PER_ADDRESS: usize
+L79 (crate) const INITIAL_PASSWORD_FILE: &str
+L84 enum PanelError
+L128 struct LocalNode
+L139 struct PanelContext
+L155 (crate) struct Panel
+L183 struct PanelServer
+L196 impl PanelServer
+  L197 async fn start(context: PanelContext) -> Result<Self, PanelError>
+  L202 async fn start_with_discord(context: PanelContext, discord: Discord) -> Result<Self, PanelError>
+  L209 async fn start_with_channels(context: PanelContext, channels: crate::notify::Channels) -> Result<Self, PanelError>
+  L223 async fn start_with_options(context: PanelContext, options: PanelOptions) -> Result<Self, PanelError>
+  L387 const fn local_addr(&self) -> SocketAddr
+  L391 async fn shutdown(self)
+L465 (crate) fn check_panel_config(config: &DitchConfig, base_dir: &Path, mode: OperatingMode) -> Result<(), PanelError>
+L481 (crate) fn single_cert_acceptor(tls: &CertPairConfig, base_dir: &Path) -> Result<TlsAcceptor, String>
 
 ### ditchddos-l7/src/panel/passkeys.rs
 L83 (crate) fn validate_passkeys(panel: &PanelConfig) -> Result<(), String>
@@ -1908,7 +1934,7 @@ L83 (crate) fn validate_passkeys(panel: &PanelConfig) -> Result<(), String>
 ### ditchddos-l7/src/panel/recovery.rs
 L29 fn generate_password() -> Option<String>
 L34 async fn reset_password(config_path: &Path, password: &str) -> Result<String, String>
-L58 async fn disable_totp(config_path: &Path) -> Result<bool, String>
+L62 async fn disable_totp(config_path: &Path) -> Result<bool, String>
 
 ### ditchddos-l7/src/panel/settings.rs
 L109 (crate) const MAX_NODE_ID_CHARS: usize
@@ -2018,21 +2044,21 @@ L233 impl ReverseProxy
   L240 fn builder() -> ReverseProxyBuilder
   L245 const fn pool(&self) -> &UpstreamPool
   L250 const fn ws_tracker(&self) -> &WsConnectionTracker
-  L254 async fn forward(&self, req: Request<ReqBody>, ctx: &RequestContext) -> Response<RespBody>
-  L523 (crate) async fn probe_backend(&self, target: &ParsedBackendTarget, probe: &BackendProbe) -> Result<StatusCode, ProxyError>
-  L531 (crate) fn targets(&self, domain: &str, config: &ProxyConfig) -> Result<Vec<ParsedBackendTarget>, ProxyError>
-L544 (crate) async fn probe_target(pool: &UpstreamPool, target: &ParsedBackendTarget, probe: &BackendProbe) -> Result<StatusCode, ProxyError>
-L592 impl RequestHandler for ReverseProxy
-L696 (crate) fn apply_forwarding_headers(headers: &mut HeaderMap, client: &ClientAddress, is_encrypted: bool, client_host: Option<HeaderValue>, passed: &[String])
-L747 (crate) fn client_host_value<B>(req: &Request<B>, routed_host: &str) -> Option<HeaderValue>
-L760 (crate) fn set_upstream_host(headers: &mut HeaderMap, host: Option<&HeaderValue>)
-L767 (crate) fn strip_host_port(raw: &str) -> Option<&str>
-L815 (crate) fn extract_client_host<'a, B>(req: &'a Request<B>, routed_host: &'a str) -> Cow<'a, str>
-L842 (crate) fn strip_hop_by_hop_headers(headers: &mut HeaderMap)
-L855 (crate) fn strip_hop_by_hop_headers_preserving_upgrade(headers: &mut HeaderMap)
-L904 (crate) fn headers_contain_token(headers: &HeaderMap, header_name: &HeaderName, expected_ascii_token: &str) -> bool
-L917 (crate) fn early_rejection_response(status: StatusCode, message: &'static str, req_version: Version, close_http1_stream: bool) -> Response<RespBody>
-L976 (crate) fn map_proxy_error_response(err: &ProxyError) -> Response<RespBody>
+  L254 async fn forward(&self, mut req: Request<ReqBody>, ctx: &RequestContext) -> Response<RespBody>
+  L538 (crate) async fn probe_backend(&self, target: &ParsedBackendTarget, probe: &BackendProbe) -> Result<StatusCode, ProxyError>
+  L546 (crate) fn targets(&self, domain: &str, config: &ProxyConfig) -> Result<Vec<ParsedBackendTarget>, ProxyError>
+L582 (crate) async fn probe_target(pool: &UpstreamPool, target: &ParsedBackendTarget, probe: &BackendProbe) -> Result<StatusCode, ProxyError>
+L630 impl RequestHandler for ReverseProxy
+L734 (crate) fn apply_forwarding_headers(headers: &mut HeaderMap, client: &ClientAddress, is_encrypted: bool, client_host: Option<HeaderValue>, passed: &[String])
+L785 (crate) fn client_host_value<B>(req: &Request<B>, routed_host: &str) -> Option<HeaderValue>
+L798 (crate) fn set_upstream_host(headers: &mut HeaderMap, host: Option<&HeaderValue>)
+L805 (crate) fn strip_host_port(raw: &str) -> Option<&str>
+L853 (crate) fn extract_client_host<'a, B>(req: &'a Request<B>, routed_host: &'a str) -> Cow<'a, str>
+L880 (crate) fn strip_hop_by_hop_headers(headers: &mut HeaderMap)
+L893 (crate) fn strip_hop_by_hop_headers_preserving_upgrade(headers: &mut HeaderMap)
+L942 (crate) fn headers_contain_token(headers: &HeaderMap, header_name: &HeaderName, expected_ascii_token: &str) -> bool
+L955 (crate) fn early_rejection_response(status: StatusCode, message: &'static str, req_version: Version, close_http1_stream: bool) -> Response<RespBody>
+L1014 (crate) fn map_proxy_error_response(err: &ProxyError) -> Response<RespBody>
 
 ### ditchddos-l7/src/proxy/pool.rs
 L33 const DEFAULT_POOL_MAX_IDLE_PER_ORIGIN: usize
@@ -2083,35 +2109,42 @@ L1118 impl CheckedOutConn
 L1197 (crate) fn wrap_upstream_response_body<G: Send + Sync + Unpin + 'static>(incoming: Incoming, conn: CheckedOutConn, allow_keepalive: bool, read_timeout: Option<Duration>, guard: G) -> RespBody
 
 ### ditchddos-l7/src/proxy/upstream.rs
-L26 (crate) struct Member
-L41 impl Member
-  L42 (crate) fn connections(&self, pool: &UpstreamPool) -> &Arc<OriginPool>
-L48 (crate) struct Group
-L58 fn validate_upstream(config: &ProxyConfig) -> Result<(), String>
-L82 impl Group
-  L117 (crate) fn member(&self, index: usize) -> &Member
-  L121 (crate) fn members(&self) -> impl Iterator<Item = &Member>
-  L151 (crate) fn pick(&self, client: IpAddr, exclude: Option<usize>) -> Option<usize>
-  L231 (crate) fn report(&self, index: usize, ok: bool)
-  L258 (crate) fn begin(self: &Arc<Self>, index: usize) -> ActiveRequest
-  L304 (crate) fn admit_client(self: &Arc<Self>, client: IpAddr) -> Option<ClientShare>
-L339 (crate) struct ActiveRequest
-L351 (crate) struct ClientShare
-L356 impl ClientShare
-  L359 (crate) async fn acquire(self, index: usize, wait: Duration) -> Result<RequestSlot, Self>
-L388 (crate) struct RequestSlot
-L394 impl RequestSlot
-  L396 (crate) fn release(mut self) -> ClientShare
-L412 struct BackendState
-L426 struct DomainUpstreams
-L469 struct UpstreamHealth((crate) Arc<Upstreams>)
-L477 impl UpstreamHealth
-  L479 fn snapshot(&self) -> Vec<DomainUpstreams>
-L491 (crate) type UpstreamSlot
-L495 (crate) struct Upstreams
-L500 impl Upstreams
-  L501 (crate) fn group(&self, domain: &str, config: &ProxyConfig) -> Result<Arc<Group>, ProxyError>
-  L518 (crate) fn check_health(&self, group: &Arc<Group>, pool: &UpstreamPool, host: &str, limits: &DomainLimits)
+L28 (crate) struct Member
+L43 impl Member
+  L44 (crate) fn connections(&self, pool: &UpstreamPool) -> &Arc<OriginPool>
+L50 (crate) struct Group
+L60 fn validate_upstream(config: &ProxyConfig) -> Result<(), String>
+L102 impl Group
+  L137 (crate) fn member(&self, index: usize) -> &Member
+  L141 (crate) fn members(&self) -> impl Iterator<Item = &Member>
+  L171 (crate) fn pick(&self, client: IpAddr, exclude: Option<usize>) -> Option<usize>
+  L251 (crate) fn report(&self, index: usize, ok: bool)
+  L278 (crate) fn begin(self: &Arc<Self>, index: usize) -> ActiveRequest
+  L324 (crate) fn admit_client(self: &Arc<Self>, client: IpAddr) -> Option<ClientShare>
+L359 (crate) struct ActiveRequest
+L371 (crate) struct ClientShare
+L376 impl ClientShare
+  L379 (crate) async fn acquire(self, index: usize, wait: Duration) -> Result<RequestSlot, Self>
+L408 (crate) struct RequestSlot
+L414 impl RequestSlot
+  L416 (crate) fn release(mut self) -> ClientShare
+L432 struct BackendState
+L446 struct DomainUpstreams
+L489 struct UpstreamHealth((crate) Arc<Upstreams>)
+L497 impl UpstreamHealth
+  L499 fn snapshot(&self) -> Vec<DomainUpstreams>
+L511 (crate) type UpstreamSlot
+L555 (crate) struct Routing
+L561 (crate) struct Picked<'a>
+L566 impl Routing
+  L567 (crate) fn pick(&self, path: &str) -> Picked<'_>
+  L593 (crate) fn groups(&self) -> impl Iterator<Item = &Arc<Group>>
+L600 fn route_key(domain: &str, path: &str) -> String
+L606 (crate) struct Upstreams
+L611 impl Upstreams
+  L612 (crate) fn group(&self, domain: &str, config: &ProxyConfig) -> Result<Arc<Group>, ProxyError>
+  L627 (crate) fn routing(&self, domain: &str, config: &ProxyConfig) -> Result<Arc<Routing>, ProxyError>
+  L651 (crate) fn check_health(&self, group: &Arc<Group>, pool: &UpstreamPool, host: &str, limits: &DomainLimits)
 
 ### ditchddos-l7/src/proxy/websocket.rs
 L36 enum WsFrameViolation
@@ -2236,9 +2269,9 @@ L171 impl DefaultL7Handler
   L213 fn with_telemetry(mut self, telemetry: Telemetry) -> Self
   L219 fn with_detector(mut self, detector: AttackDetector) -> Self
 L225 impl RequestHandler for DefaultL7Handler
-L538 (crate) async fn dispatch_request(req: Request<ReqBody>, connection: Arc<ConnectionMetadata>, shared: &crate::server::tcp::Listening) -> (Response<RespBody>, SendLimits)
-L875 (crate) fn alt_svc_value(quic_port: u16) -> HeaderValue
-L886 (crate) fn plain_status_response(status: StatusCode, message: &'static str) -> Response<RespBody>
+L566 (crate) async fn dispatch_request(req: Request<ReqBody>, connection: Arc<ConnectionMetadata>, shared: &crate::server::tcp::Listening) -> (Response<RespBody>, SendLimits)
+L903 (crate) fn alt_svc_value(quic_port: u16) -> HeaderValue
+L914 (crate) fn plain_status_response(status: StatusCode, message: &'static str) -> Response<RespBody>
 
 ### ditchddos-l7/src/server/limits.rs
 L25 (crate) struct Pressure
@@ -2365,22 +2398,23 @@ L25 impl<O, T> Slot<O, T>
   L26 (crate) fn get(&self, owner: &Arc<O>) -> Option<&T>
   L33 (crate) fn set(&self, owner: &Arc<O>, value: T)
 L40 (crate) struct DomainRuntime
-L50 impl DomainRuntime
-  L51 (crate) fn metrics(&self, domain: &DomainConfig) -> &DomainMetrics
-  L56 (crate) fn cache_rules(&self, domain: &DomainConfig) -> &CacheRules
-  L60 (crate) fn api(&self, domain: &DomainConfig) -> &crate::apiguard::CompiledApi
-  L65 (crate) fn offered_challenges(&self, domain: &DomainConfig) -> OfferedChallenges
-L72 (crate) struct ConfigRuntime
-L85 impl ConfigRuntime
-  L86 (crate) fn new(config: &Arc<DitchConfig>) -> Self
-  L91 (crate) fn with_index(config: &Arc<DitchConfig>, index: Arc<DomainIndex>) -> Self
-  L105 (crate) fn is_admin(&self, ip: IpAddr) -> bool
-  L113 (crate) const fn config(&self) -> &Arc<DitchConfig>
-  L117 (crate) fn domain_index(&self, canonical_host: &str) -> Option<usize>
-  L121 (crate) fn domain(&self, index: usize) -> Option<(&DomainConfig, &DomainRuntime)>
-L128 (crate) struct RuntimeCache
-L133 impl RuntimeCache
-  L134 (crate) fn for_config(&self, config: &Arc<DitchConfig>, index: impl FnOnce() -> Arc<DomainIndex>) -> Arc<ConfigRuntime>
+L51 impl DomainRuntime
+  L52 (crate) fn metrics(&self, domain: &DomainConfig) -> &DomainMetrics
+  L57 (crate) fn cache_rules(&self, domain: &DomainConfig) -> &CacheRules
+  L61 (crate) fn api(&self, domain: &DomainConfig) -> &crate::apiguard::CompiledApi
+  L66 (crate) fn redirects(&self, domain: &DomainConfig) -> &crate::edge::Redirects
+  L71 (crate) fn offered_challenges(&self, domain: &DomainConfig) -> OfferedChallenges
+L78 (crate) struct ConfigRuntime
+L91 impl ConfigRuntime
+  L92 (crate) fn new(config: &Arc<DitchConfig>) -> Self
+  L97 (crate) fn with_index(config: &Arc<DitchConfig>, index: Arc<DomainIndex>) -> Self
+  L111 (crate) fn is_admin(&self, ip: IpAddr) -> bool
+  L119 (crate) const fn config(&self) -> &Arc<DitchConfig>
+  L123 (crate) fn domain_index(&self, canonical_host: &str) -> Option<usize>
+  L127 (crate) fn domain(&self, index: usize) -> Option<(&DomainConfig, &DomainRuntime)>
+L134 (crate) struct RuntimeCache
+L139 impl RuntimeCache
+  L140 (crate) fn for_config(&self, config: &Arc<DitchConfig>, index: impl FnOnce() -> Arc<DomainIndex>) -> Arc<ConfigRuntime>
 
 ### ditchddos-l7/src/server/tcp.rs
 L35 (crate) struct Listening
@@ -2869,7 +2903,7 @@ L46 impl Decoy
   L48 const fn rule_id(self) -> &'static str
 L61 fn choose(config: DecoyConfig, path: &str, decision: Option<&WafDecision>, ai_crawler: impl FnOnce() -> bool) -> Option<Decoy>
 L90 fn bait_for(path: &str) -> Option<Bait>
-L135 fn respond(decoy: Decoy, req: &Request<ReqBody>, host: &str) -> (Response<RespBody>, WafDecision)
+L135 fn respond(decoy: Decoy, req: &Request<ReqBody>, host: &str, tarpit_secs: u32) -> (Response<RespBody>, WafDecision)
 
 ### ditchddos-l7/src/waf/expression.rs
 L501 struct ExpressionFilter
@@ -2952,12 +2986,12 @@ L228 impl WafEngine
   L415 (crate) fn ban_at_l7(&self, client: &crate::server::metadata::ClientAddress, config: &DitchConfig) -> Option<BanPreset>
   L449 (crate) fn enforce_ban(&self, req: &Request<ReqBody>, ctx: &RequestContext) -> Option<(Response<RespBody>, WafDecision)>
   L467 (crate) fn enforce(&self, req: &Request<ReqBody>, ctx: &RequestContext) -> Enforcement
-  L614 (crate) async fn inspect_form_body(&self, req: Request<ReqBody>, ctx: &RequestContext, earlier: Option<&WafDecision>) -> Result<Request<ReqBody>, Box<(Response<RespBody>, WafDecision)>>
-L693 impl WafEngine
-  L695 (crate) async fn inspect_crs_body(&self, req: Request<ReqBody>, ctx: &RequestContext, earlier: Option<&WafDecision>) -> Result<Request<ReqBody>, Box<(Response<RespBody>, WafDecision)>>
-L807 (crate) fn rejection_response(status: StatusCode, req: &Request<ReqBody>, ray_id: RayId) -> Response<RespBody>
-L818 (crate) fn without_body_for_head(mut resp: Response<RespBody>, req: &Request<ReqBody>) -> Response<RespBody>
-L831 (crate) fn chosen_by_another_page(headers: &http::HeaderMap) -> bool
+  L615 (crate) async fn inspect_form_body(&self, req: Request<ReqBody>, ctx: &RequestContext, earlier: Option<&WafDecision>) -> Result<Request<ReqBody>, Box<(Response<RespBody>, WafDecision)>>
+L694 impl WafEngine
+  L696 (crate) async fn inspect_crs_body(&self, req: Request<ReqBody>, ctx: &RequestContext, earlier: Option<&WafDecision>) -> Result<Request<ReqBody>, Box<(Response<RespBody>, WafDecision)>>
+L808 (crate) fn rejection_response(status: StatusCode, req: &Request<ReqBody>, ray_id: RayId) -> Response<RespBody>
+L819 (crate) fn without_body_for_head(mut resp: Response<RespBody>, req: &Request<ReqBody>) -> Response<RespBody>
+L832 (crate) fn chosen_by_another_page(headers: &http::HeaderMap) -> bool
 
 ### ditchddos-l7/src/waf/network.rs
 L151 struct NetworkFilter
@@ -3069,6 +3103,13 @@ L131 impl RuleId
 L243 struct WafDecision
 L248 impl WafDecision
   L250 fn new(rule_id: impl Into<RuleId>, verdict: WafVerdict) -> Self
+
+### ditchddos-l7/src/waiting_room.rs
+L23 const COOKIE_NAME: &str
+L70 (crate) enum Outcome
+L348 fn applies(domain: &DomainConfig, path: &str) -> bool
+L360 fn validate_waiting_room(room: &WaitingRoomConfig, domain: &str) -> Result<(), String>
+L387 (crate) fn check(req: &Request<ReqBody>, ctx: &RequestContext, domain: &DomainConfig) -> Outcome
 
 ### ditchddos-l7/src/xdp/capture.rs
 L18 const CAPTURE_BYTES: u32
@@ -3477,8 +3518,9 @@ L17 const WIDTHS
 L32 function current()
 L41 function darkVariant()
 L67 function adopt(appearance)
-L79 async function chooseLanguage(code, { save = true } = {})
-L90 async function choose(change)
+L81 function keepInBrowser()
+L86 async function chooseLanguage(code, { save = true } = {})
+L97 async function choose(change)
 
 ### ditchddos-l7/src/panel/assets/js/ui.js
 L7 function toast(message, kind = "good")
@@ -3524,7 +3566,7 @@ L587 function infoDialog(title, ...content)
 L605 const pageLanguageOptions()
 
 ### ditchddos-l7/src/panel/assets/js/views/account.js
-L526 async function render(root)
+L653 async function render(root)
 
 ### ditchddos-l7/src/panel/assets/js/views/activity.js
 L48 async function render(root)
@@ -3536,6 +3578,7 @@ L375 function agentsTab()
 L32 async function render(root)
 
 ### ditchddos-l7/src/panel/assets/js/views/backup.js
+L41 function changesTable(changes)
 L239 function render(root)
 
 ### ditchddos-l7/src/panel/assets/js/views/certificates.js
@@ -3591,29 +3634,31 @@ L259 function uniqueNames(existing, pasted, fallback)
 ### ditchddos-l7/src/panel/assets/js/views/domain/sections.js
 L29 const HEALTH_REFRESH_MS
 L31 function backendHealth(state)
-L41 function upstreamEditor(domain, touch, health)
-L159 function modeSection(domain, touch, health)
-L191 function protocolsSection(domain, touch)
-L212 function certificateFields(pair)
-L238 function uploadCertificate(name, onDone)
-L254 function certificateSection(view, touch, reload)
-L293 function limitsSection(domain, touch)
-L316 function websocketSection(domain, touch)
-L491 function purgeCacheDialog(domainName)
-L518 function cacheRuleTester(domainName)
-L555 function optimizationSection(view, touch)
-L744 function monitorSources(monitor)
-L800 function uptimeSection(domain, touch)
+L133 function upstreamEditor(domain, touch, health)
+L258 function modeSection(domain, touch, health)
+L290 function protocolsSection(domain, touch)
+L311 function certificateFields(pair)
+L337 function uploadCertificate(name, onDone)
+L353 function certificateSection(view, touch, reload)
+L392 function limitsSection(domain, touch)
+L423 function redirectsSection(domain, touch)
+L486 function waitingRoomSection(domain, touch)
+L507 function websocketSection(domain, touch)
+L682 function purgeCacheDialog(domainName)
+L709 function cacheRuleTester(domainName)
+L746 function optimizationSection(view, touch)
+L935 function monitorSources(monitor)
+L991 function uptimeSection(domain, touch)
 
 ### ditchddos-l7/src/panel/assets/js/views/domain/settings.js
-L18 async function render(root, { domain: name })
+L76 async function render(root, { domain: name })
 
 ### ditchddos-l7/src/panel/assets/js/views/domain/ssl.js
 L105 async function render(root, { domain: name })
 
 ### ditchddos-l7/src/panel/assets/js/views/domain/waf.js
 L30 const AGENT_CATEGORY_NAMES
-L683 async function render(root, { domain: name })
+L692 async function render(root, { domain: name })
 
 ### ditchddos-l7/src/panel/assets/js/views/domains.js
 L53 function addDomain()
@@ -3963,6 +4008,7 @@ L3258 int main(int argc, char **argv)
 - ditchddos-l7/tests/panel_protocols.rs: 3
 - ditchddos-l7/tests/panel_reports.rs: 1
 - ditchddos-l7/tests/panel_tls_account.rs: 6
+- ditchddos-l7/tests/panel_users.rs: 2
 - ditchddos-l7/tests/postgres_tls.rs: 3, 4 ignored
 - ditchddos-l7/tests/pow_challenge.rs: 25
 - ditchddos-l7/tests/quic_xdp.rs: 1, 2 ignored

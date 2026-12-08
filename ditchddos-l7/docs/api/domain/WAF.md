@@ -261,6 +261,7 @@ Made-up answers in place of refusals, both off by default ([waf.md](../../waf.md
 |---|---|
 | `bait_files` | Probes for `.env`, `.git`, `.htpasswd`, `.htaccess`, `wp-config.php`, `*.sql` dumps, `.aws/`, `.npmrc`, `.git-credentials` and SSH private keys get a generated file with fake credentials (`200`, rule `decoy:bait`) |
 | `ai_labyrinth` | A request the `ai_scrapers_action` stops, or an expression rule stops for a User-Agent in `ai_crawler`, gets a generated HTML page linking to more of them (`200`, rule `decoy:labyrinth`) |
+| `tarpit_secs` | `0` (off), up to `300`: both kinds of answer are spread over that many seconds, in pieces sent twice a second; at most 512 at once per node, the rest whole |
 
 ## Expression rules
 

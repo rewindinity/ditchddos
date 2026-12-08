@@ -525,7 +525,8 @@ impl WafEngine {
                 || request.agent_match().has(crate::agents::AI_CRAWLER),
             )
         {
-            let (response, decoy_decision) = decoy::respond(decoy, req, ctx.host());
+            let (response, decoy_decision) =
+                decoy::respond(decoy, req, ctx.host(), domain.waf.decoys.tarpit_secs);
             debug!(
                 rule_id = %decoy_decision.rule_id,
                 replaced = ?decision.as_ref().map(|decision| decision.rule_id.as_str()),

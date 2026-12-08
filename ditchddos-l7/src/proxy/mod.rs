@@ -251,7 +251,11 @@ impl ReverseProxy {
         &self.ws_tracker
     }
 
-    pub async fn forward(&self, req: Request<ReqBody>, ctx: &RequestContext) -> Response<RespBody> {
+    pub async fn forward(
+        &self,
+        mut req: Request<ReqBody>,
+        ctx: &RequestContext,
+    ) -> Response<RespBody> {
         let Some((domain_cfg, runtime)) = ctx.domain().zip(ctx.domain_runtime()) else {
             return plain_status_response(StatusCode::NOT_FOUND, "Domain not configured\n");
         };
@@ -268,17 +272,28 @@ impl ReverseProxy {
 
         let domain = domain_cfg.domain.as_str();
         let built;
-        let group = match runtime.upstreams.get(&self.upstreams) {
-            Some(group) => group,
+        let routing = match runtime.upstreams.get(&self.upstreams) {
+            Some(routing) => routing,
             None => {
-                built = match self.upstreams.group(domain, proxy_cfg) {
-                    Ok(group) => group,
+                built = match self.upstreams.routing(domain, proxy_cfg) {
+                    Ok(routing) => routing,
                     Err(err) => return backend_failed(stats, &err),
                 };
                 runtime.upstreams.set(&self.upstreams, Arc::clone(&built));
                 &built
             }
         };
+        let picked = if proxy_cfg.routes.is_empty() {
+            routing.pick("")
+        } else {
+            routing.pick(&crate::waf::RequestPath::parse(req.uri()).normalized)
+        };
+        let group = picked.group;
+        if let Some(strip) = picked.strip
+            && let Some(uri) = strip_route_prefix(req.uri(), strip)
+        {
+            *req.uri_mut() = uri;
+        }
         self.upstreams
             .check_health(group, &self.pool, ctx.host(), &domain_cfg.limits);
         let client_ip = ctx.client_ip();
@@ -533,12 +548,35 @@ impl ReverseProxy {
         domain: &str,
         config: &ProxyConfig,
     ) -> Result<Vec<ParsedBackendTarget>, ProxyError> {
-        let group = self.upstreams.group(domain, config)?;
-        Ok(group
-            .members()
+        let routing = self.upstreams.routing(domain, config)?;
+        Ok(routing
+            .groups()
+            .flat_map(|group| group.members())
             .map(|member| member.target.clone())
             .collect())
     }
+}
+
+/// The request's URI with a route's prefix taken off the path, keeping the query. The prefix was
+/// matched against the normalized path, so a raw path that does not start with it (one that spells
+/// the prefix with escapes) is forwarded as its normalized form.
+fn strip_route_prefix(uri: &http::Uri, strip: usize) -> Option<http::Uri> {
+    let raw = uri.path();
+    let normalized = crate::waf::RequestPath::parse(uri).normalized;
+    let prefix = normalized.get(..strip)?;
+    let rest = raw
+        .strip_prefix(prefix)
+        .map_or_else(|| normalized[strip..].to_string(), str::to_string);
+    let path = if rest.is_empty() {
+        "/".to_string()
+    } else {
+        rest
+    };
+    let target = match uri.query() {
+        Some(query) => format!("{path}?{query}"),
+        None => path,
+    };
+    target.parse().ok()
 }
 
 pub(crate) async fn probe_target(
@@ -1234,6 +1272,8 @@ mod tests {
             challenge: ChallengeConfig::default(),
             cors: CorsConfig::default(),
             headers: HeadersConfig::default(),
+            redirects: Vec::new(),
+            waiting_room: Default::default(),
         });
         let ctx = RequestContext::new(
             Arc::new(ConnectionMetadata::plaintext(
@@ -1344,5 +1384,23 @@ mod tests {
             .expect("uri");
         let rewritten = target.build_origin_form_uri(&incoming).expect("rewrite");
         assert_eq!(rewritten.to_string(), "/api/v1/users/42?expand=roles");
+    }
+}
+
+#[cfg(test)]
+mod route_prefix_tests {
+    use super::strip_route_prefix;
+
+    #[test]
+    fn a_stripped_prefix_keeps_the_rest_and_the_query() {
+        let strip = |uri: &str, len| {
+            strip_route_prefix(&uri.parse().expect("uri"), len)
+                .expect("stripped")
+                .to_string()
+        };
+        assert_eq!(strip("/api/users?page=2", 4), "/users?page=2");
+        assert_eq!(strip("/api", 4), "/");
+        assert_eq!(strip("/api/", 4), "/");
+        assert_eq!(strip("/%61pi/users", 4), "/users");
     }
 }

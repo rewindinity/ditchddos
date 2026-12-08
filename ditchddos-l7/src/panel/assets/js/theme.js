@@ -75,11 +75,18 @@ export function adopt(appearance) {
   }
 }
 
+// The saved appearance is the admin's; a panel user's choices stay in their own browser.
+let browserOnly = false;
+
+export function keepInBrowser() {
+  browserOnly = true;
+}
+
 // Every label is drawn in the language loaded at start, so a new one needs a reload.
 export async function chooseLanguage(code, { save = true } = {}) {
   if (code === language) return;
   rememberLanguage(code);
-  if (save) {
+  if (save && !browserOnly) {
     const { theme, accent } = current();
     await api.saveAppearance({ theme, accent, language: code });
   }
@@ -90,7 +97,7 @@ export async function chooseLanguage(code, { save = true } = {}) {
 export async function choose(change) {
   const before = current();
   apply(change);
-  if (!("theme" in change) && !("accent" in change)) return;
+  if (browserOnly || (!("theme" in change) && !("accent" in change))) return;
   const { theme, accent } = current();
   try {
     await api.saveAppearance({ theme, accent, language: chosenLanguage() ?? undefined });

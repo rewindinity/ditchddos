@@ -156,6 +156,13 @@ logs and Analytics show them under `decoy:bait` and `decoy:labyrinth`.
   and in `X-Robots-Tag`. A crawler with an allowed User-Agent never sees it, and a person only does
   when they send an AI crawler's User-Agent.
 
+- `tarpit_secs` (`0`, off; at most `300`): bait and labyrinth answers trickle out in small pieces,
+  two a second, so the whole answer takes that many seconds and the client that waits for it is
+  held as long. The length is announced in full, so a client that gives up gets nothing it can use.
+  A node slows at most 512 answers at once; past that they are sent whole, so a flood of probes
+  cannot tie up the node's own connections. The HTTP/2 and HTTP/3 limits of the listener still
+  apply, and `limits.max_response_secs` cuts an answer that would take longer.
+
 The bait is fake but looks real: keys have the shape of AWS, Stripe, GitHub and npm tokens, so a
 secret scanner that reads your logs or a copy of the answer may flag them. None of them works
 anywhere.

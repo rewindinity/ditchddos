@@ -63,6 +63,8 @@ pub fn validate_config(config: &DitchConfig) -> Result<(), String> {
             .resolve(&config.scan_protection)
             .validate(&format!("{}: scan_protection", domain.domain))?;
         crate::config::validate_cache(&domain.optimization, &domain.domain)?;
+        crate::edge::validate_redirects(&domain.redirects, &domain.domain)?;
+        crate::waiting_room::validate_waiting_room(&domain.waiting_room, &domain.domain)?;
         domain.limits.validate(&domain.domain)?;
         if let crate::config::ErrorPageConfig::CustomHtml { templates } = &domain.error_pages {
             for (status, path) in templates {
@@ -203,6 +205,43 @@ fn check_panel_extras(panel: &crate::config::PanelConfig) -> Result<(), String> 
         }
         crate::config::ApiTokenConfig::check_limits(&token.domains, &token.networks)
             .map_err(|reason| format!("panel.api_tokens `{}`: {reason}", token.name))?;
+    }
+    check_panel_users(panel)
+}
+
+fn check_panel_users(panel: &crate::config::PanelConfig) -> Result<(), String> {
+    use crate::config::{MAX_PANEL_USERS, PanelUserConfig};
+    if panel.users.len() > MAX_PANEL_USERS {
+        return Err(format!("panel.users holds at most {MAX_PANEL_USERS} users"));
+    }
+    let mut ids = std::collections::HashSet::new();
+    let mut names = std::collections::HashSet::new();
+    names.insert(panel.admin_username.to_lowercase());
+    for user in &panel.users {
+        let valid_id = user.id.len() == 12 && user.id.bytes().all(|byte| byte.is_ascii_hexdigit());
+        if !valid_id {
+            return Err(format!(
+                "panel.users `{}` needs a 12-digit hex id",
+                user.username
+            ));
+        }
+        if !ids.insert(user.id.as_str()) {
+            return Err(format!("panel.users id `{}` appears twice", user.id));
+        }
+        PanelUserConfig::check_username(&user.username)
+            .map_err(|reason| format!("panel.users: {reason}"))?;
+        // Names differing only in case would be told apart by nobody reading the activity log.
+        if !names.insert(user.username.to_lowercase()) {
+            return Err(format!(
+                "panel.users `{}` is taken by the admin or another user",
+                user.username
+            ));
+        }
+        if user.password_hash.is_empty() {
+            return Err(format!("panel.users `{}` has no password", user.username));
+        }
+        crate::config::ApiTokenConfig::check_limits(&user.domains, &user.networks)
+            .map_err(|reason| format!("panel.users `{}`: {reason}", user.username))?;
     }
     Ok(())
 }
