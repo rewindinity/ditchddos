@@ -29,7 +29,7 @@ impl Feeds {
         let fetcher = Fetcher::new().unwrap_or_else(|err| {
             warn!(%err, "No TLS trust store for feeds; HTTPS downloads will fail");
             Fetcher::with_tls_config(Arc::new(
-                rustls::ClientConfig::builder_with_provider(crate::tls::ring_crypto_provider())
+                rustls::ClientConfig::builder_with_provider(crate::tls::crypto_provider())
                     .with_safe_default_protocol_versions()
                     .expect("ring supports the default versions")
                     .with_root_certificates(rustls::RootCertStore::empty())

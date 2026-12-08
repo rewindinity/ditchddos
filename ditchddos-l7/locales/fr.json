@@ -2829,7 +2829,13 @@
     "Your access": "Votre accès",
     "Your account on this panel. Its admin decides what you may see and change.": "Votre compte sur ce panneau. Son administrateur décide de ce que vous pouvez voir et modifier.",
     "Your sign-in and what the panel's admin lets you see and change. Theme and language are in the top bar.": "Votre connexion et ce que l'administrateur du panneau vous laisse voir et modifier. Le thème et la langue sont dans la barre du haut.",
-    "Your sign-in, two-factor authentication, passkeys, sessions, API tokens and other panel users. Theme, accent and language are under Settings.": "Votre connexion, l'authentification à deux facteurs, les clés d'accès, les sessions, les jetons d'API et les autres utilisateurs du panneau. Thème, couleur et langue sont dans Paramètres."
+    "Your sign-in, two-factor authentication, passkeys, sessions, API tokens and other panel users. Theme, accent and language are under Settings.": "Votre connexion, l'authentification à deux facteurs, les clés d'accès, les sessions, les jetons d'API et les autres utilisateurs du panneau. Thème, couleur et langue sont dans Paramètres.",
+    "Off on this node right now.": "Désactivé sur ce nœud pour l'instant.",
+    "Offers X25519MLKEM768 first on every TLS connection of this node, so traffic recorded today cannot be decrypted by a future quantum computer. Clients without it get X25519 as before. Applies after a restart.": "Propose X25519MLKEM768 en premier sur chaque connexion TLS de ce nœud, afin qu'un futur ordinateur quantique ne puisse pas déchiffrer le trafic enregistré aujourd'hui. Les clients qui ne le gèrent pas obtiennent X25519 comme avant. S'applique après un redémarrage.",
+    "On; no handshakes since the node started.": "Activé ; aucune négociation depuis le démarrage du nœud.",
+    "On; {percent}% of {total} handshakes since start used it.": "Activé ; {percent} % des {total} négociations depuis le démarrage l'ont utilisé.",
+    "Post-quantum key exchange": "Échange de clés post-quantique",
+    "post-quantum key exchange": "échange de clés post-quantique"
   },
   "server": {
     "L3 flood passing XDP": "Inondation L3 laissée passer par XDP",

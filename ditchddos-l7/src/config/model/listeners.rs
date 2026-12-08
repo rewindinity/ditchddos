@@ -21,6 +21,9 @@ pub struct ListenerConfig {
     pub trusted_proxies: Vec<String>,
     pub client_ip_header: ClientIpHeader,
     pub proxy_protocol: ProxyProtocolConfig,
+    /// Offers the hybrid X25519MLKEM768 key exchange on every TLS connection of the node, so
+    /// traffic recorded now stays unreadable to a future quantum computer. Read at start.
+    pub post_quantum: bool,
 }
 
 impl Default for ListenerConfig {
@@ -40,6 +43,7 @@ impl Default for ListenerConfig {
             trusted_proxies: Vec::new(),
             client_ip_header: ClientIpHeader::default(),
             proxy_protocol: ProxyProtocolConfig::default(),
+            post_quantum: true,
         }
     }
 }

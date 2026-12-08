@@ -1,6 +1,7 @@
 use crate::config::{
     ConfigEngine, DitchConfig, Http1Limits, Http2Limits, ListenerConfig, ProxyProtocolMode,
 };
+use crate::metrics::{KeyExchange, metrics};
 use crate::server::connection::{Activity, ConnIo, track};
 use crate::server::forwarded::ClientResolver;
 use crate::server::handler::{BodyError, ReqBody, RequestHandler, RespBody, dispatch_request};
@@ -433,6 +434,9 @@ async fn serve_https_connection(
         return;
     };
 
+    if let Some(group) = tls_session.negotiated_key_exchange_group() {
+        metrics().tls_handshake(false, KeyExchange::from_group(u16::from(group.name())));
+    }
     let alpn = tls_session.alpn_protocol().map(NegotiatedAlpn::from_bytes);
     // Only a completed handshake keeps its fingerprint, so a rejected or failed one never pays for it.
     let ja4 = parsed_hello

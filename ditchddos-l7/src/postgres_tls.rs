@@ -1,4 +1,4 @@
-use crate::tls::{AcceptAnyServerCert, ring_crypto_provider, system_root_store};
+use crate::tls::{AcceptAnyServerCert, crypto_provider, system_root_store};
 use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::pem::PemObject;
@@ -114,7 +114,7 @@ impl PostgresUrl {
     }
 
     pub fn connector(&self) -> Result<PgTls, PostgresUrlError> {
-        let provider = ring_crypto_provider();
+        let provider = crypto_provider();
         let builder = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
             .with_safe_default_protocol_versions()
             .map_err(|err| PostgresUrlError::Invalid(err.to_string()))?;

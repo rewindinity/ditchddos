@@ -2829,7 +2829,13 @@
     "Your access": "Il tuo accesso",
     "Your account on this panel. Its admin decides what you may see and change.": "Il tuo account su questo pannello. Il suo amministratore decide cosa puoi vedere e modificare.",
     "Your sign-in and what the panel's admin lets you see and change. Theme and language are in the top bar.": "Il tuo accesso e ciò che l'amministratore del pannello ti lascia vedere e modificare. Tema e lingua sono nella barra in alto.",
-    "Your sign-in, two-factor authentication, passkeys, sessions, API tokens and other panel users. Theme, accent and language are under Settings.": "Il tuo accesso, l'autenticazione a due fattori, le passkey, le sessioni, i token API e gli altri utenti del pannello. Tema, colore e lingua sono in Impostazioni."
+    "Your sign-in, two-factor authentication, passkeys, sessions, API tokens and other panel users. Theme, accent and language are under Settings.": "Il tuo accesso, l'autenticazione a due fattori, le passkey, le sessioni, i token API e gli altri utenti del pannello. Tema, colore e lingua sono in Impostazioni.",
+    "Off on this node right now.": "Al momento disattivato su questo nodo.",
+    "Offers X25519MLKEM768 first on every TLS connection of this node, so traffic recorded today cannot be decrypted by a future quantum computer. Clients without it get X25519 as before. Applies after a restart.": "Offre X25519MLKEM768 per primo su ogni connessione TLS di questo nodo, così un futuro computer quantistico non potrà decifrare il traffico registrato oggi. I client senza supporto ricevono X25519 come prima. Si applica dopo un riavvio.",
+    "On; no handshakes since the node started.": "Attivo; nessun handshake dall'avvio del nodo.",
+    "On; {percent}% of {total} handshakes since start used it.": "Attivo; l'ha usato il {percent}% di {total} handshake dall'avvio.",
+    "Post-quantum key exchange": "Scambio di chiavi post-quantistico",
+    "post-quantum key exchange": "scambio di chiavi post-quantistico"
   },
   "server": {
     "L3 flood passing XDP": "Flood L3 che passa XDP",

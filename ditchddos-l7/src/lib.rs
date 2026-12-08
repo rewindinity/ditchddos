@@ -138,6 +138,14 @@ impl RuntimeContext {
         layout.ensure_directories()?;
 
         let config_engine = ConfigEngine::load_or_init(layout.config_file()).await?;
+        let post_quantum = config_engine.load().listeners.post_quantum;
+        if crate::tls::init_crypto_provider(post_quantum) != post_quantum {
+            // Only a configuration database reached over TLS opens a connection this early.
+            tracing::warn!(
+                post_quantum,
+                "TLS key exchange was chosen before the configuration loaded; restart to apply it"
+            );
+        }
 
         let maps = open_xdp(&layout, &config_engine, mode, xdp_active);
         if let Some(maps) = &maps {

@@ -2829,7 +2829,13 @@
     "Your access": "Twój dostęp",
     "Your account on this panel. Its admin decides what you may see and change.": "Twoje konto w tym panelu. Jego administrator decyduje, co możesz widzieć i zmieniać.",
     "Your sign-in and what the panel's admin lets you see and change. Theme and language are in the top bar.": "Twoje logowanie i to, co administrator panelu pozwala ci widzieć i zmieniać. Motyw i język są na górnym pasku.",
-    "Your sign-in, two-factor authentication, passkeys, sessions, API tokens and other panel users. Theme, accent and language are under Settings.": "Twoje logowanie, uwierzytelnianie dwuskładnikowe, klucze dostępu, sesje, tokeny API i inni użytkownicy panelu. Motyw, kolor i język są w Ustawieniach."
+    "Your sign-in, two-factor authentication, passkeys, sessions, API tokens and other panel users. Theme, accent and language are under Settings.": "Twoje logowanie, uwierzytelnianie dwuskładnikowe, klucze dostępu, sesje, tokeny API i inni użytkownicy panelu. Motyw, kolor i język są w Ustawieniach.",
+    "Off on this node right now.": "Obecnie wyłączona na tym węźle.",
+    "Offers X25519MLKEM768 first on every TLS connection of this node, so traffic recorded today cannot be decrypted by a future quantum computer. Clients without it get X25519 as before. Applies after a restart.": "Oferuje X25519MLKEM768 jako pierwszą na każdym połączeniu TLS tego węzła, więc przyszły komputer kwantowy nie odszyfruje ruchu nagranego dziś. Klienci bez obsługi dostają X25519 jak dotąd. Działa po restarcie.",
+    "On; no handshakes since the node started.": "Włączona; brak handshake'ów od startu węzła.",
+    "On; {percent}% of {total} handshakes since start used it.": "Włączona; użyło jej {percent}% z {total} handshake'ów od startu.",
+    "Post-quantum key exchange": "Postkwantowa wymiana kluczy",
+    "post-quantum key exchange": "postkwantowa wymiana kluczy"
   },
   "server": {
     "L3 flood passing XDP": "Zalew L3 przechodzący przez XDP",

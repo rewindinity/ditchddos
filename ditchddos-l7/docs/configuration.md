@@ -86,6 +86,17 @@ Each notification channel names its `events` and, optionally, the `domains` it i
 Discord messages of an attack are edited in place while it lasts; ntfy and email get its start and
 its summary. Secrets are write-only in the panel and redacted in exports. Messages are written in
 `notifications.language` (`en`), or in the `language` a channel names.
+`listeners.post_quantum` (`true`) offers the hybrid X25519MLKEM768 key exchange (X25519 with
+ML-KEM-768, FIPS 203) first on every TLS connection of the node: the public HTTPS and HTTP/3
+listeners, the panel, the cluster API and outgoing connections such as PostgreSQL, SMTP, feeds and
+ACME. Traffic recorded today then stays unreadable to a future quantum computer. A peer without
+it, such as an older browser, curl built against an older library or a worker on an older release,
+gets X25519 as before, so nothing breaks when it is on. The setting is read at start; the panel
+shows it under Settings, Listeners with the share of this node's handshakes that used it, and
+`ditchddos_tls_handshakes_total` counts them by key exchange. Certificates stay ECDSA or RSA, since
+no public CA issues post-quantum ones yet; signatures only matter to an attacker who acts during
+the handshake, while the key exchange protects what was recorded.
+
 `trusted_proxies` lists CIDRs or sets in `ipsets/proxies/`; only those may name the client, through
 `client_ip_header` (`x-forwarded-for`, `forwarded` or `none`) or `proxy_protocol` (`off`, `v1`, `v2`,
 `any`, or per listener as `{ "http": …, "https": … }`).

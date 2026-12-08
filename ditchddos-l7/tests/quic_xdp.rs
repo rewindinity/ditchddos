@@ -2,7 +2,7 @@
 //! `ditchddos-l3/tests/vm-test.sh`, with `ditchddos-xdp` attached to `v0` and a `client` network
 //! namespace behind it, so it is `#[ignore]`d.
 
-use ditchddos_l7::tls::ring_crypto_provider;
+use ditchddos_l7::tls::crypto_provider;
 use ditchddos_l7::xdp::quic::QuicCidKeys;
 use ditchddos_l7::xdp::{PRESET_QUIC_ANOMALY, QuicCell, XdpMaps};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
@@ -46,7 +46,7 @@ fn endpoints(keys: &QuicCidKeys) -> (quinn::Endpoint, quinn::Endpoint) {
     let cert = CertificateDer::from(certified.cert.der().to_vec());
     let key = PrivateKeyDer::try_from(certified.signing_key.serialize_der()).expect("key");
 
-    let mut server_tls = rustls::ServerConfig::builder_with_provider(ring_crypto_provider())
+    let mut server_tls = rustls::ServerConfig::builder_with_provider(crypto_provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .expect("versions")
         .with_no_client_auth()
@@ -69,7 +69,7 @@ fn endpoints(keys: &QuicCidKeys) -> (quinn::Endpoint, quinn::Endpoint) {
 
     let mut roots = RootCertStore::empty();
     roots.add(cert).expect("root");
-    let mut client_tls = rustls::ClientConfig::builder_with_provider(ring_crypto_provider())
+    let mut client_tls = rustls::ClientConfig::builder_with_provider(crypto_provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .expect("versions")
         .with_root_certificates(roots)

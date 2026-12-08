@@ -499,12 +499,11 @@ pub(crate) fn single_cert_acceptor(
         }
     }
 
-    let mut config =
-        rustls::ServerConfig::builder_with_provider(crate::tls::ring_crypto_provider())
-            .with_safe_default_protocol_versions()
-            .map_err(|err| err.to_string())?
-            .with_no_client_auth()
-            .with_cert_resolver(Arc::new(OneCertificate(key)));
+    let mut config = rustls::ServerConfig::builder_with_provider(crate::tls::crypto_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|err| err.to_string())?
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(OneCertificate(key)));
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(TlsAcceptor::from(Arc::new(config)))
 }

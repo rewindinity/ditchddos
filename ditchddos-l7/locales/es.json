@@ -2829,7 +2829,13 @@
     "Your access": "Su acceso",
     "Your account on this panel. Its admin decides what you may see and change.": "Su cuenta en este panel. Su administrador decide qué puede ver y cambiar.",
     "Your sign-in and what the panel's admin lets you see and change. Theme and language are in the top bar.": "Su acceso y lo que el administrador del panel le deja ver y cambiar. El tema y el idioma están en la barra superior.",
-    "Your sign-in, two-factor authentication, passkeys, sessions, API tokens and other panel users. Theme, accent and language are under Settings.": "Su acceso, la verificación en dos pasos, las llaves de acceso, las sesiones, los tokens de API y otros usuarios del panel. El tema, el color y el idioma están en Ajustes."
+    "Your sign-in, two-factor authentication, passkeys, sessions, API tokens and other panel users. Theme, accent and language are under Settings.": "Su acceso, la verificación en dos pasos, las llaves de acceso, las sesiones, los tokens de API y otros usuarios del panel. El tema, el color y el idioma están en Ajustes.",
+    "Off on this node right now.": "Ahora desactivado en este nodo.",
+    "Offers X25519MLKEM768 first on every TLS connection of this node, so traffic recorded today cannot be decrypted by a future quantum computer. Clients without it get X25519 as before. Applies after a restart.": "Ofrece X25519MLKEM768 primero en cada conexión TLS de este nodo, para que un futuro ordenador cuántico no pueda descifrar el tráfico grabado hoy. Los clientes sin soporte reciben X25519 como antes. Se aplica tras reiniciar.",
+    "On; no handshakes since the node started.": "Activado; ningún handshake desde que arrancó el nodo.",
+    "On; {percent}% of {total} handshakes since start used it.": "Activado; el {percent} % de {total} handshakes desde el arranque lo usó.",
+    "Post-quantum key exchange": "Intercambio de claves poscuántico",
+    "post-quantum key exchange": "intercambio de claves poscuántico"
   },
   "server": {
     "L3 flood passing XDP": "Inundación L3 que pasa XDP",

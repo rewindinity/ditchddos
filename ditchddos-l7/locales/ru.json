@@ -2829,7 +2829,13 @@
     "Your access": "Ваш доступ",
     "Your account on this panel. Its admin decides what you may see and change.": "Ваша учётная запись в этой панели. Что вы можете видеть и менять, решает её администратор.",
     "Your sign-in and what the panel's admin lets you see and change. Theme and language are in the top bar.": "Ваш вход и то, что администратор панели разрешает вам видеть и менять. Тема и язык — на верхней панели.",
-    "Your sign-in, two-factor authentication, passkeys, sessions, API tokens and other panel users. Theme, accent and language are under Settings.": "Ваш вход, двухфакторная аутентификация, ключи доступа, сеансы, API-токены и другие пользователи панели. Тема, акцент и язык — в Настройках."
+    "Your sign-in, two-factor authentication, passkeys, sessions, API tokens and other panel users. Theme, accent and language are under Settings.": "Ваш вход, двухфакторная аутентификация, ключи доступа, сеансы, API-токены и другие пользователи панели. Тема, акцент и язык — в Настройках.",
+    "Off on this node right now.": "Сейчас выключен на этом узле.",
+    "Offers X25519MLKEM768 first on every TLS connection of this node, so traffic recorded today cannot be decrypted by a future quantum computer. Clients without it get X25519 as before. Applies after a restart.": "Предлагает X25519MLKEM768 первым в каждом TLS-соединении этого узла, чтобы будущий квантовый компьютер не смог расшифровать трафик, записанный сегодня. Клиенты без поддержки получают X25519, как раньше. Применяется после перезапуска.",
+    "On; no handshakes since the node started.": "Включён; с запуска узла рукопожатий не было.",
+    "On; {percent}% of {total} handshakes since start used it.": "Включён; его использовали {percent}% из {total} рукопожатий с запуска.",
+    "Post-quantum key exchange": "Постквантовый обмен ключами",
+    "post-quantum key exchange": "постквантовый обмен ключами"
   },
   "server": {
     "L3 flood passing XDP": "L3-флуд, проходящий через XDP",

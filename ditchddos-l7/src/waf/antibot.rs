@@ -740,6 +740,7 @@ mod tests {
             extensions: extensions.to_vec(),
             alpn_protocols: vec![b"http/1.1".to_vec()],
             signature_algorithms: vec![0x0403, 0x0804],
+            supported_groups: vec![0x001d, 0x0017],
         };
         let fresh = hello(&[
             0x0000, 0x000a, 0x000d, 0x0010, 0x0023, 0x002b, 0x002d, 0x0033,

@@ -1,6 +1,6 @@
 use crate::proxy::ProxyError;
 use crate::server::handler::{BodyError, ReqBody, RespBody};
-use crate::tls::{AcceptAnyServerCert, ring_crypto_provider, system_root_store};
+use crate::tls::{AcceptAnyServerCert, crypto_provider, system_root_store};
 use arc_swap::ArcSwapOption;
 use bytes::Bytes;
 use http::Uri;
@@ -1058,7 +1058,7 @@ pub(crate) fn read_ca_file(path: &std::path::Path) -> Result<Vec<u8>, String> {
 
 /// A CA file is read once per process; changing it takes a restart.
 fn build_upstream_tls_config(tls: &UpstreamTls) -> Result<rustls::ClientConfig, String> {
-    let builder = rustls::ClientConfig::builder_with_provider(ring_crypto_provider())
+    let builder = rustls::ClientConfig::builder_with_provider(crypto_provider())
         .with_safe_default_protocol_versions()
         .map_err(|e| e.to_string())?;
     Ok(if tls.verify {
@@ -1085,7 +1085,7 @@ fn build_upstream_tls_config(tls: &UpstreamTls) -> Result<rustls::ClientConfig, 
 
 fn build_default_upstream_tls_config() -> Result<rustls::ClientConfig, String> {
     Ok(
-        rustls::ClientConfig::builder_with_provider(ring_crypto_provider())
+        rustls::ClientConfig::builder_with_provider(crypto_provider())
             .with_safe_default_protocol_versions()
             .map_err(|e| e.to_string())?
             .with_root_certificates(system_root_store())

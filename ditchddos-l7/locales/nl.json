@@ -2829,7 +2829,13 @@
     "Your access": "Uw toegang",
     "Your account on this panel. Its admin decides what you may see and change.": "Uw account op dit panel. De beheerder bepaalt wat u mag zien en wijzigen.",
     "Your sign-in and what the panel's admin lets you see and change. Theme and language are in the top bar.": "Uw aanmelding en wat de beheerder van het panel u laat zien en wijzigen. Thema en taal staan in de bovenbalk.",
-    "Your sign-in, two-factor authentication, passkeys, sessions, API tokens and other panel users. Theme, accent and language are under Settings.": "Uw aanmelding, tweestapsverificatie, passkeys, sessies, API-tokens en andere panelgebruikers. Thema, accentkleur en taal staan onder Instellingen."
+    "Your sign-in, two-factor authentication, passkeys, sessions, API tokens and other panel users. Theme, accent and language are under Settings.": "Uw aanmelding, tweestapsverificatie, passkeys, sessies, API-tokens en andere panelgebruikers. Thema, accentkleur en taal staan onder Instellingen.",
+    "Off on this node right now.": "Op deze node nu uit.",
+    "Offers X25519MLKEM768 first on every TLS connection of this node, so traffic recorded today cannot be decrypted by a future quantum computer. Clients without it get X25519 as before. Applies after a restart.": "Biedt X25519MLKEM768 als eerste aan op elke TLS-verbinding van deze node, zodat een toekomstige quantumcomputer verkeer dat vandaag is opgenomen niet kan ontsleutelen. Clients zonder ondersteuning krijgen X25519 zoals voorheen. Geldt na een herstart.",
+    "On; no handshakes since the node started.": "Aan; geen handshakes sinds de node startte.",
+    "On; {percent}% of {total} handshakes since start used it.": "Aan; {percent}% van {total} handshakes sinds de start gebruikte het.",
+    "Post-quantum key exchange": "Post-quantum sleuteluitwisseling",
+    "post-quantum key exchange": "post-quantum sleuteluitwisseling"
   },
   "server": {
     "L3 flood passing XDP": "L3-vloed die XDP passeert",

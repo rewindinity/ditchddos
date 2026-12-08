@@ -5,7 +5,7 @@ use ditchddos_l7::config_check::validate_config;
 use ditchddos_l7::feeds::{Feeds, Fetcher, ImportRequest, Outcome, Pacing, RunRecord, Trigger};
 use ditchddos_l7::ipset::IpSetManager;
 use ditchddos_l7::layout::DirectoryLayout;
-use ditchddos_l7::tls::ring_crypto_provider;
+use ditchddos_l7::tls::crypto_provider;
 use http::header::IF_NONE_MATCH;
 use http::{HeaderMap, Request, Response, StatusCode};
 use http_body_util::Full;
@@ -186,7 +186,7 @@ fn tls_material() -> (TlsAcceptor, Fetcher) {
         rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).expect("cert");
     let key = rustls::pki_types::PrivateKeyDer::try_from(certified.signing_key.serialize_der())
         .expect("key");
-    let mut server = rustls::ServerConfig::builder_with_provider(ring_crypto_provider())
+    let mut server = rustls::ServerConfig::builder_with_provider(crypto_provider())
         .with_safe_default_protocol_versions()
         .expect("versions")
         .with_no_client_auth()
@@ -195,7 +195,7 @@ fn tls_material() -> (TlsAcceptor, Fetcher) {
     server.alpn_protocols = vec![b"http/1.1".to_vec()];
     let mut roots = rustls::RootCertStore::empty();
     roots.add(certified.cert.der().clone()).expect("root");
-    let client = rustls::ClientConfig::builder_with_provider(ring_crypto_provider())
+    let client = rustls::ClientConfig::builder_with_provider(crypto_provider())
         .with_safe_default_protocol_versions()
         .expect("versions")
         .with_root_certificates(roots)

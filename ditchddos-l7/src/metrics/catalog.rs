@@ -214,6 +214,13 @@ families! {
         TLS,
         "When the certificate held for the domain expires."
     );
+    TLS_HANDSHAKES_TOTAL = (
+        "ditchddos_tls_handshakes_total",
+        "counter",
+        ["transport", "key_exchange"],
+        TLS,
+        "Completed TLS handshakes on the public listeners by key exchange; x25519mlkem768 is post-quantum."
+    );
     ACME_LAST_RENEWAL_SUCCESS = (
         "ditchddos_acme_last_renewal_success",
         "gauge",

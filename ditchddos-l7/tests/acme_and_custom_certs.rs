@@ -13,7 +13,7 @@ use ditchddos_l7::server::{
 };
 use ditchddos_l7::tls::{
     ACME_CHALLENGE_PREFIX, AcmeChallengeStore, AcmeError, AcmeManager, CertRegistry,
-    DEFAULT_ACME_CHECK_INTERVAL, RenewalStatus, ring_crypto_provider,
+    DEFAULT_ACME_CHECK_INTERVAL, RenewalStatus, crypto_provider,
 };
 use http::header::{CACHE_CONTROL, CONTENT_TYPE, HOST, LOCATION};
 use http::{Method, Request, Response, StatusCode};
@@ -86,7 +86,7 @@ fn build_tls_client_config(roots: &[CertificateDer<'static>]) -> Arc<rustls::Cli
 
     static VERSIONS: &[&rustls::SupportedProtocolVersion] =
         &[&rustls::version::TLS13, &rustls::version::TLS12];
-    let mut cfg = rustls::ClientConfig::builder_with_provider(ring_crypto_provider())
+    let mut cfg = rustls::ClientConfig::builder_with_provider(crypto_provider())
         .with_protocol_versions(VERSIONS)
         .expect("protocol versions")
         .with_root_certificates(root_store)

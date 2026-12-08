@@ -4,7 +4,7 @@
 use bytes::Bytes;
 use ditchddos_l7::config::{ConfigEngine, DitchConfig, DomainConfig};
 use ditchddos_l7::layout::DirectoryLayout;
-use ditchddos_l7::tls::ring_crypto_provider;
+use ditchddos_l7::tls::crypto_provider;
 use http::{Request, Response};
 use http_body_util::Full;
 use hyper::body::Incoming;
@@ -36,7 +36,7 @@ pub fn client_tls_config(root: &CertificateDer<'static>, alpn: &[u8]) -> Arc<rus
     let mut roots = RootCertStore::empty();
     roots.add(root.clone()).expect("add root");
     static VERSIONS: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
-    let mut config = rustls::ClientConfig::builder_with_provider(ring_crypto_provider())
+    let mut config = rustls::ClientConfig::builder_with_provider(crypto_provider())
         .with_protocol_versions(VERSIONS)
         .expect("versions")
         .with_root_certificates(roots)
@@ -63,7 +63,7 @@ pub fn tls_config(
 }
 
 pub fn browser_tls(root: &CertificateDer<'static>, alpn: &[u8]) -> Arc<rustls::ClientConfig> {
-    tls_config(root, Arc::unwrap_or_clone(ring_crypto_provider()), alpn)
+    tls_config(root, Arc::unwrap_or_clone(crypto_provider()), alpn)
 }
 
 pub fn generate_test_cert(san_names: &[&str]) -> (String, String, CertificateDer<'static>) {
@@ -92,7 +92,7 @@ pub fn build_rustls_client_config(
     }
     static VERSIONS: &[&rustls::SupportedProtocolVersion] =
         &[&rustls::version::TLS13, &rustls::version::TLS12];
-    let mut cfg = rustls::ClientConfig::builder_with_provider(ring_crypto_provider())
+    let mut cfg = rustls::ClientConfig::builder_with_provider(crypto_provider())
         .with_protocol_versions(VERSIONS)
         .expect("versions")
         .with_root_certificates(store)

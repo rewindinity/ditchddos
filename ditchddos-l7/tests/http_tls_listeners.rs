@@ -8,7 +8,7 @@ use ditchddos_l7::layout::DirectoryLayout;
 use ditchddos_l7::server::{
     FnRequestHandler, L7Server, ReqBody, RequestContext, RespBody, full_response_body,
 };
-use ditchddos_l7::tls::{CertRegistry, load_certified_key_from_pem_bytes, ring_crypto_provider};
+use ditchddos_l7::tls::{CertRegistry, load_certified_key_from_pem_bytes, crypto_provider};
 use http::header::{ALT_SVC, HOST};
 use http::{Method, Request, Response, StatusCode, Version};
 use http_body_util::{BodyExt, Empty, Full};
@@ -110,7 +110,7 @@ fn build_rustls_client_config(
         root_store.add(cert.clone()).expect("add root cert");
     }
 
-    let mut cfg = rustls::ClientConfig::builder_with_provider(ring_crypto_provider())
+    let mut cfg = rustls::ClientConfig::builder_with_provider(crypto_provider())
         .with_protocol_versions(versions)
         .expect("valid client protocol versions")
         .with_root_certificates(root_store)

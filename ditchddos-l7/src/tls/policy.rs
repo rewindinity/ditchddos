@@ -1,7 +1,7 @@
 use crate::config::{ConfigEngine, ProtocolConfig, normalize_domain};
 use crate::tls::cert::{CertRegistry, TlsError};
+use crate::tls::crypto_provider;
 use crate::tls::ja4::{Ja4QuicServerConfig, ParsedClientHello};
-use crate::tls::ring_crypto_provider;
 use arc_swap::ArcSwap;
 use quinn_proto::crypto::rustls::QuicServerConfig;
 use rustls::ProtocolVersion;
@@ -352,7 +352,7 @@ impl TlsPolicyMatrix {
         config_engine: ConfigEngine,
         cert_registry: Arc<CertRegistry>,
     ) -> Result<Self, TlsError> {
-        let provider = ring_crypto_provider();
+        let provider = crypto_provider();
 
         let build_row =
             |ver: EnabledTlsVersions| -> Result<[Arc<rustls::ServerConfig>; 3], TlsError> {

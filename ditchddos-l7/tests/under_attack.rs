@@ -10,7 +10,7 @@ use ditchddos_l7::control::{
 use ditchddos_l7::ipset::IpSetManager;
 use ditchddos_l7::layout::DirectoryLayout;
 use ditchddos_l7::server::L7Server;
-use ditchddos_l7::tls::{CertRegistry, load_certified_key_from_pem_bytes, ring_crypto_provider};
+use ditchddos_l7::tls::{CertRegistry, load_certified_key_from_pem_bytes, crypto_provider};
 use ditchddos_l7::under_attack::{Scope, Source, Switch};
 use ditchddos_l7::waf::{BanPreset, WafEngine};
 use ditchddos_l7::xdp::{BanCreator, BanTable, XdpControl};
@@ -173,7 +173,7 @@ impl Edge {
     fn tls(&self) -> Arc<rustls::ClientConfig> {
         let mut roots = RootCertStore::empty();
         roots.add(self.root.clone()).expect("root");
-        let mut config = rustls::ClientConfig::builder_with_provider(ring_crypto_provider())
+        let mut config = rustls::ClientConfig::builder_with_provider(crypto_provider())
             .with_protocol_versions(&[&rustls::version::TLS13])
             .expect("versions")
             .with_root_certificates(roots)

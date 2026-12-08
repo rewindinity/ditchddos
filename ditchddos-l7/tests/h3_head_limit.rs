@@ -2,7 +2,7 @@ use bytes::Bytes;
 use ditchddos_l7::config::{ConfigEngine, DitchConfig, DomainConfig};
 use ditchddos_l7::layout::DirectoryLayout;
 use ditchddos_l7::server::L7Server;
-use ditchddos_l7::tls::{CertRegistry, load_certified_key_from_pem_bytes, ring_crypto_provider};
+use ditchddos_l7::tls::{CertRegistry, load_certified_key_from_pem_bytes, crypto_provider};
 use quinn::crypto::rustls::QuicClientConfig;
 use rustls::RootCertStore;
 use std::sync::Arc;
@@ -48,7 +48,7 @@ async fn start() -> (L7Server, quinn::Endpoint, tempfile::TempDir) {
 
     let mut roots = RootCertStore::empty();
     roots.add(certified.cert.der().clone()).expect("root");
-    let mut tls = rustls::ClientConfig::builder_with_provider(ring_crypto_provider())
+    let mut tls = rustls::ClientConfig::builder_with_provider(crypto_provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .expect("versions")
         .with_root_certificates(roots)

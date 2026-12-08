@@ -1,6 +1,6 @@
 use super::ClusterError;
 use crate::config::ClusterTlsConfig;
-use crate::tls::ring_crypto_provider;
+use crate::tls::crypto_provider;
 use rustls::RootCertStore;
 use rustls::pki_types::pem::{self, PemObject};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -76,7 +76,7 @@ pub(super) fn server_config(
         ));
     };
 
-    let provider = ring_crypto_provider();
+    let provider = crypto_provider();
     let verifier = match &tls.ca_path {
         Some(ca) => {
             let roots = load_roots(&base_dir.join(ca))?;
@@ -107,7 +107,7 @@ pub(super) fn client_config(
     };
     let identity = tls.map_or(Ok(None), |tls| identity(tls, base_dir))?;
 
-    let builder = rustls::ClientConfig::builder_with_provider(ring_crypto_provider())
+    let builder = rustls::ClientConfig::builder_with_provider(crypto_provider())
         .with_protocol_versions(VERSIONS)
         .map_err(|err| ClusterError::TlsConfig(err.to_string()))?
         .with_root_certificates(roots);

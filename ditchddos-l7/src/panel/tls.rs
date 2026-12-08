@@ -225,12 +225,11 @@ impl PanelTls {
 
     pub(crate) fn acceptor(&self) -> Result<TlsAcceptor, String> {
         let resolver: Arc<dyn ResolvesServerCert> = Arc::clone(&self.resolver) as _;
-        let mut config =
-            rustls::ServerConfig::builder_with_provider(crate::tls::ring_crypto_provider())
-                .with_safe_default_protocol_versions()
-                .map_err(|err| err.to_string())?
-                .with_no_client_auth()
-                .with_cert_resolver(resolver);
+        let mut config = rustls::ServerConfig::builder_with_provider(crate::tls::crypto_provider())
+            .with_safe_default_protocol_versions()
+            .map_err(|err| err.to_string())?
+            .with_no_client_auth()
+            .with_cert_resolver(resolver);
         config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         Ok(TlsAcceptor::from(Arc::new(config)))
     }
@@ -239,12 +238,11 @@ impl PanelTls {
     /// and the panel changes state on most requests.
     pub(crate) fn quic_config(&self) -> Result<quinn::ServerConfig, String> {
         let resolver: Arc<dyn ResolvesServerCert> = Arc::clone(&self.resolver) as _;
-        let mut config =
-            rustls::ServerConfig::builder_with_provider(crate::tls::ring_crypto_provider())
-                .with_protocol_versions(&[&rustls::version::TLS13])
-                .map_err(|err| err.to_string())?
-                .with_no_client_auth()
-                .with_cert_resolver(resolver);
+        let mut config = rustls::ServerConfig::builder_with_provider(crate::tls::crypto_provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(|err| err.to_string())?
+            .with_no_client_auth()
+            .with_cert_resolver(resolver);
         config.alpn_protocols = vec![b"h3".to_vec()];
         let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(Arc::new(config))
             .map_err(|err| err.to_string())?;

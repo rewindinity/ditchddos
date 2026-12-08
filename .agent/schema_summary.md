@@ -139,15 +139,15 @@ GET     /api/reports -> reports (reports.rs L197)
 PUT     /api/reports/settings -> update_report_settings (reports.rs L198)
 GET     /api/reports/{id} -> report (reports.rs L202)
 DELETE  /api/reports/{id} -> delete_report (reports.rs L203)
-GET     /api/settings -> settings (settings.rs L561)
-PUT     /api/settings/telemetry -> update_telemetry (settings.rs L562)
-PUT     /api/settings/xdp -> update_presets (settings.rs L565)
-PUT     /api/settings/ja4 -> update_ja4 (settings.rs L566)
-GET     /api/settings/node -> node_settings (settings.rs L570)
-POST    /api/settings/cluster/rotate-key -> rotate_api_key (settings.rs L574)
-PUT     /api/settings/scan -> update_scan_protection (settings.rs L577)
-PUT     /api/settings/pages -> update_pages (settings.rs L583)
-PUT     /api/settings/threats -> update_threat_settings (settings.rs L587)
+GET     /api/settings -> settings (settings.rs L571)
+PUT     /api/settings/telemetry -> update_telemetry (settings.rs L572)
+PUT     /api/settings/xdp -> update_presets (settings.rs L575)
+PUT     /api/settings/ja4 -> update_ja4 (settings.rs L576)
+GET     /api/settings/node -> node_settings (settings.rs L580)
+POST    /api/settings/cluster/rotate-key -> rotate_api_key (settings.rs L584)
+PUT     /api/settings/scan -> update_scan_protection (settings.rs L587)
+PUT     /api/settings/pages -> update_pages (settings.rs L593)
+PUT     /api/settings/threats -> update_threat_settings (settings.rs L597)
 GET     /api/metrics/guide -> metrics_guide (stats.rs L543)
 GET     /api/overview -> overview (stats.rs L544)
 GET     /api/logs -> logs (stats.rs L545)
@@ -362,15 +362,15 @@ Root is `DitchConfig`. Fields are `name: Type`; `[rename_all=...]` etc. are serd
 - enum ErrorPageConfig [rename_all=snake_case] [tag=mode] (L620): EmptyBody | DefaultTemplate | CustomHtml
 
 ### ditchddos-l7/src/config/model/listeners.rs
-- struct ListenerConfig (L3): {http_bind: String, https_bind: String, panel_bind: String, acme_contact_email: Option<String>, acme_staging: bool, max_connections: Option<usize>, max_connections_per_ip: usize, connection_flood_ban: ConnectionFloodBan, http1: Http1Limits, http2: Http2Limits, quic: QuicLimits, trusted_proxies: Vec<String>, client_ip_header: ClientIpHeader, proxy_protocol: ProxyProtocolConfig}
-- struct Ipv6Config (L47): {client_prefix: u8, network_prefix: u8, network_factor: u64, prefer: bool}
-- enum ClientIpHeader [rename_all=kebab-case] (L95): XForwardedFor | Forwarded | None
-- enum ProxyProtocolMode [rename_all=lowercase] (L104): Off | V1 | V2 | Any
-- struct ProxyProtocolConfig (L116): {http: ProxyProtocolMode, https: ProxyProtocolMode}
-- struct ConnectionFloodBan (L149): {factor: u32, ban_secs: u64}
-- struct Http1Limits (L168): {header_read_timeout_secs: u64, keep_alive_timeout_secs: u64, max_requests_per_connection: u64}
-- struct Http2Limits (L189): {max_concurrent_streams: u32, max_pending_accept_reset_streams: usize, max_local_error_reset_streams: usize, max_header_list_size: u32, idle_timeout_secs: u64, max_settings_per_sec: u32, max_pings_per_sec: u32, max_resets_per_sec: u32}
-- struct QuicLimits (L221): {max_concurrent_bidi_streams: u32, max_concurrent_uni_streams: u32, idle_timeout_secs: u64, retry_above_handshakes: usize}
+- struct ListenerConfig (L3): {http_bind: String, https_bind: String, panel_bind: String, acme_contact_email: Option<String>, acme_staging: bool, max_connections: Option<usize>, max_connections_per_ip: usize, connection_flood_ban: ConnectionFloodBan, http1: Http1Limits, http2: Http2Limits, quic: QuicLimits, trusted_proxies: Vec<String>, client_ip_header: ClientIpHeader, proxy_protocol: ProxyProtocolConfig, post_quantum: bool}
+- struct Ipv6Config (L51): {client_prefix: u8, network_prefix: u8, network_factor: u64, prefer: bool}
+- enum ClientIpHeader [rename_all=kebab-case] (L99): XForwardedFor | Forwarded | None
+- enum ProxyProtocolMode [rename_all=lowercase] (L108): Off | V1 | V2 | Any
+- struct ProxyProtocolConfig (L120): {http: ProxyProtocolMode, https: ProxyProtocolMode}
+- struct ConnectionFloodBan (L153): {factor: u32, ban_secs: u64}
+- struct Http1Limits (L172): {header_read_timeout_secs: u64, keep_alive_timeout_secs: u64, max_requests_per_connection: u64}
+- struct Http2Limits (L193): {max_concurrent_streams: u32, max_pending_accept_reset_streams: usize, max_local_error_reset_streams: usize, max_header_list_size: u32, idle_timeout_secs: u64, max_settings_per_sec: u32, max_pings_per_sec: u32, max_resets_per_sec: u32}
+- struct QuicLimits (L225): {max_concurrent_bidi_streams: u32, max_concurrent_uni_streams: u32, idle_timeout_secs: u64, retry_above_handshakes: usize}
 
 ### ditchddos-l7/src/config/model/mod.rs
 - struct DitchConfig (L65): {setup_completed: bool, role: Option<RoleConfig>, database_config_url: Option<String>, config_poll_secs: u64, node_id: String, server_secret_key: String, listeners: ListenerConfig, ipv6: Ipv6Config, reports: ReportsConfig, global_cache_max_bytes: u64, cache: super::NodeCacheConfig, telemetry: TelemetryConfig, cluster: ClusterConfig, panel: PanelConfig, metrics: MetricsConfig, logging: LoggingConfig, xdp: XdpConfig, acme: AcmeConfig, notifications: super::NotificationsConfig, event_export: super::EventExportConfig, crs_feed: super::CrsFeedConfig, feeds: super::FeedsConfig, agents: super::AgentsConfig, under_attack: super::UnderAttackConfig, threats: super::ThreatsConfig, scan_protection: ScanProtectionConfig, page_language: String, ja4_tool_fingerprints: Vec<String>, allow_private_outbound: bool, domains: Vec<DomainConfig>}

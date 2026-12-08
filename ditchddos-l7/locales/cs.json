@@ -2829,7 +2829,13 @@
     "Your access": "Váš přístup",
     "Your account on this panel. Its admin decides what you may see and change.": "Váš účet v tomto panelu. Co smíte vidět a měnit, určuje jeho správce.",
     "Your sign-in and what the panel's admin lets you see and change. Theme and language are in the top bar.": "Vaše přihlášení a to, co vám správce panelu dovolí vidět a měnit. Motiv a jazyk jsou v horní liště.",
-    "Your sign-in, two-factor authentication, passkeys, sessions, API tokens and other panel users. Theme, accent and language are under Settings.": "Vaše přihlášení, dvoufázové ověření, přístupové klíče, relace, API tokeny a další uživatelé panelu. Motiv, barva a jazyk jsou v Nastavení."
+    "Your sign-in, two-factor authentication, passkeys, sessions, API tokens and other panel users. Theme, accent and language are under Settings.": "Vaše přihlášení, dvoufázové ověření, přístupové klíče, relace, API tokeny a další uživatelé panelu. Motiv, barva a jazyk jsou v Nastavení.",
+    "Off on this node right now.": "Na tomto uzlu je nyní vypnutá.",
+    "Offers X25519MLKEM768 first on every TLS connection of this node, so traffic recorded today cannot be decrypted by a future quantum computer. Clients without it get X25519 as before. Applies after a restart.": "Nabízí X25519MLKEM768 jako první u každého TLS spojení tohoto uzlu, takže dnes zachycený provoz nebude moci rozšifrovat budoucí kvantový počítač. Klienti bez podpory dostanou jako dříve X25519. Projeví se po restartu.",
+    "On; no handshakes since the node started.": "Zapnuto; od spuštění uzlu žádné handshaky.",
+    "On; {percent}% of {total} handshakes since start used it.": "Zapnuto; použilo ji {percent} % z {total} handshaků od spuštění.",
+    "Post-quantum key exchange": "Postkvantová výměna klíčů",
+    "post-quantum key exchange": "postkvantová výměna klíčů"
   },
   "server": {
     "L3 flood passing XDP": "L3 záplava procházející přes XDP",

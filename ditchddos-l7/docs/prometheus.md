@@ -91,6 +91,7 @@ Useful queries:
 | Backend errors per second | `sum by (domain, kind) (rate(ditchddos_backend_errors_total[5m]))` |
 | Cache hit ratio | `sum(rate(ditchddos_cache_requests_total{result="hit"}[5m])) / sum(rate(ditchddos_cache_requests_total[5m]))` |
 | Days until a certificate expires | `(ditchddos_certificate_expiry_timestamp_seconds - time()) / 86400` |
+| Share of post-quantum handshakes | `sum(rate(ditchddos_tls_handshakes_total{key_exchange="x25519mlkem768"}[1h])) / sum(rate(ditchddos_tls_handshakes_total[1h]))` |
 | Nodes out of sync | `count(ditchddos_cluster_node_in_sync == 0)` |
 
 `action` is one of `pass`, `drop`, `full-drop` (drop and ban) and `challenge`.
@@ -183,6 +184,7 @@ with XDP, the ACME ones only for ACME domains.
 | Metric | Type | Labels | Meaning |
 | --- | --- | --- | --- |
 | `ditchddos_certificate_expiry_timestamp_seconds` | gauge | `domain`, `source` | When the certificate held for the domain expires. |
+| `ditchddos_tls_handshakes_total` | counter | `transport`, `key_exchange` | Completed TLS handshakes on the public listeners by key exchange; x25519mlkem768 is post-quantum. |
 | `ditchddos_acme_last_renewal_success` | gauge | `domain` | 1 if the last ACME order for the domain succeeded, 0 if it failed. |
 | `ditchddos_acme_last_renewal_timestamp_seconds` | gauge | `domain` | When the last ACME order for the domain ended. |
 | `ditchddos_acme_next_renewal_timestamp_seconds` | gauge | `domain` | When the next ACME order for the domain is due. Absent while auto-renew is off. |

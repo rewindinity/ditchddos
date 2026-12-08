@@ -11,6 +11,13 @@ the panel) before updating.
   A worker on an older release ignores these keys with a warning: it would send every path to the
   domain's main backends, answer no redirect and queue nobody. Update every worker before you use
   them. Decoys take `tarpit_secs` (off by default), which an older worker ignores the same way.
+- To v0.0.4: every TLS connection of the node offers the post-quantum hybrid key exchange
+  X25519MLKEM768 first (`listeners.post_quantum`, on by default; turn it off under Settings,
+  Listeners and restart). Clients and workers without it get X25519 as before. Browsers that use it
+  send a ClientHello of about 1.8 KB, which spans two TCP segments or two QUIC Initial packets; JA4,
+  the XDP TLS and QUIC checks and the default QUIC Initial rate (100 pps, burst 200) already allow
+  that, but a custom `xdp.quic.initial_pps` below about 20 may now limit real browsers sooner. The
+  binary also links aws-lc (for ML-KEM), so building from source needs a C compiler.
 - To v0.0.4: the panel holds other users (`panel.users`, managed under Account, routes under
   `/api/account/users`), who sign in with their own password and see only the areas and domains given
   to them. The key is absent until the first user is added. An older binary ignores it with a

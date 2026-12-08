@@ -98,6 +98,53 @@ impl Protocol {
     }
 }
 
+/// The key exchange a completed public TLS handshake used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyExchange {
+    X25519MlKem768,
+    X25519,
+    Secp256r1,
+    Secp384r1,
+    Other,
+}
+
+impl KeyExchange {
+    const ALL: [Self; 5] = [
+        Self::X25519MlKem768,
+        Self::X25519,
+        Self::Secp256r1,
+        Self::Secp384r1,
+        Self::Other,
+    ];
+
+    /// From the group's number in the IANA TLS Supported Groups registry.
+    #[must_use]
+    pub const fn from_group(group: u16) -> Self {
+        match group {
+            crate::tls::X25519_MLKEM768 => Self::X25519MlKem768,
+            0x001d => Self::X25519,
+            0x0017 => Self::Secp256r1,
+            0x0018 => Self::Secp384r1,
+            _ => Self::Other,
+        }
+    }
+
+    #[must_use]
+    pub const fn post_quantum(self) -> bool {
+        matches!(self, Self::X25519MlKem768)
+    }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::X25519MlKem768 => "x25519mlkem768",
+            Self::X25519 => "x25519",
+            Self::Secp256r1 => "secp256r1",
+            Self::Secp384r1 => "secp384r1",
+            Self::Other => "other",
+        }
+    }
+}
+
 /// A bounded per-client table that had to leave a new client out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClientTable {
@@ -438,6 +485,8 @@ pub struct Metrics {
     connections: [AtomicI64; Protocol::ALL.len()],
     telemetry_dropped: AtomicU64,
     tables_full: [AtomicU64; ClientTable::ALL.len()],
+    /// TCP first, then QUIC.
+    handshakes: [[AtomicU64; KeyExchange::ALL.len()]; 2],
     acme: FastDashMap<String, AcmeAttempt>,
     acme_schedule: FastDashMap<String, AcmeSchedule>,
     feeds: FastDashMap<String, FeedSample>,
@@ -533,6 +582,27 @@ impl Metrics {
 
     pub fn telemetry_dropped(&self) {
         self.telemetry_dropped.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn tls_handshake(&self, quic: bool, key_exchange: KeyExchange) {
+        self.handshakes[usize::from(quic)][key_exchange as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Completed handshakes on the public listeners since start: post-quantum, then all.
+    #[must_use]
+    pub fn tls_handshakes(&self) -> (u64, u64) {
+        let mut post_quantum = 0;
+        let mut total = 0;
+        for transport in &self.handshakes {
+            for (key_exchange, count) in KeyExchange::ALL.iter().zip(transport) {
+                let count = count.load(Ordering::Relaxed);
+                total += count;
+                if key_exchange.post_quantum() {
+                    post_quantum += count;
+                }
+            }
+        }
+        (post_quantum, total)
     }
 
     pub fn client_table_full(&self, table: ClientTable) {
@@ -770,6 +840,23 @@ impl Metrics {
                 &[("table", table.as_str())],
                 self.clients_left_out(table),
             );
+        }
+
+        out.family(&catalog::TLS_HANDSHAKES_TOTAL);
+        for (transport, counts) in ["tcp", "quic"].iter().zip(&self.handshakes) {
+            for (key_exchange, count) in KeyExchange::ALL.iter().zip(counts) {
+                let count = count.load(Ordering::Relaxed);
+                if count > 0 {
+                    out.sample(
+                        catalog::TLS_HANDSHAKES_TOTAL.name,
+                        &[
+                            ("transport", transport),
+                            ("key_exchange", key_exchange.as_str()),
+                        ],
+                        count,
+                    );
+                }
+            }
         }
 
         out.family(&catalog::TELEMETRY_EVENTS_DROPPED_TOTAL);

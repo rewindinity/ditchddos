@@ -591,7 +591,7 @@ async fn connect_syslog(address: &str, transport: SyslogTransport) -> Result<Sys
                     .await
                     .map_err(|err| err.to_string())?;
                 let config =
-                    rustls::ClientConfig::builder_with_provider(crate::tls::ring_crypto_provider())
+                    rustls::ClientConfig::builder_with_provider(crate::tls::crypto_provider())
                         .with_safe_default_protocol_versions()
                         .map_err(|err| err.to_string())?
                         .with_root_certificates(crate::tls::system_root_store())

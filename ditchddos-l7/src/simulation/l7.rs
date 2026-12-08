@@ -224,13 +224,12 @@ async fn tls(
     target: &Target,
     addr: SocketAddr,
 ) -> Result<tokio_rustls::client::TlsStream<TcpStream>, String> {
-    let mut config =
-        rustls::ClientConfig::builder_with_provider(crate::tls::ring_crypto_provider())
-            .with_safe_default_protocol_versions()
-            .map_err(|err| err.to_string())?
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(crate::tls::AcceptAnyServerCert))
-            .with_no_client_auth();
+    let mut config = rustls::ClientConfig::builder_with_provider(crate::tls::crypto_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|err| err.to_string())?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(crate::tls::AcceptAnyServerCert))
+        .with_no_client_auth();
     config.alpn_protocols = vec![b"h2".to_vec()];
     let stream = connect(target, addr, Check::H2RapidReset, 0)
         .await

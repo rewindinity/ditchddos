@@ -13,7 +13,7 @@ use ditchddos_l7::error_pages::ErrorPages;
 use ditchddos_l7::ipset::IpSetManager;
 use ditchddos_l7::layout::DirectoryLayout;
 use ditchddos_l7::server::L7Server;
-use ditchddos_l7::tls::{AcmeChallengeStore, AcmeManager, ring_crypto_provider};
+use ditchddos_l7::tls::{AcmeChallengeStore, AcmeManager, crypto_provider};
 use ditchddos_l7::waf::{BanPreset, BanRequest, BanSink, WafEngine};
 use ditchddos_l7::xdp::{BanTable, XdpControl};
 use http::header::{AUTHORIZATION, CONTENT_LENGTH, HOST, USER_AGENT};
@@ -1642,7 +1642,7 @@ async fn tls_12_is_not_offered_on_the_cluster_channel() {
         .expect("ca")
         .expect("pem");
     roots.add(ca).expect("root");
-    let client = rustls::ClientConfig::builder_with_provider(ring_crypto_provider())
+    let client = rustls::ClientConfig::builder_with_provider(crypto_provider())
         .with_protocol_versions(&[&rustls::version::TLS12])
         .expect("versions")
         .with_root_certificates(roots)

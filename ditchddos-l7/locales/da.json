@@ -2829,7 +2829,13 @@
     "Your access": "Din adgang",
     "Your account on this panel. Its admin decides what you may see and change.": "Din konto på dette panel. Dets administrator bestemmer, hvad du må se og ændre.",
     "Your sign-in and what the panel's admin lets you see and change. Theme and language are in the top bar.": "Dit login og hvad panelets administrator lader dig se og ændre. Tema og sprog findes i topbjælken.",
-    "Your sign-in, two-factor authentication, passkeys, sessions, API tokens and other panel users. Theme, accent and language are under Settings.": "Dit login, totrinsbekræftelse, adgangsnøgler, sessioner, API-tokens og andre panelbrugere. Tema, accentfarve og sprog findes under Indstillinger."
+    "Your sign-in, two-factor authentication, passkeys, sessions, API tokens and other panel users. Theme, accent and language are under Settings.": "Dit login, totrinsbekræftelse, adgangsnøgler, sessioner, API-tokens og andre panelbrugere. Tema, accentfarve og sprog findes under Indstillinger.",
+    "Off on this node right now.": "Slået fra på denne node lige nu.",
+    "Offers X25519MLKEM768 first on every TLS connection of this node, so traffic recorded today cannot be decrypted by a future quantum computer. Clients without it get X25519 as before. Applies after a restart.": "Tilbyder X25519MLKEM768 først på hver TLS-forbindelse på denne node, så trafik optaget i dag ikke kan dekrypteres af en fremtidig kvantecomputer. Klienter uden den får X25519 som før. Træder i kraft efter en genstart.",
+    "On; no handshakes since the node started.": "Slået til; ingen handshakes siden noden startede.",
+    "On; {percent}% of {total} handshakes since start used it.": "Slået til; {percent} % af {total} handshakes siden start brugte den.",
+    "Post-quantum key exchange": "Post-kvante nøgleudveksling",
+    "post-quantum key exchange": "post-kvante nøgleudveksling"
   },
   "server": {
     "L3 flood passing XDP": "L3-flod, der passerer XDP",

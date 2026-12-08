@@ -95,6 +95,7 @@ const RESTART_NAMES = {
   "listeners.https_bind": t("the HTTPS listener address"),
   "listeners.panel_bind": t("the panel address"),
   "ipv6.prefer": t("preferring IPv6 on the metrics and cluster listeners"),
+  "listeners.post_quantum": t("post-quantum key exchange"),
   "panel.tls": t("switching the panel between plaintext and TLS"),
   "panel.http3": t("HTTP/3 on the panel"),
   "cluster.api_bind": t("the cluster API address"),
@@ -232,6 +233,13 @@ function clusterSection(settings, reload) {
   );
 }
 
+function postQuantumHint({ post_quantum_active: active, post_quantum: pq, total }) {
+  const what = t("Offers X25519MLKEM768 first on every TLS connection of this node, so traffic recorded today cannot be decrypted by a future quantum computer. Clients without it get X25519 as before. Applies after a restart.");
+  if (!active) return `${what} ${t("Off on this node right now.")}`;
+  if (total === 0) return `${what} ${t("On; no handshakes since the node started.")}`;
+  return `${what} ${t("On; {percent}% of {total} handshakes since start used it.", { percent: Math.round((pq * 100) / total), total })}`;
+}
+
 function listenersSection(settings, reload) {
   const draft = structuredClone(settings.listeners);
   const number = (object, key, label, hint, props) =>
@@ -279,6 +287,8 @@ function listenersSection(settings, reload) {
       number(draft.quic, "idle_timeout_secs", t("Idle timeout (s)")),
       number(draft.quic, "retry_above_handshakes", t("Retry above handshakes"), t("Unvalidated clients must answer a Retry beyond this. 0 is off.")),
     ),
+    el("h3.subhead", t("Encryption")),
+    toggle(draft.post_quantum, (on) => { draft.post_quantum = on; }, t("Post-quantum key exchange"), postQuantumHint(settings.tls_handshakes)),
     el("h3.subhead", t("Behind a proxy or load balancer")),
     field(t("Trusted proxies"), linesInput(draft.trusted_proxies, (values) => { draft.trusted_proxies = values; }, { class: "input mono", rows: 3 }), t("Subnets, or names of sets under IP sets, Trusted proxies. Only these may name the client.")),
     el(
