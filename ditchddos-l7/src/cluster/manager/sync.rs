@@ -3,7 +3,10 @@ use crate::cluster::ClusterError;
 use crate::cluster::client::{ClusterClient, NodeAddress};
 use crate::cluster::files::FileKind;
 use crate::cluster::scopes;
-use crate::cluster::wire::{FileDigest, NodeState, shared_config, shared_fingerprint};
+use crate::cluster::wire::{
+    FEATURE_FETCH_FEEDS, FEATURE_TLS_RENEW, FeedsMode, FileDigest, NodeState, TlsRenewal,
+    shared_config, shared_fingerprint,
+};
 use crate::config::{DitchConfig, PeerOptions, SyncScope, normalize_domain};
 use bytes::Bytes;
 use futures_util::future::join_all;
@@ -12,6 +15,9 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::oneshot;
 use tracing::{debug, info, warn};
+
+/// A node's cluster certificate that the panel cannot renew is reported from this many days on.
+const WARN_BEFORE_DAYS: u64 = 30;
 
 /// Saving a form often writes several times; this turns that into one broadcast.
 const CHANGE_DEBOUNCE: Duration = Duration::from_millis(200);
@@ -22,6 +28,8 @@ struct RoundTarget {
     /// Feed files each node writes for itself: never sent, and never removed from a worker that
     /// has not yet learned that it fetches them.
     own_feeds: HashSet<(FileKind, String)>,
+    /// Every feed file, which a node that fetches feeds for itself never gets.
+    feed_files: HashSet<(FileKind, String)>,
     config_json: Bytes,
     fingerprint: String,
     domains: usize,
@@ -34,6 +42,16 @@ struct RoundTarget {
     /// the whole configuration gets.
     legacy_certificates: HashSet<String>,
     node_id: String,
+}
+
+impl RoundTarget {
+    const fn skipped_feeds(&self, fetched_there: bool) -> &HashSet<(FileKind, String)> {
+        if fetched_there {
+            &self.feed_files
+        } else {
+            &self.own_feeds
+        }
+    }
 }
 
 /// What a scoped push to one node carries: the domains chosen for it and their own scopes.
@@ -222,6 +240,7 @@ impl ClusterManager {
             return Vec::new();
         }
 
+        self.renew_own_certificate(&config).await;
         let attempted = async {
             let client = self.client(&config).await?;
             Ok::<_, ClusterError>((client, self.round_target(&config).await?))
@@ -268,7 +287,13 @@ impl ClusterManager {
             .filter_map(|domain| domain.tls.synced_files())
             .flatten()
             .collect();
-        let own_feeds = crate::feeds::sync_exclusions(config);
+        let feed_files = crate::feeds::feed_files(config);
+        // Not `sync_exclusions`: that also answers for this node as the receiver of another.
+        let own_feeds = if config.feeds.fetch_on == crate::config::FetchOn::EachNode {
+            feed_files.clone()
+        } else {
+            HashSet::new()
+        };
         let manifest = manifest
             .into_iter()
             .filter(|file| !own_feeds.contains(&(file.kind, file.name.clone())))
@@ -286,6 +311,7 @@ impl ClusterManager {
         Ok(RoundTarget {
             manifest,
             own_feeds,
+            feed_files,
             config_json,
             fingerprint,
             domains: config.domains.len(),
@@ -316,10 +342,135 @@ impl ClusterManager {
             },
             Err(err) => Err(err),
         };
+        let outcome = match (outcome, NodeAddress::parse(url)) {
+            (Ok(mut synced), Ok(node)) => {
+                if let Some(warning) = self.renew_node_tls(client, &node, &synced.state).await {
+                    synced.warnings.push(warning);
+                }
+                Ok(synced)
+            }
+            (outcome, _) => outcome,
+        };
         if let Err(err) = &outcome {
             debug!(url, %err, "Cluster node did not sync");
         }
         self.record(url, outcome.as_ref());
+    }
+
+    /// Whether the node fetches its feeds itself, after asking one that can to start. Until it
+    /// says so, it gets the feed files as before.
+    async fn fetch_feeds_there(
+        &self,
+        client: &ClusterClient,
+        node: &NodeAddress,
+        state: &NodeState,
+    ) -> bool {
+        if state.fetches_feeds {
+            return true;
+        }
+        if !state.has(FEATURE_FETCH_FEEDS) {
+            return false;
+        }
+        match client.put_feeds_mode(node, FeedsMode { fetch: true }).await {
+            Ok(()) => {
+                info!(
+                    url = node.url,
+                    "The node fetches its feeds itself from now on"
+                );
+                true
+            }
+            Err(err) => {
+                warn!(url = node.url, %err, "The node did not take over fetching its feeds");
+                false
+            }
+        }
+    }
+
+    async fn renew_own_certificate(&self, config: &DitchConfig) {
+        let Some(tls) = config.cluster.tls.clone() else {
+            return;
+        };
+        let base = self.inner.layout.base_dir().to_path_buf();
+        let now = unix_secs(SystemTime::now());
+        let renewed = tokio::task::spawn_blocking(move || {
+            crate::setup::cluster_ca::renew_panel_client(&tls, &base, now)
+        })
+        .await;
+        match renewed {
+            Ok(Ok(true)) => {
+                info!("Renewed this panel's cluster client certificate");
+                self.forget_client();
+            }
+            Ok(Ok(false)) => {}
+            Ok(Err(err)) => warn!(%err, "Cannot renew this panel's cluster client certificate"),
+            Err(err) => warn!(%err, "The cluster certificate renewal task failed"),
+        }
+    }
+
+    /// Issues the node a new certificate once its own ends within the renewal window. Returns a
+    /// warning for the node's status when that is due and cannot happen.
+    async fn renew_node_tls(
+        &self,
+        client: &ClusterClient,
+        node: &NodeAddress,
+        state: &NodeState,
+    ) -> Option<String> {
+        let expires = state.tls_expires_unix?;
+        let now = unix_secs(SystemTime::now());
+        if expires > now + crate::setup::cluster_ca::RENEW_BEFORE_SECS {
+            return None;
+        }
+        let days = expires.saturating_sub(now) / 86_400;
+        let by_hand = || {
+            (days <= WARN_BEFORE_DAYS).then(|| {
+                format!(
+                    "tls: the node's cluster certificate expires in {days} days; issue a new join \
+                     command for it"
+                )
+            })
+        };
+        if !state.has(FEATURE_TLS_RENEW) || !state.tls_renewable {
+            return by_hand();
+        }
+        let config = self.inner.engine.snapshot();
+        let base = self.inner.layout.base_dir().to_path_buf();
+        let managed = config
+            .cluster
+            .tls
+            .as_ref()
+            .is_some_and(|tls| crate::setup::cluster_ca::is_managed(tls, &base));
+        if !managed {
+            return by_hand();
+        }
+        let host = node.host().to_owned();
+        let pair =
+            tokio::task::spawn_blocking(move || crate::setup::cluster_ca::issue_node(&base, &host))
+                .await
+                .map_err(|err| err.to_string())
+                .and_then(|issued| issued);
+        let renewed = match pair {
+            Ok(pair) => client
+                .put_tls(
+                    node,
+                    &TlsRenewal {
+                        cert_pem: pair.cert_pem,
+                        key_pem: pair.key_pem,
+                    },
+                )
+                .await
+                .map_err(|err| err.to_string()),
+            Err(err) => Err(err),
+        };
+        match renewed {
+            Ok(()) => {
+                info!(url = node.url, "Renewed the node's cluster certificate");
+                None
+            }
+            Err(err) => Some(format!(
+                "tls: the node's cluster certificate expires in {days} days and could not be \
+                 renewed: {err}"
+            )),
+        }
     }
 
     fn record(&self, url: &str, outcome: Result<&Synced, &ClusterError>) {
@@ -344,6 +495,8 @@ impl ClusterManager {
                 error: (!synced.refused.is_empty()).then(|| synced.refused.join("; ")),
                 warnings: synced.warnings.clone(),
                 scopes: synced.scopes.clone(),
+                tls_expires_unix: synced.state.tls_expires_unix,
+                fetches_feeds: synced.state.fetches_feeds,
             },
             Err(err) => NodeStatus {
                 url: url.to_owned(),
@@ -355,11 +508,13 @@ impl ClusterManager {
                 xdp_active: previous.and_then(|status| status.xdp_active),
                 last_attempt_unix_secs: now,
                 last_success_unix_secs: previous.and_then(|status| status.last_success_unix_secs),
-                error: Some(err.to_string()),
+                error: Some(crate::cluster::client::describe(url, err)),
                 warnings: Vec::new(),
                 scopes: previous
                     .map(|status| status.scopes.clone())
                     .unwrap_or_default(),
+                tls_expires_unix: previous.and_then(|status| status.tls_expires_unix),
+                fetches_feeds: previous.is_some_and(|status| status.fetches_feeds),
             },
         };
 
@@ -393,10 +548,15 @@ impl ClusterManager {
             .cloned()
             .collect();
         let before = client.state(node).await?;
+        let skip = target.skipped_feeds(self.fetch_feeds_there(client, node, &before).await);
+        let manifest: Vec<FileDigest> = manifest
+            .into_iter()
+            .filter(|file| !skip.contains(&(file.kind, file.name.clone())))
+            .collect();
         let plan_for = |files: &[FileDigest]| {
             let mut plan = FilePlan::between(&manifest, files);
             plan.remove
-                .retain(|file| !target.own_feeds.contains(&(file.kind, file.name.clone())));
+                .retain(|file| !skip.contains(&(file.kind, file.name.clone())));
             plan
         };
         let plan = plan_for(&before.files);
@@ -492,10 +652,12 @@ impl ClusterManager {
         carried.extend(push.overrides.values().flatten().copied());
         let kinds = scopes::file_kinds(&carried);
         let certificates = push.certificate_files(&effective);
+        let skip = target.skipped_feeds(self.fetch_feeds_there(client, node, &before).await);
         let manifest: Vec<FileDigest> = target
             .manifest
             .iter()
             .filter(|file| kinds.contains(&file.kind))
+            .filter(|file| !skip.contains(&(file.kind, file.name.clone())))
             .filter(|file| {
                 !matches!(file.kind, FileKind::Certificate | FileKind::AcmeCertificate)
                     || (node.is_tls() && certificates.contains(&(file.kind, file.name.clone())))
@@ -510,7 +672,7 @@ impl ClusterManager {
                 .collect();
             let mut plan = FilePlan::between(&manifest, &theirs);
             plan.remove
-                .retain(|file| !target.own_feeds.contains(&(file.kind, file.name.clone())));
+                .retain(|file| !skip.contains(&(file.kind, file.name.clone())));
             plan
         };
         let plan = plan_for(&before.files);
@@ -732,6 +894,7 @@ mod tests {
         let all: BTreeSet<SyncScope> = SyncScope::ALL.into_iter().collect();
         let peer = PeerOptions {
             name: None,
+            api_key: None,
             domains: Some(vec!["A.example".into(), "b.example".into()]),
             domain_scopes: [
                 ("b.example".to_string(), vec![SyncScope::Waf]),

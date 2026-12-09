@@ -1,6 +1,6 @@
 use super::{ClusterManager, NodeReply};
 use crate::cluster::ClusterError;
-use crate::cluster::client::{ClusterClient, NodeAddress};
+use crate::cluster::client::{CheckStep, ClusterClient, NodeAddress};
 use crate::cluster::wire::{ApiKeyChange, FlushReply, UnbanReply, XdpDrops, XdpNodeStatus};
 use crate::config::XdpLimitsOverride;
 use crate::tls::RenewalStatus;
@@ -8,6 +8,7 @@ use crate::waf::BanPreset;
 use crate::xdp::BanList;
 use bytes::Bytes;
 use futures_util::future::join_all;
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -181,45 +182,86 @@ impl ClusterManager {
             .await
     }
 
-    /// Workers first, then this node: if any refuses, those that took the new key get the old one
-    /// back, authenticated with the new one. Returns the outcome per worker and whether this node
-    /// switched.
-    pub async fn rotate_api_key(&self, new_key: &str) -> (Vec<NodeReply<()>>, bool) {
+    /// Gives each node in `keys` (by URL) its new key, then saves them here, with `own` as this
+    /// node's `cluster.api_key` when given. If any node refuses, those that took a new key get
+    /// their old one back, authenticated with the new one, and nothing is saved. Returns the
+    /// outcome per node and whether the keys switched.
+    pub async fn rotate_api_keys(
+        &self,
+        keys: BTreeMap<String, String>,
+        own: Option<String>,
+    ) -> (Vec<NodeReply<()>>, bool) {
         let config = self.inner.engine.snapshot();
-        let Some(old_key) = config.cluster.api_key.clone() else {
-            return (Vec::new(), false);
+        let client = match self.client(&config).await {
+            Ok(client) => client,
+            Err(err) => {
+                let replies = keys
+                    .keys()
+                    .map(|url| NodeReply {
+                        url: url.clone(),
+                        result: Err(err.to_string()),
+                    })
+                    .collect();
+                return (replies, false);
+            }
         };
-        let pushed = {
-            let change = Arc::new(ApiKeyChange {
-                api_key: new_key.to_owned(),
-            });
-            self.on_every_node(move |client, node| {
-                let change = Arc::clone(&change);
-                async move { client.put_api_key(&node, &change).await }
-            })
-            .await
-        };
+        let pushes = keys.iter().map(|(url, key)| {
+            let client = Arc::clone(&client);
+            async move {
+                let change = ApiKeyChange {
+                    api_key: key.clone(),
+                };
+                let result = match NodeAddress::parse(url) {
+                    Ok(node) => client.put_api_key(&node, &change).await,
+                    Err(err) => Err(err),
+                };
+                NodeReply {
+                    url: url.clone(),
+                    result: result.map_err(|err| err.to_string()),
+                }
+            }
+        });
+        let pushed = join_all(pushes).await;
         if pushed.iter().all(|reply| reply.result.is_ok()) {
             // From the configuration as it is now: other edits may have landed during the pushes.
             let edit = self.inner.engine.edit().await;
             let mut next = (*edit.current()).clone();
-            next.cluster.api_key = Some(new_key.to_owned());
+            for (url, key) in &keys {
+                if next.cluster.worker_nodes.contains(url) {
+                    next.cluster.peers.entry(url.clone()).or_default().api_key = Some(key.clone());
+                }
+            }
+            if let Some(own) = own {
+                next.cluster.api_key = Some(own);
+            }
             let switched = edit.save(next).await.is_ok();
             return (pushed, switched);
         }
 
-        let mut with_new_key = (*config).clone();
-        with_new_key.cluster.api_key = Some(new_key.to_owned());
-        let back = ApiKeyChange { api_key: old_key };
-        if let Ok(client) = ClusterClient::from_config(&with_new_key, self.inner.layout.base_dir())
+        let mut with_new_keys = (*config).clone();
+        for (url, key) in &keys {
+            with_new_keys
+                .cluster
+                .peers
+                .entry(url.clone())
+                .or_default()
+                .api_key = Some(key.clone());
+        }
+        if let Ok(client) = ClusterClient::from_config(&with_new_keys, self.inner.layout.base_dir())
         {
             for reply in pushed.iter().filter(|reply| reply.result.is_ok()) {
+                let Some(old) = config.cluster.key_for(&reply.url) else {
+                    continue;
+                };
+                let back = ApiKeyChange {
+                    api_key: old.to_owned(),
+                };
                 let restored = match NodeAddress::parse(&reply.url) {
                     Ok(node) => client.put_api_key(&node, &back).await,
                     Err(err) => Err(err),
                 };
                 if let Err(err) = restored {
-                    warn!(url = reply.url, %err, "A worker kept the new API key after an aborted rotation");
+                    warn!(url = reply.url, %err, "A node kept its new API key after an aborted rotation");
                 }
             }
         }
@@ -250,6 +292,24 @@ impl ClusterManager {
     pub async fn feeds(&self) -> Vec<NodeReply<crate::feeds::FeedsReport>> {
         self.on_every_node(|client, node| async move { client.feeds(&node).await })
             .await
+    }
+
+    /// Each stage of reaching the node at `url`; `None` when it is not a node of this cluster.
+    pub async fn diagnose(&self, url: &str) -> Option<Vec<CheckStep>> {
+        let config = self.inner.engine.snapshot();
+        if !config.cluster.worker_nodes.iter().any(|node| node == url) {
+            return None;
+        }
+        let failed = |detail: String| vec![CheckStep::new_failed("settings", detail)];
+        let node = match NodeAddress::parse(url) {
+            Ok(node) => node,
+            Err(err) => return Some(failed(err.to_string())),
+        };
+        let client = match self.client(&config).await {
+            Ok(client) => client,
+            Err(err) => return Some(failed(err.to_string())),
+        };
+        Some(client.diagnose(&node).await)
     }
 
     pub async fn update_feed(&self, name: &str) -> Vec<NodeReply<Vec<crate::feeds::RunSummary>>> {

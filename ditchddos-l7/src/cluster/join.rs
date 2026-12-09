@@ -18,6 +18,18 @@ const MAX_TOKEN_BYTES: usize = 64 * 1024;
 /// The files a joined node keeps, apart from a CA of its own in the same directory.
 const FILES: [&str; 3] = ["join-ca.pem", "join-node.pem", "join-node.key"];
 
+/// Whether `cert` and `key` (as `cluster.tls` names them, or resolved under `base`) are the pair
+/// a join command wrote.
+#[must_use]
+pub fn is_join_pair(base: &Path, cert: &Path, key: &Path) -> bool {
+    let dir = PathBuf::from(crate::setup::cluster_ca::CLUSTER_DIR);
+    let matches = |path: &Path, name: &str| {
+        let relative = dir.join(name);
+        path == relative || path == base.join(&relative)
+    };
+    matches(cert, FILES[1]) && matches(key, FILES[2])
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JoinToken {
@@ -160,6 +172,84 @@ pub fn apply(config: &mut DitchConfig, base: &Path, token: &JoinToken) -> Result
     })
 }
 
+/// What [`leave`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Left {
+    pub source: Option<String>,
+    /// Domains the source sent, now removed or now this node's own.
+    pub domains: Vec<String>,
+    pub removed: bool,
+    /// The certificate pair of the join command was deleted.
+    pub deleted_files: bool,
+}
+
+/// Stops taking pushes: the cluster API and its join certificates go, and the domains the source
+/// sent are removed or kept as this node's own. The caller deletes the sync state, so ACME runs
+/// here again for every domain.
+///
+/// # Errors
+/// A join certificate could not be deleted.
+pub fn leave(
+    config: &mut DitchConfig,
+    base: &Path,
+    state: &super::scopes::SyncState,
+    remove_domains: bool,
+) -> Result<Left, String> {
+    let sent: std::collections::BTreeSet<String> = if state.version >= 1 {
+        state.pushed_domains.clone()
+    } else {
+        state.origins.keys().cloned().collect()
+    };
+    let domains: Vec<String> = config
+        .domains
+        .iter()
+        .map(|domain| crate::config::normalize_domain(&domain.domain).into_owned())
+        .filter(|name| sent.contains(name))
+        .collect();
+    if remove_domains {
+        config.domains.retain(|domain| {
+            !sent.contains(crate::config::normalize_domain(&domain.domain).as_ref())
+        });
+    }
+
+    let cluster = &mut config.cluster;
+    cluster.accept = None;
+    cluster.local_paths.clear();
+    let defaults = crate::config::ClusterConfig::default();
+    cluster.api_bind = defaults.api_bind;
+    // A node that also pushes to nodes of its own keeps its key for them.
+    if cluster.worker_nodes.is_empty() {
+        cluster.api_key = None;
+    }
+    let joined = cluster.tls.as_ref().is_some_and(|tls| {
+        matches!((&tls.cert_path, &tls.key_path), (Some(cert), Some(key)) if is_join_pair(base, cert, key))
+    });
+    let mut deleted_files = false;
+    if joined {
+        // The CA stays when this node pushes to others: it may be their CA as well.
+        if cluster.worker_nodes.is_empty() {
+            cluster.tls = None;
+        }
+        let dir = base.join(crate::setup::cluster_ca::CLUSTER_DIR);
+        for name in &FILES[1..] {
+            match std::fs::remove_file(dir.join(name)) {
+                Ok(()) => deleted_files = true,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(format!("cannot delete `{name}`: {err}")),
+            }
+        }
+        if cluster.tls.is_none() {
+            let _ = std::fs::remove_file(dir.join(FILES[0]));
+        }
+    }
+    Ok(Left {
+        source: state.source.clone(),
+        domains,
+        removed: remove_domains,
+        deleted_files,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -251,5 +341,49 @@ mod tests {
         }
         assert_eq!(bind_for("https://10.0.0.2:9443"), "0.0.0.0:9443");
         assert_eq!(bind_for("https://[2001:db8::2]:7443"), "[::]:7443");
+    }
+
+    #[test]
+    fn leaving_drops_the_cluster_part_and_keeps_or_removes_the_sent_domains() {
+        use crate::cluster::scopes::SyncState;
+        use crate::config::DomainConfig;
+        let base = TempDir::new().expect("node");
+        let panel = TempDir::new().expect("panel");
+        let mut config = DitchConfig::default();
+        apply(&mut config, base.path(), &token(panel.path())).expect("joined");
+        let domain = |name: &str| {
+            serde_json::from_value::<DomainConfig>(serde_json::json!({
+                "domain": name, "mode": crate::config::DomainMode::proxy("http://127.0.0.1:1"),
+            }))
+            .expect("domain")
+        };
+        config.domains = vec![domain("sent.example"), domain("own.example")];
+        let state = SyncState {
+            source: Some("edge-pl".into()),
+            version: crate::cluster::scopes::SYNC_STATE_VERSION,
+            pushed_domains: ["sent.example".to_string()].into(),
+            ..SyncState::default()
+        };
+
+        let mut kept = config.clone();
+        let left = leave(&mut kept, base.path(), &state, false).expect("left");
+        assert_eq!(left.domains, ["sent.example"]);
+        assert!(left.deleted_files);
+        assert_eq!(kept.domains.len(), 2);
+        assert!(kept.cluster.accept.is_none());
+        assert!(kept.cluster.api_key.is_none());
+        assert!(kept.cluster.tls.is_none());
+        assert!(
+            !base
+                .path()
+                .join(crate::setup::cluster_ca::CLUSTER_DIR)
+                .join(FILES[2])
+                .exists()
+        );
+
+        let left = leave(&mut config, base.path(), &state, true).expect("left");
+        assert!(left.removed && !left.deleted_files);
+        let names: Vec<&str> = config.domains.iter().map(|d| d.domain.as_str()).collect();
+        assert_eq!(names, ["own.example"]);
     }
 }

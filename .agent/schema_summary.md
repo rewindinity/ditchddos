@@ -91,11 +91,13 @@ DELETE  /api/presets/manual -> flush_manual (bans.rs L361)
 DELETE  /api/presets/{preset} -> flush_preset (bans.rs L362)
 GET     /api/certificates -> certificates (certificates.rs L289)
 GET     /api/tls -> certificate_overview (certificates.rs L290)
-GET     /api/cluster -> cluster_overview (cluster.rs L286)
-POST    /api/cluster/nodes -> add_cluster_node (cluster.rs L287)
-PUT     /api/cluster/nodes -> update_cluster_node (cluster.rs L291)
-DELETE  /api/cluster/nodes -> remove_cluster_node (cluster.rs L295)
-POST    /api/cluster/sync-now -> cluster_sync_now (cluster.rs L299)
+GET     /api/cluster -> cluster_overview (cluster.rs L369)
+POST    /api/cluster/nodes -> add_cluster_node (cluster.rs L370)
+PUT     /api/cluster/nodes -> update_cluster_node (cluster.rs L374)
+DELETE  /api/cluster/nodes -> remove_cluster_node (cluster.rs L378)
+POST    /api/cluster/sync-now -> cluster_sync_now (cluster.rs L382)
+POST    /api/cluster/nodes/check -> check_cluster_node (cluster.rs L383)
+POST    /api/cluster/nodes/rotate-key -> rotate_cluster_node_key (cluster.rs L387)
 GET     /api/domains -> domains (domains.rs L165)
 GET     /api/domains/{name} -> domain (domains.rs L166)
 POST    /api/domains -> create_domain (domains.rs L167)
@@ -144,15 +146,15 @@ GET     /api/reports -> reports (reports.rs L197)
 PUT     /api/reports/settings -> update_report_settings (reports.rs L198)
 GET     /api/reports/{id} -> report (reports.rs L202)
 DELETE  /api/reports/{id} -> delete_report (reports.rs L203)
-GET     /api/settings -> settings (settings.rs L572)
-PUT     /api/settings/telemetry -> update_telemetry (settings.rs L573)
-PUT     /api/settings/xdp -> update_presets (settings.rs L576)
-PUT     /api/settings/ja4 -> update_ja4 (settings.rs L577)
-GET     /api/settings/node -> node_settings (settings.rs L581)
-POST    /api/settings/cluster/rotate-key -> rotate_api_key (settings.rs L585)
-PUT     /api/settings/scan -> update_scan_protection (settings.rs L588)
-PUT     /api/settings/pages -> update_pages (settings.rs L594)
-PUT     /api/settings/threats -> update_threat_settings (settings.rs L598)
+GET     /api/settings -> settings (settings.rs L591)
+PUT     /api/settings/telemetry -> update_telemetry (settings.rs L592)
+PUT     /api/settings/xdp -> update_presets (settings.rs L595)
+PUT     /api/settings/ja4 -> update_ja4 (settings.rs L596)
+GET     /api/settings/node -> node_settings (settings.rs L600)
+POST    /api/settings/cluster/rotate-key -> rotate_api_key (settings.rs L604)
+PUT     /api/settings/scan -> update_scan_protection (settings.rs L607)
+PUT     /api/settings/pages -> update_pages (settings.rs L613)
+PUT     /api/settings/threats -> update_threat_settings (settings.rs L617)
 GET     /api/metrics/guide -> metrics_guide (stats.rs L543)
 GET     /api/overview -> overview (stats.rs L544)
 GET     /api/logs -> logs (stats.rs L545)
@@ -190,27 +192,29 @@ GET     /cluster/v1/xdp/status -> xdp_status (L47)
 GET     /cluster/v1/xdp/drops -> xdp_drops (L48)
 GET     /cluster/v1/upstreams ->  (L49)
 PUT     /cluster/v1/api-key -> put_api_key (L52)
-PUT     /cluster/v1/xdp/limits -> put_node_limits (L53)
-GET     /cluster/v1/cache/{domain} -> percent_decode_str (L54)
-DELETE|POST /cluster/v1/cache/{domain} -> purge_cache (L76)
-DELETE  /cluster/v1/xdp/bans/{ip} -> unban (L79)
-DELETE  /cluster/v1/xdp/presets/{preset} -> flush_preset (L80)
-GET     /cluster/v1/certificates -> certificates (L81)
-GET     /cluster/v1/report -> report (L82)
-GET     /cluster/v1/feeds -> feeds (L83)
-POST    /cluster/v1/feeds/{name}/update -> update_feed (L84)
-POST    /cluster/v1/feeds/{name}/apply-held -> apply_held_feed (L85)
-GET     /cluster/v1/feeds/{name}/history -> feed_history (L88)
-GET     /cluster/v1/countries -> feeds (L89)
-POST    /cluster/v1/countries/update -> update_countries (L92)
-POST    /cluster/v1/countries/{iso}/apply-held -> apply_held_country (L95)
-GET     /cluster/v1/asns -> feeds (L98)
-POST    /cluster/v1/asns/update -> update_asns (L99)
-POST    /cluster/v1/asns/{name}/apply-held -> apply_held_asn (L100)
-POST    /cluster/v1/certificates/{domain}/renew -> renew_certificate (L101)
-GET     /cluster/v1/simulation -> status (L104)
-POST    /cluster/v1/simulation -> start_simulation (L107)
-POST    /cluster/v1/simulation/abort -> abort (L108)
+PUT     /cluster/v1/tls -> put_tls (L53)
+PUT     /cluster/v1/feeds/mode -> put_feeds_mode (L54)
+PUT     /cluster/v1/xdp/limits -> put_node_limits (L55)
+GET     /cluster/v1/cache/{domain} -> percent_decode_str (L56)
+DELETE|POST /cluster/v1/cache/{domain} -> purge_cache (L78)
+DELETE  /cluster/v1/xdp/bans/{ip} -> unban (L81)
+DELETE  /cluster/v1/xdp/presets/{preset} -> flush_preset (L82)
+GET     /cluster/v1/certificates -> certificates (L83)
+GET     /cluster/v1/report -> report (L84)
+GET     /cluster/v1/feeds -> feeds (L85)
+POST    /cluster/v1/feeds/{name}/update -> update_feed (L86)
+POST    /cluster/v1/feeds/{name}/apply-held -> apply_held_feed (L87)
+GET     /cluster/v1/feeds/{name}/history -> feed_history (L90)
+GET     /cluster/v1/countries -> feeds (L91)
+POST    /cluster/v1/countries/update -> update_countries (L94)
+POST    /cluster/v1/countries/{iso}/apply-held -> apply_held_country (L97)
+GET     /cluster/v1/asns -> feeds (L100)
+POST    /cluster/v1/asns/update -> update_asns (L101)
+POST    /cluster/v1/asns/{name}/apply-held -> apply_held_asn (L102)
+POST    /cluster/v1/certificates/{domain}/renew -> renew_certificate (L103)
+GET     /cluster/v1/simulation -> status (L106)
+POST    /cluster/v1/simulation -> start_simulation (L109)
+POST    /cluster/v1/simulation/abort -> abort (L110)
 
 ### First-run setup, `/api/setup/` (ditchddos-l7/src/setup/web.rs)
 
@@ -340,8 +344,8 @@ Root is `DitchConfig`. Fields are `name: Type`; `[rename_all=...]` etc. are serd
 - enum LogFormat [rename_all=lowercase] (L284): Text | Json
 - struct LoggingConfig (L293): {format: LogFormat}
 - struct ClusterConfig (L301): {api_key: Option<String>, worker_nodes: Vec<String>, api_bind: String, sync_interval_secs: u64, tls: Option<ClusterTlsConfig>, allowed_networks: Vec<String>, peer_scopes: std::collections::BTreeMap<String, Vec<crate::config::SyncScope>>, accept: Option<Vec<crate::config::SyncScope>>, local_paths: Vec<String>, peers: std::collections::BTreeMap<String, PeerOptions>}
-- struct PeerOptions (L351): {name: Option<String>, domains: Option<Vec<String>>, domain_scopes: std::collections::BTreeMap<String, Vec<crate::config::SyncScope>>}
-- struct ClusterTlsConfig (L384): {cert_path: Option<PathBuf>, key_path: Option<PathBuf>, ca_path: Option<PathBuf>}
+- struct PeerOptions (L351): {name: Option<String>, api_key: Option<String>, domains: Option<Vec<String>>, domain_scopes: std::collections::BTreeMap<String, Vec<crate::config::SyncScope>>}
+- struct ClusterTlsConfig (L410): {cert_path: Option<PathBuf>, key_path: Option<PathBuf>, ca_path: Option<PathBuf>}
 
 ### ditchddos-l7/src/config/model/challenge.rs
 - enum ChallengeType [rename_all=snake_case] (L3): JsPow | TotalBasic | Math | Color | Balloons | Turnstile | Managed
@@ -407,19 +411,19 @@ Root is `DitchConfig`. Fields are `name: Type`; `[rename_all=...]` etc. are serd
 
 ### ditchddos-l7/src/config/notify.rs
 - struct NotificationsConfig (L20): {discord: Vec<DiscordWebhookConfig>, ntfy: Vec<NtfyConfig>, email: Vec<EmailConfig>, slack: Vec<SlackConfig>, matrix: Vec<MatrixConfig>, generic_webhooks: Vec<GenericWebhookConfig>, attack_detection: AttackDetectionConfig, language: String}
-- enum NotificationEvent [rename_all=snake_case] (L59): AttackL7 | AttackL3 | CertRenewalFailed | CertExpiring | NodeDown | XdpNotEnforced | TelemetryDown | FeedUpdateFailed | FeedHeld | UnderAttackOn | UnderAttackOff
-- struct DiscordWebhookConfig (L222): {name: String, webhook_url: String, events: Vec<NotificationEvent>, domains: Vec<String>, mentions: Vec<Mention>, language: Option<String>}
-- enum NtfyPriority [rename_all=snake_case] (L254): Min | Low | Default | High | Urgent
-- struct NtfyConfig (L276): {name: String, server_url: String, topic: String, access_token: Option<String>, username: Option<String>, password: Option<String>, priority: NtfyPriority, tags: Vec<String>, events: Vec<NotificationEvent>, domains: Vec<String>, language: Option<String>}
-- struct SlackConfig (L318): {name: String, webhook_url: String, mentions: Vec<String>, events: Vec<NotificationEvent>, domains: Vec<String>, language: Option<String>}
-- struct MatrixConfig (L344): {name: String, homeserver_url: String, access_token: String, room_id: String, mentions: Vec<String>, events: Vec<NotificationEvent>, domains: Vec<String>, language: Option<String>}
-- enum WebhookMethod [rename_all=UPPERCASE] (L374): Post | Put
-- struct GenericWebhookConfig (L384): {name: String, url: String, method: WebhookMethod, headers: BTreeMap<String, String>, secret: Option<String>, events: Vec<NotificationEvent>, domains: Vec<String>, language: Option<String>}
-- enum SmtpTls [rename_all=snake_case] (L543): Tls | Starttls | None
-- struct EmailConfig (L559): {name: String, smtp_host: String, smtp_port: u16, tls: SmtpTls, username: Option<String>, password: Option<String>, from: String, to: Vec<String>, events: Vec<NotificationEvent>, domains: Vec<String>, language: Option<String>}
-- enum DetectionMode [rename_all=snake_case] (L725): Baseline | Fixed
-- struct AttackDetectionConfig (L780): {mode: DetectionMode, min_rps: u64, baseline_multiplier: Ratio, blocked_ratio: Ratio, xdp_min_pps: u64, start_after_secs: u32, end_after_secs: u32, update_every_secs: u32, overrides: BTreeMap<String, DetectionOverride>}
-- struct DetectionOverride (L813): {mode: Option<DetectionMode>, min_rps: Option<u64>, baseline_multiplier: Option<Ratio>, blocked_ratio: Option<Ratio>}
+- enum NotificationEvent [rename_all=snake_case] (L59): AttackL7 | AttackL3 | CertRenewalFailed | CertExpiring | NodeDown | ClusterSync | XdpNotEnforced | TelemetryDown | FeedUpdateFailed | FeedHeld | UnderAttackOn | UnderAttackOff
+- struct DiscordWebhookConfig (L226): {name: String, webhook_url: String, events: Vec<NotificationEvent>, domains: Vec<String>, mentions: Vec<Mention>, language: Option<String>}
+- enum NtfyPriority [rename_all=snake_case] (L258): Min | Low | Default | High | Urgent
+- struct NtfyConfig (L280): {name: String, server_url: String, topic: String, access_token: Option<String>, username: Option<String>, password: Option<String>, priority: NtfyPriority, tags: Vec<String>, events: Vec<NotificationEvent>, domains: Vec<String>, language: Option<String>}
+- struct SlackConfig (L322): {name: String, webhook_url: String, mentions: Vec<String>, events: Vec<NotificationEvent>, domains: Vec<String>, language: Option<String>}
+- struct MatrixConfig (L348): {name: String, homeserver_url: String, access_token: String, room_id: String, mentions: Vec<String>, events: Vec<NotificationEvent>, domains: Vec<String>, language: Option<String>}
+- enum WebhookMethod [rename_all=UPPERCASE] (L378): Post | Put
+- struct GenericWebhookConfig (L388): {name: String, url: String, method: WebhookMethod, headers: BTreeMap<String, String>, secret: Option<String>, events: Vec<NotificationEvent>, domains: Vec<String>, language: Option<String>}
+- enum SmtpTls [rename_all=snake_case] (L547): Tls | Starttls | None
+- struct EmailConfig (L563): {name: String, smtp_host: String, smtp_port: u16, tls: SmtpTls, username: Option<String>, password: Option<String>, from: String, to: Vec<String>, events: Vec<NotificationEvent>, domains: Vec<String>, language: Option<String>}
+- enum DetectionMode [rename_all=snake_case] (L729): Baseline | Fixed
+- struct AttackDetectionConfig (L784): {mode: DetectionMode, min_rps: u64, baseline_multiplier: Ratio, blocked_ratio: Ratio, xdp_min_pps: u64, start_after_secs: u32, end_after_secs: u32, update_every_secs: u32, overrides: BTreeMap<String, DetectionOverride>}
+- struct DetectionOverride (L817): {mode: Option<DetectionMode>, min_rps: Option<u64>, baseline_multiplier: Option<Ratio>, blocked_ratio: Option<Ratio>}
 
 ### ditchddos-l7/src/config/panel.rs
 - enum PanelTheme [rename_all=snake_case] (L4): Dark | Oled | Light
@@ -458,13 +462,15 @@ Root is `DitchConfig`. Fields are `name: Type`; `[rename_all=...]` etc. are serd
 ## Cluster wire types (ditchddos-l7/src/cluster/wire.rs)
 
 - struct FileDigest (L11): {kind: FileKind, name: String, sha256: String}
-- struct NodeState (L18): {node_id: String, config_sha256: String, domains: usize, files: Vec<FileDigest>, reload_pending: bool, missing_certificates: Vec<String>, xdp_active: bool, accept: Option<Vec<SyncScope>>, applied: BTreeMap<SyncScope, String>, promoted: bool, held: Vec<SyncScope>, features: Vec<String>, version: Option<String>}
-- struct ConfigReply (L53): {changed: bool, held: Vec<SyncScope>}
-- struct UnbanReply (L60): {removed: bool}
-- struct FlushReply (L65): {removed: u64}
-- struct XdpNodeStatus (L70): {node_id: String, status: XdpStatus, limits_managed: bool, node_limits: Option<XdpLimitsOverride>}
-- struct ApiKeyChange (L92): {api_key: String}
-- struct XdpDrops (L98): {dropped: Option<Vec<PresetCount>>}
+- struct NodeState (L18): {node_id: String, config_sha256: String, domains: usize, files: Vec<FileDigest>, reload_pending: bool, missing_certificates: Vec<String>, xdp_active: bool, accept: Option<Vec<SyncScope>>, applied: BTreeMap<SyncScope, String>, promoted: bool, held: Vec<SyncScope>, features: Vec<String>, version: Option<String>, tls_expires_unix: Option<u64>, tls_renewable: bool, fetches_feeds: bool}
+- struct TlsRenewal (L75): {cert_pem: String, key_pem: String}
+- struct ConfigReply (L82): {changed: bool, held: Vec<SyncScope>}
+- struct UnbanReply (L89): {removed: bool}
+- struct FlushReply (L94): {removed: u64}
+- struct XdpNodeStatus (L99): {node_id: String, status: XdpStatus, limits_managed: bool, node_limits: Option<XdpLimitsOverride>}
+- struct ApiKeyChange (L121): {api_key: String}
+- struct XdpDrops (L127): {dropped: Option<Vec<PresetCount>>}
+- struct FeedsMode (L310): {fetch: bool}
 
 ## On-disk layout (ditchddos-l7/src/layout.rs, `DirectoryLayout`)
 

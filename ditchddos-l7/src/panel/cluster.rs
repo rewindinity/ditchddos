@@ -108,8 +108,38 @@ impl Panel {
         } else {
             Vec::new()
         };
+        // What the source manages of each domain it sent, for the domain pages.
+        let managed_domains: BTreeMap<&str, Vec<SyncScope>> = if receiving && !state.promoted {
+            let accepted: BTreeSet<SyncScope> = cluster.accept.iter().flatten().copied().collect();
+            let offered = state.offered.clone().unwrap_or_default();
+            config
+                .domains
+                .iter()
+                .map(|domain| domain.domain.as_str())
+                .filter_map(|name| {
+                    let key = normalize_domain(name);
+                    if !state.pushed_domains.contains(key.as_ref()) {
+                        return None;
+                    }
+                    let scopes: Vec<SyncScope> = match state.domain_scopes.get(key.as_ref()) {
+                        Some(own) => own.iter().copied().collect(),
+                        None => offered
+                            .intersection(&accepted)
+                            .copied()
+                            .filter(|scope| scope.is_domain_level())
+                            .collect(),
+                    };
+                    Some((name, scopes))
+                })
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
         Ok(json!({
             "node_id": config.node_id,
+            "version": env!("CARGO_PKG_VERSION"),
+            "source": state.source,
+            "managed_domains": managed_domains,
             "mode": self.context.mode,
             "api_key_set": cluster.api_key.is_some(),
             "api_bind": cluster.api_bind,
@@ -171,7 +201,8 @@ impl Panel {
                 Some(format!("Issued a join command for {added}")),
                 |config| {
                     let cluster = &mut config.cluster;
-                    key = cluster.api_key.get_or_insert(fresh).clone();
+                    let peer = cluster.peers.entry(added.clone()).or_default();
+                    key = peer.api_key.get_or_insert(fresh).clone();
                     cluster.tls = Some(tls);
                     if !cluster.worker_nodes.contains(&added) {
                         cluster.worker_nodes.push(added.clone());
@@ -233,8 +264,13 @@ impl Panel {
                     cluster.peer_scopes.remove(&url);
                 }
             }
+            let api_key = cluster
+                .peers
+                .get(&url)
+                .and_then(|peer| peer.api_key.clone());
             let peer = PeerOptions {
                 name: clean_name(profile.name),
+                api_key,
                 domains: profile.domains.map(|list| {
                     dedup(
                         &list
@@ -283,6 +319,37 @@ impl Panel {
         self.cluster_overview().await
     }
 
+    pub(super) async fn check_cluster_node(&self, url: &str) -> Result<serde_json::Value, Refusal> {
+        let url = url.trim();
+        let steps =
+            self.context.manager.diagnose(url).await.ok_or_else(|| {
+                Refusal::not_found(format!("{url} is not a node of this cluster"))
+            })?;
+        Ok(json!({ "url": url, "steps": steps }))
+    }
+
+    /// A new key for this node only; the others keep theirs.
+    pub(super) async fn rotate_cluster_node_key(
+        &self,
+        url: &str,
+    ) -> Result<serde_json::Value, Refusal> {
+        let url = url.trim().to_owned();
+        if !self
+            .context
+            .engine
+            .load()
+            .cluster
+            .worker_nodes
+            .contains(&url)
+        {
+            return Err(Refusal::not_found(format!(
+                "{url} is not a node of this cluster"
+            )));
+        }
+        self.rotate_node_keys(std::slice::from_ref(&url), false)
+            .await
+    }
+
     pub(super) async fn cluster_sync_now(&self) -> Result<serde_json::Value, Refusal> {
         self.context.manager.request_sync();
         self.activity
@@ -313,6 +380,14 @@ impl Panel {
                 reply(self.remove_cluster_node(&node).await)
             }
             (&Method::POST, ["cluster", "sync-now"]) => reply(self.cluster_sync_now().await),
+            (&Method::POST, ["cluster", "nodes", "check"]) => {
+                let node = query_param(req.uri(), "node").unwrap_or_default();
+                reply(self.check_cluster_node(&node).await)
+            }
+            (&Method::POST, ["cluster", "nodes", "rotate-key"]) => {
+                let node = query_param(req.uri(), "node").unwrap_or_default();
+                reply(self.rotate_cluster_node_key(&node).await)
+            }
             _ => reply(Err::<(), _>(Refusal::not_found("unknown route"))),
         }
     }
@@ -346,6 +421,7 @@ mod tests {
                 url.clone(),
                 PeerOptions {
                     name: Some("x".into()),
+                    api_key: None,
                     domains: Some(vec!["d.example".into()]),
                     domain_scopes: BTreeMap::new(),
                 },

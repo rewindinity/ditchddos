@@ -467,13 +467,34 @@ impl Panel {
     }
 
     /// Without a key there are no workers to tell, so one is simply generated.
+    /// A new key for every node, each its own, and a new one for this node's cluster API.
     pub(super) async fn rotate_api_key(&self) -> Result<serde_json::Value, Refusal> {
-        let new_key = random_hex(32).ok_or_else(|| Refusal::internal("no randomness available"))?;
+        let config = self.context.engine.snapshot();
+        let nodes = config.cluster.worker_nodes.clone();
+        // A node that takes pushes keeps the key its source gave it.
+        let own_too = config.cluster.accept.is_none();
+        self.rotate_node_keys(&nodes, own_too).await
+    }
+
+    pub(super) async fn rotate_node_keys(
+        &self,
+        nodes: &[String],
+        own_too: bool,
+    ) -> Result<serde_json::Value, Refusal> {
+        let fresh = || random_hex(32).ok_or_else(|| Refusal::internal("no randomness available"));
+        let mut keys = std::collections::BTreeMap::new();
+        for url in nodes {
+            keys.insert(url.clone(), fresh()?);
+        }
+        let own = if own_too { Some(fresh()?) } else { None };
         let _serialized = self.config_edits.lock().await;
-        let edit = self.context.engine.edit().await;
-        if edit.current().cluster.api_key.is_none() {
+        if keys.is_empty() {
+            let Some(own) = own else {
+                return Ok(json!({ "switched": true, "nodes": [] }));
+            };
+            let edit = self.context.engine.edit().await;
             let mut next = (*edit.current()).clone();
-            next.cluster.api_key = Some(new_key);
+            next.cluster.api_key = Some(own);
             edit.save(next).await.map_err(Refusal::internal)?;
             drop(edit);
             self.activity.record(
@@ -483,10 +504,8 @@ impl Panel {
             );
             return Ok(json!({ "switched": true, "nodes": [] }));
         }
-        // The rotation pushes to every worker first and takes the edit only to save.
-        drop(edit);
 
-        let (replies, switched) = self.context.manager.rotate_api_key(&new_key).await;
+        let (replies, switched) = self.context.manager.rotate_api_keys(keys, own).await;
         drop(_serialized);
         let nodes: Vec<serde_json::Value> = replies
             .into_iter()

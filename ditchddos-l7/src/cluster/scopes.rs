@@ -449,6 +449,8 @@ pub struct SyncState {
     pub offered: Option<BTreeSet<SyncScope>>,
     /// Domains the source sends other scopes for than the node's, as of the last push.
     pub domain_scopes: DomainScopes,
+    /// The source no longer sends feed files: this node fetches its feeds itself.
+    pub fetch_feeds: bool,
 }
 
 pub const SYNC_STATE_VERSION: u32 = 1;

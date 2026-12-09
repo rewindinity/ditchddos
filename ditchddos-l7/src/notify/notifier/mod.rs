@@ -131,6 +131,10 @@ struct NodeHealth {
     xdp_alerted: bool,
     telemetry_polls: u32,
     telemetry_alerted: bool,
+    held_alerted: bool,
+    /// The node's release when it was reported as differing from this one.
+    version_alerted: Option<String>,
+    tls_alerted: bool,
 }
 
 #[derive(Default)]

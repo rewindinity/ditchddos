@@ -196,6 +196,8 @@ export const api = {
   updateClusterNode: (profile) => request("PUT", "cluster/nodes", { json: profile }),
   removeClusterNode: (node) => request("DELETE", `cluster/nodes?node=${encodeURIComponent(node)}`),
   clusterSyncNow: () => request("POST", "cluster/sync-now"),
+  checkClusterNode: (node) => request("POST", `cluster/nodes/check?node=${encodeURIComponent(node)}`),
+  rotateClusterNodeKey: (node) => request("POST", `cluster/nodes/rotate-key?node=${encodeURIComponent(node)}`),
   syncState: () => request("GET", "cluster/sync"),
   promoteNode: (promoted) => request("POST", `cluster/sync/${promoted ? "promote" : "demote"}`),
   acceptHeldPush: (scopes) => request("POST", "cluster/sync/held", { json: { scopes } }),

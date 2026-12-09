@@ -11,6 +11,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use thiserror::Error;
 
+pub use client::CheckStep;
 pub use files::{FileKind, SyncedFileError, SyncedFiles};
 pub use manager::{ClusterManager, ClusterService, NodeReply, NodeStatus, ScopeStatus};
 pub(crate) use wire::sha256_hex;
@@ -84,6 +85,12 @@ pub enum ClusterError {
 
     #[error("refusing to replace {domains} domains on the node with a config that has none")]
     EmptyConfigRefused { domains: usize },
+}
+
+/// When the first certificate of a PEM chain stops being valid.
+#[must_use]
+pub fn tls_expires_unix(pem: &[u8]) -> Option<u64> {
+    tls::pem_expires_unix(pem)
 }
 
 /// Whether the panel could reach a worker at this URL.

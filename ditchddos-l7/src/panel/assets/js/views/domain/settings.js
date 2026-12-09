@@ -4,6 +4,7 @@ import { dateTime } from "../../format.js";
 import { button, confirmDialog, field, input, notice, section, select, toast, toggle, typeToConfirm } from "../../ui.js";
 import { changesTable } from "../backup.js";
 import { domainSection } from "../underattack.js";
+import { domainClusterSection } from "../clusters.js";
 import { domainEditor, domainsChanged } from "./common.js";
 import { t } from "../../i18n.js";
 
@@ -98,6 +99,7 @@ export async function render(root, { domain: name }) {
           }, t("Protect this domain"), domain.waf.paused ? t("Paused: save to resume.") : t("On: every rule applies.")),
         ),
         domainSection(domain, touch),
+        domainClusterSection(name),
         backupSection(name),
         el(
           "section.section.danger-zone",

@@ -1,14 +1,43 @@
 import { ApiError, api } from "../api.js";
 import { el } from "../dom.js";
-import { ago } from "../format.js";
+import { ago, dateTime } from "../format.js";
 import {
   button, confirmDialog, copyButton, empty, field, formDialog, header, infoDialog, input, notice,
-  numberInput, panel, pill, section, segmented, skeleton, toast,
+  numberInput, panel, pill, section, segmented, select, skeleton, toast,
 } from "../ui.js";
 import { t } from "../i18n.js";
 import { SCOPES, previewDialog, receiverSection, scopeName, scopePicker, scopeStates } from "./edgesync.js";
 
-const DOMAIN_SCOPES = ["domains", "domain_backends", "waf", "under_attack", "certificates"];
+export const DOMAIN_SCOPES = ["domains", "domain_backends", "waf", "under_attack", "certificates"];
+
+const STEPS = {
+  settings: () => t("Settings"),
+  address: () => t("Address"),
+  connect: () => t("Connection"),
+  tls: () => t("Certificates"),
+  api: () => t("API key"),
+  version: () => t("Release"),
+  receiving: () => t("Receiving"),
+};
+const STEP_PILLS = { ok: "good", warning: "warn", failed: "bad", skipped: "idle" };
+
+async function checkDialog(node) {
+  const result = await api.checkClusterNode(node.url);
+  infoDialog(
+    t("Connection to {node}", { node: node.name ?? node.url }),
+    el(
+      "ul.check-steps",
+      result.steps.map((step) => el(
+        "li",
+        pill(STEP_PILLS[step.state] ?? "idle", STEPS[step.step]?.() ?? step.step),
+        el("span", step.detail),
+      )),
+    ),
+    result.steps.every((step) => step.state !== "failed")
+      ? el("p.hint", t("This node reaches it and it takes this node's key."))
+      : el("p.hint", t("The first failed step is what to fix; the steps after it were not tried.")),
+  );
+}
 
 function nodeState(status) {
   if (!status) return pill("idle", t("Not synced yet"));
@@ -18,7 +47,7 @@ function nodeState(status) {
 }
 
 function summary(node) {
-  if (!node.scopes) return t("The whole configuration");
+  if (!node.scopes) return t("The whole configuration (outdated)");
   const what = node.scopes.length === SCOPES.length
     ? t("Every kind of setting")
     : node.scopes.map(scopeName).join(", ");
@@ -136,12 +165,13 @@ function nodeEditor(node, domains, reload) {
 
   function draw() {
     body.replaceChildren(
-      segmented(draft.whole ? "whole" : "chosen", [
+      // Only a node that still gets the whole configuration sees that choice, to leave it.
+      node.scopes ? "" : segmented(draft.whole ? "whole" : "chosen", [
         ["chosen", t("Chosen settings")],
-        ["whole", t("The whole configuration")],
+        ["whole", t("The whole configuration (outdated)")],
       ], (value) => { draft.whole = value === "whole"; draw(); }, t("What it gets")),
       draft.whole
-        ? el("p.hint", t("As a worker from before this page: it takes everything shared and keeps no domains of its own. Choose settings to let it keep them."))
+        ? notice("warn", t("Outdated way of syncing"), t("The node takes everything shared and keeps no domains of its own, and a later release drops this. Choose settings instead: with every kind ticked it gets the same."))
         : [
             scopePicker(draft.scopes, t("Kinds of settings")),
             segmented(draft.everyDomain ? "every" : "chosen", [
@@ -194,6 +224,8 @@ function nodeCard(node, domains, reload) {
     node.name ? el("span.mono", node.url) : "",
     status?.node_id ? el("span", t("Node {node_id}", { node_id: status.node_id })) : "",
     status?.version ? el("span", `v${status.version}`) : "",
+    status?.tls_expires_unix ? el("span", t("Certificate valid until {date}", { date: dateTime(status.tls_expires_unix) })) : "",
+    status?.fetches_feeds ? el("span", t("Fetches its feeds itself")) : "",
     el("span", t("Last in sync {when}", { when: ago(status?.last_success_unix_secs) })),
   ].filter(Boolean);
   const problems = [
@@ -215,6 +247,20 @@ function nodeCard(node, domains, reload) {
         "div.row-actions",
         button(t("Choose what it gets"), toggleEditor, { name: "bx-slider-alt" }),
         node.scopes ? button(t("Preview"), () => previewDialog(node.url), { name: "bx-show" }) : "",
+        button(t("Check connection"), () => checkDialog(node), { name: "bx-pulse" }),
+        button(t("New key for this node"), async () => {
+          const sure = await confirmDialog({
+            title: t("Give {node} a new key?", { node: node.name ?? node.url }),
+            body: t("The node gets a new key of its own first; the old one stops working on it. The other nodes keep theirs."),
+            action: t("New key"),
+            danger: false,
+          });
+          if (!sure) return;
+          const result = await api.rotateClusterNodeKey(node.url);
+          if (result.switched) toast(t("{node} uses its new key", { node: node.name ?? node.url }));
+          else toast(t("The key was not changed: {nodes}", { nodes: result.nodes.filter((one) => one.error).map((one) => one.error).join(", ") }), "bad");
+          await reload();
+        }, { kind: "quiet", name: "bx-key" }),
         button(t("New join command"), async () => {
           commandDialog(await issueCommand({ address: node.url, name: node.name ?? undefined }));
           await reload();
@@ -222,7 +268,7 @@ function nodeCard(node, domains, reload) {
         button(t("Remove"), async () => {
           const sure = await confirmDialog({
             title: t("Remove {node}?", { node: node.name ?? node.url }),
-            body: t("It keeps what it has and stops getting changes from this node."),
+            body: t("It keeps what it has and stops getting changes from this node, and its key stops working. To turn it into a node of its own, run sudo ditchddos cluster leave on it and restart its service."),
             action: t("Remove"),
           });
           if (!sure) return;
@@ -248,14 +294,14 @@ function advancedSection(overview, reload) {
   const rotate = async () => {
     const sure = await confirmDialog({
       title: t("Rotate the cluster API key?"),
-      body: t("A new key goes to every worker first. If any worker refuses it, the others get the old key back and nothing changes."),
+      body: t("Every node gets a new key of its own first. If any node refuses it, the others get their old key back and nothing changes."),
       action: t("Rotate key"),
       danger: false,
     });
     if (!sure) return;
     const result = await api.rotateApiKey();
     const failed = result.nodes.filter((node) => node.error);
-    if (result.switched) toast(t("Every node now uses the new API key"));
+    if (result.switched) toast(t("Every node now uses a new key of its own"));
     else toast(t("The key was not rotated: {nodes}", { nodes: failed.map((node) => `${node.node} (${node.error})`).join(", ") }), "bad");
     await reload();
   };
@@ -285,8 +331,8 @@ function advancedSection(overview, reload) {
       await reload();
     }, { kind: "primary", name: "bx-save" }),
     el("h3.subhead", t("API key")),
-    el("p.hint", overview.api_key_set ? t("A key is set. It never leaves the nodes.") : t("No key is set, so workers cannot be managed.")),
-    button(overview.api_key_set ? t("Rotate the API key") : t("Generate an API key"), rotate, { name: "bx-key" }),
+    el("p.hint", t("Each node has a key of its own, so one node's key opens no other. Keys never leave the nodes.")),
+    button(t("New keys for every node"), rotate, { name: "bx-key" }),
   );
 }
 
@@ -338,4 +384,82 @@ export async function render(root) {
   );
   await reload();
   return null;
+}
+
+// The domain's place in the cluster, for its settings page: which nodes get it and what of it, or,
+// on a node that takes pushes, what its source manages. Empty without access to the cluster.
+export function domainClusterSection(name) {
+  const slot = el("div");
+  const draw = async () => {
+    let overview;
+    try {
+      overview = await api.cluster();
+    } catch {
+      return;
+    }
+    const managed = overview.managed_domains?.[name];
+    const parts = [];
+    if (managed) {
+      parts.push(notice(
+        "info",
+        t("Managed by {source}", { source: overview.source }),
+        managed.length
+          ? t("{scopes} of this domain follow {source}: change them there. The rest is this node's.", { scopes: managed.map(scopeName).join(", "), source: overview.source })
+          : t("The domain came from {source}, which sends nothing of it that this node takes.", { source: overview.source }),
+      ));
+    } else if (overview.source && overview.own_domains?.includes(name)) {
+      parts.push(el("p.hint", t("This domain is this node's own: {source} never changes it.", { source: overview.source })));
+    }
+    if (overview.nodes.length) {
+      parts.push(...overview.nodes.map((node) => domainNodeRow(node, name, overview.domains, draw)));
+    }
+    if (parts.length === 0) {
+      slot.replaceChildren();
+      return;
+    }
+    slot.replaceChildren(section(
+      t("Cluster"),
+      overview.nodes.length ? t("Which nodes get this domain and what of it. Saved at once, for that node only.") : t("Where this domain's settings come from."),
+      ...parts,
+    ));
+  };
+  draw();
+  return slot;
+}
+
+function domainNodeRow(node, name, domains, redraw) {
+  const label = node.name ?? node.url;
+  if (!node.scopes) {
+    return el("div.cluster-domain-node", el("strong", label), el("p.hint", t("Gets the whole configuration, every domain with it.")));
+  }
+  const gets = !node.domains || node.domains.includes(name);
+  const own = node.domain_scopes?.[name];
+  const chosen = [...(own ?? DOMAIN_SCOPES.filter((scope) => node.scopes.includes(scope)))];
+  const draft = { gets, mode: own ? "own" : "node" };
+  const pickers = el("div");
+  const save = async () => {
+    let list = node.domains;
+    if (!draft.gets) list = (node.domains ?? domains).filter((other) => other !== name);
+    else if (list && !list.includes(name)) list = [...list, name];
+    const domainScopes = { ...(node.domain_scopes ?? {}) };
+    if (draft.gets && draft.mode === "own") domainScopes[name] = chosen;
+    else delete domainScopes[name];
+    await api.updateClusterNode({ url: node.url, name: node.name ?? null, scopes: node.scopes, domains: list, domain_scopes: domainScopes });
+    toast(t("Saved what {node} gets", { node: label }));
+    await redraw();
+  };
+  const drawPickers = () => pickers.replaceChildren(
+    draft.gets
+      ? select(draft.mode, [["node", t("What the node gets for every domain")], ["own", t("Only chosen settings")]], (value) => { draft.mode = value; drawPickers(); })
+      : "",
+    draft.gets && draft.mode === "own" ? el("div.scope-picker", checkboxes(DOMAIN_SCOPES, chosen, scopeName)) : "",
+  );
+  drawPickers();
+  return el(
+    "div.cluster-domain-node",
+    el("strong", label),
+    el("label.checkbox", el("input", { type: "checkbox", checked: gets, onchange: (event) => { draft.gets = event.target.checked; drawPickers(); } }), t("Gets this domain")),
+    pickers,
+    el("div.row-actions", button(t("Save for {node}", { node: label }), save, { name: "bx-save" })),
+  );
 }

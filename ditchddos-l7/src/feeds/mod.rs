@@ -80,12 +80,24 @@ fn unix_now() -> u64 {
     crate::challenge::unix_now()
 }
 
-/// A worker never runs a feed that its panel fetches, and a panel-only node has no use for its
-/// own copy when every node fetches for itself.
+/// Set on a node whose source stopped sending feed files, so that it fetches them itself.
+static FETCHED_FOR_SOURCE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_fetched_for_source(fetch: bool) {
+    FETCHED_FOR_SOURCE.store(fetch, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn fetched_for_source() -> bool {
+    FETCHED_FOR_SOURCE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A worker never runs a feed that its panel fetches and sends, and a panel-only node has no use
+/// for its own copy when every node fetches for itself.
 #[must_use]
 pub fn fetches_here(config: &DitchConfig, mode: OperatingMode) -> bool {
     match config.feeds.fetch_on {
-        FetchOn::Panel => mode.runs_panel(),
+        FetchOn::Panel => mode.runs_panel() || (mode.runs_waf() && fetched_for_source()),
         FetchOn::EachNode => mode.runs_waf(),
     }
 }
@@ -117,6 +129,12 @@ pub fn sync_exclusions(config: &DitchConfig) -> HashSet<(FileKind, String)> {
     if config.feeds.fetch_on != FetchOn::EachNode {
         return HashSet::new();
     }
+    feed_files(config)
+}
+
+/// Every file a feed writes, whichever node fetches it.
+#[must_use]
+pub fn feed_files(config: &DitchConfig) -> HashSet<(FileKind, String)> {
     let mut files: HashSet<(FileKind, String)> = resolved_sources(&config.feeds)
         .into_iter()
         .filter(|source| !source.format.is_country_database())

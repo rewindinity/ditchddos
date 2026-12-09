@@ -132,6 +132,12 @@ pub enum ClusterCommand {
     /// writes the cluster certificates and key, and takes pushes from it after a restart. Reads
     /// the token from standard input when it is not given, which keeps it out of the process list.
     Join { token: Option<String> },
+    /// Stops taking pushes: removes the cluster API settings and the join certificates. The
+    /// domains the source sent stay as this node's own, unless `--remove-domains`.
+    Leave {
+        #[arg(long)]
+        remove_domains: bool,
+    },
 }
 
 fn role_mode(raw: &str) -> Result<crate::config::RoleMode, String> {

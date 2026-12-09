@@ -21,6 +21,7 @@ tokens that really need it.
 | `GET /api/cluster` | `system: read` |
 | `POST /api/cluster/nodes`, `PUT /api/cluster/nodes`, `DELETE /api/cluster/nodes?node=URL` | `system: write` |
 | `POST /api/cluster/sync-now` | `system: write` |
+| `POST /api/cluster/nodes/check?node=URL`, `POST /api/cluster/nodes/rotate-key?node=URL` | `system: write` |
 
 The `PUT` routes reply with the body of `GET /api/settings/node`.
 
@@ -155,7 +156,7 @@ its source did not send) and `nodes`:
 { "url": "https://10.0.0.2:9443", "name": "backup-de",
   "scopes": ["domains", "waf", "certificates"], "domains": null,
   "domain_scopes": { "panel.example.com": ["waf", "certificates"] },
-  "status": { "reachable": true, "in_sync": false, "refused": ["bitwire_inbound.cidr: …"],
+  "status": { "reachable": true, "in_sync": false, "tls_expires_unix": 1795000000, "fetches_feeds": true, "refused": ["bitwire_inbound.cidr: …"],
               "version": "0.0.5", "node_id": "edge-de", "last_success_unix_secs": 1763290800,
               "error": "bitwire_inbound.cidr: …", "warnings": [], "scopes": [] } }
 ```
@@ -191,6 +192,25 @@ is not in the cluster, `422` an empty `scopes` list or another scope for a domai
 ## `DELETE /api/cluster/nodes?node=URL`
 
 Stops pushing to the node, which keeps what it has. Reply: the body of `GET /api/cluster`.
+
+## `POST /api/cluster/nodes/check?node=URL`
+
+Reaches the node step by step and stops at the first step that fails:
+
+```json
+{ "url": "https://10.0.0.2:9443", "steps": [
+  { "step": "address", "state": "ok", "detail": "10.0.0.2" },
+  { "step": "connect", "state": "ok", "detail": "port 9443 answers" },
+  { "step": "tls", "state": "failed", "detail": "the node's certificate was made for another address than 10.0.0.2: …" } ] }
+```
+
+Steps: `address`, `connect`, `tls`, `api`, `version`, `receiving`; states `ok`, `warning`, `failed`,
+`skipped`. Errors: `404` a node that is not in the cluster.
+
+## `POST /api/cluster/nodes/rotate-key?node=URL`
+
+Gives that node a new key of its own; the others keep theirs. Reply as for
+`POST /api/settings/cluster/rotate-key`, which now gives every node a new key of its own.
 
 ## `POST /api/cluster/sync-now`
 

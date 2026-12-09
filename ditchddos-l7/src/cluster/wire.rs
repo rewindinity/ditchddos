@@ -45,10 +45,39 @@ pub struct NodeState {
     /// The release the node runs; `None` from one that predates it.
     #[serde(default)]
     pub version: Option<String>,
+    /// When the certificate of the node's cluster API stops being valid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_expires_unix: Option<u64>,
+    /// The certificate came with a join command, so the panel may renew it.
+    #[serde(default)]
+    pub tls_renewable: bool,
+    /// The node fetches feed files for itself, for a source that sends `fetch_feeds`.
+    #[serde(default)]
+    pub fetches_feeds: bool,
 }
 
 /// The node takes `domain_scopes` with a scoped push.
 pub const FEATURE_DOMAIN_SCOPES: &str = "domain_scopes";
+/// The node takes a renewed certificate on `PUT tls`.
+pub const FEATURE_TLS_RENEW: &str = "tls_renew";
+/// The node fetches feeds itself when a push carries `fetch_feeds=1`.
+pub const FEATURE_FETCH_FEEDS: &str = "fetch_feeds";
+
+impl NodeState {
+    #[must_use]
+    pub fn has(&self, feature: &str) -> bool {
+        self.features.iter().any(|offered| offered == feature)
+    }
+}
+
+/// A new certificate for the node's cluster API, issued by the panel's CA. No `Debug`: it holds
+/// the private key.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TlsRenewal {
+    pub cert_pem: String,
+    pub key_pem: String,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigReply {
@@ -275,4 +304,11 @@ mod tests {
             config_fingerprint(&changed).expect("changed")
         );
     }
+}
+
+/// Whether the node fetches feed files itself, as `PUT feeds/mode` sets it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FeedsMode {
+    pub fetch: bool,
 }

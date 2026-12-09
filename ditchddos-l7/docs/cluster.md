@@ -35,21 +35,36 @@ sudo systemctl restart ditchddos
 ```
 
 Run both on the other node, which must be installed and set up already, and let the main node
-through to the port there. The token holds the cluster key, the cluster CA and a server certificate
-for that address with its private key, so it works for 24 hours and should not be shared; **New join
-command** issues another at any time. The panel keeps the CA in `certs/cluster/` (`ca.pem`, `ca.key`,
+through to the port there. The token holds the node's own API key, the cluster CA and a server
+certificate for that address with its private key, so it works for 24 hours and should not be
+shared; **New join command** issues another at any time, with the same key. The panel keeps the CA in `certs/cluster/` (`ca.pem`, `ca.key`,
 `panel-client.pem`, `panel-client.key`, the same files the setup's "generate the cluster CA" writes);
 the joined node writes `certs/cluster/join-ca.pem`, `join-node.pem` and `join-node.key`, and sets
 `cluster.api_key`, `api_bind`, `tls` and, when it had none, `accept` with every scope. Nothing else
 of its configuration changes. A main node with cluster certificates of its own is asked before the
 panel replaces them with ones it manages; nodes that trust only the old CA then join again.
 
+Every node has a key of its own (`cluster.peers.<url>.api_key`; a node without one still gets
+`cluster.api_key`), so one node's key opens no other: removing a node cuts it off, and **New key for
+this node** changes one key without touching the rest. **New keys for every node** gives each node a
+new key, and this node a new `cluster.api_key` unless it takes pushes itself (its source owns that
+key). If any node refuses, the others get their old keys back.
+
+Certificates the panel issues are valid for a year. From 60 days before the end, each sync round
+gives a node a new certificate, which it serves from the next connection on without a restart, and
+renews the panel's own client certificate. A node with a certificate of its own, or one before
+v0.0.5, is reported from 30 days before the end: issue a new join command for it.
+
+**Check connection** goes through reaching the node step by step (address, port, certificates, key,
+release) and stops at the first that fails, with what to do about it, such as a certificate made for
+another address or a firewall that drops the port.
+
 Each node card shows its state (`In sync`, `Out of sync`, `Partly synced` when the node took the
 configuration but refused some item, such as a file, which is listed, and `Unreachable`), its release
 and what it gets. **Choose what it gets** sets, per node:
 
-- the kinds of settings (scopes, below), or the whole configuration as for a worker from before
-  scopes, which then keeps no domains of its own;
+- the kinds of settings (scopes, below). A node that still gets the whole configuration, as a worker
+  from before scopes, is marked outdated and can be switched; new nodes always get scopes;
 - every domain, or only chosen ones. A domain the node took from here and no longer gets is removed
   there; its own domains stay;
 - under **Settings of single domains**, domains that get other domain scopes than the node's, such as
@@ -69,6 +84,29 @@ These choices live in `cluster.peer_scopes` (the scopes, by node URL) and `clust
     "domain_scopes": { "panel.example.com": ["waf", "certificates"] } } }
 }
 ```
+
+A domain's **Settings** page has the same choices for that one domain: which nodes get it and
+whether a node gets only some of its settings. On a receiving node it says what the source manages
+of that domain, and the domain list marks each domain as synced or the node's own.
+
+## Leaving a cluster
+
+```sh
+sudo ditchddos cluster leave            # the domains the source sent become this node's own
+sudo ditchddos cluster leave --remove-domains
+sudo systemctl restart ditchddos
+```
+
+The node stops taking pushes: its cluster API settings and the join certificate go, ACME runs for
+every domain again, and nothing else changes. Remove it in the source's panel as well.
+
+## Feeds on each node
+
+A node on v0.0.5 or later fetches the feeds of its configuration itself (IP lists, countries, ASNs),
+on the schedule the source sets, instead of getting the files: the first sync round switches it over,
+and from then on the source sends no feed files to it and removes none there. A feed the source adds
+is fetched there as soon as the configuration arrives. The node card shows "Fetches its feeds itself",
+and the Feeds pages of the source list each node's runs. Older nodes keep getting the files.
 
 ## Domains of the node's own
 
@@ -112,5 +150,11 @@ editable, ACME runs there again, and pushes from the old source wait for review 
 A worker that predates scopes still receives the whole configuration, as before. With `cluster.tls`
 used both ways, the certificate needs both the server and the client usage.
 
-Feed files the main node fetches, such as bitwire's lists of several million networks, are pushed as
-they are: a node takes up to 6 million networks per file, as many as a feed may hold.
+An older node that still gets feed files takes up to 6 million networks per file, as many as a feed
+may hold, so large lists such as bitwire's arrive whole.
+
+## Alerts
+
+Besides `node_down` (a node unreachable or out of sync), the `cluster_sync` event reports a push that
+waits for review on a node, a node that runs another release, and a node's cluster certificate that
+ends within 30 days and cannot be renewed. Each is sent once, and again once resolved.

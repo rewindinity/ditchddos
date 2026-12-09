@@ -1,6 +1,9 @@
 use super::{ApiState, Done, MAX_CONFIG_BYTES};
 use crate::cluster::files::{FileKind, SyncedFileError, SyncedFiles};
-use crate::cluster::wire::{ApiKeyChange, ConfigReply, NodeState, config_fingerprint};
+use crate::cluster::wire::{
+    ApiKeyChange, ConfigReply, FEATURE_DOMAIN_SCOPES, FEATURE_FETCH_FEEDS, FEATURE_TLS_RENEW,
+    FeedsMode, NodeState, TlsRenewal, config_fingerprint,
+};
 use crate::config::{DitchConfig, MIN_CLUSTER_API_KEY_BYTES, SyncScope, TlsCertConfig};
 use crate::config::{DomainConfig, normalize_domain};
 use crate::config_check::validate_config;
@@ -55,14 +58,18 @@ impl ApiState {
     pub(super) async fn state(&self) -> Result<NodeState, Refusal> {
         let files = self.on_files(|files| files.manifest()).await?;
         let config = self.context.engine.snapshot();
-        let own_feeds = crate::feeds::sync_exclusions(&config);
+        let sync =
+            crate::cluster::scopes::SyncState::load(&self.context.layout.cluster_sync_file());
+        let own_feeds = if sync.fetch_feeds {
+            crate::feeds::feed_files(&config)
+        } else {
+            crate::feeds::sync_exclusions(&config)
+        };
         let files = files
             .into_iter()
             .filter(|file| !own_feeds.contains(&(file.kind, file.name.clone())))
             .collect();
 
-        let sync =
-            crate::cluster::scopes::SyncState::load(&self.context.layout.cluster_sync_file());
         Ok(NodeState {
             node_id: config.node_id.clone(),
             config_sha256: config_fingerprint(&config).map_err(Refusal::internal)?,
@@ -83,8 +90,23 @@ impl ApiState {
                 .as_ref()
                 .map(|held| held.scopes.clone())
                 .unwrap_or_default(),
-            features: vec![crate::cluster::wire::FEATURE_DOMAIN_SCOPES.to_string()],
+            features: [
+                FEATURE_DOMAIN_SCOPES,
+                FEATURE_TLS_RENEW,
+                FEATURE_FETCH_FEEDS,
+            ]
+            .map(str::to_owned)
+            .to_vec(),
             version: Some(env!("CARGO_PKG_VERSION").to_string()),
+            tls_expires_unix: self
+                .identity
+                .as_ref()
+                .and_then(|identity| identity.expires_unix()),
+            tls_renewable: self.identity.as_ref().is_some_and(|identity| {
+                let (cert, key) = identity.paths();
+                crate::cluster::join::is_join_pair(self.context.layout.base_dir(), cert, key)
+            }),
+            fetches_feeds: sync.fetch_feeds,
         })
     }
 
@@ -322,6 +344,54 @@ impl ApiState {
             .await;
         self.context.error_pages.reload(config).await;
         self.reload_pending.store(false, Ordering::SeqCst);
+        Ok(Done {})
+    }
+
+    /// From now on the source sends no feed files, and this node fetches its feeds itself.
+    pub(super) async fn put_feeds_mode(&self, body: Incoming) -> Result<Done, Refusal> {
+        let bytes = read_body(body, 1024).await?;
+        let mode: FeedsMode = serde_json::from_slice(&bytes).map_err(Refusal::bad_request)?;
+        let _serialized = self.mutations.lock().await;
+        let path = self.context.layout.cluster_sync_file();
+        tokio::task::spawn_blocking(move || {
+            let mut state = crate::cluster::scopes::SyncState::load(&path);
+            state.fetch_feeds = mode.fetch;
+            state.save(&path)
+        })
+        .await
+        .map_err(Refusal::internal)?
+        .map_err(Refusal::internal)?;
+        crate::feeds::set_fetched_for_source(mode.fetch);
+        if let Some(feeds) = &self.context.watch.feeds {
+            feeds.wake();
+        }
+        info!(fetch = mode.fetch, "Feeds are now fetched on this node");
+        Ok(Done {})
+    }
+
+    /// Only over the pair a join command wrote: a certificate the operator manages is theirs.
+    pub(super) async fn put_tls(&self, body: Incoming) -> Result<Done, Refusal> {
+        let bytes = read_body(body, 64 * 1024).await?;
+        let renewal: TlsRenewal = serde_json::from_slice(&bytes).map_err(Refusal::bad_request)?;
+        let Some(identity) = self.identity.clone() else {
+            return Err(Refusal::new(
+                StatusCode::CONFLICT,
+                "the cluster API of this node runs without TLS",
+            ));
+        };
+        let (cert, key) = identity.paths();
+        if !crate::cluster::join::is_join_pair(self.context.layout.base_dir(), cert, key) {
+            return Err(Refusal::new(
+                StatusCode::CONFLICT,
+                "this node uses a cluster certificate of its own; renew it by hand",
+            ));
+        }
+        let _serialized = self.mutations.lock().await;
+        tokio::task::spawn_blocking(move || identity.replace(&renewal.cert_pem, &renewal.key_pem))
+            .await
+            .map_err(Refusal::internal)?
+            .map_err(Refusal::unprocessable)?;
+        info!("Switched to the cluster certificate the panel renewed");
         Ok(Done {})
     }
 

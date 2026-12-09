@@ -23,6 +23,22 @@ the panel) before updating.
   domain it sends, not only those with `sync_to_workers`, and only the ACME certificates of the
   domains it sends. A worker that takes the whole configuration still gets custom certificates
   only with `sync_to_workers`.
+- To v0.0.5: every node gets a cluster API key of its own (`cluster.peers.<url>.api_key`). Nodes
+  joined before keep the shared `cluster.api_key` until **New keys for every node** on the Clusters
+  page gives each its own. Backups redact these keys like the shared one.
+- To v0.0.5: cluster certificates the panel issues are valid for a year (825 days before) and are
+  renewed by the panel 60 days before they end, without a restart; nodes need v0.0.5 for that.
+  Certificates issued before keep their dates and are renewed the same way once they near the end.
+- To v0.0.5: nodes on v0.0.5 fetch their feeds themselves; the source switches each one over on the
+  first round and stops sending it feed files. Let the nodes reach the feed sources (the same URLs
+  the main node fetches). `feeds.fetch_on` still applies to nodes before v0.0.5.
+- To v0.0.5: the notification event `cluster_sync` is new. Webhooks with an explicit `events` list do
+  not get it until it is ticked in Notifications.
+- To v0.0.5: `ditchddos cluster leave [--remove-domains]` turns a receiving node back into one of its
+  own. New panel routes `POST /api/cluster/nodes/check` and `POST /api/cluster/nodes/rotate-key`
+  need `system: write`.
+- To v0.0.5: a node that gets the whole configuration (no `peer_scopes` entry) is marked outdated on
+  the Clusters page; it keeps working, and a later major release may drop it.
 - To v0.0.5: a node takes a pushed IP set file of up to 6 million networks, as many as a feed may
   hold, so large feeds such as bitwire's no longer fail with "has no valid entries" and leave the
   node "Not syncing". The worker has to run v0.0.5 for this.

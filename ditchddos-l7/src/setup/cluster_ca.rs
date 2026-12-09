@@ -8,7 +8,11 @@ use std::path::{Path, PathBuf};
 
 pub(crate) const CLUSTER_DIR: &str = "certs/cluster";
 const CA_VALID_DAYS: i64 = 3650;
-const LEAF_VALID_DAYS: i64 = 825;
+/// A year, renewed by the panel from [`RENEW_BEFORE_SECS`] before the end.
+const LEAF_VALID_DAYS: i64 = 365;
+/// The panel renews a node's certificate, and its own client certificate, this long before
+/// either expires.
+pub(crate) const RENEW_BEFORE_SECS: u64 = 60 * 24 * 60 * 60;
 
 /// The files written, relative to the base directory, and the panel's settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -231,6 +235,36 @@ pub(crate) fn ensure_managed(base: &Path) -> Result<ClusterTlsConfig, String> {
         write(base, &client.1, &key)?;
     }
     Ok(managed)
+}
+
+/// Issues the panel's client certificate again when it ends within [`RENEW_BEFORE_SECS`].
+/// Returns whether it did; `Ok(false)` for a panel whose cluster TLS this module does not keep.
+pub(crate) fn renew_panel_client(
+    tls: &ClusterTlsConfig,
+    base: &Path,
+    now_unix: u64,
+) -> Result<bool, String> {
+    if !is_managed(tls, base) {
+        return Ok(false);
+    }
+    let dir = PathBuf::from(CLUSTER_DIR);
+    let cert_path = dir.join(format!("{PANEL_STEM}.pem"));
+    let expires = std::fs::read(base.join(&cert_path))
+        .ok()
+        .and_then(|pem| crate::cluster::tls_expires_unix(&pem));
+    if expires.is_some_and(|expires| expires > now_unix + RENEW_BEFORE_SECS) {
+        return Ok(false);
+    }
+    let (_, issuer) = load_issuer(base)?.ok_or_else(|| "the cluster CA is gone".to_string())?;
+    let (cert, key) = leaf(
+        &issuer,
+        "DitchDDoS panel-client",
+        vec!["ditchddos-panel".to_string()],
+        ExtendedKeyUsagePurpose::ClientAuth,
+    )?;
+    write(base, &dir.join(format!("{PANEL_STEM}.key")), &key)?;
+    write(base, &cert_path, &cert)?;
+    Ok(true)
 }
 
 /// What a joining node needs, in memory only: its key never rests on this node.

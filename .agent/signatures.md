@@ -219,19 +219,23 @@ L14 impl OperatingMode
 L37 struct CliArgs
 L77 enum Command
 L123 enum ClusterCommand
-L158 struct SetupArgs
-L230 enum UnderAttackAction
-L260 enum AdminCommand
-L276 enum FeedsCommand
-L283 enum CertCommand
-L289 impl From<crate::config::RoleMode> for OperatingMode
-L310 impl CliArgs
-  L312 const fn names_a_mode(&self) -> bool
-  L317 fn adopt_role(&mut self, role: Option<crate::config::RoleConfig>)
-  L332 const fn operating_mode(&self) -> OperatingMode
-  L344 const fn requires_xdp(&self) -> bool
-  L352 fn base_dir(&self) -> &Path
-  L357 fn config_path(&self) -> PathBuf
+L164 struct SetupArgs
+L236 enum UnderAttackAction
+L266 enum AdminCommand
+L282 enum FeedsCommand
+L289 enum CertCommand
+L295 impl From<crate::config::RoleMode> for OperatingMode
+L316 impl CliArgs
+  L318 const fn names_a_mode(&self) -> bool
+  L323 fn adopt_role(&mut self, role: Option<crate::config::RoleConfig>)
+  L338 const fn operating_mode(&self) -> OperatingMode
+  L350 const fn requires_xdp(&self) -> bool
+  L358 fn base_dir(&self) -> &Path
+  L363 fn config_path(&self) -> PathBuf
+
+### ditchddos-l7/src/cluster/client.rs
+L659 struct CheckStep
+L719 (crate) fn explain(err: &ClusterError, host: &str, port: u16) -> Option<String>
 
 ### ditchddos-l7/src/cluster/files.rs
 L20 (crate) const GZIP_ABOVE_BYTES: usize
@@ -263,68 +267,73 @@ L576 (crate) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()>
 ### ditchddos-l7/src/cluster/join.rs
 L14 const JOIN_VALID_SECS: u64
 L15 const DEFAULT_PORT: u16
-L23 struct JoinToken
-L36 impl JoinToken
-  L38 fn encode(&self) -> String
-  L45 fn decode(raw: &str, now_unix: u64) -> Result<Self, String>
-L73 fn node_url(address: &str, port: Option<u16>) -> Result<(String, String), String>
-L104 fn bind_for(url: &str) -> String
-L119 struct Joined
-L131 fn apply(config: &mut DitchConfig, base: &Path, token: &JoinToken) -> Result<Joined, String>
+L24 fn is_join_pair(base: &Path, cert: &Path, key: &Path) -> bool
+L35 struct JoinToken
+L48 impl JoinToken
+  L50 fn encode(&self) -> String
+  L57 fn decode(raw: &str, now_unix: u64) -> Result<Self, String>
+L85 fn node_url(address: &str, port: Option<u16>) -> Result<(String, String), String>
+L116 fn bind_for(url: &str) -> String
+L131 struct Joined
+L143 fn apply(config: &mut DitchConfig, base: &Path, token: &JoinToken) -> Result<Joined, String>
+L177 struct Left
+L192 fn leave(config: &mut DitchConfig, base: &Path, state: &super::scopes::SyncState, remove_domains: bool) -> Result<Left, String>
 
 ### ditchddos-l7/src/cluster/manager/calls.rs
-L16 impl ClusterManager
-  L81 async fn simulation(&self, url: &str) -> Result<crate::simulation::Status, String>
-  L89 async fn start_simulation(&self, url: &str, request: &crate::simulation::RemoteRequest) -> Result<(), String>
-  L101 async fn abort_simulation(&self, url: &str) -> Result<bool, String>
-  L108 async fn bans(&self, limit: usize) -> Vec<NodeReply<BanList>>
-  L114 async fn unban(&self, ip: IpAddr) -> Vec<NodeReply<UnbanReply>>
-  L119 async fn purge_cache(&self, domain: &str) -> Vec<NodeReply<()>>
-  L124 async fn purge_cache_matching(&self, domain: &str, target: &crate::optimization::PurgeRequest) -> Vec<NodeReply<()>>
-  L139 async fn cache_entries(&self, domain: &str, search: &str) -> Vec<NodeReply<crate::optimization::CacheListing>>
-  L154 async fn certificates(&self) -> Vec<NodeReply<Vec<RenewalStatus>>>
-  L159 async fn reports(&self) -> Vec<NodeReply<crate::notify::NodeReport>>
-  L165 async fn renew_certificate(&self, domain: &str) -> Vec<NodeReply<RenewalStatus>>
-  L174 async fn xdp_statuses(&self) -> Vec<NodeReply<XdpNodeStatus>>
-  L179 async fn upstreams(&self) -> Vec<NodeReply<Vec<crate::proxy::DomainUpstreams>>>
-  L187 async fn rotate_api_key(&self, new_key: &str) -> (Vec<NodeReply<()>>, bool)
-  L229 async fn xdp_drops(&self) -> Vec<NodeReply<XdpDrops>>
-  L235 async fn set_node_limits(&self, url: &str, limits: Option<&XdpLimitsOverride>) -> Option<Result<XdpNodeStatus, String>>
-  L250 async fn feeds(&self) -> Vec<NodeReply<crate::feeds::FeedsReport>>
-  L255 async fn update_feed(&self, name: &str) -> Vec<NodeReply<Vec<crate::feeds::RunSummary>>>
-  L264 async fn countries(&self) -> Vec<NodeReply<crate::feeds::CountriesReport>>
-  L270 async fn update_countries(&self, codes: &[String]) -> Vec<NodeReply<crate::feeds::CountriesReport>>
-  L282 async fn apply_held_country(&self, iso: &str) -> Vec<NodeReply<crate::feeds::RunRecord>>
-  L291 async fn asns(&self) -> Vec<NodeReply<crate::feeds::AsnsReport>>
-  L297 async fn update_asns(&self, numbers: &[String]) -> Vec<NodeReply<crate::feeds::AsnsReport>>
-  L309 async fn apply_held_asn(&self, name: &str) -> Vec<NodeReply<crate::feeds::RunRecord>>
-  L318 async fn apply_held_feed(&self, name: &str) -> Vec<NodeReply<crate::feeds::RunRecord>>
-  L328 async fn feed_history(&self, url: &str, name: &str) -> Option<Result<Vec<crate::feeds::RunRecord>, String>>
-  L339 async fn flush_preset(&self, preset: BanPreset) -> Vec<NodeReply<FlushReply>>
+L17 impl ClusterManager
+  L82 async fn simulation(&self, url: &str) -> Result<crate::simulation::Status, String>
+  L90 async fn start_simulation(&self, url: &str, request: &crate::simulation::RemoteRequest) -> Result<(), String>
+  L102 async fn abort_simulation(&self, url: &str) -> Result<bool, String>
+  L109 async fn bans(&self, limit: usize) -> Vec<NodeReply<BanList>>
+  L115 async fn unban(&self, ip: IpAddr) -> Vec<NodeReply<UnbanReply>>
+  L120 async fn purge_cache(&self, domain: &str) -> Vec<NodeReply<()>>
+  L125 async fn purge_cache_matching(&self, domain: &str, target: &crate::optimization::PurgeRequest) -> Vec<NodeReply<()>>
+  L140 async fn cache_entries(&self, domain: &str, search: &str) -> Vec<NodeReply<crate::optimization::CacheListing>>
+  L155 async fn certificates(&self) -> Vec<NodeReply<Vec<RenewalStatus>>>
+  L160 async fn reports(&self) -> Vec<NodeReply<crate::notify::NodeReport>>
+  L166 async fn renew_certificate(&self, domain: &str) -> Vec<NodeReply<RenewalStatus>>
+  L175 async fn xdp_statuses(&self) -> Vec<NodeReply<XdpNodeStatus>>
+  L180 async fn upstreams(&self) -> Vec<NodeReply<Vec<crate::proxy::DomainUpstreams>>>
+  L189 async fn rotate_api_keys(&self, keys: BTreeMap<String, String>, own: Option<String>) -> (Vec<NodeReply<()>>, bool)
+  L271 async fn xdp_drops(&self) -> Vec<NodeReply<XdpDrops>>
+  L277 async fn set_node_limits(&self, url: &str, limits: Option<&XdpLimitsOverride>) -> Option<Result<XdpNodeStatus, String>>
+  L292 async fn feeds(&self) -> Vec<NodeReply<crate::feeds::FeedsReport>>
+  L298 async fn diagnose(&self, url: &str) -> Option<Vec<CheckStep>>
+  L315 async fn update_feed(&self, name: &str) -> Vec<NodeReply<Vec<crate::feeds::RunSummary>>>
+  L324 async fn countries(&self) -> Vec<NodeReply<crate::feeds::CountriesReport>>
+  L330 async fn update_countries(&self, codes: &[String]) -> Vec<NodeReply<crate::feeds::CountriesReport>>
+  L342 async fn apply_held_country(&self, iso: &str) -> Vec<NodeReply<crate::feeds::RunRecord>>
+  L351 async fn asns(&self) -> Vec<NodeReply<crate::feeds::AsnsReport>>
+  L357 async fn update_asns(&self, numbers: &[String]) -> Vec<NodeReply<crate::feeds::AsnsReport>>
+  L369 async fn apply_held_asn(&self, name: &str) -> Vec<NodeReply<crate::feeds::RunRecord>>
+  L378 async fn apply_held_feed(&self, name: &str) -> Vec<NodeReply<crate::feeds::RunRecord>>
+  L388 async fn feed_history(&self, url: &str, name: &str) -> Option<Result<Vec<crate::feeds::RunRecord>, String>>
+  L399 async fn flush_preset(&self, preset: BanPreset) -> Vec<NodeReply<FlushReply>>
 
 ### ditchddos-l7/src/cluster/manager/mod.rs
 L17 struct NodeStatus
-L36 struct ScopeStatus
-L43 struct NodeReply<T>
-L71 struct ClusterManager
-L75 impl ClusterManager
-  L77 fn new(engine: ConfigEngine, layout: DirectoryLayout) -> Self
-  L121 fn request_sync(&self)
-  L126 fn statuses(&self) -> Vec<NodeStatus>
-  L134 fn spawn(&self) -> ClusterService
-L143 struct ClusterService
-L148 impl ClusterService
-  L149 async fn shutdown(self)
+L40 struct ScopeStatus
+L47 struct NodeReply<T>
+L75 struct ClusterManager
+L79 impl ClusterManager
+  L81 fn new(engine: ConfigEngine, layout: DirectoryLayout) -> Self
+  L134 fn request_sync(&self)
+  L139 fn statuses(&self) -> Vec<NodeStatus>
+  L147 fn spawn(&self) -> ClusterService
+L156 struct ClusterService
+L161 impl ClusterService
+  L162 async fn shutdown(self)
 
 ### ditchddos-l7/src/cluster/manager/sync.rs
-L191 impl ClusterManager
-  L220 async fn sync_now(&self) -> Vec<NodeStatus>
-  L612 fn preview(&self, url: &str) -> Option<BTreeMap<SyncScope, serde_json::Value>>
+L207 impl ClusterManager
+  L236 async fn sync_now(&self) -> Vec<NodeStatus>
+  L772 fn preview(&self, url: &str) -> Option<BTreeMap<SyncScope, serde_json::Value>>
 
 ### ditchddos-l7/src/cluster/mod.rs
-L25 enum ClusterError
-L90 (crate) fn check_node_url(url: &str) -> Result<(), String>
-L97 (crate) fn check_cluster_config(config: &crate::config::DitchConfig, base_dir: &std::path::Path, mode: crate::cli::OperatingMode) -> Result<(), ClusterError>
+L26 enum ClusterError
+L92 fn tls_expires_unix(pem: &[u8]) -> Option<u64>
+L97 (crate) fn check_node_url(url: &str) -> Result<(), String>
+L104 (crate) fn check_cluster_config(config: &crate::config::DitchConfig, base_dir: &std::path::Path, mode: crate::cli::OperatingMode) -> Result<(), ClusterError>
 
 ### ditchddos-l7/src/cluster/scopes.rs
 L113 fn file_kinds(scopes: &BTreeSet<SyncScope>) -> BTreeSet<FileKind>
@@ -339,41 +348,56 @@ L300 fn masked(config: &DitchConfig, local_paths: &[String]) -> Value
 L413 struct ScopeMark
 L422 struct HeldPush
 L434 struct SyncState
-L454 const SYNC_STATE_VERSION: u32
-L456 impl SyncState
-  L459 fn load(path: &Path) -> Self
-  L468 fn save(&self, path: &Path) -> std::io::Result<()>
-  L476 fn changed_locally(&self, current: &DitchConfig, scopes: &BTreeSet<SyncScope>, local_paths: &[String]) -> BTreeSet<SyncScope>
-L521 fn managed_value(config: &DitchConfig, local_paths: &[String], state: &SyncState) -> Value
-L543 fn merge(local: &DitchConfig, incoming: &DitchConfig, scopes: &BTreeSet<SyncScope>, overrides: &DomainScopes, local_paths: &[String], state: &mut SyncState, source: &str) -> Value
-L679 fn apply(current: &DitchConfig, pushed: &DitchConfig, apply: &BTreeSet<SyncScope>, overrides: &DomainScopes, state: &mut SyncState, source: &str) -> Result<DitchConfig, String>
-L729 fn managed_change(before: &DitchConfig, next: &DitchConfig, state: &SyncState) -> Option<SyncScope>
-L751 struct Change
-L827 fn diff(before: &Value, after: &Value, scope: SyncScope) -> Vec<Change>
-L840 fn redacted_projection(config: &DitchConfig, scope: SyncScope) -> Value
-L851 fn set_certificate_handover(domains: BTreeSet<String>)
-L859 fn certificate_handed_over(domain: &str) -> bool
-L869 fn handover_domains(state: &SyncState, accept: &BTreeSet<SyncScope>) -> BTreeSet<String>
-L896 fn accepted(config: &DitchConfig) -> BTreeSet<SyncScope>
-L904 fn parse_scopes(raw: &str) -> BTreeSet<SyncScope>
-L909 fn join_scopes(scopes: &BTreeSet<SyncScope>) -> String
+L456 const SYNC_STATE_VERSION: u32
+L458 impl SyncState
+  L461 fn load(path: &Path) -> Self
+  L470 fn save(&self, path: &Path) -> std::io::Result<()>
+  L478 fn changed_locally(&self, current: &DitchConfig, scopes: &BTreeSet<SyncScope>, local_paths: &[String]) -> BTreeSet<SyncScope>
+L523 fn managed_value(config: &DitchConfig, local_paths: &[String], state: &SyncState) -> Value
+L545 fn merge(local: &DitchConfig, incoming: &DitchConfig, scopes: &BTreeSet<SyncScope>, overrides: &DomainScopes, local_paths: &[String], state: &mut SyncState, source: &str) -> Value
+L681 fn apply(current: &DitchConfig, pushed: &DitchConfig, apply: &BTreeSet<SyncScope>, overrides: &DomainScopes, state: &mut SyncState, source: &str) -> Result<DitchConfig, String>
+L731 fn managed_change(before: &DitchConfig, next: &DitchConfig, state: &SyncState) -> Option<SyncScope>
+L753 struct Change
+L829 fn diff(before: &Value, after: &Value, scope: SyncScope) -> Vec<Change>
+L842 fn redacted_projection(config: &DitchConfig, scope: SyncScope) -> Value
+L853 fn set_certificate_handover(domains: BTreeSet<String>)
+L861 fn certificate_handed_over(domain: &str) -> bool
+L871 fn handover_domains(state: &SyncState, accept: &BTreeSet<SyncScope>) -> BTreeSet<String>
+L898 fn accepted(config: &DitchConfig) -> BTreeSet<SyncScope>
+L906 fn parse_scopes(raw: &str) -> BTreeSet<SyncScope>
+L911 fn join_scopes(scopes: &BTreeSet<SyncScope>) -> String
+
+### ditchddos-l7/src/cluster/tls.rs
+L72 (crate) struct ServerIdentity
+L86 impl ResolvesServerCert for ServerIdentity
+L100 (crate) fn pem_expires_unix(pem: &[u8]) -> Option<u64>
+L106 impl ServerIdentity
+  L117 (crate) fn expires_unix(&self) -> Option<u64>
+  L124 (crate) fn paths(&self) -> (&Path, &Path)
+  L130 (crate) fn replace(&self, cert_pem: &str, key_pem: &str) -> Result<(), String>
 
 ### ditchddos-l7/src/cluster/wire.rs
 L12 struct FileDigest
 L19 struct NodeState
-L51 const FEATURE_DOMAIN_SCOPES: &str
-L54 struct ConfigReply
-L61 struct UnbanReply
-L66 struct FlushReply
-L71 struct XdpNodeStatus
-L80 impl XdpNodeStatus
-  L82 fn new(config: &DitchConfig, status: XdpStatus) -> Self
-L93 struct ApiKeyChange
-L99 struct XdpDrops
-L103 (crate) fn sha256_hex(bytes: &[u8]) -> String
-L116 fn shared_config(config: &DitchConfig) -> DitchConfig
-L150 fn config_fingerprint(config: &DitchConfig) -> Result<String, serde_json::Error>
-L155 (crate) fn shared_fingerprint(shared: &DitchConfig) -> Result<String, serde_json::Error>
+L60 const FEATURE_DOMAIN_SCOPES: &str
+L62 const FEATURE_TLS_RENEW: &str
+L64 const FEATURE_FETCH_FEEDS: &str
+L66 impl NodeState
+  L68 fn has(&self, feature: &str) -> bool
+L77 struct TlsRenewal
+L83 struct ConfigReply
+L90 struct UnbanReply
+L95 struct FlushReply
+L100 struct XdpNodeStatus
+L109 impl XdpNodeStatus
+  L111 fn new(config: &DitchConfig, status: XdpStatus) -> Self
+L122 struct ApiKeyChange
+L128 struct XdpDrops
+L132 (crate) fn sha256_hex(bytes: &[u8]) -> String
+L145 fn shared_config(config: &DitchConfig) -> DitchConfig
+L179 fn config_fingerprint(config: &DitchConfig) -> Result<String, serde_json::Error>
+L184 (crate) fn shared_fingerprint(shared: &DitchConfig) -> Result<String, serde_json::Error>
+L312 struct FeedsMode
 
 ### ditchddos-l7/src/cluster/worker/admission.rs
 L109 impl Admission for WorkerAdmission
@@ -385,12 +409,12 @@ L70 impl NodeRefresh
   L71 async fn refresh(&self, applied: Arc<DitchConfig>)
 L82 impl WorkerApiContext
   L84 fn from_runtime(runtime: &RuntimeContext, server: &L7Server) -> Self
-L130 struct WorkerApi
-L136 impl WorkerApi
-  L140 async fn start(context: WorkerApiContext) -> Result<Option<Self>, ClusterError>
-  L242 const fn local_addr(&self) -> SocketAddr
-  L246 async fn shutdown(self)
-L253 (crate) fn key_matches(expected: &str, presented: &[u8]) -> bool
+L132 struct WorkerApi
+L138 impl WorkerApi
+  L142 async fn start(context: WorkerApiContext) -> Result<Option<Self>, ClusterError>
+  L245 const fn local_addr(&self) -> SocketAddr
+  L249 async fn shutdown(self)
+L256 (crate) fn key_matches(expected: &str, presented: &[u8]) -> bool
 
 ### ditchddos-l7/src/config/agents.rs
 L9 struct AgentsConfig
@@ -651,7 +675,9 @@ L303 struct ClusterConfig
 L331 impl ClusterConfig
   L334 fn prune_peers(&mut self)
 L353 struct PeerOptions
-L386 struct ClusterTlsConfig
+L379 impl ClusterConfig
+  L382 fn key_for(&self, url: &str) -> Option<&str>
+L412 struct ClusterTlsConfig
 
 ### ditchddos-l7/src/config/model/challenge.rs
 L5 enum ChallengeType
@@ -795,54 +821,54 @@ L22 struct NotificationsConfig
 L52 impl NotificationsConfig
   L54 fn locale_of(&self, channel: Option<&str>) -> &'static crate::i18n::Locale
 L61 enum NotificationEvent
-L77 impl NotificationEvent
-  L78 const ALL: [Self; 11]
-  L94 const fn is_per_domain(self) -> bool
-L130 enum Mention
-L139 impl Mention
-  L141 fn id(&self) -> &str
-L224 struct DiscordWebhookConfig
-L256 enum NtfyPriority
-L265 impl NtfyPriority
-  L267 const fn level(self) -> u8
-L278 struct NtfyConfig
-L320 struct SlackConfig
-L346 struct MatrixConfig
-L376 enum WebhookMethod
-L386 struct GenericWebhookConfig
-L420 fn is_slack_webhook_url(url: &str) -> bool
-L545 enum SmtpTls
-L561 struct EmailConfig
-L597 impl EmailConfig
-  L600 fn sender(&self) -> (Option<&str>, &str)
-L607 fn split_mailbox(raw: &str) -> (Option<&str>, &str)
-L620 fn is_email_address(address: &str) -> bool
-L657 fn is_ntfy_server_url(url: &str) -> bool
-L686 fn is_discord_webhook_url(url: &str) -> bool
-L727 enum DetectionMode
-L738 struct Ratio
-L742 impl Ratio
-  L744 const fn from_milli(milli: u32) -> Self
-  L749 const fn milli(self) -> u32
-  L754 fn get(self) -> f64
-L782 struct AttackDetectionConfig
-L815 struct DetectionOverride
-L823 struct DomainThresholds
-L830 impl AttackDetectionConfig
-  L832 fn thresholds_for(&self, domain: &str) -> DomainThresholds
-L881 impl DiscordWebhookConfig (channels!)
-  L881 fn wants(&self, event: NotificationEvent, domain: Option<&str>) -> bool
-L881 impl NtfyConfig (channels!)
-  L881 fn wants(&self, event: NotificationEvent, domain: Option<&str>) -> bool
-L881 impl EmailConfig (channels!)
-  L881 fn wants(&self, event: NotificationEvent, domain: Option<&str>) -> bool
-L881 impl SlackConfig (channels!)
-  L881 fn wants(&self, event: NotificationEvent, domain: Option<&str>) -> bool
-L881 impl MatrixConfig (channels!)
-  L881 fn wants(&self, event: NotificationEvent, domain: Option<&str>) -> bool
-L881 impl GenericWebhookConfig (channels!)
-  L881 fn wants(&self, event: NotificationEvent, domain: Option<&str>) -> bool
-L1043 fn validate_notifications(config: &NotificationsConfig) -> Result<(), String>
+L80 impl NotificationEvent
+  L81 const ALL: [Self; 12]
+  L98 const fn is_per_domain(self) -> bool
+L134 enum Mention
+L143 impl Mention
+  L145 fn id(&self) -> &str
+L228 struct DiscordWebhookConfig
+L260 enum NtfyPriority
+L269 impl NtfyPriority
+  L271 const fn level(self) -> u8
+L282 struct NtfyConfig
+L324 struct SlackConfig
+L350 struct MatrixConfig
+L380 enum WebhookMethod
+L390 struct GenericWebhookConfig
+L424 fn is_slack_webhook_url(url: &str) -> bool
+L549 enum SmtpTls
+L565 struct EmailConfig
+L601 impl EmailConfig
+  L604 fn sender(&self) -> (Option<&str>, &str)
+L611 fn split_mailbox(raw: &str) -> (Option<&str>, &str)
+L624 fn is_email_address(address: &str) -> bool
+L661 fn is_ntfy_server_url(url: &str) -> bool
+L690 fn is_discord_webhook_url(url: &str) -> bool
+L731 enum DetectionMode
+L742 struct Ratio
+L746 impl Ratio
+  L748 const fn from_milli(milli: u32) -> Self
+  L753 const fn milli(self) -> u32
+  L758 fn get(self) -> f64
+L786 struct AttackDetectionConfig
+L819 struct DetectionOverride
+L827 struct DomainThresholds
+L834 impl AttackDetectionConfig
+  L836 fn thresholds_for(&self, domain: &str) -> DomainThresholds
+L885 impl DiscordWebhookConfig (channels!)
+  L885 fn wants(&self, event: NotificationEvent, domain: Option<&str>) -> bool
+L885 impl NtfyConfig (channels!)
+  L885 fn wants(&self, event: NotificationEvent, domain: Option<&str>) -> bool
+L885 impl EmailConfig (channels!)
+  L885 fn wants(&self, event: NotificationEvent, domain: Option<&str>) -> bool
+L885 impl SlackConfig (channels!)
+  L885 fn wants(&self, event: NotificationEvent, domain: Option<&str>) -> bool
+L885 impl MatrixConfig (channels!)
+  L885 fn wants(&self, event: NotificationEvent, domain: Option<&str>) -> bool
+L885 impl GenericWebhookConfig (channels!)
+  L885 fn wants(&self, event: NotificationEvent, domain: Option<&str>) -> bool
+L1047 fn validate_notifications(config: &NotificationsConfig) -> Result<(), String>
 
 ### ditchddos-l7/src/config/panel.rs
 L6 enum PanelTheme
@@ -893,7 +919,7 @@ L27 impl SyncScope
 L95 fn parse_local_path(raw: &str) -> Result<Vec<PathSegment>, String>
 L133 enum PathSegment
 L142 fn validate_sync(cluster: &super::ClusterConfig) -> Result<(), String>
-L183 const MAX_PEER_NAME_CHARS: usize
+L192 const MAX_PEER_NAME_CHARS: usize
 
 ### ditchddos-l7/src/config/threats.rs
 L4 const MAX_API_KEY_BYTES: usize
@@ -1192,18 +1218,20 @@ L18 fn country_code(raw: &str) -> Option<String>
 L23 fn all_codes() -> impl Iterator<Item = &'static str>
 
 ### ditchddos-l7/src/feeds/mod.rs
-L86 fn fetches_here(config: &DitchConfig, mode: OperatingMode) -> bool
-L95 fn owner_of(config: &FeedsConfig, kind: FileKind, file: &str) -> Option<String>
-L116 fn sync_exclusions(config: &DitchConfig) -> HashSet<(FileKind, String)>
-L153 enum FeedStatus
-L183 struct FeedView
-L202 struct FeedsReport
-L214 struct FeedHealth
-L224 struct RunSummary
-L258 struct Feeds
-L272 struct FeedsService
-L277 impl FeedsService
-  L278 async fn shutdown(self)
+L87 fn set_fetched_for_source(fetch: bool)
+L98 fn fetches_here(config: &DitchConfig, mode: OperatingMode) -> bool
+L107 fn owner_of(config: &FeedsConfig, kind: FileKind, file: &str) -> Option<String>
+L128 fn sync_exclusions(config: &DitchConfig) -> HashSet<(FileKind, String)>
+L137 fn feed_files(config: &DitchConfig) -> HashSet<(FileKind, String)>
+L171 enum FeedStatus
+L201 struct FeedView
+L220 struct FeedsReport
+L232 struct FeedHealth
+L242 struct RunSummary
+L276 struct Feeds
+L290 struct FeedsService
+L295 impl FeedsService
+  L296 async fn shutdown(self)
 
 ### ditchddos-l7/src/feeds/presets.rs
 L17 struct Preset
@@ -1268,9 +1296,10 @@ L20 impl Feeds
   L44 fn with_fetcher(engine: ConfigEngine, layout: DirectoryLayout, ip_sets: IpSetManager, mode: OperatingMode, maps: Option<Arc<XdpMaps>>, fetcher: Fetcher, boot_delay: Duration) -> Self
   L84 fn with_ripe(mut self, base: &str, pacing: Pacing) -> Self
   L91 fn attach_cluster(&self, manager: ClusterManager)
-  L96 fn fetches_here(&self) -> bool
-  L101 fn spawn(&self) -> FeedsService
-L381 fn initial_run(schedule: &Schedule, last_success: Option<u64>, now: u64, earliest: u64, jitter: u64) -> Option<u64>
+  L96 fn wake(&self)
+  L101 fn fetches_here(&self) -> bool
+  L106 fn spawn(&self) -> FeedsService
+L386 fn initial_run(schedule: &Schedule, last_success: Option<u64>, now: u64, earliest: u64, jitter: u64) -> Option<u64>
 
 ### ditchddos-l7/src/feeds/state.rs
 L5 const HISTORY_KEPT: usize
@@ -1346,25 +1375,25 @@ L389 fn range_cover_len(start: IpAddr, end: IpAddr) -> Option<usize>
 L403 fn range_to_networks(start: IpAddr, end: IpAddr) -> Option<Vec<IpNetwork>>
 
 ### ditchddos-l7/src/ipset/mod.rs
-L30 enum IpSetError
-L75 struct IpSetReloadReport
-L87 type SetKey
-L197 struct IpSetManager
-L201 impl IpSetManager
-  L202 async fn load_from_layout(layout: &DirectoryLayout) -> Result<Self, IpSetError>
-  L263 fn subscribe(&self) -> watch::Receiver<()>
-  L269 fn load(&self) -> Guard<Arc<IpSetSnapshot>>
-  L275 fn snapshot(&self) -> Arc<IpSetSnapshot>
-  L281 async fn reload(&self) -> Result<IpSetReloadReport, IpSetError>
-  L332 async fn set_xdp_only(&self, sets: BTreeSet<SetKey>) -> Result<bool, IpSetError>
-  L347 fn xdp_only(&self) -> Arc<BTreeSet<SetKey>>
-L462 fn upload_within_node_budget(path: &Path, prefixes: usize) -> bool
-L581 (crate) fn read_networks(path: &Path) -> Result<Vec<IpNetwork>, IpSetError>
-L587 (crate) fn read_networks_with(path: &Path, mut each: impl FnMut(IpNetwork)) -> Result<usize, IpSetError>
-L718 (crate) fn set_name(category: IpSetCategory, stem: &str) -> String
-L733 fn asn_number(raw: &str) -> Option<u32>
-L750 fn asn_group_name(raw: &str) -> Option<String>
-L762 fn asn_set_name(raw: &str) -> Option<String>
+L31 enum IpSetError
+L76 struct IpSetReloadReport
+L88 type SetKey
+L198 struct IpSetManager
+L202 impl IpSetManager
+  L203 async fn load_from_layout(layout: &DirectoryLayout) -> Result<Self, IpSetError>
+  L264 fn subscribe(&self) -> watch::Receiver<()>
+  L270 fn load(&self) -> Guard<Arc<IpSetSnapshot>>
+  L276 fn snapshot(&self) -> Arc<IpSetSnapshot>
+  L282 async fn reload(&self) -> Result<IpSetReloadReport, IpSetError>
+  L333 async fn set_xdp_only(&self, sets: BTreeSet<SetKey>) -> Result<bool, IpSetError>
+  L348 fn xdp_only(&self) -> Arc<BTreeSet<SetKey>>
+L463 fn upload_within_node_budget(path: &Path, prefixes: usize) -> bool
+L582 (crate) fn read_networks(path: &Path) -> Result<Vec<IpNetwork>, IpSetError>
+L588 (crate) fn read_networks_with(path: &Path, mut each: impl FnMut(IpNetwork)) -> Result<usize, IpSetError>
+L719 (crate) fn set_name(category: IpSetCategory, stem: &str) -> String
+L734 fn asn_number(raw: &str) -> Option<u32>
+L751 fn asn_group_name(raw: &str) -> Option<String>
+L763 fn asn_set_name(raw: &str) -> Option<String>
 
 ### ditchddos-l7/src/ipset/parser.rs
 L9 const MAX_SET_PREFIXES: usize
@@ -1680,24 +1709,24 @@ L38 struct ClusterIncident
 L81 enum ChannelKind
 L91 struct TestDelivery
 L98 struct LocalSource
-L154 struct UnderAttackEvent
-L230 struct Notifier
-L236 struct NotifierService
-L241 impl NotifierService
-  L242 async fn shutdown(self)
-L248 impl Notifier
-  L250 fn new(engine: ConfigEngine, manager: ClusterManager, local: Option<LocalSource>, channels: Channels) -> Self
-  L272 fn with_under_attack(self, under_attack: UnderAttack) -> Self
-  L279 fn with_reports(self, store: ReportStore) -> Self
-  L287 fn with_announced_file(self, path: std::path::PathBuf) -> Self
-  L305 fn live_report(&self, id: &str) -> Option<AttackReport>
-  L314 fn spawn(&self) -> NotifierService
-  L336 fn incidents(&self) -> Vec<ClusterIncident>
-  L349 fn under_attack_history(&self) -> Vec<UnderAttackEvent>
-  L358 fn under_attack_nodes(&self) -> BTreeMap<String, Vec<String>>
-  L370 fn domain_counters(&self, domain: &str) -> Option<crate::notify::DomainCounters>
-  L391 async fn send_test(&self, kind: Option<ChannelKind>, name: Option<&str>) -> Vec<TestDelivery>
-  L540 async fn poll(&self)
+L158 struct UnderAttackEvent
+L234 struct Notifier
+L240 struct NotifierService
+L245 impl NotifierService
+  L246 async fn shutdown(self)
+L252 impl Notifier
+  L254 fn new(engine: ConfigEngine, manager: ClusterManager, local: Option<LocalSource>, channels: Channels) -> Self
+  L276 fn with_under_attack(self, under_attack: UnderAttack) -> Self
+  L283 fn with_reports(self, store: ReportStore) -> Self
+  L291 fn with_announced_file(self, path: std::path::PathBuf) -> Self
+  L309 fn live_report(&self, id: &str) -> Option<AttackReport>
+  L318 fn spawn(&self) -> NotifierService
+  L340 fn incidents(&self) -> Vec<ClusterIncident>
+  L353 fn under_attack_history(&self) -> Vec<UnderAttackEvent>
+  L362 fn under_attack_nodes(&self) -> BTreeMap<String, Vec<String>>
+  L374 fn domain_counters(&self, domain: &str) -> Option<crate::notify::DomainCounters>
+  L395 async fn send_test(&self, kind: Option<ChannelKind>, name: Option<&str>) -> Vec<TestDelivery>
+  L544 async fn poll(&self)
 
 ### ditchddos-l7/src/notify/ntfy.rs
 L19 (crate) const DEFAULT_SPACING: Duration
@@ -2477,13 +2506,15 @@ L237 impl SetupAnswers
 
 ### ditchddos-l7/src/setup/cluster_ca.rs
 L9 (crate) const CLUSTER_DIR: &str
-L15 struct ClusterFiles
-L49 (crate) fn copied_worker_files(base: &Path) -> Option<ClusterTlsConfig>
-L80 (crate) fn generate(base: &Path, worker_hosts: &[String]) -> Result<ClusterFiles, String>
-L162 (crate) fn is_managed(tls: &ClusterTlsConfig, base: &Path) -> bool
-L203 (crate) fn ensure_managed(base: &Path) -> Result<ClusterTlsConfig, String>
-L236 (crate) struct NodePair
-L243 (crate) fn issue_node(base: &Path, host: &str) -> Result<NodePair, String>
+L15 (crate) const RENEW_BEFORE_SECS: u64
+L19 struct ClusterFiles
+L53 (crate) fn copied_worker_files(base: &Path) -> Option<ClusterTlsConfig>
+L84 (crate) fn generate(base: &Path, worker_hosts: &[String]) -> Result<ClusterFiles, String>
+L166 (crate) fn is_managed(tls: &ClusterTlsConfig, base: &Path) -> bool
+L209 (crate) fn ensure_managed(base: &Path) -> Result<ClusterTlsConfig, String>
+L242 (crate) fn renew_panel_client(tls: &ClusterTlsConfig, base: &Path, now_unix: u64) -> Result<bool, String>
+L272 (crate) struct NodePair
+L279 (crate) fn issue_node(base: &Path, host: &str) -> Result<NodePair, String>
 
 ### ditchddos-l7/src/setup/console.rs
 L20 trait Console
@@ -3630,7 +3661,9 @@ L73 function autoRenewControl(row, shared, reload)
 L183 async function render(root)
 
 ### ditchddos-l7/src/panel/assets/js/views/clusters.js
-L293 async function render(root)
+L11 const DOMAIN_SCOPES
+L339 async function render(root)
+L391 function domainClusterSection(name)
 
 ### ditchddos-l7/src/panel/assets/js/views/domain/api.js
 L41 async function render(root, { domain: name })
@@ -3695,7 +3728,7 @@ L935 function monitorSources(monitor)
 L991 function uptimeSection(domain, touch)
 
 ### ditchddos-l7/src/panel/assets/js/views/domain/settings.js
-L76 async function render(root, { domain: name })
+L77 async function render(root, { domain: name })
 
 ### ditchddos-l7/src/panel/assets/js/views/domain/ssl.js
 L105 async function render(root, { domain: name })
@@ -3731,7 +3764,7 @@ L35 function telemetrySection(telemetry)
 L241 function logViewer({ domain = null } = {})
 
 ### ditchddos-l7/src/panel/assets/js/views/notifications.js
-L458 async function render(root)
+L459 async function render(root)
 
 ### ditchddos-l7/src/panel/assets/js/views/overview.js
 L89 function sslState(row)
@@ -4025,7 +4058,7 @@ L3258 int main(int argc, char **argv)
 - ditchddos-l7/tests/clearance_cookie.rs: 24
 - ditchddos-l7/tests/client_address.rs: 11
 - ditchddos-l7/tests/cluster_nodes.rs: 5
-- ditchddos-l7/tests/cluster_sync.rs: 69
+- ditchddos-l7/tests/cluster_sync.rs: 72
 - ditchddos-l7/tests/config_database.rs: 1, 2 ignored
 - ditchddos-l7/tests/connection_limits.rs: 14
 - ditchddos-l7/tests/crs_rules.rs: 2

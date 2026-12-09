@@ -348,17 +348,43 @@ impl ClusterConfig {
 
 /// What a scoped push to one node carries beyond its scopes. Empty is every domain with the
 /// node's scopes, which is what a node had before these options existed.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PeerOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// The key this node alone accepts, in place of `cluster.api_key`, so that one node's key
+    /// opens no other node.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
     /// `None` sends every domain. A domain left out that the node took from here is removed there.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub domains: Option<Vec<String>>,
     /// Domain-level scopes for single domains, in place of the node's.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub domain_scopes: std::collections::BTreeMap<String, Vec<crate::config::SyncScope>>,
+}
+
+impl std::fmt::Debug for PeerOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PeerOptions")
+            .field("name", &self.name)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field("domains", &self.domains)
+            .field("domain_scopes", &self.domain_scopes)
+            .finish()
+    }
+}
+
+impl ClusterConfig {
+    /// The key this node sends to the node at `url`.
+    #[must_use]
+    pub fn key_for(&self, url: &str) -> Option<&str> {
+        self.peers
+            .get(url)
+            .and_then(|peer| peer.api_key.as_deref())
+            .or(self.api_key.as_deref())
+    }
 }
 
 impl Default for ClusterConfig {

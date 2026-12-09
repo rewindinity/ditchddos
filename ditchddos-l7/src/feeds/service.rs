@@ -92,6 +92,11 @@ impl Feeds {
         let _ = self.inner.cluster.set(manager);
     }
 
+    /// Looks at the schedule again now, such as when this node starts fetching for itself.
+    pub fn wake(&self) {
+        self.inner.wake.notify_one();
+    }
+
     #[must_use]
     pub fn fetches_here(&self) -> bool {
         fetches_here(&self.inner.engine.load(), self.inner.mode)

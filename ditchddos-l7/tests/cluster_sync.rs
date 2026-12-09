@@ -2101,28 +2101,56 @@ async fn a_workers_own_certificates_are_left_alone() {
 }
 
 const NEW_KEY: &str = "rotated-cluster-api-key-0123456789abcdef";
+const OTHER_KEY: &str = "another-node-api-key-0123456789abcdefgh";
 
 #[tokio::test]
-async fn rotating_the_api_key_switches_every_node() {
-    let worker = Worker::start("edge-1").await;
-    let panel = Panel::new(&[&worker]);
+async fn rotating_gives_every_node_a_key_of_its_own() {
+    let first = Worker::start("edge-1").await;
+    let second = Worker::start("edge-2").await;
+    let panel = Panel::new(&[&first, &second]);
+    let keys = [
+        (first.url.clone(), NEW_KEY.to_string()),
+        (second.url.clone(), OTHER_KEY.to_string()),
+    ]
+    .into();
 
-    let (replies, switched) = panel.manager.rotate_api_key(NEW_KEY).await;
+    let (replies, switched) = panel
+        .manager
+        .rotate_api_keys(keys, Some("own-cluster-api-key-0123456789abcdefgh".into()))
+        .await;
 
     assert!(switched, "{replies:?}");
     assert_eq!(
-        worker.engine.load().cluster.api_key.as_deref(),
+        first.engine.load().cluster.api_key.as_deref(),
         Some(NEW_KEY)
     );
     assert_eq!(
-        panel.engine.load().cluster.api_key.as_deref(),
-        Some(NEW_KEY)
+        second.engine.load().cluster.api_key.as_deref(),
+        Some(OTHER_KEY)
     );
-    let (old, _) = worker
+    let on_panel = panel.engine.load();
+    assert_eq!(on_panel.cluster.key_for(&first.url), Some(NEW_KEY));
+    assert_eq!(on_panel.cluster.key_for(&second.url), Some(OTHER_KEY));
+    let (old, _) = first
         .call(Method::GET, "/cluster/v1/state", Some(API_KEY), Vec::new())
         .await;
     assert_eq!(old, StatusCode::UNAUTHORIZED);
-    assert!(status_of(&panel.sync().await, &worker).in_sync);
+    let (other, _) = first
+        .call(
+            Method::GET,
+            "/cluster/v1/state",
+            Some(OTHER_KEY),
+            Vec::new(),
+        )
+        .await;
+    assert_eq!(
+        other,
+        StatusCode::UNAUTHORIZED,
+        "one node's key opens no other"
+    );
+    let statuses = panel.sync().await;
+    assert!(status_of(&statuses, &first).in_sync);
+    assert!(status_of(&statuses, &second).in_sync);
 }
 
 #[tokio::test]
@@ -2132,14 +2160,16 @@ async fn a_refused_rotation_puts_the_old_key_back() {
         .and_then(|listener| listener.local_addr())
         .expect("free port");
     let panel = Panel::new(&[&worker]);
-    panel.edit(|config| {
-        config
-            .cluster
-            .worker_nodes
-            .push(format!("http://localhost:{}", unreachable.port()));
-    });
+    let gone = format!("http://localhost:{}", unreachable.port());
+    let added = gone.clone();
+    panel.edit(move |config| config.cluster.worker_nodes.push(added));
+    let keys = [
+        (worker.url.clone(), NEW_KEY.to_string()),
+        (gone, OTHER_KEY.to_string()),
+    ]
+    .into();
 
-    let (replies, switched) = panel.manager.rotate_api_key(NEW_KEY).await;
+    let (replies, switched) = panel.manager.rotate_api_keys(keys, None).await;
 
     assert!(!switched);
     assert!(replies.iter().any(|reply| reply.result.is_err()));
@@ -2148,7 +2178,7 @@ async fn a_refused_rotation_puts_the_old_key_back() {
         Some(API_KEY)
     );
     assert_eq!(
-        panel.engine.load().cluster.api_key.as_deref(),
+        panel.engine.load().cluster.key_for(&worker.url),
         Some(API_KEY)
     );
 }
@@ -2245,11 +2275,18 @@ async fn files_each_node_fetches_for_itself_are_neither_sent_nor_removed() {
     assert!(uptime(&worker.layout).join("shared.cidr").is_file());
 
     panel.edit(|config| config.feeds.fetch_on = ditchddos_l7::config::FetchOn::Panel);
-    assert!(status_of(&panel.sync().await, &worker).in_sync);
+    for _ in 0..2 {
+        assert!(status_of(&panel.sync().await, &worker).in_sync);
+    }
+    let state = ditchddos_l7::cluster::scopes::SyncState::load(&worker.layout.cluster_sync_file());
+    assert!(state.fetch_feeds, "a current node fetches its feeds itself");
+    assert!(status_of(&panel.sync().await, &worker).fetches_feeds);
     assert_eq!(
-        fs::read_to_string(uptime(&worker.layout).join("monitors.cidr")).expect("sent"),
-        "45.9.9.1\n"
+        fs::read_to_string(uptime(&worker.layout).join("monitors.cidr")).expect("kept"),
+        "45.9.9.2\n",
+        "its own copy is neither replaced nor removed"
     );
+    assert!(uptime(&worker.layout).join("shared.cidr").is_file());
 }
 
 #[tokio::test]
@@ -2516,6 +2553,7 @@ async fn a_node_gets_only_its_domains_and_a_domain_only_its_own_scopes() {
             url,
             PeerOptions {
                 name: Some("backup-de".into()),
+                api_key: None,
                 domains: Some(vec!["shop.example".into()]),
                 domain_scopes: [("shop.example".to_string(), vec![Waf])].into(),
             },
@@ -2566,4 +2604,40 @@ async fn a_node_gets_only_its_domains_and_a_domain_only_its_own_scopes() {
         "left out, and it came from here"
     );
     assert!(after.find_domain("de-only.example").is_some());
+}
+
+#[tokio::test]
+async fn checking_a_node_names_the_step_that_fails() {
+    let worker = Worker::start("edge-1").await;
+    let closed = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|listener| listener.local_addr())
+        .expect("free port");
+    let panel = Panel::new(&[&worker]);
+    let gone = format!("http://127.0.0.1:{}", closed.port());
+    let added = gone.clone();
+    panel.edit(move |config| config.cluster.worker_nodes.push(added));
+
+    let steps = panel.manager.diagnose(&worker.url).await.expect("a node");
+    assert!(steps.iter().all(|step| step.state != "failed"), "{steps:?}");
+    assert!(
+        steps
+            .iter()
+            .any(|step| step.step == "api" && step.state == "ok")
+    );
+
+    let steps = panel.manager.diagnose(&gone).await.expect("a node");
+    let last = steps.last().expect("a step");
+    assert_eq!((last.step, last.state), ("connect", "failed"), "{steps:?}");
+    assert!(last.detail.contains("nothing listens"), "{last:?}");
+
+    let url = worker.url.clone();
+    panel.edit(move |config| {
+        config.cluster.peers.entry(url).or_default().api_key =
+            Some("a-key-the-node-never-saw-0123456789abcdef".into());
+    });
+    let steps = panel.manager.diagnose(&worker.url).await.expect("a node");
+    let last = steps.last().expect("a step");
+    assert_eq!((last.step, last.state), ("api", "failed"), "{steps:?}");
+    assert!(last.detail.contains("rejected the API key"), "{last:?}");
+    assert!(panel.manager.diagnose("http://127.0.0.1:1").await.is_none());
 }

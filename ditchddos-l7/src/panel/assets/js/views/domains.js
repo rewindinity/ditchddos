@@ -123,11 +123,13 @@ export async function render(root, [action]) {
   let domains;
   let underAttack;
   let tls;
+  let cluster;
   try {
-    [domains, underAttack, tls] = await Promise.all([
+    [domains, underAttack, tls, cluster] = await Promise.all([
       api.domains(),
       api.underAttack().catch(() => null),
       api.tls().catch(() => null),
+      api.cluster().catch(() => null),
     ]);
   } catch (err) {
     loading.replaceWith(notice("bad", t("Domains could not be loaded"), err.message));
@@ -148,6 +150,16 @@ export async function render(root, [action]) {
       };
     })
     .sort((a, b) => a.name.localeCompare(b.name));
+
+  // On a node that takes pushes, which domains came from its source and which are its own.
+  const managed = cluster?.managed_domains ?? {};
+  const receiving = Boolean(cluster?.source) && Object.keys(managed).length > 0;
+  const origin = (name) => {
+    if (!receiving) return "";
+    return name in managed
+      ? el("span.domain-origin", { title: t("Synced from {source}", { source: cluster.source }) }, pill("idle", t("from {source}", { source: cluster.source })))
+      : el("span.domain-origin", { title: t("Added on this node; its source never changes it") }, pill("idle", t("this node")));
+  };
 
   const state = { search: "", filter: "all", page: 0 };
   const listHolder = el("div");
@@ -186,7 +198,11 @@ export async function render(root, [action]) {
       [
         {
           title: t("Domain"),
-          cell: (row) => el("div.domain-cell", el("a.row-link", { href: domainHref(row.name) }, row.name), el("span.hint.mono", target(row.domain))),
+          cell: (row) => el(
+            "div.domain-cell",
+            el("a.row-link", { href: domainHref(row.name) }, row.name, origin(row.name)),
+            el("span.hint.mono", target(row.domain)),
+          ),
         },
         {
           title: t("Status"),

@@ -3305,3 +3305,8 @@ pre.command {
   background: var(--sunken);
   border-radius: var(--radius);
 }
+.domain-origin { margin-left: 0.5rem; }
+.check-steps { list-style: none; padding: 0; margin: 0; display: grid; gap: 0.5rem; }
+.check-steps li { display: grid; grid-template-columns: 8rem 1fr; gap: 0.75rem; align-items: start; }
+.cluster-domain-node { display: grid; gap: 0.5rem; padding: 0.75rem 0; border-top: 1px solid var(--border); }
+.cluster-domain-node:first-child { border-top: 0; }

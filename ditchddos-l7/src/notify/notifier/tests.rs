@@ -452,6 +452,8 @@ fn a_long_out_of_sync_worker_is_reported() {
         error: Some("config: refused".to_string()),
         warnings: Vec::new(),
         scopes: Vec::new(),
+        tls_expires_unix: None,
+        fetches_feeds: false,
     };
 
     assert!(

@@ -30,6 +30,10 @@ pub struct NodeStatus {
     pub warnings: Vec<String>,
     /// For an edge that takes scopes: each offered scope and where it stands there.
     pub scopes: Vec<ScopeStatus>,
+    /// When the node's cluster certificate ends, as it last reported.
+    pub tls_expires_unix: Option<u64>,
+    /// The node fetches its feeds itself instead of getting the files.
+    pub fetches_feeds: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -118,6 +122,15 @@ impl ClusterManager {
     }
 
     /// For changes the configuration pointer does not show, such as an uploaded `.cidr` file.
+    /// The next call builds the client again, for files that changed under the same settings.
+    fn forget_client(&self) {
+        *self
+            .inner
+            .client
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
     pub fn request_sync(&self) {
         self.inner.wake.notify_one();
     }

@@ -50,6 +50,8 @@ impl ApiState {
                 reply(Ok::<_, Refusal>(self.context.watch.upstreams.snapshot()))
             }
             (&Method::PUT, ["api-key"]) => reply(self.put_api_key(req.into_body()).await),
+            (&Method::PUT, ["tls"]) => reply(self.put_tls(req.into_body()).await),
+            (&Method::PUT, ["feeds", "mode"]) => reply(self.put_feeds_mode(req.into_body()).await),
             (&Method::PUT, ["xdp", "limits"]) => reply(self.put_node_limits(req.into_body()).await),
             (&Method::GET, ["cache", domain]) => {
                 let query = req.uri().query().unwrap_or_default();

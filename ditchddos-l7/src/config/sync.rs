@@ -163,6 +163,15 @@ pub fn validate_sync(cluster: &super::ClusterConfig) -> Result<(), String> {
                 "cluster.peers.{url}.name: up to {MAX_PEER_NAME_CHARS} characters, no control characters"
             ));
         }
+        if let Some(key) = &peer.api_key
+            && (key.len() < crate::config::MIN_CLUSTER_API_KEY_BYTES
+                || !key.bytes().all(|byte| byte.is_ascii_graphic()))
+        {
+            return Err(format!(
+                "cluster.peers.{url}.api_key: at least {} bytes of header-safe text",
+                crate::config::MIN_CLUSTER_API_KEY_BYTES
+            ));
+        }
         let narrowed = peer.domains.is_some() || !peer.domain_scopes.is_empty();
         if narrowed && !cluster.peer_scopes.contains_key(url) {
             return Err(format!(

@@ -12,7 +12,7 @@ use crate::RuntimeContext;
 use crate::bans::ManualBans;
 use crate::cluster::ClusterError;
 use crate::cluster::files::SyncedFiles;
-use crate::cluster::tls::server_config;
+use crate::cluster::tls::server_config_with_identity;
 use crate::config::{ConfigEngine, DitchConfig, MIN_CLUSTER_API_KEY_BYTES};
 use crate::error_pages::ErrorPages;
 use crate::ipset::IpSetManager;
@@ -125,6 +125,8 @@ struct ApiState {
     /// A panel works through a batch of requests, and those must not interleave with a reload.
     mutations: Mutex<()>,
     reload_pending: AtomicBool,
+    /// `None` without TLS.
+    identity: Option<Arc<super::tls::ServerIdentity>>,
 }
 
 pub struct WorkerApi {
@@ -148,6 +150,7 @@ impl WorkerApi {
             return Err(ClusterError::WeakApiKey);
         }
         let sync = super::scopes::SyncState::load(&context.layout.cluster_sync_file());
+        crate::feeds::set_fetched_for_source(sync.fetch_feeds);
         super::scopes::set_certificate_handover(super::scopes::handover_domains(
             &sync,
             &super::scopes::accepted(&config),
@@ -161,7 +164,7 @@ impl WorkerApi {
                     address: cluster.api_bind.clone(),
                     source,
                 })?;
-        let acceptor = match &cluster.tls {
+        let (acceptor, identity) = match &cluster.tls {
             Some(tls) => {
                 if tls.ca_path.is_none() {
                     warn!(
@@ -169,16 +172,15 @@ impl WorkerApi {
                          would admit only the panel's client certificate"
                     );
                 }
-                Some(TlsAcceptor::from(Arc::new(server_config(
-                    tls,
-                    context.layout.base_dir(),
-                )?)))
+                let (config, identity) =
+                    server_config_with_identity(tls, context.layout.base_dir())?;
+                (Some(TlsAcceptor::from(Arc::new(config))), Some(identity))
             }
             // This channel carries `server_secret_key` and every Turnstile secret.
             None if !requested.ip().is_loopback() => {
                 return Err(ClusterError::PlaintextBind { addr: requested });
             }
-            None => None,
+            None => (None, None),
         };
 
         let listener = crate::net::listen(requested, config.ipv6.prefer)
@@ -209,6 +211,7 @@ impl WorkerApi {
             context,
             mutations: Mutex::new(()),
             reload_pending: AtomicBool::new(false),
+            identity,
         });
         let (shutdown, shutdown_rx) = watch::channel(false);
         // An idle connection is closed after the header timeout, so the panel's pool holds few.
