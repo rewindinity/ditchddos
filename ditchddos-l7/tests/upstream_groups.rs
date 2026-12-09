@@ -5,7 +5,7 @@ use ditchddos_l7::config::{
 };
 use ditchddos_l7::layout::DirectoryLayout;
 use ditchddos_l7::server::L7Server;
-use ditchddos_l7::tls::ring_crypto_provider;
+use ditchddos_l7::tls::crypto_provider;
 use http::header::{HOST, USER_AGENT};
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Empty, Full};
@@ -505,7 +505,7 @@ async fn tls_backend() -> TlsBackend {
     std::fs::write(&ca, certified.cert.pem()).expect("ca");
     let key = rustls::pki_types::PrivateKeyDer::try_from(certified.signing_key.serialize_der())
         .expect("key");
-    let mut config = rustls::ServerConfig::builder_with_provider(ring_crypto_provider())
+    let mut config = rustls::ServerConfig::builder_with_provider(crypto_provider())
         .with_safe_default_protocol_versions()
         .expect("versions")
         .with_no_client_auth()

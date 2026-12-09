@@ -1087,3 +1087,58 @@ async fn a_clearance_changes_nothing_for_drops() {
     assert_eq!(reply.status, StatusCode::FORBIDDEN);
     assert_eq!(backend.hits(), 0);
 }
+
+async fn key_exchange_over_tcp(edge: &Edge, tls: Arc<rustls::ClientConfig>) -> (u16, Reply) {
+    let tcp = connect_from(CLIENT_IP, edge.server.https_tcp_addr()).await;
+    let sni = ServerName::try_from(HOST_NAME).expect("sni");
+    let stream = TlsConnector::from(tls)
+        .connect(sni, tcp)
+        .await
+        .expect("tls handshake");
+    let group = stream
+        .get_ref()
+        .1
+        .negotiated_key_exchange_group()
+        .expect("group")
+        .name();
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .expect("http1 handshake");
+    tokio::spawn(connection);
+    let request = Client::browser(edge).request(FINGERPRINT_PATH, None);
+    let reply = into_reply(sender.send_request(request).await.expect("send")).await;
+    (u16::from(group), reply)
+}
+
+#[tokio::test]
+async fn post_quantum_clients_get_the_hybrid_key_exchange_and_keep_their_fingerprint() {
+    let backend = Backend::spawn().await;
+    let edge = start_edge(vec![domain(HOST_NAME, &backend)], EdgeOptions::default()).await;
+    // A ClientHello with an ML-KEM share spans more than one packet, which JA4 must still read.
+    let (group, reply) = key_exchange_over_tcp(&edge, browser_tls(&edge.root, b"http/1.1")).await;
+    assert_eq!(group, ditchddos_l7::tls::X25519_MLKEM768);
+    assert!(!fingerprints(&reply).0.is_empty());
+
+    let classic = tls_config(&edge.root, ring::default_provider(), b"http/1.1");
+    let (group, reply) = key_exchange_over_tcp(&edge, classic).await;
+    assert_eq!(
+        group, 0x001d,
+        "a client without ML-KEM falls back to X25519"
+    );
+    assert!(!fingerprints(&reply).0.is_empty());
+
+    let before = ditchddos_l7::metrics::metrics().tls_handshakes().0;
+    let (status, _, fingerprint) = h3_get(
+        &edge,
+        &browser_tls(&edge.root, b"h3"),
+        FINGERPRINT_PATH,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        fingerprint.starts_with(b"q"),
+        "the QUIC handshake keeps its JA4"
+    );
+    assert!(ditchddos_l7::metrics::metrics().tls_handshakes().0 > before);
+}

@@ -69,6 +69,7 @@ Most rules take an **action**, written in one of three forms:
 | `path_filter` | | See [Path filter](#path-filter) |
 | `rate_limit` | | See [Rate limit](#rate-limit) |
 | `scan_protection` | `{}` | See [Scan protection](#scan-protection) |
+| `decoys` | `{}` | See [Decoys](#decoys) |
 | `under_attack` | `{}` | Overrides of the global Under Attack settings ([under-attack.md](under-attack.md)) |
 
 Set names refer to IP sets ([datasets.md](../general/datasets.md#ip-sets)). A name that is not
@@ -248,6 +249,20 @@ field by field. A field left out follows the global value.
 { "scan_protection": { "threshold": 20, "ban_secs": 86400 } }
 ```
 
+## Decoys
+
+Made-up answers in place of refusals, both off by default ([waf.md](../../waf.md#decoys)).
+
+```json
+{ "decoys": { "bait_files": true, "ai_labyrinth": true } }
+```
+
+| Field | Meaning |
+|---|---|
+| `bait_files` | Probes for `.env`, `.git`, `.htpasswd`, `.htaccess`, `wp-config.php`, `*.sql` dumps, `.aws/`, `.npmrc`, `.git-credentials` and SSH private keys get a generated file with fake credentials (`200`, rule `decoy:bait`) |
+| `ai_labyrinth` | A request the `ai_scrapers_action` stops, or an expression rule stops for a User-Agent in `ai_crawler`, gets a generated HTML page linking to more of them (`200`, rule `decoy:labyrinth`) |
+| `tarpit_secs` | `0` (off), up to `300`: both kinds of answer are spread over that many seconds, in pieces sent twice a second; at most 512 at once per node, the rest whole |
+
 ## Expression rules
 
 In `advanced` mode the WAF runs `expression_rules` in order instead of the network and anti-bot
@@ -306,6 +321,8 @@ A condition is `{ "type": "all", "of": [ … ] }`, `{ "type": "any", "of": [ …
 | `agent_set` | A User-Agent category, built-in or custom |
 | `user_agent` | The User-Agent text |
 | `uri_path` | The normalized path |
+| `referer` | The whole `Referer` header; empty without one |
+| `referer_host` | The host of `Origin`, or of `Referer` where `Origin` is missing or `null`: lowercase, without port, credentials or a trailing dot; empty without either header or for a URL without `scheme://` |
 | `suspect` | `any`, `suspect_path`, `lfi`, `sqli`, `xss` |
 
 | `op` | Takes |
@@ -314,6 +331,10 @@ A condition is `{ "type": "all", "of": [ … ] }`, `{ "type": "any", "of": [ …
 | `in`, `not_in` | `values` |
 | `contains`, `starts_with`, `ends_with` | `value` |
 | `matches` | `value`, a regular expression |
+
+`user_agent`, `uri_path`, `referer` and `referer_host` take every operator, compared without regard
+to case; the other fields take `eq`, `ne`, `in` and `not_in`. Text fields need a version that knows
+them on every worker: an older worker refuses a domain whose rules name `referer` or `referer_host`.
 
 ## Rule IDs in logs
 

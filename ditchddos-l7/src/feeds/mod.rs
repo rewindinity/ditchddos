@@ -27,8 +27,8 @@ pub use agents::{
 pub(crate) use archive::field_text;
 pub use archive::{tar_entries, tar_entry_ranges};
 pub use asn::{
-    AsnResult, AsnView, AsnsProgress, AsnsReport, JOB as ASNS_JOB, LookupAsn, MAX_ASNS,
-    NetworkLookup, ResolvedAsns, resolve_asns, resolved_asns,
+    AsnList, AsnResult, AsnView, AsnsProgress, AsnsReport, JOB as ASNS_JOB, LookupAsn, MAX_ASNS,
+    NetworkLookup, ResolvedAsns, asn_lists, resolve_asns, resolved_asns,
 };
 pub use countries::{
     CountriesProgress, CountriesReport, CountryResult, CountryView, ImportReport, ImportRequest,

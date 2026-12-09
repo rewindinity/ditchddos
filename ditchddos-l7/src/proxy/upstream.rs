@@ -1,6 +1,8 @@
 use super::pool::{OriginPool, ParsedBackendTarget, UpstreamPool, UpstreamTls};
 use super::{BackendProbe, ProxyError, probe_target};
-use crate::config::{Balancing, DomainLimits, ProxyConfig};
+use crate::config::{
+    Balancing, DomainLimits, MAX_PROXY_ROUTES, ProxyConfig, ProxyRoute, RouteMatch,
+};
 use crate::metrics::{ClientTable, metrics};
 use crate::uptime::{BackendHealth, HealthTracker};
 use crate::waf::rate_bucket;
@@ -56,6 +58,24 @@ pub(crate) struct Group {
 }
 
 pub fn validate_upstream(config: &ProxyConfig) -> Result<(), String> {
+    validate_members(config)?;
+    if config.routes.len() > MAX_PROXY_ROUTES {
+        return Err(format!("more than {MAX_PROXY_ROUTES} routes"));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for route in &config.routes {
+        let path = route.path.as_str();
+        RouteMatcher::compile(route).map_err(|err| format!("route `{path}`: {err}"))?;
+        if !seen.insert(path) {
+            return Err(format!("route `{path}` is listed twice"));
+        }
+        validate_members(&config.for_route(route))
+            .map_err(|err| format!("route `{path}`: {err}"))?;
+    }
+    Ok(())
+}
+
+fn validate_members(config: &ProxyConfig) -> Result<(), String> {
     if config.members().next().is_none() {
         return Err("no backend: set `backend_url` or `backends`".to_string());
     }
@@ -488,7 +508,98 @@ impl UpstreamHealth {
     }
 }
 
-pub(crate) type UpstreamSlot = crate::server::runtime::Slot<Upstreams, Arc<Group>>;
+pub(crate) type UpstreamSlot = crate::server::runtime::Slot<Upstreams, Arc<Routing>>;
+
+enum RouteMatcher {
+    Prefix(String),
+    Exact(String),
+    Regex(regex::Regex),
+}
+
+impl RouteMatcher {
+    fn compile(route: &ProxyRoute) -> Result<Self, String> {
+        let path = route.path.trim();
+        match route.match_type {
+            RouteMatch::Regex => regex::RegexBuilder::new(path)
+                .size_limit(1 << 20)
+                .build()
+                .map(Self::Regex)
+                .map_err(|err| err.to_string()),
+            _ if !path.starts_with('/') => Err("a path starts with `/`".to_string()),
+            RouteMatch::Exact => Ok(Self::Exact(path.to_string())),
+            RouteMatch::Prefix => Ok(Self::Prefix(path.trim_end_matches('/').to_string())),
+        }
+    }
+
+    /// For a prefix, the length to take off when stripping it.
+    fn matches(&self, path: &str) -> Option<usize> {
+        match self {
+            Self::Exact(exact) => (path == exact).then_some(0),
+            Self::Regex(regex) => regex.is_match(path).then_some(0),
+            // `/api` covers `/api` and `/api/…` but not `/apiary`; the root `/` covers everything.
+            Self::Prefix(prefix) => path
+                .strip_prefix(prefix.as_str())
+                .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+                .map(|_| prefix.len()),
+        }
+    }
+}
+
+struct Route {
+    matcher: RouteMatcher,
+    strip_prefix: bool,
+    group: Arc<Group>,
+}
+
+/// Where each path of a domain goes: its routes, and the group for every other path.
+pub(crate) struct Routing {
+    default: Arc<Group>,
+    routes: Vec<Route>,
+}
+
+/// The backend group for a path, and for a stripped prefix how many bytes to take off.
+pub(crate) struct Picked<'a> {
+    pub(crate) group: &'a Arc<Group>,
+    pub(crate) strip: Option<usize>,
+}
+
+impl Routing {
+    pub(crate) fn pick(&self, path: &str) -> Picked<'_> {
+        let found = |kind: fn(&RouteMatcher) -> bool| {
+            self.routes
+                .iter()
+                .filter(move |route| kind(&route.matcher))
+                .filter_map(move |route| route.matcher.matches(path).map(|len| (route, len)))
+        };
+        let chosen = found(|m| matches!(m, RouteMatcher::Exact(_)))
+            .next()
+            .or_else(|| found(|m| matches!(m, RouteMatcher::Regex(_))).next())
+            .or_else(|| {
+                found(|m| matches!(m, RouteMatcher::Prefix(_))).max_by_key(|(_, len)| *len)
+            });
+        match chosen {
+            Some((route, len)) => Picked {
+                group: &route.group,
+                strip: (route.strip_prefix && matches!(route.matcher, RouteMatcher::Prefix(_)))
+                    .then_some(len),
+            },
+            None => Picked {
+                group: &self.default,
+                strip: None,
+            },
+        }
+    }
+
+    pub(crate) fn groups(&self) -> impl Iterator<Item = &Arc<Group>> {
+        std::iter::once(&self.default).chain(self.routes.iter().map(|route| &route.group))
+    }
+}
+
+/// The key a route's group is kept and reported under, next to the domain's own.
+#[must_use]
+pub fn route_key(domain: &str, path: &str) -> String {
+    format!("{domain} {path}")
+}
 
 /// Groups are rebuilt, with fresh health, whenever their domain's proxy settings change.
 #[derive(Default)]
@@ -511,6 +622,28 @@ impl Upstreams {
         let group = Arc::new(Group::build(config)?);
         self.groups.insert(domain.to_string(), Arc::clone(&group));
         Ok(group)
+    }
+
+    pub(crate) fn routing(
+        &self,
+        domain: &str,
+        config: &ProxyConfig,
+    ) -> Result<Arc<Routing>, ProxyError> {
+        let default = self.group(domain, &config.without_routes())?;
+        let mut routes = Vec::with_capacity(config.routes.len());
+        for route in &config.routes {
+            let Ok(matcher) = RouteMatcher::compile(route) else {
+                warn!(domain, path = %route.path, "Skipping a route that does not compile");
+                continue;
+            };
+            let group = self.group(&route_key(domain, &route.path), &config.for_route(route))?;
+            routes.push(Route {
+                matcher,
+                strip_prefix: route.strip_prefix,
+                group,
+            });
+        }
+        Ok(Arc::new(Routing { default, routes }))
     }
 
     /// Probes run only while requests arrive, at most once per interval and backend, so a removed
@@ -971,6 +1104,122 @@ mod tests {
                 assert_eq!(now, index, "{client} moved without cause");
             }
         }
+    }
+
+    fn route(path: &str, match_type: RouteMatch, url: &str, strip_prefix: bool) -> ProxyRoute {
+        ProxyRoute {
+            path: path.to_string(),
+            match_type,
+            backend_url: url.to_string(),
+            backends: Vec::new(),
+            balancing: None,
+            health_path: None,
+            strip_prefix,
+        }
+    }
+
+    fn routed() -> ProxyConfig {
+        ProxyConfig {
+            backend_url: "http://127.0.0.1:8080".to_string(),
+            health_path: Some("/health".to_string()),
+            routes: vec![
+                route("/api", RouteMatch::Prefix, "http://127.0.0.1:8081", false),
+                route(
+                    "/api/v2/",
+                    RouteMatch::Prefix,
+                    "http://127.0.0.1:8082/v2",
+                    true,
+                ),
+                route(
+                    "/api/status",
+                    RouteMatch::Exact,
+                    "http://127.0.0.1:8083",
+                    false,
+                ),
+                route(r"\.php$", RouteMatch::Regex, "http://127.0.0.1:9000", false),
+            ],
+            ..ProxyConfig::default()
+        }
+    }
+
+    fn picked_url(routing: &Routing, path: &str) -> (String, Option<usize>) {
+        let picked = routing.pick(path);
+        (picked.group.member(0).url.clone(), picked.strip)
+    }
+
+    #[test]
+    fn a_path_goes_to_its_route_as_nginx_picks_a_location() {
+        let upstreams = Upstreams::default();
+        let routing = upstreams
+            .routing("example.com", &routed())
+            .expect("routing");
+        let url = |path| picked_url(&routing, path).0;
+
+        assert_eq!(url("/"), "http://127.0.0.1:8080");
+        assert_eq!(url("/apiary"), "http://127.0.0.1:8080");
+        assert_eq!(url("/api"), "http://127.0.0.1:8081");
+        assert_eq!(url("/api/users"), "http://127.0.0.1:8081");
+        assert_eq!(url("/api/v2/users"), "http://127.0.0.1:8082/v2");
+        assert_eq!(url("/api/status"), "http://127.0.0.1:8083");
+        assert_eq!(url("/api/status/x"), "http://127.0.0.1:8081");
+        assert_eq!(url("/api/index.php"), "http://127.0.0.1:9000");
+        assert_eq!(
+            picked_url(&routing, "/api/v2/users").1,
+            Some("/api/v2".len())
+        );
+        assert_eq!(picked_url(&routing, "/api/users").1, None);
+    }
+
+    #[test]
+    fn routes_inherit_the_domain_settings_and_keep_their_own_health() {
+        let upstreams = Upstreams::default();
+        let mut config = routed();
+        config.routes[0].health_path = Some(String::new());
+        config.routes[1].balancing = Some(Balancing::IpHash);
+        let routing = upstreams.routing("example.com", &config).expect("routing");
+        let api = routing.pick("/api/x").group;
+        let v2 = routing.pick("/api/v2/x").group;
+        assert_eq!(api.config.health_path, None);
+        assert_eq!(v2.config.health_path.as_deref(), Some("/health"));
+        assert_eq!(v2.config.balancing, Balancing::IpHash);
+
+        let mut moved = config.clone();
+        moved.routes[0].backend_url = "http://127.0.0.1:8090".to_string();
+        let again = upstreams.routing("example.com", &moved).expect("routing");
+        assert!(Arc::ptr_eq(&routing.default, &again.default));
+        assert!(Arc::ptr_eq(v2, again.pick("/api/v2/x").group));
+        assert!(!Arc::ptr_eq(api, again.pick("/api/x").group));
+    }
+
+    #[test]
+    fn a_route_is_refused_without_a_backend_or_with_a_bad_path() {
+        let mut config = routed();
+        assert_eq!(validate_upstream(&config), Ok(()));
+        config
+            .routes
+            .push(route("/empty", RouteMatch::Prefix, "", false));
+        assert!(validate_upstream(&config).is_err_and(|err| err.contains("/empty")));
+        let mut config = routed();
+        config.routes.push(route(
+            "api",
+            RouteMatch::Prefix,
+            "http://127.0.0.1:1",
+            false,
+        ));
+        assert!(validate_upstream(&config).is_err());
+        let mut config = routed();
+        config
+            .routes
+            .push(route("(", RouteMatch::Regex, "http://127.0.0.1:1", false));
+        assert!(validate_upstream(&config).is_err());
+        let mut config = routed();
+        config.routes.push(route(
+            "/api",
+            RouteMatch::Exact,
+            "http://127.0.0.1:1",
+            false,
+        ));
+        assert!(validate_upstream(&config).is_err_and(|err| err.contains("twice")));
     }
 
     #[test]

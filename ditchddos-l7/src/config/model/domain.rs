@@ -24,6 +24,80 @@ pub struct DomainConfig {
     pub cors: CorsConfig,
     #[serde(default)]
     pub headers: HeadersConfig,
+    /// Checked after the WAF, before the cache and the backend.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub redirects: Vec<RedirectRule>,
+    #[serde(default, skip_serializing_if = "WaitingRoomConfig::is_default")]
+    pub waiting_room: WaitingRoomConfig,
+}
+
+pub const MAX_REDIRECTS: usize = 256;
+
+/// `to` may hold `$1` to `$9` from a regex, and `{host}`, `{path}`, `{query}` and `{request_uri}`
+/// (the path and query) of the request. A prefix rule appends what follows the prefix: `/old` to
+/// `/new` sends `/old/a` to `/new/a`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RedirectRule {
+    pub from: String,
+    #[serde(default, skip_serializing_if = "RouteMatch::is_prefix")]
+    pub match_type: RouteMatch,
+    pub to: String,
+    /// `301`, `302`, `303`, `307` or `308`.
+    #[serde(default = "default_redirect_status")]
+    pub status: u16,
+    /// Appends the request's query to a `to` that has none.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub keep_query: bool,
+}
+
+const fn default_redirect_status() -> u16 {
+    301
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_true(value: &bool) -> bool {
+    *value
+}
+
+/// Lets a set number of visitors in at once and queues the rest on a page that asks again until
+/// a place frees up. Counted on each node apart.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WaitingRoomConfig {
+    pub enabled: bool,
+    /// Visitors inside at once on one node.
+    pub max_active: u32,
+    /// A visitor stays inside this long after their last request.
+    pub session_secs: u64,
+    /// How often the queue page asks again.
+    pub refresh_secs: u32,
+    /// Path prefixes that never wait, such as health checks, webhooks or an API.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub exempt_paths: Vec<String>,
+}
+
+impl Default for WaitingRoomConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_active: 500,
+            session_secs: 300,
+            refresh_secs: 15,
+            exempt_paths: Vec::new(),
+        }
+    }
+}
+
+impl WaitingRoomConfig {
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 impl DomainConfig {
@@ -152,6 +226,52 @@ pub struct ProxyConfig {
     /// Requests in flight from one client (an IPv4 address or an `ipv6.client_prefix` network) to
     /// this domain's backends. More get `503` at once. `0` is unlimited.
     pub max_requests_per_client: u32,
+    /// Paths served by backends of their own, as nginx `location` blocks with `proxy_pass` do.
+    /// A request no route matches goes to `backend_url` and `backends`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub routes: Vec<ProxyRoute>,
+}
+
+pub const MAX_PROXY_ROUTES: usize = 64;
+
+/// Exact paths first, then regexes in order, then the longest prefix, as nginx picks a `location`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProxyRoute {
+    /// A prefix such as `/api` covers `/api` and everything under `/api/`, an exact path only
+    /// itself, and a regex any path it matches. Compared with case, against the normalized path.
+    pub path: String,
+    #[serde(default, skip_serializing_if = "RouteMatch::is_prefix")]
+    pub match_type: RouteMatch,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub backend_url: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub backends: Vec<BackendConfig>,
+    /// The domain's balancing when left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balancing: Option<Balancing>,
+    /// The domain's health check path when left out; an empty string turns checks off here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_path: Option<String>,
+    /// Takes a prefix off before forwarding: `/api/users` reaches the backend as `/users`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub strip_prefix: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteMatch {
+    #[default]
+    Prefix,
+    Exact,
+    Regex,
+}
+
+impl RouteMatch {
+    #[must_use]
+    pub fn is_prefix(&self) -> bool {
+        *self == Self::Prefix
+    }
 }
 
 impl Default for ProxyConfig {
@@ -172,11 +292,38 @@ impl Default for ProxyConfig {
             pass_client_headers: Vec::new(),
             max_requests_per_backend: 0,
             max_requests_per_client: 256,
+            routes: Vec::new(),
         }
     }
 }
 
 impl ProxyConfig {
+    /// The settings a route's backends use: the domain's, with the route's backends and overrides.
+    #[must_use]
+    pub fn for_route(&self, route: &ProxyRoute) -> Self {
+        Self {
+            backend_url: route.backend_url.clone(),
+            backends: route.backends.clone(),
+            balancing: route.balancing.unwrap_or(self.balancing),
+            health_path: match &route.health_path {
+                Some(path) if path.trim().is_empty() => None,
+                Some(path) => Some(path.clone()),
+                None => self.health_path.clone(),
+            },
+            routes: Vec::new(),
+            ..self.clone()
+        }
+    }
+
+    /// The settings of the backends no route claims.
+    #[must_use]
+    pub fn without_routes(&self) -> Self {
+        Self {
+            routes: Vec::new(),
+            ..self.clone()
+        }
+    }
+
     /// `(url, weight, backup)` of every backend, `backend_url` first.
     pub fn members(&self) -> impl Iterator<Item = (&str, u32, bool)> {
         let single =
@@ -229,6 +376,10 @@ pub enum TlsCertConfig {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         sync_to_workers: bool,
     },
+    /// No certificate yet: the domain answers over plain HTTP, and a TLS handshake for it fails
+    /// until a certificate is uploaded or ACME is switched on.
+    #[serde(rename = "none")]
+    NoCertificate,
 }
 
 impl TlsCertConfig {
@@ -318,7 +469,7 @@ impl AcmeConfig {
                 auto_renew: auto_renew.unwrap_or(self.auto_renew),
                 renew_before_days: renew_before_days.unwrap_or(self.renew_before_days),
             }),
-            TlsCertConfig::Custom { .. } => None,
+            TlsCertConfig::Custom { .. } | TlsCertConfig::NoCertificate => None,
         }
     }
 }

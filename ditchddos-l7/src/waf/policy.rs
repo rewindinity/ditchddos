@@ -268,6 +268,8 @@ mod tests {
                 challenge: Default::default(),
                 cors: Default::default(),
                 headers: Default::default(),
+                redirects: Vec::new(),
+                waiting_room: Default::default(),
             });
         }
         Arc::new(config)

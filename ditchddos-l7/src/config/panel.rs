@@ -217,6 +217,81 @@ impl From<StoredApiToken> for ApiTokenConfig {
     }
 }
 
+pub const MAX_PANEL_USERS: usize = 50;
+pub const MAX_USERNAME_CHARS: usize = 64;
+
+/// Someone besides the admin who signs in to the panel. What they may do is given as for an API
+/// token; account settings, API tokens and other users stay with the admin.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PanelUserConfig {
+    /// 12 hex digits; stays when the name changes.
+    pub id: String,
+    pub username: String,
+    pub password_hash: String,
+    pub permissions: ApiPermissions,
+    /// Empty reaches every domain; otherwise only routes tied to one of these.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub domains: Vec<String>,
+    /// Empty lets them sign in from any address the panel admits.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub networks: Vec<String>,
+    /// Kept with its settings but unable to sign in.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disabled: bool,
+    pub created: u64,
+}
+
+impl std::fmt::Debug for PanelUserConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PanelUserConfig")
+            .field("id", &self.id)
+            .field("username", &self.username)
+            .field("password_hash", &"<set>")
+            .field("permissions", &self.permissions)
+            .field("domains", &self.domains)
+            .field("networks", &self.networks)
+            .field("disabled", &self.disabled)
+            .field("created", &self.created)
+            .finish()
+    }
+}
+
+impl PanelUserConfig {
+    /// A sign-in name: letters, digits and `.`, `_`, `-`, `@`.
+    pub fn check_username(username: &str) -> Result<(), String> {
+        let chars = username.chars().count();
+        if chars == 0 || chars > MAX_USERNAME_CHARS {
+            return Err(format!(
+                "a username has 1 to {MAX_USERNAME_CHARS} characters"
+            ));
+        }
+        if !username
+            .chars()
+            .all(|c| c.is_alphanumeric() || "._-@".contains(c))
+        {
+            return Err(format!(
+                "`{username}`: a username holds letters, digits and . _ - @ only"
+            ));
+        }
+        Ok(())
+    }
+
+    /// As an API token, so one permission table covers both.
+    pub fn as_token(&self) -> ApiTokenConfig {
+        ApiTokenConfig {
+            id: format!("user-{}", self.id),
+            name: self.username.clone(),
+            digest: String::new(),
+            permissions: self.permissions.clone(),
+            domains: self.domains.clone(),
+            networks: self.networks.clone(),
+            created: self.created,
+            expires: None,
+        }
+    }
+}
+
 /// A WebAuthn credential of the admin. Nothing in it is secret.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

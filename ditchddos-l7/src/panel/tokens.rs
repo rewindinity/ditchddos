@@ -49,6 +49,8 @@ fn split(token: &str) -> Option<(&str, &str)> {
 pub(super) struct TokenGrant {
     pub(super) token: Arc<ApiTokenConfig>,
     networks: Arc<[ip_network::IpNetwork]>,
+    /// Set for a signed-in panel user, whose browser session stands in for a token.
+    user: Option<String>,
 }
 
 /// Each token's configuration and parsed networks, rebuilt only when that token changes, so a
@@ -82,11 +84,27 @@ impl TokenGrant {
         Self {
             token: Arc::new(token),
             networks,
+            user: None,
         }
     }
 
-    pub(super) fn name(&self) -> &str {
-        &self.token.name
+    pub(super) fn for_user(user: &crate::config::PanelUserConfig) -> Self {
+        Self {
+            user: Some(user.id.clone()),
+            ..Self::new(user.as_token())
+        }
+    }
+
+    pub(super) fn user(&self) -> Option<&str> {
+        self.user.as_deref()
+    }
+
+    /// What the activity log names as the one who acted.
+    pub(super) fn label(&self) -> String {
+        match self.user {
+            Some(_) => format!("user {}", self.token.name),
+            None => format!("API token {}", self.token.name),
+        }
     }
 
     pub(super) fn id(&self) -> &str {
@@ -252,7 +270,16 @@ pub(super) fn requirement(method: &Method, parts: &[&str], uri: &Uri) -> Require
         ("GET", ["cluster", "sync" | "preview"]) => Needs(System, Read),
 
         // Restore points and unredacted exports carry every secret of the node.
-        ("GET", ["backup", "config" | "archive"]) if unredacted() => Needs(Backup, Write),
+        ("GET", ["backup", "config" | "archive"] | ["domains", _, "export"]) if unredacted() => {
+            Needs(Backup, Write)
+        }
+        ("POST", ["domains", _, "restore", "preview" | "apply"])
+            if query_param(uri, "point").is_some() =>
+        {
+            Needs(Backup, Write)
+        }
+        ("GET", ["domains", _, "export"]) => Needs(Domains, Read),
+        ("POST", ["domains", _, "restore", "preview" | "apply"]) => Needs(Domains, Write),
         ("GET", ["backup", "config" | "archive" | "points"]) => Needs(Backup, Read),
         ("GET", ["backup", "points", _])
         | ("POST", ["backup", "points"] | ["backup", "preview" | "apply"])
@@ -276,6 +303,14 @@ pub(super) fn refusal(
     uri: &Uri,
 ) -> Option<Refusal> {
     match requirement(method, parts, uri) {
+        // Signing out and their own password are a user's; the rest of the account is the admin's.
+        Requirement::Account if grant.user.is_some() => {
+            return (!matches!(
+                (method.as_str(), parts),
+                ("POST", ["logout" | "password"]) | ("GET", ["session" | "account"])
+            ))
+            .then(|| forbidden("only the panel's admin may do this"));
+        }
         Requirement::Account => {
             return Some(forbidden(
                 "API tokens cannot use account routes; sign in to the panel instead",
@@ -306,7 +341,10 @@ fn domain_refusal(
     parts: &[&str],
     uri: &Uri,
 ) -> Option<Refusal> {
-    let outside = |domain: &str| forbidden(format!("this token does not cover {domain}"));
+    let outside = |domain: &str| match grant.user {
+        Some(_) => forbidden(format!("your account does not cover {domain}")),
+        None => forbidden(format!("this token does not cover {domain}")),
+    };
     match (method.as_str(), parts) {
         ("GET", ["token"]) | ("GET" | "POST", ["domains"]) => None,
         (_, ["domains", name, ..]) => (!grant.covers(name)).then(|| outside(name)),
@@ -318,9 +356,10 @@ fn domain_refusal(
                 )),
             }
         }
-        _ => Some(forbidden(
-            "this token is limited to some domains, and this route is not tied to one",
-        )),
+        _ => Some(forbidden(match grant.user {
+            Some(_) => "your account is limited to some domains, and this page spans all of them",
+            None => "this token is limited to some domains, and this route is not tied to one",
+        })),
     }
 }
 
@@ -405,13 +444,13 @@ pub(super) struct TokenChange {
     password: String,
 }
 
-struct Shape {
-    name: String,
-    domains: Vec<String>,
-    networks: Vec<String>,
+pub(super) struct Shape {
+    pub(super) name: String,
+    pub(super) domains: Vec<String>,
+    pub(super) networks: Vec<String>,
 }
 
-fn shape(
+pub(super) fn shape(
     name: &str,
     permissions: &ApiPermissions,
     domains: Vec<String>,

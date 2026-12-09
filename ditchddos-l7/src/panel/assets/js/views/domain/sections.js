@@ -37,6 +37,98 @@ export function backendHealth(state) {
   return statusDot("good", `${t("Up")}${busy}`);
 }
 
+const ROUTE_MATCHES = [
+  ["prefix", t("Starts with")],
+  ["exact", t("Is exactly")],
+  ["regex", t("Matches regex")],
+];
+
+// One backend per line: the address, then optionally "weight=N" and "backup".
+function backendLines(route) {
+  const lines = [];
+  if (route.backend_url) lines.push(route.backend_url);
+  for (const backend of route.backends ?? []) {
+    const extra = [backend.weight > 1 ? `weight=${backend.weight}` : "", backend.backup ? "backup" : ""].filter(Boolean);
+    lines.push([backend.url, ...extra].join(" "));
+  }
+  return lines;
+}
+
+function readBackendLines(route, lines) {
+  route.backend_url = "";
+  route.backends = lines.map((line) => {
+    const [url, ...words] = line.trim().split(/\s+/);
+    const weight = Number(words.find((word) => word.startsWith("weight="))?.slice(7));
+    return { url, weight: Number.isInteger(weight) && weight > 0 ? weight : 1, backup: words.includes("backup") };
+  }).filter((backend) => backend.url);
+}
+
+// Paths with backends of their own, as nginx location blocks with proxy_pass.
+function routesEditor(domain, touch, health) {
+  const proxy = domain.mode;
+  proxy.routes ??= [];
+  const holder = el("div");
+  const cells = [];
+  const drawHealth = () => {
+    for (const { route, cell } of cells) {
+      const key = `${domain.domain} ${route.path}`;
+      const states = health.nodes.flatMap((node) => node.domains?.find((entry) => entry.domain === key)?.backends ?? []);
+      cell.replaceChildren(...(route.backends ?? []).map((backend) => {
+        const state = states.find((entry) => entry.url === backend.url);
+        return el("div", el("span.hint.mono", `${backend.url} `), backendHealth(state));
+      }));
+    }
+  };
+  const draw = () => {
+    cells.length = 0;
+    holder.replaceChildren(
+      ...proxy.routes.map((route, index) => {
+        if (route.backend_url) readBackendLines(route, backendLines(route));
+        const cell = el("div.backend-health");
+        cells.push({ route, cell });
+        const set = (key) => (value) => {
+          if (value === null || value === false || value === "prefix") delete route[key];
+          else route[key] = value;
+          touch();
+        };
+        return el(
+          "div.route-card",
+          el(
+            "div.field-grid",
+            field(t("Path"), input(route.path, (value) => { route.path = value.trim(); touch(); }, { class: "input mono", placeholder: "/api" })),
+            field(t("Match"), select(route.match_type ?? "prefix", ROUTE_MATCHES, set("match_type"))),
+          ),
+          field(t("Backends"), linesInput(backendLines(route), (lines) => { readBackendLines(route, lines); touch(); }, {
+            class: "input mono",
+            rows: 2,
+            placeholder: "http://127.0.0.1:8081\nhttp://127.0.0.1:8082 weight=2 backup",
+          }), t("One per line. Add weight=N to send it more requests, and backup to use it only while the others are down.")),
+          cell,
+          el(
+            "div.field-grid",
+            field(t("Balancing"), select(route.balancing ?? "", [["", t("As the domain")], ...BALANCING], (value) => set("balancing")(value || null))),
+            field(t("Health check path"), input(route.health_path ?? "", (value) => set("health_path")(value.trim() === "" ? null : value.trim()), { class: "input mono", placeholder: t("As the domain") })),
+          ),
+          toggle(!!route.strip_prefix, set("strip_prefix"), t("Strip the prefix"), t("/api/users reaches the backend as /users. Only for paths that start with the prefix.")),
+          button(t("Remove this route"), async () => {
+            proxy.routes.splice(index, 1);
+            draw();
+            touch();
+          }, { name: "bx-trash", kind: "quiet" }),
+        );
+      }),
+      button(t("Add a route"), async () => {
+        proxy.routes.push({ path: "/api", backend_url: "", backends: [] });
+        draw();
+        touch();
+      }, { name: "bx-plus" }),
+    );
+    drawHealth();
+  };
+  draw();
+  return { drawHealth, node: holder };
+}
+
 // The single backend_url becomes the first entry of the list once the list is edited.
 export function upstreamEditor(domain, touch, health) {
   const proxy = domain.mode;
@@ -126,11 +218,18 @@ export function upstreamEditor(domain, touch, health) {
     proxy[key] = value;
     touch();
   };
+  const routes = routesEditor(domain, touch, health);
   return {
-    drawHealth,
+    drawHealth: () => {
+      drawHealth();
+      routes.drawHealth();
+    },
     node: el(
       "div.limit-fields",
       holder,
+      el("h3.subhead", t("Paths with their own backends")),
+      el("p.hint", t("Like nginx location blocks: an exact path wins, then the first regex that matches, then the longest prefix. Every other path goes to the backends above. Each route keeps the settings below unless it sets its own balancing or health check.")),
+      routes.node,
       el(
         "div.field-grid",
         field(t("Balancing"), select(proxy.balancing ?? "round_robin", BALANCING, set("balancing"))),
@@ -208,26 +307,42 @@ export function protocolsSection(domain, touch) {
   );
 }
 
-export function uploadCertificate(name, onDone) {
-  const pair = { cert: "", key: "" };
-  const fileInto = (key) =>
-    el("input", {
+// Reads a PEM pair from files or pasted text; both are checked by the node before they are kept.
+export function certificateFields(pair) {
+  const source = (key, label, accept) => {
+    const pasted = el("textarea.input.mono", {
+      rows: 4,
+      placeholder: key === "cert" ? "-----BEGIN CERTIFICATE-----" : "-----BEGIN PRIVATE KEY-----",
+      "aria-label": label,
+      oninput: (event) => { pair[key] = event.target.value; },
+    });
+    const picker = el("input", {
       type: "file",
-      accept: ".pem,.crt,.key",
+      accept,
       onchange: async (event) => {
         const [file] = event.target.files;
-        if (file) pair[key] = await file.text();
+        if (!file) return;
+        pair[key] = await file.text();
+        pasted.value = pair[key];
       },
     });
+    return field(label, el("div.cert-source", picker, pasted));
+  };
+  return [
+    source("cert", t("Certificate"), ".pem,.crt,.cer"),
+    source("key", t("Private key"), ".pem,.key"),
+  ];
+}
+
+export function uploadCertificate(name, onDone) {
+  const pair = { cert: "", key: "" };
   formDialog({
     title: t("Upload certificate"),
-    intro: t("Use PEM files. The chain goes first in the certificate file."),
-    fields: [
-      field(t("Certificate"), fileInto("cert")),
-      field(t("Private key"), fileInto("key")),
-    ],
+    intro: t("Choose PEM files or paste their text. The chain goes first in the certificate file."),
+    fields: certificateFields(pair),
     submit: t("Upload certificate"),
     onSubmit: async () => {
+      if (!pair.cert.trim() || !pair.key.trim()) throw new Error(t("Give both the certificate and its private key."));
       const view = await api.uploadCertificate(name, pair.cert, pair.key);
       toast(t("Certificate uploaded"));
       onDone(view);
@@ -238,28 +353,37 @@ export function uploadCertificate(name, onDone) {
 export function certificateSection(view, touch, reload) {
   const { domain } = view;
   const holder = el("div");
+  // "Own certificate" changes nothing until a pair is uploaded, which switches the domain to it.
+  let choice = domain.tls.mode;
   const draw = () => {
-    holder.replaceChildren(
-      domain.tls.mode === "acme"
-        ? el("p.hint", t("Issued and renewed automatically. The domain must already point at this cluster."))
-        : el(
-            "div",
-            el("p.hint.mono", domain.tls.cert_path ?? t("No certificate uploaded")),
-            button(t("Upload certificate"), async () => uploadCertificate(domain.domain, reload), {
-              name: "bx-upload",
-            }),
-          ),
-    );
+    const upload = button(t("Upload certificate"), async () => uploadCertificate(domain.domain, reload), { name: "bx-upload" });
+    let body;
+    if (choice === "acme") {
+      body = el("p.hint", t("Issued and renewed automatically. The domain must already point at this cluster."));
+    } else if (choice === "none") {
+      body = notice("warn", t("No certificate yet"), t("The domain answers over plain HTTP only, and HTTPS visitors get a TLS error. Challenges need HTTPS, so a challenged client is refused. Upload a certificate or switch to Let's Encrypt when you can."), upload);
+    } else if (domain.tls.mode === "custom") {
+      body = el("div", el("p.hint.mono", domain.tls.cert_path), upload);
+    } else {
+      body = el("div", el("p.hint", t("Upload your certificate and key; the domain switches to them once they are checked and stored.")), upload);
+    }
+    holder.replaceChildren(body);
   };
   draw();
 
   return section(
     t("Certificate"),
     t("Uploaded certificates stay on this node. Workers report any they are missing on the Overview."),
-    segmented(domain.tls.mode, [["acme", t("Let's Encrypt")], ["custom", t("Custom certificate")]], (value) => {
-      domain.tls = value === "acme" ? { mode: "acme" } : { mode: "custom", cert_path: "", key_path: "" };
+    segmented(choice, [["acme", t("Let's Encrypt")], ["custom", t("Custom certificate")], ["none", t("None (HTTP only)")]], (value) => {
+      choice = value;
+      if (value === "acme" && domain.tls.mode !== "acme") {
+        domain.tls = { mode: "acme" };
+        touch();
+      } else if (value === "none" && domain.tls.mode !== "none") {
+        domain.tls = { mode: "none" };
+        touch();
+      }
       draw();
-      touch();
     }, t("Certificate source")),
     holder,
   );
@@ -284,6 +408,98 @@ export function limitsSection(domain, touch) {
       field(t("Slowest request body (bytes/s)"), numberInput(limits.body_min_rate_bytes ?? 512, set("body_min_rate_bytes"), { min: 0 }), t("The average a request body must keep after its grace, or it gets a 408 and the connection is closed. 0 is unlimited.")),
       field(t("Request body grace (seconds)"), numberInput(limits.body_grace_secs ?? 10, set("body_grace_secs"), { min: 0 }), t("Also before the response rate below applies.")),
       field(t("Slowest response (bytes/s)"), numberInput(limits.send_min_rate_bytes ?? 1024, set("send_min_rate_bytes"), { min: 0 }), t("A client taking a response slower than this, over 30 seconds of waiting on it, has its connection reset. Waiting on the backend does not count. 0 is unlimited.")),
+    ),
+  );
+}
+
+const REDIRECT_STATUSES = [
+  ["301", t("301 Moved permanently")],
+  ["302", t("302 Found (temporary)")],
+  ["307", t("307 Temporary, keeps the method")],
+  ["308", t("308 Permanent, keeps the method")],
+  ["303", t("303 See other")],
+];
+
+export function redirectsSection(domain, touch) {
+  domain.redirects ??= [];
+  const holder = el("div");
+  const draw = () => {
+    holder.replaceChildren(
+      domain.redirects.length === 0
+        ? el("p.hint", t("No redirects."))
+        : table(
+            [
+              {
+                title: t("From"),
+                cell: (row) => el(
+                  "div.stack-tight",
+                  select(row.match_type ?? "prefix", ROUTE_MATCHES, (value) => {
+                    if (value === "prefix") delete row.match_type;
+                    else row.match_type = value;
+                    touch();
+                  }, { "aria-label": t("Match") }),
+                  input(row.from, (value) => { row.from = value.trim(); touch(); }, { class: "input mono", placeholder: "/old", "aria-label": t("From") }),
+                ),
+              },
+              {
+                title: t("To"),
+                cell: (row) => input(row.to, (value) => { row.to = value.trim(); touch(); }, { class: "input mono", placeholder: "https://example.com/new", "aria-label": t("To") }),
+              },
+              {
+                title: t("Status"),
+                cell: (row) => select(String(row.status ?? 301), REDIRECT_STATUSES, (value) => { row.status = Number(value); touch(); }, { "aria-label": t("Status") }),
+              },
+              {
+                title: t("Keep query"),
+                cell: (row) => toggle(row.keep_query ?? true, (value) => {
+                  if (value) delete row.keep_query;
+                  else row.keep_query = false;
+                  touch();
+                }, t("Keep query"), null, { hideLabel: true }),
+              },
+              {
+                title: "",
+                cell: (row) => button("", async () => {
+                  domain.redirects.splice(domain.redirects.indexOf(row), 1);
+                  draw();
+                  touch();
+                }, { name: "bx-x", title: t("Remove this redirect"), kind: "quiet" }),
+              },
+            ],
+            domain.redirects,
+          ),
+      button(t("Add a redirect"), async () => {
+        domain.redirects.push({ from: "/", to: "", status: 301 });
+        draw();
+        touch();
+      }, { name: "bx-plus" }),
+    );
+  };
+  draw();
+  return section(
+    t("Redirects"),
+    t("Checked in order after the WAF; the first that matches answers. A prefix carries the rest of the path: /old to /new sends /old/a to /new/a, and / to https://new.example.com moves the whole domain. A regex can use $1 to $9, and any target {host}, {path}, {query} and {request_uri}."),
+    holder,
+  );
+}
+
+export function waitingRoomSection(domain, touch) {
+  domain.waiting_room ??= {};
+  const room = domain.waiting_room;
+  const set = (key) => (value) => {
+    room[key] = value;
+    touch();
+  };
+  return section(
+    t("Waiting room"),
+    t("During a rush, lets a set number of visitors in at once and queues the rest on a page that checks again by itself, first come, first served. Bans, the WAF and redirects come first. Each node counts its own visitors."),
+    toggle(!!room.enabled, set("enabled"), t("Queue visitors past the limit")),
+    el(
+      "div.field-grid",
+      field(t("Visitors inside at once"), numberInput(room.max_active ?? 500, set("max_active"), { min: 1 }), t("Per node.")),
+      field(t("A visitor leaves after (seconds)"), numberInput(room.session_secs ?? 300, set("session_secs"), { min: 10 }), t("Counted from their last request.")),
+      field(t("The queue page checks every (seconds)"), numberInput(room.refresh_secs ?? 15, set("refresh_secs"), { min: 5, max: 300 })),
+      field(t("Paths that never wait"), linesInput(room.exempt_paths ?? [], set("exempt_paths"), { class: "input mono", rows: 3, placeholder: "/api\n/webhooks" }), t("One prefix per line, such as an API, webhooks or health checks. Requests that do not take HTML get 503 with Retry-After instead of the page.")),
     ),
   );
 }

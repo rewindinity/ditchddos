@@ -166,12 +166,11 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
 
 impl Fetcher {
     pub fn new() -> Result<Self, String> {
-        let config =
-            rustls::ClientConfig::builder_with_provider(crate::tls::ring_crypto_provider())
-                .with_safe_default_protocol_versions()
-                .map_err(|err| err.to_string())?
-                .with_root_certificates(crate::tls::system_root_store())
-                .with_no_client_auth();
+        let config = rustls::ClientConfig::builder_with_provider(crate::tls::crypto_provider())
+            .with_safe_default_protocol_versions()
+            .map_err(|err| err.to_string())?
+            .with_root_certificates(crate::tls::system_root_store())
+            .with_no_client_auth();
         Ok(Self::with_tls_config(Arc::new(config)))
     }
 

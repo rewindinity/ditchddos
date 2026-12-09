@@ -104,6 +104,11 @@ pub(super) fn non_empty(value: Option<String>) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+pub(super) enum Signed {
+    Admin,
+    User(crate::config::PanelUserConfig),
+}
+
 pub(super) fn session_token(req: &Request<Incoming>) -> Option<&str> {
     req.headers()
         .get_all(COOKIE)
@@ -419,8 +424,24 @@ impl Panel {
     }
 
     pub(super) fn is_signed_in(&self, req: &Request<Incoming>) -> bool {
-        let bound = credential(&self.context.engine.load().panel);
-        session_token(req).is_some_and(|token| self.sessions.is_valid(token, &bound))
+        matches!(self.signed(req), Some(Signed::Admin))
+    }
+
+    /// Whose live session the request carries, checked against the credentials in force.
+    pub(super) fn signed(&self, req: &Request<Incoming>) -> Option<Signed> {
+        let (held, user) = self.sessions.holder(session_token(req)?)?;
+        let config = self.context.engine.load();
+        match user {
+            None => (held == credential(&config.panel)).then_some(Signed::Admin),
+            Some(id) => {
+                let user = config
+                    .panel
+                    .users
+                    .iter()
+                    .find(|user| user.id == id && !user.disabled)?;
+                (held == super::auth::user_credential(user)).then(|| Signed::User(user.clone()))
+            }
+        }
     }
 
     async fn api(&self, req: Request<Incoming>, peer: SocketAddr, route: &str) -> ApiResponse {
@@ -440,9 +461,14 @@ impl Panel {
                     }
                 }
             }
-            None => None,
+            None => match self.signed(&req) {
+                Some(Signed::User(user)) => Some(TokenGrant::for_user(&user)),
+                _ => None,
+            },
         };
-        if mutating && grant.is_none() && !is_same_origin(&req) {
+        // A user's grant comes from a browser cookie, which a forged request carries too.
+        let from_browser = grant.as_ref().is_none_or(|grant| grant.user().is_some());
+        if mutating && from_browser && !is_same_origin(&req) {
             return reply(Err::<(), _>(Refusal::new(
                 StatusCode::FORBIDDEN,
                 "cross-site request refused",
@@ -463,9 +489,11 @@ impl Panel {
             if let Some(refused) = super::tokens::refusal(grant, &method, &parts, req.uri()) {
                 return reply(Err::<(), _>(refused));
             }
-            self.token_use.record(grant.id());
+            if grant.user().is_none() {
+                self.token_use.record(grant.id());
+            }
         }
-        let token_name = grant.as_ref().map(|grant| grant.name().to_owned());
+        let token_name = grant.as_ref().map(TokenGrant::label);
         // One boxed call site: the route future is large, and each inline copy of it costs a
         // debug build its full size in stack.
         let handled = async {
@@ -508,8 +536,10 @@ impl Panel {
     ) -> ApiResponse {
         match (method, parts) {
             (&Method::GET, ["token"]) => reply(self.token_self(grant)),
+            (&Method::GET, ["session"]) => reply(Ok(self.session(&req))),
+            (_, ["account", "users", ..]) => Box::pin(self.users_route(method, parts, req)).await,
             (_, ["logout" | "password" | "account", ..]) => {
-                Box::pin(self.account_route(method, parts, req, peer)).await
+                Box::pin(self.account_route(method, parts, req, peer, grant)).await
             }
             (
                 _,

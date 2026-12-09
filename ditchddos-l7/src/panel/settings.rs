@@ -148,6 +148,10 @@ fn restart_fields(boot: &DitchConfig, now: &DitchConfig) -> Vec<&'static str> {
     );
     check("ipv6.prefer", boot.ipv6.prefer != now.ipv6.prefer);
     check(
+        "listeners.post_quantum",
+        boot.listeners.post_quantum != now.listeners.post_quantum,
+    );
+    check(
         "panel.tls",
         boot.panel.tls.is_some() != now.panel.tls.is_some(),
     );
@@ -177,6 +181,7 @@ impl Panel {
     pub(super) fn node_settings(&self) -> serde_json::Value {
         let config = self.context.engine.load();
         let listeners = &config.listeners;
+        let handshakes = crate::metrics::metrics().tls_handshakes();
         json!({
             "node_id": config.node_id,
             "mode": self.context.mode,
@@ -193,6 +198,11 @@ impl Panel {
             },
             "listeners": listeners,
             "max_connections_effective": crate::server::effective_max_connections(listeners),
+            "tls_handshakes": {
+                "post_quantum_active": crate::tls::post_quantum_active(),
+                "post_quantum": handshakes.0,
+                "total": handshakes.1,
+            },
             "ipv6": config.ipv6,
             "panel": PanelSettings {
                 panel_bind: listeners.panel_bind.clone(),

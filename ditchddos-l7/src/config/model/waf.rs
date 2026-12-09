@@ -153,6 +153,36 @@ pub struct DomainWafConfig {
     /// The OWASP CRS subset with anomaly scoring.
     #[serde(skip_serializing_if = "crate::config::CrsConfig::is_default")]
     pub crs: crate::config::CrsConfig,
+    /// Made-up answers that keep scanners and AI crawlers busy instead of refusing them.
+    #[serde(skip_serializing_if = "DecoyConfig::is_default")]
+    pub decoys: DecoyConfig,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DecoyConfig {
+    /// Probes for `.env`, `.git`, keys and dumps get made-up files full of fake credentials.
+    pub bait_files: bool,
+    /// AI crawlers the anti-bot rules stop get endless generated pages that link to each other.
+    pub ai_labyrinth: bool,
+    /// Spreads each decoy over this many seconds, a few bytes at a time. `0` sends it at once.
+    /// Capped at [`MAX_TARPIT_SECS`].
+    #[serde(skip_serializing_if = "is_zero")]
+    pub tarpit_secs: u32,
+}
+
+pub const MAX_TARPIT_SECS: u32 = 300;
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero(value: &u32) -> bool {
+    *value == 0
+}
+
+impl DecoyConfig {
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -255,6 +285,7 @@ impl Default for DomainWafConfig {
             auto_signatures: AutoSignatureConfig::default(),
             api: crate::config::ApiConfig::default(),
             crs: crate::config::CrsConfig::default(),
+            decoys: DecoyConfig::default(),
         }
     }
 }

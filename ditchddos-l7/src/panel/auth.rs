@@ -113,6 +113,8 @@ struct Session {
     last_seen: u64,
     address: Option<IpAddr>,
     user_agent: String,
+    /// The `panel.users` id; `None` for the admin.
+    user: Option<String>,
 }
 
 /// A session as the Account view lists it. `id` is a prefix of the token's digest, which names it
@@ -148,6 +150,16 @@ pub(super) fn credential(panel: &crate::config::PanelConfig) -> Vec<u8> {
     digest(&SHA256, &bound).as_ref().to_vec()
 }
 
+/// Changes with the user's name or password, which ends their sessions.
+pub(super) fn user_credential(user: &crate::config::PanelUserConfig) -> Vec<u8> {
+    let mut bound = b"user\0".to_vec();
+    for part in [&user.id, &user.username, &user.password_hash] {
+        bound.extend_from_slice(part.as_bytes());
+        bound.push(0);
+    }
+    digest(&SHA256, &bound).as_ref().to_vec()
+}
+
 pub(super) fn same_text(presented: &str, expected: &str) -> bool {
     crate::cluster::key_matches(expected, presented.as_bytes())
 }
@@ -159,7 +171,7 @@ fn token_digest(token: &str) -> Vec<u8> {
 impl Sessions {
     #[cfg(test)]
     pub(super) fn create(&self, ttl: Duration, credential: &[u8]) -> Option<String> {
-        self.create_for(ttl, credential, None, "")
+        self.create_for(ttl, credential, None, "", None)
     }
 
     pub(super) fn create_for(
@@ -168,6 +180,7 @@ impl Sessions {
         credential: &[u8],
         address: Option<IpAddr>,
         user_agent: &str,
+        user: Option<String>,
     ) -> Option<String> {
         let token = random_hex(32)?;
         let now = Instant::now();
@@ -192,6 +205,7 @@ impl Sessions {
                 last_seen: wall,
                 address,
                 user_agent: user_agent.chars().take(MAX_USER_AGENT_CHARS).collect(),
+                user,
             },
         );
         Some(token)
@@ -204,6 +218,7 @@ impl Sessions {
         let expiries = self.expiries.lock().expect("session lock");
         expiries.values().any(|session| {
             session.expiry > now
+                && session.user.is_none()
                 && session.credential == credential
                 && session
                     .address
@@ -211,17 +226,28 @@ impl Sessions {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn is_valid(&self, token: &str, credential: &[u8]) -> bool {
+        self.holder(token)
+            .is_some_and(|(held, user)| user.is_none() && held == credential)
+    }
+
+    /// The credential a live session was bound to and the user it belongs to, `None` for the
+    /// admin. The caller compares the credential with the one in force.
+    pub(super) fn holder(&self, token: &str) -> Option<(Vec<u8>, Option<String>)> {
         let mut expiries = self.expiries.lock().expect("session lock");
-        match expiries.get_mut(&token_digest(token)) {
-            Some(session)
-                if session.expiry > Instant::now() && session.credential == credential =>
-            {
-                session.last_seen = crate::challenge::unix_now();
-                true
-            }
-            _ => false,
+        let session = expiries.get_mut(&token_digest(token))?;
+        if session.expiry <= Instant::now() {
+            return None;
         }
+        session.last_seen = crate::challenge::unix_now();
+        Some((session.credential.clone(), session.user.clone()))
+    }
+
+    /// Ends every session of one user, as their access changes.
+    pub(super) fn end_user(&self, id: &str) {
+        let mut expiries = self.expiries.lock().expect("session lock");
+        expiries.retain(|_, session| session.user.as_deref() != Some(id));
     }
 
     /// Only sessions that the current credential still accepts.
@@ -231,7 +257,9 @@ impl Sessions {
         let expiries = self.expiries.lock().expect("session lock");
         let mut sessions: Vec<SessionView> = expiries
             .iter()
-            .filter(|(_, session)| session.expiry > now && session.credential == credential)
+            .filter(|(_, session)| {
+                session.expiry > now && session.user.is_none() && session.credential == credential
+            })
             .map(|(digest, session)| SessionView {
                 id: session_id(digest),
                 created_at: session.created_at,

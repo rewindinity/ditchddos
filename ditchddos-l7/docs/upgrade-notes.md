@@ -6,6 +6,49 @@ the panel) before updating.
 
 ## Upgrade notes
 
+- To v0.0.4: a domain's proxy settings take `routes` (paths with their own backends, like nginx
+  `location`), and a domain takes `redirects` and `waiting_room`. All are empty or off by default.
+  A worker on an older release ignores these keys with a warning: it would send every path to the
+  domain's main backends, answer no redirect and queue nobody. Update every worker before you use
+  them. Decoys take `tarpit_secs` (off by default), which an older worker ignores the same way.
+- To v0.0.4: a domain saved or restored through the panel may name only its own uploaded
+  certificate pair (`certs/custom/<domain>.pem` and `.key`), no longer another domain's. A domain
+  that already points at other files keeps working as long as its certificate setting is left as
+  it is; upload its own pair before you change it.
+- To v0.0.4: every TLS connection of the node offers the post-quantum hybrid key exchange
+  X25519MLKEM768 first (`listeners.post_quantum`, on by default; turn it off under Settings,
+  Listeners and restart). Clients and workers without it get X25519 as before. Browsers that use it
+  send a ClientHello of about 1.8 KB, which spans two TCP segments or two QUIC Initial packets; JA4,
+  the XDP TLS and QUIC checks and the default QUIC Initial rate (100 pps, burst 200) already allow
+  that, but a custom `xdp.quic.initial_pps` below about 20 may now limit real browsers sooner. The
+  binary also links aws-lc (for ML-KEM), so building from source needs a C compiler.
+- To v0.0.4: the panel holds other users (`panel.users`, managed under Account, routes under
+  `/api/account/users`), who sign in with their own password and see only the areas and domains given
+  to them. The key is absent until the first user is added. An older binary ignores it with a
+  warning, so after a downgrade those users can no longer sign in. A password reset with
+  `ditchddos admin` disables every user.
+- To v0.0.4: new panel routes `GET /api/domains/{name}/export` and
+  `POST /api/domains/{name}/restore/{preview,apply}`. The domain's Settings page now downloads its
+  export from the server (secrets hidden as before) and can restore it from a file or a restore
+  point. Existing token permissions are unchanged; the new
+  routes need `domains` access, and `backup` write access for an unredacted export or a restore point.
+
+- To v0.0.4: a domain's WAF takes `decoys` (`bait_files`, `ai_labyrinth`), both off by default, which
+  answer probes for `.env`, `.git` and similar files with fake credentials and AI crawlers with
+  generated pages. A worker on an older release ignores the key with a warning and keeps refusing
+  those requests as before.
+- To v0.0.4: a domain's `tls` takes `{ "mode": "none" }`, a domain without a certificate that answers
+  over plain HTTP, and the panel adds domains that way ("None (HTTP only)") or with a certificate
+  uploaded in the same step (`certificate` next to `domain` in `POST /api/domains`). Before, a
+  domain without Let's Encrypt could not be added from the panel at all. Expression rules take two
+  new fields, `referer` and `referer_host`. A worker on an older release refuses a domain that uses
+  any of these, so update the workers before you use them; existing configs are unaffected.
+- To v0.0.4: the built-in User-Agent sets also draw on well-known-bots, nginx-ultimate-bad-bot-blocker
+  and isbot, and patterns that would put a search engine, SEO or AI crawler or uptime monitor into
+  `malicious`, `tool` or `other_bot` are left out (AhrefsBot, for one, was also in `other_bot`
+  before). Agents that a domain's bot actions block or challenge may change: check Analytics for
+  `bot:scanner` and `agents:other_bot` after the update. New feed presets `x4b_vpn_v4`,
+  `x4b_vpn_v6` and `x4b_datacenter_v4` and the bundled `bad_asn` AS list are only used once added.
 - To v0.0.4: eight panel API request bodies now refuse fields they do not know with `400 Bad Request`
   ("unknown field"), like the rest of the API already did: `POST /api/password`,
   `PUT /api/domains/{name}/certificate`, `PUT /api/settings/telemetry`, `PUT /api/settings/xdp`,

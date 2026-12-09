@@ -4,7 +4,7 @@ use ditchddos_l7::config::{
 };
 use ditchddos_l7::layout::DirectoryLayout;
 use ditchddos_l7::server::L7Server;
-use ditchddos_l7::tls::{CertRegistry, load_certified_key_from_pem_bytes, ring_crypto_provider};
+use ditchddos_l7::tls::{CertRegistry, load_certified_key_from_pem_bytes, crypto_provider};
 use ditchddos_l7::waf::{BanPreset, BanRequest, BanSink};
 use http::Request;
 use http::header::{CONNECTION, HOST};
@@ -161,7 +161,7 @@ async fn eventually_admitted(edge: &Edge, source: &str) {
 fn tls_client(root: &CertificateDer<'static>, alpn: &[u8]) -> Arc<rustls::ClientConfig> {
     let mut roots = RootCertStore::empty();
     roots.add(root.clone()).expect("root");
-    let mut config = rustls::ClientConfig::builder_with_provider(ring_crypto_provider())
+    let mut config = rustls::ClientConfig::builder_with_provider(crypto_provider())
         .with_safe_default_protocol_versions()
         .expect("versions")
         .with_root_certificates(roots)
@@ -594,7 +594,7 @@ async fn busy_handshakes_make_new_clients_prove_their_address_with_a_retry() {
     let edge = start(|listeners| listeners.quic.retry_above_handshakes = 1).await;
     let quiet = received_datagrams(&edge).await;
 
-    let provider = ring_crypto_provider();
+    let provider = crypto_provider();
     let mut slow = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_safe_default_protocol_versions()
         .expect("versions")

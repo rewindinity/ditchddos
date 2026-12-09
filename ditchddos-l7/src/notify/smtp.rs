@@ -47,7 +47,7 @@ struct Job {
 }
 
 static SYSTEM_ROOTS: LazyLock<Result<Arc<rustls::ClientConfig>, String>> = LazyLock::new(|| {
-    rustls::ClientConfig::builder_with_provider(crate::tls::ring_crypto_provider())
+    rustls::ClientConfig::builder_with_provider(crate::tls::crypto_provider())
         .with_safe_default_protocol_versions()
         .map(|builder| {
             Arc::new(
@@ -531,7 +531,7 @@ mod tests {
         );
 
         let roots = Arc::new(
-            rustls::ClientConfig::builder_with_provider(crate::tls::ring_crypto_provider())
+            rustls::ClientConfig::builder_with_provider(crate::tls::crypto_provider())
                 .with_safe_default_protocol_versions()
                 .expect("versions")
                 .with_root_certificates(rustls::RootCertStore::empty())

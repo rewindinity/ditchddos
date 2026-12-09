@@ -303,7 +303,7 @@ impl Activity {
         let actor = ACTOR.try_with(|actor| *actor).ok().flatten();
         let mut summary = summary.into();
         if let Ok(Some(token)) = TOKEN.try_with(Clone::clone) {
-            summary = format!("{summary} (API token {token})");
+            summary = format!("{summary} ({token})");
         }
         let entry = ActivityEntry {
             id: self.inner.next_id.fetch_add(1, Ordering::Relaxed),

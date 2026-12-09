@@ -247,15 +247,20 @@ fn cookie_value<'a>(req: &'a Request<Incoming>, name: &str) -> Option<&'a str> {
 }
 
 /// The same rule as the panel's: a custom header, which needs a preflight nothing answers, and an
-/// `Origin` matching `Host` where the browser sends one.
-fn is_same_origin(req: &Request<Incoming>) -> bool {
+/// `Origin` matching the request's host where the browser sends one. Over HTTP/2 the host comes as
+/// `:authority`, without a `Host` header.
+fn is_same_origin<B>(req: &Request<B>) -> bool {
     if !req.headers().contains_key(REQUEST_HEADER) {
         return false;
     }
     let Some(origin) = req.headers().get(ORIGIN) else {
         return true;
     };
-    let host = req.headers().get(HOST).and_then(|host| host.to_str().ok());
+    let host = req
+        .headers()
+        .get(HOST)
+        .and_then(|host| host.to_str().ok())
+        .or_else(|| req.uri().authority().map(http::uri::Authority::as_str));
     let origin_host = origin
         .to_str()
         .ok()
@@ -561,6 +566,39 @@ fn asset(req: &Request<Incoming>, path: &str) -> ApiResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_origin_matches_the_host_over_http1_and_http2() {
+        let request = |uri: &str, host: Option<&str>, origin: &str| {
+            let mut builder = Request::builder()
+                .method(Method::POST)
+                .uri(uri)
+                .header(REQUEST_HEADER, "1")
+                .header(ORIGIN, origin);
+            if let Some(host) = host {
+                builder = builder.header(HOST, host);
+            }
+            builder.body(()).expect("request")
+        };
+        let own = "https://127.0.0.1:22273";
+        assert!(is_same_origin(&request(
+            "/api/setup/session",
+            Some("127.0.0.1:22273"),
+            own
+        )));
+        // HTTP/2: the authority is in the URI and there is no Host header.
+        assert!(is_same_origin(&request(
+            "https://127.0.0.1:22273/api/setup/session",
+            None,
+            own
+        )));
+        assert!(!is_same_origin(&request(
+            "https://127.0.0.1:22273/api/setup/session",
+            None,
+            "https://evil.example"
+        )));
+        assert!(!is_same_origin(&request("/api/setup/session", None, own)));
+    }
 
     #[test]
     fn the_wizard_never_builds_html_from_strings() {

@@ -72,10 +72,27 @@ Let's Encrypt certificate unless `tls` says otherwise. Reply: the domain view.
 
 `tls` is taken only from a session or a token with `certificates: write`; from any other token the
 stored setting stays (the default for a new domain). A custom pair the request changes must name
-files directly in `certs/custom/`, uploaded through the certificate routes.
+files directly in `certs/custom/`, uploaded through the certificate routes. `{ "mode": "none" }`
+adds the domain without a certificate: it answers over plain HTTP until one is uploaded or ACME is
+switched on.
 
-Errors: `409` the name is already configured; `422` not a valid domain name, an invalid backend,
-no HTTP or TLS version enabled, or another check the message names.
+To add a domain with its own certificate in one step, send the PEM pair next to it:
+
+```json
+{
+  "domain": { "domain": "shop.example", "mode": { "type": "proxy", "backend_url": "http://10.0.1.5:8080" } },
+  "certificate": { "certificate_pem": "-----BEGIN CERTIFICATE-----…", "private_key_pem": "-----BEGIN PRIVATE KEY-----…" }
+}
+```
+
+The pair is parsed, its key checked against the certificate, and stored as with
+`PUT /api/domains/{name}/certificate` before the domain is saved, which then uses it in `custom`
+mode; a pair that fails adds nothing. It needs a session or `certificates: write`. `PUT /api/domains/{name}` refuses
+`certificate` with `422`: an existing domain takes a new pair through the certificate route.
+
+Errors: `409` the name is already configured; `403` a `certificate` from a token without
+`certificates: write`; `422` not a valid domain name, an invalid backend, no HTTP or TLS version
+enabled, a certificate that does not parse or whose key does not match, or another check the message names.
 
 ## `PUT /api/domains/{name}`
 
@@ -155,6 +172,43 @@ Removes the domain from every node. Reply: `{}`.
 | `pass_client_headers` | `[]` | Proxy headers such as `X-Forwarded-Port` that still reach the backend from untrusted clients; the rest are removed |
 | `max_requests_per_backend` | `0` | Requests in flight to one backend; more wait up to `connect_timeout_ms`, then get `503`; `0` unlimited |
 | `max_requests_per_client` | `256` | Requests in flight from one client to this domain's backends; more get `503`; `0` unlimited |
+| `routes` | `[]` | Paths with their own backends, below; at most 64 |
+
+#### Paths with their own backends
+
+Like nginx `location` blocks, `routes` send some paths elsewhere, for example `/` to one service and
+`/api/` to another:
+
+```json
+"mode": {
+  "type": "proxy",
+  "backend_url": "http://127.0.0.1:8080",
+  "routes": [
+    { "path": "/api/", "backend_url": "http://127.0.0.1:8081", "strip_prefix": true },
+    { "path": "/health", "match_type": "exact", "backends": [{ "url": "http://127.0.0.1:9000" }] },
+    { "path": "^/media/.*\\.(png|jpg)$", "match_type": "regex", "backend_url": "http://10.0.0.7:8080",
+      "balancing": "ip_hash", "health_path": "" }
+  ]
+}
+```
+
+An `exact` route wins, then the first `regex` in order, then the longest `prefix` (the default). A
+prefix matches whole segments: `/api` takes `/api` and `/api/x`, not `/apix`. Paths are compared after
+the WAF's normalization (percent-decoding, `.` and `..` segments), case-sensitive; a regex may start
+with `(?i)`. Every other path goes to the domain's own backends.
+
+| Field | Default | Meaning |
+|---|---|---|
+| `path` | | Starts with `/`, except for a regex; each path once |
+| `match_type` | `prefix` | `prefix`, `exact` or `regex` |
+| `backend_url`, `backends` | | As for the domain; at least one |
+| `balancing` | the domain's | |
+| `health_path` | the domain's | `""` turns the periodic check off for this route |
+| `strip_prefix` | `false` | A prefix route passes `/api/users` on as `/users` |
+
+Everything else (timeouts, `max_fails`, TLS to the backend, connection limits, headers) comes from the
+domain. Each route is a pool of its own with its own health: `GET /api/upstreams` lists it under
+`"domain": "shop.example /api/"`.
 
 ### `protocols`
 
@@ -193,6 +247,83 @@ verified monitor's `GET` or `HEAD` gets a minimal answer that only says whether 
 
 A monitor checked by address (`ip_only` or `ip_and_ua`) on any domain lets every `uptime` set pass
 XDP on the whole node, so an API token needs `xdp: write` to switch one on where none was.
+
+### `redirects`
+
+Answered after the WAF and the challenge pages, before the waiting room, the cache and the backend,
+in order; the first match answers with an empty body and `Location`. At most 256.
+
+```json
+"redirects": [
+  { "from": "/old-shop", "to": "/shop", "status": 308 },
+  { "from": "/", "to": "https://new.example{request_uri}", "keep_query": false },
+  { "from": "^/item/([0-9]+)$", "match_type": "regex", "to": "/products/$1", "status": 302 }
+]
+```
+
+| Field | Default | Meaning |
+|---|---|---|
+| `from` | | A path, or a regex with `match_type` `regex` |
+| `match_type` | `prefix` | `prefix` (whole segments), `exact` or `regex` |
+| `to` | | A path or an absolute URL. A prefix rule appends the rest of the path: `/old` to `/new` sends `/old/a` to `/new/a`. A regex fills `$0` to `$9` from its groups. Any rule fills `{host}`, `{path}`, `{query}` and `{request_uri}` (path and query) |
+| `status` | `301` | `301`, `302`, `303`, `307` or `308` |
+| `keep_query` | `true` | Appends the request's query unless `to` already has one |
+
+### `waiting_room`
+
+During a rush, lets `max_active` visitors in at once and queues the rest, first come, first served,
+on a page that reloads itself. A visitor holds their place by a signed cookie (`__ditch_room`), so
+the queue survives a reload but not a cleared cookie jar. Bans, the WAF, challenges and redirects
+come first; admins of the panel and requests a WAF rule lets through without checks (`pass`) never
+wait.
+
+```json
+"waiting_room": { "enabled": true, "max_active": 500, "session_secs": 300, "refresh_secs": 15,
+                  "exempt_paths": ["/api/", "/webhooks/"] }
+```
+
+| Field | Default | Meaning |
+|---|---|---|
+| `enabled` | `false` | |
+| `max_active` | `500` | Visitors inside at once, on each node |
+| `session_secs` | `300` | A visitor's place inside is freed this long after their last request (10 to 86400) |
+| `refresh_secs` | `15` | How often the queue page checks again (5 to 300), also sent as `Retry-After` |
+| `exempt_paths` | `[]` | Prefixes that never wait, such as an API or health checks. They are matched against the path as the WAF normalizes it, so `/api/../checkout` waits |
+
+A request that does not accept HTML gets `503` with `Retry-After` and a line of text instead of the
+page. Each node counts its own visitors and keeps its queue in memory: behind several nodes the
+limit applies per node, and a restart lets everyone in again.
+
+The cookie works only from the network it was given to (the same IPv4 /16 or IPv6 /32), so one
+visitor's place cannot be handed to clients elsewhere. A ticket lets its holder in once: shown
+again after that, it gets a new place at the back of the queue.
+
+## `GET /api/domains/{name}/export`
+
+The domain's settings as a file, with secrets (`turnstile_secret_key`, a JWT `hs256_secret`)
+replaced by `<redacted>`. `?redact=false` keeps them and needs `backup` write access.
+
+```json
+{ "ditchddos_domain": 1, "exported": 1765190000, "domain": { "domain": "shop.example", … } }
+```
+
+## `POST /api/domains/{name}/restore/preview` and `…/restore/apply`
+
+Puts back the domain's settings from a backup. The body is such an export, a `config.json` (the
+domain of that name is taken from it), a bare domain object, or a backup archive (`.tar.gz`); with
+`?point=NAME` the restore point of that name is read instead and the body is ignored (needs `backup`
+write access). A file that holds another domain copies its settings onto this one. If the domain does
+not exist yet, it is added.
+
+Redacted secrets keep the values in force, and a custom certificate whose files are not on this node
+leaves the domain's current certificate setting in place. Preview changes nothing; apply saves and
+syncs. Both answer:
+
+```json
+{ "domain": "shop.example", "copied_from": null, "created": false,
+  "changes": [{ "path": "domains[0].mode.backend_url", "before": "…", "after": "…" }],
+  "warnings": [] }
+```
 
 ## `GET /api/upstreams`
 

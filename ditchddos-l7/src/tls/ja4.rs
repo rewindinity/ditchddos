@@ -25,6 +25,7 @@ const TLS_CONTENT_TYPE_HANDSHAKE: u8 = 0x16;
 const TLS_HANDSHAKE_CLIENT_HELLO: u8 = 0x01;
 
 const EXT_SERVER_NAME: u16 = 0x0000;
+const EXT_SUPPORTED_GROUPS: u16 = 0x000a;
 const EXT_SIGNATURE_ALGORITHMS: u16 = 0x000d;
 const EXT_ALPN: u16 = 0x0010;
 const EXT_PADDING: u16 = 0x0015;
@@ -224,6 +225,8 @@ pub struct ParsedClientHello {
     pub extensions: Vec<u16>,
     pub alpn_protocols: Vec<Vec<u8>>,
     pub signature_algorithms: Vec<u16>,
+    /// Key exchange groups in the client's order of preference; JA4 does not use them.
+    pub supported_groups: Vec<u16>,
 }
 
 impl ParsedClientHello {
@@ -420,6 +423,7 @@ pub fn parse_client_hello_handshake(handshake_bytes: &[u8]) -> Result<ParsedClie
     let mut supported_versions = Vec::new();
     let mut alpn_protocols = Vec::new();
     let mut signature_algorithms = Vec::new();
+    let mut supported_groups = Vec::new();
 
     if !body.is_empty() {
         let ext_total_len = usize::from(body.read_u16("ClientHello.extensions length")?);
@@ -448,6 +452,14 @@ pub fn parse_client_hello_handshake(handshake_bytes: &[u8]) -> Result<ParsedClie
                 EXT_SIGNATURE_ALGORITHMS => {
                     signature_algorithms = parse_signature_algorithms_extension(ext_data)?;
                 }
+                // Only the metrics read it, so a malformed list must not cost the fingerprint.
+                EXT_SUPPORTED_GROUPS => {
+                    supported_groups = parse_signature_algorithms_extension(ext_data)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|group| !is_grease_u16(*group))
+                        .collect();
+                }
                 _ => {}
             }
         }
@@ -468,6 +480,7 @@ pub fn parse_client_hello_handshake(handshake_bytes: &[u8]) -> Result<ParsedClie
         extensions,
         alpn_protocols,
         signature_algorithms,
+        supported_groups,
     })
 }
 
@@ -740,6 +753,8 @@ pub struct QuicHandshakeMetadata {
     pub protocol: Option<Vec<u8>>,
     pub server_name: Option<String>,
     pub ja4: Option<Ja4Fingerprint>,
+    /// The key exchange group the handshake used, read from the client's list as rustls picks it.
+    pub key_exchange: Option<u16>,
 }
 
 /// Intercepts QUIC `CRYPTO` frames prior to handshake completion to extract [`Ja4Fingerprint`].
@@ -778,6 +793,7 @@ impl crypto::ServerConfig for Ja4QuicServerConfig {
             hs_buf: Vec::with_capacity(1536),
             capturing: true,
             ja4: None,
+            key_exchange: None,
         })
     }
 }
@@ -787,6 +803,7 @@ struct Ja4QuicSession {
     hs_buf: Vec<u8>,
     capturing: bool,
     ja4: Option<Ja4Fingerprint>,
+    key_exchange: Option<u16>,
 }
 
 impl crypto::Session for Ja4QuicSession {
@@ -804,6 +821,7 @@ impl crypto::Session for Ja4QuicSession {
             protocol,
             server_name,
             ja4: self.ja4.clone(),
+            key_exchange: self.key_exchange,
         }))
     }
 
@@ -836,6 +854,7 @@ impl crypto::Session for Ja4QuicSession {
                 {
                     if let Ok(parsed) = parse_client_hello_handshake(&self.hs_buf[..total]) {
                         self.ja4 = Some(parsed.compute_ja4(Ja4Transport::Quic));
+                        self.key_exchange = super::chosen_key_exchange(&parsed.supported_groups);
                     }
                     self.capturing = false;
                     self.hs_buf = Vec::new();
@@ -1419,5 +1438,44 @@ mod tests {
                 "{extensions:?} {signature_algorithms:?}"
             );
         }
+    }
+
+    fn client_hello_handshake(provider: rustls::crypto::CryptoProvider) -> Vec<u8> {
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .expect("versions")
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
+        let name = rustls::pki_types::ServerName::try_from("pq.example").expect("name");
+        let mut client = rustls::ClientConnection::new(Arc::new(config), name).expect("client");
+        let mut records = Vec::new();
+        client.write_tls(&mut records).expect("write");
+        // One record from rustls; its payload is the handshake message.
+        records[5..].to_vec()
+    }
+
+    #[test]
+    fn a_post_quantum_client_hello_split_over_records_still_parses() {
+        let handshake = client_hello_handshake(crate::tls::crypto_provider().as_ref().clone());
+        assert!(
+            handshake.len() > 1200,
+            "an ML-KEM share does not fit one packet"
+        );
+        let (first, second) = handshake.split_at(300);
+        let mut records = Vec::new();
+        for fragment in [first, second] {
+            records.extend_from_slice(&[TLS_CONTENT_TYPE_HANDSHAKE, 0x03, 0x01]);
+            records.extend_from_slice(&u16::try_from(fragment.len()).expect("len").to_be_bytes());
+            records.extend_from_slice(fragment);
+        }
+        let parsed = parse_client_hello_records(&records).expect("parsed");
+        assert_eq!(parsed.sni.as_deref(), Some("pq.example"));
+        assert_eq!(parsed.supported_groups[0], crate::tls::X25519_MLKEM768);
+        assert_eq!(
+            parsed.compute_ja4(Ja4Transport::Tcp),
+            parse_client_hello_handshake(&handshake)
+                .expect("whole")
+                .compute_ja4(Ja4Transport::Tcp)
+        );
     }
 }

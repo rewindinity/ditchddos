@@ -186,7 +186,7 @@ struct Import {
 }
 
 /// Unpacks once and hands out slices of that one buffer.
-fn unpack_import(body: &[u8]) -> Result<(Bytes, ArchivedFiles), Refusal> {
+pub(super) fn unpack_import(body: &[u8]) -> Result<(Bytes, ArchivedFiles), Refusal> {
     let mut archive = Vec::new();
     GzDecoder::new(body)
         .take(MAX_IMPORT_BYTES as u64 + 1)
@@ -398,6 +398,7 @@ fn keep_account(config: &mut DitchConfig, current: &DitchConfig) {
         .clone_from(&current.totp_recovery_codes);
     panel.passkeys.clone_from(&current.passkeys);
     panel.api_tokens.clone_from(&current.api_tokens);
+    panel.users.clone_from(&current.users);
 }
 
 #[cfg(test)]

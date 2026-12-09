@@ -38,7 +38,7 @@ function exportSection() {
   );
 }
 
-function changesTable(changes) {
+export function changesTable(changes) {
   if (changes.length === 0) return empty(t("No changes"), t("The configuration in the file matches the one in force."));
   return table(
     [

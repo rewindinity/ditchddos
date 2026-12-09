@@ -1,6 +1,6 @@
 use super::h3_limit::{LimitedConnection, LimitedRecv};
 use crate::config::{ConfigEngine, DitchConfig, QuicLimits};
-use crate::metrics::{Protocol, metrics};
+use crate::metrics::{KeyExchange, Protocol, metrics};
 use crate::server::connection::{MAX_SEND_PIECE, PaceMeter, SendLimits};
 use crate::server::handler::{BodyError, ReqBody, dispatch_request};
 use crate::server::limits::HandshakeGuard;
@@ -184,11 +184,16 @@ async fn serve_quic_connection(
         .handshake_data()
         .and_then(|any| any.downcast::<QuicHandshakeMetadata>().ok())
     {
-        Some(meta) => (
-            meta.server_name,
-            meta.protocol.as_deref().map(NegotiatedAlpn::from_bytes),
-            meta.ja4,
-        ),
+        Some(meta) => {
+            if let Some(group) = meta.key_exchange {
+                metrics().tls_handshake(true, KeyExchange::from_group(group));
+            }
+            (
+                meta.server_name,
+                meta.protocol.as_deref().map(NegotiatedAlpn::from_bytes),
+                meta.ja4,
+            )
+        }
         None => (None, Some(NegotiatedAlpn::Http3), None),
     };
 

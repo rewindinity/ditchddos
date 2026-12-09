@@ -132,6 +132,9 @@ pub struct PanelConfig {
     /// setting that needs a restart.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub http3: bool,
+    /// More people who sign in to the panel, each with only the areas and domains given to them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub users: Vec<crate::config::PanelUserConfig>,
 }
 
 impl Default for PanelConfig {
@@ -150,6 +153,7 @@ impl Default for PanelConfig {
             passkeys: Vec::new(),
             allowed_networks: Vec::new(),
             http3: false,
+            users: Vec::new(),
         }
     }
 }
@@ -168,6 +172,7 @@ redacted_debug!(PanelConfig {
     passkeys: passkeys.len(),
     allowed_networks,
     http3,
+    users: users.len(),
 });
 
 /// Relative paths resolve against the base directory.
@@ -412,7 +417,7 @@ mod tests {
             format!("{reports:?}"),
             format!("{:?}", ReportsConfig::default()),
         ];
-        let panel_tail = r#"session_ttl_secs: 43200, host: None, tls: None, appearance: PanelAppearance { theme: Dark, accent: Orange, language: None }, api_tokens: 0, backups: BackupScheduleConfig { every_hours: 0, keep: 14, include_sets: true, include_templates: true }, passkeys: 0, allowed_networks: [], http3: false }"#;
+        let panel_tail = r#"session_ttl_secs: 43200, host: None, tls: None, appearance: PanelAppearance { theme: Dark, accent: Orange, language: None }, api_tokens: 0, backups: BackupScheduleConfig { every_hours: 0, keep: 14, include_sets: true, include_templates: true }, passkeys: 0, allowed_networks: [], http3: false, users: 0 }"#;
         assert_eq!(
             printed,
             [

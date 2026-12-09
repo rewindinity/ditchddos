@@ -101,6 +101,7 @@ impl Panel {
             TlsCertConfig::Custom {
                 sync_to_workers, ..
             } => ("custom", None, None, *sync_to_workers),
+            TlsCertConfig::NoCertificate => ("none", None, None, false),
         };
         DomainCertificate {
             held: registered.and_then(|cert| held(cert.certified_key())),
@@ -236,6 +237,13 @@ impl Panel {
                         ));
                     }
                 }
+                TlsCertConfig::NoCertificate => {
+                    if update.auto_renew.is_some() || update.sync_to_workers.is_some() {
+                        return Err(Refusal::unprocessable(
+                            "this domain has no certificate; upload one or switch to Let's Encrypt first",
+                        ));
+                    }
+                }
             }
             Ok(())
         })
@@ -249,7 +257,7 @@ const MAX_CERT_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct CertificateUpload {
+pub(super) struct CertificateUpload {
     certificate_pem: String,
     private_key_pem: String,
 }
@@ -348,24 +356,22 @@ impl Panel {
             .collect())
     }
 
-    pub(super) async fn upload_certificate(
+    /// Checks a PEM pair against `domain` and writes it to `certs/custom/` under the domain's
+    /// file stem; `index` is the domain's own place in `config`, `None` for one not saved yet.
+    pub(super) fn store_certificate(
         &self,
-        name: &str,
-        req: Request<Incoming>,
-    ) -> Result<DomainView, Refusal> {
-        let bytes = read_body(req.into_body(), MAX_CERT_BYTES).await?;
-        let upload: CertificateUpload =
-            serde_json::from_slice(&bytes).map_err(Refusal::bad_request)?;
+        config: &crate::config::DitchConfig,
+        domain: &str,
+        index: Option<usize>,
+        upload: &CertificateUpload,
+    ) -> Result<(String, String), Refusal> {
         load_certified_key_from_pem_bytes(
             upload.certificate_pem.as_bytes(),
             upload.private_key_pem.as_bytes(),
-            name,
+            domain,
         )
         .map_err(Refusal::unprocessable)?;
-
-        let config = self.context.engine.snapshot();
-        let index = find_domain_index(&config, name)?;
-        let stem = certificate_file_stem(&config.domains[index].domain);
+        let stem = certificate_file_stem(domain);
         let (cert_file, key_file) = (format!("{stem}.pem"), format!("{stem}.key"));
         let dir = self.context.layout.certs_custom_dir();
         // Configs written before the stem changed may still point another domain at these names.
@@ -379,7 +385,7 @@ impl Panel {
             else {
                 return false;
             };
-            other != index
+            Some(other) != index
                 && [cert_path, key_path]
                     .into_iter()
                     .any(|path| targets.contains(&dir.join(path)))
@@ -394,6 +400,21 @@ impl Panel {
             .map_err(Refusal::internal)?;
         atomic_write_private(&dir.join(&key_file), upload.private_key_pem.as_bytes())
             .map_err(Refusal::internal)?;
+        Ok((cert_file, key_file))
+    }
+
+    pub(super) async fn upload_certificate(
+        &self,
+        name: &str,
+        req: Request<Incoming>,
+    ) -> Result<DomainView, Refusal> {
+        let bytes = read_body(req.into_body(), MAX_CERT_BYTES).await?;
+        let upload: CertificateUpload =
+            serde_json::from_slice(&bytes).map_err(Refusal::bad_request)?;
+        let config = self.context.engine.snapshot();
+        let index = find_domain_index(&config, name)?;
+        let (cert_file, key_file) =
+            self.store_certificate(&config, &config.domains[index].domain, Some(index), &upload)?;
 
         let applied = self
             .edit_config(|config| {

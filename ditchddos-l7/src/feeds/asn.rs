@@ -152,6 +152,31 @@ pub fn resolved_asns(config: &FeedsConfig) -> Option<ResolvedAsns> {
     resolve_asns(config).ok().flatten()
 }
 
+/// A list of AS numbers bundled with the binary, which the panel offers as a group.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AsnList {
+    /// Also the group name it suggests.
+    pub name: &'static str,
+    pub source: &'static str,
+    pub numbers: Vec<u32>,
+}
+
+const BAD_ASN_LIST: &str = include_str!("asn_lists/bad-asn-list.csv");
+
+/// `bad-asn-list.csv` rows are `<number>,"<holder>"` after an `ASN,Entity` header.
+#[must_use]
+pub fn asn_lists() -> Vec<AsnList> {
+    let numbers: BTreeSet<u32> = BAD_ASN_LIST
+        .lines()
+        .filter_map(|line| line.split(',').next()?.trim().parse().ok())
+        .collect();
+    vec![AsnList {
+        name: "bad_asn",
+        source: "https://github.com/brianhama/bad-asn-list",
+        numbers: numbers.into_iter().collect(),
+    }]
+}
+
 /// "Which AS is this address?", answered by RIPEstat `network-info` on demand.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetworkLookup {
@@ -882,6 +907,20 @@ fn members_text(members: &BTreeSet<u32>) -> String {
 mod tests {
     use super::*;
     use crate::config::AsnsConfig;
+
+    #[test]
+    fn the_bundled_lists_make_valid_groups_within_the_limit() {
+        for list in asn_lists() {
+            assert!(list.numbers.len() > 500, "{} is nearly empty", list.name);
+            assert!(list.numbers.len() <= MAX_ASNS, "{}", list.name);
+            let members: Vec<String> = list.numbers.iter().map(|n| format!("AS{n}")).collect();
+            let members: Vec<&str> = members.iter().map(String::as_str).collect();
+            let resolved = resolve_asns(&asns(&[], &[(list.name, &members)]))
+                .expect("valid")
+                .expect("configured");
+            assert_eq!(resolved.numbers.len(), list.numbers.len());
+        }
+    }
 
     fn asns(numbers: &[&str], groups: &[(&str, &[&str])]) -> FeedsConfig {
         FeedsConfig {

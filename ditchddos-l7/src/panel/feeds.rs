@@ -28,6 +28,7 @@ struct PresetView {
     format: FeedFormat,
     every: &'static str,
     min_entries: u64,
+    caution: Option<&'static str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -131,6 +132,7 @@ impl Panel {
                     format: preset.format,
                     every: preset.every,
                     min_entries: preset.min_entries,
+                    caution: preset.caution,
                 })
                 .collect(),
             nodes,
@@ -515,6 +517,8 @@ pub(super) struct AsnsView {
     nodes: Vec<NodeAsns>,
     /// By set name, `AS<n>` or `group-<name>`.
     used: BTreeMap<String, AsnUse>,
+    lists: Vec<crate::feeds::AsnList>,
+    max_asns: usize,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -588,6 +592,8 @@ impl Panel {
             settings: config.feeds.asns.clone(),
             nodes,
             used,
+            lists: crate::feeds::asn_lists(),
+            max_asns: crate::feeds::MAX_ASNS,
         }
     }
 

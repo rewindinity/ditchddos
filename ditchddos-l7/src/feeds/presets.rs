@@ -23,11 +23,15 @@ pub struct Preset {
     pub min_entries: u64,
     pub max_shrink_milli: u32,
     pub max_bytes: u64,
+    /// Names the warning the panel shows where a list is known to be inexact: `vpn` or
+    /// `datacenter`, both built from what networks a company holds, which misses some and lists
+    /// addresses that changed hands.
+    pub caution: Option<&'static str>,
 }
 
 /// Monitor lists matter most for the shrink guard: a truncated one would let a geoblock or a bad
 /// network list drop the monitors, and the site would look down to the people watching it.
-pub const PRESETS: [Preset; 9] = [
+pub const PRESETS: [Preset; 12] = [
     // 103 lines of `wkN-M.hetrixtools.com <IPv4>` on 2026-11-05, with ETag and Last-Modified.
     Preset {
         name: "hetrixtools",
@@ -38,6 +42,7 @@ pub const PRESETS: [Preset; 9] = [
         min_entries: 50,
         max_shrink_milli: 500,
         max_bytes: 1024 * 1024,
+        caution: None,
     },
     // 206 addresses, both families, with ETag, on 2026-11-05. `uptimerobot.com/inc/files/ips/`
     // is the older path to the same list.
@@ -50,6 +55,7 @@ pub const PRESETS: [Preset; 9] = [
         min_entries: 50,
         max_shrink_milli: 500,
         max_bytes: 1024 * 1024,
+        caution: None,
     },
     // Exactly 50 addresses and no validators on 2026-11-05, so a floor of 50 would refuse the
     // list the first time a monitor is retired; the shrink guard still catches a truncated one.
@@ -62,6 +68,7 @@ pub const PRESETS: [Preset; 9] = [
         min_entries: 25,
         max_shrink_milli: 500,
         max_bytes: 1024 * 1024,
+        caution: None,
     },
     // 67.1 MB, 4,666,927 lines, 2,956 of them IPv6, with an ETag, on 2026-11-06. Already
     // aggregated: the guards leave about as many prefixes as it lists.
@@ -74,6 +81,7 @@ pub const PRESETS: [Preset; 9] = [
         min_entries: 100_000,
         max_shrink_milli: 500,
         max_bytes: 128 * 1024 * 1024,
+        caution: None,
     },
     // 317 prefixes, both families, 21.8 kB with Last-Modified, on 2026-11-10. The older
     // `search/apis/ipranges/googlebot.json` path redirects here.
@@ -86,6 +94,7 @@ pub const PRESETS: [Preset; 9] = [
         min_entries: 150,
         max_shrink_milli: 500,
         max_bytes: 1024 * 1024,
+        caution: None,
     },
     // 29 IPv4 prefixes with ETag on 2026-11-10.
     Preset {
@@ -97,6 +106,7 @@ pub const PRESETS: [Preset; 9] = [
         min_entries: 15,
         max_shrink_milli: 500,
         max_bytes: 1024 * 1024,
+        caution: None,
     },
     // From mthcht/awesome-lists (MIT), CSV with a `dest_ip` header. Bad networks only in the sense
     // that a domain may want to treat them apart: until a domain's `malicious_rules` names one, the
@@ -111,6 +121,7 @@ pub const PRESETS: [Preset; 9] = [
         min_entries: 1000,
         max_shrink_milli: 500,
         max_bytes: 8 * 1024 * 1024,
+        caution: None,
     },
     // Open HTTP and SOCKS proxies gathered from public lists: 19,038 rows, 13,849 distinct
     // addresses, 1.17 MB with an ETag, on 2026-11-15. They come and go by the hour, so the shrink
@@ -124,6 +135,7 @@ pub const PRESETS: [Preset; 9] = [
         min_entries: 3000,
         max_shrink_milli: 250,
         max_bytes: 16 * 1024 * 1024,
+        caution: None,
     },
     // NordVPN servers: 7,131 rows, 7,031 distinct addresses, 782 kB with an ETag, on 2026-11-15.
     Preset {
@@ -135,6 +147,44 @@ pub const PRESETS: [Preset; 9] = [
         min_entries: 3000,
         max_shrink_milli: 500,
         max_bytes: 8 * 1024 * 1024,
+        caution: None,
+    },
+    // X4BNet/lists_vpn, which states no licence, so it is fetched by each node and never bundled.
+    // VPN providers: 11,309 IPv4 prefixes, 186 kB with an ETag, on 2026-12-07.
+    Preset {
+        name: "x4b_vpn_v4",
+        url: "https://raw.githubusercontent.com/X4BNet/lists_vpn/main/output/vpn/ipv4.txt",
+        category: FeedCategory::Malicious,
+        format: FeedFormat::Plain,
+        every: "24h",
+        min_entries: 5000,
+        max_shrink_milli: 500,
+        max_bytes: 8 * 1024 * 1024,
+        caution: Some("vpn"),
+    },
+    // 732 IPv6 prefixes, 13 kB, on 2026-12-07.
+    Preset {
+        name: "x4b_vpn_v6",
+        url: "https://raw.githubusercontent.com/X4BNet/lists_vpn/main/output/vpn/ipv6.txt",
+        category: FeedCategory::Malicious,
+        format: FeedFormat::Plain,
+        every: "24h",
+        min_entries: 300,
+        max_shrink_milli: 500,
+        max_bytes: 4 * 1024 * 1024,
+        caution: Some("vpn"),
+    },
+    // Hosting and cloud networks, VPN ones included: 45,924 IPv4 prefixes, 720 kB, on 2026-12-07.
+    Preset {
+        name: "x4b_datacenter_v4",
+        url: "https://raw.githubusercontent.com/X4BNet/lists_vpn/main/output/datacenter/ipv4.txt",
+        category: FeedCategory::Malicious,
+        format: FeedFormat::Plain,
+        every: "24h",
+        min_entries: 20000,
+        max_shrink_milli: 500,
+        max_bytes: 16 * 1024 * 1024,
+        caution: Some("datacenter"),
     },
 ];
 

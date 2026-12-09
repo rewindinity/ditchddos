@@ -60,6 +60,8 @@ fn make_domain(domain: &str, mode: DomainMode, optimization: OptimizationConfig)
         challenge: ChallengeConfig::default(),
         cors: CorsConfig::default(),
         headers: HeadersConfig::default(),
+        redirects: Vec::new(),
+        waiting_room: Default::default(),
     }
 }
 

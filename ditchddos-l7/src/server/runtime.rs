@@ -42,6 +42,7 @@ pub(crate) struct DomainRuntime {
     cache_rules: OnceLock<CacheRules>,
     api: OnceLock<crate::apiguard::CompiledApi>,
     offered_challenges: OnceLock<OfferedChallenges>,
+    redirects: OnceLock<crate::edge::Redirects>,
     pub(crate) detector: crate::notify::DetectorSlot,
     pub(crate) telemetry: crate::telemetry::TallySlot,
     pub(crate) upstreams: crate::proxy::UpstreamSlot,
@@ -60,6 +61,11 @@ impl DomainRuntime {
     pub(crate) fn api(&self, domain: &DomainConfig) -> &crate::apiguard::CompiledApi {
         self.api
             .get_or_init(|| crate::apiguard::CompiledApi::new(domain))
+    }
+
+    pub(crate) fn redirects(&self, domain: &DomainConfig) -> &crate::edge::Redirects {
+        self.redirects
+            .get_or_init(|| crate::edge::Redirects::compile(domain))
     }
 
     pub(crate) fn offered_challenges(&self, domain: &DomainConfig) -> OfferedChallenges {

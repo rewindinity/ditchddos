@@ -272,7 +272,7 @@ mod tests {
     fn the_url_names_the_country_and_this_application() {
         let client = RipeClient::new(
             Fetcher::with_tls_config(std::sync::Arc::new(
-                rustls::ClientConfig::builder_with_provider(crate::tls::ring_crypto_provider())
+                rustls::ClientConfig::builder_with_provider(crate::tls::crypto_provider())
                     .with_safe_default_protocol_versions()
                     .expect("versions")
                     .with_root_certificates(rustls::RootCertStore::empty())

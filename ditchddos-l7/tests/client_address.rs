@@ -5,7 +5,7 @@ use ditchddos_l7::config::{
 use ditchddos_l7::ipset::IpSetManager;
 use ditchddos_l7::layout::DirectoryLayout;
 use ditchddos_l7::server::L7Server;
-use ditchddos_l7::tls::{CertRegistry, load_certified_key_from_pem_bytes, ring_crypto_provider};
+use ditchddos_l7::tls::{CertRegistry, load_certified_key_from_pem_bytes, crypto_provider};
 use ditchddos_l7::waf::{BanLookup, BanPreset, BanRequest, BanSink, WafEngine, WafRequest};
 use http::header::{HOST, USER_AGENT};
 use http::{Request, Response, StatusCode};
@@ -476,7 +476,7 @@ async fn proxy_protocol_comes_before_tls_and_keeps_the_client_fingerprint() {
 
     let mut roots = RootCertStore::empty();
     roots.add(edge.root.clone()).expect("root");
-    let mut tls = rustls::ClientConfig::builder_with_provider(ring_crypto_provider())
+    let mut tls = rustls::ClientConfig::builder_with_provider(crypto_provider())
         .with_safe_default_protocol_versions()
         .expect("versions")
         .with_root_certificates(roots)

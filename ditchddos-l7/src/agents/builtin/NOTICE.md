@@ -11,9 +11,23 @@ from these databases, each under the MIT License:
 - [awesome-lists](https://github.com/mthcht/awesome-lists),
   `Lists/suspicious_http_user_agents_list.csv`, Copyright (c) 2024 @mthcht thunting.io. Only rows
   with a false positive risk of `none` or `low` are kept.
+- [well-known-bots](https://github.com/arcjet/well-known-bots), `well-known-bots.json`,
+  Copyright (c) 2017 Martin Monperrus, MIT License. Each bot goes to the set of its strictest
+  category; bots with `forbidden` patterns are left out.
+- [nginx-ultimate-bad-bot-blocker](https://github.com/mitchellkrogza/nginx-ultimate-bad-bot-blocker),
+  `_generator_lists/bad-user-agents.list`, Copyright (c) 2017 Mitchell Krog, MIT License. Names are
+  matched between word boundaries, as the blocker does in nginx.
+- [isbot](https://github.com/omrilotan/isbot), `src/patterns.json`, released into the public domain
+  under the Unlicense.
+
+A pattern from these databases that would put a search engine, SEO crawler, AI crawler or uptime
+monitor (by the sample agents well-known-bots lists for them) into `malicious`, `tool` or
+`other_bot` is left out, since the strictest category an agent falls into decides its action. The
+lists are maintained by others and no list of User-Agents is complete or free of mistakes; an agent
+is also trivially forged, so these sets sort honest clients and are not proof of who sent a request.
 
 The MIT License permits use, copying, modification and distribution, provided the copyright notice
 and permission notice are included in all copies or substantial portions of the software.
 
-To refresh them, download the three files named in the script's docstring into one directory and
+To refresh them, download the six files named in the script's docstring into one directory and
 run `python3 -I tools/agent_sets.py <that directory>` from `ditchddos-l7/`.

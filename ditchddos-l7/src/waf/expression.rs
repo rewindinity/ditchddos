@@ -8,7 +8,7 @@ use crate::config::{Condition, DomainConfig, ExprAction, ExprField, ExprOp, Pred
 use crate::ipset::{asn_set_name, parse_cidr_entry, strip_cidr_suffix};
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder};
 use http::StatusCode;
-use http::header::USER_AGENT;
+use http::header::{HeaderName, ORIGIN, REFERER, USER_AGENT};
 use regex::{Regex, RegexBuilder};
 use std::borrow::Cow;
 
@@ -23,6 +23,8 @@ enum Suspect {
 enum Text {
     Agent,
     Path,
+    Referer,
+    RefererHost,
 }
 
 enum Check {
@@ -298,13 +300,12 @@ fn compile_predicate(predicate: &Predicate) -> Result<Node, String> {
                 .flatten()
                 .collect(),
         ),
-        ExprField::UserAgent | ExprField::UriPath => {
-            let text = || {
-                if predicate.field == ExprField::UserAgent {
-                    Text::Agent
-                } else {
-                    Text::Path
-                }
+        ExprField::UserAgent | ExprField::UriPath | ExprField::Referer | ExprField::RefererHost => {
+            let text = || match predicate.field {
+                ExprField::UserAgent => Text::Agent,
+                ExprField::Referer => Text::Referer,
+                ExprField::RefererHost => Text::RefererHost,
+                _ => Text::Path,
             };
             let first = items[0].clone();
             match predicate.op {
@@ -406,7 +407,51 @@ fn text_of<'r>(text: &Text, request: &'r WafRequest<'_>) -> Cow<'r, str> {
                 String::from_utf8_lossy(agent.as_bytes())
             }),
         Text::Path => Cow::Borrowed(&request.path.normalized),
+        Text::Referer => header_text(request, REFERER),
+        Text::RefererHost => {
+            let origin = header_text(request, ORIGIN);
+            let source = if origin.is_empty() || origin.eq_ignore_ascii_case("null") {
+                header_text(request, REFERER)
+            } else {
+                origin
+            };
+            Cow::Owned(url_host(&source))
+        }
     }
+}
+
+fn header_text<'r>(request: &'r WafRequest<'_>, name: HeaderName) -> Cow<'r, str> {
+    request
+        .req
+        .headers()
+        .get(name)
+        .map_or(Cow::Borrowed(""), |value| {
+            String::from_utf8_lossy(value.as_bytes())
+        })
+}
+
+/// The host of an absolute URL; empty for anything without a `scheme://` part, so a relative or
+/// mangled header never names a host.
+fn url_host(url: &str) -> String {
+    let Some((scheme, rest)) = url.trim().split_once("://") else {
+        return String::new();
+    };
+    if scheme.is_empty()
+        || !scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b))
+    {
+        return String::new();
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    let host = match host_port.strip_prefix('[') {
+        Some(bracketed) => bracketed.split(']').next().unwrap_or(""),
+        None => host_port.split(':').next().unwrap_or(""),
+    };
+    host.trim_end_matches('.').to_ascii_lowercase()
 }
 
 fn suspect(kind: Suspect, request: &WafRequest<'_>, lfi: &LfiTargets) -> bool {
@@ -487,6 +532,16 @@ mod tests {
     use std::sync::Arc;
 
     fn run(rules: serde_json::Value, uri: &str, agent: &str, peer: &str) -> Option<WafDecision> {
+        run_with(rules, uri, agent, peer, &[])
+    }
+
+    fn run_with(
+        rules: serde_json::Value,
+        uri: &str,
+        agent: &str,
+        peer: &str,
+        headers: &[(&str, &str)],
+    ) -> Option<WafDecision> {
         let domain = serde_json::from_value(json!({
             "domain": "example.com",
             "mode": { "type": "proxy", "backend_url": "http://127.0.0.1:1" },
@@ -500,11 +555,11 @@ mod tests {
         let cache = PolicyCache::default();
         let compiled = cache.for_config(&config);
         let policy = compiled.domain(0).expect("policy");
-        let req = Request::builder()
-            .uri(uri)
-            .header(USER_AGENT, agent)
-            .body(empty_response_body())
-            .expect("request");
+        let mut req = Request::builder().uri(uri).header(USER_AGENT, agent);
+        for (name, value) in headers {
+            req = req.header(*name, *value);
+        }
+        let req = req.body(empty_response_body()).expect("request");
         let peer: std::net::SocketAddr = peer.parse().expect("peer");
         let local = "127.0.0.1:443".parse().expect("local");
         let ctx = RequestContext::new(
@@ -720,5 +775,71 @@ mod tests {
         let policy = ExpressionPolicy::compile(&domain, &mut errors);
         assert_eq!(errors.len(), 2);
         assert!(policy.rules.is_empty());
+    }
+
+    #[test]
+    fn an_api_answers_only_requests_its_own_frontend_sent() {
+        let rules = json!([{ "name": "frontend only",
+            "when": m("referer_host", "not_in", json!(["panel.some.pl"])), "then": "block" }]);
+        let peer = "198.51.100.1:1";
+        for (headers, blocked) in [
+            (vec![("origin", "https://panel.some.pl")], false),
+            (vec![("origin", "https://PANEL.some.pl:8443")], false),
+            (
+                vec![("referer", "https://panel.some.pl/settings?tab=1")],
+                false,
+            ),
+            (
+                vec![("origin", "null"), ("referer", "https://panel.some.pl/")],
+                false,
+            ),
+            (vec![("referer", "https://user@panel.some.pl./x")], false),
+            (vec![], true),
+            (vec![("origin", "https://evil.example")], true),
+            (
+                vec![
+                    ("origin", "https://evil.example"),
+                    ("referer", "https://panel.some.pl/"),
+                ],
+                true,
+            ),
+            (
+                vec![("referer", "https://panel.some.pl.evil.example/")],
+                true,
+            ),
+            (vec![("referer", "panel.some.pl")], true),
+        ] {
+            assert_eq!(
+                run_with(rules.clone(), "/api", "Mozilla", peer, &headers).is_some(),
+                blocked,
+                "{headers:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn hosts_come_from_absolute_urls_only() {
+        assert_eq!(url_host("https://[2001:db8::1]:443/x"), "2001:db8::1");
+        assert_eq!(url_host("http://a.example?x=1"), "a.example");
+        assert_eq!(url_host("//a.example/x"), "");
+        assert_eq!(url_host("not a url"), "");
+    }
+
+    #[test]
+    fn the_referer_field_reads_the_whole_header() {
+        let rules = json!([{ "name": "hotlink",
+            "when": m("referer", "contains", json!("forum.example")), "then": "block" }]);
+        let headers = [("referer", "https://forum.example/thread/1")];
+        assert!(
+            run_with(
+                rules.clone(),
+                "/img.png",
+                "Mozilla",
+                "198.51.100.1:1",
+                &headers
+            )
+            .is_some()
+        );
+        assert!(run_with(rules, "/img.png", "Mozilla", "198.51.100.1:1", &[]).is_none());
     }
 }

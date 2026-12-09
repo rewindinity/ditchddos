@@ -9,7 +9,7 @@ use ditchddos_l7::config::{
 use ditchddos_l7::ipset::IpSetManager;
 use ditchddos_l7::layout::DirectoryLayout;
 use ditchddos_l7::server::{L7Server, ServerError};
-use ditchddos_l7::tls::{CertRegistry, load_certified_key_from_pem_bytes, ring_crypto_provider};
+use ditchddos_l7::tls::{CertRegistry, load_certified_key_from_pem_bytes, crypto_provider};
 use ditchddos_l7::waf::{BanPreset, BanRequest, BanSink, WafConfigError, WafEngine, WafRequest};
 use ditchddos_l7::{CliArgs, RuntimeContext, XdpControl};
 use http::header::{HOST, USER_AGENT};
@@ -99,6 +99,8 @@ fn domain_named(name: &str, backend: &Backend) -> DomainConfig {
         challenge: ChallengeConfig::default(),
         cors: CorsConfig::default(),
         headers: HeadersConfig::default(),
+        redirects: Vec::new(),
+        waiting_room: Default::default(),
     }
 }
 
@@ -696,6 +698,8 @@ fn an_asn_rule_must_name_an_as_or_a_group() {
         challenge: ChallengeConfig::default(),
         cors: CorsConfig::default(),
         headers: HeadersConfig::default(),
+        redirects: Vec::new(),
+        waiting_room: Default::default(),
     };
     let err = WafEngine::validate(&config_with(vec![backend_free])).expect_err("refused");
     assert!(
@@ -874,7 +878,7 @@ async fn browser_claim_over_a_tool_tls_stack_is_rejected() {
 fn resuming_tls_config(root: &CertificateDer<'static>) -> Arc<rustls::ClientConfig> {
     let mut roots = RootCertStore::empty();
     roots.add(root.clone()).expect("add root");
-    let mut config = rustls::ClientConfig::builder_with_provider(ring_crypto_provider())
+    let mut config = rustls::ClientConfig::builder_with_provider(crypto_provider())
         .with_safe_default_protocol_versions()
         .expect("versions")
         .with_root_certificates(roots)

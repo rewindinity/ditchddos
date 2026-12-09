@@ -9,7 +9,7 @@ use crate::tls::cert::{
     CertRegistry, CertSource, RegisteredCert, TlsError, acme_cert_paths,
     is_valid_dns_domain_or_wildcard, load_registered_cert_from_pem_bytes,
 };
-use crate::tls::ring_crypto_provider;
+use crate::tls::crypto_provider;
 use arc_swap::ArcSwap;
 use bytes::Bytes;
 use hyper_util::client::legacy::Client as HyperClient;
@@ -210,7 +210,7 @@ enum AcmeHttpTransport {
 
 impl AcmeHttpTransport {
     fn account_builder(&self) -> Result<AccountBuilder, AcmeError> {
-        let _ = ring_crypto_provider();
+        let _ = crypto_provider();
         match self {
             Self::PlatformTls => Ok(Account::builder()?),
             Self::CustomRootCaPem(pem_path) => Ok(Account::builder_with_root(pem_path)?),

@@ -12,6 +12,7 @@ import {
   input,
   linesInput,
   notice,
+  searchInput,
   section,
   select,
   statusDot,
@@ -284,6 +285,11 @@ function feedDialog(view, existing, save) {
   });
 }
 
+const PRESET_CAUTIONS = {
+  vpn: t("Inexact: built by a third party from the networks VPN providers hold, it misses some and lists addresses that changed hands. Better for a challenge than a ban."),
+  datacenter: t("Inexact: built by a third party from hosting networks, it also holds crawlers, monitors, company proxies and cloud APIs. Better for a challenge or an API rule than a ban."),
+};
+
 function presetGallery(view, add) {
   const configured = new Set(view.sources.map((source) => source.preset ?? source.name));
   return el(
@@ -304,6 +310,7 @@ function presetGallery(view, add) {
           schedule: INTERVALS.find(([value]) => value === preset.every)?.[1] ?? t("Every {choice}", { choice: preset.every }),
           host,
         })),
+        preset.caution && el("p.hint", PRESET_CAUTIONS[preset.caution]),
         configured.has(preset.name)
           ? statusDot("good", t("Added"))
           : button(t("Add"), () => add(preset), { name: "bx-plus" }),
@@ -747,39 +754,191 @@ function addAsnDialog(onAdded) {
   });
 }
 
-function groupsDialog(settings, save) {
-  const draft = structuredClone(settings ?? { provider: "ripe", numbers: [], groups: {} });
-  let groups = Object.entries(draft.groups ?? {}).map(([name, members]) => `${name}: ${members.join(", ")}`);
+// `numbers` and `groups` are left out of the JSON when empty, so they are filled in before any edit.
+function asnSettings(settings) {
+  const draft = structuredClone(settings ?? { provider: "ripe" });
+  draft.numbers ??= [];
+  draft.groups ??= {};
+  return draft;
+}
+
+// Reads AS numbers from typed lists, pasted CSV rows or a copied table: every AS<n> or bare number.
+function asnNumbers(text) {
+  const found = new Set();
+  for (const line of text.split(/\r?\n/)) {
+    const cell = line.split("#")[0];
+    for (const match of cell.matchAll(/(?:^|[^\w.])(?:as)?(\d{1,10})(?=$|[^\w.])/gi)) {
+      const number = Number(match[1]);
+      if (number > 0 && number < 2 ** 32) found.add(number);
+    }
+  }
+  return [...found].sort((a, b) => a - b);
+}
+
+function asnTotal(draft) {
+  const all = new Set(draft.numbers.map((raw) => String(raw).replace(/^as/i, "")));
+  for (const members of Object.values(draft.groups)) for (const raw of members) all.add(String(raw).replace(/^as/i, ""));
+  return all.size;
+}
+
+async function saveAsnDraft(view, draft) {
+  const total = asnTotal(draft);
+  if (total > view.max_asns) {
+    throw new Error(t("That names {count} AS; at most {max} can be fetched.", { count: count(total), max: count(view.max_asns) }));
+  }
+  const empty = draft.numbers.length === 0 && Object.keys(draft.groups).length === 0 && !draft.schedule;
+  await api.saveAsns(empty ? null : draft);
+}
+
+const GROUP_NAME = /^[A-Za-z0-9_-]{1,64}$/;
+
+// The schedule would reach new members only at its next run; a group's set is built again after
+// any of its members is fetched, so one member is enough when none is new.
+async function fetchMembers(view, members) {
+  const fetched = new Set((pickReport(view.nodes)?.asns ?? []).filter((asn) => asn.state.last_success).map((asn) => asn.name));
+  const fresh = members.filter((name) => !fetched.has(name));
+  try {
+    await api.updateAsns(fresh.length > 0 ? fresh : members.slice(0, 1));
+  } catch (err) {
+    toast(t("Saved, but the fetch did not start: {reason}", { reason: err.message }), "warn");
+  }
+}
+
+function groupDialog(view, name, onSaved) {
+  const settings = asnSettings(view.settings);
+  const editing = name !== null;
+  const draft = { name: name ?? "", members: editing ? settings.groups[name].join("\n") : "" };
+  const tally = el("p.hint", { "aria-live": "polite" });
+  const recount = () => {
+    tally.textContent = tn(asnNumbers(draft.members).length, "{n} AS", "{n} AS");
+  };
+  recount();
   formDialog({
-    title: t("AS numbers and groups"),
+    title: editing ? t("Edit group:{name}", { name }) : t("New group"),
+    intro: t("WAF rules and the XDP AS preset name a group as group:<name>. Each member is also fetched as its own set."),
     fields: [
-      field(t("AS numbers"), linesInput(draft.numbers ?? [], (lines) => {
-        draft.numbers = lines.flatMap((line) => line.split(/[\s,]+/)).filter(Boolean);
-      }, { class: "input mono", rows: 3 }), t("Each gets a set AS<n>.")),
-      field(t("Groups"), linesInput(groups, (lines) => { groups = lines; }, { class: "input mono", rows: 4, placeholder: "hosting: AS16509, AS14061, AS24940" }), t("One per line: the name, a colon, then its AS numbers. WAF rules name a group as group:<name>.")),
-      scheduleControls(draft.schedule ?? { every: "24h" }, (schedule) => { draft.schedule = schedule; }, "ripestat"),
+      field(t("Name"), input(draft.name, (value) => { draft.name = value.trim(); }, { required: true, class: "input mono", placeholder: "hosting" })),
+      field(t("AS numbers"), textarea(draft.members, (value) => { draft.members = value; recount(); }, {
+        class: "input mono",
+        rows: 8,
+        placeholder: "AS16509\nAS14061, AS24940",
+      }), t("Any separators: one per line, comma lists, or rows pasted from a CSV file.")),
+      tally,
     ],
     submit: t("Save"),
     onSubmit: async () => {
-      draft.groups = {};
-      for (const line of groups) {
-        const split = line.indexOf(":");
-        const name = line.slice(0, split).trim();
-        const members = line.slice(split + 1).split(/[\s,]+/).filter(Boolean);
-        if (split < 0 || !name || members.length === 0) throw new Error(t("\"{line}\" is not name: AS numbers.", { line }));
-        draft.groups[name] = members;
-      }
-      await save(draft.numbers.length === 0 && Object.keys(draft.groups).length === 0 ? null : draft);
-      toast(t("Saved the AS numbers and groups"));
+      if (!GROUP_NAME.test(draft.name)) throw new Error(t("A group name is letters, digits, - and _."));
+      const members = asnNumbers(draft.members);
+      if (members.length === 0) throw new Error(t("Name at least one AS."));
+      const clash = Object.keys(settings.groups).find((other) => other !== name && other.toLowerCase() === draft.name.toLowerCase());
+      if (clash) throw new Error(t("group:{name} exists already.", { name: clash }));
+      if (editing) delete settings.groups[name];
+      settings.groups[draft.name] = members.map((number) => `AS${number}`);
+      await saveAsnDraft(view, settings);
+      await fetchMembers(view, settings.groups[draft.name]);
+      toast(t("Saved {name}", { name: `group:${draft.name}` }));
+      await onSaved();
     },
   });
 }
 
+function asnListsDialog(view, onSaved) {
+  const settings = asnSettings(view.settings);
+  const taken = (name) => Object.keys(settings.groups).some((group) => group.toLowerCase() === name.toLowerCase());
+  const lists = view.lists ?? [];
+  const draft = { list: lists[0]?.name, name: lists[0]?.name ?? "" };
+  const about = el("p.hint", { "aria-live": "polite" });
+  const describe = () => {
+    const list = lists.find((entry) => entry.name === draft.list);
+    about.textContent = list
+      ? t("{count} AS from {source}. Fetching them from RIPEstat takes about {minutes} minutes the first time.", {
+        count: count(list.numbers.length),
+        source: list.source,
+        minutes: Math.max(1, Math.ceil((list.numbers.length * 0.6) / 60)),
+      })
+      : "";
+  };
+  describe();
+  formDialog({
+    title: t("Add a group from a list"),
+    intro: t("Lists kept by others, bundled with this release. No such list is complete or exact: an AS also serves ordinary customers, and networks change hands, so try a group with a challenge before you ban by it."),
+    fields: [
+      field(t("Source"), select(draft.list, lists.map((list) => [list.name, list.name]), (value) => {
+        draft.list = value;
+        draft.name = value;
+        describe();
+      })),
+      about,
+      field(t("Name"), input(draft.name, (value) => { draft.name = value.trim(); }, { required: true, class: "input mono" })),
+    ],
+    submit: t("Add as a group"),
+    onSubmit: async () => {
+      const list = lists.find((entry) => entry.name === draft.list);
+      if (!GROUP_NAME.test(draft.name)) throw new Error(t("A group name is letters, digits, - and _."));
+      if (taken(draft.name)) throw new Error(t("group:{name} exists already.", { name: draft.name }));
+      settings.groups[draft.name] = list.numbers.map((number) => `AS${number}`);
+      await saveAsnDraft(view, settings);
+      await fetchMembers(view, settings.groups[draft.name]);
+      toast(t("Added group:{name}; its AS are being fetched", { name: draft.name }));
+      await onSaved();
+    },
+  });
+}
+
+function asnScheduleDialog(view, onSaved) {
+  const settings = asnSettings(view.settings);
+  formDialog({
+    title: t("When AS sets are fetched"),
+    fields: [scheduleControls(settings.schedule ?? { every: "24h" }, (schedule) => { settings.schedule = schedule; }, "ripestat")],
+    submit: t("Save"),
+    onSubmit: async () => {
+      await saveAsnDraft(view, settings);
+      toast(t("Saved the schedule"));
+      await onSaved();
+    },
+  });
+}
+
+async function removeAsn(view, asn, onSaved) {
+  const settings = asnSettings(view.settings);
+  const ok = await confirmDialog({
+    title: t("Remove {name}?", { name: asn.name }),
+    body: t("Its set is no longer fetched. WAF rules and XDP lists that name it stop matching."),
+    action: t("Remove"),
+  });
+  if (!ok) return;
+  settings.numbers = settings.numbers.filter((raw) => String(raw).replace(/^as/i, "") !== String(asn.number));
+  await saveAsnDraft(view, settings);
+  toast(t("Removed {name}", { name: asn.name }));
+  await onSaved();
+}
+
+async function removeGroup(view, name, onSaved) {
+  const settings = asnSettings(view.settings);
+  const ok = await confirmDialog({
+    title: t("Remove {name}?", { name: `group:${name}` }),
+    body: t("Members that no other group or the AS list names are no longer fetched. WAF rules and XDP lists that name the group stop matching."),
+    action: t("Remove"),
+  });
+  if (!ok) return;
+  delete settings.groups[name];
+  await saveAsnDraft(view, settings);
+  toast(t("Removed {name}", { name: `group:${name}` }));
+  await onSaved();
+}
+
+function asnUse(used, name) {
+  return [used[name]?.rules && t("WAF rules"), used[name]?.xdp && t("XDP drop"), used[name]?.xdp_pass && t("XDP pass")].filter(Boolean).join(", ") || t("Nothing");
+}
+
 function asnsSection(onChanged) {
   const box = el("div");
+  const filter = { text: "", members: false };
+  let latest = null;
   const watcher = poller(async () => {
     try {
       const view = await api.asns();
+      latest = view;
       draw(view);
       return view;
     } catch (err) {
@@ -790,13 +949,24 @@ function asnsSection(onChanged) {
 
   function draw(view) {
     const report = pickReport(view.nodes);
-    const asns = report?.asns ?? [];
+    const sets = report?.asns ?? [];
     const used = view.used ?? {};
+    const settings = asnSettings(view.settings);
+    const listed = new Set(settings.numbers.map((raw) => String(raw).replace(/^as/i, "")));
+    const states = new Map(sets.map((set) => [set.name, set]));
     const refreshed = async () => {
       await watcher.run();
       onChanged();
     };
-    fill(box, 
+    const groupRows = Object.entries(settings.groups).map(([name, members]) => ({ name, members, set: states.get(`group-${name}`) }));
+    const needle = filter.text.trim().toLowerCase();
+    const asnRows = sets.filter((asn) => asn.number !== null).filter((asn) => {
+      if (needle) return `${asn.name} ${asn.holder ?? ""} ${asn.groups.join(" ")}`.toLowerCase().includes(needle);
+      return filter.members || listed.has(String(asn.number)) || asn.groups.length === 0;
+    });
+    const hidden = sets.filter((asn) => asn.number !== null).length - asnRows.length;
+
+    fill(box,
       nodeErrors(view.nodes),
       el(
         "div.table-tools",
@@ -804,10 +974,9 @@ function asnsSection(onChanged) {
         el(
           "div.table-tools-end",
           button(t("Add an AS"), () => addAsnDialog(refreshed), { kind: "primary", name: "bx-plus" }),
-          button(t("Groups"), () => groupsDialog(view.settings, async (settings) => {
-            await api.saveAsns(settings);
-            await refreshed();
-          }), { name: "bx-cog" }),
+          button(t("New group"), () => groupDialog(view, null, refreshed), { name: "bx-folder-plus" }),
+          (view.lists ?? []).length > 0 && button(t("Lists"), () => asnListsDialog(view, refreshed), { name: "bx-list-ul" }),
+          button(t("Schedule"), () => asnScheduleDialog(view, refreshed), { name: "bx-time" }),
           button(t("Update all"), async () => {
             await api.updateAsns();
             toast(t("Updating every AS from RIPEstat"));
@@ -815,31 +984,76 @@ function asnsSection(onChanged) {
           }, { name: "bx-refresh" }),
         ),
       ),
-      asns.length === 0
-        ? empty(t("No AS yet"), t("Add an AS by number, here or from a request log row."))
-        : table(
+      groupRows.length > 0 && el(
+        "div",
+        el("h3", t("Groups")),
+        table(
+          [
+            { title: t("Group"), mono: true, cell: (group) => `group:${group.name}` },
+            {
+              title: t("Members"),
+              cell: (group) => el(
+                "div",
+                tn(group.members.length, "{n} AS", "{n} AS"),
+                el("div.hint.mono", group.members.slice(0, 6).join(", ") + (group.members.length > 6 ? ", …" : "")),
+              ),
+            },
+            { title: t("IPv4 / IPv6"), cell: (group) => (group.set ? `${count(group.set.state.prefixes_v4)} / ${count(group.set.state.prefixes_v6)}` : "—") },
+            { title: t("Used by"), cell: (group) => asnUse(used, `group-${group.name}`) },
+            { title: t("Status"), cell: (group) => (group.set ? statusCell(sourceStatus(group.set.state), group.set.state) : t("Waiting for the first fetch")) },
+            {
+              title: "",
+              cell: (group) => el(
+                "div.row-actions",
+                button(t("Edit"), () => groupDialog(latest ?? view, group.name, refreshed), { kind: "quiet", name: "bx-edit" }),
+                button(t("Show members"), () => {
+                  filter.text = group.name;
+                  draw(latest ?? view);
+                }, { kind: "quiet", name: "bx-filter" }),
+                button(t("Remove"), () => removeGroup(latest ?? view, group.name, refreshed), { kind: "quiet", name: "bx-trash" }),
+              ),
+            },
+          ],
+          groupRows,
+          { rowKey: (group) => group.name },
+        ),
+      ),
+      el("h3", t("AS sets")),
+      el(
+        "div.table-tools",
+        searchInput(filter.text, (value) => {
+          filter.text = value;
+          draw(latest ?? view);
+        }, t("Filter by AS, holder or group")),
+        groupRows.length > 0 && toggle(filter.members, (on) => {
+          filter.members = on;
+          draw(latest ?? view);
+        }, t("Show the members of groups")),
+      ),
+      sets.length === 0
+        ? empty(t("No AS yet"), t("Add an AS by number, here or from a request log row, or make a group."))
+        : asnRows.length === 0
+          ? (hidden > 0 && !needle ? null : empty(t("Nothing matches")))
+          : table(
             [
-              { title: t("Set"), mono: true, cell: (asn) => (asn.name.startsWith("group-") ? `group:${asn.name.slice(6)}` : asn.name) },
+              { title: t("Set"), mono: true, cell: (asn) => asn.name },
               {
-                title: t("Holder or members"),
+                title: t("Holder"),
                 cell: (asn) => el(
                   "div",
-                  asn.holder ?? asn.members.join(", "),
-                  asn.groups.length > 0 && el("div.hint", `In ${asn.groups.map((group) => `group:${group}`).join(", ")}`),
+                  asn.holder ?? "—",
+                  asn.groups.length > 0 && el("div.hint", t("In {groups}", { groups: asn.groups.map((group) => `group:${group}`).join(", ") })),
                 ),
               },
               { title: t("IPv4 / IPv6"), cell: (asn) => `${count(asn.state.prefixes_v4)} / ${count(asn.state.prefixes_v6)}` },
               { title: t("Last update"), cell: (asn) => ago(asn.state.last_success) },
-              {
-                title: t("Used by"),
-                cell: (asn) => [used[asn.name]?.rules && t("WAF rules"), used[asn.name]?.xdp && t("XDP drop"), used[asn.name]?.xdp_pass && t("XDP pass")].filter(Boolean).join(", ") || t("Nothing"),
-              },
+              { title: t("Used by"), cell: (asn) => asnUse(used, asn.name) },
               { title: t("Status"), cell: (asn) => statusCell(sourceStatus(asn.state), asn.state) },
               {
                 title: "",
                 cell: (asn) => el(
                   "div.row-actions",
-                  asn.number !== null && button(t("Update"), async () => {
+                  button(t("Update"), async () => {
                     await api.updateAsns([asn.name]);
                     await watcher.run();
                   }, { kind: "quiet", name: "bx-refresh" }),
@@ -851,12 +1065,14 @@ function asnsSection(onChanged) {
                   button(t("History"), async () => {
                     historyDialog(t("History of {name}", { name: asn.name }), await api.asnHistory(asn.name));
                   }, { kind: "quiet", name: "bx-history" }),
+                  listed.has(String(asn.number)) && button(t("Remove"), () => removeAsn(latest ?? view, asn, refreshed), { kind: "quiet", name: "bx-trash" }),
                 ),
               },
             ],
-            asns,
+            asnRows,
             { rowKey: (asn) => asn.name },
           ),
+      !needle && hidden > 0 && el("p.hint", tn(hidden, "{n} AS that only a group names is hidden.", "{n} AS that only groups name are hidden.")),
     );
   }
 

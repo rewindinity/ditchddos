@@ -10,7 +10,7 @@ use ditchddos_l7::proxy::{
     ReverseProxy, X_FORWARDED_FOR, X_FORWARDED_HOST, X_FORWARDED_PROTO, X_REAL_IP,
 };
 use ditchddos_l7::server::L7Server;
-use ditchddos_l7::tls::{CertRegistry, load_certified_key_from_pem_bytes, ring_crypto_provider};
+use ditchddos_l7::tls::{CertRegistry, load_certified_key_from_pem_bytes, crypto_provider};
 use futures_util::stream;
 use http::header::{CONNECTION, CONTENT_LENGTH, HOST, TRANSFER_ENCODING, UPGRADE};
 use http::{Method, Request, Response, StatusCode, Version};
@@ -64,6 +64,8 @@ fn make_proxy_domain(domain: &str, backend_url: String, limits: DomainLimits) ->
         challenge: ChallengeConfig::default(),
         cors: CorsConfig::default(),
         headers: HeadersConfig::default(),
+        redirects: Vec::new(),
+        waiting_room: Default::default(),
     }
 }
 
@@ -163,7 +165,7 @@ async fn keepalive_pool_and_forwarding_headers_across_h1_h2_h3_and_https_upstrea
         load_certified_key_from_pem_bytes(https_up_pem.as_bytes(), https_up_key.as_bytes(), "up")
             .expect("up key");
     let mut https_up_server_cfg =
-        rustls::ServerConfig::builder_with_provider(ring_crypto_provider())
+        rustls::ServerConfig::builder_with_provider(crypto_provider())
             .with_safe_default_protocol_versions()
             .expect("tls versions")
             .with_no_client_auth()
@@ -1266,7 +1268,7 @@ async fn https_upstreams_that_pick_h2_share_one_multiplexed_connection() {
     let (up_pem, up_key, up_der) = generate_test_cert(&["localhost"]);
     let up_ck = load_certified_key_from_pem_bytes(up_pem.as_bytes(), up_key.as_bytes(), "up")
         .expect("up key");
-    let mut up_cfg = rustls::ServerConfig::builder_with_provider(ring_crypto_provider())
+    let mut up_cfg = rustls::ServerConfig::builder_with_provider(crypto_provider())
         .with_safe_default_protocol_versions()
         .expect("tls versions")
         .with_no_client_auth()

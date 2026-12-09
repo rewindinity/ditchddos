@@ -289,16 +289,143 @@ function granted(permissions) {
 function tokenFields(draft) {
   return [
     field(t("Name"), input(draft.name, (value) => { draft.name = value; }, { required: true, placeholder: t("grafana, deploy script") })),
+    ...accessFields(draft),
+  ];
+}
+
+function accessFields(draft, user = false) {
+  return [
     el("div.field", el("label", t("Permissions")), permissionMatrix(draft)),
     field(
       t("Limit to domains"),
       linesInput(draft.domains, (values) => { draft.domains = values; }, { placeholder: "shop.example" }),
-      t("One per line. A limited token reaches only these domains and refuses routes that span all of them."),
+      user
+        ? t("One per line. A limited user sees only these domains and none of the pages that span all of them.")
+        : t("One per line. A limited token reaches only these domains and refuses routes that span all of them."),
     ),
     field(
       t("Accept only from"),
       linesInput(draft.networks, (values) => { draft.networks = values; }, { placeholder: "203.0.113.0/24" }),
       t("Addresses or subnets, one per line. Empty accepts any address the panel lets in."),
+    ),
+  ];
+}
+
+function userDialog(user, reload) {
+  const draft = user
+    ? { ...user, permissions: { ...user.permissions }, domains: [...user.domains], networks: [...user.networks], password: "", admin: "" }
+    : { username: "", permissions: everything("read"), domains: [], networks: [], disabled: false, password: "", admin: "" };
+  formDialog({
+    title: user ? t("Edit {name}", { name: user.username }) : t("Add a panel user"),
+    intro: t("They sign in with their own name and password and see only the areas and domains given here. Account settings, API tokens and other users stay yours."),
+    fields: [
+      field(t("Username"), input(draft.username, (value) => { draft.username = value.trim(); }, { required: true, autocapitalize: "none", spellcheck: "false" })),
+      field(
+        user ? t("New password") : t("Password"),
+        input("", (value) => { draft.password = value; }, { type: "password", autocomplete: "new-password", minlength: 12, required: !user }),
+        user ? t("Leave empty to keep theirs. Use at least 12 characters.") : t("Use at least 12 characters. Give it to them yourself; they can change it later."),
+      ),
+      ...accessFields(draft, true),
+      user && toggle(draft.disabled, (on) => { draft.disabled = on; }, t("Disabled"), t("Keeps the user but signs them out and refuses their sign-in.")),
+      field(t("Your password"), input("", (value) => { draft.admin = value; }, { type: "password", autocomplete: "current-password", required: !user }),
+        user ? t("Only needed to set a new password for them.") : null),
+    ].filter(Boolean),
+    submit: user ? t("Save") : t("Add user"),
+    onSubmit: async () => {
+      const body = {
+        username: draft.username,
+        permissions: granted(draft.permissions),
+        domains: draft.domains,
+        networks: draft.networks,
+      };
+      if (user) {
+        body.disabled = draft.disabled;
+        if (draft.password) {
+          body.password = draft.password;
+          body.admin_password = draft.admin;
+        }
+        await api.changePanelUser(user.id, body);
+        toast(t("Saved {name}", { name: draft.username }));
+      } else {
+        await api.createPanelUser({ ...body, password: draft.password, admin_password: draft.admin });
+        toast(t("Added {name}", { name: draft.username }));
+      }
+      await reload();
+    },
+  });
+}
+
+function usersTable(users, reload) {
+  if (users.length === 0) return empty(t("No other users"), t("Add one for each person who helps run this panel, with only what they need."));
+  return table(
+    [
+      { title: t("Username"), cell: (user) => el("div.domain-cell", el("strong", user.username), user.disabled && pill("idle", t("Disabled"))) },
+      { title: t("Access"), cell: accessPills },
+      { title: t("Created"), cell: (user) => dateTime(user.created) },
+      {
+        title: "",
+        cell: (user) => el(
+          "div.row-actions",
+          button("", () => userDialog(user, reload), { name: "bx-edit", title: t("Edit {name}", { name: user.username }), kind: "quiet" }),
+          button("", async () => {
+            const sure = await confirmDialog({
+              title: t("Remove {name}?", { name: user.username }),
+              body: t("They are signed out and cannot sign in again."),
+              action: t("Remove user"),
+            });
+            if (!sure) return;
+            await api.deletePanelUser(user.id);
+            toast(t("Removed {name}", { name: user.username }));
+            await reload();
+          }, { name: "bx-trash", title: t("Remove user"), kind: "quiet" }),
+        ),
+      },
+    ],
+    users,
+    { rowKey: (user) => user.id },
+  );
+}
+
+function changeOwnPassword() {
+  const values = { current: "", next: "" };
+  formDialog({
+    title: t("Change password"),
+    intro: t("This signs out every session, including this one."),
+    fields: [
+      field(t("Current password"), input("", (value) => { values.current = value; }, { type: "password", autocomplete: "current-password", required: true })),
+      field(t("New password"), input("", (value) => { values.next = value; }, {
+        type: "password",
+        autocomplete: "new-password",
+        required: true,
+        minlength: 12,
+      }), t("Use at least 12 characters.")),
+    ],
+    submit: t("Change password"),
+    onSubmit: async () => {
+      await api.changeOwnPassword(values.current, values.next);
+      signedOut(t("Password changed. Sign in with the new one."));
+    },
+  });
+}
+
+// A panel user's own page: what they may do, and their password.
+function userAccount(account) {
+  const areas = AREAS.filter(([area]) => account.permissions[area]).map(([area, name]) =>
+    matrixRow(name(), "", pill(account.permissions[area] === "write" ? "warn" : "good", account.permissions[area] === "write" ? t("Write") : t("Read"))),
+  );
+  return [
+    section(
+      t("Sign-in"),
+      t("Your account on this panel. Its admin decides what you may see and change."),
+      el("dl.account-facts", el("dt", t("Username")), el("dd", account.username)),
+      el("div.table-tools", button(t("Change password"), async () => changeOwnPassword(), { name: "bx-lock-alt" })),
+    ),
+    section(
+      t("Your access"),
+      account.domains.length > 0
+        ? t("Only these domains: {domains}.", { domains: account.domains.join(", ") })
+        : t("Every domain."),
+      el("div.matrix", areas),
     ),
   ];
 }
@@ -529,8 +656,15 @@ export async function render(root) {
     let account;
     let sessions;
     let tokens;
+    let users;
     try {
-      [account, { sessions }, tokens] = await Promise.all([api.account(), api.sessions(), api.apiTokens()]);
+      account = await api.account();
+      if (account.user) {
+        head.querySelector(".intro").textContent = t("Your sign-in and what the panel's admin lets you see and change. Theme and language are in the top bar.");
+        body.replaceChildren(...userAccount(account));
+        return;
+      }
+      [{ sessions }, tokens, users] = await Promise.all([api.sessions(), api.apiTokens(), api.panelUsers()]);
     } catch (err) {
       body.replaceChildren(notice("bad", t("The account could not be loaded"), err.message));
       return;
@@ -545,7 +679,7 @@ export async function render(root) {
     body.replaceChildren(
       section(
         t("Sign-in"),
-        t("The single administrator of this panel. Renaming or a new password signs out every session."),
+        t("The administrator of this panel. Renaming or a new password signs out every session."),
         el("dl.account-facts", el("dt", t("Username")), el("dd", account.username), el("dt", t("Two-factor sign-in")), el("dd", twoFactor)),
         el(
           "div.table-tools",
@@ -582,9 +716,16 @@ export async function render(root) {
         tokensTable(tokens, reload),
         button(t("Create token"), async () => createToken(reload), { kind: "primary", name: "bx-key" }),
       ),
+      section(
+        t("Panel users"),
+        t("Other people who sign in here, each with their own password and only the areas and domains you give them. They cannot manage accounts, tokens or users. A password reset from the console disables them all."),
+        usersTable(users, reload),
+        button(t("Add user"), async () => userDialog(null, reload), { kind: "primary", name: "bx-user-plus" }),
+      ),
     );
   }
-  root.append(header(t("Account"), t("Your sign-in, two-factor authentication, passkeys, sessions and API tokens. Theme, accent and language are under Settings.")), body);
+  const head = header(t("Account"), t("Your sign-in, two-factor authentication, passkeys, sessions, API tokens and other panel users. Theme, accent and language are under Settings."));
+  root.append(head, body);
   await reload();
   return null;
 }

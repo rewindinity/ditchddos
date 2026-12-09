@@ -1,6 +1,6 @@
 use crate::config::{DitchConfig, TlsCertConfig, normalize_domain};
 use crate::layout::DirectoryLayout;
-use crate::tls::ring_crypto_provider;
+use crate::tls::crypto_provider;
 use arc_swap::ArcSwap;
 use rustls::pki_types::pem::{self, PemObject};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -220,7 +220,7 @@ pub fn load_certified_key_from_pem_bytes(
         }
     };
 
-    let provider = ring_crypto_provider();
+    let provider = crypto_provider();
     let signing_key = provider
         .key_provider
         .load_private_key(private_key)
@@ -399,6 +399,7 @@ impl CertRegistry {
                         );
                     }
                 }
+                TlsCertConfig::NoCertificate => {}
             }
         }
 
@@ -495,6 +496,7 @@ impl CertRegistry {
                         }
                     }
                 }
+                TlsCertConfig::NoCertificate => {}
             }
         }
 
