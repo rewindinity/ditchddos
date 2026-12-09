@@ -83,9 +83,15 @@ pub struct TelemetryConfig {
     pub overall_retention_hours: u32,
     /// `0` keeps rows forever.
     pub full_retention_hours: u32,
+    /// Hourly totals per domain and node, for long ranges after `overall_retention_hours`.
+    /// `0` keeps them forever.
+    pub history_retention_days: u32,
     /// Bounds the event queue, and the log rows held while waiting for the database in all.
     pub channel_capacity: usize,
 }
+
+/// Somewhat more than a year, so a year can be compared with the one before it as it ends.
+pub const DEFAULT_HISTORY_RETENTION_DAYS: u32 = 400;
 
 impl Default for TelemetryConfig {
     fn default() -> Self {
@@ -94,6 +100,7 @@ impl Default for TelemetryConfig {
             postgres_url: None,
             overall_retention_hours: 24,
             full_retention_hours: 24,
+            history_retention_days: DEFAULT_HISTORY_RETENTION_DAYS,
             channel_capacity: 65_536,
         }
     }
@@ -557,5 +564,19 @@ mod tests {
         assert_eq!(blank.telemetry_postgres_url(), Some("postgres://configs"));
 
         assert_eq!(config(None, Some(" ")).telemetry_postgres_url(), None);
+    }
+
+    #[test]
+    fn a_telemetry_section_from_before_hourly_history_keeps_a_year_of_it() {
+        let old: DitchConfig = serde_json::from_str(
+            r#"{ "telemetry": { "mode": "overall", "overall_retention_hours": 48,
+                 "full_retention_hours": 24, "channel_capacity": 1024 } }"#,
+        )
+        .expect("a v0.0.4 telemetry section");
+        assert_eq!(old.telemetry.overall_retention_hours, 48);
+        assert_eq!(
+            old.telemetry.history_retention_days,
+            DEFAULT_HISTORY_RETENTION_DAYS
+        );
     }
 }

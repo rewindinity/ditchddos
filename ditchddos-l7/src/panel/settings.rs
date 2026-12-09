@@ -538,6 +538,9 @@ struct TelemetrySettings {
     mode: TelemetryMode,
     overall_retention_hours: u32,
     full_retention_hours: u32,
+    /// Absent from clients older than v0.0.5, which then keep the value as it is.
+    #[serde(default)]
+    history_retention_days: Option<u32>,
     /// Write-only: it can hold a password, so reads report `database_configured` instead.
     #[serde(default, skip_serializing)]
     postgres_url: Option<String>,
@@ -671,6 +674,7 @@ impl Panel {
                 mode: config.telemetry.mode,
                 overall_retention_hours: config.telemetry.overall_retention_hours,
                 full_retention_hours: config.telemetry.full_retention_hours,
+                history_retention_days: Some(config.telemetry.history_retention_days),
                 postgres_url: None,
                 database_configured: config.telemetry_postgres_url().is_some(),
             },
@@ -725,6 +729,9 @@ impl Panel {
         }
         if update.overall_retention_hours > MAX_RETENTION_HOURS
             || update.full_retention_hours > MAX_RETENTION_HOURS
+            || update
+                .history_retention_days
+                .is_some_and(|days| days.saturating_mul(24) > MAX_RETENTION_HOURS)
         {
             return Err(Refusal::unprocessable("keep retention under ten years"));
         }
@@ -733,6 +740,9 @@ impl Panel {
             config.telemetry.mode = update.mode;
             config.telemetry.overall_retention_hours = update.overall_retention_hours;
             config.telemetry.full_retention_hours = update.full_retention_hours;
+            if let Some(days) = update.history_retention_days {
+                config.telemetry.history_retention_days = days;
+            }
             if let Some(url) = non_empty(update.postgres_url) {
                 config.telemetry.postgres_url = Some(url);
             }

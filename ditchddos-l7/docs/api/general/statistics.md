@@ -6,6 +6,14 @@ Traffic figures come from the telemetry database (PostgreSQL, see `telemetry` in
 
 Permission: **`stats: read`** for every route on this page.
 
+Ranges up to `overall_retention_hours` are read from the 10-second windows (`stats_overall`); longer
+ones from the hourly totals (`stats_hourly`), kept for `history_retention_days` (400 by default).
+`source` says which: `windows` or `hourly`.
+
+`tls` counts requests over TLS or QUIC and `pq` those of them whose key exchange was post-quantum
+(X25519MLKEM768); plaintext requests are `total - tls`. Rows from nodes older than v0.0.5 count as
+neither.
+
 `store` / `telemetry.store` is always one of:
 
 | `state` | Meaning |
@@ -20,7 +28,7 @@ The dashboard: request totals, a time series, ban counts and node health.
 
 | Query | Default | Meaning |
 |---|---|---|
-| `hours` | `24` | Window, 1 to 2160 (90 days) |
+| `hours` | `24` | Window, 1 to 9600 (400 days) |
 | `domain` | every domain | Limits `summary` and `series` to one domain |
 | `limit` | `1000` | Ban rows read from each node to count bans |
 
@@ -32,8 +40,10 @@ Domain-limited tokens cannot use this route, since `xdp` and `nodes` describe th
   "hours": 24,
   "bucket_secs": 300,
   "telemetry": { "mode": "overall", "database_configured": true, "store": { "state": "connected" } },
-  "summary": { "total": 182311, "pass": 171002, "drop": 9100, "fulldrop": 1209, "challenge": 1000, "bytes": 9183311021 },
+  "summary": { "total": 182311, "pass": 171002, "drop": 9100, "fulldrop": 1209, "challenge": 1000, "bytes": 9183311021, "tls": 170100, "pq": 98012 },
+  "source": "windows",
   "series": [ { "t": 1763290800, "allowed": 610.0, "blocked": 32.0 } ],
+  "tls_handshakes": { "post_quantum_active": true, "post_quantum": 51022, "total": 80211 },
   "xdp": {
     "enforced": true,
     "active": true,
@@ -64,6 +74,9 @@ Domain-limited tokens cannot use this route, since `xdp` and `nodes` describe th
 - `xdp.enforced` is `false` when bans exist only in memory and L7 enforces them itself; `active` is
   `null` on a panel-only node.
 - `local_node` is `null` when the panel node does not filter traffic.
+- `tls_handshakes` counts this node's completed public handshakes since it started, with or
+  without a database; `post_quantum_active` is `false` when `listeners.post_quantum` is off.
+- `series` always covers the last 15 minutes, whatever `hours` is.
 
 ## `GET /api/analytics`
 
@@ -71,7 +84,7 @@ Breakdowns for the analytics page.
 
 | Query | Default | Meaning |
 |---|---|---|
-| `hours` | `24` | Window, 1 to 2160 |
+| `hours` | `24` | Window, 1 to 9600 (400 days) |
 | `domain` | every domain | Required for domain-limited tokens |
 
 ```json
@@ -80,23 +93,31 @@ Breakdowns for the analytics page.
   "domain": "shop.example",
   "telemetry": { "mode": "full", "store": { "state": "connected" } },
   "analytics": {
-    "bucket_secs": 300,
-    "series": [ { "t": 1763290800, "allowed": 3010, "blocked": 120, "challenged": 40 } ],
-    "domains": [ { "domain": "shop.example", "total": 90211, "blocked": 3011, "challenged": 822, "bytes": 1029311 } ],
+    "bucket_secs": 600,
+    "source": "windows",
+    "series": [ { "t": 1763290800, "allowed": 3010, "blocked": 120, "challenged": 40, "bytes": 912003, "tls": 3100, "pq": 2011 } ],
+    "summary": { "total": 90211, "pass": 86378, "drop": 2900, "fulldrop": 111, "challenge": 822, "bytes": 1029311, "tls": 88000, "pq": 61002 },
+    "previous": { "total": 81022, "…": "the same fields for the range of equal length before" },
+    "domains": [ { "domain": "shop.example", "total": 90211, "blocked": 3011, "challenged": 822, "bytes": 1029311, "tls": 88000, "pq": 61002 } ],
+    "nodes": [ { "node_id": "edge-1", "total": 60100, "…": "the fields of summary" } ],
     "top": {
       "countries": [ { "key": "DE", "count": 21000, "stopped": 120 } ],
-      "asns": [], "clients": [], "paths": [], "rules": [], "statuses": [], "actions": []
+      "asns": [], "clients": [], "paths": [], "rules": [], "statuses": [], "actions": [],
+      "key_exchanges": [ { "key": "x25519mlkem768", "count": 61002, "stopped": 12 } ]
     }
   },
   "drops": { "…": "see GET /api/xdp/drops" }
 }
 ```
 
-- `analytics` is `null` without a database. `series` counts are requests per bucket.
-- `domains` lists up to 20 domains by blocked requests.
+- `analytics` is `null` without a database. `series` counts are requests per bucket: from a minute
+  for an hour up to a day for ranges over 90 days, and at least an hour when `source` is `hourly`.
+- `previous` covers the range of the same length that ended where this one starts, for comparison.
+- `domains` lists up to 200 domains, busiest first; `nodes` up to 100 nodes.
 - `top` holds the 10 entries with the most stopped requests per dimension: `countries`, `asns`,
-  `clients`, `paths`, `rules`, `statuses`, `actions`. `stopped` counts requests that were not
-  passed. `top` is read from the request log, so it is empty unless telemetry mode is `full`.
+  `clients`, `paths`, `rules`, `statuses`, `actions`, `key_exchanges` (TLS requests only: `x25519mlkem768`,
+  `x25519`, `secp256r1`, `secp384r1`, `other`). `stopped` counts requests that were not passed.
+  `top` is read from the request log, so it is empty unless telemetry mode is `full`.
 - `drops` is `null` for domain-limited tokens.
 
 ## `GET /api/logs`
@@ -133,7 +154,8 @@ Individual requests, newest first. Needs telemetry mode `full`.
       "action_taken": "full-drop",
       "matched_rule_id": "builtin:wordpress",
       "status_code": 403,
-      "proxy_ip": null
+      "proxy_ip": null,
+      "key_exchange": "x25519mlkem768"
     }
   ]
 }

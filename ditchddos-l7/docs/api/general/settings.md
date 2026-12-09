@@ -31,7 +31,7 @@ sections in [system.md](system.md).
 
 ```json
 {
-  "telemetry": { "mode": "full", "overall_retention_hours": 720, "full_retention_hours": 72, "database_configured": true },
+  "telemetry": { "mode": "full", "overall_retention_hours": 720, "full_retention_hours": 72, "history_retention_days": 400, "database_configured": true },
   "xdp": { "preset_ditchddos": true, "preset_ratelimit": true, "…": "see xdp.md" },
   "trusted_proxies": false,
   "ja4_tool_fingerprints": ["t13d1516h2_8daaf6152771_e5627efa2ab1"],
@@ -51,6 +51,7 @@ never returned; `database_configured` says whether one is set.
 | `mode` | string | `off`; `overall` (per-domain totals every window); `full` (also every request, for `/api/logs` and analytics breakdowns) |
 | `overall_retention_hours` | integer | Up to 87600 |
 | `full_retention_hours` | integer | Up to 87600 |
+| `history_retention_days` | integer, optional | Hourly totals for long ranges, up to 3650; `0` keeps them. Left out, it stays as it is |
 | `postgres_url` | string | Optional. A new database address; left out or empty keeps the stored one |
 
 Reply: the body of `GET /api/settings`. Errors: `422` a mode other than `off` without a database

@@ -65,6 +65,8 @@ impl RecordingStore {
             total.fulldrop_count += row.counters.fulldrop_count;
             total.challenge_count += row.counters.challenge_count;
             total.bytes_transferred += row.counters.bytes_transferred;
+            total.tls_requests += row.counters.tls_requests;
+            total.pq_requests += row.counters.pq_requests;
         }
         totals
     }
@@ -413,6 +415,7 @@ async fn every_verdict_reaches_its_counter_through_the_real_waf() {
     let totals = store.totals();
     let counters = totals.get(HOST_NAME).expect("domain row");
     assert_eq!(counters.total_requests, 4);
+    assert_eq!(counters.tls_requests, 0, "plaintext");
     assert_eq!(counters.pass_count, 1);
     assert_eq!(counters.drop_count, 1);
     assert_eq!(counters.fulldrop_count, 1);
@@ -778,10 +781,10 @@ async fn http2_requests_are_counted_with_their_tls_fingerprint() {
             .as_deref()
             .is_some_and(|ja4| ja4.starts_with('t'))
     );
-    assert_eq!(
-        store.totals()[HOST_NAME].bytes_transferred,
-        PAGE.len() as u64
-    );
+    assert_eq!(log.key_exchange, Some("x25519mlkem768"));
+    let totals = &store.totals()[HOST_NAME];
+    assert_eq!(totals.bytes_transferred, PAGE.len() as u64);
+    assert_eq!((totals.tls_requests, totals.pq_requests), (1, 1));
 }
 
 #[tokio::test]
@@ -836,10 +839,10 @@ async fn http3_requests_are_counted_with_their_quic_fingerprint() {
             .as_deref()
             .is_some_and(|ja4| ja4.starts_with('q'))
     );
-    assert_eq!(
-        store.totals()[HOST_NAME].bytes_transferred,
-        PAGE.len() as u64
-    );
+    assert_eq!(log.key_exchange, Some("x25519mlkem768"));
+    let totals = &store.totals()[HOST_NAME];
+    assert_eq!(totals.bytes_transferred, PAGE.len() as u64);
+    assert_eq!((totals.tls_requests, totals.pq_requests), (1, 1));
 }
 
 #[tokio::test]

@@ -67,6 +67,7 @@ fn bounded_lossy(value: &[u8], limit: usize) -> String {
 /// was in progress, which is also what HTTP/2 rapid reset looks like, so that still counts.
 pub struct RequestProbe {
     tally: Arc<DomainTally>,
+    transport: super::aggregate::Transport,
     /// In `full` mode, where a described request is queued for a log row.
     logging: Option<Telemetry>,
     detail: Option<Box<RequestDetail>>,
@@ -92,6 +93,7 @@ impl RequestProbe {
 
         Some(Self {
             tally,
+            transport: super::aggregate::Transport::of(ctx.connection()),
             logging: (mode == TelemetryMode::Full).then(|| telemetry.clone()),
             detail: None,
             finished: false,
@@ -164,6 +166,7 @@ impl RequestProbe {
     ) {
         self.finished = true;
         self.tally.count(action);
+        self.tally.count_transport(self.transport);
         if let (Some(mut detail), Some(telemetry)) = (self.detail.take(), self.logging.take()) {
             detail.matched_rule_id = matched_rule_id;
             telemetry.send(RequestEvent {
@@ -397,6 +400,38 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].detail.url_path, "/later");
         assert_eq!(counted(&connected.telemetry).total_requests, 2);
+    }
+
+    #[test]
+    fn requests_count_by_how_their_connection_was_secured() {
+        use crate::metrics::KeyExchange;
+        use crate::server::metadata::ConnectionMetadata;
+        use crate::tls::TlsProtocolVersion;
+        let connected = connected_telemetry(8);
+        let peer = "198.51.100.1:1000".parse().expect("peer");
+        let local = "127.0.0.1:443".parse().expect("local");
+        let tls = |key_exchange| {
+            ConnectionMetadata::tls(peer, local, TlsProtocolVersion::Tls13, None, None, None)
+                .with_key_exchange(key_exchange)
+        };
+        let quic = ConnectionMetadata::quic(peer, local, None, None, None)
+            .with_key_exchange(Some(KeyExchange::X25519MlKem768));
+        for connection in [
+            ConnectionMetadata::plaintext(peer, local),
+            tls(Some(KeyExchange::X25519)),
+            tls(None),
+            tls(Some(KeyExchange::X25519MlKem768)),
+            quic,
+        ] {
+            let ctx = super::super::test_support::context_over(connection, TelemetryMode::Overall);
+            let probe = connected.telemetry.begin_counting(&ctx).expect("probe");
+            let _ = probe.finish(ok(""), None);
+        }
+
+        let counters = counted(&connected.telemetry);
+        assert_eq!(counters.total_requests, 5);
+        assert_eq!(counters.tls_requests, 4);
+        assert_eq!(counters.pq_requests, 2);
     }
 
     #[test]

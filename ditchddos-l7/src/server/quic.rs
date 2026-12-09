@@ -180,21 +180,23 @@ async fn serve_quic_connection(
 
     let _open = metrics().open_connection(Protocol::Http3);
 
-    let (sni, alpn, ja4) = match quic_conn
+    let (sni, alpn, ja4, key_exchange) = match quic_conn
         .handshake_data()
         .and_then(|any| any.downcast::<QuicHandshakeMetadata>().ok())
     {
         Some(meta) => {
-            if let Some(group) = meta.key_exchange {
-                metrics().tls_handshake(true, KeyExchange::from_group(group));
+            let key_exchange = meta.key_exchange.map(KeyExchange::from_group);
+            if let Some(key_exchange) = key_exchange {
+                metrics().tls_handshake(true, key_exchange);
             }
             (
                 meta.server_name,
                 meta.protocol.as_deref().map(NegotiatedAlpn::from_bytes),
                 meta.ja4,
+                key_exchange,
             )
         }
-        None => (None, Some(NegotiatedAlpn::Http3), None),
+        None => (None, Some(NegotiatedAlpn::Http3), None, None),
     };
 
     let head_limit = config.listeners.http2.max_header_list_size;
@@ -204,9 +206,10 @@ async fn serve_quic_connection(
     }
     drop(config);
 
-    let conn_meta = Arc::new(ConnectionMetadata::quic(
-        peer_addr, local_addr, sni, alpn, ja4,
-    ));
+    let conn_meta = Arc::new(
+        ConnectionMetadata::quic(peer_addr, local_addr, sni, alpn, ja4)
+            .with_key_exchange(key_exchange),
+    );
 
     // The same head limit as HTTP/2: decoded by h3 itself, and on the encoded frame, with room
     // for QPACK's overhead, before h3 buffers it.

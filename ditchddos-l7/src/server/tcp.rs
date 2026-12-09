@@ -434,8 +434,11 @@ async fn serve_https_connection(
         return;
     };
 
-    if let Some(group) = tls_session.negotiated_key_exchange_group() {
-        metrics().tls_handshake(false, KeyExchange::from_group(u16::from(group.name())));
+    let key_exchange = tls_session
+        .negotiated_key_exchange_group()
+        .map(|group| KeyExchange::from_group(u16::from(group.name())));
+    if let Some(key_exchange) = key_exchange {
+        metrics().tls_handshake(false, key_exchange);
     }
     let alpn = tls_session.alpn_protocol().map(NegotiatedAlpn::from_bytes);
     // Only a completed handshake keeps its fingerprint, so a rejected or failed one never pays for it.
@@ -444,7 +447,8 @@ async fn serve_https_connection(
         .map(|hello| hello.compute_ja4(Ja4Transport::Tcp));
     let conn_meta = Arc::new(
         ConnectionMetadata::tls(peer_addr, local_addr, tls_version, sni, alpn.clone(), ja4)
-            .with_proxied_client(client),
+            .with_proxied_client(client)
+            .with_key_exchange(key_exchange),
     );
 
     let config = shared.config_engine.snapshot();

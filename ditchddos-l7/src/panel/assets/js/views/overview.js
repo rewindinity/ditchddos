@@ -1,7 +1,8 @@
 import { api } from "../api.js";
 import { ACTION_COLORS, drawFlow, drawLines, legend, seriesTable, sparkline } from "../charts.js";
 import { clear, el, icon } from "../dom.js";
-import { ago, bytes, clock, compact, inRange, rangeName, rate } from "../format.js";
+import { ago, bytes, clock, compact, inRange, percent, rangeName, rate } from "../format.js";
+import { pqMetric } from "../stats.js";
 import {
   button,
   empty,
@@ -28,6 +29,7 @@ const RANGES = [
   ["6", t("6 hours")],
   ["24", t("24 hours")],
   ["168", t("7 days")],
+  ["720", t("30 days")],
 ];
 const DURATIONS = [
   ["on", t("Until turned off")],
@@ -304,6 +306,14 @@ function domainMatrix() {
   };
 }
 
+// From the statistics database when it answers, else from this node's handshakes since it started.
+function postQuantum(data) {
+  if (data.summary) return pqMetric(data.summary);
+  const handshakes = data.tls_handshakes;
+  if (!handshakes?.total) return metric(t("Post-quantum TLS"), "–", handshakes?.post_quantum_active === false ? t("turned off on this node") : null);
+  return metric(t("Post-quantum TLS"), percent(handshakes.post_quantum, handshakes.total), t("of TLS handshakes on this node since it started"));
+}
+
 export function render(root) {
   let hours = 24;
   let timer = null;
@@ -364,6 +374,7 @@ export function render(root) {
       metric(t("Challenged"), summary ? compact(summary.challenge) : "–"),
       metric(t("Blocked"), summary ? compact(blocked) : "–", summary && summary.fulldrop > 0 ? t("{fulldrop} also banned", { fulldrop: compact(summary.fulldrop) }) : null),
       metric(t("Bandwidth"), summary ? bytes(summary.bytes) : "–"),
+      postQuantum(data),
     );
     const drops = data.xdp.drops;
     const now = drops.total?.length ? drops.total.at(-1) : null;

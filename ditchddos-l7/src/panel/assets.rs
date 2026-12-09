@@ -31,6 +31,7 @@ pub(super) const FILES: &[(&str, &[u8])] = assets![
     "js/main.js",
     "js/passkey.js",
     "js/presets.js",
+    "js/stats.js",
     "js/theme.js",
     "js/ui.js",
     "js/views/account.js",

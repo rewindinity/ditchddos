@@ -37,6 +37,13 @@ the panel) before updating.
 - To v0.0.5: `ditchddos cluster leave [--remove-domains]` turns a receiving node back into one of its
   own. New panel routes `POST /api/cluster/nodes/check` and `POST /api/cluster/nodes/rotate-key`
   need `system: write`.
+- To v0.0.5: statistics count requests over TLS and over post-quantum TLS (X25519MLKEM768) per
+  domain, and the panel reads ranges up to a year from a new hourly table, `stats_hourly`, kept for
+  `telemetry.history_retention_days` (400 by default; `0` keeps it). The tables gain columns and
+  `stats_hourly` is filled from the 10-second totals still in the database, so history starts with
+  what `overall_retention_hours` kept before the update. Nodes on an older release keep writing; their
+  requests count as neither TLS nor post-quantum. A database user needs `CREATE` on its schema, as
+  before.
 - To v0.0.5: removing a node in the panel can disconnect it as well (`DELETE /api/cluster/nodes`
   with `disconnect`), and **Move to a new CA** (`POST /api/cluster/rotate-ca`, `system: write`)
   replaces the cluster CA without a restart. Both need the node on v0.0.5; older nodes are skipped

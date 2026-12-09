@@ -281,39 +281,39 @@ L184 struct Left
 L199 fn leave(config: &mut DitchConfig, base: &Path, state: &super::scopes::SyncState, remove_domains: bool) -> Result<Left, String>
 
 ### ditchddos-l7/src/cluster/manager/calls.rs
-L20 struct CaRotation
-L28 impl ClusterManager
-  L53 fn feed_fetching_nodes(&self) -> std::collections::BTreeSet<String>
-  L126 async fn simulation(&self, url: &str) -> Result<crate::simulation::Status, String>
-  L134 async fn start_simulation(&self, url: &str, request: &crate::simulation::RemoteRequest) -> Result<(), String>
-  L146 async fn abort_simulation(&self, url: &str) -> Result<bool, String>
-  L153 async fn bans(&self, limit: usize) -> Vec<NodeReply<BanList>>
-  L159 async fn unban(&self, ip: IpAddr) -> Vec<NodeReply<UnbanReply>>
-  L164 async fn purge_cache(&self, domain: &str) -> Vec<NodeReply<()>>
-  L169 async fn purge_cache_matching(&self, domain: &str, target: &crate::optimization::PurgeRequest) -> Vec<NodeReply<()>>
-  L184 async fn cache_entries(&self, domain: &str, search: &str) -> Vec<NodeReply<crate::optimization::CacheListing>>
-  L199 async fn certificates(&self) -> Vec<NodeReply<Vec<RenewalStatus>>>
-  L204 async fn reports(&self) -> Vec<NodeReply<crate::notify::NodeReport>>
-  L210 async fn renew_certificate(&self, domain: &str) -> Vec<NodeReply<RenewalStatus>>
-  L219 async fn xdp_statuses(&self) -> Vec<NodeReply<XdpNodeStatus>>
-  L224 async fn upstreams(&self) -> Vec<NodeReply<Vec<crate::proxy::DomainUpstreams>>>
-  L233 async fn rotate_api_keys(&self, keys: BTreeMap<String, String>, own: Option<String>) -> (Vec<NodeReply<()>>, bool)
-  L315 async fn xdp_drops(&self) -> Vec<NodeReply<XdpDrops>>
-  L321 async fn set_node_limits(&self, url: &str, limits: Option<&XdpLimitsOverride>) -> Option<Result<XdpNodeStatus, String>>
-  L336 async fn feeds(&self) -> Vec<NodeReply<crate::feeds::FeedsReport>>
-  L346 async fn rotate_ca(&self, force: bool) -> CaRotation
-  L515 async fn leave(&self, url: &str, remove_domains: bool) -> Option<Result<(), String>>
-  L523 async fn diagnose(&self, url: &str) -> Option<Vec<CheckStep>>
-  L540 async fn update_feed(&self, name: &str) -> Vec<NodeReply<Vec<crate::feeds::RunSummary>>>
-  L549 async fn countries(&self) -> Vec<NodeReply<crate::feeds::CountriesReport>>
-  L555 async fn update_countries(&self, codes: &[String]) -> Vec<NodeReply<crate::feeds::CountriesReport>>
-  L567 async fn apply_held_country(&self, iso: &str) -> Vec<NodeReply<crate::feeds::RunRecord>>
-  L576 async fn asns(&self) -> Vec<NodeReply<crate::feeds::AsnsReport>>
-  L582 async fn update_asns(&self, numbers: &[String]) -> Vec<NodeReply<crate::feeds::AsnsReport>>
-  L594 async fn apply_held_asn(&self, name: &str) -> Vec<NodeReply<crate::feeds::RunRecord>>
-  L603 async fn apply_held_feed(&self, name: &str) -> Vec<NodeReply<crate::feeds::RunRecord>>
-  L613 async fn feed_history(&self, url: &str, name: &str) -> Option<Result<Vec<crate::feeds::RunRecord>, String>>
-  L624 async fn flush_preset(&self, preset: BanPreset) -> Vec<NodeReply<FlushReply>>
+L22 struct CaRotation
+L30 impl ClusterManager
+  L55 fn feed_fetching_nodes(&self) -> std::collections::BTreeSet<String>
+  L137 async fn simulation(&self, url: &str) -> Result<crate::simulation::Status, String>
+  L145 async fn start_simulation(&self, url: &str, request: &crate::simulation::RemoteRequest) -> Result<(), String>
+  L157 async fn abort_simulation(&self, url: &str) -> Result<bool, String>
+  L164 async fn bans(&self, limit: usize) -> Vec<NodeReply<BanList>>
+  L170 async fn unban(&self, ip: IpAddr) -> Vec<NodeReply<UnbanReply>>
+  L175 async fn purge_cache(&self, domain: &str) -> Vec<NodeReply<()>>
+  L180 async fn purge_cache_matching(&self, domain: &str, target: &crate::optimization::PurgeRequest) -> Vec<NodeReply<()>>
+  L195 async fn cache_entries(&self, domain: &str, search: &str) -> Vec<NodeReply<crate::optimization::CacheListing>>
+  L210 async fn certificates(&self) -> Vec<NodeReply<Vec<RenewalStatus>>>
+  L215 async fn reports(&self) -> Vec<NodeReply<crate::notify::NodeReport>>
+  L221 async fn renew_certificate(&self, domain: &str) -> Vec<NodeReply<RenewalStatus>>
+  L230 async fn xdp_statuses(&self) -> Vec<NodeReply<XdpNodeStatus>>
+  L235 async fn upstreams(&self) -> Vec<NodeReply<Vec<crate::proxy::DomainUpstreams>>>
+  L244 async fn rotate_api_keys(&self, keys: BTreeMap<String, String>, own: Option<String>) -> (Vec<NodeReply<()>>, bool)
+  L326 async fn xdp_drops(&self) -> Vec<NodeReply<XdpDrops>>
+  L332 async fn set_node_limits(&self, url: &str, limits: Option<&XdpLimitsOverride>) -> Option<Result<XdpNodeStatus, String>>
+  L347 async fn feeds(&self) -> Vec<NodeReply<crate::feeds::FeedsReport>>
+  L357 async fn rotate_ca(&self, force: bool) -> CaRotation
+  L534 async fn leave(&self, url: &str, remove_domains: bool) -> Option<Result<(), String>>
+  L542 async fn diagnose(&self, url: &str) -> Option<Vec<CheckStep>>
+  L559 async fn update_feed(&self, name: &str) -> Vec<NodeReply<Vec<crate::feeds::RunSummary>>>
+  L568 async fn countries(&self) -> Vec<NodeReply<crate::feeds::CountriesReport>>
+  L574 async fn update_countries(&self, codes: &[String]) -> Vec<NodeReply<crate::feeds::CountriesReport>>
+  L586 async fn apply_held_country(&self, iso: &str) -> Vec<NodeReply<crate::feeds::RunRecord>>
+  L595 async fn asns(&self) -> Vec<NodeReply<crate::feeds::AsnsReport>>
+  L601 async fn update_asns(&self, numbers: &[String]) -> Vec<NodeReply<crate::feeds::AsnsReport>>
+  L613 async fn apply_held_asn(&self, name: &str) -> Vec<NodeReply<crate::feeds::RunRecord>>
+  L622 async fn apply_held_feed(&self, name: &str) -> Vec<NodeReply<crate::feeds::RunRecord>>
+  L632 async fn feed_history(&self, url: &str, name: &str) -> Option<Result<Vec<crate::feeds::RunRecord>, String>>
+  L643 async fn flush_preset(&self, preset: BanPreset) -> Vec<NodeReply<FlushReply>>
 
 ### ditchddos-l7/src/cluster/manager/mod.rs
 L18 struct NodeStatus
@@ -335,10 +335,10 @@ L207 impl ClusterManager
   L773 fn preview(&self, url: &str) -> Option<BTreeMap<SyncScope, serde_json::Value>>
 
 ### ditchddos-l7/src/cluster/mod.rs
-L28 enum ClusterError
-L94 fn tls_expires_unix(pem: &[u8]) -> Option<u64>
-L99 (crate) fn check_node_url(url: &str) -> Result<(), String>
-L106 (crate) fn check_cluster_config(config: &crate::config::DitchConfig, base_dir: &std::path::Path, mode: crate::cli::OperatingMode) -> Result<(), ClusterError>
+L26 enum ClusterError
+L92 fn tls_expires_unix(pem: &[u8]) -> Option<u64>
+L97 (crate) fn check_node_url(url: &str) -> Result<(), String>
+L104 (crate) fn check_cluster_config(config: &crate::config::DitchConfig, base_dir: &std::path::Path, mode: crate::cli::OperatingMode) -> Result<(), ClusterError>
 
 ### ditchddos-l7/src/cluster/scopes.rs
 L113 fn file_kinds(scopes: &BTreeSet<SyncScope>) -> BTreeSet<FileKind>
@@ -673,23 +673,24 @@ L48 impl ReportsConfig
   L49 fn validate(&self) -> Result<(), String>
 L69 enum TelemetryMode
 L78 struct TelemetryConfig
-L102 const DEFAULT_ADMIN_USERNAME: &str
-L108 struct PanelConfig
-L180 struct CertPairConfig
-L200 enum PanelTlsConfig
-L260 const MIN_METRICS_TOKEN_BYTES: usize
-L266 struct MetricsConfig
-L286 enum LogFormat
-L295 struct LoggingConfig
-L299 const MIN_CLUSTER_API_KEY_BYTES: usize
-L303 struct ClusterConfig
-L331 impl ClusterConfig
-  L334 fn prune_peers(&mut self)
-L353 struct PeerOptions
-L379 impl ClusterConfig
-  L382 fn display_name(&self, url: &str) -> String
-  L391 fn key_for(&self, url: &str) -> Option<&str>
-L421 struct ClusterTlsConfig
+L94 const DEFAULT_HISTORY_RETENTION_DAYS: u32
+L109 const DEFAULT_ADMIN_USERNAME: &str
+L115 struct PanelConfig
+L187 struct CertPairConfig
+L207 enum PanelTlsConfig
+L267 const MIN_METRICS_TOKEN_BYTES: usize
+L273 struct MetricsConfig
+L293 enum LogFormat
+L302 struct LoggingConfig
+L306 const MIN_CLUSTER_API_KEY_BYTES: usize
+L310 struct ClusterConfig
+L338 impl ClusterConfig
+  L341 fn prune_peers(&mut self)
+L360 struct PeerOptions
+L386 impl ClusterConfig
+  L389 fn display_name(&self, url: &str) -> String
+  L398 fn key_for(&self, url: &str) -> Option<&str>
+L428 struct ClusterTlsConfig
 
 ### ditchddos-l7/src/config/model/challenge.rs
 L5 enum ChallengeType
@@ -1534,43 +1535,44 @@ L103 enum KeyExchange
 L111 impl KeyExchange
   L122 const fn from_group(group: u16) -> Self
   L133 const fn post_quantum(self) -> bool
-L150 enum ClientTable
-L185 enum BackendErrorKind
-L201 impl BackendErrorKind
-  L231 const fn of(err: &ProxyError) -> Self
-L266 (crate) struct RuleCacheMetrics
-L275 struct CacheRuleStats
-L316 (crate) struct DomainMetrics
-L331 impl DomainMetrics
-  L332 (crate) fn record_request(&self, action: WafAction, rule: Option<&str>, elapsed: Option<Duration>)
-  L391 (crate) fn observe_backend(&self, elapsed: Duration)
-  L395 (crate) fn backend_error(&self, kind: BackendErrorKind)
-  L399 (crate) fn header_rules_skipped(&self, rules: u64)
-L446 (crate) struct CacheSeries
-L451 impl CacheSeries
-  L452 (crate) fn record(&self, hit: bool, stale: bool, bytes_served: u64)
-  L470 (crate) fn collapsed(&self)
-L482 struct Metrics
-L509 impl Metrics
-  L512 (crate) fn domain(&self, domain: &str) -> Arc<DomainMetrics>
-  L520 (crate) fn cache_series(&self, domain: &str, rule: &str) -> CacheSeries
-  L556 fn cache_rule_stats(&self, domain: &str) -> Vec<CacheRuleStats>
-  L564 fn rule_hits(&self, domain: &str, rule: &str) -> u64
-  L583 fn telemetry_dropped(&self)
-  L587 fn tls_handshake(&self, quic: bool, key_exchange: KeyExchange)
-  L593 fn tls_handshakes(&self) -> (u64, u64)
-  L608 fn client_table_full(&self, table: ClientTable)
-  L613 fn clients_left_out(&self, table: ClientTable) -> u64
-  L617 fn acme_attempt(&self, domain: &str, succeeded: bool)
-  L631 fn record_feed(&self, feed: &str, last_success_unix_secs: Option<u64>, prefixes: (u64, u64), failed: bool)
-  L645 (crate) fn render_feeds(&self, out: &mut Exposition, names: &[&str])
-  L680 fn acme_schedule(&self, domain: &str, next_attempt_unix_secs: Option<u64>, failures: u32)
-  L691 fn open_connection(&'static self, protocol: Protocol) -> OpenConnection
-  L705 (crate) fn render(&self, out: &mut Exposition, domains: &[&str])
-  L894 (crate) fn render_acme(&self, out: &mut Exposition, domains: &[(&str, &str)])
-L947 struct OpenConnection
-L952 impl OpenConnection
-  L953 fn switch_to(&mut self, protocol: Protocol)
+  L138 const fn as_str(self) -> &'static str
+L151 enum ClientTable
+L186 enum BackendErrorKind
+L202 impl BackendErrorKind
+  L232 const fn of(err: &ProxyError) -> Self
+L267 (crate) struct RuleCacheMetrics
+L276 struct CacheRuleStats
+L317 (crate) struct DomainMetrics
+L332 impl DomainMetrics
+  L333 (crate) fn record_request(&self, action: WafAction, rule: Option<&str>, elapsed: Option<Duration>)
+  L392 (crate) fn observe_backend(&self, elapsed: Duration)
+  L396 (crate) fn backend_error(&self, kind: BackendErrorKind)
+  L400 (crate) fn header_rules_skipped(&self, rules: u64)
+L447 (crate) struct CacheSeries
+L452 impl CacheSeries
+  L453 (crate) fn record(&self, hit: bool, stale: bool, bytes_served: u64)
+  L471 (crate) fn collapsed(&self)
+L483 struct Metrics
+L510 impl Metrics
+  L513 (crate) fn domain(&self, domain: &str) -> Arc<DomainMetrics>
+  L521 (crate) fn cache_series(&self, domain: &str, rule: &str) -> CacheSeries
+  L557 fn cache_rule_stats(&self, domain: &str) -> Vec<CacheRuleStats>
+  L565 fn rule_hits(&self, domain: &str, rule: &str) -> u64
+  L584 fn telemetry_dropped(&self)
+  L588 fn tls_handshake(&self, quic: bool, key_exchange: KeyExchange)
+  L594 fn tls_handshakes(&self) -> (u64, u64)
+  L609 fn client_table_full(&self, table: ClientTable)
+  L614 fn clients_left_out(&self, table: ClientTable) -> u64
+  L618 fn acme_attempt(&self, domain: &str, succeeded: bool)
+  L632 fn record_feed(&self, feed: &str, last_success_unix_secs: Option<u64>, prefixes: (u64, u64), failed: bool)
+  L646 (crate) fn render_feeds(&self, out: &mut Exposition, names: &[&str])
+  L681 fn acme_schedule(&self, domain: &str, next_attempt_unix_secs: Option<u64>, failures: u32)
+  L692 fn open_connection(&'static self, protocol: Protocol) -> OpenConnection
+  L706 (crate) fn render(&self, out: &mut Exposition, domains: &[&str])
+  L895 (crate) fn render_acme(&self, out: &mut Exposition, domains: &[(&str, &str)])
+L948 struct OpenConnection
+L953 impl OpenConnection
+  L954 fn switch_to(&mut self, protocol: Protocol)
 
 ### ditchddos-l7/src/metrics/server.rs
 L28 enum MetricsError
@@ -1970,7 +1972,7 @@ L31 (crate) const CONTENT_POLICY: &str
 
 ### ditchddos-l7/src/panel/assets.rs
 L6 (crate) struct Asset
-L125 (crate) fn find(path: &str) -> Option<&'static Asset>
+L126 (crate) fn find(path: &str) -> Option<&'static Asset>
 
 ### ditchddos-l7/src/panel/auth.rs
 L17 (crate) const MIN_PASSWORD_CHARS: usize
@@ -2374,40 +2376,42 @@ L414 fn raise_nofile_limit()
 ### ditchddos-l7/src/server/metadata.rs
 L10 enum TransportSecurity
 L27 struct ConnectionMetadata
-L35 impl ConnectionMetadata
-  L37 const fn plaintext(peer_addr: SocketAddr, local_addr: SocketAddr) -> Self
-  L47 const fn tls(peer_addr: SocketAddr, local_addr: SocketAddr, version: TlsProtocolVersion, sni: Option<String>, alpn: Option<NegotiatedAlpn>, ja4: Option<Ja4Fingerprint>) -> Self
-  L69 const fn quic(peer_addr: SocketAddr, local_addr: SocketAddr, sni: Option<String>, alpn: Option<NegotiatedAlpn>, ja4: Option<Ja4Fingerprint>) -> Self
-  L85 const fn with_proxied_client(mut self, client: Option<SocketAddr>) -> Self
-  L92 fn client_ip(&self) -> IpAddr
-  L100 const fn is_encrypted(&self) -> bool
-  L108 const fn is_quic(&self) -> bool
-  L113 const fn tls_version(&self) -> Option<TlsProtocolVersion>
-  L122 fn sni(&self) -> Option<&str>
-  L132 const fn alpn(&self) -> Option<&NegotiatedAlpn>
-  L142 const fn ja4(&self) -> Option<&Ja4Fingerprint>
-L153 struct ClientAddress
-L167 impl ClientAddress
-  L169 fn direct(connection: &ConnectionMetadata) -> Self
-L188 struct RequestContext
-L196 impl RequestContext
-  L198 fn new(connection: Arc<ConnectionMetadata>, config: Arc<DitchConfig>, host: String, domain_index: Option<usize>) -> Self
-  L210 (crate) fn with_runtime(connection: Arc<ConnectionMetadata>, runtime: Arc<ConfigRuntime>, host: String, domain_index: Option<usize>) -> Self
-  L227 fn with_client(mut self, client: ClientAddress) -> Self
-  L234 const fn client(&self) -> &ClientAddress
-  L239 const fn client_ip(&self) -> IpAddr
-  L244 fn connection(&self) -> &ConnectionMetadata
-  L249 fn connection_arc(&self) -> &Arc<ConnectionMetadata>
-  L254 fn config(&self) -> &DitchConfig
-  L259 fn config_arc(&self) -> &Arc<DitchConfig>
-  L263 (crate) const fn runtime(&self) -> &Arc<ConfigRuntime>
-  L267 (crate) fn domain_runtime(&self) -> Option<&DomainRuntime>
-  L271 (crate) fn domain_metrics(&self) -> Option<&DomainMetrics>
-  L277 (crate) fn offered_challenges(&self) -> OfferedChallenges
-  L284 (crate) fn cache_rules(&self) -> Option<&CacheRules>
-  L290 const fn domain_index(&self) -> Option<usize>
-  L295 fn host(&self) -> &str
-  L300 fn domain(&self) -> Option<&DomainConfig>
+L37 impl ConnectionMetadata
+  L39 const fn plaintext(peer_addr: SocketAddr, local_addr: SocketAddr) -> Self
+  L50 const fn tls(peer_addr: SocketAddr, local_addr: SocketAddr, version: TlsProtocolVersion, sni: Option<String>, alpn: Option<NegotiatedAlpn>, ja4: Option<Ja4Fingerprint>) -> Self
+  L73 const fn quic(peer_addr: SocketAddr, local_addr: SocketAddr, sni: Option<String>, alpn: Option<NegotiatedAlpn>, ja4: Option<Ja4Fingerprint>) -> Self
+  L90 const fn with_proxied_client(mut self, client: Option<SocketAddr>) -> Self
+  L96 const fn with_key_exchange(mut self, key_exchange: Option<crate::metrics::KeyExchange>) -> Self
+  L103 const fn is_post_quantum(&self) -> bool
+  L112 fn client_ip(&self) -> IpAddr
+  L120 const fn is_encrypted(&self) -> bool
+  L128 const fn is_quic(&self) -> bool
+  L133 const fn tls_version(&self) -> Option<TlsProtocolVersion>
+  L142 fn sni(&self) -> Option<&str>
+  L152 const fn alpn(&self) -> Option<&NegotiatedAlpn>
+  L162 const fn ja4(&self) -> Option<&Ja4Fingerprint>
+L173 struct ClientAddress
+L187 impl ClientAddress
+  L189 fn direct(connection: &ConnectionMetadata) -> Self
+L208 struct RequestContext
+L216 impl RequestContext
+  L218 fn new(connection: Arc<ConnectionMetadata>, config: Arc<DitchConfig>, host: String, domain_index: Option<usize>) -> Self
+  L230 (crate) fn with_runtime(connection: Arc<ConnectionMetadata>, runtime: Arc<ConfigRuntime>, host: String, domain_index: Option<usize>) -> Self
+  L247 fn with_client(mut self, client: ClientAddress) -> Self
+  L254 const fn client(&self) -> &ClientAddress
+  L259 const fn client_ip(&self) -> IpAddr
+  L264 fn connection(&self) -> &ConnectionMetadata
+  L269 fn connection_arc(&self) -> &Arc<ConnectionMetadata>
+  L274 fn config(&self) -> &DitchConfig
+  L279 fn config_arc(&self) -> &Arc<DitchConfig>
+  L283 (crate) const fn runtime(&self) -> &Arc<ConfigRuntime>
+  L287 (crate) fn domain_runtime(&self) -> Option<&DomainRuntime>
+  L291 (crate) fn domain_metrics(&self) -> Option<&DomainMetrics>
+  L297 (crate) fn offered_challenges(&self) -> OfferedChallenges
+  L304 (crate) fn cache_rules(&self) -> Option<&CacheRules>
+  L310 const fn domain_index(&self) -> Option<usize>
+  L315 fn host(&self) -> &str
+  L320 fn domain(&self) -> Option<&DomainConfig>
 
 ### ditchddos-l7/src/server/mod.rs
 L45 const DEFAULT_TLS_HANDSHAKE_TIMEOUT: Duration
@@ -2495,7 +2499,7 @@ L36 (crate) struct Listening
 L48 (crate) async fn serve_request(shared: Arc<Listening>, meta: Arc<ConnectionMetadata>, activity: Arc<Activity>, max_requests: u64, req: Request<Incoming>) -> Result<Response<RespBody>, Infallible>
 L212 (crate) async fn run_http_tcp_listener(listener: TcpListener, shared: Arc<Listening>, mut shutdown_rx: watch::Receiver<bool>)
 L285 (crate) async fn run_https_tcp_listener(listener: TcpListener, policy_matrix: TlsPolicyMatrix, shared: Arc<Listening>, mut shutdown_rx: watch::Receiver<bool>)
-L509 (crate) async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>)
+L513 (crate) async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>)
 
 ### ditchddos-l7/src/setup/answers.rs
 L17 const DEFAULT_PANEL_BIND: &str
@@ -2636,22 +2640,25 @@ L183 fn spawn_memory_trim()
 
 ### ditchddos-l7/src/telemetry/aggregate.rs
 L18 struct Counters
-L36 (crate) struct DomainTally
-L90 (crate) struct Tallies(DashMap<String, Arc<DomainTally>>)
-L128 struct OverallRow
-L136 struct LogRecord
+L41 (crate) enum Transport
+L47 impl Transport
+  L48 (crate) fn of(connection: &crate::server::metadata::ConnectionMetadata) -> Self
+L62 (crate) struct DomainTally
+L131 (crate) struct Tallies(DashMap<String, Arc<DomainTally>>)
+L171 struct OverallRow
+L179 struct LogRecord
 
 ### ditchddos-l7/src/telemetry/event.rs
 L31 (crate) struct RequestDetail
 L43 (crate) struct RequestEvent
 L68 struct RequestProbe
-L76 impl RequestProbe
-  L101 fn describe(&mut self, req: &Request<ReqBody>, ctx: &RequestContext)
-  L121 fn meter_request(&self, req: Request<ReqBody>) -> Request<ReqBody>
-  L135 fn finish(mut self, response: Response<RespBody>, decision: Option<WafDecision>) -> Response<RespBody>
-L189 (crate) struct ByteMeter
-L194 impl ByteMeter
-  L195 (crate) fn add(&mut self, bytes: usize)
+L77 impl RequestProbe
+  L103 fn describe(&mut self, req: &Request<ReqBody>, ctx: &RequestContext)
+  L123 fn meter_request(&self, req: Request<ReqBody>) -> Request<ReqBody>
+  L137 fn finish(mut self, response: Response<RespBody>, decision: Option<WafDecision>) -> Response<RespBody>
+L192 (crate) struct ByteMeter
+L197 impl ByteMeter
+  L198 (crate) fn add(&mut self, bytes: usize)
 
 ### ditchddos-l7/src/telemetry/mod.rs
 L30 (crate) type TallySlot
@@ -2672,18 +2679,18 @@ L160 impl TelemetryService
   L162 async fn shutdown(self)
 
 ### ditchddos-l7/src/telemetry/store.rs
-L172 (crate) async fn ensure_schema(client: &Client, url: &str) -> Result<(), tokio_postgres::Error>
-L350 enum TelemetryStoreError
-L366 struct RetentionCutoffs
-L371 trait TelemetryStore: Send + 'static
-  L373 fn save_overall<'a>(&'a mut self, rows: &'a [OverallRow]) -> BoxFuture<'a, Result<(), TelemetryStoreError>>
-  L378 fn save_logs<'a>(&'a mut self, rows: &'a [LogRecord]) -> BoxFuture<'a, Result<(), TelemetryStoreError>>
-  L385 fn maintain(&mut self) -> BoxFuture<'_, Result<bool, TelemetryStoreError>>
-  L390 fn delete_expired(&mut self, cutoffs: RetentionCutoffs) -> BoxFuture<'_, Result<bool, TelemetryStoreError>>
-L400 struct PostgresTelemetryStore
-L407 impl PostgresTelemetryStore
-  L408 fn open(raw_url: &str, node_id: &str) -> Result<Self, TelemetryStoreError>
-L576 impl TelemetryStore for PostgresTelemetryStore
+L206 (crate) async fn ensure_schema(client: &Client, url: &str) -> Result<(), tokio_postgres::Error>
+L432 enum TelemetryStoreError
+L448 struct RetentionCutoffs
+L454 trait TelemetryStore: Send + 'static
+  L456 fn save_overall<'a>(&'a mut self, rows: &'a [OverallRow]) -> BoxFuture<'a, Result<(), TelemetryStoreError>>
+  L461 fn save_logs<'a>(&'a mut self, rows: &'a [LogRecord]) -> BoxFuture<'a, Result<(), TelemetryStoreError>>
+  L468 fn maintain(&mut self) -> BoxFuture<'_, Result<bool, TelemetryStoreError>>
+  L473 fn delete_expired(&mut self, cutoffs: RetentionCutoffs) -> BoxFuture<'_, Result<bool, TelemetryStoreError>>
+L483 struct PostgresTelemetryStore
+L490 impl PostgresTelemetryStore
+  L491 fn open(raw_url: &str, node_id: &str) -> Result<Self, TelemetryStoreError>
+L736 impl TelemetryStore for PostgresTelemetryStore
 
 ### ditchddos-l7/src/threats/mod.rs
 L24 struct ReportMark
@@ -3604,6 +3611,19 @@ L43 async function getPasskey(options)
 L25 const dropName(slot)
 L27 const PRESET_SWITCHES
 
+### ditchddos-l7/src/panel/assets/js/stats.js
+L9 const LONG_RANGES
+L18 const ENCRYPTION_COLORS
+L32 const keyExchangeName(key)
+L34 function metric(label, value, note)
+L39 function change(current, previous)
+L47 function pqMetric(summary, previous)
+L57 function encryptionLines(series)
+L70 function encryptionBars(summary)
+L82 function domainTable(rows, href)
+L98 function nodeTable(rows)
+L114 function sourceHint(source)
+
 ### ditchddos-l7/src/panel/assets/js/theme.js
 L4 const THEMES
 L9 const ACCENTS
@@ -3668,7 +3688,7 @@ L48 async function render(root)
 L375 function agentsTab()
 
 ### ditchddos-l7/src/panel/assets/js/views/analytics.js
-L32 async function render(root)
+L31 async function render(root)
 
 ### ditchddos-l7/src/panel/assets/js/views/backup.js
 L41 function changesTable(changes)
@@ -3717,7 +3737,7 @@ L284 function expressionSection(waf, touch)
 L5 async function render(root, { domain: name })
 
 ### ditchddos-l7/src/panel/assets/js/views/domain/overview.js
-L105 async function render(root, { domain: name })
+L108 async function render(root, { domain: name })
 
 ### ditchddos-l7/src/panel/assets/js/views/domain/ruletext.js
 L11 const RULE_FIELDS
@@ -3781,15 +3801,15 @@ L206 function pickReport(nodes)
 L1311 async function render(root, [requested])
 
 ### ditchddos-l7/src/panel/assets/js/views/logs.js
-L35 function telemetrySection(telemetry)
-L241 function logViewer({ domain = null } = {})
+L36 function telemetrySection(telemetry)
+L250 function logViewer({ domain = null } = {})
 
 ### ditchddos-l7/src/panel/assets/js/views/notifications.js
 L459 async function render(root)
 
 ### ditchddos-l7/src/panel/assets/js/views/overview.js
-L89 function sslState(row)
-L307 function render(root)
+L91 function sslState(row)
+L317 function render(root)
 
 ### ditchddos-l7/src/panel/assets/js/views/reports.js
 L281 async function render(root, params)
@@ -4101,7 +4121,7 @@ L3258 int main(int argc, char **argv)
 - ditchddos-l7/tests/panel_api.rs: 81
 - ditchddos-l7/tests/panel_firewall.rs: 3
 - ditchddos-l7/tests/panel_passkeys.rs: 2
-- ditchddos-l7/tests/panel_postgres.rs: 7, 7 ignored
+- ditchddos-l7/tests/panel_postgres.rs: 8, 8 ignored
 - ditchddos-l7/tests/panel_protocols.rs: 3
 - ditchddos-l7/tests/panel_reports.rs: 1
 - ditchddos-l7/tests/panel_tls_account.rs: 6
@@ -4115,7 +4135,7 @@ L3258 int main(int argc, char **argv)
 - ditchddos-l7/tests/simulation.rs: 3
 - ditchddos-l7/tests/static_cache_and_gzip.rs: 4
 - ditchddos-l7/tests/telemetry.rs: 18
-- ditchddos-l7/tests/telemetry_postgres.rs: 14, 14 ignored
+- ditchddos-l7/tests/telemetry_postgres.rs: 16, 16 ignored
 - ditchddos-l7/tests/under_attack.rs: 16
 - ditchddos-l7/tests/upstream_groups.rs: 11
 - ditchddos-l7/tests/uptime_fast_path.rs: 30

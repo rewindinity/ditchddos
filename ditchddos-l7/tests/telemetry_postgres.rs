@@ -118,6 +118,8 @@ const fn counters(total_requests: u64) -> Counters {
         fulldrop_count: 3,
         challenge_count: 4,
         bytes_transferred: 5_000_000_000,
+        tls_requests: 6,
+        pq_requests: 5,
     }
 }
 
@@ -145,6 +147,7 @@ fn log(timestamp: SystemTime, client_ip: &str) -> LogRecord {
         action_taken: WafAction::FullDrop,
         matched_rule_id: Some("malicious:spamhaus".to_string()),
         status_code: 403,
+        key_exchange: Some("x25519mlkem768"),
     }
 }
 
@@ -366,6 +369,134 @@ async fn a_log_table_from_before_the_asn_column_gains_it() {
 
 #[tokio::test]
 #[ignore = "needs DITCHDDOS_TEST_POSTGRES_URL"]
+async fn a_totals_table_from_before_the_encryption_columns_gains_them() {
+    let database = Database::new().await;
+    database
+        .client
+        .batch_execute(
+            "CREATE TABLE stats_overall (
+                node_id TEXT NOT NULL, domain TEXT NOT NULL,
+                window_start TIMESTAMPTZ NOT NULL, window_end TIMESTAMPTZ NOT NULL,
+                total_requests BIGINT NOT NULL, pass_count BIGINT NOT NULL,
+                drop_count BIGINT NOT NULL, fulldrop_count BIGINT NOT NULL,
+                challenge_count BIGINT NOT NULL, bytes_transferred BIGINT NOT NULL,
+                PRIMARY KEY (node_id, domain, window_start)
+            );
+            INSERT INTO stats_overall VALUES ('old', 'd', to_timestamp(0), to_timestamp(10),
+                1, 1, 0, 0, 0, 0);",
+        )
+        .await
+        .expect("old table");
+    let mut store = database.store("edge-1");
+    store
+        .save_overall(&[overall(HOST_NAME, 100, 110, 10)])
+        .await
+        .expect("upsert into the old table");
+    let rows = database
+        .client
+        .query(
+            "SELECT tls_requests, pq_requests FROM stats_overall ORDER BY window_start",
+            &[],
+        )
+        .await
+        .expect("rows");
+    let values: Vec<(i64, i64)> = rows.iter().map(|row| (row.get(0), row.get(1))).collect();
+    assert_eq!(values, [(0, 0), (6, 5)]);
+    database.drop_schema().await;
+}
+
+#[tokio::test]
+#[ignore = "needs DITCHDDOS_TEST_POSTGRES_URL"]
+async fn hourly_totals_sum_whole_hours_once_and_take_rows_saved_later() {
+    let database = Database::new().await;
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs();
+    // Two whole hours ago and the hour after it, both finished.
+    let first = now - now % 3600 - 2 * 3600;
+    let second = first + 3600;
+    let mut edge_1 = database.store("edge-1");
+    let mut edge_2 = database.store("edge-2");
+    edge_1
+        .save_overall(&[
+            overall(HOST_NAME, first, first + 10, 10),
+            overall(HOST_NAME, first + 600, first + 610, 20),
+            overall(HOST_NAME, second + 10, second + 20, 40),
+        ])
+        .await
+        .expect("edge-1 rows");
+    edge_2
+        .save_overall(&[overall(HOST_NAME, first + 30, first + 40, 7)])
+        .await
+        .expect("edge-2 rows");
+
+    let hourly = || async {
+        let rows = database
+            .client
+            .query(
+                "SELECT node_id, extract(epoch FROM hour)::BIGINT, total_requests, pq_requests
+                 FROM stats_hourly ORDER BY 1, 2",
+                &[],
+            )
+            .await
+            .expect("hourly rows");
+        rows.iter()
+            .map(|row| {
+                let node: String = row.get(0);
+                let hour: i64 = row.get(1);
+                let total: i64 = row.get(2);
+                let pq: i64 = row.get(3);
+                (node, u64::try_from(hour).expect("hour"), total, pq)
+            })
+            .collect::<Vec<_>>()
+    };
+
+    assert!(!edge_1.maintain().await.expect("roll up"));
+    let expected = vec![
+        ("edge-1".to_string(), first, 30, 10),
+        ("edge-1".to_string(), second, 40, 5),
+        ("edge-2".to_string(), first, 7, 5),
+    ];
+    assert_eq!(hourly().await, expected);
+
+    // Another node's run adds nothing more: the watermark is shared.
+    assert!(!edge_2.maintain().await.expect("second run"));
+    assert_eq!(hourly().await, expected);
+
+    // A row that arrives late for a finished hour, as after an outage, is summed into it.
+    edge_2
+        .save_overall(&[OverallRow {
+            domain: HOST_NAME.to_string(),
+            window_start: at(second + 100),
+            window_end: SystemTime::now(),
+            counters: counters(3),
+        }])
+        .await
+        .expect("late row");
+    edge_1.maintain().await.expect("third run");
+    let after = hourly().await;
+    assert!(
+        after.contains(&("edge-2".to_string(), second, 3, 5)),
+        "{after:?}"
+    );
+    assert_eq!(after.len(), 4);
+
+    edge_1
+        .delete_expired(RetentionCutoffs {
+            overall_before: None,
+            logs_before: None,
+            hourly_before: Some(at(second)),
+        })
+        .await
+        .expect("hourly retention");
+    let kept = hourly().await;
+    assert!(kept.iter().all(|row| row.1 == second), "{kept:?}");
+    database.drop_schema().await;
+}
+
+#[tokio::test]
+#[ignore = "needs DITCHDDOS_TEST_POSTGRES_URL"]
 async fn logs_live_in_daily_partitions_and_an_older_table_moves_over_in_chunks() {
     let database = Database::new().await;
     let mut store = database.store("edge-1");
@@ -430,6 +561,7 @@ async fn logs_live_in_daily_partitions_and_an_older_table_moves_over_in_chunks()
         .delete_expired(RetentionCutoffs {
             overall_before: None,
             logs_before: Some(tomorrow),
+            hourly_before: None,
         })
         .await
         .expect("retention");
@@ -484,6 +616,7 @@ async fn retention_deletes_each_table_by_its_own_cutoff() {
         .delete_expired(RetentionCutoffs {
             overall_before: Some(at(300)),
             logs_before: None,
+            hourly_before: None,
         })
         .await
         .expect("delete overall");
@@ -495,6 +628,7 @@ async fn retention_deletes_each_table_by_its_own_cutoff() {
         .delete_expired(RetentionCutoffs {
             overall_before: None,
             logs_before: Some(at(300)),
+            hourly_before: None,
         })
         .await
         .expect("delete logs");
@@ -534,6 +668,7 @@ async fn a_large_backlog_is_deleted_in_bounded_chunks() {
     let cutoffs = RetentionCutoffs {
         overall_before: None,
         logs_before: Some(at(500)),
+        hourly_before: None,
     };
     let mut remaining = database.count("stats_full_logs").await;
     assert_eq!(remaining, 120_001);

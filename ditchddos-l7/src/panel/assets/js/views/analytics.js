@@ -4,14 +4,11 @@ import { el } from "../dom.js";
 import { bytes, compact, percent, rangeName } from "../format.js";
 import { header, notice, panel, segmented, select, skeleton } from "../ui.js";
 import { logViewer } from "./logs.js";
+import { domainHref } from "./domain/common.js";
+import {
+  LONG_RANGES, change, domainTable, encryptionBars, encryptionLines, keyExchangeName, metric, nodeTable, pqMetric, sourceHint,
+} from "../stats.js";
 import { language, t } from "../i18n.js";
-
-const RANGES = [
-  ["1", t("1 hour")],
-  ["24", t("24 hours")],
-  ["168", t("7 days")],
-  ["720", t("30 days")],
-];
 
 const regions = new Intl.DisplayNames([language], { type: "region" });
 function countryName(code) {
@@ -25,8 +22,10 @@ function countryName(code) {
 const STATUS_NAMES = { 200: "OK", 301: t("Moved"), 302: t("Found"), 304: t("Not modified"), 403: t("Forbidden"), 404: t("Not found"), 429: t("Too many requests"), 500: t("Server error"), 502: t("Bad gateway"), 503: t("Unavailable"), 504: t("Gateway timeout") };
 const ACTION_NAMES = { pass: t("Allowed"), challenge: t("Challenged"), drop: t("Blocked"), "full-drop": t("Blocked and banned") };
 
-function metric(label, value, note) {
-  return el("div.metric", el("span.metric-label", label), el("span.metric-value", value), note && el("span.metric-note", note));
+function bucketUnit(secs) {
+  if (secs >= 86_400) return t("requests per day");
+  if (secs >= 3600) return t("requests per {hours} h", { hours: secs / 3600 });
+  return t("requests per {minutes} min", { minutes: secs / 60 });
 }
 
 export async function render(root) {
@@ -46,6 +45,13 @@ export async function render(root) {
   const chart = el("div.chart");
   const chartLegend = el("div");
   const chartTable = el("div");
+  const chartHint = el("div");
+  const encryption = el("div.chart");
+  const encryptionLegend = el("div");
+  const encryptionTable = el("div");
+  const domainList = el("div");
+  const nodeList = el("div");
+  const nodesPanel = panel(t("Nodes"), t("What each node of the cluster handled in this range."), nodeList);
   const tops = {
     domains: el("div"),
     countries: el("div"),
@@ -55,6 +61,7 @@ export async function render(root) {
     rules: el("div"),
     statuses: el("div"),
     actions: el("div"),
+    key_exchanges: el("div"),
   };
   const viewer = logViewer();
 
@@ -66,14 +73,23 @@ export async function render(root) {
         domain = value;
         refresh();
       }, { "aria-label": t("Domain") }),
-      segmented(String(hours), RANGES, (value) => {
+      segmented(String(hours), LONG_RANGES, (value) => {
         hours = Number(value);
         refresh();
       }, t("Time range")),
     ),
     note,
     metrics,
-    panel(t("Requests over time"), null, chartLegend, chart, chartTable),
+    panel(t("Requests over time"), null, chartHint, chartLegend, chart, chartTable),
+    panel(
+      t("Encryption and post-quantum TLS"),
+      t("Requests by how their connection was secured. Post-quantum TLS uses the X25519MLKEM768 key exchange, which a future quantum computer cannot break."),
+      encryptionLegend,
+      encryption,
+      encryptionTable,
+    ),
+    panel(t("Domains"), t("Every domain in this range, busiest first. Open one for its own statistics."), domainList),
+    nodesPanel,
     el(
       "div.grid-2",
       panel(t("Most attacked domains"), t("By requests stopped."), tops.domains),
@@ -91,6 +107,7 @@ export async function render(root) {
       panel(t("Status codes"), null, tops.statuses),
       panel(t("Actions taken"), null, tops.actions),
     ),
+    panel(t("TLS key exchanges"), t("From request logs, for requests over TLS."), tops.key_exchanges),
     viewer.node,
   );
 
@@ -115,17 +132,19 @@ export async function render(root) {
     );
 
     const series = analytics?.series ?? [];
-    const allowed = series.reduce((sum, point) => sum + point.allowed, 0);
-    const blocked = series.reduce((sum, point) => sum + point.blocked, 0);
-    const challenged = series.reduce((sum, point) => sum + point.challenged, 0);
-    const total = allowed + blocked + challenged;
-    const traffic = (analytics?.domains ?? []).reduce((sum, row) => sum + row.bytes, 0);
+    const summary = analytics?.summary;
+    const previous = analytics?.previous;
+    const stoppedOf = (totals) => (totals ? totals.drop + totals.fulldrop + totals.challenge : 0);
+    const total = summary?.total ?? 0;
+    const stopped = stoppedOf(summary);
     metrics.replaceChildren(
-      metric(t("Requests"), compact(total), rangeName(hours)),
-      metric(t("Stopped at L7"), compact(blocked + challenged), t("{share} of requests", { share: percent(blocked + challenged, total) })),
+      metric(t("Requests"), compact(total), [rangeName(hours), change(total, previous?.total)].filter(Boolean).join(" · ")),
+      metric(t("Stopped at L7"), compact(stopped), [t("{share} of requests", { share: percent(stopped, total) }), change(stopped, stoppedOf(previous))].filter(Boolean).join(" · ")),
       metric(t("Dropped at L3"), compact(drops?.packets ?? 0), t("packets, every domain")),
-      metric(t("Bandwidth"), bytes(traffic)),
+      metric(t("Bandwidth"), bytes(summary?.bytes ?? 0), change(summary?.bytes ?? 0, previous?.bytes)),
+      pqMetric(summary, previous),
     );
+    chartHint.replaceChildren(sourceHint(analytics?.source));
 
     if (series.length > 1) {
       const lines = [
@@ -134,14 +153,26 @@ export async function render(root) {
         { name: t("Blocked"), color: ACTION_COLORS.fulldrop, values: series.map((point) => point.blocked) },
       ];
       const times = series.map((point) => point.t);
+      const unit = bucketUnit(analytics.bucket_secs);
       chartLegend.replaceChildren(legend(lines));
-      drawLines(chart, { times, series: lines, unit: t("requests per {minutes} min", { minutes: analytics.bucket_secs / 60 }), long: hours > 24 });
+      drawLines(chart, { times, series: lines, unit, long: hours > 24 });
       chartTable.replaceChildren(seriesTable(times, lines, t("requests")));
+      const secured = encryptionLines(series);
+      encryptionLegend.replaceChildren(legend(secured));
+      drawLines(encryption, { times, series: secured, unit, long: hours > 24 });
+      encryptionTable.replaceChildren(seriesTable(times, secured, t("requests")));
     } else {
       chartLegend.replaceChildren();
       chartTable.replaceChildren();
       chart.replaceChildren(el("p.hint", t("Not enough data in this range yet.")));
+      encryptionLegend.replaceChildren();
+      encryptionTable.replaceChildren();
+      encryption.replaceChildren(encryptionBars(summary));
     }
+    domainList.replaceChildren(domainTable(analytics?.domains ?? [], (name) => domainHref(name)));
+    const nodes = analytics?.nodes ?? [];
+    nodesPanel.hidden = nodes.length < 2;
+    nodeList.replaceChildren(nodeTable(nodes));
 
     const top = analytics?.top ?? {};
     tops.domains.replaceChildren(bars((analytics?.domains ?? []).map((row) => ({
@@ -156,6 +187,7 @@ export async function render(root) {
     tops.rules.replaceChildren(bars(top.rules ?? [], { mono: true }));
     tops.statuses.replaceChildren(bars(top.statuses ?? [], { label: (entry) => `${entry.key} ${STATUS_NAMES[entry.key] ?? ""}`.trim() }));
     tops.actions.replaceChildren(bars(top.actions ?? [], { label: (entry) => ACTION_NAMES[entry.key] ?? entry.key }));
+    tops.key_exchanges.replaceChildren(bars(top.key_exchanges ?? [], { label: (entry) => keyExchangeName(entry.key) }));
   }
 
   refresh();

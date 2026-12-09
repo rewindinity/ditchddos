@@ -10,6 +10,8 @@ Each schema is applied with `CREATE ... IF NOT EXISTS` when its store connects. 
   - NOTIFY channel `ditch_config_changed` (ditchddos-l7/src/config/postgres.rs)
 - **panel_activity** (ditchddos-l7/src/panel/activity.rs L33): id BIGSERIAL PK, at TIMESTAMPTZ, node_id TEXT, kind TEXT, actor INET?, summary TEXT, changes JSONB; index on id DESC
 - **stats_overall** (ditchddos-l7/src/telemetry/store.rs L18): node_id TEXT, domain TEXT, window_start TIMESTAMPTZ, window_end TIMESTAMPTZ, total_requests BIGINT, pass_count BIGINT, drop_count BIGINT, fulldrop_count BIGINT, challenge_count BIGINT, bytes_transferred BIGINT, PRIMARY KEY (node_id, domain, window_start); index on window_end
+- **stats_hourly** (ditchddos-l7/src/telemetry/store.rs L45): node_id TEXT, domain TEXT, hour TIMESTAMPTZ, total_requests BIGINT, pass_count BIGINT, drop_count BIGINT, fulldrop_count BIGINT, challenge_count BIGINT, bytes_transferred BIGINT, tls_requests BIGINT, pq_requests BIGINT, PRIMARY KEY (node_id, domain, hour); index on hour
+- **stats_rollup** (ditchddos-l7/src/telemetry/store.rs L60): id SMALLINT PK, since TIMESTAMPTZ, after_hour TIMESTAMPTZ?, pending_since TIMESTAMPTZ?
 
 ## HTTP routes
 
@@ -91,14 +93,14 @@ DELETE  /api/presets/manual -> flush_manual (bans.rs L361)
 DELETE  /api/presets/{preset} -> flush_preset (bans.rs L362)
 GET     /api/certificates -> certificates (certificates.rs L289)
 GET     /api/tls -> certificate_overview (certificates.rs L290)
-GET     /api/cluster -> cluster_overview (cluster.rs L403)
-POST    /api/cluster/nodes -> add_cluster_node (cluster.rs L404)
-PUT     /api/cluster/nodes -> update_cluster_node (cluster.rs L408)
-DELETE  /api/cluster/nodes -> remove_cluster_node (cluster.rs L412)
-POST    /api/cluster/sync-now -> cluster_sync_now (cluster.rs L421)
-POST    /api/cluster/rotate-ca -> rotate_cluster_ca (cluster.rs L422)
-POST    /api/cluster/nodes/check -> check_cluster_node (cluster.rs L426)
-POST    /api/cluster/nodes/rotate-key -> rotate_cluster_node_key (cluster.rs L430)
+GET     /api/cluster -> cluster_overview (cluster.rs L406)
+POST    /api/cluster/nodes -> add_cluster_node (cluster.rs L407)
+PUT     /api/cluster/nodes -> update_cluster_node (cluster.rs L411)
+DELETE  /api/cluster/nodes -> remove_cluster_node (cluster.rs L415)
+POST    /api/cluster/sync-now -> cluster_sync_now (cluster.rs L424)
+POST    /api/cluster/rotate-ca -> rotate_cluster_ca (cluster.rs L425)
+POST    /api/cluster/nodes/check -> check_cluster_node (cluster.rs L429)
+POST    /api/cluster/nodes/rotate-key -> rotate_cluster_node_key (cluster.rs L433)
 GET     /api/domains -> domains (domains.rs L165)
 GET     /api/domains/{name} -> domain (domains.rs L166)
 POST    /api/domains -> create_domain (domains.rs L167)
@@ -147,20 +149,20 @@ GET     /api/reports -> reports (reports.rs L197)
 PUT     /api/reports/settings -> update_report_settings (reports.rs L198)
 GET     /api/reports/{id} -> report (reports.rs L202)
 DELETE  /api/reports/{id} -> delete_report (reports.rs L203)
-GET     /api/settings -> settings (settings.rs L591)
-PUT     /api/settings/telemetry -> update_telemetry (settings.rs L592)
-PUT     /api/settings/xdp -> update_presets (settings.rs L595)
-PUT     /api/settings/ja4 -> update_ja4 (settings.rs L596)
-GET     /api/settings/node -> node_settings (settings.rs L600)
-POST    /api/settings/cluster/rotate-key -> rotate_api_key (settings.rs L604)
-PUT     /api/settings/scan -> update_scan_protection (settings.rs L607)
-PUT     /api/settings/pages -> update_pages (settings.rs L613)
-PUT     /api/settings/threats -> update_threat_settings (settings.rs L617)
-GET     /api/metrics/guide -> metrics_guide (stats.rs L543)
-GET     /api/overview -> overview (stats.rs L544)
-GET     /api/logs -> logs (stats.rs L545)
-GET     /api/analytics -> analytics (stats.rs L546)
-GET     /api/traffic/domains -> traffic_by_domain (stats.rs L550)
+GET     /api/settings -> settings (settings.rs L594)
+PUT     /api/settings/telemetry -> update_telemetry (settings.rs L595)
+PUT     /api/settings/xdp -> update_presets (settings.rs L598)
+PUT     /api/settings/ja4 -> update_ja4 (settings.rs L599)
+GET     /api/settings/node -> node_settings (settings.rs L603)
+POST    /api/settings/cluster/rotate-key -> rotate_api_key (settings.rs L607)
+PUT     /api/settings/scan -> update_scan_protection (settings.rs L610)
+PUT     /api/settings/pages -> update_pages (settings.rs L616)
+PUT     /api/settings/threats -> update_threat_settings (settings.rs L620)
+GET     /api/metrics/guide -> metrics_guide (stats.rs L681)
+GET     /api/overview -> overview (stats.rs L682)
+GET     /api/logs -> logs (stats.rs L683)
+GET     /api/analytics -> analytics (stats.rs L684)
+GET     /api/traffic/domains -> traffic_by_domain (stats.rs L688)
 GET     /api/templates/{name} -> read_template (templates.rs L20)
 PUT     /api/templates/{name} -> write_template (templates.rs L21)
 GET     /api/threats -> threats (threats.rs L287)
@@ -339,15 +341,15 @@ Root is `DitchConfig`. Fields are `name: Type`; `[rename_all=...]` etc. are serd
 - struct RoleConfig (L11): {mode: RoleMode, xdp: bool}
 - struct ReportsConfig (L25): {retention_days: u32, ipinfo_token: Option<String>}
 - enum TelemetryMode [rename_all=snake_case] (L67): Off | Overall | Full
-- struct TelemetryConfig (L76): {mode: TelemetryMode, postgres_url: Option<String>, overall_retention_hours: u32, full_retention_hours: u32, channel_capacity: usize}
-- struct PanelConfig (L106): {admin_username: String, password_hash: Option<String>, totp_secret: Option<String>, totp_recovery_codes: Vec<String>, session_ttl_secs: u64, host: Option<String>, tls: Option<PanelTlsConfig>, appearance: crate::config::PanelAppearance, api_tokens: Vec<crate::config::ApiTokenConfig>, backups: crate::config::BackupScheduleConfig, passkeys: Vec<crate::config::PasskeyConfig>, allowed_networks: Vec<String>, http3: bool, users: Vec<crate::config::PanelUserConfig>}
-- struct CertPairConfig (L179): {cert_path: PathBuf, key_path: PathBuf}
-- struct MetricsConfig (L264): {enabled: bool, bind: String, bearer_token: Option<String>, tls: Option<CertPairConfig>}
-- enum LogFormat [rename_all=lowercase] (L284): Text | Json
-- struct LoggingConfig (L293): {format: LogFormat}
-- struct ClusterConfig (L301): {api_key: Option<String>, worker_nodes: Vec<String>, api_bind: String, sync_interval_secs: u64, tls: Option<ClusterTlsConfig>, allowed_networks: Vec<String>, peer_scopes: std::collections::BTreeMap<String, Vec<crate::config::SyncScope>>, accept: Option<Vec<crate::config::SyncScope>>, local_paths: Vec<String>, peers: std::collections::BTreeMap<String, PeerOptions>}
-- struct PeerOptions (L351): {name: Option<String>, api_key: Option<String>, domains: Option<Vec<String>>, domain_scopes: std::collections::BTreeMap<String, Vec<crate::config::SyncScope>>}
-- struct ClusterTlsConfig (L419): {cert_path: Option<PathBuf>, key_path: Option<PathBuf>, ca_path: Option<PathBuf>}
+- struct TelemetryConfig (L76): {mode: TelemetryMode, postgres_url: Option<String>, overall_retention_hours: u32, full_retention_hours: u32, history_retention_days: u32, channel_capacity: usize}
+- struct PanelConfig (L113): {admin_username: String, password_hash: Option<String>, totp_secret: Option<String>, totp_recovery_codes: Vec<String>, session_ttl_secs: u64, host: Option<String>, tls: Option<PanelTlsConfig>, appearance: crate::config::PanelAppearance, api_tokens: Vec<crate::config::ApiTokenConfig>, backups: crate::config::BackupScheduleConfig, passkeys: Vec<crate::config::PasskeyConfig>, allowed_networks: Vec<String>, http3: bool, users: Vec<crate::config::PanelUserConfig>}
+- struct CertPairConfig (L186): {cert_path: PathBuf, key_path: PathBuf}
+- struct MetricsConfig (L271): {enabled: bool, bind: String, bearer_token: Option<String>, tls: Option<CertPairConfig>}
+- enum LogFormat [rename_all=lowercase] (L291): Text | Json
+- struct LoggingConfig (L300): {format: LogFormat}
+- struct ClusterConfig (L308): {api_key: Option<String>, worker_nodes: Vec<String>, api_bind: String, sync_interval_secs: u64, tls: Option<ClusterTlsConfig>, allowed_networks: Vec<String>, peer_scopes: std::collections::BTreeMap<String, Vec<crate::config::SyncScope>>, accept: Option<Vec<crate::config::SyncScope>>, local_paths: Vec<String>, peers: std::collections::BTreeMap<String, PeerOptions>}
+- struct PeerOptions (L358): {name: Option<String>, api_key: Option<String>, domains: Option<Vec<String>>, domain_scopes: std::collections::BTreeMap<String, Vec<crate::config::SyncScope>>}
+- struct ClusterTlsConfig (L426): {cert_path: Option<PathBuf>, key_path: Option<PathBuf>, ca_path: Option<PathBuf>}
 
 ### ditchddos-l7/src/config/model/challenge.rs
 - enum ChallengeType [rename_all=snake_case] (L3): JsPow | TotalBasic | Math | Color | Balloons | Turnstile | Managed

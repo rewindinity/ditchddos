@@ -361,8 +361,15 @@ pub(crate) mod test_support {
     pub(crate) fn context_for(mode: TelemetryMode) -> RequestContext {
         let peer = "198.51.100.1:1000".parse().expect("peer");
         let local = "127.0.0.1:443".parse().expect("local");
+        context_over(ConnectionMetadata::plaintext(peer, local), mode)
+    }
+
+    pub(crate) fn context_over(
+        connection: ConnectionMetadata,
+        mode: TelemetryMode,
+    ) -> RequestContext {
         RequestContext::new(
-            Arc::new(ConnectionMetadata::plaintext(peer, local)),
+            Arc::new(connection),
             config_with_domain("a.example", mode),
             "a.example".to_string(),
             Some(0),
