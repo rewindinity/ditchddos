@@ -3255,3 +3255,53 @@ details pre.mono {
   display: grid;
   gap: 6px;
 }
+
+.cluster-node {
+  display: grid;
+  gap: 8px;
+}
+
+.cluster-node-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.cluster-node-head h3 {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.cluster-node-facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  color: var(--muted);
+}
+
+.cluster-editor {
+  display: grid;
+  gap: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+
+.cluster-domains {
+  display: grid;
+  gap: 6px;
+}
+
+.cluster-domain .scope-picker {
+  margin: 4px 0 6px 24px;
+}
+
+pre.command {
+  margin: 4px 0;
+  padding: 10px;
+  overflow-x: auto;
+  white-space: pre;
+  background: var(--sunken);
+  border-radius: var(--radius);
+}

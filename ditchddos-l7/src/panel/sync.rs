@@ -158,8 +158,15 @@ impl Panel {
         }
         let edit = self.context.engine.edit().await;
         let before = edit.current();
-        let merged = scopes::apply(&before, &held.config, &taking, &mut state, &held.source)
-            .map_err(Refusal::unprocessable)?;
+        let merged = scopes::apply(
+            &before,
+            &held.config,
+            &taking,
+            &held.domain_scopes,
+            &mut state,
+            &held.source,
+        )
+        .map_err(Refusal::unprocessable)?;
         let rest: Vec<SyncScope> = held
             .scopes
             .iter()

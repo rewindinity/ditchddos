@@ -1,5 +1,5 @@
 pub mod answers;
-mod cluster_ca;
+pub(crate) mod cluster_ca;
 pub mod console;
 pub mod detect;
 pub mod web;

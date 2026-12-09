@@ -2466,3 +2466,104 @@ async fn a_promoted_edge_holds_every_push() {
     let held = SyncState::load(&file).held.expect("held");
     assert_eq!(held.scopes, vec![Domains, Waf]);
 }
+
+#[tokio::test]
+async fn a_domain_added_on_the_receiving_edge_stays_and_holds_nothing_back() {
+    use ditchddos_l7::cluster::scopes::{SyncState, managed_change};
+    use ditchddos_l7::config::SyncScope::{Domains, Waf};
+    let (de, pl) = edge_pair(&[Domains, Waf], &[Domains, Waf]).await;
+    assert!(status_of(&pl.sync().await, &de).in_sync);
+
+    let before = de.engine.snapshot();
+    let mut local = (*before).clone();
+    local
+        .domains
+        .push(proxied("homelab.example", "http://10.9.0.7:8080"));
+    let state = SyncState::load(&de.layout.cluster_sync_file());
+    assert_eq!(managed_change(&before, &local, &state), None);
+    de.engine.save_local(local).expect("save");
+    pl.edit(|config| config.domains[0].waf.full_drop_ban_secs = 1_234);
+
+    let statuses = pl.sync().await;
+    let status = status_of(&statuses, &de);
+    assert!(status.in_sync, "{status:?}");
+    assert!(de.state().await.held.is_empty());
+    let after = de.engine.snapshot();
+    assert!(after.find_domain("homelab.example").is_some());
+    assert!(after.find_domain("de-only.example").is_some());
+    assert_eq!(
+        after
+            .find_domain("shop.example")
+            .expect("shop")
+            .waf
+            .full_drop_ban_secs,
+        1_234
+    );
+}
+
+#[tokio::test]
+async fn a_node_gets_only_its_domains_and_a_domain_only_its_own_scopes() {
+    use ditchddos_l7::config::PeerOptions;
+    use ditchddos_l7::config::SyncScope::{DomainBackends, Domains, Waf};
+    let (de, pl) = edge_pair(
+        &[Domains, DomainBackends, Waf],
+        &[Domains, DomainBackends, Waf],
+    )
+    .await;
+    let url = de.url.clone();
+    pl.edit(move |config| {
+        config.cluster.peers.insert(
+            url,
+            PeerOptions {
+                name: Some("backup-de".into()),
+                domains: Some(vec!["shop.example".into()]),
+                domain_scopes: [("shop.example".to_string(), vec![Waf])].into(),
+            },
+        );
+    });
+
+    let statuses = pl.sync().await;
+    let status = status_of(&statuses, &de);
+    assert!(status.in_sync, "{status:?}");
+    assert!(status.reachable && status.refused.is_empty(), "{status:?}");
+    let after = de.engine.snapshot();
+    assert!(after.find_domain("blog.example").is_none(), "not chosen");
+    assert_eq!(backend_of(&after, "shop.example"), "http://10.9.0.2:8080");
+    assert_eq!(
+        after
+            .find_domain("shop.example")
+            .expect("shop")
+            .waf
+            .full_drop_ban_secs,
+        4_321
+    );
+
+    let url = de.url.clone();
+    pl.edit(move |config| {
+        let peer = config.cluster.peers.get_mut(&url).expect("peer");
+        peer.domain_scopes.clear();
+        peer.domains = None;
+    });
+    let statuses = pl.sync().await;
+    assert!(status_of(&statuses, &de).in_sync);
+    let after = de.engine.snapshot();
+    assert_eq!(
+        backend_of(&after, "shop.example"),
+        "http://10.8.0.2:8080",
+        "backends follow once the domain takes the node's scopes"
+    );
+    assert_eq!(backend_of(&after, "blog.example"), "http://10.8.0.3:8080");
+
+    let url = de.url.clone();
+    pl.edit(move |config| {
+        config.cluster.peers.get_mut(&url).expect("peer").domains =
+            Some(vec!["shop.example".into()]);
+    });
+    assert!(status_of(&pl.sync().await, &de).in_sync);
+    let after = de.engine.snapshot();
+    assert!(
+        after.find_domain("blog.example").is_none(),
+        "left out, and it came from here"
+    );
+    assert!(after.find_domain("de-only.example").is_some());
+}

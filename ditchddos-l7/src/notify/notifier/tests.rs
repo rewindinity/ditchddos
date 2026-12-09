@@ -441,6 +441,9 @@ fn a_long_out_of_sync_worker_is_reported() {
     let reports = [report("https://edge", Vec::new())];
     let status = NodeStatus {
         url: "https://edge".to_string(),
+        reachable: true,
+        refused: vec!["config: refused".to_string()],
+        version: None,
         node_id: Some("edge".to_string()),
         in_sync: false,
         xdp_active: Some(false),

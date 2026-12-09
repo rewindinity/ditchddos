@@ -322,6 +322,43 @@ pub struct ClusterConfig {
     /// Config paths always taken from this node, such as `domains.*.mode.backends`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub local_paths: Vec<String>,
+    /// Per node of `peer_scopes`, by its URL: a name for the panel, which domains it gets, and
+    /// domains that get other scopes than the node's own.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub peers: std::collections::BTreeMap<String, PeerOptions>,
+}
+
+impl ClusterConfig {
+    /// Forgets the choices for nodes no longer in `worker_nodes`, and the domain choices of nodes
+    /// that take the whole configuration, which cannot honour them.
+    pub fn prune_peers(&mut self) {
+        let nodes = &self.worker_nodes;
+        self.peer_scopes.retain(|url, _| nodes.contains(url));
+        let scoped = &self.peer_scopes;
+        self.peers.retain(|url, _| nodes.contains(url));
+        for (url, peer) in &mut self.peers {
+            if !scoped.contains_key(url) {
+                peer.domains = None;
+                peer.domain_scopes.clear();
+            }
+        }
+        self.peers.retain(|_, peer| *peer != PeerOptions::default());
+    }
+}
+
+/// What a scoped push to one node carries beyond its scopes. Empty is every domain with the
+/// node's scopes, which is what a node had before these options existed.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PeerOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// `None` sends every domain. A domain left out that the node took from here is removed there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub domains: Option<Vec<String>>,
+    /// Domain-level scopes for single domains, in place of the node's.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub domain_scopes: std::collections::BTreeMap<String, Vec<crate::config::SyncScope>>,
 }
 
 impl Default for ClusterConfig {
@@ -336,6 +373,7 @@ impl Default for ClusterConfig {
             peer_scopes: std::collections::BTreeMap::new(),
             accept: None,
             local_paths: Vec::new(),
+            peers: std::collections::BTreeMap::new(),
         }
     }
 }

@@ -128,6 +128,10 @@ pub enum ClusterCommand {
     Promote,
     /// Gives the node back to its source.
     Demote,
+    /// Joins the cluster of the node whose panel issued the token (Administration → Clusters):
+    /// writes the cluster certificates and key, and takes pushes from it after a restart. Reads
+    /// the token from standard input when it is not given, which keeps it out of the process list.
+    Join { token: Option<String> },
 }
 
 fn role_mode(raw: &str) -> Result<crate::config::RoleMode, String> {

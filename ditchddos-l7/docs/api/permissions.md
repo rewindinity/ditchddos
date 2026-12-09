@@ -228,6 +228,9 @@ own domains ([authentication.md](authentication.md#domains)).
 | PUT | `/api/settings/cluster` | write |
 | PUT | `/api/settings/identity` | write |
 | POST | `/api/settings/cluster/rotate-key` | write |
+| GET | `/api/cluster` | read |
+| POST, PUT, DELETE | `/api/cluster/nodes` | write |
+| POST | `/api/cluster/sync-now` | write |
 
 ### `backup`
 

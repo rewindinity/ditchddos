@@ -16,6 +16,10 @@ use tokio::task::JoinHandle;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct NodeStatus {
     pub url: String,
+    /// Whether the last round reached the node at all; `refused` then lists what it turned down.
+    pub reachable: bool,
+    pub refused: Vec<String>,
+    pub version: Option<String>,
     pub node_id: Option<String>,
     pub in_sync: bool,
     pub xdp_active: Option<bool>,

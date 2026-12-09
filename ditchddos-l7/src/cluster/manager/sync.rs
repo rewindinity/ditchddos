@@ -4,7 +4,7 @@ use crate::cluster::client::{ClusterClient, NodeAddress};
 use crate::cluster::files::FileKind;
 use crate::cluster::scopes;
 use crate::cluster::wire::{FileDigest, NodeState, shared_config, shared_fingerprint};
-use crate::config::{DitchConfig, SyncScope};
+use crate::config::{DitchConfig, PeerOptions, SyncScope, normalize_domain};
 use bytes::Bytes;
 use futures_util::future::join_all;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -29,7 +29,100 @@ struct RoundTarget {
     scoped_config: Arc<DitchConfig>,
     scoped_json: Bytes,
     peer_scopes: BTreeMap<String, BTreeSet<SyncScope>>,
+    peers: BTreeMap<String, PeerOptions>,
+    /// Custom certificate files of domains with `sync_to_workers`, the only ones a node that takes
+    /// the whole configuration gets.
+    legacy_certificates: HashSet<String>,
     node_id: String,
+}
+
+/// What a scoped push to one node carries: the domains chosen for it and their own scopes.
+pub(super) struct PeerPush {
+    pub(super) config: Arc<DitchConfig>,
+    pub(super) json: Bytes,
+    pub(super) overrides: scopes::DomainScopes,
+}
+
+impl PeerPush {
+    /// `accepted` is what the node takes, which it applies to the domains' own scopes too: both
+    /// sides must fingerprint the same overrides.
+    pub(super) fn new(
+        shared: &Arc<DitchConfig>,
+        shared_json: &Bytes,
+        peer: Option<&PeerOptions>,
+        accepted: &BTreeSet<SyncScope>,
+    ) -> Result<Self, ClusterError> {
+        let chosen: Option<HashSet<String>> = peer.and_then(|peer| {
+            peer.domains.as_ref().map(|list| {
+                list.iter()
+                    .map(|name| normalize_domain(name).into_owned())
+                    .collect()
+            })
+        });
+        let (config, json) = match &chosen {
+            Some(chosen) => {
+                let mut narrowed = (**shared).clone();
+                narrowed
+                    .domains
+                    .retain(|domain| chosen.contains(normalize_domain(&domain.domain).as_ref()));
+                let json = serde_json::to_vec(&narrowed)
+                    .map_err(ClusterError::Serialize)?
+                    .into();
+                (Arc::new(narrowed), json)
+            }
+            None => (Arc::clone(shared), shared_json.clone()),
+        };
+        let present: HashSet<String> = config
+            .domains
+            .iter()
+            .map(|domain| normalize_domain(&domain.domain).into_owned())
+            .collect();
+        let overrides = peer
+            .map(|peer| {
+                peer.domain_scopes
+                    .iter()
+                    .map(|(name, own)| (normalize_domain(name).into_owned(), own))
+                    .filter(|(name, _)| present.contains(name))
+                    .map(|(name, own)| {
+                        let own = own
+                            .iter()
+                            .copied()
+                            .filter(|scope| scope.is_domain_level() && accepted.contains(scope))
+                            .collect();
+                        (name, own)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(Self {
+            config,
+            json,
+            overrides,
+        })
+    }
+
+    /// The certificate and key files of the domains that take `certificates`, custom and ACME.
+    fn certificate_files(&self, effective: &BTreeSet<SyncScope>) -> HashSet<(FileKind, String)> {
+        let mut files = HashSet::new();
+        for domain in &self.config.domains {
+            let name = normalize_domain(&domain.domain).into_owned();
+            let own = self.overrides.get(&name).unwrap_or(effective);
+            if !own.contains(&SyncScope::Certificates) {
+                continue;
+            }
+            for file in domain.tls.custom_files().into_iter().flatten() {
+                files.insert((FileKind::Certificate, file));
+            }
+            if let Ok((cert, key)) = crate::tls::acme_cert_paths(&name, std::path::Path::new("")) {
+                for path in [cert, key] {
+                    if let Some(file) = path.to_str() {
+                        files.insert((FileKind::AcmeCertificate, file.to_owned()));
+                    }
+                }
+            }
+        }
+        files
+    }
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -169,7 +262,7 @@ impl ClusterManager {
             .await
             .map_err(|err| ClusterError::Protocol(err.to_string()))??;
 
-        let synced: HashSet<String> = config
+        let legacy_certificates: HashSet<String> = config
             .domains
             .iter()
             .filter_map(|domain| domain.tls.synced_files())
@@ -178,7 +271,6 @@ impl ClusterManager {
         let own_feeds = crate::feeds::sync_exclusions(config);
         let manifest = manifest
             .into_iter()
-            .filter(|file| file.kind != FileKind::Certificate || synced.contains(&file.name))
             .filter(|file| !own_feeds.contains(&(file.kind, file.name.clone())))
             .collect();
 
@@ -207,6 +299,8 @@ impl ClusterManager {
                 .iter()
                 .map(|(url, list)| (url.clone(), list.iter().copied().collect()))
                 .collect(),
+            peers: config.cluster.peers.clone(),
+            legacy_certificates,
             node_id: config.node_id.clone(),
         })
     }
@@ -214,7 +308,10 @@ impl ClusterManager {
     async fn sync_and_record(&self, client: &ClusterClient, url: &str, target: &RoundTarget) {
         let outcome = match NodeAddress::parse(url) {
             Ok(node) => match target.peer_scopes.get(url) {
-                Some(offered) => self.sync_edge(client, &node, target, offered).await,
+                Some(offered) => {
+                    self.sync_edge(client, &node, target, offered, target.peers.get(url))
+                        .await
+                }
                 None => self.sync_node(client, &node, target).await,
             },
             Err(err) => Err(err),
@@ -232,6 +329,9 @@ impl ClusterManager {
         let status = match outcome {
             Ok(synced) => NodeStatus {
                 url: url.to_owned(),
+                reachable: true,
+                refused: synced.refused.clone(),
+                version: synced.state.version.clone(),
                 node_id: Some(synced.state.node_id.clone()),
                 in_sync: synced.in_sync,
                 xdp_active: Some(synced.state.xdp_active),
@@ -247,6 +347,9 @@ impl ClusterManager {
             },
             Err(err) => NodeStatus {
                 url: url.to_owned(),
+                reachable: false,
+                refused: Vec::new(),
+                version: previous.and_then(|status| status.version.clone()),
                 node_id: previous.and_then(|status| status.node_id.clone()),
                 in_sync: false,
                 xdp_active: previous.and_then(|status| status.xdp_active),
@@ -282,7 +385,10 @@ impl ClusterManager {
         let manifest: Vec<FileDigest> = target
             .manifest
             .iter()
-            .filter(|file| node.is_tls() || file.kind != FileKind::Certificate)
+            .filter(|file| {
+                file.kind != FileKind::Certificate
+                    || (node.is_tls() && target.legacy_certificates.contains(&file.name))
+            })
             .filter(|file| file.kind != FileKind::AcmeCertificate)
             .cloned()
             .collect();
@@ -366,12 +472,14 @@ impl ClusterManager {
 
     /// A round against another edge that takes the `offered` scopes it also accepts: only their
     /// files, and the config whenever one of their fingerprints differs from what it applied.
+    /// `peer` narrows the push to some domains and gives single domains scopes of their own.
     async fn sync_edge(
         &self,
         client: &ClusterClient,
         node: &NodeAddress,
         target: &RoundTarget,
         offered: &BTreeSet<SyncScope>,
+        peer: Option<&PeerOptions>,
     ) -> Result<Synced, ClusterError> {
         let before = client.state(node).await?;
         let accepted: BTreeSet<SyncScope> = before.accept.as_ref().map_or_else(
@@ -379,14 +487,18 @@ impl ClusterManager {
             |list| list.iter().copied().collect(),
         );
         let effective: BTreeSet<SyncScope> = offered.intersection(&accepted).copied().collect();
-        let kinds = scopes::file_kinds(&effective);
+        let push = PeerPush::new(&target.scoped_config, &target.scoped_json, peer, &accepted)?;
+        let mut carried = effective.clone();
+        carried.extend(push.overrides.values().flatten().copied());
+        let kinds = scopes::file_kinds(&carried);
+        let certificates = push.certificate_files(&effective);
         let manifest: Vec<FileDigest> = target
             .manifest
             .iter()
             .filter(|file| kinds.contains(&file.kind))
             .filter(|file| {
-                node.is_tls()
-                    || !matches!(file.kind, FileKind::Certificate | FileKind::AcmeCertificate)
+                !matches!(file.kind, FileKind::Certificate | FileKind::AcmeCertificate)
+                    || (node.is_tls() && certificates.contains(&(file.kind, file.name.clone())))
             })
             .cloned()
             .collect();
@@ -417,19 +529,31 @@ impl ClusterManager {
             refused.note("reload", client.reload(node).await)?;
         }
 
-        let ours = scopes::fingerprints(&target.scoped_config, &effective);
+        let ours = scopes::fingerprints_with(&push.config, &effective, &push.overrides);
         let differs = |state: &NodeState| {
             ours.iter()
                 .any(|(scope, print)| state.applied.get(scope) != Some(print))
         };
+        let understood = push.overrides.is_empty()
+            || before
+                .features
+                .iter()
+                .any(|feature| feature == crate::cluster::wire::FEATURE_DOMAIN_SCOPES);
         let mut pushed = false;
-        if differs(&before) && !effective.is_empty() {
+        if !understood {
+            refused.0.push(
+                "config: the node runs an older release that cannot take scopes for single \
+                 domains; update it"
+                    .to_string(),
+            );
+        } else if differs(&before) && !effective.is_empty() {
             let offer = scopes::join_scopes(offered);
+            let domain_scopes = scopes::encode_domain_scopes(&push.overrides);
             let reply = client
                 .put_config(
                     node,
-                    target.scoped_json.clone(),
-                    Some((&offer, &target.node_id)),
+                    push.json.clone(),
+                    Some((&offer, &target.node_id, &domain_scopes)),
                 )
                 .await;
             refused.note("config", reply.map(drop))?;
@@ -490,10 +614,18 @@ impl ClusterManager {
         shared.notifications.clone_from(&config.notifications);
         shared.reports.clone_from(&config.reports);
         shared.event_export.clone_from(&config.event_export);
+        let all: BTreeSet<SyncScope> = SyncScope::ALL.into_iter().collect();
+        let push = PeerPush::new(
+            &Arc::new(shared),
+            &Bytes::new(),
+            config.cluster.peers.get(url),
+            &all,
+        )
+        .ok()?;
         Some(
             offered
                 .iter()
-                .map(|scope| (*scope, scopes::redacted_projection(&shared, *scope)))
+                .map(|scope| (*scope, scopes::redacted_projection(&push.config, *scope)))
                 .collect(),
         )
     }
@@ -566,6 +698,80 @@ mod tests {
         assert_eq!(value(&target.scoped_config), value(&scoped));
         assert_eq!(target.scoped_config.notifications.language, "pl");
         assert_eq!((target.domains, target.node_id.as_str()), (0, "panel-1"));
+    }
+
+    #[test]
+    fn a_peer_gets_its_domains_and_the_certificates_of_those_that_take_them() {
+        use crate::config::{DomainConfig, DomainMode, TlsCertConfig};
+        let domain = |name: &str, tls: TlsCertConfig| DomainConfig {
+            domain: name.to_string(),
+            tls,
+            ..serde_json::from_value::<DomainConfig>(serde_json::json!({
+                "domain": name, "mode": DomainMode::proxy("http://127.0.0.1:1"),
+            }))
+            .expect("domain")
+        };
+        let custom = TlsCertConfig::Custom {
+            cert_path: "a.pem".into(),
+            key_path: "a.key".into(),
+            sync_to_workers: false,
+        };
+        let acme = TlsCertConfig::Acme {
+            auto_renew: None,
+            renew_before_days: None,
+        };
+        let shared = Arc::new(DitchConfig {
+            domains: vec![
+                domain("a.example", custom),
+                domain("b.example", acme.clone()),
+                domain("c.example", acme),
+            ],
+            ..DitchConfig::default()
+        });
+        let json = Bytes::from(serde_json::to_vec(&*shared).expect("json"));
+        let all: BTreeSet<SyncScope> = SyncScope::ALL.into_iter().collect();
+        let peer = PeerOptions {
+            name: None,
+            domains: Some(vec!["A.example".into(), "b.example".into()]),
+            domain_scopes: [
+                ("b.example".to_string(), vec![SyncScope::Waf]),
+                ("c.example".to_string(), vec![SyncScope::Certificates]),
+            ]
+            .into(),
+        };
+
+        let push = PeerPush::new(&shared, &json, Some(&peer), &all).expect("push");
+
+        let names: Vec<&str> = push
+            .config
+            .domains
+            .iter()
+            .map(|d| d.domain.as_str())
+            .collect();
+        assert_eq!(names, ["a.example", "b.example"]);
+        assert_eq!(
+            push.overrides.keys().collect::<Vec<_>>(),
+            ["b.example"],
+            "only domains it gets"
+        );
+        let files = push.certificate_files(&scopes::parse_scopes("domains,certificates"));
+        let mut files: Vec<(FileKind, String)> = files.into_iter().collect();
+        files.sort();
+        assert_eq!(
+            files,
+            [
+                (FileKind::Certificate, "a.key".to_string()),
+                (FileKind::Certificate, "a.pem".to_string()),
+                (FileKind::AcmeCertificate, "a.example.key".to_string()),
+                (FileKind::AcmeCertificate, "a.example.pem".to_string()),
+            ],
+            "a custom certificate without sync_to_workers goes; b takes only waf"
+        );
+
+        let whole = PeerPush::new(&shared, &json, None, &all).expect("push");
+        assert_eq!(whole.config.domains.len(), 3);
+        assert!(whole.overrides.is_empty());
+        assert_eq!(whole.json, json);
     }
 
     fn digest(kind: FileKind, name: &str, sha256: &str) -> FileDigest {

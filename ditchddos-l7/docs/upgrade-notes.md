@@ -6,6 +6,27 @@ the panel) before updating.
 
 ## Upgrade notes
 
+- To v0.0.5: cluster settings moved from Settings to **Administration → Clusters**, which adds nodes
+  with one join command (`ditchddos cluster join`), and chooses per node its scopes, its domains and
+  scopes for single domains (`cluster.peers`, absent until used; `cluster.peer_scopes` keeps its
+  meaning). Existing workers and receivers keep syncing as before. Scopes for single domains need
+  the receiving node on v0.0.5: an older one is shown as refusing the configuration until it is
+  updated, so update receivers first. New panel routes `GET /api/cluster`,
+  `POST|PUT|DELETE /api/cluster/nodes` and `POST /api/cluster/sync-now` need `system` access.
+- To v0.0.5: a receiver manages only the domains its source sent. Domains added on it are its own,
+  and its panel no longer refuses them as managed by the source. `state/cluster-sync.json` takes new
+  keys (`version`, `pushed_domains`, `offered`, `domain_scopes`); until the first push after the
+  update the node holds nothing back as changed locally, and that push rewrites its marks. ACME is
+  handed to the source only for domains whose certificates it actually sends; a receiver whose
+  source does not offer `certificates` runs ACME for its domains again.
+- To v0.0.5: with `certificates`, a scoped push now carries the custom (uploaded) certificate of every
+  domain it sends, not only those with `sync_to_workers`, and only the ACME certificates of the
+  domains it sends. A worker that takes the whole configuration still gets custom certificates
+  only with `sync_to_workers`.
+- To v0.0.5: a node takes a pushed IP set file of up to 6 million networks, as many as a feed may
+  hold, so large feeds such as bitwire's no longer fail with "has no valid entries" and leave the
+  node "Not syncing". The worker has to run v0.0.5 for this.
+
 - To v0.0.4: a domain's proxy settings take `routes` (paths with their own backends, like nginx
   `location`), and a domain takes `redirects` and `waiting_room`. All are empty or off by default.
   A worker on an older release ignores these keys with a warning: it would send every path to the

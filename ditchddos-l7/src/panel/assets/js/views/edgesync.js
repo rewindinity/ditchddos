@@ -1,7 +1,7 @@
 import { api } from "../api.js";
 import { el } from "../dom.js";
 import { ago, duration } from "../format.js";
-import { button, confirmDialog, empty, field, infoDialog, linesInput, notice, section, statusDot, table, toast } from "../ui.js";
+import { button, confirmDialog, field, infoDialog, linesInput, notice, section, statusDot, table, toast } from "../ui.js";
 import { t } from "../i18n.js";
 
 export const SCOPES = [
@@ -124,7 +124,7 @@ function heldSection(held, reload) {
 }
 
 /** This node as the receiver of another edge's pushes. */
-export function receiverSection(cluster, reload) {
+export function receiverSection(cluster, reload, ownDomains = []) {
   const body = el("div");
   const draft = {
     accepting: cluster.accept !== null && cluster.accept !== undefined,
@@ -148,6 +148,11 @@ export function receiverSection(cluster, reload) {
         : el("p.hint", t("No other edge has pushed to this node.")),
       view.promoted ? notice("info", t("This node was promoted"), t("Its synced settings are edited here, it runs ACME for its domains again, and every push waits for a review.")) : "",
       view.receiving ? scopeStates(view.scopes) : "",
+      view.receiving && view.source
+        ? el("p.hint", ownDomains.length
+            ? t("This node's own domains, which the source never changes: {domains}", { domains: ownDomains.join(", ") })
+            : t("Domains you add on this node stay its own: the source never changes or removes them."))
+        : "",
       view.held ? heldSection(view.held, draw) : "",
       el(
         "label.checkbox",
@@ -200,29 +205,5 @@ export function receiverSection(cluster, reload) {
     t("Sync from another edge"),
     t("An edge with a panel of its own can take domains, WAF settings and certificates from another, while it keeps its own backends and whatever else you choose."),
     body,
-  );
-}
-
-export function workerScopes(cluster, draft, url) {
-  const scoped = Boolean(draft.peer_scopes[url]);
-  if (!scoped) {
-    return button(t("Choose scopes"), () => {
-      draft.peer_scopes[url] = SCOPES.map(([scope]) => scope).filter((scope) => scope !== "domain_backends");
-      draft.redraw();
-    }, { name: "bx-filter", kind: "quiet" });
-  }
-  const status = (cluster.statuses ?? []).find((entry) => entry.url === url);
-  return el(
-    "div",
-    scopePicker(draft.peer_scopes[url], t("Scopes pushed to {node}", { node: url })),
-    status?.scopes?.length ? scopeStates(status.scopes) : empty(t("Not pushed yet")),
-    el(
-      "div.row-actions",
-      button(t("Preview"), () => previewDialog(url), { name: "bx-show" }),
-      button(t("Push everything"), () => {
-        delete draft.peer_scopes[url];
-        draft.redraw();
-      }, { name: "bx-reset", kind: "quiet" }),
-    ),
   );
 }

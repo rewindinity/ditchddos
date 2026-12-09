@@ -550,6 +550,9 @@ impl Panel {
             | (_, ["xdp", "captures" | "firewall" | "protocols", ..]) => {
                 Box::pin(self.capability_route(method, parts, req, peer, grant)).await
             }
+            (_, ["cluster", ..]) => {
+                Box::pin(self.cluster_route(method, parts, req, peer, grant)).await
+            }
             (_, ["domains" | "upstreams", ..]) => {
                 Box::pin(self.domains_route(method, parts, req, peer, grant)).await
             }

@@ -91,6 +91,11 @@ DELETE  /api/presets/manual -> flush_manual (bans.rs L361)
 DELETE  /api/presets/{preset} -> flush_preset (bans.rs L362)
 GET     /api/certificates -> certificates (certificates.rs L289)
 GET     /api/tls -> certificate_overview (certificates.rs L290)
+GET     /api/cluster -> cluster_overview (cluster.rs L286)
+POST    /api/cluster/nodes -> add_cluster_node (cluster.rs L287)
+PUT     /api/cluster/nodes -> update_cluster_node (cluster.rs L291)
+DELETE  /api/cluster/nodes -> remove_cluster_node (cluster.rs L295)
+POST    /api/cluster/sync-now -> cluster_sync_now (cluster.rs L299)
 GET     /api/domains -> domains (domains.rs L165)
 GET     /api/domains/{name} -> domain (domains.rs L166)
 POST    /api/domains -> create_domain (domains.rs L167)
@@ -139,15 +144,15 @@ GET     /api/reports -> reports (reports.rs L197)
 PUT     /api/reports/settings -> update_report_settings (reports.rs L198)
 GET     /api/reports/{id} -> report (reports.rs L202)
 DELETE  /api/reports/{id} -> delete_report (reports.rs L203)
-GET     /api/settings -> settings (settings.rs L571)
-PUT     /api/settings/telemetry -> update_telemetry (settings.rs L572)
-PUT     /api/settings/xdp -> update_presets (settings.rs L575)
-PUT     /api/settings/ja4 -> update_ja4 (settings.rs L576)
-GET     /api/settings/node -> node_settings (settings.rs L580)
-POST    /api/settings/cluster/rotate-key -> rotate_api_key (settings.rs L584)
-PUT     /api/settings/scan -> update_scan_protection (settings.rs L587)
-PUT     /api/settings/pages -> update_pages (settings.rs L593)
-PUT     /api/settings/threats -> update_threat_settings (settings.rs L597)
+GET     /api/settings -> settings (settings.rs L572)
+PUT     /api/settings/telemetry -> update_telemetry (settings.rs L573)
+PUT     /api/settings/xdp -> update_presets (settings.rs L576)
+PUT     /api/settings/ja4 -> update_ja4 (settings.rs L577)
+GET     /api/settings/node -> node_settings (settings.rs L581)
+POST    /api/settings/cluster/rotate-key -> rotate_api_key (settings.rs L585)
+PUT     /api/settings/scan -> update_scan_protection (settings.rs L588)
+PUT     /api/settings/pages -> update_pages (settings.rs L594)
+PUT     /api/settings/threats -> update_threat_settings (settings.rs L598)
 GET     /api/metrics/guide -> metrics_guide (stats.rs L543)
 GET     /api/overview -> overview (stats.rs L544)
 GET     /api/logs -> logs (stats.rs L545)
@@ -334,8 +339,9 @@ Root is `DitchConfig`. Fields are `name: Type`; `[rename_all=...]` etc. are serd
 - struct MetricsConfig (L264): {enabled: bool, bind: String, bearer_token: Option<String>, tls: Option<CertPairConfig>}
 - enum LogFormat [rename_all=lowercase] (L284): Text | Json
 - struct LoggingConfig (L293): {format: LogFormat}
-- struct ClusterConfig (L301): {api_key: Option<String>, worker_nodes: Vec<String>, api_bind: String, sync_interval_secs: u64, tls: Option<ClusterTlsConfig>, allowed_networks: Vec<String>, peer_scopes: std::collections::BTreeMap<String, Vec<crate::config::SyncScope>>, accept: Option<Vec<crate::config::SyncScope>>, local_paths: Vec<String>}
-- struct ClusterTlsConfig (L346): {cert_path: Option<PathBuf>, key_path: Option<PathBuf>, ca_path: Option<PathBuf>}
+- struct ClusterConfig (L301): {api_key: Option<String>, worker_nodes: Vec<String>, api_bind: String, sync_interval_secs: u64, tls: Option<ClusterTlsConfig>, allowed_networks: Vec<String>, peer_scopes: std::collections::BTreeMap<String, Vec<crate::config::SyncScope>>, accept: Option<Vec<crate::config::SyncScope>>, local_paths: Vec<String>, peers: std::collections::BTreeMap<String, PeerOptions>}
+- struct PeerOptions (L351): {name: Option<String>, domains: Option<Vec<String>>, domain_scopes: std::collections::BTreeMap<String, Vec<crate::config::SyncScope>>}
+- struct ClusterTlsConfig (L384): {cert_path: Option<PathBuf>, key_path: Option<PathBuf>, ca_path: Option<PathBuf>}
 
 ### ditchddos-l7/src/config/model/challenge.rs
 - enum ChallengeType [rename_all=snake_case] (L3): JsPow | TotalBasic | Math | Color | Balloons | Turnstile | Managed
@@ -452,13 +458,13 @@ Root is `DitchConfig`. Fields are `name: Type`; `[rename_all=...]` etc. are serd
 ## Cluster wire types (ditchddos-l7/src/cluster/wire.rs)
 
 - struct FileDigest (L11): {kind: FileKind, name: String, sha256: String}
-- struct NodeState (L18): {node_id: String, config_sha256: String, domains: usize, files: Vec<FileDigest>, reload_pending: bool, missing_certificates: Vec<String>, xdp_active: bool, accept: Option<Vec<SyncScope>>, applied: BTreeMap<SyncScope, String>, promoted: bool, held: Vec<SyncScope>}
-- struct ConfigReply (L44): {changed: bool, held: Vec<SyncScope>}
-- struct UnbanReply (L51): {removed: bool}
-- struct FlushReply (L56): {removed: u64}
-- struct XdpNodeStatus (L61): {node_id: String, status: XdpStatus, limits_managed: bool, node_limits: Option<XdpLimitsOverride>}
-- struct ApiKeyChange (L83): {api_key: String}
-- struct XdpDrops (L89): {dropped: Option<Vec<PresetCount>>}
+- struct NodeState (L18): {node_id: String, config_sha256: String, domains: usize, files: Vec<FileDigest>, reload_pending: bool, missing_certificates: Vec<String>, xdp_active: bool, accept: Option<Vec<SyncScope>>, applied: BTreeMap<SyncScope, String>, promoted: bool, held: Vec<SyncScope>, features: Vec<String>, version: Option<String>}
+- struct ConfigReply (L53): {changed: bool, held: Vec<SyncScope>}
+- struct UnbanReply (L60): {removed: bool}
+- struct FlushReply (L65): {removed: u64}
+- struct XdpNodeStatus (L70): {node_id: String, status: XdpStatus, limits_managed: bool, node_limits: Option<XdpLimitsOverride>}
+- struct ApiKeyChange (L92): {api_key: String}
+- struct XdpDrops (L98): {dropped: Option<Vec<PresetCount>>}
 
 ## On-disk layout (ditchddos-l7/src/layout.rs, `DirectoryLayout`)
 

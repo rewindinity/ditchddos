@@ -9,6 +9,7 @@ import * as activity from "./views/activity.js";
 import * as analytics from "./views/analytics.js";
 import * as backup from "./views/backup.js";
 import * as certificates from "./views/certificates.js";
+import * as clusters from "./views/clusters.js";
 import * as domainCache from "./views/domain/cache.js";
 import * as domainChallenge from "./views/domain/challenge.js";
 import * as domainApi from "./views/domain/api.js";
@@ -53,6 +54,7 @@ const GLOBAL_NAV = [
   ]],
   [t("Administration"), [
     ["notifications", t("Notifications"), "bx-bell", notifications],
+    ["clusters", t("Clusters"), "bx-sitemap", clusters],
     ["backup", t("Backup"), "bx-archive", backup],
     ["settings", t("Settings"), "bx-cog", settings],
     ["account", t("Account"), "bx-user", account],
@@ -87,6 +89,7 @@ const GLOBAL_AREAS = {
   overview: "stats", domains: "domains", ipsets: "datasets", threats: "threats", xdp: "xdp",
   certificates: "certificates", check: "simulation", analytics: "stats", reports: "reports",
   activity: "activity", notifications: "notifications", backup: "backup", settings: "settings",
+  clusters: "system",
 };
 const DOMAIN_AREAS = { ssl: "certificates", cache: "cache", logs: "stats" };
 

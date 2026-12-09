@@ -39,7 +39,16 @@ pub struct NodeState {
     /// Scopes of a push that wait for the operator of this edge.
     #[serde(default)]
     pub held: Vec<SyncScope>,
+    /// What this node understands in a push beyond scopes, such as [`FEATURE_DOMAIN_SCOPES`].
+    #[serde(default)]
+    pub features: Vec<String>,
+    /// The release the node runs; `None` from one that predates it.
+    #[serde(default)]
+    pub version: Option<String>,
 }
+
+/// The node takes `domain_scopes` with a scoped push.
+pub const FEATURE_DOMAIN_SCOPES: &str = "domain_scopes";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigReply {

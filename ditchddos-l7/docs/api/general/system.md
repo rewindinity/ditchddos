@@ -18,6 +18,9 @@ tokens that really need it.
 | `POST /api/cluster/sync/promote`, `POST /api/cluster/sync/demote` | `system: write` |
 | `POST /api/cluster/sync/held`, `DELETE /api/cluster/sync/held` | `system: write` |
 | `GET /api/cluster/preview?node=URL` | `system: read` |
+| `GET /api/cluster` | `system: read` |
+| `POST /api/cluster/nodes`, `PUT /api/cluster/nodes`, `DELETE /api/cluster/nodes?node=URL` | `system: write` |
+| `POST /api/cluster/sync-now` | `system: write` |
 
 The `PUT` routes reply with the body of `GET /api/settings/node`.
 
@@ -140,3 +143,56 @@ Applies the chosen scopes of the held push (all of them without `scopes`); the r
 What this node would push to the edge at `URL`, per scope, secrets redacted, with that edge's last
 known state of each scope (`in_sync`, `differs`, `held`, `excluded`). Errors: `404` for a worker that
 takes the whole configuration.
+
+## `GET /api/cluster`
+
+What the Clusters page shows: this node's cluster settings (`node_id`, `mode`, `api_key_set`,
+`api_bind`, `sync_interval_secs`, `tls`, `managed_tls`, `allowed_networks`), `domains` (its domain
+names), `receiver` (the body of `GET /api/cluster/sync`), `own_domains` (on a receiver, the domains
+its source did not send) and `nodes`:
+
+```json
+{ "url": "https://10.0.0.2:9443", "name": "backup-de",
+  "scopes": ["domains", "waf", "certificates"], "domains": null,
+  "domain_scopes": { "panel.example.com": ["waf", "certificates"] },
+  "status": { "reachable": true, "in_sync": false, "refused": ["bitwire_inbound.cidr: …"],
+              "version": "0.0.5", "node_id": "edge-de", "last_success_unix_secs": 1763290800,
+              "error": "bitwire_inbound.cidr: …", "warnings": [], "scopes": [] } }
+```
+
+`scopes: null` is a node that gets the whole configuration; `domains: null` gets every domain.
+`status` is `null` before the first round.
+
+## `POST /api/cluster/nodes`
+
+```json
+{ "address": "10.0.0.2", "port": 9443, "name": "backup-de" }
+```
+
+Adds the node (with every scope) or keeps an existing one, and issues a join command for it:
+`{ "url", "command", "restart", "port", "expires_unix" }`. The command holds the cluster key and the
+node's private key; the panel keeps neither the key nor the command. `address` may also be a whole
+`https://` URL. Errors: `422` an address that does not parse, `409` when this node uses cluster
+certificates of its own; send `"replace_certificates": true` to let the panel make and use its own
+CA instead.
+
+## `PUT /api/cluster/nodes`
+
+```json
+{ "url": "https://10.0.0.2:9443", "name": "backup-de", "scopes": ["domains", "waf"],
+  "domains": ["shop.example"], "domain_scopes": { "shop.example": ["waf"] } }
+```
+
+`scopes: null` sends the whole configuration (and drops `domains` and `domain_scopes`); `domains:
+null` sends every domain. Domain scopes take only `domains`, `domain_backends`, `waf`,
+`under_attack` and `certificates`. Reply: the body of `GET /api/cluster`. Errors: `404` a node that
+is not in the cluster, `422` an empty `scopes` list or another scope for a domain.
+
+## `DELETE /api/cluster/nodes?node=URL`
+
+Stops pushing to the node, which keeps what it has. Reply: the body of `GET /api/cluster`.
+
+## `POST /api/cluster/sync-now`
+
+Starts a round against every node at once. Reply: the body of `GET /api/cluster`, with the states
+from before the round.

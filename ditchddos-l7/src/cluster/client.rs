@@ -50,6 +50,10 @@ impl NodeAddress {
     pub(super) const fn is_tls(&self) -> bool {
         self.tls
     }
+
+    pub(super) fn host(&self) -> &str {
+        &self.host
+    }
 }
 
 fn is_loopback_host(host: &str) -> bool {
@@ -328,12 +332,18 @@ impl ClusterClient {
         &self,
         node: &NodeAddress,
         config: Bytes,
-        scoped: Option<(&str, &str)>,
+        scoped: Option<(&str, &str, &str)>,
     ) -> Result<ConfigReply, ClusterError> {
+        let encode =
+            |raw| percent_encoding::utf8_percent_encode(raw, percent_encoding::NON_ALPHANUMERIC);
         let path = match scoped {
-            Some((scopes, source)) => format!(
-                "config?scopes={scopes}&source={}",
-                percent_encoding::utf8_percent_encode(source, percent_encoding::NON_ALPHANUMERIC)
+            Some((scopes, source, "")) => {
+                format!("config?scopes={scopes}&source={}", encode(source))
+            }
+            Some((scopes, source, domain_scopes)) => format!(
+                "config?scopes={scopes}&source={}&domain_scopes={}",
+                encode(source),
+                encode(domain_scopes)
             ),
             None => "config".to_string(),
         };

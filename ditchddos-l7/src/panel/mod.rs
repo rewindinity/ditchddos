@@ -9,6 +9,7 @@ mod backup;
 mod bans;
 mod capabilities;
 mod certificates;
+mod cluster;
 mod domain_backup;
 mod domains;
 mod drops;

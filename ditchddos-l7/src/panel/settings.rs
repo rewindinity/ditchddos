@@ -451,6 +451,7 @@ impl Panel {
                     .into_iter()
                     .filter(|(url, _)| config.cluster.worker_nodes.contains(url))
                     .collect();
+                config.cluster.prune_peers();
                 config.cluster.accept = cluster.accept;
                 config.cluster.local_paths = cluster
                     .local_paths

@@ -1,14 +1,11 @@
 import { api } from "../api.js";
 import { el } from "../dom.js";
-import { ago, bytes } from "../format.js";
+import { bytes } from "../format.js";
 import { ACCENTS, THEMES, WIDTHS, choose, chooseLanguage, current } from "../theme.js";
 import { telemetrySection } from "./logs.js";
-import { receiverSection, workerScopes } from "./edgesync.js";
 import {
   button,
-  confirmDialog,
   copyButton,
-  empty,
   field,
   header,
   infoDialog,
@@ -20,7 +17,6 @@ import {
   section,
   segmented,
   select,
-  statusDot,
   table,
   toast,
   toggle,
@@ -110,12 +106,6 @@ function saveButton(label, action) {
   return button(label, action, { kind: "primary", name: "bx-save" });
 }
 
-function nodeState(status) {
-  if (!status) return statusDot("idle", t("Not synced yet"));
-  if (status.error) return statusDot("bad", t("Not syncing"));
-  return status.in_sync ? statusDot("good", t("In sync")) : statusDot("warn", t("Out of sync"));
-}
-
 function identitySection(settings, reload) {
   let name = settings.node_id;
   return section(
@@ -135,101 +125,13 @@ function identitySection(settings, reload) {
   );
 }
 
-function clusterSection(settings, reload) {
-  const cluster = settings.cluster;
-  const draft = {
-    worker_nodes: [...cluster.worker_nodes],
-    api_bind: cluster.api_bind,
-    sync_interval_secs: cluster.sync_interval_secs,
-    tls: cluster.tls ? { ...cluster.tls } : { cert_path: null, key_path: null, ca_path: null },
-    peer_scopes: structuredClone(cluster.peer_scopes ?? {}),
-    redraw: () => drawWorkers(),
-  };
-  const workers = el("div");
-  let adding = "";
-  const drawWorkers = () => {
-    const statuses = new Map(cluster.statuses.map((status) => [status.url, status]));
-    workers.replaceChildren(
-      draft.worker_nodes.length === 0
-        ? empty(t("No workers"), t("This node serves alone. Add the cluster API address of each worker."))
-        : table(
-            [
-              { title: t("Worker"), mono: true, cell: (url) => url },
-              { title: t("Node"), cell: (url) => statuses.get(url)?.node_id ?? "" },
-              { title: t("State"), cell: (url) => nodeState(statuses.get(url)) },
-              { title: t("Last in sync"), cell: (url) => ago(statuses.get(url)?.last_success_unix_secs) },
-              { title: t("Details"), cell: (url) => [statuses.get(url)?.error ?? "", ...(statuses.get(url)?.warnings ?? []).map((line) => el("p.hint", line))] },
-              { title: t("What it gets"), cell: (url) => workerScopes(cluster, draft, url) },
-              {
-                title: "",
-                cell: (url) => button("", async () => {
-                  draft.worker_nodes = draft.worker_nodes.filter((other) => other !== url);
-                  drawWorkers();
-                }, { name: "bx-x", title: t("Remove {url}", { url }), kind: "quiet" }),
-              },
-            ],
-            draft.worker_nodes,
-            { rowKey: (url) => url },
-          ),
-    );
-  };
-  drawWorkers();
-  const newWorker = input("", (value) => { adding = value; }, {
-    class: "input mono",
-    placeholder: "https://10.0.0.2:9443",
-    "aria-label": t("Worker address"),
-  });
-  const tlsPath = (key, label) =>
-    field(label, input(draft.tls[key] ?? "", (value) => { draft.tls[key] = optionalText(value); }, { class: "input mono" }));
-
-  const rotate = async () => {
-    const sure = await confirmDialog({
-      title: t("Rotate the cluster API key?"),
-      body: t("A new key goes to every worker first. If any worker refuses it, the others get the old key back and nothing changes."),
-      action: t("Rotate key"),
-      danger: false,
-    });
-    if (!sure) return;
-    const result = await api.rotateApiKey();
-    const failed = result.nodes.filter((node) => node.error);
-    if (result.switched) toast(t("Every node now uses the new API key"));
-    else toast(t("The key was not rotated: {nodes}", { nodes: failed.map((node) => `${node.node} (${node.error})`).join(", ") }), "bad");
-    await reload();
-  };
-
+function clusterSection(settings) {
+  const nodes = settings.cluster.worker_nodes.length;
   return section(
     t("Node and cluster"),
     t("This node is {node_id}, running {mode}. The panel pushes the configuration to every worker.", { node_id: settings.node_id, mode: String(settings.mode).toLowerCase().replace("_", "-") }),
-    workers,
-    el(
-      "div.table-tools",
-      newWorker,
-      button(t("Add worker"), async () => {
-        const url = adding.trim();
-        if (!url) return;
-        if (!draft.worker_nodes.includes(url)) draft.worker_nodes.push(url);
-        newWorker.value = "";
-        adding = "";
-        drawWorkers();
-      }, { name: "bx-plus" }),
-    ),
-    el(
-      "div.field-grid",
-      field(t("Cluster API address"), input(draft.api_bind, (value) => { draft.api_bind = value; }, { class: "input mono" }), t("Where a worker listens for its panel.")),
-      field(t("Sync every (seconds)"), numberInput(draft.sync_interval_secs, (value) => { draft.sync_interval_secs = value; }, { min: 1 })),
-    ),
-    el("h3.subhead", t("Mutual TLS")),
-    el("div.field-grid", tlsPath("cert_path", t("Certificate")), tlsPath("key_path", t("Private key")), tlsPath("ca_path", t("CA that signs the other side"))),
-    saveButton(t("Save cluster settings"), async () => {
-      const tls = Object.values(draft.tls).some(Boolean) ? draft.tls : null;
-      const { redraw, ...body } = draft;
-      await api.updateNodeSection("cluster", { ...body, tls, accept: cluster.accept ?? null, local_paths: cluster.local_paths ?? [] });
-      toast(t("Cluster settings saved"));
-      await reload();
-    }),
-    el("h3.subhead", t("API key")),
-    el("p.hint", cluster.api_key_set ? t("A key is set. It never leaves the nodes.") : t("No key is set, so workers cannot be managed.")),
-    button(cluster.api_key_set ? t("Rotate the API key") : t("Generate an API key"), rotate, { name: "bx-key" }),
+    el("p", nodes ? t("Nodes it sends to: {n}", { n: nodes }) : t("No nodes yet")),
+    el("a.button.button-plain", { href: "#/clusters" }, t("Open Clusters")),
   );
 }
 
@@ -634,8 +536,7 @@ export async function render(root) {
       scanSection(shared.scan_protection, reload),
       threatsSection(shared.threats, reload),
       identitySection(settings, reload),
-      clusterSection(settings, reload),
-      settings.mode === "All" || settings.mode === "WafOnly" ? receiverSection(settings.cluster, reload) : "",
+      clusterSection(settings),
       listenersSection(settings, reload),
       ipv6Section(settings, reload),
       panelSection(settings, reload),

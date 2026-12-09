@@ -1,7 +1,7 @@
 use super::wire::{FileDigest, sha256_hex};
 use crate::bans::parse_ban_list;
 use crate::error_pages::MAX_TEMPLATE_BYTES;
-use crate::ipset::cidr_list_acceptable;
+use crate::ipset::{CidrListCheck, MAX_FEED_PREFIXES, check_cidr_list};
 use crate::layout::{BANS_FILE, DirectoryLayout, UNDER_ATTACK_FILE, write_atomic};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -178,17 +178,11 @@ impl FileKind {
         Some(crate::ipset::set_name(category, stem).to_ascii_lowercase())
     }
 
-    const fn is_ip_set(self) -> bool {
-        matches!(
-            self,
-            Self::Geoip | Self::Malicious | Self::Uptime | Self::Proxies | Self::Asn | Self::Bots
-        )
-    }
-
     /// Stops a corrupted list before it replaces a good one, because the reload that follows would
-    /// fail for the whole node.
-    fn accepts_content(self, bytes: &[u8]) -> bool {
-        match self {
+    /// fail for the whole node. An IP set may be as large as a feed: a node pushes what its feeds
+    /// fetched, such as bitwire's millions of networks, and the loader takes as many.
+    fn check_content(self, name: &str, bytes: &[u8]) -> Result<Option<usize>, SyncedFileError> {
+        let fits = match self {
             Self::Template => true,
             Self::Bans => parse_ban_list(bytes).is_ok(),
             Self::UnderAttack => crate::under_attack::parse_entries(bytes).is_ok(),
@@ -203,7 +197,25 @@ impl FileKind {
             | Self::Uptime
             | Self::Proxies
             | Self::Asn
-            | Self::Bots => cidr_list_acceptable(&String::from_utf8_lossy(bytes)),
+            | Self::Bots => {
+                return match check_cidr_list(&String::from_utf8_lossy(bytes), MAX_FEED_PREFIXES) {
+                    CidrListCheck::Fits(prefixes) => Ok(Some(prefixes)),
+                    CidrListCheck::NoValidEntries => Err(SyncedFileError::InvalidContent {
+                        name: name.to_owned(),
+                    }),
+                    CidrListCheck::TooManyPrefixes => Err(SyncedFileError::TooManyPrefixes {
+                        name: name.to_owned(),
+                        limit: MAX_FEED_PREFIXES,
+                    }),
+                };
+            }
+        };
+        if fits {
+            Ok(None)
+        } else {
+            Err(SyncedFileError::InvalidContent {
+                name: name.to_owned(),
+            })
         }
     }
 }
@@ -215,6 +227,9 @@ pub enum SyncedFileError {
 
     #[error("`{name}` has no valid entries")]
     InvalidContent { name: String },
+
+    #[error("`{name}` expands to more than {limit} networks")]
+    TooManyPrefixes { name: String, limit: usize },
 
     #[error("`{name}` names the same set as `{other}`")]
     SameSet { name: String, other: String },
@@ -382,11 +397,7 @@ impl SyncedFiles {
                 limit: kind.max_bytes(),
             });
         }
-        if !kind.accepts_content(bytes) {
-            return Err(SyncedFileError::InvalidContent {
-                name: name.to_owned(),
-            });
-        }
+        let prefixes = kind.check_content(name, bytes)?;
         // `64500.cidr` beside `AS64500.cidr`, or `pl.cidr` beside `PL.cidr`, names one set twice,
         // which stops every reload and the next start.
         if let Some(key) = kind.set_key(name)
@@ -404,9 +415,7 @@ impl SyncedFiles {
                 other,
             });
         }
-        if kind.is_ip_set()
-            && let Some(prefixes) =
-                crate::ipset::cidr_list_prefixes(&String::from_utf8_lossy(bytes))
+        if let Some(prefixes) = prefixes
             && !crate::ipset::upload_within_node_budget(&path, prefixes)
         {
             return Err(SyncedFileError::NodeBudget {
@@ -791,6 +800,37 @@ mod tests {
         assert_eq!(
             files.read(FileKind::Malicious, "drop.cidr").expect("read"),
             b"192.0.2.0/24\n"
+        );
+    }
+
+    #[test]
+    fn a_feed_sized_list_passes_where_an_upload_would_not() {
+        let (_tmp, files) = files();
+        let lines = crate::ipset::MAX_SET_PREFIXES + 1;
+        let mut list = String::with_capacity(lines * 16);
+        for index in 0..lines {
+            let index = u32::try_from(index).expect("fits");
+            let [_, b, c, d] = index.to_be_bytes();
+            list.push_str(&format!("10.{b}.{c}.{d}\n"));
+        }
+        assert_eq!(crate::ipset::cidr_list_prefixes(&list), None);
+
+        files
+            .write(FileKind::Malicious, "bitwire_inbound.cidr", list.as_bytes())
+            .expect("a feed's size");
+
+        let cost = crate::ipset::range_cover_len(
+            "0.0.0.1".parse().expect("ip"),
+            "255.255.255.254".parse().expect("ip"),
+        )
+        .expect("cost");
+        let over = "0.0.0.1-255.255.255.254\n".repeat(MAX_FEED_PREFIXES / cost + 1);
+        let err = files
+            .write(FileKind::Malicious, "over.cidr", over.as_bytes())
+            .expect_err("past a feed's size");
+        assert!(
+            matches!(err, SyncedFileError::TooManyPrefixes { .. }),
+            "{err}"
         );
     }
 

@@ -83,6 +83,8 @@ impl ApiState {
                 .as_ref()
                 .map(|held| held.scopes.clone())
                 .unwrap_or_default(),
+            features: vec![crate::cluster::wire::FEATURE_DOMAIN_SCOPES.to_string()],
+            version: Some(env!("CARGO_PKG_VERSION").to_string()),
         })
     }
 
@@ -120,8 +122,11 @@ impl ApiState {
         if offered.is_some() || current.cluster.accept.is_some() {
             let offered = offered.unwrap_or_else(|| SyncScope::ALL.into_iter().collect());
             let source = param("source").unwrap_or_else(|| "unnamed".to_string());
+            let overrides = param("domain_scopes")
+                .map(|raw| crate::cluster::scopes::parse_domain_scopes(&raw))
+                .unwrap_or_default();
             return self
-                .put_scoped(&edit, pushed, &current, &offered, &source)
+                .put_scoped(&edit, pushed, &current, &offered, &overrides, &source)
                 .await;
         }
         let merged = pushed.for_node(&current);
@@ -156,12 +161,22 @@ impl ApiState {
         pushed: DitchConfig,
         current: &Arc<DitchConfig>,
         offered: &BTreeSet<SyncScope>,
+        overrides: &crate::cluster::scopes::DomainScopes,
         source: &str,
     ) -> Result<ConfigReply, Refusal> {
         use crate::cluster::scopes::{HeldPush, SyncState};
 
         let accepted = crate::cluster::scopes::accepted(current);
         let effective: BTreeSet<SyncScope> = offered.intersection(&accepted).copied().collect();
+        let overrides: crate::cluster::scopes::DomainScopes = overrides
+            .iter()
+            .map(|(domain, own)| {
+                (
+                    domain.clone(),
+                    own.intersection(&accepted).copied().collect(),
+                )
+            })
+            .collect();
         let path = self.context.layout.cluster_sync_file();
         let mut state = SyncState::load(&path);
         let local_paths = current.cluster.local_paths.clone();
@@ -174,9 +189,10 @@ impl ApiState {
 
         let mut changed = false;
         if !apply.is_empty() {
-            let merged =
-                crate::cluster::scopes::apply(current, &pushed, &apply, &mut state, source)
-                    .map_err(Refusal::unprocessable)?;
+            let merged = crate::cluster::scopes::apply(
+                current, &pushed, &apply, &overrides, &mut state, source,
+            )
+            .map_err(Refusal::unprocessable)?;
             if config_fingerprint(&merged).map_err(Refusal::internal)?
                 != config_fingerprint(current).map_err(Refusal::internal)?
                 || merged.notifications != current.notifications
@@ -189,11 +205,13 @@ impl ApiState {
         }
         state.source = Some(source.to_string());
         state.last_push_unix = crate::challenge::unix_now();
+        state.offered = Some(effective.clone());
         state.held = (!held.is_empty()).then(|| HeldPush {
             received_unix: state.last_push_unix,
             source: source.to_string(),
             scopes: held.iter().copied().collect(),
             config: pushed,
+            domain_scopes: overrides.clone(),
         });
         let saved = state.clone();
         let target = path.clone();

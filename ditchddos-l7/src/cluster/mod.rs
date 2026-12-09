@@ -1,5 +1,6 @@
 mod client;
 pub(crate) mod files;
+pub mod join;
 mod manager;
 pub mod scopes;
 mod tls;

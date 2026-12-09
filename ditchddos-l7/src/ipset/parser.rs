@@ -76,6 +76,23 @@ pub fn cidr_list_acceptable(content: &str) -> bool {
 /// The prefixes an acceptable list expands to, or `None` for one [`cidr_list_acceptable`] refuses.
 #[must_use]
 pub fn cidr_list_prefixes(content: &str) -> Option<usize> {
+    match check_cidr_list(content, MAX_SET_PREFIXES) {
+        CidrListCheck::Fits(prefixes) => Some(prefixes),
+        CidrListCheck::NoValidEntries | CidrListCheck::TooManyPrefixes => None,
+    }
+}
+
+/// What [`check_cidr_list`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CidrListCheck {
+    Fits(usize),
+    NoValidEntries,
+    TooManyPrefixes,
+}
+
+/// [`cidr_list_prefixes`] with the limit given and the reason of a refusal.
+#[must_use]
+pub fn check_cidr_list(content: &str, limit: usize) -> CidrListCheck {
     let (mut prefixes, mut valid, mut invalid) = (0usize, false, false);
     for line in content.strip_prefix('\u{feff}').unwrap_or(content).lines() {
         match classify_cidr_line(line) {
@@ -90,11 +107,15 @@ pub fn cidr_list_prefixes(content: &str) -> Option<usize> {
             }
             CidrLine::Invalid(_) => invalid = true,
         }
-        if prefixes > MAX_SET_PREFIXES {
-            return None;
+        if prefixes > limit {
+            return CidrListCheck::TooManyPrefixes;
         }
     }
-    (valid || !invalid).then_some(prefixes)
+    if valid || !invalid {
+        CidrListCheck::Fits(prefixes)
+    } else {
+        CidrListCheck::NoValidEntries
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

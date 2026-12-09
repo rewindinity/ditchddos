@@ -198,6 +198,9 @@ fn run_cluster(args: &CliArgs, action: &ditchddos_l7::cli::ClusterCommand) -> Ex
 
     let path = args.config_path();
     let layout = DirectoryLayout::with_config_path(args.base_dir(), &path);
+    if let ClusterCommand::Join { token } = action {
+        return run_cluster_join(&layout, token.as_deref());
+    }
     let file = layout.cluster_sync_file();
     let mut state = SyncState::load(&file);
     let promoted = match action {
@@ -220,7 +223,7 @@ fn run_cluster(args: &CliArgs, action: &ditchddos_l7::cli::ClusterCommand) -> Ex
             return ExitCode::SUCCESS;
         }
         ClusterCommand::Promote => true,
-        ClusterCommand::Demote => false,
+        ClusterCommand::Demote | ClusterCommand::Join { .. } => false,
     };
     state.promoted = promoted;
     match state.save(&file) {
@@ -233,6 +236,70 @@ fn run_cluster(args: &CliArgs, action: &ditchddos_l7::cli::ClusterCommand) -> Ex
         }
         Err(err) => {
             eprintln!("{}: {err}", file.display());
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_cluster_join(layout: &DirectoryLayout, token: Option<&str>) -> ExitCode {
+    use ditchddos_l7::cluster::join::{self, JoinToken};
+    use std::io::Read as _;
+
+    let raw = match token {
+        Some(token) => token.to_owned(),
+        None => {
+            let mut text = String::new();
+            if let Err(err) = std::io::stdin().take(1 << 20).read_to_string(&mut text) {
+                eprintln!("cannot read the join token: {err}");
+                return ExitCode::FAILURE;
+            }
+            text
+        }
+    };
+    let outcome = (|| {
+        let token = JoinToken::decode(&raw, ditchddos_l7::challenge::unix_now())?;
+        let path = layout.config_file();
+        let mut config = if path.exists() {
+            ConfigEngine::read_file(path).map_err(|err| err.to_string())?
+        } else {
+            return Err(format!(
+                "`{}` does not exist: install and set up this node first",
+                path.display()
+            ));
+        };
+        layout.ensure_directories().map_err(|err| err.to_string())?;
+        let joined = join::apply(&mut config, layout.base_dir(), &token)?;
+        ditchddos_l7::config_check::validate_config(&config)?;
+        ConfigEngine::write_file(path, &config).map_err(|err| err.to_string())?;
+        if config.database_config_url.is_some() {
+            eprintln!(
+                "This node reads its configuration from PostgreSQL: save the cluster section there \
+                 too, or the next start restores the old one."
+            );
+        }
+        Ok((joined, config.setup_completed))
+    })();
+    match outcome {
+        Ok((joined, set_up)) => {
+            println!(
+                "This node now takes pushes from {} on {}.",
+                joined.source, joined.bind
+            );
+            if joined.accept_set {
+                println!(
+                    "It takes every scope; the panel of {} chooses what it sends.",
+                    joined.source
+                );
+            }
+            println!("Domains added on this node stay its own.");
+            if !set_up {
+                println!("Finish the first-run setup of this node as well.");
+            }
+            println!("Restart the service to apply it: sudo systemctl restart ditchddos");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("cluster join: {err}");
             ExitCode::FAILURE
         }
     }

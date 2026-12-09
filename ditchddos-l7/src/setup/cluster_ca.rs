@@ -149,6 +149,115 @@ pub(crate) fn generate(base: &Path, worker_hosts: &[String]) -> Result<ClusterFi
     })
 }
 
+const CA_CERT: &str = "ca.pem";
+const CA_KEY: &str = "ca.key";
+const PANEL_STEM: &str = "panel-client";
+
+fn read(base: &Path, relative: &Path) -> Option<String> {
+    std::fs::read_to_string(base.join(relative)).ok()
+}
+
+/// Whether `tls` is the pair and CA that [`ensure_managed`] keeps, so that the panel can issue
+/// certificates for more nodes.
+pub(crate) fn is_managed(tls: &ClusterTlsConfig, base: &Path) -> bool {
+    let dir = PathBuf::from(CLUSTER_DIR);
+    tls.ca_path.as_deref() == Some(dir.join(CA_CERT).as_path())
+        && tls.cert_path.as_deref() == Some(dir.join(format!("{PANEL_STEM}.pem")).as_path())
+        && tls.key_path.as_deref() == Some(dir.join(format!("{PANEL_STEM}.key")).as_path())
+        && base.join(&dir).join(CA_KEY).is_file()
+}
+
+fn load_issuer(base: &Path) -> Result<Option<(String, Issuer<'static, KeyPair>)>, String> {
+    let dir = PathBuf::from(CLUSTER_DIR);
+    let (Some(ca_pem), Some(key_pem)) = (
+        read(base, &dir.join(CA_CERT)),
+        read(base, &dir.join(CA_KEY)),
+    ) else {
+        return Ok(None);
+    };
+    let key = KeyPair::from_pem(&key_pem).map_err(|err| format!("{CA_KEY}: {err}"))?;
+    let issuer =
+        Issuer::from_ca_cert_pem(&ca_pem, key).map_err(|err| format!("{CA_CERT}: {err}"))?;
+    Ok(Some((ca_pem, issuer)))
+}
+
+fn leaf(
+    issuer: &Issuer<'_, KeyPair>,
+    common_name: &str,
+    names: Vec<String>,
+    usage: ExtendedKeyUsagePurpose,
+) -> Result<(String, String), String> {
+    let mut params = CertificateParams::new(names).map_err(|err| err.to_string())?;
+    params
+        .distinguished_name
+        .push(DnType::CommonName, common_name);
+    params.extended_key_usages = vec![usage];
+    validity(&mut params, LEAF_VALID_DAYS);
+    let key = KeyPair::generate().map_err(|err| err.to_string())?;
+    let cert = params
+        .signed_by(&key, issuer)
+        .map_err(|err| err.to_string())?;
+    Ok((cert.pem(), key.serialize_pem()))
+}
+
+/// The cluster CA under `certs/cluster/` and this node's client pair, made where missing. Returns
+/// the settings for `cluster.tls` on this node.
+pub(crate) fn ensure_managed(base: &Path) -> Result<ClusterTlsConfig, String> {
+    let dir = PathBuf::from(CLUSTER_DIR);
+    let client = (
+        dir.join(format!("{PANEL_STEM}.pem")),
+        dir.join(format!("{PANEL_STEM}.key")),
+    );
+    let managed = ClusterTlsConfig {
+        cert_path: Some(client.0.clone()),
+        key_path: Some(client.1.clone()),
+        ca_path: Some(dir.join(CA_CERT)),
+    };
+    let issuer = match load_issuer(base)? {
+        Some((_, issuer)) => issuer,
+        None => {
+            generate(base, &[])?;
+            return Ok(managed);
+        }
+    };
+    if !base.join(&client.0).is_file() || !base.join(&client.1).is_file() {
+        let (cert, key) = leaf(
+            &issuer,
+            "DitchDDoS panel-client",
+            vec!["ditchddos-panel".to_string()],
+            ExtendedKeyUsagePurpose::ClientAuth,
+        )?;
+        write(base, &client.0, &cert)?;
+        write(base, &client.1, &key)?;
+    }
+    Ok(managed)
+}
+
+/// What a joining node needs, in memory only: its key never rests on this node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NodePair {
+    pub ca_pem: String,
+    pub cert_pem: String,
+    pub key_pem: String,
+}
+
+/// A server certificate for `host`, signed by the CA that [`ensure_managed`] keeps.
+pub(crate) fn issue_node(base: &Path, host: &str) -> Result<NodePair, String> {
+    let (ca_pem, issuer) =
+        load_issuer(base)?.ok_or_else(|| "the cluster CA has not been made yet".to_string())?;
+    let (cert_pem, key_pem) = leaf(
+        &issuer,
+        &format!("DitchDDoS worker-{}", file_stem(host)),
+        vec![host.to_string()],
+        ExtendedKeyUsagePurpose::ServerAuth,
+    )?;
+    Ok(NodePair {
+        ca_pem,
+        cert_pem,
+        key_pem,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -232,6 +341,47 @@ mod tests {
             None,
             "which one is ambiguous"
         );
+    }
+
+    #[test]
+    fn the_managed_ca_issues_nodes_that_the_panel_trusts() {
+        let tmp = TempDir::new().expect("tempdir");
+        let tls = ensure_managed(tmp.path()).expect("made");
+        assert!(is_managed(&tls, tmp.path()));
+        let ca = std::fs::read(tmp.path().join(CLUSTER_DIR).join(CA_CERT)).expect("ca");
+        assert_eq!(ensure_managed(tmp.path()).expect("kept"), tls);
+        assert_eq!(
+            std::fs::read(tmp.path().join(CLUSTER_DIR).join(CA_CERT)).expect("ca"),
+            ca,
+            "the CA stays"
+        );
+
+        let pair = issue_node(tmp.path(), "10.0.0.2").expect("issued");
+        assert_eq!(pair.ca_pem.as_bytes(), ca.as_slice());
+        let node = TempDir::new().expect("node");
+        let dir = node.path().join(CLUSTER_DIR);
+        std::fs::create_dir_all(&dir).expect("dir");
+        for (name, pem) in [
+            ("ca.pem", &pair.ca_pem),
+            ("n.pem", &pair.cert_pem),
+            ("n.key", &pair.key_pem),
+        ] {
+            std::fs::write(dir.join(name), pem).expect("write");
+        }
+        let mut worker = DitchConfig::default();
+        worker.cluster.api_bind = "0.0.0.0:9443".to_string();
+        worker.cluster.tls = Some(ClusterTlsConfig {
+            cert_path: Some(PathBuf::from(CLUSTER_DIR).join("n.pem")),
+            key_path: Some(PathBuf::from(CLUSTER_DIR).join("n.key")),
+            ca_path: Some(PathBuf::from(CLUSTER_DIR).join("ca.pem")),
+        });
+        check_cluster_config(&worker, node.path(), OperatingMode::WafOnly).expect("worker side");
+
+        let custom = ClusterTlsConfig {
+            ca_path: Some("mine/ca.pem".into()),
+            ..tls
+        };
+        assert!(!is_managed(&custom, tmp.path()));
     }
 
     #[test]

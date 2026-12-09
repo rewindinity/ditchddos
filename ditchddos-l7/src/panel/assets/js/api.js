@@ -191,6 +191,11 @@ export const api = {
   updateJa4: (fingerprints) => request("PUT", "settings/ja4", { json: { fingerprints } }),
 
   nodeSettings: () => request("GET", "settings/node"),
+  cluster: () => request("GET", "cluster"),
+  addClusterNode: (node) => request("POST", "cluster/nodes", { json: node }),
+  updateClusterNode: (profile) => request("PUT", "cluster/nodes", { json: profile }),
+  removeClusterNode: (node) => request("DELETE", `cluster/nodes?node=${encodeURIComponent(node)}`),
+  clusterSyncNow: () => request("POST", "cluster/sync-now"),
   syncState: () => request("GET", "cluster/sync"),
   promoteNode: (promoted) => request("POST", `cluster/sync/${promoted ? "promote" : "demote"}`),
   acceptHeldPush: (scopes) => request("POST", "cluster/sync/held", { json: { scopes } }),

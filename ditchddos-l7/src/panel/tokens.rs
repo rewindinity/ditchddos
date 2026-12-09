@@ -266,8 +266,10 @@ pub(super) fn requirement(method: &Method, parts: &[&str], uri: &Uri) -> Require
         ("PUT", ["settings", "panel" | "cluster" | "identity"])
         | ("POST", ["settings", "cluster", "rotate-key"])
         | ("POST", ["cluster", "sync", "promote" | "demote" | "held"])
-        | ("DELETE", ["cluster", "sync", "held"]) => Needs(System, Write),
-        ("GET", ["cluster", "sync" | "preview"]) => Needs(System, Read),
+        | ("DELETE", ["cluster", "sync", "held"])
+        | ("POST" | "PUT" | "DELETE", ["cluster", "nodes"])
+        | ("POST", ["cluster", "sync-now"]) => Needs(System, Write),
+        ("GET", ["cluster"] | ["cluster", "sync" | "preview"]) => Needs(System, Read),
 
         // Restore points and unredacted exports carry every secret of the node.
         ("GET", ["backup", "config" | "archive"] | ["domains", _, "export"]) if unredacted() => {
