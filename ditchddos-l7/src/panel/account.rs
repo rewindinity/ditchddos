@@ -180,6 +180,20 @@ impl Panel {
         self.require_password(change.password).await?;
         let username = change.username.trim().to_owned();
         self.edit_config(move |config| {
+            // Sign-in looks the name up among the users first, so a shared name would lock the
+            // admin out.
+            let wanted = username.to_lowercase();
+            if let Some(user) = config
+                .panel
+                .users
+                .iter()
+                .find(|user| user.username.to_lowercase() == wanted)
+            {
+                return Err(Refusal::new(
+                    StatusCode::CONFLICT,
+                    format!("the name {} belongs to a panel user", user.username),
+                ));
+            }
             config.panel.admin_username = username;
             Ok(())
         })

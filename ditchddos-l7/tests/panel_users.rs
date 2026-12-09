@@ -262,3 +262,126 @@ async fn a_user_changes_their_own_password_and_signs_in_again() {
     assert_eq!(status, StatusCode::OK);
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_restore_checks_what_an_edit_of_the_domain_checks() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (server, admin_password) = start(&tmp).await;
+    let addr = server.local_addr();
+    let (mut admin, _) = signed_in(addr, "admin", &admin_password).await;
+    let (status, body) = admin
+        .send(
+            Method::POST,
+            "/api/account/users",
+            &json!({
+                "username": "carol", "password": "carol-pass-1234",
+                "permissions": { "domains": "write" }, "domains": ["a.example"],
+                "admin_password": admin_password,
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (mut carol, _) = signed_in(addr, "carol", "carol-pass-1234").await;
+
+    let export = |domain: Value| json!({ "ditchddos_domain": 1, "domain": domain });
+    let restore = "/api/domains/a.example/restore/apply";
+
+    // An address-checked monitor lets the Uptime sets pass XDP on the whole node.
+    let (status, body) = carol
+        .send(
+            Method::POST,
+            restore,
+            &export(json!({
+                "domain": "a.example",
+                "mode": { "type": "proxy", "backend_url": "http://127.0.0.1:9" },
+                "tls": { "mode": "none" },
+                "uptime_monitor": { "enabled": true, "verify_mode": "ip_only" },
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    // The node's own metrics listener is no backend.
+    let metrics_port = DitchConfig::default()
+        .metrics
+        .bind
+        .parse::<SocketAddr>()
+        .expect("metrics bind")
+        .port();
+    let (status, body) = carol
+        .send(
+            Method::POST,
+            restore,
+            &export(json!({
+                "domain": "a.example",
+                "mode": { "type": "proxy", "backend_url": format!("http://127.0.0.1:{metrics_port}") },
+                "tls": { "mode": "none" },
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+    // Without the certificates area, and for anyone with another domain's files, the
+    // certificate setting stays.
+    let other_pair = json!({ "mode": "custom", "cert_path": "b.example.pem",
+                             "key_path": "b.example.key" });
+    let (mut reader, _) = signed_in(addr, "admin", &admin_password).await;
+    for client in [&mut carol, &mut admin] {
+        let (status, body) = client
+            .send(
+                Method::POST,
+                restore,
+                &export(json!({
+                    "domain": "a.example",
+                    "mode": { "type": "proxy", "backend_url": "http://127.0.0.1:9" },
+                    "tls": other_pair,
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let warnings = serde_json::from_str::<Value>(&body).expect("json")["warnings"].clone();
+        assert_eq!(warnings.as_array().map(Vec::len), Some(1), "{body}");
+        let (_, exported) = reader
+            .send(Method::GET, "/api/domains/a.example/export", &Value::Null)
+            .await;
+        let exported: Value = serde_json::from_str(&exported).expect("json");
+        assert_eq!(exported["domain"]["tls"]["mode"], "none", "{exported}");
+    }
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn names_stay_apart_and_networks_do_not_reveal_a_password() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (server, admin_password) = start(&tmp).await;
+    let addr = server.local_addr();
+    let (mut admin, _) = signed_in(addr, "admin", &admin_password).await;
+    let (status, body) = admin
+        .send(
+            Method::POST,
+            "/api/account/users",
+            &json!({
+                "username": "dave", "password": "dave-pass-12345",
+                "permissions": { "stats": "read" }, "networks": ["203.0.113.0/24"],
+                "admin_password": admin_password,
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // The right password from outside their networks is answered as a wrong one.
+    let (_, right) = signed_in(addr, "dave", "dave-pass-12345").await;
+    let (_, wrong) = signed_in(addr, "dave", "not-the-password").await;
+    assert_eq!(right, StatusCode::UNAUTHORIZED);
+    assert_eq!(right, wrong);
+
+    let (status, body) = admin
+        .send(
+            Method::PUT,
+            "/api/account/username",
+            &json!({ "username": "DAVE", "password": admin_password }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    server.shutdown().await;
+}

@@ -1,7 +1,7 @@
 use super::Panel;
 use super::api::{
-    DomainView, MAX_JSON_BYTES, NodeOutcome, check_domain, config_body, domain_revision,
-    domain_view, download, find_domain_index, json_body, outcomes, query_param,
+    DomainView, MAX_JSON_BYTES, NodeOutcome, certificate_file_stem, check_domain, config_body,
+    domain_revision, domain_view, download, find_domain_index, json_body, outcomes, query_param,
 };
 use super::tokens::TokenGrant;
 use crate::cluster::FileKind;
@@ -66,22 +66,80 @@ fn may_set_certificate(grant: Option<&TokenGrant>) -> bool {
     })
 }
 
-/// A custom pair the panel sets must be files uploaded to `certs/custom/`, not any path on the
-/// node. A pair already stored as it is may stay.
+/// Whether `tls` names the pair an upload for `domain` writes to `certs/custom/`. Every domain's
+/// uploads share that directory, so a bare file name alone could name another domain's key.
+pub(super) fn own_certificate_files(tls: &crate::config::TlsCertConfig, domain: &str) -> bool {
+    let stem = certificate_file_stem(domain);
+    tls.custom_files()
+        .is_some_and(|[cert, key]| cert == format!("{stem}.pem") && key == format!("{stem}.key"))
+}
+
+/// A custom pair the panel sets must be the domain's own upload in `certs/custom/`, not any path
+/// on the node nor another domain's pair. A pair already stored as it is may stay.
 fn check_certificate_files(
     tls: &crate::config::TlsCertConfig,
     current: Option<&crate::config::TlsCertConfig>,
+    domain: &str,
 ) -> Result<(), Refusal> {
     if current == Some(tls)
         || !matches!(tls, crate::config::TlsCertConfig::Custom { .. })
-        || tls.custom_files().is_some()
+        || own_certificate_files(tls, domain)
     {
         return Ok(());
+    }
+    if tls.custom_files().is_some() {
+        return Err(Refusal::unprocessable(
+            "those certificate files belong to another domain; upload this domain's own pair to \
+             PUT /api/domains/{name}/certificate",
+        ));
     }
     Err(Refusal::unprocessable(
         "a custom certificate is set by uploading it: send it as `certificate` with a new domain, \
          or to PUT /api/domains/{name}/certificate; until then use tls mode `none` or `acme`",
     ))
+}
+
+/// What a caller may change on a domain beyond the domain area itself.
+#[derive(Clone, Copy)]
+pub(super) struct DomainRights {
+    certificate: bool,
+    trust_monitors: bool,
+}
+
+impl DomainRights {
+    pub(super) fn of(grant: Option<&TokenGrant>) -> Self {
+        Self {
+            certificate: may_set_certificate(grant),
+            trust_monitors: may_trust_monitors(grant),
+        }
+    }
+
+    pub(super) fn certificate(self) -> bool {
+        self.certificate
+    }
+}
+
+/// Stores `domain` in place of the one at `index`, or as a new one, with every check an edit of
+/// the domain makes. Edits and restores both come through here, so neither reaches what the other
+/// refuses.
+pub(super) fn place_domain(
+    config: &mut DitchConfig,
+    index: Option<usize>,
+    mut domain: DomainConfig,
+    rights: DomainRights,
+) -> Result<(), Refusal> {
+    let current_tls = index.map(|index| config.domains[index].tls.clone());
+    if !rights.certificate {
+        domain.tls = current_tls.clone().unwrap_or_default();
+    }
+    check_certificate_files(&domain.tls, current_tls.as_ref(), &domain.domain)?;
+    check_domain(&domain, config, index)?;
+    let trusted_before = crate::xdp::monitors_pass_by_address(config);
+    match index {
+        Some(index) => config.domains[index] = domain,
+        None => config.domains.push(domain),
+    }
+    refuse_new_monitor_trust(trusted_before, config, rights.trust_monitors)
 }
 
 fn outside_token(grant: Option<&TokenGrant>, domain: &str) -> Result<(), Refusal> {
@@ -147,15 +205,16 @@ impl Panel {
                 }
             }
             (&Method::POST, ["domains", name, "restore", action @ ("preview" | "apply")]) => {
+                let rights = DomainRights::of(grant);
                 let source = match query_param(req.uri(), "point") {
                     Some(point) => self.read_restore_point(&point).await.map(Bytes::from),
                     None => read_body(req.into_body(), super::backup::MAX_IMPORT_BYTES).await,
                 };
                 match source {
                     Ok(source) if *action == "preview" => {
-                        reply(self.preview_domain_restore(name, source).await)
+                        reply(self.preview_domain_restore(name, source, rights).await)
                     }
-                    Ok(source) => reply(self.apply_domain_restore(name, source).await),
+                    Ok(source) => reply(self.apply_domain_restore(name, source, rights).await),
                     Err(refused) => reply(Err::<(), _>(refused)),
                 }
             }
@@ -224,18 +283,11 @@ impl Panel {
                 sync_to_workers: false,
             };
         }
-        check_certificate_files(&domain.tls, None)?;
-        let may_trust = may_trust_monitors(grant);
+        let rights = DomainRights::of(grant);
 
         let created = domain.clone();
-        self.edit_config(move |config| {
-            check_domain(&domain, config, None)?;
-            let trusted_before = crate::xdp::monitors_pass_by_address(config);
-            config.domains.push(domain);
-            refuse_new_monitor_trust(trusted_before, config, may_trust)?;
-            Ok(())
-        })
-        .await?;
+        self.edit_config(move |config| place_domain(config, None, domain, rights))
+            .await?;
         domain_view(&created, None)
     }
 
@@ -255,17 +307,12 @@ impl Panel {
         replacement.domain = normalize_domain(&replacement.domain).into_owned();
         outside_token(grant, &replacement.domain)?;
 
-        let may_set_certificate = may_set_certificate(grant);
-        let may_trust = may_trust_monitors(grant);
+        let rights = DomainRights::of(grant);
         let mut stored = None;
         let result = &mut stored;
         self.edit_config(move |config| {
             let index = find_domain_index(config, name)?;
             let current = &config.domains[index];
-            if !may_set_certificate {
-                replacement.tls = current.tls.clone();
-            }
-            check_certificate_files(&replacement.tls, Some(&current.tls))?;
             if let Some(revision) = &update.revision
                 && *revision != domain_revision(current)?
             {
@@ -298,11 +345,8 @@ impl Panel {
                 }
             }
 
-            check_domain(&replacement, config, Some(index))?;
-            let trusted_before = crate::xdp::monitors_pass_by_address(config);
-            config.domains[index] = replacement.clone();
-            refuse_new_monitor_trust(trusted_before, config, may_trust)?;
-            *result = Some(replacement);
+            place_domain(config, Some(index), replacement, rights)?;
+            *result = Some(config.domains[index].clone());
             Ok(())
         })
         .await?;

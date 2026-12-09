@@ -34,6 +34,9 @@ static ROOMS: LazyLock<DashMap<String, Arc<Room>>> = LazyLock::new(DashMap::new)
 struct Room {
     /// Admitted visitors and when each was last seen, in milliseconds.
     active: DashMap<u64, u64>,
+    /// Tickets that have been let in, until their cookie expires (in seconds). A ticket admits
+    /// once: replayed, or handed to others, it would take a new place every time.
+    consumed: DashMap<u64, u64>,
     counted: AtomicUsize,
     /// The ticket the next new visitor gets; tickets start at 1.
     next_ticket: AtomicU64,
@@ -124,6 +127,8 @@ impl Room {
         {
             let since = now_ms.saturating_sub(settings.session_secs.saturating_mul(1000));
             self.active.retain(|_, seen| *seen >= since);
+            let now = now_ms / 1000;
+            self.consumed.retain(|_, expires| *expires > now);
             self.counted.store(self.active.len(), Ordering::Release);
         }
         self.counted.load(Ordering::Acquire)
@@ -168,6 +173,15 @@ impl Room {
         }
     }
 
+    /// Marks a ticket as let in; false when it was already, as by a replay racing this one. Past
+    /// the cap the ticket is let in unmarked, as the room cannot hold more.
+    fn consume(&self, ticket: u64, expires: u64) -> bool {
+        if self.consumed.len() >= MAX_TRACKED {
+            return true;
+        }
+        self.consumed.insert(ticket, expires).is_none()
+    }
+
     fn decide(
         &self,
         pass: Option<Pass>,
@@ -201,16 +215,22 @@ impl Room {
         let issued = self.next_ticket.load(Ordering::Acquire).saturating_sub(1);
 
         let held = match pass {
-            Some(Pass::Ticket { ticket, expires }) if expires > now && ticket <= issued => {
-                Some(ticket)
+            Some(Pass::Ticket { ticket, expires })
+                if expires > now && ticket <= issued && !self.consumed.contains_key(&ticket) =>
+            {
+                Some((ticket, expires))
             }
             _ => None,
         };
-        if let Some(ticket) = held {
+        if let Some((ticket, _)) = held {
             self.window_min.fetch_min(ticket, Ordering::AcqRel);
         }
         match held {
-            Some(ticket) if ticket <= upto.saturating_add(free) && free > 0 => {
+            Some((ticket, expires))
+                if ticket <= upto.saturating_add(free)
+                    && free > 0
+                    && self.consume(ticket, expires) =>
+            {
                 self.admitted_upto.fetch_max(ticket, Ordering::AcqRel);
                 let id = new_id();
                 self.admit(id, now_ms);
@@ -218,7 +238,7 @@ impl Room {
                     cookie: Some(enter(id)),
                 }
             }
-            Some(ticket) => Decision::Wait {
+            Some((ticket, _)) => Decision::Wait {
                 ticket,
                 ahead: ahead(ticket, upto, free),
                 cookie: None,
@@ -252,12 +272,16 @@ struct Signer {
 }
 
 impl Signer {
-    fn new(secret: &str, domain: &str) -> Self {
-        let mut material = Vec::with_capacity(secret.len() + domain.len() + 24);
+    /// `network` is the client's network as [`client_network`] gives it, so a pass works only near
+    /// where it was handed out and cannot be shared with a fleet of clients elsewhere.
+    fn new(secret: &str, domain: &str, network: &[u8]) -> Self {
+        let mut material = Vec::with_capacity(secret.len() + domain.len() + network.len() + 26);
         material.extend_from_slice(b"ditchddos waiting room\0");
         material.extend_from_slice(secret.as_bytes());
         material.push(0);
         material.extend_from_slice(domain.as_bytes());
+        material.push(0);
+        material.extend_from_slice(network);
         Self {
             key: hmac::Key::new(hmac::HMAC_SHA256, &material),
         }
@@ -335,6 +359,19 @@ fn unix_now_ms() -> u64 {
         })
 }
 
+/// A /16 for IPv4 and a /32 for IPv6: wide enough that a phone moving between addresses of its
+/// carrier keeps its place, narrow enough that a pass does not travel across networks.
+fn client_network(ip: std::net::IpAddr) -> Vec<u8> {
+    match ip.to_canonical() {
+        std::net::IpAddr::V4(v4) => v4.octets()[..2].to_vec(),
+        std::net::IpAddr::V6(v6) => {
+            let mut network = vec![6];
+            network.extend_from_slice(&v6.octets()[..4]);
+            network
+        }
+    }
+}
+
 fn random_id() -> u64 {
     let mut bytes = [0u8; 8];
     if ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut bytes).is_err() {
@@ -345,16 +382,20 @@ fn random_id() -> u64 {
 
 /// Whether this request must pass through the room at all.
 #[must_use]
-pub fn applies(domain: &DomainConfig, path: &str) -> bool {
+pub fn applies(domain: &DomainConfig, uri: &http::Uri) -> bool {
     let room = &domain.waiting_room;
-    room.enabled
-        && !room.exempt_paths.iter().any(|prefix| {
-            let prefix = prefix.trim().trim_end_matches('/');
-            !prefix.is_empty()
-                && path
-                    .strip_prefix(prefix)
-                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-        })
+    if !room.enabled {
+        return false;
+    }
+    // As the backend resolves it, so `/exempt/../checkout` is not exempt.
+    let path = crate::waf::RequestPath::parse(uri).normalized;
+    !room.exempt_paths.iter().any(|prefix| {
+        let prefix = prefix.trim().trim_end_matches('/');
+        !prefix.is_empty()
+            && path
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    })
 }
 
 pub fn validate_waiting_room(room: &WaitingRoomConfig, domain: &str) -> Result<(), String> {
@@ -390,7 +431,11 @@ pub(crate) fn check(
     domain: &DomainConfig,
 ) -> Outcome {
     let settings = &domain.waiting_room;
-    let signer = Signer::new(&ctx.config().server_secret_key, &domain.domain);
+    let signer = Signer::new(
+        &ctx.config().server_secret_key,
+        &domain.domain,
+        &client_network(ctx.client_ip()),
+    );
     let pass = cookie_value(req.headers(), COOKIE_NAME).and_then(|value| signer.read(value));
     let room = Room::get(&domain.domain);
     let secure = ctx.connection().is_encrypted();
@@ -617,16 +662,63 @@ mod tests {
     }
 
     #[test]
+    fn a_ticket_admits_once() {
+        let room = fresh();
+        let limits = settings(1);
+        let mut ids = 0;
+        let mut id = || {
+            ids += 1;
+            ids
+        };
+        let t = 1_000_000;
+        room.decide(None, t, &limits, &mut id);
+        let waiting = room.decide(None, t, &limits, &mut id);
+        let ticket = cookie(&waiting);
+        assert!(matches!(ticket, Some(Pass::Ticket { .. })));
+
+        // The first visitor leaves; the ticket gets its place.
+        let later = t + 66_000 + PRUNE_EVERY_MS;
+        assert!(matches!(
+            room.decide(ticket, later, &limits, &mut id),
+            Decision::Enter { cookie: Some(_) }
+        ));
+
+        // The same ticket again, by its holder or anyone they gave it to, waits at the back.
+        let replay = room.decide(ticket, later + 1, &limits, &mut id);
+        assert!(
+            matches!(replay, Decision::Wait { ticket: 2, .. }),
+            "{replay:?}"
+        );
+    }
+
+    #[test]
     fn passes_are_signed_per_domain() {
-        let signer = Signer::new("secret", "a.example.com");
+        let net = client_network("198.51.100.7".parse().expect("ip"));
+        let signer = Signer::new("secret", "a.example.com", &net);
         let pass = Pass::Ticket {
             ticket: 12,
             expires: 99,
         };
         let written = signer.write(pass);
         assert_eq!(signer.read(&written), Some(pass));
-        assert_eq!(Signer::new("secret", "b.example.com").read(&written), None);
-        assert_eq!(Signer::new("other", "a.example.com").read(&written), None);
+        assert_eq!(
+            Signer::new("secret", "b.example.com", &net).read(&written),
+            None
+        );
+        assert_eq!(
+            Signer::new("other", "a.example.com", &net).read(&written),
+            None
+        );
+        let near = client_network("198.51.7.1".parse().expect("ip"));
+        assert_eq!(
+            Signer::new("secret", "a.example.com", &near).read(&written),
+            Some(pass)
+        );
+        let away = client_network("203.0.113.7".parse().expect("ip"));
+        assert_eq!(
+            Signer::new("secret", "a.example.com", &away).read(&written),
+            None
+        );
         assert_eq!(signer.read(&written.replacen("12", "1", 1)), None);
         assert_eq!(signer.read("a.1.2"), None);
     }
@@ -639,11 +731,17 @@ mod tests {
             "waiting_room": { "enabled": true, "exempt_paths": ["/api/", "/health"] }
         }))
         .expect("domain");
+        let applies =
+            |domain: &DomainConfig, path: &str| applies(domain, &path.parse().expect("uri"));
         assert!(applies(&domain, "/"));
         assert!(!applies(&domain, "/api"));
         assert!(!applies(&domain, "/api/orders"));
         assert!(applies(&domain, "/apiary"));
         assert!(!applies(&domain, "/health"));
+        assert!(applies(&domain, "/api/../checkout"));
+        assert!(applies(&domain, "/api/%2e%2e/checkout"));
+        assert!(applies(&domain, "/health/..;/checkout"));
+        assert!(!applies(&domain, "/%61pi/orders"));
         domain.waiting_room.enabled = false;
         assert!(!applies(&domain, "/"));
     }

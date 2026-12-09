@@ -11,6 +11,10 @@ the panel) before updating.
   A worker on an older release ignores these keys with a warning: it would send every path to the
   domain's main backends, answer no redirect and queue nobody. Update every worker before you use
   them. Decoys take `tarpit_secs` (off by default), which an older worker ignores the same way.
+- To v0.0.4: a domain saved or restored through the panel may name only its own uploaded
+  certificate pair (`certs/custom/<domain>.pem` and `.key`), no longer another domain's. A domain
+  that already points at other files keeps working as long as its certificate setting is left as
+  it is; upload its own pair before you change it.
 - To v0.0.4: every TLS connection of the node offers the post-quantum hybrid key exchange
   X25519MLKEM768 first (`listeners.post_quantum`, on by default; turn it off under Settings,
   Listeners and restart). Clients and workers without it get X25519 as before. Browsers that use it

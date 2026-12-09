@@ -557,16 +557,34 @@ impl ReverseProxy {
     }
 }
 
+/// What a decoded path must escape again before it goes into a URI.
+const PATH_ESCAPES: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
+    .add(b' ')
+    .add(b'"')
+    .add(b'#')
+    .add(b'%')
+    .add(b'<')
+    .add(b'>')
+    .add(b'?')
+    .add(b'\\')
+    .add(b'^')
+    .add(b'`')
+    .add(b'{')
+    .add(b'|')
+    .add(b'}');
+
 /// The request's URI with a route's prefix taken off the path, keeping the query. The prefix was
 /// matched against the normalized path, so a raw path that does not start with it (one that spells
-/// the prefix with escapes) is forwarded as its normalized form.
+/// the prefix with escapes) is forwarded as its normalized form, escaped again: a decoded `%3F` or
+/// `%23` must not become the query or fragment the backend reads.
 fn strip_route_prefix(uri: &http::Uri, strip: usize) -> Option<http::Uri> {
     let raw = uri.path();
     let normalized = crate::waf::RequestPath::parse(uri).normalized;
     let prefix = normalized.get(..strip)?;
-    let rest = raw
-        .strip_prefix(prefix)
-        .map_or_else(|| normalized[strip..].to_string(), str::to_string);
+    let rest = raw.strip_prefix(prefix).map_or_else(
+        || percent_encoding::utf8_percent_encode(&normalized[strip..], PATH_ESCAPES).to_string(),
+        str::to_string,
+    );
     let path = if rest.is_empty() {
         "/".to_string()
     } else {
@@ -1402,5 +1420,10 @@ mod route_prefix_tests {
         assert_eq!(strip("/api", 4), "/");
         assert_eq!(strip("/api/", 4), "/");
         assert_eq!(strip("/%61pi/users", 4), "/users");
+        assert_eq!(
+            strip("/%61pi/admin%3Fx=1%23f?q=2", 4),
+            "/admin%3Fx=1%23f?q=2"
+        );
+        assert_eq!(strip("/%61pi/a%20b%25c", 4), "/a%20b%25c");
     }
 }

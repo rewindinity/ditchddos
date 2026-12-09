@@ -466,7 +466,7 @@ impl DefaultL7Handler {
         let mut room_pass = None;
         if let Some(domain) = ctx.domain()
             && !whitelisted
-            && crate::waiting_room::applies(domain, req.uri().path())
+            && crate::waiting_room::applies(domain, req.uri())
             && !ctx.runtime().is_admin(ctx.client_ip())
         {
             match crate::waiting_room::check(&req, &ctx, domain) {

@@ -211,11 +211,14 @@ impl Panel {
         user_agent: &str,
     ) -> ApiResponse {
         let bound = user_credential(user);
+        // An address outside their networks gets the answer a wrong password gets, after the same
+        // hashing, so it cannot tell when it guessed right.
+        let admitted = super::tokens::TokenGrant::for_user(user).admits(client);
         match self
             .verify_against(&self.hashing, Some(user.password_hash.clone()), password)
             .await
         {
-            Ok(true) if !user.disabled => {}
+            Ok(true) if !user.disabled && admitted => {}
             Ok(_) => {
                 self.throttle.record_failure(client, now);
                 self.activity.record(
@@ -229,13 +232,6 @@ impl Panel {
                 )));
             }
             Err(refusal) => return reply(Err::<(), _>(refusal)),
-        }
-        let grant = super::tokens::TokenGrant::for_user(user);
-        if !grant.admits(client) {
-            return reply(Err::<(), _>(Refusal::new(
-                StatusCode::FORBIDDEN,
-                "this user may not sign in from your address",
-            )));
         }
         self.throttle.clear(client);
         self.begin_session(

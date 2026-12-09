@@ -288,11 +288,15 @@ wait.
 | `max_active` | `500` | Visitors inside at once, on each node |
 | `session_secs` | `300` | A visitor's place inside is freed this long after their last request (10 to 86400) |
 | `refresh_secs` | `15` | How often the queue page checks again (5 to 300), also sent as `Retry-After` |
-| `exempt_paths` | `[]` | Prefixes that never wait, such as an API or health checks |
+| `exempt_paths` | `[]` | Prefixes that never wait, such as an API or health checks. They are matched against the path as the WAF normalizes it, so `/api/../checkout` waits |
 
 A request that does not accept HTML gets `503` with `Retry-After` and a line of text instead of the
 page. Each node counts its own visitors and keeps its queue in memory: behind several nodes the
 limit applies per node, and a restart lets everyone in again.
+
+The cookie works only from the network it was given to (the same IPv4 /16 or IPv6 /32), so one
+visitor's place cannot be handed to clients elsewhere. A ticket lets its holder in once: shown
+again after that, it gets a new place at the back of the queue.
 
 ## `GET /api/domains/{name}/export`
 

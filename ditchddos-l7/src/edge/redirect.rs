@@ -156,8 +156,18 @@ impl Rule {
             target.push('?');
             target.push_str(query);
         }
+        // What the client sent must not turn a local target into `//host` or `/\\host`, which
+        // browsers follow to another site. A rule meant for another site names it in `to`.
+        if !is_network_path(&self.to) && is_network_path(&target) {
+            target = format!("/{}", target.trim_start_matches(['/', '\\']));
+        }
         Some(target)
     }
+}
+
+fn is_network_path(location: &str) -> bool {
+    let mut bytes = location.bytes();
+    bytes.next() == Some(b'/') && matches!(bytes.next(), Some(b'/' | b'\\'))
 }
 
 /// `to` plus what followed the prefix, with one slash between them.
@@ -222,6 +232,25 @@ mod tests {
                     .to_string(),
             )
         })
+    }
+
+    #[test]
+    fn a_local_target_never_becomes_another_site() {
+        let rules = redirects(vec![
+            rule("/old", RouteMatch::Prefix, "/"),
+            rule("^/re(/.*)$", RouteMatch::Regex, "/$1"),
+        ]);
+        let at = |uri| location(&rules, uri).map(|(_, to)| to);
+        assert_eq!(at("/old//evil.com"), Some("/evil.com".to_string()));
+        assert_eq!(at("/old///evil.com?x=1"), Some("/evil.com?x=1".to_string()));
+        assert_eq!(at("/old/a"), Some("/a".to_string()));
+        assert_eq!(at("/re/evil.com"), Some("/evil.com".to_string()));
+
+        let cdn = redirects(vec![rule("/cdn", RouteMatch::Prefix, "//cdn.example.com/")]);
+        assert_eq!(
+            location(&cdn, "/cdn/x").map(|(_, to)| to),
+            Some("//cdn.example.com/x".to_string())
+        );
     }
 
     #[test]

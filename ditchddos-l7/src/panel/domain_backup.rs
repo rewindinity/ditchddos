@@ -3,8 +3,9 @@
 use super::Panel;
 use super::activity::{Change, config_changes};
 use super::api::{find_domain_index, refuse_unknown_keys};
+use super::domains::{DomainRights, own_certificate_files, place_domain};
 use super::secrets::{redact, restore};
-use crate::config::{DitchConfig, DomainConfig, TlsCertConfig, normalize_domain};
+use crate::config::{DomainConfig, TlsCertConfig, normalize_domain};
 use crate::server::admin::Refusal;
 use bytes::Bytes;
 use serde::Serialize;
@@ -83,7 +84,8 @@ impl Panel {
         &self,
         name: &str,
         source: Bytes,
-    ) -> Result<(DitchConfig, DomainRestore), Refusal> {
+        rights: DomainRights,
+    ) -> Result<(DomainConfig, DomainRestore), Refusal> {
         let bytes = if source.starts_with(&[0x1f, 0x8b]) {
             tokio::task::spawn_blocking(move || super::backup::unpack_import(&source))
                 .await
@@ -110,23 +112,35 @@ impl Panel {
         let existing = find_domain_index(&next, &wanted).ok();
         let mut warnings = Vec::new();
         let current_tls = existing.map(|index| next.domains[index].tls.clone());
-        if matches!(domain.tls, TlsCertConfig::Custom { .. })
-            && current_tls.as_ref() != Some(&domain.tls)
-            && domain.tls.custom_files().is_none()
-        {
-            domain.tls = current_tls.unwrap_or(TlsCertConfig::NoCertificate);
-            warnings.push(
-                "the backup's certificate files are not on this node; the domain keeps its \
-                 current certificate setting until you upload one"
-                    .to_string(),
-            );
+        if current_tls.as_ref() != Some(&domain.tls) {
+            if !rights.certificate() {
+                warnings.push(
+                    "the backup's certificate setting is left out: it needs the certificates \
+                     area with write access"
+                        .to_string(),
+                );
+            } else if matches!(domain.tls, TlsCertConfig::Custom { .. })
+                && !own_certificate_files(&domain.tls, &wanted)
+            {
+                // Another node's files, or another domain's pair (as in a copy), are not this
+                // domain's certificate.
+                domain.tls = current_tls.unwrap_or(TlsCertConfig::NoCertificate);
+                warnings.push(
+                    "the backup's certificate files are not this domain's upload on this node; \
+                     the domain keeps its current certificate setting until you upload one"
+                        .to_string(),
+                );
+            }
         }
-        match existing {
-            Some(index) => next.domains[index] = domain,
-            None => next.domains.push(domain),
-        }
+        place_domain(&mut next, existing, domain, rights)?;
         restore(&mut next, &current);
         crate::config_check::validate_config(&next).map_err(Refusal::unprocessable)?;
+        let restored = next
+            .domains
+            .iter()
+            .find(|domain| domain.domain == wanted)
+            .cloned()
+            .ok_or_else(|| Refusal::internal("the restored domain went missing"))?;
         let report = DomainRestore {
             domain: wanted,
             copied_from,
@@ -134,36 +148,31 @@ impl Panel {
             changes: config_changes(&current, &next),
             warnings,
         };
-        Ok((next, report))
+        Ok((restored, report))
     }
 
     pub(super) async fn preview_domain_restore(
         &self,
         name: &str,
         source: Bytes,
+        rights: DomainRights,
     ) -> Result<DomainRestore, Refusal> {
-        Ok(self.restored(name, source).await?.1)
+        Ok(self.restored(name, source, rights).await?.1)
     }
 
     pub(super) async fn apply_domain_restore(
         &self,
         name: &str,
         source: Bytes,
+        rights: DomainRights,
     ) -> Result<DomainRestore, Refusal> {
-        let (next, report) = self.restored(name, source).await?;
-        let restored = next
-            .domains
-            .iter()
-            .find(|domain| domain.domain == report.domain)
-            .cloned()
-            .ok_or_else(|| Refusal::internal("the restored domain went missing"))?;
+        let (restored, report) = self.restored(name, source, rights).await?;
         let note = format!("Restored {} from a backup", report.domain);
+        // Checked again on the configuration it lands in, which may have changed since the
+        // preview above was built.
         self.edit_config_noted(Some(note), move |config| {
-            match find_domain_index(config, &restored.domain) {
-                Ok(index) => config.domains[index] = restored,
-                Err(_) => config.domains.push(restored),
-            }
-            Ok(())
+            let index = find_domain_index(config, &restored.domain).ok();
+            place_domain(config, index, restored, rights)
         })
         .await?;
         self.context.manager.request_sync();

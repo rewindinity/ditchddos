@@ -9,7 +9,8 @@ mkdirSync(out, { recursive: true });
 const PASSWORD = "audit-panel-password-123";
 const issues = [];
 // Known and reported: /api/logs answers 409 while telemetry is off (prod-audit.md PA-12).
-const KNOWN = [/409 GET .*\/api\/logs\?/, /status of 409 \(Conflict\)/];
+// Over HTTP/2 Chromium has no reason phrase to print, so the console line ends in "409 ()".
+const KNOWN = [/409 GET .*\/api\/logs\?/, /status of 409 \((Conflict)?\)/];
 const note = (kind, text) => {
   if (KNOWN.some((pattern) => pattern.test(text))) { console.log(`known ${kind}: ${text}`); return; }
   issues.push({ kind, text });

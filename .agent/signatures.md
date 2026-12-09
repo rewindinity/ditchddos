@@ -2053,18 +2053,18 @@ L233 impl ReverseProxy
   L254 async fn forward(&self, mut req: Request<ReqBody>, ctx: &RequestContext) -> Response<RespBody>
   L538 (crate) async fn probe_backend(&self, target: &ParsedBackendTarget, probe: &BackendProbe) -> Result<StatusCode, ProxyError>
   L546 (crate) fn targets(&self, domain: &str, config: &ProxyConfig) -> Result<Vec<ParsedBackendTarget>, ProxyError>
-L582 (crate) async fn probe_target(pool: &UpstreamPool, target: &ParsedBackendTarget, probe: &BackendProbe) -> Result<StatusCode, ProxyError>
-L630 impl RequestHandler for ReverseProxy
-L734 (crate) fn apply_forwarding_headers(headers: &mut HeaderMap, client: &ClientAddress, is_encrypted: bool, client_host: Option<HeaderValue>, passed: &[String])
-L785 (crate) fn client_host_value<B>(req: &Request<B>, routed_host: &str) -> Option<HeaderValue>
-L798 (crate) fn set_upstream_host(headers: &mut HeaderMap, host: Option<&HeaderValue>)
-L805 (crate) fn strip_host_port(raw: &str) -> Option<&str>
-L853 (crate) fn extract_client_host<'a, B>(req: &'a Request<B>, routed_host: &'a str) -> Cow<'a, str>
-L880 (crate) fn strip_hop_by_hop_headers(headers: &mut HeaderMap)
-L893 (crate) fn strip_hop_by_hop_headers_preserving_upgrade(headers: &mut HeaderMap)
-L942 (crate) fn headers_contain_token(headers: &HeaderMap, header_name: &HeaderName, expected_ascii_token: &str) -> bool
-L955 (crate) fn early_rejection_response(status: StatusCode, message: &'static str, req_version: Version, close_http1_stream: bool) -> Response<RespBody>
-L1014 (crate) fn map_proxy_error_response(err: &ProxyError) -> Response<RespBody>
+L600 (crate) async fn probe_target(pool: &UpstreamPool, target: &ParsedBackendTarget, probe: &BackendProbe) -> Result<StatusCode, ProxyError>
+L648 impl RequestHandler for ReverseProxy
+L752 (crate) fn apply_forwarding_headers(headers: &mut HeaderMap, client: &ClientAddress, is_encrypted: bool, client_host: Option<HeaderValue>, passed: &[String])
+L803 (crate) fn client_host_value<B>(req: &Request<B>, routed_host: &str) -> Option<HeaderValue>
+L816 (crate) fn set_upstream_host(headers: &mut HeaderMap, host: Option<&HeaderValue>)
+L823 (crate) fn strip_host_port(raw: &str) -> Option<&str>
+L871 (crate) fn extract_client_host<'a, B>(req: &'a Request<B>, routed_host: &'a str) -> Cow<'a, str>
+L898 (crate) fn strip_hop_by_hop_headers(headers: &mut HeaderMap)
+L911 (crate) fn strip_hop_by_hop_headers_preserving_upgrade(headers: &mut HeaderMap)
+L960 (crate) fn headers_contain_token(headers: &HeaderMap, header_name: &HeaderName, expected_ascii_token: &str) -> bool
+L973 (crate) fn early_rejection_response(status: StatusCode, message: &'static str, req_version: Version, close_http1_stream: bool) -> Response<RespBody>
+L1032 (crate) fn map_proxy_error_response(err: &ProxyError) -> Response<RespBody>
 
 ### ditchddos-l7/src/proxy/pool.rs
 L33 const DEFAULT_POOL_MAX_IDLE_PER_ORIGIN: usize
@@ -3116,10 +3116,10 @@ L248 impl WafDecision
 
 ### ditchddos-l7/src/waiting_room.rs
 L23 const COOKIE_NAME: &str
-L70 (crate) enum Outcome
-L348 fn applies(domain: &DomainConfig, path: &str) -> bool
-L360 fn validate_waiting_room(room: &WaitingRoomConfig, domain: &str) -> Result<(), String>
-L387 (crate) fn check(req: &Request<ReqBody>, ctx: &RequestContext, domain: &DomainConfig) -> Outcome
+L73 (crate) enum Outcome
+L385 fn applies(domain: &DomainConfig, uri: &http::Uri) -> bool
+L401 fn validate_waiting_room(room: &WaitingRoomConfig, domain: &str) -> Result<(), String>
+L428 (crate) fn check(req: &Request<ReqBody>, ctx: &RequestContext, domain: &DomainConfig) -> Outcome
 
 ### ditchddos-l7/src/xdp/capture.rs
 L18 const CAPTURE_BYTES: u32
@@ -4018,7 +4018,7 @@ L3258 int main(int argc, char **argv)
 - ditchddos-l7/tests/panel_protocols.rs: 3
 - ditchddos-l7/tests/panel_reports.rs: 1
 - ditchddos-l7/tests/panel_tls_account.rs: 6
-- ditchddos-l7/tests/panel_users.rs: 2
+- ditchddos-l7/tests/panel_users.rs: 4
 - ditchddos-l7/tests/postgres_tls.rs: 3, 4 ignored
 - ditchddos-l7/tests/pow_challenge.rs: 25
 - ditchddos-l7/tests/quic_xdp.rs: 1, 2 ignored
