@@ -105,6 +105,7 @@ function inspector(name) {
 export async function render(root, { domain: name }) {
   const items = inspector(name);
   const cleanup = await domainEditor(root, name, {
+    scopes: ["domains"],
     view: "cache",
     title: t("Cache & uptime"),
     intro: t("What is cached and for how long, and how uptime monitors are answered without reaching the backend."),

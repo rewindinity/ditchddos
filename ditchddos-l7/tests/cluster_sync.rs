@@ -2641,3 +2641,128 @@ async fn checking_a_node_names_the_step_that_fails() {
     assert!(last.detail.contains("rejected the API key"), "{last:?}");
     assert!(panel.manager.diagnose("http://127.0.0.1:1").await.is_none());
 }
+
+#[tokio::test]
+async fn a_ready_node_gets_the_missing_domains_takes_the_shared_ones_and_keeps_its_own() {
+    use ditchddos_l7::config::SyncScope;
+    let (de, pl) = edge_pair(&SyncScope::ALL, &SyncScope::ALL).await;
+    assert_eq!(
+        backend_of(&de.engine.snapshot(), "shop.example"),
+        "http://10.9.0.2:8080"
+    );
+
+    let statuses = pl.sync().await;
+    let status = status_of(&statuses, &de);
+    assert!(status.in_sync, "{status:?}");
+    let after = de.engine.snapshot();
+    assert_eq!(
+        backend_of(&after, "blog.example"),
+        "http://10.8.0.3:8080",
+        "added"
+    );
+    assert_eq!(
+        backend_of(&after, "shop.example"),
+        "http://10.8.0.2:8080",
+        "taken"
+    );
+    let shop = after.find_domain("shop.example").expect("shop");
+    assert_eq!(shop.waf.full_drop_ban_secs, 4_321);
+    assert_eq!(
+        shop.limits.max_request_body_size, 7_777,
+        "a local path stays"
+    );
+    assert_eq!(
+        backend_of(&after, "de-only.example"),
+        "http://10.9.0.9:8080",
+        "kept"
+    );
+}
+
+#[tokio::test]
+async fn a_removed_node_is_disconnected_and_keeps_or_drops_what_it_got() {
+    use ditchddos_l7::config::SyncScope::{Domains, Waf};
+    for remove_domains in [false, true] {
+        let (de, pl) = edge_pair(&[Domains, Waf], &[Domains, Waf]).await;
+        assert!(status_of(&pl.sync().await, &de).in_sync);
+        assert!(de.state().await.features.iter().any(|f| f == "leave"));
+
+        pl.manager
+            .leave(&de.url, remove_domains)
+            .await
+            .expect("a node of this cluster")
+            .expect("left");
+        let after = de.engine.snapshot();
+        assert!(after.cluster.accept.is_none());
+        assert!(!de.layout.cluster_sync_file().exists());
+        assert!(after.find_domain("de-only.example").is_some());
+        assert!(
+            after.find_domain("shop.example").is_some(),
+            "it had it before"
+        );
+        assert_eq!(
+            after.find_domain("blog.example").is_some(),
+            !remove_domains,
+            "sent from the source"
+        );
+        assert!(
+            pl.manager
+                .leave("http://localhost:1", false)
+                .await
+                .is_none()
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_cluster_moves_to_a_new_ca_without_a_restart() {
+    let authority = Authority::new("cluster ca");
+    let worker = Worker::start_with(
+        "edge-1",
+        |config, dir| {
+            let cluster = dir.join("certs/cluster");
+            fs::create_dir_all(&cluster).expect("dir");
+            authority.write_to(&cluster, "join-ca");
+            authority.issue(&cluster, "join-node", &["localhost"]);
+            config.cluster.tls = Some(ClusterTlsConfig {
+                cert_path: Some(PathBuf::from("certs/cluster/join-node.pem")),
+                key_path: Some(PathBuf::from("certs/cluster/join-node.key")),
+                ca_path: Some(PathBuf::from("certs/cluster/join-ca.pem")),
+            });
+        },
+        "https",
+    )
+    .await;
+    let panel = Panel::new(&[&worker]);
+    let cluster = panel.tmp.path().join("certs/cluster");
+    fs::create_dir_all(&cluster).expect("dir");
+    authority.write_to(&cluster, "ca");
+    fs::write(cluster.join("ca.key"), authority.key.serialize_pem()).expect("ca key");
+    authority.issue(&cluster, "panel-client", &["ditchddos-panel"]);
+    panel.edit(|config| {
+        config.cluster.tls = Some(ClusterTlsConfig {
+            cert_path: Some(PathBuf::from("certs/cluster/panel-client.pem")),
+            key_path: Some(PathBuf::from("certs/cluster/panel-client.key")),
+            ca_path: Some(PathBuf::from("certs/cluster/ca.pem")),
+        });
+    });
+    assert!(status_of(&panel.sync().await, &worker).in_sync);
+
+    let rotation = panel.manager.rotate_ca(false).await;
+    assert!(rotation.switched, "{rotation:?}");
+    assert!(rotation.skipped.is_empty());
+    assert!(
+        rotation.nodes.iter().all(|node| node.result.is_ok()),
+        "{rotation:?}"
+    );
+    let new_ca = fs::read_to_string(cluster.join("ca.pem")).expect("ca");
+    assert_ne!(new_ca, authority.pem);
+    assert!(!cluster.join("ca-next.pem").exists());
+    let trusted =
+        fs::read_to_string(worker.tmp.path().join("certs/cluster/join-ca.pem")).expect("worker ca");
+    assert_eq!(trusted.trim(), new_ca.trim(), "the old CA is dropped");
+
+    panel.edit(|config| config.domains[0].waf.full_drop_ban_secs = 99);
+    let statuses = panel.sync().await;
+    let status = status_of(&statuses, &worker);
+    assert!(status.in_sync && status.reachable, "{status:?}");
+}

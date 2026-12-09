@@ -76,6 +76,7 @@ function backupSection(name) {
 
 export async function render(root, { domain: name }) {
   return domainEditor(root, name, {
+    scopes: ["domains"],
     view: "settings",
     title: t("Settings"),
     intro: t("This domain's name, whether it is protected, its Under Attack behavior, and removal."),

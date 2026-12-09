@@ -19,11 +19,27 @@ export const SCOPES = [
   ["telemetry", t("Statistics database")],
 ];
 
+// What each scope means in practice, under its name in the picker.
+const SCOPE_HINTS = {
+  domains: t("The domain list and everything about a domain that no other kind covers"),
+  domain_backends: t("Where each domain sends its traffic; leave it out when the nodes reach the backends at other addresses"),
+  waf: t("Each domain's rules and filters, scan protection, bot lists"),
+  under_attack: t("When Under Attack mode turns on; the switch itself stays on each node"),
+  certificates: t("Uploaded and Let's Encrypt certificates; the node then renews none of them itself"),
+  sets_custom: t("IP lists you upload"),
+  sets_feeds: t("Which feeds to fetch; each node fetches them itself"),
+  sets_geo_asn: t("Country and AS selections"),
+  bans: t("Addresses banned by hand, and threat reporting"),
+  alerts: t("Where alerts go: Discord, ntfy, email"),
+  xdp: t("Packet filter settings"),
+  telemetry: t("Where statistics are written"),
+};
+
 const SCOPE_NAMES = Object.fromEntries(SCOPES);
 export const scopeName = (scope) => SCOPE_NAMES[scope] ?? scope;
 
 /** Checkboxes for the scopes in `chosen`, which is changed in place. */
-export function scopePicker(chosen, label) {
+export function scopePicker(chosen, label, onChange = () => {}) {
   return el(
     "fieldset.scope-picker",
     el("legend", label),
@@ -37,9 +53,10 @@ export function scopePicker(chosen, label) {
             const at = chosen.indexOf(scope);
             if (event.target.checked && at < 0) chosen.push(scope);
             if (!event.target.checked && at >= 0) chosen.splice(at, 1);
+            onChange();
           },
         }),
-        name,
+        el("span", name, SCOPE_HINTS[scope] ? el("span.hint.scope-hint", SCOPE_HINTS[scope]) : ""),
       ),
     ),
   );

@@ -19,7 +19,7 @@ impl Book {
             .retain(|node, _| reports.iter().any(|(reported, _)| reported == node));
         for (node, report) in reports {
             let health = self.nodes.entry(node.clone()).or_default();
-            let name = escape_markdown(node, 200);
+            let name = escape_markdown(&config.cluster.display_name(node), 200);
             match report {
                 Err(error) => {
                     health.unreachable_polls += 1;
@@ -164,7 +164,7 @@ impl Book {
             let Some(health) = self.nodes.get_mut(&status.url) else {
                 continue;
             };
-            let name = escape_markdown(&status.url, 200);
+            let name = escape_markdown(&config.cluster.display_name(&status.url), 200);
             if status.in_sync {
                 health.out_of_sync_since = None;
                 if std::mem::take(&mut health.out_of_sync) {
@@ -218,13 +218,7 @@ impl Book {
             let Some(health) = self.nodes.get_mut(&status.url) else {
                 continue;
             };
-            let label = config
-                .cluster
-                .peers
-                .get(&status.url)
-                .and_then(|peer| peer.name.clone())
-                .unwrap_or_else(|| status.url.clone());
-            let name = escape_markdown(&label, 200);
+            let name = escape_markdown(&config.cluster.display_name(&status.url), 200);
 
             let held: Vec<String> = status
                 .scopes

@@ -114,6 +114,7 @@ export async function render(root, { domain: name }) {
   }
   drawStatus();
   return domainEditor(root, name, {
+    scopes: ["certificates"],
     view: "ssl",
     title: "SSL/TLS",
     intro: t("The certificate visitors see, the TLS versions offered, and how the backend is reached."),

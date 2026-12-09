@@ -302,8 +302,26 @@ impl Panel {
     pub(super) async fn remove_cluster_node(
         &self,
         url: &str,
+        disconnect: Option<bool>,
     ) -> Result<serde_json::Value, Refusal> {
         let url = url.trim().to_owned();
+        // The node first: once removed here, this panel no longer has its key to ask it.
+        if let Some(remove_domains) = disconnect {
+            match self.context.manager.leave(&url, remove_domains).await {
+                None => {
+                    return Err(Refusal::not_found(format!(
+                        "{url} is not a node of this cluster"
+                    )));
+                }
+                Some(Err(err)) => {
+                    return Err(Refusal::new(
+                        StatusCode::BAD_GATEWAY,
+                        format!("the node did not leave: {err}"),
+                    ));
+                }
+                Some(Ok(())) => {}
+            }
+        }
         self.edit_config(|config| {
             let cluster = &mut config.cluster;
             if !cluster.worker_nodes.contains(&url) {
@@ -350,6 +368,25 @@ impl Panel {
             .await
     }
 
+    pub(super) async fn rotate_cluster_ca(
+        &self,
+        force: bool,
+    ) -> Result<serde_json::Value, Refusal> {
+        let _serialized = self.config_edits.lock().await;
+        let outcome = self.context.manager.rotate_ca(force).await;
+        drop(_serialized);
+        self.activity.record(
+            ActivityKind::ApiKey,
+            if outcome.switched {
+                "Moved the cluster to a new CA"
+            } else {
+                "A cluster CA rotation did not happen"
+            },
+            Vec::new(),
+        );
+        serde_json::to_value(outcome).map_err(Refusal::internal)
+    }
+
     pub(super) async fn cluster_sync_now(&self) -> Result<serde_json::Value, Refusal> {
         self.context.manager.request_sync();
         self.activity
@@ -377,9 +414,18 @@ impl Panel {
             },
             (&Method::DELETE, ["cluster", "nodes"]) => {
                 let node = query_param(req.uri(), "node").unwrap_or_default();
-                reply(self.remove_cluster_node(&node).await)
+                let disconnect = match query_param(req.uri(), "disconnect").as_deref() {
+                    Some("keep") => Some(false),
+                    Some("remove") => Some(true),
+                    _ => None,
+                };
+                reply(self.remove_cluster_node(&node, disconnect).await)
             }
             (&Method::POST, ["cluster", "sync-now"]) => reply(self.cluster_sync_now().await),
+            (&Method::POST, ["cluster", "rotate-ca"]) => {
+                let force = query_param(req.uri(), "force").as_deref() == Some("1");
+                reply(self.rotate_cluster_ca(force).await)
+            }
             (&Method::POST, ["cluster", "nodes", "check"]) => {
                 let node = query_param(req.uri(), "node").unwrap_or_default();
                 reply(self.check_cluster_node(&node).await)

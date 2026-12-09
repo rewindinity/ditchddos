@@ -144,6 +144,7 @@ function errorPagesSection(view, touch, context) {
 export async function render(root, { domain: name }) {
   const settings = await api.nodeSettings().catch(() => null);
   return domainEditor(root, name, {
+    scopes: ["domain_backends", "domains"],
     view: "endpoint",
     title: t("Endpoint"),
     intro: t("Where this domain's traffic goes, how clients reach it, and what refused visitors see."),

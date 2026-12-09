@@ -171,17 +171,26 @@ pub(crate) fn is_managed(tls: &ClusterTlsConfig, base: &Path) -> bool {
         && base.join(&dir).join(CA_KEY).is_file()
 }
 
+const NEXT_CERT: &str = "ca-next.pem";
+const NEXT_KEY: &str = "ca-next.key";
+
 fn load_issuer(base: &Path) -> Result<Option<(String, Issuer<'static, KeyPair>)>, String> {
+    load_issuer_from(base, CA_CERT, CA_KEY)
+}
+
+fn load_issuer_from(
+    base: &Path,
+    cert: &str,
+    key: &str,
+) -> Result<Option<(String, Issuer<'static, KeyPair>)>, String> {
     let dir = PathBuf::from(CLUSTER_DIR);
-    let (Some(ca_pem), Some(key_pem)) = (
-        read(base, &dir.join(CA_CERT)),
-        read(base, &dir.join(CA_KEY)),
-    ) else {
+    let (Some(ca_pem), Some(key_pem)) = (read(base, &dir.join(cert)), read(base, &dir.join(key)))
+    else {
         return Ok(None);
     };
-    let key = KeyPair::from_pem(&key_pem).map_err(|err| format!("{CA_KEY}: {err}"))?;
+    let key_pair = KeyPair::from_pem(&key_pem).map_err(|err| format!("{key}: {err}"))?;
     let issuer =
-        Issuer::from_ca_cert_pem(&ca_pem, key).map_err(|err| format!("{CA_CERT}: {err}"))?;
+        Issuer::from_ca_cert_pem(&ca_pem, key_pair).map_err(|err| format!("{cert}: {err}"))?;
     Ok(Some((ca_pem, issuer)))
 }
 
@@ -265,6 +274,82 @@ pub(crate) fn renew_panel_client(
     write(base, &dir.join(format!("{PANEL_STEM}.key")), &key)?;
     write(base, &cert_path, &cert)?;
     Ok(true)
+}
+
+/// A CA certificate and its key, valid for [`CA_VALID_DAYS`].
+fn new_ca() -> Result<(String, String), String> {
+    let mut params = CertificateParams::new(Vec::new()).map_err(|err| err.to_string())?;
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    params
+        .distinguished_name
+        .push(DnType::CommonName, "DitchDDoS cluster CA");
+    validity(&mut params, CA_VALID_DAYS);
+    let key = KeyPair::generate().map_err(|err| err.to_string())?;
+    let cert = params.self_signed(&key).map_err(|err| err.to_string())?;
+    Ok((cert.pem(), key.serialize_pem()))
+}
+
+/// The CA a rotation moves to, next to the one in use. While it is there, this panel trusts node
+/// certificates from either.
+pub(crate) fn begin_ca_rotation(base: &Path) -> Result<(), String> {
+    let dir = PathBuf::from(CLUSTER_DIR);
+    let (cert, key) = new_ca()?;
+    write(base, &dir.join(NEXT_KEY), &key)?;
+    write(base, &dir.join(NEXT_CERT), &cert)
+}
+
+pub(crate) fn abort_ca_rotation(base: &Path) {
+    let dir = base.join(CLUSTER_DIR);
+    for name in [NEXT_CERT, NEXT_KEY] {
+        let _ = std::fs::remove_file(dir.join(name));
+    }
+}
+
+/// The PEM of the CA in use, or of the one a rotation moves to.
+pub(crate) fn ca_pem(base: &Path, next: bool) -> Option<String> {
+    read(
+        base,
+        &PathBuf::from(CLUSTER_DIR).join(if next { NEXT_CERT } else { CA_CERT }),
+    )
+}
+
+/// [`issue_node`] from the CA a rotation moves to.
+pub(crate) fn issue_node_next(base: &Path, host: &str) -> Result<NodePair, String> {
+    let (ca_pem, issuer) = load_issuer_from(base, NEXT_CERT, NEXT_KEY)?
+        .ok_or_else(|| "no CA rotation is under way".to_string())?;
+    let (cert_pem, key_pem) = leaf(
+        &issuer,
+        &format!("DitchDDoS worker-{}", file_stem(host)),
+        vec![host.to_string()],
+        ExtendedKeyUsagePurpose::ServerAuth,
+    )?;
+    Ok(NodePair {
+        ca_pem,
+        cert_pem,
+        key_pem,
+    })
+}
+
+/// Makes the new CA the one in use, with a client certificate of this panel from it.
+pub(crate) fn finish_ca_rotation(base: &Path) -> Result<(), String> {
+    let dir = PathBuf::from(CLUSTER_DIR);
+    let (_, issuer) = load_issuer_from(base, NEXT_CERT, NEXT_KEY)?
+        .ok_or_else(|| "no CA rotation is under way".to_string())?;
+    let (cert, key) = leaf(
+        &issuer,
+        "DitchDDoS panel-client",
+        vec!["ditchddos-panel".to_string()],
+        ExtendedKeyUsagePurpose::ClientAuth,
+    )?;
+    write(base, &dir.join(format!("{PANEL_STEM}.key")), &key)?;
+    write(base, &dir.join(format!("{PANEL_STEM}.pem")), &cert)?;
+    let rename = |from: &str, to: &str| {
+        std::fs::rename(base.join(&dir).join(from), base.join(&dir).join(to))
+            .map_err(|err| format!("cannot move `{from}` to `{to}`: {err}"))
+    };
+    rename(NEXT_KEY, CA_KEY)?;
+    rename(NEXT_CERT, CA_CERT)
 }
 
 /// What a joining node needs, in memory only: its key never rests on this node.

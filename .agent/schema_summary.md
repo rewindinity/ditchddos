@@ -91,13 +91,14 @@ DELETE  /api/presets/manual -> flush_manual (bans.rs L361)
 DELETE  /api/presets/{preset} -> flush_preset (bans.rs L362)
 GET     /api/certificates -> certificates (certificates.rs L289)
 GET     /api/tls -> certificate_overview (certificates.rs L290)
-GET     /api/cluster -> cluster_overview (cluster.rs L369)
-POST    /api/cluster/nodes -> add_cluster_node (cluster.rs L370)
-PUT     /api/cluster/nodes -> update_cluster_node (cluster.rs L374)
-DELETE  /api/cluster/nodes -> remove_cluster_node (cluster.rs L378)
-POST    /api/cluster/sync-now -> cluster_sync_now (cluster.rs L382)
-POST    /api/cluster/nodes/check -> check_cluster_node (cluster.rs L383)
-POST    /api/cluster/nodes/rotate-key -> rotate_cluster_node_key (cluster.rs L387)
+GET     /api/cluster -> cluster_overview (cluster.rs L403)
+POST    /api/cluster/nodes -> add_cluster_node (cluster.rs L404)
+PUT     /api/cluster/nodes -> update_cluster_node (cluster.rs L408)
+DELETE  /api/cluster/nodes -> remove_cluster_node (cluster.rs L412)
+POST    /api/cluster/sync-now -> cluster_sync_now (cluster.rs L421)
+POST    /api/cluster/rotate-ca -> rotate_cluster_ca (cluster.rs L422)
+POST    /api/cluster/nodes/check -> check_cluster_node (cluster.rs L426)
+POST    /api/cluster/nodes/rotate-key -> rotate_cluster_node_key (cluster.rs L430)
 GET     /api/domains -> domains (domains.rs L165)
 GET     /api/domains/{name} -> domain (domains.rs L166)
 POST    /api/domains -> create_domain (domains.rs L167)
@@ -116,25 +117,25 @@ POST    /api/domains/{name}/restore/{action} -> read_restore_point (domains.rs L
 GET     /api/upstreams -> upstreams (domains.rs L221)
 PUT     /api/domains/{name}/tls -> update_tls_policy (domains.rs L222)
 POST    /api/edge/check -> check_edge (editors.rs L160)
-GET     /api/feeds -> feeds_view (feeds.rs L889)
-PUT     /api/feeds -> save_feeds (feeds.rs L890)
-POST    /api/feeds/schedule-preview -> schedule_preview (feeds.rs L894)
-POST    /api/feeds/{name}/update -> update_feed (feeds.rs L898)
-POST    /api/feeds/{name}/apply-held -> apply_held_feed (feeds.rs L899)
-GET     /api/feeds/{name}/history -> feed_history (feeds.rs L902)
-GET     /api/countries -> countries_view (feeds.rs L905)
-PUT     /api/countries -> save_countries (feeds.rs L906)
-POST    /api/countries/update -> is_empty (feeds.rs L910)
-POST    /api/countries/import -> import_countries (feeds.rs L925)
-POST    /api/countries/{iso}/apply-held -> apply_held_country (feeds.rs L932)
-GET     /api/countries/{iso}/history -> country_history (feeds.rs L935)
-GET     /api/asns -> asns_view (feeds.rs L936)
-PUT     /api/asns -> save_asns (feeds.rs L937)
-POST    /api/asns -> add_asn (feeds.rs L941)
-POST    /api/asns/update -> is_empty (feeds.rs L945)
-GET     /api/asns/lookup -> asn_lookup (feeds.rs L960)
-POST    /api/asns/{name}/apply-held -> apply_held_asn (feeds.rs L961)
-GET     /api/asns/{name}/history -> asn_history (feeds.rs L962)
+GET     /api/feeds -> feeds_view (feeds.rs L890)
+PUT     /api/feeds -> save_feeds (feeds.rs L891)
+POST    /api/feeds/schedule-preview -> schedule_preview (feeds.rs L895)
+POST    /api/feeds/{name}/update -> update_feed (feeds.rs L899)
+POST    /api/feeds/{name}/apply-held -> apply_held_feed (feeds.rs L900)
+GET     /api/feeds/{name}/history -> feed_history (feeds.rs L903)
+GET     /api/countries -> countries_view (feeds.rs L906)
+PUT     /api/countries -> save_countries (feeds.rs L907)
+POST    /api/countries/update -> is_empty (feeds.rs L911)
+POST    /api/countries/import -> import_countries (feeds.rs L926)
+POST    /api/countries/{iso}/apply-held -> apply_held_country (feeds.rs L933)
+GET     /api/countries/{iso}/history -> country_history (feeds.rs L936)
+GET     /api/asns -> asns_view (feeds.rs L937)
+PUT     /api/asns -> save_asns (feeds.rs L938)
+POST    /api/asns -> add_asn (feeds.rs L942)
+POST    /api/asns/update -> is_empty (feeds.rs L946)
+GET     /api/asns/lookup -> asn_lookup (feeds.rs L961)
+POST    /api/asns/{name}/apply-held -> apply_held_asn (feeds.rs L962)
+GET     /api/asns/{name}/history -> asn_history (feeds.rs L963)
 GET     /api/ipsets -> ip_sets (ipsets.rs L134)
 PUT     /api/ipsets/{category}/{file} -> upload_ip_set (ipsets.rs L135)
 DELETE  /api/ipsets/{category}/{file} -> delete_ip_set (ipsets.rs L138)
@@ -193,28 +194,29 @@ GET     /cluster/v1/xdp/drops -> xdp_drops (L48)
 GET     /cluster/v1/upstreams ->  (L49)
 PUT     /cluster/v1/api-key -> put_api_key (L52)
 PUT     /cluster/v1/tls -> put_tls (L53)
-PUT     /cluster/v1/feeds/mode -> put_feeds_mode (L54)
-PUT     /cluster/v1/xdp/limits -> put_node_limits (L55)
-GET     /cluster/v1/cache/{domain} -> percent_decode_str (L56)
-DELETE|POST /cluster/v1/cache/{domain} -> purge_cache (L78)
-DELETE  /cluster/v1/xdp/bans/{ip} -> unban (L81)
-DELETE  /cluster/v1/xdp/presets/{preset} -> flush_preset (L82)
-GET     /cluster/v1/certificates -> certificates (L83)
-GET     /cluster/v1/report -> report (L84)
-GET     /cluster/v1/feeds -> feeds (L85)
-POST    /cluster/v1/feeds/{name}/update -> update_feed (L86)
-POST    /cluster/v1/feeds/{name}/apply-held -> apply_held_feed (L87)
-GET     /cluster/v1/feeds/{name}/history -> feed_history (L90)
-GET     /cluster/v1/countries -> feeds (L91)
-POST    /cluster/v1/countries/update -> update_countries (L94)
-POST    /cluster/v1/countries/{iso}/apply-held -> apply_held_country (L97)
-GET     /cluster/v1/asns -> feeds (L100)
-POST    /cluster/v1/asns/update -> update_asns (L101)
-POST    /cluster/v1/asns/{name}/apply-held -> apply_held_asn (L102)
-POST    /cluster/v1/certificates/{domain}/renew -> renew_certificate (L103)
-GET     /cluster/v1/simulation -> status (L106)
-POST    /cluster/v1/simulation -> start_simulation (L109)
-POST    /cluster/v1/simulation/abort -> abort (L110)
+POST    /cluster/v1/leave -> leave (L54)
+PUT     /cluster/v1/feeds/mode -> put_feeds_mode (L55)
+PUT     /cluster/v1/xdp/limits -> put_node_limits (L56)
+GET     /cluster/v1/cache/{domain} -> percent_decode_str (L57)
+DELETE|POST /cluster/v1/cache/{domain} -> purge_cache (L79)
+DELETE  /cluster/v1/xdp/bans/{ip} -> unban (L82)
+DELETE  /cluster/v1/xdp/presets/{preset} -> flush_preset (L83)
+GET     /cluster/v1/certificates -> certificates (L84)
+GET     /cluster/v1/report -> report (L85)
+GET     /cluster/v1/feeds -> feeds (L86)
+POST    /cluster/v1/feeds/{name}/update -> update_feed (L87)
+POST    /cluster/v1/feeds/{name}/apply-held -> apply_held_feed (L88)
+GET     /cluster/v1/feeds/{name}/history -> feed_history (L91)
+GET     /cluster/v1/countries -> feeds (L92)
+POST    /cluster/v1/countries/update -> update_countries (L95)
+POST    /cluster/v1/countries/{iso}/apply-held -> apply_held_country (L98)
+GET     /cluster/v1/asns -> feeds (L101)
+POST    /cluster/v1/asns/update -> update_asns (L102)
+POST    /cluster/v1/asns/{name}/apply-held -> apply_held_asn (L103)
+POST    /cluster/v1/certificates/{domain}/renew -> renew_certificate (L104)
+GET     /cluster/v1/simulation -> status (L107)
+POST    /cluster/v1/simulation -> start_simulation (L110)
+POST    /cluster/v1/simulation/abort -> abort (L111)
 
 ### First-run setup, `/api/setup/` (ditchddos-l7/src/setup/web.rs)
 
@@ -345,7 +347,7 @@ Root is `DitchConfig`. Fields are `name: Type`; `[rename_all=...]` etc. are serd
 - struct LoggingConfig (L293): {format: LogFormat}
 - struct ClusterConfig (L301): {api_key: Option<String>, worker_nodes: Vec<String>, api_bind: String, sync_interval_secs: u64, tls: Option<ClusterTlsConfig>, allowed_networks: Vec<String>, peer_scopes: std::collections::BTreeMap<String, Vec<crate::config::SyncScope>>, accept: Option<Vec<crate::config::SyncScope>>, local_paths: Vec<String>, peers: std::collections::BTreeMap<String, PeerOptions>}
 - struct PeerOptions (L351): {name: Option<String>, api_key: Option<String>, domains: Option<Vec<String>>, domain_scopes: std::collections::BTreeMap<String, Vec<crate::config::SyncScope>>}
-- struct ClusterTlsConfig (L410): {cert_path: Option<PathBuf>, key_path: Option<PathBuf>, ca_path: Option<PathBuf>}
+- struct ClusterTlsConfig (L419): {cert_path: Option<PathBuf>, key_path: Option<PathBuf>, ca_path: Option<PathBuf>}
 
 ### ditchddos-l7/src/config/model/challenge.rs
 - enum ChallengeType [rename_all=snake_case] (L3): JsPow | TotalBasic | Math | Color | Balloons | Turnstile | Managed
@@ -463,14 +465,15 @@ Root is `DitchConfig`. Fields are `name: Type`; `[rename_all=...]` etc. are serd
 
 - struct FileDigest (L11): {kind: FileKind, name: String, sha256: String}
 - struct NodeState (L18): {node_id: String, config_sha256: String, domains: usize, files: Vec<FileDigest>, reload_pending: bool, missing_certificates: Vec<String>, xdp_active: bool, accept: Option<Vec<SyncScope>>, applied: BTreeMap<SyncScope, String>, promoted: bool, held: Vec<SyncScope>, features: Vec<String>, version: Option<String>, tls_expires_unix: Option<u64>, tls_renewable: bool, fetches_feeds: bool}
-- struct TlsRenewal (L75): {cert_pem: String, key_pem: String}
-- struct ConfigReply (L82): {changed: bool, held: Vec<SyncScope>}
-- struct UnbanReply (L89): {removed: bool}
-- struct FlushReply (L94): {removed: u64}
-- struct XdpNodeStatus (L99): {node_id: String, status: XdpStatus, limits_managed: bool, node_limits: Option<XdpLimitsOverride>}
-- struct ApiKeyChange (L121): {api_key: String}
-- struct XdpDrops (L127): {dropped: Option<Vec<PresetCount>>}
-- struct FeedsMode (L310): {fetch: bool}
+- struct TlsRenewal (L75): {cert_pem: Option<String>, key_pem: Option<String>, ca_pem: Option<String>}
+- struct ConfigReply (L85): {changed: bool, held: Vec<SyncScope>}
+- struct UnbanReply (L92): {removed: bool}
+- struct FlushReply (L97): {removed: u64}
+- struct XdpNodeStatus (L102): {node_id: String, status: XdpStatus, limits_managed: bool, node_limits: Option<XdpLimitsOverride>}
+- struct ApiKeyChange (L124): {api_key: String}
+- struct XdpDrops (L130): {dropped: Option<Vec<PresetCount>>}
+- struct LeaveRequest (L319): {remove_domains: bool}
+- struct FeedsMode (L326): {fetch: bool}
 
 ## On-disk layout (ditchddos-l7/src/layout.rs, `DirectoryLayout`)
 

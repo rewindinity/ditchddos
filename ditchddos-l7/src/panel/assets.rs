@@ -20,6 +20,7 @@ pub(super) const FILES: &[(&str, &[u8])] = assets![
     "css/panel.css",
     "img/logo.svg",
     "js/api.js",
+    "js/nodes.js",
     "js/bans.js",
     "js/boot.js",
     "js/charts.js",

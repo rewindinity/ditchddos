@@ -25,6 +25,7 @@ import {
 import { countryChips, countryLabel } from "../countries.js";
 import { agentsTab } from "./agents.js";
 import { t, tn } from "../i18n.js";
+import { nodeName } from "../nodes.js";
 
 const CATEGORIES = [
   ["geoip", t("Countries"), t("Named after the country code, such as PL.cidr.")],
@@ -212,7 +213,7 @@ function nodeErrors(nodes) {
   const failed = (nodes ?? []).filter((node) => node.error);
   return failed.length === 0
     ? null
-    : notice("warn", t("Some nodes did not answer"), failed.map((node) => `${node.node}: ${node.error}`).join("; "));
+    : notice("warn", t("Some nodes did not answer"), failed.map((node) => `${nodeName(node.node)}: ${node.error}`).join("; "));
 }
 
 const FEED_CATEGORIES = [
@@ -393,8 +394,8 @@ function feedsSection(onChanged) {
                     button(t("Update now"), async () => {
                       const nodes = await api.updateFeed(source.name);
                       const failed = nodes.flatMap((node) => [
-                        ...(node.error ? [`${node.node}: ${node.error}`] : []),
-                        ...(node.result ?? []).filter((run) => run.error).map((run) => `${node.node}: ${run.error}`),
+                        ...(node.error ? [`${nodeName(node.node)}: ${node.error}`] : []),
+                        ...(node.result ?? []).filter((run) => run.error).map((run) => `${nodeName(node.node)}: ${run.error}`),
                       ]);
                       if (failed.length > 0) toast(failed.join("; "), "bad");
                       else toast(t("Updated {name}", { name: source.name }));

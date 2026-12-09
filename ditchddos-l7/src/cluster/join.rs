@@ -30,6 +30,13 @@ pub fn is_join_pair(base: &Path, cert: &Path, key: &Path) -> bool {
     matches(cert, FILES[1]) && matches(key, FILES[2])
 }
 
+/// Whether `ca` is the CA file a join command wrote.
+#[must_use]
+pub fn is_join_ca(base: &Path, ca: &Path) -> bool {
+    let relative = PathBuf::from(crate::setup::cluster_ca::CLUSTER_DIR).join(FILES[0]);
+    ca == relative || ca == base.join(&relative)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JoinToken {
@@ -207,8 +214,11 @@ pub fn leave(
         .filter(|name| sent.contains(name))
         .collect();
     if remove_domains {
+        // A domain this node had before it joined stays; a state file from before v0.0.5 does
+        // not tell them apart.
+        let arrived = state.arrived.as_ref().unwrap_or(&sent);
         config.domains.retain(|domain| {
-            !sent.contains(crate::config::normalize_domain(&domain.domain).as_ref())
+            !arrived.contains(crate::config::normalize_domain(&domain.domain).as_ref())
         });
     }
 

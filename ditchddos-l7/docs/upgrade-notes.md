@@ -37,6 +37,12 @@ the panel) before updating.
 - To v0.0.5: `ditchddos cluster leave [--remove-domains]` turns a receiving node back into one of its
   own. New panel routes `POST /api/cluster/nodes/check` and `POST /api/cluster/nodes/rotate-key`
   need `system: write`.
+- To v0.0.5: removing a node in the panel can disconnect it as well (`DELETE /api/cluster/nodes`
+  with `disconnect`), and **Move to a new CA** (`POST /api/cluster/rotate-ca`, `system: write`)
+  replaces the cluster CA without a restart. Both need the node on v0.0.5; older nodes are skipped
+  or reported. Leaving with `--remove-domains` removes only domains that arrived from the source,
+  counted from the first push after the update. Until that push it removes every domain the source
+  sent, as before; after it, domains that arrived before the update count as the node's own and stay.
 - To v0.0.5: a node that gets the whole configuration (no `peer_scopes` entry) is marked outdated on
   the Clusters page; it keeps working, and a later major release may drop it.
 - To v0.0.5: a node takes a pushed IP set file of up to 6 million networks, as many as a feed may

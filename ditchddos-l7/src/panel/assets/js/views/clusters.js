@@ -7,6 +7,7 @@ import {
 } from "../ui.js";
 import { t } from "../i18n.js";
 import { SCOPES, previewDialog, receiverSection, scopeName, scopePicker, scopeStates } from "./edgesync.js";
+import { loadNodeNames, nodeName } from "../nodes.js";
 
 export const DOMAIN_SCOPES = ["domains", "domain_backends", "waf", "under_attack", "certificates"];
 
@@ -20,6 +21,42 @@ const STEPS = {
   receiving: () => t("Receiving"),
 };
 const STEP_PILLS = { ok: "good", warning: "warn", failed: "bad", skipped: "idle" };
+
+const LISTS = ["sets_custom", "sets_feeds", "sets_geo_asn"];
+const PRESETS = [
+  ["standby", () => t("Full standby: everything"), () => SCOPES.map(([scope]) => scope)],
+  ["sites", () => t("Sites without backends: each node keeps its own backend addresses"), () => ["domains", "waf", "under_attack", "certificates", ...LISTS, "bans"]],
+  ["protection", () => t("Protection only: rules, lists and bans for the domains both nodes have"), () => ["waf", "under_attack", ...LISTS, "bans"]],
+];
+
+function presetOf(scopes) {
+  const key = [...scopes].sort().join(",");
+  return PRESETS.find(([, , list]) => [...list()].sort().join(",") === key)?.[0] ?? "custom";
+}
+
+// What saving `next` changes on the node, against what it gets now, as lines for the operator.
+function impact(node, next, domains) {
+  const getsDomains = (scopes) => !scopes || scopes.includes("domains");
+  const listed = (scopes, chosen) => (getsDomains(scopes) ? new Set(scopes ? (chosen ?? domains) : domains) : new Set());
+  const before = listed(node.scopes, node.domains);
+  const after = listed(next.scopes, next.domains);
+  const added = [...after].filter((name) => !before.has(name));
+  const removed = [...before].filter((name) => !after.has(name));
+  const scopesBefore = new Set(node.scopes ?? SCOPES.map(([scope]) => scope));
+  const scopesAfter = new Set(next.scopes ?? SCOPES.map(([scope]) => scope));
+  const gained = [...scopesAfter].filter((scope) => !scopesBefore.has(scope));
+  const lost = [...scopesBefore].filter((scope) => !scopesAfter.has(scope));
+  const own = (map) => JSON.stringify(Object.entries(map ?? {}).sort());
+  const ownChanged = Object.keys({ ...(node.domain_scopes ?? {}), ...(next.domain_scopes ?? {}) })
+    .filter((name) => own({ [name]: node.domain_scopes?.[name] }) !== own({ [name]: next.domain_scopes?.[name] }));
+  const lines = [];
+  if (added.length) lines.push(t("Starts getting: {domains}", { domains: added.join(", ") }));
+  if (removed.length) lines.push(t("Removed there, if they came from here: {domains}", { domains: removed.join(", ") }));
+  if (gained.length) lines.push(t("Starts getting: {scopes}", { scopes: gained.map(scopeName).join(", ") }));
+  if (lost.length) lines.push(t("No longer gets, and keeps as it is: {scopes}", { scopes: lost.map(scopeName).join(", ") }));
+  if (ownChanged.length) lines.push(t("Settings of their own change for: {domains}", { domains: ownChanged.join(", ") }));
+  return { lines, removes: removed.length > 0 };
+}
 
 async function checkDialog(node) {
   const result = await api.checkClusterNode(node.url);
@@ -171,9 +208,19 @@ function nodeEditor(node, domains, reload) {
         ["whole", t("The whole configuration (outdated)")],
       ], (value) => { draft.whole = value === "whole"; draw(); }, t("What it gets")),
       draft.whole
+        ? ""
+        : segmented(presetOf(draft.scopes), [
+          ...PRESETS.map(([key, label]) => [key, label()]),
+          ["custom", t("Chosen by hand")],
+        ], (value) => {
+          const preset = PRESETS.find(([key]) => key === value);
+          if (preset) draft.scopes.splice(0, draft.scopes.length, ...preset[2]());
+          draw();
+        }, t("Profile")),
+      draft.whole
         ? notice("warn", t("Outdated way of syncing"), t("The node takes everything shared and keeps no domains of its own, and a later release drops this. Choose settings instead: with every kind ticked it gets the same."))
         : [
-            scopePicker(draft.scopes, t("Kinds of settings")),
+            scopePicker(draft.scopes, t("Kinds of settings"), draw),
             segmented(draft.everyDomain ? "every" : "chosen", [
               ["every", t("Every domain")],
               ["chosen", t("Chosen domains")],
@@ -182,6 +229,7 @@ function nodeEditor(node, domains, reload) {
               ? ""
               : el("fieldset.scope-picker", el("legend", t("Domains it gets")), checkboxes(domains, draft.domains, (name) => el("span.mono", name))),
             el("p.hint", t("A domain it took from here and no longer gets is removed there. Its own domains stay.")),
+            el("p.hint", t("A domain the node already has takes its settings from here; a domain only the node has is left as it is.")),
             el(
               "details.cluster-advanced",
               { open: Object.keys(draft.own).length > 0 },
@@ -195,13 +243,22 @@ function nodeEditor(node, domains, reload) {
         button(t("Save"), async () => {
           const chosen = draft.everyDomain ? null : draft.domains.filter((name) => domains.includes(name) || node.domains?.includes(name));
           const own = Object.fromEntries(Object.entries(draft.own).filter(([name]) => draft.everyDomain || draft.domains.includes(name)));
-          await api.updateClusterNode({
+          const next = {
             url: node.url,
             name: node.name ?? null,
             scopes: draft.whole ? null : draft.scopes,
             domains: draft.whole ? null : chosen,
             domain_scopes: draft.whole ? {} : own,
+          };
+          const { lines, removes } = impact(node, next, domains);
+          const sure = await confirmDialog({
+            title: t("Save what {node} gets?", { node: node.name ?? node.url }),
+            body: lines.length ? el("ul", lines.map((line) => el("li", line))) : t("Nothing changes for this node."),
+            action: t("Save"),
+            danger: removes,
           });
+          if (!sure) return;
+          await api.updateClusterNode(next);
           toast(t("Saved what {node} gets", { node: node.name ?? node.url }));
           await reload();
         }, { kind: "primary", name: "bx-save" }),
@@ -265,21 +322,73 @@ function nodeCard(node, domains, reload) {
           commandDialog(await issueCommand({ address: node.url, name: node.name ?? undefined }));
           await reload();
         }, { name: "bx-terminal" }),
-        button(t("Remove"), async () => {
-          const sure = await confirmDialog({
-            title: t("Remove {node}?", { node: node.name ?? node.url }),
-            body: t("It keeps what it has and stops getting changes from this node, and its key stops working. To turn it into a node of its own, run sudo ditchddos cluster leave on it and restart its service."),
-            action: t("Remove"),
-          });
-          if (!sure) return;
-          await api.removeClusterNode(node.url);
-          toast(t("Removed {node}", { node: node.name ?? node.url }));
-          await reload();
-        }, { kind: "quiet", name: "bx-trash" }),
+        button(t("Remove"), () => removeNode(node, reload), { kind: "quiet", name: "bx-trash" }),
       ),
       slot,
     ),
   );
+}
+
+function removeNode(node, reload) {
+  const label = node.name ?? node.url;
+  const draft = { disconnect: "keep" };
+  formDialog({
+    title: t("Remove {node}?", { node: label }),
+    intro: t("It stops getting changes from this node, and its key stops working."),
+    fields: [
+      field(t("On the node itself"), select(draft.disconnect, [
+        ["keep", t("Disconnect it; the domains it got from here become its own")],
+        ["remove", t("Disconnect it and remove the domains it got from here")],
+        ["none", t("Leave it as it is; I run sudo ditchddos cluster leave there myself")],
+      ], (value) => { draft.disconnect = value; })),
+    ],
+    submit: t("Remove"),
+    onSubmit: async () => {
+      try {
+        await api.removeClusterNode(node.url, draft.disconnect === "none" ? null : draft.disconnect);
+      } catch (err) {
+        if (!(err instanceof ApiError) || err.status !== 502) throw err;
+        const anyway = await confirmDialog({
+          title: t("{node} could not be disconnected", { node: label }),
+          body: t("{error}. Remove it here anyway? Then run sudo ditchddos cluster leave on it yourself.", { error: err.message }),
+          action: t("Remove anyway"),
+        });
+        if (!anyway) return;
+        await api.removeClusterNode(node.url, null);
+      }
+      toast(t("Removed {node}", { node: label }));
+      await reload();
+    },
+  });
+}
+
+async function rotateCa(reload, force = false) {
+  if (!force) {
+    const sure = await confirmDialog({
+      title: t("Move the cluster to a new CA?"),
+      body: t("Every node first trusts both CAs and gets a certificate from the new one; then this panel switches, and the nodes drop the old CA. If a node refuses, everything goes back. No restart is needed."),
+      action: t("Move to a new CA"),
+      danger: false,
+    });
+    if (!sure) return;
+  }
+  const result = await api.rotateClusterCa(force);
+  if (!result.switched && result.skipped.length && !force && result.nodes.length === 0) {
+    const anyway = await confirmDialog({
+      title: t("Some nodes cannot take a new CA"),
+      body: t("{nodes} cannot take part: unreachable, on an older release, or with certificates of their own. Continue without them? They then need a new join command.", { nodes: result.skipped.map(nodeName).join(", ") }),
+      action: t("Continue without them"),
+    });
+    if (anyway) await rotateCa(reload, true);
+    return;
+  }
+  if (result.switched) {
+    const later = result.nodes.filter((one) => one.result?.Err ?? one.result?.err);
+    toast(later.length ? t("Moved to a new CA; some nodes still trust the old one too") : t("Every node uses the new CA"));
+  } else {
+    toast(t("The CA was not changed: {error}", { error: result.error ?? "" }), "bad");
+  }
+  await reload();
 }
 
 function advancedSection(overview, reload) {
@@ -302,7 +411,7 @@ function advancedSection(overview, reload) {
     const result = await api.rotateApiKey();
     const failed = result.nodes.filter((node) => node.error);
     if (result.switched) toast(t("Every node now uses a new key of its own"));
-    else toast(t("The key was not rotated: {nodes}", { nodes: failed.map((node) => `${node.node} (${node.error})`).join(", ") }), "bad");
+    else toast(t("The key was not rotated: {nodes}", { nodes: failed.map((node) => `${nodeName(node.node)} (${node.error})`).join(", ") }), "bad");
     await reload();
   };
   return section(
@@ -333,6 +442,13 @@ function advancedSection(overview, reload) {
     el("h3.subhead", t("API key")),
     el("p.hint", t("Each node has a key of its own, so one node's key opens no other. Keys never leave the nodes.")),
     button(t("New keys for every node"), rotate, { name: "bx-key" }),
+    overview.managed_tls
+      ? [
+        el("h3.subhead", t("Cluster CA")),
+        el("p.hint", t("Node certificates come from this CA and are renewed by themselves. Move to a new CA if its key may have leaked.")),
+        button(t("Move to a new CA"), () => rotateCa(reload), { name: "bx-certification" }),
+      ]
+      : "",
   );
 }
 
@@ -346,6 +462,7 @@ export async function render(root) {
       body.replaceChildren(notice("bad", t("The cluster could not be loaded"), err.message));
       return;
     }
+    loadNodeNames();
     const nodes = overview.nodes;
     const settings = {
       worker_nodes: nodes.map((node) => node.url),

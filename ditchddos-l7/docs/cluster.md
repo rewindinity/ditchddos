@@ -100,6 +100,44 @@ sudo systemctl restart ditchddos
 The node stops taking pushes: its cluster API settings and the join certificate go, ACME runs for
 every domain again, and nothing else changes. Remove it in the source's panel as well.
 
+**Remove** on the node's card does both at once when the node runs v0.0.5 or later: it asks the node
+to leave (keeping the domains it got, or removing them) and then forgets it here. When the node
+cannot be reached, the panel says so and offers to remove it here only; run `cluster leave` on the
+node then. `--remove-domains` removes only the domains that arrived from the source: a domain the
+node already had before it joined stays.
+
+## Profiles and what a change does
+
+The node editor offers three profiles: **Full standby** (everything), **Sites without backends**
+(domains, WAF, certificates, lists and bans; each node keeps its own backend addresses) and
+**Protection only** (rules, lists and bans for the domains both nodes have). **Chosen by hand** shows
+every kind with a line on what it covers. **Save** first lists what changes for the node: domains it
+starts getting or loses, kinds it gains or no longer gets, and domains with settings of their own.
+
+## How domains merge on a node that already has some
+
+When a node that already serves domains joins, or gets a new profile:
+
+- a domain the source has and the node lacks is added;
+- a domain both have takes the source's settings, for the kinds the node gets; paths in
+  `cluster.local_paths` and the Under Attack switch stay the node's;
+- a domain only the node has stays as it is.
+
+## Domain pages on a receiver
+
+On the node that receives, the domain pages whose kinds the source manages show "Managed by …" and
+are read-only; pages that mix kinds name those the source manages, and saving a change to them is
+refused. Promoting the node (**Edit here**) makes every page editable again.
+
+## Moving to a new cluster CA
+
+**Administration → Clusters → Advanced → Move to a new CA** replaces the CA the panel keeps in
+`certs/cluster/`. Every node first trusts both CAs and gets a certificate from the new one; then the
+panel switches its client certificate, and the nodes drop the old CA. No restart is needed. If a node
+refuses the first step, every node goes back to the old CA. Nodes that cannot take part (unreachable,
+older than v0.0.5, or with certificates of their own) stop the move unless you continue without them;
+they then need a new join command.
+
 ## Feeds on each node
 
 A node on v0.0.5 or later fetches the feeds of its configuration itself (IP lists, countries, ASNs),

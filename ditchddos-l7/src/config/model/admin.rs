@@ -377,6 +377,15 @@ impl std::fmt::Debug for PeerOptions {
 }
 
 impl ClusterConfig {
+    /// The name the panel gives the node at `url`, or the URL itself.
+    #[must_use]
+    pub fn display_name(&self, url: &str) -> String {
+        self.peers
+            .get(url)
+            .and_then(|peer| peer.name.clone())
+            .unwrap_or_else(|| url.to_owned())
+    }
+
     /// The key this node sends to the node at `url`.
     #[must_use]
     pub fn key_for(&self, url: &str) -> Option<&str> {

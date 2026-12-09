@@ -31,6 +31,7 @@ import * as settings from "./views/settings.js";
 import * as threats from "./views/threats.js";
 import { isActive } from "./views/underattack.js";
 import * as simulation from "./views/simulation.js";
+import { loadNodeNames } from "./nodes.js";
 
 const BADGE_REFRESH_MS = 30_000;
 
@@ -578,7 +579,7 @@ async function start() {
   currentHash = location.hash;
   if (session.user) keepInBrowser();
   else api.account().then((info) => adopt(info.appearance)).catch(() => {});
-  await loadDomainNames();
+  await Promise.all([loadDomainNames(), loadNodeNames()]);
   refreshUnderAttack();
   await route();
 }

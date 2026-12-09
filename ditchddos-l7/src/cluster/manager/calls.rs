@@ -1,7 +1,10 @@
 use super::{ClusterManager, NodeReply};
 use crate::cluster::ClusterError;
 use crate::cluster::client::{CheckStep, ClusterClient, NodeAddress};
-use crate::cluster::wire::{ApiKeyChange, FlushReply, UnbanReply, XdpDrops, XdpNodeStatus};
+use crate::cluster::wire::{
+    ApiKeyChange, FlushReply, LeaveRequest, UnbanReply, XdpDrops, XdpNodeStatus,
+};
+use crate::cluster::wire::{FEATURE_CA_ROTATION, TlsRenewal};
 use crate::config::XdpLimitsOverride;
 use crate::tls::RenewalStatus;
 use crate::waf::BanPreset;
@@ -14,19 +17,71 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use tracing::warn;
 
+/// What [`ClusterManager::rotate_ca`] did, per node.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct CaRotation {
+    pub switched: bool,
+    pub nodes: Vec<NodeReply<()>>,
+    /// Nodes that could not take part and need a new join command.
+    pub skipped: Vec<String>,
+    pub error: Option<String>,
+}
+
 impl ClusterManager {
     async fn on_every_node<T, F, Fut>(&self, operation: F) -> Vec<NodeReply<T>>
     where
         F: Fn(Arc<ClusterClient>, NodeAddress) -> Fut,
         Fut: Future<Output = Result<T, ClusterError>>,
     {
+        self.on_nodes(|_| true, operation).await
+    }
+
+    /// The nodes that fetch feeds: every node when `feeds.fetch_on` says so, otherwise those that
+    /// took over fetching their own. A node that gets the files has nothing to run or show.
+    async fn on_feed_nodes<T, F, Fut>(&self, operation: F) -> Vec<NodeReply<T>>
+    where
+        F: Fn(Arc<ClusterClient>, NodeAddress) -> Fut,
+        Fut: Future<Output = Result<T, ClusterError>>,
+    {
+        if self.inner.engine.load().feeds.fetch_on == crate::config::FetchOn::EachNode {
+            return self.on_every_node(operation).await;
+        }
+        let fetching = self.feed_fetching_nodes();
+        self.on_nodes(|url| fetching.contains(url), operation).await
+    }
+
+    /// Nodes that reported fetching their feeds themselves in the last round.
+    #[must_use]
+    pub fn feed_fetching_nodes(&self) -> std::collections::BTreeSet<String> {
+        self.statuses()
+            .into_iter()
+            .filter(|status| status.fetches_feeds)
+            .map(|status| status.url)
+            .collect()
+    }
+
+    async fn on_nodes<T, F, Fut>(
+        &self,
+        wanted: impl Fn(&String) -> bool,
+        operation: F,
+    ) -> Vec<NodeReply<T>>
+    where
+        F: Fn(Arc<ClusterClient>, NodeAddress) -> Fut,
+        Fut: Future<Output = Result<T, ClusterError>>,
+    {
         let config = self.inner.engine.snapshot();
-        if config.cluster.worker_nodes.is_empty() {
+        let urls: Vec<&String> = config
+            .cluster
+            .worker_nodes
+            .iter()
+            .filter(|url| wanted(url))
+            .collect();
+        if urls.is_empty() {
             return Vec::new();
         }
         let client = self.client(&config).await;
 
-        let calls = config.cluster.worker_nodes.iter().map(|url| {
+        let calls = urls.into_iter().map(|url| {
             let (client, operation) = (&client, &operation);
             async move {
                 let result = match (client, NodeAddress::parse(url)) {
@@ -290,8 +345,197 @@ impl ClusterManager {
     }
 
     pub async fn feeds(&self) -> Vec<NodeReply<crate::feeds::FeedsReport>> {
-        self.on_every_node(|client, node| async move { client.feeds(&node).await })
+        self.on_feed_nodes(|client, node| async move { client.feeds(&node).await })
             .await
+    }
+
+    /// Moves the cluster to a new CA: every node first trusts both and gets a certificate from the
+    /// new one, then this panel switches its own, then the nodes drop the old CA. A node that
+    /// refuses the first step puts everything back. Nodes that cannot take part (unreachable,
+    /// before v0.0.5, or with certificates of their own) stop it unless `force`; they then need a
+    /// new join command.
+    pub async fn rotate_ca(&self, force: bool) -> CaRotation {
+        use crate::setup::cluster_ca;
+        let config = self.inner.engine.snapshot();
+        let base = self.inner.layout.base_dir().to_path_buf();
+        let failed = |error: String, skipped: Vec<String>| CaRotation {
+            switched: false,
+            nodes: Vec::new(),
+            skipped,
+            error: Some(error),
+        };
+        let managed = config
+            .cluster
+            .tls
+            .as_ref()
+            .is_some_and(|tls| cluster_ca::is_managed(tls, &base));
+        if !managed {
+            return failed(
+                "this panel does not keep the cluster CA: it uses certificates of your own".into(),
+                Vec::new(),
+            );
+        }
+        let client = match self.client(&config).await {
+            Ok(client) => client,
+            Err(err) => return failed(err.to_string(), Vec::new()),
+        };
+        let checks = config.cluster.worker_nodes.iter().map(|url| {
+            let client = Arc::clone(&client);
+            async move {
+                let node = NodeAddress::parse(url).ok()?;
+                let state = client.state(&node).await.ok()?;
+                (node.is_tls() && state.has(FEATURE_CA_ROTATION) && state.tls_renewable)
+                    .then_some(node)
+            }
+        });
+        let checked = join_all(checks).await;
+        let mut ready = Vec::new();
+        let mut skipped = Vec::new();
+        for (url, node) in config.cluster.worker_nodes.iter().zip(checked) {
+            match node {
+                Some(node) => ready.push(node),
+                None => skipped.push(url.clone()),
+            }
+        }
+        if !skipped.is_empty() && !force {
+            return failed(
+                "these nodes cannot take a new CA now: they are unreachable, run a release \
+                 before 0.0.5, or use certificates of their own"
+                    .into(),
+                skipped,
+            );
+        }
+
+        let blocking = |task: Box<dyn FnOnce() -> Result<(), String> + Send>| async move {
+            tokio::task::spawn_blocking(task)
+                .await
+                .map_err(|err| err.to_string())
+                .and_then(|done| done)
+        };
+        let at = base.clone();
+        if let Err(err) = blocking(Box::new(move || cluster_ca::begin_ca_rotation(&at))).await {
+            return failed(err, skipped);
+        }
+        self.forget_client();
+        let (Some(old), Some(next)) = (
+            cluster_ca::ca_pem(&base, false),
+            cluster_ca::ca_pem(&base, true),
+        ) else {
+            cluster_ca::abort_ca_rotation(&base);
+            return failed("the CA files are unreadable".into(), skipped);
+        };
+        let both = format!("{}\n{}", old.trim_end(), next);
+        // Trusts nodes with a certificate from either CA from here on.
+        let client = match self.client(&config).await {
+            Ok(client) => client,
+            Err(err) => {
+                cluster_ca::abort_ca_rotation(&base);
+                self.forget_client();
+                return failed(err.to_string(), skipped);
+            }
+        };
+
+        let send = |node: NodeAddress, next_ca: bool, ca: String| {
+            let (client, base) = (Arc::clone(&client), base.clone());
+            async move {
+                let host = node.host().to_owned();
+                let pair = tokio::task::spawn_blocking(move || {
+                    if next_ca {
+                        cluster_ca::issue_node_next(&base, &host)
+                    } else {
+                        cluster_ca::issue_node(&base, &host)
+                    }
+                })
+                .await
+                .map_err(|err| err.to_string())
+                .and_then(|issued| issued);
+                let result = match pair {
+                    Ok(pair) => client
+                        .put_tls(
+                            &node,
+                            &TlsRenewal {
+                                cert_pem: Some(pair.cert_pem),
+                                key_pem: Some(pair.key_pem),
+                                ca_pem: Some(ca),
+                            },
+                        )
+                        .await
+                        .map_err(|err| err.to_string()),
+                    Err(err) => Err(err),
+                };
+                NodeReply {
+                    url: node.url.clone(),
+                    result,
+                }
+            }
+        };
+        let moved = join_all(
+            ready
+                .iter()
+                .cloned()
+                .map(|node| send(node, true, both.clone())),
+        )
+        .await;
+        if moved.iter().any(|reply| reply.result.is_err()) {
+            let back = ready
+                .iter()
+                .zip(&moved)
+                .filter(|(_, reply)| reply.result.is_ok())
+                .map(|(node, _)| send(node.clone(), false, old.clone()));
+            for restored in join_all(back).await {
+                if let Err(err) = restored.result {
+                    warn!(url = restored.url, %err, "A node kept the new cluster CA after an aborted rotation");
+                }
+            }
+            cluster_ca::abort_ca_rotation(&base);
+            self.forget_client();
+            return CaRotation {
+                switched: false,
+                nodes: moved,
+                skipped,
+                error: Some("a node refused the new CA; every node keeps the old one".into()),
+            };
+        }
+
+        let at = base.clone();
+        if let Err(err) = blocking(Box::new(move || cluster_ca::finish_ca_rotation(&at))).await {
+            // The nodes trust both CAs, so this panel keeps working with the old one.
+            return failed(err, skipped);
+        }
+        self.forget_client();
+        let mut nodes = moved;
+        if let Ok(client) = self.client(&config).await {
+            let drops = ready.iter().map(|node| {
+                let client = Arc::clone(&client);
+                let only_new = TlsRenewal {
+                    cert_pem: None,
+                    key_pem: None,
+                    ca_pem: Some(next.clone()),
+                };
+                async move { (node.url.clone(), client.put_tls(node, &only_new).await) }
+            });
+            for (url, dropped) in join_all(drops).await {
+                if let Err(err) = dropped
+                    && let Some(reply) = nodes.iter_mut().find(|reply| reply.url == url)
+                {
+                    reply.result = Err(format!("still trusts the old CA as well: {err}"));
+                }
+            }
+        }
+        CaRotation {
+            switched: true,
+            nodes,
+            skipped,
+            error: None,
+        }
+    }
+
+    /// Asks the node to stop taking pushes; `None` when it is not a node of this cluster.
+    pub async fn leave(&self, url: &str, remove_domains: bool) -> Option<Result<(), String>> {
+        self.on_known_node(url, |client, node| async move {
+            client.leave(&node, LeaveRequest { remove_domains }).await
+        })
+        .await
     }
 
     /// Each stage of reaching the node at `url`; `None` when it is not a node of this cluster.
@@ -314,7 +558,7 @@ impl ClusterManager {
 
     pub async fn update_feed(&self, name: &str) -> Vec<NodeReply<Vec<crate::feeds::RunSummary>>> {
         let name = Arc::new(name.to_owned());
-        self.on_every_node(move |client, node| {
+        self.on_feed_nodes(move |client, node| {
             let name = Arc::clone(&name);
             async move { client.update_feed(&node, &name).await }
         })
@@ -322,7 +566,7 @@ impl ClusterManager {
     }
 
     pub async fn countries(&self) -> Vec<NodeReply<crate::feeds::CountriesReport>> {
-        self.on_every_node(|client, node| async move { client.countries(&node).await })
+        self.on_feed_nodes(|client, node| async move { client.countries(&node).await })
             .await
     }
 
@@ -332,7 +576,7 @@ impl ClusterManager {
         codes: &[String],
     ) -> Vec<NodeReply<crate::feeds::CountriesReport>> {
         let body = Bytes::from(serde_json::to_vec(&codes).unwrap_or_default());
-        self.on_every_node(move |client, node| {
+        self.on_feed_nodes(move |client, node| {
             let body = body.clone();
             async move { client.update_countries(&node, body).await }
         })
@@ -341,7 +585,7 @@ impl ClusterManager {
 
     pub async fn apply_held_country(&self, iso: &str) -> Vec<NodeReply<crate::feeds::RunRecord>> {
         let iso = Arc::new(iso.to_owned());
-        self.on_every_node(move |client, node| {
+        self.on_feed_nodes(move |client, node| {
             let iso = Arc::clone(&iso);
             async move { client.apply_held_country(&node, &iso).await }
         })
@@ -349,7 +593,7 @@ impl ClusterManager {
     }
 
     pub async fn asns(&self) -> Vec<NodeReply<crate::feeds::AsnsReport>> {
-        self.on_every_node(|client, node| async move { client.asns(&node).await })
+        self.on_feed_nodes(|client, node| async move { client.asns(&node).await })
             .await
     }
 
@@ -359,7 +603,7 @@ impl ClusterManager {
         numbers: &[String],
     ) -> Vec<NodeReply<crate::feeds::AsnsReport>> {
         let body = Bytes::from(serde_json::to_vec(&numbers).unwrap_or_default());
-        self.on_every_node(move |client, node| {
+        self.on_feed_nodes(move |client, node| {
             let body = body.clone();
             async move { client.update_asns(&node, body).await }
         })
@@ -368,7 +612,7 @@ impl ClusterManager {
 
     pub async fn apply_held_asn(&self, name: &str) -> Vec<NodeReply<crate::feeds::RunRecord>> {
         let name = Arc::new(name.to_owned());
-        self.on_every_node(move |client, node| {
+        self.on_feed_nodes(move |client, node| {
             let name = Arc::clone(&name);
             async move { client.apply_held_asn(&node, &name).await }
         })
@@ -377,7 +621,7 @@ impl ClusterManager {
 
     pub async fn apply_held_feed(&self, name: &str) -> Vec<NodeReply<crate::feeds::RunRecord>> {
         let name = Arc::new(name.to_owned());
-        self.on_every_node(move |client, node| {
+        self.on_feed_nodes(move |client, node| {
             let name = Arc::clone(&name);
             async move { client.apply_held_feed(&node, &name).await }
         })

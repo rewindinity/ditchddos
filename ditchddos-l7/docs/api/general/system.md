@@ -22,6 +22,7 @@ tokens that really need it.
 | `POST /api/cluster/nodes`, `PUT /api/cluster/nodes`, `DELETE /api/cluster/nodes?node=URL` | `system: write` |
 | `POST /api/cluster/sync-now` | `system: write` |
 | `POST /api/cluster/nodes/check?node=URL`, `POST /api/cluster/nodes/rotate-key?node=URL` | `system: write` |
+| `POST /api/cluster/rotate-ca` | `system: write` |
 
 The `PUT` routes reply with the body of `GET /api/settings/node`.
 
@@ -189,9 +190,25 @@ null` sends every domain. Domain scopes take only `domains`, `domain_backends`, 
 `under_attack` and `certificates`. Reply: the body of `GET /api/cluster`. Errors: `404` a node that
 is not in the cluster, `422` an empty `scopes` list or another scope for a domain.
 
-## `DELETE /api/cluster/nodes?node=URL`
+## `DELETE /api/cluster/nodes?node=URL[&disconnect=keep|remove]`
 
-Stops pushing to the node, which keeps what it has. Reply: the body of `GET /api/cluster`.
+Stops pushing to the node. Without `disconnect` the node keeps what it has and still takes pushes
+until `ditchddos cluster leave` runs there. With `disconnect`, the panel first asks the node to leave
+(`keep`: the domains it got become its own; `remove`: those that arrived from here are removed), and
+forgets it only when the node did. Reply: the body of `GET /api/cluster`. Errors: `404` a node that is
+not in the cluster, `502` the node did not leave (unreachable, or older than v0.0.5).
+
+## `POST /api/cluster/rotate-ca[?force=1]`
+
+Moves the cluster to a new CA (see `docs/cluster.md`). Reply:
+
+```json
+{ "switched": true, "nodes": [ { "url": "https://10.0.0.2:9443", "result": { "Ok": null } } ],
+  "skipped": [], "error": null }
+```
+
+Without `force`, nodes that cannot take part are listed in `skipped` and nothing changes; with it,
+the move goes on without them.
 
 ## `POST /api/cluster/nodes/check?node=URL`
 

@@ -1,8 +1,8 @@
 use super::ClusterError;
 use super::tls::client_config;
 use super::wire::{
-    API_PREFIX, ApiKeyChange, ConfigReply, FeedsMode, FileDigest, FlushReply, NodeState,
-    TlsRenewal, UnbanReply, XdpDrops, XdpNodeStatus,
+    API_PREFIX, ApiKeyChange, ConfigReply, FeedsMode, FileDigest, FlushReply, LeaveRequest,
+    NodeState, TlsRenewal, UnbanReply, XdpDrops, XdpNodeStatus,
 };
 use crate::config::DitchConfig;
 use crate::server::admin::ErrorReply;
@@ -486,6 +486,17 @@ impl ClusterClient {
     ) -> Result<(), ClusterError> {
         let body = serde_json::to_vec(renewal).map_err(ClusterError::Serialize)?;
         self.request(node, Method::PUT, "tls", body.into(), QUERY_TIMEOUT)
+            .await
+            .map(drop)
+    }
+
+    pub(super) async fn leave(
+        &self,
+        node: &NodeAddress,
+        request: LeaveRequest,
+    ) -> Result<(), ClusterError> {
+        let body = serde_json::to_vec(&request).map_err(ClusterError::Serialize)?;
+        self.request(node, Method::POST, "leave", body.into(), QUERY_TIMEOUT)
             .await
             .map(drop)
     }

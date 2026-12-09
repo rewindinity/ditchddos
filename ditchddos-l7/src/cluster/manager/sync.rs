@@ -453,8 +453,9 @@ impl ClusterManager {
                 .put_tls(
                     node,
                     &TlsRenewal {
-                        cert_pem: pair.cert_pem,
-                        key_pem: pair.key_pem,
+                        cert_pem: Some(pair.cert_pem),
+                        key_pem: Some(pair.key_pem),
+                        ca_pem: None,
                     },
                 )
                 .await

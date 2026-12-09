@@ -3,10 +3,14 @@ use crate::config::ClusterTlsConfig;
 use crate::tls::crypto_provider;
 use arc_swap::ArcSwap;
 use rustls::RootCertStore;
+use rustls::client::danger::HandshakeSignatureValid;
+use rustls::pki_types::UnixTime;
 use rustls::pki_types::pem::{self, PemObject};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::server::{ClientHello, ResolvesServerCert, WebPkiClientVerifier};
 use rustls::sign::CertifiedKey;
+use rustls::{DigitallySignedStruct, DistinguishedName, SignatureScheme};
 use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
@@ -68,11 +72,104 @@ fn identity(
     }
 }
 
-/// The worker's certificate, which the panel may renew while the API runs.
+/// The CA that a client certificate must come from, which a CA rotation replaces while the API
+/// runs. It sends no CA names to clients: the panel has one certificate and sends it anyway.
+#[derive(Debug)]
+pub(crate) struct ReloadingVerifier {
+    inner: std::sync::RwLock<Arc<dyn ClientCertVerifier>>,
+}
+
+impl ReloadingVerifier {
+    fn current(&self) -> Arc<dyn ClientCertVerifier> {
+        Arc::clone(
+            &self
+                .inner
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    fn set(&self, next: Arc<dyn ClientCertVerifier>) {
+        *self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = next;
+    }
+}
+
+impl ClientCertVerifier for ReloadingVerifier {
+    fn offer_client_auth(&self) -> bool {
+        self.current().offer_client_auth()
+    }
+
+    fn client_auth_mandatory(&self) -> bool {
+        self.current().client_auth_mandatory()
+    }
+
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        &[]
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        now: UnixTime,
+    ) -> Result<ClientCertVerified, rustls::Error> {
+        self.current()
+            .verify_client_cert(end_entity, intermediates, now)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.current().verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.current().verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.current().supported_verify_schemes()
+    }
+}
+
+fn client_verifier(roots: RootCertStore) -> Result<Arc<dyn ClientCertVerifier>, String> {
+    WebPkiClientVerifier::builder_with_provider(Arc::new(roots), crypto_provider())
+        .build()
+        .map_err(|err| err.to_string())
+}
+
+fn roots_from_pem(pem: &str) -> Result<RootCertStore, String> {
+    let mut roots = RootCertStore::empty();
+    for cert in CertificateDer::pem_slice_iter(pem.as_bytes()) {
+        roots
+            .add(cert.map_err(|err| err.to_string())?)
+            .map_err(|err| err.to_string())?;
+    }
+    if roots.is_empty() {
+        return Err("no CA certificate".to_string());
+    }
+    Ok(roots)
+}
+
+/// The worker's certificate and the CA it takes clients from, which the panel may renew or
+/// rotate while the API runs.
 pub(crate) struct ServerIdentity {
     current: ArcSwap<CertifiedKey>,
     cert_path: PathBuf,
     key_path: PathBuf,
+    /// `None` when any client with the key may connect.
+    clients: Option<(PathBuf, Arc<ReloadingVerifier>)>,
 }
 
 impl std::fmt::Debug for ServerIdentity {
@@ -104,13 +201,29 @@ pub(crate) fn pem_expires_unix(pem: &[u8]) -> Option<u64> {
 }
 
 impl ServerIdentity {
-    fn load(cert_path: PathBuf, key_path: PathBuf) -> Result<Self, ClusterError> {
+    fn load(
+        cert_path: PathBuf,
+        key_path: PathBuf,
+        ca_path: Option<PathBuf>,
+    ) -> Result<Self, ClusterError> {
         let key = certified(load_chain(&cert_path)?, load_key(&key_path)?)
             .map_err(|reason| file_error(&cert_path, reason))?;
+        let clients = match ca_path {
+            Some(path) => {
+                let verifier = client_verifier(load_roots(&path)?)
+                    .map_err(|reason| file_error(&path, reason))?;
+                let reloading = Arc::new(ReloadingVerifier {
+                    inner: std::sync::RwLock::new(verifier),
+                });
+                Some((path, reloading))
+            }
+            None => None,
+        };
         Ok(Self {
             current: ArcSwap::from_pointee(key),
             cert_path,
             key_path,
+            clients,
         })
     }
 
@@ -125,22 +238,58 @@ impl ServerIdentity {
         (&self.cert_path, &self.key_path)
     }
 
-    /// Checks that the pair belongs together, writes it over the files the API was started with,
-    /// and serves it from the next handshake on.
-    pub(crate) fn replace(&self, cert_pem: &str, key_pem: &str) -> Result<(), String> {
-        let chain = CertificateDer::pem_slice_iter(cert_pem.as_bytes())
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|err| err.to_string())?;
-        if chain.is_empty() {
-            return Err("no certificate".to_string());
+    pub(crate) fn ca_path(&self) -> Option<&Path> {
+        self.clients.as_ref().map(|(path, _)| path.as_path())
+    }
+
+    #[cfg(test)]
+    fn replace(&self, cert_pem: &str, key_pem: &str) -> Result<(), String> {
+        self.apply(Some((cert_pem, key_pem)), None)
+    }
+
+    /// A new certificate, a new CA for clients, or both. Everything is checked before any file
+    /// is written, so a refused change leaves the node as it was.
+    pub(crate) fn apply(
+        &self,
+        pair: Option<(&str, &str)>,
+        ca_pem: Option<&str>,
+    ) -> Result<(), String> {
+        let next = match pair {
+            Some((cert_pem, key_pem)) => {
+                let chain = CertificateDer::pem_slice_iter(cert_pem.as_bytes())
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|err| err.to_string())?;
+                if chain.is_empty() {
+                    return Err("no certificate".to_string());
+                }
+                let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes())
+                    .map_err(|err| err.to_string())?;
+                Some((certified(chain, key)?, cert_pem, key_pem))
+            }
+            None => None,
+        };
+        let verifier = match (ca_pem, &self.clients) {
+            (Some(pem), Some(_)) => Some((client_verifier(roots_from_pem(pem)?)?, pem)),
+            (Some(_), None) => {
+                return Err(
+                    "this node takes clients without a CA; set `cluster.tls.ca_path`".to_string(),
+                );
+            }
+            (None, _) => None,
+        };
+        if let (Some((verifier, pem)), Some((path, reloading))) = (verifier, &self.clients) {
+            super::files::atomic_write_private(path, pem.as_bytes())
+                .map_err(|err| err.to_string())?;
+            reloading.set(verifier);
         }
-        let key =
-            PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).map_err(|err| err.to_string())?;
-        let next = certified(chain, key)?;
-        super::files::atomic_write_private(&self.key_path, key_pem.as_bytes())
-            .and_then(|()| super::files::atomic_write_private(&self.cert_path, cert_pem.as_bytes()))
-            .map_err(|err| err.to_string())?;
-        self.current.store(Arc::new(next));
+        if let Some((certified, cert_pem, key_pem)) = next {
+            super::files::atomic_write_private(&self.key_path, key_pem.as_bytes())
+                .and_then(|()| {
+                    super::files::atomic_write_private(&self.cert_path, cert_pem.as_bytes())
+                })
+                .map_err(|err| err.to_string())?;
+            self.current.store(Arc::new(certified));
+        }
         Ok(())
     }
 }
@@ -161,16 +310,12 @@ pub(super) fn server_config_with_identity(
             "a worker needs `cert_path` and `key_path`".to_string(),
         ));
     };
-    let identity = Arc::new(ServerIdentity::load(cert, key)?);
+    let ca = tls.ca_path.as_ref().map(|ca| base_dir.join(ca));
+    let identity = Arc::new(ServerIdentity::load(cert, key, ca)?);
 
     let provider = crypto_provider();
-    let verifier = match &tls.ca_path {
-        Some(ca) => {
-            let roots = load_roots(&base_dir.join(ca))?;
-            WebPkiClientVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider))
-                .build()
-                .map_err(|err| ClusterError::TlsConfig(err.to_string()))?
-        }
+    let verifier: Arc<dyn ClientCertVerifier> = match &identity.clients {
+        Some((_, reloading)) => Arc::clone(reloading) as Arc<dyn ClientCertVerifier>,
         None => WebPkiClientVerifier::no_client_auth(),
     };
 
@@ -183,12 +328,25 @@ pub(super) fn server_config_with_identity(
     Ok((config, identity))
 }
 
+/// While the panel rotates its cluster CA, it trusts nodes with a certificate from either CA.
+const NEXT_CA: &str = "ca-next.pem";
+
 pub(super) fn client_config(
     tls: Option<&ClusterTlsConfig>,
     base_dir: &Path,
 ) -> Result<rustls::ClientConfig, ClusterError> {
     let roots = match tls.and_then(|tls| tls.ca_path.as_ref()) {
-        Some(ca) => load_roots(&base_dir.join(ca))?,
+        Some(ca) => {
+            let path = base_dir.join(ca);
+            let mut roots = load_roots(&path)?;
+            let next = path.with_file_name(NEXT_CA);
+            if path.file_name().is_some_and(|name| name == "ca.pem") && next.is_file() {
+                for cert in load_chain(&next)? {
+                    roots.add(cert).map_err(|err| file_error(&next, err))?;
+                }
+            }
+            roots
+        }
         None => crate::tls::system_root_store(),
     };
     let identity = tls.map_or(Ok(None), |tls| identity(tls, base_dir))?;
@@ -223,7 +381,8 @@ mod tests {
         let (cert, key) = pair("10.0.0.2");
         std::fs::write(&cert_path, &cert).expect("cert");
         std::fs::write(&key_path, &key).expect("key");
-        let identity = ServerIdentity::load(cert_path.clone(), key_path.clone()).expect("load");
+        let identity =
+            ServerIdentity::load(cert_path.clone(), key_path.clone(), None).expect("load");
         let before = identity.current.load_full();
         assert!(identity.expires_unix().is_some());
 

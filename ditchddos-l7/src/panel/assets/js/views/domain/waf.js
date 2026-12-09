@@ -702,6 +702,7 @@ export async function render(root, { domain: name }) {
     root.append(notice("bad", t("IP sets could not be loaded"), err.message));
   }
   return domainEditor(root, name, {
+    scopes: ["waf"],
     view: "waf",
     title: t("WAF rules"),
     intro: t("Checked top to bottom: the lists, network and geo, automated threats, request inspection, then rate limits. The first rule that stops a request decides."),

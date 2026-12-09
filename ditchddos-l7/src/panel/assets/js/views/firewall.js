@@ -27,6 +27,7 @@ import {
 import { limitsSection } from "./xdplimits.js";
 import { captureSection, hostFirewallSection, servicesSection } from "./xdpfirewall.js";
 import { t, tn } from "../i18n.js";
+import { nodeName } from "../nodes.js";
 
 const REFRESH_MS = 15_000;
 const RANGES = [
@@ -119,7 +120,7 @@ function dropsTable(series) {
     packets: preset.packets,
     nodes: Object.fromEntries(
       series.by_node.map((node) => [
-        node.node,
+        nodeName(node.node),
         node.by_preset.find((entry) => entry.preset === preset.preset)?.packets ?? 0,
       ]),
     ),
@@ -167,7 +168,7 @@ function setsTable(xdp) {
   return table(
     [
       { title: t("Set"), cell: (row) => el("div", el("strong", row.name), el("div.hint", SET_KINDS[row.kind])) },
-      { title: t("Node"), cell: (row) => el("div", row.node, el("div.hint", t("synced {ago}", { ago: ago(row.at) }))) },
+      { title: t("Node"), cell: (row) => el("div", nodeName(row.node), el("div.hint", t("synced {ago}", { ago: ago(row.at) }))) },
       { title: t("State"), cell: (row) => setState(row) },
       { title: t("Prefixes"), cell: (row) => count(row.prefixes) },
       { title: t("At L3"), cell: (row) => count(row.loaded) },
@@ -192,7 +193,7 @@ function synProxySection() {
     nodesBox.replaceChildren(
       table(
         [
-          { title: t("Node"), cell: (n) => el("strong", n.node) },
+          { title: t("Node"), cell: (n) => el("strong", nodeName(n.node)) },
           {
             title: t("Active state"),
             cell: (n) => {
@@ -295,7 +296,7 @@ function quicSection() {
     nodesBox.replaceChildren(
       table(
         [
-          { title: t("Node"), cell: (n) => el("strong", n.node) },
+          { title: t("Node"), cell: (n) => el("strong", nodeName(n.node)) },
           {
             title: t("State"),
             cell: (n) => {
@@ -428,7 +429,7 @@ function interfaceList(status) {
 function interfacesTable(xdp) {
   const rows = xdp?.nodes ?? [];
   if (rows.length === 0) return empty(t("No node reports XDP"));
-  const generic = rows.flatMap((node) => genericInterfaces(node).map((name) => `${node.node}: ${name}`));
+  const generic = rows.flatMap((node) => genericInterfaces(node).map((name) => `${nodeName(node.node)}: ${name}`));
   const tableOf = (columns) => {
     const nodes = table(columns, rows, { rowKey: (node) => node.node });
     if (generic.length === 0) return nodes;
@@ -444,7 +445,7 @@ function interfacesTable(xdp) {
   };
   return tableOf(
     [
-      { title: t("Node"), cell: (node) => el("strong", node.node) },
+      { title: t("Node"), cell: (node) => el("strong", nodeName(node.node)) },
       {
         title: t("Program"),
         cell: (node) => node.error
@@ -572,7 +573,7 @@ export async function render(root) {
       ...stale.map((node) =>
         notice(
           "warn",
-          t("{node} holds the maps of an earlier filter", { node: node.node }),
+          t("{node} holds the maps of an earlier filter", { node: nodeName(node.node) }),
           t("ditchddos-xdp was reloaded after L7 started, so bans written now do not reach the running filter. Restart ditchddos on that node."),
         )),
       ...(enforced || stale.length
@@ -581,7 +582,7 @@ export async function render(root) {
           ? partial.map((node) =>
               notice(
                 "warn",
-                t("XDP does not cover every interface of {node}", { node: node.node }),
+                t("XDP does not cover every interface of {node}", { node: nodeName(node.node) }),
                 t("XDP drops banned packets on {attached}, but {uncovered} has an address and no XDP program, so L7 also rejects banned clients there. Attach XDP to it as well (systemctl enable --now ditchddos-xdp@NAME), or list it under Internal interfaces if no outside traffic arrives on it.", {
                   attached: node.list.interfaces.join(", "),
                   uncovered: (node.list.uncovered ?? []).join(", "),
@@ -594,7 +595,7 @@ export async function render(root) {
                 t("Banned addresses are rejected with 403 at L7 instead, after their connections are accepted. Packets are only dropped while the XDP program is attached to an interface."),
               ),
             ]),
-      ...failed.map((node) => notice("bad", t("{node} did not answer", { node: node.node }), node.error)),
+      ...failed.map((node) => notice("bad", t("{node} did not answer", { node: nodeName(node.node) }), node.error)),
     );
 
     totals.textContent = shown.length < total
@@ -625,7 +626,7 @@ export async function render(root) {
               },
               { title: t("Time left"), cell: (row) => duration(row.remaining_secs) },
               { title: t("Dropped"), cell: (row) => compact(row.dropped_packets) },
-              { title: t("Node"), cell: (row) => el("span.nowrap", row.node) },
+              { title: t("Node"), cell: (row) => el("span.nowrap", nodeName(row.node)) },
               {
                 title: "",
                 cell: (row) =>
@@ -678,7 +679,7 @@ export async function render(root) {
       .map((node) => {
         const dropped = node.status.dropped.reduce((sum, entry) => sum + entry.packets, 0);
         const where = node.status.interfaces.length > 0 ? node.status.interfaces.join(", ") : t("no interface");
-        return t("{node}: {dropped} since its maps were created, on {where}", { node: node.node, dropped: compact(dropped), where });
+        return t("{node}: {dropped} since its maps were created, on {where}", { node: nodeName(node.node), dropped: compact(dropped), where });
       });
     const breakdown = series.by_preset.length > 0
       ? [dropsTable(series)]

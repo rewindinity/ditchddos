@@ -66,6 +66,7 @@ impl Panel {
     /// The nodes that fetch: this one, plus every worker when each node fetches for itself.
     fn fans_out(&self) -> bool {
         self.context.engine.load().feeds.fetch_on == FetchOn::EachNode
+            || !self.context.manager.feed_fetching_nodes().is_empty()
     }
 
     fn known_feed(&self, name: &str) -> Result<(), Refusal> {

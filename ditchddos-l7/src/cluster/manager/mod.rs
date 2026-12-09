@@ -1,4 +1,5 @@
 mod calls;
+pub use calls::CaRotation;
 mod sync;
 
 use crate::cluster::ClusterError;

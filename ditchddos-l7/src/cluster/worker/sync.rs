@@ -1,8 +1,9 @@
 use super::{ApiState, Done, MAX_CONFIG_BYTES};
 use crate::cluster::files::{FileKind, SyncedFileError, SyncedFiles};
 use crate::cluster::wire::{
-    ApiKeyChange, ConfigReply, FEATURE_DOMAIN_SCOPES, FEATURE_FETCH_FEEDS, FEATURE_TLS_RENEW,
-    FeedsMode, NodeState, TlsRenewal, config_fingerprint,
+    ApiKeyChange, ConfigReply, FEATURE_CA_ROTATION, FEATURE_DOMAIN_SCOPES, FEATURE_FETCH_FEEDS,
+    FEATURE_LEAVE, FEATURE_TLS_RENEW, FeedsMode, LeaveRequest, NodeState, TlsRenewal,
+    config_fingerprint,
 };
 use crate::config::{DitchConfig, MIN_CLUSTER_API_KEY_BYTES, SyncScope, TlsCertConfig};
 use crate::config::{DomainConfig, normalize_domain};
@@ -94,6 +95,8 @@ impl ApiState {
                 FEATURE_DOMAIN_SCOPES,
                 FEATURE_TLS_RENEW,
                 FEATURE_FETCH_FEEDS,
+                FEATURE_LEAVE,
+                FEATURE_CA_ROTATION,
             ]
             .map(str::to_owned)
             .to_vec(),
@@ -347,6 +350,42 @@ impl ApiState {
         Ok(Done {})
     }
 
+    /// What `ditchddos cluster leave` does, asked by the source: the node keeps serving, the key
+    /// it was managed with stops opening this API, and the rest applies with the next restart.
+    pub(super) async fn leave(&self, body: Incoming) -> Result<Done, Refusal> {
+        let bytes = read_body(body, 1024).await?;
+        let request: LeaveRequest = serde_json::from_slice(&bytes).map_err(Refusal::bad_request)?;
+        let _serialized = self.mutations.lock().await;
+        let path = self.context.layout.cluster_sync_file();
+        let state = crate::cluster::scopes::SyncState::load(&path);
+        let edit = self.context.engine.edit().await;
+        let mut next = (*edit.current()).clone();
+        let left = crate::cluster::join::leave(
+            &mut next,
+            self.context.layout.base_dir(),
+            &state,
+            request.remove_domains,
+        )
+        .map_err(Refusal::internal)?;
+        validate_config(&next).map_err(Refusal::unprocessable)?;
+        edit.save(next).await.map_err(Refusal::internal)?;
+        drop(edit);
+        if let Err(err) = std::fs::remove_file(&path)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            warn!(%err, "Cannot delete the cluster sync state");
+        }
+        crate::cluster::scopes::set_certificate_handover(std::collections::BTreeSet::new());
+        crate::feeds::set_fetched_for_source(false);
+        info!(
+            source = left.source.as_deref().unwrap_or("-"),
+            domains = left.domains.len(),
+            removed = left.removed,
+            "Left the cluster at the source's request"
+        );
+        Ok(Done {})
+    }
+
     /// From now on the source sends no feed files, and this node fetches its feeds itself.
     pub(super) async fn put_feeds_mode(&self, body: Incoming) -> Result<Done, Refusal> {
         let bytes = read_body(body, 1024).await?;
@@ -379,19 +418,41 @@ impl ApiState {
                 "the cluster API of this node runs without TLS",
             ));
         };
+        let base = self.context.layout.base_dir();
         let (cert, key) = identity.paths();
-        if !crate::cluster::join::is_join_pair(self.context.layout.base_dir(), cert, key) {
+        let ca_is_joined = identity
+            .ca_path()
+            .is_some_and(|ca| crate::cluster::join::is_join_ca(base, ca));
+        if !crate::cluster::join::is_join_pair(base, cert, key)
+            || (renewal.ca_pem.is_some() && !ca_is_joined)
+        {
             return Err(Refusal::new(
                 StatusCode::CONFLICT,
                 "this node uses a cluster certificate of its own; renew it by hand",
             ));
         }
+        let pair = match (renewal.cert_pem, renewal.key_pem) {
+            (Some(cert), Some(key)) => Some((cert, key)),
+            (None, None) => None,
+            _ => {
+                return Err(Refusal::bad_request(
+                    "`cert_pem` and `key_pem` come together",
+                ));
+            }
+        };
+        let ca_pem = renewal.ca_pem;
         let _serialized = self.mutations.lock().await;
-        tokio::task::spawn_blocking(move || identity.replace(&renewal.cert_pem, &renewal.key_pem))
-            .await
-            .map_err(Refusal::internal)?
-            .map_err(Refusal::unprocessable)?;
-        info!("Switched to the cluster certificate the panel renewed");
+        tokio::task::spawn_blocking(move || {
+            identity.apply(
+                pair.as_ref()
+                    .map(|(cert, key)| (cert.as_str(), key.as_str())),
+                ca_pem.as_deref(),
+            )
+        })
+        .await
+        .map_err(Refusal::internal)?
+        .map_err(Refusal::unprocessable)?;
+        info!("Switched to the cluster certificates the panel sent");
         Ok(Done {})
     }
 

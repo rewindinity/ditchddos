@@ -451,6 +451,9 @@ pub struct SyncState {
     pub domain_scopes: DomainScopes,
     /// The source no longer sends feed files: this node fetches its feeds itself.
     pub fetch_feeds: bool,
+    /// Of the domains the source sent, those this node did not have before. `None` in a file
+    /// from before v0.0.5, which did not tell them apart.
+    pub arrived: Option<BTreeSet<String>>,
 }
 
 pub const SYNC_STATE_VERSION: u32 = 1;
@@ -602,6 +605,7 @@ pub fn merge(
     };
     let mut list: Vec<Value> = Vec::new();
     let mut pushed: BTreeSet<String> = BTreeSet::new();
+    let mut arrived = state.arrived.take().unwrap_or_default();
     if scopes.contains(&SyncScope::Domains) {
         let incoming_names: BTreeSet<String> =
             domains(&there).into_iter().map(domain_name).collect();
@@ -609,7 +613,10 @@ pub fn merge(
             let name = domain_name(theirs);
             let domain = match find_local(&name) {
                 Some(ours) => combine(theirs, ours, own_scopes(&name)),
-                None => arrive(theirs),
+                None => {
+                    arrived.insert(name.clone());
+                    arrive(theirs)
+                }
             };
             state.origins.insert(name.clone(), source.to_string());
             pushed.insert(name);
@@ -649,11 +656,15 @@ pub fn merge(
                     .is_some_and(|own| own.contains(&SyncScope::Domains))
             {
                 state.origins.insert(name.clone(), source.to_string());
+                arrived.insert(name.clone());
                 pushed.insert(name);
                 list.push(arrive(theirs));
             }
         }
     }
+    let listed: BTreeSet<String> = list.iter().map(domain_name).collect();
+    arrived.retain(|name| listed.contains(name));
+    state.arrived = Some(arrived);
     state.pushed_domains = pushed;
     if let Some(object) = merged.as_object_mut() {
         object.insert("domains".to_string(), Value::Array(list));

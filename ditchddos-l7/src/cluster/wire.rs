@@ -75,8 +75,11 @@ impl NodeState {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TlsRenewal {
-    pub cert_pem: String,
-    pub key_pem: String,
+    pub cert_pem: Option<String>,
+    pub key_pem: Option<String>,
+    /// The CAs the node takes the panel's client certificate from, during a CA rotation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_pem: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -304,6 +307,19 @@ mod tests {
             config_fingerprint(&changed).expect("changed")
         );
     }
+}
+
+/// The node takes `ca_pem` on `PUT tls`.
+pub const FEATURE_CA_ROTATION: &str = "ca_rotation";
+
+/// The node takes `POST leave`.
+pub const FEATURE_LEAVE: &str = "leave";
+
+/// What `POST leave` does with the domains the source sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LeaveRequest {
+    pub remove_domains: bool,
 }
 
 /// Whether the node fetches feed files itself, as `PUT feeds/mode` sets it.

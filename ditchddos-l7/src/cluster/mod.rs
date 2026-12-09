@@ -13,7 +13,7 @@ use thiserror::Error;
 
 pub use client::CheckStep;
 pub use files::{FileKind, SyncedFileError, SyncedFiles};
-pub use manager::{ClusterManager, ClusterService, NodeReply, NodeStatus, ScopeStatus};
+pub use manager::{CaRotation, ClusterManager, ClusterService, NodeReply, NodeStatus, ScopeStatus};
 pub(crate) use wire::sha256_hex;
 pub use wire::{
     ConfigReply, FileDigest, FlushReply, NodeState, UnbanReply, XdpDrops, XdpNodeStatus,
