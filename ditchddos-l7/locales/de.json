@@ -2985,7 +2985,20 @@
     "turned off on this node": "auf diesem Knoten ausgeschaltet",
     "{share} in the range before": "{share} im Zeitraum davor",
     "{share} of encrypted requests": "{share} der verschlüsselten Anfragen",
-    "{share}% against the range before": "{share} % gegenüber dem Zeitraum davor"
+    "{share}% against the range before": "{share} % gegenüber dem Zeitraum davor",
+    "Idle": "Leerlauf",
+    "In flight": "In Bearbeitung",
+    "Last request": "Letzte Anfrage",
+    "Filter by address": "Nach Adresse filtern",
+    "Busiest addresses": "Aktivste Adressen",
+    "Refresh every 5 seconds": "Alle 5 Sekunden aktualisieren",
+    "Also carries {domains}": "Trägt auch {domains}",
+    "{n} connections": {"one": "{n} Verbindung", "other": "{n} Verbindungen"},
+    "{shown} of {matching} shown": "{shown} von {matching} angezeigt",
+    "No open connections for this domain.": "Keine offenen Verbindungen für diese Domain.",
+    "No connection matches.": "Keine Verbindung passt.",
+    "The connections could not be listed": "Die Verbindungen konnten nicht aufgelistet werden",
+    "Client connections open on each node for {name} right now. A connection shows here once it sent a request for this domain, or while its TLS handshake chose it and no request came yet.": "Client-Verbindungen, die gerade auf jedem Knoten für {name} offen sind. Eine Verbindung erscheint hier, sobald sie eine Anfrage für diese Domain gesendet hat, oder solange ihr TLS-Handshake sie gewählt hat und noch keine Anfrage kam."
   },
   "server": {
     "L3 flood passing XDP": "L3-Flut passiert XDP",

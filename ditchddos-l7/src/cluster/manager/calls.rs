@@ -207,6 +207,22 @@ impl ClusterManager {
         .await
     }
 
+    /// A worker older than this call answers with an unknown route.
+    pub async fn connections(
+        &self,
+        domain: &str,
+        filter: &str,
+    ) -> Vec<NodeReply<crate::server::live::ConnectionListing>> {
+        let domain = Arc::new(domain.to_owned());
+        let filter = Arc::new(filter.to_owned());
+        self.on_every_node(move |client, node| {
+            let domain = Arc::clone(&domain);
+            let filter = Arc::clone(&filter);
+            async move { client.connections(&node, &domain, &filter).await }
+        })
+        .await
+    }
+
     pub async fn certificates(&self) -> Vec<NodeReply<Vec<RenewalStatus>>> {
         self.on_every_node(|client, node| async move { client.certificates(&node).await })
             .await

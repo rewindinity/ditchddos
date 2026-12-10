@@ -2985,7 +2985,20 @@
     "turned off on this node": "slået fra på denne node",
     "{share} in the range before": "{share} i perioden før",
     "{share} of encrypted requests": "{share} af krypterede anmodninger",
-    "{share}% against the range before": "{share} % i forhold til perioden før"
+    "{share}% against the range before": "{share} % i forhold til perioden før",
+    "Idle": "Inaktiv",
+    "In flight": "I gang",
+    "Last request": "Seneste forespørgsel",
+    "Filter by address": "Filtrér efter adresse",
+    "Busiest addresses": "Mest aktive adresser",
+    "Refresh every 5 seconds": "Opdater hvert 5. sekund",
+    "Also carries {domains}": "Bærer også {domains}",
+    "{n} connections": {"one": "{n} forbindelse", "other": "{n} forbindelser"},
+    "{shown} of {matching} shown": "{shown} af {matching} vist",
+    "No open connections for this domain.": "Ingen åbne forbindelser til dette domæne.",
+    "No connection matches.": "Ingen forbindelse matcher.",
+    "The connections could not be listed": "Forbindelserne kunne ikke vises",
+    "Client connections open on each node for {name} right now. A connection shows here once it sent a request for this domain, or while its TLS handshake chose it and no request came yet.": "Klientforbindelser, der er åbne lige nu på hver node for {name}. En forbindelse vises her, når den har sendt en forespørgsel til dette domæne, eller mens dens TLS-handshake valgte det, og der endnu ikke er kommet nogen forespørgsel."
   },
   "server": {
     "L3 flood passing XDP": "L3-flod, der passerer XDP",

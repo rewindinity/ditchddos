@@ -416,6 +416,14 @@ impl Activity {
         }
     }
 
+    pub(crate) fn in_flight(&self) -> u32 {
+        u32::try_from(self.state().in_flight).unwrap_or(u32::MAX)
+    }
+
+    pub(crate) fn written(&self) -> u64 {
+        self.written.load(Ordering::Acquire)
+    }
+
     /// Returns the request's number on this connection, counting from 1. A request in flight with
     /// nothing being sent has no deadline, so the waiter needs no wake-up.
     pub(crate) fn begin_request(self: &Arc<Self>) -> (u64, InFlight) {

@@ -2985,7 +2985,20 @@
     "turned off on this node": "uitgeschakeld op deze node",
     "{share} in the range before": "{share} in de periode ervoor",
     "{share} of encrypted requests": "{share} van de versleutelde verzoeken",
-    "{share}% against the range before": "{share}% ten opzichte van de periode ervoor"
+    "{share}% against the range before": "{share}% ten opzichte van de periode ervoor",
+    "Idle": "Inactief",
+    "In flight": "Bezig",
+    "Last request": "Laatste verzoek",
+    "Filter by address": "Filteren op adres",
+    "Busiest addresses": "Drukste adressen",
+    "Refresh every 5 seconds": "Elke 5 seconden vernieuwen",
+    "Also carries {domains}": "Draagt ook {domains}",
+    "{n} connections": {"one": "{n} verbinding", "other": "{n} verbindingen"},
+    "{shown} of {matching} shown": "{shown} van {matching} getoond",
+    "No open connections for this domain.": "Geen open verbindingen voor dit domein.",
+    "No connection matches.": "Geen verbinding komt overeen.",
+    "The connections could not be listed": "De verbindingen konden niet worden opgehaald",
+    "Client connections open on each node for {name} right now. A connection shows here once it sent a request for this domain, or while its TLS handshake chose it and no request came yet.": "Clientverbindingen die nu op elke node open staan voor {name}. Een verbinding verschijnt hier zodra ze een verzoek voor dit domein heeft gestuurd, of zolang haar TLS-handshake het koos en er nog geen verzoek kwam."
   },
   "server": {
     "L3 flood passing XDP": "L3-vloed die XDP passeert",

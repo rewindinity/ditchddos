@@ -2985,7 +2985,20 @@
     "turned off on this node": "avstängt på denna nod",
     "{share} in the range before": "{share} under perioden innan",
     "{share} of encrypted requests": "{share} av krypterade förfrågningar",
-    "{share}% against the range before": "{share} % jämfört med perioden innan"
+    "{share}% against the range before": "{share} % jämfört med perioden innan",
+    "Idle": "Inaktiv",
+    "In flight": "Pågår",
+    "Last request": "Senaste begäran",
+    "Filter by address": "Filtrera på adress",
+    "Busiest addresses": "Mest aktiva adresser",
+    "Refresh every 5 seconds": "Uppdatera var 5:e sekund",
+    "Also carries {domains}": "Bär även {domains}",
+    "{n} connections": {"one": "{n} anslutning", "other": "{n} anslutningar"},
+    "{shown} of {matching} shown": "{shown} av {matching} visas",
+    "No open connections for this domain.": "Inga öppna anslutningar för den här domänen.",
+    "No connection matches.": "Ingen anslutning matchar.",
+    "The connections could not be listed": "Anslutningarna kunde inte listas",
+    "Client connections open on each node for {name} right now. A connection shows here once it sent a request for this domain, or while its TLS handshake chose it and no request came yet.": "Klientanslutningar som är öppna just nu på varje nod för {name}. En anslutning visas här när den har skickat en begäran för den här domänen, eller medan dess TLS-handskakning valde den och ingen begäran har kommit än."
   },
   "server": {
     "L3 flood passing XDP": "L3-flod som passerar XDP",

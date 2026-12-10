@@ -34,6 +34,7 @@ per area, so a bot that only reports statistics can hold a token that can do not
 | [domain/challenge.md](domain/challenge.md) | Challenge types, tiers, proof of work, Turnstile |
 | [domain/api-protection.md](domain/api-protection.md) | API paths, OpenAPI contract, API keys, JWT and limits per caller |
 | [domain/cache.md](domain/cache.md) | Cache rules, compression, cache listing, rule tests and purges |
+| [domain/connections.md](domain/connections.md) | Client connections open right now for one domain, per node |
 | [domain/certificate.md](domain/certificate.md) | The TLS certificate of one domain: ACME, upload, renewal, policy |
 | [domain/edge.md](domain/edge.md) | CORS, header rules and checking them |
 | [domain/error-pages.md](domain/error-pages.md) | Error page modes and previews |

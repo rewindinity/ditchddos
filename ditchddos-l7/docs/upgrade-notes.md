@@ -6,6 +6,10 @@ the panel) before updating.
 
 ## Upgrade notes
 
+- To v0.0.5: a domain's **Connections** page lists the client connections each node holds for it now
+  (`GET /api/domains/{name}/connections`, `stats: read`; workers answer `GET /cluster/v1/connections/{domain}`).
+  A worker on an older release shows as not answering on that page until it is updated; nothing
+  else changes.
 - To v0.0.5: cluster settings moved from Settings to **Administration → Clusters**, which adds nodes
   with one join command (`ditchddos cluster join`), and chooses per node its scopes, its domains and
   scopes for single domains (`cluster.peers`, absent until used; `cluster.peer_scopes` keeps its

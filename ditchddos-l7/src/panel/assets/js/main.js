@@ -12,6 +12,7 @@ import * as certificates from "./views/certificates.js";
 import * as clusters from "./views/clusters.js";
 import * as domainCache from "./views/domain/cache.js";
 import * as domainChallenge from "./views/domain/challenge.js";
+import * as domainConnections from "./views/domain/connections.js";
 import * as domainApi from "./views/domain/api.js";
 import { domainHref } from "./views/domain/common.js";
 import * as domainEdge from "./views/domain/edge.js";
@@ -79,6 +80,7 @@ const DOMAIN_NAV = [
   ]],
   [t("Insights"), [
     ["logs", t("Logs"), "bx-list-ul", domainLogs],
+    ["connections", t("Connections"), "bx-network-chart", domainConnections],
   ]],
   [t("Domain"), [
     ["settings", t("Settings"), "bx-cog", domainSettings],
@@ -92,7 +94,7 @@ const GLOBAL_AREAS = {
   activity: "activity", notifications: "notifications", backup: "backup", settings: "settings",
   clusters: "system",
 };
-const DOMAIN_AREAS = { ssl: "certificates", cache: "cache", logs: "stats" };
+const DOMAIN_AREAS = { ssl: "certificates", cache: "cache", logs: "stats", connections: "stats" };
 
 function reaches(context, key) {
   const user = frame?.session.user;

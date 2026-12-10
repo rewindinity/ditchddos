@@ -89,6 +89,8 @@ export const api = {
     request("POST", `domains/${segment(name)}/purge`, target ? { json: target } : {}),
   cacheEntries: (name, search) =>
     request("GET", `domains/${segment(name)}/cache${search ? `?${new URLSearchParams({ search })}` : ""}`),
+  domainConnections: (name, filter) =>
+    request("GET", `domains/${segment(name)}/connections${filter ? `?${new URLSearchParams({ filter })}` : ""}`),
   testCacheRule: (name, test) =>
     request("POST", `domains/${segment(name)}/cache/test`, { json: test }),
   underAttack: () => request("GET", "under-attack"),

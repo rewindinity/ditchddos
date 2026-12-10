@@ -2985,7 +2985,20 @@
     "turned off on this node": "wyłączone na tym węźle",
     "{share} in the range before": "{share} w poprzednim okresie",
     "{share} of encrypted requests": "{share} szyfrowanych żądań",
-    "{share}% against the range before": "{share}% względem poprzedniego okresu"
+    "{share}% against the range before": "{share}% względem poprzedniego okresu",
+    "Idle": "Bezczynne",
+    "In flight": "W toku",
+    "Last request": "Ostatnie żądanie",
+    "Filter by address": "Filtruj po adresie",
+    "Busiest addresses": "Najaktywniejsze adresy",
+    "Refresh every 5 seconds": "Odświeżaj co 5 sekund",
+    "Also carries {domains}": "Obsługuje też {domains}",
+    "{n} connections": {"one": "{n} połączenie", "few": "{n} połączenia", "many": "{n} połączeń", "other": "{n} połączenia"},
+    "{shown} of {matching} shown": "pokazano {shown} z {matching}",
+    "No open connections for this domain.": "Brak otwartych połączeń do tej domeny.",
+    "No connection matches.": "Żadne połączenie nie pasuje.",
+    "The connections could not be listed": "Nie udało się pobrać listy połączeń",
+    "Client connections open on each node for {name} right now. A connection shows here once it sent a request for this domain, or while its TLS handshake chose it and no request came yet.": "Połączenia klientów otwarte teraz na każdym węźle dla {name}. Połączenie pojawia się tu, gdy wyśle żądanie do tej domeny, albo gdy wybrał ją jego handshake TLS, a żadne żądanie jeszcze nie przyszło."
   },
   "server": {
     "L3 flood passing XDP": "Zalew L3 przechodzący przez XDP",

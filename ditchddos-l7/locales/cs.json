@@ -2985,7 +2985,20 @@
     "turned off on this node": "vypnuto na tomto uzlu",
     "{share} in the range before": "{share} v předchozím období",
     "{share} of encrypted requests": "{share} šifrovaných požadavků",
-    "{share}% against the range before": "{share} % oproti předchozímu období"
+    "{share}% against the range before": "{share} % oproti předchozímu období",
+    "Idle": "Nečinné",
+    "In flight": "Probíhá",
+    "Last request": "Poslední požadavek",
+    "Filter by address": "Filtrovat podle adresy",
+    "Busiest addresses": "Nejaktivnější adresy",
+    "Refresh every 5 seconds": "Obnovovat každých 5 sekund",
+    "Also carries {domains}": "Obsluhuje také {domains}",
+    "{n} connections": {"one": "{n} spojení", "few": "{n} spojení", "other": "{n} spojení"},
+    "{shown} of {matching} shown": "zobrazeno {shown} z {matching}",
+    "No open connections for this domain.": "Žádná otevřená spojení pro tuto doménu.",
+    "No connection matches.": "Žádné spojení neodpovídá.",
+    "The connections could not be listed": "Spojení se nepodařilo vypsat",
+    "Client connections open on each node for {name} right now. A connection shows here once it sent a request for this domain, or while its TLS handshake chose it and no request came yet.": "Klientská spojení otevřená právě teď na každém uzlu pro {name}. Spojení se zde zobrazí, jakmile pošle požadavek pro tuto doménu, nebo dokud ji zvolil jeho TLS handshake a žádný požadavek zatím nepřišel."
   },
   "server": {
     "L3 flood passing XDP": "L3 záplava procházející přes XDP",

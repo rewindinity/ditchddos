@@ -2985,7 +2985,20 @@
     "turned off on this node": "выключено на этом узле",
     "{share} in the range before": "{share} в предыдущем периоде",
     "{share} of encrypted requests": "{share} зашифрованных запросов",
-    "{share}% against the range before": "{share}% к предыдущему периоду"
+    "{share}% against the range before": "{share}% к предыдущему периоду",
+    "Idle": "Простой",
+    "In flight": "Выполняется",
+    "Last request": "Последний запрос",
+    "Filter by address": "Фильтр по адресу",
+    "Busiest addresses": "Самые активные адреса",
+    "Refresh every 5 seconds": "Обновлять каждые 5 секунд",
+    "Also carries {domains}": "Также обслуживает {domains}",
+    "{n} connections": {"one": "{n} соединение", "few": "{n} соединения", "many": "{n} соединений", "other": "{n} соединения"},
+    "{shown} of {matching} shown": "показано {shown} из {matching}",
+    "No open connections for this domain.": "Нет открытых соединений для этого домена.",
+    "No connection matches.": "Ни одно соединение не подходит.",
+    "The connections could not be listed": "Не удалось получить список соединений",
+    "Client connections open on each node for {name} right now. A connection shows here once it sent a request for this domain, or while its TLS handshake chose it and no request came yet.": "Клиентские соединения, открытые сейчас на каждом узле для {name}. Соединение появляется здесь, как только отправит запрос к этому домену, или пока его выбрал TLS-рукопожатие, а запросов ещё не было."
   },
   "server": {
     "L3 flood passing XDP": "L3-флуд, проходящий через XDP",

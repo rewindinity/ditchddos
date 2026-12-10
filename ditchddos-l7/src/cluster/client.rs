@@ -411,6 +411,19 @@ impl ClusterClient {
             .await
     }
 
+    pub(super) async fn connections(
+        &self,
+        node: &NodeAddress,
+        domain: &str,
+        filter: &str,
+    ) -> Result<crate::server::live::ConnectionListing, ClusterError> {
+        let filter =
+            percent_encoding::utf8_percent_encode(filter, percent_encoding::NON_ALPHANUMERIC);
+        let path = format!("connections/{domain}?filter={filter}");
+        self.json(node, Method::GET, &path, Bytes::new(), QUERY_TIMEOUT)
+            .await
+    }
+
     pub(super) async fn flush_preset(
         &self,
         node: &NodeAddress,

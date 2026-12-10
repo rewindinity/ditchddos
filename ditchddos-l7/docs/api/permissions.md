@@ -68,6 +68,7 @@ own domains ([authentication.md](authentication.md#domains)).
 | GET | `/api/logs` | read | with `?domain=` |
 | GET | `/api/traffic/domains` | read | |
 | GET | `/api/metrics/guide` | read | |
+| GET | `/api/domains/{name}/connections` | read | domain |
 
 ### `reports`
 

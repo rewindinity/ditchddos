@@ -566,16 +566,18 @@ fn edge_answer(
 pub(crate) async fn dispatch_request(
     req: Request<ReqBody>,
     connection: Arc<ConnectionMetadata>,
+    live: &crate::server::live::LiveConnection,
     shared: &crate::server::tcp::Listening,
 ) -> (Response<RespBody>, SendLimits) {
     let mut limits = SendLimits::default();
-    let response = dispatch(req, connection, shared, &mut limits).await;
+    let response = dispatch(req, connection, live, shared, &mut limits).await;
     (response, limits)
 }
 
 async fn dispatch(
     mut req: Request<ReqBody>,
     connection: Arc<ConnectionMetadata>,
+    live: &crate::server::live::LiveConnection,
     shared: &crate::server::tcp::Listening,
     limits: &mut SendLimits,
 ) -> Response<RespBody> {
@@ -616,6 +618,13 @@ async fn dispatch(
             RequestContext::with_runtime(connection, runtime, host, Some(idx)).with_client(client);
         let domain_cfg = &ctx.config().domains[idx];
         *limits = SendLimits::of(&domain_cfg.limits);
+        live.saw(
+            &domain_cfg.domain,
+            ctx.client_ip(),
+            req.version(),
+            req.method(),
+            req.uri().path(),
+        );
 
         if let Some(rejection_status) = validate_transport_and_protocol_policy(&req, &ctx, idx) {
             let refused = plain_status_response(
@@ -1052,6 +1061,7 @@ mod tests {
             "198.51.100.10:54321".parse().expect("addr"),
             "0.0.0.0:80".parse().expect("addr"),
         ));
+        let live = crate::server::live::LiveConnection::unlisted(&conn);
         let send = |host: &'static str, length: &'static str, body: &'static [u8]| {
             let req = Request::builder()
                 .uri("/upload")
@@ -1064,7 +1074,7 @@ mod tests {
                         .boxed(),
                 )
                 .expect("req");
-            dispatch_request(req, Arc::clone(&conn), &shared)
+            dispatch_request(req, Arc::clone(&conn), &live, &shared)
         };
         let header = |resp: &Response<RespBody>, name| {
             resp.headers()
@@ -1293,6 +1303,7 @@ mod tests {
         let peer: std::net::SocketAddr = "198.51.100.10:54321".parse().expect("addr");
         let local: std::net::SocketAddr = "0.0.0.0:443".parse().expect("addr");
         let conn = Arc::new(ConnectionMetadata::plaintext(peer, local));
+        let live = crate::server::live::LiveConnection::unlisted(&conn);
 
         let ok_handler = FnRequestHandler::new(|_req, _ctx| async {
             plain_status_response(StatusCode::OK, "DitchDDoS L7 OK\n")
@@ -1315,7 +1326,7 @@ mod tests {
             .header(HOST, "h3.example.com")
             .body(Empty::<Bytes>::new().map_err(|e| match e {}).boxed())
             .expect("req");
-        let (resp_h3, _) = dispatch_request(req_h3, Arc::clone(&conn), &shared).await;
+        let (resp_h3, _) = dispatch_request(req_h3, Arc::clone(&conn), &live, &shared).await;
         assert_eq!(resp_h3.status(), StatusCode::OK);
         assert_eq!(
             resp_h3.headers().get(ALT_SVC).and_then(|v| v.to_str().ok()),
@@ -1327,7 +1338,7 @@ mod tests {
             .header(HOST, "noh3.example.com")
             .body(Empty::<Bytes>::new().map_err(|e| match e {}).boxed())
             .expect("req");
-        let (resp_noh3, _) = dispatch_request(req_noh3, conn, &shared).await;
+        let (resp_noh3, _) = dispatch_request(req_noh3, Arc::clone(&conn), &live, &shared).await;
         assert_eq!(resp_noh3.status(), StatusCode::OK);
         assert!(resp_noh3.headers().get(ALT_SVC).is_none());
     }

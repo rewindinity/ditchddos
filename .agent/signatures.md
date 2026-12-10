@@ -234,8 +234,8 @@ L316 impl CliArgs
   L363 fn config_path(&self) -> PathBuf
 
 ### ditchddos-l7/src/cluster/client.rs
-L670 struct CheckStep
-L730 (crate) fn explain(err: &ClusterError, host: &str, port: u16) -> Option<String>
+L683 struct CheckStep
+L743 (crate) fn explain(err: &ClusterError, host: &str, port: u16) -> Option<String>
 
 ### ditchddos-l7/src/cluster/files.rs
 L20 (crate) const GZIP_ABOVE_BYTES: usize
@@ -292,28 +292,29 @@ L30 impl ClusterManager
   L175 async fn purge_cache(&self, domain: &str) -> Vec<NodeReply<()>>
   L180 async fn purge_cache_matching(&self, domain: &str, target: &crate::optimization::PurgeRequest) -> Vec<NodeReply<()>>
   L195 async fn cache_entries(&self, domain: &str, search: &str) -> Vec<NodeReply<crate::optimization::CacheListing>>
-  L210 async fn certificates(&self) -> Vec<NodeReply<Vec<RenewalStatus>>>
-  L215 async fn reports(&self) -> Vec<NodeReply<crate::notify::NodeReport>>
-  L221 async fn renew_certificate(&self, domain: &str) -> Vec<NodeReply<RenewalStatus>>
-  L230 async fn xdp_statuses(&self) -> Vec<NodeReply<XdpNodeStatus>>
-  L235 async fn upstreams(&self) -> Vec<NodeReply<Vec<crate::proxy::DomainUpstreams>>>
-  L244 async fn rotate_api_keys(&self, keys: BTreeMap<String, String>, own: Option<String>) -> (Vec<NodeReply<()>>, bool)
-  L326 async fn xdp_drops(&self) -> Vec<NodeReply<XdpDrops>>
-  L332 async fn set_node_limits(&self, url: &str, limits: Option<&XdpLimitsOverride>) -> Option<Result<XdpNodeStatus, String>>
-  L347 async fn feeds(&self) -> Vec<NodeReply<crate::feeds::FeedsReport>>
-  L357 async fn rotate_ca(&self, force: bool) -> CaRotation
-  L534 async fn leave(&self, url: &str, remove_domains: bool) -> Option<Result<(), String>>
-  L542 async fn diagnose(&self, url: &str) -> Option<Vec<CheckStep>>
-  L559 async fn update_feed(&self, name: &str) -> Vec<NodeReply<Vec<crate::feeds::RunSummary>>>
-  L568 async fn countries(&self) -> Vec<NodeReply<crate::feeds::CountriesReport>>
-  L574 async fn update_countries(&self, codes: &[String]) -> Vec<NodeReply<crate::feeds::CountriesReport>>
-  L586 async fn apply_held_country(&self, iso: &str) -> Vec<NodeReply<crate::feeds::RunRecord>>
-  L595 async fn asns(&self) -> Vec<NodeReply<crate::feeds::AsnsReport>>
-  L601 async fn update_asns(&self, numbers: &[String]) -> Vec<NodeReply<crate::feeds::AsnsReport>>
-  L613 async fn apply_held_asn(&self, name: &str) -> Vec<NodeReply<crate::feeds::RunRecord>>
-  L622 async fn apply_held_feed(&self, name: &str) -> Vec<NodeReply<crate::feeds::RunRecord>>
-  L632 async fn feed_history(&self, url: &str, name: &str) -> Option<Result<Vec<crate::feeds::RunRecord>, String>>
-  L643 async fn flush_preset(&self, preset: BanPreset) -> Vec<NodeReply<FlushReply>>
+  L211 async fn connections(&self, domain: &str, filter: &str) -> Vec<NodeReply<crate::server::live::ConnectionListing>>
+  L226 async fn certificates(&self) -> Vec<NodeReply<Vec<RenewalStatus>>>
+  L231 async fn reports(&self) -> Vec<NodeReply<crate::notify::NodeReport>>
+  L237 async fn renew_certificate(&self, domain: &str) -> Vec<NodeReply<RenewalStatus>>
+  L246 async fn xdp_statuses(&self) -> Vec<NodeReply<XdpNodeStatus>>
+  L251 async fn upstreams(&self) -> Vec<NodeReply<Vec<crate::proxy::DomainUpstreams>>>
+  L260 async fn rotate_api_keys(&self, keys: BTreeMap<String, String>, own: Option<String>) -> (Vec<NodeReply<()>>, bool)
+  L342 async fn xdp_drops(&self) -> Vec<NodeReply<XdpDrops>>
+  L348 async fn set_node_limits(&self, url: &str, limits: Option<&XdpLimitsOverride>) -> Option<Result<XdpNodeStatus, String>>
+  L363 async fn feeds(&self) -> Vec<NodeReply<crate::feeds::FeedsReport>>
+  L373 async fn rotate_ca(&self, force: bool) -> CaRotation
+  L550 async fn leave(&self, url: &str, remove_domains: bool) -> Option<Result<(), String>>
+  L558 async fn diagnose(&self, url: &str) -> Option<Vec<CheckStep>>
+  L575 async fn update_feed(&self, name: &str) -> Vec<NodeReply<Vec<crate::feeds::RunSummary>>>
+  L584 async fn countries(&self) -> Vec<NodeReply<crate::feeds::CountriesReport>>
+  L590 async fn update_countries(&self, codes: &[String]) -> Vec<NodeReply<crate::feeds::CountriesReport>>
+  L602 async fn apply_held_country(&self, iso: &str) -> Vec<NodeReply<crate::feeds::RunRecord>>
+  L611 async fn asns(&self) -> Vec<NodeReply<crate::feeds::AsnsReport>>
+  L617 async fn update_asns(&self, numbers: &[String]) -> Vec<NodeReply<crate::feeds::AsnsReport>>
+  L629 async fn apply_held_asn(&self, name: &str) -> Vec<NodeReply<crate::feeds::RunRecord>>
+  L638 async fn apply_held_feed(&self, name: &str) -> Vec<NodeReply<crate::feeds::RunRecord>>
+  L648 async fn feed_history(&self, url: &str, name: &str) -> Option<Result<Vec<crate::feeds::RunRecord>, String>>
+  L659 async fn flush_preset(&self, preset: BanPreset) -> Vec<NodeReply<FlushReply>>
 
 ### ditchddos-l7/src/cluster/manager/mod.rs
 L18 struct NodeStatus
@@ -1972,7 +1973,7 @@ L31 (crate) const CONTENT_POLICY: &str
 
 ### ditchddos-l7/src/panel/assets.rs
 L6 (crate) struct Asset
-L126 (crate) fn find(path: &str) -> Option<&'static Asset>
+L127 (crate) fn find(path: &str) -> Option<&'static Asset>
 
 ### ditchddos-l7/src/panel/auth.rs
 L17 (crate) const MIN_PASSWORD_CHARS: usize
@@ -2287,13 +2288,15 @@ L131 impl SendLimits
 L212 (crate) struct Activity
 L224 impl Activity
   L231 (crate) fn watching(http2: bool, pressure: Option<Arc<super::limits::Pressure>>) -> Arc<Self>
-  L421 (crate) fn begin_request(self: &Arc<Self>) -> (u64, InFlight)
-  L431 (crate) async fn expired(&self, http1: Http1Limits, http2: Http2Limits) -> &'static str
-L485 (crate) struct InFlight(Arc<Activity>)
-L498 (crate) fn track(response: Response<RespBody>, in_flight: InFlight, limits: SendLimits) -> Response<RespBody>
-L658 (crate) struct ConnIo<IO>
-L668 impl<IO> ConnIo<IO>
-  L680 (crate) fn new(inner: IO, peer: SocketAddr, activity: Arc<Activity>, may_be_http2: bool, limits: &Http2Limits, slot: ConnectionSlot) -> Self
+  L419 (crate) fn in_flight(&self) -> u32
+  L423 (crate) fn written(&self) -> u64
+  L429 (crate) fn begin_request(self: &Arc<Self>) -> (u64, InFlight)
+  L439 (crate) async fn expired(&self, http1: Http1Limits, http2: Http2Limits) -> &'static str
+L493 (crate) struct InFlight(Arc<Activity>)
+L506 (crate) fn track(response: Response<RespBody>, in_flight: InFlight, limits: SendLimits) -> Response<RespBody>
+L666 (crate) struct ConnIo<IO>
+L676 impl<IO> ConnIo<IO>
+  L688 (crate) fn new(inner: IO, peer: SocketAddr, activity: Arc<Activity>, may_be_http2: bool, limits: &Http2Limits, slot: ConnectionSlot) -> Self
 
 ### ditchddos-l7/src/server/forwarded.rs
 L48 (crate) struct ClientResolver
@@ -2345,9 +2348,9 @@ L171 impl DefaultL7Handler
   L213 fn with_telemetry(mut self, telemetry: Telemetry) -> Self
   L219 fn with_detector(mut self, detector: AttackDetector) -> Self
 L225 impl RequestHandler for DefaultL7Handler
-L566 (crate) async fn dispatch_request(req: Request<ReqBody>, connection: Arc<ConnectionMetadata>, shared: &crate::server::tcp::Listening) -> (Response<RespBody>, SendLimits)
-L903 (crate) fn alt_svc_value(quic_port: u16) -> HeaderValue
-L914 (crate) fn plain_status_response(status: StatusCode, message: &'static str) -> Response<RespBody>
+L566 (crate) async fn dispatch_request(req: Request<ReqBody>, connection: Arc<ConnectionMetadata>, live: &crate::server::live::LiveConnection, shared: &crate::server::tcp::Listening) -> (Response<RespBody>, SendLimits)
+L912 (crate) fn alt_svc_value(quic_port: u16) -> HeaderValue
+L923 (crate) fn plain_status_response(status: StatusCode, message: &'static str) -> Response<RespBody>
 
 ### ditchddos-l7/src/server/limits.rs
 L25 (crate) struct Pressure
@@ -2362,16 +2365,40 @@ L164 (crate) struct ConnectionLimiter
 L181 impl ConnectionLimiter
   L182 (crate) fn new(bans: Arc<dyn BanSink>) -> Self
   L195 (crate) fn admit_tcp(self: &Arc<Self>, ip: IpAddr, limits: &ListenerConfig, trusted_proxy: bool) -> Result<ConnectionSlot, Refusal>
-  L234 (crate) fn has_room(&self, ip: IpAddr, limits: &ListenerConfig) -> bool
-  L245 (crate) fn admit_quic(self: &Arc<Self>, ip: IpAddr, limits: &ListenerConfig, trusted_proxy: bool) -> Result<ConnectionSlot, Refusal>
-  L307 (crate) fn begin_handshake(self: &Arc<Self>) -> HandshakeGuard
-  L312 (crate) fn handshakes(&self) -> usize
-L325 (crate) struct ConnectionSlot
-L331 impl ConnectionSlot
-  L332 (crate) fn pressure(&self) -> Arc<Pressure>
-  L337 (crate) fn claim_client(&mut self, ip: IpAddr, limits: &ListenerConfig) -> Result<(), Refusal>
-L368 (crate) struct HandshakeGuard(Arc<ConnectionLimiter>)
-L414 fn raise_nofile_limit()
+  L235 (crate) fn has_room(&self, ip: IpAddr, limits: &ListenerConfig) -> bool
+  L246 (crate) fn admit_quic(self: &Arc<Self>, ip: IpAddr, limits: &ListenerConfig, trusted_proxy: bool) -> Result<ConnectionSlot, Refusal>
+  L309 (crate) fn begin_handshake(self: &Arc<Self>) -> HandshakeGuard
+  L314 (crate) fn handshakes(&self) -> usize
+L327 (crate) struct ConnectionSlot
+L334 impl ConnectionSlot
+  L335 (crate) fn pressure(&self) -> Arc<Pressure>
+  L340 (crate) fn hold(&mut self, live: super::live::LiveGuard)
+  L345 (crate) fn claim_client(&mut self, ip: IpAddr, limits: &ListenerConfig) -> Result<(), Refusal>
+L376 (crate) struct HandshakeGuard(Arc<ConnectionLimiter>)
+L422 fn raise_nofile_limit()
+
+### ditchddos-l7/src/server/live.rs
+L14 const MAX_CONNECTION_LISTING: usize
+L15 const MAX_ADDRESS_LISTING: usize
+L25 (crate) fn registry() -> &'static LiveConnections
+L29 (crate) struct LiveConnections
+L35 (crate) enum Counters
+L40 (crate) struct LiveConnection
+L70 (crate) struct LiveGuard(Arc<LiveConnection>)
+L72 impl LiveGuard
+  L73 (crate) fn connection(&self) -> Arc<LiveConnection>
+L85 (crate) struct QuicRequest(Arc<LiveConnection>)
+L93 impl LiveConnections
+  L94 (crate) fn open(&self, meta: &ConnectionMetadata, handshake_domain: Option<String>, counters: Counters) -> LiveGuard
+  L106 (crate) fn len(&self) -> usize
+  L111 (crate) async fn listing_off_reactor(domain: String, filter: String) -> ConnectionListing
+  L119 (crate) fn listing(&self, domain: &str, filter: &str) -> ConnectionListing
+L168 impl LiveConnection
+  L226 (crate) fn saw(&self, domain: &str, client: IpAddr, version: http::Version, method: &http::Method, path: &str)
+  L260 (crate) fn begin_quic_request(self: &Arc<Self>) -> QuicRequest
+L335 struct ConnectionListing
+L350 struct ConnectionInfo
+L378 struct AddressCount
 
 ### ditchddos-l7/src/server/metadata.rs
 L10 enum TransportSecurity
@@ -2382,82 +2409,82 @@ L37 impl ConnectionMetadata
   L73 const fn quic(peer_addr: SocketAddr, local_addr: SocketAddr, sni: Option<String>, alpn: Option<NegotiatedAlpn>, ja4: Option<Ja4Fingerprint>) -> Self
   L90 const fn with_proxied_client(mut self, client: Option<SocketAddr>) -> Self
   L96 const fn with_key_exchange(mut self, key_exchange: Option<crate::metrics::KeyExchange>) -> Self
-  L103 const fn is_post_quantum(&self) -> bool
-  L112 fn client_ip(&self) -> IpAddr
-  L120 const fn is_encrypted(&self) -> bool
-  L128 const fn is_quic(&self) -> bool
-  L133 const fn tls_version(&self) -> Option<TlsProtocolVersion>
-  L142 fn sni(&self) -> Option<&str>
-  L152 const fn alpn(&self) -> Option<&NegotiatedAlpn>
-  L162 const fn ja4(&self) -> Option<&Ja4Fingerprint>
-L173 struct ClientAddress
-L187 impl ClientAddress
-  L189 fn direct(connection: &ConnectionMetadata) -> Self
-L208 struct RequestContext
-L216 impl RequestContext
-  L218 fn new(connection: Arc<ConnectionMetadata>, config: Arc<DitchConfig>, host: String, domain_index: Option<usize>) -> Self
-  L230 (crate) fn with_runtime(connection: Arc<ConnectionMetadata>, runtime: Arc<ConfigRuntime>, host: String, domain_index: Option<usize>) -> Self
-  L247 fn with_client(mut self, client: ClientAddress) -> Self
-  L254 const fn client(&self) -> &ClientAddress
-  L259 const fn client_ip(&self) -> IpAddr
-  L264 fn connection(&self) -> &ConnectionMetadata
-  L269 fn connection_arc(&self) -> &Arc<ConnectionMetadata>
-  L274 fn config(&self) -> &DitchConfig
-  L279 fn config_arc(&self) -> &Arc<DitchConfig>
-  L283 (crate) const fn runtime(&self) -> &Arc<ConfigRuntime>
-  L287 (crate) fn domain_runtime(&self) -> Option<&DomainRuntime>
-  L291 (crate) fn domain_metrics(&self) -> Option<&DomainMetrics>
-  L297 (crate) fn offered_challenges(&self) -> OfferedChallenges
-  L304 (crate) fn cache_rules(&self) -> Option<&CacheRules>
-  L310 const fn domain_index(&self) -> Option<usize>
-  L315 fn host(&self) -> &str
-  L320 fn domain(&self) -> Option<&DomainConfig>
+  L106 const fn is_post_quantum(&self) -> bool
+  L115 fn client_ip(&self) -> IpAddr
+  L123 const fn is_encrypted(&self) -> bool
+  L131 const fn is_quic(&self) -> bool
+  L136 const fn tls_version(&self) -> Option<TlsProtocolVersion>
+  L145 fn sni(&self) -> Option<&str>
+  L155 const fn alpn(&self) -> Option<&NegotiatedAlpn>
+  L165 const fn ja4(&self) -> Option<&Ja4Fingerprint>
+L176 struct ClientAddress
+L190 impl ClientAddress
+  L192 fn direct(connection: &ConnectionMetadata) -> Self
+L211 struct RequestContext
+L219 impl RequestContext
+  L221 fn new(connection: Arc<ConnectionMetadata>, config: Arc<DitchConfig>, host: String, domain_index: Option<usize>) -> Self
+  L233 (crate) fn with_runtime(connection: Arc<ConnectionMetadata>, runtime: Arc<ConfigRuntime>, host: String, domain_index: Option<usize>) -> Self
+  L250 fn with_client(mut self, client: ClientAddress) -> Self
+  L257 const fn client(&self) -> &ClientAddress
+  L262 const fn client_ip(&self) -> IpAddr
+  L267 fn connection(&self) -> &ConnectionMetadata
+  L272 fn connection_arc(&self) -> &Arc<ConnectionMetadata>
+  L277 fn config(&self) -> &DitchConfig
+  L282 fn config_arc(&self) -> &Arc<DitchConfig>
+  L286 (crate) const fn runtime(&self) -> &Arc<ConfigRuntime>
+  L290 (crate) fn domain_runtime(&self) -> Option<&DomainRuntime>
+  L294 (crate) fn domain_metrics(&self) -> Option<&DomainMetrics>
+  L300 (crate) fn offered_challenges(&self) -> OfferedChallenges
+  L307 (crate) fn cache_rules(&self) -> Option<&CacheRules>
+  L313 const fn domain_index(&self) -> Option<usize>
+  L318 fn host(&self) -> &str
+  L323 fn domain(&self) -> Option<&DomainConfig>
 
 ### ditchddos-l7/src/server/mod.rs
-L45 const DEFAULT_TLS_HANDSHAKE_TIMEOUT: Duration
-L48 enum ServerError
-L77 struct L7ServerBuilder
-L100 impl L7ServerBuilder
-  L102 fn new(config_engine: ConfigEngine) -> Self
-  L127 fn from_runtime(runtime: &RuntimeContext) -> Result<Self, ServerError>
-  L178 fn detector_baselines(mut self, path: std::path::PathBuf) -> Self
-  L184 fn under_attack(mut self, under_attack: UnderAttack) -> Self
-  L190 fn quic_cids(mut self, keys: QuicCidKeys) -> Self
-  L196 fn cert_registry(mut self, registry: Arc<CertRegistry>) -> Self
-  L202 fn acme_challenges(mut self, store: Arc<AcmeChallengeStore>) -> Self
-  L208 fn acme_manager(mut self, manager: Arc<AcmeManager>) -> Self
-  L220 fn reverse_proxy(mut self, proxy: ReverseProxy) -> Self
-  L226 fn response_cache(mut self, cache: ResponseCache) -> Self
-  L232 fn ip_sets(mut self, ip_sets: IpSetManager) -> Self
-  L238 fn waf_engine(mut self, waf_engine: WafEngine) -> Self
-  L244 fn error_pages(mut self, error_pages: ErrorPages) -> Self
-  L250 fn turnstile(mut self, turnstile: TurnstileClient) -> Self
-  L256 fn telemetry(mut self, telemetry: Telemetry) -> Self
-  L262 fn handler<H: RequestHandler>(mut self, handler: H) -> Self
-  L268 fn shared_handler(mut self, handler: Arc<dyn RequestHandler>) -> Self
-  L275 fn ban_sink(mut self, ban_sink: Arc<dyn BanSink>) -> Self
-  L282 fn detection_bans(mut self, bans: BanBackend) -> Self
-  L288 const fn handshake_timeout(mut self, timeout: Duration) -> Self
-  L294 const fn http_bind(mut self, addr: SocketAddr) -> Self
-  L300 const fn https_bind(mut self, addr: SocketAddr) -> Self
-  L305 async fn bind_and_spawn(mut self) -> Result<L7Server, ServerError>
-L472 struct L7Server
-L495 impl L7Server
-  L497 fn builder(config_engine: ConfigEngine) -> L7ServerBuilder
-  L501 fn from_runtime(runtime: &RuntimeContext) -> Result<L7ServerBuilder, ServerError>
-  L506 const fn http_addr(&self) -> SocketAddr
-  L511 const fn https_tcp_addr(&self) -> SocketAddr
-  L516 const fn https_udp_addr(&self) -> SocketAddr
-  L521 const fn cert_registry(&self) -> &Arc<CertRegistry>
-  L526 const fn acme_challenges(&self) -> &Arc<AcmeChallengeStore>
-  L531 const fn acme_manager(&self) -> Option<&Arc<AcmeManager>>
-  L536 const fn response_cache(&self) -> &ResponseCache
-  L541 const fn upstream_health(&self) -> &UpstreamHealth
-  L546 const fn detector(&self) -> &AttackDetector
-  L551 const fn under_attack(&self) -> &UnderAttack
-  L556 const fn telemetry(&self) -> &Telemetry
-  L560 fn initiate_shutdown(&self)
-  L564 async fn shutdown(self)
+L46 const DEFAULT_TLS_HANDSHAKE_TIMEOUT: Duration
+L49 enum ServerError
+L78 struct L7ServerBuilder
+L101 impl L7ServerBuilder
+  L103 fn new(config_engine: ConfigEngine) -> Self
+  L128 fn from_runtime(runtime: &RuntimeContext) -> Result<Self, ServerError>
+  L179 fn detector_baselines(mut self, path: std::path::PathBuf) -> Self
+  L185 fn under_attack(mut self, under_attack: UnderAttack) -> Self
+  L191 fn quic_cids(mut self, keys: QuicCidKeys) -> Self
+  L197 fn cert_registry(mut self, registry: Arc<CertRegistry>) -> Self
+  L203 fn acme_challenges(mut self, store: Arc<AcmeChallengeStore>) -> Self
+  L209 fn acme_manager(mut self, manager: Arc<AcmeManager>) -> Self
+  L221 fn reverse_proxy(mut self, proxy: ReverseProxy) -> Self
+  L227 fn response_cache(mut self, cache: ResponseCache) -> Self
+  L233 fn ip_sets(mut self, ip_sets: IpSetManager) -> Self
+  L239 fn waf_engine(mut self, waf_engine: WafEngine) -> Self
+  L245 fn error_pages(mut self, error_pages: ErrorPages) -> Self
+  L251 fn turnstile(mut self, turnstile: TurnstileClient) -> Self
+  L257 fn telemetry(mut self, telemetry: Telemetry) -> Self
+  L263 fn handler<H: RequestHandler>(mut self, handler: H) -> Self
+  L269 fn shared_handler(mut self, handler: Arc<dyn RequestHandler>) -> Self
+  L276 fn ban_sink(mut self, ban_sink: Arc<dyn BanSink>) -> Self
+  L283 fn detection_bans(mut self, bans: BanBackend) -> Self
+  L289 const fn handshake_timeout(mut self, timeout: Duration) -> Self
+  L295 const fn http_bind(mut self, addr: SocketAddr) -> Self
+  L301 const fn https_bind(mut self, addr: SocketAddr) -> Self
+  L306 async fn bind_and_spawn(mut self) -> Result<L7Server, ServerError>
+L473 struct L7Server
+L496 impl L7Server
+  L498 fn builder(config_engine: ConfigEngine) -> L7ServerBuilder
+  L502 fn from_runtime(runtime: &RuntimeContext) -> Result<L7ServerBuilder, ServerError>
+  L507 const fn http_addr(&self) -> SocketAddr
+  L512 const fn https_tcp_addr(&self) -> SocketAddr
+  L517 const fn https_udp_addr(&self) -> SocketAddr
+  L522 const fn cert_registry(&self) -> &Arc<CertRegistry>
+  L527 const fn acme_challenges(&self) -> &Arc<AcmeChallengeStore>
+  L532 const fn acme_manager(&self) -> Option<&Arc<AcmeManager>>
+  L537 const fn response_cache(&self) -> &ResponseCache
+  L542 const fn upstream_health(&self) -> &UpstreamHealth
+  L547 const fn detector(&self) -> &AttackDetector
+  L552 const fn under_attack(&self) -> &UnderAttack
+  L557 const fn telemetry(&self) -> &Telemetry
+  L561 fn initiate_shutdown(&self)
+  L565 async fn shutdown(self)
 
 ### ditchddos-l7/src/server/proxy_protocol.rs
 L19 (crate) enum ProxyHeaderError
@@ -2495,11 +2522,11 @@ L139 impl RuntimeCache
   L140 (crate) fn for_config(&self, config: &Arc<DitchConfig>, index: impl FnOnce() -> Arc<DomainIndex>) -> Arc<ConfigRuntime>
 
 ### ditchddos-l7/src/server/tcp.rs
-L36 (crate) struct Listening
-L48 (crate) async fn serve_request(shared: Arc<Listening>, meta: Arc<ConnectionMetadata>, activity: Arc<Activity>, max_requests: u64, req: Request<Incoming>) -> Result<Response<RespBody>, Infallible>
-L212 (crate) async fn run_http_tcp_listener(listener: TcpListener, shared: Arc<Listening>, mut shutdown_rx: watch::Receiver<bool>)
-L285 (crate) async fn run_https_tcp_listener(listener: TcpListener, policy_matrix: TlsPolicyMatrix, shared: Arc<Listening>, mut shutdown_rx: watch::Receiver<bool>)
-L513 (crate) async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>)
+L37 (crate) struct Listening
+L49 (crate) async fn serve_request(shared: Arc<Listening>, meta: Arc<ConnectionMetadata>, activity: Arc<Activity>, live: Arc<LiveConnection>, max_requests: u64, req: Request<Incoming>) -> Result<Response<RespBody>, Infallible>
+L214 (crate) async fn run_http_tcp_listener(listener: TcpListener, shared: Arc<Listening>, mut shutdown_rx: watch::Receiver<bool>)
+L290 (crate) async fn run_https_tcp_listener(listener: TcpListener, policy_matrix: TlsPolicyMatrix, shared: Arc<Listening>, mut shutdown_rx: watch::Receiver<bool>)
+L526 (crate) async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>)
 
 ### ditchddos-l7/src/setup/answers.rs
 L17 const DEFAULT_PANEL_BIND: &str
@@ -3721,6 +3748,9 @@ L9 function domainsChanged()
 L13 async function loadDomain(name)
 L18 function missing(root, name)
 L42 async function domainEditor(root, name, { view: page, title, intro, tools = [], build, saved = t("Changes saved"), scopes = [] })
+
+### ditchddos-l7/src/panel/assets/js/views/domain/connections.js
+L109 async function render(root, { domain: name })
 
 ### ditchddos-l7/src/panel/assets/js/views/domain/edge.js
 L294 async function render(root, { domain: name })

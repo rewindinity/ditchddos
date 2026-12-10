@@ -175,6 +175,7 @@ pub(super) fn requirement(method: &Method, parts: &[&str], uri: &Uri) -> Require
             ["overview" | "logs" | "analytics"] | ["traffic", "domains"] | ["metrics", "guide"],
         ) => Needs(Stats, Read),
 
+        ("GET", ["domains", _, "connections"]) => Needs(Stats, Read),
         ("GET", ["reports"] | ["reports", _]) => Needs(Reports, Read),
         ("PUT", ["reports", "settings"]) | ("DELETE", ["reports", _]) => Needs(Reports, Write),
 
