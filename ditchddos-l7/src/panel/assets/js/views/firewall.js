@@ -10,7 +10,7 @@ import {
   empty,
   failure,
   field,
-  groupTitle,
+  paneTabs,
   header,
   input,
   linesInput,
@@ -27,6 +27,7 @@ import {
 import { limitsSection } from "./xdplimits.js";
 import { captureSection, hostFirewallSection, servicesSection } from "./xdpfirewall.js";
 import { t, tn } from "../i18n.js";
+import { nodeName } from "../nodes.js";
 
 const REFRESH_MS = 15_000;
 const RANGES = [
@@ -119,7 +120,7 @@ function dropsTable(series) {
     packets: preset.packets,
     nodes: Object.fromEntries(
       series.by_node.map((node) => [
-        node.node,
+        nodeName(node.node),
         node.by_preset.find((entry) => entry.preset === preset.preset)?.packets ?? 0,
       ]),
     ),
@@ -167,7 +168,7 @@ function setsTable(xdp) {
   return table(
     [
       { title: t("Set"), cell: (row) => el("div", el("strong", row.name), el("div.hint", SET_KINDS[row.kind])) },
-      { title: t("Node"), cell: (row) => el("div", row.node, el("div.hint", t("synced {ago}", { ago: ago(row.at) }))) },
+      { title: t("Node"), cell: (row) => el("div", nodeName(row.node), el("div.hint", t("synced {ago}", { ago: ago(row.at) }))) },
       { title: t("State"), cell: (row) => setState(row) },
       { title: t("Prefixes"), cell: (row) => count(row.prefixes) },
       { title: t("At L3"), cell: (row) => count(row.loaded) },
@@ -192,7 +193,7 @@ function synProxySection() {
     nodesBox.replaceChildren(
       table(
         [
-          { title: t("Node"), cell: (n) => el("strong", n.node) },
+          { title: t("Node"), cell: (n) => el("strong", nodeName(n.node)) },
           {
             title: t("Active state"),
             cell: (n) => {
@@ -295,7 +296,7 @@ function quicSection() {
     nodesBox.replaceChildren(
       table(
         [
-          { title: t("Node"), cell: (n) => el("strong", n.node) },
+          { title: t("Node"), cell: (n) => el("strong", nodeName(n.node)) },
           {
             title: t("State"),
             cell: (n) => {
@@ -428,7 +429,7 @@ function interfaceList(status) {
 function interfacesTable(xdp) {
   const rows = xdp?.nodes ?? [];
   if (rows.length === 0) return empty(t("No node reports XDP"));
-  const generic = rows.flatMap((node) => genericInterfaces(node).map((name) => `${node.node}: ${name}`));
+  const generic = rows.flatMap((node) => genericInterfaces(node).map((name) => `${nodeName(node.node)}: ${name}`));
   const tableOf = (columns) => {
     const nodes = table(columns, rows, { rowKey: (node) => node.node });
     if (generic.length === 0) return nodes;
@@ -444,7 +445,7 @@ function interfacesTable(xdp) {
   };
   return tableOf(
     [
-      { title: t("Node"), cell: (node) => el("strong", node.node) },
+      { title: t("Node"), cell: (node) => el("strong", nodeName(node.node)) },
       {
         title: t("Program"),
         cell: (node) => node.error
@@ -466,7 +467,7 @@ function interfacesTable(xdp) {
   );
 }
 
-export async function render(root) {
+export async function render(root, params = []) {
   let filter = "";
   let nodes = [];
   let manual = { bans: [], nodes: [] };
@@ -572,7 +573,7 @@ export async function render(root) {
       ...stale.map((node) =>
         notice(
           "warn",
-          t("{node} holds the maps of an earlier filter", { node: node.node }),
+          t("{node} holds the maps of an earlier filter", { node: nodeName(node.node) }),
           t("ditchddos-xdp was reloaded after L7 started, so bans written now do not reach the running filter. Restart ditchddos on that node."),
         )),
       ...(enforced || stale.length
@@ -581,7 +582,7 @@ export async function render(root) {
           ? partial.map((node) =>
               notice(
                 "warn",
-                t("XDP does not cover every interface of {node}", { node: node.node }),
+                t("XDP does not cover every interface of {node}", { node: nodeName(node.node) }),
                 t("XDP drops banned packets on {attached}, but {uncovered} has an address and no XDP program, so L7 also rejects banned clients there. Attach XDP to it as well (systemctl enable --now ditchddos-xdp@NAME), or list it under Internal interfaces if no outside traffic arrives on it.", {
                   attached: node.list.interfaces.join(", "),
                   uncovered: (node.list.uncovered ?? []).join(", "),
@@ -594,7 +595,7 @@ export async function render(root) {
                 t("Banned addresses are rejected with 403 at L7 instead, after their connections are accepted. Packets are only dropped while the XDP program is attached to an interface."),
               ),
             ]),
-      ...failed.map((node) => notice("bad", t("{node} did not answer", { node: node.node }), node.error)),
+      ...failed.map((node) => notice("bad", t("{node} did not answer", { node: nodeName(node.node) }), node.error)),
     );
 
     totals.textContent = shown.length < total
@@ -625,7 +626,7 @@ export async function render(root) {
               },
               { title: t("Time left"), cell: (row) => duration(row.remaining_secs) },
               { title: t("Dropped"), cell: (row) => compact(row.dropped_packets) },
-              { title: t("Node"), cell: (row) => el("span.nowrap", row.node) },
+              { title: t("Node"), cell: (row) => el("span.nowrap", nodeName(row.node)) },
               {
                 title: "",
                 cell: (row) =>
@@ -678,7 +679,7 @@ export async function render(root) {
       .map((node) => {
         const dropped = node.status.dropped.reduce((sum, entry) => sum + entry.packets, 0);
         const where = node.status.interfaces.length > 0 ? node.status.interfaces.join(", ") : t("no interface");
-        return t("{node}: {dropped} since its maps were created, on {where}", { node: node.node, dropped: compact(dropped), where });
+        return t("{node}: {dropped} since its maps were created, on {where}", { node: nodeName(node.node), dropped: compact(dropped), where });
       });
     const breakdown = series.by_preset.length > 0
       ? [dropsTable(series)]
@@ -732,10 +733,19 @@ export async function render(root) {
     }
   }
 
+  const tabs = paneTabs([
+    ["status", t("Status"), t("Where XDP runs on each node, what it loaded, and what it dropped.")],
+    ["policies", t("Drop policies"), t("Which kinds of packets are dropped: UDP reflection, ICMP and fragment floods, anomalies and listed networks.")],
+    ["firewall", t("Host firewall"), t("Which inbound ports are open, and the filters of services besides the web stack.")],
+    ["limits", t("Thresholds & SYN flood"), t("Per-source packet limits, the SYN proxy, QUIC validation, and networks that skip them.")],
+    ["bans", t("Bans"), t("Addresses dropped on every node, by hand or by the WAF.")],
+  ], params[0]);
   root.append(
-    header(t("XDP filtering"), t("Packet filtering in the network driver, before traffic reaches the WAF: interfaces, drop policies, SYN flood protection, thresholds and bans.")),
+    header(t("Network firewall"), t("Packet filtering in the network driver (XDP), before traffic reaches the WAF. It stops floods that would overwhelm the server.")),
     state,
-    groupTitle(t("Interfaces and maps")),
+    ...tabs.nodes,
+  );
+  tabs.pane("status").append(
     section(t("Interfaces"), t("Where each node's XDP program is attached. Attach it with ditchddos-xdp attach, or the templated systemd unit."), interfaces, internalSlot),
     section(t("Sets at L3"), t("What the last sync loaded on each node, and why any prefixes stayed out."), sets),
   );
@@ -744,7 +754,7 @@ export async function render(root) {
     const settings = await api.settings();
     internalSlot.replaceChildren(internalInterfaces(settings.xdp));
     if (settings.trusted_proxies) {
-      root.append(
+      tabs.pane("status").append(
         notice(
           "info",
           t("Clients behind trusted proxies are banned at L7"),
@@ -752,8 +762,7 @@ export async function render(root) {
         ),
       );
     }
-    root.append(
-      groupTitle(t("Traffic dropped")),
+    tabs.pane("status").append(
       section(
         t("Dropped packets"),
         t("Sampled by the panel from every node, so the history stays when this page reloads."),
@@ -765,24 +774,15 @@ export async function render(root) {
         dropsChart,
         dropsBreakdown,
       ),
-      groupTitle(t("Drop policies"), t("Which kinds of packets are dropped: UDP reflection, ICMP and fragment floods, anomalies and listed networks.")),
-      presetsSection(settings.xdp),
     );
+    tabs.pane("policies").append(presetsSection(settings.xdp));
   } catch (err) {
-    root.append(notice("bad", t("Presets could not be loaded"), err.message));
+    tabs.pane("policies").append(notice("bad", t("Presets could not be loaded"), err.message));
   }
 
-  root.append(
-    groupTitle(t("Host firewall and services"), t("Which inbound ports are open, and the filters of services besides the web stack.")),
-    hostFirewall.node,
-    services.node,
-    captures.node,
-    groupTitle(t("Thresholds and SYN flood protection")),
-    trusted.node,
-    limits.node,
-    synProxy.node,
-    quic.node,
-    groupTitle(t("Bans")),
+  tabs.pane("firewall").append(hostFirewall.node, services.node, captures.node);
+  tabs.pane("limits").append(trusted.node, limits.node, synProxy.node, quic.node);
+  tabs.pane("bans").append(
     section(
       t("Manual bans"),
       t("Kept by the panel with a note, and enforced on the nodes you pick until they end."),

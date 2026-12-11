@@ -131,7 +131,10 @@ pub use model::*;
 pub use notify::*;
 pub use panel::*;
 pub use postgres::{PostgresConfigError, PostgresConfigStore};
-pub use sync::{PathSegment, SyncScope, parse_local_path, validate_sync};
+pub use sync::{
+    PULL_NAME_RULE, PULL_SCHEME, PathSegment, SyncScope, is_pull_name, parse_local_path,
+    validate_sync,
+};
 pub use threats::*;
 pub use under_attack::*;
 pub use xdp::{

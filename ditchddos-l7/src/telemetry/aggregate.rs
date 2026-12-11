@@ -22,6 +22,10 @@ pub struct Counters {
     pub fulldrop_count: u64,
     pub challenge_count: u64,
     pub bytes_transferred: u64,
+    /// Requests over TLS or QUIC, post-quantum ones included.
+    pub tls_requests: u64,
+    /// Requests over a connection whose key exchange was post-quantum (X25519MLKEM768).
+    pub pq_requests: u64,
 }
 
 const PASS: usize = 0;
@@ -29,12 +33,34 @@ const DROP: usize = 1;
 const FULLDROP: usize = 2;
 const CHALLENGE: usize = 3;
 const BYTES: usize = 4;
+const TLS: usize = 5;
+const PQ: usize = 6;
+
+/// How a request reached the node, as far as its encryption goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Transport {
+    Plaintext,
+    Tls,
+    PostQuantum,
+}
+
+impl Transport {
+    pub(crate) fn of(connection: &crate::server::metadata::ConnectionMetadata) -> Self {
+        if connection.is_post_quantum() {
+            Self::PostQuantum
+        } else if connection.is_encrypted() {
+            Self::Tls
+        } else {
+            Self::Plaintext
+        }
+    }
+}
 
 /// One domain's counts since the last window. Requests count here on their own thread's stripe
 /// instead of queueing an event each, and the pipeline takes the sums once per window.
 #[derive(Debug)]
 pub(crate) struct DomainTally {
-    counts: Striped<5>,
+    counts: Striped<7>,
     /// The configured name and never the `Host` header: a wildcard domain would otherwise let a
     /// client create a row per random subdomain.
     name: Box<str>,
@@ -62,6 +88,17 @@ impl DomainTally {
         self.counts.add(cell, 1);
     }
 
+    pub(super) fn count_transport(&self, transport: Transport) {
+        match transport {
+            Transport::Plaintext => {}
+            Transport::Tls => self.counts.add(TLS, 1),
+            Transport::PostQuantum => {
+                self.counts.add(TLS, 1);
+                self.counts.add(PQ, 1);
+            }
+        }
+    }
+
     pub(super) fn add_bytes(&self, bytes: u64) {
         self.counts.add(BYTES, bytes);
     }
@@ -73,7 +110,9 @@ impl DomainTally {
             fulldrop_count,
             challenge_count,
             bytes_transferred,
-        ] = [PASS, DROP, FULLDROP, CHALLENGE, BYTES].map(|cell| self.counts.take(cell));
+            tls_requests,
+            pq_requests,
+        ] = [PASS, DROP, FULLDROP, CHALLENGE, BYTES, TLS, PQ].map(|cell| self.counts.take(cell));
         Counters {
             total_requests: pass_count + drop_count + fulldrop_count + challenge_count,
             pass_count,
@@ -81,6 +120,8 @@ impl DomainTally {
             fulldrop_count,
             challenge_count,
             bytes_transferred,
+            tls_requests,
+            pq_requests,
         }
     }
 }
@@ -121,6 +162,8 @@ impl Counters {
         self.fulldrop_count += other.fulldrop_count;
         self.challenge_count += other.challenge_count;
         self.bytes_transferred += other.bytes_transferred;
+        self.tls_requests += other.tls_requests;
+        self.pq_requests += other.pq_requests;
     }
 }
 
@@ -149,6 +192,8 @@ pub struct LogRecord {
     pub action_taken: WafAction,
     pub matched_rule_id: Option<String>,
     pub status_code: u16,
+    /// `None` on a plaintext connection.
+    pub key_exchange: Option<&'static str>,
 }
 
 /// Counters are the one thing kept through an outage: they cost one row per domain however long it
@@ -301,6 +346,7 @@ impl Aggregator {
             action_taken: event.action,
             matched_rule_id: detail.matched_rule_id.map(|id| id.to_string()),
             status_code: event.status,
+            key_exchange: detail.connection.key_exchange.map(|kx| kx.as_str()),
         };
         let weight = record.weight();
         self.buffered_bytes += weight;
@@ -429,6 +475,7 @@ mod tests {
                 fulldrop_count: 2,
                 challenge_count: 1,
                 bytes_transferred: 123,
+                ..Counters::default()
             }
         );
     }
@@ -526,6 +573,7 @@ mod tests {
                 action_taken: WafAction::FullDrop,
                 matched_rule_id: Some("scanner".to_string()),
                 status_code: 403,
+                key_exchange: None,
             }]
         );
         assert_eq!(aggregator.buffered_logs(), 0);

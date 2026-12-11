@@ -18,6 +18,11 @@ tokens that really need it.
 | `POST /api/cluster/sync/promote`, `POST /api/cluster/sync/demote` | `system: write` |
 | `POST /api/cluster/sync/held`, `DELETE /api/cluster/sync/held` | `system: write` |
 | `GET /api/cluster/preview?node=URL` | `system: read` |
+| `GET /api/cluster` | `system: read` |
+| `POST /api/cluster/nodes`, `PUT /api/cluster/nodes`, `DELETE /api/cluster/nodes?node=URL` | `system: write` |
+| `POST /api/cluster/sync-now` | `system: write` |
+| `POST /api/cluster/nodes/check?node=URL`, `POST /api/cluster/nodes/rotate-key?node=URL` | `system: write` |
+| `POST /api/cluster/rotate-ca` | `system: write` |
 
 The `PUT` routes reply with the body of `GET /api/settings/node`.
 
@@ -140,3 +145,98 @@ Applies the chosen scopes of the held push (all of them without `scopes`); the r
 What this node would push to the edge at `URL`, per scope, secrets redacted, with that edge's last
 known state of each scope (`in_sync`, `differs`, `held`, `excluded`). Errors: `404` for a worker that
 takes the whole configuration.
+
+## `GET /api/cluster`
+
+What the Clusters page shows: this node's cluster settings (`node_id`, `mode`, `api_key_set`,
+`api_bind`, `sync_interval_secs`, `tls`, `managed_tls`, `allowed_networks`), `domains` (its domain
+names), `receiver` (the body of `GET /api/cluster/sync`), `own_domains` (on a receiver, the domains
+its source did not send) and `nodes`:
+
+```json
+{ "url": "https://10.0.0.2:9443", "name": "backup-de",
+  "scopes": ["domains", "waf", "certificates"], "domains": null,
+  "domain_scopes": { "panel.example.com": ["waf", "certificates"] },
+  "status": { "reachable": true, "in_sync": false, "tls_expires_unix": 1795000000, "fetches_feeds": true, "refused": ["bitwire_inbound.cidr: …"],
+              "version": "0.0.5", "node_id": "edge-de", "last_success_unix_secs": 1763290800,
+              "error": "bitwire_inbound.cidr: …", "warnings": [], "scopes": [] } }
+```
+
+`scopes: null` is a node that gets the whole configuration; `domains: null` gets every domain.
+`status` is `null` before the first round.
+
+## `POST /api/cluster/nodes`
+
+```json
+{ "address": "10.0.0.2", "port": 9443, "name": "backup-de" }
+```
+
+Adds the node (with every scope) or keeps an existing one, and issues a join command for it:
+`{ "url", "command", "restart", "port", "expires_unix" }`. The command holds the cluster key and the
+node's private key; the panel keeps neither the key nor the command. `address` may also be a whole
+`https://` URL. Errors: `422` an address that does not parse, `409` when this node uses cluster
+certificates of its own; send `"replace_certificates": true` to let the panel make and use its own
+CA instead.
+
+## `PUT /api/cluster/nodes`
+
+```json
+{ "url": "https://10.0.0.2:9443", "name": "backup-de", "scopes": ["domains", "waf"],
+  "domains": ["shop.example"], "domain_scopes": { "shop.example": ["waf"] } }
+```
+
+`scopes: null` sends the whole configuration (and drops `domains` and `domain_scopes`); `domains:
+null` sends every domain. Domain scopes take only `domains`, `domain_backends`, `waf`,
+`under_attack` and `certificates`. Reply: the body of `GET /api/cluster`. Errors: `404` a node that
+is not in the cluster, `422` an empty `scopes` list or another scope for a domain.
+
+## `DELETE /api/cluster/nodes?node=URL[&disconnect=keep|remove]`
+
+Stops pushing to the node. Without `disconnect` the node keeps what it has and still takes pushes
+until `ditchddos cluster leave` runs there. With `disconnect`, the panel first asks the node to leave
+(`keep`: the domains it got become its own; `remove`: those that arrived from here are removed), and
+forgets it only when the node did. Reply: the body of `GET /api/cluster`. Errors: `404` a node that is
+not in the cluster, `502` the node did not leave (unreachable, or older than v0.0.5).
+
+## `POST /api/cluster/rotate-ca[?force=1]`
+
+Moves the cluster to a new CA (see `docs/cluster.md`). Reply:
+
+```json
+{ "switched": true, "nodes": [ { "url": "https://10.0.0.2:9443", "result": { "Ok": null } } ],
+  "skipped": [], "error": null }
+```
+
+Without `force`, nodes that cannot take part are listed in `skipped` and nothing changes; with it,
+the move goes on without them.
+
+## `POST /api/cluster/nodes/check?node=URL`
+
+Reaches the node step by step and stops at the first step that fails:
+
+```json
+{ "url": "https://10.0.0.2:9443", "steps": [
+  { "step": "address", "state": "ok", "detail": "10.0.0.2" },
+  { "step": "connect", "state": "ok", "detail": "port 9443 answers" },
+  { "step": "tls", "state": "failed", "detail": "the node's certificate was made for another address than 10.0.0.2: …" } ] }
+```
+
+Steps: `address`, `connect`, `tls`, `api`, `version`, `receiving`; states `ok`, `warning`, `failed`,
+`skipped`. Errors: `404` a node that is not in the cluster.
+
+## `POST /api/cluster/nodes/rotate-key?node=URL`
+
+Gives that node a new key of its own; the others keep theirs. Reply as for
+`POST /api/settings/cluster/rotate-key`, which now gives every node a new key of its own.
+
+## `POST /api/cluster/sync-now`
+
+Starts a round against every node at once. Reply: the body of `GET /api/cluster`, with the states
+from before the round.
+
+With `?node=<url>` it runs a round against that node alone and answers once the round is over, so
+the reply holds where the node ended up. `404` when the URL is no node of this cluster.
+
+Each node's `status` carries `synced_domains`: the domains its push held when it was last fully in
+sync, lower-cased, or `null` before that. Against what the node is set to get, it tells a domain the
+node has from one it gets only at its next round.

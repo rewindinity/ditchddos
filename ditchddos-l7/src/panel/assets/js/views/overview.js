@@ -1,7 +1,8 @@
 import { api } from "../api.js";
 import { ACTION_COLORS, drawFlow, drawLines, legend, seriesTable, sparkline } from "../charts.js";
 import { clear, el, icon } from "../dom.js";
-import { ago, bytes, clock, compact, inRange, rangeName, rate } from "../format.js";
+import { ago, bytes, clock, compact, inRange, percent, rangeName, rate } from "../format.js";
+import { pqMetric } from "../stats.js";
 import {
   button,
   empty,
@@ -28,6 +29,7 @@ const RANGES = [
   ["6", t("6 hours")],
   ["24", t("24 hours")],
   ["168", t("7 days")],
+  ["720", t("30 days")],
 ];
 const DURATIONS = [
   ["on", t("Until turned off")],
@@ -304,6 +306,71 @@ function domainMatrix() {
   };
 }
 
+// From the statistics database when it answers, else from this node's handshakes since it started.
+function postQuantum(data) {
+  if (data.summary) return pqMetric(data.summary);
+  const handshakes = data.tls_handshakes;
+  if (!handshakes?.total) return metric(t("Post-quantum TLS"), "–", handshakes?.post_quantum_active === false ? t("turned off on this node") : null);
+  return metric(t("Post-quantum TLS"), percent(handshakes.post_quantum, handshakes.total), t("of TLS handshakes on this node since it started"));
+}
+
+const CHECKLIST_HIDDEN = "ditch-checklist-hidden";
+
+// The steps that take a new installation to full protection, each ticked from live state. Steps
+// whose state this user cannot read are left out.
+function gettingStarted() {
+  const node = el("section.panel.checklist");
+  let notificationChannels = null;
+  api.notifications()
+    .then((view) => {
+      notificationChannels = Object.values(view).filter(Array.isArray).reduce((sum, list) => sum + list.length, 0);
+    })
+    .catch(() => {});
+
+  function update({ domains, tls, overview }) {
+    if (localStorage.getItem(CHECKLIST_HIDDEN) === "1") {
+      node.hidden = true;
+      return;
+    }
+    const names = domains.map(({ domain }) => domain.domain);
+    const steps = [
+      [names.length > 0, t("Add a domain"), t("Point it at your backend. It starts with the Medium security level."), "#/domains"],
+      tls && names.length > 0
+        ? [names.every((name) => tls.get(name)?.held), t("Get certificates"), t("Point each domain's DNS at this node; Let's Encrypt then issues its certificate on its own."), "#/certificates"]
+        : null,
+      [Boolean(overview.telemetry.database_configured && overview.telemetry.mode !== "off"), t("Turn on statistics"), t("Connect PostgreSQL to see traffic, attacks and request logs."), "#/settings/statistics"],
+      [Boolean(overview.xdp.enforced), t("Attach the network firewall"), t("Attach XDP on each node, so floods are dropped before they reach the WAF."), "#/xdp/status"],
+      notificationChannels === null
+        ? null
+        : [notificationChannels > 0, t("Get notified of attacks"), t("Discord, ntfy or email when an attack starts and ends."), "#/notifications"],
+    ].filter(Boolean);
+    const done = steps.filter(([finished]) => finished).length;
+    node.hidden = done === steps.length;
+    node.replaceChildren(
+      el(
+        "div.checklist-head",
+        el("div", el("h2", t("Getting started")), el("p.hint", t("{done} of {total} done", { done, total: steps.length }))),
+        button(t("Hide"), () => {
+          localStorage.setItem(CHECKLIST_HIDDEN, "1");
+          node.hidden = true;
+        }, { kind: "quiet" }),
+      ),
+      el(
+        "ol.checklist-steps",
+        steps.map(([finished, title, hint, href]) =>
+          el(
+            `li${finished ? ".done" : ""}`,
+            icon(finished ? "bxs-check-circle" : "bx-circle"),
+            el("div", el("strong", title), el("span.hint", hint)),
+            finished ? null : el("a.button", { href }, t("Set up")),
+          )),
+      ),
+    );
+  }
+
+  return { node, update };
+}
+
 export function render(root) {
   let hours = 24;
   let timer = null;
@@ -325,6 +392,7 @@ export function render(root) {
   const nodes = el("div");
   const matrix = domainMatrix();
   const band = emergencyBand((view) => matrix.update({ ua: view }));
+  const checklist = gettingStarted();
 
   root.append(
     header(
@@ -336,10 +404,11 @@ export function render(root) {
       }, t("Time range")),
     ),
     band.node,
+    checklist.node,
     statsNote,
     el("div.metric-layer", el("span.layer-tag", "L7"), el("h2", t("HTTP and HTTPS"))),
     l7Metrics,
-    el("div.metric-layer", el("span.layer-tag", "L3/L4"), el("h2", t("XDP packet filtering"))),
+    el("div.metric-layer", el("span.layer-tag", "L3/L4"), el("h2", t("Network firewall"))),
     l3Metrics,
     panel(t("Domains"), t("Click a domain to manage it. The switch turns Under Attack mode on for that domain alone."), matrix.node),
     el("section.panel.hero", lead, flow, flowFoot),
@@ -364,6 +433,7 @@ export function render(root) {
       metric(t("Challenged"), summary ? compact(summary.challenge) : "–"),
       metric(t("Blocked"), summary ? compact(blocked) : "–", summary && summary.fulldrop > 0 ? t("{fulldrop} also banned", { fulldrop: compact(summary.fulldrop) }) : null),
       metric(t("Bandwidth"), summary ? bytes(summary.bytes) : "–"),
+      postQuantum(data),
     );
     const drops = data.xdp.drops;
     const now = drops.total?.length ? drops.total.at(-1) : null;
@@ -450,7 +520,7 @@ export function render(root) {
         empty(
           t("Nothing is dropping packets at L3"),
           tn(data.xdp.banned, "{n} ban is recorded, but no XDP program is attached to an interface.", "{n} bans are recorded, but no XDP program is attached to an interface."),
-          el("a.button", { href: "#/xdp" }, t("Open XDP filtering")),
+          el("a.button", { href: "#/xdp" }, t("Open the network firewall")),
         ),
       );
     }
@@ -485,7 +555,7 @@ export function render(root) {
 
   function drawStatsNote(telemetry) {
     const { mode, store, database_configured: configured } = telemetry;
-    const settingsLink = el("a", { href: "#/settings" }, t("Open statistics settings"));
+    const settingsLink = el("a", { href: "#/settings/statistics" }, t("Open statistics settings"));
     if (store.state === "none" || !configured) {
       statsNote.replaceChildren(
         notice("info", t("No traffic data yet"), t("Connect a PostgreSQL database and turn statistics on to see traffic here."), settingsLink),
@@ -518,6 +588,11 @@ export function render(root) {
         ua: uaData,
         traffic: new Map((traffic?.domains ?? []).map((entry) => [entry.domain, entry.series])),
         tls: new Map((tls?.domains ?? []).map((row) => [row.domain, row])),
+      });
+      checklist.update({
+        domains: domainList,
+        tls: tls ? new Map(tls.domains.map((row) => [row.domain, row])) : null,
+        overview: latest,
       });
       drawStatsNote(latest.telemetry);
       drawMetrics(latest);

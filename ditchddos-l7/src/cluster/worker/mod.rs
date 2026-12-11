@@ -12,7 +12,7 @@ use crate::RuntimeContext;
 use crate::bans::ManualBans;
 use crate::cluster::ClusterError;
 use crate::cluster::files::SyncedFiles;
-use crate::cluster::tls::server_config;
+use crate::cluster::tls::server_config_with_identity;
 use crate::config::{ConfigEngine, DitchConfig, MIN_CLUSTER_API_KEY_BYTES};
 use crate::error_pages::ErrorPages;
 use crate::ipset::IpSetManager;
@@ -125,12 +125,16 @@ struct ApiState {
     /// A panel works through a batch of requests, and those must not interleave with a reload.
     mutations: Mutex<()>,
     reload_pending: AtomicBool,
+    /// `None` without TLS.
+    identity: Option<Arc<super::tls::ServerIdentity>>,
 }
 
 pub struct WorkerApi {
-    addr: SocketAddr,
+    /// `None` on a node that only fetches from its source.
+    addr: Option<SocketAddr>,
     shutdown: watch::Sender<bool>,
-    task: JoinHandle<()>,
+    task: Option<JoinHandle<()>>,
+    dialers: Vec<JoinHandle<()>>,
 }
 
 impl WorkerApi {
@@ -148,20 +152,26 @@ impl WorkerApi {
             return Err(ClusterError::WeakApiKey);
         }
         let sync = super::scopes::SyncState::load(&context.layout.cluster_sync_file());
+        crate::feeds::set_fetched_for_source(sync.fetch_feeds);
         super::scopes::set_certificate_handover(super::scopes::handover_domains(
             &sync,
             &super::scopes::accepted(&config),
         ));
 
-        let requested: SocketAddr =
-            cluster
-                .api_bind
-                .parse()
-                .map_err(|source| ClusterError::InvalidBindAddress {
-                    address: cluster.api_bind.clone(),
-                    source,
-                })?;
-        let acceptor = match &cluster.tls {
+        // A node that fetches from its source needs no port of its own.
+        let listens = !(cluster.source.is_some() && cluster.api_bind.trim().is_empty());
+        let requested: Option<SocketAddr> =
+            if listens {
+                Some(cluster.api_bind.parse().map_err(|source| {
+                    ClusterError::InvalidBindAddress {
+                        address: cluster.api_bind.clone(),
+                        source,
+                    }
+                })?)
+            } else {
+                None
+            };
+        let (acceptor, identity) = match &cluster.tls {
             Some(tls) => {
                 if tls.ca_path.is_none() {
                     warn!(
@@ -169,29 +179,44 @@ impl WorkerApi {
                          would admit only the panel's client certificate"
                     );
                 }
-                Some(TlsAcceptor::from(Arc::new(server_config(
-                    tls,
-                    context.layout.base_dir(),
-                )?)))
+                let (config, identity) =
+                    server_config_with_identity(tls, context.layout.base_dir())?;
+                (Some(TlsAcceptor::from(Arc::new(config))), Some(identity))
             }
             // This channel carries `server_secret_key` and every Turnstile secret.
-            None if !requested.ip().is_loopback() => {
-                return Err(ClusterError::PlaintextBind { addr: requested });
+            None if requested.is_none_or(|addr| !addr.ip().is_loopback()) => {
+                return Err(match requested {
+                    Some(addr) => ClusterError::PlaintextBind { addr },
+                    None => ClusterError::TlsConfig(
+                        "fetching from a source needs `cluster.tls`".to_string(),
+                    ),
+                });
             }
-            None => None,
+            None => (None, None),
         };
 
-        let listener = crate::net::listen(requested, config.ipv6.prefer)
-            .await
-            .map_err(|source| ClusterError::Bind {
-                addr: requested,
-                source,
-            })?;
-        let addr = listener.local_addr().map_err(|source| ClusterError::Bind {
-            addr: requested,
-            source,
-        })?;
-        crate::net::register_admin_listener(addr);
+        let listener = match requested {
+            Some(requested) => Some(
+                crate::net::listen(requested, config.ipv6.prefer)
+                    .await
+                    .map_err(|source| ClusterError::Bind {
+                        addr: requested,
+                        source,
+                    })?,
+            ),
+            None => None,
+        };
+        let addr = match (&listener, requested) {
+            (Some(listener), Some(requested)) => {
+                let addr = listener.local_addr().map_err(|source| ClusterError::Bind {
+                    addr: requested,
+                    source,
+                })?;
+                crate::net::register_admin_listener(addr);
+                Some(addr)
+            }
+            _ => None,
+        };
 
         let peers_file = context.layout.cluster_peers_file();
         let known = tokio::fs::read(&peers_file)
@@ -203,14 +228,33 @@ impl WorkerApi {
             Some(peers_file),
             known,
         ));
+        let (engine, base_dir) = (
+            context.engine.clone(),
+            context.layout.base_dir().to_path_buf(),
+        );
         let state = Arc::new(ApiState {
             files: SyncedFiles::new(context.layout.clone()),
             admission: Arc::clone(&admission),
             context,
             mutations: Mutex::new(()),
             reload_pending: AtomicBool::new(false),
+            identity,
         });
         let (shutdown, shutdown_rx) = watch::channel(false);
+        let handler = move |req, peer: SocketAddr| {
+            let state = Arc::clone(&state);
+            async move { state.handle(req, peer.ip()).await }
+        };
+        let dialers = if cluster.source.is_some() {
+            crate::cluster::tunnel::spawn_dialer(
+                engine,
+                base_dir,
+                handler.clone(),
+                shutdown_rx.clone(),
+            )
+        } else {
+            Vec::new()
+        };
         // An idle connection is closed after the header timeout, so the panel's pool holds few.
         let limits = AdminLimits {
             max_connections: MAX_CONNECTIONS,
@@ -218,34 +262,43 @@ impl WorkerApi {
             per_address: MAX_CONNECTIONS_PER_ADDRESS,
             reserved: MAX_CONNECTIONS / 2,
         };
-        let task = tokio::spawn(run_admin_listener(
-            listener,
-            acceptor,
-            limits,
-            Some(admission as Arc<dyn Admission>),
-            shutdown_rx,
-            move |req, peer| {
-                let state = Arc::clone(&state);
-                async move { state.handle(req, peer.ip()).await }
-            },
-        ));
+        let task = listener.map(|listener| {
+            tokio::spawn(run_admin_listener(
+                listener,
+                acceptor,
+                limits,
+                Some(admission as Arc<dyn Admission>),
+                shutdown_rx,
+                handler,
+            ))
+        });
 
-        info!(%addr, "Cluster API listening");
+        match (addr, &cluster.source) {
+            (Some(addr), _) => info!(%addr, "Cluster API listening"),
+            (None, Some(source)) => info!(source = source.url, "Fetching from the cluster source"),
+            (None, None) => {}
+        }
         Ok(Some(Self {
             addr,
             shutdown,
             task,
+            dialers,
         }))
     }
 
     #[must_use]
-    pub const fn local_addr(&self) -> SocketAddr {
+    pub const fn local_addr(&self) -> Option<SocketAddr> {
         self.addr
     }
 
     pub async fn shutdown(self) {
         let _ = self.shutdown.send(true);
-        let _ = self.task.await;
+        if let Some(task) = self.task {
+            let _ = task.await;
+        }
+        for dialer in self.dialers {
+            let _ = dialer.await;
+        }
     }
 }
 

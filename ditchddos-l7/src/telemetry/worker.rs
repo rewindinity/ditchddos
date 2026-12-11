@@ -183,6 +183,7 @@ fn retention_cutoffs(config: &DitchConfig, now: SystemTime) -> RetentionCutoffs 
     RetentionCutoffs {
         overall_before: cutoff(config.telemetry.overall_retention_hours),
         logs_before: cutoff(config.telemetry.full_retention_hours),
+        hourly_before: cutoff(config.telemetry.history_retention_days.saturating_mul(24)),
     }
 }
 
@@ -275,7 +276,10 @@ async fn write(
                     retention_tick.reset_immediately();
                 }
                 let cutoffs = retention_cutoffs(&engine.load(), SystemTime::now());
-                if cutoffs.overall_before.is_none() && cutoffs.logs_before.is_none() {
+                if cutoffs.overall_before.is_none()
+                    && cutoffs.logs_before.is_none()
+                    && cutoffs.hourly_before.is_none()
+                {
                     continue;
                 }
                 if health.note(with_timeout(store.delete_expired(cutoffs)).await) == Some(true) {
@@ -633,6 +637,7 @@ mod tests {
         let keep_everything = TelemetryConfig {
             overall_retention_hours: 0,
             full_retention_hours: 0,
+            history_retention_days: 0,
             ..TelemetryConfig::default()
         };
         let harness = start_with(store.clone(), keep_everything, 256);
@@ -669,6 +674,7 @@ mod tests {
             RetentionCutoffs {
                 overall_before: Some(now - Duration::from_secs(24 * 3600)),
                 logs_before: Some(now - Duration::from_secs(2 * 3600)),
+                hourly_before: None,
             }
         );
         assert_eq!(
@@ -676,6 +682,7 @@ mod tests {
             RetentionCutoffs {
                 overall_before: None,
                 logs_before: None,
+                hourly_before: None,
             }
         );
     }

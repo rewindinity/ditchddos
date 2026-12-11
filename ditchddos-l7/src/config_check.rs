@@ -93,6 +93,10 @@ pub fn validate_config(config: &DitchConfig) -> Result<(), String> {
         ("listeners.panel_bind", &listeners.panel_bind),
         ("cluster.api_bind", &config.cluster.api_bind),
     ] {
+        // A node that fetches from its source listens on no cluster port.
+        if name == "cluster.api_bind" && address.is_empty() && config.cluster.source.is_some() {
+            continue;
+        }
         address
             .parse::<SocketAddr>()
             .map_err(|err| format!("{name} `{address}`: {err}"))?;

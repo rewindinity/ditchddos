@@ -67,9 +67,9 @@ impl From<crate::cluster::SyncedFileError> for Refusal {
         let status = match err {
             Error::InvalidName { .. } | Error::SymlinkInPath { .. } => StatusCode::BAD_REQUEST,
             Error::SameSet { .. } => StatusCode::CONFLICT,
-            Error::InvalidContent { .. } | Error::NodeBudget { .. } => {
-                StatusCode::UNPROCESSABLE_ENTITY
-            }
+            Error::InvalidContent { .. }
+            | Error::TooManyPrefixes { .. }
+            | Error::NodeBudget { .. } => StatusCode::UNPROCESSABLE_ENTITY,
             Error::TooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
             Error::Io { .. } => StatusCode::INTERNAL_SERVER_ERROR,
         };

@@ -6,6 +6,87 @@ the panel) before updating.
 
 ## Upgrade notes
 
+- To v0.0.5: a telemetry database URL that reaches only the sending machine (`localhost`, a
+  loopback address or a Unix socket) is no longer pushed to nodes, which could not reach it: a node
+  that takes `telemetry` gets no `telemetry.postgres_url` from such a source. A node with a
+  statistics database of its own keeps it by listing `telemetry.postgres_url` in its
+  `cluster.local_paths` (**This node receives** → Always kept on this node).
+- To v0.0.5: a cluster node can fetch from its source instead of being reached by it (**Add a
+  node** → "It fetches from this node"); it then needs no open port. Only nodes on v0.0.5 or later
+  can join this way: an older one reads the join command as damaged. The source listens on
+  `cluster.pull_listener` (port `9443` by default) once such a node is added; open that port in any
+  firewall in front of it. `cluster.local_domains` keeps domains off every node. Nothing changes for
+  nodes joined before. A node that joins with the same `node_id` as its source (both `default`
+  after a plain setup) now takes the fetch name or `node-<address>`, so their statistics stay
+  apart; a node joined earlier with a shared id keeps it until you rename it in Settings.
+- To v0.0.5: firewall rules (`xdp.firewall.rules`) take an optional `action` (`pass` or `drop`)
+  and `enabled`. Existing rules keep their meaning and are written back unchanged until edited. The
+  panel's firewall page now writes an action on every rule it saves, and a node on an older release
+  refuses a `config.json` with those keys, so update a node before editing its firewall from a newer
+  panel or restore point. The datapath is unchanged: the ditchddos-l3 object needs no reload.
+- To v0.0.5: the panel is reorganized. The sidebar groups pages under Security, Analytics and System
+  (globally) and Security, Traffic and Analytics (per domain); Account moved to the user icon in the
+  top bar. Pages renamed: XDP filtering → **Network firewall**, Endpoint → **Origin**, Cache & uptime →
+  **Caching**, Captcha & PoW → **Challenges**. Long pages (WAF rules, Origin, Network firewall,
+  Settings) are split into tabs, and each tab has its own address (such as `#/d/example.com/waf/bots`
+  or `#/settings/node`); old addresses still open the first tab. WAF rules start with a **Security
+  level** (Low, Medium, High) that sets the bot actions and the per-client rate limit; it only
+  writes the existing fields, so `config.json` does not change shape, and a domain whose rules match
+  no level shows as Custom. Nothing needs doing on update.
+- To v0.0.5: a domain's **Connections** page lists the client connections each node holds for it now
+  (`GET /api/domains/{name}/connections`, `stats: read`; workers answer `GET /cluster/v1/connections/{domain}`).
+  A worker on an older release shows as not answering on that page until it is updated; nothing
+  else changes.
+- To v0.0.5: cluster settings moved from Settings to **System → Clusters**, which adds nodes
+  with one join command (`ditchddos cluster join`), and chooses per node its scopes, its domains and
+  scopes for single domains (`cluster.peers`, absent until used; `cluster.peer_scopes` keeps its
+  meaning). Existing workers and receivers keep syncing as before. Scopes for single domains need
+  the receiving node on v0.0.5: an older one is shown as refusing the configuration until it is
+  updated, so update receivers first. New panel routes `GET /api/cluster`,
+  `POST|PUT|DELETE /api/cluster/nodes` and `POST /api/cluster/sync-now` need `system` access.
+- To v0.0.5: a receiver manages only the domains its source sent. Domains added on it are its own,
+  and its panel no longer refuses them as managed by the source. `state/cluster-sync.json` takes new
+  keys (`version`, `pushed_domains`, `offered`, `domain_scopes`); until the first push after the
+  update the node holds nothing back as changed locally, and that push rewrites its marks. ACME is
+  handed to the source only for domains whose certificates it actually sends; a receiver whose
+  source does not offer `certificates` runs ACME for its domains again.
+- To v0.0.5: with `certificates`, a scoped push now carries the custom (uploaded) certificate of every
+  domain it sends, not only those with `sync_to_workers`, and only the ACME certificates of the
+  domains it sends. A worker that takes the whole configuration still gets custom certificates
+  only with `sync_to_workers`.
+- To v0.0.5: every node gets a cluster API key of its own (`cluster.peers.<url>.api_key`). Nodes
+  joined before keep the shared `cluster.api_key` until **New keys for every node** on the Clusters
+  page gives each its own. Backups redact these keys like the shared one.
+- To v0.0.5: cluster certificates the panel issues are valid for a year (825 days before) and are
+  renewed by the panel 60 days before they end, without a restart; nodes need v0.0.5 for that.
+  Certificates issued before keep their dates and are renewed the same way once they near the end.
+- To v0.0.5: nodes on v0.0.5 fetch their feeds themselves; the source switches each one over on the
+  first round and stops sending it feed files. Let the nodes reach the feed sources (the same URLs
+  the main node fetches). `feeds.fetch_on` still applies to nodes before v0.0.5.
+- To v0.0.5: the notification event `cluster_sync` is new. Webhooks with an explicit `events` list do
+  not get it until it is ticked in Notifications.
+- To v0.0.5: `ditchddos cluster leave [--remove-domains]` turns a receiving node back into one of its
+  own. New panel routes `POST /api/cluster/nodes/check` and `POST /api/cluster/nodes/rotate-key`
+  need `system: write`.
+- To v0.0.5: statistics count requests over TLS and over post-quantum TLS (X25519MLKEM768) per
+  domain, and the panel reads ranges up to a year from a new hourly table, `stats_hourly`, kept for
+  `telemetry.history_retention_days` (400 by default; `0` keeps it). The tables gain columns and
+  `stats_hourly` is filled from the 10-second totals still in the database, so history starts with
+  what `overall_retention_hours` kept before the update. Nodes on an older release keep writing; their
+  requests count as neither TLS nor post-quantum. A database user needs `CREATE` on its schema, as
+  before.
+- To v0.0.5: removing a node in the panel can disconnect it as well (`DELETE /api/cluster/nodes`
+  with `disconnect`), and **Move to a new CA** (`POST /api/cluster/rotate-ca`, `system: write`)
+  replaces the cluster CA without a restart. Both need the node on v0.0.5; older nodes are skipped
+  or reported. Leaving with `--remove-domains` removes only domains that arrived from the source,
+  counted from the first push after the update. Until that push it removes every domain the source
+  sent, as before; after it, domains that arrived before the update count as the node's own and stay.
+- To v0.0.5: a node that gets the whole configuration (no `peer_scopes` entry) is marked outdated on
+  the Clusters page; it keeps working, and a later major release may drop it.
+- To v0.0.5: a node takes a pushed IP set file of up to 6 million networks, as many as a feed may
+  hold, so large feeds such as bitwire's no longer fail with "has no valid entries" and leave the
+  node "Not syncing". The worker has to run v0.0.5 for this.
+
 - To v0.0.4: a domain's proxy settings take `routes` (paths with their own backends, like nginx
   `location`), and a domain takes `redirects` and `waiting_room`. All are empty or off by default.
   A worker on an older release ignores these keys with a warning: it would send every path to the

@@ -1,5 +1,5 @@
 use super::Panel;
-use super::api::{hours_param, non_empty, query_param};
+use super::api::{non_empty, query_param};
 use super::tokens::TokenGrant;
 use crate::cluster::NodeStatus;
 use crate::config::ConfigEngine;
@@ -46,7 +46,89 @@ pub(super) struct Summary {
     pub(super) fulldrop: i64,
     pub(super) challenge: i64,
     pub(super) bytes: i64,
+    /// Requests over TLS or QUIC, post-quantum ones included.
+    pub(super) tls: i64,
+    /// Requests whose connection used a post-quantum key exchange.
+    pub(super) pq: i64,
 }
+
+/// The sums every query over the totals reads, in [`Summary`] order.
+const SUMS: &str = "coalesce(sum(total_requests), 0)::BIGINT,
+                    coalesce(sum(pass_count), 0)::BIGINT,
+                    coalesce(sum(drop_count), 0)::BIGINT,
+                    coalesce(sum(fulldrop_count), 0)::BIGINT,
+                    coalesce(sum(challenge_count), 0)::BIGINT,
+                    coalesce(sum(bytes_transferred), 0)::BIGINT,
+                    coalesce(sum(tls_requests), 0)::BIGINT,
+                    coalesce(sum(pq_requests), 0)::BIGINT";
+
+impl Summary {
+    fn from_row(row: &tokio_postgres::Row, first: usize) -> Self {
+        Self {
+            total: row.get(first),
+            pass: row.get(first + 1),
+            drop: row.get(first + 2),
+            fulldrop: row.get(first + 3),
+            challenge: row.get(first + 4),
+            bytes: row.get(first + 5),
+            tls: row.get(first + 6),
+            pq: row.get(first + 7),
+        }
+    }
+}
+
+/// Where a range is read from: the 10-second windows while they are kept, the hourly totals
+/// beyond that.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Source {
+    Windows,
+    Hourly,
+}
+
+impl Source {
+    /// The windows answer every range they still hold; `0` keeps them forever.
+    pub(super) const fn for_range(hours: u32, windows_kept_hours: u32) -> Self {
+        if windows_kept_hours == 0 || hours <= windows_kept_hours {
+            Self::Windows
+        } else {
+            Self::Hourly
+        }
+    }
+
+    const fn table(self) -> &'static str {
+        match self {
+            Self::Windows => "stats_overall",
+            Self::Hourly => "stats_hourly",
+        }
+    }
+
+    /// The moment a row counts at.
+    const fn time(self) -> &'static str {
+        match self {
+            Self::Windows => "window_end",
+            Self::Hourly => "hour",
+        }
+    }
+
+    /// `{table}` and `{time}` filled in; both are fixed names, never input.
+    fn sql(self, template: &str) -> String {
+        template
+            .replace("{table}", self.table())
+            .replace("{time}", self.time())
+            .replace("{sums}", SUMS)
+    }
+}
+
+/// Longer ranges than the panel ever needed before v0.0.5, up to a year and its comparison.
+pub(super) fn stats_hours(uri: &Uri) -> u32 {
+    query_param(uri, "hours")
+        .and_then(|hours| hours.parse::<u32>().ok())
+        .unwrap_or(24)
+        .clamp(1, MAX_STATS_HOURS)
+}
+
+pub(super) const MAX_STATS_HOURS: u32 = 24 * 400;
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub(super) struct Point {
@@ -67,6 +149,9 @@ pub(super) struct AnalyticsPoint {
     allowed: i64,
     blocked: i64,
     challenged: i64,
+    bytes: i64,
+    tls: i64,
+    pq: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -76,6 +161,15 @@ pub(super) struct DomainTotals {
     blocked: i64,
     challenged: i64,
     bytes: i64,
+    tls: i64,
+    pq: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(super) struct NodeTotals {
+    node_id: String,
+    #[serde(flatten)]
+    totals: Summary,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -89,12 +183,17 @@ pub(super) struct TopEntry {
 #[derive(Debug, Clone, Serialize)]
 pub(super) struct Analytics {
     bucket_secs: u64,
+    source: Source,
     series: Vec<AnalyticsPoint>,
+    /// This range and the one of the same length before it.
+    summary: Summary,
+    previous: Summary,
     domains: Vec<DomainTotals>,
+    nodes: Vec<NodeTotals>,
     top: std::collections::BTreeMap<&'static str, Vec<TopEntry>>,
 }
 
-const TOP_NAMES: [&str; 7] = [
+const TOP_NAMES: [&str; 8] = [
     "countries",
     "asns",
     "clients",
@@ -102,6 +201,7 @@ const TOP_NAMES: [&str; 7] = [
     "rules",
     "statuses",
     "actions",
+    "key_exchanges",
 ];
 
 /// Every top list in one scan of the logs. `GROUPING()` has one bit per column, set for the columns
@@ -112,20 +212,20 @@ const TOP_QUERY: &str = r#"
                row_number() OVER (PARTITION BY list ORDER BY stopped DESC, total DESC) AS rank
         FROM (
             SELECT GROUPING(country_code, asn, client, url_path, matched_rule_id, status,
-                            action_taken) AS list,
+                            action_taken, key_exchange) AS list,
                    coalesce(country_code, asn, client, url_path, matched_rule_id, status,
-                            action_taken) AS key,
+                            action_taken, key_exchange) AS key,
                    count(*)::BIGINT AS total,
                    count(*) FILTER (WHERE action_taken <> 'pass')::BIGINT AS stopped
             FROM (
                 SELECT country_code, asn, host(client_ip) AS client, url_path, matched_rule_id,
-                       status_code::TEXT AS status, action_taken
+                       status_code::TEXT AS status, action_taken, key_exchange
                 FROM stats_full_logs
                 WHERE "timestamp" >= now() - make_interval(hours => $1)
                   AND ($2::TEXT IS NULL OR domain = $2)
             ) AS scoped
             GROUP BY GROUPING SETS ((country_code), (asn), (client), (url_path),
-                                    (matched_rule_id), (status), (action_taken))
+                                    (matched_rule_id), (status), (action_taken), (key_exchange))
         ) AS grouped
         WHERE key IS NOT NULL
     ) AS ranked
@@ -140,7 +240,7 @@ fn top_entries(
         TOP_NAMES.iter().map(|name| (*name, Vec::new())).collect();
     for row in rows {
         let list: i32 = row.get(0);
-        let grouped = !list & 0x7f;
+        let grouped = !list & 0xff;
         if grouped.count_ones() != 1 {
             continue;
         }
@@ -164,7 +264,8 @@ pub(super) fn analytics_bucket(hours: u32) -> i32 {
         7..=24 => 600,
         25..=72 => 1800,
         73..=336 => 3600,
-        _ => 6 * 3600,
+        337..=2160 => 6 * 3600,
+        _ => 24 * 3600,
     }
 }
 
@@ -198,6 +299,7 @@ pub(super) struct LogRow {
     matched_rule_id: Option<String>,
     status_code: i16,
     proxy_ip: Option<String>,
+    key_exchange: Option<String>,
 }
 
 fn unix_secs(time: SystemTime) -> u64 {
@@ -279,28 +381,24 @@ impl Stats {
         }
     }
 
+    pub(super) fn source(&self, hours: u32) -> Source {
+        Source::for_range(hours, self.engine.load().telemetry.overall_retention_hours)
+    }
+
     pub(super) async fn overview(
         &self,
         hours: u32,
         domain: Option<&str>,
     ) -> Result<(Summary, Vec<Point>), StatsError> {
+        let totals_sql = self.source(hours).sql(
+            "SELECT {sums} FROM {table}
+             WHERE {time} >= now() - make_interval(hours => $1)
+               AND ($2::TEXT IS NULL OR domain = $2)",
+        );
         let hours = i32::try_from(hours).unwrap_or(i32::MAX);
         let client = self.take_client().await?;
         let queries = async {
-            let totals = client
-                .query_one(
-                    "SELECT coalesce(sum(total_requests), 0)::BIGINT,
-                            coalesce(sum(pass_count), 0)::BIGINT,
-                            coalesce(sum(drop_count), 0)::BIGINT,
-                            coalesce(sum(fulldrop_count), 0)::BIGINT,
-                            coalesce(sum(challenge_count), 0)::BIGINT,
-                            coalesce(sum(bytes_transferred), 0)::BIGINT
-                     FROM stats_overall
-                     WHERE window_end >= now() - make_interval(hours => $1)
-                       AND ($2::TEXT IS NULL OR domain = $2)",
-                    &[&hours, &domain],
-                )
-                .await?;
+            let totals = client.query_one(&totals_sql, &[&hours, &domain]).await?;
             let bucket_secs = BUCKET_SECS as i32;
             let span_secs = (LIVE_WINDOW_SECS + BUCKET_SECS) as f64;
             let buckets = client
@@ -323,14 +421,7 @@ impl Stats {
             .map_err(|_| StatsError::Timeout)??;
         self.keep_client(client).await;
 
-        let summary = Summary {
-            total: totals.get(0),
-            pass: totals.get(1),
-            drop: totals.get(2),
-            fulldrop: totals.get(3),
-            challenge: totals.get(4),
-            bytes: totals.get(5),
-        };
+        let summary = Summary::from_row(&totals, 0);
         let rows: Vec<(u64, i64, i64)> = buckets
             .iter()
             .map(|row| {
@@ -382,54 +473,86 @@ impl Stats {
             .collect())
     }
 
-    /// Deeper than the overview: a coarser series over the whole window, totals per domain, and
-    /// what the request logs say about who was stopped, which only `full` telemetry records.
+    /// Deeper than the overview: a coarser series over the whole window, the same totals for the
+    /// range before it, totals per domain and per node, and what the request logs say about who
+    /// was stopped, which only `full` telemetry records.
     pub(super) async fn analytics(
         &self,
         hours: u32,
         domain: Option<&str>,
     ) -> Result<Analytics, StatsError> {
-        let bucket_secs = analytics_bucket(hours);
+        let source = self.source(hours);
+        let earlier = self.source(hours.saturating_mul(2));
+        // The hourly totals have nothing finer than an hour to lay out.
+        let bucket_secs = match source {
+            Source::Windows => analytics_bucket(hours),
+            Source::Hourly => analytics_bucket(hours).max(3600),
+        };
+        let series_sql = source.sql(
+            "SELECT (floor(extract(epoch FROM {time}) / $1::INT) * $1::INT)::BIGINT,
+                    sum(pass_count)::BIGINT,
+                    sum(drop_count + fulldrop_count)::BIGINT,
+                    sum(challenge_count)::BIGINT,
+                    sum(bytes_transferred)::BIGINT,
+                    sum(tls_requests)::BIGINT,
+                    sum(pq_requests)::BIGINT
+             FROM {table}
+             WHERE {time} >= now() - make_interval(hours => $2)
+               AND ($3::TEXT IS NULL OR domain = $3)
+             GROUP BY 1 ORDER BY 1",
+        );
+        let totals_sql = source.sql(
+            "SELECT {sums} FROM {table}
+             WHERE {time} >= now() - make_interval(hours => $1)
+               AND ($2::TEXT IS NULL OR domain = $2)",
+        );
+        let previous_sql = earlier.sql(
+            "SELECT {sums} FROM {table}
+             WHERE {time} >= now() - make_interval(hours => $1 * 2)
+               AND {time} < now() - make_interval(hours => $1)
+               AND ($2::TEXT IS NULL OR domain = $2)",
+        );
+        let domains_sql = source.sql(
+            "SELECT domain,
+                    sum(total_requests)::BIGINT,
+                    sum(drop_count + fulldrop_count)::BIGINT,
+                    sum(challenge_count)::BIGINT,
+                    sum(bytes_transferred)::BIGINT,
+                    sum(tls_requests)::BIGINT,
+                    sum(pq_requests)::BIGINT
+             FROM {table}
+             WHERE {time} >= now() - make_interval(hours => $1)
+               AND ($2::TEXT IS NULL OR domain = $2)
+             GROUP BY 1 ORDER BY 2 DESC LIMIT 200",
+        );
+        let nodes_sql = source.sql(
+            "SELECT node_id, {sums} FROM {table}
+             WHERE {time} >= now() - make_interval(hours => $1)
+               AND ($2::TEXT IS NULL OR domain = $2)
+             GROUP BY 1 ORDER BY 2 DESC LIMIT 100",
+        );
         let hours = i32::try_from(hours).unwrap_or(i32::MAX);
         let client = self.take_client().await?;
         let queries = async {
             let series = client
-                .query(
-                    "SELECT (floor(extract(epoch FROM window_end) / $1::INT) * $1::INT)::BIGINT,
-                            sum(pass_count)::BIGINT,
-                            sum(drop_count + fulldrop_count)::BIGINT,
-                            sum(challenge_count)::BIGINT
-                     FROM stats_overall
-                     WHERE window_end >= now() - make_interval(hours => $2)
-                       AND ($3::TEXT IS NULL OR domain = $3)
-                     GROUP BY 1 ORDER BY 1",
-                    &[&bucket_secs, &hours, &domain],
-                )
+                .query(&series_sql, &[&bucket_secs, &hours, &domain])
                 .await?;
-            let domains = client
-                .query(
-                    "SELECT domain,
-                            sum(total_requests)::BIGINT,
-                            sum(drop_count + fulldrop_count)::BIGINT,
-                            sum(challenge_count)::BIGINT,
-                            sum(bytes_transferred)::BIGINT
-                     FROM stats_overall
-                     WHERE window_end >= now() - make_interval(hours => $1)
-                       AND ($2::TEXT IS NULL OR domain = $2)
-                     GROUP BY 1 ORDER BY 3 DESC, 2 DESC LIMIT 20",
-                    &[&hours, &domain],
-                )
-                .await?;
+            let totals = client.query_one(&totals_sql, &[&hours, &domain]).await?;
+            let previous = client.query_one(&previous_sql, &[&hours, &domain]).await?;
+            let domains = client.query(&domains_sql, &[&hours, &domain]).await?;
+            let nodes = client.query(&nodes_sql, &[&hours, &domain]).await?;
             let top = client.query(TOP_QUERY, &[&hours, &domain]).await?;
-            Ok::<_, tokio_postgres::Error>((series, domains, top))
+            Ok::<_, tokio_postgres::Error>((series, totals, previous, domains, nodes, top))
         };
-        let (series, domains, top) = tokio::time::timeout(QUERY_TIMEOUT * 2, queries)
-            .await
-            .map_err(|_| StatsError::Timeout)??;
+        let (series, totals, previous, domains, nodes, top) =
+            tokio::time::timeout(QUERY_TIMEOUT * 2, queries)
+                .await
+                .map_err(|_| StatsError::Timeout)??;
         self.keep_client(client).await;
 
         Ok(Analytics {
             bucket_secs: u64::try_from(bucket_secs).unwrap_or(0),
+            source,
             series: series
                 .iter()
                 .map(|row| {
@@ -439,9 +562,14 @@ impl Stats {
                         allowed: row.get(1),
                         blocked: row.get(2),
                         challenged: row.get(3),
+                        bytes: row.get(4),
+                        tls: row.get(5),
+                        pq: row.get(6),
                     }
                 })
                 .collect(),
+            summary: Summary::from_row(&totals, 0),
+            previous: Summary::from_row(&previous, 0),
             domains: domains
                 .iter()
                 .map(|row| DomainTotals {
@@ -450,6 +578,15 @@ impl Stats {
                     blocked: row.get(2),
                     challenged: row.get(3),
                     bytes: row.get(4),
+                    tls: row.get(5),
+                    pq: row.get(6),
+                })
+                .collect(),
+            nodes: nodes
+                .iter()
+                .map(|row| NodeTotals {
+                    node_id: row.get(0),
+                    totals: Summary::from_row(row, 1),
                 })
                 .collect(),
             top: top_entries(&top),
@@ -485,7 +622,7 @@ impl Stats {
         let query = client.query(
             r#"SELECT id, "timestamp", node_id, domain, host(client_ip), country_code, method,
                       url_path, user_agent, ja4_hash, action_taken, matched_rule_id, status_code,
-                      host(proxy_ip), asn
+                      host(proxy_ip), asn, key_exchange
                FROM stats_full_logs
                WHERE ($1::TEXT IS NULL OR domain = $1)
                  AND ($2::TEXT IS NULL OR client_ip <<= $2::TEXT::INET)
@@ -523,6 +660,7 @@ impl Stats {
                 status_code: row.get(12),
                 proxy_ip: row.get(13),
                 asn: row.get(14),
+                key_exchange: row.get(15),
             })
             .collect())
     }
@@ -559,7 +697,7 @@ impl Panel {
     }
 
     async fn overview(&self, uri: &Uri) -> serde_json::Value {
-        let hours = hours_param(uri);
+        let hours = stats_hours(uri);
 
         let bans = self.bans_listed(0).await;
         let lists = || bans.iter().filter_map(|node| node.list.as_ref());
@@ -572,6 +710,7 @@ impl Panel {
                 config.telemetry_postgres_url().is_some(),
             )
         };
+        let handshakes = crate::metrics::metrics().tls_handshakes();
         let domain = non_empty(query_param(uri, "domain"));
         let (summary, series, store) = match self.stats.overview(hours, domain.as_deref()).await {
             Ok((summary, series)) => (Some(summary), series, json!({ "state": "connected" })),
@@ -588,7 +727,13 @@ impl Panel {
             "bucket_secs": super::stats::BUCKET_SECS,
             "telemetry": { "mode": mode, "database_configured": database_configured, "store": store },
             "summary": summary,
+            "source": self.stats.source(hours),
             "series": series,
+            "tls_handshakes": {
+                "post_quantum_active": crate::tls::post_quantum_active(),
+                "post_quantum": handshakes.0,
+                "total": handshakes.1,
+            },
             "xdp": {
                 "enforced": lists().any(|list| list.enforced),
                 "active": self.context.local.as_ref().map(|local| local.xdp_active),
@@ -613,7 +758,7 @@ impl Panel {
 
     /// `drops` counts XDP on the whole node, so a domain-limited token is not shown it.
     async fn analytics(&self, uri: &Uri, node_wide: bool) -> serde_json::Value {
-        let hours = hours_param(uri);
+        let hours = stats_hours(uri);
         let domain = non_empty(query_param(uri, "domain"));
         let mode = self.context.engine.load().telemetry.mode;
         let (analytics, store) = match self.stats.analytics(hours, domain.as_deref()).await {
@@ -686,6 +831,19 @@ impl Panel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_range_beyond_the_kept_windows_reads_the_hourly_totals() {
+        assert_eq!(Source::for_range(24, 24), Source::Windows);
+        assert_eq!(Source::for_range(25, 24), Source::Hourly);
+        assert_eq!(
+            Source::for_range(24 * 365, 0),
+            Source::Windows,
+            "0 keeps windows"
+        );
+        assert_eq!(analytics_bucket(24 * 90), 6 * 3600);
+        assert_eq!(analytics_bucket(24 * 365), 24 * 3600);
+    }
 
     #[test]
     fn the_grid_covers_the_live_window_in_finished_buckets() {

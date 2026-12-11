@@ -1,8 +1,10 @@
 mod client;
 pub(crate) mod files;
+pub mod join;
 mod manager;
 pub mod scopes;
-mod tls;
+pub(crate) mod tls;
+pub(crate) mod tunnel;
 mod wire;
 mod worker;
 
@@ -10,8 +12,9 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use thiserror::Error;
 
+pub use client::CheckStep;
 pub use files::{FileKind, SyncedFileError, SyncedFiles};
-pub use manager::{ClusterManager, ClusterService, NodeReply, NodeStatus, ScopeStatus};
+pub use manager::{CaRotation, ClusterManager, ClusterService, NodeReply, NodeStatus, ScopeStatus};
 pub(crate) use wire::sha256_hex;
 pub use wire::{
     ConfigReply, FileDigest, FlushReply, NodeState, UnbanReply, XdpDrops, XdpNodeStatus,
@@ -66,6 +69,9 @@ pub enum ClusterError {
     #[error("the node did not answer in time")]
     Timeout,
 
+    #[error("the node `{0}` has not connected to this one")]
+    NotConnected(String),
+
     #[error("the node rejected the API key")]
     Unauthorized,
 
@@ -83,6 +89,12 @@ pub enum ClusterError {
 
     #[error("refusing to replace {domains} domains on the node with a config that has none")]
     EmptyConfigRefused { domains: usize },
+}
+
+/// When the first certificate of a PEM chain stops being valid.
+#[must_use]
+pub fn tls_expires_unix(pem: &[u8]) -> Option<u64> {
+    tls::pem_expires_unix(pem)
 }
 
 /// Whether the panel could reach a worker at this URL.
@@ -107,7 +119,19 @@ pub(crate) fn check_cluster_config(
     {
         return Err(ClusterError::InvalidAllowedNetwork(entry.clone()));
     }
-    if mode == OperatingMode::WafOnly || (mode.runs_waf() && cluster.accept.is_some()) {
+    let fetches = cluster.source.is_some() && cluster.api_bind.trim().is_empty();
+    if fetches {
+        match &cluster.tls {
+            Some(tls) => {
+                tls::client_config(Some(tls), base_dir)?;
+            }
+            None => {
+                return Err(ClusterError::TlsConfig(
+                    "fetching from a source needs `cluster.tls`".to_string(),
+                ));
+            }
+        }
+    } else if mode == OperatingMode::WafOnly || (mode.runs_waf() && cluster.accept.is_some()) {
         let requested: SocketAddr =
             cluster
                 .api_bind

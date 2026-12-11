@@ -15,11 +15,12 @@ use tracing::{info, warn};
 
 use ip_network::IpNetwork;
 
-pub use algebra::{RangeSet, range_to_networks};
+pub use algebra::{RangeSet, range_cover_len, range_to_networks};
 pub(crate) use parser::{CidrLine, classify_cidr_line};
 pub use parser::{
-    InvalidCidrLine, MAX_FEED_PREFIXES, MAX_NODE_PREFIXES, MAX_SET_PREFIXES, ParsedCidrList,
-    cidr_list_acceptable, cidr_list_prefixes, parse_cidr_entry, parse_cidr_list, parse_range_entry,
+    CidrListCheck, InvalidCidrLine, MAX_FEED_PREFIXES, MAX_NODE_PREFIXES, MAX_SET_PREFIXES,
+    ParsedCidrList, check_cidr_list, cidr_list_acceptable, cidr_list_prefixes, parse_cidr_entry,
+    parse_cidr_list, parse_range_entry,
 };
 pub use snapshot::{IpSetCategory, IpSetInfo, IpSetLookup, IpSetSnapshot};
 

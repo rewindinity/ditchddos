@@ -221,6 +221,7 @@ impl ConnectionLimiter {
                 limiter: Arc::clone(self),
                 bucket,
                 tcp: true,
+                live: None,
             }),
             Err(refusal) => {
                 self.tcp_open.fetch_sub(1, Ordering::AcqRel);
@@ -257,6 +258,7 @@ impl ConnectionLimiter {
             limiter: Arc::clone(self),
             bucket,
             tcp: false,
+            live: None,
         })
     }
 
@@ -326,11 +328,17 @@ pub(crate) struct ConnectionSlot {
     limiter: Arc<ConnectionLimiter>,
     bucket: Option<IpAddr>,
     tcp: bool,
+    live: Option<super::live::LiveGuard>,
 }
 
 impl ConnectionSlot {
     pub(crate) fn pressure(&self) -> Arc<Pressure> {
         Arc::clone(&self.limiter.pressure)
+    }
+
+    /// Keeps the connection in the live list for as long as the socket lives.
+    pub(crate) fn hold(&mut self, live: super::live::LiveGuard) {
+        self.live = Some(live);
     }
 
     /// Counts the connection toward the client a PROXY protocol header named.

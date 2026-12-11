@@ -1,14 +1,11 @@
 import { api } from "../api.js";
 import { el } from "../dom.js";
-import { ago, bytes } from "../format.js";
+import { bytes } from "../format.js";
 import { ACCENTS, THEMES, WIDTHS, choose, chooseLanguage, current } from "../theme.js";
 import { telemetrySection } from "./logs.js";
-import { receiverSection, workerScopes } from "./edgesync.js";
 import {
   button,
-  confirmDialog,
   copyButton,
-  empty,
   field,
   header,
   infoDialog,
@@ -20,10 +17,10 @@ import {
   section,
   segmented,
   select,
-  statusDot,
   table,
   toast,
   toggle,
+  paneTabs,
 } from "../ui.js";
 import { language, LANGUAGES, t } from "../i18n.js";
 
@@ -78,7 +75,7 @@ function pagesSection(pages, reload) {
   const draft = { ...pages };
   return section(
     t("Visitor pages"),
-    t("The language of challenge and error pages for every domain. A domain can pick its own under Captcha & PoW."),
+    t("The language of challenge and error pages for every domain. A domain can pick its own under Challenges."),
     field(t("Language"), select(draft.language, pageLanguageOptions(), (value) => { draft.language = value; }), t("A browser language without a translation gets English.")),
     saveButton(t("Save visitor pages"), async () => {
       await api.savePages(draft);
@@ -110,12 +107,6 @@ function saveButton(label, action) {
   return button(label, action, { kind: "primary", name: "bx-save" });
 }
 
-function nodeState(status) {
-  if (!status) return statusDot("idle", t("Not synced yet"));
-  if (status.error) return statusDot("bad", t("Not syncing"));
-  return status.in_sync ? statusDot("good", t("In sync")) : statusDot("warn", t("Out of sync"));
-}
-
 function identitySection(settings, reload) {
   let name = settings.node_id;
   return section(
@@ -135,101 +126,13 @@ function identitySection(settings, reload) {
   );
 }
 
-function clusterSection(settings, reload) {
-  const cluster = settings.cluster;
-  const draft = {
-    worker_nodes: [...cluster.worker_nodes],
-    api_bind: cluster.api_bind,
-    sync_interval_secs: cluster.sync_interval_secs,
-    tls: cluster.tls ? { ...cluster.tls } : { cert_path: null, key_path: null, ca_path: null },
-    peer_scopes: structuredClone(cluster.peer_scopes ?? {}),
-    redraw: () => drawWorkers(),
-  };
-  const workers = el("div");
-  let adding = "";
-  const drawWorkers = () => {
-    const statuses = new Map(cluster.statuses.map((status) => [status.url, status]));
-    workers.replaceChildren(
-      draft.worker_nodes.length === 0
-        ? empty(t("No workers"), t("This node serves alone. Add the cluster API address of each worker."))
-        : table(
-            [
-              { title: t("Worker"), mono: true, cell: (url) => url },
-              { title: t("Node"), cell: (url) => statuses.get(url)?.node_id ?? "" },
-              { title: t("State"), cell: (url) => nodeState(statuses.get(url)) },
-              { title: t("Last in sync"), cell: (url) => ago(statuses.get(url)?.last_success_unix_secs) },
-              { title: t("Details"), cell: (url) => [statuses.get(url)?.error ?? "", ...(statuses.get(url)?.warnings ?? []).map((line) => el("p.hint", line))] },
-              { title: t("What it gets"), cell: (url) => workerScopes(cluster, draft, url) },
-              {
-                title: "",
-                cell: (url) => button("", async () => {
-                  draft.worker_nodes = draft.worker_nodes.filter((other) => other !== url);
-                  drawWorkers();
-                }, { name: "bx-x", title: t("Remove {url}", { url }), kind: "quiet" }),
-              },
-            ],
-            draft.worker_nodes,
-            { rowKey: (url) => url },
-          ),
-    );
-  };
-  drawWorkers();
-  const newWorker = input("", (value) => { adding = value; }, {
-    class: "input mono",
-    placeholder: "https://10.0.0.2:9443",
-    "aria-label": t("Worker address"),
-  });
-  const tlsPath = (key, label) =>
-    field(label, input(draft.tls[key] ?? "", (value) => { draft.tls[key] = optionalText(value); }, { class: "input mono" }));
-
-  const rotate = async () => {
-    const sure = await confirmDialog({
-      title: t("Rotate the cluster API key?"),
-      body: t("A new key goes to every worker first. If any worker refuses it, the others get the old key back and nothing changes."),
-      action: t("Rotate key"),
-      danger: false,
-    });
-    if (!sure) return;
-    const result = await api.rotateApiKey();
-    const failed = result.nodes.filter((node) => node.error);
-    if (result.switched) toast(t("Every node now uses the new API key"));
-    else toast(t("The key was not rotated: {nodes}", { nodes: failed.map((node) => `${node.node} (${node.error})`).join(", ") }), "bad");
-    await reload();
-  };
-
+function clusterSection(settings) {
+  const nodes = settings.cluster.worker_nodes.length;
   return section(
     t("Node and cluster"),
     t("This node is {node_id}, running {mode}. The panel pushes the configuration to every worker.", { node_id: settings.node_id, mode: String(settings.mode).toLowerCase().replace("_", "-") }),
-    workers,
-    el(
-      "div.table-tools",
-      newWorker,
-      button(t("Add worker"), async () => {
-        const url = adding.trim();
-        if (!url) return;
-        if (!draft.worker_nodes.includes(url)) draft.worker_nodes.push(url);
-        newWorker.value = "";
-        adding = "";
-        drawWorkers();
-      }, { name: "bx-plus" }),
-    ),
-    el(
-      "div.field-grid",
-      field(t("Cluster API address"), input(draft.api_bind, (value) => { draft.api_bind = value; }, { class: "input mono" }), t("Where a worker listens for its panel.")),
-      field(t("Sync every (seconds)"), numberInput(draft.sync_interval_secs, (value) => { draft.sync_interval_secs = value; }, { min: 1 })),
-    ),
-    el("h3.subhead", t("Mutual TLS")),
-    el("div.field-grid", tlsPath("cert_path", t("Certificate")), tlsPath("key_path", t("Private key")), tlsPath("ca_path", t("CA that signs the other side"))),
-    saveButton(t("Save cluster settings"), async () => {
-      const tls = Object.values(draft.tls).some(Boolean) ? draft.tls : null;
-      const { redraw, ...body } = draft;
-      await api.updateNodeSection("cluster", { ...body, tls, accept: cluster.accept ?? null, local_paths: cluster.local_paths ?? [] });
-      toast(t("Cluster settings saved"));
-      await reload();
-    }),
-    el("h3.subhead", t("API key")),
-    el("p.hint", cluster.api_key_set ? t("A key is set. It never leaves the nodes.") : t("No key is set, so workers cannot be managed.")),
-    button(cluster.api_key_set ? t("Rotate the API key") : t("Generate an API key"), rotate, { name: "bx-key" }),
+    el("p", nodes ? t("Nodes it sends to: {n}", { n: nodes }) : t("No nodes yet")),
+    el("a.button.button-plain", { href: "#/clusters" }, t("Open Clusters")),
   );
 }
 
@@ -415,7 +318,7 @@ function cacheSection(settings, reload) {
         type: "number",
         min: 0,
         placeholder: thresholds.length > 1 ? t("Differs by domain; leave empty to keep") : "",
-      }), thresholds.length > 1 ? t("Now {sizes}.", { sizes: thresholds.map((value) => bytes(value)).join(", ") }) : t("Each domain can still change its own under Cache & uptime.")),
+      }), thresholds.length > 1 ? t("Now {sizes}.", { sizes: thresholds.map((value) => bytes(value)).join(", ") }) : t("Each domain can still change its own under Caching.")),
     ),
     saveButton(t("Save cache settings"), async () => {
       await api.updateNodeSection("cache", draft);
@@ -612,39 +515,43 @@ function observabilitySection(settings, reload) {
   );
 }
 
-export async function render(root) {
-  const body = el("div");
+export async function render(root, params = []) {
+  const top = el("div");
+  const tabs = paneTabs([
+    ["general", t("General"), t("How the panel looks for you, and the language visitors see on challenge and error pages.")],
+    ["statistics", t("Statistics & monitoring"), t("What is recorded for Overview and Analytics, and what Prometheus and the logs get.")],
+    ["security", t("Security"), t("Defaults for every domain and every node. A domain can override them under its WAF rules.")],
+    ["node", t("This node"), t("Saved on this node only: its name, listeners, panel access and certificates. Each section saves on its own.")],
+  ], params[0]);
   async function reload() {
     let settings;
     let shared;
     try {
       [settings, shared] = await Promise.all([api.nodeSettings(), api.settings()]);
     } catch (err) {
-      body.replaceChildren(notice("bad", t("Settings could not be loaded"), err.message));
+      top.replaceChildren(notice("bad", t("Settings could not be loaded"), err.message));
       return;
     }
     const restart = settings.restart_required.map((name) => RESTART_NAMES[name] ?? name);
-    body.replaceChildren(
+    top.replaceChildren(
       restart.length > 0
         ? notice("warn", t("Restart this node to apply every saved change"), t("Read only at start: {settings}.", { settings: restart.join(", ") }))
         : "",
-      appearanceSection(),
-      telemetrySection(shared.telemetry),
-      pagesSection(shared.pages, reload),
-      scanSection(shared.scan_protection, reload),
-      threatsSection(shared.threats, reload),
+    );
+    tabs.pane("general").replaceChildren(appearanceSection(), pagesSection(shared.pages, reload));
+    tabs.pane("statistics").replaceChildren(telemetrySection(shared.telemetry), observabilitySection(settings, reload));
+    tabs.pane("security").replaceChildren(scanSection(shared.scan_protection, reload), threatsSection(shared.threats, reload));
+    tabs.pane("node").replaceChildren(
       identitySection(settings, reload),
-      clusterSection(settings, reload),
-      settings.mode === "All" || settings.mode === "WafOnly" ? receiverSection(settings.cluster, reload) : "",
+      clusterSection(settings),
       listenersSection(settings, reload),
       ipv6Section(settings, reload),
       panelSection(settings, reload),
       acmeSection(settings, reload),
       cacheSection(settings, reload),
-      observabilitySection(settings, reload),
     );
   }
-  root.append(header(t("Settings"), t("Appearance, language, statistics, and this node and cluster. Each section saves on its own; node settings stay on this node, the rest reaches every worker.")), body);
+  root.append(header(t("Settings"), t("Settings for the whole panel and this node. Domain settings are on each domain's own pages.")), top, ...tabs.nodes);
   await reload();
   return null;
 }

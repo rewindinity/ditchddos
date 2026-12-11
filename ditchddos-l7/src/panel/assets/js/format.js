@@ -50,7 +50,9 @@ export function clock(unixSeconds) {
 
 export function dateTime(unixSeconds) {
   const date = new Date(unixSeconds * 1000);
-  const day = date.toLocaleDateString(timeLocale, { day: "2-digit", month: "short" });
+  // The year shows only when it is not this one, so an expiry a year ahead does not read as past.
+  const year = date.getFullYear() === new Date().getFullYear() ? undefined : "numeric";
+  const day = date.toLocaleDateString(timeLocale, { day: "2-digit", month: "short", year });
   return `${day} ${date.toLocaleTimeString(timeLocale)}`;
 }
 

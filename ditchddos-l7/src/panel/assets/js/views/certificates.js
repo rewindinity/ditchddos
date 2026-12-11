@@ -22,6 +22,7 @@ import {
 } from "../ui.js";
 import { domainHref } from "./domain/common.js";
 import { t, tn } from "../i18n.js";
+import { nodeName } from "../nodes.js";
 
 const DAY = 86_400;
 const SOURCES = { acme: t("Let's Encrypt"), custom: t("Custom"), none: t("None (HTTP only)") };
@@ -92,7 +93,7 @@ export function autoRenewControl(row, shared, reload) {
 async function renewNow(row, reload) {
   const nodes = await api.renewCertificate(row.domain);
   const failed = nodes.filter((node) => node.error);
-  if (failed.length > 0) toast(t("Not renewed on {nodes}", { nodes: failed.map((node) => `${node.node}: ${node.error}`).join("; ") }), "bad");
+  if (failed.length > 0) toast(t("Not renewed on {nodes}", { nodes: failed.map((node) => `${nodeName(node.node)}: ${node.error}`).join("; ") }), "bad");
   else toast(t("Renewed {domain}", { domain: row.domain }));
   await reload();
 }

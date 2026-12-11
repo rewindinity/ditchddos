@@ -68,6 +68,7 @@ own domains ([authentication.md](authentication.md#domains)).
 | GET | `/api/logs` | read | with `?domain=` |
 | GET | `/api/traffic/domains` | read | |
 | GET | `/api/metrics/guide` | read | |
+| GET | `/api/domains/{name}/connections` | read | domain |
 
 ### `reports`
 
@@ -228,6 +229,11 @@ own domains ([authentication.md](authentication.md#domains)).
 | PUT | `/api/settings/cluster` | write |
 | PUT | `/api/settings/identity` | write |
 | POST | `/api/settings/cluster/rotate-key` | write |
+| GET | `/api/cluster` | read |
+| POST, PUT, DELETE | `/api/cluster/nodes` | write |
+| POST | `/api/cluster/sync-now` | write |
+| POST | `/api/cluster/nodes/check`, `/api/cluster/nodes/rotate-key` | write |
+| POST | `/api/cluster/rotate-ca` | write |
 
 ### `backup`
 

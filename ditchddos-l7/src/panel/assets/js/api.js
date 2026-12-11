@@ -89,6 +89,8 @@ export const api = {
     request("POST", `domains/${segment(name)}/purge`, target ? { json: target } : {}),
   cacheEntries: (name, search) =>
     request("GET", `domains/${segment(name)}/cache${search ? `?${new URLSearchParams({ search })}` : ""}`),
+  domainConnections: (name, filter) =>
+    request("GET", `domains/${segment(name)}/connections${filter ? `?${new URLSearchParams({ filter })}` : ""}`),
   testCacheRule: (name, test) =>
     request("POST", `domains/${segment(name)}/cache/test`, { json: test }),
   underAttack: () => request("GET", "under-attack"),
@@ -191,6 +193,17 @@ export const api = {
   updateJa4: (fingerprints) => request("PUT", "settings/ja4", { json: { fingerprints } }),
 
   nodeSettings: () => request("GET", "settings/node"),
+  cluster: () => request("GET", "cluster"),
+  addClusterNode: (node) => request("POST", "cluster/nodes", { json: node }),
+  updateClusterNode: (profile) => request("PUT", "cluster/nodes", { json: profile }),
+  setLocalDomain: (domain, local) => request("PUT", "cluster/local-domains", { json: { domain, local } }),
+  removeClusterNode: (node, disconnect = null) =>
+    request("DELETE", `cluster/nodes?node=${encodeURIComponent(node)}${disconnect ? `&disconnect=${disconnect}` : ""}`),
+  rotateClusterCa: (force) => request("POST", `cluster/rotate-ca${force ? "?force=1" : ""}`),
+  clusterSyncNow: () => request("POST", "cluster/sync-now"),
+  clusterSyncNode: (node) => request("POST", `cluster/sync-now?node=${encodeURIComponent(node)}`),
+  checkClusterNode: (node) => request("POST", `cluster/nodes/check?node=${encodeURIComponent(node)}`),
+  rotateClusterNodeKey: (node) => request("POST", `cluster/nodes/rotate-key?node=${encodeURIComponent(node)}`),
   syncState: () => request("GET", "cluster/sync"),
   promoteNode: (promoted) => request("POST", `cluster/sync/${promoted ? "promote" : "demote"}`),
   acceptHeldPush: (scopes) => request("POST", "cluster/sync/held", { json: { scopes } }),

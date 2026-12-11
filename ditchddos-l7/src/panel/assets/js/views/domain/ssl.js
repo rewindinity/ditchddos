@@ -35,7 +35,7 @@ function originSection(domain, touch) {
   }
   const proxy = domain.mode;
   const hint = el("p.hint", ORIGIN_HINTS[originMode(proxy)]);
-  const strictFields = el("p.hint", t("A private CA and the server name sent to the backend are set under Endpoint, HTTPS backends."));
+  const strictFields = el("p.hint", t("A private CA and the server name sent to the backend are set under Origin, HTTPS backends."));
   const drawExtras = () => {
     const mode = originMode(proxy);
     hint.textContent = ORIGIN_HINTS[mode];
@@ -44,7 +44,7 @@ function originSection(domain, touch) {
   drawExtras();
   return section(
     t("Connection to the origin"),
-    t("Switching between Flexible and Full rewrites http:// and https:// in the backend addresses; check their ports under Endpoint."),
+    t("Switching between Flexible and Full rewrites http:// and https:// in the backend addresses; check their ports under Origin."),
     segmented(originMode(proxy), ORIGIN_MODES, (value) => {
       const scheme = value === "flexible" ? "http" : "https";
       if (proxy.backend_url) proxy.backend_url = withScheme(proxy.backend_url, scheme);
@@ -114,6 +114,7 @@ export async function render(root, { domain: name }) {
   }
   drawStatus();
   return domainEditor(root, name, {
+    scopes: ["certificates"],
     view: "ssl",
     title: "SSL/TLS",
     intro: t("The certificate visitors see, the TLS versions offered, and how the backend is reached."),

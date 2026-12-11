@@ -26,6 +26,7 @@ const EVENTS = [
   ["cert_renewal_failed", t("A certificate renewal failed")],
   ["cert_expiring", t("A certificate is about to expire")],
   ["node_down", t("A worker stopped syncing")],
+  ["cluster_sync", t("A cluster node needs attention: a held push, another release, an ending certificate")],
   ["xdp_not_enforced", t("XDP stopped dropping packets")],
   ["telemetry_down", t("The statistics database is unreachable")],
   ["feed_update_failed", t("An IP set feed stopped updating")],

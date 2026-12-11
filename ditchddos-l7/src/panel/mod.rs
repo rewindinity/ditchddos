@@ -9,6 +9,7 @@ mod backup;
 mod bans;
 mod capabilities;
 mod certificates;
+mod cluster;
 mod domain_backup;
 mod domains;
 mod drops;
@@ -70,7 +71,7 @@ pub struct PanelOptions {
     pub ipinfo_origin: Option<String>,
 }
 pub(crate) use access::{check_allowed_networks, network_allows, own_network};
-pub(crate) use api::CONTENT_POLICY;
+pub(crate) use api::{CONTENT_POLICY, certificate_file_stem};
 pub use tls::{PanelCertResolver, PanelCertificates, binds_overlap, effective_tls, fingerprint};
 
 const MAX_CONNECTIONS: usize = 256;

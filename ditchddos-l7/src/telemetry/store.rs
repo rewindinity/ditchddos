@@ -33,7 +33,36 @@ const SCHEMA: &str = r#"
         IF to_regclass('stats_overall_window_end_idx') IS NULL THEN
             CREATE INDEX IF NOT EXISTS stats_overall_window_end_idx ON stats_overall (window_end);
         END IF;
+        -- Checked first: ALTER TABLE takes its lock even when the column is already there.
+        IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                       WHERE table_schema = current_schema() AND table_name = 'stats_overall'
+                         AND column_name = 'pq_requests') THEN
+            ALTER TABLE stats_overall
+                ADD COLUMN IF NOT EXISTS tls_requests BIGINT NOT NULL DEFAULT 0,
+                ADD COLUMN IF NOT EXISTS pq_requests BIGINT NOT NULL DEFAULT 0;
+        END IF;
     END $$;
+    CREATE TABLE IF NOT EXISTS stats_hourly (
+        node_id TEXT NOT NULL,
+        domain TEXT NOT NULL,
+        hour TIMESTAMPTZ NOT NULL,
+        total_requests BIGINT NOT NULL,
+        pass_count BIGINT NOT NULL,
+        drop_count BIGINT NOT NULL,
+        fulldrop_count BIGINT NOT NULL,
+        challenge_count BIGINT NOT NULL,
+        bytes_transferred BIGINT NOT NULL,
+        tls_requests BIGINT NOT NULL,
+        pq_requests BIGINT NOT NULL,
+        PRIMARY KEY (node_id, domain, hour)
+    );
+    CREATE INDEX IF NOT EXISTS stats_hourly_hour_idx ON stats_hourly (hour);
+    CREATE TABLE IF NOT EXISTS stats_rollup (
+        id SMALLINT PRIMARY KEY,
+        since TIMESTAMPTZ NOT NULL,
+        after_hour TIMESTAMPTZ,
+        pending_since TIMESTAMPTZ
+    );
 "#;
 
 /// A table from before partitioning is renamed out of the way, with its indexes, and its rows
@@ -84,6 +113,11 @@ const LOGS_TABLE: &str = r#"
     CREATE INDEX IF NOT EXISTS stats_full_logs_client_ip_idx ON stats_full_logs (client_ip);
     DO $$
     BEGIN
+        IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                       WHERE table_schema = current_schema() AND table_name = 'stats_full_logs'
+                         AND column_name = 'key_exchange') THEN
+            ALTER TABLE stats_full_logs ADD COLUMN IF NOT EXISTS key_exchange TEXT;
+        END IF;
         IF to_regclass('stats_full_logs_legacy') IS NOT NULL THEN
             PERFORM setval('stats_full_logs_row_id_seq', greatest(
                 (SELECT coalesce(max(id), 1) FROM stats_full_logs_legacy),
@@ -295,9 +329,9 @@ async fn trigram_index(client: &Client) -> Result<(), tokio_postgres::Error> {
 const UPSERT_OVERALL: &str = r"
     INSERT INTO stats_overall (
         node_id, domain, window_start, window_end, total_requests, pass_count, drop_count,
-        fulldrop_count, challenge_count, bytes_transferred
+        fulldrop_count, challenge_count, bytes_transferred, tls_requests, pq_requests
     )
-    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
     ON CONFLICT (node_id, domain, window_start) DO UPDATE
     SET window_end = EXCLUDED.window_end,
         total_requests = EXCLUDED.total_requests,
@@ -305,18 +339,65 @@ const UPSERT_OVERALL: &str = r"
         drop_count = EXCLUDED.drop_count,
         fulldrop_count = EXCLUDED.fulldrop_count,
         challenge_count = EXCLUDED.challenge_count,
-        bytes_transferred = EXCLUDED.bytes_transferred
+        bytes_transferred = EXCLUDED.bytes_transferred,
+        tls_requests = EXCLUDED.tls_requests,
+        pq_requests = EXCLUDED.pq_requests
+";
+
+/// Hours are UTC hours whatever the session's time zone: some zones are half an hour off.
+const HOUR_OF_START: &str = "to_timestamp(floor(extract(epoch FROM window_start) / 3600) * 3600)";
+
+/// The hours that rows saved since `$1` fall into, after `$2`, oldest first.
+const TOUCHED_HOURS: &str = "
+    SELECT DISTINCT {hour} AS hour FROM stats_overall
+    WHERE window_end >= $1 AND ($2::TIMESTAMPTZ IS NULL OR {hour} > $2)
+    ORDER BY 1 LIMIT $3
+";
+
+/// Sums whole hours again, for every node, so a run that repeats one changes nothing. An hour that
+/// starts before the oldest row left is partly deleted already and keeps the sums it has.
+const ROLL_UP_HOURS: &str = "
+    INSERT INTO stats_hourly (node_id, domain, hour, total_requests, pass_count, drop_count,
+        fulldrop_count, challenge_count, bytes_transferred, tls_requests, pq_requests)
+    SELECT node_id, domain, {hour}, sum(total_requests), sum(pass_count), sum(drop_count),
+        sum(fulldrop_count), sum(challenge_count), sum(bytes_transferred), sum(tls_requests),
+        sum(pq_requests)
+    FROM stats_overall
+    WHERE window_end >= $2 AND {hour} = ANY($1)
+      AND {hour} >= (SELECT min(window_start) FROM stats_overall)
+    GROUP BY 1, 2, 3
+    ON CONFLICT (node_id, domain, hour) DO UPDATE
+    SET total_requests = EXCLUDED.total_requests,
+        pass_count = EXCLUDED.pass_count,
+        drop_count = EXCLUDED.drop_count,
+        fulldrop_count = EXCLUDED.fulldrop_count,
+        challenge_count = EXCLUDED.challenge_count,
+        bytes_transferred = EXCLUDED.bytes_transferred,
+        tls_requests = EXCLUDED.tls_requests,
+        pq_requests = EXCLUDED.pq_requests
+";
+
+/// Hours one maintenance run sums at most; a first run over a long retention takes several.
+const ROLLUP_HOURS_PER_RUN: i64 = 48;
+
+/// Rows still being saved may carry a `window_end` a little before the moment a run starts.
+const ROLLUP_OVERLAP: Duration = Duration::from_secs(15 * 60);
+
+const DELETE_HOURLY_CHUNK: &str = r"
+    DELETE FROM stats_hourly WHERE ctid = ANY(ARRAY(
+        SELECT ctid FROM stats_hourly WHERE hour < $1 LIMIT $2
+    ))
 ";
 
 const COPY_LOGS: &str = r#"
     COPY stats_full_logs (
         "timestamp", node_id, domain, client_ip, country_code, method, url_path, user_agent,
-        ja4_hash, action_taken, matched_rule_id, status_code, proxy_ip, asn
+        ja4_hash, action_taken, matched_rule_id, status_code, proxy_ip, asn, key_exchange
     )
     FROM STDIN BINARY
 "#;
 
-const LOG_COLUMNS: [Type; 14] = [
+const LOG_COLUMNS: [Type; 15] = [
     Type::TIMESTAMPTZ,
     Type::TEXT,
     Type::TEXT,
@@ -330,6 +411,7 @@ const LOG_COLUMNS: [Type; 14] = [
     Type::TEXT,
     Type::INT2,
     Type::INET,
+    Type::TEXT,
     Type::TEXT,
 ];
 
@@ -366,6 +448,7 @@ pub enum TelemetryStoreError {
 pub struct RetentionCutoffs {
     pub overall_before: Option<SystemTime>,
     pub logs_before: Option<SystemTime>,
+    pub hourly_before: Option<SystemTime>,
 }
 
 pub trait TelemetryStore: Send + 'static {
@@ -457,6 +540,8 @@ impl PostgresTelemetryStore {
                         &to_i64(counters.fulldrop_count),
                         &to_i64(counters.challenge_count),
                         &to_i64(counters.bytes_transferred),
+                        &to_i64(counters.tls_requests),
+                        &to_i64(counters.pq_requests),
                     ],
                 )
                 .await?;
@@ -490,6 +575,7 @@ impl PostgresTelemetryStore {
                     &i16::try_from(row.status_code).unwrap_or(i16::MAX),
                     &row.proxy_ip,
                     &row.asn,
+                    &row.key_exchange,
                 ])
                 .await?;
         }
@@ -526,6 +612,7 @@ impl PostgresTelemetryStore {
         for (statement, cutoff) in [
             (DELETE_OVERALL_CHUNK, cutoffs.overall_before),
             (DELETE_LOGS_CHUNK, cutoffs.logs_before),
+            (DELETE_HOURLY_CHUNK, cutoffs.hourly_before),
         ] {
             if let Some(cutoff) = cutoff {
                 let deleted = client
@@ -549,7 +636,7 @@ impl PostgresTelemetryStore {
         };
         client.batch_execute("RESET lock_timeout").await?;
         let legacy_ready = legacy_ready?;
-        let mut more = false;
+        let mut more = roll_up(&client).await?;
         if legacy_ready
             && client
                 .query_opt("SELECT to_regclass('stats_full_logs_legacy')::TEXT", &[])
@@ -570,6 +657,79 @@ impl PostgresTelemetryStore {
         }
         self.client = Some(client);
         Ok(more)
+    }
+}
+
+/// Adds the hours saved since the last run to `stats_hourly`, which keeps the long view after
+/// `stats_overall` expires. One node at a time does it, under an advisory lock, and the watermark
+/// lives in the database, so nodes sharing it never sum the same rows twice. Returns whether more
+/// hours wait.
+async fn roll_up(client: &Client) -> Result<bool, tokio_postgres::Error> {
+    let touched_sql = TOUCHED_HOURS.replace("{hour}", HOUR_OF_START);
+    let roll_up_sql = ROLL_UP_HOURS.replace("{hour}", HOUR_OF_START);
+    client.batch_execute("BEGIN").await?;
+    let result = async {
+        let locked: bool = client
+            .query_one(
+                "SELECT pg_try_advisory_xact_lock(hashtext('ditchddos.stats_hourly'))",
+                &[],
+            )
+            .await?
+            .get(0);
+        if !locked {
+            return Ok(false);
+        }
+        let now: SystemTime = client.query_one("SELECT now()", &[]).await?.get(0);
+        let state = client
+            .query_opt(
+                "SELECT since, after_hour, pending_since FROM stats_rollup WHERE id = 1",
+                &[],
+            )
+            .await?;
+        let (since, after, pending): (Option<SystemTime>, Option<SystemTime>, Option<SystemTime>) =
+            state.map_or((None, None, None), |row| (Some(row.get(0)), row.get(1), row.get(2)));
+        let since = since.unwrap_or(SystemTime::UNIX_EPOCH);
+        let pending = pending.unwrap_or(now);
+        let hours: Vec<SystemTime> = client
+            .query(&touched_sql, &[&since, &after, &ROLLUP_HOURS_PER_RUN])
+            .await?
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        if let Some(first) = hours.first() {
+            client.execute(&roll_up_sql, &[&hours, first]).await?;
+        }
+        let more = i64::try_from(hours.len()).unwrap_or(i64::MAX) >= ROLLUP_HOURS_PER_RUN;
+        let (since, after, pending) = if more {
+            (since, hours.last().copied(), Some(pending))
+        } else {
+            (
+                pending.checked_sub(ROLLUP_OVERLAP).unwrap_or(pending),
+                None,
+                None,
+            )
+        };
+        client
+            .execute(
+                "INSERT INTO stats_rollup (id, since, after_hour, pending_since) VALUES (1, $1, $2, $3)
+                 ON CONFLICT (id) DO UPDATE
+                 SET since = EXCLUDED.since, after_hour = EXCLUDED.after_hour,
+                     pending_since = EXCLUDED.pending_since",
+                &[&since, &after, &pending],
+            )
+            .await?;
+        Ok(more)
+    }
+    .await;
+    match result {
+        Ok(more) => {
+            client.batch_execute("COMMIT").await?;
+            Ok(more)
+        }
+        Err(err) => {
+            let _ = client.batch_execute("ROLLBACK").await;
+            Err(err)
+        }
     }
 }
 

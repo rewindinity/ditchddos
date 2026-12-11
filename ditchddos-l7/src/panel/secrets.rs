@@ -61,6 +61,14 @@ fn redact_with(value: &mut Value, marker: &dyn Fn(&Value) -> String) {
     for path in SECRET_PATHS {
         redact_at(value, path, marker);
     }
+    for peer in value
+        .pointer_mut("/cluster/peers")
+        .and_then(Value::as_object_mut)
+        .into_iter()
+        .flat_map(|peers| peers.values_mut())
+    {
+        redact_at(peer, &["api_key"], marker);
+    }
     for hook in value
         .pointer_mut("/notifications/discord")
         .and_then(Value::as_array_mut)
@@ -208,6 +216,14 @@ pub(super) fn restore(imported: &mut DitchConfig, current: &DitchConfig) {
     );
     keep(&mut imported.panel.totp_secret, &current.panel.totp_secret);
     keep(&mut imported.cluster.api_key, &current.cluster.api_key);
+    for (url, peer) in &mut imported.cluster.peers {
+        let current = current
+            .cluster
+            .peers
+            .get(url)
+            .and_then(|peer| peer.api_key.clone());
+        keep(&mut peer.api_key, &current);
+    }
     keep(
         &mut imported.metrics.bearer_token,
         &current.metrics.bearer_token,

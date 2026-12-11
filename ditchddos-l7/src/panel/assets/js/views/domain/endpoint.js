@@ -46,7 +46,7 @@ function listeningSection(settings) {
       [t("Client address from"), listeners.client_ip_header === "none" ? t("The connection") : listeners.client_ip_header],
       [t("Trusted proxies"), listeners.trusted_proxies?.length ? listeners.trusted_proxies.join(", ") : t("None")],
     ]),
-    el("a.button", { href: "#/settings" }, t("Open listener settings")),
+    el("a.button", { href: "#/settings/node" }, t("Open listener settings")),
   );
 }
 
@@ -126,7 +126,7 @@ function errorPagesSection(view, touch, context) {
 
   return section(
     t("Error and block pages"),
-    t("What a refused visitor sees for 403 (blocked), 429 (rate limited) and 502 (backend unreachable). The challenge page is set under Captcha & PoW."),
+    t("What a refused visitor sees for 403 (blocked), 429 (rate limited) and 502 (backend unreachable). The challenge page is set under Challenges."),
     segmented(domain.error_pages.mode, [
       ["empty_body", t("Empty response")],
       ["default_template", t("Default page")],
@@ -141,41 +141,59 @@ function errorPagesSection(view, touch, context) {
   );
 }
 
-export async function render(root, { domain: name }) {
+export async function render(root, { domain: name, params }) {
   const settings = await api.nodeSettings().catch(() => null);
   return domainEditor(root, name, {
+    scopes: ["domain_backends", "domains"],
     view: "endpoint",
-    title: t("Endpoint"),
+    title: t("Origin"),
     intro: t("Where this domain's traffic goes, how clients reach it, and what refused visitors see."),
-    build: (view, touch, context) => {
-      const health = { nodes: [], redraw: () => {} };
-      let timer = null;
-      let stopped = false;
-      const loadHealth = async () => {
-        try {
-          health.nodes = await api.upstreams();
-          health.redraw();
-        } catch {
-          health.nodes = [];
-        }
-        if (!stopped) timer = setTimeout(loadHealth, HEALTH_REFRESH_MS);
-      };
-      context.onLeave(() => {
-        stopped = true;
-        clearTimeout(timer);
-      });
-      const mode = modeSection(view.domain, touch, health);
-      loadHealth();
-      return [
-        mode,
-        redirectsSection(view.domain, touch),
-        waitingRoomSection(view.domain, touch),
-        protocolsSection(view.domain, touch),
-        limitsSection(view.domain, touch),
-        websocketSection(view.domain, touch),
-        listeningSection(settings),
-        errorPagesSection(view, touch, context),
-      ];
-    },
+    tab: params?.[0],
+    tabs: [
+      {
+        key: "origin",
+        label: t("Origin"),
+        hint: t("Your backend servers or a directory of static files. Most sites only need the backend address."),
+        build: (view, touch, context) => {
+          const health = { nodes: [], redraw: () => {} };
+          let timer = null;
+          let stopped = false;
+          const loadHealth = async () => {
+            try {
+              health.nodes = await api.upstreams();
+              health.redraw();
+            } catch {
+              health.nodes = [];
+            }
+            if (!stopped) timer = setTimeout(loadHealth, HEALTH_REFRESH_MS);
+          };
+          context.onLeave(() => {
+            stopped = true;
+            clearTimeout(timer);
+          });
+          const mode = modeSection(view.domain, touch, health);
+          loadHealth();
+          return [mode];
+        },
+      },
+      {
+        key: "routing",
+        label: t("Redirects & waiting room"),
+        hint: t("Answers some requests before the backend: redirects, and a queue when too many visitors arrive at once."),
+        build: (view, touch) => [redirectsSection(view.domain, touch), waitingRoomSection(view.domain, touch)],
+      },
+      {
+        key: "protocols",
+        label: t("Protocols & limits"),
+        hint: t("HTTP versions, request sizes and timeouts, WebSockets, and where this node listens."),
+        build: (view, touch) => [protocolsSection(view.domain, touch), limitsSection(view.domain, touch), websocketSection(view.domain, touch), listeningSection(settings)],
+      },
+      {
+        key: "pages",
+        label: t("Error pages"),
+        hint: t("What visitors see when a request is refused or the backend fails."),
+        build: (view, touch, context) => [errorPagesSection(view, touch, context)],
+      },
+    ],
   });
 }

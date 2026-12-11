@@ -11,7 +11,7 @@ use crate::panel::auth::{MIN_PASSWORD_CHARS, hash_password, random_hex};
 use crate::panel::totp;
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_PANEL_BIND: &str = "0.0.0.0:8998";
@@ -337,7 +337,7 @@ impl SetupAnswers {
         if let Some(domain) = &self.domain
             && mode.runs_panel()
         {
-            apply_domain(&mut config, domain)?;
+            apply_domain(&mut config, domain, layout)?;
         }
         if !config.has_strong_server_secret() {
             config.server_secret_key =
@@ -627,7 +627,11 @@ impl SetupAnswers {
     }
 }
 
-fn apply_domain(config: &mut DitchConfig, answers: &DomainAnswers) -> Result<(), String> {
+fn apply_domain(
+    config: &mut DitchConfig,
+    answers: &DomainAnswers,
+    layout: &DirectoryLayout,
+) -> Result<(), String> {
     let name = normalize_domain(answers.domain.trim()).into_owned();
     if name.is_empty() {
         return Ok(());
@@ -653,11 +657,14 @@ fn apply_domain(config: &mut DitchConfig, answers: &DomainAnswers) -> Result<(),
     let tls = match answers.certificate {
         DomainCertificate::Acme => TlsCertConfig::default(),
         DomainCertificate::Custom => match (&answers.cert_path, &answers.key_path) {
-            (Some(cert_path), Some(key_path)) => TlsCertConfig::Custom {
-                cert_path: cert_path.clone(),
-                key_path: key_path.clone(),
-                sync_to_workers: false,
-            },
+            (Some(cert_path), Some(key_path)) => {
+                let (cert_path, key_path) = keep_certificate(layout, &name, cert_path, key_path)?;
+                TlsCertConfig::Custom {
+                    cert_path,
+                    key_path,
+                    sync_to_workers: false,
+                }
+            }
             _ => return Err(format!("`{name}` needs both certificate files")),
         },
     };
@@ -677,6 +684,33 @@ fn apply_domain(config: &mut DitchConfig, answers: &DomainAnswers) -> Result<(),
         .retain(|existing| normalize_domain(&existing.domain) != name);
     config.domains.push(domain);
     Ok(())
+}
+
+/// Copies the pair into `certs/custom/`, as an upload in the panel stores it: a file elsewhere
+/// would never reach the cluster nodes, and could be removed with the directory it came from.
+fn keep_certificate(
+    layout: &DirectoryLayout,
+    domain: &str,
+    cert: &Path,
+    key: &Path,
+) -> Result<(PathBuf, PathBuf), String> {
+    let read = |path: &Path| {
+        std::fs::read(path).map_err(|err| format!("cannot read `{}`: {err}", path.display()))
+    };
+    let (cert_pem, key_pem) = (read(cert)?, read(key)?);
+    crate::tls::load_certified_key_from_pem_bytes(&cert_pem, &key_pem, domain)
+        .map_err(|err| format!("the certificate of `{domain}`: {err}"))?;
+    let stem = crate::panel::certificate_file_stem(domain);
+    let names = (
+        PathBuf::from(format!("{stem}.pem")),
+        PathBuf::from(format!("{stem}.key")),
+    );
+    let dir = layout.certs_custom_dir();
+    for (name, pem) in [(&names.0, &cert_pem), (&names.1, &key_pem)] {
+        crate::cluster::files::atomic_write_private(&dir.join(name), pem)
+            .map_err(|err| format!("cannot write `{}`: {err}", dir.join(name).display()))?;
+    }
+    Ok(names)
 }
 
 /// The setup only offers lists of monitor addresses; a preset already configured stays as it is.
@@ -945,6 +979,42 @@ mod tests {
                 .expect_err(needle);
             assert!(err.contains(needle), "{needle}: {err}");
         }
+    }
+
+    #[test]
+    fn a_domain_certificate_is_copied_where_the_cluster_syncs_it_from() {
+        let (tmp, layout) = layout();
+        let pair =
+            rcgen::generate_simple_self_signed(vec!["shop.example.com".to_string()]).expect("pair");
+        let outside = tmp.path().join("handed-over");
+        std::fs::create_dir_all(&outside).expect("dir");
+        std::fs::write(outside.join("c.pem"), pair.cert.pem()).expect("cert");
+        std::fs::write(outside.join("k.pem"), pair.signing_key.serialize_pem()).expect("key");
+        let mut answers = panel_answers();
+        answers.domain = Some(DomainAnswers {
+            domain: "Shop.example.com".into(),
+            backend_url: Some("http://127.0.0.1:8080".into()),
+            certificate: DomainCertificate::Custom,
+            cert_path: Some(outside.join("c.pem")),
+            key_path: Some(outside.join("k.pem")),
+            ..DomainAnswers::default()
+        });
+        let applied = answers
+            .apply(&DitchConfig::default(), &layout)
+            .expect("apply");
+        std::fs::remove_dir_all(&outside).expect("the originals may go");
+        let TlsCertConfig::Custom {
+            cert_path,
+            key_path,
+            ..
+        } = &applied.config.domains[0].tls
+        else {
+            panic!("custom certificate");
+        };
+        assert_eq!(cert_path, Path::new("shop.example.com.pem"));
+        assert_eq!(key_path, Path::new("shop.example.com.key"));
+        assert!(layout.certs_custom_dir().join(cert_path).is_file());
+        assert!(layout.certs_custom_dir().join(key_path).is_file());
     }
 
     #[test]

@@ -17,6 +17,19 @@ fn is_authorized(config: &DitchConfig, req: &Request<Incoming>) -> bool {
         .is_some_and(|presented| key_matches(expected, presented))
 }
 
+fn query_value(query: Option<&str>, name: &str) -> String {
+    query
+        .unwrap_or_default()
+        .split('&')
+        .find_map(|pair| pair.strip_prefix(name)?.strip_prefix('='))
+        .map(|value| {
+            percent_encoding::percent_decode_str(&value.replace('+', " "))
+                .decode_utf8_lossy()
+                .into_owned()
+        })
+        .unwrap_or_default()
+}
+
 impl ApiState {
     pub(super) async fn handle(&self, req: Request<Incoming>, peer: IpAddr) -> ApiResponse {
         // Ahead of everything else, so that an unauthenticated client cannot make this node read a
@@ -50,18 +63,12 @@ impl ApiState {
                 reply(Ok::<_, Refusal>(self.context.watch.upstreams.snapshot()))
             }
             (&Method::PUT, ["api-key"]) => reply(self.put_api_key(req.into_body()).await),
+            (&Method::PUT, ["tls"]) => reply(self.put_tls(req.into_body()).await),
+            (&Method::POST, ["leave"]) => reply(self.leave(req.into_body()).await),
+            (&Method::PUT, ["feeds", "mode"]) => reply(self.put_feeds_mode(req.into_body()).await),
             (&Method::PUT, ["xdp", "limits"]) => reply(self.put_node_limits(req.into_body()).await),
             (&Method::GET, ["cache", domain]) => {
-                let query = req.uri().query().unwrap_or_default();
-                let search = query
-                    .split('&')
-                    .find_map(|pair| pair.strip_prefix("search="))
-                    .map(|value| {
-                        percent_encoding::percent_decode_str(&value.replace('+', " "))
-                            .decode_utf8_lossy()
-                            .into_owned()
-                    })
-                    .unwrap_or_default();
+                let search = query_value(req.uri().query(), "search");
                 reply(Ok::<_, Refusal>(
                     self.context
                         .cache
@@ -71,6 +78,16 @@ impl ApiState {
                             crate::optimization::MAX_CACHE_LISTING,
                         )
                         .await,
+                ))
+            }
+            (&Method::GET, ["connections", domain]) => {
+                let filter = query_value(req.uri().query(), "filter");
+                reply(Ok::<_, Refusal>(
+                    crate::server::live::LiveConnections::listing_off_reactor(
+                        (*domain).to_owned(),
+                        filter,
+                    )
+                    .await,
                 ))
             }
             (&Method::DELETE | &Method::POST, ["cache", domain]) => {

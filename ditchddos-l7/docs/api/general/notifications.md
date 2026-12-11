@@ -21,6 +21,7 @@ shared with every node, since each WAF node detects attacks for itself.
 | `cert_renewal_failed` | An ACME renewal failed |
 | `cert_expiring` | A certificate is close to expiry |
 | `node_down` | A worker stopped answering |
+| `cluster_sync` | A push waits for review on a node, a node runs another release, or its cluster certificate ends soon and cannot be renewed |
 | `xdp_not_enforced` | A node runs without its XDP program |
 | `telemetry_down` | The statistics database is unreachable |
 | `feed_update_failed` | A feed or RIPEstat job failed |

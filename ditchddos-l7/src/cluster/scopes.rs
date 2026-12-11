@@ -243,6 +243,57 @@ pub fn fingerprints(
         .collect()
 }
 
+/// Domain-level scopes that single domains take in place of the node's, by domain name.
+pub type DomainScopes = BTreeMap<String, BTreeSet<SyncScope>>;
+
+/// `a.example:waf,certificates;b.example:domains`, for the `domain_scopes` query parameter.
+#[must_use]
+pub fn encode_domain_scopes(overrides: &DomainScopes) -> String {
+    overrides
+        .iter()
+        .map(|(domain, scopes)| format!("{domain}:{}", join_scopes(scopes)))
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+/// Reads [`encode_domain_scopes`], dropping what is not a domain-level scope.
+#[must_use]
+pub fn parse_domain_scopes(raw: &str) -> DomainScopes {
+    raw.split(';')
+        .filter_map(|entry| {
+            let (domain, scopes) = entry.split_once(':')?;
+            let domain = crate::config::normalize_domain(domain.trim()).into_owned();
+            if domain.is_empty() {
+                return None;
+            }
+            let scopes = parse_scopes(scopes)
+                .into_iter()
+                .filter(|scope| scope.is_domain_level())
+                .collect();
+            Some((domain, scopes))
+        })
+        .collect()
+}
+
+/// [`fingerprints`] that also changes with the domains' own scopes, so that changing only those
+/// still pushes. Without any it equals [`fingerprints`], as a node from before them computes.
+#[must_use]
+pub fn fingerprints_with(
+    config: &DitchConfig,
+    scopes: &BTreeSet<SyncScope>,
+    overrides: &DomainScopes,
+) -> BTreeMap<SyncScope, String> {
+    let plain = fingerprints(config, scopes);
+    if overrides.is_empty() {
+        return plain;
+    }
+    let spec = encode_domain_scopes(overrides);
+    plain
+        .into_iter()
+        .map(|(scope, print)| (scope, sha256_hex(format!("{print}|{spec}").as_bytes())))
+        .collect()
+}
+
 /// The config as JSON with every local path cleared, so that what this node keeps for itself
 /// never reads as a difference from the source.
 #[must_use]
@@ -373,6 +424,8 @@ pub struct HeldPush {
     pub source: String,
     pub scopes: Vec<SyncScope>,
     pub config: DitchConfig,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub domain_scopes: DomainScopes,
 }
 
 /// `state/cluster-sync.json` on a node that takes pushes from another edge.
@@ -386,7 +439,24 @@ pub struct SyncState {
     pub origins: BTreeMap<String, String>,
     pub applied: BTreeMap<SyncScope, ScopeMark>,
     pub held: Option<HeldPush>,
+    /// 0 for a file from before the marks left out this node's own domains: those marks cannot be
+    /// compared, and the next push rewrites them.
+    pub version: u32,
+    /// The domains the source sent and this node holds. Only these are the source's to manage;
+    /// every other domain here is this node's own.
+    pub pushed_domains: BTreeSet<String>,
+    /// The scopes the last push offered that this node takes.
+    pub offered: Option<BTreeSet<SyncScope>>,
+    /// Domains the source sends other scopes for than the node's, as of the last push.
+    pub domain_scopes: DomainScopes,
+    /// The source no longer sends feed files: this node fetches its feeds itself.
+    pub fetch_feeds: bool,
+    /// Of the domains the source sent, those this node did not have before. `None` in a file
+    /// from before v0.0.5, which did not tell them apart.
+    pub arrived: Option<BTreeSet<String>>,
 }
+
+pub const SYNC_STATE_VERSION: u32 = 1;
 
 impl SyncState {
     /// A missing or unreadable file is a node that never took a push.
@@ -414,7 +484,10 @@ impl SyncState {
         scopes: &BTreeSet<SyncScope>,
         local_paths: &[String],
     ) -> BTreeSet<SyncScope> {
-        let value = masked(current, local_paths);
+        if self.version < SYNC_STATE_VERSION {
+            return BTreeSet::new();
+        }
+        let value = managed_value(current, local_paths, self);
         scopes
             .iter()
             .copied()
@@ -427,6 +500,47 @@ impl SyncState {
     }
 }
 
+/// The part of `domain` that `own` scopes cover, for comparing what a source manages.
+fn narrow(domain: &Value, own: &BTreeSet<SyncScope>) -> Value {
+    if own.contains(&SyncScope::Domains) {
+        let mut kept = domain.clone();
+        for (scope, path) in claimed_domain_paths() {
+            if !own.contains(&scope) {
+                set(&mut kept, path, None);
+            }
+        }
+        return kept;
+    }
+    let mut kept = Value::Object(Map::new());
+    set(&mut kept, "domain", domain.get("domain"));
+    for (scope, path) in claimed_domain_paths() {
+        if own.contains(&scope) {
+            set(&mut kept, path, get(domain, path));
+        }
+    }
+    kept
+}
+
+/// [`masked`] with only what the source manages: its domains, narrowed to their own scopes.
+#[must_use]
+pub fn managed_value(config: &DitchConfig, local_paths: &[String], state: &SyncState) -> Value {
+    let mut value = masked(config, local_paths);
+    let managed: BTreeSet<&String> = if state.version >= SYNC_STATE_VERSION {
+        state.pushed_domains.iter().collect()
+    } else {
+        state.origins.keys().collect()
+    };
+    if let Some(Value::Array(list)) = value.get_mut("domains") {
+        list.retain(|domain| managed.contains(&domain_name(domain)));
+        for domain in list.iter_mut() {
+            if let Some(own) = state.domain_scopes.get(&domain_name(domain)) {
+                *domain = narrow(domain, own);
+            }
+        }
+    }
+    value
+}
+
 /// `local` with the `scopes` of `incoming` merged in. `incoming` is the source's shared config.
 /// Domains are merged by name: one only here stays, and one the source deleted goes only if it
 /// came from that source.
@@ -435,6 +549,7 @@ pub fn merge(
     local: &DitchConfig,
     incoming: &DitchConfig,
     scopes: &BTreeSet<SyncScope>,
+    overrides: &DomainScopes,
     local_paths: &[String],
     state: &mut SyncState,
     source: &str,
@@ -456,28 +571,55 @@ pub fn merge(
             .find(|domain| domain_name(domain) == name)
             .copied()
     };
+    let own_scopes = |name: &str| overrides.get(name).unwrap_or(scopes);
+    // A domain on both sides: theirs with the parts its scopes do not cover kept from ours, or
+    // ours with the parts they cover taken from theirs.
+    let combine = |theirs: &Value, ours: &Value, own: &BTreeSet<SyncScope>| {
+        if own.contains(&SyncScope::Domains) {
+            let mut domain = theirs.clone();
+            for (scope, path) in claimed_domain_paths() {
+                if !own.contains(&scope) {
+                    set(&mut domain, path, get(ours, path));
+                }
+            }
+            for path in DOMAIN_ALWAYS_LOCAL {
+                set(&mut domain, path, get(ours, path));
+            }
+            domain
+        } else {
+            let mut domain = ours.clone();
+            for (scope, path) in claimed_domain_paths() {
+                if own.contains(&scope) {
+                    set(&mut domain, path, get(theirs, path));
+                }
+            }
+            domain
+        }
+    };
+    let arrive = |theirs: &Value| {
+        let mut domain = theirs.clone();
+        for path in DOMAIN_ALWAYS_LOCAL {
+            set(&mut domain, path, None);
+        }
+        domain
+    };
     let mut list: Vec<Value> = Vec::new();
+    let mut pushed: BTreeSet<String> = BTreeSet::new();
+    let mut arrived = state.arrived.take().unwrap_or_default();
     if scopes.contains(&SyncScope::Domains) {
         let incoming_names: BTreeSet<String> =
             domains(&there).into_iter().map(domain_name).collect();
         for theirs in domains(&there) {
             let name = domain_name(theirs);
-            let mut domain = theirs.clone();
-            if let Some(ours) = find_local(&name) {
-                for (scope, path) in claimed_domain_paths() {
-                    if !scopes.contains(&scope) {
-                        set(&mut domain, path, get(ours, path));
-                    }
+            let domain = match find_local(&name) {
+                Some(ours) => combine(theirs, ours, own_scopes(&name)),
+                None => {
+                    arrived.insert(name.clone());
+                    arrive(theirs)
                 }
-                for path in DOMAIN_ALWAYS_LOCAL {
-                    set(&mut domain, path, get(ours, path));
-                }
-            } else {
-                for path in DOMAIN_ALWAYS_LOCAL {
-                    set(&mut domain, path, None);
-                }
-            }
-            state.origins.insert(name, source.to_string());
+            };
+            state.origins.insert(name.clone(), source.to_string());
+            pushed.insert(name);
             list.push(domain);
         }
         for ours in &local_domains {
@@ -493,20 +635,37 @@ pub fn merge(
         }
     } else {
         for ours in &local_domains {
-            let mut domain = (*ours).clone();
-            if let Some(theirs) = domains(&there)
+            let name = domain_name(ours);
+            match domains(&there)
                 .into_iter()
-                .find(|theirs| domain_name(theirs) == domain_name(ours))
+                .find(|theirs| domain_name(theirs) == name)
             {
-                for (scope, path) in claimed_domain_paths() {
-                    if scopes.contains(&scope) {
-                        set(&mut domain, path, get(theirs, path));
-                    }
+                Some(theirs) => {
+                    list.push(combine(theirs, ours, own_scopes(&name)));
+                    pushed.insert(name);
                 }
+                None => list.push((*ours).clone()),
             }
-            list.push(domain);
+        }
+        // A domain that takes `domains` of its own arrives even when the node's scopes do not.
+        for theirs in domains(&there) {
+            let name = domain_name(theirs);
+            if find_local(&name).is_none()
+                && overrides
+                    .get(&name)
+                    .is_some_and(|own| own.contains(&SyncScope::Domains))
+            {
+                state.origins.insert(name.clone(), source.to_string());
+                arrived.insert(name.clone());
+                pushed.insert(name);
+                list.push(arrive(theirs));
+            }
         }
     }
+    let listed: BTreeSet<String> = list.iter().map(domain_name).collect();
+    arrived.retain(|name| listed.contains(name));
+    state.arrived = Some(arrived);
+    state.pushed_domains = pushed;
     if let Some(object) = merged.as_object_mut() {
         object.insert("domains".to_string(), Value::Array(list));
     }
@@ -534,13 +693,24 @@ pub fn apply(
     current: &DitchConfig,
     pushed: &DitchConfig,
     apply: &BTreeSet<SyncScope>,
+    overrides: &DomainScopes,
     state: &mut SyncState,
     source: &str,
 ) -> Result<DitchConfig, String> {
     let local_paths = &current.cluster.local_paths;
-    let from_source = fingerprints(pushed, apply);
+    let from_source = fingerprints_with(pushed, apply, overrides);
     let mut next_state = state.clone();
-    let value = merge(current, pushed, apply, local_paths, &mut next_state, source);
+    next_state.version = SYNC_STATE_VERSION;
+    next_state.domain_scopes = overrides.clone();
+    let value = merge(
+        current,
+        pushed,
+        apply,
+        overrides,
+        local_paths,
+        &mut next_state,
+        source,
+    );
     let merged: DitchConfig = serde_json::from_value(value).map_err(|err| err.to_string())?;
     let alerts = (
         merged.notifications.clone(),
@@ -552,7 +722,7 @@ pub fn apply(
         (merged.notifications, merged.reports, merged.event_export) = alerts;
     }
     crate::config_check::validate_config(&merged)?;
-    let local = masked(&merged, local_paths);
+    let local = managed_value(&merged, local_paths, &next_state);
     for scope in apply {
         next_state.applied.insert(
             *scope,
@@ -579,7 +749,10 @@ pub fn managed_change(
     }
     let accepted = accepted(before);
     let local_paths = &before.cluster.local_paths;
-    let (a, b) = (masked(before, local_paths), masked(next, local_paths));
+    let (a, b) = (
+        managed_value(before, local_paths, state),
+        managed_value(next, local_paths, state),
+    );
     accepted
         .into_iter()
         .filter(|scope| state.applied.contains_key(scope))
@@ -707,10 +880,28 @@ pub fn certificate_handed_over(domain: &str) -> bool {
 /// The domains for which `state` and `accept` hand ACME to the source.
 #[must_use]
 pub fn handover_domains(state: &SyncState, accept: &BTreeSet<SyncScope>) -> BTreeSet<String> {
-    if state.promoted || !accept.contains(&SyncScope::Certificates) {
+    let certificates = SyncScope::Certificates;
+    if state.promoted || !accept.contains(&certificates) {
         return BTreeSet::new();
     }
-    state.origins.keys().cloned().collect()
+    if state.version < SYNC_STATE_VERSION {
+        return state.origins.keys().cloned().collect();
+    }
+    let node_level = state
+        .offered
+        .as_ref()
+        .is_none_or(|offered| offered.contains(&certificates));
+    state
+        .pushed_domains
+        .iter()
+        .filter(|domain| {
+            state
+                .domain_scopes
+                .get(*domain)
+                .map_or(node_level, |own| own.contains(&certificates))
+        })
+        .cloned()
+        .collect()
 }
 
 /// The scopes a receiver takes: its `accept` list, or every scope for a worker without one.
@@ -811,6 +1002,7 @@ mod tests {
             &de,
             &pl,
             &scopes(&[SyncScope::Domains, SyncScope::Waf]),
+            &DomainScopes::new(),
             &[],
             &mut state,
             "pl",
@@ -834,16 +1026,40 @@ mod tests {
         let (mut pl, de) = pl_and_de();
         let mut state = SyncState::default();
         let both = scopes(&[SyncScope::Domains]);
-        let first: DitchConfig =
-            serde_json::from_value(merge(&de, &pl, &both, &[], &mut state, "pl")).unwrap();
+        let first: DitchConfig = serde_json::from_value(merge(
+            &de,
+            &pl,
+            &both,
+            &DomainScopes::new(),
+            &[],
+            &mut state,
+            "pl",
+        ))
+        .unwrap();
         pl.domains.retain(|domain| domain.domain != "blog.example");
-        let second: DitchConfig =
-            serde_json::from_value(merge(&first, &pl, &both, &[], &mut state, "pl")).unwrap();
+        let second: DitchConfig = serde_json::from_value(merge(
+            &first,
+            &pl,
+            &both,
+            &DomainScopes::new(),
+            &[],
+            &mut state,
+            "pl",
+        ))
+        .unwrap();
         let names: Vec<&str> = second.domains.iter().map(|d| d.domain.as_str()).collect();
         assert_eq!(names, ["shop.example", "de-only.example"]);
         pl.domains.clear();
-        let third: DitchConfig =
-            serde_json::from_value(merge(&second, &pl, &both, &[], &mut state, "pl")).unwrap();
+        let third: DitchConfig = serde_json::from_value(merge(
+            &second,
+            &pl,
+            &both,
+            &DomainScopes::new(),
+            &[],
+            &mut state,
+            "pl",
+        ))
+        .unwrap();
         assert_eq!(
             third
                 .domains
@@ -863,6 +1079,7 @@ mod tests {
             &de,
             &pl,
             &scopes(&[SyncScope::Waf]),
+            &DomainScopes::new(),
             &[],
             &mut state,
             "pl",
@@ -884,6 +1101,7 @@ mod tests {
             &de,
             &pl,
             &SyncScope::ALL.into_iter().collect(),
+            &DomainScopes::new(),
             &[
                 "domains.*.mode.backend_url".to_string(),
                 "domains[\"shop.example\"].limits".to_string(),
@@ -933,15 +1151,11 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_local_edit_of_an_accepted_scope_is_noticed() {
-        let (pl, de) = pl_and_de();
-        let accepted = scopes(&[SyncScope::Domains, SyncScope::Waf]);
-        let mut state = SyncState::default();
-        let merged: DitchConfig =
-            serde_json::from_value(merge(&de, &pl, &accepted, &[], &mut state, "pl")).unwrap();
-        let value = masked(&merged, &[]);
-        for scope in &accepted {
+    /// What `apply` leaves in `state`, without the validation a test config would not pass.
+    fn mark_applied(state: &mut SyncState, merged: &DitchConfig, accepted: &BTreeSet<SyncScope>) {
+        state.version = SYNC_STATE_VERSION;
+        let value = managed_value(merged, &[], state);
+        for scope in accepted {
             state.applied.insert(
                 *scope,
                 ScopeMark {
@@ -950,6 +1164,24 @@ mod tests {
                 },
             );
         }
+    }
+
+    #[test]
+    fn a_local_edit_of_an_accepted_scope_is_noticed() {
+        let (pl, de) = pl_and_de();
+        let accepted = scopes(&[SyncScope::Domains, SyncScope::Waf]);
+        let mut state = SyncState::default();
+        let merged: DitchConfig = serde_json::from_value(merge(
+            &de,
+            &pl,
+            &accepted,
+            &DomainScopes::new(),
+            &[],
+            &mut state,
+            "pl",
+        ))
+        .unwrap();
+        mark_applied(&mut state, &merged, &accepted);
         assert!(state.changed_locally(&merged, &accepted, &[]).is_empty());
         let mut edited = merged;
         edited.domains[0].waf.full_drop_ban_secs = 1;
@@ -957,6 +1189,185 @@ mod tests {
             state.changed_locally(&edited, &accepted, &[]),
             scopes(&[SyncScope::Waf])
         );
+    }
+
+    #[test]
+    fn marks_from_before_this_nodes_own_domains_counted_hold_nothing() {
+        let (pl, de) = pl_and_de();
+        let accepted = scopes(&[SyncScope::Domains]);
+        let mut state = SyncState::default();
+        state.applied.insert(
+            SyncScope::Domains,
+            ScopeMark {
+                source: String::new(),
+                local: "an old mark".into(),
+            },
+        );
+        let merged: DitchConfig = serde_json::from_value(merge(
+            &de,
+            &pl,
+            &accepted,
+            &DomainScopes::new(),
+            &[],
+            &mut state,
+            "pl",
+        ))
+        .unwrap();
+        assert!(state.changed_locally(&merged, &accepted, &[]).is_empty());
+    }
+
+    #[test]
+    fn this_nodes_own_domains_are_its_own_to_add_and_edit() {
+        let (pl, de) = pl_and_de();
+        let accepted = scopes(&[SyncScope::Domains, SyncScope::Waf]);
+        let mut state = SyncState {
+            source: Some("pl".into()),
+            ..SyncState::default()
+        };
+        let mut before: DitchConfig = serde_json::from_value(merge(
+            &de,
+            &pl,
+            &accepted,
+            &DomainScopes::new(),
+            &[],
+            &mut state,
+            "pl",
+        ))
+        .unwrap();
+        before.cluster.accept = Some(accepted.iter().copied().collect());
+        mark_applied(&mut state, &before, &accepted);
+        assert_eq!(
+            state.pushed_domains,
+            BTreeSet::from(["shop.example".to_string(), "blog.example".to_string()])
+        );
+
+        let mut added = before.clone();
+        added
+            .domains
+            .push(domain("homelab.example", "http://10.9.0.7:8080"));
+        assert_eq!(managed_change(&before, &added, &state), None);
+        let mut own = before.clone();
+        own.domains
+            .iter_mut()
+            .find(|d| d.domain == "de-only.example")
+            .expect("own")
+            .waf
+            .full_drop_ban_secs = 5;
+        assert_eq!(managed_change(&before, &own, &state), None);
+        let mut pushed = before.clone();
+        pushed
+            .domains
+            .iter_mut()
+            .find(|d| d.domain == "shop.example")
+            .expect("pushed")
+            .waf
+            .full_drop_ban_secs = 5;
+        assert_eq!(
+            managed_change(&before, &pushed, &state),
+            Some(SyncScope::Waf)
+        );
+        let mut removed = before.clone();
+        removed.domains.retain(|d| d.domain != "blog.example");
+        assert_eq!(
+            managed_change(&before, &removed, &state),
+            Some(SyncScope::Domains)
+        );
+    }
+
+    #[test]
+    fn a_domain_with_scopes_of_its_own_takes_only_those() {
+        let (pl, de) = pl_and_de();
+        let node = scopes(&[
+            SyncScope::Domains,
+            SyncScope::DomainBackends,
+            SyncScope::Waf,
+        ]);
+        let overrides =
+            DomainScopes::from([("shop.example".to_string(), scopes(&[SyncScope::Waf]))]);
+        let mut state = SyncState::default();
+        let merged: DitchConfig =
+            serde_json::from_value(merge(&de, &pl, &node, &overrides, &[], &mut state, "pl"))
+                .unwrap();
+        let shop = merged.find_domain("shop.example").expect("shop");
+        assert_eq!(shop.waf.full_drop_ban_secs, 4_242, "waf follows");
+        assert!(
+            matches!(&shop.mode, DomainMode::Proxy(proxy) if proxy.backend_url == "http://10.9.0.2:8080"),
+            "backends stay"
+        );
+        let blog = merged
+            .find_domain("blog.example")
+            .expect("blog arrives whole");
+        assert!(
+            matches!(&blog.mode, DomainMode::Proxy(proxy) if proxy.backend_url == "http://10.8.0.3:8080")
+        );
+
+        state.domain_scopes = overrides;
+        mark_applied(&mut state, &merged, &node);
+        let mut before = merged;
+        before.cluster.accept = Some(node.iter().copied().collect());
+        state.source = Some("pl".into());
+        let mut edited = before.clone();
+        if let DomainMode::Proxy(proxy) = &mut edited
+            .domains
+            .iter_mut()
+            .find(|d| d.domain == "shop.example")
+            .unwrap()
+            .mode
+        {
+            proxy.backend_url = "http://10.9.0.3:8080".into();
+        }
+        assert_eq!(
+            managed_change(&before, &edited, &state),
+            None,
+            "shop's backends are not synced"
+        );
+    }
+
+    #[test]
+    fn domain_scopes_change_the_fingerprints_and_read_back() {
+        let (pl, _) = pl_and_de();
+        let node = scopes(&[SyncScope::Domains, SyncScope::Waf]);
+        assert_eq!(
+            fingerprints_with(&pl, &node, &DomainScopes::new()),
+            fingerprints(&pl, &node)
+        );
+        let overrides = DomainScopes::from([(
+            "shop.example".to_string(),
+            scopes(&[SyncScope::Waf, SyncScope::Certificates]),
+        )]);
+        assert_ne!(
+            fingerprints_with(&pl, &node, &overrides),
+            fingerprints(&pl, &node)
+        );
+        let encoded = encode_domain_scopes(&overrides);
+        assert_eq!(encoded, "shop.example:waf,certificates");
+        assert_eq!(parse_domain_scopes(&encoded), overrides);
+        assert_eq!(
+            parse_domain_scopes("Shop.Example.:waf,xdp;:waf"),
+            DomainScopes::from([("shop.example".to_string(), scopes(&[SyncScope::Waf]))])
+        );
+    }
+
+    #[test]
+    fn acme_is_handed_over_only_for_domains_whose_certificates_come_along() {
+        let accept: BTreeSet<SyncScope> = SyncScope::ALL.into_iter().collect();
+        let mut state = SyncState {
+            version: SYNC_STATE_VERSION,
+            pushed_domains: BTreeSet::from(["a.example".to_string(), "b.example".to_string()]),
+            offered: Some(scopes(&[SyncScope::Domains])),
+            ..SyncState::default()
+        };
+        assert!(handover_domains(&state, &accept).is_empty());
+        state.domain_scopes =
+            DomainScopes::from([("b.example".to_string(), scopes(&[SyncScope::Certificates]))]);
+        assert_eq!(
+            handover_domains(&state, &accept),
+            BTreeSet::from(["b.example".to_string()])
+        );
+        state.offered = Some(scopes(&[SyncScope::Domains, SyncScope::Certificates]));
+        assert_eq!(handover_domains(&state, &accept).len(), 2);
+        state.promoted = true;
+        assert!(handover_domains(&state, &accept).is_empty());
     }
 
     #[test]

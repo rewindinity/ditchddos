@@ -1,6 +1,10 @@
 use super::{ApiState, Done, MAX_CONFIG_BYTES};
 use crate::cluster::files::{FileKind, SyncedFileError, SyncedFiles};
-use crate::cluster::wire::{ApiKeyChange, ConfigReply, NodeState, config_fingerprint};
+use crate::cluster::wire::{
+    ApiKeyChange, ConfigReply, FEATURE_CA_ROTATION, FEATURE_DOMAIN_SCOPES, FEATURE_FETCH_FEEDS,
+    FEATURE_LEAVE, FEATURE_TLS_RENEW, FeedsMode, LeaveRequest, NodeState, TlsRenewal,
+    config_fingerprint,
+};
 use crate::config::{DitchConfig, MIN_CLUSTER_API_KEY_BYTES, SyncScope, TlsCertConfig};
 use crate::config::{DomainConfig, normalize_domain};
 use crate::config_check::validate_config;
@@ -55,14 +59,18 @@ impl ApiState {
     pub(super) async fn state(&self) -> Result<NodeState, Refusal> {
         let files = self.on_files(|files| files.manifest()).await?;
         let config = self.context.engine.snapshot();
-        let own_feeds = crate::feeds::sync_exclusions(&config);
+        let sync =
+            crate::cluster::scopes::SyncState::load(&self.context.layout.cluster_sync_file());
+        let own_feeds = if sync.fetch_feeds {
+            crate::feeds::feed_files(&config)
+        } else {
+            crate::feeds::sync_exclusions(&config)
+        };
         let files = files
             .into_iter()
             .filter(|file| !own_feeds.contains(&(file.kind, file.name.clone())))
             .collect();
 
-        let sync =
-            crate::cluster::scopes::SyncState::load(&self.context.layout.cluster_sync_file());
         Ok(NodeState {
             node_id: config.node_id.clone(),
             config_sha256: config_fingerprint(&config).map_err(Refusal::internal)?,
@@ -83,6 +91,25 @@ impl ApiState {
                 .as_ref()
                 .map(|held| held.scopes.clone())
                 .unwrap_or_default(),
+            features: [
+                FEATURE_DOMAIN_SCOPES,
+                FEATURE_TLS_RENEW,
+                FEATURE_FETCH_FEEDS,
+                FEATURE_LEAVE,
+                FEATURE_CA_ROTATION,
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            version: Some(env!("CARGO_PKG_VERSION").to_string()),
+            tls_expires_unix: self
+                .identity
+                .as_ref()
+                .and_then(|identity| identity.expires_unix()),
+            tls_renewable: self.identity.as_ref().is_some_and(|identity| {
+                let (cert, key) = identity.paths();
+                crate::cluster::join::is_join_pair(self.context.layout.base_dir(), cert, key)
+            }),
+            fetches_feeds: sync.fetch_feeds,
         })
     }
 
@@ -120,8 +147,11 @@ impl ApiState {
         if offered.is_some() || current.cluster.accept.is_some() {
             let offered = offered.unwrap_or_else(|| SyncScope::ALL.into_iter().collect());
             let source = param("source").unwrap_or_else(|| "unnamed".to_string());
+            let overrides = param("domain_scopes")
+                .map(|raw| crate::cluster::scopes::parse_domain_scopes(&raw))
+                .unwrap_or_default();
             return self
-                .put_scoped(&edit, pushed, &current, &offered, &source)
+                .put_scoped(&edit, pushed, &current, &offered, &overrides, &source)
                 .await;
         }
         let merged = pushed.for_node(&current);
@@ -156,12 +186,22 @@ impl ApiState {
         pushed: DitchConfig,
         current: &Arc<DitchConfig>,
         offered: &BTreeSet<SyncScope>,
+        overrides: &crate::cluster::scopes::DomainScopes,
         source: &str,
     ) -> Result<ConfigReply, Refusal> {
         use crate::cluster::scopes::{HeldPush, SyncState};
 
         let accepted = crate::cluster::scopes::accepted(current);
         let effective: BTreeSet<SyncScope> = offered.intersection(&accepted).copied().collect();
+        let overrides: crate::cluster::scopes::DomainScopes = overrides
+            .iter()
+            .map(|(domain, own)| {
+                (
+                    domain.clone(),
+                    own.intersection(&accepted).copied().collect(),
+                )
+            })
+            .collect();
         let path = self.context.layout.cluster_sync_file();
         let mut state = SyncState::load(&path);
         let local_paths = current.cluster.local_paths.clone();
@@ -174,9 +214,10 @@ impl ApiState {
 
         let mut changed = false;
         if !apply.is_empty() {
-            let merged =
-                crate::cluster::scopes::apply(current, &pushed, &apply, &mut state, source)
-                    .map_err(Refusal::unprocessable)?;
+            let merged = crate::cluster::scopes::apply(
+                current, &pushed, &apply, &overrides, &mut state, source,
+            )
+            .map_err(Refusal::unprocessable)?;
             if config_fingerprint(&merged).map_err(Refusal::internal)?
                 != config_fingerprint(current).map_err(Refusal::internal)?
                 || merged.notifications != current.notifications
@@ -189,11 +230,13 @@ impl ApiState {
         }
         state.source = Some(source.to_string());
         state.last_push_unix = crate::challenge::unix_now();
+        state.offered = Some(effective.clone());
         state.held = (!held.is_empty()).then(|| HeldPush {
             received_unix: state.last_push_unix,
             source: source.to_string(),
             scopes: held.iter().copied().collect(),
             config: pushed,
+            domain_scopes: overrides.clone(),
         });
         let saved = state.clone();
         let target = path.clone();
@@ -304,6 +347,112 @@ impl ApiState {
             .await;
         self.context.error_pages.reload(config).await;
         self.reload_pending.store(false, Ordering::SeqCst);
+        Ok(Done {})
+    }
+
+    /// What `ditchddos cluster leave` does, asked by the source: the node keeps serving, the key
+    /// it was managed with stops opening this API, and the rest applies with the next restart.
+    pub(super) async fn leave(&self, body: Incoming) -> Result<Done, Refusal> {
+        let bytes = read_body(body, 1024).await?;
+        let request: LeaveRequest = serde_json::from_slice(&bytes).map_err(Refusal::bad_request)?;
+        let _serialized = self.mutations.lock().await;
+        let path = self.context.layout.cluster_sync_file();
+        let state = crate::cluster::scopes::SyncState::load(&path);
+        let edit = self.context.engine.edit().await;
+        let mut next = (*edit.current()).clone();
+        let left = crate::cluster::join::leave(
+            &mut next,
+            self.context.layout.base_dir(),
+            &state,
+            request.remove_domains,
+        )
+        .map_err(Refusal::internal)?;
+        validate_config(&next).map_err(Refusal::unprocessable)?;
+        edit.save(next).await.map_err(Refusal::internal)?;
+        drop(edit);
+        if let Err(err) = std::fs::remove_file(&path)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            warn!(%err, "Cannot delete the cluster sync state");
+        }
+        crate::cluster::scopes::set_certificate_handover(std::collections::BTreeSet::new());
+        crate::feeds::set_fetched_for_source(false);
+        info!(
+            source = left.source.as_deref().unwrap_or("-"),
+            domains = left.domains.len(),
+            removed = left.removed,
+            "Left the cluster at the source's request"
+        );
+        Ok(Done {})
+    }
+
+    /// From now on the source sends no feed files, and this node fetches its feeds itself.
+    pub(super) async fn put_feeds_mode(&self, body: Incoming) -> Result<Done, Refusal> {
+        let bytes = read_body(body, 1024).await?;
+        let mode: FeedsMode = serde_json::from_slice(&bytes).map_err(Refusal::bad_request)?;
+        let _serialized = self.mutations.lock().await;
+        let path = self.context.layout.cluster_sync_file();
+        tokio::task::spawn_blocking(move || {
+            let mut state = crate::cluster::scopes::SyncState::load(&path);
+            state.fetch_feeds = mode.fetch;
+            state.save(&path)
+        })
+        .await
+        .map_err(Refusal::internal)?
+        .map_err(Refusal::internal)?;
+        crate::feeds::set_fetched_for_source(mode.fetch);
+        if let Some(feeds) = &self.context.watch.feeds {
+            feeds.wake();
+        }
+        info!(fetch = mode.fetch, "Feeds are now fetched on this node");
+        Ok(Done {})
+    }
+
+    /// Only over the pair a join command wrote: a certificate the operator manages is theirs.
+    pub(super) async fn put_tls(&self, body: Incoming) -> Result<Done, Refusal> {
+        let bytes = read_body(body, 64 * 1024).await?;
+        let renewal: TlsRenewal = serde_json::from_slice(&bytes).map_err(Refusal::bad_request)?;
+        let Some(identity) = self.identity.clone() else {
+            return Err(Refusal::new(
+                StatusCode::CONFLICT,
+                "the cluster API of this node runs without TLS",
+            ));
+        };
+        let base = self.context.layout.base_dir();
+        let (cert, key) = identity.paths();
+        let ca_is_joined = identity
+            .ca_path()
+            .is_some_and(|ca| crate::cluster::join::is_join_ca(base, ca));
+        if !crate::cluster::join::is_join_pair(base, cert, key)
+            || (renewal.ca_pem.is_some() && !ca_is_joined)
+        {
+            return Err(Refusal::new(
+                StatusCode::CONFLICT,
+                "this node uses a cluster certificate of its own; renew it by hand",
+            ));
+        }
+        let pair = match (renewal.cert_pem, renewal.key_pem) {
+            (Some(cert), Some(key)) => Some((cert, key)),
+            (None, None) => None,
+            _ => {
+                return Err(Refusal::bad_request(
+                    "`cert_pem` and `key_pem` come together",
+                ));
+            }
+        };
+        let ca_pem = renewal.ca_pem;
+        let _serialized = self.mutations.lock().await;
+        tokio::task::spawn_blocking(move || {
+            identity.apply(
+                pair.as_ref()
+                    .map(|(cert, key)| (cert.as_str(), key.as_str())),
+                ca_pem.as_deref(),
+            )
+        })
+        .await
+        .map_err(Refusal::internal)?
+        .map_err(Refusal::unprocessable)?;
+        info!("Switched to the cluster certificates the panel sent");
         Ok(Done {})
     }
 

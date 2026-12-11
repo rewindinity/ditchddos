@@ -30,6 +30,8 @@ pub struct ConnectionMetadata {
     pub security: TransportSecurity,
     /// Named by a trusted proxy's PROXY protocol header.
     pub proxied_client: Option<SocketAddr>,
+    /// The key exchange the TLS handshake used, when it is known.
+    pub key_exchange: Option<crate::metrics::KeyExchange>,
 }
 
 impl ConnectionMetadata {
@@ -40,6 +42,7 @@ impl ConnectionMetadata {
             local_addr,
             security: TransportSecurity::Plaintext,
             proxied_client: None,
+            key_exchange: None,
         }
     }
 
@@ -62,6 +65,7 @@ impl ConnectionMetadata {
                 ja4,
             },
             proxied_client: None,
+            key_exchange: None,
         }
     }
 
@@ -78,6 +82,7 @@ impl ConnectionMetadata {
             local_addr,
             security: TransportSecurity::Quic { sni, alpn, ja4 },
             proxied_client: None,
+            key_exchange: None,
         }
     }
 
@@ -85,6 +90,24 @@ impl ConnectionMetadata {
     pub const fn with_proxied_client(mut self, client: Option<SocketAddr>) -> Self {
         self.proxied_client = client;
         self
+    }
+
+    #[must_use]
+    pub const fn with_key_exchange(
+        mut self,
+        key_exchange: Option<crate::metrics::KeyExchange>,
+    ) -> Self {
+        self.key_exchange = key_exchange;
+        self
+    }
+
+    /// Whether the connection's key exchange holds up against a quantum computer.
+    #[must_use]
+    pub const fn is_post_quantum(&self) -> bool {
+        match self.key_exchange {
+            Some(key_exchange) => key_exchange.post_quantum(),
+            None => false,
+        }
     }
 
     /// The PROXY protocol client if there is one, otherwise the TCP peer.

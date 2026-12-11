@@ -2,6 +2,7 @@ import { api } from "../api.js";
 import { el } from "../dom.js";
 import { dateTime, duration } from "../format.js";
 import {
+  advanced,
   CHALLENGE_TYPES,
   button,
   empty,
@@ -175,7 +176,7 @@ export async function settingsDialog(view, onSaved) {
     fields: [
       ...settingFields(settings),
       el("h3.subhead", t("At L3, on nodes where any domain is under attack")),
-      toggle(xdp.synproxy === "on", (on) => { xdp.synproxy = on ? "on" : "off"; }, t("Force the SYN proxy on"), t("Otherwise the SYN proxy follows its own setting under XDP filtering.")),
+      toggle(xdp.synproxy === "on", (on) => { xdp.synproxy = on ? "on" : "off"; }, t("Force the SYN proxy on"), t("Otherwise the SYN proxy follows its own setting under Network firewall.")),
       base
         ? el(
             "details.ua-limits",
@@ -374,76 +375,81 @@ export function domainSection(domain, touch) {
       control.addEventListener("change", touch);
       return control;
     };
+    const opened = fields.querySelector("details.advanced")?.open ?? false;
     fields.replaceChildren(
-      el(
-        "div.field-grid",
-        watch(inheritedBool(override, "auto", t("Turn on automatically"), global)),
-        watch(inheritedBool(override, "auto_on_l3", t("Also on L3 incidents"), global)),
-        watch(inheritedBool(override, "cluster_wide", t("Across the cluster"), global)),
-        watch(field(t("Challenge"), select(override.challenge ?? INHERIT, [
-          [INHERIT, t("As for every domain ({value})", { value: CHALLENGE_TYPES.find(([value]) => value === global?.challenge)?.[1] ?? "…" })],
-          ...CHALLENGE_TYPES,
+      el("div.field-grid", watch(inheritedBool(override, "auto", t("Turn on automatically"), global))),
+      advanced(
+        t("Fine-tune Under Attack for this domain"),
+        el(
+          "div.field-grid",
+          watch(inheritedBool(override, "auto_on_l3", t("Also on L3 incidents"), global)),
+          watch(inheritedBool(override, "cluster_wide", t("Across the cluster"), global)),
+          watch(field(t("Challenge"), select(override.challenge ?? INHERIT, [
+            [INHERIT, t("As for every domain ({value})", { value: CHALLENGE_TYPES.find(([value]) => value === global?.challenge)?.[1] ?? "…" })],
+            ...CHALLENGE_TYPES,
+          ], (value) => {
+            if (value === INHERIT) delete override.challenge;
+            else override.challenge = value;
+          }))),
+          watch(inheritedNumber(override, "pow_extra_zeros", t("Extra proof-of-work zeros"), global, { max: 4 })),
+          watch(inheritedBool(override, "require_fresh", t("Require a fresh clearance"), global)),
+          watch(inheritedNumber(override, "trusted_window_secs", t("Trust clean clients seen within (seconds)"), global)),
+          watch(inheritedNumber(override, "trusted_min_age_secs", t("Trusted clients seen clean for at least (seconds)"), global)),
+          watch(inheritedNumber(override, "unsolved_challenges", t("Ban after unsolved challenges"), global)),
+          watch(field(t("Everyone else without a clearance"), select(override.new_client_policy ?? INHERIT, [
+            [INHERIT, t("As for every domain ({value})", { value: global?.new_client_policy === "drop" ? t("refuse") : t("challenge") })],
+            ...NEW_CLIENT_POLICIES,
+          ], (value) => {
+            if (value === INHERIT) delete override.new_client_policy;
+            else override.new_client_policy = value;
+          }))),
+          watch(inheritedNumber(override, "clearance_ttl_secs", t("Clearance lifetime (seconds)"), global)),
+          watch(inheritedNumber(override, "rate_limit_factor", t("Rate limit factor"), global, { step: 0.05, max: 1 })),
+          watch(inheritedNumber(override, "cache_anonymous_html_secs", t("Cache anonymous HTML (seconds)"), global)),
+          watch(inheritedNumber(override, "min_active_secs", t("Stays on at least (seconds)"), global)),
+          watch(inheritedNumber(override, "auto_off_after_secs", t("Turns off after the incident (seconds)"), global)),
+        ),
+        watch(field(
+          t("Paths never challenged"),
+          linesInput(formatBypassPaths(override.bypass_paths), (lines) => {
+            if (lines.length === 0) delete override.bypass_paths;
+            else override.bypass_paths = parseBypassPaths(lines);
+          }, { class: "input mono", rows: 3, placeholder: formatBypassPaths(global?.bypass_paths).join("\n") || "prefix /api/" }),
+          t("Empty uses the list for every domain. One per line: prefix, exact or regex, then the pattern."),
+        )),
+        watch(field(t("Those paths"), select(override.api_paths_action ?? INHERIT, [
+          [INHERIT, t("As for every domain ({value})", { value: global?.api_paths_action === "drop" ? t("block") : t("let through") })],
+          ...API_ACTIONS,
         ], (value) => {
-          if (value === INHERIT) delete override.challenge;
-          else override.challenge = value;
+          if (value === INHERIT) delete override.api_paths_action;
+          else override.api_paths_action = value;
         }))),
-        watch(inheritedNumber(override, "pow_extra_zeros", t("Extra proof-of-work zeros"), global, { max: 4 })),
-        watch(inheritedBool(override, "require_fresh", t("Require a fresh clearance"), global)),
-        watch(inheritedNumber(override, "trusted_window_secs", t("Trust clean clients seen within (seconds)"), global)),
-        watch(inheritedNumber(override, "trusted_min_age_secs", t("Trusted clients seen clean for at least (seconds)"), global)),
-        watch(inheritedNumber(override, "unsolved_challenges", t("Ban after unsolved challenges"), global)),
-        watch(field(t("Everyone else without a clearance"), select(override.new_client_policy ?? INHERIT, [
-          [INHERIT, t("As for every domain ({value})", { value: global?.new_client_policy === "drop" ? t("refuse") : t("challenge") })],
-          ...NEW_CLIENT_POLICIES,
+        field(t("Attack signatures"), select(domain.waf.auto_signatures?.mode ?? "suggest", [
+          ["suggest", t("Suggest them")],
+          ["enforce", t("Enforce them at once")],
+          ["off", t("Off")],
         ], (value) => {
-          if (value === INHERIT) delete override.new_client_policy;
-          else override.new_client_policy = value;
-        }))),
-        watch(inheritedNumber(override, "clearance_ttl_secs", t("Clearance lifetime (seconds)"), global)),
-        watch(inheritedNumber(override, "rate_limit_factor", t("Rate limit factor"), global, { step: 0.05, max: 1 })),
-        watch(inheritedNumber(override, "cache_anonymous_html_secs", t("Cache anonymous HTML (seconds)"), global)),
-        watch(inheritedNumber(override, "min_active_secs", t("Stays on at least (seconds)"), global)),
-        watch(inheritedNumber(override, "auto_off_after_secs", t("Turns off after the incident (seconds)"), global)),
+          domain.waf.auto_signatures = { ...(domain.waf.auto_signatures ?? { action: "challenge" }), mode: value };
+          touch();
+        }), t("Never applied to clients with a clearance, at most five per domain, and ended ten minutes after the attack.")),
+        field(t("A request that matches one"), select(domain.waf.auto_signatures?.action ?? "challenge", [
+          ["challenge", t("Is challenged")],
+          ["drop", t("Is blocked")],
+        ], (value) => {
+          domain.waf.auto_signatures = { ...(domain.waf.auto_signatures ?? { mode: "suggest" }), action: value };
+          touch();
+        })),
+        watch(field(
+          t("Sources never challenged"),
+          linesInput(override.bypass_sets ?? [], (lines) => {
+            if (lines.length === 0) delete override.bypass_sets;
+            else override.bypass_sets = lines;
+          }, { class: "input mono", rows: 2, placeholder: (global?.bypass_sets ?? []).join("\n") }),
+          t("Empty uses the list for every domain."),
+        )),
       ),
-      watch(field(
-        t("Paths never challenged"),
-        linesInput(formatBypassPaths(override.bypass_paths), (lines) => {
-          if (lines.length === 0) delete override.bypass_paths;
-          else override.bypass_paths = parseBypassPaths(lines);
-        }, { class: "input mono", rows: 3, placeholder: formatBypassPaths(global?.bypass_paths).join("\n") || "prefix /api/" }),
-        t("Empty uses the list for every domain. One per line: prefix, exact or regex, then the pattern."),
-      )),
-      watch(field(t("Those paths"), select(override.api_paths_action ?? INHERIT, [
-        [INHERIT, t("As for every domain ({value})", { value: global?.api_paths_action === "drop" ? t("block") : t("let through") })],
-        ...API_ACTIONS,
-      ], (value) => {
-        if (value === INHERIT) delete override.api_paths_action;
-        else override.api_paths_action = value;
-      }))),
-      field(t("Attack signatures"), select(domain.waf.auto_signatures?.mode ?? "suggest", [
-        ["suggest", t("Suggest them")],
-        ["enforce", t("Enforce them at once")],
-        ["off", t("Off")],
-      ], (value) => {
-        domain.waf.auto_signatures = { ...(domain.waf.auto_signatures ?? { action: "challenge" }), mode: value };
-        touch();
-      }), t("Never applied to clients with a clearance, at most five per domain, and ended ten minutes after the attack.")),
-      field(t("A request that matches one"), select(domain.waf.auto_signatures?.action ?? "challenge", [
-        ["challenge", t("Is challenged")],
-        ["drop", t("Is blocked")],
-      ], (value) => {
-        domain.waf.auto_signatures = { ...(domain.waf.auto_signatures ?? { mode: "suggest" }), action: value };
-        touch();
-      })),
-      watch(field(
-        t("Sources never challenged"),
-        linesInput(override.bypass_sets ?? [], (lines) => {
-          if (lines.length === 0) delete override.bypass_sets;
-          else override.bypass_sets = lines;
-        }, { class: "input mono", rows: 2, placeholder: (global?.bypass_sets ?? []).join("\n") }),
-        t("Empty uses the list for every domain."),
-      )),
     );
+    fields.querySelector("details.advanced").open = opened;
   }
 
   function drawStatus() {

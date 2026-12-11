@@ -187,6 +187,7 @@ fn record(
         action_taken: action,
         matched_rule_id: rule.map(str::to_string),
         status_code: 200,
+        key_exchange: None,
     }
 }
 
@@ -218,6 +219,8 @@ async fn the_overview_reads_totals_and_rates_from_what_telemetry_stored() {
                     fulldrop_count: 5,
                     challenge_count: 15,
                     bytes_transferred: 4096,
+                    tls_requests: 80,
+                    pq_requests: 60,
                 },
             ),
             row(
@@ -349,6 +352,78 @@ async fn each_log_filter_narrows_the_results() {
 
 #[tokio::test]
 #[ignore = "needs DITCHDDOS_TEST_POSTGRES_URL"]
+async fn long_ranges_read_hourly_totals_with_the_post_quantum_share_and_the_range_before() {
+    let rig = Rig::start().await;
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs();
+    let hour = now - now % 3600;
+    let row = |domain: &str, start: u64, total: u64, tls: u64, pq: u64| OverallRow {
+        domain: domain.to_string(),
+        window_start: SystemTime::UNIX_EPOCH + Duration::from_secs(start),
+        window_end: SystemTime::UNIX_EPOCH + Duration::from_secs(start + 10),
+        counters: Counters {
+            total_requests: total,
+            pass_count: total,
+            tls_requests: tls,
+            pq_requests: pq,
+            ..Counters::default()
+        },
+    };
+    let mut store = rig.store();
+    store
+        .save_overall(&[
+            // Hour-aligned, as the oldest hour counts only when it is whole.
+            row("a.example.com", hour - 10 * 24 * 3600, 40, 40, 0),
+            row("a.example.com", hour - 3 * 24 * 3600, 50, 50, 10),
+            row("b.example.com", hour - 3 * 24 * 3600 + 600, 20, 0, 0),
+            row("a.example.com", now - 60, 100, 80, 60),
+        ])
+        .await
+        .expect("seed");
+    store.maintain().await.expect("roll up");
+
+    let (status, week) = rig.get("/api/analytics?hours=168").await;
+    assert_eq!(status, StatusCode::OK, "{week}");
+    let analytics = &week["analytics"];
+    assert_eq!(analytics["source"], "hourly");
+    assert_eq!(analytics["bucket_secs"], 3600);
+    assert_eq!(analytics["summary"]["total"], 170);
+    assert_eq!(analytics["summary"]["tls"], 130);
+    assert_eq!(analytics["summary"]["pq"], 70);
+    assert_eq!(analytics["previous"]["total"], 40);
+    let domains: Vec<(&str, i64)> = analytics["domains"]
+        .as_array()
+        .expect("domains")
+        .iter()
+        .map(|row| {
+            (
+                row["domain"].as_str().expect("name"),
+                row["total"].as_i64().expect("total"),
+            )
+        })
+        .collect();
+    assert_eq!(domains, [("a.example.com", 150), ("b.example.com", 20)]);
+    assert_eq!(analytics["nodes"][0]["node_id"], "edge-1");
+    assert_eq!(analytics["nodes"][0]["pq"], 70);
+
+    let (_, overview) = rig
+        .get("/api/overview?hours=168&domain=a.example.com")
+        .await;
+    assert_eq!(overview["source"], "hourly");
+    assert_eq!(overview["summary"]["total"], 150);
+    assert_eq!(overview["summary"]["pq"], 70);
+
+    let (_, day) = rig.get("/api/analytics?hours=24").await;
+    assert_eq!(day["analytics"]["source"], "windows");
+    assert_eq!(day["analytics"]["summary"]["total"], 100);
+    assert_eq!(day["analytics"]["summary"]["pq"], 60);
+    rig.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "needs DITCHDDOS_TEST_POSTGRES_URL"]
 async fn analytics_lists_the_top_of_every_column_from_one_scan() {
     let rig = Rig::start().await;
     let mut rows = vec![
@@ -384,6 +459,8 @@ async fn analytics_lists_the_top_of_every_column_from_one_scan() {
             None,
         ));
     }
+    rows[0].key_exchange = Some("x25519mlkem768");
+    rows[1].key_exchange = Some("x25519");
     rig.store().save_logs(&rows).await.expect("seed");
 
     let (status, body) = rig.get("/api/analytics?hours=1").await;
@@ -414,6 +491,13 @@ async fn analytics_lists_the_top_of_every_column_from_one_scan() {
     assert_eq!(keys("statuses"), vec![("200".to_string(), 16, 3)]);
     assert_eq!(keys("actions").len(), 3);
     assert_eq!(keys("asns"), vec![("AS3333".to_string(), 15, 2)]);
+    assert_eq!(
+        keys("key_exchanges"),
+        vec![
+            ("x25519".to_string(), 1, 1),
+            ("x25519mlkem768".to_string(), 1, 0)
+        ]
+    );
 
     let built: i64 = rig
         .admin

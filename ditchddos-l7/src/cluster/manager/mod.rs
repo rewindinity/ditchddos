@@ -1,4 +1,5 @@
 mod calls;
+pub use calls::CaRotation;
 mod sync;
 
 use crate::cluster::ClusterError;
@@ -16,6 +17,10 @@ use tokio::task::JoinHandle;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct NodeStatus {
     pub url: String,
+    /// Whether the last round reached the node at all; `refused` then lists what it turned down.
+    pub reachable: bool,
+    pub refused: Vec<String>,
+    pub version: Option<String>,
     pub node_id: Option<String>,
     pub in_sync: bool,
     pub xdp_active: Option<bool>,
@@ -26,6 +31,13 @@ pub struct NodeStatus {
     pub warnings: Vec<String>,
     /// For an edge that takes scopes: each offered scope and where it stands there.
     pub scopes: Vec<ScopeStatus>,
+    /// When the node's cluster certificate ends, as it last reported.
+    pub tls_expires_unix: Option<u64>,
+    /// The node fetches its feeds itself instead of getting the files.
+    pub fetches_feeds: bool,
+    /// The domains the push carried when the node was last fully in sync, to tell a domain it has
+    /// from one it gets only at the next round it takes.
+    pub synced_domains: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -56,6 +68,11 @@ struct Inner {
             Arc<ClusterClient>,
         )>,
     >,
+    tunnels: Arc<crate::cluster::tunnel::Tunnels>,
+    /// The port nodes that fetch connect to, while `cluster.pull_listener` is set.
+    pull: tokio::sync::Mutex<Option<crate::cluster::tunnel::PullServer>>,
+    /// Held for a whole round, so that a round for one node never pushes beside a full one.
+    round: tokio::sync::Mutex<()>,
 }
 
 const CLIENT_REFRESH: Duration = Duration::from_secs(600);
@@ -79,6 +96,9 @@ impl ClusterManager {
                 statuses: Mutex::default(),
                 wake: Notify::new(),
                 client: Mutex::default(),
+                tunnels: Arc::default(),
+                pull: tokio::sync::Mutex::default(),
+                round: tokio::sync::Mutex::default(),
             }),
         }
     }
@@ -100,11 +120,11 @@ impl ClusterManager {
             Arc::clone(config),
             self.inner.layout.base_dir().to_path_buf(),
         );
-        let client = tokio::task::spawn_blocking(move || {
-            ClusterClient::from_config(&owned, &base_dir).map(Arc::new)
-        })
-        .await
-        .map_err(|err| ClusterError::Protocol(err.to_string()))??;
+        let client =
+            tokio::task::spawn_blocking(move || ClusterClient::from_config(&owned, &base_dir))
+                .await
+                .map_err(|err| ClusterError::Protocol(err.to_string()))??;
+        let client = Arc::new(client.with_tunnels(Arc::clone(&self.inner.tunnels)));
         *cached() = Some((
             config.cluster.clone(),
             std::time::Instant::now(),
@@ -114,6 +134,82 @@ impl ClusterManager {
     }
 
     /// For changes the configuration pointer does not show, such as an uploaded `.cidr` file.
+    /// The next call builds the client again, for files that changed under the same settings.
+    fn forget_client(&self) {
+        *self
+            .inner
+            .client
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    /// Starts, moves or stops the port nodes that fetch connect to, and reloads its certificate,
+    /// which a CA rotation or a renewal may have replaced.
+    async fn ensure_pull_server(&self, config: &DitchConfig) {
+        let mut running = self.inner.pull.lock().await;
+        let Some(listener) = config.cluster.pull_listener.clone() else {
+            if let Some(server) = running.take() {
+                server.stop().await;
+            }
+            return;
+        };
+        let base = self.inner.layout.base_dir().to_path_buf();
+        let address = listener.address.clone();
+        let now = crate::challenge::unix_now();
+        let tls = tokio::task::spawn_blocking(move || {
+            let (cert, key, ca) =
+                crate::setup::cluster_ca::ensure_source_pair(&base, &address, now)?;
+            crate::cluster::tls::pull_server_config(&cert, &key, &ca).map_err(|err| err.to_string())
+        })
+        .await
+        .map_err(|err| err.to_string())
+        .and_then(|built| built);
+        let tls = match tls {
+            Ok(tls) => tls,
+            Err(err) => {
+                tracing::warn!(%err, "Nodes that fetch cannot connect: no usable certificate");
+                return;
+            }
+        };
+        if let Some(server) = running.as_ref()
+            && server.bind() == listener.bind
+        {
+            server.replace(tls);
+            return;
+        }
+        if let Some(server) = running.take() {
+            server.stop().await;
+        }
+        let wake = Arc::downgrade(&self.inner);
+        let returned: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if let Some(inner) = wake.upgrade() {
+                inner.wake.notify_one();
+            }
+        });
+        match crate::cluster::tunnel::PullServer::start(
+            &listener.bind,
+            tls,
+            self.inner.engine.clone(),
+            Arc::clone(&self.inner.tunnels),
+            returned,
+        )
+        .await
+        {
+            Ok(server) => *running = Some(server),
+            Err(err) => tracing::warn!(%err, "Nodes that fetch cannot connect"),
+        }
+    }
+
+    /// When the node `pull://<name>` last connected, and from where.
+    #[must_use]
+    pub fn pull_connected(&self, name: &str) -> Option<(u64, std::net::IpAddr)> {
+        self.inner
+            .tunnels
+            .connected(name)
+            .then(|| self.inner.tunnels.last_seen(name))
+            .flatten()
+    }
+
     pub fn request_sync(&self) {
         self.inner.wake.notify_one();
     }

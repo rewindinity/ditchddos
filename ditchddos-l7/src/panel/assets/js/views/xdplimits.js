@@ -17,6 +17,7 @@ import {
   toggle,
 } from "../ui.js";
 import { t, tn } from "../i18n.js";
+import { nodeName } from "../nodes.js";
 
 const bitRate = (value) =>
   `${bytes(value)}/s, ${decimal(value * 8 / 1e6)} Mbit/s`;
@@ -185,14 +186,14 @@ function overrideDialog(node, xdp, reload) {
   const base = xdp.limits ?? xdp.defaults;
   const draft = structuredClone(node.status.node_limits ?? {});
   formDialog({
-    title: t("Limits of {node}", { node: node.node }),
+    title: t("Limits of {node}", { node: nodeName(node.node) }),
     intro: t("Leave a field empty to use the value set for every node."),
     fields: limitFields(draft, () => {}, { optional: true, base }),
     submit: t("Save for this node"),
     onSubmit: async () => {
       const empty = Object.keys(draft).length === 0;
       await api.updateNodeLimits(node.node, empty ? null : draft);
-      toast(empty ? t("{node} uses the shared limits", { node: node.node }) : t("Saved the limits of {node}", { node: node.node }));
+      toast(empty ? t("{node} uses the shared limits", { node: nodeName(node.node) }) : t("Saved the limits of {node}", { node: nodeName(node.node) }));
       await reload();
     },
   });
@@ -204,7 +205,7 @@ function nodeRows(xdp, reload) {
 
   return table(
     [
-      { title: t("Node"), cell: (node) => el("strong", node.node) },
+      { title: t("Node"), cell: (node) => el("strong", nodeName(node.node)) },
       {
         title: t("Decided by"),
         cell: (node) => {

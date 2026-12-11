@@ -4,7 +4,7 @@ use super::sys::{self, BPF_MAP_TYPE_ARRAY, BPF_MAP_TYPE_LPM_TRIE, BPF_MAP_TYPE_P
 use crate::cli::OperatingMode;
 use crate::config::{
     AlwaysOpen, ConfigEngine, ConnectionMeter, DitchConfig, DnsRole, FirewallConfig, FirewallMode,
-    IcmpPolicy, ProtocolsConfig,
+    IcmpPolicy, Listed, ProtocolsConfig, SourcePrefix,
 };
 use crate::ipset::parse_cidr_entry;
 use ip_network::IpNetwork;
@@ -325,18 +325,15 @@ impl ProtoCell {
 
 /// An entry of `xdp_fw_src_rules`, with IPv4 stored as `::ffff:a.b.c.d`.
 fn source_key(kind: u8, port: u16, network: IpNetwork) -> [u8; FW_SRC_KEY_SIZE] {
+    prefix_key(kind, port, SourcePrefix::of(network))
+}
+
+fn prefix_key(kind: u8, port: u16, prefix: SourcePrefix) -> [u8; FW_SRC_KEY_SIZE] {
     let mut key = [0u8; FW_SRC_KEY_SIZE];
-    let (address, bits) = match network {
-        IpNetwork::V4(v4) => (
-            v4.network_address().to_ipv6_mapped().octets(),
-            96 + u32::from(v4.netmask()),
-        ),
-        IpNetwork::V6(v6) => (v6.network_address().octets(), u32::from(v6.netmask())),
-    };
-    key[0..4].copy_from_slice(&(FW_SRC_KEY_FIXED_BITS + bits).to_ne_bytes());
+    key[0..4].copy_from_slice(&(FW_SRC_KEY_FIXED_BITS + u32::from(prefix.bits)).to_ne_bytes());
     key[4] = kind;
     key[6..8].copy_from_slice(&port.to_ne_bytes());
-    key[8..24].copy_from_slice(&address);
+    key[8..24].copy_from_slice(&prefix.address.to_be_bytes());
     key
 }
 
@@ -507,31 +504,21 @@ pub fn plan(config: &DitchConfig, mode: OperatingMode) -> FirewallPlan {
     let mut ports = vec![0u32; PORT_SLOTS as usize];
     let mut sources = BTreeSet::new();
 
-    for rule in &firewall.rules {
-        let scoped = !rule.sources.is_empty();
-        for port in rule.ports.ports() {
-            let cell = &mut ports[usize::from(port)];
-            if rule.proto.tcp() {
-                *cell |= if scoped {
-                    FW_PORT_TCP_SCOPED
-                } else {
-                    FW_PORT_TCP
-                };
-            }
-            if rule.proto.udp() {
-                *cell |= if scoped {
-                    FW_PORT_UDP_SCOPED
-                } else {
-                    FW_PORT_UDP
-                };
-            }
-            if scoped {
-                for network in networks(&rule.sources) {
-                    if rule.proto.tcp() {
-                        sources.insert(source_key(IPPROTO_TCP, port, network));
-                    }
-                    if rule.proto.udp() {
-                        sources.insert(source_key(IPPROTO_UDP, port, network));
+    for (tcp, everyone, some, kind) in [
+        (true, FW_PORT_TCP, FW_PORT_TCP_SCOPED, IPPROTO_TCP),
+        (false, FW_PORT_UDP, FW_PORT_UDP_SCOPED, IPPROTO_UDP),
+    ] {
+        for (run, listed) in firewall.listed_runs(tcp) {
+            for port in run.ports() {
+                let cell = &mut ports[usize::from(port)];
+                match &listed {
+                    Listed::Nobody => {}
+                    Listed::Everyone => *cell |= everyone,
+                    Listed::Only(prefixes) => {
+                        *cell |= some;
+                        for prefix in prefixes {
+                            sources.insert(prefix_key(kind, port, *prefix));
+                        }
                     }
                 }
             }
@@ -842,6 +829,8 @@ mod tests {
                 ports: PortRange::parse("3306").unwrap(),
                 sources: vec!["10.8.0.0/24".into()],
                 comment: String::new(),
+                action: None,
+                enabled: true,
             }],
             ..FirewallConfig::default()
         });

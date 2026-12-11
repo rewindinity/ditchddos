@@ -6,14 +6,11 @@ import { CHALLENGE_TYPES, failure, facts, notice, panel, pill, segmented, select
 import { sslState } from "../overview.js";
 import { applySwitch, isActive, stateLabel } from "../underattack.js";
 import { domainHref, loadDomain, missing } from "./common.js";
+import { LONG_RANGES, change, encryptionBars, encryptionLines, nodeTable, pqMetric, sourceHint } from "../../stats.js";
 import { t } from "../../i18n.js";
 
 const REFRESH_MS = 10_000;
-const RANGES = [
-  ["1", t("1 hour")],
-  ["24", t("24 hours")],
-  ["168", t("7 days")],
-];
+const RANGES = LONG_RANGES;
 const DURATIONS = [
   ["on", t("Until turned off")],
   ["on:900", t("For 15 minutes")],
@@ -23,6 +20,12 @@ const DURATIONS = [
 
 function metric(label, value, note) {
   return el("div.metric", el("span.metric-label", label), el("span.metric-value", value), note && el("span.metric-note", note));
+}
+
+function bucketUnit(secs) {
+  if (secs >= 86_400) return t("requests per day");
+  if (secs >= 3600) return t("requests per {hours} h", { hours: secs / 3600 });
+  return t("requests per {minutes} min", { minutes: secs / 60 });
 }
 
 function originHealth(name, upstreams) {
@@ -139,6 +142,14 @@ export async function render(root, { domain: name }) {
   const topClients = el("div");
   const topPaths = el("div");
   const topRules = el("div");
+  const history = el("div.chart");
+  const historyLegend = el("div");
+  const historyHint = el("div");
+  const historyTable = el("div");
+  const encryption = el("div.chart");
+  const encryptionLegend = el("div");
+  const nodeList = el("div");
+  const nodesPanel = panel(t("Nodes"), t("What each node handled for this domain in this range."), nodeList);
 
   root.append(
     el(
@@ -160,6 +171,14 @@ export async function render(root, { domain: name }) {
     el("div.metric-layer", el("span.layer-tag", "L3/L4"), el("h2", t("Packet filtering")), el("span.hint", t("for the whole cluster, as packets carry no host name"))),
     l3Metrics,
     panel(t("Requests and blocks per second"), t("The last 15 minutes."), chartLegend, chart, chartTable),
+    panel(t("Requests over the range"), null, historyHint, historyLegend, history, historyTable),
+    panel(
+      t("Encryption and post-quantum TLS"),
+      t("Requests by how their connection was secured. Post-quantum TLS uses the X25519MLKEM768 key exchange, which a future quantum computer cannot break."),
+      encryptionLegend,
+      encryption,
+    ),
+    nodesPanel,
     el(
       "div.grid-3",
       panel(t("Top stopped clients"), null, topClients),
@@ -167,6 +186,35 @@ export async function render(root, { domain: name }) {
       panel(t("Rules that stopped most"), null, topRules),
     ),
   );
+
+  function drawHistory(data) {
+    const series = data?.series ?? [];
+    historyHint.replaceChildren(sourceHint(data?.source));
+    if (series.length > 1) {
+      const times = series.map((point) => point.t);
+      const unit = bucketUnit(data.bucket_secs);
+      const lines = [
+        { name: t("Allowed"), color: ACTION_COLORS.pass, values: series.map((point) => point.allowed) },
+        { name: t("Challenged"), color: ACTION_COLORS.challenge, values: series.map((point) => point.challenged) },
+        { name: t("Blocked"), color: ACTION_COLORS.fulldrop, values: series.map((point) => point.blocked) },
+      ];
+      historyLegend.replaceChildren(legend(lines));
+      drawLines(history, { times, series: lines, unit, long: hours > 24 });
+      historyTable.replaceChildren(seriesTable(times, lines, t("requests")));
+      const secured = encryptionLines(series);
+      encryptionLegend.replaceChildren(legend(secured));
+      drawLines(encryption, { times, series: secured, unit, long: hours > 24 });
+    } else {
+      historyLegend.replaceChildren();
+      historyTable.replaceChildren();
+      history.replaceChildren(el("p.hint", t("Not enough data in this range yet.")));
+      encryptionLegend.replaceChildren();
+      encryption.replaceChildren(encryptionBars(data?.summary));
+    }
+    const nodes = data?.nodes ?? [];
+    nodesPanel.hidden = nodes.length < 2;
+    nodeList.replaceChildren(nodeTable(nodes));
+  }
 
   async function refresh() {
     clearTimeout(timer);
@@ -196,17 +244,20 @@ export async function render(root, { domain: name }) {
       statsNote.replaceChildren(
         store === "connected"
           ? ""
-          : notice("info", t("No traffic data"), store === "none" ? t("Connect a statistics database to see this domain's traffic.") : overview.telemetry.store.error ?? t("The statistics database is unreachable."), el("a", { href: "#/settings" }, t("Open statistics settings"))),
+          : notice("info", t("No traffic data"), store === "none" ? t("Connect a statistics database to see this domain's traffic.") : overview.telemetry.store.error ?? t("The statistics database is unreachable."), el("a", { href: "#/settings/statistics" }, t("Open statistics settings"))),
       );
 
       const summary = overview.summary;
+      const previous = analytics?.analytics?.previous;
       l7Metrics.replaceChildren(
-        metric(t("Requests"), summary ? compact(summary.total) : "–", rangeName(hours)),
+        metric(t("Requests"), summary ? compact(summary.total) : "–", [rangeName(hours), summary && previous ? change(summary.total, previous.total) : null].filter(Boolean).join(" · ")),
         metric(t("Allowed"), summary ? compact(summary.pass) : "–"),
         metric(t("Challenged"), summary ? compact(summary.challenge) : "–"),
-        metric(t("Blocked"), summary ? compact(summary.drop + summary.fulldrop) : "–"),
+        metric(t("Blocked"), summary ? compact(summary.drop + summary.fulldrop) : "–", summary && previous ? change(summary.drop + summary.fulldrop, previous.drop + previous.fulldrop) : null),
         metric(t("Bandwidth"), summary ? bytes(summary.bytes) : "–"),
+        pqMetric(summary, previous),
       );
+      drawHistory(analytics?.analytics);
       const drops = overview.xdp.drops;
       l3Metrics.replaceChildren(
         metric(t("Packets dropped"), compact(drops.packets ?? 0), rangeName(hours)),

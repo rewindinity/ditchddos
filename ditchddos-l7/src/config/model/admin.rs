@@ -83,9 +83,15 @@ pub struct TelemetryConfig {
     pub overall_retention_hours: u32,
     /// `0` keeps rows forever.
     pub full_retention_hours: u32,
+    /// Hourly totals per domain and node, for long ranges after `overall_retention_hours`.
+    /// `0` keeps them forever.
+    pub history_retention_days: u32,
     /// Bounds the event queue, and the log rows held while waiting for the database in all.
     pub channel_capacity: usize,
 }
+
+/// Somewhat more than a year, so a year can be compared with the one before it as it ends.
+pub const DEFAULT_HISTORY_RETENTION_DAYS: u32 = 400;
 
 impl Default for TelemetryConfig {
     fn default() -> Self {
@@ -94,6 +100,7 @@ impl Default for TelemetryConfig {
             postgres_url: None,
             overall_retention_hours: 24,
             full_retention_hours: 24,
+            history_retention_days: DEFAULT_HISTORY_RETENTION_DAYS,
             channel_capacity: 65_536,
         }
     }
@@ -322,6 +329,114 @@ pub struct ClusterConfig {
     /// Config paths always taken from this node, such as `domains.*.mode.backends`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub local_paths: Vec<String>,
+    /// Per node of `peer_scopes`, by its URL: a name for the panel, which domains it gets, and
+    /// domains that get other scopes than the node's own.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub peers: std::collections::BTreeMap<String, PeerOptions>,
+    /// Domains this node keeps to itself: no node gets them, whatever it is set to get.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub local_domains: Vec<String>,
+    /// Where nodes that fetch from this one (`pull://<name>` in `worker_nodes`) connect.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pull_listener: Option<PullListener>,
+    /// On a node that fetches from its source instead of being reached by it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<PullSource>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PullListener {
+    pub bind: String,
+    /// The host name or address nodes dial, which this node's certificate is issued for.
+    pub address: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PullSource {
+    /// Such as `https://203.0.113.5:9443`; checked against the CA in `cluster.tls.ca_path`.
+    pub url: String,
+    /// The name the source knows this node by, `pull://<name>` there.
+    pub name: String,
+}
+
+impl ClusterConfig {
+    /// Whether `domain` (normalized) stays on this node only.
+    #[must_use]
+    pub fn is_local_domain(&self, domain: &str) -> bool {
+        self.local_domains
+            .iter()
+            .any(|local| crate::config::normalize_domain(local) == domain)
+    }
+}
+
+impl ClusterConfig {
+    /// Forgets the choices for nodes no longer in `worker_nodes`, and the domain choices of nodes
+    /// that take the whole configuration, which cannot honour them.
+    pub fn prune_peers(&mut self) {
+        let nodes = &self.worker_nodes;
+        self.peer_scopes.retain(|url, _| nodes.contains(url));
+        let scoped = &self.peer_scopes;
+        self.peers.retain(|url, _| nodes.contains(url));
+        for (url, peer) in &mut self.peers {
+            if !scoped.contains_key(url) {
+                peer.domains = None;
+                peer.domain_scopes.clear();
+            }
+        }
+        self.peers.retain(|_, peer| *peer != PeerOptions::default());
+    }
+}
+
+/// What a scoped push to one node carries beyond its scopes. Empty is every domain with the
+/// node's scopes, which is what a node had before these options existed.
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PeerOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The key this node alone accepts, in place of `cluster.api_key`, so that one node's key
+    /// opens no other node.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+    /// `None` sends every domain. A domain left out that the node took from here is removed there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub domains: Option<Vec<String>>,
+    /// Domain-level scopes for single domains, in place of the node's.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub domain_scopes: std::collections::BTreeMap<String, Vec<crate::config::SyncScope>>,
+}
+
+impl std::fmt::Debug for PeerOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PeerOptions")
+            .field("name", &self.name)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field("domains", &self.domains)
+            .field("domain_scopes", &self.domain_scopes)
+            .finish()
+    }
+}
+
+impl ClusterConfig {
+    /// The name the panel gives the node at `url`, or the URL itself.
+    #[must_use]
+    pub fn display_name(&self, url: &str) -> String {
+        self.peers
+            .get(url)
+            .and_then(|peer| peer.name.clone())
+            .unwrap_or_else(|| url.to_owned())
+    }
+
+    /// The key this node sends to the node at `url`.
+    #[must_use]
+    pub fn key_for(&self, url: &str) -> Option<&str> {
+        self.peers
+            .get(url)
+            .and_then(|peer| peer.api_key.as_deref())
+            .or(self.api_key.as_deref())
+    }
 }
 
 impl Default for ClusterConfig {
@@ -336,6 +451,10 @@ impl Default for ClusterConfig {
             peer_scopes: std::collections::BTreeMap::new(),
             accept: None,
             local_paths: Vec::new(),
+            peers: std::collections::BTreeMap::new(),
+            local_domains: Vec::new(),
+            pull_listener: None,
+            source: None,
         }
     }
 }
@@ -484,5 +603,19 @@ mod tests {
         assert_eq!(blank.telemetry_postgres_url(), Some("postgres://configs"));
 
         assert_eq!(config(None, Some(" ")).telemetry_postgres_url(), None);
+    }
+
+    #[test]
+    fn a_telemetry_section_from_before_hourly_history_keeps_a_year_of_it() {
+        let old: DitchConfig = serde_json::from_str(
+            r#"{ "telemetry": { "mode": "overall", "overall_retention_hours": 48,
+                 "full_retention_hours": 24, "channel_capacity": 1024 } }"#,
+        )
+        .expect("a v0.0.4 telemetry section");
+        assert_eq!(old.telemetry.overall_retention_hours, 48);
+        assert_eq!(
+            old.telemetry.history_retention_days,
+            DEFAULT_HISTORY_RETENTION_DAYS
+        );
     }
 }

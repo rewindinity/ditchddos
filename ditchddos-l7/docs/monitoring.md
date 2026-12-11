@@ -4,6 +4,26 @@ The Prometheus endpoint, what it exports, queries and alerting rules, and sendin
 
 Back to the [ditchddos-l7 README](../README.md).
 
+## Built-in statistics
+
+With a PostgreSQL database under **Settings → Statistics**, the panel shows traffic without any
+other tool:
+
+- **Overview**: requests, verdicts, bandwidth and the post-quantum share for 1 hour to 30 days.
+- **Analytics & logs**: 1 hour to 1 year, each figure against the range before it, requests over
+  time, the encryption mix (plaintext, classic TLS, post-quantum TLS) over time, every domain with
+  its stopped share, bandwidth and post-quantum share, every node of the cluster, and with `full`
+  recording the top countries, networks, clients, paths, rules, status codes and TLS key exchanges.
+- **A domain's overview**: the same for one domain, from its last 15 minutes to a year.
+
+Post-quantum TLS is the hybrid X25519MLKEM768 key exchange (`listeners.post_quantum`, on by
+default); a request counts as post-quantum when its connection used it, over TCP or QUIC.
+
+Ranges up to `telemetry.overall_retention_hours` come from the 10-second totals; longer ones from
+hourly totals per domain and node, kept for `telemetry.history_retention_days` (400 days by
+default). One node at a time adds the finished hours, every five minutes, so nodes sharing a
+database never count the same requests twice.
+
 ## Monitoring with Prometheus
 
 Every node, whatever its role, serves its own metrics in the Prometheus text format at

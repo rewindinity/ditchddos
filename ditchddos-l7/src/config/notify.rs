@@ -64,6 +64,9 @@ pub enum NotificationEvent {
     CertRenewalFailed,
     CertExpiring,
     NodeDown,
+    /// A push waits for review on a node, a node runs another release, or a node's cluster
+    /// certificate ends soon and cannot be renewed.
+    ClusterSync,
     XdpNotEnforced,
     TelemetryDown,
     /// Three failed runs in a row, or no success for three intervals.
@@ -75,12 +78,13 @@ pub enum NotificationEvent {
 }
 
 impl NotificationEvent {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::AttackL7,
         Self::AttackL3,
         Self::CertRenewalFailed,
         Self::CertExpiring,
         Self::NodeDown,
+        Self::ClusterSync,
         Self::XdpNotEnforced,
         Self::TelemetryDown,
         Self::FeedUpdateFailed,

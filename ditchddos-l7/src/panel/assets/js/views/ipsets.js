@@ -25,6 +25,7 @@ import {
 import { countryChips, countryLabel } from "../countries.js";
 import { agentsTab } from "./agents.js";
 import { t, tn } from "../i18n.js";
+import { nodeName } from "../nodes.js";
 
 const CATEGORIES = [
   ["geoip", t("Countries"), t("Named after the country code, such as PL.cidr.")],
@@ -212,7 +213,7 @@ function nodeErrors(nodes) {
   const failed = (nodes ?? []).filter((node) => node.error);
   return failed.length === 0
     ? null
-    : notice("warn", t("Some nodes did not answer"), failed.map((node) => `${node.node}: ${node.error}`).join("; "));
+    : notice("warn", t("Some nodes did not answer"), failed.map((node) => `${nodeName(node.node)}: ${node.error}`).join("; "));
 }
 
 const FEED_CATEGORIES = [
@@ -393,8 +394,8 @@ function feedsSection(onChanged) {
                     button(t("Update now"), async () => {
                       const nodes = await api.updateFeed(source.name);
                       const failed = nodes.flatMap((node) => [
-                        ...(node.error ? [`${node.node}: ${node.error}`] : []),
-                        ...(node.result ?? []).filter((run) => run.error).map((run) => `${node.node}: ${run.error}`),
+                        ...(node.error ? [`${nodeName(node.node)}: ${node.error}`] : []),
+                        ...(node.result ?? []).filter((run) => run.error).map((run) => `${nodeName(node.node)}: ${run.error}`),
                       ]);
                       if (failed.length > 0) toast(failed.join("; "), "bad");
                       else toast(t("Updated {name}", { name: source.name }));
@@ -1145,7 +1146,7 @@ function uploadSection(refresh, initial = "malicious") {
       const uploaded = sets.find((set) => set.category === draft.category && set.file === stored);
       if (draft.xdp && uploaded?.preset_enabled === false) {
         const preset = PRESET_SWITCHES[draft.category][1];
-        toast(t("Uploaded {name}. It goes to XDP once {preset} is on under XDP filtering", { name: draft.file.name, preset }), "warn");
+        toast(t("Uploaded {name}. It goes to XDP once {preset} is on under Network firewall", { name: draft.file.name, preset }), "warn");
       } else {
         toast(t("Uploaded {name}", { name: draft.file.name }));
       }
@@ -1276,7 +1277,7 @@ function setsTable(sets, category, draw) {
               draw(await api.setIpSetXdp(set.category, set.file, action));
               const preset = PRESET_SWITCHES[set.category]?.[1];
               if (action === "drop" && set.preset_enabled === false) {
-                toast(t("{name} is dropped once {preset} is on under XDP filtering", { name: set.name, preset }), "warn");
+                toast(t("{name} is dropped once {preset} is on under Network firewall", { name: set.name, preset }), "warn");
               } else {
                 toast(t("{name}: {action}", { name: set.name, action: XDP_ACTIONS.find(([value]) => value === action)[1] }));
               }

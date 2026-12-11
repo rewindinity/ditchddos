@@ -3,8 +3,11 @@ use crate::cluster::ClusterError;
 use crate::cluster::client::{ClusterClient, NodeAddress};
 use crate::cluster::files::FileKind;
 use crate::cluster::scopes;
-use crate::cluster::wire::{FileDigest, NodeState, shared_config, shared_fingerprint};
-use crate::config::{DitchConfig, SyncScope};
+use crate::cluster::wire::{
+    FEATURE_FETCH_FEEDS, FEATURE_TLS_RENEW, FeedsMode, FileDigest, NodeState, TlsRenewal,
+    shared_config, shared_fingerprint,
+};
+use crate::config::{DitchConfig, PeerOptions, SyncScope, normalize_domain};
 use bytes::Bytes;
 use futures_util::future::join_all;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -12,6 +15,9 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::oneshot;
 use tracing::{debug, info, warn};
+
+/// A node's cluster certificate that the panel cannot renew is reported from this many days on.
+const WARN_BEFORE_DAYS: u64 = 30;
 
 /// Saving a form often writes several times; this turns that into one broadcast.
 const CHANGE_DEBOUNCE: Duration = Duration::from_millis(200);
@@ -22,14 +28,121 @@ struct RoundTarget {
     /// Feed files each node writes for itself: never sent, and never removed from a worker that
     /// has not yet learned that it fetches them.
     own_feeds: HashSet<(FileKind, String)>,
+    /// Every feed file, which a node that fetches feeds for itself never gets.
+    feed_files: HashSet<(FileKind, String)>,
     config_json: Bytes,
     fingerprint: String,
     domains: usize,
+    /// The domains a node that takes the whole configuration gets.
+    shared_domains: Vec<String>,
     /// What a scoped push sends: the shared config, with the alert channels it otherwise leaves out.
     scoped_config: Arc<DitchConfig>,
     scoped_json: Bytes,
     peer_scopes: BTreeMap<String, BTreeSet<SyncScope>>,
+    peers: BTreeMap<String, PeerOptions>,
+    /// Custom certificate files of domains with `sync_to_workers`, the only ones a node that takes
+    /// the whole configuration gets.
+    legacy_certificates: HashSet<String>,
     node_id: String,
+}
+
+impl RoundTarget {
+    const fn skipped_feeds(&self, fetched_there: bool) -> &HashSet<(FileKind, String)> {
+        if fetched_there {
+            &self.feed_files
+        } else {
+            &self.own_feeds
+        }
+    }
+}
+
+/// What a scoped push to one node carries: the domains chosen for it and their own scopes.
+pub(super) struct PeerPush {
+    pub(super) config: Arc<DitchConfig>,
+    pub(super) json: Bytes,
+    pub(super) overrides: scopes::DomainScopes,
+}
+
+impl PeerPush {
+    /// `accepted` is what the node takes, which it applies to the domains' own scopes too: both
+    /// sides must fingerprint the same overrides.
+    pub(super) fn new(
+        shared: &Arc<DitchConfig>,
+        shared_json: &Bytes,
+        peer: Option<&PeerOptions>,
+        accepted: &BTreeSet<SyncScope>,
+    ) -> Result<Self, ClusterError> {
+        let chosen: Option<HashSet<String>> = peer.and_then(|peer| {
+            peer.domains.as_ref().map(|list| {
+                list.iter()
+                    .map(|name| normalize_domain(name).into_owned())
+                    .collect()
+            })
+        });
+        let (config, json) = match &chosen {
+            Some(chosen) => {
+                let mut narrowed = (**shared).clone();
+                narrowed
+                    .domains
+                    .retain(|domain| chosen.contains(normalize_domain(&domain.domain).as_ref()));
+                let json = serde_json::to_vec(&narrowed)
+                    .map_err(ClusterError::Serialize)?
+                    .into();
+                (Arc::new(narrowed), json)
+            }
+            None => (Arc::clone(shared), shared_json.clone()),
+        };
+        let present: HashSet<String> = config
+            .domains
+            .iter()
+            .map(|domain| normalize_domain(&domain.domain).into_owned())
+            .collect();
+        let overrides = peer
+            .map(|peer| {
+                peer.domain_scopes
+                    .iter()
+                    .map(|(name, own)| (normalize_domain(name).into_owned(), own))
+                    .filter(|(name, _)| present.contains(name))
+                    .map(|(name, own)| {
+                        let own = own
+                            .iter()
+                            .copied()
+                            .filter(|scope| scope.is_domain_level() && accepted.contains(scope))
+                            .collect();
+                        (name, own)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(Self {
+            config,
+            json,
+            overrides,
+        })
+    }
+
+    /// The certificate and key files of the domains that take `certificates`, custom and ACME.
+    fn certificate_files(&self, effective: &BTreeSet<SyncScope>) -> HashSet<(FileKind, String)> {
+        let mut files = HashSet::new();
+        for domain in &self.config.domains {
+            let name = normalize_domain(&domain.domain).into_owned();
+            let own = self.overrides.get(&name).unwrap_or(effective);
+            if !own.contains(&SyncScope::Certificates) {
+                continue;
+            }
+            for file in domain.tls.custom_files().into_iter().flatten() {
+                files.insert((FileKind::Certificate, file));
+            }
+            if let Ok((cert, key)) = crate::tls::acme_cert_paths(&name, std::path::Path::new("")) {
+                for path in [cert, key] {
+                    if let Some(file) = path.to_str() {
+                        files.insert((FileKind::AcmeCertificate, file.to_owned()));
+                    }
+                }
+            }
+        }
+        files
+    }
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -88,6 +201,26 @@ impl FilePlan {
     }
 }
 
+/// What this node sends anywhere: its domains but those it keeps to itself.
+fn without_local_domains(mut shared: DitchConfig, config: &DitchConfig) -> DitchConfig {
+    if !config.cluster.local_domains.is_empty() {
+        shared.domains.retain(|domain| {
+            !config
+                .cluster
+                .is_local_domain(normalize_domain(&domain.domain).as_ref())
+        });
+    }
+    shared
+}
+
+fn domain_names(config: &DitchConfig) -> Vec<String> {
+    config
+        .domains
+        .iter()
+        .map(|domain| normalize_domain(&domain.domain).into_owned())
+        .collect()
+}
+
 fn unix_secs(time: SystemTime) -> u64 {
     time.duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs())
@@ -119,16 +252,46 @@ impl ClusterManager {
                 () = tokio::time::sleep(Duration::from_secs(period)) => {}
             }
         }
+        if let Some(server) = self.inner.pull.lock().await.take() {
+            server.stop().await;
+        }
     }
 
     /// Runs one round against every configured worker and returns where they ended up.
     pub async fn sync_now(&self) -> Vec<NodeStatus> {
+        self.round(None).await
+    }
+
+    /// Runs a round against `url` alone and returns where it ended up, or `None` when it is no
+    /// node of this cluster.
+    pub async fn sync_node_now(&self, url: &str) -> Option<NodeStatus> {
+        if !self
+            .inner
+            .engine
+            .load()
+            .cluster
+            .worker_nodes
+            .iter()
+            .any(|node| node == url)
+        {
+            return None;
+        }
+        self.round(Some(url))
+            .await
+            .into_iter()
+            .find(|status| status.url == url)
+    }
+
+    async fn round(&self, only: Option<&str>) -> Vec<NodeStatus> {
+        let _round = self.inner.round.lock().await;
         let config = self.inner.engine.snapshot();
         self.forget_removed_nodes(&config);
+        self.ensure_pull_server(&config).await;
         if config.cluster.worker_nodes.is_empty() {
             return Vec::new();
         }
 
+        self.renew_own_certificate(&config).await;
         let attempted = async {
             let client = self.client(&config).await?;
             Ok::<_, ClusterError>((client, self.round_target(&config).await?))
@@ -141,12 +304,16 @@ impl ClusterManager {
                     .cluster
                     .worker_nodes
                     .iter()
+                    .filter(|url| only.is_none_or(|only| only == url.as_str()))
                     .map(|url| self.sync_and_record(&client, url, &target));
                 join_all(rounds).await;
             }
             Err(err) => {
                 warn!(%err, "Cluster sync could not start");
                 for url in &config.cluster.worker_nodes {
+                    if only.is_some_and(|only| only != url) {
+                        continue;
+                    }
                     self.record(url, Err(&err));
                 }
             }
@@ -169,24 +336,30 @@ impl ClusterManager {
             .await
             .map_err(|err| ClusterError::Protocol(err.to_string()))??;
 
-        let synced: HashSet<String> = config
+        let legacy_certificates: HashSet<String> = config
             .domains
             .iter()
             .filter_map(|domain| domain.tls.synced_files())
             .flatten()
             .collect();
-        let own_feeds = crate::feeds::sync_exclusions(config);
+        let feed_files = crate::feeds::feed_files(config);
+        // Not `sync_exclusions`: that also answers for this node as the receiver of another.
+        let own_feeds = if config.feeds.fetch_on == crate::config::FetchOn::EachNode {
+            feed_files.clone()
+        } else {
+            HashSet::new()
+        };
         let manifest = manifest
             .into_iter()
-            .filter(|file| file.kind != FileKind::Certificate || synced.contains(&file.name))
             .filter(|file| !own_feeds.contains(&(file.kind, file.name.clone())))
             .collect();
 
-        let shared = shared_config(config);
+        let shared = without_local_domains(shared_config(config), config);
         let config_json = serde_json::to_vec(&shared)
             .map_err(ClusterError::Serialize)?
             .into();
         let fingerprint = shared_fingerprint(&shared).map_err(ClusterError::Serialize)?;
+        let shared_domains = domain_names(&shared);
         let mut scoped = shared;
         scoped.notifications.clone_from(&config.notifications);
         scoped.reports.clone_from(&config.reports);
@@ -194,9 +367,11 @@ impl ClusterManager {
         Ok(RoundTarget {
             manifest,
             own_feeds,
+            feed_files,
             config_json,
             fingerprint,
             domains: config.domains.len(),
+            shared_domains,
             scoped_json: serde_json::to_vec(&scoped)
                 .map_err(ClusterError::Serialize)?
                 .into(),
@@ -207,6 +382,8 @@ impl ClusterManager {
                 .iter()
                 .map(|(url, list)| (url.clone(), list.iter().copied().collect()))
                 .collect(),
+            peers: config.cluster.peers.clone(),
+            legacy_certificates,
             node_id: config.node_id.clone(),
         })
     }
@@ -214,15 +391,144 @@ impl ClusterManager {
     async fn sync_and_record(&self, client: &ClusterClient, url: &str, target: &RoundTarget) {
         let outcome = match NodeAddress::parse(url) {
             Ok(node) => match target.peer_scopes.get(url) {
-                Some(offered) => self.sync_edge(client, &node, target, offered).await,
+                Some(offered) => {
+                    self.sync_edge(client, &node, target, offered, target.peers.get(url))
+                        .await
+                }
                 None => self.sync_node(client, &node, target).await,
             },
             Err(err) => Err(err),
+        };
+        let outcome = match (outcome, NodeAddress::parse(url)) {
+            (Ok(mut synced), Ok(node)) => {
+                if let Some(warning) = self.renew_node_tls(client, &node, &synced.state).await {
+                    synced.warnings.push(warning);
+                }
+                Ok(synced)
+            }
+            (outcome, _) => outcome,
         };
         if let Err(err) = &outcome {
             debug!(url, %err, "Cluster node did not sync");
         }
         self.record(url, outcome.as_ref());
+    }
+
+    /// Whether the node fetches its feeds itself, after asking one that can to start. Until it
+    /// says so, it gets the feed files as before.
+    async fn fetch_feeds_there(
+        &self,
+        client: &ClusterClient,
+        node: &NodeAddress,
+        state: &NodeState,
+    ) -> bool {
+        if state.fetches_feeds {
+            return true;
+        }
+        if !state.has(FEATURE_FETCH_FEEDS) {
+            return false;
+        }
+        match client.put_feeds_mode(node, FeedsMode { fetch: true }).await {
+            Ok(()) => {
+                info!(
+                    url = node.url,
+                    "The node fetches its feeds itself from now on"
+                );
+                true
+            }
+            Err(err) => {
+                warn!(url = node.url, %err, "The node did not take over fetching its feeds");
+                false
+            }
+        }
+    }
+
+    async fn renew_own_certificate(&self, config: &DitchConfig) {
+        let Some(tls) = config.cluster.tls.clone() else {
+            return;
+        };
+        let base = self.inner.layout.base_dir().to_path_buf();
+        let now = unix_secs(SystemTime::now());
+        let renewed = tokio::task::spawn_blocking(move || {
+            crate::setup::cluster_ca::renew_panel_client(&tls, &base, now)
+        })
+        .await;
+        match renewed {
+            Ok(Ok(true)) => {
+                info!("Renewed this panel's cluster client certificate");
+                self.forget_client();
+            }
+            Ok(Ok(false)) => {}
+            Ok(Err(err)) => warn!(%err, "Cannot renew this panel's cluster client certificate"),
+            Err(err) => warn!(%err, "The cluster certificate renewal task failed"),
+        }
+    }
+
+    /// Issues the node a new certificate once its own ends within the renewal window. Returns a
+    /// warning for the node's status when that is due and cannot happen.
+    async fn renew_node_tls(
+        &self,
+        client: &ClusterClient,
+        node: &NodeAddress,
+        state: &NodeState,
+    ) -> Option<String> {
+        let expires = state.tls_expires_unix?;
+        let now = unix_secs(SystemTime::now());
+        if expires > now + crate::setup::cluster_ca::RENEW_BEFORE_SECS {
+            return None;
+        }
+        let days = expires.saturating_sub(now) / 86_400;
+        let by_hand = || {
+            (days <= WARN_BEFORE_DAYS).then(|| {
+                format!(
+                    "tls: the node's cluster certificate expires in {days} days; issue a new join \
+                     command for it"
+                )
+            })
+        };
+        if !state.has(FEATURE_TLS_RENEW) || !state.tls_renewable {
+            return by_hand();
+        }
+        let config = self.inner.engine.snapshot();
+        let base = self.inner.layout.base_dir().to_path_buf();
+        let managed = config
+            .cluster
+            .tls
+            .as_ref()
+            .is_some_and(|tls| crate::setup::cluster_ca::is_managed(tls, &base));
+        if !managed {
+            return by_hand();
+        }
+        let host = node.host().to_owned();
+        let pair =
+            tokio::task::spawn_blocking(move || crate::setup::cluster_ca::issue_node(&base, &host))
+                .await
+                .map_err(|err| err.to_string())
+                .and_then(|issued| issued);
+        let renewed = match pair {
+            Ok(pair) => client
+                .put_tls(
+                    node,
+                    &TlsRenewal {
+                        cert_pem: Some(pair.cert_pem),
+                        key_pem: Some(pair.key_pem),
+                        ca_pem: None,
+                    },
+                )
+                .await
+                .map_err(|err| err.to_string()),
+            Err(err) => Err(err),
+        };
+        match renewed {
+            Ok(()) => {
+                info!(url = node.url, "Renewed the node's cluster certificate");
+                None
+            }
+            Err(err) => Some(format!(
+                "tls: the node's cluster certificate expires in {days} days and could not be \
+                 renewed: {err}"
+            )),
+        }
     }
 
     fn record(&self, url: &str, outcome: Result<&Synced, &ClusterError>) {
@@ -232,6 +538,9 @@ impl ClusterManager {
         let status = match outcome {
             Ok(synced) => NodeStatus {
                 url: url.to_owned(),
+                reachable: true,
+                refused: synced.refused.clone(),
+                version: synced.state.version.clone(),
                 node_id: Some(synced.state.node_id.clone()),
                 in_sync: synced.in_sync,
                 xdp_active: Some(synced.state.xdp_active),
@@ -244,19 +553,32 @@ impl ClusterManager {
                 error: (!synced.refused.is_empty()).then(|| synced.refused.join("; ")),
                 warnings: synced.warnings.clone(),
                 scopes: synced.scopes.clone(),
+                tls_expires_unix: synced.state.tls_expires_unix,
+                fetches_feeds: synced.state.fetches_feeds,
+                synced_domains: if synced.in_sync {
+                    Some(synced.domains.clone())
+                } else {
+                    previous.and_then(|status| status.synced_domains.clone())
+                },
             },
             Err(err) => NodeStatus {
                 url: url.to_owned(),
+                reachable: false,
+                refused: Vec::new(),
+                version: previous.and_then(|status| status.version.clone()),
                 node_id: previous.and_then(|status| status.node_id.clone()),
                 in_sync: false,
                 xdp_active: previous.and_then(|status| status.xdp_active),
                 last_attempt_unix_secs: now,
                 last_success_unix_secs: previous.and_then(|status| status.last_success_unix_secs),
-                error: Some(err.to_string()),
+                error: Some(crate::cluster::client::describe(url, err)),
                 warnings: Vec::new(),
                 scopes: previous
                     .map(|status| status.scopes.clone())
                     .unwrap_or_default(),
+                tls_expires_unix: previous.and_then(|status| status.tls_expires_unix),
+                fetches_feeds: previous.is_some_and(|status| status.fetches_feeds),
+                synced_domains: previous.and_then(|status| status.synced_domains.clone()),
             },
         };
 
@@ -282,15 +604,23 @@ impl ClusterManager {
         let manifest: Vec<FileDigest> = target
             .manifest
             .iter()
-            .filter(|file| node.is_tls() || file.kind != FileKind::Certificate)
+            .filter(|file| {
+                file.kind != FileKind::Certificate
+                    || (node.is_tls() && target.legacy_certificates.contains(&file.name))
+            })
             .filter(|file| file.kind != FileKind::AcmeCertificate)
             .cloned()
             .collect();
         let before = client.state(node).await?;
+        let skip = target.skipped_feeds(self.fetch_feeds_there(client, node, &before).await);
+        let manifest: Vec<FileDigest> = manifest
+            .into_iter()
+            .filter(|file| !skip.contains(&(file.kind, file.name.clone())))
+            .collect();
         let plan_for = |files: &[FileDigest]| {
             let mut plan = FilePlan::between(&manifest, files);
             plan.remove
-                .retain(|file| !target.own_feeds.contains(&(file.kind, file.name.clone())));
+                .retain(|file| !skip.contains(&(file.kind, file.name.clone())));
             plan
         };
         let plan = plan_for(&before.files);
@@ -357,6 +687,7 @@ impl ClusterManager {
             && plan_for(&state.files).is_applied();
         Ok(Synced {
             state,
+            domains: target.shared_domains.clone(),
             in_sync,
             warnings,
             refused: refused.0,
@@ -366,12 +697,14 @@ impl ClusterManager {
 
     /// A round against another edge that takes the `offered` scopes it also accepts: only their
     /// files, and the config whenever one of their fingerprints differs from what it applied.
+    /// `peer` narrows the push to some domains and gives single domains scopes of their own.
     async fn sync_edge(
         &self,
         client: &ClusterClient,
         node: &NodeAddress,
         target: &RoundTarget,
         offered: &BTreeSet<SyncScope>,
+        peer: Option<&PeerOptions>,
     ) -> Result<Synced, ClusterError> {
         let before = client.state(node).await?;
         let accepted: BTreeSet<SyncScope> = before.accept.as_ref().map_or_else(
@@ -379,14 +712,20 @@ impl ClusterManager {
             |list| list.iter().copied().collect(),
         );
         let effective: BTreeSet<SyncScope> = offered.intersection(&accepted).copied().collect();
-        let kinds = scopes::file_kinds(&effective);
+        let push = PeerPush::new(&target.scoped_config, &target.scoped_json, peer, &accepted)?;
+        let mut carried = effective.clone();
+        carried.extend(push.overrides.values().flatten().copied());
+        let kinds = scopes::file_kinds(&carried);
+        let certificates = push.certificate_files(&effective);
+        let skip = target.skipped_feeds(self.fetch_feeds_there(client, node, &before).await);
         let manifest: Vec<FileDigest> = target
             .manifest
             .iter()
             .filter(|file| kinds.contains(&file.kind))
+            .filter(|file| !skip.contains(&(file.kind, file.name.clone())))
             .filter(|file| {
-                node.is_tls()
-                    || !matches!(file.kind, FileKind::Certificate | FileKind::AcmeCertificate)
+                !matches!(file.kind, FileKind::Certificate | FileKind::AcmeCertificate)
+                    || (node.is_tls() && certificates.contains(&(file.kind, file.name.clone())))
             })
             .cloned()
             .collect();
@@ -398,7 +737,7 @@ impl ClusterManager {
                 .collect();
             let mut plan = FilePlan::between(&manifest, &theirs);
             plan.remove
-                .retain(|file| !target.own_feeds.contains(&(file.kind, file.name.clone())));
+                .retain(|file| !skip.contains(&(file.kind, file.name.clone())));
             plan
         };
         let plan = plan_for(&before.files);
@@ -417,19 +756,31 @@ impl ClusterManager {
             refused.note("reload", client.reload(node).await)?;
         }
 
-        let ours = scopes::fingerprints(&target.scoped_config, &effective);
+        let ours = scopes::fingerprints_with(&push.config, &effective, &push.overrides);
         let differs = |state: &NodeState| {
             ours.iter()
                 .any(|(scope, print)| state.applied.get(scope) != Some(print))
         };
+        let understood = push.overrides.is_empty()
+            || before
+                .features
+                .iter()
+                .any(|feature| feature == crate::cluster::wire::FEATURE_DOMAIN_SCOPES);
         let mut pushed = false;
-        if differs(&before) && !effective.is_empty() {
+        if !understood {
+            refused.0.push(
+                "config: the node runs an older release that cannot take scopes for single \
+                 domains; update it"
+                    .to_string(),
+            );
+        } else if differs(&before) && !effective.is_empty() {
             let offer = scopes::join_scopes(offered);
+            let domain_scopes = scopes::encode_domain_scopes(&push.overrides);
             let reply = client
                 .put_config(
                     node,
-                    target.scoped_json.clone(),
-                    Some((&offer, &target.node_id)),
+                    push.json.clone(),
+                    Some((&offer, &target.node_id, &domain_scopes)),
                 )
                 .await;
             refused.note("config", reply.map(drop))?;
@@ -474,6 +825,11 @@ impl ClusterManager {
                 .all(|status| matches!(status.state, "in_sync" | "excluded"));
         Ok(Synced {
             state,
+            domains: if effective.contains(&SyncScope::Domains) {
+                domain_names(&push.config)
+            } else {
+                Vec::new()
+            },
             in_sync,
             warnings,
             refused: refused.0,
@@ -486,14 +842,22 @@ impl ClusterManager {
     pub fn preview(&self, url: &str) -> Option<BTreeMap<SyncScope, serde_json::Value>> {
         let config = self.inner.engine.snapshot();
         let offered = config.cluster.peer_scopes.get(url)?;
-        let mut shared = shared_config(&config);
+        let mut shared = without_local_domains(shared_config(&config), &config);
         shared.notifications.clone_from(&config.notifications);
         shared.reports.clone_from(&config.reports);
         shared.event_export.clone_from(&config.event_export);
+        let all: BTreeSet<SyncScope> = SyncScope::ALL.into_iter().collect();
+        let push = PeerPush::new(
+            &Arc::new(shared),
+            &Bytes::new(),
+            config.cluster.peers.get(url),
+            &all,
+        )
+        .ok()?;
         Some(
             offered
                 .iter()
-                .map(|scope| (*scope, scopes::redacted_projection(&shared, *scope)))
+                .map(|scope| (*scope, scopes::redacted_projection(&push.config, *scope)))
                 .collect(),
         )
     }
@@ -501,6 +865,8 @@ impl ClusterManager {
 
 struct Synced {
     state: NodeState,
+    /// The domains this round's push carried.
+    domains: Vec<String>,
     in_sync: bool,
     warnings: Vec<String>,
     refused: Vec<String>,
@@ -566,6 +932,100 @@ mod tests {
         assert_eq!(value(&target.scoped_config), value(&scoped));
         assert_eq!(target.scoped_config.notifications.language, "pl");
         assert_eq!((target.domains, target.node_id.as_str()), (0, "panel-1"));
+    }
+
+    #[test]
+    fn a_domain_kept_here_goes_to_no_node() {
+        use crate::config::{DomainConfig, DomainMode};
+        let domain = |name: &str| {
+            serde_json::from_value::<DomainConfig>(serde_json::json!({
+                "domain": name, "mode": DomainMode::proxy("http://127.0.0.1:1"),
+            }))
+            .expect("domain")
+        };
+        let mut config = DitchConfig {
+            domains: vec![domain("shop.example"), domain("lab.example")],
+            ..DitchConfig::default()
+        };
+        config.cluster.local_domains = vec!["Lab.Example".into()];
+        let sent = without_local_domains(shared_config(&config), &config);
+        let names: Vec<&str> = sent.domains.iter().map(|d| d.domain.as_str()).collect();
+        assert_eq!(names, ["shop.example"]);
+    }
+
+    #[test]
+    fn a_peer_gets_its_domains_and_the_certificates_of_those_that_take_them() {
+        use crate::config::{DomainConfig, DomainMode, TlsCertConfig};
+        let domain = |name: &str, tls: TlsCertConfig| DomainConfig {
+            domain: name.to_string(),
+            tls,
+            ..serde_json::from_value::<DomainConfig>(serde_json::json!({
+                "domain": name, "mode": DomainMode::proxy("http://127.0.0.1:1"),
+            }))
+            .expect("domain")
+        };
+        let custom = TlsCertConfig::Custom {
+            cert_path: "a.pem".into(),
+            key_path: "a.key".into(),
+            sync_to_workers: false,
+        };
+        let acme = TlsCertConfig::Acme {
+            auto_renew: None,
+            renew_before_days: None,
+        };
+        let shared = Arc::new(DitchConfig {
+            domains: vec![
+                domain("a.example", custom),
+                domain("b.example", acme.clone()),
+                domain("c.example", acme),
+            ],
+            ..DitchConfig::default()
+        });
+        let json = Bytes::from(serde_json::to_vec(&*shared).expect("json"));
+        let all: BTreeSet<SyncScope> = SyncScope::ALL.into_iter().collect();
+        let peer = PeerOptions {
+            name: None,
+            api_key: None,
+            domains: Some(vec!["A.example".into(), "b.example".into()]),
+            domain_scopes: [
+                ("b.example".to_string(), vec![SyncScope::Waf]),
+                ("c.example".to_string(), vec![SyncScope::Certificates]),
+            ]
+            .into(),
+        };
+
+        let push = PeerPush::new(&shared, &json, Some(&peer), &all).expect("push");
+
+        let names: Vec<&str> = push
+            .config
+            .domains
+            .iter()
+            .map(|d| d.domain.as_str())
+            .collect();
+        assert_eq!(names, ["a.example", "b.example"]);
+        assert_eq!(
+            push.overrides.keys().collect::<Vec<_>>(),
+            ["b.example"],
+            "only domains it gets"
+        );
+        let files = push.certificate_files(&scopes::parse_scopes("domains,certificates"));
+        let mut files: Vec<(FileKind, String)> = files.into_iter().collect();
+        files.sort();
+        assert_eq!(
+            files,
+            [
+                (FileKind::Certificate, "a.key".to_string()),
+                (FileKind::Certificate, "a.pem".to_string()),
+                (FileKind::AcmeCertificate, "a.example.key".to_string()),
+                (FileKind::AcmeCertificate, "a.example.pem".to_string()),
+            ],
+            "a custom certificate without sync_to_workers goes; b takes only waf"
+        );
+
+        let whole = PeerPush::new(&shared, &json, None, &all).expect("push");
+        assert_eq!(whole.config.domains.len(), 3);
+        assert!(whole.overrides.is_empty());
+        assert_eq!(whole.json, json);
     }
 
     fn digest(kind: FileKind, name: &str, sha256: &str) -> FileDigest {

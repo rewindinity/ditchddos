@@ -21,6 +21,7 @@ import {
   table,
   toast,
 } from "../ui.js";
+import { keyExchangeName } from "../stats.js";
 import { t } from "../i18n.js";
 
 const MODES = [["off", t("Off")], ["overall", t("Overall")], ["full", t("Full")]];
@@ -48,6 +49,11 @@ export function telemetrySection(telemetry) {
       "div.field-grid",
       field(t("Keep totals for (hours)"), numberInput(draft.overall_retention_hours, (value) => { draft.overall_retention_hours = value; })),
       field(t("Keep request logs for (hours)"), numberInput(draft.full_retention_hours, (value) => { draft.full_retention_hours = value; })),
+      field(
+        t("Keep hourly history for (days)"),
+        numberInput(draft.history_retention_days ?? 400, (value) => { draft.history_retention_days = value; }),
+        t("Hourly totals per domain and node, for ranges up to a year after the totals above are deleted."),
+      ),
     ),
     field(
       t("PostgreSQL address"),
@@ -104,6 +110,9 @@ function detailRow(row) {
   return el(
     "dl.log-detail",
     el("div", el("dt", t("User-Agent")), el("dd", row.user_agent ?? t("None sent"))),
+    row.key_exchange
+      ? el("div", el("dt", t("TLS key exchange")), el("dd", keyExchangeName(row.key_exchange)))
+      : "",
     el(
       "div",
       el("dt", "JA4"),

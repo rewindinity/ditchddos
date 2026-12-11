@@ -134,7 +134,8 @@ impl KeyExchange {
         matches!(self, Self::X25519MlKem768)
     }
 
-    const fn as_str(self) -> &'static str {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::X25519MlKem768 => "x25519mlkem768",
             Self::X25519 => "x25519",

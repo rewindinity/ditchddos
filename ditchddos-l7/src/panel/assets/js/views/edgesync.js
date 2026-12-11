@@ -1,7 +1,7 @@
 import { api } from "../api.js";
 import { el } from "../dom.js";
 import { ago, duration } from "../format.js";
-import { button, confirmDialog, empty, field, infoDialog, linesInput, notice, section, statusDot, table, toast } from "../ui.js";
+import { button, confirmDialog, field, infoDialog, linesInput, notice, section, statusDot, table, toast } from "../ui.js";
 import { t } from "../i18n.js";
 
 export const SCOPES = [
@@ -19,11 +19,27 @@ export const SCOPES = [
   ["telemetry", t("Statistics database")],
 ];
 
+// What each scope means in practice, under its name in the picker.
+const SCOPE_HINTS = {
+  domains: t("The domain list and everything about a domain that no other kind covers"),
+  domain_backends: t("Where each domain sends its traffic; leave it out when the nodes reach the backends at other addresses"),
+  waf: t("Each domain's rules and filters, scan protection, bot lists"),
+  under_attack: t("When Under Attack mode turns on; the switch itself stays on each node"),
+  certificates: t("Uploaded and Let's Encrypt certificates; the node then renews none of them itself"),
+  sets_custom: t("IP lists you upload"),
+  sets_feeds: t("Which feeds to fetch; each node fetches them itself"),
+  sets_geo_asn: t("Country and AS selections"),
+  bans: t("Addresses banned by hand, and threat reporting"),
+  alerts: t("Where alerts go: Discord, ntfy, email"),
+  xdp: t("Packet filter settings"),
+  telemetry: t("Where statistics are written"),
+};
+
 const SCOPE_NAMES = Object.fromEntries(SCOPES);
 export const scopeName = (scope) => SCOPE_NAMES[scope] ?? scope;
 
 /** Checkboxes for the scopes in `chosen`, which is changed in place. */
-export function scopePicker(chosen, label) {
+export function scopePicker(chosen, label, onChange = () => {}) {
   return el(
     "fieldset.scope-picker",
     el("legend", label),
@@ -37,9 +53,10 @@ export function scopePicker(chosen, label) {
             const at = chosen.indexOf(scope);
             if (event.target.checked && at < 0) chosen.push(scope);
             if (!event.target.checked && at >= 0) chosen.splice(at, 1);
+            onChange();
           },
         }),
-        name,
+        el("span", name, SCOPE_HINTS[scope] ? el("span.hint.scope-hint", SCOPE_HINTS[scope]) : ""),
       ),
     ),
   );
@@ -124,7 +141,7 @@ function heldSection(held, reload) {
 }
 
 /** This node as the receiver of another edge's pushes. */
-export function receiverSection(cluster, reload) {
+export function receiverSection(cluster, reload, ownDomains = []) {
   const body = el("div");
   const draft = {
     accepting: cluster.accept !== null && cluster.accept !== undefined,
@@ -148,12 +165,20 @@ export function receiverSection(cluster, reload) {
         : el("p.hint", t("No other edge has pushed to this node.")),
       view.promoted ? notice("info", t("This node was promoted"), t("Its synced settings are edited here, it runs ACME for its domains again, and every push waits for a review.")) : "",
       view.receiving ? scopeStates(view.scopes) : "",
+      view.receiving && view.source
+        ? el("p.hint", ownDomains.length
+            ? t("This node's own domains, which the source never changes: {domains}", { domains: ownDomains.join(", ") })
+            : t("Domains you add on this node stay its own: the source never changes or removes them."))
+        : "",
       view.held ? heldSection(view.held, draw) : "",
-      el(
-        "label.checkbox",
-        el("input", { type: "checkbox", checked: draft.accepting, onchange: (event) => { draft.accepting = event.target.checked; } }),
-        t("Take pushes from another edge (needs a restart and the cluster API with mutual TLS)"),
-      ),
+      // A node that fetches takes its source's settings by that connection, not by an open API.
+      cluster.fetches
+        ? ""
+        : el(
+          "label.checkbox",
+          el("input", { type: "checkbox", checked: draft.accepting, onchange: (event) => { draft.accepting = event.target.checked; } }),
+          t("Take pushes from another edge (needs a restart and the cluster API with mutual TLS)"),
+        ),
       scopePicker(draft.accept, t("Scopes this node takes")),
       field(t("Always kept on this node"), linesInput(draft.local_paths, (values) => { draft.local_paths = values; }, { class: "input mono", rows: 3, placeholder: "domains.*.mode.backends\ndomains[\"homelab.example\"].limits" }),
         t("Config paths, one per line, with * for any domain. They are never taken from a push.")),
@@ -200,29 +225,5 @@ export function receiverSection(cluster, reload) {
     t("Sync from another edge"),
     t("An edge with a panel of its own can take domains, WAF settings and certificates from another, while it keeps its own backends and whatever else you choose."),
     body,
-  );
-}
-
-export function workerScopes(cluster, draft, url) {
-  const scoped = Boolean(draft.peer_scopes[url]);
-  if (!scoped) {
-    return button(t("Choose scopes"), () => {
-      draft.peer_scopes[url] = SCOPES.map(([scope]) => scope).filter((scope) => scope !== "domain_backends");
-      draft.redraw();
-    }, { name: "bx-filter", kind: "quiet" });
-  }
-  const status = (cluster.statuses ?? []).find((entry) => entry.url === url);
-  return el(
-    "div",
-    scopePicker(draft.peer_scopes[url], t("Scopes pushed to {node}", { node: url })),
-    status?.scopes?.length ? scopeStates(status.scopes) : empty(t("Not pushed yet")),
-    el(
-      "div.row-actions",
-      button(t("Preview"), () => previewDialog(url), { name: "bx-show" }),
-      button(t("Push everything"), () => {
-        delete draft.peer_scopes[url];
-        draft.redraw();
-      }, { name: "bx-reset", kind: "quiet" }),
-    ),
   );
 }

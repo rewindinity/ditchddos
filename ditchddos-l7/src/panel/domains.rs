@@ -7,6 +7,7 @@ use super::tokens::TokenGrant;
 use crate::cluster::FileKind;
 use crate::config::{DitchConfig, DomainConfig, normalize_domain};
 use crate::server::admin::{ApiResponse, Refusal, read_body, reply};
+use crate::server::live::LiveConnections;
 use bytes::Bytes;
 use http::header::{CONTENT_SECURITY_POLICY, CONTENT_TYPE, HeaderValue, X_FRAME_OPTIONS};
 use http::{Method, Request, Response, StatusCode, Uri};
@@ -172,6 +173,9 @@ impl Panel {
             }
             (&Method::GET, ["domains", name, "cache"]) => {
                 reply(self.cache_entries(name, req.uri()).await)
+            }
+            (&Method::GET, ["domains", name, "connections"]) => {
+                reply(self.connections(name, req.uri()).await)
             }
             (&Method::GET, ["domains", name, "error-pages", status]) => {
                 self.error_page_preview(name, status).await
@@ -412,6 +416,32 @@ impl Panel {
             });
         }
         Ok(json!({ "domain": domain, "nodes": nodes }))
+    }
+
+    async fn connections(&self, name: &str, uri: &Uri) -> Result<serde_json::Value, Refusal> {
+        let config = self.context.engine.snapshot();
+        let domain = config.domains[find_domain_index(&config, name)?]
+            .domain
+            .clone();
+        let filter = query_param(uri, "filter").unwrap_or_default();
+        let mut nodes = Vec::new();
+        if self.context.local.is_some() {
+            nodes.push(json!({
+                "node": config.node_id,
+                "listing": LiveConnections::listing_off_reactor(domain.clone(), filter.clone()).await,
+            }));
+        }
+        for reply in self.context.manager.connections(&domain, &filter).await {
+            nodes.push(match reply.result {
+                Ok(listing) => json!({ "node": reply.url, "listing": listing }),
+                Err(error) => json!({ "node": reply.url, "error": error }),
+            });
+        }
+        Ok(json!({
+            "domain": domain,
+            "limit": crate::server::live::MAX_CONNECTION_LISTING,
+            "nodes": nodes,
+        }))
     }
 
     async fn error_page_preview(&self, name: &str, status: &str) -> ApiResponse {

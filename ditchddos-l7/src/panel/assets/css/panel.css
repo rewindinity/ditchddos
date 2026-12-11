@@ -3255,3 +3255,596 @@ details pre.mono {
   display: grid;
   gap: 6px;
 }
+
+.cluster-node {
+  display: grid;
+  gap: 8px;
+}
+
+.cluster-node-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.cluster-node-head h3 {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.cluster-node-facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  color: var(--muted);
+}
+
+.cluster-editor {
+  display: grid;
+  gap: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+
+.cluster-domains {
+  display: grid;
+  gap: 6px;
+}
+
+.cluster-domain .scope-picker {
+  margin: 4px 0 6px 24px;
+}
+
+pre.command {
+  margin: 4px 0;
+  padding: 10px;
+  overflow-x: auto;
+  white-space: pre;
+  background: var(--sunken);
+  border-radius: var(--radius);
+}
+.domain-origin { margin-left: 0.5rem; }
+.check-steps { list-style: none; padding: 0; margin: 0; display: grid; gap: 0.5rem; }
+.check-steps li { display: grid; grid-template-columns: 8rem 1fr; gap: 0.75rem; align-items: start; }
+.cluster-domain-node { display: grid; gap: 0.5rem; padding: 0.75rem 0; border-top: 1px solid var(--border); }
+.cluster-domain-node:first-child { border-top: 0; }
+fieldset.locked { border: 0; padding: 0; margin: 0; min-width: 0; }
+fieldset.locked .section-body { opacity: 0.7; }
+.scope-hint { display: block; font-size: 0.8em; }
+
+/* Page tabs: long pages split into tabs that only hide their panes. */
+
+.page-tabs {
+  position: sticky;
+  top: var(--topbar);
+  z-index: 5;
+  margin: 8px 0 6px;
+  background: var(--bg);
+}
+
+.tab-hint {
+  margin: 0 0 18px;
+  max-width: 80ch;
+}
+
+/* The tab's own hint already says what its first group is about. */
+.tab-pane > .group-title:first-child {
+  display: none;
+}
+
+/* Settings most people never change, folded away. */
+
+details.advanced {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--sunken);
+}
+
+details.advanced > summary {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  min-height: 42px;
+  padding: 0 12px;
+  color: var(--text);
+  font-weight: 600;
+  cursor: pointer;
+  list-style: none;
+}
+
+details.advanced > summary::-webkit-details-marker {
+  display: none;
+}
+
+details.advanced > summary::after {
+  content: "";
+  width: 7px;
+  height: 7px;
+  margin-left: auto;
+  border-right: 2px solid var(--muted);
+  border-bottom: 2px solid var(--muted);
+  transform: rotate(45deg);
+  transition: transform 0.15s;
+}
+
+details.advanced[open] > summary::after {
+  transform: rotate(-135deg);
+}
+
+details.advanced > summary .bx {
+  color: var(--muted);
+}
+
+.advanced-body {
+  display: grid;
+  gap: 14px;
+  padding: 4px 14px 16px;
+}
+
+/* The rule action as a menu, its edge coloured by how strict it is. */
+
+.verdict-select {
+  width: auto;
+  min-width: 150px;
+  border-left-width: 4px;
+}
+
+.verdict-select[data-verdict="pass"] {
+  border-left-color: #27a0c4;
+}
+
+.verdict-select[data-verdict="challenge"],
+.verdict-select[data-verdict="js"],
+.verdict-select[data-verdict="captcha"] {
+  border-left-color: #8e6af0;
+}
+
+.verdict-select[data-verdict="drop"] {
+  border-left-color: #cc7f16;
+}
+
+.verdict-select[data-verdict="full-drop"] {
+  border-left-color: #ec4f86;
+}
+
+/* Security level of a domain. */
+
+.level-card {
+  display: grid;
+  gap: 14px;
+  margin-bottom: 18px;
+  padding: 20px 22px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card);
+  background: var(--surface);
+}
+
+.level-head {
+  display: flex;
+  gap: 12px;
+  align-items: flex-start;
+  justify-content: space-between;
+}
+
+.level-head h2 {
+  margin-bottom: 4px;
+}
+
+.level-options {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.level-option {
+  display: grid;
+  gap: 6px;
+  align-content: start;
+  padding: 14px 16px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-card);
+  background: var(--sunken);
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.level-option:hover {
+  border-color: var(--muted);
+}
+
+.level-option[aria-checked="true"] {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
+.level-title {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  font-weight: 700;
+}
+
+.level-title .bx {
+  font-size: 1.2rem;
+  color: var(--accent-text);
+}
+
+.level-badge {
+  margin-left: auto;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-size: 0.75rem;
+  font-weight: 600;
+}
+
+.level-attack {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  align-items: center;
+}
+
+.level-attack .bx {
+  color: var(--warn);
+}
+
+/* Getting started on the overview. */
+
+.checklist-head {
+  display: flex;
+  gap: 12px;
+  align-items: flex-start;
+  justify-content: space-between;
+  margin-bottom: 10px;
+}
+
+.checklist-steps {
+  display: grid;
+  gap: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.checklist-steps li {
+  display: grid;
+  grid-template-columns: 24px minmax(0, 1fr) auto;
+  gap: 12px;
+  align-items: center;
+  padding: 10px 0;
+  border-top: 1px solid var(--border);
+}
+
+.checklist-steps li > .bx {
+  font-size: 1.25rem;
+  color: var(--muted);
+}
+
+.checklist-steps li > div {
+  display: grid;
+  gap: 2px;
+}
+
+.checklist-steps li.done > .bx {
+  color: var(--good);
+}
+
+.checklist-steps li.done strong {
+  color: var(--muted);
+  text-decoration: line-through;
+}
+
+@media (max-width: 1023px) {
+  .level-options {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* A card holds its rows at their own height, so a lone button never stretches to the side text. */
+.section-body {
+  align-content: start;
+}
+
+.section-body > .button,
+.section-body > a.button {
+  align-self: start;
+}
+
+.stack {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+}
+
+.panel > .toggle + *,
+.panel > * + .toggle,
+.panel > .field + * {
+  margin-top: 14px;
+}
+
+.facts dd .status,
+.table td .status {
+  align-items: flex-start;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.facts dd .status .bx {
+  margin-top: 2px;
+}
+
+/* Firewall */
+
+.firewall-stack {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+}
+
+.firewall-stack > .section,
+.firewall-stack > .panel {
+  margin-bottom: 0;
+}
+
+.firewall-state {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.always-open {
+  display: grid;
+  gap: 8px;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--sunken);
+}
+
+.always-open-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.always-open-label {
+  min-width: 40px;
+  color: var(--muted);
+  font-size: 0.8125rem;
+  font-weight: 600;
+}
+
+.port-chip {
+  padding: 2px 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  font-family: var(--mono, ui-monospace, monospace);
+  font-size: 0.8125rem;
+}
+
+.form-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.rule-form {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+}
+
+.rule-form-row {
+  display: grid;
+  grid-template-columns: auto auto minmax(140px, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+
+.rule-form .segmented {
+  justify-self: start;
+}
+
+.source-list {
+  overflow-wrap: anywhere;
+}
+
+/* Phones: every control takes the full width, and nothing pushes the page sideways. */
+@media (max-width: 767px) {
+  .rule-form-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .segmented {
+    flex-wrap: wrap;
+    max-width: 100%;
+  }
+
+  .page-tools > .button,
+  .form-actions > .button,
+  .section-body > .button {
+    flex: 1 1 auto;
+  }
+
+  .table-tools-end {
+    width: 100%;
+  }
+
+  .table-tools-end > .button {
+    flex: 1 1 auto;
+  }
+
+  .dialog {
+    width: calc(100vw - 24px);
+    max-width: none;
+    padding: 18px 16px;
+  }
+
+  .page-tabs {
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .page-tabs button {
+    flex: none;
+  }
+
+  .field-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .section-body .input,
+  .section-body select.input {
+    max-width: 100%;
+  }
+}
+
+.dialog:has(.rule-form) {
+  width: min(680px, calc(100vw - 24px));
+}
+
+/* Views fill a card through a plain wrapper; it keeps the card's rhythm. */
+.section-body > div:not([class]),
+.panel > div:not([class]) {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+}
+
+/* Phones: a table becomes one card per row, each value under its column's name. */
+@media (max-width: 767px) {
+  .table-frame.table-cards {
+    overflow: visible;
+  }
+
+  .table-cards .table,
+  .table-cards .table tbody,
+  .table-cards .table tr,
+  .table-cards .table td {
+    display: block;
+    width: 100%;
+  }
+
+  .table-cards .table thead {
+    display: none;
+  }
+
+  .table-cards .table tbody tr {
+    margin-bottom: 10px;
+    padding: 10px 14px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--sunken);
+  }
+
+  .table-cards .table tbody tr:last-child {
+    margin-bottom: 0;
+  }
+
+  .table-cards .table td,
+  .table-cards .table tbody tr:last-child td {
+    display: grid;
+    grid-template-columns: minmax(88px, 34%) minmax(0, 1fr);
+    gap: 10px;
+    align-items: start;
+    padding: 6px 0;
+    border: 0;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .table-cards .table td::before {
+    content: attr(data-label);
+    color: var(--muted);
+    font-size: 0.8125rem;
+    font-weight: 600;
+  }
+
+  .table-cards .table td:not([data-label]) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .table-cards .table td:not([data-label])::before {
+    content: none;
+  }
+
+  .table-cards .table td:empty {
+    display: none;
+  }
+
+  .table-cards .row-actions {
+    justify-content: flex-start;
+  }
+
+  .table-cards .table tbody tr:hover td {
+    background: none;
+  }
+
+  .table-tools > * {
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .search {
+    flex-basis: 100%;
+  }
+}
+
+@media (max-width: 767px) {
+  .emergency-controls,
+  .emergency > * {
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .emergency-controls .input,
+  select.input {
+    max-width: 100%;
+  }
+
+  .emergency-controls .input {
+    flex: 1 1 100%;
+  }
+}
+
+.facts div {
+  align-content: start;
+}
+
+.facts dd {
+  align-content: start;
+}
+
+@media (max-width: 767px) {
+  .table-cards .table td {
+    justify-items: start;
+  }
+
+  .table-cards .table td > .row-actions {
+    flex-wrap: nowrap;
+  }
+}
+
+@media (max-width: 767px) {
+  .table-cards .table td > * {
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .ua-cell .input {
+    min-width: 0;
+    flex: 1 1 140px;
+  }
+}
+.matrix-cell { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; }
+.cluster-editor .table-frame { margin: 4px 0; }
+.matrix-later select { min-width: min(14rem, 100%); max-width: 100%; }
+.matrix-frame { min-width: 0; }

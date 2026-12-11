@@ -198,6 +198,13 @@ fn run_cluster(args: &CliArgs, action: &ditchddos_l7::cli::ClusterCommand) -> Ex
 
     let path = args.config_path();
     let layout = DirectoryLayout::with_config_path(args.base_dir(), &path);
+    match action {
+        ClusterCommand::Join { token } => return run_cluster_join(&layout, token.as_deref()),
+        ClusterCommand::Leave { remove_domains } => {
+            return run_cluster_leave(&layout, *remove_domains);
+        }
+        _ => {}
+    }
     let file = layout.cluster_sync_file();
     let mut state = SyncState::load(&file);
     let promoted = match action {
@@ -220,7 +227,9 @@ fn run_cluster(args: &CliArgs, action: &ditchddos_l7::cli::ClusterCommand) -> Ex
             return ExitCode::SUCCESS;
         }
         ClusterCommand::Promote => true,
-        ClusterCommand::Demote => false,
+        ClusterCommand::Demote | ClusterCommand::Join { .. } | ClusterCommand::Leave { .. } => {
+            false
+        }
     };
     state.promoted = promoted;
     match state.save(&file) {
@@ -233,6 +242,146 @@ fn run_cluster(args: &CliArgs, action: &ditchddos_l7::cli::ClusterCommand) -> Ex
         }
         Err(err) => {
             eprintln!("{}: {err}", file.display());
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_cluster_join(layout: &DirectoryLayout, token: Option<&str>) -> ExitCode {
+    use ditchddos_l7::cluster::join::{self, JoinToken};
+    use std::io::Read as _;
+
+    let raw = match token {
+        Some(token) => token.to_owned(),
+        None => {
+            let mut text = String::new();
+            if let Err(err) = std::io::stdin().take(1 << 20).read_to_string(&mut text) {
+                eprintln!("cannot read the join token: {err}");
+                return ExitCode::FAILURE;
+            }
+            text
+        }
+    };
+    let outcome = (|| {
+        let token = JoinToken::decode(&raw, ditchddos_l7::challenge::unix_now())?;
+        let path = layout.config_file();
+        let mut config = if path.exists() {
+            ConfigEngine::read_file(path).map_err(|err| err.to_string())?
+        } else {
+            return Err(format!(
+                "`{}` does not exist: install and set up this node first",
+                path.display()
+            ));
+        };
+        layout.ensure_directories().map_err(|err| err.to_string())?;
+        let joined = join::apply(&mut config, layout.base_dir(), &token)?;
+        ditchddos_l7::config_check::validate_config(&config)?;
+        ConfigEngine::write_file(path, &config).map_err(|err| err.to_string())?;
+        if config.database_config_url.is_some() {
+            eprintln!(
+                "This node reads its configuration from PostgreSQL: save the cluster section there \
+                 too, or the next start restores the old one."
+            );
+        }
+        Ok((joined, config.setup_completed))
+    })();
+    match outcome {
+        Ok((joined, set_up)) => {
+            match &joined.fetches_from {
+                Some(url) => println!(
+                    "This node now fetches from {} at {url}; it opens no port of its own.",
+                    joined.source
+                ),
+                None => println!(
+                    "This node now takes pushes from {} on {}.",
+                    joined.source, joined.bind
+                ),
+            }
+            if let Some(id) = &joined.renamed_to {
+                println!(
+                    "Its node id was {}'s own, so it is now `{id}`.",
+                    joined.source
+                );
+            }
+            if joined.accept_set {
+                println!(
+                    "It takes every scope; the panel of {} chooses what it sends.",
+                    joined.source
+                );
+            }
+            println!("Domains added on this node stay its own.");
+            if !set_up {
+                println!("Finish the first-run setup of this node as well.");
+            }
+            println!("Restart the service to apply it: sudo systemctl restart ditchddos");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("cluster join: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_cluster_leave(layout: &DirectoryLayout, remove_domains: bool) -> ExitCode {
+    use ditchddos_l7::cluster::join;
+    use ditchddos_l7::cluster::scopes::SyncState;
+
+    let outcome = (|| {
+        let path = layout.config_file();
+        let mut config = ConfigEngine::read_file(path).map_err(|err| err.to_string())?;
+        let state_file = layout.cluster_sync_file();
+        let state = SyncState::load(&state_file);
+        let left = join::leave(&mut config, layout.base_dir(), &state, remove_domains)?;
+        ditchddos_l7::config_check::validate_config(&config)?;
+        ConfigEngine::write_file(path, &config).map_err(|err| err.to_string())?;
+        match std::fs::remove_file(&state_file) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(format!("{}: {err}", state_file.display())),
+        }
+        let waf_only = config
+            .role
+            .as_ref()
+            .is_some_and(|role| role.mode == ditchddos_l7::config::RoleMode::WafOnly);
+        Ok((left, waf_only, config.database_config_url.is_some()))
+    })();
+    match outcome {
+        Ok((left, waf_only, in_database)) => {
+            match &left.source {
+                Some(source) => println!("This node no longer takes pushes from {source}."),
+                None => println!("This node no longer takes pushes."),
+            }
+            if !left.domains.is_empty() {
+                let verb = if left.removed {
+                    "Removed"
+                } else {
+                    "Kept as this node's own"
+                };
+                println!("{verb}: {}", left.domains.join(", "));
+            }
+            if left.deleted_files {
+                println!("Deleted the join certificate.");
+            }
+            println!("ACME renews this node's certificates itself again.");
+            println!(
+                "Remove the node in the panel of its source as well (Administration → Clusters)."
+            );
+            if waf_only {
+                println!(
+                    "This node runs as waf-only, without a panel: set `role.mode` to `all` to manage it here."
+                );
+            }
+            if in_database {
+                eprintln!(
+                    "This node reads its configuration from PostgreSQL: save the cluster section there too."
+                );
+            }
+            println!("Restart the service to apply it: sudo systemctl restart ditchddos");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("cluster leave: {err}");
             ExitCode::FAILURE
         }
     }

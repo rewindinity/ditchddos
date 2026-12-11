@@ -9,8 +9,10 @@ import * as activity from "./views/activity.js";
 import * as analytics from "./views/analytics.js";
 import * as backup from "./views/backup.js";
 import * as certificates from "./views/certificates.js";
+import * as clusters from "./views/clusters.js";
 import * as domainCache from "./views/domain/cache.js";
 import * as domainChallenge from "./views/domain/challenge.js";
+import * as domainConnections from "./views/domain/connections.js";
 import * as domainApi from "./views/domain/api.js";
 import { domainHref } from "./views/domain/common.js";
 import * as domainEdge from "./views/domain/edge.js";
@@ -30,6 +32,7 @@ import * as settings from "./views/settings.js";
 import * as threats from "./views/threats.js";
 import { isActive } from "./views/underattack.js";
 import * as simulation from "./views/simulation.js";
+import { loadNodeNames } from "./nodes.js";
 
 const BADGE_REFRESH_MS = 30_000;
 
@@ -39,43 +42,47 @@ const GLOBAL_NAV = [
     ["overview", t("Overview"), "bx-grid-alt", overview],
     ["domains", t("Domains"), "bx-globe", domains],
   ]],
-  [t("Protection"), [
+  [t("Security"), [
+    ["xdp", t("Network firewall"), "bx-chip", firewall],
     ["ipsets", t("IP sets"), "bx-network-chart", ipsets],
     ["threats", t("Threat database"), "bx-shield-x", threats],
-    ["xdp", t("XDP filtering"), "bx-chip", firewall],
-    ["certificates", t("SSL certificates"), "bx-lock-alt", certificates],
     ["check", t("Check protection"), "bx-test-tube", simulation],
   ]],
-  [t("Insights"), [
+  [t("Analytics"), [
     ["analytics", t("Analytics & logs"), "bx-line-chart", analytics],
     ["reports", t("DDoS reports"), "bx-target-lock", reports],
     ["activity", t("Activity"), "bx-history", activity],
   ]],
-  [t("Administration"), [
+  [t("System"), [
+    ["certificates", t("SSL certificates"), "bx-lock-alt", certificates],
+    ["clusters", t("Clusters"), "bx-sitemap", clusters],
     ["notifications", t("Notifications"), "bx-bell", notifications],
     ["backup", t("Backup"), "bx-archive", backup],
     ["settings", t("Settings"), "bx-cog", settings],
-    ["account", t("Account"), "bx-user", account],
   ]],
 ];
+
+// Reached from the user menu in the top bar rather than the sidebar.
+const GLOBAL_HIDDEN = [["account", t("Account"), "bx-user", account]];
 
 const DOMAIN_NAV = [
   [null, [
     ["overview", t("Overview"), "bx-grid-alt", domainOverview],
   ]],
-  [t("Traffic"), [
-    ["endpoint", t("Endpoint"), "bx-server", domainEndpoint],
-    ["ssl", "SSL/TLS", "bx-lock-alt", domainSsl],
-    ["cache", t("Cache & uptime"), "bx-layer", domainCache],
-  ]],
   [t("Security"), [
     ["waf", t("WAF rules"), "bx-shield-quarter", domainWaf],
-    ["challenge", t("Captcha & PoW"), "bx-key", domainChallenge],
+    ["challenge", t("Challenges"), "bx-key", domainChallenge],
     ["api", t("API protection"), "bx-code-curly", domainApi],
+  ]],
+  [t("Traffic"), [
+    ["endpoint", t("Origin"), "bx-server", domainEndpoint],
+    ["ssl", "SSL/TLS", "bx-lock-alt", domainSsl],
+    ["cache", t("Caching"), "bx-layer", domainCache],
     ["edge", t("CORS & headers"), "bx-transfer-alt", domainEdge],
   ]],
-  [t("Insights"), [
+  [t("Analytics"), [
     ["logs", t("Logs"), "bx-list-ul", domainLogs],
+    ["connections", t("Connections"), "bx-network-chart", domainConnections],
   ]],
   [t("Domain"), [
     ["settings", t("Settings"), "bx-cog", domainSettings],
@@ -87,8 +94,9 @@ const GLOBAL_AREAS = {
   overview: "stats", domains: "domains", ipsets: "datasets", threats: "threats", xdp: "xdp",
   certificates: "certificates", check: "simulation", analytics: "stats", reports: "reports",
   activity: "activity", notifications: "notifications", backup: "backup", settings: "settings",
+  clusters: "system",
 };
-const DOMAIN_AREAS = { ssl: "certificates", cache: "cache", logs: "stats" };
+const DOMAIN_AREAS = { ssl: "certificates", cache: "cache", logs: "stats", connections: "stats" };
 
 function reaches(context, key) {
   const user = frame?.session.user;
@@ -106,7 +114,7 @@ function reachable(nav, context) {
 }
 
 const flat = (nav) => nav.flatMap(([, items]) => items);
-const GLOBAL_VIEWS = flat(GLOBAL_NAV);
+const GLOBAL_VIEWS = [...flat(GLOBAL_NAV), ...GLOBAL_HIDDEN];
 const DOMAIN_VIEWS = flat(DOMAIN_NAV);
 
 // Addresses from before the domain context existed still land where they meant.
@@ -575,7 +583,7 @@ async function start() {
   currentHash = location.hash;
   if (session.user) keepInBrowser();
   else api.account().then((info) => adopt(info.appearance)).catch(() => {});
-  await loadDomainNames();
+  await Promise.all([loadDomainNames(), loadNodeNames()]);
   refreshUnderAttack();
   await route();
 }

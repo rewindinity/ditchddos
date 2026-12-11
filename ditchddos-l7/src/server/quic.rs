@@ -165,7 +165,7 @@ async fn serve_quic_connection(
     drop(handshake);
 
     let config = shared.config_engine.snapshot();
-    let _slot = match shared.limiter.admit_quic(
+    let mut slot = match shared.limiter.admit_quic(
         peer_addr.ip(),
         &config.listeners,
         shared.resolver.is_trusted(&config, peer_addr.ip()),
@@ -180,21 +180,23 @@ async fn serve_quic_connection(
 
     let _open = metrics().open_connection(Protocol::Http3);
 
-    let (sni, alpn, ja4) = match quic_conn
+    let (sni, alpn, ja4, key_exchange) = match quic_conn
         .handshake_data()
         .and_then(|any| any.downcast::<QuicHandshakeMetadata>().ok())
     {
         Some(meta) => {
-            if let Some(group) = meta.key_exchange {
-                metrics().tls_handshake(true, KeyExchange::from_group(group));
+            let key_exchange = meta.key_exchange.map(KeyExchange::from_group);
+            if let Some(key_exchange) = key_exchange {
+                metrics().tls_handshake(true, key_exchange);
             }
             (
                 meta.server_name,
                 meta.protocol.as_deref().map(NegotiatedAlpn::from_bytes),
                 meta.ja4,
+                key_exchange,
             )
         }
-        None => (None, Some(NegotiatedAlpn::Http3), None),
+        None => (None, Some(NegotiatedAlpn::Http3), None, None),
     };
 
     let head_limit = config.listeners.http2.max_header_list_size;
@@ -204,9 +206,24 @@ async fn serve_quic_connection(
     }
     drop(config);
 
-    let conn_meta = Arc::new(ConnectionMetadata::quic(
-        peer_addr, local_addr, sni, alpn, ja4,
-    ));
+    let conn_meta = Arc::new(
+        ConnectionMetadata::quic(peer_addr, local_addr, sni, alpn, ja4)
+            .with_key_exchange(key_exchange),
+    );
+    let handshake_domain = conn_meta.sni().and_then(|sni| {
+        let config = shared.config_engine.load();
+        shared
+            .config_engine
+            .find_domain(&config, &crate::config::normalize_domain(sni))
+            .map(|domain| domain.domain.clone())
+    });
+    let live_guard = crate::server::live::registry().open(
+        &conn_meta,
+        handshake_domain,
+        crate::server::live::Counters::Quic(quic_conn.clone()),
+    );
+    let live = live_guard.connection();
+    slot.hold(live_guard);
 
     // The same head limit as HTTP/2: decoded by h3 itself, and on the encoded frame, with room
     // for QPACK's overhead, before h3 buffers it.
@@ -235,9 +252,10 @@ async fn serve_quic_connection(
                     Ok(Some(resolver)) => {
                         let meta = Arc::clone(&conn_meta);
                         let shared = shared.clone();
+                        let live = Arc::clone(&live);
 
                         tokio::spawn(async move {
-                            if let Err(err) = handle_h3_request(resolver, meta, shared).await {
+                            if let Err(err) = handle_h3_request(resolver, meta, live, shared).await {
                                 trace!(%peer_addr, error = ?err, "HTTP/3 request stream ended with error");
                             }
                         });
@@ -256,8 +274,10 @@ async fn serve_quic_connection(
 async fn handle_h3_request(
     resolver: h3::server::RequestResolver<LimitedConnection, Bytes>,
     conn_meta: Arc<ConnectionMetadata>,
+    live: Arc<crate::server::live::LiveConnection>,
     shared: Arc<Listening>,
 ) -> Result<(), h3::error::StreamError> {
+    let _request = live.begin_quic_request();
     let header_timeout = Duration::from_secs(
         shared
             .config_engine
@@ -282,7 +302,7 @@ async fn handle_h3_request(
     let body: ReqBody = H3RecvBody::new(recv_stream).boxed();
     let req = Request::from_parts(parts, body);
 
-    let (response, limits) = dispatch_request(req, conn_meta, &shared).await;
+    let (response, limits) = dispatch_request(req, conn_meta, &live, &shared).await;
 
     let (mut resp_parts, resp_body) = response.into_parts();
     resp_parts.version = Version::HTTP_3;
