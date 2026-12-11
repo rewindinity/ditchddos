@@ -201,6 +201,7 @@ export const api = {
     request("DELETE", `cluster/nodes?node=${encodeURIComponent(node)}${disconnect ? `&disconnect=${disconnect}` : ""}`),
   rotateClusterCa: (force) => request("POST", `cluster/rotate-ca${force ? "?force=1" : ""}`),
   clusterSyncNow: () => request("POST", "cluster/sync-now"),
+  clusterSyncNode: (node) => request("POST", `cluster/sync-now?node=${encodeURIComponent(node)}`),
   checkClusterNode: (node) => request("POST", `cluster/nodes/check?node=${encodeURIComponent(node)}`),
   rotateClusterNodeKey: (node) => request("POST", `cluster/nodes/rotate-key?node=${encodeURIComponent(node)}`),
   syncState: () => request("GET", "cluster/sync"),

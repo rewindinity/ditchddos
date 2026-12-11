@@ -33,6 +33,8 @@ struct RoundTarget {
     config_json: Bytes,
     fingerprint: String,
     domains: usize,
+    /// The domains a node that takes the whole configuration gets.
+    shared_domains: Vec<String>,
     /// What a scoped push sends: the shared config, with the alert channels it otherwise leaves out.
     scoped_config: Arc<DitchConfig>,
     scoped_json: Bytes,
@@ -211,6 +213,14 @@ fn without_local_domains(mut shared: DitchConfig, config: &DitchConfig) -> Ditch
     shared
 }
 
+fn domain_names(config: &DitchConfig) -> Vec<String> {
+    config
+        .domains
+        .iter()
+        .map(|domain| normalize_domain(&domain.domain).into_owned())
+        .collect()
+}
+
 fn unix_secs(time: SystemTime) -> u64 {
     time.duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs())
@@ -249,6 +259,31 @@ impl ClusterManager {
 
     /// Runs one round against every configured worker and returns where they ended up.
     pub async fn sync_now(&self) -> Vec<NodeStatus> {
+        self.round(None).await
+    }
+
+    /// Runs a round against `url` alone and returns where it ended up, or `None` when it is no
+    /// node of this cluster.
+    pub async fn sync_node_now(&self, url: &str) -> Option<NodeStatus> {
+        if !self
+            .inner
+            .engine
+            .load()
+            .cluster
+            .worker_nodes
+            .iter()
+            .any(|node| node == url)
+        {
+            return None;
+        }
+        self.round(Some(url))
+            .await
+            .into_iter()
+            .find(|status| status.url == url)
+    }
+
+    async fn round(&self, only: Option<&str>) -> Vec<NodeStatus> {
+        let _round = self.inner.round.lock().await;
         let config = self.inner.engine.snapshot();
         self.forget_removed_nodes(&config);
         self.ensure_pull_server(&config).await;
@@ -269,12 +304,16 @@ impl ClusterManager {
                     .cluster
                     .worker_nodes
                     .iter()
+                    .filter(|url| only.is_none_or(|only| only == url.as_str()))
                     .map(|url| self.sync_and_record(&client, url, &target));
                 join_all(rounds).await;
             }
             Err(err) => {
                 warn!(%err, "Cluster sync could not start");
                 for url in &config.cluster.worker_nodes {
+                    if only.is_some_and(|only| only != url) {
+                        continue;
+                    }
                     self.record(url, Err(&err));
                 }
             }
@@ -320,6 +359,7 @@ impl ClusterManager {
             .map_err(ClusterError::Serialize)?
             .into();
         let fingerprint = shared_fingerprint(&shared).map_err(ClusterError::Serialize)?;
+        let shared_domains = domain_names(&shared);
         let mut scoped = shared;
         scoped.notifications.clone_from(&config.notifications);
         scoped.reports.clone_from(&config.reports);
@@ -331,6 +371,7 @@ impl ClusterManager {
             config_json,
             fingerprint,
             domains: config.domains.len(),
+            shared_domains,
             scoped_json: serde_json::to_vec(&scoped)
                 .map_err(ClusterError::Serialize)?
                 .into(),
@@ -514,6 +555,11 @@ impl ClusterManager {
                 scopes: synced.scopes.clone(),
                 tls_expires_unix: synced.state.tls_expires_unix,
                 fetches_feeds: synced.state.fetches_feeds,
+                synced_domains: if synced.in_sync {
+                    Some(synced.domains.clone())
+                } else {
+                    previous.and_then(|status| status.synced_domains.clone())
+                },
             },
             Err(err) => NodeStatus {
                 url: url.to_owned(),
@@ -532,6 +578,7 @@ impl ClusterManager {
                     .unwrap_or_default(),
                 tls_expires_unix: previous.and_then(|status| status.tls_expires_unix),
                 fetches_feeds: previous.is_some_and(|status| status.fetches_feeds),
+                synced_domains: previous.and_then(|status| status.synced_domains.clone()),
             },
         };
 
@@ -640,6 +687,7 @@ impl ClusterManager {
             && plan_for(&state.files).is_applied();
         Ok(Synced {
             state,
+            domains: target.shared_domains.clone(),
             in_sync,
             warnings,
             refused: refused.0,
@@ -777,6 +825,11 @@ impl ClusterManager {
                 .all(|status| matches!(status.state, "in_sync" | "excluded"));
         Ok(Synced {
             state,
+            domains: if effective.contains(&SyncScope::Domains) {
+                domain_names(&push.config)
+            } else {
+                Vec::new()
+            },
             in_sync,
             warnings,
             refused: refused.0,
@@ -812,6 +865,8 @@ impl ClusterManager {
 
 struct Synced {
     state: NodeState,
+    /// The domains this round's push carried.
+    domains: Vec<String>,
     in_sync: bool,
     warnings: Vec<String>,
     refused: Vec<String>,

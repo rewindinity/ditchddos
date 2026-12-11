@@ -226,6 +226,13 @@ impl PullServer {
                         }
                     },
                 };
+                if !crate::panel::network_allows(
+                    &engine.load().cluster.allowed_networks,
+                    peer.ip().to_canonical(),
+                ) {
+                    debug!(%peer, "A connection from outside cluster.allowed_networks");
+                    continue;
+                }
                 let Ok(permit) = Arc::clone(&handshakes).try_acquire_owned() else {
                     continue;
                 };

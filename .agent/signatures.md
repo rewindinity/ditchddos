@@ -276,9 +276,9 @@ L59 impl JoinToken
 L96 fn node_url(address: &str, port: Option<u16>) -> Result<(String, String), String>
 L127 fn bind_for(url: &str) -> String
 L142 struct Joined
-L156 fn apply(config: &mut DitchConfig, base: &Path, token: &JoinToken) -> Result<Joined, String>
-L192 struct Left
-L207 fn leave(config: &mut DitchConfig, base: &Path, state: &super::scopes::SyncState, remove_domains: bool) -> Result<Left, String>
+L158 fn apply(config: &mut DitchConfig, base: &Path, token: &JoinToken) -> Result<Joined, String>
+L225 struct Left
+L240 fn leave(config: &mut DitchConfig, base: &Path, state: &super::scopes::SyncState, remove_domains: bool) -> Result<Left, String>
 
 ### ditchddos-l7/src/cluster/manager/calls.rs
 L22 struct CaRotation
@@ -318,23 +318,24 @@ L30 impl ClusterManager
 
 ### ditchddos-l7/src/cluster/manager/mod.rs
 L18 struct NodeStatus
-L41 struct ScopeStatus
-L48 struct NodeReply<T>
-L79 struct ClusterManager
-L83 impl ClusterManager
-  L85 fn new(engine: ConfigEngine, layout: DirectoryLayout) -> Self
-  L199 fn pull_connected(&self, name: &str) -> Option<(u64, std::net::IpAddr)>
-  L207 fn request_sync(&self)
-  L212 fn statuses(&self) -> Vec<NodeStatus>
-  L220 fn spawn(&self) -> ClusterService
-L229 struct ClusterService
-L234 impl ClusterService
-  L235 async fn shutdown(self)
+L44 struct ScopeStatus
+L51 struct NodeReply<T>
+L84 struct ClusterManager
+L88 impl ClusterManager
+  L90 fn new(engine: ConfigEngine, layout: DirectoryLayout) -> Self
+  L205 fn pull_connected(&self, name: &str) -> Option<(u64, std::net::IpAddr)>
+  L213 fn request_sync(&self)
+  L218 fn statuses(&self) -> Vec<NodeStatus>
+  L226 fn spawn(&self) -> ClusterService
+L235 struct ClusterService
+L240 impl ClusterService
+  L241 async fn shutdown(self)
 
 ### ditchddos-l7/src/cluster/manager/sync.rs
-L219 impl ClusterManager
-  L251 async fn sync_now(&self) -> Vec<NodeStatus>
-  L789 fn preview(&self, url: &str) -> Option<BTreeMap<SyncScope, serde_json::Value>>
+L229 impl ClusterManager
+  L261 async fn sync_now(&self) -> Vec<NodeStatus>
+  L267 async fn sync_node_now(&self, url: &str) -> Option<NodeStatus>
+  L842 fn preview(&self, url: &str) -> Option<BTreeMap<SyncScope, serde_json::Value>>
 
 ### ditchddos-l7/src/cluster/mod.rs
 L27 enum ClusterError
@@ -395,10 +396,10 @@ L63 impl Tunnels
 L177 (crate) struct PullServer
 L186 impl PullServer
   L187 (crate) async fn start(bind: &str, tls: rustls::ServerConfig, engine: ConfigEngine, tunnels: Arc<Tunnels>, returned: Arc<dyn Fn() + Send + Sync>) -> Result<Self, ClusterError>
-  L283 (crate) fn bind(&self) -> &str
-  L288 (crate) fn replace(&self, tls: rustls::ServerConfig)
-  L295 (crate) async fn stop(self)
-L352 (crate) fn spawn_dialer<H, F>(engine: ConfigEngine, base_dir: PathBuf, handler: H, shutdown: watch::Receiver<bool>) -> Vec<JoinHandle<()>> where H: Fn(Request<Incoming>, SocketAddr) -> F + Clone + Send + Sync + 'static, F: Future<Output = ApiResponse> + Send + 'static,
+  L290 (crate) fn bind(&self) -> &str
+  L295 (crate) fn replace(&self, tls: rustls::ServerConfig)
+  L302 (crate) async fn stop(self)
+L359 (crate) fn spawn_dialer<H, F>(engine: ConfigEngine, base_dir: PathBuf, handler: H, shutdown: watch::Receiver<bool>) -> Vec<JoinHandle<()>> where H: Fn(Request<Incoming>, SocketAddr) -> F + Clone + Send + Sync + 'static, F: Future<Output = ApiResponse> + Send + 'static,
 
 ### ditchddos-l7/src/cluster/wire.rs
 L12 struct FileDigest
@@ -418,13 +419,13 @@ L112 impl XdpNodeStatus
 L125 struct ApiKeyChange
 L131 struct XdpDrops
 L135 (crate) fn sha256_hex(bytes: &[u8]) -> String
-L148 fn shared_config(config: &DitchConfig) -> DitchConfig
-L182 fn config_fingerprint(config: &DitchConfig) -> Result<String, serde_json::Error>
-L187 (crate) fn shared_fingerprint(shared: &DitchConfig) -> Result<String, serde_json::Error>
-L313 const FEATURE_CA_ROTATION: &str
-L316 const FEATURE_LEAVE: &str
-L321 struct LeaveRequest
-L328 struct FeedsMode
+L149 fn shared_config(config: &DitchConfig) -> DitchConfig
+L206 fn config_fingerprint(config: &DitchConfig) -> Result<String, serde_json::Error>
+L211 (crate) fn shared_fingerprint(shared: &DitchConfig) -> Result<String, serde_json::Error>
+L361 const FEATURE_CA_ROTATION: &str
+L364 const FEATURE_LEAVE: &str
+L369 struct LeaveRequest
+L376 struct FeedsMode
 
 ### ditchddos-l7/src/cluster/worker/admission.rs
 L109 impl Admission for WorkerAdmission
@@ -2005,6 +2006,7 @@ L26 (crate) fn validate_panel_secrets(panel: &PanelConfig) -> Result<(), String>
 
 ### ditchddos-l7/src/panel/api.rs
 L31 (crate) const CONTENT_POLICY: &str
+L280 (crate) fn certificate_file_stem(domain: &str) -> String
 
 ### ditchddos-l7/src/panel/assets.rs
 L6 (crate) struct Asset
@@ -3645,10 +3647,10 @@ L27 function bytes(value)
 L39 function duration(seconds)
 L47 function clock(unixSeconds)
 L51 function dateTime(unixSeconds)
-L57 function ago(unixSeconds)
-L64 function rangeName(hours)
-L70 function inRange(hours)
-L91 const layerName(layer)
+L59 function ago(unixSeconds)
+L66 function rangeName(hours)
+L72 function inRange(hours)
+L93 const layerName(layer)
 
 ### ditchddos-l7/src/panel/assets/js/i18n.js
 L37 const LANGUAGES
@@ -3738,10 +3740,10 @@ L468 function typeToConfirm({ title, body, name, action })
 L508 const VERDICTS
 L526 function verdictControl(rule, onChange, label, { defaultBanSecs, allow = VERDICTS.map(([value]) => value) } = {})
 L584 function paneTabs(items, current)
-L627 function advanced(summary, ...content)
-L631 function matrixRow(name, hint, control)
-L635 function infoDialog(title, ...content)
-L653 const pageLanguageOptions()
+L628 function advanced(summary, ...content)
+L632 function matrixRow(name, hint, control)
+L636 function infoDialog(title, ...content)
+L654 const pageLanguageOptions()
 
 ### ditchddos-l7/src/panel/assets/js/views/account.js
 L653 async function render(root)
@@ -3768,8 +3770,8 @@ L184 async function render(root)
 
 ### ditchddos-l7/src/panel/assets/js/views/clusters.js
 L12 const DOMAIN_SCOPES
-L505 async function render(root)
-L561 function domainClusterSection(name)
+L876 async function render(root, params = [])
+L955 function domainClusterSection(name)
 
 ### ditchddos-l7/src/panel/assets/js/views/domain/api.js
 L41 async function render(root, { domain: name })
@@ -3852,7 +3854,7 @@ L688 async function render(root, { domain: name, params })
 
 ### ditchddos-l7/src/panel/assets/js/views/domains.js
 L54 function addDomain()
-L133 async function render(root, [action])
+L175 async function render(root, [action])
 
 ### ditchddos-l7/src/panel/assets/js/views/edgesync.js
 L7 const SCOPES
@@ -4171,7 +4173,7 @@ L3258 int main(int argc, char **argv)
 - ditchddos-l7/tests/clearance_cookie.rs: 24
 - ditchddos-l7/tests/client_address.rs: 11
 - ditchddos-l7/tests/cluster_nodes.rs: 5
-- ditchddos-l7/tests/cluster_sync.rs: 76
+- ditchddos-l7/tests/cluster_sync.rs: 77
 - ditchddos-l7/tests/config_database.rs: 1, 2 ignored
 - ditchddos-l7/tests/connection_limits.rs: 14
 - ditchddos-l7/tests/crs_rules.rs: 2

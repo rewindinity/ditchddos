@@ -171,11 +171,14 @@ export function receiverSection(cluster, reload, ownDomains = []) {
             : t("Domains you add on this node stay its own: the source never changes or removes them."))
         : "",
       view.held ? heldSection(view.held, draw) : "",
-      el(
-        "label.checkbox",
-        el("input", { type: "checkbox", checked: draft.accepting, onchange: (event) => { draft.accepting = event.target.checked; } }),
-        t("Take pushes from another edge (needs a restart and the cluster API with mutual TLS)"),
-      ),
+      // A node that fetches takes its source's settings by that connection, not by an open API.
+      cluster.fetches
+        ? ""
+        : el(
+          "label.checkbox",
+          el("input", { type: "checkbox", checked: draft.accepting, onchange: (event) => { draft.accepting = event.target.checked; } }),
+          t("Take pushes from another edge (needs a restart and the cluster API with mutual TLS)"),
+        ),
       scopePicker(draft.accept, t("Scopes this node takes")),
       field(t("Always kept on this node"), linesInput(draft.local_paths, (values) => { draft.local_paths = values; }, { class: "input mono", rows: 3, placeholder: "domains.*.mode.backends\ndomains[\"homelab.example\"].limits" }),
         t("Config paths, one per line, with * for any domain. They are never taken from a push.")),

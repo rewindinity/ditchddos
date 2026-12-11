@@ -93,15 +93,15 @@ DELETE  /api/presets/manual -> flush_manual (bans.rs L361)
 DELETE  /api/presets/{preset} -> flush_preset (bans.rs L362)
 GET     /api/certificates -> certificates (certificates.rs L289)
 GET     /api/tls -> certificate_overview (certificates.rs L290)
-GET     /api/cluster -> cluster_overview (cluster.rs L667)
-POST    /api/cluster/nodes -> add_cluster_node (cluster.rs L668)
-PUT     /api/cluster/nodes -> update_cluster_node (cluster.rs L672)
-DELETE  /api/cluster/nodes -> remove_cluster_node (cluster.rs L676)
-POST    /api/cluster/sync-now -> cluster_sync_now (cluster.rs L685)
-PUT     /api/cluster/local-domains -> set_local_domain (cluster.rs L686)
-POST    /api/cluster/rotate-ca -> rotate_cluster_ca (cluster.rs L690)
-POST    /api/cluster/nodes/check -> check_cluster_node (cluster.rs L694)
-POST    /api/cluster/nodes/rotate-key -> rotate_cluster_node_key (cluster.rs L698)
+GET     /api/cluster -> cluster_overview (cluster.rs L682)
+POST    /api/cluster/nodes -> add_cluster_node (cluster.rs L683)
+PUT     /api/cluster/nodes -> update_cluster_node (cluster.rs L687)
+DELETE  /api/cluster/nodes -> remove_cluster_node (cluster.rs L691)
+POST    /api/cluster/sync-now -> cluster_sync_now (cluster.rs L700)
+PUT     /api/cluster/local-domains -> set_local_domain (cluster.rs L704)
+POST    /api/cluster/rotate-ca -> rotate_cluster_ca (cluster.rs L708)
+POST    /api/cluster/nodes/check -> check_cluster_node (cluster.rs L712)
+POST    /api/cluster/nodes/rotate-key -> rotate_cluster_node_key (cluster.rs L716)
 GET     /api/domains -> domains (domains.rs L166)
 GET     /api/domains/{name} -> domain (domains.rs L167)
 POST    /api/domains -> create_domain (domains.rs L168)
@@ -480,8 +480,8 @@ Root is `DitchConfig`. Fields are `name: Type`; `[rename_all=...]` etc. are serd
 - struct XdpNodeStatus (L102): {node_id: String, status: XdpStatus, limits_managed: bool, node_limits: Option<XdpLimitsOverride>}
 - struct ApiKeyChange (L124): {api_key: String}
 - struct XdpDrops (L130): {dropped: Option<Vec<PresetCount>>}
-- struct LeaveRequest (L319): {remove_domains: bool}
-- struct FeedsMode (L326): {fetch: bool}
+- struct LeaveRequest (L367): {remove_domains: bool}
+- struct FeedsMode (L374): {fetch: bool}
 
 ## On-disk layout (ditchddos-l7/src/layout.rs, `DirectoryLayout`)
 

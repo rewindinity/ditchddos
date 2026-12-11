@@ -35,6 +35,9 @@ pub struct NodeStatus {
     pub tls_expires_unix: Option<u64>,
     /// The node fetches its feeds itself instead of getting the files.
     pub fetches_feeds: bool,
+    /// The domains the push carried when the node was last fully in sync, to tell a domain it has
+    /// from one it gets only at the next round it takes.
+    pub synced_domains: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -68,6 +71,8 @@ struct Inner {
     tunnels: Arc<crate::cluster::tunnel::Tunnels>,
     /// The port nodes that fetch connect to, while `cluster.pull_listener` is set.
     pull: tokio::sync::Mutex<Option<crate::cluster::tunnel::PullServer>>,
+    /// Held for a whole round, so that a round for one node never pushes beside a full one.
+    round: tokio::sync::Mutex<()>,
 }
 
 const CLIENT_REFRESH: Duration = Duration::from_secs(600);
@@ -93,6 +98,7 @@ impl ClusterManager {
                 client: Mutex::default(),
                 tunnels: Arc::default(),
                 pull: tokio::sync::Mutex::default(),
+                round: tokio::sync::Mutex::default(),
             }),
         }
     }

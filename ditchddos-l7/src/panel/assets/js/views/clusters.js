@@ -3,7 +3,7 @@ import { el } from "../dom.js";
 import { ago, dateTime } from "../format.js";
 import {
   button, confirmDialog, copyButton, empty, field, formDialog, header, infoDialog, input, notice,
-  numberInput, paneTabs, panel, pill, section, segmented, select, skeleton, table, toast, toggle,
+  numberInput, paneTabs, panel, pill, searchInput, section, segmented, select, skeleton, table, toast, toggle,
 } from "../ui.js";
 import { t } from "../i18n.js";
 import { SCOPES, previewDialog, receiverSection, scopeName, scopePicker, scopeStates } from "./edgesync.js";
@@ -191,7 +191,7 @@ function addNode(overview, reload) {
   });
 }
 
-function checkboxes(values, chosen, nameOf) {
+function checkboxes(values, chosen, nameOf, onChange = () => {}) {
   return values.map((value) =>
     el(
       "label.checkbox",
@@ -202,6 +202,7 @@ function checkboxes(values, chosen, nameOf) {
           const at = chosen.indexOf(value);
           if (event.target.checked && at < 0) chosen.push(value);
           if (!event.target.checked && at >= 0) chosen.splice(at, 1);
+          onChange();
         },
       }),
       nameOf(value),
@@ -209,13 +210,93 @@ function checkboxes(values, chosen, nameOf) {
   );
 }
 
-// What `node` is sent for `domain` when it gets the domain: its own choice, or the domain kinds
-// the node gets for every domain.
-function domainShare(node, domain) {
-  const own = node.domain_scopes?.[domain];
+// What `node` is sent for `domain` when that differs from what it gets for every domain: only
+// those cells say it, so that the table stays narrow.
+function domainShare(draft, domain) {
+  const own = draft.own[domain];
   if (own) return own.map(scopeName).join(", ") || t("Nothing");
-  const kinds = DOMAIN_SCOPES.filter((scope) => !node.scopes || node.scopes.includes(scope));
-  return kinds.length ? t("Kinds chosen for the node") : t("No domain settings");
+  return DOMAIN_SCOPES.some((scope) => draft.scopes.includes(scope)) ? "" : t("No domain settings");
+}
+
+const lower = (name) => name.toLowerCase();
+
+// Unsaved choices per node, shared by the domain table and the node editor so both always show
+// the same thing. Kept across redraws of the page, dropped when it is opened again.
+const drafts = new Map();
+
+function draftOf(node, domains) {
+  if (!drafts.has(node.url)) {
+    drafts.set(node.url, {
+      whole: !node.scopes,
+      scopes: [...(node.scopes ?? SCOPES.map(([scope]) => scope))],
+      everyDomain: !node.domains,
+      domains: new Set(node.domains ?? domains),
+      own: structuredClone(node.domain_scopes ?? {}),
+    });
+  }
+  return drafts.get(node.url);
+}
+
+// A domain kept here goes into a node's list only if it was there already, so that letting the
+// nodes have it again later does not send it to nodes nobody ticked it for.
+function nextOf(node, draft, domains, local = []) {
+  if (draft.whole) return { url: node.url, name: node.name ?? null, scopes: null, domains: null, domain_scopes: {} };
+  const known = (name) => (domains.includes(name) && !local.includes(name)) || node.domains?.includes(name);
+  const chosen = draft.everyDomain ? null : [...draft.domains].filter(known);
+  const own = Object.fromEntries(Object.entries(draft.own).filter(([name]) => !chosen || chosen.includes(name)));
+  return { url: node.url, name: node.name ?? null, scopes: [...draft.scopes], domains: chosen, domain_scopes: own };
+}
+
+function sameProfile(node, next) {
+  const sorted = (list) => (list ? [...list].sort() : null);
+  const key = (profile) => JSON.stringify([
+    sorted(profile.scopes),
+    sorted(profile.domains),
+    Object.entries(profile.domain_scopes ?? {}).map(([name, scopes]) => [name, sorted(scopes)]).sort(),
+  ]);
+  return key(node) === key(next);
+}
+
+function pendingChanges(overview, only = null) {
+  return overview.nodes
+    .filter((node) => drafts.has(node.url) && (!only || node.url === only))
+    .map((node) => ({ node, domains: overview.domains, next: nextOf(node, drafts.get(node.url), overview.domains, overview.local_domains ?? []) }))
+    .filter(({ node, next }) => !sameProfile(node, next));
+}
+
+function announceUnsaved(overview) {
+  window.dispatchEvent(new CustomEvent("dirty", { detail: pendingChanges(overview).length > 0 }));
+}
+
+// The domains the node should have by what is saved, lower-cased, or null when it takes no
+// domains from here and only their settings.
+function savedDomains(node, overview) {
+  const local = new Set((overview.local_domains ?? []).map(lower));
+  const shared = overview.domains.map(lower).filter((name) => !local.has(name));
+  if (!node.scopes) return shared;
+  if (!node.scopes.includes("domains")) return null;
+  if (!node.domains) return shared;
+  const chosen = new Set(node.domains.map(lower));
+  return shared.filter((name) => chosen.has(name));
+}
+
+// Both lists as sets, once per node object: the table asks for every cell.
+const presenceSets = new WeakMap();
+
+// Whether the node already has the domain as saved, from what it took at its last full sync.
+function presence(node, overview, domain) {
+  if (!presenceSets.has(node)) {
+    const synced = node.status?.synced_domains;
+    const saved = savedDomains(node, overview);
+    presenceSets.set(node, synced && saved ? { synced: new Set(synced), saved: new Set(saved) } : null);
+  }
+  const sets = presenceSets.get(node);
+  if (!sets) return "";
+  const should = sets.saved.has(lower(domain));
+  const has = sets.synced.has(lower(domain));
+  if (should && !has) return pill("warn", t("Not there yet"));
+  if (!should && has) return pill("warn", t("Still there"));
+  return "";
 }
 
 // Saves several nodes' choices after one confirmation that lists what changes on each.
@@ -245,47 +326,49 @@ async function saveNodes(changes, reload) {
   if (!sure) return;
   for (const { node, next } of changes) {
     await api.updateClusterNode(next);
+    drafts.delete(node.url);
     toast(t("Saved what {node} gets", { node: node.name ?? node.url }));
   }
   await reload();
 }
 
-function nodeEditor(node, overview, reload) {
+function nodeEditor(node, overview, reload, changed) {
   const domains = overview.domains;
   const local = new Set(overview.local_domains ?? []);
-  const draft = {
-    whole: !node.scopes,
-    scopes: [...(node.scopes ?? SCOPES.map(([scope]) => scope))],
-    everyDomain: !node.domains,
-    domains: [...(node.domains ?? domains)],
-    own: structuredClone(node.domain_scopes ?? {}),
-  };
+  const draft = draftOf(node, domains);
   const body = el("div.cluster-editor");
+  const touched = () => {
+    draw();
+    changed();
+  };
 
   const domainTable = () => {
     if (domains.length === 0) return empty(t("No domains"));
-    const getsIt = (domain) => draft.everyDomain || draft.domains.includes(domain);
+    const getsIt = (domain) => draft.everyDomain || draft.domains.has(domain);
     return table([
       { title: t("Domain"), cell: (domain) => el("strong.mono", domain) },
       {
         title: t("Gets it"),
         cell: (domain) => {
           if (local.has(domain)) return pill("idle", t("this node only"));
-          return el("input", {
-            type: "checkbox",
-            "aria-label": t("{node} gets {domain}", { node: node.name ?? node.url, domain }),
-            checked: getsIt(domain),
-            onchange: (event) => {
-              if (draft.everyDomain) {
-                draft.everyDomain = false;
-                draft.domains = [...domains];
-              }
-              const at = draft.domains.indexOf(domain);
-              if (event.target.checked && at < 0) draft.domains.push(domain);
-              if (!event.target.checked && at >= 0) draft.domains.splice(at, 1);
-              draw();
-            },
-          });
+          return el(
+            "div.matrix-cell",
+            el("input", {
+              type: "checkbox",
+              "aria-label": t("{node} gets {domain}", { node: node.name ?? node.url, domain }),
+              checked: getsIt(domain),
+              onchange: (event) => {
+                if (draft.everyDomain) {
+                  draft.everyDomain = false;
+                  draft.domains = new Set(domains);
+                }
+                if (event.target.checked) draft.domains.add(domain);
+                else draft.domains.delete(domain);
+                touched();
+              },
+            }),
+            presence(node, overview, domain),
+          );
         },
       },
       {
@@ -301,9 +384,9 @@ function nodeEditor(node, overview, reload) {
             ], (value) => {
               if (value === "own") draft.own[domain] = DOMAIN_SCOPES.filter((scope) => draft.scopes.includes(scope));
               else delete draft.own[domain];
-              draw();
+              touched();
             }, { "aria-label": t("What {node} gets of {domain}", { node: node.name ?? node.url, domain }) }),
-            own ? el("div.scope-picker", checkboxes(DOMAIN_SCOPES, own, scopeName)) : "",
+            own ? el("div.scope-picker", checkboxes(DOMAIN_SCOPES, own, scopeName, changed)) : "",
           );
         },
       },
@@ -316,7 +399,7 @@ function nodeEditor(node, overview, reload) {
       node.scopes ? "" : segmented(draft.whole ? "whole" : "chosen", [
         ["chosen", t("Chosen settings")],
         ["whole", t("The whole configuration (outdated)")],
-      ], (value) => { draft.whole = value === "whole"; draw(); }, t("What it gets")),
+      ], (value) => { draft.whole = value === "whole"; touched(); }, t("What it gets")),
       ...(draft.whole
         ? [notice("warn", t("Outdated way of syncing"), t("The node takes everything shared and keeps no domains of its own, and a later release drops this. Choose settings instead: with every kind ticked it gets the same."))]
         : [
@@ -327,17 +410,17 @@ function nodeEditor(node, overview, reload) {
             ], (value) => {
               const preset = PRESETS.find(([key]) => key === value);
               if (preset) draft.scopes.splice(0, draft.scopes.length, ...preset[2]());
-              draw();
+              touched();
             }, t("Profile"))),
-            scopePicker(draft.scopes, t("Kinds of settings"), draw),
+            scopePicker(draft.scopes, t("Kinds of settings"), touched),
             el("h3.subhead", t("Domains it gets")),
             field(t("Domains added later"), segmented(draft.everyDomain ? "every" : "chosen", [
               ["every", t("Sent to it as well")],
               ["chosen", t("Only the ticked ones")],
             ], (value) => {
               draft.everyDomain = value === "every";
-              if (!draft.everyDomain) draft.domains = draft.domains.filter((name) => domains.includes(name) || node.domains?.includes(name));
-              draw();
+              if (draft.everyDomain) draft.domains = new Set(domains);
+              touched();
             }, t("Domains added later"))),
             domainTable(),
             el("p.hint", t("A domain it took from here and no longer gets is removed there. Its own domains stay.")),
@@ -345,108 +428,161 @@ function nodeEditor(node, overview, reload) {
           ]),
       el(
         "div.row-actions",
-        button(t("Save"), async () => {
-          const chosen = draft.everyDomain ? null : draft.domains.filter((name) => domains.includes(name) || node.domains?.includes(name));
-          const own = Object.fromEntries(Object.entries(draft.own).filter(([name]) => draft.everyDomain || draft.domains.includes(name)));
-          const next = {
-            url: node.url,
-            name: node.name ?? null,
-            scopes: draft.whole ? null : draft.scopes,
-            domains: draft.whole ? null : chosen,
-            domain_scopes: draft.whole ? {} : own,
-          };
-          await saveNodes([{ node, next, domains }], reload);
-        }, { kind: "primary", name: "bx-save" }),
+        button(t("Save"), () => saveNodes(pendingChanges(overview, node.url), reload), { kind: "primary", name: "bx-save" }),
       ),
     );
   }
   draw();
-  return body;
+  return { node: body, draw };
 }
+
+let matrixFilter = "";
 
 // Every domain against every node: who gets which domain, and which stay here. Ticks are saved
 // together; "this node only" is saved at once, as it applies to every node.
-function domainMatrix(overview, reload) {
+function domainMatrix(overview, reload, changed) {
   const { nodes, domains } = overview;
   const local = new Set(overview.local_domains ?? []);
-  const chosen = nodes.filter((node) => node.scopes);
-  const drafts = new Map(chosen.map((node) => [node.url, { every: !node.domains, list: new Set(node.domains ?? domains) }]));
-  const frame = el("div");
+  const whole = (node) => drafts.get(node.url)?.whole ?? !node.scopes;
+  const slot = el("div");
+  const ALL = Symbol("all");
   const FOOT = Symbol("later");
 
-  const changes = () => chosen.flatMap((node) => {
-    const draft = drafts.get(node.url);
-    const list = draft.every ? null : [...draft.list].filter((name) => domains.includes(name) || node.domains?.includes(name));
-    const same = draft.every ? !node.domains : node.domains && list.length === node.domains.length && list.every((name) => node.domains.includes(name));
-    if (same) return [];
-    const domainScopes = Object.fromEntries(Object.entries(node.domain_scopes ?? {}).filter(([name]) => !list || list.includes(name)));
-    return [{ node, domains, next: { url: node.url, name: node.name ?? null, scopes: node.scopes, domains: list, domain_scopes: domainScopes } }];
-  });
+  const touched = () => {
+    draw();
+    changed();
+  };
+  const shown = () => domains.filter((domain) => lower(domain).includes(lower(matrixFilter.trim())));
+  const gets = (node, domain) => {
+    const draft = draftOf(node, domains);
+    return draft.everyDomain || draft.domains.has(domain);
+  };
+  const setGets = (node, domain, on) => {
+    const draft = draftOf(node, domains);
+    if (draft.everyDomain) {
+      draft.everyDomain = false;
+      draft.domains = new Set(domains);
+    }
+    if (on) draft.domains.add(domain);
+    else draft.domains.delete(domain);
+  };
+  // A box for several cells at once: ticked when all are, half-ticked when some are.
+  const groupBox = (label, cells, apply) => {
+    const ticked = cells.filter(Boolean).length;
+    const box = el("input", {
+      type: "checkbox",
+      "aria-label": label,
+      checked: cells.length > 0 && ticked === cells.length,
+      disabled: cells.length === 0,
+      onchange: (event) => {
+        apply(event.target.checked);
+        touched();
+      },
+    });
+    box.indeterminate = ticked > 0 && ticked < cells.length;
+    return box;
+  };
 
   const cell = (node, domain) => {
     const label = node.name ?? node.url;
+    if (domain === ALL) {
+      if (whole(node)) return "";
+      const list = shown().filter((name) => !local.has(name));
+      return groupBox(t("{node} gets every domain shown", { node: label }), list.map((name) => gets(node, name)), (on) => {
+        for (const name of list) setGets(node, name, on);
+      });
+    }
     if (domain === FOOT) {
-      if (!node.scopes) return el("span.hint", t("Every domain"));
-      const draft = drafts.get(node.url);
-      return el("div.matrix-later", select(draft.every ? "every" : "chosen", [["every", t("Sent to it as well")], ["chosen", t("Only the ticked ones")]], (value) => {
-        draft.every = value === "every";
-        if (draft.every) draft.list = new Set(domains);
-        draw();
+      if (whole(node)) return el("span.hint", t("Every domain"));
+      const draft = draftOf(node, domains);
+      return el("div.matrix-later", select(draft.everyDomain ? "every" : "chosen", [["every", t("Sent to it as well")], ["chosen", t("Only the ticked ones")]], (value) => {
+        draft.everyDomain = value === "every";
+        if (draft.everyDomain) draft.domains = new Set(domains);
+        touched();
       }, { "aria-label": t("Domains added later for {node}", { node: label }) }));
     }
     if (local.has(domain)) return el("span.hint", "—");
-    if (!node.scopes) return el("span.hint", t("Whole configuration"));
-    const draft = drafts.get(node.url);
-    const gets = draft.every || draft.list.has(domain);
+    if (whole(node)) return el("div.matrix-cell", el("span.hint", t("Whole configuration")), presence(node, overview, domain));
+    const draft = draftOf(node, domains);
+    const ticked = gets(node, domain);
     return el(
-      "label.checkbox.matrix-cell",
-      el("input", {
-        type: "checkbox",
-        "aria-label": t("{node} gets {domain}", { node: label, domain }),
-        checked: gets,
-        onchange: (event) => {
-          if (draft.every) {
-            draft.every = false;
-            draft.list = new Set(domains);
-          }
-          if (event.target.checked) draft.list.add(domain);
-          else draft.list.delete(domain);
-          draw();
-        },
-      }),
-      gets ? el("span.hint", domainShare(node, domain)) : "",
+      "div.matrix-cell",
+      el(
+        "label.checkbox",
+        el("input", {
+          type: "checkbox",
+          "aria-label": t("{node} gets {domain}", { node: label, domain }),
+          checked: ticked,
+          onchange: (event) => {
+            setGets(node, domain, event.target.checked);
+            touched();
+          },
+        }),
+        ticked && domainShare(draft, domain) ? el("span.hint", domainShare(draft, domain)) : "",
+      ),
+      presence(node, overview, domain),
     );
   };
 
+  const choosing = nodes.filter((node) => !whole(node));
+  const everyNode = (domain) => {
+    if (domain === ALL || domain === FOOT) return "";
+    if (local.has(domain)) return el("span.hint", "—");
+    return groupBox(t("Every node gets {domain}", { domain }), choosing.map((node) => gets(node, domain)), (on) => {
+      for (const node of choosing) setGets(node, domain, on);
+    });
+  };
+
   function draw() {
-    const pending = changes().length;
-    frame.replaceChildren(
+    const pending = pendingChanges(overview).length;
+    const rows = shown();
+    const marked = nodes.some((node) => domains.some((domain) => presence(node, overview, domain)));
+    slot.replaceChildren(
       domains.length === 0
         ? empty(t("No domains"), t("Add a domain first; then choose here which nodes get it."))
         : table([
           {
             title: t("Domain"),
-            cell: (domain) => (domain === FOOT ? el("em", t("Domains added later")) : el("strong.mono", domain)),
+            cell: (domain) => {
+              if (domain === FOOT) return el("em", t("Domains added later"));
+              if (domain === ALL) return el("em", matrixFilter.trim() ? t("Every domain shown") : t("Every domain"));
+              return el("strong.mono", domain);
+            },
           },
           {
             title: t("This node only"),
-            cell: (domain) => (domain === FOOT ? "" : toggle(local.has(domain), async (value) => {
+            cell: (domain) => (typeof domain === "symbol" ? "" : toggle(local.has(domain), async (value) => {
               await api.setLocalDomain(domain, value);
               toast(value ? t("{domain} stays on this node only", { domain }) : t("The nodes get {domain} again", { domain }));
               await reload();
             }, t("Keep {domain} on this node only", { domain }), null, { hideLabel: true })),
           },
+          ...(choosing.length > 1 ? [{ title: t("Every node"), cell: everyNode }] : []),
           ...nodes.map((node) => ({ title: node.name ?? node.url, cell: (domain) => cell(node, domain) })),
-        ], [...domains, FOOT], { rowKey: (domain) => (domain === FOOT ? "later" : domain) }),
+        ], [ALL, ...rows, FOOT], { rowKey: (domain) => (domain === FOOT ? "later" : domain === ALL ? "all" : domain) }),
+      rows.length === 0 && domains.length ? el("p.hint", t("No domain matches.")) : "",
+      marked ? el("p.hint", t("Not there yet: saved, and the node gets it at its next sync. Still there: the node removes it at its next sync.")) : "",
       el(
         "div.row-actions",
         pending ? el("span.hint", t("Nodes with unsaved changes: {count}", { count: pending })) : "",
-        button(t("Save domain choices"), () => saveNodes(changes(), reload), { kind: "primary", name: "bx-save" }),
+        pending
+          ? button(t("Discard"), () => {
+            drafts.clear();
+            touched();
+          }, { kind: "plain" })
+          : "",
+        button(t("Save domain choices"), () => saveNodes(pendingChanges(overview), reload), { kind: "primary", name: "bx-save" }),
       ),
     );
   }
   draw();
-  return frame;
+  const filter = domains.length > 6
+    ? searchInput(matrixFilter, (value) => {
+      matrixFilter = value;
+      draw();
+    }, t("Filter domains"))
+    : "";
+  return { node: el("div.matrix-frame", filter, slot), draw };
 }
 
 let chosenNode = null;
@@ -468,23 +604,97 @@ function syncSections(overview, reload, focus) {
       focus();
     }))
     : "";
+  let matrix = null;
+  let editor = null;
+  const changed = (from) => () => {
+    if (from !== matrix) matrix?.draw();
+    if (from !== editor) editor?.draw();
+    announceUnsaved(overview);
+  };
+  matrix = domainMatrix(overview, reload, () => changed(matrix)());
+  editor = nodeEditor(node, overview, reload, () => changed(editor)());
   return [
     section(
       t("Domains on each node"),
       t("Tick which nodes get each domain. A domain kept on this node only goes to none of them, and the nodes' own domains are never touched."),
-      domainMatrix(overview, reload),
+      matrix.node,
     ),
     section(
       t("What a node gets"),
       t("The kinds of data a node gets, and for single domains only some of them, such as WAF and certificates without the backends."),
       picker,
-      el("div.cluster-node-head", el("h3", node.name ?? node.url), nodeState(node.status)),
-      nodeEditor(node, overview, reload),
+      el(
+        "div.cluster-node-head",
+        el("h3", node.name ?? node.url),
+        nodeState(node.status),
+        button(t("Sync now"), () => syncNodeDialog(node, overview, reload), { kind: "quiet", name: "bx-refresh" }),
+      ),
+      editor.node,
     ),
   ];
 }
 
-function nodeCard(node, reload, openSync) {
+// Shows what the node would take and runs a round for it alone, waiting for where it ends up.
+async function syncNodeDialog(node, overview, reload) {
+  const label = node.name ?? node.url;
+  const status = node.status;
+  const lines = [];
+  const saved = savedDomains(node, overview);
+  const synced = status?.synced_domains;
+  if (saved && synced) {
+    const coming = saved.filter((name) => !synced.includes(name));
+    const going = synced.filter((name) => !saved.includes(name));
+    if (coming.length) lines.push(t("Starts getting: {domains}", { domains: coming.join(", ") }));
+    if (going.length) lines.push(t("Removed there, if they came from here: {domains}", { domains: going.join(", ") }));
+  }
+  const differs = (status?.scopes ?? []).filter((one) => one.state === "differs").map((one) => scopeName(one.scope));
+  const held = (status?.scopes ?? []).filter((one) => one.state === "held").map((one) => scopeName(one.scope));
+  if (differs.length) lines.push(t("Differs there and is sent again: {scopes}", { scopes: differs.join(", ") }));
+  if (held.length) lines.push(t("Waits for its operator, and stays so: {scopes}", { scopes: held.join(", ") }));
+  if (!status) lines.push(t("It has not synced yet, so it gets everything chosen for it."));
+  else if (!lines.length) lines.push(status.in_sync ? t("It is in sync: the round only checks that nothing changed.") : t("Out of sync: the round sends what differs there."));
+
+  let preview = "";
+  if (node.scopes) {
+    try {
+      const result = await api.syncPreview(node.url);
+      preview = el(
+        "div",
+        el("p.hint", t("What it receives, secrets hidden:")),
+        ...Object.entries(result.scopes).map(([scope, value]) =>
+          el("details", el("summary", scopeName(scope)), el("pre.mono", JSON.stringify(value, null, 2))),
+        ),
+      );
+    } catch {
+      preview = "";
+    }
+  }
+  const unsaved = pendingChanges(overview, node.url).length > 0;
+  const sure = await confirmDialog({
+    title: t("Sync {node} now?", { node: label }),
+    body: el(
+      "div",
+      unsaved ? notice("warn", t("Unsaved choices"), t("What you changed for this node and have not saved is not sent.")) : "",
+      el("ul", lines.map((line) => el("li", line))),
+      preview,
+    ),
+    action: t("Sync now"),
+    danger: false,
+  });
+  if (!sure) return;
+  toast(t("Syncing {node}…", { node: label }));
+  try {
+    const after = await api.clusterSyncNode(node.url);
+    const now = after.nodes.find((one) => one.url === node.url)?.status;
+    if (now?.in_sync) toast(t("{node} is in sync", { node: label }));
+    else toast(now?.error ?? t("{node} did not end the round in sync", { node: label }), "bad");
+  } catch (err) {
+    toast(err.message, "bad");
+  }
+  await reload();
+}
+
+function nodeCard(node, overview, reload, openSync) {
   const status = node.status;
   const facts = [
     node.fetches
@@ -515,6 +725,7 @@ function nodeCard(node, reload, openSync) {
       el(
         "div.row-actions",
         button(t("Choose what it gets"), () => openSync(node), { name: "bx-slider-alt" }),
+        button(t("Sync now"), () => syncNodeDialog(node, overview, reload), { name: "bx-refresh" }),
         node.scopes ? button(t("Preview"), () => previewDialog(node.url), { name: "bx-show" }) : "",
         button(t("Check connection"), () => checkDialog(node), { name: "bx-pulse" }),
         button(t("New key for this node"), async () => {
@@ -671,6 +882,7 @@ export async function render(root, params = []) {
     ["advanced", t("Advanced"), t("Cluster address, certificates and keys.")],
   ], params[0]);
   let overview = null;
+  drafts.clear();
   const openSync = (node) => {
     chosenNode = node.url;
     drawSync();
@@ -697,6 +909,7 @@ export async function render(root, params = []) {
       peer_scopes: Object.fromEntries(nodes.filter((node) => node.scopes).map((node) => [node.url, node.scopes])),
       accept: overview.receiver.accept,
       local_paths: overview.receiver.local_paths,
+      fetches: Boolean(overview.fetches_from),
     };
     const receives = overview.mode === "All" || overview.mode === "WafOnly";
     tabs.pane("nodes").replaceChildren(
@@ -705,10 +918,11 @@ export async function render(root, params = []) {
         t("This node is {node_id}. Each node gets the settings you choose for it, and keeps the domains added there.", { node_id: overview.node_id }),
         nodes.length === 0
           ? empty(t("No nodes yet"), t("Add a node to get the command that joins it."), button(t("Add a node"), () => addNode(overview, reload), { kind: "primary", name: "bx-plus" }))
-          : nodes.map((node) => nodeCard(node, reload, openSync)),
+          : nodes.map((node) => nodeCard(node, overview, reload, openSync)),
       ),
     );
     drawSync();
+    announceUnsaved(overview);
     tabs.pane("receive").replaceChildren(
       overview.fetches_from
         ? notice("info", t("Fetches from its source"), t("This node connects to {url} and takes its settings over that connection. It opens no port of its own.", { url: overview.fetches_from }))
@@ -768,7 +982,18 @@ export function domainClusterSection(name) {
         toast(value ? t("{domain} stays on this node only", { domain: name }) : t("The nodes get {domain} again", { domain: name }));
         await draw();
       }, t("Keep on this node only"), t("No node gets this domain, whatever it is set to get. Nodes that already took it remove it.")));
-      if (!local) parts.push(...overview.nodes.map((node) => domainNodeRow(node, name, overview.domains, draw)));
+      if (!local) {
+        const getting = overview.nodes.filter((node) => !node.scopes || !node.domains || node.domains.map(lower).includes(lower(name)));
+        parts.push(el(
+          "p",
+          getting.length
+            ? t("Nodes that get it: {nodes}", { nodes: getting.map((node) => node.name ?? node.url).join(", ") })
+            : t("No node gets it."),
+          " ",
+          el("a", { href: "#/clusters/sync" }, t("Every domain on every node")),
+        ));
+        parts.push(...overview.nodes.map((node) => domainNodeRow(node, name, overview, draw)));
+      }
     }
     if (parts.length === 0) {
       slot.replaceChildren();
@@ -784,10 +1009,12 @@ export function domainClusterSection(name) {
   return slot;
 }
 
-function domainNodeRow(node, name, domains, redraw) {
+function domainNodeRow(node, name, overview, redraw) {
+  const { domains } = overview;
   const label = node.name ?? node.url;
+  const head = el("div.cluster-node-head", el("strong", label), presence(node, overview, name));
   if (!node.scopes) {
-    return el("div.cluster-domain-node", el("strong", label), el("p.hint", t("Gets the whole configuration, every domain with it.")));
+    return el("div.cluster-domain-node", head, el("p.hint", t("Gets the whole configuration, every domain with it.")));
   }
   const gets = !node.domains || node.domains.includes(name);
   const own = node.domain_scopes?.[name];
@@ -814,7 +1041,7 @@ function domainNodeRow(node, name, domains, redraw) {
   drawPickers();
   return el(
     "div.cluster-domain-node",
-    el("strong", label),
+    head,
     el("label.checkbox", el("input", { type: "checkbox", checked: gets, onchange: (event) => { draft.gets = event.target.checked; drawPickers(); } }), t("Gets this domain")),
     pickers,
     el("div.row-actions", button(t("Save for {node}", { node: label }), save, { name: "bx-save" })),

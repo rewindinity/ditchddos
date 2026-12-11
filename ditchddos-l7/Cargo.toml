@@ -1,6 +1,6 @@
 [package]
 name = "ditchddos-l7"
-version = "0.0.4"
+version = "0.0.5"
 edition = "2024"
 # AtomicU64::try_update is stable since 1.95; checked by building in rust:1.95 (1.94 fails).
 rust-version = "1.95"

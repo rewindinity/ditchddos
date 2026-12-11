@@ -6,6 +6,11 @@ the panel) before updating.
 
 ## Upgrade notes
 
+- To v0.0.5: a telemetry database URL that reaches only the sending machine (`localhost`, a
+  loopback address or a Unix socket) is no longer pushed to nodes, which could not reach it: a node
+  that takes `telemetry` gets no `telemetry.postgres_url` from such a source. A node with a
+  statistics database of its own keeps it by listing `telemetry.postgres_url` in its
+  `cluster.local_paths` (**This node receives** → Always kept on this node).
 - To v0.0.5: a cluster node can fetch from its source instead of being reached by it (**Add a
   node** → "It fetches from this node"); it then needs no open port. Only nodes on v0.0.5 or later
   can join this way: an older one reads the join command as damaged. The source listens on

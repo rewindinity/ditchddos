@@ -67,11 +67,46 @@ export function addDomain() {
   showCertificate();
   // Offered only on a node that sends to others.
   const localSlot = el("div", { hidden: true });
-  api.cluster().then((cluster) => {
-    if (!cluster?.nodes?.length) return;
-    localSlot.append(toggle(false, (value) => { draft.local = value; }, t("Keep on this node only"), t("The cluster nodes do not get it. You can change this on the domain's settings page.")));
+  let cluster = null;
+  const getsIt = new Map();
+  api.cluster().then((overview) => {
+    if (!overview?.nodes?.length) return;
+    cluster = overview;
+    const boxes = overview.nodes.map((node) => {
+      const label = node.name ?? node.url;
+      if (!node.scopes) {
+        return el("label.checkbox", el("input", { type: "checkbox", checked: true, disabled: true }), t("{node} (takes the whole configuration)", { node: label }));
+      }
+      getsIt.set(node.url, !node.domains);
+      return el("label.checkbox", el("input", {
+        type: "checkbox",
+        checked: !node.domains,
+        onchange: (event) => getsIt.set(node.url, event.target.checked),
+      }), label);
+    });
+    const nodesField = el(
+      "div",
+      el("fieldset.scope-picker", el("legend", t("Nodes that get it")), boxes),
+      el("p.hint", t("Ticked are the nodes set to get domains added later. You can change this later in Clusters, under Synchronization.")),
+    );
+    localSlot.append(
+      toggle(false, (value) => {
+        draft.local = value;
+        nodesField.hidden = value;
+      }, t("Keep on this node only"), t("The cluster nodes do not get it. You can change this on the domain's settings page.")),
+      nodesField,
+    );
     localSlot.hidden = false;
   }).catch(() => {});
+  // The nodes whose choice the form changes, with what they had, so a refused domain puts them back.
+  const nodeChanges = (name) => (cluster && !draft.local ? cluster.nodes : [])
+    .filter((node) => node.scopes && getsIt.get(node.url) !== !node.domains)
+    .map((node) => {
+      const before = { url: node.url, name: node.name ?? null, scopes: node.scopes, domains: node.domains ?? null, domain_scopes: node.domain_scopes ?? {} };
+      const local = new Set(cluster.local_domains ?? []);
+      const domains = getsIt.get(node.url) ? [...node.domains, name] : cluster.domains.filter((one) => !local.has(one));
+      return { before, after: { ...before, domains } };
+    });
   formDialog({
     title: t("Add domain"),
     fields: [
@@ -113,9 +148,17 @@ export function addDomain() {
       const body = { domain: draft.domain, mode };
       if (draft.certificate === "none") body.tls = { mode: "none" };
       const certificate = draft.certificate === "upload" ? { certificate_pem: pair.cert, private_key_pem: pair.key } : null;
-      // Before the domain exists, so that no sync round sends it first.
+      // Before the domain exists, so that no sync round sends it where it should not go.
       if (draft.local) await api.setLocalDomain(draft.domain, true);
-      const created = await api.createDomain(body, certificate);
+      const changes = nodeChanges(draft.domain.toLowerCase());
+      for (const { after } of changes) await api.updateClusterNode(after);
+      let created;
+      try {
+        created = await api.createDomain(body, certificate);
+      } catch (err) {
+        for (const { before } of changes) await api.updateClusterNode(before).catch(() => {});
+        throw err;
+      }
       const name = created.domain.domain;
       if (draft.kind === "api") {
         const { waf } = created.domain;

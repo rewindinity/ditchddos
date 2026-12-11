@@ -443,7 +443,7 @@ fn a_long_out_of_sync_worker_is_reported() {
         url: "https://edge".to_string(),
         reachable: true,
         refused: vec!["config: refused".to_string()],
-        version: None,
+        version: Some(env!("CARGO_PKG_VERSION").to_string()),
         node_id: Some("edge".to_string()),
         in_sync: false,
         xdp_active: Some(false),
@@ -454,6 +454,7 @@ fn a_long_out_of_sync_worker_is_reported() {
         scopes: Vec::new(),
         tls_expires_unix: None,
         fetches_feeds: false,
+        synced_domains: None,
     };
 
     assert!(

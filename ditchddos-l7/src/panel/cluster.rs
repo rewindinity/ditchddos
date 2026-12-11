@@ -648,10 +648,25 @@ impl Panel {
         self.cluster_overview().await
     }
 
-    pub(super) async fn cluster_sync_now(&self) -> Result<serde_json::Value, Refusal> {
-        self.context.manager.request_sync();
+    /// With `node`, syncs that node alone and answers once it is done, so the page shows where it
+    /// ended up; without, wakes the round for every node.
+    pub(super) async fn cluster_sync_now(
+        &self,
+        node: Option<&str>,
+    ) -> Result<serde_json::Value, Refusal> {
+        let Some(url) = node else {
+            self.context.manager.request_sync();
+            self.activity
+                .record(ActivityKind::Config, "Started a cluster sync", Vec::new());
+            return self.cluster_overview().await;
+        };
+        if self.context.manager.sync_node_now(url).await.is_none() {
+            return Err(Refusal::not_found(format!(
+                "{url} is not a node of this cluster"
+            )));
+        }
         self.activity
-            .record(ActivityKind::Config, "Started a cluster sync", Vec::new());
+            .record(ActivityKind::Config, format!("Synced {url}"), Vec::new());
         self.cluster_overview().await
     }
 
@@ -682,7 +697,10 @@ impl Panel {
                 };
                 reply(self.remove_cluster_node(&node, disconnect).await)
             }
-            (&Method::POST, ["cluster", "sync-now"]) => reply(self.cluster_sync_now().await),
+            (&Method::POST, ["cluster", "sync-now"]) => {
+                let node = query_param(req.uri(), "node").filter(|node| !node.is_empty());
+                reply(self.cluster_sync_now(node.as_deref()).await)
+            }
             (&Method::PUT, ["cluster", "local-domains"]) => match json_body(req).await {
                 Ok(request) => reply(self.set_local_domain(request).await),
                 Err(refused) => reply(Err::<(), _>(refused)),

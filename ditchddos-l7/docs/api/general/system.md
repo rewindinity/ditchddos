@@ -233,3 +233,10 @@ Gives that node a new key of its own; the others keep theirs. Reply as for
 
 Starts a round against every node at once. Reply: the body of `GET /api/cluster`, with the states
 from before the round.
+
+With `?node=<url>` it runs a round against that node alone and answers once the round is over, so
+the reply holds where the node ended up. `404` when the URL is no node of this cluster.
+
+Each node's `status` carries `synced_domains`: the domains its push held when it was last fully in
+sync, lower-cased, or `null` before that. Against what the node is set to get, it tells a domain the
+node has from one it gets only at its next round.

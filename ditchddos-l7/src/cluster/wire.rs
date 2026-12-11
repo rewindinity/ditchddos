@@ -143,18 +143,42 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
 
 /// What a panel sends, which leaves its credentials and node settings out. A telemetry URL that
 /// logs in as the config database's role stays behind too, since that role may rewrite any node's
-/// `ditch_configs` row; workers then need a telemetry URL of their own.
+/// `ditch_configs` row; workers then need a telemetry URL of their own. So does one that reaches
+/// the database on this machine only, which on another node names a server that is not there.
 #[must_use]
 pub fn shared_config(config: &DitchConfig) -> DitchConfig {
     let mut shared = config.clone().for_node(&DitchConfig::default());
-    if let (Some(telemetry), Some(database)) = (
-        config.telemetry.postgres_url.as_deref(),
-        config.database_config_url.as_deref(),
-    ) && same_database_login(telemetry, database)
+    if let Some(telemetry) = config.telemetry.postgres_url.as_deref()
+        && (this_machine_only(telemetry)
+            || config
+                .database_config_url
+                .as_deref()
+                .is_some_and(|database| same_database_login(telemetry, database)))
     {
         shared.telemetry.postgres_url = None;
     }
     shared
+}
+
+/// Whether every host of the URL is a loopback address or a Unix socket. An unparsable URL is
+/// shared as before.
+fn this_machine_only(raw: &str) -> bool {
+    let Ok(config) = raw.trim().parse::<tokio_postgres::Config>() else {
+        return false;
+    };
+    let hosts = config.get_hosts();
+    !hosts.is_empty()
+        && hosts.iter().all(|host| match host {
+            tokio_postgres::config::Host::Tcp(name) => {
+                let name = name.trim_start_matches('[').trim_end_matches(']');
+                name.eq_ignore_ascii_case("localhost")
+                    || name
+                        .parse::<std::net::IpAddr>()
+                        .is_ok_and(|address| address.is_loopback())
+            }
+            #[cfg(unix)]
+            tokio_postgres::config::Host::Unix(_) => true,
+        })
 }
 
 /// Whether both URLs log in as one role on one server. An unparsable URL is compared as text.
@@ -217,6 +241,30 @@ mod tests {
             shared_config(&panel).telemetry.postgres_url.as_deref(),
             Some(own)
         );
+    }
+
+    #[test]
+    fn a_telemetry_url_of_this_machine_only_is_not_shared() {
+        let mut panel = DitchConfig::default();
+        for here in [
+            "postgres://ditch:secret@127.0.0.1/ditch",
+            "postgres://ditch:secret@localhost:5433/ditch",
+            "postgresql://ditch:secret@[::1]/ditch",
+            "host=/run/postgresql user=ditch dbname=ditch",
+        ] {
+            panel.telemetry.postgres_url = Some(here.to_string());
+            assert_eq!(shared_config(&panel).telemetry.postgres_url, None, "{here}");
+        }
+        for elsewhere in [
+            "postgres://ditch:secret@10.0.0.5/ditch",
+            "postgres://ditch:secret@db.internal,127.0.0.1/ditch",
+        ] {
+            panel.telemetry.postgres_url = Some(elsewhere.to_string());
+            assert_eq!(
+                shared_config(&panel).telemetry.postgres_url.as_deref(),
+                Some(elsewhere)
+            );
+        }
     }
 
     #[test]

@@ -64,8 +64,14 @@ configuration but refused some item, such as a file, which is listed, and `Unrea
 and what it gets. The **Synchronization** tab of the Clusters page (`#/clusters/sync`, also opened by
 **Choose what it gets** on a card) holds all of it. **Domains on each node** is a table of every domain
 against every node: tick which node gets which domain, turn on **This node only** for a domain no
-node may get, and choose per node whether domains added later are sent too; the ticks of all nodes
-are saved together after one confirmation. **What a node gets** sets, for the node chosen there:
+node may get, and choose per node whether domains added later are sent too. The first row and the
+**Every node** column tick a whole column or row at once, and a filter above the table narrows long
+lists. The ticks of all nodes are saved together after one confirmation; leaving the page with unsaved
+ones asks first. A cell marked **Not there yet** is saved but the node has not taken it, as when it is
+down; **Still there** is a domain it removes at its next round. **Sync now** on a card, or next to the
+chosen node, shows what the next round changes there and runs it for that node alone. The dialog
+that adds a domain asks which nodes get it, and the domain's own settings page lists them.
+**What a node gets** sets, for the node chosen there:
 
 - the kinds of settings (scopes, below). A node that still gets the whole configuration, as a worker
   from before scopes, is marked outdated and can be switched; new nodes always get scopes;
@@ -114,6 +120,8 @@ unless its own cluster API uses that one, and keeps that port open in its XDP fi
 that fetches uses the same address and port; the panel refuses another while one is joined. The
 listener's certificate, `certs/cluster/source-<address>.pem`, comes from the cluster CA and is
 renewed and moved to a new CA by itself. Removing the last node that fetches closes the port.
+`cluster.allowed_networks`, when set, holds for this port too: a node that fetches from elsewhere
+is dropped before the TLS handshake.
 
 ```json
 "cluster": {

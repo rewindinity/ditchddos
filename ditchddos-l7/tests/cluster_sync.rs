@@ -491,6 +491,36 @@ async fn a_pushed_domain_serves_traffic_on_the_worker() {
 }
 
 #[tokio::test]
+async fn syncing_one_node_leaves_the_others_and_records_the_domains_it_has() {
+    let first = Worker::start("edge-1").await;
+    let second = Worker::start("edge-2").await;
+    let panel = Panel::new(&[&first, &second]);
+
+    let status = panel
+        .manager
+        .sync_node_now(&first.url)
+        .await
+        .expect("a node of this cluster");
+
+    assert!(status.in_sync, "{status:?}");
+    assert_eq!(status.synced_domains, Some(vec![SITE.to_string()]));
+    assert_eq!(first.get(SITE, "/index.html").await.0, StatusCode::OK);
+    assert_eq!(
+        second.get(SITE, "/index.html").await.0,
+        StatusCode::NOT_FOUND
+    );
+    let statuses = panel.manager.statuses();
+    assert!(statuses.iter().all(|status| status.url != second.url));
+    assert!(
+        panel
+            .manager
+            .sync_node_now("https://not-a-node.example:9443")
+            .await
+            .is_none()
+    );
+}
+
+#[tokio::test]
 async fn a_worker_keeps_its_identity_and_adopts_the_shared_secret() {
     let worker = Worker::start("edge-1").await;
     let before = worker.engine.snapshot();
