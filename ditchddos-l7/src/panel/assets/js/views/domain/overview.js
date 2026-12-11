@@ -244,7 +244,7 @@ export async function render(root, { domain: name }) {
       statsNote.replaceChildren(
         store === "connected"
           ? ""
-          : notice("info", t("No traffic data"), store === "none" ? t("Connect a statistics database to see this domain's traffic.") : overview.telemetry.store.error ?? t("The statistics database is unreachable."), el("a", { href: "#/settings" }, t("Open statistics settings"))),
+          : notice("info", t("No traffic data"), store === "none" ? t("Connect a statistics database to see this domain's traffic.") : overview.telemetry.store.error ?? t("The statistics database is unreachable."), el("a", { href: "#/settings/statistics" }, t("Open statistics settings"))),
       );
 
       const summary = overview.summary;

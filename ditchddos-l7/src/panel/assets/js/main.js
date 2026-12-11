@@ -42,43 +42,45 @@ const GLOBAL_NAV = [
     ["overview", t("Overview"), "bx-grid-alt", overview],
     ["domains", t("Domains"), "bx-globe", domains],
   ]],
-  [t("Protection"), [
+  [t("Security"), [
+    ["xdp", t("Network firewall"), "bx-chip", firewall],
     ["ipsets", t("IP sets"), "bx-network-chart", ipsets],
     ["threats", t("Threat database"), "bx-shield-x", threats],
-    ["xdp", t("XDP filtering"), "bx-chip", firewall],
-    ["certificates", t("SSL certificates"), "bx-lock-alt", certificates],
     ["check", t("Check protection"), "bx-test-tube", simulation],
   ]],
-  [t("Insights"), [
+  [t("Analytics"), [
     ["analytics", t("Analytics & logs"), "bx-line-chart", analytics],
     ["reports", t("DDoS reports"), "bx-target-lock", reports],
     ["activity", t("Activity"), "bx-history", activity],
   ]],
-  [t("Administration"), [
-    ["notifications", t("Notifications"), "bx-bell", notifications],
+  [t("System"), [
+    ["certificates", t("SSL certificates"), "bx-lock-alt", certificates],
     ["clusters", t("Clusters"), "bx-sitemap", clusters],
+    ["notifications", t("Notifications"), "bx-bell", notifications],
     ["backup", t("Backup"), "bx-archive", backup],
     ["settings", t("Settings"), "bx-cog", settings],
-    ["account", t("Account"), "bx-user", account],
   ]],
 ];
+
+// Reached from the user menu in the top bar rather than the sidebar.
+const GLOBAL_HIDDEN = [["account", t("Account"), "bx-user", account]];
 
 const DOMAIN_NAV = [
   [null, [
     ["overview", t("Overview"), "bx-grid-alt", domainOverview],
   ]],
-  [t("Traffic"), [
-    ["endpoint", t("Endpoint"), "bx-server", domainEndpoint],
-    ["ssl", "SSL/TLS", "bx-lock-alt", domainSsl],
-    ["cache", t("Cache & uptime"), "bx-layer", domainCache],
-  ]],
   [t("Security"), [
     ["waf", t("WAF rules"), "bx-shield-quarter", domainWaf],
-    ["challenge", t("Captcha & PoW"), "bx-key", domainChallenge],
+    ["challenge", t("Challenges"), "bx-key", domainChallenge],
     ["api", t("API protection"), "bx-code-curly", domainApi],
+  ]],
+  [t("Traffic"), [
+    ["endpoint", t("Origin"), "bx-server", domainEndpoint],
+    ["ssl", "SSL/TLS", "bx-lock-alt", domainSsl],
+    ["cache", t("Caching"), "bx-layer", domainCache],
     ["edge", t("CORS & headers"), "bx-transfer-alt", domainEdge],
   ]],
-  [t("Insights"), [
+  [t("Analytics"), [
     ["logs", t("Logs"), "bx-list-ul", domainLogs],
     ["connections", t("Connections"), "bx-network-chart", domainConnections],
   ]],
@@ -112,7 +114,7 @@ function reachable(nav, context) {
 }
 
 const flat = (nav) => nav.flatMap(([, items]) => items);
-const GLOBAL_VIEWS = flat(GLOBAL_NAV);
+const GLOBAL_VIEWS = [...flat(GLOBAL_NAV), ...GLOBAL_HIDDEN];
 const DOMAIN_VIEWS = flat(DOMAIN_NAV);
 
 // Addresses from before the domain context existed still land where they meant.

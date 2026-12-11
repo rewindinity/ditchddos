@@ -1,6 +1,6 @@
 import { api } from "../../api.js";
 import { clear, el } from "../../dom.js";
-import { editor, empty, header, notice, skeleton, toast } from "../../ui.js";
+import { editor, empty, header, notice, paneTabs, skeleton, toast } from "../../ui.js";
 import { t } from "../../i18n.js";
 import { scopeName } from "../edgesync.js";
 
@@ -37,9 +37,11 @@ async function managedBySource(name) {
 // One editable page of a domain. `build` draws its sections from the domain view, and is called
 // again after every save: the controls hold the object they were drawn from, so a later edit would
 // otherwise never reach the saved one.
+// With `tabs` ([{ key, label, hint, build }]) each tab draws its own sections, and `build` draws what
+// stays above them. Every tab stays drawn, so a save covers edits made on any of them.
 // `scopes` are the sync scopes this page edits. When the source manages all of them, the page is
 // read-only here: a save would be refused, and the next push would undo it.
-export async function domainEditor(root, name, { view: page, title, intro, tools = [], build, saved = t("Changes saved"), scopes = [] }) {
+export async function domainEditor(root, name, { view: page, title, intro, tools = [], build, tabs = null, tab = null, saved = t("Changes saved"), scopes = [] }) {
   const loading = skeleton(4);
   root.append(header(title, intro, ...tools), loading);
   let view;
@@ -70,6 +72,9 @@ export async function domainEditor(root, name, { view: page, title, intro, tools
     ));
   }
   const body = locked ? el("fieldset.locked", { disabled: true }) : el("div");
+  const top = el("div");
+  const tabbed = tabs ? paneTabs(tabs.map(({ key, label, hint }) => [key, label, hint]), tab) : null;
+  body.append(top, ...(tabbed?.nodes ?? []));
   const beforeSave = [];
   const cleanups = [];
   const context = {
@@ -77,6 +82,8 @@ export async function domainEditor(root, name, { view: page, title, intro, tools
       return view;
     },
     beforeSave: (hook) => beforeSave.push(hook),
+    // Draws every section again from the same unsaved view, after one control changed others.
+    redraw: () => draw(),
     onLeave: (cleanup) => cleanups.push(cleanup),
     replace: (next) => {
       view = next;
@@ -102,7 +109,10 @@ export async function domainEditor(root, name, { view: page, title, intro, tools
   function draw() {
     for (const cleanup of cleanups.splice(0)) cleanup();
     beforeSave.length = 0;
-    clear(body).append(...build(view, form.touch, context).filter(Boolean));
+    clear(top).append(...(build?.(view, form.touch, context) ?? []).filter(Boolean));
+    for (const entry of tabs ?? []) {
+      clear(tabbed.pane(entry.key)).append(...entry.build(view, form.touch, context).filter(Boolean));
+    }
   }
 
   form.onDiscard(async () => {

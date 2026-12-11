@@ -137,7 +137,7 @@ export async function render(root, { domain: name }) {
 
   root.append(
     header(
-      t("Captcha & PoW"),
+      t("Challenges"),
       t("What a visitor has to solve when a rule says Challenge, JS challenge or Captcha, and how long the answer lasts."),
     ),
     body,

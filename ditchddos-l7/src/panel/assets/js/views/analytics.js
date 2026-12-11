@@ -126,9 +126,9 @@ export async function render(root) {
     note.replaceChildren(
       store === "connected"
         ? telemetry.mode !== "full"
-          ? notice("info", t("Top lists need request logs"), t("Statistics record totals only. Set them to Full under Settings for countries, networks, clients and paths."), el("a", { href: "#/settings" }, t("Open statistics settings")))
+          ? notice("info", t("Top lists need request logs"), t("Statistics record totals only. Set them to Full under Settings for countries, networks, clients and paths."), el("a", { href: "#/settings/statistics" }, t("Open statistics settings")))
           : ""
-        : notice(store === "none" ? "info" : "bad", store === "none" ? t("No statistics database") : t("The statistics database is unreachable"), telemetry.store.error ?? t("Connect PostgreSQL under Settings to record traffic."), el("a", { href: "#/settings" }, t("Open statistics settings"))),
+        : notice(store === "none" ? "info" : "bad", store === "none" ? t("No statistics database") : t("The statistics database is unreachable"), telemetry.store.error ?? t("Connect PostgreSQL under Settings to record traffic."), el("a", { href: "#/settings/statistics" }, t("Open statistics settings"))),
     );
 
     const series = analytics?.series ?? [];

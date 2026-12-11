@@ -244,7 +244,7 @@ export function header(title, intro, ...tools) {
 
 export function table(columns, rows, { rowKey } = {}) {
   return el(
-    "div.table-frame",
+    "div.table-frame.table-cards",
     { tabindex: "0", role: "region", "aria-label": t("Scrollable table") },
     el(
       "table.table",
@@ -256,7 +256,11 @@ export function table(columns, rows, { rowKey } = {}) {
             "tr",
             { "data-key": rowKey?.(row) },
             columns.map((column) =>
-              el(column.mono ? "td.mono" : "td", column.cell(row)),
+              el(
+                column.mono ? "td.mono" : "td",
+                typeof column.title === "string" && column.title ? { "data-label": column.title } : null,
+                column.cell(row),
+              ),
             ),
           ),
         ),
@@ -517,8 +521,8 @@ function verdictOf(rule) {
   return challenge === "js_pow" ? "js" : "captcha";
 }
 
-// The rule matrix's action: one row of choices instead of a menu, plus the ban length or the captcha
-// kind where those apply. Emits the same shapes as `actionControl`.
+// The rule matrix's action as a menu, its colour showing how strict it is, plus the ban length or the
+// captcha kind where those apply. Emits the same shapes as `actionControl`.
 export function verdictControl(rule, onChange, label, { defaultBanSecs, allow = VERDICTS.map(([value]) => value) } = {}) {
   const current = actionOf(rule);
   let verdict = verdictOf(rule);
@@ -542,7 +546,12 @@ export function verdictControl(rule, onChange, label, { defaultBanSecs, allow = 
     emit();
   }, { "aria-label": t("{label}: captcha kind", { label }) });
   const extra = el("div.verdict-extra");
-  const group = el("div.verdicts", { role: "radiogroup", "aria-label": label });
+  const choice = select(verdict, VERDICTS.filter(([value]) => allow.includes(value)), (value) => {
+    verdict = value;
+    draw();
+    emit();
+  }, { "aria-label": label });
+  choice.classList.add("verdict-select");
 
   function emit() {
     if (verdict === "full-drop" && banSecs !== null) onChange({ action: "full-drop", ban_secs: banSecs });
@@ -552,32 +561,71 @@ export function verdictControl(rule, onChange, label, { defaultBanSecs, allow = 
   }
 
   function draw() {
-    group.replaceChildren(
-      ...VERDICTS.filter(([value]) => allow.includes(value)).map(([value, text]) =>
-        el(
-          "button",
-          {
-            type: "button",
-            role: "radio",
-            "data-verdict": value,
-            "aria-checked": value === verdict ? "true" : "false",
-            onclick: () => {
-              verdict = value;
-              draw();
-              emit();
-            },
-          },
-          text,
-        ),
-      ),
-    );
+    choice.dataset.verdict = verdict;
     extra.replaceChildren(
       ...(verdict === "full-drop" ? [seconds] : []),
       ...(verdict === "captcha" ? [kind] : []),
     );
   }
   draw();
-  return el("div.matrix-controls", group, extra);
+  return el("div.matrix-controls", extra, choice);
+}
+
+// Keeps the chosen tab in the address without a new history entry, so a reload or a shared link
+// opens the same tab.
+function keepTab(key) {
+  const parts = location.hash.replace(/^#\/?/, "").split("/");
+  const base = parts[0] === "d" ? parts.slice(0, 3) : parts.slice(0, 1);
+  history.replaceState(null, "", `#/${[...base, key].join("/")}`);
+}
+
+// Tabs that only show and hide their panes: everything stays drawn, so saving works the same as on
+// one long page. `items` are [key, label, hint].
+export function paneTabs(items, current) {
+  const known = items.some(([key]) => key === current) ? current : items[0][0];
+  const panes = new Map(items.map(([key]) => [key, el("div.tab-pane", { "data-pane": key, hidden: key !== known })]));
+  const strip = el("div.tabs.page-tabs", { role: "tablist" });
+  const hint = el("p.hint.tab-hint");
+  let active = known;
+
+  function choose(key) {
+    active = key;
+    for (const [paneKey, pane] of panes) pane.hidden = paneKey !== key;
+    keepTab(key);
+    draw();
+  }
+
+  function draw() {
+    strip.replaceChildren(
+      ...items.map(([key, label]) => el(
+        "button",
+        {
+          type: "button",
+          role: "tab",
+          "aria-selected": key === active ? "true" : "false",
+          tabindex: key === active ? "0" : "-1",
+          onclick: () => choose(key),
+        },
+        label,
+      )),
+    );
+    const entry = items.find(([key]) => key === active);
+    hint.textContent = entry?.[2] ?? "";
+    hint.hidden = !entry?.[2];
+  }
+  draw();
+  return {
+    nodes: [strip, hint, ...panes.values()],
+    pane: (key) => panes.get(key),
+    get active() {
+      return active;
+    },
+  };
+}
+
+// Settings most people never change, folded away until someone opens them.
+export function advanced(summary, ...content) {
+  return el("details.advanced", el("summary", icon("bx-slider-alt"), summary), el("div.advanced-body", content));
 }
 
 export function matrixRow(name, hint, control) {

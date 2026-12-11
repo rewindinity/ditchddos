@@ -25,7 +25,7 @@ and without either the node runs `--all` with XDP.
 
 ## Joining a node from the panel
 
-**Administration → Clusters** on the main node lists the nodes it sends to. **Add a node** asks for
+**System → Clusters** on the main node lists the nodes it sends to. **Add a node** asks for
 the address this node reaches it at (an IP address or a host name, port `9443` unless changed) and
 issues one command:
 
@@ -131,7 +131,7 @@ refused. Promoting the node (**Edit here**) makes every page editable again.
 
 ## Moving to a new cluster CA
 
-**Administration → Clusters → Advanced → Move to a new CA** replaces the CA the panel keeps in
+**System → Clusters → Advanced → Move to a new CA** replaces the CA the panel keeps in
 `certs/cluster/`. Every node first trusts both CAs and gets a certificate from the new one; then the
 panel switches its client certificate, and the nodes drop the old CA. No restart is needed. If a node
 refuses the first step, every node goes back to the old CA. Nodes that cannot take part (unreachable,

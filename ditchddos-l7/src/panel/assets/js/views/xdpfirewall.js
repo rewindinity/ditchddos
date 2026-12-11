@@ -2,15 +2,21 @@ import { api } from "../api.js";
 import { el } from "../dom.js";
 import { compact, duration } from "../format.js";
 import {
+  advanced,
   button,
   confirmDialog,
   empty,
+  failure,
   field,
+  formDialog,
   input,
   linesInput,
   notice,
   numberInput,
+  panel,
+  pill,
   section,
+  segmented,
   select,
   statusDot,
   table,
@@ -20,15 +26,26 @@ import {
 import { t } from "../i18n.js";
 
 const MODES = [
-  ["no_block", t("Block nothing")],
-  ["allow_selected", t("Allow only the listed ports")],
-  ["deny_selected", t("Block only the listed ports")],
+  ["no_block", t("Off")],
+  ["deny_selected", t("Block selected ports")],
+  ["allow_selected", t("Allow only selected ports")],
 ];
+
+const MODE_HINTS = {
+  no_block: t("Nothing is filtered. Rules are kept and apply once a mode is chosen."),
+  deny_selected: t("Every port stays open except what a Drop rule closes."),
+  allow_selected: t("Only ports a Pass rule opens accept connections. This node's own ports and the SSH port stay open automatically."),
+};
 
 const PROTOS = [
   ["tcp", "TCP"],
   ["udp", "UDP"],
   ["tcp_udp", "TCP + UDP"],
+];
+
+const ACTIONS = [
+  ["pass", t("Pass")],
+  ["drop", t("Drop")],
 ];
 
 const ICMP = [
@@ -62,8 +79,60 @@ function stateDot(status, pending) {
   return statusDot("idle", t("Blocks nothing"));
 }
 
+const actionOf = (rule, mode) => rule.action ?? (mode === "deny_selected" ? "drop" : "pass");
+const PORTS = /^\s*\d{1,5}\s*(-\s*\d{1,5}\s*)?$/;
+
+// The fields of one rule, filled from and written to `rule`.
+function ruleFields(rule) {
+  const sourcesHint = el("p.hint");
+  const describe = () => {
+    sourcesHint.textContent = rule.action === "drop"
+      ? t("Optional blocklist: only these addresses are dropped, one per line. Empty drops everyone.")
+      : t("Optional allowlist: only these addresses pass, one per line. Empty lets everyone through.");
+  };
+  describe();
+  const sources = linesInput(rule.sources ?? [], (values) => { rule.sources = values; }, {
+    class: "input mono",
+    rows: 3,
+    placeholder: "203.0.113.7\n10.8.0.0/24\n2001:db8::/48",
+  });
+  const ports = input(String(rule.ports ?? ""), (value) => {
+    rule.ports = /^\d+$/.test(value.trim()) ? Number(value) : value.trim();
+  }, { class: "input mono", placeholder: t("443 or 1000-2000"), required: true, pattern: PORTS.source });
+  return el(
+    "div.rule-form",
+    el(
+      "div.rule-form-row",
+      field(t("Action"), segmented(rule.action, ACTIONS, (value) => {
+        rule.action = value;
+        describe();
+      }, t("Action"))),
+      field(t("Protocol"), segmented(rule.proto, PROTOS, (value) => { rule.proto = value; }, t("Protocol"))),
+      field(t("Port or range"), ports),
+    ),
+    el("div.field", el("label", t("Source addresses")), sources, sourcesHint),
+    field(t("Description"), input(rule.comment ?? "", (value) => { rule.comment = value; }, {
+      placeholder: t("Optional, for example: MySQL for the office VPN"),
+      maxlength: 200,
+    })),
+  );
+}
+
+function checkRule(rule) {
+  if (!PORTS.test(String(rule.ports))) throw new Error(t("Enter a port from 1 to 65535 or a range such as 1000-2000."));
+}
+
+function cleanRule(rule) {
+  const out = { proto: rule.proto, ports: rule.ports, action: rule.action };
+  if (rule.sources?.length) out.sources = rule.sources;
+  if (rule.comment?.trim()) out.comment = rule.comment.trim();
+  if (rule.enabled === false) out.enabled = false;
+  return out;
+}
+
 export function hostFirewallSection() {
-  const body = el("div");
+  const settingsBody = el("div.stack");
+  const rulesBody = el("div");
   const banner = el("div");
   let timer = null;
   let view = null;
@@ -95,100 +164,159 @@ export function hostFirewallSection() {
     );
   }
 
-  function rulesTable(draft, redraw) {
-    const rows = draft.rules.map((rule, index) => ({ rule, index }));
-    return el(
-      "div",
-      rows.length === 0
-        ? empty(t("No rules"), t("In allow mode only this node's own ports and the SSH port stay open."))
-        : table(
-            [
-              {
-                title: t("Protocol"),
-                cell: ({ rule }) => select(rule.proto, PROTOS, (value) => { rule.proto = value; }),
-              },
-              {
-                title: t("Ports"),
-                cell: ({ rule }) => input(String(rule.ports), (value) => {
-                  rule.ports = /^\d+$/.test(value.trim()) ? Number(value) : value.trim();
-                }, { class: "input mono", placeholder: "443 or 1000-2000", "aria-label": t("Ports") }),
-              },
-              {
-                title: t("Only from"),
-                cell: ({ rule }) => input((rule.sources ?? []).join(", "), (value) => {
-                  rule.sources = value.split(",").map((part) => part.trim()).filter(Boolean);
-                }, { class: "input mono", placeholder: t("anyone"), "aria-label": t("Only from") }),
-              },
-              {
-                title: t("Comment"),
-                cell: ({ rule }) => input(rule.comment ?? "", (value) => { rule.comment = value; }, { "aria-label": t("Comment") }),
-              },
-              {
-                title: "",
-                cell: ({ index }) => button(t("Remove"), () => {
-                  draft.rules.splice(index, 1);
-                  redraw();
-                }, { name: "bx-x" }),
-              },
-            ],
-            rows,
-            { rowKey: ({ index }) => String(index) },
-          ),
-      button(t("Add a rule"), () => {
-        draft.rules.push({ proto: "tcp", ports: "", sources: [], comment: "" });
-        redraw();
-      }, { name: "bx-plus" }),
-    );
-  }
+  const saved = () => structuredClone(view?.firewall ?? view?.defaults ?? { mode: "no_block", rules: [], admin_networks: [], icmp: "allow", confirm_secs: 120, flow_ttl_secs: 300 });
 
-  async function save(draft, managed) {
-    const firewall = managed ? draft : null;
-    const send = (confirmNoListener) => api.updateFirewall(firewall, confirmNoListener);
+  async function save(next, done = t("Saved the firewall"), redrawSettings = true) {
+    const send = (confirmNoListener) => api.updateFirewall(next, confirmNoListener);
     try {
-      update(await send(false), true);
+      update(await send(false), redrawSettings);
     } catch (err) {
       if (err.status !== 409 || !String(err.message).includes("listens")) throw err;
       const sure = await confirmDialog({
-        title: t("Nothing listens on port {port}", { port: draft.ssh_port }),
+        title: t("Nothing listens on port {port}", { port: next.ssh_port }),
         body: t("If this is not the port your SSH server uses, an enforced firewall can lock you out of this host. Save it anyway?"),
         action: t("Save anyway"),
       });
-      if (!sure) return;
-      update(await send(true), true);
+      if (!sure) return false;
+      update(await send(true), redrawSettings);
     }
-    toast(t("Saved the firewall"));
+    toast(done);
+    return true;
   }
 
-  function draw() {
-    const managed = { on: Boolean(view?.firewall) };
-    const draft = structuredClone(view?.firewall ?? view?.defaults ?? { mode: "no_block", rules: [], admin_networks: [], icmp: "allow", confirm_secs: 120, flow_ttl_secs: 300 });
-    draft.rules ??= [];
+  // Applies one change to the saved rules and saves them, so the table always shows what is in force.
+  async function changeRules(change, done) {
+    const next = saved();
+    next.rules ??= [];
+    change(next.rules, next.mode);
+    next.rules = next.rules.map(cleanRule);
+    await save(next, done, false);
+  }
+
+  function ruleDialog(index) {
+    const mode = view?.firewall?.mode ?? "no_block";
+    const existing = index === undefined ? null : view.firewall.rules[index];
+    const rule = existing
+      ? { ...structuredClone(existing), action: actionOf(existing, mode) }
+      : { proto: "tcp", ports: "", sources: [], comment: "", action: mode === "deny_selected" ? "drop" : "pass" };
+    formDialog({
+      title: existing ? t("Edit rule") : t("Add a rule"),
+      fields: ruleFields(rule),
+      submit: existing ? t("Save rule") : t("Add rule"),
+      onSubmit: async () => {
+        checkRule(rule);
+        await changeRules((rules) => {
+          if (existing) rules[index] = rule;
+          else rules.push(rule);
+        }, existing ? t("Saved the rule") : t("Added the rule"));
+      },
+    });
+  }
+
+  function drawSettings() {
+    const draft = saved();
     draft.admin_networks ??= [];
-    const rules = el("div");
-    const redraw = () => rules.replaceChildren(rulesTable(draft, redraw));
-    redraw();
+    const managed = { on: Boolean(view?.firewall) };
     const open = view?.always_open ?? { tcp: [], udp: [] };
-    body.replaceChildren(
-      el("p", stateDot(view?.status, view?.pending)),
-      toggle(managed.on, (value) => { managed.on = value; }, t("Manage the firewall from the panel"),
-        t("Off leaves the firewall to ditchddos-xdp firewall on each host.")),
+    const modeHint = el("p.hint", MODE_HINTS[draft.mode]);
+    const ssh = numberInput(draft.ssh_port ?? 0, (value) => { draft.ssh_port = value > 0 ? value : undefined; }, { min: 0, max: 65535, placeholder: "22" });
+    const chips = (ports) => ports.length ? ports.map((port) => el("span.port-chip", String(port))) : el("span.hint", t("none"));
+    settingsBody.replaceChildren(
+      el("div.firewall-state", stateDot(view?.status, view?.pending)),
+      field(t("Mode"), segmented(draft.mode, MODES, (value) => {
+        draft.mode = value;
+        modeHint.textContent = MODE_HINTS[value];
+        if (value !== "no_block" && !draft.ssh_port) {
+          draft.ssh_port = 22;
+          ssh.value = "22";
+        }
+      }, t("Mode"))),
+      modeHint,
       el(
         "div.field-grid",
-        field(t("Mode"), select(draft.mode, MODES, (value) => { draft.mode = value; })),
-        field(t("SSH port"), numberInput(draft.ssh_port ?? 0, (value) => { draft.ssh_port = value > 0 ? value : undefined; }, { min: 0, max: 65535 }),
-          t("Stays open in every mode. Until it is set, nothing is filtered.")),
+        field(t("SSH port"), ssh, t("Always stays open. Until it is set, nothing is filtered.")),
         field(t("Ping (ICMP echo)"), select(draft.icmp, ICMP, (value) => { draft.icmp = value; })),
-        field(t("Confirmation time (seconds)"), numberInput(draft.confirm_secs, (value) => { draft.confirm_secs = value; }, { min: 1, max: 3600 })),
       ),
-      field(t("Admin addresses"), linesInput(draft.admin_networks, (values) => { draft.admin_networks = values; }, { class: "input mono", rows: 3, placeholder: "203.0.113.7\n2001:db8::/48" }),
-        t("Pass every rule in every mode, like the trusted networks and the panel's allowed networks.")),
-      el("h3.subhead", t("Rules")),
-      rules,
-      el("p.hint", t("Always open on this node: TCP {tcp}; UDP {udp}.", {
-        tcp: open.tcp.join(", ") || t("none"),
-        udp: open.udp.join(", ") || t("none"),
-      })),
-      button(t("Save the firewall"), () => save(draft, managed.on), { kind: "primary", name: "bx-save" }),
+      el(
+        "div.always-open",
+        el("strong", t("Open automatically on this node")),
+        el("div.always-open-row", el("span.always-open-label", "TCP"), chips([...new Set([...open.tcp, ...(draft.ssh_port ? [draft.ssh_port] : [])])].sort((a, b) => a - b))),
+        el("div.always-open-row", el("span.always-open-label", "UDP"), chips(open.udp)),
+        el("p.hint", t("DitchDDoS listeners, the panel, HTTP/3, the SSH port and declared services. No rule can close them.")),
+      ),
+      advanced(
+        t("Advanced firewall settings"),
+        field(t("Admin addresses"), linesInput(draft.admin_networks, (values) => { draft.admin_networks = values; }, { class: "input mono", rows: 3, placeholder: "203.0.113.7\n2001:db8::/48" }),
+          t("Pass every rule in every mode, like the trusted networks and the panel's allowed networks.")),
+        el(
+          "div.field-grid",
+          field(t("Confirmation time (seconds)"), numberInput(draft.confirm_secs, (value) => { draft.confirm_secs = value; }, { min: 1, max: 3600 }),
+            t("A stricter change is undone unless you confirm it within this time.")),
+        ),
+        toggle(managed.on, (value) => { managed.on = value; }, t("Manage the firewall from the panel"),
+          t("Off leaves the firewall to ditchddos-xdp firewall on each host.")),
+      ),
+      el("div.form-actions", button(t("Save firewall settings"), () => save(managed.on ? draft : null), { kind: "primary", name: "bx-save" })),
+    );
+  }
+
+  function drawRules() {
+    const firewall = view?.firewall;
+    const mode = firewall?.mode ?? "no_block";
+    const rows = (firewall?.rules ?? []).map((rule, index) => ({ rule, index }));
+    const actionPill = (rule) => actionOf(rule, mode) === "drop" ? pill("bad", t("Drop")) : pill("good", t("Pass"));
+    rulesBody.replaceChildren(
+      el(
+        "div.table-tools",
+        el("span.hint", mode === "no_block"
+          ? t("The firewall is off: these rules are kept but nothing is filtered.")
+          : t("A rule for listed addresses wins over one for everyone; at a tie, Drop wins.")),
+        el("div.table-tools-end", button(t("Add a rule"), () => ruleDialog(), { kind: "primary", name: "bx-plus" })),
+      ),
+      rows.length === 0
+        ? empty(t("No firewall rules yet"), mode === "allow_selected"
+          ? t("Only this node's own ports and the SSH port are open. Add a Pass rule for every other service.")
+          : t("Add a rule to block or allow a port, a range, or single addresses on it."))
+        : table(
+          [
+            {
+              title: t("On"),
+              cell: ({ rule, index }) => toggle(rule.enabled !== false, (on) => {
+                changeRules((rules) => { rules[index].enabled = on; }, on ? t("Rule switched on") : t("Rule switched off")).catch((err) => {
+                  failure(err);
+                  drawRules();
+                });
+              }, t("Rule switched on"), null, { hideLabel: true }),
+            },
+            { title: t("Action"), cell: ({ rule }) => actionPill(rule) },
+            { title: t("Protocol"), cell: ({ rule }) => PROTOS.find(([value]) => value === rule.proto)?.[1] ?? rule.proto },
+            { title: t("Ports"), mono: true, cell: ({ rule }) => String(rule.ports) },
+            {
+              title: t("Source addresses"),
+              cell: ({ rule }) => rule.sources?.length
+                ? el("span.mono.source-list", { title: rule.sources.join("\n") }, rule.sources.length > 2 ? `${rule.sources.slice(0, 2).join(", ")} +${rule.sources.length - 2}` : rule.sources.join(", "))
+                : el("span.hint", t("Everyone")),
+            },
+            { title: t("Description"), cell: ({ rule }) => rule.comment || el("span.hint", "—") },
+            {
+              title: "",
+              cell: ({ rule, index }) => el(
+                "div.row-actions",
+                button("", () => ruleDialog(index), { name: "bx-edit", title: t("Edit rule") }),
+                button("", async () => {
+                  const sure = await confirmDialog({
+                    title: t("Delete this rule?"),
+                    body: `${actionOf(rule, mode) === "drop" ? t("Drop") : t("Pass")} ${PROTOS.find(([value]) => value === rule.proto)?.[1] ?? rule.proto} ${rule.ports}${rule.comment ? ` · ${rule.comment}` : ""}`,
+                    action: t("Delete"),
+                  });
+                  if (sure) await changeRules((rules) => { rules.splice(index, 1); }, t("Deleted the rule"));
+                }, { name: "bx-trash", title: t("Delete rule") }),
+              ),
+            },
+          ],
+          rows,
+          { rowKey: ({ index }) => String(index) },
+        ),
     );
   }
 
@@ -196,15 +324,20 @@ export function hostFirewallSection() {
     const first = view === null;
     view = next;
     drawBanner();
-    if (first || forceRedraw) draw();
+    drawRules();
+    if (first || forceRedraw) drawSettings();
   }
 
   return {
-    node: section(
-      t("Host firewall"),
-      t("Allows or blocks inbound ports in XDP, for hosts that run more than the web stack. Replies to the host's own connections pass, and a stricter change must be confirmed before it stays."),
+    node: el(
+      "div.firewall-stack",
       banner,
-      body,
+      section(
+        t("Firewall mode"),
+        t("Allows or blocks inbound ports in XDP, before traffic reaches anything else. Replies to the host's own connections always pass, and a stricter change must be confirmed before it stays."),
+        settingsBody,
+      ),
+      panel(t("Firewall rules"), null, rulesBody),
     ),
     update,
     stop: () => clearInterval(timer),

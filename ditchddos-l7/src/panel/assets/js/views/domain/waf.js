@@ -21,6 +21,7 @@ import {
 } from "../../ui.js";
 import { countryLabel, countryName, countrySearch } from "../../countries.js";
 import { domainEditor } from "./common.js";
+import { securityLevel } from "./level.js";
 import { expressionSection, modeSwitch, useAgentCategories } from "./expressions.js";
 import { t } from "../../i18n.js";
 
@@ -669,27 +670,22 @@ function rateGroup(waf, touch, scan) {
   ];
 }
 
-// The rules that advanced mode replaces, drawn again when the mode changes.
-function networkAndBots(waf, sets, touch, shared) {
-  const holder = el("div");
-  const draw = () => {
-    clear(holder).append(
-      modeSwitch(waf, touch, draw),
-      ...(waf.mode === "advanced"
-        ? [groupTitle(t("Expression rules")), expressionSection(waf, touch)]
-        : [
-          groupTitle(t("Fast access lists")),
-          listsSection(waf, touch),
-          ...networkGroup(waf, sets, touch),
-          ...botsGroup(waf, sets, touch, shared),
-        ]),
-    );
-  };
-  draw();
-  return holder;
+function accessTab(waf, sets, touch, redraw) {
+  return [
+    modeSwitch(waf, touch, redraw),
+    ...(waf.mode === "advanced"
+      ? [groupTitle(t("Expression rules")), expressionSection(waf, touch)]
+      : [groupTitle(t("Fast access lists")), listsSection(waf, touch), ...networkGroup(waf, sets, touch)]),
+  ];
 }
 
-export async function render(root, { domain: name }) {
+function botsTab(waf, sets, touch, shared) {
+  return waf.mode === "advanced"
+    ? [notice("info", t("Advanced mode is on"), t("Expression rules under Access rules replace these settings. Switch back to basic mode there to use them."))]
+    : botsGroup(waf, sets, touch, shared);
+}
+
+export async function render(root, { domain: name, params }) {
   let sets = [];
   let shared = { ja4_tool_fingerprints: [], scan_protection: { enabled: true, threshold: 50, window_secs: 60, ban_secs: 3600 } };
   try {
@@ -705,20 +701,40 @@ export async function render(root, { domain: name }) {
     scopes: ["waf"],
     view: "waf",
     title: t("WAF rules"),
-    intro: t("Checked top to bottom: the lists, network and geo, automated threats, request inspection, then rate limits. The first rule that stops a request decides."),
+    intro: t("Pick a security level, then fine-tune it on the tabs. Rules are checked in tab order, and the first one that stops a request decides."),
     saved: t("Rules saved"),
-    build: (view, touch) => {
-      const { waf } = view.domain;
-      return [
-        view.domain.waf.paused
-          ? notice("warn", t("Protection is paused"), t("None of these rules apply until it is resumed under Settings."))
-          : null,
-        networkAndBots(waf, sets, touch, shared),
-        ...inspectionGroup(view, touch),
-        decoySection(waf, touch),
-        crsSection(waf, touch),
-        ...rateGroup(waf, touch, shared.scan_protection),
-      ];
-    },
+    tab: params?.[0],
+    build: (view, touch, context) => [
+      view.domain.waf.paused
+        ? notice("warn", t("Protection is paused"), t("None of these rules apply until it is resumed under Settings."))
+        : null,
+      securityLevel(view.domain, touch, context),
+    ],
+    tabs: [
+      {
+        key: "access",
+        label: t("Access rules"),
+        hint: t("Who gets in by address alone: allow and block lists, countries, networks and IP sets."),
+        build: (view, touch, context) => accessTab(view.domain.waf, sets, touch, context.redraw),
+      },
+      {
+        key: "bots",
+        label: t("Bots"),
+        hint: t("Recognized from the User-Agent and the TLS fingerprint."),
+        build: (view, touch) => botsTab(view.domain.waf, sets, touch, shared),
+      },
+      {
+        key: "attacks",
+        label: t("Attack protection"),
+        hint: t("Looks inside requests for injections, file probes and known attack patterns."),
+        build: (view, touch) => [...inspectionGroup(view, touch), decoySection(view.domain.waf, touch), crsSection(view.domain.waf, touch)],
+      },
+      {
+        key: "rate",
+        label: t("Rate limiting"),
+        hint: t("How many requests one client may send before it is challenged or banned."),
+        build: (view, touch) => rateGroup(view.domain.waf, touch, shared.scan_protection),
+      },
+    ],
   });
 }

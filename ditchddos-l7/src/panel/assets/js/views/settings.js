@@ -20,6 +20,7 @@ import {
   table,
   toast,
   toggle,
+  paneTabs,
 } from "../ui.js";
 import { language, LANGUAGES, t } from "../i18n.js";
 
@@ -74,7 +75,7 @@ function pagesSection(pages, reload) {
   const draft = { ...pages };
   return section(
     t("Visitor pages"),
-    t("The language of challenge and error pages for every domain. A domain can pick its own under Captcha & PoW."),
+    t("The language of challenge and error pages for every domain. A domain can pick its own under Challenges."),
     field(t("Language"), select(draft.language, pageLanguageOptions(), (value) => { draft.language = value; }), t("A browser language without a translation gets English.")),
     saveButton(t("Save visitor pages"), async () => {
       await api.savePages(draft);
@@ -317,7 +318,7 @@ function cacheSection(settings, reload) {
         type: "number",
         min: 0,
         placeholder: thresholds.length > 1 ? t("Differs by domain; leave empty to keep") : "",
-      }), thresholds.length > 1 ? t("Now {sizes}.", { sizes: thresholds.map((value) => bytes(value)).join(", ") }) : t("Each domain can still change its own under Cache & uptime.")),
+      }), thresholds.length > 1 ? t("Now {sizes}.", { sizes: thresholds.map((value) => bytes(value)).join(", ") }) : t("Each domain can still change its own under Caching.")),
     ),
     saveButton(t("Save cache settings"), async () => {
       await api.updateNodeSection("cache", draft);
@@ -514,27 +515,33 @@ function observabilitySection(settings, reload) {
   );
 }
 
-export async function render(root) {
-  const body = el("div");
+export async function render(root, params = []) {
+  const top = el("div");
+  const tabs = paneTabs([
+    ["general", t("General"), t("How the panel looks for you, and the language visitors see on challenge and error pages.")],
+    ["statistics", t("Statistics & monitoring"), t("What is recorded for Overview and Analytics, and what Prometheus and the logs get.")],
+    ["security", t("Security"), t("Defaults for every domain and every node. A domain can override them under its WAF rules.")],
+    ["node", t("This node"), t("Saved on this node only: its name, listeners, panel access and certificates. Each section saves on its own.")],
+  ], params[0]);
   async function reload() {
     let settings;
     let shared;
     try {
       [settings, shared] = await Promise.all([api.nodeSettings(), api.settings()]);
     } catch (err) {
-      body.replaceChildren(notice("bad", t("Settings could not be loaded"), err.message));
+      top.replaceChildren(notice("bad", t("Settings could not be loaded"), err.message));
       return;
     }
     const restart = settings.restart_required.map((name) => RESTART_NAMES[name] ?? name);
-    body.replaceChildren(
+    top.replaceChildren(
       restart.length > 0
         ? notice("warn", t("Restart this node to apply every saved change"), t("Read only at start: {settings}.", { settings: restart.join(", ") }))
         : "",
-      appearanceSection(),
-      telemetrySection(shared.telemetry),
-      pagesSection(shared.pages, reload),
-      scanSection(shared.scan_protection, reload),
-      threatsSection(shared.threats, reload),
+    );
+    tabs.pane("general").replaceChildren(appearanceSection(), pagesSection(shared.pages, reload));
+    tabs.pane("statistics").replaceChildren(telemetrySection(shared.telemetry), observabilitySection(settings, reload));
+    tabs.pane("security").replaceChildren(scanSection(shared.scan_protection, reload), threatsSection(shared.threats, reload));
+    tabs.pane("node").replaceChildren(
       identitySection(settings, reload),
       clusterSection(settings),
       listenersSection(settings, reload),
@@ -542,10 +549,9 @@ export async function render(root) {
       panelSection(settings, reload),
       acmeSection(settings, reload),
       cacheSection(settings, reload),
-      observabilitySection(settings, reload),
     );
   }
-  root.append(header(t("Settings"), t("Appearance, language, statistics, and this node and cluster. Each section saves on its own; node settings stay on this node, the rest reaches every worker.")), body);
+  root.append(header(t("Settings"), t("Settings for the whole panel and this node. Domain settings are on each domain's own pages.")), top, ...tabs.nodes);
   await reload();
   return null;
 }

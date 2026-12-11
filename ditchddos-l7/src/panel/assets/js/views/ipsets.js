@@ -1146,7 +1146,7 @@ function uploadSection(refresh, initial = "malicious") {
       const uploaded = sets.find((set) => set.category === draft.category && set.file === stored);
       if (draft.xdp && uploaded?.preset_enabled === false) {
         const preset = PRESET_SWITCHES[draft.category][1];
-        toast(t("Uploaded {name}. It goes to XDP once {preset} is on under XDP filtering", { name: draft.file.name, preset }), "warn");
+        toast(t("Uploaded {name}. It goes to XDP once {preset} is on under Network firewall", { name: draft.file.name, preset }), "warn");
       } else {
         toast(t("Uploaded {name}", { name: draft.file.name }));
       }
@@ -1277,7 +1277,7 @@ function setsTable(sets, category, draw) {
               draw(await api.setIpSetXdp(set.category, set.file, action));
               const preset = PRESET_SWITCHES[set.category]?.[1];
               if (action === "drop" && set.preset_enabled === false) {
-                toast(t("{name} is dropped once {preset} is on under XDP filtering", { name: set.name, preset }), "warn");
+                toast(t("{name} is dropped once {preset} is on under Network firewall", { name: set.name, preset }), "warn");
               } else {
                 toast(t("{name}: {action}", { name: set.name, action: XDP_ACTIONS.find(([value]) => value === action)[1] }));
               }

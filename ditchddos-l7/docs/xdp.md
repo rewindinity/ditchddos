@@ -31,11 +31,21 @@ traffic, such as a WireGuard tunnel that brings in public traffic
 
 `xdp.firewall` sets the XDP port firewall: `mode` (`no_block`, `allow_selected`, `deny_selected`),
 `ssh_port`, `rules` (`proto` `tcp`, `udp` or `tcp_udp`, `ports` as `22` or `"1000-2000"`, optional
-`sources` and `comment`), `admin_networks`, `icmp` (`allow`, `limit`, `deny`), `confirm_secs` (120)
+`sources`, `comment`, `action` `pass` or `drop`, and `enabled`, true by default), `admin_networks`, `icmp` (`allow`, `limit`, `deny`), `confirm_secs` (120)
 and `flow_ttl_secs` (300). Nothing is filtered until `ssh_port` is set, and `check-config` warns
 when nothing listens on it. This node's listeners, HTTP/3, the SSH port and declared services stay
 open in every mode; the trusted networks, `panel.allowed_networks` and `admin_networks` pass every
 rule. A stricter change from the panel is undone after `confirm_secs` unless it is confirmed.
+
+A rule without `action`, as every rule saved before v0.0.5, does what its mode did with a listed
+port: it passes in `allow_selected` and drops in `deny_selected`. With actions, one port can mix
+both: a rule with `sources` decides for those sources (the longest prefix wins), and otherwise the
+rules for every source decide, then the mode. A drop beats a pass at a tie. So `drop 3306` plus
+`pass 3306 from 10.0.0.0/8` closes the port to everyone but that network, and `pass 8080` plus
+`drop 8080 from 198.51.100.7` opens it to everyone but that address. L7 turns these into the same
+port bits and source prefixes the datapath has always read (an exception becomes the prefixes
+around it), so no new ditchddos-l3 object is needed. A drop for every source cannot cover a port
+that must stay open.
 
 `xdp.protocols` declares services filtered by protocol: `wireguard` (`port`, `peers`), `dns`
 (`port`, `role` `authoritative` or `resolver`, `clients`), `ftp` (`control_port`, `passive_ports`)

@@ -2,6 +2,7 @@ import { api } from "../../api.js";
 import { clear, el } from "../../dom.js";
 import { ago, bytes, count, duration, percent } from "../../format.js";
 import {
+  advanced,
   button,
   field,
   formDialog,
@@ -227,29 +228,42 @@ export function upstreamEditor(domain, touch, health) {
     node: el(
       "div.limit-fields",
       holder,
-      el("h3.subhead", t("Paths with their own backends")),
-      el("p.hint", t("Like nginx location blocks: an exact path wins, then the first regex that matches, then the longest prefix. Every other path goes to the backends above. Each route keeps the settings below unless it sets its own balancing or health check.")),
-      routes.node,
-      el(
-        "div.field-grid",
-        field(t("Balancing"), select(proxy.balancing ?? "round_robin", BALANCING, set("balancing"))),
-        field(t("Errors before taking one out"), numberInput(proxy.max_fails ?? 3, set("max_fails")), t("Connect errors, timeouts or 5xx in a row. 0 turns passive checks off.")),
-        field(t("Kept out for (seconds)"), numberInput(proxy.fail_cooldown_secs ?? 10, set("fail_cooldown_secs"))),
-        field(t("Health check path"), input(proxy.health_path ?? "", (value) => set("health_path")(value.trim() || null), { class: "input mono", placeholder: t("Off") }), t("A GET every interval while the domain has traffic.")),
-        field(t("Health check every (seconds)"), numberInput(proxy.health_interval_secs ?? 10, set("health_interval_secs"), { min: 1 })),
-        field(t("Idle connections kept per backend"), numberInput(proxy.keepalive_connections ?? 64, set("keepalive_connections"), { min: 0 }), t("0 closes each connection after its request.")),
-        field(t("Requests at once per backend"), numberInput(proxy.max_requests_per_backend ?? 0, set("max_requests_per_backend"), { min: 0 }), t("More wait up to the connect timeout for one to end, then get 503. 0 is unlimited.")),
-        field(t("Requests at once per client"), numberInput(proxy.max_requests_per_client ?? 256, set("max_requests_per_client"), { min: 0 }), t("Across all backends; more get 503 at once. 0 is unlimited.")),
-        field(t("Client proxy headers to pass"), linesInput(proxy.pass_client_headers ?? [], set("pass_client_headers"), { class: "input mono", rows: 3, placeholder: "X-Forwarded-Port" }),
-          t("One per line. Removed by default: X-Forwarded-Port, X-Forwarded-Scheme, X-Forwarded-Ssl, X-Client-IP, True-Client-IP, CF-Connecting-IP, X-Cluster-Client-IP and Fastly-Client-IP unless a trusted proxy sent the request, and X-Original-URL, X-Rewrite-URL and X-Original-Host always.")),
+      advanced(
+        t("Paths with their own backends"),
+        el("p.hint", t("Like nginx location blocks: an exact path wins, then the first regex that matches, then the longest prefix. Every other path goes to the backends above. Each route keeps the settings below unless it sets its own balancing or health check.")),
+        routes.node,
       ),
-      el("h3.subhead", t("HTTPS backends")),
-      toggle(proxy.verify_tls ?? true, set("verify_tls"), t("Verify backend certificates")),
-      toggle(proxy.http2 ?? true, set("http2"), t("Use HTTP/2 when the backend offers it")),
-      el(
-        "div.field-grid",
-        field(t("CA file"), input(proxy.ca_path ?? "", (value) => set("ca_path")(value.trim() || null), { class: "input mono", placeholder: t("System roots") })),
-        field(t("Server name (SNI)"), input(proxy.sni ?? "", (value) => set("sni")(value.trim() || null), { placeholder: t("The backend's host") })),
+      advanced(
+        t("Load balancing and health checks"),
+        el(
+          "div.field-grid",
+          field(t("Balancing"), select(proxy.balancing ?? "round_robin", BALANCING, set("balancing"))),
+          field(t("Errors before taking one out"), numberInput(proxy.max_fails ?? 3, set("max_fails")), t("Connect errors, timeouts or 5xx in a row. 0 turns passive checks off.")),
+          field(t("Kept out for (seconds)"), numberInput(proxy.fail_cooldown_secs ?? 10, set("fail_cooldown_secs"))),
+          field(t("Health check path"), input(proxy.health_path ?? "", (value) => set("health_path")(value.trim() || null), { class: "input mono", placeholder: t("Off") }), t("A GET every interval while the domain has traffic.")),
+          field(t("Health check every (seconds)"), numberInput(proxy.health_interval_secs ?? 10, set("health_interval_secs"), { min: 1 })),
+        ),
+      ),
+      advanced(
+        t("Connections and headers to the backend"),
+        el(
+          "div.field-grid",
+          field(t("Idle connections kept per backend"), numberInput(proxy.keepalive_connections ?? 64, set("keepalive_connections"), { min: 0 }), t("0 closes each connection after its request.")),
+          field(t("Requests at once per backend"), numberInput(proxy.max_requests_per_backend ?? 0, set("max_requests_per_backend"), { min: 0 }), t("More wait up to the connect timeout for one to end, then get 503. 0 is unlimited.")),
+          field(t("Requests at once per client"), numberInput(proxy.max_requests_per_client ?? 256, set("max_requests_per_client"), { min: 0 }), t("Across all backends; more get 503 at once. 0 is unlimited.")),
+          field(t("Client proxy headers to pass"), linesInput(proxy.pass_client_headers ?? [], set("pass_client_headers"), { class: "input mono", rows: 3, placeholder: "X-Forwarded-Port" }),
+            t("One per line. Removed by default: X-Forwarded-Port, X-Forwarded-Scheme, X-Forwarded-Ssl, X-Client-IP, True-Client-IP, CF-Connecting-IP, X-Cluster-Client-IP and Fastly-Client-IP unless a trusted proxy sent the request, and X-Original-URL, X-Rewrite-URL and X-Original-Host always.")),
+        ),
+      ),
+      advanced(
+        t("HTTPS backends"),
+        toggle(proxy.verify_tls ?? true, set("verify_tls"), t("Verify backend certificates")),
+        toggle(proxy.http2 ?? true, set("http2"), t("Use HTTP/2 when the backend offers it")),
+        el(
+          "div.field-grid",
+          field(t("CA file"), input(proxy.ca_path ?? "", (value) => set("ca_path")(value.trim() || null), { class: "input mono", placeholder: t("System roots") })),
+          field(t("Server name (SNI)"), input(proxy.sni ?? "", (value) => set("sni")(value.trim() || null), { placeholder: t("The backend's host") })),
+        ),
       ),
     ),
   };

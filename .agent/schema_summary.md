@@ -328,15 +328,16 @@ Root is `DitchConfig`. Fields are `name: Type`; `[rename_all=...]` etc. are serd
 - enum FirewallMode [rename_all=snake_case] (L17): NoBlock | AllowSelected | DenySelected
 - enum FirewallProto [rename_all=snake_case] (L29): Tcp | Udp | TcpUdp
 - enum IcmpPolicy [rename_all=snake_case] (L50): Allow | Limit | Deny
-- struct FirewallRule (L158): {proto: FirewallProto, ports: PortRange, sources: Vec<String>, comment: String}
-- struct FirewallConfig (L172): {mode: FirewallMode, ssh_port: Option<u16>, rules: Vec<FirewallRule>, admin_networks: Vec<String>, icmp: IcmpPolicy, confirm_secs: u64, flow_ttl_secs: u64}
-- enum DnsRole [rename_all=snake_case] (L405): Authoritative | Resolver
-- struct WireguardService (L414): {port: u16, peers: Vec<String>}
-- struct DnsService (L423): {port: u16, role: DnsRole, clients: Vec<String>}
-- struct FtpService (L438): {control_port: u16, passive_ports: Option<PortRange>}
-- struct ConnectionMeter (L452): {new_per_min: u64, burst: u64, ban_after: u64, ban_window_secs: u64, ban_secs: u64}
-- struct SshService (L491): {port: u16, new_per_min: u64, burst: u64, ban_after: u64, ban_window_secs: u64, ban_secs: u64}
-- struct ProtocolsConfig (L531): {wireguard: Vec<WireguardService>, wireguard_handshake_pps: u64, wireguard_handshake_burst: u64, dns: Vec<DnsService>, dns_query_pps: u64, dns_query_burst: u64, dns_drop_any: bool, ftp: Vec<FtpService>, ftp_meter: ConnectionMeter, ssh: Option<SshService>}
+- enum FirewallAction [rename_all=snake_case] (L158): Pass | Drop
+- struct FirewallRule (L194): {proto: FirewallProto, ports: PortRange, sources: Vec<String>, comment: String, action: Option<FirewallAction>, enabled: bool}
+- struct FirewallConfig (L213): {mode: FirewallMode, ssh_port: Option<u16>, rules: Vec<FirewallRule>, admin_networks: Vec<String>, icmp: IcmpPolicy, confirm_secs: u64, flow_ttl_secs: u64}
+- enum DnsRole [rename_all=snake_case] (L671): Authoritative | Resolver
+- struct WireguardService (L680): {port: u16, peers: Vec<String>}
+- struct DnsService (L689): {port: u16, role: DnsRole, clients: Vec<String>}
+- struct FtpService (L704): {control_port: u16, passive_ports: Option<PortRange>}
+- struct ConnectionMeter (L718): {new_per_min: u64, burst: u64, ban_after: u64, ban_window_secs: u64, ban_secs: u64}
+- struct SshService (L757): {port: u16, new_per_min: u64, burst: u64, ban_after: u64, ban_window_secs: u64, ban_secs: u64}
+- struct ProtocolsConfig (L797): {wireguard: Vec<WireguardService>, wireguard_handshake_pps: u64, wireguard_handshake_burst: u64, dns: Vec<DnsService>, dns_query_pps: u64, dns_query_burst: u64, dns_drop_any: bool, ftp: Vec<FtpService>, ftp_meter: ConnectionMeter, ssh: Option<SshService>}
 
 ### ditchddos-l7/src/config/model/admin.rs
 - enum RoleMode [rename_all=kebab-case] (L3): All | WafOnly | PanelOnly

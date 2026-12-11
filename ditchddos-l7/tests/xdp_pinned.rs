@@ -1495,6 +1495,8 @@ fn the_firewall_plan_lands_in_the_maps_and_keeps_what_attach_detected() {
             ports: PortRange::parse("3306").expect("range"),
             sources: vec!["10.8.0.0/24".into()],
             comment: String::new(),
+            action: None,
+            enabled: true,
         }],
         ..FirewallConfig::default()
     });

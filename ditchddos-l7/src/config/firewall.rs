@@ -155,6 +155,42 @@ impl<'de> Deserialize<'de> for PortRange {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FirewallAction {
+    Pass,
+    Drop,
+}
+
+impl FirewallMode {
+    /// What a rule without an action does: rules saved before actions existed meant this.
+    #[must_use]
+    pub const fn listed_action(self) -> FirewallAction {
+        match self {
+            Self::DenySelected => FirewallAction::Drop,
+            Self::AllowSelected | Self::NoBlock => FirewallAction::Pass,
+        }
+    }
+
+    /// What a port no rule covers gets.
+    #[must_use]
+    pub const fn unlisted_action(self) -> FirewallAction {
+        match self {
+            Self::AllowSelected => FirewallAction::Drop,
+            Self::DenySelected | Self::NoBlock => FirewallAction::Pass,
+        }
+    }
+}
+
+const fn enabled_default() -> bool {
+    true
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_enabled(enabled: &bool) -> bool {
+    *enabled
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FirewallRule {
@@ -165,6 +201,11 @@ pub struct FirewallRule {
     pub sources: Vec<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub comment: String,
+    /// Unset follows the mode, as every rule did before actions existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<FirewallAction>,
+    #[serde(default = "enabled_default", skip_serializing_if = "is_enabled")]
+    pub enabled: bool,
 }
 
 /// The XDP host firewall. While `ssh_port` is unset the mode is stored but nothing is filtered,
@@ -202,15 +243,236 @@ impl Default for FirewallConfig {
 }
 
 impl FirewallRule {
-    /// Every field but the comment, destructured so that a new field cannot be left out.
-    fn key(&self) -> (FirewallProto, PortRange, &[String]) {
+    #[must_use]
+    pub fn effective_action(&self, mode: FirewallMode) -> FirewallAction {
+        self.action.unwrap_or(mode.listed_action())
+    }
+
+    fn applies(&self, tcp: bool) -> bool {
+        self.enabled
+            && if tcp {
+                self.proto.tcp()
+            } else {
+                self.proto.udp()
+            }
+    }
+
+    /// What decides traffic, destructured so that a new field cannot be left out.
+    fn key(&self, mode: FirewallMode) -> (FirewallProto, PortRange, &[String], FirewallAction) {
         let Self {
             proto,
             ports,
             sources,
             comment: _,
+            action: _,
+            enabled: _,
         } = self;
-        (*proto, *ports, sources)
+        (*proto, *ports, sources, self.effective_action(mode))
+    }
+}
+
+/// A prefix of the 128-bit space the datapath keys sources in, IPv4 mapped into ::ffff:0:0/96.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SourcePrefix {
+    pub address: u128,
+    pub bits: u8,
+}
+
+impl SourcePrefix {
+    const ALL: Self = Self {
+        address: 0,
+        bits: 0,
+    };
+
+    #[must_use]
+    pub fn of(network: IpNetwork) -> Self {
+        let (address, bits) = match network {
+            IpNetwork::V4(v4) => (
+                v4.network_address().to_ipv6_mapped().to_bits(),
+                96 + v4.netmask(),
+            ),
+            IpNetwork::V6(v6) => (v6.network_address().to_bits(), v6.netmask()),
+        };
+        Self {
+            address: address & Self::mask(bits),
+            bits,
+        }
+    }
+
+    const fn mask(bits: u8) -> u128 {
+        if bits == 0 {
+            0
+        } else {
+            u128::MAX << (128 - bits as u32)
+        }
+    }
+
+    fn contains(self, address: u128) -> bool {
+        address & Self::mask(self.bits) == self.address
+    }
+
+    fn halves(self) -> (Self, Self) {
+        let bits = self.bits + 1;
+        let high = Self {
+            address: self.address | (1u128 << (128 - u32::from(bits))),
+            bits,
+        };
+        (
+            Self {
+                address: self.address,
+                bits,
+            },
+            high,
+        )
+    }
+}
+
+fn mapped_bits(address: IpAddr) -> u128 {
+    match address {
+        IpAddr::V4(v4) => v4.to_ipv6_mapped().to_bits(),
+        IpAddr::V6(v6) => v6.to_bits(),
+    }
+}
+
+/// Which sources of one port the datapath must find listed: in allow mode those that pass, in
+/// deny mode those that are dropped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Listed {
+    Nobody,
+    Everyone,
+    Only(Vec<SourcePrefix>),
+}
+
+/// The rules of one port. Rules with sources come first and the longest prefix wins; without a
+/// source rule, the rules for every source decide, then the mode. A drop beats a pass at a tie.
+struct PortRules {
+    mode: FirewallMode,
+    base: FirewallAction,
+    scoped: std::collections::BTreeMap<SourcePrefix, FirewallAction>,
+}
+
+impl PortRules {
+    fn new<'a>(mode: FirewallMode, rules: impl Iterator<Item = &'a FirewallRule>) -> Self {
+        let mut base = None;
+        let mut scoped = std::collections::BTreeMap::new();
+        let stronger = |held: Option<FirewallAction>, next: FirewallAction| match held {
+            Some(FirewallAction::Drop) => FirewallAction::Drop,
+            _ => next,
+        };
+        for rule in rules {
+            let action = rule.effective_action(mode);
+            if rule.sources.is_empty() {
+                base = Some(stronger(base, action));
+            }
+            for network in parsed_sources(&rule.sources) {
+                let prefix = SourcePrefix::of(network);
+                let held = scoped.get(&prefix).copied();
+                scoped.insert(prefix, stronger(held, action));
+            }
+        }
+        Self {
+            mode,
+            base: base.unwrap_or(mode.unlisted_action()),
+            scoped,
+        }
+    }
+
+    fn decide(&self, address: u128) -> FirewallAction {
+        self.scoped
+            .iter()
+            .filter(|(prefix, _)| prefix.contains(address))
+            .max_by_key(|(prefix, _)| prefix.bits)
+            .map_or(self.base, |(_, action)| *action)
+    }
+
+    fn listed(&self) -> Listed {
+        let want = self.mode.listed_action();
+        let mut out = Vec::new();
+        let items: Vec<_> = self.scoped.iter().map(|(p, a)| (*p, *a)).collect();
+        walk(SourcePrefix::ALL, self.base, &items, want, &mut out);
+        match out.as_slice() {
+            [] => Listed::Nobody,
+            [only] if only.bits == 0 => Listed::Everyone,
+            _ => Listed::Only(out),
+        }
+    }
+}
+
+/// Emits the largest prefixes under `node` whose decision is `want`. `items` are the source
+/// rules inside `node`, so each level only looks at its own.
+fn walk(
+    node: SourcePrefix,
+    inherited: FirewallAction,
+    items: &[(SourcePrefix, FirewallAction)],
+    want: FirewallAction,
+    out: &mut Vec<SourcePrefix>,
+) {
+    let here = items
+        .iter()
+        .find(|(prefix, _)| *prefix == node)
+        .map_or(inherited, |(_, action)| *action);
+    let deeper: Vec<_> = items
+        .iter()
+        .filter(|(prefix, _)| prefix.bits > node.bits)
+        .copied()
+        .collect();
+    if deeper.iter().all(|(_, action)| *action == here) {
+        if here == want {
+            out.push(node);
+        }
+        return;
+    }
+    let (low, high) = node.halves();
+    let (left, right): (Vec<_>, Vec<_>) = deeper
+        .into_iter()
+        .partition(|(prefix, _)| low.contains(prefix.address));
+    walk(low, here, &left, want, out);
+    walk(high, here, &right, want, out);
+}
+
+impl FirewallConfig {
+    /// Each run of ports the same enabled rules cover, with what the datapath must list there.
+    #[must_use]
+    pub fn listed_runs(&self, tcp: bool) -> Vec<(PortRange, Listed)> {
+        let rules: Vec<&FirewallRule> =
+            self.rules.iter().filter(|rule| rule.applies(tcp)).collect();
+        let mut edges: Vec<u32> = rules
+            .iter()
+            .flat_map(|rule| [u32::from(rule.ports.first), u32::from(rule.ports.last) + 1])
+            .collect();
+        edges.sort_unstable();
+        edges.dedup();
+        let mut runs = Vec::new();
+        for pair in edges.windows(2) {
+            let (Ok(first), Ok(last)) = (u16::try_from(pair[0]), u16::try_from(pair[1] - 1)) else {
+                continue;
+            };
+            let mut covering = rules
+                .iter()
+                .copied()
+                .filter(|rule| rule.ports.contains(first))
+                .peekable();
+            if covering.peek().is_none() {
+                continue;
+            }
+            let listed = PortRules::new(self.mode, covering).listed();
+            if listed != Listed::Nobody {
+                runs.push((PortRange { first, last }, listed));
+            }
+        }
+        runs
+    }
+
+    /// What the rules decide for `source` on `port`, before always-open ports and admin addresses.
+    #[must_use]
+    pub fn decide(&self, source: IpAddr, port: u16, tcp: bool) -> FirewallAction {
+        PortRules::new(
+            self.mode,
+            self.rules
+                .iter()
+                .filter(|rule| rule.applies(tcp) && rule.ports.contains(port)),
+        )
+        .decide(mapped_bits(source))
     }
 }
 
@@ -249,15 +511,24 @@ impl FirewallConfig {
         {
             return true;
         }
-        let missing_from = |kept: &[FirewallRule], from: &[FirewallRule]| {
-            let kept: HashSet<_> = kept.iter().map(FirewallRule::key).collect();
-            from.iter().any(|rule| !kept.contains(&rule.key()))
-        };
-        match next.mode {
-            FirewallMode::AllowSelected => missing_from(&next.rules, &self.rules),
-            FirewallMode::DenySelected => missing_from(&self.rules, &next.rules),
-            FirewallMode::NoBlock => false,
+        fn keys(
+            config: &FirewallConfig,
+        ) -> HashSet<(FirewallProto, PortRange, &[String], FirewallAction)> {
+            config
+                .rules
+                .iter()
+                .filter(|rule| rule.enabled)
+                .map(|rule| rule.key(config.mode))
+                .collect()
         }
+        let (before, after) = (keys(self), keys(next));
+        // A new drop or a lost pass is the only way a rule change refuses more.
+        after
+            .iter()
+            .any(|key| key.3 == FirewallAction::Drop && !before.contains(key))
+            || before
+                .iter()
+                .any(|key| key.3 == FirewallAction::Pass && !after.contains(key))
     }
 }
 
@@ -310,20 +581,7 @@ pub fn would_pass(
     if parsed_sources(&firewall.admin_networks).any(|network| network.contains(mapped)) {
         return true;
     }
-    let listed = firewall.rules.iter().any(|rule| {
-        (if tcp {
-            rule.proto.tcp()
-        } else {
-            rule.proto.udp()
-        }) && rule.ports.contains(port)
-            && (rule.sources.is_empty()
-                || parsed_sources(&rule.sources).any(|network| network.contains(mapped)))
-    });
-    match firewall.mode {
-        FirewallMode::AllowSelected => listed,
-        FirewallMode::DenySelected => !listed,
-        FirewallMode::NoBlock => true,
-    }
+    firewall.decide(source, port, tcp) == FirewallAction::Pass
 }
 
 /// Validates the firewall against the ports that must stay open.
@@ -355,6 +613,13 @@ pub fn validate_firewall(config: &FirewallConfig, open: &AlwaysOpen) -> Result<(
         }
     }
     let mut source_entries = config.admin_networks.len();
+    for tcp in [true, false] {
+        for (run, listed) in config.listed_runs(tcp) {
+            if let Listed::Only(prefixes) = listed {
+                source_entries += prefixes.len() * run.len() as usize;
+            }
+        }
+    }
     for rule in &config.rules {
         for source in &rule.sources {
             if parse_cidr_entry(source.trim()).is_none() {
@@ -364,17 +629,16 @@ pub fn validate_firewall(config: &FirewallConfig, open: &AlwaysOpen) -> Result<(
                 ));
             }
         }
-        if !rule.sources.is_empty() {
-            if rule.ports.len() > MAX_SCOPED_PORTS {
-                return Err(format!(
-                    "xdp.firewall rule for {} has sources and covers more than {MAX_SCOPED_PORTS} ports",
-                    rule.ports
-                ));
-            }
-            let protocols = usize::from(rule.proto.tcp()) + usize::from(rule.proto.udp());
-            source_entries += rule.sources.len() * rule.ports.len() as usize * protocols;
+        if !rule.sources.is_empty() && rule.ports.len() > MAX_SCOPED_PORTS {
+            return Err(format!(
+                "xdp.firewall rule for {} has sources and covers more than {MAX_SCOPED_PORTS} ports",
+                rule.ports
+            ));
         }
-        if config.mode == FirewallMode::DenySelected && rule.sources.is_empty() {
+        if rule.enabled
+            && rule.sources.is_empty()
+            && rule.effective_action(config.mode) == FirewallAction::Drop
+        {
             let closes = |always: &[u16], applies: bool| {
                 applies
                     .then(|| always.iter().find(|port| rule.ports.contains(**port)))
@@ -711,6 +975,8 @@ mod tests {
             ports: PortRange::parse(ports).unwrap(),
             sources: sources.iter().map(ToString::to_string).collect(),
             comment: String::new(),
+            action: None,
+            enabled: true,
         }
     }
 
@@ -956,5 +1222,242 @@ mod tests {
         let mut open_resolver = config;
         open_resolver.dns[0].clients.clear();
         assert!(validate_protocols(&open_resolver).is_err());
+    }
+
+    fn acting(mut rule: FirewallRule, action: FirewallAction) -> FirewallRule {
+        rule.action = Some(action);
+        rule
+    }
+
+    fn address(text: &str) -> IpAddr {
+        text.parse().unwrap()
+    }
+
+    fn listed_holds(listed: &Listed, source: IpAddr) -> bool {
+        match listed {
+            Listed::Nobody => false,
+            Listed::Everyone => true,
+            Listed::Only(prefixes) => prefixes
+                .iter()
+                .any(|prefix| prefix.contains(mapped_bits(source))),
+        }
+    }
+
+    fn listed_at(config: &FirewallConfig, port: u16) -> Listed {
+        config
+            .listed_runs(true)
+            .into_iter()
+            .find(|(run, _)| run.contains(port))
+            .map_or(Listed::Nobody, |(_, listed)| listed)
+    }
+
+    #[test]
+    fn a_rule_saved_before_actions_reads_and_writes_the_same() {
+        let text = r#"{"proto":"tcp","ports":3306,"sources":["10.0.0.0/8"]}"#;
+        let rule: FirewallRule = serde_json::from_str(text).unwrap();
+        assert_eq!(rule.action, None);
+        assert!(rule.enabled);
+        assert_eq!(serde_json::to_string(&rule).unwrap(), text);
+        assert_eq!(
+            rule.effective_action(FirewallMode::AllowSelected),
+            FirewallAction::Pass
+        );
+        assert_eq!(
+            rule.effective_action(FirewallMode::DenySelected),
+            FirewallAction::Drop
+        );
+        let off: FirewallRule =
+            serde_json::from_str(r#"{"proto":"udp","ports":53,"action":"drop","enabled":false}"#)
+                .unwrap();
+        assert_eq!(off.action, Some(FirewallAction::Drop));
+        assert!(!off.enabled);
+    }
+
+    #[test]
+    fn a_closed_port_can_pass_listed_sources() {
+        let config = enforced(
+            FirewallMode::DenySelected,
+            vec![
+                acting(rule(FirewallProto::Tcp, "3306", &[]), FirewallAction::Drop),
+                acting(
+                    rule(FirewallProto::Tcp, "3306", &["10.0.0.0/8"]),
+                    FirewallAction::Pass,
+                ),
+            ],
+        );
+        let open = AlwaysOpen::default();
+        assert!(would_pass(&config, &open, address("10.1.2.3"), 3306, true));
+        assert!(!would_pass(
+            &config,
+            &open,
+            address("192.0.2.1"),
+            3306,
+            true
+        ));
+        assert!(!would_pass(
+            &config,
+            &open,
+            address("2001:db8::1"),
+            3306,
+            true
+        ));
+        assert!(would_pass(&config, &open, address("192.0.2.1"), 3307, true));
+        let listed = listed_at(&config, 3306);
+        assert!(!listed_holds(&listed, address("10.1.2.3")));
+        assert!(listed_holds(&listed, address("192.0.2.1")));
+        assert!(listed_holds(&listed, address("2001:db8::1")));
+    }
+
+    #[test]
+    fn an_open_port_can_drop_listed_sources() {
+        let config = enforced(
+            FirewallMode::AllowSelected,
+            vec![
+                acting(
+                    rule(FirewallProto::TcpUdp, "8000-8010", &[]),
+                    FirewallAction::Pass,
+                ),
+                acting(
+                    rule(FirewallProto::Tcp, "8005", &["198.51.100.7"]),
+                    FirewallAction::Drop,
+                ),
+                acting(rule(FirewallProto::Tcp, "8008", &[]), FirewallAction::Drop),
+            ],
+        );
+        let open = AlwaysOpen::default();
+        let blocked = address("198.51.100.7");
+        let other = address("198.51.100.8");
+        assert!(!would_pass(&config, &open, blocked, 8005, true));
+        assert!(would_pass(&config, &open, blocked, 8005, false));
+        assert!(would_pass(&config, &open, other, 8005, true));
+        assert!(would_pass(&config, &open, blocked, 8004, true));
+        assert!(!would_pass(&config, &open, other, 8008, true));
+        assert!(!would_pass(&config, &open, other, 9000, true));
+        assert_eq!(listed_at(&config, 8004), Listed::Everyone);
+        assert_eq!(listed_at(&config, 8008), Listed::Nobody);
+    }
+
+    #[test]
+    fn a_switched_off_rule_does_nothing() {
+        let mut off = acting(rule(FirewallProto::Tcp, "3306", &[]), FirewallAction::Drop);
+        off.enabled = false;
+        let config = enforced(FirewallMode::DenySelected, vec![off]);
+        assert!(would_pass(
+            &config,
+            &AlwaysOpen::default(),
+            address("192.0.2.1"),
+            3306,
+            true
+        ));
+        assert!(config.listed_runs(true).is_empty());
+    }
+
+    #[test]
+    fn the_listed_prefixes_match_every_decision() {
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let pool = [
+            "10.0.0.0/8",
+            "10.1.0.0/16",
+            "10.1.2.3",
+            "192.0.2.0/24",
+            "192.0.2.128/25",
+            "2001:db8::/32",
+            "2001:db8:1::/48",
+            "0.0.0.0/0",
+            "::/0",
+        ];
+        let probes = [
+            "10.0.0.1",
+            "10.1.2.3",
+            "10.1.9.9",
+            "192.0.2.1",
+            "192.0.2.200",
+            "203.0.113.5",
+            "2001:db8::1",
+            "2001:db8:1::5",
+            "2001:db9::1",
+            "::1",
+        ];
+        for _ in 0..300 {
+            let mode = if next() % 2 == 0 {
+                FirewallMode::AllowSelected
+            } else {
+                FirewallMode::DenySelected
+            };
+            let rules = (0..1 + next() % 5)
+                .map(|_| {
+                    let sources: Vec<&str> = (0..next() % 3)
+                        .map(|_| pool[(next() % pool.len() as u64) as usize])
+                        .collect();
+                    let mut made = rule(FirewallProto::Tcp, "443", &sources);
+                    made.action = match next() % 3 {
+                        0 => None,
+                        1 => Some(FirewallAction::Pass),
+                        _ => Some(FirewallAction::Drop),
+                    };
+                    made
+                })
+                .collect();
+            let config = enforced(mode, rules);
+            let listed = listed_at(&config, 443);
+            for probe in probes {
+                let source = address(probe);
+                assert_eq!(
+                    listed_holds(&listed, source),
+                    config.decide(source, 443, true) == mode.listed_action(),
+                    "{probe} in {config:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_drop_or_a_lost_pass_needs_a_confirmation() {
+        let pass = acting(rule(FirewallProto::Tcp, "8080", &[]), FirewallAction::Pass);
+        let drop = acting(
+            rule(FirewallProto::Tcp, "3306", &["192.0.2.1"]),
+            FirewallAction::Drop,
+        );
+        let base = enforced(FirewallMode::AllowSelected, vec![pass.clone()]);
+        let with_drop = enforced(
+            FirewallMode::AllowSelected,
+            vec![pass.clone(), drop.clone()],
+        );
+        assert!(base.is_stricter(&with_drop));
+        assert!(!with_drop.is_stricter(&base));
+        assert!(with_drop.is_stricter(&enforced(FirewallMode::AllowSelected, vec![drop])));
+        let mut paused = pass;
+        paused.enabled = false;
+        assert!(base.is_stricter(&enforced(FirewallMode::AllowSelected, vec![paused])));
+    }
+
+    #[test]
+    fn a_drop_for_everyone_cannot_close_an_always_open_port() {
+        let open = AlwaysOpen {
+            tcp: vec![443],
+            ..AlwaysOpen::default()
+        };
+        let config = enforced(
+            FirewallMode::AllowSelected,
+            vec![acting(
+                rule(FirewallProto::Tcp, "400-500", &[]),
+                FirewallAction::Drop,
+            )],
+        );
+        assert!(validate_firewall(&config, &open).is_err());
+        let scoped = enforced(
+            FirewallMode::AllowSelected,
+            vec![acting(
+                rule(FirewallProto::Tcp, "443", &["192.0.2.1"]),
+                FirewallAction::Drop,
+            )],
+        );
+        assert!(validate_firewall(&scoped, &open).is_ok());
     }
 }

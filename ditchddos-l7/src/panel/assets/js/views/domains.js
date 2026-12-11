@@ -51,7 +51,7 @@ const CERTIFICATE_CHOICES = [
 ];
 
 export function addDomain() {
-  const draft = { domain: "", type: "proxy", target: "", certificate: "acme" };
+  const draft = { domain: "", kind: "website", type: "proxy", target: "", certificate: "acme" };
   const pair = { cert: "", key: "" };
   const uploadFields = el("div", certificateFields(pair));
   const certificateHint = el("p.hint", { "aria-live": "polite" });
@@ -73,6 +73,10 @@ export function addDomain() {
         autocapitalize: "none",
         spellcheck: "false",
       }), t("Use *.example.com to cover its subdomains.")),
+      field(t("What runs on it"), select("website", [
+        ["website", t("A website or web app")],
+        ["api", t("An API or a mobile app backend")],
+      ], (value) => { draft.kind = value; }), t("An API is never challenged: its clients cannot solve a challenge, so they are limited or blocked instead.")),
       field(t("How it is served"), select("proxy", [
         ["proxy", t("Reverse proxy to a backend")],
         ["static", t("Static files from this server")],
@@ -102,6 +106,12 @@ export function addDomain() {
       const certificate = draft.certificate === "upload" ? { certificate_pem: pair.cert, private_key_pem: pair.key } : null;
       const created = await api.createDomain(body, certificate);
       const name = created.domain.domain;
+      if (draft.kind === "api") {
+        const { waf } = created.domain;
+        Object.assign(waf.anti_bot, { cli_tools_action: "pass", ja4_mismatch_action: "pass" });
+        waf.rate_limit.soft_limit_action = "drop";
+        await api.updateDomain(name, created.domain, created.revision);
+      }
       toast(t("Added {domain}", { domain: name }));
       domainsChanged();
       location.hash = domainHref(name);

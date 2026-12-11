@@ -91,11 +91,11 @@ export async function render(root) {
       return;
     }
     running = state.running;
-    clear(results).append(
+    clear(results).append(...[
       running ? notice("warn", t("A check is running"), t("Results appear as each part finishes.")) : null,
       !state.l3_available && !choice.from ? notice("warn", t("The L3 self-test is unavailable"), t("Attach the XDP object again with this version so that it pins its program.")) : null,
       report(state),
-    );
+    ].filter(Boolean));
     drawControls();
     clearTimeout(timer);
     if (running) timer = setTimeout(refresh, POLL_MS);

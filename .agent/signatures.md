@@ -612,28 +612,41 @@ L67 impl PortRange
   L87 const fn is_empty(self) -> bool
   L91 fn ports(self) -> impl Iterator<Item = u16>
   L97 fn parse(text: &str) -> Result<Self, String>
-L160 struct FirewallRule
-L174 struct FirewallConfig
-L217 impl FirewallConfig
-  L220 fn enforced(&self) -> bool
-  L225 fn pending(&self) -> bool
-  L232 fn is_stricter(&self, next: &Self) -> bool
-L267 struct AlwaysOpen
-L292 fn would_pass(firewall: &FirewallConfig, open: &AlwaysOpen, source: IpAddr, port: u16, tcp: bool) -> bool
-L333 fn validate_firewall(config: &FirewallConfig, open: &AlwaysOpen) -> Result<(), String>
-L407 enum DnsRole
-L416 struct WireguardService
-L425 struct DnsService
-L440 struct FtpService
-L454 struct ConnectionMeter
-L493 struct SshService
-L516 impl SshService
-  L518 const fn meter(&self) -> ConnectionMeter
-L533 struct ProtocolsConfig
-L569 impl ProtocolsConfig
-  L571 fn is_empty(&self) -> bool
-  L580 fn open_ports(&self) -> (Vec<u16>, Vec<u16>)
-L637 fn validate_protocols(config: &ProtocolsConfig) -> Result<(), String>
+L160 enum FirewallAction
+L165 impl FirewallMode
+  L168 const fn listed_action(self) -> FirewallAction
+  L177 const fn unlisted_action(self) -> FirewallAction
+L196 struct FirewallRule
+L215 struct FirewallConfig
+L245 impl FirewallRule
+  L247 fn effective_action(&self, mode: FirewallMode) -> FirewallAction
+L276 struct SourcePrefix
+L281 impl SourcePrefix
+  L288 fn of(network: IpNetwork) -> Self
+L340 enum Listed
+L433 impl FirewallConfig
+  L436 fn listed_runs(&self, tcp: bool) -> Vec<(PortRange, Listed)>
+  L468 fn decide(&self, source: IpAddr, port: u16, tcp: bool) -> FirewallAction
+L479 impl FirewallConfig
+  L482 fn enforced(&self) -> bool
+  L487 fn pending(&self) -> bool
+  L494 fn is_stricter(&self, next: &Self) -> bool
+L538 struct AlwaysOpen
+L563 fn would_pass(firewall: &FirewallConfig, open: &AlwaysOpen, source: IpAddr, port: u16, tcp: bool) -> bool
+L591 fn validate_firewall(config: &FirewallConfig, open: &AlwaysOpen) -> Result<(), String>
+L673 enum DnsRole
+L682 struct WireguardService
+L691 struct DnsService
+L706 struct FtpService
+L720 struct ConnectionMeter
+L759 struct SshService
+L782 impl SshService
+  L784 const fn meter(&self) -> ConnectionMeter
+L799 struct ProtocolsConfig
+L835 impl ProtocolsConfig
+  L837 fn is_empty(&self) -> bool
+  L846 fn open_ports(&self) -> (Vec<u16>, Vec<u16>)
+L903 fn validate_protocols(config: &ProtocolsConfig) -> Result<(), String>
 
 ### ditchddos-l7/src/config/mod.rs
 L144 enum ConfigError
@@ -1973,7 +1986,7 @@ L31 (crate) const CONTENT_POLICY: &str
 
 ### ditchddos-l7/src/panel/assets.rs
 L6 (crate) struct Asset
-L127 (crate) fn find(path: &str) -> Option<&'static Asset>
+L128 (crate) fn find(path: &str) -> Option<&'static Asset>
 
 ### ditchddos-l7/src/panel/auth.rs
 L17 (crate) const MIN_PASSWORD_CHARS: usize
@@ -3284,21 +3297,21 @@ L87 impl FirewallMaps
   L218 fn protocol_counters(&self) -> Result<[u64; PROTO_STAT_SLOTS], XdpError>
 L237 struct FirewallCell
 L282 struct ProtoCell
-L360 struct FirewallPlan
-L377 fn always_open(config: &DitchConfig, mode: OperatingMode) -> AlwaysOpen
-L503 fn plan(config: &DitchConfig, mode: OperatingMode) -> FirewallPlan
-L590 fn tcp_listening(port: u16) -> bool
-L610 fn firewall_warnings(config: &DitchConfig) -> Vec<String>
-L634 struct FirewallStatus
-L649 struct ProtocolDrop
-L663 impl XdpMaps
-  L667 fn firewall_status(&self) -> Option<FirewallStatus>
-  L709 fn apply_firewall(&self, plan: &FirewallPlan) -> Result<usize, XdpError>
-L725 struct FirewallController
-L731 impl FirewallController
-  L733 const fn new(maps: Arc<XdpMaps>, engine: ConfigEngine, mode: OperatingMode) -> Self
-  L737 fn start(self) -> Option<tokio::task::JoinHandle<()>>
-L810 fn session_survives(config: &DitchConfig, mode: OperatingMode, firewall: &FirewallConfig, source: IpAddr, port: u16) -> bool
+L357 struct FirewallPlan
+L374 fn always_open(config: &DitchConfig, mode: OperatingMode) -> AlwaysOpen
+L500 fn plan(config: &DitchConfig, mode: OperatingMode) -> FirewallPlan
+L577 fn tcp_listening(port: u16) -> bool
+L597 fn firewall_warnings(config: &DitchConfig) -> Vec<String>
+L621 struct FirewallStatus
+L636 struct ProtocolDrop
+L650 impl XdpMaps
+  L654 fn firewall_status(&self) -> Option<FirewallStatus>
+  L696 fn apply_firewall(&self, plan: &FirewallPlan) -> Result<usize, XdpError>
+L712 struct FirewallController
+L718 impl FirewallController
+  L720 const fn new(maps: Arc<XdpMaps>, engine: ConfigEngine, mode: OperatingMode) -> Self
+  L724 fn start(self) -> Option<tokio::task::JoinHandle<()>>
+L797 fn session_survives(config: &DitchConfig, mode: OperatingMode, firewall: &FirewallConfig, source: IpAddr, port: u16) -> bool
 
 ### ditchddos-l7/src/xdp/manager.rs
 L36 struct SyncReport
@@ -3681,29 +3694,31 @@ L224 function notice(kind, title, body, action)
 L233 function empty(title, body, action)
 L237 function header(title, intro, ...tools)
 L245 function table(columns, rows, { rowKey } = {})
-L269 function editor(onSave)
-L302 function actionOf(rule)
-L313 const actionName(value)
-L316 const CHALLENGE_TYPES
-L327 function challengeSelect(value, onChange, label)
-L335 function actionControl(rule, onChange, label, { defaultBanSecs, actions = ACTIONS } = {})
-L374 function ja4Stack(entry)
-L379 function statusDot(kind, label)
-L384 function pill(kind, label)
-L389 function panel(title, hint, ...content)
-L397 function groupTitle(title, hint)
-L401 function facts(pairs)
-L408 function skeleton(lines = 3)
-L412 function searchInput(value, onInput, placeholder = t("Search"))
-L427 function tabs(items, current, onSelect)
-L446 function downloadJson(fileName, value)
-L456 function copyButton(text, label = t("Copy"))
-L464 function typeToConfirm({ title, body, name, action })
-L504 const VERDICTS
-L522 function verdictControl(rule, onChange, label, { defaultBanSecs, allow = VERDICTS.map(([value]) => value) } = {})
-L583 function matrixRow(name, hint, control)
-L587 function infoDialog(title, ...content)
-L605 const pageLanguageOptions()
+L273 function editor(onSave)
+L306 function actionOf(rule)
+L317 const actionName(value)
+L320 const CHALLENGE_TYPES
+L331 function challengeSelect(value, onChange, label)
+L339 function actionControl(rule, onChange, label, { defaultBanSecs, actions = ACTIONS } = {})
+L378 function ja4Stack(entry)
+L383 function statusDot(kind, label)
+L388 function pill(kind, label)
+L393 function panel(title, hint, ...content)
+L401 function groupTitle(title, hint)
+L405 function facts(pairs)
+L412 function skeleton(lines = 3)
+L416 function searchInput(value, onInput, placeholder = t("Search"))
+L431 function tabs(items, current, onSelect)
+L450 function downloadJson(fileName, value)
+L460 function copyButton(text, label = t("Copy"))
+L468 function typeToConfirm({ title, body, name, action })
+L508 const VERDICTS
+L526 function verdictControl(rule, onChange, label, { defaultBanSecs, allow = VERDICTS.map(([value]) => value) } = {})
+L584 function paneTabs(items, current)
+L627 function advanced(summary, ...content)
+L631 function matrixRow(name, hint, control)
+L635 function infoDialog(title, ...content)
+L653 const pageLanguageOptions()
 
 ### ditchddos-l7/src/panel/assets/js/views/account.js
 L653 async function render(root)
@@ -3747,7 +3762,7 @@ L7 const domainHref(name, view = "overview")
 L9 function domainsChanged()
 L13 async function loadDomain(name)
 L18 function missing(root, name)
-L42 async function domainEditor(root, name, { view: page, title, intro, tools = [], build, saved = t("Changes saved"), scopes = [] })
+L44 async function domainEditor(root, name, { view: page, title, intro, tools = [], build, tabs = null, tab = null, saved = t("Changes saved"), scopes = [] })
 
 ### ditchddos-l7/src/panel/assets/js/views/domain/connections.js
 L109 async function render(root, { domain: name })
@@ -3756,12 +3771,16 @@ L109 async function render(root, { domain: name })
 L294 async function render(root, { domain: name })
 
 ### ditchddos-l7/src/panel/assets/js/views/domain/endpoint.js
-L144 async function render(root, { domain: name })
+L144 async function render(root, { domain: name, params })
 
 ### ditchddos-l7/src/panel/assets/js/views/domain/expressions.js
 L62 function useAgentCategories(names)
 L269 function modeSwitch(waf, touch, redraw)
 L284 function expressionSection(waf, touch)
+
+### ditchddos-l7/src/panel/assets/js/views/domain/level.js
+L27 function currentLevel(waf)
+L46 function securityLevel(domain, touch, context)
 
 ### ditchddos-l7/src/panel/assets/js/views/domain/logs.js
 L5 async function render(root, { domain: name })
@@ -3780,23 +3799,23 @@ L219 function parseRules(text)
 L259 function uniqueNames(existing, pasted, fallback)
 
 ### ditchddos-l7/src/panel/assets/js/views/domain/sections.js
-L29 const HEALTH_REFRESH_MS
-L31 function backendHealth(state)
-L133 function upstreamEditor(domain, touch, health)
-L258 function modeSection(domain, touch, health)
-L290 function protocolsSection(domain, touch)
-L311 function certificateFields(pair)
-L337 function uploadCertificate(name, onDone)
-L353 function certificateSection(view, touch, reload)
-L392 function limitsSection(domain, touch)
-L423 function redirectsSection(domain, touch)
-L486 function waitingRoomSection(domain, touch)
-L507 function websocketSection(domain, touch)
-L682 function purgeCacheDialog(domainName)
-L709 function cacheRuleTester(domainName)
-L746 function optimizationSection(view, touch)
-L935 function monitorSources(monitor)
-L991 function uptimeSection(domain, touch)
+L30 const HEALTH_REFRESH_MS
+L32 function backendHealth(state)
+L134 function upstreamEditor(domain, touch, health)
+L272 function modeSection(domain, touch, health)
+L304 function protocolsSection(domain, touch)
+L325 function certificateFields(pair)
+L351 function uploadCertificate(name, onDone)
+L367 function certificateSection(view, touch, reload)
+L406 function limitsSection(domain, touch)
+L437 function redirectsSection(domain, touch)
+L500 function waitingRoomSection(domain, touch)
+L521 function websocketSection(domain, touch)
+L696 function purgeCacheDialog(domainName)
+L723 function cacheRuleTester(domainName)
+L760 function optimizationSection(view, touch)
+L949 function monitorSources(monitor)
+L1005 function uptimeSection(domain, touch)
 
 ### ditchddos-l7/src/panel/assets/js/views/domain/settings.js
 L77 async function render(root, { domain: name })
@@ -3805,12 +3824,12 @@ L77 async function render(root, { domain: name })
 L105 async function render(root, { domain: name })
 
 ### ditchddos-l7/src/panel/assets/js/views/domain/waf.js
-L30 const AGENT_CATEGORY_NAMES
-L692 async function render(root, { domain: name })
+L31 const AGENT_CATEGORY_NAMES
+L688 async function render(root, { domain: name, params })
 
 ### ditchddos-l7/src/panel/assets/js/views/domains.js
 L53 function addDomain()
-L112 async function render(root, [action])
+L122 async function render(root, [action])
 
 ### ditchddos-l7/src/panel/assets/js/views/edgesync.js
 L7 const SCOPES
@@ -3821,7 +3840,7 @@ L86 async function previewDialog(url)
 L144 function receiverSection(cluster, reload, ownDomains = [])
 
 ### ditchddos-l7/src/panel/assets/js/views/firewall.js
-L470 async function render(root)
+L470 async function render(root, params = [])
 
 ### ditchddos-l7/src/panel/assets/js/views/ipsets.js
 L73 function scheduleControls(initial, onChange, of = "feed")
@@ -3839,13 +3858,13 @@ L459 async function render(root)
 
 ### ditchddos-l7/src/panel/assets/js/views/overview.js
 L91 function sslState(row)
-L317 function render(root)
+L374 function render(root)
 
 ### ditchddos-l7/src/panel/assets/js/views/reports.js
 L281 async function render(root, params)
 
 ### ditchddos-l7/src/panel/assets/js/views/settings.js
-L517 async function render(root)
+L518 async function render(root, params = [])
 
 ### ditchddos-l7/src/panel/assets/js/views/simulation.js
 L67 async function render(root)
@@ -3854,23 +3873,23 @@ L67 async function render(root)
 L62 async function render(root)
 
 ### ditchddos-l7/src/panel/assets/js/views/underattack.js
-L23 const SWITCHES
-L45 function announce()
-L49 async function applySwitch(domain, choice)
-L64 function switchPicker(domain, onSwitched)
-L82 const isActive(row)
-L84 function stateLabel(row)
-L100 function globalLabel(entry)
-L166 async function settingsDialog(view, onSaved)
-L202 function historyTable(history)
-L279 function overviewSection()
-L363 function domainSection(domain, touch)
+L24 const SWITCHES
+L46 function announce()
+L50 async function applySwitch(domain, choice)
+L65 function switchPicker(domain, onSwitched)
+L83 const isActive(row)
+L85 function stateLabel(row)
+L101 function globalLabel(entry)
+L167 async function settingsDialog(view, onSaved)
+L203 function historyTable(history)
+L280 function overviewSection()
+L364 function domainSection(domain, touch)
 
 ### ditchddos-l7/src/panel/assets/js/views/xdpfirewall.js
-L65 function hostFirewallSection()
-L229 function servicesSection()
-L324 function captureLink(file)
-L329 function captureSection()
+L133 function hostFirewallSection()
+L362 function servicesSection()
+L457 function captureLink(file)
+L462 function captureSection()
 
 ### ditchddos-l7/src/panel/assets/js/views/xdplimits.js
 L62 function parsePorts(text)

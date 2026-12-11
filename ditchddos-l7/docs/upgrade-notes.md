@@ -6,11 +6,25 @@ the panel) before updating.
 
 ## Upgrade notes
 
+- To v0.0.5: firewall rules (`xdp.firewall.rules`) take an optional `action` (`pass` or `drop`)
+  and `enabled`. Existing rules keep their meaning and are written back unchanged until edited. The
+  panel's firewall page now writes an action on every rule it saves, and a node on an older release
+  refuses a `config.json` with those keys, so update a node before editing its firewall from a newer
+  panel or restore point. The datapath is unchanged: the ditchddos-l3 object needs no reload.
+- To v0.0.5: the panel is reorganized. The sidebar groups pages under Security, Analytics and System
+  (globally) and Security, Traffic and Analytics (per domain); Account moved to the user icon in the
+  top bar. Pages renamed: XDP filtering → **Network firewall**, Endpoint → **Origin**, Cache & uptime →
+  **Caching**, Captcha & PoW → **Challenges**. Long pages (WAF rules, Origin, Network firewall,
+  Settings) are split into tabs, and each tab has its own address (such as `#/d/example.com/waf/bots`
+  or `#/settings/node`); old addresses still open the first tab. WAF rules start with a **Security
+  level** (Low, Medium, High) that sets the bot actions and the per-client rate limit; it only
+  writes the existing fields, so `config.json` does not change shape, and a domain whose rules match
+  no level shows as Custom. Nothing needs doing on update.
 - To v0.0.5: a domain's **Connections** page lists the client connections each node holds for it now
   (`GET /api/domains/{name}/connections`, `stats: read`; workers answer `GET /cluster/v1/connections/{domain}`).
   A worker on an older release shows as not answering on that page until it is updated; nothing
   else changes.
-- To v0.0.5: cluster settings moved from Settings to **Administration → Clusters**, which adds nodes
+- To v0.0.5: cluster settings moved from Settings to **System → Clusters**, which adds nodes
   with one join command (`ditchddos cluster join`), and chooses per node its scopes, its domains and
   scopes for single domains (`cluster.peers`, absent until used; `cluster.peer_scopes` keeps its
   meaning). Existing workers and receivers keep syncing as before. Scopes for single domains need

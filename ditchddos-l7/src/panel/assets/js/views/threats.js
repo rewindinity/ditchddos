@@ -188,7 +188,7 @@ export async function render(root) {
     section(
       t("Public reporting"),
       t("Addresses that reach the violation threshold are reported to AbuseIPDB and SniffCat, each at most once per cooldown. Set the keys and the threshold under Settings."),
-      el("a.button", { href: "#/settings" }, t("Open settings")),
+      el("a.button", { href: "#/settings/security" }, t("Open settings")),
     ),
     tools,
     results,

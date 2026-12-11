@@ -96,7 +96,7 @@ const EVERY = [
 ];
 
 function restorePointsSection() {
-  const body = el("div");
+  const body = el("div.stack");
   const result = el("div");
   let data = null;
 

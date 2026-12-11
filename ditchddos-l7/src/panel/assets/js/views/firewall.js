@@ -10,7 +10,7 @@ import {
   empty,
   failure,
   field,
-  groupTitle,
+  paneTabs,
   header,
   input,
   linesInput,
@@ -467,7 +467,7 @@ function interfacesTable(xdp) {
   );
 }
 
-export async function render(root) {
+export async function render(root, params = []) {
   let filter = "";
   let nodes = [];
   let manual = { bans: [], nodes: [] };
@@ -733,10 +733,19 @@ export async function render(root) {
     }
   }
 
+  const tabs = paneTabs([
+    ["status", t("Status"), t("Where XDP runs on each node, what it loaded, and what it dropped.")],
+    ["policies", t("Drop policies"), t("Which kinds of packets are dropped: UDP reflection, ICMP and fragment floods, anomalies and listed networks.")],
+    ["firewall", t("Host firewall"), t("Which inbound ports are open, and the filters of services besides the web stack.")],
+    ["limits", t("Thresholds & SYN flood"), t("Per-source packet limits, the SYN proxy, QUIC validation, and networks that skip them.")],
+    ["bans", t("Bans"), t("Addresses dropped on every node, by hand or by the WAF.")],
+  ], params[0]);
   root.append(
-    header(t("XDP filtering"), t("Packet filtering in the network driver, before traffic reaches the WAF: interfaces, drop policies, SYN flood protection, thresholds and bans.")),
+    header(t("Network firewall"), t("Packet filtering in the network driver (XDP), before traffic reaches the WAF. It stops floods that would overwhelm the server.")),
     state,
-    groupTitle(t("Interfaces and maps")),
+    ...tabs.nodes,
+  );
+  tabs.pane("status").append(
     section(t("Interfaces"), t("Where each node's XDP program is attached. Attach it with ditchddos-xdp attach, or the templated systemd unit."), interfaces, internalSlot),
     section(t("Sets at L3"), t("What the last sync loaded on each node, and why any prefixes stayed out."), sets),
   );
@@ -745,7 +754,7 @@ export async function render(root) {
     const settings = await api.settings();
     internalSlot.replaceChildren(internalInterfaces(settings.xdp));
     if (settings.trusted_proxies) {
-      root.append(
+      tabs.pane("status").append(
         notice(
           "info",
           t("Clients behind trusted proxies are banned at L7"),
@@ -753,8 +762,7 @@ export async function render(root) {
         ),
       );
     }
-    root.append(
-      groupTitle(t("Traffic dropped")),
+    tabs.pane("status").append(
       section(
         t("Dropped packets"),
         t("Sampled by the panel from every node, so the history stays when this page reloads."),
@@ -766,24 +774,15 @@ export async function render(root) {
         dropsChart,
         dropsBreakdown,
       ),
-      groupTitle(t("Drop policies"), t("Which kinds of packets are dropped: UDP reflection, ICMP and fragment floods, anomalies and listed networks.")),
-      presetsSection(settings.xdp),
     );
+    tabs.pane("policies").append(presetsSection(settings.xdp));
   } catch (err) {
-    root.append(notice("bad", t("Presets could not be loaded"), err.message));
+    tabs.pane("policies").append(notice("bad", t("Presets could not be loaded"), err.message));
   }
 
-  root.append(
-    groupTitle(t("Host firewall and services"), t("Which inbound ports are open, and the filters of services besides the web stack.")),
-    hostFirewall.node,
-    services.node,
-    captures.node,
-    groupTitle(t("Thresholds and SYN flood protection")),
-    trusted.node,
-    limits.node,
-    synProxy.node,
-    quic.node,
-    groupTitle(t("Bans")),
+  tabs.pane("firewall").append(hostFirewall.node, services.node, captures.node);
+  tabs.pane("limits").append(trusted.node, limits.node, synProxy.node, quic.node);
+  tabs.pane("bans").append(
     section(
       t("Manual bans"),
       t("Kept by the panel with a note, and enforced on the nodes you pick until they end."),
