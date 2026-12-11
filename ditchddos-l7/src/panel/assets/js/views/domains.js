@@ -15,6 +15,7 @@ import {
   skeleton,
   table,
   toast,
+  toggle,
 } from "../ui.js";
 import { domainHref, domainsChanged } from "./domain/common.js";
 import { certificateFields } from "./domain/sections.js";
@@ -64,6 +65,13 @@ export function addDomain() {
     }[draft.certificate];
   };
   showCertificate();
+  // Offered only on a node that sends to others.
+  const localSlot = el("div", { hidden: true });
+  api.cluster().then((cluster) => {
+    if (!cluster?.nodes?.length) return;
+    localSlot.append(toggle(false, (value) => { draft.local = value; }, t("Keep on this node only"), t("The cluster nodes do not get it. You can change this on the domain's settings page.")));
+    localSlot.hidden = false;
+  }).catch(() => {});
   formDialog({
     title: t("Add domain"),
     fields: [
@@ -92,6 +100,7 @@ export function addDomain() {
       }, t("Certificate"))),
       certificateHint,
       uploadFields,
+      localSlot,
     ],
     submit: t("Add domain"),
     onSubmit: async () => {
@@ -104,6 +113,8 @@ export function addDomain() {
       const body = { domain: draft.domain, mode };
       if (draft.certificate === "none") body.tls = { mode: "none" };
       const certificate = draft.certificate === "upload" ? { certificate_pem: pair.cert, private_key_pem: pair.key } : null;
+      // Before the domain exists, so that no sync round sends it first.
+      if (draft.local) await api.setLocalDomain(draft.domain, true);
       const created = await api.createDomain(body, certificate);
       const name = created.domain.domain;
       if (draft.kind === "api") {
@@ -164,7 +175,9 @@ export async function render(root, [action]) {
   // On a node that takes pushes, which domains came from its source and which are its own.
   const managed = cluster?.managed_domains ?? {};
   const receiving = Boolean(cluster?.source) && Object.keys(managed).length > 0;
+  const kept = new Set(cluster?.nodes?.length ? cluster.local_domains ?? [] : []);
   const origin = (name) => {
+    if (kept.has(name)) return el("span.domain-origin", { title: t("The cluster nodes do not get it") }, pill("idle", t("this node only")));
     if (!receiving) return "";
     return name in managed
       ? el("span.domain-origin", { title: t("Synced from {source}", { source: cluster.source }) }, pill("idle", t("from {source}", { source: cluster.source })))

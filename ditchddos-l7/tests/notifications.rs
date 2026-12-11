@@ -374,7 +374,7 @@ async fn an_attack_on_a_worker_is_announced_edited_in_place_and_summarised() {
     let ntfy = MockDiscord::spawn().await;
     let edge = Edge::start().await;
     let tmp = TempDir::new().expect("tempdir");
-    let (engine, layout) = panel_engine(&tmp, Some(edge.api.local_addr()));
+    let (engine, layout) = panel_engine(&tmp, Some(edge.api.local_addr().expect("listening")));
     let mut config = (*engine.snapshot()).clone();
     config.notifications.ntfy = vec![
         serde_json::from_value(json!({
@@ -421,7 +421,10 @@ async fn an_attack_on_a_worker_is_announced_edited_in_place_and_summarised() {
     assert_eq!(incidents[0].domain.as_deref(), Some(SITE));
     assert_eq!(
         incidents[0].nodes,
-        [format!("http://{}", edge.api.local_addr())]
+        [format!(
+            "http://{}",
+            edge.api.local_addr().expect("listening")
+        )]
     );
     assert_eq!(incidents[0].layer, "path rules");
 

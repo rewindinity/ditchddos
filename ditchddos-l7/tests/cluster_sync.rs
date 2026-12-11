@@ -6,8 +6,8 @@ use ditchddos_l7::cluster::{
 use ditchddos_l7::config::{
     ChallengeConfig, ClusterConfig, ClusterTlsConfig, ConfigEngine, CorsConfig, DitchConfig,
     DomainConfig, DomainLimits, DomainMode, DomainWafConfig, ErrorPageConfig, HeadersConfig,
-    OptimizationConfig, PathMatchType, ProtocolConfig, TlsCertConfig, UptimeMonitorConfig,
-    WafAction,
+    OptimizationConfig, PathMatchType, ProtocolConfig, PullListener, PullSource, SyncScope,
+    TlsCertConfig, UptimeMonitorConfig, WafAction,
 };
 use ditchddos_l7::error_pages::ErrorPages;
 use ditchddos_l7::ipset::IpSetManager;
@@ -165,7 +165,11 @@ impl Worker {
         .expect("start API")
         .expect("API enabled");
 
-        let url = format!("{scheme}://localhost:{}", api.local_addr().port());
+        // A node that fetches has no address: its source knows it by name.
+        let url = match api.local_addr() {
+            Some(addr) => format!("{scheme}://localhost:{}", addr.port()),
+            None => format!("pull://{node_id}"),
+        };
         Self {
             tmp,
             layout,
@@ -228,7 +232,7 @@ impl Worker {
         body: Vec<u8>,
         encoding: Option<&str>,
     ) -> (StatusCode, Bytes) {
-        let stream = TcpStream::connect(self.api.local_addr())
+        let stream = TcpStream::connect(self.api.local_addr().expect("listening"))
             .await
             .expect("connect");
         let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
@@ -955,7 +959,7 @@ async fn a_node_that_was_down_catches_up_and_does_not_hold_back_the_others() {
     )
     .await;
     let late_url = late.url.clone();
-    let late_bind = late.api.local_addr();
+    let late_bind = late.api.local_addr().expect("listening");
     let panel = Panel::new(&[&healthy, &late]);
 
     let context = WorkerApiContext {
@@ -1611,7 +1615,7 @@ async fn half_a_client_identity_is_reported_and_not_ignored() {
 async fn plain_http_cannot_reach_a_tls_worker() {
     let worker = tls_worker(&Authority::new("cluster ca"), None).await;
 
-    let stream = TcpStream::connect(worker.api.local_addr())
+    let stream = TcpStream::connect(worker.api.local_addr().expect("listening"))
         .await
         .expect("connect");
     let sent = hyper::client::conn::http1::handshake::<_, Empty<Bytes>>(TokioIo::new(stream)).await;
@@ -1648,7 +1652,7 @@ async fn tls_12_is_not_offered_on_the_cluster_channel() {
         .with_root_certificates(roots)
         .with_no_client_auth();
 
-    let stream = TcpStream::connect(worker.api.local_addr())
+    let stream = TcpStream::connect(worker.api.local_addr().expect("listening"))
         .await
         .expect("connect");
     let connected = TlsConnector::from(Arc::new(client))
@@ -1845,7 +1849,7 @@ async fn the_ban_listing_honours_its_limit_and_its_cap() {
 #[tokio::test]
 async fn stopping_the_api_closes_its_port() {
     let worker = Worker::start("edge-1").await;
-    let addr: SocketAddr = worker.api.local_addr();
+    let addr: SocketAddr = worker.api.local_addr().expect("listening");
     let Worker { api, .. } = worker;
 
     api.shutdown().await;
@@ -2765,4 +2769,84 @@ async fn the_cluster_moves_to_a_new_ca_without_a_restart() {
     let statuses = panel.sync().await;
     let status = status_of(&statuses, &worker);
     assert!(status.in_sync && status.reachable, "{status:?}");
+}
+
+#[tokio::test]
+async fn a_node_that_fetches_syncs_over_its_own_connection_and_never_gets_a_kept_domain() {
+    let authority = Authority::new("cluster CA");
+    let panel = Panel::new(&[]);
+    let ca_dir = panel.tmp.path().join("certs/cluster");
+    fs::create_dir_all(&ca_dir).expect("ca dir");
+    authority.write_to(&ca_dir, "ca");
+    fs::write(ca_dir.join("ca.key"), authority.key.serialize_pem()).expect("ca key");
+    let port = port_outside_the_ephemeral_range();
+    let url = "pull://backup-de".to_string();
+    let www = panel.tmp.path().join("www");
+    panel.edit(|config| {
+        config.cluster.worker_nodes = vec![url.clone()];
+        config
+            .cluster
+            .peer_scopes
+            .insert(url.clone(), SyncScope::ALL.to_vec());
+        config.cluster.pull_listener = Some(PullListener {
+            bind: format!("127.0.0.1:{port}"),
+            address: "127.0.0.1".into(),
+        });
+        config.domains.push(static_domain("lab.example.com", &www));
+        config.cluster.local_domains = vec!["lab.example.com".into()];
+    });
+    // The first round opens the port; the node is not there yet.
+    let first = panel.sync().await;
+    assert!(!first[0].reachable, "{:?}", first[0]);
+
+    let node = Worker::start_with(
+        "backup-de",
+        |config, dir| {
+            let (cert, key) = authority.issue(dir, "join-node", &["backup-de"]);
+            config.cluster.tls = Some(ClusterTlsConfig {
+                cert_path: Some(cert),
+                key_path: Some(key),
+                ca_path: Some(authority.write_to(dir, "join-ca")),
+            });
+            config.cluster.api_bind = String::new();
+            config.cluster.accept = Some(SyncScope::ALL.to_vec());
+            config.cluster.source = Some(PullSource {
+                url: format!("https://127.0.0.1:{port}"),
+                name: "backup-de".into(),
+            });
+        },
+        "https",
+    )
+    .await;
+    assert_eq!(node.url, url);
+
+    let mut synced = None;
+    for _ in 0..20 {
+        let statuses = panel.sync().await;
+        if statuses[0].in_sync {
+            synced = Some(statuses[0].clone());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let status = synced.unwrap_or_else(|| panic!("never in sync: {:?}", panel.manager.statuses()));
+    assert_eq!(status.node_id.as_deref(), Some("backup-de"));
+    let names: Vec<String> = node
+        .engine
+        .load()
+        .domains
+        .iter()
+        .map(|domain| domain.domain.clone())
+        .collect();
+    assert_eq!(names, [SITE]);
+    assert_eq!(node.get(SITE, "/index.html").await.0, StatusCode::OK);
+
+    let steps = panel.manager.diagnose(&url).await.expect("a node here");
+    assert_eq!(
+        (steps[0].step, steps[0].state),
+        ("tunnel", "ok"),
+        "{steps:?}"
+    );
+    assert!(steps.iter().all(|step| step.state != "failed"), "{steps:?}");
+    assert!(panel.manager.pull_connected("backup-de").is_some());
 }

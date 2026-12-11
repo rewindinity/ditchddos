@@ -6,6 +6,14 @@ the panel) before updating.
 
 ## Upgrade notes
 
+- To v0.0.5: a cluster node can fetch from its source instead of being reached by it (**Add a
+  node** → "It fetches from this node"); it then needs no open port. Only nodes on v0.0.5 or later
+  can join this way: an older one reads the join command as damaged. The source listens on
+  `cluster.pull_listener` (port `9443` by default) once such a node is added; open that port in any
+  firewall in front of it. `cluster.local_domains` keeps domains off every node. Nothing changes for
+  nodes joined before. A node that joins with the same `node_id` as its source (both `default`
+  after a plain setup) now takes the fetch name or `node-<address>`, so their statistics stay
+  apart; a node joined earlier with a shared id keeps it until you rename it in Settings.
 - To v0.0.5: firewall rules (`xdp.firewall.rules`) take an optional `action` (`pass` or `drop`)
   and `enabled`. Existing rules keep their meaning and are written back unchanged until edited. The
   panel's firewall page now writes an action on every rule it saves, and a node on an older release

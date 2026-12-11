@@ -270,6 +270,7 @@ pub(super) fn requirement(method: &Method, parts: &[&str], uri: &Uri) -> Require
         | ("DELETE", ["cluster", "sync", "held"])
         | ("POST" | "PUT" | "DELETE", ["cluster", "nodes"])
         | ("POST", ["cluster", "sync-now" | "rotate-ca"])
+        | ("PUT", ["cluster", "local-domains"])
         | ("POST", ["cluster", "nodes", "check" | "rotate-key"]) => Needs(System, Write),
         ("GET", ["cluster"] | ["cluster", "sync" | "preview"]) => Needs(System, Read),
 

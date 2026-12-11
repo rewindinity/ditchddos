@@ -850,7 +850,7 @@ async fn purge_by_tag_url_and_prefix_across_two_nodes_and_legacy_round_trip() {
     .await
     .expect("worker api")
     .expect("enabled");
-    let worker_url = format!("http://{}", worker_api.local_addr());
+    let worker_url = format!("http://{}", worker_api.local_addr().expect("listening"));
 
     // Node 1 (panel)
     let tmp1 = TempDir::new().expect("tmp1");

@@ -93,14 +93,15 @@ DELETE  /api/presets/manual -> flush_manual (bans.rs L361)
 DELETE  /api/presets/{preset} -> flush_preset (bans.rs L362)
 GET     /api/certificates -> certificates (certificates.rs L289)
 GET     /api/tls -> certificate_overview (certificates.rs L290)
-GET     /api/cluster -> cluster_overview (cluster.rs L406)
-POST    /api/cluster/nodes -> add_cluster_node (cluster.rs L407)
-PUT     /api/cluster/nodes -> update_cluster_node (cluster.rs L411)
-DELETE  /api/cluster/nodes -> remove_cluster_node (cluster.rs L415)
-POST    /api/cluster/sync-now -> cluster_sync_now (cluster.rs L424)
-POST    /api/cluster/rotate-ca -> rotate_cluster_ca (cluster.rs L425)
-POST    /api/cluster/nodes/check -> check_cluster_node (cluster.rs L429)
-POST    /api/cluster/nodes/rotate-key -> rotate_cluster_node_key (cluster.rs L433)
+GET     /api/cluster -> cluster_overview (cluster.rs L667)
+POST    /api/cluster/nodes -> add_cluster_node (cluster.rs L668)
+PUT     /api/cluster/nodes -> update_cluster_node (cluster.rs L672)
+DELETE  /api/cluster/nodes -> remove_cluster_node (cluster.rs L676)
+POST    /api/cluster/sync-now -> cluster_sync_now (cluster.rs L685)
+PUT     /api/cluster/local-domains -> set_local_domain (cluster.rs L686)
+POST    /api/cluster/rotate-ca -> rotate_cluster_ca (cluster.rs L690)
+POST    /api/cluster/nodes/check -> check_cluster_node (cluster.rs L694)
+POST    /api/cluster/nodes/rotate-key -> rotate_cluster_node_key (cluster.rs L698)
 GET     /api/domains -> domains (domains.rs L166)
 GET     /api/domains/{name} -> domain (domains.rs L167)
 POST    /api/domains -> create_domain (domains.rs L168)
@@ -331,13 +332,13 @@ Root is `DitchConfig`. Fields are `name: Type`; `[rename_all=...]` etc. are serd
 - enum FirewallAction [rename_all=snake_case] (L158): Pass | Drop
 - struct FirewallRule (L194): {proto: FirewallProto, ports: PortRange, sources: Vec<String>, comment: String, action: Option<FirewallAction>, enabled: bool}
 - struct FirewallConfig (L213): {mode: FirewallMode, ssh_port: Option<u16>, rules: Vec<FirewallRule>, admin_networks: Vec<String>, icmp: IcmpPolicy, confirm_secs: u64, flow_ttl_secs: u64}
-- enum DnsRole [rename_all=snake_case] (L671): Authoritative | Resolver
-- struct WireguardService (L680): {port: u16, peers: Vec<String>}
-- struct DnsService (L689): {port: u16, role: DnsRole, clients: Vec<String>}
-- struct FtpService (L704): {control_port: u16, passive_ports: Option<PortRange>}
-- struct ConnectionMeter (L718): {new_per_min: u64, burst: u64, ban_after: u64, ban_window_secs: u64, ban_secs: u64}
-- struct SshService (L757): {port: u16, new_per_min: u64, burst: u64, ban_after: u64, ban_window_secs: u64, ban_secs: u64}
-- struct ProtocolsConfig (L797): {wireguard: Vec<WireguardService>, wireguard_handshake_pps: u64, wireguard_handshake_burst: u64, dns: Vec<DnsService>, dns_query_pps: u64, dns_query_burst: u64, dns_drop_any: bool, ftp: Vec<FtpService>, ftp_meter: ConnectionMeter, ssh: Option<SshService>}
+- enum DnsRole [rename_all=snake_case] (L669): Authoritative | Resolver
+- struct WireguardService (L678): {port: u16, peers: Vec<String>}
+- struct DnsService (L687): {port: u16, role: DnsRole, clients: Vec<String>}
+- struct FtpService (L702): {control_port: u16, passive_ports: Option<PortRange>}
+- struct ConnectionMeter (L716): {new_per_min: u64, burst: u64, ban_after: u64, ban_window_secs: u64, ban_secs: u64}
+- struct SshService (L755): {port: u16, new_per_min: u64, burst: u64, ban_after: u64, ban_window_secs: u64, ban_secs: u64}
+- struct ProtocolsConfig (L795): {wireguard: Vec<WireguardService>, wireguard_handshake_pps: u64, wireguard_handshake_burst: u64, dns: Vec<DnsService>, dns_query_pps: u64, dns_query_burst: u64, dns_drop_any: bool, ftp: Vec<FtpService>, ftp_meter: ConnectionMeter, ssh: Option<SshService>}
 
 ### ditchddos-l7/src/config/model/admin.rs
 - enum RoleMode [rename_all=kebab-case] (L3): All | WafOnly | PanelOnly
@@ -350,9 +351,11 @@ Root is `DitchConfig`. Fields are `name: Type`; `[rename_all=...]` etc. are serd
 - struct MetricsConfig (L271): {enabled: bool, bind: String, bearer_token: Option<String>, tls: Option<CertPairConfig>}
 - enum LogFormat [rename_all=lowercase] (L291): Text | Json
 - struct LoggingConfig (L300): {format: LogFormat}
-- struct ClusterConfig (L308): {api_key: Option<String>, worker_nodes: Vec<String>, api_bind: String, sync_interval_secs: u64, tls: Option<ClusterTlsConfig>, allowed_networks: Vec<String>, peer_scopes: std::collections::BTreeMap<String, Vec<crate::config::SyncScope>>, accept: Option<Vec<crate::config::SyncScope>>, local_paths: Vec<String>, peers: std::collections::BTreeMap<String, PeerOptions>}
-- struct PeerOptions (L358): {name: Option<String>, api_key: Option<String>, domains: Option<Vec<String>>, domain_scopes: std::collections::BTreeMap<String, Vec<crate::config::SyncScope>>}
-- struct ClusterTlsConfig (L426): {cert_path: Option<PathBuf>, key_path: Option<PathBuf>, ca_path: Option<PathBuf>}
+- struct ClusterConfig (L308): {api_key: Option<String>, worker_nodes: Vec<String>, api_bind: String, sync_interval_secs: u64, tls: Option<ClusterTlsConfig>, allowed_networks: Vec<String>, peer_scopes: std::collections::BTreeMap<String, Vec<crate::config::SyncScope>>, accept: Option<Vec<crate::config::SyncScope>>, local_paths: Vec<String>, peers: std::collections::BTreeMap<String, PeerOptions>, local_domains: Vec<String>, pull_listener: Option<PullListener>, source: Option<PullSource>}
+- struct PullListener (L347): {bind: String, address: String}
+- struct PullSource (L355): {url: String, name: String}
+- struct PeerOptions (L394): {name: Option<String>, api_key: Option<String>, domains: Option<Vec<String>>, domain_scopes: std::collections::BTreeMap<String, Vec<crate::config::SyncScope>>}
+- struct ClusterTlsConfig (L465): {cert_path: Option<PathBuf>, key_path: Option<PathBuf>, ca_path: Option<PathBuf>}
 
 ### ditchddos-l7/src/config/model/challenge.rs
 - enum ChallengeType [rename_all=snake_case] (L3): JsPow | TotalBasic | Math | Color | Balloons | Turnstile | Managed

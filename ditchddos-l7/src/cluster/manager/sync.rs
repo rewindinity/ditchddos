@@ -199,6 +199,18 @@ impl FilePlan {
     }
 }
 
+/// What this node sends anywhere: its domains but those it keeps to itself.
+fn without_local_domains(mut shared: DitchConfig, config: &DitchConfig) -> DitchConfig {
+    if !config.cluster.local_domains.is_empty() {
+        shared.domains.retain(|domain| {
+            !config
+                .cluster
+                .is_local_domain(normalize_domain(&domain.domain).as_ref())
+        });
+    }
+    shared
+}
+
 fn unix_secs(time: SystemTime) -> u64 {
     time.duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs())
@@ -230,12 +242,16 @@ impl ClusterManager {
                 () = tokio::time::sleep(Duration::from_secs(period)) => {}
             }
         }
+        if let Some(server) = self.inner.pull.lock().await.take() {
+            server.stop().await;
+        }
     }
 
     /// Runs one round against every configured worker and returns where they ended up.
     pub async fn sync_now(&self) -> Vec<NodeStatus> {
         let config = self.inner.engine.snapshot();
         self.forget_removed_nodes(&config);
+        self.ensure_pull_server(&config).await;
         if config.cluster.worker_nodes.is_empty() {
             return Vec::new();
         }
@@ -299,7 +315,7 @@ impl ClusterManager {
             .filter(|file| !own_feeds.contains(&(file.kind, file.name.clone())))
             .collect();
 
-        let shared = shared_config(config);
+        let shared = without_local_domains(shared_config(config), config);
         let config_json = serde_json::to_vec(&shared)
             .map_err(ClusterError::Serialize)?
             .into();
@@ -773,7 +789,7 @@ impl ClusterManager {
     pub fn preview(&self, url: &str) -> Option<BTreeMap<SyncScope, serde_json::Value>> {
         let config = self.inner.engine.snapshot();
         let offered = config.cluster.peer_scopes.get(url)?;
-        let mut shared = shared_config(&config);
+        let mut shared = without_local_domains(shared_config(&config), &config);
         shared.notifications.clone_from(&config.notifications);
         shared.reports.clone_from(&config.reports);
         shared.event_export.clone_from(&config.event_export);
@@ -861,6 +877,25 @@ mod tests {
         assert_eq!(value(&target.scoped_config), value(&scoped));
         assert_eq!(target.scoped_config.notifications.language, "pl");
         assert_eq!((target.domains, target.node_id.as_str()), (0, "panel-1"));
+    }
+
+    #[test]
+    fn a_domain_kept_here_goes_to_no_node() {
+        use crate::config::{DomainConfig, DomainMode};
+        let domain = |name: &str| {
+            serde_json::from_value::<DomainConfig>(serde_json::json!({
+                "domain": name, "mode": DomainMode::proxy("http://127.0.0.1:1"),
+            }))
+            .expect("domain")
+        };
+        let mut config = DitchConfig {
+            domains: vec![domain("shop.example"), domain("lab.example")],
+            ..DitchConfig::default()
+        };
+        config.cluster.local_domains = vec!["Lab.Example".into()];
+        let sent = without_local_domains(shared_config(&config), &config);
+        let names: Vec<&str> = sent.domains.iter().map(|d| d.domain.as_str()).collect();
+        assert_eq!(names, ["shop.example"]);
     }
 
     #[test]

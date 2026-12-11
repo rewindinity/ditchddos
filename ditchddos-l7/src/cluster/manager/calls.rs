@@ -433,6 +433,8 @@ impl ClusterManager {
             return failed(err, skipped);
         }
         self.forget_client();
+        // Nodes that fetch dial with their new certificate as soon as they have it.
+        self.ensure_pull_server(&config).await;
         let (Some(old), Some(next)) = (
             cluster_ca::ca_pem(&base, false),
             cluster_ca::ca_pem(&base, true),
@@ -519,6 +521,7 @@ impl ClusterManager {
             return failed(err, skipped);
         }
         self.forget_client();
+        self.ensure_pull_server(&config).await;
         let mut nodes = moved;
         if let Ok(client) = self.client(&config).await {
             let drops = ready.iter().map(|node| {

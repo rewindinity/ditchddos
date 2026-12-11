@@ -3,7 +3,8 @@ pub(crate) mod files;
 pub mod join;
 mod manager;
 pub mod scopes;
-mod tls;
+pub(crate) mod tls;
+pub(crate) mod tunnel;
 mod wire;
 mod worker;
 
@@ -68,6 +69,9 @@ pub enum ClusterError {
     #[error("the node did not answer in time")]
     Timeout,
 
+    #[error("the node `{0}` has not connected to this one")]
+    NotConnected(String),
+
     #[error("the node rejected the API key")]
     Unauthorized,
 
@@ -115,7 +119,19 @@ pub(crate) fn check_cluster_config(
     {
         return Err(ClusterError::InvalidAllowedNetwork(entry.clone()));
     }
-    if mode == OperatingMode::WafOnly || (mode.runs_waf() && cluster.accept.is_some()) {
+    let fetches = cluster.source.is_some() && cluster.api_bind.trim().is_empty();
+    if fetches {
+        match &cluster.tls {
+            Some(tls) => {
+                tls::client_config(Some(tls), base_dir)?;
+            }
+            None => {
+                return Err(ClusterError::TlsConfig(
+                    "fetching from a source needs `cluster.tls`".to_string(),
+                ));
+            }
+        }
+    } else if mode == OperatingMode::WafOnly || (mode.runs_waf() && cluster.accept.is_some()) {
         let requested: SocketAddr =
             cluster
                 .api_bind

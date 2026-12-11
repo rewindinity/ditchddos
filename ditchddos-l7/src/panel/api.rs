@@ -277,7 +277,7 @@ fn segment(raw: &str) -> String {
     percent_decode_str(raw).decode_utf8_lossy().into_owned()
 }
 
-pub(super) fn certificate_file_stem(domain: &str) -> String {
+pub(crate) fn certificate_file_stem(domain: &str) -> String {
     // `_` is never part of a valid DNS label, so no other domain can share this stem; ACME files
     // use the same marker.
     normalize_domain(domain).replace("*.", "_wildcard_.")

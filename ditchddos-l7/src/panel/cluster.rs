@@ -32,6 +32,22 @@ pub(super) struct NewNode {
     /// that trust only the old CA have to join again.
     #[serde(default)]
     replace_certificates: bool,
+    /// The node connects to this one instead: `address` is then unused, and `source_address`
+    /// is how the node reaches this one.
+    #[serde(default)]
+    fetches: bool,
+    #[serde(default)]
+    source_address: Option<String>,
+    #[serde(default)]
+    source_port: Option<u16>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct LocalDomain {
+    domain: String,
+    /// Kept on this node only: no node gets it, and nodes that took it remove it.
+    local: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -52,6 +68,50 @@ pub(super) struct NodeProfile {
 fn clean_name(name: Option<String>) -> Option<String> {
     name.map(|name| name.trim().to_owned())
         .filter(|name| !name.is_empty())
+}
+
+/// `Backup DE` to `backup-de`: the name a fetching node goes by in `pull://` and its certificate.
+fn pull_slug(label: &str) -> Option<String> {
+    let mut slug = String::new();
+    for ch in label.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+        } else if !slug.ends_with('-') && !slug.is_empty() {
+            slug.push('-');
+        }
+    }
+    let slug: String = slug.trim_end_matches('-').chars().take(63).collect();
+    let slug = slug.trim_end_matches('-').to_owned();
+    crate::config::is_pull_name(&slug).then_some(slug)
+}
+
+fn bind_port(bind: &str) -> Option<u16> {
+    bind.parse::<SocketAddr>().ok().map(|addr| addr.port())
+}
+
+/// The ports this node's own listeners take, besides the one for nodes that fetch. The cluster
+/// API counts only while it runs, which it does on a node that takes pushes.
+fn ports_in_use(config: &crate::config::DitchConfig, takes_pushes: bool) -> BTreeSet<u16> {
+    let listeners = &config.listeners;
+    let mut binds = vec![
+        listeners.http_bind.as_str(),
+        listeners.https_bind.as_str(),
+        listeners.panel_bind.as_str(),
+    ];
+    if takes_pushes {
+        binds.push(config.cluster.api_bind.as_str());
+    }
+    if config.metrics.enabled {
+        binds.push(config.metrics.bind.as_str());
+    }
+    binds.into_iter().filter_map(bind_port).collect()
+}
+
+fn free_pull_port(config: &crate::config::DitchConfig, takes_pushes: bool) -> u16 {
+    let used = ports_in_use(config, takes_pushes);
+    (join::DEFAULT_PORT..u16::MAX)
+        .find(|port| !used.contains(port))
+        .unwrap_or(join::DEFAULT_PORT)
 }
 
 fn dedup<T: Ord + Clone>(list: &[T]) -> Vec<T> {
@@ -79,9 +139,13 @@ impl Panel {
             .iter()
             .map(|url| {
                 let peer = cluster.peers.get(url).cloned().unwrap_or_default();
+                let fetching = url.strip_prefix(crate::config::PULL_SCHEME);
+                let connected = fetching.and_then(|name| self.context.manager.pull_connected(name));
                 json!({
                     "url": url,
                     "name": peer.name,
+                    "fetches": fetching.is_some(),
+                    "connected_from": connected.map(|(_, peer)| peer.to_string()),
                     "scopes": cluster.peer_scopes.get(url),
                     "domains": peer.domains,
                     "domain_scopes": peer.domain_scopes,
@@ -94,6 +158,8 @@ impl Panel {
             .await
             .map_err(Refusal::internal)?;
         let receiving = cluster.accept.is_some() && self.context.mode.runs_waf();
+        let receiving_api =
+            cluster.accept.is_some() || self.context.mode == crate::cli::OperatingMode::WafOnly;
         let own_domains: Vec<&str> = if receiving && state.source.is_some() {
             config
                 .domains
@@ -143,6 +209,14 @@ impl Panel {
             "mode": self.context.mode,
             "api_key_set": cluster.api_key.is_some(),
             "api_bind": cluster.api_bind,
+            "pull_listener": cluster.pull_listener,
+            "pull_port": cluster
+                .pull_listener
+                .as_ref()
+                .and_then(|listener| bind_port(&listener.bind))
+                .unwrap_or_else(|| free_pull_port(&config, receiving_api)),
+            "fetches_from": cluster.source.as_ref().map(|source| &source.url),
+            "local_domains": cluster.local_domains,
             "sync_interval_secs": cluster.sync_interval_secs,
             "tls": cluster.tls,
             "managed_tls": cluster
@@ -168,6 +242,9 @@ impl Panel {
         &self,
         request: NewNode,
     ) -> Result<serde_json::Value, Refusal> {
+        if request.fetches {
+            return self.add_fetching_node(request).await;
+        }
         let (host, url) =
             join::node_url(&request.address, request.port).map_err(Refusal::unprocessable)?;
         let name = clean_name(request.name);
@@ -230,6 +307,7 @@ impl Panel {
             cert_pem: pair.cert_pem,
             key_pem: pair.key_pem,
             expires_unix,
+            pull: None,
         }
         .encode();
         Ok(json!({
@@ -237,6 +315,142 @@ impl Panel {
             "command": format!("echo '{token}' | sudo ditchddos cluster join"),
             "restart": "sudo systemctl restart ditchddos",
             "port": join::bind_for(&url).rsplit(':').next(),
+            "expires_unix": expires_unix,
+        }))
+    }
+
+    /// [`Self::add_cluster_node`] for a node that connects to this one: no address of the node is
+    /// needed, only how it reaches this node, which then listens for it.
+    async fn add_fetching_node(&self, request: NewNode) -> Result<serde_json::Value, Refusal> {
+        let label = clean_name(request.name)
+            .ok_or_else(|| Refusal::unprocessable("give the node a name"))?;
+        let slug = pull_slug(&label)
+            .ok_or_else(|| Refusal::unprocessable("the name needs at least one letter or digit"))?;
+        let current = self.context.engine.snapshot();
+        let base = self.context.layout.base_dir().to_path_buf();
+        if let Some(tls) = &current.cluster.tls
+            && !cluster_ca::is_managed(tls, &base)
+            && !request.replace_certificates
+        {
+            return Err(Refusal::new(
+                StatusCode::CONFLICT,
+                "this node uses cluster certificates of its own: the panel can issue a node \
+                 certificate only with the cluster CA it keeps",
+            ));
+        }
+        let address = request
+            .source_address
+            .as_deref()
+            .map(str::trim)
+            .filter(|address| !address.is_empty())
+            .ok_or_else(|| {
+                Refusal::unprocessable("enter the address the node reaches this one at")
+            })?;
+        let takes_pushes = current.cluster.accept.is_some()
+            || self.context.mode == crate::cli::OperatingMode::WafOnly;
+        let port = match (request.source_port, &current.cluster.pull_listener) {
+            (Some(port), _) => port,
+            (None, Some(listener)) => bind_port(&listener.bind).unwrap_or(join::DEFAULT_PORT),
+            (None, None) => free_pull_port(&current, takes_pushes),
+        };
+        if ports_in_use(&current, takes_pushes).contains(&port)
+            && current
+                .cluster
+                .pull_listener
+                .as_ref()
+                .is_none_or(|listener| bind_port(&listener.bind) != Some(port))
+        {
+            return Err(Refusal::unprocessable(format!(
+                "port {port} is taken by another listener of this node; choose another"
+            )));
+        }
+        let (host, source_url) =
+            join::node_url(address, Some(port)).map_err(Refusal::unprocessable)?;
+        let listener = crate::config::PullListener {
+            bind: join::bind_for(&source_url),
+            address: host,
+        };
+        let others_fetch = current.cluster.worker_nodes.iter().any(|url| {
+            url.starts_with(crate::config::PULL_SCHEME)
+                && *url != format!("{}{slug}", crate::config::PULL_SCHEME)
+        });
+        if others_fetch
+            && let Some(running) = &current.cluster.pull_listener
+            && (running.address != listener.address || running.bind != listener.bind)
+        {
+            return Err(Refusal::new(
+                StatusCode::CONFLICT,
+                format!(
+                    "nodes that fetch already connect to {} on port {}: use the same, or remove \
+                     them first",
+                    running.address,
+                    bind_port(&running.bind).unwrap_or_default()
+                ),
+            ));
+        }
+
+        let issue_for = slug.clone();
+        let (tls, pair) = tokio::task::spawn_blocking(move || {
+            let tls = cluster_ca::ensure_managed(&base)?;
+            let pair = cluster_ca::issue_node(&base, &issue_for)?;
+            Ok::<_, String>((tls, pair))
+        })
+        .await
+        .map_err(Refusal::internal)?
+        .map_err(Refusal::internal)?;
+
+        let url = format!("{}{slug}", crate::config::PULL_SCHEME);
+        let fresh = random_hex(32).ok_or_else(|| Refusal::internal("no randomness available"))?;
+        let mut key = String::new();
+        let added = url.clone();
+        let applied = self
+            .edit_config_noted(
+                Some(format!(
+                    "Issued a join command for {label}, which fetches from here"
+                )),
+                |config| {
+                    let cluster = &mut config.cluster;
+                    let peer = cluster.peers.entry(added.clone()).or_default();
+                    key = peer.api_key.get_or_insert(fresh).clone();
+                    peer.name = Some(label.clone());
+                    cluster.tls = Some(tls);
+                    cluster.pull_listener = Some(listener.clone());
+                    if !cluster.worker_nodes.contains(&added) {
+                        cluster.worker_nodes.push(added.clone());
+                        cluster
+                            .peer_scopes
+                            .insert(added.clone(), SyncScope::ALL.to_vec());
+                    }
+                    cluster.prune_peers();
+                    self.check_node(config)
+                },
+            )
+            .await?;
+        self.context.manager.request_sync();
+
+        let expires_unix = unix_now() + JOIN_VALID_SECS;
+        let token = JoinToken {
+            source: applied.node_id.clone(),
+            url: url.clone(),
+            bind: String::new(),
+            api_key: key,
+            ca_pem: pair.ca_pem,
+            cert_pem: pair.cert_pem,
+            key_pem: pair.key_pem,
+            expires_unix,
+            pull: Some(crate::config::PullSource {
+                url: source_url.clone(),
+                name: slug,
+            }),
+        }
+        .encode();
+        Ok(json!({
+            "url": url,
+            "command": format!("echo '{token}' | sudo ditchddos cluster join"),
+            "restart": "sudo systemctl restart ditchddos",
+            "port": port,
+            "fetches": true,
+            "source_url": source_url,
             "expires_unix": expires_unix,
         }))
     }
@@ -331,6 +545,13 @@ impl Panel {
             }
             cluster.worker_nodes.retain(|other| *other != url);
             cluster.prune_peers();
+            if !cluster
+                .worker_nodes
+                .iter()
+                .any(|other| other.starts_with(crate::config::PULL_SCHEME))
+            {
+                cluster.pull_listener = None;
+            }
             Ok(())
         })
         .await?;
@@ -387,6 +608,46 @@ impl Panel {
         serde_json::to_value(outcome).map_err(Refusal::internal)
     }
 
+    /// Also for a domain that does not exist yet, so that the add form can keep it here before
+    /// the first sync round would send it.
+    pub(super) async fn set_local_domain(
+        &self,
+        request: LocalDomain,
+    ) -> Result<serde_json::Value, Refusal> {
+        let name = normalize_domain(request.domain.trim()).into_owned();
+        if name.is_empty() || name.len() > 253 {
+            return Err(Refusal::unprocessable("enter a domain"));
+        }
+        let note = if request.local {
+            format!("Kept {name} on this node only")
+        } else {
+            format!("Let the cluster nodes get {name}")
+        };
+        self.edit_config_noted(Some(note), |config| {
+            let cluster = &mut config.cluster;
+            cluster
+                .local_domains
+                .retain(|other| normalize_domain(other) != name);
+            if request.local {
+                cluster.local_domains.push(name.clone());
+            }
+            // Gone domains are forgotten here, so the list does not grow forever.
+            let present: BTreeSet<String> = config
+                .domains
+                .iter()
+                .map(|domain| normalize_domain(&domain.domain).into_owned())
+                .collect();
+            config
+                .cluster
+                .local_domains
+                .retain(|other| *other == name || present.contains(other));
+            Ok(())
+        })
+        .await?;
+        self.context.manager.request_sync();
+        self.cluster_overview().await
+    }
+
     pub(super) async fn cluster_sync_now(&self) -> Result<serde_json::Value, Refusal> {
         self.context.manager.request_sync();
         self.activity
@@ -422,6 +683,10 @@ impl Panel {
                 reply(self.remove_cluster_node(&node, disconnect).await)
             }
             (&Method::POST, ["cluster", "sync-now"]) => reply(self.cluster_sync_now().await),
+            (&Method::PUT, ["cluster", "local-domains"]) => match json_body(req).await {
+                Ok(request) => reply(self.set_local_domain(request).await),
+                Err(refused) => reply(Err::<(), _>(refused)),
+            },
             (&Method::POST, ["cluster", "rotate-ca"]) => {
                 let force = query_param(req.uri(), "force").as_deref() == Some("1");
                 reply(self.rotate_cluster_ca(force).await)

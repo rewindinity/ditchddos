@@ -50,6 +50,10 @@ pub struct JoinToken {
     pub cert_pem: String,
     pub key_pem: String,
     pub expires_unix: u64,
+    /// Set when the node fetches: it connects to the source and opens no port of its own. A
+    /// release before this field reads such a token as damaged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull: Option<crate::config::PullSource>,
 }
 
 impl JoinToken {
@@ -139,6 +143,10 @@ pub struct Joined {
     pub source: String,
     pub bind: String,
     pub accept_set: bool,
+    /// The source's address, for a node that fetches.
+    pub fetches_from: Option<String>,
+    /// The id this node took because it had the source's own, which would merge their statistics.
+    pub renamed_to: Option<String>,
 }
 
 /// Writes the token's files under `certs/cluster/` and points the cluster section at them. A node
@@ -168,15 +176,48 @@ pub fn apply(config: &mut DitchConfig, base: &Path, token: &JoinToken) -> Result
     cluster.api_key = Some(token.api_key.clone());
     cluster.api_bind.clone_from(&token.bind);
     cluster.tls = Some(tls);
+    cluster.source.clone_from(&token.pull);
     let accept_set = cluster.accept.is_none();
     if accept_set {
         cluster.accept = Some(SyncScope::ALL.to_vec());
     }
+    let renamed_to = (config.node_id == token.source).then(|| {
+        config.node_id = token
+            .pull
+            .as_ref()
+            .map_or_else(|| node_name(&token.url), |pull| pull.name.clone());
+        config.node_id.clone()
+    });
     Ok(Joined {
         source: token.source.clone(),
         bind: token.bind.clone(),
         accept_set,
+        fetches_from: token.pull.as_ref().map(|pull| pull.url.clone()),
+        renamed_to,
     })
+}
+
+/// `node-<host>` from the address the source reaches a node at.
+fn node_name(url: &str) -> String {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let authority = rest.split('/').next().unwrap_or(rest);
+    let host = match authority.strip_prefix('[') {
+        Some(bracketed) => bracketed.split(']').next().unwrap_or(bracketed),
+        None => authority
+            .rsplit_once(':')
+            .map_or(authority, |(host, _)| host),
+    };
+    let label: String = host
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    format!("node-{}", label.trim_matches('-'))
 }
 
 /// What [`leave`] did.
@@ -225,6 +266,7 @@ pub fn leave(
     let cluster = &mut config.cluster;
     cluster.accept = None;
     cluster.local_paths.clear();
+    cluster.source = None;
     let defaults = crate::config::ClusterConfig::default();
     cluster.api_bind = defaults.api_bind;
     // A node that also pushes to nodes of its own keeps its key for them.
@@ -278,7 +320,44 @@ mod tests {
             cert_pem: pair.cert_pem,
             key_pem: pair.key_pem,
             expires_unix: 2_000,
+            pull: None,
         }
+    }
+
+    #[test]
+    fn a_fetching_node_dials_its_source_and_leaving_forgets_it() {
+        let (panel, node) = (
+            TempDir::new().expect("panel"),
+            TempDir::new().expect("node"),
+        );
+        let mut token = token(panel.path());
+        token.bind = String::new();
+        token.pull = Some(crate::config::PullSource {
+            url: "https://203.0.113.5:9443".into(),
+            name: "backup-de".into(),
+        });
+        let read = JoinToken::decode(&token.encode(), 1_000).expect("decode");
+        let mut config = DitchConfig {
+            node_id: "edge-pl".into(),
+            ..DitchConfig::default()
+        };
+        let joined = apply(&mut config, node.path(), &read).expect("join");
+        assert_eq!(joined.renamed_to.as_deref(), Some("backup-de"));
+        assert_eq!(config.node_id, "backup-de");
+        assert_eq!(
+            joined.fetches_from.as_deref(),
+            Some("https://203.0.113.5:9443")
+        );
+        assert_eq!(config.cluster.api_bind, "");
+        assert_eq!(config.cluster.source, token.pull);
+        crate::config_check::validate_config(&config).expect("valid");
+        crate::cluster::check_cluster_config(&config, node.path(), crate::cli::OperatingMode::All)
+            .expect("a fetching node needs no port");
+
+        let state = crate::cluster::scopes::SyncState::default();
+        leave(&mut config, node.path(), &state, false).expect("leave");
+        assert_eq!(config.cluster.source, None);
+        assert_eq!(config.cluster.api_bind, "127.0.0.1:9443");
     }
 
     #[test]
@@ -316,6 +395,7 @@ mod tests {
         assert_eq!(config.cluster.api_bind, "0.0.0.0:9443");
         assert_eq!(config.cluster.local_paths, ["domains.*.mode.backends"]);
         assert_eq!(config.node_id, "edge-de");
+        assert_eq!(joined.renamed_to, None);
         super::super::check_cluster_config(&config, node.path(), OperatingMode::All)
             .expect("the API starts");
 
@@ -326,6 +406,24 @@ mod tests {
                 .accept_set
         );
         assert_eq!(config.cluster.accept, Some(vec![SyncScope::Waf]));
+    }
+
+    #[test]
+    fn a_node_with_the_sources_id_takes_one_from_its_address() {
+        let panel = TempDir::new().expect("panel");
+        let node = TempDir::new().expect("node");
+        let mut config = DitchConfig {
+            node_id: "edge-pl".into(),
+            ..DitchConfig::default()
+        };
+        let joined = apply(&mut config, node.path(), &token(panel.path())).expect("joined");
+        assert_eq!(config.node_id, "node-10-0-0-2");
+        assert_eq!(joined.renamed_to.as_deref(), Some("node-10-0-0-2"));
+        assert_eq!(node_name("https://[2001:db8::2]:9443"), "node-2001-db8--2");
+        assert_eq!(
+            node_name("https://Edge.Example.com:8443/"),
+            "node-edge-example-com"
+        );
     }
 
     #[test]

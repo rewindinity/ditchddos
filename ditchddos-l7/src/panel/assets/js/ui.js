@@ -617,6 +617,7 @@ export function paneTabs(items, current) {
   return {
     nodes: [strip, hint, ...panes.values()],
     pane: (key) => panes.get(key),
+    choose,
     get active() {
       return active;
     },

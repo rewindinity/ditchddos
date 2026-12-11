@@ -86,6 +86,9 @@ pub fn listener_ports(config: &DitchConfig, mode: OperatingMode) -> Vec<u16> {
     }
     if mode.runs_panel() {
         binds.push(&listeners.panel_bind);
+        if let Some(pull) = &config.cluster.pull_listener {
+            binds.push(&pull.bind);
+        }
     }
     binds.push(&config.cluster.api_bind);
     if config.metrics.enabled {

@@ -287,10 +287,22 @@ fn run_cluster_join(layout: &DirectoryLayout, token: Option<&str>) -> ExitCode {
     })();
     match outcome {
         Ok((joined, set_up)) => {
-            println!(
-                "This node now takes pushes from {} on {}.",
-                joined.source, joined.bind
-            );
+            match &joined.fetches_from {
+                Some(url) => println!(
+                    "This node now fetches from {} at {url}; it opens no port of its own.",
+                    joined.source
+                ),
+                None => println!(
+                    "This node now takes pushes from {} on {}.",
+                    joined.source, joined.bind
+                ),
+            }
+            if let Some(id) = &joined.renamed_to {
+                println!(
+                    "Its node id was {}'s own, so it is now `{id}`.",
+                    joined.source
+                );
+            }
             if joined.accept_set {
                 println!(
                     "It takes every scope; the panel of {} chooses what it sends.",

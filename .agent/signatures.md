@@ -234,8 +234,8 @@ L316 impl CliArgs
   L363 fn config_path(&self) -> PathBuf
 
 ### ditchddos-l7/src/cluster/client.rs
-L683 struct CheckStep
-L743 (crate) fn explain(err: &ClusterError, host: &str, port: u16) -> Option<String>
+L718 struct CheckStep
+L778 (crate) fn explain(err: &ClusterError, host: &str, port: u16) -> Option<String>
 
 ### ditchddos-l7/src/cluster/files.rs
 L20 (crate) const GZIP_ABOVE_BYTES: usize
@@ -270,15 +270,15 @@ L15 const DEFAULT_PORT: u16
 L24 fn is_join_pair(base: &Path, cert: &Path, key: &Path) -> bool
 L35 fn is_join_ca(base: &Path, ca: &Path) -> bool
 L42 struct JoinToken
-L55 impl JoinToken
-  L57 fn encode(&self) -> String
-  L64 fn decode(raw: &str, now_unix: u64) -> Result<Self, String>
-L92 fn node_url(address: &str, port: Option<u16>) -> Result<(String, String), String>
-L123 fn bind_for(url: &str) -> String
-L138 struct Joined
-L150 fn apply(config: &mut DitchConfig, base: &Path, token: &JoinToken) -> Result<Joined, String>
-L184 struct Left
-L199 fn leave(config: &mut DitchConfig, base: &Path, state: &super::scopes::SyncState, remove_domains: bool) -> Result<Left, String>
+L59 impl JoinToken
+  L61 fn encode(&self) -> String
+  L68 fn decode(raw: &str, now_unix: u64) -> Result<Self, String>
+L96 fn node_url(address: &str, port: Option<u16>) -> Result<(String, String), String>
+L127 fn bind_for(url: &str) -> String
+L142 struct Joined
+L156 fn apply(config: &mut DitchConfig, base: &Path, token: &JoinToken) -> Result<Joined, String>
+L192 struct Left
+L207 fn leave(config: &mut DitchConfig, base: &Path, state: &super::scopes::SyncState, remove_domains: bool) -> Result<Left, String>
 
 ### ditchddos-l7/src/cluster/manager/calls.rs
 L22 struct CaRotation
@@ -303,43 +303,44 @@ L30 impl ClusterManager
   L348 async fn set_node_limits(&self, url: &str, limits: Option<&XdpLimitsOverride>) -> Option<Result<XdpNodeStatus, String>>
   L363 async fn feeds(&self) -> Vec<NodeReply<crate::feeds::FeedsReport>>
   L373 async fn rotate_ca(&self, force: bool) -> CaRotation
-  L550 async fn leave(&self, url: &str, remove_domains: bool) -> Option<Result<(), String>>
-  L558 async fn diagnose(&self, url: &str) -> Option<Vec<CheckStep>>
-  L575 async fn update_feed(&self, name: &str) -> Vec<NodeReply<Vec<crate::feeds::RunSummary>>>
-  L584 async fn countries(&self) -> Vec<NodeReply<crate::feeds::CountriesReport>>
-  L590 async fn update_countries(&self, codes: &[String]) -> Vec<NodeReply<crate::feeds::CountriesReport>>
-  L602 async fn apply_held_country(&self, iso: &str) -> Vec<NodeReply<crate::feeds::RunRecord>>
-  L611 async fn asns(&self) -> Vec<NodeReply<crate::feeds::AsnsReport>>
-  L617 async fn update_asns(&self, numbers: &[String]) -> Vec<NodeReply<crate::feeds::AsnsReport>>
-  L629 async fn apply_held_asn(&self, name: &str) -> Vec<NodeReply<crate::feeds::RunRecord>>
-  L638 async fn apply_held_feed(&self, name: &str) -> Vec<NodeReply<crate::feeds::RunRecord>>
-  L648 async fn feed_history(&self, url: &str, name: &str) -> Option<Result<Vec<crate::feeds::RunRecord>, String>>
-  L659 async fn flush_preset(&self, preset: BanPreset) -> Vec<NodeReply<FlushReply>>
+  L553 async fn leave(&self, url: &str, remove_domains: bool) -> Option<Result<(), String>>
+  L561 async fn diagnose(&self, url: &str) -> Option<Vec<CheckStep>>
+  L578 async fn update_feed(&self, name: &str) -> Vec<NodeReply<Vec<crate::feeds::RunSummary>>>
+  L587 async fn countries(&self) -> Vec<NodeReply<crate::feeds::CountriesReport>>
+  L593 async fn update_countries(&self, codes: &[String]) -> Vec<NodeReply<crate::feeds::CountriesReport>>
+  L605 async fn apply_held_country(&self, iso: &str) -> Vec<NodeReply<crate::feeds::RunRecord>>
+  L614 async fn asns(&self) -> Vec<NodeReply<crate::feeds::AsnsReport>>
+  L620 async fn update_asns(&self, numbers: &[String]) -> Vec<NodeReply<crate::feeds::AsnsReport>>
+  L632 async fn apply_held_asn(&self, name: &str) -> Vec<NodeReply<crate::feeds::RunRecord>>
+  L641 async fn apply_held_feed(&self, name: &str) -> Vec<NodeReply<crate::feeds::RunRecord>>
+  L651 async fn feed_history(&self, url: &str, name: &str) -> Option<Result<Vec<crate::feeds::RunRecord>, String>>
+  L662 async fn flush_preset(&self, preset: BanPreset) -> Vec<NodeReply<FlushReply>>
 
 ### ditchddos-l7/src/cluster/manager/mod.rs
 L18 struct NodeStatus
 L41 struct ScopeStatus
 L48 struct NodeReply<T>
-L76 struct ClusterManager
-L80 impl ClusterManager
-  L82 fn new(engine: ConfigEngine, layout: DirectoryLayout) -> Self
-  L135 fn request_sync(&self)
-  L140 fn statuses(&self) -> Vec<NodeStatus>
-  L148 fn spawn(&self) -> ClusterService
-L157 struct ClusterService
-L162 impl ClusterService
-  L163 async fn shutdown(self)
+L79 struct ClusterManager
+L83 impl ClusterManager
+  L85 fn new(engine: ConfigEngine, layout: DirectoryLayout) -> Self
+  L199 fn pull_connected(&self, name: &str) -> Option<(u64, std::net::IpAddr)>
+  L207 fn request_sync(&self)
+  L212 fn statuses(&self) -> Vec<NodeStatus>
+  L220 fn spawn(&self) -> ClusterService
+L229 struct ClusterService
+L234 impl ClusterService
+  L235 async fn shutdown(self)
 
 ### ditchddos-l7/src/cluster/manager/sync.rs
-L207 impl ClusterManager
-  L236 async fn sync_now(&self) -> Vec<NodeStatus>
-  L773 fn preview(&self, url: &str) -> Option<BTreeMap<SyncScope, serde_json::Value>>
+L219 impl ClusterManager
+  L251 async fn sync_now(&self) -> Vec<NodeStatus>
+  L789 fn preview(&self, url: &str) -> Option<BTreeMap<SyncScope, serde_json::Value>>
 
 ### ditchddos-l7/src/cluster/mod.rs
-L26 enum ClusterError
-L92 fn tls_expires_unix(pem: &[u8]) -> Option<u64>
-L97 (crate) fn check_node_url(url: &str) -> Result<(), String>
-L104 (crate) fn check_cluster_config(config: &crate::config::DitchConfig, base_dir: &std::path::Path, mode: crate::cli::OperatingMode) -> Result<(), ClusterError>
+L27 enum ClusterError
+L96 fn tls_expires_unix(pem: &[u8]) -> Option<u64>
+L101 (crate) fn check_node_url(url: &str) -> Result<(), String>
+L108 (crate) fn check_cluster_config(config: &crate::config::DitchConfig, base_dir: &std::path::Path, mode: crate::cli::OperatingMode) -> Result<(), ClusterError>
 
 ### ditchddos-l7/src/cluster/scopes.rs
 L113 fn file_kinds(scopes: &BTreeSet<SyncScope>) -> BTreeSet<FileKind>
@@ -385,6 +386,20 @@ L203 impl ServerIdentity
   L241 (crate) fn ca_path(&self) -> Option<&Path>
   L252 (crate) fn apply(&self, pair: Option<(&str, &str)>, ca_pem: Option<&str>) -> Result<(), String>
 
+### ditchddos-l7/src/cluster/tunnel.rs
+L57 (crate) struct Tunnels
+L63 impl Tunnels
+  L109 (crate) fn last_seen(&self, name: &str) -> Option<(u64, IpAddr)>
+  L117 (crate) fn connected(&self, name: &str) -> bool
+  L126 (crate) async fn take(&self, name: &str, wait: Duration) -> Result<Waiting, ClusterError>
+L177 (crate) struct PullServer
+L186 impl PullServer
+  L187 (crate) async fn start(bind: &str, tls: rustls::ServerConfig, engine: ConfigEngine, tunnels: Arc<Tunnels>, returned: Arc<dyn Fn() + Send + Sync>) -> Result<Self, ClusterError>
+  L283 (crate) fn bind(&self) -> &str
+  L288 (crate) fn replace(&self, tls: rustls::ServerConfig)
+  L295 (crate) async fn stop(self)
+L352 (crate) fn spawn_dialer<H, F>(engine: ConfigEngine, base_dir: PathBuf, handler: H, shutdown: watch::Receiver<bool>) -> Vec<JoinHandle<()>> where H: Fn(Request<Incoming>, SocketAddr) -> F + Clone + Send + Sync + 'static, F: Future<Output = ApiResponse> + Send + 'static,
+
 ### ditchddos-l7/src/cluster/wire.rs
 L12 struct FileDigest
 L19 struct NodeState
@@ -422,11 +437,11 @@ L70 impl NodeRefresh
 L82 impl WorkerApiContext
   L84 fn from_runtime(runtime: &RuntimeContext, server: &L7Server) -> Self
 L132 struct WorkerApi
-L138 impl WorkerApi
-  L142 async fn start(context: WorkerApiContext) -> Result<Option<Self>, ClusterError>
-  L245 const fn local_addr(&self) -> SocketAddr
-  L249 async fn shutdown(self)
-L256 (crate) fn key_matches(expected: &str, presented: &[u8]) -> bool
+L140 impl WorkerApi
+  L144 async fn start(context: WorkerApiContext) -> Result<Option<Self>, ClusterError>
+  L290 const fn local_addr(&self) -> Option<SocketAddr>
+  L294 async fn shutdown(self)
+L306 (crate) fn key_matches(expected: &str, presented: &[u8]) -> bool
 
 ### ditchddos-l7/src/config/agents.rs
 L9 struct AgentsConfig
@@ -634,50 +649,50 @@ L479 impl FirewallConfig
 L538 struct AlwaysOpen
 L563 fn would_pass(firewall: &FirewallConfig, open: &AlwaysOpen, source: IpAddr, port: u16, tcp: bool) -> bool
 L591 fn validate_firewall(config: &FirewallConfig, open: &AlwaysOpen) -> Result<(), String>
-L673 enum DnsRole
-L682 struct WireguardService
-L691 struct DnsService
-L706 struct FtpService
-L720 struct ConnectionMeter
-L759 struct SshService
-L782 impl SshService
-  L784 const fn meter(&self) -> ConnectionMeter
-L799 struct ProtocolsConfig
-L835 impl ProtocolsConfig
-  L837 fn is_empty(&self) -> bool
-  L846 fn open_ports(&self) -> (Vec<u16>, Vec<u16>)
-L903 fn validate_protocols(config: &ProtocolsConfig) -> Result<(), String>
+L671 enum DnsRole
+L680 struct WireguardService
+L689 struct DnsService
+L704 struct FtpService
+L718 struct ConnectionMeter
+L757 struct SshService
+L780 impl SshService
+  L782 const fn meter(&self) -> ConnectionMeter
+L797 struct ProtocolsConfig
+L833 impl ProtocolsConfig
+  L835 fn is_empty(&self) -> bool
+  L844 fn open_ports(&self) -> (Vec<u16>, Vec<u16>)
+L901 fn validate_protocols(config: &ProtocolsConfig) -> Result<(), String>
 
 ### ditchddos-l7/src/config/mod.rs
-L144 enum ConfigError
-L200 type ConfigCheck
-L204 const RETIRED_KEYS: &[&str]
-L221 fn parse_reporting_unknown<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<(T, Vec<String>), serde_json::Error>
-L236 fn warn_unknown_keys(unknown: &[String], origin: &str)
-L242 (crate) fn generate_server_secret() -> Result<String, ConfigError>
-L257 struct ConfigEngine
-L268 struct ConfigEdit<'a>
-L273 impl ConfigEdit<'_>
-  L276 fn current(&self) -> Arc<DitchConfig>
-  L280 async fn save(&self, new_config: DitchConfig) -> Result<Arc<DitchConfig>, ConfigError>
-L285 impl ConfigEngine
-  L287 async fn load_or_init(config_path: impl Into<PathBuf>) -> Result<Self, ConfigError>
-  L310 fn load_or_init_local(config_path: impl Into<PathBuf>) -> Result<Self, ConfigError>
-  L344 fn subscribe(&self) -> watch::Receiver<()>
-  L351 fn load(&self) -> Guard<Arc<DitchConfig>>
-  L357 fn snapshot(&self) -> Arc<DitchConfig>
-  L363 fn find_domain<'a>(&self, config: &'a Arc<DitchConfig>, host: &str) -> Option<&'a DomainConfig>
-  L372 (crate) fn domain_index(&self, config: &Arc<DitchConfig>) -> Arc<DomainIndex>
-  L377 fn config_path(&self) -> &Path
-  L382 fn save_local(&self, new_config: DitchConfig) -> Result<Arc<DitchConfig>, ConfigError>
-  L394 async fn edit(&self) -> ConfigEdit<'_>
-  L403 async fn save(&self, new_config: DitchConfig) -> Result<Arc<DitchConfig>, ConfigError>
-  L428 async fn reload(&self, check: &Arc<ConfigCheck>) -> Result<Arc<DitchConfig>, ConfigError>
-  L497 async fn refresh_from_database(&self, check: &Arc<ConfigCheck>) -> Result<Option<Arc<DitchConfig>>, ConfigError>
-  L530 fn read_file(path: &Path) -> Result<DitchConfig, ConfigError>
-  L535 fn write_file(path: &Path, config: &DitchConfig) -> Result<(), ConfigError>
-  L558 async fn sync_with_postgres_if_configured(&self) -> Result<(), ConfigError>
-  L592 fn read_file_reporting(path: &Path) -> Result<(DitchConfig, Vec<String>), ConfigError>
+L147 enum ConfigError
+L203 type ConfigCheck
+L207 const RETIRED_KEYS: &[&str]
+L224 fn parse_reporting_unknown<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<(T, Vec<String>), serde_json::Error>
+L239 fn warn_unknown_keys(unknown: &[String], origin: &str)
+L245 (crate) fn generate_server_secret() -> Result<String, ConfigError>
+L260 struct ConfigEngine
+L271 struct ConfigEdit<'a>
+L276 impl ConfigEdit<'_>
+  L279 fn current(&self) -> Arc<DitchConfig>
+  L283 async fn save(&self, new_config: DitchConfig) -> Result<Arc<DitchConfig>, ConfigError>
+L288 impl ConfigEngine
+  L290 async fn load_or_init(config_path: impl Into<PathBuf>) -> Result<Self, ConfigError>
+  L313 fn load_or_init_local(config_path: impl Into<PathBuf>) -> Result<Self, ConfigError>
+  L347 fn subscribe(&self) -> watch::Receiver<()>
+  L354 fn load(&self) -> Guard<Arc<DitchConfig>>
+  L360 fn snapshot(&self) -> Arc<DitchConfig>
+  L366 fn find_domain<'a>(&self, config: &'a Arc<DitchConfig>, host: &str) -> Option<&'a DomainConfig>
+  L375 (crate) fn domain_index(&self, config: &Arc<DitchConfig>) -> Arc<DomainIndex>
+  L380 fn config_path(&self) -> &Path
+  L385 fn save_local(&self, new_config: DitchConfig) -> Result<Arc<DitchConfig>, ConfigError>
+  L397 async fn edit(&self) -> ConfigEdit<'_>
+  L406 async fn save(&self, new_config: DitchConfig) -> Result<Arc<DitchConfig>, ConfigError>
+  L431 async fn reload(&self, check: &Arc<ConfigCheck>) -> Result<Arc<DitchConfig>, ConfigError>
+  L500 async fn refresh_from_database(&self, check: &Arc<ConfigCheck>) -> Result<Option<Arc<DitchConfig>>, ConfigError>
+  L533 fn read_file(path: &Path) -> Result<DitchConfig, ConfigError>
+  L538 fn write_file(path: &Path, config: &DitchConfig) -> Result<(), ConfigError>
+  L561 async fn sync_with_postgres_if_configured(&self) -> Result<(), ConfigError>
+  L595 fn read_file_reporting(path: &Path) -> Result<(DitchConfig, Vec<String>), ConfigError>
 
 ### ditchddos-l7/src/config/model/admin.rs
 L5 enum RoleMode
@@ -698,13 +713,17 @@ L293 enum LogFormat
 L302 struct LoggingConfig
 L306 const MIN_CLUSTER_API_KEY_BYTES: usize
 L310 struct ClusterConfig
-L338 impl ClusterConfig
-  L341 fn prune_peers(&mut self)
-L360 struct PeerOptions
-L386 impl ClusterConfig
-  L389 fn display_name(&self, url: &str) -> String
-  L398 fn key_for(&self, url: &str) -> Option<&str>
-L428 struct ClusterTlsConfig
+L349 struct PullListener
+L357 struct PullSource
+L364 impl ClusterConfig
+  L367 fn is_local_domain(&self, domain: &str) -> bool
+L374 impl ClusterConfig
+  L377 fn prune_peers(&mut self)
+L396 struct PeerOptions
+L422 impl ClusterConfig
+  L425 fn display_name(&self, url: &str) -> String
+  L434 fn key_for(&self, url: &str) -> Option<&str>
+L467 struct ClusterTlsConfig
 
 ### ditchddos-l7/src/config/model/challenge.rs
 L5 enum ChallengeType
@@ -946,7 +965,10 @@ L27 impl SyncScope
 L95 fn parse_local_path(raw: &str) -> Result<Vec<PathSegment>, String>
 L133 enum PathSegment
 L142 fn validate_sync(cluster: &super::ClusterConfig) -> Result<(), String>
-L192 const MAX_PEER_NAME_CHARS: usize
+L242 const PULL_SCHEME: &str
+L243 const PULL_NAME_RULE: &str
+L247 fn is_pull_name(name: &str) -> bool
+L256 const MAX_PEER_NAME_CHARS: usize
 
 ### ditchddos-l7/src/config/threats.rs
 L4 const MAX_API_KEY_BYTES: usize
@@ -993,9 +1015,9 @@ L245 fn validate_quic(config: &XdpQuicConfig) -> Result<(), String>
 
 ### ditchddos-l7/src/config_check.rs
 L19 fn validate_config(config: &DitchConfig) -> Result<(), String>
-L153 (crate) fn check_trusted_networks(entries: &[String]) -> Result<(), String>
-L341 fn check_config(config: &DitchConfig, layout: &DirectoryLayout, mode: OperatingMode) -> Result<(), String>
-L377 fn missing_xdp_maps(pin_dir: &std::path::Path) -> Option<String>
+L157 (crate) fn check_trusted_networks(entries: &[String]) -> Result<(), String>
+L345 fn check_config(config: &DitchConfig, layout: &DirectoryLayout, mode: OperatingMode) -> Result<(), String>
+L381 fn missing_xdp_maps(pin_dir: &std::path::Path) -> Option<String>
 
 ### ditchddos-l7/src/control.rs
 L22 const REPLY_TIMEOUT: Duration
@@ -2562,20 +2584,21 @@ L237 impl SetupAnswers
 
 ### ditchddos-l7/src/setup/cluster_ca.rs
 L9 (crate) const CLUSTER_DIR: &str
-L15 (crate) const RENEW_BEFORE_SECS: u64
-L19 struct ClusterFiles
-L53 (crate) fn copied_worker_files(base: &Path) -> Option<ClusterTlsConfig>
-L84 (crate) fn generate(base: &Path, worker_hosts: &[String]) -> Result<ClusterFiles, String>
-L166 (crate) fn is_managed(tls: &ClusterTlsConfig, base: &Path) -> bool
-L218 (crate) fn ensure_managed(base: &Path) -> Result<ClusterTlsConfig, String>
-L251 (crate) fn renew_panel_client(tls: &ClusterTlsConfig, base: &Path, now_unix: u64) -> Result<bool, String>
-L295 (crate) fn begin_ca_rotation(base: &Path) -> Result<(), String>
-L302 (crate) fn abort_ca_rotation(base: &Path)
-L310 (crate) fn ca_pem(base: &Path, next: bool) -> Option<String>
-L318 (crate) fn issue_node_next(base: &Path, host: &str) -> Result<NodePair, String>
-L335 (crate) fn finish_ca_rotation(base: &Path) -> Result<(), String>
-L357 (crate) struct NodePair
-L364 (crate) fn issue_node(base: &Path, host: &str) -> Result<NodePair, String>
+L22 (crate) const RENEW_BEFORE_SECS: u64
+L26 struct ClusterFiles
+L60 (crate) fn copied_worker_files(base: &Path) -> Option<ClusterTlsConfig>
+L91 (crate) fn generate(base: &Path, worker_hosts: &[String]) -> Result<ClusterFiles, String>
+L173 (crate) fn is_managed(tls: &ClusterTlsConfig, base: &Path) -> bool
+L225 (crate) fn ensure_managed(base: &Path) -> Result<ClusterTlsConfig, String>
+L258 (crate) fn renew_panel_client(tls: &ClusterTlsConfig, base: &Path, now_unix: u64) -> Result<bool, String>
+L302 (crate) fn begin_ca_rotation(base: &Path) -> Result<(), String>
+L309 (crate) fn abort_ca_rotation(base: &Path)
+L317 (crate) fn ca_pem(base: &Path, next: bool) -> Option<String>
+L325 (crate) fn issue_node_next(base: &Path, host: &str) -> Result<NodePair, String>
+L342 (crate) fn finish_ca_rotation(base: &Path) -> Result<(), String>
+L374 (crate) fn ensure_source_pair(base: &Path, address: &str, now_unix: u64) -> Result<(PathBuf, PathBuf, PathBuf), String>
+L411 (crate) struct NodePair
+L418 (crate) fn issue_node(base: &Path, host: &str) -> Result<NodePair, String>
 
 ### ditchddos-l7/src/setup/console.rs
 L20 trait Console
@@ -3558,11 +3581,11 @@ L34 impl AutoSwitch
   L36 const fn new(active: bool) -> Self
   L45 fn step(&mut self, syns_per_sec: u64, pressure: bool, config: &SynProxyConfig) -> bool
 L81 fn listener_ports(config: &DitchConfig, mode: OperatingMode) -> Vec<u16>
-L135 struct SynProxyController
-L151 impl SynProxyController
-  L153 fn new(maps: Arc<XdpMaps>, engine: ConfigEngine, mode: OperatingMode) -> Self
-  L164 fn with_under_attack(mut self, under_attack: UnderAttack) -> Self
-  L169 fn start(self) -> Option<tokio::task::JoinHandle<()>>
+L138 struct SynProxyController
+L154 impl SynProxyController
+  L156 fn new(maps: Arc<XdpMaps>, engine: ConfigEngine, mode: OperatingMode) -> Self
+  L167 fn with_under_attack(mut self, under_attack: UnderAttack) -> Self
+  L172 fn start(self) -> Option<tokio::task::JoinHandle<()>>
 
 ## ditchddos-l7 benches and examples
 
@@ -3745,8 +3768,8 @@ L184 async function render(root)
 
 ### ditchddos-l7/src/panel/assets/js/views/clusters.js
 L12 const DOMAIN_SCOPES
-L455 async function render(root)
-L508 function domainClusterSection(name)
+L505 async function render(root)
+L561 function domainClusterSection(name)
 
 ### ditchddos-l7/src/panel/assets/js/views/domain/api.js
 L41 async function render(root, { domain: name })
@@ -3828,8 +3851,8 @@ L31 const AGENT_CATEGORY_NAMES
 L688 async function render(root, { domain: name, params })
 
 ### ditchddos-l7/src/panel/assets/js/views/domains.js
-L53 function addDomain()
-L122 async function render(root, [action])
+L54 function addDomain()
+L133 async function render(root, [action])
 
 ### ditchddos-l7/src/panel/assets/js/views/edgesync.js
 L7 const SCOPES
@@ -4148,7 +4171,7 @@ L3258 int main(int argc, char **argv)
 - ditchddos-l7/tests/clearance_cookie.rs: 24
 - ditchddos-l7/tests/client_address.rs: 11
 - ditchddos-l7/tests/cluster_nodes.rs: 5
-- ditchddos-l7/tests/cluster_sync.rs: 75
+- ditchddos-l7/tests/cluster_sync.rs: 76
 - ditchddos-l7/tests/config_database.rs: 1, 2 ignored
 - ditchddos-l7/tests/connection_limits.rs: 14
 - ditchddos-l7/tests/crs_rules.rs: 2
@@ -4167,7 +4190,7 @@ L3258 int main(int argc, char **argv)
 - ditchddos-l7/tests/lfi_filter.rs: 18
 - ditchddos-l7/tests/metrics_endpoint.rs: 3
 - ditchddos-l7/tests/notifications.rs: 5
-- ditchddos-l7/tests/panel_api.rs: 81
+- ditchddos-l7/tests/panel_api.rs: 83
 - ditchddos-l7/tests/panel_firewall.rs: 3
 - ditchddos-l7/tests/panel_passkeys.rs: 2
 - ditchddos-l7/tests/panel_postgres.rs: 8, 8 ignored

@@ -61,13 +61,17 @@ another address or a firewall that drops the port.
 
 Each node card shows its state (`In sync`, `Out of sync`, `Partly synced` when the node took the
 configuration but refused some item, such as a file, which is listed, and `Unreachable`), its release
-and what it gets. **Choose what it gets** sets, per node:
+and what it gets. The **Synchronization** tab of the Clusters page (`#/clusters/sync`, also opened by
+**Choose what it gets** on a card) holds all of it. **Domains on each node** is a table of every domain
+against every node: tick which node gets which domain, turn on **This node only** for a domain no
+node may get, and choose per node whether domains added later are sent too; the ticks of all nodes
+are saved together after one confirmation. **What a node gets** sets, for the node chosen there:
 
 - the kinds of settings (scopes, below). A node that still gets the whole configuration, as a worker
   from before scopes, is marked outdated and can be switched; new nodes always get scopes;
 - every domain, or only chosen ones. A domain the node took from here and no longer gets is removed
   there; its own domains stay;
-- under **Settings of single domains**, domains that get other domain scopes than the node's, such as
+- in the domain table under **What of it**, domains that get other domain scopes than the node's, such as
   only `waf` and `certificates` for `panel.example.com`. A domain the node does not have yet arrives
   whole once; after that only its chosen parts follow. This needs the node on v0.0.5 or later; an older
   one is shown as refusing the configuration until it is updated.
@@ -88,6 +92,58 @@ These choices live in `cluster.peer_scopes` (the scopes, by node URL) and `clust
 A domain's **Settings** page has the same choices for that one domain: which nodes get it and
 whether a node gets only some of its settings. On a receiving node it says what the source manages
 of that domain, and the domain list marks each domain as synced or the node's own.
+
+## Nodes that fetch instead of being reached
+
+**Add a node** offers two ways to connect:
+
+- **This node sends to it** (the default): this node dials the node's cluster API, as above. The
+  node needs a port this node can reach.
+- **It fetches from this node**: the node dials this one and keeps a few TLS connections open; this
+  node sends its usual requests over them. The node opens no port of its own, so it may sit behind
+  NAT, a home router or a firewall that takes no incoming connections. It needs a name, which it goes
+  by here (`pull://backup-de` in `cluster.worker_nodes`), and the address and port it reaches this
+  node at.
+
+Both ways carry the same requests, so everything works alike for either: the choices of what a node
+gets, statistics, connections, bans, feeds, **Check connection**, certificate renewal, CA rotation
+and **Remove**. A node that fetches shows "Fetches from this node" and the address it connected from.
+
+With the first node that fetches, this node listens for them on `cluster.pull_listener`, port `9443`
+unless its own cluster API uses that one, and keeps that port open in its XDP firewall. Every node
+that fetches uses the same address and port; the panel refuses another while one is joined. The
+listener's certificate, `certs/cluster/source-<address>.pem`, comes from the cluster CA and is
+renewed and moved to a new CA by itself. Removing the last node that fetches closes the port.
+
+```json
+"cluster": {
+  "worker_nodes": ["pull://backup-de"],
+  "pull_listener": { "bind": "0.0.0.0:9443", "address": "203.0.113.5" }
+}
+```
+
+On the node, the join command sets `cluster.source` and leaves `cluster.api_bind` empty:
+
+```json
+"cluster": { "api_bind": "", "source": { "url": "https://203.0.113.5:9443", "name": "backup-de" },
+             "tls": { "…": "…" }, "accept": ["…"] }
+```
+
+Its log says why it cannot connect, once per change: a wrong address, a closed port, a certificate
+for another address, or a key the source no longer knows. Both ends check each other's certificate
+against the cluster CA, and the node also sends its key; a connection waits at most 90 seconds before
+the source closes it and the node opens a fresh one, so NAT tables never forget it. Release 0.0.4 and
+older cannot join this way.
+
+## Domains kept on this node
+
+A domain's **Settings** page has **Keep on this node only** on a node that sends to others, and the
+**Add domain** form offers it too. No node gets such a domain, whatever it is set to get, and nodes
+that took it before remove it (their own domains of the same name stay). The domain list marks it
+"this node only". The list lives in `cluster.local_domains`.
+
+Together with the choices above, a source can send every domain but a few, or only chosen ones, and
+each receiving node keeps the domains added there next to those it gets.
 
 ## Leaving a cluster
 

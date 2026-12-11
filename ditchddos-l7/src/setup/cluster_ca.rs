@@ -7,6 +7,13 @@ use rcgen::{
 use std::path::{Path, PathBuf};
 
 pub(crate) const CLUSTER_DIR: &str = "certs/cluster";
+/// A node serves the cluster API to a source that pushes, and dials a source it fetches from.
+const NODE_USAGES: &[ExtendedKeyUsagePurpose] = &[
+    ExtendedKeyUsagePurpose::ServerAuth,
+    ExtendedKeyUsagePurpose::ClientAuth,
+];
+/// This node's certificate for the port nodes that fetch connect to, `source-<address>.pem`.
+const SOURCE_STEM: &str = "source-";
 const CA_VALID_DAYS: i64 = 3650;
 /// A year, renewed by the panel from [`RENEW_BEFORE_SECS`] before the end.
 const LEAF_VALID_DAYS: i64 = 365;
@@ -198,13 +205,13 @@ fn leaf(
     issuer: &Issuer<'_, KeyPair>,
     common_name: &str,
     names: Vec<String>,
-    usage: ExtendedKeyUsagePurpose,
+    usages: &[ExtendedKeyUsagePurpose],
 ) -> Result<(String, String), String> {
     let mut params = CertificateParams::new(names).map_err(|err| err.to_string())?;
     params
         .distinguished_name
         .push(DnType::CommonName, common_name);
-    params.extended_key_usages = vec![usage];
+    params.extended_key_usages = usages.to_vec();
     validity(&mut params, LEAF_VALID_DAYS);
     let key = KeyPair::generate().map_err(|err| err.to_string())?;
     let cert = params
@@ -238,7 +245,7 @@ pub(crate) fn ensure_managed(base: &Path) -> Result<ClusterTlsConfig, String> {
             &issuer,
             "DitchDDoS panel-client",
             vec!["ditchddos-panel".to_string()],
-            ExtendedKeyUsagePurpose::ClientAuth,
+            &[ExtendedKeyUsagePurpose::ClientAuth],
         )?;
         write(base, &client.0, &cert)?;
         write(base, &client.1, &key)?;
@@ -269,7 +276,7 @@ pub(crate) fn renew_panel_client(
         &issuer,
         "DitchDDoS panel-client",
         vec!["ditchddos-panel".to_string()],
-        ExtendedKeyUsagePurpose::ClientAuth,
+        &[ExtendedKeyUsagePurpose::ClientAuth],
     )?;
     write(base, &dir.join(format!("{PANEL_STEM}.key")), &key)?;
     write(base, &cert_path, &cert)?;
@@ -322,7 +329,7 @@ pub(crate) fn issue_node_next(base: &Path, host: &str) -> Result<NodePair, Strin
         &issuer,
         &format!("DitchDDoS worker-{}", file_stem(host)),
         vec![host.to_string()],
-        ExtendedKeyUsagePurpose::ServerAuth,
+        NODE_USAGES,
     )?;
     Ok(NodePair {
         ca_pem,
@@ -340,7 +347,7 @@ pub(crate) fn finish_ca_rotation(base: &Path) -> Result<(), String> {
         &issuer,
         "DitchDDoS panel-client",
         vec!["ditchddos-panel".to_string()],
-        ExtendedKeyUsagePurpose::ClientAuth,
+        &[ExtendedKeyUsagePurpose::ClientAuth],
     )?;
     write(base, &dir.join(format!("{PANEL_STEM}.key")), &key)?;
     write(base, &dir.join(format!("{PANEL_STEM}.pem")), &cert)?;
@@ -349,7 +356,54 @@ pub(crate) fn finish_ca_rotation(base: &Path) -> Result<(), String> {
             .map_err(|err| format!("cannot move `{from}` to `{to}`: {err}"))
     };
     rename(NEXT_KEY, CA_KEY)?;
-    rename(NEXT_CERT, CA_CERT)
+    rename(NEXT_CERT, CA_CERT)?;
+    // Issued again from the new CA on the next sync round.
+    if let Ok(entries) = std::fs::read_dir(base.join(&dir)) {
+        for entry in entries.flatten() {
+            if entry.file_name().to_string_lossy().starts_with(SOURCE_STEM) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Where this node's certificate for nodes that fetch lives: the certificate, its key and the
+/// CA their certificates come from, under `base`. Issues it when missing or within
+/// [`RENEW_BEFORE_SECS`] of its end.
+pub(crate) fn ensure_source_pair(
+    base: &Path,
+    address: &str,
+    now_unix: u64,
+) -> Result<(PathBuf, PathBuf, PathBuf), String> {
+    let dir = PathBuf::from(CLUSTER_DIR);
+    let stem = format!("{SOURCE_STEM}{}", file_stem(address));
+    let (cert_path, key_path) = (
+        dir.join(format!("{stem}.pem")),
+        dir.join(format!("{stem}.key")),
+    );
+    let expires = std::fs::read(base.join(&cert_path))
+        .ok()
+        .and_then(|pem| crate::cluster::tls_expires_unix(&pem));
+    let fresh = expires.is_some_and(|expires| expires > now_unix + RENEW_BEFORE_SECS)
+        && base.join(&key_path).is_file();
+    if !fresh {
+        let (_, issuer) =
+            load_issuer(base)?.ok_or_else(|| "the cluster CA has not been made yet".to_string())?;
+        let (cert, key) = leaf(
+            &issuer,
+            &format!("DitchDDoS {stem}"),
+            vec![address.to_string()],
+            &[ExtendedKeyUsagePurpose::ServerAuth],
+        )?;
+        write(base, &key_path, &key)?;
+        write(base, &cert_path, &cert)?;
+    }
+    Ok((
+        base.join(cert_path),
+        base.join(key_path),
+        base.join(dir.join(CA_CERT)),
+    ))
 }
 
 /// What a joining node needs, in memory only: its key never rests on this node.
@@ -368,7 +422,7 @@ pub(crate) fn issue_node(base: &Path, host: &str) -> Result<NodePair, String> {
         &issuer,
         &format!("DitchDDoS worker-{}", file_stem(host)),
         vec![host.to_string()],
-        ExtendedKeyUsagePurpose::ServerAuth,
+        NODE_USAGES,
     )?;
     Ok(NodePair {
         ca_pem,

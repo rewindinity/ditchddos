@@ -186,7 +186,71 @@ pub fn validate_sync(cluster: &super::ClusterConfig) -> Result<(), String> {
             }
         }
     }
+    if let Some(domain) = cluster
+        .local_domains
+        .iter()
+        .find(|domain| domain.trim().is_empty() || domain.len() > 253)
+    {
+        return Err(format!("cluster.local_domains: `{domain}` is not a domain"));
+    }
+    let pulls = cluster
+        .worker_nodes
+        .iter()
+        .filter(|url| url.starts_with(PULL_SCHEME))
+        .count();
+    match &cluster.pull_listener {
+        None if pulls > 0 => {
+            return Err(
+                "cluster.worker_nodes has nodes that fetch (pull://), which need \
+                 cluster.pull_listener"
+                    .to_string(),
+            );
+        }
+        Some(listener) => {
+            listener
+                .bind
+                .parse::<std::net::SocketAddr>()
+                .map_err(|err| format!("cluster.pull_listener.bind: {err}"))?;
+            if listener.address.trim().is_empty()
+                || listener
+                    .address
+                    .contains(['/', '@', '?', '#', ' ', '[', ']'])
+            {
+                return Err("cluster.pull_listener.address: a host name or an address".to_string());
+            }
+        }
+        None => {}
+    }
+    if let Some(source) = &cluster.source {
+        if !source.url.starts_with("https://") {
+            return Err("cluster.source.url: an https:// URL".to_string());
+        }
+        if !is_pull_name(&source.name) {
+            return Err(format!(
+                "cluster.source.name: {PULL_NAME_RULE}, not `{}`",
+                source.name
+            ));
+        }
+        if cluster.tls.is_none() {
+            return Err("cluster.source needs cluster.tls with the join certificates".to_string());
+        }
+    }
     Ok(())
+}
+
+/// The scheme of a node in `cluster.worker_nodes` that connects to this one, `pull://<name>`.
+pub const PULL_SCHEME: &str = "pull://";
+pub const PULL_NAME_RULE: &str = "1 to 63 lowercase letters, digits and dashes";
+
+/// A name a fetching node goes by: also its certificate's host name, so DNS-label rules.
+#[must_use]
+pub fn is_pull_name(name: &str) -> bool {
+    (1..=63).contains(&name.len())
+        && !name.starts_with('-')
+        && !name.ends_with('-')
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
 }
 
 pub const MAX_PEER_NAME_CHARS: usize = 64;

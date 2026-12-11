@@ -4523,3 +4523,87 @@ async fn request_bodies_refuse_unknown_fields() {
     harness.login().await;
     harness.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_node_that_fetches_gets_a_join_command_for_this_nodes_address() {
+    let harness = start(|_| {}).await;
+    let call = harness.login().await;
+
+    let added = harness
+        .post_json(
+            Method::POST,
+            "/api/cluster/nodes",
+            &json!({ "fetches": true, "name": "Backup DE", "address": "", "source_address": "203.0.113.5" }),
+            &call,
+        )
+        .await;
+    assert_eq!(added.status, StatusCode::OK, "{:?}", added.body);
+    assert_eq!(added.json()["url"], "pull://backup-de");
+    assert_eq!(added.json()["source_url"], "https://203.0.113.5:9443");
+    assert!(
+        added.json()["command"]
+            .as_str()
+            .is_some_and(|command| command.starts_with("echo 'ddjoin1."))
+    );
+    let config = harness.engine.load();
+    assert_eq!(config.cluster.worker_nodes, ["pull://backup-de"]);
+    let listener = config.cluster.pull_listener.clone().expect("listener");
+    assert_eq!(
+        (listener.address.as_str(), listener.bind.as_str()),
+        ("203.0.113.5", "0.0.0.0:9443")
+    );
+    assert_eq!(config.cluster.display_name("pull://backup-de"), "Backup DE");
+
+    let elsewhere = harness
+        .post_json(
+            Method::POST,
+            "/api/cluster/nodes",
+            &json!({ "fetches": true, "name": "Backup FR", "address": "", "source_address": "198.51.100.9" }),
+            &call,
+        )
+        .await;
+    assert_eq!(
+        elsewhere.status,
+        StatusCode::CONFLICT,
+        "{:?}",
+        elsewhere.body
+    );
+
+    let overview = harness
+        .send(Method::GET, "/api/cluster", Vec::new(), &call)
+        .await;
+    assert_eq!(overview.json()["nodes"][0]["fetches"], true);
+    assert_eq!(overview.json()["pull_port"], 9443);
+}
+
+#[tokio::test]
+async fn a_domain_can_be_kept_off_every_node_before_it_exists() {
+    let harness = start(|_| {}).await;
+    let call = harness.login().await;
+
+    let kept = harness
+        .post_json(
+            Method::PUT,
+            "/api/cluster/local-domains",
+            &json!({ "domain": "Lab.Example.com", "local": true }),
+            &call,
+        )
+        .await;
+    assert_eq!(kept.status, StatusCode::OK, "{:?}", kept.body);
+    with_domain(&harness, &call, "lab.example.com").await;
+    assert_eq!(
+        harness.engine.load().cluster.local_domains,
+        ["lab.example.com"]
+    );
+
+    let shared = harness
+        .post_json(
+            Method::PUT,
+            "/api/cluster/local-domains",
+            &json!({ "domain": "lab.example.com", "local": false }),
+            &call,
+        )
+        .await;
+    assert_eq!(shared.status, StatusCode::OK);
+    assert!(harness.engine.load().cluster.local_domains.is_empty());
+}

@@ -333,6 +333,42 @@ pub struct ClusterConfig {
     /// domains that get other scopes than the node's own.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub peers: std::collections::BTreeMap<String, PeerOptions>,
+    /// Domains this node keeps to itself: no node gets them, whatever it is set to get.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub local_domains: Vec<String>,
+    /// Where nodes that fetch from this one (`pull://<name>` in `worker_nodes`) connect.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pull_listener: Option<PullListener>,
+    /// On a node that fetches from its source instead of being reached by it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<PullSource>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PullListener {
+    pub bind: String,
+    /// The host name or address nodes dial, which this node's certificate is issued for.
+    pub address: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PullSource {
+    /// Such as `https://203.0.113.5:9443`; checked against the CA in `cluster.tls.ca_path`.
+    pub url: String,
+    /// The name the source knows this node by, `pull://<name>` there.
+    pub name: String,
+}
+
+impl ClusterConfig {
+    /// Whether `domain` (normalized) stays on this node only.
+    #[must_use]
+    pub fn is_local_domain(&self, domain: &str) -> bool {
+        self.local_domains
+            .iter()
+            .any(|local| crate::config::normalize_domain(local) == domain)
+    }
 }
 
 impl ClusterConfig {
@@ -416,6 +452,9 @@ impl Default for ClusterConfig {
             accept: None,
             local_paths: Vec::new(),
             peers: std::collections::BTreeMap::new(),
+            local_domains: Vec::new(),
+            pull_listener: None,
+            source: None,
         }
     }
 }

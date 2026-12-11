@@ -44,6 +44,8 @@ pub(super) struct NodeAddress {
     host: String,
     port: u16,
     tls: bool,
+    /// The node connects to this one; `host` is its name.
+    pull: bool,
 }
 
 impl NodeAddress {
@@ -53,6 +55,10 @@ impl NodeAddress {
 
     pub(super) fn host(&self) -> &str {
         &self.host
+    }
+
+    pub(super) const fn port(&self) -> u16 {
+        self.port
     }
 }
 
@@ -69,6 +75,19 @@ impl NodeAddress {
             url: url.to_owned(),
             reason: reason.to_owned(),
         };
+        if let Some(name) = url.strip_prefix(crate::config::PULL_SCHEME) {
+            if !crate::config::is_pull_name(name) {
+                return Err(invalid(crate::config::PULL_NAME_RULE));
+            }
+            // The tunnel it opens is TLS with the cluster CA both ways.
+            return Ok(Self {
+                url: url.to_owned(),
+                host: name.to_owned(),
+                port: 0,
+                tls: true,
+                pull: true,
+            });
+        }
 
         let uri: Uri = url.parse().map_err(|_| invalid("not a URL"))?;
         let tls = match uri.scheme_str() {
@@ -97,6 +116,7 @@ impl NodeAddress {
             port: authority.port_u16().unwrap_or(if tls { 443 } else { 80 }),
             host,
             tls,
+            pull: false,
         })
     }
 }
@@ -115,6 +135,8 @@ pub(super) struct ClusterClient {
     authorization: HashMap<String, HeaderValue>,
     connector: Option<TlsConnector>,
     idle: std::sync::Mutex<HashMap<String, Vec<(Instant, Sender)>>>,
+    /// Connections that nodes which fetch keep open to this one.
+    tunnels: Option<Arc<super::tunnel::Tunnels>>,
 }
 
 impl ClusterClient {
@@ -147,7 +169,13 @@ impl ClusterClient {
             authorization,
             connector,
             idle: std::sync::Mutex::default(),
+            tunnels: None,
         })
+    }
+
+    pub(super) fn with_tunnels(mut self, tunnels: Arc<super::tunnel::Tunnels>) -> Self {
+        self.tunnels = Some(tunnels);
+        self
     }
 
     fn idle(&self) -> std::sync::MutexGuard<'_, HashMap<String, Vec<(Instant, Sender)>>> {
@@ -177,6 +205,13 @@ impl ClusterClient {
     }
 
     async fn open(&self, node: &NodeAddress) -> Result<Sender, ClusterError> {
+        if node.pull {
+            let tunnels = self
+                .tunnels
+                .as_ref()
+                .ok_or_else(|| ClusterError::NotConnected(node.host.clone()))?;
+            return handshake(tunnels.take(&node.host, CONNECT_TIMEOUT).await?).await;
+        }
         let connect = crate::net::connect_tcp(&node.host, node.port);
         let stream = tokio::time::timeout(CONNECT_TIMEOUT, connect)
             .await
@@ -754,6 +789,10 @@ pub(crate) fn explain(err: &ClusterError, host: &str, port: u16) -> Option<Strin
             ),
             _ => return None,
         }),
+        ClusterError::NotConnected(name) => Some(format!(
+            "the node `{name}` has not connected to this one: on it, run the join command and \
+             restart the service, and let it reach this node's address and port"
+        )),
         ClusterError::Timeout => Some(format!(
             "no answer from port {port} in time: a firewall drops the connection, or the address \
              is wrong"
@@ -788,6 +827,31 @@ impl ClusterClient {
     /// the operator learns which one it was.
     pub(super) async fn diagnose(&self, node: &NodeAddress) -> Vec<CheckStep> {
         let mut steps = Vec::new();
+        if node.pull {
+            let seen = self
+                .tunnels
+                .as_ref()
+                .filter(|tunnels| tunnels.connected(&node.host))
+                .and_then(|tunnels| tunnels.last_seen(&node.host));
+            match seen {
+                Some((_, peer)) => steps.push(CheckStep::new(
+                    "tunnel",
+                    "ok",
+                    format!("the node keeps connections open to this one, from {peer}"),
+                )),
+                None => {
+                    steps.push(CheckStep::new(
+                        "tunnel",
+                        "failed",
+                        "the node has not connected to this one in the last two minutes: on it, \
+                         run the join command and restart the service, and check that it reaches \
+                         this node's address and port (its log says why it cannot)",
+                    ));
+                    return steps;
+                }
+            }
+            return self.diagnose_api(node, steps).await;
+        }
         let host = node
             .host
             .trim_start_matches('[')
@@ -896,6 +960,10 @@ impl ClusterClient {
             steps.push(CheckStep::new("tls", "skipped", "plain HTTP on loopback"));
         }
 
+        self.diagnose_api(node, steps).await
+    }
+
+    async fn diagnose_api(&self, node: &NodeAddress, mut steps: Vec<CheckStep>) -> Vec<CheckStep> {
         let state = match self.state(node).await {
             Ok(state) => {
                 steps.push(CheckStep::new(
@@ -1019,6 +1087,7 @@ mod tests {
             authorization: [(node.url.clone(), HeaderValue::from_static("Bearer test"))].into(),
             connector: None,
             idle: std::sync::Mutex::default(),
+            tunnels: None,
         }
     }
 

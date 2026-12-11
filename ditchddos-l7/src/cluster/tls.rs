@@ -331,6 +331,31 @@ pub(super) fn server_config_with_identity(
 /// While the panel rotates its cluster CA, it trusts nodes with a certificate from either CA.
 const NEXT_CA: &str = "ca-next.pem";
 
+/// For the port nodes that fetch connect to: only a certificate from the cluster CA, or from the
+/// one a rotation moves to, gets past the handshake.
+pub(super) fn pull_server_config(
+    cert: &Path,
+    key: &Path,
+    ca: &Path,
+) -> Result<rustls::ServerConfig, ClusterError> {
+    let mut roots = load_roots(ca)?;
+    let next = ca.with_file_name(NEXT_CA);
+    if next.is_file() {
+        for cert in load_chain(&next)? {
+            roots.add(cert).map_err(|err| file_error(&next, err))?;
+        }
+    }
+    let verifier = client_verifier(roots).map_err(ClusterError::TlsConfig)?;
+    let mut config = rustls::ServerConfig::builder_with_provider(crypto_provider())
+        .with_protocol_versions(VERSIONS)
+        .map_err(|err| ClusterError::TlsConfig(err.to_string()))?
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(load_chain(cert)?, load_key(key)?)
+        .map_err(|err| ClusterError::TlsConfig(err.to_string()))?;
+    config.alpn_protocols = vec![ALPN_HTTP1.to_vec()];
+    Ok(config)
+}
+
 pub(super) fn client_config(
     tls: Option<&ClusterTlsConfig>,
     base_dir: &Path,

@@ -196,6 +196,7 @@ export const api = {
   cluster: () => request("GET", "cluster"),
   addClusterNode: (node) => request("POST", "cluster/nodes", { json: node }),
   updateClusterNode: (profile) => request("PUT", "cluster/nodes", { json: profile }),
+  setLocalDomain: (domain, local) => request("PUT", "cluster/local-domains", { json: { domain, local } }),
   removeClusterNode: (node, disconnect = null) =>
     request("DELETE", `cluster/nodes?node=${encodeURIComponent(node)}${disconnect ? `&disconnect=${disconnect}` : ""}`),
   rotateClusterCa: (force) => request("POST", `cluster/rotate-ca${force ? "?force=1" : ""}`),
