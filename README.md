@@ -96,7 +96,7 @@ UDP and ICMP floods, reflection and scanning, as long as their volume fits the l
 On a server with systemd:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/rewindinity/ditchddos/main/install.sh | sudo bash
+curl -fsSL https://sh.rewindinity.dev/ditchddos.sh | sudo bash
 ```
 
 The installer asks which layers to install and which network interface the XDP filter goes on,
@@ -190,12 +190,16 @@ Ready-made configurations for each shape are in `ditchddos-l7/examples/configs/`
 
 ## Documentation
 
+Start at [`docs/`](docs/README.md): an index of every document, the architecture of the whole
+stack, getting started and development.
+
 - [`ditchddos-l7/README.md`](ditchddos-l7/README.md): the WAF, proxy and panel, their main settings
   and commands.
 - [`ditchddos-l3/README.md`](ditchddos-l3/README.md): the XDP filter, its presets and the
   `ditchddos-xdp` command.
 - [`ditchddos-l7/docs/`](ditchddos-l7/docs/) and [`ditchddos-l3/docs/`](ditchddos-l3/docs/): the full
-  reference for each part, the panel API, upgrade notes and test results.
+  reference for each part, the panel API ([by category](ditchddos-l7/docs/api/README.md) and as
+  [OpenAPI](ditchddos-l7/docs/api/openapi.yaml)), upgrade notes and test results.
 
 | Repository path | What it holds                                                             |
 | --------------- | ------------------------------------------------------------------------- |
@@ -203,6 +207,10 @@ Ready-made configurations for each shape are in `ditchddos-l7/examples/configs/`
 | `ditchddos-l7/` | Rust WAF, proxy, panel, cluster API, setup, systemd unit, examples, tests |
 | `scripts/`      | `ditchddos-emergency`, the console switch that turns all filtering off    |
 | `install.sh`    | installs, updates, repairs or removes a release on a server               |
+| `update.sh`     | shortcut for `install.sh update`                                          |
+| `docs/`         | documentation of the stack as a whole                                     |
+| `tools/`        | code map pin (`tools/codemap/`), OpenAPI generator (`tools/openapi/`)     |
+| `AGENTS.md`     | instructions for code agents                                              |
 
 ## License
 

@@ -9,10 +9,14 @@ per area, so a bot that only reports statistics can hold a token that can do not
 
 | Document | What it covers |
 |---|---|
+| [openapi.yaml](openapi.yaml) | The full OpenAPI 3.1 description of every route (panel, cluster workers, setup), generated from the code and these pages |
 | [authentication.md](authentication.md) | Creating, sending, limiting, editing and revoking API tokens |
+| [account.md](account.md) | Sign-in, password, two-factor, passkeys and sessions (browser session only) |
 | [permissions.md](permissions.md) | The 15 permission areas and every route each one opens |
 | [users.md](users.md) | Panel users: other people who sign in with their own password and limited permissions |
 | [examples.md](examples.md) | curl, Python and a Discord bot, end to end |
+| [cluster.md](cluster.md) | The worker API (`/cluster/v1/`) the panel uses to drive its nodes |
+| [setup.md](setup.md) | The first-run setup API (`/api/setup/`) |
 | **General** | |
 | [general/statistics.md](general/statistics.md) | Overview, analytics, request logs, traffic per domain, metrics guide |
 | [general/reports.md](general/reports.md) | DDoS attack reports and their retention |

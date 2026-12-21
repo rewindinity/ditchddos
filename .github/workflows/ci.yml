@@ -1,10 +1,7 @@
 name: CI
 
-# The basic checks: the L3 build with its datapath tests in the runner's kernel, and L7 clippy, tests
-# and PostgreSQL tests. The distribution kernels under KVM, the installer test, shellcheck and the
-# dependency audit run locally before a release (ditchddos-l7/docs/installing.md, Release builds). release.yml calls this workflow for the tag it
-# publishes; run it by hand from Actions → CI → Run workflow to check a branch before tagging.
 on:
+  pull_request:
   workflow_call:
     inputs:
       ref:
@@ -18,7 +15,7 @@ permissions:
 
 concurrency:
   group: ci-${{ inputs.ref || github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   # The toolchain the code is tested with locally; a new stable can bring lints that fail the gate.
@@ -119,3 +116,28 @@ jobs:
       - name: Disk use
         if: always()
         run: df -h / && du -sh target 2>/dev/null || true
+
+  codemap:
+    name: Code map, route summary and OpenAPI are current
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: tools/codemap/go.mod
+          cache-dependency-path: tools/codemap/go.sum
+      - name: Code map and the route summary match the code
+        run: |
+          make map-check
+          python3 .agent/update_map.py
+          git diff --exit-code -- .agent/schema_summary.md ||
+            { echo "::error::.agent/schema_summary.md is stale: run make map"; exit 1; }
+          make openapi-check
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+      - name: OpenAPI spec is valid
+        run: npx --yes @redocly/cli@latest lint ditchddos-l7/docs/api/openapi.yaml

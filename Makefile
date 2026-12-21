@@ -15,20 +15,20 @@ all:
 	@echo "  make install-l3    only the XDP filter"
 	@echo "  make uninstall     removes the binaries and units, keeps /etc/ditchddos"
 else
-all: build-l3 build-l7
+all: build-l3 build-l7 ## Build both layers (the default target)
 
-build-l3:
+build-l3: ## Build the XDP object and the loader (ditchddos-l3)
 	$(MAKE) -C ditchddos-l3 PREFIX=$(PREFIX)
 
-build-l7:
+build-l7: ## Build the L7 binary (ditchddos-l7)
 	$(MAKE) -C ditchddos-l7 PREFIX=$(PREFIX)
 
-clean:
+clean: ## Remove the build output of both layers
 	$(MAKE) -C ditchddos-l3 clean
 	$(MAKE) -C ditchddos-l7 clean
 endif
 
-install: install-l3 install-l7
+install: install-l3 install-l7 ## Install both layers (as root)
 
 install-l3:
 	$(MAKE) -C ditchddos-l3 install PREFIX=$(PREFIX) CONFDIR=$(CONFDIR) $(L3_INSTALL_ARGS)
@@ -47,7 +47,7 @@ install-emergency:
 	ln -sf ditchddos-emergency $(DESTDIR)$(SBINDIR)/ditchddos-off
 	ln -sf ditchddos-emergency $(DESTDIR)$(SBINDIR)/ditchddos-on
 
-uninstall:
+uninstall: ## Remove the binaries and units, keep /etc/ditchddos
 	$(MAKE) -C ditchddos-l7 uninstall PREFIX=$(PREFIX)
 	$(MAKE) -C ditchddos-l3 uninstall PREFIX=$(PREFIX)
 	rm -f $(DESTDIR)$(SBINDIR)/ditchddos-emergency $(DESTDIR)$(SBINDIR)/ditchddos-off \
@@ -56,12 +56,49 @@ uninstall:
 ifeq ($(PREBUILT),)
 PYTHON ?= python3
 
-# Regenerates .agent/signatures.md and .agent/schema_summary.md.
-map:
+# Code map (https://github.com/rewindinity/codemap), pinned in tools/codemap/go.mod, plus
+# .agent/schema_summary.md (tables, routes, config tree, BPF maps), which the panel route tests read.
+# tools/codemap/codemap.sh runs the version pinned in tools/codemap/go.mod: the prebuilt binary
+# after `make map-tool-download`, otherwise compiled from source by `go tool` (cached).
+# Developing codemap itself? Run `make map CODEMAP="go -C ../codemap run ./cmd/codemap"`.
+CODEMAP ?= tools/codemap/codemap.sh
+
+map: ## Refresh .codemap/ and .agent/schema_summary.md
+	$(CODEMAP) build --root "$(CURDIR)"
 	$(PYTHON) .agent/update_map.py
 
+# Fails when .codemap/ does not match the code (CI runs it on every pull request).
+map-check: ## Fail if .codemap/ does not match the code
+	$(CODEMAP) check --root "$(CURDIR)"
+
+# Regenerates ditchddos-l7/docs/api/openapi.yaml from .agent/schema_summary.md and docs/api/*.md.
+openapi: ## Regenerate ditchddos-l7/docs/api/openapi.yaml
+	$(PYTHON) .agent/update_map.py
+	$(PYTHON) tools/openapi/generate.py
+
+# Fails when openapi.yaml does not match the routes and docs (CI runs it on every pull request).
+openapi-check: ## Fail if openapi.yaml does not match the routes and docs
+	$(PYTHON) tools/openapi/generate.py --check
+
+# Updates the pinned codemap to its latest release.
+map-tool-update: ## Update the pinned codemap to its latest release
+	cd tools/codemap && go get -tool github.com/rewindinity/codemap/cmd/codemap@latest && go mod tidy
+
+map-tool-download: ## Optional: download the prebuilt codemap of the pinned version
+	tools/codemap/codemap.sh --download
+
+help: ## Show the main targets
+	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z0-9_-]+:.*## / {printf "  %-18s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
+
+# The checks of a pull request that need no root and no PostgreSQL (CI also runs the L3 datapath
+# tests with sudo and the PostgreSQL tests; see docs/development.md).
+validate: build-l3 map-check openapi-check ## Run the pull request checks that need no root or database
+	cd ditchddos-l7 && cargo clippy --all-targets --locked -- -D warnings
+	cd ditchddos-l7 && cargo test --locked
+	@echo "validate: OK"
+
 # The tracked sources as they are in the working tree, without build output, to build on the target.
-dist:
+dist: ## Source archive of the tracked files (ditchddos-src.tar.gz)
 	git ls-files -z | tar --null -T - --transform 's,^,ditchddos/,' -czf ditchddos-src.tar.gz
 	@echo "ditchddos-src.tar.gz: unpack on the target, then follow ditchddos-l7/README.md, Install"
 
@@ -81,7 +118,7 @@ L7_TARGET  ?= target/pkg-$(TAG)
 # libbpf is linked statically, since servers often have none or an older one. The binaries still
 # need the server's glibc to be at least as new as the build host's: build on the server's
 # distribution, or use package-container.
-package:
+package: ## Release package: make package VERSION=vX.Y.Z TAG=linux
 	$(MAKE) -C ditchddos-l3 BUILD=$(L3_BUILD) LIBBPF=bundled PREFIX=$(PREFIX) all
 	$(MAKE) -C ditchddos-l7 TARGET_DIR=$(L7_TARGET) all
 	rm -rf $(STAGE)
@@ -129,4 +166,4 @@ package-container:
 		make package VERSION=$(VERSION) TAG=$(DISTRO_TAG) PREFIX=$(PREFIX) ARCH=$(ARCH) PKGDIR=$(PKGDIR)'
 endif
 
-.PHONY: all build-l3 build-l7 install install-l3 install-l7 install-emergency uninstall clean map dist package package-container
+.PHONY: all build-l3 build-l7 install install-l3 install-l7 install-emergency uninstall clean map map-check map-tool-update map-tool-download help validate openapi openapi-check dist package package-container

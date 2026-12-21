@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Installs, updates or removes DitchDDoS on this server, from a GitHub release or a local package.
 #
-#   curl -fsSL https://raw.githubusercontent.com/rewindinity/ditchddos/main/install.sh | sudo bash
+#   curl -fsSL https://sh.rewindinity.dev/ditchddos.sh | sudo bash
 #   sudo bash install.sh                      # a menu, when run in a terminal
 #   sudo bash install.sh update --yes         # the same steps without questions, for automation
 #
@@ -63,7 +63,7 @@ Actions (without one, a terminal gets a menu; otherwise install, or update what 
 Options:
   --version TAG   use this release instead of the newest one (e.g. v1.2.0)
   --prerelease    take the newest release even when it is a pre-release (beta, rc)
-  --package FILE  install from a local package (ditchddos-<tag>-linux-x86_64.tar.gz) instead of
+  --package FILE  install from a local package (ditchddos-linux-x86_64.tar.gz) instead of
                   downloading; the SHA256SUMS beside it is checked
   --l7-only       on a new installation, install only the L7 backend, without the XDP filter
   --interface IF  on a new installation, attach the XDP filter to IF and start everything
@@ -389,13 +389,17 @@ fetch_package() {
 		local dir
 		dir="$(dirname "$package_file")"
 		[ -f "$dir/SHA256SUMS" ] && cp "$dir/SHA256SUMS" "$work/"
-		target="${pkg#ditchddos-}"
-		target="${target%-linux-x86_64}"
-		say "Using the local package $package_file ($target)"
+		target=""
+		say "Using the local package $package_file"
 	else
-		pkg="ditchddos-$target-linux-x86_64"
+		# Release assets are named <name>-<os>-<arch>; releases before that carried the tag in the
+		# name (ditchddos-<tag>-linux-x86_64.tar.gz), which --version can still ask for.
+		pkg="ditchddos-linux-x86_64"
 		say "Downloading DitchDDoS $target"
-		download "$target" "$pkg.tar.gz" || die "could not download $pkg.tar.gz of $target"
+		if ! download "$target" "$pkg.tar.gz"; then
+			pkg="ditchddos-$target-linux-x86_64"
+			download "$target" "$pkg.tar.gz" || die "could not download the package of $target"
+		fi
 		download "$target" SHA256SUMS || die "could not download the checksums of $target"
 	fi
 	verify_checksums "$pkg"
@@ -404,6 +408,17 @@ fetch_package() {
 	src="$(find "$work" -mindepth 1 -maxdepth 1 -type d -name 'ditchddos-*' | awk 'NR == 1')"
 	if [ -z "$src" ] || [ ! -f "$src/Makefile" ]; then
 		die "the package has no Makefile; is it a DitchDDoS package?"
+	fi
+	if [ -z "$target" ]; then
+		# A local package says its release in VERSION; older ones only in the directory name.
+		if [ -f "$src/VERSION" ]; then
+			target="$(cat "$src/VERSION")"
+		else
+			target="$(basename "$src")"
+			target="${target#ditchddos-}"
+			target="${target%-linux-x86_64}"
+		fi
+		say "The package is DitchDDoS $target"
 	fi
 }
 

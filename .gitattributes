@@ -1,0 +1,10 @@
+# Line endings: LF everywhere (shell scripts, Rust, C, YAML), regardless of the contributor's OS.
+* text=auto eol=lf
+
+# Vendored files keep their bytes exactly as upstream ships them.
+ditchddos-l7/src/panel/assets/vendor/** -text
+
+# Binary data.
+*.png binary
+*.woff2 binary
+*.o binary

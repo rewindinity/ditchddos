@@ -1,7 +1,12 @@
 name: Release
 
 # Pushing a tag such as v1.2.0 runs the checks of ci.yml on it, builds x86_64 Linux binaries and
-# publishes them as the tag's GitHub release. A tag with a hyphen (v1.2.0-rc.1) becomes a pre-release.
+# publishes them as the tag's GitHub release with the installers, SHA256SUMS and build provenance
+# attestations. Release notes are generated from merged pull requests (there is no changelog).
+# A tag with a hyphen (v1.2.0-rc.1) becomes a pre-release.
+#
+# Asset names follow <name>-<os>-<arch>[.tar.gz], the scheme every rewindinity installer expects;
+# the version is inside the package (VERSION) and in the release, not in the file name.
 # The tests on distribution kernels are not part of CI: run them locally before tagging.
 on:
   push:
@@ -41,6 +46,8 @@ jobs:
     runs-on: ubuntu-22.04
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -74,27 +81,40 @@ jobs:
           # the build is reproducible, so the same commit and clang give the same bytes.
           sha256sum "dist/ditchddos-$TAG-linux-x86_64/ditchddos-l3/build/ditchddos_kern.o"
           pkg="ditchddos-$TAG-linux-x86_64"
-          cp "dist/$pkg/ditchddos-l7/ditchddos" "dist/ditchddos-l7-$TAG-linux-x86_64"
-          cp install.sh dist/install.sh
+          mv "dist/$pkg.tar.gz" dist/ditchddos-linux-x86_64.tar.gz
+          cp "dist/$pkg/ditchddos-l7/ditchddos" dist/ditchddos-l7-linux-x86_64
+          install -m 0755 install.sh update.sh dist/
           cd dist
-          sha256sum "$pkg.tar.gz" "ditchddos-l7-$TAG-linux-x86_64" install.sh > SHA256SUMS
+          sha256sum ditchddos-linux-x86_64.tar.gz ditchddos-l7-linux-x86_64 install.sh update.sh > SHA256SUMS
           cat SHA256SUMS
 
       - name: Smoke-test the binary
         run: |
-          ldd "dist/ditchddos-l7-$TAG-linux-x86_64" ditchddos-l3/build/pkg-linux/ditchddos-xdp
-          "dist/ditchddos-l7-$TAG-linux-x86_64" --version
+          ldd dist/ditchddos-l7-linux-x86_64 ditchddos-l3/build/pkg-linux/ditchddos-xdp
+          dist/ditchddos-l7-linux-x86_64 --version
+
+      # Attestations need a public repository (or GitHub Enterprise Cloud for a private one);
+      # without them the release is still published.
+      - uses: actions/attest-build-provenance@v2
+        continue-on-error: true
+        with:
+          subject-path: |
+            dist/ditchddos-linux-x86_64.tar.gz
+            dist/ditchddos-l7-linux-x86_64
 
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          files=(dist/*.tar.gz "dist/ditchddos-l7-$TAG-linux-x86_64" dist/install.sh dist/SHA256SUMS)
+          files=(dist/ditchddos-linux-x86_64.tar.gz dist/ditchddos-l7-linux-x86_64 dist/install.sh
+            dist/update.sh dist/SHA256SUMS)
           prerelease=()
           case "$TAG" in *-*) prerelease=(--prerelease) ;; esac
+          # A release made in the GitHub UI creates the tag and the release together; then only the
+          # files are added to it.
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "${files[@]}" --clobber
           else
-            gh release create "$TAG" "${files[@]}" --title "$TAG" --generate-notes \
-              --verify-tag "${prerelease[@]}"
+            gh release create "$TAG" "${files[@]}" --title "$TAG" \
+              --generate-notes --verify-tag "${prerelease[@]}"
           fi

@@ -97,6 +97,8 @@ own domains ([authentication.md](authentication.md#domains)).
 | POST | `/api/domains` | write | own names only |
 | PUT | `/api/domains/{name}` | write | domain |
 | DELETE | `/api/domains/{name}` | write | domain |
+| GET | `/api/domains/{name}/export` | read; `backup: write` with `?redact=false` | domain |
+| POST | `/api/domains/{name}/restore/preview`, `/api/domains/{name}/restore/apply` | write; `backup: write` with `?point=` | domain |
 
 ### `cache`
 

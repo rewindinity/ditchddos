@@ -23,6 +23,7 @@ tokens that really need it.
 | `POST /api/cluster/sync-now` | `system: write` |
 | `POST /api/cluster/nodes/check?node=URL`, `POST /api/cluster/nodes/rotate-key?node=URL` | `system: write` |
 | `POST /api/cluster/rotate-ca` | `system: write` |
+| `PUT /api/cluster/local-domains` | `system: write` |
 
 The `PUT` routes reply with the body of `GET /api/settings/node`.
 
@@ -240,3 +241,15 @@ the reply holds where the node ended up. `404` when the URL is no node of this c
 Each node's `status` carries `synced_domains`: the domains its push held when it was last fully in
 sync, lower-cased, or `null` before that. Against what the node is set to get, it tells a domain the
 node has from one it gets only at its next round.
+
+## `PUT /api/cluster/local-domains`
+
+Keeps one domain on this node only, or lets the cluster nodes get it again. It works for a domain
+that does not exist yet, so the add form can keep it local before the first sync round.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `domain` | string | The domain name (normalised; 1 to 253 characters) |
+| `local` | boolean | `true`: no node gets it, and nodes that took it remove it. `false`: it syncs again |
+
+Errors: `422` an empty or too long name.
